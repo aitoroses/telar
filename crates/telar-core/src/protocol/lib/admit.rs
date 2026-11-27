@@ -1,9 +1,10 @@
 use super::admit_wire::{RawSpec, convert_raw_spec};
 use super::ids::{CasesHash, RosterHash, SpecHash};
-use super::jcs::{canonicalize_json, parse_strict_json, sha256_hex};
+use super::jcs::{ExactJson, canonicalize_json, parse_exact_json, parse_strict_json, sha256_hex};
 use super::json_schema::validate_json_schema;
 use super::spec::{CasesSpec, InstallationSpec, SpecProblem, SpecProblemKind, SpecVersion};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 const SPEC_SCHEMA_JSON: &str = include_str!("../../../../../docs/design/telar.spec.v1.schema.json");
@@ -18,8 +19,8 @@ pub fn spec_schema_value() -> Result<&'static Value, String> {
 }
 
 pub(super) fn admit_cases_json(raw: &str) -> Result<CasesSpec, Vec<SpecProblem>> {
-    let value = parse_strict_json(raw).map_err(|err| json_err(err.to_string()))?;
-    let Some(obj) = value.as_object() else {
+    let exact = parse_exact_json(raw).map_err(|err| json_err(err.to_string()))?;
+    let Some(obj) = exact.as_object() else {
         return Err(decode_err(String::from("expected cases spec object")));
     };
     if obj.contains_key("roster") {
@@ -30,20 +31,25 @@ pub(super) fn admit_cases_json(raw: &str) -> Result<CasesSpec, Vec<SpecProblem>>
         )]);
     }
     let mut wrapped = obj.clone();
-    wrapped.insert(
-        String::from("roster"),
-        json!({ "seating": {}, "caps": {}, "grants": {} }),
-    );
-    Ok(admit_installation_value(&Value::Object(wrapped))?
+    let empty = || ExactJson::Object(BTreeMap::new());
+    let roster = BTreeMap::from([
+        (String::from("seating"), empty()),
+        (String::from("caps"), empty()),
+        (String::from("grants"), empty()),
+    ]);
+    wrapped.insert(String::from("roster"), ExactJson::Object(roster));
+    let full = ExactJson::Object(wrapped);
+    Ok(admit_installation_exact(&full, &full.to_value())?
         .cases()
         .clone())
 }
 
-pub(super) fn admit_installation_value(
+pub(super) fn admit_installation_exact(
+    exact: &ExactJson,
     value: &Value,
 ) -> Result<InstallationSpec, Vec<SpecProblem>> {
     let schema = spec_schema_value().map_err(json_err)?;
-    let shape_errs = validate_json_schema(schema, &[], value);
+    let shape_errs = validate_json_schema(schema, &[], exact);
     if !shape_errs.is_empty() {
         return Err(shape_errs
             .into_iter()
@@ -55,24 +61,21 @@ pub(super) fn admit_installation_value(
     let Some(root_obj) = value.as_object() else {
         return Err(decode_err(String::from("expected spec object")));
     };
-    let (canon_cases, cases_hash, canon_roster, roster_hash, spec_hash) =
+    let (canon_cases, cases_hash, canon_roster, roster_hash, spec) =
         compute_hashes(root_obj, value)?;
-    let (cases, roster) = convert_raw_spec(
-        raw,
+    let hashes = (
         canon_cases,
         cases_hash.clone(),
         canon_roster,
         roster_hash.clone(),
-    )?;
-    Ok(InstallationSpec::new(
-        SpecVersion {
-            spec: spec_hash,
-            cases: cases_hash,
-            roster: roster_hash,
-        },
-        cases,
-        roster,
-    ))
+    );
+    let (cases, roster) = convert_raw_spec(raw, exact, hashes)?;
+    let ver = SpecVersion {
+        spec,
+        cases: cases_hash,
+        roster: roster_hash,
+    };
+    Ok(InstallationSpec::new(ver, cases, roster))
 }
 
 type HashBundle = (String, CasesHash, String, RosterHash, SpecHash);

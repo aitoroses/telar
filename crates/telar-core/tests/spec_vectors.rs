@@ -22,18 +22,13 @@ mod tests {
             let inst = StoredInstallationSpec::from_value(entry["spec"].clone())
                 .admit()
                 .unwrap_or_else(|e| panic!("vector {name} failed admission: {e:?}"));
+            let v = inst.version();
+            assert_eq!(v.cases_hash().as_str(), exp["casesHash"].as_str().unwrap());
             assert_eq!(
-                inst.version().cases_hash().as_str(),
-                exp["casesHash"].as_str().unwrap()
-            );
-            assert_eq!(
-                inst.version().roster_hash().as_str(),
+                v.roster_hash().as_str(),
                 exp["rosterHash"].as_str().unwrap()
             );
-            assert_eq!(
-                inst.version().spec_hash().as_str(),
-                exp["specHash"].as_str().unwrap()
-            );
+            assert_eq!(v.spec_hash().as_str(), exp["specHash"].as_str().unwrap());
             let rt = CasesSpec::from_canonical_json(inst.cases().canonical_cases_json()).unwrap();
             assert_eq!(rt.cases_hash(), inst.cases().cases_hash());
         }
@@ -104,6 +99,19 @@ mod tests {
                 .iter()
                 .any(|e| e.path == "protocols.main.steps[0].needs[3].state"),
             "got {st_errs:?}"
+        );
+    }
+
+    #[test]
+    fn f12_non_integer_bound_rejected_at_field_path() {
+        let bad = ALL_SHAPES_JSON.replace("\"max\":1.0", "\"max\":1.00000000000000001");
+        let errs = StoredInstallationSpec::from_json_str(&bad)
+            .unwrap()
+            .admit()
+            .unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.path == "protocols.main.steps[0].bound.max")
         );
     }
 }
