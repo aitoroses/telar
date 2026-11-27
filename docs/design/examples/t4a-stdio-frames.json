@@ -1,0 +1,34 @@
+{
+  "schema": "./telar.stdio.v1.schema.json",
+  "validFrames": [
+    { "name": "declare_full_t4a_hook", "t4aHookAccepted": true, "namespace": "guild", "frame": { "type": "declare", "v": 1, "name": "guild-config", "capabilities": [], "opens": [], "fills": ["input:guild.config-check"], "wraps": [] } },
+    { "name": "declare_omitted_optional_lists", "t4aHookAccepted": true, "namespace": "guild", "frame": { "type": "declare", "v": 1, "name": "minimal-plugin" } },
+    { "name": "declare_opens_string_and_object", "t4aHookAccepted": false, "namespace": "guild", "frame": { "type": "declare", "v": 1, "name": "opener-plugin", "opens": ["ext:alpha", { "point": "ext:beta", "mode": "one" }, { "point": "ext:gamma", "mode": "many" }] } },
+    { "name": "declare_wraps_non_empty", "t4aHookAccepted": false, "namespace": "guild", "frame": { "type": "declare", "v": 1, "name": "wrapper-plugin", "wraps": ["input:guild.config-check"] } },
+    { "name": "declare_ungranted_capability", "t4aHookAccepted": false, "namespace": "guild", "frame": { "type": "declare", "v": 1, "name": "cap-plugin", "capabilities": ["files.read"], "fills": ["input:guild.config-check"] } },
+    { "name": "declare_foreign_fill_namespace", "t4aHookAccepted": false, "namespace": "guild", "frame": { "type": "declare", "v": 1, "name": "foreign-plugin", "fills": ["input:other.config-check"] } },
+    { "name": "call_step_invocation", "frame": { "type": "call", "id": "s-1", "point": "input:guild.config-check", "args": { "stepIndex": 0, "input": { "kind": "guild.config-check", "rawConfig": {} }, "scenarioConfig": null } } },
+    { "name": "call_with_wrap_true", "frame": { "type": "call", "id": "c-wrap", "point": "input:guild.config-check", "args": {}, "wrap": true } },
+    { "name": "call_with_wrap_false", "frame": { "type": "call", "id": "c-nowrap", "point": "cap:clock.now", "wrap": false } },
+    { "name": "call_cap_callback", "frame": { "type": "call", "id": "c-cap", "point": "cap:files.read", "args": { "path": "config.json" } } },
+    { "name": "answer_extensions", "frame": { "type": "answer", "id": "s-1", "value": { "extensions": { "guild.config-errors": [], "guild.resolved-repo": {} } } } },
+    { "name": "error_invalid_input", "frame": { "type": "error", "id": "s-1", "code": "INVALID_INPUT", "message": "missing rawConfig" } },
+    { "name": "error_capability_refused", "frame": { "type": "error", "id": "c-cap", "code": "capability_refused", "message": "capability files.read is not granted" } },
+    { "name": "error_unsupported_wrap", "frame": { "type": "error", "id": "c-wrap", "code": "unsupported_wrap", "message": "wrap calls are not supported" } }
+  ],
+  "invalidFrames": [
+    { "name": "unknown_frame_type", "frame": { "type": "ping", "id": "p-1" } },
+    { "name": "declare_wrong_version", "frame": { "type": "declare", "v": 2, "name": "guild-config" } },
+    { "name": "declare_empty_name", "frame": { "type": "declare", "v": 1, "name": "" } },
+    { "name": "declare_unknown_field", "frame": { "type": "declare", "v": 1, "name": "guild-config", "extra": true } },
+    { "name": "declare_bad_open_mode", "frame": { "type": "declare", "v": 1, "name": "opener", "opens": [{ "point": "ext:a", "mode": "all" }] } },
+    { "name": "call_missing_id", "frame": { "type": "call", "point": "input:guild.config-check" } },
+    { "name": "call_non_boolean_wrap", "frame": { "type": "call", "id": "c-1", "point": "input:guild.config-check", "wrap": "yes" } },
+    { "name": "call_unknown_field", "frame": { "type": "call", "id": "c-1", "point": "input:guild.config-check", "extra": 1 } },
+    { "name": "answer_missing_value", "frame": { "type": "answer", "id": "s-1" } },
+    { "name": "answer_unknown_field", "frame": { "type": "answer", "id": "s-1", "value": {}, "extra": 1 } },
+    { "name": "error_missing_code", "frame": { "type": "error", "id": "s-1", "message": "boom" } },
+    { "name": "error_empty_message", "frame": { "type": "error", "id": "s-1", "code": "FAIL", "message": "" } },
+    { "name": "error_unknown_field", "frame": { "type": "error", "id": "s-1", "code": "FAIL", "message": "boom", "extra": true } }
+  ]
+}

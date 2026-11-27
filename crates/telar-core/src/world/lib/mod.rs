@@ -1,3 +1,4 @@
+use crate::protocol::is_non_empty_id;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -67,9 +68,48 @@ impl Clock for ManualClock {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CommandError {
+    #[error(
+        "invalid command executable {value:?}: must be non-empty trimmed text without control characters"
+    )]
+    InvalidExecutable { value: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AllowedCommand {
+    executable: String,
+    args: Vec<String>,
+}
+
+impl AllowedCommand {
+    pub fn new(executable: impl Into<String>, args: Vec<String>) -> Result<Self, CommandError> {
+        let executable = executable.into();
+        if !is_non_empty_id(&executable) {
+            return Err(CommandError::InvalidExecutable { value: executable });
+        }
+        Ok(Self { executable, args })
+    }
+
+    #[must_use]
+    pub fn executable(&self) -> &str {
+        &self.executable
+    }
+
+    #[must_use]
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+
+    #[must_use]
+    pub fn matches(&self, executable: &str, args: &[String]) -> bool {
+        self.executable == executable && self.args.as_slice() == args
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PowerKind {
-    Process,
+    Process { allowed_execs: Vec<AllowedCommand> },
     Files { root: String },
     Network,
     Clock,

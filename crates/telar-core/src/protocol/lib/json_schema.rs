@@ -95,6 +95,14 @@ impl FromStr for JsonInteger {
     }
 }
 
+#[must_use]
+pub fn json_integer_u64(value: &Value) -> Option<u64> {
+    let Value::Number(num) = value else {
+        return None;
+    };
+    num.to_string().parse::<JsonInteger>().ok()?.to_u64()
+}
+
 fn parse_exp(raw: Option<&str>) -> ExpShift {
     let Some(text) = raw else {
         return ExpShift::Finite(0);

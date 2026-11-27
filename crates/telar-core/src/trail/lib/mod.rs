@@ -1,3 +1,10 @@
+mod extension;
+
+pub use self::extension::{
+    ExtensionObservation, ExtensionOutput, ExtensionPoint, InputDigest, StepIndex,
+};
+
+use self::extension::{parse_extension_observed, payload_extension_observed};
 use crate::protocol::{
     CaseId, CasesHash, CheckId, DataMap, ProtocolName, StateName, StepName, is_non_empty_id,
     sha256_hex,
@@ -289,6 +296,7 @@ pub enum Fact {
         case_id: CaseId,
         reason: String,
     },
+    ExtensionObserved(ExtensionObservation),
 }
 
 impl Fact {
@@ -300,17 +308,19 @@ impl Fact {
             Self::StepTaken { .. } => "step-taken",
             Self::CaseClosed { .. } => "case-closed",
             Self::CaseCancelled { .. } => "case-cancelled",
+            Self::ExtensionObserved(_) => "extension-observed",
         }
     }
 
     #[must_use]
-    pub const fn case_id(&self) -> &CaseId {
+    pub const fn case_id(&self) -> Option<&CaseId> {
         match self {
             Self::CaseOpened { case_id, .. }
             | Self::CheckObserved { case_id, .. }
             | Self::StepTaken { case_id, .. }
             | Self::CaseClosed { case_id, .. }
-            | Self::CaseCancelled { case_id, .. } => case_id,
+            | Self::CaseCancelled { case_id, .. } => Some(case_id),
+            Self::ExtensionObserved(_) => None,
         }
     }
 
@@ -355,6 +365,7 @@ impl Fact {
                 map.insert("reason".to_owned(), Value::String(reason.clone()));
                 Value::Object(map)
             }
+            Self::ExtensionObserved(obs) => payload_extension_observed(obs),
         }
     }
 }
@@ -464,7 +475,7 @@ impl StoredEntry {
         })?;
         let provenance = self.provenance.check()?;
         let fact = parse_fact(&self.kind, &self.payload)?;
-        if self.case_id.as_deref() != Some(fact.case_id().as_str()) {
+        if self.case_id.as_deref() != fact.case_id().map(CaseId::as_str) {
             return Err(TrailError::CaseIdMismatch);
         }
         Ok(Entry {
@@ -485,7 +496,7 @@ impl Entry {
         ids: (BatchId, FactId),
         at: TimestampMs,
         spec_version: CasesHash,
-        method: &str,
+        provenance: Provenance,
         fact: Fact,
     ) -> Self {
         Self {
@@ -494,7 +505,7 @@ impl Entry {
             id: ids.1,
             at,
             spec_version,
-            provenance: Provenance::engine(method),
+            provenance,
             fact,
         }
     }
@@ -548,7 +559,7 @@ impl Entry {
             id: self.id.as_str().to_owned(),
             at_ms: self.at.as_i64(),
             spec_version: self.spec_version.as_str().to_owned(),
-            case_id: Some(self.fact.case_id().as_str().to_owned()),
+            case_id: self.fact.case_id().map(|id| id.as_str().to_owned()),
             provenance: self.provenance.to_stored(),
             kind: self.fact.kind_str().to_owned(),
             payload: self.fact.to_payload_value(),
@@ -600,6 +611,7 @@ fn parse_fact(kind: &str, payload: &Value) -> Result<Fact, TrailError> {
         "step-taken" => parse_step_taken(obj),
         "case-closed" => parse_case_closed(obj),
         "case-cancelled" => parse_case_cancelled(obj),
+        "extension-observed" => parse_extension_observed(payload),
         other => Err(TrailError::UnknownFactKind {
             kind: other.to_owned(),
         }),
@@ -742,7 +754,10 @@ mod tests {
         };
         let entry = valid.check().unwrap();
         assert_eq!(entry.id().as_str(), "f-000001");
-        assert_eq!(entry.fact().case_id().as_str(), "c-000001");
+        assert_eq!(
+            entry.fact().case_id().map(super::CaseId::as_str),
+            Some("c-000001")
+        );
 
         let mut empty = entry.to_stored();
         empty.id = String::from("   ");

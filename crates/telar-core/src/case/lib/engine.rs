@@ -6,7 +6,10 @@ use super::{
 use crate::protocol::{
     CaseId, CheckId, DataMap, InstallationSpec, ProtocolName, StateName, ValidatorRegistry,
 };
-use crate::trail::{BatchId, Entry, Fact, FactId, StoreError, TrailStore};
+use crate::trail::{
+    BatchId, Entry, ExtensionObservation, Fact, FactId, Provenance, StepIndex, StoreError,
+    TrailStore,
+};
 use crate::world::{Clock, TimestampMs};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -142,6 +145,32 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     #[must_use]
     pub fn awaited_checks(&self) -> Vec<AwaitedCheck> {
         self.reducer.awaited_checks()
+    }
+
+    #[must_use]
+    pub const fn extension_observations(&self) -> &BTreeMap<StepIndex, ExtensionObservation> {
+        &self.reducer.table().extension_observations
+    }
+
+    pub fn record_extension_observation(
+        &mut self,
+        observation: ExtensionObservation,
+        provenance_ref: Option<String>,
+    ) -> Result<Entry, EngineError> {
+        let provenance = Provenance::new("engine", provenance_ref, "extension-observed")
+            .map_err(ReplayError::InvalidTrailEntry)?;
+        let mut staged = self.begin_batch();
+        self.stage_with_provenance(
+            &mut staged,
+            provenance,
+            Fact::ExtensionObserved(observation),
+        )?;
+        let committed = self.commit_batch(staged)?;
+        committed.into_iter().next().ok_or_else(|| {
+            EngineError::Store(StoreError::Backend {
+                message: String::from("extension observation commit returned no entry"),
+            })
+        })
     }
 
     pub fn open_case(
@@ -317,13 +346,22 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     fn stage(&self, staged: &mut StagedBatch, method: &str, fact: Fact) -> Result<(), ReplayError> {
+        self.stage_with_provenance(staged, Provenance::engine(method), fact)
+    }
+
+    fn stage_with_provenance(
+        &self,
+        staged: &mut StagedBatch,
+        provenance: Provenance,
+        fact: Fact,
+    ) -> Result<(), ReplayError> {
         let id = FactId::from_counter(staged.next_fact);
         staged.next_fact = staged.next_fact.saturating_add(1);
         let entry = Entry::from_engine(
             (staged.batch_id.clone(), id),
             staged.at,
             self.spec.cases().cases_hash().clone(),
-            method,
+            provenance,
             fact,
         );
         apply_entry_to_table(

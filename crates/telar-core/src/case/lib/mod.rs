@@ -6,7 +6,10 @@ use crate::protocol::{
     ArgValue, CaseId, CasesHash, CasesSpec, CheckId, DataMap, NeedSpec, ProtocolName, ProtocolSpec,
     StateName, StepName, StepSpec, ValidatorRegistry, canonicalize_json, validate_data_map,
 };
-use crate::trail::{BatchId, Entry, Fact, StoreError, StoredEntry, TrailError, TrailStore};
+use crate::trail::{
+    BatchId, Entry, ExtensionObservation, Fact, StepIndex, StoreError, StoredEntry, TrailError,
+    TrailStore,
+};
 use core::fmt::Display;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -189,6 +192,8 @@ pub enum ReplayError {
     },
     #[error("unsupported parent case on {case_id}")]
     UnsupportedParent { case_id: String },
+    #[error("duplicate extension observation for step {step_index}")]
+    DuplicateExtensionObservation { step_index: u64 },
 }
 
 pub(super) enum CheckArgProblem {
@@ -205,6 +210,7 @@ pub(super) struct CaseRecord {
 #[derive(Debug, Clone, Default)]
 pub(super) struct CaseTable {
     pub cases: BTreeMap<CaseId, CaseRecord>,
+    pub extension_observations: BTreeMap<StepIndex, ExtensionObservation>,
 }
 
 #[derive(Debug, Default)]
@@ -226,6 +232,7 @@ impl WorldReducer {
             artifacts: BTreeMap::new(),
             table: CaseTable {
                 cases: BTreeMap::new(),
+                extension_observations: BTreeMap::new(),
             },
         }
     }
@@ -353,7 +360,23 @@ pub(super) fn apply_entry_to_table(
         Fact::CaseCancelled { case_id, reason } => {
             apply_case_cancelled(table, spec, case_id, reason)
         }
+        Fact::ExtensionObserved(obs) => apply_extension_observed(table, obs),
     }
+}
+
+fn apply_extension_observed(
+    table: &mut CaseTable,
+    obs: &ExtensionObservation,
+) -> Result<(), ReplayError> {
+    if table.extension_observations.contains_key(&obs.step_index()) {
+        return Err(ReplayError::DuplicateExtensionObservation {
+            step_index: obs.step_index().as_u64(),
+        });
+    }
+    table
+        .extension_observations
+        .insert(obs.step_index(), obs.clone());
+    Ok(())
 }
 
 fn join_display<T: Display>(items: Vec<T>) -> String {
@@ -704,6 +727,7 @@ fn need_met(need: &NeedSpec, record: &CaseRecord) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayedWorld {
     cases: BTreeMap<CaseId, CaseSnapshot>,
+    extension_observations: BTreeMap<StepIndex, ExtensionObservation>,
     entries: Vec<Entry>,
     awaited_checks: Vec<AwaitedCheck>,
 }
@@ -712,6 +736,10 @@ impl ReplayedWorld {
     #[must_use]
     pub const fn cases(&self) -> &BTreeMap<CaseId, CaseSnapshot> {
         &self.cases
+    }
+    #[must_use]
+    pub const fn extension_observations(&self) -> &BTreeMap<StepIndex, ExtensionObservation> {
+        &self.extension_observations
     }
     #[must_use]
     pub fn entries(&self) -> &[Entry] {
@@ -745,6 +773,7 @@ pub fn replay_from_store(
     }
     Ok(ReplayedWorld {
         cases: reducer.snapshots(),
+        extension_observations: reducer.table.extension_observations.clone(),
         awaited_checks: reducer.awaited_checks(),
         entries,
     })

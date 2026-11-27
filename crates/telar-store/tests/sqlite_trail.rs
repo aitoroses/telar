@@ -2,13 +2,18 @@
 mod tests {
     use rusqlite::Connection;
     use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use std::fs;
     use std::path::Path;
     use telar_core::case::{CasePhase, CheckOutcome, Engine, ReplayError, replay_from_store};
     use telar_core::protocol::{
-        CasesHash, CheckId, DataMap, InstallationSpec, ProtocolName, StoredInstallationSpec,
-        ValidatorRegistry,
+        CasesHash, CheckId, DataMap, InstallationSpec, NamespacedName, ProtocolName,
+        StoredInstallationSpec, ValidatorRegistry,
     };
-    use telar_core::trail::{Entry, StoreError, StoredEntry, StoredProvenance, TrailStore};
+    use telar_core::trail::{
+        Entry, ExtensionObservation, ExtensionPoint, InputDigest, StepIndex, StoreError,
+        StoredEntry, StoredProvenance, TrailStore,
+    };
     use telar_core::world::{GrantIssuer, ManualClock, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
     use telar_scratch::scratch;
@@ -230,5 +235,89 @@ mod tests {
             replay_from_store(&store2, &ValidatorRegistry::new()),
             Err(ReplayError::PinnedVersionMismatch { .. })
         ));
+    }
+
+    fn write_extension_trail(path: &Path, name: &str) -> (FilesPower, ExtensionObservation) {
+        let files = files_power_for(path);
+        let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
+        let store = SqliteTrailStore::open_granted(files.open_sqlite(name).unwrap()).unwrap();
+        let mut engine = Engine::new(
+            spec,
+            store,
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+        )
+        .unwrap();
+        engine
+            .open_case(
+                &ProtocolName::new("release").unwrap(),
+                dm(&[("version", json!("1.0.0"))]),
+            )
+            .unwrap();
+        let point = ExtensionPoint::parse("input:guild.config-check").unwrap();
+        let digest = InputDigest::from_call(&json!({"kind": "guild.config-check"}), None).unwrap();
+        let ext = BTreeMap::from([(
+            NamespacedName::new("guild.config-errors").unwrap(),
+            json!([]),
+        )]);
+        let obs = ExtensionObservation::new(StepIndex::new(0), point, digest, ext).unwrap();
+        engine
+            .record_extension_observation(obs.clone(), Some(String::from("guild-config")))
+            .unwrap();
+        (files, obs)
+    }
+
+    #[test]
+    fn extension_observed_sqlite_round_trip_and_tamper_rejection() {
+        let dir = scratch("store-ext-obs").unwrap();
+        let (files, obs) = write_extension_trail(&dir, "ext.sqlite");
+        let ro = files.open_existing_sqlite("ext.sqlite").unwrap();
+        let world = replay_from_store(
+            &SqliteTrailStore::open_existing_granted(ro).unwrap(),
+            &ValidatorRegistry::new(),
+        )
+        .unwrap();
+        assert_eq!(world.cases().len(), 1);
+        assert_eq!(
+            world.extension_observations().get(&StepIndex::new(0)),
+            Some(&obs)
+        );
+
+        let cases: &[(&str, &str)] = &[
+            (
+                "case_id",
+                "DROP TRIGGER facts_no_update; UPDATE facts SET case_id = 'c-000001' WHERE kind = 'extension-observed';",
+            ),
+            (
+                "extra",
+                "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, '}', ',\"extra\":1}') WHERE kind = 'extension-observed';",
+            ),
+            (
+                "frac",
+                "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, '\"step_index\":0', '\"step_index\":0.5') WHERE kind = 'extension-observed';",
+            ),
+            (
+                "ns",
+                "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, 'guild.config-errors', 'other.config-errors') WHERE kind = 'extension-observed';",
+            ),
+            (
+                "dup",
+                "INSERT INTO facts (batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload) SELECT 'b-000099', 'f-000099', at_ms, spec_version, NULL, source, ref, method, kind, payload FROM facts WHERE kind = 'extension-observed';",
+            ),
+        ];
+        for (label, sql) in cases {
+            let copy = format!("{label}.sqlite");
+            fs::copy(dir.join("ext.sqlite"), dir.join(&copy)).unwrap();
+            let raw = Connection::open(dir.join(&copy)).unwrap();
+            raw.execute_batch(sql).unwrap();
+            drop(raw);
+            let reopened =
+                SqliteTrailStore::open_existing_granted(files.open_existing_sqlite(&copy).unwrap())
+                    .unwrap();
+            assert!(
+                replay_from_store(&reopened, &ValidatorRegistry::new()).is_err(),
+                "tamper case {label} unexpectedly replayed"
+            );
+        }
     }
 }
