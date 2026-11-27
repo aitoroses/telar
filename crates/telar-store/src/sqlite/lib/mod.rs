@@ -1,0 +1,301 @@
+use rusqlite::{Error as RusqliteError, Row, params};
+use telar_core::protocol::{CasesHash, parse_strict_json, sha256_hex};
+use telar_core::trail::{
+    Entry, Seq, StoreError, StoredEntry, StoredProvenance, StoredSpecArtifact, TrailStore,
+};
+use telar_core::world::TimestampMs;
+use telar_powers::files::{FilesError, GrantedSqlite};
+
+const INIT_DDL: &str = r"
+PRAGMA foreign_keys = ON;
+PRAGMA recursive_triggers = ON;
+
+CREATE TABLE IF NOT EXISTS spec_artifacts (
+    cases_hash     TEXT    PRIMARY KEY NOT NULL,
+    canonical_json TEXT    NOT NULL,
+    stored_at_ms   INTEGER NOT NULL
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS spec_artifacts_no_update
+BEFORE UPDATE ON spec_artifacts
+BEGIN
+    SELECT RAISE(ABORT, 'spec_artifacts is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS spec_artifacts_no_delete
+BEFORE DELETE ON spec_artifacts
+BEGIN
+    SELECT RAISE(ABORT, 'spec_artifacts is append-only');
+END;
+
+CREATE TABLE IF NOT EXISTS facts (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id     TEXT    NOT NULL,
+    id           TEXT    NOT NULL UNIQUE ON CONFLICT ABORT,
+    at_ms        INTEGER NOT NULL,
+    kind         TEXT    NOT NULL,
+    case_id      TEXT,
+    spec_version TEXT    NOT NULL REFERENCES spec_artifacts(cases_hash),
+    source       TEXT    NOT NULL,
+    ref          TEXT,
+    method       TEXT    NOT NULL,
+    payload      TEXT    NOT NULL
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS facts_no_update
+BEFORE UPDATE ON facts
+BEGIN
+    SELECT RAISE(ABORT, 'trail is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS facts_no_delete
+BEFORE DELETE ON facts
+BEGIN
+    SELECT RAISE(ABORT, 'trail is append-only');
+END;
+
+CREATE INDEX IF NOT EXISTS idx_facts_case_seq  ON facts(case_id, seq);
+CREATE INDEX IF NOT EXISTS idx_facts_batch_seq ON facts(batch_id, seq);
+CREATE INDEX IF NOT EXISTS idx_facts_kind_seq  ON facts(kind, seq);
+";
+
+const SELECT_ALL_SQL: &str = "SELECT seq, batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload FROM facts ORDER BY seq ASC";
+const SELECT_SINCE_SQL: &str = "SELECT seq, batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload FROM facts WHERE seq > ?1 ORDER BY seq ASC";
+const INSERT_FACT_SQL: &str = "INSERT INTO facts (batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
+
+#[derive(Debug)]
+pub struct SqliteTrailStore {
+    db: GrantedSqlite,
+}
+
+impl SqliteTrailStore {
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let db = GrantedSqlite::open_in_memory().map_err(|err| map_files_err(&err))?;
+        Self::open_granted(db)
+    }
+
+    pub fn open_granted(db: GrantedSqlite) -> Result<Self, StoreError> {
+        db.execute_batch(INIT_DDL)
+            .map_err(|err| map_files_err(&err))?;
+        Ok(Self { db })
+    }
+
+    pub fn open_existing_granted(db: GrantedSqlite) -> Result<Self, StoreError> {
+        let tables = db
+            .query_rows(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('spec_artifacts', 'facts')",
+                &[],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|err| map_files_err(&err))?;
+        let has_artifacts = tables.iter().any(|t| t == "spec_artifacts");
+        let has_facts = tables.iter().any(|t| t == "facts");
+        if !has_artifacts || !has_facts {
+            return Err(StoreError::Backend {
+                message: String::from(
+                    "database does not contain telar trail schema (spec_artifacts, facts)",
+                ),
+            });
+        }
+        Ok(Self { db })
+    }
+
+    #[must_use]
+    pub const fn handle(&self) -> &GrantedSqlite {
+        &self.db
+    }
+}
+
+impl TrailStore for SqliteTrailStore {
+    fn put_spec_artifact(
+        &mut self,
+        cases_hash: &CasesHash,
+        canonical_cases_json: &str,
+        stored_at: TimestampMs,
+    ) -> Result<(), StoreError> {
+        let actual_hash = sha256_hex(canonical_cases_json);
+        if actual_hash != cases_hash.as_str() {
+            return Err(StoreError::Constraint {
+                message: format!(
+                    "spec artifact hash mismatch: expected {}, actual {actual_hash}",
+                    cases_hash.as_str()
+                ),
+            });
+        }
+        let existing = self
+            .db
+            .query_rows(
+                "SELECT canonical_json FROM spec_artifacts WHERE cases_hash = ?1",
+                &[&cases_hash.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|err| map_files_err(&err))?;
+        if let Some(prev) = existing.first() {
+            if prev == canonical_cases_json {
+                return Ok(());
+            }
+            return Err(StoreError::AppendOnlyViolation {
+                message: format!("conflicting spec artifact for {cases_hash}"),
+            });
+        }
+        self.db
+            .execute(
+                "INSERT INTO spec_artifacts (cases_hash, canonical_json, stored_at_ms) VALUES (?1, ?2, ?3)",
+                params![cases_hash.as_str(), canonical_cases_json, stored_at.as_i64()],
+            )
+            .map_err(|err| map_files_err(&err))?;
+        Ok(())
+    }
+
+    fn read_spec_artifacts(&self) -> Result<Vec<StoredSpecArtifact>, StoreError> {
+        self.db
+            .query_rows(
+                "SELECT cases_hash, canonical_json, stored_at_ms FROM spec_artifacts ORDER BY cases_hash ASC",
+                &[],
+                map_artifact_row,
+            )
+            .map_err(|err| map_files_err(&err))
+    }
+
+    fn append_batch(&mut self, entries: &[Entry]) -> Result<Vec<Seq>, StoreError> {
+        let prepared = prepare_entries(entries)?;
+        self.db
+            .with_transaction(|tx| {
+                let mut seqs = Vec::with_capacity(prepared.len());
+                for (stored, payload_text) in &prepared {
+                    tx.execute(
+                        INSERT_FACT_SQL,
+                        params![
+                            stored.batch_id,
+                            stored.id,
+                            stored.at_ms,
+                            stored.spec_version,
+                            stored.case_id,
+                            stored.provenance.source,
+                            stored.provenance.r#ref,
+                            stored.provenance.method,
+                            stored.kind,
+                            payload_text,
+                        ],
+                    )?;
+                    let rowid = tx.last_insert_rowid();
+                    let seq_u64 = u64::try_from(rowid).map_err(|_err| FilesError::Sqlite {
+                        message: format!("negative rowid {rowid}"),
+                    })?;
+                    seqs.push(Seq::new(seq_u64));
+                }
+                Ok(seqs)
+            })
+            .map_err(|err| map_files_err(&err))
+    }
+
+    fn read_all(&self) -> Result<Vec<StoredEntry>, StoreError> {
+        let raw_rows = self
+            .db
+            .query_rows(SELECT_ALL_SQL, &[], map_raw_entry_row)
+            .map_err(|err| map_files_err(&err))?;
+        decode_raw_rows(raw_rows)
+    }
+
+    fn read_since(&self, after: Seq) -> Result<Vec<StoredEntry>, StoreError> {
+        let after_i64 = i64::try_from(after.as_u64()).map_err(|_err| StoreError::Constraint {
+            message: String::from("seq exceeds i64"),
+        })?;
+        let raw_rows = self
+            .db
+            .query_rows(SELECT_SINCE_SQL, &[&after_i64], map_raw_entry_row)
+            .map_err(|err| map_files_err(&err))?;
+        decode_raw_rows(raw_rows)
+    }
+}
+
+struct RawEntryRow {
+    seq: i64,
+    batch_id: String,
+    id: String,
+    at_ms: i64,
+    spec_version: String,
+    case_id: Option<String>,
+    prov_source: String,
+    prov_ref: Option<String>,
+    prov_method: String,
+    kind: String,
+    payload_json: String,
+}
+
+type PreparedEntry = (StoredEntry, String);
+
+fn prepare_entries(entries: &[Entry]) -> Result<Vec<PreparedEntry>, StoreError> {
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let stored = entry.to_stored();
+        let text = serde_json::to_string(&stored.payload).map_err(|err| StoreError::Backend {
+            message: err.to_string(),
+        })?;
+        out.push((stored, text));
+    }
+    Ok(out)
+}
+
+fn map_artifact_row(row: &Row<'_>) -> Result<StoredSpecArtifact, RusqliteError> {
+    Ok(StoredSpecArtifact {
+        cases_hash: row.get(0)?,
+        canonical_json: row.get(1)?,
+        stored_at_ms: row.get(2)?,
+    })
+}
+
+fn map_raw_entry_row(row: &Row<'_>) -> Result<RawEntryRow, RusqliteError> {
+    Ok(RawEntryRow {
+        seq: row.get(0)?,
+        batch_id: row.get(1)?,
+        id: row.get(2)?,
+        at_ms: row.get(3)?,
+        spec_version: row.get(4)?,
+        case_id: row.get(5)?,
+        prov_source: row.get(6)?,
+        prov_ref: row.get(7)?,
+        prov_method: row.get(8)?,
+        kind: row.get(9)?,
+        payload_json: row.get(10)?,
+    })
+}
+
+fn decode_raw_rows(rows: Vec<RawEntryRow>) -> Result<Vec<StoredEntry>, StoreError> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let seq = u64::try_from(row.seq).map_err(|_err| StoreError::Constraint {
+            message: format!("negative seq {}", row.seq),
+        })?;
+        let payload = parse_strict_json(&row.payload_json).map_err(|err| StoreError::Backend {
+            message: format!("corrupt JSON payload at seq {seq}: {err}"),
+        })?;
+        out.push(StoredEntry {
+            seq: Some(seq),
+            batch_id: row.batch_id,
+            id: row.id,
+            at_ms: row.at_ms,
+            spec_version: row.spec_version,
+            case_id: row.case_id,
+            provenance: StoredProvenance {
+                source: row.prov_source,
+                r#ref: row.prov_ref,
+                method: row.prov_method,
+            },
+            kind: row.kind,
+            payload,
+        });
+    }
+    Ok(out)
+}
+
+fn map_files_err(err: &FilesError) -> StoreError {
+    let msg = err.to_string();
+    if msg.contains("append-only") {
+        StoreError::AppendOnlyViolation { message: msg }
+    } else if msg.contains("UNIQUE") || msg.contains("FOREIGN KEY") || msg.contains("CONSTRAINT") {
+        StoreError::Constraint { message: msg }
+    } else {
+        StoreError::Backend { message: msg }
+    }
+}
