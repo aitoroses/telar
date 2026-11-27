@@ -37,25 +37,25 @@ mod tests {
 
         fn push(&mut self, hash: &str, lines: &[&str]) {
             for &line in lines {
-                let mut parts = line.splitn(3, '|');
-                let (batch, kind) = (parts.next().unwrap(), parts.next().unwrap());
-                let payload: Value = from_str(parts.next().unwrap()).unwrap();
+                let mut p = line.splitn(3, '|');
+                let (batch, kind) = (p.next().unwrap(), p.next().unwrap());
+                let payload: Value = from_str(p.next().unwrap()).unwrap();
                 let seq = u64::try_from(self.entries.len()).unwrap().saturating_add(1);
                 let case_id = payload["case_id"].as_str().map(ToOwned::to_owned);
                 let provenance = StoredProvenance {
-                    source: String::from("engine"),
+                    source: "engine".into(),
                     r#ref: None,
-                    method: String::from("test"),
+                    method: "test".into(),
                 };
                 self.entries.push(StoredEntry {
                     seq: Some(seq),
-                    batch_id: batch.to_owned(),
+                    batch_id: batch.into(),
                     id: format!("f-{seq:06}"),
                     at_ms: 100,
-                    spec_version: hash.to_owned(),
+                    spec_version: hash.into(),
                     case_id,
                     provenance,
-                    kind: kind.to_owned(),
+                    kind: kind.into(),
                     payload,
                 });
             }

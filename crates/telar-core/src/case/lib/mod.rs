@@ -293,16 +293,7 @@ pub(super) fn apply_entry_to_table(
         .ok_or_else(|| ReplayError::MissingSpecArtifact {
             cases_hash: spec_hash.as_str().to_owned(),
         })?;
-    apply_entry_to_table_inner(table, spec, entry.fact(), validators)
-}
-
-fn apply_entry_to_table_inner(
-    table: &mut CaseTable,
-    spec: &CasesSpec,
-    fact: &Fact,
-    validators: &ValidatorRegistry,
-) -> Result<(), ReplayError> {
-    match fact {
+    match entry.fact() {
         Fact::CaseOpened {
             case_id,
             protocol,
@@ -702,12 +693,10 @@ impl ReplayedWorld {
     pub const fn cases(&self) -> &BTreeMap<CaseId, CaseSnapshot> {
         &self.cases
     }
-
     #[must_use]
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
-
     #[must_use]
     pub fn awaited_checks(&self) -> &[AwaitedCheck] {
         &self.awaited_checks
