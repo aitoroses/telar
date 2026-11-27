@@ -23,6 +23,7 @@ serde_json = "1.0.154"
 serde_json_canonicalizer = "0.4.1"
 sha2 = "0.10.9"
 telar-core = { path = "crates/telar-core" }
+telar-powers = { path = "crates/telar-powers" }
 telar-scratch = { path = "crates/telar-scratch" }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
@@ -49,6 +50,10 @@ dev = ["telar-scratch"]
 [workspace.metadata.dependencies.telar-std]
 normal = ["telar-core"]
 dev = ["telar-scratch"]
+
+[workspace.metadata.dependencies.telar-store]
+normal = ["rusqlite", "serde_json", "telar-core", "telar-powers"]
+dev = ["rusqlite", "serde_json", "telar-scratch"]
 
 [workspace.metadata.dependencies.telar-scratch]
 normal = ["tempfile"]
