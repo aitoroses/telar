@@ -1,8 +1,16 @@
-error[E0599]: no associated function or constant named `new` found for struct `telar_core::trail::Entry` in the current scope
+error[E0624]: associated function `from_engine` is private
  --> tests/trail_trust/no_public_new.rs:4:20
   |
-4 |     let _ = Entry::new;
-  |                    ^^^ associated function or constant not found in `telar_core::trail::Entry`
+4 |       let _ = Entry::from_engine;
+  |                      ^^^^^^^^^^^ private associated function
   |
-help: there is a method `ne` with a similar name
- --> $RUST/core/src/cmp.rs
+ ::: src/trail/lib/mod.rs
+  |
+  | /     pub(crate) fn from_engine(
+  | |         ids: (BatchId, FactId),
+  | |         at: TimestampMs,
+  | |         spec_version: CasesHash,
+  | |         method: &str,
+  | |         fact: Fact,
+  | |     ) -> Self {
+  | |_____________- private associated function defined here

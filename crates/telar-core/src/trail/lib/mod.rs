@@ -481,6 +481,25 @@ impl StoredEntry {
 
 impl Entry {
     #[must_use]
+    pub(crate) fn from_engine(
+        ids: (BatchId, FactId),
+        at: TimestampMs,
+        spec_version: CasesHash,
+        method: &str,
+        fact: Fact,
+    ) -> Self {
+        Self {
+            seq: None,
+            batch_id: ids.0,
+            id: ids.1,
+            at,
+            spec_version,
+            provenance: Provenance::engine(method),
+            fact,
+        }
+    }
+
+    #[must_use]
     pub const fn with_seq(mut self, seq: Seq) -> Self {
         self.seq = Some(seq);
         self

@@ -1,3 +1,7 @@
+mod engine;
+
+pub use self::engine::{Engine, EngineError, OpenedCase};
+
 use crate::protocol::{
     ArgValue, CaseId, CasesHash, CasesSpec, CheckId, DataMap, NeedSpec, ProtocolName, ProtocolSpec,
     StateName, StepName, ValidatorRegistry, canonicalize_json, validate_data_map,
@@ -216,6 +220,22 @@ impl WorldReducer {
             .iter()
             .map(|(id, rec)| (id.clone(), rec.snapshot.clone()))
             .collect()
+    }
+
+    pub(super) fn snapshot(&self, id: &CaseId) -> Option<&CaseSnapshot> {
+        self.table.cases.get(id).map(|rec| &rec.snapshot)
+    }
+
+    pub(super) const fn artifacts(&self) -> &BTreeMap<CasesHash, CasesSpec> {
+        &self.artifacts
+    }
+
+    pub(super) const fn table(&self) -> &CaseTable {
+        &self.table
+    }
+
+    pub(super) fn replace_table(&mut self, table: CaseTable) {
+        self.table = table;
     }
 
     pub(super) fn awaited_checks(&self) -> Vec<AwaitedCheck> {

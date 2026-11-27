@@ -7,6 +7,13 @@ error: cannot construct `telar_core::trail::Entry` with struct literal syntax du
   |         ----------------------------- private field
   |
   = note: ...and other private fields `seq`, `batch_id`, `at`, `spec_version`, `provenance` and `fact` that were not provided
+help: you might have meant to use the `from_engine` associated function
+  |
+4 -     let entry = Entry {
+5 -         id: String::from("unchecked"),
+6 -     };
+4 +     let entry = Entry::from_engine(_, _, _, _, _);
+  |
 
 error[E0308]: mismatched types
  --> tests/trail_trust/direct_construct.rs:5:13
