@@ -12,6 +12,7 @@ use super::spec::{
     ProtocolSpec, RecordDataSource, RecordMode, RosterSpec, SeatBinding, SpecProblem,
     SpecProblemKind, StepBound, StepSpec,
 };
+use super::template::ParsedTemplate;
 use crate::seat::{ViewKind, ViewPolicy};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
@@ -401,6 +402,7 @@ fn convert_message(mid: &MessageKindName, raw: RawMessage) -> Result<MessageDecl
     Ok(MessageDecl {
         payload_schema: raw.payload.0,
         template: raw.template,
+        parsed_template: ParsedTemplate::uninitialized(),
         ack: AckDecl::None,
     })
 }
@@ -448,6 +450,7 @@ fn convert_protocol(
         children: unwrap_vec(raw.children),
         bounds,
         steps,
+        role_answer_shapes: BTreeMap::new(),
     })
 }
 

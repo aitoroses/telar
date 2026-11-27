@@ -6,6 +6,7 @@ use super::ids::{
 use super::jcs::{ExactJson, parse_exact_json};
 use super::json_schema::JsonInteger;
 use super::schema::TypeSchema;
+use super::template::ParsedTemplate;
 use crate::seat::ViewPolicy;
 use core::fmt;
 use core::num::NonZeroU64;
@@ -20,6 +21,7 @@ pub enum SpecProblemKind {
     UnknownReference,
     UnboundedCycle,
     InvalidGraph,
+    AmbiguousRoleDebtShape,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +114,7 @@ pub enum AckDecl {
 pub struct MessageDecl {
     pub payload_schema: SchemaName,
     pub template: String,
+    pub parsed_template: ParsedTemplate,
     pub ack: AckDecl,
 }
 
@@ -278,6 +281,49 @@ pub struct EngineManagedFieldPolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmittedRoleAnswerShape {
+    shape: SchemaName,
+    variant_steps: BTreeMap<String, StepName>,
+    catch_all_step: Option<StepName>,
+}
+
+impl AdmittedRoleAnswerShape {
+    pub(super) const fn new(
+        shape: SchemaName,
+        variant_steps: BTreeMap<String, StepName>,
+        catch_all_step: Option<StepName>,
+    ) -> Self {
+        Self {
+            shape,
+            variant_steps,
+            catch_all_step,
+        }
+    }
+
+    #[must_use]
+    pub const fn shape(&self) -> &SchemaName {
+        &self.shape
+    }
+
+    #[must_use]
+    pub fn step_for_variant(&self, variant: &str) -> Option<&StepName> {
+        self.variant_steps.get(variant)
+    }
+
+    #[must_use]
+    pub const fn catch_all_step(&self) -> Option<&StepName> {
+        self.catch_all_step.as_ref()
+    }
+
+    #[must_use]
+    pub const fn variant_steps(&self) -> &BTreeMap<String, StepName> {
+        &self.variant_steps
+    }
+}
+
+pub type RoleAnswerShapeMap = BTreeMap<(StateName, RoleName), AdmittedRoleAnswerShape>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolSpec {
     pub states: Vec<StateName>,
     pub start: StateName,
@@ -290,6 +336,7 @@ pub struct ProtocolSpec {
     pub children: Vec<ProtocolName>,
     pub bounds: BTreeMap<BoundName, BoundSpec>,
     pub steps: Vec<StepSpec>,
+    pub role_answer_shapes: RoleAnswerShapeMap,
 }
 
 impl ProtocolSpec {
@@ -404,6 +451,23 @@ impl CasesSpec {
             protocols: parts.protocols,
             canonical_cases_json: parts.canonical_cases_json,
             cases_hash: parts.cases_hash,
+        }
+    }
+
+    pub(super) fn finalize_t5a(
+        &mut self,
+        templates: BTreeMap<MessageKindName, ParsedTemplate>,
+        role_shapes: BTreeMap<ProtocolName, RoleAnswerShapeMap>,
+    ) {
+        for (mid, parsed) in templates {
+            if let Some(msg) = self.messages.get_mut(&mid) {
+                msg.parsed_template = parsed;
+            }
+        }
+        for (pname, shapes) in role_shapes {
+            if let Some(proto) = self.protocols.get_mut(&pname) {
+                proto.role_answer_shapes = shapes;
+            }
         }
     }
 

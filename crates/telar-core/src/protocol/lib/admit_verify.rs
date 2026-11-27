@@ -1,13 +1,14 @@
+use super::admit_t5a::{verify_and_compile_messages, verify_protocol_t5a};
 use super::ids::{MessageKindName, ProtocolName, RoleName, SchemaName, StateName, StepName};
-use super::schema::{TypeSchema, find_schema_ref_issues};
+use super::schema::find_schema_ref_issues;
 use super::spec::{
-    AuthorizationTarget, CasesSpec, ChildrenCondition, EffectSpec, MessageDecl, NeedSpec,
-    ProtocolSpec, RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
+    AuthorizationTarget, CasesSpec, ChildrenCondition, EffectSpec, NeedSpec, ProtocolSpec,
+    RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(super) fn verify_semantics(
-    cases: &CasesSpec,
+    cases: &mut CasesSpec,
     roster: &RosterSpec,
     problems: &mut Vec<SpecProblem>,
 ) {
@@ -34,11 +35,18 @@ pub(super) fn verify_semantics(
     }
     verify_classes_and_checks(cases, problems);
     verify_actions_and_messages(cases, problems);
+    let templates = verify_and_compile_messages(cases, problems);
+    let mut role_shapes = BTreeMap::new();
     for (pname, proto) in cases.protocols() {
         verify_protocol(pname, proto, cases, problems);
+        let shapes = verify_protocol_t5a(pname, proto, cases, problems);
+        role_shapes.insert(pname.clone(), shapes);
     }
     for role in roster.seating.keys() {
         check_role_exists(cases, role, &format!("roster.seating.{role}"), problems);
+    }
+    if problems.is_empty() {
+        cases.finalize_t5a(templates, role_shapes);
     }
 }
 
@@ -128,34 +136,6 @@ fn verify_actions_and_messages(cases: &CasesSpec, problems: &mut Vec<SpecProblem
             &format!("messages.{mid}.payload"),
             problems,
         );
-        check_template_placeholders(mid, msg, cases.schemas(), problems);
-    }
-}
-
-fn check_template_placeholders(
-    mid: &MessageKindName,
-    msg: &MessageDecl,
-    schemas: &BTreeMap<SchemaName, TypeSchema>,
-    problems: &mut Vec<SpecProblem>,
-) {
-    let Some(TypeSchema::Struct { fields, .. }) = schemas.get(&msg.payload_schema) else {
-        return;
-    };
-    let mut rest = msg.template.as_str();
-    while let Some(pos) = rest.find("{{") {
-        let after = rest.get(pos.saturating_add(2)..).unwrap_or("");
-        let Some(end) = after.find("}}") else {
-            break;
-        };
-        let key = after.get(..end).unwrap_or("").trim();
-        if !key.is_empty() && !fields.contains_key(key) {
-            problems.push(SpecProblem::new(
-                &format!("messages.{mid}.template"),
-                format!("template references unknown payload field {key:?}"),
-                SpecProblemKind::UnknownReference,
-            ));
-        }
-        rest = after.get(end.saturating_add(2)..).unwrap_or("");
     }
 }
 
