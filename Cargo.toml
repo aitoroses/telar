@@ -55,6 +55,10 @@ dev = ["telar-scratch"]
 normal = ["rusqlite", "serde_json", "telar-core", "telar-powers"]
 dev = ["rusqlite", "serde_json", "telar-scratch"]
 
+[workspace.metadata.dependencies.telar-scenario]
+normal = ["serde_json", "telar-core", "telar-powers"]
+dev = ["serde_json", "telar-scratch"]
+
 [workspace.metadata.dependencies.telar-scratch]
 normal = ["tempfile"]
 dev = []

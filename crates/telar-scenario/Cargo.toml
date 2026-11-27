@@ -1,0 +1,19 @@
+[package]
+name = "telar-scenario"
+version = "0.1.0"
+description = "Loader, preflight, matcher, and runner for telar.scenario/1."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+telar-core.workspace = true
+telar-powers.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+telar-scratch.workspace = true
+
+[lints]
+workspace = true
