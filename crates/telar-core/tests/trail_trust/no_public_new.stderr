@@ -1,0 +1,8 @@
+error[E0599]: no associated function or constant named `new` found for struct `telar_core::trail::Entry` in the current scope
+ --> tests/trail_trust/no_public_new.rs:4:20
+  |
+4 |     let _ = Entry::new;
+  |                    ^^^ associated function or constant not found in `telar_core::trail::Entry`
+  |
+help: there is a method `ne` with a similar name
+ --> $RUST/core/src/cmp.rs
