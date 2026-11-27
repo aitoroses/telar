@@ -583,6 +583,22 @@
           "items": { "$ref": "#/$defs/identifier" }
         },
         "data": { "$ref": "#/$defs/identifier" },
+        "openData": {
+          "$ref": "#/$defs/identifier",
+          "description": "Optional schema of caller-initializable fields for standalone open (T5a). When present, standalone open rejects any field outside openData and initializes engineManagedFields from defaults."
+        },
+        "engineManagedFields": {
+          "type": "object",
+          "description": "Fields owned strictly by engine effects (T5a); forbidden on standalone open.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "default": {},
+              "allowFromParentEffect": { "type": "boolean" }
+            }
+          }
+        },
         "predecessorField": {
           "type": "string",
           "minLength": 1,

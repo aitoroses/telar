@@ -131,6 +131,26 @@ Enumeration (`debts`, `seat_debts`) and payment (`answer`) use the **exact same 
    - Paying ANY legitimate variant in that debt (`UserReply` OR `ResolveDecision`) takes its matching step out of `waiting-on-you` and **discharges the entire `waiting-on-you-answer` debt** for `user`.
 3. **Scoped seat projection (`seat_debts(seat_id)`)**: emits every `OpenDebt` for cases where `seat_eligible_for_case(seat, case)` AND `debt.role == seat.role`.
 
+### Case-Open Data Admission (`openData` vs `engineManagedFields`, F2)
+
+Protocols declare which fields callers may initialize (`openData`) versus fields owned strictly by engine effects (`engineManagedFields`, each with optional `default` and `allowFromParentEffect: bool`). `Fact::CaseOpened` distinguishes standalone opens from checked child effects via `OpenOrigin`:
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenOrigin {
+    External,
+    ChildEffect { parent_case_id: CaseId, parent_step: StepName },
+}
+```
+
+- **Standalone `open` (`OpenOrigin::External`)**:
+  1. Validates caller `data` strictly against `protocol.open_data` (when declared) and rejects ANY key listed in `protocol.engine_managed_fields` (`ErrorCode::ForbiddenInitialField`, zero facts written).
+  2. Initializes every `engine_managed_fields` entry with a declared `default` (for example, `decisions: []`, `governingDecisions: []`), leaving entries without a default (`pendingOperation`, `pendingDecisionClass`, `escalationQuestion`) absent, then validates the complete object against `protocol.data_schema`.
+- **Checked `open-child` effect (`OpenOrigin::ChildEffect`)**:
+  1. Evaluates `dataMap` strictly from the parent transition's declared `open-child` effect (`$field`, `$answer`, `$literal`).
+  2. Rejects any `engine_managed_fields` key whose `allowFromParentEffect` is not `true` (so `governingDecisions` and `escalationQuestion` are legal from a checked parent effect, whereas `decisions`, `pendingOperation`, and `pendingDecisionClass` can never be seeded even by `open-child`).
+  3. Emits `CaseOpened { ..., parent: Some(parent_case_id), origin: ChildEffect { parent_case_id, parent_step }, data }` inside the parent transition's causal `batch_id`.
+
 ### Authorization and Refusal Precedence (`telar_core::case`, F2)
 
 Caller role is derived strictly from `seat.role`. Authorization class comes strictly from the protocol step's declared `NeedSpec::Authorization`:
@@ -164,7 +184,7 @@ All T5a facts extend `telar_core::trail::Fact`, carry `batch_id` and pinned `spe
 
 | Fact Kind | Key Fields | Replay Evidence Check (F18) |
 |---|---|---|
-| `case-opened` | `case_id, protocol, parent?, for_role?, scope?, data` | Pins `spec_version`; checks `protocol` & `data_schema` |
+| `case-opened` | `case_id, protocol, parent?, for_role?, scope?, origin, data` | Pins `spec_version`; checks `protocol` & `data_schema`; if `origin == External`, verifies every `engine_managed_fields` entry equals its declared `default` (or is absent) (`ReplayError::ForbiddenInitialField`); if `origin == ChildEffect { parent_case_id, parent_step }`, verifies the same causal `batch_id` contains a justified `StepTaken` for `(parent_case_id, parent_step)` whose declared `open-child` effect evaluates to the exact recorded `data` (`ReplayError::UnjustifiedChildOpen`) |
 | `seat-bound` | `seat_id, role, binding` | Checks `role` exists; `All` allowed only if default view is `All` |
 | `seat-closed` | `seat_id` | Checks seat was `Active` |
 | `role-availability-changed` | `role, available, reason?` | Updates replayed availability map |
@@ -182,7 +202,11 @@ All T5a facts extend `telar_core::trail::Fact`, carry `batch_id` and pinned `spe
 
 ## 5. Test Seam (T5a Proofs)
 
-1. **Authorization & refusal precedence matrix (F2)**: wrong-role (`WRONG_ROLE`), reserved operation routed via delegated choice (`INVALID_ANSWER_SHAPE`), delegated `ResolveDecision` on a `money`-derived pending debt while away (`UNAUTHORIZED_CLASS`), direct `DecideSpend` while away (`UNAUTHORIZED_CLASS`), delegated `ResolveDecision` on a `decide-as-user`-derived debt while away (succeeds), and authenticated `user` resolving `money` (succeeds).
+1. **Authorization, open-data guard, & refusal precedence matrix (F2)**:
+   - Standalone `open` on `conversation` supplying `decisions` (forged `ApproveSpend` approval) or `pendingOperation`/`pendingDecisionClass` -> refused (`FORBIDDEN_INITIAL_FIELD`), zero facts emitted.
+   - Standalone `open` on `outcome` supplying `governingDecisions` -> refused (`FORBIDDEN_INITIAL_FIELD`), zero facts emitted.
+   - Replay tamper tests: persisted `CaseOpened { origin: External }` containing a seeded decision fails with `ReplayError::ForbiddenInitialField`; persisted `CaseOpened { origin: ChildEffect }` without a matching causal parent `StepTaken` fails with `ReplayError::UnjustifiedChildOpen`.
+   - Wrong-role (`WRONG_ROLE`), reserved operation routed via delegated choice (`INVALID_ANSWER_SHAPE`), delegated `ResolveDecision` on a `money`-derived pending debt while away (`UNAUTHORIZED_CLASS`), direct `DecideSpend` while away (`UNAUTHORIZED_CLASS`), delegated `ResolveDecision` on a `decide-as-user`-derived debt while away (succeeds), and authenticated `user` resolving `money` (succeeds).
 2. **Unified debt enumeration and discharge proof (F21)**: in `waiting-on-you`, assert `debts["$c"]["user"]` is ONE exact debt `{ shape: "waiting-on-you-answer", variants: ["ResolveDecision", "UserReply"] }`; prove paying `UserReply` discharges the debt cleanly on conversation A and paying `ResolveDecision` discharges the debt cleanly on conversation B.
 3. **Unified seat scope enforcement (F16)**: wrong-scope and wrong-case lead seats see zero debts for `$o_beta` AND receive `SEAT_NOT_ELIGIBLE` when submitting answers; `$lead_beta` sees the debt and pays cleanly.
 4. **Bound limit in `closing` with open child + per-scope `byField` bounds (F8, F9)**: `alpha = 2` exhausts `reopen-close` in `closing` with open child -> `chief-of-staff` pays `BoundResolution::Hold` -> child closes -> parent closes; `beta = 50` passes exchange 3.
