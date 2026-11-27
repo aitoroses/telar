@@ -1,5 +1,6 @@
 mod ids;
 mod jcs;
+mod json_schema;
 
 pub use self::ids::{
     ActionId, CaseId, CasesHash, CheckId, ClassName, HashError, IdError, MessageKindName,
@@ -10,3 +11,4 @@ pub use self::ids::{
 pub use self::jcs::{
     CanonicalError, StrictJsonError, canonicalize_json, parse_strict_json, sha256_hex,
 };
+pub use self::json_schema::{JsonSchemaError, validate_json_schema};
