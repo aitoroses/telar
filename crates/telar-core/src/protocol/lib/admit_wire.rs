@@ -1,6 +1,6 @@
 use super::ids::{
-    ActionId, CheckId, ClassName, IdError, MessageKindName, ProtocolName, RoleName, SchemaName,
-    StateName, StepName,
+    ActionId, CasesHash, CheckId, ClassName, IdError, MessageKindName, ProtocolName, RoleName,
+    RosterHash, SchemaName, StateName, StepName,
 };
 use super::json_schema::json_number_u64;
 use super::schema::decode_type_schema;
@@ -23,11 +23,9 @@ trait FromWire: Sized {
 }
 
 macro_rules! impl_from_wire {
-    ($($ty:ty),* $(,)?) => {
-        $(impl FromWire for $ty {
-            fn from_wire(raw: String) -> Result<Self, IdError> { Self::new(raw) }
-        })*
-    };
+    ($($ty:ty),* $(,)?) => { $(impl FromWire for $ty {
+        fn from_wire(raw: String) -> Result<Self, IdError> { Self::new(raw) }
+    })* };
 }
 
 impl_from_wire!(
@@ -39,7 +37,7 @@ impl_from_wire!(
     RoleName,
     SchemaName,
     StateName,
-    StepName,
+    StepName
 );
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -59,6 +57,17 @@ fn unwrap_vec<T>(items: Vec<Wire<T>>) -> Vec<T> {
 
 fn map_wire<K: Ord, R, V>(raw: BTreeMap<Wire<K>, R>, f: impl Fn(R) -> V) -> BTreeMap<K, V> {
     raw.into_iter().map(|(k, v)| (k.0, f(v))).collect()
+}
+
+type MapRes<K, V> = Result<BTreeMap<K, V>, Vec<SpecProblem>>;
+
+fn try_map_wire<K: Ord, R, V>(
+    raw: BTreeMap<Wire<K>, R>,
+    f: impl Fn(&K, R) -> Result<V, SpecProblem>,
+) -> MapRes<K, V> {
+    raw.into_iter()
+        .map(|(k, v)| f(&k.0, v).map(|val| (k.0, val)).map_err(|p| vec![p]))
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -81,18 +90,10 @@ pub(super) struct RawSpec {
     roster: RawRoster,
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum RawViewKind {
-    All,
-    Lineage,
-    Blind,
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawViewPolicy {
-    view: RawViewKind,
+    view: String,
     #[serde(default)]
     include_predecessor: bool,
 }
@@ -132,10 +133,10 @@ struct RawAction {
     reversible: bool,
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-enum RawAck {
-    None,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAck {
+    kind: String,
 }
 
 #[derive(Deserialize)]
@@ -200,13 +201,6 @@ struct RawBoundByField {
     values: BTreeMap<String, Number>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum RawChildCond {
-    Ended,
-    State,
-}
-
 #[derive(Deserialize)]
 #[serde(
     tag = "kind",
@@ -235,7 +229,7 @@ enum RawNeed {
     },
     Children {
         protocol: Option<Wire<ProtocolName>>,
-        condition: RawChildCond,
+        condition: String,
         state: Option<Wire<StateName>>,
         allow_empty: bool,
     },
@@ -248,13 +242,6 @@ enum RawNeed {
     },
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum RawRecordMode {
-    Set,
-    Append,
-}
-
 #[derive(Deserialize)]
 #[serde(
     tag = "kind",
@@ -264,7 +251,7 @@ enum RawRecordMode {
 )]
 enum RawEffect {
     RecordData {
-        mode: RawRecordMode,
+        mode: String,
         target_field: String,
         from_answer_field: Option<String>,
         value: Option<RawArgValue>,
@@ -299,20 +286,12 @@ enum RawArgValue {
     Literal(Value),
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum RawEffort {
-    Low,
-    Medium,
-    High,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawFallbackSeatBinding {
     provider: String,
     model: String,
-    effort: RawEffort,
+    effort: String,
 }
 
 #[derive(Deserialize)]
@@ -320,7 +299,7 @@ struct RawFallbackSeatBinding {
 struct RawSeatBinding {
     provider: String,
     model: String,
-    effort: RawEffort,
+    effort: String,
     fallback: Option<RawFallbackSeatBinding>,
 }
 
@@ -342,28 +321,15 @@ pub(super) type BuiltSpec = (CasesSpec, RosterSpec);
 pub(super) fn convert_raw_spec(
     raw: RawSpec,
     canonical_cases_json: String,
-    cases_hash: super::ids::CasesHash,
+    cases_hash: CasesHash,
     canonical_roster_json: String,
-    roster_hash: super::ids::RosterHash,
+    roster_hash: RosterHash,
 ) -> Result<BuiltSpec, Vec<SpecProblem>> {
-    let schemas = raw
-        .schemas
-        .into_iter()
-        .map(|(k, v)| {
-            decode_type_schema(&v)
-                .map(|s| (k.0.clone(), s))
-                .map_err(|e| vec![wire_err(&format!("schemas.{}", k.0), e)])
-        })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
-    let protocols = raw
-        .protocols
-        .into_iter()
-        .map(|(k, v)| {
-            convert_protocol(&k.0, v)
-                .map(|p| (k.0, p))
-                .map_err(|p| vec![p])
-        })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let schemas = try_map_wire(raw.schemas, |k, v| {
+        decode_type_schema(&v).map_err(|e| wire_err(&format!("schemas.{k}"), e))
+    })?;
+    let protocols = try_map_wire(raw.protocols, convert_protocol)?;
+    let messages = try_map_wire(raw.messages, convert_message)?;
     let cases = CasesSpec::from_parts(CasesSpecParts {
         name: raw.name,
         governed_by: raw.governed_by.0,
@@ -374,7 +340,7 @@ pub(super) fn convert_raw_spec(
             input_schema: c.input.0,
         }),
         actions: map_wire(raw.actions, convert_action),
-        messages: map_wire(raw.messages, convert_message),
+        messages,
         root: raw.root.0,
         protocols,
         canonical_cases_json,
@@ -391,11 +357,11 @@ pub(super) fn convert_raw_spec(
     Ok((cases, roster))
 }
 
-const fn convert_view_policy(raw: &RawViewPolicy) -> ViewPolicy {
-    let kind = match raw.view {
-        RawViewKind::All => ViewKind::All,
-        RawViewKind::Lineage => ViewKind::Lineage,
-        RawViewKind::Blind => ViewKind::Blind,
+fn convert_view_policy(raw: &RawViewPolicy) -> ViewPolicy {
+    let kind = match raw.view.as_str() {
+        "lineage" => ViewKind::Lineage,
+        "blind" => ViewKind::Blind,
+        _ => ViewKind::All,
     };
     let policy = ViewPolicy::new(kind);
     if raw.include_predecessor {
@@ -432,13 +398,18 @@ fn convert_action(raw: RawAction) -> ActionDecl {
     }
 }
 
-fn convert_message(raw: RawMessage) -> MessageDecl {
-    let RawAck::None = raw.ack;
-    MessageDecl {
+fn convert_message(mid: &MessageKindName, raw: RawMessage) -> Result<MessageDecl, SpecProblem> {
+    if raw.ack.kind != "none" {
+        return Err(wire_err(
+            &format!("messages.{mid}.ack.kind"),
+            "expected \"none\"",
+        ));
+    }
+    Ok(MessageDecl {
         payload_schema: raw.payload.0,
         template: raw.template,
         ack: AckDecl::None,
-    }
+    })
 }
 
 fn convert_protocol(pname: &ProtocolName, raw: RawProtocol) -> Result<ProtocolSpec, SpecProblem> {
@@ -593,7 +564,7 @@ fn convert_need(raw: RawNeed, npath: &str) -> Result<NeedSpec, SpecProblem> {
             allow_empty,
         } => Ok(NeedSpec::Children {
             protocol: protocol.map(|w| w.0),
-            condition: convert_child_cond(condition, state, npath)?,
+            condition: convert_child_cond(&condition, state, npath)?,
             allow_empty,
         }),
         RawNeed::Message {
@@ -625,18 +596,22 @@ fn convert_auth(
 }
 
 fn convert_child_cond(
-    cond: RawChildCond,
+    cond: &str,
     state: Option<Wire<StateName>>,
     npath: &str,
 ) -> Result<ChildrenCondition, SpecProblem> {
     match cond {
-        RawChildCond::Ended => Ok(ChildrenCondition::Ended),
-        RawChildCond::State => state.map(|s| ChildrenCondition::State(s.0)).ok_or_else(|| {
+        "ended" => Ok(ChildrenCondition::Ended),
+        "state" => state.map(|s| ChildrenCondition::State(s.0)).ok_or_else(|| {
             wire_err(
                 &format!("{npath}.state"),
                 "children condition \"state\" requires field \"state\"",
             )
         }),
+        other => Err(wire_err(
+            &format!("{npath}.condition"),
+            format!("invalid children condition {other:?}"),
+        )),
     }
 }
 
@@ -648,7 +623,7 @@ fn convert_effect(raw: RawEffect) -> Result<EffectSpec, SpecProblem> {
             from_answer_field,
             value,
             value_map,
-        } => convert_record_data(mode, target_field, from_answer_field, value, value_map),
+        } => convert_record_data(&mode, target_field, from_answer_field, value, value_map),
         RawEffect::OpenChild {
             protocol,
             for_role,
@@ -677,15 +652,16 @@ fn convert_effect(raw: RawEffect) -> Result<EffectSpec, SpecProblem> {
 }
 
 fn convert_record_data(
-    mode: RawRecordMode,
+    mode: &str,
     target_field: String,
     from_answer_field: Option<String>,
     value: Option<RawArgValue>,
     value_map: Option<BTreeMap<String, RawArgValue>>,
 ) -> Result<EffectSpec, SpecProblem> {
-    let mode = match mode {
-        RawRecordMode::Set => RecordMode::Set,
-        RawRecordMode::Append => RecordMode::Append,
+    let mode = if mode == "append" {
+        RecordMode::Append
+    } else {
+        RecordMode::Set
     };
     let source = if let Some(field) = from_answer_field {
         RecordDataSource::FromAnswerField(field)
@@ -703,11 +679,11 @@ fn convert_record_data(
     })
 }
 
-const fn convert_effort(effort: RawEffort) -> EffortLevel {
+fn convert_effort(effort: &str) -> EffortLevel {
     match effort {
-        RawEffort::Low => EffortLevel::Low,
-        RawEffort::Medium => EffortLevel::Medium,
-        RawEffort::High => EffortLevel::High,
+        "low" => EffortLevel::Low,
+        "high" => EffortLevel::High,
+        _ => EffortLevel::Medium,
     }
 }
 
@@ -715,11 +691,11 @@ fn convert_seat_binding(raw: RawSeatBinding) -> SeatBinding {
     SeatBinding {
         provider: raw.provider,
         model: raw.model,
-        effort: convert_effort(raw.effort),
+        effort: convert_effort(&raw.effort),
         fallback: raw.fallback.map(|fb| FallbackSeatBinding {
             provider: fb.provider,
             model: fb.model,
-            effort: convert_effort(fb.effort),
+            effort: convert_effort(&fb.effort),
         }),
     }
 }
