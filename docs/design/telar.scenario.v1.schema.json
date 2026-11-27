@@ -164,7 +164,7 @@
             "parent": { "type": "string", "minLength": 1 },
             "forRole": { "type": "string", "minLength": 1 },
             "scope": { "type": "string", "minLength": 1 },
-            "index": { "type": "integer", "default": -1 }
+            "index": { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991, "default": -1 }
           }
         },
         {
@@ -176,7 +176,7 @@
             "role": { "type": "string", "minLength": 1 },
             "case": { "type": "string", "minLength": 1 },
             "scope": { "type": "string", "minLength": 1 },
-            "index": { "type": "integer", "default": -1 }
+            "index": { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991, "default": -1 }
           }
         }
       ]
@@ -332,7 +332,7 @@
           "properties": {
             "kind": { "const": "clock" },
             "at": { "$ref": "#/$defs/isoTimestamp" },
-            "advanceMs": { "type": "integer", "minimum": 0 }
+            "advanceMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
           }
         },
         {
@@ -419,7 +419,7 @@
       "required": ["match", "equals"],
       "properties": {
         "match": { "$ref": "#/$defs/jsonObject" },
-        "equals": { "type": "integer", "minimum": 0 }
+        "equals": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
       }
     },
     "trailExpect": {

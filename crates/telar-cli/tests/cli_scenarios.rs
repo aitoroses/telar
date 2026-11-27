@@ -422,4 +422,103 @@ mod tests {
                 .stderr(contains("steps[0].bind"));
         }
     }
+
+    #[test]
+    fn f14_integer_cap_enforced_at_cli_scenario_seam() {
+        let dir = scratch("cli-f14").unwrap();
+        let write_bound = |name: &str, raw_max: &str| {
+            let mut scen = inlined_gated();
+            scen["spec"]["protocols"]["release"]["steps"][0]["bound"] =
+                json!({ "max": 777, "onLimit": "owner" });
+            let p = dir.join(name);
+            fs::write(&p, scen.to_string().replace("777", raw_max)).unwrap();
+            p.to_str().unwrap().to_owned()
+        };
+        for (name, val) in [
+            ("bound-a.json", "9007199254740992.0"),
+            ("bound-b.json", "9007199254740993.0"),
+        ] {
+            let p = write_bound(name, val);
+            telar_cmd()
+                .args(["check", "scenario", &p])
+                .assert()
+                .code(1)
+                .stderr(contains("spec.protocols.release.steps[0].bound.max"));
+        }
+        let ok_p = write_bound("bound-max.json", "9007199254740991");
+        telar_cmd()
+            .args(["check", "scenario", &ok_p])
+            .assert()
+            .code(0)
+            .stdout(contains("VALID"));
+        telar_cmd()
+            .args(["scenario", "run", &ok_p])
+            .assert()
+            .code(2)
+            .stderr(contains("UNSUPPORTED"))
+            .stderr(contains("step.bound"));
+    }
+
+    fn write_bind_step(dir: &Path, name: &str, bind: &Value) -> String {
+        let mut scen = inlined_gated();
+        scen["steps"] = json!([{
+            "input": { "kind": "open", "protocol": "release", "data": { "version": "1.0.0" }, "as": "r1" },
+            "bind": bind
+        }]);
+        write_json(dir, name, &scen)
+    }
+
+    #[test]
+    fn f15_same_step_bind_cycles_rejected_and_acyclic_forward_refs_kept() {
+        let dir = scratch("cli-f15").unwrap();
+        let self_p = write_bind_step(
+            &dir,
+            "self.json",
+            &json!({ "self": { "kind": "case", "protocol": "release", "parent": "$self" } }),
+        );
+        telar_cmd()
+            .args(["check", "scenario", &self_p])
+            .assert()
+            .code(1)
+            .stderr(contains("steps[0].bind.self.parent"));
+        let mutual_p = write_bind_step(
+            &dir,
+            "mutual.json",
+            &json!({
+                "a": { "kind": "case", "protocol": "release", "parent": "$b" },
+                "b": { "kind": "case", "protocol": "release", "parent": "$a" }
+            }),
+        );
+        for args in [
+            ["check", "scenario", &mutual_p],
+            ["scenario", "run", &mutual_p],
+        ] {
+            telar_cmd()
+                .args(args)
+                .assert()
+                .code(1)
+                .stderr(contains("steps[0].bind.a.parent"))
+                .stderr(contains("steps[0].bind.b.parent"));
+        }
+        let fwd_p = write_bind_step(
+            &dir,
+            "fwd.json",
+            &json!({
+                "a-child": { "kind": "case", "protocol": "release", "parent": "$z-parent" },
+                "z-parent": { "kind": "case", "protocol": "release", "parent": "$r1" },
+                "a-seat": { "kind": "seat", "role": "owner", "case": "$z-parent" }
+            }),
+        );
+        telar_cmd()
+            .args(["check", "scenario", &fwd_p])
+            .assert()
+            .code(0)
+            .stdout(contains("VALID"));
+        telar_cmd()
+            .args(["scenario", "run", &fwd_p])
+            .assert()
+            .code(2)
+            .stderr(contains("UNSUPPORTED"))
+            .stderr(contains("steps[0].bind"));
+    }
 }

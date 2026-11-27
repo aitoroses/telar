@@ -13,7 +13,6 @@ use super::spec::{
     SpecProblemKind, StepSpec,
 };
 use crate::seat::{ViewKind, ViewPolicy};
-use core::num::NonZeroU64;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -513,17 +512,10 @@ fn convert_bound(exact: &ExactJson, bpath: &str) -> Result<BoundSpec, SpecProble
 }
 
 fn parse_bound_limit(raw: Option<&ExactJson>, path: &str) -> Result<BoundLimit, SpecProblem> {
-    let err = || wire_err(path, "bound must be a positive integer");
+    let err = || wire_err(path, "bound must be a positive safe integer");
     let num = raw.and_then(ExactJson::as_number).ok_or_else(err)?;
     let int = JsonInteger::from_number(num).ok_or_else(err)?;
-    if let Some(u) = int.to_u64() {
-        return NonZeroU64::new(u)
-            .map(BoundLimit::U64)
-            .ok_or_else(|| wire_err(path, "bound must be >= 1"));
-    }
-    int.is_positive()
-        .then(|| BoundLimit::ExceedsU64(num.as_str().to_owned()))
-        .ok_or_else(err)
+    BoundLimit::from_json_integer(int).ok_or_else(|| wire_err(path, "bound must be >= 1"))
 }
 
 fn convert_arg(raw: RawArgValue) -> ArgValue {

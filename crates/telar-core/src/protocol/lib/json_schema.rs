@@ -21,14 +21,17 @@ impl JsonSchemaError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JsonInteger(ExactInt);
+const MAX_SAFE_INT_U64: u64 = 9_007_199_254_740_991;
+const MAX_SAFE_INT_I64: i64 = 9_007_199_254_740_991;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct JsonInteger(i64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExactInt {
-    U64(u64),
-    PositiveOverflow,
-    Negative,
+enum ParsedInt {
+    Safe(i64),
+    OutOfRange,
+    NotInteger,
 }
 
 enum ExpShift {
@@ -38,9 +41,15 @@ enum ExpShift {
 }
 
 impl JsonInteger {
+    pub const MIN: i64 = -MAX_SAFE_INT_I64;
+    pub const MAX: u64 = MAX_SAFE_INT_U64;
+
     #[must_use]
     pub fn from_number(num: &JsonNumber) -> Option<Self> {
-        parse_exact_int(num.as_str()).map(Self)
+        match parse_exact_int(num.as_str()) {
+            ParsedInt::Safe(val) => Some(Self(val)),
+            ParsedInt::OutOfRange | ParsedInt::NotInteger => None,
+        }
     }
 
     #[must_use]
@@ -49,22 +58,23 @@ impl JsonInteger {
     }
 
     #[must_use]
-    pub const fn to_u64(self) -> Option<u64> {
-        if let ExactInt::U64(u) = self.0 {
-            Some(u)
-        } else {
-            None
-        }
+    pub const fn as_i64(self) -> i64 {
+        self.0
+    }
+
+    #[must_use]
+    pub fn to_u64(self) -> Option<u64> {
+        u64::try_from(self.0).ok()
     }
 
     #[must_use]
     pub fn to_usize(self) -> Option<usize> {
-        self.to_u64().and_then(|u| usize::try_from(u).ok())
+        usize::try_from(self.0).ok()
     }
 
     #[must_use]
     pub const fn is_positive(self) -> bool {
-        matches!(self.0, ExactInt::U64(1..) | ExactInt::PositiveOverflow)
+        self.0 > 0
     }
 }
 
@@ -73,9 +83,15 @@ impl FromStr for JsonInteger {
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         let num = JsonNumber::parse(raw)?;
-        Self::from_number(&num).ok_or_else(|| StrictJsonError::Invalid {
-            message: format!("JSON number `{raw}` is not an exact integer"),
-        })
+        match parse_exact_int(num.as_str()) {
+            ParsedInt::Safe(val) => Ok(Self(val)),
+            ParsedInt::OutOfRange => Err(StrictJsonError::Invalid {
+                message: format!("JSON integer `{raw}` exceeds safe range +/-{MAX_SAFE_INT_U64}"),
+            }),
+            ParsedInt::NotInteger => Err(StrictJsonError::Invalid {
+                message: format!("JSON number `{raw}` is not an exact integer"),
+            }),
+        }
     }
 }
 
@@ -101,22 +117,18 @@ fn parse_exp(raw: Option<&str>) -> ExpShift {
     }
 }
 
-fn digits_to_u64(
+fn digits_to_safe_u64(
     int_part: &str,
     frac_part: &str,
     first_nz: usize,
     sig_len: usize,
     scale: i128,
-) -> ExactInt {
-    let Ok(sig_i) = i128::try_from(sig_len) else {
-        return ExactInt::PositiveOverflow;
-    };
-    if scale > 20 || sig_i.checked_add(scale).is_none_or(|total| total > 20) {
-        return ExactInt::PositiveOverflow;
+) -> Option<u64> {
+    let sig_i = i128::try_from(sig_len).ok()?;
+    if scale > 16 || sig_i.checked_add(scale).is_none_or(|total| total > 16) {
+        return None;
     }
-    let Ok(zeros) = usize::try_from(scale) else {
-        return ExactInt::PositiveOverflow;
-    };
+    let zeros = usize::try_from(scale).ok()?;
     let mut acc: u64 = 0;
     for byte in int_part
         .bytes()
@@ -124,32 +136,16 @@ fn digits_to_u64(
         .skip(first_nz)
         .take(sig_len)
     {
-        let Some(digit) = byte.checked_sub(b'0') else {
-            return ExactInt::PositiveOverflow;
-        };
-        let Some(next) = acc
-            .checked_mul(10)
-            .and_then(|v| v.checked_add(u64::from(digit)))
-        else {
-            return ExactInt::PositiveOverflow;
-        };
-        acc = next;
+        let digit = byte.checked_sub(b'0')?;
+        acc = acc.checked_mul(10)?.checked_add(u64::from(digit))?;
     }
     for _ in 0..zeros {
-        let Some(next) = acc.checked_mul(10) else {
-            return ExactInt::PositiveOverflow;
-        };
-        acc = next;
+        acc = acc.checked_mul(10)?;
     }
-    ExactInt::U64(acc)
+    (acc <= MAX_SAFE_INT_U64).then_some(acc)
 }
 
-fn parse_exact_int(raw: &str) -> Option<ExactInt> {
-    let (neg, body) = raw.strip_prefix('-').map_or((false, raw), |r| (true, r));
-    let (mantissa, exp_raw) = body
-        .split_once(['e', 'E'])
-        .map_or((body, None), |(m, e)| (m, Some(e)));
-    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+fn scan_digits(int_part: &str, frac_part: &str) -> Option<(usize, usize, usize)> {
     let mut first_nz: Option<usize> = None;
     let mut last_nz: usize = 0;
     let mut total_len: usize = 0;
@@ -162,31 +158,51 @@ fn parse_exact_int(raw: &str) -> Option<ExactInt> {
             last_nz = idx;
         }
     }
-    let Some(first) = first_nz else {
-        return Some(ExactInt::U64(0));
-    };
-    let trailing_zeros = total_len.checked_sub(last_nz.checked_add(1)?)?;
-    let scale = match parse_exp(exp_raw) {
-        ExpShift::HugeNegative => return None,
-        ExpShift::HugePositive => {
-            return Some(if neg {
-                ExactInt::Negative
-            } else {
-                ExactInt::PositiveOverflow
-            });
+    Some((first_nz?, last_nz, total_len))
+}
+
+fn compute_scale(
+    exp_raw: Option<&str>,
+    frac_len: usize,
+    trailing_zeros: usize,
+) -> Option<Result<i128, ()>> {
+    match parse_exp(exp_raw) {
+        ExpShift::HugeNegative => None,
+        ExpShift::HugePositive => Some(Err(())),
+        ExpShift::Finite(exp) => {
+            let frac_i = i128::try_from(frac_len).ok()?;
+            let trail_i = i128::try_from(trailing_zeros).ok()?;
+            Some(Ok(exp.checked_sub(frac_i)?.checked_add(trail_i)?))
         }
-        ExpShift::Finite(exp) => exp
-            .checked_sub(i128::try_from(frac_part.len()).ok()?)?
-            .checked_add(i128::try_from(trailing_zeros).ok()?)?,
+    }
+}
+
+fn parse_exact_int(raw: &str) -> ParsedInt {
+    let (neg, body) = raw.strip_prefix('-').map_or((false, raw), |r| (true, r));
+    let (mantissa, exp_raw) = body
+        .split_once(['e', 'E'])
+        .map_or((body, None), |(m, e)| (m, Some(e)));
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let Some((first, last, total)) = scan_digits(int_part, frac_part) else {
+        return ParsedInt::Safe(0);
     };
-    if scale < 0 {
-        return None;
+    let trailing = total.saturating_sub(last.saturating_add(1));
+    let Some(scale) = compute_scale(exp_raw, frac_part.len(), trailing) else {
+        return ParsedInt::NotInteger;
+    };
+    match scale {
+        Ok(s) if s < 0 => ParsedInt::NotInteger,
+        Ok(s) => {
+            let sig_len = last.saturating_sub(first).saturating_add(1);
+            let Some(mag) = digits_to_safe_u64(int_part, frac_part, first, sig_len, s)
+                .and_then(|u| i64::try_from(u).ok())
+            else {
+                return ParsedInt::OutOfRange;
+            };
+            ParsedInt::Safe(if neg { mag.saturating_neg() } else { mag })
+        }
+        Err(()) => ParsedInt::OutOfRange,
     }
-    if neg {
-        return Some(ExactInt::Negative);
-    }
-    let sig_len = last_nz.checked_sub(first)?.checked_add(1)?;
-    Some(digits_to_u64(int_part, frac_part, first, sig_len, scale))
 }
 
 #[derive(Clone, Copy)]
@@ -318,7 +334,16 @@ fn check_type_constraint(
             if matches_type(value, expected) {
                 return true;
             }
-            errors.push(JsonSchemaError::new(path, format!("expected {expected}")));
+            let msg = if expected == "integer"
+                && value
+                    .as_number()
+                    .is_some_and(|n| matches!(parse_exact_int(n.as_str()), ParsedInt::OutOfRange))
+            {
+                format!("integer exceeds safe range +/-{MAX_SAFE_INT_U64}")
+            } else {
+                format!("expected {expected}")
+            };
+            errors.push(JsonSchemaError::new(path, msg));
             false
         }
         Value::Array(types) => {
