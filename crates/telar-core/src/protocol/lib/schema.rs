@@ -37,6 +37,8 @@ pub enum TypeSchema {
         integer: bool,
         min: Option<f64>,
         max: Option<f64>,
+        exclusive_min: Option<f64>,
+        exclusive_max: Option<f64>,
     },
     Boolean {
         brand: Option<String>,
@@ -140,6 +142,10 @@ enum RawTypeSchema {
         integer: bool,
         min: Option<f64>,
         max: Option<f64>,
+        #[serde(rename = "exclusiveMin")]
+        exclusive_min: Option<f64>,
+        #[serde(rename = "exclusiveMax")]
+        exclusive_max: Option<f64>,
     },
     Boolean {
         brand: Option<String>,
@@ -190,11 +196,15 @@ fn convert_raw_schema(raw: RawTypeSchema) -> Result<TypeSchema, String> {
             integer,
             min,
             max,
+            exclusive_min,
+            exclusive_max,
         } => Ok(TypeSchema::Number {
             brand,
             integer,
             min,
             max,
+            exclusive_min,
+            exclusive_max,
         }),
         RawTypeSchema::Boolean { brand } => Ok(TypeSchema::Boolean { brand }),
         RawTypeSchema::Literal { value } => convert_literal(value),
@@ -203,22 +213,7 @@ fn convert_raw_schema(raw: RawTypeSchema) -> Result<TypeSchema, String> {
             item: Box::new(convert_raw_schema(*item)?),
             non_empty,
         }),
-        RawTypeSchema::Struct { fields, validator } => {
-            let mut out = BTreeMap::new();
-            for (name, field) in fields {
-                out.insert(
-                    name,
-                    FieldSchema {
-                        schema: convert_raw_schema(field.schema)?,
-                        optional: field.optional,
-                    },
-                );
-            }
-            Ok(TypeSchema::Struct {
-                fields: out,
-                validator,
-            })
-        }
+        RawTypeSchema::Struct { fields, validator } => convert_raw_struct(fields, validator),
         RawTypeSchema::Union { tag, variants } => {
             let mut out = BTreeMap::new();
             for (name, variant) in variants {
@@ -230,6 +225,26 @@ fn convert_raw_schema(raw: RawTypeSchema) -> Result<TypeSchema, String> {
             .map(TypeSchema::Ref)
             .map_err(|e| e.to_string()),
     }
+}
+
+fn convert_raw_struct(
+    fields: BTreeMap<String, RawFieldSchema>,
+    validator: Option<String>,
+) -> Result<TypeSchema, String> {
+    let mut out = BTreeMap::new();
+    for (name, field) in fields {
+        out.insert(
+            name,
+            FieldSchema {
+                schema: convert_raw_schema(field.schema)?,
+                optional: field.optional,
+            },
+        );
+    }
+    Ok(TypeSchema::Struct {
+        fields: out,
+        validator,
+    })
 }
 
 fn convert_literal(value: Value) -> Result<TypeSchema, String> {
@@ -423,7 +438,12 @@ fn check_val(
 
 fn check_num_val(schema: &TypeSchema, value: &Value, path: &str, errors: &mut Vec<ValueError>) {
     let TypeSchema::Number {
-        integer, min, max, ..
+        integer,
+        min,
+        max,
+        exclusive_min,
+        exclusive_max,
+        ..
     } = schema
     else {
         return;
@@ -444,6 +464,12 @@ fn check_num_val(schema: &TypeSchema, value: &Value, path: &str, errors: &mut Ve
     }
     if max.is_some_and(|hi| f > hi) {
         errors.push(ValueError::new(path, "number above maximum"));
+    }
+    if exclusive_min.is_some_and(|lo| f <= lo) {
+        errors.push(ValueError::new(path, "number must exceed exclusiveMin"));
+    }
+    if exclusive_max.is_some_and(|hi| f >= hi) {
+        errors.push(ValueError::new(path, "number must be below exclusiveMax"));
     }
 }
 

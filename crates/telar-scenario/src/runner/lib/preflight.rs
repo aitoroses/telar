@@ -79,41 +79,7 @@ fn preflight_protocol(
     proto: &ProtocolSpec,
     out: &mut Vec<UnsupportedFeature>,
 ) {
-    if proto.open_data.is_some() {
-        out.push(UnsupportedFeature::new(
-            format!("spec.protocols.{pname}.openData"),
-            "protocol.openData",
-            "openData guards are outside T2 (belongs to T5a)",
-        ));
-    }
-    if !proto.engine_managed_fields.is_empty() {
-        out.push(UnsupportedFeature::new(
-            format!("spec.protocols.{pname}.engineManagedFields"),
-            "protocol.engineManagedFields",
-            "engineManagedFields are outside T2 (belongs to T5a)",
-        ));
-    }
-    if !proto.role_views.is_empty() {
-        out.push(UnsupportedFeature::new(
-            format!("spec.protocols.{pname}.roleViews"),
-            "protocol.roleViews",
-            "role views are outside T2 (belongs to T5a)",
-        ));
-    }
-    if proto.predecessor_field.is_some() {
-        out.push(UnsupportedFeature::new(
-            format!("spec.protocols.{pname}.predecessorField"),
-            "protocol.predecessorField",
-            "predecessor views are outside T2 (belongs to T5a)",
-        ));
-    }
-    if !proto.children.is_empty() {
-        out.push(UnsupportedFeature::new(
-            format!("spec.protocols.{pname}.children"),
-            "protocol.children",
-            "child cases are outside T2 (belongs to T5a)",
-        ));
-    }
+    preflight_protocol_fields(pname, proto, out);
     for (idx, step) in proto.steps.iter().enumerate() {
         let base = format!("spec.protocols.{pname}.steps[{idx}]");
         if step.bound.is_some() {
@@ -125,6 +91,42 @@ fn preflight_protocol(
         }
         preflight_needs(&step.needs, &format!("{base}.needs"), out);
         preflight_effects(&step.then, &format!("{base}.then"), out);
+    }
+}
+
+fn preflight_protocol_fields(
+    pname: &ProtocolName,
+    proto: &ProtocolSpec,
+    out: &mut Vec<UnsupportedFeature>,
+) {
+    let flags = [
+        (proto.open_data.is_some(), "openData", "protocol.openData"),
+        (
+            !proto.engine_managed_fields.is_empty(),
+            "engineManagedFields",
+            "protocol.engineManagedFields",
+        ),
+        (
+            !proto.role_views.is_empty(),
+            "roleViews",
+            "protocol.roleViews",
+        ),
+        (
+            proto.predecessor_field.is_some(),
+            "predecessorField",
+            "protocol.predecessorField",
+        ),
+        (!proto.children.is_empty(), "children", "protocol.children"),
+        (!proto.bounds.is_empty(), "bounds", "protocol.bounds"),
+    ];
+    for (present, field, feature) in flags {
+        if present {
+            out.push(UnsupportedFeature::new(
+                format!("spec.protocols.{pname}.{field}"),
+                feature,
+                format!("{feature} is outside T2 (belongs to T5a)"),
+            ));
+        }
     }
 }
 

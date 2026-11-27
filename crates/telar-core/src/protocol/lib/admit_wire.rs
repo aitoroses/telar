@@ -1,6 +1,6 @@
 use super::ids::{
-    ActionId, CasesHash, CheckId, ClassName, IdError, MessageKindName, ProtocolName, RoleName,
-    RosterHash, SchemaName, StateName, StepName,
+    ActionId, BoundName, CasesHash, CheckId, ClassName, IdError, MessageKindName, ProtocolName,
+    RoleName, RosterHash, SchemaName, StateName, StepName,
 };
 use super::jcs::ExactJson;
 use super::json_schema::JsonInteger;
@@ -10,7 +10,7 @@ use super::spec::{
     CasesSpec, CasesSpecParts, CheckDecl, ChildrenCondition, ClassDecl, DelegationDecl, EffectSpec,
     EffortLevel, EngineManagedFieldPolicy, FallbackSeatBinding, MessageDecl, NeedSpec,
     ProtocolSpec, RecordDataSource, RecordMode, RosterSpec, SeatBinding, SpecProblem,
-    SpecProblemKind, StepSpec,
+    SpecProblemKind, StepBound, StepSpec,
 };
 use crate::seat::{ViewKind, ViewPolicy};
 use serde::de::Error as _;
@@ -30,6 +30,7 @@ macro_rules! impl_from_wire {
 
 impl_from_wire!(
     ActionId,
+    BoundName,
     CheckId,
     ClassName,
     MessageKindName,
@@ -162,6 +163,8 @@ struct RawProtocol {
     #[serde(default)]
     role_views: BTreeMap<Wire<RoleName>, RawViewPolicy>,
     children: Vec<Wire<ProtocolName>>,
+    #[serde(default, rename = "bounds")]
+    _bounds: BTreeMap<Wire<BoundName>, Value>,
     steps: Vec<RawStep>,
 }
 
@@ -419,6 +422,7 @@ fn convert_protocol(
             (k, p)
         })
         .collect();
+    let bounds = convert_protocol_bounds(exact_proto, &ppath)?;
     let exact_steps = exact_proto.and_then(|p| p.get("steps")?.as_array());
     let steps = raw
         .steps
@@ -442,8 +446,28 @@ fn convert_protocol(
         predecessor_field: raw.predecessor_field,
         role_views: map_wire(raw.role_views, |v| convert_view_policy(&v)),
         children: unwrap_vec(raw.children),
+        bounds,
         steps,
     })
+}
+
+fn convert_protocol_bounds(
+    exact_proto: Option<&ExactJson>,
+    ppath: &str,
+) -> Result<BTreeMap<BoundName, BoundSpec>, SpecProblem> {
+    let Some(map) = exact_proto
+        .and_then(|p| p.get("bounds"))
+        .and_then(ExactJson::as_object)
+    else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for (name_raw, val) in map {
+        let bpath = format!("{ppath}.bounds.{name_raw}");
+        let name = BoundName::new(name_raw).map_err(|e| wire_err(&bpath, e.to_string()))?;
+        out.insert(name, convert_bound(val, &bpath)?);
+    }
+    Ok(out)
 }
 
 fn convert_step(
@@ -464,7 +488,7 @@ fn convert_step(
         .collect::<Result<Vec<_>, _>>()?;
     let bound = exact_step
         .and_then(|s| s.get("bound"))
-        .map(|b| convert_bound(b, &format!("{spath}.bound")))
+        .map(|b| convert_step_bound(b, &format!("{spath}.bound")))
         .transpose()?;
     Ok(StepSpec {
         name: raw.name.0,
@@ -475,6 +499,18 @@ fn convert_step(
         bound,
         optional: raw.optional,
     })
+}
+
+fn convert_step_bound(exact: &ExactJson, bpath: &str) -> Result<StepBound, SpecProblem> {
+    if let Some(ref_val) = exact.get("ref") {
+        let raw_name = ref_val
+            .as_str()
+            .ok_or_else(|| wire_err(&format!("{bpath}.ref"), "bound ref must be a string"))?;
+        let name = BoundName::new(raw_name)
+            .map_err(|e| wire_err(&format!("{bpath}.ref"), e.to_string()))?;
+        return Ok(StepBound::Shared(name));
+    }
+    convert_bound(exact, bpath).map(StepBound::Inline)
 }
 
 fn convert_bound(exact: &ExactJson, bpath: &str) -> Result<BoundSpec, SpecProblem> {
@@ -600,6 +636,10 @@ fn convert_child_cond(
     npath: &str,
 ) -> Result<ChildrenCondition, SpecProblem> {
     match cond {
+        "ended" if state.is_some() => Err(wire_err(
+            &format!("{npath}.state"),
+            "state is forbidden when children condition is \"ended\"",
+        )),
         "ended" => Ok(ChildrenCondition::Ended),
         "state" => state
             .map(|s| ChildrenCondition::State(s.0))

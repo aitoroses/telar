@@ -123,7 +123,9 @@
             "brand": { "type": "string", "minLength": 1 },
             "integer": { "type": "boolean" },
             "min": { "type": "number" },
-            "max": { "type": "number" }
+            "max": { "type": "number" },
+            "exclusiveMin": { "type": "number" },
+            "exclusiveMax": { "type": "number" }
           }
         },
         {
@@ -424,7 +426,21 @@
               "$ref": "#/$defs/identifier",
               "description": "Optional filter; when omitted, checks all direct children of any protocol."
             },
-            "condition": { "enum": ["ended", "state"] },
+            "condition": { "const": "ended" },
+            "allowEmpty": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "condition", "state", "allowEmpty"],
+          "properties": {
+            "kind": { "const": "children" },
+            "protocol": {
+              "$ref": "#/$defs/identifier",
+              "description": "Optional filter; when omitted, checks all direct children of any protocol."
+            },
+            "condition": { "const": "state" },
             "state": { "$ref": "#/$defs/identifier" },
             "allowEmpty": { "type": "boolean" }
           }
@@ -560,7 +576,19 @@
           "type": "array",
           "items": { "$ref": "#/$defs/effectDecl" }
         },
-        "bound": { "$ref": "#/$defs/boundDecl" },
+        "bound": {
+          "oneOf": [
+            { "$ref": "#/$defs/boundDecl" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["ref"],
+              "properties": {
+                "ref": { "$ref": "#/$defs/identifier" }
+              }
+            }
+          ]
+        },
         "optional": { "type": "boolean" }
       }
     },
@@ -614,6 +642,12 @@
           "type": "array",
           "uniqueItems": true,
           "items": { "$ref": "#/$defs/identifier" }
+        },
+        "bounds": {
+          "type": "object",
+          "description": "Optional named shared protocol-level bounds referenced by steps via { ref: <boundName> }.",
+          "propertyNames": { "$ref": "#/$defs/identifier" },
+          "additionalProperties": { "$ref": "#/$defs/boundDecl" }
         },
         "steps": {
           "type": "array",

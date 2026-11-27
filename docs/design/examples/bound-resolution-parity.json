@@ -1,0 +1,60 @@
+{
+  "valid": [
+    {
+      "name": "hold-with-rationale",
+      "payload": {
+        "_tag": "Hold",
+        "rationale": "Wait for open child outcomes to finish before closing."
+      },
+      "expectedKind": "hold",
+      "expectedNote": "Wait for open child outcomes to finish before closing."
+    },
+    {
+      "name": "abort-with-reason",
+      "payload": {
+        "_tag": "Abort",
+        "reason": "Loop exhausted without convergence."
+      },
+      "expectedKind": "abort",
+      "expectedNote": "Loop exhausted without convergence."
+    }
+  ],
+  "invalid": [
+    {
+      "name": "hold-empty-rationale",
+      "payload": {
+        "_tag": "Hold",
+        "rationale": ""
+      }
+    },
+    {
+      "name": "abort-empty-reason",
+      "payload": {
+        "_tag": "Abort",
+        "reason": ""
+      }
+    },
+    {
+      "name": "hold-wrong-field-name",
+      "payload": {
+        "_tag": "Hold",
+        "reason": "wrong field"
+      }
+    },
+    {
+      "name": "abort-extra-field",
+      "payload": {
+        "_tag": "Abort",
+        "reason": "stop",
+        "extra": true
+      }
+    },
+    {
+      "name": "unknown-tag",
+      "payload": {
+        "_tag": "Continue",
+        "rationale": "not allowed"
+      }
+    }
+  ]
+}

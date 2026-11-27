@@ -108,4 +108,40 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn t5a_pr1_exclusive_numeric_bounds_enforced_strictly() {
+        let schemas = BTreeMap::new();
+        let reg = ValidatorRegistry::new();
+        let positive = decode_type_schema(&json!({
+            "kind": "number",
+            "exclusiveMin": 0,
+            "exclusiveMax": 10
+        }))
+        .unwrap();
+        assert_eq!(
+            validate_value(&positive, &json!(0), &schemas, &reg).len(),
+            1
+        );
+        assert_eq!(
+            validate_value(&positive, &json!(-0.1), &schemas, &reg).len(),
+            1
+        );
+        assert_eq!(
+            validate_value(&positive, &json!(10), &schemas, &reg).len(),
+            1
+        );
+        assert_eq!(
+            validate_value(&positive, &json!(f64::MIN_POSITIVE), &schemas, &reg),
+            vec![]
+        );
+        assert_eq!(
+            validate_value(&positive, &json!(0.01), &schemas, &reg),
+            vec![]
+        );
+        assert_eq!(
+            validate_value(&positive, &json!(9.99), &schemas, &reg),
+            vec![]
+        );
+    }
 }

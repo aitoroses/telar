@@ -380,6 +380,32 @@
         { "$ref": "#/$defs/namespacedInput" }
       ]
     },
+    "boundResolution": {
+      "description": "Built-in answer shape strictly for shape 'bound-resolution' debts.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["_tag", "rationale"],
+          "properties": {
+            "_tag": { "const": "Hold" },
+            "rationale": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["_tag", "reason"],
+          "properties": {
+            "_tag": { "const": "Abort" },
+            "reason": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "debtReason": {
+      "enum": ["bound-reached"]
+    },
     "debtExpect": {
       "type": "object",
       "additionalProperties": false,
@@ -391,7 +417,7 @@
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
         },
-        "reason": { "type": "string", "minLength": 1 }
+        "reason": { "$ref": "#/$defs/debtReason" }
       }
     },
     "viewExpect": {
@@ -523,7 +549,7 @@
               "properties": {
                 "case": { "type": "string", "minLength": 1 },
                 "shape": { "type": "string", "minLength": 1 },
-                "reason": { "type": "string", "minLength": 1 }
+                "reason": { "$ref": "#/$defs/debtReason" }
               }
             }
           }

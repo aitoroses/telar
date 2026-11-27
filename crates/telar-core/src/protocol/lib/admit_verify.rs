@@ -2,7 +2,7 @@ use super::ids::{MessageKindName, ProtocolName, RoleName, SchemaName, StateName,
 use super::schema::{TypeSchema, find_schema_ref_issues};
 use super::spec::{
     AuthorizationTarget, CasesSpec, ChildrenCondition, EffectSpec, MessageDecl, NeedSpec,
-    ProtocolSpec, RosterSpec, SpecProblem, SpecProblemKind, StepSpec,
+    ProtocolSpec, RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -203,6 +203,14 @@ fn verify_protocol(
             ));
         }
     }
+    for (bname, bound) in &proto.bounds {
+        check_role_exists(
+            cases,
+            &bound.on_limit,
+            &format!("{ppath}.bounds.{bname}.onLimit"),
+            problems,
+        );
+    }
     verify_protocol_steps(proto, &ppath, cases, problems);
     verify_protocol_graph(proto, &ppath, problems);
 }
@@ -223,13 +231,23 @@ fn verify_protocol_steps(
     for (idx, step) in proto.steps.iter().enumerate() {
         let spath = format!("{ppath}.steps[{idx}]");
         verify_step_endpoints(proto, step, &spath, &mut seen, problems);
-        if let Some(bound) = &step.bound {
-            check_role_exists(
-                cases,
-                &bound.on_limit,
-                &format!("{spath}.bound.onLimit"),
-                problems,
-            );
+        match &step.bound {
+            Some(StepBound::Inline(bound)) => {
+                check_role_exists(
+                    cases,
+                    &bound.on_limit,
+                    &format!("{spath}.bound.onLimit"),
+                    problems,
+                );
+            }
+            Some(StepBound::Shared(name)) if !proto.bounds.contains_key(name) => {
+                problems.push(SpecProblem::new(
+                    &format!("{spath}.bound.ref"),
+                    format!("unknown shared bound {name}"),
+                    SpecProblemKind::UnknownReference,
+                ));
+            }
+            Some(StepBound::Shared(_)) | None => {}
         }
         for (ni, need) in step.needs.iter().enumerate() {
             verify_need(
