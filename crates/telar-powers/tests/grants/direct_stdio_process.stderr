@@ -1,0 +1,9 @@
+error: cannot construct `GrantedStdioProcess` with struct literal syntax due to private fields
+ --> tests/grants/direct_stdio_process.rs:4:23
+  |
+4 |     let proc_handle = GrantedStdioProcess {
+  |                       ^^^^^^^^^^^^^^^^^^^
+5 |         captured_stderr: String::new(),
+  |         ------------------------------ private field
+  |
+  = note: ...and other private fields `child`, `stdin`, `stdout_rx` and `stderr_rx` that were not provided
