@@ -1,3 +1,4 @@
+pub use std::process::ExitCode;
 use telar_core::world::{Grant, GrantError, PowerKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

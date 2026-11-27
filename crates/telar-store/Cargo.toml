@@ -1,0 +1,23 @@
+[package]
+name = "telar-store"
+version = "0.1.0"
+description = "Append-only SQLite trail store implementing telar-core's TrailStore port."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+telar-core.workspace = true
+telar-powers.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+serde_json.workspace = true
+telar-scratch.workspace = true
+
+[lints]
+workspace = true

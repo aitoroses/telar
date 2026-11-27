@@ -17,11 +17,13 @@ opt-level = 1
 assert_cmd = "2.2.2"
 predicates = { version = "3.1.4", default-features = false }
 ra-ap-rustc_lexer = "0.185.0"
+rusqlite = { version = "0.43.0", features = ["bundled", "hooks"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_json_canonicalizer = "0.4.1"
 sha2 = "0.11.2"
 telar-core = { path = "crates/telar-core" }
+telar-powers = { path = "crates/telar-powers" }
 telar-scratch = { path = "crates/telar-scratch" }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
@@ -38,8 +40,19 @@ normal = [
 dev = ["telar-scratch", "trybuild"]
 
 [workspace.metadata.dependencies.telar-powers]
-normal = ["telar-core"]
+normal = ["rusqlite", "telar-core", "thiserror"]
 dev = ["telar-scratch", "trybuild"]
+
+[workspace.metadata.dependencies.telar-store]
+normal = [
+  "rusqlite",
+  "serde_json",
+  "sha2",
+  "telar-core",
+  "telar-powers",
+  "thiserror",
+]
+dev = ["rusqlite", "serde_json", "telar-scratch"]
 
 [workspace.metadata.dependencies.telar-js]
 normal = ["telar-core"]
