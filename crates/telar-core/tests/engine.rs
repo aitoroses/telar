@@ -160,4 +160,59 @@ mod tests {
         let replayed = replay_from_store(engine.store(), &ValidatorRegistry::new()).unwrap();
         assert_eq!(replayed.cases(), &engine.snapshots());
     }
+
+    #[test]
+    fn f6_sb3_observe_check_rejects_invalid_args_and_unknown_check_live() {
+        let mut spec_val: Value = serde_json::from_str(GATED_SPEC_JSON).unwrap();
+        spec_val["protocols"]["release"]["steps"][0]["needs"][0]["args"]["version"] =
+            json!({ "$literal": 123 });
+        let spec = StoredInstallationSpec::from_value(spec_val)
+            .admit()
+            .unwrap();
+        let mut engine = Engine::new(
+            spec,
+            TestStore::new(),
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+        )
+        .unwrap();
+        let ci = CheckId::new("release.ci-green").unwrap();
+        let bad = dm(&[("version", json!(123))]);
+        let e1 = engine
+            .observe_check(&ci, &bad, CheckOutcome::Passed, None)
+            .unwrap_err();
+        assert_eq!(e1.code(), "INVALID_CHECK_ARGS");
+        assert_eq!(engine.store().read_all().unwrap().len(), 0);
+
+        let opened = engine
+            .open_case(
+                &ProtocolName::new("release").unwrap(),
+                dm(&[("version", json!("1.0.0"))]),
+            )
+            .unwrap();
+        let before = engine.store().read_all().unwrap().len();
+        let e2 = engine
+            .observe_check(&ci, &bad, CheckOutcome::Passed, None)
+            .unwrap_err();
+        assert_eq!(e2.code(), "INVALID_CHECK_ARGS");
+        assert_eq!(engine.store().read_all().unwrap().len(), before);
+        assert_eq!(
+            engine.snapshot(&opened.case_id).unwrap().state().as_str(),
+            "boarded"
+        );
+
+        let unk = CheckId::new("release.unknown").unwrap();
+        let ok_args = dm(&[("version", json!("1.0.0"))]);
+        let e3 = engine
+            .observe_check(&unk, &ok_args, CheckOutcome::Passed, None)
+            .unwrap_err();
+        assert_eq!(e3.code(), "UNKNOWN_CHECK");
+        assert_eq!(engine.store().read_all().unwrap().len(), before);
+
+        let other = dm(&[("version", json!("9.9.9"))]);
+        let ignored = engine
+            .observe_check(&ci, &other, CheckOutcome::Passed, None)
+            .unwrap();
+        assert_eq!(ignored.len(), 0);
+    }
 }

@@ -1,6 +1,7 @@
 use super::{
-    AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckOutcome, ReplayError, WorldReducer,
-    apply_entry_to_table, canonical_data_map, case_listens_for_check, step_needs_met,
+    AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome, ReplayError,
+    WorldReducer, apply_entry_to_table, canonical_data_map, case_listens_for_check,
+    find_enabled_step, validate_check_observation,
 };
 use crate::protocol::{
     CaseId, CheckId, DataMap, InstallationSpec, ProtocolName, StateName, ValidatorRegistry,
@@ -20,6 +21,10 @@ pub enum EngineError {
     UnknownProtocol { protocol: String },
     #[error("invalid case data: {message}")]
     InvalidCaseData { message: String },
+    #[error("unknown check: {check}")]
+    UnknownCheck { check: String },
+    #[error("invalid check args for {check}: {message}")]
+    InvalidCheckArgs { check: String, message: String },
     #[error("unknown case: {case_id}")]
     UnknownCase { case_id: String },
     #[error("invalid cancel on {case_id}: {reason}")]
@@ -36,6 +41,8 @@ impl EngineError {
             Self::Replay(_) => "REPLAY_ERROR",
             Self::UnknownProtocol { .. } => "UNKNOWN_PROTOCOL",
             Self::InvalidCaseData { .. } => "INVALID_CASE_DATA",
+            Self::UnknownCheck { .. } => "UNKNOWN_CHECK",
+            Self::InvalidCheckArgs { .. } => "INVALID_CHECK_ARGS",
             Self::UnknownCase { .. } => "UNKNOWN_CASE",
             Self::InvalidCancel { .. } => "INVALID_CANCEL",
             Self::StepLoopLimit { .. } => "STEP_LOOP_LIMIT",
@@ -175,6 +182,17 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         outcome: CheckOutcome,
         hint: Option<&str>,
     ) -> Result<Vec<Entry>, EngineError> {
+        validate_check_observation(self.spec.cases(), check, args, &self.validators).map_err(
+            |err| match err {
+                CheckArgProblem::UnknownCheck => EngineError::UnknownCheck {
+                    check: check.as_str().to_owned(),
+                },
+                CheckArgProblem::InvalidArgs(message) => EngineError::InvalidCheckArgs {
+                    check: check.as_str().to_owned(),
+                    message,
+                },
+            },
+        )?;
         let target_key = canonical_data_map(args);
         let matching_cases = self.find_listening_cases(check, &target_key);
         if matching_cases.is_empty() {
@@ -280,19 +298,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     fn find_next_step(&self, table: &CaseTable) -> Option<NextStep> {
         for (case_id, rec) in &table.cases {
-            if rec.snapshot.phase() != CasePhase::Open {
-                continue;
-            }
-            let proto = self
-                .reducer
-                .artifacts()
-                .get(rec.snapshot.spec_version())
-                .and_then(|spec| spec.protocols().get(rec.snapshot.protocol()))?;
-            let Some(step) = proto
-                .steps
-                .iter()
-                .find(|s| &s.from == rec.snapshot.state() && step_needs_met(&s.needs, rec))
-            else {
+            let Some((proto, step)) = find_enabled_step(self.reducer.artifacts(), rec) else {
                 continue;
             };
             return Some(NextStep {

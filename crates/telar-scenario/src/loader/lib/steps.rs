@@ -3,81 +3,97 @@ use super::types::{
     TrailExpect, TrailScope, ValidationIssue, WorldExpect,
 };
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::fmt::Display;
 use telar_core::case::{CasePhase, CheckOutcome};
-use telar_core::protocol::{CheckId, DataMap, InstallationSpec, ProtocolName, RoleName, StateName};
+use telar_core::protocol::{
+    CheckId, DataMap, InstallationSpec, ProtocolName, RoleName, StateName, json_integer_u64,
+};
 use telar_core::world::TimestampMs;
 
 struct StepCtx<'a> {
     spec: Option<&'a InstallationSpec>,
-    cases: BTreeMap<String, ProtocolName>,
-    seats: BTreeSet<String>,
+    aliases: BTreeMap<String, Option<ProtocolName>>,
     issues: &'a mut Vec<ValidationIssue>,
 }
 
-impl<'a> StepCtx<'a> {
-    const fn new(spec: Option<&'a InstallationSpec>, issues: &'a mut Vec<ValidationIssue>) -> Self {
-        Self {
-            spec,
-            cases: BTreeMap::new(),
-            seats: BTreeSet::new(),
-            issues,
-        }
-    }
-
+impl StepCtx<'_> {
     fn issue(&mut self, path: &str, msg: impl Into<String>) {
         self.issues.push(ValidationIssue::new(path, msg));
     }
 
-    fn check_new_alias(&mut self, alias: &str, path: &str) -> bool {
+    fn bind(&mut self, alias: &str, proto: Option<ProtocolName>, path: &str) {
         if alias.starts_with('$') {
             self.issue(path, "alias name must not start with $");
-            false
-        } else if self.cases.contains_key(alias) || self.seats.contains(alias) {
+        } else if self.aliases.contains_key(alias) {
             self.issue(path, format!("duplicate alias {alias:?}"));
-            false
         } else {
-            true
+            self.aliases.insert(alias.to_owned(), proto);
         }
     }
 
-    fn bind_case(&mut self, alias: &str, protocol: ProtocolName, path: &str) {
-        if self.check_new_alias(alias, path) {
-            self.cases.insert(alias.to_owned(), protocol);
+    fn case_proto(&self, r: &str) -> Option<&ProtocolName> {
+        r.strip_prefix('$')
+            .and_then(|n| self.aliases.get(n)?.as_ref())
+    }
+
+    fn opt_case(&mut self, obj: &Map<String, Value>, key: &str, path: &str) {
+        if let Some(v) = obj.get(key) {
+            self.check_case_alias(v, &join(path, key));
         }
     }
 
-    fn bind_seat(&mut self, alias: &str, path: &str) {
-        if self.check_new_alias(alias, path) {
-            self.seats.insert(alias.to_owned());
+    fn opt_seat(&mut self, obj: &Map<String, Value>, key: &str, path: &str) {
+        if let Some(t) = str_opt(obj, key)
+            && !t
+                .strip_prefix('$')
+                .is_some_and(|n| matches!(self.aliases.get(n), Some(None)))
+        {
+            self.issue(&join(path, key), format!("unbound seat alias {t:?}"));
         }
     }
 
-    fn case_protocol(&self, raw_ref: &str) -> Option<&ProtocolName> {
-        raw_ref
-            .strip_prefix('$')
-            .and_then(|name| self.cases.get(name))
+    fn check_id<'b, T: Display, E>(
+        &mut self,
+        raw: &'b str,
+        fpath: &str,
+        parse: impl FnOnce(&'b str) -> Result<T, E>,
+        has: impl FnOnce(&InstallationSpec, &T) -> bool,
+    ) -> Option<T> {
+        let Ok(id) = parse(raw) else {
+            self.issue(fpath, "invalid identifier");
+            return None;
+        };
+        if self.spec.is_some_and(|s| !has(s, &id)) {
+            self.issue(fpath, format!("unknown identifier {id}"));
+            return None;
+        }
+        Some(id)
     }
 
-    fn has_any(&self, raw_ref: &str) -> bool {
-        raw_ref
-            .strip_prefix('$')
-            .is_some_and(|name| self.cases.contains_key(name) || self.seats.contains(name))
+    fn check_proto(&mut self, obj: &Map<String, Value>, path: &str) -> Option<ProtocolName> {
+        let raw = str_opt(obj, "protocol").unwrap_or("");
+        self.check_id(raw, &join(path, "protocol"), ProtocolName::new, |s, n| {
+            s.cases().protocols().contains_key(n)
+        })
+    }
+
+    fn check_role(&mut self, obj: &Map<String, Value>, key: &str, path: &str) {
+        let raw = str_opt(obj, key).unwrap_or("");
+        self.check_id(raw, &join(path, key), RoleName::new, |s, r| {
+            s.cases().roles().contains_key(r)
+        });
     }
 
     fn parse_step(&mut self, raw: &Value, path: &str) -> Option<ScenarioStep> {
         let obj = raw.as_object()?;
-        let note = obj
-            .get("note")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
         let input = self.parse_input(obj.get("input")?, &join(path, "input"));
         let has_bind = self.record_binds(obj, path);
         let expect = obj
             .get("expect")
-            .and_then(|val| self.parse_expect(val, &join(path, "expect")));
+            .and_then(|v| self.parse_expect(v, &join(path, "expect")));
         Some(ScenarioStep {
-            note,
+            note: str_opt(obj, "note").map(ToOwned::to_owned),
             input: input?,
             has_bind,
             expect,
@@ -90,71 +106,93 @@ impl<'a> StepCtx<'a> {
         };
         let bpath = join(path, "bind");
         for (alias, val) in map {
-            let apath = join(&bpath, alias);
-            let Some(bobj) = val.as_object() else {
-                continue;
-            };
-            let kind = bobj.get("kind").and_then(Value::as_str);
-            if kind == Some("case")
-                && let Some(proto) = self.require_protocol(bobj, &apath)
-            {
-                self.bind_case(alias, proto, &apath);
-            } else if kind == Some("seat") {
-                self.check_role_ref(bobj, "role", &apath);
-                self.bind_seat(alias, &apath);
+            if let Some(bobj) = val.as_object() {
+                self.record_one_bind(alias, bobj, &join(&bpath, alias));
             }
         }
         true
     }
 
+    fn record_one_bind(&mut self, alias: &str, bobj: &Map<String, Value>, apath: &str) {
+        match str_opt(bobj, "kind") {
+            Some("case") => {
+                self.opt_case(bobj, "parent", apath);
+                if bobj.contains_key("forRole") {
+                    self.check_role(bobj, "forRole", apath);
+                }
+                if let Some(proto) = self.check_proto(bobj, apath) {
+                    self.bind(alias, Some(proto), apath);
+                }
+            }
+            Some("seat") => {
+                self.check_role(bobj, "role", apath);
+                self.opt_case(bobj, "case", apath);
+                self.bind(alias, None, apath);
+            }
+            _ => {}
+        }
+    }
+
     fn parse_input(&mut self, raw: &Value, path: &str) -> Option<ScenarioInput> {
         let obj = raw.as_object()?;
-        let kind = obj.get("kind").and_then(Value::as_str)?;
-        match kind {
+        match str_opt(obj, "kind")? {
             "open" => self.parse_open_input(obj, path),
             "world-event" => self.parse_world_event_input(obj, path),
             "clock" => self.parse_clock_input(obj, path),
             "cancel" => Some(ScenarioInput::Cancel {
                 case_alias: self.check_case_alias(obj.get("case")?, &join(path, "case"))?,
-                reason: obj.get("reason").and_then(Value::as_str)?.to_owned(),
+                reason: str_opt(obj, "reason")?.to_owned(),
             }),
-            "bind-seat" => {
-                if let Some(alias) = obj.get("as").and_then(Value::as_str) {
-                    self.bind_seat(alias, &join(path, "as"));
-                }
+            other => {
+                self.check_deferred_input_refs(other, obj, path);
                 Some(ScenarioInput::Unsupported {
-                    kind: kind.to_owned(),
+                    kind: other.to_owned(),
                 })
             }
-            other => Some(ScenarioInput::Unsupported {
-                kind: other.to_owned(),
-            }),
+        }
+    }
+
+    fn check_deferred_input_refs(&mut self, kind: &str, obj: &Map<String, Value>, path: &str) {
+        match kind {
+            "bind-seat" => {
+                self.check_role(obj, "role", path);
+                self.opt_case(obj, "case", path);
+                if let Some(alias) = str_opt(obj, "as") {
+                    self.bind(alias, None, &join(path, "as"));
+                }
+            }
+            "close-seat" => self.opt_seat(obj, "seat", path),
+            "role-availability" => self.check_role(obj, "role", path),
+            "message" | "answer" => {
+                self.opt_case(obj, "case", path);
+                self.opt_seat(obj, "seat", path);
+                if kind == "message" {
+                    self.check_role(obj, "toRole", path);
+                }
+            }
+            _ => {}
         }
     }
 
     fn parse_open_input(&mut self, obj: &Map<String, Value>, path: &str) -> Option<ScenarioInput> {
-        let protocol = self.require_protocol(obj, path);
-        let mut unsupported_fields = Vec::new();
-        if let Some(parent) = obj.get("parent") {
-            unsupported_fields.push("parent");
-            self.check_case_alias(parent, &join(path, "parent"));
-        }
+        let protocol = self.check_proto(obj, path);
+        self.opt_case(obj, "parent", path);
         if obj.contains_key("forRole") {
-            unsupported_fields.push("forRole");
-            self.check_role_ref(obj, "forRole", path);
+            self.check_role(obj, "forRole", path);
         }
-        if obj.contains_key("scope") {
-            unsupported_fields.push("scope");
-        }
-        let alias = obj.get("as").and_then(Value::as_str).map(ToOwned::to_owned);
+        let alias = str_opt(obj, "as").map(ToOwned::to_owned);
         if let (Some(proto), Some(name)) = (&protocol, &alias) {
-            self.bind_case(name, proto.clone(), &join(path, "as"));
+            self.bind(name, Some(proto.clone()), &join(path, "as"));
         }
+        let unsup = ["parent", "forRole", "scope"]
+            .into_iter()
+            .filter(|k| obj.contains_key(*k))
+            .collect();
         Some(ScenarioInput::Open {
             protocol: protocol?,
             data: extract_data_map(obj.get("data")),
             alias,
-            unsupported_fields,
+            unsupported_fields: unsup,
         })
     }
 
@@ -163,24 +201,24 @@ impl<'a> StepCtx<'a> {
         obj: &Map<String, Value>,
         path: &str,
     ) -> Option<ScenarioInput> {
-        let epath = join(path, "event");
         let ev = obj.get("event").and_then(Value::as_object)?;
-        match ev.get("kind").and_then(Value::as_str) {
+        match str_opt(ev, "kind") {
             Some("check") => {
-                let check = self.check_check_id(ev, &epath)?;
-                let outcome = if ev.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-                    CheckOutcome::Passed
-                } else {
-                    CheckOutcome::Failed
-                };
+                let raw = str_opt(ev, "check").unwrap_or("");
+                let fpath = join(&join(path, "event"), "check");
+                let check = self.check_id(raw, &fpath, CheckId::new, |s, id| {
+                    s.cases().checks().contains_key(id)
+                })?;
+                let ok = ev.get("ok").and_then(Value::as_bool).unwrap_or(false);
                 Some(ScenarioInput::CheckEvent {
                     check,
                     args: extract_data_map(ev.get("args")),
-                    outcome,
-                    hint: ev
-                        .get("hint")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
+                    outcome: if ok {
+                        CheckOutcome::Passed
+                    } else {
+                        CheckOutcome::Failed
+                    },
+                    hint: str_opt(ev, "hint").map(ToOwned::to_owned),
                 })
             }
             Some("source") => Some(ScenarioInput::Unsupported {
@@ -191,18 +229,21 @@ impl<'a> StepCtx<'a> {
     }
 
     fn parse_clock_input(&mut self, obj: &Map<String, Value>, path: &str) -> Option<ScenarioInput> {
-        if let Some(raw_at) = obj.get("at").and_then(Value::as_str) {
-            return TimestampMs::parse_iso_utc(raw_at).map_or_else(
-                |_err| {
-                    self.issue(&join(path, "at"), "invalid UTC ISO-8601 timestamp");
-                    None
-                },
-                |ts| Some(ScenarioInput::ClockAt(ts)),
-            );
+        if let Some(raw_at) = str_opt(obj, "at") {
+            if let Ok(ts) = TimestampMs::parse_iso_utc(raw_at) {
+                return Some(ScenarioInput::ClockAt(ts));
+            }
+            self.issue(&join(path, "at"), "invalid UTC ISO-8601 timestamp");
+            return None;
         }
-        obj.get("advanceMs")
-            .and_then(Value::as_u64)
-            .map(ScenarioInput::ClockAdvanceMs)
+        if let Some(ms) = json_integer_u64(obj.get("advanceMs")?) {
+            return Some(ScenarioInput::ClockAdvanceMs(ms));
+        }
+        self.issue(
+            &join(path, "advanceMs"),
+            "advanceMs exceeds supported u64 range",
+        );
+        None
     }
 
     fn parse_expect(&mut self, raw: &Value, path: &str) -> Option<StepExpect> {
@@ -212,19 +253,19 @@ impl<'a> StepCtx<'a> {
             .and_then(Value::as_object)
             .map(|m| ResultExpect {
                 ok: m.get("ok").and_then(Value::as_bool),
-                code: m.get("code").and_then(Value::as_str).map(ToOwned::to_owned),
-                reason_contains: m
-                    .get("reasonContains")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
+                code: str_opt(m, "code").map(ToOwned::to_owned),
+                reason_contains: str_opt(m, "reasonContains").map(ToOwned::to_owned),
             });
-        let states = self.parse_states_expect(obj, path);
-        let phases = self.parse_phases_expect(obj, path);
-        let data = self.parse_data_expect(obj, path);
+        let states = self.map_case_expect(obj, "states", path, Self::parse_state_entry);
+        let phases = self.map_case_expect(obj, "phases", path, |_, _, v, _| parse_phase(v));
+        let data = self.map_case_expect(obj, "data", path, |ctx, _, v, p| {
+            ctx.check_embedded_aliases(v, p);
+            Some(v.clone())
+        });
         let trail = obj
             .get("trail")
             .and_then(Value::as_object)
-            .map(|m| self.parse_trail_expect(m, &join(path, "trail")));
+            .map(|m| self.parse_trail(m, &join(path, "trail")));
         let world = obj
             .get("world")
             .and_then(Value::as_object)
@@ -244,106 +285,64 @@ impl<'a> StepCtx<'a> {
         })
     }
 
-    fn parse_states_expect(
+    fn parse_state_entry(
+        &mut self,
+        proto: &ProtocolName,
+        val: &Value,
+        apath: &str,
+    ) -> Option<StateName> {
+        let Some(st) = val.as_str().and_then(|s| StateName::new(s).ok()) else {
+            self.issue(apath, "invalid state identifier");
+            return None;
+        };
+        let bad = self
+            .spec
+            .and_then(|s| s.cases().protocols().get(proto))
+            .is_some_and(|p| !p.states.contains(&st));
+        if bad {
+            self.issue(apath, format!("unknown state {st} for protocol {proto}"));
+            return None;
+        }
+        Some(st)
+    }
+
+    fn map_case_expect<T>(
         &mut self,
         obj: &Map<String, Value>,
+        key: &str,
         path: &str,
-    ) -> BTreeMap<String, StateName> {
+        mut f: impl FnMut(&mut Self, &ProtocolName, &Value, &str) -> Option<T>,
+    ) -> BTreeMap<String, T> {
         let mut out = BTreeMap::new();
-        let Some(map) = obj.get("states").and_then(Value::as_object) else {
+        let Some(map) = obj.get(key).and_then(Value::as_object) else {
             return out;
         };
-        let spath = join(path, "states");
+        let base = join(path, key);
         for (alias_ref, val) in map {
-            let apath = join(&spath, alias_ref);
-            let Some(proto_name) = self.case_protocol(alias_ref).cloned() else {
+            let apath = join(&base, alias_ref);
+            let Some(proto) = self.case_proto(alias_ref).cloned() else {
                 self.issue(&apath, format!("unbound case alias {alias_ref:?}"));
                 continue;
             };
-            let Some(state) = val.as_str().and_then(|s| StateName::new(s).ok()) else {
-                self.issue(&apath, "invalid state identifier");
-                continue;
-            };
-            if let Some(s) = self.spec
-                && let Some(proto) = s.cases().protocols().get(&proto_name)
-                && !proto.states.contains(&state)
-            {
-                self.issue(
-                    &apath,
-                    format!("unknown state {state} for protocol {proto_name}"),
-                );
-                continue;
+            if let Some(parsed) = f(self, &proto, val, &apath) {
+                out.insert(alias_ref.clone(), parsed);
             }
-            out.insert(alias_ref.clone(), state);
         }
         out
     }
 
-    fn parse_phases_expect(
-        &mut self,
-        obj: &Map<String, Value>,
-        path: &str,
-    ) -> BTreeMap<String, CasePhase> {
-        let mut out = BTreeMap::new();
-        let Some(map) = obj.get("phases").and_then(Value::as_object) else {
-            return out;
+    fn parse_trail(&mut self, map: &Map<String, Value>, path: &str) -> TrailExpect {
+        let scope = if str_opt(map, "scope") == Some("all") {
+            TrailScope::All
+        } else {
+            TrailScope::Step
         };
-        let ppath = join(path, "phases");
-        for (alias_ref, val) in map {
-            let apath = join(&ppath, alias_ref);
-            if self.case_protocol(alias_ref).is_none() {
-                self.issue(&apath, format!("unbound case alias {alias_ref:?}"));
-                continue;
-            }
-            let phase = match val.as_str() {
-                Some("open") => CasePhase::Open,
-                Some("final-pending-effects") => CasePhase::FinalPendingEffects,
-                Some("closed") => CasePhase::Closed,
-                Some("cancelled") => CasePhase::Cancelled,
-                _ => continue,
-            };
-            out.insert(alias_ref.clone(), phase);
-        }
-        out
-    }
-
-    fn parse_data_expect(
-        &mut self,
-        obj: &Map<String, Value>,
-        path: &str,
-    ) -> BTreeMap<String, Value> {
-        let mut out = BTreeMap::new();
-        let Some(map) = obj.get("data").and_then(Value::as_object) else {
-            return out;
-        };
-        let dpath = join(path, "data");
-        for (alias_ref, val) in map {
-            let apath = join(&dpath, alias_ref);
-            if self.case_protocol(alias_ref).is_none() {
-                self.issue(&apath, format!("unbound case alias {alias_ref:?}"));
-                continue;
-            }
-            self.check_embedded_aliases(val, &apath);
-            out.insert(alias_ref.clone(), val.clone());
-        }
-        out
-    }
-
-    fn parse_trail_expect(&mut self, map: &Map<String, Value>, path: &str) -> TrailExpect {
-        let scope = match map.get("scope").and_then(Value::as_str) {
-            Some("all") => TrailScope::All,
-            _ => TrailScope::Step,
-        };
-        let contains = self.extract_matcher_vec(map, "contains", path);
-        let sequence = self.extract_matcher_vec(map, "sequence", path);
-        let absent = self.extract_matcher_vec(map, "absent", path);
-        let counts = self.extract_counts(map, path);
         TrailExpect {
             scope,
-            contains,
-            sequence,
-            counts,
-            absent,
+            contains: self.extract_matcher_vec(map, "contains", path),
+            sequence: self.extract_matcher_vec(map, "sequence", path),
+            counts: self.extract_counts(map, path),
+            absent: self.extract_matcher_vec(map, "absent", path),
         }
     }
 
@@ -352,18 +351,24 @@ impl<'a> StepCtx<'a> {
             return Vec::new();
         };
         let mut counts = Vec::new();
-        for (idx, item) in arr.iter().enumerate() {
-            if let (Some(matcher), Some(equals)) = (
-                item.get("match"),
-                item.get("equals")
-                    .and_then(Value::as_u64)
-                    .and_then(|n| usize::try_from(n).ok()),
-            ) {
-                self.check_embedded_aliases(matcher, &format!("{path}.counts[{idx}].match"));
+        for (i, item) in arr.iter().enumerate() {
+            let Some(m) = item.get("match") else { continue };
+            let cpath = format!("{path}.counts[{i}]");
+            self.check_embedded_aliases(m, &join(&cpath, "match"));
+            if let Some(equals) = item
+                .get("equals")
+                .and_then(json_integer_u64)
+                .and_then(|n| usize::try_from(n).ok())
+            {
                 counts.push(CountExpect {
-                    matcher: matcher.clone(),
+                    matcher: m.clone(),
                     equals,
                 });
+            } else {
+                self.issue(
+                    &join(&cpath, "equals"),
+                    "equals exceeds supported integer range",
+                );
             }
         }
         counts
@@ -375,53 +380,52 @@ impl<'a> StepCtx<'a> {
         key: &str,
         path: &str,
     ) -> Vec<Value> {
-        let mut out = Vec::new();
-        if let Some(arr) = map.get(key).and_then(Value::as_array) {
-            for (idx, item) in arr.iter().enumerate() {
-                self.check_embedded_aliases(item, &format!("{path}.{key}[{idx}]"));
-                out.push(item.clone());
-            }
-        }
-        out
+        let Some(arr) = map.get(key).and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        arr.iter()
+            .enumerate()
+            .map(|(i, it)| {
+                self.check_embedded_aliases(it, &format!("{path}.{key}[{i}]"));
+                it.clone()
+            })
+            .collect()
     }
 
     fn parse_world_expect(&mut self, map: &Map<String, Value>, path: &str) -> WorldExpect {
-        let has_calls = map.contains_key("calls");
-        let awaited_checks = map
-            .get("awaitedChecks")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .enumerate()
-                    .filter_map(|(idx, item)| {
-                        let args = item.get("args")?;
-                        self.check_embedded_aliases(
-                            args,
-                            &format!("{path}.awaitedChecks[{idx}].args"),
-                        );
-                        Some(AwaitedCheckExpect {
-                            check: item.get("check")?.as_str()?.to_owned(),
-                            args: args.clone(),
-                        })
+        let awaited_checks = map.get("awaitedChecks").and_then(Value::as_array).map(|a| {
+            a.iter()
+                .enumerate()
+                .filter_map(|(i, it)| {
+                    let args = it.get("args")?;
+                    self.check_embedded_aliases(args, &format!("{path}.awaitedChecks[{i}].args"));
+                    let check = it.get("check")?.as_str()?.to_owned();
+                    Some(AwaitedCheckExpect {
+                        check,
+                        args: args.clone(),
                     })
-                    .collect()
-            });
+                })
+                .collect()
+        });
         WorldExpect {
             awaited_checks,
-            has_calls,
+            has_calls: map.contains_key("calls"),
         }
     }
 
     fn check_embedded_aliases(&mut self, value: &Value, path: &str) {
         match value {
             Value::String(text) if text.starts_with('$') => {
-                if !self.has_any(text) {
+                if !text
+                    .strip_prefix('$')
+                    .is_some_and(|n| self.aliases.contains_key(n))
+                {
                     self.issue(path, format!("unbound alias {text:?}"));
                 }
             }
             Value::Array(items) => {
-                for (idx, item) in items.iter().enumerate() {
-                    self.check_embedded_aliases(item, &format!("{path}[{idx}]"));
+                for (i, item) in items.iter().enumerate() {
+                    self.check_embedded_aliases(item, &format!("{path}[{i}]"));
                 }
             }
             Value::Object(map) => {
@@ -438,56 +442,26 @@ impl<'a> StepCtx<'a> {
 
     fn check_case_alias(&mut self, val: &Value, path: &str) -> Option<String> {
         let text = val.as_str()?;
-        if self.case_protocol(text).is_none() {
+        if self.case_proto(text).is_none() {
             self.issue(path, format!("unbound case alias {text:?}"));
             return None;
         }
         Some(text.to_owned())
     }
+}
 
-    fn require_protocol(&mut self, obj: &Map<String, Value>, path: &str) -> Option<ProtocolName> {
-        let ppath = join(path, "protocol");
-        let Ok(name) = ProtocolName::new(obj.get("protocol").and_then(Value::as_str).unwrap_or(""))
-        else {
-            self.issue(&ppath, "invalid protocol identifier");
-            return None;
-        };
-        if let Some(s) = self.spec
-            && !s.cases().protocols().contains_key(&name)
-        {
-            self.issue(&ppath, format!("unknown protocol {name}"));
-            return None;
-        }
-        Some(name)
+fn parse_phase(val: &Value) -> Option<CasePhase> {
+    match val.as_str() {
+        Some("open") => Some(CasePhase::Open),
+        Some("final-pending-effects") => Some(CasePhase::FinalPendingEffects),
+        Some("closed") => Some(CasePhase::Closed),
+        Some("cancelled") => Some(CasePhase::Cancelled),
+        _ => None,
     }
+}
 
-    fn check_check_id(&mut self, ev: &Map<String, Value>, path: &str) -> Option<CheckId> {
-        let cpath = join(path, "check");
-        let Ok(id) = CheckId::new(ev.get("check").and_then(Value::as_str).unwrap_or("")) else {
-            self.issue(&cpath, "invalid check id");
-            return None;
-        };
-        if let Some(s) = self.spec
-            && !s.cases().checks().contains_key(&id)
-        {
-            self.issue(&cpath, format!("unknown check {id}"));
-            return None;
-        }
-        Some(id)
-    }
-
-    fn check_role_ref(&mut self, obj: &Map<String, Value>, key: &str, path: &str) {
-        let rpath = join(path, key);
-        let Ok(role) = RoleName::new(obj.get(key).and_then(Value::as_str).unwrap_or("")) else {
-            self.issue(&rpath, "invalid role identifier");
-            return;
-        };
-        if let Some(s) = self.spec
-            && !s.cases().roles().contains_key(&role)
-        {
-            self.issue(&rpath, format!("unknown role {role}"));
-        }
-    }
+fn str_opt<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key).and_then(Value::as_str)
 }
 
 pub(super) fn join(base: &str, seg: &str) -> String {
@@ -506,11 +480,19 @@ pub(super) fn parse_steps(
     let Some(arr) = raw.as_array() else {
         return Vec::new();
     };
-    let mut ctx = StepCtx::new(spec, issues);
+    let mut ctx = StepCtx {
+        spec,
+        aliases: BTreeMap::new(),
+        issues,
+    };
     let mut out = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
-        if let Some(step) = ctx.parse_step(item, &format!("steps[{idx}]")) {
+        let spath = format!("steps[{idx}]");
+        let before = ctx.issues.len();
+        if let Some(step) = ctx.parse_step(item, &spath) {
             out.push(step);
+        } else if ctx.issues.len() == before {
+            ctx.issue(&spath, "failed to decode scenario step");
         }
     }
     out
