@@ -75,8 +75,14 @@ mod tests {
             &steps(over_idx),
             "steps[0].bind.c.index,steps[0].bind.s.index",
         );
-        let f10_p = "steps[0].input.role,steps[0].input.case,steps[1].input.seat,steps[2].input.role,steps[3].input.case,steps[3].input.seat,steps[4].input.case,steps[4].input.seat,steps[4].input.toRole";
+        let f10_p = "steps[0].input.role,steps[0].input.case,steps[1].input.seat,steps[2].input.role,steps[3].input.case,steps[3].input.seat,steps[4].input.case,steps[4].input.seat,steps[4].input.toRole,steps[4].input.messageKind";
         fail(&steps(F10), f10_p);
+        let bad_scope =
+            r#"[{"input":{"kind":"bind-seat","binding":"scope","role":"owner","as":"s1"}}]"#;
+        fail(&steps(bad_scope), "steps[0].input.scope");
+        let mut bad_inline = gated();
+        bad_inline["spec"]["schemas"]["bad-lit"] = json!({"kind": "literal", "value": null});
+        fail(&bad_inline.to_string(), "spec.schemas.bad-lit.value");
         assert!(load(&steps(F13_Z)).steps[0].has_bind);
         assert!(load(&steps(F13_A)).steps[0].has_bind);
         fail(&steps(F13_BAD), "steps[0].bind.a-seat.case");

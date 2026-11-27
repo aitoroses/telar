@@ -66,13 +66,20 @@ pub fn load_scenario_from_str(
     files: Option<&FilesPower>,
     base_dir: &str,
 ) -> Result<LoadedScenario, Vec<ValidationIssue>> {
-    let value = parse_exact_json(raw).map_err(|e| err_one("", e.to_string()))?;
+    let mut value = parse_exact_json(raw).map_err(|e| err_one("", e.to_string()))?;
+    let inline_spec = if let ExactJson::Object(m) = &mut value
+        && matches!(m.get("spec"), Some(ExactJson::Object(_)))
+    {
+        m.insert("spec".into(), ExactJson::String("<inline>".into()))
+    } else {
+        None
+    };
     validate_scenario_shape(&value)?;
     let Some(obj) = value.as_object() else {
         return Err(err_one("", "expected scenario JSON object"));
     };
     let mut issues = Vec::new();
-    let spec = load_spec_field(obj, files, base_dir, &mut issues);
+    let spec = load_spec_field(inline_spec, obj, files, base_dir, &mut issues);
     let world = parse_world(obj, &mut issues);
     let steps = obj
         .get("steps")
@@ -134,14 +141,15 @@ fn validate_scenario_shape(value: &ExactJson) -> Result<(), Vec<ValidationIssue>
 }
 
 fn load_spec_field(
+    inline_spec: Option<ExactJson>,
     obj: &BTreeMap<String, ExactJson>,
     files: Option<&FilesPower>,
     base_dir: &str,
     issues: &mut Vec<ValidationIssue>,
 ) -> Option<InstallationSpec> {
-    let spec_exact = match obj.get("spec")? {
+    let spec_exact = match inline_spec.or_else(|| obj.get("spec").cloned())? {
         ExactJson::String(rel) => {
-            let loaded = match (files, join_relative_path(base_dir, rel)) {
+            let loaded = match (files, join_relative_path(base_dir, &rel)) {
                 (None, _) => Err(String::from(
                     "cannot resolve relative spec path without FilesPower",
                 )),
@@ -155,7 +163,7 @@ fn load_spec_field(
                 .map_err(|m| issues.push(ValidationIssue::new("spec", m)))
                 .ok()?
         }
-        v @ ExactJson::Object(_) => v.clone(),
+        v @ ExactJson::Object(_) => v,
         ExactJson::Null | ExactJson::Bool(_) | ExactJson::Number(_) | ExactJson::Array(_) => {
             return None;
         }

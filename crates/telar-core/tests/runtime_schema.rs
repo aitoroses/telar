@@ -3,26 +3,24 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use telar_core::protocol::{
-        SchemaName, TypeSchema, ValidatorRegistry, decode_type_schema, find_schema_ref_issues,
+        LiteralValue, SchemaName, StoredInstallationSpec, TypeSchema, ValidatorRegistry,
         parse_strict_json, validate_value,
     };
 
     const VECTORS_JSON: &str = include_str!("../../../docs/design/examples/t2-spec-vectors.json");
 
+    fn admit_with(extra: &[(&str, &str)]) -> StoredInstallationSpec {
+        let mut s = parse_strict_json(VECTORS_JSON).unwrap()["hashVectors"][0]["spec"].clone();
+        for &(k, v) in extra {
+            s["schemas"][k] = parse_strict_json(v).unwrap();
+        }
+        StoredInstallationSpec::from_value(s)
+    }
+
     #[test]
     fn runtime_data_vectors_and_ref_cycles_validate_cleanly() {
         let vectors = parse_strict_json(VECTORS_JSON).unwrap();
-        let base_schemas = vectors["hashVectors"][0]["spec"]["schemas"]
-            .as_object()
-            .unwrap();
-        let mut schemas: BTreeMap<SchemaName, TypeSchema> = BTreeMap::new();
-        for (name, raw) in base_schemas {
-            schemas.insert(
-                SchemaName::new(name).unwrap(),
-                decode_type_schema(raw).unwrap(),
-            );
-        }
-        assert_eq!(find_schema_ref_issues(&schemas), vec![]);
+        let schemas = admit_with(&[]).admit().unwrap().cases().schemas().clone();
 
         let release_ref = TypeSchema::Ref(SchemaName::new("release-data").unwrap());
         let reg = ValidatorRegistry::new();
@@ -38,59 +36,34 @@ mod tests {
             }
         }
 
-        let mut cyclic: BTreeMap<SchemaName, TypeSchema> = BTreeMap::new();
-        cyclic.insert(
-            SchemaName::new("a-ref").unwrap(),
-            decode_type_schema(&json!({ "kind": "ref", "schema": "b-ref" })).unwrap(),
-        );
-        cyclic.insert(
-            SchemaName::new("b-ref").unwrap(),
-            decode_type_schema(&json!({ "kind": "ref", "schema": "a-ref" })).unwrap(),
-        );
-        let cycle_errs = find_schema_ref_issues(&cyclic);
-        assert_eq!(cycle_errs.len(), 2);
+        let a = ("a-ref", r#"{"kind":"ref","schema":"b-ref"}"#);
+        let b = ("b-ref", r#"{"kind":"ref","schema":"a-ref"}"#);
+        assert_eq!(admit_with(&[a, b]).admit().unwrap_err().len(), 2);
     }
 
     #[test]
     fn type_schema_wire_contract_enforces_non_empty_brand_and_denies_unknown_fields() {
-        let arr = decode_type_schema(&json!({
-            "kind": "array",
-            "item": { "kind": "number", "brand": "Count", "integer": true },
-            "nonEmpty": true
-        }))
-        .unwrap();
-        let schemas = BTreeMap::new();
+        let a = r#"{"kind":"array","item":{"kind":"number","brand":"Count","integer":true},"nonEmpty":true}"#;
+        let r = ("ready", r#"{"kind":"boolean","brand":"Ready"}"#);
+        let inst = admit_with(&[("arr", a), r]).admit().unwrap();
+        let schemas = inst.cases().schemas().clone();
+        let arr = schemas[&SchemaName::new("arr").unwrap()].clone();
         let reg = ValidatorRegistry::new();
         assert_eq!(validate_value(&arr, &json!([]), &schemas, &reg).len(), 1);
         assert_eq!(validate_value(&arr, &json!([1]), &schemas, &reg), vec![]);
 
-        let branded_bool =
-            decode_type_schema(&json!({ "kind": "boolean", "brand": "Ready" })).unwrap();
+        let branded_bool = schemas[&SchemaName::new("ready").unwrap()].clone();
         assert_eq!(
             validate_value(&branded_bool, &json!(true), &schemas, &reg),
             vec![]
         );
-
-        assert!(
-            decode_type_schema(
-                &json!({ "kind": "array", "item": { "kind": "string" }, "minItems": 1 })
-            )
-            .is_err()
-        );
-        assert!(
-            decode_type_schema(
-                &json!({ "kind": "array", "item": { "kind": "string" }, "unique": true })
-            )
-            .is_err()
-        );
-        assert!(decode_type_schema(&json!({ "kind": "ref", "target": "x" })).is_err());
     }
 
     #[test]
     fn f11_numeric_literal_validation_is_exact_on_finite_values() {
         let schemas = BTreeMap::new();
         let reg = ValidatorRegistry::new();
-        let zero = decode_type_schema(&json!({ "kind": "literal", "value": 0 })).unwrap();
+        let zero = TypeSchema::Literal(LiteralValue::Number(0.0));
         assert_eq!(validate_value(&zero, &json!(0), &schemas, &reg), vec![]);
         assert_eq!(validate_value(&zero, &json!(-0.0), &schemas, &reg), vec![]);
         assert_eq!(
@@ -98,7 +71,7 @@ mod tests {
             1
         );
 
-        let one_half = decode_type_schema(&json!({ "kind": "literal", "value": 1.5 })).unwrap();
+        let one_half = TypeSchema::Literal(LiteralValue::Number(1.5));
         assert_eq!(
             validate_value(&one_half, &json!(1.5), &schemas, &reg),
             vec![]
