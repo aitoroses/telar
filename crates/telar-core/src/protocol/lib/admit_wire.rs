@@ -2,20 +2,26 @@ use super::ids::{
     ActionId, CheckId, ClassName, MessageKindName, ProtocolName, RoleName, SchemaName, StateName,
     StepName,
 };
+use super::json_schema::json_number_u64;
 use super::spec::{
-    AckDecl, ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundSpec, CheckDecl,
-    ChildrenCondition, ClassDecl, DelegationDecl, EffectSpec, EffortLevel,
-    EngineManagedFieldPolicy, MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode,
-    SeatBinding, StepSpec,
+    AckDecl, ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec,
+    CheckDecl, ChildrenCondition, ClassDecl, DelegationDecl, EffectSpec, EffortLevel,
+    EngineManagedFieldPolicy, FallbackSeatBinding, MessageDecl, NeedSpec, ProtocolSpec,
+    RecordDataSource, RecordMode, SeatBinding, SpecProblem, SpecProblemKind, StepSpec,
 };
 use crate::seat::{ViewKind, ViewPolicy};
-use core::num::NonZeroU32;
+use core::num::NonZeroU64;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Number, Value};
 use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawSpec {
+    #[serde(rename = "format")]
+    pub _format: String,
+    #[serde(default, rename = "profile")]
+    pub _profile: Option<String>,
     pub name: String,
     #[serde(rename = "governedBy")]
     pub governed_by: String,
@@ -31,13 +37,23 @@ pub(super) struct RawSpec {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum RawViewKind {
+    All,
+    Lineage,
+    Blind,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawViewPolicy {
-    pub view: String,
+    pub view: RawViewKind,
     #[serde(default, rename = "includePredecessor")]
     pub include_predecessor: bool,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawDelegation {
     pub role: String,
     #[serde(rename = "forRole")]
@@ -45,6 +61,7 @@ pub(super) struct RawDelegation {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawClass {
     #[serde(rename = "authorizedRoles")]
     pub authorized_roles: Vec<String>,
@@ -56,11 +73,13 @@ pub(super) struct RawClass {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawCheck {
     pub input: String,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawAction {
     pub input: String,
     pub output: String,
@@ -72,20 +91,27 @@ pub(super) struct RawAction {
 }
 
 #[derive(Deserialize)]
-pub(super) struct RawAck {
-    #[serde(default)]
-    pub required: bool,
-    pub schema: Option<String>,
+#[serde(rename_all = "kebab-case")]
+pub(super) enum RawAckKind {
+    None,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawAck {
+    pub kind: RawAckKind,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawMessage {
     pub payload: String,
     pub template: String,
-    pub ack: Option<RawAck>,
+    pub ack: RawAck,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawProtocol {
     pub states: Vec<String>,
     pub start: String,
@@ -105,6 +131,7 @@ pub(super) struct RawProtocol {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawEngineManaged {
     pub default: Option<Value>,
     #[serde(default, rename = "allowFromParentEffect")]
@@ -112,6 +139,7 @@ pub(super) struct RawEngineManaged {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawStep {
     pub name: String,
     pub from: String,
@@ -124,8 +152,9 @@ pub(super) struct RawStep {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawBound {
-    pub max: NonZeroU32,
+    pub max: Number,
     #[serde(rename = "byField")]
     pub by_field: Option<RawBoundByField>,
     #[serde(rename = "onLimit")]
@@ -133,13 +162,14 @@ pub(super) struct RawBound {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawBoundByField {
     pub field: String,
-    pub values: BTreeMap<String, NonZeroU32>,
+    pub values: BTreeMap<String, Number>,
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) enum RawNeed {
     Check {
         check: String,
@@ -178,11 +208,18 @@ pub(super) enum RawNeed {
     },
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum RawRecordMode {
+    Set,
+    Append,
+}
+
 #[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) enum RawEffect {
     RecordData {
-        mode: String,
+        mode: RawRecordMode,
         #[serde(rename = "targetField")]
         target_field: String,
         #[serde(rename = "fromAnswerField")]
@@ -215,6 +252,7 @@ pub(super) enum RawEffect {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) enum RawArgValue {
     #[serde(rename = "$field")]
     Field(String),
@@ -224,128 +262,134 @@ pub(super) enum RawArgValue {
     Literal(Value),
 }
 
-#[derive(Deserialize)]
-pub(super) struct RawRoster {
-    pub seating: BTreeMap<String, RawSeatBinding>,
-    pub caps: BTreeMap<String, f64>,
-    pub grants: BTreeMap<String, Vec<String>>,
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum RawEffort {
+    Low,
+    Medium,
+    High,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawFallbackSeatBinding {
+    pub provider: String,
+    pub model: String,
+    pub effort: RawEffort,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawSeatBinding {
     pub provider: String,
     pub model: String,
-    pub effort: String,
-    pub account: Option<String>,
+    pub effort: RawEffort,
+    pub fallback: Option<RawFallbackSeatBinding>,
 }
 
-pub(super) fn convert_view_policy(raw: &RawViewPolicy) -> Result<ViewPolicy, String> {
-    let kind = match raw.view.as_str() {
-        "all" => ViewKind::All,
-        "lineage" => ViewKind::Lineage,
-        "blind" => ViewKind::Blind,
-        other => return Err(format!("invalid view kind {other:?}")),
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawRoster {
+    pub seating: BTreeMap<String, RawSeatBinding>,
+    pub caps: BTreeMap<String, f64>,
+    #[serde(rename = "spendCapUsd")]
+    pub spend_cap_usd: Option<f64>,
+    pub grants: BTreeMap<String, Value>,
+}
+
+fn wire_err(path: &str, msg: impl Into<String>) -> SpecProblem {
+    SpecProblem::new(path, msg, SpecProblemKind::SchemaViolation)
+}
+
+fn id<T, E: ToString>(
+    raw: String,
+    f: impl FnOnce(String) -> Result<T, E>,
+) -> Result<T, SpecProblem> {
+    f(raw).map_err(|e| wire_err("", e.to_string()))
+}
+
+fn opt_id<T, E: ToString>(
+    raw: Option<String>,
+    f: impl FnOnce(String) -> Result<T, E>,
+) -> Result<Option<T>, SpecProblem> {
+    raw.map(|s| id(s, f)).transpose()
+}
+
+fn vec_id<T, E: ToString>(
+    raw: Vec<String>,
+    f: impl Fn(String) -> Result<T, E>,
+) -> Result<Vec<T>, SpecProblem> {
+    raw.into_iter().map(|s| id(s, &f)).collect()
+}
+
+pub(super) const fn convert_view_policy(raw: &RawViewPolicy) -> ViewPolicy {
+    let kind = match raw.view {
+        RawViewKind::All => ViewKind::All,
+        RawViewKind::Lineage => ViewKind::Lineage,
+        RawViewKind::Blind => ViewKind::Blind,
     };
     let policy = ViewPolicy::new(kind);
-    Ok(if raw.include_predecessor {
+    if raw.include_predecessor {
         policy.with_predecessor()
     } else {
         policy
-    })
+    }
 }
 
-pub(super) fn convert_class(raw: RawClass) -> Result<ClassDecl, String> {
-    let authorized_roles = raw
-        .authorized_roles
-        .into_iter()
-        .map(RoleName::new)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
+pub(super) fn convert_class(raw: RawClass) -> Result<ClassDecl, SpecProblem> {
     let delegated_when_away = raw
         .delegated_when_away
         .into_iter()
         .map(|d| {
-            Ok::<_, String>(DelegationDecl {
-                role: RoleName::new(d.role).map_err(|e| e.to_string())?,
-                for_role: RoleName::new(d.for_role).map_err(|e| e.to_string())?,
+            Ok(DelegationDecl {
+                role: id(d.role, RoleName::new)?,
+                for_role: id(d.for_role, RoleName::new)?,
             })
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    let requires = raw
-        .requires
-        .into_iter()
-        .map(CheckId::new)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
+        .collect::<Result<Vec<_>, SpecProblem>>()?;
     Ok(ClassDecl {
-        authorized_roles,
+        authorized_roles: vec_id(raw.authorized_roles, RoleName::new)?,
         delegated_when_away,
-        requires,
+        requires: vec_id(raw.requires, CheckId::new)?,
         admits_impossible: raw.admits_impossible,
     })
 }
 
-pub(super) fn convert_check(raw: RawCheck) -> Result<CheckDecl, String> {
+pub(super) fn convert_check(raw: RawCheck) -> Result<CheckDecl, SpecProblem> {
     Ok(CheckDecl {
-        input_schema: SchemaName::new(raw.input).map_err(|e| e.to_string())?,
+        input_schema: id(raw.input, SchemaName::new)?,
     })
 }
 
-pub(super) fn convert_action(raw: RawAction) -> Result<ActionDecl, String> {
+pub(super) fn convert_action(raw: RawAction) -> Result<ActionDecl, SpecProblem> {
     Ok(ActionDecl {
-        input_schema: SchemaName::new(raw.input).map_err(|e| e.to_string())?,
-        output_schema: SchemaName::new(raw.output).map_err(|e| e.to_string())?,
-        class: raw
-            .class
-            .map(ClassName::new)
-            .transpose()
-            .map_err(|e| e.to_string())?,
-        revert: raw
-            .revert
-            .map(ActionId::new)
-            .transpose()
-            .map_err(|e| e.to_string())?,
-        release: raw
-            .release
-            .map(ActionId::new)
-            .transpose()
-            .map_err(|e| e.to_string())?,
+        input_schema: id(raw.input, SchemaName::new)?,
+        output_schema: id(raw.output, SchemaName::new)?,
+        class: opt_id(raw.class, ClassName::new)?,
+        revert: opt_id(raw.revert, ActionId::new)?,
+        release: opt_id(raw.release, ActionId::new)?,
         reversible: raw.reversible,
     })
 }
 
-pub(super) fn convert_message(raw: RawMessage) -> Result<MessageDecl, String> {
-    let ack = raw
-        .ack
-        .map(|a| {
-            Ok::<_, String>(AckDecl {
-                required: a.required,
-                schema: a
-                    .schema
-                    .map(SchemaName::new)
-                    .transpose()
-                    .map_err(|e| e.to_string())?,
-            })
-        })
-        .transpose()?;
+pub(super) fn convert_message(raw: RawMessage) -> Result<MessageDecl, SpecProblem> {
+    let ack = match raw.ack.kind {
+        RawAckKind::None => AckDecl::None,
+    };
     Ok(MessageDecl {
-        payload_schema: SchemaName::new(raw.payload).map_err(|e| e.to_string())?,
+        payload_schema: id(raw.payload, SchemaName::new)?,
         template: raw.template,
         ack,
     })
 }
 
-pub(super) fn convert_protocol(raw: RawProtocol) -> Result<ProtocolSpec, String> {
-    let states = parse_ids(raw.states, StateName::new)?;
-    let final_states = parse_ids(raw.final_states, StateName::new)?;
-    let mut role_views = BTreeMap::new();
-    for (r, v) in raw.role_views {
-        role_views.insert(
-            RoleName::new(r).map_err(|e| e.to_string())?,
-            convert_view_policy(&v)?,
-        );
-    }
-    let children = parse_ids(raw.children, ProtocolName::new)?;
+pub(super) fn convert_protocol(pname: &str, raw: RawProtocol) -> Result<ProtocolSpec, SpecProblem> {
+    let ppath = format!("protocols.{pname}");
+    let role_views = raw
+        .role_views
+        .into_iter()
+        .map(|(r, v)| Ok((id(r, RoleName::new)?, convert_view_policy(&v))))
+        .collect::<Result<BTreeMap<_, _>, SpecProblem>>()?;
     let engine_managed_fields = raw
         .engine_managed_fields
         .into_iter()
@@ -362,40 +406,29 @@ pub(super) fn convert_protocol(raw: RawProtocol) -> Result<ProtocolSpec, String>
     let steps = raw
         .steps
         .into_iter()
-        .map(convert_step)
+        .enumerate()
+        .map(|(idx, s)| convert_step(s, &format!("{ppath}.steps[{idx}]")))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(ProtocolSpec {
-        states,
-        start: StateName::new(raw.start).map_err(|e| e.to_string())?,
-        final_states,
-        data_schema: SchemaName::new(raw.data).map_err(|e| e.to_string())?,
-        open_data: raw
-            .open_data
-            .map(SchemaName::new)
-            .transpose()
-            .map_err(|e| e.to_string())?,
+        states: vec_id(raw.states, StateName::new)?,
+        start: id(raw.start, StateName::new)?,
+        final_states: vec_id(raw.final_states, StateName::new)?,
+        data_schema: id(raw.data, SchemaName::new)?,
+        open_data: opt_id(raw.open_data, SchemaName::new)?,
         engine_managed_fields,
         predecessor_field: raw.predecessor_field,
         role_views,
-        children,
+        children: vec_id(raw.children, ProtocolName::new)?,
         steps,
     })
 }
 
-fn parse_ids<T, E: ToString>(
-    raw: Vec<String>,
-    f: impl Fn(String) -> Result<T, E>,
-) -> Result<Vec<T>, String> {
-    raw.into_iter()
-        .map(|s| f(s).map_err(|e| e.to_string()))
-        .collect()
-}
-
-fn convert_step(raw: RawStep) -> Result<StepSpec, String> {
+fn convert_step(raw: RawStep, spath: &str) -> Result<StepSpec, SpecProblem> {
     let needs = raw
         .needs
         .into_iter()
-        .map(convert_need)
+        .enumerate()
+        .map(|(i, n)| convert_need(n, &format!("{spath}.needs[{i}]")))
         .collect::<Result<Vec<_>, _>>()?;
     let then = raw
         .then
@@ -404,26 +437,59 @@ fn convert_step(raw: RawStep) -> Result<StepSpec, String> {
         .collect::<Result<Vec<_>, _>>()?;
     let bound = raw
         .bound
-        .map(|b| {
-            Ok::<_, String>(BoundSpec {
-                max: b.max,
-                by_field: b.by_field.map(|bf| BoundByField {
-                    field: bf.field,
-                    values: bf.values,
-                }),
-                on_limit: RoleName::new(b.on_limit).map_err(|e| e.to_string())?,
-            })
-        })
+        .map(|b| convert_bound(b, &format!("{spath}.bound")))
         .transpose()?;
     Ok(StepSpec {
-        name: StepName::new(raw.name).map_err(|e| e.to_string())?,
-        from: StateName::new(raw.from).map_err(|e| e.to_string())?,
-        to: StateName::new(raw.to).map_err(|e| e.to_string())?,
+        name: id(raw.name, StepName::new)?,
+        from: id(raw.from, StateName::new)?,
+        to: id(raw.to, StateName::new)?,
         needs,
         then,
         bound,
         optional: raw.optional,
     })
+}
+
+fn convert_bound(raw: RawBound, bpath: &str) -> Result<BoundSpec, SpecProblem> {
+    let max = parse_bound_limit(&raw.max, &format!("{bpath}.max"))?;
+    let by_field = raw
+        .by_field
+        .map(|bf| {
+            let values = bf
+                .values
+                .into_iter()
+                .map(|(k, n)| {
+                    let lim = parse_bound_limit(&n, &format!("{bpath}.byField.values.{k}"))?;
+                    Ok((k, lim))
+                })
+                .collect::<Result<BTreeMap<_, _>, SpecProblem>>()?;
+            Ok::<_, SpecProblem>(BoundByField {
+                field: bf.field,
+                values,
+            })
+        })
+        .transpose()?;
+    Ok(BoundSpec {
+        max,
+        by_field,
+        on_limit: id(raw.on_limit, RoleName::new)?,
+    })
+}
+
+fn parse_bound_limit(num: &Number, path: &str) -> Result<BoundLimit, SpecProblem> {
+    if let Some(u) = json_number_u64(num) {
+        return NonZeroU64::new(u)
+            .map(BoundLimit::U64)
+            .ok_or_else(|| wire_err(path, "bound must be >= 1"));
+    }
+    if num
+        .as_f64()
+        .is_some_and(|f| f.is_finite() && f >= 1.0 && f.fract() == 0.0)
+    {
+        Ok(BoundLimit::ExceedsU64(num.to_string()))
+    } else {
+        Err(wire_err(path, "bound must be a positive integer"))
+    }
 }
 
 fn convert_arg(raw: RawArgValue) -> ArgValue {
@@ -438,16 +504,17 @@ fn convert_args(raw: BTreeMap<String, RawArgValue>) -> BTreeMap<String, ArgValue
     raw.into_iter().map(|(k, v)| (k, convert_arg(v))).collect()
 }
 
-fn convert_need(raw: RawNeed) -> Result<NeedSpec, String> {
+fn convert_need(raw: RawNeed, npath: &str) -> Result<NeedSpec, SpecProblem> {
     match raw {
         RawNeed::Check { check, args } => Ok(NeedSpec::Check {
-            check: CheckId::new(check).map_err(|e| e.to_string())?,
+            check: id(check, CheckId::new)?,
             args: convert_args(args),
         }),
         RawNeed::Any { of } => Ok(NeedSpec::Any {
             of: of
                 .into_iter()
-                .map(convert_need)
+                .enumerate()
+                .map(|(i, n)| convert_need(n, &format!("{npath}.of[{i}]")))
                 .collect::<Result<Vec<_>, _>>()?,
         }),
         RawNeed::Answer {
@@ -455,37 +522,34 @@ fn convert_need(raw: RawNeed) -> Result<NeedSpec, String> {
             shape,
             variants,
         } => Ok(NeedSpec::Answer {
-            roles: parse_ids(roles, RoleName::new)?,
-            shape: SchemaName::new(shape).map_err(|e| e.to_string())?,
+            roles: vec_id(roles, RoleName::new)?,
+            shape: id(shape, SchemaName::new)?,
             variants,
         }),
         RawNeed::Authorization {
             class,
             class_from_case_field,
             allowed_classes,
-        } => convert_auth_need(class, class_from_case_field, allowed_classes),
+        } => convert_auth_need(class, class_from_case_field, allowed_classes, npath),
         RawNeed::Children {
             protocol,
             condition,
             state,
             allow_empty,
         } => Ok(NeedSpec::Children {
-            protocol: protocol
-                .map(ProtocolName::new)
-                .transpose()
-                .map_err(|e| e.to_string())?,
-            condition: convert_children_condition(&condition, state)?,
+            protocol: opt_id(protocol, ProtocolName::new)?,
+            condition: convert_children_condition(&condition, state, npath)?,
             allow_empty,
         }),
         RawNeed::Message {
             message_kind,
             from_roles,
         } => Ok(NeedSpec::Message {
-            message_kind: MessageKindName::new(message_kind).map_err(|e| e.to_string())?,
-            from_roles: parse_ids(from_roles, RoleName::new)?,
+            message_kind: id(message_kind, MessageKindName::new)?,
+            from_roles: vec_id(from_roles, RoleName::new)?,
         }),
         RawNeed::BoundReached { step } => Ok(NeedSpec::BoundReached {
-            step: StepName::new(step).map_err(|e| e.to_string())?,
+            step: id(step, StepName::new)?,
         }),
     }
 }
@@ -493,14 +557,23 @@ fn convert_need(raw: RawNeed) -> Result<NeedSpec, String> {
 fn convert_children_condition(
     condition: &str,
     state: Option<String>,
-) -> Result<ChildrenCondition, String> {
+    npath: &str,
+) -> Result<ChildrenCondition, SpecProblem> {
     match condition {
         "ended" => Ok(ChildrenCondition::Ended),
-        "state" => Ok(ChildrenCondition::State(
-            StateName::new(state.ok_or_else(|| String::from("missing children state"))?)
-                .map_err(|e| e.to_string())?,
+        "state" => {
+            let st = state.ok_or_else(|| {
+                wire_err(
+                    &format!("{npath}.state"),
+                    "children condition \"state\" requires field \"state\"",
+                )
+            })?;
+            Ok(ChildrenCondition::State(id(st, StateName::new)?))
+        }
+        other => Err(wire_err(
+            &format!("{npath}.condition"),
+            format!("invalid children condition {other:?}"),
         )),
-        other => Err(format!("invalid children condition {other:?}")),
     }
 }
 
@@ -508,26 +581,23 @@ fn convert_auth_need(
     class: Option<String>,
     field: Option<String>,
     allowed: Vec<String>,
-) -> Result<NeedSpec, String> {
+    npath: &str,
+) -> Result<NeedSpec, SpecProblem> {
     if let Some(c) = class {
-        return Ok(NeedSpec::Authorization(AuthorizationTarget::Fixed(
-            ClassName::new(c).map_err(|e| e.to_string())?,
-        )));
+        return Ok(NeedSpec::Authorization(AuthorizationTarget::Fixed(id(
+            c,
+            ClassName::new,
+        )?)));
     }
-    let allowed_classes = allowed
-        .into_iter()
-        .map(ClassName::new)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
     Ok(NeedSpec::Authorization(
         AuthorizationTarget::FromCaseField {
-            field: field.ok_or_else(|| String::from("missing classFromCaseField"))?,
-            allowed_classes,
+            field: field.ok_or_else(|| wire_err(npath, "missing classFromCaseField"))?,
+            allowed_classes: vec_id(allowed, ClassName::new)?,
         },
     ))
 }
 
-fn convert_effect(raw: RawEffect) -> Result<EffectSpec, String> {
+fn convert_effect(raw: RawEffect) -> Result<EffectSpec, SpecProblem> {
     match raw {
         RawEffect::RecordData {
             mode,
@@ -535,15 +605,15 @@ fn convert_effect(raw: RawEffect) -> Result<EffectSpec, String> {
             from_answer_field,
             value,
             value_map,
-        } => convert_record_data(&mode, target_field, from_answer_field, value, value_map),
+        } => convert_record_data(mode, target_field, from_answer_field, value, value_map),
         RawEffect::OpenChild {
             protocol,
             for_role,
             seat_scope_from_field,
             data_map,
         } => Ok(EffectSpec::OpenChild {
-            protocol: ProtocolName::new(protocol).map_err(|e| e.to_string())?,
-            for_role: RoleName::new(for_role).map_err(|e| e.to_string())?,
+            protocol: id(protocol, ProtocolName::new)?,
+            for_role: id(for_role, RoleName::new)?,
             seat_scope_from_field,
             data_map: convert_args(data_map),
         }),
@@ -552,28 +622,27 @@ fn convert_effect(raw: RawEffect) -> Result<EffectSpec, String> {
             to_role,
             payload_map,
         } => Ok(EffectSpec::EmitMessage {
-            message_kind: MessageKindName::new(message_kind).map_err(|e| e.to_string())?,
-            to_role: RoleName::new(to_role).map_err(|e| e.to_string())?,
+            message_kind: id(message_kind, MessageKindName::new)?,
+            to_role: id(to_role, RoleName::new)?,
             payload_map: convert_args(payload_map),
         }),
         RawEffect::CallAction { action, args } => Ok(EffectSpec::CallAction {
-            action: ActionId::new(action).map_err(|e| e.to_string())?,
+            action: id(action, ActionId::new)?,
             args: convert_args(args),
         }),
     }
 }
 
 fn convert_record_data(
-    mode: &str,
+    mode: RawRecordMode,
     target_field: String,
     from_answer_field: Option<String>,
     value: Option<RawArgValue>,
     value_map: Option<BTreeMap<String, RawArgValue>>,
-) -> Result<EffectSpec, String> {
+) -> Result<EffectSpec, SpecProblem> {
     let mode = match mode {
-        "set" => RecordMode::Set,
-        "append" => RecordMode::Append,
-        other => return Err(format!("invalid record mode {other:?}")),
+        RawRecordMode::Set => RecordMode::Set,
+        RawRecordMode::Append => RecordMode::Append,
     };
     let source = if let Some(field) = from_answer_field {
         RecordDataSource::FromAnswerField(field)
@@ -582,7 +651,7 @@ fn convert_record_data(
     } else if let Some(map) = value_map {
         RecordDataSource::ValueMap(convert_args(map))
     } else {
-        return Err(String::from("missing record-data source"));
+        return Err(wire_err("", "missing record-data source"));
     };
     Ok(EffectSpec::RecordData {
         mode,
@@ -591,17 +660,23 @@ fn convert_record_data(
     })
 }
 
-pub(super) fn convert_seat_binding(raw: RawSeatBinding) -> Result<SeatBinding, String> {
-    let effort = match raw.effort.as_str() {
-        "low" => EffortLevel::Low,
-        "medium" => EffortLevel::Medium,
-        "high" => EffortLevel::High,
-        other => return Err(format!("invalid effort {other:?}")),
-    };
-    Ok(SeatBinding {
+const fn convert_effort(effort: RawEffort) -> EffortLevel {
+    match effort {
+        RawEffort::Low => EffortLevel::Low,
+        RawEffort::Medium => EffortLevel::Medium,
+        RawEffort::High => EffortLevel::High,
+    }
+}
+
+pub(super) fn convert_seat_binding(raw: RawSeatBinding) -> SeatBinding {
+    SeatBinding {
         provider: raw.provider,
         model: raw.model,
-        effort,
-        account: raw.account,
-    })
+        effort: convert_effort(raw.effort),
+        fallback: raw.fallback.map(|fb| FallbackSeatBinding {
+            provider: fb.provider,
+            model: fb.model,
+            effort: convert_effort(fb.effort),
+        }),
+    }
 }

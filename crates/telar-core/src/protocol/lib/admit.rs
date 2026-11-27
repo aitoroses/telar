@@ -16,11 +16,17 @@ use super::spec::{
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 const SPEC_SCHEMA_JSON: &str = include_str!("../../../../../docs/design/telar.spec.v1.schema.json");
+static SPEC_SCHEMA: OnceLock<Value> = OnceLock::new();
 
-fn spec_schema_value() -> Result<Value, Vec<SpecProblem>> {
-    parse_strict_json(SPEC_SCHEMA_JSON).map_err(|err| json_err(err.to_string()))
+pub fn spec_schema_value() -> Result<&'static Value, String> {
+    if let Some(val) = SPEC_SCHEMA.get() {
+        return Ok(val);
+    }
+    let parsed = parse_strict_json(SPEC_SCHEMA_JSON).map_err(|err| err.to_string())?;
+    Ok(SPEC_SCHEMA.get_or_init(|| parsed))
 }
 
 pub(super) fn admit_cases_json(raw: &str) -> Result<CasesSpec, Vec<SpecProblem>> {
@@ -51,8 +57,8 @@ pub(super) fn admit_cases_json(raw: &str) -> Result<CasesSpec, Vec<SpecProblem>>
 pub(super) fn admit_installation_value(
     value: &Value,
 ) -> Result<InstallationSpec, Vec<SpecProblem>> {
-    let schema = spec_schema_value()?;
-    let shape_errs = validate_json_schema(&schema, &[], value);
+    let schema = spec_schema_value().map_err(json_err)?;
+    let shape_errs = validate_json_schema(schema, &[], value);
     if !shape_errs.is_empty() {
         return Err(shape_errs
             .into_iter()
@@ -168,7 +174,7 @@ fn build_spec(
 fn decode_map<K, V, RV, KE>(
     raw: BTreeMap<String, RV>,
     parse_key: impl Fn(String) -> Result<K, KE>,
-    parse_val: impl Fn(RV) -> Result<V, String>,
+    parse_val: impl Fn(&str, RV) -> Result<V, SpecProblem>,
 ) -> MapResult<K, V>
 where
     K: Ord,
@@ -176,10 +182,8 @@ where
 {
     let mut out = BTreeMap::new();
     for (k, v) in raw {
-        out.insert(
-            parse_key(k).map_err(|e| decode_err(e.to_string()))?,
-            parse_val(v).map_err(decode_err)?,
-        );
+        let val = parse_val(&k, v).map_err(|p| vec![p])?;
+        out.insert(parse_key(k).map_err(|e| decode_err(e.to_string()))?, val);
     }
     Ok(out)
 }
@@ -192,12 +196,18 @@ fn decode_cases_parts(
     Ok(CasesSpecParts {
         name: raw.name,
         governed_by: ClassName::new(raw.governed_by).map_err(|e| decode_err(e.to_string()))?,
-        schemas: decode_map(raw.schemas, SchemaName::new, |v| decode_type_schema(&v))?,
-        roles: decode_map(raw.roles, RoleName::new, |v| convert_view_policy(&v))?,
-        classes: decode_map(raw.classes, ClassName::new, convert_class)?,
-        checks: decode_map(raw.checks, CheckId::new, convert_check)?,
-        actions: decode_map(raw.actions, ActionId::new, convert_action)?,
-        messages: decode_map(raw.messages, MessageKindName::new, convert_message)?,
+        schemas: decode_map(raw.schemas, SchemaName::new, |k, v| {
+            decode_type_schema(&v).map_err(|e| {
+                SpecProblem::new(&format!("schemas.{k}"), e, SpecProblemKind::SchemaViolation)
+            })
+        })?,
+        roles: decode_map(raw.roles, RoleName::new, |_, v| Ok(convert_view_policy(&v)))?,
+        classes: decode_map(raw.classes, ClassName::new, |_, v| convert_class(v))?,
+        checks: decode_map(raw.checks, CheckId::new, |_, v| convert_check(v))?,
+        actions: decode_map(raw.actions, ActionId::new, |_, v| convert_action(v))?,
+        messages: decode_map(raw.messages, MessageKindName::new, |_, v| {
+            convert_message(v)
+        })?,
         root: ProtocolName::new(raw.root).map_err(|e| decode_err(e.to_string()))?,
         protocols: decode_map(raw.protocols, ProtocolName::new, convert_protocol)?,
         canonical_cases_json,
@@ -210,15 +220,14 @@ fn decode_roster(
     canonical_roster_json: String,
     roster_hash: RosterHash,
 ) -> Result<RosterSpec, Vec<SpecProblem>> {
-    let seating = decode_map(raw.seating, RoleName::new, convert_seat_binding)?;
-    let mut grants = BTreeMap::new();
-    for (k, v) in raw.grants {
-        grants.insert(RoleName::new(k).map_err(|e| decode_err(e.to_string()))?, v);
-    }
+    let seating = decode_map(raw.seating, RoleName::new, |_, v| {
+        Ok(convert_seat_binding(v))
+    })?;
     Ok(RosterSpec {
         seating,
         caps: raw.caps,
-        grants,
+        spend_cap_usd: raw.spend_cap_usd,
+        grants: raw.grants,
         canonical_roster_json,
         roster_hash,
     })

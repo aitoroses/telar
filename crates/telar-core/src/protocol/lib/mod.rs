@@ -6,6 +6,7 @@ mod json_schema;
 mod schema;
 mod spec;
 
+pub use self::admit::spec_schema_value;
 pub use self::ids::{
     ActionId, CaseId, CasesHash, CheckId, ClassName, HashError, IdError, MessageKindName,
     ProtocolName, RoleName, RosterHash, SchemaName, SpecHash, StateName, StepName, is_identifier,
