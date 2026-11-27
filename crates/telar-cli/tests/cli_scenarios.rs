@@ -369,4 +369,57 @@ mod tests {
             .stderr(contains("spec.profile"))
             .stderr(contains("spec.roster.seating").not());
     }
+
+    #[test]
+    fn f12_and_f13_non_integer_numbers_and_same_step_bind_order() {
+        let dir = scratch("cli-f12-f13").unwrap();
+        let mut with_count = inlined_gated();
+        with_count["steps"][1]["expect"]["trail"]["counts"] =
+            json!([{ "match": { "kind": "case-opened" }, "equals": 999 }]);
+        let bad_count = dir.join("noninteger-count.json");
+        let raw_count = with_count.to_string().replace("999", "1.00000000000000001");
+        fs::write(&bad_count, raw_count).unwrap();
+        telar_cmd()
+            .args(["check", "scenario", bad_count.to_str().unwrap()])
+            .assert()
+            .code(1)
+            .stderr(contains("steps[1].expect.trail.counts[0].equals"));
+
+        let bad_clock = dir.join("noninteger-clock.json");
+        let raw_clock = inlined_gated()
+            .to_string()
+            .replace("5000", "0.99999999999999999");
+        fs::write(&bad_clock, raw_clock).unwrap();
+        telar_cmd()
+            .args(["check", "scenario", bad_clock.to_str().unwrap()])
+            .assert()
+            .code(1)
+            .stderr(contains("steps[3].input.advanceMs"));
+
+        for (name, c, seat) in [
+            ("z.json", "z-case", "a-seat"),
+            ("a.json", "a-case", "z-seat"),
+        ] {
+            let mut scen = inlined_gated();
+            scen["steps"] = json!([{
+                "input": { "kind": "open", "protocol": "release", "data": { "version": "1.0.0" }, "as": "r1" },
+                "bind": {
+                    c: { "kind": "case", "protocol": "release" },
+                    seat: { "kind": "seat", "role": "owner", "case": format!("${c}") }
+                }
+            }]);
+            let p = write_json(&dir, name, &scen);
+            telar_cmd()
+                .args(["check", "scenario", &p])
+                .assert()
+                .code(0)
+                .stdout(contains("VALID"));
+            telar_cmd()
+                .args(["scenario", "run", &p])
+                .assert()
+                .code(2)
+                .stderr(contains("UNSUPPORTED"))
+                .stderr(contains("steps[0].bind"));
+        }
+    }
 }
