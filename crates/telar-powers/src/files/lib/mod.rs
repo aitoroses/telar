@@ -82,6 +82,29 @@ impl FilesPower {
         })
     }
 
+    pub fn expand_scenario_paths(&self, relative_path: &str) -> Result<Vec<String>, FilesError> {
+        let canonical_root = canonical_root_dir(&self.root)?;
+        let (target, rel_prefix) = resolve_entry_under_root(&canonical_root, relative_path)?;
+        let meta = fs::metadata(&target).map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                FilesError::NotFound {
+                    path: relative_path.to_owned(),
+                }
+            } else {
+                FilesError::Io {
+                    message: err.to_string(),
+                }
+            }
+        })?;
+        if !meta.is_dir() {
+            return Ok(vec![rel_prefix]);
+        }
+        let mut found = Vec::new();
+        collect_scenario_files(&canonical_root, &target, &mut found)?;
+        found.sort();
+        Ok(found)
+    }
+
     pub fn open_sqlite(&self, relative_path: &str) -> Result<GrantedSqlite, FilesError> {
         let canonical_root = canonical_root_dir(&self.root)?;
         let rel = parse_relative_path(relative_path)?;
@@ -357,4 +380,76 @@ fn sqlite_err(err: &RusqliteError) -> FilesError {
     FilesError::Sqlite {
         message: err.to_string(),
     }
+}
+
+fn resolve_entry_under_root(
+    canonical_root: &Path,
+    relative_path: &str,
+) -> Result<(PathBuf, String), FilesError> {
+    if relative_path == "." {
+        return Ok((canonical_root.to_path_buf(), String::from(".")));
+    }
+    let rel = parse_relative_path(relative_path)?;
+    let candidate = walk_existing_without_symlinks(canonical_root, &rel)?;
+    let canonical_target = fs::canonicalize(&candidate).map_err(|err| {
+        if err.kind() == ErrorKind::NotFound {
+            FilesError::NotFound {
+                path: relative_path.to_owned(),
+            }
+        } else {
+            FilesError::Io {
+                message: err.to_string(),
+            }
+        }
+    })?;
+    if !canonical_target.starts_with(canonical_root) {
+        return Err(FilesError::PathEscape {
+            path: relative_path.to_owned(),
+        });
+    }
+    let rel_str = rel
+        .to_str()
+        .ok_or_else(|| FilesError::PathEscape {
+            path: relative_path.to_owned(),
+        })?
+        .to_owned();
+    Ok((canonical_target, rel_str))
+}
+
+fn collect_scenario_files(
+    canonical_root: &Path,
+    dir: &Path,
+    out: &mut Vec<String>,
+) -> Result<(), FilesError> {
+    let entries = fs::read_dir(dir).map_err(|err| FilesError::Io {
+        message: err.to_string(),
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|err| FilesError::Io {
+            message: err.to_string(),
+        })?;
+        let path = entry.path();
+        reject_if_symlink(&path)?;
+        let meta = fs::symlink_metadata(&path).map_err(|err| FilesError::Io {
+            message: err.to_string(),
+        })?;
+        if meta.is_dir() {
+            collect_scenario_files(canonical_root, &path, out)?;
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.ends_with(".scenario.json"))
+        {
+            let rel = path
+                .strip_prefix(canonical_root)
+                .map_err(|_err| FilesError::PathEscape {
+                    path: path.display().to_string(),
+                })?;
+            let rel_str = rel.to_str().ok_or_else(|| FilesError::Io {
+                message: format!("non-UTF-8 scenario path {}", path.display()),
+            })?;
+            out.push(rel_str.replace('\\', "/"));
+        }
+    }
+    Ok(())
 }
