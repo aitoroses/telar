@@ -478,6 +478,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "876fef147edbcbddc8ac5cbbba92c7b86519e314e86638596c09673b2ed01e7f"
 
 [[package]]
+name = "telar-cli"
+version = "0.1.0"
+dependencies = [
+ "assert_cmd",
+ "predicates",
+ "serde_json",
+ "telar-core",
+ "telar-powers",
+ "telar-scenario",
+ "telar-scratch",
+ "telar-store",
+]
+
+[[package]]
 name = "telar-core"
 version = "0.1.0"
 dependencies = [
@@ -502,6 +516,19 @@ dependencies = [
  "telar-scratch",
  "thiserror",
  "trybuild",
+]
+
+[[package]]
+name = "telar-scenario"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "telar-core",
+ "telar-powers",
+ "telar-scratch",
+ "telar-store",
+ "thiserror",
 ]
 
 [[package]]
