@@ -478,18 +478,13 @@ fn convert_bound(raw: RawBound, bpath: &str) -> Result<BoundSpec, SpecProblem> {
     let max = parse_bound_limit(&raw.max, &format!("{bpath}.max"))?;
     let by_field = raw
         .by_field
-        .map(|bf| {
-            let values = bf
-                .values
-                .into_iter()
-                .map(|(k, n)| {
-                    Ok((
-                        k.clone(),
-                        parse_bound_limit(&n, &format!("{bpath}.byField.values.{k}"))?,
-                    ))
-                })
-                .collect::<Result<BTreeMap<_, _>, SpecProblem>>()?;
-            Ok::<_, SpecProblem>(BoundByField {
+        .map(|bf| -> Result<BoundByField, SpecProblem> {
+            let mut values = BTreeMap::new();
+            for (k, n) in bf.values {
+                let lim = parse_bound_limit(&n, &format!("{bpath}.byField.values.{k}"))?;
+                values.insert(k, lim);
+            }
+            Ok(BoundByField {
                 field: bf.field,
                 values,
             })

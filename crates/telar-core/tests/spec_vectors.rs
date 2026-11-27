@@ -18,28 +18,24 @@ mod tests {
         assert_eq!(vectors.len(), 7);
         for entry in vectors {
             let name = entry["name"].as_str().unwrap();
-            let expected = &entry["expected"];
-            let installed = StoredInstallationSpec::from_value(entry["spec"].clone())
+            let exp = &entry["expected"];
+            let inst = StoredInstallationSpec::from_value(entry["spec"].clone())
                 .admit()
                 .unwrap_or_else(|e| panic!("vector {name} failed admission: {e:?}"));
             assert_eq!(
-                installed.version().cases_hash().as_str(),
-                expected["casesHash"].as_str().unwrap(),
-                "casesHash mismatch on {name}"
+                inst.version().cases_hash().as_str(),
+                exp["casesHash"].as_str().unwrap()
             );
             assert_eq!(
-                installed.version().roster_hash().as_str(),
-                expected["rosterHash"].as_str().unwrap(),
-                "rosterHash mismatch on {name}"
+                inst.version().roster_hash().as_str(),
+                exp["rosterHash"].as_str().unwrap()
             );
             assert_eq!(
-                installed.version().spec_hash().as_str(),
-                expected["specHash"].as_str().unwrap(),
-                "specHash mismatch on {name}"
+                inst.version().spec_hash().as_str(),
+                exp["specHash"].as_str().unwrap()
             );
-            let roundtrip =
-                CasesSpec::from_canonical_json(installed.cases().canonical_cases_json()).unwrap();
-            assert_eq!(roundtrip.cases_hash(), installed.cases().cases_hash());
+            let rt = CasesSpec::from_canonical_json(inst.cases().canonical_cases_json()).unwrap();
+            assert_eq!(rt.cases_hash(), inst.cases().cases_hash());
         }
     }
 
@@ -50,15 +46,9 @@ mod tests {
         let errs = StoredInstallationSpec::from_value(rejected["spec"].clone())
             .admit()
             .unwrap_err();
-        let expected_field = rejected["expectInvalidField"].as_str().unwrap();
-        assert!(
-            errs.iter().any(|e| e.path == expected_field),
-            "got {errs:?}"
-        );
-        assert!(
-            !errs.iter().any(|e| e.path.starts_with("roster.")),
-            "spurious roster diagnostic: {errs:?}"
-        );
+        let field = rejected["expectInvalidField"].as_str().unwrap();
+        assert!(errs.iter().any(|e| e.path == field), "got {errs:?}");
+        assert!(!errs.iter().any(|e| e.path.starts_with("roster.")));
     }
 
     #[test]

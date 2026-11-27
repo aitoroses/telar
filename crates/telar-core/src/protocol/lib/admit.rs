@@ -77,6 +77,17 @@ pub(super) fn admit_installation_value(
 
 type HashBundle = (String, CasesHash, String, RosterHash, SpecHash);
 
+type CanonRes<T> = Result<(String, T), Vec<SpecProblem>>;
+
+fn canon_hash<T, E: ToString>(
+    val: &Value,
+    wrap: impl FnOnce(String) -> Result<T, E>,
+) -> CanonRes<T> {
+    let canon = canonicalize_json(val).map_err(|e| json_err(e.to_string()))?;
+    let hash = wrap(sha256_hex(&canon)).map_err(|e| json_err(e.to_string()))?;
+    Ok((canon, hash))
+}
+
 fn compute_hashes(
     root_obj: &Map<String, Value>,
     full: &Value,
@@ -89,15 +100,9 @@ fn compute_hashes(
             SpecProblemKind::SchemaViolation,
         )]
     })?;
-    let canon_cases =
-        canonicalize_json(&Value::Object(cases_map)).map_err(|e| json_err(e.to_string()))?;
-    let canon_roster = canonicalize_json(&roster_val).map_err(|e| json_err(e.to_string()))?;
-    let canon_spec = canonicalize_json(full).map_err(|e| json_err(e.to_string()))?;
-    let cases_hash =
-        CasesHash::new(sha256_hex(&canon_cases)).map_err(|e| json_err(e.to_string()))?;
-    let roster_hash =
-        RosterHash::new(sha256_hex(&canon_roster)).map_err(|e| json_err(e.to_string()))?;
-    let spec_hash = SpecHash::new(sha256_hex(&canon_spec)).map_err(|e| json_err(e.to_string()))?;
+    let (canon_cases, cases_hash) = canon_hash(&Value::Object(cases_map), CasesHash::new)?;
+    let (canon_roster, roster_hash) = canon_hash(&roster_val, RosterHash::new)?;
+    let (_, spec_hash) = canon_hash(full, SpecHash::new)?;
     Ok((
         canon_cases,
         cases_hash,
