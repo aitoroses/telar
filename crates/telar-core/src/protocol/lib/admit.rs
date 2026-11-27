@@ -1,17 +1,9 @@
-use super::admit_wire::{
-    RawSpec, convert_action, convert_check, convert_class, convert_message, convert_protocol,
-    convert_seat_binding, convert_view_policy,
-};
+use super::admit_wire::{RawSpec, convert_raw_spec};
 use super::ids::{CasesHash, RosterHash, SpecHash};
 use super::jcs::{canonicalize_json, parse_strict_json, sha256_hex};
 use super::json_schema::validate_json_schema;
-use super::schema::decode_type_schema;
-use super::spec::{
-    CasesSpec, CasesSpecParts, InstallationSpec, RosterSpec, SpecProblem, SpecProblemKind,
-    SpecVersion,
-};
+use super::spec::{CasesSpec, InstallationSpec, SpecProblem, SpecProblemKind, SpecVersion};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 const SPEC_SCHEMA_JSON: &str = include_str!("../../../../../docs/design/telar.spec.v1.schema.json");
@@ -65,7 +57,7 @@ pub(super) fn admit_installation_value(
     };
     let (canon_cases, cases_hash, canon_roster, roster_hash, spec_hash) =
         compute_hashes(root_obj, value)?;
-    let (cases, roster) = build_spec(
+    let (cases, roster) = convert_raw_spec(
         raw,
         canon_cases,
         cases_hash.clone(),
@@ -84,7 +76,6 @@ pub(super) fn admit_installation_value(
 }
 
 type HashBundle = (String, CasesHash, String, RosterHash, SpecHash);
-type BuiltSpec = (CasesSpec, RosterSpec);
 
 fn compute_hashes(
     root_obj: &Map<String, Value>,
@@ -122,67 +113,4 @@ fn json_err(msg: String) -> Vec<SpecProblem> {
 
 fn decode_err(msg: String) -> Vec<SpecProblem> {
     vec![SpecProblem::new("", msg, SpecProblemKind::SchemaViolation)]
-}
-
-fn map_wire<K: Ord, R, V>(
-    raw: BTreeMap<super::admit_wire::Wire<K>, R>,
-    f: impl Fn(R) -> V,
-) -> BTreeMap<K, V> {
-    raw.into_iter().map(|(k, v)| (k.0, f(v))).collect()
-}
-
-fn build_spec(
-    raw: RawSpec,
-    canonical_cases_json: String,
-    cases_hash: CasesHash,
-    canonical_roster_json: String,
-    roster_hash: RosterHash,
-) -> Result<BuiltSpec, Vec<SpecProblem>> {
-    let schemas = raw
-        .schemas
-        .into_iter()
-        .map(|(k, v)| {
-            decode_type_schema(&v)
-                .map(|s| (k.0.clone(), s))
-                .map_err(|e| {
-                    vec![SpecProblem::new(
-                        &format!("schemas.{}", k.0),
-                        e,
-                        SpecProblemKind::SchemaViolation,
-                    )]
-                })
-        })
-        .collect::<Result<BTreeMap<_, _>, Vec<SpecProblem>>>()?;
-    let protocols = raw
-        .protocols
-        .into_iter()
-        .map(|(k, v)| {
-            convert_protocol(&k.0, v)
-                .map(|p| (k.0, p))
-                .map_err(|p| vec![p])
-        })
-        .collect::<Result<BTreeMap<_, _>, Vec<SpecProblem>>>()?;
-    let cases = CasesSpec::from_parts(CasesSpecParts {
-        name: raw.name,
-        governed_by: raw.governed_by.0,
-        schemas,
-        roles: map_wire(raw.roles, |v| convert_view_policy(&v)),
-        classes: map_wire(raw.classes, convert_class),
-        checks: map_wire(raw.checks, convert_check),
-        actions: map_wire(raw.actions, convert_action),
-        messages: map_wire(raw.messages, convert_message),
-        root: raw.root.0,
-        protocols,
-        canonical_cases_json,
-        cases_hash,
-    });
-    let roster = RosterSpec {
-        seating: map_wire(raw.roster.seating, convert_seat_binding),
-        caps: raw.roster.caps,
-        spend_cap_usd: raw.roster.spend_cap_usd,
-        grants: raw.roster.grants,
-        canonical_roster_json,
-        roster_hash,
-    };
-    Ok((cases, roster))
 }
