@@ -1,0 +1,26 @@
+id: a7-trail-deserialize
+language: rust
+severity: warning
+message: live trail type derives Deserialize directly without a Stored* boundary (structural, A7)
+note: |
+  Pressure: a deserialized trail record can reach live state without passing through a checked constructor.
+  Question: what Stored* raw type should own Deserialize and convert into this live type via a checked constructor?
+  Ideal: docs/structure.md#a7
+files:
+  - crates/telar-core/src/trail/**/*.rs
+rule:
+  not:
+    any:
+      - matches: in-test
+      - has:
+          field: name
+          regex: ^Stored
+  any:
+    - kind: struct_item
+    - kind: enum_item
+  follows:
+    stopBy:
+      not:
+        kind: attribute_item
+    kind: attribute_item
+    regex: \bDeserialize\b

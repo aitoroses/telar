@@ -1,0 +1,23 @@
+id: a1-core-words
+language: rust
+severity: warning
+message: telar-core names an installation word (structural, A1)
+note: |
+  Pressure: an installation concept (host, desk, factory, lane, turn, runtime, human, user) is leaking into telar-core.
+  Question: which core word from GLOSSARY.md (installation, case, protocol, step, bound, role, debt, answer, message, seat, view, effect, check, action, class, revert, release, world, trail, version, schema, migration, adoption) names this instead?
+  Ideal: docs/structure.md#a1
+files:
+  - crates/telar-core/src/**/*.rs
+rule:
+  not:
+    matches: in-test
+  all:
+    - any:
+        - kind: identifier
+        - kind: type_identifier
+        - kind: field_identifier
+        - kind: shorthand_field_identifier
+    - any:
+        - regex: ^(?i)(?:r#|.*_)?(?:hosts?|desks?|factory|factories|lanes?|turns?|runtimes?|humans?|users?)(?:_.*)?$
+        - regex: (?:^|[a-z0-9_])(?:Hosts?|Desks?|Factory|Factories|Lanes?|Turns?|Runtimes?|Humans?|Users?)(?:[A-Z0-9_]|$)
+        - regex: ^(?:r#)?(?:hosts?|desks?|factory|factories|lanes?|turns?|runtimes?|humans?|users?)[A-Z]

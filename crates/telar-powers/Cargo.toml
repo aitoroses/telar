@@ -1,0 +1,16 @@
+[package]
+name = "telar-powers"
+version = "0.1.0"
+description = "The four OS powers (process, files, network, clock), gated by core grants."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+telar-core.workspace = true
+
+[dev-dependencies]
+trybuild.workspace = true
+
+[lints]
+workspace = true

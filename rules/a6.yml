@@ -1,0 +1,15 @@
+id: a6-no-quickjs-in-core
+language: rust
+severity: warning
+message: telar-core references QuickJS or telar-js (structural, A6)
+note: |
+  Pressure: QuickJS bindings are leaking into telar-core, which must build and test without QuickJS.
+  Question: which port in telar_core::world lets telar-js plug in from outside core?
+  Ideal: docs/structure.md#a6
+files:
+  - crates/telar-core/src/**/*.rs
+rule:
+  any:
+    - kind: identifier
+    - kind: type_identifier
+  regex: ^(rquickjs|telar_js)$

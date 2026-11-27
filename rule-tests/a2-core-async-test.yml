@@ -1,0 +1,10 @@
+id: a2-core-async
+valid:
+  - "pub fn step() -> usize { 1 }"
+  - "pub fn run<F: FnOnce()>(f: F) { f(); }"
+  - "#[cfg(test)]\nmod tests { async fn helper() { let _ = async { 1 }.await; } }"
+invalid:
+  - "pub async fn step() -> usize { 1 }"
+  - "fn run() { let _ = async { 1 }; }"
+  - "fn run() { let _ = async move { 1 }; }"
+  - "fn poll(f: impl core::future::Future) { let _ = f.await; }"

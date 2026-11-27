@@ -1,0 +1,60 @@
+id: a2-core-io
+language: rust
+severity: warning
+message: telar-core reaches OS I/O, clock, threads, env, or tokio directly (structural, A2)
+note: |
+  Pressure: telar-core is reaching outside itself instead of taking the world through ports.
+  Question: which port trait or pure value in telar_core::world lets the caller or telar-powers supply this?
+  Ideal: docs/structure.md#a2
+files:
+  - crates/telar-core/src/**/*.rs
+rule:
+  not:
+    matches: in-test
+  any:
+    - all:
+        - kind: identifier
+        - regex: ^(fs|net|process|env|thread|time)$
+        - any:
+            - inside:
+                kind: scoped_identifier
+                field: name
+                has:
+                  field: path
+                  regex: ^(::\s*)?std$
+            - all:
+                - matches: leads
+                - inside:
+                    stopBy:
+                      kind: use_list
+                    kind: use_list
+                    inside:
+                      kind: scoped_use_list
+                      has:
+                        field: path
+                        regex: ^(::\s*)?std$
+    - all:
+        - any:
+            - kind: identifier
+            - kind: type_identifier
+        - regex: ^(SystemTime|Instant|tokio)$
+---
+id: a2-core-async
+language: rust
+severity: warning
+message: telar-core uses async or await (structural, A2)
+note: |
+  Pressure: asynchronous control flow is entering the synchronous core.
+  Question: how can telar-core stay a pure synchronous transition while an outer runner drives concurrency?
+  Ideal: docs/structure.md#a2
+files:
+  - crates/telar-core/src/**/*.rs
+rule:
+  not:
+    matches: in-test
+  any:
+    - kind: async_block
+    - kind: await_expression
+    - all:
+        - kind: function_modifiers
+        - regex: \basync\b

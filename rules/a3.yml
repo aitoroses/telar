@@ -1,0 +1,45 @@
+id: a3-powers-boundary
+language: rust
+severity: warning
+message: OS power (process, files, network, or clock) reached outside telar-powers (structural, A3)
+note: |
+  Pressure: a crate outside telar-powers is reaching process, files, network, or clock directly instead of through a granted power.
+  Question: which power and grant in telar-powers should mediate this operation?
+  Ideal: docs/structure.md#a3
+files:
+  - crates/*/src/**/*.rs
+ignores:
+  - crates/telar-powers/src/**/*.rs
+  - crates/telar-core/src/**/*.rs
+  - crates/telar-source-check/src/**/*.rs
+  - crates/telar-scratch/src/**/*.rs
+rule:
+  not:
+    matches: in-test
+  any:
+    - all:
+        - kind: identifier
+        - regex: ^(process|fs|net|time)$
+        - any:
+            - inside:
+                kind: scoped_identifier
+                field: name
+                has:
+                  field: path
+                  regex: ^(::\s*)?std$
+            - all:
+                - matches: leads
+                - inside:
+                    stopBy:
+                      kind: use_list
+                    kind: use_list
+                    inside:
+                      kind: scoped_use_list
+                      has:
+                        field: path
+                        regex: ^(::\s*)?std$
+    - all:
+        - any:
+            - kind: identifier
+            - kind: type_identifier
+        - regex: ^(SystemTime|Instant)$

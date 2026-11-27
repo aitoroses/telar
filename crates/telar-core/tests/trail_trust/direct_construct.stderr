@@ -1,0 +1,7 @@
+error[E0451]: field `id` of struct `telar_core::trail::Entry` is private
+ --> tests/trail_trust/direct_construct.rs:5:9
+  |
+4 |     let entry = Entry {
+  |                 ----- in this type
+5 |         id: String::from("unchecked"),
+  |         ^^ private field

@@ -1,0 +1,17 @@
+id: a2-core-io
+valid:
+  - "use std::collections::BTreeMap;"
+  - "use std::fmt;"
+  - "use core::time::Duration;"
+  - "#[cfg(test)]\nmod tests { use std::fs; use std::time::SystemTime; }"
+invalid:
+  - "use std::fs::read_to_string;"
+  - "use std::{collections::BTreeMap, net::TcpStream};"
+  - "use ::std::process::Command;"
+  - "fn f() { let _ = std::env::var(\"X\"); }"
+  - "use std::thread;"
+  - "use std::time::Duration;"
+  - "fn f() { let _ = SystemTime::now(); }"
+  - "fn f() { let _ = Instant::now(); }"
+  - "use tokio::runtime::Runtime;"
+  - "fn f() { tokio::spawn(()); }"

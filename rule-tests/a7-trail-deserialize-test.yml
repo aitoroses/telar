@@ -1,0 +1,10 @@
+id: a7-trail-deserialize
+valid:
+  - "#[derive(Debug, Deserialize)]\npub struct StoredEntry { id: String }"
+  - "#[derive(Debug, Clone, Deserialize)]\n#[serde(transparent)]\npub struct StoredId(String);"
+  - "#[derive(Debug, Serialize)]\npub struct Entry { id: String }"
+  - "#[cfg(test)]\nmod tests { #[derive(Deserialize)] struct Fixture { id: String } }"
+invalid:
+  - "#[derive(Debug, Deserialize)]\npub struct Entry { id: String }"
+  - "#[derive(Debug, serde::Deserialize)]\n#[serde(transparent)]\npub struct TrailId(String);"
+  - "#[derive(Deserialize)]\npub enum Fact { Opened }"

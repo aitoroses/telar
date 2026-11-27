@@ -1,0 +1,13 @@
+id: leads
+language: rust
+rule:
+  any:
+    - inside:
+        kind: use_list
+    - inside:
+        kind: use_as_clause
+        field: path
+        matches: leads
+    - inside:
+        field: path
+        matches: leads

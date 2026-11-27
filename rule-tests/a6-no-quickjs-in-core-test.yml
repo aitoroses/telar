@@ -1,0 +1,9 @@
+id: a6-no-quickjs-in-core
+valid:
+  - "use telar_core::world::PowerKind;"
+  - "pub struct Engine;"
+invalid:
+  - "use rquickjs::Runtime;"
+  - "fn f() { let _ = rquickjs::Context::full(); }"
+  - "use telar_js::JsAdapter;"
+  - "#[cfg(test)]\nmod tests { use rquickjs::Runtime; }"

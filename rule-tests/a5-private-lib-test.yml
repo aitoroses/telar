@@ -1,0 +1,8 @@
+id: a5-private-lib
+valid:
+  - "mod lib;\npub use lib::Entry;"
+  - "mod lib;\n#[cfg(test)]\nmod tests { pub mod lib {} }"
+invalid:
+  - "pub mod lib;"
+  - "pub(crate) mod lib;"
+  - "pub(super) mod lib;"

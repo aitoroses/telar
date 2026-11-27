@@ -1,0 +1,14 @@
+id: a3-powers-boundary
+valid:
+  - "use std::collections::BTreeMap;"
+  - "use telar_core::world::Grant;"
+  - "use core::time::Duration;"
+  - "#[cfg(test)]\nmod tests { use std::fs; use std::process::Command; }"
+invalid:
+  - "use std::process::Command;"
+  - "use std::fs::read_to_string;"
+  - "use std::{fmt, net::TcpStream};"
+  - "use ::std::time::SystemTime;"
+  - "fn f() { let _ = SystemTime::now(); }"
+  - "fn f() { let _ = Instant::now(); }"
+  - "fn f() { let _ = std::fs::read(\"a\"); }"

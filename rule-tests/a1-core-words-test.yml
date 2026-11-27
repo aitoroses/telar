@@ -1,0 +1,20 @@
+id: a1-core-words
+valid:
+  - "pub struct Case { pub protocol: String, pub seat: String }"
+  - "pub fn returns() -> ReturnValue { ReturnValue }"
+  - "pub enum Event { Returns, Refusal }"
+  - "pub fn action_return(trail_entry: usize) -> usize { trail_entry }"
+  - "#[cfg(test)]\nmod tests { fn factory() { let user = 1; let _ = user; } }"
+invalid:
+  - "pub struct HostConfig;"
+  - "pub fn desk_notice() {}"
+  - "pub struct Factory { pub id: String }"
+  - "pub fn lane_slug() {}"
+  - "const MAX_FAILED_TURNS: usize = 3;"
+  - "pub struct JsRuntime;"
+  - "pub enum SeatKind { Human }"
+  - "pub struct Seat { pub user_id: String }"
+  - "fn f() { let user = 1; let _ = user; }"
+  - "fn f() { let r#user = 1; let _ = r#user; }"
+  - "pub struct TurnCount(usize);"
+  - "fn f(hosts: usize) -> usize { hosts }"

@@ -1,0 +1,5 @@
+error[E0451]: field `grant` of struct `ProcessPower` is private
+ --> tests/grants/direct_power.rs:8:32
+  |
+8 |     let power = ProcessPower { grant };
+  |                                ^^^^^ private field

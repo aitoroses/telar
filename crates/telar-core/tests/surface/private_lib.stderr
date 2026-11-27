@@ -1,0 +1,13 @@
+error[E0603]: module `lib` is private
+ --> tests/surface/private_lib.rs:1:24
+  |
+1 | use telar_core::trail::lib::Entry;
+  |                        ^^^  ----- struct `Entry` is not publicly re-exported
+  |                        |
+  |                        private module
+  |
+note: the module `lib` is defined here
+ --> src/trail/mod.rs
+  |
+  | mod lib;
+  | ^^^^^^^

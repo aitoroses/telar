@@ -1,0 +1,12 @@
+id: a5-surface-only
+valid:
+  - "mod lib;\npub use lib::{Entry, StoredEntry};"
+  - "mod lib;\n#[cfg(test)]\nmod tests { fn ok() {} }"
+invalid:
+  - "mod lib;\npub fn leaked() {}"
+  - "mod lib;\npub struct Leaked;"
+  - "mod lib;\npub enum Leaked { A }"
+  - "mod lib;\npub trait Leaked {}"
+  - "mod lib;\npub type Leaked = usize;"
+  - "mod lib;\npub const LEAKED: usize = 1;"
+  - "mod lib;\nimpl Foo {}"

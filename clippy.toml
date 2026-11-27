@@ -1,0 +1,22 @@
+avoid-breaking-exported-api = false
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-dbg-in-tests = false
+cognitive-complexity-threshold = 10
+too-many-lines-threshold = 50
+too-many-arguments-threshold = 5
+type-complexity-threshold = 120
+max-struct-bools = 1
+max-fn-params-bools = 0
+excessive-nesting-threshold = 4
+disallowed-methods = [
+  { path = "std::env::var", reason = "configuration is read once, at the edge" },
+  { path = "std::process::Command::new", reason = "process execution belongs to telar-powers" },
+  { path = "std::thread::sleep", reason = "wait for a condition with telar_scratch::wait_until instead" },
+]
+disallowed-macros = [
+  { path = "std::println", reason = "output goes through the single emitter" },
+  { path = "std::eprintln", reason = "output goes through the single emitter" },
+]

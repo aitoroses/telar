@@ -1,0 +1,45 @@
+id: a5-private-lib
+language: rust
+severity: warning
+message: module exposes its internal lib submodule (local, A5)
+note: |
+  Keep mod lib private in <module>/mod.rs and re-export the public surface with pub use lib::... instead.
+  Ideal: docs/structure.md#a5
+files:
+  - crates/*/src/*/mod.rs
+ignores:
+  - crates/*/src/*/lib/**
+rule:
+  kind: mod_item
+  not:
+    matches: in-test
+  all:
+    - has:
+        field: name
+        regex: ^lib$
+    - has:
+        kind: visibility_modifier
+---
+id: a5-surface-only
+language: rust
+severity: warning
+message: module surface file defines an item directly instead of re-exporting from private mod lib (local, A5)
+note: |
+  Keep <module>/mod.rs to private mod lib; and pub use re-exports; move definitions into <module>/lib/.
+  Ideal: docs/structure.md#a5
+files:
+  - crates/*/src/*/mod.rs
+ignores:
+  - crates/*/src/*/lib/**
+rule:
+  not:
+    matches: in-test
+  any:
+    - kind: function_item
+    - kind: struct_item
+    - kind: enum_item
+    - kind: trait_item
+    - kind: type_item
+    - kind: const_item
+    - kind: static_item
+    - kind: impl_item
