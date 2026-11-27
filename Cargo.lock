@@ -500,6 +500,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "telar-scenario"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "telar-core",
+ "telar-powers",
+ "telar-scratch",
+]
+
+[[package]]
 name = "telar-scratch"
 version = "0.1.0"
 dependencies = [
