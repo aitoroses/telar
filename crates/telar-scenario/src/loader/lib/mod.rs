@@ -8,12 +8,13 @@ pub use self::types::{
 };
 
 use self::steps::{join, parse_steps};
-use serde_json::{Map, Value};
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use telar_core::protocol::{
-    InstallationSpec, PatternMatcher, StoredInstallationSpec, is_identifier, parse_strict_json,
-    spec_schema_value, validate_json_schema_with_patterns,
+    ExactJson, InstallationSpec, PatternMatcher, StoredInstallationSpec, is_identifier,
+    parse_exact_json, parse_strict_json, spec_schema_value, validate_json_schema_with_patterns,
 };
 use telar_core::world::TimestampMs;
 use telar_powers::files::FilesPower;
@@ -38,6 +39,14 @@ fn err_one(path: &str, msg: impl Into<String>) -> Vec<ValidationIssue> {
     vec![ValidationIssue::new(path, msg)]
 }
 
+fn notice(feature: String, reason: impl Into<String>) -> UnsupportedNotice {
+    UnsupportedNotice {
+        path: feature.clone(),
+        feature,
+        reason: reason.into(),
+    }
+}
+
 pub fn load_scenario(
     files: &FilesPower,
     relative_path: &str,
@@ -57,7 +66,7 @@ pub fn load_scenario_from_str(
     files: Option<&FilesPower>,
     base_dir: &str,
 ) -> Result<LoadedScenario, Vec<ValidationIssue>> {
-    let value = parse_strict_json(raw).map_err(|e| err_one("", e.to_string()))?;
+    let value = parse_exact_json(raw).map_err(|e| err_one("", e.to_string()))?;
     validate_scenario_shape(&value)?;
     let Some(obj) = value.as_object() else {
         return Err(err_one("", "expected scenario JSON object"));
@@ -76,58 +85,62 @@ pub fn load_scenario_from_str(
     };
     let stories = obj
         .get("stories")
-        .and_then(Value::as_array)
+        .and_then(ExactJson::as_array)
         .map_or_default(|a| {
             a.iter()
-                .filter_map(Value::as_str)
+                .filter_map(ExactJson::as_str)
                 .map(String::from)
                 .collect()
         });
-    let get = |k| obj.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    let str_at = |k| {
+        obj.get(k)
+            .and_then(ExactJson::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
     Ok(LoadedScenario {
-        id: get("id"),
-        title: get("title"),
+        id: str_at("id"),
+        title: str_at("title"),
         stories,
         spec,
-        config: obj.get("config").cloned(),
+        config: obj.get("config").map(ExactJson::to_value),
         world,
         steps,
     })
 }
 
-fn validate_scenario_shape(value: &Value) -> Result<(), Vec<ValidationIssue>> {
+fn validate_scenario_shape(value: &ExactJson) -> Result<(), Vec<ValidationIssue>> {
     let sc = if let Some(v) = SCENARIO_SCHEMA.get() {
         v
     } else {
         let p = parse_strict_json(SCENARIO_SCHEMA_JSON).map_err(|e| err_one("", e.to_string()))?;
         SCENARIO_SCHEMA.get_or_init(|| p)
     };
-    let ext = [(
-        "./telar.spec.v1.schema.json",
-        spec_schema_value().map_err(|e| err_one("", e))?,
-    )];
+    let spec_sc = spec_schema_value().map_err(|e| err_one("", e))?;
+    let ext = [("./telar.spec.v1.schema.json", spec_sc)];
     let pats: [(&str, PatternMatcher); 2] = [
         ("^[a-z0-9][a-z0-9/_.-]*$", is_scenario_id),
         ("^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$", is_namespaced_kind),
     ];
     let errs = validate_json_schema_with_patterns(sc, &ext, &pats, value);
     if errs.is_empty() {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(errs
+            .into_iter()
+            .map(|e| ValidationIssue::new(&e.path, e.message))
+            .collect())
     }
-    Err(errs
-        .into_iter()
-        .map(|e| ValidationIssue::new(&e.path, e.message))
-        .collect())
 }
 
 fn load_spec_field(
-    obj: &Map<String, Value>,
+    obj: &BTreeMap<String, ExactJson>,
     files: Option<&FilesPower>,
     base_dir: &str,
     issues: &mut Vec<ValidationIssue>,
 ) -> Option<InstallationSpec> {
-    let spec_value = match obj.get("spec")? {
-        Value::String(rel) => {
+    let spec_exact = match obj.get("spec")? {
+        ExactJson::String(rel) => {
             let loaded = match (files, join_relative_path(base_dir, rel)) {
                 (None, _) => Err(String::from(
                     "cannot resolve relative spec path without FilesPower",
@@ -136,16 +149,18 @@ fn load_spec_field(
                 (Some(p), Some(r)) => p
                     .read_to_string(&r)
                     .map_err(|e| e.to_string())
-                    .and_then(|t| parse_strict_json(&t).map_err(|e| e.to_string())),
+                    .and_then(|t| parse_exact_json(&t).map_err(|e| e.to_string())),
             };
             loaded
                 .map_err(|m| issues.push(ValidationIssue::new("spec", m)))
                 .ok()?
         }
-        v @ Value::Object(_) => v.clone(),
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => return None,
+        v @ ExactJson::Object(_) => v.clone(),
+        ExactJson::Null | ExactJson::Bool(_) | ExactJson::Number(_) | ExactJson::Array(_) => {
+            return None;
+        }
     };
-    StoredInstallationSpec::from_value(spec_value)
+    StoredInstallationSpec::from_exact(spec_exact)
         .admit()
         .map_err(|ps| {
             issues.extend(
@@ -181,18 +196,13 @@ fn join_relative_path(base_dir: &str, rel: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn notice(feature: String, reason: impl Into<String>) -> UnsupportedNotice {
-    UnsupportedNotice {
-        path: feature.clone(),
-        feature,
-        reason: reason.into(),
-    }
-}
-
-fn parse_world(obj: &Map<String, Value>, issues: &mut Vec<ValidationIssue>) -> ScenarioWorld {
+fn parse_world(
+    obj: &BTreeMap<String, ExactJson>,
+    issues: &mut Vec<ValidationIssue>,
+) -> ScenarioWorld {
     let def =
         TimestampMs::parse_iso_utc(DEFAULT_CLOCK_START).unwrap_or_else(|_| TimestampMs::new(0));
-    let Some(map) = obj.get("world").and_then(Value::as_object) else {
+    let Some(map) = obj.get("world").and_then(ExactJson::as_object) else {
         return ScenarioWorld {
             clock_start: def,
             unsupported_fields: Vec::new(),
@@ -209,21 +219,21 @@ fn parse_world(obj: &Map<String, Value>, issues: &mut Vec<ValidationIssue>) -> S
                 def
             })
     });
-    let mut unsupported_fields = Vec::new();
+    let mut unsup = Vec::new();
     for key in ["checks", "actions", "seats"] {
         if map
             .get(key)
-            .and_then(Value::as_object)
+            .and_then(ExactJson::as_object)
             .is_some_and(|m| !m.is_empty())
         {
             let f = format!("world.{key}");
             let r = format!("declarative {f} stubs are not implemented in T2");
-            unsupported_fields.push(notice(f, r));
+            unsup.push(notice(f, r));
         }
     }
-    if let Some(ext) = map.get("extensions").and_then(Value::as_object) {
+    if let Some(ext) = map.get("extensions").and_then(ExactJson::as_object) {
         for key in ext.keys() {
-            unsupported_fields.push(notice(
+            unsup.push(notice(
                 format!("world.extensions.{key}"),
                 "world extensions require a plugin (outside T2)",
             ));
@@ -231,6 +241,6 @@ fn parse_world(obj: &Map<String, Value>, issues: &mut Vec<ValidationIssue>) -> S
     }
     ScenarioWorld {
         clock_start,
-        unsupported_fields,
+        unsupported_fields: unsup,
     }
 }
