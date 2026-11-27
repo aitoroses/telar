@@ -5,7 +5,8 @@ mod tests {
     use std::collections::BTreeMap;
     use telar_core::protocol::{
         AckDecl, BoundLimit, CasesSpec, MessageKindName, ProtocolName, RoleName, SchemaName,
-        StoredInstallationSpec, ValidatorRegistry, parse_strict_json, validate_data_map,
+        SpecProblemKind, StoredInstallationSpec, ValidatorRegistry, parse_strict_json,
+        validate_data_map,
     };
 
     const VECTORS_JSON: &str = include_str!("../../../docs/design/examples/t2-spec-vectors.json");
@@ -112,6 +113,82 @@ mod tests {
         assert!(
             errs.iter()
                 .any(|e| e.path == "protocols.main.steps[0].bound.max")
+        );
+    }
+
+    #[test]
+    fn unbounded_cycle_and_graph_and_unknown_refs_fail_semantic_admission() {
+        let doc: Value = parse_strict_json(VECTORS_JSON).unwrap();
+        let mut unbounded = doc["hashVectors"][2]["spec"].clone();
+        unbounded["protocols"]["release"]["steps"][2]
+            .as_object_mut()
+            .unwrap()
+            .remove("bound");
+        let cyc_errs = StoredInstallationSpec::from_value(unbounded)
+            .admit()
+            .unwrap_err();
+        assert!(
+            cyc_errs
+                .iter()
+                .any(|e| e.kind == SpecProblemKind::UnboundedCycle),
+            "got {cyc_errs:?}"
+        );
+
+        let mut bad_graph = doc["hashVectors"][0]["spec"].clone();
+        bad_graph["governedBy"] = json!("missing-class");
+        bad_graph["protocols"]["release"]["steps"][0]["from"] = json!("released");
+        let graph_errs = StoredInstallationSpec::from_value(bad_graph)
+            .admit()
+            .unwrap_err();
+        assert!(graph_errs.iter().any(|e| e.path == "governedBy"));
+        assert!(
+            graph_errs
+                .iter()
+                .any(|e| e.kind == SpecProblemKind::InvalidGraph)
+        );
+    }
+
+    #[test]
+    fn sb2_f9_unreachable_and_dead_end_states_rejected_with_field_paths() {
+        let doc: Value = parse_strict_json(VECTORS_JSON).unwrap();
+        let mut unreachable = doc["hashVectors"][0]["spec"].clone();
+        unreachable["protocols"]["release"]["states"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("orphan"));
+        let errs = StoredInstallationSpec::from_value(unreachable)
+            .admit()
+            .unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.path == "protocols.release.states[3]" && e.kind == SpecProblemKind::InvalidGraph
+            }),
+            "got {errs:?}"
+        );
+
+        let mut dead_end = doc["hashVectors"][0]["spec"].clone();
+        dead_end["protocols"]["release"]["states"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("dead"));
+        dead_end["protocols"]["release"]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "name": "go-dead",
+                "from": "boarded",
+                "to": "dead",
+                "needs": [{ "kind": "check", "check": "release.ci-green", "args": { "version": { "$field": "version" } } }],
+                "then": []
+            }));
+        let dead_errs = StoredInstallationSpec::from_value(dead_end)
+            .admit()
+            .unwrap_err();
+        assert!(
+            dead_errs.iter().any(|e| {
+                e.path == "protocols.release.states[3]" && e.kind == SpecProblemKind::InvalidGraph
+            }),
+            "got {dead_errs:?}"
         );
     }
 }

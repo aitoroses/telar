@@ -70,6 +70,11 @@ pub(super) fn admit_installation_exact(
         roster_hash.clone(),
     );
     let (cases, roster) = convert_raw_spec(raw, exact, hashes)?;
+    let mut problems = Vec::new();
+    super::admit_verify::verify_semantics(&cases, &roster, &mut problems);
+    if !problems.is_empty() {
+        return Err(problems);
+    }
     let ver = SpecVersion {
         spec,
         cases: cases_hash,
@@ -79,7 +84,6 @@ pub(super) fn admit_installation_exact(
 }
 
 type HashBundle = (String, CasesHash, String, RosterHash, SpecHash);
-
 type CanonRes<T> = Result<(String, T), Vec<SpecProblem>>;
 
 fn canon_hash<T, E: ToString>(
