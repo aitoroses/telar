@@ -1,6 +1,7 @@
 mod ids;
 mod jcs;
 mod json_schema;
+mod schema;
 
 pub use self::ids::{
     ActionId, CaseId, CasesHash, CheckId, ClassName, HashError, IdError, MessageKindName,
@@ -12,3 +13,7 @@ pub use self::jcs::{
     CanonicalError, StrictJsonError, canonicalize_json, parse_strict_json, sha256_hex,
 };
 pub use self::json_schema::{JsonSchemaError, validate_json_schema};
+pub use self::schema::{
+    DataMap, FieldSchema, LiteralValue, TypeSchema, ValidatorRegistry, ValueError, ValueValidator,
+    decode_type_schema, find_schema_ref_issues, validate_data_map, validate_value,
+};
