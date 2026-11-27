@@ -1,7 +1,9 @@
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
-    use telar_core::protocol::{canonicalize_json, parse_strict_json, sha256_hex};
+    use telar_core::protocol::{
+        canonicalize_json, parse_exact_json, parse_strict_json, sha256_hex,
+    };
 
     const VECTORS_JSON: &str = include_str!("../../../docs/design/examples/t2-spec-vectors.json");
 
@@ -42,8 +44,25 @@ mod tests {
             r#"{"s":"\uD800"}"#,
             r#"{"s":"\uDC00"}"#,
             r#"{"s":"\uDC00\uD800"}"#,
+            r#"{"n":1e400}"#,
+            r#"{"n":01}"#,
         ] {
             assert!(parse_strict_json(bad).is_err(), "expected error for {bad}");
         }
+        let exact =
+            parse_exact_json(r#"{"a":1.00000000000000001,"b":0.99999999999999999,"c":5000.0}"#)
+                .unwrap();
+        assert_eq!(
+            exact.get("a").unwrap().as_number().unwrap().as_str(),
+            "1.00000000000000001"
+        );
+        assert_eq!(
+            exact.get("b").unwrap().as_number().unwrap().as_str(),
+            "0.99999999999999999"
+        );
+        assert_eq!(
+            exact.get("c").unwrap().as_number().unwrap().as_str(),
+            "5000.0"
+        );
     }
 }
