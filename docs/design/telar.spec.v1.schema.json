@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://telar.dev/schemas/telar.spec.v1.schema.json",
-  "title": "telar.spec/1",
-  "description": "Versioned wire contract for an installation specification as data, shared by authoring compilers and telar engines.",
+  "title": "telar.spec/1 (Milestone A admission profile)",
+  "description": "Versioned wire contract for an installation specification as data under the Milestone A admission profile ('m1'). Decided declarative fields for later milestones (actions, revert/release, protocol role views) are admitted cleanly and reported UNSUPPORTED when outside a runner's implemented surface. Additive extensions in later milestones declare a higher profile name.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -22,6 +22,10 @@
   "properties": {
     "format": {
       "const": "telar.spec/1"
+    },
+    "profile": {
+      "const": "m1",
+      "description": "Optional admission profile marker (defaults to 'm1'). Future profiles add fields or variants additively without breaking m1 artifacts."
     },
     "name": {
       "$ref": "#/$defs/identifier"
@@ -44,7 +48,7 @@
     },
     "roles": {
       "type": "object",
-      "description": "Roles participating in protocols, each with its trail view policy.",
+      "description": "Roles participating in protocols, each with its installation-wide default trail view policy (overridable per protocol via protocol.roleViews).",
       "propertyNames": { "$ref": "#/$defs/identifier" },
       "additionalProperties": { "$ref": "#/$defs/roleDecl" }
     },
@@ -56,7 +60,7 @@
     },
     "actions": {
       "type": "object",
-      "description": "Declared world actions keyed by action id.",
+      "description": "Declared world actions keyed by action id. Decided action fields (class, revert, release) are admitted cleanly and reported UNSUPPORTED until the actions slice.",
       "propertyNames": { "$ref": "#/$defs/namespacedOrId" },
       "additionalProperties": { "$ref": "#/$defs/actionDecl" }
     },
@@ -78,7 +82,7 @@
     },
     "roster": {
       "$ref": "#/$defs/rosterDecl",
-      "description": "Live operational bindings only (seating, caps, spend cap, grants). Hashed separately from cases so live updates never alter running case graphs or bounds."
+      "description": "Live operational bindings only (seating, caps, spendCapUsd, grants). Hashed separately from cases so live updates never alter running case graphs or bounds."
     }
   },
   "$defs": {
@@ -92,6 +96,12 @@
       "minLength": 1,
       "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?$"
     },
+    "validatorId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*/[a-z][a-z0-9-]*/[1-9][0-9]*$",
+      "description": "Opaque named value validator resolved at the runner boundary (for example, 'telar.std/brief/1'). Core never hardcodes validator names."
+    },
     "typeSchema": {
       "oneOf": [
         {
@@ -101,8 +111,7 @@
           "properties": {
             "kind": { "const": "string" },
             "brand": { "type": "string", "minLength": 1 },
-            "nonEmpty": { "type": "boolean" },
-            "pattern": { "type": "string", "minLength": 1 }
+            "nonEmpty": { "type": "boolean" }
           }
         },
         {
@@ -176,7 +185,8 @@
                   "optional": { "const": true }
                 }
               }
-            }
+            },
+            "validator": { "$ref": "#/$defs/validatorId" }
           }
         },
         {
@@ -200,17 +210,6 @@
           "properties": {
             "kind": { "const": "ref" },
             "schema": { "$ref": "#/$defs/identifier" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "std"],
-          "properties": {
-            "kind": { "const": "std-ref" },
-            "std": {
-              "enum": ["telar.std/brief/1", "telar.std/typed-ref/1"]
-            }
           }
         }
       ]
@@ -245,7 +244,7 @@
         "admitsImpossible": { "type": "boolean" }
       }
     },
-    "roleDecl": {
+    "viewPolicyDecl": {
       "type": "object",
       "additionalProperties": false,
       "required": ["view"],
@@ -258,6 +257,9 @@
           "description": "When true with lineage view, includes the closed predecessor case named by the protocol's predecessorField."
         }
       }
+    },
+    "roleDecl": {
+      "$ref": "#/$defs/viewPolicyDecl"
     },
     "checkDecl": {
       "type": "object",
@@ -274,6 +276,18 @@
       "properties": {
         "input": { "$ref": "#/$defs/identifier" },
         "output": { "$ref": "#/$defs/identifier" },
+        "class": {
+          "$ref": "#/$defs/identifier",
+          "description": "Optional authorization/risk class governing this action (admitted in m1; execution UNSUPPORTED until actions slice)."
+        },
+        "revert": {
+          "$ref": "#/$defs/namespacedOrId",
+          "description": "Optional compensating action id on rollback (admitted in m1; execution UNSUPPORTED until actions slice)."
+        },
+        "release": {
+          "$ref": "#/$defs/namespacedOrId",
+          "description": "Optional cleanup/release action id on cancel or close (admitted in m1; execution UNSUPPORTED until actions slice)."
+        },
         "reversible": { "type": "boolean" }
       }
     },
@@ -388,10 +402,10 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "classFromAnswerField", "allowedClasses"],
+          "required": ["kind", "classFromCaseField", "allowedClasses"],
           "properties": {
             "kind": { "const": "authorization" },
-            "classFromAnswerField": { "type": "string", "minLength": 1 },
+            "classFromCaseField": { "type": "string", "minLength": 1 },
             "allowedClasses": {
               "type": "array",
               "minItems": 1,
@@ -403,10 +417,13 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "protocol", "condition", "allowEmpty"],
+          "required": ["kind", "condition", "allowEmpty"],
           "properties": {
             "kind": { "const": "children" },
-            "protocol": { "$ref": "#/$defs/identifier" },
+            "protocol": {
+              "$ref": "#/$defs/identifier",
+              "description": "Optional filter; when omitted, checks all direct children of any protocol."
+            },
             "condition": { "enum": ["ended", "state"] },
             "state": { "$ref": "#/$defs/identifier" },
             "allowEmpty": { "type": "boolean" }
@@ -425,6 +442,15 @@
               "uniqueItems": true,
               "items": { "$ref": "#/$defs/identifier" }
             }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "step"],
+          "properties": {
+            "kind": { "const": "bound-reached" },
+            "step": { "$ref": "#/$defs/identifier" }
           }
         }
       ]
@@ -451,7 +477,6 @@
             "protocol": { "$ref": "#/$defs/identifier" },
             "forRole": { "$ref": "#/$defs/identifier" },
             "seatScopeFromField": { "type": "string", "minLength": 1 },
-            "initialState": { "$ref": "#/$defs/identifier" },
             "dataMap": {
               "type": "object",
               "additionalProperties": { "$ref": "#/$defs/argValue" }
@@ -493,6 +518,19 @@
       "required": ["max", "onLimit"],
       "properties": {
         "max": { "type": "integer", "minimum": 1 },
+        "byField": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["field", "values"],
+          "description": "Static scope-keyed override table compiled into cases (never roster), selecting bound.max from an immutable case-open field with fallback to max.",
+          "properties": {
+            "field": { "type": "string", "minLength": 1 },
+            "values": {
+              "type": "object",
+              "additionalProperties": { "type": "integer", "minimum": 1 }
+            }
+          }
+        },
         "onLimit": { "$ref": "#/$defs/identifier" }
       }
     },
@@ -539,6 +577,12 @@
           "type": "string",
           "minLength": 1,
           "description": "Optional case data field holding the CaseId of a closed predecessor case."
+        },
+        "roleViews": {
+          "type": "object",
+          "description": "Per-protocol view policy overrides keyed by declared RoleName; overrides roles[role] for seats on this protocol.",
+          "propertyNames": { "$ref": "#/$defs/identifier" },
+          "additionalProperties": { "$ref": "#/$defs/viewPolicyDecl" }
         },
         "children": {
           "type": "array",

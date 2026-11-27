@@ -1,10 +1,37 @@
 {
   "format": "telar.spec-vectors/1",
-  "canonicalJsonRule": "UTF-8 JSON with no insignificant whitespace; object keys sorted lexicographically by Unicode code point (ASCII order for spec keys); array order preserved; integer numbers emitted without fractional .0.",
+  "canonicalJsonRule": "RFC 8785 (JCS): UTF-8 without BOM, no insignificant whitespace, object keys sorted by UTF-16 code units, strings escape only quote/backslash/b/f/n/r/t and U+0000..U+001F as lowercase \\u00xx with non-ASCII emitted as raw UTF-8, finite IEEE-754 f64 formatted per ECMAScript Number::toString (-0 normalized to 0).",
   "hashAlgorithm": "sha256-hex-64",
   "casesPartRule": "Top-level telar.spec/1 object with the roster key omitted.",
   "rosterPartRule": "Value of the top-level roster key.",
   "specPartRule": "Full top-level telar.spec/1 object including roster.",
+  "jcsByteVectors": [
+    {
+      "name": "non-ascii-and-escapes",
+      "input": {
+        "b": "Revisión — café 日本語",
+        "a": "\"q\" \\s\n\t\u001f"
+      },
+      "expectedCanonical": "{\"a\":\"\\\"q\\\" \\\\s\\n\\t\\u001f\",\"b\":\"Revisión — café 日本語\"}"
+    },
+    {
+      "name": "numeric-jcs-edges",
+      "input": {
+        "tiny": 1e-7,
+        "small": 0.000001,
+        "huge": 1e+21,
+        "whole": 42,
+        "negZero": 0,
+        "frac": 0.75
+      },
+      "expectedCanonical": "{\"frac\":0.75,\"huge\":1e+21,\"negZero\":0,\"small\":0.000001,\"tiny\":1e-7,\"whole\":42}"
+    },
+    {
+      "name": "raw-json-number-normalization",
+      "rawJson": "{\"negZero\":-0.0,\"whole\":42.0,\"tiny\":1e-07,\"huge\":1E+21,\"small\":0.0000010}",
+      "expectedCanonical": "{\"huge\":1e+21,\"negZero\":0,\"small\":0.000001,\"tiny\":1e-7,\"whole\":42}"
+    }
+  ],
   "hashVectors": [
     {
       "name": "base",
@@ -613,6 +640,654 @@
         "rosterHash": "2fded0fc23ce57ce3e42b8d1ba65f1150dc9a64075b71c3dcf377f06ea3d7e1e",
         "specHash": "df617bc6ac46d24e238506365fb2ba45a46a2cbfeeddb4ee66d33f217d50e496"
       }
+    },
+    {
+      "name": "non-ascii-and-escapes",
+      "description": "Non-ASCII UTF-8 characters and JSON control/quote/backslash escapes canonicalize identically across Rust and TypeScript (F3).",
+      "spec": {
+        "format": "telar.spec/1",
+        "name": "check-gated-release",
+        "governedBy": "spec-change",
+        "schemas": {
+          "release-data": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "ci-input": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "health-input": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "note-payload": {
+            "kind": "struct",
+            "fields": {
+              "label": {
+                "schema": {
+                  "kind": "literal",
+                  "value": "Revisión — café 日本語 \"q\" \\s\n\t\u001f"
+                }
+              }
+            }
+          }
+        },
+        "classes": {
+          "spec-change": {
+            "authorizedRoles": [
+              "owner"
+            ],
+            "requires": [],
+            "admitsImpossible": false
+          }
+        },
+        "roles": {
+          "owner": {
+            "view": "all"
+          }
+        },
+        "checks": {
+          "release.ci-green": {
+            "input": "ci-input"
+          },
+          "release.health-ok": {
+            "input": "health-input"
+          }
+        },
+        "actions": {},
+        "messages": {
+          "release-note": {
+            "payload": "note-payload",
+            "template": "Nota — {{label}}",
+            "ack": {
+              "kind": "none"
+            }
+          }
+        },
+        "root": "release",
+        "protocols": {
+          "release": {
+            "states": [
+              "boarded",
+              "verified",
+              "released"
+            ],
+            "start": "boarded",
+            "final": [
+              "released"
+            ],
+            "data": "release-data",
+            "children": [],
+            "steps": [
+              {
+                "name": "verify-ci",
+                "from": "boarded",
+                "to": "verified",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.ci-green",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": []
+              },
+              {
+                "name": "verify-health",
+                "from": "verified",
+                "to": "released",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.health-ok",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": []
+              }
+            ]
+          }
+        },
+        "roster": {
+          "seating": {
+            "owner": {
+              "provider": "provider-a",
+              "model": "model-v1",
+              "effort": "medium"
+            }
+          },
+          "caps": {
+            "account-a": 0.9
+          },
+          "grants": {}
+        }
+      },
+      "expected": {
+        "casesHash": "aee5ca897372220eddf3e219f86127cd4c488faf71397e4360926a57fab1ccee",
+        "rosterHash": "2fded0fc23ce57ce3e42b8d1ba65f1150dc9a64075b71c3dcf377f06ea3d7e1e",
+        "specHash": "0eadd39164745384ad7528dd68dc0898ab36e0dd58129e33c4a06cfe305c06b9"
+      }
+    },
+    {
+      "name": "numeric-jcs-edges",
+      "description": "RFC 8785 number serialization pins 1e-7 (not 1e-07), 1e+21, 0.75, 42, and 0 identically across Rust and TypeScript (F3).",
+      "spec": {
+        "format": "telar.spec/1",
+        "name": "check-gated-release",
+        "governedBy": "spec-change",
+        "schemas": {
+          "release-data": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "ci-input": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "health-input": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "numeric-edges": {
+            "kind": "struct",
+            "fields": {
+              "tiny": {
+                "schema": {
+                  "kind": "literal",
+                  "value": 1e-7
+                }
+              },
+              "huge": {
+                "schema": {
+                  "kind": "literal",
+                  "value": 1e+21
+                }
+              },
+              "zero": {
+                "schema": {
+                  "kind": "literal",
+                  "value": 0
+                }
+              },
+              "whole": {
+                "schema": {
+                  "kind": "literal",
+                  "value": 42
+                }
+              }
+            }
+          }
+        },
+        "classes": {
+          "spec-change": {
+            "authorizedRoles": [
+              "owner"
+            ],
+            "requires": [],
+            "admitsImpossible": false
+          }
+        },
+        "roles": {
+          "owner": {
+            "view": "all"
+          }
+        },
+        "checks": {
+          "release.ci-green": {
+            "input": "ci-input"
+          },
+          "release.health-ok": {
+            "input": "health-input"
+          }
+        },
+        "actions": {},
+        "messages": {},
+        "root": "release",
+        "protocols": {
+          "release": {
+            "states": [
+              "boarded",
+              "verified",
+              "released"
+            ],
+            "start": "boarded",
+            "final": [
+              "released"
+            ],
+            "data": "release-data",
+            "children": [],
+            "steps": [
+              {
+                "name": "verify-ci",
+                "from": "boarded",
+                "to": "verified",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.ci-green",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": []
+              },
+              {
+                "name": "verify-health",
+                "from": "verified",
+                "to": "released",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.health-ok",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": []
+              }
+            ]
+          }
+        },
+        "roster": {
+          "seating": {
+            "owner": {
+              "provider": "provider-a",
+              "model": "model-v1",
+              "effort": "medium"
+            }
+          },
+          "caps": {
+            "account-a": 0.75
+          },
+          "grants": {},
+          "spendCapUsd": 1e-7
+        }
+      },
+      "expected": {
+        "casesHash": "41681323512daf1a0292ae6a4429f328172c933fd168d662e27c8a49be7da67f",
+        "rosterHash": "821ef1414cd6e14a7c079ba8f3a5fb58dfd1e9992ee772e82eacb06a20f9c592",
+        "specHash": "3f45571ae037729863ed83c8412166def208b0dd5bbdc44f3400d86e021fff3b"
+      }
+    },
+    {
+      "name": "action-with-revert-and-role-views",
+      "description": "Decided action fields (class, revert, release) and per-protocol roleViews admit cleanly in profile m1 and report UNSUPPORTED on T2 preflight (F20).",
+      "spec": {
+        "format": "telar.spec/1",
+        "name": "check-gated-release",
+        "governedBy": "spec-change",
+        "schemas": {
+          "release-data": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "ci-input": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "health-input": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "action-out": {
+            "kind": "struct",
+            "fields": {
+              "deployed": {
+                "schema": {
+                  "kind": "boolean"
+                }
+              }
+            }
+          }
+        },
+        "classes": {
+          "spec-change": {
+            "authorizedRoles": [
+              "owner"
+            ],
+            "requires": [],
+            "admitsImpossible": false
+          }
+        },
+        "roles": {
+          "owner": {
+            "view": "all"
+          },
+          "reviewer": {
+            "view": "lineage"
+          }
+        },
+        "checks": {
+          "release.ci-green": {
+            "input": "ci-input"
+          },
+          "release.health-ok": {
+            "input": "health-input"
+          }
+        },
+        "actions": {
+          "release.deploy": {
+            "input": "ci-input",
+            "output": "action-out",
+            "class": "spec-change",
+            "revert": "release.rollback",
+            "release": "release.cleanup",
+            "reversible": true
+          },
+          "release.rollback": {
+            "input": "ci-input",
+            "output": "action-out"
+          },
+          "release.cleanup": {
+            "input": "ci-input",
+            "output": "action-out"
+          }
+        },
+        "messages": {},
+        "root": "release",
+        "protocols": {
+          "release": {
+            "states": [
+              "boarded",
+              "verified",
+              "released"
+            ],
+            "start": "boarded",
+            "final": [
+              "released"
+            ],
+            "data": "release-data",
+            "children": [],
+            "steps": [
+              {
+                "name": "verify-ci",
+                "from": "boarded",
+                "to": "verified",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.ci-green",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": []
+              },
+              {
+                "name": "verify-health",
+                "from": "verified",
+                "to": "released",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.health-ok",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": []
+              }
+            ],
+            "roleViews": {
+              "reviewer": {
+                "view": "blind"
+              }
+            }
+          }
+        },
+        "roster": {
+          "seating": {
+            "owner": {
+              "provider": "provider-a",
+              "model": "model-v1",
+              "effort": "medium"
+            }
+          },
+          "caps": {
+            "account-a": 0.9
+          },
+          "grants": {}
+        }
+      },
+      "expected": {
+        "casesHash": "8e3c79e08b5ba86c8ddd2960f63bcc361e200de4f872d1f3e9bb8cb170aeed6e",
+        "rosterHash": "2fded0fc23ce57ce3e42b8d1ba65f1150dc9a64075b71c3dcf377f06ea3d7e1e",
+        "specHash": "c6697611dee54b76cf91580d6690644fde5e067858a165109a3b5671c546a42b"
+      },
+      "expectT2Preflight": "UNSUPPORTED"
+    }
+  ],
+  "rejectedAdmissionVectors": [
+    {
+      "name": "string-pattern-disallowed-in-m1",
+      "description": "TypeSchema.string.pattern is excluded from profile m1 so no JS-vs-Rust regex dialect mismatch can exist (F3).",
+      "spec": {
+        "format": "telar.spec/1",
+        "name": "check-gated-release",
+        "governedBy": "spec-change",
+        "schemas": {
+          "release-data": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true,
+                  "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+                }
+              }
+            }
+          },
+          "ci-input": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "health-input": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          }
+        },
+        "classes": {
+          "spec-change": {
+            "authorizedRoles": [
+              "owner"
+            ],
+            "requires": [],
+            "admitsImpossible": false
+          }
+        },
+        "roles": {
+          "owner": {
+            "view": "all"
+          }
+        },
+        "checks": {
+          "release.ci-green": {
+            "input": "ci-input"
+          },
+          "release.health-ok": {
+            "input": "health-input"
+          }
+        },
+        "actions": {},
+        "messages": {},
+        "root": "release",
+        "protocols": {
+          "release": {
+            "states": [
+              "boarded",
+              "verified",
+              "released"
+            ],
+            "start": "boarded",
+            "final": [
+              "released"
+            ],
+            "data": "release-data",
+            "children": [],
+            "steps": [
+              {
+                "name": "verify-ci",
+                "from": "boarded",
+                "to": "verified",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.ci-green",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": []
+              },
+              {
+                "name": "verify-health",
+                "from": "verified",
+                "to": "released",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.health-ok",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": []
+              }
+            ]
+          }
+        },
+        "roster": {
+          "seating": {
+            "owner": {
+              "provider": "provider-a",
+              "model": "model-v1",
+              "effort": "medium"
+            }
+          },
+          "caps": {
+            "account-a": 0.9
+          },
+          "grants": {}
+        }
+      },
+      "expectInvalidField": "schemas.release-data.fields.version.schema.pattern"
     }
   ],
   "runtimeDataVectors": [
