@@ -1,6 +1,7 @@
 mod ids;
 mod jcs;
 mod json_schema;
+mod schema;
 
 pub use self::ids::{
     ActionId, CaseId, CasesHash, CheckId, ClassName, HashError, IdError, MessageKindName,
@@ -14,4 +15,8 @@ pub use self::jcs::{
 pub use self::json_schema::{
     JsonInteger, JsonSchemaError, PatternMatcher, validate_json_schema,
     validate_json_schema_with_patterns,
+};
+pub use self::schema::{
+    DataMap, FieldSchema, LiteralValue, TypeSchema, ValidatorRegistry, ValueError, ValueValidator,
+    decode_type_schema, find_schema_ref_issues, validate_data_map, validate_value,
 };
