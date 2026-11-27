@@ -8,4 +8,4 @@ On 2026-11-27 the maintainer, running the build on the User's (Aitor) handover, 
 
 - **A standalone open** validates the caller's data against `openData`, refuses any engine-managed key with no fact written, and initializes engine-managed fields to their defaults.
 - **A child opened by a checked parent effect** takes its data only from the parent step's declared effect, and may set only the engine-managed fields that allow it. A conversation's order thus passes its authorized governing decisions to the child outcome, while decisions and pending operations can never be seeded, even this way.
-- The opening fact records its origin, external or child effect, and both rules are checked live and again on replay.
+- The opening fact records its origin, external or child effect. On replay, an external opening may carry each engine-managed field only at its declared default, or omit it; a child opening must sit in the same causal batch as a justified step of its parent whose declared effect gives exactly the recorded data.

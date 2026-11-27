@@ -6,5 +6,5 @@ Some answers must be checked beyond their schema. A Brief's recommendation, for 
 
 On 2026-11-27 the maintainer, running the build on the User's (Aitor) handover, chose a generic value-validator seam in `telar-core`. std's Brief validator registers with it at the runner's boundary, under its own id. The core never imports std or names the Brief. An unregistered validator id is reported as unsupported.
 
-- The Brief lives in `telar-std`, and its validator checks that the recommendation's option id is one of the Brief's options.
+- The Brief lives in `telar-std`, and its validator refuses a Brief with no options, with duplicate option ids, or whose recommendation names an option id that is not among its options.
 - "No ack" is written as an extensible shape (`{ kind: "none" }`), so the general ack contract is not frozen before it is designed.

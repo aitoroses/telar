@@ -6,8 +6,8 @@ A step moves only when its needs are justified by recorded evidence, and replay 
 
 On 2026-11-27 the first engine slice's builder applied the reviewer's exact fix, under the maintainer's decision to fix it in the design and its tests rather than in another design round:
 
-- live execution and replay use one evidence reducer, scoped to the visit: a check need is met by the latest matching observation of the current visit of the state;
+- live execution and replay use one evidence reducer, scoped to the visit: a check need is met only when the latest matching observation on the current visit has `ok == true`, so a failed latest observation retracts an earlier pass, and an observation from an earlier visit never counts;
 - the same-batch exception is removed;
-- moving to the next state clears the visit's observations.
+- every step taken starts a new visit, a step back to the same state included, and clears the visit's observations.
 
 The engine slice for guild's first protocol reuses that reducer for check needs, and ties answer, authorization and message evidence to the causal batch of the transition ([ADR 0021](0021-a-spec-artifact-is-named-by-the-sha-256-of-its-canonical-json.md) gives each batch one `batch_id`).
