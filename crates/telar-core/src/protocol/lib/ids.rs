@@ -134,6 +134,13 @@ branded_id!(
     is_non_empty_id,
     "must be non-empty, trimmed, and free of control characters"
 );
+
+impl CaseId {
+    #[must_use]
+    pub fn from_counter(counter: u64) -> Self {
+        Self(format!("c-{counter:06}"))
+    }
+}
 branded_id!(ProtocolName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(StateName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(StepName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
