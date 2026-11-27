@@ -1,1 +1,787 @@
+use crate::protocol::{
+    ArgValue, CaseId, CasesHash, CasesSpec, CheckId, DataMap, NeedSpec, ProtocolName, ProtocolSpec,
+    StateName, StepName, StepSpec, ValidatorRegistry, canonicalize_json, validate_data_map,
+};
+use crate::trail::{BatchId, Entry, Fact, StoreError, StoredEntry, TrailError, TrailStore};
+use core::fmt::Display;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use thiserror::Error;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckOutcome {
+    Passed,
+    Failed,
+}
+
+impl CheckOutcome {
+    #[must_use]
+    pub const fn is_ok(self) -> bool {
+        matches!(self, Self::Passed)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CasePhase {
+    Open,
+    FinalPendingEffects,
+    Closed,
+    Cancelled,
+}
+
+impl CasePhase {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::FinalPendingEffects => "final-pending-effects",
+            Self::Closed => "closed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseSnapshot {
+    id: CaseId,
+    protocol: ProtocolName,
+    spec_version: CasesHash,
+    state: StateName,
+    phase: CasePhase,
+    visit: u64,
+    data: DataMap,
+    cancel_reason: Option<String>,
+}
+
+impl CaseSnapshot {
+    #[must_use]
+    pub const fn id(&self) -> &CaseId {
+        &self.id
+    }
+
+    #[must_use]
+    pub const fn protocol(&self) -> &ProtocolName {
+        &self.protocol
+    }
+
+    #[must_use]
+    pub const fn spec_version(&self) -> &CasesHash {
+        &self.spec_version
+    }
+
+    #[must_use]
+    pub const fn state(&self) -> &StateName {
+        &self.state
+    }
+
+    #[must_use]
+    pub const fn phase(&self) -> CasePhase {
+        self.phase
+    }
+
+    #[must_use]
+    pub const fn visit(&self) -> u64 {
+        self.visit
+    }
+
+    #[must_use]
+    pub const fn data(&self) -> &DataMap {
+        &self.data
+    }
+
+    #[must_use]
+    pub fn cancel_reason(&self) -> Option<&str> {
+        self.cancel_reason.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AwaitedCheck {
+    check: CheckId,
+    args: DataMap,
+}
+
+impl AwaitedCheck {
+    #[must_use]
+    pub const fn new(check: CheckId, args: DataMap) -> Self {
+        Self { check, args }
+    }
+
+    #[must_use]
+    pub const fn check(&self) -> &CheckId {
+        &self.check
+    }
+
+    #[must_use]
+    pub const fn args(&self) -> &DataMap {
+        &self.args
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ReplayError {
+    #[error("trail store error: {0}")]
+    Store(#[from] StoreError),
+    #[error("invalid trail entry: {0}")]
+    InvalidTrailEntry(#[from] TrailError),
+    #[error("spec artifact hash mismatch: expected {expected}, actual {actual}")]
+    ArtifactHashMismatch { expected: String, actual: String },
+    #[error("invalid spec artifact {cases_hash}: {message}")]
+    InvalidSpecArtifact { cases_hash: String, message: String },
+    #[error("missing spec artifact {cases_hash}")]
+    MissingSpecArtifact { cases_hash: String },
+    #[error("invalid or non-monotonic trail sequence")]
+    InvalidSequence,
+    #[error("batch {batch_id} split across non-contiguous trail entries")]
+    SplitBatch { batch_id: String },
+    #[error("batch {batch_id} ended with unclosed final case {case_id}")]
+    IncompleteBatch { batch_id: String, case_id: String },
+    #[error("batch {batch_id} ended with enabled step {step} not taken on case {case_id}")]
+    IncompleteBatchPendingStep {
+        batch_id: String,
+        case_id: String,
+        step: String,
+    },
+    #[error("duplicate case open for {case_id}")]
+    DuplicateCaseOpen { case_id: String },
+    #[error("unknown case {case_id}")]
+    UnknownCase { case_id: String },
+    #[error("unknown protocol {protocol} in spec {cases_hash}")]
+    UnknownProtocol {
+        protocol: String,
+        cases_hash: String,
+    },
+    #[error("invalid case data on {case_id}: {message}")]
+    InvalidCaseData { case_id: String, message: String },
+    #[error("pinned version mismatch on {case_id}: expected {expected}, got {actual}")]
+    PinnedVersionMismatch {
+        case_id: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("impossible transition on {case_id}: step {step} ({from} -> {to}, visit {visit})")]
+    ImpossibleTransition {
+        case_id: String,
+        step: String,
+        from: String,
+        to: String,
+        visit: u64,
+    },
+    #[error("unjustified transition on {case_id}: step {step} lacks visit-scoped evidence")]
+    UnjustifiedTransition { case_id: String, step: String },
+    #[error("invalid close on {case_id}: {reason}")]
+    InvalidClose { case_id: String, reason: String },
+    #[error("invalid cancel on {case_id}: {reason}")]
+    InvalidCancel { case_id: String, reason: String },
+    #[error("observation on non-open case {case_id}")]
+    ObservationOnClosedCase { case_id: String },
+    #[error("unknown check {check} observed on case {case_id}")]
+    UnknownCheck { case_id: String, check: String },
+    #[error("invalid check args for {check} on case {case_id}: {message}")]
+    InvalidCheckArgs {
+        case_id: String,
+        check: String,
+        message: String,
+    },
+    #[error("unsupported parent case on {case_id}")]
+    UnsupportedParent { case_id: String },
+}
+
+pub(super) enum CheckArgProblem {
+    UnknownCheck,
+    InvalidArgs(String),
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CaseRecord {
+    pub snapshot: CaseSnapshot,
+    pub observations: BTreeMap<(CheckId, String), bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct CaseTable {
+    pub cases: BTreeMap<CaseId, CaseRecord>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct WorldReducer {
+    artifacts: BTreeMap<CasesHash, CasesSpec>,
+    table: CaseTable,
+}
+
+struct StepMove<'a> {
+    step: &'a StepName,
+    from: &'a StateName,
+    to: &'a StateName,
+    visit: u64,
+}
+
+impl WorldReducer {
+    pub(super) const fn new() -> Self {
+        Self {
+            artifacts: BTreeMap::new(),
+            table: CaseTable {
+                cases: BTreeMap::new(),
+            },
+        }
+    }
+
+    pub(super) fn register_artifact(&mut self, spec: CasesSpec) {
+        self.artifacts.insert(spec.cases_hash().clone(), spec);
+    }
+
+    pub(super) fn snapshots(&self) -> BTreeMap<CaseId, CaseSnapshot> {
+        self.table
+            .cases
+            .iter()
+            .map(|(id, rec)| (id.clone(), rec.snapshot.clone()))
+            .collect()
+    }
+
+    pub(super) fn awaited_checks(&self) -> Vec<AwaitedCheck> {
+        let mut seen: BTreeSet<(CheckId, String)> = BTreeSet::new();
+        let mut out = Vec::new();
+        for rec in self.table.cases.values() {
+            if rec.snapshot.phase != CasePhase::Open {
+                continue;
+            }
+            let Some(proto) = self
+                .artifacts
+                .get(&rec.snapshot.spec_version)
+                .and_then(|spec| spec.protocols().get(&rec.snapshot.protocol))
+            else {
+                continue;
+            };
+            let checks = resolved_step_checks(proto, rec).into_iter().filter(|rc| {
+                let key = (rc.check.clone(), rc.canonical_args.clone());
+                rec.observations.get(&key) != Some(&true) && seen.insert(key)
+            });
+            out.extend(checks.map(|rc| AwaitedCheck::new(rc.check, rc.args)));
+        }
+        out
+    }
+
+    pub(super) fn verify_batch_complete(&self, batch_id: &BatchId) -> Result<(), ReplayError> {
+        for (id, rec) in &self.table.cases {
+            if rec.snapshot.phase == CasePhase::FinalPendingEffects {
+                return Err(ReplayError::IncompleteBatch {
+                    batch_id: batch_id.as_str().to_owned(),
+                    case_id: id.as_str().to_owned(),
+                });
+            }
+            if let Some((_, step)) = find_enabled_step(&self.artifacts, rec) {
+                return Err(ReplayError::IncompleteBatchPendingStep {
+                    batch_id: batch_id.as_str().to_owned(),
+                    case_id: id.as_str().to_owned(),
+                    step: step.name.as_str().to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn apply_entry_to_table(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &mut CaseTable,
+    entry: &Entry,
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    let spec_hash = entry.spec_version();
+    let spec = artifacts
+        .get(spec_hash)
+        .ok_or_else(|| ReplayError::MissingSpecArtifact {
+            cases_hash: spec_hash.as_str().to_owned(),
+        })?;
+    match entry.fact() {
+        Fact::CaseOpened {
+            case_id,
+            protocol,
+            parent,
+            data,
+        } => apply_open(
+            table,
+            spec,
+            (case_id, protocol, parent.as_ref(), data),
+            validators,
+        ),
+        Fact::CheckObserved {
+            case_id,
+            check,
+            args,
+            ok,
+            ..
+        } => apply_check_observed(table, spec, (case_id, check, args, *ok), validators),
+        Fact::StepTaken {
+            case_id,
+            step,
+            from,
+            to,
+            visit,
+        } => apply_step_taken(
+            table,
+            spec,
+            case_id,
+            &StepMove {
+                step,
+                from,
+                to,
+                visit: *visit,
+            },
+        ),
+        Fact::CaseClosed { case_id, state } => apply_case_closed(table, spec, case_id, state),
+        Fact::CaseCancelled { case_id, reason } => {
+            apply_case_cancelled(table, spec, case_id, reason)
+        }
+    }
+}
+
+fn join_display<T: Display>(items: Vec<T>) -> String {
+    items
+        .into_iter()
+        .map(|e| e.to_string())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+type OpenFields<'a> = (
+    &'a CaseId,
+    &'a ProtocolName,
+    Option<&'a CaseId>,
+    &'a DataMap,
+);
+type CheckFields<'a> = (&'a CaseId, &'a CheckId, &'a DataMap, bool);
+
+fn apply_open(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    (case_id, protocol, parent, data): OpenFields<'_>,
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    if parent.is_some() {
+        return Err(ReplayError::UnsupportedParent {
+            case_id: case_id.as_str().to_owned(),
+        });
+    }
+    if table.cases.contains_key(case_id) {
+        return Err(ReplayError::DuplicateCaseOpen {
+            case_id: case_id.as_str().to_owned(),
+        });
+    }
+    let proto = proto_for(spec, protocol)?;
+    let errs = validate_data_map(&proto.data_schema, data, spec.schemas(), validators);
+    if !errs.is_empty() {
+        return Err(ReplayError::InvalidCaseData {
+            case_id: case_id.as_str().to_owned(),
+            message: join_display(errs),
+        });
+    }
+    let snapshot = CaseSnapshot {
+        id: case_id.clone(),
+        protocol: protocol.clone(),
+        spec_version: spec.cases_hash().clone(),
+        state: proto.start.clone(),
+        phase: CasePhase::Open,
+        visit: 1,
+        data: data.clone(),
+        cancel_reason: None,
+    };
+    table.cases.insert(
+        case_id.clone(),
+        CaseRecord {
+            snapshot,
+            observations: BTreeMap::new(),
+        },
+    );
+    Ok(())
+}
+
+pub(super) fn validate_check_observation(
+    spec: &CasesSpec,
+    check: &CheckId,
+    args: &DataMap,
+    validators: &ValidatorRegistry,
+) -> Result<(), CheckArgProblem> {
+    let Some(decl) = spec.checks().get(check) else {
+        return Err(CheckArgProblem::UnknownCheck);
+    };
+    let errs = validate_data_map(&decl.input_schema, args, spec.schemas(), validators);
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(CheckArgProblem::InvalidArgs(join_display(errs)))
+    }
+}
+
+fn apply_check_observed(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    (case_id, check, args, ok): CheckFields<'_>,
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    let record = require_pinned_case(table, case_id, spec.cases_hash())?;
+    if record.snapshot.phase != CasePhase::Open {
+        return Err(ReplayError::ObservationOnClosedCase {
+            case_id: case_id.as_str().to_owned(),
+        });
+    }
+    validate_check_observation(spec, check, args, validators).map_err(|err| match err {
+        CheckArgProblem::UnknownCheck => ReplayError::UnknownCheck {
+            case_id: case_id.as_str().to_owned(),
+            check: check.as_str().to_owned(),
+        },
+        CheckArgProblem::InvalidArgs(message) => ReplayError::InvalidCheckArgs {
+            case_id: case_id.as_str().to_owned(),
+            check: check.as_str().to_owned(),
+            message,
+        },
+    })?;
+    let proto = proto_for(spec, &record.snapshot.protocol)?;
+    let key_str = canonical_data_map(args);
+    if case_listens_for_check(proto, record, check, &key_str) {
+        record.observations.insert((check.clone(), key_str), ok);
+    }
+    Ok(())
+}
+
+fn apply_step_taken(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    case_id: &CaseId,
+    mv: &StepMove<'_>,
+) -> Result<(), ReplayError> {
+    let record = require_pinned_case(table, case_id, spec.cases_hash())?;
+    let proto = proto_for(spec, &record.snapshot.protocol)?;
+    let Some(step_spec) = proto.step_by_name(mv.step) else {
+        return Err(impossible_step(case_id, mv));
+    };
+    if record.snapshot.phase != CasePhase::Open
+        || &record.snapshot.state != mv.from
+        || record.snapshot.visit != mv.visit
+        || &step_spec.from != mv.from
+        || &step_spec.to != mv.to
+    {
+        return Err(impossible_step(case_id, mv));
+    }
+    if !step_needs_met(&step_spec.needs, record) {
+        return Err(ReplayError::UnjustifiedTransition {
+            case_id: case_id.as_str().to_owned(),
+            step: mv.step.as_str().to_owned(),
+        });
+    }
+    record.snapshot.state = mv.to.clone();
+    record.snapshot.visit = record.snapshot.visit.saturating_add(1);
+    record.observations.clear();
+    if proto.is_final(mv.to) {
+        record.snapshot.phase = CasePhase::FinalPendingEffects;
+    }
+    Ok(())
+}
+
+fn apply_case_closed(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    case_id: &CaseId,
+    state: &StateName,
+) -> Result<(), ReplayError> {
+    let record = require_pinned_case(table, case_id, spec.cases_hash())?;
+    let proto = proto_for(spec, &record.snapshot.protocol)?;
+    if record.snapshot.phase != CasePhase::FinalPendingEffects
+        || &record.snapshot.state != state
+        || !proto.is_final(state)
+    {
+        let reason = format!(
+            "cannot close case in phase {} state {}",
+            record.snapshot.phase.as_str(),
+            record.snapshot.state
+        );
+        return Err(ReplayError::InvalidClose {
+            case_id: case_id.as_str().to_owned(),
+            reason,
+        });
+    }
+    record.snapshot.phase = CasePhase::Closed;
+    Ok(())
+}
+
+fn apply_case_cancelled(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    case_id: &CaseId,
+    reason: &str,
+) -> Result<(), ReplayError> {
+    let record = require_pinned_case(table, case_id, spec.cases_hash())?;
+    if !matches!(
+        record.snapshot.phase,
+        CasePhase::Open | CasePhase::FinalPendingEffects
+    ) {
+        let msg = format!(
+            "case is already in terminal phase {}",
+            record.snapshot.phase.as_str()
+        );
+        return Err(ReplayError::InvalidCancel {
+            case_id: case_id.as_str().to_owned(),
+            reason: msg,
+        });
+    }
+    record.snapshot.phase = CasePhase::Cancelled;
+    record.snapshot.cancel_reason = Some(reason.to_owned());
+    record.observations.clear();
+    Ok(())
+}
+
+fn require_pinned_case<'a>(
+    table: &'a mut CaseTable,
+    case_id: &CaseId,
+    spec_version: &CasesHash,
+) -> Result<&'a mut CaseRecord, ReplayError> {
+    let record = table
+        .cases
+        .get_mut(case_id)
+        .ok_or_else(|| ReplayError::UnknownCase {
+            case_id: case_id.as_str().to_owned(),
+        })?;
+    if &record.snapshot.spec_version != spec_version {
+        return Err(ReplayError::PinnedVersionMismatch {
+            case_id: case_id.as_str().to_owned(),
+            expected: record.snapshot.spec_version.as_str().to_owned(),
+            actual: spec_version.as_str().to_owned(),
+        });
+    }
+    Ok(record)
+}
+
+fn impossible_step(case_id: &CaseId, mv: &StepMove<'_>) -> ReplayError {
+    ReplayError::ImpossibleTransition {
+        case_id: case_id.as_str().to_owned(),
+        step: mv.step.as_str().to_owned(),
+        from: mv.from.as_str().to_owned(),
+        to: mv.to.as_str().to_owned(),
+        visit: mv.visit,
+    }
+}
+
+fn proto_for<'a>(spec: &'a CasesSpec, p: &ProtocolName) -> Result<&'a ProtocolSpec, ReplayError> {
+    spec.protocols()
+        .get(p)
+        .ok_or_else(|| ReplayError::UnknownProtocol {
+            protocol: p.as_str().to_owned(),
+            cases_hash: spec.cases_hash().as_str().to_owned(),
+        })
+}
+
+pub(super) fn resolve_args(args: &BTreeMap<String, ArgValue>, data: &DataMap) -> Option<DataMap> {
+    args.iter()
+        .map(|(k, v)| {
+            let val = match v {
+                ArgValue::Field(f) => data.get(f)?.clone(),
+                ArgValue::Literal(v) => v.clone(),
+                ArgValue::Answer(_) => return None,
+            };
+            Some((k.clone(), val))
+        })
+        .collect()
+}
+
+pub(super) fn canonical_data_map(data: &DataMap) -> String {
+    let obj: Map<String, Value> = data.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    canonicalize_json(&Value::Object(obj)).unwrap_or_default()
+}
+
+pub(super) struct ResolvedCheck {
+    pub check: CheckId,
+    pub args: DataMap,
+    pub canonical_args: String,
+}
+
+pub(super) fn resolved_step_checks(
+    proto: &ProtocolSpec,
+    record: &CaseRecord,
+) -> Vec<ResolvedCheck> {
+    let mut out = Vec::new();
+    for step in proto
+        .steps
+        .iter()
+        .filter(|s| s.from == record.snapshot.state)
+    {
+        collect_resolved_checks(&step.needs, &record.snapshot.data, &mut out);
+    }
+    out
+}
+
+fn collect_resolved_checks(needs: &[NeedSpec], data: &DataMap, out: &mut Vec<ResolvedCheck>) {
+    for need in needs {
+        match need {
+            NeedSpec::Check { check, args } => {
+                if let Some(args) = resolve_args(args, data) {
+                    let canonical_args = canonical_data_map(&args);
+                    out.push(ResolvedCheck {
+                        check: check.clone(),
+                        args,
+                        canonical_args,
+                    });
+                }
+            }
+            NeedSpec::Any { of } => collect_resolved_checks(of, data, out),
+            NeedSpec::Answer { .. }
+            | NeedSpec::Authorization(_)
+            | NeedSpec::Children { .. }
+            | NeedSpec::Message { .. }
+            | NeedSpec::BoundReached { .. } => {}
+        }
+    }
+}
+
+pub(super) fn case_listens_for_check(
+    proto: &ProtocolSpec,
+    record: &CaseRecord,
+    check: &CheckId,
+    target_key: &str,
+) -> bool {
+    resolved_step_checks(proto, record)
+        .iter()
+        .any(|rc| &rc.check == check && rc.canonical_args == target_key)
+}
+
+pub(super) fn find_enabled_step<'a>(
+    artifacts: &'a BTreeMap<CasesHash, CasesSpec>,
+    rec: &CaseRecord,
+) -> Option<(&'a ProtocolSpec, &'a StepSpec)> {
+    if rec.snapshot.phase != CasePhase::Open {
+        return None;
+    }
+    let proto = artifacts
+        .get(&rec.snapshot.spec_version)
+        .and_then(|spec| spec.protocols().get(&rec.snapshot.protocol))?;
+    let step = proto
+        .steps
+        .iter()
+        .find(|s| s.from == rec.snapshot.state && step_needs_met(&s.needs, rec))?;
+    Some((proto, step))
+}
+
+pub(super) fn step_needs_met(needs: &[NeedSpec], record: &CaseRecord) -> bool {
+    needs.iter().all(|need| need_met(need, record))
+}
+
+fn need_met(need: &NeedSpec, record: &CaseRecord) -> bool {
+    match need {
+        NeedSpec::Check { check, args } => {
+            resolve_args(args, &record.snapshot.data).is_some_and(|resolved| {
+                let key = (check.clone(), canonical_data_map(&resolved));
+                record.observations.get(&key) == Some(&true)
+            })
+        }
+        NeedSpec::Any { of } => of.iter().any(|branch| need_met(branch, record)),
+        NeedSpec::Answer { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Children { .. }
+        | NeedSpec::Message { .. }
+        | NeedSpec::BoundReached { .. } => false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayedWorld {
+    cases: BTreeMap<CaseId, CaseSnapshot>,
+    entries: Vec<Entry>,
+    awaited_checks: Vec<AwaitedCheck>,
+}
+
+impl ReplayedWorld {
+    #[must_use]
+    pub const fn cases(&self) -> &BTreeMap<CaseId, CaseSnapshot> {
+        &self.cases
+    }
+    #[must_use]
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+    #[must_use]
+    pub fn awaited_checks(&self) -> &[AwaitedCheck] {
+        &self.awaited_checks
+    }
+}
+
+pub fn replay_from_store(
+    store: &dyn TrailStore,
+    validators: &ValidatorRegistry,
+) -> Result<ReplayedWorld, ReplayError> {
+    let mut reducer = WorldReducer::new();
+    load_replay_artifacts(store, &mut reducer)?;
+    let entries = check_and_verify_batches(store.read_all()?)?;
+    let mut active_batch: Option<&BatchId> = None;
+    for entry in &entries {
+        if let Some(prev) = active_batch
+            && prev != entry.batch_id()
+        {
+            reducer.verify_batch_complete(prev)?;
+        }
+        active_batch = Some(entry.batch_id());
+        apply_entry_to_table(&reducer.artifacts, &mut reducer.table, entry, validators)?;
+    }
+    if let Some(last) = active_batch {
+        reducer.verify_batch_complete(last)?;
+    }
+    Ok(ReplayedWorld {
+        cases: reducer.snapshots(),
+        awaited_checks: reducer.awaited_checks(),
+        entries,
+    })
+}
+
+fn load_replay_artifacts(
+    store: &dyn TrailStore,
+    reducer: &mut WorldReducer,
+) -> Result<(), ReplayError> {
+    for raw_artifact in store.read_spec_artifacts()? {
+        let checked = raw_artifact.check().map_err(|err| {
+            if let TrailError::ArtifactHashMismatch { expected, actual } = err {
+                ReplayError::ArtifactHashMismatch { expected, actual }
+            } else {
+                ReplayError::InvalidTrailEntry(err)
+            }
+        })?;
+        let hash = checked.cases_hash().as_str().to_owned();
+        let cases_spec = CasesSpec::from_canonical_json(checked.canonical_json()).map_err(|e| {
+            ReplayError::InvalidSpecArtifact {
+                cases_hash: hash.clone(),
+                message: join_display(e),
+            }
+        })?;
+        if cases_spec.cases_hash() != checked.cases_hash() {
+            return Err(ReplayError::ArtifactHashMismatch {
+                expected: hash,
+                actual: cases_spec.cases_hash().as_str().to_owned(),
+            });
+        }
+        reducer.register_artifact(cases_spec);
+    }
+    Ok(())
+}
+
+fn check_and_verify_batches(stored: Vec<StoredEntry>) -> Result<Vec<Entry>, ReplayError> {
+    let mut entries = Vec::with_capacity(stored.len());
+    let (mut last_seq, mut closed_batches, mut current) = (None, BTreeSet::new(), None);
+    for raw in stored {
+        let entry = raw.check()?;
+        let seq = entry.seq().ok_or(ReplayError::InvalidSequence)?.as_u64();
+        if last_seq.is_some_and(|prev| seq <= prev) {
+            return Err(ReplayError::InvalidSequence);
+        }
+        last_seq = Some(seq);
+        let batch_id = entry.batch_id().clone();
+        if current.as_ref() != Some(&batch_id) {
+            if let Some(prev) = current.replace(batch_id.clone()) {
+                closed_batches.insert(prev);
+            }
+            if closed_batches.contains(&batch_id) {
+                return Err(ReplayError::SplitBatch {
+                    batch_id: batch_id.as_str().to_owned(),
+                });
+            }
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
