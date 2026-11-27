@@ -1,0 +1,372 @@
+#[cfg(test)]
+mod tests {
+    use assert_cmd::Command;
+    use predicates::prelude::PredicateBooleanExt;
+    use predicates::str::contains;
+    use rusqlite::Connection;
+    use serde_json::{Value, json};
+    use std::fs;
+    use std::path::Path;
+    use telar_scratch::scratch;
+
+    const GATED_SPEC: &str = include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
+    const GATED_SCENARIO: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/design/examples/t2-gated-check.scenario.json"
+    );
+    const GATED_SCENARIO_JSON: &str =
+        include_str!("../../../docs/design/examples/t2-gated-check.scenario.json");
+    const VECTORS_JSON: &str = include_str!("../../../docs/design/examples/t2-spec-vectors.json");
+
+    fn telar_cmd() -> Command {
+        Command::cargo_bin("telar").unwrap()
+    }
+
+    fn write_json(dir: &Path, name: &str, value: &Value) -> String {
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, serde_json::to_string_pretty(value).unwrap()).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    fn inlined_gated() -> Value {
+        let mut scen: Value = serde_json::from_str(GATED_SCENARIO_JSON).unwrap();
+        scen["spec"] = serde_json::from_str(GATED_SPEC).unwrap();
+        scen
+    }
+
+    #[test]
+    fn gated_check_example_validates_runs_and_replays_from_fresh_process() {
+        let dir = scratch("cli-gated").unwrap();
+        let trail = dir.join("trail.sqlite");
+
+        telar_cmd()
+            .args(["check", "scenario", GATED_SCENARIO])
+            .assert()
+            .code(0)
+            .stdout(contains("VALID"))
+            .stdout(contains("t2/check-gated-release"));
+
+        telar_cmd()
+            .args([
+                "scenario",
+                "run",
+                GATED_SCENARIO,
+                "--trail",
+                trail.to_str().unwrap(),
+            ])
+            .assert()
+            .code(0)
+            .stdout(contains("PASSED"))
+            .stdout(contains("replay ok"));
+
+        telar_cmd()
+            .args(["scenario", "replay", trail.to_str().unwrap()])
+            .assert()
+            .code(0)
+            .stdout(contains("REPLAY_OK"))
+            .stdout(contains("2 cases"));
+    }
+
+    #[test]
+    fn f1_answer_arg_inside_any_exits_two_unsupported_not_passed() {
+        let dir = scratch("cli-f1").unwrap();
+        let mut scen = inlined_gated();
+        scen["spec"]["protocols"]["release"]["steps"][0]["needs"] = json!([{
+            "kind": "any",
+            "of": [
+                { "kind": "check", "check": "release.ci-green", "args": { "version": { "$field": "version" } } },
+                { "kind": "check", "check": "release.ci-green", "args": { "version": { "$answer": "version" } } }
+            ]
+        }]);
+        let path = write_json(&dir, "f1.scenario.json", &scen);
+        telar_cmd()
+            .args(["check", "scenario", &path])
+            .assert()
+            .code(0)
+            .stdout(contains("VALID"));
+        telar_cmd()
+            .args(["scenario", "run", &path])
+            .assert()
+            .code(2)
+            .stderr(contains("UNSUPPORTED"))
+            .stderr(contains(
+                "spec.protocols.release.steps[0].needs[0].of[1].args.version",
+            ))
+            .stderr(contains("need.check.answer-arg"));
+    }
+
+    #[test]
+    fn f2_replay_rejects_missing_unrelated_and_flag_without_creating_files() {
+        let dir = scratch("cli-f2").unwrap();
+        let missing = dir.join("does-not-exist.sqlite");
+        telar_cmd()
+            .args(["scenario", "replay", missing.to_str().unwrap()])
+            .assert()
+            .code(1)
+            .stderr(contains("REPLAY_ERROR"));
+        assert!(!missing.exists());
+
+        let unrelated = dir.join("unrelated.sqlite");
+        let conn = Connection::open(&unrelated).unwrap();
+        conn.execute_batch("CREATE TABLE notes (body TEXT);")
+            .unwrap();
+        drop(conn);
+        telar_cmd()
+            .args(["scenario", "replay", unrelated.to_str().unwrap()])
+            .assert()
+            .code(1)
+            .stderr(contains("REPLAY_ERROR"));
+
+        telar_cmd()
+            .current_dir(&dir)
+            .args(["scenario", "replay", "--help"])
+            .assert()
+            .code(1)
+            .stderr(contains("unknown flag --help"));
+        assert!(!dir.join("--help").exists());
+    }
+
+    #[test]
+    fn f3_and_f4_replay_rejects_truncated_close_and_duplicate_payload_key() {
+        let dir = scratch("cli-f3-f4").unwrap();
+        let base_trail = dir.join("base.sqlite");
+        telar_cmd()
+            .args([
+                "scenario",
+                "run",
+                GATED_SCENARIO,
+                "--trail",
+                base_trail.to_str().unwrap(),
+            ])
+            .assert()
+            .code(0);
+
+        let f3_trail = dir.join("f3.sqlite");
+        fs::copy(&base_trail, &f3_trail).unwrap();
+        let conn = Connection::open(&f3_trail).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER facts_no_delete; DELETE FROM facts WHERE kind = 'case-closed';",
+        )
+        .unwrap();
+        drop(conn);
+        telar_cmd()
+            .args(["scenario", "replay", f3_trail.to_str().unwrap()])
+            .assert()
+            .code(1)
+            .stderr(contains("REPLAY_ERROR"));
+
+        let f4_trail = dir.join("f4.sqlite");
+        fs::copy(&base_trail, &f4_trail).unwrap();
+        let conn = Connection::open(&f4_trail).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER facts_no_update; \
+             UPDATE facts SET payload = replace(payload, '\"ok\":true', '\"ok\":false,\"ok\":true') \
+             WHERE kind = 'check-observed' AND payload LIKE '%\"ok\":true%';",
+        )
+        .unwrap();
+        drop(conn);
+        telar_cmd()
+            .args(["scenario", "replay", f4_trail.to_str().unwrap()])
+            .assert()
+            .code(1)
+            .stderr(contains("REPLAY_ERROR"))
+            .stderr(contains("duplicate object key"));
+    }
+
+    #[test]
+    fn f5_and_b2_malformed_world_stub_and_expect_fields_fail_check() {
+        let dir = scratch("cli-f5-b2").unwrap();
+        let mut f5 = inlined_gated();
+        f5["world"] = json!({ "checks": { "release.ci-green": { "default": "not-a-boolean" } } });
+        let f5_path = write_json(&dir, "f5.scenario.json", &f5);
+        telar_cmd()
+            .args(["check", "scenario", &f5_path])
+            .assert()
+            .code(1)
+            .stderr(contains("world.checks.release.ci-green.default"));
+
+        let mut b2 = inlined_gated();
+        b2["steps"][0]["expect"] = json!({
+            "debts": 123,
+            "extensions": { "guild.configErrors": [] },
+            "world": { "calls": false }
+        });
+        let b2_path = write_json(&dir, "b2.scenario.json", &b2);
+        telar_cmd()
+            .args(["check", "scenario", &b2_path])
+            .assert()
+            .code(1)
+            .stderr(contains("steps[0].expect.debts"))
+            .stderr(contains("steps[0].expect.extensions.guild.configErrors"))
+            .stderr(contains("steps[0].expect.world.calls"));
+    }
+
+    #[test]
+    fn b4_subdirectory_scenario_resolves_parent_relative_spec_within_cwd() {
+        let dir = scratch("cli-b4").unwrap();
+        let spec: Value = serde_json::from_str(GATED_SPEC).unwrap();
+        write_json(&dir, "shared.spec.json", &spec);
+        let mut scen: Value = serde_json::from_str(GATED_SCENARIO_JSON).unwrap();
+        scen["spec"] = json!("../shared.spec.json");
+        write_json(&dir, "sub/s.scenario.json", &scen);
+
+        telar_cmd()
+            .current_dir(&dir)
+            .args(["check", "scenario", "sub/s.scenario.json"])
+            .assert()
+            .code(0)
+            .stdout(contains("VALID"));
+        telar_cmd()
+            .current_dir(&dir)
+            .args(["scenario", "run", "sub/s.scenario.json"])
+            .assert()
+            .code(0)
+            .stdout(contains("PASSED"));
+    }
+
+    #[test]
+    fn bn2_bounded_cycle_admits_on_check_and_reports_unsupported_on_run() {
+        let dir = scratch("cli-bn2").unwrap();
+        let vectors: Value = serde_json::from_str(VECTORS_JSON).unwrap();
+        let bounded = json!({
+            "format": "telar.scenario/1",
+            "id": "t2/bounded-cycle",
+            "title": "bounded cycle admitted statically, refused as unsupported at runtime",
+            "spec": vectors["hashVectors"][2]["spec"].clone(),
+            "steps": [
+                { "input": { "kind": "open", "protocol": "release", "data": { "version": "1.0.0" }, "as": "r1" } }
+            ]
+        });
+        let bounded_path = write_json(&dir, "bounded.scenario.json", &bounded);
+        telar_cmd()
+            .args(["check", "scenario", &bounded_path])
+            .assert()
+            .code(0);
+        telar_cmd()
+            .args(["scenario", "run", &bounded_path])
+            .assert()
+            .code(2)
+            .stderr(contains("UNSUPPORTED"))
+            .stderr(contains("step.bound"));
+        telar_cmd()
+            .args(["scenario", "run", "--allow-unsupported", &bounded_path])
+            .assert()
+            .code(0);
+    }
+
+    #[test]
+    fn future_fields_and_unsupported_inputs_list_reasons_loudly() {
+        let dir = scratch("cli-unsupported").unwrap();
+        let vectors: Value = serde_json::from_str(VECTORS_JSON).unwrap();
+        let future = json!({
+            "format": "telar.scenario/1",
+            "id": "t2/loud-unsupported",
+            "title": "lists every unsupported feature and exits 2 by default",
+            "spec": vectors["hashVectors"][6]["spec"].clone(),
+            "steps": [
+                { "input": { "kind": "open", "protocol": "release", "data": { "version": "1.0.0" }, "as": "r1" } },
+                { "input": { "kind": "bind-seat", "binding": "case", "role": "owner", "case": "$r1", "as": "s1" } },
+                { "input": { "kind": "answer", "case": "$r1", "seat": "$s1", "payload": {} } },
+                { "input": { "kind": "guild.config-check", "target": "demo" } }
+            ]
+        });
+        let future_path = write_json(&dir, "future.scenario.json", &future);
+        telar_cmd()
+            .args(["check", "scenario", &future_path])
+            .assert()
+            .code(0);
+        telar_cmd()
+            .args(["scenario", "run", &future_path])
+            .assert()
+            .code(2)
+            .stderr(contains("spec.actions"))
+            .stderr(contains("protocol.roleViews"))
+            .stderr(contains("input.answer"))
+            .stderr(contains("input.guild.config-check"));
+    }
+
+    #[test]
+    fn rejected_admission_unbounded_cycle_and_corrupt_trail_fail_with_exit_one() {
+        let dir = scratch("cli-errors").unwrap();
+        let vectors: Value = serde_json::from_str(VECTORS_JSON).unwrap();
+        let rejected = json!({
+            "format": "telar.scenario/1",
+            "id": "t2/rejected-pattern",
+            "title": "string pattern disallowed in m1",
+            "spec": vectors["rejectedAdmissionVectors"][0]["spec"].clone(),
+            "steps": [
+                { "input": { "kind": "open", "protocol": "release", "data": { "version": "1.0.0" }, "as": "r1" } }
+            ]
+        });
+        let rejected_path = write_json(&dir, "rejected.scenario.json", &rejected);
+        telar_cmd()
+            .args(["check", "scenario", &rejected_path])
+            .assert()
+            .code(1)
+            .stderr(contains(
+                "spec.schemas.release-data.fields.version.schema.pattern",
+            ));
+
+        let mut unbounded_spec = vectors["hashVectors"][2]["spec"].clone();
+        unbounded_spec["protocols"]["release"]["steps"][2]
+            .as_object_mut()
+            .unwrap()
+            .remove("bound");
+        let unbounded = json!({
+            "format": "telar.scenario/1",
+            "id": "t2/unbounded-cycle",
+            "title": "unbounded cycle fails static admission",
+            "spec": unbounded_spec,
+            "steps": [
+                { "input": { "kind": "open", "protocol": "release", "data": { "version": "1.0.0" }, "as": "r1" } }
+            ]
+        });
+        let unbounded_path = write_json(&dir, "unbounded.scenario.json", &unbounded);
+        telar_cmd()
+            .args(["check", "scenario", &unbounded_path])
+            .assert()
+            .code(1)
+            .stderr(contains("spec.protocols.release.steps"));
+
+        let corrupt = dir.join("corrupt.sqlite");
+        fs::write(&corrupt, b"not a valid sqlite database").unwrap();
+        telar_cmd()
+            .args(["scenario", "replay", corrupt.to_str().unwrap()])
+            .assert()
+            .code(1)
+            .stderr(contains("REPLAY_ERROR"));
+    }
+
+    #[test]
+    fn n2_cases_admission_failures_emit_no_spurious_roster_unknown_role() {
+        let dir = scratch("cli-n2").unwrap();
+        let mut ref_cycle = inlined_gated();
+        ref_cycle["spec"]["schemas"]["a-ref"] = json!({ "kind": "ref", "schema": "b-ref" });
+        ref_cycle["spec"]["schemas"]["b-ref"] = json!({ "kind": "ref", "schema": "a-ref" });
+        ref_cycle["spec"]["roster"]["seating"] =
+            json!({ "owner": { "provider": "p", "model": "m", "effort": "low" } });
+        let cycle_path = write_json(&dir, "ref-cycle.scenario.json", &ref_cycle);
+        telar_cmd()
+            .args(["check", "scenario", &cycle_path])
+            .assert()
+            .code(1)
+            .stderr(contains("spec.schemas.a-ref"))
+            .stderr(contains("cyclic schema ref"))
+            .stderr(contains("spec.roster.seating").not());
+
+        let mut bad_profile = inlined_gated();
+        bad_profile["spec"]["profile"] = json!("m2");
+        bad_profile["spec"]["roster"]["seating"] =
+            json!({ "owner": { "provider": "p", "model": "m", "effort": "low" } });
+        let profile_path = write_json(&dir, "bad-profile.scenario.json", &bad_profile);
+        telar_cmd()
+            .args(["check", "scenario", &profile_path])
+            .assert()
+            .code(1)
+            .stderr(contains("spec.profile"))
+            .stderr(contains("spec.roster.seating").not());
+    }
+}
