@@ -6,7 +6,7 @@ use super::jcs::parse_strict_json;
 use super::schema::TypeSchema;
 use crate::seat::ViewPolicy;
 use core::fmt;
-use core::num::NonZeroU32;
+use core::num::NonZeroU64;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -101,17 +101,16 @@ pub struct ActionDecl {
     pub reversible: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AckDecl {
-    pub required: bool,
-    pub schema: Option<SchemaName>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckDecl {
+    None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageDecl {
     pub payload_schema: SchemaName,
     pub template: String,
-    pub ack: Option<AckDecl>,
+    pub ack: AckDecl,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,14 +202,20 @@ pub enum EffectSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundLimit {
+    U64(NonZeroU64),
+    ExceedsU64(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundByField {
     pub field: String,
-    pub values: BTreeMap<String, NonZeroU32>,
+    pub values: BTreeMap<String, BoundLimit>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundSpec {
-    pub max: NonZeroU32,
+    pub max: BoundLimit,
     pub by_field: Option<BoundByField>,
     pub on_limit: RoleName,
 }
@@ -266,18 +271,26 @@ pub enum EffortLevel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackSeatBinding {
+    pub provider: String,
+    pub model: String,
+    pub effort: EffortLevel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeatBinding {
     pub provider: String,
     pub model: String,
     pub effort: EffortLevel,
-    pub account: Option<String>,
+    pub fallback: Option<FallbackSeatBinding>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RosterSpec {
     pub seating: BTreeMap<RoleName, SeatBinding>,
     pub caps: BTreeMap<String, f64>,
-    pub grants: BTreeMap<RoleName, Vec<String>>,
+    pub spend_cap_usd: Option<f64>,
+    pub grants: BTreeMap<String, Value>,
     pub canonical_roster_json: String,
     pub roster_hash: RosterHash,
 }
