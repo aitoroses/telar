@@ -17,7 +17,8 @@ A step moves a case when its needs hold. telar knows three kinds of need:
   role: a person, an agent or a program.
 - **Authorization**: a class gives its yes, such as "a maintainer approves the merge".
 
-Each pattern below combines these three.
+Each pattern below combines these three. Why there are only three: [ADR 0011](adr/0011-the-core-knows-three-kinds-of-need.md)
+and [ADR 0012](adr/0012-std-is-user-land-and-that-is-checked.md).
 
 ## Judgment: a closed question with a ladder of seats
 
@@ -130,7 +131,7 @@ user interface can render it.
 An installation's spec is versioned by its content. Open cases end on the version they started on.
 A candidate version can replay real cases and be compared with the current one on its measures
 before it is adopted, and adopting it can be reverted. An installation can improve itself this way,
-with evidence.
+with evidence ([ADR 0008](adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)).
 
 ## Whole installations
 

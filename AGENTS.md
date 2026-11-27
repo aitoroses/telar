@@ -2,6 +2,9 @@
 
 This table pairs the rules it lists with what enforces each one. Run `just check` before every review.
 
+- Before changing core words, the spec format, the scenario format, the powers or the trail store, read [GLOSSARY.md](GLOSSARY.md) and [docs/adr/](docs/adr/): why the engine is shaped as it is. Rules A1–A7 are [ADR 0002](docs/adr/0002-telar-is-a-new-repo-with-strict-rules-enforced-from-the-first-commit.md).
+- A decision that is hard to reverse, would surprise a reader, or was a real trade-off gets an ADR in `docs/adr/`, one decision each ([telar-guild ADR 0038](https://github.com/aitoroses/telar-guild/blob/main/docs/adr/0038-the-architecture-lives-in-the-repos-as-a-glossary-and-adrs.md)).
+
 | Rule | Enforced by |
 |---|---|
 | No comments in Rust or shell source (`*.rs`, `*.sh`) | `just source-check`: `telar-source-check` (`rust_comments`, `shell_comments`) |

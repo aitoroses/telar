@@ -2,6 +2,8 @@
 
 The structural ideal for `telar`, enforced by the type system, crate boundaries, `[workspace.metadata.dependencies]`, the ast-grep rules in `rules/`, and `scripts/rules.sh`.
 
+Why these rules exist from the first commit: [ADR 0002](adr/0002-telar-is-a-new-repo-with-strict-rules-enforced-from-the-first-commit.md).
+
 Two kinds of rule hold this ideal:
 
 - **Structural.** A failure is a symptom, not a line to patch around. The error names the pressure seen, asks what type or API would make that knowledge unnecessary there, and points to the section below. Look for the smaller shape first; if it does not fit the current change, list the entry with its reason rather than working around the check.

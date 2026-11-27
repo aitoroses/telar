@@ -1,0 +1,14 @@
+# An installation extends a scenario run through a stdio hook
+
+2026-11-27 · build log, design decisions for the first milestone; [ADR 0003](0003-js-plugins-require-effect-and-stdio-stays-free.md) and [ADR 0013](0013-plugins-get-the-four-powers-only-through-grants.md).
+
+An installation's scenarios must exercise its own code, such as guild's configuration validation, while the first milestone runs no embedded JavaScript. One proposal resolved the configuration at compile time into spec data and checked only that data. It was rejected because it could not prove an invalid configuration's errors without faking them.
+
+On 2026-11-27 the maintainer, running the build on the User's (Aitor) handover, chose a stdio extension hook on the protocol already decided for stdio plugins ([telar-proto#5](https://github.com/aitoroses/telar-proto/issues/5)):
+
+- the plugin declares itself with no capabilities, and each call and its answer or error is correlated by id;
+- the runner launches it through the process power with an explicit executable and argument list, never a shell string;
+- installation inputs and ids are validated against their namespace;
+- every answer is recorded in the trail with its step, extension point and input digest, so a replay needs no plugin.
+
+stdio is language-neutral and keeps QuickJS out of the first milestone (rule A6). It belongs to its own engine slice, apart from the first engine slice. For guild's side, see [telar-guild ADR 0048](https://github.com/aitoroses/telar-guild/blob/main/docs/adr/0048-guilds-configuration-code-runs-in-scenarios-as-a-stdio-plugin.md).
