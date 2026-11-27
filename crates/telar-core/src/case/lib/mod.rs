@@ -293,7 +293,16 @@ pub(super) fn apply_entry_to_table(
         .ok_or_else(|| ReplayError::MissingSpecArtifact {
             cases_hash: spec_hash.as_str().to_owned(),
         })?;
-    match entry.fact() {
+    apply_entry_to_table_inner(table, spec, entry.fact(), validators)
+}
+
+fn apply_entry_to_table_inner(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    fact: &Fact,
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    match fact {
         Fact::CaseOpened {
             case_id,
             protocol,
@@ -561,29 +570,26 @@ fn impossible_step(case_id: &CaseId, mv: &StepMove<'_>) -> ReplayError {
     }
 }
 
-fn proto_for<'a>(
-    spec: &'a CasesSpec,
-    protocol: &ProtocolName,
-) -> Result<&'a ProtocolSpec, ReplayError> {
+fn proto_for<'a>(spec: &'a CasesSpec, p: &ProtocolName) -> Result<&'a ProtocolSpec, ReplayError> {
     spec.protocols()
-        .get(protocol)
+        .get(p)
         .ok_or_else(|| ReplayError::UnknownProtocol {
-            protocol: protocol.as_str().to_owned(),
+            protocol: p.as_str().to_owned(),
             cases_hash: spec.cases_hash().as_str().to_owned(),
         })
 }
 
 pub(super) fn resolve_args(args: &BTreeMap<String, ArgValue>, data: &DataMap) -> Option<DataMap> {
-    let mut out = BTreeMap::new();
-    for (k, v) in args {
-        let resolved = match v {
-            ArgValue::Field(field) => data.get(field)?.clone(),
-            ArgValue::Literal(val) => val.clone(),
-            ArgValue::Answer(_) => return None,
-        };
-        out.insert(k.clone(), resolved);
-    }
-    Some(out)
+    args.iter()
+        .map(|(k, v)| {
+            let val = match v {
+                ArgValue::Field(f) => data.get(f)?.clone(),
+                ArgValue::Literal(v) => v.clone(),
+                ArgValue::Answer(_) => return None,
+            };
+            Some((k.clone(), val))
+        })
+        .collect()
 }
 
 pub(super) fn canonical_data_map(data: &DataMap) -> String {
@@ -740,17 +746,12 @@ fn load_replay_artifacts(
     reducer: &mut WorldReducer,
 ) -> Result<(), ReplayError> {
     for raw_artifact in store.read_spec_artifacts()? {
-        let checked = raw_artifact.check().map_err(|err| match err {
-            TrailError::ArtifactHashMismatch { expected, actual } => {
+        let checked = raw_artifact.check().map_err(|err| {
+            if let TrailError::ArtifactHashMismatch { expected, actual } = err {
                 ReplayError::ArtifactHashMismatch { expected, actual }
+            } else {
+                ReplayError::InvalidTrailEntry(err)
             }
-            TrailError::EmptyId
-            | TrailError::InvalidBatchId { .. }
-            | TrailError::InvalidSpecVersion { .. }
-            | TrailError::InvalidProvenance { .. }
-            | TrailError::UnknownFactKind { .. }
-            | TrailError::MalformedPayload { .. }
-            | TrailError::CaseIdMismatch => ReplayError::InvalidTrailEntry(err),
         })?;
         let hash = checked.cases_hash().as_str().to_owned();
         let cases_spec = CasesSpec::from_canonical_json(checked.canonical_json()).map_err(|e| {
@@ -772,9 +773,7 @@ fn load_replay_artifacts(
 
 fn check_and_verify_batches(stored: Vec<StoredEntry>) -> Result<Vec<Entry>, ReplayError> {
     let mut entries = Vec::with_capacity(stored.len());
-    let mut last_seq: Option<u64> = None;
-    let mut closed_batches: BTreeSet<BatchId> = BTreeSet::new();
-    let mut current_batch: Option<BatchId> = None;
+    let (mut last_seq, mut closed_batches, mut current) = (None, BTreeSet::new(), None);
     for raw in stored {
         let entry = raw.check()?;
         let seq = entry.seq().ok_or(ReplayError::InvalidSequence)?.as_u64();
@@ -783,8 +782,8 @@ fn check_and_verify_batches(stored: Vec<StoredEntry>) -> Result<Vec<Entry>, Repl
         }
         last_seq = Some(seq);
         let batch_id = entry.batch_id().clone();
-        if current_batch.as_ref() != Some(&batch_id) {
-            if let Some(prev) = current_batch.replace(batch_id.clone()) {
+        if current.as_ref() != Some(&batch_id) {
+            if let Some(prev) = current.replace(batch_id.clone()) {
                 closed_batches.insert(prev);
             }
             if closed_batches.contains(&batch_id) {
