@@ -1,0 +1,161 @@
+use core::fmt;
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum IdError {
+    #[error("invalid identifier {value:?}: {reason}")]
+    Invalid { value: String, reason: &'static str },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum HashError {
+    #[error("invalid 64-hex SHA-256 hash: {value:?}")]
+    Invalid { value: String },
+}
+
+#[must_use]
+pub fn is_non_empty_id(value: &str) -> bool {
+    !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
+}
+
+#[must_use]
+pub fn is_identifier(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+#[must_use]
+pub fn is_namespaced_or_id(value: &str) -> bool {
+    match value.split_once('.') {
+        Some((ns, rest)) => is_identifier(ns) && is_identifier(rest),
+        None => is_identifier(value),
+    }
+}
+
+#[must_use]
+pub fn is_validator_id(value: &str) -> bool {
+    let mut parts = value.split('/');
+    let Some(namespace) = parts.next() else {
+        return false;
+    };
+    let Some(name) = parts.next() else {
+        return false;
+    };
+    let Some(version) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    let ns_ok = !namespace.is_empty() && namespace.split('.').all(is_identifier);
+    let version_ok = version
+        .bytes()
+        .next()
+        .is_some_and(|b| matches!(b, b'1'..=b'9'))
+        && version.bytes().all(|b| b.is_ascii_digit());
+    ns_ok && is_identifier(name) && version_ok
+}
+
+#[must_use]
+pub fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+macro_rules! branded_id {
+    ($name:ident, $check:path, $reason:literal) => {
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn new(value: impl Into<String>) -> Result<Self, IdError> {
+                let raw = value.into();
+                if !$check(&raw) {
+                    return Err(IdError::Invalid {
+                        value: raw,
+                        reason: $reason,
+                    });
+                }
+                Ok(Self(raw))
+            }
+
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+macro_rules! branded_hash {
+    ($name:ident) => {
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn new(value: impl Into<String>) -> Result<Self, HashError> {
+                let raw = value.into();
+                if !is_sha256_hex(&raw) {
+                    return Err(HashError::Invalid { value: raw });
+                }
+                Ok(Self(raw))
+            }
+
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+branded_id!(
+    CaseId,
+    is_non_empty_id,
+    "must be non-empty, trimmed, and free of control characters"
+);
+branded_id!(ProtocolName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+branded_id!(StateName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+branded_id!(StepName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+branded_id!(RoleName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+branded_id!(SchemaName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+branded_id!(
+    CheckId,
+    is_namespaced_or_id,
+    "must match ^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?$"
+);
+branded_id!(
+    ActionId,
+    is_namespaced_or_id,
+    "must match ^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?$"
+);
+branded_id!(
+    MessageKindName,
+    is_identifier,
+    "must match ^[a-z][a-z0-9-]*$"
+);
+branded_id!(ClassName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+
+branded_hash!(CasesHash);
+branded_hash!(RosterHash);
+branded_hash!(SpecHash);
