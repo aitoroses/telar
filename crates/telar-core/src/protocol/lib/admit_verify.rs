@@ -40,9 +40,6 @@ pub(super) fn verify_semantics(
     for role in roster.seating.keys() {
         check_role_exists(cases, role, &format!("roster.seating.{role}"), problems);
     }
-    for role in roster.grants.keys() {
-        check_role_exists(cases, role, &format!("roster.grants.{role}"), problems);
-    }
 }
 
 fn verify_classes_and_checks(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
@@ -131,11 +128,6 @@ fn verify_actions_and_messages(cases: &CasesSpec, problems: &mut Vec<SpecProblem
             &format!("messages.{mid}.payload"),
             problems,
         );
-        if let Some(ack) = &msg.ack
-            && let Some(s) = &ack.schema
-        {
-            check_schema_exists(cases, s, &format!("messages.{mid}.ack.schema"), problems);
-        }
         check_template_placeholders(mid, msg, cases.schemas(), problems);
     }
 }
@@ -456,7 +448,72 @@ fn verify_effect(eff: &EffectSpec, path: &str, cases: &CasesSpec, problems: &mut
     }
 }
 
+fn bfs_reach<'a>(
+    seeds: impl IntoIterator<Item = &'a StateName>,
+    adj: &BTreeMap<&'a StateName, Vec<&'a StateName>>,
+) -> BTreeSet<&'a StateName> {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    for s in seeds {
+        if visited.insert(s) {
+            queue.push_back(s);
+        }
+    }
+    while let Some(node) = queue.pop_front() {
+        for next in adj.get(node).into_iter().flatten() {
+            if visited.insert(*next) {
+                queue.push_back(*next);
+            }
+        }
+    }
+    visited
+}
+
+fn verify_protocol_reachability(
+    proto: &ProtocolSpec,
+    ppath: &str,
+    problems: &mut Vec<SpecProblem>,
+) {
+    let state_set: BTreeSet<&StateName> = proto.states.iter().collect();
+    let mut fwd: BTreeMap<&StateName, Vec<&StateName>> = BTreeMap::new();
+    let mut rev: BTreeMap<&StateName, Vec<&StateName>> = BTreeMap::new();
+    for step in &proto.steps {
+        if state_set.contains(&step.from) && state_set.contains(&step.to) {
+            fwd.entry(&step.from).or_default().push(&step.to);
+            rev.entry(&step.to).or_default().push(&step.from);
+        }
+    }
+    let start_seed = state_set.contains(&proto.start).then_some(&proto.start);
+    let forward = bfs_reach(start_seed, &fwd);
+    let final_seeds = proto.final_states.iter().filter(|s| state_set.contains(*s));
+    let reverse = bfs_reach(final_seeds, &rev);
+    for (idx, state) in proto.states.iter().enumerate() {
+        if proto.is_final(state) {
+            continue;
+        }
+        let spath = format!("{ppath}.states[{idx}]");
+        if !forward.contains(state) {
+            problems.push(SpecProblem::new(
+                &spath,
+                format!(
+                    "non-final state {state} is unreachable from start {}",
+                    proto.start
+                ),
+                SpecProblemKind::InvalidGraph,
+            ));
+        }
+        if !reverse.contains(state) {
+            problems.push(SpecProblem::new(
+                &spath,
+                format!("non-final state {state} cannot reach any final state"),
+                SpecProblemKind::InvalidGraph,
+            ));
+        }
+    }
+}
+
 fn verify_protocol_graph(proto: &ProtocolSpec, ppath: &str, problems: &mut Vec<SpecProblem>) {
+    verify_protocol_reachability(proto, ppath, problems);
     let mut indeg: BTreeMap<&StateName, usize> = proto.states.iter().map(|s| (s, 0)).collect();
     let mut adj: BTreeMap<&StateName, Vec<&StateName>> = BTreeMap::new();
     for step in &proto.steps {

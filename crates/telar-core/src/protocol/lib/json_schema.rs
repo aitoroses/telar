@@ -1,7 +1,7 @@
-use super::ids::{
-    is_identifier, is_namespaced_kind, is_namespaced_or_id, is_scenario_id, is_validator_id,
-};
-use serde_json::{Map, Value};
+use super::ids::{is_identifier, is_namespaced_or_id, is_validator_id};
+use serde_json::{Map, Number, Value};
+
+pub type PatternMatcher = fn(&str) -> bool;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonSchemaError {
@@ -22,6 +22,27 @@ impl JsonSchemaError {
 struct SchemaCtx<'a> {
     doc: &'a Value,
     externals: &'a [(&'a str, &'a Value)],
+    extra_patterns: &'a [(&'a str, PatternMatcher)],
+}
+
+#[must_use]
+pub fn json_number_u64(num: &Number) -> Option<u64> {
+    if let Some(u) = num.as_u64() {
+        return Some(u);
+    }
+    let f = num.as_f64()?;
+    if !f.is_finite() || f < 0.0 || f.fract() != 0.0 {
+        return None;
+    }
+    if f == 0.0 {
+        return Some(0);
+    }
+    format!("{f:.0}").parse::<u64>().ok()
+}
+
+#[must_use]
+pub fn json_integer_u64(value: &Value) -> Option<u64> {
+    value.as_number().and_then(json_number_u64)
 }
 
 #[must_use]
@@ -30,9 +51,20 @@ pub fn validate_json_schema(
     external_refs: &[(&str, &Value)],
     value: &Value,
 ) -> Vec<JsonSchemaError> {
+    validate_json_schema_with_patterns(root_schema, external_refs, &[], value)
+}
+
+#[must_use]
+pub fn validate_json_schema_with_patterns(
+    root_schema: &Value,
+    external_refs: &[(&str, &Value)],
+    extra_patterns: &[(&str, PatternMatcher)],
+    value: &Value,
+) -> Vec<JsonSchemaError> {
     let ctx = SchemaCtx {
         doc: root_schema,
         externals: external_refs,
+        extra_patterns,
     };
     let mut errors = Vec::new();
     check_node(ctx, root_schema, value, "", &mut errors);
@@ -57,6 +89,7 @@ fn resolve_ref<'a>(ctx: SchemaCtx<'a>, ref_str: &str) -> Option<(SchemaCtx<'a>, 
         SchemaCtx {
             doc: ext_doc,
             externals: ctx.externals,
+            extra_patterns: ctx.extra_patterns,
         },
         ext_doc,
     ))
@@ -87,7 +120,7 @@ fn check_node(
         return;
     }
     match value {
-        Value::String(s) => check_string(sobj, s, path, errors),
+        Value::String(s) => check_string(ctx, sobj, s, path, errors),
         Value::Number(n) => check_number(sobj, n, path, errors),
         Value::Array(items) => check_array(ctx, sobj, items, path, errors),
         Value::Object(map) => check_object(ctx, sobj, map, path, errors),
@@ -119,16 +152,37 @@ fn check_basic_constraints(
         errors.push(JsonSchemaError::new(path, "value not in allowed enum set"));
         return false;
     }
-    if let Some(expected_ty) = sobj.get("type").and_then(Value::as_str)
-        && !matches_type(value, expected_ty)
-    {
-        errors.push(JsonSchemaError::new(
-            path,
-            format!("expected {expected_ty}"),
-        ));
-        return false;
+    sobj.get("type")
+        .is_none_or(|ty| check_type_constraint(ty, value, path, errors))
+}
+
+fn check_type_constraint(
+    ty: &Value,
+    value: &Value,
+    path: &str,
+    errors: &mut Vec<JsonSchemaError>,
+) -> bool {
+    match ty {
+        Value::String(expected) => {
+            if matches_type(value, expected) {
+                return true;
+            }
+            errors.push(JsonSchemaError::new(path, format!("expected {expected}")));
+            false
+        }
+        Value::Array(types) => {
+            let names: Vec<&str> = types.iter().filter_map(Value::as_str).collect();
+            if names.iter().any(|name| matches_type(value, name)) {
+                return true;
+            }
+            errors.push(JsonSchemaError::new(
+                path,
+                format!("expected one of {}", names.join(", ")),
+            ));
+            false
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => true,
     }
-    true
 }
 
 fn matches_type(value: &Value, expected: &str) -> bool {
@@ -149,10 +203,16 @@ fn matches_type(value: &Value, expected: &str) -> bool {
     }
 }
 
-fn check_string(sobj: &Map<String, Value>, s: &str, path: &str, errors: &mut Vec<JsonSchemaError>) {
+fn check_string(
+    ctx: SchemaCtx<'_>,
+    sobj: &Map<String, Value>,
+    s: &str,
+    path: &str,
+    errors: &mut Vec<JsonSchemaError>,
+) {
     if let Some(min_len) = sobj
         .get("minLength")
-        .and_then(Value::as_u64)
+        .and_then(json_integer_u64)
         .and_then(|n| usize::try_from(n).ok())
         && s.chars().count() < min_len
     {
@@ -162,7 +222,7 @@ fn check_string(sobj: &Map<String, Value>, s: &str, path: &str, errors: &mut Vec
         ));
     }
     if let Some(pat) = sobj.get("pattern").and_then(Value::as_str)
-        && !matches_known_pattern(pat, s)
+        && !matches_known_pattern(ctx, pat, s)
     {
         errors.push(JsonSchemaError::new(
             path,
@@ -171,22 +231,23 @@ fn check_string(sobj: &Map<String, Value>, s: &str, path: &str, errors: &mut Vec
     }
 }
 
-fn matches_known_pattern(pattern: &str, value: &str) -> bool {
+fn matches_known_pattern(ctx: SchemaCtx<'_>, pattern: &str, value: &str) -> bool {
+    if let Some((_, matcher)) = ctx.extra_patterns.iter().find(|(pat, _)| *pat == pattern) {
+        return matcher(value);
+    }
     match pattern {
         "^[a-z][a-z0-9-]*$" => is_identifier(value),
         "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?$" => is_namespaced_or_id(value),
-        "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$" => is_namespaced_kind(value),
         "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*/[a-z][a-z0-9-]*/[1-9][0-9]*$" => {
             is_validator_id(value)
         }
-        "^[a-z0-9][a-z0-9/_.-]*$" => is_scenario_id(value),
         _ => false,
     }
 }
 
 fn check_number(
     sobj: &Map<String, Value>,
-    num: &serde_json::Number,
+    num: &Number,
     path: &str,
     errors: &mut Vec<JsonSchemaError>,
 ) {
@@ -228,7 +289,7 @@ fn check_array(
 ) {
     if let Some(min) = sobj
         .get("minItems")
-        .and_then(Value::as_u64)
+        .and_then(json_integer_u64)
         .and_then(|n| usize::try_from(n).ok())
         && items.len() < min
     {
@@ -263,7 +324,7 @@ fn check_object(
 ) {
     if let Some(min) = sobj
         .get("minProperties")
-        .and_then(Value::as_u64)
+        .and_then(json_integer_u64)
         .and_then(|n| usize::try_from(n).ok())
         && map.len() < min
     {
@@ -369,14 +430,15 @@ fn pick_best_branch(
     results: &[BranchResult],
 ) -> usize {
     if let Some(obj) = value.as_object() {
-        for disc in ["kind", "binding"] {
-            if let Some(val) = obj.get(disc)
-                && let Some(idx) = branches
-                    .iter()
-                    .position(|b| branch_matches_const(ctx, b, disc, val))
-            {
-                return idx;
-            }
+        let best_const = results
+            .iter()
+            .filter_map(|(idx, errs)| {
+                let score = branch_const_score(ctx, branches.get(*idx)?, obj);
+                (score > 0).then_some((*idx, score, errs.len()))
+            })
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
+        if let Some((idx, _, _)) = best_const {
+            return idx;
         }
     }
     let type_match = results
@@ -396,29 +458,34 @@ fn pick_best_branch(
         .map_or(0, |(idx, _)| *idx)
 }
 
-fn branch_matches_const(ctx: SchemaCtx<'_>, branch: &Value, key: &str, value: &Value) -> bool {
+fn branch_const_score(ctx: SchemaCtx<'_>, branch: &Value, obj: &Map<String, Value>) -> usize {
     let Some(sobj) = branch.as_object() else {
-        return false;
+        return 0;
     };
     if let Some(ref_str) = sobj.get("$ref").and_then(Value::as_str) {
-        return resolve_ref(ctx, ref_str)
-            .is_some_and(|(next_ctx, target)| branch_matches_const(next_ctx, target, key, value));
+        return resolve_ref(ctx, ref_str).map_or(0, |(next_ctx, target)| {
+            branch_const_score(next_ctx, target, obj)
+        });
     }
-    if sobj
+    let own = sobj
         .get("properties")
-        .and_then(|p| p.get(key))
-        .and_then(|k| k.get("const"))
-        == Some(value)
-    {
-        return true;
-    }
-    sobj.get("oneOf")
-        .and_then(Value::as_array)
-        .is_some_and(|nested| {
-            nested
+        .and_then(Value::as_object)
+        .map_or(0, |props| {
+            props
                 .iter()
-                .any(|sub| branch_matches_const(ctx, sub, key, value))
-        })
+                .filter(|(k, p)| p.get("const").is_some_and(|c| obj.get(*k) == Some(c)))
+                .count()
+        });
+    let nested = sobj
+        .get("oneOf")
+        .and_then(Value::as_array)
+        .map_or(0, |subs| {
+            subs.iter()
+                .map(|sub| branch_const_score(ctx, sub, obj))
+                .max()
+                .unwrap_or(0)
+        });
+    own.saturating_add(nested)
 }
 
 fn branch_matches_value_type(ctx: SchemaCtx<'_>, branch: &Value, value: &Value) -> bool {
@@ -429,8 +496,15 @@ fn branch_matches_value_type(ctx: SchemaCtx<'_>, branch: &Value, value: &Value) 
         return resolve_ref(ctx, ref_str)
             .is_some_and(|(next_ctx, target)| branch_matches_value_type(next_ctx, target, value));
     }
-    if let Some(ty) = sobj.get("type").and_then(Value::as_str) {
-        return matches_type(value, ty);
+    match sobj.get("type") {
+        Some(Value::String(ty)) => return matches_type(value, ty),
+        Some(Value::Array(types)) => {
+            return types
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|ty| matches_type(value, ty));
+        }
+        Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_)) | None => {}
     }
     sobj.get("oneOf")
         .and_then(Value::as_array)
