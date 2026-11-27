@@ -50,4 +50,62 @@ mod tests {
         let cycle_errs = find_schema_ref_issues(&cyclic);
         assert_eq!(cycle_errs.len(), 2);
     }
+
+    #[test]
+    fn type_schema_wire_contract_enforces_non_empty_brand_and_denies_unknown_fields() {
+        let arr = decode_type_schema(&json!({
+            "kind": "array",
+            "item": { "kind": "number", "brand": "Count", "integer": true },
+            "nonEmpty": true
+        }))
+        .unwrap();
+        let schemas = BTreeMap::new();
+        let reg = ValidatorRegistry::new();
+        assert_eq!(validate_value(&arr, &json!([]), &schemas, &reg).len(), 1);
+        assert_eq!(validate_value(&arr, &json!([1]), &schemas, &reg), vec![]);
+
+        let branded_bool =
+            decode_type_schema(&json!({ "kind": "boolean", "brand": "Ready" })).unwrap();
+        assert_eq!(
+            validate_value(&branded_bool, &json!(true), &schemas, &reg),
+            vec![]
+        );
+
+        assert!(
+            decode_type_schema(
+                &json!({ "kind": "array", "item": { "kind": "string" }, "minItems": 1 })
+            )
+            .is_err()
+        );
+        assert!(
+            decode_type_schema(
+                &json!({ "kind": "array", "item": { "kind": "string" }, "unique": true })
+            )
+            .is_err()
+        );
+        assert!(decode_type_schema(&json!({ "kind": "ref", "target": "x" })).is_err());
+    }
+
+    #[test]
+    fn f11_numeric_literal_validation_is_exact_on_finite_values() {
+        let schemas = BTreeMap::new();
+        let reg = ValidatorRegistry::new();
+        let zero = decode_type_schema(&json!({ "kind": "literal", "value": 0 })).unwrap();
+        assert_eq!(validate_value(&zero, &json!(0), &schemas, &reg), vec![]);
+        assert_eq!(validate_value(&zero, &json!(-0.0), &schemas, &reg), vec![]);
+        assert_eq!(
+            validate_value(&zero, &json!(1e-17), &schemas, &reg).len(),
+            1
+        );
+
+        let one_half = decode_type_schema(&json!({ "kind": "literal", "value": 1.5 })).unwrap();
+        assert_eq!(
+            validate_value(&one_half, &json!(1.5), &schemas, &reg),
+            vec![]
+        );
+        assert_eq!(
+            validate_value(&one_half, &json!(1.5 + f64::EPSILON), &schemas, &reg).len(),
+            1
+        );
+    }
 }
