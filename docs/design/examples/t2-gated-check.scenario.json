@@ -1,0 +1,207 @@
+{
+  "format": "telar.scenario/1",
+  "id": "t2/check-gated-release",
+  "title": "check-gated protocol advances only on matching evidence, respects clock, cancels cleanly, and replays identically",
+  "spec": {
+    "format": "telar.spec/1",
+    "name": "check-gated-release",
+    "governedBy": "spec-change",
+    "schemas": {
+      "release-data": {
+        "kind": "struct",
+        "fields": {
+          "version": { "schema": { "kind": "string", "brand": "ReleaseVersion" } }
+        }
+      },
+      "ci-input": {
+        "kind": "struct",
+        "fields": {
+          "version": { "schema": { "kind": "string", "brand": "ReleaseVersion" } }
+        }
+      },
+      "health-input": {
+        "kind": "struct",
+        "fields": {
+          "version": { "schema": { "kind": "string", "brand": "ReleaseVersion" } }
+        }
+      }
+    },
+    "classes": {
+      "spec-change": { "requires": [], "admitsImpossible": false }
+    },
+    "roles": {},
+    "checks": {
+      "release.ci-green": { "input": "ci-input" },
+      "release.health-ok": { "input": "health-input" }
+    },
+    "actions": {},
+    "messages": {},
+    "root": "release",
+    "protocols": {
+      "release": {
+        "states": ["boarded", "verified", "released"],
+        "start": "boarded",
+        "final": ["released"],
+        "data": "release-data",
+        "children": [],
+        "steps": [
+          {
+            "from": "boarded",
+            "to": "verified",
+            "needs": [
+              {
+                "kind": "check",
+                "check": "release.ci-green",
+                "args": { "version": { "$field": "version" } }
+              }
+            ],
+            "then": []
+          },
+          {
+            "from": "verified",
+            "to": "released",
+            "needs": [
+              {
+                "kind": "check",
+                "check": "release.health-ok",
+                "args": { "version": { "$field": "version" } }
+              }
+            ],
+            "then": []
+          }
+        ]
+      }
+    },
+    "roster": {
+      "grants": {}
+    }
+  },
+  "world": {
+    "clockStart": "2026-01-01T00:00:00Z"
+  },
+  "replay": true,
+  "steps": [
+    {
+      "note": "opening a release leaves it in boarded waiting on release.ci-green for 1.0.0",
+      "input": {
+        "kind": "open",
+        "protocol": "release",
+        "data": { "version": "1.0.0" },
+        "as": "r1"
+      },
+      "expect": {
+        "result": { "ok": true },
+        "states": { "$r1": "boarded" },
+        "data": { "$r1": { "version": "1.0.0" } },
+        "world": {
+          "awaitedChecks": [
+            { "check": "release.ci-green", "args": { "version": "1.0.0" } }
+          ]
+        },
+        "trail": {
+          "contains": [
+            { "kind": "case-opened", "case": "$r1", "protocol": "release" }
+          ]
+        }
+      }
+    },
+    {
+      "note": "evidence for another version is ignored and emits no event for r1",
+      "input": {
+        "kind": "world-event",
+        "event": {
+          "kind": "check",
+          "check": "release.ci-green",
+          "args": { "version": "9.9.9" },
+          "ok": true
+        }
+      },
+      "expect": {
+        "states": { "$r1": "boarded" },
+        "trail": {
+          "absent": [{ "kind": "check-observed", "case": "$r1" }]
+        }
+      }
+    },
+    {
+      "note": "advance clock and observe matching CI evidence to move boarded -> verified",
+      "input": { "kind": "clock", "advanceMs": 5000 }
+    },
+    {
+      "input": {
+        "kind": "world-event",
+        "event": {
+          "kind": "check",
+          "check": "release.ci-green",
+          "args": { "version": "1.0.0" },
+          "ok": true
+        }
+      },
+      "expect": {
+        "states": { "$r1": "verified" },
+        "world": {
+          "awaitedChecks": [
+            { "check": "release.health-ok", "args": { "version": "1.0.0" } }
+          ]
+        },
+        "trail": {
+          "sequence": [
+            { "kind": "check-observed", "case": "$r1", "check": "release.ci-green", "ok": true },
+            { "kind": "step-taken", "case": "$r1", "from": "boarded", "to": "verified" }
+          ]
+        }
+      }
+    },
+    {
+      "note": "health check moves verified -> released and closes r1",
+      "input": {
+        "kind": "world-event",
+        "event": {
+          "kind": "check",
+          "check": "release.health-ok",
+          "args": { "version": "1.0.0" },
+          "ok": true
+        }
+      },
+      "expect": {
+        "states": { "$r1": "released" },
+        "world": { "awaitedChecks": [] },
+        "trail": {
+          "contains": [
+            { "kind": "step-taken", "case": "$r1", "from": "verified", "to": "released" },
+            { "kind": "case-closed", "case": "$r1", "state": "released" }
+          ]
+        }
+      }
+    },
+    {
+      "note": "a second case opened and cancelled stays closed and awaits nothing",
+      "input": {
+        "kind": "open",
+        "protocol": "release",
+        "data": { "version": "1.1.0" },
+        "as": "r2"
+      },
+      "expect": {
+        "states": { "$r2": "boarded" }
+      }
+    },
+    {
+      "input": {
+        "kind": "cancel",
+        "case": "$r2",
+        "reason": "superseded by hotfix"
+      },
+      "expect": {
+        "result": { "ok": true },
+        "states": { "$r2": "boarded" },
+        "world": { "awaitedChecks": [] },
+        "trail": {
+          "contains": [
+            { "kind": "case-cancelled", "case": "$r2", "reason": "superseded by hotfix" }
+          ]
+        }
+      }
+    }
+  ]
+}

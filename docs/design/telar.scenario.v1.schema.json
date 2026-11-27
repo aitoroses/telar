@@ -1,0 +1,482 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://telar.dev/schemas/telar.scenario.v1.schema.json",
+  "title": "telar.scenario/1",
+  "description": "Language-neutral executable scenario for telar engines and installations.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "id", "title", "spec", "steps"],
+  "properties": {
+    "format": {
+      "const": "telar.scenario/1"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z0-9][a-z0-9/_.-]*$"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "stories": {
+      "type": "array",
+      "description": "User story identifiers proved by this scenario (for example, 'story-1'). Required non-empty by installation story-coverage checks.",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "spec": {
+      "description": "Installation specification as data (telar.spec/1): either a relative path to a .spec.json file or an inline object.",
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "$ref": "#/$defs/inlineSpec" }
+      ]
+    },
+    "config": {
+      "description": "Optional installation configuration (relative path or inline object). Opaque to pure core runners; validated and bound by installation runners.",
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "object" }
+      ]
+    },
+    "replay": {
+      "type": "boolean",
+      "default": true,
+      "description": "When true (default), replay the persisted trail into a fresh engine with actions forbidden and assert identical states, data, and open debts."
+    },
+    "world": {
+      "$ref": "#/$defs/worldConfig"
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/step" }
+    }
+  },
+  "$defs": {
+    "jsonObject": {
+      "type": "object"
+    },
+    "isoTimestamp": {
+      "type": "string",
+      "minLength": 20,
+      "description": "UTC ISO-8601 timestamp (for example, '2026-01-01T00:00:00Z')."
+    },
+    "inlineSpec": {
+      "type": "object",
+      "required": ["format", "name", "root", "protocols"],
+      "properties": {
+        "format": { "const": "telar.spec/1" },
+        "name": { "type": "string", "minLength": 1 },
+        "root": { "type": "string", "minLength": 1 },
+        "protocols": { "type": "object" }
+      }
+    },
+    "worldConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "clockStart": {
+          "$ref": "#/$defs/isoTimestamp",
+          "default": "2026-01-01T00:00:00Z"
+        },
+        "checks": {
+          "type": "object",
+          "description": "Declarative check stubs keyed by check id.",
+          "additionalProperties": { "$ref": "#/$defs/checkStub" }
+        },
+        "actions": {
+          "type": "object",
+          "description": "Declarative action return stubs keyed by action id.",
+          "additionalProperties": { "$ref": "#/$defs/actionStub" }
+        },
+        "seats": {
+          "type": "object",
+          "description": "Optional scripted seat responses keyed by role name for installation runners.",
+          "additionalProperties": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/scriptedSeatReply" }
+          }
+        },
+        "extensions": {
+          "type": "object",
+          "description": "Namespaced world configuration for installation plugins (keys must be '<namespace>.<name>').",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"
+          },
+          "additionalProperties": true
+        }
+      }
+    },
+    "checkStub": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "default": { "type": "boolean" },
+        "byArgs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["match", "ok"],
+            "properties": {
+              "match": { "$ref": "#/$defs/jsonObject" },
+              "ok": { "type": "boolean" },
+              "hint": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "actionStub": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "returns": {
+          "$ref": "#/$defs/jsonObject",
+          "description": "Static return object; strings may interpolate {{args.<field>}}."
+        },
+        "returnsSequence": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/jsonObject" }
+        },
+        "byArgs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["match", "returns"],
+            "properties": {
+              "match": { "$ref": "#/$defs/jsonObject" },
+              "returns": { "$ref": "#/$defs/jsonObject" }
+            }
+          }
+        }
+      }
+    },
+    "scriptedSeatReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["payload"],
+      "properties": {
+        "onCase": { "type": "string", "minLength": 1 },
+        "onShape": { "type": "string", "minLength": 1 },
+        "payload": { "$ref": "#/$defs/jsonObject" }
+      }
+    },
+    "seatRef": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["role", "case"],
+          "properties": {
+            "role": { "type": "string", "minLength": 1 },
+            "case": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "binding": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "protocol"],
+          "properties": {
+            "kind": { "const": "case" },
+            "protocol": { "type": "string", "minLength": 1 },
+            "parent": { "type": "string", "minLength": 1 },
+            "forRole": { "type": "string", "minLength": 1 },
+            "key": { "type": "string", "minLength": 1 },
+            "index": { "type": "integer", "default": -1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "role", "case"],
+          "properties": {
+            "kind": { "const": "seat" },
+            "role": { "type": "string", "minLength": 1 },
+            "case": { "type": "string", "minLength": 1 },
+            "index": { "type": "integer", "default": -1 }
+          }
+        }
+      ]
+    },
+    "coreInput": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "protocol"],
+          "properties": {
+            "kind": { "const": "open" },
+            "protocol": { "type": "string", "minLength": 1 },
+            "parent": { "type": "string", "minLength": 1 },
+            "forRole": { "type": "string", "minLength": 1 },
+            "key": { "type": "string", "minLength": 1 },
+            "data": { "$ref": "#/$defs/jsonObject" },
+            "as": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "event"],
+          "properties": {
+            "kind": { "const": "world-event" },
+            "event": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind", "check", "args", "ok"],
+                  "properties": {
+                    "kind": { "const": "check" },
+                    "check": { "type": "string", "minLength": 1 },
+                    "args": { "$ref": "#/$defs/jsonObject" },
+                    "ok": { "type": "boolean" },
+                    "hint": { "type": "string" }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind", "source", "name", "payload"],
+                  "properties": {
+                    "kind": { "const": "source" },
+                    "source": { "type": "string", "minLength": 1 },
+                    "name": { "type": "string", "minLength": 1 },
+                    "payload": { "$ref": "#/$defs/jsonObject" }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "case", "fromRole", "toRole", "messageKind", "payload"],
+          "properties": {
+            "kind": { "const": "message" },
+            "case": { "type": "string", "minLength": 1 },
+            "fromRole": { "type": "string", "minLength": 1 },
+            "toRole": { "type": "string", "minLength": 1 },
+            "seat": { "$ref": "#/$defs/seatRef" },
+            "messageKind": { "type": "string", "minLength": 1 },
+            "payload": { "$ref": "#/$defs/jsonObject" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "case", "role", "payload"],
+          "properties": {
+            "kind": { "const": "answer" },
+            "case": { "type": "string", "minLength": 1 },
+            "role": { "type": "string", "minLength": 1 },
+            "seat": { "$ref": "#/$defs/seatRef" },
+            "payload": { "$ref": "#/$defs/jsonObject" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "oneOf": [
+            { "required": ["at"] },
+            { "required": ["advanceMs"] }
+          ],
+          "properties": {
+            "kind": { "const": "clock" },
+            "at": { "$ref": "#/$defs/isoTimestamp" },
+            "advanceMs": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "case", "reason"],
+          "properties": {
+            "kind": { "const": "cancel" },
+            "case": { "type": "string", "minLength": 1 },
+            "reason": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "spec"],
+          "properties": {
+            "kind": { "const": "adopt" },
+            "spec": {
+              "oneOf": [
+                { "type": "string", "minLength": 1 },
+                { "$ref": "#/$defs/inlineSpec" }
+              ]
+            },
+            "migration": { "$ref": "#/$defs/jsonObject" }
+          }
+        }
+      ]
+    },
+    "namespacedInput": {
+      "type": "object",
+      "description": "Installation-specific input. Core runners without that installation plugin report UNSUPPORTED.",
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"
+        }
+      },
+      "additionalProperties": true
+    },
+    "input": {
+      "oneOf": [
+        { "$ref": "#/$defs/coreInput" },
+        { "$ref": "#/$defs/namespacedInput" }
+      ]
+    },
+    "debtExpect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["shape"],
+      "properties": {
+        "shape": { "type": "string", "minLength": 1 },
+        "values": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "fields": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "countExpect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["match", "equals"],
+      "properties": {
+        "match": { "$ref": "#/$defs/jsonObject" },
+        "equals": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "trailExpect": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scope": { "enum": ["step", "all"], "default": "step" },
+        "contains": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/jsonObject" }
+        },
+        "sequence": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/jsonObject" }
+        },
+        "counts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/countExpect" }
+        },
+        "absent": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/jsonObject" }
+        }
+      }
+    },
+    "worldExpect": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "awaitedChecks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["check", "args"],
+            "properties": {
+              "check": { "type": "string", "minLength": 1 },
+              "args": { "$ref": "#/$defs/jsonObject" }
+            }
+          }
+        },
+        "calls": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "scope": { "enum": ["step", "all"], "default": "step" },
+            "contains": { "type": "array", "items": { "$ref": "#/$defs/jsonObject" } },
+            "counts": { "type": "array", "items": { "$ref": "#/$defs/countExpect" } },
+            "absent": { "type": "array", "items": { "$ref": "#/$defs/jsonObject" } }
+          }
+        }
+      }
+    },
+    "expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "result": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ok": { "type": "boolean" },
+            "code": { "type": "string", "minLength": 1 },
+            "reasonContains": { "type": "string" }
+          }
+        },
+        "states": {
+          "type": "object",
+          "description": "Exact state required for each bound case alias.",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
+        "data": {
+          "type": "object",
+          "description": "Partial structural match per bound case alias; {$absent: true} asserts absence, {$contains: '...'} asserts substring.",
+          "additionalProperties": { "$ref": "#/$defs/jsonObject" }
+        },
+        "debts": {
+          "type": "object",
+          "description": "Exact open debt map per bound case alias (role -> debt).",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": { "$ref": "#/$defs/debtExpect" }
+          }
+        },
+        "trail": { "$ref": "#/$defs/trailExpect" },
+        "world": { "$ref": "#/$defs/worldExpect" },
+        "extensions": {
+          "type": "object",
+          "description": "Namespaced expectations evaluated by installation runners (for example, guild.queries, guild.panels, guild.configErrors).",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"
+          },
+          "additionalProperties": true
+        }
+      }
+    },
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input"],
+      "properties": {
+        "note": { "type": "string" },
+        "input": { "$ref": "#/$defs/input" },
+        "bind": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/binding" }
+        },
+        "expect": { "$ref": "#/$defs/expect" }
+      }
+    }
+  }
+}
