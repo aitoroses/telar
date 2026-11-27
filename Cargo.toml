@@ -17,6 +17,7 @@ opt-level = 1
 assert_cmd = "2.2.2"
 predicates = { version = "3.1.4", default-features = false }
 ra-ap-rustc_lexer = "0.185.0"
+rusqlite = { version = "0.43.0", features = ["bundled", "hooks"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_json_canonicalizer = "0.4.1"
@@ -38,7 +39,7 @@ normal = [
 dev = ["serde_json", "telar-scratch", "trybuild"]
 
 [workspace.metadata.dependencies.telar-powers]
-normal = ["telar-core"]
+normal = ["rusqlite", "telar-core", "thiserror"]
 dev = ["telar-scratch", "trybuild"]
 
 [workspace.metadata.dependencies.telar-js]

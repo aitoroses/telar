@@ -1,25 +1,360 @@
+use core::fmt;
+use rusqlite::config::DbConfig;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::{
+    Connection, Error as RusqliteError, OpenFlags, Row, ToSql, Transaction, TransactionBehavior,
+};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 use telar_core::world::{Grant, GrantError, PowerKind};
+use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+const SQLITE_SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum FilesError {
+    #[error("granted root directory is invalid: {message}")]
+    InvalidRoot { message: String },
+    #[error("path escapes granted root: {path}")]
+    PathEscape { path: String },
+    #[error("symlink rejected under granted root: {path}")]
+    SymlinkRejected { path: String },
+    #[error("file not found under granted root: {path}")]
+    NotFound { path: String },
+    #[error("file I/O error: {message}")]
+    Io { message: String },
+    #[error("sqlite error: {message}")]
+    Sqlite { message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilesPower {
     grant: Grant,
+    root: PathBuf,
 }
 
 impl FilesPower {
-    pub const fn from_grant(grant: Grant) -> Result<Self, GrantError> {
+    pub fn from_grant(grant: Grant) -> Result<Self, GrantError> {
         match grant.kind() {
-            PowerKind::Files => Ok(Self { grant }),
-            actual @ (PowerKind::Process | PowerKind::Network | PowerKind::Clock) => {
+            PowerKind::Files { root } => {
+                let root_path = PathBuf::from(root);
+                Ok(Self {
+                    grant,
+                    root: root_path,
+                })
+            }
+            PowerKind::Process | PowerKind::Network | PowerKind::Clock => {
                 Err(GrantError::WrongPower {
-                    expected: PowerKind::Files,
-                    actual,
+                    expected: PowerKind::Files {
+                        root: String::new(),
+                    },
+                    actual: grant.kind().clone(),
                 })
             }
         }
     }
 
     #[must_use]
-    pub const fn grant(self) -> Grant {
-        self.grant
+    pub const fn grant(&self) -> &Grant {
+        &self.grant
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn read_to_string(&self, relative_path: &str) -> Result<String, FilesError> {
+        let canonical_root = canonical_root_dir(&self.root)?;
+        let rel = parse_relative_path(relative_path)?;
+        let candidate = walk_existing_without_symlinks(&canonical_root, &rel)?;
+        let canonical_target = fs::canonicalize(&candidate).map_err(|err| FilesError::Io {
+            message: err.to_string(),
+        })?;
+        if !canonical_target.starts_with(&canonical_root) {
+            return Err(FilesError::PathEscape {
+                path: relative_path.to_owned(),
+            });
+        }
+        fs::read_to_string(&canonical_target).map_err(|err| FilesError::Io {
+            message: err.to_string(),
+        })
+    }
+
+    pub fn open_sqlite(&self, relative_path: &str) -> Result<GrantedSqlite, FilesError> {
+        let canonical_root = canonical_root_dir(&self.root)?;
+        let rel = parse_relative_path(relative_path)?;
+        let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
+        check_sqlite_and_sidecars(&target)?;
+        let conn = open_guarded_rw_connection(&target)?;
+        Ok(GrantedSqlite { conn })
+    }
+
+    pub fn open_existing_sqlite(&self, relative_path: &str) -> Result<GrantedSqlite, FilesError> {
+        let canonical_root = canonical_root_dir(&self.root)?;
+        let rel = parse_relative_path(relative_path)?;
+        let candidate = walk_existing_without_symlinks(&canonical_root, &rel)?;
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(FilesError::SymlinkRejected {
+                    path: candidate.display().to_string(),
+                });
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(FilesError::NotFound {
+                    path: relative_path.to_owned(),
+                });
+            }
+            Err(err) => {
+                return Err(FilesError::Io {
+                    message: err.to_string(),
+                });
+            }
+        }
+        let canonical_target = fs::canonicalize(&candidate).map_err(|err| FilesError::Io {
+            message: err.to_string(),
+        })?;
+        if !canonical_target.starts_with(&canonical_root) {
+            return Err(FilesError::PathEscape {
+                path: relative_path.to_owned(),
+            });
+        }
+        check_sqlite_and_sidecars(&candidate)?;
+        let conn = open_guarded_ro_connection(&candidate)?;
+        Ok(GrantedSqlite { conn })
+    }
+}
+
+pub struct GrantedSqlite {
+    conn: Connection,
+}
+
+impl fmt::Debug for GrantedSqlite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GrantedSqlite").finish_non_exhaustive()
+    }
+}
+
+impl GrantedSqlite {
+    pub fn open_in_memory() -> Result<Self, FilesError> {
+        let mut conn = Connection::open_in_memory().map_err(|err| sqlite_err(&err))?;
+        harden_connection(&mut conn)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;")
+            .map_err(|err| sqlite_err(&err))?;
+        Ok(Self { conn })
+    }
+
+    pub fn execute_batch(&self, sql: &str) -> Result<(), FilesError> {
+        self.conn.execute_batch(sql).map_err(|err| sqlite_err(&err))
+    }
+
+    pub fn execute(&self, sql: &str, params: &[&dyn ToSql]) -> Result<usize, FilesError> {
+        self.conn
+            .execute(sql, params)
+            .map_err(|err| sqlite_err(&err))
+    }
+
+    pub fn query_rows<T>(
+        &self,
+        sql: &str,
+        params: &[&dyn ToSql],
+        mut map: impl FnMut(&Row<'_>) -> Result<T, RusqliteError>,
+    ) -> Result<Vec<T>, FilesError> {
+        let mut stmt = self.conn.prepare(sql).map_err(|err| sqlite_err(&err))?;
+        let rows = stmt
+            .query_map(params, |row| map(row))
+            .map_err(|err| sqlite_err(&err))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|err| sqlite_err(&err))?);
+        }
+        Ok(out)
+    }
+
+    pub fn with_transaction<T>(
+        &mut self,
+        work: impl FnOnce(&GrantedTx<'_>) -> Result<T, FilesError>,
+    ) -> Result<T, FilesError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| sqlite_err(&err))?;
+        let guard = GrantedTx { tx };
+        let result = work(&guard)?;
+        guard.tx.commit().map_err(|err| sqlite_err(&err))?;
+        Ok(result)
+    }
+}
+
+pub struct GrantedTx<'conn> {
+    tx: Transaction<'conn>,
+}
+
+impl fmt::Debug for GrantedTx<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GrantedTx").finish_non_exhaustive()
+    }
+}
+
+impl GrantedTx<'_> {
+    pub fn execute(&self, sql: &str, params: &[&dyn ToSql]) -> Result<usize, FilesError> {
+        self.tx.execute(sql, params).map_err(|err| sqlite_err(&err))
+    }
+
+    #[must_use]
+    pub fn last_insert_rowid(&self) -> i64 {
+        self.tx.last_insert_rowid()
+    }
+}
+
+fn canonical_root_dir(root: &Path) -> Result<PathBuf, FilesError> {
+    let canonical = fs::canonicalize(root).map_err(|err| FilesError::InvalidRoot {
+        message: err.to_string(),
+    })?;
+    if !canonical.is_dir() {
+        return Err(FilesError::InvalidRoot {
+            message: format!("{} is not a directory", canonical.display()),
+        });
+    }
+    Ok(canonical)
+}
+
+fn parse_relative_path(relative_path: &str) -> Result<PathBuf, FilesError> {
+    if relative_path.is_empty() || relative_path.chars().any(char::is_control) {
+        return Err(FilesError::PathEscape {
+            path: relative_path.to_owned(),
+        });
+    }
+    let path = Path::new(relative_path);
+    if path.is_absolute() {
+        return Err(FilesError::PathEscape {
+            path: relative_path.to_owned(),
+        });
+    }
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(FilesError::PathEscape {
+                    path: relative_path.to_owned(),
+                });
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(FilesError::PathEscape {
+            path: relative_path.to_owned(),
+        });
+    }
+    Ok(clean)
+}
+
+fn reject_if_symlink(path: &Path) -> Result<(), FilesError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(FilesError::SymlinkRejected {
+            path: path.display().to_string(),
+        }),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(FilesError::Io {
+            message: err.to_string(),
+        }),
+    }
+}
+
+fn walk_existing_without_symlinks(root: &Path, rel: &Path) -> Result<PathBuf, FilesError> {
+    let mut current = root.to_path_buf();
+    for comp in rel.components() {
+        current.push(comp);
+        reject_if_symlink(&current)?;
+    }
+    Ok(current)
+}
+
+fn prepare_sqlite_target(
+    canonical_root: &Path,
+    rel: &Path,
+    raw_display: &str,
+) -> Result<PathBuf, FilesError> {
+    let candidate = walk_existing_without_symlinks(canonical_root, rel)?;
+    if let Some(parent) = candidate.parent() {
+        fs::create_dir_all(parent).map_err(|err| FilesError::Io {
+            message: err.to_string(),
+        })?;
+        let canonical_parent = fs::canonicalize(parent).map_err(|err| FilesError::Io {
+            message: err.to_string(),
+        })?;
+        if !canonical_parent.starts_with(canonical_root) {
+            return Err(FilesError::PathEscape {
+                path: raw_display.to_owned(),
+            });
+        }
+        walk_existing_without_symlinks(canonical_root, rel)?;
+    }
+    Ok(candidate)
+}
+
+fn check_sqlite_and_sidecars(target: &Path) -> Result<(), FilesError> {
+    reject_if_symlink(target)?;
+    let base = target.as_os_str().to_os_string();
+    for suffix in SQLITE_SIDECARS {
+        let mut sidecar = base.clone();
+        sidecar.push(suffix);
+        reject_if_symlink(Path::new(&sidecar))?;
+    }
+    Ok(())
+}
+
+fn open_guarded_rw_connection(target: &Path) -> Result<Connection, FilesError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let mut conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
+    harden_connection(&mut conn)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = FULL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA recursive_triggers = ON;",
+    )
+    .map_err(|err| sqlite_err(&err))?;
+    Ok(conn)
+}
+
+fn open_guarded_ro_connection(target: &Path) -> Result<Connection, FilesError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let mut conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
+    harden_connection(&mut conn)?;
+    Ok(conn)
+}
+
+fn harden_connection(conn: &mut Connection) -> Result<(), FilesError> {
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE, false)
+        .map_err(|err| sqlite_err(&err))?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE, false)
+        .map_err(|err| sqlite_err(&err))?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+        .map_err(|err| sqlite_err(&err))?;
+    conn.authorizer(Some(|ctx: AuthContext<'_>| {
+        if matches!(
+            ctx.action,
+            AuthAction::Attach { .. } | AuthAction::Detach { .. }
+        ) {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    }))
+    .map_err(|err| sqlite_err(&err))?;
+    Ok(())
+}
+
+fn sqlite_err(err: &RusqliteError) -> FilesError {
+    FilesError::Sqlite {
+        message: err.to_string(),
     }
 }
