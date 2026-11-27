@@ -39,28 +39,6 @@ pub fn is_namespaced_or_id(value: &str) -> bool {
 }
 
 #[must_use]
-pub fn is_namespaced_kind(value: &str) -> bool {
-    match value.split_once('.') {
-        Some((ns, rest)) => is_identifier(ns) && is_identifier(rest),
-        None => false,
-    }
-}
-
-#[must_use]
-pub fn is_scenario_id(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
-        return false;
-    }
-    bytes.all(|b| {
-        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'/' | b'_' | b'.' | b'-')
-    })
-}
-
-#[must_use]
 pub fn is_validator_id(value: &str) -> bool {
     let mut parts = value.split('/');
     let Some(namespace) = parts.next() else {
