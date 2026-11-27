@@ -4,18 +4,16 @@
 
 On 2026-11-27 the User (Aitor) chose to write telar in a new repository, a clean Rust workspace, over porting inside op, the earlier engine. It starts from op's strict setup, with the architecture rules enforced from the first commit. op is frozen (fixes only); guild migrates to telar, and then op is archived.
 
-The workspace has four crates (core, powers, js, std), op's lints, and seven architecture rules, each with a test that fails on a planted violation:
+The workspace starts as skeletons only: four engine crates (core, powers, js, std) and two tooling crates (`telar-scratch` and `telar-source-check`), with op's lints and seven architecture rules, each with a test that fails on a planted violation:
 
 - **A1:** `telar-core` speaks only core words from `GLOSSARY.md`.
 - **A2:** `telar-core` is pure and synchronous: no OS I/O, clock, thread, environment or async.
 - **A3:** the four powers (process, files, network, clock) live only in `telar-powers`, and a plugin gets each only through a grant.
 - **A4:** dependencies point one way, from distributions to std, powers and js, to core, with no import cycles.
-- **A5:** one public surface per module, with a private `lib` (the module layout chosen for the prototypes in telar-proto#26).
+- **A5:** one public surface per module, with a private `lib`. It carries over telar-proto#26, where the TypeScript prototypes got one public `index.ts` per module, a private `lib/` and tests beside it, held by oxlint (telar-proto as `core/`, `std/` and `viz/`; guild as `modules/`). That prototype layout is history, not the Rust layout.
 - **A6:** QuickJS lives in `telar-js`, and the core builds and tests without it.
 - **A7:** values from the trail are trusted only through checked constructors.
 
 When it was set up, a planted function that read the file system inside `telar-core` was caught by A1 and A2.
 
-## Why
-
-Rules added after the code exists start with a table of exceptions. A clean repo starts with every rule at zero, so any failure is a new one. [docs/structure.md](../structure.md) states each rule's pressure, question and ideal.
+[docs/structure.md](../structure.md) states each rule's pressure, question and ideal.

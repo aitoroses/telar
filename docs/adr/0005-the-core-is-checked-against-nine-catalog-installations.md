@@ -10,12 +10,10 @@ On 2026-11-27 the User (Aitor) chose nine installations the core must be able to
 4. a deterministic installation with a human gate and no agents, where silence is not a yes;
 5. a conversation open for weeks, whose seat is relieved when its context is full;
 6. a factory of factories, whose cases produce specs;
-7. self-improvement while running: measure, propose, try, compare, adopt;
+7. self-improvement while running: measure, propose, try, compare, then adopt or drop, with cases still open while a version is tested;
 8. two installations exchanging messages;
-9. software with no software words, such as a course with an author, an editor and a reviewer.
+9. an installation outside software, such as a course with an author, an editor and a reviewer, so the core has no software words.
 
-Each is written as an executable catalog installation, the minimum that proves its difference. One the core cannot express yet stays, with its gaps as tests that fail until the core gains the power. Those gaps were the core's first work list. The catalog directory is `catalog/`, not `cases/`, because case is a core word.
+Each is written as an executable spec, the minimum that proves its difference, with a fiche on top (roles, work, world, trail, human interface, measures), run by `just check`. One the core cannot express yet stays, with its gaps as tests that fail until the core gains the power. When the catalog closed (telar-proto#19), installation 04 ran whole and the others named 11 gaps as expected failures, the core's first work list. The catalog directory is `catalog/`, not `cases/`, because case is a core word.
 
-## Why
-
-A core designed for one installation grows that installation's words. Nine different ones keep it general, and the catalog proves it. The possible uses are also documented for adopters (decision 33): [What you can build with telar](../what-you-can-build.md).
+The possible uses are also documented for adopters (decision 33): [What you can build with telar](../what-you-can-build.md).
