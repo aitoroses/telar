@@ -35,13 +35,18 @@ mod tests {
             }
         }
 
-        fn push_lines(&mut self, hash: &str, lines: &[&str]) {
+        fn push(&mut self, hash: &str, lines: &[&str]) {
             for &line in lines {
                 let mut parts = line.splitn(3, '|');
                 let (batch, kind) = (parts.next().unwrap(), parts.next().unwrap());
                 let payload: Value = from_str(parts.next().unwrap()).unwrap();
                 let seq = u64::try_from(self.entries.len()).unwrap().saturating_add(1);
                 let case_id = payload["case_id"].as_str().map(ToOwned::to_owned);
+                let provenance = StoredProvenance {
+                    source: String::from("engine"),
+                    r#ref: None,
+                    method: String::from("test"),
+                };
                 self.entries.push(StoredEntry {
                     seq: Some(seq),
                     batch_id: batch.to_owned(),
@@ -49,11 +54,7 @@ mod tests {
                     at_ms: 100,
                     spec_version: hash.to_owned(),
                     case_id,
-                    provenance: StoredProvenance {
-                        source: String::from("engine"),
-                        r#ref: None,
-                        method: String::from("test"),
-                    },
+                    provenance,
                     kind: kind.to_owned(),
                     payload,
                 });
@@ -64,29 +65,29 @@ mod tests {
     impl TrailStore for FakeStore {
         fn put_spec_artifact(
             &mut self,
-            _cases_hash: &CasesHash,
-            _canonical_cases_json: &str,
-            _stored_at: TimestampMs,
+            _: &CasesHash,
+            _: &str,
+            _: TimestampMs,
         ) -> Result<(), StoreError> {
             Ok(())
         }
         fn read_spec_artifacts(&self) -> Result<Vec<StoredSpecArtifact>, StoreError> {
             Ok(self.artifacts.clone())
         }
-        fn append_batch(&mut self, _entries: &[Entry]) -> Result<Vec<Seq>, StoreError> {
+        fn append_batch(&mut self, _: &[Entry]) -> Result<Vec<Seq>, StoreError> {
             Ok(Vec::new())
         }
         fn read_all(&self) -> Result<Vec<StoredEntry>, StoreError> {
             Ok(self.entries.clone())
         }
-        fn read_since(&self, _after: Seq) -> Result<Vec<StoredEntry>, StoreError> {
+        fn read_since(&self, _: Seq) -> Result<Vec<StoredEntry>, StoreError> {
             Ok(Vec::new())
         }
     }
 
-    fn replay_lines(spec: &InstallationSpec, lines: &[&str]) -> Result<ReplayedWorld, ReplayError> {
+    fn run(spec: &InstallationSpec, lines: &[&str]) -> Result<ReplayedWorld, ReplayError> {
         let mut s = FakeStore::new(&[spec]);
-        s.push_lines(spec.cases().cases_hash().as_str(), lines);
+        s.push(spec.cases().cases_hash().as_str(), lines);
         replay_from_store(&s, &ValidatorRegistry::new())
     }
 
@@ -96,7 +97,7 @@ mod tests {
             .unwrap()
             .admit()
             .unwrap();
-        let bad = replay_lines(
+        let bad = run(
             &spec,
             &[
                 r#"b-1|case-opened|{"case_id":"c-1","protocol":"p","data":{"v":"1"}}"#,
@@ -109,7 +110,7 @@ mod tests {
             bad,
             Err(ReplayError::UnjustifiedTransition { .. })
         ));
-        let world = replay_lines(&spec, &[
+        let world = run(&spec, &[
             r#"b-1|case-opened|{"case_id":"c-1","protocol":"p","data":{"v":"1"}}"#,
             r#"b-2|check-observed|{"case_id":"c-1","check":"ok","args":{"v":"1"},"ok":true}"#,
             r#"b-2|step-taken|{"case_id":"c-1","step":"go-two","from":"s1","to":"s2","visit":1}"#,
@@ -125,39 +126,32 @@ mod tests {
     }
 
     #[test]
-    fn f3_and_f7_incomplete_batches_rejected_for_final_close_and_enabled_steps() {
+    fn f3_f6_f7_incomplete_batches_and_invalid_check_observations_rejected() {
         let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
         let h = spec.cases().cases_hash().as_str();
         let mut s = FakeStore::new(&[&spec]);
-        s.push_lines(h, &[
+        s.push(h, &[
             r#"b-1|case-opened|{"case_id":"c-1","protocol":"release","data":{"version":"1.0.0"}}"#,
             r#"b-2|check-observed|{"case_id":"c-1","check":"release.ci-green","args":{"version":"1.0.0"},"ok":true}"#,
         ]);
         assert!(matches!(
             replay_from_store(&s, &ValidatorRegistry::new()),
-            Err(ReplayError::IncompleteBatchPendingStep { ref batch_id, ref step, .. })
-                if batch_id == "b-2" && step == "verify-ci"
+            Err(ReplayError::IncompleteBatchPendingStep { ref batch_id, ref step, .. }) if batch_id == "b-2" && step == "verify-ci"
         ));
-        s.push_lines(h, &[
+        s.push(h, &[
             r#"b-2|step-taken|{"case_id":"c-1","step":"verify-ci","from":"boarded","to":"verified","visit":1}"#,
             r#"b-3|check-observed|{"case_id":"c-1","check":"release.health-ok","args":{"version":"1.0.0"},"ok":true}"#,
             r#"b-3|step-taken|{"case_id":"c-1","step":"verify-health","from":"verified","to":"released","visit":2}"#,
         ]);
-        assert!(matches!(
-            replay_from_store(&s, &ValidatorRegistry::new()),
-            Err(ReplayError::IncompleteBatch { ref batch_id, .. }) if batch_id == "b-3"
-        ));
-        s.push_lines(h, &[r#"b-4|case-opened|{"case_id":"c-2","protocol":"release","data":{"version":"2.0.0"}}"#]);
-        assert!(matches!(
-            replay_from_store(&s, &ValidatorRegistry::new()),
-            Err(ReplayError::IncompleteBatch { ref batch_id, .. }) if batch_id == "b-3"
-        ));
-    }
+        assert!(
+            matches!(replay_from_store(&s, &ValidatorRegistry::new()), Err(ReplayError::IncompleteBatch { ref batch_id, .. }) if batch_id == "b-3")
+        );
+        s.push(h, &[r#"b-4|case-opened|{"case_id":"c-2","protocol":"release","data":{"version":"2.0.0"}}"#]);
+        assert!(
+            matches!(replay_from_store(&s, &ValidatorRegistry::new()), Err(ReplayError::IncompleteBatch { ref batch_id, .. }) if batch_id == "b-3")
+        );
 
-    #[test]
-    fn f6_sb3_replay_rejects_undeclared_check_and_invalid_check_args() {
-        let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
-        let bad = replay_lines(
+        let bad_args = run(
             &spec,
             &[
                 r#"b-1|case-opened|{"case_id":"c-1","protocol":"release","data":{"version":"1.0.0"}}"#,
@@ -165,9 +159,9 @@ mod tests {
             ],
         );
         assert!(
-            matches!(bad, Err(ReplayError::InvalidCheckArgs { ref check, .. }) if check == "release.ci-green")
+            matches!(bad_args, Err(ReplayError::InvalidCheckArgs { ref check, .. }) if check == "release.ci-green")
         );
-        let unk = replay_lines(
+        let unknown = run(
             &spec,
             &[
                 r#"b-1|case-opened|{"case_id":"c-1","protocol":"release","data":{"version":"1.0.0"}}"#,
@@ -175,7 +169,7 @@ mod tests {
             ],
         );
         assert!(
-            matches!(unk, Err(ReplayError::UnknownCheck { ref check, .. }) if check == "release.unknown")
+            matches!(unknown, Err(ReplayError::UnknownCheck { ref check, .. }) if check == "release.unknown")
         );
     }
 
@@ -187,8 +181,8 @@ mod tests {
             .admit()
             .unwrap();
         let mut s = FakeStore::new(&[&a, &b]);
-        s.push_lines(a.cases().cases_hash().as_str(), &[r#"b-1|case-opened|{"case_id":"c-1","protocol":"release","data":{"version":"1.0.0"}}"#]);
-        s.push_lines(
+        s.push(a.cases().cases_hash().as_str(), &[r#"b-1|case-opened|{"case_id":"c-1","protocol":"release","data":{"version":"1.0.0"}}"#]);
+        s.push(
             b.cases().cases_hash().as_str(),
             &[r#"b-2|case-cancelled|{"case_id":"c-1","reason":"cross"}"#],
         );
@@ -196,7 +190,7 @@ mod tests {
             replay_from_store(&s, &ValidatorRegistry::new()),
             Err(ReplayError::PinnedVersionMismatch { .. })
         ));
-        let split = replay_lines(
+        let split = run(
             &a,
             &[
                 r#"b-1|case-opened|{"case_id":"c-1","protocol":"release","data":{"version":"1.0.0"}}"#,
