@@ -1,5 +1,8 @@
 use super::ids::{is_identifier, is_namespaced_or_id, is_validator_id};
-use serde_json::{Map, Number, Value};
+use super::jcs::{ExactJson, JsonNumber, StrictJsonError};
+use core::str::FromStr;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 pub type PatternMatcher = fn(&str) -> bool;
 
@@ -18,6 +21,174 @@ impl JsonSchemaError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JsonInteger(ExactInt);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExactInt {
+    U64(u64),
+    PositiveOverflow,
+    Negative,
+}
+
+enum ExpShift {
+    Finite(i128),
+    HugePositive,
+    HugeNegative,
+}
+
+impl JsonInteger {
+    #[must_use]
+    pub fn from_number(num: &JsonNumber) -> Option<Self> {
+        parse_exact_int(num.as_str()).map(Self)
+    }
+
+    #[must_use]
+    pub fn from_exact(value: &ExactJson) -> Option<Self> {
+        value.as_number().and_then(Self::from_number)
+    }
+
+    #[must_use]
+    pub const fn to_u64(self) -> Option<u64> {
+        if let ExactInt::U64(u) = self.0 {
+            Some(u)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn to_usize(self) -> Option<usize> {
+        self.to_u64().and_then(|u| usize::try_from(u).ok())
+    }
+
+    #[must_use]
+    pub const fn is_positive(self) -> bool {
+        matches!(self.0, ExactInt::U64(1..) | ExactInt::PositiveOverflow)
+    }
+}
+
+impl FromStr for JsonInteger {
+    type Err = StrictJsonError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let num = JsonNumber::parse(raw)?;
+        Self::from_number(&num).ok_or_else(|| StrictJsonError::Invalid {
+            message: format!("JSON number `{raw}` is not an exact integer"),
+        })
+    }
+}
+
+fn parse_exp(raw: Option<&str>) -> ExpShift {
+    let Some(text) = raw else {
+        return ExpShift::Finite(0);
+    };
+    let (neg, rest) = text.strip_prefix('-').map_or_else(
+        || (false, text.strip_prefix('+').unwrap_or(text)),
+        |r| (true, r),
+    );
+    let trimmed = rest.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return ExpShift::Finite(0);
+    }
+    match trimmed.parse::<i128>() {
+        Ok(val) if neg => 0_i128
+            .checked_sub(val)
+            .map_or(ExpShift::HugeNegative, ExpShift::Finite),
+        Ok(val) => ExpShift::Finite(val),
+        Err(_) if neg => ExpShift::HugeNegative,
+        Err(_) => ExpShift::HugePositive,
+    }
+}
+
+fn digits_to_u64(
+    int_part: &str,
+    frac_part: &str,
+    first_nz: usize,
+    sig_len: usize,
+    scale: i128,
+) -> ExactInt {
+    let Ok(sig_i) = i128::try_from(sig_len) else {
+        return ExactInt::PositiveOverflow;
+    };
+    if scale > 20 || sig_i.checked_add(scale).is_none_or(|total| total > 20) {
+        return ExactInt::PositiveOverflow;
+    }
+    let Ok(zeros) = usize::try_from(scale) else {
+        return ExactInt::PositiveOverflow;
+    };
+    let mut acc: u64 = 0;
+    for byte in int_part
+        .bytes()
+        .chain(frac_part.bytes())
+        .skip(first_nz)
+        .take(sig_len)
+    {
+        let Some(digit) = byte.checked_sub(b'0') else {
+            return ExactInt::PositiveOverflow;
+        };
+        let Some(next) = acc
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(u64::from(digit)))
+        else {
+            return ExactInt::PositiveOverflow;
+        };
+        acc = next;
+    }
+    for _ in 0..zeros {
+        let Some(next) = acc.checked_mul(10) else {
+            return ExactInt::PositiveOverflow;
+        };
+        acc = next;
+    }
+    ExactInt::U64(acc)
+}
+
+fn parse_exact_int(raw: &str) -> Option<ExactInt> {
+    let (neg, body) = raw.strip_prefix('-').map_or((false, raw), |r| (true, r));
+    let (mantissa, exp_raw) = body
+        .split_once(['e', 'E'])
+        .map_or((body, None), |(m, e)| (m, Some(e)));
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut first_nz: Option<usize> = None;
+    let mut last_nz: usize = 0;
+    let mut total_len: usize = 0;
+    for (idx, byte) in int_part.bytes().chain(frac_part.bytes()).enumerate() {
+        total_len = idx.checked_add(1)?;
+        if byte != b'0' {
+            if first_nz.is_none() {
+                first_nz = Some(idx);
+            }
+            last_nz = idx;
+        }
+    }
+    let Some(first) = first_nz else {
+        return Some(ExactInt::U64(0));
+    };
+    let trailing_zeros = total_len.checked_sub(last_nz.checked_add(1)?)?;
+    let scale = match parse_exp(exp_raw) {
+        ExpShift::HugeNegative => return None,
+        ExpShift::HugePositive => {
+            return Some(if neg {
+                ExactInt::Negative
+            } else {
+                ExactInt::PositiveOverflow
+            });
+        }
+        ExpShift::Finite(exp) => exp
+            .checked_sub(i128::try_from(frac_part.len()).ok()?)?
+            .checked_add(i128::try_from(trailing_zeros).ok()?)?,
+    };
+    if scale < 0 {
+        return None;
+    }
+    if neg {
+        return Some(ExactInt::Negative);
+    }
+    let sig_len = last_nz.checked_sub(first)?.checked_add(1)?;
+    Some(digits_to_u64(int_part, frac_part, first, sig_len, scale))
+}
+
 #[derive(Clone, Copy)]
 struct SchemaCtx<'a> {
     doc: &'a Value,
@@ -26,30 +197,10 @@ struct SchemaCtx<'a> {
 }
 
 #[must_use]
-pub fn json_number_u64(num: &Number) -> Option<u64> {
-    if let Some(u) = num.as_u64() {
-        return Some(u);
-    }
-    let f = num.as_f64()?;
-    if !f.is_finite() || f < 0.0 || f.fract() != 0.0 {
-        return None;
-    }
-    if f == 0.0 {
-        return Some(0);
-    }
-    format!("{f:.0}").parse::<u64>().ok()
-}
-
-#[must_use]
-pub fn json_integer_u64(value: &Value) -> Option<u64> {
-    value.as_number().and_then(json_number_u64)
-}
-
-#[must_use]
 pub fn validate_json_schema(
     root_schema: &Value,
     external_refs: &[(&str, &Value)],
-    value: &Value,
+    value: &ExactJson,
 ) -> Vec<JsonSchemaError> {
     validate_json_schema_with_patterns(root_schema, external_refs, &[], value)
 }
@@ -59,7 +210,7 @@ pub fn validate_json_schema_with_patterns(
     root_schema: &Value,
     external_refs: &[(&str, &Value)],
     extra_patterns: &[(&str, PatternMatcher)],
-    value: &Value,
+    value: &ExactJson,
 ) -> Vec<JsonSchemaError> {
     let ctx = SchemaCtx {
         doc: root_schema,
@@ -98,7 +249,7 @@ fn resolve_ref<'a>(ctx: SchemaCtx<'a>, ref_str: &str) -> Option<(SchemaCtx<'a>, 
 fn check_node(
     ctx: SchemaCtx<'_>,
     schema: &Value,
-    value: &Value,
+    value: &ExactJson,
     path: &str,
     errors: &mut Vec<JsonSchemaError>,
 ) {
@@ -120,11 +271,11 @@ fn check_node(
         return;
     }
     match value {
-        Value::String(s) => check_string(ctx, sobj, s, path, errors),
-        Value::Number(n) => check_number(sobj, n, path, errors),
-        Value::Array(items) => check_array(ctx, sobj, items, path, errors),
-        Value::Object(map) => check_object(ctx, sobj, map, path, errors),
-        Value::Null | Value::Bool(_) => {}
+        ExactJson::String(s) => check_string(ctx, sobj, s, path, errors),
+        ExactJson::Number(n) => check_number(sobj, n, path, errors),
+        ExactJson::Array(items) => check_array(ctx, sobj, items, path, errors),
+        ExactJson::Object(map) => check_object(ctx, sobj, map, path, errors),
+        ExactJson::Null | ExactJson::Bool(_) => {}
     }
     if let Some(branches) = sobj.get("oneOf").and_then(Value::as_array) {
         check_one_of(ctx, branches, value, path, errors);
@@ -133,12 +284,12 @@ fn check_node(
 
 fn check_basic_constraints(
     sobj: &Map<String, Value>,
-    value: &Value,
+    value: &ExactJson,
     path: &str,
     errors: &mut Vec<JsonSchemaError>,
 ) -> bool {
     if let Some(expected) = sobj.get("const")
-        && value != expected
+        && &value.to_value() != expected
     {
         errors.push(JsonSchemaError::new(
             path,
@@ -147,7 +298,7 @@ fn check_basic_constraints(
         return false;
     }
     if let Some(allowed) = sobj.get("enum").and_then(Value::as_array)
-        && !allowed.contains(value)
+        && !allowed.contains(&value.to_value())
     {
         errors.push(JsonSchemaError::new(path, "value not in allowed enum set"));
         return false;
@@ -158,7 +309,7 @@ fn check_basic_constraints(
 
 fn check_type_constraint(
     ty: &Value,
-    value: &Value,
+    value: &ExactJson,
     path: &str,
     errors: &mut Vec<JsonSchemaError>,
 ) -> bool {
@@ -185,20 +336,15 @@ fn check_type_constraint(
     }
 }
 
-fn matches_type(value: &Value, expected: &str) -> bool {
+fn matches_type(value: &ExactJson, expected: &str) -> bool {
     match expected {
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "string" => value.is_string(),
-        "boolean" => value.is_boolean(),
-        "null" => value.is_null(),
-        "number" => value.is_number(),
-        "integer" => value.as_number().is_some_and(|n| {
-            n.is_i64()
-                || n.is_u64()
-                || n.as_f64()
-                    .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
-        }),
+        "object" => matches!(value, ExactJson::Object(_)),
+        "array" => matches!(value, ExactJson::Array(_)),
+        "string" => matches!(value, ExactJson::String(_)),
+        "boolean" => matches!(value, ExactJson::Bool(_)),
+        "null" => matches!(value, ExactJson::Null),
+        "number" => matches!(value, ExactJson::Number(_)),
+        "integer" => JsonInteger::from_exact(value).is_some(),
         _ => false,
     }
 }
@@ -212,7 +358,7 @@ fn check_string(
 ) {
     if let Some(min_len) = sobj
         .get("minLength")
-        .and_then(json_integer_u64)
+        .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         && s.chars().count() < min_len
     {
@@ -247,13 +393,11 @@ fn matches_known_pattern(ctx: SchemaCtx<'_>, pattern: &str, value: &str) -> bool
 
 fn check_number(
     sobj: &Map<String, Value>,
-    num: &Number,
+    num: &JsonNumber,
     path: &str,
     errors: &mut Vec<JsonSchemaError>,
 ) {
-    let Some(val) = num.as_f64() else {
-        return;
-    };
+    let val = num.as_f64();
     if let Some(min) = sobj.get("minimum").and_then(Value::as_f64)
         && val < min
     {
@@ -283,13 +427,13 @@ fn check_number(
 fn check_array(
     ctx: SchemaCtx<'_>,
     sobj: &Map<String, Value>,
-    items: &[Value],
+    items: &[ExactJson],
     path: &str,
     errors: &mut Vec<JsonSchemaError>,
 ) {
     if let Some(min) = sobj
         .get("minItems")
-        .and_then(json_integer_u64)
+        .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         && items.len() < min
     {
@@ -318,13 +462,13 @@ fn check_array(
 fn check_object(
     ctx: SchemaCtx<'_>,
     sobj: &Map<String, Value>,
-    map: &Map<String, Value>,
+    map: &BTreeMap<String, ExactJson>,
     path: &str,
     errors: &mut Vec<JsonSchemaError>,
 ) {
     if let Some(min) = sobj
         .get("minProperties")
-        .and_then(json_integer_u64)
+        .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         && map.len() < min
     {
@@ -349,7 +493,7 @@ fn check_object(
 fn check_object_entries(
     ctx: SchemaCtx<'_>,
     sobj: &Map<String, Value>,
-    map: &Map<String, Value>,
+    map: &BTreeMap<String, ExactJson>,
     path: &str,
     errors: &mut Vec<JsonSchemaError>,
 ) {
@@ -362,7 +506,7 @@ fn check_object_entries(
             check_node(
                 ctx,
                 name_schema,
-                &Value::String(key.clone()),
+                &ExactJson::String(key.clone()),
                 &kpath,
                 errors,
             );
@@ -393,7 +537,7 @@ type BranchResult = (usize, Vec<JsonSchemaError>);
 fn check_one_of(
     ctx: SchemaCtx<'_>,
     branches: &[Value],
-    value: &Value,
+    value: &ExactJson,
     path: &str,
     errors: &mut Vec<JsonSchemaError>,
 ) {
@@ -426,7 +570,7 @@ fn check_one_of(
 fn pick_best_branch(
     ctx: SchemaCtx<'_>,
     branches: &[Value],
-    value: &Value,
+    value: &ExactJson,
     results: &[BranchResult],
 ) -> usize {
     if let Some(obj) = value.as_object() {
@@ -458,7 +602,11 @@ fn pick_best_branch(
         .map_or(0, |(idx, _)| *idx)
 }
 
-fn branch_const_score(ctx: SchemaCtx<'_>, branch: &Value, obj: &Map<String, Value>) -> usize {
+fn branch_const_score(
+    ctx: SchemaCtx<'_>,
+    branch: &Value,
+    obj: &BTreeMap<String, ExactJson>,
+) -> usize {
     let Some(sobj) = branch.as_object() else {
         return 0;
     };
@@ -473,7 +621,10 @@ fn branch_const_score(ctx: SchemaCtx<'_>, branch: &Value, obj: &Map<String, Valu
         .map_or(0, |props| {
             props
                 .iter()
-                .filter(|(k, p)| p.get("const").is_some_and(|c| obj.get(*k) == Some(c)))
+                .filter(|(k, p)| {
+                    p.get("const")
+                        .is_some_and(|c| obj.get(k.as_str()).is_some_and(|v| &v.to_value() == c))
+                })
                 .count()
         });
     let nested = sobj
@@ -488,7 +639,7 @@ fn branch_const_score(ctx: SchemaCtx<'_>, branch: &Value, obj: &Map<String, Valu
     own.saturating_add(nested)
 }
 
-fn branch_matches_value_type(ctx: SchemaCtx<'_>, branch: &Value, value: &Value) -> bool {
+fn branch_matches_value_type(ctx: SchemaCtx<'_>, branch: &Value, value: &ExactJson) -> bool {
     let Some(sobj) = branch.as_object() else {
         return false;
     };
