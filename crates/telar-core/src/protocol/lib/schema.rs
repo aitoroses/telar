@@ -33,19 +33,21 @@ pub enum TypeSchema {
         non_empty: bool,
     },
     Number {
+        brand: Option<String>,
         integer: bool,
         min: Option<f64>,
         max: Option<f64>,
     },
-    Boolean,
+    Boolean {
+        brand: Option<String>,
+    },
     Literal(LiteralValue),
     Enum {
         values: Vec<String>,
     },
     Array {
         item: Box<Self>,
-        min_items: Option<usize>,
-        unique: bool,
+        non_empty: bool,
     },
     Struct {
         fields: BTreeMap<String, FieldSchema>,
@@ -125,7 +127,7 @@ impl ValidatorRegistry {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 enum RawTypeSchema {
     String {
         brand: Option<String>,
@@ -133,12 +135,15 @@ enum RawTypeSchema {
         non_empty: bool,
     },
     Number {
+        brand: Option<String>,
         #[serde(default)]
         integer: bool,
         min: Option<f64>,
         max: Option<f64>,
     },
-    Boolean,
+    Boolean {
+        brand: Option<String>,
+    },
     Literal {
         value: Value,
     },
@@ -147,12 +152,8 @@ enum RawTypeSchema {
     },
     Array {
         item: Box<Self>,
-        #[serde(rename = "minItems")]
-        min_items: Option<usize>,
         #[serde(default, rename = "nonEmpty")]
         non_empty: bool,
-        #[serde(default)]
-        unique: bool,
     },
     Struct {
         fields: BTreeMap<String, RawFieldSchema>,
@@ -168,6 +169,7 @@ enum RawTypeSchema {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawFieldSchema {
     schema: RawTypeSchema,
     #[serde(default)]
@@ -183,19 +185,23 @@ pub fn decode_type_schema(value: &Value) -> Result<TypeSchema, String> {
 fn convert_raw_schema(raw: RawTypeSchema) -> Result<TypeSchema, String> {
     match raw {
         RawTypeSchema::String { brand, non_empty } => Ok(TypeSchema::String { brand, non_empty }),
-        RawTypeSchema::Number { integer, min, max } => Ok(TypeSchema::Number { integer, min, max }),
-        RawTypeSchema::Boolean => Ok(TypeSchema::Boolean),
+        RawTypeSchema::Number {
+            brand,
+            integer,
+            min,
+            max,
+        } => Ok(TypeSchema::Number {
+            brand,
+            integer,
+            min,
+            max,
+        }),
+        RawTypeSchema::Boolean { brand } => Ok(TypeSchema::Boolean { brand }),
         RawTypeSchema::Literal { value } => convert_literal(value),
         RawTypeSchema::Enum { values } => Ok(TypeSchema::Enum { values }),
-        RawTypeSchema::Array {
-            item,
-            min_items,
-            non_empty,
-            unique,
-        } => Ok(TypeSchema::Array {
+        RawTypeSchema::Array { item, non_empty } => Ok(TypeSchema::Array {
             item: Box::new(convert_raw_schema(*item)?),
-            min_items: min_items.or_else(|| non_empty.then_some(1)),
-            unique,
+            non_empty,
         }),
         RawTypeSchema::Struct { fields, validator } => {
             let mut out = BTreeMap::new();
@@ -286,7 +292,7 @@ fn collect_refs(schema: &TypeSchema, out: &mut Vec<SchemaName>) {
         }
         TypeSchema::String { .. }
         | TypeSchema::Number { .. }
-        | TypeSchema::Boolean
+        | TypeSchema::Boolean { .. }
         | TypeSchema::Literal(_)
         | TypeSchema::Enum { .. } => {}
     }
@@ -387,7 +393,7 @@ fn check_val(
             None => errors.push(ValueError::new(path, "expected string")),
         },
         TypeSchema::Number { .. } => check_num_val(schema, value, path, errors),
-        TypeSchema::Boolean => {
+        TypeSchema::Boolean { .. } => {
             if !value.is_boolean() {
                 errors.push(ValueError::new(path, "expected boolean"));
             }
@@ -415,7 +421,10 @@ fn check_val(
 }
 
 fn check_num_val(schema: &TypeSchema, value: &Value, path: &str, errors: &mut Vec<ValueError>) {
-    let TypeSchema::Number { integer, min, max } = schema else {
+    let TypeSchema::Number {
+        integer, min, max, ..
+    } = schema
+    else {
         return;
     };
     let Some(num) = value.as_number() else {
@@ -455,26 +464,18 @@ fn check_arr_val(
     path: &str,
     errors: &mut Vec<ValueError>,
 ) {
-    let TypeSchema::Array {
-        item,
-        min_items,
-        unique,
-    } = schema
-    else {
+    let TypeSchema::Array { item, non_empty } = schema else {
         return;
     };
     let Some(arr) = value.as_array() else {
         errors.push(ValueError::new(path, "expected array"));
         return;
     };
-    if min_items.is_some_and(|m| arr.len() < m) {
-        errors.push(ValueError::new(path, "array shorter than minItems"));
+    if *non_empty && arr.is_empty() {
+        errors.push(ValueError::new(path, "expected non-empty array"));
     }
     for (idx, elem) in arr.iter().enumerate() {
         let epath = format!("{path}[{idx}]");
-        if *unique && arr.get(..idx).is_some_and(|prev| prev.contains(elem)) {
-            errors.push(ValueError::new(&epath, "duplicate array element"));
-        }
         check_val(ctx, item, elem, &epath, errors);
     }
 }

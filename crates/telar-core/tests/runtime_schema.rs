@@ -50,4 +50,39 @@ mod tests {
         let cycle_errs = find_schema_ref_issues(&cyclic);
         assert_eq!(cycle_errs.len(), 2);
     }
+
+    #[test]
+    fn type_schema_wire_contract_enforces_non_empty_brand_and_denies_unknown_fields() {
+        let arr = decode_type_schema(&json!({
+            "kind": "array",
+            "item": { "kind": "number", "brand": "Count", "integer": true },
+            "nonEmpty": true
+        }))
+        .unwrap();
+        let schemas = BTreeMap::new();
+        let reg = ValidatorRegistry::new();
+        assert_eq!(validate_value(&arr, &json!([]), &schemas, &reg).len(), 1);
+        assert_eq!(validate_value(&arr, &json!([1]), &schemas, &reg), vec![]);
+
+        let branded_bool =
+            decode_type_schema(&json!({ "kind": "boolean", "brand": "Ready" })).unwrap();
+        assert_eq!(
+            validate_value(&branded_bool, &json!(true), &schemas, &reg),
+            vec![]
+        );
+
+        assert!(
+            decode_type_schema(
+                &json!({ "kind": "array", "item": { "kind": "string" }, "minItems": 1 })
+            )
+            .is_err()
+        );
+        assert!(
+            decode_type_schema(
+                &json!({ "kind": "array", "item": { "kind": "string" }, "unique": true })
+            )
+            .is_err()
+        );
+        assert!(decode_type_schema(&json!({ "kind": "ref", "target": "x" })).is_err());
+    }
 }
