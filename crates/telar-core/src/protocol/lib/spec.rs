@@ -2,12 +2,12 @@ use super::ids::{
     ActionId, CasesHash, CheckId, ClassName, MessageKindName, ProtocolName, RoleName, RosterHash,
     SchemaName, SpecHash, StateName, StepName,
 };
-use super::jcs::parse_strict_json;
+use super::jcs::{ExactJson, parse_exact_json};
 use super::schema::TypeSchema;
 use crate::seat::ViewPolicy;
 use core::fmt;
 use core::num::NonZeroU64;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -397,29 +397,57 @@ impl InstallationSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct StoredInstallationSpec(Value);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredInstallationSpec {
+    raw: Value,
+    exact: ExactJson,
+}
+
+impl Serialize for StoredInstallationSpec {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.raw.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for StoredInstallationSpec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Value::deserialize(deserializer).map(Self::from_value)
+    }
+}
 
 impl StoredInstallationSpec {
     #[must_use]
-    pub const fn from_value(value: Value) -> Self {
-        Self(value)
+    pub fn from_exact(exact: ExactJson) -> Self {
+        Self {
+            raw: exact.to_value(),
+            exact,
+        }
+    }
+
+    #[must_use]
+    pub fn from_value(raw: Value) -> Self {
+        let exact = ExactJson::from_value(&raw);
+        Self { raw, exact }
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self, Vec<SpecProblem>> {
-        let value = parse_strict_json(raw).map_err(|err| {
+        let exact = parse_exact_json(raw).map_err(|err| {
             vec![SpecProblem::new(
                 "",
                 err.to_string(),
                 SpecProblemKind::InvalidJson,
             )]
         })?;
-        Ok(Self(value))
+        Ok(Self::from_exact(exact))
     }
 
     #[must_use]
     pub const fn as_value(&self) -> &Value {
-        &self.0
+        &self.raw
+    }
+
+    #[must_use]
+    pub const fn as_exact(&self) -> &ExactJson {
+        &self.exact
     }
 }
