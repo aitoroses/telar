@@ -3,7 +3,7 @@ use super::types::{
     TrailExpect, TrailScope, ValidationIssue, WorldExpect,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use telar_core::case::{CasePhase, CheckOutcome};
 use telar_core::protocol::{
@@ -127,7 +127,33 @@ impl StepCtx<'_> {
                 _ => {}
             }
         }
+        self.check_same_step_parent_cycles(&entries, &bpath);
         true
+    }
+
+    fn check_same_step_parent_cycles(&mut self, entries: &[(&str, &Obj)], bpath: &str) {
+        let parents: BTreeMap<&str, &str> = entries
+            .iter()
+            .filter(|(_, bobj)| str_opt(bobj, "kind") == Some("case"))
+            .filter_map(|&(alias, bobj)| {
+                let parent = str_opt(bobj, "parent")?.strip_prefix('$')?;
+                Some((alias, parent))
+            })
+            .collect();
+        for (&alias, &parent) in &parents {
+            let ppath = join(&join(bpath, alias), "parent");
+            if parent == alias {
+                self.issue(
+                    &ppath,
+                    format!("case binding {alias:?} cannot reference itself as parent"),
+                );
+            } else if reaches_self(alias, parent, &parents) {
+                self.issue(
+                    &ppath,
+                    format!("cyclic same-step case parent reference involving {alias:?}"),
+                );
+            }
+        }
     }
 
     fn bind_case(&mut self, alias: &str, bobj: &Obj, apath: &str) {
@@ -441,6 +467,21 @@ impl StepCtx<'_> {
         }
         Some(text.to_owned())
     }
+}
+
+fn reaches_self(start: &str, first: &str, parents: &BTreeMap<&str, &str>) -> bool {
+    let mut cur = first;
+    let mut seen = BTreeSet::new();
+    while seen.insert(cur) {
+        if cur == start {
+            return true;
+        }
+        let Some(&next) = parents.get(cur) else {
+            return false;
+        };
+        cur = next;
+    }
+    false
 }
 
 fn parse_phase(val: &ExactJson) -> Option<CasePhase> {

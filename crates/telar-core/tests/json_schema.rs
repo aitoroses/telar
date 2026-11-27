@@ -139,13 +139,12 @@ mod tests {
             ("1.5e1", Some(15)),
             ("100e-2", Some(1)),
             ("4294967296", Some(4_294_967_296)),
-            ("18446744073709551615.0", Some(u64::MAX)),
+            ("9007199254740991.0", Some(9_007_199_254_740_991)),
             ("-1", None),
-            ("1e25", None),
         ] {
             assert_eq!(JsonInteger::from_str(raw).unwrap().to_u64(), want, "{raw}");
         }
-        assert!(JsonInteger::from_str("1e25").unwrap().is_positive());
+        assert!(JsonInteger::from_str("1").unwrap().is_positive());
         assert!(!JsonInteger::from_str("-1").unwrap().is_positive());
         for non_int in [
             "1.5",
@@ -163,6 +162,39 @@ mod tests {
                 .iter()
                 .any(|e| e.path == "steps[3].input.advanceMs"),
             "got: {clock_errs:?}"
+        );
+    }
+
+    #[test]
+    fn f14_json_integer_caps_values_at_safe_ieee754_range() {
+        assert_eq!(
+            JsonInteger::from_str("9007199254740991").unwrap().to_u64(),
+            Some(9_007_199_254_740_991)
+        );
+        assert_eq!(
+            JsonInteger::from_str("9007199254740991.0")
+                .unwrap()
+                .to_u64(),
+            Some(9_007_199_254_740_991)
+        );
+        assert!(JsonInteger::from_str("-9007199254740991").is_ok());
+        for out_of_range in [
+            "9007199254740992",
+            "9007199254740992.0",
+            "9007199254740993.0",
+            "-9007199254740992",
+            "1e25",
+        ] {
+            assert!(
+                JsonInteger::from_str(out_of_range).is_err(),
+                "{out_of_range} should be rejected"
+            );
+        }
+        let over_clock = GATED_SCENARIO_JSON.replace("5000", "9007199254740992");
+        let errs = validate_scenario(&parse_exact_json(&over_clock).unwrap());
+        assert!(
+            errs.iter().any(|e| e.path == "steps[3].input.advanceMs"),
+            "got: {errs:?}"
         );
     }
 }

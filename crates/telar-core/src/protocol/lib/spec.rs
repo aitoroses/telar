@@ -4,6 +4,7 @@ use super::ids::{
     SchemaName, SpecHash, StateName, StepName,
 };
 use super::jcs::{ExactJson, parse_exact_json};
+use super::json_schema::JsonInteger;
 use super::schema::TypeSchema;
 use crate::seat::ViewPolicy;
 use core::fmt;
@@ -202,10 +203,26 @@ pub enum EffectSpec {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BoundLimit {
-    U64(NonZeroU64),
-    ExceedsU64(String),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BoundLimit(NonZeroU64);
+
+impl BoundLimit {
+    #[must_use]
+    pub fn new(value: u64) -> Option<Self> {
+        (value <= JsonInteger::MAX)
+            .then(|| NonZeroU64::new(value).map(Self))
+            .flatten()
+    }
+
+    #[must_use]
+    pub fn from_json_integer(value: JsonInteger) -> Option<Self> {
+        value.to_u64().and_then(Self::new)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

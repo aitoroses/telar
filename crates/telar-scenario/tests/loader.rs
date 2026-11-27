@@ -65,13 +65,42 @@ mod tests {
         fail(&r1, "steps[1].expect.trail.counts[0].equals");
         let r2 = raw.replace("5000.0", "0.99999999999999999");
         fail(&r2, "steps[3].input.advanceMs");
-        let r3 = raw.replace("5000.0", "1e25").replace("2.0", "1e25");
+        let r3 = raw
+            .replace("5000.0", "9007199254740992")
+            .replace("2.0", "9007199254740992");
         let p3 = "steps[3].input.advanceMs,steps[1].expect.trail.counts[0].equals";
         fail(&r3, p3);
+        let over_idx = r#"[{"input":{"kind":"open","protocol":"release","data":{"version":"1.0.0"},"as":"r1"},"bind":{"c":{"kind":"case","protocol":"release","index":9007199254740992},"s":{"kind":"seat","role":"owner","index":-9007199254740992}}}]"#;
+        fail(
+            &steps(over_idx),
+            "steps[0].bind.c.index,steps[0].bind.s.index",
+        );
         let f10_p = "steps[0].input.role,steps[0].input.case,steps[1].input.seat,steps[2].input.role,steps[3].input.case,steps[3].input.seat,steps[4].input.case,steps[4].input.seat,steps[4].input.toRole";
         fail(&steps(F10), f10_p);
         assert!(load(&steps(F13_Z)).steps[0].has_bind);
         assert!(load(&steps(F13_A)).steps[0].has_bind);
         fail(&steps(F13_BAD), "steps[0].bind.a-seat.case");
+    }
+
+    #[test]
+    fn f15_same_step_bind_rejects_self_parent_and_cycles_keeps_acyclic_forward_refs() {
+        let self_parent = r#"[{"input":{"kind":"open","protocol":"release","data":{"version":"1.0.0"},"as":"r1"},"bind":{"self":{"kind":"case","protocol":"release","parent":"$self"}}}]"#;
+        fail(&steps(self_parent), "steps[0].bind.self.parent");
+
+        let mutual = r#"[{"input":{"kind":"open","protocol":"release","data":{"version":"1.0.0"},"as":"r1"},"bind":{"a":{"kind":"case","protocol":"release","parent":"$b"},"b":{"kind":"case","protocol":"release","parent":"$a"}}}]"#;
+        fail(
+            &steps(mutual),
+            "steps[0].bind.a.parent,steps[0].bind.b.parent",
+        );
+
+        let three_cycle = r#"[{"input":{"kind":"open","protocol":"release","data":{"version":"1.0.0"},"as":"r1"},"bind":{"a":{"kind":"case","protocol":"release","parent":"$b"},"b":{"kind":"case","protocol":"release","parent":"$c"},"c":{"kind":"case","protocol":"release","parent":"$a"}}}]"#;
+        fail(
+            &steps(three_cycle),
+            "steps[0].bind.a.parent,steps[0].bind.b.parent,steps[0].bind.c.parent",
+        );
+
+        let acyclic_case = r#"[{"input":{"kind":"open","protocol":"release","data":{"version":"1.0.0"},"as":"r1"},"bind":{"a-child":{"kind":"case","protocol":"release","parent":"$z-parent"},"z-parent":{"kind":"case","protocol":"release","parent":"$r1"}}}]"#;
+        assert!(load(&steps(acyclic_case)).steps[0].has_bind);
+        assert!(load(&steps(F13_Z)).steps[0].has_bind);
     }
 }
