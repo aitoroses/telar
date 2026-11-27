@@ -2,51 +2,36 @@
 
 ## 1. Goal and Binding Decisions
 
-Extend `telar` above T2 with the exact core and `telar-std` capabilities required to execute all seven Milestone A tracer-bullet scenarios (Guild Stories 1–7) end-to-end in Rust via `telar scenario run` with mandatory SQLite replay and **zero** `--allow-unsupported` allowance.
+Extend `telar` above T2 with the exact core and `telar-std` capabilities needed to run all seven Milestone A tracer-bullet scenarios (Guild Stories 1–7) end-to-end in Rust via `telar scenario run` with mandatory restart replay and zero `--allow-unsupported` allowance.
 
-T5a is a `telar` ticket that depends on T2 and blocks `telar-guild` T5 (build log L22). Every capability introduced here uses core/std vocabulary only (A1), keeps `telar-core` pure and synchronous (A2), preserves A3–A7, and keeps QuickJS out of Milestone A (A6).
+T5a depends on T2 and blocks `telar-guild` T5 (build log L22). Every capability uses core/std vocabulary only (A1), keeps `telar-core` pure and synchronous (A2), preserves A3–A7 (including zero `telar-core -> telar-std` dependency, F15), and keeps QuickJS out of Milestone A (A6).
 
-Binding decisions implemented:
-
-- **Vertical slice for T5 (build log L22)**: T5 passes green in the pinned Rust `telar` binary with replay and no unsupported allowance.
-- **Authenticated seats and unforgeable authorization (`telar-proto#4`, `GLOSSARY.md` Seat/Class, F2)**: Caller role and authorization derive strictly from an authenticated bound `SeatId` — never from payload fields. Reserved classes allow only their owner role and never delegate when away.
-- **Standard `Brief` owned by `telar-std` (`telar-proto#28`, decision 60, F15)**: `telar-std::brief` defines `Brief` and `StdTypedRef` and validates `recommendation.option_id ∈ options[*].id` at admission/runtime.
-- **Children completion (`allowEmpty` + cancelled children) and cascading cancel (build log L20, F8)**: `children(protocol, condition: "ended", allowEmpty)` matches both `Closed` and `Cancelled` children via `Fact::ChildEnded`; cancelling a parent atomically cancels every open descendant.
-- **Bound limit resolution (build log L21, F8)**: When a bounded step reaches `bound.max`, the loop stops and opens an explicit limit-resolution debt on `bound.on_limit`.
-- **Views with predecessor context and scoped seat routing (`telar-proto#22`, ADR 0027, F12)**: Seats expose computed views (`lineage`, `blind`, `all`, plus closed `predecessorField` context when enabled) and optional scopes for routing multi-instance roles.
-
-## 2. Complete Capability Matrix Required by T5 Fixtures
-
-Every construct below is parsed by T2 and **executed + replayed** by T5a:
+## 2. Capability Matrix Required by T5 Fixtures
 
 | Category | Constructs Implemented in T5a |
 |---|---|
-| **Core inputs** | `open` (with `parent`, `forRole`, `scope`), `bind-seat`, `close-seat`, `role-availability`, `answer` (with authenticated `seat`), `message` (with authenticated `seat`), `clock`, `cancel` (cascading) |
-| **Needs** | `check`, `any`, `answer { roles, shape, variants? }`, `authorization { class }` and `authorization { classFromAnswerField, allowedClasses }`, `children { protocol, condition: "ended" \| "state", state?, allowEmpty }`, `message { messageKind, fromRoles }` |
-| **Effects (`then`)** | `record-data { mode: "set" \| "append", targetField, fromAnswerField }`, `open-child { protocol, forRole, seatScopeFromField?, initialState?, dataMap }`, `emit-message { messageKind, toRole, payloadMap? }` |
-| **Bounds** | Runtime round tracking per `(case_id, step_name)` against `bound.max`; stopping the cycle at limit and opening `DebtReason::BoundReached` on `bound.on_limit` |
-| **Bindings (`step.bind`)** | `kind: "case"` (filtering by `protocol`, optional `parent`, `forRole`, `scope`, `index`) and `kind: "seat"` (filtering by `role`, `case`, `scope`, `index`) |
-| **Expectations** | `result`, `states`, `phases`, `data`, `debts`, `seatDebts`, `views`, `trail`, `world` |
-| **Std schemas (`telar-std`)** | `telar.std/brief/1` (including `recommendation.optionId ∈ options[*].id` and unique `options[*].id`) and `telar.std/typed-ref/1` |
-| **Still `UNSUPPORTED` in T5a** | `call-action` effects, `world-event(source)`, `adopt` / live migration, `world.actions` execution |
+| **Core inputs** | `open` (with `parent`, `forRole`, `scope`), trusted host controls (`bind-seat` [`case` \| `scope` \| `all`], `close-seat`, `role-availability`), `answer` (authenticated `seat`), `message` (authenticated `seat`), `clock`, `cancel` (cascading) |
+| **Needs** | `check`, `any`, `answer { roles, shape, variants? }`, `authorization { class }` and `authorization { classFromCaseField, allowedClasses }`, `children { protocol?, condition: "ended" \| "state", state?, allowEmpty }`, `message { messageKind, fromRoles }`, `bound-reached { step }` |
+| **Effects (`then`)** | `record-data { mode: "set" \| "append", targetField, fromAnswerField }`, `open-child { protocol, forRole, seatScopeFromField?, dataMap }`, `emit-message { messageKind, toRole, payloadMap? }` |
+| **Bounds** | Static per-scope `bound.byField` resolution from pinned `cases` artifact (F9); runtime round tracking; payable `BoundResolution` (`HoldClosing` \| `AbortCase`) from every bounded state including `closing` with open children (F8) |
+| **Closure invariant** | Universal `no_open_children` enforced on every `CaseClosed` (live & replay, F17) + atomic cascading parent cancel (F8) |
+| **Std validator seam** | Generic `ValueValidator` trait in `telar-core`; `telar-std::brief::BriefValidator` registered at runner boundary under `"telar.std/brief/1"` (F15) |
+| **Still `UNSUPPORTED`** | `call-action`, `world-event(source)`, `adopt` / live migration, `world.actions` |
 
-## 3. Data Shapes
+## 3. Data Shapes and Semantics
 
-### Standard `Brief` and `StdTypedRef` (`telar-std::brief`, F15)
+### Standard `Brief` and Validator Seam (`telar-std::brief`, F15)
 
-Owned by `telar-std` (pure Rust, zero installation words):
+`telar-core` never imports `telar-std` and never hardcodes `"telar.std/brief/1"`. `telar-core::protocol` exposes `ValueValidator` + `ValidatorRegistry`; `telar-std::brief` implements `BriefValidator` and registers it at the `telar-scenario` / `telar-cli` runner boundary (`telar_std::register_validators(&mut registry)`). Any spec referencing an unregistered `validator` ID reports `UNSUPPORTED` on preflight.
 
 ```rust
+// telar-std::brief (pure Rust, zero installation words)
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Urgency {
-    Low,
-    Normal,
-    Blocking,
-}
+pub enum Urgency { Low, Normal, Blocking }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StdTypedRef {
-    kind: NonEmptyId,
+    kind: NonEmptyId,       // Any non-empty kind ("case", "project", "repo", "pr", ...)
     id: NonEmptyId,
     title: NonEmptyString,
 }
@@ -69,26 +54,29 @@ pub struct Brief {
     headline: NonEmptyString,
     context: NonEmptyString,
     ask: NonEmptyString,
-    options: Vec<BriefOption>, // guaranteed non-empty by Brief::check
+    options: Vec<BriefOption>, // non-empty, unique option IDs, recommendation.option_id in options
     recommendation: BriefRecommendation,
     evidence: Vec<StdTypedRef>,
     urgency: Urgency,
 }
 ```
 
-`Brief::check(raw: StoredBrief) -> Result<Brief, BriefError>` enforces:
+`Brief::check` rejects empty `options`, duplicate `options[*].id`, and `recommendation.option_id` absent from `options`.
 
-1. `options` is non-empty (`BriefError::EmptyOptions`).
-2. All `options[*].id` values are unique (`BriefError::DuplicateOptionId`).
-3. `recommendation.option_id` matches an `id` present in `options` (`BriefError::UnknownRecommendedOption`).
+### Distinct Seat Bindings, Views, and Unified Eligibility Predicate (`telar_core::seat`, F16, F20)
 
-Whenever `telar-core`'s schema validator encounters `TypeSchema::StdRef(StdSchemaId::BriefV1)`, it delegates validation to `Brief::check`, guaranteeing no invalid `Brief` can ever be recorded in an answer or message.
-
-### Authenticated Seats, Scopes, Availability, and Views (`telar_core::seat`)
+`bind-seat`, `close-seat`, and `role-availability` are **trusted host / scenario-driver control operations** (not unconstrained participant operations).
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SeatId(String);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeatBinding {
+    Case { case_id: CaseId },
+    Scope { scope: String },
+    All, // constructible ONLY for roles whose default view is ViewPolicy::All
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewPolicy {
@@ -98,181 +86,121 @@ pub enum ViewPolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SeatPhase {
-    Active,
-    Closed,
-}
+pub enum SeatPhase { Active, Closed }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeatRecord {
     id: SeatId,
     role: RoleName,
-    case_id: Option<CaseId>,
-    scope: Option<String>,
+    binding: SeatBinding,
     phase: SeatPhase,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoleAvailability {
-    available: bool,
-    reason: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SeatView {
-    seat_id: SeatId,
-    role: RoleName,
-    visible_cases: BTreeMap<CaseId, CaseSnapshot>,
-    visible_trail: Vec<Entry>,
-    open_debts: Vec<OpenDebt>,
-}
 ```
 
-#### Seat Binding and View Rules
-
-- `Engine::bind_seat(role, case_id, scope)` creates an active `SeatRecord` with deterministic `SeatId` (sequential per-engine counter so replay produces identical IDs) and emits `Fact::SeatBound`.
-  - If `case_id` is `Some(c)` and the case is scoped (`scope = Some(s)`), `seat.scope` matches or binds that scope. A role can also be bound to a scope across cases (for example, a project-scoped `lead` seat bound with `case: None, scope: Some("beta")` or bound to a specific case with `scope: Some("beta")`).
-- `Engine::close_seat(seat_id)` marks the seat `SeatPhase::Closed` and emits `Fact::SeatClosed`. A closed seat cannot submit answers or messages (`ErrorCode::SeatClosed`).
-- `Engine::seat_view(seat_id)` computes what `seat_id` can observe strictly from the persisted case snapshots and trail:
-  - `ViewPolicy::All`: every case in the world.
-  - `ViewPolicy::Blind`: the seat's case and its direct parent (excluding sibling cases).
-  - `ViewPolicy::Lineage { include_predecessor }`: the seat's case, its ancestor chain, its descendant children, and — when `include_predecessor` is `true` and the case's protocol declares `predecessor_field` pointing to an existing `Closed` case ID — that predecessor case snapshot and its trail entries (recursively along closed predecessors, cycle-guarded).
-- Rebinding a fresh seat (`$cos2`) after closing `$cos1` computes `seat_view($cos2)` from the trail alone, proving zero hidden in-memory seat state (Story 2 / F12).
-
-### Debts and Scoped Routing (`telar_core::case`)
+**Single eligibility predicate (`seat_eligible_for_case`, F16)** — shared identically by debt projection (`seat_debts`) and answer/message admission:
 
 ```rust
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DebtReason {
-    StepNeed { step: StepName },
-    BoundReached { step: StepName, limit: u32 },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpenDebt {
-    case_id: CaseId,
-    role: RoleName,
-    scope: Option<String>,
-    shape: SchemaName,
-    variants: Vec<String>,
-    reason: DebtReason,
+fn seat_eligible_for_case(seat: &SeatRecord, case: &CaseSnapshot) -> bool {
+    if seat.phase != SeatPhase::Active {
+        return false;
+    }
+    match &seat.binding {
+        SeatBinding::Case { case_id } => case_id == &case.id,
+        SeatBinding::Scope { scope } => case.scope.as_deref() == Some(scope.as_str()),
+        SeatBinding::All => true,
+    }
 }
 ```
 
-Debts are **purely derived** from each open case's current state, protocol step definitions, case scope, and bound counters (never ad-hoc mutable state):
+- `SeatBinding::All` is rejected at `bind-seat` if `spec.roles[role].view != ViewPolicy::All` (`ErrorCode::InvalidSeatBinding`), so a `lead` or `chief-of-staff` can never bypass case/scope isolation.
+- `CaseOpened` persists both `for_role: Option<RoleName>` and `scope: Option<String>` so restart replay preserves exact routing and eligibility.
+- Effective view policy on a case is `protocol.role_views.get(role).unwrap_or(&spec.roles[role])` (F20):
+  - `All`: every case in the world.
+  - `Blind`: the seat's case and its direct parent (never sibling cases).
+  - `Lineage { include_predecessor }`: the seat's case (or all cases matching `SeatBinding::Scope`), ancestor chain, descendant children, plus — when `include_predecessor` is `true` and `protocol.predecessor_field` names an existing `Closed` case — that predecessor's snapshot and trail (cycle-guarded).
 
-1. For an open case in state `S` whose `bound_locked_step` is `None`:
-   - Every outgoing step from `S` whose `needs` includes `NeedSpec::Answer { roles, shape, variants }` exposes an open debt on `(case_id, role, case.scope, shape, variants)` for each eligible `role`, EXCEPT steps whose `children` need is currently unsatisfied (for example, `closing -> closed` does not create a debt) or steps where a `bound` has already reached `max`.
-   - When an open case enters a state where a single role owes a reply (for example, `waiting-on-you` owes `user` a `UserReply`), `debts(case_id)` shows that exact debt; when `user` is away (`available == false`), `chief-of-staff` is eligible for `decide-standard` via `decide-as-user`, while `user` retains the debt on `waiting-on-you` until answered.
-2. When a bounded step hits `bound.max`:
-   - Attempting the step again is refused (`ErrorCode::BoundReached`) and records `Fact::BoundLimitReached { case_id, step, limit, owner_role: bound.on_limit }` once.
-   - `debts(case_id)` exposes `OpenDebt { role: bound.on_limit, shape: "close-request", reason: DebtReason::BoundReached { step, limit } }` until `bound.on_limit` moves the case onto a non-looping exit step (for example, `begin-close`) or cancels the case.
-3. **Scoped seat debt projection (`seat_debts(seat_id)`)**:
-   - An active seat `(role, case_id, scope)` receives an `OpenDebt` if and only if `debt.role == seat.role`, AND (`seat.case_id` is `None` or `seat.case_id == Some(debt.case_id)`), AND (`debt.scope` is `None` or `debt.scope == seat.scope`).
-   - Thus with two project lead seats (`$lead_alpha` with `scope: "alpha"`, `$lead_beta` with `scope: "beta"`), an `outcome` opened with `scope: "beta"` creates an open debt ONLY on `$lead_beta` and zero debts on `$lead_alpha` (Story 3 / F12).
+### Authorization and Refusal Precedence (`telar_core::case`, F2)
 
-### Authorization Rules (`telar_core::case`, F2)
+Caller role is derived strictly from `seat.role`. Authorization class comes strictly from the protocol step's declared `NeedSpec::Authorization`:
 
-Every `answer` and `message` input requires an authenticated `seat: SeatId`:
+- **`Fixed(class)`**: static class bound to a typed operation step (for example, `AuthorizeSpend` -> `money`, `RecordNonReservedDecision` -> `decide-as-user`).
+- **`FromCaseField { field, allowed }`**: class pinned on the case when an outstanding debt was created (for example, `pendingDecisionClass` recorded by `Ask` on entering `waiting-on-you`). Prose rationale never selects a class.
 
-1. Look up `seat_record`: must exist (`ErrorCode::UnknownSeat`) and be `SeatPhase::Active` (`ErrorCode::SeatClosed`).
-2. Derive `caller_role = seat_record.role` strictly from `seat_record` — never from any payload field.
-3. Check seat binding: if `seat_record.case_id` is `Some(bound_case)`, it must equal `input.case_id`; if `case.scope` is `Some(s)` and `seat_record.scope` is `Some(ss)`, they must match (`ErrorCode::SeatScopeMismatch`).
-4. Match candidate outgoing steps from `case.state` whose `NeedSpec::Answer` matches `(caller_role, payload_schema, optional _tag variant)`:
-   - Validate `payload` strictly against `shape` (rejecting unknown extra fields and validating `StdRef(BriefV1)` invariants).
-   - If the step requires `NeedSpec::Authorization(selector)`:
-     - Resolve `class_name`: either `Fixed(c)` or `FromAnswerField { field, allowed }` (where `payload[field]` must be a string in `allowed`).
-     - Look up `class_decl = spec.classes[class_name]`.
-     - **Direct authorization**: allowed if `class_decl.authorized_roles.contains(caller_role)`.
-     - **Delegated-when-away authorization**: allowed if and only if `class_decl.delegated_when_away` contains `{ role: caller_role, for_role }` AND `world.role_availability(for_role).available == false`.
-     - Otherwise refuse with `ErrorCode::UnauthorizedClass` (zero trail facts emitted; state unchanged).
-   - If authorized, emit `Fact::AuthorizationRecorded { case_id, class: class_name, by_seat: seat_id, by_role: caller_role, on_behalf_of }` alongside `Fact::AnswerRecorded` and `Fact::StepTaken` in one atomic `append_batch`.
+**Deterministic refusal precedence on `answer(case_id, seat_id, payload)`**:
 
-### Effects, Child Completion, and Cascading Cancel (`telar_core::case`, F8)
+1. `UNKNOWN_CASE` / `CASE_NOT_OPEN`
+2. `UNKNOWN_SEAT` / `SEAT_CLOSED`
+3. `SEAT_NOT_ELIGIBLE` (`!seat_eligible_for_case(seat, case)` — identical to debt projection)
+4. `INVALID_ANSWER_SHAPE` (payload fails schema, variant, or `ValueValidator` for every outgoing step from `case.state` and for `BoundResolution`)
+5. `WRONG_ROLE` (payload shape matches an outgoing step from `case.state`, but `seat.role` is not in that step's `answer.roles`)
+6. `BOUND_REACHED` (matched step has reached its pinned `effective_max` for this case)
+7. `UNAUTHORIZED_CLASS` (matched step's `authorization` class refuses `seat.role` under current `role_availability`: direct `authorized_roles` fails AND no `delegated_when_away` entry matches an unavailable `for_role`)
+8. `OPEN_CHILDREN_REMAIN` / `UNSATISFIED_NEED` (closing step or `children` need is unsatisfied)
 
-1. **`record-data`**:
-   - `mode: "set"` sets `case.data[target_field] = answer_payload[from_answer_field]`.
-   - `mode: "append"` appends `answer_payload[from_answer_field]` onto the JSON array `case.data[target_field]`.
-   - Re-validates updated `case.data` against `protocol.data_schema` before committing, and emits `Fact::CaseDataRecorded { case_id, field, mode, value }`.
-2. **`open-child`**:
-   - Validates `protocol` is listed in `parent_protocol.children`.
-   - Resolves `dataMap` values from `$field` (parent case data), `$answer` (current answer payload), and `$literal`.
-   - Validates child `data` against `child_protocol.data_schema`.
-   - Derives child `scope` from `seatScopeFromField` (if declared) in the resolved child data.
-   - Opens the child case (`CaseOpened { case_id: child_id, protocol, parent: Some(parent_id), scope, data }`), and if `initialState` is declared and differs from `start`, advances cleanly through its start transition into `initialState` (for example, `open -> talking -> waiting-on-you` when `LeadEscalation` opens an escalation conversation).
-   - Auto-evaluates any zero-need automatic steps (such as `conversation`'s `open -> talking`).
-3. **`emit-message`**:
-   - Resolves `payloadMap` (or answer payload), validates against `spec.messages[message_kind].payload` (including `Brief::check`), renders the logic-less `{{field}}` template, and emits `Fact::MessageRecorded { case_id, from_seat, from_role, to_role, message_kind, payload, rendered }`.
-4. **Child completion (`children` need + `Fact::ChildEnded`)**:
-   - Whenever any case with `parent: Some(parent_id)` enters `CasePhase::Closed` or `CasePhase::Cancelled`, the engine emits `Fact::ChildEnded { parent_case_id: parent_id, child_case_id, protocol, outcome: ChildEndKind::Closed | ChildEndKind::Cancelled }` inside the **same atomic `append_batch` transaction**, then immediately re-evaluates automatic/child-gated outgoing steps on `parent_id`.
-   - `NeedSpec::Children { protocol, condition, state, allow_empty }` evaluates against all direct children of the case with `child.protocol == protocol`:
-     - If the child list is empty: returns `allow_empty`.
-     - If `condition == ChildrenCondition::Ended`: true iff every child in the list has `phase == Closed || phase == Cancelled`.
-     - If `condition == ChildrenCondition::State(expected)`: true iff every child in the list has `state == expected && phase != Cancelled`.
-   - Thus a `conversation` in `closing` with `children(protocol: "outcome", condition: "ended", allowEmpty: true)`:
-     - Zero children -> advances immediately to `closed`.
-     - One open child (`ordered`, `Open`) -> stays in `closing`.
-     - Child closes (`closed`, `Closed`) -> `ChildEnded { Closed }` triggers `closing -> closed` automatically.
-     - Child cancels (`ordered`, `Cancelled`) -> `ChildEnded { Cancelled }` triggers `closing -> closed` automatically (never stranded!).
-5. **Cascading parent cancellation**:
-   - `Engine::cancel_case(case_id, reason)` walks all non-ended descendants of `case_id` in depth-first post-order.
-   - For each open descendant child, emits `CaseCancelled { case_id: child, reason: format!("parent cancelled: {reason}") }` and `ChildEnded { parent_case_id, child_case_id: child, protocol, outcome: Cancelled }`.
-   - Finally emits `CaseCancelled { case_id, reason }` (and `ChildEnded` to `case_id`'s own parent if any).
-   - All facts commit in **one atomic `append_batch` transaction** so no child can ever outlive a cancelled parent.
+Note how precedence order 5 -> 6 -> 7 guarantees that when a protocol step lists `[user, chief-of-staff]` in `answer.roles` for a reserved operation or `ResolveDecision`, a `chief-of-staff` seat reaches step 7 and receives `UNAUTHORIZED_CLASS`, while a `lead` seat submitting `Note` receives `WRONG_ROLE`.
 
-## 4. Complete Replay Fact Inventory (T5a Additions to `telar_core::trail::Fact`)
+### Per-Scope Pinned Bounds and Payable Limit Resolution (F8, F9)
 
-Every runtime state change emits a typed `Fact` checked via `StoredEntry::check` (A7) and replayed semantically in `Engine::replay_from_store`:
+- **Effective bound resolution (F9)**: When `CaseOpened` creates a case under its pinned `cases` artifact, each bounded step's limit is pinned from `bound.by_field` (looking up `case.data[field]` in `bound.by_field.values`) falling back to `bound.max`. Running cases never consult live config or `roster`.
+- **Bound exhaustion and payable resolution (F8)**:
+  - Attempting a bounded step whose counter equals `effective_max` is refused (`BOUND_REACHED`) and records `Fact::BoundLimitReached { case_id, step, limit, owner_role: bound.on_limit }` once.
+  - `debts(case_id)` immediately exposes a payable `OpenDebt { role: bound.on_limit, shape: "bound-resolution", reason: BoundReached { step, limit } }` — valid from **every** state where a bound can exhaust (including `closing` while an open child prevents `finish`!).
+  - `bound.on_limit` resolves the debt by submitting `BoundResolution` (or taking a non-looping exit step such as `begin-close` from `talking`):
+    - `BoundResolution::Hold { rationale }`: emits `Fact::BoundResolved { case_id, step, resolution: "hold", rationale }`, clears the `BoundReached` debt, and keeps `step` permanently locked so the loop can never resume (in `closing`, the case then waits cleanly for its children to end and closes via `finish`).
+    - `BoundResolution::Abort { reason }`: emits `Fact::BoundResolved { case_id, step, resolution: "abort", rationale: reason }` and atomically runs cascading cancel on the case and all open descendants.
 
-| Fact Kind (`kind` wire string) | Payload Fields | Replay State Transition & Semantic Check |
+### Universal Closure Invariant, Child Reporting, and Cascading Cancel (F8, F17)
+
+1. **Universal `no_open_children` invariant (F17)**: `Engine` enforces — both live and during replay — that `CaseClosed` can NEVER be emitted while ANY direct child of ANY protocol has `phase == Open || phase == FinalPendingEffects`. Attempting a transition into a `final` state while open children exist is refused (`OPEN_CHILDREN_REMAIN`).
+2. **`children` need + `Fact::ChildEnded`**: When `protocol` is omitted on `NeedSpec::Children`, it checks ALL direct children of the case. Whenever a child enters `Closed` or `Cancelled`, the engine emits `Fact::ChildEnded { parent_case_id, child_case_id, protocol, outcome: Closed | Cancelled }` in the same atomic `batch_id` and re-evaluates automatic/child-gated steps on `parent_case_id`.
+3. **Normal `open-child` start (F12)**: `open-child` ALWAYS opens the child at its protocol's declared `start` state (auto-running only declared zero-need automatic steps like `open -> talking`). It never overrides `initialState` and never bypasses intermediate debts.
+4. **Cascading cancel**: `cancel(case_id, reason)` walks all non-ended descendants post-order, emitting `CaseCancelled` + `ChildEnded { Cancelled }` for every descendant and `CaseCancelled` for `case_id` in one atomic `batch_id`.
+
+## 4. T5a Replay Fact Inventory and Batch Evidence Checks (F18)
+
+All T5a facts extend `telar_core::trail::Fact`, carry `batch_id` and pinned `spec_version` (F4), and pass `StoredEntry::check` (A7):
+
+| Fact Kind | Key Fields | Batch Replay Evidence Check (F18) |
 |---|---|---|
-| `case-opened` | `case_id, protocol, parent?, scope?, data` | Creates `CaseSnapshot` in `start` / `Open`; checks protocol & `data_schema` |
-| `seat-bound` | `seat_id, role, case_id?, scope?` | Inserts active `SeatRecord`; checks `role` exists and `seat_id` unused |
-| `seat-closed` | `seat_id` | Sets `SeatPhase::Closed`; checks seat exists and was `Active` |
-| `role-availability-changed` | `role, available, reason?` | Updates `RoleAvailability`; checks `role` exists |
-| `answer-recorded` | `case_id, seat_id, role, shape, payload` | Validates seat was `Active`, `role == seat.role`, and `payload` matches `shape` |
-| `authorization-recorded` | `case_id, class, by_seat, by_role, on_behalf_of?` | Validates class policy (direct or delegated-when-away matches current availability) |
-| `message-recorded` | `case_id, from_seat, from_role, to_role, message_kind, payload, rendered` | Validates message kind, payload schema, and template rendering |
-| `case-data-recorded` | `case_id, field, mode, value` | Applies `set` or `append` to `case.data` and re-validates `data_schema` |
-| `bound-limit-reached` | `case_id, step, limit, owner_role` | Marks `step` bound-locked for `case_id`; checks round counter `== limit` |
-| `check-observed` | `case_id, check, args, ok, hint?` | Records check observation on open case |
-| `step-taken` | `case_id, step, from, to, visit` | Validates `(step, from, to)` legal from current state, increments `visit` and step bound counter |
-| `case-closed` | `case_id, state` | Sets `CasePhase::Closed`; checks `state == case.state` and `state ∈ protocol.final` |
-| `case-cancelled` | `case_id, reason` | Sets `CasePhase::Cancelled`; checks case was not already terminal |
-| `child-ended` | `parent_case_id, child_case_id, protocol, outcome` | Marks child ended in parent index; checks child is `Closed` or `Cancelled` |
-| `extension-observed` | `namespace, name, input_hash, result` | Restores extension output for replay assertion without calling plugin |
+| `case-opened` | `case_id, protocol, parent?, for_role?, scope?, data` | Pins `spec_version`; checks `protocol` & `data_schema` |
+| `seat-bound` | `seat_id, role, binding` | Checks `role` exists; `All` allowed only if default view is `All` |
+| `seat-closed` | `seat_id` | Checks seat was `Active` |
+| `role-availability-changed` | `role, available, reason?` | Updates replayed availability map |
+| `answer-recorded` | `case_id, seat_id, role, shape, payload` | Checks `seat_eligible_for_case`, `role == seat.role`, and `payload` schema + validator |
+| `authorization-recorded` | `case_id, class, by_seat, by_role, on_behalf_of?` | Verifies class policy against `by_role` and replayed `role_availability` |
+| `message-recorded` | `case_id, from_seat, from_role, to_role, message_kind, payload, rendered` | Checks message schema, validator, and logic-less template output |
+| `case-data-recorded` | `case_id, field, mode, value` | Applies `set`/`append` and re-validates `data_schema` |
+| `bound-limit-reached` | `case_id, step, limit, owner_role` | Checks step counter `== limit` |
+| `bound-resolved` | `case_id, step, resolution, rationale` | Checks `step` was bound-locked and caller role `== owner_role` |
+| `step-taken` | `case_id, step, from, to, visit` | Checks pinned version (F4), legal edge, AND **every need justified by recorded facts in this batch** (`AnswerRecorded`, `AuthorizationRecorded`, `MessageRecorded`, `Children`, `CheckObserved`) — deleting `AuthorizationRecorded` fails with `UnjustifiedTransition`! |
+| `case-closed` | `case_id, state` | Checks `state ∈ final` AND **zero open children of any protocol** (F17) |
+| `case-cancelled` | `case_id, reason` | Checks not terminal |
+| `child-ended` | `parent_case_id, child_case_id, protocol, outcome` | Checks child is `Closed` or `Cancelled` |
 
-## 5. Test Seam and T5a Proof Scenarios
+## 5. Test Seam (T5a Proofs)
 
-Every test runs through `telar-scenario` backed by `SqliteTrailStore` with mandatory restart replay:
+1. **Authorization & refusal precedence matrix (F2)**:
+   - Wrong-role (`lead` submitting `Note`) -> `WRONG_ROLE`.
+   - `chief-of-staff` submitting `ResolveDecision` on `pendingDecisionClass: "money"` while User is away -> `UNAUTHORIZED_CLASS`.
+   - `chief-of-staff` submitting `AuthorizeSpend` (`money`) while User is away -> `UNAUTHORIZED_CLASS`.
+   - `chief-of-staff` submitting `RecordNonReservedDecision` while User is present -> `UNAUTHORIZED_CLASS`.
+   - `chief-of-staff` submitting `ResolveDecision` on `pendingDecisionClass: "decide-as-user"` while User is away -> succeeds with `AuthorizationRecorded`.
+   - Authenticated `user` submitting `ResolveDecision` on `"money"` and `AuthorizeSpend` -> succeeds.
+2. **Unified seat scope enforcement (F16)**:
+   - Two `Scope`-bound leads (`alpha`, `beta`) + a `Case`-bound lead on another case: wrong-scope and wrong-case seats see zero debts for `$o_beta` AND receive `SEAT_NOT_ELIGIBLE` when submitting answers; `$lead_beta` sees the debt and pays cleanly.
+3. **Bound limit in `closing` with open child + per-scope `byField` bounds (F8, F9)**:
+   - One spec with `alpha = 2`, `beta = 50`: `alpha` exhausts `reopen-close` while in `closing` with open child `$o1` -> `BOUND_REACHED` -> `chief-of-staff` pays `BoundResolution::Hold` -> `$o1` closes -> parent closes cleanly. Meanwhile `beta` passes exchange 3 without hitting limit.
+4. **Universal no-open-child closure invariant + cascading cancel (F8, F17)**:
+   - Parent `outcome` refuses `OutcomeResult` (`OPEN_CHILDREN_REMAIN`) while child escalation `conversation` is open; closes once child ends. Conversation closes for zero, closed, and cancelled children; cancelling parent atomically cancels open child.
+5. **Batch replay evidence check (F18)**:
+   - Tampering a persisted reserved-decision batch by deleting `AuthorizationRecorded` fails `Engine::replay_from_store` with `ReplayError::UnjustifiedTransition`.
+6. **Std `Brief` validator seam (F15)**:
+   - Runner registers `telar_std::register_validators`; invalid `recommendation.optionId` fails with `INVALID_ANSWER_SHAPE`; `StdTypedRef` accepts arbitrary non-empty `kind` (e.g., `"pr"`); unregistered validator ID returns `UNSUPPORTED`.
+7. **Guild Stories 1–7 green end-to-end**:
+   - All seven compiled `telar-guild` T5 scenarios pass `telar scenario run` with exit `0`, mandatory restart replay, and zero `--allow-unsupported`.
 
-1. **Authorization & anti-forgery matrix (F2)**:
-   - Forged `{ authority: { _tag: "User" } }` or unexpected field on `exchange` -> rejected (`INVALID_ANSWER_SHAPE`).
-   - `chief-of-staff` attempting `DecideReserved { reservedClass: "money" }` while User is present OR away -> rejected (`UNAUTHORIZED_CLASS`), state unchanged.
-   - `chief-of-staff` attempting `DecideStandard` while User is present -> rejected (`UNAUTHORIZED_CLASS`).
-   - `chief-of-staff` executing `DecideStandard` while User is away (`role-availability(user, false)`) -> succeeds, records `AuthorizationRecorded { class: "decide-as-user", by_role: "chief-of-staff", on_behalf_of: "user" }`.
-   - Authenticated `user` seat executing `DecideReserved { reservedClass: "money" }` -> succeeds, records `AuthorizationRecorded { class: "money", by_role: "user", on_behalf_of: null }`.
-2. **Child completion matrix + cascading cancel (F8)**:
-   - Conversation closes with zero child outcomes (`allowEmpty: true`) -> reaches `closed`.
-   - Conversation in `closing` with open child -> stays `closing`.
-   - Child closes -> `ChildEnded { Closed }` moves parent to `closed`.
-   - Child cancels -> `ChildEnded { Cancelled }` moves parent to `closed`.
-   - Parent cancelled while child is open -> single atomic batch cancels child (`ChildEnded { Cancelled }`) and parent; child is `Cancelled` with zero open debts.
-3. **Bound limit resolution (F8)**:
-   - Protocol with `bound: { max: 2, onLimit: "chief-of-staff" }`: two exchanges succeed; third attempt returns `BOUND_REACHED`, emits `BoundLimitReached`, opens limit debt on `chief-of-staff`, and `chief-of-staff` closes the conversation cleanly.
-4. **Seat rebind, scoped routing, and predecessor views (F12)**:
-   - Two notes recorded -> close `$cos1` -> bind `$cos2` -> `seat_view($cos2)` contains both notes (live and after restart replay).
-   - Two scoped lead seats (`alpha`, `beta`) -> `open-child` with `project: "beta"` routes debt ONLY to `$lead_beta` (`seatDebts["$lead_alpha"] == []`).
-   - Closed ritual `$r1` with notes/decisions -> `$r2` opened with `previousCase: "$r1"` -> `$r2`'s seat view reads `$r1`'s notes and decisions.
-5. **Std `Brief` validation (F15)**:
-   - `Brief` whose `recommendation.optionId` is not in `options` is rejected at runtime (`INVALID_ANSWER_SHAPE` / `UnknownRecommendedOption`).
-6. **Guild Stories 1–7 end-to-end**:
-   - All seven compiled `telar-guild` T5 scenarios execute through `telar scenario run` with exit code `0`, mandatory SQLite replay, and zero `--allow-unsupported` flags.
+## 6. Builder Notes
 
-## 6. What T5a Keeps Out
-
-- No `call-action` / `revert` / `release` execution (Milestone B).
-- No `telar-js` / QuickJS execution (A6).
-- No live `adopt` / `MigrationData` execution.
-- No live LLM seating or network adapters (`seats` are driven deterministically via `bind-seat` + `answer`/`message` inputs).
-- No `ack` delivery timers or miss policies (extensible `{ kind: "none" }` subset only).
+- Exact internal storage layout of `ValidatorRegistry` (e.g., `BTreeMap<String, Box<dyn ValueValidator>>`) and `SeatId` deterministic numbering (`s-000001`) are settled inside T5a with unit tests.
+- Exact serialization shape of `BoundResolution` answer payload (`_tag: "Hold" | "Abort"`) is mirrored in `telar-guild` T5 scenarios.
+- `telar-std` ships a shared `examples/std-brief-parity.json` fixture (valid Brief with `"pr"` ref + invalid `recommendation.optionId` Brief) consumed by both Rust and TS tests.

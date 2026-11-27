@@ -21,7 +21,7 @@
     },
     "stories": {
       "type": "array",
-      "description": "User story identifiers proved by this scenario (for example, 'story-1'). Required non-empty by installation story-coverage checks.",
+      "description": "User story identifiers proved by this scenario. Validated against the installation's own story inventory by installation tooling.",
       "items": {
         "type": "string",
         "minLength": 1
@@ -170,13 +170,53 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "role", "case"],
+          "required": ["kind", "role"],
           "properties": {
             "kind": { "const": "seat" },
             "role": { "type": "string", "minLength": 1 },
             "case": { "type": "string", "minLength": 1 },
             "scope": { "type": "string", "minLength": 1 },
             "index": { "type": "integer", "default": -1 }
+          }
+        }
+      ]
+    },
+    "bindSeatInput": {
+      "description": "Trusted host/scenario-driver control input binding an authenticated seat with explicit case, scope, or installation-wide ('all') authority.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "binding", "role", "case", "as"],
+          "properties": {
+            "kind": { "const": "bind-seat" },
+            "binding": { "const": "case" },
+            "role": { "type": "string", "minLength": 1 },
+            "case": { "type": "string", "minLength": 1 },
+            "as": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "binding", "role", "scope", "as"],
+          "properties": {
+            "kind": { "const": "bind-seat" },
+            "binding": { "const": "scope" },
+            "role": { "type": "string", "minLength": 1 },
+            "scope": { "type": "string", "minLength": 1 },
+            "as": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "binding", "role", "as"],
+          "properties": {
+            "kind": { "const": "bind-seat" },
+            "binding": { "const": "all" },
+            "role": { "type": "string", "minLength": 1 },
+            "as": { "type": "string", "minLength": 1 }
           }
         }
       ]
@@ -197,18 +237,7 @@
             "as": { "type": "string", "minLength": 1 }
           }
         },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "role", "case", "as"],
-          "properties": {
-            "kind": { "const": "bind-seat" },
-            "role": { "type": "string", "minLength": 1 },
-            "case": { "type": "string", "minLength": 1 },
-            "scope": { "type": "string", "minLength": 1 },
-            "as": { "type": "string", "minLength": 1 }
-          }
-        },
+        { "$ref": "#/$defs/bindSeatInput" },
         {
           "type": "object",
           "additionalProperties": false,
@@ -368,7 +397,7 @@
     "viewExpect": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Assertions on what a bound seat's computed View exposes (case data, visible cases, predecessor context, open debts).",
+      "description": "Assertions on what a bound seat's computed View exposes.",
       "properties": {
         "visibleCases": {
           "type": "array",
@@ -476,7 +505,7 @@
         },
         "debts": {
           "type": "object",
-          "description": "Exact open debt list per bound case alias or bound seat alias.",
+          "description": "Exact open debt map per bound case alias (role -> debt).",
           "additionalProperties": {
             "type": "object",
             "additionalProperties": { "$ref": "#/$defs/debtExpect" }
@@ -484,7 +513,7 @@
         },
         "seatDebts": {
           "type": "object",
-          "description": "Exact open debts attributed to each bound seat alias (enables multi-scope role routing assertions).",
+          "description": "Exact open debts attributed to each bound seat alias.",
           "additionalProperties": {
             "type": "array",
             "items": {
@@ -508,7 +537,7 @@
         "world": { "$ref": "#/$defs/worldExpect" },
         "extensions": {
           "type": "object",
-          "description": "Namespaced expectations evaluated against stdio v1 plugin output (for example, guild.config-errors, guild.resolved-settings, guild.measure-result).",
+          "description": "Namespaced expectations evaluated against stdio v1 plugin output (for example, guild.config-errors, guild.resolved-repo, guild.composed-project, guild.measure-result).",
           "propertyNames": {
             "pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"
           },
