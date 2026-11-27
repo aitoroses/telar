@@ -1,0 +1,659 @@
+{
+  "format": "telar.spec-vectors/1",
+  "canonicalJsonRule": "UTF-8 JSON with no insignificant whitespace; object keys sorted lexicographically by Unicode code point (ASCII order for spec keys); array order preserved; integer numbers emitted without fractional .0.",
+  "hashAlgorithm": "sha256-hex-64",
+  "casesPartRule": "Top-level telar.spec/1 object with the roster key omitted.",
+  "rosterPartRule": "Value of the top-level roster key.",
+  "specPartRule": "Full top-level telar.spec/1 object including roster.",
+  "hashVectors": [
+    {
+      "name": "base",
+      "description": "Baseline t2-gated-check.spec.json.",
+      "spec": {
+        "format": "telar.spec/1",
+        "name": "check-gated-release",
+        "governedBy": "spec-change",
+        "schemas": {
+          "release-data": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "ci-input": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "health-input": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          }
+        },
+        "classes": {
+          "spec-change": {
+            "authorizedRoles": [
+              "owner"
+            ],
+            "requires": [],
+            "admitsImpossible": false
+          }
+        },
+        "roles": {
+          "owner": {
+            "view": "all"
+          }
+        },
+        "checks": {
+          "release.ci-green": {
+            "input": "ci-input"
+          },
+          "release.health-ok": {
+            "input": "health-input"
+          }
+        },
+        "actions": {},
+        "messages": {},
+        "root": "release",
+        "protocols": {
+          "release": {
+            "states": [
+              "boarded",
+              "verified",
+              "released"
+            ],
+            "start": "boarded",
+            "final": [
+              "released"
+            ],
+            "data": "release-data",
+            "children": [],
+            "steps": [
+              {
+                "name": "verify-ci",
+                "from": "boarded",
+                "to": "verified",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.ci-green",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": []
+              },
+              {
+                "name": "verify-health",
+                "from": "verified",
+                "to": "released",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.health-ok",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": []
+              }
+            ]
+          }
+        },
+        "roster": {
+          "seating": {
+            "owner": {
+              "provider": "provider-a",
+              "model": "model-v1",
+              "effort": "medium"
+            }
+          },
+          "caps": {
+            "account-a": 0.9
+          },
+          "grants": {}
+        }
+      },
+      "expected": {
+        "casesHash": "fb659dcbe41290a7312273436db95ec3766923d4a587565e0ad699c360e5eaab",
+        "rosterHash": "2fded0fc23ce57ce3e42b8d1ba65f1150dc9a64075b71c3dcf377f06ea3d7e1e",
+        "specHash": "ae037cfb620bff4d45fbd7e46caed3f43d91939bf47024496dd18d4da57365e0"
+      }
+    },
+    {
+      "name": "roster-only-change",
+      "description": "Changing model and account cap in roster changes rosterHash and specHash while keeping casesHash identical to base (F9).",
+      "spec": {
+        "format": "telar.spec/1",
+        "name": "check-gated-release",
+        "governedBy": "spec-change",
+        "schemas": {
+          "release-data": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "ci-input": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "health-input": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          }
+        },
+        "classes": {
+          "spec-change": {
+            "authorizedRoles": [
+              "owner"
+            ],
+            "requires": [],
+            "admitsImpossible": false
+          }
+        },
+        "roles": {
+          "owner": {
+            "view": "all"
+          }
+        },
+        "checks": {
+          "release.ci-green": {
+            "input": "ci-input"
+          },
+          "release.health-ok": {
+            "input": "health-input"
+          }
+        },
+        "actions": {},
+        "messages": {},
+        "root": "release",
+        "protocols": {
+          "release": {
+            "states": [
+              "boarded",
+              "verified",
+              "released"
+            ],
+            "start": "boarded",
+            "final": [
+              "released"
+            ],
+            "data": "release-data",
+            "children": [],
+            "steps": [
+              {
+                "name": "verify-ci",
+                "from": "boarded",
+                "to": "verified",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.ci-green",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": []
+              },
+              {
+                "name": "verify-health",
+                "from": "verified",
+                "to": "released",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.health-ok",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": []
+              }
+            ]
+          }
+        },
+        "roster": {
+          "seating": {
+            "owner": {
+              "provider": "provider-a",
+              "model": "model-v2",
+              "effort": "medium"
+            }
+          },
+          "caps": {
+            "account-a": 0.75
+          },
+          "grants": {}
+        }
+      },
+      "expected": {
+        "casesHash": "fb659dcbe41290a7312273436db95ec3766923d4a587565e0ad699c360e5eaab",
+        "rosterHash": "b91af22a422d7aa2f42efaefbc82bc41fe1a11f198a69b033b32e95f14be850e",
+        "specHash": "189ecb325f5d0c4df6fa32999cf5c50b0b90eb213ca4a289e5c9a3f8ba196771"
+      }
+    },
+    {
+      "name": "bounded-loop-max-50",
+      "description": "Adding a bounded optional cycle (max 50) changes casesHash while keeping rosterHash identical to base (F9).",
+      "spec": {
+        "format": "telar.spec/1",
+        "name": "check-gated-release",
+        "governedBy": "spec-change",
+        "schemas": {
+          "release-data": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "ci-input": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "health-input": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          }
+        },
+        "classes": {
+          "spec-change": {
+            "authorizedRoles": [
+              "owner"
+            ],
+            "requires": [],
+            "admitsImpossible": false
+          }
+        },
+        "roles": {
+          "owner": {
+            "view": "all"
+          }
+        },
+        "checks": {
+          "release.ci-green": {
+            "input": "ci-input"
+          },
+          "release.health-ok": {
+            "input": "health-input"
+          }
+        },
+        "actions": {},
+        "messages": {},
+        "root": "release",
+        "protocols": {
+          "release": {
+            "states": [
+              "boarded",
+              "verified",
+              "released"
+            ],
+            "start": "boarded",
+            "final": [
+              "released"
+            ],
+            "data": "release-data",
+            "children": [],
+            "steps": [
+              {
+                "name": "verify-ci",
+                "from": "boarded",
+                "to": "verified",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.ci-green",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": []
+              },
+              {
+                "name": "verify-health",
+                "from": "verified",
+                "to": "released",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.health-ok",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": []
+              },
+              {
+                "name": "reopen-verification",
+                "from": "verified",
+                "to": "boarded",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.ci-green",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": [],
+                "bound": {
+                  "max": 50,
+                  "onLimit": "owner"
+                },
+                "optional": true
+              }
+            ]
+          }
+        },
+        "roster": {
+          "seating": {
+            "owner": {
+              "provider": "provider-a",
+              "model": "model-v1",
+              "effort": "medium"
+            }
+          },
+          "caps": {
+            "account-a": 0.9
+          },
+          "grants": {}
+        }
+      },
+      "expected": {
+        "casesHash": "d371796aec84d8138e56e9d141c7d4eaa1b4814c3919c2dd291f72520cb73220",
+        "rosterHash": "2fded0fc23ce57ce3e42b8d1ba65f1150dc9a64075b71c3dcf377f06ea3d7e1e",
+        "specHash": "4d232b446167dee0eab0d7f3c29fb77f060d1dab154b53ced221bf4b8dc54919"
+      }
+    },
+    {
+      "name": "bounded-loop-max-10",
+      "description": "Changing bound.max from 50 to 10 changes casesHash so running cases pinned to max-50 are never silently mutated (F9).",
+      "spec": {
+        "format": "telar.spec/1",
+        "name": "check-gated-release",
+        "governedBy": "spec-change",
+        "schemas": {
+          "release-data": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "ci-input": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          },
+          "health-input": {
+            "kind": "struct",
+            "fields": {
+              "version": {
+                "schema": {
+                  "kind": "string",
+                  "brand": "ReleaseVersion",
+                  "nonEmpty": true
+                }
+              }
+            }
+          }
+        },
+        "classes": {
+          "spec-change": {
+            "authorizedRoles": [
+              "owner"
+            ],
+            "requires": [],
+            "admitsImpossible": false
+          }
+        },
+        "roles": {
+          "owner": {
+            "view": "all"
+          }
+        },
+        "checks": {
+          "release.ci-green": {
+            "input": "ci-input"
+          },
+          "release.health-ok": {
+            "input": "health-input"
+          }
+        },
+        "actions": {},
+        "messages": {},
+        "root": "release",
+        "protocols": {
+          "release": {
+            "states": [
+              "boarded",
+              "verified",
+              "released"
+            ],
+            "start": "boarded",
+            "final": [
+              "released"
+            ],
+            "data": "release-data",
+            "children": [],
+            "steps": [
+              {
+                "name": "verify-ci",
+                "from": "boarded",
+                "to": "verified",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.ci-green",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": []
+              },
+              {
+                "name": "verify-health",
+                "from": "verified",
+                "to": "released",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.health-ok",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": []
+              },
+              {
+                "name": "reopen-verification",
+                "from": "verified",
+                "to": "boarded",
+                "needs": [
+                  {
+                    "kind": "check",
+                    "check": "release.ci-green",
+                    "args": {
+                      "version": {
+                        "$field": "version"
+                      }
+                    }
+                  }
+                ],
+                "then": [],
+                "bound": {
+                  "max": 10,
+                  "onLimit": "owner"
+                },
+                "optional": true
+              }
+            ]
+          }
+        },
+        "roster": {
+          "seating": {
+            "owner": {
+              "provider": "provider-a",
+              "model": "model-v1",
+              "effort": "medium"
+            }
+          },
+          "caps": {
+            "account-a": 0.9
+          },
+          "grants": {}
+        }
+      },
+      "expected": {
+        "casesHash": "3ac4f703adb6539cc8e9bf8220aaa64f8beb2846401c1136e0af428fb4369829",
+        "rosterHash": "2fded0fc23ce57ce3e42b8d1ba65f1150dc9a64075b71c3dcf377f06ea3d7e1e",
+        "specHash": "df617bc6ac46d24e238506365fb2ba45a46a2cbfeeddb4ee66d33f217d50e496"
+      }
+    }
+  ],
+  "runtimeDataVectors": [
+    {
+      "name": "valid-open-release",
+      "protocol": "release",
+      "data": {
+        "version": "1.0.0"
+      },
+      "expectOk": true
+    },
+    {
+      "name": "invalid-open-release-wrong-type",
+      "protocol": "release",
+      "data": {
+        "version": 123
+      },
+      "expectOk": false,
+      "expectCode": "INVALID_CASE_DATA",
+      "expectField": "version"
+    },
+    {
+      "name": "invalid-open-release-empty-string",
+      "protocol": "release",
+      "data": {
+        "version": ""
+      },
+      "expectOk": false,
+      "expectCode": "INVALID_CASE_DATA",
+      "expectField": "version"
+    },
+    {
+      "name": "invalid-open-release-extra-field",
+      "protocol": "release",
+      "data": {
+        "version": "1.0.0",
+        "extra": true
+      },
+      "expectOk": false,
+      "expectCode": "INVALID_CASE_DATA",
+      "expectField": "extra"
+    }
+  ]
+}

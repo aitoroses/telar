@@ -2,22 +2,22 @@
 
 ## 1. Goal and Binding Decisions
 
-Build the smallest `telar` engine in Rust that persists an append-only SQLite trail, runs cases with states and steps whose needs are checks, replays any persisted trail identically without calling external effects, and executes `telar.scenario/1` scenarios while failing loudly on invalid schemas or unsupported features.
+Build the smallest `telar` engine in Rust that admits the full versioned `telar.spec/1` wire contract, persists an append-only SQLite trail with its referenced spec artifacts, runs cases with states and steps whose needs are checks, replays any persisted trail independently after restart without calling external effects, and ships one `telar` CLI binary (`telar check scenario`, `telar scenario run`) backed by one shared loader.
 
 Binding decisions implemented:
 
 - **Core vocabulary only (A1)**: `telar-proto#3`, `GLOSSARY.md` Core, `docs/structure.md#a1`. `telar-core` contains no installation words.
-- **Spec as data (`telar.spec/1`)**: `telar-proto#6`, `telar-proto#18`. Everything refers by name, with content-addressed two-part version hashes (`cases`, `roster`) and schemas in data; no numeric protocol versions or `retired` lists.
+- **Spec as data (`telar.spec/1`)**: `telar-proto#6`, `telar-proto#18`, [telar.spec.v1.schema.json](telar.spec.v1.schema.json). Everything refers by name, with content-addressed two-part SHA-256 hashes (`cases`, `roster`) and runtime-retained `TypeSchema` descriptors.
 - **Pure, synchronous core (A2)**: `telar-proto#25`, `telar-proto#27`, `docs/structure.md#a2`. `telar-core` uses no OS I/O, clocks, threads, or async runtime.
-- **Four powers isolated behind grants (A3)**: `telar-proto#5`, `telar-proto#27`, `docs/structure.md#a3`. OS files and wall clocks live only in `telar-powers`.
-- **One-way crate DAG and single module surface (A4, A5, A6)**: `telar-proto#25`, `telar-proto#26`, `telar-proto#27`, `docs/structure.md#a4`–`#a6`. `telar-core` has five modules (`case`, `protocol`, `seat`, `trail`, `world`), each with private `mod lib;` and `pub use` in `<module>/mod.rs`; QuickJS stays in `telar-js`.
-- **Checked trail trust boundary (A7)**: `telar-proto#27`, `docs/structure.md#a7`. Live trail types never derive `Deserialize`; `StoredEntry::check` validates every record read from SQLite.
-- **Append-only SQLite trail with typed facts and provenance**: `telar-proto#4`, `telar-proto#29` decisions 14, 36, 77, `telar-proto#30`, `telar-guild` ADR 0014, ADR 0016. Every fact carries its UTC timestamp (`at_ms`), `spec_version`, and provenance (`source`, `ref`, `method`).
-- **Executable conformance (`telar.scenario/1`)**: `telar-proto#16` resolution, `telar-proto#29` decisions 71, 75, 81. Core inputs use core words only; installation inputs are namespaced; replay runs automatically; unimplemented features report `UNSUPPORTED` honestly and never `PASSED`.
+- **Four powers isolated behind grants (A3)**: `telar-proto#5`, `telar-proto#27`, `docs/structure.md#a3`. OS file reads, file-backed SQLite opens (including WAL/SHM/journal sidecar scope and `ATTACH` prevention), wall clocks, and stdio v1 plugin subprocesses live exclusively in `telar-powers`.
+- **One-way crate DAG and single module surface (A4, A5, A6)**: `telar-proto#25`, `telar-proto#26`, `telar-proto#27`, `docs/structure.md#a4`–`#a6`. `telar-core` keeps its five modules (`case`, `protocol`, `seat`, `trail`, `world`), each with private `mod lib;` and `pub use` in `<module>/mod.rs`; `telar-store` is a sibling crate beside `telar-std`; QuickJS stays out of T2 (`telar-js` empty).
+- **Checked trail trust boundary (A7)**: `telar-proto#27`, `docs/structure.md#a7`. Live trail types never derive `Deserialize`; `StoredEntry::check` validates every row read from SQLite, and replay rejects semantically impossible state transitions.
+- **Append-only SQLite trail with durable spec artifacts and atomic batches**: `telar-proto#4`, `telar-proto#18`, `telar-proto#29` decisions 14, 36, 77, `telar-proto#30`, ADR 0014, ADR 0016.
+- **One `telar` binary and loud failure**: `telar-proto#16`, build log L13–L16. `telar scenario run` and `telar check scenario` share one loader; `UNSUPPORTED` exits non-zero by default (`--allow-unsupported` is reserved for explicit cross-milestone sweeps); end-of-run replay is mandatory for every passing scenario.
 
 ## 2. Data Shapes
 
-Every identifier is a private-field branded newtype with a checked constructor (`NonEmptyId`: non-empty, trimmed, no control characters) so a `CaseId` can never be passed where a `StateName` or `CheckId` is expected. Production code respects workspace lints (no `unwrap`, `expect`, `panic`, indexing, `as`, or wildcard enum arms).
+Every identifier is a private-field branded newtype with a checked constructor (`NonEmptyId`: non-empty, trimmed, no control characters). Production code respects workspace lints (no `unwrap`, `expect`, `panic`, indexing, `as`, or wildcard enum arms).
 
 ### Branded Identifiers (`telar_core::protocol` and `telar_core::trail`)
 
@@ -32,7 +32,13 @@ pub struct ProtocolName(String);
 pub struct StateName(String);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StepName(String);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RoleName(String);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SchemaName(String);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CheckId(String);
@@ -41,16 +47,25 @@ pub struct CheckId(String);
 pub struct ActionId(String);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MessageKindName(String);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClassName(String);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FactId(String);
 
+/// Full 64-character lowercase hexadecimal SHA-256 of canonical cases JSON.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CasesHash(String);
 
+/// Full 64-character lowercase hexadecimal SHA-256 of canonical roster JSON.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RosterHash(String);
+
+/// Full 64-character lowercase hexadecimal SHA-256 of canonical full spec JSON.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SpecHash(String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TimestampMs(i64);
@@ -59,26 +74,80 @@ pub struct TimestampMs(i64);
 pub struct Seq(u64);
 ```
 
-### Protocol and Spec Shapes (`telar_core::protocol`)
+### Runtime-Retained `telar.spec/1` Shapes (`telar_core::protocol`)
 
-Raw deserialization lives on `StoredInstallationSpec` (`Deserialize`). `StoredInstallationSpec::admit(self) -> Result<InstallationSpec, Vec<SpecProblem>>` validates format (`"telar.spec/1"`), state existence (`start` in `states`, every `final` in `states`, every step `from`/`to` in `states`), no outgoing transitions from final states, reachability and dead-ends, bounded loops, and check/schema references, then computes content hashes (`CasesHash`, `RosterHash`).
+Raw deserialization lives strictly on `StoredInstallationSpec` (`Deserialize`), matching [telar.spec.v1.schema.json](telar.spec.v1.schema.json). `StoredInstallationSpec::admit(self) -> Result<InstallationSpec, Vec<SpecProblem>>`:
+
+1. Validates `format == "telar.spec/1"` and all identifier rules.
+2. Validates `schemas`: every `ref` targets a declared schema, no cyclic `ref` chains exist, and every `std-ref` names a known standard schema (`telar.std/brief/1`, `telar.std/typed-ref/1`).
+3. Validates `classes`, `roles`, `checks`, `actions`, `messages`, and `protocols`:
+   - `governedBy` exists in `classes`; every class `authorizedRoles` and `delegatedWhenAway` role exists in `roles`; every `requires` check exists in `checks`.
+   - Every check `input`, action `input`/`output`, message `payload`, and protocol `data` exists in `schemas`.
+   - Every message `template` is logic-less (`{{field}}` placeholders only, no expressions) and every placeholder exists on its `payload` struct schema.
+   - Every protocol `start` and `final` state exists in `states`; no outgoing transition leaves a `final` state; every non-final state is reachable from `start` and can reach a `final` state; every directed cycle passes through at least one step with a `bound` whose `onLimit` role exists in `roles`; every `children` protocol exists in `protocols`; every step `name` is unique within its protocol; every `NeedSpec` and `EffectSpec` reference resolves cleanly.
+4. Serializes the canonical JSON of the `cases` part (all top-level keys except `roster`), the `roster` part, and the full spec, and computes `CasesHash`, `RosterHash`, and `SpecHash` (full 64-hex SHA-256).
+5. **Retains all runtime descriptors** (`schemas`, `ProtocolSpec.data_schema`, `CheckDecl.input_schema`, `classes`, `roles`, `messages`, `steps`, canonical `cases_json`) without erasing fields needed at runtime or in later slices.
 
 ```rust
 pub type DataMap = BTreeMap<String, serde_json::Value>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecVersion {
+    spec: SpecHash,
     cases: CasesHash,
     roster: RosterHash,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeSchema {
+    String {
+        brand: Option<String>,
+        non_empty: bool,
+        pattern: Option<String>,
+    },
+    Number {
+        brand: Option<String>,
+        integer: bool,
+        min: Option<f64>,
+        max: Option<f64>,
+    },
+    Boolean {
+        brand: Option<String>,
+    },
+    Literal(LiteralValue),
+    Enum {
+        values: Vec<String>,
+    },
+    Array {
+        item: Box<TypeSchema>,
+        non_empty: bool,
+    },
+    Struct {
+        fields: BTreeMap<String, FieldSchema>,
+    },
+    Union {
+        tag: String,
+        variants: BTreeMap<String, TypeSchema>,
+    },
+    Ref(SchemaName),
+    StdRef(StdSchemaId),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InstallationSpec {
     name: String,
     version: SpecVersion,
+    canonical_cases_json: String,
+    governed_by: ClassName,
+    schemas: BTreeMap<SchemaName, TypeSchema>,
+    classes: BTreeMap<ClassName, ClassDecl>,
+    roles: BTreeMap<RoleName, RoleDecl>,
+    checks: BTreeMap<CheckId, CheckDecl>,
+    actions: BTreeMap<ActionId, ActionDecl>,
+    messages: BTreeMap<MessageKindName, MessageDecl>,
     root: ProtocolName,
     protocols: BTreeMap<ProtocolName, ProtocolSpec>,
-    checks: BTreeMap<CheckId, CheckDecl>,
+    roster: RosterSpec,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -87,51 +156,23 @@ pub struct ProtocolSpec {
     states: Vec<StateName>,
     start: StateName,
     final_states: BTreeSet<StateName>,
+    data_schema: SchemaName,
+    predecessor_field: Option<String>,
+    children: BTreeSet<ProtocolName>,
     steps: Vec<StepSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct StepSpec {
-    from: StateName,
-    to: StateName,
-    needs: Vec<NeedSpec>,
-    bound: Option<BoundSpec>,
-    optional: bool,
-    unsupported_effects: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BoundSpec {
-    max_rounds: NonZeroU32,
-    on_limit: RoleName,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ArgValue {
-    Field(String),
-    Literal(serde_json::Value),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum NeedSpec {
-    Check {
-        check: CheckId,
-        args: BTreeMap<String, ArgValue>,
-    },
-    Any {
-        of: Vec<NeedSpec>,
-    },
-    Unsupported {
-        kind: String,
-    },
+pub struct CheckDecl {
+    input_schema: SchemaName,
 }
 ```
 
-Keeping `NeedSpec::Unsupported { kind }` and `StepSpec.unsupported_effects` lets T2 parse any valid `telar.spec/1` file (including T5's guild specs) while guaranteeing that T2's capability preflight rejects unimplemented features loudly instead of misinterpreting them.
+Runtime validation (`validate_value(&spec.schemas, &schema, &value)`) runs on every `open` (`data` validated against `protocol.data_schema` with unknown fields rejected), every `world-event` check (`args` validated against `check.input_schema`), and in T5a on every `answer` and `message` payload. Opening a `release` case with `{ "version": 123 }` returns `EngineError::InvalidCaseData { field: "version", ... }` (`code: "INVALID_CASE_DATA"`) and writes zero trail facts.
 
 ### Case State Machine (`telar_core::case`)
 
-Separate "entered a final state" from "closed" via `CasePhase` so future action returns on final-state transitions can never be dropped (fixing the final-state drop defect identified in `telar-proto#20` and `#25`).
+`CasePhase` separates entering a final state from final closure so action returns on final-state transitions can never be dropped (`telar-proto#20`, `#25`):
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,7 +192,7 @@ pub struct CaseSnapshot {
     phase: CasePhase,
     data: DataMap,
     visit: u64,
-    rounds: BTreeMap<StepKey, u32>,
+    rounds: BTreeMap<StepName, u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -161,11 +202,18 @@ pub struct AwaitedCheck {
 }
 ```
 
-### Trail Shapes with A7 Checked Boundary (`telar_core::trail`)
+### Trail Shapes with A7 Checked Boundary and Durable Spec Artifacts (`telar_core::trail`)
 
-Only `StoredEntry` derives `Deserialize` (satisfying `rules/a7.yml`). `Entry` keeps private fields and is constructed exclusively by `StoredEntry::check(self)` or trusted `telar_core::case` constructors.
+Only `StoredEntry` and `StoredSpecArtifact` derive `Deserialize` (satisfying `rules/a7.yml`). `Entry` keeps private fields and is constructed exclusively via `StoredEntry::check(self)` or trusted `telar_core::case` constructors.
 
 ```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSpecArtifact {
+    pub cases_hash: String,
+    pub canonical_json: String,
+    pub stored_at_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredProvenance {
     pub source: String,
@@ -185,28 +233,12 @@ pub struct StoredEntry {
     pub payload: serde_json::Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Provenance {
-    source: String,
-    external_ref: Option<String>,
-    method: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Entry {
-    seq: Option<Seq>,
-    id: FactId,
-    at: TimestampMs,
-    spec_version: CasesHash,
-    provenance: Provenance,
-    fact: Fact,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum Fact {
     CaseOpened {
         case_id: CaseId,
         protocol: ProtocolName,
+        parent: Option<CaseId>,
         data: DataMap,
     },
     CheckObserved {
@@ -218,6 +250,7 @@ pub enum Fact {
     },
     StepTaken {
         case_id: CaseId,
+        step: StepName,
         from: StateName,
         to: StateName,
         visit: u64,
@@ -230,14 +263,50 @@ pub enum Fact {
         case_id: CaseId,
         reason: String,
     },
+    ExtensionObserved {
+        namespace: String,
+        name: String,
+        input_hash: String,
+        result: serde_json::Value,
+    },
+    // Additional T5a variants (SeatBound, SeatClosed, RoleAvailabilityChanged,
+    // AnswerRecorded, AuthorizationRecorded, MessageRecorded, CaseDataRecorded,
+    // BoundLimitReached, ChildEnded) are specified in t5a-engine.md.
 }
 
 pub trait TrailStore {
-    fn append(&mut self, entry: &Entry) -> Result<Seq, StoreError>;
+    /// Persists canonical cases JSON keyed by its verified SHA-256 hash.
+    /// Idempotent when identical canonical JSON is already stored; rejects hash mismatch.
+    fn put_spec_artifact(
+        &mut self,
+        cases_hash: &CasesHash,
+        canonical_cases_json: &str,
+        stored_at: TimestampMs,
+    ) -> Result<(), StoreError>;
+
+    fn read_spec_artifacts(&self) -> Result<Vec<StoredSpecArtifact>, StoreError>;
+
+    /// Commits all facts emitted by one input atomically in one transaction.
+    fn append_batch(&mut self, entries: &[Entry]) -> Result<Vec<Seq>, StoreError>;
+
     fn read_all(&self) -> Result<Vec<StoredEntry>, StoreError>;
     fn read_since(&self, after: Seq) -> Result<Vec<StoredEntry>, StoreError>;
 }
 ```
+
+### Independent Restart Replay (`Engine::replay_from_store`)
+
+`Engine::replay_from_store(store: &dyn TrailStore) -> Result<ReplayedWorld, ReplayError>` requires **only the persisted store** — zero inline spec argument:
+
+1. Reads every `StoredSpecArtifact`, verifies `sha256(canonical_json) == cases_hash` (failing with `ReplayError::ArtifactHashMismatch` on tampering), and admits each `cases` artifact via `admit_cases_artifact`.
+2. Reads all `StoredEntry` rows in `seq ASC` order and converts each through `StoredEntry::check` (A7).
+3. Looks up the admitted `cases` artifact matching `entry.spec_version` (failing with `ReplayError::UnknownSpecVersion` if absent).
+4. Applies each fact with **semantic legality validation**:
+   - `CaseOpened`: `case_id` must not already exist, `protocol` must exist in the referenced `cases` artifact, and `data` must validate against `protocol.data_schema`.
+   - `StepTaken`: `case_id` must exist and be `CasePhase::Open`, `case.state` must equal `fact.from`, `(fact.step, fact.from, fact.to)` must match a declared step in `protocol.steps`, and `fact.visit` must equal `case.visit + 1`. A well-shaped `StepTaken` from an unreached state fails with `ReplayError::ImpossibleTransition`.
+   - `CaseClosed`: `case_id` must exist and `fact.state` must be both the case's current state and a declared `final` state.
+   - `CaseCancelled`: `case_id` must exist and not already be closed or cancelled.
+   - `ExtensionObserved`: records replayed extension result without invoking any external plugin.
 
 ### World Ports (`telar_core::world`)
 
@@ -252,15 +321,16 @@ pub struct ManualClock {
 }
 ```
 
-`ManualClock` is pure data in `telar_core::world` (zero `std::time` calls), mutated only via `set(TimestampMs)` and `advance_ms(u64)`.
-
 ### Scenario Runner Shapes (`telar-scenario`)
+
+Replay is mandatory for every passing conformance run; a replay mismatch has its own terminal outcome variant and can never be represented as `Passed`:
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScenarioOutcome {
-    Passed { steps_run: usize, replay_ok: bool },
+    Passed { steps_run: usize },
     Failed { failures: Vec<ScenarioFailure> },
+    ReplayMismatch { diffs: Vec<ReplayDiff> },
     Unsupported { reasons: Vec<UnsupportedFeature> },
     Invalid { errors: Vec<ValidationIssue> },
 }
@@ -272,74 +342,102 @@ pub enum ScenarioOutcome {
 telar/crates/
 ├── telar-core/               # Pure, synchronous (A1, A2, A5, A6, A7)
 │   └── src/
-│       ├── protocol/         # mod.rs + lib/: branded IDs, telar.spec/1 parser, graph check, content hash
-│       ├── trail/            # mod.rs + lib/: StoredEntry -> Entry (A7), Fact, Provenance, TrailStore port
+│       ├── protocol/         # mod.rs + lib/: branded IDs, telar.spec/1 admission, TypeSchema validator, graph check, SHA-256 hashing
+│       ├── trail/            # mod.rs + lib/: StoredEntry/StoredSpecArtifact -> Entry (A7), Fact, Provenance, TrailStore port
 │       ├── world/            # mod.rs + lib/: PowerKind, Grant, GrantIssuer, Clock trait, ManualClock
-│       ├── seat/             # mod.rs + lib/: SeatId / ViewPolicy placeholders (populated in T5+)
-│       └── case/             # mod.rs + lib/: CaseMachine, CasePhase, Engine (open, observe_check, cancel, awaited, replay)
-├── telar-powers/             # Only crate touching OS powers (A3)
+│       ├── seat/             # mod.rs + lib/: SeatId, ViewPolicy types (execution added in T5a)
+│       └── case/             # mod.rs + lib/: CaseMachine, CasePhase, Engine, semantic ReplayVerifier
+├── telar-powers/             # Sole crate touching OS files, SQLite files, wall clock, and subprocesses (A3)
 │   └── src/
-│       ├── clock/            # ClockPower implementing telar_core::world::Clock (SystemTime lives only here)
-│       ├── files/            # FilesPower: root-scoped path validation + parent dir creation (std::fs lives only here)
-│       ├── network/          # skeleton (unchanged in T2)
-│       └── process/          # skeleton (unchanged in T2)
-├── telar-store/              # NEW: SQLite TrailStore adapter (rusqlite bundled)
+│       ├── clock/            # ClockPower implementing telar_core::world::Clock
+│       ├── files/            # FilesPower: read_to_string + open_sqlite -> GrantedSqlite (sidecar + symlink + ATTACH guarded)
+│       ├── process/          # ProcessPower: Grant(PowerKind::Process)-gated stdio v1 NDJSON plugin invocation
+│       └── network/          # skeleton (unchanged in T2)
+├── telar-store/              # Sibling crate beside telar-std (L13)
 │   └── src/
 │       ├── lib.rs            # pub mod sqlite;
-│       └── sqlite/           # mod.rs + lib/: SqliteTrailStore (in-memory & FilesPower-gated file open)
-├── telar-scenario/           # NEW: telar.scenario/1 schema validator, preflight checker, runner lib + CLI
+│       └── sqlite/           # mod.rs + lib/: SqliteTrailStore (open_in_memory & open_granted(GrantedSqlite))
+├── telar-std/                # Pure Rust standard shapes (Brief & StdTypedRef in T5a; no C SQLite)
+├── telar-scenario/           # Library ONLY: one telar.scenario/1 loader, validator, preflight checker, runner, stdio v1 plugin bridge
 │   └── src/
-│       ├── lib.rs            # pub mod schema; pub mod matcher; pub mod runner;
-│       ├── main.rs           # `telar-scenario <file-or-dir> [--strict]`
-│       ├── schema/           # mod.rs + lib/: ScenarioV1 deserialization + structural validator
-│       ├── matcher/          # mod.rs + lib/: $alias / $data(a.f) substitution, exact & subset matchers
-│       └── runner/           # mod.rs + lib/: feature preflight, step executor, SQLite replay verifier
-├── telar-std/                # Unchanged skeletons in T2
-└── telar-js/                 # Unchanged empty crate in T2 (A6)
+│       ├── lib.rs            # pub mod loader; pub mod matcher; pub mod plugin; pub mod runner;
+│       ├── loader/           # mod.rs + lib/: single loader & field-by-field validator (used by both check and run)
+│       ├── matcher/          # mod.rs + lib/: $alias substitution, exact & subset matchers
+│       ├── plugin/           # mod.rs + lib/: stdio v1 NDJSON request/response codec over ProcessPower
+│       └── runner/           # mod.rs + lib/: capability preflight, step executor, mandatory SQLite replay verifier
+├── telar-cli/                # Single `telar` binary (L16)
+│   └── src/
+│       └── main.rs           # `telar check scenario <paths...>` and `telar scenario run <paths...> [--plugin <ns>=<cmd>] [--allow-unsupported]`
+└── telar-js/                 # Unchanged empty crate in Milestone A (A6)
 ```
 
 ### Dependency Direction (A4)
 
 ```text
-telar-core
-  ├── telar-powers (depends on: telar-core)
-  ├── telar-store  (depends on: telar-core, telar-powers, rusqlite, serde_json, thiserror)
-  ├── telar-std    (depends on: telar-core)
-  └── telar-js     (depends on: telar-core)
+telar-core (deps: serde, serde_json, sha2, thiserror)
+  ├── telar-powers (deps: telar-core, rusqlite [bundled], thiserror)
+  ├── telar-std    (deps: telar-core, serde, thiserror)
+  ├── telar-store  (deps: telar-core, telar-powers, rusqlite [bundled], serde_json, sha2, thiserror)
+  └── telar-js     (deps: telar-core)
 
-telar-scenario (depends on: telar-core, telar-store, serde, serde_json, thiserror)
+telar-scenario (deps: telar-core, telar-std, telar-powers, telar-store, serde, serde_json, sha2, thiserror)
+telar-cli      (deps: telar-core, telar-powers, telar-store, telar-scenario)
 ```
 
-Update `[workspace.metadata.dependencies]` in `Cargo.toml` to allow `serde_json` on `telar-core` (pure JSON value representation, zero I/O) plus the two new crates `telar-store` and `telar-scenario`.
+Update `[workspace.metadata.dependencies]` in `Cargo.toml` to allow `serde_json` and `sha2` on `telar-core` (both pure data/hashing with zero OS I/O), `rusqlite` on `telar-powers` and `telar-store`, plus entries for `telar-store`, `telar-scenario`, and `telar-cli`.
 
-### Where SQLite and the Clock Live Without Breaking A2 or A3
+### Enforcing A3 Across Files, SQLite Sidecars, Clock, and Plugins (F7)
 
-1. **Clock**:
-   - `telar-core::world::Clock` is a pure trait returning `TimestampMs(i64)`. `telar-core` never imports `std::time`, `SystemTime`, or `Instant` (A2 holds).
-   - Live wall clock reads live exclusively in `telar-powers::clock::ClockPower`, constructible only from a `Grant` for `PowerKind::Clock` (A3 holds).
-   - `telar-scenario` drives `Engine` with `ManualClock`, initialized from `world.clockStart` and moved only by `clock` steps.
-2. **SQLite**:
-   - `telar-core::trail::TrailStore` is a pure trait returning `Vec<StoredEntry>` on read (A2 and A7 hold).
-   - `SqliteTrailStore` lives in `telar-store` using `rusqlite` (`features = ["bundled"]`). It never imports `std::fs` (A3 holds).
-   - `SqliteTrailStore::open_in_memory()` requires no filesystem grant (used in scenarios and tests).
-   - `SqliteTrailStore::open_file(path, &FilesPower)` delegates path canonicalization, root check, and parent directory creation to `telar-powers::files::FilesPower` before passing the checked path to `rusqlite::Connection::open` (A3 holds).
+1. **Scenario and relative spec reads**: `telar-cli` mints a `Grant(PowerKind::Files { root })` for the scenario workspace root and passes `&FilesPower` to `telar_scenario::loader`. Every scenario JSON file and every relative `spec: "./..."` or `config: "./..."` file is read via `FilesPower::read_to_string`, which canonicalizes the path inside `root` and refuses symlinks or traversal escaping `root`. Neither `telar-scenario` nor `telar-cli` imports `std::fs`.
+2. **File-backed SQLite (`FilesPower::open_sqlite`)**:
+   - `telar-powers::files::FilesPower::open_sqlite(&self, relative_path: &str) -> Result<GrantedSqlite, FilesError>` owns ALL filesystem aspects of SQLite:
+     - Rejects absolute paths, `..` segments, and symlinks along any ancestor or target path.
+     - Creates missing parent directories strictly inside the granted root.
+     - Checks the target file AND its SQLite sidecar paths (`<file>-wal`, `<file>-shm`, `<file>-journal`) to ensure none is a symlink escaping the granted root.
+     - Opens SQLite with `SQLITE_OPEN_READ_WRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW`.
+     - Disables `SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE` / `SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE` and installs an authorizer rejecting `ATTACH` and `DETACH`, so SQL statements can never reach paths outside the granted directory.
+     - Sets `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;` immediately on open.
+     - Returns `GrantedSqlite` exposing only narrow database operations (`execute_batch`, `with_immediate_tx`, `query_rows`) — never a checked `PathBuf` as permission.
+3. **In-memory SQLite**: `SqliteTrailStore::open_in_memory()` opens `rusqlite::Connection::open_in_memory()` directly inside `telar-store` with zero filesystem access and no `FilesPower` grant, applying `PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;`.
+4. **Stdio v1 plugins (`ProcessPower`)**: `telar-cli` mints an explicit `Grant(PowerKind::Process { allowed_commands })` strictly for `--plugin <ns>=<cmd>` flags supplied by the caller and hands `&ProcessPower` to `telar-scenario`. No other crate spawns processes.
+5. **Clock**: Live wall-clock reads live solely in `telar-powers::clock::ClockPower`; scenarios drive `Engine` with pure `telar_core::world::ManualClock`.
 
-### SQLite Schema (`trail.sqlite`)
+### SQLite Schema (`trail.sqlite`) — Hardened Append-Only + Durable Spec Artifacts (F4, F13)
 
-Designed from T2 to match `telar-guild`'s query layer (`telar-proto#30`, ADR 0014, ADR 0016) with zero future column renames:
+Applied on every connection (`open_in_memory` and `open_granted`):
 
 ```sql
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = FULL;
 PRAGMA foreign_keys = ON;
+PRAGMA recursive_triggers = ON;
+-- File-backed connections opened via FilesPower::open_sqlite also set:
+-- PRAGMA journal_mode = WAL;
+-- PRAGMA synchronous = FULL;
+
+CREATE TABLE IF NOT EXISTS spec_artifacts (
+  cases_hash     TEXT    PRIMARY KEY NOT NULL,
+  canonical_json TEXT    NOT NULL,
+  stored_at_ms   INTEGER NOT NULL
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS spec_artifacts_no_update
+BEFORE UPDATE ON spec_artifacts
+BEGIN
+  SELECT RAISE(ABORT, 'spec_artifacts is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS spec_artifacts_no_delete
+BEFORE DELETE ON spec_artifacts
+BEGIN
+  SELECT RAISE(ABORT, 'spec_artifacts is append-only');
+END;
 
 CREATE TABLE IF NOT EXISTS facts (
   seq          INTEGER PRIMARY KEY AUTOINCREMENT,
-  id           TEXT    NOT NULL UNIQUE,
+  id           TEXT    NOT NULL UNIQUE ON CONFLICT ABORT,
   at_ms        INTEGER NOT NULL,
   kind         TEXT    NOT NULL,
   case_id      TEXT,
-  spec_version TEXT    NOT NULL,
+  spec_version TEXT    NOT NULL REFERENCES spec_artifacts(cases_hash),
   source       TEXT    NOT NULL,
   ref          TEXT,
   method       TEXT    NOT NULL,
@@ -362,41 +460,63 @@ BEGIN
 END;
 ```
 
+Why this closes F13 completely:
+
+- `PRAGMA recursive_triggers = ON;` ensures SQLite fires `facts_no_delete` even on `INSERT OR REPLACE`.
+- `id TEXT NOT NULL UNIQUE ON CONFLICT ABORT` aborts duplicate IDs before conflict replacement.
+- `SqliteTrailStore::append_batch` exclusively executes `INSERT INTO facts (...)` inside `BEGIN IMMEDIATE ... COMMIT` (never `OR REPLACE`).
+
 ## 4. Contracts Between `telar` and `telar-guild`
 
-1. **`telar.spec/1` (Spec as Data)**: `telar-guild` compiles its TypeScript installation definitions to canonical JSON (`format: "telar.spec/1"`). `telar-core::protocol` admits it, validates the graph, and hashes `cases` and `roster` independently using SHA-256 over canonical sorted-key JSON (16-hex prefix, matching `telar-proto#6`).
-2. **`telar.scenario/1` (Scenario as Data)**: Published in [telar.scenario.v1.schema.json](telar.scenario.v1.schema.json) and verified by [examples/t2-gated-check.scenario.json](examples/t2-gated-check.scenario.json).
-   - Core inputs: `open`, `world-event` (`check` | `source`), `message`, `answer`, `clock`, `cancel`, `adopt`.
-   - Installation inputs: `<namespace>.<name>` (for example, `guild.config-check`), reported `UNSUPPORTED` by pure core runners.
-   - Comparison: exact for `states`, `debts`, `world.awaitedChecks`, and end-of-run `replay`; subset + cardinality for `trail` (`contains`, `sequence`, `counts`, `absent`) and `data` (with `{$absent: true}`, `{$contains: "..."}`).
-   - Loud failure on unsupported features: before running step 1, `telar-scenario` scans the scenario's spec, inputs, bindings, and expectations. Any valid `telar.scenario/1` construct outside T2's implemented surface (non-check needs, actions, messages, answers, debts, seats, child cases, adoption, namespaced inputs, `expect.extensions`) returns `ScenarioOutcome::Unsupported` listing every missing capability. The CLI prints each reason and exits non-zero when `--strict` is set (and always exits non-zero on `Failed` or `Invalid`).
+1. **`telar.spec/1` wire contract and shared test vectors (F3, F9)**:
+   - Published in [telar.spec.v1.schema.json](telar.spec.v1.schema.json).
+   - Shared fixture [examples/t2-gated-check.spec.json](examples/t2-gated-check.spec.json) and canonical vector file [examples/t2-spec-vectors.json](examples/t2-spec-vectors.json) are consumed by BOTH `telar` (Rust tests) and `telar-guild` (TypeScript compiler tests).
+   - Canonical JSON rule: UTF-8 JSON, zero insignificant whitespace, object keys sorted lexicographically by Unicode code point, array order preserved, integer values emitted without `.0`.
+   - Hashing rule: full 64-char lowercase hex SHA-256 over `cases` (spec without `roster`), `roster` (`roster` object alone), and full `spec`.
+   - Roster separation rule (F9): only live operational bindings (`seating`, `caps`, `spendCapUsd`, `grants`) live in `roster`. Every graph definition, schema, and loop `bound` lives in `cases`, so changing a model/cap preserves `casesHash` while changing a bound (`50 -> 10`) changes `casesHash`.
+2. **`telar.scenario/1` and single `telar` binary (F6, F14)**:
+   - Published in [telar.scenario.v1.schema.json](telar.scenario.v1.schema.json) (`inlineSpec` references `./telar.spec.v1.schema.json`; no `replay` opt-out switch).
+   - One binary (`telar` from `crates/telar-cli`) exposes two subcommands over one `telar_scenario::loader`:
+     - `telar check scenario <paths...>` — validates scenario JSON, resolves relative `spec` files via `FilesPower`, admits the `telar.spec/1` spec, checks `$alias` bound-before-use and protocol/state/role/check cross-references, and prints field-by-field diagnostics (`path: message (fix: ...)`). Exit `0` if valid, `1` if invalid.
+     - `telar scenario run <paths...> [--plugin <ns>=<cmd>] [--allow-unsupported]` — runs `loader` -> capability preflight -> step execution -> mandatory end-of-run SQLite replay from a fresh `Engine` reading only `trail.sqlite`.
+   - Default exit codes for `telar scenario run`:
+     - `0`: all scenarios `Passed` (including mandatory replay).
+     - `1`: any scenario `Failed`, `ReplayMismatch`, or `Invalid`.
+     - `2`: any scenario `Unsupported` (non-zero by default per L14; returns `0` only when `--allow-unsupported` is passed explicitly for cross-milestone conformance sweeps and zero scenarios are `Failed`/`ReplayMismatch`/`Invalid`).
+3. **Stdio v1 installation plugin protocol (F5, `telar-proto#5` / `#25`)**:
+   - When a scenario contains namespaced inputs (`<ns>.<name>`) or `expect.extensions["<ns>.*"]`, preflight checks whether `--plugin <ns>=<cmd>` was provided. Without a matching plugin, the scenario returns `ScenarioOutcome::Unsupported` (exit `2`).
+   - With `--plugin <ns>=<cmd>`, `telar-scenario` launches `<cmd>` via `telar_powers::process::ProcessPower` and exchanges newline-delimited JSON (`v: 1`):
+     - Request: `{"v":1,"op":"handle-input","input":{...},"scenarioConfig":<raw JSON or null>}`
+     - Response: `{"v":1,"ok":true,"extensions":{"<ns>.<key>":<value>,...}}` (or `{"v":1,"ok":false,"code":"...","message":"..."}`).
+   - The runner persists `Fact::ExtensionObserved` into `trail.sqlite` in the same step transaction so end-of-run replay verifies extension state directly from the trail with zero re-execution of the plugin.
 
 ## 5. Test Seam and T2's First Scenarios
 
-One seam: running `telar.scenario/1` files through `telar-scenario` backed by `SqliteTrailStore`.
-
-1. **`t2/check-gated-release`** ([examples/t2-gated-check.scenario.json](examples/t2-gated-check.scenario.json)): opens a case, ignores mismatched check evidence, advances clock, advances across two check-gated steps into final state, opens and cancels a second case, persists all facts to SQLite, and verifies automatic SQLite replay matches live state and data.
-2. **`t2/any-and-reopen-bound`**: step with `any` of two checks plus a bounded cycle (`bound.max = 2`) proving a check-driven loop stops at its bound.
-3. **`t2/sqlite-append-only-and-a7`**: integration test verifying SQLite triggers reject `UPDATE`/`DELETE` on `facts`, and corrupted `StoredEntry` rows (empty id, unknown fact kind, bad JSON payload) fail `StoredEntry::check` during replay instead of entering live state.
-4. **`t2/loud-unsupported`**: runs a valid `telar.scenario/1` containing `answer`, `message`, and a namespaced `guild.turn-end` input, asserting `ScenarioOutcome::Unsupported` with all three reasons (never `Passed`), and asserting `--strict` exits non-zero.
-5. **`t2/invalid-scenario-and-spec`**: runs malformed JSON, missing `format`, unknown state in spec, and unbound `$alias`, asserting `ScenarioOutcome::Invalid` with field paths and non-zero exit.
+1. **`t2/check-gated-release`** ([examples/t2-gated-check.scenario.json](examples/t2-gated-check.scenario.json)): rejects wrong-typed `open` (`{ "version": 123 }` -> `INVALID_CASE_DATA`), opens a valid case, ignores mismatched check evidence, advances clock, traverses two check-gated steps into `released` (`Closed`), opens and cancels a second case, persists to SQLite, and passes mandatory replay.
+2. **`t2/spec-vectors-parity`**: loads [examples/t2-spec-vectors.json](examples/t2-spec-vectors.json) and asserts all four canonical SHA-256 hash vectors (`base`, `roster-only-change` keeping identical `casesHash`, `bounded-loop-max-50`, `bounded-loop-max-10` changing `casesHash`) plus all four `runtimeDataVectors`.
+3. **`t2/any-and-static-bound`**: runs a step gated by `any` of two checks and verifies static admission rejects an unbounded cycle (`SpecProblem::UnboundedCycle`) while admitting a bounded cycle (`bound: { max: 2, onLimit: "owner" }`). Runtime bound-limit debt resolution is tested in T5a where seats and debts exist.
+4. **`t2/restart-replay-and-impossible-transition`**: runs a scenario against a file-backed `trail.sqlite` opened via `FilesPower::open_sqlite`, drops the `Engine` and spec completely, reopens `trail.sqlite` in a fresh `Engine::replay_from_store` with zero inline spec, and verifies identical recovered state; then injects a well-shaped `StepTaken { from: "verified", to: "released" }` on a case still in `"boarded"` and asserts `ReplayError::ImpossibleTransition`.
+5. **`t2/sqlite-append-only-and-a7`**: verifies SQLite rejects `UPDATE`, `DELETE`, AND `INSERT OR REPLACE` on an existing `id` under the store's actual connection settings (preserving original `seq` and `payload`), verifies `spec_artifacts` rejects `UPDATE`/`DELETE` and hash mismatch, and verifies corrupted `StoredEntry` rows fail `StoredEntry::check`.
+6. **`t2/files-power-scope`**: verifies `FilesPower::open_sqlite` succeeds inside a granted root (creating DB + WAL sidecars), refuses paths outside the root, refuses pre-planted symlinks at `<db>` or `<db>-wal`, and refuses `ATTACH DATABASE` through `GrantedSqlite`; verifies `FilesPower::read_to_string` refuses scenario/spec reads escaping the granted root.
+7. **`t2/loud-unsupported-and-invalid`**: runs a valid `telar.scenario/1` using `answer`, `message`, and `guild.config-check` (without `--plugin`) asserting `ScenarioOutcome::Unsupported` with exit code `2` by default and exit `0` only with `--allow-unsupported`; runs malformed JSON, unknown state, and unbound `$alias` asserting `ScenarioOutcome::Invalid` with field paths and exit code `1`.
 
 ## 6. What T2 Removes or Keeps Out
 
-Kept strictly out of T2 (do not build early; do not block T5–T18):
+Kept strictly out of T2 (implemented in T5a or later slices):
 
 - No `telar-js` / QuickJS integration (A6).
-- No actions execution, `revert`, or `release` handlers (T2 parses action declarations only to detect them as `Unsupported`).
-- No `message`, `answer`, `debt`, `seat`, `view`, `authorization`, or child-case execution (parsed for honest `Unsupported` reporting; implemented in the engine slice supporting T5+).
+- No actions execution (`call-action` is parsed so preflight reports `Unsupported`).
+- No `message`, `answer`, `debt`, `seat`, `view`, `authorization`, `record-data`, `open-child`, child completion, cascading cancel, or runtime bound-limit execution (parsed for honest `Unsupported` reporting in T2; implemented in [T5a](t5a-engine.md)).
 - No hot `adopt` / `MigrationData` execution.
-- No `measures` table yet (only `facts` is created in T2; `measures` joins in the observability slice).
+- No `measures` table yet (joins in the observability slice).
 - No `async` or `tokio`.
 
-## 7. Open Questions
+## 7. Resolved Decisions (Formerly Open Questions)
 
-1. **Q1 (`telar-store` vs `telar-std::store`):** `telar-proto#4` puts the default local trail store in `std`, whereas putting `rusqlite` (C compilation) in a dedicated `telar-store` crate keeps `telar-std` pure and fast.
-   - **Recommendation:** Keep `telar-store` as a sibling crate beside `telar-std` (`telar-core <- telar-store`, `telar-powers <- telar-store`) so `telar-std` stays pure Rust without C SQLite compilation.
-2. **Q2 (Default CLI exit code for `UNSUPPORTED` in `telar-scenario`):** `telar-proto#16` recommended a 3-state CI summary where `failed` fails CI and `unsupported` is tracked as a count, while T2 says "Unsupported features fail loudly."
-   - **Recommendation:** Print `UNSUPPORTED` with every missing feature reason to stderr by default; exit non-zero on `Invalid` or `Failed`, and exit non-zero on `Unsupported` by default unless `--allow-unsupported` is passed for cross-milestone conformance sweeps.
-3. **Q3 (`serde_json` inside `telar-core`):** `telar-core`'s current `[workspace.metadata.dependencies]` allows only `["serde", "thiserror"]`.
-   - **Recommendation:** Allow `serde_json` in `[workspace.metadata.dependencies.telar-core].normal` (pure data representation, zero OS I/O, already a workspace dev-dependency) so `DataMap` and canonical hashing do not duplicate a custom JSON AST.
+All Round 1 open questions are resolved in the build log (`decisions.tsv`):
+
+1. **Q1 (`telar-store` crate)**: Decided — `telar-store` is a sibling crate beside `telar-std`; `telar-powers` owns file-backed `GrantedSqlite` handles (L13, F7).
+2. **Q2 (`UNSUPPORTED` exit code)**: Decided — non-zero exit (`2`) by default; `--allow-unsupported` only for explicit cross-milestone sweeps (L14, F6).
+3. **Q3 (`serde_json` in `telar-core`)**: Decided — allowed in `[workspace.metadata.dependencies.telar-core].normal` alongside `sha2` (L15).
+4. **Single `telar` CLI**: Decided — `telar-cli` ships one `telar` binary with `telar check scenario` and `telar scenario run` over `telar-scenario`'s single loader (L16, F6).
+5. **T4 installation plugin contract (F5)**: Recommended and specified in §4 — stdio v1 NDJSON plugin hook via `telar scenario run --plugin <ns>=<cmd>` mediated by `telar-powers::process`, keeping QuickJS out of Milestone A while running the real TypeScript validator on raw valid and invalid configs.

@@ -1,0 +1,604 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://telar.dev/schemas/telar.spec.v1.schema.json",
+  "title": "telar.spec/1",
+  "description": "Versioned wire contract for an installation specification as data, shared by authoring compilers and telar engines.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "name",
+    "governedBy",
+    "schemas",
+    "classes",
+    "roles",
+    "checks",
+    "actions",
+    "messages",
+    "root",
+    "protocols",
+    "roster"
+  ],
+  "properties": {
+    "format": {
+      "const": "telar.spec/1"
+    },
+    "name": {
+      "$ref": "#/$defs/identifier"
+    },
+    "governedBy": {
+      "$ref": "#/$defs/identifier",
+      "description": "Class name governing changes to this installation specification."
+    },
+    "schemas": {
+      "type": "object",
+      "description": "Named data schemas retained at runtime to validate case data, check inputs, action I/O, answers, and messages.",
+      "propertyNames": { "$ref": "#/$defs/identifier" },
+      "additionalProperties": { "$ref": "#/$defs/typeSchema" }
+    },
+    "classes": {
+      "type": "object",
+      "description": "Authorization and risk classes. Reserved classes list only their owner role and leave delegatedWhenAway empty.",
+      "propertyNames": { "$ref": "#/$defs/identifier" },
+      "additionalProperties": { "$ref": "#/$defs/classDecl" }
+    },
+    "roles": {
+      "type": "object",
+      "description": "Roles participating in protocols, each with its trail view policy.",
+      "propertyNames": { "$ref": "#/$defs/identifier" },
+      "additionalProperties": { "$ref": "#/$defs/roleDecl" }
+    },
+    "checks": {
+      "type": "object",
+      "description": "Declared world checks keyed by check id.",
+      "propertyNames": { "$ref": "#/$defs/namespacedOrId" },
+      "additionalProperties": { "$ref": "#/$defs/checkDecl" }
+    },
+    "actions": {
+      "type": "object",
+      "description": "Declared world actions keyed by action id.",
+      "propertyNames": { "$ref": "#/$defs/namespacedOrId" },
+      "additionalProperties": { "$ref": "#/$defs/actionDecl" }
+    },
+    "messages": {
+      "type": "object",
+      "description": "Typed message kinds with logic-less templates and extensible ack descriptors.",
+      "propertyNames": { "$ref": "#/$defs/identifier" },
+      "additionalProperties": { "$ref": "#/$defs/messageDecl" }
+    },
+    "root": {
+      "$ref": "#/$defs/identifier",
+      "description": "Default root protocol name."
+    },
+    "protocols": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/identifier" },
+      "additionalProperties": { "$ref": "#/$defs/protocolDecl" }
+    },
+    "roster": {
+      "$ref": "#/$defs/rosterDecl",
+      "description": "Live operational bindings only (seating, caps, spend cap, grants). Hashed separately from cases so live updates never alter running case graphs or bounds."
+    }
+  },
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "namespacedOrId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?$"
+    },
+    "typeSchema": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "string" },
+            "brand": { "type": "string", "minLength": 1 },
+            "nonEmpty": { "type": "boolean" },
+            "pattern": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "number" },
+            "brand": { "type": "string", "minLength": 1 },
+            "integer": { "type": "boolean" },
+            "min": { "type": "number" },
+            "max": { "type": "number" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "boolean" },
+            "brand": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "value"],
+          "properties": {
+            "kind": { "const": "literal" },
+            "value": { "type": ["string", "number", "boolean"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "values"],
+          "properties": {
+            "kind": { "const": "enum" },
+            "values": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "item"],
+          "properties": {
+            "kind": { "const": "array" },
+            "item": { "$ref": "#/$defs/typeSchema" },
+            "nonEmpty": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "fields"],
+          "properties": {
+            "kind": { "const": "struct" },
+            "fields": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["schema"],
+                "properties": {
+                  "schema": { "$ref": "#/$defs/typeSchema" },
+                  "optional": { "const": true }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "tag", "variants"],
+          "properties": {
+            "kind": { "const": "union" },
+            "tag": { "type": "string", "minLength": 1 },
+            "variants": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": { "$ref": "#/$defs/typeSchema" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "schema"],
+          "properties": {
+            "kind": { "const": "ref" },
+            "schema": { "$ref": "#/$defs/identifier" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "std"],
+          "properties": {
+            "kind": { "const": "std-ref" },
+            "std": {
+              "enum": ["telar.std/brief/1", "telar.std/typed-ref/1"]
+            }
+          }
+        }
+      ]
+    },
+    "classDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["authorizedRoles", "requires", "admitsImpossible"],
+      "properties": {
+        "authorizedRoles": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/identifier" }
+        },
+        "delegatedWhenAway": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["role", "forRole"],
+            "properties": {
+              "role": { "$ref": "#/$defs/identifier" },
+              "forRole": { "$ref": "#/$defs/identifier" }
+            }
+          }
+        },
+        "requires": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/namespacedOrId" }
+        },
+        "admitsImpossible": { "type": "boolean" }
+      }
+    },
+    "roleDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["view"],
+      "properties": {
+        "view": {
+          "enum": ["lineage", "blind", "all"]
+        },
+        "includePredecessor": {
+          "type": "boolean",
+          "description": "When true with lineage view, includes the closed predecessor case named by the protocol's predecessorField."
+        }
+      }
+    },
+    "checkDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input"],
+      "properties": {
+        "input": { "$ref": "#/$defs/identifier" }
+      }
+    },
+    "actionDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input", "output"],
+      "properties": {
+        "input": { "$ref": "#/$defs/identifier" },
+        "output": { "$ref": "#/$defs/identifier" },
+        "reversible": { "type": "boolean" }
+      }
+    },
+    "messageDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["payload", "template", "ack"],
+      "properties": {
+        "payload": { "$ref": "#/$defs/identifier" },
+        "template": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Logic-less template containing only {{field}} placeholders that match declared payload fields."
+        },
+        "ack": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "none" }
+          },
+          "additionalProperties": false,
+          "description": "Extensible ack descriptor. Milestone A defines the 'none' subset without freezing future custom ack shapes or miss policies."
+        }
+      }
+    },
+    "argValue": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["$field"],
+          "properties": {
+            "$field": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["$answer"],
+          "properties": {
+            "$answer": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["$literal"],
+          "properties": {
+            "$literal": {}
+          }
+        }
+      ]
+    },
+    "needDecl": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "check", "args"],
+          "properties": {
+            "kind": { "const": "check" },
+            "check": { "$ref": "#/$defs/namespacedOrId" },
+            "args": {
+              "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/argValue" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "of"],
+          "properties": {
+            "kind": { "const": "any" },
+            "of": {
+              "type": "array",
+              "minItems": 2,
+              "items": { "$ref": "#/$defs/needDecl" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "roles", "shape"],
+          "properties": {
+            "kind": { "const": "answer" },
+            "roles": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/identifier" }
+            },
+            "shape": { "$ref": "#/$defs/identifier" },
+            "variants": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "class"],
+          "properties": {
+            "kind": { "const": "authorization" },
+            "class": { "$ref": "#/$defs/identifier" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "classFromAnswerField", "allowedClasses"],
+          "properties": {
+            "kind": { "const": "authorization" },
+            "classFromAnswerField": { "type": "string", "minLength": 1 },
+            "allowedClasses": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/identifier" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "protocol", "condition", "allowEmpty"],
+          "properties": {
+            "kind": { "const": "children" },
+            "protocol": { "$ref": "#/$defs/identifier" },
+            "condition": { "enum": ["ended", "state"] },
+            "state": { "$ref": "#/$defs/identifier" },
+            "allowEmpty": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "messageKind", "fromRoles"],
+          "properties": {
+            "kind": { "const": "message" },
+            "messageKind": { "$ref": "#/$defs/identifier" },
+            "fromRoles": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/identifier" }
+            }
+          }
+        }
+      ]
+    },
+    "effectDecl": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "mode", "targetField", "fromAnswerField"],
+          "properties": {
+            "kind": { "const": "record-data" },
+            "mode": { "enum": ["set", "append"] },
+            "targetField": { "type": "string", "minLength": 1 },
+            "fromAnswerField": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "protocol", "forRole", "dataMap"],
+          "properties": {
+            "kind": { "const": "open-child" },
+            "protocol": { "$ref": "#/$defs/identifier" },
+            "forRole": { "$ref": "#/$defs/identifier" },
+            "seatScopeFromField": { "type": "string", "minLength": 1 },
+            "initialState": { "$ref": "#/$defs/identifier" },
+            "dataMap": {
+              "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/argValue" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "messageKind", "toRole"],
+          "properties": {
+            "kind": { "const": "emit-message" },
+            "messageKind": { "$ref": "#/$defs/identifier" },
+            "toRole": { "$ref": "#/$defs/identifier" },
+            "payloadMap": {
+              "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/argValue" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "action", "args"],
+          "properties": {
+            "kind": { "const": "call-action" },
+            "action": { "$ref": "#/$defs/namespacedOrId" },
+            "args": {
+              "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/argValue" }
+            }
+          }
+        }
+      ]
+    },
+    "boundDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max", "onLimit"],
+      "properties": {
+        "max": { "type": "integer", "minimum": 1 },
+        "onLimit": { "$ref": "#/$defs/identifier" }
+      }
+    },
+    "stepDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "from", "to", "needs", "then"],
+      "properties": {
+        "name": { "$ref": "#/$defs/identifier" },
+        "from": { "$ref": "#/$defs/identifier" },
+        "to": { "$ref": "#/$defs/identifier" },
+        "needs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/needDecl" }
+        },
+        "then": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/effectDecl" }
+        },
+        "bound": { "$ref": "#/$defs/boundDecl" },
+        "optional": { "type": "boolean" }
+      }
+    },
+    "protocolDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["states", "start", "final", "data", "children", "steps"],
+      "properties": {
+        "states": {
+          "type": "array",
+          "minItems": 2,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/identifier" }
+        },
+        "start": { "$ref": "#/$defs/identifier" },
+        "final": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/identifier" }
+        },
+        "data": { "$ref": "#/$defs/identifier" },
+        "predecessorField": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional case data field holding the CaseId of a closed predecessor case."
+        },
+        "children": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/identifier" }
+        },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/stepDecl" }
+        }
+      }
+    },
+    "seatBindingDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "model", "effort"],
+      "properties": {
+        "provider": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "effort": { "enum": ["low", "medium", "high"] },
+        "fallback": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["provider", "model", "effort"],
+          "properties": {
+            "provider": { "type": "string", "minLength": 1 },
+            "model": { "type": "string", "minLength": 1 },
+            "effort": { "enum": ["low", "medium", "high"] }
+          }
+        }
+      }
+    },
+    "rosterDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seating", "caps", "grants"],
+      "properties": {
+        "seating": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/identifier" },
+          "additionalProperties": { "$ref": "#/$defs/seatBindingDecl" }
+        },
+        "caps": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1
+          }
+        },
+        "spendCapUsd": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "grants": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    }
+  }
+}

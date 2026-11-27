@@ -2,87 +2,31 @@
   "format": "telar.scenario/1",
   "id": "t2/check-gated-release",
   "title": "check-gated protocol advances only on matching evidence, respects clock, cancels cleanly, and replays identically",
-  "spec": {
-    "format": "telar.spec/1",
-    "name": "check-gated-release",
-    "governedBy": "spec-change",
-    "schemas": {
-      "release-data": {
-        "kind": "struct",
-        "fields": {
-          "version": { "schema": { "kind": "string", "brand": "ReleaseVersion" } }
-        }
-      },
-      "ci-input": {
-        "kind": "struct",
-        "fields": {
-          "version": { "schema": { "kind": "string", "brand": "ReleaseVersion" } }
-        }
-      },
-      "health-input": {
-        "kind": "struct",
-        "fields": {
-          "version": { "schema": { "kind": "string", "brand": "ReleaseVersion" } }
-        }
-      }
-    },
-    "classes": {
-      "spec-change": { "requires": [], "admitsImpossible": false }
-    },
-    "roles": {},
-    "checks": {
-      "release.ci-green": { "input": "ci-input" },
-      "release.health-ok": { "input": "health-input" }
-    },
-    "actions": {},
-    "messages": {},
-    "root": "release",
-    "protocols": {
-      "release": {
-        "states": ["boarded", "verified", "released"],
-        "start": "boarded",
-        "final": ["released"],
-        "data": "release-data",
-        "children": [],
-        "steps": [
-          {
-            "from": "boarded",
-            "to": "verified",
-            "needs": [
-              {
-                "kind": "check",
-                "check": "release.ci-green",
-                "args": { "version": { "$field": "version" } }
-              }
-            ],
-            "then": []
-          },
-          {
-            "from": "verified",
-            "to": "released",
-            "needs": [
-              {
-                "kind": "check",
-                "check": "release.health-ok",
-                "args": { "version": { "$field": "version" } }
-              }
-            ],
-            "then": []
-          }
-        ]
-      }
-    },
-    "roster": {
-      "grants": {}
-    }
-  },
+  "spec": "./t2-gated-check.spec.json",
   "world": {
     "clockStart": "2026-01-01T00:00:00Z"
   },
-  "replay": true,
   "steps": [
     {
-      "note": "opening a release leaves it in boarded waiting on release.ci-green for 1.0.0",
+      "note": "opening a release with wrong-typed version fails schema validation at runtime",
+      "input": {
+        "kind": "open",
+        "protocol": "release",
+        "data": { "version": 123 }
+      },
+      "expect": {
+        "result": {
+          "ok": false,
+          "code": "INVALID_CASE_DATA",
+          "reasonContains": "version"
+        },
+        "trail": {
+          "absent": [{ "kind": "case-opened" }]
+        }
+      }
+    },
+    {
+      "note": "opening a release with a valid ReleaseVersion leaves it in boarded waiting on release.ci-green",
       "input": {
         "kind": "open",
         "protocol": "release",
@@ -92,6 +36,7 @@
       "expect": {
         "result": { "ok": true },
         "states": { "$r1": "boarded" },
+        "phases": { "$r1": "open" },
         "data": { "$r1": { "version": "1.0.0" } },
         "world": {
           "awaitedChecks": [
@@ -165,6 +110,7 @@
       },
       "expect": {
         "states": { "$r1": "released" },
+        "phases": { "$r1": "closed" },
         "world": { "awaitedChecks": [] },
         "trail": {
           "contains": [
@@ -175,7 +121,7 @@
       }
     },
     {
-      "note": "a second case opened and cancelled stays closed and awaits nothing",
+      "note": "a second case opened and cancelled stays cancelled and awaits nothing",
       "input": {
         "kind": "open",
         "protocol": "release",
@@ -183,7 +129,8 @@
         "as": "r2"
       },
       "expect": {
-        "states": { "$r2": "boarded" }
+        "states": { "$r2": "boarded" },
+        "phases": { "$r2": "open" }
       }
     },
     {
@@ -195,6 +142,7 @@
       "expect": {
         "result": { "ok": true },
         "states": { "$r2": "boarded" },
+        "phases": { "$r2": "cancelled" },
         "world": { "awaitedChecks": [] },
         "trail": {
           "contains": [

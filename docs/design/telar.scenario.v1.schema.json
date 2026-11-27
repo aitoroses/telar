@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://telar.dev/schemas/telar.scenario.v1.schema.json",
   "title": "telar.scenario/1",
-  "description": "Language-neutral executable scenario for telar engines and installations.",
+  "description": "Language-neutral executable scenario for telar engines and installations. Every passing run unconditionally replays its persisted trail.",
   "type": "object",
   "additionalProperties": false,
   "required": ["format", "id", "title", "spec", "steps"],
@@ -29,23 +29,18 @@
       "uniqueItems": true
     },
     "spec": {
-      "description": "Installation specification as data (telar.spec/1): either a relative path to a .spec.json file or an inline object.",
+      "description": "Installation specification as data (telar.spec/1): either a relative path to a .spec.json file or an inline object matching telar.spec.v1.schema.json.",
       "oneOf": [
         { "type": "string", "minLength": 1 },
-        { "$ref": "#/$defs/inlineSpec" }
+        { "$ref": "./telar.spec.v1.schema.json" }
       ]
     },
     "config": {
-      "description": "Optional installation configuration (relative path or inline object). Opaque to pure core runners; validated and bound by installation runners.",
+      "description": "Optional installation configuration (relative path or inline object). Passed raw to stdio v1 installation plugins when invoked.",
       "oneOf": [
         { "type": "string", "minLength": 1 },
         { "type": "object" }
       ]
-    },
-    "replay": {
-      "type": "boolean",
-      "default": true,
-      "description": "When true (default), replay the persisted trail into a fresh engine with actions forbidden and assert identical states, data, and open debts."
     },
     "world": {
       "$ref": "#/$defs/worldConfig"
@@ -64,16 +59,6 @@
       "type": "string",
       "minLength": 20,
       "description": "UTC ISO-8601 timestamp (for example, '2026-01-01T00:00:00Z')."
-    },
-    "inlineSpec": {
-      "type": "object",
-      "required": ["format", "name", "root", "protocols"],
-      "properties": {
-        "format": { "const": "telar.spec/1" },
-        "name": { "type": "string", "minLength": 1 },
-        "root": { "type": "string", "minLength": 1 },
-        "protocols": { "type": "object" }
-      }
     },
     "worldConfig": {
       "type": "object",
@@ -95,7 +80,7 @@
         },
         "seats": {
           "type": "object",
-          "description": "Optional scripted seat responses keyed by role name for installation runners.",
+          "description": "Optional scripted seat responses keyed by role name.",
           "additionalProperties": {
             "type": "array",
             "items": { "$ref": "#/$defs/scriptedSeatReply" }
@@ -103,7 +88,7 @@
         },
         "extensions": {
           "type": "object",
-          "description": "Namespaced world configuration for installation plugins (keys must be '<namespace>.<name>').",
+          "description": "Namespaced world configuration for installation plugins (keys must be '<namespace>.<name>' lowercase kebab-case).",
           "propertyNames": {
             "pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"
           },
@@ -167,20 +152,6 @@
         "payload": { "$ref": "#/$defs/jsonObject" }
       }
     },
-    "seatRef": {
-      "oneOf": [
-        { "type": "string", "minLength": 1 },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["role", "case"],
-          "properties": {
-            "role": { "type": "string", "minLength": 1 },
-            "case": { "type": "string", "minLength": 1 }
-          }
-        }
-      ]
-    },
     "binding": {
       "oneOf": [
         {
@@ -192,7 +163,7 @@
             "protocol": { "type": "string", "minLength": 1 },
             "parent": { "type": "string", "minLength": 1 },
             "forRole": { "type": "string", "minLength": 1 },
-            "key": { "type": "string", "minLength": 1 },
+            "scope": { "type": "string", "minLength": 1 },
             "index": { "type": "integer", "default": -1 }
           }
         },
@@ -204,6 +175,7 @@
             "kind": { "const": "seat" },
             "role": { "type": "string", "minLength": 1 },
             "case": { "type": "string", "minLength": 1 },
+            "scope": { "type": "string", "minLength": 1 },
             "index": { "type": "integer", "default": -1 }
           }
         }
@@ -220,9 +192,41 @@
             "protocol": { "type": "string", "minLength": 1 },
             "parent": { "type": "string", "minLength": 1 },
             "forRole": { "type": "string", "minLength": 1 },
-            "key": { "type": "string", "minLength": 1 },
+            "scope": { "type": "string", "minLength": 1 },
             "data": { "$ref": "#/$defs/jsonObject" },
             "as": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "role", "case", "as"],
+          "properties": {
+            "kind": { "const": "bind-seat" },
+            "role": { "type": "string", "minLength": 1 },
+            "case": { "type": "string", "minLength": 1 },
+            "scope": { "type": "string", "minLength": 1 },
+            "as": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "seat"],
+          "properties": {
+            "kind": { "const": "close-seat" },
+            "seat": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "role", "available"],
+          "properties": {
+            "kind": { "const": "role-availability" },
+            "role": { "type": "string", "minLength": 1 },
+            "available": { "type": "boolean" },
+            "reason": { "type": "string", "minLength": 1 }
           }
         },
         {
@@ -263,13 +267,12 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "case", "fromRole", "toRole", "messageKind", "payload"],
+          "required": ["kind", "case", "seat", "toRole", "messageKind", "payload"],
           "properties": {
             "kind": { "const": "message" },
             "case": { "type": "string", "minLength": 1 },
-            "fromRole": { "type": "string", "minLength": 1 },
+            "seat": { "type": "string", "minLength": 1 },
             "toRole": { "type": "string", "minLength": 1 },
-            "seat": { "$ref": "#/$defs/seatRef" },
             "messageKind": { "type": "string", "minLength": 1 },
             "payload": { "$ref": "#/$defs/jsonObject" }
           }
@@ -277,12 +280,15 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "case", "role", "payload"],
+          "required": ["kind", "case", "seat", "payload"],
           "properties": {
             "kind": { "const": "answer" },
             "case": { "type": "string", "minLength": 1 },
-            "role": { "type": "string", "minLength": 1 },
-            "seat": { "$ref": "#/$defs/seatRef" },
+            "seat": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Bound SeatAlias; the engine derives caller role and authority strictly from this authenticated seat."
+            },
             "payload": { "$ref": "#/$defs/jsonObject" }
           }
         },
@@ -319,7 +325,7 @@
             "spec": {
               "oneOf": [
                 { "type": "string", "minLength": 1 },
-                { "$ref": "#/$defs/inlineSpec" }
+                { "$ref": "./telar.spec.v1.schema.json" }
               ]
             },
             "migration": { "$ref": "#/$defs/jsonObject" }
@@ -329,7 +335,7 @@
     },
     "namespacedInput": {
       "type": "object",
-      "description": "Installation-specific input. Core runners without that installation plugin report UNSUPPORTED.",
+      "description": "Installation-specific input routed to a declared stdio v1 plugin. Runners without that plugin report UNSUPPORTED and exit non-zero by default.",
       "required": ["kind"],
       "properties": {
         "kind": {
@@ -351,13 +357,30 @@
       "required": ["shape"],
       "properties": {
         "shape": { "type": "string", "minLength": 1 },
-        "values": {
+        "scope": { "type": "string", "minLength": 1 },
+        "variants": {
           "type": "array",
-          "items": { "type": "string" }
+          "items": { "type": "string", "minLength": 1 }
         },
-        "fields": {
+        "reason": { "type": "string", "minLength": 1 }
+      }
+    },
+    "viewExpect": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Assertions on what a bound seat's computed View exposes (case data, visible cases, predecessor context, open debts).",
+      "properties": {
+        "visibleCases": {
           "type": "array",
-          "items": { "type": "string" }
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "hiddenCases": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "caseData": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/jsonObject" }
         }
       }
     },
@@ -439,6 +462,13 @@
           "description": "Exact state required for each bound case alias.",
           "additionalProperties": { "type": "string", "minLength": 1 }
         },
+        "phases": {
+          "type": "object",
+          "description": "Exact CasePhase required for each bound case alias.",
+          "additionalProperties": {
+            "enum": ["open", "final-pending-effects", "closed", "cancelled"]
+          }
+        },
         "data": {
           "type": "object",
           "description": "Partial structural match per bound case alias; {$absent: true} asserts absence, {$contains: '...'} asserts substring.",
@@ -446,17 +476,39 @@
         },
         "debts": {
           "type": "object",
-          "description": "Exact open debt map per bound case alias (role -> debt).",
+          "description": "Exact open debt list per bound case alias or bound seat alias.",
           "additionalProperties": {
             "type": "object",
             "additionalProperties": { "$ref": "#/$defs/debtExpect" }
           }
         },
+        "seatDebts": {
+          "type": "object",
+          "description": "Exact open debts attributed to each bound seat alias (enables multi-scope role routing assertions).",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["case", "shape"],
+              "properties": {
+                "case": { "type": "string", "minLength": 1 },
+                "shape": { "type": "string", "minLength": 1 },
+                "reason": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        },
+        "views": {
+          "type": "object",
+          "description": "Assertions against the computed View for each bound seat alias.",
+          "additionalProperties": { "$ref": "#/$defs/viewExpect" }
+        },
         "trail": { "$ref": "#/$defs/trailExpect" },
         "world": { "$ref": "#/$defs/worldExpect" },
         "extensions": {
           "type": "object",
-          "description": "Namespaced expectations evaluated by installation runners (for example, guild.queries, guild.panels, guild.configErrors).",
+          "description": "Namespaced expectations evaluated against stdio v1 plugin output (for example, guild.config-errors, guild.resolved-settings, guild.measure-result).",
           "propertyNames": {
             "pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"
           },
