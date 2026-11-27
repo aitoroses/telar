@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use telar_core::world::{GrantError, GrantIssuer, PowerKind};
+    use telar_core::world::{Grant, GrantError, GrantIssuer, PowerKind};
     use telar_powers::clock::ClockPower;
     use telar_powers::files::FilesPower;
     use telar_powers::network::NetworkPower;
@@ -13,41 +13,67 @@ mod tests {
 
     #[test]
     fn each_power_accepts_only_its_own_grant() {
+        let files_kind = PowerKind::Files {
+            root: String::from("/granted"),
+        };
         let issuer = GrantIssuer::new(vec![
             PowerKind::Clock,
-            PowerKind::Files,
+            files_kind.clone(),
             PowerKind::Network,
             PowerKind::Process,
         ]);
         let clock = issuer.issue(PowerKind::Clock).unwrap();
-        let files = issuer.issue(PowerKind::Files).unwrap();
+        let files = issuer.issue(files_kind.clone()).unwrap();
         let network = issuer.issue(PowerKind::Network).unwrap();
         let process = issuer.issue(PowerKind::Process).unwrap();
 
-        let empty = GrantIssuer::new(Vec::new());
         assert_eq!(
-            empty.issue(PowerKind::Process).unwrap_err(),
+            GrantIssuer::new(Vec::new())
+                .issue(PowerKind::Process)
+                .unwrap_err(),
             GrantError::NotGranted {
                 kind: PowerKind::Process,
             }
         );
+        assert_eq!(
+            ClockPower::from_grant(clock.clone()).unwrap().grant(),
+            &clock
+        );
+        assert_eq!(
+            FilesPower::from_grant(files.clone()).unwrap().grant(),
+            &files
+        );
+        assert_eq!(
+            NetworkPower::from_grant(network.clone()).unwrap().grant(),
+            &network
+        );
+        assert_eq!(
+            ProcessPower::from_grant(process.clone()).unwrap().grant(),
+            &process
+        );
+        assert_wrong_powers(files_kind, files, network, clock, process);
+    }
 
-        assert_eq!(ClockPower::from_grant(clock).unwrap().grant(), clock);
-        assert_eq!(FilesPower::from_grant(files).unwrap().grant(), files);
-        assert_eq!(NetworkPower::from_grant(network).unwrap().grant(), network);
-        assert_eq!(ProcessPower::from_grant(process).unwrap().grant(), process);
-
+    fn assert_wrong_powers(
+        files_kind: PowerKind,
+        files: Grant,
+        network: Grant,
+        clock: Grant,
+        process: Grant,
+    ) {
         assert_eq!(
             ProcessPower::from_grant(files).unwrap_err(),
             GrantError::WrongPower {
                 expected: PowerKind::Process,
-                actual: PowerKind::Files,
+                actual: files_kind,
             }
         );
         assert_eq!(
             FilesPower::from_grant(network).unwrap_err(),
             GrantError::WrongPower {
-                expected: PowerKind::Files,
+                expected: PowerKind::Files {
+                    root: String::new(),
+                },
                 actual: PowerKind::Network,
             }
         );

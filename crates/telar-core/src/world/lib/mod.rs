@@ -67,15 +67,15 @@ impl Clock for ManualClock {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PowerKind {
     Process,
-    Files,
+    Files { root: String },
     Network,
     Clock,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum GrantError {
     #[error("power {kind:?} is not granted")]
     NotGranted { kind: PowerKind },
@@ -86,15 +86,15 @@ pub enum GrantError {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
     kind: PowerKind,
 }
 
 impl Grant {
     #[must_use]
-    pub const fn kind(self) -> PowerKind {
-        self.kind
+    pub const fn kind(&self) -> &PowerKind {
+        &self.kind
     }
 }
 

@@ -1,3 +1,3 @@
 mod lib;
 
-pub use self::lib::ProcessPower;
+pub use self::lib::{ExitCode, ProcessPower};
