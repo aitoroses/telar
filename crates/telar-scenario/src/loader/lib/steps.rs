@@ -2,14 +2,16 @@ use super::types::{
     AwaitedCheckExpect, CountExpect, ResultExpect, ScenarioInput, ScenarioStep, StepExpect,
     TrailExpect, TrailScope, ValidationIssue, WorldExpect,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use telar_core::case::{CasePhase, CheckOutcome};
 use telar_core::protocol::{
-    CheckId, DataMap, InstallationSpec, ProtocolName, RoleName, StateName, json_integer_u64,
+    CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, ProtocolName, RoleName, StateName,
 };
 use telar_core::world::TimestampMs;
+
+type Obj = BTreeMap<String, ExactJson>;
 
 struct StepCtx<'a> {
     spec: Option<&'a InstallationSpec>,
@@ -37,13 +39,13 @@ impl StepCtx<'_> {
             .and_then(|n| self.aliases.get(n)?.as_ref())
     }
 
-    fn opt_case(&mut self, obj: &Map<String, Value>, key: &str, path: &str) {
+    fn opt_case(&mut self, obj: &Obj, key: &str, path: &str) {
         if let Some(v) = obj.get(key) {
             self.check_case_alias(v, &join(path, key));
         }
     }
 
-    fn opt_seat(&mut self, obj: &Map<String, Value>, key: &str, path: &str) {
+    fn opt_seat(&mut self, obj: &Obj, key: &str, path: &str) {
         if let Some(t) = str_opt(obj, key)
             && !t
                 .strip_prefix('$')
@@ -55,43 +57,40 @@ impl StepCtx<'_> {
 
     fn check_id<'b, T: Display, E>(
         &mut self,
-        raw: &'b str,
-        fpath: &str,
+        (obj, key): (&'b Obj, &str),
+        path: &str,
         parse: impl FnOnce(&'b str) -> Result<T, E>,
         has: impl FnOnce(&InstallationSpec, &T) -> bool,
     ) -> Option<T> {
-        let Ok(id) = parse(raw) else {
-            self.issue(fpath, "invalid identifier");
+        let fpath = join(path, key);
+        let Ok(id) = parse(str_opt(obj, key).unwrap_or("")) else {
+            self.issue(&fpath, "invalid identifier");
             return None;
         };
         if self.spec.is_some_and(|s| !has(s, &id)) {
-            self.issue(fpath, format!("unknown identifier {id}"));
+            self.issue(&fpath, format!("unknown identifier {id}"));
             return None;
         }
         Some(id)
     }
 
-    fn check_proto(&mut self, obj: &Map<String, Value>, path: &str) -> Option<ProtocolName> {
-        let raw = str_opt(obj, "protocol").unwrap_or("");
-        self.check_id(raw, &join(path, "protocol"), ProtocolName::new, |s, n| {
+    fn check_proto(&mut self, obj: &Obj, path: &str) -> Option<ProtocolName> {
+        self.check_id((obj, "protocol"), path, ProtocolName::new, |s, n| {
             s.cases().protocols().contains_key(n)
         })
     }
 
-    fn check_role(&mut self, obj: &Map<String, Value>, key: &str, path: &str) {
-        let raw = str_opt(obj, key).unwrap_or("");
-        self.check_id(raw, &join(path, key), RoleName::new, |s, r| {
+    fn check_role(&mut self, obj: &Obj, key: &str, path: &str) {
+        self.check_id((obj, key), path, RoleName::new, |s, r| {
             s.cases().roles().contains_key(r)
         });
     }
 
-    fn parse_step(&mut self, raw: &Value, path: &str) -> Option<ScenarioStep> {
+    fn parse_step(&mut self, raw: &ExactJson, path: &str) -> Option<ScenarioStep> {
         let obj = raw.as_object()?;
         let input = self.parse_input(obj.get("input")?, &join(path, "input"));
         let has_bind = self.record_binds(obj, path);
-        let expect = obj
-            .get("expect")
-            .and_then(|v| self.parse_expect(v, &join(path, "expect")));
+        let expect = obj_opt(obj, "expect").map(|m| self.parse_expect(m, &join(path, "expect")));
         Some(ScenarioStep {
             note: str_opt(obj, "note").map(ToOwned::to_owned),
             input: input?,
@@ -100,40 +99,51 @@ impl StepCtx<'_> {
         })
     }
 
-    fn record_binds(&mut self, obj: &Map<String, Value>, path: &str) -> bool {
-        let Some(map) = obj.get("bind").and_then(Value::as_object) else {
+    fn record_binds(&mut self, obj: &Obj, path: &str) -> bool {
+        let Some(map) = obj_opt(obj, "bind") else {
             return false;
         };
         let bpath = join(path, "bind");
-        for (alias, val) in map {
-            if let Some(bobj) = val.as_object() {
-                self.record_one_bind(alias, bobj, &join(&bpath, alias));
+        let entries: Vec<(&str, &Obj)> = map
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str(), v.as_object()?)))
+            .collect();
+        for &(alias, bobj) in &entries {
+            let apath = join(&bpath, alias);
+            match str_opt(bobj, "kind") {
+                Some("case") => self.bind_case(alias, bobj, &apath),
+                Some("seat") => self.bind(alias, None, &apath),
+                _ => {}
+            }
+        }
+        for &(alias, bobj) in &entries {
+            let apath = join(&bpath, alias);
+            match str_opt(bobj, "kind") {
+                Some("case") => self.check_case_refs(bobj, &apath),
+                Some("seat") => {
+                    self.check_role(bobj, "role", &apath);
+                    self.opt_case(bobj, "case", &apath);
+                }
+                _ => {}
             }
         }
         true
     }
 
-    fn record_one_bind(&mut self, alias: &str, bobj: &Map<String, Value>, apath: &str) {
-        match str_opt(bobj, "kind") {
-            Some("case") => {
-                self.opt_case(bobj, "parent", apath);
-                if bobj.contains_key("forRole") {
-                    self.check_role(bobj, "forRole", apath);
-                }
-                if let Some(proto) = self.check_proto(bobj, apath) {
-                    self.bind(alias, Some(proto), apath);
-                }
-            }
-            Some("seat") => {
-                self.check_role(bobj, "role", apath);
-                self.opt_case(bobj, "case", apath);
-                self.bind(alias, None, apath);
-            }
-            _ => {}
+    fn bind_case(&mut self, alias: &str, bobj: &Obj, apath: &str) {
+        if let Some(proto) = self.check_proto(bobj, apath) {
+            self.bind(alias, Some(proto), apath);
         }
     }
 
-    fn parse_input(&mut self, raw: &Value, path: &str) -> Option<ScenarioInput> {
+    fn check_case_refs(&mut self, obj: &Obj, path: &str) {
+        self.opt_case(obj, "parent", path);
+        if obj.contains_key("forRole") {
+            self.check_role(obj, "forRole", path);
+        }
+    }
+
+    fn parse_input(&mut self, raw: &ExactJson, path: &str) -> Option<ScenarioInput> {
         let obj = raw.as_object()?;
         match str_opt(obj, "kind")? {
             "open" => self.parse_open_input(obj, path),
@@ -152,7 +162,7 @@ impl StepCtx<'_> {
         }
     }
 
-    fn check_deferred_input_refs(&mut self, kind: &str, obj: &Map<String, Value>, path: &str) {
+    fn check_deferred_input_refs(&mut self, kind: &str, obj: &Obj, path: &str) {
         match kind {
             "bind-seat" => {
                 self.check_role(obj, "role", path);
@@ -174,12 +184,9 @@ impl StepCtx<'_> {
         }
     }
 
-    fn parse_open_input(&mut self, obj: &Map<String, Value>, path: &str) -> Option<ScenarioInput> {
+    fn parse_open_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {
         let protocol = self.check_proto(obj, path);
-        self.opt_case(obj, "parent", path);
-        if obj.contains_key("forRole") {
-            self.check_role(obj, "forRole", path);
-        }
+        self.check_case_refs(obj, path);
         let alias = str_opt(obj, "as").map(ToOwned::to_owned);
         if let (Some(proto), Some(name)) = (&protocol, &alias) {
             self.bind(name, Some(proto.clone()), &join(path, "as"));
@@ -196,39 +203,37 @@ impl StepCtx<'_> {
         })
     }
 
-    fn parse_world_event_input(
-        &mut self,
-        obj: &Map<String, Value>,
-        path: &str,
-    ) -> Option<ScenarioInput> {
-        let ev = obj.get("event").and_then(Value::as_object)?;
-        match str_opt(ev, "kind") {
-            Some("check") => {
-                let raw = str_opt(ev, "check").unwrap_or("");
-                let fpath = join(&join(path, "event"), "check");
-                let check = self.check_id(raw, &fpath, CheckId::new, |s, id| {
-                    s.cases().checks().contains_key(id)
-                })?;
-                let ok = ev.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                Some(ScenarioInput::CheckEvent {
-                    check,
-                    args: extract_data_map(ev.get("args")),
-                    outcome: if ok {
-                        CheckOutcome::Passed
-                    } else {
-                        CheckOutcome::Failed
-                    },
-                    hint: str_opt(ev, "hint").map(ToOwned::to_owned),
-                })
-            }
-            Some("source") => Some(ScenarioInput::Unsupported {
+    fn parse_world_event_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {
+        let ev = obj_opt(obj, "event")?;
+        if str_opt(ev, "kind") == Some("source") {
+            return Some(ScenarioInput::Unsupported {
                 kind: String::from("world-event(source)"),
-            }),
-            _ => None,
+            });
         }
+        if str_opt(ev, "kind") != Some("check") {
+            return None;
+        }
+        let check = self.check_id(
+            (ev, "check"),
+            &join(path, "event"),
+            CheckId::new,
+            |s, id| s.cases().checks().contains_key(id),
+        )?;
+        let ok = ev.get("ok").and_then(ExactJson::as_bool).unwrap_or(false);
+        let outcome = if ok {
+            CheckOutcome::Passed
+        } else {
+            CheckOutcome::Failed
+        };
+        Some(ScenarioInput::CheckEvent {
+            check,
+            args: extract_data_map(ev.get("args")),
+            outcome,
+            hint: str_opt(ev, "hint").map(ToOwned::to_owned),
+        })
     }
 
-    fn parse_clock_input(&mut self, obj: &Map<String, Value>, path: &str) -> Option<ScenarioInput> {
+    fn parse_clock_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {
         if let Some(raw_at) = str_opt(obj, "at") {
             if let Ok(ts) = TimestampMs::parse_iso_utc(raw_at) {
                 return Some(ScenarioInput::ClockAt(ts));
@@ -236,45 +241,37 @@ impl StepCtx<'_> {
             self.issue(&join(path, "at"), "invalid UTC ISO-8601 timestamp");
             return None;
         }
-        if let Some(ms) = json_integer_u64(obj.get("advanceMs")?) {
-            return Some(ScenarioInput::ClockAdvanceMs(ms));
-        }
-        self.issue(
-            &join(path, "advanceMs"),
-            "advanceMs exceeds supported u64 range",
-        );
-        None
+        JsonInteger::from_exact(obj.get("advanceMs")?)
+            .and_then(JsonInteger::to_u64)
+            .map(ScenarioInput::ClockAdvanceMs)
+            .or_else(|| {
+                self.issue(
+                    &join(path, "advanceMs"),
+                    "advanceMs exceeds supported u64 range",
+                );
+                None
+            })
     }
 
-    fn parse_expect(&mut self, raw: &Value, path: &str) -> Option<StepExpect> {
-        let obj = raw.as_object()?;
-        let result = obj
-            .get("result")
-            .and_then(Value::as_object)
-            .map(|m| ResultExpect {
-                ok: m.get("ok").and_then(Value::as_bool),
-                code: str_opt(m, "code").map(ToOwned::to_owned),
-                reason_contains: str_opt(m, "reasonContains").map(ToOwned::to_owned),
-            });
+    fn parse_expect(&mut self, obj: &Obj, path: &str) -> StepExpect {
+        let result = obj_opt(obj, "result").map(|m| ResultExpect {
+            ok: m.get("ok").and_then(ExactJson::as_bool),
+            code: str_opt(m, "code").map(ToOwned::to_owned),
+            reason_contains: str_opt(m, "reasonContains").map(ToOwned::to_owned),
+        });
         let states = self.map_case_expect(obj, "states", path, Self::parse_state_entry);
         let phases = self.map_case_expect(obj, "phases", path, |_, _, v, _| parse_phase(v));
         let data = self.map_case_expect(obj, "data", path, |ctx, _, v, p| {
             ctx.check_embedded_aliases(v, p);
-            Some(v.clone())
+            Some(v.to_value())
         });
-        let trail = obj
-            .get("trail")
-            .and_then(Value::as_object)
-            .map(|m| self.parse_trail(m, &join(path, "trail")));
-        let world = obj
-            .get("world")
-            .and_then(Value::as_object)
-            .map(|m| self.parse_world_expect(m, &join(path, "world")));
+        let trail = obj_opt(obj, "trail").map(|m| self.parse_trail(m, &join(path, "trail")));
+        let world = obj_opt(obj, "world").map(|m| self.parse_world_expect(m, &join(path, "world")));
         let unsupported_fields = ["debts", "seatDebts", "views", "extensions"]
             .into_iter()
             .filter(|k| obj.contains_key(*k))
             .collect();
-        Some(StepExpect {
+        StepExpect {
             result,
             states,
             phases,
@@ -282,24 +279,24 @@ impl StepCtx<'_> {
             trail,
             world,
             unsupported_fields,
-        })
+        }
     }
 
     fn parse_state_entry(
         &mut self,
         proto: &ProtocolName,
-        val: &Value,
+        val: &ExactJson,
         apath: &str,
     ) -> Option<StateName> {
         let Some(st) = val.as_str().and_then(|s| StateName::new(s).ok()) else {
             self.issue(apath, "invalid state identifier");
             return None;
         };
-        let bad = self
+        if self
             .spec
             .and_then(|s| s.cases().protocols().get(proto))
-            .is_some_and(|p| !p.states.contains(&st));
-        if bad {
+            .is_some_and(|p| !p.states.contains(&st))
+        {
             self.issue(apath, format!("unknown state {st} for protocol {proto}"));
             return None;
         }
@@ -308,13 +305,13 @@ impl StepCtx<'_> {
 
     fn map_case_expect<T>(
         &mut self,
-        obj: &Map<String, Value>,
+        obj: &Obj,
         key: &str,
         path: &str,
-        mut f: impl FnMut(&mut Self, &ProtocolName, &Value, &str) -> Option<T>,
+        mut f: impl FnMut(&mut Self, &ProtocolName, &ExactJson, &str) -> Option<T>,
     ) -> BTreeMap<String, T> {
         let mut out = BTreeMap::new();
-        let Some(map) = obj.get(key).and_then(Value::as_object) else {
+        let Some(map) = obj_opt(obj, key) else {
             return out;
         };
         let base = join(path, key);
@@ -331,14 +328,14 @@ impl StepCtx<'_> {
         out
     }
 
-    fn parse_trail(&mut self, map: &Map<String, Value>, path: &str) -> TrailExpect {
-        let scope = if str_opt(map, "scope") == Some("all") {
-            TrailScope::All
-        } else {
-            TrailScope::Step
-        };
+    fn parse_trail(&mut self, map: &Obj, path: &str) -> TrailExpect {
+        let all = str_opt(map, "scope") == Some("all");
         TrailExpect {
-            scope,
+            scope: if all {
+                TrailScope::All
+            } else {
+                TrailScope::Step
+            },
             contains: self.extract_matcher_vec(map, "contains", path),
             sequence: self.extract_matcher_vec(map, "sequence", path),
             counts: self.extract_counts(map, path),
@@ -346,54 +343,51 @@ impl StepCtx<'_> {
         }
     }
 
-    fn extract_counts(&mut self, map: &Map<String, Value>, path: &str) -> Vec<CountExpect> {
-        let Some(arr) = map.get("counts").and_then(Value::as_array) else {
+    fn extract_counts(&mut self, map: &Obj, path: &str) -> Vec<CountExpect> {
+        let Some(arr) = arr_opt(map, "counts") else {
             return Vec::new();
         };
-        let mut counts = Vec::new();
-        for (i, item) in arr.iter().enumerate() {
-            let Some(m) = item.get("match") else { continue };
-            let cpath = format!("{path}.counts[{i}]");
-            self.check_embedded_aliases(m, &join(&cpath, "match"));
-            if let Some(equals) = item
-                .get("equals")
-                .and_then(json_integer_u64)
-                .and_then(|n| usize::try_from(n).ok())
-            {
-                counts.push(CountExpect {
-                    matcher: m.clone(),
-                    equals,
-                });
-            } else {
-                self.issue(
-                    &join(&cpath, "equals"),
-                    "equals exceeds supported integer range",
-                );
-            }
-        }
-        counts
+        arr.iter()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                let m = item.get("match")?;
+                let cpath = format!("{path}.counts[{i}]");
+                self.check_embedded_aliases(m, &join(&cpath, "match"));
+                let eq = item
+                    .get("equals")
+                    .and_then(JsonInteger::from_exact)
+                    .and_then(JsonInteger::to_usize);
+                eq.map_or_else(
+                    || {
+                        self.issue(&join(&cpath, "equals"), "equals out of integer range");
+                        None
+                    },
+                    |equals| {
+                        Some(CountExpect {
+                            matcher: m.to_value(),
+                            equals,
+                        })
+                    },
+                )
+            })
+            .collect()
     }
 
-    fn extract_matcher_vec(
-        &mut self,
-        map: &Map<String, Value>,
-        key: &str,
-        path: &str,
-    ) -> Vec<Value> {
-        let Some(arr) = map.get(key).and_then(Value::as_array) else {
+    fn extract_matcher_vec(&mut self, map: &Obj, key: &str, path: &str) -> Vec<Value> {
+        let Some(arr) = arr_opt(map, key) else {
             return Vec::new();
         };
         arr.iter()
             .enumerate()
             .map(|(i, it)| {
                 self.check_embedded_aliases(it, &format!("{path}.{key}[{i}]"));
-                it.clone()
+                it.to_value()
             })
             .collect()
     }
 
-    fn parse_world_expect(&mut self, map: &Map<String, Value>, path: &str) -> WorldExpect {
-        let awaited_checks = map.get("awaitedChecks").and_then(Value::as_array).map(|a| {
+    fn parse_world_expect(&mut self, map: &Obj, path: &str) -> WorldExpect {
+        let awaited_checks = arr_opt(map, "awaitedChecks").map(|a| {
             a.iter()
                 .enumerate()
                 .filter_map(|(i, it)| {
@@ -402,7 +396,7 @@ impl StepCtx<'_> {
                     let check = it.get("check")?.as_str()?.to_owned();
                     Some(AwaitedCheckExpect {
                         check,
-                        args: args.clone(),
+                        args: args.to_value(),
                     })
                 })
                 .collect()
@@ -413,22 +407,21 @@ impl StepCtx<'_> {
         }
     }
 
-    fn check_embedded_aliases(&mut self, value: &Value, path: &str) {
+    fn check_embedded_aliases(&mut self, value: &ExactJson, path: &str) {
         match value {
-            Value::String(text) if text.starts_with('$') => {
-                if !text
-                    .strip_prefix('$')
-                    .is_some_and(|n| self.aliases.contains_key(n))
+            ExactJson::String(text) => {
+                if let Some(name) = text.strip_prefix('$')
+                    && !self.aliases.contains_key(name)
                 {
                     self.issue(path, format!("unbound alias {text:?}"));
                 }
             }
-            Value::Array(items) => {
+            ExactJson::Array(items) => {
                 for (i, item) in items.iter().enumerate() {
                     self.check_embedded_aliases(item, &format!("{path}[{i}]"));
                 }
             }
-            Value::Object(map) => {
+            ExactJson::Object(map) => {
                 for (k, v) in map
                     .iter()
                     .filter(|(k, _)| *k != "$absent" && *k != "$contains")
@@ -436,11 +429,11 @@ impl StepCtx<'_> {
                     self.check_embedded_aliases(v, &join(path, k));
                 }
             }
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+            ExactJson::Null | ExactJson::Bool(_) | ExactJson::Number(_) => {}
         }
     }
 
-    fn check_case_alias(&mut self, val: &Value, path: &str) -> Option<String> {
+    fn check_case_alias(&mut self, val: &ExactJson, path: &str) -> Option<String> {
         let text = val.as_str()?;
         if self.case_proto(text).is_none() {
             self.issue(path, format!("unbound case alias {text:?}"));
@@ -450,18 +443,26 @@ impl StepCtx<'_> {
     }
 }
 
-fn parse_phase(val: &Value) -> Option<CasePhase> {
-    match val.as_str() {
-        Some("open") => Some(CasePhase::Open),
-        Some("final-pending-effects") => Some(CasePhase::FinalPendingEffects),
-        Some("closed") => Some(CasePhase::Closed),
-        Some("cancelled") => Some(CasePhase::Cancelled),
+fn parse_phase(val: &ExactJson) -> Option<CasePhase> {
+    match val.as_str()? {
+        "open" => Some(CasePhase::Open),
+        "final-pending-effects" => Some(CasePhase::FinalPendingEffects),
+        "closed" => Some(CasePhase::Closed),
+        "cancelled" => Some(CasePhase::Cancelled),
         _ => None,
     }
 }
 
-fn str_opt<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
-    obj.get(key).and_then(Value::as_str)
+fn str_opt<'a>(obj: &'a Obj, key: &str) -> Option<&'a str> {
+    obj.get(key).and_then(ExactJson::as_str)
+}
+
+fn obj_opt<'a>(obj: &'a Obj, key: &str) -> Option<&'a Obj> {
+    obj.get(key).and_then(ExactJson::as_object)
+}
+
+fn arr_opt<'a>(obj: &'a Obj, key: &str) -> Option<&'a [ExactJson]> {
+    obj.get(key).and_then(ExactJson::as_array)
 }
 
 pub(super) fn join(base: &str, seg: &str) -> String {
@@ -473,7 +474,7 @@ pub(super) fn join(base: &str, seg: &str) -> String {
 }
 
 pub(super) fn parse_steps(
-    raw: &Value,
+    raw: &ExactJson,
     spec: Option<&InstallationSpec>,
     issues: &mut Vec<ValidationIssue>,
 ) -> Vec<ScenarioStep> {
@@ -498,7 +499,7 @@ pub(super) fn parse_steps(
     out
 }
 
-fn extract_data_map(raw: Option<&Value>) -> DataMap {
-    raw.and_then(Value::as_object)
-        .map_or_default(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+fn extract_data_map(raw: Option<&ExactJson>) -> DataMap {
+    raw.and_then(ExactJson::as_object)
+        .map_or_default(|m| m.iter().map(|(k, v)| (k.clone(), v.to_value())).collect())
 }
