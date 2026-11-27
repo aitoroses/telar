@@ -10,6 +10,7 @@ publish.workspace = true
 serde_json.workspace = true
 telar-core.workspace = true
 telar-powers.workspace = true
+telar-store.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

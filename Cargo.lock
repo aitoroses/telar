@@ -507,6 +507,7 @@ dependencies = [
  "telar-core",
  "telar-powers",
  "telar-scratch",
+ "telar-store",
 ]
 
 [[package]]
