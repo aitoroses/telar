@@ -109,4 +109,21 @@ mod tests {
         assert!(load(&steps(acyclic_case)).steps[0].has_bind);
         assert!(load(&steps(F13_Z)).steps[0].has_bind);
     }
+
+    #[test]
+    fn inline_spec_shape_errors_aggregate_and_block_semantic_checks() {
+        let mut both_shape = gated();
+        both_shape["spec"]["profile"] = json!("bogus");
+        both_shape["title"] = json!(42);
+        let errs = load_scenario_from_str(&both_shape.to_string(), None, "").unwrap_err();
+        let paths: Vec<&str> = errs.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(paths, vec!["spec.profile", "title"]);
+
+        let mut shape_and_semantic = gated();
+        shape_and_semantic["spec"]["profile"] = json!("bogus");
+        shape_and_semantic["steps"][0]["input"]["protocol"] = json!("!");
+        let errs = load_scenario_from_str(&shape_and_semantic.to_string(), None, "").unwrap_err();
+        let paths: Vec<&str> = errs.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(paths, vec!["spec.profile"]);
+    }
 }
