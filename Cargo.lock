@@ -546,6 +546,13 @@ dependencies = [
 [[package]]
 name = "telar-std"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "telar-core",
+ "telar-scratch",
+ "thiserror",
+]
 
 [[package]]
 name = "telar-store"

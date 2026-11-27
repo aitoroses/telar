@@ -1,0 +1,133 @@
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use telar_core::protocol::{
+        NonEmptyString, ValidatorRegistry, decode_type_schema, parse_strict_json, validate_value,
+    };
+    use telar_std::brief::{
+        BRIEF_VALIDATOR_ID, Brief, BriefError, BriefOption, BriefRecommendation, Urgency,
+    };
+
+    const PARITY_JSON: &str = include_str!("../../../docs/design/examples/std-brief-parity.json");
+
+    fn brief_schema() -> Value {
+        json!({
+            "kind": "struct",
+            "validator": BRIEF_VALIDATOR_ID,
+            "fields": {
+                "headline": { "schema": { "kind": "string", "nonEmpty": true } },
+                "context": { "schema": { "kind": "string", "nonEmpty": true } },
+                "ask": { "schema": { "kind": "string", "nonEmpty": true } },
+                "options": {
+                    "schema": {
+                        "kind": "array",
+                        "nonEmpty": true,
+                        "item": {
+                            "kind": "struct",
+                            "fields": {
+                                "id": { "schema": { "kind": "string", "nonEmpty": true } },
+                                "label": { "schema": { "kind": "string", "nonEmpty": true } },
+                                "consequence": { "schema": { "kind": "string", "nonEmpty": true } }
+                            }
+                        }
+                    }
+                },
+                "recommendation": {
+                    "schema": {
+                        "kind": "struct",
+                        "fields": {
+                            "optionId": { "schema": { "kind": "string", "nonEmpty": true } },
+                            "reason": { "schema": { "kind": "string", "nonEmpty": true } }
+                        }
+                    }
+                },
+                "evidence": {
+                    "schema": {
+                        "kind": "array",
+                        "item": {
+                            "kind": "struct",
+                            "fields": {
+                                "kind": { "schema": { "kind": "string", "nonEmpty": true } },
+                                "id": { "schema": { "kind": "string", "nonEmpty": true } },
+                                "title": { "schema": { "kind": "string", "nonEmpty": true } }
+                            }
+                        }
+                    }
+                },
+                "urgency": { "schema": { "kind": "enum", "values": ["low", "normal", "blocking"] } }
+            }
+        })
+    }
+
+    #[test]
+    fn std_brief_parity_fixture_matches_decoder_and_validator_seam() {
+        let doc = parse_strict_json(PARITY_JSON).unwrap();
+        let schema = decode_type_schema(&brief_schema()).unwrap();
+        let schemas = BTreeMap::new();
+        let mut reg = ValidatorRegistry::new();
+        telar_std::register_validators(&mut reg);
+
+        for case in doc["valid"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let brief = Brief::from_value(&case["payload"]).unwrap();
+            assert!(!brief.options().is_empty(), "{name}");
+            let errs = validate_value(&schema, &case["payload"], &schemas, &reg);
+            assert_eq!(errs, vec![], "valid case {name}");
+        }
+        let first = Brief::from_value(&doc["valid"][0]["payload"]).unwrap();
+        assert_eq!(first.evidence()[0].kind().as_str(), "pr");
+        assert_eq!(first.urgency(), Urgency::Normal);
+
+        for case in doc["invalid"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            assert!(Brief::from_value(&case["payload"]).is_err(), "{name}");
+            let errs = validate_value(&schema, &case["payload"], &schemas, &reg);
+            assert!(!errs.is_empty(), "invalid case {name}");
+        }
+    }
+
+    #[test]
+    fn brief_constructor_enforces_option_integrity_invariants() {
+        let s = |v: &str| NonEmptyString::new(v).unwrap();
+        let opt = BriefOption::new(s("a"), s("A"), s("c"));
+        let bad_rec = BriefRecommendation::new(s("missing"), s("why"));
+        assert_eq!(
+            Brief::new(
+                (s("h"), s("c"), s("a")),
+                vec![],
+                bad_rec.clone(),
+                vec![],
+                Urgency::Low
+            )
+            .unwrap_err(),
+            BriefError::EmptyOptions
+        );
+        assert_eq!(
+            Brief::new(
+                (s("h"), s("c"), s("a")),
+                vec![opt.clone(), opt.clone()],
+                BriefRecommendation::new(s("a"), s("why")),
+                vec![],
+                Urgency::Normal
+            )
+            .unwrap_err(),
+            BriefError::DuplicateOptionId {
+                id: String::from("a")
+            }
+        );
+        assert_eq!(
+            Brief::new(
+                (s("h"), s("c"), s("a")),
+                vec![opt],
+                bad_rec,
+                vec![],
+                Urgency::Blocking
+            )
+            .unwrap_err(),
+            BriefError::UnknownRecommendationOption {
+                option_id: String::from("missing")
+            }
+        );
+    }
+}
