@@ -1,3 +1,4 @@
+use super::admit::{admit_cases_json, admit_installation_value};
 use super::ids::{
     ActionId, CasesHash, CheckId, ClassName, MessageKindName, ProtocolName, RoleName, RosterHash,
     SchemaName, SpecHash, StateName, StepName,
@@ -298,7 +299,43 @@ pub struct CasesSpec {
     cases_hash: CasesHash,
 }
 
+pub(super) struct CasesSpecParts {
+    pub name: String,
+    pub governed_by: ClassName,
+    pub schemas: BTreeMap<SchemaName, TypeSchema>,
+    pub classes: BTreeMap<ClassName, ClassDecl>,
+    pub roles: BTreeMap<RoleName, ViewPolicy>,
+    pub checks: BTreeMap<CheckId, CheckDecl>,
+    pub actions: BTreeMap<ActionId, ActionDecl>,
+    pub messages: BTreeMap<MessageKindName, MessageDecl>,
+    pub root: ProtocolName,
+    pub protocols: BTreeMap<ProtocolName, ProtocolSpec>,
+    pub canonical_cases_json: String,
+    pub cases_hash: CasesHash,
+}
+
 impl CasesSpec {
+    pub(super) fn from_parts(parts: CasesSpecParts) -> Self {
+        Self {
+            name: parts.name,
+            governed_by: parts.governed_by,
+            schemas: parts.schemas,
+            classes: parts.classes,
+            roles: parts.roles,
+            checks: parts.checks,
+            actions: parts.actions,
+            messages: parts.messages,
+            root: parts.root,
+            protocols: parts.protocols,
+            canonical_cases_json: parts.canonical_cases_json,
+            cases_hash: parts.cases_hash,
+        }
+    }
+
+    pub fn from_canonical_json(raw: &str) -> Result<Self, Vec<SpecProblem>> {
+        admit_cases_json(raw)
+    }
+
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
@@ -368,6 +405,25 @@ pub struct InstallationSpec {
 }
 
 impl InstallationSpec {
+    pub(super) const fn new(version: SpecVersion, cases: CasesSpec, roster: RosterSpec) -> Self {
+        Self {
+            version,
+            cases,
+            roster,
+        }
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self, Vec<SpecProblem>> {
+        let value = parse_strict_json(raw).map_err(|err| {
+            vec![SpecProblem::new(
+                "",
+                err.to_string(),
+                SpecProblemKind::InvalidJson,
+            )]
+        })?;
+        admit_installation_value(&value)
+    }
+
     #[must_use]
     pub const fn version(&self) -> &SpecVersion {
         &self.version
@@ -405,8 +461,7 @@ impl StoredInstallationSpec {
         Ok(Self(value))
     }
 
-    #[must_use]
-    pub const fn as_value(&self) -> &Value {
-        &self.0
+    pub fn admit(self) -> Result<InstallationSpec, Vec<SpecProblem>> {
+        admit_installation_value(&self.0)
     }
 }
