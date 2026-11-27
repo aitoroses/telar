@@ -460,12 +460,22 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "mode", "targetField", "fromAnswerField"],
+          "required": ["kind", "mode", "targetField"],
+          "oneOf": [
+            { "required": ["fromAnswerField"] },
+            { "required": ["value"] },
+            { "required": ["valueMap"] }
+          ],
           "properties": {
             "kind": { "const": "record-data" },
             "mode": { "enum": ["set", "append"] },
             "targetField": { "type": "string", "minLength": 1 },
-            "fromAnswerField": { "type": "string", "minLength": 1 }
+            "fromAnswerField": { "type": "string", "minLength": 1 },
+            "value": { "$ref": "#/$defs/argValue" },
+            "valueMap": {
+              "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/argValue" }
+            }
           }
         },
         {

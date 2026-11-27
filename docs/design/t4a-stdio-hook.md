@@ -139,5 +139,6 @@ Multiple `--plugin <ns> --exec <bin> [--arg <a1> --arg <a2> ...]` groups are sup
 
 ## 6. Builder Notes
 
+- **BN2:** Route only points declared in `fills`. Add a right-namespace but unregistered-point test case (e.g., `guild.unregistered-op` when `fills` lists only `input:guild.config-check`) asserting refusal. In the tamper test, retain the original live result as the comparison baseline — store-only replay cannot independently prove that a structurally valid replacement payload matches a plugin call it never repeats.
 - Exact per-call timeout default (e.g., 10 s) and `stderr` capture formatting on plugin crash are settled inside T4a with a failing timeout/crash test.
 - Keep `telar-core` free of any plugin process types; `telar-core` only validates and replays `Fact::ExtensionObserved`.
