@@ -162,6 +162,11 @@ fn build_spec(
     )?;
     let cases = CasesSpec::from_parts(parts);
     let roster = decode_roster(raw_roster, canonical_roster_json, roster_hash)?;
+    let mut problems = Vec::new();
+    super::admit_verify::verify_semantics(&cases, &roster, &mut problems);
+    if !problems.is_empty() {
+        return Err(problems);
+    }
     Ok((cases, roster))
 }
 

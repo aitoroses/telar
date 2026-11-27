@@ -1,7 +1,9 @@
 #[cfg(test)]
 mod tests {
-    use serde_json::Value;
-    use telar_core::protocol::{CasesSpec, StoredInstallationSpec, parse_strict_json};
+    use serde_json::{Value, json};
+    use telar_core::protocol::{
+        CasesSpec, SpecProblemKind, StoredInstallationSpec, parse_strict_json,
+    };
 
     const VECTORS_JSON: &str = include_str!("../../../docs/design/examples/t2-spec-vectors.json");
 
@@ -52,6 +54,38 @@ mod tests {
         assert!(
             !errs.iter().any(|e| e.path.starts_with("roster.")),
             "spurious roster diagnostic: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn unbounded_cycle_and_graph_and_unknown_refs_fail_semantic_admission() {
+        let doc: Value = parse_strict_json(VECTORS_JSON).unwrap();
+        let mut unbounded = doc["hashVectors"][2]["spec"].clone();
+        unbounded["protocols"]["release"]["steps"][2]
+            .as_object_mut()
+            .unwrap()
+            .remove("bound");
+        let cyc_errs = StoredInstallationSpec::from_value(unbounded)
+            .admit()
+            .unwrap_err();
+        assert!(
+            cyc_errs
+                .iter()
+                .any(|e| e.kind == SpecProblemKind::UnboundedCycle),
+            "got {cyc_errs:?}"
+        );
+
+        let mut bad_graph = doc["hashVectors"][0]["spec"].clone();
+        bad_graph["governedBy"] = json!("missing-class");
+        bad_graph["protocols"]["release"]["steps"][0]["from"] = json!("released");
+        let graph_errs = StoredInstallationSpec::from_value(bad_graph)
+            .admit()
+            .unwrap_err();
+        assert!(graph_errs.iter().any(|e| e.path == "governedBy"));
+        assert!(
+            graph_errs
+                .iter()
+                .any(|e| e.kind == SpecProblemKind::InvalidGraph)
         );
     }
 }
