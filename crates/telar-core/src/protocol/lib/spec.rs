@@ -1,0 +1,453 @@
+use super::ids::{
+    ActionId, CasesHash, CheckId, ClassName, MessageKindName, ProtocolName, RoleName, RosterHash,
+    SchemaName, SpecHash, StateName, StepName,
+};
+use super::jcs::{ExactJson, parse_exact_json};
+use super::schema::TypeSchema;
+use crate::seat::ViewPolicy;
+use core::fmt;
+use core::num::NonZeroU64;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecProblemKind {
+    InvalidJson,
+    SchemaViolation,
+    UnknownReference,
+    UnboundedCycle,
+    InvalidGraph,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecProblem {
+    pub path: String,
+    pub message: String,
+    pub kind: SpecProblemKind,
+}
+
+impl SpecProblem {
+    #[must_use]
+    pub fn new(path: &str, message: impl Into<String>, kind: SpecProblemKind) -> Self {
+        Self {
+            path: path.to_owned(),
+            message: message.into(),
+            kind,
+        }
+    }
+}
+
+impl fmt::Display for SpecProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.path.is_empty() {
+            f.write_str(&self.message)
+        } else {
+            write!(f, "{}: {}", self.path, self.message)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecVersion {
+    pub spec: SpecHash,
+    pub cases: CasesHash,
+    pub roster: RosterHash,
+}
+
+impl SpecVersion {
+    #[must_use]
+    pub const fn spec_hash(&self) -> &SpecHash {
+        &self.spec
+    }
+
+    #[must_use]
+    pub const fn cases_hash(&self) -> &CasesHash {
+        &self.cases
+    }
+
+    #[must_use]
+    pub const fn roster_hash(&self) -> &RosterHash {
+        &self.roster
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegationDecl {
+    pub role: RoleName,
+    pub for_role: RoleName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassDecl {
+    pub authorized_roles: Vec<RoleName>,
+    pub delegated_when_away: Vec<DelegationDecl>,
+    pub requires: Vec<CheckId>,
+    pub admits_impossible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckDecl {
+    pub input_schema: SchemaName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionDecl {
+    pub input_schema: SchemaName,
+    pub output_schema: SchemaName,
+    pub class: Option<ClassName>,
+    pub revert: Option<ActionId>,
+    pub release: Option<ActionId>,
+    pub reversible: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckDecl {
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageDecl {
+    pub payload_schema: SchemaName,
+    pub template: String,
+    pub ack: AckDecl,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArgValue {
+    Field(String),
+    Answer(String),
+    Literal(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthorizationTarget {
+    Fixed(ClassName),
+    FromCaseField {
+        field: String,
+        allowed_classes: Vec<ClassName>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildrenCondition {
+    Ended,
+    State(StateName),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NeedSpec {
+    Check {
+        check: CheckId,
+        args: BTreeMap<String, ArgValue>,
+    },
+    Any {
+        of: Vec<Self>,
+    },
+    Answer {
+        roles: Vec<RoleName>,
+        shape: SchemaName,
+        variants: Option<Vec<String>>,
+    },
+    Authorization(AuthorizationTarget),
+    Children {
+        protocol: Option<ProtocolName>,
+        condition: ChildrenCondition,
+        allow_empty: bool,
+    },
+    Message {
+        message_kind: MessageKindName,
+        from_roles: Vec<RoleName>,
+    },
+    BoundReached {
+        step: StepName,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordMode {
+    Set,
+    Append,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordDataSource {
+    FromAnswerField(String),
+    Value(ArgValue),
+    ValueMap(BTreeMap<String, ArgValue>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectSpec {
+    RecordData {
+        mode: RecordMode,
+        target_field: String,
+        source: RecordDataSource,
+    },
+    OpenChild {
+        protocol: ProtocolName,
+        for_role: RoleName,
+        seat_scope_from_field: Option<String>,
+        data_map: BTreeMap<String, ArgValue>,
+    },
+    EmitMessage {
+        message_kind: MessageKindName,
+        to_role: RoleName,
+        payload_map: BTreeMap<String, ArgValue>,
+    },
+    CallAction {
+        action: ActionId,
+        args: BTreeMap<String, ArgValue>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundLimit {
+    U64(NonZeroU64),
+    ExceedsU64(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundByField {
+    pub field: String,
+    pub values: BTreeMap<String, BoundLimit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundSpec {
+    pub max: BoundLimit,
+    pub by_field: Option<BoundByField>,
+    pub on_limit: RoleName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepSpec {
+    pub name: StepName,
+    pub from: StateName,
+    pub to: StateName,
+    pub needs: Vec<NeedSpec>,
+    pub then: Vec<EffectSpec>,
+    pub bound: Option<BoundSpec>,
+    pub optional: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineManagedFieldPolicy {
+    pub default: Option<Value>,
+    pub allow_from_parent_effect: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolSpec {
+    pub states: Vec<StateName>,
+    pub start: StateName,
+    pub final_states: Vec<StateName>,
+    pub data_schema: SchemaName,
+    pub open_data: Option<SchemaName>,
+    pub engine_managed_fields: BTreeMap<String, EngineManagedFieldPolicy>,
+    pub predecessor_field: Option<String>,
+    pub role_views: BTreeMap<RoleName, ViewPolicy>,
+    pub children: Vec<ProtocolName>,
+    pub steps: Vec<StepSpec>,
+}
+
+impl ProtocolSpec {
+    #[must_use]
+    pub fn is_final(&self, state: &StateName) -> bool {
+        self.final_states.contains(state)
+    }
+
+    #[must_use]
+    pub fn step_by_name(&self, name: &StepName) -> Option<&StepSpec> {
+        self.steps.iter().find(|s| &s.name == name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffortLevel {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackSeatBinding {
+    pub provider: String,
+    pub model: String,
+    pub effort: EffortLevel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatBinding {
+    pub provider: String,
+    pub model: String,
+    pub effort: EffortLevel,
+    pub fallback: Option<FallbackSeatBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RosterSpec {
+    pub seating: BTreeMap<RoleName, SeatBinding>,
+    pub caps: BTreeMap<String, f64>,
+    pub spend_cap_usd: Option<f64>,
+    pub grants: BTreeMap<String, Value>,
+    pub canonical_roster_json: String,
+    pub roster_hash: RosterHash,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CasesSpec {
+    name: String,
+    governed_by: ClassName,
+    schemas: BTreeMap<SchemaName, TypeSchema>,
+    classes: BTreeMap<ClassName, ClassDecl>,
+    roles: BTreeMap<RoleName, ViewPolicy>,
+    checks: BTreeMap<CheckId, CheckDecl>,
+    actions: BTreeMap<ActionId, ActionDecl>,
+    messages: BTreeMap<MessageKindName, MessageDecl>,
+    root: ProtocolName,
+    protocols: BTreeMap<ProtocolName, ProtocolSpec>,
+    canonical_cases_json: String,
+    cases_hash: CasesHash,
+}
+
+impl CasesSpec {
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub const fn governed_by(&self) -> &ClassName {
+        &self.governed_by
+    }
+
+    #[must_use]
+    pub const fn schemas(&self) -> &BTreeMap<SchemaName, TypeSchema> {
+        &self.schemas
+    }
+
+    #[must_use]
+    pub const fn classes(&self) -> &BTreeMap<ClassName, ClassDecl> {
+        &self.classes
+    }
+
+    #[must_use]
+    pub const fn roles(&self) -> &BTreeMap<RoleName, ViewPolicy> {
+        &self.roles
+    }
+
+    #[must_use]
+    pub const fn checks(&self) -> &BTreeMap<CheckId, CheckDecl> {
+        &self.checks
+    }
+
+    #[must_use]
+    pub const fn actions(&self) -> &BTreeMap<ActionId, ActionDecl> {
+        &self.actions
+    }
+
+    #[must_use]
+    pub const fn messages(&self) -> &BTreeMap<MessageKindName, MessageDecl> {
+        &self.messages
+    }
+
+    #[must_use]
+    pub const fn root(&self) -> &ProtocolName {
+        &self.root
+    }
+
+    #[must_use]
+    pub const fn protocols(&self) -> &BTreeMap<ProtocolName, ProtocolSpec> {
+        &self.protocols
+    }
+
+    #[must_use]
+    pub fn canonical_cases_json(&self) -> &str {
+        &self.canonical_cases_json
+    }
+
+    #[must_use]
+    pub const fn cases_hash(&self) -> &CasesHash {
+        &self.cases_hash
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstallationSpec {
+    version: SpecVersion,
+    cases: CasesSpec,
+    roster: RosterSpec,
+}
+
+impl InstallationSpec {
+    #[must_use]
+    pub const fn version(&self) -> &SpecVersion {
+        &self.version
+    }
+
+    #[must_use]
+    pub const fn cases(&self) -> &CasesSpec {
+        &self.cases
+    }
+
+    #[must_use]
+    pub const fn roster(&self) -> &RosterSpec {
+        &self.roster
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredInstallationSpec {
+    raw: Value,
+    exact: ExactJson,
+}
+
+impl Serialize for StoredInstallationSpec {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.raw.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for StoredInstallationSpec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Value::deserialize(deserializer).map(Self::from_value)
+    }
+}
+
+impl StoredInstallationSpec {
+    #[must_use]
+    pub fn from_exact(exact: ExactJson) -> Self {
+        Self {
+            raw: exact.to_value(),
+            exact,
+        }
+    }
+
+    #[must_use]
+    pub fn from_value(raw: Value) -> Self {
+        let exact = ExactJson::from_value(&raw);
+        Self { raw, exact }
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self, Vec<SpecProblem>> {
+        let exact = parse_exact_json(raw).map_err(|err| {
+            vec![SpecProblem::new(
+                "",
+                err.to_string(),
+                SpecProblemKind::InvalidJson,
+            )]
+        })?;
+        Ok(Self::from_exact(exact))
+    }
+
+    #[must_use]
+    pub const fn as_value(&self) -> &Value {
+        &self.raw
+    }
+
+    #[must_use]
+    pub const fn as_exact(&self) -> &ExactJson {
+        &self.exact
+    }
+}

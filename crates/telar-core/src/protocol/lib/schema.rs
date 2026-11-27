@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub type DataMap = BTreeMap<String, Value>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LiteralValue {
     String(String),
-    Int(i64),
+    Number(f64),
     Bool(bool),
 }
 
@@ -237,9 +237,10 @@ fn convert_literal(value: Value) -> Result<TypeSchema, String> {
         Value::String(s) => Ok(TypeSchema::Literal(LiteralValue::String(s))),
         Value::Bool(b) => Ok(TypeSchema::Literal(LiteralValue::Bool(b))),
         Value::Number(n) => n
-            .as_i64()
-            .map(|i| TypeSchema::Literal(LiteralValue::Int(i)))
-            .ok_or_else(|| String::from("literal number must be an integer")),
+            .as_f64()
+            .filter(|f| f.is_finite())
+            .map(|f| TypeSchema::Literal(LiteralValue::Number(f)))
+            .ok_or_else(|| String::from("literal number must be finite")),
         Value::Null | Value::Array(_) | Value::Object(_) => Err(String::from(
             "literal value must be string, integer, or boolean",
         )),
@@ -446,11 +447,16 @@ fn check_num_val(schema: &TypeSchema, value: &Value, path: &str, errors: &mut Ve
     }
 }
 
+fn finite_eq(a: f64, b: f64) -> bool {
+    let norm = |x: f64| if x == 0.0 { 0.0 } else { x };
+    a.is_finite() && b.is_finite() && norm(a).total_cmp(&norm(b)).is_eq()
+}
+
 fn check_lit_val(lit: &LiteralValue, value: &Value, path: &str, errors: &mut Vec<ValueError>) {
     let ok = match lit {
         LiteralValue::String(s) => value.as_str() == Some(s.as_str()),
         LiteralValue::Bool(b) => value.as_bool() == Some(*b),
-        LiteralValue::Int(i) => value.as_i64() == Some(*i),
+        LiteralValue::Number(n) => value.as_f64().is_some_and(|v| finite_eq(v, *n)),
     };
     if !ok {
         errors.push(ValueError::new(path, "literal mismatch"));

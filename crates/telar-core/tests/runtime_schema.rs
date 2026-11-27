@@ -85,4 +85,27 @@ mod tests {
         );
         assert!(decode_type_schema(&json!({ "kind": "ref", "target": "x" })).is_err());
     }
+
+    #[test]
+    fn f11_numeric_literal_validation_is_exact_on_finite_values() {
+        let schemas = BTreeMap::new();
+        let reg = ValidatorRegistry::new();
+        let zero = decode_type_schema(&json!({ "kind": "literal", "value": 0 })).unwrap();
+        assert_eq!(validate_value(&zero, &json!(0), &schemas, &reg), vec![]);
+        assert_eq!(validate_value(&zero, &json!(-0.0), &schemas, &reg), vec![]);
+        assert_eq!(
+            validate_value(&zero, &json!(1e-17), &schemas, &reg).len(),
+            1
+        );
+
+        let one_half = decode_type_schema(&json!({ "kind": "literal", "value": 1.5 })).unwrap();
+        assert_eq!(
+            validate_value(&one_half, &json!(1.5), &schemas, &reg),
+            vec![]
+        );
+        assert_eq!(
+            validate_value(&one_half, &json!(1.5 + f64::EPSILON), &schemas, &reg).len(),
+            1
+        );
+    }
 }
