@@ -2,6 +2,7 @@ mod ids;
 mod jcs;
 mod json_schema;
 mod schema;
+mod spec;
 
 pub use self::ids::{
     ActionId, CaseId, CasesHash, CheckId, ClassName, HashError, IdError, MessageKindName,
@@ -16,4 +17,11 @@ pub use self::json_schema::{JsonSchemaError, validate_json_schema};
 pub use self::schema::{
     DataMap, FieldSchema, LiteralValue, TypeSchema, ValidatorRegistry, ValueError, ValueValidator,
     decode_type_schema, find_schema_ref_issues, validate_data_map, validate_value,
+};
+pub use self::spec::{
+    AckDecl, ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundSpec, CasesSpec,
+    CheckDecl, ChildrenCondition, ClassDecl, DelegationDecl, EffectSpec, EffortLevel,
+    EngineManagedFieldPolicy, InstallationSpec, MessageDecl, NeedSpec, ProtocolSpec,
+    RecordDataSource, RecordMode, RosterSpec, SeatBinding, SpecProblem, SpecProblemKind,
+    SpecVersion, StepSpec, StoredInstallationSpec,
 };
