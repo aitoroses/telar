@@ -115,6 +115,16 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     #[must_use]
+    pub const fn validators(&self) -> &ValidatorRegistry {
+        &self.validators
+    }
+
+    #[must_use]
+    pub fn into_validators(self) -> ValidatorRegistry {
+        self.validators
+    }
+
+    #[must_use]
     pub const fn clock_mut(&mut self) -> &mut C {
         &mut self.clock
     }
