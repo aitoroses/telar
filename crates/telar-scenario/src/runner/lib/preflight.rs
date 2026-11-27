@@ -237,7 +237,7 @@ fn collect_unregistered_validators(
         }
         TypeSchema::String { .. }
         | TypeSchema::Number { .. }
-        | TypeSchema::Boolean
+        | TypeSchema::Boolean { .. }
         | TypeSchema::Literal(_)
         | TypeSchema::Enum { .. }
         | TypeSchema::Ref(_) => {}
