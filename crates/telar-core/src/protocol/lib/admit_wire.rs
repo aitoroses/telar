@@ -2,7 +2,8 @@ use super::ids::{
     ActionId, CasesHash, CheckId, ClassName, IdError, MessageKindName, ProtocolName, RoleName,
     RosterHash, SchemaName, StateName, StepName,
 };
-use super::json_schema::json_number_u64;
+use super::jcs::ExactJson;
+use super::json_schema::JsonInteger;
 use super::schema::decode_type_schema;
 use super::spec::{
     AckDecl, ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec,
@@ -15,7 +16,7 @@ use crate::seat::{ViewKind, ViewPolicy};
 use core::num::NonZeroU64;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
-use serde_json::{Number, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 trait FromWire: Sized {
@@ -181,24 +182,10 @@ struct RawStep {
     to: Wire<StateName>,
     needs: Vec<RawNeed>,
     then: Vec<RawEffect>,
-    bound: Option<RawBound>,
+    #[serde(rename = "bound")]
+    _bound: Option<Value>,
     #[serde(default)]
     optional: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawBound {
-    max: Number,
-    by_field: Option<RawBoundByField>,
-    on_limit: Wire<RoleName>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawBoundByField {
-    field: String,
-    values: BTreeMap<String, Number>,
 }
 
 #[derive(Deserialize)]
@@ -318,17 +305,20 @@ fn wire_err(path: &str, msg: impl Into<String>) -> SpecProblem {
 
 pub(super) type BuiltSpec = (CasesSpec, RosterSpec);
 
+pub(super) type HashParts = (String, CasesHash, String, RosterHash);
+
 pub(super) fn convert_raw_spec(
     raw: RawSpec,
-    canonical_cases_json: String,
-    cases_hash: CasesHash,
-    canonical_roster_json: String,
-    roster_hash: RosterHash,
+    exact: &ExactJson,
+    (canonical_cases_json, cases_hash, canonical_roster_json, roster_hash): HashParts,
 ) -> Result<BuiltSpec, Vec<SpecProblem>> {
     let schemas = try_map_wire(raw.schemas, |k, v| {
         decode_type_schema(&v).map_err(|e| wire_err(&format!("schemas.{k}"), e))
     })?;
-    let protocols = try_map_wire(raw.protocols, convert_protocol)?;
+    let exact_protos = exact.get("protocols");
+    let protocols = try_map_wire(raw.protocols, |k, v| {
+        convert_protocol(k, v, exact_protos.and_then(|p| p.get(k.as_str())))
+    })?;
     let messages = try_map_wire(raw.messages, convert_message)?;
     let cases = CasesSpec::from_parts(CasesSpecParts {
         name: raw.name,
@@ -372,16 +362,17 @@ fn convert_view_policy(raw: &RawViewPolicy) -> ViewPolicy {
 }
 
 fn convert_class(raw: RawClass) -> ClassDecl {
+    let delegated_when_away = raw
+        .delegated_when_away
+        .into_iter()
+        .map(|d| DelegationDecl {
+            role: d.role.0,
+            for_role: d.for_role.0,
+        })
+        .collect();
     ClassDecl {
         authorized_roles: unwrap_vec(raw.authorized_roles),
-        delegated_when_away: raw
-            .delegated_when_away
-            .into_iter()
-            .map(|d| DelegationDecl {
-                role: d.role.0,
-                for_role: d.for_role.0,
-            })
-            .collect(),
+        delegated_when_away,
         requires: unwrap_vec(raw.requires),
         admits_impossible: raw.admits_impossible,
     }
@@ -412,26 +403,35 @@ fn convert_message(mid: &MessageKindName, raw: RawMessage) -> Result<MessageDecl
     })
 }
 
-fn convert_protocol(pname: &ProtocolName, raw: RawProtocol) -> Result<ProtocolSpec, SpecProblem> {
+fn convert_protocol(
+    pname: &ProtocolName,
+    raw: RawProtocol,
+    exact_proto: Option<&ExactJson>,
+) -> Result<ProtocolSpec, SpecProblem> {
     let ppath = format!("protocols.{pname}");
     let engine_managed_fields = raw
         .engine_managed_fields
         .into_iter()
         .map(|(k, v)| {
-            (
-                k,
-                EngineManagedFieldPolicy {
-                    default: v.default,
-                    allow_from_parent_effect: v.allow_from_parent_effect,
-                },
-            )
+            let p = EngineManagedFieldPolicy {
+                default: v.default,
+                allow_from_parent_effect: v.allow_from_parent_effect,
+            };
+            (k, p)
         })
         .collect();
+    let exact_steps = exact_proto.and_then(|p| p.get("steps")?.as_array());
     let steps = raw
         .steps
         .into_iter()
         .enumerate()
-        .map(|(idx, s)| convert_step(s, &format!("{ppath}.steps[{idx}]")))
+        .map(|(i, s)| {
+            convert_step(
+                s,
+                exact_steps.and_then(|a| a.get(i)),
+                &format!("{ppath}.steps[{i}]"),
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(ProtocolSpec {
         states: unwrap_vec(raw.states),
@@ -447,7 +447,11 @@ fn convert_protocol(pname: &ProtocolName, raw: RawProtocol) -> Result<ProtocolSp
     })
 }
 
-fn convert_step(raw: RawStep, spath: &str) -> Result<StepSpec, SpecProblem> {
+fn convert_step(
+    raw: RawStep,
+    exact_step: Option<&ExactJson>,
+    spath: &str,
+) -> Result<StepSpec, SpecProblem> {
     let needs = raw
         .needs
         .into_iter()
@@ -459,8 +463,8 @@ fn convert_step(raw: RawStep, spath: &str) -> Result<StepSpec, SpecProblem> {
         .into_iter()
         .map(convert_effect)
         .collect::<Result<Vec<_>, _>>()?;
-    let bound = raw
-        .bound
+    let bound = exact_step
+        .and_then(|s| s.get("bound"))
         .map(|b| convert_bound(b, &format!("{spath}.bound")))
         .transpose()?;
     Ok(StepSpec {
@@ -474,43 +478,52 @@ fn convert_step(raw: RawStep, spath: &str) -> Result<StepSpec, SpecProblem> {
     })
 }
 
-fn convert_bound(raw: RawBound, bpath: &str) -> Result<BoundSpec, SpecProblem> {
-    let max = parse_bound_limit(&raw.max, &format!("{bpath}.max"))?;
-    let by_field = raw
-        .by_field
+fn convert_bound(exact: &ExactJson, bpath: &str) -> Result<BoundSpec, SpecProblem> {
+    let max = parse_bound_limit(exact.get("max"), &format!("{bpath}.max"))?;
+    let on_limit = exact
+        .get("onLimit")
+        .and_then(ExactJson::as_str)
+        .ok_or_else(|| wire_err(&format!("{bpath}.onLimit"), "missing onLimit"))
+        .and_then(|s| {
+            RoleName::new(s).map_err(|e| wire_err(&format!("{bpath}.onLimit"), e.to_string()))
+        })?;
+    let by_field = exact
+        .get("byField")
         .map(|bf| -> Result<BoundByField, SpecProblem> {
+            let field = bf
+                .get("field")
+                .and_then(ExactJson::as_str)
+                .ok_or_else(|| wire_err(&format!("{bpath}.byField.field"), "missing field"))?
+                .to_owned();
             let mut values = BTreeMap::new();
-            for (k, n) in bf.values {
-                let lim = parse_bound_limit(&n, &format!("{bpath}.byField.values.{k}"))?;
-                values.insert(k, lim);
+            if let Some(map) = bf.get("values").and_then(ExactJson::as_object) {
+                for (k, v) in map {
+                    let lim = parse_bound_limit(Some(v), &format!("{bpath}.byField.values.{k}"))?;
+                    values.insert(k.clone(), lim);
+                }
             }
-            Ok(BoundByField {
-                field: bf.field,
-                values,
-            })
+            Ok(BoundByField { field, values })
         })
         .transpose()?;
     Ok(BoundSpec {
         max,
         by_field,
-        on_limit: raw.on_limit.0,
+        on_limit,
     })
 }
 
-fn parse_bound_limit(num: &Number, path: &str) -> Result<BoundLimit, SpecProblem> {
-    if let Some(u) = json_number_u64(num) {
+fn parse_bound_limit(raw: Option<&ExactJson>, path: &str) -> Result<BoundLimit, SpecProblem> {
+    let err = || wire_err(path, "bound must be a positive integer");
+    let num = raw.and_then(ExactJson::as_number).ok_or_else(err)?;
+    let int = JsonInteger::from_number(num).ok_or_else(err)?;
+    if let Some(u) = int.to_u64() {
         return NonZeroU64::new(u)
             .map(BoundLimit::U64)
             .ok_or_else(|| wire_err(path, "bound must be >= 1"));
     }
-    if num
-        .as_f64()
-        .is_some_and(|f| f.is_finite() && f >= 1.0 && f.fract() == 0.0)
-    {
-        Ok(BoundLimit::ExceedsU64(num.to_string()))
-    } else {
-        Err(wire_err(path, "bound must be a positive integer"))
-    }
+    int.is_positive()
+        .then(|| BoundLimit::ExceedsU64(num.as_str().to_owned()))
+        .ok_or_else(err)
 }
 
 fn convert_arg(raw: RawArgValue) -> ArgValue {
@@ -579,15 +592,14 @@ fn convert_auth(
     allowed: Vec<Wire<ClassName>>,
     npath: &str,
 ) -> Result<NeedSpec, SpecProblem> {
-    if let Some(c) = class {
-        return Ok(NeedSpec::Authorization(AuthorizationTarget::Fixed(c.0)));
-    }
-    Ok(NeedSpec::Authorization(
-        AuthorizationTarget::FromCaseField {
+    let target = match class {
+        Some(c) => AuthorizationTarget::Fixed(c.0),
+        None => AuthorizationTarget::FromCaseField {
             field: field.ok_or_else(|| wire_err(npath, "missing classFromCaseField"))?,
             allowed_classes: unwrap_vec(allowed),
         },
-    ))
+    };
+    Ok(NeedSpec::Authorization(target))
 }
 
 fn convert_child_cond(
@@ -597,12 +609,9 @@ fn convert_child_cond(
 ) -> Result<ChildrenCondition, SpecProblem> {
     match cond {
         "ended" => Ok(ChildrenCondition::Ended),
-        "state" => state.map(|s| ChildrenCondition::State(s.0)).ok_or_else(|| {
-            wire_err(
-                &format!("{npath}.state"),
-                "children condition \"state\" requires field \"state\"",
-            )
-        }),
+        "state" => state
+            .map(|s| ChildrenCondition::State(s.0))
+            .ok_or_else(|| wire_err(&format!("{npath}.state"), "children state required")),
         other => Err(wire_err(
             &format!("{npath}.condition"),
             format!("invalid children condition {other:?}"),
@@ -618,7 +627,24 @@ fn convert_effect(raw: RawEffect) -> Result<EffectSpec, SpecProblem> {
             from_answer_field,
             value,
             value_map,
-        } => convert_record_data(&mode, target_field, from_answer_field, value, value_map),
+        } => {
+            let mode = if mode == "append" {
+                RecordMode::Append
+            } else {
+                RecordMode::Set
+            };
+            let source = match (from_answer_field, value, value_map) {
+                (Some(f), _, _) => RecordDataSource::FromAnswerField(f),
+                (_, Some(v), _) => RecordDataSource::Value(convert_arg(v)),
+                (_, _, Some(m)) => RecordDataSource::ValueMap(convert_args(m)),
+                (None, None, None) => return Err(wire_err("", "missing record-data source")),
+            };
+            Ok(EffectSpec::RecordData {
+                mode,
+                target_field,
+                source,
+            })
+        }
         RawEffect::OpenChild {
             protocol,
             for_role,
@@ -644,34 +670,6 @@ fn convert_effect(raw: RawEffect) -> Result<EffectSpec, SpecProblem> {
             args: convert_args(args),
         }),
     }
-}
-
-fn convert_record_data(
-    mode: &str,
-    target_field: String,
-    from_answer_field: Option<String>,
-    value: Option<RawArgValue>,
-    value_map: Option<BTreeMap<String, RawArgValue>>,
-) -> Result<EffectSpec, SpecProblem> {
-    let mode = if mode == "append" {
-        RecordMode::Append
-    } else {
-        RecordMode::Set
-    };
-    let source = if let Some(field) = from_answer_field {
-        RecordDataSource::FromAnswerField(field)
-    } else if let Some(val) = value {
-        RecordDataSource::Value(convert_arg(val))
-    } else if let Some(map) = value_map {
-        RecordDataSource::ValueMap(convert_args(map))
-    } else {
-        return Err(wire_err("", "missing record-data source"));
-    };
-    Ok(EffectSpec::RecordData {
-        mode,
-        target_field,
-        source,
-    })
 }
 
 fn convert_effort(effort: &str) -> EffortLevel {
