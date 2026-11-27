@@ -162,7 +162,7 @@ mod tests {
             "spec": future_spec,
             "steps": [
                 { "input": { "kind": "open", "protocol": "release", "data": { "version": "1.0.0" }, "as": "r1" } },
-                { "input": { "kind": "bind-seat", "role": "owner", "case": "$r1", "as": "s1" } },
+                { "input": { "kind": "bind-seat", "binding": "case", "role": "owner", "case": "$r1", "as": "s1" } },
                 { "input": { "kind": "answer", "case": "$r1", "seat": "$s1", "payload": {} } },
                 { "input": { "kind": "guild.config-check", "target": "demo" } }
             ]

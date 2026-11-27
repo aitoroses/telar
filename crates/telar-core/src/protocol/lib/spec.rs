@@ -182,11 +182,18 @@ pub enum RecordMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordDataSource {
+    FromAnswerField(String),
+    Value(ArgValue),
+    ValueMap(BTreeMap<String, ArgValue>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EffectSpec {
     RecordData {
         mode: RecordMode,
         target_field: String,
-        from_answer_field: String,
+        source: RecordDataSource,
     },
     OpenChild {
         protocol: ProtocolName,
@@ -235,6 +242,8 @@ pub struct ProtocolSpec {
     pub start: StateName,
     pub final_states: Vec<StateName>,
     pub data_schema: SchemaName,
+    pub open_data: Option<SchemaName>,
+    pub engine_managed_fields: BTreeMap<String, Value>,
     pub predecessor_field: Option<String>,
     pub role_views: BTreeMap<RoleName, ViewPolicy>,
     pub children: Vec<ProtocolName>,

@@ -330,6 +330,8 @@ const PROTOCOL_KEYS: &[&str] = &[
     "start",
     "final",
     "data",
+    "openData",
+    "engineManagedFields",
     "predecessorField",
     "roleViews",
     "children",
@@ -355,6 +357,8 @@ fn admit_single_protocol(
         .as_ref()
         .map_or_default(|fs| fs.iter().cloned().collect());
     let data_schema = require_schema_ref(obj, "data", path, symbols.schemas, problems);
+    let open_data = parse_optional_schema_ref(obj, "openData", path, symbols.schemas, problems);
+    let engine_managed_fields = parse_engine_managed_fields(obj, path, problems);
     let predecessor_field = parse_predecessor_field(obj, path, problems).ok();
     let role_views = parse_role_views(obj, path, symbols.roles, problems);
     let children = parse_children_list(obj, path, symbols.protocol_names, problems);
@@ -376,11 +380,74 @@ fn admit_single_protocol(
         start: start?,
         final_states: final_states?,
         data_schema: data_schema?,
+        open_data: open_data.ok()?,
+        engine_managed_fields: engine_managed_fields?,
         predecessor_field: predecessor_field?,
         role_views: role_views?,
         children: children?,
         steps: steps?,
     })
+}
+
+fn parse_optional_schema_ref(
+    obj: &Map<String, Value>,
+    key: &str,
+    path: &str,
+    schemas: &BTreeMap<SchemaName, TypeSchema>,
+    problems: &mut Vec<SpecProblem>,
+) -> Result<Option<SchemaName>, ()> {
+    if !obj.contains_key(key) {
+        return Ok(None);
+    }
+    require_schema_ref(obj, key, path, schemas, problems)
+        .map(Some)
+        .ok_or(())
+}
+
+fn parse_engine_managed_fields(
+    obj: &Map<String, Value>,
+    path: &str,
+    problems: &mut Vec<SpecProblem>,
+) -> Option<BTreeMap<String, Value>> {
+    let Some(raw) = obj.get("engineManagedFields") else {
+        return Some(BTreeMap::new());
+    };
+    let epath = path_join(path, "engineManagedFields");
+    let Some(map) = raw.as_object() else {
+        problems.push(SpecProblem::schema(&epath, "expected object"));
+        return None;
+    };
+    let mut out = BTreeMap::new();
+    let mut all_ok = true;
+    for (field, val) in map {
+        let fpath = path_join(&epath, field);
+        let Some(entry) = val.as_object() else {
+            problems.push(SpecProblem::schema(&fpath, "expected field policy object"));
+            all_ok = false;
+            continue;
+        };
+        let keys_ok = reject_unknown_keys(
+            entry,
+            &["default", "allowFromParentEffect"],
+            &fpath,
+            problems,
+        );
+        let flag_ok = entry
+            .get("allowFromParentEffect")
+            .is_none_or(Value::is_boolean);
+        if !flag_ok {
+            problems.push(SpecProblem::schema(
+                &path_join(&fpath, "allowFromParentEffect"),
+                "expected boolean",
+            ));
+        }
+        if keys_ok && flag_ok {
+            out.insert(field.clone(), val.clone());
+        } else {
+            all_ok = false;
+        }
+    }
+    all_ok.then_some(out)
 }
 
 fn parse_protocol_steps(

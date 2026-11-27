@@ -487,14 +487,7 @@ fn validate_deferred_core_input(
 ) {
     let (kind, path) = kind_and_path;
     match kind {
-        "bind-seat" => {
-            check_unknown_keys(obj, &["kind", "role", "case", "scope", "as"], path, issues);
-            require_role(obj, "role", path, spec, issues);
-            require_case_alias_field(obj, "case", path, aliases, issues);
-            if let Some(alias) = require_non_empty(obj, "as", path, issues) {
-                aliases.bind_seat(&alias, &join(path, "as"), issues);
-            }
-        }
+        "bind-seat" => validate_bind_seat_input(obj, path, spec, aliases, issues),
         "close-seat" => {
             check_unknown_keys(obj, &["kind", "seat"], path, issues);
             check_seat_alias_field(obj, "seat", path, aliases, issues);
@@ -528,6 +521,46 @@ fn validate_deferred_core_input(
             }
         }
         _ => {}
+    }
+}
+
+fn validate_bind_seat_input(
+    obj: &Map<String, Value>,
+    path: &str,
+    spec: Option<&InstallationSpec>,
+    aliases: &mut AliasTracker,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    require_role(obj, "role", path, spec, issues);
+    match obj.get("binding").and_then(Value::as_str) {
+        Some("case") => {
+            check_unknown_keys(
+                obj,
+                &["kind", "binding", "role", "case", "as"],
+                path,
+                issues,
+            );
+            require_case_alias_field(obj, "case", path, aliases, issues);
+        }
+        Some("scope") => {
+            check_unknown_keys(
+                obj,
+                &["kind", "binding", "role", "scope", "as"],
+                path,
+                issues,
+            );
+            require_non_empty(obj, "scope", path, issues);
+        }
+        Some("all") => {
+            check_unknown_keys(obj, &["kind", "binding", "role", "as"], path, issues);
+        }
+        _ => issues.push(ValidationIssue::new(
+            &join(path, "binding"),
+            "binding must be case, scope, or all",
+        )),
+    }
+    if let Some(alias) = require_non_empty(obj, "as", path, issues) {
+        aliases.bind_seat(&alias, &join(path, "as"), issues);
     }
 }
 

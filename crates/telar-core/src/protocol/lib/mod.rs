@@ -20,6 +20,7 @@ pub use self::schema::{
 pub use self::spec::{
     AckDecl, ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundSpec, CasesSpec,
     CheckDecl, ChildrenCondition, ClassDecl, DelegationDecl, EffectSpec, EffortLevel,
-    InstallationSpec, MessageDecl, NeedSpec, ProtocolSpec, RecordMode, RosterSpec, SeatBinding,
-    SpecProblem, SpecProblemKind, SpecVersion, StepSpec, StoredInstallationSpec,
+    InstallationSpec, MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode,
+    RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, SpecVersion, StepSpec,
+    StoredInstallationSpec,
 };

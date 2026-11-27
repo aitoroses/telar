@@ -77,6 +77,20 @@ fn preflight_protocol(
     proto: &ProtocolSpec,
     out: &mut Vec<UnsupportedFeature>,
 ) {
+    if proto.open_data.is_some() {
+        out.push(UnsupportedFeature::new(
+            format!("spec.protocols.{pname}.openData"),
+            "protocol.openData",
+            "openData guards are outside T2 (belongs to T5a)",
+        ));
+    }
+    if !proto.engine_managed_fields.is_empty() {
+        out.push(UnsupportedFeature::new(
+            format!("spec.protocols.{pname}.engineManagedFields"),
+            "protocol.engineManagedFields",
+            "engineManagedFields are outside T2 (belongs to T5a)",
+        ));
+    }
     if !proto.role_views.is_empty() {
         out.push(UnsupportedFeature::new(
             format!("spec.protocols.{pname}.roleViews"),

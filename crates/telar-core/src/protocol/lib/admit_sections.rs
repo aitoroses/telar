@@ -982,7 +982,14 @@ fn parse_record_data_effect(
 ) -> Option<EffectSpec> {
     let keys_ok = reject_unknown_keys(
         obj,
-        &["kind", "mode", "targetField", "fromAnswerField"],
+        &[
+            "kind",
+            "mode",
+            "targetField",
+            "fromAnswerField",
+            "value",
+            "valueMap",
+        ],
         path,
         problems,
     );
@@ -998,15 +1005,43 @@ fn parse_record_data_effect(
         }
     };
     let target = require_non_empty_str(obj, "targetField", path, problems);
-    let source = require_non_empty_str(obj, "fromAnswerField", path, problems);
+    let source = parse_record_data_source(obj, path, problems);
     if !keys_ok {
         return None;
     }
     Some(EffectSpec::RecordData {
         mode: mode?,
         target_field: target?,
-        from_answer_field: source?,
+        source: source?,
     })
+}
+
+fn parse_record_data_source(
+    obj: &Map<String, Value>,
+    path: &str,
+    problems: &mut Vec<SpecProblem>,
+) -> Option<super::spec::RecordDataSource> {
+    let count = usize::from(obj.contains_key("fromAnswerField"))
+        .saturating_add(usize::from(obj.contains_key("value")))
+        .saturating_add(usize::from(obj.contains_key("valueMap")));
+    if count != 1 {
+        problems.push(SpecProblem::schema(
+            path,
+            "record-data requires exactly one of fromAnswerField, value, or valueMap",
+        ));
+        return None;
+    }
+    if obj.contains_key("fromAnswerField") {
+        return require_non_empty_str(obj, "fromAnswerField", path, problems)
+            .map(super::spec::RecordDataSource::FromAnswerField);
+    }
+    if let Some(raw_val) = obj.get("value") {
+        return parse_arg_value(raw_val, &path_join(path, "value"), problems)
+            .map(super::spec::RecordDataSource::Value);
+    }
+    obj.get("valueMap")
+        .and_then(|raw_map| parse_arg_map(raw_map, &path_join(path, "valueMap"), problems))
+        .map(super::spec::RecordDataSource::ValueMap)
 }
 
 const OPEN_CHILD_KEYS: &[&str] = &[
