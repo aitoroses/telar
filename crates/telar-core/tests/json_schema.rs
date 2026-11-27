@@ -1,0 +1,168 @@
+#[cfg(test)]
+mod tests {
+    use core::str::FromStr;
+    use serde_json::{Value, json};
+    use telar_core::protocol::{
+        ExactJson, JsonInteger, JsonSchemaError, PatternMatcher, is_identifier, parse_exact_json,
+        parse_strict_json, validate_json_schema, validate_json_schema_with_patterns,
+    };
+
+    const SPEC_SCHEMA_JSON: &str = include_str!("../../../docs/design/telar.spec.v1.schema.json");
+    const SCENARIO_SCHEMA_JSON: &str =
+        include_str!("../../../docs/design/telar.scenario.v1.schema.json");
+    const GATED_SPEC_JSON: &str =
+        include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
+    const GATED_SCENARIO_JSON: &str =
+        include_str!("../../../docs/design/examples/t2-gated-check.scenario.json");
+    const VECTORS_JSON: &str = include_str!("../../../docs/design/examples/t2-spec-vectors.json");
+
+    fn is_scenario_id(value: &str) -> bool {
+        let mut bytes = value.bytes();
+        let Some(first) = bytes.next() else {
+            return false;
+        };
+        (first.is_ascii_lowercase() || first.is_ascii_digit())
+            && bytes.all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'/' | b'_' | b'.' | b'-')
+            })
+    }
+
+    fn is_namespaced_kind(value: &str) -> bool {
+        value
+            .split_once('.')
+            .is_some_and(|(ns, rest)| is_identifier(ns) && is_identifier(rest))
+    }
+
+    fn validate_scenario(value: &ExactJson) -> Vec<JsonSchemaError> {
+        let spec_schema = parse_strict_json(SPEC_SCHEMA_JSON).unwrap();
+        let scenario_schema = parse_strict_json(SCENARIO_SCHEMA_JSON).unwrap();
+        let externals = [("./telar.spec.v1.schema.json", &spec_schema)];
+        let patterns: [(&str, PatternMatcher); 2] = [
+            ("^[a-z0-9][a-z0-9/_.-]*$", is_scenario_id),
+            ("^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$", is_namespaced_kind),
+        ];
+        validate_json_schema_with_patterns(&scenario_schema, &externals, &patterns, value)
+    }
+
+    fn exact(value: &Value) -> ExactJson {
+        parse_exact_json(&value.to_string()).unwrap()
+    }
+
+    #[test]
+    fn published_schemas_validate_examples_and_catch_f5_b2_and_pattern() {
+        let spec_schema = parse_strict_json(SPEC_SCHEMA_JSON).unwrap();
+        let gated_spec = parse_exact_json(GATED_SPEC_JSON).unwrap();
+        assert_eq!(validate_json_schema(&spec_schema, &[], &gated_spec), vec![]);
+
+        let gated_scenario = parse_exact_json(GATED_SCENARIO_JSON).unwrap();
+        assert_eq!(validate_scenario(&gated_scenario), vec![]);
+
+        let vectors = parse_exact_json(VECTORS_JSON).unwrap();
+        let rejected = &vectors
+            .get("rejectedAdmissionVectors")
+            .unwrap()
+            .as_array()
+            .unwrap()[0]
+            .get("spec")
+            .unwrap();
+        let spec_errs = validate_json_schema(&spec_schema, &[], rejected);
+        assert!(
+            spec_errs
+                .iter()
+                .any(|e| e.path == "schemas.release-data.fields.version.schema.pattern"),
+            "got: {spec_errs:?}"
+        );
+
+        let mut bad_world = parse_strict_json(GATED_SCENARIO_JSON).unwrap();
+        bad_world["world"] =
+            json!({ "checks": { "release.ci-green": { "default": "not-a-boolean" } } });
+        let world_errs = validate_scenario(&exact(&bad_world));
+        assert!(
+            world_errs
+                .iter()
+                .any(|e| e.path == "world.checks.release.ci-green.default"),
+            "got: {world_errs:?}"
+        );
+
+        let mut bad_expect = parse_strict_json(GATED_SCENARIO_JSON).unwrap();
+        bad_expect["steps"][0]["expect"] = json!({
+            "debts": 123,
+            "extensions": { "guild.configErrors": [] },
+            "world": { "calls": false }
+        });
+        let exp_errs = validate_scenario(&exact(&bad_expect));
+        assert!(exp_errs.iter().any(|e| e.path == "steps[0].expect.debts"));
+        assert!(
+            exp_errs
+                .iter()
+                .any(|e| e.path == "steps[0].expect.extensions.guild.configErrors")
+        );
+        assert!(
+            exp_errs
+                .iter()
+                .any(|e| e.path == "steps[0].expect.world.calls")
+        );
+    }
+
+    #[test]
+    fn array_valued_type_and_const_branch_scoring_and_integer_conversion() {
+        let spec_schema = parse_strict_json(SPEC_SCHEMA_JSON).unwrap();
+        let mut bad_lit = parse_strict_json(GATED_SPEC_JSON).unwrap();
+        bad_lit["schemas"]["bad-lit"] = json!({ "kind": "literal", "value": null });
+        let errs = validate_json_schema(&spec_schema, &[], &exact(&bad_lit));
+        assert!(
+            errs.iter().any(|e| e.path == "schemas.bad-lit.value"),
+            "got: {errs:?}"
+        );
+
+        let mut bad_scope_seat = parse_strict_json(GATED_SCENARIO_JSON).unwrap();
+        bad_scope_seat["steps"] = json!([{
+            "input": { "kind": "bind-seat", "binding": "scope", "role": "owner", "as": "s1" }
+        }]);
+        let scope_errs = validate_scenario(&exact(&bad_scope_seat));
+        assert!(
+            scope_errs.iter().any(|e| e.path == "steps[0].input.scope"),
+            "got: {scope_errs:?}"
+        );
+    }
+
+    #[test]
+    fn f12_exact_json_integer_rejects_inexact_floats_at_field_paths() {
+        for (raw, want) in [
+            ("5000", Some(5000)),
+            ("5000.0", Some(5000)),
+            ("2.0", Some(2)),
+            ("0.0", Some(0)),
+            ("-0.0", Some(0)),
+            ("1.5e1", Some(15)),
+            ("100e-2", Some(1)),
+            ("4294967296", Some(4_294_967_296)),
+            ("18446744073709551615.0", Some(u64::MAX)),
+            ("-1", None),
+            ("1e25", None),
+        ] {
+            assert_eq!(JsonInteger::from_str(raw).unwrap().to_u64(), want, "{raw}");
+        }
+        assert!(JsonInteger::from_str("1e25").unwrap().is_positive());
+        assert!(!JsonInteger::from_str("-1").unwrap().is_positive());
+        for non_int in [
+            "1.5",
+            "1.00000000000000001",
+            "0.99999999999999999",
+            "1e-400",
+            "100e-3",
+        ] {
+            assert!(JsonInteger::from_str(non_int).is_err(), "{non_int}");
+        }
+        let non_int_clock = GATED_SCENARIO_JSON.replace("5000", "0.99999999999999999");
+        let clock_errs = validate_scenario(&parse_exact_json(&non_int_clock).unwrap());
+        assert!(
+            clock_errs
+                .iter()
+                .any(|e| e.path == "steps[3].input.advanceMs"),
+            "got: {clock_errs:?}"
+        );
+    }
+}
