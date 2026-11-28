@@ -404,6 +404,33 @@ pub(super) fn apply_step_taken_t5a(
     Ok(())
 }
 
+pub(super) fn select_message_step<'a>(
+    table: &CaseTable,
+    proto: &'a ProtocolSpec,
+    rec: &CaseRecord,
+    inputs: NeedInputs<'_>,
+) -> Option<&'a StepSpec> {
+    let mut locked_match = None;
+    for step in proto.steps.iter().filter(|s| {
+        s.from == rec.snapshot.state && !(proto.is_final(&s.to) && has_open_children(table, rec))
+    }) {
+        if !matches!(
+            eval_step_needs(proto, step, table, &rec.snapshot.id, inputs),
+            Ok(Some(u)) if u.0 & USED_MSG != 0
+        ) {
+            continue;
+        }
+        if !step
+            .bound_key()
+            .is_some_and(|k| rec.locked_bounds.contains(&k))
+        {
+            return Some(step);
+        }
+        locked_match.get_or_insert(step);
+    }
+    locked_match
+}
+
 fn verify_first_message_step(
     proto: &ProtocolSpec,
     step_spec: &StepSpec,
@@ -419,13 +446,7 @@ fn verify_first_message_step(
         auth: inputs.auth,
         message: inputs.message,
     };
-    let first = proto.steps.iter().find(|s| {
-        s.from == step_spec.from
-            && !step_bound_blocked(rec, s)
-            && !(proto.is_final(&s.to) && has_open_children(table, rec))
-            && matches!(eval_step_needs(proto, s, table, case_id, mi), Ok(Some(u)) if u.0 & USED_MSG != 0)
-    });
-    if first.map(|s| &s.name) != Some(&step_spec.name) {
+    if select_message_step(table, proto, rec, mi).map(|s| &s.name) != Some(&step_spec.name) {
         return Err(ReplayError::UnjustifiedTransition {
             case_id: case_id.as_str().to_owned(),
             step: step_spec.name.as_str().to_owned(),
