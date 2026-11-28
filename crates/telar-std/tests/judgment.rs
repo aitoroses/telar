@@ -78,4 +78,30 @@ mod tests {
         assert!(ladder(0, 0.5, &json!({"kind": "stop"})).is_err());
         assert!(ladder(0, 0.5, &json!({"kind": "settle"})).is_err());
     }
+
+    fn admit(id: &str, literals: &Value) -> Result<(), String> {
+        let parsed = parse_exact_json(&literals.to_string()).map_err(|e| e.to_string())?;
+        let map: DataMap = parsed.as_object().cloned().ok_or("not an object")?;
+        let id = EvaluatorId::new(id).map_err(|e| e.to_string())?;
+        registry().admit_literals(&id, &map)
+    }
+
+    #[test]
+    fn a_ladder_needs_one_threshold_per_non_final_rung_at_admission() {
+        let id = "telar.std/ladder/1";
+        let with = |count: u32, thresholds: Value| {
+            admit(
+                id,
+                &json!({"rungCount": count, "params": {"thresholds": thresholds}}),
+            )
+        };
+        assert_eq!(with(3, json!([0.9, 0.8])), Ok(()));
+        assert_eq!(with(1, json!([])), Ok(()));
+        let short = with(3, json!([0.9])).unwrap_err();
+        assert!(short.contains("2 thresholds"), "{short}");
+        assert!(with(3, json!([])).is_err());
+        assert!(with(2, json!("x")).is_err());
+        assert_eq!(admit(id, &json!({})), Ok(()));
+        assert_eq!(admit("telar.std/compare/1", &json!({"op": "gt"})), Ok(()));
+    }
 }

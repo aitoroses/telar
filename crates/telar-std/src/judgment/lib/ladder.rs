@@ -27,6 +27,26 @@ impl CheckEvaluator for LadderEvaluator {
             Evaluation::fail(None)
         })
     }
+
+    fn admit_literals(&self, _id: &EvaluatorId, literals: &DataMap) -> Result<(), String> {
+        let (Some(count), Some(params)) = (literals.get("rungCount"), literals.get("params"))
+        else {
+            return Ok(());
+        };
+        let count = index(count, "rungCount")?;
+        let given = params
+            .get("thresholds")
+            .and_then(ExactJson::as_array)
+            .ok_or_else(|| String::from("params.thresholds must be an array"))?
+            .len();
+        let need = count.saturating_sub(1);
+        if given < need {
+            return Err(format!(
+                "a {count}-rung ladder needs {need} thresholds in params.thresholds, got {given}"
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn arg<'a>(args: &'a DataMap, name: &str) -> Result<&'a ExactJson, String> {
