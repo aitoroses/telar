@@ -1,4 +1,5 @@
 use super::preflight::{UnsupportedFeature, preflight};
+use super::t5a::{check_t5a_expects, resolve_step_binds, run_t5a_input, verify_t5a_replay};
 use crate::loader::{
     AwaitedCheckExpect, LoadedScenario, ResultExpect, ScenarioInput, ScenarioStep, StepExpect,
     TrailExpect, TrailScope, ValidationIssue, WorldExpect,
@@ -7,7 +8,7 @@ use crate::matcher::{entry_to_match_value, matches_subset, substitute_aliases};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use telar_core::case::{AwaitedCheck, CaseSnapshot, Engine, EngineError, replay_from_store};
-use telar_core::protocol::{CaseId, DataMap, ProtocolName, ValidatorRegistry, canonicalize_json};
+use telar_core::protocol::{CaseId, DataMap, ValidatorRegistry, canonicalize_json};
 use telar_core::trail::{Entry, TrailStore};
 use telar_core::world::ManualClock;
 use telar_powers::files::FilesPower;
@@ -21,7 +22,11 @@ pub struct ScenarioFailure {
 }
 
 impl ScenarioFailure {
-    fn new(step_index: usize, check: impl Into<String>, message: impl Into<String>) -> Self {
+    pub(super) fn new(
+        step_index: usize,
+        check: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             step_index,
             check: check.into(),
@@ -44,7 +49,7 @@ pub enum ScenarioOutcome {
     Invalid { errors: Vec<ValidationIssue> },
 }
 
-struct StepResult {
+pub(super) struct StepResult {
     ok: bool,
     code: Option<String>,
     reason: Option<String>,
@@ -52,7 +57,7 @@ struct StepResult {
 }
 
 impl StepResult {
-    const fn ok(entries: Vec<Entry>) -> Self {
+    pub(super) const fn ok(entries: Vec<Entry>) -> Self {
         Self {
             ok: true,
             code: None,
@@ -61,16 +66,28 @@ impl StepResult {
         }
     }
 
-    fn err(err: &EngineError) -> Self {
+    pub(super) fn err(err: &EngineError) -> Self {
+        let entries = if let EngineError::BoundReached { entries, .. } = err {
+            entries.clone()
+        } else {
+            Vec::new()
+        };
         Self {
             ok: false,
             code: Some(err.code().to_owned()),
             reason: Some(err.to_string()),
-            entries: Vec::new(),
+            entries,
         }
     }
 
-    fn custom_err(code: &str, reason: impl Into<String>) -> Self {
+    pub(super) fn from_res(res: Result<Vec<Entry>, EngineError>) -> Self {
+        match res {
+            Ok(entries) => Self::ok(entries),
+            Err(err) => Self::err(&err),
+        }
+    }
+
+    pub(super) fn custom_err(code: &str, reason: impl Into<String>) -> Self {
         Self {
             ok: false,
             code: Some(code.to_owned()),
@@ -103,12 +120,7 @@ pub fn run_loaded_scenario_in_memory(
         Ok(res) => res,
         Err(outcome) => return outcome,
     };
-    verify_replay(
-        engine.store(),
-        engine.validators(),
-        &live_snapshots,
-        steps_run,
-    )
+    verify_replay(engine.store(), &engine, &live_snapshots, steps_run)
 }
 
 #[must_use]
@@ -136,7 +148,6 @@ pub fn run_loaded_scenario_with_trail(
         Ok(res) => res,
         Err(outcome) => return outcome,
     };
-    let validators = engine.into_validators();
     let reopened = match open_existing_granted_store(files, trail_relative_path) {
         Ok(s) => s,
         Err(detail) => {
@@ -145,7 +156,7 @@ pub fn run_loaded_scenario_with_trail(
             };
         }
     };
-    verify_replay(&reopened, &validators, &live_snapshots, steps_run)
+    verify_replay(&reopened, &engine, &live_snapshots, steps_run)
 }
 
 fn open_granted_store(
@@ -192,6 +203,16 @@ fn execute_steps(
     let mut all_entries: Vec<Entry> = Vec::new();
     for (idx, step) in scenario.steps.iter().enumerate() {
         let result = run_single_input(&mut engine, &step.input, &mut aliases);
+        if result.ok && !step.binds.is_empty() {
+            let unresolved = resolve_step_binds(&step.binds, &result.entries, &mut aliases);
+            if !unresolved.is_empty() {
+                let failures = unresolved
+                    .into_iter()
+                    .map(|(n, msg)| ScenarioFailure::new(idx, format!("bind.{n}"), msg))
+                    .collect();
+                return Err(ScenarioOutcome::Failed { failures });
+            }
+        }
         all_entries.extend(result.entries.iter().cloned());
         let view = RunView {
             engine: &engine,
@@ -218,13 +239,10 @@ fn run_single_input(
     input: &ScenarioInput,
     aliases: &mut BTreeMap<String, String>,
 ) -> StepResult {
+    if let Some(res) = run_t5a_input(engine, input, aliases) {
+        return res;
+    }
     match input {
-        ScenarioInput::Open {
-            protocol,
-            data,
-            alias,
-            ..
-        } => run_open_input(engine, protocol, data, alias.as_deref(), aliases),
         ScenarioInput::CheckEvent {
             check,
             args,
@@ -248,35 +266,17 @@ fn run_single_input(
         ScenarioInput::Cancel { case_alias, reason } => {
             run_cancel_input(engine, case_alias, reason, aliases)
         }
-        ScenarioInput::BindSeat { .. }
+        ScenarioInput::Unsupported { kind } => {
+            StepResult::custom_err("UNSUPPORTED", format!("unsupported input {kind}"))
+        }
+        ScenarioInput::Open { .. }
+        | ScenarioInput::BindSeat { .. }
         | ScenarioInput::CloseSeat { .. }
         | ScenarioInput::RoleAvailability { .. }
         | ScenarioInput::Answer { .. }
         | ScenarioInput::Message { .. } => {
-            StepResult::custom_err("UNSUPPORTED", "T5a runner execution lands in the next PR")
+            StepResult::custom_err("UNSUPPORTED", "handled by run_t5a_input")
         }
-        ScenarioInput::Unsupported { kind } => {
-            StepResult::custom_err("UNSUPPORTED", format!("unsupported input {kind}"))
-        }
-    }
-}
-
-fn run_open_input(
-    engine: &mut Engine<SqliteTrailStore, ManualClock>,
-    protocol: &ProtocolName,
-    data: &DataMap,
-    alias: Option<&str>,
-    aliases: &mut BTreeMap<String, String>,
-) -> StepResult {
-    let resolved = substitute_data_map(data, aliases);
-    match engine.open_case(protocol, resolved) {
-        Ok(opened) => {
-            if let Some(name) = alias {
-                aliases.insert(name.to_owned(), opened.case_id.as_str().to_owned());
-            }
-            StepResult::ok(opened.entries)
-        }
-        Err(err) => StepResult::err(&err),
     }
 }
 
@@ -322,6 +322,7 @@ fn check_step_expect(
     };
     check_result_expect(idx, expect.result.as_ref(), result, &mut failures);
     check_case_expectations(idx, expect, view.engine, view.aliases, &mut failures);
+    check_t5a_expects(idx, expect, view.engine, view.aliases, &mut failures);
     if let Some(world_exp) = &expect.world {
         check_world_expect(
             idx,
@@ -574,11 +575,11 @@ fn check_trail_sequence(
 
 fn verify_replay(
     store: &dyn TrailStore,
-    validators: &ValidatorRegistry,
+    engine: &Engine<SqliteTrailStore, ManualClock>,
     live: &BTreeMap<CaseId, CaseSnapshot>,
     steps_run: usize,
 ) -> ScenarioOutcome {
-    let replayed = match replay_from_store(store, validators) {
+    let replayed = match replay_from_store(store, engine.validators()) {
         Ok(world) => world,
         Err(err) => {
             return ScenarioOutcome::ReplayMismatch {
@@ -607,6 +608,7 @@ fn verify_replay(
             });
         }
     }
+    verify_t5a_replay(engine, &replayed, &mut diffs);
     if diffs.is_empty() {
         ScenarioOutcome::Passed { steps_run }
     } else {
@@ -614,19 +616,22 @@ fn verify_replay(
     }
 }
 
-fn resolve_case_alias(alias_ref: &str, aliases: &BTreeMap<String, String>) -> Option<CaseId> {
+pub(super) fn resolve_case_alias(
+    alias_ref: &str,
+    aliases: &BTreeMap<String, String>,
+) -> Option<CaseId> {
     let name = alias_ref.strip_prefix('$')?;
     let raw_id = aliases.get(name)?;
     CaseId::new(raw_id).ok()
 }
 
-fn substitute_data_map(data: &DataMap, aliases: &BTreeMap<String, String>) -> DataMap {
+pub(super) fn substitute_data_map(data: &DataMap, aliases: &BTreeMap<String, String>) -> DataMap {
     data.iter()
         .map(|(k, v)| (k.clone(), substitute_aliases(v, aliases)))
         .collect()
 }
 
-fn data_map_value(data: &DataMap) -> Value {
+pub(super) fn data_map_value(data: &DataMap) -> Value {
     let mut map = Map::new();
     for (k, v) in data {
         map.insert(k.clone(), v.clone());

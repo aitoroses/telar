@@ -1,0 +1,568 @@
+use super::exec::{
+    ReplayDiff, ScenarioFailure, StepResult, data_map_value, resolve_case_alias,
+    substitute_data_map,
+};
+use crate::loader::{
+    DebtExpect, ScenarioInput, ScenarioSeatBinding, SeatDebtExpect, StepBind, StepExpect,
+    ViewExpect,
+};
+use crate::matcher::{matches_subset, substitute_aliases};
+use std::collections::BTreeMap;
+use telar_core::case::{
+    DebtReason, Engine, OpenCaseRequest, OpenDebt, ReplayedWorld, SendMessageRequest,
+};
+use telar_core::protocol::{CaseId, DataMap, MessageKindName, RoleName};
+use telar_core::seat::{SeatBinding, SeatId, SeatView};
+use telar_core::trail::{Entry, Fact};
+use telar_core::world::ManualClock;
+use telar_store::sqlite::SqliteTrailStore;
+
+type LiveEngine = Engine<SqliteTrailStore, ManualClock>;
+type Aliases = BTreeMap<String, String>;
+
+fn push_fail(
+    failures: &mut Vec<ScenarioFailure>,
+    idx: usize,
+    check: String,
+    msg: impl Into<String>,
+) {
+    failures.push(ScenarioFailure::new(idx, check, msg));
+}
+
+pub(super) fn resolve_seat_alias(alias_ref: &str, aliases: &Aliases) -> Option<SeatId> {
+    SeatId::new(aliases.get(alias_ref.strip_prefix('$')?)?).ok()
+}
+
+pub(super) fn run_t5a_input(
+    engine: &mut LiveEngine,
+    input: &ScenarioInput,
+    aliases: &mut Aliases,
+) -> Option<StepResult> {
+    match input {
+        ScenarioInput::Open { .. } => Some(run_open_t5a(engine, input, aliases)),
+        ScenarioInput::BindSeat {
+            role,
+            binding,
+            alias,
+        } => Some(run_bind_seat(engine, role, binding, alias, aliases)),
+        ScenarioInput::CloseSeat { seat_alias } => {
+            Some(resolve_seat_alias(seat_alias, aliases).map_or_else(
+                || StepResult::custom_err("UNKNOWN_SEAT", format!("unbound seat {seat_alias}")),
+                |sid| StepResult::from_res(engine.close_seat(&sid)),
+            ))
+        }
+        ScenarioInput::RoleAvailability {
+            role,
+            available,
+            reason,
+        } => Some(StepResult::from_res(engine.set_role_availability(
+            role.clone(),
+            *available,
+            reason.clone(),
+        ))),
+        ScenarioInput::Answer {
+            case_alias,
+            seat_alias,
+            payload,
+        } => Some(run_answer(engine, case_alias, seat_alias, payload, aliases)),
+        ScenarioInput::Message {
+            case_alias,
+            seat_alias,
+            to_role,
+            message_kind,
+            payload,
+        } => Some(run_message(
+            engine,
+            (case_alias, seat_alias),
+            (to_role, message_kind, payload),
+            aliases,
+        )),
+        ScenarioInput::CheckEvent { .. }
+        | ScenarioInput::ClockAt(_)
+        | ScenarioInput::ClockAdvanceMs(_)
+        | ScenarioInput::Cancel { .. }
+        | ScenarioInput::Unsupported { .. } => None,
+    }
+}
+
+fn run_open_t5a(
+    engine: &mut LiveEngine,
+    input: &ScenarioInput,
+    aliases: &mut Aliases,
+) -> StepResult {
+    let ScenarioInput::Open {
+        protocol,
+        parent,
+        for_role,
+        scope,
+        data,
+        alias,
+    } = input
+    else {
+        return StepResult::custom_err("UNSUPPORTED", "expected open input");
+    };
+    let parent_id = match parent {
+        None => None,
+        Some(p) => match resolve_case_alias(p, aliases) {
+            Some(id) => Some(id),
+            None => return StepResult::custom_err("UNKNOWN_CASE", format!("unbound parent {p}")),
+        },
+    };
+    let req = OpenCaseRequest {
+        protocol: protocol.clone(),
+        parent: parent_id,
+        for_role: for_role.clone(),
+        scope: scope.clone(),
+        data: substitute_data_map(data, aliases),
+    };
+    match engine.open_case_with(req) {
+        Ok(opened) => {
+            if let Some(name) = alias {
+                aliases.insert(name.clone(), opened.case_id.as_str().to_owned());
+            }
+            StepResult::ok(opened.entries)
+        }
+        Err(err) => StepResult::err(&err),
+    }
+}
+
+fn run_bind_seat(
+    engine: &mut Engine<SqliteTrailStore, ManualClock>,
+    role: &RoleName,
+    binding: &ScenarioSeatBinding,
+    alias: &str,
+    aliases: &mut BTreeMap<String, String>,
+) -> StepResult {
+    let resolved = match binding {
+        ScenarioSeatBinding::Case { case_alias } => {
+            let Some(case_id) = resolve_case_alias(case_alias, aliases) else {
+                return StepResult::custom_err("UNKNOWN_CASE", format!("unbound {case_alias}"));
+            };
+            SeatBinding::Case { case_id }
+        }
+        ScenarioSeatBinding::Scope { scope } => SeatBinding::Scope {
+            scope: scope.clone(),
+        },
+        ScenarioSeatBinding::All => SeatBinding::All,
+    };
+    match engine.bind_seat(role.clone(), resolved) {
+        Ok(bound) => {
+            aliases.insert(alias.to_owned(), bound.seat_id.as_str().to_owned());
+            StepResult::ok(bound.entries)
+        }
+        Err(err) => StepResult::err(&err),
+    }
+}
+
+fn resolve_case_seat(
+    case_alias: &str,
+    seat_alias: &str,
+    aliases: &BTreeMap<String, String>,
+) -> Result<(CaseId, SeatId), StepResult> {
+    let cid = resolve_case_alias(case_alias, aliases)
+        .ok_or_else(|| StepResult::custom_err("UNKNOWN_CASE", format!("unbound {case_alias}")))?;
+    let sid = resolve_seat_alias(seat_alias, aliases)
+        .ok_or_else(|| StepResult::custom_err("UNKNOWN_SEAT", format!("unbound {seat_alias}")))?;
+    Ok((cid, sid))
+}
+
+fn run_answer(
+    engine: &mut Engine<SqliteTrailStore, ManualClock>,
+    case_alias: &str,
+    seat_alias: &str,
+    payload: &DataMap,
+    aliases: &BTreeMap<String, String>,
+) -> StepResult {
+    match resolve_case_seat(case_alias, seat_alias, aliases) {
+        Ok((cid, sid)) => StepResult::from_res(engine.submit_answer(
+            &cid,
+            &sid,
+            substitute_data_map(payload, aliases),
+        )),
+        Err(e) => e,
+    }
+}
+
+fn run_message(
+    engine: &mut Engine<SqliteTrailStore, ManualClock>,
+    (case_alias, seat_alias): (&str, &str),
+    (to_role, message_kind, payload): (&RoleName, &MessageKindName, &DataMap),
+    aliases: &BTreeMap<String, String>,
+) -> StepResult {
+    match resolve_case_seat(case_alias, seat_alias, aliases) {
+        Ok((case_id, seat_id)) => StepResult::from_res(engine.send_message(SendMessageRequest {
+            case_id,
+            seat_id,
+            to_role: to_role.clone(),
+            message_kind: message_kind.clone(),
+            payload: substitute_data_map(payload, aliases),
+        })),
+        Err(e) => e,
+    }
+}
+
+pub(super) fn resolve_step_binds(
+    binds: &BTreeMap<String, StepBind>,
+    entries: &[Entry],
+    aliases: &mut BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    let mut pending: Vec<(&String, &StepBind)> = binds
+        .iter()
+        .filter(|(name, _)| !aliases.contains_key(*name))
+        .collect();
+    loop {
+        let mut progressed = false;
+        let mut remaining = Vec::new();
+        for (name, bind) in pending {
+            if let Some(id) = match_step_bind(bind, entries, aliases) {
+                aliases.insert(name.clone(), id);
+                progressed = true;
+            } else {
+                remaining.push((name, bind));
+            }
+        }
+        if !progressed || remaining.is_empty() {
+            return remaining
+                .into_iter()
+                .map(|(n, b)| (n.clone(), format!("bind {n} matched no entry: {b:?}")))
+                .collect();
+        }
+        pending = remaining;
+    }
+}
+
+enum CaseFilter {
+    Any,
+    Match(CaseId),
+}
+
+impl CaseFilter {
+    fn from_opt(opt: Option<&str>, aliases: &BTreeMap<String, String>) -> Option<Self> {
+        match opt {
+            None => Some(Self::Any),
+            Some(a) => Some(Self::Match(resolve_case_alias(a, aliases)?)),
+        }
+    }
+
+    fn matches(&self, actual: Option<&CaseId>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Match(w) => actual == Some(w),
+        }
+    }
+}
+
+fn match_step_bind(
+    bind: &StepBind,
+    entries: &[Entry],
+    aliases: &BTreeMap<String, String>,
+) -> Option<String> {
+    match bind {
+        StepBind::Case { .. } => match_case_bind(bind, entries, aliases),
+        StepBind::Seat { .. } => match_seat_bind(bind, entries, aliases),
+    }
+}
+
+fn match_case_bind(
+    bind: &StepBind,
+    entries: &[Entry],
+    aliases: &BTreeMap<String, String>,
+) -> Option<String> {
+    let StepBind::Case {
+        protocol,
+        parent,
+        for_role,
+        scope,
+        index,
+    } = bind
+    else {
+        return None;
+    };
+    let want_parent = CaseFilter::from_opt(parent.as_deref(), aliases)?;
+    let matches: Vec<String> = entries
+        .iter()
+        .filter_map(|e| {
+            let Fact::CaseOpened {
+                case_id,
+                protocol: fp,
+                parent: fpar,
+                for_role: frole,
+                scope: fscope,
+                ..
+            } = e.fact()
+            else {
+                return None;
+            };
+            let ok = fp == protocol
+                && want_parent.matches(fpar.as_ref())
+                && for_role.as_ref().is_none_or(|w| frole.as_ref() == Some(w))
+                && scope.as_ref().is_none_or(|w| fscope.as_ref() == Some(w));
+            ok.then(|| case_id.as_str().to_owned())
+        })
+        .collect();
+    pick_signed_index(&matches, *index)
+}
+
+fn match_seat_bind(
+    bind: &StepBind,
+    entries: &[Entry],
+    aliases: &BTreeMap<String, String>,
+) -> Option<String> {
+    let StepBind::Seat {
+        role,
+        case,
+        scope,
+        index,
+    } = bind
+    else {
+        return None;
+    };
+    let want_case = CaseFilter::from_opt(case.as_deref(), aliases)?;
+    let matches: Vec<String> = entries
+        .iter()
+        .filter_map(|e| {
+            let Fact::SeatBound {
+                seat_id,
+                role: fr,
+                binding,
+            } = e.fact()
+            else {
+                return None;
+            };
+            let case_ok = match &want_case {
+                CaseFilter::Any => true,
+                CaseFilter::Match(w) => {
+                    matches!(binding, SeatBinding::Case { case_id } if case_id == w)
+                }
+            };
+            let scope_ok = scope
+                .as_ref()
+                .is_none_or(|ws| matches!(binding, SeatBinding::Scope { scope } if scope == ws));
+            (fr == role && case_ok && scope_ok).then(|| seat_id.as_str().to_owned())
+        })
+        .collect();
+    pick_signed_index(&matches, *index)
+}
+
+fn pick_signed_index(items: &[String], index: i64) -> Option<String> {
+    let len = i64::try_from(items.len()).ok()?;
+    let pos = if index < 0 {
+        len.checked_add(index)?
+    } else {
+        index
+    };
+    items.get(usize::try_from(pos).ok()?).cloned()
+}
+
+pub(super) fn check_t5a_expects(
+    idx: usize,
+    expect: &StepExpect,
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    aliases: &BTreeMap<String, String>,
+    failures: &mut Vec<ScenarioFailure>,
+) {
+    check_debts_expect(idx, &expect.debts, engine, aliases, failures);
+    check_seat_debts_expect(idx, &expect.seat_debts, engine, aliases, failures);
+    check_views_expect(idx, &expect.views, engine, aliases, failures);
+}
+
+const fn debt_reason_str(reason: Option<&DebtReason>) -> Option<&'static str> {
+    match reason {
+        Some(DebtReason::BoundReached { .. }) => Some("bound-reached"),
+        None => None,
+    }
+}
+
+fn check_debts_expect(
+    idx: usize,
+    expected: &BTreeMap<String, BTreeMap<RoleName, DebtExpect>>,
+    engine: &LiveEngine,
+    aliases: &Aliases,
+    failures: &mut Vec<ScenarioFailure>,
+) {
+    for (alias, want_roles) in expected {
+        let Some(cid) = resolve_case_alias(alias, aliases) else {
+            push_fail(failures, idx, format!("debts.{alias}"), "case not found");
+            continue;
+        };
+        let scope = engine.snapshot(&cid).and_then(|s| s.scope());
+        let actual: BTreeMap<RoleName, OpenDebt> = engine
+            .debts(&cid)
+            .into_iter()
+            .map(|d| (d.role.clone(), d))
+            .collect();
+        if actual.len() != want_roles.len() {
+            push_fail(
+                failures,
+                idx,
+                format!("debts.{alias}"),
+                format!("expected {} debts, got {actual:?}", want_roles.len()),
+            );
+            continue;
+        }
+        for (role, want) in want_roles {
+            if !actual
+                .get(role)
+                .is_some_and(|a| debt_matches(a, scope, want))
+            {
+                push_fail(
+                    failures,
+                    idx,
+                    format!("debts.{alias}.{role}"),
+                    format!("expected {want:?}, got {:?}", actual.get(role)),
+                );
+            }
+        }
+    }
+}
+
+fn debt_matches(actual: &OpenDebt, scope: Option<&str>, want: &DebtExpect) -> bool {
+    if actual.shape.as_str() != want.shape
+        || (want.scope.is_some() && scope != want.scope.as_deref())
+    {
+        return false;
+    }
+    if let Some(want_vars) = &want.variants {
+        let mut sorted = want_vars.clone();
+        sorted.sort();
+        if actual.variants.as_ref() != Some(&sorted) {
+            return false;
+        }
+    }
+    want.reason.is_none() || debt_reason_str(actual.reason.as_ref()) == want.reason.as_deref()
+}
+
+type SeatDebtKey = (String, String, Option<String>);
+
+fn check_seat_debts_expect(
+    idx: usize,
+    expected: &BTreeMap<String, Vec<SeatDebtExpect>>,
+    engine: &LiveEngine,
+    aliases: &Aliases,
+    failures: &mut Vec<ScenarioFailure>,
+) {
+    for (alias, want_list) in expected {
+        let Some(sid) = resolve_seat_alias(alias, aliases) else {
+            push_fail(
+                failures,
+                idx,
+                format!("seatDebts.{alias}"),
+                "seat not found",
+            );
+            continue;
+        };
+        let mut act: Vec<SeatDebtKey> = engine
+            .seat_debts(&sid)
+            .into_iter()
+            .map(|d| {
+                (
+                    d.case_id.as_str().to_owned(),
+                    d.shape.as_str().to_owned(),
+                    debt_reason_str(d.reason.as_ref()).map(ToOwned::to_owned),
+                )
+            })
+            .collect();
+        act.sort();
+        let mut exp: Vec<SeatDebtKey> = want_list
+            .iter()
+            .map(|w| {
+                (
+                    resolve_case_alias(&w.case_alias, aliases)
+                        .map_or_else(|| w.case_alias.clone(), |id| id.as_str().to_owned()),
+                    w.shape.clone(),
+                    w.reason.clone(),
+                )
+            })
+            .collect();
+        exp.sort();
+        if act != exp {
+            push_fail(
+                failures,
+                idx,
+                format!("seatDebts.{alias}"),
+                format!("expected {exp:?}, got {act:?}"),
+            );
+        }
+    }
+}
+
+fn check_views_expect(
+    idx: usize,
+    expected: &BTreeMap<String, ViewExpect>,
+    engine: &LiveEngine,
+    aliases: &Aliases,
+    failures: &mut Vec<ScenarioFailure>,
+) {
+    for (alias, want) in expected {
+        let Some(view) = resolve_seat_alias(alias, aliases).and_then(|sid| engine.seat_view(&sid))
+        else {
+            push_fail(failures, idx, format!("views.{alias}"), "view not found");
+            continue;
+        };
+        check_one_view((idx, alias), want, (&view, engine), aliases, failures);
+    }
+}
+
+fn check_one_view(
+    (idx, alias): (usize, &str),
+    want: &ViewExpect,
+    (view, engine): (&SeatView, &Engine<SqliteTrailStore, ManualClock>),
+    aliases: &BTreeMap<String, String>,
+    failures: &mut Vec<ScenarioFailure>,
+) {
+    let mut fail = |sub: &str, msg: String| {
+        failures.push(ScenarioFailure::new(
+            idx,
+            format!("views.{alias}.{sub}"),
+            msg,
+        ));
+    };
+    for c in want.visible_cases.iter().flatten() {
+        if !resolve_case_alias(c, aliases).is_some_and(|id| view.visible_cases().contains(&id)) {
+            fail("visibleCases", format!("{c} not visible"));
+        }
+    }
+    for c in want.hidden_cases.iter().flatten() {
+        if resolve_case_alias(c, aliases).is_none_or(|id| view.visible_cases().contains(&id)) {
+            fail("hiddenCases", format!("{c} visible"));
+        }
+    }
+    for (c, pat) in &want.case_data {
+        let resolved = substitute_aliases(pat, aliases);
+        let snap = resolve_case_alias(c, aliases)
+            .filter(|id| view.visible_cases().contains(id))
+            .and_then(|id| engine.snapshot(&id));
+        match snap {
+            Some(s) if matches_subset(&data_map_value(s.data()), &resolved) => {}
+            Some(s) => fail(
+                &format!("caseData.{c}"),
+                format!("{} != {resolved}", data_map_value(s.data())),
+            ),
+            None => fail(&format!("caseData.{c}"), String::from("not visible")),
+        }
+    }
+}
+
+pub(super) fn verify_t5a_replay(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    replayed: &ReplayedWorld,
+    diffs: &mut Vec<ReplayDiff>,
+) {
+    let mut push = |detail: String| diffs.push(ReplayDiff { detail });
+    if engine.seats() != replayed.seats() {
+        push(String::from("seats mismatch after replay"));
+    }
+    for cid in engine.snapshots().keys() {
+        if engine.debts(cid).as_slice() != replayed.debts(cid) {
+            push(format!("debts mismatch for case {cid}"));
+        }
+    }
+    for sid in engine.seats().keys() {
+        if engine.seat_debts(sid).as_slice() != replayed.seat_debts(sid) {
+            push(format!("seat_debts mismatch for seat {sid}"));
+        }
+        if engine.seat_view(sid).as_ref() != replayed.seat_view(sid) {
+            push(format!("seat_view mismatch for seat {sid}"));
+        }
+    }
+}
