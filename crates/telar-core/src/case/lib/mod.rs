@@ -4,7 +4,9 @@ mod queries;
 mod reducer;
 mod steps;
 
-pub use self::engine::{Engine, EngineError, OpenedCase};
+pub use self::engine::{
+    BoundSeat, Engine, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability,
+};
 pub use self::queries::{DebtReason, OpenDebt};
 
 use self::effects::PendingEffect;
@@ -470,53 +472,59 @@ impl WorldReducer {
     }
 
     pub(super) fn verify_batch_complete(&mut self, batch_id: &BatchId) -> Result<(), ReplayError> {
-        if !self.table.pending_effects.is_empty() {
-            return Err(ReplayError::IncompleteBatchPendingEffects {
-                batch_id: batch_id.as_str().to_owned(),
-            });
-        }
-        if let Some(cid) = self
-            .table
-            .batch_answers
-            .keys()
-            .chain(self.table.batch_authorizations.keys())
-            .next()
-        {
-            return Err(ReplayError::OrphanBatchEvidence {
-                batch_id: batch_id.as_str().to_owned(),
-                case_id: cid.as_str().to_owned(),
-            });
-        }
-        if let Some(cid) = self
-            .table
-            .pending_aborts
-            .keys()
-            .chain(self.table.pending_child_ended.keys())
-            .next()
-        {
+        verify_table_batch_complete(&self.artifacts, &mut self.table, batch_id)
+    }
+}
+
+pub(super) fn verify_table_batch_complete(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &mut CaseTable,
+    batch_id: &BatchId,
+) -> Result<(), ReplayError> {
+    if !table.pending_effects.is_empty() {
+        return Err(ReplayError::IncompleteBatchPendingEffects {
+            batch_id: batch_id.as_str().to_owned(),
+        });
+    }
+    if let Some(cid) = table
+        .batch_answers
+        .keys()
+        .chain(table.batch_authorizations.keys())
+        .next()
+    {
+        return Err(ReplayError::OrphanBatchEvidence {
+            batch_id: batch_id.as_str().to_owned(),
+            case_id: cid.as_str().to_owned(),
+        });
+    }
+    if let Some(cid) = table
+        .pending_aborts
+        .keys()
+        .chain(table.pending_child_ended.keys())
+        .next()
+    {
+        return Err(ReplayError::IncompleteBatch {
+            batch_id: batch_id.as_str().to_owned(),
+            case_id: cid.as_str().to_owned(),
+        });
+    }
+    for (id, rec) in &table.cases {
+        if rec.snapshot.phase == CasePhase::FinalPendingEffects {
             return Err(ReplayError::IncompleteBatch {
                 batch_id: batch_id.as_str().to_owned(),
-                case_id: cid.as_str().to_owned(),
+                case_id: id.as_str().to_owned(),
             });
         }
-        for (id, rec) in &self.table.cases {
-            if rec.snapshot.phase == CasePhase::FinalPendingEffects {
-                return Err(ReplayError::IncompleteBatch {
-                    batch_id: batch_id.as_str().to_owned(),
-                    case_id: id.as_str().to_owned(),
-                });
-            }
-            if let Some((_, step)) = find_enabled_step(&self.artifacts, &self.table, id) {
-                return Err(ReplayError::IncompleteBatchPendingStep {
-                    batch_id: batch_id.as_str().to_owned(),
-                    case_id: id.as_str().to_owned(),
-                    step: step.name.as_str().to_owned(),
-                });
-            }
+        if let Some((_, step)) = find_enabled_step(artifacts, table, id) {
+            return Err(ReplayError::IncompleteBatchPendingStep {
+                batch_id: batch_id.as_str().to_owned(),
+                case_id: id.as_str().to_owned(),
+                step: step.name.as_str().to_owned(),
+            });
         }
-        self.table.batch_messages.clear();
-        Ok(())
     }
+    table.batch_messages.clear();
+    Ok(())
 }
 
 pub(super) fn apply_entry_to_table(
