@@ -1,3 +1,4 @@
+mod evaluators;
 mod exec;
 mod preflight;
 mod t5a;

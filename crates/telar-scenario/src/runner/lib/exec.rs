@@ -1,3 +1,4 @@
+use super::evaluators::RunEvaluators;
 use super::preflight::{UnsupportedFeature, preflight};
 use super::t5a::{
     check_t5a_expects, drain_world_seats, resolve_step_binds, run_t5a_input, verify_t5a_replay,
@@ -11,7 +12,9 @@ use crate::matcher::{
 };
 use crate::plugin::{PluginHost, PluginSet};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use telar_core::case::{AwaitedCheck, CaseSnapshot, Engine, EngineError, ReplayedWorld};
 use telar_core::protocol::{
     CaseId, DataMap, NamespacedName, RoleName, ValidatorRegistry, canonicalize_json,
@@ -119,7 +122,7 @@ impl StepResult {
 pub struct RunOptions<'a> {
     pub validators: ValidatorRegistry,
     pub evaluators: EvaluatorRegistry,
-    pub plugins: Option<&'a PluginSet<'a>>,
+    pub plugins: Option<&'a PluginSet>,
     pub trail: Option<(&'a FilesPower, &'a str)>,
 }
 
@@ -141,7 +144,7 @@ impl<'a> RunOptions<'a> {
     }
 
     #[must_use]
-    pub const fn with_plugins(mut self, plugins: Option<&'a PluginSet<'a>>) -> Self {
+    pub const fn with_plugins(mut self, plugins: Option<&'a PluginSet>) -> Self {
         self.plugins = plugins;
         self
     }
@@ -236,10 +239,10 @@ struct ExecOutput {
     engine: Engine<SqliteTrailStore, ManualClock>,
 }
 
-struct StepCtx<'a, 'b> {
+struct StepCtx<'a> {
     engine: &'a mut Engine<SqliteTrailStore, ManualClock>,
     aliases: &'a mut BTreeMap<String, String>,
-    plugins: &'a mut PluginHost<'b>,
+    plugins: &'a RefCell<PluginHost>,
     scenario_config: Option<&'a Value>,
 }
 
@@ -247,8 +250,10 @@ fn execute_steps(
     scenario: &LoadedScenario,
     store: SqliteTrailStore,
     (validators, evaluators): (ValidatorRegistry, EvaluatorRegistry),
-    plugins: Option<&PluginSet<'_>>,
+    plugins: Option<&PluginSet>,
 ) -> Result<ExecOutput, ScenarioOutcome> {
+    let plugin_host = Rc::new(RefCell::new(PluginHost::new(plugins)));
+    let run_evaluators = RunEvaluators::new(evaluators, Rc::clone(&plugin_host));
     let mut engine = Engine::new(
         scenario.spec.clone(),
         store,
@@ -258,18 +263,17 @@ fn execute_steps(
     .map_err(|err| ScenarioOutcome::Failed {
         failures: vec![ScenarioFailure::new(0, "engine.init", err.to_string())],
     })?
-    .with_evaluators(Box::new(evaluators));
+    .with_evaluators(Box::new(run_evaluators));
     let mut state = StepState {
         aliases: BTreeMap::new(),
         consumed: BTreeMap::new(),
     };
     let mut all_entries: Vec<Entry> = Vec::new();
-    let mut plugin_host = PluginHost::new(plugins);
     for (idx, step) in scenario.steps.iter().enumerate() {
         let mut ctx = StepCtx {
             engine: &mut engine,
             aliases: &mut state.aliases,
-            plugins: &mut plugin_host,
+            plugins: &plugin_host,
             scenario_config: scenario.config.as_ref(),
         };
         let mut result = run_single_input(idx, &step.input, &mut ctx)?;
@@ -285,7 +289,7 @@ fn execute_steps(
             return Err(ScenarioOutcome::Failed { failures });
         }
     }
-    plugin_host.shutdown().map_err(|err| {
+    plugin_host.borrow_mut().shutdown().map_err(|err| {
         let f = ScenarioFailure::new(scenario.steps.len(), "plugin.shutdown", err.to_string());
         ScenarioOutcome::Failed { failures: vec![f] }
     })?;
@@ -364,7 +368,7 @@ fn apply_step_binds(
 fn run_single_input(
     idx: usize,
     input: &ScenarioInput,
-    ctx: &mut StepCtx<'_, '_>,
+    ctx: &mut StepCtx<'_>,
 ) -> Result<StepResult, ScenarioOutcome> {
     if let Some(res) = run_t5a_input(ctx.engine, idx, input, ctx.aliases) {
         return Ok(res);
@@ -417,7 +421,7 @@ fn run_extension_input(
     idx: usize,
     kind: &NamespacedName,
     payload: &Value,
-    ctx: &mut StepCtx<'_, '_>,
+    ctx: &mut StepCtx<'_>,
 ) -> Result<StepResult, ScenarioOutcome> {
     let resolved_input = substitute_aliases(payload, ctx.aliases);
     let Some(step_idx) = StepIndex::from_usize(idx) else {
@@ -430,10 +434,11 @@ fn run_extension_input(
         });
     };
     let point = ExtensionPoint::Input(kind.clone());
-    match ctx
-        .plugins
-        .invoke(step_idx, point, &resolved_input, ctx.scenario_config)
-    {
+    let invoked =
+        ctx.plugins
+            .borrow_mut()
+            .invoke(step_idx, point, &resolved_input, ctx.scenario_config);
+    match invoked {
         Ok((plugin_name, obs)) => {
             let outcome = obs.outcome().clone();
             match ctx
@@ -465,7 +470,7 @@ fn run_extension_input(
     }
 }
 
-fn run_cancel_input(ctx: &mut StepCtx<'_, '_>, case_alias: &str, reason: &str) -> StepResult {
+fn run_cancel_input(ctx: &mut StepCtx<'_>, case_alias: &str, reason: &str) -> StepResult {
     let Some(case_id) = resolve_case_alias(case_alias, ctx.aliases) else {
         return StepResult {
             ok: false,
