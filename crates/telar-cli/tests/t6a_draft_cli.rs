@@ -62,10 +62,10 @@ mod tests {
         })
     }
 
-    fn seed_trail(dir: &Path, with_hook: &str, plugin_script: Option<&str>) -> PathBuf {
+    fn seed_trail(dir: &Path, scenario: &Value, plugin_script: Option<&str>) -> PathBuf {
         let scen = dir.join("seed.scenario.json");
         let trail = dir.join("trail.sqlite");
-        fs::write(&scen, scenario_json(with_hook).to_string()).unwrap();
+        fs::write(&scen, scenario.to_string()).unwrap();
         let mut cmd = telar_bin();
         cmd.args(["scenario", "run", "--trail"]).arg(&trail);
         if let Some(script) = plugin_script {
@@ -99,10 +99,11 @@ mod tests {
         cmd.output().unwrap()
     }
 
-    fn run_file_cmd(sub: &str, trail: &Path, file: &Path) -> Output {
+    fn run_file_cmd(sub: &str, trail: &Path, file: &Path, extra: &[&str]) -> Output {
         telar_bin()
             .args([sub, "--trail"])
             .arg(trail)
+            .args(extra)
             .arg(file)
             .output()
             .unwrap()
@@ -112,7 +113,7 @@ mod tests {
         doc["answer"]["head"] = json!("main");
         doc["answer"]["summary"] = json!("Blocked by c-000001");
         fs::write(draft_path, doc.to_string()).unwrap();
-        let bad_out = run_file_cmd("check", trail, draft_path);
+        let bad_out = run_file_cmd("check", trail, draft_path, &[]);
         assert!(!bad_out.status.success());
         let check_json: Value = serde_json::from_slice(&bad_out.stdout).unwrap();
         let fields = check_json["fields"].as_array().unwrap();
@@ -125,7 +126,7 @@ mod tests {
     #[test]
     fn draft_check_answer_round_trip_on_scenario_trail() {
         let dir = scratch("t6a-cli-roundtrip").unwrap();
-        let trail = seed_trail(&dir, "", None);
+        let trail = seed_trail(&dir, &scenario_json(""), None);
         let draft_path = dir.join("merge.draft.json");
         assert!(run_draft(&trail, &draft_path, None).status.success());
 
@@ -141,22 +142,34 @@ mod tests {
 
         doc["answer"]["summary"] = json!("Ready to merge after green verification.");
         fs::write(&draft_path, doc.to_string()).unwrap();
-        assert!(run_file_cmd("check", &trail, &draft_path).status.success());
+        assert!(
+            run_file_cmd("check", &trail, &draft_path, &[])
+                .status
+                .success()
+        );
 
         let mut extra = doc.clone();
         extra["unexpected"] = json!(1);
         let extra_path = dir.join("extra.draft.json");
         fs::write(&extra_path, extra.to_string()).unwrap();
-        assert!(!run_file_cmd("check", &trail, &extra_path).status.success());
+        assert!(
+            !run_file_cmd("check", &trail, &extra_path, &[])
+                .status
+                .success()
+        );
 
-        assert!(run_file_cmd("answer", &trail, &draft_path).status.success());
+        assert!(
+            run_file_cmd("answer", &trail, &draft_path, &[])
+                .status
+                .success()
+        );
         telar_bin()
             .args(["scenario", "replay"])
             .arg(&trail)
             .assert()
             .success();
 
-        let closed = run_file_cmd("check", &trail, &draft_path);
+        let closed = run_file_cmd("check", &trail, &draft_path, &[]);
         assert!(!closed.status.success());
         assert!(String::from_utf8_lossy(&closed.stderr).contains("DEBT_NOT_OPEN"));
     }
@@ -176,7 +189,7 @@ mod tests {
     #[test]
     fn draft_denied_by_hook_writes_no_file() {
         let dir = scratch("t6a-cli-hook-deny").unwrap();
-        let trail = seed_trail(&dir, "guild.send", Some(ALLOW_SCRIPT));
+        let trail = seed_trail(&dir, &scenario_json("guild.send"), Some(ALLOW_SCRIPT));
         let draft_path = dir.join("blocked.draft.json");
 
         let no_plug = run_draft(&trail, &draft_path, None);
@@ -184,7 +197,8 @@ mod tests {
         assert!(String::from_utf8_lossy(&no_plug.stderr).contains("PLUGIN_REQUIRED"));
         assert!(!draft_path.exists());
 
-        let check_no_plug = run_file_cmd("check", &trail, &dir.join("does-not-exist.draft.json"));
+        let check_no_plug =
+            run_file_cmd("check", &trail, &dir.join("does-not-exist.draft.json"), &[]);
         assert!(!check_no_plug.status.success());
         assert!(String::from_utf8_lossy(&check_no_plug.stderr).contains("PLUGIN_REQUIRED"));
 
@@ -193,5 +207,172 @@ mod tests {
         let stderr = String::from_utf8_lossy(&denied.stderr);
         assert!(stderr.contains("SEND_DENIED") && stderr.contains("policy blocks draft"));
         assert!(!draft_path.exists());
+    }
+
+    fn plugin(script: &str) -> [&str; 8] {
+        [
+            "--plugin", "guild", "--exec", "/bin/sh", "--arg", "-c", "--arg", script,
+        ]
+    }
+
+    fn write_answer(draft_path: &Path, answer: Value) {
+        let mut doc: Value =
+            serde_json::from_str(&fs::read_to_string(draft_path).unwrap()).unwrap();
+        doc["answer"] = answer;
+        fs::write(draft_path, doc.to_string()).unwrap();
+    }
+
+    const UNFILLED_SCRIPT: &str = concat!(
+        r#"printf '%s\n' '{"type":"declare","v":1,"name":"guild-send","fills":["input:guild.other"]}';"#,
+        r#"while IFS= read -r line; do :; done"#
+    );
+
+    const SHUTDOWN_NOISE_SCRIPT: &str = concat!(
+        r#"printf '%s\n' '{"type":"declare","v":1,"name":"guild-send","fills":["hook:guild.send"]}';"#,
+        r#"while IFS= read -r line; do id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p');"#,
+        r#"printf '{"type":"answer","id":"%s","value":{"allow":true}}\n' "$id"; done; printf '%s\n' unexpected"#
+    );
+
+    const DENY_DEFER_SCRIPT: &str = concat!(
+        r#"printf '%s\n' '{"type":"declare","v":1,"name":"guild-send","fills":["hook:guild.send"]}';"#,
+        r#"while IFS= read -r line; do id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p');"#,
+        r#"case "$line" in *'"variant":"Defer"'*) v='{"allow":false,"reason":"no defer"}';; *) v='{"allow":true}';; esac;"#,
+        r#"printf '{"type":"answer","id":"%s","value":%s}\n' "$id" "$v"; done"#
+    );
+
+    #[test]
+    fn check_gives_the_same_field_problems_as_a_scenario_answer_step() {
+        let dir = scratch("t6a-cli-conformance").unwrap();
+        let mut scenario = scenario_json("");
+        let trail = seed_trail(&dir, &scenario, None);
+        let draft_path = dir.join("bad.draft.json");
+        assert!(run_draft(&trail, &draft_path, None).status.success());
+        let payload = json!({ "_tag": "Merge", "head": "", "summary": "Blocked by c-000001" });
+        write_answer(&draft_path, payload.clone());
+        let out = run_file_cmd("check", &trail, &draft_path, &["--"]);
+        assert_eq!(out.status.code(), Some(1));
+        let fields: Vec<Value> = serde_json::from_slice::<Value>(&out.stdout).unwrap()["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| json!({ "path": f["path"], "code": f["code"], "fix": f["fix"] }))
+            .collect();
+        assert_eq!(fields.len(), 2);
+        scenario["steps"].as_array_mut().unwrap().push(json!({
+            "input": { "kind": "answer", "case": "$c", "seat": "$l", "payload": payload },
+            "expect": { "result": { "ok": false, "code": "INVALID_ANSWER_SHAPE", "fields": fields } }
+        }));
+        let scen = dir.join("conformance.scenario.json");
+        fs::write(&scen, scenario.to_string()).unwrap();
+        telar_bin()
+            .args(["scenario", "run"])
+            .arg(&scen)
+            .assert()
+            .success();
+    }
+
+    #[test]
+    fn a_plugin_without_the_hook_fill_is_refused_before_the_draft_is_read() {
+        let dir = scratch("t6a-cli-unfilled").unwrap();
+        let trail = seed_trail(&dir, &scenario_json("guild.send"), Some(ALLOW_SCRIPT));
+        let out = run_file_cmd(
+            "check",
+            &trail,
+            &dir.join("does-not-exist.json"),
+            &plugin(UNFILLED_SCRIPT),
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(
+            stderr.contains("PLUGIN_REQUIRED") && !stderr.contains("READ_ERROR"),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    fn answer_reports_success_when_the_plugin_fails_only_at_shutdown() {
+        let dir = scratch("t6a-cli-shutdown").unwrap();
+        let trail = seed_trail(&dir, &scenario_json("guild.send"), Some(ALLOW_SCRIPT));
+        let draft_path = dir.join("merge.draft.json");
+        assert!(
+            run_draft(&trail, &draft_path, Some(ALLOW_SCRIPT))
+                .status
+                .success()
+        );
+        write_answer(
+            &draft_path,
+            json!({ "_tag": "Merge", "head": "main", "summary": "Ready to merge." }),
+        );
+        let mut extra = plugin(SHUTDOWN_NOISE_SCRIPT).to_vec();
+        extra.push("--");
+        let out = run_file_cmd("answer", &trail, &draft_path, &extra);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("ANSWER_RECORDED"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("WARNING"));
+        telar_bin()
+            .args(["scenario", "replay"])
+            .arg(&trail)
+            .assert()
+            .success();
+    }
+
+    #[test]
+    fn the_hook_judges_the_variant_of_the_submitted_answer() {
+        let dir = scratch("t6a-cli-variant").unwrap();
+        let trail = seed_trail(&dir, &scenario_json("guild.send"), Some(ALLOW_SCRIPT));
+        let draft_path = dir.join("merge.draft.json");
+        assert!(
+            run_draft(&trail, &draft_path, Some(DENY_DEFER_SCRIPT))
+                .status
+                .success()
+        );
+        write_answer(
+            &draft_path,
+            json!({ "_tag": "Defer", "reason": "Need a follow-up" }),
+        );
+        let out = run_file_cmd("check", &trail, &draft_path, &plugin(DENY_DEFER_SCRIPT));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("SEND_DENIED: no defer"));
+    }
+
+    #[test]
+    fn draft_skeleton_uses_the_resolved_tag_and_literal_field_keys() {
+        let dir = scratch("t6a-cli-skeleton").unwrap();
+        let mut scenario = scenario_json("");
+        let schemas = &mut scenario["spec"]["schemas"];
+        let mut target = schemas["ans"].clone();
+        target["tag"] = json!("decision");
+        for (name, variant) in target["variants"].as_object_mut().unwrap() {
+            let fields = variant["fields"].as_object_mut().unwrap();
+            fields.remove("_tag");
+            fields.insert(
+                "decision".into(),
+                json!({ "schema": { "kind": "literal", "value": name } }),
+            );
+        }
+        target["variants"]["Merge"]["fields"]["a/b~c"] = json!({ "schema": { "kind": "string" } });
+        schemas["target"] = target;
+        schemas["ans"] = json!({ "kind": "ref", "schema": "target" });
+        let trail = seed_trail(&dir, &scenario, None);
+        let draft_path = dir.join("merge.draft.json");
+        assert!(run_draft(&trail, &draft_path, None).status.success());
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&draft_path).unwrap()).unwrap();
+        assert_eq!(
+            doc["answer"],
+            json!({ "decision": "Merge", "head": null, "summary": null, "a/b~c": null })
+        );
+        write_answer(
+            &draft_path,
+            json!({ "decision": "Merge", "head": "main", "summary": "Ready.", "a/b~c": "x" }),
+        );
+        let out = run_file_cmd("check", &trail, &draft_path, &[]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
     }
 }

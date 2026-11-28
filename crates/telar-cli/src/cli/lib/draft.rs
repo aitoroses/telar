@@ -1,21 +1,18 @@
 use super::plugins::{PluginArgParser, PluginSpec, mint_process_power};
 use super::{Streams, default_validators, grant_for_path, req_flag_val};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
 use std::io::{self, Write};
 use telar_core::case::{
-    Engine, OpenDebt, answer_instructions, answer_instructions_for_variant, check_answer,
+    AdmittedAnswer, Engine, EngineError, OpenDebt, answer_instructions,
+    answer_instructions_for_variant,
 };
 use telar_core::protocol::{
-    CaseId, DataMap, ExactJson, FieldProblems, Instructions, RoleName, SchemaName, TypeSchemaKind,
-    parse_exact_json, validate_json_schema,
+    CaseId, DataMap, ExactJson, FieldProblems, Instructions, JsonPointer, NamespacedName, RoleName,
+    SchemaName, parse_exact_json, validate_json_schema,
 };
 use telar_core::seat::SeatId;
 use telar_core::trail::TrailStore;
-use telar_core::world::{
-    CaseSummary, ManualClock, SeatSummary, SendGate, SendInput, SendSubject, SendVerdict,
-    TimestampMs,
-};
+use telar_core::world::{GateError, ManualClock, SendGate, SendVerdict, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginSet, StdioSendGate};
 use telar_store::sqlite::SqliteTrailStore;
@@ -90,17 +87,26 @@ pub(super) fn parse_draft_args(rest: &[String]) -> Result<DraftArgs, String> {
 pub(super) fn parse_draft_file_args(rest: &[String], cmd: &str) -> Result<DraftFileArgs, String> {
     let (mut trail, mut file) = (None, None);
     let mut parser = PluginArgParser::default();
+    let mut positional_only = false;
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--plugin" => parser.start_plugin(req_flag_val(&mut iter, "--plugin")?)?,
-            "--exec" => parser.set_exec(req_flag_val(&mut iter, "--exec")?)?,
-            "--arg" => parser.push_arg(req_flag_val(&mut iter, "--arg")?)?,
-            "--trail" => {
+            "--" if !positional_only => {
+                parser.finish_active()?;
+                positional_only = true;
+            }
+            "--plugin" if !positional_only => {
+                parser.start_plugin(req_flag_val(&mut iter, "--plugin")?)?;
+            }
+            "--exec" if !positional_only => parser.set_exec(req_flag_val(&mut iter, "--exec")?)?,
+            "--arg" if !positional_only => parser.push_arg(req_flag_val(&mut iter, "--arg")?)?,
+            "--trail" if !positional_only => {
                 parser.finish_active()?;
                 trail = Some(req_flag_val(&mut iter, "--trail")?.to_owned());
             }
-            other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
+            other if !positional_only && other.starts_with('-') => {
+                return Err(format!("unknown flag {other}"));
+            }
             other => {
                 parser.finish_active()?;
                 if file.is_some() {
@@ -120,10 +126,10 @@ pub(super) fn parse_draft_file_args(rest: &[String], cmd: &str) -> Result<DraftF
 
 struct OpenedTrail {
     engine: Engine<SqliteTrailStore, ManualClock>,
-    send_gate: Option<StdioSendGate>,
+    plugin: Option<StdioSendGate>,
 }
 
-fn open_trail_and_gate(
+fn open_trail(
     trail_path: &str,
     mode: TrailMode,
     plugin_specs: &[PluginSpec],
@@ -141,38 +147,59 @@ fn open_trail_and_gate(
         .map_err(|err| format!("TRAIL_ERROR: {err}"))?
         .last()
         .map_or(1, |e| e.at_ms.saturating_add(1));
+    let mut plugin = None;
     let engine = Engine::open_existing(
         store,
         ManualClock::new(TimestampMs::new(next_ts)),
         default_validators(),
+        |hook| {
+            let Some(hook) = hook else {
+                return Ok(None);
+            };
+            let gate = start_send_gate(hook.clone(), plugin_specs)?;
+            plugin = Some(gate.clone());
+            let gate: Box<dyn SendGate> = Box::new(gate);
+            Ok(Some(gate))
+        },
     )
-    .map_err(|err| format!("REPLAY_ERROR: {err}"))?;
-    let send_gate = build_send_gate(&engine, plugin_specs)?;
-    Ok(OpenedTrail { engine, send_gate })
+    .map_err(|err| match err {
+        EngineError::Gate(GateError::PluginRequired { message }) => {
+            format!("PLUGIN_REQUIRED: {message}")
+        }
+        EngineError::Gate(_) => engine_err(&err),
+        other => format!("REPLAY_ERROR: {other}"),
+    })?;
+    Ok(OpenedTrail { engine, plugin })
 }
 
-fn build_send_gate(
-    engine: &Engine<SqliteTrailStore, ManualClock>,
+fn start_send_gate(
+    hook: NamespacedName,
     plugin_specs: &[PluginSpec],
-) -> Result<Option<StdioSendGate>, String> {
-    let Some(send_hook) = engine.cases_spec().hooks().send.clone() else {
-        return Ok(None);
-    };
+) -> Result<StdioSendGate, GateError> {
     if plugin_specs.is_empty() {
-        return Err(format!(
-            "PLUGIN_REQUIRED: hooks.send ({send_hook}) requires --plugin {}",
-            send_hook.namespace()
-        ));
+        return Err(GateError::PluginRequired {
+            message: format!(
+                "hooks.send ({hook}) requires --plugin {}",
+                hook.namespace().as_str()
+            ),
+        });
     }
-    let (power, cmds) = mint_process_power(plugin_specs)?;
-    let set = PluginSet::new(&power, cmds);
-    let gate = StdioSendGate::from_plugin_set(send_hook.clone(), &set).map_err(|_err| {
-        format!(
-            "PLUGIN_REQUIRED: hooks.send ({send_hook}) requires --plugin {}",
-            send_hook.namespace()
-        )
-    })?;
-    Ok(Some(gate))
+    let (power, cmds) =
+        mint_process_power(plugin_specs).map_err(|message| GateError::Failed { message })?;
+    StdioSendGate::from_plugin_set(hook, &PluginSet::new(&power, cmds))
+}
+
+fn close_plugin(plugin: Option<StdioSendGate>, err: &mut impl Write) -> io::Result<()> {
+    if let Some(gate) = plugin
+        && let Err(shutdown) = gate.shutdown()
+    {
+        writeln!(err, "WARNING: send hook plugin shutdown failed: {shutdown}")?;
+    }
+    Ok(())
+}
+
+fn engine_err(err: &EngineError) -> String {
+    format!("{}: {err}", err.code())
 }
 
 fn find_open_debt(
@@ -183,107 +210,42 @@ fn find_open_debt(
     engine
         .seat_debts(seat_id)
         .into_iter()
-        .find(|d| &d.case_id() == case_id)
+        .find(|d| d.case_id() == case_id)
         .ok_or_else(|| format!("DEBT_NOT_OPEN: seat {seat_id} has no open debt on case {case_id}"))
 }
 
-fn build_case_summary(
-    engine: &Engine<SqliteTrailStore, ManualClock>,
-    case_id: &CaseId,
-) -> Result<CaseSummary, String> {
-    let snap = engine
-        .snapshot(case_id)
-        .ok_or_else(|| format!("DEBT_NOT_OPEN: unknown case {case_id}"))?;
-    let project = snap
-        .data()
-        .get("project")
-        .and_then(ExactJson::as_str)
-        .map(ToOwned::to_owned);
-    Ok(CaseSummary {
-        id: case_id.clone(),
-        protocol: snap.protocol().clone(),
-        project,
-        scope: snap.scope().map(ToOwned::to_owned),
-    })
-}
-
-fn run_draft_gate(
-    gate: Option<&mut StdioSendGate>,
-    engine: &Engine<SqliteTrailStore, ManualClock>,
-    (case_id, seat_id, role): (&CaseId, &SeatId, &RoleName),
-    (shape, variant, rendered): (SchemaName, Option<String>, String),
+fn gate_draft(
+    engine: &mut Engine<SqliteTrailStore, ManualClock>,
+    (case_id, seat_id): (&CaseId, &SeatId),
+    subject: (SchemaName, Option<String>),
+    rendered: String,
 ) -> Result<(), String> {
-    let Some(send_gate) = gate else {
-        return Ok(());
-    };
-    let input = SendInput {
-        subject: SendSubject::Draft { shape, variant },
-        case: build_case_summary(engine, case_id)?,
-        to_role: role.clone(),
-        seat: SeatSummary {
-            id: seat_id.clone(),
-            role: role.clone(),
-            labels: BTreeMap::new(),
-        },
-        rendered,
-    };
-    match send_gate.decide(&input) {
-        Ok(SendVerdict::Allow) => Ok(()),
-        Ok(SendVerdict::Deny { reason }) => Err(format!("SEND_DENIED: {reason}")),
-        Err(err) => {
-            let msg = err.to_string();
-            if msg.contains("unregistered_point") {
-                Err(format!("PLUGIN_REQUIRED: {msg}"))
-            } else {
-                Err(format!("SEND_GATE_ERROR: {msg}"))
-            }
-        }
+    let input = engine
+        .draft_send_input(case_id, seat_id, subject, rendered)
+        .map_err(|e| engine_err(&e))?;
+    match engine.decide_draft(&input).map_err(|e| engine_err(&e))? {
+        SendVerdict::Allow => Ok(()),
+        SendVerdict::Deny { reason } => Err(format!("SEND_DENIED: {reason}")),
     }
 }
 
-fn union_tag_name(engine: &Engine<SqliteTrailStore, ManualClock>, debt: &OpenDebt) -> String {
-    let Some(schema_name) = debt.shape().as_schema() else {
-        return String::from("_tag");
-    };
-    let Some(schema) = engine.cases_spec().schemas().get(schema_name) else {
-        return String::from("_tag");
-    };
-    match &schema.kind {
-        TypeSchemaKind::Union { tag, .. } => tag.clone(),
-        TypeSchemaKind::String { .. }
-        | TypeSchemaKind::Number { .. }
-        | TypeSchemaKind::Boolean { .. }
-        | TypeSchemaKind::Literal(_)
-        | TypeSchemaKind::Enum { .. }
-        | TypeSchemaKind::Array { .. }
-        | TypeSchemaKind::Struct { .. }
-        | TypeSchemaKind::Ref(_) => String::from("_tag"),
-    }
+fn top_level_key(path: &JsonPointer) -> Option<String> {
+    let token = path.as_str().strip_prefix('/')?;
+    (!token.is_empty() && !token.contains('/')).then(|| token.replace("~1", "/").replace("~0", "~"))
 }
 
-fn build_answer_skeleton(
-    engine: &Engine<SqliteTrailStore, ManualClock>,
-    debt: &OpenDebt,
-    inst: &Instructions,
-) -> Value {
+fn answer_skeleton(inst: &Instructions, selected: Option<&str>) -> Value {
     let mut map = Map::new();
-    let tag_key = union_tag_name(engine, debt);
-    if inst.variants.len() == 1
-        && let Some(only) = inst.variants.first()
-    {
-        map.insert(tag_key, Value::String(only.clone()));
+    if let Some(tag) = &inst.tag {
+        let value = selected.map_or(Value::Null, |v| Value::String(v.to_owned()));
+        map.insert(tag.clone(), value);
     }
-    for field in &inst.fields {
-        if !field.required {
-            continue;
-        }
-        let raw = field.path.as_str();
-        let Some(name) = raw.strip_prefix('/') else {
-            continue;
-        };
-        if !name.is_empty() && !name.contains('/') && !map.contains_key(name) {
-            map.insert(name.to_owned(), Value::Null);
-        }
+    let fields = inst
+        .fields
+        .iter()
+        .filter(|f| f.required && f.variant.as_deref().is_none_or(|v| Some(v) == selected));
+    for key in fields.filter_map(|f| top_level_key(&f.path)) {
+        map.entry(key).or_insert(Value::Null);
     }
     Value::Object(map)
 }
@@ -292,14 +254,12 @@ pub(super) fn cmd_draft<O: Write, E: Write>(
     args: &DraftArgs,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let mut opened = match open_trail_and_gate(&args.trail, TrailMode::ReadOnly, &args.plugins) {
+    let mut opened = match open_trail(&args.trail, TrailMode::ReadOnly, &args.plugins) {
         Ok(o) => o,
         Err(msg) => return fail_err(streams.err, &msg),
     };
     let res = execute_draft(args, &mut opened);
-    if let Some(gate) = opened.send_gate {
-        drop(gate.shutdown());
-    }
+    close_plugin(opened.plugin, streams.err)?;
     match res {
         Ok(out_path) => {
             writeln!(streams.out, "DRAFT_WRITTEN {out_path}")?;
@@ -325,7 +285,10 @@ fn execute_draft(args: &DraftArgs, opened: &mut OpenedTrail) -> Result<String, S
             .ok_or_else(|| format!("INVALID_VARIANT: variant {tag:?} is not allowed"))?,
         None => answer_instructions(opened.engine.cases_spec(), &debt),
     };
-    let skeleton = build_answer_skeleton(&opened.engine, &debt, &inst);
+    let selected = match inst.variants.as_slice() {
+        [only] => Some(only.clone()),
+        _ => None,
+    };
     let draft_val = json!({
         "format": "telar.draft/1",
         "debt": {
@@ -336,22 +299,17 @@ fn execute_draft(args: &DraftArgs, opened: &mut OpenedTrail) -> Result<String, S
             "variants": inst.variants,
         },
         "instructions": inst.to_json_value(),
-        "answer": skeleton,
+        "answer": answer_skeleton(&inst, selected.as_deref()),
     });
     let text = format!(
         "{}\n",
         serde_json::to_string_pretty(&draft_val).map_err(|e| e.to_string())?
     );
-    let gate_variant = args.variant.clone().or_else(|| {
-        (inst.variants.len() == 1)
-            .then(|| inst.variants.first().cloned())
-            .flatten()
-    });
-    run_draft_gate(
-        opened.send_gate.as_mut(),
-        &opened.engine,
-        (&case_id, &seat_id, &seat_role),
-        (inst.shape, gate_variant, text.clone()),
+    gate_draft(
+        &mut opened.engine,
+        (&case_id, &seat_id),
+        (inst.shape, selected),
+        text.clone(),
     )?;
     let (files, rel) = grant_for_path(&args.out)?;
     files
@@ -365,7 +323,6 @@ struct RawDraft {
     seat_id: SeatId,
     role: RoleName,
     shape: String,
-    variants: Vec<String>,
     answer: DataMap,
     raw_text: String,
 }
@@ -403,14 +360,6 @@ fn decode_raw_draft(exact: &ExactJson, raw_text: String) -> Result<RawDraft, Str
     let seat_id = SeatId::new(req("seat")?).map_err(|e| format!("INVALID_DRAFT: {e}"))?;
     let role = RoleName::new(req("role")?).map_err(|e| format!("INVALID_DRAFT: {e}"))?;
     let shape = req("shape")?.to_owned();
-    let variants = debt
-        .get("variants")
-        .and_then(ExactJson::as_array)
-        .ok_or_else(|| String::from("INVALID_DRAFT: missing debt.variants"))?
-        .iter()
-        .filter_map(ExactJson::as_str)
-        .map(ToOwned::to_owned)
-        .collect();
     let answer = exact
         .get("answer")
         .and_then(ExactJson::as_object)
@@ -421,7 +370,6 @@ fn decode_raw_draft(exact: &ExactJson, raw_text: String) -> Result<RawDraft, Str
         seat_id,
         role,
         shape,
-        variants,
         answer,
         raw_text,
     })
@@ -446,14 +394,32 @@ fn verify_draft_debt(
     Ok(open)
 }
 
-type DraftSubject = (SchemaName, Option<String>);
+type Admission = (RawDraft, Result<AdmittedAnswer, FieldProblems>);
 
-fn draft_gate_subject(raw: &RawDraft) -> Result<DraftSubject, String> {
-    let shape = SchemaName::new(&raw.shape).map_err(|e| format!("INVALID_DRAFT: {e}"))?;
-    let variant = (raw.variants.len() == 1)
-        .then(|| raw.variants.first().cloned())
-        .flatten();
-    Ok((shape, variant))
+fn admit_draft(file: &str, opened: &mut OpenedTrail) -> Result<Admission, String> {
+    let raw = load_raw_draft(file)?;
+    let debt = verify_draft_debt(&opened.engine, &raw)?;
+    let inst = answer_instructions(opened.engine.cases_spec(), &debt);
+    let variant = inst
+        .tag
+        .as_ref()
+        .and_then(|tag| raw.answer.get(tag))
+        .and_then(ExactJson::as_str)
+        .map(ToOwned::to_owned);
+    gate_draft(
+        &mut opened.engine,
+        (&raw.case_id, &raw.seat_id),
+        (inst.shape, variant),
+        raw.raw_text.clone(),
+    )?;
+    match opened
+        .engine
+        .admit_answer(&raw.case_id, &raw.seat_id, &raw.answer)
+    {
+        Ok(admitted) => Ok((raw, Ok(admitted))),
+        Err(EngineError::InvalidAnswerShape { problems }) => Ok((raw, Err(problems))),
+        Err(err) => Err(engine_err(&err)),
+    }
 }
 
 fn format_field_problems_json(problems: &FieldProblems) -> Value {
@@ -475,20 +441,18 @@ pub(super) fn cmd_check_draft<O: Write, E: Write>(
     args: &DraftFileArgs,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let mut opened = match open_trail_and_gate(&args.trail, TrailMode::ReadOnly, &args.plugins) {
+    let mut opened = match open_trail(&args.trail, TrailMode::ReadOnly, &args.plugins) {
         Ok(o) => o,
         Err(msg) => return fail_err(streams.err, &msg),
     };
-    let outcome = execute_check_draft(&args.file, &mut opened);
-    if let Some(gate) = opened.send_gate {
-        drop(gate.shutdown());
-    }
+    let outcome = admit_draft(&args.file, &mut opened);
+    close_plugin(opened.plugin, streams.err)?;
     match outcome {
-        Ok(None) => {
+        Ok((_, Ok(_))) => {
             writeln!(streams.out, "{{\"ok\":true,\"fields\":[]}}")?;
             Ok(ExitCode::SUCCESS)
         }
-        Ok(Some(problems)) => {
+        Ok((_, Err(problems))) => {
             writeln!(streams.out, "{}", format_field_problems_json(&problems))?;
             Ok(ExitCode::from(1))
         }
@@ -496,44 +460,16 @@ pub(super) fn cmd_check_draft<O: Write, E: Write>(
     }
 }
 
-fn execute_check_draft(
-    file: &str,
-    opened: &mut OpenedTrail,
-) -> Result<Option<FieldProblems>, String> {
-    let raw = load_raw_draft(file)?;
-    let debt = verify_draft_debt(&opened.engine, &raw)?;
-    let (shape, variant) = draft_gate_subject(&raw)?;
-    run_draft_gate(
-        opened.send_gate.as_mut(),
-        &opened.engine,
-        (&raw.case_id, &raw.seat_id, &raw.role),
-        (shape, variant, raw.raw_text),
-    )?;
-    match check_answer(
-        opened.engine.cases_spec(),
-        &debt,
-        &raw.answer,
-        opened.engine.validators(),
-    ) {
-        Ok(_) => Ok(None),
-        Err(problems) => Ok(Some(problems)),
-    }
-}
-
 pub(super) fn cmd_answer<O: Write, E: Write>(
     args: &DraftFileArgs,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let mut opened = match open_trail_and_gate(&args.trail, TrailMode::ReadWrite, &args.plugins) {
+    let mut opened = match open_trail(&args.trail, TrailMode::ReadWrite, &args.plugins) {
         Ok(o) => o,
         Err(msg) => return fail_err(streams.err, &msg),
     };
     let outcome = execute_answer(&args.file, &mut opened);
-    if let Some(gate) = opened.send_gate
-        && let Err(err) = gate.shutdown()
-    {
-        return fail_err(streams.err, &format!("SEND_GATE_ERROR: {err}"));
-    }
+    close_plugin(opened.plugin, streams.err)?;
     match outcome {
         Ok(Ok(summary)) => {
             writeln!(streams.out, "{summary}")?;
@@ -551,31 +487,15 @@ fn execute_answer(
     file: &str,
     opened: &mut OpenedTrail,
 ) -> Result<Result<String, FieldProblems>, String> {
-    let raw = load_raw_draft(file)?;
-    let debt = verify_draft_debt(&opened.engine, &raw)?;
-    let (shape, variant) = draft_gate_subject(&raw)?;
-    run_draft_gate(
-        opened.send_gate.as_mut(),
-        &opened.engine,
-        (&raw.case_id, &raw.seat_id, &raw.role),
-        (shape, variant, raw.raw_text),
-    )?;
-    let admitted = match check_answer(
-        opened.engine.cases_spec(),
-        &debt,
-        &raw.answer,
-        opened.engine.validators(),
-    ) {
+    let (raw, admitted) = admit_draft(file, opened)?;
+    let admitted = match admitted {
         Ok(admitted) => admitted,
         Err(problems) => return Ok(Err(problems)),
     };
-    if let Some(gate) = &opened.send_gate {
-        opened.engine.set_send_gate(Box::new(gate.clone()));
-    }
     let entries = opened
         .engine
-        .submit_admitted_answer(&raw.seat_id, admitted)
-        .map_err(|e| format!("{}: {e}", e.code()))?;
+        .submit_answer(&raw.seat_id, admitted)
+        .map_err(|e| engine_err(&e))?;
     Ok(Ok(format!(
         "ANSWER_RECORDED {} {} ({} entries)",
         raw.case_id,
