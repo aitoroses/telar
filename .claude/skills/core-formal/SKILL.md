@@ -89,7 +89,7 @@ The number properties check the reader for texts up to 24 integer digits, 24 fra
 
 ## Coverage and sync
 
-Last confirmed at telar commit `76408eb`: these checks describe this code as it is at that commit.
+Last confirmed at telar commit `15149ad`: these checks describe this code as it is at that commit.
 
 | Check | Code it covers |
 |---|---|
@@ -104,7 +104,7 @@ Last confirmed at telar commit `76408eb`: these checks describe this code as it 
 To see whether the checks need another look, list the commits that changed covered code since the sync commit:
 
 ```
-git log --oneline 76408eb..HEAD -- crates/telar-core/src/case crates/telar-core/src/trail crates/telar-core/src/protocol/lib/jcs.rs crates/telar-core/tests/fixtures/guild-like.spec.json
+git log --oneline 15149ad..HEAD -- crates/telar-core/src/case crates/telar-core/src/trail crates/telar-core/src/protocol/lib/jcs.rs crates/telar-core/tests/fixtures/guild-like.spec.json
 ```
 
 For each commit listed:
@@ -112,6 +112,6 @@ For each commit listed:
 1. Run `just formal` and `just formal-mutants`.
 2. If a patch no longer applies, the code it breaks has moved. Write the same bug against the new code. Each patch is a plain `git diff` with `expect:` and `bug:` lines above it.
 3. If the change adds a call, an answer variant or a protocol shape, add it to `ANSWERS`, `ops` or the fixture spec. Add a `REACHED` label if it creates a situation the search must reach.
-4. Once both commands pass and the checks describe the code at the new commit, replace `76408eb` above with that commit. Move it only then.
+4. Once both commands pass and the checks describe the code at the new commit, replace `15149ad` above with that commit. Move it only then.
 
 For a change that moved the checks out of line without rechecking them, use `/maintain-formal-verification-skill`.
