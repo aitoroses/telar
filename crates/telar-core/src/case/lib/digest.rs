@@ -1,7 +1,7 @@
 use super::effects::PendingEffect;
 use crate::protocol::{
-    CanonicalError, CaseId, DataMap, EngineManagedFieldPolicy, ExactJson, ManagedFieldSource,
-    ProtocolSpec, RecordMode, canonicalize_json, sha256_hex,
+    CanonicalError, CaseId, DataMap, ExactJson, ManagedFieldSource, ProtocolSpec, RecordMode,
+    canonicalize_json, sha256_hex,
 };
 
 pub(super) fn digest_of(source: &ExactJson) -> Result<ExactJson, CanonicalError> {
@@ -14,7 +14,10 @@ pub(super) fn digest_fields(proto: &ProtocolSpec) -> impl Iterator<Item = (&str,
         .iter()
         .filter_map(|(field, policy)| match &policy.source {
             ManagedFieldSource::DigestOf(source) => Some((field.as_str(), source.as_str())),
-            ManagedFieldSource::Unsourced | ManagedFieldSource::Default(_) => None,
+            ManagedFieldSource::Unsourced
+            | ManagedFieldSource::Default(_)
+            | ManagedFieldSource::ByField { .. }
+            | ManagedFieldSource::FromPredecessor(_) => None,
         })
 }
 
@@ -32,18 +35,6 @@ pub(super) fn fill_digests(proto: &ProtocolSpec, data: &mut DataMap) -> Result<(
         }
     }
     Ok(())
-}
-
-pub(super) fn expected_initial(
-    policy: &EngineManagedFieldPolicy,
-    data: &DataMap,
-) -> Option<ExactJson> {
-    match &policy.source {
-        ManagedFieldSource::DigestOf(source) => {
-            data.get(source.as_str()).and_then(|v| digest_of(v).ok())
-        }
-        ManagedFieldSource::Unsourced | ManagedFieldSource::Default(_) => policy.default().cloned(),
-    }
 }
 
 pub(super) fn digest_effects(
