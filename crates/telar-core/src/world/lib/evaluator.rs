@@ -46,6 +46,10 @@ pub struct EvaluatorError {
 
 pub trait CheckEvaluator: Debug {
     fn evaluate(&mut self, id: &EvaluatorId, args: &DataMap) -> Result<Evaluation, EvaluatorError>;
+
+    fn admit_literals(&self, _id: &EvaluatorId, _literals: &DataMap) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -96,5 +100,11 @@ impl CheckEvaluator for EvaluatorRegistry {
                 reason: String::from("not registered"),
             })?
             .evaluate(id, args)
+    }
+
+    fn admit_literals(&self, id: &EvaluatorId, literals: &DataMap) -> Result<(), String> {
+        self.entries
+            .get(id)
+            .map_or(Ok(()), |entry| entry.admit_literals(id, literals))
     }
 }

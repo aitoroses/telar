@@ -12,7 +12,9 @@ use telar_powers::files::FilesPower;
 use telar_powers::process::ExitCode;
 use telar_scenario::loader::{ValidationIssue, load_scenario};
 use telar_scenario::plugin::PluginSet;
-use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
+use telar_scenario::runner::{
+    RunOptions, ScenarioOutcome, admit_check_literals, run_loaded_scenario,
+};
 use telar_std::{register_evaluators, register_validators};
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -201,7 +203,15 @@ fn cmd_check<O: Write, E: Write>(
     };
     let mut invalid = false;
     for item in &expanded {
-        match load_scenario(&item.files, &item.rel) {
+        let admitted = load_scenario(&item.files, &item.rel).and_then(|loaded| {
+            let issues = admit_check_literals(loaded.spec.cases(), &default_evaluators());
+            if issues.is_empty() {
+                Ok(loaded)
+            } else {
+                Err(issues)
+            }
+        });
+        match admitted {
             Ok(loaded) => {
                 writeln!(
                     streams.out,
