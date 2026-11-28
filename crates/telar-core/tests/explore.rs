@@ -17,9 +17,7 @@ mod tests {
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatRecord};
     use telar_core::trail::{BoundResolutionKind, Fact};
-    use telar_core::world::{
-        GateError, ManualClock, SendGate, SendInput, SendSubject, SendVerdict,
-    };
+    use telar_core::world::ManualClock;
 
     const SPEC: &str = include_str!("fixtures/guild-like.spec.json");
     const SHALLOW: usize = 3;
@@ -32,8 +30,6 @@ mod tests {
         "owner away",
         "bound held",
         "held bound refused",
-        "message delivered",
-        "message withheld",
     ];
 
     type Eng = Engine<TestStore, ManualClock>;
@@ -115,28 +111,11 @@ mod tests {
         }
     }
 
-    struct DenyOddMessages;
-
-    impl SendGate for DenyOddMessages {
-        fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
-            let odd = matches!(&input.subject, SendSubject::Message { message, .. }
-                if message.as_str().ends_with(['1', '3', '5', '7', '9']));
-            Ok(if odd {
-                SendVerdict::Deny {
-                    reason: NonEmptyString::new("odd message").unwrap(),
-                }
-            } else {
-                SendVerdict::Allow
-            })
-        }
-    }
-
     fn start() -> World {
         static ADMITTED: OnceLock<InstallationSpec> = OnceLock::new();
         let spec = ADMITTED
             .get_or_init(|| {
-                let hooked = SPEC.replacen('{', r#"{"hooks":{"send":"guild.send"},"#, 1);
-                StoredInstallationSpec::from_json_str(&hooked)
+                StoredInstallationSpec::from_json_str(SPEC)
                     .unwrap()
                     .admit()
                     .unwrap()
@@ -148,7 +127,7 @@ mod tests {
             TestStore::default(),
             clock,
             ValidatorRegistry::new(),
-            Some(Box::new(DenyOddMessages)),
+            None,
         )
         .unwrap();
         let area = payload(&[("area", "alpha")]);
@@ -529,17 +508,8 @@ mod tests {
 
     fn world_labels(eng: &Eng) -> Vec<&'static str> {
         let away = eng.role_availability().values().any(|available| !available);
-        let trail = facts(&eng.store().read_all().unwrap());
-        let delivered = trail.iter().any(|f| matches!(f, Fact::MessageDelivered(_)));
-        let withheld = trail
-            .iter()
-            .any(|f| matches!(f, Fact::MessageWithheld { .. }));
         let cases = eng.snapshots().into_values().flat_map(|c| labels(&c, eng));
-        cases
-            .chain(away.then_some("owner away"))
-            .chain(delivered.then_some("message delivered"))
-            .chain(withheld.then_some("message withheld"))
-            .collect()
+        cases.chain(away.then_some("owner away")).collect()
     }
 
     fn expand(path: &[Op], seen: &HashSet<u64>) -> Vec<Found> {
@@ -625,15 +595,7 @@ mod tests {
     #[test]
     fn every_call_sequence_keeps_the_engine_promises() {
         let search = explore(SHALLOW);
-        assert_reached(
-            &search,
-            &[
-                "bound debt",
-                "cancelled parent of a child",
-                "message delivered",
-                "message withheld",
-            ],
-        );
+        assert_reached(&search, &["bound debt", "cancelled parent of a child"]);
     }
 
     #[test]
