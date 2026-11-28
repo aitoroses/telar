@@ -2,11 +2,14 @@
 mod tests {
     include!("common/mod.rs");
 
-    use telar_core::case::{Engine, EngineError, OpenDebt, check_answer, replay_from_store};
+    use telar_core::case::{
+        Engine, EngineError, OpenDebt, answer_instructions, answer_instructions_for_variant,
+        check_answer, replay_from_store,
+    };
     use telar_core::protocol::{
-        CaseId, DataMap, ExactJson, FieldProblem, InstallationSpec, JsonPointer, NonEmptyString,
-        ProblemCode, ProtocolName, RoleName, SchemaName, ValidatorId, ValidatorRegistry,
-        ValueValidator, parse_exact_json,
+        Audience, CaseId, DataMap, ExactJson, FieldProblem, InstallationSpec, JsonPointer,
+        NonEmptyString, ProblemCode, ProtocolName, RoleName, SchemaName, ValidatorId,
+        ValidatorRegistry, ValueValidator, parse_exact_json,
     };
     use telar_core::seat::SeatBinding;
     use telar_core::trail::AnswerShape;
@@ -131,7 +134,38 @@ mod tests {
     }
 
     #[test]
-    fn submit_admitted_answer_round_trips_through_check_answer() {
+    fn answer_instructions_emits_annotations_and_variants() {
+        let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
+        let inst = answer_instructions(spec.cases(), &debt("matrix-ans", None));
+        assert_eq!(
+            inst,
+            answer_instructions(spec.cases(), &debt("matrix-ans", None))
+        );
+        let title = inst
+            .fields
+            .iter()
+            .find(|f| f.path.as_str() == "/title")
+            .unwrap();
+        assert_eq!(
+            title.description.as_ref().map(NonEmptyString::as_str),
+            Some("Title line")
+        );
+        assert_eq!(title.audience, Some(Audience::Person));
+        assert_eq!(title.limits.max_length, Some(8));
+        let ud = debt("union-ans", Some(vec!["Merge", "Note"]));
+        let merge = answer_instructions_for_variant(spec.cases(), &ud, "Merge").unwrap();
+        assert_eq!(merge.variants, vec![String::from("Merge")]);
+        assert!(
+            merge
+                .fields
+                .iter()
+                .any(|f| f.path.as_str() == "/head" && f.required)
+        );
+        assert!(answer_instructions_for_variant(spec.cases(), &ud, "Close").is_none());
+    }
+
+    #[test]
+    fn submit_admitted_answer_round_trip() {
         let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
         let mut eng = Engine::new(
             spec,

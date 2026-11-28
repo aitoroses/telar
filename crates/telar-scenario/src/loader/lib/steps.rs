@@ -1,15 +1,16 @@
 use super::types::{
-    AwaitedCheckExpect, CountExpect, DebtExpect, ResultExpect, ScenarioInput, ScenarioSeatBinding,
-    ScenarioStep, SeatDebtExpect, StepBind, StepExpect, TrailExpect, TrailScope, ValidationIssue,
-    ViewExpect, WorldExpect,
+    AwaitedCheckExpect, CountExpect, DebtExpect, FieldProblemExpect, InstructionFieldExpect,
+    InstructionsExpect, ResultExpect, ScenarioInput, ScenarioSeatBinding, ScenarioStep,
+    SeatDebtExpect, StepBind, StepExpect, TrailExpect, TrailScope, ValidationIssue, ViewExpect,
+    WorldExpect,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use telar_core::case::{CasePhase, CheckOutcome, RoleAvailability};
 use telar_core::protocol::{
-    CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, MessageKindName, NamespacedName,
-    NonEmptyString, ProtocolName, RoleName, StateName,
+    Audience, CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, MessageKindName,
+    NamespacedName, NonEmptyString, ProtocolName, RoleName, StateName,
 };
 use telar_core::world::TimestampMs;
 
@@ -391,11 +392,7 @@ impl StepCtx<'_> {
     }
 
     fn parse_expect(&mut self, obj: &Obj, path: &str) -> StepExpect {
-        let result = obj_opt(obj, "result").map(|m| ResultExpect {
-            ok: m.get("ok").and_then(ExactJson::as_bool),
-            code: str_opt(m, "code").map(ToOwned::to_owned),
-            reason_contains: str_opt(m, "reasonContains").map(ToOwned::to_owned),
-        });
+        let result = obj_opt(obj, "result").map(parse_result_expect);
         let states = self.map_case_expect(obj, "states", path, Self::parse_state_entry);
         let phases = self.map_case_expect(obj, "phases", path, |_, _, v, _| parse_phase(v));
         let data = self.map_case_expect(obj, "data", path, |ctx, _, v, p| {
@@ -725,6 +722,27 @@ impl StepCtx<'_> {
     }
 }
 
+fn parse_result_expect(m: &Obj) -> ResultExpect {
+    let fields = arr_opt(m, "fields").map(|arr| {
+        arr.iter()
+            .filter_map(|item| {
+                let fobj = item.as_object()?;
+                Some(FieldProblemExpect {
+                    path: str_opt(fobj, "path")?.to_owned(),
+                    code: str_opt(fobj, "code")?.to_owned(),
+                    fix: str_opt(fobj, "fix").map(ToOwned::to_owned),
+                })
+            })
+            .collect()
+    });
+    ResultExpect {
+        ok: m.get("ok").and_then(ExactJson::as_bool),
+        code: str_opt(m, "code").map(ToOwned::to_owned),
+        reason_contains: str_opt(m, "reasonContains").map(ToOwned::to_owned),
+        fields,
+    }
+}
+
 fn parse_debt_expect(obj: &Obj) -> Option<DebtExpect> {
     let variants = arr_opt(obj, "variants").map(|a| {
         a.iter()
@@ -732,12 +750,37 @@ fn parse_debt_expect(obj: &Obj) -> Option<DebtExpect> {
             .map(ToOwned::to_owned)
             .collect()
     });
+    let instructions = obj_opt(obj, "instructions").map(parse_instructions_expect);
     Some(DebtExpect {
         shape: str_opt(obj, "shape")?.to_owned(),
         scope: str_opt(obj, "scope").map(ToOwned::to_owned),
         variants,
         reason: str_opt(obj, "reason").map(ToOwned::to_owned),
+        instructions,
     })
+}
+
+fn parse_instructions_expect(obj: &Obj) -> InstructionsExpect {
+    let fields = arr_opt(obj, "fields").map_or_else(Vec::new, |arr| {
+        arr.iter()
+            .filter_map(|item| {
+                let fobj = item.as_object()?;
+                let audience = str_opt(fobj, "audience").and_then(|s| match s {
+                    "person" => Some(Audience::Person),
+                    "agent" => Some(Audience::Agent),
+                    _ => None,
+                });
+                Some(InstructionFieldExpect {
+                    path: str_opt(fobj, "path")?.to_owned(),
+                    description: str_opt(fobj, "description").map(ToOwned::to_owned),
+                    kind: str_opt(fobj, "kind").map(ToOwned::to_owned),
+                    required: fobj.get("required").and_then(ExactJson::as_bool),
+                    audience,
+                })
+            })
+            .collect()
+    });
+    InstructionsExpect { fields }
 }
 
 fn parse_bind_index(obj: &Obj, path: &str, issues: &mut Vec<ValidationIssue>) -> Option<i64> {

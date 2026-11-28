@@ -1,8 +1,8 @@
 use super::queries::OpenDebt;
 use crate::protocol::{
-    CaseId, CasesSpec, DataMap, ExactJson, FieldProblem, FieldProblems, FieldSchema, JsonPointer,
-    LiteralValue, NonEmptyString, ProblemCode, RoleName, TypeAnnotations, TypeSchema,
-    TypeSchemaKind, ValidatorRegistry, check_value_problems,
+    CaseId, CasesSpec, DataMap, ExactJson, FieldProblem, FieldProblems, FieldSchema, Instructions,
+    JsonPointer, LiteralValue, NonEmptyString, ProblemCode, RoleName, SchemaName, TypeAnnotations,
+    TypeSchema, TypeSchemaKind, ValidatorRegistry, build_instructions, check_value_problems,
 };
 use crate::trail::AnswerShape;
 use std::collections::BTreeMap;
@@ -88,6 +88,41 @@ pub(super) fn check_answer_owned(
         shape: debt.shape.clone(),
         payload,
     })
+}
+
+#[must_use]
+pub fn answer_instructions(spec: &CasesSpec, debt: &OpenDebt) -> Instructions {
+    answer_instructions_with_variants(spec, debt, debt.variants.as_deref())
+}
+
+#[must_use]
+pub fn answer_instructions_for_variant(
+    spec: &CasesSpec,
+    debt: &OpenDebt,
+    variant: &str,
+) -> Option<Instructions> {
+    let full = answer_instructions(spec, debt);
+    full.variants.iter().any(|v| v == variant).then(|| {
+        let only = [variant.to_owned()];
+        answer_instructions_with_variants(spec, debt, Some(&only))
+    })
+}
+
+fn answer_instructions_with_variants(
+    spec: &CasesSpec,
+    debt: &OpenDebt,
+    allowed_variants: Option<&[String]>,
+) -> Instructions {
+    let shape =
+        SchemaName::new(debt.shape.as_str()).unwrap_or_else(|_| SchemaName::bound_resolution());
+    let Some(root) = resolve_debt_schema(spec, &debt.shape) else {
+        return Instructions {
+            shape,
+            variants: Vec::new(),
+            fields: Vec::new(),
+        };
+    };
+    build_instructions(shape, &root, spec.schemas(), allowed_variants)
 }
 
 fn resolve_debt_schema(spec: &CasesSpec, shape: &AnswerShape) -> Option<TypeSchema> {

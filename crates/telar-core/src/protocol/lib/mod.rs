@@ -2,6 +2,7 @@ mod admit;
 mod admit_verify;
 mod admit_wire;
 mod ids;
+mod instructions;
 mod jcs;
 mod json_schema;
 mod problems;
@@ -15,6 +16,7 @@ pub use self::ids::{
     MessageKindName, Namespace, NamespacedName, NonEmptyString, ProtocolName, RoleName, RosterHash,
     SchemaName, Sha256Hex, SpecHash, StateName, StepName, ValidatorId, is_identifier,
 };
+pub use self::instructions::{FieldInstruction, Instructions, Limits, build_instructions};
 pub use self::jcs::{
     CanonicalError, ExactJson, JsonInteger, JsonNumber, StrictJsonError, canonicalize_json,
     parse_exact_json, parse_strict_json, sha256_hex,

@@ -3,8 +3,8 @@ use super::t5a::{
     check_t5a_expects, drain_world_seats, resolve_step_binds, run_t5a_input, verify_t5a_replay,
 };
 use crate::loader::{
-    AwaitedCheckExpect, LoadedScenario, ResultExpect, ScenarioInput, ScenarioStep, StepBind,
-    StepExpect, TrailExpect, TrailScope, ValidationIssue, WorldExpect,
+    AwaitedCheckExpect, FieldProblemExpect, LoadedScenario, ResultExpect, ScenarioInput,
+    ScenarioStep, StepBind, StepExpect, TrailExpect, TrailScope, ValidationIssue, WorldExpect,
 };
 use crate::matcher::{
     entry_to_match_value, matches_subset, substitute_aliases, substitute_exact_aliases,
@@ -16,7 +16,7 @@ use telar_core::case::{
     AwaitedCheck, CaseSnapshot, Engine, EngineError, ReplayedWorld, replay_from_store,
 };
 use telar_core::protocol::{
-    CaseId, DataMap, NamespacedName, RoleName, ValidatorRegistry, canonicalize_json,
+    CaseId, DataMap, FieldProblem, NamespacedName, RoleName, ValidatorRegistry, canonicalize_json,
     data_map_to_value,
 };
 use telar_core::trail::{
@@ -65,6 +65,7 @@ pub(super) struct StepResult {
     ok: bool,
     code: Option<String>,
     reason: Option<String>,
+    fields: Vec<FieldProblem>,
     entries: Vec<Entry>,
     extensions: BTreeMap<NamespacedName, Value>,
 }
@@ -75,6 +76,7 @@ impl StepResult {
             ok: true,
             code: None,
             reason: None,
+            fields: Vec::new(),
             entries,
             extensions: BTreeMap::new(),
         }
@@ -86,10 +88,16 @@ impl StepResult {
         } else {
             Vec::new()
         };
+        let fields = if let EngineError::InvalidAnswerShape { problems } = err {
+            problems.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
         Self {
             ok: false,
             code: Some(err.code().to_owned()),
             reason: Some(err.to_string()),
+            fields,
             entries,
             extensions: BTreeMap::new(),
         }
@@ -106,11 +114,27 @@ impl StepResult {
         Self::fail(code, reason)
     }
 
+    pub(super) fn custom_err_with_fields(
+        code: &str,
+        reason: impl Into<String>,
+        fields: Vec<FieldProblem>,
+    ) -> Self {
+        Self {
+            ok: false,
+            code: Some(code.to_owned()),
+            reason: Some(reason.into()),
+            fields,
+            entries: Vec::new(),
+            extensions: BTreeMap::new(),
+        }
+    }
+
     fn fail(code: impl Into<String>, reason: impl Into<String>) -> Self {
         Self {
             ok: false,
             code: Some(code.into()),
             reason: Some(reason.into()),
+            fields: Vec::new(),
             entries: Vec::new(),
             extensions: BTreeMap::new(),
         }
@@ -434,6 +458,7 @@ fn run_extension_input(
                         ok: true,
                         code: None,
                         reason: None,
+                        fields: Vec::new(),
                         entries: vec![entry],
                         extensions: ext.entries().clone(),
                     },
@@ -441,6 +466,7 @@ fn run_extension_input(
                         ok: false,
                         code: Some(code),
                         reason: Some(message),
+                        fields: Vec::new(),
                         entries: vec![entry],
                         extensions: BTreeMap::new(),
                     },
@@ -460,6 +486,7 @@ fn run_cancel_input(ctx: &mut StepCtx<'_, '_>, case_alias: &str, reason: &str) -
             ok: false,
             code: Some(String::from("UNKNOWN_CASE")),
             reason: Some(format!("unbound case alias {case_alias}")),
+            fields: Vec::new(),
             entries: Vec::new(),
             extensions: BTreeMap::new(),
         };
@@ -585,6 +612,54 @@ fn check_result_expect(
             ),
         ));
     }
+    if let Some(want_fields) = &exp.fields
+        && !field_problems_match_exact(want_fields, &actual.fields)
+    {
+        failures.push(ScenarioFailure::new(
+            idx,
+            "result.fields",
+            format!("expected fields {want_fields:?}, got {:?}", actual.fields),
+        ));
+    }
+}
+
+fn field_problems_match_exact(want: &[FieldProblemExpect], actual: &[FieldProblem]) -> bool {
+    if want.len() != actual.len() {
+        return false;
+    }
+    let mut used = vec![false; actual.len()];
+    match_fields_rec(want, actual, &mut used)
+}
+
+fn match_fields_rec(
+    want: &[FieldProblemExpect],
+    actual: &[FieldProblem],
+    used: &mut [bool],
+) -> bool {
+    let Some((head, tail)) = want.split_first() else {
+        return true;
+    };
+    for (idx, act) in actual.iter().enumerate() {
+        if used.get(idx).copied().unwrap_or(true) || !one_field_matches(head, act) {
+            continue;
+        }
+        if let Some(slot) = used.get_mut(idx) {
+            *slot = true;
+        }
+        if match_fields_rec(tail, actual, used) {
+            return true;
+        }
+        if let Some(slot) = used.get_mut(idx) {
+            *slot = false;
+        }
+    }
+    false
+}
+
+fn one_field_matches(want: &FieldProblemExpect, actual: &FieldProblem) -> bool {
+    want.path == actual.path.as_str()
+        && want.code == actual.code.to_string()
+        && want.fix.as_deref().is_none_or(|f| actual.fix.as_str() == f)
 }
 
 fn check_case_expectations(

@@ -6,7 +6,9 @@ mod queries;
 mod reducer;
 mod steps;
 
-pub use self::answer::{AdmittedAnswer, check_answer};
+pub use self::answer::{
+    AdmittedAnswer, answer_instructions, answer_instructions_for_variant, check_answer,
+};
 pub use self::engine::{
     BoundSeat, Engine, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability,
     SendMessageRequest,
