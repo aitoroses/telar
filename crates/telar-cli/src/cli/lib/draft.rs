@@ -162,12 +162,14 @@ fn open_trail(
             Ok(Some(gate))
         },
     )
-    .map_err(|err| match err {
-        EngineError::Gate(GateError::PluginRequired { message }) => {
+    .map_err(|err| {
+        if let EngineError::Gate(GateError::PluginRequired { message }) = &err {
             format!("PLUGIN_REQUIRED: {message}")
+        } else if let EngineError::Gate(_) = &err {
+            engine_err(&err)
+        } else {
+            format!("REPLAY_ERROR: {err}")
         }
-        EngineError::Gate(_) => engine_err(&err),
-        other => format!("REPLAY_ERROR: {other}"),
     })?;
     Ok(OpenedTrail { engine, plugin })
 }
