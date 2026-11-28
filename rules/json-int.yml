@@ -1,0 +1,24 @@
+id: json-int-no-lossy-parse
+language: rust
+severity: warning
+message: JSON integer read or float integer check bypasses JsonInteger (structural)
+note: |
+  Pressure: reading integers from serde_json::Value/Number or checking float fract()/trunc() accepts rounded near-integers like 1.00000000000000001.
+  Question: how can this boundary keep ExactJson and decode through JsonInteger::from_exact?
+  Ideal: every JSON integer comes from exact number text via JsonInteger
+files:
+  - crates/*/src/**/*.rs
+rule:
+  not:
+    matches: in-test
+  any:
+    - pattern: Value::as_u64
+    - pattern: Value::as_i64
+    - pattern: Value::is_u64
+    - pattern: Value::is_i64
+    - pattern: Number::as_u64
+    - pattern: Number::as_i64
+    - pattern: Number::is_u64
+    - pattern: Number::is_i64
+    - pattern: $X.fract()
+    - pattern: $X.trunc()

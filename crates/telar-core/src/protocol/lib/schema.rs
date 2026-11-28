@@ -1,4 +1,5 @@
 use super::ids::SchemaName;
+use super::json_schema::JsonInteger;
 use core::fmt;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -436,7 +437,7 @@ fn check_num_val(schema: &TypeSchema, value: &Value, path: &str, errors: &mut Ve
         errors.push(ValueError::new(path, "expected finite number"));
         return;
     };
-    if *integer && f.fract() != 0.0 {
+    if *integer && num.to_string().parse::<JsonInteger>().is_err() {
         errors.push(ValueError::new(path, "expected integer"));
     }
     if min.is_some_and(|lo| f < lo) {

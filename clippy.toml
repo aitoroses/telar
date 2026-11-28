@@ -15,6 +15,18 @@ disallowed-methods = [
   { path = "std::env::var", reason = "configuration is read once, at the edge" },
   { path = "std::process::Command::new", reason = "process execution belongs to telar-powers" },
   { path = "std::thread::sleep", reason = "wait for a condition with telar_scratch::wait_until instead" },
+  { path = "serde_json::Value::as_u64", reason = "read JSON integers only through ExactJson and JsonInteger" },
+  { path = "serde_json::Value::as_i64", reason = "read JSON integers only through ExactJson and JsonInteger" },
+  { path = "serde_json::Value::is_u64", reason = "read JSON integers only through ExactJson and JsonInteger" },
+  { path = "serde_json::Value::is_i64", reason = "read JSON integers only through ExactJson and JsonInteger" },
+  { path = "serde_json::Number::as_u64", reason = "read JSON integers only through ExactJson and JsonInteger" },
+  { path = "serde_json::Number::as_i64", reason = "read JSON integers only through ExactJson and JsonInteger" },
+  { path = "serde_json::Number::is_u64", reason = "read JSON integers only through ExactJson and JsonInteger" },
+  { path = "serde_json::Number::is_i64", reason = "read JSON integers only through ExactJson and JsonInteger" },
+  { path = "f64::fract", reason = "never judge integer-ness after float conversion; use JsonInteger from exact text" },
+  { path = "f64::trunc", reason = "never judge integer-ness after float conversion; use JsonInteger from exact text" },
+  { path = "f32::fract", reason = "never judge integer-ness after float conversion; use JsonInteger from exact text" },
+  { path = "f32::trunc", reason = "never judge integer-ness after float conversion; use JsonInteger from exact text" },
 ]
 disallowed-macros = [
   { path = "std::println", reason = "output goes through the single emitter" },

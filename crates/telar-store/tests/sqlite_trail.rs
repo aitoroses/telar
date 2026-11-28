@@ -8,7 +8,7 @@ mod tests {
     use telar_core::case::{CasePhase, CheckOutcome, Engine, ReplayError, replay_from_store};
     use telar_core::protocol::{
         CasesHash, CheckId, DataMap, InstallationSpec, NamespacedName, ProtocolName,
-        StoredInstallationSpec, ValidatorRegistry,
+        StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::trail::{
         Entry, ExtensionObservation, ExtensionPoint, InputDigest, StepIndex, StoreError,
@@ -176,7 +176,10 @@ mod tests {
                 method: String::from("cancel"),
             },
             kind: String::from("case-cancelled"),
-            payload: json!({ "case_id": case_id, "reason": "cross-version" }),
+            payload: parse_exact_json(&format!(
+                r#"{{"case_id":"{case_id}","reason":"cross-version"}}"#
+            ))
+            .unwrap(),
         }
         .check()
         .unwrap()
@@ -237,7 +240,10 @@ mod tests {
         ));
     }
 
-    fn write_extension_trail(path: &Path, name: &str) -> (FilesPower, ExtensionObservation) {
+    fn write_extension_trail(
+        path: &Path,
+        name: &str,
+    ) -> (FilesPower, ExtensionObservation, ExtensionObservation) {
         let files = files_power_for(path);
         let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
         let store = SqliteTrailStore::open_granted(files.open_sqlite(name).unwrap()).unwrap();
@@ -260,17 +266,61 @@ mod tests {
             NamespacedName::new("guild.config-errors").unwrap(),
             json!([]),
         )]);
-        let obs = ExtensionObservation::new(StepIndex::new(0), point, digest, ext).unwrap();
+        let obs = ExtensionObservation::new(
+            StepIndex::new(0).unwrap(),
+            point.clone(),
+            digest.clone(),
+            ext,
+        )
+        .unwrap();
+        let err_obs = ExtensionObservation::new_error(
+            StepIndex::new(1).unwrap(),
+            point,
+            digest,
+            String::from("BAD"),
+            String::from("sample error"),
+        )
+        .unwrap();
         engine
             .record_extension_observation(obs.clone(), Some(String::from("guild-config")))
             .unwrap();
-        (files, obs)
+        engine
+            .record_extension_observation(err_obs.clone(), Some(String::from("guild-config")))
+            .unwrap();
+        (files, obs, err_obs)
     }
+
+    const EXT_TAMPER_CASES: &[(&str, &str)] = &[
+        (
+            "case_id",
+            "DROP TRIGGER facts_no_update; UPDATE facts SET case_id = 'c-000001' WHERE kind = 'extension-observed';",
+        ),
+        (
+            "extra",
+            "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, '}', ',\"extra\":1}') WHERE kind = 'extension-observed';",
+        ),
+        (
+            "frac",
+            "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, '\"step_index\":0', '\"step_index\":0.5') WHERE kind = 'extension-observed';",
+        ),
+        (
+            "near_int",
+            "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, '\"step_index\":0', '\"step_index\":0.99999999999999999') WHERE kind = 'extension-observed';",
+        ),
+        (
+            "ns",
+            "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, 'guild.config-errors', 'other.config-errors') WHERE kind = 'extension-observed';",
+        ),
+        (
+            "dup",
+            "INSERT INTO facts (batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload) SELECT 'b-000099', 'f-000099', at_ms, spec_version, NULL, source, ref, method, kind, payload FROM facts WHERE kind = 'extension-observed' LIMIT 1;",
+        ),
+    ];
 
     #[test]
     fn extension_observed_sqlite_round_trip_and_tamper_rejection() {
         let dir = scratch("store-ext-obs").unwrap();
-        let (files, obs) = write_extension_trail(&dir, "ext.sqlite");
+        let (files, obs, err_obs) = write_extension_trail(&dir, "ext.sqlite");
         let ro = files.open_existing_sqlite("ext.sqlite").unwrap();
         let world = replay_from_store(
             &SqliteTrailStore::open_existing_granted(ro).unwrap(),
@@ -278,34 +328,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(world.cases().len(), 1);
-        assert_eq!(
-            world.extension_observations().get(&StepIndex::new(0)),
-            Some(&obs)
-        );
+        let ext_map = world.extension_observations();
+        assert_eq!(ext_map.get(&StepIndex::new(0).unwrap()), Some(&obs));
+        assert_eq!(ext_map.get(&StepIndex::new(1).unwrap()), Some(&err_obs));
 
-        let cases: &[(&str, &str)] = &[
-            (
-                "case_id",
-                "DROP TRIGGER facts_no_update; UPDATE facts SET case_id = 'c-000001' WHERE kind = 'extension-observed';",
-            ),
-            (
-                "extra",
-                "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, '}', ',\"extra\":1}') WHERE kind = 'extension-observed';",
-            ),
-            (
-                "frac",
-                "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, '\"step_index\":0', '\"step_index\":0.5') WHERE kind = 'extension-observed';",
-            ),
-            (
-                "ns",
-                "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, 'guild.config-errors', 'other.config-errors') WHERE kind = 'extension-observed';",
-            ),
-            (
-                "dup",
-                "INSERT INTO facts (batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload) SELECT 'b-000099', 'f-000099', at_ms, spec_version, NULL, source, ref, method, kind, payload FROM facts WHERE kind = 'extension-observed';",
-            ),
-        ];
-        for (label, sql) in cases {
+        for (label, sql) in EXT_TAMPER_CASES {
             let copy = format!("{label}.sqlite");
             fs::copy(dir.join("ext.sqlite"), dir.join(&copy)).unwrap();
             let raw = Connection::open(dir.join(&copy)).unwrap();
@@ -319,5 +346,52 @@ mod tests {
                 "tamper case {label} unexpectedly replayed"
             );
         }
+    }
+
+    #[test]
+    fn f1_t2_sqlite_replay_rejects_near_integer_visit_and_accepts_integral_float() {
+        let dir = scratch("store-exact-visit").unwrap();
+        let files = files_power_for(&dir);
+        let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
+        let store = SqliteTrailStore::open_granted(files.open_sqlite("v.sqlite").unwrap()).unwrap();
+        let mut engine = Engine::new(
+            spec,
+            store,
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+        )
+        .unwrap();
+        let ver = dm(&[("version", json!("1.0.0"))]);
+        engine
+            .open_case(&ProtocolName::new("release").unwrap(), ver.clone())
+            .unwrap();
+        engine
+            .observe_check(
+                &CheckId::new("release.ci-green").unwrap(),
+                &ver,
+                CheckOutcome::Passed,
+                None,
+            )
+            .unwrap();
+        drop(engine);
+
+        let sql = |from: &str, to: &str| {
+            let raw = Connection::open(dir.join("v.sqlite")).unwrap();
+            raw.execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS facts_no_update; UPDATE facts SET payload = replace(payload, '{from}', '{to}') WHERE kind = 'step-taken';"
+            ))
+            .unwrap();
+        };
+        let replay = || {
+            let ro = files.open_existing_sqlite("v.sqlite").unwrap();
+            replay_from_store(
+                &SqliteTrailStore::open_existing_granted(ro).unwrap(),
+                &ValidatorRegistry::new(),
+            )
+        };
+        sql(r#""visit":1"#, r#""visit":0.99999999999999999"#);
+        assert!(replay().is_err());
+        sql(r#""visit":0.99999999999999999"#, r#""visit":1.0"#);
+        assert!(replay().is_ok());
     }
 }
