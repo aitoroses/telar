@@ -7,7 +7,7 @@ use super::steps::{
 };
 use super::{
     BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase, CaseRecord, CaseSnapshot,
-    CaseTable, ReplayError, join_display, proto_for, require_pinned_case,
+    CaseTable, ReplayError, join_display, proto_for, require_pinned_case, unjustified_ack_fact,
 };
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ExactJson, JsonInteger, MessageKindName, NonEmptyString,
@@ -138,6 +138,7 @@ fn verify_and_link_parent(
             prec.snapshot.phase,
             CasePhase::Open | CasePhase::FinalPendingEffects
         ),
+        OpenOrigin::AckMissed { .. } => false,
     };
     if !phase_ok {
         return Err(ReplayError::UnjustifiedChildOpen {
@@ -203,6 +204,7 @@ fn verify_open_origin(
             Ok(())
         }
         OpenOrigin::ChildEffect { .. } => verify_child_effect_open(table, fact),
+        OpenOrigin::AckMissed { .. } => Err(unjustified_ack_fact(fact)),
     }
 }
 
@@ -283,6 +285,10 @@ pub(super) fn apply_t5a_fact(
         | Fact::CaseClosed { .. }
         | Fact::CaseCancelled { .. }
         | Fact::ExtensionObserved(_) => Ok(()),
+        Fact::ClockAdvanced { .. }
+        | Fact::MessageRead { .. }
+        | Fact::MessageAcked { .. }
+        | Fact::AckMissed { .. } => Err(unjustified_ack_fact(fact)),
     }
 }
 

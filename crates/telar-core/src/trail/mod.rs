@@ -1,8 +1,9 @@
 mod lib;
 
 pub use self::lib::{
-    AnswerShape, BatchId, BoundResolution, BoundResolutionKind, ChildEndOutcome, Entry,
-    ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, Fact, FactId,
-    InputDigest, MessageOrigin, OpenOrigin, Provenance, Seq, SpecArtifact, StepIndex, StoreError,
-    StoredEntry, StoredProvenance, StoredSpecArtifact, TrailError, TrailStore,
+    Ack, AnswerShape, Attempt, BatchId, BoundResolution, BoundResolutionKind, ChildEndOutcome,
+    Entry, ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, Fact, FactId,
+    InputDigest, MessageOrigin, MissActionKind, OpenOrigin, Provenance, Seq, SpecArtifact,
+    StepIndex, StoreError, StoredEntry, StoredProvenance, StoredSpecArtifact, TrailError,
+    TrailStore,
 };

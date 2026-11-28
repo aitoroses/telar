@@ -1,6 +1,8 @@
+use super::acks::{encode_attempt, parse_attempt};
 use super::{
-    AnswerShape, BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageOrigin,
-    OpenOrigin, TrailError, check_allowed_fields, malformed, opt_str, req_data_map, req_str,
+    AnswerShape, BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, FactId,
+    MessageOrigin, OpenOrigin, TrailError, check_allowed_fields, malformed, opt_str, req_data_map,
+    req_str,
 };
 use crate::protocol::{
     BoundKey, BoundLimit, BoundName, CaseId, ClassName, DataMap, ExactJson, JsonInteger,
@@ -113,6 +115,19 @@ pub(super) fn parse_open_origin(
     let o = Obj::from(val, "case-opened", "origin")?;
     match o.str("kind")? {
         "external" => o.allow(&["kind"]).map(|()| OpenOrigin::External),
+        "ack-missed" => {
+            o.allow(&["kind", "message", "attempt"])?;
+            if parent.is_some() {
+                return Err(malformed(
+                    o.1,
+                    "ack-missed origin opens a case with no parent",
+                ));
+            }
+            Ok(OpenOrigin::AckMissed {
+                message: o.id("message", FactId::new)?,
+                attempt: parse_attempt(o.0, o.1)?,
+            })
+        }
         "child-effect" => {
             o.allow(&["kind", "parent_case_id", "parent_step"])?;
             let pid = o.id("parent_case_id", CaseId::new)?;
@@ -312,6 +327,9 @@ pub(super) fn encode_open_origin(origin: &OpenOrigin) -> ExactJson {
             parent_step: st,
         } => {
             ex!("kind" => s("child-effect"), "parent_case_id" => s(p.as_str()), "parent_step" => s(st.as_str()))
+        }
+        OpenOrigin::AckMissed { message, attempt } => {
+            ex!("kind" => s("ack-missed"), "message" => s(message.as_str()), "attempt" => encode_attempt(*attempt))
         }
     }
 }

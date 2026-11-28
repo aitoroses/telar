@@ -1,10 +1,13 @@
+mod acks;
 mod codec;
 mod extension;
 
+pub use self::acks::{Ack, MissActionKind};
 pub use self::extension::{
     ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, InputDigest, StepIndex,
 };
 
+use self::acks::{parse_ack_fact, write_ack_fields};
 use self::codec::{
     encode_open_origin, parse_bound_resolution, parse_open_origin, parse_t5a_fact, write_t5a_fields,
 };
@@ -17,10 +20,44 @@ use crate::protocol::{
 use crate::seat::{SeatBinding, SeatId};
 use crate::world::TimestampMs;
 use core::fmt;
+use core::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Attempt(NonZeroU32);
+
+impl Attempt {
+    pub const FIRST: Self = Self(NonZeroU32::MIN);
+
+    #[must_use]
+    pub const fn new(value: u32) -> Option<Self> {
+        match NonZeroU32::new(value) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub fn from_exact(value: &ExactJson) -> Option<Self> {
+        let int = JsonInteger::from_exact(value)?;
+        let raw = u32::try_from(int.as_i64()).ok()?;
+        Self::new(raw)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+impl fmt::Display for Attempt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FactId(String);
@@ -292,6 +329,10 @@ pub enum OpenOrigin {
         parent_case_id: CaseId,
         parent_step: StepName,
     },
+    AckMissed {
+        message: FactId,
+        attempt: Attempt,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,6 +546,27 @@ pub enum Fact {
         outcome: ChildEndOutcome,
     },
     ExtensionObserved(ExtensionObservation),
+    ClockAdvanced {
+        at_ms: JsonInteger,
+    },
+    MessageRead {
+        case_id: CaseId,
+        message: FactId,
+        seat_id: SeatId,
+    },
+    MessageAcked {
+        case_id: CaseId,
+        message: FactId,
+        seat_id: SeatId,
+        role: RoleName,
+        payload: DataMap,
+    },
+    AckMissed {
+        case_id: CaseId,
+        message: FactId,
+        attempt: Attempt,
+        action: MissActionKind,
+    },
 }
 
 impl Fact {
@@ -527,6 +589,10 @@ impl Fact {
             Self::CaseCancelled { .. } => "case-cancelled",
             Self::ChildEnded { .. } => "child-ended",
             Self::ExtensionObserved(_) => "extension-observed",
+            Self::ClockAdvanced { .. } => "clock-advanced",
+            Self::MessageRead { .. } => "message-read",
+            Self::MessageAcked { .. } => "message-acked",
+            Self::AckMissed { .. } => "ack-missed",
         }
     }
 
@@ -543,7 +609,10 @@ impl Fact {
             | Self::CheckObserved { case_id, .. }
             | Self::StepTaken { case_id, .. }
             | Self::CaseClosed { case_id, .. }
-            | Self::CaseCancelled { case_id, .. } => Some(case_id),
+            | Self::CaseCancelled { case_id, .. }
+            | Self::MessageRead { case_id, .. }
+            | Self::MessageAcked { case_id, .. }
+            | Self::AckMissed { case_id, .. } => Some(case_id),
             Self::ChildEnded { parent_case_id, .. } => Some(parent_case_id),
             Self::SeatBound { binding, .. } => match binding {
                 SeatBinding::Case { case_id } => Some(case_id),
@@ -551,7 +620,8 @@ impl Fact {
             },
             Self::SeatClosed { .. }
             | Self::RoleAvailabilityChanged { .. }
-            | Self::ExtensionObserved(_) => None,
+            | Self::ExtensionObserved(_)
+            | Self::ClockAdvanced { .. } => None,
         }
     }
 
@@ -584,21 +654,12 @@ impl Fact {
                 to,
                 visit,
             } => write_step_taken(map, (case_id, step, from, to), *visit),
-            Self::CaseClosed { case_id, state } => {
-                write_pair(
-                    map,
-                    ("case_id", case_id.as_str()),
-                    ("state", state.as_str()),
-                );
-            }
-            Self::CaseCancelled { case_id, reason } => {
-                write_pair(
-                    map,
-                    ("case_id", case_id.as_str()),
-                    ("reason", reason.as_str()),
-                );
-            }
+            Self::CaseClosed { .. } | Self::CaseCancelled { .. } => write_case_end(self, map),
             Self::ExtensionObserved(obs) => write_extension_observed(obs, map),
+            Self::ClockAdvanced { .. }
+            | Self::MessageRead { .. }
+            | Self::MessageAcked { .. }
+            | Self::AckMissed { .. } => write_ack_fields(self, map),
             Self::SeatBound { .. }
             | Self::SeatClosed { .. }
             | Self::RoleAvailabilityChanged { .. }
@@ -615,6 +676,23 @@ impl Fact {
     #[must_use]
     pub fn to_payload_value(&self) -> Value {
         self.to_payload_exact().to_value()
+    }
+}
+
+fn write_case_end(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
+    if let Fact::CaseClosed { case_id, state } = fact {
+        write_pair(
+            map,
+            ("case_id", case_id.as_str()),
+            ("state", state.as_str()),
+        );
+    }
+    if let Fact::CaseCancelled { case_id, reason } = fact {
+        write_pair(
+            map,
+            ("case_id", case_id.as_str()),
+            ("reason", reason.as_str()),
+        );
     }
 }
 
@@ -911,7 +989,7 @@ fn parse_fact(kind: &str, payload: &ExactJson) -> Result<Fact, TrailError> {
         "case-closed" => parse_case_closed(obj),
         "case-cancelled" => parse_case_cancelled(obj),
         "extension-observed" => parse_extension_observed(obj),
-        other => parse_t5a_fact(other, obj),
+        other => parse_ack_fact(other, obj).unwrap_or_else(|| parse_t5a_fact(other, obj)),
     }
 }
 

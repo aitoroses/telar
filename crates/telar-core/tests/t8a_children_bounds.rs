@@ -105,7 +105,11 @@ mod tests {
                 | Fact::CaseClosed { .. }
                 | Fact::CaseCancelled { .. }
                 | Fact::ChildEnded { .. }
-                | Fact::ExtensionObserved(_) => None,
+                | Fact::ExtensionObserved(_)
+                | Fact::ClockAdvanced { .. }
+                | Fact::MessageRead { .. }
+                | Fact::MessageAcked { .. }
+                | Fact::AckMissed { .. } => None,
             })
             .collect();
         assert_eq!(kids.len(), 2);

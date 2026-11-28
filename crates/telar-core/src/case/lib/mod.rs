@@ -280,6 +280,8 @@ pub enum ReplayError {
     OrphanBatchEvidence { batch_id: String, case_id: String },
     #[error("duplicate extension observation for step {step_index}")]
     DuplicateExtensionObservation { step_index: u64 },
+    #[error("unjustified {kind}: {reason}")]
+    UnjustifiedAckFact { kind: String, reason: String },
 }
 
 pub(super) enum CheckArgProblem {
@@ -584,6 +586,13 @@ pub(super) fn apply_entry_to_table(
     apply_fact_to_table(artifacts, table, spec, entry.fact(), validators)
 }
 
+pub(super) fn unjustified_ack_fact(fact: &Fact) -> ReplayError {
+    ReplayError::UnjustifiedAckFact {
+        kind: fact.kind_str().to_owned(),
+        reason: String::from("this engine does not record acks or deadlines"),
+    }
+}
+
 fn apply_fact_to_table(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
@@ -623,6 +632,10 @@ fn apply_fact_to_table(
             apply_case_cancelled(table, spec, case_id, reason.as_str())
         }
         Fact::ExtensionObserved(_) => Ok(()),
+        Fact::ClockAdvanced { .. }
+        | Fact::MessageRead { .. }
+        | Fact::MessageAcked { .. }
+        | Fact::AckMissed { .. } => Err(unjustified_ack_fact(fact)),
         Fact::SeatBound { .. }
         | Fact::SeatClosed { .. }
         | Fact::RoleAvailabilityChanged { .. }
