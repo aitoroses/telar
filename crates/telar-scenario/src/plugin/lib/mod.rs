@@ -21,7 +21,6 @@ pub enum PluginError {
     UnregisteredPoint { point: String, plugin: String },
     CallIdMismatch { expected: String, actual: String },
     InvalidAnswer { message: String },
-    PluginReturnedError { code: String, message: String },
     Process(ProcessError),
     PrematureEof { stderr: String },
     CallbackLimit { point: String },
@@ -44,7 +43,6 @@ impl fmt::Display for PluginError {
                 write!(f, "call_id_mismatch: expected {expected}, got {actual}")
             }
             Self::InvalidAnswer { message } => write!(f, "invalid_answer: {message}"),
-            Self::PluginReturnedError { code, message } => write!(f, "{code}: {message}"),
             Self::Process(err) => write!(f, "process_error: {err}"),
             Self::PrematureEof { stderr } if stderr.trim().is_empty() => {
                 write!(f, "premature_eof: plugin closed stdout before replying")
@@ -97,7 +95,7 @@ impl DeclaredPlugin {
                 message: String::from("first plugin frame must be declare"),
             });
         };
-        if v != 1 || name.is_empty() {
+        if v.to_u64() != Some(1) || name.is_empty() {
             return Err(PluginError::BadDeclare {
                 message: String::from("declare requires v == 1 and non-empty name"),
             });
@@ -207,7 +205,10 @@ impl ActiveCall {
                         actual: id,
                     });
                 }
-                Err(PluginError::PluginReturnedError { code, message })
+                ExtensionObservation::new_error(step_index, self.point, input_digest, code, message)
+                    .map_err(|err| PluginError::InvalidAnswer {
+                        message: err.to_string(),
+                    })
             }
             StdioFrame::Declare { .. } | StdioFrame::Call { .. } => {
                 Err(PluginError::InvalidAnswer {
@@ -327,10 +328,12 @@ impl<'a> PluginHost<'a> {
     pub fn shutdown(self) -> Result<(), PluginError> {
         let mut first_err: Option<PluginError> = None;
         for (_, live) in self.live {
-            if let Err(err) = live.process.close_stdin_and_wait()
-                && first_err.is_none()
-            {
-                first_err = Some(PluginError::Process(err));
+            let err = match live.process.close_stdin_and_wait() {
+                Ok(shutdown) => check_trailing_stdout(shutdown.trailing_stdout()),
+                Err(err) => Some(PluginError::Process(err)),
+            };
+            if first_err.is_none() {
+                first_err = err;
             }
         }
         first_err.map_or(Ok(()), Err)
@@ -367,6 +370,24 @@ impl<'a> PluginHost<'a> {
         );
         Ok(())
     }
+}
+
+fn check_trailing_stdout(lines: &[String]) -> Option<PluginError> {
+    let mut first_err = None;
+    for line in lines {
+        let err = match decode_wire_frame(line) {
+            Err(wire_err) => wire_err,
+            Ok(_) => PluginError::InvalidAnswer {
+                message: String::from(
+                    "unexpected trailing frame after shutdown with no active call",
+                ),
+            },
+        };
+        if first_err.is_none() {
+            first_err = Some(err);
+        }
+    }
+    first_err
 }
 
 fn build_call_frame(

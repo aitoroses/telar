@@ -5,9 +5,7 @@ mod tests {
     use telar_core::world::{GrantIssuer, PowerKind};
     use telar_powers::files::FilesPower;
     use telar_scenario::loader::load_scenario_from_str;
-    use telar_scenario::runner::{
-        ScenarioOutcome, run_loaded_scenario_in_memory, run_loaded_scenario_with_trail,
-    };
+    use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
     use telar_scratch::scratch;
 
     const GATED_SPEC_JSON: &str =
@@ -42,7 +40,7 @@ mod tests {
         }]);
         let loaded =
             load_scenario_from_str(&serde_json::to_string(&scen).unwrap(), None, "").unwrap();
-        let outcome = run_loaded_scenario_in_memory(&loaded, ValidatorRegistry::new());
+        let outcome = run_loaded_scenario(&loaded, RunOptions::in_memory(ValidatorRegistry::new()));
         let ScenarioOutcome::Unsupported { reasons } = outcome else {
             panic!("expected Unsupported, got {outcome:?}");
         };
@@ -64,7 +62,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            run_loaded_scenario_in_memory(&loaded, ValidatorRegistry::new()),
+            run_loaded_scenario(&loaded, RunOptions::in_memory(ValidatorRegistry::new())),
             ScenarioOutcome::Passed { steps_run: 8 }
         );
         let dir = scratch("scenario_exec_trail").unwrap();
@@ -74,11 +72,9 @@ mod tests {
         let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
         let files = FilesPower::from_grant(grant).unwrap();
         assert_eq!(
-            run_loaded_scenario_with_trail(
+            run_loaded_scenario(
                 &loaded,
-                &files,
-                "trail.sqlite",
-                ValidatorRegistry::new()
+                RunOptions::in_memory(ValidatorRegistry::new()).with_trail(&files, "trail.sqlite"),
             ),
             ScenarioOutcome::Passed { steps_run: 8 }
         );

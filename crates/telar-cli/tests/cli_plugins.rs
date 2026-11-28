@@ -209,4 +209,32 @@ mod tests {
         let run_text = String::from_utf8(run_out).unwrap();
         assert!(run_text.find("t4a/dir-a").unwrap() < run_text.find("t4a/dir-b").unwrap());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn f6_directory_expansion_preserves_literal_unix_backslash_filenames() {
+        let dir = scratch("cli-dir-backslash").unwrap();
+        let cfg = json!({ "team": "alpha" });
+        write_json(
+            &dir,
+            r"backslash/a\b.scenario.json",
+            &plugin_scenario("t4a/backslash", Some(cfg), "guild.config-check"),
+        );
+
+        telar_cmd()
+            .current_dir(&dir)
+            .args(["check", "scenario", r"backslash/a\b.scenario.json"])
+            .assert()
+            .code(0)
+            .stdout(contains("VALID"))
+            .stdout(contains("t4a/backslash"));
+
+        telar_cmd()
+            .current_dir(&dir)
+            .args(["check", "scenario", "backslash"])
+            .assert()
+            .code(0)
+            .stdout(contains("VALID"))
+            .stdout(contains("t4a/backslash"));
+    }
 }

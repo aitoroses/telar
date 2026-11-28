@@ -448,7 +448,7 @@ fn collect_scenario_files(
             let rel_str = rel.to_str().ok_or_else(|| FilesError::Io {
                 message: format!("non-UTF-8 scenario path {}", path.display()),
             })?;
-            out.push(rel_str.replace('\\', "/"));
+            out.push(rel_str.to_owned());
         }
     }
     Ok(())

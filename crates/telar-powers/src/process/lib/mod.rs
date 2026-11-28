@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 pub use std::process::ExitCode;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 use telar_core::world::{AllowedCommand, Grant, GrantError, PowerKind};
@@ -11,6 +12,8 @@ use thiserror::Error;
 
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_STDERR_BYTES: usize = 65_536;
+const TERMINATE_STDERR_WAIT: Duration = Duration::from_millis(200);
+const WAIT_POLL_STEP: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProcessError {
@@ -37,6 +40,24 @@ pub enum ProcessError {
     Io { message: String, stderr: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessShutdown {
+    exit_code: i32,
+    trailing_stdout: Vec<String>,
+}
+
+impl ProcessShutdown {
+    #[must_use]
+    pub const fn exit_code(&self) -> i32 {
+        self.exit_code
+    }
+
+    #[must_use]
+    pub fn trailing_stdout(&self) -> &[String] {
+        &self.trailing_stdout
+    }
+}
+
 fn format_stderr_suffix(stderr: &str) -> String {
     let trimmed = stderr.trim();
     if trimmed.is_empty() {
@@ -44,6 +65,16 @@ fn format_stderr_suffix(stderr: &str) -> String {
     } else {
         format!("; stderr: {trimmed}")
     }
+}
+
+fn remaining_until(deadline: Option<Instant>) -> Duration {
+    deadline.map_or(Duration::ZERO, |d| {
+        d.saturating_duration_since(Instant::now())
+    })
+}
+
+fn timeout_ms(timeout: Duration) -> u64 {
+    u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,11 +135,18 @@ impl ProcessPower {
 
 type LineMessage = Result<Option<String>, String>;
 
+enum DrainStatus {
+    Done(Vec<String>),
+    IoError(String),
+    TimedOut,
+}
+
 pub struct GrantedStdioProcess {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     stdout_rx: Receiver<LineMessage>,
-    stderr_rx: Option<Receiver<String>>,
+    stderr_eof_rx: Option<Receiver<()>>,
+    stderr_buf: Arc<Mutex<Vec<u8>>>,
     captured_stderr: String,
 }
 
@@ -121,12 +159,7 @@ impl fmt::Debug for GrantedStdioProcess {
 
 impl Drop for GrantedStdioProcess {
     fn drop(&mut self) {
-        self.stdin = None;
-        if let Some(mut child) = self.child.take() {
-            drop(child.kill());
-            drop(child.wait());
-        }
-        self.collect_stderr();
+        let _ = self.terminate_and_collect();
     }
 }
 
@@ -162,9 +195,12 @@ impl GrantedStdioProcess {
     }
 
     pub fn read_line_timeout(&mut self, timeout: Duration) -> Result<Option<String>, ProcessError> {
-        match self.stdout_rx.recv_timeout(timeout) {
+        let deadline = Instant::now().checked_add(timeout);
+        match self.stdout_rx.recv_timeout(remaining_until(deadline)) {
             Ok(Ok(Some(line))) => Ok(Some(line)),
-            Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => self.handle_eof(),
+            Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => {
+                self.handle_eof(deadline, timeout)
+            }
             Ok(Err(message)) => {
                 let _ = self.terminate_and_collect();
                 Err(ProcessError::Io {
@@ -175,36 +211,53 @@ impl GrantedStdioProcess {
             Err(RecvTimeoutError::Timeout) => {
                 let _ = self.terminate_and_collect();
                 Err(ProcessError::TimedOut {
-                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    timeout_ms: timeout_ms(timeout),
                     stderr: self.captured_stderr.clone(),
                 })
             }
         }
     }
 
-    pub fn close_stdin_and_wait(self) -> Result<i32, ProcessError> {
+    pub fn close_stdin_and_wait(self) -> Result<ProcessShutdown, ProcessError> {
         self.close_stdin_and_wait_timeout(DEFAULT_CALL_TIMEOUT)
     }
 
-    pub fn close_stdin_and_wait_timeout(mut self, timeout: Duration) -> Result<i32, ProcessError> {
+    pub fn close_stdin_and_wait_timeout(
+        mut self,
+        timeout: Duration,
+    ) -> Result<ProcessShutdown, ProcessError> {
         self.stdin = None;
         let deadline = Instant::now().checked_add(timeout);
-        if !self.drain_pipes_until(deadline) {
-            let _ = self.terminate_and_collect();
-            return Err(ProcessError::TimedOut {
-                timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                stderr: self.captured_stderr.clone(),
-            });
+        let trailing_stdout = match self.drain_stdout_until(deadline) {
+            DrainStatus::Done(lines) => lines,
+            DrainStatus::IoError(message) => {
+                let _ = self.terminate_and_collect();
+                return Err(ProcessError::Io {
+                    message,
+                    stderr: self.captured_stderr.clone(),
+                });
+            }
+            DrainStatus::TimedOut => return Err(self.timed_out_error(timeout)),
+        };
+        if !self.collect_stderr_until(deadline) {
+            return Err(self.timed_out_error(timeout));
         }
-        let status = self.wait_existing_child();
-        self.collect_stderr();
+        let Ok(status) = self.wait_child_until(deadline) else {
+            return Err(self.timed_out_error(timeout));
+        };
         match status {
-            Some(st) if st.success() => Ok(st.code().unwrap_or(0)),
+            Some(st) if st.success() => Ok(ProcessShutdown {
+                exit_code: st.code().unwrap_or(0),
+                trailing_stdout,
+            }),
             Some(st) => Err(ProcessError::Crashed {
                 exit_code: st.code(),
                 stderr: self.captured_stderr.clone(),
             }),
-            None => Ok(0),
+            None => Ok(ProcessShutdown {
+                exit_code: 0,
+                trailing_stdout,
+            }),
         }
     }
 
@@ -213,36 +266,57 @@ impl GrantedStdioProcess {
         &self.captured_stderr
     }
 
-    fn drain_pipes_until(&mut self, deadline: Option<Instant>) -> bool {
-        loop {
-            let rem = deadline.map_or(Duration::ZERO, |d| {
-                d.saturating_duration_since(Instant::now())
-            });
-            match self.stdout_rx.recv_timeout(rem) {
-                Ok(Ok(Some(_))) => {}
-                Ok(Ok(None) | Err(_)) | Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => return false,
-            }
+    fn timed_out_error(&mut self, timeout: Duration) -> ProcessError {
+        let _ = self.terminate_and_collect();
+        ProcessError::TimedOut {
+            timeout_ms: timeout_ms(timeout),
+            stderr: self.captured_stderr.clone(),
         }
-        if let Some(rx) = self.stderr_rx.take() {
-            let rem = deadline.map_or(Duration::ZERO, |d| {
-                d.saturating_duration_since(Instant::now())
-            });
-            match rx.recv_timeout(rem) {
-                Ok(text) => self.captured_stderr = text,
-                Err(RecvTimeoutError::Disconnected) => {}
-                Err(RecvTimeoutError::Timeout) => {
-                    self.stderr_rx = Some(rx);
-                    return false;
-                }
-            }
-        }
-        true
     }
 
-    fn handle_eof(&mut self) -> Result<Option<String>, ProcessError> {
-        let status = self.wait_existing_child();
-        self.collect_stderr();
+    fn drain_stdout_until(&self, deadline: Option<Instant>) -> DrainStatus {
+        let mut lines = Vec::new();
+        loop {
+            match self.stdout_rx.recv_timeout(remaining_until(deadline)) {
+                Ok(Ok(Some(line))) => lines.push(line),
+                Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => {
+                    return DrainStatus::Done(lines);
+                }
+                Ok(Err(message)) => return DrainStatus::IoError(message),
+                Err(RecvTimeoutError::Timeout) => return DrainStatus::TimedOut,
+            }
+        }
+    }
+
+    fn collect_stderr_until(&mut self, deadline: Option<Instant>) -> bool {
+        let finished = if let Some(rx) = self.stderr_eof_rx.take() {
+            match rx.recv_timeout(remaining_until(deadline)) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => true,
+                Err(RecvTimeoutError::Timeout) => {
+                    self.stderr_eof_rx = Some(rx);
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if let Ok(guard) = self.stderr_buf.lock() {
+            self.captured_stderr = String::from_utf8_lossy(&guard).into_owned();
+        }
+        finished
+    }
+
+    fn handle_eof(
+        &mut self,
+        deadline: Option<Instant>,
+        timeout: Duration,
+    ) -> Result<Option<String>, ProcessError> {
+        if !self.collect_stderr_until(deadline) {
+            return Err(self.timed_out_error(timeout));
+        }
+        let Ok(status) = self.wait_child_until(deadline) else {
+            return Err(self.timed_out_error(timeout));
+        };
         match status {
             Some(st) if !st.success() => Err(ProcessError::Crashed {
                 exit_code: st.code(),
@@ -252,9 +326,31 @@ impl GrantedStdioProcess {
         }
     }
 
-    fn wait_existing_child(&mut self) -> Option<ExitStatus> {
-        let mut child = self.child.take()?;
-        child.wait().ok()
+    fn wait_child_until(&mut self, deadline: Option<Instant>) -> Result<Option<ExitStatus>, ()> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(None);
+        };
+        let (_tx, rx) = mpsc::channel::<()>();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.child = None;
+                    return Ok(Some(status));
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.child = None;
+                    return Ok(None);
+                }
+            }
+            let rem = remaining_until(deadline);
+            if rem.is_zero() {
+                return Err(());
+            }
+            match rx.recv_timeout(rem.min(WAIT_POLL_STEP)) {
+                Ok(()) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+            }
+        }
     }
 
     fn terminate_and_collect(&mut self) -> Option<ExitStatus> {
@@ -263,16 +359,8 @@ impl GrantedStdioProcess {
             drop(child.kill());
             child.wait().ok()
         });
-        self.collect_stderr();
+        let _ = self.collect_stderr_until(Instant::now().checked_add(TERMINATE_STDERR_WAIT));
         status
-    }
-
-    fn collect_stderr(&mut self) {
-        if let Some(rx) = self.stderr_rx.take()
-            && let Ok(text) = rx.recv()
-        {
-            self.captured_stderr = text;
-        }
     }
 }
 
@@ -299,17 +387,23 @@ fn spawn_verified(executable: &str, args: &[String]) -> Result<GrantedStdioProce
     if let Some(out) = stdout {
         thread::spawn(move || read_stdout_lines(out, &stdout_tx));
     }
-    let (stderr_tx, stderr_rx) = mpsc::channel();
+    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+    let (stderr_eof_tx, stderr_eof_rx) = mpsc::channel();
     if let Some(err_pipe) = stderr {
+        let shared = Arc::clone(&stderr_buf);
         thread::spawn(move || {
-            drop(stderr_tx.send(read_bounded_stderr(err_pipe)));
+            read_bounded_stderr(err_pipe, &shared);
+            match stderr_eof_tx.send(()) {
+                Ok(()) | Err(_) => {}
+            }
         });
     }
     Ok(GrantedStdioProcess {
         child: Some(child),
         stdin,
         stdout_rx,
-        stderr_rx: Some(stderr_rx),
+        stderr_eof_rx: Some(stderr_eof_rx),
+        stderr_buf,
         captured_stderr: String::new(),
     })
 }
@@ -325,7 +419,12 @@ fn read_stdout_lines(pipe: impl Read, tx: &mpsc::Sender<LineMessage>) {
                 return;
             }
             Ok(_) => {
-                let no_lf = buf.strip_suffix('\n').unwrap_or(&buf);
+                let Some(no_lf) = buf.strip_suffix('\n') else {
+                    drop(tx.send(Err(String::from(
+                        "unterminated stdout frame (missing trailing LF)",
+                    ))));
+                    return;
+                };
                 let trimmed = no_lf.strip_suffix('\r').unwrap_or(no_lf).to_owned();
                 if tx.send(Ok(Some(trimmed))).is_err() {
                     return;
@@ -339,11 +438,18 @@ fn read_stdout_lines(pipe: impl Read, tx: &mpsc::Sender<LineMessage>) {
     }
 }
 
-fn read_bounded_stderr(pipe: impl Read) -> String {
-    let mut buf = Vec::new();
-    drop(
-        pipe.take(u64::try_from(MAX_STDERR_BYTES).unwrap_or(u64::MAX))
-            .read_to_end(&mut buf),
-    );
-    String::from_utf8_lossy(&buf).into_owned()
+fn read_bounded_stderr(mut pipe: impl Read, shared: &Mutex<Vec<u8>>) {
+    let mut chunk = [0_u8; 4096];
+    while let Ok(n) = pipe.read(&mut chunk) {
+        if n == 0 {
+            return;
+        }
+        let Ok(mut guard) = shared.lock() else {
+            return;
+        };
+        let rem = MAX_STDERR_BYTES.saturating_sub(guard.len());
+        if let Some(slice) = chunk.get(..n.min(rem)) {
+            guard.extend_from_slice(slice);
+        }
+    }
 }

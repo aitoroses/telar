@@ -12,10 +12,7 @@ use telar_powers::files::FilesPower;
 use telar_powers::process::ExitCode;
 use telar_scenario::loader::{ValidationIssue, load_scenario};
 use telar_scenario::plugin::PluginSet;
-use telar_scenario::runner::{
-    ScenarioOutcome, run_loaded_scenario_in_memory_with_plugins,
-    run_loaded_scenario_with_trail_with_plugins,
-};
+use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
 use telar_store::sqlite::SqliteTrailStore;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -275,22 +272,17 @@ fn run_one_item<O: Write, E: Write>(
             return Ok(1);
         }
     };
+    let base_opts = RunOptions::in_memory(ValidatorRegistry::new()).with_plugins(plugins);
     let outcome = if let Some(trail_path) = trail {
         match grant_for_path(trail_path) {
-            Ok((files, rel)) => run_loaded_scenario_with_trail_with_plugins(
-                &loaded,
-                &files,
-                &rel,
-                ValidatorRegistry::new(),
-                plugins,
-            ),
+            Ok((files, rel)) => run_loaded_scenario(&loaded, base_opts.with_trail(&files, &rel)),
             Err(msg) => {
                 writeln!(streams.err, "FAILED {}: {msg}", item.display)?;
                 return Ok(1);
             }
         }
     } else {
-        run_loaded_scenario_in_memory_with_plugins(&loaded, ValidatorRegistry::new(), plugins)
+        run_loaded_scenario(&loaded, base_opts)
     };
     report_outcome(&item.display, &loaded.id, outcome, policy, streams)
 }

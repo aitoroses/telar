@@ -1,10 +1,10 @@
-use super::preflight::{UnsupportedFeature, preflight_with_plugins};
+use super::preflight::{UnsupportedFeature, preflight};
 use crate::loader::{
     AwaitedCheckExpect, LoadedScenario, ResultExpect, ScenarioInput, ScenarioStep, StepExpect,
     TrailExpect, TrailScope, ValidationIssue, WorldExpect,
 };
 use crate::matcher::{entry_to_match_value, matches_subset, substitute_aliases};
-use crate::plugin::{PluginError, PluginHost, PluginSet};
+use crate::plugin::{PluginHost, PluginSet};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{
@@ -13,7 +13,9 @@ use telar_core::case::{
 use telar_core::protocol::{
     CaseId, DataMap, NamespacedName, ProtocolName, ValidatorRegistry, canonicalize_json,
 };
-use telar_core::trail::{Entry, ExtensionObservation, ExtensionPoint, StepIndex, TrailStore};
+use telar_core::trail::{
+    Entry, ExtensionObservation, ExtensionOutcome, ExtensionPoint, StepIndex, TrailStore,
+};
 use telar_core::world::ManualClock;
 use telar_powers::files::FilesPower;
 use telar_store::sqlite::SqliteTrailStore;
@@ -83,79 +85,52 @@ impl StepResult {
     }
 }
 
-#[must_use]
-pub fn run_loaded_scenario_in_memory(
-    scenario: &LoadedScenario,
-    validators: ValidatorRegistry,
-) -> ScenarioOutcome {
-    run_loaded_scenario_in_memory_with_plugins(scenario, validators, None)
+#[derive(Debug)]
+pub struct RunOptions<'a> {
+    pub validators: ValidatorRegistry,
+    pub plugins: Option<&'a PluginSet<'a>>,
+    pub trail: Option<(&'a FilesPower, &'a str)>,
 }
 
-#[must_use]
-pub fn run_loaded_scenario_in_memory_with_plugins(
-    scenario: &LoadedScenario,
-    validators: ValidatorRegistry,
-    plugins: Option<&PluginSet<'_>>,
-) -> ScenarioOutcome {
-    let namespaces = plugins.map_or_else(BTreeSet::new, PluginSet::namespaces);
-    let unsupported = preflight_with_plugins(scenario, &validators, &namespaces);
-    if !unsupported.is_empty() {
-        return ScenarioOutcome::Unsupported {
-            reasons: unsupported,
-        };
-    }
-    let store = match SqliteTrailStore::open_in_memory() {
-        Ok(s) => s,
-        Err(err) => {
-            return ScenarioOutcome::Failed {
-                failures: vec![ScenarioFailure::new(0, "store", err.to_string())],
-            };
+impl<'a> RunOptions<'a> {
+    #[must_use]
+    pub const fn in_memory(validators: ValidatorRegistry) -> Self {
+        Self {
+            validators,
+            plugins: None,
+            trail: None,
         }
-    };
-    let live = match execute_steps(scenario, store, validators, plugins) {
-        Ok(res) => res,
-        Err(outcome) => return outcome,
-    };
-    verify_replay(
-        live.engine.store(),
-        live.engine.validators(),
-        &live.baseline,
-        live.steps_run,
-    )
+    }
+
+    #[must_use]
+    pub const fn with_plugins(mut self, plugins: Option<&'a PluginSet<'a>>) -> Self {
+        self.plugins = plugins;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_trail(mut self, files: &'a FilesPower, relative_path: &'a str) -> Self {
+        self.trail = Some((files, relative_path));
+        self
+    }
 }
 
 #[must_use]
-pub fn run_loaded_scenario_with_trail(
-    scenario: &LoadedScenario,
-    files: &FilesPower,
-    trail_relative_path: &str,
-    validators: ValidatorRegistry,
-) -> ScenarioOutcome {
-    run_loaded_scenario_with_trail_with_plugins(
-        scenario,
-        files,
-        trail_relative_path,
-        validators,
-        None,
-    )
-}
-
-#[must_use]
-pub fn run_loaded_scenario_with_trail_with_plugins(
-    scenario: &LoadedScenario,
-    files: &FilesPower,
-    trail_relative_path: &str,
-    validators: ValidatorRegistry,
-    plugins: Option<&PluginSet<'_>>,
-) -> ScenarioOutcome {
-    let namespaces = plugins.map_or_else(BTreeSet::new, PluginSet::namespaces);
-    let unsupported = preflight_with_plugins(scenario, &validators, &namespaces);
+pub fn run_loaded_scenario(scenario: &LoadedScenario, options: RunOptions<'_>) -> ScenarioOutcome {
+    let namespaces = options
+        .plugins
+        .map_or_else(BTreeSet::new, PluginSet::namespaces);
+    let unsupported = preflight(scenario, &options.validators, &namespaces);
     if !unsupported.is_empty() {
         return ScenarioOutcome::Unsupported {
             reasons: unsupported,
         };
     }
-    let store = match open_granted_store(files, trail_relative_path) {
+    let store = match options.trail {
+        Some((files, rel)) => open_granted_store(files, rel),
+        None => SqliteTrailStore::open_in_memory().map_err(|err| err.to_string()),
+    };
+    let store = match store {
         Ok(s) => s,
         Err(detail) => {
             return ScenarioOutcome::Failed {
@@ -163,20 +138,29 @@ pub fn run_loaded_scenario_with_trail_with_plugins(
             };
         }
     };
-    let live = match execute_steps(scenario, store, validators, plugins) {
+    let live = match execute_steps(scenario, store, options.validators, options.plugins) {
         Ok(res) => res,
         Err(outcome) => return outcome,
     };
-    let validators = live.engine.into_validators();
-    let reopened = match open_existing_granted_store(files, trail_relative_path) {
-        Ok(s) => s,
-        Err(detail) => {
-            return ScenarioOutcome::ReplayMismatch {
-                diffs: vec![ReplayDiff { detail }],
-            };
-        }
-    };
-    verify_replay(&reopened, &validators, &live.baseline, live.steps_run)
+    if let Some((files, rel)) = options.trail {
+        let validators = live.engine.into_validators();
+        let reopened = match open_existing_granted_store(files, rel) {
+            Ok(s) => s,
+            Err(detail) => {
+                return ScenarioOutcome::ReplayMismatch {
+                    diffs: vec![ReplayDiff { detail }],
+                };
+            }
+        };
+        verify_replay(&reopened, &validators, &live.baseline, live.steps_run)
+    } else {
+        verify_replay(
+            live.engine.store(),
+            live.engine.validators(),
+            &live.baseline,
+            live.steps_run,
+        )
+    }
 }
 
 fn open_granted_store(
@@ -199,13 +183,14 @@ fn open_existing_granted_store(
     SqliteTrailStore::open_existing_granted(granted).map_err(|err| err.to_string())
 }
 
-struct LiveBaseline {
-    cases: BTreeMap<CaseId, CaseSnapshot>,
-    extensions: BTreeMap<StepIndex, ExtensionObservation>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveWorld {
+    pub cases: BTreeMap<CaseId, CaseSnapshot>,
+    pub extensions: BTreeMap<StepIndex, ExtensionObservation>,
 }
 
 struct ExecOutput {
-    baseline: LiveBaseline,
+    baseline: LiveWorld,
     steps_run: usize,
     engine: Engine<SqliteTrailStore, ManualClock>,
 }
@@ -263,7 +248,7 @@ fn execute_steps(
             )],
         });
     }
-    let baseline = LiveBaseline {
+    let baseline = LiveWorld {
         cases: engine.snapshots(),
         extensions: engine.extension_observations().clone(),
     };
@@ -344,35 +329,45 @@ fn run_extension_input(
     ctx: &mut StepCtx<'_, '_>,
 ) -> Result<StepResult, ScenarioOutcome> {
     let resolved_input = substitute_aliases(payload, ctx.aliases);
-    let step_idx = StepIndex::new(u64::try_from(idx).unwrap_or(u64::MAX));
+    let Some(step_idx) = StepIndex::from_usize(idx) else {
+        return Err(ScenarioOutcome::Failed {
+            failures: vec![ScenarioFailure::new(
+                idx,
+                "plugin",
+                "step index exceeds safe JSON integer range",
+            )],
+        });
+    };
     let point = ExtensionPoint::Input(kind.clone());
     match ctx
         .plugins
         .invoke(step_idx, point, &resolved_input, ctx.scenario_config)
     {
         Ok((plugin_name, obs)) => {
-            let extensions = obs.extensions().entries().clone();
+            let outcome = obs.outcome().clone();
             match ctx
                 .engine
                 .record_extension_observation(obs, Some(plugin_name))
             {
-                Ok(entry) => Ok(StepResult {
-                    ok: true,
-                    code: None,
-                    reason: None,
-                    entries: vec![entry],
-                    extensions,
+                Ok(entry) => Ok(match outcome {
+                    ExtensionOutcome::Answer(ext) => StepResult {
+                        ok: true,
+                        code: None,
+                        reason: None,
+                        entries: vec![entry],
+                        extensions: ext.entries().clone(),
+                    },
+                    ExtensionOutcome::Error { code, message } => StepResult {
+                        ok: false,
+                        code: Some(code),
+                        reason: Some(message),
+                        entries: vec![entry],
+                        extensions: BTreeMap::new(),
+                    },
                 }),
                 Err(err) => Ok(StepResult::err(&err)),
             }
         }
-        Err(PluginError::PluginReturnedError { code, message }) => Ok(StepResult {
-            ok: false,
-            code: Some(code),
-            reason: Some(message),
-            entries: Vec::new(),
-            extensions: BTreeMap::new(),
-        }),
         Err(err) => Err(ScenarioOutcome::Failed {
             failures: vec![ScenarioFailure::new(idx, "plugin", err.to_string())],
         }),
@@ -724,13 +719,9 @@ fn check_trail_sequence(
 }
 
 #[must_use]
-pub fn compare_replayed_world(
-    live_cases: &BTreeMap<CaseId, CaseSnapshot>,
-    live_extensions: &BTreeMap<StepIndex, ExtensionObservation>,
-    replayed: &ReplayedWorld,
-) -> Vec<ReplayDiff> {
+pub fn compare_replayed_world(live: &LiveWorld, replayed: &ReplayedWorld) -> Vec<ReplayDiff> {
     let mut diffs = Vec::new();
-    for (id, live_snap) in live_cases {
+    for (id, live_snap) in &live.cases {
         match replayed.cases().get(id) {
             Some(rep_snap) if rep_snap == live_snap => {}
             Some(rep_snap) => diffs.push(ReplayDiff {
@@ -742,14 +733,14 @@ pub fn compare_replayed_world(
         }
     }
     for id in replayed.cases().keys() {
-        if !live_cases.contains_key(id) {
+        if !live.cases.contains_key(id) {
             diffs.push(ReplayDiff {
                 detail: format!("unexpected extra case {id} after replay"),
             });
         }
     }
     compare_extension_maps(
-        live_extensions,
+        &live.extensions,
         replayed.extension_observations(),
         &mut diffs,
     );
@@ -788,7 +779,7 @@ fn compare_extension_maps(
 fn verify_replay(
     store: &dyn TrailStore,
     validators: &ValidatorRegistry,
-    live: &LiveBaseline,
+    live: &LiveWorld,
     steps_run: usize,
 ) -> ScenarioOutcome {
     let replayed = match replay_from_store(store, validators) {
@@ -801,7 +792,7 @@ fn verify_replay(
             };
         }
     };
-    let diffs = compare_replayed_world(&live.cases, &live.extensions, &replayed);
+    let diffs = compare_replayed_world(live, &replayed);
     if diffs.is_empty() {
         ScenarioOutcome::Passed { steps_run }
     } else {
