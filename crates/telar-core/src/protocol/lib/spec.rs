@@ -1,4 +1,4 @@
-use super::admit::{admit_cases_json, admit_installation_exact};
+use super::admit::{Admit, admit_cases_json, admit_installation_exact};
 use super::admit_computed::deciding_states;
 use super::computed::{CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel};
 use super::ids::{
@@ -220,10 +220,61 @@ pub enum AuthorizationTarget {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FinalStateName(StateName);
+
+impl FinalStateName {
+    pub(super) const fn new_admitted(state: StateName) -> Self {
+        Self(state)
+    }
+
+    #[must_use]
+    pub const fn as_state(&self) -> &StateName {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for FinalStateName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildFilter {
+    child_field: FieldName,
+    parent_field: FieldName,
+}
+
+impl ChildFilter {
+    pub(super) const fn new_admitted(child_field: FieldName, parent_field: FieldName) -> Self {
+        Self {
+            child_field,
+            parent_field,
+        }
+    }
+
+    #[must_use]
+    pub const fn child_field(&self) -> &FieldName {
+        &self.child_field
+    }
+
+    #[must_use]
+    pub const fn parent_field(&self) -> &FieldName {
+        &self.parent_field
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildrenCondition {
     Ended,
     State(StateName),
+    EndedIn(FinalStateName),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +296,7 @@ pub enum NeedSpec {
     Children {
         protocol: Option<ProtocolName>,
         condition: ChildrenCondition,
+        filter: Option<ChildFilter>,
         allow_empty: bool,
     },
     Message {
@@ -363,12 +415,43 @@ impl StepSpec {
             StepBound::Shared(name) => Some(BoundKey::Shared(name.clone())),
         }
     }
+
+    #[must_use]
+    pub fn answer_needs(&self) -> Vec<AnswerNeedRef<'_>> {
+        let mut out = Vec::new();
+        collect_answer_needs(&self.needs, &mut out);
+        out
+    }
+}
+
+type AnswerNeedRef<'a> = (&'a [RoleName], Option<&'a [String]>);
+
+fn collect_answer_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<AnswerNeedRef<'a>>) {
+    for need in needs {
+        match need {
+            NeedSpec::Answer {
+                roles, variants, ..
+            } => out.push((roles, variants.as_deref())),
+            NeedSpec::Any { of } => collect_answer_needs(of, out),
+            NeedSpec::Check { .. }
+            | NeedSpec::Authorization(_)
+            | NeedSpec::Children { .. }
+            | NeedSpec::Message { .. }
+            | NeedSpec::BoundReached { .. } => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManagedFieldSource {
     Unsourced,
     Default(ExactJson),
+    ByField {
+        field: FieldName,
+        values: BTreeMap<String, ExactJson>,
+        default: ExactJson,
+    },
+    FromPredecessor(FieldName),
     DigestOf(FieldName),
 }
 
@@ -382,8 +465,11 @@ impl EngineManagedFieldPolicy {
     #[must_use]
     pub const fn default(&self) -> Option<&ExactJson> {
         match &self.source {
-            ManagedFieldSource::Default(value) => Some(value),
-            ManagedFieldSource::Unsourced | ManagedFieldSource::DigestOf(_) => None,
+            ManagedFieldSource::Default(value)
+            | ManagedFieldSource::ByField { default: value, .. } => Some(value),
+            ManagedFieldSource::Unsourced
+            | ManagedFieldSource::FromPredecessor(_)
+            | ManagedFieldSource::DigestOf(_) => None,
         }
     }
 }
@@ -448,6 +534,7 @@ impl AdmittedRoleAnswerShape {
 }
 
 pub type RoleAnswerShapeMap = BTreeMap<(StateName, RoleName), AdmittedRoleAnswerShape>;
+pub(super) type ProtocolAdmission = (RoleAnswerShapeMap, BTreeSet<BoundKey>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolSpec {
@@ -458,18 +545,25 @@ pub struct ProtocolSpec {
     pub open_data: Option<SchemaName>,
     pub engine_managed_fields: BTreeMap<String, EngineManagedFieldPolicy>,
     pub predecessor_field: Option<String>,
+    pub predecessor_protocol: Option<ProtocolName>,
     pub role_views: BTreeMap<RoleName, ViewPolicy>,
     pub children: Vec<ProtocolName>,
     pub bounds: BTreeMap<BoundName, BoundSpec>,
     pub steps: Vec<StepSpec>,
     pub role_answer_shapes: RoleAnswerShapeMap,
     pub deciding_states: BTreeSet<StateName>,
+    pub linked_bounds: BTreeSet<BoundKey>,
 }
 
 impl ProtocolSpec {
     #[must_use]
     pub fn is_final(&self, state: &StateName) -> bool {
         self.final_states.contains(state)
+    }
+
+    #[must_use]
+    pub fn links_bounds(&self) -> bool {
+        !self.linked_bounds.is_empty()
     }
 
     #[must_use]
@@ -601,13 +695,14 @@ impl CasesSpec {
         }
     }
 
-    pub(super) fn set_role_shapes(
+    pub(super) fn set_protocol_admission(
         &mut self,
-        role_shapes: BTreeMap<ProtocolName, RoleAnswerShapeMap>,
+        admitted: BTreeMap<ProtocolName, ProtocolAdmission>,
     ) {
-        for (pname, shapes) in role_shapes {
+        for (pname, (shapes, linked)) in admitted {
             if let Some(proto) = self.protocols.get_mut(&pname) {
                 proto.role_answer_shapes = shapes;
+                proto.linked_bounds = linked;
             }
         }
     }
@@ -751,7 +846,7 @@ impl StoredInstallationSpec {
     }
 
     pub fn admit(self) -> Result<InstallationSpec, Vec<SpecProblem>> {
-        admit_installation_exact(&self.exact, &self.raw)
+        admit_installation_exact(&self.exact, &self.raw, Admit::Installation)
     }
 
     #[must_use]

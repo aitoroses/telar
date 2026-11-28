@@ -1,9 +1,9 @@
-use super::{BatchAnswer, BatchMessage, join_display};
+use super::{BatchAnswer, BatchMessage, CasePhase, CaseRecord, join_display};
 use crate::protocol::{
     ArgValue, AuthorizationTarget, BoundKey, BoundLimit, BoundSpec, CaseId, CasesSpec, ClassName,
-    DataMap, EffectSpec, ExactJson, MessageKindName, NonEmptyString, ProtocolName, ProtocolSpec,
-    RecordDataSource, RecordMode, RoleName, StepBound, StepName, StepSpec, ValidatorRegistry,
-    validate_data_map,
+    DataMap, EffectSpec, ExactJson, ManagedFieldSource, MessageKindName, NonEmptyString,
+    ProtocolName, ProtocolSpec, RecordDataSource, RecordMode, RoleName, StepBound, StepName,
+    StepSpec, ValidatorRegistry, validate_data_map,
 };
 use crate::seat::{EligibleSeat, SeatId};
 use std::collections::BTreeMap;
@@ -21,13 +21,36 @@ impl AdmittedCaseData {
 pub(super) enum OpenDataProblem {
     ForbiddenField(String),
     InvalidData(String),
+    UnknownCase(String),
+    PredecessorNotClosed(String),
+    PredecessorProtocolMismatch {
+        case_id: String,
+        expected: String,
+        actual: String,
+    },
+    PredecessorFieldMissing {
+        case_id: String,
+        field: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum EffectProblem {
+    ChildOpen(OpenDataProblem),
+    Unjustified(String),
+}
+
+impl From<String> for EffectProblem {
+    fn from(reason: String) -> Self {
+        Self::Unjustified(reason)
+    }
 }
 
 pub(super) fn admit_external_open_data(
     proto: &ProtocolSpec,
     mut data: DataMap,
-    spec: &CasesSpec,
-    validators: &ValidatorRegistry,
+    cases: &BTreeMap<CaseId, CaseRecord>,
+    (spec, validators): (&CasesSpec, &ValidatorRegistry),
 ) -> Result<AdmittedCaseData, OpenDataProblem> {
     for field in proto.engine_managed_fields.keys() {
         if data.contains_key(field) {
@@ -40,16 +63,102 @@ pub(super) fn admit_external_open_data(
             return Err(OpenDataProblem::InvalidData(join_display(errs)));
         }
     }
-    for (field, policy) in &proto.engine_managed_fields {
-        if let Some(default) = policy.default() {
-            data.insert(field.clone(), default.clone());
-        }
-    }
+    fill_managed_fields(proto, &mut data, cases)?;
     let errs = validate_data_map(&proto.data_schema, &data, spec.schemas(), validators);
     if !errs.is_empty() {
         return Err(OpenDataProblem::InvalidData(join_display(errs)));
     }
     Ok(AdmittedCaseData(data))
+}
+
+fn resolve_predecessor_for_open<'a>(
+    proto: &ProtocolSpec,
+    data: &DataMap,
+    cases: &'a BTreeMap<CaseId, CaseRecord>,
+) -> Result<Option<&'a CaseRecord>, OpenDataProblem> {
+    let Some(expected_proto) = &proto.predecessor_protocol else {
+        return Ok(None);
+    };
+    let Some(pf) = proto.predecessor_field.as_deref() else {
+        return Ok(None);
+    };
+    let needs_pred = proto
+        .engine_managed_fields
+        .values()
+        .any(|p| matches!(p.source, ManagedFieldSource::FromPredecessor(_)));
+    let Some(raw_val) = data.get(pf) else {
+        return if needs_pred {
+            Err(OpenDataProblem::InvalidData(format!(
+                "missing predecessor field {pf:?}"
+            )))
+        } else {
+            Ok(None)
+        };
+    };
+    let raw = raw_val
+        .as_str()
+        .ok_or_else(|| OpenDataProblem::InvalidData(format!("invalid predecessor field {pf:?}")))?;
+    let pred_id = CaseId::new(raw)
+        .map_err(|e| OpenDataProblem::InvalidData(format!("invalid predecessor {pf:?}: {e}")))?;
+    let pred = cases
+        .get(&pred_id)
+        .ok_or_else(|| OpenDataProblem::UnknownCase(raw.to_owned()))?;
+    if pred.snapshot.phase() != CasePhase::Closed {
+        return Err(OpenDataProblem::PredecessorNotClosed(raw.to_owned()));
+    }
+    if pred.snapshot.protocol() != expected_proto {
+        return Err(OpenDataProblem::PredecessorProtocolMismatch {
+            case_id: raw.to_owned(),
+            expected: expected_proto.as_str().to_owned(),
+            actual: pred.snapshot.protocol().as_str().to_owned(),
+        });
+    }
+    Ok(Some(pred))
+}
+
+fn fill_managed_fields(
+    proto: &ProtocolSpec,
+    data: &mut DataMap,
+    cases: &BTreeMap<CaseId, CaseRecord>,
+) -> Result<(), OpenDataProblem> {
+    let pred = resolve_predecessor_for_open(proto, data, cases)?;
+    for (field, policy) in &proto.engine_managed_fields {
+        if data.contains_key(field) {
+            continue;
+        }
+        let value = match &policy.source {
+            ManagedFieldSource::Unsourced | ManagedFieldSource::DigestOf(_) => continue,
+            ManagedFieldSource::Default(v) => v.clone(),
+            ManagedFieldSource::ByField {
+                field: key_field,
+                values,
+                default,
+            } => data
+                .get(key_field.as_str())
+                .and_then(ExactJson::as_str)
+                .and_then(|k| values.get(k))
+                .unwrap_or(default)
+                .clone(),
+            ManagedFieldSource::FromPredecessor(src_field) => {
+                let Some(target) = pred else {
+                    return Err(OpenDataProblem::InvalidData(String::from(
+                        "missing predecessor case",
+                    )));
+                };
+                target
+                    .snapshot
+                    .data()
+                    .get(src_field.as_str())
+                    .cloned()
+                    .ok_or_else(|| OpenDataProblem::PredecessorFieldMissing {
+                        case_id: target.snapshot.id().as_str().to_owned(),
+                        field: src_field.as_str().to_owned(),
+                    })?
+            }
+        };
+        data.insert(field.clone(), value);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,19 +240,15 @@ pub(super) fn resolve_effective_bounds(
 pub(super) fn admit_child_open_data(
     proto: &ProtocolSpec,
     mut data: DataMap,
-    spec: &CasesSpec,
-    validators: &ValidatorRegistry,
+    cases: &BTreeMap<CaseId, CaseRecord>,
+    (spec, validators): (&CasesSpec, &ValidatorRegistry),
 ) -> Result<AdmittedCaseData, OpenDataProblem> {
     for (field, policy) in &proto.engine_managed_fields {
         if data.contains_key(field) && !policy.allow_from_parent_effect {
             return Err(OpenDataProblem::ForbiddenField(field.clone()));
         }
-        if !data.contains_key(field)
-            && let Some(default) = policy.default()
-        {
-            data.insert(field.clone(), default.clone());
-        }
     }
+    fill_managed_fields(proto, &mut data, cases)?;
     let errs = validate_data_map(&proto.data_schema, &data, spec.schemas(), validators);
     if !errs.is_empty() {
         return Err(OpenDataProblem::InvalidData(join_display(errs)));
@@ -232,9 +337,9 @@ pub(super) struct EffectContext<'a> {
 pub(super) fn recompute_step_effects(
     step: &StepSpec,
     ctx: &EffectContext<'_>,
-    spec: &CasesSpec,
-    validators: &ValidatorRegistry,
-) -> Result<Vec<PendingEffect>, String> {
+    cases: &BTreeMap<CaseId, CaseRecord>,
+    (spec, validators): (&CasesSpec, &ValidatorRegistry),
+) -> Result<Vec<PendingEffect>, EffectProblem> {
     let ans = ctx.batch_answer.map(|a| &a.payload);
     step.then
         .iter()
@@ -263,23 +368,23 @@ pub(super) fn recompute_step_effects(
                     data_map,
                 ),
                 (ctx.case_data, ans),
-                spec,
-                validators,
+                cases,
+                (spec, validators),
             ),
             EffectSpec::EmitMessage {
                 message_kind,
                 to_role,
                 payload_map,
-            } => build_emit_message(
+            } => Ok(build_emit_message(
                 step,
                 ctx,
                 (message_kind, to_role, payload_map),
                 spec,
                 validators,
-            ),
-            EffectSpec::CallAction { action, .. } => {
-                Err(format!("unsupported action effect {action}"))
-            }
+            )?),
+            EffectSpec::CallAction { action, .. } => Err(EffectProblem::Unjustified(format!(
+                "unsupported action effect {action}"
+            ))),
         })
         .collect()
 }
@@ -342,16 +447,16 @@ fn build_open_child(
     (parent_case_id, parent_step): (&CaseId, &StepName),
     (protocol, for_role, scope_field, data_map): ChildSpecTuple<'_>,
     (case_data, answer): (&DataMap, Option<&DataMap>),
-    spec: &CasesSpec,
-    validators: &ValidatorRegistry,
-) -> Result<PendingEffect, String> {
+    cases: &BTreeMap<CaseId, CaseRecord>,
+    (spec, validators): (&CasesSpec, &ValidatorRegistry),
+) -> Result<PendingEffect, EffectProblem> {
     let child_proto = spec
         .protocols()
         .get(protocol)
         .ok_or_else(|| format!("unknown child protocol {protocol}"))?;
     let raw_data = eval_arg_map(data_map, case_data, answer)?;
-    let admitted = admit_child_open_data(child_proto, raw_data, spec, validators)
-        .map_err(|err| format!("{err:?}"))?
+    let admitted = admit_child_open_data(child_proto, raw_data, cases, (spec, validators))
+        .map_err(EffectProblem::ChildOpen)?
         .into_inner();
     let scope = scope_field
         .map(|sf| {
@@ -359,7 +464,7 @@ fn build_open_child(
                 .get(sf)
                 .and_then(ExactJson::as_str)
                 .ok_or_else(|| format!("missing child string scope field {sf:?}"))?;
-            NonEmptyString::new(s).map_err(|e| e.to_string())
+            NonEmptyString::new(s).map_err(|e| EffectProblem::Unjustified(e.to_string()))
         })
         .transpose()?;
     Ok(PendingEffect::OpenChild {

@@ -393,6 +393,15 @@
         }
       ]
     },
+    "childFilter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["childField", "parentField"],
+      "properties": {
+        "childField": { "type": "string", "minLength": 1 },
+        "parentField": { "type": "string", "minLength": 1 }
+      }
+    },
     "needDecl": {
       "oneOf": [
         {
@@ -491,6 +500,7 @@
               "description": "Optional filter; when omitted, checks all direct children of any protocol."
             },
             "condition": { "const": "ended" },
+            "where": { "$ref": "#/$defs/childFilter" },
             "allowEmpty": { "type": "boolean" }
           }
         },
@@ -506,6 +516,23 @@
             },
             "condition": { "const": "state" },
             "state": { "$ref": "#/$defs/identifier" },
+            "where": { "$ref": "#/$defs/childFilter" },
+            "allowEmpty": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "condition", "state", "allowEmpty"],
+          "properties": {
+            "kind": { "const": "children" },
+            "protocol": {
+              "$ref": "#/$defs/identifier",
+              "description": "Optional filter; when omitted, checks all direct children of any protocol."
+            },
+            "condition": { "const": "ended-in" },
+            "state": { "$ref": "#/$defs/identifier" },
+            "where": { "$ref": "#/$defs/childFilter" },
             "allowEmpty": { "type": "boolean" }
           }
         },
@@ -681,25 +708,71 @@
         },
         "engineManagedFields": {
           "type": "object",
-          "description": "Fields owned strictly by engine effects (T5a); forbidden on standalone open.",
+          "description": "Fields owned strictly by engine effects (T5a/T8a); forbidden on standalone open.",
           "additionalProperties": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "default": {},
-              "digestOf": {
-                "type": "string",
-                "minLength": 1,
-                "description": "The field whose RFC 8785 form this field holds the SHA-256 of. Excludes default."
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "default": {},
+                  "allowFromParentEffect": { "type": "boolean" }
+                }
               },
-              "allowFromParentEffect": { "type": "boolean" }
-            }
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["byField", "default"],
+                "properties": {
+                  "byField": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["field", "values"],
+                    "properties": {
+                      "field": { "type": "string", "minLength": 1 },
+                      "values": {
+                        "type": "object",
+                        "additionalProperties": true
+                      }
+                    }
+                  },
+                  "default": {},
+                  "allowFromParentEffect": { "const": false }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["fromPredecessor"],
+                "properties": {
+                  "fromPredecessor": { "type": "string", "minLength": 1 },
+                  "allowFromParentEffect": { "const": false }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["digestOf"],
+                "properties": {
+                  "digestOf": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The field whose RFC 8785 form this field holds the SHA-256 of. Excludes default, byField and fromPredecessor."
+                  },
+                  "allowFromParentEffect": { "type": "boolean" }
+                }
+              }
+            ]
           }
         },
         "predecessorField": {
           "type": "string",
           "minLength": 1,
           "description": "Optional case data field holding the CaseId of a closed predecessor case."
+        },
+        "predecessorProtocol": {
+          "$ref": "#/$defs/identifier",
+          "description": "Optional declared protocol name required for the predecessor case named by predecessorField."
         },
         "roleViews": {
           "type": "object",
