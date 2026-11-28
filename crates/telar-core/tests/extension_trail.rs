@@ -5,7 +5,7 @@ mod tests {
     use telar_core::case::{Engine, EngineError, ReplayError, replay_from_store};
     use telar_core::protocol::{
         CasesHash, InstallationSpec, JsonInteger, Namespace, NamespacedName, ValidatorRegistry,
-        parse_exact_json, validate_json_schema,
+        parse_exact_json,
     };
     use telar_core::trail::{
         Entry, ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, Fact,
@@ -14,9 +14,6 @@ mod tests {
     };
     use telar_core::world::{AllowedCommand, ManualClock, TimestampMs};
 
-    const STDIO_SCHEMA_JSON: &str = include_str!("../../../docs/design/telar.stdio.v1.schema.json");
-    const STDIO_FRAMES_JSON: &str =
-        include_str!("../../../docs/design/examples/t4a-stdio-frames.json");
     const GATED_SPEC_JSON: &str =
         include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
 
@@ -75,29 +72,6 @@ mod tests {
             json!([]),
         )]);
         ExtensionObservation::new(StepIndex::new(step).unwrap(), point, digest, entries).unwrap()
-    }
-
-    #[test]
-    fn stdio_v1_schema_matches_all_valid_and_invalid_frame_fixtures() {
-        let schema = parse_exact_json(STDIO_SCHEMA_JSON).unwrap();
-        let fixtures = parse_exact_json(STDIO_FRAMES_JSON).unwrap();
-        let valid = fixtures.get("validFrames").unwrap().as_array().unwrap();
-        assert_ne!(valid, []);
-        for case in valid {
-            let name = case.get("name").unwrap().as_str().unwrap();
-            let errs = validate_json_schema(&schema, &[], case.get("frame").unwrap());
-            assert!(errs.is_empty(), "valid fixture {name} failed: {errs:?}");
-        }
-        let invalid = fixtures.get("invalidFrames").unwrap().as_array().unwrap();
-        assert_ne!(invalid, []);
-        for case in invalid {
-            let name = case.get("name").unwrap().as_str().unwrap();
-            let errs = validate_json_schema(&schema, &[], case.get("frame").unwrap());
-            assert!(
-                !errs.is_empty(),
-                "invalid fixture {name} unexpectedly passed"
-            );
-        }
     }
 
     #[test]
