@@ -1,0 +1,555 @@
+use super::effects::{EffectContext, PendingEffect, recompute_step_effects, resolve_auth_class};
+use super::reducer::has_open_children;
+use super::{
+    BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable,
+    ExactCheckArgs, ReplayError, StepMove, impossible_step, join_display, proto_for,
+    require_pinned_case, resolve_args,
+};
+use crate::protocol::{
+    AdmittedRoleAnswerShape, AuthorizationTarget, BoundLimit, CaseId, CasesSpec, ChildrenCondition,
+    DataMap, ExactJson, NeedSpec, ProtocolName, ProtocolSpec, RecordMode, RoleName, SchemaName,
+    StateName, StepName, StepSpec, ValidatorRegistry, validate_data_map,
+};
+use crate::trail::{Fact, MessageOrigin, OpenOrigin};
+
+pub(super) const USED_ANS: u8 = 1;
+pub(super) const USED_AUTH: u8 = 2;
+pub(super) const USED_MSG: u8 = 4;
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct UsedNeeds(pub u8);
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct NeedInputs<'a> {
+    pub answer: Option<&'a BatchAnswer>,
+    pub auth: Option<&'a BatchAuthorization>,
+    pub message: Option<&'a BatchMessage>,
+}
+
+fn inv_bound(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
+    ReplayError::InvalidBound {
+        case_id: cid.as_str().to_owned(),
+        reason: reason.into(),
+    }
+}
+
+fn unj_eff(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
+    ReplayError::UnjustifiedEffect {
+        case_id: cid.as_str().to_owned(),
+        reason: reason.into(),
+    }
+}
+
+fn unj_auth(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
+    ReplayError::UnjustifiedAuthorization {
+        case_id: cid.as_str().to_owned(),
+        reason: reason.into(),
+    }
+}
+
+pub(super) fn verify_child_effect_open(
+    table: &mut CaseTable,
+    fact: &Fact,
+) -> Result<(), ReplayError> {
+    let Fact::CaseOpened {
+        case_id,
+        protocol,
+        parent,
+        for_role,
+        scope,
+        origin:
+            OpenOrigin::ChildEffect {
+                parent_case_id,
+                parent_step,
+            },
+        data,
+    } = fact
+    else {
+        return Ok(());
+    };
+    let role = for_role
+        .clone()
+        .ok_or_else(|| ReplayError::UnjustifiedChildOpen {
+            case_id: case_id.as_str().to_owned(),
+            reason: String::from("missing for_role"),
+        })?;
+    let expected = PendingEffect::OpenChild {
+        parent_case_id: parent_case_id.clone(),
+        parent_step: parent_step.clone(),
+        protocol: protocol.clone(),
+        for_role: role,
+        scope: scope.clone(),
+        data: data.clone(),
+    };
+    if parent.as_ref() != Some(parent_case_id)
+        || table.pending_effects.pop_front().as_ref() != Some(&expected)
+    {
+        return Err(ReplayError::UnjustifiedChildOpen {
+            case_id: case_id.as_str().to_owned(),
+            reason: String::from("does not match pending open-child effect"),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn verify_step_effect_message(
+    table: &mut CaseTable,
+    fact: &Fact,
+) -> Result<(), ReplayError> {
+    let Fact::MessageRecorded {
+        case_id,
+        origin: MessageOrigin::StepEffect { step },
+        from_role,
+        to_role,
+        message_kind,
+        payload,
+        rendered,
+    } = fact
+    else {
+        return Ok(());
+    };
+    let expected = PendingEffect::EmitMessage {
+        case_id: case_id.clone(),
+        step: step.clone(),
+        from_role: from_role.clone(),
+        to_role: to_role.clone(),
+        message_kind: message_kind.clone(),
+        payload: payload.clone(),
+        rendered: rendered.clone(),
+    };
+    if table.pending_effects.pop_front().as_ref() != Some(&expected) {
+        return Err(unj_eff(case_id, "message does not match pending effect"));
+    }
+    Ok(())
+}
+
+pub(super) fn apply_data_recorded(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    fact: &Fact,
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    let Fact::CaseDataRecorded {
+        case_id,
+        field,
+        mode,
+        value,
+    } = fact
+    else {
+        return Ok(());
+    };
+    let expected = PendingEffect::RecordData {
+        case_id: case_id.clone(),
+        field: field.clone(),
+        mode: *mode,
+        value: value.clone(),
+    };
+    if table.pending_effects.pop_front().as_ref() != Some(&expected) {
+        return Err(unj_eff(case_id, "data does not match pending effect"));
+    }
+    let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
+    let proto = proto_for(spec, &rec.snapshot.protocol)?;
+    mutate_case_data(case_id, &mut rec.snapshot.data, field, *mode, value)?;
+    let errs = validate_data_map(
+        &proto.data_schema,
+        &rec.snapshot.data,
+        spec.schemas(),
+        validators,
+    );
+    if !errs.is_empty() {
+        return Err(ReplayError::InvalidCaseData {
+            case_id: case_id.as_str().to_owned(),
+            message: join_display(errs),
+        });
+    }
+    Ok(())
+}
+
+fn mutate_case_data(
+    case_id: &CaseId,
+    data: &mut DataMap,
+    field: &str,
+    mode: RecordMode,
+    value: &ExactJson,
+) -> Result<(), ReplayError> {
+    if mode == RecordMode::Set {
+        data.insert(field.to_owned(), value.clone());
+        return Ok(());
+    }
+    let entry = data
+        .entry(field.to_owned())
+        .or_insert_with(|| ExactJson::Array(Vec::new()));
+    let ExactJson::Array(arr) = entry else {
+        return Err(ReplayError::InvalidCaseData {
+            case_id: case_id.as_str().to_owned(),
+            message: format!("non-array field {field:?}"),
+        });
+    };
+    arr.push(value.clone());
+    Ok(())
+}
+
+pub(super) fn apply_step_taken_t5a(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    case_id: &CaseId,
+    mv: &StepMove<'_>,
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    let (proto, step_spec) = verify_step_preconditions(table, spec, case_id, mv)?;
+    let inputs = NeedInputs {
+        answer: table.batch_answers.get(case_id),
+        auth: table.batch_authorizations.get(case_id),
+        message: table.batch_messages.get(case_id),
+    };
+    let Some(used) = eval_step_needs(proto, step_spec, table, case_id, inputs)? else {
+        return Err(ReplayError::UnjustifiedTransition {
+            case_id: case_id.as_str().to_owned(),
+            step: step_spec.name.as_str().to_owned(),
+        });
+    };
+    if used.0 & USED_MSG != 0 && used.0 & USED_ANS == 0 {
+        verify_first_message_step(proto, step_spec, table, case_id, inputs)?;
+    }
+    let ans = (used.0 & USED_ANS != 0)
+        .then(|| table.batch_answers.remove(case_id))
+        .flatten();
+    if used.0 & USED_AUTH != 0 {
+        table.batch_authorizations.remove(case_id);
+    }
+    let msg = (used.0 & USED_MSG != 0)
+        .then(|| table.batch_messages.remove(case_id))
+        .flatten();
+    let Some(rec) = table.cases.get_mut(case_id) else {
+        return Ok(());
+    };
+    let ctx = EffectContext {
+        case_id,
+        case_data: &rec.snapshot.data,
+        case_for_role: rec.snapshot.for_role.as_ref(),
+        batch_answer: ans.as_ref(),
+        batch_message: msg.as_ref(),
+    };
+    let effects = recompute_step_effects(step_spec, &ctx, spec, validators)
+        .map_err(|r| unj_eff(case_id, r))?;
+    if let Some(key) = step_spec.bound_key() {
+        let c = rec.bound_counts.entry(key).or_insert(0);
+        *c = c.saturating_add(1);
+    }
+    rec.snapshot.state = mv.to.clone();
+    rec.snapshot.visit = rec.snapshot.visit.saturating_add(1);
+    rec.observations.clear();
+    if proto.is_final(mv.to) {
+        rec.snapshot.phase = CasePhase::FinalPendingEffects;
+    }
+    table.pending_effects.extend(effects);
+    Ok(())
+}
+
+fn verify_first_message_step(
+    proto: &ProtocolSpec,
+    step_spec: &StepSpec,
+    table: &CaseTable,
+    case_id: &CaseId,
+    inputs: NeedInputs<'_>,
+) -> Result<(), ReplayError> {
+    let Some(rec) = table.cases.get(case_id) else {
+        return Ok(());
+    };
+    let mi = NeedInputs {
+        answer: None,
+        auth: inputs.auth,
+        message: inputs.message,
+    };
+    let first = proto.steps.iter().find(|s| {
+        s.from == step_spec.from
+            && !step_bound_blocked(rec, s)
+            && !(proto.is_final(&s.to) && has_open_children(table, rec))
+            && matches!(eval_step_needs(proto, s, table, case_id, mi), Ok(Some(u)) if u.0 & USED_MSG != 0)
+    });
+    if first.map(|s| &s.name) != Some(&step_spec.name) {
+        return Err(ReplayError::UnjustifiedTransition {
+            case_id: case_id.as_str().to_owned(),
+            step: step_spec.name.as_str().to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn step_bound_blocked(rec: &CaseRecord, step: &StepSpec) -> bool {
+    let Some(key) = step.bound_key() else {
+        return false;
+    };
+    let count = rec.bound_counts.get(&key).copied().unwrap_or(0);
+    let max = rec
+        .effective_bounds
+        .get(&key)
+        .copied()
+        .map_or(0, BoundLimit::get);
+    rec.locked_bounds.contains(&key) || count >= max
+}
+
+fn verify_step_preconditions<'a>(
+    table: &CaseTable,
+    spec: &'a CasesSpec,
+    case_id: &CaseId,
+    mv: &StepMove<'_>,
+) -> Result<(&'a ProtocolSpec, &'a StepSpec), ReplayError> {
+    let rec = table
+        .cases
+        .get(case_id)
+        .ok_or_else(|| ReplayError::UnknownCase {
+            case_id: case_id.as_str().to_owned(),
+        })?;
+    if &rec.snapshot.spec_version != spec.cases_hash() {
+        return Err(ReplayError::PinnedVersionMismatch {
+            case_id: case_id.as_str().to_owned(),
+            expected: rec.snapshot.spec_version.as_str().to_owned(),
+            actual: spec.cases_hash().as_str().to_owned(),
+        });
+    }
+    let proto = proto_for(spec, &rec.snapshot.protocol)?;
+    let Some(step_spec) = proto.step_by_name(mv.step) else {
+        return Err(impossible_step(case_id, mv));
+    };
+    if rec.snapshot.phase != CasePhase::Open
+        || &rec.snapshot.state != mv.from
+        || rec.snapshot.visit != mv.visit
+        || &step_spec.from != mv.from
+        || &step_spec.to != mv.to
+    {
+        return Err(impossible_step(case_id, mv));
+    }
+    if rec.pending_bound.is_some() {
+        return Err(inv_bound(
+            case_id,
+            format!("pending bound blocks step {}", mv.step),
+        ));
+    }
+    if step_bound_blocked(rec, step_spec) {
+        return Err(inv_bound(
+            case_id,
+            format!("bound exhausted or locked for step {}", mv.step),
+        ));
+    }
+    Ok((proto, step_spec))
+}
+
+pub(super) fn eval_step_needs(
+    proto: &ProtocolSpec,
+    step: &StepSpec,
+    table: &CaseTable,
+    case_id: &CaseId,
+    inputs: NeedInputs<'_>,
+) -> Result<Option<UsedNeeds>, ReplayError> {
+    let mut used = UsedNeeds::default();
+    for need in &step.needs {
+        if !eval_need(
+            (proto, &step.from),
+            need,
+            table,
+            (case_id, inputs),
+            &mut used,
+        )? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(used))
+}
+
+fn eval_need(
+    (proto, step_from): (&ProtocolSpec, &StateName),
+    need: &NeedSpec,
+    table: &CaseTable,
+    (case_id, inputs): (&CaseId, NeedInputs<'_>),
+    used: &mut UsedNeeds,
+) -> Result<bool, ReplayError> {
+    let Some(rec) = table.cases.get(case_id) else {
+        return Ok(false);
+    };
+    match need {
+        NeedSpec::Check { check, args } => {
+            Ok(resolve_args(args, &rec.snapshot.data).is_some_and(|r| {
+                rec.observations.get(&(check.clone(), ExactCheckArgs(r))) == Some(&true)
+            }))
+        }
+        NeedSpec::Any { of } => {
+            eval_any_need((proto, step_from), of, table, (case_id, inputs), used)
+        }
+        NeedSpec::Answer {
+            roles,
+            shape,
+            variants,
+        } => Ok(eval_answer_need(
+            (proto, step_from),
+            inputs.answer,
+            (roles, shape, variants.as_deref()),
+            used,
+        )),
+        NeedSpec::Authorization(target) => eval_auth_need(target, (case_id, inputs), rec, used),
+        NeedSpec::Children {
+            protocol,
+            condition,
+            allow_empty,
+        } => Ok(children_need_met(
+            table,
+            rec,
+            (protocol.as_ref(), condition, *allow_empty),
+        )),
+        NeedSpec::Message {
+            message_kind,
+            from_roles,
+        } => {
+            let ok = inputs.message.is_some_and(|m| {
+                &m.message_kind == message_kind
+                    && m.from_role.as_ref().is_some_and(|r| from_roles.contains(r))
+            });
+            used.0 |= if ok { USED_MSG } else { 0 };
+            Ok(ok)
+        }
+        NeedSpec::BoundReached { step } => Ok(bound_reached_met(proto, rec, step)),
+    }
+}
+
+fn eval_any_need(
+    ctx: (&ProtocolSpec, &StateName),
+    of: &[NeedSpec],
+    table: &CaseTable,
+    target: (&CaseId, NeedInputs<'_>),
+    used: &mut UsedNeeds,
+) -> Result<bool, ReplayError> {
+    for b in of {
+        let mut branch = *used;
+        if eval_need(ctx, b, table, target, &mut branch)? {
+            *used = branch;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+type AnswerExpect<'a> = (&'a [RoleName], &'a SchemaName, Option<&'a [String]>);
+
+fn eval_answer_need(
+    (proto, step_from): (&ProtocolSpec, &StateName),
+    answer: Option<&BatchAnswer>,
+    (roles, shape, variants): AnswerExpect<'_>,
+    used: &mut UsedNeeds,
+) -> bool {
+    let Some(a) = answer else {
+        return false;
+    };
+    let v_ok = variants.is_none_or(|vs| {
+        proto
+            .role_answer_shapes
+            .get(&(step_from.clone(), a.role.clone()))
+            .and_then(AdmittedRoleAnswerShape::tag)
+            .and_then(|tag| a.payload.get(tag))
+            .and_then(ExactJson::as_str)
+            .is_some_and(|t| vs.iter().any(|v| v == t))
+    });
+    let ok = roles.contains(&a.role) && a.shape.as_schema() == Some(shape) && v_ok;
+    if ok {
+        used.0 |= USED_ANS;
+    }
+    ok
+}
+
+fn eval_auth_need(
+    target: &AuthorizationTarget,
+    (case_id, inputs): (&CaseId, NeedInputs<'_>),
+    rec: &CaseRecord,
+    used: &mut UsedNeeds,
+) -> Result<bool, ReplayError> {
+    let Some(auth) = inputs.auth else {
+        return Ok(false);
+    };
+    let expected =
+        resolve_auth_class(target, &rec.snapshot.data).map_err(|r| unj_auth(case_id, r))?;
+    if auth.class != expected {
+        return Err(unj_auth(
+            case_id,
+            format!("expected {expected}, got {}", auth.class),
+        ));
+    }
+    if inputs
+        .answer
+        .is_some_and(|a| auth.by_seat != a.seat_id || auth.by_role != a.role)
+    {
+        return Err(unj_auth(
+            case_id,
+            "authorization seat/role disagrees with causal answer",
+        ));
+    }
+    used.0 |= USED_AUTH;
+    Ok(true)
+}
+
+fn bound_reached_met(proto: &ProtocolSpec, rec: &CaseRecord, step: &StepName) -> bool {
+    proto
+        .step_by_name(step)
+        .and_then(StepSpec::bound_key)
+        .is_some_and(|k| {
+            let c = rec.bound_counts.get(&k).copied().unwrap_or(0);
+            rec.effective_bounds
+                .get(&k)
+                .is_some_and(|lim| c >= lim.get())
+        })
+}
+
+pub(super) fn children_need_met(
+    table: &CaseTable,
+    parent: &CaseRecord,
+    (protocol, condition, allow_empty): (Option<&ProtocolName>, &ChildrenCondition, bool),
+) -> bool {
+    let mut matched = 0_usize;
+    for child in parent
+        .children
+        .iter()
+        .filter_map(|cid| table.cases.get(cid))
+    {
+        if protocol.is_some_and(|p| &child.snapshot.protocol != p) {
+            continue;
+        }
+        matched = matched.saturating_add(1);
+        let ok = match condition {
+            ChildrenCondition::Ended => matches!(
+                child.snapshot.phase,
+                CasePhase::Closed | CasePhase::Cancelled
+            ),
+            ChildrenCondition::State(st) => {
+                child.snapshot.phase == CasePhase::Open && &child.snapshot.state == st
+            }
+        };
+        if !ok {
+            return false;
+        }
+    }
+    matched > 0 || allow_empty
+}
+
+pub(super) fn step_auto_enabled(
+    proto: &ProtocolSpec,
+    step: &StepSpec,
+    table: &CaseTable,
+    case_id: &CaseId,
+) -> bool {
+    let Some(rec) = table.cases.get(case_id) else {
+        return false;
+    };
+    if rec.pending_bound.is_some()
+        || (proto.is_final(&step.to) && has_open_children(table, rec))
+        || step_bound_blocked(rec, step)
+    {
+        return false;
+    }
+    let inputs = NeedInputs {
+        answer: None,
+        auth: None,
+        message: table.batch_messages.get(case_id),
+    };
+    matches!(
+        eval_step_needs(proto, step, table, case_id, inputs),
+        Ok(Some(_))
+    )
+}

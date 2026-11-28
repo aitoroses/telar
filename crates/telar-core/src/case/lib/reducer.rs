@@ -1,6 +1,7 @@
 use super::effects::{
     OpenDataProblem, admit_external_open_data, authorize_seat, resolve_effective_bounds,
 };
+use super::steps::{apply_data_recorded, verify_child_effect_open, verify_step_effect_message};
 use super::{
     BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseSnapshot, CaseTable,
     ReplayError, join_display, proto_for, require_pinned_case,
@@ -69,7 +70,7 @@ pub(super) fn apply_open_t5a(
         });
     }
     let proto = proto_for(spec, protocol)?;
-    verify_external_open(proto, (case_id, origin, data), spec, validators)?;
+    verify_open_origin(table, proto, fact, spec, validators)?;
     if let Some(pid) = parent {
         verify_and_link_parent(artifacts, table, spec, (case_id, protocol, pid), origin)?;
     }
@@ -135,12 +136,22 @@ fn verify_and_link_parent(
     Ok(())
 }
 
-fn verify_external_open(
+fn verify_open_origin(
+    table: &mut CaseTable,
     proto: &ProtocolSpec,
-    (case_id, origin, data): (&CaseId, &OpenOrigin, &DataMap),
+    fact: &Fact,
     spec: &CasesSpec,
     validators: &ValidatorRegistry,
 ) -> Result<(), ReplayError> {
+    let Fact::CaseOpened {
+        case_id,
+        origin,
+        data,
+        ..
+    } = fact
+    else {
+        return Ok(());
+    };
     match origin {
         OpenOrigin::External => {
             for (field, policy) in &proto.engine_managed_fields {
@@ -178,9 +189,7 @@ fn verify_external_open(
             }
             Ok(())
         }
-        OpenOrigin::ChildEffect { .. } => Err(ReplayError::UnsupportedFact {
-            kind: String::from("case-opened:child-effect"),
-        }),
+        OpenOrigin::ChildEffect { .. } => verify_child_effect_open(table, fact),
     }
 }
 
@@ -211,12 +220,12 @@ pub(super) fn apply_t5a_fact(
         Fact::AnswerRecorded { .. } => apply_answer_recorded(table, spec, fact, validators),
         Fact::AuthorizationRecorded { .. } => apply_auth_recorded(table, spec, fact),
         Fact::MessageRecorded { .. } => apply_message_recorded(table, spec, fact, validators),
-        Fact::BoundLimitReached { .. }
-        | Fact::BoundResolved { .. }
-        | Fact::ChildEnded { .. }
-        | Fact::CaseDataRecorded { .. } => Err(ReplayError::UnsupportedFact {
-            kind: fact.kind_str().to_owned(),
-        }),
+        Fact::BoundLimitReached { .. } | Fact::BoundResolved { .. } | Fact::ChildEnded { .. } => {
+            Err(ReplayError::UnsupportedFact {
+                kind: fact.kind_str().to_owned(),
+            })
+        }
+        Fact::CaseDataRecorded { .. } => apply_data_recorded(table, spec, fact, validators),
         Fact::CaseOpened { .. }
         | Fact::CheckObserved { .. }
         | Fact::StepTaken { .. }
@@ -431,9 +440,7 @@ fn apply_message_recorded(
     let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
     let (phase, scope) = (rec.snapshot.phase, rec.snapshot.scope.clone());
     let MessageOrigin::DirectSeat { from_seat } = origin else {
-        return Err(ReplayError::UnsupportedFact {
-            kind: String::from("message-recorded:step-effect"),
-        });
+        return verify_step_effect_message(table, fact);
     };
     if phase != CasePhase::Open {
         return Err(inv_msg(case_id, "case is not open"));
