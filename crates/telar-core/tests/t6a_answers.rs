@@ -227,6 +227,42 @@ mod tests {
             eng.snapshot(&cid)
         );
     }
+
+    #[test]
+    fn a_rehearsed_answer_stages_what_submit_appends_and_writes_nothing() {
+        let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
+        let mut eng = Engine::new(
+            spec,
+            TestStore::default(),
+            ManualClock::new(TimestampMs::new(0)),
+            reg(),
+        )
+        .unwrap();
+        let cid = eng
+            .open_case(&ProtocolName::new("p").unwrap(), DataMap::new())
+            .unwrap()
+            .case_id;
+        let sid = eng
+            .bind_seat(RoleName::new("actor").unwrap(), SeatBinding::All)
+            .unwrap()
+            .seat_id;
+        let note = dm(&[("_tag", r#""Note""#), ("text", r#""clean""#)]);
+        let before = (eng.store().entries.len(), eng.snapshot(&cid).cloned());
+        let rehearsed = eng
+            .rehearse_answer(&sid, eng.admit_answer(&cid, &sid, &note).unwrap())
+            .unwrap();
+        assert_eq!(
+            (eng.store().entries.len(), eng.snapshot(&cid).cloned()),
+            before
+        );
+        let submitted = eng
+            .submit_answer(&sid, eng.admit_answer(&cid, &sid, &note).unwrap())
+            .unwrap();
+        let facts =
+            |entries: &[Entry]| entries.iter().map(|e| e.fact().clone()).collect::<Vec<_>>();
+        assert_ne!(rehearsed, Vec::new());
+        assert_eq!(facts(&rehearsed), facts(&submitted));
+    }
 }
 
 #[cfg(test)]
