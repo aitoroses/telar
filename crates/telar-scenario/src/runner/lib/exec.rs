@@ -7,10 +7,12 @@ use crate::loader::{
     TrailExpect, TrailScope, ValidationIssue, WorldExpect,
 };
 use crate::matcher::{entry_to_match_value, matches_subset, substitute_aliases};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use telar_core::case::{AwaitedCheck, CaseSnapshot, Engine, EngineError, replay_from_store};
-use telar_core::protocol::{CaseId, DataMap, RoleName, ValidatorRegistry, canonicalize_json};
+use telar_core::protocol::{
+    CaseId, DataMap, RoleName, ValidatorRegistry, canonicalize_json, data_map_to_value,
+};
 use telar_core::trail::{Entry, TrailStore};
 use telar_core::world::ManualClock;
 use telar_powers::files::FilesPower;
@@ -481,7 +483,7 @@ fn check_data_expectations(
         let resolved_pat = substitute_aliases(pat, aliases);
         match resolve_case_alias(alias, aliases).and_then(|id| engine.snapshot(&id)) {
             Some(snap) => {
-                let actual_val = data_map_value(snap.data());
+                let actual_val = data_map_to_value(snap.data());
                 if !matches_subset(&actual_val, &resolved_pat) {
                     failures.push(ScenarioFailure::new(
                         idx,
@@ -514,7 +516,7 @@ fn check_world_expect(
         .map(|a| {
             (
                 a.check().as_str().to_owned(),
-                canonicalize_json(&data_map_value(a.args())).unwrap_or_default(),
+                canonicalize_json(&data_map_to_value(a.args())).unwrap_or_default(),
             )
         })
         .collect();
@@ -671,11 +673,6 @@ pub(super) fn substitute_data_map(data: &DataMap, aliases: &BTreeMap<String, Str
         .map(|(k, v)| (k.clone(), substitute_aliases(v, aliases)))
         .collect()
 }
-
 pub(super) fn data_map_value(data: &DataMap) -> Value {
-    let mut map = Map::new();
-    for (k, v) in data {
-        map.insert(k.clone(), v.clone());
-    }
-    Value::Object(map)
+    data_map_to_value(data)
 }

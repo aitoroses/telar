@@ -38,6 +38,24 @@ mod tests {
     }
 
     #[test]
+    fn version_flag_prints_package_version_and_rejects_extra_args() {
+        let expected = format!("telar {}\n", env!("CARGO_PKG_VERSION"));
+        telar_cmd()
+            .arg("--version")
+            .assert()
+            .code(0)
+            .stdout(expected)
+            .stderr("");
+
+        telar_cmd()
+            .args(["--version", "extra"])
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(contains("usage:"));
+    }
+
+    #[test]
     fn gated_check_example_validates_runs_and_replays_from_fresh_process() {
         let dir = scratch("cli-gated").unwrap();
         let trail = dir.join("trail.sqlite");
