@@ -183,10 +183,10 @@ mod tests {
         let target = ExactJson::String(String::from("#/$defs/checkAnswerValue"));
         root.insert(String::from("$ref"), target);
         let valid = |raw: &str| validate_json_schema(&doc, &[], &parse_exact_json(raw).unwrap());
-        assert!(valid(r#"{"holds":true}"#).is_empty());
-        assert!(valid(r#"{"holds":false,"evidence":"seen"}"#).is_empty());
+        assert_eq!(valid(r#"{"holds":true}"#), []);
+        assert_eq!(valid(r#"{"holds":false,"evidence":"seen"}"#), []);
         for bad in [
-            r#"{}"#,
+            "{}",
             r#"{"holds":"yes"}"#,
             r#"{"holds":true,"evidence":""}"#,
             r#"{"holds":true,"why":"x"}"#,
@@ -196,7 +196,12 @@ mod tests {
         let dir = scratch("t7a-plugin-evidence").unwrap();
         let script = majority_script(&dir.join("launches.log"), "check:guild.majority", "true")
             .replace(r#"\"evidence\":\"seen\""#, r#"\"evidence\":\"\""#);
-        let ScenarioOutcome::Failed { failures } = run_with(&script, &gated_steps(), None) else {
+        let held = json!([
+            { "input": { "kind": "open", "protocol": "p", "data": { "tag": "ok" }, "as": "held" } },
+            { "input": { "kind": "bind-seat", "binding": "all", "role": "lead", "as": "s" } },
+            { "input": { "kind": "answer", "case": "$held", "seat": "$s", "payload": { "text": "x" } } }
+        ]);
+        let ScenarioOutcome::Failed { failures } = run_with(&script, &held, None) else {
             panic!("expected Failed");
         };
         let found = failures
