@@ -2,6 +2,7 @@
   "schema": "./telar.stdio.v1.schema.json",
   "validFrames": [
     { "name": "declare_full_t4a_hook", "t4aHookAccepted": true, "namespace": "guild", "frame": { "type": "declare", "v": 1, "name": "guild-config", "capabilities": [], "opens": [], "fills": ["input:guild.config-check"], "wraps": [] } },
+    { "name": "declare_integral_float_version", "t4aHookAccepted": true, "namespace": "guild", "frame": { "type": "declare", "v": 1.0, "name": "guild-config", "fills": ["input:guild.config-check"] } },
     { "name": "declare_omitted_optional_lists", "t4aHookAccepted": true, "namespace": "guild", "frame": { "type": "declare", "v": 1, "name": "minimal-plugin" } },
     { "name": "declare_opens_string_and_object", "t4aHookAccepted": false, "namespace": "guild", "frame": { "type": "declare", "v": 1, "name": "opener-plugin", "opens": ["ext:alpha", { "point": "ext:beta", "mode": "one" }, { "point": "ext:gamma", "mode": "many" }] } },
     { "name": "declare_wraps_non_empty", "t4aHookAccepted": false, "namespace": "guild", "frame": { "type": "declare", "v": 1, "name": "wrapper-plugin", "wraps": ["input:guild.config-check"] } },
@@ -19,6 +20,7 @@
   "invalidFrames": [
     { "name": "unknown_frame_type", "frame": { "type": "ping", "id": "p-1" } },
     { "name": "declare_wrong_version", "frame": { "type": "declare", "v": 2, "name": "guild-config" } },
+    { "name": "declare_near_integer_version", "frame": { "type": "declare", "v": 1.00000000000000001, "name": "guild-config" } },
     { "name": "declare_empty_name", "frame": { "type": "declare", "v": 1, "name": "" } },
     { "name": "declare_unknown_field", "frame": { "type": "declare", "v": 1, "name": "guild-config", "extra": true } },
     { "name": "declare_bad_open_mode", "frame": { "type": "declare", "v": 1, "name": "opener", "opens": [{ "point": "ext:a", "mode": "all" }] } },

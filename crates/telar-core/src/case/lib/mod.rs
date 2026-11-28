@@ -210,13 +210,13 @@ pub(super) struct CaseRecord {
 #[derive(Debug, Clone, Default)]
 pub(super) struct CaseTable {
     pub cases: BTreeMap<CaseId, CaseRecord>,
-    pub extension_observations: BTreeMap<StepIndex, ExtensionObservation>,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct WorldReducer {
     artifacts: BTreeMap<CasesHash, CasesSpec>,
     table: CaseTable,
+    extension_observations: BTreeMap<StepIndex, ExtensionObservation>,
 }
 
 struct StepMove<'a> {
@@ -232,8 +232,8 @@ impl WorldReducer {
             artifacts: BTreeMap::new(),
             table: CaseTable {
                 cases: BTreeMap::new(),
-                extension_observations: BTreeMap::new(),
             },
+            extension_observations: BTreeMap::new(),
         }
     }
 
@@ -259,6 +259,51 @@ impl WorldReducer {
 
     pub(super) const fn table(&self) -> &CaseTable {
         &self.table
+    }
+
+    pub(super) const fn extension_observations(
+        &self,
+    ) -> &BTreeMap<StepIndex, ExtensionObservation> {
+        &self.extension_observations
+    }
+
+    pub(super) fn check_extension_observation(
+        &self,
+        spec_hash: &CasesHash,
+        obs: &ExtensionObservation,
+    ) -> Result<(), ReplayError> {
+        if !self.artifacts.contains_key(spec_hash) {
+            return Err(ReplayError::MissingSpecArtifact {
+                cases_hash: spec_hash.as_str().to_owned(),
+            });
+        }
+        if self.extension_observations.contains_key(&obs.step_index()) {
+            return Err(ReplayError::DuplicateExtensionObservation {
+                step_index: obs.step_index().as_u64(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_extension_observation(
+        &mut self,
+        spec_hash: &CasesHash,
+        obs: ExtensionObservation,
+    ) -> Result<(), ReplayError> {
+        self.check_extension_observation(spec_hash, &obs)?;
+        self.extension_observations.insert(obs.step_index(), obs);
+        Ok(())
+    }
+
+    pub(super) fn apply_entry(
+        &mut self,
+        entry: &Entry,
+        validators: &ValidatorRegistry,
+    ) -> Result<(), ReplayError> {
+        if let Fact::ExtensionObserved(obs) = entry.fact() {
+            return self.apply_extension_observation(entry.spec_version(), obs.clone());
+        }
+        apply_entry_to_table(&self.artifacts, &mut self.table, entry, validators)
     }
 
     pub(super) fn replace_table(&mut self, table: CaseTable) {
@@ -360,23 +405,8 @@ pub(super) fn apply_entry_to_table(
         Fact::CaseCancelled { case_id, reason } => {
             apply_case_cancelled(table, spec, case_id, reason)
         }
-        Fact::ExtensionObserved(obs) => apply_extension_observed(table, obs),
+        Fact::ExtensionObserved(_) => Ok(()),
     }
-}
-
-fn apply_extension_observed(
-    table: &mut CaseTable,
-    obs: &ExtensionObservation,
-) -> Result<(), ReplayError> {
-    if table.extension_observations.contains_key(&obs.step_index()) {
-        return Err(ReplayError::DuplicateExtensionObservation {
-            step_index: obs.step_index().as_u64(),
-        });
-    }
-    table
-        .extension_observations
-        .insert(obs.step_index(), obs.clone());
-    Ok(())
 }
 
 fn join_display<T: Display>(items: Vec<T>) -> String {
@@ -766,15 +796,15 @@ pub fn replay_from_store(
             reducer.verify_batch_complete(prev)?;
         }
         active_batch = Some(entry.batch_id());
-        apply_entry_to_table(&reducer.artifacts, &mut reducer.table, entry, validators)?;
+        reducer.apply_entry(entry, validators)?;
     }
     if let Some(last) = active_batch {
         reducer.verify_batch_complete(last)?;
     }
     Ok(ReplayedWorld {
         cases: reducer.snapshots(),
-        extension_observations: reducer.table.extension_observations.clone(),
         awaited_checks: reducer.awaited_checks(),
+        extension_observations: reducer.extension_observations,
         entries,
     })
 }

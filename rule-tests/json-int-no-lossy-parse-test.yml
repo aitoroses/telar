@@ -1,0 +1,11 @@
+id: json-int-no-lossy-parse
+valid:
+  - "let n = JsonInteger::from_exact(val);"
+  - "let s = seq.as_u64();"
+  - "#[cfg(test)]\nmod tests { fn f(v: &Value) -> Option<u64> { Value::as_u64(v) } }"
+invalid:
+  - "fn f(v: &Value) -> Option<u64> { v.get(\"n\").and_then(Value::as_u64) }"
+  - "fn f(v: &Value) -> Option<i64> { v.get(\"n\").and_then(Value::as_i64) }"
+  - "fn f(n: &Number) -> Option<u64> { Number::as_u64(n) }"
+  - "fn f(x: f64) -> bool { x.fract() == 0.0 }"
+  - "fn f(x: f64) -> bool { x.trunc() == x }"

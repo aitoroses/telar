@@ -2,19 +2,17 @@ use super::PluginError;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
-use telar_core::protocol::{
-    ExactJson, JsonInteger, parse_exact_json, parse_strict_json, validate_json_schema,
-};
+use telar_core::protocol::{ExactJson, JsonInteger, parse_exact_json, validate_json_schema};
 
 const STDIO_SCHEMA_JSON: &str =
     include_str!("../../../../../docs/design/telar.stdio.v1.schema.json");
-static STDIO_SCHEMA: OnceLock<Value> = OnceLock::new();
+static STDIO_SCHEMA: OnceLock<ExactJson> = OnceLock::new();
 
-pub fn stdio_schema_value() -> Result<&'static Value, String> {
+pub fn stdio_schema_value() -> Result<&'static ExactJson, String> {
     if let Some(v) = STDIO_SCHEMA.get() {
         return Ok(v);
     }
-    let parsed = parse_strict_json(STDIO_SCHEMA_JSON).map_err(|err| err.to_string())?;
+    let parsed = parse_exact_json(STDIO_SCHEMA_JSON).map_err(|err| err.to_string())?;
     Ok(STDIO_SCHEMA.get_or_init(|| parsed))
 }
 
@@ -27,7 +25,7 @@ pub enum OpenDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StdioFrame {
     Declare {
-        v: u64,
+        v: JsonInteger,
         name: String,
         capabilities: Vec<String>,
         opens: Vec<OpenDecl>,
@@ -84,8 +82,9 @@ fn project_validated_frame(exact: &ExactJson) -> Result<StdioFrame, PluginError>
             v: obj
                 .get("v")
                 .and_then(JsonInteger::from_exact)
-                .and_then(JsonInteger::to_u64)
-                .unwrap_or(1),
+                .ok_or_else(|| PluginError::WireSchema {
+                    message: String::from("missing exact integer field v"),
+                })?,
             name: str_at(obj, "name")?.to_owned(),
             capabilities: str_list(obj, "capabilities"),
             opens: project_opens(obj),
@@ -163,7 +162,7 @@ fn frame_to_value(frame: &StdioFrame) -> Value {
             wraps,
         } => {
             map.insert(String::from("type"), Value::String(String::from("declare")));
-            map.insert(String::from("v"), Value::Number((*v).into()));
+            map.insert(String::from("v"), Value::Number(v.as_i64().into()));
             map.insert(String::from("name"), Value::String(name.clone()));
             map.insert(String::from("capabilities"), str_array_val(capabilities));
             map.insert(String::from("opens"), opens_array_val(opens));
