@@ -1,3 +1,5 @@
+use super::computed::{Selector, evaluate_step_computed, select_step};
+use super::digest::digest_effects;
 use super::effects::{
     EffectContext, EffectProblem, PendingEffect, recompute_step_effects, resolve_auth_class,
 };
@@ -5,15 +7,16 @@ use super::queries::bound_opens_owner_step;
 use super::reducer::has_open_children;
 use super::reducer::map_open_data_problem;
 use super::{
-    BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase, CaseRecord, CaseTable,
-    ExactCheckArgs, PendingBound, ReplayError, StepMove, impossible_step, join_display, proto_for,
-    require_pinned_case, resolve_args,
+    AnswerEvidence, BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase,
+    CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, PendingBound, ReplayError, Seams,
+    StepMove, UNDECIDED_CHECKS, impossible_step, join_display, proto_for, require_pinned_case,
+    resolve_args,
 };
 use crate::protocol::{
     AdmittedRoleAnswerShape, AuthorizationTarget, BoundKey, BoundLimit, CaseId, CasesSpec,
     ChildFilter, ChildrenCondition, DataMap, ExactJson, JsonInteger, NeedSpec, NonEmptyString,
-    ProtocolName, ProtocolSpec, RecordMode, RoleName, SchemaName, StateName, StepName, StepSpec,
-    ValidatorRegistry, cmp_exact_json, validate_data_map,
+    ProtocolName, ProtocolSpec, RecordMode, RoleName, SchemaName, SeatLabel, StateName, StepName,
+    StepSpec, ValidatorRegistry, cmp_exact_json, validate_data_map,
 };
 use crate::trail::{
     BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageOrigin, OpenOrigin,
@@ -31,9 +34,10 @@ pub(super) struct UsedNeeds(pub u8);
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct NeedInputs<'a> {
-    pub answer: Option<&'a BatchAnswer>,
+    pub answer: Option<&'a AnswerEvidence>,
     pub auth: Option<&'a BatchAuthorization>,
     pub message: Option<&'a BatchMessage>,
+    pub computed: Option<&'a ComputedHolds>,
 }
 
 fn inv_bound(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
@@ -172,6 +176,15 @@ pub(super) fn apply_data_recorded(
             case_id: case_id.as_str().to_owned(),
             message: join_display(errs),
         });
+    }
+    let digests = digest_effects(proto, (case_id, field), &rec.snapshot.data).map_err(|err| {
+        ReplayError::InvalidCaseData {
+            case_id: case_id.as_str().to_owned(),
+            message: err.to_string(),
+        }
+    })?;
+    for effect in digests.into_iter().rev() {
+        table.pending_effects.push_front(effect);
     }
     Ok(())
 }
@@ -380,23 +393,21 @@ pub(super) fn apply_step_taken_t5a(
     spec: &CasesSpec,
     case_id: &CaseId,
     mv: &StepMove<'_>,
-    validators: &ValidatorRegistry,
+    (validators, evaluators): Seams<'_>,
 ) -> Result<(), ReplayError> {
     let (proto, step_spec) = verify_step_preconditions(table, spec, case_id, mv)?;
-    let inputs = NeedInputs {
-        answer: table.batch_answers.get(case_id),
-        auth: table.batch_authorizations.get(case_id),
-        message: table.batch_messages.get(case_id),
+    let recorded = table.batch_checks.remove(case_id).unwrap_or_default();
+    let mut sel = Selector {
+        validators,
+        evaluators,
     };
-    let Some(used) = eval_step_needs(proto, step_spec, table, case_id, inputs)? else {
-        return Err(ReplayError::UnjustifiedTransition {
-            case_id: case_id.as_str().to_owned(),
-            step: step_spec.name.as_str().to_owned(),
-        });
-    };
-    if used.0 & USED_MSG != 0 && used.0 & USED_ANS == 0 {
-        verify_first_message_step(proto, step_spec, table, case_id, inputs)?;
-    }
+    let used = verify_step_decision(
+        table,
+        (spec, proto, step_spec),
+        case_id,
+        &recorded,
+        &mut sel,
+    )?;
     let (ans, msg) = consume_batch_inputs(table, case_id, used);
     let Some(rec) = table.cases.get(case_id) else {
         return Ok(());
@@ -428,6 +439,51 @@ pub(super) fn apply_step_taken_t5a(
     }
     table.pending_effects.extend(effects);
     Ok(())
+}
+
+fn verify_step_decision(
+    table: &CaseTable,
+    (spec, proto, step): (&CasesSpec, &ProtocolSpec, &StepSpec),
+    case_id: &CaseId,
+    recorded: &[Fact],
+    sel: &mut Selector<'_>,
+) -> Result<UsedNeeds, ReplayError> {
+    let undecided = |reason: String| ReplayError::UndecidedStep {
+        case_id: case_id.as_str().to_owned(),
+        step: step.name.as_str().to_owned(),
+        reason,
+    };
+    let evaluated = evaluate_step_computed((spec, table), case_id, step, sel)
+        .map_err(|e| undecided(e.to_string()))?
+        .unwrap_or_default();
+    let inputs = NeedInputs {
+        answer: table.batch_answers.get(case_id).map(|b| &b.evidence),
+        auth: table.batch_authorizations.get(case_id),
+        message: table.batch_messages.get(case_id),
+        computed: Some(&evaluated.holds),
+    };
+    let Some(used) = eval_step_needs(proto, step, table, case_id, inputs)? else {
+        return Err(ReplayError::UnjustifiedTransition {
+            case_id: case_id.as_str().to_owned(),
+            step: step.name.as_str().to_owned(),
+        });
+    };
+    let mut expected = evaluated.facts;
+    if used.0 & USED_ANS == 0 && used.0 & USED_MSG != 0 {
+        verify_first_message_step(proto, step, table, case_id, inputs)?;
+    } else if used.0 & USED_ANS == 0 {
+        let decision = select_step(table, (spec, proto), case_id, sel)
+            .map_err(|e| undecided(e.to_string()))?;
+        if decision.step.map(|s| &s.name) != Some(&step.name) {
+            let chosen = decision.step.map_or("no step", |s| s.name.as_str());
+            return Err(undecided(format!("live takes {chosen}")));
+        }
+        expected = decision.facts;
+    }
+    if expected != recorded {
+        return Err(undecided(String::from(UNDECIDED_CHECKS)));
+    }
+    Ok(used)
 }
 
 fn consume_batch_inputs(
@@ -497,6 +553,7 @@ fn verify_first_message_step(
         answer: None,
         auth: inputs.auth,
         message: inputs.message,
+        computed: None,
     };
     if select_message_step(table, proto, rec, mi).map(|s| &s.name) != Some(&step_spec.name) {
         return Err(ReplayError::UnjustifiedTransition {
@@ -601,7 +658,9 @@ fn eval_need(
     match need {
         NeedSpec::Check { check, args } => {
             Ok(resolve_args(args, &rec.snapshot.data).is_some_and(|r| {
-                rec.observations.get(&(check.clone(), ExactCheckArgs(r))) == Some(&true)
+                let key = (check.clone(), ExactCheckArgs(r));
+                rec.observations.get(&key) == Some(&true)
+                    || inputs.computed.is_some_and(|c| c.get(&key) == Some(&true))
             }))
         }
         NeedSpec::Any { of } => {
@@ -611,10 +670,11 @@ fn eval_need(
             roles,
             shape,
             variants,
+            seat_label,
         } => Ok(eval_answer_need(
             (proto, step_from),
             inputs.answer,
-            (roles, shape, variants.as_deref()),
+            (roles, shape, variants.as_deref(), seat_label.as_ref()),
             used,
         )),
         NeedSpec::Authorization(target) => eval_auth_need(target, (case_id, inputs), rec, used),
@@ -660,12 +720,17 @@ fn eval_any_need(
     Ok(false)
 }
 
-type AnswerExpect<'a> = (&'a [RoleName], &'a SchemaName, Option<&'a [String]>);
+type AnswerExpect<'a> = (
+    &'a [RoleName],
+    &'a SchemaName,
+    Option<&'a [String]>,
+    Option<&'a SeatLabel>,
+);
 
 fn eval_answer_need(
     (proto, step_from): (&ProtocolSpec, &StateName),
-    answer: Option<&BatchAnswer>,
-    (roles, shape, variants): AnswerExpect<'_>,
+    answer: Option<&AnswerEvidence>,
+    (roles, shape, variants, seat_label): AnswerExpect<'_>,
     used: &mut UsedNeeds,
 ) -> bool {
     let Some(a) = answer else {
@@ -680,7 +745,8 @@ fn eval_answer_need(
             .and_then(ExactJson::as_str)
             .is_some_and(|t| vs.iter().any(|v| v == t))
     });
-    let ok = roles.contains(&a.role) && a.shape.as_schema() == Some(shape) && v_ok;
+    let label_ok = seat_label.is_none_or(|label| label.is_held_by(&a.labels));
+    let ok = roles.contains(&a.role) && a.shape.as_schema() == Some(shape) && v_ok && label_ok;
     if ok {
         used.0 |= USED_ANS;
     }
@@ -788,25 +854,30 @@ fn child_matches_filter(parent: &CaseRecord, child: &CaseRecord, filter: &ChildF
     cmp_exact_json(cval, pval) == Ordering::Equal
 }
 
-pub(super) fn step_auto_enabled(
+pub(super) fn step_blocked(
     proto: &ProtocolSpec,
     step: &StepSpec,
     table: &CaseTable,
     case_id: &CaseId,
 ) -> bool {
-    let Some(rec) = table.cases.get(case_id) else {
-        return false;
-    };
-    if rec.pending_bound.is_some()
-        || (proto.is_final(&step.to) && has_open_children(table, rec))
-        || step_bound_blocked(rec, step)
-    {
-        return false;
-    }
+    table.cases.get(case_id).is_none_or(|rec| {
+        rec.pending_bound.is_some()
+            || (proto.is_final(&step.to) && has_open_children(table, rec))
+            || step_bound_blocked(rec, step)
+    })
+}
+
+pub(super) fn step_needs_hold(
+    (proto, step): (&ProtocolSpec, &StepSpec),
+    table: &CaseTable,
+    case_id: &CaseId,
+    computed: Option<&ComputedHolds>,
+) -> bool {
     let inputs = NeedInputs {
         answer: None,
         auth: None,
         message: table.batch_messages.get(case_id),
+        computed,
     };
     matches!(
         eval_step_needs(proto, step, table, case_id, inputs),

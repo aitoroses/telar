@@ -1,0 +1,18 @@
+expect: replay accepted a trail live never writes
+bug: replay checks that a recorded automatic step holds, not that it is the step select_step chooses
+
+diff --git a/crates/telar-core/src/case/lib/steps.rs b/crates/telar-core/src/case/lib/steps.rs
+index b21aec8..2cda445 100644
+--- a/crates/telar-core/src/case/lib/steps.rs
++++ b/crates/telar-core/src/case/lib/steps.rs
+@@ -474,10 +474,6 @@ fn verify_step_decision(
+     } else if used.0 & USED_ANS == 0 {
+         let decision = select_step(table, (spec, proto), case_id, sel)
+             .map_err(|e| undecided(e.to_string()))?;
+-        if decision.step.map(|s| &s.name) != Some(&step.name) {
+-            let chosen = decision.step.map_or("no step", |s| s.name.as_str());
+-            return Err(undecided(format!("live takes {chosen}")));
+-        }
+         expected = decision.facts;
+     }
+     if expected != recorded {

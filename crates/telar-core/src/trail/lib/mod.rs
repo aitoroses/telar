@@ -1,5 +1,6 @@
 mod codec;
 mod extension;
+mod method;
 
 pub use self::extension::{
     ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, InputDigest, StepIndex,
@@ -9,12 +10,14 @@ use self::codec::{
     encode_open_origin, parse_bound_resolution, parse_open_origin, parse_t5a_fact, write_t5a_fields,
 };
 use self::extension::{parse_extension_observed, write_extension_observed};
+pub use self::method::CheckMethod;
+use self::method::{parse_method, write_method};
 use crate::protocol::{
     BoundKey, BoundLimit, CaseId, CasesHash, CheckId, ClassName, DataMap, ExactJson, JsonInteger,
     JsonNumber, MessageKindName, NonEmptyString, ProtocolName, RecordMode, RoleName, SchemaName,
     StateName, StepName, sha256_hex,
 };
-use crate::seat::{SeatBinding, SeatId};
+use crate::seat::{SeatBinding, SeatId, SeatLabels};
 use crate::world::TimestampMs;
 use core::fmt;
 use serde::{Deserialize, Serialize};
@@ -424,6 +427,7 @@ pub enum Fact {
         seat_id: SeatId,
         role: RoleName,
         binding: SeatBinding,
+        labels: SeatLabels,
     },
     SeatClosed {
         seat_id: SeatId,
@@ -482,6 +486,7 @@ pub enum Fact {
         args: DataMap,
         ok: bool,
         hint: Option<String>,
+        method: CheckMethod,
     },
     StepTaken {
         case_id: CaseId,
@@ -559,6 +564,9 @@ impl Fact {
     pub fn to_payload_exact(&self) -> ExactJson {
         let mut map = BTreeMap::new();
         self.write_payload_fields(&mut map);
+        if let Self::CheckObserved { method, .. } = self {
+            write_method(&mut map, method);
+        }
         ExactJson::Object(map)
     }
 
@@ -571,12 +579,8 @@ impl Fact {
                 args,
                 ok,
                 hint,
-            } => write_check_observed(
-                map,
-                (case_id, check, args),
-                ExactJson::Bool(*ok),
-                hint.as_deref(),
-            ),
+                ..
+            } => write_check_observed(map, (case_id, check, args), (*ok, hint.as_deref())),
             Self::StepTaken {
                 case_id,
                 step,
@@ -698,8 +702,7 @@ fn write_case_opened(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
 fn write_check_observed(
     map: &mut BTreeMap<String, ExactJson>,
     (case_id, check, args): (&CaseId, &CheckId, &DataMap),
-    ok: ExactJson,
-    hint: Option<&str>,
+    (ok, hint): (bool, Option<&str>),
 ) {
     map.insert(
         "case_id".to_owned(),
@@ -710,7 +713,7 @@ fn write_check_observed(
         ExactJson::String(check.as_str().to_owned()),
     );
     map.insert("args".to_owned(), ExactJson::Object(args.clone()));
-    map.insert("ok".to_owned(), ok);
+    map.insert("ok".to_owned(), ExactJson::Bool(ok));
     if let Some(h) = hint {
         map.insert("hint".to_owned(), ExactJson::String(h.to_owned()));
     }
@@ -965,7 +968,11 @@ fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErr
 
 fn parse_check_observed(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
     const KIND: &str = "check-observed";
-    check_allowed_fields(obj, &["case_id", "check", "args", "ok", "hint"], KIND)?;
+    check_allowed_fields(
+        obj,
+        &["case_id", "check", "args", "ok", "hint", "method"],
+        KIND,
+    )?;
     let case_id = CaseId::new(req_str(obj, "case_id", KIND)?)
         .map_err(|err| malformed(KIND, err.to_string()))?;
     let check = CheckId::new(req_str(obj, "check", KIND)?)
@@ -986,6 +993,7 @@ fn parse_check_observed(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, Trail
         args,
         ok,
         hint,
+        method: parse_method(obj)?,
     })
 }
 

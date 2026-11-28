@@ -5,6 +5,7 @@ use telar_core::protocol::{
     CheckId, DataMap, InstallationSpec, MessageKindName, NamespacedName, NonEmptyString,
     ProtocolName, RoleName, StateName,
 };
+use telar_core::seat::SeatLabels;
 use telar_core::world::TimestampMs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +101,7 @@ pub enum ScenarioInput {
     BindSeat {
         role: RoleName,
         binding: ScenarioSeatBinding,
+        labels: SeatLabels,
         alias: String,
     },
     CloseSeat {

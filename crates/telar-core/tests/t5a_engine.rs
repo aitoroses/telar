@@ -12,7 +12,7 @@ mod tests {
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatPhase};
     use telar_core::trail::AnswerShape;
-    use telar_core::world::ManualClock;
+    use telar_core::world::{ManualClock, NoEvaluators};
 
     const GUILD_LIKE_SPEC: &str = include_str!("fixtures/guild-like.spec.json");
 
@@ -33,6 +33,7 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            Box::new(NoEvaluators),
         )
         .unwrap()
     }
@@ -412,7 +413,14 @@ mod tests {
             .admit()
             .unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
-        Engine::new(spec, TestStore::default(), clock, validators).unwrap()
+        Engine::new(
+            spec,
+            TestStore::default(),
+            clock,
+            validators,
+            Box::new(NoEvaluators),
+        )
+        .unwrap()
     }
 
     fn open_and_seat(eng: &mut Engine<TestStore, ManualClock>, proto: &str) -> (CaseId, SeatId) {

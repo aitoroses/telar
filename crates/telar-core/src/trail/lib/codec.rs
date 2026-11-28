@@ -4,9 +4,10 @@ use super::{
 };
 use crate::protocol::{
     BoundKey, BoundLimit, BoundName, CaseId, ClassName, DataMap, ExactJson, JsonInteger,
-    JsonNumber, MessageKindName, NonEmptyString, ProtocolName, RecordMode, RoleName, StepName,
+    JsonNumber, LabelKey, LabelValue, MessageKindName, NonEmptyString, ProtocolName, RecordMode,
+    RoleName, StepName,
 };
-use crate::seat::{SeatBinding, SeatId};
+use crate::seat::{SeatBinding, SeatId, SeatLabels};
 use core::fmt::Display;
 use std::collections::BTreeMap;
 
@@ -185,7 +186,7 @@ pub(super) fn parse_t5a_fact(
 }
 
 fn parse_seat_bound(o: Obj<'_>) -> Result<Fact, TrailError> {
-    o.allow(&["seat_id", "role", "binding"])?;
+    o.allow(&["seat_id", "role", "binding", "labels"])?;
     let b = o.obj("binding")?;
     let binding = match b.str("kind")? {
         "case" => SeatBinding::Case {
@@ -201,7 +202,25 @@ fn parse_seat_bound(o: Obj<'_>) -> Result<Fact, TrailError> {
         seat_id: o.id("seat_id", SeatId::new)?,
         role: o.id("role", RoleName::new)?,
         binding,
+        labels: parse_seat_labels(o)?,
     })
+}
+
+fn parse_seat_labels(o: Obj<'_>) -> Result<SeatLabels, TrailError> {
+    if !o.0.contains_key("labels") {
+        return Ok(SeatLabels::new());
+    }
+    let labels = o.obj("labels")?;
+    labels
+        .0
+        .keys()
+        .map(|key| {
+            Ok((
+                LabelKey::new(key).map_err(|e| malformed(o.1, e.to_string()))?,
+                labels.id(key, LabelValue::new)?,
+            ))
+        })
+        .collect()
 }
 
 fn parse_message(o: Obj<'_>) -> Result<Fact, TrailError> {
@@ -342,11 +361,19 @@ pub(super) fn write_t5a_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson
         seat_id: sid,
         role: r,
         binding,
+        labels,
     } = fact
     {
         map.insert("seat_id".to_owned(), s(sid.as_str()));
         map.insert("role".to_owned(), s(r.as_str()));
         map.insert("binding".to_owned(), enc_binding(binding));
+        if !labels.is_empty() {
+            let body = labels
+                .iter()
+                .map(|(k, v)| (k.as_str().to_owned(), s(v.as_str())))
+                .collect();
+            map.insert("labels".to_owned(), ExactJson::Object(body));
+        }
         return;
     }
     if let Fact::SeatClosed { seat_id: sid } = fact {

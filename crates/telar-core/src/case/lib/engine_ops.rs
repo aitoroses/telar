@@ -1,17 +1,18 @@
+use super::computed::{Evaluated, Memo, evaluate_step_computed};
 use super::effects::{AuthorizationProof, authorize_seat, resolve_auth_class};
 use super::engine::{Engine, EngineError, StagedBatch};
 use super::reducer::has_open_children;
 use super::steps::{NeedInputs, children_need_met, eval_step_needs, select_message_step};
 use super::{
-    BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable, PendingBound,
-    join_display,
+    AnswerEvidence, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable,
+    PendingBound, join_display,
 };
 use crate::protocol::{
     AdmittedRoleAnswerShape, CaseId, CasesSpec, ChildrenCondition, DataMap, ExactJson, JsonInteger,
     MessageKindName, NeedSpec, ProtocolSpec, RoleName, SchemaName, StepSpec, ValidatorRegistry,
     validate_data_map,
 };
-use crate::seat::{EligibleSeat, SeatId, seat_eligible_for_case};
+use crate::seat::{EligibleSeat, SeatId, SeatRecord, seat_eligible_for_case};
 use crate::trail::{
     AnswerShape, BoundResolution, BoundResolutionKind, Entry, Fact, MessageOrigin, TrailStore,
 };
@@ -72,23 +73,54 @@ pub(super) fn run_submit_answer<S: TrailStore, C: Clock>(
         (&role, &payload),
         (engine.spec_cases(), engine.validators()),
     )?;
+    check_seat_label(&step, eligible.record())?;
     let answer_shape = AnswerShape::schema(shape).map_err(|e| EngineError::InvalidAnswerShape {
         reason: e.to_string(),
     })?;
     check_step_bound(engine, case_id, &proto, &step)?;
     let auth_proof = check_step_auth(engine, case_id, seat_id, &step)?;
+    let mut memo = Memo::new();
+    let evaluated = engine.with_selector(&mut memo, |sel| {
+        evaluate_step_computed(
+            (engine.spec_cases(), engine.reducer().table()),
+            case_id,
+            &step,
+            sel,
+        )
+    })?;
     verify_answer_step_needs(
         engine.reducer().table(),
         (&proto, &step),
         (case_id, seat_id, &role),
         (&answer_shape, &payload, auth_proof.as_ref()),
+        evaluated.as_ref(),
     )?;
     commit_answer_step(
         engine,
         (case_id, seat_id, &role),
         (&proto, &step, answer_shape),
         (payload, auth_proof),
+        (evaluated.map_or_default(|e| e.facts), memo),
     )
+}
+
+fn check_seat_label(step: &StepSpec, seat: &SeatRecord) -> Result<(), EngineError> {
+    for need in &step.needs {
+        if let NeedSpec::Answer {
+            roles,
+            seat_label: Some(label),
+            ..
+        } = need
+            && roles.contains(seat.role())
+            && !seat.holds(label)
+        {
+            return Err(EngineError::WrongSeatLabel {
+                seat_id: seat.id().as_str().to_owned(),
+                key: label.key().as_str().to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn handle_pending_bound_answer<S: TrailStore, C: Clock>(
@@ -283,6 +315,7 @@ fn verify_answer_step_needs(
     (proto, step): (&ProtocolSpec, &StepSpec),
     (case_id, seat_id, role): (&CaseId, &SeatId, &RoleName),
     (shape, payload, auth_proof): (&AnswerShape, &DataMap, Option<&AuthorizationProof>),
+    computed: Option<&Evaluated>,
 ) -> Result<(), EngineError> {
     let Some(rec) = table.cases.get(case_id) else {
         return Ok(());
@@ -292,9 +325,13 @@ fn verify_answer_step_needs(
             case_id: case_id.as_str().to_owned(),
         });
     }
-    let ans = BatchAnswer {
+    let ans = AnswerEvidence {
         seat_id: seat_id.clone(),
         role: role.clone(),
+        labels: table
+            .seats
+            .get(seat_id)
+            .map_or_default(|seat| seat.labels().clone()),
         shape: shape.clone(),
         payload: payload.clone(),
     };
@@ -308,6 +345,7 @@ fn verify_answer_step_needs(
         answer: Some(&ans),
         auth: auth.as_ref(),
         message: None,
+        computed: computed.map(|e| &e.holds),
     };
     if eval_step_needs(proto, step, table, case_id, inputs)?.is_some() {
         return Ok(());
@@ -351,6 +389,7 @@ fn commit_answer_step<S: TrailStore, C: Clock>(
     (case_id, seat_id, role): (&CaseId, &SeatId, &RoleName),
     (proto, step, shape): (&ProtocolSpec, &StepSpec, AnswerShape),
     (payload, auth_proof): (DataMap, Option<AuthorizationProof>),
+    (computed_facts, memo): (Vec<Fact>, Memo),
 ) -> Result<Vec<Entry>, EngineError> {
     let visit = engine
         .reducer()
@@ -359,6 +398,10 @@ fn commit_answer_step<S: TrailStore, C: Clock>(
         .get(case_id)
         .map_or(JsonInteger::ONE, |r| r.snapshot.visit_int());
     let mut staged = engine.begin_batch();
+    staged.memo = memo;
+    for fact in computed_facts {
+        engine.stage(&mut staged, "computed-check", fact)?;
+    }
     engine.stage(
         &mut staged,
         "answer",
