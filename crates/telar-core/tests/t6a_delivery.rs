@@ -10,10 +10,10 @@ mod tests {
     };
     use telar_core::protocol::SchemaName;
     use telar_core::protocol::{
-        CaseId, DataMap, ExactJson, InstallationSpec, MessageKindName, NonEmptyString,
-        ProtocolName, RoleName, ValidatorRegistry,
+        CaseId, DataMap, ExactJson, InstallationSpec, LabelKey, LabelValue, MessageKindName,
+        NonEmptyString, ProtocolName, RoleName, ValidatorRegistry,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatBinding, SeatId, SeatLabels};
     use telar_core::trail::Fact;
     use telar_core::world::{
         GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendSubject, SendVerdict,
@@ -31,7 +31,7 @@ mod tests {
             HookMode::Send => r#""hooks":{"send":"guild.send"},"#,
         };
         format!(
-            r#"{{"format":"telar.spec/1","name":"deliv","governedBy":"ops",{hook}"schemas":{{"d":{{"kind":"struct","fields":{{"project":{{"schema":{{"kind":"string","nonEmpty":true}},"optional":true}}}}}},"m":{{"kind":"struct","fields":{{"text":{{"schema":{{"kind":"string","nonEmpty":true}}}}}}}},"ans":{{"kind":"struct","fields":{{"ok":{{"schema":{{"kind":"boolean"}}}}}}}}}},"classes":{{"ops":{{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}}}},"roles":{{"lead":{{"view":"all"}},"worker":{{"view":"all"}}}},"checks":{{}},"actions":{{}},"messages":{{"note":{{"payload":"m","template":"Note: {{{{text}}}}","ack":{{"kind":"none"}}}}}},"root":"p","protocols":{{"p":{{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{{"name":"finish","from":"open","to":"done","needs":[{{"kind":"answer","roles":["lead"],"shape":"ans"}}],"then":[]}}]}}}},"roster":{{"seating":{{}},"caps":{{}},"grants":{{}}}}}}"#
+            r#"{{"format":"telar.spec/1","name":"deliv","governedBy":"ops",{hook}"schemas":{{"d":{{"kind":"struct","fields":{{"project":{{"schema":{{"kind":"string","nonEmpty":true}},"optional":true}}}}}},"m":{{"kind":"struct","fields":{{"text":{{"schema":{{"kind":"string","nonEmpty":true}}}}}}}},"ans":{{"kind":"struct","fields":{{"ok":{{"schema":{{"kind":"boolean"}}}}}}}}}},"classes":{{"ops":{{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}}}},"roles":{{"lead":{{"view":"all","seatLabels":{{"rung":["cheap","strong"]}}}},"worker":{{"view":"all"}}}},"checks":{{}},"actions":{{}},"messages":{{"note":{{"payload":"m","template":"Note: {{{{text}}}}","ack":{{"kind":"none"}}}}}},"root":"p","protocols":{{"p":{{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{{"name":"finish","from":"open","to":"done","needs":[{{"kind":"answer","roles":["lead"],"shape":"ans"}}],"then":[]}}]}}}},"roster":{{"seating":{{}},"caps":{{}},"grants":{{}}}}}}"#
         )
     }
 
@@ -111,8 +111,16 @@ mod tests {
             .bind_seat(RoleName::new("worker").unwrap(), SeatBinding::All)
             .unwrap()
             .seat_id;
+        let rung = (
+            LabelKey::new("rung").unwrap(),
+            LabelValue::new("cheap").unwrap(),
+        );
         let l1 = eng
-            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .bind_seat_with_labels(
+                RoleName::new("lead").unwrap(),
+                SeatBinding::All,
+                SeatLabels::from([rung]),
+            )
             .unwrap()
             .seat_id;
         eng.send_message(note(c1.clone(), w1, "hello")).unwrap();
@@ -129,6 +137,8 @@ mod tests {
             (&drafted.case, &drafted.seat, &drafted.to_role),
             (&message.case, &message.seat, &message.to_role)
         );
+        let labels = BTreeMap::from([(String::from("rung"), String::from("cheap"))]);
+        assert_eq!(message.seat.labels, labels);
     }
 
     struct Fixture {
