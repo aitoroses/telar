@@ -1,4 +1,5 @@
 use core::fmt;
+use serde::{Deserialize, Deserializer, de::Error as _};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -14,12 +15,12 @@ pub enum HashError {
 }
 
 #[must_use]
-pub const fn is_non_empty_text(value: &str) -> bool {
+const fn is_non_empty_text(value: &str) -> bool {
     !value.is_empty()
 }
 
 #[must_use]
-pub fn is_non_empty_id(value: &str) -> bool {
+fn is_non_empty_id(value: &str) -> bool {
     !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
 }
 
@@ -36,7 +37,7 @@ pub fn is_identifier(value: &str) -> bool {
 }
 
 #[must_use]
-pub fn is_namespaced_or_id(value: &str) -> bool {
+pub(super) fn is_namespaced_or_id(value: &str) -> bool {
     match value.split_once('.') {
         Some((ns, rest)) => is_identifier(ns) && is_identifier(rest),
         None => is_identifier(value),
@@ -44,7 +45,7 @@ pub fn is_namespaced_or_id(value: &str) -> bool {
 }
 
 #[must_use]
-pub fn is_validator_id(value: &str) -> bool {
+pub(super) fn is_validator_id(value: &str) -> bool {
     let mut parts = value.split('/');
     let Some(namespace) = parts.next() else {
         return false;
@@ -68,7 +69,7 @@ pub fn is_validator_id(value: &str) -> bool {
 }
 
 #[must_use]
-pub fn is_sha256_hex(value: &str) -> bool {
+fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -101,6 +102,12 @@ macro_rules! branded_id {
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(&self.0)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                Self::new(String::deserialize(deserializer)?).map_err(D::Error::custom)
             }
         }
     };
@@ -144,6 +151,10 @@ impl CaseId {
     #[must_use]
     pub fn from_counter(counter: u64) -> Self {
         Self(format!("c-{counter:06}"))
+    }
+
+    pub(crate) fn is_valid_non_empty(value: &str) -> bool {
+        is_non_empty_id(value)
     }
 }
 branded_id!(ProtocolName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
