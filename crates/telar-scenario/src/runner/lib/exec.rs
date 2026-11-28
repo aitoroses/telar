@@ -1,4 +1,4 @@
-use super::preflight::{UnsupportedFeature, preflight};
+use super::preflight::{UnsupportedFeature, admit_check_literals, preflight};
 use super::t5a::{
     check_t5a_expects, drain_world_seats, resolve_step_binds, run_t5a_input, verify_t5a_replay,
 };
@@ -14,7 +14,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{AwaitedCheck, CaseSnapshot, Engine, EngineError, ReplayedWorld};
 use telar_core::protocol::{
-    CaseId, DataMap, NamespacedName, RoleName, ValidatorRegistry, canonicalize_json,
+    CaseId, DataMap, Namespace, NamespacedName, RoleName, ValidatorRegistry, canonicalize_json,
     data_map_to_value,
 };
 use telar_core::trail::{
@@ -153,6 +153,19 @@ impl<'a> RunOptions<'a> {
     }
 }
 
+fn refuse_before_play(
+    scenario: &LoadedScenario,
+    (validators, evaluators): (&ValidatorRegistry, &EvaluatorRegistry),
+    namespaces: &BTreeSet<Namespace>,
+) -> Option<ScenarioOutcome> {
+    let errors = admit_check_literals(scenario.spec.cases(), evaluators);
+    if !errors.is_empty() {
+        return Some(ScenarioOutcome::Invalid { errors });
+    }
+    let reasons = preflight(scenario, (validators, evaluators), namespaces);
+    (!reasons.is_empty()).then_some(ScenarioOutcome::Unsupported { reasons })
+}
+
 #[must_use]
 pub fn run_loaded_scenario(scenario: &LoadedScenario, options: RunOptions<'_>) -> ScenarioOutcome {
     let RunOptions {
@@ -162,11 +175,8 @@ pub fn run_loaded_scenario(scenario: &LoadedScenario, options: RunOptions<'_>) -
         trail,
     } = options;
     let namespaces = plugins.map_or_else(BTreeSet::new, PluginSet::namespaces);
-    let unsupported = preflight(scenario, (&validators, &evaluators), &namespaces);
-    if !unsupported.is_empty() {
-        return ScenarioOutcome::Unsupported {
-            reasons: unsupported,
-        };
+    if let Some(refused) = refuse_before_play(scenario, (&validators, &evaluators), &namespaces) {
+        return refused;
     }
     let store = match trail {
         Some((files, rel)) => open_granted_store(files, rel),
