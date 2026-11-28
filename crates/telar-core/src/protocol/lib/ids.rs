@@ -187,6 +187,21 @@ branded_id!(
 branded_id!(ClassName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(BoundName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(NonEmptyString, is_non_empty_text, "must not be empty");
+
+impl NonEmptyString {
+    #[must_use]
+    pub(crate) fn fallback_non_empty(value: &str, default: &'static str) -> Self {
+        if value.is_empty() {
+            Self(if default.is_empty() {
+                String::from("invalid")
+            } else {
+                default.to_owned()
+            })
+        } else {
+            Self(value.to_owned())
+        }
+    }
+}
 branded_id!(Namespace, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(
     ValidatorId,

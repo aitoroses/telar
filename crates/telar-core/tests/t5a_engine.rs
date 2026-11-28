@@ -6,9 +6,9 @@ mod tests {
         CasePhase, Engine, OpenCaseRequest, RoleAvailability, SendMessageRequest, replay_from_store,
     };
     use telar_core::protocol::{
-        CaseId, DataMap, ExactJson, InstallationSpec, MessageKindName, NonEmptyString,
-        ProtocolName, RoleName, StoredInstallationSpec, ValidatorRegistry, ValueValidator,
-        parse_exact_json,
+        CaseId, DataMap, ExactJson, FieldProblem, InstallationSpec, JsonPointer, MessageKindName,
+        NonEmptyString, ProblemCode, ProtocolName, RoleName, StoredInstallationSpec, ValidatorId,
+        ValidatorRegistry, ValueValidator, parse_exact_json,
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatPhase};
     use telar_core::trail::AnswerShape;
@@ -544,10 +544,16 @@ mod tests {
 
     struct RejectBadValidator;
     impl ValueValidator for RejectBadValidator {
-        fn validate(&self, value: &ExactJson) -> Result<(), String> {
-            (value.get("ok").and_then(ExactJson::as_bool) == Some(true))
-                .then_some(())
-                .ok_or_else(|| String::from("custom validator rejected payload"))
+        fn check(&self, value: &ExactJson, at: &JsonPointer) -> Vec<FieldProblem> {
+            if value.get("ok").and_then(ExactJson::as_bool) == Some(true) {
+                return Vec::new();
+            }
+            vec![FieldProblem::new(
+                at.clone(),
+                ProblemCode::Validator(ValidatorId::new("test.v/check/1").unwrap()),
+                NonEmptyString::new("custom validator rejected payload").unwrap(),
+                NonEmptyString::new("set ok to true").unwrap(),
+            )]
         }
     }
 

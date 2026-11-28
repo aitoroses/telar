@@ -4,6 +4,7 @@ mod admit_wire;
 mod ids;
 mod jcs;
 mod json_schema;
+mod problems;
 mod schema;
 mod spec;
 mod template;
@@ -22,10 +23,11 @@ pub use self::json_schema::{
     JsonSchemaError, PatternMatcher, cmp_data_map, cmp_exact_json, validate_json_schema,
     validate_json_schema_with_patterns,
 };
+pub use self::problems::{FieldProblem, FieldProblems, JsonPointer, NonEmptyVec, ProblemCode};
 pub use self::schema::{
     Audience, DataMap, FieldSchema, LiteralValue, MaxLength, TypeAnnotations, TypeSchema,
-    TypeSchemaKind, ValidatorRegistry, ValueError, ValueValidator, data_map_to_value,
-    validate_data_map, validate_value,
+    TypeSchemaKind, ValidatorRegistry, ValueError, ValueValidator, check_value_problems,
+    data_map_to_value, validate_data_map, validate_value,
 };
 pub use self::spec::{
     AckDecl, ActionDecl, AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundByField,

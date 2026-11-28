@@ -2,10 +2,10 @@
 mod tests {
     use serde_json::{Value, json};
     use telar_core::protocol::{
-        Audience, CasesSpec, ExactJson, InstallationSpec, MaxLength, NamespacedName,
-        NonEmptyString, SchemaName, SpecProblem, StoredInstallationSpec, TypeSchemaKind,
-        ValidatorId, ValidatorRegistry, ValueValidator, parse_exact_json, parse_strict_json,
-        validate_value,
+        Audience, CasesSpec, ExactJson, FieldProblem, InstallationSpec, JsonPointer, MaxLength,
+        NamespacedName, NonEmptyString, ProblemCode, SchemaName, SpecProblem,
+        StoredInstallationSpec, TypeSchemaKind, ValidatorId, ValidatorRegistry, ValueValidator,
+        parse_exact_json, parse_strict_json, validate_value,
     };
 
     const VECTORS_JSON: &str = include_str!("../../../docs/design/examples/t2-spec-vectors.json");
@@ -13,12 +13,16 @@ mod tests {
     struct NoBang;
 
     impl ValueValidator for NoBang {
-        fn validate(&self, value: &ExactJson) -> Result<(), String> {
-            let has_bang = value.as_str().is_some_and(|s| s.contains('!'));
-            if has_bang {
-                return Err(String::from("bang forbidden"));
+        fn check(&self, value: &ExactJson, at: &JsonPointer) -> Vec<FieldProblem> {
+            if value.as_str().is_some_and(|s| s.contains('!')) {
+                return vec![FieldProblem::new(
+                    at.clone(),
+                    ProblemCode::Validator(ValidatorId::new("test.ns/no-bang/1").unwrap()),
+                    NonEmptyString::new("bang forbidden").unwrap(),
+                    NonEmptyString::new("remove '!' from text").unwrap(),
+                )];
             }
-            Ok(())
+            Vec::new()
         }
     }
 
