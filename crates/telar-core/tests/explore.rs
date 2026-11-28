@@ -121,13 +121,13 @@ mod tests {
         fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
             let odd = matches!(&input.subject, SendSubject::Message { message, .. }
                 if message.as_str().ends_with(['1', '3', '5', '7', '9']));
-            if !odd {
-                return Ok(SendVerdict::Allow);
-            }
-            let reason = NonEmptyString::new("odd message").map_err(|err| GateError::Failed {
-                message: err.to_string(),
-            })?;
-            Ok(SendVerdict::Deny { reason })
+            Ok(if odd {
+                SendVerdict::Deny {
+                    reason: NonEmptyString::new("odd message").unwrap(),
+                }
+            } else {
+                SendVerdict::Allow
+            })
         }
     }
 
