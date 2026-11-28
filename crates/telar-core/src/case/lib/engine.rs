@@ -74,6 +74,16 @@ pub enum EngineError {
     UnknownProtocol { protocol: String },
     #[error("forbidden initial field: {field:?}")]
     ForbiddenInitialField { field: String },
+    #[error("predecessor case is not closed: {case_id}")]
+    PredecessorNotClosed { case_id: String },
+    #[error("predecessor case {case_id} has protocol {actual}, expected {expected}")]
+    PredecessorProtocolMismatch {
+        case_id: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("predecessor case {case_id} is missing field {field:?}")]
+    PredecessorFieldMissing { case_id: String, field: String },
     #[error("invalid case data: {message}")]
     InvalidCaseData { message: String },
     #[error("unknown check: {check}")]
@@ -129,6 +139,42 @@ pub enum EngineError {
 }
 
 impl EngineError {
+    fn from_staged(err: ReplayError) -> Self {
+        if let ReplayError::UnknownPredecessor { predecessor, .. } = err {
+            return Self::UnknownCase {
+                case_id: predecessor,
+            };
+        }
+        if let ReplayError::PredecessorNotClosed { predecessor, .. } = err {
+            return Self::PredecessorNotClosed {
+                case_id: predecessor,
+            };
+        }
+        if let ReplayError::PredecessorProtocolMismatch {
+            predecessor,
+            expected,
+            actual,
+            ..
+        } = err
+        {
+            return Self::PredecessorProtocolMismatch {
+                case_id: predecessor,
+                expected,
+                actual,
+            };
+        }
+        if let ReplayError::PredecessorFieldMissing {
+            predecessor, field, ..
+        } = err
+        {
+            return Self::PredecessorFieldMissing {
+                case_id: predecessor,
+                field,
+            };
+        }
+        Self::Replay(err)
+    }
+
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
@@ -136,6 +182,9 @@ impl EngineError {
             Self::Replay(_) => "REPLAY_ERROR",
             Self::UnknownProtocol { .. } => "UNKNOWN_PROTOCOL",
             Self::ForbiddenInitialField { .. } => "FORBIDDEN_INITIAL_FIELD",
+            Self::PredecessorNotClosed { .. } => "PREDECESSOR_NOT_CLOSED",
+            Self::PredecessorProtocolMismatch { .. } => "PREDECESSOR_PROTOCOL_MISMATCH",
+            Self::PredecessorFieldMissing { .. } => "PREDECESSOR_FIELD_MISSING",
             Self::InvalidCaseData { .. } => "INVALID_CASE_DATA",
             Self::UnknownCheck { .. } => "UNKNOWN_CHECK",
             Self::InvalidCheckArgs { .. } => "INVALID_CHECK_ARGS",
@@ -365,17 +414,34 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     pub fn open_case_with(&mut self, req: OpenCaseRequest) -> Result<OpenedCase, EngineError> {
         let proto = self.validate_open_request(&req)?;
-        let admitted =
-            admit_external_open_data(proto, req.data, self.spec.cases(), &self.validators)
-                .map_err(|err| match err {
-                    OpenDataProblem::ForbiddenField(field) => {
-                        EngineError::ForbiddenInitialField { field }
-                    }
-                    OpenDataProblem::InvalidData(message) => {
-                        EngineError::InvalidCaseData { message }
-                    }
-                })?
-                .into_inner();
+        let links_bounds = proto.links_bounds();
+        let admitted = admit_external_open_data(
+            proto,
+            req.data,
+            &self.reducer.table().cases,
+            (self.spec.cases(), &self.validators),
+        )
+        .map_err(|err| match err {
+            OpenDataProblem::ForbiddenField(field) => EngineError::ForbiddenInitialField { field },
+            OpenDataProblem::InvalidData(message) => EngineError::InvalidCaseData { message },
+            OpenDataProblem::UnknownCase(case_id) => EngineError::UnknownCase { case_id },
+            OpenDataProblem::PredecessorNotClosed(case_id) => {
+                EngineError::PredecessorNotClosed { case_id }
+            }
+            OpenDataProblem::PredecessorProtocolMismatch {
+                case_id,
+                expected,
+                actual,
+            } => EngineError::PredecessorProtocolMismatch {
+                case_id,
+                expected,
+                actual,
+            },
+            OpenDataProblem::PredecessorFieldMissing { case_id, field } => {
+                EngineError::PredecessorFieldMissing { case_id, field }
+            }
+        })?
+        .into_inner();
         let mut staged = self.begin_batch();
         let case_id = CaseId::from_counter(staged.next_case);
         staged.next_case = staged.next_case.saturating_add(1);
@@ -387,6 +453,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             scope: req.scope,
             origin: OpenOrigin::External,
             data: admitted,
+            links_bounds,
         };
         self.stage(&mut staged, "open", fact)?;
         self.advance_ready_steps(&mut staged)?;
@@ -684,7 +751,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         staged: &mut StagedBatch,
     ) -> Result<(), EngineError> {
         while let Some(effect) = staged.table.pending_effects.front().cloned() {
-            let (method, fact) = pending_effect_to_fact(effect, &mut staged.next_case);
+            let (method, fact) =
+                pending_effect_to_fact(effect, &mut staged.next_case, self.spec.cases());
             self.stage(staged, method, fact)?;
         }
         Ok(())
@@ -827,7 +895,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         staged: &mut StagedBatch,
         method: &str,
         fact: Fact,
-    ) -> Result<(), ReplayError> {
+    ) -> Result<(), EngineError> {
         let id = FactId::from_counter(staged.next_fact);
         staged.next_fact = staged.next_fact.saturating_add(1);
         let entry = Entry::from_engine(
@@ -842,7 +910,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             &mut staged.table,
             &entry,
             (&self.validators, &mut **self.evaluators.borrow_mut()),
-        )?;
+        )
+        .map_err(EngineError::from_staged)?;
         staged.entries.push(entry);
         Ok(())
     }
@@ -920,7 +989,11 @@ fn collect_cancel_rec(table: &CaseTable, case_id: &CaseId, out: &mut Vec<CaseId>
     out.push(case_id.clone());
 }
 
-fn pending_effect_to_fact(effect: PendingEffect, next_case: &mut u64) -> (&'static str, Fact) {
+fn pending_effect_to_fact(
+    effect: PendingEffect,
+    next_case: &mut u64,
+    cases: &CasesSpec,
+) -> (&'static str, Fact) {
     match effect {
         PendingEffect::RecordData {
             case_id,
@@ -936,7 +1009,7 @@ fn pending_effect_to_fact(effect: PendingEffect, next_case: &mut u64) -> (&'stat
                 value,
             },
         ),
-        PendingEffect::OpenChild { .. } => open_child_effect_to_fact(effect, next_case),
+        PendingEffect::OpenChild { .. } => open_child_effect_to_fact(effect, next_case, cases),
         PendingEffect::EmitMessage {
             case_id,
             step,
@@ -960,7 +1033,11 @@ fn pending_effect_to_fact(effect: PendingEffect, next_case: &mut u64) -> (&'stat
     }
 }
 
-fn open_child_effect_to_fact(effect: PendingEffect, next_case: &mut u64) -> (&'static str, Fact) {
+fn open_child_effect_to_fact(
+    effect: PendingEffect,
+    next_case: &mut u64,
+    cases: &CasesSpec,
+) -> (&'static str, Fact) {
     if let PendingEffect::OpenChild {
         parent_case_id,
         parent_step,
@@ -976,6 +1053,10 @@ fn open_child_effect_to_fact(effect: PendingEffect, next_case: &mut u64) -> (&'s
             parent_case_id: parent_case_id.clone(),
             parent_step,
         };
+        let links_bounds = cases
+            .protocols()
+            .get(&protocol)
+            .is_some_and(ProtocolSpec::links_bounds);
         return (
             "effect:open-child",
             Fact::CaseOpened {
@@ -984,10 +1065,11 @@ fn open_child_effect_to_fact(effect: PendingEffect, next_case: &mut u64) -> (&'s
                 parent: Some(parent_case_id),
                 for_role: Some(for_role),
                 scope,
+                links_bounds,
                 origin,
                 data,
             },
         );
     }
-    pending_effect_to_fact(effect, next_case)
+    pending_effect_to_fact(effect, next_case, cases)
 }
