@@ -26,10 +26,14 @@ rules:
 lint:
     cargo clippy --workspace --all-targets --locked -- -D warnings
 
-test:
+test: test-workspace test-core
+
+test-workspace:
     cargo nextest run --workspace --locked
-    cargo nextest run --locked -p telar-core
     cargo test --doc --workspace --locked
+
+test-core:
+    cargo nextest run --locked -p telar-core
 
 watch:
     bacon test
