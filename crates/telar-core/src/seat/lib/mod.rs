@@ -1,4 +1,7 @@
-use crate::protocol::{CaseId, CasesSpec, DataMap, NonEmptyString, ProtocolName, RoleName};
+use crate::protocol::{
+    CaseId, CasesSpec, DataMap, LabelKey, LabelValue, NonEmptyString, ProtocolName, RoleName,
+    SeatLabel,
+};
 pub use crate::protocol::{ViewKind, ViewPolicy};
 use core::fmt;
 use core::ops::Deref;
@@ -13,7 +16,17 @@ pub enum SeatError {
     UnknownRole { role: String },
     #[error("binding: all requires role {role} default view to be all")]
     AllBindingRequiresAllView { role: String },
+    #[error("role {role} does not declare seat label {key}")]
+    UnknownLabel { role: String, key: String },
+    #[error("role {role} does not admit seat label {key} = {value}")]
+    LabelValueNotAdmitted {
+        role: String,
+        key: String,
+        value: String,
+    },
 }
+
+pub type SeatLabels = BTreeMap<LabelKey, LabelValue>;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SeatId(String);
@@ -50,10 +63,18 @@ pub enum SeatBinding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidatedSeatBinding(SeatBinding);
+pub struct ValidatedSeatBinding {
+    binding: SeatBinding,
+    labels: SeatLabels,
+}
 
 impl ValidatedSeatBinding {
-    pub fn new(role: &RoleName, binding: SeatBinding, spec: &CasesSpec) -> Result<Self, SeatError> {
+    pub fn new(
+        role: &RoleName,
+        binding: SeatBinding,
+        labels: SeatLabels,
+        spec: &CasesSpec,
+    ) -> Result<Self, SeatError> {
         let Some(policy) = spec.roles().get(role) else {
             return Err(SeatError::UnknownRole {
                 role: role.as_str().to_owned(),
@@ -64,15 +85,36 @@ impl ValidatedSeatBinding {
                 role: role.as_str().to_owned(),
             });
         }
-        Ok(Self(binding))
+        let declared = spec.role_seat_labels().get(role);
+        for (key, value) in &labels {
+            let admitted =
+                declared
+                    .and_then(|d| d.values(key))
+                    .ok_or_else(|| SeatError::UnknownLabel {
+                        role: role.as_str().to_owned(),
+                        key: key.as_str().to_owned(),
+                    })?;
+            if !admitted.contains(value) {
+                return Err(SeatError::LabelValueNotAdmitted {
+                    role: role.as_str().to_owned(),
+                    key: key.as_str().to_owned(),
+                    value: value.as_str().to_owned(),
+                });
+            }
+        }
+        Ok(Self { binding, labels })
     }
     #[must_use]
     pub const fn as_binding(&self) -> &SeatBinding {
-        &self.0
+        &self.binding
     }
     #[must_use]
-    pub fn into_inner(self) -> SeatBinding {
-        self.0
+    pub const fn labels(&self) -> &SeatLabels {
+        &self.labels
+    }
+    #[must_use]
+    pub fn into_parts(self) -> (SeatBinding, SeatLabels) {
+        (self.binding, self.labels)
     }
 }
 
@@ -87,18 +129,29 @@ pub struct SeatRecord {
     id: SeatId,
     role: RoleName,
     binding: SeatBinding,
+    labels: SeatLabels,
     phase: SeatPhase,
 }
 
 impl SeatRecord {
     #[must_use]
     pub fn new(id: SeatId, role: RoleName, binding: ValidatedSeatBinding) -> Self {
+        let (binding, labels) = binding.into_parts();
         Self {
             id,
             role,
-            binding: binding.into_inner(),
+            binding,
+            labels,
             phase: SeatPhase::Active,
         }
+    }
+    #[must_use]
+    pub const fn labels(&self) -> &SeatLabels {
+        &self.labels
+    }
+    #[must_use]
+    pub fn holds(&self, wanted: &SeatLabel) -> bool {
+        wanted.is_held_by(&self.labels)
     }
     pub const fn close(&mut self) {
         self.phase = SeatPhase::Closed;
@@ -290,8 +343,8 @@ fn collect_lineage(
 #[cfg(test)]
 mod tests {
     use super::{
-        SeatBinding, SeatError, SeatId, SeatRecord, ValidatedSeatBinding, ViewCaseNode, ViewKind,
-        ViewPolicy, compute_seat_view, seat_eligible_for_case,
+        SeatBinding, SeatError, SeatId, SeatLabels, SeatRecord, ValidatedSeatBinding, ViewCaseNode,
+        ViewKind, ViewPolicy, compute_seat_view, seat_eligible_for_case,
     };
     use crate::protocol::{
         CaseId, DataMap, InstallationSpec, NonEmptyString, ProtocolName, RoleName,
@@ -311,12 +364,18 @@ mod tests {
     fn seat_binding_eligibility_and_views() {
         let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
         let owner = RoleName::new("owner").unwrap();
-        let all_b = ValidatedSeatBinding::new(&owner, SeatBinding::All, spec.cases()).unwrap();
+        let all_b =
+            ValidatedSeatBinding::new(&owner, SeatBinding::All, SeatLabels::new(), spec.cases())
+                .unwrap();
         let (c1, c2) = (CaseId::new("c-1").unwrap(), CaseId::new("c-2").unwrap());
         let alpha = NonEmptyString::new("alpha").unwrap();
-        let scope_b =
-            ValidatedSeatBinding::new(&owner, SeatBinding::Scope { scope: alpha }, spec.cases())
-                .unwrap();
+        let scope_b = ValidatedSeatBinding::new(
+            &owner,
+            SeatBinding::Scope { scope: alpha },
+            SeatLabels::new(),
+            spec.cases(),
+        )
+        .unwrap();
         let mut s_scope = SeatRecord::new(SeatId::from_counter(1), owner.clone(), scope_b);
         assert!(is_seat_eligible(&s_scope, &c1, Some("alpha")));
         assert!(!is_seat_eligible(&s_scope, &c2, Some("beta")));
@@ -326,6 +385,7 @@ mod tests {
             ValidatedSeatBinding::new(
                 &RoleName::new("missing").unwrap(),
                 SeatBinding::All,
+                SeatLabels::new(),
                 spec.cases(),
             ),
             Err(SeatError::UnknownRole { .. })
@@ -373,7 +433,8 @@ mod tests {
             (c2.clone(), mk_node(&c2, &p, None, Some(&c1), &empty)),
             (c3.clone(), mk_node(&c3, &p, Some(&c2), None, &empty)),
         ]);
-        let bind = |b| ValidatedSeatBinding::new(&owner, b, spec.cases()).unwrap();
+        let bind =
+            |b| ValidatedSeatBinding::new(&owner, b, SeatLabels::new(), spec.cases()).unwrap();
         let s_case = SeatRecord::new(
             SeatId::from_counter(2),
             owner.clone(),

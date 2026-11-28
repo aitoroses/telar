@@ -9,7 +9,7 @@ mod tests {
         ValueValidator, parse_exact_json,
     };
     use telar_core::seat::SeatBinding;
-    use telar_core::world::ManualClock;
+    use telar_core::world::{ManualClock, NoEvaluators};
 
     struct NoBang;
     impl ValueValidator for NoBang {
@@ -51,6 +51,7 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             reg(),
+            Box::new(NoEvaluators),
         )
         .unwrap();
         let cid = eng
@@ -148,6 +149,7 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             reg(),
+            Box::new(NoEvaluators),
         )
         .unwrap();
         let cid = eng
@@ -188,6 +190,7 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             reg(),
+            Box::new(NoEvaluators),
         )
         .unwrap();
         let cid = eng

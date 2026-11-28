@@ -37,18 +37,18 @@ pub fn is_identifier(value: &str) -> bool {
 }
 
 #[must_use]
-pub(super) fn is_namespaced_name(value: &str) -> bool {
-    value
-        .split_once('.')
-        .is_some_and(|(ns, rest)| is_identifier(ns) && is_identifier(rest))
-}
-
-#[must_use]
 pub(super) fn is_namespaced_or_id(value: &str) -> bool {
     match value.split_once('.') {
         Some((ns, rest)) => is_identifier(ns) && is_identifier(rest),
         None => is_identifier(value),
     }
+}
+
+#[must_use]
+pub(super) fn is_namespaced(value: &str) -> bool {
+    value
+        .split_once('.')
+        .is_some_and(|(ns, rest)| is_identifier(ns) && is_identifier(rest))
 }
 
 #[must_use]
@@ -204,10 +204,12 @@ impl NonEmptyString {
     }
 }
 branded_id!(Namespace, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+branded_id!(LabelKey, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+branded_id!(LabelValue, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(
     ValidatorId,
     is_validator_id,
-    "must match ^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*/[a-z][a-z0-9-]*/[1-9][0-9]*$"
+    "must match ^<namespace>/<name>/<version>$"
 );
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

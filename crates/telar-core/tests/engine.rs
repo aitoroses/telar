@@ -7,7 +7,7 @@ mod tests {
         CheckId, DataMap, InstallationSpec, ProtocolName, StoredInstallationSpec,
         ValidatorRegistry, parse_exact_json,
     };
-    use telar_core::world::ManualClock;
+    use telar_core::world::{ManualClock, NoEvaluators};
 
     const GATED_SPEC_JSON: &str =
         include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
@@ -41,6 +41,7 @@ mod tests {
             TestStore::new(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            Box::new(NoEvaluators),
         )
         .unwrap();
         let opened = engine
@@ -73,6 +74,7 @@ mod tests {
             TestStore::new(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            Box::new(NoEvaluators),
         )
         .unwrap();
         let opened = engine
@@ -122,6 +124,7 @@ mod tests {
             TestStore::new(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            Box::new(NoEvaluators),
         )
         .unwrap();
         let ci = CheckId::new("release.ci-green").unwrap();
@@ -169,7 +172,14 @@ mod tests {
         let int_spec = r#"{"format":"telar.spec/1","name":"int-check","governedBy":"spec-change","schemas":{"d":{"kind":"struct","fields":{"n":{"schema":{"kind":"number","integer":true,"min":0}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"ci","args":{"n":{"$field":"n"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
         let spec = InstallationSpec::from_json(int_spec).unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
-        let mut eng = Engine::new(spec, TestStore::new(), clock, ValidatorRegistry::new()).unwrap();
+        let mut eng = Engine::new(
+            spec,
+            TestStore::new(),
+            clock,
+            ValidatorRegistry::new(),
+            Box::new(NoEvaluators),
+        )
+        .unwrap();
         let (proto, ci) = (ProtocolName::new("p").unwrap(), CheckId::new("ci").unwrap());
         let near = dm_raw(&[("n", "1.0000000000000002")]);
         assert_eq!(
