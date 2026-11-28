@@ -118,7 +118,8 @@ mod tests {
         assert!(strings.contains("numbers"), "{strings}");
         assert!(with(json!([0.9, "y"])).is_err());
         let extra = with(json!([0.9, 0.8, 0.7])).unwrap_err();
-        assert!(extra.contains("exactly 2 thresholds"), "{extra}");
+        assert!(extra.contains("needs 2 thresholds"), "{extra}");
+        assert!(extra.contains("got 3"), "{extra}");
         let unknown_count = admit(id, &json!({"params": {"thresholds": ["x"]}}));
         assert!(unknown_count.is_err(), "{unknown_count:?}");
     }
