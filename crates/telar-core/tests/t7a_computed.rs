@@ -47,7 +47,7 @@ mod tests {
             id: &EvaluatorId,
             args: &DataMap,
         ) -> Result<Evaluation, EvaluatorError> {
-            self.0.set(self.0.get() + 1);
+            self.0.set(self.0.get().saturating_add(1));
             GreaterThan.evaluate(id, args)
         }
     }
