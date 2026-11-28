@@ -1,13 +1,15 @@
 use super::types::{
-    AwaitedCheckExpect, CountExpect, ResultExpect, ScenarioInput, ScenarioStep, StepExpect,
-    TrailExpect, TrailScope, ValidationIssue, WorldExpect,
+    AwaitedCheckExpect, CountExpect, DebtExpect, ResultExpect, ScenarioInput, ScenarioSeatBinding,
+    ScenarioStep, SeatDebtExpect, StepBind, StepExpect, TrailExpect, TrailScope, ValidationIssue,
+    ViewExpect, WorldExpect,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
-use telar_core::case::{CasePhase, CheckOutcome};
+use telar_core::case::{CasePhase, CheckOutcome, RoleAvailability};
 use telar_core::protocol::{
-    CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, ProtocolName, RoleName, StateName,
+    CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, MessageKindName, NonEmptyString,
+    ProtocolName, RoleName, StateName,
 };
 use telar_core::world::TimestampMs;
 
@@ -39,20 +41,23 @@ impl StepCtx<'_> {
             .and_then(|n| self.aliases.get(n)?.as_ref())
     }
 
-    fn opt_case(&mut self, obj: &Obj, key: &str, path: &str) {
-        if let Some(v) = obj.get(key) {
-            self.check_case_alias(v, &join(path, key));
-        }
+    fn is_seat_alias(&self, r: &str) -> bool {
+        r.strip_prefix('$')
+            .is_some_and(|n| matches!(self.aliases.get(n), Some(None)))
     }
 
-    fn opt_seat(&mut self, obj: &Obj, key: &str, path: &str) {
-        if let Some(t) = str_opt(obj, key)
-            && !t
-                .strip_prefix('$')
-                .is_some_and(|n| matches!(self.aliases.get(n), Some(None)))
-        {
+    fn opt_case(&mut self, obj: &Obj, key: &str, path: &str) -> Option<String> {
+        obj.get(key)
+            .and_then(|v| self.check_case_alias(v, &join(path, key)))
+    }
+
+    fn check_seat_alias(&mut self, obj: &Obj, key: &str, path: &str) -> Option<String> {
+        let t = str_opt(obj, key)?;
+        if !self.is_seat_alias(t) {
             self.issue(&join(path, key), format!("unbound seat alias {t:?}"));
+            return None;
         }
+        Some(t.to_owned())
     }
 
     fn check_id<'b, T: Display, E>(
@@ -80,55 +85,120 @@ impl StepCtx<'_> {
         })
     }
 
-    fn check_role(&mut self, obj: &Obj, key: &str, path: &str) {
+    fn check_role(&mut self, obj: &Obj, key: &str, path: &str) -> Option<RoleName> {
         self.check_id((obj, key), path, RoleName::new, |s, r| {
             s.cases().roles().contains_key(r)
-        });
+        })
+    }
+
+    fn check_msg_kind(&mut self, obj: &Obj, key: &str, path: &str) -> Option<MessageKindName> {
+        self.check_id((obj, key), path, MessageKindName::new, |s, m| {
+            s.cases().messages().contains_key(m)
+        })
+    }
+
+    fn opt_non_empty(&mut self, obj: &Obj, key: &str, path: &str) -> Option<NonEmptyString> {
+        let raw = str_opt(obj, key)?;
+        NonEmptyString::new(raw).map_or_else(
+            |_err| {
+                self.issue(&join(path, key), "expected non-empty string");
+                None
+            },
+            Some,
+        )
     }
 
     fn parse_step(&mut self, raw: &ExactJson, path: &str) -> Option<ScenarioStep> {
         let obj = raw.as_object()?;
         let input = self.parse_input(obj.get("input")?, &join(path, "input"));
-        let has_bind = self.record_binds(obj, path);
+        let binds = self.parse_binds(obj, path);
         let expect = obj_opt(obj, "expect").map(|m| self.parse_expect(m, &join(path, "expect")));
         Some(ScenarioStep {
             note: str_opt(obj, "note").map(ToOwned::to_owned),
             input: input?,
-            has_bind,
+            binds,
             expect,
         })
     }
 
-    fn record_binds(&mut self, obj: &Obj, path: &str) -> bool {
+    fn parse_binds(&mut self, obj: &Obj, path: &str) -> BTreeMap<String, StepBind> {
         let Some(map) = obj_opt(obj, "bind") else {
-            return false;
+            return BTreeMap::new();
         };
         let bpath = join(path, "bind");
         let entries: Vec<(&str, &Obj)> = map
             .iter()
             .filter_map(|(k, v)| Some((k.as_str(), v.as_object()?)))
             .collect();
+        let mut protos: BTreeMap<&str, ProtocolName> = BTreeMap::new();
         for &(alias, bobj) in &entries {
-            let apath = join(&bpath, alias);
-            match str_opt(bobj, "kind") {
-                Some("case") => self.bind_case(alias, bobj, &apath),
-                Some("seat") => self.bind(alias, None, &apath),
-                _ => {}
-            }
+            self.register_bind_alias(alias, bobj, &join(&bpath, alias), &mut protos);
         }
+        let mut out = BTreeMap::new();
         for &(alias, bobj) in &entries {
             let apath = join(&bpath, alias);
-            match str_opt(bobj, "kind") {
-                Some("case") => self.check_case_refs(bobj, &apath),
-                Some("seat") => {
-                    self.check_role(bobj, "role", &apath);
-                    self.opt_case(bobj, "case", &apath);
-                }
-                _ => {}
+            if let Some(bind) = self.decode_step_bind(alias, bobj, &apath, &protos) {
+                out.insert(alias.to_owned(), bind);
             }
         }
         self.check_same_step_parent_cycles(&entries, &bpath);
-        true
+        out
+    }
+
+    fn register_bind_alias<'b>(
+        &mut self,
+        alias: &'b str,
+        bobj: &Obj,
+        apath: &str,
+        protos: &mut BTreeMap<&'b str, ProtocolName>,
+    ) {
+        if str_opt(bobj, "kind") == Some("seat") {
+            self.bind(alias, None, apath);
+        } else if str_opt(bobj, "kind") == Some("case")
+            && let Some(proto) = self.check_proto(bobj, apath)
+        {
+            self.bind(alias, Some(proto.clone()), apath);
+            protos.insert(alias, proto);
+        }
+    }
+
+    fn decode_step_bind(
+        &mut self,
+        alias: &str,
+        bobj: &Obj,
+        apath: &str,
+        protos: &BTreeMap<&str, ProtocolName>,
+    ) -> Option<StepBind> {
+        let index = parse_bind_index(bobj, apath, self.issues)?;
+        match str_opt(bobj, "kind")? {
+            "case" => {
+                let parent = self.opt_case(bobj, "parent", apath);
+                let for_role = bobj
+                    .contains_key("forRole")
+                    .then(|| self.check_role(bobj, "forRole", apath))
+                    .flatten();
+                let scope = self.opt_non_empty(bobj, "scope", apath);
+                Some(StepBind::Case {
+                    protocol: protos.get(alias)?.clone(),
+                    parent,
+                    for_role,
+                    scope,
+                    index,
+                })
+            }
+            "seat" => {
+                let role = self.check_role(bobj, "role", apath)?;
+                let case = self.opt_case(bobj, "case", apath);
+                let scope = self.opt_non_empty(bobj, "scope", apath);
+                Some(StepBind::Seat {
+                    role,
+                    case,
+                    scope,
+                    index,
+                })
+            }
+            _ => None,
+        }
     }
 
     fn check_same_step_parent_cycles(&mut self, entries: &[(&str, &Obj)], bpath: &str) {
@@ -156,76 +226,109 @@ impl StepCtx<'_> {
         }
     }
 
-    fn bind_case(&mut self, alias: &str, bobj: &Obj, apath: &str) {
-        if let Some(proto) = self.check_proto(bobj, apath) {
-            self.bind(alias, Some(proto), apath);
-        }
-    }
-
-    fn check_case_refs(&mut self, obj: &Obj, path: &str) {
-        self.opt_case(obj, "parent", path);
-        if obj.contains_key("forRole") {
-            self.check_role(obj, "forRole", path);
-        }
-    }
-
     fn parse_input(&mut self, raw: &ExactJson, path: &str) -> Option<ScenarioInput> {
         let obj = raw.as_object()?;
         match str_opt(obj, "kind")? {
             "open" => self.parse_open_input(obj, path),
+            "bind-seat" => self.parse_bind_seat_input(obj, path),
+            "close-seat" => Some(ScenarioInput::CloseSeat {
+                seat_alias: self.check_seat_alias(obj, "seat", path)?,
+            }),
+            "role-availability" => self.parse_role_avail_input(obj, path),
+            "answer" => self.parse_answer_input(obj, path),
+            "message" => self.parse_message_input(obj, path),
             "world-event" => self.parse_world_event_input(obj, path),
             "clock" => self.parse_clock_input(obj, path),
             "cancel" => Some(ScenarioInput::Cancel {
                 case_alias: self.check_case_alias(obj.get("case")?, &join(path, "case"))?,
                 reason: str_opt(obj, "reason")?.to_owned(),
             }),
-            other => {
-                self.check_deferred_input_refs(other, obj, path);
-                Some(ScenarioInput::Unsupported {
-                    kind: other.to_owned(),
-                })
-            }
-        }
-    }
-
-    fn check_deferred_input_refs(&mut self, kind: &str, obj: &Obj, path: &str) {
-        match kind {
-            "bind-seat" => {
-                self.check_role(obj, "role", path);
-                self.opt_case(obj, "case", path);
-                if let Some(alias) = str_opt(obj, "as") {
-                    self.bind(alias, None, &join(path, "as"));
-                }
-            }
-            "close-seat" => self.opt_seat(obj, "seat", path),
-            "role-availability" => self.check_role(obj, "role", path),
-            "message" | "answer" => {
-                self.opt_case(obj, "case", path);
-                self.opt_seat(obj, "seat", path);
-                if kind == "message" {
-                    self.check_role(obj, "toRole", path);
-                }
-            }
-            _ => {}
+            other => Some(ScenarioInput::Unsupported {
+                kind: other.to_owned(),
+            }),
         }
     }
 
     fn parse_open_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {
         let protocol = self.check_proto(obj, path);
-        self.check_case_refs(obj, path);
+        let parent = self.opt_case(obj, "parent", path);
+        let for_role = obj
+            .contains_key("forRole")
+            .then(|| self.check_role(obj, "forRole", path))
+            .flatten();
+        let scope = self.opt_non_empty(obj, "scope", path);
         let alias = str_opt(obj, "as").map(ToOwned::to_owned);
         if let (Some(proto), Some(name)) = (&protocol, &alias) {
             self.bind(name, Some(proto.clone()), &join(path, "as"));
         }
-        let unsup = ["parent", "forRole", "scope"]
-            .into_iter()
-            .filter(|k| obj.contains_key(*k))
-            .collect();
         Some(ScenarioInput::Open {
             protocol: protocol?,
+            parent,
+            for_role,
+            scope,
             data: extract_data_map(obj.get("data")),
             alias,
-            unsupported_fields: unsup,
+        })
+    }
+
+    fn parse_bind_seat_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {
+        let role = self.check_role(obj, "role", path);
+        let binding = match str_opt(obj, "binding")? {
+            "case" => self
+                .opt_case(obj, "case", path)
+                .map(|case_alias| ScenarioSeatBinding::Case { case_alias }),
+            "scope" => self
+                .opt_non_empty(obj, "scope", path)
+                .map(|scope| ScenarioSeatBinding::Scope { scope }),
+            "all" => Some(ScenarioSeatBinding::All),
+            _ => None,
+        };
+        let alias = str_opt(obj, "as")?.to_owned();
+        self.bind(&alias, None, &join(path, "as"));
+        Some(ScenarioInput::BindSeat {
+            role: role?,
+            binding: binding?,
+            alias,
+        })
+    }
+
+    fn parse_role_avail_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {
+        let role = self.check_role(obj, "role", path)?;
+        let avail = obj.get("available").and_then(ExactJson::as_bool)?;
+        let available = if avail {
+            RoleAvailability::Available
+        } else {
+            RoleAvailability::Away
+        };
+        let reason = self.opt_non_empty(obj, "reason", path);
+        Some(ScenarioInput::RoleAvailability {
+            role,
+            available,
+            reason,
+        })
+    }
+
+    fn parse_answer_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {
+        let case_alias = self.opt_case(obj, "case", path);
+        let seat_alias = self.check_seat_alias(obj, "seat", path);
+        Some(ScenarioInput::Answer {
+            case_alias: case_alias?,
+            seat_alias: seat_alias?,
+            payload: extract_data_map(obj.get("payload")),
+        })
+    }
+
+    fn parse_message_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {
+        let case_alias = self.opt_case(obj, "case", path);
+        let seat_alias = self.check_seat_alias(obj, "seat", path);
+        let to_role = self.check_role(obj, "toRole", path);
+        let message_kind = self.check_msg_kind(obj, "messageKind", path);
+        Some(ScenarioInput::Message {
+            case_alias: case_alias?,
+            seat_alias: seat_alias?,
+            to_role: to_role?,
+            message_kind: message_kind?,
+            payload: extract_data_map(obj.get("payload")),
         })
     }
 
@@ -291,20 +394,145 @@ impl StepCtx<'_> {
             ctx.check_embedded_aliases(v, p);
             Some(v.to_value())
         });
+        let debts = self.parse_debts_expect(obj, path);
+        let seat_debts = self.parse_seat_debts_expect(obj, path);
+        let views = self.parse_views_expect(obj, path);
         let trail = obj_opt(obj, "trail").map(|m| self.parse_trail(m, &join(path, "trail")));
         let world = obj_opt(obj, "world").map(|m| self.parse_world_expect(m, &join(path, "world")));
-        let unsupported_fields = ["debts", "seatDebts", "views", "extensions"]
-            .into_iter()
-            .filter(|k| obj.contains_key(*k))
-            .collect();
+        let unsupported_fields = if obj.contains_key("extensions") {
+            vec!["extensions"]
+        } else {
+            Vec::new()
+        };
         StepExpect {
             result,
             states,
             phases,
             data,
+            debts,
+            seat_debts,
+            views,
             trail,
             world,
             unsupported_fields,
+        }
+    }
+
+    fn parse_debts_expect(
+        &mut self,
+        obj: &Obj,
+        path: &str,
+    ) -> BTreeMap<String, BTreeMap<RoleName, DebtExpect>> {
+        self.map_case_expect(obj, "debts", path, |ctx, _, val, apath| {
+            val.as_object().map(|m| ctx.parse_case_debts_map(m, apath))
+        })
+    }
+
+    fn parse_case_debts_map(
+        &mut self,
+        role_map: &Obj,
+        apath: &str,
+    ) -> BTreeMap<RoleName, DebtExpect> {
+        let mut out = BTreeMap::new();
+        for (raw_role, raw_debt) in role_map {
+            let rpath = join(apath, raw_role);
+            let Ok(role) = RoleName::new(raw_role) else {
+                self.issue(&rpath, "invalid role identifier");
+                continue;
+            };
+            if self
+                .spec
+                .is_some_and(|s| !s.cases().roles().contains_key(&role))
+            {
+                self.issue(&rpath, format!("unknown role {role}"));
+                continue;
+            }
+            if let Some(d) = raw_debt.as_object().and_then(parse_debt_expect) {
+                out.insert(role, d);
+            }
+        }
+        out
+    }
+
+    fn parse_seat_debts_expect(
+        &mut self,
+        obj: &Obj,
+        path: &str,
+    ) -> BTreeMap<String, Vec<SeatDebtExpect>> {
+        let mut out = BTreeMap::new();
+        let Some(map) = obj_opt(obj, "seatDebts") else {
+            return out;
+        };
+        let base = join(path, "seatDebts");
+        for (seat_ref, val) in map {
+            let spath = join(&base, seat_ref);
+            if !self.is_seat_alias(seat_ref) {
+                self.issue(&spath, format!("unbound seat alias {seat_ref:?}"));
+                continue;
+            }
+            if let Some(arr) = val.as_array() {
+                let items = arr
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, it)| self.parse_one_seat_debt(it, &format!("{spath}[{i}]")))
+                    .collect();
+                out.insert(seat_ref.clone(), items);
+            }
+        }
+        out
+    }
+
+    fn parse_one_seat_debt(&mut self, item: &ExactJson, path: &str) -> Option<SeatDebtExpect> {
+        let obj = item.as_object()?;
+        let case_alias = self.opt_case(obj, "case", path)?;
+        Some(SeatDebtExpect {
+            case_alias,
+            shape: str_opt(obj, "shape")?.to_owned(),
+            reason: str_opt(obj, "reason").map(ToOwned::to_owned),
+        })
+    }
+
+    fn parse_views_expect(&mut self, obj: &Obj, path: &str) -> BTreeMap<String, ViewExpect> {
+        let mut out = BTreeMap::new();
+        let Some(map) = obj_opt(obj, "views") else {
+            return out;
+        };
+        let base = join(path, "views");
+        for (seat_ref, val) in map {
+            let spath = join(&base, seat_ref);
+            if !self.is_seat_alias(seat_ref) {
+                self.issue(&spath, format!("unbound seat alias {seat_ref:?}"));
+                continue;
+            }
+            if let Some(vobj) = val.as_object() {
+                let view = self.parse_one_view(vobj, &spath);
+                out.insert(seat_ref.clone(), view);
+            }
+        }
+        out
+    }
+
+    fn parse_one_view(&mut self, vobj: &Obj, path: &str) -> ViewExpect {
+        let visible_cases = arr_opt(vobj, "visibleCases").map(|a| {
+            a.iter()
+                .enumerate()
+                .filter_map(|(i, v)| self.check_case_alias(v, &format!("{path}.visibleCases[{i}]")))
+                .collect()
+        });
+        let hidden_cases = arr_opt(vobj, "hiddenCases").map(|a| {
+            a.iter()
+                .enumerate()
+                .filter_map(|(i, v)| self.check_case_alias(v, &format!("{path}.hiddenCases[{i}]")))
+                .collect()
+        });
+        let case_data = self.map_case_expect(vobj, "caseData", path, |ctx, _, v, p| {
+            ctx.check_embedded_aliases(v, p);
+            Some(v.to_value())
+        });
+        ViewExpect {
+            visible_cases,
+            hidden_cases,
+            case_data,
         }
     }
 
@@ -469,6 +697,36 @@ impl StepCtx<'_> {
     }
 }
 
+fn parse_debt_expect(obj: &Obj) -> Option<DebtExpect> {
+    let variants = arr_opt(obj, "variants").map(|a| {
+        a.iter()
+            .filter_map(ExactJson::as_str)
+            .map(ToOwned::to_owned)
+            .collect()
+    });
+    Some(DebtExpect {
+        shape: str_opt(obj, "shape")?.to_owned(),
+        scope: str_opt(obj, "scope").map(ToOwned::to_owned),
+        variants,
+        reason: str_opt(obj, "reason").map(ToOwned::to_owned),
+    })
+}
+
+fn parse_bind_index(obj: &Obj, path: &str, issues: &mut Vec<ValidationIssue>) -> Option<i64> {
+    let Some(raw) = obj.get("index") else {
+        return Some(-1);
+    };
+    JsonInteger::from_exact(raw)
+        .map(JsonInteger::as_i64)
+        .or_else(|| {
+            issues.push(ValidationIssue::new(
+                &join(path, "index"),
+                "index out of safe integer range",
+            ));
+            None
+        })
+}
+
 fn reaches_self(start: &str, first: &str, parents: &BTreeMap<&str, &str>) -> bool {
     let mut cur = first;
     let mut seen = BTreeSet::new();
@@ -518,9 +776,9 @@ pub(super) fn parse_steps(
     raw: &ExactJson,
     spec: Option<&InstallationSpec>,
     issues: &mut Vec<ValidationIssue>,
-) -> Vec<ScenarioStep> {
+) -> (Vec<ScenarioStep>, BTreeSet<String>) {
     let Some(arr) = raw.as_array() else {
-        return Vec::new();
+        return (Vec::new(), BTreeSet::new());
     };
     let mut ctx = StepCtx {
         spec,
@@ -537,10 +795,15 @@ pub(super) fn parse_steps(
             ctx.issue(&spath, "failed to decode scenario step");
         }
     }
-    out
+    let case_aliases = ctx
+        .aliases
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|_| k))
+        .collect();
+    (out, case_aliases)
 }
 
-fn extract_data_map(raw: Option<&ExactJson>) -> DataMap {
+pub(super) fn extract_data_map(raw: Option<&ExactJson>) -> DataMap {
     raw.and_then(ExactJson::as_object)
         .map_or_default(|m| m.iter().map(|(k, v)| (k.clone(), v.to_value())).collect())
 }

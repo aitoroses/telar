@@ -10,7 +10,14 @@ use telar_scenario::loader::{LoadedScenario, ValidationIssue, load_scenario};
 use telar_scenario::runner::{
     ScenarioOutcome, run_loaded_scenario_in_memory, run_loaded_scenario_with_trail,
 };
+use telar_std::register_validators;
 use telar_store::sqlite::SqliteTrailStore;
+
+fn default_validators() -> ValidatorRegistry {
+    let mut registry = ValidatorRegistry::new();
+    register_validators(&mut registry);
+    registry
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UnsupportedPolicy {
@@ -191,7 +198,7 @@ fn run_one_path<O: Write, E: Write>(
     let outcome = if let Some(trail_path) = trail {
         match grant_for_path(trail_path) {
             Ok((files, rel)) => {
-                run_loaded_scenario_with_trail(&loaded, &files, &rel, ValidatorRegistry::new())
+                run_loaded_scenario_with_trail(&loaded, &files, &rel, default_validators())
             }
             Err(msg) => {
                 writeln!(streams.err, "FAILED {raw_path}: {msg}")?;
@@ -199,7 +206,7 @@ fn run_one_path<O: Write, E: Write>(
             }
         }
     } else {
-        run_loaded_scenario_in_memory(&loaded, ValidatorRegistry::new())
+        run_loaded_scenario_in_memory(&loaded, default_validators())
     };
     report_outcome(raw_path, &loaded.id, outcome, policy, streams)
 }
@@ -296,7 +303,7 @@ fn cmd_replay<O: Write, E: Write>(
             return Ok(ExitCode::from(1));
         }
     };
-    match replay_from_store(&store, &ValidatorRegistry::new()) {
+    match replay_from_store(&store, &default_validators()) {
         Ok(world) => {
             writeln!(
                 streams.out,

@@ -69,6 +69,15 @@ impl StepResult {
             entries: Vec::new(),
         }
     }
+
+    fn custom_err(code: &str, reason: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            code: Some(code.to_owned()),
+            reason: Some(reason.into()),
+            entries: Vec::new(),
+        }
+    }
 }
 
 #[must_use]
@@ -234,22 +243,21 @@ fn run_single_input(
         }
         ScenarioInput::ClockAdvanceMs(ms) => match engine.clock_mut().advance_ms(*ms) {
             Ok(_) => StepResult::ok(Vec::new()),
-            Err(err) => StepResult {
-                ok: false,
-                code: Some(String::from("CLOCK_ERROR")),
-                reason: Some(err.to_string()),
-                entries: Vec::new(),
-            },
+            Err(err) => StepResult::custom_err("CLOCK_ERROR", err.to_string()),
         },
         ScenarioInput::Cancel { case_alias, reason } => {
             run_cancel_input(engine, case_alias, reason, aliases)
         }
-        ScenarioInput::Unsupported { kind } => StepResult {
-            ok: false,
-            code: Some(String::from("UNSUPPORTED")),
-            reason: Some(format!("unsupported input {kind}")),
-            entries: Vec::new(),
-        },
+        ScenarioInput::BindSeat { .. }
+        | ScenarioInput::CloseSeat { .. }
+        | ScenarioInput::RoleAvailability { .. }
+        | ScenarioInput::Answer { .. }
+        | ScenarioInput::Message { .. } => {
+            StepResult::custom_err("UNSUPPORTED", "T5a runner execution lands in the next PR")
+        }
+        ScenarioInput::Unsupported { kind } => {
+            StepResult::custom_err("UNSUPPORTED", format!("unsupported input {kind}"))
+        }
     }
 }
 

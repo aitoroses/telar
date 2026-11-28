@@ -15,6 +15,7 @@ telar-store.workspace = true
 [dev-dependencies]
 serde_json.workspace = true
 telar-scratch.workspace = true
+telar-std.workspace = true
 
 [lints]
 workspace = true
