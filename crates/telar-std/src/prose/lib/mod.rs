@@ -59,6 +59,10 @@ fn advance_index(bytes: &[u8], idx: usize) -> usize {
     idx.saturating_add(1)
 }
 
+const OPAQUE_SCHEMES: [&[u8]; 10] = [
+    b"mailto", b"tel", b"sms", b"urn", b"data", b"magnet", b"news", b"xmpp", b"sip", b"geo",
+];
+
 fn match_url(bytes: &[u8], start: usize) -> Option<usize> {
     if !bytes.get(start).is_some_and(u8::is_ascii_alphabetic) {
         return None;
@@ -70,10 +74,19 @@ fn match_url(bytes: &[u8], start: usize) -> Option<usize> {
     {
         idx = idx.saturating_add(1);
     }
-    if bytes.get(idx..idx.saturating_add(3)) != Some(b"://") {
+    let body_start = if bytes.get(idx..idx.saturating_add(3)) == Some(b"://") {
+        idx.saturating_add(3)
+    } else if bytes.get(idx) == Some(&b':')
+        && bytes.get(start..idx).is_some_and(|scheme| {
+            OPAQUE_SCHEMES
+                .iter()
+                .any(|o| scheme.eq_ignore_ascii_case(o))
+        })
+    {
+        idx.saturating_add(1)
+    } else {
         return None;
-    }
-    let body_start = idx.saturating_add(3);
+    };
     let mut end = body_start;
     while bytes
         .get(end)
