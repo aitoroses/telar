@@ -158,7 +158,7 @@ fn verify_open_origin(
     match origin {
         OpenOrigin::External => {
             for (field, policy) in &proto.engine_managed_fields {
-                if data.get(field) != policy.default.as_ref() {
+                if data.get(field) != policy.default() {
                     return Err(ReplayError::ForbiddenInitialField {
                         case_id: case_id.as_str().to_owned(),
                         field: field.clone(),

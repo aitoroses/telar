@@ -41,7 +41,7 @@ pub(super) fn admit_external_open_data(
         }
     }
     for (field, policy) in &proto.engine_managed_fields {
-        if let Some(default) = &policy.default {
+        if let Some(default) = policy.default() {
             data.insert(field.clone(), default.clone());
         }
     }
@@ -139,7 +139,7 @@ pub(super) fn admit_child_open_data(
             return Err(OpenDataProblem::ForbiddenField(field.clone()));
         }
         if !data.contains_key(field)
-            && let Some(default) = &policy.default
+            && let Some(default) = policy.default()
         {
             data.insert(field.clone(), default.clone());
         }
@@ -295,6 +295,9 @@ fn eval_arg(arg: &ArgValue, data: &DataMap, ans: Option<&DataMap>) -> Result<Exa
             .cloned()
             .ok_or_else(|| format!("missing answer field {f:?}")),
         ArgValue::Literal(v) => Ok(v.clone()),
+        ArgValue::Seat(_) | ArgValue::Cause(_) => {
+            Err(String::from("$seat and $cause are not yet supported"))
+        }
     }
 }
 

@@ -1,5 +1,6 @@
+use super::admit_computed::{verify_digest_of, verify_seat_label};
 use super::ids::{
-    ClassName, MessageKindName, ProtocolName, RoleName, SchemaName, StateName, StepName,
+    CheckId, ClassName, MessageKindName, ProtocolName, RoleName, SchemaName, StateName, StepName,
 };
 use super::jcs::ExactJson;
 use super::schema::{
@@ -7,8 +8,8 @@ use super::schema::{
 };
 use super::spec::{
     AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, CasesSpec, ChildrenCondition,
-    EffectSpec, MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode,
-    RoleAnswerShapeMap, RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
+    EffectSpec, ManagedFieldSource, MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource,
+    RecordMode, RoleAnswerShapeMap, RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
 };
 use super::template::ParsedTemplate;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -339,14 +340,7 @@ fn verify_need(
     (bounded, sh): (&BTreeSet<&StepName>, &mut RoleAccMap),
 ) {
     match need {
-        NeedSpec::Check { check, args } => {
-            if !v.cases.checks().contains_key(check) {
-                v.unknown(&format!("{path}.check"), format!("unknown check {check}"));
-            }
-            for (k, a) in args.iter().filter(|(_, a)| matches!(a, ArgValue::Field(_))) {
-                v.verify_arg(ctx, a, &format!("{path}.args.{k}"));
-            }
-        }
+        NeedSpec::Check { check, args } => verify_check_need(v, ctx, (check, args), path),
         NeedSpec::Any { of } => {
             for (i, sub) in of.iter().enumerate() {
                 verify_need(v, ctx, sub, &format!("{path}.of[{i}]"), (bounded, sh));
@@ -356,8 +350,13 @@ fn verify_need(
             roles,
             shape,
             variants,
+            seat_label,
         } => {
             v.record_ans(ctx, (roles, shape, variants.as_deref()), path, sh);
+            if let Some(label) = seat_label {
+                let lp = format!("{path}.seatLabel");
+                verify_seat_label(v.cases, roles, label, &lp, v.problems);
+            }
         }
         NeedSpec::Authorization(target) => {
             verify_auth_target(target, path, v.cases, v.problems);
@@ -383,6 +382,20 @@ fn verify_need(
             );
         }
         NeedSpec::BoundReached { .. } => {}
+    }
+}
+
+fn verify_check_need(
+    v: &mut Verifier<'_, '_>,
+    ctx: &StepCtx<'_>,
+    (check, args): (&CheckId, &ArgMap),
+    path: &str,
+) {
+    if !v.cases.checks().contains_key(check) {
+        v.unknown(&format!("{path}.check"), format!("unknown check {check}"));
+    }
+    for (k, a) in args {
+        v.verify_check_arg(ctx, a, &format!("{path}.args.{k}"));
     }
 }
 
@@ -783,7 +796,11 @@ impl<'a, 'b> Verifier<'a, 'b> {
                 self.unknown(&fp, format!("unknown engineManagedField {f:?}"));
                 continue;
             };
-            if let Some(v) = &pol.default
+            verify_digest_of(proto, data, (f, pol), self.problems, &fp);
+            if let ManagedFieldSource::DigestOf(_) = &pol.source {
+                self.check_str(data, f, &fp, StrKind::Strict);
+            }
+            if let Some(v) = pol.default()
                 && let Some(e) = validate_value(&fs.schema, v, self.cases.schemas(), &reg).first()
             {
                 self.viol(&format!("{fp}.default"), format!("invalid default: {e}"));
@@ -1056,7 +1073,9 @@ impl<'a, 'b> Verifier<'a, 'b> {
             }
         }
         for (f, fs) in cf {
-            if !fs.optional && !map.contains_key(f) && m.get(f).is_none_or(|p| p.default.is_none())
+            if !fs.optional
+                && !map.contains_key(f)
+                && m.get(f).is_none_or(|p| p.default().is_none())
             {
                 self.viol(&dp, format!("missing child field {f:?}"));
             }
@@ -1080,7 +1099,19 @@ impl<'a, 'b> Verifier<'a, 'b> {
                 self.unknown(p, format!("unknown $field {f:?}"));
             }
             ArgValue::Answer(f) => self.verify_ans_field(ctx, f, p),
-            ArgValue::Field(_) | ArgValue::Literal(_) => {}
+            ArgValue::Seat(_) | ArgValue::Cause(_) if ctx.answer.is_none() => {
+                self.viol(p, "$seat and $cause require answer need");
+            }
+            ArgValue::Field(_) | ArgValue::Literal(_) | ArgValue::Seat(_) | ArgValue::Cause(_) => {}
+        }
+    }
+    fn verify_check_arg(&mut self, ctx: &StepCtx<'_>, arg: &ArgValue, p: &str) {
+        match arg {
+            ArgValue::Field(_) => self.verify_arg(ctx, arg, p),
+            ArgValue::Seat(_) | ArgValue::Cause(_) => {
+                self.viol(p, "$seat and $cause are not allowed in check args");
+            }
+            ArgValue::Answer(_) | ArgValue::Literal(_) => {}
         }
     }
     fn verify_map_struct(&mut self, map: &ArgMap, fields: &FieldMap, p: &str) {

@@ -1,6 +1,8 @@
 mod admit;
+mod admit_computed;
 mod admit_verify;
 mod admit_wire;
+mod computed;
 mod ids;
 mod jcs;
 mod json_schema;
@@ -9,10 +11,14 @@ mod spec;
 mod template;
 
 pub use self::admit::spec_schema_value;
+pub use self::computed::{
+    CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel,
+};
 pub use self::ids::{
-    ActionId, BoundName, CaseId, CasesHash, CheckId, ClassName, HashError, IdError,
-    MessageKindName, Namespace, NamespacedName, NonEmptyString, ProtocolName, RoleName, RosterHash,
-    SchemaName, Sha256Hex, SpecHash, StateName, StepName, is_identifier,
+    ActionId, BoundName, CaseId, CasesHash, CheckId, ClassName, FieldName, HashError, IdError,
+    LabelKey, LabelValue, MessageKindName, Namespace, NamespacedName, NonEmptyString, ProtocolName,
+    RoleName, RosterHash, SchemaName, Sha256Hex, SpecHash, StateName, StepName, ValidatorId,
+    is_identifier,
 };
 pub use self::jcs::{
     CanonicalError, ExactJson, JsonInteger, JsonNumber, StrictJsonError, canonicalize_json,
@@ -30,8 +36,8 @@ pub use self::spec::{
     AckDecl, ActionDecl, AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundByField,
     BoundKey, BoundLimit, BoundSpec, CasesSpec, CheckDecl, ChildrenCondition, ClassDecl,
     DelegationDecl, EffectSpec, EffortLevel, EngineManagedFieldPolicy, FallbackSeatBinding,
-    InstallationSpec, MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode,
-    RoleAnswerShapeMap, RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, SpecVersion,
-    StepBound, StepSpec, StoredInstallationSpec, ViewKind, ViewPolicy,
+    InstallationSpec, ManagedFieldSource, MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource,
+    RecordMode, RoleAnswerShapeMap, RosterSpec, SeatBinding, SpecProblem, SpecProblemKind,
+    SpecVersion, StepBound, StepSpec, StoredInstallationSpec, ViewKind, ViewPolicy,
 };
 pub use self::template::ParsedTemplate;

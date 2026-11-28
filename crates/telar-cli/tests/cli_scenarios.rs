@@ -117,6 +117,26 @@ mod tests {
     }
 
     #[test]
+    fn computed_check_validates_but_exits_two_unsupported_until_evaluation_lands() {
+        let dir = scratch("cli-computed").unwrap();
+        let mut scen = inlined_gated();
+        scen["spec"]["checks"]["release.ci-green"]["evaluator"] = json!("telar.std/compare/1");
+        let path = write_json(&dir, "computed.scenario.json", &scen);
+        telar_cmd()
+            .args(["check", "scenario", &path])
+            .assert()
+            .code(0)
+            .stdout(contains("VALID"));
+        telar_cmd()
+            .args(["scenario", "run", &path])
+            .assert()
+            .code(2)
+            .stderr(contains("UNSUPPORTED"))
+            .stderr(contains("spec.checks.release.ci-green.evaluator"))
+            .stderr(contains("check.computed"));
+    }
+
+    #[test]
     fn f2_replay_rejects_missing_unrelated_and_flag_without_creating_files() {
         let dir = scratch("cli-f2").unwrap();
         let missing = dir.join("does-not-exist.sqlite");

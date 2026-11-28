@@ -44,7 +44,7 @@ _Avoid_: thread, session, turn.
 
 **Effect** — what a step makes happen: a check or an action.
 
-**Check** — an effect that reads the world and gives evidence, such as "CI is green on this head".
+**Check** — an effect that reads the world and gives evidence, such as "CI is green on this head". A check is observed from the world, or computed by an evaluator the spec names ([ADR 0028](docs/adr/0028-a-check-is-observed-from-the-world-or-computed-by-a-named-evaluator.md)).
 
 **Action** — an effect that changes the world, such as opening a draft PR. Each action has a class,
 and says how it is reverted when its case is cancelled and released when its case ends.
