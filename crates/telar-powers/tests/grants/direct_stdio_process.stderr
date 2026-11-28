@@ -6,4 +6,4 @@ error: cannot construct `GrantedStdioProcess` with struct literal syntax due to 
 5 |         captured_stderr: String::new(),
   |         ------------------------------ private field
   |
-  = note: ...and other private fields `child`, `stdin`, `stdout_rx` and `stderr_rx` that were not provided
+  = note: ...and other private fields `child`, `stdin`, `stdout_rx`, `stderr_eof_rx` and `stderr_buf` that were not provided
