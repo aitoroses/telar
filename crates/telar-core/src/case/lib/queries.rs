@@ -33,7 +33,7 @@ enum ReachableRole {
 pub(super) fn compute_case_debts(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
-    case_id: &CaseId,
+    (case_id, viewer): (&CaseId, Option<&SeatRecord>),
 ) -> Vec<OpenDebt> {
     let Some(rec) = table.cases.get(case_id) else {
         return Vec::new();
@@ -64,7 +64,7 @@ pub(super) fn compute_case_debts(
         if st != &rec.snapshot.state {
             continue;
         }
-        let variants = match reachable_role(proto, table, rec, role) {
+        let variants = match reachable_role(proto, (table, rec), (role, viewer)) {
             ReachableRole::Unreachable => continue,
             ReachableRole::CatchAll => None,
             ReachableRole::Variants(vs) => Some(vs),
@@ -85,17 +85,18 @@ pub(super) fn compute_case_debts(
 
 fn reachable_role(
     proto: &ProtocolSpec,
-    table: &CaseTable,
-    rec: &CaseRecord,
-    role: &RoleName,
+    (table, rec): (&CaseTable, &CaseRecord),
+    (role, viewer): (&RoleName, Option<&SeatRecord>),
 ) -> ReachableRole {
     let (mut reachable, mut catch_all, mut variants) = (false, false, BTreeSet::new());
     for step in proto.steps.iter().filter(|s| s.from == rec.snapshot.state) {
         if !step_reachable_for_debt(proto, step, table, rec) {
             continue;
         }
-        for (roles, vs) in step.answer_needs() {
-            if roles.contains(role) {
+        for (roles, vs, seat_label) in step.answer_needs() {
+            if roles.contains(role)
+                && viewer.is_none_or(|seat| seat_label.is_none_or(|l| seat.holds(l)))
+            {
                 reachable = true;
                 match vs {
                     Some(list) => variants.extend(list.iter().cloned()),
@@ -126,7 +127,7 @@ pub(super) fn bound_opens_owner_step(
         .filter(|s| {
             s.answer_needs()
                 .iter()
-                .any(|(roles, _)| roles.contains(owner))
+                .any(|(roles, _, _)| roles.contains(owner))
         })
         .any(|s| {
             step_reachable_for_debt(proto, s, table, after)
@@ -192,7 +193,7 @@ pub(super) fn compute_seat_debts(
         if seat_eligible_for_case(active, case_id, scope).is_none() {
             continue;
         }
-        for debt in compute_case_debts(artifacts, table, case_id) {
+        for debt in compute_case_debts(artifacts, table, (case_id, Some(active.record()))) {
             if &debt.role == active.role() {
                 out.push(debt);
             }

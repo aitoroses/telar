@@ -17,7 +17,7 @@ mod tests {
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatRecord};
     use telar_core::trail::{AnswerShape, BoundResolutionKind, Fact};
-    use telar_core::world::ManualClock;
+    use telar_core::world::{ManualClock, NoEvaluators};
 
     const SPEC: &str = include_str!("fixtures/guild-like.spec.json");
     const SHALLOW: usize = 3;
@@ -122,8 +122,14 @@ mod tests {
             })
             .clone();
         let clock = ManualClock::new(TimestampMs::new(100));
-        let mut eng =
-            Engine::new(spec, TestStore::default(), clock, ValidatorRegistry::new()).unwrap();
+        let mut eng = Engine::new(
+            spec,
+            TestStore::default(),
+            clock,
+            ValidatorRegistry::new(),
+            Box::new(NoEvaluators),
+        )
+        .unwrap();
         let area = payload(&[("area", "alpha")]);
         eng.open_case(&ProtocolName::new("conv").unwrap(), area)
             .unwrap();
