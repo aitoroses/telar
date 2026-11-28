@@ -16,8 +16,10 @@ mod tests {
         RoleName, StoredInstallationSpec, ValidatorRegistry,
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatRecord};
-    use telar_core::trail::{AnswerShape, BoundResolutionKind, Fact};
-    use telar_core::world::ManualClock;
+    use telar_core::trail::{BoundResolutionKind, Fact};
+    use telar_core::world::{
+        GateError, ManualClock, SendGate, SendInput, SendSubject, SendVerdict,
+    };
 
     const SPEC: &str = include_str!("fixtures/guild-like.spec.json");
     const SHALLOW: usize = 3;
@@ -30,6 +32,8 @@ mod tests {
         "owner away",
         "bound held",
         "held bound refused",
+        "message delivered",
+        "message withheld",
     ];
 
     type Eng = Engine<TestStore, ManualClock>;
@@ -111,19 +115,42 @@ mod tests {
         }
     }
 
+    struct DenyOddMessages;
+
+    impl SendGate for DenyOddMessages {
+        fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
+            let odd = matches!(&input.subject, SendSubject::Message { message, .. }
+                if message.as_str().ends_with(['1', '3', '5', '7', '9']));
+            if !odd {
+                return Ok(SendVerdict::Allow);
+            }
+            let reason = NonEmptyString::new("odd message").map_err(|err| GateError::Failed {
+                message: err.to_string(),
+            })?;
+            Ok(SendVerdict::Deny { reason })
+        }
+    }
+
     fn start() -> World {
         static ADMITTED: OnceLock<InstallationSpec> = OnceLock::new();
         let spec = ADMITTED
             .get_or_init(|| {
-                StoredInstallationSpec::from_json_str(SPEC)
+                let hooked = SPEC.replacen('{', r#"{"hooks":{"send":"guild.send"},"#, 1);
+                StoredInstallationSpec::from_json_str(&hooked)
                     .unwrap()
                     .admit()
                     .unwrap()
             })
             .clone();
         let clock = ManualClock::new(TimestampMs::new(100));
-        let mut eng =
-            Engine::new(spec, TestStore::default(), clock, ValidatorRegistry::new()).unwrap();
+        let mut eng = Engine::new(
+            spec,
+            TestStore::default(),
+            clock,
+            ValidatorRegistry::new(),
+            Some(Box::new(DenyOddMessages)),
+        )
+        .unwrap();
         let area = payload(&[("area", "alpha")]);
         eng.open_case(&ProtocolName::new("conv").unwrap(), area)
             .unwrap();
@@ -144,7 +171,9 @@ mod tests {
             Op::Answer(i, who, p) => {
                 let case = w.case(i);
                 let seat = w.seat(who).clone();
-                w.eng.submit_answer(&case, &seat, payload(p))
+                w.eng
+                    .admit_answer(&case, &seat, &payload(p))
+                    .and_then(|admitted| w.eng.submit_answer(&seat, admitted))
             }
             Op::Cancel(i) => w.eng.cancel_case(&w.case(i), String::from("stop")),
             Op::Owner(a) => w.eng.set_role_availability(role("owner"), a, None),
@@ -317,8 +346,8 @@ mod tests {
                 .snapshots()
                 .keys()
                 .flat_map(|c| eng.debts(c).into_iter().map(move |d| (c.clone(), d)))
-                .filter(|(_, d)| d.shape == AnswerShape::bound_resolution())
-                .filter_map(|(c, d)| who_of(&d.role).map(|w| (c, w)))
+                .filter(|(_, d)| d.shape().is_bound_resolution())
+                .filter_map(|(c, d)| who_of(d.role()).map(|w| (c, w)))
                 .collect();
             let trail = eng.store().read_all().unwrap();
             Self {
@@ -384,9 +413,7 @@ mod tests {
 
     fn owes_bound(eng: &Eng, case: &CaseId) -> bool {
         let debts = eng.debts(case);
-        debts
-            .iter()
-            .any(|d| d.shape == AnswerShape::bound_resolution())
+        debts.iter().any(|d| d.shape().is_bound_resolution())
     }
 
     fn check_bound(before: &Before, w: &World, op: Op, res: &Called, path: &[Op]) {
@@ -482,7 +509,7 @@ mod tests {
         let bound = eng
             .debts(snap.id())
             .iter()
-            .any(|d| d.shape == AnswerShape::bound_resolution());
+            .any(|d| d.shape().is_bound_resolution());
         let closing = snap.state().as_str() == "closing";
         let parent = snap.parent().and_then(|p| all.get(p));
         let parent_is = |phase| parent.is_some_and(|p| p.phase() == phase);
@@ -502,8 +529,17 @@ mod tests {
 
     fn world_labels(eng: &Eng) -> Vec<&'static str> {
         let away = eng.role_availability().values().any(|available| !available);
+        let trail = facts(&eng.store().read_all().unwrap());
+        let delivered = trail.iter().any(|f| matches!(f, Fact::MessageDelivered(_)));
+        let withheld = trail
+            .iter()
+            .any(|f| matches!(f, Fact::MessageWithheld { .. }));
         let cases = eng.snapshots().into_values().flat_map(|c| labels(&c, eng));
-        cases.chain(away.then_some("owner away")).collect()
+        cases
+            .chain(away.then_some("owner away"))
+            .chain(delivered.then_some("message delivered"))
+            .chain(withheld.then_some("message withheld"))
+            .collect()
     }
 
     fn expand(path: &[Op], seen: &HashSet<u64>) -> Vec<Found> {
@@ -589,7 +625,15 @@ mod tests {
     #[test]
     fn every_call_sequence_keeps_the_engine_promises() {
         let search = explore(SHALLOW);
-        assert_reached(&search, &["bound debt", "cancelled parent of a child"]);
+        assert_reached(
+            &search,
+            &[
+                "bound debt",
+                "cancelled parent of a child",
+                "message delivered",
+                "message withheld",
+            ],
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{
     AwaitedCheck, CaseSnapshot, Engine, EngineError, ReplayedWorld, replay_from_store,
 };
+use telar_core::protocol::InstallationSpec;
 use telar_core::protocol::{
     CaseId, DataMap, FieldProblem, NamespacedName, RoleName, ValidatorRegistry, canonicalize_json,
     data_map_to_value,
@@ -22,7 +23,7 @@ use telar_core::protocol::{
 use telar_core::trail::{
     Entry, ExtensionObservation, ExtensionOutcome, ExtensionPoint, StepIndex, TrailStore,
 };
-use telar_core::world::ManualClock;
+use telar_core::world::{ManualClock, SendGate};
 use telar_powers::files::FilesPower;
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -257,26 +258,46 @@ struct StepCtx<'a, 'b> {
     scenario_config: Option<&'a Value>,
 }
 
-fn attach_send_gate(
-    engine: &mut Engine<SqliteTrailStore, ManualClock>,
+fn build_send_gate(
+    spec: &InstallationSpec,
     plugins: Option<&PluginSet<'_>>,
 ) -> Result<Option<StdioSendGate>, ScenarioOutcome> {
-    let Some(send_hook) = engine.cases_spec().hooks().send.clone() else {
+    let Some(send_hook) = spec.cases().hooks().send.clone() else {
         return Ok(None);
     };
-    let set = plugins.ok_or_else(|| ScenarioOutcome::Failed {
-        failures: vec![ScenarioFailure::new(
-            0,
-            "send_hook",
-            format!("hooks.send ({send_hook}) requires a configured plugin"),
-        )],
+    let fail = |message: String| ScenarioOutcome::Failed {
+        failures: vec![ScenarioFailure::new(0, "send_hook", message)],
+    };
+    let set = plugins.ok_or_else(|| {
+        fail(format!(
+            "hooks.send ({send_hook}) requires a configured plugin"
+        ))
     })?;
-    let gate =
-        StdioSendGate::from_plugin_set(send_hook, set).map_err(|err| ScenarioOutcome::Failed {
-            failures: vec![ScenarioFailure::new(0, "send_hook", err.to_string())],
-        })?;
-    engine.set_send_gate(Box::new(gate.clone()));
-    Ok(Some(gate))
+    StdioSendGate::from_plugin_set(send_hook, set)
+        .map(Some)
+        .map_err(|err| fail(err.to_string()))
+}
+
+fn new_engine(
+    scenario: &LoadedScenario,
+    store: SqliteTrailStore,
+    validators: ValidatorRegistry,
+    send_gate: Option<&StdioSendGate>,
+) -> Result<Engine<SqliteTrailStore, ManualClock>, ScenarioOutcome> {
+    let gate = send_gate.cloned().map(|gate| {
+        let boxed: Box<dyn SendGate> = Box::new(gate);
+        boxed
+    });
+    Engine::new(
+        scenario.spec.clone(),
+        store,
+        ManualClock::new(scenario.world.clock_start),
+        validators,
+        gate,
+    )
+    .map_err(|err| ScenarioOutcome::Failed {
+        failures: vec![ScenarioFailure::new(0, "engine.init", err.to_string())],
+    })
 }
 
 fn shutdown_hosts(
@@ -302,16 +323,8 @@ fn execute_steps(
     validators: ValidatorRegistry,
     plugins: Option<&PluginSet<'_>>,
 ) -> Result<ExecOutput, ScenarioOutcome> {
-    let mut engine = Engine::new(
-        scenario.spec.clone(),
-        store,
-        ManualClock::new(scenario.world.clock_start),
-        validators,
-    )
-    .map_err(|err| ScenarioOutcome::Failed {
-        failures: vec![ScenarioFailure::new(0, "engine.init", err.to_string())],
-    })?;
-    let send_gate = attach_send_gate(&mut engine, plugins)?;
+    let send_gate = build_send_gate(&scenario.spec, plugins)?;
+    let mut engine = new_engine(scenario, store, validators, send_gate.as_ref())?;
     let mut state = StepState {
         aliases: BTreeMap::new(),
         consumed: BTreeMap::new(),

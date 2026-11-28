@@ -55,6 +55,7 @@
         "path": { "type": "string" },
         "kind": { "$ref": "#/$defs/nonEmptyString" },
         "required": { "type": "boolean" },
+        "variant": { "$ref": "#/$defs/nonEmptyString" },
         "description": { "$ref": "#/$defs/nonEmptyString" },
         "examples": { "type": "array" },
         "limits": { "$ref": "#/$defs/limits" },
@@ -67,6 +68,7 @@
       "required": ["shape", "variants", "fields"],
       "properties": {
         "shape": { "$ref": "#/$defs/nonEmptyString" },
+        "tag": { "$ref": "#/$defs/nonEmptyString" },
         "variants": {
           "type": "array",
           "items": { "$ref": "#/$defs/nonEmptyString" }

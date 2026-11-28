@@ -40,11 +40,13 @@ pub struct FieldInstruction {
     pub examples: Vec<ExactJson>,
     pub limits: Limits,
     pub audience: Option<Audience>,
+    pub variant: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instructions {
     pub shape: SchemaName,
+    pub tag: Option<String>,
     pub variants: Vec<String>,
     pub fields: Vec<FieldInstruction>,
 }
@@ -58,6 +60,9 @@ impl Instructions {
             String::from("shape"),
             Value::String(self.shape.as_str().to_owned()),
         );
+        if let Some(tag) = &self.tag {
+            map.insert(String::from("tag"), Value::String(tag.clone()));
+        }
         map.insert(
             String::from("variants"),
             Value::Array(
@@ -80,6 +85,9 @@ fn field_instruction_to_value(field: &FieldInstruction) -> Value {
     );
     map.insert(String::from("kind"), Value::String(field.kind.to_owned()));
     map.insert(String::from("required"), Value::Bool(field.required));
+    if let Some(variant) = &field.variant {
+        map.insert(String::from("variant"), Value::String(variant.clone()));
+    }
     if let Some(desc) = &field.description {
         map.insert(
             String::from("description"),
@@ -145,6 +153,7 @@ pub fn build_instructions(
             collect_struct_fields(&JsonPointer::root(), fields, schemas, &mut out);
             Instructions {
                 shape,
+                tag: None,
                 variants: Vec::new(),
                 fields: out,
             }
@@ -157,6 +166,7 @@ pub fn build_instructions(
         | TypeSchemaKind::Array { .. }
         | TypeSchemaKind::Ref(_) => Instructions {
             shape,
+            tag: None,
             variants: Vec::new(),
             fields: vec![make_instruction(
                 JsonPointer::root(),
@@ -186,10 +196,8 @@ fn build_union_instructions(
     allowed.sort();
     allowed.dedup();
     let mut fields = Vec::new();
-    let mut seen: BTreeSet<JsonPointer> = BTreeSet::new();
     let card = if allowed.len() > 1 {
         let tag_path = JsonPointer::root().child(input.tag);
-        seen.insert(tag_path.clone());
         fields.push(FieldInstruction {
             path: tag_path,
             kind: "enum",
@@ -201,34 +209,30 @@ fn build_union_instructions(
                 ..Limits::default()
             },
             audience: input.ann.audience,
+            variant: None,
         });
         VariantCardinality::Multiple
     } else {
         VariantCardinality::Single
     };
-    append_variant_fields(
-        input.variants,
-        &allowed,
-        schemas,
-        card,
-        (&mut seen, &mut fields),
-    );
+    append_variant_fields(input, &allowed, schemas, card, &mut fields);
     Instructions {
         shape,
+        tag: Some(input.tag.to_owned()),
         variants: allowed,
         fields,
     }
 }
 
 fn append_variant_fields(
-    variants: &BTreeMap<String, TypeSchema>,
+    input: &UnionInstInput<'_>,
     allowed: &[String],
     schemas: &BTreeMap<SchemaName, TypeSchema>,
     card: VariantCardinality,
-    (seen, fields): (&mut BTreeSet<JsonPointer>, &mut Vec<FieldInstruction>),
+    fields: &mut Vec<FieldInstruction>,
 ) {
     for vname in allowed {
-        let Some(vschema) = variants.get(vname) else {
+        let Some(vschema) = input.variants.get(vname) else {
             continue;
         };
         let TypeSchemaKind::Struct { fields: vf, .. } =
@@ -238,11 +242,14 @@ fn append_variant_fields(
         };
         let mut sub = Vec::new();
         collect_struct_fields(&JsonPointer::root(), vf, schemas, &mut sub);
+        let tag_path = JsonPointer::root().child(input.tag);
         for mut item in sub {
-            item.required &= !matches!(card, VariantCardinality::Multiple);
-            if seen.insert(item.path.clone()) {
-                fields.push(item);
+            match card {
+                VariantCardinality::Multiple if item.path == tag_path => continue,
+                VariantCardinality::Multiple => item.variant = Some(vname.clone()),
+                VariantCardinality::Single => {}
             }
+            fields.push(item);
         }
     }
 }
@@ -320,6 +327,7 @@ fn make_instruction(
         examples: ann.examples,
         limits: limits_for_kind(&schema.kind),
         audience: ann.audience,
+        variant: None,
     }
 }
 

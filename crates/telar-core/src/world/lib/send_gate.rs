@@ -12,6 +12,8 @@ pub enum GateError {
     Failed { message: String },
     #[error("malformed send gate verdict: {message}")]
     MalformedVerdict { message: String },
+    #[error("{message}")]
+    PluginRequired { message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,13 +204,4 @@ impl SendVerdict {
 
 pub trait SendGate {
     fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError>;
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct AllowAll;
-
-impl SendGate for AllowAll {
-    fn decide(&mut self, _input: &SendInput) -> Result<SendVerdict, GateError> {
-        Ok(SendVerdict::Allow)
-    }
 }

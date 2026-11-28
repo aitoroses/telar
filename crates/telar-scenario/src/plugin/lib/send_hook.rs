@@ -133,21 +133,38 @@ impl StdioSendGate {
     pub fn from_plugin_set(
         hook: NamespacedName,
         plugins: &PluginSet<'_>,
-    ) -> Result<Self, PluginError> {
-        let (process, command) =
-            plugins
-                .command_for(hook.namespace())
-                .ok_or_else(|| PluginError::NotConfigured {
-                    namespace: hook.namespace().as_str().to_owned(),
-                })?;
+    ) -> Result<Self, GateError> {
+        let prefix = format!(
+            "hooks.send ({hook}) requires --plugin {}",
+            hook.namespace().as_str()
+        );
+        let required = |detail: String| GateError::PluginRequired {
+            message: format!("{prefix}: {detail}"),
+        };
+        let point = ExtensionPoint::Hook(hook.clone());
+        let (process, command) = plugins
+            .command_for(hook.namespace())
+            .ok_or_else(|| required(String::from("no plugin is configured for it")))?;
+        let mut inner = SendHookInner {
+            hook,
+            process,
+            command,
+            live: None,
+            call_timeout: DEFAULT_CALL_TIMEOUT,
+        };
+        let fills = inner
+            .ensure_started()
+            .map_err(|err| GateError::Failed {
+                message: err.to_string(),
+            })?
+            .declared
+            .fills()
+            .contains(&point);
+        if !fills {
+            return Err(required(format!("the plugin does not fill {point}")));
+        }
         Ok(Self {
-            inner: Rc::new(RefCell::new(SendHookInner {
-                hook,
-                process,
-                command,
-                live: None,
-                call_timeout: DEFAULT_CALL_TIMEOUT,
-            })),
+            inner: Rc::new(RefCell::new(inner)),
         })
     }
 
