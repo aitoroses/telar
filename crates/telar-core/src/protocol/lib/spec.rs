@@ -1,4 +1,4 @@
-use super::admit::{admit_cases_json, admit_installation_exact};
+use super::admit::{Admit, admit_cases_json, admit_installation_exact};
 use super::ids::{
     ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, MessageKindName, ProtocolName,
     RoleName, RosterHash, SchemaName, SpecHash, StateName, StepName,
@@ -487,7 +487,7 @@ impl AdmittedRoleAnswerShape {
 }
 
 pub type RoleAnswerShapeMap = BTreeMap<(StateName, RoleName), AdmittedRoleAnswerShape>;
-pub(super) type ProtocolAdmission = (RoleAnswerShapeMap, BTreeSet<BoundKey>);
+pub(super) type ProtocolAdmission = (RoleAnswerShapeMap, BTreeSet<(BoundKey, StateName)>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolSpec {
@@ -503,7 +503,7 @@ pub struct ProtocolSpec {
     pub bounds: BTreeMap<BoundName, BoundSpec>,
     pub steps: Vec<StepSpec>,
     pub role_answer_shapes: RoleAnswerShapeMap,
-    pub linked_bounds: BTreeSet<BoundKey>,
+    pub linked_bounds: BTreeSet<(BoundKey, StateName)>,
 }
 
 impl ProtocolSpec {
@@ -513,8 +513,8 @@ impl ProtocolSpec {
     }
 
     #[must_use]
-    pub fn is_bound_linked(&self, key: &BoundKey) -> bool {
-        self.linked_bounds.contains(key)
+    pub fn is_bound_linked(&self, key: &BoundKey, state: &StateName) -> bool {
+        self.linked_bounds.contains(&(key.clone(), state.clone()))
     }
 
     #[must_use]
@@ -791,7 +791,7 @@ impl StoredInstallationSpec {
     }
 
     pub fn admit(self) -> Result<InstallationSpec, Vec<SpecProblem>> {
-        admit_installation_exact(&self.exact, &self.raw)
+        admit_installation_exact(&self.exact, &self.raw, Admit::Installation)
     }
 
     #[must_use]

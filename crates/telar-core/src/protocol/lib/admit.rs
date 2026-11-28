@@ -7,6 +7,12 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Admit {
+    Installation,
+    PinnedArtifact,
+}
+
 const SPEC_SCHEMA_JSON: &str = include_str!("../../../../../docs/design/telar.spec.v1.schema.json");
 static SPEC_SCHEMA: OnceLock<ExactJson> = OnceLock::new();
 
@@ -45,14 +51,17 @@ pub(super) fn admit_cases_json(raw: &str) -> Result<CasesSpec, Vec<SpecProblem>>
     ]);
     wrapped.insert(String::from("roster"), ExactJson::Object(roster));
     let full = ExactJson::Object(wrapped);
-    Ok(admit_installation_exact(&full, &full.to_value())?
-        .cases()
-        .clone())
+    Ok(
+        admit_installation_exact(&full, &full.to_value(), Admit::PinnedArtifact)?
+            .cases()
+            .clone(),
+    )
 }
 
 pub(super) fn admit_installation_exact(
     exact: &ExactJson,
     value: &Value,
+    admit: Admit,
 ) -> Result<InstallationSpec, Vec<SpecProblem>> {
     let schema = spec_schema_value().map_err(json_err)?;
     let shape_errs = validate_json_schema(schema, &[], exact);
@@ -78,6 +87,9 @@ pub(super) fn admit_installation_exact(
     let (mut cases, roster) = convert_raw_spec(raw, exact, hashes)?;
     let mut problems = Vec::new();
     super::admit_verify::verify_semantics(&mut cases, &roster, &mut problems);
+    if admit == Admit::Installation {
+        super::admit_verify::verify_linked_remedies(&cases, &mut problems);
+    }
     if !problems.is_empty() {
         return Err(problems);
     }
