@@ -246,7 +246,8 @@ fn check_step_bound<S: TrailStore, C: Clock>(
     if !locked && count < limit.get() {
         return Ok(());
     }
-    let entries = if !locked && rec.pending_bound.is_none() {
+    let reached = rec.reached_bounds.contains(&key);
+    let entries = if !locked && !reached && rec.pending_bound.is_none() {
         let mut staged = engine.begin_batch();
         let fact = Fact::BoundLimitReached {
             case_id: case_id.clone(),
@@ -359,11 +360,17 @@ fn ended_children_blocking(table: &CaseTable, rec: &CaseRecord, step: &StepSpec)
                 NeedSpec::Children {
                     protocol,
                     condition: ChildrenCondition::Ended,
+                    filter,
                     allow_empty,
                 } if !children_need_met(
                     table,
                     rec,
-                    (protocol.as_ref(), &ChildrenCondition::Ended, *allow_empty),
+                    (
+                        protocol.as_ref(),
+                        &ChildrenCondition::Ended,
+                        filter.as_ref(),
+                        *allow_empty,
+                    ),
                 )
             )
         })
