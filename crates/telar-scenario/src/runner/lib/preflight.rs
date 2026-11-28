@@ -1,10 +1,11 @@
-use crate::loader::{LoadedScenario, ScenarioInput, ScenarioStep, StepExpect};
+use crate::loader::{LoadedScenario, ScenarioInput, ScenarioStep, StepExpect, ValidationIssue};
 use std::collections::{BTreeMap, BTreeSet};
+use telar_core::protocol::DataMap;
 use telar_core::protocol::{
     ArgValue, CasesSpec, CheckKind, EffectSpec, Namespace, NeedSpec, ProtocolName, ProtocolSpec,
     TypeSchema, ValidatorRegistry,
 };
-use telar_core::world::EvaluatorRegistry;
+use telar_core::world::{CheckEvaluator, EvaluatorRegistry};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsupportedFeature {
@@ -54,6 +55,62 @@ pub fn preflight(
         preflight_step(idx, step, plugin_namespaces, &mut out);
     }
     out
+}
+
+#[must_use]
+pub fn admit_check_literals(
+    cases: &CasesSpec,
+    evaluators: &EvaluatorRegistry,
+) -> Vec<ValidationIssue> {
+    let mut out = Vec::new();
+    for (pname, proto) in cases.protocols() {
+        for (idx, step) in proto.steps.iter().enumerate() {
+            let base = format!("spec.protocols.{pname}.steps[{idx}].needs");
+            admit_need_literals((cases, evaluators), &step.needs, &base, &mut out);
+        }
+    }
+    out
+}
+
+fn admit_need_literals(
+    (cases, evaluators): (&CasesSpec, &EvaluatorRegistry),
+    needs: &[NeedSpec],
+    base: &str,
+    out: &mut Vec<ValidationIssue>,
+) {
+    for (idx, need) in needs.iter().enumerate() {
+        let npath = format!("{base}[{idx}]");
+        match need {
+            NeedSpec::Check { check, args } => {
+                let Some(CheckKind::Computed(evaluator)) =
+                    cases.checks().get(check).map(|d| &d.kind)
+                else {
+                    continue;
+                };
+                let literals: DataMap = args
+                    .iter()
+                    .filter_map(|(k, a)| match a {
+                        ArgValue::Literal(v) => Some((k.clone(), v.clone())),
+                        ArgValue::Field(_)
+                        | ArgValue::Answer(_)
+                        | ArgValue::Seat(_)
+                        | ArgValue::Cause(_) => None,
+                    })
+                    .collect();
+                if let Err(message) = evaluators.admit_literals(evaluator, &literals) {
+                    out.push(ValidationIssue::new(&format!("{npath}.args"), message));
+                }
+            }
+            NeedSpec::Any { of } => {
+                admit_need_literals((cases, evaluators), of, &format!("{npath}.of"), out);
+            }
+            NeedSpec::Answer { .. }
+            | NeedSpec::Authorization(_)
+            | NeedSpec::Children { .. }
+            | NeedSpec::Message { .. }
+            | NeedSpec::BoundReached { .. } => {}
+        }
+    }
 }
 
 fn preflight_spec(
