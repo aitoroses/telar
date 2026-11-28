@@ -8,13 +8,12 @@ pub use self::types::{
 };
 
 use self::steps::{join, parse_steps};
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use telar_core::protocol::{
     ExactJson, InstallationSpec, PatternMatcher, StoredInstallationSpec, is_identifier,
-    parse_exact_json, parse_strict_json, spec_schema_value, validate_json_schema_with_patterns,
+    parse_exact_json, spec_schema_value, validate_json_schema_with_patterns,
 };
 use telar_core::world::TimestampMs;
 use telar_powers::files::FilesPower;
@@ -22,7 +21,7 @@ use telar_powers::files::FilesPower;
 const DEFAULT_CLOCK_START: &str = "2026-01-01T00:00:00Z";
 const SCENARIO_SCHEMA_JSON: &str =
     include_str!("../../../../../docs/design/telar.scenario.v1.schema.json");
-static SCENARIO_SCHEMA: OnceLock<Value> = OnceLock::new();
+static SCENARIO_SCHEMA: OnceLock<ExactJson> = OnceLock::new();
 
 fn is_scenario_id(v: &str) -> bool {
     let mut b = v.bytes();
@@ -113,7 +112,7 @@ fn validate_scenario_shape(value: &ExactJson) -> Result<(), Vec<ValidationIssue>
     let sc = if let Some(v) = SCENARIO_SCHEMA.get() {
         v
     } else {
-        let p = parse_strict_json(SCENARIO_SCHEMA_JSON).map_err(|e| err_one("", e.to_string()))?;
+        let p = parse_exact_json(SCENARIO_SCHEMA_JSON).map_err(|e| err_one("", e.to_string()))?;
         SCENARIO_SCHEMA.get_or_init(|| p)
     };
     let spec_sc = spec_schema_value().map_err(|e| err_one("", e))?;

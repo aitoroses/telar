@@ -19,7 +19,7 @@ pub use self::jcs::{
     parse_strict_json, sha256_hex,
 };
 pub use self::json_schema::{
-    JsonInteger, JsonSchemaError, PatternMatcher, json_integer_u64, validate_json_schema,
+    JsonInteger, JsonSchemaError, PatternMatcher, validate_json_schema,
     validate_json_schema_with_patterns,
 };
 pub use self::schema::{
