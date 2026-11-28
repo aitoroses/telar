@@ -248,6 +248,12 @@ impl fmt::Display for NamespacedName {
     }
 }
 
+impl<'de> Deserialize<'de> for NamespacedName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(String::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
 branded_hash!(CasesHash);
 branded_hash!(RosterHash);
 branded_hash!(SpecHash);

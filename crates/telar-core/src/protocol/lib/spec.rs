@@ -2,8 +2,8 @@ use super::admit::{Admit, admit_cases_json, admit_installation_exact};
 use super::admit_computed::deciding_states;
 use super::computed::{CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel};
 use super::ids::{
-    ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, MessageKindName, ProtocolName,
-    RoleName, RosterHash, SchemaName, SpecHash, StateName, StepName,
+    ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, MessageKindName, NamespacedName,
+    ProtocolName, RoleName, RosterHash, SchemaName, SpecHash, StateName, StepName,
 };
 use super::jcs::{ExactJson, JsonInteger, parse_exact_json};
 use super::schema::{DataMap, TypeSchema};
@@ -632,6 +632,12 @@ pub struct RosterSpec {
     pub roster_hash: RosterHash,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HooksDecl {
+    pub send: Option<NamespacedName>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CasesSpec {
     name: String,
@@ -645,6 +651,7 @@ pub struct CasesSpec {
     messages: BTreeMap<MessageKindName, MessageDecl>,
     root: ProtocolName,
     protocols: BTreeMap<ProtocolName, ProtocolSpec>,
+    hooks: HooksDecl,
     canonical_cases_json: String,
     cases_hash: CasesHash,
 }
@@ -661,6 +668,7 @@ pub(super) struct CasesSpecParts {
     pub messages: BTreeMap<MessageKindName, MessageDecl>,
     pub root: ProtocolName,
     pub protocols: BTreeMap<ProtocolName, ProtocolSpec>,
+    pub hooks: HooksDecl,
     pub canonical_cases_json: String,
     pub cases_hash: CasesHash,
 }
@@ -682,6 +690,7 @@ impl CasesSpec {
             messages: parts.messages,
             root: parts.root,
             protocols: parts.protocols,
+            hooks: parts.hooks,
             canonical_cases_json: parts.canonical_cases_json,
             cases_hash: parts.cases_hash,
         }
@@ -767,6 +776,11 @@ impl CasesSpec {
     #[must_use]
     pub const fn protocols(&self) -> &BTreeMap<ProtocolName, ProtocolSpec> {
         &self.protocols
+    }
+
+    #[must_use]
+    pub const fn hooks(&self) -> &HooksDecl {
+        &self.hooks
     }
 
     #[must_use]

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use telar_core::protocol::DataMap;
 use telar_core::protocol::{
     ArgValue, CasesSpec, CheckDecl, CheckId, CheckKind, EffectSpec, EvaluatorId, Namespace,
-    NeedSpec, ProtocolName, ProtocolSpec, TypeSchema, ValidatorRegistry,
+    NeedSpec, ProtocolName, ProtocolSpec, TypeSchema, TypeSchemaKind, ValidatorRegistry,
 };
 use telar_core::world::{CheckEvaluator, EvaluatorRegistry};
 
@@ -124,6 +124,13 @@ fn preflight_spec(
 ) {
     for (name, schema) in cases.schemas() {
         collect_unregistered_validators(schema, &format!("spec.schemas.{name}"), validators, out);
+    }
+    if let Some(send_hook) = &cases.hooks().send {
+        out.push(UnsupportedFeature::new(
+            "spec.hooks.send",
+            format!("hook:{send_hook}"),
+            format!("hooks.send ({send_hook}) is not yet supported"),
+        ));
     }
     for (check_id, decl) in cases.checks() {
         if let CheckKind::Computed(evaluator) = &decl.kind
@@ -252,10 +259,21 @@ fn collect_unregistered_validators(
     validators: &ValidatorRegistry,
     out: &mut Vec<UnsupportedFeature>,
 ) {
-    match schema {
-        TypeSchema::Struct { fields, validator } => {
+    match &schema.kind {
+        TypeSchemaKind::String { validator, .. } => {
             if let Some(id) = validator
-                && !validators.contains(id)
+                && !validators.contains(id.as_str())
+            {
+                out.push(UnsupportedFeature::new(
+                    format!("{path}.validator"),
+                    format!("validator:{id}"),
+                    format!("validator {id} is not registered"),
+                ));
+            }
+        }
+        TypeSchemaKind::Struct { fields, validator } => {
+            if let Some(id) = validator
+                && !validators.contains(id.as_str())
             {
                 out.push(UnsupportedFeature::new(
                     format!("{path}.validator"),
@@ -272,10 +290,10 @@ fn collect_unregistered_validators(
                 );
             }
         }
-        TypeSchema::Array { item, .. } => {
+        TypeSchemaKind::Array { item, .. } => {
             collect_unregistered_validators(item, &format!("{path}.item"), validators, out);
         }
-        TypeSchema::Union { variants, .. } => {
+        TypeSchemaKind::Union { variants, .. } => {
             for (vname, vschema) in variants {
                 collect_unregistered_validators(
                     vschema,
@@ -285,12 +303,11 @@ fn collect_unregistered_validators(
                 );
             }
         }
-        TypeSchema::String { .. }
-        | TypeSchema::Number { .. }
-        | TypeSchema::Boolean { .. }
-        | TypeSchema::Literal(_)
-        | TypeSchema::Enum { .. }
-        | TypeSchema::Ref(_) => {}
+        TypeSchemaKind::Number { .. }
+        | TypeSchemaKind::Boolean { .. }
+        | TypeSchemaKind::Literal(_)
+        | TypeSchemaKind::Enum { .. }
+        | TypeSchemaKind::Ref(_) => {}
     }
 }
 

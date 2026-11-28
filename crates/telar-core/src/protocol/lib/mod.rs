@@ -29,16 +29,17 @@ pub use self::json_schema::{
     validate_json_schema_with_patterns,
 };
 pub use self::schema::{
-    DataMap, FieldSchema, LiteralValue, TypeSchema, ValidatorRegistry, ValueError, ValueValidator,
-    data_map_to_value, validate_data_map, validate_value,
+    Audience, DataMap, FieldSchema, LiteralValue, MaxLength, TypeAnnotations, TypeSchema,
+    TypeSchemaKind, ValidatorRegistry, ValueError, ValueValidator, data_map_to_value,
+    validate_data_map, validate_value,
 };
 pub use self::spec::{
     AckDecl, ActionDecl, AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundByField,
     BoundKey, BoundLimit, BoundSpec, CasesSpec, CheckDecl, ChildFilter, ChildrenCondition,
     ClassDecl, DelegationDecl, EffectSpec, EffortLevel, EngineManagedFieldPolicy,
-    FallbackSeatBinding, FinalStateName, InstallationSpec, ManagedFieldSource, MessageDecl,
-    NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap, RosterSpec,
-    SeatBinding, SpecProblem, SpecProblemKind, SpecVersion, StepBound, StepSpec,
+    FallbackSeatBinding, FinalStateName, HooksDecl, InstallationSpec, ManagedFieldSource,
+    MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
+    RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, SpecVersion, StepBound, StepSpec,
     StoredInstallationSpec, ViewKind, ViewPolicy,
 };
 pub use self::template::ParsedTemplate;

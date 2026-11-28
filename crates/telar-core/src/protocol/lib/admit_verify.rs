@@ -4,7 +4,8 @@ use super::ids::{
 };
 use super::jcs::ExactJson;
 use super::schema::{
-    FieldSchema, TypeSchema, ValidatorRegistry, find_schema_ref_issues, validate_value,
+    FieldSchema, TypeSchema, TypeSchemaKind, ValidatorRegistry, find_schema_ref_issues,
+    validate_value,
 };
 use super::spec::{
     AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundKey, CasesSpec, ChildFilter,
@@ -228,13 +229,13 @@ fn compile_message_template(
 ) -> Option<ParsedTemplate> {
     let mut cur = schemas.get(&msg.payload_schema)?;
     let mut seen = BTreeSet::new();
-    while let TypeSchema::Ref(name) = cur {
+    while let TypeSchemaKind::Ref(name) = &cur.kind {
         if !seen.insert(name) {
             return None;
         }
         cur = schemas.get(name)?;
     }
-    let TypeSchema::Struct { fields, .. } = cur else {
+    let TypeSchemaKind::Struct { fields, .. } = &cur.kind else {
         problems.push(SpecProblem::new(
             &format!("messages.{mid}.payload"),
             "message payload must be struct",
@@ -840,7 +841,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
     }
     fn resolve(&self, mut cur: &'a TypeSchema) -> Option<&'a TypeSchema> {
         let mut seen = BTreeSet::new();
-        while let TypeSchema::Ref(name) = cur {
+        while let TypeSchemaKind::Ref(name) = &cur.kind {
             if !seen.insert(name) {
                 return None;
             }
@@ -852,7 +853,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
         self.cases.schemas().get(name).and_then(|s| self.resolve(s))
     }
     fn struct_fields(&self, name: &SchemaName) -> Option<&'a FieldMap> {
-        if let TypeSchema::Struct { fields, .. } = self.resolve_name(name)? {
+        if let TypeSchemaKind::Struct { fields, .. } = &self.resolve_name(name)?.kind {
             Some(fields)
         } else {
             None
@@ -863,8 +864,9 @@ impl<'a, 'b> Verifier<'a, 'b> {
             return self.unknown(p, format!("unknown field {f:?}"));
         };
         let ok = matches!(
-            (self.resolve(&fs.schema), kind),
-            (Some(TypeSchema::String { .. }), _) | (Some(TypeSchema::Enum { .. }), StrKind::OrEnum)
+            (self.resolve(&fs.schema).map(|s| &s.kind), kind),
+            (Some(TypeSchemaKind::String { .. }), _)
+                | (Some(TypeSchemaKind::Enum { .. }), StrKind::OrEnum)
         );
         if !ok {
             self.viol(p, format!("field {f:?} must resolve to string"));
@@ -1035,33 +1037,33 @@ impl<'a, 'b> Verifier<'a, 'b> {
         let (Some(ra), Some(rb)) = (self.resolve(a), self.resolve(b)) else {
             return false;
         };
-        match (ra, rb) {
+        match (&ra.kind, &rb.kind) {
             (
-                TypeSchema::Array {
+                TypeSchemaKind::Array {
                     item: ia,
                     non_empty: na,
                 },
-                TypeSchema::Array {
+                TypeSchemaKind::Array {
                     item: ib,
                     non_empty: nb,
                 },
             ) => na == nb && self.schemas_equal(ia, ib),
             (
-                TypeSchema::Struct {
+                TypeSchemaKind::Struct {
                     fields: fa,
                     validator: va,
                 },
-                TypeSchema::Struct {
+                TypeSchemaKind::Struct {
                     fields: fb,
                     validator: vb,
                 },
             ) => va == vb && self.field_maps_equal(fa, fb),
             (
-                TypeSchema::Union {
+                TypeSchemaKind::Union {
                     tag: ta,
                     variants: va,
                 },
-                TypeSchema::Union {
+                TypeSchemaKind::Union {
                     tag: tb,
                     variants: vb,
                 },
@@ -1254,7 +1256,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
         let Some(res) = self.resolve_name(shape) else {
             return;
         };
-        let TypeSchema::Union { variants: uv, .. } = res else {
+        let TypeSchemaKind::Union { variants: uv, .. } = &res.kind else {
             return self.viol(
                 &format!("{np}.variants"),
                 format!("variants need union {shape}"),
@@ -1298,7 +1300,9 @@ impl<'a, 'b> Verifier<'a, 'b> {
         shapes
             .into_iter()
             .map(|(k, a)| {
-                let tag = if let Some(TypeSchema::Union { tag, .. }) = self.resolve_name(&a.shape) {
+                let tag = if let Some(TypeSchemaKind::Union { tag, .. }) =
+                    self.resolve_name(&a.shape).map(|s| &s.kind)
+                {
                     Some(tag.clone())
                 } else {
                     None
@@ -1337,7 +1341,9 @@ impl<'a, 'b> Verifier<'a, 'b> {
             return self.unknown(&tp, format!("unknown targetField {t:?}"));
         };
         let elem = if mode == RecordMode::Append {
-            if let Some(TypeSchema::Array { item, .. }) = self.resolve(&tf.schema) {
+            if let Some(TypeSchemaKind::Array { item, .. }) =
+                self.resolve(&tf.schema).map(|s| &s.kind)
+            {
                 Some(item.as_ref())
             } else {
                 self.viol(&tp, format!("{t:?} must be array"));
@@ -1354,7 +1360,8 @@ impl<'a, 'b> Verifier<'a, 'b> {
             RecordDataSource::ValueMap(map) => {
                 let vp = format!("{ep}.valueMap");
                 self.verify_args(ctx, map, &vp);
-                if let Some(TypeSchema::Struct { fields, .. }) = elem.and_then(|s| self.resolve(s))
+                if let Some(TypeSchemaKind::Struct { fields, .. }) =
+                    elem.and_then(|s| self.resolve(s)).map(|s| &s.kind)
                 {
                     self.verify_map_struct(map, fields, &vp);
                 }
@@ -1469,13 +1476,13 @@ impl<'a, 'b> Verifier<'a, 'b> {
         let Some(res) = self.resolve_name(shape) else {
             return;
         };
-        if let TypeSchema::Struct { fields, .. } = res {
+        if let TypeSchemaKind::Struct { fields, .. } = &res.kind {
             if !fields.contains_key(field) {
                 self.unknown(p, format!("unknown answer field {field:?} on {shape}"));
             }
             return;
         }
-        let TypeSchema::Union { variants: uv, .. } = res else {
+        let TypeSchemaKind::Union { variants: uv, .. } = &res.kind else {
             return;
         };
         let sel: Vec<&str> = vars.map_or_else(
@@ -1483,7 +1490,8 @@ impl<'a, 'b> Verifier<'a, 'b> {
             |l| l.iter().map(String::as_str).collect(),
         );
         for v in sel {
-            if let Some(TypeSchema::Struct { fields, .. }) = uv.get(v).and_then(|s| self.resolve(s))
+            if let Some(TypeSchemaKind::Struct { fields, .. }) =
+                uv.get(v).and_then(|s| self.resolve(s)).map(|s| &s.kind)
                 && !fields.contains_key(field)
             {
                 self.unknown(p, format!("unknown answer field {field:?} on variant {v}"));
