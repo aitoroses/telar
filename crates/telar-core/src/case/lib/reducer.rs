@@ -2,8 +2,8 @@ use super::effects::{
     OpenDataProblem, admit_external_open_data, authorize_seat, resolve_effective_bounds,
 };
 use super::steps::{
-    apply_bound_limit, apply_bound_resolved, apply_child_ended, apply_data_recorded,
-    verify_child_effect_open, verify_step_effect_message,
+    NeedInputs, apply_bound_limit, apply_bound_resolved, apply_child_ended, apply_data_recorded,
+    select_message_step, step_bound_blocked, verify_child_effect_open, verify_step_effect_message,
 };
 use super::{
     BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseSnapshot, CaseTable,
@@ -465,13 +465,40 @@ fn apply_message_recorded(
     if table.batch_messages.contains_key(case_id) {
         return Err(inv_msg(case_id, "duplicate unconsumed message in batch"));
     }
-    table.batch_messages.insert(
-        case_id.clone(),
-        BatchMessage {
-            from_role: from_role.clone(),
-            message_kind: message_kind.clone(),
-        },
-    );
+    let batch_msg = BatchMessage {
+        from_role: from_role.clone(),
+        message_kind: message_kind.clone(),
+    };
+    verify_message_not_bound_blocked(table, spec, case_id, &batch_msg)?;
+    table.batch_messages.insert(case_id.clone(), batch_msg);
+    Ok(())
+}
+
+fn verify_message_not_bound_blocked(
+    table: &CaseTable,
+    spec: &CasesSpec,
+    case_id: &CaseId,
+    msg: &BatchMessage,
+) -> Result<(), ReplayError> {
+    let Some(rec) = table.cases.get(case_id) else {
+        return Ok(());
+    };
+    if rec.pending_bound.is_some() {
+        return Ok(());
+    }
+    let proto = proto_for(spec, &rec.snapshot.protocol)?;
+    let inputs = NeedInputs {
+        message: Some(msg),
+        ..NeedInputs::default()
+    };
+    if let Some(step) = select_message_step(table, proto, rec, inputs)
+        && step_bound_blocked(rec, step)
+    {
+        return Err(ReplayError::InvalidBound {
+            case_id: case_id.as_str().to_owned(),
+            reason: format!("message selects bound-blocked step {}", step.name),
+        });
+    }
     Ok(())
 }
 

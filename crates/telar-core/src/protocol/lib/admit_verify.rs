@@ -832,11 +832,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
         }
     }
     fn verify_auth_pinned(&mut self, ctx: &StepCtx<'_>, target: &AuthorizationTarget, np: &str) {
-        let AuthorizationTarget::FromCaseField {
-            field: f,
-            allowed_classes: allow,
-        } = target
-        else {
+        let AuthorizationTarget::FromCaseField { field: f, .. } = target else {
             return;
         };
         let fp = format!("{np}.classFromCaseField");
@@ -848,13 +844,6 @@ impl<'a, 'b> Verifier<'a, 'b> {
         };
         if pol.allow_from_parent_effect {
             self.viol(&fp, format!("{f:?} cannot allowFromParentEffect"));
-        }
-        if let Some(def) = &pol.default
-            && !def
-                .as_str()
-                .is_some_and(|s| allow.iter().any(|c| c.as_str() == s))
-        {
-            self.viol(&fp, format!("{f:?} default must be an allowed class"));
         }
     }
     fn verify_children(

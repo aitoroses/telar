@@ -1,7 +1,7 @@
 use super::effects::{AuthorizationProof, authorize_seat, resolve_auth_class};
 use super::engine::{Engine, EngineError, StagedBatch};
 use super::reducer::has_open_children;
-use super::steps::{NeedInputs, USED_MSG, children_need_met, eval_step_needs};
+use super::steps::{NeedInputs, children_need_met, eval_step_needs, select_message_step};
 use super::{
     BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable, PendingBound,
     join_display,
@@ -400,12 +400,9 @@ pub(super) fn run_send_message<S: TrailStore, C: Clock>(
         .protocols()
         .get(rec.snapshot.protocol())
         .cloned();
-    let msg_step = rec.pending_bound.is_none().then(|| {
-        proto.as_ref().and_then(|p| {
-            find_message_step(engine.reducer().table(), p, rec, &from_role, message_kind)
-        })
+    let msg_step = proto.as_ref().and_then(|p| {
+        direct_message_step(engine.reducer().table(), p, rec, &from_role, message_kind)
     });
-    let msg_step = msg_step.flatten();
     let visit = rec.snapshot.visit();
     if let (Some(p), Some(step)) = (proto.as_ref(), msg_step.as_ref()) {
         check_step_bound(engine, case_id, p, step)?;
@@ -487,13 +484,16 @@ fn validate_direct_message(
         .map_err(|reason| EngineError::InvalidMessage { reason })
 }
 
-fn find_message_step(
+fn direct_message_step(
     table: &CaseTable,
     proto: &ProtocolSpec,
     rec: &CaseRecord,
     from_role: &RoleName,
     kind: &MessageKindName,
 ) -> Option<StepSpec> {
+    if rec.pending_bound.is_some() {
+        return None;
+    }
     let msg = BatchMessage {
         from_role: Some(from_role.clone()),
         message_kind: kind.clone(),
@@ -502,23 +502,5 @@ fn find_message_step(
         message: Some(&msg),
         ..NeedInputs::default()
     };
-    let mut locked_match = None;
-    for step in proto.steps.iter().filter(|s| {
-        &s.from == rec.snapshot.state() && !(proto.is_final(&s.to) && has_open_children(table, rec))
-    }) {
-        if !matches!(
-            eval_step_needs(proto, step, table, rec.snapshot.id(), inputs),
-            Ok(Some(u)) if u.0 & USED_MSG != 0
-        ) {
-            continue;
-        }
-        if !step
-            .bound_key()
-            .is_some_and(|k| rec.locked_bounds.contains(&k))
-        {
-            return Some(step.clone());
-        }
-        locked_match.get_or_insert_with(|| step.clone());
-    }
-    locked_match
+    select_message_step(table, proto, rec, inputs).cloned()
 }
