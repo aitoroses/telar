@@ -7,13 +7,12 @@ use super::{
 };
 use crate::protocol::{
     AdmittedRoleAnswerShape, AuthorizationTarget, BoundLimit, CaseId, CasesSpec, ChildrenCondition,
-    DataMap, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RecordMode, RoleName,
+    DataMap, ExactJson, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RecordMode, RoleName,
     SchemaName, StateName, StepName, StepSpec, ValidatorRegistry, validate_data_map,
 };
 use crate::trail::{
     BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageOrigin, OpenOrigin,
 };
-use serde_json::{Map, Value};
 use std::collections::VecDeque;
 
 pub(super) const USED_ANS: u8 = 1;
@@ -174,7 +173,7 @@ fn mutate_case_data(
     data: &mut DataMap,
     field: &str,
     mode: RecordMode,
-    value: &Value,
+    value: &ExactJson,
 ) -> Result<(), ReplayError> {
     if mode == RecordMode::Set {
         data.insert(field.to_owned(), value.clone());
@@ -182,8 +181,8 @@ fn mutate_case_data(
     }
     let entry = data
         .entry(field.to_owned())
-        .or_insert_with(|| Value::Array(Vec::new()));
-    let Some(arr) = entry.as_array_mut() else {
+        .or_insert_with(|| ExactJson::Array(Vec::new()));
+    let ExactJson::Array(arr) = entry else {
         return Err(ReplayError::InvalidCaseData {
             case_id: case_id.as_str().to_owned(),
             message: format!("non-array field {field:?}"),
@@ -265,12 +264,7 @@ pub(super) fn apply_bound_resolved(
     let Some(pb) = rec.pending_bound.clone() else {
         return Err(inv_bound(case_id, "no pending bound limit on case"));
     };
-    let obj: Map<String, Value> = ans
-        .payload
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let parsed = BoundResolution::from_value(&Value::Object(obj))
+    let parsed = BoundResolution::from_exact(&ExactJson::Object(ans.payload.clone()))
         .map_err(|e| inv_bound(case_id, e.to_string()))?;
     if &pb.bound != bound
         || &pb.step != step
@@ -611,7 +605,7 @@ fn eval_answer_need(
             .get(&(step_from.clone(), a.role.clone()))
             .and_then(AdmittedRoleAnswerShape::tag)
             .and_then(|tag| a.payload.get(tag))
-            .and_then(Value::as_str)
+            .and_then(ExactJson::as_str)
             .is_some_and(|t| vs.iter().any(|v| v == t))
     });
     let ok = roles.contains(&a.role) && a.shape.as_schema() == Some(shape) && v_ok;

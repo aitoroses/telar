@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use telar_core::case::{CasePhase, CheckOutcome};
 use telar_core::protocol::{
-    CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, MessageKindName, ProtocolName,
-    RoleName, StateName,
+    CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, MessageKindName, NamespacedName,
+    ProtocolName, RoleName, StateName,
 };
 use telar_core::world::TimestampMs;
 
@@ -181,6 +181,12 @@ impl StepCtx<'_> {
                 reason: str_opt(obj, "reason")?.to_owned(),
             }),
             other => {
+                if let Ok(kind) = NamespacedName::new(other) {
+                    return Some(ScenarioInput::Extension {
+                        kind,
+                        payload: raw.to_value(),
+                    });
+                }
                 self.check_deferred_input_refs(other, obj, path);
                 Some(ScenarioInput::Unsupported {
                     kind: other.to_owned(),
@@ -295,7 +301,8 @@ impl StepCtx<'_> {
         });
         let trail = obj_opt(obj, "trail").map(|m| self.parse_trail(m, &join(path, "trail")));
         let world = obj_opt(obj, "world").map(|m| self.parse_world_expect(m, &join(path, "world")));
-        let unsupported_fields = ["debts", "seatDebts", "views", "extensions"]
+        let extensions = self.parse_extensions_expect(obj, path);
+        let unsupported_fields = ["debts", "seatDebts", "views"]
             .into_iter()
             .filter(|k| obj.contains_key(*k))
             .collect();
@@ -306,8 +313,31 @@ impl StepCtx<'_> {
             data,
             trail,
             world,
+            extensions,
             unsupported_fields,
         }
+    }
+
+    fn parse_extensions_expect(
+        &mut self,
+        obj: &Obj,
+        path: &str,
+    ) -> BTreeMap<NamespacedName, Value> {
+        let mut out = BTreeMap::new();
+        let Some(map) = obj_opt(obj, "extensions") else {
+            return out;
+        };
+        let base = join(path, "extensions");
+        for (raw_key, val) in map {
+            let kpath = join(&base, raw_key);
+            let Ok(key) = NamespacedName::new(raw_key) else {
+                self.issue(&kpath, format!("invalid extension key {raw_key:?}"));
+                continue;
+            };
+            self.check_embedded_aliases(val, &kpath);
+            out.insert(key, val.to_value());
+        }
+        out
     }
 
     fn parse_state_entry(
@@ -548,5 +578,6 @@ pub(super) fn parse_steps(
 
 fn extract_data_map(raw: Option<&ExactJson>) -> DataMap {
     raw.and_then(ExactJson::as_object)
-        .map_or_default(|m| m.iter().map(|(k, v)| (k.clone(), v.to_value())).collect())
+        .cloned()
+        .unwrap_or_default()
 }

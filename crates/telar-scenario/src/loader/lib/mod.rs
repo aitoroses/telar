@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use telar_core::protocol::{
     ExactJson, InstallationSpec, PatternMatcher, StoredInstallationSpec, is_identifier,
-    parse_exact_json, parse_strict_json, spec_schema_value, validate_json_schema_with_patterns,
+    parse_exact_json, spec_schema_value, validate_json_schema_with_patterns,
 };
 use telar_core::world::TimestampMs;
 use telar_powers::files::FilesPower;
@@ -22,7 +22,7 @@ use telar_powers::files::FilesPower;
 const DEFAULT_CLOCK_START: &str = "2026-01-01T00:00:00Z";
 const SCENARIO_SCHEMA_JSON: &str =
     include_str!("../../../../../docs/design/telar.scenario.v1.schema.json");
-static SCENARIO_SCHEMA: OnceLock<Value> = OnceLock::new();
+static SCENARIO_SCHEMA: OnceLock<ExactJson> = OnceLock::new();
 
 fn is_scenario_id(v: &str) -> bool {
     let mut b = v.bytes();
@@ -73,6 +73,7 @@ pub fn load_scenario_from_str(
     };
     let mut issues = Vec::new();
     let spec = load_spec_field(obj, files, base_dir, &mut issues);
+    let config = load_config_field(obj, files, base_dir, &mut issues);
     let world = parse_world(obj, &mut issues);
     let steps = obj
         .get("steps")
@@ -103,7 +104,7 @@ pub fn load_scenario_from_str(
         title: str_at("title"),
         stories,
         spec,
-        config: obj.get("config").map(ExactJson::to_value),
+        config,
         world,
         steps,
     })
@@ -113,7 +114,7 @@ fn validate_scenario_shape(value: &ExactJson) -> Result<(), Vec<ValidationIssue>
     let sc = if let Some(v) = SCENARIO_SCHEMA.get() {
         v
     } else {
-        let p = parse_strict_json(SCENARIO_SCHEMA_JSON).map_err(|e| err_one("", e.to_string()))?;
+        let p = parse_exact_json(SCENARIO_SCHEMA_JSON).map_err(|e| err_one("", e.to_string()))?;
         SCENARIO_SCHEMA.get_or_init(|| p)
     };
     let spec_sc = spec_schema_value().map_err(|e| err_one("", e))?;
@@ -130,6 +131,41 @@ fn validate_scenario_shape(value: &ExactJson) -> Result<(), Vec<ValidationIssue>
             .into_iter()
             .map(|e| ValidationIssue::new(&e.path, e.message))
             .collect())
+    }
+}
+
+fn load_config_field(
+    obj: &BTreeMap<String, ExactJson>,
+    files: Option<&FilesPower>,
+    base_dir: &str,
+    issues: &mut Vec<ValidationIssue>,
+) -> Option<Value> {
+    match obj.get("config")? {
+        ExactJson::String(rel) => {
+            let loaded = match (files, join_relative_path(base_dir, rel)) {
+                (None, _) => Err(String::from(
+                    "cannot resolve relative config path without FilesPower",
+                )),
+                (Some(_), None) => Err(format!("invalid relative config path {rel:?}")),
+                (Some(p), Some(r)) => p
+                    .read_to_string(&r)
+                    .map_err(|e| e.to_string())
+                    .and_then(|t| parse_exact_json(&t).map_err(|e| e.to_string())),
+            };
+            let exact = loaded
+                .map_err(|m| issues.push(ValidationIssue::new("config", m)))
+                .ok()?;
+            if exact.as_object().is_none() {
+                issues.push(ValidationIssue::new(
+                    "config",
+                    "relative config file must contain a JSON object",
+                ));
+                return None;
+            }
+            Some(exact.to_value())
+        }
+        v @ ExactJson::Object(_) => Some(v.to_value()),
+        ExactJson::Null | ExactJson::Bool(_) | ExactJson::Number(_) | ExactJson::Array(_) => None,
     }
 }
 

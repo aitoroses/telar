@@ -1,10 +1,8 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use std::collections::BTreeMap;
-    use telar_core::protocol::{
-        ValidatorRegistry, parse_exact_json, parse_strict_json, validate_json_schema,
-    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use telar_core::protocol::{ValidatorRegistry, parse_exact_json, validate_json_schema};
     use telar_scenario::loader::load_scenario_from_str;
     use telar_scenario::matcher::{matches_subset, substitute_aliases};
     use telar_scenario::runner::preflight;
@@ -45,7 +43,7 @@ mod tests {
         }]);
         let loaded =
             load_scenario_from_str(&serde_json::to_string(&scen).unwrap(), None, "").unwrap();
-        let reasons = preflight(&loaded, &ValidatorRegistry::new());
+        let reasons = preflight(&loaded, &ValidatorRegistry::new(), &BTreeSet::new());
         assert!(
             reasons.iter().any(|r| {
                 r.path == "spec.protocols.release.steps[0].needs[0].of[1].args.version"
@@ -61,7 +59,7 @@ mod tests {
         good["world"] = json!({ "checks": { "release.ci-green": { "default": true } } });
         let loaded =
             load_scenario_from_str(&serde_json::to_string(&good).unwrap(), None, "").unwrap();
-        let reasons = preflight(&loaded, &ValidatorRegistry::new());
+        let reasons = preflight(&loaded, &ValidatorRegistry::new(), &BTreeSet::new());
         assert!(reasons.iter().any(|r| r.feature == "world.checks"));
     }
 
@@ -95,22 +93,26 @@ mod tests {
         scen["spec"]["protocols"]["release"]["steps"][0]["bound"] = json!({ "ref": "retries" });
         let loaded =
             load_scenario_from_str(&serde_json::to_string(&scen).unwrap(), None, "").unwrap();
-        let reasons = preflight(&loaded, &ValidatorRegistry::new());
+        let reasons = preflight(&loaded, &ValidatorRegistry::new(), &BTreeSet::new());
         assert!(reasons.iter().any(|r| r.feature == "protocol.bounds"));
         assert!(reasons.iter().any(|r| r.feature == "step.bound"));
     }
 
     #[test]
     fn t5a_pr1_oq2_bound_resolution_parity_and_debt_reason_enum() {
-        let root_schema = parse_strict_json(SCENARIO_SCHEMA_JSON).unwrap();
-        let br_schema = root_schema["$defs"]["boundResolution"].clone();
+        let root_schema = parse_exact_json(SCENARIO_SCHEMA_JSON).unwrap();
+        let br_schema = root_schema
+            .get("$defs")
+            .unwrap()
+            .get("boundResolution")
+            .unwrap();
         let parity = parse_exact_json(BOUND_PARITY_JSON).unwrap();
         for case in parity.get("valid").unwrap().as_array().unwrap() {
-            let errs = validate_json_schema(&br_schema, &[], case.get("payload").unwrap());
+            let errs = validate_json_schema(br_schema, &[], case.get("payload").unwrap());
             assert_eq!(errs, vec![], "case {:?}", case.get("name"));
         }
         for case in parity.get("invalid").unwrap().as_array().unwrap() {
-            let errs = validate_json_schema(&br_schema, &[], case.get("payload").unwrap());
+            let errs = validate_json_schema(br_schema, &[], case.get("payload").unwrap());
             assert!(!errs.is_empty(), "case {:?} should fail", case.get("name"));
         }
 
