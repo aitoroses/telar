@@ -46,7 +46,7 @@ pub(super) fn compute_case_debts(
         return vec![OpenDebt {
             case_id: case_id.clone(),
             role: pb.owner_role.clone(),
-            shape: AnswerShape::BoundResolution,
+            shape: AnswerShape::bound_resolution(),
             variants: Some(vec![String::from("Abort"), String::from("Hold")]),
             reason: Some(DebtReason::BoundReached {
                 step: pb.step.clone(),
@@ -70,10 +70,13 @@ pub(super) fn compute_case_debts(
             ReachableRole::CatchAll => None,
             ReachableRole::Variants(vs) => Some(vs),
         };
+        let Ok(shape) = AnswerShape::schema(admitted.shape().clone()) else {
+            continue;
+        };
         out.push(OpenDebt {
             case_id: case_id.clone(),
             role: role.clone(),
-            shape: AnswerShape::Schema(admitted.shape().clone()),
+            shape,
             variants,
             reason: None,
         });
