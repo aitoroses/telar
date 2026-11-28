@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use telar_core::case::{CasePhase, CheckOutcome};
 use telar_core::protocol::{
-    CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, ProtocolName, RoleName, StateName,
+    CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, MessageKindName, ProtocolName,
+    RoleName, StateName,
 };
 use telar_core::world::TimestampMs;
 
@@ -204,6 +205,7 @@ impl StepCtx<'_> {
                 self.opt_seat(obj, "seat", path);
                 if kind == "message" {
                     self.check_role(obj, "toRole", path);
+                    self.check_id((obj, "messageKind"), path, MessageKindName::new, has_msg);
                 }
             }
             _ => {}
@@ -467,6 +469,10 @@ impl StepCtx<'_> {
         }
         Some(text.to_owned())
     }
+}
+
+fn has_msg(s: &InstallationSpec, id: &MessageKindName) -> bool {
+    s.cases().messages().contains_key(id)
 }
 
 fn reaches_self(start: &str, first: &str, parents: &BTreeMap<&str, &str>) -> bool {
