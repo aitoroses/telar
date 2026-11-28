@@ -18,7 +18,7 @@ use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, Fact, FactId,
     MessageOrigin, OpenOrigin, Provenance, StepIndex, StoreError, TrailStore,
 };
-use crate::world::{CheckEvaluator, Clock, NoEvaluators, TimestampMs};
+use crate::world::{CheckEvaluator, Clock, TimestampMs};
 use core::cell::RefCell;
 use core::slice;
 use std::collections::BTreeMap;
@@ -250,6 +250,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         mut store: S,
         clock: C,
         validators: ValidatorRegistry,
+        evaluators: Box<dyn CheckEvaluator>,
     ) -> Result<Self, EngineError> {
         let now = clock.now_utc_ms();
         store.put_spec_artifact(
@@ -264,19 +265,13 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             store,
             clock,
             validators,
-            evaluators: RefCell::new(Box::new(NoEvaluators)),
+            evaluators: RefCell::new(evaluators),
             reducer,
             next_case: 1,
             next_seat: 1,
             next_batch: 1,
             next_fact: 1,
         })
-    }
-
-    #[must_use]
-    pub fn with_evaluators(mut self, evaluators: Box<dyn CheckEvaluator>) -> Self {
-        self.evaluators = RefCell::new(evaluators);
-        self
     }
 
     pub(super) fn with_selector<R>(

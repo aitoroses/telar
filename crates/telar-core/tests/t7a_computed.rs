@@ -70,9 +70,14 @@ mod tests {
             .admit()
             .unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
-        Engine::new(spec, TestStore::default(), clock, ValidatorRegistry::new())
-            .unwrap()
-            .with_evaluators(Box::new(GreaterThan))
+        Engine::new(
+            spec,
+            TestStore::default(),
+            clock,
+            ValidatorRegistry::new(),
+            Box::new(GreaterThan),
+        )
+        .unwrap()
     }
 
     fn dm(pairs: &[(&str, &str)]) -> DataMap {
@@ -274,9 +279,14 @@ mod tests {
             .admit()
             .unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
-        let mut eng = Engine::new(spec, TestStore::default(), clock, ValidatorRegistry::new())
-            .unwrap()
-            .with_evaluators(Box::new(Counting(Rc::clone(&calls))));
+        let mut eng = Engine::new(
+            spec,
+            TestStore::default(),
+            clock,
+            ValidatorRegistry::new(),
+            Box::new(Counting(Rc::clone(&calls))),
+        )
+        .unwrap();
         let case = eng.open_case(&proto(), data("5")).unwrap().case_id;
         assert_eq!(eng.snapshot(&case).unwrap().state().as_str(), "left");
         assert_eq!(calls.get(), 2);

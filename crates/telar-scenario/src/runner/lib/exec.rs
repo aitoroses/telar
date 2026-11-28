@@ -22,7 +22,7 @@ use telar_core::protocol::{
 use telar_core::trail::{
     Entry, ExtensionObservation, ExtensionOutcome, ExtensionPoint, StepIndex, TrailStore,
 };
-use telar_core::world::ManualClock;
+use telar_core::world::{ManualClock, NoEvaluators};
 use telar_powers::files::FilesPower;
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -244,6 +244,7 @@ fn execute_steps(
         store,
         ManualClock::new(scenario.world.clock_start),
         validators,
+        Box::new(NoEvaluators),
     )
     .map_err(|err| ScenarioOutcome::Failed {
         failures: vec![ScenarioFailure::new(0, "engine.init", err.to_string())],
