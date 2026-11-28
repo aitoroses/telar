@@ -1,6 +1,6 @@
 mod lib;
 
 pub use self::lib::{
-    ReplayDiff, ScenarioFailure, ScenarioOutcome, UnsupportedFeature, preflight,
-    run_loaded_scenario_in_memory, run_loaded_scenario_with_trail,
+    LiveWorld, ReplayDiff, RunOptions, ScenarioFailure, ScenarioOutcome, UnsupportedFeature,
+    compare_replayed_world, preflight, run_loaded_scenario,
 };
