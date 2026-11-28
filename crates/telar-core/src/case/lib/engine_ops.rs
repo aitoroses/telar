@@ -645,7 +645,7 @@ fn validate_direct_message(
         });
     }
     decl.parsed_template
-        .render(payload)
+        .render_with_validators(payload, &decl.payload_schema, spec.schemas(), validators)
         .map_err(|reason| EngineError::InvalidMessage { reason })
 }
 
