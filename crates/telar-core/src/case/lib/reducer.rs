@@ -6,8 +6,8 @@ use super::steps::{
     select_message_step, step_bound_blocked, verify_child_effect_open, verify_step_effect_message,
 };
 use super::{
-    BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseSnapshot, CaseTable,
-    ReplayError, join_display, proto_for, require_pinned_case,
+    BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase, CaseRecord, CaseSnapshot,
+    CaseTable, ReplayError, join_display, proto_for, require_pinned_case,
 };
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ExactJson, JsonInteger, MessageKindName, NonEmptyString,
@@ -56,7 +56,7 @@ pub(super) fn apply_open_t5a(
         scope,
         origin,
         data,
-        links_bounds,
+        ..
     } = fact
     else {
         return Ok(());
@@ -74,12 +74,7 @@ pub(super) fn apply_open_t5a(
         });
     }
     let proto = proto_for(spec, protocol)?;
-    if *links_bounds && !proto.links_bounds() {
-        return Err(ReplayError::InvalidBound {
-            case_id: case_id.as_str().to_owned(),
-            reason: String::from("links_bounds on a protocol without linked bounds"),
-        });
-    }
+    let bound_rule = open_bound_rule(proto, fact)?;
     verify_open_origin(table, proto, fact, spec, validators)?;
     if let Some(pid) = parent {
         verify_and_link_parent(artifacts, table, spec, (case_id, protocol, pid), origin)?;
@@ -99,13 +94,28 @@ pub(super) fn apply_open_t5a(
     };
     table.cases.insert(
         case_id.clone(),
-        CaseRecord::new_open(
-            snapshot,
-            resolve_effective_bounds(proto, data),
-            *links_bounds,
-        ),
+        CaseRecord::new_open(snapshot, resolve_effective_bounds(proto, data), bound_rule),
     );
     Ok(())
+}
+
+fn open_bound_rule(proto: &ProtocolSpec, fact: &Fact) -> Result<BoundRule, ReplayError> {
+    let Fact::CaseOpened {
+        case_id,
+        links_bounds,
+        ..
+    } = fact
+    else {
+        return Ok(BoundRule::PreT8a);
+    };
+    match (*links_bounds, proto.links_bounds()) {
+        (true, true) => Ok(BoundRule::Linked),
+        (false, _) => Ok(BoundRule::PreT8a),
+        (true, false) => Err(ReplayError::InvalidBound {
+            case_id: case_id.as_str().to_owned(),
+            reason: String::from("links_bounds on a protocol without linked bounds"),
+        }),
+    }
 }
 
 fn verify_and_link_parent(

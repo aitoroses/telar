@@ -324,15 +324,21 @@ pub(super) struct CaseRecord {
     pub pending_bound: Option<PendingBound>,
     pub locked_bounds: BTreeSet<BoundKey>,
     pub reached_bounds: BTreeSet<BoundKey>,
-    pub links_bounds: bool,
+    pub bound_rule: BoundRule,
     pub children: BTreeSet<CaseId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoundRule {
+    Linked,
+    PreT8a,
 }
 
 impl CaseRecord {
     pub(super) const fn new_open(
         snapshot: CaseSnapshot,
         effective_bounds: BTreeMap<BoundKey, BoundLimit>,
-        links_bounds: bool,
+        bound_rule: BoundRule,
     ) -> Self {
         Self {
             snapshot,
@@ -342,7 +348,7 @@ impl CaseRecord {
             pending_bound: None,
             locked_bounds: BTreeSet::new(),
             reached_bounds: BTreeSet::new(),
-            links_bounds,
+            bound_rule,
             children: BTreeSet::new(),
         }
     }

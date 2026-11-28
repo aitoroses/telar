@@ -94,14 +94,8 @@ fn reachable_role(
         if !step_reachable_for_debt(proto, step, table, rec) {
             continue;
         }
-        for need in &step.needs {
-            if let NeedSpec::Answer {
-                roles,
-                variants: vs,
-                ..
-            } = need
-                && roles.contains(role)
-            {
+        for (roles, vs) in step.answer_needs() {
+            if roles.contains(role) {
                 reachable = true;
                 match vs {
                     Some(list) => variants.extend(list.iter().cloned()),

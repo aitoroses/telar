@@ -5,8 +5,9 @@ mod tests {
     use serde_json::{Value, json};
     use telar_core::case::{CasePhase, Engine, EngineError, replay_from_store};
     use telar_core::protocol::{
-        CaseId, DataMap, InstallationSpec, ProtocolName, RoleName, SpecProblem, SpecProblemKind,
-        StateName, StoredInstallationSpec, ValidatorRegistry, parse_exact_json, parse_strict_json,
+        CaseId, DataMap, InstallationSpec, JsonInteger, ProtocolName, RoleName, SpecProblem,
+        SpecProblemKind, StateName, StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
+        parse_strict_json,
     };
     use telar_core::seat::{SeatBinding, SeatId};
     use telar_core::trail::{AnswerShape, Fact, StoredProvenance};
@@ -268,6 +269,11 @@ mod tests {
     fn fixture_store(raw: &str) -> TestStore {
         let v: Value = serde_json::from_str(raw).unwrap();
         let text = |e: &Value, k: &str| e[k].as_str().unwrap().to_owned();
+        let int = |n: &Value| {
+            JsonInteger::from_exact(&parse_exact_json(&n.to_string()).unwrap())
+                .unwrap()
+                .as_i64()
+        };
         TestStore {
             artifacts: v["artifacts"]
                 .as_array()
@@ -276,7 +282,7 @@ mod tests {
                 .map(|a| StoredSpecArtifact {
                     cases_hash: text(a, "cases_hash"),
                     canonical_json: text(a, "canonical_json"),
-                    stored_at_ms: a["stored_at_ms"].as_i64().unwrap(),
+                    stored_at_ms: int(&a["stored_at_ms"]),
                 })
                 .collect(),
             entries: v["entries"]
@@ -284,10 +290,10 @@ mod tests {
                 .unwrap()
                 .iter()
                 .map(|e| StoredEntry {
-                    seq: e["seq"].as_u64(),
+                    seq: u64::try_from(int(&e["seq"])).ok(),
                     batch_id: text(e, "batch_id"),
                     id: text(e, "id"),
-                    at_ms: e["at_ms"].as_i64().unwrap(),
+                    at_ms: int(&e["at_ms"]),
                     spec_version: text(e, "spec_version"),
                     case_id: e["case_id"].as_str().map(str::to_owned),
                     provenance: StoredProvenance {

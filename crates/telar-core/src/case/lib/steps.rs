@@ -1,7 +1,7 @@
 use super::effects::{EffectContext, PendingEffect, recompute_step_effects, resolve_auth_class};
 use super::reducer::has_open_children;
 use super::{
-    BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable,
+    BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase, CaseRecord, CaseTable,
     ExactCheckArgs, PendingBound, ReplayError, StepMove, impossible_step, join_display, proto_for,
     require_pinned_case, resolve_args,
 };
@@ -235,7 +235,7 @@ pub(super) fn apply_bound_limit(
             "bound-limit-reached does not match case bound state",
         ));
     }
-    if rec.links_bounds && proto.is_bound_linked(bound) {
+    if rec.bound_rule == BoundRule::Linked && proto.is_bound_linked(bound) {
         rec.reached_bounds.insert(bound.clone());
     } else {
         rec.pending_bound = Some(PendingBound {
@@ -688,7 +688,7 @@ pub(super) fn bound_reached_met(proto: &ProtocolSpec, rec: &CaseRecord, step: &S
         .step_by_name(step)
         .and_then(StepSpec::bound_key)
         .is_some_and(|k| {
-            if rec.links_bounds {
+            if rec.bound_rule == BoundRule::Linked {
                 return rec.reached_bounds.contains(&k);
             }
             let c = rec.bound_counts.get(&k).copied().unwrap_or(0);
