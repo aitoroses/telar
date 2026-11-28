@@ -434,17 +434,18 @@ pub(super) fn apply_entry_to_table(
         .ok_or_else(|| ReplayError::MissingSpecArtifact {
             cases_hash: spec_hash.as_str().to_owned(),
         })?;
-    apply_fact_to_table(table, spec, entry.fact(), validators)
+    apply_fact_to_table(artifacts, table, spec, entry.fact(), validators)
 }
 
 fn apply_fact_to_table(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
     spec: &CasesSpec,
     fact: &Fact,
     validators: &ValidatorRegistry,
 ) -> Result<(), ReplayError> {
     match fact {
-        Fact::CaseOpened { .. } => apply_open_t5a(table, spec, fact, validators),
+        Fact::CaseOpened { .. } => apply_open_t5a(artifacts, table, spec, fact, validators),
         Fact::CheckObserved {
             case_id,
             check,
