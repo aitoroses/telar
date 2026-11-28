@@ -1,8 +1,11 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::fs;
     use std::path::Path;
+    use std::rc::Rc;
     use telar_core::case::replay_from_store;
     use telar_core::protocol::NamespacedName;
     use telar_core::protocol::{
@@ -18,7 +21,7 @@ mod tests {
     use telar_powers::files::FilesPower;
     use telar_powers::process::ProcessPower;
     use telar_scenario::loader::load_scenario_from_str;
-    use telar_scenario::plugin::{PluginSet, StdioSendGate};
+    use telar_scenario::plugin::{PluginHost, PluginSet, StdioSendGate};
     use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
     use telar_scratch::scratch;
     use telar_store::sqlite::SqliteTrailStore;
@@ -46,6 +49,10 @@ mod tests {
             power,
             BTreeMap::from([(Namespace::new("guild").unwrap(), cmd)]),
         )
+    }
+
+    fn host(plugins: &PluginSet) -> Rc<RefCell<PluginHost>> {
+        Rc::new(RefCell::new(PluginHost::new(Some(plugins))))
     }
 
     fn hook_scenario(with_hook: &str, text: &str, expect_trail: &Value) -> Value {
@@ -177,20 +184,61 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_filling_the_send_hook_and_a_check_starts_once() {
+        let dir = scratch("t6a-send-hook-shared").unwrap();
+        let canary = dir.join("launches.log");
+        let delivered = json!({
+            "scope": "step",
+            "contains": [{ "kind": "message-delivered", "seat_id": "$l", "attempt": 1 }]
+        });
+        let mut scen = hook_scenario("guild.send", "hello", &delivered);
+        scen["spec"]["checks"] = json!({ "vote": { "input": "d", "evaluator": "guild.majority" } });
+        let need = json!({ "kind": "check", "check": "vote", "args": {} });
+        scen["spec"]["protocols"]["p"]["steps"][0]["needs"]
+            .as_array_mut()
+            .unwrap()
+            .push(need);
+        scen["steps"].as_array_mut().unwrap().push(json!({
+            "input": { "kind": "answer", "case": "$c", "seat": "$l", "payload": { "text": "x" } },
+            "expect": { "states": { "$c": "done" } }
+        }));
+        let script = format!(
+            concat!(
+                "echo x >> '{}';",
+                r#"echo '{{"type":"declare","v":1,"name":"both","fills":["hook:guild.send","check:guild.majority"]}}';"#,
+                r#"while IFS= read -r line; do id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'); "#,
+                r#"case "$line" in *hook:guild.send*) v='{{"allow":true}}';; *) v='{{"holds":true,"evidence":"seen"}}';; esac; "#,
+                r#"echo "{{\"type\":\"answer\",\"id\":\"$id\",\"value\":$v}}"; done"#
+            ),
+            canary.display()
+        );
+        let loaded = load_scenario_from_str(&scen.to_string(), None, "").unwrap();
+        let (power, cmds) = sh_plugin(&script);
+        let plugins = PluginSet::new(&power, cmds);
+        let outcome = run_loaded_scenario(
+            &loaded,
+            RunOptions::in_memory(ValidatorRegistry::new()).with_plugins(Some(&plugins)),
+        );
+        assert_eq!(outcome, ScenarioOutcome::Passed { steps_run: 5 });
+        let launches = fs::read_to_string(&canary).unwrap();
+        assert_eq!(launches.lines().count(), 1, "{launches}");
+    }
+
+    #[test]
     fn a_plugin_that_does_not_fill_the_send_hook_is_refused_before_any_call() {
         let hook = NamespacedName::new("guild.send").unwrap();
         let (power, cmds) = sh_plugin(
             r#"printf '%s\n' '{"type":"declare","v":1,"name":"other","fills":["input:guild.other"]}'; cat >/dev/null"#,
         );
         let plugins = PluginSet::new(&power, cmds);
-        let refused = StdioSendGate::from_plugin_set(hook.clone(), &plugins).unwrap_err();
+        let refused = StdioSendGate::from_host(hook.clone(), host(&plugins)).unwrap_err();
         assert!(
             matches!(refused, GateError::PluginRequired { .. }),
             "{refused:?}"
         );
         let (none_power, _) = sh_plugin("true");
         let unconfigured = PluginSet::new(&none_power, BTreeMap::new());
-        let missing = StdioSendGate::from_plugin_set(hook, &unconfigured).unwrap_err();
+        let missing = StdioSendGate::from_host(hook, host(&unconfigured)).unwrap_err();
         assert!(
             matches!(missing, GateError::PluginRequired { .. }),
             "{missing:?}"

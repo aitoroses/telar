@@ -9,8 +9,8 @@ mod tests {
         CasePhase, CheckOutcome, Engine, ReplayError, SendMessageRequest, replay_from_store,
     };
     use telar_core::protocol::{
-        CasesHash, CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, JsonNumber,
-        MessageKindName, NamespacedName, NonEmptyString, ProtocolName, RoleName,
+        CasesHash, CheckId, DataMap, EvaluatorId, ExactJson, InstallationSpec, JsonInteger,
+        JsonNumber, MessageKindName, NamespacedName, NonEmptyString, ProtocolName, RoleName,
         StoredInstallationSpec, StrictJsonError, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::SeatBinding;
@@ -19,8 +19,8 @@ mod tests {
         StoreError, StoredEntry, StoredProvenance, TrailError, TrailStore,
     };
     use telar_core::world::{
-        GateError, GrantIssuer, ManualClock, PowerKind, SendGate, SendInput, SendVerdict,
-        TimestampMs,
+        CheckEvaluator, Evaluation, EvaluatorError, GateError, GrantIssuer, ManualClock,
+        NoEvaluators, PowerKind, SendGate, SendInput, SendVerdict, TimestampMs,
     };
     use telar_powers::files::FilesPower;
     use telar_scratch::scratch;
@@ -35,6 +35,22 @@ mod tests {
         };
         let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
         FilesPower::from_grant(grant).unwrap()
+    }
+
+    fn engine_without_evaluators(
+        spec: InstallationSpec,
+        store: SqliteTrailStore,
+    ) -> Engine<SqliteTrailStore, ManualClock> {
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let validators = ValidatorRegistry::new();
+        Engine::new(
+            spec,
+            store,
+            clock,
+            validators,
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap()
     }
 
     fn dm(entries: &[(&str, Value)]) -> DataMap {
@@ -94,7 +110,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
-            None,
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         engine
@@ -140,7 +156,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
-            None,
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         engine
@@ -218,14 +234,7 @@ mod tests {
                 TimestampMs::new(100),
             )
             .unwrap();
-        let mut engine = Engine::new(
-            spec_a,
-            store,
-            ManualClock::new(TimestampMs::new(100)),
-            ValidatorRegistry::new(),
-            None,
-        )
-        .unwrap();
+        let mut engine = engine_without_evaluators(spec_a, store);
         let opened = engine
             .open_case(
                 &ProtocolName::new("release").unwrap(),
@@ -351,7 +360,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
-            None,
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         engine
@@ -459,7 +468,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
-            None,
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         let ver = dm(&[("version", json!("1.0.0"))]);
@@ -504,7 +513,14 @@ mod tests {
         let spec = InstallationSpec::from_json(int_spec).unwrap();
         let store = SqliteTrailStore::open_granted(files.open_sqlite("d.sqlite").unwrap()).unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
-        let mut eng = Engine::new(spec, store, clock, ValidatorRegistry::new(), None).unwrap();
+        let mut eng = Engine::new(
+            spec,
+            store,
+            clock,
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
         eng.open_case(&ProtocolName::new("p").unwrap(), dm(&[("count", json!(1))]))
             .unwrap();
         drop(eng);
@@ -545,7 +561,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
-            None,
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         assert_eq!(
@@ -581,7 +597,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
-            None,
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         let point = ExtensionPoint::parse("input:guild.check").unwrap();
@@ -651,7 +667,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
-            Some(Box::new(SqliteDenyGate)),
+            (Box::new(NoEvaluators), Some(Box::new(SqliteDenyGate))),
         )
         .unwrap();
         let cid = engine
@@ -687,6 +703,68 @@ mod tests {
                 .entries()
                 .iter()
                 .any(|e| matches!(e.fact(), Fact::MessageWithheld { .. }))
+        );
+    }
+
+    #[derive(Debug)]
+    struct Holds;
+
+    impl CheckEvaluator for Holds {
+        fn evaluate(&mut self, _: &EvaluatorId, _: &DataMap) -> Result<Evaluation, EvaluatorError> {
+            Ok(Evaluation::pass(None))
+        }
+    }
+
+    const PLUGIN_SPEC: &str = r#"{"format":"telar.spec/1","name":"method","governedBy":"ops","schemas":{"d":{"kind":"struct","fields":{"count":{"schema":{"kind":"number"}}}}},"classes":{"ops":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"vote":{"input":"d","evaluator":"guild.majority"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"vote","args":{"count":{"$field":"count"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+
+    #[test]
+    fn check_method_round_trips_and_a_plugin_check_replays_without_its_plugin() {
+        let dir = scratch("store-method").unwrap();
+        let files = files_power_for(&dir);
+        let store = SqliteTrailStore::open_granted(files.open_sqlite("m.sqlite").unwrap()).unwrap();
+        let spec = InstallationSpec::from_json(PLUGIN_SPEC).unwrap();
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let mut eng = Engine::new(
+            spec,
+            store,
+            clock,
+            ValidatorRegistry::new(),
+            (Box::new(Holds), None),
+        )
+        .unwrap();
+        eng.open_case(&ProtocolName::new("p").unwrap(), dm(&[("count", json!(2))]))
+            .unwrap();
+        drop(eng);
+        let reopen = || {
+            let db = files.open_existing_sqlite("m.sqlite").unwrap();
+            SqliteTrailStore::open_existing_granted(db).unwrap()
+        };
+        let facts = reopen().read_all().unwrap();
+        let method = facts.iter().find_map(|e| e.payload.get("method")).unwrap();
+        let text = |key: &str| {
+            method
+                .get(key)
+                .and_then(ExactJson::as_str)
+                .map(str::to_owned)
+        };
+        assert_eq!(text("evaluator").as_deref(), Some("guild.majority"));
+        let keys: Vec<&str> = method
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["evaluator", "kind"]);
+        assert!(replay_from_store(&reopen(), &ValidatorRegistry::new()).is_ok());
+        let forge = "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, '\"args\":{\"count\":2}', '\"args\":{\"count\":3}') WHERE kind = 'check-observed';";
+        Connection::open(dir.join("m.sqlite"))
+            .unwrap()
+            .execute_batch(forge)
+            .unwrap();
+        let replayed = replay_from_store(&reopen(), &ValidatorRegistry::new());
+        assert!(
+            matches!(replayed, Err(ReplayError::UnjustifiedTransition { .. })),
+            "{replayed:?}"
         );
     }
 }

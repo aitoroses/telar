@@ -9,9 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use telar_core::case::{CasePhase, CheckOutcome, RoleAvailability};
 use telar_core::protocol::{
-    Audience, CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, MessageKindName,
-    NamespacedName, NonEmptyString, ProtocolName, RoleName, StateName,
+    Audience, CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, LabelKey, LabelValue,
+    MessageKindName, NamespacedName, NonEmptyString, ProtocolName, RoleName, StateName,
 };
+use telar_core::seat::SeatLabels;
 use telar_core::world::TimestampMs;
 
 type Obj = BTreeMap<String, ExactJson>;
@@ -294,11 +295,32 @@ impl StepCtx<'_> {
         };
         let alias = str_opt(obj, "as")?.to_owned();
         self.bind(&alias, None, &join(path, "as"));
+        let labels = self.parse_labels(obj, path);
         Some(ScenarioInput::BindSeat {
             role: role?,
             binding: binding?,
+            labels,
             alias,
         })
+    }
+
+    fn parse_labels(&mut self, obj: &Obj, path: &str) -> SeatLabels {
+        let mut labels = SeatLabels::new();
+        for (key, value) in obj_opt(obj, "labels").into_iter().flatten() {
+            let parsed = LabelKey::new(key)
+                .ok()
+                .zip(value.as_str().and_then(|v| LabelValue::new(v).ok()));
+            match parsed {
+                Some((k, v)) => {
+                    labels.insert(k, v);
+                }
+                None => self.issue(
+                    &join(&join(path, "labels"), key),
+                    "expected a label key and a string value matching ^[a-z][a-z0-9-]*$",
+                ),
+            }
+        }
+        labels
     }
 
     fn parse_role_avail_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {
