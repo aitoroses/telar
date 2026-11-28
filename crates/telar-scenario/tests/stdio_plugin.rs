@@ -6,14 +6,14 @@ mod tests {
     use std::path::Path;
     use telar_core::case::replay_from_store;
     use telar_core::protocol::{Namespace, ValidatorRegistry};
+    use telar_core::trail::{ExtensionOutcome, StepIndex};
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
     use telar_powers::files::FilesPower;
     use telar_powers::process::ProcessPower;
     use telar_scenario::loader::{load_scenario, load_scenario_from_str};
     use telar_scenario::plugin::PluginSet;
     use telar_scenario::runner::{
-        ScenarioOutcome, compare_replayed_world, run_loaded_scenario_in_memory_with_plugins,
-        run_loaded_scenario_with_trail_with_plugins,
+        LiveWorld, RunOptions, ScenarioOutcome, compare_replayed_world, run_loaded_scenario,
     };
     use telar_scratch::scratch;
     use telar_store::sqlite::SqliteTrailStore;
@@ -104,10 +104,9 @@ mod tests {
         let (power, cmds) = sh_plugin("true");
         let plugins = PluginSet::new(&power, cmds);
         assert!(matches!(
-            run_loaded_scenario_in_memory_with_plugins(
+            run_loaded_scenario(
                 &we_scen,
-                ValidatorRegistry::new(),
-                Some(&plugins)
+                RunOptions::in_memory(ValidatorRegistry::new()).with_plugins(Some(&plugins)),
             ),
             ScenarioOutcome::Unsupported { .. }
         ));
@@ -118,10 +117,9 @@ mod tests {
         let loaded = load_scenario_from_str(&raw, None, "").unwrap();
         let (power, cmds) = sh_plugin(script);
         let plugins = PluginSet::new(&power, cmds);
-        let out = run_loaded_scenario_in_memory_with_plugins(
+        let out = run_loaded_scenario(
             &loaded,
-            ValidatorRegistry::new(),
-            Some(&plugins),
+            RunOptions::in_memory(ValidatorRegistry::new()).with_plugins(Some(&plugins)),
         );
         let ScenarioOutcome::Failed { failures } = out else {
             panic!("{label}: expected Failed, got {out:?}");
@@ -192,10 +190,9 @@ mod tests {
         let (power, cmds) = sh_plugin(script);
         let plugins = PluginSet::new(&power, cmds);
         assert_eq!(
-            run_loaded_scenario_in_memory_with_plugins(
+            run_loaded_scenario(
                 &loaded,
-                ValidatorRegistry::new(),
-                Some(&plugins)
+                RunOptions::in_memory(ValidatorRegistry::new()).with_plugins(Some(&plugins)),
             ),
             ScenarioOutcome::Passed { steps_run: 1 }
         );
@@ -207,13 +204,16 @@ mod tests {
         )
         .unwrap();
         let baseline = replay_from_store(&clean, &ValidatorRegistry::new()).unwrap();
+        let live = LiveWorld {
+            cases: baseline.cases().clone(),
+            extensions: baseline.extension_observations().clone(),
+        };
         fs::copy(dir.join("live.sqlite"), dir.join(name)).unwrap();
         let rw = SqliteTrailStore::open_granted(files.open_sqlite(name).unwrap()).unwrap();
         rw.handle().execute_batch(sql).unwrap();
         let rep = replay_from_store(&rw, &ValidatorRegistry::new()).unwrap();
         assert!(
-            !compare_replayed_world(baseline.cases(), baseline.extension_observations(), &rep)
-                .is_empty(),
+            !compare_replayed_world(&live, &rep).is_empty(),
             "{name} should fail replay comparison"
         );
     }
@@ -243,18 +243,17 @@ mod tests {
         let raw = ext_scenario(&steps, Some(json!({"team": "alpha"})), None).to_string();
         let loaded = load_scenario_from_str(&raw, None, "").unwrap();
         assert!(matches!(
-            run_loaded_scenario_in_memory_with_plugins(&loaded, ValidatorRegistry::new(), None),
+            run_loaded_scenario(&loaded, RunOptions::in_memory(ValidatorRegistry::new())),
             ScenarioOutcome::Unsupported { .. }
         ));
         let files = files_power(&dir);
         let (power, cmds) = sh_plugin(&canary_script(&canary));
         let plugins = PluginSet::new(&power, cmds);
-        let out = run_loaded_scenario_with_trail_with_plugins(
+        let out = run_loaded_scenario(
             &loaded,
-            &files,
-            "live.sqlite",
-            ValidatorRegistry::new(),
-            Some(&plugins),
+            RunOptions::in_memory(ValidatorRegistry::new())
+                .with_plugins(Some(&plugins))
+                .with_trail(&files, "live.sqlite"),
         );
         assert_eq!(out, ScenarioOutcome::Passed { steps_run: 2 });
         assert_eq!(fs::read_to_string(&canary).unwrap().lines().count(), 1);
@@ -281,6 +280,54 @@ mod tests {
             &files,
             "tamper-ext.sqlite",
             "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, '\"guild.step\":0', '\"guild.step\":99') WHERE kind = 'extension-observed';",
+        );
+    }
+
+    #[test]
+    fn f3_matched_error_reply_persists_in_trail_and_replays_cleanly() {
+        let dir = scratch("t4a-f3-err").unwrap();
+        let files = files_power(&dir);
+        let script = concat!(
+            r#"echo '{"type":"declare","v":1,"name":"err-hook","fills":["input:guild.check"]}';"#,
+            r#"read -r _;"#,
+            r#"echo '{"type":"error","id":"s-1","code":"BAD","message":"sample error"}'"#
+        );
+        let steps = json!([{
+            "input": {"kind": "guild.check"},
+            "expect": {
+                "result": {"ok": false, "code": "BAD"},
+                "trail": {"contains": [{"kind": "extension-observed", "error": {"code": "BAD"}}]}
+            }
+        }]);
+        let loaded =
+            load_scenario_from_str(&ext_scenario(&steps, None, None).to_string(), None, "")
+                .unwrap();
+        let (power, cmds) = sh_plugin(script);
+        let plugins = PluginSet::new(&power, cmds);
+        let out = run_loaded_scenario(
+            &loaded,
+            RunOptions::in_memory(ValidatorRegistry::new())
+                .with_plugins(Some(&plugins))
+                .with_trail(&files, "err.sqlite"),
+        );
+        assert_eq!(out, ScenarioOutcome::Passed { steps_run: 1 });
+        let ro = files.open_existing_sqlite("err.sqlite").unwrap();
+        let world = replay_from_store(
+            &SqliteTrailStore::open_existing_granted(ro).unwrap(),
+            &ValidatorRegistry::new(),
+        )
+        .unwrap();
+        assert_eq!(world.entries().len(), 1);
+        let obs = world
+            .extension_observations()
+            .get(&StepIndex::new(0).unwrap())
+            .unwrap();
+        assert_eq!(
+            obs.outcome(),
+            &ExtensionOutcome::Error {
+                code: String::from("BAD"),
+                message: String::from("sample error"),
+            }
         );
     }
 }

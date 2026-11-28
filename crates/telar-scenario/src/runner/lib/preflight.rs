@@ -31,14 +31,6 @@ impl UnsupportedFeature {
 pub fn preflight(
     scenario: &LoadedScenario,
     validators: &ValidatorRegistry,
-) -> Vec<UnsupportedFeature> {
-    preflight_with_plugins(scenario, validators, &BTreeSet::new())
-}
-
-#[must_use]
-pub fn preflight_with_plugins(
-    scenario: &LoadedScenario,
-    validators: &ValidatorRegistry,
     plugin_namespaces: &BTreeSet<Namespace>,
 ) -> Vec<UnsupportedFeature> {
     let mut out = Vec::new();
