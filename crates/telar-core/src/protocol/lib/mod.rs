@@ -25,7 +25,7 @@ pub use self::json_schema::{
 };
 pub use self::schema::{
     DataMap, FieldSchema, LiteralValue, TypeSchema, ValidatorRegistry, ValueError, ValueValidator,
-    data_map_to_value, validate_data_map, validate_value,
+    builtin_ack_schema, data_map_to_value, validate_data_map, validate_value,
 };
 pub use self::spec::{
     AckDecl, ActionDecl, AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundByField,

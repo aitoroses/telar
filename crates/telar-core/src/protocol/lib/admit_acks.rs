@@ -1,15 +1,30 @@
 use super::admit_verify::Verifier;
 use super::ids::ProtocolName;
-use super::spec::{AckDecl, CasesSpec, ManagedFieldSource, MissAction, MissArg, SpecProblem};
+use super::spec::{
+    AckDecl, CasesSpec, ManagedFieldSource, MissAction, MissArg, SpecProblem, SpecProblemKind,
+};
 use std::collections::BTreeMap;
 
-pub(super) fn verify_acks(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
-    let mut v = Verifier::new(cases, problems);
-    if cases
+fn has_schema_ack(cases: &CasesSpec) -> bool {
+    cases
         .schemas()
         .keys()
         .any(|s| s.as_str() == AckDecl::BUILTIN_SHAPE)
-    {
+}
+
+fn uses_builtin_ack(cases: &CasesSpec) -> bool {
+    let is_builtin = |ack: &AckDecl| matches!(ack, AckDecl::Answer { shape, .. } if shape.as_str() == AckDecl::BUILTIN_SHAPE);
+    cases.messages().values().any(|m| is_builtin(&m.ack))
+        || cases
+            .protocols()
+            .values()
+            .flat_map(|p| p.acks.values())
+            .any(is_builtin)
+}
+
+pub(super) fn verify_acks(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
+    let mut v = Verifier::new(cases, problems);
+    if has_schema_ack(cases) && uses_builtin_ack(cases) {
         v.viol("schemas.ack", "schema \"ack\" is reserved");
     }
     for (kind, msg) in cases.messages() {
@@ -23,6 +38,16 @@ pub(super) fn verify_acks(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
             }
             verify_ack(&mut v, ack, &path);
         }
+    }
+}
+
+pub(super) fn verify_new_installation_acks(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
+    if has_schema_ack(cases) && !uses_builtin_ack(cases) {
+        problems.push(SpecProblem::new(
+            "schemas.ack",
+            "schema \"ack\" is reserved",
+            SpecProblemKind::SchemaViolation,
+        ));
     }
 }
 
@@ -71,12 +96,15 @@ fn verify_open_map(
     let dp = format!("{apath}.dataMap");
     let managed = &target.engine_managed_fields;
     let from_effect = |k: &str| managed.get(k).is_some_and(|p| p.allow_from_parent_effect);
-    let schema = target.open_data.as_ref().unwrap_or(&target.data_schema);
-    let Some(fields) = v.struct_fields(schema) else {
+    let open_schema = target.open_data.as_ref().unwrap_or(&target.data_schema);
+    let (Some(open_fields), Some(data_fields)) = (
+        v.struct_fields(open_schema),
+        v.struct_fields(&target.data_schema),
+    ) else {
         return;
     };
     for k in map.keys() {
-        let caller = fields.contains_key(k) && !managed.contains_key(k);
+        let caller = open_fields.contains_key(k) && !managed.contains_key(k);
         if !caller && !from_effect(k) {
             v.unknown(
                 &format!("{dp}.{k}"),
@@ -84,11 +112,12 @@ fn verify_open_map(
             );
         }
     }
-    for (f, fs) in fields {
+    for (f, fs) in data_fields {
         let filled = managed
             .get(f)
             .is_some_and(|p| p.source != ManagedFieldSource::Unsourced);
-        if !fs.optional && !filled && !map.contains_key(f) {
+        let req = !fs.optional || open_fields.get(f).is_some_and(|o| !o.optional);
+        if req && !filled && !map.contains_key(f) {
             v.viol(&dp, format!("missing open data field {f:?}"));
         }
     }
