@@ -180,7 +180,10 @@ fn run_answer(
 ) -> StepResult {
     match resolve_case_seat(case_alias, seat_alias, aliases) {
         Ok((cid, sid)) => {
-            match engine.submit_answer(&cid, &sid, substitute_data_map(payload, aliases)) {
+            match engine
+                .admit_answer(&cid, &sid, &substitute_data_map(payload, aliases))
+                .and_then(|admitted| engine.submit_answer(&sid, admitted))
+            {
                 Ok(entries) => StepResult::ok(entries),
                 Err(err @ EngineError::InvalidAnswerShape { .. }) => {
                     StepResult::custom_err(err.code(), format!("steps[{idx}].input.payload: {err}"))
@@ -387,7 +390,10 @@ pub(super) fn drain_world_seats(
         let Some(pick) = next_scripted_reply(scenario, engine, aliases, consumed) else {
             return Ok(emitted);
         };
-        match engine.submit_answer(&pick.case_id, &pick.seat_id, pick.payload) {
+        match engine
+            .admit_answer(&pick.case_id, &pick.seat_id, &pick.payload)
+            .and_then(|admitted| engine.submit_answer(&pick.seat_id, admitted))
+        {
             Ok(entries) => emitted.extend(entries),
             Err(err) => {
                 let path = format!("world.seats.{}[{}].payload", pick.role, pick.reply_idx);
@@ -442,7 +448,7 @@ fn next_scripted_reply(
                 seat_id,
                 role,
                 reply_idx: pos,
-                case_id: debt.case_id,
+                case_id: debt.case_id().clone(),
                 payload: substitute_data_map(&reply.payload, aliases),
             });
         }
@@ -460,10 +466,10 @@ fn find_matching_reply(
         !flags.get(i).copied().unwrap_or(true)
             && r.on_case
                 .as_deref()
-                .is_none_or(|c| resolve_case_alias(c, aliases).as_ref() == Some(&debt.case_id))
+                .is_none_or(|c| resolve_case_alias(c, aliases).as_ref() == Some(debt.case_id()))
             && r.on_shape
                 .as_deref()
-                .is_none_or(|s| s == debt.shape.as_str())
+                .is_none_or(|s| s == debt.shape().as_str())
     })
 }
 
@@ -502,7 +508,7 @@ fn check_debts_expect(
         let actual: BTreeMap<RoleName, OpenDebt> = engine
             .debts(&cid)
             .into_iter()
-            .map(|d| (d.role.clone(), d))
+            .map(|d| (d.role().clone(), d))
             .collect();
         if actual.len() != want_roles.len() {
             push_fail(
@@ -530,7 +536,7 @@ fn check_debts_expect(
 }
 
 fn debt_matches(actual: &OpenDebt, scope: Option<&str>, want: &DebtExpect) -> bool {
-    if actual.shape.as_str() != want.shape
+    if actual.shape().as_str() != want.shape
         || (want.scope.is_some() && scope != want.scope.as_deref())
     {
         return false;
@@ -538,11 +544,11 @@ fn debt_matches(actual: &OpenDebt, scope: Option<&str>, want: &DebtExpect) -> bo
     if let Some(want_vars) = &want.variants {
         let mut sorted = want_vars.clone();
         sorted.sort();
-        if actual.variants.as_ref() != Some(&sorted) {
+        if actual.variants() != Some(sorted.as_slice()) {
             return false;
         }
     }
-    want.reason.is_none() || debt_reason_str(actual.reason.as_ref()) == want.reason.as_deref()
+    want.reason.is_none() || debt_reason_str(actual.reason()) == want.reason.as_deref()
 }
 
 type SeatDebtKey = (String, String, Option<String>);
@@ -569,9 +575,9 @@ fn check_seat_debts_expect(
             .into_iter()
             .map(|d| {
                 (
-                    d.case_id.as_str().to_owned(),
-                    d.shape.as_str().to_owned(),
-                    debt_reason_str(d.reason.as_ref()).map(ToOwned::to_owned),
+                    d.case_id().as_str().to_owned(),
+                    d.shape().as_str().to_owned(),
+                    debt_reason_str(d.reason()).map(ToOwned::to_owned),
                 )
             })
             .collect();
