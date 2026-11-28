@@ -3,8 +3,8 @@ use super::exec::{
     substitute_data_map,
 };
 use crate::loader::{
-    DebtExpect, ScenarioInput, ScenarioSeatBinding, SeatDebtExpect, StepBind, StepExpect,
-    ViewExpect,
+    DebtExpect, LoadedScenario, ScenarioInput, ScenarioSeatBinding, ScriptedSeatReply,
+    SeatDebtExpect, StepBind, StepExpect, ViewExpect,
 };
 use crate::matcher::{matches_subset, substitute_aliases};
 use std::collections::BTreeMap;
@@ -12,7 +12,7 @@ use telar_core::case::{
     DebtReason, Engine, EngineError, OpenCaseRequest, OpenDebt, ReplayedWorld, SendMessageRequest,
 };
 use telar_core::protocol::{CaseId, DataMap, MessageKindName, RoleName};
-use telar_core::seat::{SeatBinding, SeatId, SeatView};
+use telar_core::seat::{SeatBinding, SeatId, SeatPhase, SeatView};
 use telar_core::trail::{Entry, Fact};
 use telar_core::world::ManualClock;
 use telar_store::sqlite::SqliteTrailStore;
@@ -361,6 +361,110 @@ fn pick_signed_index(items: &[String], index: i64) -> Option<String> {
         index
     };
     items.get(usize::try_from(pos).ok()?).cloned()
+}
+
+struct ScriptedReplyPick {
+    seat_id: SeatId,
+    role: RoleName,
+    reply_idx: usize,
+    case_id: CaseId,
+    payload: DataMap,
+}
+
+pub(super) fn drain_world_seats(
+    idx: usize,
+    scenario: &LoadedScenario,
+    engine: &mut LiveEngine,
+    aliases: &Aliases,
+    consumed: &mut BTreeMap<RoleName, Vec<bool>>,
+) -> Result<Vec<Entry>, ScenarioFailure> {
+    if scenario.world.seats.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_replies: usize = scenario.world.seats.values().map(Vec::len).sum();
+    let mut emitted = Vec::new();
+    for _ in 0..=max_replies {
+        let Some(pick) = next_scripted_reply(scenario, engine, aliases, consumed) else {
+            return Ok(emitted);
+        };
+        match engine.submit_answer(&pick.case_id, &pick.seat_id, pick.payload) {
+            Ok(entries) => emitted.extend(entries),
+            Err(err) => {
+                let path = format!("world.seats.{}[{}].payload", pick.role, pick.reply_idx);
+                return Err(ScenarioFailure::new(
+                    idx,
+                    path.clone(),
+                    format!(
+                        "{path}: scripted {} on {} refused ({}): {err}",
+                        pick.seat_id,
+                        pick.case_id,
+                        err.code()
+                    ),
+                ));
+            }
+        }
+    }
+    Err(ScenarioFailure::new(
+        idx,
+        "world.seats",
+        format!("scripted seat drain loop exceeded {max_replies} scripted replies"),
+    ))
+}
+
+fn next_scripted_reply(
+    scenario: &LoadedScenario,
+    engine: &LiveEngine,
+    aliases: &Aliases,
+    consumed: &mut BTreeMap<RoleName, Vec<bool>>,
+) -> Option<ScriptedReplyPick> {
+    let active: Vec<(SeatId, RoleName)> = engine
+        .seats()
+        .iter()
+        .filter(|(_, s)| s.phase() == SeatPhase::Active)
+        .map(|(id, s)| (id.clone(), s.role().clone()))
+        .collect();
+    for (seat_id, role) in active {
+        let Some(replies) = scenario.world.seats.get(&role) else {
+            continue;
+        };
+        let flags = consumed
+            .entry(role.clone())
+            .or_insert_with(|| vec![false; replies.len()]);
+        for debt in engine.seat_debts(&seat_id) {
+            let Some(pos) = find_matching_reply(replies, flags, &debt, aliases) else {
+                continue;
+            };
+            if let Some(slot) = flags.get_mut(pos) {
+                *slot = true;
+            }
+            let reply = replies.get(pos)?;
+            return Some(ScriptedReplyPick {
+                seat_id,
+                role,
+                reply_idx: pos,
+                case_id: debt.case_id,
+                payload: substitute_data_map(&reply.payload, aliases),
+            });
+        }
+    }
+    None
+}
+
+fn find_matching_reply(
+    replies: &[ScriptedSeatReply],
+    flags: &[bool],
+    debt: &OpenDebt,
+    aliases: &Aliases,
+) -> Option<usize> {
+    replies.iter().enumerate().position(|(i, r)| {
+        !flags.get(i).copied().unwrap_or(true)
+            && r.on_case
+                .as_deref()
+                .is_none_or(|c| resolve_case_alias(c, aliases).as_ref() == Some(&debt.case_id))
+            && r.on_shape
+                .as_deref()
+                .is_none_or(|s| s == debt.shape.as_str())
+    })
 }
 
 pub(super) fn check_t5a_expects(

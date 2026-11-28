@@ -519,4 +519,62 @@ mod tests {
             .code(0)
             .stdout(contains("VALID"));
     }
+
+    fn brief_seats_scenario() -> Value {
+        let parity: Value = serde_json::from_str(include_str!(
+            "../../../docs/design/examples/std-brief-parity.json"
+        ))
+        .unwrap();
+        json!({
+            "format": "telar.scenario/1",
+            "id": "t5a/cli-brief-seats",
+            "title": "CLI std brief validator and scripted seats fresh replay",
+            "spec": {
+                "format": "telar.spec/1", "name": "cli-t5a", "governedBy": "ops",
+                "schemas": {
+                    "typed-ref": { "kind": "struct", "fields": { "kind": { "schema": { "kind": "string", "nonEmpty": true } }, "id": { "schema": { "kind": "string", "nonEmpty": true } }, "title": { "schema": { "kind": "string", "nonEmpty": true } } } },
+                    "brief-opt": { "kind": "struct", "fields": { "id": { "schema": { "kind": "string", "nonEmpty": true } }, "label": { "schema": { "kind": "string", "nonEmpty": true } }, "consequence": { "schema": { "kind": "string", "nonEmpty": true } } } },
+                    "std-brief": { "kind": "struct", "validator": "telar.std/brief/1", "fields": { "headline": { "schema": { "kind": "string", "nonEmpty": true } }, "context": { "schema": { "kind": "string", "nonEmpty": true } }, "ask": { "schema": { "kind": "string", "nonEmpty": true } }, "options": { "schema": { "kind": "array", "nonEmpty": true, "item": { "kind": "ref", "schema": "brief-opt" } } }, "recommendation": { "schema": { "kind": "struct", "fields": { "optionId": { "schema": { "kind": "string", "nonEmpty": true } }, "reason": { "schema": { "kind": "string", "nonEmpty": true } } } } }, "evidence": { "schema": { "kind": "array", "item": { "kind": "ref", "schema": "typed-ref" } } }, "urgency": { "schema": { "kind": "enum", "values": ["low", "normal", "blocking"] } } } },
+                    "c-data": { "kind": "struct", "fields": { "title": { "schema": { "kind": "string", "nonEmpty": true } } } }
+                },
+                "classes": { "ops": { "authorizedRoles": ["owner"], "requires": [], "admitsImpossible": false } },
+                "roles": { "owner": { "view": "all" } },
+                "checks": {}, "actions": {}, "messages": {}, "root": "conv",
+                "protocols": { "conv": { "states": ["open", "done"], "start": "open", "final": ["done"], "data": "c-data", "children": [], "steps": [{ "name": "submit", "from": "open", "to": "done", "needs": [{ "kind": "answer", "roles": ["owner"], "shape": "std-brief" }], "then": [] }] } },
+                "roster": { "seating": {}, "caps": {}, "grants": {} }
+            },
+            "world": { "seats": { "owner": [{ "onCase": "$c1", "onShape": "std-brief", "payload": parity["valid"][0]["payload"] }] } },
+            "steps": [
+                { "input": { "kind": "open", "protocol": "conv", "data": { "title": "go" }, "as": "c1" } },
+                { "input": { "kind": "bind-seat", "binding": "all", "role": "owner", "as": "s1" }, "expect": { "phases": { "$c1": "closed" } } }
+            ]
+        })
+    }
+
+    #[test]
+    fn t5a_cli_runs_brief_and_scripted_seats_and_replays_fresh_process() {
+        let dir = scratch("cli-t5a-brief").unwrap();
+        let trail = dir.join("t5a.sqlite");
+        let mut scen = brief_seats_scenario();
+        let path = write_json(&dir, "t5a.scenario.json", &scen);
+        telar_cmd()
+            .args(["scenario", "run", &path, "--trail", trail.to_str().unwrap()])
+            .assert()
+            .code(0)
+            .stdout(contains("PASSED"))
+            .stdout(contains("replay ok"));
+        telar_cmd()
+            .args(["scenario", "replay", trail.to_str().unwrap()])
+            .assert()
+            .code(0)
+            .stdout(contains("REPLAY_OK"));
+        scen["spec"]["schemas"]["std-brief"]["validator"] = json!("custom.unknown/check/1");
+        let u_path = write_json(&dir, "unreg.scenario.json", &scen);
+        telar_cmd()
+            .args(["scenario", "run", &u_path])
+            .assert()
+            .code(2)
+            .stderr(contains("UNSUPPORTED"))
+            .stderr(contains("validator:custom.unknown/check/1"));
+    }
 }

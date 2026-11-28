@@ -1,5 +1,7 @@
 use super::preflight::{UnsupportedFeature, preflight};
-use super::t5a::{check_t5a_expects, resolve_step_binds, run_t5a_input, verify_t5a_replay};
+use super::t5a::{
+    check_t5a_expects, drain_world_seats, resolve_step_binds, run_t5a_input, verify_t5a_replay,
+};
 use crate::loader::{
     AwaitedCheckExpect, LoadedScenario, ResultExpect, ScenarioInput, ScenarioStep, StepBind,
     StepExpect, TrailExpect, TrailScope, ValidationIssue, WorldExpect,
@@ -14,7 +16,8 @@ use telar_core::case::{
     AwaitedCheck, CaseSnapshot, Engine, EngineError, ReplayedWorld, replay_from_store,
 };
 use telar_core::protocol::{
-    CaseId, DataMap, NamespacedName, ValidatorRegistry, canonicalize_json, data_map_to_value,
+    CaseId, DataMap, NamespacedName, RoleName, ValidatorRegistry, canonicalize_json,
+    data_map_to_value,
 };
 use telar_core::trail::{
     Entry, ExtensionObservation, ExtensionOutcome, ExtensionPoint, StepIndex, TrailStore,
@@ -245,24 +248,25 @@ fn execute_steps(
     .map_err(|err| ScenarioOutcome::Failed {
         failures: vec![ScenarioFailure::new(0, "engine.init", err.to_string())],
     })?;
-    let mut aliases: BTreeMap<String, String> = BTreeMap::new();
+    let mut state = StepState {
+        aliases: BTreeMap::new(),
+        consumed: BTreeMap::new(),
+    };
     let mut all_entries: Vec<Entry> = Vec::new();
     let mut plugin_host = PluginHost::new(plugins);
     for (idx, step) in scenario.steps.iter().enumerate() {
         let mut ctx = StepCtx {
             engine: &mut engine,
-            aliases: &mut aliases,
+            aliases: &mut state.aliases,
             plugins: &mut plugin_host,
             scenario_config: scenario.config.as_ref(),
         };
-        let result = run_single_input(idx, &step.input, &mut ctx)?;
-        if result.ok && !step.binds.is_empty() {
-            apply_step_binds(idx, &step.binds, &result.entries, &mut aliases)?;
-        }
+        let mut result = run_single_input(idx, &step.input, &mut ctx)?;
+        finish_step_effects((idx, step, scenario), &mut engine, &mut result, &mut state)?;
         all_entries.extend(result.entries.iter().cloned());
         let view = RunView {
             engine: &engine,
-            aliases: &aliases,
+            aliases: &state.aliases,
             all_entries: &all_entries,
         };
         let failures = check_step_expect(idx, step, &result, &view);
@@ -283,6 +287,44 @@ fn execute_steps(
         steps_run: scenario.steps.len(),
         engine,
     })
+}
+
+struct StepState {
+    aliases: BTreeMap<String, String>,
+    consumed: BTreeMap<RoleName, Vec<bool>>,
+}
+
+fn finish_step_effects(
+    (idx, step, scenario): (usize, &ScenarioStep, &LoadedScenario),
+    engine: &mut Engine<SqliteTrailStore, ManualClock>,
+    result: &mut StepResult,
+    state: &mut StepState,
+) -> Result<(), ScenarioOutcome> {
+    if !result.ok {
+        return Ok(());
+    }
+    if !step.binds.is_empty() {
+        drop(resolve_step_binds(
+            &step.binds,
+            &result.entries,
+            &mut state.aliases,
+        ));
+    }
+    let expects_err = step
+        .expect
+        .as_ref()
+        .and_then(|e| e.result.as_ref())
+        .and_then(|r| r.ok)
+        == Some(false);
+    if !expects_err {
+        let drained = drain_world_seats(idx, scenario, engine, &state.aliases, &mut state.consumed)
+            .map_err(|f| ScenarioOutcome::Failed { failures: vec![f] })?;
+        result.entries.extend(drained);
+    }
+    if !step.binds.is_empty() {
+        apply_step_binds(idx, &step.binds, &result.entries, &mut state.aliases)?;
+    }
+    Ok(())
 }
 
 struct RunView<'a> {

@@ -42,13 +42,6 @@ pub fn preflight(
             "installation config requires at least one configured --plugin",
         ));
     }
-    if !scenario.world.seats.is_empty() {
-        out.push(UnsupportedFeature::new(
-            "world.seats",
-            "world.seats",
-            "scripted world.seats drain lands in the next PR",
-        ));
-    }
     for notice in &scenario.world.unsupported_fields {
         out.push(UnsupportedFeature::new(
             notice.path.clone(),
