@@ -5,7 +5,9 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use telar_core::case::{ReplayError, replay_from_store_with};
-    use telar_core::protocol::{Namespace, ValidatorRegistry};
+    use telar_core::protocol::{
+        ExactJson, Namespace, ValidatorRegistry, parse_exact_json, validate_json_schema,
+    };
     use telar_core::world::{AllowedCommand, EvaluatorRegistry, GrantIssuer, PowerKind};
     use telar_powers::files::FilesPower;
     use telar_powers::process::ProcessPower;
@@ -120,7 +122,7 @@ mod tests {
             .unwrap();
         let err = replay(&files, "forged.sqlite").unwrap_err();
         assert!(
-            matches!(err, ReplayError::InvalidCheckMethod { .. }),
+            matches!(err, ReplayError::UnjustifiedTransition { .. }),
             "{err:?}"
         );
     }
@@ -167,5 +169,44 @@ mod tests {
             run_loaded_scenario(&loaded, bare),
             ScenarioOutcome::Unsupported { .. }
         ));
+    }
+
+    const STDIO_SCHEMA: &str = include_str!("../../../docs/design/telar.stdio.v1.schema.json");
+
+    #[test]
+    fn check_answer_value_is_published_and_refuses_empty_evidence() {
+        let mut doc = parse_exact_json(STDIO_SCHEMA).unwrap();
+        let ExactJson::Object(root) = &mut doc else {
+            panic!("schema must be an object");
+        };
+        root.remove("oneOf");
+        let target = ExactJson::String(String::from("#/$defs/checkAnswerValue"));
+        root.insert(String::from("$ref"), target);
+        let valid = |raw: &str| validate_json_schema(&doc, &[], &parse_exact_json(raw).unwrap());
+        assert_eq!(valid(r#"{"holds":true}"#), []);
+        assert_eq!(valid(r#"{"holds":false,"evidence":"seen"}"#), []);
+        for bad in [
+            "{}",
+            r#"{"holds":"yes"}"#,
+            r#"{"holds":true,"evidence":""}"#,
+            r#"{"holds":true,"why":"x"}"#,
+        ] {
+            assert!(!valid(bad).is_empty(), "{bad}");
+        }
+        let dir = scratch("t7a-plugin-evidence").unwrap();
+        let script = majority_script(&dir.join("launches.log"), "check:guild.majority", "true")
+            .replace(r#"\"evidence\":\"seen\""#, r#"\"evidence\":\"\""#);
+        let held = json!([
+            { "input": { "kind": "open", "protocol": "p", "data": { "tag": "ok" }, "as": "held" } },
+            { "input": { "kind": "bind-seat", "binding": "all", "role": "lead", "as": "s" } },
+            { "input": { "kind": "answer", "case": "$held", "seat": "$s", "payload": { "text": "x" } } }
+        ]);
+        let ScenarioOutcome::Failed { failures } = run_with(&script, &held, None) else {
+            panic!("expected Failed");
+        };
+        let found = failures
+            .iter()
+            .any(|f| f.message.contains("checkAnswerValue"));
+        assert!(found, "{failures:?}");
     }
 }

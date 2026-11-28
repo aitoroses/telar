@@ -2,13 +2,13 @@ expect: live-replay agreement violated
 bug: the engine stages a child-ended fact into its live table but drops it from the batch it appends
 
 diff --git a/crates/telar-core/src/case/lib/engine.rs b/crates/telar-core/src/case/lib/engine.rs
-index 8725572..135935a 100644
+index 01bbac6..25b10ca 100644
 --- a/crates/telar-core/src/case/lib/engine.rs
 +++ b/crates/telar-core/src/case/lib/engine.rs
-@@ -819,7 +819,9 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
-             &entry,
-             (&self.validators, &mut **self.evaluators.borrow_mut()),
-         )?;
+@@ -893,7 +893,9 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
+             ),
+         )
+         .map_err(EngineError::from_staged)?;
 -        staged.entries.push(entry);
 +        if method != "child-ended" {
 +            staged.entries.push(entry);

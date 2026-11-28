@@ -259,11 +259,11 @@ fn execute_steps(
         store,
         ManualClock::new(scenario.world.clock_start),
         validators,
+        Box::new(run_evaluators),
     )
     .map_err(|err| ScenarioOutcome::Failed {
         failures: vec![ScenarioFailure::new(0, "engine.init", err.to_string())],
-    })?
-    .with_evaluators(Box::new(run_evaluators));
+    })?;
     let mut state = StepState {
         aliases: BTreeMap::new(),
         consumed: BTreeMap::new(),

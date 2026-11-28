@@ -1,5 +1,6 @@
 mod codec;
 
+use self::codec::decode_check_answer;
 pub use self::codec::{
     OpenDecl, StdioFrame, decode_wire_frame, encode_wire_frame, stdio_schema_value,
 };
@@ -9,7 +10,7 @@ use core::time::Duration;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
-use telar_core::protocol::{Namespace, NamespacedName};
+use telar_core::protocol::{Namespace, NamespacedName, NonEmptyString};
 use telar_core::trail::{ExtensionObservation, ExtensionPoint, InputDigest, StepIndex};
 use telar_core::world::AllowedCommand;
 use telar_powers::process::{
@@ -462,7 +463,7 @@ impl PluginHost {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckAnswer {
     pub holds: bool,
-    pub evidence: Option<String>,
+    pub evidence: Option<NonEmptyString>,
 }
 
 fn decode_check_reply(call_id: &str, frame: StdioFrame) -> Result<CheckAnswer, PluginError> {
@@ -490,20 +491,7 @@ fn decode_check_reply(call_id: &str, frame: StdioFrame) -> Result<CheckAnswer, P
             actual: id,
         });
     }
-    let body = value
-        .as_object()
-        .filter(|body| body.keys().all(|key| key == "holds" || key == "evidence"))
-        .ok_or_else(|| invalid("check answer must be { holds, evidence? }"))?;
-    let holds = body
-        .get("holds")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| invalid("check answer holds must be a boolean"))?;
-    let evidence = match body.get("evidence") {
-        None => None,
-        Some(Value::String(text)) => Some(text.clone()),
-        Some(_) => return Err(invalid("check answer evidence must be a string")),
-    };
-    Ok(CheckAnswer { holds, evidence })
+    decode_check_answer(&value).map_err(|msg| invalid(&msg))
 }
 
 fn check_trailing_stdout(lines: &[String]) -> Option<PluginError> {

@@ -4,10 +4,11 @@ mod tests {
     use telar_core::case::{Engine, EngineError, ReplayError, replay_from_store};
     use telar_core::protocol::{
         CaseId, DataMap, ExactJson, InstallationSpec, LabelKey, LabelValue, ProtocolName, RoleName,
-        StoredInstallationSpec, ValidatorRegistry, canonicalize_json, parse_exact_json, sha256_hex,
+        SpecProblem, StoredInstallationSpec, ValidatorRegistry, canonicalize_json,
+        parse_exact_json, sha256_hex,
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatLabels};
-    use telar_core::world::ManualClock;
+    use telar_core::world::{ManualClock, NoEvaluators};
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"t7a-seats","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"answer":{"kind":"struct","fields":{"text":{"schema":{"kind":"ref","schema":"str"}}}},"open":{"kind":"struct","fields":{"input":{"schema":{"kind":"ref","schema":"str"}}}},"data":{"kind":"struct","fields":{"input":{"schema":{"kind":"ref","schema":"str"}},"inputHash":{"schema":{"kind":"ref","schema":"str"}},"who":{"schema":{"kind":"ref","schema":"str"},"optional":true},"role":{"schema":{"kind":"ref","schema":"str"},"optional":true},"causes":{"schema":{"kind":"array","item":{"kind":"ref","schema":"str"}},"optional":true}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all","seatLabels":{"rung":["cheap","strong"]}},"other":{"view":"all"}},"checks":{},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["asking","mid","done"],"start":"asking","final":["done"],"data":"data","openData":"open","engineManagedFields":{"inputHash":{"digestOf":"input","allowFromParentEffect":false}},"children":[],"steps":[{"name":"ask1","from":"asking","to":"mid","needs":[{"kind":"answer","roles":["lead"],"shape":"answer","seatLabel":{"key":"rung","values":["cheap"]}}],"then":[{"kind":"record-data","mode":"set","targetField":"who","value":{"$seat":"id"}},{"kind":"record-data","mode":"set","targetField":"role","value":{"$seat":"role"}},{"kind":"record-data","mode":"append","targetField":"causes","value":{"$cause":"fact"}}]},{"name":"ask2","from":"mid","to":"done","needs":[{"kind":"answer","roles":["lead"],"shape":"answer","seatLabel":{"key":"rung","values":["cheap","strong"]}}],"then":[{"kind":"record-data","mode":"append","targetField":"causes","value":{"$cause":"fact"}},{"kind":"record-data","mode":"set","targetField":"input","value":{"$answer":"text"}}]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
@@ -17,7 +18,14 @@ mod tests {
             .admit()
             .unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
-        Engine::new(spec, TestStore::default(), clock, ValidatorRegistry::new()).unwrap()
+        Engine::new(
+            spec,
+            TestStore::default(),
+            clock,
+            ValidatorRegistry::new(),
+            Box::new(NoEvaluators),
+        )
+        .unwrap()
     }
 
     fn dm(pairs: &[(&str, &str)]) -> DataMap {
@@ -272,6 +280,42 @@ mod tests {
         assert!(
             matches!(err, ReplayError::UnjustifiedTransition { .. }),
             "{err:?}"
+        );
+    }
+
+    const OUTER: &str = r#""outer":{"states":["start","waiting","closed"],"start":"start","final":["closed"],"data":"open","openData":"open","children":["p"],"steps":[{"name":"spawn","from":"start","to":"waiting","needs":[],"then":[{"kind":"open-child","protocol":"p","forRole":"lead","dataMap":{"input":{"$field":"input"}HASH}}]},{"name":"finish","from":"waiting","to":"closed","needs":[{"kind":"answer","roles":["lead"],"shape":"answer"}],"then":[]}]},"#;
+
+    fn parent_spec(hash: &str) -> Result<InstallationSpec, Vec<SpecProblem>> {
+        let outer = OUTER.replace("HASH", hash);
+        let json = SPEC.replace(r#""protocols":{"#, &format!(r#""protocols":{{{outer}"#));
+        StoredInstallationSpec::from_json_str(&json).and_then(StoredInstallationSpec::admit)
+    }
+
+    #[test]
+    fn a_parent_opens_a_child_whose_digest_of_field_the_engine_fills() {
+        let spec = parent_spec("").unwrap();
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let validators = ValidatorRegistry::new();
+        let store = TestStore::default();
+        let mut eng = Engine::new(spec, store, clock, validators, Box::new(NoEvaluators)).unwrap();
+        let outer = ProtocolName::new("outer").unwrap();
+        let parent = eng
+            .open_case(&outer, dm(&[("input", "\"alpha\"")]))
+            .unwrap()
+            .case_id;
+        let snapshots = eng.snapshots();
+        let child = snapshots.keys().find(|id| **id != parent).unwrap();
+        assert_eq!(snapshots[child].protocol().as_str(), "p");
+        assert_eq!(hash(&eng, child), digest("alpha"));
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.cases(), &snapshots);
+
+        let supplied = parent_spec(r#","inputHash":{"$field":"input"}"#).unwrap_err();
+        assert!(
+            supplied.iter().any(|p| p
+                .message
+                .contains("managed field \"inputHash\" forbids open-child")),
+            "{supplied:?}"
         );
     }
 }
