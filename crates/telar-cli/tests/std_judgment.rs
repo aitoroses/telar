@@ -5,6 +5,7 @@ mod tests {
     use rusqlite::Connection;
     use serde_json::{Value, json};
     use std::fs;
+    use std::path::Path;
     use telar_core::protocol::{canonicalize_json, sha256_hex};
     use telar_scratch::scratch;
     use telar_std::judgment::JudgmentSpec;
@@ -179,7 +180,7 @@ mod tests {
         Command::cargo_bin("telar").unwrap()
     }
 
-    fn write_scenario(dir: &std::path::Path, name: &str, spec: &Value, steps: &[Value]) -> String {
+    fn write_scenario(dir: &Path, name: &str, spec: &Value, steps: &[Value]) -> String {
         let file = dir.join(format!("{name}.scenario.json"));
         let scenario = json!({ "format": "telar.scenario/1", "id": format!("std-judgment/{name}"),
                                "title": name, "spec": spec, "steps": steps });
