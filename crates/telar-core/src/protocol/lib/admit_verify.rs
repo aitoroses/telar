@@ -1,8 +1,14 @@
-use super::ids::{MessageKindName, ProtocolName, RoleName, SchemaName, StateName, StepName};
-use super::schema::{TypeSchema, find_schema_ref_issues};
+use super::ids::{
+    ClassName, MessageKindName, ProtocolName, RoleName, SchemaName, StateName, StepName,
+};
+use super::jcs::ExactJson;
+use super::schema::{
+    FieldSchema, TypeSchema, ValidatorRegistry, find_schema_ref_issues, validate_value,
+};
 use super::spec::{
-    AuthorizationTarget, CasesSpec, ChildrenCondition, EffectSpec, MessageDecl, NeedSpec,
-    ProtocolSpec, RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
+    AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, CasesSpec, ChildrenCondition,
+    EffectSpec, MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode,
+    RoleAnswerShapeMap, RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
 };
 use super::template::ParsedTemplate;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -17,6 +23,17 @@ pub(super) fn verify_semantics(
             &err.path,
             err.message,
             SpecProblemKind::UnknownReference,
+        ));
+    }
+    if cases
+        .schemas()
+        .keys()
+        .any(|s| s.as_str() == "bound-resolution")
+    {
+        problems.push(SpecProblem::new(
+            "schemas.bound-resolution",
+            "schema \"bound-resolution\" is reserved",
+            SpecProblemKind::SchemaViolation,
         ));
     }
     if !cases.classes().contains_key(cases.governed_by()) {
@@ -35,14 +52,19 @@ pub(super) fn verify_semantics(
     }
     verify_classes_and_checks(cases, problems);
     let templates = verify_actions_and_messages(cases, problems);
+    let mut role_shapes = BTreeMap::new();
     for (pname, proto) in cases.protocols() {
-        verify_protocol(pname, proto, cases, problems);
+        role_shapes.insert(
+            pname.clone(),
+            verify_protocol(pname, proto, cases, problems),
+        );
     }
     for role in roster.seating.keys() {
         check_role_exists(cases, role, &format!("roster.seating.{role}"), problems);
     }
     if problems.is_empty() {
         cases.set_parsed_templates(templates);
+        cases.set_role_shapes(role_shapes);
     }
 }
 
@@ -183,7 +205,7 @@ fn verify_protocol(
     proto: &ProtocolSpec,
     cases: &CasesSpec,
     problems: &mut Vec<SpecProblem>,
-) {
+) -> RoleAnswerShapeMap {
     let ppath = format!("protocols.{pname}");
     if !proto.states.contains(&proto.start) {
         problems.push(SpecProblem::new(
@@ -230,8 +252,9 @@ fn verify_protocol(
             problems,
         );
     }
-    verify_protocol_steps(proto, &ppath, cases, problems);
+    let shapes = verify_protocol_steps(proto, &ppath, cases, problems);
     verify_protocol_graph(proto, &ppath, problems);
+    shapes
 }
 
 fn verify_protocol_steps(
@@ -239,7 +262,7 @@ fn verify_protocol_steps(
     ppath: &str,
     cases: &CasesSpec,
     problems: &mut Vec<SpecProblem>,
-) {
+) -> RoleAnswerShapeMap {
     let mut seen = BTreeSet::new();
     let bounded: BTreeSet<&StepName> = proto
         .steps
@@ -247,40 +270,29 @@ fn verify_protocol_steps(
         .filter(|s| s.bound.is_some())
         .map(|s| &s.name)
         .collect();
+    let pinned = collect_pinned(proto);
+    let data = Verifier::new(cases, problems).verify_proto_data(proto, ppath);
+    let mut shapes = RoleAccMap::new();
     for (idx, step) in proto.steps.iter().enumerate() {
         let spath = format!("{ppath}.steps[{idx}]");
         verify_step_endpoints(proto, step, &spath, &mut seen, problems);
-        match &step.bound {
-            Some(StepBound::Inline(bound)) => {
-                check_role_exists(
-                    cases,
-                    &bound.on_limit,
-                    &format!("{spath}.bound.onLimit"),
-                    problems,
-                );
-            }
-            Some(StepBound::Shared(name)) if !proto.bounds.contains_key(name) => {
-                problems.push(SpecProblem::new(
-                    &format!("{spath}.bound.ref"),
-                    format!("unknown shared bound {name}"),
-                    SpecProblemKind::UnknownReference,
-                ));
-            }
-            Some(StepBound::Shared(_)) | None => {}
-        }
+        let ctx = StepCtx::new(proto, data, &pinned, step);
+        let mut v = Verifier::new(cases, problems);
+        v.verify_step_bound(&ctx, step.bound.as_ref(), &spath);
         for (ni, need) in step.needs.iter().enumerate() {
             verify_need(
+                &mut v,
+                &ctx,
                 need,
                 &format!("{spath}.needs[{ni}]"),
-                &bounded,
-                cases,
-                problems,
+                (&bounded, &mut shapes),
             );
         }
         for (ei, eff) in step.then.iter().enumerate() {
-            verify_effect(eff, &format!("{spath}.then[{ei}]"), cases, problems);
+            verify_effect(&mut v, &ctx, eff, &format!("{spath}.then[{ei}]"));
         }
     }
+    Verifier::new(cases, problems).finalize_shapes(shapes)
 }
 
 fn verify_step_endpoints<'a>(
@@ -320,51 +332,57 @@ fn verify_step_endpoints<'a>(
 }
 
 fn verify_need(
+    v: &mut Verifier<'_, '_>,
+    ctx: &StepCtx<'_>,
     need: &NeedSpec,
     path: &str,
-    bounded: &BTreeSet<&StepName>,
-    cases: &CasesSpec,
-    problems: &mut Vec<SpecProblem>,
+    (bounded, sh): (&BTreeSet<&StepName>, &mut RoleAccMap),
 ) {
     match need {
-        NeedSpec::Check { check, .. } if !cases.checks().contains_key(check) => {
-            problems.push(SpecProblem::new(
-                &format!("{path}.check"),
-                format!("unknown check {check}"),
-                SpecProblemKind::UnknownReference,
-            ));
+        NeedSpec::Check { check, args } => {
+            if !v.cases.checks().contains_key(check) {
+                v.unknown(&format!("{path}.check"), format!("unknown check {check}"));
+            }
+            for (k, a) in args.iter().filter(|(_, a)| matches!(a, ArgValue::Field(_))) {
+                v.verify_arg(ctx, a, &format!("{path}.args.{k}"));
+            }
         }
         NeedSpec::Any { of } => {
             for (i, sub) in of.iter().enumerate() {
-                verify_need(sub, &format!("{path}.of[{i}]"), bounded, cases, problems);
+                verify_need(v, ctx, sub, &format!("{path}.of[{i}]"), (bounded, sh));
             }
         }
-        NeedSpec::Answer { roles, shape, .. } => {
-            for (i, r) in roles.iter().enumerate() {
-                check_role_exists(cases, r, &format!("{path}.roles[{i}]"), problems);
-            }
-            check_schema_exists(cases, shape, &format!("{path}.shape"), problems);
+        NeedSpec::Answer {
+            roles,
+            shape,
+            variants,
+        } => {
+            v.record_ans(ctx, (roles, shape, variants.as_deref()), path, sh);
         }
-        NeedSpec::Authorization(target) => verify_auth_target(target, path, cases, problems),
+        NeedSpec::Authorization(target) => {
+            verify_auth_target(target, path, v.cases, v.problems);
+            v.verify_auth_pinned(ctx, target, path);
+        }
         NeedSpec::Children {
-            protocol: Some(p),
+            protocol,
             condition,
             ..
-        } => check_children_protocol_ref(p, condition, path, cases, problems),
+        } => {
+            v.verify_children(ctx, protocol.as_ref(), condition, path);
+        }
         NeedSpec::Message {
             message_kind,
             from_roles,
-        } => verify_message_need(message_kind, from_roles, path, cases, problems),
+        } => {
+            verify_message_need(message_kind, from_roles, path, v.cases, v.problems);
+        }
         NeedSpec::BoundReached { step } if !bounded.contains(step) => {
-            problems.push(SpecProblem::new(
+            v.unknown(
                 &format!("{path}.step"),
                 format!("bound-reached step {step} has no bound"),
-                SpecProblemKind::UnknownReference,
-            ));
+            );
         }
-        NeedSpec::Check { .. }
-        | NeedSpec::Children { protocol: None, .. }
-        | NeedSpec::BoundReached { .. } => {}
+        NeedSpec::BoundReached { .. } => {}
     }
 }
 
@@ -444,43 +462,40 @@ fn check_children_protocol_ref(
     }
 }
 
-fn verify_effect(eff: &EffectSpec, path: &str, cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
+fn verify_effect(v: &mut Verifier<'_, '_>, ctx: &StepCtx<'_>, eff: &EffectSpec, p: &str) {
     match eff {
-        EffectSpec::RecordData { .. } => {}
+        EffectSpec::RecordData {
+            mode,
+            target_field,
+            source,
+        } => v.verify_record(ctx, (*mode, target_field), source, p),
         EffectSpec::OpenChild {
-            protocol, for_role, ..
+            protocol,
+            for_role,
+            seat_scope_from_field,
+            data_map,
         } => {
-            if !cases.protocols().contains_key(protocol) {
-                problems.push(SpecProblem::new(
-                    &format!("{path}.protocol"),
-                    format!("unknown protocol {protocol}"),
-                    SpecProblemKind::UnknownReference,
-                ));
-            }
-            check_role_exists(cases, for_role, &format!("{path}.forRole"), problems);
+            check_role_exists(v.cases, for_role, &format!("{p}.forRole"), v.problems);
+            v.verify_child(
+                ctx,
+                (protocol, seat_scope_from_field.as_deref()),
+                data_map,
+                p,
+            );
         }
         EffectSpec::EmitMessage {
             message_kind,
             to_role,
-            ..
+            payload_map,
         } => {
-            if !cases.messages().contains_key(message_kind) {
-                problems.push(SpecProblem::new(
-                    &format!("{path}.messageKind"),
-                    format!("unknown message {message_kind}"),
-                    SpecProblemKind::UnknownReference,
-                ));
-            }
-            check_role_exists(cases, to_role, &format!("{path}.toRole"), problems);
+            check_role_exists(v.cases, to_role, &format!("{p}.toRole"), v.problems);
+            v.verify_emit(ctx, message_kind, payload_map, p);
         }
-        EffectSpec::CallAction { action, .. } => {
-            if !cases.actions().contains_key(action) {
-                problems.push(SpecProblem::new(
-                    &format!("{path}.action"),
-                    format!("unknown action {action}"),
-                    SpecProblemKind::UnknownReference,
-                ));
+        EffectSpec::CallAction { action, args } => {
+            if !v.cases.actions().contains_key(action) {
+                v.unknown(&format!("{p}.action"), format!("unknown action {action}"));
             }
+            v.verify_args(ctx, args, &format!("{p}.args"));
         }
     }
 }
@@ -615,4 +630,520 @@ fn check_schema_exists(
             SpecProblemKind::UnknownReference,
         ));
     }
+}
+
+type AnsRef<'a> = (&'a SchemaName, Option<&'a [String]>);
+type FieldMap = BTreeMap<String, FieldSchema>;
+type ArgMap = BTreeMap<String, ArgValue>;
+type RoleAccMap = BTreeMap<(StateName, RoleName), RoleShapeAcc>;
+type PinnedClassMap<'a> = BTreeMap<&'a str, BTreeSet<&'a ClassName>>;
+type AnsParts<'a> = (&'a [RoleName], &'a SchemaName, Option<&'a [String]>);
+
+#[derive(Clone, Copy)]
+enum StrKind {
+    Strict,
+    OrEnum,
+}
+
+struct RoleShapeAcc {
+    shape: SchemaName,
+    variant_steps: BTreeMap<String, StepName>,
+    catch_all: Option<StepName>,
+}
+
+struct StepCtx<'a> {
+    proto: &'a ProtocolSpec,
+    data: Option<&'a FieldMap>,
+    pinned: &'a PinnedClassMap<'a>,
+    answer: Option<AnsRef<'a>>,
+    step_name: &'a StepName,
+    step_from: &'a StateName,
+}
+
+impl<'a> StepCtx<'a> {
+    fn new(
+        p: &'a ProtocolSpec,
+        d: Option<&'a FieldMap>,
+        pin: &'a PinnedClassMap<'a>,
+        s: &'a StepSpec,
+    ) -> Self {
+        let answer = s.needs.iter().find_map(|n| {
+            if let NeedSpec::Answer {
+                shape, variants, ..
+            } = n
+            {
+                Some((shape, variants.as_deref()))
+            } else {
+                None
+            }
+        });
+        Self {
+            proto: p,
+            data: d,
+            pinned: pin,
+            answer,
+            step_name: &s.name,
+            step_from: &s.from,
+        }
+    }
+}
+
+struct Verifier<'a, 'b> {
+    cases: &'a CasesSpec,
+    problems: &'b mut Vec<SpecProblem>,
+}
+
+impl<'a, 'b> Verifier<'a, 'b> {
+    const fn new(cases: &'a CasesSpec, problems: &'b mut Vec<SpecProblem>) -> Self {
+        Self { cases, problems }
+    }
+    fn err(&mut self, p: &str, m: impl Into<String>, k: SpecProblemKind) {
+        self.problems.push(SpecProblem::new(p, m, k));
+    }
+    fn unknown(&mut self, p: &str, m: impl Into<String>) {
+        self.err(p, m, SpecProblemKind::UnknownReference);
+    }
+    fn viol(&mut self, p: &str, m: impl Into<String>) {
+        self.err(p, m, SpecProblemKind::SchemaViolation);
+    }
+    fn ambig(&mut self, p: &str, m: impl Into<String>) {
+        self.err(p, m, SpecProblemKind::AmbiguousRoleDebtShape);
+    }
+    fn resolve(&self, mut cur: &'a TypeSchema) -> Option<&'a TypeSchema> {
+        let mut seen = BTreeSet::new();
+        while let TypeSchema::Ref(name) = cur {
+            if !seen.insert(name) {
+                return None;
+            }
+            cur = self.cases.schemas().get(name)?;
+        }
+        Some(cur)
+    }
+    fn resolve_name(&self, name: &SchemaName) -> Option<&'a TypeSchema> {
+        self.cases.schemas().get(name).and_then(|s| self.resolve(s))
+    }
+    fn struct_fields(&self, name: &SchemaName) -> Option<&'a FieldMap> {
+        if let TypeSchema::Struct { fields, .. } = self.resolve_name(name)? {
+            Some(fields)
+        } else {
+            None
+        }
+    }
+    fn check_str(&mut self, data: &FieldMap, f: &str, p: &str, kind: StrKind) {
+        let Some(fs) = data.get(f) else {
+            return self.unknown(p, format!("unknown field {f:?}"));
+        };
+        let ok = matches!(
+            (self.resolve(&fs.schema), kind),
+            (Some(TypeSchema::String { .. }), _) | (Some(TypeSchema::Enum { .. }), StrKind::OrEnum)
+        );
+        if !ok {
+            self.viol(p, format!("field {f:?} must resolve to string"));
+        }
+    }
+    fn verify_step_bound(&mut self, ctx: &StepCtx<'_>, bound: Option<&StepBound>, sp: &str) {
+        if let Some(StepBound::Inline(b)) = bound {
+            check_role_exists(
+                self.cases,
+                &b.on_limit,
+                &format!("{sp}.bound.onLimit"),
+                self.problems,
+            );
+            if let (Some(df), Some(bf)) = (ctx.data, &b.by_field) {
+                self.check_str(
+                    df,
+                    &bf.field,
+                    &format!("{sp}.bound.byField.field"),
+                    StrKind::OrEnum,
+                );
+            }
+        } else if let Some(StepBound::Shared(n)) = bound
+            && !ctx.proto.bounds.contains_key(n)
+        {
+            self.unknown(
+                &format!("{sp}.bound.ref"),
+                format!("unknown shared bound {n}"),
+            );
+        }
+    }
+    fn verify_proto_data(&mut self, proto: &ProtocolSpec, pp: &str) -> Option<&'a FieldMap> {
+        let Some(data) = self.struct_fields(&proto.data_schema) else {
+            if self.cases.schemas().contains_key(&proto.data_schema) {
+                self.viol(&format!("{pp}.data"), "protocol data must be struct");
+            }
+            return None;
+        };
+        if let Some(od) = &proto.open_data {
+            self.verify_open_data(proto, od, data, &format!("{pp}.openData"));
+        }
+        let reg = ValidatorRegistry::new();
+        for (f, pol) in &proto.engine_managed_fields {
+            let fp = format!("{pp}.engineManagedFields.{f}");
+            let Some(fs) = data.get(f) else {
+                self.unknown(&fp, format!("unknown engineManagedField {f:?}"));
+                continue;
+            };
+            if let Some(v) = &pol.default
+                && let Some(e) = validate_value(&fs.schema, v, self.cases.schemas(), &reg).first()
+            {
+                self.viol(&format!("{fp}.default"), format!("invalid default: {e}"));
+            }
+        }
+        if let Some(pred) = &proto.predecessor_field {
+            self.check_str(
+                data,
+                pred,
+                &format!("{pp}.predecessorField"),
+                StrKind::Strict,
+            );
+        }
+        for (bn, b) in &proto.bounds {
+            if let Some(bf) = &b.by_field {
+                self.check_str(
+                    data,
+                    &bf.field,
+                    &format!("{pp}.bounds.{bn}.byField.field"),
+                    StrKind::OrEnum,
+                );
+            }
+        }
+        Some(data)
+    }
+    fn verify_open_data(
+        &mut self,
+        proto: &ProtocolSpec,
+        od: &SchemaName,
+        data: &FieldMap,
+        p: &str,
+    ) {
+        let Some(od_fields) = self.struct_fields(od) else {
+            if self.cases.schemas().contains_key(od) {
+                self.viol(p, format!("openData {od} must be struct"));
+            }
+            return;
+        };
+        for f in od_fields.keys() {
+            if !data.contains_key(f) {
+                self.unknown(p, format!("openData field {f:?} not in data"));
+            }
+            if proto.engine_managed_fields.contains_key(f) {
+                self.viol(p, format!("openData {f:?} overlaps managed"));
+            }
+        }
+    }
+    fn verify_auth_pinned(&mut self, ctx: &StepCtx<'_>, target: &AuthorizationTarget, np: &str) {
+        let AuthorizationTarget::FromCaseField { field: f, .. } = target else {
+            return;
+        };
+        let fp = format!("{np}.classFromCaseField");
+        if let Some(df) = ctx.data {
+            self.check_str(df, f, &fp, StrKind::OrEnum);
+        }
+        let Some(pol) = ctx.proto.engine_managed_fields.get(f) else {
+            return self.viol(&fp, format!("{f:?} must be in engineManagedFields"));
+        };
+        if pol.allow_from_parent_effect {
+            self.viol(&fp, format!("{f:?} cannot allowFromParentEffect"));
+        }
+    }
+    fn verify_children(
+        &mut self,
+        ctx: &StepCtx<'_>,
+        p: Option<&ProtocolName>,
+        c: &ChildrenCondition,
+        np: &str,
+    ) {
+        if let Some(p) = p {
+            check_children_protocol_ref(p, c, np, self.cases, self.problems);
+            if self.cases.protocols().contains_key(p) && !ctx.proto.children.contains(p) {
+                self.unknown(&format!("{np}.protocol"), format!("{p} not in children"));
+            }
+            return;
+        }
+        let ChildrenCondition::State(st) = c else {
+            return;
+        };
+        let sp = format!("{np}.state");
+        if ctx.proto.children.is_empty() {
+            self.unknown(&sp, format!("state {st} requires children"));
+        }
+        for child in &ctx.proto.children {
+            if self
+                .cases
+                .protocols()
+                .get(child)
+                .is_some_and(|cp| !cp.states.contains(st))
+            {
+                self.unknown(&sp, format!("unknown state {st} on {child}"));
+            }
+        }
+    }
+    fn record_ans(
+        &mut self,
+        ctx: &StepCtx<'_>,
+        (roles, shape, vars): AnsParts<'_>,
+        np: &str,
+        sh: &mut RoleAccMap,
+    ) {
+        for (i, r) in roles.iter().enumerate() {
+            check_role_exists(self.cases, r, &format!("{np}.roles[{i}]"), self.problems);
+        }
+        check_schema_exists(self.cases, shape, &format!("{np}.shape"), self.problems);
+        self.verify_variants(shape, vars, np);
+        for role in roles {
+            let key = (ctx.step_from.clone(), role.clone());
+            let acc = sh.entry(key.clone()).or_insert_with(|| RoleShapeAcc {
+                shape: shape.clone(),
+                variant_steps: BTreeMap::new(),
+                catch_all: None,
+            });
+            let label = format!("({}, {})", key.0, key.1);
+            if &acc.shape == shape {
+                self.record_role_vars(acc, (&label, ctx.step_name), vars, np);
+            } else {
+                self.ambig(&format!("{np}.shape"), format!("ambiguous shape {label}"));
+            }
+        }
+    }
+    fn verify_variants(&mut self, shape: &SchemaName, vars: Option<&[String]>, np: &str) {
+        let Some(list) = vars else { return };
+        let Some(res) = self.resolve_name(shape) else {
+            return;
+        };
+        let TypeSchema::Union { variants: uv, .. } = res else {
+            return self.viol(
+                &format!("{np}.variants"),
+                format!("variants need union {shape}"),
+            );
+        };
+        for (vi, v) in list.iter().enumerate() {
+            if !uv.contains_key(v) {
+                self.unknown(
+                    &format!("{np}.variants[{vi}]"),
+                    format!("unknown variant {v:?}"),
+                );
+            }
+        }
+    }
+    fn record_role_vars(
+        &mut self,
+        acc: &mut RoleShapeAcc,
+        (lbl, step): (&str, &StepName),
+        vars: Option<&[String]>,
+        np: &str,
+    ) {
+        let Some(list) = vars else {
+            if acc.catch_all.is_some() || !acc.variant_steps.is_empty() {
+                self.ambig(np, format!("ambiguous step {lbl}"));
+            } else {
+                acc.catch_all = Some(step.clone());
+            }
+            return;
+        };
+        if acc.catch_all.is_some() {
+            return self.ambig(np, format!("ambiguous variants {lbl}"));
+        }
+        let vp = format!("{np}.variants");
+        for v in list {
+            if acc.variant_steps.insert(v.clone(), step.clone()).is_some() {
+                self.ambig(&vp, format!("duplicate variant {v:?}"));
+            }
+        }
+    }
+    fn finalize_shapes(&self, shapes: RoleAccMap) -> RoleAnswerShapeMap {
+        shapes
+            .into_iter()
+            .map(|(k, a)| {
+                let tag = if let Some(TypeSchema::Union { tag, .. }) = self.resolve_name(&a.shape) {
+                    Some(tag.clone())
+                } else {
+                    None
+                };
+                (
+                    k,
+                    AdmittedRoleAnswerShape::new(a.shape, tag, a.variant_steps, a.catch_all),
+                )
+            })
+            .collect()
+    }
+    fn verify_record(
+        &mut self,
+        ctx: &StepCtx<'_>,
+        (mode, t): (RecordMode, &str),
+        src: &RecordDataSource,
+        ep: &str,
+    ) {
+        if let Some(allow) = ctx.pinned.get(t)
+            && !(mode == RecordMode::Set
+                && matches!(src, RecordDataSource::Value(ArgValue::Literal(ExactJson::String(s))) if allow.iter().any(|c| c.as_str() == s)))
+        {
+            self.viol(ep, format!("record-data to {t:?} requires literal class"));
+        }
+        let Some(df) = ctx.data else { return };
+        let tp = format!("{ep}.targetField");
+        let Some(tf) = df.get(t) else {
+            return self.unknown(&tp, format!("unknown targetField {t:?}"));
+        };
+        let elem = if mode == RecordMode::Append {
+            if let Some(TypeSchema::Array { item, .. }) = self.resolve(&tf.schema) {
+                Some(item.as_ref())
+            } else {
+                self.viol(&tp, format!("{t:?} must be array"));
+                None
+            }
+        } else {
+            Some(&tf.schema)
+        };
+        match src {
+            RecordDataSource::FromAnswerField(f) => {
+                self.verify_ans_field(ctx, f, &format!("{ep}.fromAnswerField"));
+            }
+            RecordDataSource::Value(arg) => self.verify_arg(ctx, arg, &format!("{ep}.value")),
+            RecordDataSource::ValueMap(map) => {
+                let vp = format!("{ep}.valueMap");
+                self.verify_args(ctx, map, &vp);
+                if let Some(TypeSchema::Struct { fields, .. }) = elem.and_then(|s| self.resolve(s))
+                {
+                    self.verify_map_struct(map, fields, &vp);
+                }
+            }
+        }
+    }
+    fn verify_emit(&mut self, ctx: &StepCtx<'_>, k: &MessageKindName, map: &ArgMap, p: &str) {
+        let pp = format!("{p}.payloadMap");
+        self.verify_args(ctx, map, &pp);
+        let Some(m) = self.cases.messages().get(k) else {
+            return self.unknown(&format!("{p}.messageKind"), format!("unknown message {k}"));
+        };
+        if let Some(f) = self.struct_fields(&m.payload_schema) {
+            self.verify_map_struct(map, f, &pp);
+        }
+    }
+    fn verify_child(
+        &mut self,
+        ctx: &StepCtx<'_>,
+        (child, sf): (&ProtocolName, Option<&str>),
+        map: &ArgMap,
+        ep: &str,
+    ) {
+        let dp = format!("{ep}.dataMap");
+        self.verify_args(ctx, map, &dp);
+        let Some(cp) = self.cases.protocols().get(child) else {
+            return self.unknown(
+                &format!("{ep}.protocol"),
+                format!("unknown protocol {child}"),
+            );
+        };
+        if !ctx.proto.children.contains(child) {
+            self.unknown(
+                &format!("{ep}.protocol"),
+                format!("{child} not in children"),
+            );
+        }
+        let Some(cf) = self.struct_fields(&cp.data_schema) else {
+            return;
+        };
+        let m = &cp.engine_managed_fields;
+        for k in map.keys() {
+            if !cf.contains_key(k) {
+                self.unknown(&format!("{dp}.{k}"), format!("unknown child field {k:?}"));
+            }
+            if m.get(k).is_some_and(|p| !p.allow_from_parent_effect) {
+                self.viol(
+                    &format!("{dp}.{k}"),
+                    format!("managed field {k:?} forbids open-child"),
+                );
+            }
+        }
+        for (f, fs) in cf {
+            if !fs.optional && !map.contains_key(f) && m.get(f).is_none_or(|p| p.default.is_none())
+            {
+                self.viol(&dp, format!("missing child field {f:?}"));
+            }
+        }
+        if let Some(sf) = sf {
+            let sp = format!("{ep}.seatScopeFromField");
+            self.check_str(cf, sf, &sp, StrKind::OrEnum);
+            if !map.contains_key(sf) {
+                self.viol(&sp, format!("{sf:?} must be in dataMap"));
+            }
+        }
+    }
+    fn verify_args(&mut self, ctx: &StepCtx<'_>, map: &ArgMap, base: &str) {
+        for (k, arg) in map {
+            self.verify_arg(ctx, arg, &format!("{base}.{k}"));
+        }
+    }
+    fn verify_arg(&mut self, ctx: &StepCtx<'_>, arg: &ArgValue, p: &str) {
+        match arg {
+            ArgValue::Field(f) if ctx.data.is_some_and(|d| !d.contains_key(f)) => {
+                self.unknown(p, format!("unknown $field {f:?}"));
+            }
+            ArgValue::Answer(f) => self.verify_ans_field(ctx, f, p),
+            ArgValue::Field(_) | ArgValue::Literal(_) => {}
+        }
+    }
+    fn verify_map_struct(&mut self, map: &ArgMap, fields: &FieldMap, p: &str) {
+        for k in map.keys() {
+            if !fields.contains_key(k) {
+                self.unknown(&format!("{p}.{k}"), format!("unknown field {k:?}"));
+            }
+        }
+        for (f, fs) in fields {
+            if !fs.optional && !map.contains_key(f) {
+                self.viol(p, format!("missing required field {f:?}"));
+            }
+        }
+    }
+    fn verify_ans_field(&mut self, ctx: &StepCtx<'_>, field: &str, p: &str) {
+        let Some((shape, vars)) = ctx.answer else {
+            return self.viol(p, format!("$answer {field:?} requires answer need"));
+        };
+        let Some(res) = self.resolve_name(shape) else {
+            return;
+        };
+        if let TypeSchema::Struct { fields, .. } = res {
+            if !fields.contains_key(field) {
+                self.unknown(p, format!("unknown answer field {field:?} on {shape}"));
+            }
+            return;
+        }
+        let TypeSchema::Union { variants: uv, .. } = res else {
+            return;
+        };
+        let sel: Vec<&str> = vars.map_or_else(
+            || uv.keys().map(String::as_str).collect(),
+            |l| l.iter().map(String::as_str).collect(),
+        );
+        for v in sel {
+            if let Some(TypeSchema::Struct { fields, .. }) = uv.get(v).and_then(|s| self.resolve(s))
+                && !fields.contains_key(field)
+            {
+                self.unknown(p, format!("unknown answer field {field:?} on variant {v}"));
+            }
+        }
+    }
+}
+
+fn collect_pinned(proto: &ProtocolSpec) -> PinnedClassMap<'_> {
+    fn walk<'a>(needs: &'a [NeedSpec], out: &mut PinnedClassMap<'a>) {
+        for need in needs {
+            if let NeedSpec::Authorization(AuthorizationTarget::FromCaseField {
+                field,
+                allowed_classes,
+            }) = need
+            {
+                out.entry(field.as_str())
+                    .or_default()
+                    .extend(allowed_classes);
+            } else if let NeedSpec::Any { of } = need {
+                walk(of, out);
+            }
+        }
+    }
+    let mut out = PinnedClassMap::new();
+    for s in &proto.steps {
+        walk(&s.needs, &mut out);
+    }
+    out
 }

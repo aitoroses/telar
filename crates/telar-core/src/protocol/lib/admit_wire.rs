@@ -284,6 +284,7 @@ fn convert_protocol(
         children: raw.children,
         bounds,
         steps,
+        role_answer_shapes: BTreeMap::new(),
     })
 }
 

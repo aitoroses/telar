@@ -1,13 +1,14 @@
 mod lib;
 
 pub use self::lib::{
-    AckDecl, ActionDecl, ActionId, ArgValue, AuthorizationTarget, BoundByField, BoundKey,
-    BoundLimit, BoundName, BoundSpec, CanonicalError, CaseId, CasesHash, CasesSpec, CheckDecl,
-    CheckId, ChildrenCondition, ClassDecl, ClassName, DataMap, DelegationDecl, EffectSpec,
-    EffortLevel, EngineManagedFieldPolicy, ExactJson, FallbackSeatBinding, FieldSchema, HashError,
-    IdError, InstallationSpec, JsonInteger, JsonNumber, JsonSchemaError, LiteralValue, MessageDecl,
-    MessageKindName, Namespace, NamespacedName, NeedSpec, NonEmptyString, ParsedTemplate,
-    PatternMatcher, ProtocolName, ProtocolSpec, RecordDataSource, RecordMode, RoleName, RosterHash,
+    AckDecl, ActionDecl, ActionId, AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget,
+    BoundByField, BoundKey, BoundLimit, BoundName, BoundSpec, CanonicalError, CaseId, CasesHash,
+    CasesSpec, CheckDecl, CheckId, ChildrenCondition, ClassDecl, ClassName, DataMap,
+    DelegationDecl, EffectSpec, EffortLevel, EngineManagedFieldPolicy, ExactJson,
+    FallbackSeatBinding, FieldSchema, HashError, IdError, InstallationSpec, JsonInteger,
+    JsonNumber, JsonSchemaError, LiteralValue, MessageDecl, MessageKindName, Namespace,
+    NamespacedName, NeedSpec, NonEmptyString, ParsedTemplate, PatternMatcher, ProtocolName,
+    ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap, RoleName, RosterHash,
     RosterSpec, SchemaName, SeatBinding, Sha256Hex, SpecHash, SpecProblem, SpecProblemKind,
     SpecVersion, StateName, StepBound, StepName, StepSpec, StoredInstallationSpec, StrictJsonError,
     TypeSchema, ValidatorRegistry, ValueError, ValueValidator, canonicalize_json, cmp_data_map,

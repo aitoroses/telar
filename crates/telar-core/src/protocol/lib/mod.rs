@@ -27,10 +27,11 @@ pub use self::schema::{
     data_map_to_value, validate_data_map, validate_value,
 };
 pub use self::spec::{
-    AckDecl, ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundKey, BoundLimit,
-    BoundSpec, CasesSpec, CheckDecl, ChildrenCondition, ClassDecl, DelegationDecl, EffectSpec,
-    EffortLevel, EngineManagedFieldPolicy, FallbackSeatBinding, InstallationSpec, MessageDecl,
-    NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RosterSpec, SeatBinding, SpecProblem,
-    SpecProblemKind, SpecVersion, StepBound, StepSpec, StoredInstallationSpec,
+    AckDecl, ActionDecl, AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundByField,
+    BoundKey, BoundLimit, BoundSpec, CasesSpec, CheckDecl, ChildrenCondition, ClassDecl,
+    DelegationDecl, EffectSpec, EffortLevel, EngineManagedFieldPolicy, FallbackSeatBinding,
+    InstallationSpec, MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode,
+    RoleAnswerShapeMap, RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, SpecVersion,
+    StepBound, StepSpec, StoredInstallationSpec,
 };
 pub use self::template::ParsedTemplate;
