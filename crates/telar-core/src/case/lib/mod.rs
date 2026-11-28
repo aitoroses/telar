@@ -195,6 +195,16 @@ pub enum ReplayError {
         case_id: String,
         reason: String,
     },
+    #[error("step {step} on {case_id} is not the step live chooses: {reason}")]
+    UndecidedStep {
+        case_id: String,
+        step: String,
+        reason: String,
+    },
+    #[error(
+        "check {check} on case {case_id} answers an evaluation its batch already answered differently"
+    )]
+    ConflictingCheckAnswer { case_id: String, check: String },
     #[error("duplicate case open for {case_id}")]
     DuplicateCaseOpen { case_id: String },
     #[error("unknown case {case_id}")]
