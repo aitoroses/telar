@@ -11,7 +11,7 @@ Engine slices for telar-guild T6–T9. Each is its own ticket, and each blocks t
 - [T6a: Answers by file, prose checks and delivery](t6a-answers-by-file-and-delivery.md): field problems with fixes, instructions from schema annotations, `telar draft`/`check`/`answer`, `telar.std/prose/1`, `telar.std/brief/2`, and delivery facts gated by an installation's send hook. Blocks T6 and T9a.
 - [T9a: Acks, deadlines and miss policies](t9a-acks-and-deadlines.md): ack declarations, read and acked facts, deadlines with one `ack-missed` per attempt, and redeliver or open as miss actions. Blocks T9.
 
-Order: T8a first (one PR). Then T7a and T6a in parallel. Then T9a, once T6a PR 4 (delivery) and T7a PR 3 (seat labels) land. All four change `telar.spec.v1.schema.json`, so their schema PRs land in that order: T8a, T7a PR 1, T6a PR 1, T9a PR 1. Every addition is optional, so the published vectors keep their hashes.
+Order: the PRs land on `main` as T8a, T7a 1–4, T6a 1–5, T9a 1–4. T7a and T6a may be built in parallel, but merge in that order, because all four tickets change `telar.spec.v1.schema.json`. Every addition is optional, so the published vectors keep their hashes. telar-guild pins only merge commits of `main`; its design README lists which of these PRs each guild PR's pin contains.
 
 ## Milestone A
 
@@ -57,3 +57,22 @@ Milestone A tickets T3–T5 live in `telar-guild` under `docs/design/`:
 | F21 | Enforced one declared answer union (`shape`) per `(state, role)` at admission so enumeration (`debts`/`seatDebts`) and payment share one exact model; proved `waiting-on-you` User debt and both discharges. | [t5a-engine.md](t5a-engine.md) §§3, 5 |
 
 > Note: `t2-minimal-engine.md` remains pinned at `032f883` for the T2 builder; the `bind-seat` discriminated `binding` shape, `record-data` `value`/`valueMap` sources, and `protocol.openData`/`engineManagedFields` additions land with T5a and do not affect any executable T2 fixture or capability.
+
+## Milestone B review round 1
+
+| Finding | Change | Section |
+| --- | --- | --- |
+| D1 | One merge order on `main`; guild pins integrated merge commits only | Order above |
+| D2 | `hook:<ns>.send` wire (subject `Message` or `Draft`, `{ allow, reason }`) and its vectors are the one source; `--plugin` on the CLI with `PLUGIN_REQUIRED` and `SEND_DENIED` | T6a §§2, 4, 6–8 |
+| D3 | `brief/2` runs `prose/1` on every text and evidence title; `expectError.fields` matches `fix` | T6a §2, §8 |
+| D4 | `$cause.fact` names one answer occurrence; judgment `subject` for `where` | T7a §2 |
+| D5 | Typed `input` per question; judgment-kind seam (answer shape, outcomes, record map); a non-choice kind in the vectors | T7a §2, §7 |
+| D6 | Every rung labelled; deciding states fail with `NO_DECISION` or `AMBIGUOUS_STEP` | T7a §2, §5, §8 |
+| D7 | `fromPredecessor` managed fields; `settledRungIndex` in the contract | T8a §2, T7a §2 |
+| D8 | Check arguments stay `$field` and `$literal`; guild's T8 needs no answer-derived argument | T7a §2 |
+| D10 | `$cause.fact` gives guild a round identity | T7a §2 |
+| D11 | A bound linked to a `bound-reached` step resolves through it, not `BoundResolution` | T8a §2, §8 |
+| D14 | `MissAction::Open.dataMap` wire names; admission requires the target's `openData` | T9a §2, §4 |
+| D15 | Read and ack need a delivery to that seat; `clock-advanced` batches; replay refuses a missing due miss or effect | T9a §2, §4, §8 |
+
+D9, D12, D13 and D16 change only telar-guild.

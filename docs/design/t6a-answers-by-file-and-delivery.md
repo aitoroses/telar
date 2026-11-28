@@ -68,8 +68,8 @@ pub trait ValueValidator {
 pub trait SendGate {
     fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError>;
 }
-pub struct SendInput { message: FactId, case: CaseSummary, to_role: RoleName, seat: SeatSummary,
-                       message_kind: MessageKindName, payload: DataMap, rendered: String }
+pub struct SendInput { subject: SendSubject, case: CaseSummary, to_role: RoleName, seat: SeatSummary, rendered: String }
+pub enum SendSubject { Message { message: FactId, message_kind: MessageKindName }, Draft { shape: SchemaName, variant: Option<String> } }
 pub enum SendVerdict { Allow, Deny { reason: NonEmptyString } }
 
 // telar-core::trail, two new facts
@@ -83,7 +83,7 @@ MessageWithheld  { case_id, message: FactId, seat_id, attempt: Attempt, reason: 
 
 **`telar.std/prose/1`.** It refuses a string holding any of these bare ids: an id telar mints (`c-`, `s-` or `f-` followed by six digits, or a 64-hex spec hash), `#` followed by digits, a run of 7 to 64 hex characters with at least one digit and one letter, or a URL with a scheme. The fix reads: `put "<token>" in evidence as a typed ref { kind, id, title } and name it by its title`. The token list is in `examples/std-prose-parity.json`.
 
-**`telar.std/brief/2`.** It runs `brief/1`'s checks and renders the Brief as Markdown: the headline, the context, the ask, the numbered options each with its consequence, the recommendation with its reason, the evidence as `[title](telar:<kind>/<id>)`, and the urgency.
+**`telar.std/brief/2`.** It runs `brief/1`'s checks, runs `prose/1` on the headline, context, ask, each option's label and consequence, the recommendation's reason and each evidence title (the visible label of its link), and renders the Brief as Markdown: the headline, the context, the ask, the numbered options each with its consequence, the recommendation with its reason, the evidence as `[title](telar:<kind>/<id>)`, and the urgency.
 
 **Draft file `telar.draft/1`** (`docs/design/telar.draft.v1.schema.json`):
 
@@ -94,9 +94,22 @@ MessageWithheld  { case_id, message: FactId, seat_id, attempt: Attempt, reason: 
   "answer": { "_tag": "Merge", "head": null } }   // required fields start as null
 ```
 
-The CLI: `telar draft --trail <db> --seat <id> --case <id> [--variant <tag>] --out <file>`, `telar check --trail <db> <file>`, and `telar answer --trail <db> <file>`. All three run the send gate on the draft's text for the seat. `draft` refuses to write the file if the gate denies it. `answer` appends one batch through `Engine::submit_answer`.
+The CLI: `telar draft --trail <db> --seat <id> --case <id> [--variant <tag>] --out <file>`, `telar check --trail <db> <file>`, and `telar answer --trail <db> <file>`. Each takes T4a's `--plugin <ns> --exec <program> [--arg <a>]...` flags, as `telar scenario run` does, and starts the plugin for its one call. When the trail's pinned spec declares `hooks.send` and no plugin fills `hook:<ns>.send`, the command exits with `PLUGIN_REQUIRED` before reading the draft. All three run the send gate on the draft's text for the seat. `draft` exits with `SEND_DENIED` and the hook's reason and writes no file when the gate denies it. `answer` appends one batch through `Engine::submit_answer`.
 
-Scenario additions: `answer.expectError` gains `fields: [{ path, code }]`, compared exactly as a set, and `expect.debts[c][role]` gains optional `instructions` (field paths and descriptions), compared as a subset.
+**The send hook's wire** (`telar.stdio.v1.schema.json`, `hook:<ns>.send`), camelCase, with every case in `examples/std-send-hook-vectors.json`:
+
+```jsonc
+// call args
+{ "subject": { "_tag": "Message", "message": "f-000012", "messageKind": "ask-brief" },   // or { "_tag": "Draft", "shape": "...", "variant": "Merge" }
+  "case": { "id": "c-000003", "protocol": "conversation", "project": "alpha", "scope": "alpha" },  // project, scope optional
+  "toRole": "lead", "seat": { "id": "s-000002", "role": "lead", "labels": {} }, "rendered": "..." }
+// answer value
+{ "allow": true }   |   { "allow": false, "reason": "<non-empty>" }
+```
+
+The engine sends no payload: a hook judges the rendered text and the routing, and an installation that needs fields puts them in its template.
+
+Scenario additions: `answer.expectError` gains `fields: [{ path, code, fix? }]`, compared exactly as a set, with `fix` compared exactly when present, and `expect.debts[c][role]` gains optional `instructions` (field paths and descriptions), compared as a subset.
 
 ## 3. Module Map
 
@@ -117,7 +130,7 @@ Scenario additions: `answer.expectError` gains `fields: [{ path, code }]`, compa
 | Spec JSON | `telar.spec.v1.schema.json` | The existing admission path. Annotations are decoded once into `TypeSchema` | Negatives: `maxLength` below 1, `validator` id not registered, `hooks.send` without a plugin → `UNSUPPORTED` at preflight |
 | Answer payload (scenario, CLI) | The debt's `TypeSchema` plus `ValidatorRegistry` | `check_answer` only. `submit_answer`, `telar check` and `telar answer` call it | The same payload gives the same `FieldProblems` through a scenario and through `telar check` |
 | Draft file | `telar.draft.v1.schema.json` | `parse_strict_json` → schema → `RawDraft` → `check_answer` on `answer` | Unknown key refused; a draft for a debt that no longer exists refused with `DEBT_NOT_OPEN` |
-| Send hook | `telar.stdio.v1.schema.json`, with `fills` extended to `hook:<ns>.send` | T4a's call/answer path. `value` decodes as `{ "allow": true }` or `{ "allow": false, "reason": "<non-empty>" }` | A malformed verdict fails the run. Replay without the plugin passes |
+| Send hook | `telar.stdio.v1.schema.json`, with `fills` extended to `hook:<ns>.send`, and `examples/std-send-hook-vectors.json` | T4a's call/answer path. Args are encoded once from `SendInput`; `value` decodes as `{ "allow": true }` or `{ "allow": false, "reason": "<non-empty>" }` | Each vector's args equal the engine's encoding; a malformed verdict fails the run; replay without the plugin passes |
 | Prose and Brief rules | `telar-std` | `ProseValidator`, `Brief::from_value` | `std-prose-parity.json` and `std-brief-parity.json` (extended with `brief/2` render cases) run in Rust tests and in telar-guild |
 
 ## 5. Invariants as Types
@@ -140,29 +153,30 @@ Threat model: the gate guards against honest mistakes, such as a project's text 
 | Annotations, `maxLength`, string `validator`, `hooks.send` | telar | telar-guild `lowerEffectSchema` (T6 PR 1) |
 | `telar.std/prose/1`, `telar.std/brief/2` and their parity fixtures | telar | telar-guild `PersonText` and `Brief` (T6 PR 1) |
 | `telar.draft/1` and the three CLI subcommands | telar | telar-guild T6 PR 2 tests |
-| `hook:<ns>.send` input and verdict | telar | telar-guild plugin (T6 PR 3) |
+| `hook:<ns>.send` args, verdict and `std-send-hook-vectors.json` | telar | telar-guild wire codecs and plugin (T6 PR 3) |
+| `--plugin` flags and `PLUGIN_REQUIRED`, `SEND_DENIED` on the three subcommands | telar | telar-guild story 39 (T6 PR 3) |
 | `message-delivered` and `message-withheld` | telar | telar-guild queries (T9) and T9a |
 
 ## 7. Size Plan
 
-About 3,900 changed lines in 5 PRs. Each builds and proves alone on the PRs before it. Generated files: none.
+About 3,950 changed lines in 5 PRs. Each builds and proves alone on the PRs before it. Generated files: none.
 
 | PR | Scope | Est. lines | Proof |
 |---|---|---:|---|
 | 1 | Schema: annotations, `maxLength`, string `validator`, `hooks.send`; decoding, admission; preflight reports `hooks.send` as `UNSUPPORTED` until PR 4 | ~650 | Admission tests; T2 vectors unchanged |
-| 2 | `FieldProblem`, `ValueValidator` new signature (Brief validator migrated), `check_answer`, `answer_instructions`, `AdmittedAnswer`; scenario `expectError.fields` and debt `instructions` | ~850 | Field-problem matrix (one test per `ProblemCode`); the T5a suite still green |
+| 2 | `FieldProblem`, `ValueValidator` new signature (Brief validator migrated), `check_answer`, `answer_instructions`, `AdmittedAnswer`; scenario `expectError.fields` with `fix` and debt `instructions` | ~850 | Field-problem matrix (one test per `ProblemCode`); a wrong `fix` fails the match; the T5a suite still green |
 | 3 | `telar-std::prose`, `brief/2` with `render_text`, template rendering through `render_text`, parity fixtures | ~650 | Parity fixtures green; render golden test |
-| 4 | `SendGate`, delivery facts, store round-trip, delivery at `seat-bound`, replay rules, stdio `hook:` fill | ~950 | Allow, deny and no-hook scenarios with replay; a dropped delivery fact fails replay |
-| 5 | `telar.draft.v1.schema.json`, `telar draft`, `check`, `answer`; gate on drafts | ~800 | CLI tests on a trail from a scenario run with `--trail`: draft, edit, check (one failing field), fix, answer, `scenario replay` |
+| 4 | `SendGate`, delivery facts, store round-trip, delivery at `seat-bound`, replay rules, stdio `hook:` fill, send-hook vectors | ~950 | Allow, deny and no-hook scenarios with replay; a dropped delivery fact fails replay; vector parity |
+| 5 | `telar.draft.v1.schema.json`, `telar draft`, `check`, `answer` with `--plugin`; gate on drafts | ~850 | CLI tests on a trail from a scenario run with `--trail`: draft, edit, check (one failing field), fix, answer, `scenario replay`; on a hook-enabled trail, a fresh `draft` without `--plugin` exits `PLUGIN_REQUIRED`, a denied one exits `SEND_DENIED` with no file |
 
 ## 8. First Failing Tests
 
 1. `check_answer_returns_only_failing_fields` (PR 2).
 2. `wrong_tag_lists_allowed_variants` (PR 2).
 3. `prose_refuses_bare_case_id_with_fix` (PR 3).
-4. `brief2_renders_refs_as_titled_links` (PR 3).
+4. `brief2_renders_refs_as_titled_links` and `brief2_refuses_bare_id_in_evidence_title` (PR 3).
 5. `send_hook_deny_records_withheld_and_replays_without_plugin` (PR 4).
-6. `draft_check_answer_round_trip_on_scenario_trail` (PR 5).
+6. `draft_check_answer_round_trip_on_scenario_trail` and `draft_denied_by_hook_writes_no_file` (PR 5).
 
 ## 9. Out of Scope
 

@@ -4,16 +4,17 @@
 
 **T8a: A parent waits on the right children, and a case's static settings come from the spec.**
 
-guild's full outcome (telar-guild T8) needs three things the engine lacks. A merge must count only the readings of the current head, not those of an earlier round. A parent must branch on how a child ended, for example a size judgment that ended in `split`. And a case needs settings that depend on its project, such as whether the project is production-ready, fixed in the spec the way `bound.byField` fixes a bound. A fourth fix is small: a step whose need is `bound-reached` should appear in a debt only when the bound is reached.
+guild's full outcome (telar-guild T8) and its judgment overrides (T7) need four things the engine lacks. A merge must count only the readings of the current head, not those of an earlier round. A parent must branch on how a child ended, for example a size judgment that ended in `split`. And a case needs settings that depend on its project, such as whether the project is production-ready, fixed in the spec the way `bound.byField` fixes a bound. And an override case needs settings copied from the closed case it follows, so the engine, not the caller, says which rung settled. A fifth fix: a bound with a declared `bound-reached` step is resolved by that step, which appears in a debt only at the limit, and not by T5a's `BoundResolution`.
 
-Blocks telar-guild T8 and the last PR of telar-guild T6. Depends on nothing beyond `main`.
+Blocks telar-guild T8, T7 PR 4 and the last PR of telar-guild T6. Depends on nothing beyond `main`.
 
 Acceptance criteria:
 
 - [ ] A `children` need with `where` counts only children whose field equals the parent's field.
 - [ ] A `children` need with `condition: "ended-in"` holds only for children that ended in the named final state.
 - [ ] An engine-managed field with `byField` takes its value from the spec at open, and a change to the projected values changes `casesHash`.
-- [ ] A step needing `bound-reached` is not offered in a debt before its bound is reached.
+- [ ] An engine-managed field with `fromPredecessor` takes the closed predecessor's value of that field at open.
+- [ ] A step needing `bound-reached` is not offered in a debt before its bound is reached. At the limit, a bound that some step names in `bound-reached` records `bound-limit-reached` but sets no pending `BoundResolution`, so that step is the owner's debt.
 - [ ] Every existing vector in `examples/t2-spec-vectors.json` keeps its hash.
 
 ## 1. Goal and Binding Decisions
@@ -38,6 +39,10 @@ Spec additions (`telar.spec.v1.schema.json`), all optional, so specs that do not
                            "values": { "alpha": "check", "beta": "judgment" } },
               "default": "none",
               "allowFromParentEffect": false } }
+
+// protocol.engineManagedFields[f]: a value copied from the predecessor case at open,
+// in a protocol with "predecessorField": "judgment" and the new "predecessorProtocol": "judgment:size"
+{ "settledRungIndex": { "fromPredecessor": "settledRungIndex", "allowFromParentEffect": false } }
 ```
 
 Core types (`telar-core::protocol`):
@@ -54,10 +59,15 @@ pub struct ChildFilter { child_field: FieldName, parent_field: FieldName } // bo
 pub enum ManagedFieldSource {
     Default(ExactJson),
     ByField { field: FieldName, values: BTreeMap<String, ExactJson>, default: ExactJson },
+    FromPredecessor(FieldName), // admitted only with predecessorField, naming a field of the predecessor's protocol
 }
 ```
 
 `FinalStateName` is a `StateName` that admission found in the child protocol's `final` list, so `EndedIn` cannot name a state a child can never end in. `ManagedFieldSource::ByField` always carries a `default`, so every case gets a value.
+
+`FromPredecessor` requires the protocol to declare `predecessorField` and `predecessorProtocol`, and the named field to exist in that protocol's data with the same `TypeSchema`. At open, the predecessor must be closed and of that protocol (`PREDECESSOR_NOT_CLOSED`, `PREDECESSOR_PROTOCOL_MISMATCH`), and a missing value refuses the open (`PREDECESSOR_FIELD_MISSING`). Replay recomputes the value from the predecessor's recorded data.
+
+**A bound resolved by its step.** Admission links a bound to every step whose need is `bound-reached { bound }`, and requires that step's answer roles to include the bound's `onLimit`. At the limit the engine records `BoundLimitReached` as T5a does. For a linked bound it does not set `pending_bound`, so `run_submit_answer` does not divert the owner's next answer into `BoundResolution`, and the linked step is the owner's debt. A bound with no linked step keeps T5a's behavior.
 
 ## 3. Module Map
 
@@ -65,7 +75,8 @@ pub enum ManagedFieldSource {
 |---|---|
 | `telar-core::protocol` (`spec.rs`, `admit_verify.rs`) | Decode `ended-in`, `where`, `byField` on managed fields; admission checks below |
 | `telar-core::case` (`steps.rs`) | `children_need_met` applies `ChildFilter` and `EndedIn`; `step_reachable_for_debt` evaluates `bound-reached` |
-| `telar-core::case` (`open` path) | `admit_external_open_data` and `admit_child_open_data` fill `ByField` values |
+| `telar-core::case` (`open` path) | `admit_external_open_data` and `admit_child_open_data` fill `ByField` and `FromPredecessor` values |
+| `telar-core::case` (`engine_ops.rs`) | `check_step_bound` sets `pending_bound` only for a bound with no linked `bound-reached` step |
 | `telar-core::trail` | No new fact. `CaseOpened.data` already holds the filled value, and replay recomputes it |
 
 ## 4. Boundaries
@@ -82,20 +93,23 @@ pub enum ManagedFieldSource {
 | `ChildrenCondition::EndedIn(FinalStateName)` | The state is final in the child protocol, checked once at admission | A parent waiting forever on a state no child ends in |
 | `ChildFilter` | Both fields exist in their protocols' `data` schemas | A filter that silently matches nothing |
 | `ManagedFieldSource::ByField` | Has a `default`, and every value passes the field's `TypeSchema` | A case with no value, or a value the data schema refuses on replay |
+| `ManagedFieldSource::FromPredecessor` | Admitted only with a predecessor protocol holding the same field and type | A caller choosing which rung settled |
+| Linked bound | Its `bound-reached` step is payable by `onLimit` | A third reopen stuck on a `BoundResolution` the protocol never meant |
 
 ## 6. Cross-Repo Contracts
 
 | Contract | Owner | Consumer |
 |---|---|---|
-| `children.where`, `condition: "ended-in"`, `engineManagedFields[f].byField` in `telar.spec.v1.schema.json` | telar (this ticket) | telar-guild `lowerEffectSchema` and protocol builder (T8 PR 1) |
+| `children.where`, `condition: "ended-in"`, `engineManagedFields[f].byField` and `.fromPredecessor` in `telar.spec.v1.schema.json` | telar (this ticket) | telar-guild `lowerEffectSchema` and protocol builder (T8 PR 1, T7 PR 4) |
+| A bound resolved by its `bound-reached` step | telar (this ticket) | telar-guild `outcome` `loop-escalation` (T8 PR 3) |
 
 ## 7. Size Plan
 
-One PR, about 600 changed lines (300 code, 300 tests). It builds and proves alone on `main`.
+One PR, about 850 changed lines (450 code, 400 tests). It builds and proves alone on `main`.
 
 | PR | Scope | Est. lines | Proof |
 |---|---|---:|---|
-| 1 | Schema additions, decoding, admission checks, `children_need_met`, `byField` fill on both open paths, debt reachability for `bound-reached`, tests | ~600 | `just check`; admission negatives; a scenario in `crates/telar-scenario/tests` with two reading rounds where only the second round's readings count; replay tamper test on a `byField` value; the T2 vectors unchanged |
+| 1 | Schema additions, decoding, admission checks, `children_need_met`, `byField` and `fromPredecessor` fill on both open paths, debt reachability for `bound-reached`, linked bounds, tests | ~850 | `just check`; admission negatives; a scenario in `crates/telar-scenario/tests` with two reading rounds where only the second round's readings count; replay tamper test on a `byField` value; the T2 vectors unchanged |
 
 ## 8. First Failing Tests
 
@@ -103,6 +117,8 @@ One PR, about 600 changed lines (300 code, 300 tests). It builds and proves alon
 2. `ended_in_refuses_non_final_state_at_admission`.
 3. `by_field_fills_engine_managed_value_and_changes_cases_hash`.
 4. `bound_reached_step_absent_from_debt_until_limit`.
+5. `linked_bound_at_limit_owes_its_step_not_bound_resolution`: two `reopen`s pass, the third is `BOUND_REACHED`, and the owner's next `LoopEscalation` is admitted.
+6. `from_predecessor_copies_closed_case_field` and `from_predecessor_refuses_open_predecessor`.
 
 ## 9. Out of Scope
 

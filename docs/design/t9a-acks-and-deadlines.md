@@ -31,7 +31,9 @@ Spec (`telar.spec.v1.schema.json`):
 ```jsonc
 // messageDecl.ack, widening T5a's { kind: "none" }
 { "kind": "none" }
-{ "kind": "read",   "within": 14400000, "onMiss": [ { "kind": "redeliver" }, { "kind": "open", "protocol": "missed-ack", "forRole": "chief-of-staff" } ] }
+{ "kind": "read",   "within": 14400000, "onMiss": [ { "kind": "redeliver" },
+    { "kind": "open", "protocol": "missed-ack", "forRole": "chief-of-staff",
+      "dataMap": { "message": { "$message": "id" }, "messageKind": { "$message": "kind" }, "toRole": { "$message": "toRole" } } } ] }
 { "kind": "answer", "shape": "ack",     "within": 3600000,  "onMiss": [ ... ] }   // "ack" is built in, or any declared schema
 
 // protocol.acks: overrides messageDecl.ack for messages emitted on this protocol's cases
@@ -67,7 +69,8 @@ pub enum MissAction {
     Redeliver,
     Open { protocol: ProtocolName, for_role: RoleName, data_map: BTreeMap<String, MissArg> },
 }
-pub enum MissArg { Message(MessageField), Literal(ExactJson) }   // MessageField: Kind | ToRole | CaseId | FactId
+pub enum MissArg { Message(MessageField), Literal(ExactJson) }   // wire: { "$message": "id" | "kind" | "toRole" | "case" } or { "$literal": v }
+pub enum MessageField { Id, Kind, ToRole, Case }
 pub fn effective_ack(spec: &CasesSpec, protocol: &ProtocolName, kind: &MessageKindName) -> &AckDecl; // acks > messageDecl > None
 
 // telar-core::case
@@ -78,16 +81,17 @@ pub struct OpenDebt { /* existing */ subject: DebtSubject }
 MessageRead  { case_id, message: FactId, seat_id }
 MessageAcked { case_id, message: FactId, seat_id, role, payload }
 AckMissed    { case_id, message: FactId, attempt: Attempt, action: MissActionKind }
+ClockAdvanced { at_ms }   // recorded for every clock input, in its own batch with the misses it makes due
 // CaseOpened.origin gains AckMissed { message: FactId, attempt: Attempt }
 ```
 
 Rules:
 
-- **When an ack is met.** `read`: a `message-read` from any seat of `to_role` eligible for the case. `answer`: a `message-acked` whose payload passes the shape. `Cannot` meets the ack. What returns to the sender is an open question in telar-guild T9.
+- **When an ack is met.** `read`: a `message-read` from a seat that has a `message-delivered` for that message. `answer`: a `message-acked` from such a seat whose payload passes the shape. A `read` or an ack from a seat with no delivery, including one whose delivery was withheld, is refused with `MESSAGE_NOT_DELIVERED` and recorded nowhere. `Cannot` meets the ack. What returns to the sender is an open question in telar-guild T9.
 - **Deadline.** Attempt 1 runs from the `message-recorded` time. Attempt k+1 runs from the `ack-missed` of attempt k that redelivered. A message with no eligible seat still has a deadline, so a role nobody holds is seen.
-- **Evaluation.** After every batch and on every `clock` input, the engine finds unmet acks whose deadline is at or before the clock, in `(case_id, message)` order. For each, it stages `ack-missed` for the next attempt and that attempt's action. An attempt beyond the policy's length stages nothing.
-- **Exactly once.** `(message, attempt)` is unique in the trail. The live engine checks the recorded set before staging. Replay refuses a duplicate, an `ack-missed` whose `at_ms` is before its deadline, and one for an ack already met.
-- **Redeliver** delivers to each eligible seat through T6a's gate, with `attempt = k + 1`. **Open** opens a case at its start with `origin: AckMissed`, `forRole`, and `data_map` resolved from the message. It is admitted like a child effect: only `openData` and fields marked `allowFromParentEffect`.
+- **Evaluation.** A `clock` input records `clock-advanced { at_ms }`. In that batch, and after every other batch, the engine finds unmet acks whose deadline is at or before the batch time, in `(case_id, message)` order. For each, it stages `ack-missed` for the next attempt and that attempt's mandatory effect: for `redeliver`, a `message-delivered` or `message-withheld` per eligible seat with the new attempt; for `open`, the `case-opened` with `origin: AckMissed`. An attempt beyond the policy's length stages nothing.
+- **Exactly once, and never skipped.** `(message, attempt)` is unique in the trail. The live engine checks the recorded set before staging. Replay recomputes, at each batch's time, the misses due by then, and refuses a duplicate, an `ack-missed` whose `at_ms` is before its deadline, one for an ack already met, a due miss the batch omits (`MISSING_DUE_MISS`), and an `ack-missed` without its mandatory effect (`MISSING_MISS_EFFECT`).
+- **Redeliver** delivers to each eligible seat through T6a's gate, with `attempt = k + 1`. **Open** opens a case at its start with `origin: AckMissed`, `forRole`, and `dataMap` resolved from the message. It is admitted like a child effect: only `openData` and fields marked `allowFromParentEffect`. Admission refuses a `dataMap` key outside the target's `openData` and a required `openData` key the map leaves out.
 - **Ack debt.** A message whose effective ack is `answer` adds a debt for `to_role` on the case, with `subject: Message(id)`, until it is met. `answer` with `message` pays only that debt. The refusal order of T5a applies, and the shape check uses T6a's `check_answer`.
 - **The ack never moves a case.** A protocol that waits on a message keeps using the `message` need.
 
@@ -105,10 +109,10 @@ Rules:
 
 | Boundary | Single source of truth | Single decode path | Conformance test |
 |---|---|---|---|
-| Spec JSON | `telar.spec.v1.schema.json` | Existing admission. `AckDecl` is decoded once, and `effective_ack` is the only resolver | Negatives: `within: 0`, empty `onMiss`, `open` to an undeclared protocol or role, `data_map` naming a field outside `openData` |
+| Spec JSON | `telar.spec.v1.schema.json` | Existing admission. `AckDecl` is decoded once, and `effective_ack` is the only resolver | Negatives: `within: 0`, `within: 5000.0` (decoded from the token with `json_integer_u64`), empty `onMiss`, `open` to an undeclared protocol or role, `dataMap` naming a field outside `openData` or leaving out a required one |
 | Scenario inputs | `telar.scenario.v1.schema.json` | `load_scenario_from_str` | A `read` from a seat of another role refused (`WRONG_ROLE`). `read` of an unknown message alias fails at load |
 | Built-in `ack` | `std-ack-parity.json` | `check_answer` on the built-in schema | Fixture run in Rust and telar-guild |
-| Trail replay | `Fact` plus `StoredEntry::check` | The shared `WorldReducer` | Tamper tests: duplicate `ack-missed`, early `ack-missed`, `ack-missed` after the ack was met, `CaseOpened{AckMissed}` with no matching miss |
+| Trail replay | `Fact` plus `StoredEntry::check` | The shared `WorldReducer` | Tamper tests: duplicate `ack-missed`, early `ack-missed`, `ack-missed` after the ack was met, `CaseOpened{AckMissed}` with no matching miss, a due miss removed from a clock batch, a redelivery or open removed after its miss, a `message-read` with no delivery |
 
 ## 5. Invariants as Types
 
@@ -119,6 +123,8 @@ Rules:
 | `MissPolicy(NonEmptyVec<MissAction>)` | Attempt k maps to at most one action | A miss firing two policies |
 | `DebtSubject` | A state debt and an ack debt never share a subject | An ack payment discharging a state debt |
 | `(FactId, Attempt)` unique, checked by the reducer | One `ack-missed` per attempt | Firing twice |
+| Read and ack admitted only after a delivery to that seat | An ack follows a delivery | A withheld message marked read, its miss suppressed |
+| `ClockAdvanced` and due-miss recomputation in replay | Every due miss and its effect are in the trail | A trail that silently drops a miss |
 
 Threat model: honest mistakes in specs and scenario drivers. A host that reports `read` falsely is trusted, as `bind-seat` is.
 
@@ -128,26 +134,30 @@ Threat model: honest mistakes in specs and scenario drivers. A host that reports
 |---|---|---|
 | `messageDecl.ack`, `protocol.acks`, the built-in `ack` shape and its fixture | telar | telar-guild `defineMessageKind` (T9 PR 1) |
 | std's default miss policy shape (`std-ack.md`) | telar | telar-guild `defaultMissPolicy` |
-| `message-read`, `message-acked`, `ack-missed` facts | telar | telar-guild `timeToRead` and `timeToAck` queries (T9 PR 3) |
+| `message-read`, `message-acked`, `ack-missed`, `clock-advanced` facts | telar | telar-guild `ackMeasures` query (T9 PR 3) |
+| `MissAction::Open.dataMap` with `$message` and `$literal` | telar | telar-guild `MissAction` and `defaultMissPolicy` (T9 PR 1) |
 | `bind-seat.labels` (from T7a) | telar | telar-guild scenarios set `runtime`, `model` and `account` labels |
 
 ## 7. Size Plan
 
-About 2,400 changed lines in 3 PRs, on T6a PR 4 and T7a PR 3 (labels). Generated files: none.
+About 2,800 changed lines in 4 PRs, on T6a PR 4 and T7a PR 3 (labels). Generated files: none.
 
 | PR | Scope | Est. lines | Proof |
 |---|---|---:|---|
-| 1 | Schema (`ack`, `acks`, built-in `ack`), `AckDecl`, `effective_ack`, three facts and `OpenOrigin::AckMissed` with store round-trip; preflight reports `read` and `answer` acks as `UNSUPPORTED` | ~750 | Admission tests; round-trip; T2 and T5a vectors unchanged |
-| 2 | Engine: ack debts, `read`, ack answers, deadline evaluation, `redeliver`, `open`, replay rules and tamper tests | ~950 | Engine tests: miss fires once per attempt, read before deadline prevents the miss, redeliver goes through the gate, open case admitted |
-| 3 | Scenario loader and matchers (`read`, `answer.message`, `step.bind.message`, ack debts); preflight enables acks; `std-ack.md`, parity fixture; scenario suite | ~700 | `telar scenario run` with replay: read ack met, answer ack met, two misses then silence |
+| 1 | Schema (`ack`, `acks`, built-in `ack`, `dataMap`), `AckDecl`, `effective_ack`, four facts and `OpenOrigin::AckMissed` with store round-trip; preflight reports `read` and `answer` acks as `UNSUPPORTED` | ~800 | Admission tests; round-trip; T2 and T5a vectors unchanged |
+| 2 | Engine: ack debts, `read` and ack answers gated on delivery, clock batches, deadline evaluation, `redeliver`, `open` | ~850 | Engine tests: miss fires once per attempt, read before deadline prevents the miss, redeliver goes through the gate, open case admitted |
+| 3 | Replay: due-miss recomputation, mandatory effects, delivery-before-read, and the tamper tests | ~550 | Every tamper test in §4 fails replay; untouched trails replay |
+| 4 | Scenario loader and matchers (`read`, `answer.message`, `step.bind.message`, ack debts); preflight enables acks; `std-ack.md`, parity fixture; scenario suite | ~700 | `telar scenario run` with replay: read ack met, answer ack met, two misses then silence |
 
 ## 8. First Failing Tests
 
 1. `ack_missed_fires_once_per_attempt_then_silence` (PR 2).
 2. `read_before_deadline_prevents_miss` (PR 2).
 3. `redeliver_goes_through_send_gate` (PR 2).
-4. `duplicate_ack_missed_fails_replay` (PR 2).
-5. `protocol_acks_override_message_kind_ack` (PR 1).
+4. `duplicate_ack_missed_fails_replay` and `removed_due_miss_fails_replay` (PR 3).
+5. `read_without_delivery_is_refused` (PR 2).
+6. `open_miss_fills_data_map_from_message` (PR 2).
+7. `protocol_acks_override_message_kind_ack` (PR 1).
 
 ## 9. Out of Scope
 
