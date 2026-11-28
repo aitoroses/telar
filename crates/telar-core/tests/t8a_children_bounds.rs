@@ -5,11 +5,12 @@ mod tests {
     use serde_json::{Value, json};
     use telar_core::case::{CasePhase, Engine, EngineError, replay_from_store};
     use telar_core::protocol::{
-        CaseId, DataMap, InstallationSpec, ProtocolName, RoleName, SpecProblem, SpecProblemKind,
-        StateName, StoredInstallationSpec, ValidatorRegistry, parse_exact_json, parse_strict_json,
+        CaseId, DataMap, InstallationSpec, JsonInteger, ProtocolName, RoleName, SpecProblem,
+        SpecProblemKind, StateName, StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
+        parse_strict_json,
     };
     use telar_core::seat::{SeatBinding, SeatId};
-    use telar_core::trail::{AnswerShape, Fact};
+    use telar_core::trail::{AnswerShape, Fact, StoredProvenance};
     use telar_core::world::ManualClock;
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"t8a-cb","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"parent-data":{"kind":"struct","fields":{"head":{"schema":{"kind":"ref","schema":"str"}}}},"reading-data":{"kind":"struct","fields":{"head":{"schema":{"kind":"ref","schema":"str"}}}},"parent-ans":{"kind":"union","tag":"_tag","variants":{"StartRound":{"kind":"struct","fields":{"head":{"schema":{"kind":"ref","schema":"str"}}}},"Reopen":{"kind":"struct","fields":{"head":{"schema":{"kind":"ref","schema":"str"}}}},"LoopEscalation":{"kind":"struct","fields":{"note":{"schema":{"kind":"ref","schema":"str"}}}},"Ping":{"kind":"struct","fields":{}},"Merge":{"kind":"struct","fields":{}}}},"reading-ans":{"kind":"union","tag":"_tag","variants":{"Ready":{"kind":"struct","fields":{}},"Reopen":{"kind":"struct","fields":{}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"},"reader":{"view":"lineage"}},"checks":{},"actions":{},"messages":{},"root":"outcome","protocols":{"reading":{"states":["open","ready","reopen"],"start":"open","final":["ready","reopen"],"data":"reading-data","children":[],"steps":[{"name":"mark-ready","from":"open","to":"ready","needs":[{"kind":"answer","roles":["reader"],"shape":"reading-ans","variants":["Ready"]}],"then":[]},{"name":"mark-reopen","from":"open","to":"reopen","needs":[{"kind":"answer","roles":["reader"],"shape":"reading-ans","variants":["Reopen"]}],"then":[]}]},"outcome":{"states":["working","escalated","merged"],"start":"working","final":["escalated","merged"],"data":"parent-data","children":["reading"],"steps":[{"name":"start-round","from":"working","to":"working","bound":{"max":5,"onLimit":"lead"},"needs":[{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["StartRound"]}],"then":[{"kind":"record-data","mode":"set","targetField":"head","fromAnswerField":"head"},{"kind":"open-child","protocol":"reading","forRole":"reader","dataMap":{"head":{"$answer":"head"}}},{"kind":"open-child","protocol":"reading","forRole":"reader","dataMap":{"head":{"$answer":"head"}}}]},{"name":"reopen","from":"working","to":"working","bound":{"max":2,"onLimit":"lead"},"needs":[{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["Reopen"]}],"then":[{"kind":"record-data","mode":"set","targetField":"head","fromAnswerField":"head"}]},{"name":"loop-escalation","from":"working","to":"escalated","needs":[{"kind":"bound-reached","step":"reopen"},{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["LoopEscalation"]}],"then":[]},{"name":"ping","from":"working","to":"working","bound":{"max":1,"onLimit":"lead"},"needs":[{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["Ping"]}],"then":[]},{"name":"merge","from":"working","to":"merged","needs":[{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["Merge"]},{"kind":"children","protocol":"reading","condition":"ended-in","state":"ready","where":{"childField":"head","parentField":"head"},"allowEmpty":false}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
@@ -294,5 +295,58 @@ mod tests {
                 .iter()
                 .any(|v| v == "LoopEscalation")
         );
+    }
+
+    fn fixture_store(raw: &str) -> TestStore {
+        let v: Value = serde_json::from_str(raw).unwrap();
+        let text = |e: &Value, k: &str| e[k].as_str().unwrap().to_owned();
+        let int = |n: &Value| {
+            JsonInteger::from_exact(&parse_exact_json(&n.to_string()).unwrap())
+                .unwrap()
+                .as_i64()
+        };
+        TestStore {
+            artifacts: v["artifacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| StoredSpecArtifact {
+                    cases_hash: text(a, "cases_hash"),
+                    canonical_json: text(a, "canonical_json"),
+                    stored_at_ms: int(&a["stored_at_ms"]),
+                })
+                .collect(),
+            entries: v["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| StoredEntry {
+                    seq: u64::try_from(int(&e["seq"])).ok(),
+                    batch_id: text(e, "batch_id"),
+                    id: text(e, "id"),
+                    at_ms: int(&e["at_ms"]),
+                    spec_version: text(e, "spec_version"),
+                    case_id: e["case_id"].as_str().map(str::to_owned),
+                    provenance: StoredProvenance {
+                        source: text(&e["provenance"], "source"),
+                        r#ref: e["provenance"]["ref"].as_str().map(str::to_owned),
+                        method: text(&e["provenance"], "method"),
+                    },
+                    kind: text(e, "kind"),
+                    payload: parse_exact_json(&e["payload"].to_string()).unwrap(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn pre_t8a_trail_with_bound_reached_step_replays_as_written() {
+        let store = fixture_store(include_str!("fixtures/t8a-pre-legacy-bound-trail.json"));
+        let replayed = replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
+        for cid in ["c-000001", "c-000002"] {
+            let snap = &replayed.cases()[&CaseId::new(cid).unwrap()];
+            assert_eq!(snap.phase(), CasePhase::Closed);
+            assert_eq!(snap.state(), &StateName::new("escalated").unwrap());
+        }
     }
 }
