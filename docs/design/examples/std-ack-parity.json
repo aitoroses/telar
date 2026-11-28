@@ -1,0 +1,16 @@
+{
+  "valid": [
+    { "name": "understood", "payload": { "_tag": "Understood" } },
+    { "name": "will-do", "payload": { "_tag": "WillDo" } },
+    { "name": "cannot-with-reason", "payload": { "_tag": "Cannot", "reason": "The brief names a repo I cannot read." } }
+  ],
+  "invalid": [
+    { "name": "cannot-empty-reason", "payload": { "_tag": "Cannot", "reason": "" } },
+    { "name": "cannot-missing-reason", "payload": { "_tag": "Cannot" } },
+    { "name": "cannot-reason-not-a-string", "payload": { "_tag": "Cannot", "reason": 1 } },
+    { "name": "understood-extra-field", "payload": { "_tag": "Understood", "extra": 1 } },
+    { "name": "will-do-with-reason", "payload": { "_tag": "WillDo", "reason": "x" } },
+    { "name": "unknown-tag", "payload": { "_tag": "Other" } },
+    { "name": "no-tag", "payload": {} }
+  ]
+}

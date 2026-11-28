@@ -9,8 +9,8 @@ use telar_core::case::{
     answer_instructions_for_variant,
 };
 use telar_core::protocol::{
-    CaseId, DataMap, ExactJson, FieldProblems, Instructions, JsonPointer, NamespacedName, RoleName,
-    SchemaName, parse_exact_json, validate_json_schema,
+    CaseId, DataMap, ExactJson, FactId, FieldProblems, Instructions, JsonPointer, NamespacedName,
+    RoleName, SchemaName, parse_exact_json, validate_json_schema,
 };
 use telar_core::seat::SeatId;
 use telar_core::trail::TrailStore;
@@ -33,6 +33,7 @@ pub(super) struct DraftArgs {
     pub trail: String,
     pub seat: String,
     pub case: String,
+    pub message: Option<FactId>,
     pub variant: Option<String>,
     pub out: String,
     pub plugins: Vec<PluginSpec>,
@@ -46,6 +47,7 @@ pub(super) struct DraftFileArgs {
 
 pub(super) fn parse_draft_args(rest: &[String]) -> Result<DraftArgs, String> {
     let (mut trail, mut seat, mut case, mut variant, mut out) = (None, None, None, None, None);
+    let mut message = None;
     let mut parser = PluginArgParser::default();
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
@@ -65,6 +67,11 @@ pub(super) fn parse_draft_args(rest: &[String]) -> Result<DraftArgs, String> {
                 parser.finish_active()?;
                 case = Some(req_flag_val(&mut iter, "--case")?.to_owned());
             }
+            "--message" => {
+                parser.finish_active()?;
+                let raw = req_flag_val(&mut iter, "--message")?;
+                message = Some(FactId::new(raw).map_err(|e| format!("INVALID_MESSAGE: {e}"))?);
+            }
             "--variant" => {
                 parser.finish_active()?;
                 variant = Some(req_flag_val(&mut iter, "--variant")?.to_owned());
@@ -81,6 +88,7 @@ pub(super) fn parse_draft_args(rest: &[String]) -> Result<DraftArgs, String> {
         trail: trail.ok_or_else(|| String::from("draft requires --trail <db>"))?,
         seat: seat.ok_or_else(|| String::from("draft requires --seat <id>"))?,
         case: case.ok_or_else(|| String::from("draft requires --case <id>"))?,
+        message,
         variant,
         out: out.ok_or_else(|| String::from("draft requires --out <file>"))?,
         plugins,
@@ -200,13 +208,13 @@ fn engine_err(err: &EngineError) -> String {
 
 fn find_open_debt(
     engine: &Engine<SqliteTrailStore, ManualClock>,
-    case_id: &CaseId,
-    seat_id: &SeatId,
+    (case_id, seat_id): (&CaseId, &SeatId),
+    subject: Option<&DebtSubject>,
 ) -> Result<OpenDebt, String> {
     engine
         .seat_debts(seat_id)
         .into_iter()
-        .find(|d| d.case_id() == case_id)
+        .find(|d| d.case_id() == case_id && subject.is_none_or(|s| d.subject() == s))
         .ok_or_else(|| format!("DEBT_NOT_OPEN: seat {seat_id} has no open debt on case {case_id}"))
 }
 
@@ -265,10 +273,29 @@ pub(super) fn cmd_draft<O: Write, E: Write>(
     }
 }
 
+fn debt_json(
+    (case_id, seat_id, role): (&CaseId, &SeatId, &RoleName),
+    inst: &Instructions,
+    subject: &DebtSubject,
+) -> Value {
+    let mut debt = json!({
+        "case": case_id.as_str(),
+        "seat": seat_id.as_str(),
+        "role": role.as_str(),
+        "shape": inst.shape.as_str(),
+        "variants": inst.variants,
+    });
+    if let (Some(map), DebtSubject::Message(id)) = (debt.as_object_mut(), subject) {
+        map.insert(String::from("message"), json!(id.as_str()));
+    }
+    debt
+}
+
 fn execute_draft(args: &DraftArgs, opened: &mut OpenedTrail) -> Result<String, String> {
     let case_id = CaseId::new(&args.case).map_err(|e| format!("INVALID_CASE: {e}"))?;
     let seat_id = SeatId::new(&args.seat).map_err(|e| format!("INVALID_SEAT: {e}"))?;
-    let debt = find_open_debt(&opened.engine, &case_id, &seat_id)?;
+    let subject = args.message.clone().map(DebtSubject::Message);
+    let debt = find_open_debt(&opened.engine, (&case_id, &seat_id), subject.as_ref())?;
     let seat_role = opened
         .engine
         .seats()
@@ -287,13 +314,7 @@ fn execute_draft(args: &DraftArgs, opened: &mut OpenedTrail) -> Result<String, S
     };
     let draft_val = json!({
         "format": "telar.draft/1",
-        "debt": {
-            "case": case_id.as_str(),
-            "seat": seat_id.as_str(),
-            "role": seat_role.as_str(),
-            "shape": inst.shape.as_str(),
-            "variants": inst.variants,
-        },
+        "debt": debt_json((&case_id, &seat_id, &seat_role), &inst, debt.subject()),
         "instructions": inst.to_json_value(),
         "answer": answer_skeleton(&inst, selected.as_deref()),
     });
@@ -319,6 +340,7 @@ struct RawDraft {
     seat_id: SeatId,
     role: RoleName,
     shape: String,
+    message: Option<FactId>,
     answer: DataMap,
     raw_text: String,
 }
@@ -356,6 +378,12 @@ fn decode_raw_draft(exact: &ExactJson, raw_text: String) -> Result<RawDraft, Str
     let seat_id = SeatId::new(req("seat")?).map_err(|e| format!("INVALID_DRAFT: {e}"))?;
     let role = RoleName::new(req("role")?).map_err(|e| format!("INVALID_DRAFT: {e}"))?;
     let shape = req("shape")?.to_owned();
+    let message = debt
+        .get("message")
+        .and_then(ExactJson::as_str)
+        .map(FactId::new)
+        .transpose()
+        .map_err(|e| format!("INVALID_DRAFT: {e}"))?;
     let answer = exact
         .get("answer")
         .and_then(ExactJson::as_object)
@@ -366,6 +394,7 @@ fn decode_raw_draft(exact: &ExactJson, raw_text: String) -> Result<RawDraft, Str
         seat_id,
         role,
         shape,
+        message,
         answer,
         raw_text,
     })
@@ -375,7 +404,11 @@ fn verify_draft_debt(
     engine: &Engine<SqliteTrailStore, ManualClock>,
     raw: &RawDraft,
 ) -> Result<OpenDebt, String> {
-    let open = find_open_debt(engine, &raw.case_id, &raw.seat_id)?;
+    let subject = raw
+        .message
+        .clone()
+        .map_or(DebtSubject::State, DebtSubject::Message);
+    let open = find_open_debt(engine, (&raw.case_id, &raw.seat_id), Some(&subject))?;
     let seat_role = engine
         .seats()
         .get(&raw.seat_id)
@@ -408,9 +441,10 @@ fn admit_draft(file: &str, opened: &mut OpenedTrail) -> Result<Admission, String
         (inst.shape, variant),
         raw.raw_text.clone(),
     )?;
+    let subject = debt.subject().clone();
     match opened
         .engine
-        .admit_answer(&raw.case_id, &raw.seat_id, DebtSubject::State, &raw.answer)
+        .admit_answer(&raw.case_id, &raw.seat_id, subject, &raw.answer)
     {
         Ok(admitted) => Ok((raw, Ok(admitted))),
         Err(EngineError::InvalidAnswerShape { problems }) => Ok((raw, Err(problems))),
