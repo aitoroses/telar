@@ -2,6 +2,7 @@
 mod tests {
     use assert_cmd::Command;
     use predicates::str::contains;
+    use rusqlite::Connection;
     use serde_json::{Value, json};
     use std::fs;
     use telar_core::protocol::{canonicalize_json, sha256_hex};
@@ -172,5 +173,135 @@ mod tests {
             .code(2)
             .stderr(contains("spec.checks.score-it.policy.evaluator"))
             .stderr(contains("check.computed"));
+    }
+
+    fn telar() -> Command {
+        Command::cargo_bin("telar").unwrap()
+    }
+
+    fn write_scenario(dir: &std::path::Path, name: &str, spec: &Value, steps: &[Value]) -> String {
+        let file = dir.join(format!("{name}.scenario.json"));
+        let scenario = json!({ "format": "telar.scenario/1", "id": format!("std-judgment/{name}"),
+                               "title": name, "spec": spec, "steps": steps });
+        fs::write(&file, scenario.to_string()).unwrap();
+        file.to_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn a_trail_cut_before_the_deciding_check_fails_replay() {
+        let dir = scratch("cut-deciding").unwrap();
+        let mut steps = ship_it_seats();
+        steps.push(answer(
+            "cheap",
+            ("yes", 0.95),
+            &json!({ "states": { "$c": "settled-yes" } }),
+        ));
+        let file = write_scenario(&dir, "cut", &full_spec("choice-struct-3"), &steps);
+        let trail = dir.join("t.sqlite");
+        let trail = trail.to_str().unwrap();
+        telar()
+            .args(["scenario", "run", "--trail", trail, &file])
+            .assert()
+            .code(0);
+        let conn = Connection::open(trail).unwrap();
+        let first_check: i64 = conn
+            .query_row(
+                "SELECT MIN(seq) FROM facts WHERE kind = 'check-observed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute_batch(&format!(
+            "DROP TRIGGER facts_no_delete; DELETE FROM facts WHERE seq >= {first_check};"
+        ))
+        .unwrap();
+        drop(conn);
+        telar()
+            .args(["scenario", "replay", trail])
+            .assert()
+            .code(1)
+            .stderr(contains("REPLAY_ERROR"))
+            .stderr(contains("not taken"));
+    }
+
+    fn strip_thresholds(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                if let Some(t) = map.get_mut("thresholds") {
+                    *t = json!([]);
+                }
+                map.values_mut().for_each(strip_thresholds);
+            }
+            Value::Array(items) => items.iter_mut().for_each(strip_thresholds),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+
+    #[test]
+    fn a_ladder_with_too_few_thresholds_is_invalid_before_play() {
+        let dir = scratch("short-thresholds").unwrap();
+        let mut spec = full_spec("choice-struct-3");
+        strip_thresholds(&mut spec["protocols"]);
+        let mut steps = ship_it_seats();
+        steps.push(answer(
+            "cheap",
+            ("yes", 0.95),
+            &json!({ "states": { "$c": "settled-yes" } }),
+        ));
+        let file = write_scenario(&dir, "short", &spec, &steps);
+        for args in [vec!["check", "scenario"], vec!["scenario", "run"]] {
+            telar()
+                .args(args)
+                .arg(&file)
+                .assert()
+                .code(1)
+                .stderr(contains("INVALID"))
+                .stderr(contains("needs 2 thresholds"));
+        }
+    }
+
+    fn as_child(name: &str, outcomes: &Value, input: &Value) -> (Value, Value) {
+        let mut spec = full_spec(name);
+        let question = spec["root"].as_str().unwrap().to_owned();
+        let role = serde_json::from_str::<Value>(VECTORS).unwrap()["vectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == name)
+            .unwrap()["input"]["rungs"][0]["role"]
+            .clone();
+        spec["schemas"]["outer-data"] = json!({ "kind": "struct", "fields": {} });
+        spec["protocols"]["outer"] = json!({
+            "states": ["start", "waiting", "done"], "start": "start", "final": ["done"],
+            "data": "outer-data", "children": [question],
+            "steps": [
+                { "name": "spawn", "from": "start", "to": "waiting", "needs": [],
+                  "then": [{ "kind": "open-child", "protocol": question, "forRole": role, "dataMap": {
+                      "question": { "$literal": question }, "questionVersion": { "$literal": version() },
+                      "outcomes": { "$literal": outcomes }, "input": { "$literal": input } } }] },
+                { "name": "finish", "from": "waiting", "to": "done", "then": [],
+                  "needs": [{ "kind": "children", "protocol": question, "condition": "ended", "allowEmpty": false }] }
+            ] });
+        let open = json!({ "input": { "kind": "open", "protocol": "outer", "data": {}, "as": "p" },
+            "bind": { "ch": { "kind": "case", "protocol": question, "parent": "$p" } },
+            "expect": { "result": { "ok": true }, "states": { "$ch": "asking-0" }, "data": { "$ch": {
+                "inputHash": sha256_hex(&canonicalize_json(input).unwrap()) } } } });
+        (spec, open)
+    }
+
+    #[test]
+    fn every_published_vector_opens_as_a_child_with_its_input_hash_filled() {
+        let (spec, open) = as_child("choice-struct-3", &json!(["yes", "no"]), &ship_it_input());
+        drive("child-struct-3", &spec, &[open]);
+        let (spec, open) = as_child("choice-string-1", &json!(["one", "split"]), &json!("which"));
+        drive("child-string-1", &spec, &[open]);
+        let dir = scratch("child-score-3").unwrap();
+        let (spec, open) = as_child("kind-score-3", &json!(["agreed", "decided"]), &json!("x"));
+        let file = write_scenario(&dir, "score", &spec, &[open]);
+        telar()
+            .args(["check", "scenario", &file])
+            .assert()
+            .code(0)
+            .stdout(contains("VALID"));
     }
 }
