@@ -1,11 +1,13 @@
 mod effects;
 mod engine;
+mod engine_ops;
 mod queries;
 mod reducer;
 mod steps;
 
 pub use self::engine::{
     BoundSeat, Engine, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability,
+    SendMessageRequest,
 };
 pub use self::queries::{DebtReason, OpenDebt};
 
