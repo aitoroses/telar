@@ -2,10 +2,9 @@
 mod tests {
     include!("common/mod.rs");
 
-    use serde_json::{Value, from_str};
     use telar_core::case::{CasePhase, ReplayError, ReplayedWorld, replay_from_store};
     use telar_core::protocol::{
-        CaseId, InstallationSpec, StoredInstallationSpec, ValidatorRegistry,
+        CaseId, InstallationSpec, StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::trail::StoredProvenance;
 
@@ -35,9 +34,12 @@ mod tests {
             for &line in lines {
                 let mut p = line.splitn(3, '|');
                 let (batch, kind) = (p.next().unwrap(), p.next().unwrap());
-                let payload: Value = from_str(p.next().unwrap()).unwrap();
+                let payload = parse_exact_json(p.next().unwrap()).unwrap();
                 let seq = u64::try_from(self.entries.len()).unwrap().saturating_add(1);
-                let case_id = payload["case_id"].as_str().map(ToOwned::to_owned);
+                let case_id = payload
+                    .get("case_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
                 let provenance = StoredProvenance {
                     source: "engine".into(),
                     r#ref: None,

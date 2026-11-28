@@ -1,7 +1,7 @@
-use crate::loader::{LoadedScenario, ScenarioInput, ScenarioStep};
-use std::collections::BTreeMap;
+use crate::loader::{LoadedScenario, ScenarioInput, ScenarioStep, StepExpect};
+use std::collections::{BTreeMap, BTreeSet};
 use telar_core::protocol::{
-    ArgValue, CasesSpec, EffectSpec, NeedSpec, ProtocolName, ProtocolSpec, TypeSchema,
+    ArgValue, CasesSpec, EffectSpec, Namespace, NeedSpec, ProtocolName, ProtocolSpec, TypeSchema,
     ValidatorRegistry,
 };
 
@@ -31,14 +31,15 @@ impl UnsupportedFeature {
 pub fn preflight(
     scenario: &LoadedScenario,
     validators: &ValidatorRegistry,
+    plugin_namespaces: &BTreeSet<Namespace>,
 ) -> Vec<UnsupportedFeature> {
     let mut out = Vec::new();
     preflight_spec(scenario.spec.cases(), validators, &mut out);
-    if scenario.config.is_some() {
+    if scenario.config.is_some() && plugin_namespaces.is_empty() {
         out.push(UnsupportedFeature::new(
             "config",
             "scenario.config",
-            "installation config plugins are outside T2 (belongs to T4)",
+            "installation config requires at least one configured --plugin",
         ));
     }
     if !scenario.world.seats.is_empty() {
@@ -56,7 +57,7 @@ pub fn preflight(
         ));
     }
     for (idx, step) in scenario.steps.iter().enumerate() {
-        preflight_step(idx, step, &mut out);
+        preflight_step(idx, step, plugin_namespaces, &mut out);
     }
     out
 }
@@ -253,9 +254,14 @@ fn collect_unregistered_validators(
     }
 }
 
-fn preflight_step(idx: usize, step: &ScenarioStep, out: &mut Vec<UnsupportedFeature>) {
+fn preflight_step(
+    idx: usize,
+    step: &ScenarioStep,
+    plugin_namespaces: &BTreeSet<Namespace>,
+    out: &mut Vec<UnsupportedFeature>,
+) {
     let base = format!("steps[{idx}]");
-    preflight_step_input(&base, &step.input, out);
+    preflight_step_input(&base, &step.input, plugin_namespaces, out);
     if !step.binds.is_empty() {
         out.push(UnsupportedFeature::new(
             format!("{base}.bind"),
@@ -264,33 +270,54 @@ fn preflight_step(idx: usize, step: &ScenarioStep, out: &mut Vec<UnsupportedFeat
         ));
     }
     if let Some(expect) = &step.expect {
-        for (present, field) in [
-            (!expect.debts.is_empty(), "debts"),
-            (!expect.seat_debts.is_empty(), "seatDebts"),
-            (!expect.views.is_empty(), "views"),
-        ] {
-            if present {
-                out.push(UnsupportedFeature::new(
-                    format!("{base}.expect.{field}"),
-                    format!("expect.{field}"),
-                    format!("expect.{field} is outside T2"),
-                ));
-            }
-        }
-        for field in &expect.unsupported_fields {
+        preflight_step_expect(&base, expect, plugin_namespaces, out);
+    }
+}
+
+fn preflight_step_expect(
+    base: &str,
+    expect: &StepExpect,
+    plugin_namespaces: &BTreeSet<Namespace>,
+    out: &mut Vec<UnsupportedFeature>,
+) {
+    for (present, field) in [
+        (!expect.debts.is_empty(), "debts"),
+        (!expect.seat_debts.is_empty(), "seatDebts"),
+        (!expect.views.is_empty(), "views"),
+    ] {
+        if present {
             out.push(UnsupportedFeature::new(
                 format!("{base}.expect.{field}"),
                 format!("expect.{field}"),
                 format!("expect.{field} is outside T2"),
             ));
         }
-        if expect.world.as_ref().is_some_and(|w| w.has_calls) {
+    }
+    for field in &expect.unsupported_fields {
+        out.push(UnsupportedFeature::new(
+            format!("{base}.expect.{field}"),
+            format!("expect.{field}"),
+            format!("expect.{field} is outside T2"),
+        ));
+    }
+    for key in expect.extensions.keys() {
+        if !plugin_namespaces.contains(key.namespace()) {
             out.push(UnsupportedFeature::new(
-                format!("{base}.expect.world.calls"),
-                "expect.world.calls",
-                "world action calls are outside T2",
+                format!("{base}.expect.extensions.{key}"),
+                format!("expect.extensions.{key}"),
+                format!(
+                    "extension expectation {key:?} requires --plugin {}",
+                    key.namespace()
+                ),
             ));
         }
+    }
+    if expect.world.as_ref().is_some_and(|w| w.has_calls) {
+        out.push(UnsupportedFeature::new(
+            format!("{base}.expect.world.calls"),
+            "expect.world.calls",
+            "world action calls are outside T2",
+        ));
     }
 }
 
@@ -306,11 +333,17 @@ const fn unsupported_input_kind(input: &ScenarioInput) -> Option<&str> {
         | ScenarioInput::CheckEvent { .. }
         | ScenarioInput::ClockAt(_)
         | ScenarioInput::ClockAdvanceMs(_)
-        | ScenarioInput::Cancel { .. } => None,
+        | ScenarioInput::Cancel { .. }
+        | ScenarioInput::Extension { .. } => None,
     }
 }
 
-fn preflight_step_input(base: &str, input: &ScenarioInput, out: &mut Vec<UnsupportedFeature>) {
+fn preflight_step_input(
+    base: &str,
+    input: &ScenarioInput,
+    plugin_namespaces: &BTreeSet<Namespace>,
+    out: &mut Vec<UnsupportedFeature>,
+) {
     if let ScenarioInput::Open {
         parent,
         for_role,
@@ -330,6 +363,14 @@ fn preflight_step_input(base: &str, input: &ScenarioInput, out: &mut Vec<Unsuppo
                     format!("open.{field} is outside T2 (belongs to T5a)"),
                 ));
             }
+        }
+    } else if let ScenarioInput::Extension { kind, .. } = input {
+        if !plugin_namespaces.contains(kind.namespace()) {
+            out.push(UnsupportedFeature::new(
+                format!("{base}.input.kind"),
+                format!("input.{kind}"),
+                format!("input kind {kind:?} requires --plugin {}", kind.namespace()),
+            ));
         }
     } else if let Some(kind) = unsupported_input_kind(input) {
         out.push(UnsupportedFeature::new(

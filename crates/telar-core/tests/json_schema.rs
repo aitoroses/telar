@@ -1,15 +1,17 @@
 #[cfg(test)]
 mod tests {
-    use core::str::FromStr;
     use serde_json::{Value, json};
     use telar_core::protocol::{
-        ExactJson, JsonInteger, PatternMatcher, parse_exact_json, parse_strict_json,
+        ExactJson, JsonInteger, JsonNumber, PatternMatcher, parse_exact_json, parse_strict_json,
         validate_json_schema, validate_json_schema_with_patterns,
     };
 
     const SPEC_SCHEMA_JSON: &str = include_str!("../../../docs/design/telar.spec.v1.schema.json");
     const GATED_SPEC_JSON: &str =
         include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
+    const STDIO_SCHEMA_JSON: &str = include_str!("../../../docs/design/telar.stdio.v1.schema.json");
+    const STDIO_FRAMES_JSON: &str =
+        include_str!("../../../docs/design/examples/t4a-stdio-frames.json");
     const VECTORS_JSON: &str = include_str!("../../../docs/design/examples/t2-spec-vectors.json");
 
     fn exact(value: &Value) -> ExactJson {
@@ -18,7 +20,7 @@ mod tests {
 
     #[test]
     fn published_schemas_validate_examples_and_catch_f5_b2_and_pattern() {
-        let spec_schema = parse_strict_json(SPEC_SCHEMA_JSON).unwrap();
+        let spec_schema = parse_exact_json(SPEC_SCHEMA_JSON).unwrap();
         let gated_spec = parse_exact_json(GATED_SPEC_JSON).unwrap();
         assert_eq!(validate_json_schema(&spec_schema, &[], &gated_spec), vec![]);
 
@@ -41,7 +43,7 @@ mod tests {
 
     #[test]
     fn array_valued_type_and_const_branch_scoring_and_integer_conversion() {
-        let spec_schema = parse_strict_json(SPEC_SCHEMA_JSON).unwrap();
+        let spec_schema = parse_exact_json(SPEC_SCHEMA_JSON).unwrap();
         let mut bad_lit = parse_strict_json(GATED_SPEC_JSON).unwrap();
         bad_lit["schemas"]["bad-lit"] = json!({ "kind": "literal", "value": null });
         let errs = validate_json_schema(&spec_schema, &[], &exact(&bad_lit));
@@ -50,12 +52,17 @@ mod tests {
             "got: {errs:?}"
         );
 
-        let s = parse_strict_json(r#"{"type":"object","required":["tag","item"],"properties":{"tag":{"$ref":"./t"},"item":{"oneOf":[{"type":"object","additionalProperties":false,"required":["mode","a"],"properties":{"mode":{"const":"a"},"a":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["mode","b"],"properties":{"mode":{"const":"b"},"b":{"type":"integer","minimum":0}}}]}}}"#).unwrap();
+        let s = parse_exact_json(r#"{"type":"object","required":["tag","item"],"properties":{"tag":{"$ref":"./t"},"item":{"oneOf":[{"type":"object","additionalProperties":false,"required":["mode","a"],"properties":{"mode":{"const":"a"},"a":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["mode","b"],"properties":{"mode":{"const":"b"},"b":{"type":"integer","minimum":0}}}]}}}"#).unwrap();
         let p: [(&str, PatternMatcher); 1] = [("^t-.+$", |v| v.starts_with("t-"))];
-        let ext = [("./t", &json!({ "type": "string", "pattern": "^t-.+$" }))];
+        let ext_doc = parse_exact_json(r#"{"type":"string","pattern":"^t-.+$"}"#).unwrap();
+        let ext = [("./t", &ext_doc)];
         let b = exact(&json!({"tag":"x","item":{"mode":"b"}}));
         let e = validate_json_schema_with_patterns(&s, &ext, &p, &b);
         assert!(e.iter().any(|x| x.path == "tag") && e.iter().any(|x| x.path == "item.b"));
+    }
+
+    fn int_from(raw: &str) -> Option<JsonInteger> {
+        JsonInteger::from_number(&JsonNumber::parse(raw).unwrap())
     }
 
     #[test]
@@ -72,10 +79,10 @@ mod tests {
             ("9007199254740991.0", Some(9_007_199_254_740_991)),
             ("-1", None),
         ] {
-            assert_eq!(JsonInteger::from_str(raw).unwrap().to_u64(), want, "{raw}");
+            assert_eq!(int_from(raw).unwrap().to_u64(), want, "{raw}");
         }
-        assert!(JsonInteger::from_str("1").unwrap().is_positive());
-        assert!(!JsonInteger::from_str("-1").unwrap().is_positive());
+        assert!(int_from("1").unwrap().is_positive());
+        assert!(!int_from("-1").unwrap().is_positive());
         for non_int in [
             "1.5",
             "1.00000000000000001",
@@ -83,23 +90,21 @@ mod tests {
             "1e-400",
             "100e-3",
         ] {
-            assert!(JsonInteger::from_str(non_int).is_err(), "{non_int}");
+            assert!(int_from(non_int).is_none(), "{non_int}");
         }
     }
 
     #[test]
     fn f14_json_integer_caps_values_at_safe_ieee754_range() {
         assert_eq!(
-            JsonInteger::from_str("9007199254740991").unwrap().to_u64(),
+            int_from("9007199254740991").unwrap().to_u64(),
             Some(9_007_199_254_740_991)
         );
         assert_eq!(
-            JsonInteger::from_str("9007199254740991.0")
-                .unwrap()
-                .to_u64(),
+            int_from("9007199254740991.0").unwrap().to_u64(),
             Some(9_007_199_254_740_991)
         );
-        assert!(JsonInteger::from_str("-9007199254740991").is_ok());
+        assert!(int_from("-9007199254740991").is_some());
         for out_of_range in [
             "9007199254740992",
             "9007199254740992.0",
@@ -108,9 +113,54 @@ mod tests {
             "1e25",
         ] {
             assert!(
-                JsonInteger::from_str(out_of_range).is_err(),
+                int_from(out_of_range).is_none(),
                 "{out_of_range} should be rejected"
             );
+        }
+        let tiny_schema = parse_exact_json(r#"{"type":"number","minimum":1e-10}"#).unwrap();
+        let tiny_underflow =
+            parse_exact_json("0.0001e-170141183460469231731687303715884105727").unwrap();
+        assert_eq!(
+            validate_json_schema(&tiny_schema, &[], &tiny_underflow).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn f5_schema_const_and_enum_use_exact_numeric_equality() {
+        let schema = parse_exact_json(
+            r#"{"type":"object","properties":{"v":{"type":"integer","const":1},"e":{"enum":[1,2]}},"required":["v"]}"#,
+        )
+        .unwrap();
+        for ok in [
+            r#"{"v":1,"e":1.0}"#,
+            r#"{"v":1.0,"e":2e0}"#,
+            r#"{"v":1e0}"#,
+            r#"{"v":10e-1}"#,
+        ] {
+            let errs = validate_json_schema(&schema, &[], &parse_exact_json(ok).unwrap());
+            assert!(errs.is_empty(), "{ok} failed: {errs:?}");
+        }
+        for bad in [
+            r#"{"v":1.5}"#,
+            r#"{"v":1.00000000000000001}"#,
+            r#"{"v":0.99999999999999999}"#,
+            r#"{"v":1,"e":1.00000000000000001}"#,
+        ] {
+            let errs = validate_json_schema(&schema, &[], &parse_exact_json(bad).unwrap());
+            assert!(!errs.is_empty(), "{bad} unexpectedly passed");
+        }
+        let stdio_schema = parse_exact_json(STDIO_SCHEMA_JSON).unwrap();
+        let fixtures = parse_exact_json(STDIO_FRAMES_JSON).unwrap();
+        for case in fixtures.get("validFrames").unwrap().as_array().unwrap() {
+            let name = case.get("name").unwrap().as_str().unwrap();
+            let errs = validate_json_schema(&stdio_schema, &[], case.get("frame").unwrap());
+            assert!(errs.is_empty(), "valid fixture {name} failed: {errs:?}");
+        }
+        for case in fixtures.get("invalidFrames").unwrap().as_array().unwrap() {
+            let name = case.get("name").unwrap().as_str().unwrap();
+            let errs = validate_json_schema(&stdio_schema, &[], case.get("frame").unwrap());
+            assert!(!errs.is_empty(), "invalid fixture {name} passed");
         }
     }
 }

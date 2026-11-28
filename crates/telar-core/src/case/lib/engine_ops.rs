@@ -7,8 +7,8 @@ use super::{
     join_display,
 };
 use crate::protocol::{
-    AdmittedRoleAnswerShape, CaseId, CasesSpec, ChildrenCondition, DataMap, MessageKindName,
-    NeedSpec, ProtocolSpec, RoleName, SchemaName, StepSpec, ValidatorRegistry, data_map_to_value,
+    AdmittedRoleAnswerShape, CaseId, CasesSpec, ChildrenCondition, DataMap, ExactJson,
+    MessageKindName, NeedSpec, ProtocolSpec, RoleName, SchemaName, StepSpec, ValidatorRegistry,
     validate_data_map,
 };
 use crate::seat::{EligibleSeat, SeatId, seat_eligible_for_case};
@@ -16,7 +16,6 @@ use crate::trail::{
     AnswerShape, BoundResolution, BoundResolutionKind, Entry, Fact, MessageOrigin, TrailStore,
 };
 use crate::world::Clock;
-use serde_json::Value;
 
 fn check_case_and_seat<'a>(
     table: &'a CaseTable,
@@ -98,7 +97,7 @@ fn handle_pending_bound_answer<S: TrailStore, C: Clock>(
     pb: &PendingBound,
     payload: DataMap,
 ) -> Result<Vec<Entry>, EngineError> {
-    let res = BoundResolution::from_value(&data_map_to_value(&payload)).map_err(|e| {
+    let res = BoundResolution::from_exact(&ExactJson::Object(payload.clone())).map_err(|e| {
         EngineError::InvalidAnswerShape {
             reason: e.to_string(),
         }
@@ -194,7 +193,7 @@ fn resolve_admitted_step(
         let tag = admitted.tag().unwrap_or("_tag");
         let got = payload
             .get(tag)
-            .and_then(Value::as_str)
+            .and_then(ExactJson::as_str)
             .unwrap_or("<missing>");
         return Err(format!("{tag}: variant {got:?} is not accepted for role"));
     };
