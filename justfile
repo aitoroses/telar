@@ -31,6 +31,23 @@ test:
     cargo nextest run --locked -p telar-core
     cargo test --doc --workspace --locked
 
+formal:
+    cargo nextest run --locked --cargo-profile release -p telar-core --run-ignored all --test explore --test number_rule
+
+formal-mutants:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for patch in .claude/skills/core-formal/mutants/*.patch; do
+        expect="$(sed -n 's/^expect: //p' "$patch")" name="$(basename "$patch" .patch)"
+        git apply "$patch"
+        trap 'git apply -R "$patch"' EXIT
+        out="$(cargo test --release --locked -p telar-core --test explore --test number_rule -- --include-ignored 2>&1)" && status=0 || status=$?
+        git apply -R "$patch"
+        trap - EXIT
+        [ "$status" -ne 0 ] && grep -qF -- "$expect" <<<"$out" || { echo "missed $name: wanted \"$expect\" (exit $status)"; exit 1; }
+        echo "caught $name: $expect"
+    done
+
 watch:
     bacon test
 
