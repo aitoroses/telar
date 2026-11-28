@@ -6,6 +6,7 @@ use super::ids::{
 use super::jcs::{ExactJson, parse_exact_json};
 use super::json_schema::JsonInteger;
 use super::schema::TypeSchema;
+use super::template::ParsedTemplate;
 use crate::seat::ViewPolicy;
 use core::fmt;
 use core::num::NonZeroU64;
@@ -140,6 +141,8 @@ pub struct MessageDecl {
     #[serde(rename = "payload")]
     pub payload_schema: SchemaName,
     pub template: String,
+    #[serde(skip, default = "ParsedTemplate::uninitialized")]
+    pub parsed_template: ParsedTemplate,
     pub ack: AckDecl,
 }
 
@@ -442,6 +445,17 @@ impl CasesSpec {
             protocols: parts.protocols,
             canonical_cases_json: parts.canonical_cases_json,
             cases_hash: parts.cases_hash,
+        }
+    }
+
+    pub(super) fn set_parsed_templates(
+        &mut self,
+        templates: BTreeMap<MessageKindName, ParsedTemplate>,
+    ) {
+        for (mid, parsed) in templates {
+            if let Some(msg) = self.messages.get_mut(&mid) {
+                msg.parsed_template = parsed;
+            }
         }
     }
 

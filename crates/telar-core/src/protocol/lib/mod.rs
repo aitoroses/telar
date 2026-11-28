@@ -6,6 +6,7 @@ mod jcs;
 mod json_schema;
 mod schema;
 mod spec;
+mod template;
 
 pub use self::admit::spec_schema_value;
 pub use self::ids::{
@@ -32,3 +33,4 @@ pub use self::spec::{
     NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RosterSpec, SeatBinding, SpecProblem,
     SpecProblemKind, SpecVersion, StepBound, StepSpec, StoredInstallationSpec,
 };
+pub use self::template::ParsedTemplate;

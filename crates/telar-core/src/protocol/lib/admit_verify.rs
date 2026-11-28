@@ -4,10 +4,11 @@ use super::spec::{
     AuthorizationTarget, CasesSpec, ChildrenCondition, EffectSpec, MessageDecl, NeedSpec,
     ProtocolSpec, RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
 };
+use super::template::ParsedTemplate;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(super) fn verify_semantics(
-    cases: &CasesSpec,
+    cases: &mut CasesSpec,
     roster: &RosterSpec,
     problems: &mut Vec<SpecProblem>,
 ) {
@@ -33,12 +34,15 @@ pub(super) fn verify_semantics(
         ));
     }
     verify_classes_and_checks(cases, problems);
-    verify_actions_and_messages(cases, problems);
+    let templates = verify_actions_and_messages(cases, problems);
     for (pname, proto) in cases.protocols() {
         verify_protocol(pname, proto, cases, problems);
     }
     for role in roster.seating.keys() {
         check_role_exists(cases, role, &format!("roster.seating.{role}"), problems);
+    }
+    if problems.is_empty() {
+        cases.set_parsed_templates(templates);
     }
 }
 
@@ -86,7 +90,10 @@ fn verify_classes_and_checks(cases: &CasesSpec, problems: &mut Vec<SpecProblem>)
     }
 }
 
-fn verify_actions_and_messages(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
+fn verify_actions_and_messages(
+    cases: &CasesSpec,
+    problems: &mut Vec<SpecProblem>,
+) -> BTreeMap<MessageKindName, ParsedTemplate> {
     for (aid, act) in cases.actions() {
         check_schema_exists(
             cases,
@@ -121,6 +128,7 @@ fn verify_actions_and_messages(cases: &CasesSpec, problems: &mut Vec<SpecProblem
             }
         }
     }
+    let mut out = BTreeMap::new();
     for (mid, msg) in cases.messages() {
         check_schema_exists(
             cases,
@@ -128,34 +136,45 @@ fn verify_actions_and_messages(cases: &CasesSpec, problems: &mut Vec<SpecProblem
             &format!("messages.{mid}.payload"),
             problems,
         );
-        check_template_placeholders(mid, msg, cases.schemas(), problems);
+        if let Some(p) = compile_message_template(mid, msg, cases.schemas(), problems) {
+            out.insert(mid.clone(), p);
+        }
     }
+    out
 }
 
-fn check_template_placeholders(
+fn compile_message_template(
     mid: &MessageKindName,
     msg: &MessageDecl,
     schemas: &BTreeMap<SchemaName, TypeSchema>,
     problems: &mut Vec<SpecProblem>,
-) {
-    let Some(TypeSchema::Struct { fields, .. }) = schemas.get(&msg.payload_schema) else {
-        return;
+) -> Option<ParsedTemplate> {
+    let mut cur = schemas.get(&msg.payload_schema)?;
+    let mut seen = BTreeSet::new();
+    while let TypeSchema::Ref(name) = cur {
+        if !seen.insert(name) {
+            return None;
+        }
+        cur = schemas.get(name)?;
+    }
+    let TypeSchema::Struct { fields, .. } = cur else {
+        problems.push(SpecProblem::new(
+            &format!("messages.{mid}.payload"),
+            "message payload must be struct",
+            SpecProblemKind::SchemaViolation,
+        ));
+        return None;
     };
-    let mut rest = msg.template.as_str();
-    while let Some(pos) = rest.find("{{") {
-        let after = rest.get(pos.saturating_add(2)..).unwrap_or("");
-        let Some(end) = after.find("}}") else {
-            break;
-        };
-        let key = after.get(..end).unwrap_or("").trim();
-        if !key.is_empty() && !fields.contains_key(key) {
+    match ParsedTemplate::parse(&msg.template, fields) {
+        Ok(parsed) => Some(parsed),
+        Err(err) => {
             problems.push(SpecProblem::new(
                 &format!("messages.{mid}.template"),
-                format!("template references unknown payload field {key:?}"),
-                SpecProblemKind::UnknownReference,
+                err,
+                SpecProblemKind::SchemaViolation,
             ));
+            None
         }
-        rest = after.get(end.saturating_add(2)..).unwrap_or("");
     }
 }
 
