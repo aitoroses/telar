@@ -244,6 +244,7 @@ pub struct Engine<S: TrailStore, C: Clock> {
     next_batch: u64,
     next_fact: u64,
     next_hook_step: u64,
+    rehearsing: bool,
 }
 
 impl<S: TrailStore + fmt::Debug, C: Clock + fmt::Debug> fmt::Debug for Engine<S, C> {
@@ -292,6 +293,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             next_batch: 1,
             next_fact: 1,
             next_hook_step: 0,
+            rehearsing: false,
         })
     }
 
@@ -701,6 +703,17 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         run_submit_answer(self, seat_id, admitted)
     }
 
+    pub fn rehearse_answer(
+        &mut self,
+        seat_id: &SeatId,
+        admitted: AdmittedAnswer,
+    ) -> Result<Vec<Entry>, EngineError> {
+        self.rehearsing = true;
+        let staged = run_submit_answer(self, seat_id, admitted);
+        self.rehearsing = false;
+        staged
+    }
+
     #[must_use]
     pub const fn spec(&self) -> &InstallationSpec {
         &self.spec
@@ -987,6 +1000,9 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             &mut staged.table,
             &staged.batch_id,
         )?;
+        if self.rehearsing {
+            return Ok(staged.entries);
+        }
         let seqs = self.store.append_batch(&staged.entries)?;
         let committed = staged
             .entries
