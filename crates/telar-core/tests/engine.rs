@@ -1,81 +1,20 @@
 #[cfg(test)]
 mod tests {
+    include!("common/mod.rs");
     use serde_json::{Value, json};
-    use std::collections::BTreeMap;
     use telar_core::case::{CasePhase, CheckOutcome, Engine, EngineError, replay_from_store};
     use telar_core::protocol::{
-        CasesHash, CheckId, DataMap, InstallationSpec, ProtocolName, StoredInstallationSpec,
-        ValidatorRegistry,
+        CheckId, DataMap, InstallationSpec, ProtocolName, StoredInstallationSpec, ValidatorRegistry,
     };
-    use telar_core::trail::{Entry, Seq, StoreError, StoredEntry, StoredSpecArtifact, TrailStore};
-    use telar_core::world::{ManualClock, TimestampMs};
+    use telar_core::world::ManualClock;
 
     const GATED_SPEC_JSON: &str =
         include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
     const TWO_CHECK_JSON: &str = r#"{"format":"telar.spec/1","name":"two-check-gate","governedBy":"spec-change","schemas":{"d":{"kind":"struct","fields":{"v":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"},"health":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["boarded","released"],"start":"boarded","final":["released"],"data":"d","children":[],"steps":[{"name":"ship","from":"boarded","to":"released","needs":[{"kind":"check","check":"ci","args":{"v":{"$field":"v"}}},{"kind":"check","check":"health","args":{"v":{"$field":"v"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
-    struct TestStore {
-        artifacts: BTreeMap<String, StoredSpecArtifact>,
-        entries: Vec<StoredEntry>,
-        next_seq: u64,
-    }
-
     impl TestStore {
         fn new() -> Self {
-            Self {
-                artifacts: BTreeMap::new(),
-                entries: Vec::new(),
-                next_seq: 1,
-            }
-        }
-    }
-
-    impl TrailStore for TestStore {
-        fn put_spec_artifact(
-            &mut self,
-            cases_hash: &CasesHash,
-            canonical_cases_json: &str,
-            stored_at: TimestampMs,
-        ) -> Result<(), StoreError> {
-            self.artifacts.insert(
-                cases_hash.as_str().to_owned(),
-                StoredSpecArtifact {
-                    cases_hash: cases_hash.as_str().to_owned(),
-                    canonical_json: canonical_cases_json.to_owned(),
-                    stored_at_ms: stored_at.as_i64(),
-                },
-            );
-            Ok(())
-        }
-
-        fn read_spec_artifacts(&self) -> Result<Vec<StoredSpecArtifact>, StoreError> {
-            Ok(self.artifacts.values().cloned().collect())
-        }
-
-        fn append_batch(&mut self, entries: &[Entry]) -> Result<Vec<Seq>, StoreError> {
-            let mut seqs = Vec::with_capacity(entries.len());
-            for entry in entries {
-                let seq = self.next_seq;
-                self.next_seq = self.next_seq.saturating_add(1);
-                let mut stored = entry.to_stored();
-                stored.seq = Some(seq);
-                self.entries.push(stored);
-                seqs.push(Seq::new(seq).unwrap());
-            }
-            Ok(seqs)
-        }
-
-        fn read_all(&self) -> Result<Vec<StoredEntry>, StoreError> {
-            Ok(self.entries.clone())
-        }
-
-        fn read_since(&self, after: Seq) -> Result<Vec<StoredEntry>, StoreError> {
-            Ok(self
-                .entries
-                .iter()
-                .filter(|e| e.seq.is_some_and(|s| s > after.as_u64()))
-                .cloned()
-                .collect())
+            Self::default()
         }
     }
 
