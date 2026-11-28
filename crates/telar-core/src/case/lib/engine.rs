@@ -1,6 +1,6 @@
 use super::answer::AdmittedAnswer;
 use super::computed::{BatchEvaluator, Decision, Memo, RecordedPlugins, Selector, select_step};
-use super::delivery::build_message_send_input;
+use super::delivery::{build_message_send_input, build_send_input};
 use super::effects::{OpenDataProblem, PendingEffect, admit_external_open_data};
 use super::engine_ops::{run_admit_answer, run_send_message, run_submit_answer};
 use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view};
@@ -13,7 +13,7 @@ use super::{
 use crate::protocol::{
     BoundLimit, CaseId, CasesSpec, CheckId, CheckKind, DataMap, FieldProblems, InstallationSpec,
     JsonInteger, MessageKindName, NamespacedName, NonEmptyString, ProtocolName, ProtocolSpec,
-    RoleName, StateName, ValidatorRegistry,
+    RoleName, SchemaName, StateName, ValidatorRegistry,
 };
 use crate::seat::{
     SeatBinding, SeatError, SeatId, SeatLabels, SeatPhase, SeatRecord, SeatView,
@@ -24,7 +24,9 @@ use crate::trail::{
     Fact, FactId, InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, StepIndex,
     StoreError, TrailStore,
 };
-use crate::world::{CheckEvaluator, Clock, SendGate, SendInput, SendVerdict, TimestampMs};
+use crate::world::{
+    CheckEvaluator, Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs,
+};
 use core::cell::RefCell;
 use core::fmt;
 use core::slice;
@@ -134,6 +136,8 @@ pub enum EngineError {
     StepLoopLimit { case_id: String },
     #[error("send gate error: {message}")]
     SendGate { message: String },
+    #[error("send gate error: {0}")]
+    Gate(GateError),
     #[error("hooks.send ({hook}) is declared but no send gate was given")]
     SendGateRequired { hook: String },
     #[error("a send gate was given but the spec declares no hooks.send")]
@@ -215,7 +219,7 @@ impl EngineError {
             Self::InvalidMessage { .. } => "INVALID_MESSAGE",
             Self::InvalidCancel { .. } => "INVALID_CANCEL",
             Self::StepLoopLimit { .. } => "STEP_LOOP_LIMIT",
-            Self::SendGate { .. } => "SEND_GATE_ERROR",
+            Self::SendGate { .. } | Self::Gate(_) => "SEND_GATE_ERROR",
             Self::SendGateRequired { .. } => "SEND_GATE_REQUIRED",
             Self::SendGateUndeclared => "SEND_GATE_UNDECLARED",
             Self::ComputedCheckNotObservable { .. } => "COMPUTED_CHECK_NOT_OBSERVABLE",
@@ -727,6 +731,36 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.commit_batch(staged)
     }
 
+    pub fn draft_send_input(
+        &self,
+        case_id: &CaseId,
+        seat_id: &SeatId,
+        (shape, variant): (SchemaName, Option<String>),
+        rendered: String,
+    ) -> Result<SendInput, EngineError> {
+        let table = self.reducer.table();
+        let role = table
+            .seats
+            .get(seat_id)
+            .map(|seat| seat.role().clone())
+            .ok_or_else(|| EngineError::UnknownSeat {
+                seat_id: seat_id.as_str().to_owned(),
+            })?;
+        let subject = SendSubject::Draft { shape, variant };
+        build_send_input(table, case_id, (seat_id, &role), subject, rendered).ok_or_else(|| {
+            EngineError::UnknownCase {
+                case_id: case_id.as_str().to_owned(),
+            }
+        })
+    }
+
+    pub fn decide_draft(&mut self, input: &SendInput) -> Result<SendVerdict, EngineError> {
+        match self.send_gate.as_mut() {
+            Some(HookGate { gate, .. }) => gate.decide(input).map_err(EngineError::Gate),
+            None => Ok(SendVerdict::Allow),
+        }
+    }
+
     pub fn admit_answer(
         &self,
         case_id: &CaseId,
@@ -1019,9 +1053,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             return Ok(SendVerdict::Allow);
         };
         let send_hook = hook.clone();
-        let verdict = gate.decide(input).map_err(|err| EngineError::SendGate {
-            message: err.to_string(),
-        })?;
+        let verdict = gate.decide(input).map_err(EngineError::Gate)?;
         let digest = InputDigest::from_hook_args(&input.to_hook_args()).map_err(|err| {
             EngineError::SendGate {
                 message: err.to_string(),

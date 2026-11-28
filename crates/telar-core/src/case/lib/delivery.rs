@@ -3,7 +3,7 @@ use crate::protocol::{CaseId, CasesSpec, ExactJson, FactId, MessageKindName, Rol
 use crate::seat::{SeatId, seat_eligible_for_case};
 use crate::trail::{Attempt, ExtensionObservation, ExtensionPoint, Fact, InputDigest};
 use crate::world::{CaseSummary, SeatSummary, SendInput, SendSubject, SendVerdict};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone)]
 pub(in crate::case) struct RecordedMessage {
@@ -112,7 +112,23 @@ pub(super) fn build_message_send_input(
 ) -> Option<SendInput> {
     let rec = table.cases.get(&pending.case_id)?;
     let msg = rec.messages.iter().find(|m| m.fact_id == pending.message)?;
-    let seat = table.seats.get(&pending.seat_id)?;
+    let subject = SendSubject::Message {
+        message: msg.fact_id.clone(),
+        message_kind: msg.message_kind.clone(),
+    };
+    let to = (&pending.seat_id, &msg.to_role);
+    build_send_input(table, &pending.case_id, to, subject, msg.rendered.clone())
+}
+
+pub(super) fn build_send_input(
+    table: &CaseTable,
+    case_id: &CaseId,
+    (seat_id, to_role): (&SeatId, &RoleName),
+    subject: SendSubject,
+    rendered: String,
+) -> Option<SendInput> {
+    let rec = table.cases.get(case_id)?;
+    let seat = table.seats.get(seat_id)?;
     let project = rec
         .snapshot
         .data()
@@ -120,23 +136,24 @@ pub(super) fn build_message_send_input(
         .and_then(ExactJson::as_str)
         .map(ToOwned::to_owned);
     Some(SendInput {
-        subject: SendSubject::Message {
-            message: msg.fact_id.clone(),
-            message_kind: msg.message_kind.clone(),
-        },
+        subject,
         case: CaseSummary {
-            id: pending.case_id.clone(),
+            id: case_id.clone(),
             protocol: rec.snapshot.protocol().clone(),
             project,
             scope: rec.snapshot.scope().map(ToOwned::to_owned),
         },
-        to_role: msg.to_role.clone(),
+        to_role: to_role.clone(),
         seat: SeatSummary {
             id: seat.id().clone(),
             role: seat.role().clone(),
-            labels: BTreeMap::new(),
+            labels: seat
+                .labels()
+                .iter()
+                .map(|(key, value)| (key.as_str().to_owned(), value.as_str().to_owned()))
+                .collect(),
         },
-        rendered: msg.rendered.clone(),
+        rendered,
     })
 }
 
