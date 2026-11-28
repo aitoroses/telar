@@ -4,7 +4,7 @@ use super::ids::{
 };
 use super::jcs::ExactJson;
 use super::json_schema::JsonInteger;
-use super::schema::decode_type_schema;
+use super::schema::{TypeSchema, decode_type_schema};
 use super::spec::{
     ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec, CasesSpec,
     CasesSpecParts, CheckDecl, ChildrenCondition, ClassDecl, EffectSpec, EngineManagedFieldPolicy,
@@ -13,6 +13,7 @@ use super::spec::{
 };
 use crate::seat::{ViewKind, ViewPolicy};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -40,7 +41,8 @@ pub(super) struct RawSpec {
     _profile: Option<String>,
     name: String,
     governed_by: ClassName,
-    schemas: BTreeMap<SchemaName, Value>,
+    #[serde(rename = "schemas")]
+    _schemas: IgnoredAny,
     classes: BTreeMap<ClassName, ClassDecl>,
     roles: BTreeMap<RoleName, RawViewPolicy>,
     checks: BTreeMap<CheckId, CheckDecl>,
@@ -86,7 +88,7 @@ struct RawStep {
     needs: Vec<RawNeed>,
     then: Vec<RawEffect>,
     #[serde(rename = "bound")]
-    _bound: Option<Value>,
+    _bound: Option<IgnoredAny>,
     #[serde(default)]
     optional: bool,
 }
@@ -108,7 +110,8 @@ enum RawChildrenCondition {
 enum RawNeed {
     Check {
         check: CheckId,
-        args: BTreeMap<String, ArgValue>,
+        #[serde(rename = "args")]
+        _args: IgnoredAny,
     },
     Any {
         of: Vec<Self>,
@@ -151,24 +154,28 @@ enum RawEffect {
         mode: RecordMode,
         target_field: String,
         from_answer_field: Option<String>,
-        value: Option<ArgValue>,
-        value_map: Option<BTreeMap<String, ArgValue>>,
+        #[serde(rename = "value")]
+        _value: Option<IgnoredAny>,
+        #[serde(rename = "valueMap")]
+        _value_map: Option<IgnoredAny>,
     },
     OpenChild {
         protocol: ProtocolName,
         for_role: RoleName,
         seat_scope_from_field: Option<String>,
-        data_map: BTreeMap<String, ArgValue>,
+        #[serde(rename = "dataMap")]
+        _data_map: IgnoredAny,
     },
     EmitMessage {
         message_kind: MessageKindName,
         to_role: RoleName,
-        #[serde(default)]
-        payload_map: BTreeMap<String, ArgValue>,
+        #[serde(default, rename = "payloadMap")]
+        _payload_map: Option<IgnoredAny>,
     },
     CallAction {
         action: ActionId,
-        args: BTreeMap<String, ArgValue>,
+        #[serde(rename = "args")]
+        _args: IgnoredAny,
     },
 }
 
@@ -194,9 +201,7 @@ pub(super) fn convert_raw_spec(
     exact: &ExactJson,
     (canonical_cases_json, cases_hash, canonical_roster_json, roster_hash): HashParts,
 ) -> Result<BuiltSpec, Vec<SpecProblem>> {
-    let schemas = try_map(raw.schemas, |k, v| {
-        decode_type_schema(&v).map_err(|e| wire_err(&format!("schemas.{k}"), e))
-    })?;
+    let schemas = decode_exact_schemas(exact.get("schemas"))?;
     let exact_protos = exact.get("protocols");
     let protocols = try_map(raw.protocols, |k, v| {
         convert_protocol(k, v, exact_protos.and_then(|p| p.get(k.as_str())))
@@ -273,16 +278,31 @@ fn convert_step(
     exact_step: Option<&ExactJson>,
     spath: &str,
 ) -> Result<StepSpec, SpecProblem> {
+    let exact_needs = exact_step.and_then(|s| s.get("needs")?.as_array());
     let needs = raw
         .needs
         .into_iter()
         .enumerate()
-        .map(|(i, n)| convert_need(n, &format!("{spath}.needs[{i}]")))
+        .map(|(i, n)| {
+            convert_need(
+                n,
+                exact_needs.and_then(|a| a.get(i)),
+                &format!("{spath}.needs[{i}]"),
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
+    let exact_then = exact_step.and_then(|s| s.get("then")?.as_array());
     let then = raw
         .then
         .into_iter()
-        .map(convert_effect)
+        .enumerate()
+        .map(|(i, e)| {
+            convert_effect(
+                e,
+                exact_then.and_then(|a| a.get(i)),
+                &format!("{spath}.then[{i}]"),
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let bound = exact_step
         .and_then(|s| s.get("bound"))
@@ -340,16 +360,68 @@ fn parse_bound_limit(raw: Option<&ExactJson>, path: &str) -> Result<BoundLimit, 
     BoundLimit::from_json_integer(int).ok_or_else(|| wire_err(path, "bound must be >= 1"))
 }
 
-fn convert_need(raw: RawNeed, npath: &str) -> Result<NeedSpec, SpecProblem> {
+fn parse_arg_value(exact: &ExactJson, path: &str) -> Result<ArgValue, SpecProblem> {
+    let obj = exact
+        .as_object()
+        .ok_or_else(|| wire_err(path, "expected arg value object"))?;
+    if obj.len() != 1 {
+        return Err(wire_err(path, "arg value must have exactly one key"));
+    }
+    if let Some(f) = obj.get("$field").and_then(ExactJson::as_str) {
+        return Ok(ArgValue::Field(f.to_owned()));
+    }
+    if let Some(a) = obj.get("$answer").and_then(ExactJson::as_str) {
+        return Ok(ArgValue::Answer(a.to_owned()));
+    }
+    if let Some(lit) = obj.get("$literal") {
+        return Ok(ArgValue::Literal(lit.clone()));
+    }
+    Err(wire_err(path, "invalid arg value"))
+}
+
+fn parse_arg_map(
+    exact: Option<&ExactJson>,
+    path: &str,
+) -> Result<BTreeMap<String, ArgValue>, SpecProblem> {
+    let map = exact
+        .and_then(ExactJson::as_object)
+        .ok_or_else(|| wire_err(path, "expected arg map object"))?;
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        out.insert(k.clone(), parse_arg_value(v, &format!("{path}.{k}"))?);
+    }
+    Ok(out)
+}
+
+fn decode_exact_schemas(raw: Option<&ExactJson>) -> MapRes<SchemaName, TypeSchema> {
+    let map = raw
+        .and_then(ExactJson::as_object)
+        .ok_or_else(|| vec![wire_err("schemas", "expected schemas object")])?;
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        let name = SchemaName::new(k)
+            .map_err(|e| vec![wire_err(&format!("schemas.{k}"), e.to_string())])?;
+        let schema =
+            decode_type_schema(v).map_err(|e| vec![wire_err(&format!("schemas.{k}"), e)])?;
+        out.insert(name, schema);
+    }
+    Ok(out)
+}
+
+fn convert_need(
+    raw: RawNeed,
+    exact_need: Option<&ExactJson>,
+    npath: &str,
+) -> Result<NeedSpec, SpecProblem> {
     match raw {
-        RawNeed::Check { check, args } => Ok(NeedSpec::Check { check, args }),
-        RawNeed::Any { of } => Ok(NeedSpec::Any {
-            of: of
-                .into_iter()
-                .enumerate()
-                .map(|(i, n)| convert_need(n, &format!("{npath}.of[{i}]")))
-                .collect::<Result<Vec<_>, _>>()?,
+        RawNeed::Check { check, .. } => Ok(NeedSpec::Check {
+            check,
+            args: parse_arg_map(
+                exact_need.and_then(|n| n.get("args")),
+                &format!("{npath}.args"),
+            )?,
         }),
+        RawNeed::Any { of } => convert_any_need(of, exact_need, npath),
         RawNeed::Answer {
             roles,
             shape,
@@ -385,6 +457,26 @@ fn convert_need(raw: RawNeed, npath: &str) -> Result<NeedSpec, SpecProblem> {
     }
 }
 
+fn convert_any_need(
+    of: Vec<RawNeed>,
+    exact_need: Option<&ExactJson>,
+    npath: &str,
+) -> Result<NeedSpec, SpecProblem> {
+    let exact_of = exact_need.and_then(|n| n.get("of")?.as_array());
+    let of = of
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| {
+            convert_need(
+                n,
+                exact_of.and_then(|a| a.get(i)),
+                &format!("{npath}.of[{i}]"),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(NeedSpec::Any { of })
+}
+
 fn convert_auth(
     class: Option<ClassName>,
     field: Option<String>,
@@ -414,54 +506,84 @@ fn convert_child_cond(
     }
 }
 
-fn convert_effect(raw: RawEffect) -> Result<EffectSpec, SpecProblem> {
+fn convert_record_data(
+    mode: RecordMode,
+    target_field: String,
+    from_answer_field: Option<String>,
+    exact_eff: Option<&ExactJson>,
+    epath: &str,
+) -> Result<EffectSpec, SpecProblem> {
+    let source = if let Some(f) = from_answer_field {
+        RecordDataSource::FromAnswerField(f)
+    } else if let Some(v) = exact_eff.and_then(|e| e.get("value")) {
+        RecordDataSource::Value(parse_arg_value(v, &format!("{epath}.value"))?)
+    } else if let Some(m) = exact_eff.and_then(|e| e.get("valueMap")) {
+        RecordDataSource::ValueMap(parse_arg_map(Some(m), &format!("{epath}.valueMap"))?)
+    } else {
+        return Err(wire_err(epath, "missing record-data source"));
+    };
+    Ok(EffectSpec::RecordData {
+        mode,
+        target_field,
+        source,
+    })
+}
+
+fn convert_effect(
+    raw: RawEffect,
+    exact_eff: Option<&ExactJson>,
+    epath: &str,
+) -> Result<EffectSpec, SpecProblem> {
     match raw {
         RawEffect::RecordData {
             mode,
             target_field,
             from_answer_field,
-            value,
-            value_map,
-        } => {
-            let source = match (from_answer_field, value, value_map) {
-                (Some(f), _, _) => RecordDataSource::FromAnswerField(f),
-                (_, Some(v), _) => RecordDataSource::Value(v),
-                (_, _, Some(m)) => RecordDataSource::ValueMap(m),
-                (None, None, None) => return Err(wire_err("", "missing record-data source")),
-            };
-            Ok(EffectSpec::RecordData {
-                mode,
-                target_field,
-                source,
-            })
-        }
+            ..
+        } => convert_record_data(mode, target_field, from_answer_field, exact_eff, epath),
         RawEffect::OpenChild {
             protocol,
             for_role,
             seat_scope_from_field,
-            data_map,
+            ..
         } => Ok(EffectSpec::OpenChild {
             protocol,
             for_role,
             seat_scope_from_field,
-            data_map,
+            data_map: parse_arg_map(
+                exact_eff.and_then(|e| e.get("dataMap")),
+                &format!("{epath}.dataMap"),
+            )?,
         }),
         RawEffect::EmitMessage {
             message_kind,
             to_role,
-            payload_map,
-        } => Ok(EffectSpec::EmitMessage {
-            message_kind,
-            to_role,
-            payload_map,
+            ..
+        } => {
+            let payload_map = match exact_eff.and_then(|e| e.get("payloadMap")) {
+                Some(m) => parse_arg_map(Some(m), &format!("{epath}.payloadMap"))?,
+                None => BTreeMap::new(),
+            };
+            Ok(EffectSpec::EmitMessage {
+                message_kind,
+                to_role,
+                payload_map,
+            })
+        }
+        RawEffect::CallAction { action, .. } => Ok(EffectSpec::CallAction {
+            action,
+            args: parse_arg_map(
+                exact_eff.and_then(|e| e.get("args")),
+                &format!("{epath}.args"),
+            )?,
         }),
-        RawEffect::CallAction { action, args } => Ok(EffectSpec::CallAction { action, args }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{RawChildrenCondition, RawEffect, RawViewPolicy};
+    use crate::protocol::lib::jcs::parse_exact_json;
     use crate::protocol::lib::schema::decode_type_schema;
     use crate::protocol::lib::spec::{AckDecl, EffortLevel};
     use serde_json::from_str;
@@ -475,7 +597,7 @@ mod tests {
         assert!(from_str::<RawChildrenCondition>(r#""x""#).is_err());
         let e = r#"{"kind":"record-data","mode":"x","targetField":"a","fromAnswerField":"b"}"#;
         assert!(from_str::<RawEffect>(e).is_err());
-        let bad = |s| assert!(decode_type_schema(&from_str(s).unwrap()).is_err());
+        let bad = |s| assert!(decode_type_schema(&parse_exact_json(s).unwrap()).is_err());
         bad(r#"{"kind":"ref","target":"x"}"#);
         bad(r#"{"kind":"array","item":{"kind":"string"},"minItems":1}"#);
         bad(r#"{"kind":"array","item":{"kind":"string"},"unique":true}"#);
