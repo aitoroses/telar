@@ -65,6 +65,7 @@ dev = ["serde_json", "telar-scratch", "telar-std"]
 
 [workspace.metadata.dependencies.telar-cli]
 normal = [
+  "serde_json",
   "telar-core",
   "telar-powers",
   "telar-scenario",

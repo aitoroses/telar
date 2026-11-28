@@ -1,5 +1,10 @@
+mod draft;
 mod plugins;
 
+use self::draft::{
+    DraftArgs, DraftFileArgs, cmd_answer, cmd_check_draft, cmd_draft, parse_draft_args,
+    parse_draft_file_args,
+};
 use self::plugins::{PluginArgParser, PluginSpec, mint_process_power};
 use core::slice;
 use std::env;
@@ -18,7 +23,7 @@ use telar_scenario::runner::{
 use telar_std::{register_evaluators, register_validators};
 use telar_store::sqlite::SqliteTrailStore;
 
-fn default_validators() -> ValidatorRegistry {
+pub(super) fn default_validators() -> ValidatorRegistry {
     let mut registry = ValidatorRegistry::new();
     register_validators(&mut registry);
     registry
@@ -50,11 +55,14 @@ enum Command {
     ScenarioReplay {
         trail_path: String,
     },
+    Draft(DraftArgs),
+    CheckDraft(DraftFileArgs),
+    Answer(DraftFileArgs),
 }
 
-struct Streams<'a, O: Write, E: Write> {
-    out: &'a mut O,
-    err: &'a mut E,
+pub(super) struct Streams<'a, O: Write, E: Write> {
+    pub(super) out: &'a mut O,
+    pub(super) err: &'a mut E,
 }
 
 struct ExpandedScenario {
@@ -84,6 +92,9 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
             &mut streams,
         ),
         Ok(Command::ScenarioReplay { trail_path }) => cmd_replay(&trail_path, &mut streams),
+        Ok(Command::Draft(draft_args)) => cmd_draft(&draft_args, &mut streams),
+        Ok(Command::CheckDraft(file_args)) => cmd_check_draft(&file_args, &mut streams),
+        Ok(Command::Answer(file_args)) => cmd_answer(&file_args, &mut streams),
         Err(msg) => {
             writeln!(streams.err, "error: {msg}")?;
             Ok(ExitCode::from(1))
@@ -99,10 +110,18 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     }
     match (first, second) {
         (Some("check"), Some("scenario")) => parse_check_args(args.get(2..).unwrap_or_default()),
+        (Some("check"), _) => parse_draft_file_args(args.get(1..).unwrap_or_default(), "check")
+            .map(Command::CheckDraft),
+        (Some("draft"), _) => {
+            parse_draft_args(args.get(1..).unwrap_or_default()).map(Command::Draft)
+        }
+        (Some("answer"), _) => {
+            parse_draft_file_args(args.get(1..).unwrap_or_default(), "answer").map(Command::Answer)
+        }
         (Some("scenario"), Some("run")) => parse_run_args(args.get(2..).unwrap_or_default()),
         (Some("scenario"), Some("replay")) => parse_replay_args(args.get(2..).unwrap_or_default()),
         _ => Err(String::from(
-            "usage: telar <--version | check scenario <paths...> | scenario run [--plugin <ns> --exec <bin> [--arg <v>...]] [--allow-unsupported] [--trail <path>] [--] <paths...> | scenario replay <trail.sqlite>>",
+            "usage: telar <--version | draft ... | check <file | scenario ...> | answer ... | scenario run ... | scenario replay <trail.sqlite>>",
         )),
     }
 }
@@ -184,7 +203,10 @@ fn parse_run_args(rest: &[String]) -> Result<Command, String> {
     })
 }
 
-fn req_flag_val<'a>(iter: &mut slice::Iter<'a, String>, flag: &str) -> Result<&'a str, String> {
+pub(super) fn req_flag_val<'a>(
+    iter: &mut slice::Iter<'a, String>,
+    flag: &str,
+) -> Result<&'a str, String> {
     iter.next()
         .map(String::as_str)
         .ok_or_else(|| format!("{flag} requires a value"))
@@ -448,7 +470,7 @@ fn expand_cli_paths(paths: &[String]) -> Result<Vec<ExpandedScenario>, String> {
     Ok(out)
 }
 
-fn grant_for_path(raw_path: &str) -> Result<(FilesPower, String), String> {
+pub(super) fn grant_for_path(raw_path: &str) -> Result<(FilesPower, String), String> {
     let cwd =
         env::current_dir().map_err(|err| format!("failed to resolve working directory: {err}"))?;
     let path = Path::new(raw_path);
