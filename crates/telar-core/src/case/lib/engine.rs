@@ -1,7 +1,8 @@
+use super::effects::{OpenDataProblem, admit_external_open_data};
 use super::{
     AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome, ReplayError,
-    WorldReducer, apply_entry_to_table, canonical_data_map, case_listens_for_check,
-    find_enabled_step, validate_check_observation,
+    WorldReducer, apply_entry_to_table, case_listens_for_check, find_enabled_step,
+    validate_check_observation,
 };
 use crate::protocol::{
     CaseId, CheckId, DataMap, InstallationSpec, NonEmptyString, ProtocolName, StateName,
@@ -196,11 +197,19 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         protocol: &ProtocolName,
         data: DataMap,
     ) -> Result<OpenedCase, EngineError> {
-        if !self.spec.cases().protocols().contains_key(protocol) {
+        let Some(proto) = self.spec.cases().protocols().get(protocol) else {
             return Err(EngineError::UnknownProtocol {
                 protocol: protocol.as_str().to_owned(),
             });
-        }
+        };
+        let admitted = admit_external_open_data(proto, data, self.spec.cases(), &self.validators)
+            .map_err(|err| match err {
+                OpenDataProblem::ForbiddenField(f) => EngineError::InvalidCaseData {
+                    message: format!("forbidden initial field {f:?}"),
+                },
+                OpenDataProblem::InvalidData(message) => EngineError::InvalidCaseData { message },
+            })?
+            .into_inner();
         let case_id = CaseId::from_counter(self.next_case);
         let mut staged = self.begin_batch();
         let fact = Fact::CaseOpened {
@@ -210,7 +219,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             for_role: None,
             scope: None,
             origin: OpenOrigin::External,
-            data,
+            data: admitted,
         };
         if let Err(err) = self.stage(&mut staged, "open", fact) {
             return Err(if let ReplayError::InvalidCaseData { message, .. } = err {
@@ -243,8 +252,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                 },
             },
         )?;
-        let target_key = canonical_data_map(args);
-        let matching_cases = self.find_listening_cases(check, &target_key);
+        let matching_cases = self.find_listening_cases(check, args);
         if matching_cases.is_empty() {
             return Ok(Vec::new());
         }
@@ -306,7 +314,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         }
     }
 
-    fn find_listening_cases(&self, check: &CheckId, target_key: &str) -> Vec<CaseId> {
+    fn find_listening_cases(&self, check: &CheckId, args: &DataMap) -> Vec<CaseId> {
         let mut ids = Vec::new();
         for (id, rec) in &self.reducer.table().cases {
             if rec.snapshot.phase() != CasePhase::Open {
@@ -317,7 +325,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                 .artifacts()
                 .get(rec.snapshot.spec_version())
                 .and_then(|spec| spec.protocols().get(rec.snapshot.protocol()))
-                && case_listens_for_check(proto, rec, check, target_key)
+                && case_listens_for_check(proto, rec, check, args)
             {
                 ids.push(id.clone());
             }
