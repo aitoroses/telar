@@ -49,6 +49,8 @@ pub enum TypeSchema {
         integer: bool,
         min: Option<JsonNumber>,
         max: Option<JsonNumber>,
+        exclusive_min: Option<JsonNumber>,
+        exclusive_max: Option<JsonNumber>,
     },
     Boolean {
         brand: Option<String>,
@@ -99,7 +101,7 @@ impl fmt::Display for ValueError {
 }
 
 pub trait ValueValidator: Send + Sync {
-    fn validate(&self, value: &Value) -> Result<(), String>;
+    fn validate(&self, value: &ExactJson) -> Result<(), String>;
 }
 
 #[derive(Default)]
@@ -154,6 +156,10 @@ enum RawTypeSchema {
         _min: Option<f64>,
         #[serde(rename = "max")]
         _max: Option<f64>,
+        #[serde(rename = "exclusiveMin")]
+        _exclusive_min: Option<f64>,
+        #[serde(rename = "exclusiveMax")]
+        _exclusive_max: Option<f64>,
     },
     Boolean {
         brand: Option<String>,
@@ -205,6 +211,12 @@ fn convert_raw_schema(raw: RawTypeSchema, exact: Option<&ExactJson>) -> Result<T
             integer,
             min: exact.and_then(|e| e.get("min")?.as_number()).cloned(),
             max: exact.and_then(|e| e.get("max")?.as_number()).cloned(),
+            exclusive_min: exact
+                .and_then(|e| e.get("exclusiveMin")?.as_number())
+                .cloned(),
+            exclusive_max: exact
+                .and_then(|e| e.get("exclusiveMax")?.as_number())
+                .cloned(),
         }),
         RawTypeSchema::Boolean { brand } => Ok(TypeSchema::Boolean { brand }),
         RawTypeSchema::Literal { .. } => convert_literal(exact.and_then(|e| e.get("value"))),
@@ -217,24 +229,7 @@ fn convert_raw_schema(raw: RawTypeSchema, exact: Option<&ExactJson>) -> Result<T
             non_empty,
         }),
         RawTypeSchema::Struct { fields, validator } => {
-            let exact_fields = exact.and_then(|e| e.get("fields"));
-            let mut out = BTreeMap::new();
-            for (name, field) in fields {
-                let f_exact = exact_fields
-                    .and_then(|m| m.get(&name))
-                    .and_then(|f| f.get("schema"));
-                out.insert(
-                    name,
-                    FieldSchema {
-                        schema: convert_raw_schema(field.schema, f_exact)?,
-                        optional: field.optional,
-                    },
-                );
-            }
-            Ok(TypeSchema::Struct {
-                fields: out,
-                validator,
-            })
+            convert_raw_struct(fields, validator, exact.and_then(|e| e.get("fields")))
         }
         RawTypeSchema::Union { tag, variants } => {
             let exact_vars = exact.and_then(|e| e.get("variants"));
@@ -247,6 +242,30 @@ fn convert_raw_schema(raw: RawTypeSchema, exact: Option<&ExactJson>) -> Result<T
         }
         RawTypeSchema::Ref { schema } => Ok(TypeSchema::Ref(schema)),
     }
+}
+
+fn convert_raw_struct(
+    fields: BTreeMap<String, RawFieldSchema>,
+    validator: Option<String>,
+    exact_fields: Option<&ExactJson>,
+) -> Result<TypeSchema, String> {
+    let mut out = BTreeMap::new();
+    for (name, field) in fields {
+        let f_exact = exact_fields
+            .and_then(|m| m.get(&name))
+            .and_then(|f| f.get("schema"));
+        out.insert(
+            name,
+            FieldSchema {
+                schema: convert_raw_schema(field.schema, f_exact)?,
+                optional: field.optional,
+            },
+        );
+    }
+    Ok(TypeSchema::Struct {
+        fields: out,
+        validator,
+    })
 }
 
 fn convert_literal(value: Option<&ExactJson>) -> Result<TypeSchema, String> {
@@ -426,7 +445,12 @@ fn check_val(
 
 fn check_num_val(schema: &TypeSchema, value: &ExactJson, path: &str, errors: &mut Vec<ValueError>) {
     let TypeSchema::Number {
-        integer, min, max, ..
+        integer,
+        min,
+        max,
+        exclusive_min,
+        exclusive_max,
+        ..
     } = schema
     else {
         return;
@@ -449,6 +473,18 @@ fn check_num_val(schema: &TypeSchema, value: &ExactJson, path: &str, errors: &mu
         .is_some_and(|hi| cmp_exact_number(num, hi) == Ordering::Greater)
     {
         errors.push(ValueError::new(path, "number above maximum"));
+    }
+    if exclusive_min
+        .as_ref()
+        .is_some_and(|lo| cmp_exact_number(num, lo) != Ordering::Greater)
+    {
+        errors.push(ValueError::new(path, "number must exceed exclusiveMin"));
+    }
+    if exclusive_max
+        .as_ref()
+        .is_some_and(|hi| cmp_exact_number(num, hi) != Ordering::Less)
+    {
+        errors.push(ValueError::new(path, "number must be below exclusiveMax"));
     }
 }
 
@@ -523,7 +559,7 @@ fn check_struct_val(
     if let Some(vid) = validator.as_deref() {
         match ctx.validators.get(vid) {
             Some(v) => {
-                if let Err(msg) = v.validate(&value.to_value()) {
+                if let Err(msg) = v.validate(value) {
                     errors.push(ValueError::new(path, msg));
                 }
             }

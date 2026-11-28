@@ -2,7 +2,7 @@
 mod tests {
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
-    use telar_core::protocol::ValidatorRegistry;
+    use telar_core::protocol::{ValidatorRegistry, parse_exact_json, validate_json_schema};
     use telar_scenario::loader::load_scenario_from_str;
     use telar_scenario::matcher::{matches_subset, substitute_aliases};
     use telar_scenario::runner::preflight;
@@ -11,6 +11,10 @@ mod tests {
         include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
     const GATED_SCENARIO_JSON: &str =
         include_str!("../../../docs/design/examples/t2-gated-check.scenario.json");
+    const SCENARIO_SCHEMA_JSON: &str =
+        include_str!("../../../docs/design/telar.scenario.v1.schema.json");
+    const BOUND_PARITY_JSON: &str =
+        include_str!("../../../docs/design/examples/bound-resolution-parity.json");
 
     fn inlined_gated_scenario() -> Value {
         let mut scen: Value = serde_json::from_str(GATED_SCENARIO_JSON).unwrap();
@@ -78,5 +82,46 @@ mod tests {
             &json!({ "case": "case_0001", "reason": "timed out", "extra": 1 }),
             &pat
         ));
+    }
+
+    #[test]
+    fn t5a_pr1_preflight_reports_shared_protocol_bounds_unsupported() {
+        let mut scen = inlined_gated_scenario();
+        scen["spec"]["protocols"]["release"]["bounds"] = json!({
+            "retries": { "max": 2, "onLimit": "owner" }
+        });
+        scen["spec"]["protocols"]["release"]["steps"][0]["bound"] = json!({ "ref": "retries" });
+        let loaded =
+            load_scenario_from_str(&serde_json::to_string(&scen).unwrap(), None, "").unwrap();
+        let reasons = preflight(&loaded, &ValidatorRegistry::new(), &BTreeSet::new());
+        assert!(reasons.iter().any(|r| r.feature == "protocol.bounds"));
+        assert!(reasons.iter().any(|r| r.feature == "step.bound"));
+    }
+
+    #[test]
+    fn t5a_pr1_oq2_bound_resolution_parity_and_debt_reason_enum() {
+        let root_schema = parse_exact_json(SCENARIO_SCHEMA_JSON).unwrap();
+        let br_schema = root_schema
+            .get("$defs")
+            .unwrap()
+            .get("boundResolution")
+            .unwrap();
+        let parity = parse_exact_json(BOUND_PARITY_JSON).unwrap();
+        for case in parity.get("valid").unwrap().as_array().unwrap() {
+            let errs = validate_json_schema(br_schema, &[], case.get("payload").unwrap());
+            assert_eq!(errs, vec![], "case {:?}", case.get("name"));
+        }
+        for case in parity.get("invalid").unwrap().as_array().unwrap() {
+            let errs = validate_json_schema(br_schema, &[], case.get("payload").unwrap());
+            assert!(!errs.is_empty(), "case {:?} should fail", case.get("name"));
+        }
+
+        let mut bad_reason = inlined_gated_scenario();
+        bad_reason["steps"][0]["expect"]["debts"] = json!({
+            "$r": { "owner": { "shape": "bound-resolution", "reason": "unknown-reason" } }
+        });
+        assert!(
+            load_scenario_from_str(&serde_json::to_string(&bad_reason).unwrap(), None, "").is_err()
+        );
     }
 }

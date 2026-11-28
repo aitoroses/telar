@@ -15,6 +15,11 @@ pub enum HashError {
 }
 
 #[must_use]
+const fn is_non_empty_text(value: &str) -> bool {
+    !value.is_empty()
+}
+
+#[must_use]
 fn is_non_empty_id(value: &str) -> bool {
     !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
 }
@@ -173,6 +178,8 @@ branded_id!(
     "must match ^[a-z][a-z0-9-]*$"
 );
 branded_id!(ClassName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+branded_id!(BoundName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+branded_id!(NonEmptyString, is_non_empty_text, "must not be empty");
 branded_id!(Namespace, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

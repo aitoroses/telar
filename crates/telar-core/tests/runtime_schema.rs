@@ -81,6 +81,8 @@ mod tests {
             integer: true,
             min: Some(num("1")),
             max: Some(num("9007199254740991")),
+            exclusive_min: None,
+            exclusive_max: None,
         };
         assert!(ok(&b_int, "10e-1") && ok(&b_int, "9007199254740991"));
         for bad in [
@@ -95,7 +97,45 @@ mod tests {
             integer: false,
             min: Some(num("1")),
             max: Some(num("1")),
+            exclusive_min: None,
+            exclusive_max: None,
         };
         assert!(!ok(&b_flt, "0.99999999999999999") && !ok(&b_flt, "1.00000000000000001"));
+    }
+
+    #[test]
+    fn t5a_pr1_exclusive_numeric_bounds_enforced_strictly() {
+        let schemas = BTreeMap::new();
+        let reg = ValidatorRegistry::new();
+        let num = |s| JsonNumber::parse(s).unwrap();
+        let positive = TypeSchema::Number {
+            integer: false,
+            min: None,
+            max: None,
+            exclusive_min: Some(num("1")),
+            exclusive_max: Some(num("10")),
+            brand: None,
+        };
+        assert_eq!(validate_value(&positive, &ex("1"), &schemas, &reg).len(), 1);
+        assert_eq!(
+            validate_value(&positive, &ex("0.99999999999999999"), &schemas, &reg).len(),
+            1
+        );
+        assert_eq!(
+            validate_value(&positive, &ex("10"), &schemas, &reg).len(),
+            1
+        );
+        assert_eq!(
+            validate_value(&positive, &ex("10.00000000000000001"), &schemas, &reg).len(),
+            1
+        );
+        assert_eq!(
+            validate_value(&positive, &ex("1.00000000000000001"), &schemas, &reg),
+            vec![]
+        );
+        assert_eq!(
+            validate_value(&positive, &ex("9.99999999999999999"), &schemas, &reg),
+            vec![]
+        );
     }
 }

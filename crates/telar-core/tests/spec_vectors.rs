@@ -3,9 +3,9 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use telar_core::protocol::{
-        AckDecl, BoundLimit, CasesSpec, ExactJson, MessageKindName, ProtocolName, RoleName,
-        SchemaName, SpecProblemKind, StoredInstallationSpec, ValidatorRegistry, parse_strict_json,
-        validate_data_map,
+        AckDecl, BoundKey, BoundLimit, BoundName, CasesSpec, ExactJson, MessageKindName,
+        NonEmptyString, ProtocolName, RoleName, SchemaName, SpecProblemKind, StepBound,
+        StoredInstallationSpec, ValidatorRegistry, parse_strict_json, validate_data_map,
     };
 
     const VECTORS_JSON: &str = include_str!("../../../docs/design/examples/t2-spec-vectors.json");
@@ -56,7 +56,7 @@ mod tests {
             .admit()
             .unwrap();
         let main = &installed.cases().protocols()[&ProtocolName::new("main").unwrap()];
-        let bound = main.steps[0].bound.as_ref().unwrap();
+        let (_, bound) = main.resolve_bound(&main.steps[0]).unwrap();
         assert_eq!(bound.max, BoundLimit::new(1).unwrap());
         let bf = bound.by_field.as_ref().unwrap();
         assert_eq!(bf.values["big"], BoundLimit::new(4_294_967_296).unwrap());
@@ -150,10 +150,10 @@ mod tests {
             CasesSpec::from_canonical_json(max_spec.cases().canonical_cases_json()).unwrap();
         let rel = ProtocolName::new("release").unwrap();
         let live_bound = max_spec.cases().protocols()[&rel].steps[0].bound.as_ref();
-        assert_eq!(
-            live_bound.unwrap().max,
-            BoundLimit::new(9_007_199_254_740_991).unwrap()
-        );
+        let Some(StepBound::Inline(inner)) = live_bound else {
+            panic!("expected inline bound");
+        };
+        assert_eq!(inner.max, BoundLimit::new(9_007_199_254_740_991).unwrap());
         assert_eq!(
             live_bound,
             reopened.protocols()[&rel].steps[0].bound.as_ref()
@@ -236,6 +236,94 @@ mod tests {
                 e.path == "protocols.release.states[3]" && e.kind == SpecProblemKind::InvalidGraph
             }),
             "got {dead_errs:?}"
+        );
+    }
+
+    #[test]
+    fn t5a_pr1_shared_protocol_bounds_and_step_bound_ref_admission() {
+        let mut spec = parse_strict_json(VECTORS_JSON).unwrap()["hashVectors"][2]["spec"].clone();
+        spec["protocols"]["release"]["bounds"] = json!({
+            "retries": { "max": 3, "onLimit": "owner" }
+        });
+        spec["protocols"]["release"]["steps"][2]["bound"] = json!({ "ref": "retries" });
+        let inst = stored(&spec).admit().unwrap();
+        let rel = &inst.cases().protocols()[&ProtocolName::new("release").unwrap()];
+        let (key, resolved) = rel.resolve_bound(&rel.steps[2]).unwrap();
+        assert_eq!(key, BoundKey::Shared(BoundName::new("retries").unwrap()));
+        assert_eq!(resolved.max, BoundLimit::new(3).unwrap());
+        assert_eq!(rel.bound_spec(&key), Some(resolved));
+
+        let mut bad_ref = spec.clone();
+        bad_ref["protocols"]["release"]["steps"][2]["bound"] = json!({ "ref": "missing" });
+        let errs = stored(&bad_ref).admit().unwrap_err();
+        assert!(errs.iter().any(|e| {
+            e.path == "protocols.release.steps[2].bound.ref"
+                && e.kind == SpecProblemKind::UnknownReference
+        }));
+
+        let mut bad_role = spec.clone();
+        bad_role["protocols"]["release"]["bounds"]["retries"]["onLimit"] = json!("ghost");
+        let role_errs = stored(&bad_role).admit().unwrap_err();
+        assert!(role_errs.iter().any(|e| {
+            e.path == "protocols.release.bounds.retries.onLimit"
+                && e.kind == SpecProblemKind::UnknownReference
+        }));
+
+        let bad_near = spec
+            .to_string()
+            .replace("\"max\":3", "\"max\":1.00000000000000001");
+        let near_errs = StoredInstallationSpec::from_json_str(&bad_near)
+            .unwrap()
+            .admit()
+            .unwrap_err();
+        assert!(
+            near_errs
+                .iter()
+                .any(|e| e.path == "protocols.release.bounds.retries.max"),
+            "got {near_errs:?}"
+        );
+    }
+
+    #[test]
+    fn t5a_pr1_oq1_children_one_of_and_non_empty_string() {
+        assert!(NonEmptyString::new("").is_err());
+        assert_eq!(NonEmptyString::new("ok").unwrap().as_str(), "ok");
+
+        let mut ended_with_state = parse_strict_json(ALL_SHAPES_JSON).unwrap();
+        ended_with_state["protocols"]["main"]["steps"][0]["needs"][4]["state"] = json!("done");
+        let errs = stored(&ended_with_state).admit().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.path == "protocols.main.steps[0].needs[4].state"),
+            "got {errs:?}"
+        );
+
+        let bad_excl = ALL_SHAPES_JSON.replace(
+            "\"min\":0,\"max\":10",
+            "\"exclusiveMin\":1.00000000000000001,\"exclusiveMax\":10",
+        );
+        let excl_errs = StoredInstallationSpec::from_json_str(&bad_excl)
+            .unwrap()
+            .admit()
+            .unwrap_err();
+        assert!(
+            excl_errs
+                .iter()
+                .any(|e| e.path == "schemas.num.exclusiveMin"),
+            "got {excl_errs:?}"
+        );
+
+        let bad_def =
+            ALL_SHAPES_JSON.replace("\"default\":[\"init\"]", "\"default\":1.00000000000000001");
+        let def_errs = StoredInstallationSpec::from_json_str(&bad_def)
+            .unwrap()
+            .admit()
+            .unwrap_err();
+        assert!(
+            def_errs
+                .iter()
+                .any(|e| e.path == "protocols.main.engineManagedFields.tags.default"),
+            "got {def_errs:?}"
         );
     }
 }

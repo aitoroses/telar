@@ -1,11 +1,12 @@
 use super::admit::{admit_cases_json, admit_installation_exact};
 use super::ids::{
-    ActionId, CasesHash, CheckId, ClassName, MessageKindName, ProtocolName, RoleName, RosterHash,
-    SchemaName, SpecHash, StateName, StepName,
+    ActionId, BoundName, CasesHash, CheckId, ClassName, MessageKindName, ProtocolName, RoleName,
+    RosterHash, SchemaName, SpecHash, StateName, StepName,
 };
 use super::jcs::{ExactJson, parse_exact_json};
 use super::json_schema::JsonInteger;
 use super::schema::TypeSchema;
+use super::template::ParsedTemplate;
 use crate::seat::ViewPolicy;
 use core::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -139,6 +140,8 @@ pub struct MessageDecl {
     #[serde(rename = "payload")]
     pub payload_schema: SchemaName,
     pub template: String,
+    #[serde(skip, default = "ParsedTemplate::uninitialized")]
+    pub parsed_template: ParsedTemplate,
     pub ack: AckDecl,
 }
 
@@ -269,6 +272,18 @@ pub struct BoundSpec {
     pub on_limit: RoleName,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BoundKey {
+    Inline(StepName),
+    Shared(BoundName),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepBound {
+    Inline(BoundSpec),
+    Shared(BoundName),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepSpec {
     pub name: StepName,
@@ -276,15 +291,23 @@ pub struct StepSpec {
     pub to: StateName,
     pub needs: Vec<NeedSpec>,
     pub then: Vec<EffectSpec>,
-    pub bound: Option<BoundSpec>,
+    pub bound: Option<StepBound>,
     pub optional: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+impl StepSpec {
+    #[must_use]
+    pub fn bound_key(&self) -> Option<BoundKey> {
+        match self.bound.as_ref()? {
+            StepBound::Inline(_) => Some(BoundKey::Inline(self.name.clone())),
+            StepBound::Shared(name) => Some(BoundKey::Shared(name.clone())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineManagedFieldPolicy {
-    pub default: Option<Value>,
-    #[serde(default)]
+    pub default: Option<ExactJson>,
     pub allow_from_parent_effect: bool,
 }
 
@@ -299,6 +322,7 @@ pub struct ProtocolSpec {
     pub predecessor_field: Option<String>,
     pub role_views: BTreeMap<RoleName, ViewPolicy>,
     pub children: Vec<ProtocolName>,
+    pub bounds: BTreeMap<BoundName, BoundSpec>,
     pub steps: Vec<StepSpec>,
 }
 
@@ -311,6 +335,28 @@ impl ProtocolSpec {
     #[must_use]
     pub fn step_by_name(&self, name: &StepName) -> Option<&StepSpec> {
         self.steps.iter().find(|s| &s.name == name)
+    }
+
+    #[must_use]
+    pub fn resolve_bound<'a>(&'a self, step: &'a StepSpec) -> Option<(BoundKey, &'a BoundSpec)> {
+        match step.bound.as_ref()? {
+            StepBound::Inline(spec) => Some((BoundKey::Inline(step.name.clone()), spec)),
+            StepBound::Shared(name) => self
+                .bounds
+                .get(name)
+                .map(|spec| (BoundKey::Shared(name.clone()), spec)),
+        }
+    }
+
+    #[must_use]
+    pub fn bound_spec(&self, key: &BoundKey) -> Option<&BoundSpec> {
+        match key {
+            BoundKey::Inline(step_name) => match self.step_by_name(step_name)?.bound.as_ref()? {
+                StepBound::Inline(spec) => Some(spec),
+                StepBound::Shared(_) => None,
+            },
+            BoundKey::Shared(name) => self.bounds.get(name),
+        }
     }
 }
 
@@ -395,6 +441,17 @@ impl CasesSpec {
             protocols: parts.protocols,
             canonical_cases_json: parts.canonical_cases_json,
             cases_hash: parts.cases_hash,
+        }
+    }
+
+    pub(super) fn set_parsed_templates(
+        &mut self,
+        templates: BTreeMap<MessageKindName, ParsedTemplate>,
+    ) {
+        for (mid, parsed) in templates {
+            if let Some(msg) = self.messages.get_mut(&mid) {
+                msg.parsed_template = parsed;
+            }
         }
     }
 
