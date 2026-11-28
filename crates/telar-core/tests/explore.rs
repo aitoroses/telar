@@ -16,7 +16,7 @@ mod tests {
         RoleName, StoredInstallationSpec, ValidatorRegistry,
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatRecord};
-    use telar_core::trail::{AnswerShape, BoundResolutionKind, Fact};
+    use telar_core::trail::{BoundResolutionKind, Fact};
     use telar_core::world::ManualClock;
 
     const SPEC: &str = include_str!("fixtures/guild-like.spec.json");
@@ -144,7 +144,9 @@ mod tests {
             Op::Answer(i, who, p) => {
                 let case = w.case(i);
                 let seat = w.seat(who).clone();
-                w.eng.submit_answer(&case, &seat, payload(p))
+                w.eng
+                    .admit_answer(&case, &seat, &payload(p))
+                    .and_then(|admitted| w.eng.submit_answer(&seat, admitted))
             }
             Op::Cancel(i) => w.eng.cancel_case(&w.case(i), String::from("stop")),
             Op::Owner(a) => w.eng.set_role_availability(role("owner"), a, None),
@@ -317,8 +319,8 @@ mod tests {
                 .snapshots()
                 .keys()
                 .flat_map(|c| eng.debts(c).into_iter().map(move |d| (c.clone(), d)))
-                .filter(|(_, d)| d.shape == AnswerShape::bound_resolution())
-                .filter_map(|(c, d)| who_of(&d.role).map(|w| (c, w)))
+                .filter(|(_, d)| d.shape().is_bound_resolution())
+                .filter_map(|(c, d)| who_of(d.role()).map(|w| (c, w)))
                 .collect();
             let trail = eng.store().read_all().unwrap();
             Self {
@@ -384,9 +386,7 @@ mod tests {
 
     fn owes_bound(eng: &Eng, case: &CaseId) -> bool {
         let debts = eng.debts(case);
-        debts
-            .iter()
-            .any(|d| d.shape == AnswerShape::bound_resolution())
+        debts.iter().any(|d| d.shape().is_bound_resolution())
     }
 
     fn check_bound(before: &Before, w: &World, op: Op, res: &Called, path: &[Op]) {
@@ -482,7 +482,7 @@ mod tests {
         let bound = eng
             .debts(snap.id())
             .iter()
-            .any(|d| d.shape == AnswerShape::bound_resolution());
+            .any(|d| d.shape().is_bound_resolution());
         let closing = snap.state().as_str() == "closing";
         let parent = snap.parent().and_then(|p| all.get(p));
         let parent_is = |phase| parent.is_some_and(|p| p.phase() == phase);

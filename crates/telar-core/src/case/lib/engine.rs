@@ -1,7 +1,7 @@
 use super::answer::AdmittedAnswer;
 use super::delivery::build_message_send_input;
 use super::effects::{OpenDataProblem, PendingEffect, admit_external_open_data};
-use super::engine_ops::{run_send_message, run_submit_admitted_answer, run_submit_answer};
+use super::engine_ops::{run_admit_answer, run_send_message, run_submit_answer};
 use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use super::reducer::has_open_children;
 use super::{
@@ -653,21 +653,21 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.commit_batch(staged)
     }
 
-    pub fn submit_answer(
-        &mut self,
+    pub fn admit_answer(
+        &self,
         case_id: &CaseId,
         seat_id: &SeatId,
-        payload: DataMap,
-    ) -> Result<Vec<Entry>, EngineError> {
-        run_submit_answer(self, case_id, seat_id, payload)
+        payload: &DataMap,
+    ) -> Result<AdmittedAnswer, EngineError> {
+        run_admit_answer(self, case_id, seat_id, payload)
     }
 
-    pub fn submit_admitted_answer(
+    pub fn submit_answer(
         &mut self,
         seat_id: &SeatId,
         admitted: AdmittedAnswer,
     ) -> Result<Vec<Entry>, EngineError> {
-        run_submit_admitted_answer(self, seat_id, admitted)
+        run_submit_answer(self, seat_id, admitted)
     }
 
     #[must_use]

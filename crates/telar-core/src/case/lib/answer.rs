@@ -9,26 +9,29 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmittedAnswer {
-    case_id: CaseId,
-    role: RoleName,
-    shape: AnswerShape,
+    debt: OpenDebt,
     payload: DataMap,
 }
 
 impl AdmittedAnswer {
     #[must_use]
     pub const fn case_id(&self) -> &CaseId {
-        &self.case_id
+        self.debt.case_id()
     }
 
     #[must_use]
     pub const fn role(&self) -> &RoleName {
-        &self.role
+        self.debt.role()
     }
 
     #[must_use]
     pub const fn shape(&self) -> &AnswerShape {
-        &self.shape
+        self.debt.shape()
+    }
+
+    #[must_use]
+    pub const fn debt(&self) -> &OpenDebt {
+        &self.debt
     }
 
     #[must_use]
@@ -37,28 +40,25 @@ impl AdmittedAnswer {
     }
 
     pub(super) fn into_parts(self) -> (CaseId, RoleName, AnswerShape, DataMap) {
-        (self.case_id, self.role, self.shape, self.payload)
+        let OpenDebt {
+            case_id,
+            role,
+            shape,
+            ..
+        } = self.debt;
+        (case_id, role, shape, self.payload)
     }
 }
 
-pub fn check_answer(
-    spec: &CasesSpec,
-    debt: &OpenDebt,
-    payload: &DataMap,
-    validators: &ValidatorRegistry,
-) -> Result<AdmittedAnswer, FieldProblems> {
-    check_answer_owned(spec, debt, payload.clone(), validators)
-}
-
-pub(super) fn check_answer_owned(
+pub(super) fn check_answer(
     spec: &CasesSpec,
     debt: &OpenDebt,
     payload: DataMap,
     validators: &ValidatorRegistry,
 ) -> Result<AdmittedAnswer, FieldProblems> {
-    let root = resolve_debt_schema(spec, &debt.shape).ok_or_else(|| {
+    let root = resolve_debt_schema(spec, debt.shape()).ok_or_else(|| {
         let msg = NonEmptyString::fallback_non_empty(
-            &format!("unknown answer schema {}", debt.shape.as_str()),
+            &format!("unknown answer schema {}", debt.shape().as_str()),
             "unknown schema",
         );
         let fix = NonEmptyString::fallback_non_empty(
@@ -77,15 +77,13 @@ pub(super) fn check_answer_owned(
         &ExactJson::Object(payload.clone()),
         spec.schemas(),
         validators,
-        debt.variants.as_deref(),
+        debt.variants(),
     );
     if let Some(errs) = FieldProblems::from_vec(problems) {
         return Err(errs);
     }
     Ok(AdmittedAnswer {
-        case_id: debt.case_id.clone(),
-        role: debt.role.clone(),
-        shape: debt.shape.clone(),
+        debt: debt.clone(),
         payload,
     })
 }
@@ -118,6 +116,7 @@ fn answer_instructions_with_variants(
     let Some(root) = resolve_debt_schema(spec, &debt.shape) else {
         return Instructions {
             shape,
+            tag: None,
             variants: Vec::new(),
             fields: Vec::new(),
         };
