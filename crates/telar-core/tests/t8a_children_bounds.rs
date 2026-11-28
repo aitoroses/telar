@@ -5,9 +5,9 @@ mod tests {
     use serde_json::{Value, json};
     use telar_core::case::{CasePhase, Engine, EngineError, replay_from_store};
     use telar_core::protocol::{
-        CaseId, DataMap, InstallationSpec, JsonInteger, ProtocolName, RoleName, SpecProblem,
-        SpecProblemKind, StateName, StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
-        parse_strict_json,
+        CaseId, CasesSpec, DataMap, InstallationSpec, JsonInteger, ProtocolName, RoleName,
+        SpecProblem, SpecProblemKind, StateName, StoredInstallationSpec, ValidatorRegistry,
+        parse_exact_json, parse_strict_json,
     };
     use telar_core::seat::{SeatBinding, SeatId};
     use telar_core::trail::{AnswerShape, Fact, StoredProvenance};
@@ -348,5 +348,48 @@ mod tests {
             assert_eq!(snap.phase(), CasePhase::Closed);
             assert_eq!(snap.state(), &StateName::new("escalated").unwrap());
         }
+    }
+
+    #[test]
+    fn pre_t8a_trail_whose_remedy_spends_its_bound_still_admits_and_replays() {
+        let store = fixture_store(include_str!(
+            "fixtures/t8a-pre-legacy-shared-bound-trail.json"
+        ));
+        let pinned = CasesSpec::from_canonical_json(&store.artifacts[0].canonical_json).unwrap();
+        let mut fresh = parse_strict_json(pinned.canonical_cases_json()).unwrap();
+        fresh["roster"] = json!({ "seating": {}, "caps": {}, "grants": {} });
+        let errs = admit_val(&fresh).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.path == "protocols.outcome.steps[2].needs[0]")
+        );
+        let replayed = replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
+        let cid = CaseId::new("c-000001").unwrap();
+        assert_eq!(replayed.cases()[&cid].phase(), CasePhase::Open);
+        let debts = replayed.debts(&cid);
+        assert_eq!(debts.len(), 1);
+        assert!(!debts[0].shape.is_bound_resolution());
+    }
+
+    #[test]
+    fn limit_outside_the_remedy_state_keeps_a_payable_bound_resolution() {
+        let mut spec = parse_strict_json(SPEC).unwrap();
+        let o = &mut spec["protocols"]["outcome"];
+        o["states"] = json!(["working", "escalated", "merged", "running"]);
+        o["steps"][1]["from"] = json!("running");
+        o["steps"][1]["to"] = json!("running");
+        o["steps"][3]["to"] = json!("running");
+        o["steps"][4]["from"] = json!("running");
+        let (mut eng, lead) = engine_for(&spec.to_string());
+        let cid = open_outcome(&mut eng, "h0");
+        ans(&mut eng, &cid, &lead, &[("_tag", json!("Ping"))]).unwrap();
+        for h in ["h1", "h2"] {
+            reopen(&mut eng, &cid, &lead, h).unwrap();
+        }
+        reopen(&mut eng, &cid, &lead, "h3").unwrap_err();
+        assert_eq!(eng.debts(&cid)[0].shape, AnswerShape::bound_resolution());
+        let hold = [("_tag", json!("Hold")), ("rationale", json!("stuck"))];
+        ans(&mut eng, &cid, &lead, &hold).unwrap();
+        replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
     }
 }
