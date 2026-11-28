@@ -5,7 +5,8 @@ use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_t
 use super::reducer::has_open_children;
 use super::{
     AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome, ReplayError,
-    WorldReducer, apply_entry_to_table, case_listens_for_check, validate_check_observation,
+    ReplayedWorld, WorldReducer, apply_entry_to_table, case_listens_for_check,
+    replay_from_store_with, validate_check_observation,
 };
 use crate::protocol::{
     BoundLimit, CaseId, CasesSpec, CheckId, CheckKind, DataMap, InstallationSpec, JsonInteger,
@@ -273,6 +274,10 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             next_batch: 1,
             next_fact: 1,
         })
+    }
+
+    pub fn replay_store(&self, store: &dyn TrailStore) -> Result<ReplayedWorld, ReplayError> {
+        replay_from_store_with(store, &self.validators, &mut **self.evaluators.borrow_mut())
     }
 
     pub(super) fn with_selector<R>(

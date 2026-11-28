@@ -1,5 +1,6 @@
 use crate::protocol::{DataMap, EvaluatorId, NonEmptyString};
 use core::fmt::Debug;
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +46,10 @@ pub struct EvaluatorError {
 
 pub trait CheckEvaluator: Debug {
     fn evaluate(&mut self, id: &EvaluatorId, args: &DataMap) -> Result<Evaluation, EvaluatorError>;
+
+    fn admit_literals(&self, _id: &EvaluatorId, _literals: &DataMap) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -60,5 +65,46 @@ impl CheckEvaluator for NoEvaluators {
             evaluator: id.clone(),
             reason: String::from("not registered"),
         })
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct EvaluatorRegistry {
+    entries: BTreeMap<EvaluatorId, Box<dyn CheckEvaluator>>,
+}
+
+impl EvaluatorRegistry {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    pub fn register(&mut self, id: EvaluatorId, evaluator: Box<dyn CheckEvaluator>) {
+        self.entries.insert(id, evaluator);
+    }
+
+    #[must_use]
+    pub fn contains(&self, id: &EvaluatorId) -> bool {
+        self.entries.contains_key(id)
+    }
+}
+
+impl CheckEvaluator for EvaluatorRegistry {
+    fn evaluate(&mut self, id: &EvaluatorId, args: &DataMap) -> Result<Evaluation, EvaluatorError> {
+        self.entries
+            .get_mut(id)
+            .ok_or_else(|| EvaluatorError {
+                evaluator: id.clone(),
+                reason: String::from("not registered"),
+            })?
+            .evaluate(id, args)
+    }
+
+    fn admit_literals(&self, id: &EvaluatorId, literals: &DataMap) -> Result<(), String> {
+        self.entries
+            .get(id)
+            .map_or(Ok(()), |entry| entry.admit_literals(id, literals))
     }
 }
