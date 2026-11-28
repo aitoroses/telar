@@ -229,6 +229,26 @@ pub enum ReplayError {
     },
     #[error("forbidden initial field {field:?} on case {case_id}")]
     ForbiddenInitialField { case_id: String, field: String },
+    #[error("predecessor {predecessor} for case {case_id} is not closed")]
+    PredecessorNotClosed {
+        case_id: String,
+        predecessor: String,
+    },
+    #[error(
+        "predecessor {predecessor} for case {case_id} has protocol {actual}, expected {expected}"
+    )]
+    PredecessorProtocolMismatch {
+        case_id: String,
+        predecessor: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("predecessor {predecessor} for case {case_id} is missing field {field:?}")]
+    PredecessorFieldMissing {
+        case_id: String,
+        predecessor: String,
+        field: String,
+    },
     #[error("unjustified child open on {case_id}: {reason}")]
     UnjustifiedChildOpen { case_id: String, reason: String },
     #[error("duplicate seat {seat_id}")]

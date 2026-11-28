@@ -157,34 +157,23 @@ fn verify_open_origin(
     };
     match origin {
         OpenOrigin::External => {
-            for (field, policy) in &proto.engine_managed_fields {
-                if data.get(field) != policy.default.as_ref() {
+            let mut caller_data = data.clone();
+            for field in proto.engine_managed_fields.keys() {
+                caller_data.remove(field);
+            }
+            let expected =
+                admit_external_open_data(proto, caller_data, &table.cases, (spec, validators))
+                    .map_err(|err| map_open_data_problem(case_id, err))?
+                    .into_inner();
+            for field in proto.engine_managed_fields.keys() {
+                if data.get(field) != expected.get(field) {
                     return Err(ReplayError::ForbiddenInitialField {
                         case_id: case_id.as_str().to_owned(),
                         field: field.clone(),
                     });
                 }
             }
-            let mut caller_data = data.clone();
-            for field in proto.engine_managed_fields.keys() {
-                caller_data.remove(field);
-            }
-            let admitted =
-                admit_external_open_data(proto, caller_data, spec, validators).map_err(|err| {
-                    match err {
-                        OpenDataProblem::ForbiddenField(field) => {
-                            ReplayError::ForbiddenInitialField {
-                                case_id: case_id.as_str().to_owned(),
-                                field,
-                            }
-                        }
-                        OpenDataProblem::InvalidData(message) => ReplayError::InvalidCaseData {
-                            case_id: case_id.as_str().to_owned(),
-                            message,
-                        },
-                    }
-                })?;
-            if admitted.into_inner() != *data {
+            if expected != *data {
                 return Err(ReplayError::InvalidCaseData {
                     case_id: case_id.as_str().to_owned(),
                     message: String::from("external open data does not match admitted data"),
@@ -193,6 +182,45 @@ fn verify_open_origin(
             Ok(())
         }
         OpenOrigin::ChildEffect { .. } => verify_child_effect_open(table, fact),
+    }
+}
+
+fn map_open_data_problem(case_id: &CaseId, err: OpenDataProblem) -> ReplayError {
+    let cid = case_id.as_str().to_owned();
+    match err {
+        OpenDataProblem::ForbiddenField(field) => ReplayError::ForbiddenInitialField {
+            case_id: cid,
+            field,
+        },
+        OpenDataProblem::InvalidData(message) => ReplayError::InvalidCaseData {
+            case_id: cid,
+            message,
+        },
+        OpenDataProblem::UnknownCase(predecessor) => ReplayError::UnknownCase {
+            case_id: predecessor,
+        },
+        OpenDataProblem::PredecessorNotClosed(predecessor) => ReplayError::PredecessorNotClosed {
+            case_id: cid,
+            predecessor,
+        },
+        OpenDataProblem::PredecessorProtocolMismatch {
+            case_id: predecessor,
+            expected,
+            actual,
+        } => ReplayError::PredecessorProtocolMismatch {
+            case_id: cid,
+            predecessor,
+            expected,
+            actual,
+        },
+        OpenDataProblem::PredecessorFieldMissing {
+            case_id: predecessor,
+            field,
+        } => ReplayError::PredecessorFieldMissing {
+            case_id: cid,
+            predecessor,
+            field,
+        },
     }
 }
 

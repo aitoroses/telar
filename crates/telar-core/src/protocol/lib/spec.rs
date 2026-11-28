@@ -397,8 +397,19 @@ impl StepSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagedFieldSource {
+    Default(ExactJson),
+    ByField {
+        field: FieldName,
+        values: BTreeMap<String, ExactJson>,
+        default: ExactJson,
+    },
+    FromPredecessor(FieldName),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineManagedFieldPolicy {
-    pub default: Option<ExactJson>,
+    pub source: Option<ManagedFieldSource>,
     pub allow_from_parent_effect: bool,
 }
 
@@ -473,6 +484,7 @@ pub struct ProtocolSpec {
     pub open_data: Option<SchemaName>,
     pub engine_managed_fields: BTreeMap<String, EngineManagedFieldPolicy>,
     pub predecessor_field: Option<String>,
+    pub predecessor_protocol: Option<ProtocolName>,
     pub role_views: BTreeMap<RoleName, ViewPolicy>,
     pub children: Vec<ProtocolName>,
     pub bounds: BTreeMap<BoundName, BoundSpec>,

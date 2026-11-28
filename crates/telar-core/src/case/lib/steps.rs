@@ -377,16 +377,8 @@ pub(super) fn apply_step_taken_t5a(
     if used.0 & USED_MSG != 0 && used.0 & USED_ANS == 0 {
         verify_first_message_step(proto, step_spec, table, case_id, inputs)?;
     }
-    let ans = (used.0 & USED_ANS != 0)
-        .then(|| table.batch_answers.remove(case_id))
-        .flatten();
-    if used.0 & USED_AUTH != 0 {
-        table.batch_authorizations.remove(case_id);
-    }
-    let msg = (used.0 & USED_MSG != 0)
-        .then(|| table.batch_messages.remove(case_id))
-        .flatten();
-    let Some(rec) = table.cases.get_mut(case_id) else {
+    let (ans, msg) = consume_batch_inputs(table, case_id, used);
+    let Some(rec) = table.cases.get(case_id) else {
         return Ok(());
     };
     let ctx = EffectContext {
@@ -396,8 +388,11 @@ pub(super) fn apply_step_taken_t5a(
         batch_answer: ans.as_ref(),
         batch_message: msg.as_ref(),
     };
-    let effects = recompute_step_effects(step_spec, &ctx, spec, validators)
+    let effects = recompute_step_effects(step_spec, &ctx, &table.cases, (spec, validators))
         .map_err(|r| unj_eff(case_id, r))?;
+    let Some(rec) = table.cases.get_mut(case_id) else {
+        return Ok(());
+    };
     if let Some(key) = step_spec.bound_key() {
         let c = rec.bound_counts.entry(key).or_insert(0);
         *c = c.saturating_add(1);
@@ -410,6 +405,23 @@ pub(super) fn apply_step_taken_t5a(
     }
     table.pending_effects.extend(effects);
     Ok(())
+}
+
+fn consume_batch_inputs(
+    table: &mut CaseTable,
+    case_id: &CaseId,
+    used: UsedNeeds,
+) -> (Option<BatchAnswer>, Option<BatchMessage>) {
+    let ans = (used.0 & USED_ANS != 0)
+        .then(|| table.batch_answers.remove(case_id))
+        .flatten();
+    if used.0 & USED_AUTH != 0 {
+        table.batch_authorizations.remove(case_id);
+    }
+    let msg = (used.0 & USED_MSG != 0)
+        .then(|| table.batch_messages.remove(case_id))
+        .flatten();
+    (ans, msg)
 }
 
 fn next_visit(current: u64) -> Result<JsonInteger, ReplayError> {

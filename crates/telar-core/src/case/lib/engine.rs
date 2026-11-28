@@ -70,6 +70,16 @@ pub enum EngineError {
     UnknownProtocol { protocol: String },
     #[error("forbidden initial field: {field:?}")]
     ForbiddenInitialField { field: String },
+    #[error("predecessor case is not closed: {case_id}")]
+    PredecessorNotClosed { case_id: String },
+    #[error("predecessor case {case_id} has protocol {actual}, expected {expected}")]
+    PredecessorProtocolMismatch {
+        case_id: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("predecessor case {case_id} is missing field {field:?}")]
+    PredecessorFieldMissing { case_id: String, field: String },
     #[error("invalid case data: {message}")]
     InvalidCaseData { message: String },
     #[error("unknown check: {check}")]
@@ -122,6 +132,9 @@ impl EngineError {
             Self::Replay(_) => "REPLAY_ERROR",
             Self::UnknownProtocol { .. } => "UNKNOWN_PROTOCOL",
             Self::ForbiddenInitialField { .. } => "FORBIDDEN_INITIAL_FIELD",
+            Self::PredecessorNotClosed { .. } => "PREDECESSOR_NOT_CLOSED",
+            Self::PredecessorProtocolMismatch { .. } => "PREDECESSOR_PROTOCOL_MISMATCH",
+            Self::PredecessorFieldMissing { .. } => "PREDECESSOR_FIELD_MISSING",
             Self::InvalidCaseData { .. } => "INVALID_CASE_DATA",
             Self::UnknownCheck { .. } => "UNKNOWN_CHECK",
             Self::InvalidCheckArgs { .. } => "INVALID_CHECK_ARGS",
@@ -325,17 +338,33 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     pub fn open_case_with(&mut self, req: OpenCaseRequest) -> Result<OpenedCase, EngineError> {
         let proto = self.validate_open_request(&req)?;
-        let admitted =
-            admit_external_open_data(proto, req.data, self.spec.cases(), &self.validators)
-                .map_err(|err| match err {
-                    OpenDataProblem::ForbiddenField(field) => {
-                        EngineError::ForbiddenInitialField { field }
-                    }
-                    OpenDataProblem::InvalidData(message) => {
-                        EngineError::InvalidCaseData { message }
-                    }
-                })?
-                .into_inner();
+        let admitted = admit_external_open_data(
+            proto,
+            req.data,
+            &self.reducer.table().cases,
+            (self.spec.cases(), &self.validators),
+        )
+        .map_err(|err| match err {
+            OpenDataProblem::ForbiddenField(field) => EngineError::ForbiddenInitialField { field },
+            OpenDataProblem::InvalidData(message) => EngineError::InvalidCaseData { message },
+            OpenDataProblem::UnknownCase(case_id) => EngineError::UnknownCase { case_id },
+            OpenDataProblem::PredecessorNotClosed(case_id) => {
+                EngineError::PredecessorNotClosed { case_id }
+            }
+            OpenDataProblem::PredecessorProtocolMismatch {
+                case_id,
+                expected,
+                actual,
+            } => EngineError::PredecessorProtocolMismatch {
+                case_id,
+                expected,
+                actual,
+            },
+            OpenDataProblem::PredecessorFieldMissing { case_id, field } => {
+                EngineError::PredecessorFieldMissing { case_id, field }
+            }
+        })?
+        .into_inner();
         let mut staged = self.begin_batch();
         let case_id = CaseId::from_counter(staged.next_case);
         staged.next_case = staged.next_case.saturating_add(1);

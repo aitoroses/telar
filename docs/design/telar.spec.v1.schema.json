@@ -644,20 +644,58 @@
         },
         "engineManagedFields": {
           "type": "object",
-          "description": "Fields owned strictly by engine effects (T5a); forbidden on standalone open.",
+          "description": "Fields owned strictly by engine effects (T5a/T8a); forbidden on standalone open.",
           "additionalProperties": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "default": {},
-              "allowFromParentEffect": { "type": "boolean" }
-            }
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "default": {},
+                  "allowFromParentEffect": { "type": "boolean" }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["byField", "default"],
+                "properties": {
+                  "byField": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["field", "values"],
+                    "properties": {
+                      "field": { "type": "string", "minLength": 1 },
+                      "values": {
+                        "type": "object",
+                        "additionalProperties": true
+                      }
+                    }
+                  },
+                  "default": {},
+                  "allowFromParentEffect": { "const": false }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["fromPredecessor"],
+                "properties": {
+                  "fromPredecessor": { "type": "string", "minLength": 1 },
+                  "allowFromParentEffect": { "const": false }
+                }
+              }
+            ]
           }
         },
         "predecessorField": {
           "type": "string",
           "minLength": 1,
           "description": "Optional case data field holding the CaseId of a closed predecessor case."
+        },
+        "predecessorProtocol": {
+          "$ref": "#/$defs/identifier",
+          "description": "Optional declared protocol name required for the predecessor case named by predecessorField."
         },
         "roleViews": {
           "type": "object",
