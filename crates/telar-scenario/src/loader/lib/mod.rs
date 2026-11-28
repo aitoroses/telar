@@ -62,12 +62,22 @@ pub fn load_scenario(
     load_scenario_from_str(&raw, Some(files), base)
 }
 
+fn join_prefix(prefix: &str, path: &str) -> String {
+    if path.is_empty() {
+        prefix.to_owned()
+    } else if path.starts_with('[') {
+        format!("{prefix}{path}")
+    } else {
+        format!("{prefix}.{path}")
+    }
+}
+
 pub fn load_scenario_from_str(
     raw: &str,
     files: Option<&FilesPower>,
     base_dir: &str,
 ) -> Result<LoadedScenario, Vec<ValidationIssue>> {
-    let value = parse_exact_json(raw).map_err(|e| err_one("", e.to_string()))?;
+    let value = parse_exact_json(raw).map_err(|e| err_one(e.path(), e.detail()))?;
     validate_scenario_shape(&value)?;
     let Some(obj) = value.as_object() else {
         return Err(err_one("", "expected scenario JSON object"));
@@ -145,17 +155,25 @@ fn load_config_field(
     match obj.get("config")? {
         ExactJson::String(rel) => {
             let loaded = match (files, join_relative_path(base_dir, rel)) {
-                (None, _) => Err(String::from(
-                    "cannot resolve relative config path without FilesPower",
+                (None, _) => Err((
+                    String::new(),
+                    String::from("cannot resolve relative config path without FilesPower"),
                 )),
-                (Some(_), None) => Err(format!("invalid relative config path {rel:?}")),
+                (Some(_), None) => Err((
+                    String::new(),
+                    format!("invalid relative config path {rel:?}"),
+                )),
                 (Some(p), Some(r)) => p
                     .read_to_string(&r)
-                    .map_err(|e| e.to_string())
-                    .and_then(|t| parse_exact_json(&t).map_err(|e| e.to_string())),
+                    .map_err(|e| (String::new(), e.to_string()))
+                    .and_then(|t| {
+                        parse_exact_json(&t).map_err(|e| (e.path().to_owned(), e.detail()))
+                    }),
             };
             let exact = loaded
-                .map_err(|m| issues.push(ValidationIssue::new("config", m)))
+                .map_err(|(sub, m)| {
+                    issues.push(ValidationIssue::new(&join_prefix("config", &sub), m));
+                })
                 .ok()?;
             if exact.as_object().is_none() {
                 issues.push(ValidationIssue::new(
@@ -180,17 +198,24 @@ fn load_spec_field(
     let spec_exact = match obj.get("spec")? {
         ExactJson::String(rel) => {
             let loaded = match (files, join_relative_path(base_dir, rel)) {
-                (None, _) => Err(String::from(
-                    "cannot resolve relative spec path without FilesPower",
+                (None, _) => Err((
+                    String::new(),
+                    String::from("cannot resolve relative spec path without FilesPower"),
                 )),
-                (Some(_), None) => Err(format!("invalid relative spec path {rel:?}")),
+                (Some(_), None) => {
+                    Err((String::new(), format!("invalid relative spec path {rel:?}")))
+                }
                 (Some(p), Some(r)) => p
                     .read_to_string(&r)
-                    .map_err(|e| e.to_string())
-                    .and_then(|t| parse_exact_json(&t).map_err(|e| e.to_string())),
+                    .map_err(|e| (String::new(), e.to_string()))
+                    .and_then(|t| {
+                        parse_exact_json(&t).map_err(|e| (e.path().to_owned(), e.detail()))
+                    }),
             };
             loaded
-                .map_err(|m| issues.push(ValidationIssue::new("spec", m)))
+                .map_err(|(sub, m)| {
+                    issues.push(ValidationIssue::new(&join_prefix("spec", &sub), m));
+                })
                 .ok()?
         }
         v @ ExactJson::Object(_) => v.clone(),

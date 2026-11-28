@@ -693,8 +693,8 @@ impl StoredInstallationSpec {
     pub fn from_json_str(raw: &str) -> Result<Self, Vec<SpecProblem>> {
         let exact = parse_exact_json(raw).map_err(|err| {
             vec![SpecProblem::new(
-                "",
-                err.to_string(),
+                err.path(),
+                err.detail(),
                 SpecProblemKind::InvalidJson,
             )]
         })?;

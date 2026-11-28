@@ -1,3 +1,4 @@
+use core::cmp::Ordering;
 use core::fmt::Write as _;
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
@@ -5,11 +6,35 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 const MAX_JSON_DEPTH: usize = 128;
+const MIN_DECIMAL_EXPONENT: i32 = -10_000;
+const MAX_DECIMAL_EXPONENT: i32 = 10_000;
+
+fn format_strict_json_error(path: &str, message: &str) -> String {
+    if path.is_empty() {
+        format!("invalid JSON: {message}")
+    } else {
+        format!("invalid JSON at {path}: {message}")
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum StrictJsonError {
-    #[error("invalid JSON: {message}")]
-    Invalid { message: String },
+    #[error("{}", format_strict_json_error(path, message))]
+    Invalid { path: String, message: String },
+}
+
+impl StrictJsonError {
+    #[must_use]
+    pub fn path(&self) -> &str {
+        let Self::Invalid { path, .. } = self;
+        path
+    }
+
+    #[must_use]
+    pub fn detail(&self) -> String {
+        let Self::Invalid { message, .. } = self;
+        format!("invalid JSON: {message}")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -19,8 +44,55 @@ pub enum CanonicalError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum NormalizedDecimal {
+    Zero,
+    NonZero { neg: bool, exp: i32, sig: String },
+}
+
+impl NormalizedDecimal {
+    pub(super) fn cmp_decimal(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Zero, Self::Zero) => Ordering::Equal,
+            (Self::Zero, Self::NonZero { neg, .. }) => {
+                if *neg {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (Self::NonZero { neg, .. }, Self::Zero) => {
+                if *neg {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (
+                Self::NonZero {
+                    neg: n1,
+                    exp: e1,
+                    sig: s1,
+                },
+                Self::NonZero {
+                    neg: n2,
+                    exp: e2,
+                    sig: s2,
+                },
+            ) => {
+                if n1 != n2 {
+                    return n2.cmp(n1);
+                }
+                let abs_ord = e1.cmp(e2).then_with(|| s1.cmp(s2));
+                if *n1 { abs_ord.reverse() } else { abs_ord }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonNumber {
     raw: String,
+    normalized: NormalizedDecimal,
 }
 
 impl JsonNumber {
@@ -35,14 +107,28 @@ impl JsonNumber {
 
     #[must_use]
     pub fn from_u64(value: u64) -> Self {
-        Self {
-            raw: value.to_string(),
-        }
+        let raw = value.to_string();
+        let normalized = if value == 0 {
+            NormalizedDecimal::Zero
+        } else {
+            let trimmed = raw.trim_end_matches('0');
+            let exp = i32::try_from(raw.len().saturating_sub(1)).unwrap_or(0);
+            NormalizedDecimal::NonZero {
+                neg: false,
+                exp,
+                sig: trimmed.to_owned(),
+            }
+        };
+        Self { raw, normalized }
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.raw
+    }
+
+    pub(super) const fn normalized(&self) -> &NormalizedDecimal {
+        &self.normalized
     }
 
     #[must_use]
@@ -180,10 +266,16 @@ fn write_json_object(map: &BTreeMap<String, ExactJson>, out: &mut String) {
     out.push('}');
 }
 
+enum PathSeg {
+    Key(String),
+    Index(usize),
+}
+
 struct Cursor<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    path: Vec<PathSeg>,
 }
 
 impl<'a> Cursor<'a> {
@@ -192,7 +284,27 @@ impl<'a> Cursor<'a> {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            path: Vec::new(),
         }
+    }
+
+    fn format_path(&self) -> String {
+        let mut out = String::new();
+        for seg in &self.path {
+            match seg {
+                PathSeg::Key(k) if out.is_empty() => out.push_str(k),
+                PathSeg::Key(k) => {
+                    out.push('.');
+                    out.push_str(k);
+                }
+                PathSeg::Index(idx) => {
+                    out.push('[');
+                    out.push_str(&idx.to_string());
+                    out.push(']');
+                }
+            }
+        }
+        out
     }
 
     fn peek(&self) -> Option<u8> {
@@ -222,6 +334,7 @@ impl<'a> Cursor<'a> {
 
     fn err(&self, msg: &str) -> StrictJsonError {
         StrictJsonError::Invalid {
+            path: self.format_path(),
             message: format!("{msg} at byte {}", self.pos),
         }
     }
@@ -273,7 +386,9 @@ impl<'a> Cursor<'a> {
             if self.bump() != Some(b':') {
                 return Err(self.err("expected ':'"));
             }
+            self.path.push(PathSeg::Key(key.clone()));
             let val = self.parse_value(depth)?;
+            drop(self.path.pop());
             if out.insert(key.clone(), val).is_some() {
                 return Err(self.err(&format!("duplicate object key `{key}`")));
             }
@@ -295,7 +410,10 @@ impl<'a> Cursor<'a> {
             return Ok(ExactJson::Array(items));
         }
         loop {
-            items.push(self.parse_value(depth)?);
+            self.path.push(PathSeg::Index(items.len()));
+            let item = self.parse_value(depth)?;
+            drop(self.path.pop());
+            items.push(item);
             self.skip_ws();
             match self.bump() {
                 Some(b',') => {}
@@ -352,13 +470,82 @@ impl<'a> Cursor<'a> {
             self.eat_digits();
         }
         let raw = self.slice(start, self.pos)?;
+        let Some(normalized) = normalize_decimal(raw) else {
+            return Err(self.err("number exponent outside +/-10000"));
+        };
         if raw.parse::<f64>().ok().is_none_or(|f| !f.is_finite()) {
             return Err(self.err("non-finite JSON number"));
         }
         Ok(JsonNumber {
             raw: raw.to_owned(),
+            normalized,
         })
     }
+}
+
+fn scan_digits(int_part: &str, frac_part: &str) -> Option<(usize, usize)> {
+    let mut first_nz: Option<usize> = None;
+    let mut last_nz: usize = 0;
+    for (idx, byte) in int_part.bytes().chain(frac_part.bytes()).enumerate() {
+        if byte != b'0' {
+            if first_nz.is_none() {
+                first_nz = Some(idx);
+            }
+            last_nz = idx;
+        }
+    }
+    Some((first_nz?, last_nz))
+}
+
+fn parse_raw_exp(raw: Option<&str>) -> Option<i128> {
+    let Some(text) = raw else {
+        return Some(0);
+    };
+    let (neg, rest) = text.strip_prefix('-').map_or_else(
+        || (false, text.strip_prefix('+').unwrap_or(text)),
+        |r| (true, r),
+    );
+    let trimmed = rest.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    let mag = trimmed.parse::<i128>().ok()?;
+    if neg {
+        0_i128.checked_sub(mag)
+    } else {
+        Some(mag)
+    }
+}
+
+fn normalize_decimal(raw: &str) -> Option<NormalizedDecimal> {
+    let (neg, body) = raw.strip_prefix('-').map_or((false, raw), |r| (true, r));
+    let (mantissa, exp_raw) = body
+        .split_once(['e', 'E'])
+        .map_or((body, None), |(m, e)| (m, Some(e)));
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let Some((first, last)) = scan_digits(int_part, frac_part) else {
+        return Some(NormalizedDecimal::Zero);
+    };
+    let raw_exp = parse_raw_exp(exp_raw)?;
+    let int_len = i128::try_from(int_part.len()).ok()?;
+    let first_i = i128::try_from(first).ok()?;
+    let norm_exp = raw_exp
+        .checked_add(int_len)?
+        .checked_sub(1)?
+        .checked_sub(first_i)?;
+    let exp = i32::try_from(norm_exp).ok()?;
+    if !(MIN_DECIMAL_EXPONENT..=MAX_DECIMAL_EXPONENT).contains(&exp) {
+        return None;
+    }
+    let sig_len = last.saturating_sub(first).saturating_add(1);
+    let sig: String = int_part
+        .bytes()
+        .chain(frac_part.bytes())
+        .skip(first)
+        .take(sig_len)
+        .map(char::from)
+        .collect();
+    Some(NormalizedDecimal::NonZero { neg, exp, sig })
 }
 
 pub fn parse_exact_json(raw: &str) -> Result<ExactJson, StrictJsonError> {

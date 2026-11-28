@@ -336,4 +336,69 @@ mod tests {
             .code(1)
             .stderr(contains("REPLAY_ERROR"));
     }
+
+    const N4_SPEC: &str = r#"{"format":"telar.spec/1","name":"n4","governedBy":"policy","schemas":{"data":{"kind":"struct","fields":{"n":{"optional":true,"schema":{"kind":"number"}}}},"reply":{"kind":"struct","fields":{"n":{"schema":{"kind":"number"}}}}},"classes":{"policy":{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}},"roles":{"actor":{"view":"all"}},"checks":{"test.value":{"input":"reply"}},"actions":{},"messages":{},"root":"work","protocols":{"work":{"states":["open","wait","done"],"start":"open","final":["done"],"data":"data","steps":[{"name":"capture","from":"open","to":"wait","needs":[{"kind":"answer","roles":["actor"],"shape":"reply"}],"then":[{"kind":"record-data","mode":"set","targetField":"n","fromAnswerField":"n"}]},{"name":"finish","from":"wait","to":"done","needs":[{"kind":"check","check":"test.value","args":{"n":{"$field":"n"}}}],"then":[]}],"children":[]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+
+    #[test]
+    fn n4_out_of_range_exponents_refused_at_field_path() {
+        let dir = scratch("t5a-n4-bad").unwrap();
+        let rev_a = "1e-1000000000000000000000000000000000000000";
+        let rev_b = "1e-1000000000000000000000000000000000000001";
+        let n4_steps = format!(
+            r#"[{{"input":{{"kind":"open","protocol":"work","as":"c"}}}},{{"input":{{"kind":"bind-seat","role":"actor","binding":"all","as":"s"}}}},{{"input":{{"kind":"answer","case":"$c","seat":"$s","payload":{{"n":{rev_a}}}}},"expect":{{"states":{{"$c":"wait"}}}}}},{{"input":{{"kind":"world-event","event":{{"kind":"check","check":"test.value","args":{{"n":{rev_b}}},"ok":true}}}},"expect":{{"states":{{"$c":"wait"}}}}}}]"#
+        );
+        let p_a = write_text(
+            &dir,
+            "n4-a.scenario.json",
+            &scen_json("t5a/n4-a", N4_SPEC, "{}", &n4_steps),
+        );
+        telar()
+            .args(["check", "scenario", &p_a])
+            .assert()
+            .code(1)
+            .stderr(contains("steps[2].input.payload.n"));
+        telar()
+            .args(["scenario", "run", &p_a])
+            .assert()
+            .code(1)
+            .stderr(contains("steps[2].input.payload.n"));
+
+        let b_only = format!(
+            r#"[{{"input":{{"kind":"open","protocol":"work","as":"c"}}}},{{"input":{{"kind":"bind-seat","role":"actor","binding":"all","as":"s"}}}},{{"input":{{"kind":"answer","case":"$c","seat":"$s","payload":{{"n":0.1}}}},"expect":{{"states":{{"$c":"wait"}}}}}},{{"input":{{"kind":"world-event","event":{{"kind":"check","check":"test.value","args":{{"n":{rev_b}}},"ok":true}}}},"expect":{{"states":{{"$c":"wait"}}}}}}]"#
+        );
+        let p_b = write_text(
+            &dir,
+            "n4-b.scenario.json",
+            &scen_json("t5a/n4-b", N4_SPEC, "{}", &b_only),
+        );
+        telar()
+            .args(["check", "scenario", &p_b])
+            .assert()
+            .code(1)
+            .stderr(contains("steps[3].input.event.args.n"));
+    }
+
+    #[test]
+    fn n4_in_range_exponents_compare_exactly_and_replay() {
+        let dir = scratch("t5a-n4-ok").unwrap();
+        for (tag, ans, mismatched, matched) in [
+            ("huge", "1e308", "0.1", "1e308"),
+            ("tiny", "1e-320", "1e-321", "1e-320"),
+            ("tenth", "0.1", "1e-320", "0.10"),
+        ] {
+            let steps = format!(
+                r#"[{{"input":{{"kind":"open","protocol":"work","as":"c"}}}},{{"input":{{"kind":"bind-seat","role":"actor","binding":"all","as":"s"}}}},{{"input":{{"kind":"answer","case":"$c","seat":"$s","payload":{{"n":{ans}}}}},"expect":{{"states":{{"$c":"wait"}}}}}},{{"input":{{"kind":"world-event","event":{{"kind":"check","check":"test.value","args":{{"n":{mismatched}}},"ok":true}}}},"expect":{{"states":{{"$c":"wait"}}}}}},{{"input":{{"kind":"world-event","event":{{"kind":"check","check":"test.value","args":{{"n":{matched}}},"ok":true}}}},"expect":{{"phases":{{"$c":"closed"}}}}}}]"#
+            );
+            let trail = run_trail(
+                &dir,
+                &format!("n4-{tag}"),
+                &scen_json(&format!("t5a/n4-{tag}"), N4_SPEC, "{}", &steps),
+            );
+            telar()
+                .args(["scenario", "replay", &trail])
+                .assert()
+                .code(0)
+                .stdout(contains("REPLAY_OK"));
+        }
+    }
 }
