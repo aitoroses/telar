@@ -399,7 +399,12 @@ fn build_emit_message(
         ),
         to_role: to_role.clone(),
         message_kind: kind.clone(),
-        rendered: decl.parsed_template.render(&payload)?,
+        rendered: decl.parsed_template.render_with_validators(
+            &payload,
+            &decl.payload_schema,
+            spec.schemas(),
+            validators,
+        )?,
         payload,
     })
 }

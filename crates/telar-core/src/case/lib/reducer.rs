@@ -521,7 +521,7 @@ fn verify_message_decl(
     }
     let expected = decl
         .parsed_template
-        .render(payload)
+        .render_with_validators(payload, &decl.payload_schema, spec.schemas(), validators)
         .map_err(|r| inv_msg(case_id, r))?;
     if expected != rendered {
         return Err(inv_msg(case_id, "rendered text does not match template"));
