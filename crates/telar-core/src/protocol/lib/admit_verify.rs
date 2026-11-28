@@ -719,20 +719,6 @@ struct StepCtx<'a> {
     step_from: &'a StateName,
 }
 
-fn collect_answer_roles<'a>(needs: &'a [NeedSpec], out: &mut BTreeSet<&'a RoleName>) {
-    for need in needs {
-        match need {
-            NeedSpec::Answer { roles, .. } => out.extend(roles),
-            NeedSpec::Any { of } => collect_answer_roles(of, out),
-            NeedSpec::Check { .. }
-            | NeedSpec::Authorization(_)
-            | NeedSpec::Children { .. }
-            | NeedSpec::Message { .. }
-            | NeedSpec::BoundReached { .. } => {}
-        }
-    }
-}
-
 impl<'a> StepCtx<'a> {
     fn new(
         p: &'a ProtocolSpec,
@@ -750,8 +736,11 @@ impl<'a> StepCtx<'a> {
                 None
             }
         });
-        let mut answer_roles = BTreeSet::new();
-        collect_answer_roles(&s.needs, &mut answer_roles);
+        let answer_roles = s
+            .answer_needs()
+            .into_iter()
+            .flat_map(|(roles, _)| roles)
+            .collect();
         Self {
             proto: p,
             data: d,
@@ -1078,6 +1067,17 @@ impl<'a, 'b> Verifier<'a, 'b> {
         else {
             return;
         };
+        if ctx
+            .proto
+            .step_by_name(ctx.step_name)
+            .and_then(StepSpec::bound_key)
+            .is_some_and(|own| own == key)
+        {
+            self.viol(
+                path,
+                format!("bound-reached step must not spend the bound of {step} it resolves"),
+            );
+        }
         if !ctx.answer_roles.contains(&bspec.on_limit) {
             self.viol(
                 path,

@@ -394,6 +394,31 @@ impl StepSpec {
             StepBound::Shared(name) => Some(BoundKey::Shared(name.clone())),
         }
     }
+
+    #[must_use]
+    pub fn answer_needs(&self) -> Vec<AnswerNeedRef<'_>> {
+        let mut out = Vec::new();
+        collect_answer_needs(&self.needs, &mut out);
+        out
+    }
+}
+
+type AnswerNeedRef<'a> = (&'a [RoleName], Option<&'a [String]>);
+
+fn collect_answer_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<AnswerNeedRef<'a>>) {
+    for need in needs {
+        match need {
+            NeedSpec::Answer {
+                roles, variants, ..
+            } => out.push((roles, variants.as_deref())),
+            NeedSpec::Any { of } => collect_answer_needs(of, out),
+            NeedSpec::Check { .. }
+            | NeedSpec::Authorization(_)
+            | NeedSpec::Children { .. }
+            | NeedSpec::Message { .. }
+            | NeedSpec::BoundReached { .. } => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -502,6 +527,11 @@ impl ProtocolSpec {
     #[must_use]
     pub fn is_bound_linked(&self, key: &BoundKey) -> bool {
         self.linked_bounds.contains(key)
+    }
+
+    #[must_use]
+    pub fn links_bounds(&self) -> bool {
+        !self.linked_bounds.is_empty()
     }
 
     #[must_use]
