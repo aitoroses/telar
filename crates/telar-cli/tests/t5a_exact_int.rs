@@ -261,4 +261,79 @@ mod tests {
             .code(1)
             .stderr(contains("REPLAY_ERROR"));
     }
+
+    #[test]
+    fn t5a_n1_overwritten_default_class_admits_and_replays() {
+        let dir = scratch("t5a-n1").unwrap();
+        let spec = r#"{"format":"telar.spec/1","name":"n1","governedBy":"policy","schemas":{"data":{"kind":"struct","fields":{"policy-name":{"schema":{"kind":"enum","values":["policy","other"]}}}},"reply":{"kind":"struct","fields":{"note":{"schema":{"kind":"string"}}}}},"classes":{"policy":{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false},"other":{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}},"roles":{"actor":{"view":"all"}},"checks":{},"actions":{},"messages":{},"root":"work","protocols":{"work":{"states":["open","wait","done"],"start":"open","final":["done"],"data":"data","steps":[{"name":"prepare","from":"open","to":"wait","needs":[{"kind":"answer","roles":["actor"],"shape":"reply"},{"kind":"authorization","classFromCaseField":"policy-name","allowedClasses":["policy"]}],"then":[{"kind":"record-data","mode":"set","targetField":"policy-name","value":{"$literal":"other"}}]},{"name":"finish","from":"wait","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"reply"},{"kind":"authorization","classFromCaseField":"policy-name","allowedClasses":["other"]}],"then":[]}],"children":[],"engineManagedFields":{"policy-name":{"default":"policy","allowFromParentEffect":false}}}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+        let steps = r#"[{"input":{"kind":"open","protocol":"work","as":"c"}},{"input":{"kind":"bind-seat","role":"actor","binding":"all","as":"s"}},{"input":{"kind":"answer","case":"$c","seat":"$s","payload":{"note":"ok"}},"expect":{"states":{"$c":"wait"}}},{"input":{"kind":"answer","case":"$c","seat":"$s","payload":{"note":"ok"}},"expect":{"phases":{"$c":"closed"}}}]"#;
+        let trail = run_trail(&dir, "n1", &scen_json("t5a/n1", spec, "{}", steps));
+        telar()
+            .args(["scenario", "replay", &trail])
+            .assert()
+            .code(0)
+            .stdout(contains("REPLAY_OK"));
+    }
+
+    #[test]
+    fn t5a_n2_exact_check_observation_matching() {
+        let dir = scratch("t5a-n2").unwrap();
+        let spec = r#"{"format":"telar.spec/1","name":"n2","governedBy":"policy","schemas":{"data":{"kind":"struct","fields":{"n":{"optional":true,"schema":{"kind":"number"}}}},"reply":{"kind":"struct","fields":{"n":{"schema":{"kind":"number"}}}}},"classes":{"policy":{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}},"roles":{"actor":{"view":"all"}},"checks":{"test.value":{"input":"reply"}},"actions":{},"messages":{},"root":"work","protocols":{"work":{"states":["open","wait","done"],"start":"open","final":["done"],"data":"data","steps":[{"name":"capture","from":"open","to":"wait","needs":[{"kind":"answer","roles":["actor"],"shape":"reply"}],"then":[{"kind":"record-data","mode":"set","targetField":"n","fromAnswerField":"n"}]},{"name":"finish","from":"wait","to":"done","needs":[{"kind":"check","check":"test.value","args":{"n":{"$field":"n"}}}],"then":[]}],"children":[]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+        let mismatch = format!(
+            r#"[{{"input":{{"kind":"open","protocol":"work","as":"c"}}}},{{"input":{{"kind":"bind-seat","role":"actor","binding":"all","as":"s"}}}},{{"input":{{"kind":"answer","case":"$c","seat":"$s","payload":{{"n":{NEAR}}}}},"expect":{{"states":{{"$c":"wait"}}}}}},{{"input":{{"kind":"world-event","event":{{"kind":"check","check":"test.value","args":{{"n":1}},"ok":true}}}},"expect":{{"states":{{"$c":"wait"}}}}}}]"#
+        );
+        let wait_trail = run_trail(&dir, "n2-wait", &scen_json("t5a/n2", spec, "{}", &mismatch));
+        telar()
+            .args(["scenario", "replay", &wait_trail])
+            .assert()
+            .code(0)
+            .stdout(contains("REPLAY_OK"));
+
+        let equiv = r#"[{"input":{"kind":"open","protocol":"work","as":"c"}},{"input":{"kind":"bind-seat","role":"actor","binding":"all","as":"s"}},{"input":{"kind":"answer","case":"$c","seat":"$s","payload":{"n":1}},"expect":{"states":{"$c":"wait"}}},{"input":{"kind":"world-event","event":{"kind":"check","check":"test.value","args":{"n":1.0},"ok":true}},"expect":{"phases":{"$c":"closed"}}}]"#;
+        let equiv_trail = run_trail(&dir, "n2-eq", &scen_json("t5a/n2-eq", spec, "{}", equiv));
+        telar()
+            .args(["scenario", "replay", &equiv_trail])
+            .assert()
+            .code(0)
+            .stdout(contains("REPLAY_OK"));
+
+        let exact = format!(
+            r#"[{{"input":{{"kind":"open","protocol":"work","as":"c"}}}},{{"input":{{"kind":"bind-seat","role":"actor","binding":"all","as":"s"}}}},{{"input":{{"kind":"answer","case":"$c","seat":"$s","payload":{{"n":{NEAR}}}}},"expect":{{"states":{{"$c":"wait"}}}}}},{{"input":{{"kind":"world-event","event":{{"kind":"check","check":"test.value","args":{{"n":{NEAR}}},"ok":true}}}},"expect":{{"phases":{{"$c":"closed"}}}}}}]"#
+        );
+        let exact_trail = run_trail(&dir, "n2-ex", &scen_json("t5a/n2-ex", spec, "{}", &exact));
+        telar()
+            .args(["scenario", "replay", &exact_trail])
+            .assert()
+            .code(0)
+            .stdout(contains("REPLAY_OK"));
+    }
+
+    #[test]
+    fn t5a_n3_replay_refuses_message_at_exhausted_bound() {
+        let dir = scratch("t5a-n3").unwrap();
+        let spec = r#"{"format":"telar.spec/1","name":"n3","governedBy":"policy","schemas":{"data":{"kind":"struct","fields":{}},"reply":{"kind":"struct","fields":{"note":{"schema":{"kind":"string"}}}},"message-data":{"kind":"struct","fields":{}}},"classes":{"policy":{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}},"roles":{"actor":{"view":"all"}},"checks":{},"actions":{},"messages":{"ping":{"payload":"message-data","template":"ping","ack":{"kind":"none"}}},"root":"work","protocols":{"work":{"states":["open","wait","done"],"start":"open","final":["done"],"data":"data","steps":[{"name":"first","from":"open","to":"wait","needs":[{"kind":"message","messageKind":"ping","fromRoles":["actor"]}],"then":[],"bound":{"ref":"budget"}},{"name":"second","from":"wait","to":"done","needs":[{"kind":"message","messageKind":"ping","fromRoles":["actor"]}],"then":[],"bound":{"ref":"budget"}},{"name":"leave","from":"wait","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"reply"}],"then":[]}],"bounds":{"budget":{"max":1,"onLimit":"actor"}},"children":[]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+        let steps = r#"[{"input":{"kind":"open","protocol":"work","as":"c"}},{"input":{"kind":"bind-seat","role":"actor","binding":"all","as":"s"}},{"input":{"kind":"message","case":"$c","seat":"$s","toRole":"actor","messageKind":"ping","payload":{}}},{"input":{"kind":"message","case":"$c","seat":"$s","toRole":"actor","messageKind":"ping","payload":{}},"expect":{"result":{"ok":false,"code":"BOUND_REACHED"},"debts":{"$c":{"actor":{"shape":"bound-resolution","reason":"bound-reached"}}}}}]"#;
+        let trail = run_trail(&dir, "f7", &scen_json("t5a/n3", spec, "{}", steps));
+        telar()
+            .args(["scenario", "replay", &trail])
+            .assert()
+            .code(0)
+            .stdout(contains("REPLAY_OK"));
+
+        let bad = dir.join("f7-refused-msg.sqlite");
+        fs::copy(&trail, &bad).unwrap();
+        let conn = Connection::open(&bad).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER facts_no_update;\
+             UPDATE facts SET (kind, method, payload) = \
+             (SELECT kind, method, payload FROM facts WHERE seq = 3) WHERE seq = 5;",
+        )
+        .unwrap();
+        drop(conn);
+        telar()
+            .args(["scenario", "replay", bad.to_str().unwrap()])
+            .assert()
+            .code(1)
+            .stderr(contains("REPLAY_ERROR"));
+    }
 }
