@@ -6,13 +6,13 @@ pub use self::extension::{
 
 use self::extension::{parse_extension_observed, payload_extension_observed};
 use crate::protocol::{
-    CaseId, CasesHash, CheckId, DataMap, ExactJson, JsonInteger, ProtocolName, StateName, StepName,
-    data_map_to_value, sha256_hex,
+    CaseId, CasesHash, CheckId, DataMap, ExactJson, JsonInteger, JsonNumber, ProtocolName,
+    StateName, StepName, parse_exact_json, sha256_hex,
 };
 use crate::world::TimestampMs;
 use core::fmt;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use thiserror::Error;
 
@@ -339,11 +339,6 @@ impl Fact {
 
     #[must_use]
     pub fn to_payload_exact(&self) -> ExactJson {
-        ExactJson::from_value(&self.to_payload_value())
-    }
-
-    #[must_use]
-    pub fn to_payload_value(&self) -> Value {
         match self {
             Self::CaseOpened {
                 case_id,
@@ -357,7 +352,9 @@ impl Fact {
                 args,
                 ok,
                 hint,
-            } => payload_check_observed(case_id, check, args, Value::Bool(*ok), hint.as_deref()),
+            } => {
+                payload_check_observed(case_id, check, args, ExactJson::Bool(*ok), hint.as_deref())
+            }
             Self::StepTaken {
                 case_id,
                 step,
@@ -366,25 +363,36 @@ impl Fact {
                 visit,
             } => payload_step_taken(case_id, step, from, to, *visit),
             Self::CaseClosed { case_id, state } => {
-                let mut map = Map::new();
+                let mut map = BTreeMap::new();
                 map.insert(
                     "case_id".to_owned(),
-                    Value::String(case_id.as_str().to_owned()),
+                    ExactJson::String(case_id.as_str().to_owned()),
                 );
-                map.insert("state".to_owned(), Value::String(state.as_str().to_owned()));
-                Value::Object(map)
+                map.insert(
+                    "state".to_owned(),
+                    ExactJson::String(state.as_str().to_owned()),
+                );
+                ExactJson::Object(map)
             }
             Self::CaseCancelled { case_id, reason } => {
-                let mut map = Map::new();
+                let mut map = BTreeMap::new();
                 map.insert(
                     "case_id".to_owned(),
-                    Value::String(case_id.as_str().to_owned()),
+                    ExactJson::String(case_id.as_str().to_owned()),
                 );
-                map.insert("reason".to_owned(), Value::String(reason.clone()));
-                Value::Object(map)
+                map.insert("reason".to_owned(), ExactJson::String(reason.clone()));
+                ExactJson::Object(map)
             }
-            Self::ExtensionObserved(obs) => payload_extension_observed(obs),
+            Self::ExtensionObserved(obs) => {
+                parse_exact_json(&payload_extension_observed(obs).to_string())
+                    .unwrap_or(ExactJson::Null)
+            }
         }
+    }
+
+    #[must_use]
+    pub fn to_payload_value(&self) -> Value {
+        self.to_payload_exact().to_value()
     }
 }
 
@@ -394,17 +402,26 @@ fn payload_step_taken(
     from: &StateName,
     to: &StateName,
     visit: u64,
-) -> Value {
-    let mut map = Map::new();
+) -> ExactJson {
+    let mut map = BTreeMap::new();
     map.insert(
         "case_id".to_owned(),
-        Value::String(case_id.as_str().to_owned()),
+        ExactJson::String(case_id.as_str().to_owned()),
     );
-    map.insert("step".to_owned(), Value::String(step.as_str().to_owned()));
-    map.insert("from".to_owned(), Value::String(from.as_str().to_owned()));
-    map.insert("to".to_owned(), Value::String(to.as_str().to_owned()));
-    map.insert("visit".to_owned(), Value::Number(visit.into()));
-    Value::Object(map)
+    map.insert(
+        "step".to_owned(),
+        ExactJson::String(step.as_str().to_owned()),
+    );
+    map.insert(
+        "from".to_owned(),
+        ExactJson::String(from.as_str().to_owned()),
+    );
+    map.insert("to".to_owned(), ExactJson::String(to.as_str().to_owned()));
+    map.insert(
+        "visit".to_owned(),
+        ExactJson::Number(JsonNumber::from_u64(visit)),
+    );
+    ExactJson::Object(map)
 }
 
 fn payload_case_opened(
@@ -412,42 +429,48 @@ fn payload_case_opened(
     protocol: &ProtocolName,
     parent: Option<&CaseId>,
     data: &DataMap,
-) -> Value {
-    let mut map = Map::new();
+) -> ExactJson {
+    let mut map = BTreeMap::new();
     map.insert(
         "case_id".to_owned(),
-        Value::String(case_id.as_str().to_owned()),
+        ExactJson::String(case_id.as_str().to_owned()),
     );
     map.insert(
         "protocol".to_owned(),
-        Value::String(protocol.as_str().to_owned()),
+        ExactJson::String(protocol.as_str().to_owned()),
     );
     if let Some(p) = parent {
-        map.insert("parent".to_owned(), Value::String(p.as_str().to_owned()));
+        map.insert(
+            "parent".to_owned(),
+            ExactJson::String(p.as_str().to_owned()),
+        );
     }
-    map.insert("data".to_owned(), data_map_to_value(data));
-    Value::Object(map)
+    map.insert("data".to_owned(), ExactJson::Object(data.clone()));
+    ExactJson::Object(map)
 }
 
 fn payload_check_observed(
     case_id: &CaseId,
     check: &CheckId,
     args: &DataMap,
-    ok: Value,
+    ok: ExactJson,
     hint: Option<&str>,
-) -> Value {
-    let mut map = Map::new();
+) -> ExactJson {
+    let mut map = BTreeMap::new();
     map.insert(
         "case_id".to_owned(),
-        Value::String(case_id.as_str().to_owned()),
+        ExactJson::String(case_id.as_str().to_owned()),
     );
-    map.insert("check".to_owned(), Value::String(check.as_str().to_owned()));
-    map.insert("args".to_owned(), data_map_to_value(args));
+    map.insert(
+        "check".to_owned(),
+        ExactJson::String(check.as_str().to_owned()),
+    );
+    map.insert("args".to_owned(), ExactJson::Object(args.clone()));
     map.insert("ok".to_owned(), ok);
     if let Some(h) = hint {
-        map.insert("hint".to_owned(), Value::String(h.to_owned()));
+        map.insert("hint".to_owned(), ExactJson::String(h.to_owned()));
     }
-    Value::Object(map)
+    ExactJson::Object(map)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -616,11 +639,10 @@ fn req_data_map(
     key: &str,
     kind: &str,
 ) -> Result<DataMap, TrailError> {
-    let map = obj
-        .get(key)
+    obj.get(key)
         .and_then(ExactJson::as_object)
-        .ok_or_else(|| malformed(kind, format!("missing object field {key}")))?;
-    Ok(map.iter().map(|(k, v)| (k.clone(), v.to_value())).collect())
+        .cloned()
+        .ok_or_else(|| malformed(kind, format!("missing object field {key}")))
 }
 
 fn parse_fact(kind: &str, payload: &ExactJson) -> Result<Fact, TrailError> {
