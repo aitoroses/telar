@@ -1,3 +1,9 @@
+mod evaluator;
+
+pub use self::evaluator::{
+    CheckEvaluator, Evaluation, EvaluatorError, EvaluatorRegistry, NoEvaluators,
+};
+
 use crate::protocol::CaseId;
 use thiserror::Error;
 

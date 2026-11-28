@@ -1,6 +1,7 @@
 mod lib;
 
 pub use self::lib::{
-    AllowedCommand, Clock, ClockError, CommandError, Grant, GrantError, GrantIssuer, ManualClock,
-    PowerKind, TimestampMs,
+    AllowedCommand, CheckEvaluator, Clock, ClockError, CommandError, Evaluation, EvaluatorError,
+    EvaluatorRegistry, Grant, GrantError, GrantIssuer, ManualClock, NoEvaluators, PowerKind,
+    TimestampMs,
 };
