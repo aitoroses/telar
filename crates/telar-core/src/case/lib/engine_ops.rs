@@ -68,7 +68,10 @@ pub(super) fn run_admit_answer<S: TrailStore, C: Clock>(
     let own_err = match own.first() {
         Some(debt) => match admit_against(ctx, debt, payload) {
             Ok(admitted) => {
-                check_admitted_seat_label(ctx, &admitted, eligible.record())?;
+                if !admitted.debt().shape().is_bound_resolution() {
+                    let (_, step) = admitted_step(engine.spec_cases(), rec, &admitted)?;
+                    check_seat_label(&step, eligible.record())?;
+                }
                 return Ok(admitted);
             }
             Err(problems) => Some(problems),
@@ -183,7 +186,17 @@ pub(super) fn run_submit_answer<S: TrailStore, C: Clock>(
     if let Some(pb) = rec.pending_bound.clone() {
         return handle_pending_bound_admitted(engine, seat_id, &pb, admitted);
     }
-    let proto = lookup_proto(engine.spec_cases(), rec.snapshot.protocol())?;
+    let (proto, step) = admitted_step(engine.spec_cases(), rec, &admitted)?;
+    check_seat_label(&step, eligible.record())?;
+    commit_checked_answer(engine, seat_id, (&proto, &step), admitted)
+}
+
+fn admitted_step(
+    spec: &CasesSpec,
+    rec: &CaseRecord,
+    admitted: &AdmittedAnswer,
+) -> Result<(ProtocolSpec, StepSpec), EngineError> {
+    let proto = lookup_proto(spec, rec.snapshot.protocol())?;
     let key = (rec.snapshot.state().clone(), admitted.role().clone());
     let Some(shape_info) = proto.role_answer_shapes.get(&key) else {
         return Err(EngineError::InvalidAnswerShape {
@@ -191,8 +204,7 @@ pub(super) fn run_submit_answer<S: TrailStore, C: Clock>(
         });
     };
     let step = resolve_step_for_admitted(&proto, shape_info, admitted.payload())?;
-    check_seat_label(&step, eligible.record())?;
-    commit_checked_answer(engine, seat_id, (&proto, &step), admitted)
+    Ok((proto, step))
 }
 
 fn lookup_proto(spec: &CasesSpec, name: &ProtocolName) -> Result<ProtocolSpec, EngineError> {
@@ -236,25 +248,6 @@ fn commit_checked_answer<S: TrailStore, C: Clock>(
         (payload, auth_proof),
         (evaluated.map_or_default(|e| e.facts), memo),
     )
-}
-
-fn check_admitted_seat_label(
-    (rec, spec, _): (&CaseRecord, &CasesSpec, &ValidatorRegistry),
-    admitted: &AdmittedAnswer,
-    seat: &SeatRecord,
-) -> Result<(), EngineError> {
-    if admitted.debt().shape().is_bound_resolution() {
-        return Ok(());
-    }
-    let proto = lookup_proto(spec, rec.snapshot.protocol())?;
-    let key = (rec.snapshot.state().clone(), admitted.role().clone());
-    let Some(info) = proto.role_answer_shapes.get(&key) else {
-        return Err(EngineError::InvalidAnswerShape {
-            problems: no_shape_problem(rec.snapshot.state()),
-        });
-    };
-    let step = resolve_step_for_admitted(&proto, info, admitted.payload())?;
-    check_seat_label(&step, seat)
 }
 
 fn check_seat_label(step: &StepSpec, seat: &SeatRecord) -> Result<(), EngineError> {
