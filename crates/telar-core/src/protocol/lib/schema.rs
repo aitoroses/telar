@@ -1,25 +1,31 @@
 use super::ids::SchemaName;
-use super::json_schema::{JsonInteger, join_path as join};
+use super::jcs::{ExactJson, JsonNumber};
+use super::json_schema::{JsonInteger, cmp_exact_number, join_path as join};
+use core::cmp::Ordering;
 use core::fmt;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub type DataMap = BTreeMap<String, Value>;
+pub type DataMap = BTreeMap<String, ExactJson>;
 
 #[must_use]
 pub fn data_map_to_value(data: &DataMap) -> Value {
-    Value::Object(data.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+    Value::Object(
+        data.iter()
+            .map(|(k, v)| (k.clone(), v.to_value()))
+            .collect(),
+    )
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiteralValue {
     String(String),
-    Number(f64),
+    Number(JsonNumber),
     Bool(bool),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldSchema {
     pub schema: TypeSchema,
     pub optional: bool,
@@ -32,7 +38,7 @@ impl FieldSchema {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeSchema {
     String {
         brand: Option<String>,
@@ -41,8 +47,8 @@ pub enum TypeSchema {
     Number {
         brand: Option<String>,
         integer: bool,
-        min: Option<f64>,
-        max: Option<f64>,
+        min: Option<JsonNumber>,
+        max: Option<JsonNumber>,
     },
     Boolean {
         brand: Option<String>,
@@ -144,14 +150,17 @@ enum RawTypeSchema {
         brand: Option<String>,
         #[serde(default)]
         integer: bool,
-        min: Option<f64>,
-        max: Option<f64>,
+        #[serde(rename = "min")]
+        _min: Option<f64>,
+        #[serde(rename = "max")]
+        _max: Option<f64>,
     },
     Boolean {
         brand: Option<String>,
     },
     Literal {
-        value: Value,
+        #[serde(rename = "value")]
+        _value: Value,
     },
     Enum {
         values: Vec<String>,
@@ -182,40 +191,42 @@ struct RawFieldSchema {
     optional: bool,
 }
 
-pub(super) fn decode_type_schema(value: &Value) -> Result<TypeSchema, String> {
+pub(super) fn decode_type_schema(value: &ExactJson) -> Result<TypeSchema, String> {
     let raw: RawTypeSchema =
-        serde_json::from_value(value.clone()).map_err(|err| err.to_string())?;
-    convert_raw_schema(raw)
+        serde_json::from_value(value.to_value()).map_err(|err| err.to_string())?;
+    convert_raw_schema(raw, Some(value))
 }
 
-fn convert_raw_schema(raw: RawTypeSchema) -> Result<TypeSchema, String> {
+fn convert_raw_schema(raw: RawTypeSchema, exact: Option<&ExactJson>) -> Result<TypeSchema, String> {
     match raw {
         RawTypeSchema::String { brand, non_empty } => Ok(TypeSchema::String { brand, non_empty }),
-        RawTypeSchema::Number {
+        RawTypeSchema::Number { brand, integer, .. } => Ok(TypeSchema::Number {
             brand,
             integer,
-            min,
-            max,
-        } => Ok(TypeSchema::Number {
-            brand,
-            integer,
-            min,
-            max,
+            min: exact.and_then(|e| e.get("min")?.as_number()).cloned(),
+            max: exact.and_then(|e| e.get("max")?.as_number()).cloned(),
         }),
         RawTypeSchema::Boolean { brand } => Ok(TypeSchema::Boolean { brand }),
-        RawTypeSchema::Literal { value } => convert_literal(value),
+        RawTypeSchema::Literal { .. } => convert_literal(exact.and_then(|e| e.get("value"))),
         RawTypeSchema::Enum { values } => Ok(TypeSchema::Enum { values }),
         RawTypeSchema::Array { item, non_empty } => Ok(TypeSchema::Array {
-            item: Box::new(convert_raw_schema(*item)?),
+            item: Box::new(convert_raw_schema(
+                *item,
+                exact.and_then(|e| e.get("item")),
+            )?),
             non_empty,
         }),
         RawTypeSchema::Struct { fields, validator } => {
+            let exact_fields = exact.and_then(|e| e.get("fields"));
             let mut out = BTreeMap::new();
             for (name, field) in fields {
+                let f_exact = exact_fields
+                    .and_then(|m| m.get(&name))
+                    .and_then(|f| f.get("schema"));
                 out.insert(
                     name,
                     FieldSchema {
-                        schema: convert_raw_schema(field.schema)?,
+                        schema: convert_raw_schema(field.schema, f_exact)?,
                         optional: field.optional,
                     },
                 );
@@ -226,9 +237,11 @@ fn convert_raw_schema(raw: RawTypeSchema) -> Result<TypeSchema, String> {
             })
         }
         RawTypeSchema::Union { tag, variants } => {
+            let exact_vars = exact.and_then(|e| e.get("variants"));
             let mut out = BTreeMap::new();
             for (name, variant) in variants {
-                out.insert(name, convert_raw_schema(variant)?);
+                let v_exact = exact_vars.and_then(|m| m.get(&name));
+                out.insert(name, convert_raw_schema(variant, v_exact)?);
             }
             Ok(TypeSchema::Union { tag, variants: out })
         }
@@ -236,18 +249,14 @@ fn convert_raw_schema(raw: RawTypeSchema) -> Result<TypeSchema, String> {
     }
 }
 
-fn convert_literal(value: Value) -> Result<TypeSchema, String> {
+fn convert_literal(value: Option<&ExactJson>) -> Result<TypeSchema, String> {
     match value {
-        Value::String(s) => Ok(TypeSchema::Literal(LiteralValue::String(s))),
-        Value::Bool(b) => Ok(TypeSchema::Literal(LiteralValue::Bool(b))),
-        Value::Number(n) => n
-            .as_f64()
-            .filter(|f| f.is_finite())
-            .map(|f| TypeSchema::Literal(LiteralValue::Number(f)))
-            .ok_or_else(|| String::from("literal number must be finite")),
-        Value::Null | Value::Array(_) | Value::Object(_) => Err(String::from(
-            "literal value must be string, integer, or boolean",
-        )),
+        Some(ExactJson::String(s)) => Ok(TypeSchema::Literal(LiteralValue::String(s.clone()))),
+        Some(ExactJson::Bool(b)) => Ok(TypeSchema::Literal(LiteralValue::Bool(*b))),
+        Some(ExactJson::Number(n)) => Ok(TypeSchema::Literal(LiteralValue::Number(n.clone()))),
+        None | Some(ExactJson::Null | ExactJson::Array(_) | ExactJson::Object(_)) => Err(
+            String::from("literal value must be string, integer, or boolean"),
+        ),
     }
 }
 
@@ -344,7 +353,7 @@ pub fn validate_data_map(
 ) -> Vec<ValueError> {
     validate_value(
         &TypeSchema::Ref(schema_name.clone()),
-        &data_map_to_value(data),
+        &ExactJson::Object(data.clone()),
         schemas,
         validators,
     )
@@ -353,7 +362,7 @@ pub fn validate_data_map(
 #[must_use]
 pub fn validate_value(
     schema: &TypeSchema,
-    value: &Value,
+    value: &ExactJson,
     schemas: &BTreeMap<SchemaName, TypeSchema>,
     validators: &ValidatorRegistry,
 ) -> Vec<ValueError> {
@@ -375,7 +384,7 @@ struct ValCtx<'a> {
 fn check_val(
     ctx: ValCtx<'_>,
     schema: &TypeSchema,
-    value: &Value,
+    value: &ExactJson,
     path: &str,
     errors: &mut Vec<ValueError>,
 ) {
@@ -389,7 +398,7 @@ fn check_val(
         },
         TypeSchema::Number { .. } => check_num_val(schema, value, path, errors),
         TypeSchema::Boolean { .. } => {
-            if !value.is_boolean() {
+            if value.as_bool().is_none() {
                 errors.push(ValueError::new(path, "expected boolean"));
             }
         }
@@ -415,7 +424,7 @@ fn check_val(
     }
 }
 
-fn check_num_val(schema: &TypeSchema, value: &Value, path: &str, errors: &mut Vec<ValueError>) {
+fn check_num_val(schema: &TypeSchema, value: &ExactJson, path: &str, errors: &mut Vec<ValueError>) {
     let TypeSchema::Number {
         integer, min, max, ..
     } = schema
@@ -426,31 +435,30 @@ fn check_num_val(schema: &TypeSchema, value: &Value, path: &str, errors: &mut Ve
         errors.push(ValueError::new(path, "expected number"));
         return;
     };
-    let Some(f) = num.as_f64().filter(|x| x.is_finite()) else {
-        errors.push(ValueError::new(path, "expected finite number"));
-        return;
-    };
-    if *integer && num.to_string().parse::<JsonInteger>().is_err() {
+    if *integer && JsonInteger::from_number(num).is_none() {
         errors.push(ValueError::new(path, "expected integer"));
     }
-    if min.is_some_and(|lo| f < lo) {
+    if min
+        .as_ref()
+        .is_some_and(|lo| cmp_exact_number(num, lo) == Ordering::Less)
+    {
         errors.push(ValueError::new(path, "number below minimum"));
     }
-    if max.is_some_and(|hi| f > hi) {
+    if max
+        .as_ref()
+        .is_some_and(|hi| cmp_exact_number(num, hi) == Ordering::Greater)
+    {
         errors.push(ValueError::new(path, "number above maximum"));
     }
 }
 
-fn finite_eq(a: f64, b: f64) -> bool {
-    let norm = |x: f64| if x == 0.0 { 0.0 } else { x };
-    a.is_finite() && b.is_finite() && norm(a).total_cmp(&norm(b)).is_eq()
-}
-
-fn check_lit_val(lit: &LiteralValue, value: &Value, path: &str, errors: &mut Vec<ValueError>) {
+fn check_lit_val(lit: &LiteralValue, value: &ExactJson, path: &str, errors: &mut Vec<ValueError>) {
     let ok = match lit {
         LiteralValue::String(s) => value.as_str() == Some(s.as_str()),
         LiteralValue::Bool(b) => value.as_bool() == Some(*b),
-        LiteralValue::Number(n) => value.as_f64().is_some_and(|v| finite_eq(v, *n)),
+        LiteralValue::Number(n) => value
+            .as_number()
+            .is_some_and(|v| cmp_exact_number(v, n) == Ordering::Equal),
     };
     if !ok {
         errors.push(ValueError::new(path, "literal mismatch"));
@@ -460,7 +468,7 @@ fn check_lit_val(lit: &LiteralValue, value: &Value, path: &str, errors: &mut Vec
 fn check_arr_val(
     ctx: ValCtx<'_>,
     schema: &TypeSchema,
-    value: &Value,
+    value: &ExactJson,
     path: &str,
     errors: &mut Vec<ValueError>,
 ) {
@@ -483,7 +491,7 @@ fn check_arr_val(
 fn check_struct_val(
     ctx: ValCtx<'_>,
     schema: &TypeSchema,
-    value: &Value,
+    value: &ExactJson,
     path: &str,
     errors: &mut Vec<ValueError>,
 ) {
@@ -515,7 +523,7 @@ fn check_struct_val(
     if let Some(vid) = validator.as_deref() {
         match ctx.validators.get(vid) {
             Some(v) => {
-                if let Err(msg) = v.validate(value) {
+                if let Err(msg) = v.validate(&value.to_value()) {
                     errors.push(ValueError::new(path, msg));
                 }
             }
@@ -530,7 +538,7 @@ fn check_struct_val(
 fn check_union_val(
     ctx: ValCtx<'_>,
     schema: &TypeSchema,
-    value: &Value,
+    value: &ExactJson,
     path: &str,
     errors: &mut Vec<ValueError>,
 ) {
@@ -541,7 +549,7 @@ fn check_union_val(
         errors.push(ValueError::new(path, "expected union object"));
         return;
     };
-    let Some(tag_val) = obj.get(tag).and_then(Value::as_str) else {
+    let Some(tag_val) = obj.get(tag).and_then(ExactJson::as_str) else {
         errors.push(ValueError::new(&join(path, tag), "missing union tag"));
         return;
     };

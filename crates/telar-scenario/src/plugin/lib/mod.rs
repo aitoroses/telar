@@ -5,12 +5,15 @@ pub use self::codec::{
 };
 
 use core::fmt;
+use core::time::Duration;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::protocol::{Namespace, NamespacedName};
 use telar_core::trail::{ExtensionObservation, ExtensionPoint, InputDigest, StepIndex};
 use telar_core::world::AllowedCommand;
-use telar_powers::process::{GrantedStdioProcess, ProcessError, ProcessPower};
+use telar_powers::process::{
+    CallDeadline, DEFAULT_CALL_TIMEOUT, GrantedStdioProcess, ProcessError, ProcessPower,
+};
 
 const MAX_CALLBACKS_PER_CALL: usize = 64;
 
@@ -273,6 +276,7 @@ struct LivePlugin {
 pub struct PluginHost<'a> {
     set: Option<&'a PluginSet<'a>>,
     live: BTreeMap<Namespace, LivePlugin>,
+    call_timeout: Duration,
 }
 
 impl fmt::Debug for LivePlugin {
@@ -289,7 +293,14 @@ impl<'a> PluginHost<'a> {
         Self {
             set,
             live: BTreeMap::new(),
+            call_timeout: DEFAULT_CALL_TIMEOUT,
         }
+    }
+
+    #[must_use]
+    pub const fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = timeout;
+        self
     }
 
     pub fn invoke(
@@ -301,6 +312,7 @@ impl<'a> PluginHost<'a> {
     ) -> Result<(String, ExtensionObservation), PluginError> {
         let ns = point.namespace().clone();
         self.ensure_started(&ns)?;
+        let call_timeout = self.call_timeout;
         let plugin = self
             .live
             .get_mut(&ns)
@@ -316,10 +328,11 @@ impl<'a> PluginHost<'a> {
             }
         })?;
         let call_frame = build_call_frame(&active, step_index, input, scenario_config);
+        let deadline = CallDeadline::start(call_timeout);
         plugin
             .process
             .write_line(&encode_wire_frame(&call_frame)?)?;
-        let reply = read_reply_handling_callbacks(&mut plugin.process, active.point())?;
+        let reply = read_reply_handling_callbacks(&mut plugin.process, active.point(), deadline)?;
         let name = plugin.declared.name().to_owned();
         let obs = active.accept_reply(reply, step_index, digest)?;
         Ok((name, obs))
@@ -417,13 +430,15 @@ fn build_call_frame(
 fn read_reply_handling_callbacks(
     proc_handle: &mut GrantedStdioProcess,
     active_point: &ExtensionPoint,
+    deadline: CallDeadline,
 ) -> Result<StdioFrame, PluginError> {
     for _ in 0..MAX_CALLBACKS_PER_CALL {
-        let line = proc_handle
-            .read_line()?
-            .ok_or_else(|| PluginError::PrematureEof {
-                stderr: proc_handle.stderr_output().to_owned(),
-            })?;
+        let line =
+            proc_handle
+                .read_line_before(deadline)?
+                .ok_or_else(|| PluginError::PrematureEof {
+                    stderr: proc_handle.stderr_output().to_owned(),
+                })?;
         let frame = decode_wire_frame(&line)?;
         match frame {
             StdioFrame::Call {

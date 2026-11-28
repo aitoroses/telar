@@ -3,7 +3,9 @@ use crate::loader::{
     AwaitedCheckExpect, LoadedScenario, ResultExpect, ScenarioInput, ScenarioStep, StepExpect,
     TrailExpect, TrailScope, ValidationIssue, WorldExpect,
 };
-use crate::matcher::{entry_to_match_value, matches_subset, substitute_aliases};
+use crate::matcher::{
+    entry_to_match_value, matches_subset, substitute_aliases, substitute_exact_aliases,
+};
 use crate::plugin::{PluginHost, PluginSet};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -809,6 +811,6 @@ fn resolve_case_alias(alias_ref: &str, aliases: &BTreeMap<String, String>) -> Op
 
 fn substitute_data_map(data: &DataMap, aliases: &BTreeMap<String, String>) -> DataMap {
     data.iter()
-        .map(|(k, v)| (k.clone(), substitute_aliases(v, aliases)))
+        .map(|(k, v)| (k.clone(), substitute_exact_aliases(v, aliases)))
         .collect()
 }
