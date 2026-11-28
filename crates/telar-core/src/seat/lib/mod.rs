@@ -1,6 +1,4 @@
-use crate::protocol::{
-    CaseId, CasesSpec, DataMap, NonEmptyString, ProtocolName, RoleName, is_non_empty_id,
-};
+use crate::protocol::{CaseId, CasesSpec, DataMap, NonEmptyString, ProtocolName, RoleName};
 pub use crate::protocol::{ViewKind, ViewPolicy};
 use core::fmt;
 use core::ops::Deref;
@@ -23,7 +21,7 @@ pub struct SeatId(String);
 impl SeatId {
     pub fn new(value: impl Into<String>) -> Result<Self, SeatError> {
         let raw = value.into();
-        if !is_non_empty_id(&raw) {
+        if !CaseId::is_valid_non_empty(&raw) {
             return Err(SeatError::InvalidId { value: raw });
         }
         Ok(Self(raw))
