@@ -281,4 +281,40 @@ mod tests {
             "{err:?}"
         );
     }
+
+    const OUTER: &str = r#""outer":{"states":["start","waiting","closed"],"start":"start","final":["closed"],"data":"open","openData":"open","children":["p"],"steps":[{"name":"spawn","from":"start","to":"waiting","needs":[],"then":[{"kind":"open-child","protocol":"p","forRole":"lead","dataMap":{"input":{"$field":"input"}HASH}}]},{"name":"finish","from":"waiting","to":"closed","needs":[{"kind":"answer","roles":["lead"],"shape":"answer"}],"then":[]}]},"#;
+
+    fn parent_spec(hash: &str) -> Result<InstallationSpec, Vec<telar_core::protocol::SpecProblem>> {
+        let outer = OUTER.replace("HASH", hash);
+        let json = SPEC.replace(r#""protocols":{"#, &format!(r#""protocols":{{{outer}"#));
+        StoredInstallationSpec::from_json_str(&json).and_then(StoredInstallationSpec::admit)
+    }
+
+    #[test]
+    fn a_parent_opens_a_child_whose_digest_of_field_the_engine_fills() {
+        let spec = parent_spec("").unwrap();
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let validators = ValidatorRegistry::new();
+        let store = TestStore::default();
+        let mut eng = Engine::new(spec, store, clock, validators, Box::new(NoEvaluators)).unwrap();
+        let outer = ProtocolName::new("outer").unwrap();
+        let parent = eng
+            .open_case(&outer, dm(&[("input", "\"alpha\"")]))
+            .unwrap()
+            .case_id;
+        let snapshots = eng.snapshots();
+        let child = snapshots.keys().find(|id| **id != parent).unwrap();
+        assert_eq!(snapshots[child].protocol().as_str(), "p");
+        assert_eq!(hash(&eng, child), digest("alpha"));
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.cases(), &snapshots);
+
+        let supplied = parent_spec(r#","inputHash":{"$field":"input"}"#).unwrap_err();
+        assert!(
+            supplied.iter().any(|p| p
+                .message
+                .contains("managed field \"inputHash\" forbids open-child")),
+            "{supplied:?}"
+        );
+    }
 }
