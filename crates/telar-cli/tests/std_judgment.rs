@@ -225,6 +225,43 @@ mod tests {
             .stderr(contains("not taken"));
     }
 
+    const REVIEW: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/review2");
+
+    #[test]
+    fn a_trail_live_could_never_write_fails_replay() {
+        let dir = scratch("never-written").unwrap();
+        for (name, reason) in [
+            ("exclusive-altered", "hold together"),
+            ("blocked-true-altered", "no exit of deciding state"),
+            ("memo-any-conflict", "answered differently"),
+        ] {
+            let trail = dir.join(format!("{name}.sqlite"));
+            fs::copy(format!("{REVIEW}/{name}.sqlite"), &trail).unwrap();
+            telar()
+                .args(["scenario", "replay", trail.to_str().unwrap()])
+                .assert()
+                .code(1)
+                .stderr(contains("REPLAY_ERROR"))
+                .stderr(contains(reason));
+        }
+    }
+
+    #[test]
+    fn a_ladder_with_string_or_extra_thresholds_is_invalid_before_play() {
+        for (name, reason) in [("ladder-typed", "only numbers"), ("ladder-extra", "got 3")] {
+            let file = format!("{REVIEW}/{name}.scenario.json");
+            for args in [vec!["check", "scenario"], vec!["scenario", "run"]] {
+                telar()
+                    .args(args)
+                    .arg(&file)
+                    .assert()
+                    .code(1)
+                    .stderr(contains("INVALID"))
+                    .stderr(contains(reason));
+            }
+        }
+    }
+
     fn strip_thresholds(value: &mut Value) {
         match value {
             Value::Object(map) => {
