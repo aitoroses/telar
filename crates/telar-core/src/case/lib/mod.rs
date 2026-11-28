@@ -361,6 +361,7 @@ pub(super) struct CaseRecord {
     pub locked_bounds: BTreeSet<BoundKey>,
     pub reached_bounds: BTreeSet<BoundKey>,
     pub bound_rule: BoundRule,
+    pub delivery_rule: DeliveryRule,
     pub children: BTreeSet<CaseId>,
     pub messages: Vec<RecordedMessage>,
 }
@@ -371,11 +372,17 @@ pub(super) enum BoundRule {
     PreT8a,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeliveryRule {
+    Tracked,
+    PreT6a,
+}
+
 impl CaseRecord {
     pub(super) const fn new_open(
         snapshot: CaseSnapshot,
         effective_bounds: BTreeMap<BoundKey, BoundLimit>,
-        bound_rule: BoundRule,
+        (bound_rule, delivery_rule): (BoundRule, DeliveryRule),
     ) -> Self {
         Self {
             snapshot,
@@ -386,6 +393,7 @@ impl CaseRecord {
             locked_bounds: BTreeSet::new(),
             reached_bounds: BTreeSet::new(),
             bound_rule,
+            delivery_rule,
             children: BTreeSet::new(),
             messages: Vec::new(),
         }
@@ -407,7 +415,6 @@ pub(super) struct CaseTable {
     pub pending_child_ended: BTreeMap<CaseId, PendingChildEnd>,
     pub pending_deliveries: VecDeque<PendingDelivery>,
     pub pending_hook_observation: Option<PendingHookObservation>,
-    pub delivery_recorded: bool,
 }
 
 #[derive(Debug, Default)]
@@ -583,31 +590,15 @@ pub(super) fn verify_table_batch_complete(
             });
         }
     }
-    verify_batch_deliveries_settled(artifacts, table, batch_id)?;
+    verify_batch_deliveries_settled(table, batch_id)?;
     table.batch_messages.clear();
     Ok(())
 }
 
 fn verify_batch_deliveries_settled(
-    artifacts: &BTreeMap<CasesHash, CasesSpec>,
-    table: &mut CaseTable,
+    table: &CaseTable,
     batch_id: &BatchId,
 ) -> Result<(), ReplayError> {
-    let declares_send_hook = |case_id: &CaseId| {
-        table
-            .cases
-            .get(case_id)
-            .and_then(|rec| artifacts.get(rec.snapshot.spec_version()))
-            .is_some_and(|spec| spec.hooks().send.is_some())
-    };
-    let pre_delivery_trail = !table.delivery_recorded
-        && !table
-            .pending_deliveries
-            .iter()
-            .any(|p| declares_send_hook(&p.case_id));
-    if pre_delivery_trail {
-        table.pending_deliveries.clear();
-    }
     if let Some(pending) = table.pending_deliveries.front() {
         return Err(ReplayError::IncompleteBatchPendingDelivery {
             batch_id: batch_id.as_str().to_owned(),

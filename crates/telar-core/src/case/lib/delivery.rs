@@ -1,4 +1,4 @@
-use super::{CasePhase, CaseTable, ReplayError};
+use super::{CasePhase, CaseTable, DeliveryRule, ReplayError};
 use crate::protocol::{CaseId, CasesSpec, ExactJson, FactId, MessageKindName, RoleName};
 use crate::seat::{SeatId, seat_eligible_for_case};
 use crate::trail::{Attempt, ExtensionObservation, ExtensionPoint, Fact, InputDigest};
@@ -48,6 +48,9 @@ pub(super) fn record_message_and_queue_deliveries(table: &mut CaseTable, meta: M
         let Some(rec) = table.cases.get_mut(meta.case_id) else {
             return;
         };
+        if rec.delivery_rule != DeliveryRule::Tracked {
+            return;
+        }
         rec.messages.push(RecordedMessage {
             fact_id: meta.fact_id.clone(),
             to_role: meta.to_role.clone(),
@@ -84,7 +87,7 @@ pub(super) fn queue_seat_bound_deliveries(table: &mut CaseTable, seat_id: &SeatI
     };
     let mut queued = Vec::new();
     for (case_id, rec) in &table.cases {
-        if rec.snapshot.phase() != CasePhase::Open {
+        if rec.snapshot.phase() != CasePhase::Open || rec.delivery_rule != DeliveryRule::Tracked {
             continue;
         }
         if seat_eligible_for_case(active, case_id, rec.snapshot.scope()).is_none() {
@@ -239,7 +242,6 @@ pub(super) fn apply_delivery_fact(
     else {
         return Ok(());
     };
-    table.delivery_recorded = true;
     if attempt != Attempt::FIRST {
         return Err(inv_del(
             case_id.as_str(),
