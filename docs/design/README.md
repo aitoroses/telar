@@ -8,6 +8,7 @@ Engine slices for telar-guild T6–T9. Each is its own ticket, and each blocks t
 
 - [T8a: Child filters and projected fields](t8a-child-filters-and-projected-fields.md): `children.where`, `condition: "ended-in"`, engine-managed `byField` values, and `bound-reached` steps offered only at their limit. Blocks T8 and the last PR of T6.
 - [T7a: Computed checks, seat labels and std judgment](t7a-computed-checks-and-seat-labels.md): checks evaluated by registered or plugin-filled functions, seat labels for ladder rungs, `$seat`, `digestOf`, and std's judgment contract with its vectors. Blocks T7.
+- [std judgment contract](std-judgment.md): the published shape of T7a's judgment protocol (case data, the judgment-kind seam, states, steps, policy arguments, std evaluators) with its [vectors](examples/std-judgment-vectors.json). Each installation's generator proves itself equal to them.
 - [T6a: Answers by file, prose checks and delivery](t6a-answers-by-file-and-delivery.md): field problems with fixes, instructions from schema annotations, `telar draft`/`check`/`answer`, `telar.std/prose/1`, `telar.std/brief/2`, and delivery facts gated by an installation's send hook. Blocks T6 and T9a.
 - [T9a: Acks, deadlines and miss policies](t9a-acks-and-deadlines.md): ack declarations, read and acked facts, deadlines with one `ack-missed` per attempt, and redeliver or open as miss actions. Blocks T9.
 
