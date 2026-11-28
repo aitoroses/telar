@@ -11,7 +11,8 @@ pub(in crate::case) struct RecordedMessage {
     pub to_role: RoleName,
     pub message_kind: MessageKindName,
     pub rendered: String,
-    pub settled_seats: BTreeSet<SeatId>,
+    pub delivered_seats: BTreeSet<SeatId>,
+    pub withheld_seats: BTreeSet<SeatId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +20,7 @@ pub(in crate::case) struct PendingDelivery {
     pub case_id: CaseId,
     pub message: FactId,
     pub seat_id: SeatId,
+    pub attempt: Attempt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +58,8 @@ pub(super) fn record_message_and_queue_deliveries(table: &mut CaseTable, meta: M
             to_role: meta.to_role.clone(),
             message_kind: meta.message_kind.clone(),
             rendered: meta.rendered.to_owned(),
-            settled_seats: BTreeSet::new(),
+            delivered_seats: BTreeSet::new(),
+            withheld_seats: BTreeSet::new(),
         });
         rec.snapshot.scope().map(ToOwned::to_owned)
     };
@@ -73,6 +76,7 @@ pub(super) fn record_message_and_queue_deliveries(table: &mut CaseTable, meta: M
                 case_id: meta.case_id.clone(),
                 message: meta.fact_id.clone(),
                 seat_id: seat_id.clone(),
+                attempt: Attempt::FIRST,
             });
         }
     }
@@ -94,11 +98,14 @@ pub(super) fn queue_seat_bound_deliveries(table: &mut CaseTable, seat_id: &SeatI
             continue;
         }
         for msg in &rec.messages {
-            if &msg.to_role == seat.role() && !msg.settled_seats.contains(seat_id) {
+            let settled =
+                msg.delivered_seats.contains(seat_id) || msg.withheld_seats.contains(seat_id);
+            if &msg.to_role == seat.role() && !settled {
                 queued.push(PendingDelivery {
                     case_id: case_id.clone(),
                     message: msg.fact_id.clone(),
                     seat_id: seat_id.clone(),
+                    attempt: Attempt::FIRST,
                 });
             }
         }
@@ -250,25 +257,22 @@ pub(super) fn apply_delivery_fact(
     else {
         return Ok(());
     };
-    if attempt != Attempt::FIRST {
-        return Err(inv_del(
-            case_id.as_str(),
-            format!("unexpected delivery attempt {attempt}"),
-        ));
-    }
     let expected = table.pending_deliveries.pop_front().ok_or_else(|| {
         inv_del(
             case_id.as_str(),
             "delivery fact has no matching pending delivery",
         )
     })?;
-    if &expected.case_id != case_id || &expected.message != message || &expected.seat_id != seat_id
+    if &expected.case_id != case_id
+        || &expected.message != message
+        || &expected.seat_id != seat_id
+        || expected.attempt != attempt
     {
         return Err(inv_del(
             case_id.as_str(),
             format!(
-                "expected delivery for ({}, {}, {}), got ({case_id}, {message}, {seat_id})",
-                expected.case_id, expected.message, expected.seat_id
+                "expected delivery for ({}, {}, {}, attempt {}), got ({case_id}, {message}, {seat_id}, attempt {attempt})",
+                expected.case_id, expected.message, expected.seat_id, expected.attempt
             ),
         ));
     }
@@ -276,7 +280,12 @@ pub(super) fn apply_delivery_fact(
     if let Some(rec) = table.cases.get_mut(case_id)
         && let Some(msg) = rec.messages.iter_mut().find(|m| &m.fact_id == message)
     {
-        msg.settled_seats.insert(seat_id.clone());
+        if matches!(fact, Fact::MessageDelivered(_)) {
+            msg.withheld_seats.remove(seat_id);
+            msg.delivered_seats.insert(seat_id.clone());
+        } else {
+            msg.withheld_seats.insert(seat_id.clone());
+        }
     }
     Ok(())
 }

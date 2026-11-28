@@ -2,10 +2,10 @@ expect: engine consistency violated: replay error: invalid delivery
 bug: the engine drops the message-withheld fact for a denied seat instead of recording it
 
 diff --git a/crates/telar-core/src/case/lib/engine.rs b/crates/telar-core/src/case/lib/engine.rs
-index bca5f32..8bcad92 100644
+index 3edcb8d..74f7d44 100644
 --- a/crates/telar-core/src/case/lib/engine.rs
 +++ b/crates/telar-core/src/case/lib/engine.rs
-@@ -928,18 +928,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
+@@ -1130,18 +1130,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                  Ok(delivery) => {
                      self.stage(staged, "deliver", Fact::MessageDelivered(delivery))?;
                  }
@@ -17,7 +17,7 @@ index bca5f32..8bcad92 100644
 -                            case_id: pending.case_id,
 -                            message: pending.message,
 -                            seat_id: pending.seat_id,
--                            attempt: Attempt::FIRST,
+-                            attempt: pending.attempt,
 -                            reason,
 -                        },
 -                    )?;

@@ -2,7 +2,8 @@
 mod tests {
     include!("common/mod.rs");
 
-    use telar_core::case::{Engine, ReplayError, replay_from_store};
+    use serde_json::{Value, json};
+    use telar_core::case::{Engine, EngineError, ReplayError, replay_from_store};
     use telar_core::protocol::{
         DataMap, InstallationSpec, ProtocolName, ValidatorRegistry, parse_exact_json,
     };
@@ -10,6 +11,31 @@ mod tests {
     use telar_core::world::{ManualClock, NoEvaluators};
 
     const SPEC: &str = include_str!("fixtures/t9a-acks.spec.json");
+
+    fn ack_free_value() -> Value {
+        let mut spec: Value = serde_json::from_str(SPEC).unwrap();
+        for message in spec["messages"].as_object_mut().unwrap().values_mut() {
+            message["ack"] = json!({"kind": "none"});
+        }
+        for proto in spec["protocols"].as_object_mut().unwrap().values_mut() {
+            proto.as_object_mut().unwrap().remove("acks");
+        }
+        spec
+    }
+
+    fn admit(spec: &Value) -> InstallationSpec {
+        InstallationSpec::from_json(&spec.to_string()).unwrap()
+    }
+
+    fn new_engine(spec: &Value) -> Result<Engine<TestStore, ManualClock>, EngineError> {
+        Engine::new(
+            admit(spec),
+            TestStore::default(),
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+    }
 
     fn stored(kind: &str, case_id: Option<&str>, payload: &str) -> StoredEntry {
         StoredEntry {
@@ -146,7 +172,7 @@ mod tests {
     #[test]
     fn replay_refuses_ack_facts_this_engine_does_not_record() {
         let mut eng = Engine::new(
-            InstallationSpec::from_json(SPEC).unwrap(),
+            admit(&ack_free_value()),
             TestStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
@@ -174,5 +200,50 @@ mod tests {
                 "{kind}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn engine_refuses_read_and_answer_acks_as_unsupported_while_none_is_admitted() {
+        let original: Value = serde_json::from_str(SPEC).unwrap();
+        let read = original["messages"]["ask-brief"]["ack"].clone();
+        let answer = original["messages"]["ping"]["ack"].clone();
+        let protocol_read =
+            json!({"kind": "read", "within": 1000, "onMiss": [{"kind": "redeliver"}]});
+        let mut by_message_read = ack_free_value();
+        by_message_read["messages"]["ask-brief"]["ack"] = read;
+        let mut by_message_answer = ack_free_value();
+        by_message_answer["messages"]["ping"]["ack"] = answer;
+        let mut by_protocol = ack_free_value();
+        by_protocol["protocols"]["work"]["acks"] = json!({"ask-brief": protocol_read});
+
+        new_engine(&ack_free_value()).unwrap();
+        for (spec, feature) in [
+            (by_message_read, "message.ack.read"),
+            (by_message_answer, "message.ack.answer"),
+            (by_protocol, "message.ack.read"),
+        ] {
+            let err = new_engine(&spec).unwrap_err();
+            assert_eq!(err.code(), "UNSUPPORTED", "{feature}");
+            assert!(
+                matches!(&err, EngineError::Unsupported { feature: f, .. } if f == feature),
+                "{err:?}"
+            );
+        }
+        let acked = admit(&original);
+        let mut store = TestStore::default();
+        store
+            .put_spec_artifact(
+                acked.cases().cases_hash(),
+                acked.cases().canonical_cases_json(),
+                TimestampMs::new(100),
+            )
+            .unwrap();
+        let reopened = Engine::open_existing(
+            store,
+            ManualClock::new(TimestampMs::new(200)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), |_hook| Ok(None)),
+        );
+        assert_eq!(reopened.unwrap_err().code(), "UNSUPPORTED");
     }
 }

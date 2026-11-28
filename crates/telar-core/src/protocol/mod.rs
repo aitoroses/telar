@@ -1,7 +1,7 @@
 mod lib;
 
 pub use self::lib::{
-    AckDecl, ActionDecl, ActionId, AdmittedRoleAnswerShape, ArgValue, Audience,
+    AckDecl, ActionDecl, ActionId, AdmittedRoleAnswerShape, ArgValue, Attempt, Audience,
     AuthorizationTarget, BoundByField, BoundKey, BoundLimit, BoundName, BoundSpec, CanonicalError,
     CaseId, CasesHash, CasesSpec, CauseField, CheckDecl, CheckId, CheckKind, ChildFilter,
     ChildrenCondition, ClassDecl, ClassName, DataMap, DelegationDecl, DurationMs, EffectSpec,

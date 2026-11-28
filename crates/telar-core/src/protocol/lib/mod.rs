@@ -18,10 +18,10 @@ pub use self::computed::{
     CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel,
 };
 pub use self::ids::{
-    ActionId, BoundName, CaseId, CasesHash, CheckId, ClassName, FactId, FieldName, HashError,
-    IdError, LabelKey, LabelValue, MessageKindName, Namespace, NamespacedName, NonEmptyString,
-    ProtocolName, RoleName, RosterHash, SchemaName, Sha256Hex, SpecHash, StateName, StepName,
-    ValidatorId, is_identifier,
+    ActionId, Attempt, BoundName, CaseId, CasesHash, CheckId, ClassName, FactId, FieldName,
+    HashError, IdError, LabelKey, LabelValue, MessageKindName, Namespace, NamespacedName,
+    NonEmptyString, ProtocolName, RoleName, RosterHash, SchemaName, Sha256Hex, SpecHash, StateName,
+    StepName, ValidatorId, is_identifier,
 };
 pub use self::instructions::{FieldInstruction, Instructions, Limits, build_instructions};
 pub use self::jcs::{

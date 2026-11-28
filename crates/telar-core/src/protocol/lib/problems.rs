@@ -124,6 +124,13 @@ impl<T> NonEmptyVec<T> {
     }
 
     #[must_use]
+    pub fn get(&self, index: usize) -> Option<&T> {
+        index
+            .checked_sub(1)
+            .map_or(Some(&self.head), |tail_index| self.tail.get(tail_index))
+    }
+
+    #[must_use]
     pub const fn len(&self) -> usize {
         self.tail.len().saturating_add(1)
     }
