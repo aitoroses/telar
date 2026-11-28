@@ -5,7 +5,7 @@ use super::ids::{
 };
 use super::jcs::{ExactJson, parse_exact_json};
 use super::json_schema::JsonInteger;
-use super::schema::TypeSchema;
+use super::schema::{DataMap, TypeSchema};
 use super::template::ParsedTemplate;
 use crate::seat::ViewPolicy;
 use core::fmt;
@@ -319,6 +319,7 @@ pub struct EngineManagedFieldPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmittedRoleAnswerShape {
     shape: SchemaName,
+    tag: Option<String>,
     variant_steps: BTreeMap<String, StepName>,
     catch_all_step: Option<StepName>,
 }
@@ -326,11 +327,13 @@ pub struct AdmittedRoleAnswerShape {
 impl AdmittedRoleAnswerShape {
     pub(super) const fn new(
         shape: SchemaName,
+        tag: Option<String>,
         variant_steps: BTreeMap<String, StepName>,
         catch_all_step: Option<StepName>,
     ) -> Self {
         Self {
             shape,
+            tag,
             variant_steps,
             catch_all_step,
         }
@@ -339,6 +342,11 @@ impl AdmittedRoleAnswerShape {
     #[must_use]
     pub const fn shape(&self) -> &SchemaName {
         &self.shape
+    }
+
+    #[must_use]
+    pub fn tag(&self) -> Option<&str> {
+        self.tag.as_deref()
     }
 
     #[must_use]
@@ -354,6 +362,16 @@ impl AdmittedRoleAnswerShape {
     #[must_use]
     pub const fn variant_steps(&self) -> &BTreeMap<String, StepName> {
         &self.variant_steps
+    }
+
+    #[must_use]
+    pub fn resolve_step(&self, payload: &DataMap) -> Option<&StepName> {
+        if let Some(step) = &self.catch_all_step {
+            return Some(step);
+        }
+        let tag_field = self.tag.as_deref()?;
+        let variant = payload.get(tag_field)?.as_str()?;
+        self.variant_steps.get(variant)
     }
 }
 
@@ -493,16 +511,21 @@ impl CasesSpec {
         }
     }
 
-    pub(super) fn finalize_t5a(
+    pub(super) fn set_parsed_templates(
         &mut self,
         templates: BTreeMap<MessageKindName, ParsedTemplate>,
-        role_shapes: BTreeMap<ProtocolName, RoleAnswerShapeMap>,
     ) {
         for (mid, parsed) in templates {
             if let Some(msg) = self.messages.get_mut(&mid) {
                 msg.parsed_template = parsed;
             }
         }
+    }
+
+    pub(super) fn set_role_shapes(
+        &mut self,
+        role_shapes: BTreeMap<ProtocolName, RoleAnswerShapeMap>,
+    ) {
         for (pname, shapes) in role_shapes {
             if let Some(proto) = self.protocols.get_mut(&pname) {
                 proto.role_answer_shapes = shapes;
