@@ -3,8 +3,7 @@ use super::ids::{
     ActionId, BoundName, CasesHash, CheckId, ClassName, MessageKindName, ProtocolName, RoleName,
     RosterHash, SchemaName, SpecHash, StateName, StepName,
 };
-use super::jcs::{ExactJson, parse_exact_json};
-use super::json_schema::JsonInteger;
+use super::jcs::{ExactJson, JsonInteger, parse_exact_json};
 use super::schema::{DataMap, TypeSchema};
 use super::template::ParsedTemplate;
 use core::fmt;

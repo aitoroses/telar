@@ -723,7 +723,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                     step: step.name.clone(),
                     from: step.from.clone(),
                     to: step.to.clone(),
-                    visit: rec.snapshot.visit(),
+                    visit: rec.snapshot.visit_int(),
                 },
             });
         }

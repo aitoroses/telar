@@ -20,7 +20,7 @@
   "invalidFrames": [
     { "name": "unknown_frame_type", "frame": { "type": "ping", "id": "p-1" } },
     { "name": "declare_wrong_version", "frame": { "type": "declare", "v": 2, "name": "guild-config" } },
-    { "name": "declare_near_integer_version", "frame": { "type": "declare", "v": 1.00000000000000001, "name": "guild-config" } },
+    { "name": "declare_near_integer_version", "frame": { "type": "declare", "v": 1.0000000000000002, "name": "guild-config" } },
     { "name": "declare_empty_name", "frame": { "type": "declare", "v": 1, "name": "" } },
     { "name": "declare_unknown_field", "frame": { "type": "declare", "v": 1, "name": "guild-config", "extra": true } },
     { "name": "declare_bad_open_mode", "frame": { "type": "declare", "v": 1, "name": "opener", "opens": [{ "point": "ext:a", "mode": "all" }] } },

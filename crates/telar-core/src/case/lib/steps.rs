@@ -7,11 +7,13 @@ use super::{
 };
 use crate::protocol::{
     AdmittedRoleAnswerShape, AuthorizationTarget, BoundLimit, CaseId, CasesSpec, ChildrenCondition,
-    DataMap, ExactJson, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RecordMode, RoleName,
-    SchemaName, StateName, StepName, StepSpec, ValidatorRegistry, validate_data_map,
+    DataMap, ExactJson, JsonInteger, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec,
+    RecordMode, RoleName, SchemaName, StateName, StepName, StepSpec, ValidatorRegistry,
+    validate_data_map,
 };
 use crate::trail::{
     BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageOrigin, OpenOrigin,
+    TrailError,
 };
 use std::collections::VecDeque;
 
@@ -395,13 +397,22 @@ pub(super) fn apply_step_taken_t5a(
         *c = c.saturating_add(1);
     }
     rec.snapshot.state = mv.to.clone();
-    rec.snapshot.visit = rec.snapshot.visit.saturating_add(1);
+    rec.snapshot.visit = next_visit(rec.snapshot.visit())?;
     rec.observations.clear();
     if proto.is_final(mv.to) {
         rec.snapshot.phase = CasePhase::FinalPendingEffects;
     }
     table.pending_effects.extend(effects);
     Ok(())
+}
+
+fn next_visit(current: u64) -> Result<JsonInteger, ReplayError> {
+    JsonInteger::from_u64(current.saturating_add(1)).ok_or_else(|| {
+        ReplayError::InvalidTrailEntry(TrailError::MalformedPayload {
+            kind: String::from("step-taken"),
+            message: String::from("visit exceeds safe integer range"),
+        })
+    })
 }
 
 pub(super) fn select_message_step<'a>(

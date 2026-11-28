@@ -430,7 +430,7 @@ fn encode_data_or_bound(fact: &Fact) -> ExactJson {
         owner_role: o,
     } = fact
     {
-        return ex!("case_id" => s(c.as_str()), "bound" => enc_bound(bound), "step" => s(st.as_str()), "limit" => ExactJson::Number(JsonNumber::from_u64(limit.get())), "owner_role" => s(o.as_str()));
+        return ex!("case_id" => s(c.as_str()), "bound" => enc_bound(bound), "step" => s(st.as_str()), "limit" => ExactJson::Number(JsonNumber::from_json_integer(limit.as_json_integer())), "owner_role" => s(o.as_str()));
     }
     if let Fact::BoundResolved {
         case_id: c,

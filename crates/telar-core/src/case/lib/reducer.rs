@@ -10,7 +10,7 @@ use super::{
     ReplayError, join_display, proto_for, require_pinned_case,
 };
 use crate::protocol::{
-    CaseId, CasesHash, CasesSpec, DataMap, ExactJson, MessageKindName, NonEmptyString,
+    CaseId, CasesHash, CasesSpec, DataMap, ExactJson, JsonInteger, MessageKindName, NonEmptyString,
     ProtocolName, ProtocolSpec, RoleName, ValidatorRegistry, validate_data_map,
 };
 use crate::seat::{
@@ -86,7 +86,7 @@ pub(super) fn apply_open_t5a(
         scope: scope.clone(),
         state: proto.start.clone(),
         phase: CasePhase::Open,
-        visit: 1,
+        visit: JsonInteger::ONE,
         data: data.clone(),
         cancel_reason: None,
     };

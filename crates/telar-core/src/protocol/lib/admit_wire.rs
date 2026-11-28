@@ -2,8 +2,7 @@ use super::ids::{
     ActionId, BoundName, CasesHash, CheckId, ClassName, MessageKindName, ProtocolName, RoleName,
     RosterHash, SchemaName, StateName, StepName,
 };
-use super::jcs::ExactJson;
-use super::json_schema::JsonInteger;
+use super::jcs::{ExactJson, JsonInteger};
 use super::schema::{TypeSchema, decode_type_schema};
 use super::spec::{
     ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec, CasesSpec,

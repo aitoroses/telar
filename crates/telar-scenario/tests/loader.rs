@@ -76,8 +76,8 @@ mod tests {
             "steps[0].bind.c.index,steps[0].bind.s.index",
         );
         let near_idx = steps(over_idx)
-            .replace("9007199254740992", "1.00000000000000001")
-            .replace("-1.00000000000000001", "1.00000000000000001");
+            .replace("9007199254740992", "1.0000000000000002")
+            .replace("-1.0000000000000002", "1.0000000000000002");
         fail(&near_idx, "steps[0].bind.c.index,steps[0].bind.s.index");
         let f10_p = "steps[0].input.role,steps[0].input.case,steps[1].input.seat,steps[2].input.role,steps[3].input.case,steps[3].input.seat,steps[4].input.case,steps[4].input.seat,steps[4].input.toRole,steps[4].input.messageKind";
         fail(&steps(F10), f10_p);
