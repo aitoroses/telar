@@ -65,6 +65,16 @@
         "value": {}
       }
     },
+    "checkAnswerValue": {
+      "description": "The answer value of a check:<ns>.<name> call (T7a): whether the check holds, with optional non-empty evidence.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["holds"],
+      "properties": {
+        "holds": { "type": "boolean" },
+        "evidence": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
     "errorFrame": {
       "type": "object",
       "additionalProperties": false,
