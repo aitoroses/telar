@@ -1,8 +1,8 @@
 use super::effects::{EffectContext, PendingEffect, recompute_step_effects, resolve_auth_class};
 use super::reducer::has_open_children;
 use super::{
-    BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable, PendingBound,
-    ReplayError, StepMove, canonical_data_map, impossible_step, join_display, proto_for,
+    BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable,
+    ExactCheckArgs, PendingBound, ReplayError, StepMove, impossible_step, join_display, proto_for,
     require_pinned_case, resolve_args,
 };
 use crate::protocol::{
@@ -404,6 +404,33 @@ pub(super) fn apply_step_taken_t5a(
     Ok(())
 }
 
+pub(super) fn select_message_step<'a>(
+    table: &CaseTable,
+    proto: &'a ProtocolSpec,
+    rec: &CaseRecord,
+    inputs: NeedInputs<'_>,
+) -> Option<&'a StepSpec> {
+    let mut locked_match = None;
+    for step in proto.steps.iter().filter(|s| {
+        s.from == rec.snapshot.state && !(proto.is_final(&s.to) && has_open_children(table, rec))
+    }) {
+        if !matches!(
+            eval_step_needs(proto, step, table, &rec.snapshot.id, inputs),
+            Ok(Some(u)) if u.0 & USED_MSG != 0
+        ) {
+            continue;
+        }
+        if !step
+            .bound_key()
+            .is_some_and(|k| rec.locked_bounds.contains(&k))
+        {
+            return Some(step);
+        }
+        locked_match.get_or_insert(step);
+    }
+    locked_match
+}
+
 fn verify_first_message_step(
     proto: &ProtocolSpec,
     step_spec: &StepSpec,
@@ -419,13 +446,7 @@ fn verify_first_message_step(
         auth: inputs.auth,
         message: inputs.message,
     };
-    let first = proto.steps.iter().find(|s| {
-        s.from == step_spec.from
-            && !step_bound_blocked(rec, s)
-            && !(proto.is_final(&s.to) && has_open_children(table, rec))
-            && matches!(eval_step_needs(proto, s, table, case_id, mi), Ok(Some(u)) if u.0 & USED_MSG != 0)
-    });
-    if first.map(|s| &s.name) != Some(&step_spec.name) {
+    if select_message_step(table, proto, rec, mi).map(|s| &s.name) != Some(&step_spec.name) {
         return Err(ReplayError::UnjustifiedTransition {
             case_id: case_id.as_str().to_owned(),
             step: step_spec.name.as_str().to_owned(),
@@ -528,9 +549,7 @@ fn eval_need(
     match need {
         NeedSpec::Check { check, args } => {
             Ok(resolve_args(args, &rec.snapshot.data).is_some_and(|r| {
-                rec.observations
-                    .get(&(check.clone(), canonical_data_map(&r)))
-                    == Some(&true)
+                rec.observations.get(&(check.clone(), ExactCheckArgs(r))) == Some(&true)
             }))
         }
         NeedSpec::Any { of } => {
