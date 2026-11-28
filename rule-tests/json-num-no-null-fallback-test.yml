@@ -1,0 +1,15 @@
+id: json-num-no-null-fallback
+valid:
+  - "fn f(s: &str) -> Result<ExactJson, StrictJsonError> { parse_exact_json(s) }"
+  - "fn f(v: &ExactJson) -> ExactJson { v.as_object().and_then(|o| o.get(\"optional\")).cloned().unwrap_or(ExactJson::Null) }"
+  - "fn f(o: &BTreeMap<String, ExactJson>) -> ExactJson { o.get(\"optional\").cloned().unwrap_or(ExactJson::Null) }"
+  - "fn f(v: Option<ExactJson>) -> ExactJson { v.unwrap_or_else(|| ExactJson::Null) }"
+  - "#[cfg(test)]\nmod tests { fn f(s: &str) -> ExactJson { parse_exact_json(s).unwrap_or(ExactJson::Null) } }"
+invalid:
+  - "fn f(s: &str) -> ExactJson { parse_exact_json(s).unwrap_or(ExactJson::Null) }"
+  - "fn f(s: &str) -> ExactJson { crate::protocol::parse_exact_json(s).unwrap_or(ExactJson::Null) }"
+  - "fn f(s: &str) -> ExactJson { parse_exact_json(s).unwrap_or_else(|_| ExactJson::Null) }"
+  - "fn f(s: &str) -> ExactJson { parse_exact_json(s).ok().unwrap_or(ExactJson::Null) }"
+  - "fn f(s: &str) -> ExactJson { match parse_exact_json(s) { Ok(v) => v, Err(_) => ExactJson::Null } }"
+  - "fn f(s: &str) -> ExactJson { if let Ok(v) = parse_exact_json(s) { v } else { ExactJson::Null } }"
+  - "fn f(s: &str) -> ExactJson { let Ok(v) = parse_exact_json(s) else { return ExactJson::Null; }; v }"

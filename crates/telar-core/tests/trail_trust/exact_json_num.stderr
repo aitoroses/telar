@@ -1,0 +1,36 @@
+error[E0308]: mismatched types
+ --> tests/trail_trust/exact_json_num.rs:6:43
+  |
+6 |     let _a: ExactJson = ExactJson::Number(JsonNumber::from_u64(9_007_199_254_740_993));
+  |                         ----------------- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `JsonNumber`, found `Result<JsonNumber, StrictJsonError>`
+  |                         |
+  |                         arguments to this enum variant are incorrect
+  |
+  = note: expected struct `JsonNumber`
+               found enum `Result<JsonNumber, StrictJsonError>`
+note: tuple variant defined here
+ --> src/protocol/lib/jcs.rs
+  |
+  |     Number(JsonNumber),
+  |     ^^^^^^
+help: consider using `Result::expect` to unwrap the `Result<JsonNumber, StrictJsonError>` value, panicking if the value is a `Result::Err`
+  |
+6 |     let _a: ExactJson = ExactJson::Number(JsonNumber::from_u64(9_007_199_254_740_993).expect("REASON"));
+  |                                                                                      +++++++++++++++++
+
+error: cannot construct `JsonNumber` with struct literal syntax due to private fields
+ --> tests/trail_trust/exact_json_num.rs:7:14
+  |
+7 |     let _b = JsonNumber {
+  |              ^^^^^^^^^^
+8 |         raw: String::from("9007199254740993"),
+  |         ------------------------------------- private field
+  |
+  = note: ...and other private field `normalized` that was not provided
+help: you might have meant to use the `from_json_integer` associated function
+  |
+7 -     let _b = JsonNumber {
+8 -         raw: String::from("9007199254740993"),
+9 -     };
+7 +     let _b = JsonNumber::from_json_integer(_);
+  |

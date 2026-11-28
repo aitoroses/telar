@@ -555,4 +555,58 @@ mod tests {
         let world = replay_from_store(engine.store(), &ValidatorRegistry::new()).unwrap();
         assert_eq!(world.cases().len(), 2);
     }
+
+    #[test]
+    fn f2_typed_extension_observation_refuses_non_canonical_and_replays_canonical_sqlite() {
+        let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
+        let store = SqliteTrailStore::open_in_memory().unwrap();
+        let mut engine = Engine::new(
+            spec,
+            store,
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+        )
+        .unwrap();
+        let point = ExtensionPoint::parse("input:guild.check").unwrap();
+        let digest = InputDigest::parse(&"a".repeat(64)).unwrap();
+        let bad = ExtensionObservation::new(
+            StepIndex::new(0).unwrap(),
+            point.clone(),
+            digest.clone(),
+            BTreeMap::from([(
+                NamespacedName::new("guild.n").unwrap(),
+                json!(9_007_199_254_740_993_u64),
+            )]),
+        );
+        assert!(matches!(
+            bad,
+            Err(TrailError::MalformedPayload { ref message, .. })
+                if message.contains("extensions.guild.n") && message.contains("9007199254740993")
+        ));
+        assert_eq!(engine.store().read_all().unwrap().len(), 0);
+
+        let good = ExtensionObservation::new(
+            StepIndex::new(0).unwrap(),
+            point,
+            digest,
+            BTreeMap::from([(
+                NamespacedName::new("guild.n").unwrap(),
+                json!(9_007_199_254_740_992_u64),
+            )]),
+        )
+        .unwrap();
+        engine
+            .record_extension_observation(good.clone(), Some(String::from("guild-check")))
+            .unwrap();
+        let rows = engine.store().read_all().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].payload.as_object().is_some());
+        let world = replay_from_store(engine.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(
+            world
+                .extension_observations()
+                .get(&StepIndex::new(0).unwrap()),
+            Some(&good)
+        );
+    }
 }

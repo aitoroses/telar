@@ -1,0 +1,11 @@
+id: json-num-no-unchecked-struct
+valid:
+  - "fn build_json_number(&self, raw: &str) -> JsonNumber { JsonNumber { raw: raw.to_owned(), normalized } }"
+  - "fn from_json_integer(v: JsonInteger) -> Self { Self { raw, normalized } }"
+  - "#[cfg(test)]\nmod tests { fn f() -> JsonNumber { self::JsonNumber { raw: String::new(), normalized } } }"
+invalid:
+  - "fn from_u64(v: u64) -> Self { Self { raw, normalized } }"
+  - "fn from_raw(raw: String, normalized: NormalizedDecimal) -> JsonNumber { JsonNumber { raw, normalized } }"
+  - "fn qualified(raw: String, normalized: NormalizedDecimal) -> JsonNumber { self::JsonNumber { raw, normalized } }"
+  - "fn deep_qualified(raw: String, normalized: NormalizedDecimal) -> JsonNumber { crate::protocol::lib::jcs::JsonNumber { raw, normalized } }"
+  - "fn bad(raw: String, normalized: NormalizedDecimal) -> Self { Self { raw: raw, normalized: normalized } }"

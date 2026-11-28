@@ -1,7 +1,7 @@
 use super::{Fact, TrailError, check_allowed_fields, malformed, req_str};
 use crate::protocol::{
-    CanonicalError, ExactJson, JsonInteger, Namespace, NamespacedName, Sha256Hex,
-    canonicalize_json, sha256_hex,
+    CanonicalError, ExactJson, JsonInteger, JsonNumber, Namespace, NamespacedName, Sha256Hex,
+    canonicalize_json, parse_exact_json, sha256_hex,
 };
 use core::fmt;
 use serde_json::{Map, Value};
@@ -134,6 +134,49 @@ impl fmt::Display for InputDigest {
 pub struct ExtensionOutput {
     namespace: Namespace,
     entries: BTreeMap<NamespacedName, Value>,
+    exact_entries: BTreeMap<NamespacedName, ExactJson>,
+}
+
+fn check_extension_namespaces<'a>(
+    expected_namespace: &Namespace,
+    keys: impl IntoIterator<Item = &'a NamespacedName>,
+) -> Result<(), TrailError> {
+    for key in keys {
+        if key.namespace() != expected_namespace {
+            return Err(malformed(
+                KIND,
+                format!(
+                    "extension key {key} belongs to namespace {}, expected {expected_namespace}",
+                    key.namespace()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn admit_extension_values(
+    entries: BTreeMap<NamespacedName, Value>,
+) -> Result<BTreeMap<NamespacedName, ExactJson>, TrailError> {
+    let ext_obj: Map<String, Value> = entries
+        .into_iter()
+        .map(|(k, v)| (k.as_str().to_owned(), v))
+        .collect();
+    let mut wrapper = Map::new();
+    wrapper.insert(String::from("extensions"), Value::Object(ext_obj));
+    let encoded = serde_json::to_string(&Value::Object(wrapper))
+        .map_err(|err| malformed(KIND, err.to_string()))?;
+    let exact = parse_exact_json(&encoded).map_err(|err| malformed(KIND, err.to_string()))?;
+    let ext_map = exact
+        .get("extensions")
+        .and_then(ExactJson::as_object)
+        .ok_or_else(|| malformed(KIND, "extensions must be a JSON object"))?;
+    let mut exact_entries = BTreeMap::new();
+    for (k, v) in ext_map {
+        let name = NamespacedName::new(k).map_err(|err| malformed(KIND, err.to_string()))?;
+        exact_entries.insert(name, v.clone());
+    }
+    Ok(exact_entries)
 }
 
 impl ExtensionOutput {
@@ -141,20 +184,24 @@ impl ExtensionOutput {
         expected_namespace: &Namespace,
         entries: BTreeMap<NamespacedName, Value>,
     ) -> Result<Self, TrailError> {
-        for key in entries.keys() {
-            if key.namespace() != expected_namespace {
-                return Err(malformed(
-                    KIND,
-                    format!(
-                        "extension key {key} belongs to namespace {}, expected {expected_namespace}",
-                        key.namespace()
-                    ),
-                ));
-            }
-        }
+        check_extension_namespaces(expected_namespace, entries.keys())?;
+        let exact_entries = admit_extension_values(entries)?;
+        Self::from_exact(expected_namespace, exact_entries)
+    }
+
+    pub fn from_exact(
+        expected_namespace: &Namespace,
+        exact_entries: BTreeMap<NamespacedName, ExactJson>,
+    ) -> Result<Self, TrailError> {
+        check_extension_namespaces(expected_namespace, exact_entries.keys())?;
+        let entries = exact_entries
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_value()))
+            .collect();
         Ok(Self {
             namespace: expected_namespace.clone(),
             entries,
+            exact_entries,
         })
     }
 
@@ -166,6 +213,11 @@ impl ExtensionOutput {
     #[must_use]
     pub const fn entries(&self) -> &BTreeMap<NamespacedName, Value> {
         &self.entries
+    }
+
+    #[must_use]
+    pub const fn exact_entries(&self) -> &BTreeMap<NamespacedName, ExactJson> {
+        &self.exact_entries
     }
 }
 
@@ -191,6 +243,21 @@ impl ExtensionObservation {
         entries: BTreeMap<NamespacedName, Value>,
     ) -> Result<Self, TrailError> {
         let extensions = ExtensionOutput::new(point.namespace(), entries)?;
+        Ok(Self {
+            step_index,
+            point,
+            input_digest,
+            outcome: ExtensionOutcome::Answer(extensions),
+        })
+    }
+
+    pub fn from_exact(
+        step_index: StepIndex,
+        point: ExtensionPoint,
+        input_digest: InputDigest,
+        exact_entries: BTreeMap<NamespacedName, ExactJson>,
+    ) -> Result<Self, TrailError> {
+        let extensions = ExtensionOutput::from_exact(point.namespace(), exact_entries)?;
         Ok(Self {
             step_index,
             point,
@@ -249,37 +316,40 @@ impl ExtensionObservation {
     }
 }
 
-pub(super) fn payload_extension_observed(obs: &ExtensionObservation) -> Value {
-    let mut map = Map::new();
+pub(super) fn write_extension_observed(
+    obs: &ExtensionObservation,
+    map: &mut BTreeMap<String, ExactJson>,
+) {
     map.insert(
         String::from("step_index"),
-        Value::Number(obs.step_index().as_u64().into()),
+        ExactJson::Number(JsonNumber::from_json_integer(
+            obs.step_index().as_json_integer(),
+        )),
     );
     map.insert(
         String::from("point"),
-        Value::String(obs.point().to_string()),
+        ExactJson::String(obs.point().to_string()),
     );
     map.insert(
         String::from("input_digest"),
-        Value::String(obs.input_digest().as_str().to_owned()),
+        ExactJson::String(obs.input_digest().as_str().to_owned()),
     );
     match obs.outcome() {
         ExtensionOutcome::Answer(ext) => {
-            let ext_obj: Map<String, Value> = ext
-                .entries()
+            let ext_obj: BTreeMap<String, ExactJson> = ext
+                .exact_entries()
                 .iter()
                 .map(|(k, v)| (k.as_str().to_owned(), v.clone()))
                 .collect();
-            map.insert(String::from("extensions"), Value::Object(ext_obj));
+            map.insert(String::from("extensions"), ExactJson::Object(ext_obj));
         }
         ExtensionOutcome::Error { code, message } => {
-            let mut err_obj = Map::new();
-            err_obj.insert(String::from("code"), Value::String(code.clone()));
-            err_obj.insert(String::from("message"), Value::String(message.clone()));
-            map.insert(String::from("error"), Value::Object(err_obj));
+            let mut err_obj = BTreeMap::new();
+            err_obj.insert(String::from("code"), ExactJson::String(code.clone()));
+            err_obj.insert(String::from("message"), ExactJson::String(message.clone()));
+            map.insert(String::from("error"), ExactJson::Object(err_obj));
         }
     }
-    Value::Object(map)
 }
 
 pub(super) fn parse_extension_observed(
@@ -318,12 +388,12 @@ fn parse_answer_outcome(
     let ext_map = ext_val
         .as_object()
         .ok_or_else(|| malformed(KIND, "extensions must be a JSON object"))?;
-    let mut entries = BTreeMap::new();
+    let mut exact_entries = BTreeMap::new();
     for (k, v) in ext_map {
         let name = NamespacedName::new(k).map_err(|err| malformed(KIND, err.to_string()))?;
-        entries.insert(name, v.to_value());
+        exact_entries.insert(name, v.clone());
     }
-    ExtensionObservation::new(step_index, point, input_digest, entries)
+    ExtensionObservation::from_exact(step_index, point, input_digest, exact_entries)
 }
 
 fn parse_error_outcome(

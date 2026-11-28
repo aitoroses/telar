@@ -224,4 +224,52 @@ mod tests {
         let replayed = replay_from_store(engine.store(), engine.validators()).unwrap();
         assert_eq!(replayed.extension_observations().get(&s0), Some(&obs));
     }
+
+    #[test]
+    fn f2_extension_construction_refuses_non_canonical_numbers_with_path() {
+        let pt = ExtensionPoint::parse("input:guild.config-check").unwrap();
+        let digest = InputDigest::parse(&"a".repeat(64)).unwrap();
+        let s0 = StepIndex::new(0).unwrap();
+        let bad_top = BTreeMap::from([(
+            NamespacedName::new("guild.n").unwrap(),
+            json!(9_007_199_254_740_993_u64),
+        )]);
+        let err_out = ExtensionOutput::new(pt.namespace(), bad_top.clone()).unwrap_err();
+        assert!(
+            matches!(
+                err_out,
+                TrailError::MalformedPayload { ref kind, ref message }
+                    if kind == "extension-observed"
+                        && message.contains("extensions.guild.n")
+                        && message.contains("9007199254740993")
+            ),
+            "got {err_out:?}"
+        );
+        let err_obs = ExtensionObservation::new(s0, pt.clone(), digest.clone(), bad_top)
+            .unwrap_err()
+            .to_string();
+        assert!(err_obs.contains("extensions.guild.n"), "got {err_obs}");
+        let bad_nested = BTreeMap::from([(
+            NamespacedName::new("guild.payload").unwrap(),
+            json!({"items": [1, 9_007_199_254_740_993_u64]}),
+        )]);
+        let err_nested = ExtensionObservation::new(s0, pt.clone(), digest.clone(), bad_nested)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_nested.contains("extensions.guild.payload.items[1]"),
+            "got {err_nested}"
+        );
+        let ok_entries = BTreeMap::from([(
+            NamespacedName::new("guild.ok").unwrap(),
+            json!({"a": 0.1, "b": 5000.0, "c": 5e-324, "d": 9_007_199_254_740_992_u64}),
+        )]);
+        let obs = ExtensionObservation::new(s0, pt, digest, ok_entries).unwrap();
+        let encoded = Fact::ExtensionObserved(obs).to_payload_exact();
+        assert!(encoded.as_object().is_some());
+        assert_eq!(
+            parse_exact_json(&encoded.to_json_string()).unwrap(),
+            encoded
+        );
+    }
 }
