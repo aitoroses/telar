@@ -3,7 +3,7 @@ use crate::protocol::{CaseId, CasesSpec, ExactJson, FactId, MessageKindName, Rol
 use crate::seat::{SeatId, seat_eligible_for_case};
 use crate::trail::{Attempt, ExtensionObservation, ExtensionPoint, Fact, InputDigest};
 use crate::world::{CaseSummary, SeatSummary, SendInput, SendSubject, SendVerdict};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone)]
 pub(in crate::case) struct RecordedMessage {
@@ -147,7 +147,11 @@ pub(super) fn build_send_input(
         seat: SeatSummary {
             id: seat.id().clone(),
             role: seat.role().clone(),
-            labels: BTreeMap::new(),
+            labels: seat
+                .labels()
+                .iter()
+                .map(|(key, value)| (key.as_str().to_owned(), value.as_str().to_owned()))
+                .collect(),
         },
         rendered,
     })
