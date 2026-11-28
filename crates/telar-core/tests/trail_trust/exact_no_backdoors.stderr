@@ -1,0 +1,66 @@
+error[E0277]: the trait bound `JsonInteger: FromStr` is not satisfied
+ --> tests/trail_trust/exact_no_backdoors.rs:5:42
+  |
+5 |     let _a: Result<JsonInteger, _> = "1".parse();
+  |                                          ^^^^^ the trait `FromStr` is not implemented for `JsonInteger`
+  |
+  = help: the following other types implement trait `FromStr`:
+            ByteString
+            CString
+            IpAddr
+            Ipv4Addr
+            Ipv6Addr
+            NonZero<i128>
+            NonZero<i16>
+            NonZero<i32>
+          and $N others
+note: required by a bound in `core::str::<impl str>::parse`
+ --> $RUST/core/src/str/mod.rs
+
+error[E0599]: no associated function or constant named `from_value` found for struct `StoredInstallationSpec` in the current scope
+ --> tests/trail_trust/exact_no_backdoors.rs:6:38
+  |
+6 |     let _b = StoredInstallationSpec::from_value(json!({}));
+  |                                      ^^^^^^^^^^ associated function or constant not found in `StoredInstallationSpec`
+  |
+note: if you're trying to build a new `StoredInstallationSpec` consider using one of the following associated functions:
+      StoredInstallationSpec::from_exact
+      StoredInstallationSpec::from_json_str
+ --> src/protocol/lib/spec.rs
+  |
+  |     pub fn from_exact(exact: ExactJson) -> Self {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn from_json_str(raw: &str) -> Result<Self, Vec<SpecProblem>> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: there is a method `as_value` with a similar name, but with different arguments
+ --> src/protocol/lib/spec.rs
+  |
+  |     pub const fn as_value(&self) -> &Value {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0277]: the trait bound `StoredInstallationSpec: serde::Deserialize<'de>` is not satisfied
+ --> tests/trail_trust/exact_no_backdoors.rs:7:49
+  |
+7 |     let _c: Result<StoredInstallationSpec, _> = serde_json::from_str("{}");
+  |                                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `serde_core::de::Deserialize<'_>` is not implemented for `StoredInstallationSpec`
+  |
+  = note: for local types consider adding `#[derive(serde::Deserialize)]` to your `StoredInstallationSpec` type
+  = note: for types from other crates check whether the crate offers a `serde` feature flag
+  = help: the following other types implement trait `serde_core::de::Deserialize<'de>`:
+            &'a Path
+            &'a [u8]
+            &'a str
+            ()
+            (T,)
+            (T0, T1)
+            (T0, T1, T2)
+            (T0, T1, T2, T3)
+          and $N others
+note: required by a bound in `serde_json::from_str`
+ --> $CARGO/serde_json-$VERSION/src/de.rs
+  |
+  | pub fn from_str<'a, T>(s: &'a str) -> Result<T>
+  | where
+  |     T: de::Deserialize<'a>,
+  |        ^^^^^^^^^^^^^^^^^^^ required by this bound in `from_str`

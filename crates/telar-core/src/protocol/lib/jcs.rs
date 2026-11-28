@@ -34,6 +34,13 @@ impl JsonNumber {
     }
 
     #[must_use]
+    pub fn from_u64(value: u64) -> Self {
+        Self {
+            raw: value.to_string(),
+        }
+    }
+
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.raw
     }
@@ -138,22 +145,6 @@ impl ExactJson {
                 map.iter()
                     .map(|(k, v)| (k.clone(), v.to_value()))
                     .collect::<Map<_, _>>(),
-            ),
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn from_value(value: &Value) -> Self {
-        match value {
-            Value::Null => Self::Null,
-            Value::Bool(b) => Self::Bool(*b),
-            Value::Number(n) => Self::Number(JsonNumber { raw: n.to_string() }),
-            Value::String(s) => Self::String(s.clone()),
-            Value::Array(items) => Self::Array(items.iter().map(Self::from_value).collect()),
-            Value::Object(map) => Self::Object(
-                map.iter()
-                    .map(|(k, v)| (k.clone(), Self::from_value(v)))
-                    .collect(),
             ),
         }
     }

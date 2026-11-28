@@ -1,9 +1,8 @@
 #[cfg(test)]
 mod tests {
-    use core::str::FromStr;
     use serde_json::{Value, json};
     use telar_core::protocol::{
-        ExactJson, JsonInteger, PatternMatcher, parse_exact_json, parse_strict_json,
+        ExactJson, JsonInteger, JsonNumber, PatternMatcher, parse_exact_json, parse_strict_json,
         validate_json_schema, validate_json_schema_with_patterns,
     };
 
@@ -62,6 +61,10 @@ mod tests {
         assert!(e.iter().any(|x| x.path == "tag") && e.iter().any(|x| x.path == "item.b"));
     }
 
+    fn int_from(raw: &str) -> Option<JsonInteger> {
+        JsonInteger::from_number(&JsonNumber::parse(raw).unwrap())
+    }
+
     #[test]
     fn f12_exact_json_integer_rejects_inexact_floats_at_field_paths() {
         for (raw, want) in [
@@ -76,10 +79,10 @@ mod tests {
             ("9007199254740991.0", Some(9_007_199_254_740_991)),
             ("-1", None),
         ] {
-            assert_eq!(JsonInteger::from_str(raw).unwrap().to_u64(), want, "{raw}");
+            assert_eq!(int_from(raw).unwrap().to_u64(), want, "{raw}");
         }
-        assert!(JsonInteger::from_str("1").unwrap().is_positive());
-        assert!(!JsonInteger::from_str("-1").unwrap().is_positive());
+        assert!(int_from("1").unwrap().is_positive());
+        assert!(!int_from("-1").unwrap().is_positive());
         for non_int in [
             "1.5",
             "1.00000000000000001",
@@ -87,23 +90,21 @@ mod tests {
             "1e-400",
             "100e-3",
         ] {
-            assert!(JsonInteger::from_str(non_int).is_err(), "{non_int}");
+            assert!(int_from(non_int).is_none(), "{non_int}");
         }
     }
 
     #[test]
     fn f14_json_integer_caps_values_at_safe_ieee754_range() {
         assert_eq!(
-            JsonInteger::from_str("9007199254740991").unwrap().to_u64(),
+            int_from("9007199254740991").unwrap().to_u64(),
             Some(9_007_199_254_740_991)
         );
         assert_eq!(
-            JsonInteger::from_str("9007199254740991.0")
-                .unwrap()
-                .to_u64(),
+            int_from("9007199254740991.0").unwrap().to_u64(),
             Some(9_007_199_254_740_991)
         );
-        assert!(JsonInteger::from_str("-9007199254740991").is_ok());
+        assert!(int_from("-9007199254740991").is_some());
         for out_of_range in [
             "9007199254740992",
             "9007199254740992.0",
@@ -112,10 +113,17 @@ mod tests {
             "1e25",
         ] {
             assert!(
-                JsonInteger::from_str(out_of_range).is_err(),
+                int_from(out_of_range).is_none(),
                 "{out_of_range} should be rejected"
             );
         }
+        let tiny_schema = parse_exact_json(r#"{"type":"number","minimum":1e-10}"#).unwrap();
+        let tiny_underflow =
+            parse_exact_json("0.0001e-170141183460469231731687303715884105727").unwrap();
+        assert_eq!(
+            validate_json_schema(&tiny_schema, &[], &tiny_underflow).len(),
+            1
+        );
     }
 
     #[test]
