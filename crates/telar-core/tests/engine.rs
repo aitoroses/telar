@@ -166,39 +166,29 @@ mod tests {
 
     #[test]
     fn b1_n4_runtime_integer_data_and_check_args_reject_near_integers_live_and_replay() {
-        let int_spec_json = r#"{"format":"telar.spec/1","name":"int-check","governedBy":"spec-change","schemas":{"d":{"kind":"struct","fields":{"n":{"schema":{"kind":"number","integer":true,"min":0}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"ci","args":{"n":{"$field":"n"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
-        let spec = InstallationSpec::from_json(int_spec_json).unwrap();
-        let mut engine = Engine::new(
-            spec,
-            TestStore::new(),
-            ManualClock::new(TimestampMs::new(100)),
-            ValidatorRegistry::new(),
-        )
-        .unwrap();
-        let proto = ProtocolName::new("p").unwrap();
-        let ci = CheckId::new("ci").unwrap();
+        let int_spec = r#"{"format":"telar.spec/1","name":"int-check","governedBy":"spec-change","schemas":{"d":{"kind":"struct","fields":{"n":{"schema":{"kind":"number","integer":true,"min":0}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"ci","args":{"n":{"$field":"n"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+        let spec = InstallationSpec::from_json(int_spec).unwrap();
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let mut eng = Engine::new(spec, TestStore::new(), clock, ValidatorRegistry::new()).unwrap();
+        let (proto, ci) = (ProtocolName::new("p").unwrap(), CheckId::new("ci").unwrap());
         let near = dm_raw(&[("n", "1.00000000000000001")]);
         assert_eq!(
-            engine.open_case(&proto, near.clone()).unwrap_err().code(),
+            eng.open_case(&proto, near.clone()).unwrap_err().code(),
             "INVALID_CASE_DATA"
         );
-        assert_eq!(
-            engine
-                .observe_check(&ci, &near, CheckOutcome::Passed, None)
-                .unwrap_err()
-                .code(),
-            "INVALID_CHECK_ARGS"
-        );
-        let exact_one = dm_raw(&[("n", "10e-1")]);
-        let opened = engine.open_case(&proto, exact_one.clone()).unwrap();
-        engine
-            .observe_check(&ci, &exact_one, CheckOutcome::Passed, None)
+        let obs_err = eng
+            .observe_check(&ci, &near, CheckOutcome::Passed, None)
+            .unwrap_err();
+        assert_eq!(obs_err.code(), "INVALID_CHECK_ARGS");
+        let one = dm_raw(&[("n", "10e-1")]);
+        let opened = eng.open_case(&proto, one.clone()).unwrap();
+        eng.observe_check(&ci, &one, CheckOutcome::Passed, None)
             .unwrap();
         assert_eq!(
-            engine.snapshot(&opened.case_id).unwrap().phase(),
+            eng.snapshot(&opened.case_id).unwrap().phase(),
             CasePhase::Closed
         );
-        let replayed = replay_from_store(engine.store(), &ValidatorRegistry::new()).unwrap();
-        assert_eq!(replayed.cases(), &engine.snapshots());
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.cases(), &eng.snapshots());
     }
 }
