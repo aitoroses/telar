@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use core::time::Duration;
     use serde_json::json;
     use std::collections::{BTreeMap, BTreeSet};
     use telar_core::protocol::{
@@ -7,7 +8,7 @@ mod tests {
     };
     use telar_core::trail::{ExtensionOutcome, ExtensionPoint, StepIndex};
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
-    use telar_powers::process::ProcessPower;
+    use telar_powers::process::{ProcessError, ProcessPower};
     use telar_scenario::plugin::{
         DeclaredPlugin, PluginError, PluginHost, PluginSet, decode_wire_frame, encode_wire_frame,
         stdio_schema_value,
@@ -132,5 +133,29 @@ mod tests {
                 .unwrap();
             assert!(h.shutdown().is_err());
         }
+    }
+
+    #[test]
+    fn f4_callbacks_do_not_extend_call_deadline() {
+        let script = concat!(
+            r#"echo '{"type":"declare","v":1,"name":"cb-slow","fills":["input:guild.config-check"]}';"#,
+            r#"read -r _;"#,
+            r#"sleep 0.4;"#,
+            r#"echo '{"type":"call","id":"cb","point":"cap:clock.now"}';"#,
+            r#"read -r _;"#,
+            r#"sleep 0.4;"#,
+            r#"echo '{"type":"answer","id":"s-1","value":{"extensions":{"guild.ok":true}}}'"#
+        );
+        let (power, cmds) = host_for(script);
+        let set = PluginSet::new(&power, cmds);
+        let mut host = PluginHost::new(Some(&set)).with_call_timeout(Duration::from_millis(600));
+        let pt = ExtensionPoint::parse("input:guild.config-check").unwrap();
+        let err = host
+            .invoke(StepIndex::new(0).unwrap(), pt, &json!({}), None)
+            .unwrap_err();
+        assert!(
+            matches!(err, PluginError::Process(ProcessError::TimedOut { .. })),
+            "expected timeout across callback, got: {err}"
+        );
     }
 }

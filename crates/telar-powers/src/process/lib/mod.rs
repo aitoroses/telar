@@ -40,6 +40,27 @@ pub enum ProcessError {
     Io { message: String, stderr: String },
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct CallDeadline {
+    deadline: Option<Instant>,
+    timeout: Duration,
+}
+
+impl CallDeadline {
+    #[must_use]
+    pub fn start(timeout: Duration) -> Self {
+        Self {
+            deadline: Instant::now().checked_add(timeout),
+            timeout,
+        }
+    }
+
+    #[must_use]
+    pub fn default_call() -> Self {
+        Self::start(DEFAULT_CALL_TIMEOUT)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessShutdown {
     exit_code: i32,
@@ -191,15 +212,25 @@ impl GrantedStdioProcess {
     }
 
     pub fn read_line(&mut self) -> Result<Option<String>, ProcessError> {
-        self.read_line_timeout(DEFAULT_CALL_TIMEOUT)
+        self.read_line_before(CallDeadline::default_call())
     }
 
     pub fn read_line_timeout(&mut self, timeout: Duration) -> Result<Option<String>, ProcessError> {
-        let deadline = Instant::now().checked_add(timeout);
-        match self.stdout_rx.recv_timeout(remaining_until(deadline)) {
+        self.read_line_before(CallDeadline::start(timeout))
+    }
+
+    pub fn read_line_before(
+        &mut self,
+        deadline: CallDeadline,
+    ) -> Result<Option<String>, ProcessError> {
+        let remaining = remaining_until(deadline.deadline);
+        if remaining.is_zero() {
+            return Err(self.timed_out_error(deadline.timeout));
+        }
+        match self.stdout_rx.recv_timeout(remaining) {
             Ok(Ok(Some(line))) => Ok(Some(line)),
             Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => {
-                self.handle_eof(deadline, timeout)
+                self.handle_eof(deadline.deadline, deadline.timeout)
             }
             Ok(Err(message)) => {
                 let _ = self.terminate_and_collect();
@@ -208,13 +239,7 @@ impl GrantedStdioProcess {
                     stderr: self.captured_stderr.clone(),
                 })
             }
-            Err(RecvTimeoutError::Timeout) => {
-                let _ = self.terminate_and_collect();
-                Err(ProcessError::TimedOut {
-                    timeout_ms: timeout_ms(timeout),
-                    stderr: self.captured_stderr.clone(),
-                })
-            }
+            Err(RecvTimeoutError::Timeout) => Err(self.timed_out_error(deadline.timeout)),
         }
     }
 

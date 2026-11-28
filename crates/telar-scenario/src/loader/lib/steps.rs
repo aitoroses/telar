@@ -578,5 +578,6 @@ pub(super) fn parse_steps(
 
 fn extract_data_map(raw: Option<&ExactJson>) -> DataMap {
     raw.and_then(ExactJson::as_object)
-        .map_or_default(|m| m.iter().map(|(k, v)| (k.clone(), v.to_value())).collect())
+        .cloned()
+        .unwrap_or_default()
 }

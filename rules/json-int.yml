@@ -18,7 +18,23 @@ rule:
     - pattern: Value::is_i64
     - pattern: Number::as_u64
     - pattern: Number::as_i64
+    - pattern: Number::as_u128
+    - pattern: Number::as_i128
     - pattern: Number::is_u64
     - pattern: Number::is_i64
+    - pattern: $X.as_u128()
+    - pattern: $X.as_i128()
     - pattern: $X.fract()
     - pattern: $X.trunc()
+    - pattern: $X.floor()
+    - pattern: $X.ceil()
+    - pattern: $X.round()
+    - pattern: f64::rem_euclid
+    - pattern: f32::rem_euclid
+    - all:
+        - pattern: $X.rem_euclid($Y)
+        - has:
+            kind: float_literal
+            stopBy: end
+    - pattern: $X.to_string().parse::<$T>()
+    - pattern: $X.to_string().parse()

@@ -142,15 +142,11 @@ pub struct MessageDecl {
     pub ack: AckDecl,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArgValue {
-    #[serde(rename = "$field")]
     Field(String),
-    #[serde(rename = "$answer")]
     Answer(String),
-    #[serde(rename = "$literal")]
-    Literal(Value),
+    Literal(ExactJson),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -353,7 +349,7 @@ pub struct RosterSpec {
     pub roster_hash: RosterHash,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CasesSpec {
     name: String,
     governed_by: ClassName,
@@ -515,12 +511,6 @@ impl Serialize for StoredInstallationSpec {
     }
 }
 
-impl<'de> Deserialize<'de> for StoredInstallationSpec {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Value::deserialize(deserializer).map(Self::from_value)
-    }
-}
-
 impl StoredInstallationSpec {
     #[must_use]
     pub fn from_exact(exact: ExactJson) -> Self {
@@ -528,12 +518,6 @@ impl StoredInstallationSpec {
             raw: exact.to_value(),
             exact,
         }
-    }
-
-    #[must_use]
-    pub fn from_value(raw: Value) -> Self {
-        let exact = ExactJson::from_value(&raw);
-        Self { raw, exact }
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self, Vec<SpecProblem>> {
