@@ -118,11 +118,12 @@ mod tests {
             matches!(late.entries[1].fact(), Fact::MessageDelivered(d) if d.seat_id() == &late.seat_id)
         );
         replay_from_store(eng.store(), eng.validators()).unwrap();
-        eng.submit_answer(
+        eng.admit_answer(
             &c1,
             &l1,
-            BTreeMap::from([(String::from("ok"), ExactJson::Bool(true))]),
+            &BTreeMap::from([(String::from("ok"), ExactJson::Bool(true))]),
         )
+        .and_then(|admitted| eng.submit_answer(&l1, admitted))
         .unwrap();
         let after_close = eng
             .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
