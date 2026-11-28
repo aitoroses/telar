@@ -2,17 +2,22 @@
 mod tests {
     include!("common/mod.rs");
 
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::rc::Rc;
     use telar_core::case::{
         Engine, OpenCaseRequest, ReplayError, SendMessageRequest, replay_from_store,
     };
+    use telar_core::protocol::SchemaName;
     use telar_core::protocol::{
         CaseId, DataMap, ExactJson, InstallationSpec, MessageKindName, NonEmptyString,
         ProtocolName, RoleName, ValidatorRegistry,
     };
     use telar_core::seat::{SeatBinding, SeatId};
     use telar_core::trail::Fact;
-    use telar_core::world::{GateError, ManualClock, SendGate, SendInput, SendVerdict};
+    use telar_core::world::{
+        GateError, ManualClock, SendGate, SendInput, SendSubject, SendVerdict,
+    };
 
     #[derive(Clone, Copy)]
     enum HookMode {
@@ -46,6 +51,83 @@ mod tests {
         }
     }
 
+    fn gate_for(mode: HookMode) -> Option<Box<dyn SendGate>> {
+        match mode {
+            HookMode::Absent => None,
+            HookMode::Send => Some(Box::new(DenySecretGate)),
+        }
+    }
+
+    #[test]
+    fn a_declared_send_hook_without_a_gate_never_delivers() {
+        let fresh = |mode: HookMode, gate: Option<Box<dyn SendGate>>| {
+            Engine::new(
+                InstallationSpec::from_json(&spec_json(mode)).unwrap(),
+                TestStore::default(),
+                ManualClock::new(TimestampMs::new(10)),
+                ValidatorRegistry::new(),
+                gate,
+            )
+            .map(|_| ())
+            .map_err(|err| err.code())
+        };
+        assert_eq!(fresh(HookMode::Send, None), Err("SEND_GATE_REQUIRED"));
+        assert_eq!(
+            fresh(HookMode::Absent, Some(Box::new(DenySecretGate))),
+            Err("SEND_GATE_UNDECLARED")
+        );
+        assert_eq!(fresh(HookMode::Absent, None), Ok(()));
+        assert_eq!(fresh(HookMode::Send, gate_for(HookMode::Send)), Ok(()));
+    }
+
+    struct Recording(Rc<RefCell<Vec<SendInput>>>);
+
+    impl SendGate for Recording {
+        fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
+            self.0.borrow_mut().push(input.clone());
+            Ok(SendVerdict::Allow)
+        }
+    }
+
+    #[test]
+    fn a_draft_and_a_message_to_one_seat_give_the_hook_the_same_case_and_seat() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut eng = Engine::new(
+            InstallationSpec::from_json(&spec_json(HookMode::Send)).unwrap(),
+            TestStore::default(),
+            ManualClock::new(TimestampMs::new(10)),
+            ValidatorRegistry::new(),
+            Some(Box::new(Recording(Rc::clone(&seen)))),
+        )
+        .unwrap();
+        let c1 = eng
+            .open_case(&ProtocolName::new("p").unwrap(), DataMap::new())
+            .unwrap()
+            .case_id;
+        let w1 = eng
+            .bind_seat(RoleName::new("worker").unwrap(), SeatBinding::All)
+            .unwrap()
+            .seat_id;
+        let l1 = eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .unwrap()
+            .seat_id;
+        eng.send_message(note(c1.clone(), w1, "hello")).unwrap();
+        let shape = (SchemaName::new("ans").unwrap(), None);
+        let draft = eng
+            .draft_send_input(&c1, &l1, shape, String::from("{}"))
+            .unwrap();
+        assert_eq!(eng.decide_draft(&draft).unwrap(), SendVerdict::Allow);
+        let seen = seen.borrow();
+        let (message, drafted) = (&seen[0], &seen[1]);
+        assert!(matches!(message.subject, SendSubject::Message { .. }));
+        assert!(matches!(drafted.subject, SendSubject::Draft { .. }));
+        assert_eq!(
+            (&drafted.case, &drafted.seat, &drafted.to_role),
+            (&message.case, &message.seat, &message.to_role)
+        );
+    }
+
     struct Fixture {
         eng: Engine<TestStore, ManualClock>,
         c1: CaseId,
@@ -60,9 +142,9 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(10)),
             ValidatorRegistry::new(),
+            gate_for(mode),
         )
-        .unwrap()
-        .with_send_gate(Box::new(DenySecretGate));
+        .unwrap();
         let c1 = eng
             .open_case_with(OpenCaseRequest {
                 protocol: ProtocolName::new("p").unwrap(),
@@ -118,11 +200,21 @@ mod tests {
             matches!(late.entries[1].fact(), Fact::MessageDelivered(d) if d.seat_id() == &late.seat_id)
         );
         replay_from_store(eng.store(), eng.validators()).unwrap();
-        eng.submit_answer(
+        let mut dropped = TestStore {
+            artifacts: eng.store().artifacts.clone(),
+            entries: eng.store().entries.clone(),
+        };
+        dropped.entries.pop();
+        assert!(matches!(
+            replay_from_store(&dropped, eng.validators()),
+            Err(ReplayError::IncompleteBatchPendingDelivery { .. })
+        ));
+        eng.admit_answer(
             &c1,
             &l1,
-            BTreeMap::from([(String::from("ok"), ExactJson::Bool(true))]),
+            &BTreeMap::from([(String::from("ok"), ExactJson::Bool(true))]),
         )
+        .and_then(|admitted| eng.submit_answer(&l1, admitted))
         .unwrap();
         let after_close = eng
             .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)

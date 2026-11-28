@@ -4,11 +4,13 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
     use telar_core::case::replay_from_store;
+    use telar_core::protocol::NamespacedName;
     use telar_core::protocol::{
         CaseId, FactId, MessageKindName, Namespace, ProtocolName, RoleName, SchemaName,
         ValidatorRegistry,
     };
     use telar_core::seat::SeatId;
+    use telar_core::world::GateError;
     use telar_core::world::{
         AllowedCommand, CaseSummary, GrantIssuer, PowerKind, SeatSummary, SendInput, SendSubject,
         SendVerdict,
@@ -16,7 +18,7 @@ mod tests {
     use telar_powers::files::FilesPower;
     use telar_powers::process::ProcessPower;
     use telar_scenario::loader::load_scenario_from_str;
-    use telar_scenario::plugin::PluginSet;
+    use telar_scenario::plugin::{PluginSet, StdioSendGate};
     use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
     use telar_scratch::scratch;
     use telar_store::sqlite::SqliteTrailStore;
@@ -172,6 +174,27 @@ mod tests {
             RunOptions::in_memory(ValidatorRegistry::new()).with_plugins(Some(&bad_plugins)),
         );
         assert!(matches!(out, ScenarioOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn a_plugin_that_does_not_fill_the_send_hook_is_refused_before_any_call() {
+        let hook = NamespacedName::new("guild.send").unwrap();
+        let (power, cmds) = sh_plugin(
+            r#"printf '%s\n' '{"type":"declare","v":1,"name":"other","fills":["input:guild.other"]}'; cat >/dev/null"#,
+        );
+        let plugins = PluginSet::new(&power, cmds);
+        let refused = StdioSendGate::from_plugin_set(hook.clone(), &plugins).unwrap_err();
+        assert!(
+            matches!(refused, GateError::PluginRequired { .. }),
+            "{refused:?}"
+        );
+        let (none_power, _) = sh_plugin("true");
+        let unconfigured = PluginSet::new(&none_power, BTreeMap::new());
+        let missing = StdioSendGate::from_plugin_set(hook, &unconfigured).unwrap_err();
+        assert!(
+            matches!(missing, GateError::PluginRequired { .. }),
+            "{missing:?}"
+        );
     }
 
     fn message_vectors() -> Vec<(&'static str, SendInput)> {

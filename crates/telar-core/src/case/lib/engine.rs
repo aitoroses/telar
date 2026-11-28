@@ -1,7 +1,7 @@
 use super::answer::AdmittedAnswer;
-use super::delivery::build_message_send_input;
+use super::delivery::{build_message_send_input, build_send_input};
 use super::effects::{OpenDataProblem, PendingEffect, admit_external_open_data};
-use super::engine_ops::{run_send_message, run_submit_admitted_answer, run_submit_answer};
+use super::engine_ops::{run_admit_answer, run_send_message, run_submit_answer};
 use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use super::reducer::has_open_children;
 use super::{
@@ -11,8 +11,8 @@ use super::{
 };
 use crate::protocol::{
     BoundLimit, CaseId, CasesSpec, CheckId, DataMap, FieldProblems, InstallationSpec,
-    MessageKindName, NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName,
-    ValidatorRegistry,
+    MessageKindName, NamespacedName, NonEmptyString, ProtocolName, ProtocolSpec, RoleName,
+    SchemaName, StateName, ValidatorRegistry,
 };
 use crate::seat::{
     SeatBinding, SeatError, SeatId, SeatPhase, SeatRecord, SeatView, ValidatedSeatBinding,
@@ -22,7 +22,7 @@ use crate::trail::{
     InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, StepIndex, StoreError,
     TrailStore,
 };
-use crate::world::{AllowAll, Clock, SendGate, SendInput, SendVerdict, TimestampMs};
+use crate::world::{Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs};
 use core::fmt;
 use core::slice;
 use std::collections::BTreeMap;
@@ -129,6 +129,12 @@ pub enum EngineError {
     StepLoopLimit { case_id: String },
     #[error("send gate error: {message}")]
     SendGate { message: String },
+    #[error("send gate error: {0}")]
+    Gate(GateError),
+    #[error("hooks.send ({hook}) is declared but no send gate was given")]
+    SendGateRequired { hook: String },
+    #[error("a send gate was given but the spec declares no hooks.send")]
+    SendGateUndeclared,
 }
 
 impl EngineError {
@@ -197,7 +203,9 @@ impl EngineError {
             Self::InvalidMessage { .. } => "INVALID_MESSAGE",
             Self::InvalidCancel { .. } => "INVALID_CANCEL",
             Self::StepLoopLimit { .. } => "STEP_LOOP_LIMIT",
-            Self::SendGate { .. } => "SEND_GATE_ERROR",
+            Self::SendGate { .. } | Self::Gate(_) => "SEND_GATE_ERROR",
+            Self::SendGateRequired { .. } => "SEND_GATE_REQUIRED",
+            Self::SendGateUndeclared => "SEND_GATE_UNDECLARED",
         }
     }
 }
@@ -229,7 +237,7 @@ pub struct Engine<S: TrailStore, C: Clock> {
     store: S,
     clock: C,
     validators: ValidatorRegistry,
-    send_gate: Box<dyn SendGate>,
+    send_gate: Option<HookGate>,
     reducer: WorldReducer,
     next_case: u64,
     next_seat: u64,
@@ -261,7 +269,9 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         mut store: S,
         clock: C,
         validators: ValidatorRegistry,
+        send_gate: Option<Box<dyn SendGate>>,
     ) -> Result<Self, EngineError> {
+        let send_gate = pair_send_gate(spec.cases(), send_gate)?;
         let now = clock.now_utc_ms();
         let cases = spec.into_cases();
         store.put_spec_artifact(cases.cases_hash(), cases.canonical_cases_json(), now)?;
@@ -272,7 +282,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             store,
             clock,
             validators,
-            send_gate: Box::new(AllowAll),
+            send_gate,
             reducer,
             next_case: 1,
             next_seat: 1,
@@ -286,6 +296,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         store: S,
         clock: C,
         validators: ValidatorRegistry,
+        send_gate: impl FnOnce(Option<&NamespacedName>) -> Result<Option<Box<dyn SendGate>>, GateError>,
     ) -> Result<Self, EngineError> {
         let mut reducer = WorldReducer::new();
         load_replay_artifacts(&store, &mut reducer)?;
@@ -304,13 +315,15 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             reducer.verify_batch_complete(last)?;
         }
         let cases = active_cases_spec(&reducer, &entries)?;
+        let gate = send_gate(cases.hooks().send.as_ref()).map_err(EngineError::Gate)?;
+        let send_gate = pair_send_gate(&cases, gate)?;
         let counters = compute_next_counters(&entries);
         Ok(Self {
             cases,
             store,
             clock,
             validators,
-            send_gate: Box::new(AllowAll),
+            send_gate,
             reducer,
             next_case: counters.case,
             next_seat: counters.seat,
@@ -318,16 +331,6 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             next_fact: counters.fact,
             next_hook_step: counters.hook_step,
         })
-    }
-
-    #[must_use]
-    pub fn with_send_gate(mut self, send_gate: Box<dyn SendGate>) -> Self {
-        self.send_gate = send_gate;
-        self
-    }
-
-    pub fn set_send_gate(&mut self, send_gate: Box<dyn SendGate>) {
-        self.send_gate = send_gate;
     }
 
     #[must_use]
@@ -687,21 +690,51 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.commit_batch(staged)
     }
 
-    pub fn submit_answer(
-        &mut self,
+    pub fn draft_send_input(
+        &self,
         case_id: &CaseId,
         seat_id: &SeatId,
-        payload: DataMap,
-    ) -> Result<Vec<Entry>, EngineError> {
-        run_submit_answer(self, case_id, seat_id, payload)
+        (shape, variant): (SchemaName, Option<String>),
+        rendered: String,
+    ) -> Result<SendInput, EngineError> {
+        let table = self.reducer.table();
+        let role = table
+            .seats
+            .get(seat_id)
+            .map(|seat| seat.role().clone())
+            .ok_or_else(|| EngineError::UnknownSeat {
+                seat_id: seat_id.as_str().to_owned(),
+            })?;
+        let subject = SendSubject::Draft { shape, variant };
+        build_send_input(table, case_id, (seat_id, &role), subject, rendered).ok_or_else(|| {
+            EngineError::UnknownCase {
+                case_id: case_id.as_str().to_owned(),
+            }
+        })
     }
 
-    pub fn submit_admitted_answer(
+    pub fn decide_draft(&mut self, input: &SendInput) -> Result<SendVerdict, EngineError> {
+        match self.send_gate.as_mut() {
+            Some(HookGate { gate, .. }) => gate.decide(input).map_err(EngineError::Gate),
+            None => Ok(SendVerdict::Allow),
+        }
+    }
+
+    pub fn admit_answer(
+        &self,
+        case_id: &CaseId,
+        seat_id: &SeatId,
+        payload: &DataMap,
+    ) -> Result<AdmittedAnswer, EngineError> {
+        run_admit_answer(self, case_id, seat_id, payload)
+    }
+
+    pub fn submit_answer(
         &mut self,
         seat_id: &SeatId,
         admitted: AdmittedAnswer,
     ) -> Result<Vec<Entry>, EngineError> {
-        run_submit_admitted_answer(self, seat_id, admitted)
+        run_submit_answer(self, seat_id, admitted)
     }
 
     #[must_use]
@@ -915,15 +948,11 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         staged: &mut StagedBatch,
         input: &SendInput,
     ) -> Result<SendVerdict, EngineError> {
-        let Some(send_hook) = self.cases.hooks().send.clone() else {
+        let Some(HookGate { hook, gate }) = self.send_gate.as_mut() else {
             return Ok(SendVerdict::Allow);
         };
-        let verdict = self
-            .send_gate
-            .decide(input)
-            .map_err(|err| EngineError::SendGate {
-                message: err.to_string(),
-            })?;
+        let send_hook = hook.clone();
+        let verdict = gate.decide(input).map_err(EngineError::Gate)?;
         let digest = InputDigest::from_hook_args(&input.to_hook_args()).map_err(|err| {
             EngineError::SendGate {
                 message: err.to_string(),
@@ -1190,4 +1219,23 @@ fn compute_next_counters(entries: &[Entry]) -> NextCounters {
         }
     }
     next
+}
+
+struct HookGate {
+    hook: NamespacedName,
+    gate: Box<dyn SendGate>,
+}
+
+fn pair_send_gate(
+    cases: &CasesSpec,
+    gate: Option<Box<dyn SendGate>>,
+) -> Result<Option<HookGate>, EngineError> {
+    match (cases.hooks().send.clone(), gate) {
+        (Some(hook), Some(gate)) => Ok(Some(HookGate { hook, gate })),
+        (None, None) => Ok(None),
+        (Some(hook), None) => Err(EngineError::SendGateRequired {
+            hook: hook.to_string(),
+        }),
+        (None, Some(_)) => Err(EngineError::SendGateUndeclared),
+    }
 }
