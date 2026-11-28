@@ -1,5 +1,6 @@
 mod codec;
 
+use self::codec::decode_check_answer;
 pub use self::codec::{
     OpenDecl, StdioFrame, decode_wire_frame, encode_wire_frame, stdio_schema_value,
 };
@@ -8,7 +9,8 @@ use core::fmt;
 use core::time::Duration;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use telar_core::protocol::{Namespace, NamespacedName};
+use std::mem;
+use telar_core::protocol::{Namespace, NamespacedName, NonEmptyString};
 use telar_core::trail::{ExtensionObservation, ExtensionPoint, InputDigest, StepIndex};
 use telar_core::world::AllowedCommand;
 use telar_powers::process::{
@@ -29,6 +31,7 @@ pub enum PluginError {
     CallbackLimit { point: String },
     NotConfigured { namespace: String },
     Canonical { message: String },
+    Reported { code: String, message: String },
 }
 
 impl fmt::Display for PluginError {
@@ -62,6 +65,7 @@ impl fmt::Display for PluginError {
                 write!(f, "no plugin configured for namespace {namespace}")
             }
             Self::Canonical { message } => write!(f, "canonical_error: {message}"),
+            Self::Reported { code, message } => write!(f, "plugin_error: {code}: {message}"),
         }
     }
 }
@@ -72,11 +76,37 @@ impl From<ProcessError> for PluginError {
     }
 }
 
+enum Fill {
+    Input(ExtensionPoint),
+    Check(NamespacedName),
+}
+
+fn parse_fill(raw: &str, expected: &Namespace) -> Result<Fill, PluginError> {
+    let bad = |message: String| PluginError::BadDeclare { message };
+    let (fill, namespace) = if let Some(rest) = raw.strip_prefix("check:") {
+        let name = NamespacedName::new(rest).map_err(|err| bad(err.to_string()))?;
+        let namespace = name.namespace().clone();
+        (Fill::Check(name), namespace)
+    } else {
+        let point = ExtensionPoint::parse(raw).map_err(|err| bad(err.to_string()))?;
+        let namespace = point.namespace().clone();
+        (Fill::Input(point), namespace)
+    };
+    if &namespace == expected {
+        Ok(fill)
+    } else {
+        Err(bad(format!(
+            "fill {raw} outside granted namespace {expected}"
+        )))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredPlugin {
     namespace: Namespace,
     name: String,
     fills: BTreeSet<ExtensionPoint>,
+    check_fills: BTreeSet<NamespacedName>,
 }
 
 impl DeclaredPlugin {
@@ -118,22 +148,18 @@ impl DeclaredPlugin {
             }
         }
         let mut parsed_fills = BTreeSet::new();
-        for raw_point in fills {
-            let point =
-                ExtensionPoint::parse(&raw_point).map_err(|err| PluginError::BadDeclare {
-                    message: err.to_string(),
-                })?;
-            if point.namespace() != expected_namespace {
-                return Err(PluginError::BadDeclare {
-                    message: format!("fill {point} outside granted namespace {expected_namespace}"),
-                });
-            }
-            parsed_fills.insert(point);
+        let mut check_fills = BTreeSet::new();
+        for raw_point in &fills {
+            match parse_fill(raw_point, expected_namespace)? {
+                Fill::Input(point) => parsed_fills.insert(point),
+                Fill::Check(name) => check_fills.insert(name),
+            };
         }
         Ok(Self {
             namespace: expected_namespace.clone(),
             name,
             fills: parsed_fills,
+            check_fills,
         })
     }
 
@@ -150,6 +176,11 @@ impl DeclaredPlugin {
     #[must_use]
     pub const fn fills(&self) -> &BTreeSet<ExtensionPoint> {
         &self.fills
+    }
+
+    #[must_use]
+    pub const fn check_fills(&self) -> &BTreeSet<NamespacedName> {
+        &self.check_fills
     }
 
     pub fn begin_call(&self, id: String, point: ExtensionPoint) -> Result<ActiveCall, PluginError> {
@@ -241,18 +272,18 @@ fn decode_extensions_object(value: &Value) -> Result<BTreeMap<NamespacedName, Va
 }
 
 #[derive(Debug, Clone)]
-pub struct PluginSet<'a> {
-    process: &'a ProcessPower,
+pub struct PluginSet {
+    process: ProcessPower,
     commands: BTreeMap<Namespace, AllowedCommand>,
 }
 
-impl<'a> PluginSet<'a> {
+impl PluginSet {
     #[must_use]
-    pub const fn new(
-        process: &'a ProcessPower,
-        commands: BTreeMap<Namespace, AllowedCommand>,
-    ) -> Self {
-        Self { process, commands }
+    pub fn new(process: &ProcessPower, commands: BTreeMap<Namespace, AllowedCommand>) -> Self {
+        Self {
+            process: process.clone(),
+            commands,
+        }
     }
 
     #[must_use]
@@ -273,8 +304,8 @@ struct LivePlugin {
 }
 
 #[derive(Debug)]
-pub struct PluginHost<'a> {
-    set: Option<&'a PluginSet<'a>>,
+pub struct PluginHost {
+    set: Option<PluginSet>,
     live: BTreeMap<Namespace, LivePlugin>,
     call_timeout: Duration,
 }
@@ -287,11 +318,11 @@ impl fmt::Debug for LivePlugin {
     }
 }
 
-impl<'a> PluginHost<'a> {
+impl PluginHost {
     #[must_use]
-    pub const fn new(set: Option<&'a PluginSet<'a>>) -> Self {
+    pub fn new(set: Option<&PluginSet>) -> Self {
         Self {
-            set,
+            set: set.cloned(),
             live: BTreeMap::new(),
             call_timeout: DEFAULT_CALL_TIMEOUT,
         }
@@ -332,15 +363,56 @@ impl<'a> PluginHost<'a> {
         plugin
             .process
             .write_line_before(&encode_wire_frame(&call_frame)?, deadline)?;
-        let reply = read_reply_handling_callbacks(&mut plugin.process, active.point(), deadline)?;
+        let reply = read_reply_handling_callbacks(
+            &mut plugin.process,
+            &active.point().to_string(),
+            deadline,
+        )?;
         let name = plugin.declared.name().to_owned();
         let obs = active.accept_reply(reply, step_index, digest)?;
         Ok((name, obs))
     }
 
-    pub fn shutdown(self) -> Result<(), PluginError> {
+    pub fn check(
+        &mut self,
+        name: &NamespacedName,
+        args: &Value,
+    ) -> Result<CheckAnswer, PluginError> {
+        let ns = name.namespace().clone();
+        self.ensure_started(&ns)?;
+        let call_timeout = self.call_timeout;
+        let plugin = self
+            .live
+            .get_mut(&ns)
+            .ok_or_else(|| PluginError::NotConfigured {
+                namespace: ns.as_str().to_owned(),
+            })?;
+        let point = format!("check:{name}");
+        if !plugin.declared.check_fills().contains(name) {
+            return Err(PluginError::UnregisteredPoint {
+                point,
+                plugin: plugin.declared.name().to_owned(),
+            });
+        }
+        let id = format!("s-{}", plugin.next_call_id);
+        plugin.next_call_id = plugin.next_call_id.saturating_add(1);
+        let call = StdioFrame::Call {
+            id: id.clone(),
+            point: point.clone(),
+            args: Some(args.clone()),
+            wrap: None,
+        };
+        let deadline = CallDeadline::start(call_timeout);
+        plugin
+            .process
+            .write_line_before(&encode_wire_frame(&call)?, deadline)?;
+        let reply = read_reply_handling_callbacks(&mut plugin.process, &point, deadline)?;
+        decode_check_reply(&id, reply)
+    }
+
+    pub fn shutdown(&mut self) -> Result<(), PluginError> {
         let mut first_err: Option<PluginError> = None;
-        for (_, live) in self.live {
+        for (_, live) in mem::take(&mut self.live) {
             let err = match live.process.close_stdin_and_wait() {
                 Ok(shutdown) => check_trailing_stdout(shutdown.trailing_stdout()),
                 Err(err) => Some(PluginError::Process(err)),
@@ -356,9 +428,12 @@ impl<'a> PluginHost<'a> {
         if self.live.contains_key(ns) {
             return Ok(());
         }
-        let set = self.set.ok_or_else(|| PluginError::NotConfigured {
-            namespace: ns.as_str().to_owned(),
-        })?;
+        let set = self
+            .set
+            .as_ref()
+            .ok_or_else(|| PluginError::NotConfigured {
+                namespace: ns.as_str().to_owned(),
+            })?;
         let cmd = set
             .commands
             .get(ns)
@@ -383,6 +458,40 @@ impl<'a> PluginHost<'a> {
         );
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckAnswer {
+    pub holds: bool,
+    pub evidence: Option<NonEmptyString>,
+}
+
+fn decode_check_reply(call_id: &str, frame: StdioFrame) -> Result<CheckAnswer, PluginError> {
+    let invalid = |message: &str| PluginError::InvalidAnswer {
+        message: message.to_owned(),
+    };
+    let (id, value) = match frame {
+        StdioFrame::Answer { id, value } => (id, value),
+        StdioFrame::Error { id, code, message } if id == call_id => {
+            return Err(PluginError::Reported { code, message });
+        }
+        StdioFrame::Error { id, .. } => {
+            return Err(PluginError::CallIdMismatch {
+                expected: call_id.to_owned(),
+                actual: id,
+            });
+        }
+        StdioFrame::Declare { .. } | StdioFrame::Call { .. } => {
+            return Err(invalid("expected answer or error reply"));
+        }
+    };
+    if id != call_id {
+        return Err(PluginError::CallIdMismatch {
+            expected: call_id.to_owned(),
+            actual: id,
+        });
+    }
+    decode_check_answer(&value).map_err(|msg| invalid(&msg))
 }
 
 fn check_trailing_stdout(lines: &[String]) -> Option<PluginError> {
@@ -429,7 +538,7 @@ fn build_call_frame(
 
 fn read_reply_handling_callbacks(
     proc_handle: &mut GrantedStdioProcess,
-    active_point: &ExtensionPoint,
+    active_point: &str,
     deadline: CallDeadline,
 ) -> Result<StdioFrame, PluginError> {
     for _ in 0..MAX_CALLBACKS_PER_CALL {
@@ -453,7 +562,7 @@ fn read_reply_handling_callbacks(
         }
     }
     Err(PluginError::CallbackLimit {
-        point: active_point.to_string(),
+        point: active_point.to_owned(),
     })
 }
 

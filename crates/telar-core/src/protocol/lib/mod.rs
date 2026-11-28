@@ -1,6 +1,8 @@
 mod admit;
+mod admit_computed;
 mod admit_verify;
 mod admit_wire;
+mod computed;
 mod ids;
 mod instructions;
 mod jcs;
@@ -11,10 +13,14 @@ mod spec;
 mod template;
 
 pub use self::admit::spec_schema_value;
+pub use self::computed::{
+    CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel,
+};
 pub use self::ids::{
     ActionId, BoundName, CaseId, CasesHash, CheckId, ClassName, FieldName, HashError, IdError,
-    MessageKindName, Namespace, NamespacedName, NonEmptyString, ProtocolName, RoleName, RosterHash,
-    SchemaName, Sha256Hex, SpecHash, StateName, StepName, ValidatorId, is_identifier,
+    LabelKey, LabelValue, MessageKindName, Namespace, NamespacedName, NonEmptyString, ProtocolName,
+    RoleName, RosterHash, SchemaName, Sha256Hex, SpecHash, StateName, StepName, ValidatorId,
+    is_identifier,
 };
 pub use self::instructions::{FieldInstruction, Instructions, Limits, build_instructions};
 pub use self::jcs::{

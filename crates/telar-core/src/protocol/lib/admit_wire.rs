@@ -1,6 +1,7 @@
+use super::computed::{CauseField, RoleSeatLabels, SeatField, SeatLabel};
 use super::ids::{
-    ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, MessageKindName, ProtocolName,
-    RoleName, RosterHash, SchemaName, StateName, StepName,
+    ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, LabelKey, LabelValue,
+    MessageKindName, ProtocolName, RoleName, RosterHash, SchemaName, StateName, StepName,
 };
 use super::jcs::{ExactJson, JsonInteger};
 use super::schema::{TypeSchema, decode_type_schema};
@@ -18,6 +19,39 @@ use std::collections::{BTreeMap, BTreeSet};
 
 fn map_views(raw: BTreeMap<RoleName, RawViewPolicy>) -> BTreeMap<RoleName, ViewPolicy> {
     BTreeMap::from_iter(raw.into_iter().map(|(k, v)| (k, convert_view_policy(&v))))
+}
+
+type RoleDecls = (
+    BTreeMap<RoleName, ViewPolicy>,
+    BTreeMap<RoleName, RoleSeatLabels>,
+);
+
+fn map_roles(raw: BTreeMap<RoleName, RawRoleDecl>) -> RoleDecls {
+    let mut views = BTreeMap::new();
+    let mut labels = BTreeMap::new();
+    for (role, decl) in raw {
+        let view = convert_view_policy(&RawViewPolicy {
+            view: decl.view,
+            include_predecessor: decl.include_predecessor,
+        });
+        let set = decl
+            .seat_labels
+            .into_iter()
+            .map(|(key, values)| (key, values.into_iter().collect::<BTreeSet<_>>()))
+            .collect();
+        views.insert(role.clone(), view);
+        labels.insert(role, RoleSeatLabels::new(set));
+    }
+    (views, labels)
+}
+
+fn convert_seat_label(raw: RawSeatLabel, path: &str) -> Result<SeatLabel, SpecProblem> {
+    SeatLabel::new(raw.key, raw.values.into_iter().collect()).ok_or_else(|| {
+        wire_err(
+            &format!("{path}.values"),
+            "seatLabel needs at least one value",
+        )
+    })
 }
 
 type MapRes<K, V> = Result<BTreeMap<K, V>, Vec<SpecProblem>>;
@@ -43,7 +77,7 @@ pub(super) struct RawSpec {
     #[serde(rename = "schemas")]
     _schemas: IgnoredAny,
     classes: BTreeMap<ClassName, ClassDecl>,
-    roles: BTreeMap<RoleName, RawViewPolicy>,
+    roles: BTreeMap<RoleName, RawRoleDecl>,
     checks: BTreeMap<CheckId, CheckDecl>,
     actions: BTreeMap<ActionId, ActionDecl>,
     messages: BTreeMap<MessageKindName, MessageDecl>,
@@ -64,9 +98,27 @@ struct RawViewPolicy {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawRoleDecl {
+    view: ViewKind,
+    #[serde(default)]
+    include_predecessor: bool,
+    #[serde(default)]
+    seat_labels: BTreeMap<LabelKey, Vec<LabelValue>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeatLabel {
+    key: LabelKey,
+    values: Vec<LabelValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawEngineManagedFieldPolicy {
     #[serde(rename = "default")]
     _default: Option<IgnoredAny>,
+    digest_of: Option<FieldName>,
     #[serde(rename = "byField")]
     _by_field: Option<IgnoredAny>,
     from_predecessor: Option<FieldName>,
@@ -144,6 +196,7 @@ enum RawNeed {
         roles: Vec<RoleName>,
         shape: SchemaName,
         variants: Option<Vec<String>>,
+        seat_label: Option<RawSeatLabel>,
     },
     Authorization {
         class: Option<ClassName>,
@@ -232,11 +285,13 @@ pub(super) fn convert_raw_spec(
     let protocols = try_map(raw.protocols, |k, v| {
         convert_protocol(k, v, exact_protos.and_then(|p| p.get(k.as_str())))
     })?;
+    let (roles, role_seat_labels) = map_roles(raw.roles);
     let cases = CasesSpec::from_parts(CasesSpecParts {
         name: raw.name,
         governed_by: raw.governed_by,
         schemas,
-        roles: map_views(raw.roles),
+        roles,
+        role_seat_labels,
         classes: raw.classes,
         checks: raw.checks,
         actions: raw.actions,
@@ -303,6 +358,7 @@ fn convert_protocol(
         bounds,
         steps,
         role_answer_shapes: BTreeMap::new(),
+        deciding_states: BTreeSet::new(),
         linked_bounds: BTreeSet::new(),
     })
 }
@@ -319,7 +375,12 @@ fn convert_managed_fields(
     for (k, policy) in raw {
         let fpath = format!("{ppath}.engineManagedFields.{k}");
         let exact_f = exact_managed.and_then(|m| m.get(&k));
-        let source = convert_managed_source(policy.from_predecessor, exact_f, &fpath)?;
+        let source = match policy.digest_of {
+            Some(field) => {
+                convert_digest_of(field, policy.from_predecessor.as_ref(), exact_f, &fpath)?
+            }
+            None => convert_managed_source(policy.from_predecessor, exact_f, &fpath)?,
+        };
         out.insert(
             k,
             EngineManagedFieldPolicy {
@@ -329,6 +390,22 @@ fn convert_managed_fields(
         );
     }
     Ok(out)
+}
+
+fn convert_digest_of(
+    field: FieldName,
+    from_pred: Option<&FieldName>,
+    exact_f: Option<&ExactJson>,
+    fpath: &str,
+) -> Result<ManagedFieldSource, SpecProblem> {
+    let other = exact_f.is_some_and(|f| f.get("default").is_some() || f.get("byField").is_some());
+    if other || from_pred.is_some() {
+        return Err(wire_err(
+            fpath,
+            "digestOf excludes default, byField and fromPredecessor",
+        ));
+    }
+    Ok(ManagedFieldSource::DigestOf(field))
 }
 
 fn convert_managed_source(
@@ -513,6 +590,19 @@ fn parse_arg_value(exact: &ExactJson, path: &str) -> Result<ArgValue, SpecProble
     if let Some(a) = obj.get("$answer").and_then(ExactJson::as_str) {
         return Ok(ArgValue::Answer(a.to_owned()));
     }
+    if let Some(field) = obj.get("$seat") {
+        return match field.as_str() {
+            Some("id") => Ok(ArgValue::Seat(SeatField::Id)),
+            Some("role") => Ok(ArgValue::Seat(SeatField::Role)),
+            _ => Err(wire_err(path, "$seat must be \"id\" or \"role\"")),
+        };
+    }
+    if let Some(field) = obj.get("$cause") {
+        return match field.as_str() {
+            Some("fact") => Ok(ArgValue::Cause(CauseField::Fact)),
+            _ => Err(wire_err(path, "$cause must be \"fact\"")),
+        };
+    }
     obj.get("$literal")
         .map(|lit| ArgValue::Literal(lit.clone()))
         .ok_or_else(|| wire_err(path, "invalid arg value"))
@@ -563,10 +653,14 @@ fn convert_need(
             roles,
             shape,
             variants,
+            seat_label,
         } => Ok(NeedSpec::Answer {
             roles,
             shape,
             variants,
+            seat_label: seat_label
+                .map(|raw| convert_seat_label(raw, &format!("{npath}.seatLabel")))
+                .transpose()?,
         }),
         RawNeed::Authorization {
             class,
