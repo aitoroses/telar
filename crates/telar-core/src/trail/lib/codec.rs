@@ -3,25 +3,32 @@ use super::{
     OpenOrigin, TrailError, check_allowed_fields, malformed, opt_str, req_data_map, req_str,
 };
 use crate::protocol::{
-    BoundKey, BoundLimit, BoundName, CaseId, ClassName, DataMap, MessageKindName, NonEmptyString,
-    ProtocolName, RecordMode, RoleName, StepName,
+    BoundKey, BoundLimit, BoundName, CaseId, ClassName, DataMap, ExactJson, JsonInteger,
+    JsonNumber, MessageKindName, NonEmptyString, ProtocolName, RecordMode, RoleName, StepName,
 };
 use crate::seat::{SeatBinding, SeatId};
 use core::fmt::Display;
-use serde::Deserialize;
-use serde_json::{Map, Value, from_value, json};
+use std::collections::BTreeMap;
 
-#[derive(Deserialize)]
-#[serde(tag = "_tag", deny_unknown_fields)]
-enum StoredBoundResolution {
-    Hold { rationale: NonEmptyString },
-    Abort { reason: NonEmptyString },
+macro_rules! ex {
+    ($($k:expr => $v:expr),* $(,)?) => {
+        ExactJson::Object(BTreeMap::from([$(($k.to_owned(), $v)),*]))
+    };
+}
+
+fn s(v: &str) -> ExactJson {
+    ExactJson::String(v.to_owned())
 }
 
 #[derive(Clone, Copy)]
-struct Obj<'a>(&'a Map<String, Value>, &'a str);
+struct Obj<'a>(&'a BTreeMap<String, ExactJson>, &'a str);
 
 impl<'a> Obj<'a> {
+    fn from(val: &'a ExactJson, kind: &'a str, what: &str) -> Result<Self, TrailError> {
+        val.as_object()
+            .map(|m| Self(m, kind))
+            .ok_or_else(|| malformed(kind, format!("{what} must be an object")))
+    }
     fn allow(self, keys: &[&str]) -> Result<(), TrailError> {
         check_allowed_fields(self.0, keys, self.1)
     }
@@ -30,42 +37,44 @@ impl<'a> Obj<'a> {
     }
     fn id<T, E: Display>(
         self,
-        key: &str,
+        k: &str,
         f: impl FnOnce(&'a str) -> Result<T, E>,
     ) -> Result<T, TrailError> {
-        f(self.str(key)?).map_err(|e| malformed(self.1, e.to_string()))
+        f(self.str(k)?).map_err(|e| malformed(self.1, e.to_string()))
     }
     fn opt<T, E: Display>(
         self,
-        key: &str,
+        k: &str,
         f: impl FnOnce(&'a str) -> Result<T, E>,
     ) -> Result<Option<T>, TrailError> {
-        opt_str(self.0, key, self.1)?
-            .map(|s| f(s).map_err(|e| malformed(self.1, e.to_string())))
+        opt_str(self.0, k, self.1)?
+            .map(|v| f(v).map_err(|e| malformed(self.1, e.to_string())))
             .transpose()
     }
-    fn obj(self, key: &str) -> Result<Self, TrailError> {
-        let m = self.0.get(key).and_then(Value::as_object);
-        m.map(|v| Self(v, self.1))
-            .ok_or_else(|| malformed(self.1, format!("missing object field {key}")))
+    fn obj(self, k: &str) -> Result<Self, TrailError> {
+        self.0
+            .get(k)
+            .and_then(ExactJson::as_object)
+            .map(|v| Self(v, self.1))
+            .ok_or_else(|| malformed(self.1, format!("missing object field {k}")))
     }
-    fn map(self, key: &str) -> Result<DataMap, TrailError> {
-        req_data_map(self.0, key, self.1)
+    fn map(self, k: &str) -> Result<DataMap, TrailError> {
+        req_data_map(self.0, k, self.1)
     }
-    fn pick<T: Copy>(self, key: &str, pairs: &[(&str, T)]) -> Result<T, TrailError> {
-        let s = self.str(key)?;
-        pairs
-            .iter()
-            .find_map(|&(k, v)| (k == s).then_some(v))
-            .ok_or_else(|| malformed(self.1, format!("unknown {key} {s:?}")))
+    fn pick<T: Copy>(self, k: &str, a: (&str, T), b: (&str, T)) -> Result<T, TrailError> {
+        match self.str(k)? {
+            v if v == a.0 => Ok(a.1),
+            v if v == b.0 => Ok(b.1),
+            v => Err(malformed(self.1, format!("unknown {k} {v:?}"))),
+        }
     }
     fn kind_id<T, E: Display>(
         self,
-        key: &str,
+        k: &str,
         f: impl FnOnce(&'a str) -> Result<T, E>,
     ) -> Result<T, TrailError> {
-        self.allow(&["kind", key])?;
-        self.id(key, f)
+        self.allow(&["kind", k])?;
+        self.id(k, f)
     }
     fn bound_key(self) -> Result<BoundKey, TrailError> {
         let b = self.obj("bound")?;
@@ -77,48 +86,52 @@ impl<'a> Obj<'a> {
     }
 }
 
-pub(super) fn parse_bound_resolution(value: &Value) -> Result<BoundResolution, TrailError> {
-    let raw: StoredBoundResolution =
-        from_value(value.clone()).map_err(|e| malformed("bound-resolution", e.to_string()))?;
-    Ok(match raw {
-        StoredBoundResolution::Hold { rationale } => BoundResolution::Hold { rationale },
-        StoredBoundResolution::Abort { reason } => BoundResolution::Abort { reason },
-    })
+pub(super) fn parse_bound_resolution(value: &ExactJson) -> Result<BoundResolution, TrailError> {
+    let o = Obj::from(value, "bound-resolution", "bound resolution")?;
+    match o.str("_tag")? {
+        "Hold" => o.allow(&["_tag", "rationale"]).and_then(|()| {
+            Ok(BoundResolution::Hold {
+                rationale: o.id("rationale", NonEmptyString::new)?,
+            })
+        }),
+        "Abort" => o.allow(&["_tag", "reason"]).and_then(|()| {
+            Ok(BoundResolution::Abort {
+                reason: o.id("reason", NonEmptyString::new)?,
+            })
+        }),
+        other => Err(malformed(o.1, format!("unknown resolution tag {other:?}"))),
+    }
 }
 
 pub(super) fn parse_open_origin(
-    raw: Option<&Value>,
+    raw: Option<&ExactJson>,
     parent: Option<&CaseId>,
 ) -> Result<OpenOrigin, TrailError> {
-    const K: &str = "case-opened";
     let Some(val) = raw else {
         return Ok(OpenOrigin::External);
     };
-    let o = val
-        .as_object()
-        .map(|m| Obj(m, K))
-        .ok_or_else(|| malformed(K, "origin must be an object"))?;
+    let o = Obj::from(val, "case-opened", "origin")?;
     match o.str("kind")? {
-        "external" => {
-            o.allow(&["kind"])?;
-            Ok(OpenOrigin::External)
-        }
+        "external" => o.allow(&["kind"]).map(|()| OpenOrigin::External),
         "child-effect" => {
             o.allow(&["kind", "parent_case_id", "parent_step"])?;
             let pid = o.id("parent_case_id", CaseId::new)?;
             if parent != Some(&pid) {
-                return Err(malformed(K, "child-effect origin must match parent"));
+                return Err(malformed(o.1, "child-effect origin must match parent"));
             }
             Ok(OpenOrigin::ChildEffect {
                 parent_case_id: pid,
                 parent_step: o.id("parent_step", StepName::new)?,
             })
         }
-        other => Err(malformed(K, format!("unknown origin kind {other:?}"))),
+        other => Err(malformed(o.1, format!("unknown origin kind {other:?}"))),
     }
 }
 
-pub(super) fn parse_t5a_fact(kind: &str, obj: &Map<String, Value>) -> Result<Fact, TrailError> {
+pub(super) fn parse_t5a_fact(
+    kind: &str,
+    obj: &BTreeMap<String, ExactJson>,
+) -> Result<Fact, TrailError> {
     let o = Obj(obj, kind);
     match kind {
         "seat-bound" => parse_seat_bound(o),
@@ -132,7 +145,7 @@ pub(super) fn parse_t5a_fact(kind: &str, obj: &Map<String, Value>) -> Result<Fac
             o.allow(&["role", "available", "reason"])?;
             let available = obj
                 .get("available")
-                .and_then(Value::as_bool)
+                .and_then(ExactJson::as_bool)
                 .ok_or_else(|| malformed(kind, "missing bool available"))?;
             Ok(Fact::RoleAvailabilityChanged {
                 role: o.id("role", RoleName::new)?,
@@ -181,10 +194,7 @@ fn parse_seat_bound(o: Obj<'_>) -> Result<Fact, TrailError> {
         "scope" => SeatBinding::Scope {
             scope: b.kind_id("scope", NonEmptyString::new)?,
         },
-        "all" => {
-            b.allow(&["kind"])?;
-            SeatBinding::All
-        }
+        "all" => b.allow(&["kind"]).map(|()| SeatBinding::All)?,
         other => return Err(malformed(o.1, format!("unknown binding kind {other:?}"))),
     };
     Ok(Fact::SeatBound {
@@ -232,213 +242,214 @@ fn parse_case_data(o: Obj<'_>) -> Result<Fact, TrailError> {
     if field.is_empty() {
         return Err(malformed(o.1, "field must not be empty"));
     }
-    let pairs = &[("set", RecordMode::Set), ("append", RecordMode::Append)];
-    let value =
-        o.0.get("value")
-            .cloned()
-            .ok_or_else(|| malformed(o.1, "missing value"))?;
+    let val = o.0.get("value").cloned();
     Ok(Fact::CaseDataRecorded {
         case_id: o.id("case_id", CaseId::new)?,
         field: field.to_owned(),
-        mode: o.pick("mode", pairs)?,
-        value,
+        mode: o.pick(
+            "mode",
+            ("set", RecordMode::Set),
+            ("append", RecordMode::Append),
+        )?,
+        value: val.ok_or_else(|| malformed(o.1, "missing value"))?,
     })
 }
 
 fn parse_bound_limit(o: Obj<'_>) -> Result<Fact, TrailError> {
     o.allow(&["case_id", "bound", "step", "limit", "owner_role"])?;
-    let limit =
+    let lim =
         o.0.get("limit")
-            .and_then(Value::as_u64)
-            .and_then(BoundLimit::new);
+            .and_then(JsonInteger::from_exact)
+            .and_then(BoundLimit::from_json_integer)
+            .ok_or_else(|| malformed(o.1, "limit must be a positive safe integer"))?;
     Ok(Fact::BoundLimitReached {
         case_id: o.id("case_id", CaseId::new)?,
         bound: o.bound_key()?,
         step: o.id("step", StepName::new)?,
-        limit: limit.ok_or_else(|| malformed(o.1, "limit must be a positive safe integer"))?,
+        limit: lim,
         owner_role: o.id("owner_role", RoleName::new)?,
     })
 }
 
 fn parse_bound_resolved(o: Obj<'_>) -> Result<Fact, TrailError> {
     o.allow(&["case_id", "bound", "step", "resolution", "note"])?;
-    let p = &[
-        ("hold", BoundResolutionKind::Hold),
-        ("abort", BoundResolutionKind::Abort),
-    ];
     Ok(Fact::BoundResolved {
         case_id: o.id("case_id", CaseId::new)?,
         bound: o.bound_key()?,
         step: o.id("step", StepName::new)?,
-        resolution: o.pick("resolution", p)?,
+        resolution: o.pick(
+            "resolution",
+            ("hold", BoundResolutionKind::Hold),
+            ("abort", BoundResolutionKind::Abort),
+        )?,
         note: o.id("note", NonEmptyString::new)?,
     })
 }
 
 fn parse_child_ended(o: Obj<'_>) -> Result<Fact, TrailError> {
     o.allow(&["parent_case_id", "child_case_id", "protocol", "outcome"])?;
-    let pairs = &[
-        ("closed", ChildEndOutcome::Closed),
-        ("cancelled", ChildEndOutcome::Cancelled),
-    ];
     Ok(Fact::ChildEnded {
         parent_case_id: o.id("parent_case_id", CaseId::new)?,
         child_case_id: o.id("child_case_id", CaseId::new)?,
         protocol: o.id("protocol", ProtocolName::new)?,
-        outcome: o.pick("outcome", pairs)?,
+        outcome: o.pick(
+            "outcome",
+            ("closed", ChildEndOutcome::Closed),
+            ("cancelled", ChildEndOutcome::Cancelled),
+        )?,
     })
 }
 
-fn with_opt(mut v: Value, key: &str, opt: Option<&str>) -> Value {
-    if let (Some(s), Some(obj)) = (opt, v.as_object_mut()) {
-        obj.insert(key.to_owned(), Value::String(s.to_owned()));
+pub(super) fn payload_pair(k1: &str, v1: &str, k2: &str, v2: &str) -> ExactJson {
+    ex!(k1 => s(v1), k2 => s(v2))
+}
+
+pub(super) fn encode_open_origin(origin: &OpenOrigin) -> ExactJson {
+    match origin {
+        OpenOrigin::External => ex!("kind" => s("external")),
+        OpenOrigin::ChildEffect {
+            parent_case_id: p,
+            parent_step: st,
+        } => {
+            ex!("kind" => s("child-effect"), "parent_case_id" => s(p.as_str()), "parent_step" => s(st.as_str()))
+        }
+    }
+}
+
+fn with_opt(mut v: ExactJson, key: &str, opt: Option<&str>) -> ExactJson {
+    if let (Some(val), ExactJson::Object(obj)) = (opt, &mut v) {
+        obj.insert(key.to_owned(), s(val));
     }
     v
 }
 
-fn enc_bound(bound: &BoundKey) -> Value {
+fn enc_bound(bound: &BoundKey) -> ExactJson {
     match bound {
-        BoundKey::Inline(step) => json!({ "kind": "inline", "step": step.as_str() }),
-        BoundKey::Shared(name) => json!({ "kind": "shared", "name": name.as_str() }),
+        BoundKey::Inline(st) => payload_pair("kind", "inline", "step", st.as_str()),
+        BoundKey::Shared(n) => payload_pair("kind", "shared", "name", n.as_str()),
     }
 }
 
-fn enc_binding(binding: &SeatBinding) -> Value {
+fn enc_binding(binding: &SeatBinding) -> ExactJson {
     match binding {
-        SeatBinding::Case { case_id } => json!({ "kind": "case", "case_id": case_id.as_str() }),
-        SeatBinding::Scope { scope } => json!({ "kind": "scope", "scope": scope.as_str() }),
-        SeatBinding::All => json!({ "kind": "all" }),
+        SeatBinding::Case { case_id } => payload_pair("kind", "case", "case_id", case_id.as_str()),
+        SeatBinding::Scope { scope } => payload_pair("kind", "scope", "scope", scope.as_str()),
+        SeatBinding::All => ex!("kind" => s("all")),
     }
 }
 
-pub(super) fn encode_message(fact: &Fact) -> Value {
-    let Fact::MessageRecorded {
-        case_id,
-        origin,
-        from_role,
-        to_role,
-        message_kind,
-        payload,
-        rendered,
+pub(super) fn encode_t5a_payload(fact: &Fact) -> ExactJson {
+    if let Fact::SeatBound {
+        seat_id: sid,
+        role: r,
+        binding,
     } = fact
-    else {
-        return Value::Null;
-    };
-    let orig = match origin {
-        MessageOrigin::DirectSeat { from_seat } => {
-            json!({ "kind": "direct-seat", "from_seat": from_seat.as_str() })
-        }
-        MessageOrigin::StepEffect { step } => {
-            json!({ "kind": "step-effect", "step": step.as_str() })
-        }
-    };
-    with_opt(
-        json!({ "case_id": case_id.as_str(), "origin": orig, "to_role": to_role.as_str(), "message_kind": message_kind.as_str(), "payload": payload, "rendered": rendered }),
-        "from_role",
-        from_role.as_ref().map(RoleName::as_str),
-    )
+    {
+        return ex!("seat_id" => s(sid.as_str()), "role" => s(r.as_str()), "binding" => enc_binding(binding));
+    }
+    if let Fact::SeatClosed { seat_id: sid } = fact {
+        return ex!("seat_id" => s(sid.as_str()));
+    }
+    if let Fact::RoleAvailabilityChanged {
+        role: r,
+        available: a,
+        reason,
+    } = fact
+    {
+        let base = ex!("role" => s(r.as_str()), "available" => ExactJson::Bool(*a));
+        return with_opt(base, "reason", reason.as_ref().map(NonEmptyString::as_str));
+    }
+    if let Fact::AnswerRecorded {
+        case_id: c,
+        seat_id: sid,
+        role: r,
+        shape: sh,
+        payload,
+    } = fact
+    {
+        return ex!("case_id" => s(c.as_str()), "seat_id" => s(sid.as_str()), "role" => s(r.as_str()), "shape" => s(sh.as_str()), "payload" => ExactJson::Object(payload.clone()));
+    }
+    if let Fact::AuthorizationRecorded {
+        case_id: c,
+        class: cl,
+        by_seat: bs,
+        by_role: br,
+        on_behalf_of: ob,
+    } = fact
+    {
+        let base = ex!("case_id" => s(c.as_str()), "class" => s(cl.as_str()), "by_seat" => s(bs.as_str()), "by_role" => s(br.as_str()));
+        return with_opt(base, "on_behalf_of", ob.as_ref().map(RoleName::as_str));
+    }
+    encode_msg_or_state(fact)
 }
 
-pub(super) fn encode_seat_or_decision(fact: &Fact) -> Value {
-    match fact {
-        Fact::SeatBound {
-            seat_id,
-            role,
-            binding,
-        } => {
-            json!({ "seat_id": seat_id.as_str(), "role": role.as_str(), "binding": enc_binding(binding) })
-        }
-        Fact::SeatClosed { seat_id } => json!({ "seat_id": seat_id.as_str() }),
-        Fact::RoleAvailabilityChanged {
-            role,
-            available,
-            reason,
-        } => with_opt(
-            json!({ "role": role.as_str(), "available": available }),
-            "reason",
-            reason.as_ref().map(NonEmptyString::as_str),
-        ),
-        Fact::AnswerRecorded {
-            case_id,
-            seat_id,
-            role,
-            shape,
-            payload,
-        } => {
-            json!({ "case_id": case_id.as_str(), "seat_id": seat_id.as_str(), "role": role.as_str(), "shape": shape.as_str(), "payload": payload })
-        }
-        Fact::AuthorizationRecorded {
-            case_id,
-            class,
-            by_seat,
-            by_role,
-            on_behalf_of,
-        } => with_opt(
-            json!({ "case_id": case_id.as_str(), "class": class.as_str(), "by_seat": by_seat.as_str(), "by_role": by_role.as_str() }),
-            "on_behalf_of",
-            on_behalf_of.as_ref().map(RoleName::as_str),
-        ),
-        Fact::CaseOpened { .. }
-        | Fact::CheckObserved { .. }
-        | Fact::StepTaken { .. }
-        | Fact::CaseClosed { .. }
-        | Fact::CaseCancelled { .. }
-        | Fact::MessageRecorded { .. }
-        | Fact::CaseDataRecorded { .. }
-        | Fact::BoundLimitReached { .. }
-        | Fact::BoundResolved { .. }
-        | Fact::ChildEnded { .. } => Value::Null,
+fn encode_msg_or_state(fact: &Fact) -> ExactJson {
+    if let Fact::MessageRecorded {
+        case_id: c,
+        origin,
+        from_role: fr,
+        to_role: tr,
+        message_kind: mk,
+        payload,
+        rendered: rd,
+    } = fact
+    {
+        let orig = match origin {
+            MessageOrigin::DirectSeat { from_seat: f } => {
+                payload_pair("kind", "direct-seat", "from_seat", f.as_str())
+            }
+            MessageOrigin::StepEffect { step: st } => {
+                payload_pair("kind", "step-effect", "step", st.as_str())
+            }
+        };
+        let base = ex!("case_id" => s(c.as_str()), "origin" => orig, "to_role" => s(tr.as_str()), "message_kind" => s(mk.as_str()), "payload" => ExactJson::Object(payload.clone()), "rendered" => s(rd));
+        return with_opt(base, "from_role", fr.as_ref().map(RoleName::as_str));
     }
+    encode_data_or_bound(fact)
 }
 
-pub(super) fn encode_data_or_bound(fact: &Fact) -> Value {
-    match fact {
-        Fact::CaseDataRecorded {
-            case_id,
-            field,
-            mode,
-            value,
-        } => json!({
-            "case_id": case_id.as_str(), "field": field,
-            "mode": match mode { RecordMode::Set => "set", RecordMode::Append => "append" },
-            "value": value,
-        }),
-        Fact::BoundLimitReached {
-            case_id,
-            bound,
-            step,
-            limit,
-            owner_role,
-        } => {
-            json!({ "case_id": case_id.as_str(), "bound": enc_bound(bound), "step": step.as_str(), "limit": limit.get(), "owner_role": owner_role.as_str() })
-        }
-        Fact::BoundResolved {
-            case_id,
-            bound,
-            step,
-            resolution,
-            note,
-        } => {
-            json!({ "case_id": case_id.as_str(), "bound": enc_bound(bound), "step": step.as_str(), "resolution": resolution.as_str(), "note": note.as_str() })
-        }
-        Fact::ChildEnded {
-            parent_case_id,
-            child_case_id,
-            protocol,
-            outcome,
-        } => {
-            json!({ "parent_case_id": parent_case_id.as_str(), "child_case_id": child_case_id.as_str(), "protocol": protocol.as_str(), "outcome": outcome.as_str() })
-        }
-        Fact::CaseOpened { .. }
-        | Fact::CheckObserved { .. }
-        | Fact::StepTaken { .. }
-        | Fact::CaseClosed { .. }
-        | Fact::CaseCancelled { .. }
-        | Fact::SeatBound { .. }
-        | Fact::SeatClosed { .. }
-        | Fact::RoleAvailabilityChanged { .. }
-        | Fact::AnswerRecorded { .. }
-        | Fact::AuthorizationRecorded { .. }
-        | Fact::MessageRecorded { .. } => Value::Null,
+fn encode_data_or_bound(fact: &Fact) -> ExactJson {
+    if let Fact::CaseDataRecorded {
+        case_id: c,
+        field: f,
+        mode,
+        value,
+    } = fact
+    {
+        let m = match mode {
+            RecordMode::Set => "set",
+            RecordMode::Append => "append",
+        };
+        return ex!("case_id" => s(c.as_str()), "field" => s(f), "mode" => s(m), "value" => value.clone());
     }
+    if let Fact::BoundLimitReached {
+        case_id: c,
+        bound,
+        step: st,
+        limit,
+        owner_role: o,
+    } = fact
+    {
+        return ex!("case_id" => s(c.as_str()), "bound" => enc_bound(bound), "step" => s(st.as_str()), "limit" => ExactJson::Number(JsonNumber::from_u64(limit.get())), "owner_role" => s(o.as_str()));
+    }
+    if let Fact::BoundResolved {
+        case_id: c,
+        bound,
+        step: st,
+        resolution: r,
+        note: n,
+    } = fact
+    {
+        return ex!("case_id" => s(c.as_str()), "bound" => enc_bound(bound), "step" => s(st.as_str()), "resolution" => s(r.as_str()), "note" => s(n.as_str()));
+    }
+    if let Fact::ChildEnded {
+        parent_case_id: p,
+        child_case_id: c,
+        protocol: pr,
+        outcome: o,
+    } = fact
+    {
+        return ex!("parent_case_id" => s(p.as_str()), "child_case_id" => s(c.as_str()), "protocol" => s(pr.as_str()), "outcome" => s(o.as_str()));
+    }
+    ExactJson::Null
 }

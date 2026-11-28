@@ -5,9 +5,7 @@ mod tests {
     use telar_core::world::{GrantIssuer, PowerKind};
     use telar_powers::files::FilesPower;
     use telar_scenario::loader::load_scenario_from_str;
-    use telar_scenario::runner::{
-        ScenarioOutcome, run_loaded_scenario_in_memory, run_loaded_scenario_with_trail,
-    };
+    use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
     use telar_scratch::scratch;
 
     const GATED_SPEC_JSON: &str =
@@ -42,7 +40,7 @@ mod tests {
         }]);
         let loaded =
             load_scenario_from_str(&serde_json::to_string(&scen).unwrap(), None, "").unwrap();
-        let outcome = run_loaded_scenario_in_memory(&loaded, ValidatorRegistry::new());
+        let outcome = run_loaded_scenario(&loaded, RunOptions::in_memory(ValidatorRegistry::new()));
         let ScenarioOutcome::Unsupported { reasons } = outcome else {
             panic!("expected Unsupported, got {outcome:?}");
         };
@@ -64,7 +62,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            run_loaded_scenario_in_memory(&loaded, ValidatorRegistry::new()),
+            run_loaded_scenario(&loaded, RunOptions::in_memory(ValidatorRegistry::new())),
             ScenarioOutcome::Passed { steps_run: 8 }
         );
         let dir = scratch("scenario_exec_trail").unwrap();
@@ -74,13 +72,57 @@ mod tests {
         let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
         let files = FilesPower::from_grant(grant).unwrap();
         assert_eq!(
-            run_loaded_scenario_with_trail(
+            run_loaded_scenario(
                 &loaded,
-                &files,
-                "trail.sqlite",
-                ValidatorRegistry::new()
+                RunOptions::in_memory(ValidatorRegistry::new()).with_trail(&files, "trail.sqlite"),
             ),
             ScenarioOutcome::Passed { steps_run: 8 }
         );
+    }
+
+    #[test]
+    fn f8_non_roundtrippable_spec_numbers_rejected_and_roundtrippable_replays() {
+        let mut base = inlined_gated_scenario();
+        base["steps"] = json!([{"input":{"kind":"open","protocol":"release","data":{"version":1}},"expect":{"result":{"ok":true}}}]);
+        let make = |sch: Value, n: &str| {
+            let mut s = base.clone();
+            s["spec"]["schemas"]["release-data"]["fields"]["version"]["schema"] = sch;
+            serde_json::to_string(&s).unwrap().replace("999", n)
+        };
+        let bad = "0.99999999999999999";
+        let (min_s, lit_s) = (
+            json!({"kind":"number","min":999}),
+            json!({"kind":"literal","value":999}),
+        );
+        let mut arg_s = base.clone();
+        arg_s["spec"]["protocols"]["release"]["steps"][0]["needs"][0]["args"]["version"] =
+            json!({"$literal":999});
+        let arg_raw = serde_json::to_string(&arg_s).unwrap().replace("999", bad);
+        for (raw, path) in [
+            (
+                make(min_s.clone(), bad),
+                "spec.schemas.release-data.fields.version.schema.min",
+            ),
+            (
+                make(lit_s.clone(), bad),
+                "spec.schemas.release-data.fields.version.schema.value",
+            ),
+            (
+                arg_raw,
+                "spec.protocols.release.steps[0].needs[0].args.version.$literal",
+            ),
+        ] {
+            let errs = load_scenario_from_str(&raw, None, "").unwrap_err();
+            assert!(errs.iter().any(|i| i.path == path), "got {errs:?}");
+        }
+        for sch in [min_s, lit_s] {
+            let ok = make(sch, "0.9999999999999999")
+                .replace("\"version\":1", "\"version\":0.9999999999999999");
+            let loaded = load_scenario_from_str(&ok, None, "").unwrap();
+            assert_eq!(
+                run_loaded_scenario(&loaded, RunOptions::in_memory(ValidatorRegistry::new())),
+                ScenarioOutcome::Passed { steps_run: 1 }
+            );
+        }
     }
 }

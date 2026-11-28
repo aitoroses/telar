@@ -10,7 +10,7 @@ error[E0624]: associated function `from_engine` is private
   | |         ids: (BatchId, FactId),
   | |         at: TimestampMs,
   | |         spec_version: CasesHash,
-  | |         method: &str,
+  | |         provenance: Provenance,
   | |         fact: Fact,
   | |     ) -> Self {
   | |_____________- private associated function defined here
