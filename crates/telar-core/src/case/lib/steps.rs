@@ -238,7 +238,7 @@ pub(super) fn apply_bound_limit(
             "bound-limit-reached does not match case bound state",
         ));
     }
-    if rec.bound_rule == BoundRule::Linked && proto.is_bound_linked(bound) {
+    if rec.bound_rule == BoundRule::Linked && proto.is_bound_linked(bound, &step_spec.from) {
         rec.reached_bounds.insert(bound.clone());
     } else {
         rec.pending_bound = Some(PendingBound {

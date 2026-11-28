@@ -69,6 +69,49 @@ pub(super) fn verify_semantics(
     }
 }
 
+pub(super) fn verify_linked_remedies(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
+    for (pname, proto) in cases.protocols() {
+        for (ri, remedy) in proto.steps.iter().enumerate() {
+            let mut found = Vec::new();
+            let path = format!("protocols.{pname}.steps[{ri}].needs");
+            collect_bound_reached(&remedy.needs, &path, &mut found);
+            let own = remedy.bound_key();
+            problems.extend(
+                found
+                    .into_iter()
+                    .filter(|(target, _)| {
+                        own.is_some() && proto.step_by_name(target).and_then(StepSpec::bound_key) == own
+                    })
+                    .map(|(target, path)| {
+                        SpecProblem::new(
+                            &path,
+                            format!("bound-reached step must not spend the bound of {target} it resolves"),
+                            SpecProblemKind::SchemaViolation,
+                        )
+                    }),
+            );
+        }
+    }
+}
+
+fn collect_bound_reached<'a>(
+    needs: &'a [NeedSpec],
+    path: &str,
+    out: &mut Vec<(&'a StepName, String)>,
+) {
+    for (ni, need) in needs.iter().enumerate() {
+        match need {
+            NeedSpec::BoundReached { step } => out.push((step, format!("{path}[{ni}]"))),
+            NeedSpec::Any { of } => collect_bound_reached(of, &format!("{path}[{ni}].of"), out),
+            NeedSpec::Check { .. }
+            | NeedSpec::Answer { .. }
+            | NeedSpec::Authorization(_)
+            | NeedSpec::Children { .. }
+            | NeedSpec::Message { .. } => {}
+        }
+    }
+}
+
 fn verify_classes_and_checks(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
     for (cname, c) in cases.classes() {
         for (i, r) in c.authorized_roles.iter().enumerate() {
@@ -288,7 +331,7 @@ fn verify_predecessor_protocol(
 struct NeedAcc<'a> {
     bounded: &'a BTreeSet<&'a StepName>,
     shapes: &'a mut RoleAccMap,
-    linked: &'a mut BTreeSet<BoundKey>,
+    linked: &'a mut BTreeSet<(BoundKey, StateName)>,
 }
 
 fn verify_protocol_steps(
@@ -1056,7 +1099,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
         ctx: &StepCtx<'_>,
         step: &StepName,
         path: &str,
-        linked: &mut BTreeSet<BoundKey>,
+        linked: &mut BTreeSet<(BoundKey, StateName)>,
     ) {
         let Some((key, bspec)) = ctx
             .proto
@@ -1065,17 +1108,6 @@ impl<'a, 'b> Verifier<'a, 'b> {
         else {
             return;
         };
-        if ctx
-            .proto
-            .step_by_name(ctx.step_name)
-            .and_then(StepSpec::bound_key)
-            .is_some_and(|own| own == key)
-        {
-            self.viol(
-                path,
-                format!("bound-reached step must not spend the bound of {step} it resolves"),
-            );
-        }
         if !ctx.answer_roles.contains(&bspec.on_limit) {
             self.viol(
                 path,
@@ -1085,7 +1117,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
                 ),
             );
         }
-        linked.insert(key);
+        linked.insert((key, ctx.step_from.clone()));
     }
     fn verify_children(
         &mut self,
