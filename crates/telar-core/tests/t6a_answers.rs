@@ -12,7 +12,7 @@ mod tests {
         ValidatorRegistry, ValueValidator, parse_exact_json,
     };
     use telar_core::seat::{SeatBinding, SeatId};
-    use telar_core::world::ManualClock;
+    use telar_core::world::{ManualClock, NoEvaluators};
 
     struct NoBang;
     impl ValueValidator for NoBang {
@@ -56,6 +56,7 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             reg(),
+            Box::new(NoEvaluators),
         )
         .unwrap();
         let cid = eng
@@ -196,6 +197,7 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             reg(),
+            Box::new(NoEvaluators),
         )
         .unwrap();
         let cid = eng
@@ -236,6 +238,7 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             reg(),
+            Box::new(NoEvaluators),
         )
         .unwrap();
         let cid = eng
@@ -274,7 +277,7 @@ mod variant_instructions {
         DataMap, InstallationSpec, NonEmptyString, ProtocolName, RoleName, ValidatorRegistry,
     };
     use telar_core::seat::SeatBinding;
-    use telar_core::world::ManualClock;
+    use telar_core::world::{ManualClock, NoEvaluators};
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"t6a-var","governedBy":"ops","schemas":{"d":{"kind":"struct","fields":{}},"ans":{"kind":"union","tag":"_tag","variants":{"Defer":{"kind":"struct","fields":{"_tag":{"schema":{"kind":"literal","value":"Defer"}},"shared":{"schema":{"kind":"number","integer":true,"description":"Defer days"}}}},"Merge":{"kind":"struct","fields":{"_tag":{"schema":{"kind":"literal","value":"Merge"}},"shared":{"schema":{"kind":"string","nonEmpty":true,"description":"Merge summary"}}}}}}},"classes":{"ops":{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}},"roles":{"actor":{"view":"all"}},"checks":{},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"s-defer","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"ans","variants":["Defer"]}],"then":[]},{"name":"s-merge","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"ans","variants":["Merge"]}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
@@ -287,6 +290,7 @@ mod variant_instructions {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             ValidatorRegistry::new(),
+            Box::new(NoEvaluators),
         )
         .unwrap();
         eng.open_case(&ProtocolName::new("p").unwrap(), DataMap::new())

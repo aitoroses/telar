@@ -1,4 +1,6 @@
 mod answer;
+mod computed;
+mod digest;
 mod effects;
 mod engine;
 mod engine_ops;
@@ -13,22 +15,27 @@ pub use self::engine::{
 };
 pub use self::queries::{DebtReason, OpenDebt};
 
+use self::computed::{
+    BatchEvaluator, RecordedPlugins, Selector, recorded_answers, select_step, verify_check_method,
+};
 use self::effects::PendingEffect;
 use self::queries::{compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use self::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
-use self::steps::{apply_step_taken_t5a, step_auto_enabled};
+use self::steps::apply_step_taken_t5a;
 use crate::protocol::{
-    ArgValue, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, ClassName, DataMap,
-    JsonInteger, MessageKindName, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RoleName,
-    StateName, StepName, StepSpec, ValidatorRegistry, cmp_data_map, validate_data_map,
+    ArgValue, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, ClassName,
+    DataMap, JsonInteger, MessageKindName, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec,
+    RoleName, StateName, StepName, ValidatorRegistry, cmp_data_map, validate_data_map,
 };
-use crate::seat::{SeatId, SeatRecord, SeatView};
+use crate::seat::{SeatId, SeatLabels, SeatRecord, SeatView};
 use crate::trail::{
-    AnswerShape, BatchId, ChildEndOutcome, Entry, ExtensionObservation, Fact, StepIndex,
-    StoreError, StoredEntry, TrailError, TrailStore,
+    AnswerShape, BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, Fact, FactId,
+    StepIndex, StoreError, StoredEntry, TrailError, TrailStore,
 };
+use crate::world::{CheckEvaluator, NoEvaluators};
 use core::cmp::Ordering;
 use core::fmt::Display;
+use core::ops::Deref;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
@@ -188,6 +195,22 @@ pub enum ReplayError {
         case_id: String,
         step: String,
     },
+    #[error("batch {batch_id} left case {case_id} undecided: {reason}")]
+    UndecidedBatch {
+        batch_id: String,
+        case_id: String,
+        reason: String,
+    },
+    #[error("step {step} on {case_id} is not the step live chooses: {reason}")]
+    UndecidedStep {
+        case_id: String,
+        step: String,
+        reason: String,
+    },
+    #[error(
+        "check {check} on case {case_id} answers an evaluation its batch already answered differently"
+    )]
+    ConflictingCheckAnswer { case_id: String, check: String },
     #[error("duplicate case open for {case_id}")]
     DuplicateCaseOpen { case_id: String },
     #[error("unknown case {case_id}")]
@@ -280,6 +303,12 @@ pub enum ReplayError {
     IncompleteBatchPendingEffects { batch_id: String },
     #[error("batch {batch_id} ended with unconsumed evidence on {case_id}")]
     OrphanBatchEvidence { batch_id: String, case_id: String },
+    #[error("invalid check method for {check} on case {case_id}: {reason}")]
+    InvalidCheckMethod {
+        case_id: String,
+        check: String,
+        reason: String,
+    },
     #[error("duplicate extension observation for step {step_index}")]
     DuplicateExtensionObservation { step_index: u64 },
 }
@@ -298,11 +327,25 @@ pub(super) struct PendingBound {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct BatchAnswer {
+pub(super) struct AnswerEvidence {
     pub seat_id: SeatId,
     pub role: RoleName,
+    pub labels: SeatLabels,
     pub shape: AnswerShape,
     pub payload: DataMap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BatchAnswer {
+    pub fact: FactId,
+    pub evidence: AnswerEvidence,
+}
+
+impl Deref for BatchAnswer {
+    type Target = AnswerEvidence;
+    fn deref(&self) -> &AnswerEvidence {
+        &self.evidence
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,6 +364,10 @@ pub(super) struct BatchMessage {
 
 #[derive(Debug, Clone)]
 pub(super) struct ExactCheckArgs(pub DataMap);
+
+pub(super) type Seams<'a> = (&'a ValidatorRegistry, &'a mut dyn CheckEvaluator);
+
+pub(super) type ComputedHolds = BTreeMap<(CheckId, ExactCheckArgs), bool>;
 
 impl Ord for ExactCheckArgs {
     fn cmp(&self, other: &Self) -> Ordering {
@@ -345,7 +392,7 @@ impl Eq for ExactCheckArgs {}
 #[derive(Debug, Clone)]
 pub(super) struct CaseRecord {
     pub snapshot: CaseSnapshot,
-    pub observations: BTreeMap<(CheckId, ExactCheckArgs), bool>,
+    pub observations: ComputedHolds,
     pub effective_bounds: BTreeMap<BoundKey, BoundLimit>,
     pub bound_counts: BTreeMap<BoundKey, u64>,
     pub pending_bound: Option<PendingBound>,
@@ -394,6 +441,8 @@ pub(super) struct CaseTable {
     pub pending_effects: VecDeque<PendingEffect>,
     pub pending_aborts: BTreeMap<CaseId, NonEmptyString>,
     pub pending_child_ended: BTreeMap<CaseId, PendingChildEnd>,
+    pub batch_entered: BTreeSet<CaseId>,
+    pub batch_checks: BTreeMap<CaseId, Vec<Fact>>,
 }
 
 #[derive(Debug, Default)]
@@ -481,11 +530,17 @@ impl WorldReducer {
         &mut self,
         entry: &Entry,
         validators: &ValidatorRegistry,
+        evaluators: &mut dyn CheckEvaluator,
     ) -> Result<(), ReplayError> {
         if let Fact::ExtensionObserved(obs) = entry.fact() {
             return self.apply_extension_observation(entry.spec_version(), obs.clone());
         }
-        apply_entry_to_table(&self.artifacts, &mut self.table, entry, validators)
+        apply_entry_to_table(
+            &self.artifacts,
+            &mut self.table,
+            entry,
+            (validators, evaluators),
+        )
     }
 
     pub(super) fn replace_table(&mut self, table: CaseTable) {
@@ -506,17 +561,28 @@ impl WorldReducer {
             else {
                 continue;
             };
+            let Some(spec) = self.artifacts.get(&rec.snapshot.spec_version) else {
+                continue;
+            };
             let checks = resolved_step_checks(proto, rec).into_iter().filter(|rc| {
                 let key = (rc.check.clone(), ExactCheckArgs(rc.args.clone()));
-                rec.observations.get(&key) != Some(&true) && seen.insert(key)
+                spec.checks()
+                    .get(&rc.check)
+                    .is_some_and(|decl| decl.kind == CheckKind::Observed)
+                    && rec.observations.get(&key) != Some(&true)
+                    && seen.insert(key)
             });
             out.extend(checks.map(|rc| AwaitedCheck::new(rc.check, rc.args)));
         }
         out
     }
 
-    pub(super) fn verify_batch_complete(&mut self, batch_id: &BatchId) -> Result<(), ReplayError> {
-        verify_table_batch_complete(&self.artifacts, &mut self.table, batch_id)
+    pub(super) fn verify_batch_complete(
+        &mut self,
+        batch_id: &BatchId,
+        seams: Seams<'_>,
+    ) -> Result<(), ReplayError> {
+        verify_table_batch_complete(&self.artifacts, &mut self.table, batch_id, seams)
     }
 }
 
@@ -524,6 +590,7 @@ pub(super) fn verify_table_batch_complete(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
     batch_id: &BatchId,
+    (validators, evaluators): Seams<'_>,
 ) -> Result<(), ReplayError> {
     if !table.pending_effects.is_empty() {
         return Err(ReplayError::IncompleteBatchPendingEffects {
@@ -559,23 +626,63 @@ pub(super) fn verify_table_batch_complete(
                 case_id: id.as_str().to_owned(),
             });
         }
-        if let Some((_, step)) = find_enabled_step(artifacts, table, id) {
-            return Err(ReplayError::IncompleteBatchPendingStep {
-                batch_id: batch_id.as_str().to_owned(),
-                case_id: id.as_str().to_owned(),
-                step: step.name.as_str().to_owned(),
-            });
-        }
+    }
+    let mut sel = Selector {
+        validators,
+        evaluators,
+    };
+    for id in table.cases.keys() {
+        verify_no_step_left(artifacts, table, (batch_id, id), &mut sel)?;
     }
     table.batch_messages.clear();
+    table.batch_entered.clear();
+    table.batch_checks.clear();
     Ok(())
 }
+
+fn verify_no_step_left(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    (batch_id, id): (&BatchId, &CaseId),
+    sel: &mut Selector<'_>,
+) -> Result<(), ReplayError> {
+    let undecided = |reason: String| ReplayError::UndecidedBatch {
+        batch_id: batch_id.as_str().to_owned(),
+        case_id: id.as_str().to_owned(),
+        reason,
+    };
+    let Some(rec) = table.cases.get(id) else {
+        return Ok(());
+    };
+    let recorded = table.batch_checks.get(id).map_or(&[][..], Vec::as_slice);
+    let Some(spec) = artifacts.get(&rec.snapshot.spec_version) else {
+        return Ok(());
+    };
+    let Some(proto) = spec.protocols().get(&rec.snapshot.protocol) else {
+        return Ok(());
+    };
+    let decision =
+        select_step(table, (spec, proto), id, sel).map_err(|e| undecided(e.to_string()))?;
+    if let Some(step) = decision.step {
+        return Err(ReplayError::IncompleteBatchPendingStep {
+            batch_id: batch_id.as_str().to_owned(),
+            case_id: id.as_str().to_owned(),
+            step: step.name.as_str().to_owned(),
+        });
+    }
+    if decision.facts != recorded {
+        return Err(undecided(String::from(UNDECIDED_CHECKS)));
+    }
+    Ok(())
+}
+
+pub(super) const UNDECIDED_CHECKS: &str = "recorded checks are not the ones its decision rests on";
 
 pub(super) fn apply_entry_to_table(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
     entry: &Entry,
-    validators: &ValidatorRegistry,
+    seams: Seams<'_>,
 ) -> Result<(), ReplayError> {
     let spec_hash = entry.spec_version();
     let spec = artifacts
@@ -583,25 +690,30 @@ pub(super) fn apply_entry_to_table(
         .ok_or_else(|| ReplayError::MissingSpecArtifact {
             cases_hash: spec_hash.as_str().to_owned(),
         })?;
-    apply_fact_to_table(artifacts, table, spec, entry.fact(), validators)
+    apply_fact_to_table(artifacts, table, spec, (entry.fact(), entry.id()), seams)?;
+    if let Fact::CaseOpened { case_id, .. } | Fact::StepTaken { case_id, .. } = entry.fact() {
+        table.batch_entered.insert(case_id.clone());
+    }
+    Ok(())
 }
 
 fn apply_fact_to_table(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
     spec: &CasesSpec,
-    fact: &Fact,
-    validators: &ValidatorRegistry,
+    (fact, fact_id): (&Fact, &FactId),
+    seams: Seams<'_>,
 ) -> Result<(), ReplayError> {
     match fact {
-        Fact::CaseOpened { .. } => apply_open_t5a(artifacts, table, spec, fact, validators),
+        Fact::CaseOpened { .. } => apply_open_t5a(artifacts, table, spec, fact, seams.0),
         Fact::CheckObserved {
             case_id: id,
             check,
             args,
             ok,
+            method,
             ..
-        } => apply_check_observed(table, spec, (id, check, args, *ok), validators),
+        } => apply_check_observed(table, spec, (fact, (id, check, args, *ok)), method, seams),
         Fact::StepTaken {
             case_id,
             step,
@@ -618,7 +730,7 @@ fn apply_fact_to_table(
                 to,
                 visit: *visit,
             },
-            validators,
+            seams,
         ),
         Fact::CaseClosed { case_id, state } => apply_case_closed(table, spec, case_id, state),
         Fact::CaseCancelled { case_id, reason } => {
@@ -636,7 +748,7 @@ fn apply_fact_to_table(
         | Fact::CaseDataRecorded { .. }
         | Fact::BoundLimitReached { .. }
         | Fact::BoundResolved { .. }
-        | Fact::ChildEnded { .. } => apply_t5a_fact(table, spec, fact, validators),
+        | Fact::ChildEnded { .. } => apply_t5a_fact(table, spec, (fact, fact_id), seams.0),
     }
 }
 
@@ -670,8 +782,9 @@ pub(super) fn validate_check_observation(
 fn apply_check_observed(
     table: &mut CaseTable,
     spec: &CasesSpec,
-    (case_id, check, args, ok): CheckFields<'_>,
-    validators: &ValidatorRegistry,
+    (fact, (case_id, check, args, ok)): (&Fact, CheckFields<'_>),
+    method: &CheckMethod,
+    (validators, evaluators): Seams<'_>,
 ) -> Result<(), ReplayError> {
     let record = require_pinned_case(table, case_id, spec.cases_hash())?;
     if record.snapshot.phase != CasePhase::Open {
@@ -690,6 +803,15 @@ fn apply_check_observed(
             message,
         },
     })?;
+    verify_check_method(spec, (case_id, check, args, ok), method, evaluators)?;
+    if let CheckMethod::Computed { .. } = method {
+        table
+            .batch_checks
+            .entry(case_id.clone())
+            .or_default()
+            .push(fact.clone());
+        return Ok(());
+    }
     let proto = proto_for(spec, &record.snapshot.protocol)?;
     if case_listens_for_check(proto, record, check, args) {
         record
@@ -855,7 +977,7 @@ pub(super) fn resolve_args(args: &BTreeMap<String, ArgValue>, data: &DataMap) ->
             let val = match v {
                 ArgValue::Field(f) => data.get(f)?.clone(),
                 ArgValue::Literal(v) => v.clone(),
-                ArgValue::Answer(_) => return None,
+                ArgValue::Answer(_) | ArgValue::Seat(_) | ArgValue::Cause(_) => return None,
             };
             Some((k.clone(), val))
         })
@@ -914,25 +1036,6 @@ pub(super) fn case_listens_for_check(
         .any(|rc| &rc.check == check && cmp_data_map(&rc.args, args) == Ordering::Equal)
 }
 
-pub(super) fn find_enabled_step<'a>(
-    artifacts: &'a BTreeMap<CasesHash, CasesSpec>,
-    table: &CaseTable,
-    case_id: &CaseId,
-) -> Option<(&'a ProtocolSpec, &'a StepSpec)> {
-    let rec = table.cases.get(case_id)?;
-    if rec.snapshot.phase != CasePhase::Open {
-        return None;
-    }
-    let proto = artifacts
-        .get(&rec.snapshot.spec_version)
-        .and_then(|spec| spec.protocols().get(&rec.snapshot.protocol))?;
-    let step = proto
-        .steps
-        .iter()
-        .find(|s| s.from == rec.snapshot.state && step_auto_enabled(proto, s, table, case_id))?;
-    Some((proto, step))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayedWorld {
     cases: BTreeMap<CaseId, CaseSnapshot>,
@@ -989,21 +1092,27 @@ pub fn replay_from_store(
     store: &dyn TrailStore,
     validators: &ValidatorRegistry,
 ) -> Result<ReplayedWorld, ReplayError> {
+    replay_from_store_with(store, validators, &mut NoEvaluators)
+}
+
+pub fn replay_from_store_with(
+    store: &dyn TrailStore,
+    validators: &ValidatorRegistry,
+    evaluators: &mut dyn CheckEvaluator,
+) -> Result<ReplayedWorld, ReplayError> {
     let mut reducer = WorldReducer::new();
     load_replay_artifacts(store, &mut reducer)?;
     let entries = check_and_verify_batches(store.read_all()?)?;
-    let mut active_batch: Option<&BatchId> = None;
-    for entry in &entries {
-        if let Some(prev) = active_batch
-            && prev != entry.batch_id()
-        {
-            reducer.verify_batch_complete(prev)?;
+    let mut plugins = RecordedPlugins(evaluators);
+    for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
+        let mut memo = recorded_answers(batch)?;
+        let mut answers = BatchEvaluator::new(&mut plugins, &mut memo);
+        for entry in batch {
+            reducer.apply_entry(entry, validators, &mut answers)?;
         }
-        active_batch = Some(entry.batch_id());
-        reducer.apply_entry(entry, validators)?;
-    }
-    if let Some(last) = active_batch {
-        reducer.verify_batch_complete(last)?;
+        if let Some(last) = batch.last() {
+            reducer.verify_batch_complete(last.batch_id(), (validators, &mut answers))?;
+        }
     }
     Ok(build_replayed_world(&reducer, entries))
 }
@@ -1016,7 +1125,7 @@ fn build_replayed_world(reducer: &WorldReducer, entries: Vec<Entry>) -> Replayed
         .map(|cid| {
             (
                 cid.clone(),
-                compute_case_debts(&reducer.artifacts, &reducer.table, cid),
+                compute_case_debts(&reducer.artifacts, &reducer.table, (cid, None)),
             )
         })
         .collect();

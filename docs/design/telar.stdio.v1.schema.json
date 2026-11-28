@@ -35,7 +35,11 @@
         "name": { "$ref": "#/$defs/nonEmptyString" },
         "capabilities": { "type": "array", "items": { "$ref": "#/$defs/nonEmptyString" } },
         "opens": { "type": "array", "items": { "$ref": "#/$defs/openDecl" } },
-        "fills": { "type": "array", "items": { "$ref": "#/$defs/nonEmptyString" } },
+        "fills": {
+          "description": "Points this plugin fills: input:<ns>.<name> for scenario inputs and check:<ns>.<name> for computed checks.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        },
         "wraps": { "type": "array", "items": { "$ref": "#/$defs/nonEmptyString" } }
       }
     },
@@ -59,6 +63,16 @@
         "type": { "const": "answer" },
         "id": { "$ref": "#/$defs/nonEmptyString" },
         "value": {}
+      }
+    },
+    "checkAnswerValue": {
+      "description": "The answer value of a check:<ns>.<name> call (T7a): whether the check holds, with optional non-empty evidence.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["holds"],
+      "properties": {
+        "holds": { "type": "boolean" },
+        "evidence": { "$ref": "#/$defs/nonEmptyString" }
       }
     },
     "errorFrame": {
