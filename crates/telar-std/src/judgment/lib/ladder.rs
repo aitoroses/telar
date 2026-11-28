@@ -46,7 +46,7 @@ impl CheckEvaluator for LadderEvaluator {
         let (need, given) = (count.saturating_sub(1), thresholds.len());
         if given != need {
             return Err(format!(
-                "a {count}-rung ladder needs exactly {need} thresholds in params.thresholds, got {given}"
+                "a {count}-rung ladder needs {need} thresholds in params.thresholds, one per non-final rung, got {given}"
             ));
         }
         Ok(())
