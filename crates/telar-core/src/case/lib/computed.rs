@@ -8,7 +8,7 @@ use crate::protocol::{
     ArgValue, CaseId, CasesSpec, CheckId, CheckKind, DataMap, EvaluatorId, NeedSpec, ProtocolSpec,
     SchemaName, StateName, StepName, StepSpec, ValidatorRegistry, validate_data_map,
 };
-use crate::trail::{CheckMethod, Fact, args_digest};
+use crate::trail::{CheckMethod, Fact};
 use crate::world::{CheckEvaluator, Evaluation, EvaluatorError};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -199,7 +199,6 @@ fn evaluate_resolved(
             .map_err(|err| failed(err.to_string()))?;
         let method = CheckMethod::Computed {
             evaluator: rc.evaluator.clone(),
-            args_digest: args_digest(&rc.args).map_err(|err| failed(err.to_string()))?,
         };
         out.holds.insert(holds_key(&rc), evaluation.holds());
         out.facts.push(Fact::CheckObserved {
@@ -292,22 +291,16 @@ pub(super) fn verify_check_method(
         reason: reason.to_owned(),
     };
     let declared = spec.checks().get(check).map(|decl| &decl.kind);
-    let (
-        Some(CheckKind::Computed(declared)),
-        CheckMethod::Computed {
-            evaluator,
-            args_digest: digest,
-        },
-    ) = (declared, method)
+    let (Some(CheckKind::Computed(declared)), CheckMethod::Computed { evaluator }) =
+        (declared, method)
     else {
         return match (declared, method) {
             (Some(CheckKind::Observed), CheckMethod::Observed) => Ok(()),
             _ => Err(bad("method disagrees with the declared check kind")),
         };
     };
-    let expected = args_digest(args).map_err(|err| bad(&err.to_string()))?;
-    if declared != evaluator || &expected != digest {
-        return Err(bad("evaluator or args_digest disagrees with the check"));
+    if declared != evaluator {
+        return Err(bad("evaluator disagrees with the check"));
     }
     if let EvaluatorId::Std(_) = evaluator {
         let again = evaluators

@@ -650,20 +650,23 @@ mod tests {
                 .map(str::to_owned)
         };
         assert_eq!(text("evaluator").as_deref(), Some("guild.majority"));
-        let args_digest = text("args_digest").unwrap();
+        let keys: Vec<&str> = method
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["evaluator", "kind"]);
         assert!(replay_from_store(&reopen(), &ValidatorRegistry::new()).is_ok());
-        let zeros = "0".repeat(64);
-        let forge = format!(
-            "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, '{args_digest}', '{zeros}');"
-        );
+        let forge = "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, '\"args\":{\"count\":2}', '\"args\":{\"count\":3}') WHERE kind = 'check-observed';";
         Connection::open(dir.join("m.sqlite"))
             .unwrap()
-            .execute_batch(&forge)
+            .execute_batch(forge)
             .unwrap();
         let replayed = replay_from_store(&reopen(), &ValidatorRegistry::new());
-        assert!(matches!(
-            replayed,
-            Err(ReplayError::InvalidCheckMethod { .. })
-        ));
+        assert!(
+            matches!(replayed, Err(ReplayError::UnjustifiedTransition { .. })),
+            "{replayed:?}"
+        );
     }
 }
