@@ -1,14 +1,13 @@
 use super::steps::children_need_met;
 use super::{CasePhase, CaseRecord, CaseTable};
 use crate::protocol::{
-    BoundLimit, CaseId, CasesHash, CasesSpec, NeedSpec, NonEmptyString, ProtocolSpec, RoleName,
-    StepName, StepSpec,
+    BoundLimit, CaseId, CasesHash, CasesSpec, ExactJson, NeedSpec, NonEmptyString, ProtocolSpec,
+    RoleName, StepName, StepSpec,
 };
 use crate::seat::{
     SeatId, SeatRecord, SeatView, ViewCaseNode, compute_seat_view, seat_eligible_for_case,
 };
 use crate::trail::AnswerShape;
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,7 +175,7 @@ pub(super) fn compute_table_seat_view(
             .get(&rec.snapshot.spec_version)
             .and_then(|s| s.protocols().get(&rec.snapshot.protocol))
             && let Some(pf) = &proto.predecessor_field
-            && let Some(Value::String(pid)) = rec.snapshot.data.get(pf)
+            && let Some(ExactJson::String(pid)) = rec.snapshot.data.get(pf)
             && let Ok(parsed) = CaseId::new(pid)
         {
             preds.insert(cid.clone(), parsed);

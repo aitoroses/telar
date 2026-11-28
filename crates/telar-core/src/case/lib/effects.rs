@@ -1,12 +1,11 @@
 use super::{BatchAnswer, BatchMessage, join_display};
 use crate::protocol::{
     ArgValue, AuthorizationTarget, BoundKey, BoundLimit, BoundSpec, CaseId, CasesSpec, ClassName,
-    DataMap, EffectSpec, MessageKindName, NonEmptyString, ProtocolName, ProtocolSpec,
+    DataMap, EffectSpec, ExactJson, MessageKindName, NonEmptyString, ProtocolName, ProtocolSpec,
     RecordDataSource, RecordMode, RoleName, StepBound, StepName, StepSpec, ValidatorRegistry,
     validate_data_map,
 };
 use crate::seat::{EligibleSeat, SeatId};
-use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +101,7 @@ pub(super) fn authorize_seat(
 
 fn effective_limit(bspec: &BoundSpec, data: &DataMap) -> BoundLimit {
     if let Some(bf) = &bspec.by_field
-        && let Some(Value::String(val)) = data.get(&bf.field)
+        && let Some(ExactJson::String(val)) = data.get(&bf.field)
         && let Some(&lim) = bf.values.get(val)
     {
         return lim;
@@ -164,7 +163,7 @@ pub(super) fn resolve_auth_class(
         } => {
             let raw = data
                 .get(field)
-                .and_then(Value::as_str)
+                .and_then(ExactJson::as_str)
                 .ok_or_else(|| format!("missing string class field {field:?}"))?;
             let class = ClassName::new(raw).map_err(|e| e.to_string())?;
             if !allowed_classes.contains(&class) {
@@ -192,7 +191,7 @@ pub(in crate::case) enum PendingEffect {
         case_id: CaseId,
         field: String,
         mode: RecordMode,
-        value: Value,
+        value: ExactJson,
     },
     OpenChild {
         parent_case_id: CaseId,
@@ -285,7 +284,7 @@ pub(super) fn recompute_step_effects(
         .collect()
 }
 
-fn eval_arg(arg: &ArgValue, data: &DataMap, ans: Option<&DataMap>) -> Result<Value, String> {
+fn eval_arg(arg: &ArgValue, data: &DataMap, ans: Option<&DataMap>) -> Result<ExactJson, String> {
     match arg {
         ArgValue::Field(f) => data
             .get(f)
@@ -313,18 +312,14 @@ fn eval_record_source(
     source: &RecordDataSource,
     data: &DataMap,
     ans: Option<&DataMap>,
-) -> Result<Value, String> {
+) -> Result<ExactJson, String> {
     match source {
         RecordDataSource::FromAnswerField(f) => ans
             .and_then(|a| a.get(f))
             .cloned()
             .ok_or_else(|| format!("missing answer field {f:?}")),
         RecordDataSource::Value(arg) => eval_arg(arg, data, ans),
-        RecordDataSource::ValueMap(map) => Ok(Value::Object(
-            map.iter()
-                .map(|(k, v)| Ok((k.clone(), eval_arg(v, data, ans)?)))
-                .collect::<Result<Map<_, _>, String>>()?,
-        )),
+        RecordDataSource::ValueMap(map) => Ok(ExactJson::Object(eval_arg_map(map, data, ans)?)),
     }
 }
 
@@ -359,7 +354,7 @@ fn build_open_child(
         .map(|sf| {
             let s = admitted
                 .get(sf)
-                .and_then(Value::as_str)
+                .and_then(ExactJson::as_str)
                 .ok_or_else(|| format!("missing child string scope field {sf:?}"))?;
             NonEmptyString::new(s).map_err(|e| e.to_string())
         })
