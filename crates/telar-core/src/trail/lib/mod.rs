@@ -421,6 +421,7 @@ pub enum Fact {
         scope: Option<NonEmptyString>,
         origin: OpenOrigin,
         data: DataMap,
+        links_bounds: bool,
     },
     SeatBound {
         seat_id: SeatId,
@@ -662,10 +663,14 @@ fn write_case_opened(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
         scope,
         origin,
         data,
+        links_bounds,
     } = fact
     else {
         return;
     };
+    if *links_bounds {
+        map.insert("links_bounds".to_owned(), ExactJson::Bool(true));
+    }
     map.insert(
         "case_id".to_owned(),
         ExactJson::String(case_id.as_str().to_owned()),
@@ -917,7 +922,14 @@ fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErr
     check_allowed_fields(
         obj,
         &[
-            "case_id", "protocol", "parent", "for_role", "scope", "origin", "data",
+            "case_id",
+            "protocol",
+            "parent",
+            "for_role",
+            "scope",
+            "origin",
+            "data",
+            "links_bounds",
         ],
         KIND,
     )?;
@@ -936,6 +948,11 @@ fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErr
         .transpose()?;
     let origin = parse_open_origin(obj.get("origin"), parent.as_ref())?;
     let data = req_data_map(obj, "data", KIND)?;
+    let links_bounds = match obj.get("links_bounds") {
+        None => false,
+        Some(ExactJson::Bool(true)) => true,
+        Some(_) => return Err(malformed(KIND, "links_bounds must be true when present")),
+    };
     Ok(Fact::CaseOpened {
         case_id,
         protocol,
@@ -944,6 +961,7 @@ fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErr
         scope,
         origin,
         data,
+        links_bounds,
     })
 }
 

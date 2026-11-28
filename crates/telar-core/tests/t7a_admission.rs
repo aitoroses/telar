@@ -172,7 +172,7 @@ mod tests {
       ["/protocols/judge/engineManagedFields/inputHash/digestOf", "missing", "protocols.judge.engineManagedFields.inputHash.digestOf", "unknown"],
       ["/schemas/open-data/fields/inputHash", {"schema": {"kind": "ref", "schema": "str"}}, "protocols.judge.openData", "violation"],
       ["/protocols/judge/engineManagedFields/inputHash/allowFromParentEffect", true, "protocols.judge.engineManagedFields.inputHash.allowFromParentEffect", "violation"],
-      ["/protocols/judge/engineManagedFields/inputHash/default", "x", "protocols.judge.engineManagedFields.inputHash", "violation"],
+      ["/protocols/judge/engineManagedFields/inputHash/default", "x", "protocols.judge.engineManagedFields.inputHash.digestOf", "violation"],
       ["/protocols/judge/engineManagedFields/inputHash/digestOf", "inputHash", "protocols.judge.engineManagedFields.inputHash.digestOf", "violation"],
       ["/protocols/judge/engineManagedFields/who", {"digestOf": "inputHash"}, "protocols.judge.engineManagedFields.who.digestOf", "violation"],
       ["/protocols/judge/engineManagedFields/count", {"digestOf": "input"}, "protocols.judge.engineManagedFields.count", "violation"]
