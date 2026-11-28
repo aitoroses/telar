@@ -1,90 +1,59 @@
 #[cfg(test)]
 mod tests {
+    include!("common/mod.rs");
+
     use serde_json::{Value, from_str};
     use telar_core::case::{CasePhase, ReplayError, ReplayedWorld, replay_from_store};
     use telar_core::protocol::{
-        CaseId, CasesHash, InstallationSpec, StoredInstallationSpec, ValidatorRegistry,
+        CaseId, InstallationSpec, StoredInstallationSpec, ValidatorRegistry,
     };
     use telar_core::seat::SeatId;
-    use telar_core::trail::{
-        Entry, Seq, StoreError, StoredEntry, StoredProvenance, StoredSpecArtifact, TrailStore,
-    };
-    use telar_core::world::TimestampMs;
+    use telar_core::trail::StoredProvenance;
 
     const SPLIT_CHECK_SPEC: &str = r#"{"format":"telar.spec/1","name":"split-checks","governedBy":"ops","schemas":{"d":{"kind":"struct","fields":{"v":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"},"health":{"input":"d"}},"actions":{},"messages":{},"root":"rel","protocols":{"rel":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"ship","from":"open","to":"done","needs":[{"kind":"check","check":"ci","args":{"v":{"$field":"v"}}},{"kind":"check","check":"health","args":{"v":{"$field":"v"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
     const T5A_SPEC: &str = r#"{"format":"telar.spec/1","name":"t5a-replay","governedBy":"ops","schemas":{"conv-open":{"kind":"struct","fields":{"area":{"schema":{"kind":"string","nonEmpty":true}}}},"conv-data":{"kind":"struct","fields":{"area":{"schema":{"kind":"string","nonEmpty":true}},"decisions":{"schema":{"kind":"array","item":{"kind":"struct","fields":{"outcome":{"schema":{"kind":"string","nonEmpty":true}},"class":{"schema":{"kind":"string","nonEmpty":true}}}}}},"pendingClass":{"schema":{"kind":"string","nonEmpty":true},"optional":true}}},"child-data":{"kind":"struct","fields":{"project":{"schema":{"kind":"string","nonEmpty":true}}}},"talk-ans":{"kind":"union","tag":"_tag","variants":{"Ask":{"kind":"struct","fields":{"msg":{"schema":{"kind":"string","nonEmpty":true}}}},"Order":{"kind":"struct","fields":{"project":{"schema":{"kind":"string","nonEmpty":true}}}},"Close":{"kind":"struct","fields":{}}}},"wait-ans":{"kind":"union","tag":"_tag","variants":{"Resolve":{"kind":"struct","fields":{"outcome":{"schema":{"kind":"string","nonEmpty":true}}}}}},"child-ans":{"kind":"union","tag":"_tag","variants":{"Done":{"kind":"struct","fields":{}}}},"brief-msg":{"kind":"struct","fields":{"msg":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["owner"],"delegatedWhenAway":[{"role":"cos","forRole":"owner"}],"requires":[],"admitsImpossible":false},"money":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"},"cos":{"view":"all"},"lead":{"view":"lineage"}},"checks":{},"actions":{},"messages":{"ask-brief":{"payload":"brief-msg","template":"Ask: {{msg}}","ack":{"kind":"none"}}},"root":"conv","protocols":{"conv":{"states":["talking","waiting","closing","closed"],"start":"talking","final":["closed"],"data":"conv-data","openData":"conv-open","engineManagedFields":{"decisions":{"default":[],"allowFromParentEffect":false},"pendingClass":{"allowFromParentEffect":false}},"children":["child"],"bounds":{"exchanges":{"max":1,"byField":{"field":"area","values":{"alpha":1,"beta":5}},"onLimit":"cos"}},"steps":[{"name":"ask","from":"talking","to":"waiting","needs":[{"kind":"answer","roles":["cos"],"shape":"talk-ans","variants":["Ask"]}],"then":[{"kind":"record-data","mode":"set","targetField":"pendingClass","value":{"$literal":"ops"}},{"kind":"emit-message","messageKind":"ask-brief","toRole":"owner","payloadMap":{"msg":{"$answer":"msg"}}}],"bound":{"ref":"exchanges"}},{"name":"order","from":"talking","to":"talking","needs":[{"kind":"answer","roles":["cos"],"shape":"talk-ans","variants":["Order"]}],"then":[{"kind":"open-child","protocol":"child","forRole":"lead","seatScopeFromField":"project","dataMap":{"project":{"$answer":"project"}}}],"bound":{"ref":"exchanges"}},{"name":"resolve","from":"waiting","to":"talking","needs":[{"kind":"answer","roles":["owner","cos"],"shape":"wait-ans","variants":["Resolve"]},{"kind":"authorization","classFromCaseField":"pendingClass","allowedClasses":["ops","money"]}],"then":[{"kind":"record-data","mode":"append","targetField":"decisions","valueMap":{"outcome":{"$answer":"outcome"},"class":{"$field":"pendingClass"}}}]},{"name":"begin-close","from":"talking","to":"closing","needs":[{"kind":"answer","roles":["owner","cos"],"shape":"talk-ans","variants":["Close"]}],"then":[]},{"name":"finish","from":"closing","to":"closed","needs":[{"kind":"children","condition":"ended","allowEmpty":true}],"then":[]}]},"child":{"states":["ordered","closed"],"start":"ordered","final":["closed"],"data":"child-data","children":[],"steps":[{"name":"complete","from":"ordered","to":"closed","needs":[{"kind":"answer","roles":["lead"],"shape":"child-ans","variants":["Done"]}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
-    struct FakeStore {
-        artifacts: Vec<StoredSpecArtifact>,
-        entries: Vec<StoredEntry>,
+    fn build_store(spec: &InstallationSpec, lines: &[&str]) -> TestStore {
+        let h = spec.cases().cases_hash().as_str();
+        let mut store = TestStore::default();
+        store
+            .put_spec_artifact(
+                spec.cases().cases_hash(),
+                spec.cases().canonical_cases_json(),
+                TimestampMs::new(100),
+            )
+            .unwrap();
+        for (i, &line) in lines.iter().enumerate() {
+            let mut p = line.splitn(4, '|');
+            let (batch, kind, cid, raw) = (
+                p.next().unwrap(),
+                p.next().unwrap(),
+                p.next().unwrap(),
+                p.next().unwrap(),
+            );
+            let seq = u64::try_from(i).unwrap().saturating_add(1);
+            store.entries.push(StoredEntry {
+                seq: Some(seq),
+                batch_id: batch.into(),
+                id: format!("f-{seq:06}"),
+                at_ms: 100,
+                spec_version: h.into(),
+                case_id: (cid != "-").then(|| cid.into()),
+                provenance: StoredProvenance {
+                    source: "engine".into(),
+                    r#ref: None,
+                    method: "test".into(),
+                },
+                kind: kind.into(),
+                payload: from_str::<Value>(raw).unwrap(),
+            });
+        }
+        store
     }
 
-    impl FakeStore {
-        fn build(spec: &InstallationSpec, lines: &[&str]) -> Self {
-            let h = spec.cases().cases_hash().as_str();
-            let mut entries = Vec::new();
-            for (i, &line) in lines.iter().enumerate() {
-                let mut p = line.splitn(4, '|');
-                let (batch, kind, cid, raw) = (
-                    p.next().unwrap(),
-                    p.next().unwrap(),
-                    p.next().unwrap(),
-                    p.next().unwrap(),
-                );
-                let seq = u64::try_from(i).unwrap().saturating_add(1);
-                entries.push(StoredEntry {
-                    seq: Some(seq),
-                    batch_id: batch.into(),
-                    id: format!("f-{seq:06}"),
-                    at_ms: 100,
-                    spec_version: h.into(),
-                    case_id: (cid != "-").then(|| cid.into()),
-                    provenance: StoredProvenance {
-                        source: "engine".into(),
-                        r#ref: None,
-                        method: "test".into(),
-                    },
-                    kind: kind.into(),
-                    payload: from_str::<Value>(raw).unwrap(),
-                });
-            }
-            Self {
-                artifacts: vec![StoredSpecArtifact {
-                    cases_hash: h.into(),
-                    canonical_json: spec.cases().canonical_cases_json().into(),
-                    stored_at_ms: 100,
-                }],
-                entries,
-            }
-        }
-
-        fn run(spec: &InstallationSpec, lines: &[&str]) -> Result<ReplayedWorld, ReplayError> {
-            replay_from_store(&Self::build(spec, lines), &ValidatorRegistry::new())
-        }
-    }
-
-    impl TrailStore for FakeStore {
-        fn put_spec_artifact(
-            &mut self,
-            _: &CasesHash,
-            _: &str,
-            _: TimestampMs,
-        ) -> Result<(), StoreError> {
-            Ok(())
-        }
-        fn read_spec_artifacts(&self) -> Result<Vec<StoredSpecArtifact>, StoreError> {
-            Ok(self.artifacts.clone())
-        }
-        fn append_batch(&mut self, _: &[Entry]) -> Result<Vec<Seq>, StoreError> {
-            Ok(Vec::new())
-        }
-        fn read_all(&self) -> Result<Vec<StoredEntry>, StoreError> {
-            Ok(self.entries.clone())
-        }
-        fn read_since(&self, _: Seq) -> Result<Vec<StoredEntry>, StoreError> {
-            Ok(Vec::new())
-        }
+    fn run_lines(spec: &InstallationSpec, lines: &[&str]) -> Result<ReplayedWorld, ReplayError> {
+        replay_from_store(&build_store(spec, lines), &ValidatorRegistry::new())
     }
 
     fn t5a_spec() -> InstallationSpec {
@@ -100,7 +69,7 @@ mod tests {
             .unwrap()
             .admit()
             .unwrap();
-        let world = FakeStore::run(&spec, &[
+        let world = run_lines(&spec, &[
             r#"b-1|case-opened|c-1|{"case_id":"c-1","protocol":"rel","origin":{"kind":"external"},"data":{"v":"1"}}"#,
             r#"b-2|check-observed|c-1|{"case_id":"c-1","check":"ci","args":{"v":"1"},"ok":true}"#,
             r#"b-3|check-observed|c-1|{"case_id":"c-1","check":"health","args":{"v":"1"},"ok":true}"#,
@@ -116,14 +85,14 @@ mod tests {
     #[test]
     fn forged_external_open_and_orphan_child_open_rejected() {
         let spec = t5a_spec();
-        let err = FakeStore::run(&spec, &[
+        let err = run_lines(&spec, &[
             r#"b-1|case-opened|c-1|{"case_id":"c-1","protocol":"conv","origin":{"kind":"external"},"data":{"area":"alpha","decisions":[{"outcome":"approve","class":"money"}]}}"#,
         ]).unwrap_err();
         assert!(
             matches!(err, ReplayError::ForbiddenInitialField { ref field, .. } if field == "decisions")
         );
 
-        let err2 = FakeStore::run(&spec, &[
+        let err2 = run_lines(&spec, &[
             r#"b-1|case-opened|c-1|{"case_id":"c-1","protocol":"conv","origin":{"kind":"external"},"data":{"area":"alpha","decisions":[]}}"#,
             r#"b-2|case-opened|c-2|{"case_id":"c-2","protocol":"child","parent":"c-1","for_role":"lead","scope":"alpha","origin":{"kind":"child-effect","parent_case_id":"c-1","parent_step":"order"},"data":{"project":"alpha"}}"#,
         ]).unwrap_err();
@@ -168,7 +137,7 @@ mod tests {
                 r#"b-8|bound-resolved|c-1|{"case_id":"c-1","bound":{"kind":"shared","name":"exchanges"},"step":"ask","resolution":"hold","note":"closing"}"#,
             ],
         ]);
-        let world = FakeStore::run(&spec, &lines).unwrap();
+        let world = run_lines(&spec, &lines).unwrap();
         let c1 = CaseId::new("c-1").unwrap();
         let cos = SeatId::new("s-cos").unwrap();
         assert_eq!(world.debts(&c1).len(), 2);
@@ -186,7 +155,7 @@ mod tests {
             ],
         ]);
         assert!(matches!(
-            FakeStore::run(&spec, &bad_bound),
+            run_lines(&spec, &bad_bound),
             Err(ReplayError::InvalidBound { .. })
         ));
     }
@@ -200,7 +169,7 @@ mod tests {
             &[VALID_RESOLVE[0], VALID_RESOLVE[2], VALID_RESOLVE[3]],
         ]);
         assert!(matches!(
-            FakeStore::run(&spec, &no_auth),
+            run_lines(&spec, &no_auth),
             Err(ReplayError::UnjustifiedTransition { .. })
         ));
 
@@ -215,7 +184,7 @@ mod tests {
             ],
         ]);
         assert!(matches!(
-            FakeStore::run(&spec, &bad_auth),
+            run_lines(&spec, &bad_auth),
             Err(ReplayError::UnjustifiedAuthorization { .. })
         ));
 
@@ -230,7 +199,7 @@ mod tests {
             ],
         ]);
         assert!(matches!(
-            FakeStore::run(&spec, &bad_data),
+            run_lines(&spec, &bad_data),
             Err(ReplayError::UnjustifiedEffect { .. })
         ));
     }
@@ -248,7 +217,7 @@ mod tests {
             ],
         ]);
         assert!(matches!(
-            FakeStore::run(&spec, &bad_msg_payload),
+            run_lines(&spec, &bad_msg_payload),
             Err(ReplayError::UnjustifiedEffect { .. })
         ));
 
@@ -262,7 +231,7 @@ mod tests {
             ],
         ]);
         assert!(matches!(
-            FakeStore::run(&spec, &bad_msg_role),
+            run_lines(&spec, &bad_msg_role),
             Err(ReplayError::UnjustifiedEffect { .. })
         ));
 
@@ -276,13 +245,13 @@ mod tests {
             ],
         ]);
         assert!(matches!(
-            FakeStore::run(&spec, &bad_msg_step),
+            run_lines(&spec, &bad_msg_step),
             Err(ReplayError::UnjustifiedEffect { .. })
         ));
 
         let dropped_eff = chain(&[BASE_SETUP, &[VALID_ASK[0], VALID_ASK[1], VALID_ASK[2]]]);
         assert!(matches!(
-            FakeStore::run(&spec, &dropped_eff),
+            run_lines(&spec, &dropped_eff),
             Err(ReplayError::IncompleteBatchPendingEffects { .. })
         ));
     }
@@ -300,7 +269,7 @@ mod tests {
                 r#"b-6|step-taken|c-1|{"case_id":"c-1","step":"begin-close","from":"talking","to":"closing","visit":2}"#,
             ],
         ]);
-        let world = FakeStore::run(&spec, &open_child).unwrap();
+        let world = run_lines(&spec, &open_child).unwrap();
         assert_eq!(
             world.cases()[&CaseId::new("c-1").unwrap()].state().as_str(),
             "closing"
@@ -309,7 +278,7 @@ mod tests {
         let mut premature = open_child.clone();
         premature.push(r#"b-7|step-taken|c-1|{"case_id":"c-1","step":"finish","from":"closing","to":"closed","visit":3}"#);
         assert!(matches!(
-            FakeStore::run(&spec, &premature),
+            run_lines(&spec, &premature),
             Err(ReplayError::UnjustifiedTransition { .. })
         ));
 
@@ -323,9 +292,148 @@ mod tests {
             r#"b-8|step-taken|c-1|{"case_id":"c-1","step":"finish","from":"closing","to":"closed","visit":3}"#,
             r#"b-8|case-closed|c-1|{"case_id":"c-1","state":"closed"}"#,
         ]);
-        let closed = FakeStore::run(&spec, &finish_all).unwrap();
+        let closed = run_lines(&spec, &finish_all).unwrap();
         assert_eq!(
             closed.cases()[&CaseId::new("c-1").unwrap()].phase(),
+            CasePhase::Closed
+        );
+    }
+
+    #[test]
+    fn f4_b5_cancel_cascade_reason_parity_and_child_ended_enforced() {
+        let spec = t5a_spec();
+        let with_child = chain(&[
+            BASE_SETUP,
+            &[
+                r#"b-5|answer-recorded|c-1|{"case_id":"c-1","seat_id":"s-cos","role":"cos","shape":"talk-ans","payload":{"_tag":"Order","project":"alpha"}}"#,
+                r#"b-5|step-taken|c-1|{"case_id":"c-1","step":"order","from":"talking","to":"talking","visit":1}"#,
+                r#"b-5|case-opened|c-2|{"case_id":"c-2","protocol":"child","parent":"c-1","for_role":"lead","scope":"alpha","origin":{"kind":"child-effect","parent_case_id":"c-1","parent_step":"order"},"data":{"project":"alpha"}}"#,
+                r#"b-6|bound-limit-reached|c-1|{"case_id":"c-1","bound":{"kind":"shared","name":"exchanges"},"step":"order","limit":1,"owner_role":"cos"}"#,
+                r#"b-7|answer-recorded|c-1|{"case_id":"c-1","seat_id":"s-cos","role":"cos","shape":"bound-resolution","payload":{"_tag":"Abort","reason":"stop"}}"#,
+                r#"b-7|bound-resolved|c-1|{"case_id":"c-1","bound":{"kind":"shared","name":"exchanges"},"step":"order","resolution":"abort","note":"stop"}"#,
+            ],
+        ]);
+        let mut parent_only = with_child.clone();
+        parent_only.push(r#"b-7|case-cancelled|c-1|{"case_id":"c-1","reason":"stop"}"#);
+        assert!(matches!(
+            run_lines(&spec, &parent_only),
+            Err(ReplayError::InvalidCancel { .. })
+        ));
+
+        let mut wrong_reason = with_child.clone();
+        wrong_reason.push(r#"b-7|case-cancelled|c-2|{"case_id":"c-2","reason":"other"}"#);
+        assert!(matches!(
+            run_lines(&spec, &wrong_reason),
+            Err(ReplayError::InvalidCancel { .. })
+        ));
+
+        let mut missing_ce = with_child.clone();
+        missing_ce.extend_from_slice(&[
+            r#"b-7|case-cancelled|c-2|{"case_id":"c-2","reason":"stop"}"#,
+            r#"b-7|case-cancelled|c-1|{"case_id":"c-1","reason":"stop"}"#,
+        ]);
+        assert!(matches!(
+            run_lines(&spec, &missing_ce),
+            Err(ReplayError::IncompleteBatch { .. })
+        ));
+
+        let mut dup_ce = with_child;
+        dup_ce.extend_from_slice(&[
+            r#"b-7|case-cancelled|c-2|{"case_id":"c-2","reason":"stop"}"#,
+            r#"b-7|child-ended|c-1|{"parent_case_id":"c-1","child_case_id":"c-2","protocol":"child","outcome":"cancelled"}"#,
+            r#"b-7|child-ended|c-1|{"parent_case_id":"c-1","child_case_id":"c-2","protocol":"child","outcome":"cancelled"}"#,
+        ]);
+        assert!(matches!(
+            run_lines(&spec, &dup_ce),
+            Err(ReplayError::InvalidChildEnded { .. })
+        ));
+    }
+
+    #[test]
+    fn b2_f7_f9_and_b5_open_tampering_rejected() {
+        let spec = t5a_spec();
+        let bl = r#"b-7|bound-limit-reached|c-1|{"case_id":"c-1","bound":{"kind":"shared","name":"exchanges"},"step":"ask","limit":1,"owner_role":"cos"}"#;
+        let pending = chain(&[BASE_SETUP, VALID_ASK, VALID_RESOLVE, &[bl]]);
+        let mut step_b = pending.clone();
+        step_b.extend_from_slice(&[
+            r#"b-8|answer-recorded|c-1|{"case_id":"c-1","seat_id":"s-cos","role":"cos","shape":"talk-ans","payload":{"_tag":"Close"}}"#,
+            r#"b-8|step-taken|c-1|{"case_id":"c-1","step":"begin-close","from":"talking","to":"closing","visit":3}"#,
+        ]);
+        assert!(matches!(
+            run_lines(&spec, &step_b),
+            Err(ReplayError::InvalidBound { .. })
+        ));
+
+        let mut dup_b = pending;
+        dup_b.push(r#"b-8|bound-limit-reached|c-1|{"case_id":"c-1","bound":{"kind":"shared","name":"exchanges"},"step":"order","limit":1,"owner_role":"cos"}"#);
+        assert!(matches!(
+            run_lines(&spec, &dup_b),
+            Err(ReplayError::InvalidBound { .. })
+        ));
+
+        let mut wrong_st = chain(&[BASE_SETUP, VALID_ASK]);
+        wrong_st.push(bl);
+        assert!(matches!(
+            run_lines(&spec, &wrong_st),
+            Err(ReplayError::InvalidBound { .. })
+        ));
+
+        let bad_role = &[
+            r#"b-1|case-opened|c-1|{"case_id":"c-1","protocol":"conv","for_role":"ghost","origin":{"kind":"external"},"data":{"area":"alpha","decisions":[]}}"#,
+        ];
+        assert!(matches!(
+            run_lines(&spec, bad_role),
+            Err(ReplayError::UnknownRole { .. })
+        ));
+        let bad_child = &[
+            BASE_SETUP[0],
+            r#"b-2|case-opened|c-2|{"case_id":"c-2","protocol":"conv","parent":"c-1","origin":{"kind":"external"},"data":{"area":"beta","decisions":[]}}"#,
+        ];
+        assert!(matches!(
+            run_lines(&spec, bad_child),
+            Err(ReplayError::UnjustifiedChildOpen { .. })
+        ));
+        let bad_od = &[
+            r#"b-1|case-opened|c-1|{"case_id":"c-1","protocol":"conv","origin":{"kind":"external"},"data":{"area":"alpha","decisions":[],"extra":"x"}}"#,
+        ];
+        assert!(matches!(
+            run_lines(&spec, bad_od),
+            Err(ReplayError::InvalidCaseData { .. })
+        ));
+    }
+
+    #[test]
+    fn f2_f6_and_f8_replay_invariants_enforced() {
+        let f2_spec = StoredInstallationSpec::from_json_str(
+            r#"{"format":"telar.spec/1","name":"f2","governedBy":"ops","schemas":{"d":{"kind":"struct","fields":{}},"m":{"kind":"struct","fields":{"text":{"schema":{"kind":"string","nonEmpty":true}}}},"u":{"kind":"union","tag":"kind","variants":{"Go":{"kind":"struct","fields":{"kind":{"schema":{"kind":"literal","value":"Go"}}}}}}},"classes":{"ops":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{},"actions":{},"messages":{"ping":{"payload":"m","template":"{{text}}","ack":{"kind":"none"}}},"root":"p","protocols":{"p":{"states":["open","a","b","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"s1","from":"open","to":"a","needs":[{"kind":"message","messageKind":"ping","fromRoles":["owner"]}],"then":[]},{"name":"s2","from":"open","to":"b","needs":[{"kind":"message","messageKind":"ping","fromRoles":["owner"]}],"then":[]},{"name":"go","from":"a","to":"done","needs":[{"kind":"answer","roles":["owner"],"shape":"u","variants":["Go"]}],"then":[]},{"name":"go2","from":"b","to":"done","needs":[],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#,
+        ).unwrap().admit().unwrap();
+        let base = &[
+            r#"b-1|case-opened|c-1|{"case_id":"c-1","protocol":"p","origin":{"kind":"external"},"data":{}}"#,
+            r#"b-2|seat-bound|-|{"seat_id":"s-1","role":"owner","binding":{"kind":"all"}}"#,
+            r#"b-3|message-recorded|c-1|{"case_id":"c-1","origin":{"kind":"direct-seat","from_seat":"s-1"},"from_role":"owner","to_role":"owner","message_kind":"ping","payload":{"text":"hi"},"rendered":"hi"}"#,
+        ];
+        assert!(matches!(
+            run_lines(&f2_spec, base),
+            Err(ReplayError::IncompleteBatchPendingStep { .. })
+        ));
+        let mut wrong_step = base.to_vec();
+        wrong_step.push(
+            r#"b-3|step-taken|c-1|{"case_id":"c-1","step":"s2","from":"open","to":"b","visit":1}"#,
+        );
+        assert!(matches!(
+            run_lines(&f2_spec, &wrong_step),
+            Err(ReplayError::UnjustifiedTransition { .. })
+        ));
+
+        let mut custom_tag = base.to_vec();
+        custom_tag.extend_from_slice(&[
+            r#"b-3|step-taken|c-1|{"case_id":"c-1","step":"s1","from":"open","to":"a","visit":1}"#,
+            r#"b-4|answer-recorded|c-1|{"case_id":"c-1","seat_id":"s-1","role":"owner","shape":"u","payload":{"kind":"Go"}}"#,
+            r#"b-4|step-taken|c-1|{"case_id":"c-1","step":"go","from":"a","to":"done","visit":2}"#,
+            r#"b-4|case-closed|c-1|{"case_id":"c-1","state":"done"}"#,
+        ]);
+        assert_eq!(
+            run_lines(&f2_spec, &custom_tag).unwrap().cases()[&CaseId::new("c-1").unwrap()].phase(),
             CasePhase::Closed
         );
     }

@@ -9,7 +9,7 @@ use crate::loader::{
 use crate::matcher::{matches_subset, substitute_aliases};
 use std::collections::BTreeMap;
 use telar_core::case::{
-    DebtReason, Engine, OpenCaseRequest, OpenDebt, ReplayedWorld, SendMessageRequest,
+    DebtReason, Engine, EngineError, OpenCaseRequest, OpenDebt, ReplayedWorld, SendMessageRequest,
 };
 use telar_core::protocol::{CaseId, DataMap, MessageKindName, RoleName};
 use telar_core::seat::{SeatBinding, SeatId, SeatPhase, SeatView};
@@ -35,6 +35,7 @@ pub(super) fn resolve_seat_alias(alias_ref: &str, aliases: &Aliases) -> Option<S
 
 pub(super) fn run_t5a_input(
     engine: &mut LiveEngine,
+    idx: usize,
     input: &ScenarioInput,
     aliases: &mut Aliases,
 ) -> Option<StepResult> {
@@ -64,7 +65,10 @@ pub(super) fn run_t5a_input(
             case_alias,
             seat_alias,
             payload,
-        } => Some(run_answer(engine, case_alias, seat_alias, payload, aliases)),
+        } => {
+            let pair = (case_alias.as_str(), seat_alias.as_str());
+            Some(run_answer(engine, idx, pair, payload, aliases))
+        }
         ScenarioInput::Message {
             case_alias,
             seat_alias,
@@ -168,17 +172,21 @@ fn resolve_case_seat(
 
 fn run_answer(
     engine: &mut Engine<SqliteTrailStore, ManualClock>,
-    case_alias: &str,
-    seat_alias: &str,
+    idx: usize,
+    (case_alias, seat_alias): (&str, &str),
     payload: &DataMap,
     aliases: &BTreeMap<String, String>,
 ) -> StepResult {
     match resolve_case_seat(case_alias, seat_alias, aliases) {
-        Ok((cid, sid)) => StepResult::from_res(engine.submit_answer(
-            &cid,
-            &sid,
-            substitute_data_map(payload, aliases),
-        )),
+        Ok((cid, sid)) => {
+            match engine.submit_answer(&cid, &sid, substitute_data_map(payload, aliases)) {
+                Ok(entries) => StepResult::ok(entries),
+                Err(err @ EngineError::InvalidAnswerShape { .. }) => {
+                    StepResult::custom_err(err.code(), format!("steps[{idx}].input.payload: {err}"))
+                }
+                Err(err) => StepResult::err(&err),
+            }
+        }
         Err(e) => e,
     }
 }
@@ -354,6 +362,14 @@ fn pick_signed_index(items: &[String], index: i64) -> Option<String> {
     items.get(usize::try_from(pos).ok()?).cloned()
 }
 
+struct ScriptedReplyPick {
+    seat_id: SeatId,
+    role: RoleName,
+    reply_idx: usize,
+    case_id: CaseId,
+    payload: DataMap,
+}
+
 pub(super) fn drain_world_seats(
     idx: usize,
     scenario: &LoadedScenario,
@@ -364,21 +380,23 @@ pub(super) fn drain_world_seats(
     if scenario.world.seats.is_empty() {
         return Ok(Vec::new());
     }
+    let max_replies: usize = scenario.world.seats.values().map(Vec::len).sum();
     let mut emitted = Vec::new();
-    for _ in 0..256 {
-        let Some((seat_id, case_id, payload)) =
-            next_scripted_reply(scenario, engine, aliases, consumed)
-        else {
+    for _ in 0..=max_replies {
+        let Some(pick) = next_scripted_reply(scenario, engine, aliases, consumed) else {
             return Ok(emitted);
         };
-        match engine.submit_answer(&case_id, &seat_id, payload) {
+        match engine.submit_answer(&pick.case_id, &pick.seat_id, pick.payload) {
             Ok(entries) => emitted.extend(entries),
             Err(err) => {
+                let path = format!("world.seats.{}[{}].payload", pick.role, pick.reply_idx);
                 return Err(ScenarioFailure::new(
                     idx,
-                    "world.seats",
+                    path.clone(),
                     format!(
-                        "scripted {seat_id} on {case_id} refused ({}): {err}",
+                        "{path}: scripted {} on {} refused ({}): {err}",
+                        pick.seat_id,
+                        pick.case_id,
                         err.code()
                     ),
                 ));
@@ -388,7 +406,7 @@ pub(super) fn drain_world_seats(
     Err(ScenarioFailure::new(
         idx,
         "world.seats",
-        "scripted seat drain loop exceeded 256 iterations",
+        format!("scripted seat drain loop exceeded {max_replies} scripted replies"),
     ))
 }
 
@@ -397,7 +415,7 @@ fn next_scripted_reply(
     engine: &LiveEngine,
     aliases: &Aliases,
     consumed: &mut BTreeMap<RoleName, Vec<bool>>,
-) -> Option<(SeatId, CaseId, DataMap)> {
+) -> Option<ScriptedReplyPick> {
     let active: Vec<(SeatId, RoleName)> = engine
         .seats()
         .iter()
@@ -409,7 +427,7 @@ fn next_scripted_reply(
             continue;
         };
         let flags = consumed
-            .entry(role)
+            .entry(role.clone())
             .or_insert_with(|| vec![false; replies.len()]);
         for debt in engine.seat_debts(&seat_id) {
             let Some(pos) = find_matching_reply(replies, flags, &debt, aliases) else {
@@ -419,11 +437,13 @@ fn next_scripted_reply(
                 *slot = true;
             }
             let reply = replies.get(pos)?;
-            return Some((
+            return Some(ScriptedReplyPick {
                 seat_id,
-                debt.case_id,
-                substitute_data_map(&reply.payload, aliases),
-            ));
+                role,
+                reply_idx: pos,
+                case_id: debt.case_id,
+                payload: substitute_data_map(&reply.payload, aliases),
+            });
         }
     }
     None

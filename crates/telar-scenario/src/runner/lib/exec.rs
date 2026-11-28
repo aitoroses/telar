@@ -209,7 +209,7 @@ fn execute_steps(
     };
     let mut all_entries: Vec<Entry> = Vec::new();
     for (idx, step) in scenario.steps.iter().enumerate() {
-        let mut result = run_single_input(&mut engine, &step.input, &mut state.aliases);
+        let mut result = run_single_input(&mut engine, idx, &step.input, &mut state.aliases);
         finish_step_effects((idx, step, scenario), &mut engine, &mut result, &mut state)?;
         all_entries.extend(result.entries.iter().cloned());
         let view = RunView {
@@ -279,10 +279,11 @@ struct RunView<'a> {
 
 fn run_single_input(
     engine: &mut Engine<SqliteTrailStore, ManualClock>,
+    idx: usize,
     input: &ScenarioInput,
     aliases: &mut BTreeMap<String, String>,
 ) -> StepResult {
-    if let Some(res) = run_t5a_input(engine, input, aliases) {
+    if let Some(res) = run_t5a_input(engine, idx, input, aliases) {
         return res;
     }
     match input {

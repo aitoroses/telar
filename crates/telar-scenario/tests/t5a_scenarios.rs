@@ -250,4 +250,81 @@ mod tests {
             ScenarioOutcome::Passed { steps_run: 14 }
         );
     }
+
+    fn run_scripted_drain_count(total_replies: usize, tag: &str) {
+        let spec: Value = serde_json::from_str(
+            r#"{"format":"telar.spec/1","name":"drain","governedBy":"p","schemas":{"d":{"kind":"struct","fields":{}},"r":{"kind":"union","tag":"_tag","variants":{"Repeat":{"kind":"struct","fields":{}},"Leave":{"kind":"struct","fields":{}}}}},"classes":{"p":{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}},"roles":{"actor":{"view":"all"}},"checks":{},"actions":{},"messages":{},"root":"w","protocols":{"w":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"again","from":"open","to":"open","needs":[{"kind":"answer","roles":["actor"],"shape":"r","variants":["Repeat"]}],"then":[],"bound":{"max":300,"onLimit":"actor"}},{"name":"leave","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"r","variants":["Leave"]}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#,
+        )
+        .unwrap();
+        let mut replies: Vec<Value> = (0..total_replies.saturating_sub(1))
+            .map(|_| json!({ "onCase": "$c", "payload": { "_tag": "Repeat" } }))
+            .collect();
+        replies.push(json!({ "onCase": "$c", "payload": { "_tag": "Leave" } }));
+        let scen = json!({
+            "format": "telar.scenario/1",
+            "id": tag,
+            "title": tag,
+            "spec": spec,
+            "world": { "seats": { "actor": replies } },
+            "steps": [
+                { "input": { "kind": "open", "protocol": "w", "as": "c" } },
+                { "input": { "kind": "bind-seat", "role": "actor", "binding": "all", "as": "s" }, "expect": { "phases": { "$c": "closed" } } }
+            ]
+        });
+        let loaded = load_scenario_from_str(&scen.to_string(), None, "").unwrap();
+        let dir = scratch(tag).unwrap();
+        let kind = PowerKind::Files {
+            root: dir.to_str().unwrap().to_owned(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let files = FilesPower::from_grant(grant).unwrap();
+        assert_eq!(
+            run_loaded_scenario_with_trail(
+                &loaded,
+                &files,
+                "trail.sqlite",
+                ValidatorRegistry::new()
+            ),
+            ScenarioOutcome::Passed { steps_run: 2 }
+        );
+    }
+
+    #[test]
+    fn f11_scripted_drain_handles_256_and_more_replies_with_replay() {
+        run_scripted_drain_count(256, "t5a_f11_drain_256");
+        run_scripted_drain_count(260, "t5a_f11_drain_260");
+    }
+
+    #[test]
+    fn f12_explicit_and_scripted_invalid_answers_preserve_paths_and_brief_errors() {
+        let bad_brief = invalid_brief();
+        let steps = json!([
+            { "input": { "kind": "open", "protocol": "conversation", "data": { "kind": "subject", "title": "F12", "doneWhen": "d", "area": "beta", "notes": [] }, "as": "c1" } },
+            { "input": { "kind": "bind-seat", "binding": "all", "role": "chief-of-staff", "as": "cos" } },
+            {
+                "input": { "kind": "answer", "case": "$c1", "seat": "$cos", "payload": { "_tag": "Note", "understood": 2 } },
+                "expect": { "result": { "ok": false, "code": "INVALID_ANSWER_SHAPE", "reasonContains": "understood" } }
+            },
+            {
+                "input": { "kind": "answer", "case": "$c1", "seat": "$cos", "payload": { "_tag": "AskNonReserved", "brief": bad_brief, "operation": { "_tag": "AcceptScope", "project": "beta", "scopeId": "s" } } },
+                "expect": { "result": { "ok": false, "code": "INVALID_ANSWER_SHAPE", "reasonContains": "brief" } }
+            }
+        ]);
+        assert_eq!(
+            run_guild("guild/f12-explicit", &json!({}), &steps),
+            ScenarioOutcome::Passed { steps_run: 4 }
+        );
+        let bad_world = json!({ "seats": { "chief-of-staff": [{ "onCase": "$c1", "payload": { "_tag": "Note", "understood": 2 } }] } });
+        let bad_steps = json!([
+            { "input": { "kind": "open", "protocol": "conversation", "data": { "kind": "subject", "title": "F12s", "doneWhen": "d", "area": "beta", "notes": [] }, "as": "c1" } },
+            { "input": { "kind": "bind-seat", "binding": "all", "role": "chief-of-staff", "as": "cos" } }
+        ]);
+        let ScenarioOutcome::Failed { failures } =
+            run_guild("guild/f12-scripted", &bad_world, &bad_steps)
+        else {
+            panic!("expected scripted failure");
+        };
+        assert_eq!(failures[0].check, "world.seats.chief-of-staff[0].payload");
+        assert!(failures[0].message.contains("understood"));
+    }
 }

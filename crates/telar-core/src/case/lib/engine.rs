@@ -713,7 +713,15 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         Ok(())
     }
 
-    pub(super) fn commit_batch(&mut self, staged: StagedBatch) -> Result<Vec<Entry>, EngineError> {
+    pub(super) fn commit_batch(
+        &mut self,
+        mut staged: StagedBatch,
+    ) -> Result<Vec<Entry>, EngineError> {
+        super::verify_table_batch_complete(
+            self.reducer.artifacts(),
+            &mut staged.table,
+            &staged.batch_id,
+        )?;
         let seqs = self.store.append_batch(&staged.entries)?;
         let committed = staged
             .entries

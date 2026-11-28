@@ -1,6 +1,9 @@
 mod codec;
 
-use self::codec::{encode_t5a_payload, parse_bound_resolution, parse_open_origin, parse_t5a_fact};
+use self::codec::{
+    encode_data_or_bound, encode_message, encode_seat_or_decision, parse_bound_resolution,
+    parse_open_origin, parse_t5a_fact,
+};
 use crate::protocol::{
     BoundKey, BoundLimit, CaseId, CasesHash, CheckId, ClassName, DataMap, JsonInteger,
     MessageKindName, NonEmptyString, ProtocolName, RecordMode, RoleName, SchemaName, StateName,
@@ -338,28 +341,52 @@ impl ChildEndOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AnswerShape {
+enum AnswerShapeKind {
     Schema(SchemaName),
     BoundResolution,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerShape(AnswerShapeKind);
+
 impl AnswerShape {
     pub const BOUND_RESOLUTION_STR: &'static str = "bound-resolution";
-
+    #[must_use]
+    pub const fn bound_resolution() -> Self {
+        Self(AnswerShapeKind::BoundResolution)
+    }
+    pub fn schema(name: SchemaName) -> Result<Self, TrailError> {
+        if name.as_str() == Self::BOUND_RESOLUTION_STR {
+            return Err(malformed(
+                "answer-recorded",
+                "schema name \"bound-resolution\" is reserved",
+            ));
+        }
+        Ok(Self(AnswerShapeKind::Schema(name)))
+    }
     pub fn parse(raw: &str) -> Result<Self, TrailError> {
         if raw == Self::BOUND_RESOLUTION_STR {
-            return Ok(Self::BoundResolution);
+            return Ok(Self::bound_resolution());
         }
-        SchemaName::new(raw)
-            .map(Self::Schema)
-            .map_err(|err| malformed("answer-recorded", err.to_string()))
+        Self::schema(SchemaName::new(raw).map_err(|e| malformed("answer-recorded", e.to_string()))?)
     }
     #[must_use]
     pub fn as_str(&self) -> &str {
-        match self {
-            Self::Schema(name) => name.as_str(),
-            Self::BoundResolution => Self::BOUND_RESOLUTION_STR,
+        match &self.0 {
+            AnswerShapeKind::Schema(name) => name.as_str(),
+            AnswerShapeKind::BoundResolution => Self::BOUND_RESOLUTION_STR,
         }
+    }
+    #[must_use]
+    pub const fn as_schema(&self) -> Option<&SchemaName> {
+        match &self.0 {
+            AnswerShapeKind::Schema(name) => Some(name),
+            AnswerShapeKind::BoundResolution => None,
+        }
+    }
+    #[must_use]
+    pub const fn is_bound_resolution(&self) -> bool {
+        matches!(self.0, AnswerShapeKind::BoundResolution)
     }
 }
 
@@ -546,12 +573,12 @@ impl Fact {
             | Self::SeatClosed { .. }
             | Self::RoleAvailabilityChanged { .. }
             | Self::AnswerRecorded { .. }
-            | Self::AuthorizationRecorded { .. }
-            | Self::MessageRecorded { .. }
-            | Self::CaseDataRecorded { .. }
+            | Self::AuthorizationRecorded { .. } => encode_seat_or_decision(self),
+            Self::MessageRecorded { .. } => encode_message(self),
+            Self::CaseDataRecorded { .. }
             | Self::BoundLimitReached { .. }
             | Self::BoundResolved { .. }
-            | Self::ChildEnded { .. } => encode_t5a_payload(self),
+            | Self::ChildEnded { .. } => encode_data_or_bound(self),
         }
     }
 }
@@ -1014,5 +1041,21 @@ mod tests {
             empty_cancel.check().unwrap_err(),
             TrailError::MalformedPayload { .. }
         ));
+    }
+
+    #[test]
+    fn answer_shape_is_injective_and_reserves_bound_resolution() {
+        use super::AnswerShape;
+        use crate::protocol::SchemaName;
+        assert!(AnswerShape::schema(SchemaName::new("bound-resolution").unwrap()).is_err());
+        let br = AnswerShape::bound_resolution();
+        assert!(br.is_bound_resolution() && br.as_schema().is_none());
+        assert_eq!(AnswerShape::parse(br.as_str()).unwrap(), br);
+        let s = AnswerShape::schema(SchemaName::new("talk-answer").unwrap()).unwrap();
+        assert!(
+            !s.is_bound_resolution()
+                && s.as_schema().map(SchemaName::as_str) == Some("talk-answer")
+        );
+        assert_eq!(AnswerShape::parse(s.as_str()).unwrap(), s);
     }
 }
