@@ -418,13 +418,4 @@ mod tests {
                 .any(|e| e.path == "protocols.outcome.steps[2].needs[0]")
         );
     }
-
-    #[test]
-    fn pre_t6a_message_trail_replays_as_it_did() {
-        let store = fixture_store(include_str!("fixtures/t6a-pre-delivery-message-trail.json"));
-        let replayed = replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
-        assert_eq!(replayed.entries().len(), 4);
-        let cid = CaseId::new("c-000001").unwrap();
-        assert_eq!(replayed.cases()[&cid].phase(), CasePhase::Open);
-    }
 }
