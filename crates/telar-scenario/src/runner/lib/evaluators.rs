@@ -5,13 +5,14 @@ use telar_core::protocol::{DataMap, EvaluatorId, data_map_to_value};
 use telar_core::world::{CheckEvaluator, Evaluation, EvaluatorError, EvaluatorRegistry};
 
 #[derive(Debug)]
-pub(super) struct RunEvaluators {
+pub struct RunEvaluators {
     std: EvaluatorRegistry,
     plugins: Rc<RefCell<PluginHost>>,
 }
 
 impl RunEvaluators {
-    pub(super) const fn new(std: EvaluatorRegistry, plugins: Rc<RefCell<PluginHost>>) -> Self {
+    #[must_use]
+    pub const fn new(std: EvaluatorRegistry, plugins: Rc<RefCell<PluginHost>>) -> Self {
         Self { std, plugins }
     }
 }

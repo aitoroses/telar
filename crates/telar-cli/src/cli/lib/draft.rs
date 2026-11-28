@@ -1,5 +1,5 @@
 use super::plugins::{PluginArgParser, PluginSpec, mint_process_power};
-use super::{Streams, default_validators, grant_for_path, req_flag_val};
+use super::{Streams, default_evaluators, default_validators, grant_for_path, req_flag_val};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::io::{self, Write};
@@ -14,9 +14,10 @@ use telar_core::protocol::{
 };
 use telar_core::seat::SeatId;
 use telar_core::trail::TrailStore;
-use telar_core::world::{GateError, ManualClock, NoEvaluators, SendGate, SendVerdict, TimestampMs};
+use telar_core::world::{GateError, ManualClock, SendGate, SendVerdict, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginHost, PluginSet, StdioSendGate};
+use telar_scenario::runner::RunEvaluators;
 use telar_store::sqlite::SqliteTrailStore;
 
 const DRAFT_SCHEMA_JSON: &str =
@@ -150,11 +151,12 @@ fn open_trail(
         .last()
         .map_or(1, |e| e.at_ms.saturating_add(1));
     let plugins = plugin_host(plugin_specs)?;
+    let evaluators = RunEvaluators::new(default_evaluators(), Rc::clone(&plugins));
     let engine = Engine::open_existing(
         store,
         ManualClock::new(TimestampMs::new(next_ts)),
         default_validators(),
-        (Box::new(NoEvaluators), |hook: Option<&NamespacedName>| {
+        (Box::new(evaluators), |hook: Option<&NamespacedName>| {
             let Some(hook) = hook else {
                 return Ok(None);
             };

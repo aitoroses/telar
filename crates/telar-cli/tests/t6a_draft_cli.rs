@@ -427,4 +427,48 @@ mod tests {
         assert!(first_line(&check).unwrap().starts_with("UNSATISFIED_NEED"));
         assert_eq!(first_line(&check), first_line(&answer));
     }
+
+    const COMPUTED_SCENARIO: &str = r#"{"format":"telar.scenario/1","id":"t6a/cli-computed","title":"an answer step gated by a std and a plugin check","spec":{"format":"telar.spec/1","name":"cli-computed","governedBy":"ops","schemas":{"data":{"kind":"struct","fields":{"score":{"schema":{"kind":"number"}},"limit":{"schema":{"kind":"number"}}}},"cmp":{"kind":"struct","fields":{"left":{"schema":{"kind":"number"}},"right":{"schema":{"kind":"number"}},"op":{"schema":{"kind":"enum","values":["gt"]}}}},"none":{"kind":"struct","fields":{}},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{"gate.over":{"input":"cmp","evaluator":"telar.std/compare/1"},"guild.majority":{"input":"none","evaluator":"guild.majority"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"data","openData":"data","children":[],"steps":[{"name":"go","from":"open","to":"done","then":[],"needs":[{"kind":"answer","roles":["lead"],"shape":"ans"},{"kind":"check","check":"gate.over","args":{"left":{"$field":"score"},"op":{"$literal":"gt"},"right":{"$field":"limit"}}},{"kind":"check","check":"guild.majority","args":{}}]}]}},"roster":{"seating":{},"caps":{},"grants":{}}},"steps":[{"input":{"kind":"open","protocol":"p","data":{"score":5,"limit":3}}},{"input":{"kind":"open","protocol":"p","data":{"score":1,"limit":3}}},{"input":{"kind":"bind-seat","role":"lead","binding":"all","as":"s"}}]}"#;
+    const MAJORITY_SCRIPT: &str = r#"printf '%s\n' '{"type":"declare","v":1,"name":"maj","fills":["check:guild.majority"]}'; while IFS= read -r line; do id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'); printf '{"type":"answer","id":"%s","value":{"holds":true}}\n' "$id"; done"#;
+
+    #[test]
+    fn check_and_answer_run_the_std_and_plugin_checks_the_pinned_spec_uses() {
+        let dir = scratch("t6a-cli-computed").unwrap();
+        let scenario = serde_json::from_str(COMPUTED_SCENARIO).unwrap();
+        let trail = seed_trail(&dir, &scenario, Some(MAJORITY_SCRIPT));
+        let draft = |case: &str| {
+            let out = dir.join(format!("{case}.draft.json"));
+            let args = ["draft", "--seat", "s-000001", "--case", case, "--out"];
+            telar_bin()
+                .args(args)
+                .arg(&out)
+                .arg("--trail")
+                .arg(&trail)
+                .assert()
+                .success();
+            write_answer(&out, json!({ "text": "ready" }));
+            out
+        };
+        let (over, under, with) = (
+            draft("c-000001"),
+            draft("c-000002"),
+            plugin(MAJORITY_SCRIPT),
+        );
+        let stderr = |sub, file, extra| {
+            String::from_utf8_lossy(&run_file_cmd(sub, &trail, file, extra).stderr).into_owned()
+        };
+        assert!(stderr("check", &under, &with).contains("UNSATISFIED_NEED"));
+        assert!(stderr("check", &over, &[]).contains("EVALUATOR_FAILED"));
+        assert!(run_file_cmd("check", &trail, &over, &with).status.success());
+        assert!(
+            run_file_cmd("answer", &trail, &over, &with)
+                .status
+                .success()
+        );
+        telar_bin()
+            .args(["scenario", "replay"])
+            .arg(&trail)
+            .assert()
+            .success();
+    }
 }
