@@ -2,19 +2,14 @@ expect: bound debt is payable violated
 bug: answering Abort to a reached bound no longer cancels the case tree
 
 diff --git a/crates/telar-core/src/case/lib/engine_ops.rs b/crates/telar-core/src/case/lib/engine_ops.rs
-index 210cd26..5fd22b0 100644
 --- a/crates/telar-core/src/case/lib/engine_ops.rs
 +++ b/crates/telar-core/src/case/lib/engine_ops.rs
-@@ -322,11 +322,7 @@ fn handle_pending_bound_admitted<S: TrailStore, C: Clock>(
-     )?;
+@@ -337,7 +337,7 @@
+     writer.stage(staged, "bound-resolve", resolved)?;
      match res.kind() {
-         BoundResolutionKind::Hold => {}
--        BoundResolutionKind::Abort => {
--            engine
--                .stager()
--                .stage_cascading_cancel(&mut staged, &case_id, res.note())?;
--        }
-+        BoundResolutionKind::Abort => {}
+         BoundResolutionKind::Hold => Ok(()),
+-        BoundResolutionKind::Abort => writer.stage_cascading_cancel(staged, case_id, res.note()),
++        BoundResolutionKind::Abort => Ok(()),
      }
-     engine.commit_batch(staged)
  }
+ 

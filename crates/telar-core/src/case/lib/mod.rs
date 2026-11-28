@@ -331,6 +331,8 @@ pub enum ReplayError {
     MissingDueMiss { batch_id: String },
     #[error("batch {batch_id} omits or alters the effect of a miss")]
     MissingMissEffect { batch_id: String },
+    #[error("batch {batch_id} differs from what live staging writes at entry {index}")]
+    RestageMismatch { batch_id: String, index: usize },
 }
 
 pub(super) enum CheckArgProblem {
@@ -580,6 +582,17 @@ impl WorldReducer {
 
     pub(super) fn replace_table(&mut self, table: CaseTable) {
         self.table = table;
+    }
+
+    pub(super) fn apply_input_observations(&mut self, batch: &[Entry]) -> Result<(), ReplayError> {
+        for entry in batch {
+            if let Fact::ExtensionObserved(obs) = entry.fact()
+                && matches!(obs.point(), ExtensionPoint::Input(_))
+            {
+                self.apply_extension_observation(entry.spec_version(), obs.clone())?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn awaited_checks(&self) -> Vec<AwaitedCheck> {
@@ -1227,16 +1240,14 @@ pub(super) fn replay_entries(
     let mut plugins = RecordedPlugins(evaluators);
     for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
         verify_batch_timestamp(batch)?;
-        let consumed = match restage_batch(&reducer, batch, (validators, &mut plugins))? {
-            Some((table, consumed)) => {
-                reducer.replace_table(table);
-                consumed
-            }
-            None => 0,
-        };
+        if let Some(table) = restage_batch(&reducer, batch, (validators, &mut plugins))? {
+            reducer.replace_table(table);
+            reducer.apply_input_observations(batch)?;
+            continue;
+        }
         let mut memo = recorded_answers(batch)?;
         let mut answers = BatchEvaluator::new(&mut plugins, &mut memo);
-        for entry in batch.iter().skip(consumed) {
+        for entry in batch {
             reducer.apply_entry(entry, validators, &mut answers)?;
         }
         if let Some(last) = batch.last() {
