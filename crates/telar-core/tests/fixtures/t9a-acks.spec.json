@@ -1,0 +1,56 @@
+{
+  "format": "telar.spec/1",
+  "name": "t9a-acks",
+  "governedBy": "ops",
+  "schemas": {
+    "str": {"kind": "string", "nonEmpty": true},
+    "note": {"kind": "struct", "fields": {"text": {"schema": {"kind": "ref", "schema": "str"}}}},
+    "work-data": {"kind": "struct", "fields": {}},
+    "done-ans": {"kind": "struct", "fields": {}},
+    "miss-open": {"kind": "struct", "fields": {"message": {"schema": {"kind": "ref", "schema": "str"}}, "messageKind": {"schema": {"kind": "ref", "schema": "str"}}, "toRole": {"schema": {"kind": "ref", "schema": "str"}, "optional": true}}},
+    "miss-data": {"kind": "struct", "fields": {"message": {"schema": {"kind": "ref", "schema": "str"}}, "messageKind": {"schema": {"kind": "ref", "schema": "str"}}, "toRole": {"schema": {"kind": "ref", "schema": "str"}, "optional": true}}}
+  },
+  "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
+  "roles": {"lead": {"view": "all"}, "chief-of-staff": {"view": "all"}},
+  "checks": {},
+  "actions": {},
+  "messages": {
+    "ask-brief": {
+      "payload": "note",
+      "template": "{{text}}",
+      "ack": {"kind": "read", "within": 14400000, "onMiss": [{"kind": "redeliver"}, {"kind": "open", "protocol": "missed-ack", "forRole": "chief-of-staff", "dataMap": {"message": {"$message": "id"}, "messageKind": {"$message": "kind"}, "toRole": {"$message": "toRole"}}}]}
+    },
+    "ping": {
+      "payload": "note",
+      "template": "{{text}}",
+      "ack": {"kind": "answer", "shape": "ack", "within": 3600000, "onMiss": [{"kind": "redeliver"}]}
+    },
+    "quiet": {
+      "payload": "note",
+      "template": "{{text}}",
+      "ack": {"kind": "none"}
+    }
+  },
+  "root": "work",
+  "protocols": {
+    "work": {
+      "states": ["open", "done"],
+      "start": "open",
+      "final": ["done"],
+      "data": "work-data",
+      "children": [],
+      "acks": {"ask-brief": {"kind": "answer", "shape": "done-ans", "within": 7200000, "onMiss": [{"kind": "open", "protocol": "missed-ack", "forRole": "chief-of-staff", "dataMap": {"message": {"$message": "case"}, "messageKind": {"$literal": "x"}}}]}},
+      "steps": [{"name": "finish", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["lead"], "shape": "done-ans"}], "then": [{"kind": "emit-message", "messageKind": "ask-brief", "toRole": "lead", "payloadMap": {"text": {"$literal": "hi"}}}]}]
+    },
+    "missed-ack": {
+      "states": ["open", "done"],
+      "start": "open",
+      "final": ["done"],
+      "data": "miss-data",
+      "openData": "miss-open",
+      "children": [],
+      "steps": [{"name": "close", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["chief-of-staff"], "shape": "done-ans"}], "then": []}]
+    }
+  },
+  "roster": {"seating": {}, "caps": {}, "grants": {}}
+}

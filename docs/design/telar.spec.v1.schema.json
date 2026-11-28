@@ -304,16 +304,104 @@
           "minLength": 1,
           "description": "Logic-less template containing only {{field}} placeholders that match declared payload fields."
         },
-        "ack": {
+        "ack": { "$ref": "#/$defs/ackDecl" }
+      }
+    },
+    "ackDecl": {
+      "description": "What meets a message: nothing, a read reported by the seat's host, or an answer of a shape. Read and answer acks carry a deadline and a miss policy.",
+      "oneOf": [
+        {
           "type": "object",
+          "additionalProperties": false,
           "required": ["kind"],
           "properties": {
             "kind": { "const": "none" }
-          },
+          }
+        },
+        {
+          "type": "object",
           "additionalProperties": false,
-          "description": "Extensible ack descriptor. Milestone A defines the 'none' subset without freezing future custom ack shapes or miss policies."
+          "required": ["kind", "within", "onMiss"],
+          "properties": {
+            "kind": { "const": "read" },
+            "within": { "$ref": "#/$defs/ackWithin" },
+            "onMiss": { "$ref": "#/$defs/missPolicy" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "shape", "within", "onMiss"],
+          "properties": {
+            "kind": { "const": "answer" },
+            "shape": {
+              "$ref": "#/$defs/identifier",
+              "description": "'ack' for the built-in Understood | WillDo | Cannot shape, or a declared schema."
+            },
+            "within": { "$ref": "#/$defs/ackWithin" },
+            "onMiss": { "$ref": "#/$defs/missPolicy" }
+          }
         }
-      }
+      ]
+    },
+    "ackWithin": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991,
+      "description": "Deadline in milliseconds, from the message for attempt 1 and from the miss that redelivered it after that."
+    },
+    "missPolicy": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/missAction" },
+      "description": "Action k runs on miss k. Misses beyond the list run nothing."
+    },
+    "missAction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "redeliver" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "protocol", "forRole", "dataMap"],
+          "properties": {
+            "kind": { "const": "open" },
+            "protocol": { "$ref": "#/$defs/identifier" },
+            "forRole": { "$ref": "#/$defs/identifier" },
+            "dataMap": {
+              "type": "object",
+              "description": "Keys are the target's openData fields or managed fields marked allowFromParentEffect.",
+              "additionalProperties": { "$ref": "#/$defs/missArg" }
+            }
+          }
+        }
+      ]
+    },
+    "missArg": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["$message"],
+          "properties": {
+            "$message": { "enum": ["id", "kind", "toRole", "case"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["$literal"],
+          "properties": {
+            "$literal": {}
+          }
+        }
+      ]
     },
     "argValue": {
       "oneOf": [
@@ -713,6 +801,12 @@
           "description": "Optional named shared protocol-level bounds referenced by steps via { ref: <boundName> }.",
           "propertyNames": { "$ref": "#/$defs/identifier" },
           "additionalProperties": { "$ref": "#/$defs/boundDecl" }
+        },
+        "acks": {
+          "type": "object",
+          "description": "Per message kind, overrides messageDecl.ack for messages emitted on this protocol's cases.",
+          "propertyNames": { "$ref": "#/$defs/identifier" },
+          "additionalProperties": { "$ref": "#/$defs/ackDecl" }
         },
         "steps": {
           "type": "array",

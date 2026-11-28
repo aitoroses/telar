@@ -5,12 +5,14 @@ use super::ids::{
 use super::jcs::{ExactJson, JsonInteger};
 use super::schema::{TypeSchema, decode_type_schema};
 use super::spec::{
-    ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec, CasesSpec,
-    CasesSpecParts, CheckDecl, ChildFilter, ChildrenCondition, ClassDecl, EffectSpec,
-    EngineManagedFieldPolicy, FinalStateName, ManagedFieldSource, MessageDecl, NeedSpec,
-    ProtocolSpec, RecordDataSource, RecordMode, RosterSpec, SeatBinding, SpecProblem,
-    SpecProblemKind, StepBound, StepSpec, ViewKind, ViewPolicy,
+    AckDecl, ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec,
+    CasesSpec, CasesSpecParts, CheckDecl, ChildFilter, ChildrenCondition, ClassDecl, DurationMs,
+    EffectSpec, EngineManagedFieldPolicy, FinalStateName, ManagedFieldSource, MessageDecl,
+    MessageField, MissAction, MissArg, MissPolicy, NeedSpec, ProtocolSpec, RecordDataSource,
+    RecordMode, RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, StepBound, StepSpec,
+    ViewKind, ViewPolicy,
 };
+use super::template::ParsedTemplate;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
@@ -46,10 +48,19 @@ pub(super) struct RawSpec {
     roles: BTreeMap<RoleName, RawViewPolicy>,
     checks: BTreeMap<CheckId, CheckDecl>,
     actions: BTreeMap<ActionId, ActionDecl>,
-    messages: BTreeMap<MessageKindName, MessageDecl>,
+    messages: BTreeMap<MessageKindName, RawMessage>,
     root: ProtocolName,
     protocols: BTreeMap<ProtocolName, RawProtocol>,
     roster: RawRoster,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMessage {
+    payload: SchemaName,
+    template: String,
+    #[serde(rename = "ack")]
+    _ack: IgnoredAny,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +101,8 @@ struct RawProtocol {
     children: Vec<ProtocolName>,
     #[serde(default, rename = "bounds")]
     _bounds: Option<IgnoredAny>,
+    #[serde(default, rename = "acks")]
+    _acks: Option<IgnoredAny>,
     steps: Vec<RawStep>,
 }
 
@@ -230,6 +243,17 @@ pub(super) fn convert_raw_spec(
     let protocols = try_map(raw.protocols, |k, v| {
         convert_protocol(k, v, exact_protos.and_then(|p| p.get(k.as_str())))
     })?;
+    let exact_msgs = exact.get("messages");
+    let messages = try_map(raw.messages, |k, v| {
+        let path = format!("messages.{k}.ack");
+        let ack = exact_msgs.and_then(|m| m.get(k.as_str())?.get("ack"));
+        Ok(MessageDecl {
+            payload_schema: v.payload,
+            template: v.template,
+            parsed_template: ParsedTemplate::uninitialized(),
+            ack: convert_ack(ack, &path)?,
+        })
+    })?;
     let cases = CasesSpec::from_parts(CasesSpecParts {
         name: raw.name,
         governed_by: raw.governed_by,
@@ -238,7 +262,7 @@ pub(super) fn convert_raw_spec(
         classes: raw.classes,
         checks: raw.checks,
         actions: raw.actions,
-        messages: raw.messages,
+        messages,
         root: raw.root,
         protocols,
         canonical_cases_json,
@@ -286,6 +310,7 @@ fn convert_protocol(
         .collect::<Result<Vec<_>, _>>()?;
     let engine_managed_fields =
         convert_managed_fields(raw.engine_managed_fields, exact_proto, &ppath)?;
+    let acks = convert_protocol_acks(exact_proto, &ppath)?;
     Ok(ProtocolSpec {
         states: raw.states,
         start: raw.start,
@@ -301,7 +326,125 @@ fn convert_protocol(
         steps,
         role_answer_shapes: BTreeMap::new(),
         linked_bounds: BTreeSet::new(),
+        acks,
     })
+}
+
+fn convert_protocol_acks(
+    exact_proto: Option<&ExactJson>,
+    ppath: &str,
+) -> Result<BTreeMap<MessageKindName, AckDecl>, SpecProblem> {
+    let Some(map) = exact_proto
+        .and_then(|p| p.get("acks"))
+        .and_then(ExactJson::as_object)
+    else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for (kind_raw, val) in map {
+        let apath = format!("{ppath}.acks.{kind_raw}");
+        let kind = MessageKindName::new(kind_raw).map_err(|e| wire_err(&apath, e.to_string()))?;
+        out.insert(kind, convert_ack(Some(val), &apath)?);
+    }
+    Ok(out)
+}
+
+fn convert_ack(exact: Option<&ExactJson>, path: &str) -> Result<AckDecl, SpecProblem> {
+    let obj = exact
+        .and_then(ExactJson::as_object)
+        .ok_or_else(|| wire_err(path, "ack must be an object"))?;
+    let kind = obj.get("kind").and_then(ExactJson::as_str);
+    if kind == Some("none") {
+        return Ok(AckDecl::None);
+    }
+    let within = obj
+        .get("within")
+        .and_then(JsonInteger::from_exact)
+        .and_then(DurationMs::from_json_integer)
+        .ok_or_else(|| {
+            wire_err(
+                &format!("{path}.within"),
+                "within must be a positive integer",
+            )
+        })?;
+    let on_miss = convert_miss_policy(obj.get("onMiss"), &format!("{path}.onMiss"))?;
+    match kind {
+        Some("read") => Ok(AckDecl::Read { within, on_miss }),
+        Some("answer") => {
+            let shape = obj
+                .get("shape")
+                .and_then(ExactJson::as_str)
+                .ok_or_else(|| wire_err(&format!("{path}.shape"), "missing shape"))?;
+            let shape = SchemaName::new(shape)
+                .map_err(|e| wire_err(&format!("{path}.shape"), e.to_string()))?;
+            Ok(AckDecl::Answer {
+                shape,
+                within,
+                on_miss,
+            })
+        }
+        _ => Err(wire_err(&format!("{path}.kind"), "unknown ack kind")),
+    }
+}
+
+fn convert_miss_policy(exact: Option<&ExactJson>, path: &str) -> Result<MissPolicy, SpecProblem> {
+    let items = exact
+        .and_then(ExactJson::as_array)
+        .ok_or_else(|| wire_err(path, "onMiss must be an array"))?;
+    let actions = items
+        .iter()
+        .enumerate()
+        .map(|(i, a)| convert_miss_action(a, &format!("{path}[{i}]")))
+        .collect::<Result<Vec<_>, _>>()?;
+    MissPolicy::new(actions).ok_or_else(|| wire_err(path, "onMiss must not be empty"))
+}
+
+fn convert_miss_action(exact: &ExactJson, path: &str) -> Result<MissAction, SpecProblem> {
+    let field = |k: &str| exact.get(k).and_then(ExactJson::as_str);
+    match field("kind") {
+        Some("redeliver") => Ok(MissAction::Redeliver),
+        Some("open") => {
+            let protocol = ProtocolName::new(field("protocol").unwrap_or_default())
+                .map_err(|e| wire_err(&format!("{path}.protocol"), e.to_string()))?;
+            let for_role = RoleName::new(field("forRole").unwrap_or_default())
+                .map_err(|e| wire_err(&format!("{path}.forRole"), e.to_string()))?;
+            let mut data_map = BTreeMap::new();
+            for (k, v) in exact
+                .get("dataMap")
+                .and_then(ExactJson::as_object)
+                .into_iter()
+                .flatten()
+            {
+                data_map.insert(
+                    k.clone(),
+                    convert_miss_arg(v, &format!("{path}.dataMap.{k}"))?,
+                );
+            }
+            Ok(MissAction::Open {
+                protocol,
+                for_role,
+                data_map,
+            })
+        }
+        _ => Err(wire_err(&format!("{path}.kind"), "unknown miss action")),
+    }
+}
+
+fn convert_miss_arg(exact: &ExactJson, path: &str) -> Result<MissArg, SpecProblem> {
+    if let Some(lit) = exact.get("$literal") {
+        return Ok(MissArg::Literal(lit.clone()));
+    }
+    exact
+        .get("$message")
+        .and_then(ExactJson::as_str)
+        .and_then(MessageField::parse)
+        .map(MissArg::Message)
+        .ok_or_else(|| {
+            wire_err(
+                path,
+                "expected {\"$message\": id|kind|toRole|case} or {\"$literal\": v}",
+            )
+        })
 }
 
 fn convert_managed_fields(
@@ -711,18 +854,19 @@ fn convert_effect(
 
 #[cfg(test)]
 mod tests {
-    use super::{RawChildrenCondition, RawEffect, RawViewPolicy};
+    use super::{RawChildrenCondition, RawEffect, RawViewPolicy, convert_ack};
     use crate::protocol::lib::jcs::parse_exact_json;
     use crate::protocol::lib::schema::decode_type_schema;
-    use crate::protocol::lib::spec::{AckDecl, EffortLevel};
+    use crate::protocol::lib::spec::EffortLevel;
     use serde_json::from_str;
 
     #[test]
     fn closed_wire_enums_and_schema_reject_invalid_values() {
         assert!(from_str::<RawViewPolicy>(r#"{"view":"x"}"#).is_err());
         assert!(from_str::<EffortLevel>(r#""x""#).is_err());
-        assert!(from_str::<AckDecl>(r#"{"kind":"x"}"#).is_err());
-        assert!(from_str::<AckDecl>(r#"{"kind":"none","x":1}"#).is_err());
+        let ack = |s| convert_ack(Some(&parse_exact_json(s).unwrap()), "ack");
+        assert!(ack(r#"{"kind":"x"}"#).is_err());
+        assert!(ack(r#"{"kind":"read","within":1,"onMiss":[{"kind":"x"}]}"#).is_err());
         assert!(from_str::<RawChildrenCondition>(r#""x""#).is_err());
         let e = r#"{"kind":"record-data","mode":"x","targetField":"a","fromAnswerField":"b"}"#;
         assert!(from_str::<RawEffect>(e).is_err());

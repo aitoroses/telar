@@ -98,6 +98,34 @@ mod tests {
     }
 
     #[test]
+    fn t9a_preflight_reports_read_and_answer_acks_until_the_engine_runs_them() {
+        let mut scen = inlined_gated_scenario();
+        let miss = json!([{ "kind": "redeliver" }]);
+        scen["spec"]["schemas"]["t9a-note"] = json!({ "kind": "struct", "fields": {} });
+        scen["spec"]["messages"] = json!({
+            "seen": { "payload": "t9a-note", "template": "x", "ack": { "kind": "read", "within": 10, "onMiss": miss } },
+            "quiet": { "payload": "t9a-note", "template": "x", "ack": { "kind": "none" } }
+        });
+        scen["spec"]["protocols"]["release"]["acks"] = json!({
+            "quiet": { "kind": "answer", "shape": "ack", "within": 10, "onMiss": miss }
+        });
+        let loaded =
+            load_scenario_from_str(&serde_json::to_string(&scen).unwrap(), None, "").unwrap();
+        let reasons = preflight(&loaded, &ValidatorRegistry::new(), &BTreeSet::new());
+        let got: Vec<(&str, &str)> = reasons
+            .iter()
+            .map(|r| (r.path.as_str(), r.feature.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("spec.messages.seen.ack", "message.ack.read"),
+                ("spec.protocols.release.acks.quiet", "message.ack.answer"),
+            ]
+        );
+    }
+
+    #[test]
     fn t5a_pr1_oq2_bound_resolution_parity_and_debt_reason_enum() {
         let root_schema = parse_exact_json(SCENARIO_SCHEMA_JSON).unwrap();
         let br_schema = root_schema

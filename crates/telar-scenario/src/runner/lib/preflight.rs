@@ -1,8 +1,8 @@
 use crate::loader::{LoadedScenario, ScenarioInput, ScenarioStep, StepExpect};
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::protocol::{
-    ArgValue, CasesSpec, EffectSpec, Namespace, NeedSpec, ProtocolName, ProtocolSpec, TypeSchema,
-    ValidatorRegistry,
+    AckDecl, ArgValue, CasesSpec, EffectSpec, Namespace, NeedSpec, ProtocolName, ProtocolSpec,
+    TypeSchema, ValidatorRegistry,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,9 +70,28 @@ fn preflight_spec(
             "action execution, class, revert, and release are outside T5a",
         ));
     }
+    for (kind, msg) in cases.messages() {
+        preflight_ack(&msg.ack, format!("spec.messages.{kind}.ack"), out);
+    }
     for (pname, proto) in cases.protocols() {
+        for (kind, ack) in &proto.acks {
+            preflight_ack(ack, format!("spec.protocols.{pname}.acks.{kind}"), out);
+        }
         preflight_protocol(pname, proto, out);
     }
+}
+
+fn preflight_ack(ack: &AckDecl, path: String, out: &mut Vec<UnsupportedFeature>) {
+    let feature = match ack {
+        AckDecl::None => return,
+        AckDecl::Read { .. } => "message.ack.read",
+        AckDecl::Answer { .. } => "message.ack.answer",
+    };
+    out.push(UnsupportedFeature::new(
+        path,
+        feature,
+        "acks, deadlines and miss policies are not run by this engine yet",
+    ));
 }
 
 fn preflight_protocol(

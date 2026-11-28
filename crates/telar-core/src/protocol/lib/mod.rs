@@ -1,4 +1,5 @@
 mod admit;
+mod admit_acks;
 mod admit_verify;
 mod admit_wire;
 mod ids;
@@ -29,10 +30,10 @@ pub use self::schema::{
 pub use self::spec::{
     AckDecl, ActionDecl, AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundByField,
     BoundKey, BoundLimit, BoundSpec, CasesSpec, CheckDecl, ChildFilter, ChildrenCondition,
-    ClassDecl, DelegationDecl, EffectSpec, EffortLevel, EngineManagedFieldPolicy,
+    ClassDecl, DelegationDecl, DurationMs, EffectSpec, EffortLevel, EngineManagedFieldPolicy,
     FallbackSeatBinding, FinalStateName, InstallationSpec, ManagedFieldSource, MessageDecl,
-    NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap, RosterSpec,
-    SeatBinding, SpecProblem, SpecProblemKind, SpecVersion, StepBound, StepSpec,
-    StoredInstallationSpec, ViewKind, ViewPolicy,
+    MessageField, MissAction, MissArg, MissPolicy, NeedSpec, ProtocolSpec, RecordDataSource,
+    RecordMode, RoleAnswerShapeMap, RosterSpec, SeatBinding, SpecProblem, SpecProblemKind,
+    SpecVersion, StepBound, StepSpec, StoredInstallationSpec, ViewKind, ViewPolicy,
 };
 pub use self::template::ParsedTemplate;
