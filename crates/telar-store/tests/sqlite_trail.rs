@@ -5,17 +5,23 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
-    use telar_core::case::{CasePhase, CheckOutcome, Engine, ReplayError, replay_from_store};
+    use telar_core::case::{
+        CasePhase, CheckOutcome, Engine, ReplayError, SendMessageRequest, replay_from_store,
+    };
     use telar_core::protocol::{
         CasesHash, CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, JsonNumber,
-        NamespacedName, ProtocolName, StoredInstallationSpec, StrictJsonError, ValidatorRegistry,
-        parse_exact_json,
+        MessageKindName, NamespacedName, NonEmptyString, ProtocolName, RoleName,
+        StoredInstallationSpec, StrictJsonError, ValidatorRegistry, parse_exact_json,
     };
+    use telar_core::seat::SeatBinding;
     use telar_core::trail::{
-        BoundResolution, Entry, ExtensionObservation, ExtensionPoint, InputDigest, StepIndex,
+        BoundResolution, Entry, ExtensionObservation, ExtensionPoint, Fact, InputDigest, StepIndex,
         StoreError, StoredEntry, StoredProvenance, TrailError, TrailStore,
     };
-    use telar_core::world::{GrantIssuer, ManualClock, PowerKind, TimestampMs};
+    use telar_core::world::{
+        GateError, GrantIssuer, ManualClock, PowerKind, SendGate, SendInput, SendVerdict,
+        TimestampMs,
+    };
     use telar_powers::files::FilesPower;
     use telar_scratch::scratch;
     use telar_store::sqlite::SqliteTrailStore;
@@ -607,6 +613,69 @@ mod tests {
                 .extension_observations()
                 .get(&StepIndex::new(0).unwrap()),
             Some(&good)
+        );
+    }
+
+    struct SqliteDenyGate;
+
+    impl SendGate for SqliteDenyGate {
+        fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
+            if !input.rendered.contains("deny") {
+                return Ok(SendVerdict::Allow);
+            }
+            let reason = NonEmptyString::new("policy").map_err(|err| GateError::Failed {
+                message: err.to_string(),
+            })?;
+            Ok(SendVerdict::Deny { reason })
+        }
+    }
+
+    #[test]
+    fn delivery_facts_and_send_hook_observation_round_trip_sqlite() {
+        let spec_str = r#"{"format":"telar.spec/1","name":"sqlite-deliv","governedBy":"ops","hooks":{"send":"guild.send"},"schemas":{"d":{"kind":"struct","fields":{}},"m":{"kind":"struct","fields":{"text":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{},"actions":{},"messages":{"note":{"payload":"m","template":"{{text}}","ack":{"kind":"none"}}},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"done","from":"open","to":"done","needs":[{"kind":"answer","roles":["lead"],"shape":"m"}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+        let spec = InstallationSpec::from_json(spec_str).unwrap();
+        let store = SqliteTrailStore::open_in_memory().unwrap();
+        let mut engine = Engine::new(
+            spec,
+            store,
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+        )
+        .unwrap()
+        .with_send_gate(Box::new(SqliteDenyGate));
+        let cid = engine
+            .open_case(&ProtocolName::new("p").unwrap(), BTreeMap::new())
+            .unwrap()
+            .case_id;
+        let sid = engine
+            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .unwrap()
+            .seat_id;
+        for text in ["allow", "deny"] {
+            let payload =
+                BTreeMap::from([(String::from("text"), ExactJson::String(text.to_owned()))]);
+            engine
+                .send_message(SendMessageRequest {
+                    case_id: cid.clone(),
+                    seat_id: sid.clone(),
+                    to_role: RoleName::new("lead").unwrap(),
+                    message_kind: MessageKindName::new("note").unwrap(),
+                    payload,
+                })
+                .unwrap();
+        }
+        let world = replay_from_store(engine.store(), &ValidatorRegistry::new()).unwrap();
+        assert!(
+            world
+                .entries()
+                .iter()
+                .any(|e| matches!(e.fact(), Fact::MessageDelivered(_)))
+        );
+        assert!(
+            world
+                .entries()
+                .iter()
+                .any(|e| matches!(e.fact(), Fact::MessageWithheld { .. }))
         );
     }
 }

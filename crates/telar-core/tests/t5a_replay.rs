@@ -110,6 +110,7 @@ mod tests {
         r#"b-5|step-taken|c-1|{"case_id":"c-1","step":"ask","from":"talking","to":"waiting","visit":1}"#,
         r#"b-5|case-data-recorded|c-1|{"case_id":"c-1","field":"pendingClass","mode":"set","value":"ops"}"#,
         r#"b-5|message-recorded|c-1|{"case_id":"c-1","origin":{"kind":"step-effect","step":"ask"},"from_role":"cos","to_role":"owner","message_kind":"ask-brief","payload":{"msg":"ok?"},"rendered":"Ask: ok?"}"#,
+        r#"b-5|message-delivered|c-1|{"case_id":"c-1","message":"f-000008","seat_id":"s-own","attempt":1}"#,
     ];
 
     const VALID_RESOLVE: &[&str] = &[
@@ -427,6 +428,7 @@ mod tests {
         let mut custom_tag = base.to_vec();
         custom_tag.extend_from_slice(&[
             r#"b-3|step-taken|c-1|{"case_id":"c-1","step":"s1","from":"open","to":"a","visit":1}"#,
+            r#"b-3|message-delivered|c-1|{"case_id":"c-1","message":"f-000003","seat_id":"s-1","attempt":1}"#,
             r#"b-4|answer-recorded|c-1|{"case_id":"c-1","seat_id":"s-1","role":"owner","shape":"u","payload":{"kind":"Go"}}"#,
             r#"b-4|step-taken|c-1|{"case_id":"c-1","step":"go","from":"a","to":"done","visit":2}"#,
             r#"b-4|case-closed|c-1|{"case_id":"c-1","state":"done"}"#,

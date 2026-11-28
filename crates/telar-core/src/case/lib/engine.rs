@@ -1,4 +1,5 @@
 use super::answer::AdmittedAnswer;
+use super::delivery::build_message_send_input;
 use super::effects::{OpenDataProblem, PendingEffect, admit_external_open_data};
 use super::engine_ops::{run_send_message, run_submit_admitted_answer, run_submit_answer};
 use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view};
@@ -17,10 +18,12 @@ use crate::seat::{
     SeatBinding, SeatError, SeatId, SeatPhase, SeatRecord, SeatView, ValidatedSeatBinding,
 };
 use crate::trail::{
-    BatchId, ChildEndOutcome, Entry, ExtensionObservation, Fact, FactId, MessageOrigin, OpenOrigin,
-    Provenance, StepIndex, StoreError, TrailStore,
+    Attempt, BatchId, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint, Fact, FactId,
+    InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, StepIndex, StoreError,
+    TrailStore,
 };
-use crate::world::{Clock, TimestampMs};
+use crate::world::{AllowAll, Clock, SendGate, SendInput, SendVerdict, TimestampMs};
+use core::fmt;
 use core::slice;
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -114,6 +117,8 @@ pub enum EngineError {
     InvalidCancel { case_id: String, reason: String },
     #[error("step loop limit exceeded on {case_id}")]
     StepLoopLimit { case_id: String },
+    #[error("send gate error: {message}")]
+    SendGate { message: String },
 }
 
 impl EngineError {
@@ -143,6 +148,7 @@ impl EngineError {
             Self::InvalidMessage { .. } => "INVALID_MESSAGE",
             Self::InvalidCancel { .. } => "INVALID_CANCEL",
             Self::StepLoopLimit { .. } => "STEP_LOOP_LIMIT",
+            Self::SendGate { .. } => "SEND_GATE_ERROR",
         }
     }
 }
@@ -158,6 +164,7 @@ pub(super) struct StagedBatch {
     pub at: TimestampMs,
     pub next_case: u64,
     pub next_fact: u64,
+    pub next_hook_step: u64,
     pub table: CaseTable,
     pub entries: Vec<Entry>,
 }
@@ -168,17 +175,35 @@ struct NextStep {
     close_state: Option<StateName>,
 }
 
-#[derive(Debug)]
 pub struct Engine<S: TrailStore, C: Clock> {
     spec: InstallationSpec,
     store: S,
     clock: C,
     validators: ValidatorRegistry,
+    send_gate: Box<dyn SendGate>,
     reducer: WorldReducer,
     next_case: u64,
     next_seat: u64,
     next_batch: u64,
     next_fact: u64,
+    next_hook_step: u64,
+}
+
+impl<S: TrailStore + fmt::Debug, C: Clock + fmt::Debug> fmt::Debug for Engine<S, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Engine")
+            .field("spec", &self.spec)
+            .field("store", &self.store)
+            .field("clock", &self.clock)
+            .field("validators", &self.validators)
+            .field("reducer", &self.reducer)
+            .field("next_case", &self.next_case)
+            .field("next_seat", &self.next_seat)
+            .field("next_batch", &self.next_batch)
+            .field("next_fact", &self.next_fact)
+            .field("next_hook_step", &self.next_hook_step)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: TrailStore, C: Clock> Engine<S, C> {
@@ -201,12 +226,24 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             store,
             clock,
             validators,
+            send_gate: Box::new(AllowAll),
             reducer,
             next_case: 1,
             next_seat: 1,
             next_batch: 1,
             next_fact: 1,
+            next_hook_step: 0,
         })
+    }
+
+    #[must_use]
+    pub fn with_send_gate(mut self, send_gate: Box<dyn SendGate>) -> Self {
+        self.send_gate = send_gate;
+        self
+    }
+
+    pub fn set_send_gate(&mut self, send_gate: Box<dyn SendGate>) {
+        self.send_gate = send_gate;
     }
 
     #[must_use]
@@ -593,6 +630,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             at: self.clock.now_utc_ms(),
             next_case: self.next_case,
             next_fact: self.next_fact,
+            next_hook_step: self.next_hook_step,
             table: self.reducer.table().clone(),
             entries: Vec::new(),
         }
@@ -770,10 +808,84 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         Ok(())
     }
 
+    fn decide_and_stage_hook(
+        &mut self,
+        staged: &mut StagedBatch,
+        input: &SendInput,
+    ) -> Result<SendVerdict, EngineError> {
+        let Some(send_hook) = self.spec.cases().hooks().send.clone() else {
+            return Ok(SendVerdict::Allow);
+        };
+        let verdict = self
+            .send_gate
+            .decide(input)
+            .map_err(|err| EngineError::SendGate {
+                message: err.to_string(),
+            })?;
+        let digest = InputDigest::from_hook_args(&input.to_hook_args()).map_err(|err| {
+            EngineError::SendGate {
+                message: err.to_string(),
+            }
+        })?;
+        let step_index =
+            StepIndex::new(staged.next_hook_step).ok_or_else(|| EngineError::SendGate {
+                message: String::from("hook step index overflow"),
+            })?;
+        staged.next_hook_step = staged.next_hook_step.saturating_add(1);
+        let obs = ExtensionObservation::new(
+            step_index,
+            ExtensionPoint::Hook(send_hook.clone()),
+            digest,
+            BTreeMap::from([(send_hook, verdict.to_wire_value())]),
+        )
+        .map_err(|err| EngineError::SendGate {
+            message: err.to_string(),
+        })?;
+        self.stage(staged, "hook:send", Fact::ExtensionObserved(obs))?;
+        Ok(verdict)
+    }
+
+    fn drain_pending_deliveries(&mut self, staged: &mut StagedBatch) -> Result<(), EngineError> {
+        while let Some(pending) = staged.table.pending_deliveries.front().cloned() {
+            let input = build_message_send_input(&staged.table, &pending).ok_or_else(|| {
+                EngineError::SendGate {
+                    message: String::from("missing message or seat for pending delivery"),
+                }
+            })?;
+            let verdict = self.decide_and_stage_hook(staged, &input)?;
+            match MessageDelivery::from_verdict(
+                pending.case_id.clone(),
+                pending.message.clone(),
+                pending.seat_id.clone(),
+                Attempt::FIRST,
+                &verdict,
+            ) {
+                Ok(delivery) => {
+                    self.stage(staged, "deliver", Fact::MessageDelivered(delivery))?;
+                }
+                Err(reason) => {
+                    self.stage(
+                        staged,
+                        "withhold",
+                        Fact::MessageWithheld {
+                            case_id: pending.case_id,
+                            message: pending.message,
+                            seat_id: pending.seat_id,
+                            attempt: Attempt::FIRST,
+                            reason,
+                        },
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn commit_batch(
         &mut self,
         mut staged: StagedBatch,
     ) -> Result<Vec<Entry>, EngineError> {
+        self.drain_pending_deliveries(&mut staged)?;
         super::verify_table_batch_complete(
             self.reducer.artifacts(),
             &mut staged.table,
@@ -790,6 +902,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.next_case = staged.next_case;
         self.next_batch = self.next_batch.saturating_add(1);
         self.next_fact = staged.next_fact;
+        self.next_hook_step = staged.next_hook_step;
         Ok(committed)
     }
 }

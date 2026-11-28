@@ -1,0 +1,176 @@
+#[cfg(test)]
+mod tests {
+    include!("common/mod.rs");
+
+    use std::collections::BTreeMap;
+    use telar_core::case::{
+        Engine, OpenCaseRequest, ReplayError, SendMessageRequest, replay_from_store,
+    };
+    use telar_core::protocol::{
+        CaseId, DataMap, ExactJson, InstallationSpec, MessageKindName, NonEmptyString,
+        ProtocolName, RoleName, ValidatorRegistry,
+    };
+    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::trail::Fact;
+    use telar_core::world::{GateError, ManualClock, SendGate, SendInput, SendVerdict};
+
+    #[derive(Clone, Copy)]
+    enum HookMode {
+        Absent,
+        Send,
+    }
+
+    fn spec_json(mode: HookMode) -> String {
+        let hook = match mode {
+            HookMode::Absent => "",
+            HookMode::Send => r#""hooks":{"send":"guild.send"},"#,
+        };
+        format!(
+            r#"{{"format":"telar.spec/1","name":"deliv","governedBy":"ops",{hook}"schemas":{{"d":{{"kind":"struct","fields":{{"project":{{"schema":{{"kind":"string","nonEmpty":true}},"optional":true}}}}}},"m":{{"kind":"struct","fields":{{"text":{{"schema":{{"kind":"string","nonEmpty":true}}}}}}}},"ans":{{"kind":"struct","fields":{{"ok":{{"schema":{{"kind":"boolean"}}}}}}}}}},"classes":{{"ops":{{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}}}},"roles":{{"lead":{{"view":"all"}},"worker":{{"view":"all"}}}},"checks":{{}},"actions":{{}},"messages":{{"note":{{"payload":"m","template":"Note: {{{{text}}}}","ack":{{"kind":"none"}}}}}},"root":"p","protocols":{{"p":{{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{{"name":"finish","from":"open","to":"done","needs":[{{"kind":"answer","roles":["lead"],"shape":"ans"}}],"then":[]}}]}}}},"roster":{{"seating":{{}},"caps":{{}},"grants":{{}}}}}}"#
+        )
+    }
+
+    struct DenySecretGate;
+
+    impl SendGate for DenySecretGate {
+        fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
+            if input.rendered.contains("secret") {
+                let reason =
+                    NonEmptyString::new("contains secret").map_err(|err| GateError::Failed {
+                        message: err.to_string(),
+                    })?;
+                Ok(SendVerdict::Deny { reason })
+            } else {
+                Ok(SendVerdict::Allow)
+            }
+        }
+    }
+
+    struct Fixture {
+        eng: Engine<TestStore, ManualClock>,
+        c1: CaseId,
+        w1: SeatId,
+        l1: SeatId,
+    }
+
+    fn setup(mode: HookMode) -> Fixture {
+        let spec = InstallationSpec::from_json(&spec_json(mode)).unwrap();
+        let mut eng = Engine::new(
+            spec,
+            TestStore::default(),
+            ManualClock::new(TimestampMs::new(10)),
+            ValidatorRegistry::new(),
+        )
+        .unwrap()
+        .with_send_gate(Box::new(DenySecretGate));
+        let c1 = eng
+            .open_case_with(OpenCaseRequest {
+                protocol: ProtocolName::new("p").unwrap(),
+                parent: None,
+                for_role: None,
+                scope: Some(NonEmptyString::new("alpha").unwrap()),
+                data: DataMap::new(),
+            })
+            .unwrap()
+            .case_id;
+        let w1 = eng
+            .bind_seat(RoleName::new("worker").unwrap(), SeatBinding::All)
+            .unwrap()
+            .seat_id;
+        let l1 = eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .unwrap()
+            .seat_id;
+        Fixture { eng, c1, w1, l1 }
+    }
+
+    fn note(case_id: CaseId, seat_id: SeatId, text: &str) -> SendMessageRequest {
+        SendMessageRequest {
+            case_id,
+            seat_id,
+            to_role: RoleName::new("lead").unwrap(),
+            message_kind: MessageKindName::new("note").unwrap(),
+            payload: BTreeMap::from([(String::from("text"), ExactJson::String(text.to_owned()))]),
+        }
+    }
+
+    #[test]
+    fn no_hook_delivers_and_late_seat_bound_receives_open_cases_only() {
+        let Fixture {
+            mut eng,
+            c1,
+            w1,
+            l1,
+        } = setup(HookMode::Absent);
+        let sent = eng.send_message(note(c1.clone(), w1, "hello")).unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(matches!(sent[1].fact(), Fact::MessageDelivered(d) if d.seat_id() == &l1));
+        assert!(
+            !sent
+                .iter()
+                .any(|e| matches!(e.fact(), Fact::ExtensionObserved(_)))
+        );
+        let late = eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .unwrap();
+        assert_eq!(late.entries.len(), 2);
+        assert!(
+            matches!(late.entries[1].fact(), Fact::MessageDelivered(d) if d.seat_id() == &late.seat_id)
+        );
+        replay_from_store(eng.store(), eng.validators()).unwrap();
+        eng.submit_answer(
+            &c1,
+            &l1,
+            BTreeMap::from([(String::from("ok"), ExactJson::Bool(true))]),
+        )
+        .unwrap();
+        let after_close = eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .unwrap();
+        assert_eq!(after_close.entries.len(), 1);
+        replay_from_store(eng.store(), eng.validators()).unwrap();
+    }
+
+    #[test]
+    fn hook_allow_deny_and_replay_tamper_checks() {
+        let Fixture {
+            mut eng,
+            c1,
+            w1,
+            l1,
+        } = setup(HookMode::Send);
+        let denied = eng
+            .send_message(note(c1.clone(), w1.clone(), "top secret"))
+            .unwrap();
+        assert_eq!(denied.len(), 3);
+        assert!(matches!(denied[1].fact(), Fact::ExtensionObserved(_)));
+        assert!(
+            matches!(denied[2].fact(), Fact::MessageWithheld { seat_id, reason, .. } if seat_id == &l1 && reason.as_str() == "contains secret")
+        );
+        let allowed = eng.send_message(note(c1, w1, "public update")).unwrap();
+        assert!(matches!(allowed[2].fact(), Fact::MessageDelivered(_)));
+        replay_from_store(eng.store(), eng.validators()).unwrap();
+
+        let mut dropped = TestStore {
+            artifacts: eng.store().artifacts.clone(),
+            entries: eng.store().entries.clone(),
+        };
+        dropped.entries.pop();
+        assert!(matches!(
+            replay_from_store(&dropped, eng.validators()),
+            Err(ReplayError::IncompleteBatchPendingDelivery { .. })
+        ));
+
+        let mut missing_obs = TestStore {
+            artifacts: eng.store().artifacts.clone(),
+            entries: eng.store().entries.clone(),
+        };
+        let last = missing_obs.entries.pop().unwrap();
+        missing_obs.entries.pop();
+        missing_obs.entries.push(last);
+        assert!(matches!(
+            replay_from_store(&missing_obs, eng.validators()),
+            Err(ReplayError::InvalidDelivery { .. })
+        ));
+    }
+}

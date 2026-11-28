@@ -16,7 +16,7 @@ use crate::protocol::{
     StateName, StepName, sha256_hex,
 };
 use crate::seat::{SeatBinding, SeatId};
-use crate::world::TimestampMs;
+use crate::world::{SendVerdict, TimestampMs};
 use core::fmt;
 use core::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,24 @@ pub struct MessageDelivery {
 }
 
 impl MessageDelivery {
+    pub(crate) fn from_verdict(
+        case_id: CaseId,
+        message: FactId,
+        seat_id: SeatId,
+        attempt: Attempt,
+        verdict: &SendVerdict,
+    ) -> Result<Self, NonEmptyString> {
+        match verdict {
+            SendVerdict::Allow => Ok(Self {
+                case_id,
+                message,
+                seat_id,
+                attempt,
+            }),
+            SendVerdict::Deny { reason } => Err(reason.clone()),
+        }
+    }
+
     pub(super) const fn from_stored(
         case_id: CaseId,
         message: FactId,

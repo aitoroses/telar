@@ -1,4 +1,5 @@
 mod answer;
+mod delivery;
 mod effects;
 mod engine;
 mod engine_ops;
@@ -15,19 +16,23 @@ pub use self::engine::{
 };
 pub use self::queries::{DebtReason, OpenDebt};
 
+use self::delivery::{
+    PendingDelivery, PendingHookObservation, RecordedMessage, apply_delivery_fact,
+    apply_hook_observed,
+};
 use self::effects::PendingEffect;
 use self::queries::{compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use self::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
 use self::steps::{apply_step_taken_t5a, step_auto_enabled};
 use crate::protocol::{
     ArgValue, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, ClassName, DataMap,
-    JsonInteger, MessageKindName, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RoleName,
-    StateName, StepName, StepSpec, ValidatorRegistry, cmp_data_map, validate_data_map,
+    FactId, JsonInteger, MessageKindName, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec,
+    RoleName, StateName, StepName, StepSpec, ValidatorRegistry, cmp_data_map, validate_data_map,
 };
 use crate::seat::{SeatId, SeatRecord, SeatView};
 use crate::trail::{
-    AnswerShape, BatchId, ChildEndOutcome, Entry, ExtensionObservation, Fact, StepIndex,
-    StoreError, StoredEntry, TrailError, TrailStore,
+    AnswerShape, BatchId, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint, Fact,
+    StepIndex, StoreError, StoredEntry, TrailError, TrailStore,
 };
 use core::cmp::Ordering;
 use core::fmt::Display;
@@ -259,6 +264,10 @@ pub enum ReplayError {
     OrphanBatchEvidence { batch_id: String, case_id: String },
     #[error("duplicate extension observation for step {step_index}")]
     DuplicateExtensionObservation { step_index: u64 },
+    #[error("invalid delivery on {case_id}: {reason}")]
+    InvalidDelivery { case_id: String, reason: String },
+    #[error("batch {batch_id} ended with pending message delivery on {case_id}")]
+    IncompleteBatchPendingDelivery { batch_id: String, case_id: String },
 }
 
 pub(super) enum CheckArgProblem {
@@ -328,6 +337,7 @@ pub(super) struct CaseRecord {
     pub pending_bound: Option<PendingBound>,
     pub locked_bounds: BTreeSet<BoundKey>,
     pub children: BTreeSet<CaseId>,
+    pub messages: Vec<RecordedMessage>,
 }
 
 impl CaseRecord {
@@ -343,6 +353,7 @@ impl CaseRecord {
             pending_bound: None,
             locked_bounds: BTreeSet::new(),
             children: BTreeSet::new(),
+            messages: Vec::new(),
         }
     }
 }
@@ -360,6 +371,8 @@ pub(super) struct CaseTable {
     pub pending_effects: VecDeque<PendingEffect>,
     pub pending_aborts: BTreeMap<CaseId, NonEmptyString>,
     pub pending_child_ended: BTreeMap<CaseId, PendingChildEnd>,
+    pub pending_deliveries: VecDeque<PendingDelivery>,
+    pub pending_hook_observation: Option<PendingHookObservation>,
 }
 
 #[derive(Debug, Default)]
@@ -448,7 +461,9 @@ impl WorldReducer {
         entry: &Entry,
         validators: &ValidatorRegistry,
     ) -> Result<(), ReplayError> {
-        if let Fact::ExtensionObserved(obs) = entry.fact() {
+        if let Fact::ExtensionObserved(obs) = entry.fact()
+            && matches!(obs.point(), ExtensionPoint::Input(_))
+        {
             return self.apply_extension_observation(entry.spec_version(), obs.clone());
         }
         apply_entry_to_table(&self.artifacts, &mut self.table, entry, validators)
@@ -533,7 +548,27 @@ pub(super) fn verify_table_batch_complete(
             });
         }
     }
+    verify_batch_deliveries_settled(table, batch_id)?;
     table.batch_messages.clear();
+    Ok(())
+}
+
+fn verify_batch_deliveries_settled(
+    table: &CaseTable,
+    batch_id: &BatchId,
+) -> Result<(), ReplayError> {
+    if let Some(pending) = table.pending_deliveries.front() {
+        return Err(ReplayError::IncompleteBatchPendingDelivery {
+            batch_id: batch_id.as_str().to_owned(),
+            case_id: pending.case_id.as_str().to_owned(),
+        });
+    }
+    if table.pending_hook_observation.is_some() {
+        return Err(ReplayError::InvalidDelivery {
+            case_id: String::new(),
+            reason: String::from("orphan send hook observation at end of batch"),
+        });
+    }
     Ok(())
 }
 
@@ -549,14 +584,20 @@ pub(super) fn apply_entry_to_table(
         .ok_or_else(|| ReplayError::MissingSpecArtifact {
             cases_hash: spec_hash.as_str().to_owned(),
         })?;
-    apply_fact_to_table(artifacts, table, spec, entry.fact(), validators)
+    apply_fact_to_table(
+        artifacts,
+        table,
+        spec,
+        (entry.id(), entry.fact()),
+        validators,
+    )
 }
 
 fn apply_fact_to_table(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
     spec: &CasesSpec,
-    fact: &Fact,
+    (fact_id, fact): (&FactId, &Fact),
     validators: &ValidatorRegistry,
 ) -> Result<(), ReplayError> {
     match fact {
@@ -590,8 +631,9 @@ fn apply_fact_to_table(
         Fact::CaseCancelled { case_id, reason } => {
             apply_case_cancelled(table, spec, case_id, reason.as_str())
         }
-        Fact::ExtensionObserved(_) | Fact::MessageDelivered(_) | Fact::MessageWithheld { .. } => {
-            Ok(())
+        Fact::ExtensionObserved(obs) => apply_hook_observed(table, spec, obs),
+        Fact::MessageDelivered(_) | Fact::MessageWithheld { .. } => {
+            apply_delivery_fact(table, spec, fact)
         }
         Fact::SeatBound { .. }
         | Fact::SeatClosed { .. }
@@ -602,7 +644,7 @@ fn apply_fact_to_table(
         | Fact::CaseDataRecorded { .. }
         | Fact::BoundLimitReached { .. }
         | Fact::BoundResolved { .. }
-        | Fact::ChildEnded { .. } => apply_t5a_fact(table, spec, fact, validators),
+        | Fact::ChildEnded { .. } => apply_t5a_fact(table, spec, (fact_id, fact), validators),
     }
 }
 
