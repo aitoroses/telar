@@ -229,6 +229,31 @@ pub enum ReplayError {
     },
     #[error("forbidden initial field {field:?} on case {case_id}")]
     ForbiddenInitialField { case_id: String, field: String },
+    #[error("unknown predecessor {predecessor} for case {case_id}")]
+    UnknownPredecessor {
+        case_id: String,
+        predecessor: String,
+    },
+    #[error("predecessor {predecessor} for case {case_id} is not closed")]
+    PredecessorNotClosed {
+        case_id: String,
+        predecessor: String,
+    },
+    #[error(
+        "predecessor {predecessor} for case {case_id} has protocol {actual}, expected {expected}"
+    )]
+    PredecessorProtocolMismatch {
+        case_id: String,
+        predecessor: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("predecessor {predecessor} for case {case_id} is missing field {field:?}")]
+    PredecessorFieldMissing {
+        case_id: String,
+        predecessor: String,
+        field: String,
+    },
     #[error("unjustified child open on {case_id}: {reason}")]
     UnjustifiedChildOpen { case_id: String, reason: String },
     #[error("duplicate seat {seat_id}")]
@@ -323,13 +348,22 @@ pub(super) struct CaseRecord {
     pub bound_counts: BTreeMap<BoundKey, u64>,
     pub pending_bound: Option<PendingBound>,
     pub locked_bounds: BTreeSet<BoundKey>,
+    pub reached_bounds: BTreeSet<BoundKey>,
+    pub bound_rule: BoundRule,
     pub children: BTreeSet<CaseId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoundRule {
+    Linked,
+    PreT8a,
 }
 
 impl CaseRecord {
     pub(super) const fn new_open(
         snapshot: CaseSnapshot,
         effective_bounds: BTreeMap<BoundKey, BoundLimit>,
+        bound_rule: BoundRule,
     ) -> Self {
         Self {
             snapshot,
@@ -338,6 +372,8 @@ impl CaseRecord {
             bound_counts: BTreeMap::new(),
             pending_bound: None,
             locked_bounds: BTreeSet::new(),
+            reached_bounds: BTreeSet::new(),
+            bound_rule,
             children: BTreeSet::new(),
         }
     }
