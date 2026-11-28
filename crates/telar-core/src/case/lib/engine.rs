@@ -125,6 +125,42 @@ pub enum EngineError {
 }
 
 impl EngineError {
+    fn from_staged(err: ReplayError) -> Self {
+        if let ReplayError::UnknownPredecessor { predecessor, .. } = err {
+            return Self::UnknownCase {
+                case_id: predecessor,
+            };
+        }
+        if let ReplayError::PredecessorNotClosed { predecessor, .. } = err {
+            return Self::PredecessorNotClosed {
+                case_id: predecessor,
+            };
+        }
+        if let ReplayError::PredecessorProtocolMismatch {
+            predecessor,
+            expected,
+            actual,
+            ..
+        } = err
+        {
+            return Self::PredecessorProtocolMismatch {
+                case_id: predecessor,
+                expected,
+                actual,
+            };
+        }
+        if let ReplayError::PredecessorFieldMissing {
+            predecessor, field, ..
+        } = err
+        {
+            return Self::PredecessorFieldMissing {
+                case_id: predecessor,
+                field,
+            };
+        }
+        Self::Replay(err)
+    }
+
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
@@ -767,7 +803,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         staged: &mut StagedBatch,
         method: &str,
         fact: Fact,
-    ) -> Result<(), ReplayError> {
+    ) -> Result<(), EngineError> {
         let id = FactId::from_counter(staged.next_fact);
         staged.next_fact = staged.next_fact.saturating_add(1);
         let entry = Entry::from_engine(
@@ -782,7 +818,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             &mut staged.table,
             &entry,
             &self.validators,
-        )?;
+        )
+        .map_err(EngineError::from_staged)?;
         staged.entries.push(entry);
         Ok(())
     }

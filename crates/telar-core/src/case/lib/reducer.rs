@@ -206,7 +206,7 @@ fn verify_open_origin(
     }
 }
 
-fn map_open_data_problem(case_id: &CaseId, err: OpenDataProblem) -> ReplayError {
+pub(super) fn map_open_data_problem(case_id: &CaseId, err: OpenDataProblem) -> ReplayError {
     let cid = case_id.as_str().to_owned();
     match err {
         OpenDataProblem::ForbiddenField(field) => ReplayError::ForbiddenInitialField {
@@ -217,8 +217,9 @@ fn map_open_data_problem(case_id: &CaseId, err: OpenDataProblem) -> ReplayError 
             case_id: cid,
             message,
         },
-        OpenDataProblem::UnknownCase(predecessor) => ReplayError::UnknownCase {
-            case_id: predecessor,
+        OpenDataProblem::UnknownCase(predecessor) => ReplayError::UnknownPredecessor {
+            case_id: cid,
+            predecessor,
         },
         OpenDataProblem::PredecessorNotClosed(predecessor) => ReplayError::PredecessorNotClosed {
             case_id: cid,

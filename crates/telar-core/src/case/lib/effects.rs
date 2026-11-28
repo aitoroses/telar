@@ -34,6 +34,18 @@ pub(super) enum OpenDataProblem {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum EffectProblem {
+    ChildOpen(OpenDataProblem),
+    Unjustified(String),
+}
+
+impl From<String> for EffectProblem {
+    fn from(reason: String) -> Self {
+        Self::Unjustified(reason)
+    }
+}
+
 pub(super) fn admit_external_open_data(
     proto: &ProtocolSpec,
     mut data: DataMap,
@@ -329,7 +341,7 @@ pub(super) fn recompute_step_effects(
     ctx: &EffectContext<'_>,
     cases: &BTreeMap<CaseId, CaseRecord>,
     (spec, validators): (&CasesSpec, &ValidatorRegistry),
-) -> Result<Vec<PendingEffect>, String> {
+) -> Result<Vec<PendingEffect>, EffectProblem> {
     let ans = ctx.batch_answer.map(|a| &a.payload);
     step.then
         .iter()
@@ -365,16 +377,16 @@ pub(super) fn recompute_step_effects(
                 message_kind,
                 to_role,
                 payload_map,
-            } => build_emit_message(
+            } => Ok(build_emit_message(
                 step,
                 ctx,
                 (message_kind, to_role, payload_map),
                 spec,
                 validators,
-            ),
-            EffectSpec::CallAction { action, .. } => {
-                Err(format!("unsupported action effect {action}"))
-            }
+            )?),
+            EffectSpec::CallAction { action, .. } => Err(EffectProblem::Unjustified(format!(
+                "unsupported action effect {action}"
+            ))),
         })
         .collect()
 }
@@ -436,14 +448,14 @@ fn build_open_child(
     (case_data, answer): (&DataMap, Option<&DataMap>),
     cases: &BTreeMap<CaseId, CaseRecord>,
     (spec, validators): (&CasesSpec, &ValidatorRegistry),
-) -> Result<PendingEffect, String> {
+) -> Result<PendingEffect, EffectProblem> {
     let child_proto = spec
         .protocols()
         .get(protocol)
         .ok_or_else(|| format!("unknown child protocol {protocol}"))?;
     let raw_data = eval_arg_map(data_map, case_data, answer)?;
     let admitted = admit_child_open_data(child_proto, raw_data, cases, (spec, validators))
-        .map_err(|err| format!("{err:?}"))?
+        .map_err(EffectProblem::ChildOpen)?
         .into_inner();
     let scope = scope_field
         .map(|sf| {
@@ -451,7 +463,7 @@ fn build_open_child(
                 .get(sf)
                 .and_then(ExactJson::as_str)
                 .ok_or_else(|| format!("missing child string scope field {sf:?}"))?;
-            NonEmptyString::new(s).map_err(|e| e.to_string())
+            NonEmptyString::new(s).map_err(|e| EffectProblem::Unjustified(e.to_string()))
         })
         .transpose()?;
     Ok(PendingEffect::OpenChild {

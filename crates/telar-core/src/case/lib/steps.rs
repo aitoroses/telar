@@ -1,5 +1,8 @@
-use super::effects::{EffectContext, PendingEffect, recompute_step_effects, resolve_auth_class};
+use super::effects::{
+    EffectContext, EffectProblem, PendingEffect, recompute_step_effects, resolve_auth_class,
+};
 use super::reducer::has_open_children;
+use super::reducer::map_open_data_problem;
 use super::{
     BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase, CaseRecord, CaseTable,
     ExactCheckArgs, PendingBound, ReplayError, StepMove, impossible_step, join_display, proto_for,
@@ -390,7 +393,10 @@ pub(super) fn apply_step_taken_t5a(
         batch_message: msg.as_ref(),
     };
     let effects = recompute_step_effects(step_spec, &ctx, &table.cases, (spec, validators))
-        .map_err(|r| unj_eff(case_id, r))?;
+        .map_err(|p| match p {
+            EffectProblem::ChildOpen(err) => map_open_data_problem(case_id, err),
+            EffectProblem::Unjustified(reason) => unj_eff(case_id, reason),
+        })?;
     let Some(rec) = table.cases.get_mut(case_id) else {
         return Ok(());
     };

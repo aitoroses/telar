@@ -28,8 +28,12 @@ mod tests {
     }
 
     fn new_engine() -> (Eng, SeatId) {
+        engine_for(SPEC)
+    }
+
+    fn engine_for(spec: &str) -> (Eng, SeatId) {
         let mut eng = Engine::new(
-            InstallationSpec::from_json(SPEC).unwrap(),
+            InstallationSpec::from_json(spec).unwrap(),
             TestStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
@@ -260,5 +264,52 @@ mod tests {
         eng.submit_answer(&no_rung, &lead, close).unwrap();
         let e3 = eng.open_case(&ov, ov_data(&no_rung, "m")).unwrap_err();
         assert_eq!(e3.code(), "PREDECESSOR_FIELD_MISSING");
+    }
+
+    #[test]
+    fn open_child_refuses_bad_predecessor_with_its_typed_code() {
+        let mut spec = parse_strict_json(SPEC).unwrap();
+        let out = &mut spec["protocols"]["outcome"];
+        out["children"] = json!(["reading", "override"]);
+        out["steps"].as_array_mut().unwrap().push(json!({
+            "name": "launch", "from": "working", "to": "working", "bound": { "max": 5, "onLimit": "lead" },
+            "needs": [{ "kind": "answer", "roles": ["lead"], "shape": "out-ans", "variants": ["Launch"] }],
+            "then": [{ "kind": "open-child", "protocol": "override", "forRole": "lead",
+                "dataMap": { "judgment": { "$answer": "judgment" }, "reason": { "$answer": "judgment" } } }]
+        }));
+        spec["schemas"]["out-ans"]["variants"]["Launch"] = json!({ "kind": "struct",
+            "fields": { "judgment": { "schema": { "kind": "ref", "schema": "str" } } } });
+        let (mut eng, lead) = engine_for(&spec.to_string());
+        let launcher = open_outcome(&mut eng, "beta");
+        let launch = |eng: &mut Eng, pred: &CaseId| {
+            let payload = data(&[
+                ("_tag", json!("Launch")),
+                ("judgment", json!(pred.as_str())),
+            ]);
+            eng.submit_answer(&launcher, &lead, payload)
+                .unwrap_err()
+                .code()
+        };
+        let open_pred = open_outcome(&mut eng, "alpha");
+        assert_eq!(launch(&mut eng, &open_pred), "PREDECESSOR_NOT_CLOSED");
+        let rp = ProtocolName::new("reading").unwrap();
+        let wrong = eng
+            .open_case(&rp, data(&[("project", json!("alpha"))]))
+            .unwrap()
+            .case_id;
+        let sb = SeatBinding::Case {
+            case_id: wrong.clone(),
+        };
+        let reader = eng
+            .bind_seat(RoleName::new("reader").unwrap(), sb)
+            .unwrap()
+            .seat_id;
+        eng.submit_answer(&wrong, &reader, DataMap::new()).unwrap();
+        assert_eq!(launch(&mut eng, &wrong), "PREDECESSOR_PROTOCOL_MISMATCH");
+        let no_rung = open_outcome(&mut eng, "alpha");
+        eng.submit_answer(&no_rung, &lead, data(&[("_tag", json!("Close"))]))
+            .unwrap();
+        assert_eq!(launch(&mut eng, &no_rung), "PREDECESSOR_FIELD_MISSING");
+        replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
     }
 }

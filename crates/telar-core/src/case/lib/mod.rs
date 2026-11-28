@@ -229,6 +229,11 @@ pub enum ReplayError {
     },
     #[error("forbidden initial field {field:?} on case {case_id}")]
     ForbiddenInitialField { case_id: String, field: String },
+    #[error("unknown predecessor {predecessor} for case {case_id}")]
+    UnknownPredecessor {
+        case_id: String,
+        predecessor: String,
+    },
     #[error("predecessor {predecessor} for case {case_id} is not closed")]
     PredecessorNotClosed {
         case_id: String,
