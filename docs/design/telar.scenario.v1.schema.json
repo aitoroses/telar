@@ -426,7 +426,28 @@
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
         },
-        "reason": { "$ref": "#/$defs/debtReason" }
+        "reason": { "$ref": "#/$defs/debtReason" },
+        "instructions": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "fields": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path"],
+                "properties": {
+                  "path": { "type": "string" },
+                  "description": { "type": "string", "minLength": 1 },
+                  "kind": { "type": "string", "minLength": 1 },
+                  "required": { "type": "boolean" },
+                  "audience": { "enum": ["person", "agent"] }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "viewExpect": {
@@ -518,7 +539,20 @@
           "properties": {
             "ok": { "type": "boolean" },
             "code": { "type": "string", "minLength": 1 },
-            "reasonContains": { "type": "string" }
+            "reasonContains": { "type": "string" },
+            "fields": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "code"],
+                "properties": {
+                  "path": { "type": "string" },
+                  "code": { "type": "string", "minLength": 1 },
+                  "fix": { "type": "string", "minLength": 1 }
+                }
+              }
+            }
           }
         },
         "states": {

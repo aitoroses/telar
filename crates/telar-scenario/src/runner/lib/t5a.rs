@@ -3,15 +3,18 @@ use super::exec::{
     substitute_data_map,
 };
 use crate::loader::{
-    DebtExpect, LoadedScenario, ScenarioInput, ScenarioSeatBinding, ScriptedSeatReply,
-    SeatDebtExpect, StepBind, StepExpect, ViewExpect,
+    DebtExpect, InstructionFieldExpect, InstructionsExpect, LoadedScenario, ScenarioInput,
+    ScenarioSeatBinding, ScriptedSeatReply, SeatDebtExpect, StepBind, StepExpect, ViewExpect,
 };
 use crate::matcher::{matches_subset, substitute_aliases};
 use std::collections::BTreeMap;
 use telar_core::case::{
     DebtReason, Engine, EngineError, OpenCaseRequest, OpenDebt, ReplayedWorld, SendMessageRequest,
+    answer_instructions,
 };
-use telar_core::protocol::{CaseId, DataMap, MessageKindName, RoleName};
+use telar_core::protocol::{
+    CaseId, CasesSpec, DataMap, FieldInstruction, MessageKindName, NonEmptyString, RoleName,
+};
 use telar_core::seat::{SeatBinding, SeatId, SeatPhase, SeatView};
 use telar_core::trail::{Entry, Fact};
 use telar_core::world::ManualClock;
@@ -162,15 +165,25 @@ fn run_bind_seat(
     }
 }
 
+type CaseSeatRes = Result<(CaseId, SeatId), Box<StepResult>>;
+
 fn resolve_case_seat(
     case_alias: &str,
     seat_alias: &str,
     aliases: &BTreeMap<String, String>,
-) -> Result<(CaseId, SeatId), StepResult> {
-    let cid = resolve_case_alias(case_alias, aliases)
-        .ok_or_else(|| StepResult::custom_err("UNKNOWN_CASE", format!("unbound {case_alias}")))?;
-    let sid = resolve_seat_alias(seat_alias, aliases)
-        .ok_or_else(|| StepResult::custom_err("UNKNOWN_SEAT", format!("unbound {seat_alias}")))?;
+) -> CaseSeatRes {
+    let cid = resolve_case_alias(case_alias, aliases).ok_or_else(|| {
+        Box::new(StepResult::custom_err(
+            "UNKNOWN_CASE",
+            format!("unbound {case_alias}"),
+        ))
+    })?;
+    let sid = resolve_seat_alias(seat_alias, aliases).ok_or_else(|| {
+        Box::new(StepResult::custom_err(
+            "UNKNOWN_SEAT",
+            format!("unbound {seat_alias}"),
+        ))
+    })?;
     Ok((cid, sid))
 }
 
@@ -188,13 +201,17 @@ fn run_answer(
                 .and_then(|admitted| engine.submit_answer(&sid, admitted))
             {
                 Ok(entries) => StepResult::ok(entries),
-                Err(err @ EngineError::InvalidAnswerShape { .. }) => {
-                    StepResult::custom_err(err.code(), format!("steps[{idx}].input.payload: {err}"))
+                Err(ref err @ EngineError::InvalidAnswerShape { ref problems }) => {
+                    StepResult::custom_err_with_fields(
+                        err.code(),
+                        format!("steps[{idx}].input.payload: {err}"),
+                        problems.iter().cloned().collect(),
+                    )
                 }
                 Err(err) => StepResult::err(&err),
             }
         }
-        Err(e) => e,
+        Err(e) => *e,
     }
 }
 
@@ -212,7 +229,7 @@ fn run_message(
             message_kind: message_kind.clone(),
             payload: substitute_data_map(payload, aliases),
         })),
-        Err(e) => e,
+        Err(e) => *e,
     }
 }
 
@@ -526,7 +543,7 @@ fn check_debts_expect(
         for (role, want) in want_roles {
             if !actual
                 .get(role)
-                .is_some_and(|a| debt_matches(a, scope, want))
+                .is_some_and(|a| debt_matches(engine.spec().cases(), a, scope, want))
             {
                 push_fail(
                     failures,
@@ -539,7 +556,12 @@ fn check_debts_expect(
     }
 }
 
-fn debt_matches(actual: &OpenDebt, scope: Option<&str>, want: &DebtExpect) -> bool {
+fn debt_matches(
+    spec: &CasesSpec,
+    actual: &OpenDebt,
+    scope: Option<&str>,
+    want: &DebtExpect,
+) -> bool {
     if actual.shape().as_str() != want.shape
         || (want.scope.is_some() && scope != want.scope.as_deref())
     {
@@ -552,7 +574,33 @@ fn debt_matches(actual: &OpenDebt, scope: Option<&str>, want: &DebtExpect) -> bo
             return false;
         }
     }
-    want.reason.is_none() || debt_reason_str(actual.reason()) == want.reason.as_deref()
+    if want.reason.is_some() && debt_reason_str(actual.reason()) != want.reason.as_deref() {
+        return false;
+    }
+    want.instructions
+        .as_ref()
+        .is_none_or(|inst| instructions_match_subset(spec, actual, inst))
+}
+
+fn instructions_match_subset(spec: &CasesSpec, debt: &OpenDebt, want: &InstructionsExpect) -> bool {
+    let actual = answer_instructions(spec, debt);
+    want.fields.iter().all(|wf| {
+        actual
+            .fields
+            .iter()
+            .any(|af| one_inst_field_matches(wf, af))
+    })
+}
+
+fn one_inst_field_matches(want: &InstructionFieldExpect, actual: &FieldInstruction) -> bool {
+    want.path == actual.path.as_str()
+        && want
+            .description
+            .as_deref()
+            .is_none_or(|d| actual.description.as_ref().map(NonEmptyString::as_str) == Some(d))
+        && want.kind.as_deref().is_none_or(|k| actual.kind == k)
+        && want.required.is_none_or(|r| actual.required == r)
+        && want.audience.is_none_or(|a| actual.audience == Some(a))
 }
 
 type SeatDebtKey = (String, String, Option<String>);

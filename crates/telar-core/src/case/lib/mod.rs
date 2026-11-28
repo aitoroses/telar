@@ -8,7 +8,7 @@ mod queries;
 mod reducer;
 mod steps;
 
-pub use self::answer::AdmittedAnswer;
+pub use self::answer::{AdmittedAnswer, answer_instructions, answer_instructions_for_variant};
 pub use self::engine::{
     BoundSeat, Engine, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability,
     SendMessageRequest,

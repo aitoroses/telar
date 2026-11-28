@@ -2,13 +2,16 @@
 mod tests {
     include!("common/mod.rs");
 
-    use telar_core::case::{Engine, EngineError, replay_from_store};
-    use telar_core::protocol::{
-        DataMap, ExactJson, FieldProblem, FieldProblems, InstallationSpec, JsonPointer,
-        NonEmptyString, ProblemCode, ProtocolName, RoleName, ValidatorId, ValidatorRegistry,
-        ValueValidator, parse_exact_json,
+    use telar_core::case::{
+        Engine, EngineError, OpenDebt, answer_instructions, answer_instructions_for_variant,
+        replay_from_store,
     };
-    use telar_core::seat::SeatBinding;
+    use telar_core::protocol::{
+        Audience, CaseId, DataMap, ExactJson, FieldProblem, FieldProblems, InstallationSpec,
+        JsonPointer, NonEmptyString, ProblemCode, ProtocolName, RoleName, ValidatorId,
+        ValidatorRegistry, ValueValidator, parse_exact_json,
+    };
+    use telar_core::seat::{SeatBinding, SeatId};
     use telar_core::world::{ManualClock, NoEvaluators};
 
     struct NoBang;
@@ -44,7 +47,9 @@ mod tests {
     const UNION_STEPS: &str = r#""steps":[{"name":"s-note","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"union-ans","variants":["Note"]}],"then":[]},{"name":"s-merge","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"union-ans","variants":["Merge"]}],"then":[]}]"#;
     const MATRIX_STEPS: &str = r#""steps":[{"name":"s-mat","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"matrix-ans"}],"then":[]}]"#;
 
-    fn admit_problems(steps: &str, payload: &DataMap) -> FieldProblems {
+    type Eng = Engine<TestStore, ManualClock>;
+
+    fn seated(steps: &str) -> (Eng, CaseId, SeatId) {
         let spec = InstallationSpec::from_json(&SPEC_JSON.replace(UNION_STEPS, steps)).unwrap();
         let mut eng = Engine::new(
             spec,
@@ -62,6 +67,16 @@ mod tests {
             .bind_seat(RoleName::new("actor").unwrap(), SeatBinding::All)
             .unwrap()
             .seat_id;
+        (eng, cid, sid)
+    }
+
+    fn open_debt(steps: &str) -> OpenDebt {
+        let (eng, _, sid) = seated(steps);
+        eng.seat_debts(&sid).into_iter().next().unwrap()
+    }
+
+    fn admit_problems(steps: &str, payload: &DataMap) -> FieldProblems {
+        let (eng, cid, sid) = seated(steps);
         match eng.admit_answer(&cid, &sid, payload) {
             Err(EngineError::InvalidAnswerShape { problems }) => problems,
             other => panic!("expected InvalidAnswerShape, got {other:?}"),
@@ -142,6 +157,39 @@ mod tests {
     }
 
     #[test]
+    fn answer_instructions_emits_annotations_and_variants() {
+        let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
+        let md = open_debt(MATRIX_STEPS);
+        let inst = answer_instructions(spec.cases(), &md);
+        assert_eq!(inst, answer_instructions(spec.cases(), &md));
+        let title = inst
+            .fields
+            .iter()
+            .find(|f| f.path.as_str() == "/title")
+            .unwrap();
+        assert_eq!(
+            title.description.as_ref().map(NonEmptyString::as_str),
+            Some("Title line")
+        );
+        assert_eq!(title.audience, Some(Audience::Person));
+        assert_eq!(title.limits.max_length, Some(8));
+        let ud = open_debt(UNION_STEPS);
+        assert_eq!(
+            ud.variants(),
+            Some(&[String::from("Merge"), String::from("Note")][..])
+        );
+        let merge = answer_instructions_for_variant(spec.cases(), &ud, "Merge").unwrap();
+        assert_eq!(merge.variants, vec![String::from("Merge")]);
+        assert!(
+            merge
+                .fields
+                .iter()
+                .any(|f| f.path.as_str() == "/head" && f.required)
+        );
+        assert!(answer_instructions_for_variant(spec.cases(), &ud, "Close").is_none());
+    }
+
+    #[test]
     fn admitted_answer_round_trips_and_goes_stale_once_its_debt_closes() {
         let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
         let mut eng = Engine::new(
@@ -217,5 +265,62 @@ mod tests {
             |entries: &[Entry]| entries.iter().map(|e| e.fact().clone()).collect::<Vec<_>>();
         assert_ne!(rehearsed, Vec::new());
         assert_eq!(facts(&rehearsed), facts(&submitted));
+    }
+}
+
+#[cfg(test)]
+mod variant_instructions {
+    include!("common/mod.rs");
+
+    use telar_core::case::{Engine, answer_instructions};
+    use telar_core::protocol::{
+        DataMap, InstallationSpec, NonEmptyString, ProtocolName, RoleName, ValidatorRegistry,
+    };
+    use telar_core::seat::SeatBinding;
+    use telar_core::world::{ManualClock, NoEvaluators};
+
+    const SPEC: &str = r#"{"format":"telar.spec/1","name":"t6a-var","governedBy":"ops","schemas":{"d":{"kind":"struct","fields":{}},"ans":{"kind":"union","tag":"_tag","variants":{"Defer":{"kind":"struct","fields":{"_tag":{"schema":{"kind":"literal","value":"Defer"}},"shared":{"schema":{"kind":"number","integer":true,"description":"Defer days"}}}},"Merge":{"kind":"struct","fields":{"_tag":{"schema":{"kind":"literal","value":"Merge"}},"shared":{"schema":{"kind":"string","nonEmpty":true,"description":"Merge summary"}}}}}}},"classes":{"ops":{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}},"roles":{"actor":{"view":"all"}},"checks":{},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"s-defer","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"ans","variants":["Defer"]}],"then":[]},{"name":"s-merge","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"ans","variants":["Merge"]}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+
+    #[test]
+    fn instructions_stay_distinct_per_variant_when_field_contracts_differ() {
+        let spec = InstallationSpec::from_json(SPEC).unwrap();
+        let cases = spec.cases().clone();
+        let mut eng = Engine::new(
+            spec,
+            TestStore::default(),
+            ManualClock::new(TimestampMs::new(0)),
+            ValidatorRegistry::new(),
+            Box::new(NoEvaluators),
+        )
+        .unwrap();
+        eng.open_case(&ProtocolName::new("p").unwrap(), DataMap::new())
+            .unwrap();
+        let sid = eng
+            .bind_seat(RoleName::new("actor").unwrap(), SeatBinding::All)
+            .unwrap()
+            .seat_id;
+        let debt = eng.seat_debts(&sid).into_iter().next().unwrap();
+        let inst = answer_instructions(&cases, &debt);
+        assert_eq!(inst.tag.as_deref(), Some("_tag"));
+        let shared: Vec<_> = inst
+            .fields
+            .iter()
+            .filter(|f| f.path.as_str() == "/shared")
+            .map(|f| {
+                (
+                    f.variant.as_deref(),
+                    f.kind,
+                    f.required,
+                    f.description.as_ref().map(NonEmptyString::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shared,
+            vec![
+                (Some("Defer"), "number", true, Some("Defer days")),
+                (Some("Merge"), "string", true, Some("Merge summary")),
+            ]
+        );
     }
 }

@@ -169,6 +169,13 @@ branded_id!(StateName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(StepName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(RoleName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(SchemaName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+
+impl SchemaName {
+    #[must_use]
+    pub(crate) fn bound_resolution() -> Self {
+        Self(String::from("bound-resolution"))
+    }
+}
 branded_id!(
     CheckId,
     is_namespaced_or_id,
