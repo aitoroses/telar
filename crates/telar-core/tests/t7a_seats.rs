@@ -118,6 +118,19 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_admitted_for_a_labelled_seat_cannot_be_submitted_by_an_unlabelled_one() {
+        let mut eng = engine();
+        let case = open(&mut eng, "alpha");
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        let plain = seat(&mut eng, "lead", SeatLabels::new()).unwrap();
+        let before = eng.store().read_all().unwrap().len();
+        let admitted = eng.admit_answer(&case, &cheap, &say("x")).unwrap();
+        let err = eng.submit_answer(&plain, admitted).unwrap_err();
+        assert_eq!(err.code(), "WRONG_SEAT_LABEL", "{err}");
+        assert_eq!(eng.store().read_all().unwrap().len(), before);
+    }
+
+    #[test]
     fn label_set_admits_any_listed_value() {
         let mut eng = engine();
         let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
