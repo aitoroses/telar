@@ -1,7 +1,9 @@
 use super::admit::{Admit, admit_cases_json, admit_installation_exact};
+use super::admit_computed::deciding_states;
+use super::computed::{CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel};
 use super::ids::{
-    ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, MessageKindName, ProtocolName,
-    RoleName, RosterHash, SchemaName, SpecHash, StateName, StepName,
+    ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, MessageKindName, NamespacedName,
+    ProtocolName, RoleName, RosterHash, SchemaName, SpecHash, StateName, StepName,
 };
 use super::jcs::{ExactJson, JsonInteger, parse_exact_json};
 use super::schema::{DataMap, TypeSchema};
@@ -132,10 +134,26 @@ pub struct ClassDecl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "RawCheckDecl")]
 pub struct CheckDecl {
-    #[serde(rename = "input")]
     pub input_schema: SchemaName,
+    pub kind: CheckKind,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCheckDecl {
+    input: SchemaName,
+    evaluator: Option<EvaluatorId>,
+}
+
+impl From<RawCheckDecl> for CheckDecl {
+    fn from(raw: RawCheckDecl) -> Self {
+        Self {
+            input_schema: raw.input,
+            kind: CheckKind::from_evaluator(raw.evaluator),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -256,6 +274,8 @@ pub enum ArgValue {
     Field(String),
     Answer(String),
     Literal(ExactJson),
+    Seat(SeatField),
+    Cause(CauseField),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,6 +357,7 @@ pub enum NeedSpec {
         roles: Vec<RoleName>,
         shape: SchemaName,
         variants: Option<Vec<String>>,
+        seat_label: Option<SeatLabel>,
     },
     Authorization(AuthorizationTarget),
     Children {
@@ -470,14 +491,17 @@ impl StepSpec {
     }
 }
 
-type AnswerNeedRef<'a> = (&'a [RoleName], Option<&'a [String]>);
+type AnswerNeedRef<'a> = (&'a [RoleName], Option<&'a [String]>, Option<&'a SeatLabel>);
 
 fn collect_answer_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<AnswerNeedRef<'a>>) {
     for need in needs {
         match need {
             NeedSpec::Answer {
-                roles, variants, ..
-            } => out.push((roles, variants.as_deref())),
+                roles,
+                variants,
+                seat_label,
+                ..
+            } => out.push((roles, variants.as_deref(), seat_label.as_ref())),
             NeedSpec::Any { of } => collect_answer_needs(of, out),
             NeedSpec::Check { .. }
             | NeedSpec::Authorization(_)
@@ -498,6 +522,7 @@ pub enum ManagedFieldSource {
         default: ExactJson,
     },
     FromPredecessor(FieldName),
+    DigestOf(FieldName),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -512,7 +537,9 @@ impl EngineManagedFieldPolicy {
         match &self.source {
             ManagedFieldSource::Default(value)
             | ManagedFieldSource::ByField { default: value, .. } => Some(value),
-            ManagedFieldSource::Unsourced | ManagedFieldSource::FromPredecessor(_) => None,
+            ManagedFieldSource::Unsourced
+            | ManagedFieldSource::FromPredecessor(_)
+            | ManagedFieldSource::DigestOf(_) => None,
         }
     }
 }
@@ -594,6 +621,7 @@ pub struct ProtocolSpec {
     pub bounds: BTreeMap<BoundName, BoundSpec>,
     pub steps: Vec<StepSpec>,
     pub role_answer_shapes: RoleAnswerShapeMap,
+    pub deciding_states: BTreeSet<StateName>,
     pub linked_bounds: BTreeSet<BoundKey>,
     pub acks: BTreeMap<MessageKindName, AckDecl>,
 }
@@ -672,6 +700,12 @@ pub struct RosterSpec {
     pub roster_hash: RosterHash,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HooksDecl {
+    pub send: Option<NamespacedName>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CasesSpec {
     name: String,
@@ -679,11 +713,13 @@ pub struct CasesSpec {
     schemas: BTreeMap<SchemaName, TypeSchema>,
     classes: BTreeMap<ClassName, ClassDecl>,
     roles: BTreeMap<RoleName, ViewPolicy>,
+    role_seat_labels: BTreeMap<RoleName, RoleSeatLabels>,
     checks: BTreeMap<CheckId, CheckDecl>,
     actions: BTreeMap<ActionId, ActionDecl>,
     messages: BTreeMap<MessageKindName, MessageDecl>,
     root: ProtocolName,
     protocols: BTreeMap<ProtocolName, ProtocolSpec>,
+    hooks: HooksDecl,
     canonical_cases_json: String,
     cases_hash: CasesHash,
 }
@@ -694,28 +730,35 @@ pub(super) struct CasesSpecParts {
     pub schemas: BTreeMap<SchemaName, TypeSchema>,
     pub classes: BTreeMap<ClassName, ClassDecl>,
     pub roles: BTreeMap<RoleName, ViewPolicy>,
+    pub role_seat_labels: BTreeMap<RoleName, RoleSeatLabels>,
     pub checks: BTreeMap<CheckId, CheckDecl>,
     pub actions: BTreeMap<ActionId, ActionDecl>,
     pub messages: BTreeMap<MessageKindName, MessageDecl>,
     pub root: ProtocolName,
     pub protocols: BTreeMap<ProtocolName, ProtocolSpec>,
+    pub hooks: HooksDecl,
     pub canonical_cases_json: String,
     pub cases_hash: CasesHash,
 }
 
 impl CasesSpec {
-    pub(super) fn from_parts(parts: CasesSpecParts) -> Self {
+    pub(super) fn from_parts(mut parts: CasesSpecParts) -> Self {
+        for proto in parts.protocols.values_mut() {
+            proto.deciding_states = deciding_states(proto, &parts.checks);
+        }
         Self {
             name: parts.name,
             governed_by: parts.governed_by,
             schemas: parts.schemas,
             classes: parts.classes,
             roles: parts.roles,
+            role_seat_labels: parts.role_seat_labels,
             checks: parts.checks,
             actions: parts.actions,
             messages: parts.messages,
             root: parts.root,
             protocols: parts.protocols,
+            hooks: parts.hooks,
             canonical_cases_json: parts.canonical_cases_json,
             cases_hash: parts.cases_hash,
         }
@@ -784,6 +827,11 @@ impl CasesSpec {
     }
 
     #[must_use]
+    pub const fn role_seat_labels(&self) -> &BTreeMap<RoleName, RoleSeatLabels> {
+        &self.role_seat_labels
+    }
+
+    #[must_use]
     pub const fn checks(&self) -> &BTreeMap<CheckId, CheckDecl> {
         &self.checks
     }
@@ -806,6 +854,11 @@ impl CasesSpec {
     #[must_use]
     pub const fn protocols(&self) -> &BTreeMap<ProtocolName, ProtocolSpec> {
         &self.protocols
+    }
+
+    #[must_use]
+    pub const fn hooks(&self) -> &HooksDecl {
+        &self.hooks
     }
 
     #[must_use]
@@ -847,6 +900,11 @@ impl InstallationSpec {
     #[must_use]
     pub const fn cases(&self) -> &CasesSpec {
         &self.cases
+    }
+
+    #[must_use]
+    pub fn into_cases(self) -> CasesSpec {
+        self.cases
     }
 
     #[must_use]

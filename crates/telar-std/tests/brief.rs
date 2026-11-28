@@ -1,12 +1,14 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use std::collections::BTreeMap;
     use telar_core::protocol::{
-        ExactJson, NonEmptyString, SchemaName, StoredInstallationSpec, ValidatorRegistry,
-        parse_exact_json, validate_value,
+        ExactJson, JsonPointer, MessageKindName, NonEmptyString, SchemaName,
+        StoredInstallationSpec, ValidatorRegistry, parse_exact_json, validate_value,
     };
     use telar_std::brief::{
-        BRIEF_VALIDATOR_ID, Brief, BriefError, BriefOption, BriefRecommendation, Urgency,
+        BRIEF_V2_VALIDATOR_ID, BRIEF_VALIDATOR_ID, Brief, BriefError, BriefOption,
+        BriefRecommendation, Urgency,
     };
 
     const PARITY_JSON: &str = include_str!("../../../docs/design/examples/std-brief-parity.json");
@@ -134,5 +136,85 @@ mod tests {
                 option_id: String::from("missing")
             }
         );
+    }
+
+    #[test]
+    fn brief2_renders_refs_as_titled_links() {
+        let doc = parse_exact_json(PARITY_JSON).unwrap();
+        let mut reg = ValidatorRegistry::new();
+        telar_std::register_validators(&mut reg);
+        let v1 = reg.get(BRIEF_VALIDATOR_ID).unwrap();
+        let v2 = reg.get(BRIEF_V2_VALIDATOR_ID).unwrap();
+        for case in doc.get("v2Render").unwrap().as_array().unwrap() {
+            let name = case.get("name").and_then(ExactJson::as_str).unwrap();
+            let payload = case.get("payload").unwrap();
+            let expected = case.get("rendered").and_then(ExactJson::as_str).unwrap();
+            assert!(v1.render_text(payload).is_none(), "brief/1 {name}");
+            let rendered = v2.render_text(payload).unwrap();
+            assert_eq!(rendered, expected, "render mismatch {name}");
+        }
+    }
+
+    #[test]
+    fn brief2_refuses_bare_id_in_evidence_title() {
+        let doc = parse_exact_json(PARITY_JSON).unwrap();
+        let mut reg = ValidatorRegistry::new();
+        telar_std::register_validators(&mut reg);
+        let v2 = reg.get(BRIEF_V2_VALIDATOR_ID).unwrap();
+        for case in doc.get("v2Invalid").unwrap().as_array().unwrap() {
+            let name = case.get("name").and_then(ExactJson::as_str).unwrap();
+            let payload = case.get("payload").unwrap();
+            let expected_path = case
+                .get("expectedPath")
+                .and_then(ExactJson::as_str)
+                .unwrap();
+            let token = case.get("token").and_then(ExactJson::as_str).unwrap();
+            let problems = v2.check(payload, &JsonPointer::root());
+            assert_eq!(problems.len(), 1, "case {name}");
+            let first = problems.first().unwrap();
+            assert_eq!(first.path.as_str(), expected_path, "path {name}");
+            assert!(first.fix.as_str().contains(token), "fix {name}");
+            assert!(v2.render_text(payload).is_none(), "render refused {name}");
+        }
+    }
+
+    #[test]
+    fn brief2_template_renders_markdown_and_replays() {
+        let mut spec_val = brief_spec();
+        spec_val["schemas"]["brief"]["validator"] = json!(BRIEF_V2_VALIDATOR_ID);
+        spec_val["schemas"]["ask-brief-payload"] = json!({
+            "kind": "struct",
+            "fields": { "brief": { "schema": { "kind": "ref", "schema": "brief" } } }
+        });
+        spec_val["messages"]["ask-brief"] = json!({
+            "payload": "ask-brief-payload",
+            "template": "{{brief}}",
+            "ack": { "kind": "none" }
+        });
+        let spec = StoredInstallationSpec::from_json_str(&spec_val.to_string())
+            .unwrap()
+            .admit()
+            .unwrap();
+        let mut reg = ValidatorRegistry::new();
+        telar_std::register_validators(&mut reg);
+        let doc = parse_exact_json(PARITY_JSON).unwrap();
+        let first_render = &doc.get("v2Render").unwrap().as_array().unwrap()[0];
+        let brief_val = first_render.get("payload").unwrap().clone();
+        let expected_md = first_render
+            .get("rendered")
+            .and_then(ExactJson::as_str)
+            .unwrap();
+        let mut payload = BTreeMap::new();
+        payload.insert(String::from("brief"), brief_val);
+        let decl = spec
+            .cases()
+            .messages()
+            .get(&MessageKindName::new("ask-brief").unwrap())
+            .unwrap();
+        let rendered = decl
+            .parsed_template
+            .render_with_validators(&payload, &decl.payload_schema, spec.cases().schemas(), &reg)
+            .unwrap();
+        assert_eq!(rendered, expected_md);
     }
 }

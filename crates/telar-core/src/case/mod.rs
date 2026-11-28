@@ -1,7 +1,8 @@
 mod lib;
 
 pub use self::lib::{
-    AwaitedCheck, BoundSeat, CasePhase, CaseSnapshot, CheckOutcome, DebtReason, Engine,
-    EngineError, OpenCaseRequest, OpenDebt, OpenedCase, ReplayError, ReplayedWorld,
-    RoleAvailability, SendMessageRequest, replay_from_store,
+    AdmittedAnswer, AwaitedCheck, BoundSeat, CasePhase, CaseSnapshot, CheckOutcome, DebtReason,
+    Engine, EngineError, OpenCaseRequest, OpenDebt, OpenedCase, ReplayError, ReplayedWorld,
+    RoleAvailability, SendMessageRequest, answer_instructions, answer_instructions_for_variant,
+    replay_from_store, replay_from_store_with,
 };

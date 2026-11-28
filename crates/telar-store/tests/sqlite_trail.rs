@@ -5,17 +5,23 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
-    use telar_core::case::{CasePhase, CheckOutcome, Engine, ReplayError, replay_from_store};
-    use telar_core::protocol::{
-        CasesHash, CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, JsonNumber,
-        NamespacedName, ProtocolName, StoredInstallationSpec, StrictJsonError, ValidatorRegistry,
-        parse_exact_json,
+    use telar_core::case::{
+        CasePhase, CheckOutcome, Engine, ReplayError, SendMessageRequest, replay_from_store,
     };
+    use telar_core::protocol::{
+        CasesHash, CheckId, DataMap, EvaluatorId, ExactJson, InstallationSpec, JsonInteger,
+        JsonNumber, MessageKindName, NamespacedName, NonEmptyString, ProtocolName, RoleName,
+        StoredInstallationSpec, StrictJsonError, ValidatorRegistry, parse_exact_json,
+    };
+    use telar_core::seat::SeatBinding;
     use telar_core::trail::{
-        BoundResolution, Entry, ExtensionObservation, ExtensionPoint, InputDigest, StepIndex,
+        BoundResolution, Entry, ExtensionObservation, ExtensionPoint, Fact, InputDigest, StepIndex,
         StoreError, StoredEntry, StoredProvenance, TrailError, TrailStore,
     };
-    use telar_core::world::{GrantIssuer, ManualClock, PowerKind, TimestampMs};
+    use telar_core::world::{
+        CheckEvaluator, Evaluation, EvaluatorError, GateError, GrantIssuer, ManualClock,
+        NoEvaluators, PowerKind, SendGate, SendInput, SendVerdict, TimestampMs,
+    };
     use telar_powers::files::FilesPower;
     use telar_scratch::scratch;
     use telar_store::sqlite::SqliteTrailStore;
@@ -29,6 +35,22 @@ mod tests {
         };
         let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
         FilesPower::from_grant(grant).unwrap()
+    }
+
+    fn engine_without_evaluators(
+        spec: InstallationSpec,
+        store: SqliteTrailStore,
+    ) -> Engine<SqliteTrailStore, ManualClock> {
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let validators = ValidatorRegistry::new();
+        Engine::new(
+            spec,
+            store,
+            clock,
+            validators,
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap()
     }
 
     fn dm(entries: &[(&str, Value)]) -> DataMap {
@@ -88,6 +110,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         engine
@@ -133,6 +156,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         engine
@@ -186,6 +210,13 @@ mod tests {
         .unwrap()
     }
 
+    fn admit_value(value: &Value) -> InstallationSpec {
+        StoredInstallationSpec::from_json_str(&value.to_string())
+            .unwrap()
+            .admit()
+            .unwrap()
+    }
+
     #[test]
     fn two_artifact_restart_replay_and_cross_artifact_rejection_via_checked_entry() {
         let dir = scratch("store-two-art").unwrap();
@@ -193,12 +224,9 @@ mod tests {
         let spec_a = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
         let mut spec_b_val: Value = serde_json::from_str(GATED_SPEC_JSON).unwrap();
         spec_b_val["name"] = json!("check-gated-release-v2");
-        let spec_b = StoredInstallationSpec::from_json_str(&spec_b_val.to_string())
-            .unwrap()
-            .admit()
-            .unwrap();
-        let db = files.open_sqlite("multi.sqlite").unwrap();
-        let mut store = SqliteTrailStore::open_granted(db).unwrap();
+        let spec_b = admit_value(&spec_b_val);
+        let mut store =
+            SqliteTrailStore::open_granted(files.open_sqlite("multi.sqlite").unwrap()).unwrap();
         store
             .put_spec_artifact(
                 spec_b.cases().cases_hash(),
@@ -206,13 +234,7 @@ mod tests {
                 TimestampMs::new(100),
             )
             .unwrap();
-        let mut engine = Engine::new(
-            spec_a,
-            store,
-            ManualClock::new(TimestampMs::new(100)),
-            ValidatorRegistry::new(),
-        )
-        .unwrap();
+        let mut engine = engine_without_evaluators(spec_a, store);
         let opened = engine
             .open_case(
                 &ProtocolName::new("release").unwrap(),
@@ -338,6 +360,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         engine
@@ -445,6 +468,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         let ver = dm(&[("version", json!("1.0.0"))]);
@@ -489,7 +513,14 @@ mod tests {
         let spec = InstallationSpec::from_json(int_spec).unwrap();
         let store = SqliteTrailStore::open_granted(files.open_sqlite("d.sqlite").unwrap()).unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
-        let mut eng = Engine::new(spec, store, clock, ValidatorRegistry::new()).unwrap();
+        let mut eng = Engine::new(
+            spec,
+            store,
+            clock,
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
         eng.open_case(&ProtocolName::new("p").unwrap(), dm(&[("count", json!(1))]))
             .unwrap();
         drop(eng);
@@ -530,6 +561,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         assert_eq!(
@@ -565,6 +597,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         let point = ExtensionPoint::parse("input:guild.check").unwrap();
@@ -607,6 +640,131 @@ mod tests {
                 .extension_observations()
                 .get(&StepIndex::new(0).unwrap()),
             Some(&good)
+        );
+    }
+
+    struct SqliteDenyGate;
+
+    impl SendGate for SqliteDenyGate {
+        fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
+            if !input.rendered.contains("deny") {
+                return Ok(SendVerdict::Allow);
+            }
+            let reason = NonEmptyString::new("policy").map_err(|err| GateError::Failed {
+                message: err.to_string(),
+            })?;
+            Ok(SendVerdict::Deny { reason })
+        }
+    }
+
+    #[test]
+    fn delivery_facts_and_send_hook_observation_round_trip_sqlite() {
+        let spec_str = r#"{"format":"telar.spec/1","name":"sqlite-deliv","governedBy":"ops","hooks":{"send":"guild.send"},"schemas":{"d":{"kind":"struct","fields":{}},"m":{"kind":"struct","fields":{"text":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{},"actions":{},"messages":{"note":{"payload":"m","template":"{{text}}","ack":{"kind":"none"}}},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"done","from":"open","to":"done","needs":[{"kind":"answer","roles":["lead"],"shape":"m"}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+        let spec = InstallationSpec::from_json(spec_str).unwrap();
+        let store = SqliteTrailStore::open_in_memory().unwrap();
+        let mut engine = Engine::new(
+            spec,
+            store,
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), Some(Box::new(SqliteDenyGate))),
+        )
+        .unwrap();
+        let cid = engine
+            .open_case(&ProtocolName::new("p").unwrap(), BTreeMap::new())
+            .unwrap()
+            .case_id;
+        let sid = engine
+            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .unwrap()
+            .seat_id;
+        for text in ["allow", "deny"] {
+            let payload =
+                BTreeMap::from([(String::from("text"), ExactJson::String(text.to_owned()))]);
+            engine
+                .send_message(SendMessageRequest {
+                    case_id: cid.clone(),
+                    seat_id: sid.clone(),
+                    to_role: RoleName::new("lead").unwrap(),
+                    message_kind: MessageKindName::new("note").unwrap(),
+                    payload,
+                })
+                .unwrap();
+        }
+        let world = replay_from_store(engine.store(), &ValidatorRegistry::new()).unwrap();
+        assert!(
+            world
+                .entries()
+                .iter()
+                .any(|e| matches!(e.fact(), Fact::MessageDelivered(_)))
+        );
+        assert!(
+            world
+                .entries()
+                .iter()
+                .any(|e| matches!(e.fact(), Fact::MessageWithheld { .. }))
+        );
+    }
+
+    #[derive(Debug)]
+    struct Holds;
+
+    impl CheckEvaluator for Holds {
+        fn evaluate(&mut self, _: &EvaluatorId, _: &DataMap) -> Result<Evaluation, EvaluatorError> {
+            Ok(Evaluation::pass(None))
+        }
+    }
+
+    const PLUGIN_SPEC: &str = r#"{"format":"telar.spec/1","name":"method","governedBy":"ops","schemas":{"d":{"kind":"struct","fields":{"count":{"schema":{"kind":"number"}}}}},"classes":{"ops":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"vote":{"input":"d","evaluator":"guild.majority"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"vote","args":{"count":{"$field":"count"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+
+    #[test]
+    fn check_method_round_trips_and_a_plugin_check_replays_without_its_plugin() {
+        let dir = scratch("store-method").unwrap();
+        let files = files_power_for(&dir);
+        let store = SqliteTrailStore::open_granted(files.open_sqlite("m.sqlite").unwrap()).unwrap();
+        let spec = InstallationSpec::from_json(PLUGIN_SPEC).unwrap();
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let mut eng = Engine::new(
+            spec,
+            store,
+            clock,
+            ValidatorRegistry::new(),
+            (Box::new(Holds), None),
+        )
+        .unwrap();
+        eng.open_case(&ProtocolName::new("p").unwrap(), dm(&[("count", json!(2))]))
+            .unwrap();
+        drop(eng);
+        let reopen = || {
+            let db = files.open_existing_sqlite("m.sqlite").unwrap();
+            SqliteTrailStore::open_existing_granted(db).unwrap()
+        };
+        let facts = reopen().read_all().unwrap();
+        let method = facts.iter().find_map(|e| e.payload.get("method")).unwrap();
+        let text = |key: &str| {
+            method
+                .get(key)
+                .and_then(ExactJson::as_str)
+                .map(str::to_owned)
+        };
+        assert_eq!(text("evaluator").as_deref(), Some("guild.majority"));
+        let keys: Vec<&str> = method
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["evaluator", "kind"]);
+        assert!(replay_from_store(&reopen(), &ValidatorRegistry::new()).is_ok());
+        let forge = "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, '\"args\":{\"count\":2}', '\"args\":{\"count\":3}') WHERE kind = 'check-observed';";
+        Connection::open(dir.join("m.sqlite"))
+            .unwrap()
+            .execute_batch(forge)
+            .unwrap();
+        let replayed = replay_from_store(&reopen(), &ValidatorRegistry::new());
+        assert!(
+            matches!(replayed, Err(ReplayError::UnjustifiedTransition { .. })),
+            "{replayed:?}"
         );
     }
 }

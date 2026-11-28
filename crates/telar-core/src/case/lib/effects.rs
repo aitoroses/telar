@@ -1,9 +1,10 @@
+use super::digest::fill_digests;
 use super::{BatchAnswer, BatchMessage, CasePhase, CaseRecord, join_display};
 use crate::protocol::{
-    ArgValue, AuthorizationTarget, BoundKey, BoundLimit, BoundSpec, CaseId, CasesSpec, ClassName,
-    DataMap, EffectSpec, ExactJson, ManagedFieldSource, MessageKindName, NonEmptyString,
-    ProtocolName, ProtocolSpec, RecordDataSource, RecordMode, RoleName, StepBound, StepName,
-    StepSpec, ValidatorRegistry, validate_data_map,
+    ArgValue, AuthorizationTarget, BoundKey, BoundLimit, BoundSpec, CaseId, CasesSpec, CauseField,
+    ClassName, DataMap, EffectSpec, ExactJson, ManagedFieldSource, MessageKindName, NonEmptyString,
+    ProtocolName, ProtocolSpec, RecordDataSource, RecordMode, RoleName, SeatField, StepBound,
+    StepName, StepSpec, ValidatorRegistry, validate_data_map,
 };
 use crate::seat::{EligibleSeat, SeatId};
 use std::collections::BTreeMap;
@@ -127,7 +128,7 @@ fn fill_managed_fields(
             continue;
         }
         let value = match &policy.source {
-            ManagedFieldSource::Unsourced => continue,
+            ManagedFieldSource::Unsourced | ManagedFieldSource::DigestOf(_) => continue,
             ManagedFieldSource::Default(v) => v.clone(),
             ManagedFieldSource::ByField {
                 field: key_field,
@@ -158,7 +159,7 @@ fn fill_managed_fields(
         };
         data.insert(field.clone(), value);
     }
-    Ok(())
+    fill_digests(proto, data).map_err(|e| OpenDataProblem::InvalidData(e.to_string()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,7 +341,7 @@ pub(super) fn recompute_step_effects(
     cases: &BTreeMap<CaseId, CaseRecord>,
     (spec, validators): (&CasesSpec, &ValidatorRegistry),
 ) -> Result<Vec<PendingEffect>, EffectProblem> {
-    let ans = ctx.batch_answer.map(|a| &a.payload);
+    let ans = ctx.batch_answer;
     step.then
         .iter()
         .map(|effect| match effect {
@@ -389,24 +390,33 @@ pub(super) fn recompute_step_effects(
         .collect()
 }
 
-fn eval_arg(arg: &ArgValue, data: &DataMap, ans: Option<&DataMap>) -> Result<ExactJson, String> {
+fn eval_arg(
+    arg: &ArgValue,
+    data: &DataMap,
+    ans: Option<&BatchAnswer>,
+) -> Result<ExactJson, String> {
+    let text = |value: &str| ExactJson::String(value.to_owned());
+    let causal = || ans.ok_or_else(|| String::from("$seat and $cause need a causal answer"));
     match arg {
         ArgValue::Field(f) => data
             .get(f)
             .cloned()
             .ok_or_else(|| format!("missing case field {f:?}")),
         ArgValue::Answer(f) => ans
-            .and_then(|a| a.get(f))
+            .and_then(|a| a.payload.get(f))
             .cloned()
             .ok_or_else(|| format!("missing answer field {f:?}")),
         ArgValue::Literal(v) => Ok(v.clone()),
+        ArgValue::Seat(SeatField::Id) => causal().map(|a| text(a.seat_id.as_str())),
+        ArgValue::Seat(SeatField::Role) => causal().map(|a| text(a.role.as_str())),
+        ArgValue::Cause(CauseField::Fact) => causal().map(|a| text(a.fact.as_str())),
     }
 }
 
 fn eval_arg_map(
     map: &BTreeMap<String, ArgValue>,
     data: &DataMap,
-    ans: Option<&DataMap>,
+    ans: Option<&BatchAnswer>,
 ) -> Result<DataMap, String> {
     map.iter()
         .map(|(k, v)| Ok((k.clone(), eval_arg(v, data, ans)?)))
@@ -416,11 +426,11 @@ fn eval_arg_map(
 fn eval_record_source(
     source: &RecordDataSource,
     data: &DataMap,
-    ans: Option<&DataMap>,
+    ans: Option<&BatchAnswer>,
 ) -> Result<ExactJson, String> {
     match source {
         RecordDataSource::FromAnswerField(f) => ans
-            .and_then(|a| a.get(f))
+            .and_then(|a| a.payload.get(f))
             .cloned()
             .ok_or_else(|| format!("missing answer field {f:?}")),
         RecordDataSource::Value(arg) => eval_arg(arg, data, ans),
@@ -443,7 +453,7 @@ type EmitSpecTuple<'a> = (
 fn build_open_child(
     (parent_case_id, parent_step): (&CaseId, &StepName),
     (protocol, for_role, scope_field, data_map): ChildSpecTuple<'_>,
-    (case_data, answer): (&DataMap, Option<&DataMap>),
+    (case_data, answer): (&DataMap, Option<&BatchAnswer>),
     cases: &BTreeMap<CaseId, CaseRecord>,
     (spec, validators): (&CasesSpec, &ValidatorRegistry),
 ) -> Result<PendingEffect, EffectProblem> {
@@ -485,11 +495,7 @@ fn build_emit_message(
         .messages()
         .get(kind)
         .ok_or_else(|| format!("unknown message kind {kind}"))?;
-    let payload = eval_arg_map(
-        payload_map,
-        ctx.case_data,
-        ctx.batch_answer.map(|a| &a.payload),
-    )?;
+    let payload = eval_arg_map(payload_map, ctx.case_data, ctx.batch_answer)?;
     let errs = validate_data_map(&decl.payload_schema, &payload, spec.schemas(), validators);
     if !errs.is_empty() {
         return Err(join_display(errs));
@@ -504,7 +510,12 @@ fn build_emit_message(
         ),
         to_role: to_role.clone(),
         message_kind: kind.clone(),
-        rendered: decl.parsed_template.render(&payload)?,
+        rendered: decl.parsed_template.render_with_validators(
+            &payload,
+            &decl.payload_schema,
+            spec.schemas(),
+            validators,
+        )?,
         payload,
     })
 }

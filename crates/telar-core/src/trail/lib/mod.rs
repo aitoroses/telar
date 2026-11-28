@@ -1,53 +1,124 @@
 mod codec;
 mod extension;
+mod method;
 
 pub use self::extension::{
     ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, InputDigest, StepIndex,
 };
+pub use crate::protocol::FactId;
 
 use self::codec::{
     encode_open_origin, parse_bound_resolution, parse_open_origin, parse_t5a_fact, write_t5a_fields,
 };
 use self::extension::{parse_extension_observed, write_extension_observed};
+pub use self::method::CheckMethod;
+use self::method::{parse_method, write_method};
 use crate::protocol::{
     BoundKey, BoundLimit, CaseId, CasesHash, CheckId, ClassName, DataMap, ExactJson, JsonInteger,
     JsonNumber, MessageKindName, NonEmptyString, ProtocolName, RecordMode, RoleName, SchemaName,
     StateName, StepName, sha256_hex,
 };
-use crate::seat::{SeatBinding, SeatId};
-use crate::world::TimestampMs;
+use crate::seat::{SeatBinding, SeatId, SeatLabels};
+use crate::world::{SendVerdict, TimestampMs};
 use core::fmt;
+use core::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use thiserror::Error;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FactId(String);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Attempt(NonZeroU32);
 
-impl FactId {
-    pub fn new(value: impl Into<String>) -> Result<Self, TrailError> {
-        let raw = value.into();
-        if !CaseId::is_valid_non_empty(&raw) {
-            return Err(TrailError::EmptyId);
+impl Attempt {
+    pub const FIRST: Self = Self(NonZeroU32::MIN);
+
+    #[must_use]
+    pub const fn new(value: u32) -> Option<Self> {
+        match NonZeroU32::new(value) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
         }
-        Ok(Self(raw))
     }
 
     #[must_use]
-    pub fn from_counter(counter: u64) -> Self {
-        Self(format!("f-{counter:06}"))
+    pub fn from_exact(value: &ExactJson) -> Option<Self> {
+        let int = JsonInteger::from_exact(value)?;
+        let raw = u32::try_from(int.as_i64()).ok()?;
+        Self::new(raw)
     }
 
     #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
+    pub const fn get(self) -> u32 {
+        self.0.get()
     }
 }
 
-impl fmt::Display for FactId {
+impl fmt::Display for Attempt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        self.0.fmt(f)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageDelivery {
+    case_id: CaseId,
+    message: FactId,
+    seat_id: SeatId,
+    attempt: Attempt,
+}
+
+impl MessageDelivery {
+    pub(crate) fn from_verdict(
+        case_id: CaseId,
+        message: FactId,
+        seat_id: SeatId,
+        attempt: Attempt,
+        verdict: &SendVerdict,
+    ) -> Result<Self, NonEmptyString> {
+        match verdict {
+            SendVerdict::Allow => Ok(Self {
+                case_id,
+                message,
+                seat_id,
+                attempt,
+            }),
+            SendVerdict::Deny { reason } => Err(reason.clone()),
+        }
+    }
+
+    pub(super) const fn from_stored(
+        case_id: CaseId,
+        message: FactId,
+        seat_id: SeatId,
+        attempt: Attempt,
+    ) -> Self {
+        Self {
+            case_id,
+            message,
+            seat_id,
+            attempt,
+        }
+    }
+
+    #[must_use]
+    pub const fn case_id(&self) -> &CaseId {
+        &self.case_id
+    }
+
+    #[must_use]
+    pub const fn message(&self) -> &FactId {
+        &self.message
+    }
+
+    #[must_use]
+    pub const fn seat_id(&self) -> &SeatId {
+        &self.seat_id
+    }
+
+    #[must_use]
+    pub const fn attempt(&self) -> Attempt {
+        self.attempt
     }
 }
 
@@ -419,11 +490,13 @@ pub enum Fact {
         origin: OpenOrigin,
         data: DataMap,
         links_bounds: bool,
+        tracks_delivery: bool,
     },
     SeatBound {
         seat_id: SeatId,
         role: RoleName,
         binding: SeatBinding,
+        labels: SeatLabels,
     },
     SeatClosed {
         seat_id: SeatId,
@@ -456,6 +529,14 @@ pub enum Fact {
         payload: DataMap,
         rendered: String,
     },
+    MessageDelivered(MessageDelivery),
+    MessageWithheld {
+        case_id: CaseId,
+        message: FactId,
+        seat_id: SeatId,
+        attempt: Attempt,
+        reason: NonEmptyString,
+    },
     CaseDataRecorded {
         case_id: CaseId,
         field: String,
@@ -482,6 +563,7 @@ pub enum Fact {
         args: DataMap,
         ok: bool,
         hint: Option<String>,
+        method: CheckMethod,
     },
     StepTaken {
         case_id: CaseId,
@@ -518,6 +600,8 @@ impl Fact {
             Self::AnswerRecorded { .. } => "answer-recorded",
             Self::AuthorizationRecorded { .. } => "authorization-recorded",
             Self::MessageRecorded { .. } => "message-recorded",
+            Self::MessageDelivered(_) => "message-delivered",
+            Self::MessageWithheld { .. } => "message-withheld",
             Self::CaseDataRecorded { .. } => "case-data-recorded",
             Self::BoundLimitReached { .. } => "bound-limit-reached",
             Self::BoundResolved { .. } => "bound-resolved",
@@ -537,6 +621,7 @@ impl Fact {
             | Self::AnswerRecorded { case_id, .. }
             | Self::AuthorizationRecorded { case_id, .. }
             | Self::MessageRecorded { case_id, .. }
+            | Self::MessageWithheld { case_id, .. }
             | Self::CaseDataRecorded { case_id, .. }
             | Self::BoundLimitReached { case_id, .. }
             | Self::BoundResolved { case_id, .. }
@@ -544,6 +629,7 @@ impl Fact {
             | Self::StepTaken { case_id, .. }
             | Self::CaseClosed { case_id, .. }
             | Self::CaseCancelled { case_id, .. } => Some(case_id),
+            Self::MessageDelivered(delivery) => Some(delivery.case_id()),
             Self::ChildEnded { parent_case_id, .. } => Some(parent_case_id),
             Self::SeatBound { binding, .. } => match binding {
                 SeatBinding::Case { case_id } => Some(case_id),
@@ -559,6 +645,9 @@ impl Fact {
     pub fn to_payload_exact(&self) -> ExactJson {
         let mut map = BTreeMap::new();
         self.write_payload_fields(&mut map);
+        if let Self::CheckObserved { method, .. } = self {
+            write_method(&mut map, method);
+        }
         ExactJson::Object(map)
     }
 
@@ -571,12 +660,8 @@ impl Fact {
                 args,
                 ok,
                 hint,
-            } => write_check_observed(
-                map,
-                (case_id, check, args),
-                ExactJson::Bool(*ok),
-                hint.as_deref(),
-            ),
+                ..
+            } => write_check_observed(map, (case_id, check, args), (*ok, hint.as_deref())),
             Self::StepTaken {
                 case_id,
                 step,
@@ -605,6 +690,8 @@ impl Fact {
             | Self::AnswerRecorded { .. }
             | Self::AuthorizationRecorded { .. }
             | Self::MessageRecorded { .. }
+            | Self::MessageDelivered(_)
+            | Self::MessageWithheld { .. }
             | Self::CaseDataRecorded { .. }
             | Self::BoundLimitReached { .. }
             | Self::BoundResolved { .. }
@@ -661,12 +748,16 @@ fn write_case_opened(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
         origin,
         data,
         links_bounds,
+        tracks_delivery,
     } = fact
     else {
         return;
     };
     if *links_bounds {
         map.insert("links_bounds".to_owned(), ExactJson::Bool(true));
+    }
+    if *tracks_delivery {
+        map.insert("tracks_delivery".to_owned(), ExactJson::Bool(true));
     }
     map.insert(
         "case_id".to_owned(),
@@ -698,8 +789,7 @@ fn write_case_opened(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
 fn write_check_observed(
     map: &mut BTreeMap<String, ExactJson>,
     (case_id, check, args): (&CaseId, &CheckId, &DataMap),
-    ok: ExactJson,
-    hint: Option<&str>,
+    (ok, hint): (bool, Option<&str>),
 ) {
     map.insert(
         "case_id".to_owned(),
@@ -710,7 +800,7 @@ fn write_check_observed(
         ExactJson::String(check.as_str().to_owned()),
     );
     map.insert("args".to_owned(), ExactJson::Object(args.clone()));
-    map.insert("ok".to_owned(), ok);
+    map.insert("ok".to_owned(), ExactJson::Bool(ok));
     if let Some(h) = hint {
         map.insert("hint".to_owned(), ExactJson::String(h.to_owned()));
     }
@@ -742,7 +832,7 @@ pub struct Entry {
 
 impl StoredEntry {
     pub fn check(self) -> Result<Entry, TrailError> {
-        let id = FactId::new(self.id)?;
+        let id = FactId::new(self.id).map_err(|_err| TrailError::EmptyId)?;
         let batch_id = BatchId::new(self.batch_id)?;
         let seq = self
             .seq
@@ -915,6 +1005,18 @@ fn parse_fact(kind: &str, payload: &ExactJson) -> Result<Fact, TrailError> {
     }
 }
 
+fn flag_true_when_present(
+    obj: &BTreeMap<String, ExactJson>,
+    key: &str,
+    kind: &str,
+) -> Result<bool, TrailError> {
+    match obj.get(key) {
+        None => Ok(false),
+        Some(ExactJson::Bool(true)) => Ok(true),
+        Some(_) => Err(malformed(kind, format!("{key} must be true when present"))),
+    }
+}
+
 fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
     const KIND: &str = "case-opened";
     check_allowed_fields(
@@ -928,6 +1030,7 @@ fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErr
             "origin",
             "data",
             "links_bounds",
+            "tracks_delivery",
         ],
         KIND,
     )?;
@@ -946,11 +1049,8 @@ fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErr
         .transpose()?;
     let origin = parse_open_origin(obj.get("origin"), parent.as_ref())?;
     let data = req_data_map(obj, "data", KIND)?;
-    let links_bounds = match obj.get("links_bounds") {
-        None => false,
-        Some(ExactJson::Bool(true)) => true,
-        Some(_) => return Err(malformed(KIND, "links_bounds must be true when present")),
-    };
+    let links_bounds = flag_true_when_present(obj, "links_bounds", KIND)?;
+    let tracks_delivery = flag_true_when_present(obj, "tracks_delivery", KIND)?;
     Ok(Fact::CaseOpened {
         case_id,
         protocol,
@@ -960,12 +1060,17 @@ fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErr
         origin,
         data,
         links_bounds,
+        tracks_delivery,
     })
 }
 
 fn parse_check_observed(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
     const KIND: &str = "check-observed";
-    check_allowed_fields(obj, &["case_id", "check", "args", "ok", "hint"], KIND)?;
+    check_allowed_fields(
+        obj,
+        &["case_id", "check", "args", "ok", "hint", "method"],
+        KIND,
+    )?;
     let case_id = CaseId::new(req_str(obj, "case_id", KIND)?)
         .map_err(|err| malformed(KIND, err.to_string()))?;
     let check = CheckId::new(req_str(obj, "check", KIND)?)
@@ -986,6 +1091,7 @@ fn parse_check_observed(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, Trail
         args,
         ok,
         hint,
+        method: parse_method(obj)?,
     })
 }
 
@@ -1114,6 +1220,51 @@ mod tests {
             !s.is_bound_resolution()
                 && s.as_schema().map(SchemaName::as_str) == Some("talk-answer")
                 && AnswerShape::parse(s.as_str()).unwrap() == s
+        );
+    }
+
+    #[test]
+    fn delivery_facts_and_send_verdict_round_trip() {
+        use super::{Attempt, ExtensionPoint, Fact, FactId, MessageDelivery};
+        use crate::protocol::NonEmptyString;
+        use crate::seat::SeatId;
+        use crate::world::SendVerdict;
+        assert!(Attempt::new(0).is_none());
+        let (c, m, s) = (
+            CaseId::from_counter(1),
+            FactId::from_counter(2),
+            SeatId::from_counter(3),
+        );
+        let deliv = MessageDelivery::from_stored(c, m, s, Attempt::FIRST);
+        let deny = SendVerdict::Deny {
+            reason: NonEmptyString::new("blocked").unwrap(),
+        };
+        let fact = Fact::MessageDelivered(deliv);
+        let stored = StoredEntry {
+            seq: Some(1),
+            batch_id: String::from("b-000001"),
+            id: String::from("f-000003"),
+            at_ms: 100,
+            spec_version: "a".repeat(64),
+            case_id: Some(String::from("c-000001")),
+            provenance: StoredProvenance {
+                source: String::from("engine"),
+                r#ref: None,
+                method: String::from("deliver"),
+            },
+            kind: fact.kind_str().to_owned(),
+            payload: fact.to_payload_exact(),
+        };
+        assert_eq!(stored.check().unwrap().fact(), &fact);
+        assert_eq!(
+            ExtensionPoint::parse("hook:guild.send")
+                .unwrap()
+                .to_string(),
+            "hook:guild.send"
+        );
+        assert_eq!(
+            SendVerdict::from_wire_value(&deny.to_wire_value()).unwrap(),
+            deny
         );
     }
 }

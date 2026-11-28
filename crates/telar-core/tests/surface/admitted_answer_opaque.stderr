@@ -1,0 +1,7 @@
+error[E0560]: struct `AdmittedAnswer` has no field named `value`
+ --> tests/surface/admitted_answer_opaque.rs:6:9
+  |
+6 |         value: ExactJson::Null,
+  |         ^^^^^ `AdmittedAnswer` does not have this field
+  |
+  = note: all struct fields are already assigned

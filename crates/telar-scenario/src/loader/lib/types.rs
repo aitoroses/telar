@@ -2,9 +2,10 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use telar_core::case::{CasePhase, CheckOutcome, RoleAvailability};
 use telar_core::protocol::{
-    CheckId, DataMap, InstallationSpec, MessageKindName, NamespacedName, NonEmptyString,
+    Audience, CheckId, DataMap, InstallationSpec, MessageKindName, NamespacedName, NonEmptyString,
     ProtocolName, RoleName, StateName,
 };
+use telar_core::seat::SeatLabels;
 use telar_core::world::TimestampMs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +101,7 @@ pub enum ScenarioInput {
     BindSeat {
         role: RoleName,
         binding: ScenarioSeatBinding,
+        labels: SeatLabels,
         alias: String,
     },
     CloseSeat {
@@ -144,10 +146,18 @@ pub enum ScenarioInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldProblemExpect {
+    pub path: String,
+    pub code: String,
+    pub fix: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResultExpect {
     pub ok: Option<bool>,
     pub code: Option<String>,
     pub reason_contains: Option<String>,
+    pub fields: Option<Vec<FieldProblemExpect>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,11 +194,26 @@ pub struct WorldExpect {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionFieldExpect {
+    pub path: String,
+    pub description: Option<String>,
+    pub kind: Option<String>,
+    pub required: Option<bool>,
+    pub audience: Option<Audience>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionsExpect {
+    pub fields: Vec<InstructionFieldExpect>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DebtExpect {
     pub shape: String,
     pub scope: Option<String>,
     pub variants: Option<Vec<String>>,
     pub reason: Option<String>,
+    pub instructions: Option<InstructionsExpect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

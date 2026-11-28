@@ -83,6 +83,10 @@
     "roster": {
       "$ref": "#/$defs/rosterDecl",
       "description": "Live operational bindings only (seating, caps, spendCapUsd, grants). Hashed separately from cases so live updates never alter running case graphs or bounds."
+    },
+    "hooks": {
+      "$ref": "#/$defs/hooksDecl",
+      "description": "Optional installation hooks filled by stdio plugins."
     }
   },
   "$defs": {
@@ -95,6 +99,21 @@
       "type": "string",
       "minLength": 1,
       "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?$"
+    },
+    "hooksDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "send": { "$ref": "#/$defs/namespacedId" }
+      }
+    },
+    "audience": {
+      "enum": ["person", "agent"]
+    },
+    "namespacedId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"
     },
     "validatorId": {
       "type": "string",
@@ -111,7 +130,12 @@
           "properties": {
             "kind": { "const": "string" },
             "brand": { "type": "string", "minLength": 1 },
-            "nonEmpty": { "type": "boolean" }
+            "nonEmpty": { "type": "boolean" },
+            "maxLength": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+            "validator": { "$ref": "#/$defs/validatorId" },
+            "description": { "type": "string", "minLength": 1 },
+            "examples": { "type": "array" },
+            "audience": { "$ref": "#/$defs/audience" }
           }
         },
         {
@@ -125,7 +149,10 @@
             "min": { "type": "number" },
             "max": { "type": "number" },
             "exclusiveMin": { "type": "number" },
-            "exclusiveMax": { "type": "number" }
+            "exclusiveMax": { "type": "number" },
+            "description": { "type": "string", "minLength": 1 },
+            "examples": { "type": "array" },
+            "audience": { "$ref": "#/$defs/audience" }
           }
         },
         {
@@ -134,7 +161,10 @@
           "required": ["kind"],
           "properties": {
             "kind": { "const": "boolean" },
-            "brand": { "type": "string", "minLength": 1 }
+            "brand": { "type": "string", "minLength": 1 },
+            "description": { "type": "string", "minLength": 1 },
+            "examples": { "type": "array" },
+            "audience": { "$ref": "#/$defs/audience" }
           }
         },
         {
@@ -143,7 +173,10 @@
           "required": ["kind", "value"],
           "properties": {
             "kind": { "const": "literal" },
-            "value": { "type": ["string", "number", "boolean"] }
+            "value": { "type": ["string", "number", "boolean"] },
+            "description": { "type": "string", "minLength": 1 },
+            "examples": { "type": "array" },
+            "audience": { "$ref": "#/$defs/audience" }
           }
         },
         {
@@ -157,7 +190,10 @@
               "minItems": 1,
               "uniqueItems": true,
               "items": { "type": "string", "minLength": 1 }
-            }
+            },
+            "description": { "type": "string", "minLength": 1 },
+            "examples": { "type": "array" },
+            "audience": { "$ref": "#/$defs/audience" }
           }
         },
         {
@@ -167,7 +203,10 @@
           "properties": {
             "kind": { "const": "array" },
             "item": { "$ref": "#/$defs/typeSchema" },
-            "nonEmpty": { "type": "boolean" }
+            "nonEmpty": { "type": "boolean" },
+            "description": { "type": "string", "minLength": 1 },
+            "examples": { "type": "array" },
+            "audience": { "$ref": "#/$defs/audience" }
           }
         },
         {
@@ -188,7 +227,10 @@
                 }
               }
             },
-            "validator": { "$ref": "#/$defs/validatorId" }
+            "validator": { "$ref": "#/$defs/validatorId" },
+            "description": { "type": "string", "minLength": 1 },
+            "examples": { "type": "array" },
+            "audience": { "$ref": "#/$defs/audience" }
           }
         },
         {
@@ -202,7 +244,10 @@
               "type": "object",
               "minProperties": 1,
               "additionalProperties": { "$ref": "#/$defs/typeSchema" }
-            }
+            },
+            "description": { "type": "string", "minLength": 1 },
+            "examples": { "type": "array" },
+            "audience": { "$ref": "#/$defs/audience" }
           }
         },
         {
@@ -211,7 +256,10 @@
           "required": ["kind", "schema"],
           "properties": {
             "kind": { "const": "ref" },
-            "schema": { "$ref": "#/$defs/identifier" }
+            "schema": { "$ref": "#/$defs/identifier" },
+            "description": { "type": "string", "minLength": 1 },
+            "examples": { "type": "array" },
+            "audience": { "$ref": "#/$defs/audience" }
           }
         }
       ]
@@ -261,14 +309,43 @@
       }
     },
     "roleDecl": {
-      "$ref": "#/$defs/viewPolicyDecl"
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["view"],
+      "properties": {
+        "view": {
+          "enum": ["lineage", "blind", "all"]
+        },
+        "includePredecessor": {
+          "type": "boolean",
+          "description": "When true with lineage view, includes the closed predecessor case named by the protocol's predecessorField."
+        },
+        "seatLabels": {
+          "type": "object",
+          "description": "The label values a seat of this role may carry, by label key.",
+          "propertyNames": { "$ref": "#/$defs/identifier" },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": { "$ref": "#/$defs/identifier" }
+          }
+        }
+      }
     },
     "checkDecl": {
       "type": "object",
       "additionalProperties": false,
       "required": ["input"],
       "properties": {
-        "input": { "$ref": "#/$defs/identifier" }
+        "input": { "$ref": "#/$defs/identifier" },
+        "evaluator": {
+          "description": "Present: the check is computed by this evaluator, a std id (namespace/name/version) or a plugin id (namespace.name). Absent: the check is observed from the world.",
+          "oneOf": [
+            { "$ref": "#/$defs/validatorId" },
+            { "$ref": "#/$defs/namespacedId" }
+          ]
+        }
       }
     },
     "actionDecl": {
@@ -424,6 +501,22 @@
         {
           "type": "object",
           "additionalProperties": false,
+          "required": ["$seat"],
+          "properties": {
+            "$seat": { "enum": ["id", "role"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["$cause"],
+          "properties": {
+            "$cause": { "enum": ["fact"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
           "required": ["$literal"],
           "properties": {
             "$literal": {}
@@ -486,6 +579,20 @@
               "minItems": 1,
               "uniqueItems": true,
               "items": { "type": "string", "minLength": 1 }
+            },
+            "seatLabel": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["key", "values"],
+              "properties": {
+                "key": { "$ref": "#/$defs/identifier" },
+                "values": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": { "$ref": "#/$defs/identifier" }
+                }
+              }
             }
           }
         },
@@ -771,6 +878,19 @@
                 "properties": {
                   "fromPredecessor": { "type": "string", "minLength": 1 },
                   "allowFromParentEffect": { "const": false }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["digestOf"],
+                "properties": {
+                  "digestOf": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The field whose RFC 8785 form this field holds the SHA-256 of. Excludes default, byField and fromPredecessor."
+                  },
+                  "allowFromParentEffect": { "type": "boolean" }
                 }
               }
             ]

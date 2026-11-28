@@ -3,7 +3,7 @@ mod tests {
     use std::collections::BTreeMap;
     use telar_core::protocol::{
         ExactJson, JsonNumber, LiteralValue, SchemaName, StoredInstallationSpec, TypeSchema,
-        ValidatorRegistry, parse_exact_json, parse_strict_json, validate_value,
+        TypeSchemaKind, ValidatorRegistry, parse_exact_json, parse_strict_json, validate_value,
     };
 
     const VECTORS_JSON: &str = include_str!("../../../docs/design/examples/t2-spec-vectors.json");
@@ -25,7 +25,9 @@ mod tests {
         let vectors = parse_exact_json(VECTORS_JSON).unwrap();
         let schemas = admit_with(&[]).admit().unwrap().cases().schemas().clone();
 
-        let release_ref = TypeSchema::Ref(SchemaName::new("release-data").unwrap());
+        let release_ref = TypeSchema::new(TypeSchemaKind::Ref(
+            SchemaName::new("release-data").unwrap(),
+        ));
         let reg = ValidatorRegistry::new();
         for entry in vectors
             .get("runtimeDataVectors")
@@ -72,18 +74,18 @@ mod tests {
         let (schemas, reg) = (BTreeMap::new(), ValidatorRegistry::new());
         let ok = |s: &TypeSchema, v: &str| validate_value(s, &ex(v), &schemas, &reg).is_empty();
         let num = |s| JsonNumber::parse(s).unwrap();
-        let zero = TypeSchema::Literal(LiteralValue::Number(num("0.0")));
+        let zero = TypeSchema::new(TypeSchemaKind::Literal(LiteralValue::Number(num("0.0"))));
         assert!(ok(&zero, "0") && ok(&zero, "-0.0") && !ok(&zero, "1e-17"));
-        let one = TypeSchema::Literal(LiteralValue::Number(num("1")));
+        let one = TypeSchema::new(TypeSchemaKind::Literal(LiteralValue::Number(num("1"))));
         assert!(ok(&one, "10e-1") && !ok(&one, "1.0000000000000002"));
-        let b_int = TypeSchema::Number {
+        let b_int = TypeSchema::new(TypeSchemaKind::Number {
             brand: None,
             integer: true,
             min: Some(num("1")),
             max: Some(num("9007199254740991")),
             exclusive_min: None,
             exclusive_max: None,
-        };
+        });
         assert!(ok(&b_int, "10e-1") && ok(&b_int, "9007199254740991"));
         for bad in [
             "1.0000000000000002",
@@ -92,14 +94,14 @@ mod tests {
         ] {
             assert!(!ok(&b_int, bad), "{bad} should be rejected");
         }
-        let b_flt = TypeSchema::Number {
+        let b_flt = TypeSchema::new(TypeSchemaKind::Number {
             brand: None,
             integer: false,
             min: Some(num("1")),
             max: Some(num("1")),
             exclusive_min: None,
             exclusive_max: None,
-        };
+        });
         assert!(!ok(&b_flt, "0.9999999999999999") && !ok(&b_flt, "1.0000000000000002"));
     }
 
@@ -108,14 +110,14 @@ mod tests {
         let schemas = BTreeMap::new();
         let reg = ValidatorRegistry::new();
         let num = |s| JsonNumber::parse(s).unwrap();
-        let positive = TypeSchema::Number {
+        let positive = TypeSchema::new(TypeSchemaKind::Number {
             integer: false,
             min: None,
             max: None,
             exclusive_min: Some(num("1")),
             exclusive_max: Some(num("10")),
             brand: None,
-        };
+        });
         assert_eq!(validate_value(&positive, &ex("1"), &schemas, &reg).len(), 1);
         assert_eq!(
             validate_value(&positive, &ex("0.9999999999999999"), &schemas, &reg).len(),

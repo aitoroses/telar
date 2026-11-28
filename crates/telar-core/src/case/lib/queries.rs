@@ -17,11 +17,38 @@ pub enum DebtReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenDebt {
-    pub case_id: CaseId,
-    pub role: RoleName,
-    pub shape: AnswerShape,
-    pub variants: Option<Vec<String>>,
-    pub reason: Option<DebtReason>,
+    pub(in crate::case) case_id: CaseId,
+    pub(in crate::case) role: RoleName,
+    pub(in crate::case) shape: AnswerShape,
+    pub(in crate::case) variants: Option<Vec<String>>,
+    pub(in crate::case) reason: Option<DebtReason>,
+}
+
+impl OpenDebt {
+    #[must_use]
+    pub const fn case_id(&self) -> &CaseId {
+        &self.case_id
+    }
+
+    #[must_use]
+    pub const fn role(&self) -> &RoleName {
+        &self.role
+    }
+
+    #[must_use]
+    pub const fn shape(&self) -> &AnswerShape {
+        &self.shape
+    }
+
+    #[must_use]
+    pub fn variants(&self) -> Option<&[String]> {
+        self.variants.as_deref()
+    }
+
+    #[must_use]
+    pub const fn reason(&self) -> Option<&DebtReason> {
+        self.reason.as_ref()
+    }
 }
 
 enum ReachableRole {
@@ -33,7 +60,7 @@ enum ReachableRole {
 pub(super) fn compute_case_debts(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
-    case_id: &CaseId,
+    (case_id, viewer): (&CaseId, Option<&SeatRecord>),
 ) -> Vec<OpenDebt> {
     let Some(rec) = table.cases.get(case_id) else {
         return Vec::new();
@@ -64,7 +91,7 @@ pub(super) fn compute_case_debts(
         if st != &rec.snapshot.state {
             continue;
         }
-        let variants = match reachable_role(proto, table, rec, role) {
+        let variants = match reachable_role(proto, (table, rec), (role, viewer)) {
             ReachableRole::Unreachable => continue,
             ReachableRole::CatchAll => None,
             ReachableRole::Variants(vs) => Some(vs),
@@ -85,17 +112,18 @@ pub(super) fn compute_case_debts(
 
 fn reachable_role(
     proto: &ProtocolSpec,
-    table: &CaseTable,
-    rec: &CaseRecord,
-    role: &RoleName,
+    (table, rec): (&CaseTable, &CaseRecord),
+    (role, viewer): (&RoleName, Option<&SeatRecord>),
 ) -> ReachableRole {
     let (mut reachable, mut catch_all, mut variants) = (false, false, BTreeSet::new());
     for step in proto.steps.iter().filter(|s| s.from == rec.snapshot.state) {
         if !step_reachable_for_debt(proto, step, table, rec) {
             continue;
         }
-        for (roles, vs) in step.answer_needs() {
-            if roles.contains(role) {
+        for (roles, vs, seat_label) in step.answer_needs() {
+            if roles.contains(role)
+                && viewer.is_none_or(|seat| seat_label.is_none_or(|l| seat.holds(l)))
+            {
                 reachable = true;
                 match vs {
                     Some(list) => variants.extend(list.iter().cloned()),
@@ -126,7 +154,7 @@ pub(super) fn bound_opens_owner_step(
         .filter(|s| {
             s.answer_needs()
                 .iter()
-                .any(|(roles, _)| roles.contains(owner))
+                .any(|(roles, _, _)| roles.contains(owner))
         })
         .any(|s| {
             step_reachable_for_debt(proto, s, table, after)
@@ -192,7 +220,7 @@ pub(super) fn compute_seat_debts(
         if seat_eligible_for_case(active, case_id, scope).is_none() {
             continue;
         }
-        for debt in compute_case_debts(artifacts, table, case_id) {
+        for debt in compute_case_debts(artifacts, table, (case_id, Some(active.record()))) {
             if &debt.role == active.role() {
                 out.push(debt);
             }

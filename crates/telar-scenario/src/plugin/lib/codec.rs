@@ -1,12 +1,15 @@
-use super::PluginError;
+use super::{CheckAnswer, PluginError};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
-use telar_core::protocol::{ExactJson, JsonInteger, parse_exact_json, validate_json_schema};
+use telar_core::protocol::{
+    ExactJson, JsonInteger, NonEmptyString, parse_exact_json, validate_json_schema,
+};
 
 const STDIO_SCHEMA_JSON: &str =
     include_str!("../../../../../docs/design/telar.stdio.v1.schema.json");
 static STDIO_SCHEMA: OnceLock<ExactJson> = OnceLock::new();
+static CHECK_ANSWER_SCHEMA: OnceLock<ExactJson> = OnceLock::new();
 
 pub fn stdio_schema_value() -> Result<&'static ExactJson, String> {
     if let Some(v) = STDIO_SCHEMA.get() {
@@ -14,6 +17,42 @@ pub fn stdio_schema_value() -> Result<&'static ExactJson, String> {
     }
     let parsed = parse_exact_json(STDIO_SCHEMA_JSON).map_err(|err| err.to_string())?;
     Ok(STDIO_SCHEMA.get_or_init(|| parsed))
+}
+
+fn check_answer_schema() -> Result<&'static ExactJson, String> {
+    if let Some(v) = CHECK_ANSWER_SCHEMA.get() {
+        return Ok(v);
+    }
+    let mut doc = stdio_schema_value()?.clone();
+    if let ExactJson::Object(root) = &mut doc {
+        root.remove("oneOf");
+        let target = ExactJson::String(String::from("#/$defs/checkAnswerValue"));
+        root.insert(String::from("$ref"), target);
+    }
+    Ok(CHECK_ANSWER_SCHEMA.get_or_init(|| doc))
+}
+
+pub(super) fn decode_check_answer(value: &Value) -> Result<CheckAnswer, String> {
+    let exact = parse_exact_json(&value.to_string()).map_err(|err| err.to_string())?;
+    let errs = validate_json_schema(check_answer_schema()?, &[], &exact);
+    if !errs.is_empty() {
+        let joined = errs
+            .into_iter()
+            .map(|e| format!("{}: {}", e.path, e.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!(
+            "check answer must match checkAnswerValue (holds must be a boolean, evidence a non-empty string): {joined}"
+        ));
+    }
+    let holds = exact.get("holds").and_then(ExactJson::as_bool) == Some(true);
+    let evidence = exact
+        .get("evidence")
+        .and_then(ExactJson::as_str)
+        .map(NonEmptyString::new)
+        .transpose()
+        .map_err(|err| err.to_string())?;
+    Ok(CheckAnswer { holds, evidence })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

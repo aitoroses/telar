@@ -1,8 +1,9 @@
 mod lib;
 
 pub use self::lib::{
-    AwaitedCheckExpect, CountExpect, DebtExpect, LoadedScenario, ResultExpect, ScenarioInput,
-    ScenarioSeatBinding, ScenarioStep, ScenarioWorld, ScriptedSeatReply, SeatDebtExpect, StepBind,
-    StepExpect, TrailExpect, TrailScope, UnsupportedNotice, ValidationIssue, ViewExpect,
-    WorldExpect, load_scenario, load_scenario_from_str,
+    AwaitedCheckExpect, CountExpect, DebtExpect, FieldProblemExpect, InstructionFieldExpect,
+    InstructionsExpect, LoadedScenario, ResultExpect, ScenarioInput, ScenarioSeatBinding,
+    ScenarioStep, ScenarioWorld, ScriptedSeatReply, SeatDebtExpect, StepBind, StepExpect,
+    TrailExpect, TrailScope, UnsupportedNotice, ValidationIssue, ViewExpect, WorldExpect,
+    load_scenario, load_scenario_from_str,
 };

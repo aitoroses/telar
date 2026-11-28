@@ -3,15 +3,18 @@ use super::exec::{
     substitute_data_map,
 };
 use crate::loader::{
-    DebtExpect, LoadedScenario, ScenarioInput, ScenarioSeatBinding, ScriptedSeatReply,
-    SeatDebtExpect, StepBind, StepExpect, ViewExpect,
+    DebtExpect, InstructionFieldExpect, InstructionsExpect, LoadedScenario, ScenarioInput,
+    ScenarioSeatBinding, ScriptedSeatReply, SeatDebtExpect, StepBind, StepExpect, ViewExpect,
 };
 use crate::matcher::{matches_subset, substitute_aliases};
 use std::collections::BTreeMap;
 use telar_core::case::{
     DebtReason, Engine, EngineError, OpenCaseRequest, OpenDebt, ReplayedWorld, SendMessageRequest,
+    answer_instructions,
 };
-use telar_core::protocol::{CaseId, DataMap, MessageKindName, RoleName};
+use telar_core::protocol::{
+    CaseId, CasesSpec, DataMap, FieldInstruction, MessageKindName, NonEmptyString, RoleName,
+};
 use telar_core::seat::{SeatBinding, SeatId, SeatPhase, SeatView};
 use telar_core::trail::{Entry, Fact};
 use telar_core::world::ManualClock;
@@ -41,11 +44,7 @@ pub(super) fn run_t5a_input(
 ) -> Option<StepResult> {
     match input {
         ScenarioInput::Open { .. } => Some(run_open_t5a(engine, input, aliases)),
-        ScenarioInput::BindSeat {
-            role,
-            binding,
-            alias,
-        } => Some(run_bind_seat(engine, role, binding, alias, aliases)),
+        ScenarioInput::BindSeat { .. } => Some(run_bind_seat(engine, input, aliases)),
         ScenarioInput::CloseSeat { seat_alias } => {
             Some(resolve_seat_alias(seat_alias, aliases).map_or_else(
                 || StepResult::custom_err("UNKNOWN_SEAT", format!("unbound seat {seat_alias}")),
@@ -133,11 +132,18 @@ fn run_open_t5a(
 
 fn run_bind_seat(
     engine: &mut Engine<SqliteTrailStore, ManualClock>,
-    role: &RoleName,
-    binding: &ScenarioSeatBinding,
-    alias: &str,
+    input: &ScenarioInput,
     aliases: &mut BTreeMap<String, String>,
 ) -> StepResult {
+    let ScenarioInput::BindSeat {
+        role,
+        binding,
+        labels,
+        alias,
+    } = input
+    else {
+        return StepResult::custom_err("INTERNAL", "not a bind-seat input");
+    };
     let resolved = match binding {
         ScenarioSeatBinding::Case { case_alias } => {
             let Some(case_id) = resolve_case_alias(case_alias, aliases) else {
@@ -150,7 +156,7 @@ fn run_bind_seat(
         },
         ScenarioSeatBinding::All => SeatBinding::All,
     };
-    match engine.bind_seat(role.clone(), resolved) {
+    match engine.bind_seat_with_labels(role.clone(), resolved, labels.clone()) {
         Ok(bound) => {
             aliases.insert(alias.to_owned(), bound.seat_id.as_str().to_owned());
             StepResult::ok(bound.entries)
@@ -159,15 +165,25 @@ fn run_bind_seat(
     }
 }
 
+type CaseSeatRes = Result<(CaseId, SeatId), Box<StepResult>>;
+
 fn resolve_case_seat(
     case_alias: &str,
     seat_alias: &str,
     aliases: &BTreeMap<String, String>,
-) -> Result<(CaseId, SeatId), StepResult> {
-    let cid = resolve_case_alias(case_alias, aliases)
-        .ok_or_else(|| StepResult::custom_err("UNKNOWN_CASE", format!("unbound {case_alias}")))?;
-    let sid = resolve_seat_alias(seat_alias, aliases)
-        .ok_or_else(|| StepResult::custom_err("UNKNOWN_SEAT", format!("unbound {seat_alias}")))?;
+) -> CaseSeatRes {
+    let cid = resolve_case_alias(case_alias, aliases).ok_or_else(|| {
+        Box::new(StepResult::custom_err(
+            "UNKNOWN_CASE",
+            format!("unbound {case_alias}"),
+        ))
+    })?;
+    let sid = resolve_seat_alias(seat_alias, aliases).ok_or_else(|| {
+        Box::new(StepResult::custom_err(
+            "UNKNOWN_SEAT",
+            format!("unbound {seat_alias}"),
+        ))
+    })?;
     Ok((cid, sid))
 }
 
@@ -180,15 +196,22 @@ fn run_answer(
 ) -> StepResult {
     match resolve_case_seat(case_alias, seat_alias, aliases) {
         Ok((cid, sid)) => {
-            match engine.submit_answer(&cid, &sid, substitute_data_map(payload, aliases)) {
+            match engine
+                .admit_answer(&cid, &sid, &substitute_data_map(payload, aliases))
+                .and_then(|admitted| engine.submit_answer(&sid, admitted))
+            {
                 Ok(entries) => StepResult::ok(entries),
-                Err(err @ EngineError::InvalidAnswerShape { .. }) => {
-                    StepResult::custom_err(err.code(), format!("steps[{idx}].input.payload: {err}"))
+                Err(ref err @ EngineError::InvalidAnswerShape { ref problems }) => {
+                    StepResult::custom_err_with_fields(
+                        err.code(),
+                        format!("steps[{idx}].input.payload: {err}"),
+                        problems.iter().cloned().collect(),
+                    )
                 }
                 Err(err) => StepResult::err(&err),
             }
         }
-        Err(e) => e,
+        Err(e) => *e,
     }
 }
 
@@ -206,7 +229,7 @@ fn run_message(
             message_kind: message_kind.clone(),
             payload: substitute_data_map(payload, aliases),
         })),
-        Err(e) => e,
+        Err(e) => *e,
     }
 }
 
@@ -334,6 +357,7 @@ fn match_seat_bind(
                 seat_id,
                 role: fr,
                 binding,
+                ..
             } = e.fact()
             else {
                 return None;
@@ -387,7 +411,10 @@ pub(super) fn drain_world_seats(
         let Some(pick) = next_scripted_reply(scenario, engine, aliases, consumed) else {
             return Ok(emitted);
         };
-        match engine.submit_answer(&pick.case_id, &pick.seat_id, pick.payload) {
+        match engine
+            .admit_answer(&pick.case_id, &pick.seat_id, &pick.payload)
+            .and_then(|admitted| engine.submit_answer(&pick.seat_id, admitted))
+        {
             Ok(entries) => emitted.extend(entries),
             Err(err) => {
                 let path = format!("world.seats.{}[{}].payload", pick.role, pick.reply_idx);
@@ -442,7 +469,7 @@ fn next_scripted_reply(
                 seat_id,
                 role,
                 reply_idx: pos,
-                case_id: debt.case_id,
+                case_id: debt.case_id().clone(),
                 payload: substitute_data_map(&reply.payload, aliases),
             });
         }
@@ -460,10 +487,10 @@ fn find_matching_reply(
         !flags.get(i).copied().unwrap_or(true)
             && r.on_case
                 .as_deref()
-                .is_none_or(|c| resolve_case_alias(c, aliases).as_ref() == Some(&debt.case_id))
+                .is_none_or(|c| resolve_case_alias(c, aliases).as_ref() == Some(debt.case_id()))
             && r.on_shape
                 .as_deref()
-                .is_none_or(|s| s == debt.shape.as_str())
+                .is_none_or(|s| s == debt.shape().as_str())
     })
 }
 
@@ -502,7 +529,7 @@ fn check_debts_expect(
         let actual: BTreeMap<RoleName, OpenDebt> = engine
             .debts(&cid)
             .into_iter()
-            .map(|d| (d.role.clone(), d))
+            .map(|d| (d.role().clone(), d))
             .collect();
         if actual.len() != want_roles.len() {
             push_fail(
@@ -516,7 +543,7 @@ fn check_debts_expect(
         for (role, want) in want_roles {
             if !actual
                 .get(role)
-                .is_some_and(|a| debt_matches(a, scope, want))
+                .is_some_and(|a| debt_matches(engine.cases_spec(), a, scope, want))
             {
                 push_fail(
                     failures,
@@ -529,8 +556,13 @@ fn check_debts_expect(
     }
 }
 
-fn debt_matches(actual: &OpenDebt, scope: Option<&str>, want: &DebtExpect) -> bool {
-    if actual.shape.as_str() != want.shape
+fn debt_matches(
+    spec: &CasesSpec,
+    actual: &OpenDebt,
+    scope: Option<&str>,
+    want: &DebtExpect,
+) -> bool {
+    if actual.shape().as_str() != want.shape
         || (want.scope.is_some() && scope != want.scope.as_deref())
     {
         return false;
@@ -538,11 +570,37 @@ fn debt_matches(actual: &OpenDebt, scope: Option<&str>, want: &DebtExpect) -> bo
     if let Some(want_vars) = &want.variants {
         let mut sorted = want_vars.clone();
         sorted.sort();
-        if actual.variants.as_ref() != Some(&sorted) {
+        if actual.variants() != Some(sorted.as_slice()) {
             return false;
         }
     }
-    want.reason.is_none() || debt_reason_str(actual.reason.as_ref()) == want.reason.as_deref()
+    if want.reason.is_some() && debt_reason_str(actual.reason()) != want.reason.as_deref() {
+        return false;
+    }
+    want.instructions
+        .as_ref()
+        .is_none_or(|inst| instructions_match_subset(spec, actual, inst))
+}
+
+fn instructions_match_subset(spec: &CasesSpec, debt: &OpenDebt, want: &InstructionsExpect) -> bool {
+    let actual = answer_instructions(spec, debt);
+    want.fields.iter().all(|wf| {
+        actual
+            .fields
+            .iter()
+            .any(|af| one_inst_field_matches(wf, af))
+    })
+}
+
+fn one_inst_field_matches(want: &InstructionFieldExpect, actual: &FieldInstruction) -> bool {
+    want.path == actual.path.as_str()
+        && want
+            .description
+            .as_deref()
+            .is_none_or(|d| actual.description.as_ref().map(NonEmptyString::as_str) == Some(d))
+        && want.kind.as_deref().is_none_or(|k| actual.kind == k)
+        && want.required.is_none_or(|r| actual.required == r)
+        && want.audience.is_none_or(|a| actual.audience == Some(a))
 }
 
 type SeatDebtKey = (String, String, Option<String>);
@@ -569,9 +627,9 @@ fn check_seat_debts_expect(
             .into_iter()
             .map(|d| {
                 (
-                    d.case_id.as_str().to_owned(),
-                    d.shape.as_str().to_owned(),
-                    debt_reason_str(d.reason.as_ref()).map(ToOwned::to_owned),
+                    d.case_id().as_str().to_owned(),
+                    d.shape().as_str().to_owned(),
+                    debt_reason_str(d.reason()).map(ToOwned::to_owned),
                 )
             })
             .collect();

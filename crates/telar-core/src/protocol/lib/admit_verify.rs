@@ -1,9 +1,11 @@
+use super::admit_computed::{verify_digest_of, verify_seat_label};
 use super::ids::{
-    ClassName, MessageKindName, ProtocolName, RoleName, SchemaName, StateName, StepName,
+    CheckId, ClassName, MessageKindName, ProtocolName, RoleName, SchemaName, StateName, StepName,
 };
 use super::jcs::ExactJson;
 use super::schema::{
-    FieldSchema, TypeSchema, ValidatorRegistry, find_schema_ref_issues, validate_value,
+    FieldSchema, TypeSchema, TypeSchemaKind, ValidatorRegistry, find_schema_ref_issues,
+    validate_value,
 };
 use super::spec::{
     AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundKey, CasesSpec, ChildFilter,
@@ -102,7 +104,7 @@ fn remedy_problem(proto: &ProtocolSpec, remedy: &StepSpec, target: &StepName) ->
     let payable = remedy
         .answer_needs()
         .iter()
-        .any(|(r, _)| r.contains(on_limit));
+        .any(|(r, _, _)| r.contains(on_limit));
     (!payable).then(|| format!("bound-reached step must be payable by onLimit role {on_limit}"))
 }
 
@@ -229,13 +231,13 @@ fn compile_message_template(
 ) -> Option<ParsedTemplate> {
     let mut cur = schemas.get(&msg.payload_schema)?;
     let mut seen = BTreeSet::new();
-    while let TypeSchema::Ref(name) = cur {
+    while let TypeSchemaKind::Ref(name) = &cur.kind {
         if !seen.insert(name) {
             return None;
         }
         cur = schemas.get(name)?;
     }
-    let TypeSchema::Struct { fields, .. } = cur else {
+    let TypeSchemaKind::Struct { fields, .. } = &cur.kind else {
         problems.push(SpecProblem::new(
             &format!("messages.{mid}.payload"),
             "message payload must be struct",
@@ -437,14 +439,7 @@ fn verify_need(
     acc: &mut NeedAcc<'_>,
 ) {
     match need {
-        NeedSpec::Check { check, args } => {
-            if !v.cases.checks().contains_key(check) {
-                v.unknown(&format!("{path}.check"), format!("unknown check {check}"));
-            }
-            for (k, a) in args.iter().filter(|(_, a)| matches!(a, ArgValue::Field(_))) {
-                v.verify_arg(ctx, a, &format!("{path}.args.{k}"));
-            }
-        }
+        NeedSpec::Check { check, args } => verify_check_need(v, ctx, (check, args), path),
         NeedSpec::Any { of } => {
             for (i, sub) in of.iter().enumerate() {
                 verify_need(v, ctx, sub, &format!("{path}.of[{i}]"), acc);
@@ -454,7 +449,14 @@ fn verify_need(
             roles,
             shape,
             variants,
-        } => v.record_ans(ctx, (roles, shape, variants.as_deref()), path, acc.shapes),
+            seat_label,
+        } => {
+            v.record_ans(ctx, (roles, shape, variants.as_deref()), path, acc.shapes);
+            if let Some(label) = seat_label {
+                let lp = format!("{path}.seatLabel");
+                verify_seat_label(v.cases, roles, label, &lp, v.problems);
+            }
+        }
         NeedSpec::Authorization(target) => {
             verify_auth_target(target, path, v.cases, v.problems);
             v.verify_auth_pinned(ctx, target, path);
@@ -479,6 +481,20 @@ fn verify_need(
             acc.linked
                 .extend(ctx.proto.step_by_name(step).and_then(StepSpec::bound_key));
         }
+    }
+}
+
+fn verify_check_need(
+    v: &mut Verifier<'_, '_>,
+    ctx: &StepCtx<'_>,
+    (check, args): (&CheckId, &ArgMap),
+    path: &str,
+) {
+    if !v.cases.checks().contains_key(check) {
+        v.unknown(&format!("{path}.check"), format!("unknown check {check}"));
+    }
+    for (k, a) in args {
+        v.verify_check_arg(ctx, a, &format!("{path}.args.{k}"));
     }
 }
 
@@ -827,7 +843,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
     }
     fn resolve(&self, mut cur: &'a TypeSchema) -> Option<&'a TypeSchema> {
         let mut seen = BTreeSet::new();
-        while let TypeSchema::Ref(name) = cur {
+        while let TypeSchemaKind::Ref(name) = &cur.kind {
             if !seen.insert(name) {
                 return None;
             }
@@ -839,7 +855,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
         self.cases.schemas().get(name).and_then(|s| self.resolve(s))
     }
     pub(super) fn struct_fields(&self, name: &SchemaName) -> Option<&'a FieldMap> {
-        if let TypeSchema::Struct { fields, .. } = self.resolve_name(name)? {
+        if let TypeSchemaKind::Struct { fields, .. } = &self.resolve_name(name)?.kind {
             Some(fields)
         } else {
             None
@@ -850,8 +866,9 @@ impl<'a, 'b> Verifier<'a, 'b> {
             return self.unknown(p, format!("unknown field {f:?}"));
         };
         let ok = matches!(
-            (self.resolve(&fs.schema), kind),
-            (Some(TypeSchema::String { .. }), _) | (Some(TypeSchema::Enum { .. }), StrKind::OrEnum)
+            (self.resolve(&fs.schema).map(|s| &s.kind), kind),
+            (Some(TypeSchemaKind::String { .. }), _)
+                | (Some(TypeSchemaKind::Enum { .. }), StrKind::OrEnum)
         );
         if !ok {
             self.viol(p, format!("field {f:?} must resolve to string"));
@@ -899,7 +916,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
                 self.unknown(&fp, format!("unknown engineManagedField {f:?}"));
                 continue;
             };
-            self.verify_managed_field(proto, data, (fs, pol, &reg), &fp);
+            self.verify_managed_field(proto, data, (f, fs, pol, &reg), &fp);
         }
         if let Some(pred) = &proto.predecessor_field {
             self.check_str(
@@ -925,7 +942,12 @@ impl<'a, 'b> Verifier<'a, 'b> {
         &mut self,
         proto: &ProtocolSpec,
         data: &FieldMap,
-        (fs, pol, reg): (&FieldSchema, &EngineManagedFieldPolicy, &ValidatorRegistry),
+        (field, fs, pol, reg): (
+            &str,
+            &FieldSchema,
+            &EngineManagedFieldPolicy,
+            &ValidatorRegistry,
+        ),
         fp: &str,
     ) {
         match &pol.source {
@@ -962,6 +984,10 @@ impl<'a, 'b> Verifier<'a, 'b> {
                     );
                 }
                 self.verify_from_predecessor(proto, fs, pred_field.as_str(), fp);
+            }
+            ManagedFieldSource::DigestOf(_) => {
+                verify_digest_of(proto, data, (field, pol), self.problems, fp);
+                self.check_str(data, field, fp, StrKind::Strict);
             }
         }
     }
@@ -1013,33 +1039,33 @@ impl<'a, 'b> Verifier<'a, 'b> {
         let (Some(ra), Some(rb)) = (self.resolve(a), self.resolve(b)) else {
             return false;
         };
-        match (ra, rb) {
+        match (&ra.kind, &rb.kind) {
             (
-                TypeSchema::Array {
+                TypeSchemaKind::Array {
                     item: ia,
                     non_empty: na,
                 },
-                TypeSchema::Array {
+                TypeSchemaKind::Array {
                     item: ib,
                     non_empty: nb,
                 },
             ) => na == nb && self.schemas_equal(ia, ib),
             (
-                TypeSchema::Struct {
+                TypeSchemaKind::Struct {
                     fields: fa,
                     validator: va,
                 },
-                TypeSchema::Struct {
+                TypeSchemaKind::Struct {
                     fields: fb,
                     validator: vb,
                 },
             ) => va == vb && self.field_maps_equal(fa, fb),
             (
-                TypeSchema::Union {
+                TypeSchemaKind::Union {
                     tag: ta,
                     variants: va,
                 },
-                TypeSchema::Union {
+                TypeSchemaKind::Union {
                     tag: tb,
                     variants: vb,
                 },
@@ -1232,7 +1258,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
         let Some(res) = self.resolve_name(shape) else {
             return;
         };
-        let TypeSchema::Union { variants: uv, .. } = res else {
+        let TypeSchemaKind::Union { variants: uv, .. } = &res.kind else {
             return self.viol(
                 &format!("{np}.variants"),
                 format!("variants need union {shape}"),
@@ -1276,7 +1302,9 @@ impl<'a, 'b> Verifier<'a, 'b> {
         shapes
             .into_iter()
             .map(|(k, a)| {
-                let tag = if let Some(TypeSchema::Union { tag, .. }) = self.resolve_name(&a.shape) {
+                let tag = if let Some(TypeSchemaKind::Union { tag, .. }) =
+                    self.resolve_name(&a.shape).map(|s| &s.kind)
+                {
                     Some(tag.clone())
                 } else {
                     None
@@ -1301,13 +1329,23 @@ impl<'a, 'b> Verifier<'a, 'b> {
         {
             self.viol(ep, format!("record-data to {t:?} requires literal class"));
         }
+        if let Some(ManagedFieldSource::DigestOf(_)) = ctx
+            .proto
+            .engine_managed_fields
+            .get(t)
+            .map(|policy| &policy.source)
+        {
+            self.viol(ep, format!("record-data cannot write digestOf field {t:?}"));
+        }
         let Some(df) = ctx.data else { return };
         let tp = format!("{ep}.targetField");
         let Some(tf) = df.get(t) else {
             return self.unknown(&tp, format!("unknown targetField {t:?}"));
         };
         let elem = if mode == RecordMode::Append {
-            if let Some(TypeSchema::Array { item, .. }) = self.resolve(&tf.schema) {
+            if let Some(TypeSchemaKind::Array { item, .. }) =
+                self.resolve(&tf.schema).map(|s| &s.kind)
+            {
                 Some(item.as_ref())
             } else {
                 self.viol(&tp, format!("{t:?} must be array"));
@@ -1324,7 +1362,8 @@ impl<'a, 'b> Verifier<'a, 'b> {
             RecordDataSource::ValueMap(map) => {
                 let vp = format!("{ep}.valueMap");
                 self.verify_args(ctx, map, &vp);
-                if let Some(TypeSchema::Struct { fields, .. }) = elem.and_then(|s| self.resolve(s))
+                if let Some(TypeSchemaKind::Struct { fields, .. }) =
+                    elem.and_then(|s| self.resolve(s)).map(|s| &s.kind)
                 {
                     self.verify_map_struct(map, fields, &vp);
                 }
@@ -1405,7 +1444,19 @@ impl<'a, 'b> Verifier<'a, 'b> {
                 self.unknown(p, format!("unknown $field {f:?}"));
             }
             ArgValue::Answer(f) => self.verify_ans_field(ctx, f, p),
-            ArgValue::Field(_) | ArgValue::Literal(_) => {}
+            ArgValue::Seat(_) | ArgValue::Cause(_) if ctx.answer.is_none() => {
+                self.viol(p, "$seat and $cause require answer need");
+            }
+            ArgValue::Field(_) | ArgValue::Literal(_) | ArgValue::Seat(_) | ArgValue::Cause(_) => {}
+        }
+    }
+    fn verify_check_arg(&mut self, ctx: &StepCtx<'_>, arg: &ArgValue, p: &str) {
+        match arg {
+            ArgValue::Field(_) => self.verify_arg(ctx, arg, p),
+            ArgValue::Seat(_) | ArgValue::Cause(_) => {
+                self.viol(p, "$seat and $cause are not allowed in check args");
+            }
+            ArgValue::Answer(_) | ArgValue::Literal(_) => {}
         }
     }
     fn verify_map_struct(&mut self, map: &ArgMap, fields: &FieldMap, p: &str) {
@@ -1427,13 +1478,13 @@ impl<'a, 'b> Verifier<'a, 'b> {
         let Some(res) = self.resolve_name(shape) else {
             return;
         };
-        if let TypeSchema::Struct { fields, .. } = res {
+        if let TypeSchemaKind::Struct { fields, .. } = &res.kind {
             if !fields.contains_key(field) {
                 self.unknown(p, format!("unknown answer field {field:?} on {shape}"));
             }
             return;
         }
-        let TypeSchema::Union { variants: uv, .. } = res else {
+        let TypeSchemaKind::Union { variants: uv, .. } = &res.kind else {
             return;
         };
         let sel: Vec<&str> = vars.map_or_else(
@@ -1441,7 +1492,8 @@ impl<'a, 'b> Verifier<'a, 'b> {
             |l| l.iter().map(String::as_str).collect(),
         );
         for v in sel {
-            if let Some(TypeSchema::Struct { fields, .. }) = uv.get(v).and_then(|s| self.resolve(s))
+            if let Some(TypeSchemaKind::Struct { fields, .. }) =
+                uv.get(v).and_then(|s| self.resolve(s)).map(|s| &s.kind)
                 && !fields.contains_key(field)
             {
                 self.unknown(p, format!("unknown answer field {field:?} on variant {v}"));
