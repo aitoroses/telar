@@ -4,7 +4,8 @@ mod tests {
     use serde_json::{Value, json};
     use telar_core::case::{CasePhase, CheckOutcome, Engine, EngineError, replay_from_store};
     use telar_core::protocol::{
-        CheckId, DataMap, InstallationSpec, ProtocolName, StoredInstallationSpec, ValidatorRegistry,
+        CheckId, DataMap, InstallationSpec, ProtocolName, StoredInstallationSpec,
+        ValidatorRegistry, parse_exact_json,
     };
     use telar_core::world::ManualClock;
 
@@ -21,7 +22,14 @@ mod tests {
     fn dm(entries: &[(&str, Value)]) -> DataMap {
         entries
             .iter()
-            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .map(|(k, v)| ((*k).to_owned(), parse_exact_json(&v.to_string()).unwrap()))
+            .collect()
+    }
+
+    fn dm_raw(entries: &[(&str, &str)]) -> DataMap {
+        entries
+            .iter()
+            .map(|(k, raw)| ((*k).to_owned(), parse_exact_json(raw).unwrap()))
             .collect()
     }
 
@@ -105,7 +113,8 @@ mod tests {
         let mut spec_val: Value = serde_json::from_str(GATED_SPEC_JSON).unwrap();
         spec_val["protocols"]["release"]["steps"][0]["needs"][0]["args"]["version"] =
             json!({ "$literal": 123 });
-        let spec = StoredInstallationSpec::from_value(spec_val)
+        let spec = StoredInstallationSpec::from_json_str(&spec_val.to_string())
+            .unwrap()
             .admit()
             .unwrap();
         let mut engine = Engine::new(
@@ -153,5 +162,33 @@ mod tests {
             .observe_check(&ci, &other, CheckOutcome::Passed, None)
             .unwrap();
         assert_eq!(ignored.len(), 0);
+    }
+
+    #[test]
+    fn b1_n4_runtime_integer_data_and_check_args_reject_near_integers_live_and_replay() {
+        let int_spec = r#"{"format":"telar.spec/1","name":"int-check","governedBy":"spec-change","schemas":{"d":{"kind":"struct","fields":{"n":{"schema":{"kind":"number","integer":true,"min":0}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"ci","args":{"n":{"$field":"n"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+        let spec = InstallationSpec::from_json(int_spec).unwrap();
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let mut eng = Engine::new(spec, TestStore::new(), clock, ValidatorRegistry::new()).unwrap();
+        let (proto, ci) = (ProtocolName::new("p").unwrap(), CheckId::new("ci").unwrap());
+        let near = dm_raw(&[("n", "1.00000000000000001")]);
+        assert_eq!(
+            eng.open_case(&proto, near.clone()).unwrap_err().code(),
+            "INVALID_CASE_DATA"
+        );
+        let obs_err = eng
+            .observe_check(&ci, &near, CheckOutcome::Passed, None)
+            .unwrap_err();
+        assert_eq!(obs_err.code(), "INVALID_CHECK_ARGS");
+        let one = dm_raw(&[("n", "10e-1")]);
+        let opened = eng.open_case(&proto, one.clone()).unwrap();
+        eng.observe_check(&ci, &one, CheckOutcome::Passed, None)
+            .unwrap();
+        assert_eq!(
+            eng.snapshot(&opened.case_id).unwrap().phase(),
+            CasePhase::Closed
+        );
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.cases(), &eng.snapshots());
     }
 }
