@@ -5,11 +5,12 @@ mod tests {
     use serde_json::{Value, json};
     use telar_core::case::{CasePhase, Engine, EngineError, replay_from_store};
     use telar_core::protocol::{
-        CaseId, DataMap, InstallationSpec, ProtocolName, RoleName, SpecProblem, SpecProblemKind,
-        StateName, StoredInstallationSpec, ValidatorRegistry, parse_exact_json, parse_strict_json,
+        CaseId, CasesSpec, DataMap, InstallationSpec, JsonInteger, ProtocolName, RoleName,
+        SpecProblem, SpecProblemKind, StateName, StoredInstallationSpec, ValidatorRegistry,
+        parse_exact_json, parse_strict_json,
     };
     use telar_core::seat::{SeatBinding, SeatId};
-    use telar_core::trail::{AnswerShape, Fact};
+    use telar_core::trail::{AnswerShape, Fact, StoredProvenance};
     use telar_core::world::ManualClock;
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"t8a-cb","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"parent-data":{"kind":"struct","fields":{"head":{"schema":{"kind":"ref","schema":"str"}}}},"reading-data":{"kind":"struct","fields":{"head":{"schema":{"kind":"ref","schema":"str"}}}},"parent-ans":{"kind":"union","tag":"_tag","variants":{"StartRound":{"kind":"struct","fields":{"head":{"schema":{"kind":"ref","schema":"str"}}}},"Reopen":{"kind":"struct","fields":{"head":{"schema":{"kind":"ref","schema":"str"}}}},"LoopEscalation":{"kind":"struct","fields":{"note":{"schema":{"kind":"ref","schema":"str"}}}},"Ping":{"kind":"struct","fields":{}},"Merge":{"kind":"struct","fields":{}}}},"reading-ans":{"kind":"union","tag":"_tag","variants":{"Ready":{"kind":"struct","fields":{}},"Reopen":{"kind":"struct","fields":{}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"},"reader":{"view":"lineage"}},"checks":{},"actions":{},"messages":{},"root":"outcome","protocols":{"reading":{"states":["open","ready","reopen"],"start":"open","final":["ready","reopen"],"data":"reading-data","children":[],"steps":[{"name":"mark-ready","from":"open","to":"ready","needs":[{"kind":"answer","roles":["reader"],"shape":"reading-ans","variants":["Ready"]}],"then":[]},{"name":"mark-reopen","from":"open","to":"reopen","needs":[{"kind":"answer","roles":["reader"],"shape":"reading-ans","variants":["Reopen"]}],"then":[]}]},"outcome":{"states":["working","escalated","merged"],"start":"working","final":["escalated","merged"],"data":"parent-data","children":["reading"],"steps":[{"name":"start-round","from":"working","to":"working","bound":{"max":5,"onLimit":"lead"},"needs":[{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["StartRound"]}],"then":[{"kind":"record-data","mode":"set","targetField":"head","fromAnswerField":"head"},{"kind":"open-child","protocol":"reading","forRole":"reader","dataMap":{"head":{"$answer":"head"}}},{"kind":"open-child","protocol":"reading","forRole":"reader","dataMap":{"head":{"$answer":"head"}}}]},{"name":"reopen","from":"working","to":"working","bound":{"max":2,"onLimit":"lead"},"needs":[{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["Reopen"]}],"then":[{"kind":"record-data","mode":"set","targetField":"head","fromAnswerField":"head"}]},{"name":"loop-escalation","from":"working","to":"escalated","needs":[{"kind":"bound-reached","step":"reopen"},{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["LoopEscalation"]}],"then":[]},{"name":"ping","from":"working","to":"working","bound":{"max":1,"onLimit":"lead"},"needs":[{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["Ping"]}],"then":[]},{"name":"merge","from":"working","to":"merged","needs":[{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["Merge"]},{"kind":"children","protocol":"reading","condition":"ended-in","state":"ready","where":{"childField":"head","parentField":"head"},"allowEmpty":false}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
@@ -28,8 +29,12 @@ mod tests {
     }
 
     fn new_engine() -> (Eng, SeatId) {
+        engine_for(SPEC)
+    }
+
+    fn engine_for(spec: &str) -> (Eng, SeatId) {
         let mut eng = Engine::new(
-            InstallationSpec::from_json(SPEC).unwrap(),
+            InstallationSpec::from_json(spec).unwrap(),
             TestStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
@@ -250,5 +255,163 @@ mod tests {
             AnswerShape::bound_resolution()
         );
         replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+    }
+
+    #[test]
+    fn bound_reached_remedy_cannot_spend_the_bound_it_resolves() {
+        assert_bad_path(
+            |s| {
+                let o = &mut s["protocols"]["outcome"];
+                o["bounds"] = json!({ "tries": { "max": 2, "onLimit": "lead" } });
+                o["steps"][1]["bound"] = json!({ "ref": "tries" });
+                o["steps"][2]["bound"] = json!({ "ref": "tries" });
+            },
+            "protocols.outcome.steps[2].needs[0]",
+        );
+    }
+
+    #[test]
+    fn linked_bound_debt_offers_an_owner_answer_nested_in_any() {
+        let mut spec = parse_strict_json(SPEC).unwrap();
+        spec["protocols"]["outcome"]["steps"][2]["needs"][1] = json!({ "kind": "any", "of": [
+            { "kind": "answer", "roles": ["lead"], "shape": "parent-ans", "variants": ["LoopEscalation"] },
+            { "kind": "answer", "roles": ["reader"], "shape": "parent-ans", "variants": ["LoopEscalation"] }
+        ] });
+        let (mut eng, lead) = engine_for(&spec.to_string());
+        let cid = open_outcome(&mut eng, "h0");
+        for h in ["h1", "h2"] {
+            reopen(&mut eng, &cid, &lead, h).unwrap();
+        }
+        reopen(&mut eng, &cid, &lead, "h3").unwrap_err();
+        let lead_debt = eng
+            .debts(&cid)
+            .into_iter()
+            .find(|d| d.role.as_str() == "lead")
+            .unwrap();
+        assert!(
+            lead_debt
+                .variants
+                .unwrap()
+                .iter()
+                .any(|v| v == "LoopEscalation")
+        );
+    }
+
+    fn fixture_store(raw: &str) -> TestStore {
+        let v: Value = serde_json::from_str(raw).unwrap();
+        let text = |e: &Value, k: &str| e[k].as_str().unwrap().to_owned();
+        let int = |n: &Value| {
+            JsonInteger::from_exact(&parse_exact_json(&n.to_string()).unwrap())
+                .unwrap()
+                .as_i64()
+        };
+        TestStore {
+            artifacts: v["artifacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| StoredSpecArtifact {
+                    cases_hash: text(a, "cases_hash"),
+                    canonical_json: text(a, "canonical_json"),
+                    stored_at_ms: int(&a["stored_at_ms"]),
+                })
+                .collect(),
+            entries: v["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| StoredEntry {
+                    seq: u64::try_from(int(&e["seq"])).ok(),
+                    batch_id: text(e, "batch_id"),
+                    id: text(e, "id"),
+                    at_ms: int(&e["at_ms"]),
+                    spec_version: text(e, "spec_version"),
+                    case_id: e["case_id"].as_str().map(str::to_owned),
+                    provenance: StoredProvenance {
+                        source: text(&e["provenance"], "source"),
+                        r#ref: e["provenance"]["ref"].as_str().map(str::to_owned),
+                        method: text(&e["provenance"], "method"),
+                    },
+                    kind: text(e, "kind"),
+                    payload: parse_exact_json(&e["payload"].to_string()).unwrap(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn pre_t8a_trail_with_bound_reached_step_replays_as_written() {
+        let store = fixture_store(include_str!("fixtures/t8a-pre-legacy-bound-trail.json"));
+        let replayed = replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
+        for cid in ["c-000001", "c-000002"] {
+            let snap = &replayed.cases()[&CaseId::new(cid).unwrap()];
+            assert_eq!(snap.phase(), CasePhase::Closed);
+            assert_eq!(snap.state(), &StateName::new("escalated").unwrap());
+        }
+    }
+
+    #[test]
+    fn pre_t8a_trail_whose_remedy_spends_its_bound_still_admits_and_replays() {
+        let store = fixture_store(include_str!(
+            "fixtures/t8a-pre-legacy-shared-bound-trail.json"
+        ));
+        let pinned = CasesSpec::from_canonical_json(&store.artifacts[0].canonical_json).unwrap();
+        let mut fresh = parse_strict_json(pinned.canonical_cases_json()).unwrap();
+        fresh["roster"] = json!({ "seating": {}, "caps": {}, "grants": {} });
+        let errs = admit_val(&fresh).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.path == "protocols.outcome.steps[2].needs[0]")
+        );
+        let replayed = replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
+        let cid = CaseId::new("c-000001").unwrap();
+        assert_eq!(replayed.cases()[&cid].phase(), CasePhase::Open);
+        let debts = replayed.debts(&cid);
+        assert_eq!(debts.len(), 1);
+        assert!(!debts[0].shape.is_bound_resolution());
+    }
+
+    #[test]
+    fn limit_outside_the_remedy_state_keeps_a_payable_bound_resolution() {
+        let mut spec = parse_strict_json(SPEC).unwrap();
+        let o = &mut spec["protocols"]["outcome"];
+        o["states"] = json!(["working", "escalated", "merged", "running"]);
+        o["steps"][1]["from"] = json!("running");
+        o["steps"][1]["to"] = json!("running");
+        o["steps"][3]["to"] = json!("running");
+        o["steps"][4]["from"] = json!("running");
+        let (mut eng, lead) = engine_for(&spec.to_string());
+        let cid = open_outcome(&mut eng, "h0");
+        ans(&mut eng, &cid, &lead, &[("_tag", json!("Ping"))]).unwrap();
+        for h in ["h1", "h2"] {
+            reopen(&mut eng, &cid, &lead, h).unwrap();
+        }
+        reopen(&mut eng, &cid, &lead, "h3").unwrap_err();
+        assert_eq!(eng.debts(&cid)[0].shape, AnswerShape::bound_resolution());
+        let hold = [("_tag", json!("Hold")), ("rationale", json!("stuck"))];
+        ans(&mut eng, &cid, &lead, &hold).unwrap();
+        replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+    }
+
+    #[test]
+    fn every_pre_t8a_fixture_admits_as_a_pinned_artifact_and_replays() {
+        for raw in [
+            include_str!("fixtures/t8a-pre-legacy-bound-trail.json"),
+            include_str!("fixtures/t8a-pre-legacy-shared-bound-trail.json"),
+            include_str!("fixtures/t8a-pre-legacy-nonowner-trail.json"),
+        ] {
+            let store = fixture_store(raw);
+            CasesSpec::from_canonical_json(&store.artifacts[0].canonical_json).unwrap();
+            replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
+        }
+        let store = fixture_store(include_str!("fixtures/t8a-pre-legacy-nonowner-trail.json"));
+        let pinned = CasesSpec::from_canonical_json(&store.artifacts[0].canonical_json).unwrap();
+        let mut fresh = parse_strict_json(pinned.canonical_cases_json()).unwrap();
+        fresh["roster"] = json!({ "seating": {}, "caps": {}, "grants": {} });
+        let errs = admit_val(&fresh).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.path == "protocols.outcome.steps[2].needs[0]")
+        );
     }
 }
