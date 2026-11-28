@@ -297,7 +297,7 @@ fn handle_pending_bound_admitted<S: TrailStore, C: Clock>(
             problems: root_problem(&e.to_string(), "provide Hold or Abort"),
         }
     })?;
-    let mut staged = engine.begin_batch();
+    let mut staged = engine.begin_batch()?;
     engine.stage(
         &mut staged,
         "answer",
@@ -387,7 +387,7 @@ fn check_step_bound<S: TrailStore, C: Clock>(
     }
     let reached = rec.reached_bounds.contains(&key);
     let entries = if !locked && !reached && rec.pending_bound.is_none() {
-        let mut staged = engine.begin_batch();
+        let mut staged = engine.begin_batch()?;
         let fact = Fact::BoundLimitReached {
             case_id: case_id.clone(),
             bound: key,
@@ -528,7 +528,7 @@ fn commit_answer_step<S: TrailStore, C: Clock>(
         .cases
         .get(case_id)
         .map_or(JsonInteger::ONE, |r| r.snapshot.visit_int());
-    let mut staged = engine.begin_batch();
+    let mut staged = engine.begin_batch()?;
     staged.memo = memo;
     for fact in computed_facts {
         engine.stage(&mut staged, "computed-check", fact)?;
@@ -588,7 +588,7 @@ pub(super) fn run_send_message<S: TrailStore, C: Clock>(
     if let (Some(p), Some(step)) = (proto.as_ref(), msg_step.as_ref()) {
         check_step_bound(engine, case_id, p, step)?;
     }
-    let mut staged = engine.begin_batch();
+    let mut staged = engine.begin_batch()?;
     let origin = MessageOrigin::DirectSeat {
         from_seat: seat_id.clone(),
     };

@@ -17,7 +17,7 @@ pub use self::engine::{
 };
 pub use self::queries::{DebtReason, OpenDebt};
 
-use self::acks::restage_batch;
+use self::acks::{apply_ack_missed, restage_batch};
 use self::computed::{
     BatchEvaluator, RecordedPlugins, Selector, recorded_answers, select_step, verify_check_method,
 };
@@ -40,7 +40,7 @@ use crate::trail::{
     AnswerShape, BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation,
     ExtensionPoint, Fact, StepIndex, StoreError, StoredEntry, TrailError, TrailStore,
 };
-use crate::world::{CheckEvaluator, NoEvaluators};
+use crate::world::{CheckEvaluator, NoEvaluators, TimestampMs};
 use core::cmp::Ordering;
 use core::fmt::Display;
 use core::ops::Deref;
@@ -327,6 +327,10 @@ pub enum ReplayError {
     IncompleteBatchPendingDelivery { batch_id: String, case_id: String },
     #[error("batch {batch_id} has entries recorded at different times")]
     InconsistentBatchTimestamp { batch_id: String },
+    #[error("batch {batch_id} omits a due ack-missed")]
+    MissingDueMiss { batch_id: String },
+    #[error("batch {batch_id} omits or alters the effect of a miss")]
+    MissingMissEffect { batch_id: String },
 }
 
 pub(super) enum CheckArgProblem {
@@ -741,7 +745,8 @@ pub(super) fn apply_entry_to_table(
         .ok_or_else(|| ReplayError::MissingSpecArtifact {
             cases_hash: spec_hash.as_str().to_owned(),
         })?;
-    apply_fact_to_table(artifacts, table, spec, (entry.fact(), entry.id()), seams)?;
+    let target = (entry.fact(), entry.id());
+    apply_fact_to_table(artifacts, table, (spec, entry.at()), target, seams)?;
     if let Fact::CaseOpened { case_id, .. } | Fact::StepTaken { case_id, .. } = entry.fact() {
         table.batch_entered.insert(case_id.clone());
     }
@@ -802,7 +807,7 @@ pub(super) fn unjustified_ack_fact(fact: &Fact) -> ReplayError {
 fn apply_fact_to_table(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
-    spec: &CasesSpec,
+    (spec, at): (&CasesSpec, TimestampMs),
     (fact, fact_id): (&Fact, &FactId),
     seams: Seams<'_>,
 ) -> Result<(), ReplayError> {
@@ -840,10 +845,10 @@ fn apply_fact_to_table(
         Fact::MessageDelivered(_) | Fact::MessageWithheld { .. } => {
             apply_delivery_fact(table, spec, fact)
         }
-        Fact::ClockAdvanced { .. }
-        | Fact::MessageRead { .. }
-        | Fact::MessageAcked { .. }
-        | Fact::AckMissed { .. } => Err(unjustified_ack_fact(fact)),
+        Fact::AckMissed { .. } => apply_ack_missed(table, artifacts, at, fact),
+        Fact::ClockAdvanced { .. } | Fact::MessageRead { .. } | Fact::MessageAcked { .. } => {
+            Err(unjustified_ack_fact(fact))
+        }
         Fact::SeatBound { .. }
         | Fact::SeatClosed { .. }
         | Fact::RoleAvailabilityChanged { .. }
@@ -853,7 +858,7 @@ fn apply_fact_to_table(
         | Fact::CaseDataRecorded { .. }
         | Fact::BoundLimitReached { .. }
         | Fact::BoundResolved { .. }
-        | Fact::ChildEnded { .. } => apply_t5a_fact(table, spec, (fact, fact_id), seams.0),
+        | Fact::ChildEnded { .. } => apply_t5a_fact(table, (spec, at), (fact, fact_id), seams.0),
     }
 }
 
@@ -1222,7 +1227,13 @@ pub(super) fn replay_entries(
     let mut plugins = RecordedPlugins(evaluators);
     for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
         verify_batch_timestamp(batch)?;
-        let consumed = restage_batch(&reducer, batch, (validators, &mut plugins))?;
+        let consumed = match restage_batch(&reducer, batch, (validators, &mut plugins))? {
+            Some((table, consumed)) => {
+                reducer.replace_table(table);
+                consumed
+            }
+            None => 0,
+        };
         let mut memo = recorded_answers(batch)?;
         let mut answers = BatchEvaluator::new(&mut plugins, &mut memo);
         for entry in batch.iter().skip(consumed) {

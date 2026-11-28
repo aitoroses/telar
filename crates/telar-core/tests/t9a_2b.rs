@@ -2,7 +2,7 @@
 mod tests {
     include!("common/mod.rs");
 
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::cell::{Cell, RefCell};
     use std::collections::{BTreeMap, VecDeque};
     use std::rc::Rc;
@@ -15,33 +15,42 @@ mod tests {
         parse_exact_json,
     };
     use telar_core::seat::{SeatBinding, SeatId};
-    use telar_core::trail::Fact;
+    use telar_core::trail::{ExtensionObservation, ExtensionPoint, Fact, InputDigest, StepIndex};
     use telar_core::world::{
         CheckEvaluator, Evaluation, EvaluatorError, GateError, ManualClock, SendGate, SendInput,
         SendVerdict,
     };
 
     fn spec() -> InstallationSpec {
+        let msg = |on_miss: Value| {
+            let ack = json!({"kind": "read", "within": 1000, "onMiss": on_miss});
+            json!({"payload": "note", "template": "{{text}}", "ack": ack})
+        };
+        let redeliver = json!({"kind": "redeliver"});
         let field = json!({"schema": {"kind": "ref", "schema": "str"}});
+        let tag = json!({"kind": "struct", "fields": {}});
         let cmd =
-            json!({"kind": "answer", "roles": ["writer"], "shape": "cmd", "variants": ["End"]});
-        let emit = json!({"kind": "emit-message", "messageKind": "quiet", "toRole": "lead", "payloadMap": {"text": {"$literal": "hi"}}});
+            |tag| json!({"kind": "answer", "roles": ["writer"], "shape": "cmd", "variants": [tag]});
+        let emit = |kind| json!({"kind": "emit-message", "messageKind": kind, "toRole": "lead", "payloadMap": {"text": {"$literal": "hi"}}});
         let check =
             |name| json!({"kind": "check", "check": name, "args": {"head": {"$field": "head"}}});
         let raw = json!({
             "format": "telar.spec/1", "name": "t9a-2b", "governedBy": "ops", "hooks": {"send": "guild.send"},
             "schemas": {"str": {"kind": "string", "nonEmpty": true},
                 "note": {"kind": "struct", "fields": {"text": field}}, "node": {"kind": "struct", "fields": {"head": field}},
-                "cmd": {"kind": "union", "tag": "_tag", "variants": {"End": {"kind": "struct", "fields": {}}}}},
+                "cmd": {"kind": "union", "tag": "_tag", "variants": {"Tick": tag, "End": tag, "Rush": tag}}},
             "classes": {"ops": {"authorizedRoles": ["writer"], "requires": [], "admitsImpossible": false}},
             "roles": {"lead": {"view": "all"}, "writer": {"view": "all"}},
             "checks": {"world.ready": {"input": "node"}, "guild.probe": {"input": "node", "evaluator": "guild.probe"}},
             "actions": {},
-            "messages": {"quiet": {"payload": "note", "template": "{{text}}", "ack": {"kind": "none"}}},
+            "messages": {"brief": msg(json!([redeliver, redeliver])), "once": msg(json!([redeliver])),
+                "quiet": {"payload": "note", "template": "{{text}}", "ack": {"kind": "none"}}},
             "root": "work",
             "protocols": {
                 "work": {"states": ["open", "done"], "start": "open", "final": ["done"], "data": "node", "children": [], "steps": [
-                    {"name": "end", "from": "open", "to": "done", "needs": [cmd], "then": [emit]}]},
+                    {"name": "tick", "from": "open", "to": "open", "bound": {"max": 1, "onLimit": "lead"}, "needs": [cmd("Tick")], "then": []},
+                    {"name": "end", "from": "open", "to": "done", "needs": [cmd("End")], "then": [emit("quiet")]},
+                    {"name": "rush", "from": "open", "to": "done", "needs": [cmd("Rush")], "then": [emit("brief")]}]},
                 "listen": {"states": ["waiting", "done"], "start": "waiting", "final": ["done"], "data": "node", "children": [], "steps": [
                     {"name": "go", "from": "waiting", "to": "done", "needs": [check("world.ready"), check("guild.probe")], "then": []}]}},
             "roster": {"seating": {}, "caps": {}, "grants": {}}
@@ -199,6 +208,13 @@ mod tests {
         entries.iter().map(|e| e.fact().kind_str()).collect()
     }
 
+    const MISS: [&str; 4] = [
+        "clock-advanced",
+        "ack-missed",
+        "extension-observed",
+        "message-delivered",
+    ];
+
     fn silent_after(mut eng: Eng) {
         eng.clock_mut().set(TimestampMs::new(1_000_000));
         assert_eq!(kinds(&eng.advance_clock().unwrap()), ["clock-advanced"]);
@@ -211,16 +227,16 @@ mod tests {
         sent.unwrap().id().clone()
     }
 
-    fn closed_world() -> (World, FactId) {
+    fn closed_world(tag: &str) -> (World, FactId, Vec<Entry>) {
         let mut w = world(&[], 1);
-        let quiet = recorded(&w.answer("End").unwrap());
+        let message = recorded(&w.answer(tag).unwrap());
         assert_eq!(w.eng.snapshot(&w.case).unwrap().phase().as_str(), "closed");
         let bound = w
             .eng
             .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
             .unwrap();
         assert_eq!(bound.seat_id, w.lead);
-        (w, quiet)
+        (w, message, bound.entries)
     }
 
     #[test]
@@ -236,7 +252,7 @@ mod tests {
 
     #[test]
     fn read_without_delivery_is_refused() {
-        let (mut late, undelivered) = closed_world();
+        let (mut late, undelivered, _) = closed_world("End");
         let mut held = world(&[false], 2);
         let withheld = held.message("quiet");
         let refused = |w: &mut World, message: &FactId, code: &str| {
@@ -270,6 +286,8 @@ mod tests {
         let calls = w.plugin.get();
         assert!(calls > 0, "the plugin ran while its case was touched");
         assert_eq!(kinds(&w.tick(500)), ["clock-advanced"]);
+        w.message("brief");
+        assert_eq!(kinds(&w.tick(1601)), MISS);
         assert_eq!(w.plugin.get(), calls);
         w.replays();
     }
@@ -292,5 +310,268 @@ mod tests {
                 "{err:?}"
             );
         }
+    }
+
+    #[test]
+    fn ack_missed_fires_once_per_attempt_then_silence() {
+        let mut w = world(&[], 2);
+        w.message("brief");
+        assert_eq!(kinds(&w.tick(1100)), ["clock-advanced"]);
+        for (at, attempt) in [(1101, 1), (2102, 2)] {
+            let miss = w.tick(at);
+            assert_eq!(kinds(&miss), MISS);
+            assert!(
+                matches!(miss[1].fact(), Fact::AckMissed { attempt: a, .. } if a.get() == attempt)
+            );
+            assert!(
+                matches!(miss[3].fact(), Fact::MessageDelivered(d) if d.attempt().get() == attempt + 1)
+            );
+            assert_eq!(kinds(&w.tick(at)), ["clock-advanced"], "once per attempt");
+        }
+        assert_eq!(kinds(&w.tick(9000)), ["clock-advanced"]);
+        silent_after(w.replays());
+    }
+
+    #[test]
+    fn read_before_deadline_prevents_miss() {
+        let mut w = world(&[], 2);
+        let m = w.message("brief");
+        w.eng.clock_mut().set(TimestampMs::new(1099));
+        assert_eq!(kinds(&w.read(&m).unwrap()), ["message-read"]);
+        assert_eq!(kinds(&w.tick(9000)), ["clock-advanced"]);
+        silent_after(w.replays());
+    }
+
+    #[test]
+    fn receipt_at_deadline_boundary_live_and_replay() {
+        let late = [
+            "ack-missed",
+            "extension-observed",
+            "message-delivered",
+            "message-read",
+        ];
+        for (when, want) in [(1099, &late[3..]), (1100, &late[3..]), (1101, &late[..])] {
+            let mut w = world(&[], 2);
+            let m = w.message("brief");
+            w.eng.clock_mut().set(TimestampMs::new(when));
+            assert_eq!(kinds(&w.read(&m).unwrap()), want, "read at {when}");
+            silent_after(w.replays());
+        }
+    }
+
+    #[test]
+    fn redeliver_goes_through_send_gate() {
+        let mut w = world(&[true, false], 2);
+        w.message("brief");
+        let miss = w.tick(1101);
+        assert_eq!(
+            kinds(&miss),
+            [
+                "clock-advanced",
+                "ack-missed",
+                "extension-observed",
+                "message-withheld"
+            ]
+        );
+        assert!(
+            matches!(miss[3].fact(), Fact::MessageWithheld { attempt, .. } if attempt.get() == 2)
+        );
+        w.replays();
+    }
+
+    #[test]
+    fn withheld_seat_refused_until_redelivery_delivers() {
+        let mut w = world(&[false], 2);
+        let m = w.message("brief");
+        let stored = w.eng.store().entries.len();
+        assert_eq!(w.read(&m).unwrap_err().code(), "MESSAGE_NOT_DELIVERED");
+        assert_eq!(
+            w.eng.store().entries.len(),
+            stored,
+            "a refusal appends nothing"
+        );
+        assert_eq!(kinds(&w.tick(1101)), MISS);
+        assert_eq!(kinds(&w.read(&m).unwrap()), ["message-read"]);
+        w.replays();
+    }
+
+    #[test]
+    fn closed_case_late_bound_seat_is_delivered_open_acks_and_reads_them() {
+        let (mut w, brief, bound) = closed_world("Rush");
+        assert_eq!(
+            kinds(&bound),
+            ["seat-bound", "extension-observed", "message-delivered"]
+        );
+        w.replays();
+        assert_eq!(kinds(&w.read(&brief).unwrap()), ["message-read"]);
+        silent_after(w.replays());
+    }
+
+    #[test]
+    fn multi_case_observe_check_and_extension_observation_with_due_miss() {
+        let mut w = world(&[], 2);
+        w.message("brief");
+        let listen = ProtocolName::new("listen").unwrap();
+        for _ in 0..2 {
+            w.eng.open_case(&listen, data("head", "h")).unwrap();
+        }
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        let ready = CheckId::new("world.ready").unwrap();
+        let observed = w
+            .eng
+            .observe_check(&ready, &data("head", "h"), CheckOutcome::Passed, None)
+            .unwrap();
+        assert_eq!(kinds(&observed[..3]), &MISS[1..]);
+        assert_eq!(kinds(&observed[3..]), ["check-observed", "check-observed"]);
+        w.eng.clock_mut().set(TimestampMs::new(2102));
+        let point = ExtensionPoint::parse("input:guild.config-check").unwrap();
+        let digest = InputDigest::from_call(&json!({"kind": "guild.config-check"}), None).unwrap();
+        let errors = BTreeMap::from([(
+            NamespacedName::new("guild.config-errors").unwrap(),
+            json!([]),
+        )]);
+        let observation =
+            ExtensionObservation::new(StepIndex::new(7).unwrap(), point, digest, errors).unwrap();
+        let entry = w
+            .eng
+            .record_extension_observation(observation, None)
+            .unwrap();
+        let stored = &w.eng.store().entries;
+        let tail: Vec<&str> = stored[stored.len() - 4..]
+            .iter()
+            .map(|e| e.kind.as_str())
+            .collect();
+        assert_eq!(tail, [&MISS[1..], &["extension-observed"]].concat());
+        assert_eq!(
+            entry.seq().map(Seq::as_u64),
+            u64::try_from(stored.len()).ok()
+        );
+        w.replays();
+    }
+
+    #[test]
+    fn overdue_redeliver_before_input_replays_and_moved_denial_fails_both_replay_paths() {
+        let mut w = world(&[true, false], 2);
+        w.message("brief");
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        let batch = w.send("quiet");
+        let want = [
+            "ack-missed",
+            "extension-observed",
+            "message-withheld",
+            "message-recorded",
+            "extension-observed",
+            "message-delivered",
+        ];
+        assert_eq!(kinds(&batch), want);
+        w.replays();
+        let n = w.eng.store().entries.len() - 6;
+        for step in 0..3 {
+            let errors = w.fails(|e| match step {
+                0 => drop(e.drain(n + 1..n + 3)),
+                1 => {
+                    let denial: Vec<_> = e.drain(n + 1..n + 3).collect();
+                    e.splice(n + 4..n + 4, denial);
+                }
+                _ => drop(e.drain(n..n + 3)),
+            });
+            for err in errors {
+                let missing_miss = matches!(err, ReplayError::MissingDueMiss { .. });
+                assert!(
+                    missing_miss == (step == 2)
+                        && !matches!(err, ReplayError::InconsistentBatchTimestamp { .. }),
+                    "{step}: {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bound_reached_with_due_miss_reopens_both_paths() {
+        let mut w = world(&[], 2);
+        w.message("brief");
+        w.answer("Tick").unwrap();
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        let EngineError::BoundReached { entries, .. } = w.answer("Tick").unwrap_err() else {
+            panic!("expected the bound");
+        };
+        assert_eq!(
+            kinds(&entries),
+            [
+                "ack-missed",
+                "extension-observed",
+                "message-delivered",
+                "bound-limit-reached"
+            ]
+        );
+        w.replays();
+    }
+
+    #[test]
+    fn mixed_miss_and_host_hook_replay_uses_recorded_answers() {
+        let mut w = world(&[true, true, false], 2);
+        w.message("brief");
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        let batch = w.send("quiet");
+        let want = [
+            "ack-missed",
+            "extension-observed",
+            "message-delivered",
+            "message-recorded",
+            "extension-observed",
+            "message-withheld",
+        ];
+        assert_eq!(kinds(&batch), want);
+        w.replays();
+    }
+
+    #[test]
+    fn seatless_cancel_case_still_succeeds_with_due_miss() {
+        let mut w = world(&[], 2);
+        let m = w.message("brief");
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        let cancel = w.eng.cancel_case(&w.case, String::from("stop")).unwrap();
+        assert_eq!(
+            kinds(&cancel),
+            [
+                "ack-missed",
+                "extension-observed",
+                "message-delivered",
+                "case-cancelled"
+            ]
+        );
+        assert_eq!(kinds(&w.read(&m).unwrap()), ["message-read"]);
+        w.replays();
+    }
+
+    #[test]
+    fn mixed_batch_timestamp_fails_both_replay_paths() {
+        let mut w = world(&[], 2);
+        let m = w.message("brief");
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        let late = [
+            "ack-missed",
+            "extension-observed",
+            "message-delivered",
+            "message-read",
+        ];
+        assert_eq!(kinds(&w.read(&m).unwrap()), late);
+        let read = w.eng.store().entries.len() - 1;
+        for err in w.fails(|e| e[read].at_ms = 1100) {
+            assert!(
+                matches!(err, ReplayError::InconsistentBatchTimestamp { .. }),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_redeliver_stays_readable_then_silence_live_and_replay() {
+        let mut w = world(&[], 2);
+        let once = w.message("once");
+        assert_eq!(kinds(&w.tick(1101)), MISS);
+        assert_eq!(kinds(&w.tick(100_000)), ["clock-advanced"]);
+        assert_eq!(kinds(&w.read(&once).unwrap()), ["message-read"]);
+        silent_after(w.replays());
     }
 }

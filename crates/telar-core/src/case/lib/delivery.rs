@@ -1,9 +1,16 @@
 use super::{CasePhase, CaseTable, DeliveryRule, ReplayError};
-use crate::protocol::{CaseId, CasesSpec, ExactJson, FactId, MessageKindName, RoleName};
+use crate::protocol::{AckDecl, CaseId, CasesSpec, ExactJson, FactId, MessageKindName, RoleName};
 use crate::seat::{SeatId, seat_eligible_for_case};
 use crate::trail::{Attempt, ExtensionObservation, ExtensionPoint, Fact, InputDigest};
-use crate::world::{CaseSummary, SeatSummary, SendInput, SendSubject, SendVerdict};
+use crate::world::{CaseSummary, SeatSummary, SendInput, SendSubject, SendVerdict, TimestampMs};
 use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::case) enum AckStatus {
+    None,
+    Open,
+    Met,
+}
 
 #[derive(Debug, Clone)]
 pub(in crate::case) struct RecordedMessage {
@@ -13,6 +20,9 @@ pub(in crate::case) struct RecordedMessage {
     pub rendered: String,
     pub delivered_seats: BTreeSet<SeatId>,
     pub withheld_seats: BTreeSet<SeatId>,
+    pub current_attempt: Attempt,
+    pub deadline_base_at: TimestampMs,
+    pub ack_status: AckStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,9 +53,14 @@ pub(super) struct MessageMeta<'a> {
     pub to_role: &'a RoleName,
     pub message_kind: &'a MessageKindName,
     pub rendered: &'a str,
+    pub at: TimestampMs,
 }
 
-pub(super) fn record_message_and_queue_deliveries(table: &mut CaseTable, meta: MessageMeta<'_>) {
+pub(super) fn record_message_and_queue_deliveries(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    meta: MessageMeta<'_>,
+) {
     let scope = {
         let Some(rec) = table.cases.get_mut(meta.case_id) else {
             return;
@@ -53,6 +68,10 @@ pub(super) fn record_message_and_queue_deliveries(table: &mut CaseTable, meta: M
         if rec.delivery_rule != DeliveryRule::Tracked {
             return;
         }
+        let ack_status = match spec.effective_ack(rec.snapshot.protocol(), meta.message_kind) {
+            AckDecl::None => AckStatus::None,
+            AckDecl::Read { .. } | AckDecl::Answer { .. } => AckStatus::Open,
+        };
         rec.messages.push(RecordedMessage {
             fact_id: meta.fact_id.clone(),
             to_role: meta.to_role.clone(),
@@ -60,23 +79,41 @@ pub(super) fn record_message_and_queue_deliveries(table: &mut CaseTable, meta: M
             rendered: meta.rendered.to_owned(),
             delivered_seats: BTreeSet::new(),
             withheld_seats: BTreeSet::new(),
+            current_attempt: Attempt::FIRST,
+            deadline_base_at: meta.at,
+            ack_status,
         });
         rec.snapshot.scope().map(ToOwned::to_owned)
     };
+    let target = (meta.case_id, meta.fact_id);
+    queue_message_deliveries(
+        table,
+        target,
+        (meta.to_role, scope.as_deref()),
+        Attempt::FIRST,
+    );
+}
+
+pub(super) fn queue_message_deliveries(
+    table: &mut CaseTable,
+    (case_id, message): (&CaseId, &FactId),
+    (to_role, scope): (&RoleName, Option<&str>),
+    attempt: Attempt,
+) {
     for (seat_id, seat) in &table.seats {
-        if seat.role() != meta.to_role {
+        if seat.role() != to_role {
             continue;
         }
         let eligible = seat
             .as_active()
-            .and_then(|active| seat_eligible_for_case(active, meta.case_id, scope.as_deref()))
+            .and_then(|active| seat_eligible_for_case(active, case_id, scope))
             .is_some();
         if eligible {
             table.pending_deliveries.push_back(PendingDelivery {
-                case_id: meta.case_id.clone(),
-                message: meta.fact_id.clone(),
+                case_id: case_id.clone(),
+                message: message.clone(),
                 seat_id: seat_id.clone(),
-                attempt: Attempt::FIRST,
+                attempt,
             });
         }
     }
@@ -91,21 +128,23 @@ pub(super) fn queue_seat_bound_deliveries(table: &mut CaseTable, seat_id: &SeatI
     };
     let mut queued = Vec::new();
     for (case_id, rec) in &table.cases {
-        if rec.snapshot.phase() != CasePhase::Open || rec.delivery_rule != DeliveryRule::Tracked {
+        if rec.delivery_rule != DeliveryRule::Tracked {
             continue;
         }
         if seat_eligible_for_case(active, case_id, rec.snapshot.scope()).is_none() {
             continue;
         }
+        let open_case = rec.snapshot.phase() == CasePhase::Open;
         for msg in &rec.messages {
             let settled =
                 msg.delivered_seats.contains(seat_id) || msg.withheld_seats.contains(seat_id);
-            if &msg.to_role == seat.role() && !settled {
+            let owed = open_case || msg.ack_status == AckStatus::Open;
+            if &msg.to_role == seat.role() && !settled && owed {
                 queued.push(PendingDelivery {
                     case_id: case_id.clone(),
                     message: msg.fact_id.clone(),
                     seat_id: seat_id.clone(),
-                    attempt: Attempt::FIRST,
+                    attempt: msg.current_attempt,
                 });
             }
         }

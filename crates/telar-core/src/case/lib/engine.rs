@@ -1,4 +1,4 @@
-use super::acks::{open_clock_batch, stage_record_read};
+use super::acks::{open_batch, open_clock_batch, stage_record_read};
 use super::answer::AdmittedAnswer;
 use super::computed::{BatchEvaluator, Decision, Memo, RecordedPlugins, Selector, select_step};
 use super::delivery::{build_message_send_input, build_send_input};
@@ -12,9 +12,9 @@ use super::{
     replay_from_store_with, validate_check_observation,
 };
 use crate::protocol::{
-    AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FieldProblems,
-    InstallationSpec, JsonInteger, MessageKindName, NamespacedName, NonEmptyString, ProtocolName,
-    ProtocolSpec, RoleName, SchemaName, StateName, ValidatorRegistry,
+    AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FactId,
+    FieldProblems, InstallationSpec, JsonInteger, MessageKindName, MissAction, NamespacedName,
+    NonEmptyString, ProtocolName, ProtocolSpec, RoleName, SchemaName, StateName, ValidatorRegistry,
 };
 use crate::seat::{
     SeatBinding, SeatError, SeatId, SeatLabels, SeatPhase, SeatRecord, SeatView,
@@ -22,8 +22,8 @@ use crate::seat::{
 };
 use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint, Fact,
-    FactId, InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, StepIndex,
-    StoreError, TrailStore,
+    InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, StepIndex, StoreError,
+    TrailStore,
 };
 use crate::world::{
     CheckEvaluator, Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs,
@@ -460,21 +460,17 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         let spec_hash = self.cases.cases_hash().clone();
         self.reducer
             .check_extension_observation(&spec_hash, &observation)?;
-        let mut staged = self.begin_batch();
+        let mut staged = self.begin_batch()?;
         self.stager().stage_with(
             &mut staged,
             provenance,
             Fact::ExtensionObserved(observation.clone()),
         )?;
-        let entry = self
-            .commit_batch(staged)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                EngineError::Store(StoreError::Backend {
-                    message: String::from("extension observation commit returned no entry"),
-                })
-            })?;
+        let entry = self.commit_batch(staged)?.pop().ok_or_else(|| {
+            EngineError::Store(StoreError::Backend {
+                message: String::from("extension observation commit returned no entry"),
+            })
+        })?;
         self.reducer
             .apply_extension_observation(&spec_hash, observation)?;
         Ok(entry)
@@ -524,7 +520,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             }
         })?
         .into_inner();
-        let mut staged = self.begin_batch();
+        let mut staged = self.begin_batch()?;
         let case_id = CaseId::from_counter(staged.next_case);
         staged.next_case = staged.next_case.saturating_add(1);
         let fact = Fact::CaseOpened {
@@ -618,7 +614,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             },
         )?;
         let seat_id = SeatId::from_counter(self.next_seat);
-        let mut staged = self.begin_batch();
+        let mut staged = self.begin_batch()?;
         let (binding, labels) = validated.into_parts();
         let fact = Fact::SeatBound {
             seat_id: seat_id.clone(),
@@ -646,7 +642,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             }
             Some(_) => {}
         }
-        let mut staged = self.begin_batch();
+        let mut staged = self.begin_batch()?;
         self.stage(
             &mut staged,
             "close-seat",
@@ -668,7 +664,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                 role: role.as_str().to_owned(),
             });
         }
-        let mut staged = self.begin_batch();
+        let mut staged = self.begin_batch()?;
         let fact = Fact::RoleAvailabilityChanged {
             role,
             available: availability.is_available(),
@@ -706,7 +702,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         if matching_cases.is_empty() {
             return Ok(Vec::new());
         }
-        let mut staged = self.begin_batch();
+        let mut staged = self.begin_batch()?;
         for case_id in matching_cases {
             let fact = Fact::CheckObserved {
                 case_id,
@@ -723,8 +719,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     pub fn advance_clock(&mut self) -> Result<Vec<Entry>, EngineError> {
-        let mut staged = self.begin_batch();
-        open_clock_batch(&self.stager(), &mut staged)?;
+        let mut staged = self.new_batch();
+        open_clock_batch(&mut self.stager(), &mut staged)?;
         self.commit_batch(staged)
     }
 
@@ -734,7 +730,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         seat_id: &SeatId,
         message: &FactId,
     ) -> Result<Vec<Entry>, EngineError> {
-        let mut staged = self.begin_batch();
+        let mut staged = self.begin_batch()?;
         let read = Fact::MessageRead {
             case_id: case_id.clone(),
             message: message.clone(),
@@ -772,7 +768,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                 ),
             });
         }
-        let mut staged = self.begin_batch();
+        let mut staged = self.begin_batch()?;
         self.stage_cascading_cancel(&mut staged, case_id, &reason)?;
         self.advance_ready_steps(&mut staged)?;
         self.commit_batch(staged)
@@ -857,7 +853,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         &self.reducer
     }
 
-    pub(super) fn begin_batch(&self) -> StagedBatch {
+    fn new_batch(&self) -> StagedBatch {
         StagedBatch {
             batch_id: BatchId::from_counter(self.next_batch),
             at: self.clock.now_utc_ms(),
@@ -868,6 +864,12 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             entries: Vec::new(),
             memo: Memo::new(),
         }
+    }
+
+    pub(super) fn begin_batch(&mut self) -> Result<StagedBatch, EngineError> {
+        let mut staged = self.new_batch();
+        open_batch(&mut self.stager(), &mut staged)?;
+        Ok(staged)
     }
 
     fn stager(&mut self) -> Stager<'_> {
@@ -1439,13 +1441,18 @@ fn refuse_unshipped_acks(cases: &CasesSpec) -> Result<(), EngineError> {
         for kind in cases.messages().keys() {
             let feature = match cases.effective_ack(protocol, kind) {
                 AckDecl::None => continue,
-                AckDecl::Read { .. } => "message.ack.read",
+                AckDecl::Read { on_miss, .. }
+                    if on_miss.iter().all(|a| matches!(a, MissAction::Redeliver)) =>
+                {
+                    continue;
+                }
+                AckDecl::Read { .. } => "message.ack.open",
                 AckDecl::Answer { .. } => "message.ack.answer",
             };
             return Err(EngineError::Unsupported {
                 feature: feature.to_owned(),
                 reason: format!(
-                    "{kind} on {protocol} declares an ack, and this engine does not run acks or deadlines yet"
+                    "{kind} on {protocol} declares an ack this engine does not run yet"
                 ),
             });
         }
@@ -1454,8 +1461,8 @@ fn refuse_unshipped_acks(cases: &CasesSpec) -> Result<(), EngineError> {
 }
 
 pub(super) struct HookGate {
-    hook: NamespacedName,
-    gate: Box<dyn SendGate>,
+    pub(super) hook: NamespacedName,
+    pub(super) gate: Box<dyn SendGate>,
 }
 
 fn pair_send_gate(

@@ -203,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn engine_refuses_read_and_answer_acks_as_unsupported_while_none_is_admitted() {
+    fn engine_refuses_open_and_answer_acks_as_unsupported_while_redeliver_reads_are_admitted() {
         let original: Value = serde_json::from_str(SPEC).unwrap();
         let read = original["messages"]["ask-brief"]["ack"].clone();
         let answer = original["messages"]["ping"]["ack"].clone();
@@ -217,10 +217,10 @@ mod tests {
         by_protocol["protocols"]["work"]["acks"] = json!({"ask-brief": protocol_read});
 
         new_engine(&ack_free_value()).unwrap();
+        new_engine(&by_protocol).unwrap();
         for (spec, feature) in [
-            (by_message_read, "message.ack.read"),
+            (by_message_read, "message.ack.open"),
             (by_message_answer, "message.ack.answer"),
-            (by_protocol, "message.ack.read"),
         ] {
             let err = new_engine(&spec).unwrap_err();
             assert_eq!(err.code(), "UNSUPPORTED", "{feature}");
