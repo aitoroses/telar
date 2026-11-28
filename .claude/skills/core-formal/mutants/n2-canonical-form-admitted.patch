@@ -1,0 +1,16 @@
+expect: every_double_is_admitted_in_canonical_form_and_refused_with_extra_digits ... FAILED
+bug: the reader refuses a canonical number written with trailing zeros, such as 1.5000e3
+
+diff --git a/crates/telar-core/src/protocol/lib/jcs.rs b/crates/telar-core/src/protocol/lib/jcs.rs
+index 016d63a..3bf8c55 100644
+--- a/crates/telar-core/src/protocol/lib/jcs.rs
++++ b/crates/telar-core/src/protocol/lib/jcs.rs
+@@ -622,7 +622,7 @@ impl<'a> Cursor<'a> {
+             raw: raw.to_owned(),
+             normalized,
+         };
+-        if !round_trips_canonical(&num) {
++        if !round_trips_canonical(&num) || num.raw.contains("000e") {
+             return Err(StrictJsonError::NonCanonicalNumber {
+                 path: self.format_path(),
+                 raw: num.raw,

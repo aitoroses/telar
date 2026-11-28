@@ -1,0 +1,96 @@
+---
+name: core-formal
+description: Exhaustively checks telar-core's engine promises (live and replay agree, one batch per call, refusals change nothing, children end before their parent, a reached bound is always payable) and the exact-JSON number rule. Use when a change touches crates/telar-core/src/case/, crates/telar-core/src/trail/, or crates/telar-core/src/protocol/lib/jcs.rs, or when asked whether those promises still hold.
+---
+
+# telar-core formal checks
+
+Two checks run the real code, not a model of it:
+- `crates/telar-core/tests/explore.rs` is a bounded model check of `Engine`. telar-core is pure and synchronous (rule A2), so every interleaving is a sequence of calls. A breadth-first search runs every sequence of calls from a fixed set up to a depth, merges states that look the same, and checks every property after every call, so the first failure is a shortest counterexample.
+- `crates/telar-core/tests/number_rule.rs` is a proptest of the exact-JSON reader. It compares the reader against an oracle written independently from Rust's float parsing and formatting. The seed is fixed, so every run checks the same 4,096 cases per property.
+
+## Properties
+
+Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` line of each patch is the text the failure prints.
+
+| Id | Property | Harm if broken |
+|---|---|---|
+| E1 | After every call that appends, replaying the trail gives exactly the live cases, seats, availability, debts, seat views and awaited checks. | A restart shows a different world than the one users acted on. |
+| E2 | Each call leaves earlier trail entries unchanged and appends at most one batch, under a fresh batch id. An accepted call appends exactly the entries it returns, and never none. | The trail stops being an append-only log of atomic steps. |
+| E3 | A refused call changes no state or debts and appends nothing. The one exception is `BOUND_REACHED`, which appends exactly the entries it returns, compared entry by entry. | A refusal leaves half a step in the trail, or callers miss entries. |
+| E4 | No call fails with `STORE_ERROR`, `REPLAY_ERROR` or `STEP_LOOP_LIMIT`. | The engine staged a fact its own reducer refuses, so the user gets an internal error instead of a refusal. |
+| E5 | No case is closed or cancelled while a descendant is open, and no case rests in `FinalPendingEffects` between calls. | A parent ends with live children, or a batch ends half done. |
+| E6 | When a case owes a bound debt, both `Hold` and `Abort` from the owing role are accepted, `Hold` clears the debt and locks the bound so it never reaches its limit again on that case, and `Abort` cancels the case and all its descendants. | A bounded case gets stuck with a debt nobody can pay. |
+| N1 | A JSON number is admitted exactly when its decimal value equals the canonical (RFC 8785) form of the double it denotes. | The engine checks one value and stores or hashes another (telar#45, F2). |
+| N2 | Every finite double is admitted in canonical form, also with trailing zeros, and parses back to the same double. The same digits plus `…00000000000000000001` are refused. Every ±2^k and its two neighbours read back from their RFC 8785 text. | Valid numbers are refused, or near-miss numbers get in. |
+| N3 | An admitted number written by `ExactJson::to_json_string`, and the canonical text that is hashed, both read back to the same decimal. | A trail or spec hash cannot be read back. |
+
+## Run it
+
+- `just test` runs the explorer to depth 3 (232 states, under 2 s) and the number properties.
+- `just formal` runs everything, with the explorer at depth 6 in release mode. That is 18,456 states, about 207,000 calls and 45,000 replays, in 8–11 s on 10 cores.
+- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 2 minutes for 13 patches.
+
+Run `just formal` on every change to the covered files, and `just formal-mutants` after you change a check or when a patch stops applying.
+
+## Read a failure
+
+An engine failure prints the property, a detail, and the call sequence from the start, for example:
+
+```
+children end first violated: c-000001 ended while c-000002 is open
+  open conv area=alpha; seat cos, owner, lead@alpha
+  then Cos answers [("_tag", "Order"), ("project", "alpha")] on c-000001
+  then cancel c-000001
+```
+
+Replay that sequence in a unit test, using `t5a_engine.rs` helpers such as `ans` and `seat`, before you change anything. Then decide which of these it is:
+
+- **A real bug.** The sequence is something a caller can do and the property is a promise in [ADR 0024](../../../docs/adr/0024-replay-and-live-share-one-evidence-reducer.md) or [ADR 0027](../../../docs/adr/0027-a-case-closes-only-when-its-children-have-ended.md). Report it with the sequence. Do not weaken the property or shrink the depth to make it pass.
+- **A modelling error.** The check assumed something the design does not promise, for example a new refusal code that is legitimately not atomic. Change the check only if an ADR or the User says the promise changed, and then add a seeded bug for the new form.
+
+A number failure prints proptest's minimal input. Before you call it a reader bug, check the oracle against `serde_json_canonicalizer` on that input. Rust's `{}` and `{:e}` are not RFC 8785 on ties: 1678393890379304.25 prints as `…304.3`, while JCS and ECMAScript round to even and give `…304.2`. The oracle in `canonical()` uses Rust's precision formatting, which rounds half to even on the exact value, and falls back to the shortest form when that does not parse back to the same double. At powers of two the rounding interval is lopsided: 2^-1017 rounds to `…044e-307`, which reads back as the double below, so RFC 8785 gives `…045e-307`. For the same reason, never write an f64 into JSON with Rust's own formatting.
+
+## Scope
+
+The explorer checks:
+
+- the spec `crates/telar-core/tests/fixtures/guild-like.spec.json`, the same spec `t5a_engine.rs` uses;
+- one root `conv` case with area `alpha`, which sets the `exchanges` bound to 2;
+- three seats: `cos` and `owner` bound to all cases, and `lead` scoped to `alpha`;
+- these calls on every existing case: the answers in `ANSWERS` (every answer variant in the spec, `Hold` and `Abort` from each role), `cancel_case`, and the owner going away or coming back;
+- every call sequence up to depth 6, with nested `outcome` and `conv` children, bound debts while talking and while closing, cascades, and delegation while the owner is away.
+
+`assert_reached` fails the run if the search never reaches one of the situations in `REACHED`, so a change that makes the search vacuous fails too. The state key includes the bounds held so far, read from the trail, because the lock is not visible through the public API. Bound counts are not in the key. In this spec the case data tells bounded paths apart, but a new fixture may not.
+
+It does not check:
+
+- `send_message`, `observe_check` (the spec has no checks), `record_extension_observation`, a second root case, binding or closing seats mid-run, other specs, or sequences longer than 6;
+- the SQLite store (`telar-store`) or a crash part-way through an append, because the explorer uses the in-memory `TestStore` from `tests/common/mod.rs`;
+- the "state changed without an append" half of E3. Only `Engine::commit_batch` writes the live table, so no plausible seeded bug produces it. The append half of E3 is seeded.
+
+The number properties check the reader for texts up to 24 integer digits, 24 fraction digits and 3 exponent digits. They also check every finite f64 bit pattern that the seed samples.
+
+## Coverage and sync
+
+Last confirmed at telar commit `76408eb`: these checks describe this code as it is at that commit.
+
+| Check | Code it covers |
+|---|---|
+| E1–E6 | `crates/telar-core/src/case/lib/engine.rs` (`begin_batch`, `stage`, `commit_batch`, `stage_cascading_cancel`, `collect_cancel_order`, `close_case_and_notify`, `advance_ready_steps`, `cancel_case`, `set_role_availability`), `engine_ops.rs` (`run_submit_answer`, `handle_pending_bound_answer`, `check_step_bound`), `mod.rs` (`WorldReducer`, `apply_entry_to_table`, `verify_table_batch_complete`, `apply_case_closed`, `apply_case_cancelled`, `replay_from_store`, `check_and_verify_batches`), `reducer.rs`, `steps.rs`, `queries.rs`, `effects.rs`; `crates/telar-core/src/trail/lib/` (`StoredEntry::check`, the fact codec) |
+| N1–N3 | `crates/telar-core/src/protocol/lib/jcs.rs` (`Cursor::parse_number`, `build_json_number`, `round_trips_canonical`, `JsonNumber::parse`, `ExactJson::to_json_string`, `ExactJson::to_value`, `canonicalize_json`) |
+
+To see whether the checks need another look, list the commits that changed covered code since the sync commit:
+
+```
+git log --oneline 76408eb..HEAD -- crates/telar-core/src/case crates/telar-core/src/trail crates/telar-core/src/protocol/lib/jcs.rs crates/telar-core/tests/fixtures/guild-like.spec.json
+```
+
+For each commit listed:
+
+1. Run `just formal` and `just formal-mutants`.
+2. If a patch no longer applies, the code it breaks has moved. Write the same bug against the new code. Each patch is a plain `git diff` with `expect:` and `bug:` lines above it.
+3. If the change adds a call, an answer variant or a protocol shape, add it to `ANSWERS`, `ops` or the fixture spec. Add a `REACHED` label if it creates a situation the search must reach.
+4. Once both commands pass and the checks describe the code at the new commit, replace `76408eb` above with that commit. Move it only then.
+
+For a change that moved the checks out of line without rechecking them, use `/maintain-formal-verification-skill`.

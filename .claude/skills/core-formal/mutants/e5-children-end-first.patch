@@ -1,0 +1,30 @@
+expect: children end first violated
+bug: the cancel cascade no longer visits children and the reducer no longer refuses a cancel with open children
+
+diff --git a/crates/telar-core/src/case/lib/engine.rs b/crates/telar-core/src/case/lib/engine.rs
+index 310cd3f..d89a0d5 100644
+--- a/crates/telar-core/src/case/lib/engine.rs
++++ b/crates/telar-core/src/case/lib/engine.rs
+@@ -795,9 +795,6 @@ fn collect_cancel_rec(table: &CaseTable, case_id: &CaseId, out: &mut Vec<CaseId>
+     ) {
+         return;
+     }
+-    for child_id in &rec.children {
+-        collect_cancel_rec(table, child_id, out);
+-    }
+     out.push(case_id.clone());
+ }
+ 
+diff --git a/crates/telar-core/src/case/lib/mod.rs b/crates/telar-core/src/case/lib/mod.rs
+index 527267f..fbde846 100644
+--- a/crates/telar-core/src/case/lib/mod.rs
++++ b/crates/telar-core/src/case/lib/mod.rs
+@@ -739,7 +739,7 @@ fn apply_case_cancelled(
+             record.snapshot.phase.as_str()
+         )));
+     }
+-    if has_open {
++    if has_open && reason.is_empty() {
+         return Err(inv(String::from("open children remain")));
+     }
+     if let Some(expected) = table.pending_aborts.remove(case_id)
