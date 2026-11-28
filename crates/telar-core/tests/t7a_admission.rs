@@ -54,8 +54,7 @@ mod tests {
 
     fn admit(spec: &Value) -> Result<InstallationSpec, Vec<SpecProblem>> {
         StoredInstallationSpec::from_json_str(&spec.to_string())
-            .unwrap()
-            .admit()
+            .and_then(StoredInstallationSpec::admit)
     }
 
     const STEP0: &str = "/protocols/judge/steps/0";
@@ -164,6 +163,8 @@ mod tests {
         }
     }
 
+    type Refusal = (String, Value, String, String);
+
     const REFUSALS: &str = r#"[
       ["/protocols/judge/steps/0/needs/0/seatLabel/values", ["cheap", "medium"], "protocols.judge.steps[0].needs[0].seatLabel.values", "unknown"],
       ["/protocols/judge/steps/0/needs/0/seatLabel/key", "model", "protocols.judge.steps[0].needs[0].seatLabel.key", "unknown"],
@@ -179,7 +180,7 @@ mod tests {
 
     #[test]
     fn seat_label_and_digest_of_refusals() {
-        let cases: Vec<(String, Value, String, String)> = serde_json::from_str(REFUSALS).unwrap();
+        let cases: Vec<Refusal> = serde_json::from_str(REFUSALS).unwrap();
         for (pointer, value, path, kind) in cases {
             let kind = match kind.as_str() {
                 "unknown" => SpecProblemKind::UnknownReference,
