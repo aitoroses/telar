@@ -451,6 +451,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             origin: OpenOrigin::External,
             data: admitted,
             links_bounds,
+            tracks_delivery: true,
         };
         self.stage(&mut staged, "open", fact)?;
         self.advance_ready_steps(&mut staged)?;
@@ -1071,6 +1072,7 @@ fn open_child_effect_to_fact(
                 for_role: Some(for_role),
                 scope,
                 links_bounds,
+                tracks_delivery: true,
                 origin,
                 data,
             },
