@@ -1,4 +1,5 @@
 use super::admit::{Admit, admit_cases_json, admit_installation_exact};
+use super::admit_computed::deciding_states;
 use super::computed::{CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel};
 use super::ids::{
     ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, MessageKindName, ProtocolName,
@@ -550,6 +551,7 @@ pub struct ProtocolSpec {
     pub bounds: BTreeMap<BoundName, BoundSpec>,
     pub steps: Vec<StepSpec>,
     pub role_answer_shapes: RoleAnswerShapeMap,
+    pub deciding_states: BTreeSet<StateName>,
     pub linked_bounds: BTreeSet<BoundKey>,
 }
 
@@ -661,7 +663,10 @@ pub(super) struct CasesSpecParts {
 }
 
 impl CasesSpec {
-    pub(super) fn from_parts(parts: CasesSpecParts) -> Self {
+    pub(super) fn from_parts(mut parts: CasesSpecParts) -> Self {
+        for proto in parts.protocols.values_mut() {
+            proto.deciding_states = deciding_states(proto, &parts.checks);
+        }
         Self {
             name: parts.name,
             governed_by: parts.governed_by,

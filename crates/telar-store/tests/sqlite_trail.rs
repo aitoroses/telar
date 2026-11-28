@@ -15,7 +15,7 @@ mod tests {
         BoundResolution, Entry, ExtensionObservation, ExtensionPoint, InputDigest, StepIndex,
         StoreError, StoredEntry, StoredProvenance, TrailError, TrailStore,
     };
-    use telar_core::world::{GrantIssuer, ManualClock, PowerKind, TimestampMs};
+    use telar_core::world::{GrantIssuer, ManualClock, NoEvaluators, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
     use telar_scratch::scratch;
     use telar_store::sqlite::SqliteTrailStore;
@@ -29,6 +29,15 @@ mod tests {
         };
         let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
         FilesPower::from_grant(grant).unwrap()
+    }
+
+    fn engine_without_evaluators(
+        spec: InstallationSpec,
+        store: SqliteTrailStore,
+    ) -> Engine<SqliteTrailStore, ManualClock> {
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let validators = ValidatorRegistry::new();
+        Engine::new(spec, store, clock, validators, Box::new(NoEvaluators)).unwrap()
     }
 
     fn dm(entries: &[(&str, Value)]) -> DataMap {
@@ -88,6 +97,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            Box::new(NoEvaluators),
         )
         .unwrap();
         engine
@@ -133,6 +143,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            Box::new(NoEvaluators),
         )
         .unwrap();
         engine
@@ -206,13 +217,7 @@ mod tests {
                 TimestampMs::new(100),
             )
             .unwrap();
-        let mut engine = Engine::new(
-            spec_a,
-            store,
-            ManualClock::new(TimestampMs::new(100)),
-            ValidatorRegistry::new(),
-        )
-        .unwrap();
+        let mut engine = engine_without_evaluators(spec_a, store);
         let opened = engine
             .open_case(
                 &ProtocolName::new("release").unwrap(),
@@ -338,6 +343,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            Box::new(NoEvaluators),
         )
         .unwrap();
         engine
@@ -445,6 +451,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            Box::new(NoEvaluators),
         )
         .unwrap();
         let ver = dm(&[("version", json!("1.0.0"))]);
@@ -489,7 +496,14 @@ mod tests {
         let spec = InstallationSpec::from_json(int_spec).unwrap();
         let store = SqliteTrailStore::open_granted(files.open_sqlite("d.sqlite").unwrap()).unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
-        let mut eng = Engine::new(spec, store, clock, ValidatorRegistry::new()).unwrap();
+        let mut eng = Engine::new(
+            spec,
+            store,
+            clock,
+            ValidatorRegistry::new(),
+            Box::new(NoEvaluators),
+        )
+        .unwrap();
         eng.open_case(&ProtocolName::new("p").unwrap(), dm(&[("count", json!(1))]))
             .unwrap();
         drop(eng);
@@ -530,6 +544,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            Box::new(NoEvaluators),
         )
         .unwrap();
         assert_eq!(
@@ -565,6 +580,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            Box::new(NoEvaluators),
         )
         .unwrap();
         let point = ExtensionPoint::parse("input:guild.check").unwrap();
