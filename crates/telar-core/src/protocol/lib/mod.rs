@@ -1,5 +1,4 @@
 mod admit;
-mod admit_t5a;
 mod admit_verify;
 mod admit_wire;
 mod ids;
@@ -35,4 +34,4 @@ pub use self::spec::{
     RoleAnswerShapeMap, RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, SpecVersion,
     StepBound, StepSpec, StoredInstallationSpec,
 };
-pub use self::template::{ParsedTemplate, TemplatePart};
+pub use self::template::ParsedTemplate;
