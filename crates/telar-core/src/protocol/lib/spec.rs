@@ -422,9 +422,32 @@ fn collect_answer_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<AnswerNeedRef<'
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagedFieldSource {
+    Unsourced,
+    Default(ExactJson),
+    ByField {
+        field: FieldName,
+        values: BTreeMap<String, ExactJson>,
+        default: ExactJson,
+    },
+    FromPredecessor(FieldName),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineManagedFieldPolicy {
-    pub default: Option<ExactJson>,
+    pub source: ManagedFieldSource,
     pub allow_from_parent_effect: bool,
+}
+
+impl EngineManagedFieldPolicy {
+    #[must_use]
+    pub const fn default(&self) -> Option<&ExactJson> {
+        match &self.source {
+            ManagedFieldSource::Default(value)
+            | ManagedFieldSource::ByField { default: value, .. } => Some(value),
+            ManagedFieldSource::Unsourced | ManagedFieldSource::FromPredecessor(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -498,6 +521,7 @@ pub struct ProtocolSpec {
     pub open_data: Option<SchemaName>,
     pub engine_managed_fields: BTreeMap<String, EngineManagedFieldPolicy>,
     pub predecessor_field: Option<String>,
+    pub predecessor_protocol: Option<ProtocolName>,
     pub role_views: BTreeMap<RoleName, ViewPolicy>,
     pub children: Vec<ProtocolName>,
     pub bounds: BTreeMap<BoundName, BoundSpec>,

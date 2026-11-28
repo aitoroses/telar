@@ -7,9 +7,9 @@ use super::schema::{
 };
 use super::spec::{
     AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundKey, CasesSpec, ChildFilter,
-    ChildrenCondition, EffectSpec, MessageDecl, NeedSpec, ProtocolAdmission, ProtocolSpec,
-    RecordDataSource, RecordMode, RoleAnswerShapeMap, RosterSpec, SpecProblem, SpecProblemKind,
-    StepBound, StepSpec,
+    ChildrenCondition, EffectSpec, EngineManagedFieldPolicy, ManagedFieldSource, MessageDecl,
+    NeedSpec, ProtocolAdmission, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
+    RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
 };
 use super::template::ParsedTemplate;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -286,6 +286,7 @@ fn verify_protocol(
     if let Some(od) = &proto.open_data {
         check_schema_exists(cases, od, &format!("{ppath}.openData"), problems);
     }
+    verify_predecessor_protocol(proto, &ppath, cases, problems);
     for role in proto.role_views.keys() {
         check_role_exists(cases, role, &format!("{ppath}.roleViews.{role}"), problems);
     }
@@ -309,6 +310,32 @@ fn verify_protocol(
     let shapes = verify_protocol_steps(proto, &ppath, cases, problems);
     verify_protocol_graph(proto, &ppath, problems);
     shapes
+}
+
+fn verify_predecessor_protocol(
+    proto: &ProtocolSpec,
+    ppath: &str,
+    cases: &CasesSpec,
+    problems: &mut Vec<SpecProblem>,
+) {
+    let Some(pp) = &proto.predecessor_protocol else {
+        return;
+    };
+    let path = format!("{ppath}.predecessorProtocol");
+    if !cases.protocols().contains_key(pp) {
+        problems.push(SpecProblem::new(
+            &path,
+            format!("unknown predecessor protocol {pp}"),
+            SpecProblemKind::UnknownReference,
+        ));
+    }
+    if proto.predecessor_field.is_none() {
+        problems.push(SpecProblem::new(
+            &path,
+            "predecessorProtocol requires predecessorField",
+            SpecProblemKind::SchemaViolation,
+        ));
+    }
 }
 
 struct NeedAcc<'a> {
@@ -870,11 +897,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
                 self.unknown(&fp, format!("unknown engineManagedField {f:?}"));
                 continue;
             };
-            if let Some(v) = &pol.default
-                && let Some(e) = validate_value(&fs.schema, v, self.cases.schemas(), &reg).first()
-            {
-                self.viol(&format!("{fp}.default"), format!("invalid default: {e}"));
-            }
+            self.verify_managed_field(proto, data, (fs, pol, &reg), &fp);
         }
         if let Some(pred) = &proto.predecessor_field {
             self.check_str(
@@ -895,6 +918,150 @@ impl<'a, 'b> Verifier<'a, 'b> {
             }
         }
         Some(data)
+    }
+    fn verify_managed_field(
+        &mut self,
+        proto: &ProtocolSpec,
+        data: &FieldMap,
+        (fs, pol, reg): (&FieldSchema, &EngineManagedFieldPolicy, &ValidatorRegistry),
+        fp: &str,
+    ) {
+        match &pol.source {
+            ManagedFieldSource::Unsourced => {}
+            ManagedFieldSource::Default(v) => {
+                self.check_managed_val(fs, v, reg, &format!("{fp}.default"));
+            }
+            ManagedFieldSource::ByField {
+                field,
+                values,
+                default,
+            } => {
+                if pol.allow_from_parent_effect {
+                    self.viol(
+                        &format!("{fp}.allowFromParentEffect"),
+                        "byField cannot allowFromParentEffect",
+                    );
+                }
+                let fpath = format!("{fp}.byField.field");
+                self.check_str(data, field.as_str(), &fpath, StrKind::OrEnum);
+                if proto.engine_managed_fields.contains_key(field.as_str()) {
+                    self.viol(&fpath, "byField.field cannot be engine-managed");
+                }
+                self.check_managed_val(fs, default, reg, &format!("{fp}.default"));
+                for (k, v) in values {
+                    self.check_managed_val(fs, v, reg, &format!("{fp}.byField.values.{k}"));
+                }
+            }
+            ManagedFieldSource::FromPredecessor(pred_field) => {
+                if pol.allow_from_parent_effect {
+                    self.viol(
+                        &format!("{fp}.allowFromParentEffect"),
+                        "fromPredecessor cannot allowFromParentEffect",
+                    );
+                }
+                self.verify_from_predecessor(proto, fs, pred_field.as_str(), fp);
+            }
+        }
+    }
+    fn check_managed_val(
+        &mut self,
+        fs: &FieldSchema,
+        v: &ExactJson,
+        reg: &ValidatorRegistry,
+        path: &str,
+    ) {
+        if let Some(e) = validate_value(&fs.schema, v, self.cases.schemas(), reg).first() {
+            self.viol(path, format!("invalid managed value: {e}"));
+        }
+    }
+    fn verify_from_predecessor(
+        &mut self,
+        proto: &ProtocolSpec,
+        fs: &FieldSchema,
+        pred_field: &str,
+        fp: &str,
+    ) {
+        let ppath = format!("{fp}.fromPredecessor");
+        if proto.predecessor_field.is_none() {
+            return self.viol(&ppath, "fromPredecessor requires predecessorField");
+        }
+        let Some(pred_proto_name) = &proto.predecessor_protocol else {
+            return self.viol(&ppath, "fromPredecessor requires predecessorProtocol");
+        };
+        let Some(pred_proto) = self.cases.protocols().get(pred_proto_name) else {
+            return;
+        };
+        let Some(pred_fields) = self.struct_fields(&pred_proto.data_schema) else {
+            return;
+        };
+        let Some(pred_fs) = pred_fields.get(pred_field) else {
+            return self.unknown(
+                &ppath,
+                format!("unknown field {pred_field:?} on {pred_proto_name}"),
+            );
+        };
+        if !self.schemas_equal(&pred_fs.schema, &fs.schema) {
+            self.viol(
+                &ppath,
+                format!("type mismatch with {pred_proto_name}.{pred_field}"),
+            );
+        }
+    }
+    fn schemas_equal(&self, a: &'a TypeSchema, b: &'a TypeSchema) -> bool {
+        let (Some(ra), Some(rb)) = (self.resolve(a), self.resolve(b)) else {
+            return false;
+        };
+        match (ra, rb) {
+            (
+                TypeSchema::Array {
+                    item: ia,
+                    non_empty: na,
+                },
+                TypeSchema::Array {
+                    item: ib,
+                    non_empty: nb,
+                },
+            ) => na == nb && self.schemas_equal(ia, ib),
+            (
+                TypeSchema::Struct {
+                    fields: fa,
+                    validator: va,
+                },
+                TypeSchema::Struct {
+                    fields: fb,
+                    validator: vb,
+                },
+            ) => va == vb && self.field_maps_equal(fa, fb),
+            (
+                TypeSchema::Union {
+                    tag: ta,
+                    variants: va,
+                },
+                TypeSchema::Union {
+                    tag: tb,
+                    variants: vb,
+                },
+            ) => ta == tb && self.schema_maps_equal(va, vb),
+            (l, r) => l == r,
+        }
+    }
+    fn field_maps_equal(&self, fa: &'a FieldMap, fb: &'a FieldMap) -> bool {
+        fa.len() == fb.len()
+            && fa.iter().all(|(k, fsa)| {
+                fb.get(k).is_some_and(|fsb| {
+                    fsa.optional == fsb.optional && self.schemas_equal(&fsa.schema, &fsb.schema)
+                })
+            })
+    }
+    fn schema_maps_equal(
+        &self,
+        va: &'a BTreeMap<String, TypeSchema>,
+        vb: &'a BTreeMap<String, TypeSchema>,
+    ) -> bool {
+        va.len() == vb.len()
+            && va
+                .iter()
+                .all(|(k, sa)| vb.get(k).is_some_and(|sb| self.schemas_equal(sa, sb)))
     }
     fn verify_open_data(
         &mut self,
@@ -1209,7 +1376,10 @@ impl<'a, 'b> Verifier<'a, 'b> {
             }
         }
         for (f, fs) in cf {
-            if !fs.optional && !map.contains_key(f) && m.get(f).is_none_or(|p| p.default.is_none())
+            if !fs.optional
+                && !map.contains_key(f)
+                && m.get(f)
+                    .is_none_or(|p| p.source == ManagedFieldSource::Unsourced)
             {
                 self.viol(&dp, format!("missing child field {f:?}"));
             }
