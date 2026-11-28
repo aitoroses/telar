@@ -9,10 +9,12 @@ pub struct ProcessPower {
 impl ProcessPower {
     pub fn from_grant(grant: Grant) -> Result<Self, GrantError> {
         match grant.kind() {
-            PowerKind::Process => Ok(Self { grant }),
+            PowerKind::Process { .. } => Ok(Self { grant }),
             PowerKind::Files { .. } | PowerKind::Network | PowerKind::Clock => {
                 Err(GrantError::WrongPower {
-                    expected: PowerKind::Process,
+                    expected: PowerKind::Process {
+                        allowed_execs: Vec::new(),
+                    },
                     actual: grant.kind().clone(),
                 })
             }

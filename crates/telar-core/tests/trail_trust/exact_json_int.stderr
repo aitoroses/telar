@@ -99,3 +99,16 @@ note: constructor is not visible here due to private fields
    |
    | pub struct Seq(JsonInteger);
    |                ^^^^^^^^^^^ private field
+
+error[E0423]: cannot initialize a tuple struct which contains private fields
+  --> tests/trail_trust/exact_json_int.rs:11:14
+   |
+11 |     let _f = StepIndex(JsonInteger::from_u64(0).unwrap());
+   |              ^^^^^^^^^
+   |
+   = note: a struct named `StepIndex` exists in another namespace
+note: constructor is not visible here due to private fields
+  --> src/trail/lib/extension.rs
+   |
+   | pub struct StepIndex(JsonInteger);
+   |                      ^^^^^^^^^^^ private field

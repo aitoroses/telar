@@ -44,7 +44,7 @@ impl FilesPower {
                     root: root_path,
                 })
             }
-            PowerKind::Process | PowerKind::Network | PowerKind::Clock => {
+            PowerKind::Process { .. } | PowerKind::Network | PowerKind::Clock => {
                 Err(GrantError::WrongPower {
                     expected: PowerKind::Files {
                         root: String::new(),
