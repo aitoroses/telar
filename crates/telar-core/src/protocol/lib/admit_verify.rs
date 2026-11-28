@@ -909,6 +909,17 @@ impl<'a, 'b> Verifier<'a, 'b> {
         else {
             return;
         };
+        if ctx
+            .proto
+            .step_by_name(ctx.step_name)
+            .and_then(StepSpec::bound_key)
+            .is_some_and(|own| own == key)
+        {
+            self.viol(
+                path,
+                format!("bound-reached step must not spend the bound of {step} it resolves"),
+            );
+        }
         if !ctx.answer_roles.contains(&bspec.on_limit) {
             self.viol(
                 path,

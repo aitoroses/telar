@@ -252,6 +252,19 @@ mod tests {
         replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
     }
 
+    #[test]
+    fn bound_reached_remedy_cannot_spend_the_bound_it_resolves() {
+        assert_bad_path(
+            |s| {
+                let o = &mut s["protocols"]["outcome"];
+                o["bounds"] = json!({ "tries": { "max": 2, "onLimit": "lead" } });
+                o["steps"][1]["bound"] = json!({ "ref": "tries" });
+                o["steps"][2]["bound"] = json!({ "ref": "tries" });
+            },
+            "protocols.outcome.steps[2].needs[0]",
+        );
+    }
+
     fn fixture_store(raw: &str) -> TestStore {
         let v: Value = serde_json::from_str(raw).unwrap();
         let text = |e: &Value, k: &str| e[k].as_str().unwrap().to_owned();
