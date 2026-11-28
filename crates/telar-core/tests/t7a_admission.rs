@@ -212,4 +212,13 @@ mod tests {
             assert!(found, "{evaluator}: {problems:?}");
         }
     }
+
+    #[test]
+    fn a_step_cannot_write_a_digest_of_field() {
+        let problems = refused(&format!("{STEP0}/then/0/targetField"), json!("inputHash"));
+        let found = problems.iter().any(|p| {
+            p.path.starts_with("protocols.judge.steps[0].then[0]") && p.message.contains("digestOf")
+        });
+        assert!(found, "{problems:?}");
+    }
 }

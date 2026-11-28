@@ -101,7 +101,7 @@ fn remedy_problem(proto: &ProtocolSpec, remedy: &StepSpec, target: &StepName) ->
     let payable = remedy
         .answer_needs()
         .iter()
-        .any(|(r, _)| r.contains(on_limit));
+        .any(|(r, _, _)| r.contains(on_limit));
     (!payable).then(|| format!("bound-reached step must be payable by onLimit role {on_limit}"))
 }
 
@@ -1322,6 +1322,14 @@ impl<'a, 'b> Verifier<'a, 'b> {
                 && matches!(src, RecordDataSource::Value(ArgValue::Literal(ExactJson::String(s))) if allow.iter().any(|c| c.as_str() == s)))
         {
             self.viol(ep, format!("record-data to {t:?} requires literal class"));
+        }
+        if let Some(ManagedFieldSource::DigestOf(_)) = ctx
+            .proto
+            .engine_managed_fields
+            .get(t)
+            .map(|policy| &policy.source)
+        {
+            self.viol(ep, format!("record-data cannot write digestOf field {t:?}"));
         }
         let Some(df) = ctx.data else { return };
         let tp = format!("{ep}.targetField");

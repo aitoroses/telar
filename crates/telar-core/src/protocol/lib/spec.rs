@@ -424,14 +424,17 @@ impl StepSpec {
     }
 }
 
-type AnswerNeedRef<'a> = (&'a [RoleName], Option<&'a [String]>);
+type AnswerNeedRef<'a> = (&'a [RoleName], Option<&'a [String]>, Option<&'a SeatLabel>);
 
 fn collect_answer_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<AnswerNeedRef<'a>>) {
     for need in needs {
         match need {
             NeedSpec::Answer {
-                roles, variants, ..
-            } => out.push((roles, variants.as_deref())),
+                roles,
+                variants,
+                seat_label,
+                ..
+            } => out.push((roles, variants.as_deref(), seat_label.as_ref())),
             NeedSpec::Any { of } => collect_answer_needs(of, out),
             NeedSpec::Check { .. }
             | NeedSpec::Authorization(_)

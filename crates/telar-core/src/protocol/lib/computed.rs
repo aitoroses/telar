@@ -73,6 +73,13 @@ impl SeatLabel {
     pub const fn values(&self) -> &BTreeSet<LabelValue> {
         &self.values
     }
+
+    #[must_use]
+    pub fn is_held_by(&self, labels: &BTreeMap<LabelKey, LabelValue>) -> bool {
+        labels
+            .get(&self.key)
+            .is_some_and(|value| self.values.contains(value))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

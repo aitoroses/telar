@@ -17,7 +17,7 @@ use crate::protocol::{
     JsonNumber, MessageKindName, NonEmptyString, ProtocolName, RecordMode, RoleName, SchemaName,
     StateName, StepName, sha256_hex,
 };
-use crate::seat::{SeatBinding, SeatId};
+use crate::seat::{SeatBinding, SeatId, SeatLabels};
 use crate::world::TimestampMs;
 use core::fmt;
 use serde::{Deserialize, Serialize};
@@ -427,6 +427,7 @@ pub enum Fact {
         seat_id: SeatId,
         role: RoleName,
         binding: SeatBinding,
+        labels: SeatLabels,
     },
     SeatClosed {
         seat_id: SeatId,

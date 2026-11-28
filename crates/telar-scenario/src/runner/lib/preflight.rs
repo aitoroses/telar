@@ -2,8 +2,8 @@ use crate::loader::{LoadedScenario, ScenarioInput, ScenarioStep, StepExpect, Val
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::protocol::DataMap;
 use telar_core::protocol::{
-    ArgValue, CasesSpec, CheckKind, EffectSpec, ManagedFieldSource, Namespace, NeedSpec,
-    ProtocolName, ProtocolSpec, RecordDataSource, TypeSchema, ValidatorRegistry,
+    ArgValue, CasesSpec, CheckKind, EffectSpec, Namespace, NeedSpec, ProtocolName, ProtocolSpec,
+    TypeSchema, ValidatorRegistry,
 };
 use telar_core::world::{CheckEvaluator, EvaluatorRegistry};
 
@@ -149,15 +149,6 @@ fn preflight_protocol(
     proto: &ProtocolSpec,
     out: &mut Vec<UnsupportedFeature>,
 ) {
-    for (field, policy) in &proto.engine_managed_fields {
-        if matches!(policy.source, ManagedFieldSource::DigestOf(_)) {
-            out.push(UnsupportedFeature::new(
-                format!("spec.protocols.{pname}.engineManagedFields.{field}.digestOf"),
-                "engine-managed-field.digest-of",
-                format!("digestOf field {field} is not yet supported"),
-            ));
-        }
-    }
     for (idx, step) in proto.steps.iter().enumerate() {
         let base = format!("spec.protocols.{pname}.steps[{idx}]");
         preflight_needs(&step.needs, &format!("{base}.needs"), out);
@@ -171,17 +162,7 @@ fn preflight_needs(needs: &[NeedSpec], base: &str, out: &mut Vec<UnsupportedFeat
         match need {
             NeedSpec::Check { args, .. } => preflight_check_args(args, &npath, out),
             NeedSpec::Any { of } => preflight_needs(of, &format!("{npath}.of"), out),
-            NeedSpec::Answer {
-                seat_label: Some(_),
-                ..
-            } => out.push(UnsupportedFeature::new(
-                format!("{npath}.seatLabel"),
-                "need.answer.seat-label",
-                "seatLabel is not yet supported",
-            )),
-            NeedSpec::Answer {
-                seat_label: None, ..
-            }
+            NeedSpec::Answer { .. }
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }
             | NeedSpec::Message { .. }
@@ -211,57 +192,12 @@ fn preflight_effects(effects: &[EffectSpec], base: &str, out: &mut Vec<Unsupport
         let epath = format!("{base}[{idx}]");
         if matches!(effect, EffectSpec::CallAction { .. }) {
             out.push(UnsupportedFeature::new(
-                epath.clone(),
+                epath,
                 "effect.call-action",
                 "effect.call-action is outside T5a",
             ));
         }
-        preflight_effect_args(effect, &epath, out);
     }
-}
-
-fn preflight_effect_args(effect: &EffectSpec, epath: &str, out: &mut Vec<UnsupportedFeature>) {
-    match effect {
-        EffectSpec::RecordData { source, .. } => match source {
-            RecordDataSource::FromAnswerField(_) => {}
-            RecordDataSource::Value(arg) => preflight_arg(arg, &format!("{epath}.value"), out),
-            RecordDataSource::ValueMap(map) => {
-                preflight_arg_map(map, &format!("{epath}.valueMap"), out);
-            }
-        },
-        EffectSpec::OpenChild { data_map, .. } => {
-            preflight_arg_map(data_map, &format!("{epath}.dataMap"), out);
-        }
-        EffectSpec::EmitMessage { payload_map, .. } => {
-            preflight_arg_map(payload_map, &format!("{epath}.payloadMap"), out);
-        }
-        EffectSpec::CallAction { args, .. } => {
-            preflight_arg_map(args, &format!("{epath}.args"), out);
-        }
-    }
-}
-
-fn preflight_arg_map(
-    args: &BTreeMap<String, ArgValue>,
-    base: &str,
-    out: &mut Vec<UnsupportedFeature>,
-) {
-    for (name, arg) in args {
-        preflight_arg(arg, &format!("{base}.{name}"), out);
-    }
-}
-
-fn preflight_arg(arg: &ArgValue, path: &str, out: &mut Vec<UnsupportedFeature>) {
-    let feature = match arg {
-        ArgValue::Seat(_) => "effect.arg.seat",
-        ArgValue::Cause(_) => "effect.arg.cause",
-        ArgValue::Field(_) | ArgValue::Answer(_) | ArgValue::Literal(_) => return,
-    };
-    out.push(UnsupportedFeature::new(
-        path,
-        feature,
-        "$seat and $cause are not yet supported",
-    ));
 }
 
 fn collect_unregistered_validators(

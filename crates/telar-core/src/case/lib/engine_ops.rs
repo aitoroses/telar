@@ -4,15 +4,15 @@ use super::engine::{Engine, EngineError, StagedBatch};
 use super::reducer::has_open_children;
 use super::steps::{NeedInputs, children_need_met, eval_step_needs, select_message_step};
 use super::{
-    BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable, PendingBound,
-    join_display,
+    AnswerEvidence, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable,
+    PendingBound, join_display,
 };
 use crate::protocol::{
     AdmittedRoleAnswerShape, CaseId, CasesSpec, ChildrenCondition, DataMap, ExactJson, JsonInteger,
     MessageKindName, NeedSpec, ProtocolSpec, RoleName, SchemaName, StepSpec, ValidatorRegistry,
     validate_data_map,
 };
-use crate::seat::{EligibleSeat, SeatId, seat_eligible_for_case};
+use crate::seat::{EligibleSeat, SeatId, SeatRecord, seat_eligible_for_case};
 use crate::trail::{
     AnswerShape, BoundResolution, BoundResolutionKind, Entry, Fact, MessageOrigin, TrailStore,
 };
@@ -73,6 +73,7 @@ pub(super) fn run_submit_answer<S: TrailStore, C: Clock>(
         (&role, &payload),
         (engine.spec_cases(), engine.validators()),
     )?;
+    check_seat_label(&step, eligible.record())?;
     let answer_shape = AnswerShape::schema(shape).map_err(|e| EngineError::InvalidAnswerShape {
         reason: e.to_string(),
     })?;
@@ -101,6 +102,25 @@ pub(super) fn run_submit_answer<S: TrailStore, C: Clock>(
         (payload, auth_proof),
         (evaluated.map_or_default(|e| e.facts), memo),
     )
+}
+
+fn check_seat_label(step: &StepSpec, seat: &SeatRecord) -> Result<(), EngineError> {
+    for need in &step.needs {
+        if let NeedSpec::Answer {
+            roles,
+            seat_label: Some(label),
+            ..
+        } = need
+            && roles.contains(seat.role())
+            && !seat.holds(label)
+        {
+            return Err(EngineError::WrongSeatLabel {
+                seat_id: seat.id().as_str().to_owned(),
+                key: label.key().as_str().to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn handle_pending_bound_answer<S: TrailStore, C: Clock>(
@@ -305,9 +325,13 @@ fn verify_answer_step_needs(
             case_id: case_id.as_str().to_owned(),
         });
     }
-    let ans = BatchAnswer {
+    let ans = AnswerEvidence {
         seat_id: seat_id.clone(),
         role: role.clone(),
+        labels: table
+            .seats
+            .get(seat_id)
+            .map_or_default(|seat| seat.labels().clone()),
         shape: shape.clone(),
         payload: payload.clone(),
     };

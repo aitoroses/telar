@@ -37,7 +37,8 @@ Every loop passes a bound, so every case can end.
 installations.
 
 **Seat** — a credential to answer for a role on a case. Whoever holds it answers: a person, an agent
-or a program; telar does not tell them apart.
+or a program; telar does not tell them apart. A seat can carry labels its role declares, and an
+answer need can require one ([ADR 0029](docs/adr/0029-a-seat-label-is-a-source-of-authority.md)).
 _Avoid_: thread, session, turn.
 
 **View** — what a seat sees of the trail. A blind reader's view is its own case and its parent.

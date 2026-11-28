@@ -1,4 +1,5 @@
 use super::computed::{Selector, evaluate_step_computed, select_step};
+use super::digest::digest_effects;
 use super::effects::{
     EffectContext, EffectProblem, PendingEffect, recompute_step_effects, resolve_auth_class,
 };
@@ -6,15 +7,16 @@ use super::queries::bound_opens_owner_step;
 use super::reducer::has_open_children;
 use super::reducer::map_open_data_problem;
 use super::{
-    BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase, CaseRecord, CaseTable,
-    ComputedHolds, ExactCheckArgs, PendingBound, ReplayError, Seams, StepMove, UNDECIDED_CHECKS,
-    impossible_step, join_display, proto_for, require_pinned_case, resolve_args,
+    AnswerEvidence, BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase,
+    CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, PendingBound, ReplayError, Seams,
+    StepMove, UNDECIDED_CHECKS, impossible_step, join_display, proto_for, require_pinned_case,
+    resolve_args,
 };
 use crate::protocol::{
     AdmittedRoleAnswerShape, AuthorizationTarget, BoundKey, BoundLimit, CaseId, CasesSpec,
     ChildFilter, ChildrenCondition, DataMap, ExactJson, JsonInteger, NeedSpec, NonEmptyString,
-    ProtocolName, ProtocolSpec, RecordMode, RoleName, SchemaName, StateName, StepName, StepSpec,
-    ValidatorRegistry, cmp_exact_json, validate_data_map,
+    ProtocolName, ProtocolSpec, RecordMode, RoleName, SchemaName, SeatLabel, StateName, StepName,
+    StepSpec, ValidatorRegistry, cmp_exact_json, validate_data_map,
 };
 use crate::trail::{
     BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageOrigin, OpenOrigin,
@@ -32,7 +34,7 @@ pub(super) struct UsedNeeds(pub u8);
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct NeedInputs<'a> {
-    pub answer: Option<&'a BatchAnswer>,
+    pub answer: Option<&'a AnswerEvidence>,
     pub auth: Option<&'a BatchAuthorization>,
     pub message: Option<&'a BatchMessage>,
     pub computed: Option<&'a ComputedHolds>,
@@ -174,6 +176,15 @@ pub(super) fn apply_data_recorded(
             case_id: case_id.as_str().to_owned(),
             message: join_display(errs),
         });
+    }
+    let digests = digest_effects(proto, (case_id, field), &rec.snapshot.data).map_err(|err| {
+        ReplayError::InvalidCaseData {
+            case_id: case_id.as_str().to_owned(),
+            message: err.to_string(),
+        }
+    })?;
+    for effect in digests.into_iter().rev() {
+        table.pending_effects.push_front(effect);
     }
     Ok(())
 }
@@ -446,7 +457,7 @@ fn verify_step_decision(
         .map_err(|e| undecided(e.to_string()))?
         .unwrap_or_default();
     let inputs = NeedInputs {
-        answer: table.batch_answers.get(case_id),
+        answer: table.batch_answers.get(case_id).map(|b| &b.evidence),
         auth: table.batch_authorizations.get(case_id),
         message: table.batch_messages.get(case_id),
         computed: Some(&evaluated.holds),
@@ -659,11 +670,11 @@ fn eval_need(
             roles,
             shape,
             variants,
-            ..
+            seat_label,
         } => Ok(eval_answer_need(
             (proto, step_from),
             inputs.answer,
-            (roles, shape, variants.as_deref()),
+            (roles, shape, variants.as_deref(), seat_label.as_ref()),
             used,
         )),
         NeedSpec::Authorization(target) => eval_auth_need(target, (case_id, inputs), rec, used),
@@ -709,12 +720,17 @@ fn eval_any_need(
     Ok(false)
 }
 
-type AnswerExpect<'a> = (&'a [RoleName], &'a SchemaName, Option<&'a [String]>);
+type AnswerExpect<'a> = (
+    &'a [RoleName],
+    &'a SchemaName,
+    Option<&'a [String]>,
+    Option<&'a SeatLabel>,
+);
 
 fn eval_answer_need(
     (proto, step_from): (&ProtocolSpec, &StateName),
-    answer: Option<&BatchAnswer>,
-    (roles, shape, variants): AnswerExpect<'_>,
+    answer: Option<&AnswerEvidence>,
+    (roles, shape, variants, seat_label): AnswerExpect<'_>,
     used: &mut UsedNeeds,
 ) -> bool {
     let Some(a) = answer else {
@@ -729,7 +745,8 @@ fn eval_answer_need(
             .and_then(ExactJson::as_str)
             .is_some_and(|t| vs.iter().any(|v| v == t))
     });
-    let ok = roles.contains(&a.role) && a.shape.as_schema() == Some(shape) && v_ok;
+    let label_ok = seat_label.is_none_or(|label| label.is_held_by(&a.labels));
+    let ok = roles.contains(&a.role) && a.shape.as_schema() == Some(shape) && v_ok && label_ok;
     if ok {
         used.0 |= USED_ANS;
     }

@@ -73,45 +73,28 @@ mod tests {
     }
 
     #[test]
-    fn seat_label_seat_and_cause_are_unsupported() {
-        for (source, feature) in [
-            (json!({ "$seat": "id" }), "effect.arg.seat"),
-            (json!({ "$cause": "fact" }), "effect.arg.cause"),
-        ] {
-            let mut scen = gated();
-            scen["spec"]["roles"]["owner"]["seatLabels"] = json!({ "rung": ["cheap"] });
-            scen["spec"]["schemas"]["note"] = json!({ "kind": "struct", "fields": {} });
-            scen["spec"]["protocols"]["release"]["steps"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({
-                    "name": "note", "from": "boarded", "to": "verified",
-                    "needs": [{ "kind": "answer", "roles": ["owner"], "shape": "note",
-                                "seatLabel": { "key": "rung", "values": ["cheap"] } }],
-                    "then": [{ "kind": "record-data", "mode": "set",
-                              "targetField": "version", "value": source }]
-                }));
-            let step = "spec.protocols.release.steps[2]";
-            reports(
-                &scen,
-                &format!("{step}.needs[0].seatLabel"),
-                "need.answer.seat-label",
-            );
-            reports(&scen, &format!("{step}.then[0].value"), feature);
-        }
-    }
-
-    #[test]
-    fn digest_of_is_unsupported() {
+    fn seat_label_seat_cause_and_digest_of_are_supported() {
         let mut scen = gated();
+        scen["spec"]["roles"]["owner"]["seatLabels"] = json!({ "rung": ["cheap"] });
+        scen["spec"]["schemas"]["note"] = json!({ "kind": "struct", "fields": {} });
         scen["spec"]["schemas"]["release-data"]["fields"]["versionHash"] =
+            json!({ "schema": { "kind": "string" }, "optional": true });
+        scen["spec"]["schemas"]["release-data"]["fields"]["by"] =
             json!({ "schema": { "kind": "string" }, "optional": true });
         scen["spec"]["protocols"]["release"]["engineManagedFields"] =
             json!({ "versionHash": { "digestOf": "version", "allowFromParentEffect": false } });
-        reports(
-            &scen,
-            "spec.protocols.release.engineManagedFields.versionHash.digestOf",
-            "engine-managed-field.digest-of",
-        );
+        scen["spec"]["protocols"]["release"]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "name": "note", "from": "boarded", "to": "verified",
+                "needs": [{ "kind": "answer", "roles": ["owner"], "shape": "note",
+                            "seatLabel": { "key": "rung", "values": ["cheap"] } }],
+                "then": [{ "kind": "record-data", "mode": "set",
+                          "targetField": "by", "value": { "$seat": "id" } },
+                         { "kind": "record-data", "mode": "set",
+                          "targetField": "by", "value": { "$cause": "fact" } }]
+            }));
+        assert_eq!(unsupported(&scen), Vec::new());
     }
 }
