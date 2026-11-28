@@ -42,4 +42,21 @@ mod tests {
             ScenarioOutcome::Passed { steps_run: 10 }
         );
     }
+
+    #[test]
+    fn linked_limit_without_a_takeable_remedy_keeps_a_payable_bound_resolution() {
+        for raw in [
+            include_str!("fixtures/t8a-gated-same-state-remedy.scenario.json"),
+            include_str!("fixtures/t8a-gated-same-state-hold.scenario.json"),
+            include_str!("fixtures/t8a-wrong-state-hold.scenario.json"),
+        ] {
+            let loaded = load_scenario_from_str(raw, None, "").unwrap();
+            let outcome =
+                run_loaded_scenario(&loaded, RunOptions::in_memory(ValidatorRegistry::new()));
+            assert!(
+                matches!(outcome, ScenarioOutcome::Passed { .. }),
+                "{outcome:?}"
+            );
+        }
+    }
 }

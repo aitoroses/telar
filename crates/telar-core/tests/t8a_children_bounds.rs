@@ -392,4 +392,26 @@ mod tests {
         ans(&mut eng, &cid, &lead, &hold).unwrap();
         replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
     }
+
+    #[test]
+    fn every_pre_t8a_fixture_admits_as_a_pinned_artifact_and_replays() {
+        for raw in [
+            include_str!("fixtures/t8a-pre-legacy-bound-trail.json"),
+            include_str!("fixtures/t8a-pre-legacy-shared-bound-trail.json"),
+            include_str!("fixtures/t8a-pre-legacy-nonowner-trail.json"),
+        ] {
+            let store = fixture_store(raw);
+            CasesSpec::from_canonical_json(&store.artifacts[0].canonical_json).unwrap();
+            replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
+        }
+        let store = fixture_store(include_str!("fixtures/t8a-pre-legacy-nonowner-trail.json"));
+        let pinned = CasesSpec::from_canonical_json(&store.artifacts[0].canonical_json).unwrap();
+        let mut fresh = parse_strict_json(pinned.canonical_cases_json()).unwrap();
+        fresh["roster"] = json!({ "seating": {}, "caps": {}, "grants": {} });
+        let errs = admit_val(&fresh).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.path == "protocols.outcome.steps[2].needs[0]")
+        );
+    }
 }
