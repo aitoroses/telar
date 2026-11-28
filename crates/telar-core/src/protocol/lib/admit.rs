@@ -20,7 +20,13 @@ pub fn spec_schema_value() -> Result<&'static ExactJson, String> {
 }
 
 pub(super) fn admit_cases_json(raw: &str) -> Result<CasesSpec, Vec<SpecProblem>> {
-    let exact = parse_exact_json(raw).map_err(|err| json_err(err.to_string()))?;
+    let exact = parse_exact_json(raw).map_err(|err| {
+        vec![SpecProblem::new(
+            err.path(),
+            err.detail(),
+            SpecProblemKind::InvalidJson,
+        )]
+    })?;
     let Some(obj) = exact.as_object() else {
         return Err(decode_err(String::from("expected cases spec object")));
     };

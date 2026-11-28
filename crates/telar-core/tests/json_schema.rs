@@ -1,9 +1,10 @@
 #[cfg(test)]
 mod tests {
+    use core::cmp::Ordering;
     use serde_json::{Value, json};
     use telar_core::protocol::{
-        ExactJson, JsonInteger, JsonNumber, PatternMatcher, parse_exact_json, parse_strict_json,
-        validate_json_schema, validate_json_schema_with_patterns,
+        ExactJson, JsonInteger, JsonNumber, PatternMatcher, cmp_exact_json, parse_exact_json,
+        parse_strict_json, validate_json_schema, validate_json_schema_with_patterns,
     };
 
     const SPEC_SCHEMA_JSON: &str = include_str!("../../../docs/design/telar.spec.v1.schema.json");
@@ -118,11 +119,48 @@ mod tests {
             );
         }
         let tiny_schema = parse_exact_json(r#"{"type":"number","minimum":1e-10}"#).unwrap();
-        let tiny_underflow =
-            parse_exact_json("0.0001e-170141183460469231731687303715884105727").unwrap();
+        let tiny_admitted = parse_exact_json("1e-10000").unwrap();
         assert_eq!(
-            validate_json_schema(&tiny_schema, &[], &tiny_underflow).len(),
+            validate_json_schema(&tiny_schema, &[], &tiny_admitted).len(),
             1
+        );
+        assert!(parse_exact_json("0.0001e-170141183460469231731687303715884105727").is_err());
+    }
+
+    #[test]
+    fn n4_exact_reader_refuses_out_of_range_exponents_at_field_path() {
+        let rev_a = "1e-1000000000000000000000000000000000000000";
+        let rev_b = "1e-1000000000000000000000000000000000000001";
+        for bad in [rev_a, rev_b, "1e-10001", "0.1e-10000", "1e10001"] {
+            let doc = format!(r#"{{"steps":[{{"input":{{"args":{{"n":{bad}}}}}}}]}}"#);
+            let err = parse_exact_json(&doc).unwrap_err();
+            assert_eq!(err.path(), "steps[0].input.args.n", "bad={bad} err={err}");
+            assert!(JsonNumber::parse(bad).is_err(), "bad={bad}");
+        }
+        let tiny = parse_exact_json("1e-320").unwrap();
+        let tenth = parse_exact_json("0.1").unwrap();
+        let huge = parse_exact_json("1e308").unwrap();
+        assert_eq!(cmp_exact_json(&tiny, &tenth), Ordering::Less);
+        assert_eq!(cmp_exact_json(&tenth, &huge), Ordering::Less);
+        assert_eq!(cmp_exact_json(&tiny, &huge), Ordering::Less);
+        assert_eq!(
+            cmp_exact_json(&tiny, &parse_exact_json("10e-321").unwrap()),
+            Ordering::Equal
+        );
+        assert_eq!(
+            cmp_exact_json(&tenth, &parse_exact_json("1e-1").unwrap()),
+            Ordering::Equal
+        );
+        assert_eq!(
+            cmp_exact_json(&huge, &parse_exact_json("0.1e309").unwrap()),
+            Ordering::Equal
+        );
+        assert_eq!(
+            cmp_exact_json(
+                &parse_exact_json("1e-10000").unwrap(),
+                &parse_exact_json("10e-10001").unwrap()
+            ),
+            Ordering::Equal
         );
     }
 
