@@ -1,5 +1,7 @@
+use super::answer::{AdmittedAnswer, check_answer, check_answer_owned};
 use super::effects::{AuthorizationProof, authorize_seat, resolve_auth_class};
 use super::engine::{Engine, EngineError, StagedBatch};
+use super::queries::{DebtReason, OpenDebt};
 use super::reducer::has_open_children;
 use super::steps::{NeedInputs, children_need_met, eval_step_needs, select_message_step};
 use super::{
@@ -7,9 +9,10 @@ use super::{
     join_display,
 };
 use crate::protocol::{
-    AdmittedRoleAnswerShape, CaseId, CasesSpec, ChildrenCondition, DataMap, ExactJson, JsonInteger,
-    MessageKindName, NeedSpec, ProtocolSpec, RoleName, SchemaName, StepSpec, ValidatorRegistry,
-    validate_data_map,
+    AdmittedRoleAnswerShape, CaseId, CasesSpec, ChildrenCondition, DataMap, ExactJson,
+    FieldProblem, FieldProblems, JsonInteger, JsonPointer, MessageKindName, NeedSpec,
+    NonEmptyString, ProblemCode, ProtocolName, ProtocolSpec, RoleName, StateName, StepSpec,
+    ValidatorRegistry, validate_data_map,
 };
 use crate::seat::{EligibleSeat, SeatId, seat_eligible_for_case};
 use crate::trail::{
@@ -57,56 +60,129 @@ pub(super) fn run_submit_answer<S: TrailStore, C: Clock>(
     let (rec, eligible) = check_case_and_seat(engine.reducer().table(), case_id, seat_id)?;
     let role = eligible.role().clone();
     if let Some(pb) = rec.pending_bound.clone() {
-        return handle_pending_bound_answer(engine, (case_id, seat_id, &role), &pb, payload);
+        let debt = bound_debt(case_id, &pb);
+        let admitted = check_answer_owned(engine.spec_cases(), &debt, payload, engine.validators())
+            .map_err(|problems| EngineError::InvalidAnswerShape { problems })?;
+        if role != pb.owner_role {
+            return Err(EngineError::WrongRole {
+                role: role.as_str().to_owned(),
+            });
+        }
+        return handle_pending_bound_admitted(engine, seat_id, &pb, admitted);
     }
-    let proto = engine
-        .spec_cases()
-        .protocols()
-        .get(rec.snapshot.protocol())
-        .ok_or_else(|| EngineError::UnknownProtocol {
-            protocol: rec.snapshot.protocol().as_str().to_owned(),
-        })?
-        .clone();
-    let (step, shape) = match_answer_step(
+    let proto = lookup_proto(engine.spec_cases(), rec.snapshot.protocol())?;
+    let (admitted, step) = match_answer_step(
         (&proto, rec),
-        (&role, &payload),
+        (case_id, &role, &payload),
         (engine.spec_cases(), engine.validators()),
     )?;
-    let answer_shape = AnswerShape::schema(shape).map_err(|e| EngineError::InvalidAnswerShape {
-        reason: e.to_string(),
-    })?;
-    check_step_bound(engine, case_id, &proto, &step)?;
-    let auth_proof = check_step_auth(engine, case_id, seat_id, &step)?;
+    commit_checked_answer(engine, seat_id, (&proto, &step), admitted)
+}
+
+pub(super) fn run_submit_admitted_answer<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    seat_id: &SeatId,
+    admitted: AdmittedAnswer,
+) -> Result<Vec<Entry>, EngineError> {
+    let (rec, eligible) =
+        check_case_and_seat(engine.reducer().table(), admitted.case_id(), seat_id)?;
+    if eligible.role() != admitted.role() {
+        return Err(EngineError::WrongRole {
+            role: eligible.role().as_str().to_owned(),
+        });
+    }
+    if let Some(pb) = rec.pending_bound.clone() {
+        if admitted.shape() != &AnswerShape::bound_resolution() {
+            return Err(EngineError::InvalidAnswerShape {
+                problems: root_problem("expected bound-resolution answer", "provide Hold or Abort"),
+            });
+        }
+        if admitted.role() != &pb.owner_role {
+            return Err(EngineError::WrongRole {
+                role: admitted.role().as_str().to_owned(),
+            });
+        }
+        return handle_pending_bound_admitted(engine, seat_id, &pb, admitted);
+    }
+    let proto = lookup_proto(engine.spec_cases(), rec.snapshot.protocol())?;
+    let key = (rec.snapshot.state().clone(), admitted.role().clone());
+    let Some(shape_info) = proto.role_answer_shapes.get(&key) else {
+        return Err(EngineError::InvalidAnswerShape {
+            problems: no_shape_problem(rec.snapshot.state()),
+        });
+    };
+    if shape_info.shape().as_str() != admitted.shape().as_str() {
+        return Err(EngineError::InvalidAnswerShape {
+            problems: root_problem(
+                &format!(
+                    "answer shape {} does not match open debt",
+                    admitted.shape().as_str()
+                ),
+                &format!("submit an answer matching {}", shape_info.shape()),
+            ),
+        });
+    }
+    let step = resolve_step_for_admitted(&proto, shape_info, admitted.payload())?;
+    commit_checked_answer(engine, seat_id, (&proto, &step), admitted)
+}
+
+fn lookup_proto(spec: &CasesSpec, name: &ProtocolName) -> Result<ProtocolSpec, EngineError> {
+    spec.protocols()
+        .get(name)
+        .cloned()
+        .ok_or_else(|| EngineError::UnknownProtocol {
+            protocol: name.as_str().to_owned(),
+        })
+}
+
+fn commit_checked_answer<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    seat_id: &SeatId,
+    (proto, step): (&ProtocolSpec, &StepSpec),
+    admitted: AdmittedAnswer,
+) -> Result<Vec<Entry>, EngineError> {
+    let (case_id, role, answer_shape, payload) = admitted.into_parts();
+    check_step_bound(engine, &case_id, proto, step)?;
+    let auth_proof = check_step_auth(engine, &case_id, seat_id, step)?;
     verify_answer_step_needs(
         engine.reducer().table(),
-        (&proto, &step),
-        (case_id, seat_id, &role),
+        (proto, step),
+        (&case_id, seat_id, &role),
         (&answer_shape, &payload, auth_proof.as_ref()),
     )?;
     commit_answer_step(
         engine,
-        (case_id, seat_id, &role),
-        (&proto, &step, answer_shape),
+        (&case_id, seat_id, &role),
+        (proto, step, answer_shape),
         (payload, auth_proof),
     )
 }
 
-fn handle_pending_bound_answer<S: TrailStore, C: Clock>(
+fn bound_debt(case_id: &CaseId, pb: &PendingBound) -> OpenDebt {
+    OpenDebt {
+        case_id: case_id.clone(),
+        role: pb.owner_role.clone(),
+        shape: AnswerShape::bound_resolution(),
+        variants: Some(vec![String::from("Abort"), String::from("Hold")]),
+        reason: Some(DebtReason::BoundReached {
+            step: pb.step.clone(),
+            limit: pb.limit,
+        }),
+    }
+}
+
+fn handle_pending_bound_admitted<S: TrailStore, C: Clock>(
     engine: &mut Engine<S, C>,
-    (case_id, seat_id, role): (&CaseId, &SeatId, &RoleName),
+    seat_id: &SeatId,
     pb: &PendingBound,
-    payload: DataMap,
+    admitted: AdmittedAnswer,
 ) -> Result<Vec<Entry>, EngineError> {
+    let (case_id, role, shape, payload) = admitted.into_parts();
     let res = BoundResolution::from_exact(&ExactJson::Object(payload.clone())).map_err(|e| {
         EngineError::InvalidAnswerShape {
-            reason: e.to_string(),
+            problems: root_problem(&e.to_string(), "provide Hold or Abort"),
         }
     })?;
-    if role != &pb.owner_role {
-        return Err(EngineError::WrongRole {
-            role: role.as_str().to_owned(),
-        });
-    }
     let mut staged = engine.begin_batch();
     engine.stage(
         &mut staged,
@@ -114,8 +190,8 @@ fn handle_pending_bound_answer<S: TrailStore, C: Clock>(
         Fact::AnswerRecorded {
             case_id: case_id.clone(),
             seat_id: seat_id.clone(),
-            role: role.clone(),
-            shape: AnswerShape::bound_resolution(),
+            role,
+            shape,
             payload,
         },
     )?;
@@ -133,75 +209,135 @@ fn handle_pending_bound_answer<S: TrailStore, C: Clock>(
     match res.kind() {
         BoundResolutionKind::Hold => engine.advance_ready_steps(&mut staged)?,
         BoundResolutionKind::Abort => {
-            engine.stage_cascading_cancel(&mut staged, case_id, res.note())?;
+            engine.stage_cascading_cancel(&mut staged, &case_id, res.note())?;
             engine.advance_ready_steps(&mut staged)?;
         }
     }
     engine.commit_batch(staged)
 }
 
+fn synth_debt(
+    case_id: &CaseId,
+    role: &RoleName,
+    admitted: &AdmittedRoleAnswerShape,
+) -> Option<OpenDebt> {
+    let shape = AnswerShape::schema(admitted.shape().clone()).ok()?;
+    let variants = if admitted.catch_all_step().is_some() {
+        None
+    } else {
+        Some(admitted.variant_steps().keys().cloned().collect())
+    };
+    Some(OpenDebt {
+        case_id: case_id.clone(),
+        role: role.clone(),
+        shape,
+        variants,
+        reason: None,
+    })
+}
+
 fn match_answer_step(
     (proto, rec): (&ProtocolSpec, &CaseRecord),
-    (role, payload): (&RoleName, &DataMap),
+    (case_id, role, payload): (&CaseId, &RoleName, &DataMap),
     (spec, validators): (&CasesSpec, &ValidatorRegistry),
-) -> Result<(StepSpec, SchemaName), EngineError> {
+) -> Result<(AdmittedAnswer, StepSpec), EngineError> {
     let state = rec.snapshot.state();
-    let own_reason = match proto.role_answer_shapes.get(&(state.clone(), role.clone())) {
-        Some(admitted) => {
-            match resolve_admitted_step(proto, admitted, payload, (spec, validators)) {
+    let own_err = match proto.role_answer_shapes.get(&(state.clone(), role.clone())) {
+        Some(info) => {
+            match check_role_shape((proto, info), (case_id, role, payload), (spec, validators)) {
                 Ok(hit) => return Ok(hit),
-                Err(reason) => Some(reason),
+                Err(problems) => Some(problems),
             }
         }
         None => None,
     };
     let mut fallback = None;
-    for ((st, other_role), admitted) in &proto.role_answer_shapes {
+    for ((st, other_role), info) in &proto.role_answer_shapes {
         if st != state || other_role == role {
             continue;
         }
-        match resolve_admitted_step(proto, admitted, payload, (spec, validators)) {
+        match check_role_shape(
+            (proto, info),
+            (case_id, other_role, payload),
+            (spec, validators),
+        ) {
             Ok(_) => {
                 return Err(EngineError::WrongRole {
                     role: role.as_str().to_owned(),
                 });
             }
-            Err(reason) => {
+            Err(problems) => {
                 if fallback.is_none() {
-                    fallback = Some(reason);
+                    fallback = Some(problems);
                 }
             }
         }
     }
-    let reason = own_reason
+    let problems = own_err
         .or(fallback)
-        .unwrap_or_else(|| format!("payload matches no outgoing answer shape from state {state}"));
-    Err(EngineError::InvalidAnswerShape { reason })
+        .unwrap_or_else(|| no_shape_problem(state));
+    Err(EngineError::InvalidAnswerShape { problems })
 }
 
-fn resolve_admitted_step(
-    proto: &ProtocolSpec,
-    admitted: &AdmittedRoleAnswerShape,
-    payload: &DataMap,
+fn check_role_shape(
+    (proto, info): (&ProtocolSpec, &AdmittedRoleAnswerShape),
+    (case_id, role, payload): (&CaseId, &RoleName, &DataMap),
     (spec, validators): (&CasesSpec, &ValidatorRegistry),
-) -> Result<(StepSpec, SchemaName), String> {
-    let errs = validate_data_map(admitted.shape(), payload, spec.schemas(), validators);
-    if !errs.is_empty() {
-        return Err(join_display(errs));
-    }
-    let Some(step_name) = admitted.resolve_step(payload) else {
-        let tag = admitted.tag().unwrap_or("_tag");
-        let got = payload
-            .get(tag)
-            .and_then(ExactJson::as_str)
-            .unwrap_or("<missing>");
-        return Err(format!("{tag}: variant {got:?} is not accepted for role"));
+) -> Result<(AdmittedAnswer, StepSpec), FieldProblems> {
+    let debt = synth_debt(case_id, role, info)
+        .ok_or_else(|| root_problem("invalid debt answer shape", "fix debt shape"))?;
+    let admitted = check_answer(spec, &debt, payload, validators)?;
+    let step = resolve_step_for_admitted(proto, info, admitted.payload()).map_err(|_err| {
+        let tag = info.tag().unwrap_or("_tag");
+        let allowed: Vec<&str> = info.variant_steps().keys().map(String::as_str).collect();
+        FieldProblems::single(FieldProblem::new(
+            JsonPointer::root().child(tag),
+            ProblemCode::WrongVariant,
+            NonEmptyString::fallback_non_empty("variant is not accepted for role", "wrong variant"),
+            NonEmptyString::fallback_non_empty(
+                &format!("set {tag:?} to one of: {}", allowed.join(", ")),
+                "choose an allowed variant",
+            ),
+        ))
+    })?;
+    Ok((admitted, step))
+}
+
+fn resolve_step_for_admitted(
+    proto: &ProtocolSpec,
+    info: &AdmittedRoleAnswerShape,
+    payload: &DataMap,
+) -> Result<StepSpec, EngineError> {
+    let Some(step_name) = info.resolve_step(payload) else {
+        return Err(EngineError::InvalidAnswerShape {
+            problems: root_problem(
+                "variant is not accepted for role",
+                "choose an allowed variant",
+            ),
+        });
     };
-    let step = proto
+    proto
         .step_by_name(step_name)
         .cloned()
-        .ok_or_else(|| format!("unknown step {step_name}"))?;
-    Ok((step, admitted.shape().clone()))
+        .ok_or_else(|| EngineError::InvalidAnswerShape {
+            problems: root_problem(&format!("unknown step {step_name}"), "check protocol steps"),
+        })
+}
+
+fn no_shape_problem(state: &StateName) -> FieldProblems {
+    root_problem(
+        &format!("payload matches no outgoing answer shape from state {state}"),
+        "check open debts for this case",
+    )
+}
+
+fn root_problem(message: &str, fix: &str) -> FieldProblems {
+    FieldProblems::single(FieldProblem::new(
+        JsonPointer::root(),
+        ProblemCode::WrongType,
+        NonEmptyString::fallback_non_empty(message, "invalid answer"),
+        NonEmptyString::fallback_non_empty(fix, "provide a valid answer"),
+    ))
 }
 
 fn check_step_bound<S: TrailStore, C: Clock>(

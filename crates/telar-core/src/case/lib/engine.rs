@@ -1,5 +1,6 @@
+use super::answer::AdmittedAnswer;
 use super::effects::{OpenDataProblem, PendingEffect, admit_external_open_data};
-use super::engine_ops::{run_send_message, run_submit_answer};
+use super::engine_ops::{run_send_message, run_submit_admitted_answer, run_submit_answer};
 use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use super::reducer::has_open_children;
 use super::{
@@ -8,8 +9,9 @@ use super::{
     validate_check_observation,
 };
 use crate::protocol::{
-    BoundLimit, CaseId, CasesSpec, CheckId, DataMap, InstallationSpec, MessageKindName,
-    NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName, ValidatorRegistry,
+    BoundLimit, CaseId, CasesSpec, CheckId, DataMap, FieldProblems, InstallationSpec,
+    MessageKindName, NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName,
+    ValidatorRegistry,
 };
 use crate::seat::{
     SeatBinding, SeatError, SeatId, SeatPhase, SeatRecord, SeatView, ValidatedSeatBinding,
@@ -90,8 +92,8 @@ pub enum EngineError {
     SeatNotEligible { seat_id: String, case_id: String },
     #[error("unknown role: {role}")]
     UnknownRole { role: String },
-    #[error("invalid answer shape: {reason}")]
-    InvalidAnswerShape { reason: String },
+    #[error("invalid answer shape: {problems}")]
+    InvalidAnswerShape { problems: FieldProblems },
     #[error("wrong role: {role}")]
     WrongRole { role: String },
     #[error("bound reached on step {step} (limit {})", .limit.get())]
@@ -554,6 +556,19 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         payload: DataMap,
     ) -> Result<Vec<Entry>, EngineError> {
         run_submit_answer(self, case_id, seat_id, payload)
+    }
+
+    pub fn submit_admitted_answer(
+        &mut self,
+        seat_id: &SeatId,
+        admitted: AdmittedAnswer,
+    ) -> Result<Vec<Entry>, EngineError> {
+        run_submit_admitted_answer(self, seat_id, admitted)
+    }
+
+    #[must_use]
+    pub const fn spec(&self) -> &InstallationSpec {
+        &self.spec
     }
 
     pub fn send_message(&mut self, req: SendMessageRequest) -> Result<Vec<Entry>, EngineError> {
