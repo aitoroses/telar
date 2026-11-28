@@ -2,10 +2,9 @@
 mod tests {
     include!("common/mod.rs");
 
-    use serde_json::{Value, from_str};
     use telar_core::case::{CasePhase, ReplayError, ReplayedWorld, replay_from_store};
     use telar_core::protocol::{
-        CaseId, InstallationSpec, StoredInstallationSpec, ValidatorRegistry,
+        CaseId, InstallationSpec, StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::SeatId;
     use telar_core::trail::StoredProvenance;
@@ -46,7 +45,7 @@ mod tests {
                     method: "test".into(),
                 },
                 kind: kind.into(),
-                payload: from_str::<Value>(raw).unwrap(),
+                payload: parse_exact_json(raw).unwrap(),
             });
         }
         store

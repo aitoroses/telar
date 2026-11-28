@@ -2,8 +2,8 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use telar_core::case::{CasePhase, CheckOutcome, RoleAvailability};
 use telar_core::protocol::{
-    CheckId, DataMap, InstallationSpec, MessageKindName, NonEmptyString, ProtocolName, RoleName,
-    StateName,
+    CheckId, DataMap, InstallationSpec, MessageKindName, NamespacedName, NonEmptyString,
+    ProtocolName, RoleName, StateName,
 };
 use telar_core::world::TimestampMs;
 
@@ -134,6 +134,10 @@ pub enum ScenarioInput {
         case_alias: String,
         reason: String,
     },
+    Extension {
+        kind: NamespacedName,
+        payload: Value,
+    },
     Unsupported {
         kind: String,
     },
@@ -212,5 +216,6 @@ pub struct StepExpect {
     pub views: BTreeMap<String, ViewExpect>,
     pub trail: Option<TrailExpect>,
     pub world: Option<WorldExpect>,
+    pub extensions: BTreeMap<NamespacedName, Value>,
     pub unsupported_fields: Vec<&'static str>,
 }

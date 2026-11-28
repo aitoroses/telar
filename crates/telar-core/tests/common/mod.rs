@@ -32,7 +32,7 @@ impl TrailStore for TestStore {
             let mut s = e.to_stored();
             s.seq = Some(seq);
             self.entries.push(s);
-            out.push(Seq::new(seq));
+            out.push(Seq::new(seq).unwrap());
         }
         Ok(out)
     }

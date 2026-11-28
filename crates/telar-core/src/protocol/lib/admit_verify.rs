@@ -1,6 +1,7 @@
 use super::ids::{
     ClassName, MessageKindName, ProtocolName, RoleName, SchemaName, StateName, StepName,
 };
+use super::jcs::ExactJson;
 use super::schema::{
     FieldSchema, TypeSchema, ValidatorRegistry, find_schema_ref_issues, validate_value,
 };
@@ -10,7 +11,6 @@ use super::spec::{
     RoleAnswerShapeMap, RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
 };
 use super::template::ParsedTemplate;
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(super) fn verify_semantics(
@@ -986,7 +986,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
     ) {
         if let Some(allow) = ctx.pinned.get(t)
             && !(mode == RecordMode::Set
-                && matches!(src, RecordDataSource::Value(ArgValue::Literal(Value::String(s))) if allow.iter().any(|c| c.as_str() == s)))
+                && matches!(src, RecordDataSource::Value(ArgValue::Literal(ExactJson::String(s))) if allow.iter().any(|c| c.as_str() == s)))
         {
             self.viol(ep, format!("record-data to {t:?} requires literal class"));
         }

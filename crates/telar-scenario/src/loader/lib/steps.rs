@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use telar_core::case::{CasePhase, CheckOutcome, RoleAvailability};
 use telar_core::protocol::{
-    CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, MessageKindName, NonEmptyString,
-    ProtocolName, RoleName, StateName,
+    CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, MessageKindName, NamespacedName,
+    NonEmptyString, ProtocolName, RoleName, StateName,
 };
 use telar_core::world::TimestampMs;
 
@@ -243,9 +243,17 @@ impl StepCtx<'_> {
                 case_alias: self.check_case_alias(obj.get("case")?, &join(path, "case"))?,
                 reason: str_opt(obj, "reason")?.to_owned(),
             }),
-            other => Some(ScenarioInput::Unsupported {
-                kind: other.to_owned(),
-            }),
+            other => {
+                if let Ok(kind) = NamespacedName::new(other) {
+                    return Some(ScenarioInput::Extension {
+                        kind,
+                        payload: raw.to_value(),
+                    });
+                }
+                Some(ScenarioInput::Unsupported {
+                    kind: other.to_owned(),
+                })
+            }
         }
     }
 
@@ -399,11 +407,8 @@ impl StepCtx<'_> {
         let views = self.parse_views_expect(obj, path);
         let trail = obj_opt(obj, "trail").map(|m| self.parse_trail(m, &join(path, "trail")));
         let world = obj_opt(obj, "world").map(|m| self.parse_world_expect(m, &join(path, "world")));
-        let unsupported_fields = if obj.contains_key("extensions") {
-            vec!["extensions"]
-        } else {
-            Vec::new()
-        };
+        let extensions = self.parse_extensions_expect(obj, path);
+        let unsupported_fields = Vec::new();
         StepExpect {
             result,
             states,
@@ -414,6 +419,7 @@ impl StepCtx<'_> {
             views,
             trail,
             world,
+            extensions,
             unsupported_fields,
         }
     }
@@ -534,6 +540,28 @@ impl StepCtx<'_> {
             hidden_cases,
             case_data,
         }
+    }
+
+    fn parse_extensions_expect(
+        &mut self,
+        obj: &Obj,
+        path: &str,
+    ) -> BTreeMap<NamespacedName, Value> {
+        let mut out = BTreeMap::new();
+        let Some(map) = obj_opt(obj, "extensions") else {
+            return out;
+        };
+        let base = join(path, "extensions");
+        for (raw_key, val) in map {
+            let kpath = join(&base, raw_key);
+            let Ok(key) = NamespacedName::new(raw_key) else {
+                self.issue(&kpath, format!("invalid extension key {raw_key:?}"));
+                continue;
+            };
+            self.check_embedded_aliases(val, &kpath);
+            out.insert(key, val.to_value());
+        }
+        out
     }
 
     fn parse_state_entry(
@@ -805,5 +833,6 @@ pub(super) fn parse_steps(
 
 pub(super) fn extract_data_map(raw: Option<&ExactJson>) -> DataMap {
     raw.and_then(ExactJson::as_object)
-        .map_or_default(|m| m.iter().map(|(k, v)| (k.clone(), v.to_value())).collect())
+        .cloned()
+        .unwrap_or_default()
 }
