@@ -1,3 +1,4 @@
+use super::digest::expected_initial;
 use super::effects::{
     OpenDataProblem, admit_external_open_data, authorize_seat, resolve_effective_bounds,
 };
@@ -6,18 +7,18 @@ use super::steps::{
     select_message_step, step_bound_blocked, verify_child_effect_open, verify_step_effect_message,
 };
 use super::{
-    BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseSnapshot, CaseTable,
-    ReplayError, join_display, proto_for, require_pinned_case,
+    AnswerEvidence, BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord,
+    CaseSnapshot, CaseTable, ReplayError, join_display, proto_for, require_pinned_case,
 };
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ExactJson, JsonInteger, MessageKindName, NonEmptyString,
     ProtocolName, ProtocolSpec, RoleName, ValidatorRegistry, validate_data_map,
 };
 use crate::seat::{
-    EligibleSeat, SeatBinding, SeatId, SeatPhase, SeatRecord, ValidatedSeatBinding,
+    EligibleSeat, SeatBinding, SeatId, SeatLabels, SeatPhase, SeatRecord, ValidatedSeatBinding,
     seat_eligible_for_case,
 };
-use crate::trail::{AnswerShape, BoundResolution, Fact, MessageOrigin, OpenOrigin};
+use crate::trail::{AnswerShape, BoundResolution, Fact, FactId, MessageOrigin, OpenOrigin};
 use std::collections::BTreeMap;
 
 fn inv_ans(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
@@ -158,7 +159,7 @@ fn verify_open_origin(
     match origin {
         OpenOrigin::External => {
             for (field, policy) in &proto.engine_managed_fields {
-                if data.get(field) != policy.default() {
+                if data.get(field) != expected_initial(policy, data).as_ref() {
                     return Err(ReplayError::ForbiddenInitialField {
                         case_id: case_id.as_str().to_owned(),
                         field: field.clone(),
@@ -199,7 +200,7 @@ fn verify_open_origin(
 pub(super) fn apply_t5a_fact(
     table: &mut CaseTable,
     spec: &CasesSpec,
-    fact: &Fact,
+    (fact, fact_id): (&Fact, &FactId),
     validators: &ValidatorRegistry,
 ) -> Result<(), ReplayError> {
     match fact {
@@ -207,7 +208,8 @@ pub(super) fn apply_t5a_fact(
             seat_id,
             role,
             binding,
-        } => apply_seat_bound(table, spec, seat_id, role, binding),
+            labels,
+        } => apply_seat_bound(table, spec, (seat_id, role), (binding, labels)),
         Fact::SeatClosed { seat_id } => apply_seat_closed(table, seat_id),
         Fact::RoleAvailabilityChanged {
             role, available, ..
@@ -220,7 +222,9 @@ pub(super) fn apply_t5a_fact(
             table.role_availability.insert(role.clone(), *available);
             Ok(())
         }
-        Fact::AnswerRecorded { .. } => apply_answer_recorded(table, spec, fact, validators),
+        Fact::AnswerRecorded { .. } => {
+            apply_answer_recorded(table, spec, (fact, fact_id), validators)
+        }
         Fact::AuthorizationRecorded { .. } => apply_auth_recorded(table, spec, fact),
         Fact::MessageRecorded { .. } => apply_message_recorded(table, spec, fact, validators),
         Fact::BoundLimitReached { .. } => apply_bound_limit(table, spec, fact),
@@ -239,9 +243,8 @@ pub(super) fn apply_t5a_fact(
 fn apply_seat_bound(
     table: &mut CaseTable,
     spec: &CasesSpec,
-    seat_id: &SeatId,
-    role: &RoleName,
-    binding: &SeatBinding,
+    (seat_id, role): (&SeatId, &RoleName),
+    (binding, labels): (&SeatBinding, &SeatLabels),
 ) -> Result<(), ReplayError> {
     if table.seats.contains_key(seat_id) {
         return Err(ReplayError::DuplicateSeat {
@@ -255,12 +258,11 @@ fn apply_seat_bound(
             case_id: case_id.as_str().to_owned(),
         });
     }
-    let validated = ValidatedSeatBinding::new(role, binding.clone(), spec).map_err(|err| {
-        ReplayError::InvalidSeat {
+    let validated = ValidatedSeatBinding::new(role, binding.clone(), labels.clone(), spec)
+        .map_err(|err| ReplayError::InvalidSeat {
             seat_id: seat_id.as_str().to_owned(),
             reason: err.to_string(),
-        }
-    })?;
+        })?;
     table.seats.insert(
         seat_id.clone(),
         SeatRecord::new(seat_id.clone(), role.clone(), validated),
@@ -302,7 +304,7 @@ fn require_eligible_seat<'a>(
 fn apply_answer_recorded(
     table: &mut CaseTable,
     spec: &CasesSpec,
-    fact: &Fact,
+    (fact, fact_id): (&Fact, &FactId),
     validators: &ValidatorRegistry,
 ) -> Result<(), ReplayError> {
     let Fact::AnswerRecorded {
@@ -337,13 +339,18 @@ fn apply_answer_recorded(
     if table.batch_answers.contains_key(case_id) {
         return Err(inv_ans(case_id, "duplicate unconsumed answer in batch"));
     }
+    let labels = eligible.labels().clone();
     table.batch_answers.insert(
         case_id.clone(),
         BatchAnswer {
-            seat_id: seat_id.clone(),
-            role: role.clone(),
-            shape: shape.clone(),
-            payload: payload.clone(),
+            fact: fact_id.clone(),
+            evidence: AnswerEvidence {
+                seat_id: seat_id.clone(),
+                role: role.clone(),
+                labels,
+                shape: shape.clone(),
+                payload: payload.clone(),
+            },
         },
     );
     Ok(())

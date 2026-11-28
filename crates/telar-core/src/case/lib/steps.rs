@@ -1,14 +1,15 @@
+use super::digest::digest_effects;
 use super::effects::{EffectContext, PendingEffect, recompute_step_effects, resolve_auth_class};
 use super::reducer::has_open_children;
 use super::{
-    BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable, ComputedHolds,
-    ExactCheckArgs, PendingBound, ReplayError, StepMove, impossible_step, join_display, proto_for,
-    require_pinned_case, resolve_args,
+    AnswerEvidence, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable,
+    ComputedHolds, ExactCheckArgs, PendingBound, ReplayError, StepMove, impossible_step,
+    join_display, proto_for, require_pinned_case, resolve_args,
 };
 use crate::protocol::{
     AdmittedRoleAnswerShape, AuthorizationTarget, BoundLimit, CaseId, CasesSpec, ChildrenCondition,
     DataMap, ExactJson, JsonInteger, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec,
-    RecordMode, RoleName, SchemaName, StateName, StepName, StepSpec, ValidatorRegistry,
+    RecordMode, RoleName, SchemaName, SeatLabel, StateName, StepName, StepSpec, ValidatorRegistry,
     validate_data_map,
 };
 use crate::trail::{
@@ -26,7 +27,7 @@ pub(super) struct UsedNeeds(pub u8);
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct NeedInputs<'a> {
-    pub answer: Option<&'a BatchAnswer>,
+    pub answer: Option<&'a AnswerEvidence>,
     pub auth: Option<&'a BatchAuthorization>,
     pub message: Option<&'a BatchMessage>,
     pub computed: Option<&'a ComputedHolds>,
@@ -167,6 +168,15 @@ pub(super) fn apply_data_recorded(
             case_id: case_id.as_str().to_owned(),
             message: join_display(errs),
         });
+    }
+    let digests = digest_effects(proto, (case_id, field), &rec.snapshot.data).map_err(|err| {
+        ReplayError::InvalidCaseData {
+            case_id: case_id.as_str().to_owned(),
+            message: err.to_string(),
+        }
+    })?;
+    for effect in digests.into_iter().rev() {
+        table.pending_effects.push_front(effect);
     }
     Ok(())
 }
@@ -359,7 +369,7 @@ pub(super) fn apply_step_taken_t5a(
 ) -> Result<(), ReplayError> {
     let (proto, step_spec) = verify_step_preconditions(table, spec, case_id, mv)?;
     let inputs = NeedInputs {
-        answer: table.batch_answers.get(case_id),
+        answer: table.batch_answers.get(case_id).map(|b| &b.evidence),
         auth: table.batch_authorizations.get(case_id),
         message: table.batch_messages.get(case_id),
         computed: None,
@@ -575,11 +585,11 @@ fn eval_need(
             roles,
             shape,
             variants,
-            ..
+            seat_label,
         } => Ok(eval_answer_need(
             (proto, step_from),
             inputs.answer,
-            (roles, shape, variants.as_deref()),
+            (roles, shape, variants.as_deref(), seat_label.as_ref()),
             used,
         )),
         NeedSpec::Authorization(target) => eval_auth_need(target, (case_id, inputs), rec, used),
@@ -624,12 +634,17 @@ fn eval_any_need(
     Ok(false)
 }
 
-type AnswerExpect<'a> = (&'a [RoleName], &'a SchemaName, Option<&'a [String]>);
+type AnswerExpect<'a> = (
+    &'a [RoleName],
+    &'a SchemaName,
+    Option<&'a [String]>,
+    Option<&'a SeatLabel>,
+);
 
 fn eval_answer_need(
     (proto, step_from): (&ProtocolSpec, &StateName),
-    answer: Option<&BatchAnswer>,
-    (roles, shape, variants): AnswerExpect<'_>,
+    answer: Option<&AnswerEvidence>,
+    (roles, shape, variants, seat_label): AnswerExpect<'_>,
     used: &mut UsedNeeds,
 ) -> bool {
     let Some(a) = answer else {
@@ -644,7 +659,8 @@ fn eval_answer_need(
             .and_then(ExactJson::as_str)
             .is_some_and(|t| vs.iter().any(|v| v == t))
     });
-    let ok = roles.contains(&a.role) && a.shape.as_schema() == Some(shape) && v_ok;
+    let label_ok = seat_label.is_none_or(|label| label.is_held_by(&a.labels));
+    let ok = roles.contains(&a.role) && a.shape.as_schema() == Some(shape) && v_ok && label_ok;
     if ok {
         used.0 |= USED_ANS;
     }

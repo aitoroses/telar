@@ -33,7 +33,7 @@ enum ReachableRole {
 pub(super) fn compute_case_debts(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
-    case_id: &CaseId,
+    (case_id, viewer): (&CaseId, Option<&SeatRecord>),
 ) -> Vec<OpenDebt> {
     let Some(rec) = table.cases.get(case_id) else {
         return Vec::new();
@@ -64,7 +64,7 @@ pub(super) fn compute_case_debts(
         if st != &rec.snapshot.state {
             continue;
         }
-        let variants = match reachable_role(proto, table, rec, role) {
+        let variants = match reachable_role(proto, (table, rec), (role, viewer)) {
             ReachableRole::Unreachable => continue,
             ReachableRole::CatchAll => None,
             ReachableRole::Variants(vs) => Some(vs),
@@ -85,9 +85,8 @@ pub(super) fn compute_case_debts(
 
 fn reachable_role(
     proto: &ProtocolSpec,
-    table: &CaseTable,
-    rec: &CaseRecord,
-    role: &RoleName,
+    (table, rec): (&CaseTable, &CaseRecord),
+    (role, viewer): (&RoleName, Option<&SeatRecord>),
 ) -> ReachableRole {
     let (mut reachable, mut catch_all, mut variants) = (false, false, BTreeSet::new());
     for step in proto.steps.iter().filter(|s| s.from == rec.snapshot.state) {
@@ -98,9 +97,11 @@ fn reachable_role(
             if let NeedSpec::Answer {
                 roles,
                 variants: vs,
+                seat_label,
                 ..
             } = need
                 && roles.contains(role)
+                && viewer.is_none_or(|seat| seat_label.as_ref().is_none_or(|l| seat.holds(l)))
             {
                 reachable = true;
                 match vs {
@@ -154,7 +155,7 @@ pub(super) fn compute_seat_debts(
         if seat_eligible_for_case(active, case_id, scope).is_none() {
             continue;
         }
-        for debt in compute_case_debts(artifacts, table, case_id) {
+        for debt in compute_case_debts(artifacts, table, (case_id, Some(active.record()))) {
             if &debt.role == active.role() {
                 out.push(debt);
             }

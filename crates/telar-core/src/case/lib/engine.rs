@@ -14,7 +14,8 @@ use crate::protocol::{
     NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName, StepName, ValidatorRegistry,
 };
 use crate::seat::{
-    SeatBinding, SeatError, SeatId, SeatPhase, SeatRecord, SeatView, ValidatedSeatBinding,
+    SeatBinding, SeatError, SeatId, SeatLabels, SeatPhase, SeatRecord, SeatView,
+    ValidatedSeatBinding,
 };
 use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, Fact, FactId,
@@ -97,6 +98,8 @@ pub enum EngineError {
     InvalidAnswerShape { reason: String },
     #[error("wrong role: {role}")]
     WrongRole { role: String },
+    #[error("seat {seat_id} does not hold the seat label {key} this answer needs")]
+    WrongSeatLabel { seat_id: String, key: String },
     #[error("bound reached on step {step} (limit {})", .limit.get())]
     BoundReached {
         step: String,
@@ -145,6 +148,7 @@ impl EngineError {
             Self::UnknownRole { .. } => "UNKNOWN_ROLE",
             Self::InvalidAnswerShape { .. } => "INVALID_ANSWER_SHAPE",
             Self::WrongRole { .. } => "WRONG_ROLE",
+            Self::WrongSeatLabel { .. } => "WRONG_SEAT_LABEL",
             Self::BoundReached { .. } => "BOUND_REACHED",
             Self::UnauthorizedClass { .. } => "UNAUTHORIZED_CLASS",
             Self::OpenChildrenRemain { .. } => "OPEN_CHILDREN_REMAIN",
@@ -281,7 +285,11 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     #[must_use]
     pub fn debts(&self, case_id: &CaseId) -> Vec<OpenDebt> {
-        compute_case_debts(self.reducer.artifacts(), self.reducer.table(), case_id)
+        compute_case_debts(
+            self.reducer.artifacts(),
+            self.reducer.table(),
+            (case_id, None),
+        )
     }
 
     #[must_use]
@@ -433,6 +441,15 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         role: RoleName,
         binding: SeatBinding,
     ) -> Result<BoundSeat, EngineError> {
+        self.bind_seat_with_labels(role, binding, SeatLabels::new())
+    }
+
+    pub fn bind_seat_with_labels(
+        &mut self,
+        role: RoleName,
+        binding: SeatBinding,
+        labels: SeatLabels,
+    ) -> Result<BoundSeat, EngineError> {
         if let SeatBinding::Case { case_id } = &binding
             && !self.reducer.table().cases.contains_key(case_id)
         {
@@ -440,21 +457,24 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                 case_id: case_id.as_str().to_owned(),
             });
         }
-        let validated =
-            ValidatedSeatBinding::new(&role, binding, self.spec.cases()).map_err(|e| match e {
+        let validated = ValidatedSeatBinding::new(&role, binding, labels, self.spec.cases())
+            .map_err(|e| match e {
                 SeatError::UnknownRole { role } => EngineError::UnknownRole { role },
-                SeatError::AllBindingRequiresAllView { .. } | SeatError::InvalidId { .. } => {
-                    EngineError::InvalidSeatBinding {
-                        reason: e.to_string(),
-                    }
-                }
+                SeatError::AllBindingRequiresAllView { .. }
+                | SeatError::InvalidId { .. }
+                | SeatError::UnknownLabel { .. }
+                | SeatError::LabelValueNotAdmitted { .. } => EngineError::InvalidSeatBinding {
+                    reason: e.to_string(),
+                },
             })?;
         let seat_id = SeatId::from_counter(self.next_seat);
         let mut staged = self.begin_batch();
+        let (binding, labels) = validated.into_parts();
         let fact = Fact::SeatBound {
             seat_id: seat_id.clone(),
             role,
-            binding: validated.into_inner(),
+            binding,
+            labels,
         };
         self.stage(&mut staged, "bind-seat", fact)?;
         let entries = self.commit_batch(staged)?;

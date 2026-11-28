@@ -41,11 +41,7 @@ pub(super) fn run_t5a_input(
 ) -> Option<StepResult> {
     match input {
         ScenarioInput::Open { .. } => Some(run_open_t5a(engine, input, aliases)),
-        ScenarioInput::BindSeat {
-            role,
-            binding,
-            alias,
-        } => Some(run_bind_seat(engine, role, binding, alias, aliases)),
+        ScenarioInput::BindSeat { .. } => Some(run_bind_seat(engine, input, aliases)),
         ScenarioInput::CloseSeat { seat_alias } => {
             Some(resolve_seat_alias(seat_alias, aliases).map_or_else(
                 || StepResult::custom_err("UNKNOWN_SEAT", format!("unbound seat {seat_alias}")),
@@ -133,11 +129,18 @@ fn run_open_t5a(
 
 fn run_bind_seat(
     engine: &mut Engine<SqliteTrailStore, ManualClock>,
-    role: &RoleName,
-    binding: &ScenarioSeatBinding,
-    alias: &str,
+    input: &ScenarioInput,
     aliases: &mut BTreeMap<String, String>,
 ) -> StepResult {
+    let ScenarioInput::BindSeat {
+        role,
+        binding,
+        labels,
+        alias,
+    } = input
+    else {
+        return StepResult::custom_err("INTERNAL", "not a bind-seat input");
+    };
     let resolved = match binding {
         ScenarioSeatBinding::Case { case_alias } => {
             let Some(case_id) = resolve_case_alias(case_alias, aliases) else {
@@ -150,7 +153,7 @@ fn run_bind_seat(
         },
         ScenarioSeatBinding::All => SeatBinding::All,
     };
-    match engine.bind_seat(role.clone(), resolved) {
+    match engine.bind_seat_with_labels(role.clone(), resolved, labels.clone()) {
         Ok(bound) => {
             aliases.insert(alias.to_owned(), bound.seat_id.as_str().to_owned());
             StepResult::ok(bound.entries)
@@ -334,6 +337,7 @@ fn match_seat_bind(
                 seat_id,
                 role: fr,
                 binding,
+                ..
             } = e.fact()
             else {
                 return None;

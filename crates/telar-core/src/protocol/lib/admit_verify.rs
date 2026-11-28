@@ -996,6 +996,14 @@ impl<'a, 'b> Verifier<'a, 'b> {
         {
             self.viol(ep, format!("record-data to {t:?} requires literal class"));
         }
+        if let Some(ManagedFieldSource::DigestOf(_)) = ctx
+            .proto
+            .engine_managed_fields
+            .get(t)
+            .map(|policy| &policy.source)
+        {
+            self.viol(ep, format!("record-data cannot write digestOf field {t:?}"));
+        }
         let Some(df) = ctx.data else { return };
         let tp = format!("{ep}.targetField");
         let Some(tf) = df.get(t) else {

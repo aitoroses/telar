@@ -1,4 +1,5 @@
 mod computed;
+mod digest;
 mod effects;
 mod engine;
 mod engine_ops;
@@ -22,14 +23,15 @@ use crate::protocol::{
     DataMap, JsonInteger, MessageKindName, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec,
     RoleName, StateName, StepName, StepSpec, ValidatorRegistry, cmp_data_map, validate_data_map,
 };
-use crate::seat::{SeatId, SeatRecord, SeatView};
+use crate::seat::{SeatId, SeatLabels, SeatRecord, SeatView};
 use crate::trail::{
-    AnswerShape, BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, Fact,
+    AnswerShape, BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, Fact, FactId,
     StepIndex, StoreError, StoredEntry, TrailError, TrailStore,
 };
 use crate::world::{CheckEvaluator, NoEvaluators};
 use core::cmp::Ordering;
 use core::fmt::Display;
+use core::ops::Deref;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
@@ -280,11 +282,25 @@ pub(super) struct PendingBound {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct BatchAnswer {
+pub(super) struct AnswerEvidence {
     pub seat_id: SeatId,
     pub role: RoleName,
+    pub labels: SeatLabels,
     pub shape: AnswerShape,
     pub payload: DataMap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BatchAnswer {
+    pub fact: FactId,
+    pub evidence: AnswerEvidence,
+}
+
+impl Deref for BatchAnswer {
+    type Target = AnswerEvidence;
+    fn deref(&self) -> &AnswerEvidence {
+        &self.evidence
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -571,14 +587,14 @@ pub(super) fn apply_entry_to_table(
         .ok_or_else(|| ReplayError::MissingSpecArtifact {
             cases_hash: spec_hash.as_str().to_owned(),
         })?;
-    apply_fact_to_table(artifacts, table, spec, entry.fact(), seams)
+    apply_fact_to_table(artifacts, table, spec, (entry.fact(), entry.id()), seams)
 }
 
 fn apply_fact_to_table(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
     spec: &CasesSpec,
-    fact: &Fact,
+    (fact, fact_id): (&Fact, &FactId),
     (validators, evaluators): Seams<'_>,
 ) -> Result<(), ReplayError> {
     match fact {
@@ -629,7 +645,7 @@ fn apply_fact_to_table(
         | Fact::CaseDataRecorded { .. }
         | Fact::BoundLimitReached { .. }
         | Fact::BoundResolved { .. }
-        | Fact::ChildEnded { .. } => apply_t5a_fact(table, spec, fact, validators),
+        | Fact::ChildEnded { .. } => apply_t5a_fact(table, spec, (fact, fact_id), validators),
     }
 }
 
@@ -1020,7 +1036,7 @@ fn build_replayed_world(reducer: &WorldReducer, entries: Vec<Entry>) -> Replayed
         .map(|cid| {
             (
                 cid.clone(),
-                compute_case_debts(&reducer.artifacts, &reducer.table, cid),
+                compute_case_debts(&reducer.artifacts, &reducer.table, (cid, None)),
             )
         })
         .collect();
