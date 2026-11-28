@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use telar_core::protocol::ValidatorRegistry;
     use telar_scenario::loader::load_scenario_from_str;
     use telar_scenario::matcher::{matches_subset, substitute_aliases};
@@ -39,7 +39,7 @@ mod tests {
         }]);
         let loaded =
             load_scenario_from_str(&serde_json::to_string(&scen).unwrap(), None, "").unwrap();
-        let reasons = preflight(&loaded, &ValidatorRegistry::new());
+        let reasons = preflight(&loaded, &ValidatorRegistry::new(), &BTreeSet::new());
         assert!(
             reasons.iter().any(|r| {
                 r.path == "spec.protocols.release.steps[0].needs[0].of[1].args.version"
@@ -55,7 +55,7 @@ mod tests {
         good["world"] = json!({ "checks": { "release.ci-green": { "default": true } } });
         let loaded =
             load_scenario_from_str(&serde_json::to_string(&good).unwrap(), None, "").unwrap();
-        let reasons = preflight(&loaded, &ValidatorRegistry::new());
+        let reasons = preflight(&loaded, &ValidatorRegistry::new(), &BTreeSet::new());
         assert!(reasons.iter().any(|r| r.feature == "world.checks"));
     }
 
