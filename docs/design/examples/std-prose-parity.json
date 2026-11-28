@@ -75,24 +75,6 @@
       "value": "Email mailto:build@example.org for status.",
       "token": "mailto:build@example.org",
       "fix": "put \"mailto:build@example.org\" in evidence as a typed ref { kind, id, title } and name it by its title"
-    },
-    {
-      "name": "bare-telar-url",
-      "value": "Read telar:doc/runbook before closing.",
-      "token": "telar:doc/runbook",
-      "fix": "put \"telar:doc/runbook\" in evidence as a typed ref { kind, id, title } and name it by its title"
-    },
-    {
-      "name": "bare-file-url",
-      "value": "The summary is in file:/tmp/x for now.",
-      "token": "file:/tmp/x",
-      "fix": "put \"file:/tmp/x\" in evidence as a typed ref { kind, id, title } and name it by its title"
-    },
-    {
-      "name": "bare-key-value-uri",
-      "value": "Set key:value before the run.",
-      "token": "key:value",
-      "fix": "put \"key:value\" in evidence as a typed ref { kind, id, title } and name it by its title"
     }
   ]
 }

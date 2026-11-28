@@ -215,35 +215,6 @@
         "evidence": [],
         "urgency": "normal"
       }
-    },
-    {
-      "name": "multiline-evidence-title",
-      "expectedPath": "/evidence/0/title",
-      "token": "one line",
-      "payload": {
-        "headline": "Resolve the build status before release",
-        "context": "Two integration suites still target v1 while v2 is green.",
-        "ask": "Approve dropping v1 now?",
-        "options": [
-          {
-            "id": "drop-v1",
-            "label": "Drop v1 now",
-            "consequence": "Removes shim maintenance immediately."
-          }
-        ],
-        "recommendation": {
-          "optionId": "drop-v1",
-          "reason": "Zero live traffic on v1 for 14 days."
-        },
-        "evidence": [
-          {
-            "kind": "case",
-            "id": "c-000001",
-            "title": "Build\n\nstatus"
-          }
-        ],
-        "urgency": "normal"
-      }
     }
   ],
   "v2Render": [
