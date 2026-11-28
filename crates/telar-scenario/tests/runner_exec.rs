@@ -120,7 +120,7 @@ mod tests {
                 .replace("\"version\":1", "\"version\":0.9999999999999999");
             let loaded = load_scenario_from_str(&ok, None, "").unwrap();
             assert_eq!(
-                run_loaded_scenario_in_memory(&loaded, ValidatorRegistry::new()),
+                run_loaded_scenario(&loaded, RunOptions::in_memory(ValidatorRegistry::new())),
                 ScenarioOutcome::Passed { steps_run: 1 }
             );
         }
