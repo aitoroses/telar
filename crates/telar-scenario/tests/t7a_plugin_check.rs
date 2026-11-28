@@ -120,7 +120,7 @@ mod tests {
             .unwrap();
         let err = replay(&files, "forged.sqlite").unwrap_err();
         assert!(
-            matches!(err, ReplayError::InvalidCheckMethod { .. }),
+            matches!(err, ReplayError::UnjustifiedTransition { .. }),
             "{err:?}"
         );
     }

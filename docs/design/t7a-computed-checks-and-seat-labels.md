@@ -80,14 +80,15 @@ pub struct SeatRecord { /* existing */ labels: BTreeMap<LabelKey, LabelValue> }
 
 // telar-core::trail, on the existing fact
 CheckObserved { case_id, check, args, ok, hint, method: CheckMethod }
-pub enum CheckMethod { Observed, Computed { evaluator: EvaluatorId, args_digest: Sha256 } }
+pub enum CheckMethod { Observed, Computed { evaluator: EvaluatorId } }
 ```
 
 Rules:
 
 - A world event for a `Computed` check is refused (`COMPUTED_CHECK_NOT_OBSERVABLE`). An `Observed` check is never evaluated. Admission decides the kind once.
 - After each batch, `advance_ready_steps` evaluates the computed checks of every step whose other needs hold. If two steps from one state can fire, the batch fails with `AMBIGUOUS_STEP`. The engine stages one `CheckObserved { method: Computed }` for each check of the step it takes.
-- Replay: a `Std` check is evaluated again and must give the same `holds`. A `Plugin` check is trusted from the trail once its `args_digest` matches the resolved arguments. This is T4a's rule for plugin answers.
+- Replay: a `Std` check is evaluated again and must give the same `holds`. A `Plugin` check is trusted from the trail when the case listens for its recorded arguments. A fact for other arguments is not listened for, so the step it would justify fails as `UnjustifiedTransition`.
+- One function, `select_step`, picks the next step live and checks at the end of each batch, at commit and on replay, that no step was left. At that check a `Std` check is evaluated again, a `Plugin` check with no recorded fact counts as not held, and a case that entered a deciding state in the batch must have taken an exit unless one is blocked. Each evaluator is called once per argument set in a batch, and a check a step names twice is recorded once.
 - The admission order of answers gains one refusal after `WRONG_ROLE`: `WRONG_SEAT_LABEL`.
 - `$seat` and `$cause` resolve from the batch's causal `AnswerRecorded`. Admission refuses either in a step with no answer need.
 - Check arguments stay `$field` and `$literal`: preflight still refuses `$answer` in a check (`need.check.answer-arg`), and so are `$seat` and `$cause`. An answer step's computed checks are evaluated at submission, on the case data before the answer; a check that does not hold refuses the answer with `UNSATISFIED_NEED`.
@@ -148,7 +149,7 @@ So T7a PR 4 proves alone, with no installation present. An installation proves i
 | Type | Invariant | Failure it rules out |
 |---|---|---|
 | `CheckKind` | Decided once at admission. `Computed` carries an `EvaluatorId` that is registered or reported unsupported | A comparison faked by a world event, or a world check evaluated in-process |
-| `CheckMethod::Computed { args_digest }` | The digest of the validated arguments the evaluator saw | A replay accepting a plugin's answer for different arguments |
+| `CheckMethod::Computed { evaluator }` | The evaluator that computed the check | A replay accepting a computed answer from an evaluator the spec does not name |
 | `SeatLabel` | Key and value admitted in `roles[r].seatLabels`. `ValidatedSeatBinding::new` checks the seat's labels the same way | A rung answered by a seat that does not sit on it, or a label typo that matches nothing |
 | `ArgValue::Seat`, `ArgValue::Cause` | Admitted only in effects of a step with an answer need | A `$seat` or `$cause` that resolves to nothing |
 | Deciding state (admission) | Exactly one exit holds after it is entered, or the batch fails | A judgment stranded when no policy outcome holds |
