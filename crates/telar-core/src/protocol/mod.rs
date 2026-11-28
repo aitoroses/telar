@@ -4,7 +4,7 @@ pub use self::lib::{
     AckDecl, ActionDecl, ActionId, AdmittedRoleAnswerShape, ArgValue, Audience,
     AuthorizationTarget, BoundByField, BoundKey, BoundLimit, BoundName, BoundSpec, CanonicalError,
     CaseId, CasesHash, CasesSpec, CheckDecl, CheckId, ChildrenCondition, ClassDecl, ClassName,
-    DataMap, DelegationDecl, EffectSpec, EffortLevel, EngineManagedFieldPolicy, ExactJson,
+    DataMap, DelegationDecl, EffectSpec, EffortLevel, EngineManagedFieldPolicy, ExactJson, FactId,
     FallbackSeatBinding, FieldInstruction, FieldProblem, FieldProblems, FieldSchema, HashError,
     HooksDecl, IdError, InstallationSpec, Instructions, JsonInteger, JsonNumber, JsonPointer,
     JsonSchemaError, Limits, LiteralValue, MaxLength, MessageDecl, MessageKindName, Namespace,

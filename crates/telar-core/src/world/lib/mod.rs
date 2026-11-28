@@ -1,3 +1,9 @@
+mod send_gate;
+
+pub use self::send_gate::{
+    AllowAll, CaseSummary, GateError, SeatSummary, SendGate, SendInput, SendSubject, SendVerdict,
+};
+
 use crate::protocol::CaseId;
 use thiserror::Error;
 

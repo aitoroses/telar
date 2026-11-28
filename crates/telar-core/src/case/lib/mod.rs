@@ -590,7 +590,9 @@ fn apply_fact_to_table(
         Fact::CaseCancelled { case_id, reason } => {
             apply_case_cancelled(table, spec, case_id, reason.as_str())
         }
-        Fact::ExtensionObserved(_) => Ok(()),
+        Fact::ExtensionObserved(_) | Fact::MessageDelivered(_) | Fact::MessageWithheld { .. } => {
+            Ok(())
+        }
         Fact::SeatBound { .. }
         | Fact::SeatClosed { .. }
         | Fact::RoleAvailabilityChanged { .. }

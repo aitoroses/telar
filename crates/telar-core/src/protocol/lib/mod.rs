@@ -12,7 +12,7 @@ mod template;
 
 pub use self::admit::spec_schema_value;
 pub use self::ids::{
-    ActionId, BoundName, CaseId, CasesHash, CheckId, ClassName, HashError, IdError,
+    ActionId, BoundName, CaseId, CasesHash, CheckId, ClassName, FactId, HashError, IdError,
     MessageKindName, Namespace, NamespacedName, NonEmptyString, ProtocolName, RoleName, RosterHash,
     SchemaName, Sha256Hex, SpecHash, StateName, StepName, ValidatorId, is_identifier,
 };

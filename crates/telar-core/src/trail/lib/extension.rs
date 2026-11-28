@@ -53,31 +53,36 @@ impl fmt::Display for StepIndex {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ExtensionPoint {
     Input(NamespacedName),
+    Hook(NamespacedName),
 }
 
 impl ExtensionPoint {
     pub fn parse(raw: &str) -> Result<Self, TrailError> {
-        let rest = raw.strip_prefix("input:").ok_or_else(|| {
-            malformed(
-                KIND,
-                format!("extension point {raw:?} must start with `input:`"),
-            )
-        })?;
-        let name = NamespacedName::new(rest).map_err(|err| malformed(KIND, err.to_string()))?;
-        Ok(Self::Input(name))
+        if let Some(rest) = raw.strip_prefix("input:") {
+            let name = NamespacedName::new(rest).map_err(|err| malformed(KIND, err.to_string()))?;
+            return Ok(Self::Input(name));
+        }
+        if let Some(rest) = raw.strip_prefix("hook:") {
+            let name = NamespacedName::new(rest).map_err(|err| malformed(KIND, err.to_string()))?;
+            return Ok(Self::Hook(name));
+        }
+        Err(malformed(
+            KIND,
+            format!("extension point {raw:?} must start with `input:` or `hook:`"),
+        ))
     }
 
     #[must_use]
     pub const fn namespace(&self) -> &Namespace {
         match self {
-            Self::Input(name) => name.namespace(),
+            Self::Input(name) | Self::Hook(name) => name.namespace(),
         }
     }
 
     #[must_use]
     pub const fn namespaced_name(&self) -> &NamespacedName {
         match self {
-            Self::Input(name) => name,
+            Self::Input(name) | Self::Hook(name) => name,
         }
     }
 }
@@ -86,6 +91,7 @@ impl fmt::Display for ExtensionPoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Input(name) => write!(f, "input:{name}"),
+            Self::Hook(name) => write!(f, "hook:{name}"),
         }
     }
 }
@@ -111,6 +117,15 @@ impl InputDigest {
             scenario_config.cloned().unwrap_or(Value::Null),
         );
         let canonical = canonicalize_json(&Value::Object(envelope))?;
+        let hash =
+            Sha256Hex::new(sha256_hex(&canonical)).map_err(|err| CanonicalError::Serialize {
+                message: err.to_string(),
+            })?;
+        Ok(Self(hash))
+    }
+
+    pub fn from_hook_args(args: &Value) -> Result<Self, CanonicalError> {
+        let canonical = canonicalize_json(args)?;
         let hash =
             Sha256Hex::new(sha256_hex(&canonical)).map_err(|err| CanonicalError::Serialize {
                 message: err.to_string(),
