@@ -3,7 +3,7 @@ use super::{
     OpenOrigin, TrailError, check_allowed_fields, malformed, opt_str, req_data_map, req_str,
 };
 use crate::protocol::{
-    BoundKey, BoundLimit, BoundName, CaseId, ClassName, MessageKindName, NonEmptyString,
+    BoundKey, BoundLimit, BoundName, CaseId, ClassName, DataMap, MessageKindName, NonEmptyString,
     ProtocolName, RecordMode, RoleName, StepName,
 };
 use crate::seat::{SeatBinding, SeatId};
@@ -14,42 +14,76 @@ use serde_json::{Map, Value, from_value, json};
 #[derive(Deserialize)]
 #[serde(tag = "_tag", deny_unknown_fields)]
 enum StoredBoundResolution {
-    Hold { rationale: String },
-    Abort { reason: String },
+    Hold { rationale: NonEmptyString },
+    Abort { reason: NonEmptyString },
 }
 
-fn req_id<'a, T, E: Display>(
-    obj: &'a Map<String, Value>,
-    key: &str,
-    f: impl FnOnce(&'a str) -> Result<T, E>,
-    k: &str,
-) -> Result<T, TrailError> {
-    f(req_str(obj, key, k)?).map_err(|err| malformed(k, err.to_string()))
-}
+#[derive(Clone, Copy)]
+struct Obj<'a>(&'a Map<String, Value>, &'a str);
 
-fn opt_id<'a, T, E: Display>(
-    obj: &'a Map<String, Value>,
-    key: &str,
-    f: impl FnOnce(&'a str) -> Result<T, E>,
-    k: &str,
-) -> Result<Option<T>, TrailError> {
-    opt_str(obj, key, k)?
-        .map(|s| f(s).map_err(|err| malformed(k, err.to_string())))
-        .transpose()
+impl<'a> Obj<'a> {
+    fn allow(self, keys: &[&str]) -> Result<(), TrailError> {
+        check_allowed_fields(self.0, keys, self.1)
+    }
+    fn str(self, key: &str) -> Result<&'a str, TrailError> {
+        req_str(self.0, key, self.1)
+    }
+    fn id<T, E: Display>(
+        self,
+        key: &str,
+        f: impl FnOnce(&'a str) -> Result<T, E>,
+    ) -> Result<T, TrailError> {
+        f(self.str(key)?).map_err(|e| malformed(self.1, e.to_string()))
+    }
+    fn opt<T, E: Display>(
+        self,
+        key: &str,
+        f: impl FnOnce(&'a str) -> Result<T, E>,
+    ) -> Result<Option<T>, TrailError> {
+        opt_str(self.0, key, self.1)?
+            .map(|s| f(s).map_err(|e| malformed(self.1, e.to_string())))
+            .transpose()
+    }
+    fn obj(self, key: &str) -> Result<Self, TrailError> {
+        let m = self.0.get(key).and_then(Value::as_object);
+        m.map(|v| Self(v, self.1))
+            .ok_or_else(|| malformed(self.1, format!("missing object field {key}")))
+    }
+    fn map(self, key: &str) -> Result<DataMap, TrailError> {
+        req_data_map(self.0, key, self.1)
+    }
+    fn pick<T: Copy>(self, key: &str, pairs: &[(&str, T)]) -> Result<T, TrailError> {
+        let s = self.str(key)?;
+        pairs
+            .iter()
+            .find_map(|&(k, v)| (k == s).then_some(v))
+            .ok_or_else(|| malformed(self.1, format!("unknown {key} {s:?}")))
+    }
+    fn kind_id<T, E: Display>(
+        self,
+        key: &str,
+        f: impl FnOnce(&'a str) -> Result<T, E>,
+    ) -> Result<T, TrailError> {
+        self.allow(&["kind", key])?;
+        self.id(key, f)
+    }
+    fn bound_key(self) -> Result<BoundKey, TrailError> {
+        let b = self.obj("bound")?;
+        match b.str("kind")? {
+            "inline" => Ok(BoundKey::Inline(b.kind_id("step", StepName::new)?)),
+            "shared" => Ok(BoundKey::Shared(b.kind_id("name", BoundName::new)?)),
+            other => Err(malformed(self.1, format!("unknown bound kind {other:?}"))),
+        }
+    }
 }
 
 pub(super) fn parse_bound_resolution(value: &Value) -> Result<BoundResolution, TrailError> {
-    const K: &str = "bound-resolution";
     let raw: StoredBoundResolution =
-        from_value(value.clone()).map_err(|e| malformed(K, e.to_string()))?;
-    match raw {
-        StoredBoundResolution::Hold { rationale } => Ok(BoundResolution::Hold {
-            rationale: NonEmptyString::new(rationale).map_err(|e| malformed(K, e.to_string()))?,
-        }),
-        StoredBoundResolution::Abort { reason } => Ok(BoundResolution::Abort {
-            reason: NonEmptyString::new(reason).map_err(|e| malformed(K, e.to_string()))?,
-        }),
-    }
+        from_value(value.clone()).map_err(|e| malformed("bound-resolution", e.to_string()))?;
+    Ok(match raw {
+        StoredBoundResolution::Hold { rationale } => BoundResolution::Hold { rationale },
+        StoredBoundResolution::Abort { reason } => BoundResolution::Abort { reason },
+    })
 }
 
 pub(super) fn parse_open_origin(
@@ -60,23 +94,24 @@ pub(super) fn parse_open_origin(
     let Some(val) = raw else {
         return Ok(OpenOrigin::External);
     };
-    let obj = val
+    let o = val
         .as_object()
+        .map(|m| Obj(m, K))
         .ok_or_else(|| malformed(K, "origin must be an object"))?;
-    match req_str(obj, "kind", K)? {
+    match o.str("kind")? {
         "external" => {
-            check_allowed_fields(obj, &["kind"], K)?;
+            o.allow(&["kind"])?;
             Ok(OpenOrigin::External)
         }
         "child-effect" => {
-            check_allowed_fields(obj, &["kind", "parent_case_id", "parent_step"], K)?;
-            let pid = req_id(obj, "parent_case_id", CaseId::new, K)?;
+            o.allow(&["kind", "parent_case_id", "parent_step"])?;
+            let pid = o.id("parent_case_id", CaseId::new)?;
             if parent != Some(&pid) {
                 return Err(malformed(K, "child-effect origin must match parent"));
             }
             Ok(OpenOrigin::ChildEffect {
                 parent_case_id: pid,
-                parent_step: req_id(obj, "parent_step", StepName::new, K)?,
+                parent_step: o.id("parent_step", StepName::new)?,
             })
         }
         other => Err(malformed(K, format!("unknown origin kind {other:?}"))),
@@ -84,245 +119,173 @@ pub(super) fn parse_open_origin(
 }
 
 pub(super) fn parse_t5a_fact(kind: &str, obj: &Map<String, Value>) -> Result<Fact, TrailError> {
+    let o = Obj(obj, kind);
     match kind {
-        "seat-bound" => parse_seat_bound(obj),
+        "seat-bound" => parse_seat_bound(o),
         "seat-closed" => {
-            check_allowed_fields(obj, &["seat_id"], kind)?;
+            o.allow(&["seat_id"])?;
             Ok(Fact::SeatClosed {
-                seat_id: req_id(obj, "seat_id", SeatId::new, kind)?,
+                seat_id: o.id("seat_id", SeatId::new)?,
             })
         }
         "role-availability-changed" => {
-            check_allowed_fields(obj, &["role", "available", "reason"], kind)?;
+            o.allow(&["role", "available", "reason"])?;
             let available = obj
                 .get("available")
                 .and_then(Value::as_bool)
                 .ok_or_else(|| malformed(kind, "missing bool available"))?;
             Ok(Fact::RoleAvailabilityChanged {
-                role: req_id(obj, "role", RoleName::new, kind)?,
+                role: o.id("role", RoleName::new)?,
                 available,
-                reason: opt_id(obj, "reason", NonEmptyString::new, kind)?,
+                reason: o.opt("reason", NonEmptyString::new)?,
             })
         }
         "answer-recorded" => {
-            check_allowed_fields(
-                obj,
-                &["case_id", "seat_id", "role", "shape", "payload"],
-                kind,
-            )?;
+            o.allow(&["case_id", "seat_id", "role", "shape", "payload"])?;
             Ok(Fact::AnswerRecorded {
-                case_id: req_id(obj, "case_id", CaseId::new, kind)?,
-                seat_id: req_id(obj, "seat_id", SeatId::new, kind)?,
-                role: req_id(obj, "role", RoleName::new, kind)?,
-                shape: AnswerShape::parse(req_str(obj, "shape", kind)?)?,
-                payload: req_data_map(obj, "payload", kind)?,
+                case_id: o.id("case_id", CaseId::new)?,
+                seat_id: o.id("seat_id", SeatId::new)?,
+                role: o.id("role", RoleName::new)?,
+                shape: AnswerShape::parse(o.str("shape")?)?,
+                payload: o.map("payload")?,
             })
         }
-        "authorization-recorded" => parse_auth_recorded(obj),
-        "message-recorded" => parse_message_recorded(obj),
-        "case-data-recorded" | "bound-limit-reached" | "bound-resolved" | "child-ended" => {
-            parse_t5a_more(kind, obj)
+        "authorization-recorded" => {
+            o.allow(&["case_id", "class", "by_seat", "by_role", "on_behalf_of"])?;
+            Ok(Fact::AuthorizationRecorded {
+                case_id: o.id("case_id", CaseId::new)?,
+                class: o.id("class", ClassName::new)?,
+                by_seat: o.id("by_seat", SeatId::new)?,
+                by_role: o.id("by_role", RoleName::new)?,
+                on_behalf_of: o.opt("on_behalf_of", RoleName::new)?,
+            })
         }
+        "message-recorded" => parse_message(o),
+        "case-data-recorded" => parse_case_data(o),
+        "bound-limit-reached" => parse_bound_limit(o),
+        "bound-resolved" => parse_bound_resolved(o),
+        "child-ended" => parse_child_ended(o),
         other => Err(TrailError::UnknownFactKind {
             kind: other.to_owned(),
         }),
     }
 }
 
-fn parse_auth_recorded(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
-    const K: &str = "authorization-recorded";
-    check_allowed_fields(
-        obj,
-        &["case_id", "class", "by_seat", "by_role", "on_behalf_of"],
-        K,
-    )?;
-    Ok(Fact::AuthorizationRecorded {
-        case_id: req_id(obj, "case_id", CaseId::new, K)?,
-        class: req_id(obj, "class", ClassName::new, K)?,
-        by_seat: req_id(obj, "by_seat", SeatId::new, K)?,
-        by_role: req_id(obj, "by_role", RoleName::new, K)?,
-        on_behalf_of: opt_id(obj, "on_behalf_of", RoleName::new, K)?,
-    })
-}
-
-fn parse_seat_bound(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
-    const K: &str = "seat-bound";
-    check_allowed_fields(obj, &["seat_id", "role", "binding"], K)?;
-    let b = obj
-        .get("binding")
-        .and_then(Value::as_object)
-        .ok_or_else(|| malformed(K, "missing object field binding"))?;
-    let binding = match req_str(b, "kind", K)? {
-        "case" => {
-            check_allowed_fields(b, &["kind", "case_id"], K)?;
-            SeatBinding::Case {
-                case_id: req_id(b, "case_id", CaseId::new, K)?,
-            }
-        }
-        "scope" => {
-            check_allowed_fields(b, &["kind", "scope"], K)?;
-            SeatBinding::Scope {
-                scope: req_id(b, "scope", NonEmptyString::new, K)?,
-            }
-        }
+fn parse_seat_bound(o: Obj<'_>) -> Result<Fact, TrailError> {
+    o.allow(&["seat_id", "role", "binding"])?;
+    let b = o.obj("binding")?;
+    let binding = match b.str("kind")? {
+        "case" => SeatBinding::Case {
+            case_id: b.kind_id("case_id", CaseId::new)?,
+        },
+        "scope" => SeatBinding::Scope {
+            scope: b.kind_id("scope", NonEmptyString::new)?,
+        },
         "all" => {
-            check_allowed_fields(b, &["kind"], K)?;
+            b.allow(&["kind"])?;
             SeatBinding::All
         }
-        other => return Err(malformed(K, format!("unknown binding kind {other:?}"))),
+        other => return Err(malformed(o.1, format!("unknown binding kind {other:?}"))),
     };
     Ok(Fact::SeatBound {
-        seat_id: req_id(obj, "seat_id", SeatId::new, K)?,
-        role: req_id(obj, "role", RoleName::new, K)?,
+        seat_id: o.id("seat_id", SeatId::new)?,
+        role: o.id("role", RoleName::new)?,
         binding,
     })
 }
 
-fn parse_message_recorded(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
-    const K: &str = "message-recorded";
-    check_allowed_fields(
-        obj,
-        &[
-            "case_id",
-            "origin",
-            "from_role",
-            "to_role",
-            "message_kind",
-            "payload",
-            "rendered",
-        ],
-        K,
-    )?;
-    let o = obj
-        .get("origin")
-        .and_then(Value::as_object)
-        .ok_or_else(|| malformed(K, "missing object field origin"))?;
-    let origin = match req_str(o, "kind", K)? {
-        "direct-seat" => {
-            check_allowed_fields(o, &["kind", "from_seat"], K)?;
-            MessageOrigin::DirectSeat {
-                from_seat: req_id(o, "from_seat", SeatId::new, K)?,
-            }
-        }
-        "step-effect" => {
-            check_allowed_fields(o, &["kind", "step"], K)?;
-            MessageOrigin::StepEffect {
-                step: req_id(o, "step", StepName::new, K)?,
-            }
-        }
-        other => return Err(malformed(K, format!("unknown message origin {other:?}"))),
+fn parse_message(o: Obj<'_>) -> Result<Fact, TrailError> {
+    let ks = [
+        "case_id",
+        "origin",
+        "from_role",
+        "to_role",
+        "message_kind",
+        "payload",
+        "rendered",
+    ];
+    o.allow(&ks)?;
+    let orig = o.obj("origin")?;
+    let origin = match orig.str("kind")? {
+        "direct-seat" => MessageOrigin::DirectSeat {
+            from_seat: orig.kind_id("from_seat", SeatId::new)?,
+        },
+        "step-effect" => MessageOrigin::StepEffect {
+            step: orig.kind_id("step", StepName::new)?,
+        },
+        other => return Err(malformed(o.1, format!("unknown message origin {other:?}"))),
     };
     Ok(Fact::MessageRecorded {
-        case_id: req_id(obj, "case_id", CaseId::new, K)?,
+        case_id: o.id("case_id", CaseId::new)?,
         origin,
-        from_role: opt_id(obj, "from_role", RoleName::new, K)?,
-        to_role: req_id(obj, "to_role", RoleName::new, K)?,
-        message_kind: req_id(obj, "message_kind", MessageKindName::new, K)?,
-        payload: req_data_map(obj, "payload", K)?,
-        rendered: req_str(obj, "rendered", K)?.to_owned(),
+        from_role: o.opt("from_role", RoleName::new)?,
+        to_role: o.id("to_role", RoleName::new)?,
+        message_kind: o.id("message_kind", MessageKindName::new)?,
+        payload: o.map("payload")?,
+        rendered: o.str("rendered")?.to_owned(),
     })
 }
 
-fn parse_bound_key(obj: &Map<String, Value>, k: &str) -> Result<BoundKey, TrailError> {
-    let b = obj
-        .get("bound")
-        .and_then(Value::as_object)
-        .ok_or_else(|| malformed(k, "missing object field bound"))?;
-    match req_str(b, "kind", k)? {
-        "inline" => {
-            check_allowed_fields(b, &["kind", "step"], k)?;
-            Ok(BoundKey::Inline(req_id(b, "step", StepName::new, k)?))
-        }
-        "shared" => {
-            check_allowed_fields(b, &["kind", "name"], k)?;
-            Ok(BoundKey::Shared(req_id(b, "name", BoundName::new, k)?))
-        }
-        other => Err(malformed(k, format!("unknown bound kind {other:?}"))),
+fn parse_case_data(o: Obj<'_>) -> Result<Fact, TrailError> {
+    o.allow(&["case_id", "field", "mode", "value"])?;
+    let field = o.str("field")?;
+    if field.is_empty() {
+        return Err(malformed(o.1, "field must not be empty"));
     }
+    let pairs = &[("set", RecordMode::Set), ("append", RecordMode::Append)];
+    let value =
+        o.0.get("value")
+            .cloned()
+            .ok_or_else(|| malformed(o.1, "missing value"))?;
+    Ok(Fact::CaseDataRecorded {
+        case_id: o.id("case_id", CaseId::new)?,
+        field: field.to_owned(),
+        mode: o.pick("mode", pairs)?,
+        value,
+    })
 }
 
-fn parse_t5a_more(kind: &str, obj: &Map<String, Value>) -> Result<Fact, TrailError> {
-    match kind {
-        "case-data-recorded" => {
-            check_allowed_fields(obj, &["case_id", "field", "mode", "value"], kind)?;
-            let field = req_str(obj, "field", kind)?;
-            if field.is_empty() {
-                return Err(malformed(kind, "field must not be empty"));
-            }
-            let mode = match req_str(obj, "mode", kind)? {
-                "set" => RecordMode::Set,
-                "append" => RecordMode::Append,
-                other => return Err(malformed(kind, format!("unknown mode {other:?}"))),
-            };
-            let value = obj
-                .get("value")
-                .cloned()
-                .ok_or_else(|| malformed(kind, "missing value"))?;
-            Ok(Fact::CaseDataRecorded {
-                case_id: req_id(obj, "case_id", CaseId::new, kind)?,
-                field: field.to_owned(),
-                mode,
-                value,
-            })
-        }
-        "bound-limit-reached" => {
-            check_allowed_fields(
-                obj,
-                &["case_id", "bound", "step", "limit", "owner_role"],
-                kind,
-            )?;
-            let limit = obj
-                .get("limit")
-                .and_then(Value::as_u64)
-                .and_then(BoundLimit::new)
-                .ok_or_else(|| malformed(kind, "limit must be a positive safe integer"))?;
-            Ok(Fact::BoundLimitReached {
-                case_id: req_id(obj, "case_id", CaseId::new, kind)?,
-                bound: parse_bound_key(obj, kind)?,
-                step: req_id(obj, "step", StepName::new, kind)?,
-                limit,
-                owner_role: req_id(obj, "owner_role", RoleName::new, kind)?,
-            })
-        }
-        "bound-resolved" => parse_bound_resolved(obj),
-        _ => parse_child_ended(obj),
-    }
+fn parse_bound_limit(o: Obj<'_>) -> Result<Fact, TrailError> {
+    o.allow(&["case_id", "bound", "step", "limit", "owner_role"])?;
+    let limit =
+        o.0.get("limit")
+            .and_then(Value::as_u64)
+            .and_then(BoundLimit::new);
+    Ok(Fact::BoundLimitReached {
+        case_id: o.id("case_id", CaseId::new)?,
+        bound: o.bound_key()?,
+        step: o.id("step", StepName::new)?,
+        limit: limit.ok_or_else(|| malformed(o.1, "limit must be a positive safe integer"))?,
+        owner_role: o.id("owner_role", RoleName::new)?,
+    })
 }
 
-fn parse_bound_resolved(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
-    const K: &str = "bound-resolved";
-    check_allowed_fields(obj, &["case_id", "bound", "step", "resolution", "note"], K)?;
-    let resolution = match req_str(obj, "resolution", K)? {
-        "hold" => BoundResolutionKind::Hold,
-        "abort" => BoundResolutionKind::Abort,
-        other => return Err(malformed(K, format!("unknown resolution {other:?}"))),
-    };
+fn parse_bound_resolved(o: Obj<'_>) -> Result<Fact, TrailError> {
+    o.allow(&["case_id", "bound", "step", "resolution", "note"])?;
+    let p = &[
+        ("hold", BoundResolutionKind::Hold),
+        ("abort", BoundResolutionKind::Abort),
+    ];
     Ok(Fact::BoundResolved {
-        case_id: req_id(obj, "case_id", CaseId::new, K)?,
-        bound: parse_bound_key(obj, K)?,
-        step: req_id(obj, "step", StepName::new, K)?,
-        resolution,
-        note: req_id(obj, "note", NonEmptyString::new, K)?,
+        case_id: o.id("case_id", CaseId::new)?,
+        bound: o.bound_key()?,
+        step: o.id("step", StepName::new)?,
+        resolution: o.pick("resolution", p)?,
+        note: o.id("note", NonEmptyString::new)?,
     })
 }
 
-fn parse_child_ended(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
-    const K: &str = "child-ended";
-    check_allowed_fields(
-        obj,
-        &["parent_case_id", "child_case_id", "protocol", "outcome"],
-        K,
-    )?;
-    let outcome = match req_str(obj, "outcome", K)? {
-        "closed" => ChildEndOutcome::Closed,
-        "cancelled" => ChildEndOutcome::Cancelled,
-        other => return Err(malformed(K, format!("unknown outcome {other:?}"))),
-    };
+fn parse_child_ended(o: Obj<'_>) -> Result<Fact, TrailError> {
+    o.allow(&["parent_case_id", "child_case_id", "protocol", "outcome"])?;
+    let pairs = &[
+        ("closed", ChildEndOutcome::Closed),
+        ("cancelled", ChildEndOutcome::Cancelled),
+    ];
     Ok(Fact::ChildEnded {
-        parent_case_id: req_id(obj, "parent_case_id", CaseId::new, K)?,
-        child_case_id: req_id(obj, "child_case_id", CaseId::new, K)?,
-        protocol: req_id(obj, "protocol", ProtocolName::new, K)?,
-        outcome,
+        parent_case_id: o.id("parent_case_id", CaseId::new)?,
+        child_case_id: o.id("child_case_id", CaseId::new)?,
+        protocol: o.id("protocol", ProtocolName::new)?,
+        outcome: o.pick("outcome", pairs)?,
     })
 }
 
@@ -348,7 +311,35 @@ fn enc_binding(binding: &SeatBinding) -> Value {
     }
 }
 
-pub(super) fn encode_t5a_payload(fact: &Fact) -> Value {
+pub(super) fn encode_message(fact: &Fact) -> Value {
+    let Fact::MessageRecorded {
+        case_id,
+        origin,
+        from_role,
+        to_role,
+        message_kind,
+        payload,
+        rendered,
+    } = fact
+    else {
+        return Value::Null;
+    };
+    let orig = match origin {
+        MessageOrigin::DirectSeat { from_seat } => {
+            json!({ "kind": "direct-seat", "from_seat": from_seat.as_str() })
+        }
+        MessageOrigin::StepEffect { step } => {
+            json!({ "kind": "step-effect", "step": step.as_str() })
+        }
+    };
+    with_opt(
+        json!({ "case_id": case_id.as_str(), "origin": orig, "to_role": to_role.as_str(), "message_kind": message_kind.as_str(), "payload": payload, "rendered": rendered }),
+        "from_role",
+        from_role.as_ref().map(RoleName::as_str),
+    )
+}
+
+pub(super) fn encode_seat_or_decision(fact: &Fact) -> Value {
     match fact {
         Fact::SeatBound {
             seat_id,
@@ -373,114 +364,81 @@ pub(super) fn encode_t5a_payload(fact: &Fact) -> Value {
             role,
             shape,
             payload,
-        } => json!({
-            "case_id": case_id.as_str(), "seat_id": seat_id.as_str(),
-            "role": role.as_str(), "shape": shape.as_str(), "payload": payload,
-        }),
+        } => {
+            json!({ "case_id": case_id.as_str(), "seat_id": seat_id.as_str(), "role": role.as_str(), "shape": shape.as_str(), "payload": payload })
+        }
+        Fact::AuthorizationRecorded {
+            case_id,
+            class,
+            by_seat,
+            by_role,
+            on_behalf_of,
+        } => with_opt(
+            json!({ "case_id": case_id.as_str(), "class": class.as_str(), "by_seat": by_seat.as_str(), "by_role": by_role.as_str() }),
+            "on_behalf_of",
+            on_behalf_of.as_ref().map(RoleName::as_str),
+        ),
+        Fact::CaseOpened { .. }
+        | Fact::CheckObserved { .. }
+        | Fact::StepTaken { .. }
+        | Fact::CaseClosed { .. }
+        | Fact::CaseCancelled { .. }
+        | Fact::MessageRecorded { .. }
+        | Fact::CaseDataRecorded { .. }
+        | Fact::BoundLimitReached { .. }
+        | Fact::BoundResolved { .. }
+        | Fact::ChildEnded { .. } => Value::Null,
+    }
+}
+
+pub(super) fn encode_data_or_bound(fact: &Fact) -> Value {
+    match fact {
         Fact::CaseDataRecorded {
             case_id,
             field,
             mode,
             value,
+        } => json!({
+            "case_id": case_id.as_str(), "field": field,
+            "mode": match mode { RecordMode::Set => "set", RecordMode::Append => "append" },
+            "value": value,
+        }),
+        Fact::BoundLimitReached {
+            case_id,
+            bound,
+            step,
+            limit,
+            owner_role,
         } => {
-            let m = match mode {
-                RecordMode::Set => "set",
-                RecordMode::Append => "append",
-            };
-            json!({ "case_id": case_id.as_str(), "field": field, "mode": m, "value": value })
+            json!({ "case_id": case_id.as_str(), "bound": enc_bound(bound), "step": step.as_str(), "limit": limit.get(), "owner_role": owner_role.as_str() })
         }
-        Fact::AuthorizationRecorded { .. } | Fact::MessageRecorded { .. } => enc_auth_msg(fact),
-        Fact::BoundLimitReached { .. } | Fact::BoundResolved { .. } | Fact::ChildEnded { .. } => {
-            encode_tail_t5a(fact)
+        Fact::BoundResolved {
+            case_id,
+            bound,
+            step,
+            resolution,
+            note,
+        } => {
+            json!({ "case_id": case_id.as_str(), "bound": enc_bound(bound), "step": step.as_str(), "resolution": resolution.as_str(), "note": note.as_str() })
+        }
+        Fact::ChildEnded {
+            parent_case_id,
+            child_case_id,
+            protocol,
+            outcome,
+        } => {
+            json!({ "parent_case_id": parent_case_id.as_str(), "child_case_id": child_case_id.as_str(), "protocol": protocol.as_str(), "outcome": outcome.as_str() })
         }
         Fact::CaseOpened { .. }
         | Fact::CheckObserved { .. }
         | Fact::StepTaken { .. }
         | Fact::CaseClosed { .. }
-        | Fact::CaseCancelled { .. } => Value::Null,
+        | Fact::CaseCancelled { .. }
+        | Fact::SeatBound { .. }
+        | Fact::SeatClosed { .. }
+        | Fact::RoleAvailabilityChanged { .. }
+        | Fact::AnswerRecorded { .. }
+        | Fact::AuthorizationRecorded { .. }
+        | Fact::MessageRecorded { .. } => Value::Null,
     }
-}
-
-fn enc_auth_msg(fact: &Fact) -> Value {
-    if let Fact::AuthorizationRecorded {
-        case_id,
-        class,
-        by_seat,
-        by_role,
-        on_behalf_of,
-    } = fact
-    {
-        return with_opt(
-            json!({ "case_id": case_id.as_str(), "class": class.as_str(), "by_seat": by_seat.as_str(), "by_role": by_role.as_str() }),
-            "on_behalf_of",
-            on_behalf_of.as_ref().map(RoleName::as_str),
-        );
-    }
-    if let Fact::MessageRecorded {
-        case_id,
-        origin,
-        from_role,
-        to_role,
-        message_kind,
-        payload,
-        rendered,
-    } = fact
-    {
-        let o = match origin {
-            MessageOrigin::DirectSeat { from_seat } => {
-                json!({ "kind": "direct-seat", "from_seat": from_seat.as_str() })
-            }
-            MessageOrigin::StepEffect { step } => {
-                json!({ "kind": "step-effect", "step": step.as_str() })
-            }
-        };
-        return with_opt(
-            json!({ "case_id": case_id.as_str(), "origin": o, "to_role": to_role.as_str(), "message_kind": message_kind.as_str(), "payload": payload, "rendered": rendered }),
-            "from_role",
-            from_role.as_ref().map(RoleName::as_str),
-        );
-    }
-    Value::Null
-}
-
-fn encode_tail_t5a(fact: &Fact) -> Value {
-    if let Fact::BoundLimitReached {
-        case_id,
-        bound,
-        step,
-        limit,
-        owner_role,
-    } = fact
-    {
-        return json!({
-            "case_id": case_id.as_str(), "bound": enc_bound(bound),
-            "step": step.as_str(), "limit": limit.get(), "owner_role": owner_role.as_str(),
-        });
-    }
-    if let Fact::BoundResolved {
-        case_id,
-        bound,
-        step,
-        resolution,
-        note,
-    } = fact
-    {
-        return json!({
-            "case_id": case_id.as_str(), "bound": enc_bound(bound),
-            "step": step.as_str(), "resolution": resolution.as_str(), "note": note.as_str(),
-        });
-    }
-    if let Fact::ChildEnded {
-        parent_case_id,
-        child_case_id,
-        protocol,
-        outcome,
-    } = fact
-    {
-        return json!({
-            "parent_case_id": parent_case_id.as_str(), "child_case_id": child_case_id.as_str(),
-            "protocol": protocol.as_str(), "outcome": outcome.as_str(),
-        });
-    }
-    Value::Null
 }

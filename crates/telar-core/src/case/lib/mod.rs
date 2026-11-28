@@ -22,7 +22,8 @@ use crate::protocol::{
 };
 use crate::seat::{SeatId, SeatRecord, SeatView};
 use crate::trail::{
-    AnswerShape, BatchId, Entry, Fact, StoreError, StoredEntry, TrailError, TrailStore,
+    AnswerShape, BatchId, ChildEndOutcome, Entry, Fact, StoreError, StoredEntry, TrailError,
+    TrailStore,
 };
 use core::fmt::Display;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -312,6 +313,8 @@ impl CaseRecord {
     }
 }
 
+pub(super) type PendingChildEnd = (CaseId, ProtocolName, ChildEndOutcome);
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct CaseTable {
     pub cases: BTreeMap<CaseId, CaseRecord>,
@@ -321,7 +324,8 @@ pub(super) struct CaseTable {
     pub batch_authorizations: BTreeMap<CaseId, BatchAuthorization>,
     pub batch_messages: BTreeMap<CaseId, BatchMessage>,
     pub pending_effects: VecDeque<PendingEffect>,
-    pub pending_aborts: BTreeSet<CaseId>,
+    pub pending_aborts: BTreeMap<CaseId, NonEmptyString>,
+    pub pending_child_ended: BTreeMap<CaseId, PendingChildEnd>,
 }
 
 #[derive(Debug, Default)]
@@ -397,47 +401,59 @@ impl WorldReducer {
     }
 
     pub(super) fn verify_batch_complete(&mut self, batch_id: &BatchId) -> Result<(), ReplayError> {
-        if !self.table.pending_effects.is_empty() {
-            return Err(ReplayError::IncompleteBatchPendingEffects {
-                batch_id: batch_id.as_str().to_owned(),
-            });
-        }
-        if let Some(cid) = self
-            .table
-            .batch_answers
-            .keys()
-            .chain(self.table.batch_authorizations.keys())
-            .next()
-        {
-            return Err(ReplayError::OrphanBatchEvidence {
-                batch_id: batch_id.as_str().to_owned(),
-                case_id: cid.as_str().to_owned(),
-            });
-        }
-        if let Some(cid) = self.table.pending_aborts.iter().next() {
+        verify_table_batch_complete(&self.artifacts, &mut self.table, batch_id)
+    }
+}
+
+pub(super) fn verify_table_batch_complete(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &mut CaseTable,
+    batch_id: &BatchId,
+) -> Result<(), ReplayError> {
+    if !table.pending_effects.is_empty() {
+        return Err(ReplayError::IncompleteBatchPendingEffects {
+            batch_id: batch_id.as_str().to_owned(),
+        });
+    }
+    if let Some(cid) = table
+        .batch_answers
+        .keys()
+        .chain(table.batch_authorizations.keys())
+        .next()
+    {
+        return Err(ReplayError::OrphanBatchEvidence {
+            batch_id: batch_id.as_str().to_owned(),
+            case_id: cid.as_str().to_owned(),
+        });
+    }
+    if let Some(cid) = table
+        .pending_aborts
+        .keys()
+        .chain(table.pending_child_ended.keys())
+        .next()
+    {
+        return Err(ReplayError::IncompleteBatch {
+            batch_id: batch_id.as_str().to_owned(),
+            case_id: cid.as_str().to_owned(),
+        });
+    }
+    for (id, rec) in &table.cases {
+        if rec.snapshot.phase == CasePhase::FinalPendingEffects {
             return Err(ReplayError::IncompleteBatch {
                 batch_id: batch_id.as_str().to_owned(),
-                case_id: cid.as_str().to_owned(),
+                case_id: id.as_str().to_owned(),
             });
         }
-        self.table.batch_messages.clear();
-        for (id, rec) in &self.table.cases {
-            if rec.snapshot.phase == CasePhase::FinalPendingEffects {
-                return Err(ReplayError::IncompleteBatch {
-                    batch_id: batch_id.as_str().to_owned(),
-                    case_id: id.as_str().to_owned(),
-                });
-            }
-            if let Some((_, step)) = find_enabled_step(&self.artifacts, &self.table, id) {
-                return Err(ReplayError::IncompleteBatchPendingStep {
-                    batch_id: batch_id.as_str().to_owned(),
-                    case_id: id.as_str().to_owned(),
-                    step: step.name.as_str().to_owned(),
-                });
-            }
+        if let Some((_, step)) = find_enabled_step(artifacts, table, id) {
+            return Err(ReplayError::IncompleteBatchPendingStep {
+                batch_id: batch_id.as_str().to_owned(),
+                case_id: id.as_str().to_owned(),
+                step: step.name.as_str().to_owned(),
+            });
         }
-        Ok(())
     }
+    table.batch_messages.clear();
+    Ok(())
 }
 
 pub(super) fn apply_entry_to_table(
@@ -452,17 +468,18 @@ pub(super) fn apply_entry_to_table(
         .ok_or_else(|| ReplayError::MissingSpecArtifact {
             cases_hash: spec_hash.as_str().to_owned(),
         })?;
-    apply_fact_to_table(table, spec, entry.fact(), validators)
+    apply_fact_to_table(artifacts, table, spec, entry.fact(), validators)
 }
 
 fn apply_fact_to_table(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
     spec: &CasesSpec,
     fact: &Fact,
     validators: &ValidatorRegistry,
 ) -> Result<(), ReplayError> {
     match fact {
-        Fact::CaseOpened { .. } => apply_open_t5a(table, spec, fact, validators),
+        Fact::CaseOpened { .. } => apply_open_t5a(artifacts, table, spec, fact, validators),
         Fact::CheckObserved {
             case_id,
             check,
@@ -603,6 +620,16 @@ fn apply_case_closed(
         });
     }
     record.snapshot.phase = CasePhase::Closed;
+    let parent_meta = record
+        .snapshot
+        .parent
+        .clone()
+        .map(|pid| (pid, record.snapshot.protocol.clone()));
+    if let Some((pid, proto_name)) = parent_meta {
+        table
+            .pending_child_ended
+            .insert(case_id.clone(), (pid, proto_name, ChildEndOutcome::Closed));
+    }
     Ok(())
 }
 
@@ -612,25 +639,48 @@ fn apply_case_cancelled(
     case_id: &CaseId,
     reason: &str,
 ) -> Result<(), ReplayError> {
+    let inv = |msg: String| ReplayError::InvalidCancel {
+        case_id: case_id.as_str().to_owned(),
+        reason: msg,
+    };
+    let has_open = table
+        .cases
+        .get(case_id)
+        .is_some_and(|r| has_open_children(table, r));
     let record = require_pinned_case(table, case_id, spec.cases_hash())?;
     if !matches!(
         record.snapshot.phase,
         CasePhase::Open | CasePhase::FinalPendingEffects
     ) {
-        let msg = format!(
+        return Err(inv(format!(
             "case is already in terminal phase {}",
             record.snapshot.phase.as_str()
-        );
-        return Err(ReplayError::InvalidCancel {
-            case_id: case_id.as_str().to_owned(),
-            reason: msg,
-        });
+        )));
     }
+    if has_open {
+        return Err(inv(String::from("open children remain")));
+    }
+    if let Some(expected) = table.pending_aborts.remove(case_id)
+        && expected.as_str() != reason
+    {
+        return Err(inv(format!(
+            "cancel reason {reason:?} disagrees with abort note {:?}",
+            expected.as_str()
+        )));
+    }
+    let Some(record) = table.cases.get_mut(case_id) else {
+        return Ok(());
+    };
     record.snapshot.phase = CasePhase::Cancelled;
     record.snapshot.cancel_reason = Some(reason.to_owned());
     record.observations.clear();
     record.pending_bound = None;
-    table.pending_aborts.remove(case_id);
+    if let Some(pid) = record.snapshot.parent.clone() {
+        let proto = record.snapshot.protocol.clone();
+        table
+            .pending_child_ended
+            .insert(case_id.clone(), (pid, proto, ChildEndOutcome::Cancelled));
+    }
     Ok(())
 }
 

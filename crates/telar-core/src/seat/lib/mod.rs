@@ -176,13 +176,6 @@ pub fn seat_eligible_for_case<'a>(
     ok.then_some(EligibleSeat(seat.record()))
 }
 
-#[must_use]
-pub fn is_seat_eligible(seat: &SeatRecord, case_id: &CaseId, case_scope: Option<&str>) -> bool {
-    seat.as_active()
-        .and_then(|active| seat_eligible_for_case(active, case_id, case_scope))
-        .is_some()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeatView {
     visible_cases: BTreeSet<CaseId>,
@@ -298,12 +291,18 @@ fn collect_lineage(
 mod tests {
     use super::{
         SeatBinding, SeatError, SeatId, SeatRecord, ValidatedSeatBinding, ViewCaseNode, ViewKind,
-        ViewPolicy, compute_seat_view, is_seat_eligible,
+        ViewPolicy, compute_seat_view, seat_eligible_for_case,
     };
     use crate::protocol::{
         CaseId, DataMap, InstallationSpec, NonEmptyString, ProtocolName, RoleName,
     };
     use std::collections::BTreeMap;
+
+    fn is_seat_eligible(seat: &SeatRecord, case_id: &CaseId, case_scope: Option<&str>) -> bool {
+        seat.as_active()
+            .and_then(|active| seat_eligible_for_case(active, case_id, case_scope))
+            .is_some()
+    }
 
     const SPEC_JSON: &str =
         include_str!("../../../../../docs/design/examples/t2-gated-check.spec.json");
