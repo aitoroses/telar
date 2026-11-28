@@ -28,7 +28,7 @@ mod tests {
     fn dm(entries: &[(&str, Value)]) -> DataMap {
         entries
             .iter()
-            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .map(|(k, v)| ((*k).to_owned(), parse_exact_json(&v.to_string()).unwrap()))
             .collect()
     }
 
@@ -187,7 +187,8 @@ mod tests {
         let spec_a = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
         let mut spec_b_val: Value = serde_json::from_str(GATED_SPEC_JSON).unwrap();
         spec_b_val["name"] = json!("check-gated-release-v2");
-        let spec_b = StoredInstallationSpec::from_value(spec_b_val)
+        let spec_b = StoredInstallationSpec::from_json_str(&spec_b_val.to_string())
+            .unwrap()
             .admit()
             .unwrap();
         let db = files.open_sqlite("multi.sqlite").unwrap();
@@ -279,6 +280,40 @@ mod tests {
         sql(r#""visit":1"#, r#""visit":0.99999999999999999"#);
         assert!(replay().is_err());
         sql(r#""visit":0.99999999999999999"#, r#""visit":1.0"#);
+        assert!(replay().is_ok());
+    }
+
+    #[test]
+    fn n4_sqlite_replay_rejects_near_integer_case_data_and_accepts_exact_exponent() {
+        let dir = scratch("store-exact-data").unwrap();
+        let files = files_power_for(&dir);
+        let int_spec = r#"{"format":"telar.spec/1","name":"int-replay","governedBy":"spec-change","schemas":{"d":{"kind":"struct","fields":{"count":{"schema":{"kind":"number","integer":true,"min":0}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"ci","args":{"count":{"$field":"count"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+        let spec = InstallationSpec::from_json(int_spec).unwrap();
+        let store = SqliteTrailStore::open_granted(files.open_sqlite("d.sqlite").unwrap()).unwrap();
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let mut eng = Engine::new(spec, store, clock, ValidatorRegistry::new()).unwrap();
+        eng.open_case(&ProtocolName::new("p").unwrap(), dm(&[("count", json!(1))]))
+            .unwrap();
+        drop(eng);
+        let sql = |from: &str, to: &str| {
+            let q = format!(
+                "DROP TRIGGER IF EXISTS facts_no_update; UPDATE facts SET payload = replace(payload, '{from}', '{to}') WHERE kind = 'case-opened';"
+            );
+            Connection::open(dir.join("d.sqlite"))
+                .unwrap()
+                .execute_batch(&q)
+                .unwrap();
+        };
+        let replay = || {
+            let ro = SqliteTrailStore::open_existing_granted(
+                files.open_existing_sqlite("d.sqlite").unwrap(),
+            )
+            .unwrap();
+            replay_from_store(&ro, &ValidatorRegistry::new())
+        };
+        sql(r#""count":1"#, r#""count":1.00000000000000001"#);
+        assert!(matches!(replay(), Err(ReplayError::InvalidCaseData { .. })));
+        sql(r#""count":1.00000000000000001"#, r#""count":10e-1"#);
         assert!(replay().is_ok());
     }
 }

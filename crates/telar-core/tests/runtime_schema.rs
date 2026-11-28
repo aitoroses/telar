@@ -1,10 +1,9 @@
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use telar_core::protocol::{
-        LiteralValue, SchemaName, StoredInstallationSpec, TypeSchema, ValidatorRegistry,
-        parse_strict_json, validate_value,
+        ExactJson, JsonNumber, LiteralValue, SchemaName, StoredInstallationSpec, TypeSchema,
+        ValidatorRegistry, parse_exact_json, parse_strict_json, validate_value,
     };
 
     const VECTORS_JSON: &str = include_str!("../../../docs/design/examples/t2-spec-vectors.json");
@@ -14,21 +13,30 @@ mod tests {
         for &(k, v) in extra {
             s["schemas"][k] = parse_strict_json(v).unwrap();
         }
-        StoredInstallationSpec::from_value(s)
+        StoredInstallationSpec::from_json_str(&s.to_string()).unwrap()
+    }
+
+    fn ex(raw: &str) -> ExactJson {
+        parse_exact_json(raw).unwrap()
     }
 
     #[test]
     fn runtime_data_vectors_and_ref_cycles_validate_cleanly() {
-        let vectors = parse_strict_json(VECTORS_JSON).unwrap();
+        let vectors = parse_exact_json(VECTORS_JSON).unwrap();
         let schemas = admit_with(&[]).admit().unwrap().cases().schemas().clone();
 
         let release_ref = TypeSchema::Ref(SchemaName::new("release-data").unwrap());
         let reg = ValidatorRegistry::new();
-        for entry in vectors["runtimeDataVectors"].as_array().unwrap() {
-            let errs = validate_value(&release_ref, &entry["data"], &schemas, &reg);
-            let want_ok = entry["expectOk"].as_bool().unwrap();
-            assert_eq!(errs.is_empty(), want_ok, "vector {:?}", entry["name"]);
-            if let Some(field) = entry.get("expectField").and_then(Value::as_str) {
+        for entry in vectors
+            .get("runtimeDataVectors")
+            .unwrap()
+            .as_array()
+            .unwrap()
+        {
+            let errs = validate_value(&release_ref, entry.get("data").unwrap(), &schemas, &reg);
+            let want_ok = entry.get("expectOk").unwrap().as_bool().unwrap();
+            assert_eq!(errs.is_empty(), want_ok, "vector {:?}", entry.get("name"));
+            if let Some(field) = entry.get("expectField").and_then(ExactJson::as_str) {
                 assert!(
                     errs.iter().any(|e| e.path == field),
                     "expected field {field}, got {errs:?}"
@@ -49,36 +57,45 @@ mod tests {
         let schemas = inst.cases().schemas().clone();
         let arr = schemas[&SchemaName::new("arr").unwrap()].clone();
         let reg = ValidatorRegistry::new();
-        assert_eq!(validate_value(&arr, &json!([]), &schemas, &reg).len(), 1);
-        assert_eq!(validate_value(&arr, &json!([1]), &schemas, &reg), vec![]);
+        assert_eq!(validate_value(&arr, &ex("[]"), &schemas, &reg).len(), 1);
+        assert_eq!(validate_value(&arr, &ex("[1]"), &schemas, &reg), vec![]);
 
         let branded_bool = schemas[&SchemaName::new("ready").unwrap()].clone();
         assert_eq!(
-            validate_value(&branded_bool, &json!(true), &schemas, &reg),
+            validate_value(&branded_bool, &ex("true"), &schemas, &reg),
             vec![]
         );
     }
 
     #[test]
-    fn f11_numeric_literal_validation_is_exact_on_finite_values() {
-        let schemas = BTreeMap::new();
-        let reg = ValidatorRegistry::new();
-        let zero = TypeSchema::Literal(LiteralValue::Number(0.0));
-        assert_eq!(validate_value(&zero, &json!(0), &schemas, &reg), vec![]);
-        assert_eq!(validate_value(&zero, &json!(-0.0), &schemas, &reg), vec![]);
-        assert_eq!(
-            validate_value(&zero, &json!(1e-17), &schemas, &reg).len(),
-            1
-        );
-
-        let one_half = TypeSchema::Literal(LiteralValue::Number(1.5));
-        assert_eq!(
-            validate_value(&one_half, &json!(1.5), &schemas, &reg),
-            vec![]
-        );
-        assert_eq!(
-            validate_value(&one_half, &json!(1.5 + f64::EPSILON), &schemas, &reg).len(),
-            1
-        );
+    fn f11_b1_n4_exact_integer_bound_and_literal_validation() {
+        let (schemas, reg) = (BTreeMap::new(), ValidatorRegistry::new());
+        let ok = |s: &TypeSchema, v: &str| validate_value(s, &ex(v), &schemas, &reg).is_empty();
+        let num = |s| JsonNumber::parse(s).unwrap();
+        let zero = TypeSchema::Literal(LiteralValue::Number(num("0.0")));
+        assert!(ok(&zero, "0") && ok(&zero, "-0.0") && !ok(&zero, "1e-17"));
+        let one = TypeSchema::Literal(LiteralValue::Number(num("1")));
+        assert!(ok(&one, "10e-1") && !ok(&one, "1.00000000000000001"));
+        let b_int = TypeSchema::Number {
+            brand: None,
+            integer: true,
+            min: Some(num("1")),
+            max: Some(num("9007199254740991")),
+        };
+        assert!(ok(&b_int, "10e-1") && ok(&b_int, "9007199254740991"));
+        for bad in [
+            "1.00000000000000001",
+            "0.99999999999999999",
+            "9007199254740992",
+        ] {
+            assert!(!ok(&b_int, bad), "{bad} should be rejected");
+        }
+        let b_flt = TypeSchema::Number {
+            brand: None,
+            integer: false,
+            min: Some(num("1")),
+            max: Some(num("1")),
+        };
+        assert!(!ok(&b_flt, "0.99999999999999999") && !ok(&b_flt, "1.00000000000000001"));
     }
 }
