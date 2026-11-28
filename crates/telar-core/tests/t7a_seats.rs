@@ -7,7 +7,7 @@ mod tests {
         StoredInstallationSpec, ValidatorRegistry, canonicalize_json, parse_exact_json, sha256_hex,
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatLabels};
-    use telar_core::world::ManualClock;
+    use telar_core::world::{ManualClock, NoEvaluators};
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"t7a-seats","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"answer":{"kind":"struct","fields":{"text":{"schema":{"kind":"ref","schema":"str"}}}},"open":{"kind":"struct","fields":{"input":{"schema":{"kind":"ref","schema":"str"}}}},"data":{"kind":"struct","fields":{"input":{"schema":{"kind":"ref","schema":"str"}},"inputHash":{"schema":{"kind":"ref","schema":"str"}},"who":{"schema":{"kind":"ref","schema":"str"},"optional":true},"role":{"schema":{"kind":"ref","schema":"str"},"optional":true},"causes":{"schema":{"kind":"array","item":{"kind":"ref","schema":"str"}},"optional":true}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all","seatLabels":{"rung":["cheap","strong"]}},"other":{"view":"all"}},"checks":{},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["asking","mid","done"],"start":"asking","final":["done"],"data":"data","openData":"open","engineManagedFields":{"inputHash":{"digestOf":"input","allowFromParentEffect":false}},"children":[],"steps":[{"name":"ask1","from":"asking","to":"mid","needs":[{"kind":"answer","roles":["lead"],"shape":"answer","seatLabel":{"key":"rung","values":["cheap"]}}],"then":[{"kind":"record-data","mode":"set","targetField":"who","value":{"$seat":"id"}},{"kind":"record-data","mode":"set","targetField":"role","value":{"$seat":"role"}},{"kind":"record-data","mode":"append","targetField":"causes","value":{"$cause":"fact"}}]},{"name":"ask2","from":"mid","to":"done","needs":[{"kind":"answer","roles":["lead"],"shape":"answer","seatLabel":{"key":"rung","values":["cheap","strong"]}}],"then":[{"kind":"record-data","mode":"append","targetField":"causes","value":{"$cause":"fact"}},{"kind":"record-data","mode":"set","targetField":"input","value":{"$answer":"text"}}]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
@@ -17,7 +17,14 @@ mod tests {
             .admit()
             .unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
-        Engine::new(spec, TestStore::default(), clock, ValidatorRegistry::new()).unwrap()
+        Engine::new(
+            spec,
+            TestStore::default(),
+            clock,
+            ValidatorRegistry::new(),
+            Box::new(NoEvaluators),
+        )
+        .unwrap()
     }
 
     fn dm(pairs: &[(&str, &str)]) -> DataMap {
