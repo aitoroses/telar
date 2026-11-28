@@ -511,16 +511,21 @@ impl CasesSpec {
         }
     }
 
-    pub(super) fn finalize_t5a(
+    pub(super) fn set_parsed_templates(
         &mut self,
         templates: BTreeMap<MessageKindName, ParsedTemplate>,
-        role_shapes: BTreeMap<ProtocolName, RoleAnswerShapeMap>,
     ) {
         for (mid, parsed) in templates {
             if let Some(msg) = self.messages.get_mut(&mid) {
                 msg.parsed_template = parsed;
             }
         }
+    }
+
+    pub(super) fn set_role_shapes(
+        &mut self,
+        role_shapes: BTreeMap<ProtocolName, RoleAnswerShapeMap>,
+    ) {
         for (pname, shapes) in role_shapes {
             if let Some(proto) = self.protocols.get_mut(&pname) {
                 proto.role_answer_shapes = shapes;

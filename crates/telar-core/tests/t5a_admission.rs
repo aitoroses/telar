@@ -26,6 +26,22 @@ mod tests {
         StoredInstallationSpec::from_value(s).admit().unwrap_err()
     }
 
+    fn set_c(sub: &str, val: Value, want: &str) {
+        let p = format!("/protocols/conv/{sub}");
+        let w = format!("protocols.conv.{want}");
+        assert!(admit_mut(&p, None, Some(val)).iter().any(|e| e.path == w));
+    }
+
+    fn del_c(sub: &str, key: &str, want: &str) {
+        let p = format!("/protocols/conv/{sub}");
+        let w = format!("protocols.conv.{want}");
+        assert!(admit_mut(&p, Some(key), None).iter().any(|e| e.path == w));
+    }
+
+    fn has_p(errs: &[SpecProblem], want: &str) {
+        assert!(errs.iter().any(|e| e.path == want), "{want}");
+    }
+
     #[test]
     fn valid_spec_admits_shapes_custom_tag_and_templates() {
         let spec = InstallationSpec::from_json(BASE).unwrap();
@@ -36,10 +52,8 @@ mod tests {
         );
         let rs = &conv.role_answer_shapes[&key];
         assert_eq!(rs.shape(), &SchemaName::new("talk-answer").unwrap());
-        assert_eq!(
-            rs.step_for_variant("Note"),
-            Some(&StepName::new("note").unwrap())
-        );
+        let note = StepName::new("note").unwrap();
+        assert_eq!(rs.step_for_variant("Note"), Some(&note));
         assert_eq!(rs.catch_all_step(), None);
         let msg = &spec.cases().messages()[&MessageKindName::new("ask").unwrap()];
         let data = BTreeMap::from([
@@ -47,161 +61,105 @@ mod tests {
             ("count".into(), json!(3)),
             ("meta".into(), json!({"outcome": "approve", "class": "ops"})),
         ]);
-        assert_eq!(
-            msg.parsed_template.render(&data).unwrap(),
-            r#"Need yes (#3): {"class":"ops","outcome":"approve"}"#
-        );
-
+        let r = msg.parsed_template.render(&data).unwrap();
+        assert_eq!(r, r#"Need yes (#3): {"class":"ops","outcome":"approve"}"#);
         let mut custom = parse_strict_json(BASE).unwrap();
         custom["schemas"]["talk-answer"] = parse_strict_json(CUSTOM_UNION).unwrap();
         custom["protocols"]["conv"]["steps"][2]["needs"][0]["variants"] = json!(["Hold"]);
         let adm = StoredInstallationSpec::from_value(custom).admit().unwrap();
-        let crs =
-            &adm.cases().protocols()[&ProtocolName::new("conv").unwrap()].role_answer_shapes[&key];
+        let p = &adm.cases().protocols()[&ProtocolName::new("conv").unwrap()];
+        let crs = &p.role_answer_shapes[&key];
         assert_eq!(crs.tag(), Some("kind"));
         let by_kind = BTreeMap::from([("kind".into(), json!("Hold"))]);
         let by_tag = BTreeMap::from([("_tag".into(), json!("Hold"))]);
-        assert_eq!(
-            crs.resolve_step(&by_kind),
-            Some(&StepName::new("close").unwrap())
-        );
+        let close = StepName::new("close").unwrap();
+        assert_eq!(crs.resolve_step(&by_kind), Some(&close));
         assert_eq!(crs.resolve_step(&by_tag), None);
     }
 
     #[test]
     fn negative_path_invariants_rejected() {
         let arr = json!({"schema":{"kind":"array","item":{"kind":"ref","schema":"str"}}});
-        let cp = |s: &str| format!("/protocols/conv/{s}");
-        let wp = |s: &str| format!("protocols.conv.{s}");
-        for (ptr, k, v, want) in [
-            (
-                "/schemas/open-data/fields".into(),
-                Some("notes"),
-                Some(arr),
-                wp("openData"),
-            ),
-            (
-                cp("engineManagedFields/notes/default"),
-                None,
-                Some(json!(42)),
-                wp("engineManagedFields.notes.default"),
-            ),
-            (
-                cp("predecessorField"),
-                None,
-                Some(json!("notes")),
-                wp("predecessorField"),
-            ),
-            (
-                cp("steps/2/needs"),
-                None,
-                Some(json!([{"kind":"bound-reached","step":"exchanges"}])),
-                wp("steps[2].needs[0].step"),
-            ),
-            (
-                cp("steps/1/then/0/dataMap"),
-                Some("summary"),
-                Some(json!({"$literal":"x"})),
-                wp("steps[1].then[0].dataMap.summary"),
-            ),
-            (
-                cp("steps/0/then/0/targetField"),
-                None,
-                Some(json!("area")),
-                wp("steps[0].then[0].targetField"),
-            ),
-        ] {
-            assert!(
-                admit_mut(&ptr, k, v).iter().any(|e| e.path == want),
-                "{want}"
-            );
-        }
+        let e = admit_mut("/schemas/open-data/fields", Some("notes"), Some(arr));
+        has_p(&e, "protocols.conv.openData");
+        let df = "engineManagedFields.notes.default";
+        set_c("engineManagedFields/notes/default", json!(42), df);
+        set_c("predecessorField", json!("notes"), "predecessorField");
+        let br = json!([{"kind":"bound-reached","step":"exchanges"}]);
+        set_c("steps/2/needs", br, "steps[2].needs[0].step");
+        let e2 = admit_mut(
+            "/protocols/conv/steps/1/then/0/dataMap",
+            Some("summary"),
+            Some(json!({"$literal":"x"})),
+        );
+        has_p(&e2, "protocols.conv.steps[1].then[0].dataMap.summary");
+        set_c(
+            "steps/0/then/0/targetField",
+            json!("area"),
+            "steps[0].then[0].targetField",
+        );
+        del_c(
+            "steps/0/then/2/payloadMap",
+            "count",
+            "steps[0].then[2].payloadMap",
+        );
     }
 
     #[test]
     fn f3_and_f5_invariants_rejected() {
-        let pm = "protocols.conv.steps[0].then[2].payloadMap";
-        assert!(
-            admit_mut(
-                "/protocols/conv/steps/0/then/2/payloadMap",
-                Some("count"),
-                None
-            )
-            .iter()
-            .any(|e| e.path == pm)
-        );
         let other = parse_strict_json(BASE).unwrap()["schemas"]["other-answer"].clone();
-        let class_p = "protocols.conv.steps[0].needs[1].classFromCaseField";
-        for (ptr, k, v, want) in [
-            (
-                "/protocols/conv/engineManagedFields",
-                Some("pendingClass"),
-                None,
-                class_p,
-            ),
-            (
-                "/protocols/conv/engineManagedFields/pendingClass/allowFromParentEffect",
-                None,
-                Some(json!(true)),
-                class_p,
-            ),
-            (
-                "/schemas",
-                Some("bound-resolution"),
-                Some(other),
-                "schemas.bound-resolution",
-            ),
-        ] {
-            assert!(
-                admit_mut(ptr, k, v).iter().any(|e| e.path == want),
-                "{want}"
-            );
-        }
+        let cp = "steps[0].needs[1].classFromCaseField";
+        del_c("engineManagedFields", "pendingClass", cp);
+        set_c(
+            "engineManagedFields/pendingClass/allowFromParentEffect",
+            json!(true),
+            cp,
+        );
+        let e = admit_mut("/schemas", Some("bound-resolution"), Some(other));
+        has_p(&e, "schemas.bound-resolution");
         let mut s = parse_strict_json(BASE).unwrap();
-        let rec = parse_strict_json(r#"{"kind":"record-data","mode":"set","targetField":"pendingClass","fromAnswerField":"text"}"#).unwrap();
+        let r = r#"{"kind":"record-data","mode":"set","targetField":"pendingClass","fromAnswerField":"text"}"#;
+        let rec = parse_strict_json(r).unwrap();
         s["protocols"]["conv"]["steps"][0]["then"]
             .as_array_mut()
             .unwrap()
             .push(rec);
         let errs = StoredInstallationSpec::from_value(s).admit().unwrap_err();
-        assert!(
-            errs.iter()
-                .any(|e| e.path == "protocols.conv.steps[0].then[3]")
-        );
+        has_p(&errs, "protocols.conv.steps[0].then[3]");
     }
 
     #[test]
     fn negative_template_and_kind_invariants_rejected() {
-        for t in [
+        let bad = [
             "{{#title}}x{{/title}}",
             "unclosed {{title",
             "stray }}",
             "bad {{missing}}",
-        ] {
-            assert!(
-                admit_mut("/messages/ask/template", None, Some(json!(t)))
-                    .iter()
-                    .any(|e| e.path == "messages.ask.template")
+        ];
+        for t in bad {
+            has_p(
+                &admit_mut("/messages/ask/template", None, Some(json!(t))),
+                "messages.ask.template",
             );
         }
         let alt = json!({"kind":"answer","roles":["owner"],"shape":"other-answer"});
         let amb = SpecProblemKind::AmbiguousRoleDebtShape;
-        for (ptr, k, v, kind) in [
-            ("/protocols/conv/steps/2/needs/0", None, Some(alt), amb),
-            (
-                "/protocols/conv/steps/1/needs/0/variants",
-                None,
-                Some(json!(["Note", "Order"])),
-                amb,
-            ),
-            (
-                "/protocols/conv/steps/0",
-                Some("bound"),
-                None,
-                SpecProblemKind::UnboundedCycle,
-            ),
-        ] {
-            assert!(admit_mut(ptr, k, v).iter().any(|e| e.kind == kind));
-        }
+        assert!(
+            admit_mut("/protocols/conv/steps/2/needs/0", None, Some(alt))
+                .iter()
+                .any(|e| e.kind == amb)
+        );
+        let dup = Some(json!(["Note", "Order"]));
+        assert!(
+            admit_mut("/protocols/conv/steps/1/needs/0/variants", None, dup)
+                .iter()
+                .any(|e| e.kind == amb)
+        );
+        let cyc = SpecProblemKind::UnboundedCycle;
+        assert!(
+            admit_mut("/protocols/conv/steps/0", Some("bound"), None)
+                .iter()
+                .any(|e| e.kind == cyc)
+        );
     }
 }
