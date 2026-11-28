@@ -1,0 +1,18 @@
+expect: bound debt is payable violated: held bound
+bug: answering Hold clears the debt but no longer locks the bound, so the next try reaches it again
+
+diff --git a/crates/telar-core/src/case/lib/steps.rs b/crates/telar-core/src/case/lib/steps.rs
+index f43f62d..6952464 100644
+--- a/crates/telar-core/src/case/lib/steps.rs
++++ b/crates/telar-core/src/case/lib/steps.rs
+@@ -282,9 +282,7 @@ pub(super) fn apply_bound_resolved(
+     }
+     rec.pending_bound = None;
+     match resolution {
+-        BoundResolutionKind::Hold => {
+-            rec.locked_bounds.insert(bound.clone());
+-        }
++        BoundResolutionKind::Hold => {}
+         BoundResolutionKind::Abort => {
+             queue_abort_tree(table, case_id, note);
+         }
