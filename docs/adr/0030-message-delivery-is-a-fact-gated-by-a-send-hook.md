@@ -1,4 +1,4 @@
-# ADR 0028: Message delivery is a fact gated by a send hook
+# ADR 0030: Message delivery is a fact gated by a send hook
 
 ## Status
 
