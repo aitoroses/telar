@@ -180,7 +180,60 @@ branded_id!(
 branded_id!(ClassName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(BoundName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(NonEmptyString, is_non_empty_text, "must not be empty");
+branded_id!(Namespace, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NamespacedName {
+    full: String,
+    namespace: Namespace,
+    name: String,
+}
+
+impl NamespacedName {
+    pub fn new(value: impl Into<String>) -> Result<Self, IdError> {
+        let raw = value.into();
+        let Some((ns_raw, name_raw)) = raw.split_once('.') else {
+            return Err(IdError::Invalid {
+                value: raw,
+                reason: "must match ^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$",
+            });
+        };
+        if !is_identifier(ns_raw) || !is_identifier(name_raw) {
+            return Err(IdError::Invalid {
+                value: raw,
+                reason: "must match ^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$",
+            });
+        }
+        Ok(Self {
+            namespace: Namespace(ns_raw.to_owned()),
+            name: name_raw.to_owned(),
+            full: raw,
+        })
+    }
+
+    #[must_use]
+    pub const fn namespace(&self) -> &Namespace {
+        &self.namespace
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.full
+    }
+}
+
+impl fmt::Display for NamespacedName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.full)
+    }
+}
 
 branded_hash!(CasesHash);
 branded_hash!(RosterHash);
 branded_hash!(SpecHash);
+branded_hash!(Sha256Hex);

@@ -10,7 +10,7 @@ impl ClockPower {
     pub fn from_grant(grant: Grant) -> Result<Self, GrantError> {
         match grant.kind() {
             PowerKind::Clock => Ok(Self { grant }),
-            PowerKind::Process | PowerKind::Files { .. } | PowerKind::Network => {
+            PowerKind::Process { .. } | PowerKind::Files { .. } | PowerKind::Network => {
                 Err(GrantError::WrongPower {
                     expected: PowerKind::Clock,
                     actual: grant.kind().clone(),

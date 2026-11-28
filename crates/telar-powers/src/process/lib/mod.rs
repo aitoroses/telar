@@ -1,18 +1,124 @@
+use core::fmt;
+use core::time::Duration;
+use std::io::{BufRead, BufReader, Read, Write};
 pub use std::process::ExitCode;
-use telar_core::world::{Grant, GrantError, PowerKind};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
+use telar_core::world::{AllowedCommand, Grant, GrantError, PowerKind};
+use thiserror::Error;
+
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_STDERR_BYTES: usize = 65_536;
+const TERMINATE_STDERR_WAIT: Duration = Duration::from_millis(200);
+const WAIT_POLL_STEP: Duration = Duration::from_millis(5);
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ProcessError {
+    #[error("process command not granted: {executable} {args:?}")]
+    CommandNotGranted {
+        executable: String,
+        args: Vec<String>,
+    },
+    #[error("invalid stdio frame line: {message}")]
+    InvalidLine { message: String },
+    #[error("failed to spawn {executable}: {message}")]
+    Spawn { executable: String, message: String },
+    #[error(
+        "process timed out after {timeout_ms}ms{}",
+        format_stderr_suffix(stderr)
+    )]
+    TimedOut { timeout_ms: u64, stderr: String },
+    #[error("process crashed (exit={exit_code:?}){}", format_stderr_suffix(stderr))]
+    Crashed {
+        exit_code: Option<i32>,
+        stderr: String,
+    },
+    #[error("process I/O failed: {message}{}", format_stderr_suffix(stderr))]
+    Io { message: String, stderr: String },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CallDeadline {
+    deadline: Option<Instant>,
+    timeout: Duration,
+}
+
+impl CallDeadline {
+    #[must_use]
+    pub fn start(timeout: Duration) -> Self {
+        Self {
+            deadline: Instant::now().checked_add(timeout),
+            timeout,
+        }
+    }
+
+    #[must_use]
+    pub fn default_call() -> Self {
+        Self::start(DEFAULT_CALL_TIMEOUT)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessShutdown {
+    exit_code: i32,
+    trailing_stdout: Vec<String>,
+}
+
+impl ProcessShutdown {
+    #[must_use]
+    pub const fn exit_code(&self) -> i32 {
+        self.exit_code
+    }
+
+    #[must_use]
+    pub fn trailing_stdout(&self) -> &[String] {
+        &self.trailing_stdout
+    }
+}
+
+fn format_stderr_suffix(stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("; stderr: {trimmed}")
+    }
+}
+
+fn remaining_until(deadline: Option<Instant>) -> Duration {
+    deadline.map_or(Duration::ZERO, |d| {
+        d.saturating_duration_since(Instant::now())
+    })
+}
+
+fn timeout_ms(timeout: Duration) -> u64 {
+    u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessPower {
     grant: Grant,
+    allowed_execs: Vec<AllowedCommand>,
 }
 
 impl ProcessPower {
     pub fn from_grant(grant: Grant) -> Result<Self, GrantError> {
         match grant.kind() {
-            PowerKind::Process => Ok(Self { grant }),
+            PowerKind::Process { allowed_execs } => {
+                let allowed_execs = allowed_execs.clone();
+                Ok(Self {
+                    grant,
+                    allowed_execs,
+                })
+            }
             PowerKind::Files { .. } | PowerKind::Network | PowerKind::Clock => {
                 Err(GrantError::WrongPower {
-                    expected: PowerKind::Process,
+                    expected: PowerKind::Process {
+                        allowed_execs: Vec::new(),
+                    },
                     actual: grant.kind().clone(),
                 })
             }
@@ -22,5 +128,407 @@ impl ProcessPower {
     #[must_use]
     pub const fn grant(&self) -> &Grant {
         &self.grant
+    }
+
+    #[must_use]
+    pub fn allowed_execs(&self) -> &[AllowedCommand] {
+        &self.allowed_execs
+    }
+
+    pub fn spawn_stdio(
+        &self,
+        executable: &str,
+        args: &[String],
+    ) -> Result<GrantedStdioProcess, ProcessError> {
+        if !self
+            .allowed_execs
+            .iter()
+            .any(|cmd| cmd.matches(executable, args))
+        {
+            return Err(ProcessError::CommandNotGranted {
+                executable: executable.to_owned(),
+                args: args.to_vec(),
+            });
+        }
+        spawn_verified(executable, args)
+    }
+}
+
+type LineMessage = Result<Option<String>, String>;
+
+struct StdinWrite {
+    payload: Vec<u8>,
+    done_tx: mpsc::Sender<Result<(), String>>,
+}
+
+enum DrainStatus {
+    Done(Vec<String>),
+    IoError(String),
+    TimedOut,
+}
+
+pub struct GrantedStdioProcess {
+    child: Option<Child>,
+    stdin_tx: Option<mpsc::Sender<StdinWrite>>,
+    stdout_rx: Receiver<LineMessage>,
+    stderr_eof_rx: Option<Receiver<()>>,
+    stderr_buf: Arc<Mutex<Vec<u8>>>,
+    captured_stderr: String,
+}
+
+impl fmt::Debug for GrantedStdioProcess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GrantedStdioProcess")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for GrantedStdioProcess {
+    fn drop(&mut self) {
+        let _ = self.terminate_and_collect();
+    }
+}
+
+impl GrantedStdioProcess {
+    pub fn write_line(&mut self, line: &str) -> Result<(), ProcessError> {
+        self.write_line_before(line, CallDeadline::default_call())
+    }
+
+    pub fn write_line_timeout(
+        &mut self,
+        line: &str,
+        timeout: Duration,
+    ) -> Result<(), ProcessError> {
+        self.write_line_before(line, CallDeadline::start(timeout))
+    }
+
+    pub fn write_line_before(
+        &mut self,
+        line: &str,
+        deadline: CallDeadline,
+    ) -> Result<(), ProcessError> {
+        if line.contains('\n') || line.contains('\r') {
+            return Err(ProcessError::InvalidLine {
+                message: String::from("frame line must not contain CR or LF"),
+            });
+        }
+        let Some(stdin_tx) = self.stdin_tx.as_ref() else {
+            return Err(ProcessError::Io {
+                message: String::from("stdin is already closed"),
+                stderr: self.captured_stderr.clone(),
+            });
+        };
+        let remaining = remaining_until(deadline.deadline);
+        if remaining.is_zero() {
+            return Err(self.timed_out_error(deadline.timeout));
+        }
+        let mut payload = Vec::with_capacity(line.len().saturating_add(1));
+        payload.extend_from_slice(line.as_bytes());
+        payload.push(b'\n');
+        let (done_tx, done_rx) = mpsc::channel();
+        if stdin_tx.send(StdinWrite { payload, done_tx }).is_err() {
+            return Err(self.io_error(String::from("stdin writer exited")));
+        }
+        match done_rx.recv_timeout(remaining) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(self.io_error(message)),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(self.io_error(String::from("stdin writer exited")))
+            }
+            Err(RecvTimeoutError::Timeout) => Err(self.timed_out_error(deadline.timeout)),
+        }
+    }
+
+    pub fn read_line(&mut self) -> Result<Option<String>, ProcessError> {
+        self.read_line_before(CallDeadline::default_call())
+    }
+
+    pub fn read_line_timeout(&mut self, timeout: Duration) -> Result<Option<String>, ProcessError> {
+        self.read_line_before(CallDeadline::start(timeout))
+    }
+
+    pub fn read_line_before(
+        &mut self,
+        deadline: CallDeadline,
+    ) -> Result<Option<String>, ProcessError> {
+        let remaining = remaining_until(deadline.deadline);
+        if remaining.is_zero() {
+            return Err(self.timed_out_error(deadline.timeout));
+        }
+        match self.stdout_rx.recv_timeout(remaining) {
+            Ok(Ok(Some(line))) => Ok(Some(line)),
+            Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => {
+                self.handle_eof(deadline.deadline, deadline.timeout)
+            }
+            Ok(Err(message)) => {
+                let _ = self.terminate_and_collect();
+                Err(ProcessError::Io {
+                    message,
+                    stderr: self.captured_stderr.clone(),
+                })
+            }
+            Err(RecvTimeoutError::Timeout) => Err(self.timed_out_error(deadline.timeout)),
+        }
+    }
+
+    pub fn close_stdin_and_wait(self) -> Result<ProcessShutdown, ProcessError> {
+        self.close_stdin_and_wait_timeout(DEFAULT_CALL_TIMEOUT)
+    }
+
+    pub fn close_stdin_and_wait_timeout(
+        mut self,
+        timeout: Duration,
+    ) -> Result<ProcessShutdown, ProcessError> {
+        self.stdin_tx = None;
+        let deadline = Instant::now().checked_add(timeout);
+        let trailing_stdout = match self.drain_stdout_until(deadline) {
+            DrainStatus::Done(lines) => lines,
+            DrainStatus::IoError(message) => {
+                let _ = self.terminate_and_collect();
+                return Err(ProcessError::Io {
+                    message,
+                    stderr: self.captured_stderr.clone(),
+                });
+            }
+            DrainStatus::TimedOut => return Err(self.timed_out_error(timeout)),
+        };
+        if !self.collect_stderr_until(deadline) {
+            return Err(self.timed_out_error(timeout));
+        }
+        let Ok(status) = self.wait_child_until(deadline) else {
+            return Err(self.timed_out_error(timeout));
+        };
+        match status {
+            Some(st) if st.success() => Ok(ProcessShutdown {
+                exit_code: st.code().unwrap_or(0),
+                trailing_stdout,
+            }),
+            Some(st) => Err(ProcessError::Crashed {
+                exit_code: st.code(),
+                stderr: self.captured_stderr.clone(),
+            }),
+            None => Ok(ProcessShutdown {
+                exit_code: 0,
+                trailing_stdout,
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn stderr_output(&self) -> &str {
+        &self.captured_stderr
+    }
+
+    fn timed_out_error(&mut self, timeout: Duration) -> ProcessError {
+        let _ = self.terminate_and_collect();
+        ProcessError::TimedOut {
+            timeout_ms: timeout_ms(timeout),
+            stderr: self.captured_stderr.clone(),
+        }
+    }
+
+    fn io_error(&mut self, message: String) -> ProcessError {
+        let _ = self.terminate_and_collect();
+        ProcessError::Io {
+            message,
+            stderr: self.captured_stderr.clone(),
+        }
+    }
+
+    fn drain_stdout_until(&self, deadline: Option<Instant>) -> DrainStatus {
+        let mut lines = Vec::new();
+        loop {
+            match self.stdout_rx.recv_timeout(remaining_until(deadline)) {
+                Ok(Ok(Some(line))) => lines.push(line),
+                Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => {
+                    return DrainStatus::Done(lines);
+                }
+                Ok(Err(message)) => return DrainStatus::IoError(message),
+                Err(RecvTimeoutError::Timeout) => return DrainStatus::TimedOut,
+            }
+        }
+    }
+
+    fn collect_stderr_until(&mut self, deadline: Option<Instant>) -> bool {
+        let finished = if let Some(rx) = self.stderr_eof_rx.take() {
+            match rx.recv_timeout(remaining_until(deadline)) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => true,
+                Err(RecvTimeoutError::Timeout) => {
+                    self.stderr_eof_rx = Some(rx);
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if let Ok(guard) = self.stderr_buf.lock() {
+            self.captured_stderr = String::from_utf8_lossy(&guard).into_owned();
+        }
+        finished
+    }
+
+    fn handle_eof(
+        &mut self,
+        deadline: Option<Instant>,
+        timeout: Duration,
+    ) -> Result<Option<String>, ProcessError> {
+        if !self.collect_stderr_until(deadline) {
+            return Err(self.timed_out_error(timeout));
+        }
+        let Ok(status) = self.wait_child_until(deadline) else {
+            return Err(self.timed_out_error(timeout));
+        };
+        match status {
+            Some(st) if !st.success() => Err(ProcessError::Crashed {
+                exit_code: st.code(),
+                stderr: self.captured_stderr.clone(),
+            }),
+            _ => Ok(None),
+        }
+    }
+
+    fn wait_child_until(&mut self, deadline: Option<Instant>) -> Result<Option<ExitStatus>, ()> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(None);
+        };
+        let (_tx, rx) = mpsc::channel::<()>();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.child = None;
+                    return Ok(Some(status));
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.child = None;
+                    return Ok(None);
+                }
+            }
+            let rem = remaining_until(deadline);
+            if rem.is_zero() {
+                return Err(());
+            }
+            match rx.recv_timeout(rem.min(WAIT_POLL_STEP)) {
+                Ok(()) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+            }
+        }
+    }
+
+    fn terminate_and_collect(&mut self) -> Option<ExitStatus> {
+        self.stdin_tx = None;
+        let status = self.child.take().and_then(|mut child| {
+            drop(child.kill());
+            child.wait().ok()
+        });
+        let _ = self.collect_stderr_until(Instant::now().checked_add(TERMINATE_STDERR_WAIT));
+        status
+    }
+}
+
+fn spawn_verified(executable: &str, args: &[String]) -> Result<GrantedStdioProcess, ProcessError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ProcessPower is the sole A3 process execution boundary"
+    )]
+    let mut cmd = Command::new(executable);
+    let mut child = cmd
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| ProcessError::Spawn {
+            executable: executable.to_owned(),
+            message: err.to_string(),
+        })?;
+    let stdin_tx = child.stdin.take().map(|pipe| {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || write_stdin_loop(pipe, &rx));
+        tx
+    });
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    if let Some(out) = stdout {
+        thread::spawn(move || read_stdout_lines(out, &stdout_tx));
+    }
+    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+    let (stderr_eof_tx, stderr_eof_rx) = mpsc::channel();
+    if let Some(err_pipe) = stderr {
+        let shared = Arc::clone(&stderr_buf);
+        thread::spawn(move || {
+            read_bounded_stderr(err_pipe, &shared);
+            match stderr_eof_tx.send(()) {
+                Ok(()) | Err(_) => {}
+            }
+        });
+    }
+    Ok(GrantedStdioProcess {
+        child: Some(child),
+        stdin_tx,
+        stdout_rx,
+        stderr_eof_rx: Some(stderr_eof_rx),
+        stderr_buf,
+        captured_stderr: String::new(),
+    })
+}
+
+fn write_stdin_loop(mut pipe: ChildStdin, rx: &Receiver<StdinWrite>) {
+    for req in rx {
+        let res = pipe
+            .write_all(&req.payload)
+            .and_then(|()| pipe.flush())
+            .map_err(|err| err.to_string());
+        let failed = res.is_err();
+        drop(req.done_tx.send(res));
+        if failed {
+            return;
+        }
+    }
+}
+
+fn read_stdout_lines(pipe: impl Read, tx: &mpsc::Sender<LineMessage>) {
+    let mut reader = BufReader::new(pipe);
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        match reader.read_line(&mut buf) {
+            Ok(0) => {
+                drop(tx.send(Ok(None)));
+                return;
+            }
+            Ok(_) => {
+                let Some(no_lf) = buf.strip_suffix('\n') else {
+                    drop(tx.send(Err(String::from(
+                        "unterminated stdout frame (missing trailing LF)",
+                    ))));
+                    return;
+                };
+                let trimmed = no_lf.strip_suffix('\r').unwrap_or(no_lf).to_owned();
+                if tx.send(Ok(Some(trimmed))).is_err() {
+                    return;
+                }
+            }
+            Err(err) => {
+                drop(tx.send(Err(err.to_string())));
+                return;
+            }
+        }
+    }
+}
+
+fn read_bounded_stderr(mut pipe: impl Read, shared: &Mutex<Vec<u8>>) {
+    let mut chunk = [0_u8; 4096];
+    while let Ok(n) = pipe.read(&mut chunk) {
+        if n == 0 {
+            return;
+        }
+        let Ok(mut guard) = shared.lock() else {
+            return;
+        };
+        let rem = MAX_STDERR_BYTES.saturating_sub(guard.len());
+        if let Some(slice) = chunk.get(..n.min(rem)) {
+            guard.extend_from_slice(slice);
+        }
     }
 }
