@@ -1,9 +1,9 @@
 use super::effects::{EffectContext, PendingEffect, recompute_step_effects, resolve_auth_class};
 use super::reducer::has_open_children;
 use super::{
-    BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable, ReplayError,
-    StepMove, canonical_data_map, impossible_step, join_display, proto_for, require_pinned_case,
-    resolve_args,
+    BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable,
+    ExactCheckArgs, ReplayError, StepMove, impossible_step, join_display, proto_for,
+    require_pinned_case, resolve_args,
 };
 use crate::protocol::{
     AdmittedRoleAnswerShape, AuthorizationTarget, BoundLimit, CaseId, CasesSpec, ChildrenCondition,
@@ -370,9 +370,7 @@ fn eval_need(
     match need {
         NeedSpec::Check { check, args } => {
             Ok(resolve_args(args, &rec.snapshot.data).is_some_and(|r| {
-                rec.observations
-                    .get(&(check.clone(), canonical_data_map(&r)))
-                    == Some(&true)
+                rec.observations.get(&(check.clone(), ExactCheckArgs(r))) == Some(&true)
             }))
         }
         NeedSpec::Any { of } => {
