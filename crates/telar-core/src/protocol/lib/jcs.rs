@@ -108,6 +108,25 @@ impl ExactJson {
     }
 
     #[must_use]
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+
+    fn write_json(&self, out: &mut String) {
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(true) => out.push_str("true"),
+            Self::Bool(false) => out.push_str("false"),
+            Self::Number(n) => out.push_str(n.as_str()),
+            Self::String(s) => write_json_str(s, out),
+            Self::Array(items) => write_json_array(items, out),
+            Self::Object(map) => write_json_object(map, out),
+        }
+    }
+
+    #[must_use]
     pub fn to_value(&self) -> Value {
         match self {
             Self::Null => Value::Null,
@@ -138,6 +157,36 @@ impl ExactJson {
             ),
         }
     }
+}
+
+fn write_json_str(s: &str, out: &mut String) {
+    if let Ok(encoded) = serde_json::to_string(s) {
+        out.push_str(&encoded);
+    }
+}
+
+fn write_json_array(items: &[ExactJson], out: &mut String) {
+    out.push('[');
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        item.write_json(out);
+    }
+    out.push(']');
+}
+
+fn write_json_object(map: &BTreeMap<String, ExactJson>, out: &mut String) {
+    out.push('{');
+    for (idx, (key, val)) in map.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write_json_str(key, out);
+        out.push(':');
+        val.write_json(out);
+    }
+    out.push('}');
 }
 
 struct Cursor<'a> {

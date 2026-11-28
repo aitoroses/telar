@@ -36,8 +36,8 @@ mod tests {
     }
 
     fn validate_scenario(value: &ExactJson) -> Vec<JsonSchemaError> {
-        let spec_schema = parse_strict_json(SPEC_SCHEMA_JSON).unwrap();
-        let scenario_schema = parse_strict_json(SCENARIO_SCHEMA_JSON).unwrap();
+        let spec_schema = parse_exact_json(SPEC_SCHEMA_JSON).unwrap();
+        let scenario_schema = parse_exact_json(SCENARIO_SCHEMA_JSON).unwrap();
         let externals = [("./telar.spec.v1.schema.json", &spec_schema)];
         let patterns: [(&str, PatternMatcher); 2] = [
             ("^[a-z0-9][a-z0-9/_.-]*$", is_scenario_id),
@@ -52,7 +52,7 @@ mod tests {
 
     #[test]
     fn published_schemas_validate_examples_and_catch_f5_b2_and_pattern() {
-        let spec_schema = parse_strict_json(SPEC_SCHEMA_JSON).unwrap();
+        let spec_schema = parse_exact_json(SPEC_SCHEMA_JSON).unwrap();
         let gated_spec = parse_exact_json(GATED_SPEC_JSON).unwrap();
         assert_eq!(validate_json_schema(&spec_schema, &[], &gated_spec), vec![]);
 
@@ -108,7 +108,7 @@ mod tests {
 
     #[test]
     fn array_valued_type_and_const_branch_scoring_and_integer_conversion() {
-        let spec_schema = parse_strict_json(SPEC_SCHEMA_JSON).unwrap();
+        let spec_schema = parse_exact_json(SPEC_SCHEMA_JSON).unwrap();
         let mut bad_lit = parse_strict_json(GATED_SPEC_JSON).unwrap();
         bad_lit["schemas"]["bad-lit"] = json!({ "kind": "literal", "value": null });
         let errs = validate_json_schema(&spec_schema, &[], &exact(&bad_lit));
@@ -196,5 +196,31 @@ mod tests {
             errs.iter().any(|e| e.path == "steps[3].input.advanceMs"),
             "got: {errs:?}"
         );
+    }
+
+    #[test]
+    fn f5_schema_const_and_enum_use_exact_numeric_equality() {
+        let schema = parse_exact_json(
+            r#"{"type":"object","properties":{"v":{"type":"integer","const":1},"e":{"enum":[1,2]}},"required":["v"]}"#,
+        )
+        .unwrap();
+        for ok in [
+            r#"{"v":1,"e":1.0}"#,
+            r#"{"v":1.0,"e":2e0}"#,
+            r#"{"v":1e0}"#,
+            r#"{"v":10e-1}"#,
+        ] {
+            let errs = validate_json_schema(&schema, &[], &parse_exact_json(ok).unwrap());
+            assert!(errs.is_empty(), "{ok} failed: {errs:?}");
+        }
+        for bad in [
+            r#"{"v":1.5}"#,
+            r#"{"v":1.00000000000000001}"#,
+            r#"{"v":0.99999999999999999}"#,
+            r#"{"v":1,"e":1.00000000000000001}"#,
+        ] {
+            let errs = validate_json_schema(&schema, &[], &parse_exact_json(bad).unwrap());
+            assert!(!errs.is_empty(), "{bad} unexpectedly passed");
+        }
     }
 }
