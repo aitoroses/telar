@@ -17,8 +17,8 @@ use self::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
 use self::steps::{apply_step_taken_t5a, step_auto_enabled};
 use crate::protocol::{
     ArgValue, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, ClassName, DataMap,
-    MessageKindName, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName,
-    StepName, StepSpec, ValidatorRegistry, cmp_data_map, validate_data_map,
+    JsonInteger, MessageKindName, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RoleName,
+    StateName, StepName, StepSpec, ValidatorRegistry, cmp_data_map, validate_data_map,
 };
 use crate::seat::{SeatId, SeatRecord, SeatView};
 use crate::trail::{
@@ -73,7 +73,7 @@ pub struct CaseSnapshot {
     scope: Option<NonEmptyString>,
     state: StateName,
     phase: CasePhase,
-    visit: u64,
+    visit: JsonInteger,
     data: DataMap,
     cancel_reason: Option<String>,
 }
@@ -121,6 +121,10 @@ impl CaseSnapshot {
 
     #[must_use]
     pub const fn visit(&self) -> u64 {
+        self.visit.as_i64().unsigned_abs()
+    }
+
+    pub(super) const fn visit_int(&self) -> JsonInteger {
         self.visit
     }
 
@@ -365,7 +369,7 @@ pub(super) struct StepMove<'a> {
     pub step: &'a StepName,
     pub from: &'a StateName,
     pub to: &'a StateName,
-    pub visit: u64,
+    pub visit: JsonInteger,
 }
 
 impl WorldReducer {
@@ -789,7 +793,7 @@ pub(super) fn impossible_step(case_id: &CaseId, mv: &StepMove<'_>) -> ReplayErro
         step: mv.step.as_str().to_owned(),
         from: mv.from.as_str().to_owned(),
         to: mv.to.as_str().to_owned(),
-        visit: mv.visit,
+        visit: mv.visit.as_i64().unsigned_abs(),
     }
 }
 

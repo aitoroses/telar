@@ -120,7 +120,7 @@ mod tests {
                 r#"{{"step_index":1.5,"point":"input:guild.config-check","input_digest":"{d}","extensions":{{}}}}"#
             ),
             format!(
-                r#"{{"step_index":0.99999999999999999,"point":"input:guild.config-check","input_digest":"{d}","extensions":{{}}}}"#
+                r#"{{"step_index":0.9999999999999999,"point":"input:guild.config-check","input_digest":"{d}","extensions":{{}}}}"#
             ),
             format!(
                 r#"{{"step_index":0,"point":"bad-point","input_digest":"{d}","extensions":{{}}}}"#

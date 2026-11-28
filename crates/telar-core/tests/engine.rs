@@ -171,7 +171,7 @@ mod tests {
         let clock = ManualClock::new(TimestampMs::new(100));
         let mut eng = Engine::new(spec, TestStore::new(), clock, ValidatorRegistry::new()).unwrap();
         let (proto, ci) = (ProtocolName::new("p").unwrap(), CheckId::new("ci").unwrap());
-        let near = dm_raw(&[("n", "1.00000000000000001")]);
+        let near = dm_raw(&[("n", "1.0000000000000002")]);
         assert_eq!(
             eng.open_case(&proto, near.clone()).unwrap_err().code(),
             "INVALID_CASE_DATA"

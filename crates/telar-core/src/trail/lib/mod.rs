@@ -488,7 +488,7 @@ pub enum Fact {
         step: StepName,
         from: StateName,
         to: StateName,
-        visit: u64,
+        visit: JsonInteger,
     },
     CaseClosed {
         case_id: CaseId,
@@ -609,7 +609,7 @@ fn payload_step_taken(
     step: &StepName,
     from: &StateName,
     to: &StateName,
-    visit: u64,
+    visit: JsonInteger,
 ) -> ExactJson {
     let mut map = BTreeMap::new();
     map.insert(
@@ -627,7 +627,7 @@ fn payload_step_taken(
     map.insert("to".to_owned(), ExactJson::String(to.as_str().to_owned()));
     map.insert(
         "visit".to_owned(),
-        ExactJson::Number(JsonNumber::from_u64(visit)),
+        ExactJson::Number(JsonNumber::from_json_integer(visit)),
     );
     ExactJson::Object(map)
 }
@@ -973,7 +973,6 @@ fn parse_step_taken(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErro
         .get("visit")
         .and_then(JsonInteger::from_exact)
         .filter(|v| v.is_positive())
-        .and_then(JsonInteger::to_u64)
         .ok_or_else(|| malformed(KIND, "visit must be a positive safe integer"))?;
     Ok(Fact::StepTaken {
         case_id,
