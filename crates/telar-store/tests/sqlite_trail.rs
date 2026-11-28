@@ -7,8 +7,9 @@ mod tests {
     use std::path::Path;
     use telar_core::case::{CasePhase, CheckOutcome, Engine, ReplayError, replay_from_store};
     use telar_core::protocol::{
-        CasesHash, CheckId, DataMap, ExactJson, InstallationSpec, NamespacedName, ProtocolName,
-        StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
+        CasesHash, CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, JsonNumber,
+        NamespacedName, ProtocolName, StoredInstallationSpec, StrictJsonError, ValidatorRegistry,
+        parse_exact_json,
     };
     use telar_core::trail::{
         BoundResolution, Entry, ExtensionObservation, ExtensionPoint, InputDigest, StepIndex,
@@ -517,5 +518,95 @@ mod tests {
         assert!(matches!(replay(), Err(ReplayError::Store(_))));
         sql(r#""count":1.00000000000000001"#, r#""count":10e-1"#);
         assert!(replay().is_ok());
+    }
+
+    #[test]
+    fn f1_typed_case_data_enforces_canonical_number_write_read_replay_contract() {
+        let num_spec = r#"{"format":"telar.spec/1","name":"num-replay","governedBy":"spec-change","schemas":{"d":{"kind":"struct","fields":{"budget":{"schema":{"kind":"number","exclusiveMin":0}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"}},"actions":{},"messages":{},"root":"work","protocols":{"work":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"ci","args":{"budget":{"$field":"budget"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+        let spec = InstallationSpec::from_json(num_spec).unwrap();
+        let store = SqliteTrailStore::open_in_memory().unwrap();
+        let mut engine = Engine::new(
+            spec,
+            store,
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            JsonNumber::from_u64(9_007_199_254_740_993),
+            Err(StrictJsonError::NonCanonicalNumber {
+                path: String::new(),
+                raw: String::from("9007199254740993"),
+            })
+        );
+        let exact_u64 = JsonNumber::from_u64(9_007_199_254_740_992).unwrap();
+        let safe_int = JsonNumber::from_json_integer(JsonInteger::from_u64(42).unwrap());
+        for budget in [exact_u64, safe_int] {
+            let opened = engine
+                .open_case(
+                    &ProtocolName::new("work").unwrap(),
+                    BTreeMap::from([(String::from("budget"), ExactJson::Number(budget))]),
+                )
+                .unwrap();
+            assert_eq!(opened.entries.len(), 1);
+        }
+        let rows = engine.store().read_all().unwrap();
+        assert_eq!(rows.len(), 2);
+        let world = replay_from_store(engine.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(world.cases().len(), 2);
+    }
+
+    #[test]
+    fn f2_typed_extension_observation_refuses_non_canonical_and_replays_canonical_sqlite() {
+        let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
+        let store = SqliteTrailStore::open_in_memory().unwrap();
+        let mut engine = Engine::new(
+            spec,
+            store,
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+        )
+        .unwrap();
+        let point = ExtensionPoint::parse("input:guild.check").unwrap();
+        let digest = InputDigest::parse(&"a".repeat(64)).unwrap();
+        let bad = ExtensionObservation::new(
+            StepIndex::new(0).unwrap(),
+            point.clone(),
+            digest.clone(),
+            BTreeMap::from([(
+                NamespacedName::new("guild.n").unwrap(),
+                json!(9_007_199_254_740_993_u64),
+            )]),
+        );
+        assert!(matches!(
+            bad,
+            Err(TrailError::MalformedPayload { ref message, .. })
+                if message.contains("extensions.guild.n") && message.contains("9007199254740993")
+        ));
+        assert_eq!(engine.store().read_all().unwrap().len(), 0);
+
+        let good = ExtensionObservation::new(
+            StepIndex::new(0).unwrap(),
+            point,
+            digest,
+            BTreeMap::from([(
+                NamespacedName::new("guild.n").unwrap(),
+                json!(9_007_199_254_740_992_u64),
+            )]),
+        )
+        .unwrap();
+        engine
+            .record_extension_observation(good.clone(), Some(String::from("guild-check")))
+            .unwrap();
+        let rows = engine.store().read_all().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].payload.as_object().is_some());
+        let world = replay_from_store(engine.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(
+            world
+                .extension_observations()
+                .get(&StepIndex::new(0).unwrap()),
+            Some(&good)
+        );
     }
 }

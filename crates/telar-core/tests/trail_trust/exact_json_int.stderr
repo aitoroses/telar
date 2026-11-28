@@ -6,7 +6,7 @@ error[E0423]: cannot initialize a tuple struct which contains private fields
   |
   = note: a struct named `JsonInteger` exists in another namespace
 note: constructor is not visible here due to private fields
- --> src/protocol/lib/json_schema.rs
+ --> src/protocol/lib/jcs.rs
   |
   | pub struct JsonInteger(i64);
   |                        ^^^ private field
@@ -23,7 +23,7 @@ note: if you're trying to build a new `JsonInteger` consider using one of the fo
       JsonInteger::from_u64
       JsonInteger::from_i64
       JsonInteger::from_usize
- --> src/protocol/lib/json_schema.rs
+ --> src/protocol/lib/jcs.rs
   |
   |     pub fn from_number(num: &JsonNumber) -> Option<Self> {
   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -57,7 +57,7 @@ note: if you're trying to build a new `JsonInteger` consider using one of the fo
       JsonInteger::from_u64
       JsonInteger::from_i64
       JsonInteger::from_usize
- --> src/protocol/lib/json_schema.rs
+ --> src/protocol/lib/jcs.rs
   |
   |     pub fn from_number(num: &JsonNumber) -> Option<Self> {
   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

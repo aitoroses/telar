@@ -7,7 +7,7 @@ use super::{
     join_display,
 };
 use crate::protocol::{
-    AdmittedRoleAnswerShape, CaseId, CasesSpec, ChildrenCondition, DataMap, ExactJson,
+    AdmittedRoleAnswerShape, CaseId, CasesSpec, ChildrenCondition, DataMap, ExactJson, JsonInteger,
     MessageKindName, NeedSpec, ProtocolSpec, RoleName, SchemaName, StepSpec, ValidatorRegistry,
     validate_data_map,
 };
@@ -350,7 +350,7 @@ fn commit_answer_step<S: TrailStore, C: Clock>(
         .table()
         .cases
         .get(case_id)
-        .map_or(1, |r| r.snapshot.visit());
+        .map_or(JsonInteger::ONE, |r| r.snapshot.visit_int());
     let mut staged = engine.begin_batch();
     engine.stage(
         &mut staged,
@@ -403,7 +403,7 @@ pub(super) fn run_send_message<S: TrailStore, C: Clock>(
     let msg_step = proto.as_ref().and_then(|p| {
         direct_message_step(engine.reducer().table(), p, rec, &from_role, message_kind)
     });
-    let visit = rec.snapshot.visit();
+    let visit = rec.snapshot.visit_int();
     if let (Some(p), Some(step)) = (proto.as_ref(), msg_step.as_ref()) {
         check_step_bound(engine, case_id, p, step)?;
     }
@@ -436,7 +436,7 @@ fn stage_step_and_close<S: TrailStore, C: Clock>(
     staged: &mut StagedBatch,
     case_id: &CaseId,
     (proto, step): (&ProtocolSpec, &StepSpec),
-    visit: u64,
+    visit: JsonInteger,
 ) -> Result<(), EngineError> {
     engine.stage(
         staged,

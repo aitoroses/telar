@@ -2,8 +2,8 @@
 mod tests {
     use serde_json::Value;
     use telar_core::protocol::{
-        JsonNumber, StrictJsonError, canonicalize_json, parse_exact_json, parse_strict_json,
-        sha256_hex,
+        JsonInteger, JsonNumber, StrictJsonError, canonicalize_json, parse_exact_json,
+        parse_strict_json, sha256_hex,
     };
 
     const VECTORS_JSON: &str = include_str!("../../../docs/design/examples/t2-spec-vectors.json");
@@ -93,6 +93,35 @@ mod tests {
         for ok in ["0.1", "5000.0", "5e-324"] {
             let parsed = parse_exact_json(&format!(r#"{{"n":{ok}}}"#)).unwrap();
             assert_eq!(parsed.get("n").unwrap().as_number().unwrap().as_str(), ok);
+        }
+    }
+
+    #[test]
+    fn json_number_constructors_preserve_canonical_roundtrip_invariant() {
+        assert_eq!(
+            JsonNumber::from_u64(9_007_199_254_740_993),
+            Err(StrictJsonError::NonCanonicalNumber {
+                path: String::new(),
+                raw: String::from("9007199254740993"),
+            })
+        );
+        for ok in [0_u64, 42, 9_007_199_254_740_991, 9_007_199_254_740_992] {
+            let num = JsonNumber::from_u64(ok).unwrap();
+            assert_eq!(num.as_str(), ok.to_string());
+            assert_eq!(JsonNumber::parse(num.as_str()).unwrap(), num);
+        }
+        for raw_int in [
+            JsonInteger::MIN,
+            -42,
+            0,
+            1,
+            42,
+            i64::try_from(JsonInteger::MAX).unwrap(),
+        ] {
+            let int = JsonInteger::from_i64(raw_int).unwrap();
+            let num = JsonNumber::from_json_integer(int);
+            assert_eq!(JsonNumber::from(int), num);
+            assert_eq!(JsonNumber::parse(&raw_int.to_string()).unwrap(), num);
         }
     }
 }

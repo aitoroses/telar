@@ -103,11 +103,24 @@ mod tests {
 
     #[test]
     fn f12_non_integer_bound_rejected_at_field_path() {
-        let bad = ALL_SHAPES_JSON.replace("\"max\":1.0", "\"max\":1.00000000000000001");
-        let errs = InstallationSpec::from_json(&bad).unwrap_err();
+        let bad_noncanon = ALL_SHAPES_JSON.replace("\"max\":1.0", "\"max\":1.00000000000000001");
+        let noncanon_errs = InstallationSpec::from_json(&bad_noncanon).unwrap_err();
         assert!(
-            errs.iter()
+            noncanon_errs
+                .iter()
                 .any(|e| e.path == "protocols.main.steps[0].bound.max")
+        );
+        let bad_canon = ALL_SHAPES_JSON.replace("\"max\":1.0", "\"max\":1.0000000000000002");
+        let canon_errs = StoredInstallationSpec::from_json_str(&bad_canon)
+            .unwrap()
+            .admit()
+            .unwrap_err();
+        assert!(
+            canon_errs.iter().any(|e| {
+                e.path == "protocols.main.steps[0].bound.max"
+                    && e.message.contains("expected integer")
+            }),
+            "got {canon_errs:?}"
         );
     }
 
@@ -272,6 +285,20 @@ mod tests {
                 .iter()
                 .any(|e| e.path == "protocols.release.bounds.retries.max"),
             "got {near_errs:?}"
+        );
+        let bad_canon = spec
+            .to_string()
+            .replace("\"max\":3", "\"max\":1.0000000000000002");
+        let canon_errs = StoredInstallationSpec::from_json_str(&bad_canon)
+            .unwrap()
+            .admit()
+            .unwrap_err();
+        assert!(
+            canon_errs.iter().any(|e| {
+                e.path == "protocols.release.bounds.retries.max"
+                    && e.message.contains("expected integer")
+            }),
+            "got {canon_errs:?}"
         );
     }
 

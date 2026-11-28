@@ -1,6 +1,6 @@
 use super::ids::SchemaName;
-use super::jcs::{ExactJson, JsonNumber};
-use super::json_schema::{JsonInteger, cmp_exact_number, join_path as join};
+use super::jcs::{ExactJson, JsonInteger, JsonNumber};
+use super::json_schema::{cmp_exact_number, join_path as join};
 use core::cmp::Ordering;
 use core::fmt;
 use serde::Deserialize;

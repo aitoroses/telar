@@ -1,5 +1,5 @@
 use core::cmp::Ordering;
-use core::fmt::Write as _;
+use core::fmt::{self, Write as _};
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -115,16 +115,23 @@ impl JsonNumber {
         Ok(num)
     }
 
+    pub fn from_u64(value: u64) -> Result<Self, StrictJsonError> {
+        Self::parse(&value.to_string())
+    }
+
     #[must_use]
-    pub fn from_u64(value: u64) -> Self {
-        let raw = value.to_string();
-        let normalized = if value == 0 {
+    pub fn from_json_integer(value: JsonInteger) -> Self {
+        let n = value.as_i64();
+        let raw = n.to_string();
+        let normalized = if n == 0 {
             NormalizedDecimal::Zero
         } else {
-            let trimmed = raw.trim_end_matches('0');
-            let exp = i32::try_from(raw.len().saturating_sub(1)).unwrap_or(0);
+            let neg = n < 0;
+            let abs = raw.strip_prefix('-').unwrap_or(&raw);
+            let trimmed = abs.trim_end_matches('0');
+            let exp = i32::try_from(abs.len().saturating_sub(1)).unwrap_or(0);
             NormalizedDecimal::NonZero {
-                neg: false,
+                neg,
                 exp,
                 sig: trimmed.to_owned(),
             }
@@ -160,6 +167,127 @@ impl JsonNumber {
         }
         Number::from_f64(self.as_f64()).unwrap_or_else(|| Number::from(0))
     }
+}
+
+impl From<JsonInteger> for JsonNumber {
+    fn from(value: JsonInteger) -> Self {
+        Self::from_json_integer(value)
+    }
+}
+
+const MAX_SAFE_INT_U64: u64 = 9_007_199_254_740_991;
+const MAX_SAFE_INT_I64: i64 = 9_007_199_254_740_991;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JsonInteger(i64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ParsedInt {
+    Safe(i64),
+    OutOfRange,
+    NotInteger,
+}
+
+impl JsonInteger {
+    pub const MIN: i64 = -MAX_SAFE_INT_I64;
+    pub const MAX: u64 = MAX_SAFE_INT_U64;
+    pub const ONE: Self = Self(1);
+
+    #[must_use]
+    pub fn from_number(num: &JsonNumber) -> Option<Self> {
+        match parse_exact_int(num) {
+            ParsedInt::Safe(val) => Some(Self(val)),
+            ParsedInt::OutOfRange | ParsedInt::NotInteger => None,
+        }
+    }
+
+    #[must_use]
+    pub fn from_exact(value: &ExactJson) -> Option<Self> {
+        value.as_number().and_then(Self::from_number)
+    }
+
+    #[must_use]
+    pub fn from_u64(value: u64) -> Option<Self> {
+        (value <= Self::MAX)
+            .then(|| i64::try_from(value).ok().map(Self))
+            .flatten()
+    }
+
+    #[must_use]
+    pub const fn from_i64(value: i64) -> Option<Self> {
+        if value >= Self::MIN && value <= MAX_SAFE_INT_I64 {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn from_usize(value: usize) -> Option<Self> {
+        u64::try_from(value).ok().and_then(Self::from_u64)
+    }
+
+    #[must_use]
+    pub const fn as_i64(self) -> i64 {
+        self.0
+    }
+
+    #[must_use]
+    pub fn to_u64(self) -> Option<u64> {
+        u64::try_from(self.0).ok()
+    }
+
+    #[must_use]
+    pub fn to_usize(self) -> Option<usize> {
+        usize::try_from(self.0).ok()
+    }
+
+    #[must_use]
+    pub const fn is_positive(self) -> bool {
+        self.0 > 0
+    }
+
+    #[must_use]
+    pub const fn is_non_negative(self) -> bool {
+        self.0 >= 0
+    }
+}
+
+impl fmt::Display for JsonInteger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+fn sig_to_safe_u64(sig: &str, trailing_zeros: usize) -> Option<u64> {
+    let mut acc: u64 = 0;
+    for byte in sig.bytes() {
+        let digit = byte.checked_sub(b'0')?;
+        acc = acc.checked_mul(10)?.checked_add(u64::from(digit))?;
+    }
+    for _ in 0..trailing_zeros {
+        acc = acc.checked_mul(10)?;
+    }
+    (acc <= MAX_SAFE_INT_U64).then_some(acc)
+}
+
+pub(super) fn parse_exact_int(num: &JsonNumber) -> ParsedInt {
+    let NormalizedDecimal::NonZero { neg, exp, sig } = num.normalized() else {
+        return ParsedInt::Safe(0);
+    };
+    let Ok(exp_u) = usize::try_from(*exp) else {
+        return ParsedInt::NotInteger;
+    };
+    let Some(trailing_zeros) = exp_u.checked_sub(sig.len().saturating_sub(1)) else {
+        return ParsedInt::NotInteger;
+    };
+    if exp_u > 15 {
+        return ParsedInt::OutOfRange;
+    }
+    let Some(mag) = sig_to_safe_u64(sig, trailing_zeros).and_then(|u| i64::try_from(u).ok()) else {
+        return ParsedInt::OutOfRange;
+    };
+    ParsedInt::Safe(if *neg { mag.saturating_neg() } else { mag })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

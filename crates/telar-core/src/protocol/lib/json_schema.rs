@@ -1,7 +1,6 @@
 use super::ids::{is_identifier, is_namespaced_or_id, is_validator_id};
-use super::jcs::{ExactJson, JsonNumber, NormalizedDecimal};
+use super::jcs::{ExactJson, JsonInteger, JsonNumber, ParsedInt, parse_exact_int};
 use core::cmp::Ordering;
-use core::fmt;
 use std::collections::BTreeMap;
 
 pub type PatternMatcher = fn(&str) -> bool;
@@ -19,120 +18,6 @@ impl JsonSchemaError {
             message: message.into(),
         }
     }
-}
-
-const MAX_SAFE_INT_U64: u64 = 9_007_199_254_740_991;
-const MAX_SAFE_INT_I64: i64 = 9_007_199_254_740_991;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct JsonInteger(i64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ParsedInt {
-    Safe(i64),
-    OutOfRange,
-    NotInteger,
-}
-
-impl JsonInteger {
-    pub const MIN: i64 = -MAX_SAFE_INT_I64;
-    pub const MAX: u64 = MAX_SAFE_INT_U64;
-
-    #[must_use]
-    pub fn from_number(num: &JsonNumber) -> Option<Self> {
-        match parse_exact_int(num) {
-            ParsedInt::Safe(val) => Some(Self(val)),
-            ParsedInt::OutOfRange | ParsedInt::NotInteger => None,
-        }
-    }
-
-    #[must_use]
-    pub fn from_exact(value: &ExactJson) -> Option<Self> {
-        value.as_number().and_then(Self::from_number)
-    }
-
-    #[must_use]
-    pub fn from_u64(value: u64) -> Option<Self> {
-        (value <= Self::MAX)
-            .then(|| i64::try_from(value).ok().map(Self))
-            .flatten()
-    }
-
-    #[must_use]
-    pub const fn from_i64(value: i64) -> Option<Self> {
-        if value >= Self::MIN && value <= MAX_SAFE_INT_I64 {
-            Some(Self(value))
-        } else {
-            None
-        }
-    }
-
-    #[must_use]
-    pub fn from_usize(value: usize) -> Option<Self> {
-        u64::try_from(value).ok().and_then(Self::from_u64)
-    }
-
-    #[must_use]
-    pub const fn as_i64(self) -> i64 {
-        self.0
-    }
-
-    #[must_use]
-    pub fn to_u64(self) -> Option<u64> {
-        u64::try_from(self.0).ok()
-    }
-
-    #[must_use]
-    pub fn to_usize(self) -> Option<usize> {
-        usize::try_from(self.0).ok()
-    }
-
-    #[must_use]
-    pub const fn is_positive(self) -> bool {
-        self.0 > 0
-    }
-
-    #[must_use]
-    pub const fn is_non_negative(self) -> bool {
-        self.0 >= 0
-    }
-}
-
-impl fmt::Display for JsonInteger {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-fn sig_to_safe_u64(sig: &str, trailing_zeros: usize) -> Option<u64> {
-    let mut acc: u64 = 0;
-    for byte in sig.bytes() {
-        let digit = byte.checked_sub(b'0')?;
-        acc = acc.checked_mul(10)?.checked_add(u64::from(digit))?;
-    }
-    for _ in 0..trailing_zeros {
-        acc = acc.checked_mul(10)?;
-    }
-    (acc <= MAX_SAFE_INT_U64).then_some(acc)
-}
-
-fn parse_exact_int(num: &JsonNumber) -> ParsedInt {
-    let NormalizedDecimal::NonZero { neg, exp, sig } = num.normalized() else {
-        return ParsedInt::Safe(0);
-    };
-    let Ok(exp_u) = usize::try_from(*exp) else {
-        return ParsedInt::NotInteger;
-    };
-    let Some(trailing_zeros) = exp_u.checked_sub(sig.len().saturating_sub(1)) else {
-        return ParsedInt::NotInteger;
-    };
-    if exp_u > 15 {
-        return ParsedInt::OutOfRange;
-    }
-    let Some(mag) = sig_to_safe_u64(sig, trailing_zeros).and_then(|u| i64::try_from(u).ok()) else {
-        return ParsedInt::OutOfRange;
-    };
-    ParsedInt::Safe(if *neg { mag.saturating_neg() } else { mag })
 }
 
 pub(super) fn cmp_exact_number(a: &JsonNumber, b: &JsonNumber) -> Ordering {
@@ -322,7 +207,7 @@ fn check_type_constraint(
                     .as_number()
                     .is_some_and(|n| matches!(parse_exact_int(n), ParsedInt::OutOfRange))
             {
-                format!("integer exceeds safe range +/-{MAX_SAFE_INT_U64}")
+                format!("integer exceeds safe range +/-{}", JsonInteger::MAX)
             } else {
                 format!("expected {expected}")
             };

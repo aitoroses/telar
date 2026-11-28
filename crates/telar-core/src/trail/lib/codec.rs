@@ -316,11 +316,10 @@ pub(super) fn encode_open_origin(origin: &OpenOrigin) -> ExactJson {
     }
 }
 
-fn with_opt(mut v: ExactJson, key: &str, opt: Option<&str>) -> ExactJson {
-    if let (Some(val), ExactJson::Object(obj)) = (opt, &mut v) {
-        obj.insert(key.to_owned(), s(val));
+fn insert_opt(map: &mut BTreeMap<String, ExactJson>, key: &str, opt: Option<&str>) {
+    if let Some(val) = opt {
+        map.insert(key.to_owned(), s(val));
     }
-    v
 }
 
 fn enc_bound(bound: &BoundKey) -> ExactJson {
@@ -338,17 +337,21 @@ fn enc_binding(binding: &SeatBinding) -> ExactJson {
     }
 }
 
-pub(super) fn encode_t5a_payload(fact: &Fact) -> ExactJson {
+pub(super) fn write_t5a_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
     if let Fact::SeatBound {
         seat_id: sid,
         role: r,
         binding,
     } = fact
     {
-        return ex!("seat_id" => s(sid.as_str()), "role" => s(r.as_str()), "binding" => enc_binding(binding));
+        map.insert("seat_id".to_owned(), s(sid.as_str()));
+        map.insert("role".to_owned(), s(r.as_str()));
+        map.insert("binding".to_owned(), enc_binding(binding));
+        return;
     }
     if let Fact::SeatClosed { seat_id: sid } = fact {
-        return ex!("seat_id" => s(sid.as_str()));
+        map.insert("seat_id".to_owned(), s(sid.as_str()));
+        return;
     }
     if let Fact::RoleAvailabilityChanged {
         role: r,
@@ -356,8 +359,10 @@ pub(super) fn encode_t5a_payload(fact: &Fact) -> ExactJson {
         reason,
     } = fact
     {
-        let base = ex!("role" => s(r.as_str()), "available" => ExactJson::Bool(*a));
-        return with_opt(base, "reason", reason.as_ref().map(NonEmptyString::as_str));
+        map.insert("role".to_owned(), s(r.as_str()));
+        map.insert("available".to_owned(), ExactJson::Bool(*a));
+        insert_opt(map, "reason", reason.as_ref().map(NonEmptyString::as_str));
+        return;
     }
     if let Fact::AnswerRecorded {
         case_id: c,
@@ -367,8 +372,17 @@ pub(super) fn encode_t5a_payload(fact: &Fact) -> ExactJson {
         payload,
     } = fact
     {
-        return ex!("case_id" => s(c.as_str()), "seat_id" => s(sid.as_str()), "role" => s(r.as_str()), "shape" => s(sh.as_str()), "payload" => ExactJson::Object(payload.clone()));
+        map.insert("case_id".to_owned(), s(c.as_str()));
+        map.insert("seat_id".to_owned(), s(sid.as_str()));
+        map.insert("role".to_owned(), s(r.as_str()));
+        map.insert("shape".to_owned(), s(sh.as_str()));
+        map.insert("payload".to_owned(), ExactJson::Object(payload.clone()));
+        return;
     }
+    write_t5a_more(fact, map);
+}
+
+fn write_t5a_more(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
     if let Fact::AuthorizationRecorded {
         case_id: c,
         class: cl,
@@ -377,13 +391,13 @@ pub(super) fn encode_t5a_payload(fact: &Fact) -> ExactJson {
         on_behalf_of: ob,
     } = fact
     {
-        let base = ex!("case_id" => s(c.as_str()), "class" => s(cl.as_str()), "by_seat" => s(bs.as_str()), "by_role" => s(br.as_str()));
-        return with_opt(base, "on_behalf_of", ob.as_ref().map(RoleName::as_str));
+        map.insert("case_id".to_owned(), s(c.as_str()));
+        map.insert("class".to_owned(), s(cl.as_str()));
+        map.insert("by_seat".to_owned(), s(bs.as_str()));
+        map.insert("by_role".to_owned(), s(br.as_str()));
+        insert_opt(map, "on_behalf_of", ob.as_ref().map(RoleName::as_str));
+        return;
     }
-    encode_msg_or_state(fact)
-}
-
-fn encode_msg_or_state(fact: &Fact) -> ExactJson {
     if let Fact::MessageRecorded {
         case_id: c,
         origin,
@@ -402,13 +416,19 @@ fn encode_msg_or_state(fact: &Fact) -> ExactJson {
                 payload_pair("kind", "step-effect", "step", st.as_str())
             }
         };
-        let base = ex!("case_id" => s(c.as_str()), "origin" => orig, "to_role" => s(tr.as_str()), "message_kind" => s(mk.as_str()), "payload" => ExactJson::Object(payload.clone()), "rendered" => s(rd));
-        return with_opt(base, "from_role", fr.as_ref().map(RoleName::as_str));
+        map.insert("case_id".to_owned(), s(c.as_str()));
+        map.insert("origin".to_owned(), orig);
+        map.insert("to_role".to_owned(), s(tr.as_str()));
+        map.insert("message_kind".to_owned(), s(mk.as_str()));
+        map.insert("payload".to_owned(), ExactJson::Object(payload.clone()));
+        map.insert("rendered".to_owned(), s(rd));
+        insert_opt(map, "from_role", fr.as_ref().map(RoleName::as_str));
+        return;
     }
-    encode_data_or_bound(fact)
+    write_t5a_tail(fact, map);
 }
 
-fn encode_data_or_bound(fact: &Fact) -> ExactJson {
+fn write_t5a_tail(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
     if let Fact::CaseDataRecorded {
         case_id: c,
         field: f,
@@ -420,7 +440,11 @@ fn encode_data_or_bound(fact: &Fact) -> ExactJson {
             RecordMode::Set => "set",
             RecordMode::Append => "append",
         };
-        return ex!("case_id" => s(c.as_str()), "field" => s(f), "mode" => s(m), "value" => value.clone());
+        map.insert("case_id".to_owned(), s(c.as_str()));
+        map.insert("field".to_owned(), s(f));
+        map.insert("mode".to_owned(), s(m));
+        map.insert("value".to_owned(), value.clone());
+        return;
     }
     if let Fact::BoundLimitReached {
         case_id: c,
@@ -430,8 +454,20 @@ fn encode_data_or_bound(fact: &Fact) -> ExactJson {
         owner_role: o,
     } = fact
     {
-        return ex!("case_id" => s(c.as_str()), "bound" => enc_bound(bound), "step" => s(st.as_str()), "limit" => ExactJson::Number(JsonNumber::from_u64(limit.get())), "owner_role" => s(o.as_str()));
+        map.insert("case_id".to_owned(), s(c.as_str()));
+        map.insert("bound".to_owned(), enc_bound(bound));
+        map.insert("step".to_owned(), s(st.as_str()));
+        map.insert(
+            "limit".to_owned(),
+            ExactJson::Number(JsonNumber::from_json_integer(limit.as_json_integer())),
+        );
+        map.insert("owner_role".to_owned(), s(o.as_str()));
+        return;
     }
+    write_t5a_end(fact, map);
+}
+
+fn write_t5a_end(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
     if let Fact::BoundResolved {
         case_id: c,
         bound,
@@ -440,7 +476,12 @@ fn encode_data_or_bound(fact: &Fact) -> ExactJson {
         note: n,
     } = fact
     {
-        return ex!("case_id" => s(c.as_str()), "bound" => enc_bound(bound), "step" => s(st.as_str()), "resolution" => s(r.as_str()), "note" => s(n.as_str()));
+        map.insert("case_id".to_owned(), s(c.as_str()));
+        map.insert("bound".to_owned(), enc_bound(bound));
+        map.insert("step".to_owned(), s(st.as_str()));
+        map.insert("resolution".to_owned(), s(r.as_str()));
+        map.insert("note".to_owned(), s(n.as_str()));
+        return;
     }
     if let Fact::ChildEnded {
         parent_case_id: p,
@@ -449,7 +490,9 @@ fn encode_data_or_bound(fact: &Fact) -> ExactJson {
         outcome: o,
     } = fact
     {
-        return ex!("parent_case_id" => s(p.as_str()), "child_case_id" => s(c.as_str()), "protocol" => s(pr.as_str()), "outcome" => s(o.as_str()));
+        map.insert("parent_case_id".to_owned(), s(p.as_str()));
+        map.insert("child_case_id".to_owned(), s(c.as_str()));
+        map.insert("protocol".to_owned(), s(pr.as_str()));
+        map.insert("outcome".to_owned(), s(o.as_str()));
     }
-    ExactJson::Null
 }
