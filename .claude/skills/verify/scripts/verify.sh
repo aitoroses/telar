@@ -3,7 +3,7 @@ set -euo pipefail
 
 root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 skill="$root/.claude/skills/verify"
-target="$(cargo metadata --format-version 1 --no-deps --offline --manifest-path "$root/Cargo.toml" | jq -r .target_directory)"
+target="${CARGO_TARGET_DIR:-$root/target}"
 bin="$target/debug/telar"
 
 usage() {
@@ -23,8 +23,13 @@ cmd_build() {
 }
 
 cmd_doctor() {
-    local problems=0 want got stale
-    want="telar $(cargo metadata --format-version 1 --no-deps --offline --manifest-path "$root/Cargo.toml" | jq -r '.packages[] | select(.name == "telar-cli") | .version')"
+    local problems=0 pkgid want got stale
+    for tool in cargo jq sqlite3; do
+        command -v "$tool" >/dev/null || { echo "MISSING tool $tool"; problems=1; }
+    done
+    [ "$problems" -eq 0 ] || exit 1
+    pkgid="$(cargo pkgid --offline --manifest-path "$root/Cargo.toml" -p telar-cli)"
+    want="telar ${pkgid##*[#@]}"
     if [ ! -x "$bin" ]; then
         echo "MISSING binary $bin: run verify.sh build"
         exit 1
@@ -33,21 +38,19 @@ cmd_doctor() {
     [ "$got" = "$want" ] || { echo "VERSION got '$got' want '$want'"; problems=1; }
     stale="$(cd "$root" && find crates Cargo.toml Cargo.lock -type f -newer "$bin" -not -path '*/target/*' | head -n 1)"
     [ -z "$stale" ] || { echo "STALE $stale is newer than $bin: run verify.sh build"; problems=1; }
-    for tool in jq sqlite3; do
-        command -v "$tool" >/dev/null || { echo "MISSING tool $tool"; problems=1; }
-    done
     [ "$problems" -eq 0 ] || exit 1
     echo "doctor: ok $got $bin head $(git -C "$root" rev-parse --short HEAD)"
 }
 
 cmd_new() {
-    local label="${1:?label}" run_dir scratch tmp="${TMPDIR:-/tmp}"
+    local label="${1:?label}" doctor run_dir scratch tmp="${TMPDIR:-/tmp}"
+    doctor="$(cmd_doctor)" || { echo "$doctor"; exit 1; }
     run_dir="$target/verify/$(date -u +%Y%m%dT%H%M%SZ)-$label"
     scratch="$(mktemp -d "${tmp%/}/telar-verify.XXXXXX")"
     mkdir -p "$run_dir"
     printf '%s\n' "$scratch" >"$run_dir/scratch"
     git -C "$root" rev-parse HEAD >"$run_dir/head"
-    cmd_doctor | tee "$run_dir/doctor.txt"
+    echo "$doctor" | tee "$run_dir/doctor.txt"
     cp "$root"/docs/design/examples/t2-gated-check.scenario.json "$root"/docs/design/examples/t2-gated-check.spec.json "$scratch/"
     cp "$skill"/fixtures/* "$scratch/"
     echo "run dir: $run_dir"

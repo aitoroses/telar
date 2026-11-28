@@ -18,10 +18,10 @@
 
 Preconditions: baseline.
 
-- **Valid file.** Run `verify.sh run "$RUN" check-valid check scenario t2-gated-check.scenario.json`. Stdout is `VALID t2-gated-check.scenario.json: t2/check-gated-release (8 steps)` and `exit=0`.
-- **Invalid file.** Run `verify.sh run "$RUN" check-invalid check scenario invalid.scenario.json`. Stderr has `INVALID invalid.scenario.json:` and `steps[0].input.kind: string does not match pattern`, and `exit=1`.
-- **Directory.** Run `verify.sh run "$RUN" check-dir check scenario "$SCRATCH"`. Stdout has `VALID` lines for `plugin.scenario.json` and `t2-gated-check.scenario.json`, stderr has `INVALID .../invalid.scenario.json:`, and `exit=1`.
-- **Missing.** Run `verify.sh run "$RUN" check-missing check scenario missing.scenario.json`. Stderr is `error: missing.scenario.json: file not found under granted root: missing.scenario.json` and `exit=1`.
+- **Valid file.** Run `$S run "$RUN" check-valid check scenario t2-gated-check.scenario.json`. Stdout is `VALID t2-gated-check.scenario.json: t2/check-gated-release (8 steps)` and `exit=0`.
+- **Invalid file.** Run `$S run "$RUN" check-invalid check scenario invalid.scenario.json`. Stderr has `INVALID invalid.scenario.json:` and `steps[0].input.kind: string does not match pattern`, and `exit=1`.
+- **Directory.** Run `$S run "$RUN" check-dir check scenario "$SCRATCH"`. Stdout has `VALID` lines for `plugin.scenario.json` and `t2-gated-check.scenario.json`, stderr has `INVALID .../invalid.scenario.json:`, and `exit=1`.
+- **Missing.** Run `$S run "$RUN" check-missing check scenario missing.scenario.json`. Stderr is `error: missing.scenario.json: file not found under granted root: missing.scenario.json` and `exit=1`.
 
 ## Gotchas
 

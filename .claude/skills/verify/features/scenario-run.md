@@ -22,13 +22,13 @@
 
 Preconditions: baseline.
 
-- **Pass in memory.** Run `verify.sh run "$RUN" run-mem scenario run t2-gated-check.scenario.json`. Stdout is `PASSED t2-gated-check.scenario.json (t2/check-gated-release, 8 steps, replay ok)` and `exit=0`. `ls "$SCRATCH"` shows no new file.
-- **Pass with trail.** Run `verify.sh run "$RUN" run-trail scenario run --trail run.sqlite t2-gated-check.scenario.json`, then `verify.sh trail "$RUN" run.sqlite`. `exit=0` and the dump has 8 facts, the first `case-opened`.
-- **Fail.** Run the same command again with the same trail: `verify.sh run "$RUN" run-reuse scenario run --trail run.sqlite t2-gated-check.scenario.json`. Stderr has `FAILED` and `UNIQUE constraint failed: facts.id`, and `exit=1`.
-- **Unsupported.** Run `verify.sh run "$RUN" run-unsupported scenario run plugin.scenario.json`. Stderr has `UNSUPPORTED` and `requires --plugin guild`, and `exit=2`.
-- **Allow unsupported.** Run `verify.sh run "$RUN" run-allow scenario run --allow-unsupported plugin.scenario.json`. Stderr still has `UNSUPPORTED` and `exit=0`.
-- **Trail with two paths.** Run `verify.sh run "$RUN" run-two scenario run --trail two.sqlite t2-gated-check.scenario.json plugin.scenario.json`. Stderr is `error: --trail supports one scenario path at a time` and `exit=1`.
-- **Invalid.** Run `verify.sh run "$RUN" run-invalid scenario run invalid.scenario.json`. Stderr has `INVALID` and `exit=1`.
+- **Pass in memory.** Run `$S run "$RUN" run-mem scenario run t2-gated-check.scenario.json`. Stdout is `PASSED t2-gated-check.scenario.json (t2/check-gated-release, 8 steps, replay ok)` and `exit=0`. `ls "$SCRATCH"` shows no new file.
+- **Pass with trail.** Run `$S run "$RUN" run-trail scenario run --trail run.sqlite t2-gated-check.scenario.json`, then `$S trail "$RUN" run.sqlite`. `exit=0` and the dump has 8 facts, the first `case-opened`.
+- **Fail.** Run the same command again with the same trail: `$S run "$RUN" run-reuse scenario run --trail run.sqlite t2-gated-check.scenario.json`. Stderr has `FAILED` and `UNIQUE constraint failed: facts.id`, and `exit=1`.
+- **Unsupported.** Run `$S run "$RUN" run-unsupported scenario run plugin.scenario.json`. Stderr has `UNSUPPORTED` and `requires --plugin guild`, and `exit=2`.
+- **Allow unsupported.** Run `$S run "$RUN" run-allow scenario run --allow-unsupported plugin.scenario.json`. Stderr still has `UNSUPPORTED` and `exit=0`.
+- **Trail with two paths.** Run `$S run "$RUN" run-two scenario run --trail two.sqlite t2-gated-check.scenario.json plugin.scenario.json`. Stderr is `error: --trail supports one scenario path at a time` and `exit=1`.
+- **Invalid.** Run `$S run "$RUN" run-invalid scenario run invalid.scenario.json`. Stderr has `INVALID` and `exit=1`.
 
 ## Gotchas
 

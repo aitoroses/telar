@@ -1,12 +1,16 @@
 {
   "format": "telar.scenario/1",
   "id": "verify/plugin-config-check",
-  "title": "a stdio plugin fills input:guild.config-check from the scenario config",
+  "title": "a stdio plugin fills input:guild.config-check from the scenario config on two steps",
   "spec": "./t2-gated-check.spec.json",
   "config": { "team": "alpha" },
   "steps": [
     {
       "input": { "kind": "guild.config-check", "rawConfig": { "ok": true } },
+      "expect": { "extensions": { "guild.config-errors": [], "guild.team": "alpha" } }
+    },
+    {
+      "input": { "kind": "guild.config-check", "rawConfig": { "ok": false } },
       "expect": { "extensions": { "guild.config-errors": [], "guild.team": "alpha" } }
     }
   ]

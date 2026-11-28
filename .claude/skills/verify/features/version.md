@@ -15,8 +15,8 @@
 
 Preconditions: baseline.
 
-- **Print.** Run `verify.sh run "$RUN" version --version`. Stdout is exactly `telar 0.1.0` (the version in `crates/telar-cli/Cargo.toml`) and `exit=0`.
-- **Strict.** Run `verify.sh run "$RUN" version-extra --version extra`. Stderr starts with `error: usage:` and `exit=1`.
+- **Print.** Run `$S run "$RUN" version --version`. Stdout is exactly `telar 0.1.0` (the version in `crates/telar-cli/Cargo.toml`) and `exit=0`.
+- **Strict.** Run `$S run "$RUN" version-extra --version extra`. Stderr starts with `error: usage:` and `exit=1`.
 
 ## Gotchas
 

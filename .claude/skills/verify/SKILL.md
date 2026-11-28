@@ -7,7 +7,7 @@ description: Drive the real `telar` CLI binary the way a user does and capture p
 
 The user surface is one short-lived binary, `telar`. There is no server. Each drive builds the binary once, runs it in a scratch directory that only this run owns, and writes the command, stdout, stderr, exit code and trail contents to an evidence directory that cleanup keeps.
 
-All steps go through [`scripts/verify.sh`](scripts/verify.sh). Run it from anywhere inside the checkout. It locates the repo with `git` and the binary with `cargo metadata`, so it works from a worktree. The feature recipes are in [`features/README.md`](features/README.md).
+All steps go through [`scripts/verify.sh`](scripts/verify.sh). Run it from anywhere inside the checkout. It locates the repo with `git` and the binary at `$CARGO_TARGET_DIR/debug/telar`, or `<repo>/target/debug/telar` when that is unset, so it works from a worktree. The feature recipes are in [`features/README.md`](features/README.md).
 
 ## Launch
 
@@ -17,7 +17,7 @@ $S build                 # cargo build --locked -p telar-cli, then prints "telar
 $S new <label>           # prints "run dir: ..." and "scratch: ..."
 ```
 
-`new` runs the doctor, records `HEAD`, creates a fresh scratch directory under `$TMPDIR/telar-verify.XXXXXX` and copies into it the shipped example `t2-gated-check.scenario.json`, its spec `t2-gated-check.spec.json`, and the fixtures from [`fixtures/`](fixtures/). Ready means `new` printed `doctor: ok`. Keep the two printed paths as `RUN` and `SCRATCH` for the rest of the run.
+`new` runs the doctor, records `HEAD`, creates a fresh scratch directory under `$TMPDIR/telar-verify.XXXXXX` and copies into it the shipped example `t2-gated-check.scenario.json`, its spec `t2-gated-check.spec.json`, and the fixtures from [`fixtures/`](fixtures/). Ready means `new` printed `doctor: ok`. When the doctor fails, `new` prints its problems, exits 1 and creates nothing. Keep the two printed paths as `RUN` and `SCRATCH` for the rest of the run.
 
 Two runs never share state. Each `new` makes its own scratch and evidence directory, and trails are written inside the scratch.
 
@@ -27,12 +27,12 @@ Two runs never share state. Each `new` makes its own scratch and evidence direct
 $S doctor
 ```
 
-Read only. It prints `doctor: ok telar <version> <binary> head <sha>` and exits 0, or names each problem and exits 1:
+Read only. It checks its tools first, so a missing tool is reported before anything uses it. It prints `doctor: ok telar <version> <binary> head <sha>` and exits 0, or names each problem and exits 1:
 
+- `MISSING tool cargo|jq|sqlite3`: install it. The plugin stub needs `jq` and trail evidence needs `sqlite3`.
 - `MISSING binary`: run `$S build`.
 - `VERSION`: the binary's `--version` differs from `telar-cli`'s `Cargo.toml` version.
 - `STALE <file>`: a source file under `crates/`, `Cargo.toml` or `Cargo.lock` is newer than the binary. Rebuild before you trust any result.
-- `MISSING tool jq|sqlite3`: the plugin stub needs `jq` and trail evidence needs `sqlite3`.
 
 ## Drive
 
@@ -84,5 +84,5 @@ It stops any process whose command line contains the scratch path (only plugin c
 
 - [`scripts/verify.sh`](scripts/verify.sh): `build | doctor | new <label> | run <run-dir> <name> [telar args...] | trail <run-dir> <trail.sqlite> | cleanup <run-dir>`.
 - [`fixtures/plugin.sh`](fixtures/plugin.sh): a stdio plugin that fills `input:guild.config-check`. Invoke it as `--plugin guild --exec "$SCRATCH/plugin.sh" --arg "$SCRATCH/calls.log"`. It answers with `guild.team` from the scenario config's `team`, or sends an error frame `BAD_CFG` when the config has no `team`.
-- [`fixtures/plugin.scenario.json`](fixtures/plugin.scenario.json): one step that needs the `guild` plugin and expects `guild.team` = `alpha`.
+- [`fixtures/plugin.scenario.json`](fixtures/plugin.scenario.json): two steps that each need the `guild` plugin and expect `guild.team` = `alpha`.
 - [`fixtures/invalid.scenario.json`](fixtures/invalid.scenario.json): a scenario that `check scenario` refuses.

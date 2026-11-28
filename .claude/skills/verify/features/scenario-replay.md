@@ -16,11 +16,11 @@
 
 Preconditions: baseline, plus a trail from [Run scenarios](./scenario-run.md) `run-trail` at `SCRATCH/run.sqlite`.
 
-- **Replay.** Run `verify.sh run "$RUN" replay scenario replay run.sqlite`. Stdout is `REPLAY_OK run.sqlite: 2 cases, 8 entries` and `exit=0`.
-- **Missing trail.** Run `verify.sh run "$RUN" replay-missing scenario replay none.sqlite`. Stderr starts with `REPLAY_ERROR none.sqlite: file not found` and `exit=1`.
+- **Replay.** Run `$S run "$RUN" replay scenario replay run.sqlite`. Stdout is `REPLAY_OK run.sqlite: 2 cases, 8 entries` and `exit=0`.
+- **Missing trail.** Run `$S run "$RUN" replay-missing scenario replay none.sqlite`. Stderr starts with `REPLAY_ERROR none.sqlite: file not found` and `exit=1`.
 - **No plugin launch.** See `plugin-replay` in [Stdio plugins](./stdio-plugins.md).
 
 ## Gotchas
 
 - Replay never creates a file. A typo in the path is `REPLAY_ERROR`, not an empty trail.
-- The entry count equals the row count of `facts` in the `verify.sh trail` dump. Compare the two.
+- The entry count equals the row count of `facts` in the `$S trail` dump. Compare the two.
