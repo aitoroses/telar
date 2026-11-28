@@ -41,13 +41,6 @@ pub fn preflight(
             "installation config plugins are outside T5a (belongs to T4)",
         ));
     }
-    if !scenario.world.seats.is_empty() {
-        out.push(UnsupportedFeature::new(
-            "world.seats",
-            "world.seats",
-            "scripted world.seats drain lands in the next PR",
-        ));
-    }
     for notice in &scenario.world.unsupported_fields {
         out.push(UnsupportedFeature::new(
             notice.path.clone(),

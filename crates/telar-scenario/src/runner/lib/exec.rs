@@ -1,5 +1,7 @@
 use super::preflight::{UnsupportedFeature, preflight};
-use super::t5a::{check_t5a_expects, resolve_step_binds, run_t5a_input, verify_t5a_replay};
+use super::t5a::{
+    check_t5a_expects, drain_world_seats, resolve_step_binds, run_t5a_input, verify_t5a_replay,
+};
 use crate::loader::{
     AwaitedCheckExpect, LoadedScenario, ResultExpect, ScenarioInput, ScenarioStep, StepExpect,
     TrailExpect, TrailScope, ValidationIssue, WorldExpect,
@@ -8,7 +10,7 @@ use crate::matcher::{entry_to_match_value, matches_subset, substitute_aliases};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use telar_core::case::{AwaitedCheck, CaseSnapshot, Engine, EngineError, replay_from_store};
-use telar_core::protocol::{CaseId, DataMap, ValidatorRegistry, canonicalize_json};
+use telar_core::protocol::{CaseId, DataMap, RoleName, ValidatorRegistry, canonicalize_json};
 use telar_core::trail::{Entry, TrailStore};
 use telar_core::world::ManualClock;
 use telar_powers::files::FilesPower;
@@ -199,24 +201,18 @@ fn execute_steps(
     .map_err(|err| ScenarioOutcome::Failed {
         failures: vec![ScenarioFailure::new(0, "engine.init", err.to_string())],
     })?;
-    let mut aliases: BTreeMap<String, String> = BTreeMap::new();
+    let mut state = StepState {
+        aliases: BTreeMap::new(),
+        consumed: BTreeMap::new(),
+    };
     let mut all_entries: Vec<Entry> = Vec::new();
     for (idx, step) in scenario.steps.iter().enumerate() {
-        let result = run_single_input(&mut engine, &step.input, &mut aliases);
-        if result.ok && !step.binds.is_empty() {
-            let unresolved = resolve_step_binds(&step.binds, &result.entries, &mut aliases);
-            if !unresolved.is_empty() {
-                let failures = unresolved
-                    .into_iter()
-                    .map(|(n, msg)| ScenarioFailure::new(idx, format!("bind.{n}"), msg))
-                    .collect();
-                return Err(ScenarioOutcome::Failed { failures });
-            }
-        }
+        let mut result = run_single_input(&mut engine, &step.input, &mut state.aliases);
+        finish_step_effects((idx, step, scenario), &mut engine, &mut result, &mut state)?;
         all_entries.extend(result.entries.iter().cloned());
         let view = RunView {
             engine: &engine,
-            aliases: &aliases,
+            aliases: &state.aliases,
             all_entries: &all_entries,
         };
         let failures = check_step_expect(idx, step, &result, &view);
@@ -226,6 +222,51 @@ fn execute_steps(
     }
     let snapshots = engine.snapshots();
     Ok((snapshots, scenario.steps.len(), engine))
+}
+
+struct StepState {
+    aliases: BTreeMap<String, String>,
+    consumed: BTreeMap<RoleName, Vec<bool>>,
+}
+
+fn finish_step_effects(
+    (idx, step, scenario): (usize, &ScenarioStep, &LoadedScenario),
+    engine: &mut Engine<SqliteTrailStore, ManualClock>,
+    result: &mut StepResult,
+    state: &mut StepState,
+) -> Result<(), ScenarioOutcome> {
+    if !result.ok {
+        return Ok(());
+    }
+    if !step.binds.is_empty() {
+        drop(resolve_step_binds(
+            &step.binds,
+            &result.entries,
+            &mut state.aliases,
+        ));
+    }
+    let expects_err = step
+        .expect
+        .as_ref()
+        .and_then(|e| e.result.as_ref())
+        .and_then(|r| r.ok)
+        == Some(false);
+    if !expects_err {
+        let drained = drain_world_seats(idx, scenario, engine, &state.aliases, &mut state.consumed)
+            .map_err(|f| ScenarioOutcome::Failed { failures: vec![f] })?;
+        result.entries.extend(drained);
+    }
+    if !step.binds.is_empty() {
+        let unresolved = resolve_step_binds(&step.binds, &result.entries, &mut state.aliases);
+        if !unresolved.is_empty() {
+            let failures = unresolved
+                .into_iter()
+                .map(|(n, msg)| ScenarioFailure::new(idx, format!("bind.{n}"), msg))
+                .collect();
+            return Err(ScenarioOutcome::Failed { failures });
+        }
+    }
+    Ok(())
 }
 
 struct RunView<'a> {
