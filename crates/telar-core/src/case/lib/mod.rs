@@ -702,10 +702,10 @@ fn apply_fact_to_table(
     table: &mut CaseTable,
     spec: &CasesSpec,
     (fact, fact_id): (&Fact, &FactId),
-    (validators, evaluators): Seams<'_>,
+    seams: Seams<'_>,
 ) -> Result<(), ReplayError> {
     match fact {
-        Fact::CaseOpened { .. } => apply_open_t5a(artifacts, table, spec, fact, validators),
+        Fact::CaseOpened { .. } => apply_open_t5a(artifacts, table, spec, fact, seams.0),
         Fact::CheckObserved {
             case_id: id,
             check,
@@ -713,13 +713,7 @@ fn apply_fact_to_table(
             ok,
             method,
             ..
-        } => apply_check_observed(
-            table,
-            spec,
-            (fact, (id, check, args, *ok)),
-            method,
-            (validators, evaluators),
-        ),
+        } => apply_check_observed(table, spec, (fact, (id, check, args, *ok)), method, seams),
         Fact::StepTaken {
             case_id,
             step,
@@ -736,13 +730,15 @@ fn apply_fact_to_table(
                 to,
                 visit: *visit,
             },
-            (validators, evaluators),
+            seams,
         ),
         Fact::CaseClosed { case_id, state } => apply_case_closed(table, spec, case_id, state),
         Fact::CaseCancelled { case_id, reason } => {
             apply_case_cancelled(table, spec, case_id, reason.as_str())
         }
-        Fact::ExtensionObserved(_) => Ok(()),
+        Fact::ExtensionObserved(_) | Fact::MessageDelivered(_) | Fact::MessageWithheld { .. } => {
+            Ok(())
+        }
         Fact::SeatBound { .. }
         | Fact::SeatClosed { .. }
         | Fact::RoleAvailabilityChanged { .. }
@@ -752,7 +748,7 @@ fn apply_fact_to_table(
         | Fact::CaseDataRecorded { .. }
         | Fact::BoundLimitReached { .. }
         | Fact::BoundResolved { .. }
-        | Fact::ChildEnded { .. } => apply_t5a_fact(table, spec, (fact, fact_id), validators),
+        | Fact::ChildEnded { .. } => apply_t5a_fact(table, spec, (fact, fact_id), seams.0),
     }
 }
 

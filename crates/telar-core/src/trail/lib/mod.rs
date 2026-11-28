@@ -5,6 +5,7 @@ mod method;
 pub use self::extension::{
     ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, InputDigest, StepIndex,
 };
+pub use crate::protocol::FactId;
 
 use self::codec::{
     encode_open_origin, parse_bound_resolution, parse_open_origin, parse_t5a_fact, write_t5a_fields,
@@ -20,37 +21,86 @@ use crate::protocol::{
 use crate::seat::{SeatBinding, SeatId, SeatLabels};
 use crate::world::TimestampMs;
 use core::fmt;
+use core::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use thiserror::Error;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FactId(String);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Attempt(NonZeroU32);
 
-impl FactId {
-    pub fn new(value: impl Into<String>) -> Result<Self, TrailError> {
-        let raw = value.into();
-        if !CaseId::is_valid_non_empty(&raw) {
-            return Err(TrailError::EmptyId);
+impl Attempt {
+    pub const FIRST: Self = Self(NonZeroU32::MIN);
+
+    #[must_use]
+    pub const fn new(value: u32) -> Option<Self> {
+        match NonZeroU32::new(value) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
         }
-        Ok(Self(raw))
     }
 
     #[must_use]
-    pub fn from_counter(counter: u64) -> Self {
-        Self(format!("f-{counter:06}"))
+    pub fn from_exact(value: &ExactJson) -> Option<Self> {
+        let int = JsonInteger::from_exact(value)?;
+        let raw = u32::try_from(int.as_i64()).ok()?;
+        Self::new(raw)
     }
 
     #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
+    pub const fn get(self) -> u32 {
+        self.0.get()
     }
 }
 
-impl fmt::Display for FactId {
+impl fmt::Display for Attempt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        self.0.fmt(f)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageDelivery {
+    case_id: CaseId,
+    message: FactId,
+    seat_id: SeatId,
+    attempt: Attempt,
+}
+
+impl MessageDelivery {
+    pub(super) const fn from_stored(
+        case_id: CaseId,
+        message: FactId,
+        seat_id: SeatId,
+        attempt: Attempt,
+    ) -> Self {
+        Self {
+            case_id,
+            message,
+            seat_id,
+            attempt,
+        }
+    }
+
+    #[must_use]
+    pub const fn case_id(&self) -> &CaseId {
+        &self.case_id
+    }
+
+    #[must_use]
+    pub const fn message(&self) -> &FactId {
+        &self.message
+    }
+
+    #[must_use]
+    pub const fn seat_id(&self) -> &SeatId {
+        &self.seat_id
+    }
+
+    #[must_use]
+    pub const fn attempt(&self) -> Attempt {
+        self.attempt
     }
 }
 
@@ -460,6 +510,14 @@ pub enum Fact {
         payload: DataMap,
         rendered: String,
     },
+    MessageDelivered(MessageDelivery),
+    MessageWithheld {
+        case_id: CaseId,
+        message: FactId,
+        seat_id: SeatId,
+        attempt: Attempt,
+        reason: NonEmptyString,
+    },
     CaseDataRecorded {
         case_id: CaseId,
         field: String,
@@ -523,6 +581,8 @@ impl Fact {
             Self::AnswerRecorded { .. } => "answer-recorded",
             Self::AuthorizationRecorded { .. } => "authorization-recorded",
             Self::MessageRecorded { .. } => "message-recorded",
+            Self::MessageDelivered(_) => "message-delivered",
+            Self::MessageWithheld { .. } => "message-withheld",
             Self::CaseDataRecorded { .. } => "case-data-recorded",
             Self::BoundLimitReached { .. } => "bound-limit-reached",
             Self::BoundResolved { .. } => "bound-resolved",
@@ -542,6 +602,7 @@ impl Fact {
             | Self::AnswerRecorded { case_id, .. }
             | Self::AuthorizationRecorded { case_id, .. }
             | Self::MessageRecorded { case_id, .. }
+            | Self::MessageWithheld { case_id, .. }
             | Self::CaseDataRecorded { case_id, .. }
             | Self::BoundLimitReached { case_id, .. }
             | Self::BoundResolved { case_id, .. }
@@ -549,6 +610,7 @@ impl Fact {
             | Self::StepTaken { case_id, .. }
             | Self::CaseClosed { case_id, .. }
             | Self::CaseCancelled { case_id, .. } => Some(case_id),
+            Self::MessageDelivered(delivery) => Some(delivery.case_id()),
             Self::ChildEnded { parent_case_id, .. } => Some(parent_case_id),
             Self::SeatBound { binding, .. } => match binding {
                 SeatBinding::Case { case_id } => Some(case_id),
@@ -609,6 +671,8 @@ impl Fact {
             | Self::AnswerRecorded { .. }
             | Self::AuthorizationRecorded { .. }
             | Self::MessageRecorded { .. }
+            | Self::MessageDelivered(_)
+            | Self::MessageWithheld { .. }
             | Self::CaseDataRecorded { .. }
             | Self::BoundLimitReached { .. }
             | Self::BoundResolved { .. }
@@ -745,7 +809,7 @@ pub struct Entry {
 
 impl StoredEntry {
     pub fn check(self) -> Result<Entry, TrailError> {
-        let id = FactId::new(self.id)?;
+        let id = FactId::new(self.id).map_err(|_err| TrailError::EmptyId)?;
         let batch_id = BatchId::new(self.batch_id)?;
         let seq = self
             .seq
@@ -1122,6 +1186,51 @@ mod tests {
             !s.is_bound_resolution()
                 && s.as_schema().map(SchemaName::as_str) == Some("talk-answer")
                 && AnswerShape::parse(s.as_str()).unwrap() == s
+        );
+    }
+
+    #[test]
+    fn delivery_facts_and_send_verdict_round_trip() {
+        use super::{Attempt, ExtensionPoint, Fact, FactId, MessageDelivery};
+        use crate::protocol::NonEmptyString;
+        use crate::seat::SeatId;
+        use crate::world::SendVerdict;
+        assert!(Attempt::new(0).is_none());
+        let (c, m, s) = (
+            CaseId::from_counter(1),
+            FactId::from_counter(2),
+            SeatId::from_counter(3),
+        );
+        let deliv = MessageDelivery::from_stored(c, m, s, Attempt::FIRST);
+        let deny = SendVerdict::Deny {
+            reason: NonEmptyString::new("blocked").unwrap(),
+        };
+        let fact = Fact::MessageDelivered(deliv);
+        let stored = StoredEntry {
+            seq: Some(1),
+            batch_id: String::from("b-000001"),
+            id: String::from("f-000003"),
+            at_ms: 100,
+            spec_version: "a".repeat(64),
+            case_id: Some(String::from("c-000001")),
+            provenance: StoredProvenance {
+                source: String::from("engine"),
+                r#ref: None,
+                method: String::from("deliver"),
+            },
+            kind: fact.kind_str().to_owned(),
+            payload: fact.to_payload_exact(),
+        };
+        assert_eq!(stored.check().unwrap().fact(), &fact);
+        assert_eq!(
+            ExtensionPoint::parse("hook:guild.send")
+                .unwrap()
+                .to_string(),
+            "hook:guild.send"
+        );
+        assert_eq!(
+            SendVerdict::from_wire_value(&deny.to_wire_value()).unwrap(),
+            deny
         );
     }
 }

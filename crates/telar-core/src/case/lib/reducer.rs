@@ -285,6 +285,8 @@ pub(super) fn apply_t5a_fact(
         | Fact::StepTaken { .. }
         | Fact::CaseClosed { .. }
         | Fact::CaseCancelled { .. }
+        | Fact::MessageDelivered(_)
+        | Fact::MessageWithheld { .. }
         | Fact::ExtensionObserved(_) => Ok(()),
     }
 }
