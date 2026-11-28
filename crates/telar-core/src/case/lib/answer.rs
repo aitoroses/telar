@@ -116,6 +116,7 @@ fn answer_instructions_with_variants(
     let Some(root) = resolve_debt_schema(spec, &debt.shape) else {
         return Instructions {
             shape,
+            tag: None,
             variants: Vec::new(),
             fields: Vec::new(),
         };
