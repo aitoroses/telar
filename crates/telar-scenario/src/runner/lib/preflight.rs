@@ -4,6 +4,7 @@ use telar_core::protocol::{
     ArgValue, CasesSpec, CheckKind, EffectSpec, ManagedFieldSource, Namespace, NeedSpec,
     ProtocolName, ProtocolSpec, RecordDataSource, TypeSchema, ValidatorRegistry,
 };
+use telar_core::world::EvaluatorRegistry;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsupportedFeature {
@@ -30,11 +31,11 @@ impl UnsupportedFeature {
 #[must_use]
 pub fn preflight(
     scenario: &LoadedScenario,
-    validators: &ValidatorRegistry,
+    (validators, evaluators): (&ValidatorRegistry, &EvaluatorRegistry),
     plugin_namespaces: &BTreeSet<Namespace>,
 ) -> Vec<UnsupportedFeature> {
     let mut out = Vec::new();
-    preflight_spec(scenario.spec.cases(), validators, &mut out);
+    preflight_spec(scenario.spec.cases(), (validators, evaluators), &mut out);
     if scenario.config.is_some() && plugin_namespaces.is_empty() {
         out.push(UnsupportedFeature::new(
             "config",
@@ -57,18 +58,20 @@ pub fn preflight(
 
 fn preflight_spec(
     cases: &CasesSpec,
-    validators: &ValidatorRegistry,
+    (validators, evaluators): (&ValidatorRegistry, &EvaluatorRegistry),
     out: &mut Vec<UnsupportedFeature>,
 ) {
     for (name, schema) in cases.schemas() {
         collect_unregistered_validators(schema, &format!("spec.schemas.{name}"), validators, out);
     }
     for (check_id, decl) in cases.checks() {
-        if let CheckKind::Computed(evaluator) = &decl.kind {
+        if let CheckKind::Computed(evaluator) = &decl.kind
+            && !evaluators.contains(evaluator)
+        {
             out.push(UnsupportedFeature::new(
                 format!("spec.checks.{check_id}.evaluator"),
                 "check.computed",
-                format!("computed check {check_id} (evaluator {evaluator}) is not yet supported"),
+                format!("computed check {check_id}: evaluator {evaluator} is not registered"),
             ));
         }
     }

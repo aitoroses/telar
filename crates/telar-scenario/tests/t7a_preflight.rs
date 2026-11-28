@@ -3,6 +3,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
     use telar_core::protocol::ValidatorRegistry;
+    use telar_core::world::EvaluatorRegistry;
     use telar_scenario::loader::load_scenario_from_str;
     use telar_scenario::runner::preflight;
 
@@ -19,16 +20,43 @@ mod tests {
     fn unsupported(scen: &Value) -> Vec<(String, String)> {
         let loaded =
             load_scenario_from_str(&serde_json::to_string(scen).unwrap(), None, "").unwrap();
-        preflight(&loaded, &ValidatorRegistry::new(), &BTreeSet::new())
-            .into_iter()
-            .map(|f| (f.path, f.feature))
-            .collect()
+        preflight(
+            &loaded,
+            (&ValidatorRegistry::new(), &EvaluatorRegistry::new()),
+            &BTreeSet::new(),
+        )
+        .into_iter()
+        .map(|f| (f.path, f.feature))
+        .collect()
     }
 
     fn reports(scen: &Value, path: &str, feature: &str) {
         let found = unsupported(scen);
         let want = (path.to_owned(), feature.to_owned());
         assert!(found.contains(&want), "{want:?} not in {found:?}");
+    }
+
+    #[test]
+    fn a_registered_std_evaluator_is_supported_and_a_plugin_one_is_not() {
+        let mut evaluators = EvaluatorRegistry::new();
+        telar_std::register_evaluators(&mut evaluators);
+        let features = |evaluator: &str| {
+            let mut scen = gated();
+            scen["spec"]["checks"]["release.ci-green"]["evaluator"] = json!(evaluator);
+            let loaded =
+                load_scenario_from_str(&serde_json::to_string(&scen).unwrap(), None, "").unwrap();
+            preflight(
+                &loaded,
+                (&ValidatorRegistry::new(), &evaluators),
+                &BTreeSet::new(),
+            )
+            .into_iter()
+            .map(|f| f.feature)
+            .collect::<Vec<_>>()
+        };
+        assert!(!features("telar.std/compare/1").contains(&"check.computed".to_owned()));
+        assert!(features("telar.std/unknown/1").contains(&"check.computed".to_owned()));
+        assert!(features("guild.majority").contains(&"check.computed".to_owned()));
     }
 
     #[test]

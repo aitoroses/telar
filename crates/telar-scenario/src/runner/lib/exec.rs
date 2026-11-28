@@ -12,9 +12,7 @@ use crate::matcher::{
 use crate::plugin::{PluginHost, PluginSet};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use telar_core::case::{
-    AwaitedCheck, CaseSnapshot, Engine, EngineError, ReplayedWorld, replay_from_store,
-};
+use telar_core::case::{AwaitedCheck, CaseSnapshot, Engine, EngineError, ReplayedWorld};
 use telar_core::protocol::{
     CaseId, DataMap, NamespacedName, RoleName, ValidatorRegistry, canonicalize_json,
     data_map_to_value,
@@ -22,7 +20,7 @@ use telar_core::protocol::{
 use telar_core::trail::{
     Entry, ExtensionObservation, ExtensionOutcome, ExtensionPoint, StepIndex, TrailStore,
 };
-use telar_core::world::ManualClock;
+use telar_core::world::{EvaluatorRegistry, ManualClock};
 use telar_powers::files::FilesPower;
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -120,6 +118,7 @@ impl StepResult {
 #[derive(Debug)]
 pub struct RunOptions<'a> {
     pub validators: ValidatorRegistry,
+    pub evaluators: EvaluatorRegistry,
     pub plugins: Option<&'a PluginSet<'a>>,
     pub trail: Option<(&'a FilesPower, &'a str)>,
 }
@@ -129,9 +128,16 @@ impl<'a> RunOptions<'a> {
     pub const fn in_memory(validators: ValidatorRegistry) -> Self {
         Self {
             validators,
+            evaluators: EvaluatorRegistry::new(),
             plugins: None,
             trail: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_evaluators(mut self, evaluators: EvaluatorRegistry) -> Self {
+        self.evaluators = evaluators;
+        self
     }
 
     #[must_use]
@@ -149,16 +155,20 @@ impl<'a> RunOptions<'a> {
 
 #[must_use]
 pub fn run_loaded_scenario(scenario: &LoadedScenario, options: RunOptions<'_>) -> ScenarioOutcome {
-    let namespaces = options
-        .plugins
-        .map_or_else(BTreeSet::new, PluginSet::namespaces);
-    let unsupported = preflight(scenario, &options.validators, &namespaces);
+    let RunOptions {
+        validators,
+        evaluators,
+        plugins,
+        trail,
+    } = options;
+    let namespaces = plugins.map_or_else(BTreeSet::new, PluginSet::namespaces);
+    let unsupported = preflight(scenario, (&validators, &evaluators), &namespaces);
     if !unsupported.is_empty() {
         return ScenarioOutcome::Unsupported {
             reasons: unsupported,
         };
     }
-    let store = match options.trail {
+    let store = match trail {
         Some((files, rel)) => open_granted_store(files, rel),
         None => SqliteTrailStore::open_in_memory().map_err(|err| err.to_string()),
     };
@@ -170,11 +180,11 @@ pub fn run_loaded_scenario(scenario: &LoadedScenario, options: RunOptions<'_>) -
             };
         }
     };
-    let live = match execute_steps(scenario, store, options.validators, options.plugins) {
+    let live = match execute_steps(scenario, store, (validators, evaluators), plugins) {
         Ok(res) => res,
         Err(outcome) => return outcome,
     };
-    if let Some((files, rel)) = options.trail {
+    if let Some((files, rel)) = trail {
         let reopened = match open_existing_granted_store(files, rel) {
             Ok(s) => s,
             Err(detail) => {
@@ -236,7 +246,7 @@ struct StepCtx<'a, 'b> {
 fn execute_steps(
     scenario: &LoadedScenario,
     store: SqliteTrailStore,
-    validators: ValidatorRegistry,
+    (validators, evaluators): (ValidatorRegistry, EvaluatorRegistry),
     plugins: Option<&PluginSet<'_>>,
 ) -> Result<ExecOutput, ScenarioOutcome> {
     let mut engine = Engine::new(
@@ -247,7 +257,8 @@ fn execute_steps(
     )
     .map_err(|err| ScenarioOutcome::Failed {
         failures: vec![ScenarioFailure::new(0, "engine.init", err.to_string())],
-    })?;
+    })?
+    .with_evaluators(Box::new(evaluators));
     let mut state = StepState {
         aliases: BTreeMap::new(),
         consumed: BTreeMap::new(),
@@ -839,7 +850,7 @@ fn verify_replay(
     live: &LiveWorld,
     steps_run: usize,
 ) -> ScenarioOutcome {
-    let replayed = match replay_from_store(store, engine.validators()) {
+    let replayed = match engine.replay_store(store) {
         Ok(world) => world,
         Err(err) => {
             return ScenarioOutcome::ReplayMismatch {

@@ -1,0 +1,81 @@
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use telar_core::protocol::{DataMap, EvaluatorId, parse_exact_json};
+    use telar_core::world::{CheckEvaluator, EvaluatorRegistry};
+
+    fn registry() -> EvaluatorRegistry {
+        let mut registry = EvaluatorRegistry::new();
+        telar_std::register_evaluators(&mut registry);
+        registry
+    }
+
+    fn run(id: &str, args: &Value) -> Result<bool, String> {
+        let parsed = parse_exact_json(&args.to_string()).map_err(|e| e.to_string())?;
+        let map: DataMap = parsed
+            .as_object()
+            .cloned()
+            .ok_or("args must be an object")?;
+        let id = EvaluatorId::new(id).map_err(|e| e.to_string())?;
+        let evaluation = registry().evaluate(&id, &map).map_err(|e| e.to_string())?;
+        Ok(evaluation.holds())
+    }
+
+    #[test]
+    fn compare_orders_numbers_and_strings_and_refuses_mixed_kinds() {
+        let id = "telar.std/compare/1";
+        let case = |left: Value, op: &str, right: Value| {
+            run(id, &json!({"left": left, "op": op, "right": right}))
+        };
+        for (left, op, right, want) in [
+            (json!(2), "gt", json!(1), true),
+            (json!(2), "le", json!(1), false),
+            (json!(1), "ge", json!(1.0), true),
+            (json!(1), "lt", json!(2), true),
+            (json!("a"), "lt", json!("b"), true),
+            (json!("a"), "eq", json!("a"), true),
+            (json!("a"), "ne", json!(1), true),
+            (json!({"k": 1}), "eq", json!({"k": 1}), true),
+        ] {
+            assert_eq!(
+                case(left.clone(), op, right.clone()),
+                Ok(want),
+                "{left} {op} {right}"
+            );
+        }
+        assert!(case(json!("a"), "lt", json!(1)).is_err());
+        assert!(case(json!(1), "between", json!(2)).is_err());
+    }
+
+    fn ladder(rung: u32, probability: f64, expect: &Value) -> Result<bool, String> {
+        run(
+            "telar.std/ladder/1",
+            &json!({
+                "answers": [{"option": "yes", "probability": probability}],
+                "params": {"thresholds": [0.9, 0.8]},
+                "rung": rung, "rungCount": 3, "expect": expect
+            }),
+        )
+    }
+
+    #[test]
+    fn ladder_settles_at_or_above_the_threshold_and_always_at_the_last_rung() {
+        let settle = json!({"kind": "settle", "outcome": "yes"});
+        let carry_on = json!({"kind": "continue"});
+        assert_eq!(ladder(0, 0.9, &settle), Ok(true));
+        assert_eq!(ladder(0, 0.9, &carry_on), Ok(false));
+        assert_eq!(ladder(0, 0.89, &carry_on), Ok(true));
+        assert_eq!(ladder(0, 0.89, &settle), Ok(false));
+        assert_eq!(ladder(1, 0.8, &settle), Ok(true));
+        assert_eq!(ladder(2, 0.0, &settle), Ok(true));
+        assert_eq!(ladder(2, 0.0, &carry_on), Ok(false));
+    }
+
+    #[test]
+    fn ladder_distinguishes_an_outcome_named_continue_from_continuing() {
+        let outcome = json!({"kind": "settle", "outcome": "continue"});
+        assert_eq!(ladder(2, 0.5, &outcome), Ok(false));
+        assert!(ladder(0, 0.5, &json!({"kind": "stop"})).is_err());
+        assert!(ladder(0, 0.5, &json!({"kind": "settle"})).is_err());
+    }
+}

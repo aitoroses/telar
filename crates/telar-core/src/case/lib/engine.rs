@@ -6,8 +6,8 @@ use super::reducer::has_open_children;
 use super::steps::step_blocked;
 use super::{
     AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome,
-    ReplayError, WorldReducer, apply_entry_to_table, case_listens_for_check,
-    validate_check_observation,
+    ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table, case_listens_for_check,
+    replay_from_store_with, validate_check_observation,
 };
 use crate::protocol::{
     BoundLimit, CaseId, CasesSpec, CheckId, CheckKind, DataMap, InstallationSpec, MessageKindName,
@@ -229,6 +229,10 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     pub fn with_evaluators(mut self, evaluators: Box<dyn CheckEvaluator>) -> Self {
         self.evaluators = RefCell::new(evaluators);
         self
+    }
+
+    pub fn replay_store(&self, store: &dyn TrailStore) -> Result<ReplayedWorld, ReplayError> {
+        replay_from_store_with(store, &self.validators, &mut **self.evaluators.borrow_mut())
     }
 
     pub(super) const fn evaluators(&self) -> &RefCell<Box<dyn CheckEvaluator>> {
