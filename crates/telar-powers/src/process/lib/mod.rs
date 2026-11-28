@@ -156,6 +156,11 @@ impl ProcessPower {
 
 type LineMessage = Result<Option<String>, String>;
 
+struct StdinWrite {
+    payload: Vec<u8>,
+    done_tx: mpsc::Sender<Result<(), String>>,
+}
+
 enum DrainStatus {
     Done(Vec<String>),
     IoError(String),
@@ -164,7 +169,7 @@ enum DrainStatus {
 
 pub struct GrantedStdioProcess {
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
+    stdin_tx: Option<mpsc::Sender<StdinWrite>>,
     stdout_rx: Receiver<LineMessage>,
     stderr_eof_rx: Option<Receiver<()>>,
     stderr_buf: Arc<Mutex<Vec<u8>>>,
@@ -186,29 +191,52 @@ impl Drop for GrantedStdioProcess {
 
 impl GrantedStdioProcess {
     pub fn write_line(&mut self, line: &str) -> Result<(), ProcessError> {
+        self.write_line_before(line, CallDeadline::default_call())
+    }
+
+    pub fn write_line_timeout(
+        &mut self,
+        line: &str,
+        timeout: Duration,
+    ) -> Result<(), ProcessError> {
+        self.write_line_before(line, CallDeadline::start(timeout))
+    }
+
+    pub fn write_line_before(
+        &mut self,
+        line: &str,
+        deadline: CallDeadline,
+    ) -> Result<(), ProcessError> {
         if line.contains('\n') || line.contains('\r') {
             return Err(ProcessError::InvalidLine {
                 message: String::from("frame line must not contain CR or LF"),
             });
         }
-        let Some(stdin) = self.stdin.as_mut() else {
+        let Some(stdin_tx) = self.stdin_tx.as_ref() else {
             return Err(ProcessError::Io {
                 message: String::from("stdin is already closed"),
                 stderr: self.captured_stderr.clone(),
             });
         };
-        if let Err(err) = stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| stdin.write_all(b"\n"))
-            .and_then(|()| stdin.flush())
-        {
-            let _ = self.terminate_and_collect();
-            return Err(ProcessError::Io {
-                message: err.to_string(),
-                stderr: self.captured_stderr.clone(),
-            });
+        let remaining = remaining_until(deadline.deadline);
+        if remaining.is_zero() {
+            return Err(self.timed_out_error(deadline.timeout));
         }
-        Ok(())
+        let mut payload = Vec::with_capacity(line.len().saturating_add(1));
+        payload.extend_from_slice(line.as_bytes());
+        payload.push(b'\n');
+        let (done_tx, done_rx) = mpsc::channel();
+        if stdin_tx.send(StdinWrite { payload, done_tx }).is_err() {
+            return Err(self.io_error(String::from("stdin writer exited")));
+        }
+        match done_rx.recv_timeout(remaining) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(self.io_error(message)),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(self.io_error(String::from("stdin writer exited")))
+            }
+            Err(RecvTimeoutError::Timeout) => Err(self.timed_out_error(deadline.timeout)),
+        }
     }
 
     pub fn read_line(&mut self) -> Result<Option<String>, ProcessError> {
@@ -251,7 +279,7 @@ impl GrantedStdioProcess {
         mut self,
         timeout: Duration,
     ) -> Result<ProcessShutdown, ProcessError> {
-        self.stdin = None;
+        self.stdin_tx = None;
         let deadline = Instant::now().checked_add(timeout);
         let trailing_stdout = match self.drain_stdout_until(deadline) {
             DrainStatus::Done(lines) => lines,
@@ -295,6 +323,14 @@ impl GrantedStdioProcess {
         let _ = self.terminate_and_collect();
         ProcessError::TimedOut {
             timeout_ms: timeout_ms(timeout),
+            stderr: self.captured_stderr.clone(),
+        }
+    }
+
+    fn io_error(&mut self, message: String) -> ProcessError {
+        let _ = self.terminate_and_collect();
+        ProcessError::Io {
+            message,
             stderr: self.captured_stderr.clone(),
         }
     }
@@ -379,7 +415,7 @@ impl GrantedStdioProcess {
     }
 
     fn terminate_and_collect(&mut self) -> Option<ExitStatus> {
-        self.stdin = None;
+        self.stdin_tx = None;
         let status = self.child.take().and_then(|mut child| {
             drop(child.kill());
             child.wait().ok()
@@ -405,7 +441,11 @@ fn spawn_verified(executable: &str, args: &[String]) -> Result<GrantedStdioProce
             executable: executable.to_owned(),
             message: err.to_string(),
         })?;
-    let stdin = child.stdin.take();
+    let stdin_tx = child.stdin.take().map(|pipe| {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || write_stdin_loop(pipe, &rx));
+        tx
+    });
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let (stdout_tx, stdout_rx) = mpsc::channel();
@@ -425,12 +465,26 @@ fn spawn_verified(executable: &str, args: &[String]) -> Result<GrantedStdioProce
     }
     Ok(GrantedStdioProcess {
         child: Some(child),
-        stdin,
+        stdin_tx,
         stdout_rx,
         stderr_eof_rx: Some(stderr_eof_rx),
         stderr_buf,
         captured_stderr: String::new(),
     })
+}
+
+fn write_stdin_loop(mut pipe: ChildStdin, rx: &Receiver<StdinWrite>) {
+    for req in rx {
+        let res = pipe
+            .write_all(&req.payload)
+            .and_then(|()| pipe.flush())
+            .map_err(|err| err.to_string());
+        let failed = res.is_err();
+        drop(req.done_tx.send(res));
+        if failed {
+            return;
+        }
+    }
 }
 
 fn read_stdout_lines(pipe: impl Read, tx: &mpsc::Sender<LineMessage>) {
