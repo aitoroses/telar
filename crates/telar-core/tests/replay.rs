@@ -1,23 +1,19 @@
 #[cfg(test)]
 mod tests {
+    include!("common/mod.rs");
+
     use serde_json::{Value, from_str};
     use telar_core::case::{CasePhase, ReplayError, ReplayedWorld, replay_from_store};
     use telar_core::protocol::{
-        CaseId, CasesHash, InstallationSpec, StoredInstallationSpec, ValidatorRegistry,
+        CaseId, InstallationSpec, StoredInstallationSpec, ValidatorRegistry,
     };
-    use telar_core::trail::{
-        Entry, Seq, StoreError, StoredEntry, StoredProvenance, StoredSpecArtifact, TrailStore,
-    };
-    use telar_core::world::TimestampMs;
+    use telar_core::trail::StoredProvenance;
 
     const GATED_SPEC_JSON: &str =
         include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
     const TWO_STEP_JSON: &str = r#"{"format":"telar.spec/1","name":"same-check-twice","governedBy":"spec-change","schemas":{"d":{"kind":"struct","fields":{"v":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ok":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["s1","s2","s3"],"start":"s1","final":["s3"],"data":"d","children":[],"steps":[{"name":"go-two","from":"s1","to":"s2","needs":[{"kind":"check","check":"ok","args":{"v":{"$field":"v"}}}],"then":[]},{"name":"go-three","from":"s2","to":"s3","needs":[{"kind":"check","check":"ok","args":{"v":{"$field":"v"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
-    struct FakeStore {
-        artifacts: Vec<StoredSpecArtifact>,
-        entries: Vec<StoredEntry>,
-    }
+    type FakeStore = TestStore;
 
     impl FakeStore {
         fn new(specs: &[&InstallationSpec]) -> Self {
@@ -59,29 +55,6 @@ mod tests {
                     payload,
                 });
             }
-        }
-    }
-
-    impl TrailStore for FakeStore {
-        fn put_spec_artifact(
-            &mut self,
-            _: &CasesHash,
-            _: &str,
-            _: TimestampMs,
-        ) -> Result<(), StoreError> {
-            Ok(())
-        }
-        fn read_spec_artifacts(&self) -> Result<Vec<StoredSpecArtifact>, StoreError> {
-            Ok(self.artifacts.clone())
-        }
-        fn append_batch(&mut self, _: &[Entry]) -> Result<Vec<Seq>, StoreError> {
-            Ok(Vec::new())
-        }
-        fn read_all(&self) -> Result<Vec<StoredEntry>, StoreError> {
-            Ok(self.entries.clone())
-        }
-        fn read_since(&self, _: Seq) -> Result<Vec<StoredEntry>, StoreError> {
-            Ok(Vec::new())
         }
     }
 

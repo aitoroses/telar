@@ -11,8 +11,7 @@ pub use self::admit::spec_schema_value;
 pub use self::ids::{
     ActionId, BoundName, CaseId, CasesHash, CheckId, ClassName, HashError, IdError,
     MessageKindName, NonEmptyString, ProtocolName, RoleName, RosterHash, SchemaName, SpecHash,
-    StateName, StepName, is_identifier, is_namespaced_or_id, is_non_empty_id, is_non_empty_text,
-    is_sha256_hex, is_validator_id,
+    StateName, StepName, is_identifier,
 };
 pub use self::jcs::{
     CanonicalError, ExactJson, JsonNumber, StrictJsonError, canonicalize_json, parse_exact_json,
@@ -24,7 +23,7 @@ pub use self::json_schema::{
 };
 pub use self::schema::{
     DataMap, FieldSchema, LiteralValue, TypeSchema, ValidatorRegistry, ValueError, ValueValidator,
-    decode_type_schema, find_schema_ref_issues, validate_data_map, validate_value,
+    data_map_to_value, validate_data_map, validate_value,
 };
 pub use self::spec::{
     AckDecl, ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundKey, BoundLimit,
