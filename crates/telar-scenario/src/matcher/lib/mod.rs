@@ -1,6 +1,42 @@
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use telar_core::protocol::ExactJson;
 use telar_core::trail::{Entry, Seq};
+
+#[must_use]
+pub fn substitute_exact_aliases(
+    value: &ExactJson,
+    aliases: &BTreeMap<String, String>,
+) -> ExactJson {
+    match value {
+        ExactJson::String(text) => text
+            .strip_prefix('$')
+            .and_then(|name| aliases.get(name))
+            .map_or_else(
+                || ExactJson::String(text.clone()),
+                |resolved| ExactJson::String(resolved.clone()),
+            ),
+        ExactJson::Array(items) => ExactJson::Array(
+            items
+                .iter()
+                .map(|item| substitute_exact_aliases(item, aliases))
+                .collect(),
+        ),
+        ExactJson::Object(map) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                let new_key = k
+                    .strip_prefix('$')
+                    .and_then(|name| aliases.get(name))
+                    .cloned()
+                    .unwrap_or_else(|| k.clone());
+                out.insert(new_key, substitute_exact_aliases(v, aliases));
+            }
+            ExactJson::Object(out)
+        }
+        ExactJson::Null | ExactJson::Bool(_) | ExactJson::Number(_) => value.clone(),
+    }
+}
 
 #[must_use]
 pub fn substitute_aliases(value: &Value, aliases: &BTreeMap<String, String>) -> Value {

@@ -201,9 +201,7 @@ impl TrailStore for SqliteTrailStore {
     }
 
     fn read_since(&self, after: Seq) -> Result<Vec<StoredEntry>, StoreError> {
-        let after_i64 = i64::try_from(after.as_u64()).map_err(|_err| StoreError::Constraint {
-            message: String::from("seq exceeds i64"),
-        })?;
+        let after_i64 = after.as_json_integer().as_i64();
         let raw_rows = self
             .db
             .query_rows(SELECT_SINCE_SQL, &[&after_i64], map_raw_entry_row)

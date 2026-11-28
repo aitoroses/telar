@@ -1,8 +1,7 @@
 use super::ids::{is_identifier, is_namespaced_or_id, is_validator_id};
-use super::jcs::{ExactJson, JsonNumber, StrictJsonError};
+use super::jcs::{ExactJson, JsonNumber};
 use core::cmp::Ordering;
 use core::fmt;
-use core::str::FromStr;
 use std::collections::BTreeMap;
 
 pub type PatternMatcher = fn(&str) -> bool;
@@ -108,23 +107,6 @@ impl JsonInteger {
 impl fmt::Display for JsonInteger {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
-    }
-}
-
-impl FromStr for JsonInteger {
-    type Err = StrictJsonError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let num = JsonNumber::parse(raw)?;
-        match parse_exact_int(num.as_str()) {
-            ParsedInt::Safe(val) => Ok(Self(val)),
-            ParsedInt::OutOfRange => Err(StrictJsonError::Invalid {
-                message: format!("JSON integer `{raw}` exceeds safe range +/-{MAX_SAFE_INT_U64}"),
-            }),
-            ParsedInt::NotInteger => Err(StrictJsonError::Invalid {
-                message: format!("JSON number `{raw}` is not an exact integer"),
-            }),
-        }
     }
 }
 
@@ -318,16 +300,21 @@ fn canonical_decimal(raw: &str) -> CanonicalDecimal {
         ExpShift::Finite(exp) => {
             let int_len = i128::try_from(int_part.len()).unwrap_or(0);
             let first_i = i128::try_from(first).unwrap_or(0);
+            let overflow = if exp < 0 {
+                OrderExp::HugeNeg
+            } else {
+                OrderExp::HugePos
+            };
             exp.checked_add(int_len)
                 .and_then(|v| v.checked_sub(1))
                 .and_then(|v| v.checked_sub(first_i))
-                .map_or(OrderExp::HugePos, OrderExp::Finite)
+                .map_or(overflow, OrderExp::Finite)
         }
     };
     CanonicalDecimal::NonZero { neg, mag, sig }
 }
 
-fn cmp_exact_number(a: &JsonNumber, b: &JsonNumber) -> Ordering {
+pub(super) fn cmp_exact_number(a: &JsonNumber, b: &JsonNumber) -> Ordering {
     canonical_decimal(a.as_str()).cmp_decimal(&canonical_decimal(b.as_str()))
 }
 
