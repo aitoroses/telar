@@ -284,11 +284,11 @@ pub(super) fn apply_t5a_fact(
         | Fact::StepTaken { .. }
         | Fact::CaseClosed { .. }
         | Fact::CaseCancelled { .. }
-        | Fact::ExtensionObserved(_) => Ok(()),
-        Fact::ClockAdvanced { .. }
+        | Fact::ExtensionObserved(_)
+        | Fact::ClockAdvanced { .. }
         | Fact::MessageRead { .. }
         | Fact::MessageAcked { .. }
-        | Fact::AckMissed { .. } => Err(unjustified_ack_fact(fact)),
+        | Fact::AckMissed { .. } => Ok(()),
     }
 }
 
@@ -417,9 +417,14 @@ fn validate_answer_payload(
         if !errs.is_empty() {
             return Err(inv_ans(case_id, join_display(errs)));
         }
-    } else {
+    } else if shape.is_bound_resolution() {
         BoundResolution::from_exact(&ExactJson::Object(payload.clone()))
             .map_err(|e| inv_ans(case_id, e.to_string()))?;
+    } else {
+        return Err(inv_ans(
+            case_id,
+            "built-in ack shape requires message-acked",
+        ));
     }
     Ok(())
 }

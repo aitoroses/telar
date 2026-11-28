@@ -2,7 +2,7 @@ mod acks;
 mod codec;
 mod extension;
 
-pub use self::acks::{Ack, MissActionKind};
+pub use self::acks::MissActionKind;
 pub use self::extension::{
     ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, InputDigest, StepIndex,
 };
@@ -13,9 +13,9 @@ use self::codec::{
 };
 use self::extension::{parse_extension_observed, write_extension_observed};
 use crate::protocol::{
-    BoundKey, BoundLimit, CaseId, CasesHash, CheckId, ClassName, DataMap, ExactJson, JsonInteger,
-    JsonNumber, MessageKindName, NonEmptyString, ProtocolName, RecordMode, RoleName, SchemaName,
-    StateName, StepName, sha256_hex,
+    AckDecl, BoundKey, BoundLimit, CaseId, CasesHash, CheckId, ClassName, DataMap, ExactJson,
+    JsonInteger, JsonNumber, MessageKindName, NonEmptyString, ProtocolName, RecordMode, RoleName,
+    SchemaName, StateName, StepName, sha256_hex,
 };
 use crate::seat::{SeatBinding, SeatId};
 use crate::world::TimestampMs;
@@ -403,6 +403,7 @@ impl ChildEndOutcome {
 enum AnswerShapeKind {
     Schema(SchemaName),
     BoundResolution,
+    Ack,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,9 +411,14 @@ pub struct AnswerShape(AnswerShapeKind);
 
 impl AnswerShape {
     pub const BOUND_RESOLUTION_STR: &'static str = "bound-resolution";
+    pub const ACK_STR: &'static str = AckDecl::BUILTIN_SHAPE;
     #[must_use]
     pub const fn bound_resolution() -> Self {
         Self(AnswerShapeKind::BoundResolution)
+    }
+    #[must_use]
+    pub const fn ack() -> Self {
+        Self(AnswerShapeKind::Ack)
     }
     pub fn schema(name: SchemaName) -> Result<Self, TrailError> {
         if name.as_str() == Self::BOUND_RESOLUTION_STR {
@@ -421,11 +427,20 @@ impl AnswerShape {
                 "schema name \"bound-resolution\" is reserved",
             ));
         }
+        if name.as_str() == Self::ACK_STR {
+            return Err(malformed(
+                "answer-recorded",
+                "schema name \"ack\" is reserved",
+            ));
+        }
         Ok(Self(AnswerShapeKind::Schema(name)))
     }
     pub fn parse(raw: &str) -> Result<Self, TrailError> {
         if raw == Self::BOUND_RESOLUTION_STR {
             return Ok(Self::bound_resolution());
+        }
+        if raw == Self::ACK_STR {
+            return Ok(Self::ack());
         }
         Self::schema(SchemaName::new(raw).map_err(|e| malformed("answer-recorded", e.to_string()))?)
     }
@@ -434,18 +449,23 @@ impl AnswerShape {
         match &self.0 {
             AnswerShapeKind::Schema(name) => name.as_str(),
             AnswerShapeKind::BoundResolution => Self::BOUND_RESOLUTION_STR,
+            AnswerShapeKind::Ack => Self::ACK_STR,
         }
     }
     #[must_use]
     pub const fn as_schema(&self) -> Option<&SchemaName> {
         match &self.0 {
             AnswerShapeKind::Schema(name) => Some(name),
-            AnswerShapeKind::BoundResolution => None,
+            AnswerShapeKind::BoundResolution | AnswerShapeKind::Ack => None,
         }
     }
     #[must_use]
     pub const fn is_bound_resolution(&self) -> bool {
         matches!(self.0, AnswerShapeKind::BoundResolution)
+    }
+    #[must_use]
+    pub const fn is_ack(&self) -> bool {
+        matches!(self.0, AnswerShapeKind::Ack)
     }
 }
 
@@ -1177,19 +1197,30 @@ mod tests {
     }
 
     #[test]
-    fn answer_shape_is_injective_and_reserves_bound_resolution() {
+    fn answer_shape_is_injective_and_reserves_builtins() {
         use super::AnswerShape;
         use crate::protocol::SchemaName;
         assert!(AnswerShape::schema(SchemaName::new("bound-resolution").unwrap()).is_err());
+        assert!(AnswerShape::schema(SchemaName::new("ack").unwrap()).is_err());
         let br = AnswerShape::bound_resolution();
         assert!(
             br.is_bound_resolution()
+                && !br.is_ack()
                 && br.as_schema().is_none()
                 && AnswerShape::parse(br.as_str()).unwrap() == br
+        );
+        let ack = AnswerShape::ack();
+        assert!(
+            ack.is_ack()
+                && !ack.is_bound_resolution()
+                && ack.as_schema().is_none()
+                && ack.as_str() == "ack"
+                && AnswerShape::parse(ack.as_str()).unwrap() == ack
         );
         let s = AnswerShape::schema(SchemaName::new("talk-answer").unwrap()).unwrap();
         assert!(
             !s.is_bound_resolution()
+                && !s.is_ack()
                 && s.as_schema().map(SchemaName::as_str) == Some("talk-answer")
                 && AnswerShape::parse(s.as_str()).unwrap() == s
         );

@@ -1,35 +1,8 @@
 use super::{Attempt, Fact, FactId, TrailError, check_allowed_fields, malformed, req_str};
-use crate::protocol::{CaseId, ExactJson, JsonInteger, JsonNumber, NonEmptyString, RoleName};
+use crate::protocol::{CaseId, ExactJson, JsonInteger, JsonNumber, RoleName};
 use crate::seat::SeatId;
 use core::fmt::Display;
 use std::collections::BTreeMap;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Ack {
-    Understood,
-    WillDo,
-    Cannot { reason: NonEmptyString },
-}
-
-impl Ack {
-    pub fn from_exact(value: &ExactJson) -> Result<Self, TrailError> {
-        const KIND: &str = "ack";
-        let obj = value
-            .as_object()
-            .ok_or_else(|| malformed(KIND, "ack must be an object"))?;
-        match req_str(obj, "_tag", KIND)? {
-            "Understood" => check_allowed_fields(obj, &["_tag"], KIND).map(|()| Self::Understood),
-            "WillDo" => check_allowed_fields(obj, &["_tag"], KIND).map(|()| Self::WillDo),
-            "Cannot" => {
-                check_allowed_fields(obj, &["_tag", "reason"], KIND)?;
-                let reason = NonEmptyString::new(req_str(obj, "reason", KIND)?)
-                    .map_err(|e| malformed(KIND, e.to_string()))?;
-                Ok(Self::Cannot { reason })
-            }
-            other => Err(malformed(KIND, format!("unknown ack tag {other:?}"))),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissActionKind {

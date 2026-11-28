@@ -6,39 +6,10 @@ mod tests {
     use telar_core::protocol::{
         DataMap, InstallationSpec, ProtocolName, ValidatorRegistry, parse_exact_json,
     };
-    use telar_core::trail::{Ack, StoredProvenance};
+    use telar_core::trail::StoredProvenance;
     use telar_core::world::ManualClock;
 
     const SPEC: &str = include_str!("fixtures/t9a-acks.spec.json");
-
-    #[test]
-    fn std_ack_shape_parses_its_three_variants_only() {
-        let ok = [
-            (r#"{"_tag":"Understood"}"#, Ack::Understood),
-            (r#"{"_tag":"WillDo"}"#, Ack::WillDo),
-        ];
-        for (raw, want) in ok {
-            assert_eq!(
-                Ack::from_exact(&parse_exact_json(raw).unwrap()).unwrap(),
-                want
-            );
-        }
-        let cannot =
-            Ack::from_exact(&parse_exact_json(r#"{"_tag":"Cannot","reason":"busy"}"#).unwrap())
-                .unwrap();
-        assert!(matches!(cannot, Ack::Cannot { reason } if reason.as_str() == "busy"));
-        for raw in [
-            r#"{"_tag":"Cannot","reason":""}"#,
-            r#"{"_tag":"Cannot"}"#,
-            r#"{"_tag":"WillDo","x":1}"#,
-            r#"{"_tag":"Maybe"}"#,
-        ] {
-            assert!(
-                Ack::from_exact(&parse_exact_json(raw).unwrap()).is_err(),
-                "{raw}"
-            );
-        }
-    }
 
     fn stored(kind: &str, case_id: Option<&str>, payload: &str) -> StoredEntry {
         StoredEntry {
@@ -148,6 +119,30 @@ mod tests {
         }
     }
 
+    const REPLAY_REFUSED_ROWS: &[Row] = &[
+        ("clock-advanced", None, r#"{"at_ms":500}"#),
+        (
+            "message-read",
+            Some("c-000001"),
+            r#"{"case_id":"c-000001","message":"f-000002","seat_id":"s-1"}"#,
+        ),
+        (
+            "message-acked",
+            Some("c-000001"),
+            r#"{"case_id":"c-000001","message":"f-000002","payload":{"_tag":"WillDo"},"role":"lead","seat_id":"s-1"}"#,
+        ),
+        (
+            "ack-missed",
+            Some("c-000001"),
+            r#"{"action":"redeliver","attempt":1,"case_id":"c-000001","message":"f-000002"}"#,
+        ),
+        (
+            "case-opened",
+            Some("c-9"),
+            r#"{"case_id":"c-9","data":{"message":"f-1","messageKind":"ask-brief"},"for_role":"chief-of-staff","origin":{"attempt":1,"kind":"ack-missed","message":"f-1"},"protocol":"missed-ack"}"#,
+        ),
+    ];
+
     #[test]
     fn replay_refuses_ack_facts_this_engine_does_not_record() {
         let mut eng = Engine::new(
@@ -161,20 +156,12 @@ mod tests {
             .unwrap();
         replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
         let last = eng.store().entries.last().unwrap().clone();
-        let rows = [
-            ("clock-advanced", None, r#"{"at_ms":500}"#.to_owned()),
-            (
-                "case-opened",
-                Some("c-9"),
-                r#"{"case_id":"c-9","data":{"message":"f-1","messageKind":"ask-brief"},"for_role":"chief-of-staff","origin":{"attempt":1,"kind":"ack-missed","message":"f-1"},"protocol":"missed-ack"}"#.to_owned(),
-            ),
-        ];
-        for (kind, case_id, payload) in rows {
+        for &(kind, case_id, payload) in REPLAY_REFUSED_ROWS {
             let mut store = TestStore {
                 artifacts: eng.store().artifacts.clone(),
                 entries: eng.store().entries.clone(),
             };
-            let mut row = stored(kind, case_id, &payload);
+            let mut row = stored(kind, case_id, payload);
             row.seq = last.seq.map(|n| n + 1);
             row.batch_id = String::from("b-999999");
             row.id = String::from("f-999999");
