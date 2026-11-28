@@ -76,3 +76,16 @@ Milestone A tickets T3–T5 live in `telar-guild` under `docs/design/`:
 | D15 | Read and ack need a delivery to that seat; `clock-advanced` batches; replay refuses a missing due miss or effect | T9a §2, §4, §8 |
 
 D9, D12, D13 and D16 change only telar-guild.
+
+## Milestone B review round 2
+
+| Finding | Change | Section |
+| --- | --- | --- |
+| D1 | Vector fixtures named with their schema inputs, plain string rationale and kinds; they use only T7a 1–3 features | T7a §2 |
+| D5 | `JudgmentAnswerRecord` is flat, built by one `valueMap` with `$answer.<field>` entries | T7a §2 |
+| D7 | `seatLabel` takes a set of values, so same-role rungs share one `(state, role)` step | T7a §2 |
+| D11 | Linked state lives in the shared reducer (`apply_bound_limit`, `reached_bounds`); one recorded limit; restart test | T8a §§2, 3, 8 |
+| D18 | Ack debts, reads and misses outlive their case; `Message` debts projected and payable after close | T9a §2, §5, §8 |
+| Builder requirements | Sink states vs deciding states (T7a §10); deadline boundary order (T9a §10) | T7a §10, T9a §10 |
+
+D9, D12, D16 and D17 change only telar-guild.

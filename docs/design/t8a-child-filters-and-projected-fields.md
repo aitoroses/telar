@@ -41,7 +41,7 @@ Spec additions (`telar.spec.v1.schema.json`), all optional, so specs that do not
               "allowFromParentEffect": false } }
 
 // protocol.engineManagedFields[f]: a value copied from the predecessor case at open,
-// in a protocol with "predecessorField": "judgment" and the new "predecessorProtocol": "judgment:size"
+// in a protocol with "predecessorField": "judgment" and the new "predecessorProtocol": "judgment:design-size"
 { "settledRungIndex": { "fromPredecessor": "settledRungIndex", "allowFromParentEffect": false } }
 ```
 
@@ -67,7 +67,7 @@ pub enum ManagedFieldSource {
 
 `FromPredecessor` requires the protocol to declare `predecessorField` and `predecessorProtocol`, and the named field to exist in that protocol's data with the same `TypeSchema`. At open, the predecessor must be closed and of that protocol (`PREDECESSOR_NOT_CLOSED`, `PREDECESSOR_PROTOCOL_MISMATCH`), and a missing value refuses the open (`PREDECESSOR_FIELD_MISSING`). Replay recomputes the value from the predecessor's recorded data.
 
-**A bound resolved by its step.** Admission links a bound to every step whose need is `bound-reached { bound }`, and requires that step's answer roles to include the bound's `onLimit`. At the limit the engine records `BoundLimitReached` as T5a does. For a linked bound it does not set `pending_bound`, so `run_submit_answer` does not divert the owner's next answer into `BoundResolution`, and the linked step is the owner's debt. A bound with no linked step keeps T5a's behavior.
+**A bound resolved by its step.** Admission links a bound to every step whose need is `bound-reached { bound }`, and requires that step's answer roles to include the bound's `onLimit`. At the limit the engine records `BoundLimitReached` as T5a does. The state change lives in the shared reducer, so live and replay agree: `apply_bound_limit` sets `pending_bound` only for an unlinked bound, and for a linked one inserts the bound into a new `CaseRecord.reached_bounds` set. The `bound-reached` need holds when the bound is in that set. `check_step_bound` emits `BoundLimitReached` only when the bound is neither locked, pending nor reached, so a second refused attempt records nothing new. `run_submit_answer` then does not divert the owner's next answer into `BoundResolution`, and the linked step is the owner's debt. A bound with no linked step keeps T5a's behavior.
 
 ## 3. Module Map
 
@@ -76,7 +76,8 @@ pub enum ManagedFieldSource {
 | `telar-core::protocol` (`spec.rs`, `admit_verify.rs`) | Decode `ended-in`, `where`, `byField` on managed fields; admission checks below |
 | `telar-core::case` (`steps.rs`) | `children_need_met` applies `ChildFilter` and `EndedIn`; `step_reachable_for_debt` evaluates `bound-reached` |
 | `telar-core::case` (`open` path) | `admit_external_open_data` and `admit_child_open_data` fill `ByField` and `FromPredecessor` values |
-| `telar-core::case` (`engine_ops.rs`) | `check_step_bound` sets `pending_bound` only for a bound with no linked `bound-reached` step |
+| `telar-core::case` (`steps.rs`) | `apply_bound_limit` sets `pending_bound` for an unlinked bound and `reached_bounds` for a linked one; `CaseRecord.reached_bounds` |
+| `telar-core::case` (`engine_ops.rs`) | `check_step_bound` emits the limit only when the bound is not locked, pending or reached |
 | `telar-core::trail` | No new fact. `CaseOpened.data` already holds the filled value, and replay recomputes it |
 
 ## 4. Boundaries
@@ -117,7 +118,7 @@ One PR, about 850 changed lines (450 code, 400 tests). It builds and proves alon
 2. `ended_in_refuses_non_final_state_at_admission`.
 3. `by_field_fills_engine_managed_value_and_changes_cases_hash`.
 4. `bound_reached_step_absent_from_debt_until_limit`.
-5. `linked_bound_at_limit_owes_its_step_not_bound_resolution`: two `reopen`s pass, the third is `BOUND_REACHED`, and the owner's next `LoopEscalation` is admitted.
+5. `linked_bound_at_limit_owes_its_step_not_bound_resolution`: two `reopen`s pass, the third and a fourth attempt are `BOUND_REACHED` with exactly one `bound-limit-reached` in the trail, the debt after a restart from the trail is the same `LoopEscalation`, and it is admitted. An unlinked bound in the same test still owes `BoundResolution`.
 6. `from_predecessor_copies_closed_case_field` and `from_predecessor_refuses_open_predecessor`.
 
 ## 9. Out of Scope

@@ -89,11 +89,12 @@ Rules:
 
 - **When an ack is met.** `read`: a `message-read` from a seat that has a `message-delivered` for that message. `answer`: a `message-acked` from such a seat whose payload passes the shape. A `read` or an ack from a seat with no delivery, including one whose delivery was withheld, is refused with `MESSAGE_NOT_DELIVERED` and recorded nowhere. `Cannot` meets the ack. What returns to the sender is an open question in telar-guild T9.
 - **Deadline.** Attempt 1 runs from the `message-recorded` time. Attempt k+1 runs from the `ack-missed` of attempt k that redelivered. A message with no eligible seat still has a deadline, so a role nobody holds is seen.
-- **Evaluation.** A `clock` input records `clock-advanced { at_ms }`. In that batch, and after every other batch, the engine finds unmet acks whose deadline is at or before the batch time, in `(case_id, message)` order. For each, it stages `ack-missed` for the next attempt and that attempt's mandatory effect: for `redeliver`, a `message-delivered` or `message-withheld` per eligible seat with the new attempt; for `open`, the `case-opened` with `origin: AckMissed`. An attempt beyond the policy's length stages nothing.
-- **Exactly once, and never skipped.** `(message, attempt)` is unique in the trail. The live engine checks the recorded set before staging. Replay recomputes, at each batch's time, the misses due by then, and refuses a duplicate, an `ack-missed` whose `at_ms` is before its deadline, one for an ack already met, a due miss the batch omits (`MISSING_DUE_MISS`), and an `ack-missed` without its mandatory effect (`MISSING_MISS_EFFECT`).
+- **Evaluation.** A `clock` input records `clock-advanced { at_ms }`. At the start of that batch, and of every other batch, before its input applies, the engine finds unmet acks whose deadline is strictly before the batch time, in `(case_id, message)` order. For each, it stages `ack-missed` for the next attempt and that attempt's mandatory effect: for `redeliver`, a `message-delivered` or `message-withheld` per eligible seat with the new attempt; for `open`, the `case-opened` with `origin: AckMissed`. An attempt beyond the policy's length stages nothing.
+- **Exactly once, and never skipped.** `(message, attempt)` is unique in the trail. The live engine checks the recorded set before staging. Replay recomputes, at each batch's time, the misses due by then, and refuses a duplicate, an `ack-missed` whose `at_ms` is not after its deadline, one for an ack already met, a due miss the batch omits (`MISSING_DUE_MISS`), and an `ack-missed` without its mandatory effect (`MISSING_MISS_EFFECT`).
 - **Redeliver** delivers to each eligible seat through T6a's gate, with `attempt = k + 1`. **Open** opens a case at its start with `origin: AckMissed`, `forRole`, and `dataMap` resolved from the message. It is admitted like a child effect: only `openData` and fields marked `allowFromParentEffect`. Admission refuses a `dataMap` key outside the target's `openData` and a required `openData` key the map leaves out.
 - **Ack debt.** A message whose effective ack is `answer` adds a debt for `to_role` on the case, with `subject: Message(id)`, until it is met. `answer` with `message` pays only that debt. The refusal order of T5a applies, and the shape check uses T6a's `check_answer`.
 - **The ack never moves a case.** A protocol that waits on a message keeps using the `message` need.
+- **A receipt outlives its case.** A message is often emitted on the step that closes its case, as a judgment's settlement does. Its ack debt, its `read`, its deadline and its miss actions do not depend on the case being open: the debt projection lists unmet `Message` debts on closed cases too, and `answer` with `message` selects that debt before the `CASE_NOT_OPEN` check, which stays for state debts. Seat eligibility is the one the case had when it closed. The debt ends when the ack is met or the last miss action has run.
 
 ## 3. Module Map
 
@@ -122,6 +123,7 @@ Rules:
 | `DurationMs(NonZeroU64)` | Decoded with `json_integer_u64` | `5000.0` read as an integer, a zero deadline |
 | `MissPolicy(NonEmptyVec<MissAction>)` | Attempt k maps to at most one action | A miss firing two policies |
 | `DebtSubject` | A state debt and an ack debt never share a subject | An ack payment discharging a state debt |
+| `Message` debts projected regardless of case phase | A message sent on a closing step can still be acked | An ack nobody can pay, read as a miss |
 | `(FactId, Attempt)` unique, checked by the reducer | One `ack-missed` per attempt | Firing twice |
 | Read and ack admitted only after a delivery to that seat | An ack follows a delivery | A withheld message marked read, its miss suppressed |
 | `ClockAdvanced` and due-miss recomputation in replay | Every due miss and its effect are in the trail | A trail that silently drops a miss |
@@ -157,6 +159,7 @@ About 2,800 changed lines in 4 PRs, on T6a PR 4 and T7a PR 3 (labels). Generated
 4. `duplicate_ack_missed_fails_replay` and `removed_due_miss_fails_replay` (PR 3).
 5. `read_without_delivery_is_refused` (PR 2).
 6. `open_miss_fills_data_map_from_message` (PR 2).
+8. `ack_debt_on_closed_case_is_payable` and `ack_on_closed_case_misses_when_unpaid` (PR 2).
 7. `protocol_acks_override_message_kind_ack` (PR 1).
 
 ## 9. Out of Scope
@@ -164,3 +167,11 @@ About 2,800 changed lines in 4 PRs, on T6a PR 4 and T7a PR 3 (labels). Generated
 - Notifications to a person's channel (push, voice). A miss opens a case. What reaches a person is the installation's.
 - Returning a `Cannot` ack to the sender as a debt (telar-guild T9, open question).
 - Measures and queries. They read these facts in the installation.
+
+## 10. Binding Builder Requirements
+
+From design review round 2. Each is binding and proved by its named test.
+
+| Requirement | Test |
+|---|---|
+| Deadline boundary: the deadline is the last instant a receipt counts. A batch at time `t` first records the misses whose deadline is strictly before `t`, then applies its own input. So a receipt at exactly the deadline meets the ack, and one a millisecond after it is recorded after that attempt's miss. Live and replay order them the same way | `receipt_at_deadline_boundary_live_and_replay`: receipts at deadline − 1 ms and at the deadline meet the ack, one at deadline + 1 ms follows the miss, each live and on replay (PR 2, replay half in PR 3) |
