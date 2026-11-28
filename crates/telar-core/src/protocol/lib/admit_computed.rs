@@ -83,5 +83,10 @@ fn digest_source_is_derived(proto: &ProtocolSpec, field: &str, source: &FieldNam
         || proto
             .engine_managed_fields
             .get(source.as_str())
-            .is_some_and(|p| matches!(p.source, ManagedFieldSource::DigestOf(_)))
+            .is_some_and(|p| {
+                !matches!(
+                    p.source,
+                    ManagedFieldSource::Unsourced | ManagedFieldSource::Default(_)
+                )
+            })
 }

@@ -7,10 +7,10 @@ use super::jcs::{ExactJson, JsonInteger};
 use super::schema::{TypeSchema, decode_type_schema};
 use super::spec::{
     ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec, CasesSpec,
-    CasesSpecParts, CheckDecl, ChildrenCondition, ClassDecl, EffectSpec, EngineManagedFieldPolicy,
-    ManagedFieldSource, MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode,
-    RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, StepBound, StepSpec, ViewKind,
-    ViewPolicy,
+    CasesSpecParts, CheckDecl, ChildFilter, ChildrenCondition, ClassDecl, EffectSpec,
+    EngineManagedFieldPolicy, FinalStateName, ManagedFieldSource, MessageDecl, NeedSpec,
+    ProtocolSpec, RecordDataSource, RecordMode, RosterSpec, SeatBinding, SpecProblem,
+    SpecProblemKind, StepBound, StepSpec, ViewKind, ViewPolicy,
 };
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -117,6 +117,9 @@ struct RawEngineManagedFieldPolicy {
     #[serde(rename = "default")]
     _default: Option<IgnoredAny>,
     digest_of: Option<FieldName>,
+    #[serde(rename = "byField")]
+    _by_field: Option<IgnoredAny>,
+    from_predecessor: Option<FieldName>,
     #[serde(default)]
     allow_from_parent_effect: bool,
 }
@@ -133,6 +136,7 @@ struct RawProtocol {
     #[serde(default)]
     engine_managed_fields: BTreeMap<String, RawEngineManagedFieldPolicy>,
     predecessor_field: Option<String>,
+    predecessor_protocol: Option<ProtocolName>,
     #[serde(default)]
     role_views: BTreeMap<RoleName, RawViewPolicy>,
     children: Vec<ProtocolName>,
@@ -156,10 +160,18 @@ struct RawStep {
 }
 
 #[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 enum RawChildrenCondition {
     Ended,
     State,
+    EndedIn,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawChildFilter {
+    child_field: FieldName,
+    parent_field: FieldName,
 }
 
 #[derive(Deserialize)]
@@ -194,6 +206,8 @@ enum RawNeed {
         protocol: Option<ProtocolName>,
         condition: RawChildrenCondition,
         state: Option<StateName>,
+        #[serde(rename = "where")]
+        filter: Option<RawChildFilter>,
         allow_empty: bool,
     },
     Message {
@@ -335,11 +349,13 @@ fn convert_protocol(
         open_data: raw.open_data,
         engine_managed_fields,
         predecessor_field: raw.predecessor_field,
+        predecessor_protocol: raw.predecessor_protocol,
         role_views: map_views(raw.role_views),
         children: raw.children,
         bounds,
         steps,
         role_answer_shapes: BTreeMap::new(),
+        linked_bounds: BTreeSet::new(),
     })
 }
 
@@ -351,30 +367,94 @@ fn convert_managed_fields(
     let exact_managed = exact_proto
         .and_then(|p| p.get("engineManagedFields"))
         .and_then(ExactJson::as_object);
-    raw.into_iter()
-        .map(|(k, policy)| {
-            let default = exact_managed
-                .and_then(|m| m.get(&k))
-                .and_then(|f| f.get("default"))
-                .cloned();
-            let source = match (default, policy.digest_of) {
-                (Some(_), Some(_)) => {
-                    return Err(wire_err(
-                        &format!("{ppath}.engineManagedFields.{k}"),
-                        "digestOf excludes default",
-                    ));
-                }
-                (Some(value), None) => ManagedFieldSource::Default(value),
-                (None, Some(field)) => ManagedFieldSource::DigestOf(field),
-                (None, None) => ManagedFieldSource::Unsourced,
-            };
-            let policy = EngineManagedFieldPolicy {
+    let mut out = BTreeMap::new();
+    for (k, policy) in raw {
+        let fpath = format!("{ppath}.engineManagedFields.{k}");
+        let exact_f = exact_managed.and_then(|m| m.get(&k));
+        let source = match policy.digest_of {
+            Some(field) => {
+                convert_digest_of(field, policy.from_predecessor.as_ref(), exact_f, &fpath)?
+            }
+            None => convert_managed_source(policy.from_predecessor, exact_f, &fpath)?,
+        };
+        out.insert(
+            k,
+            EngineManagedFieldPolicy {
                 source,
                 allow_from_parent_effect: policy.allow_from_parent_effect,
-            };
-            Ok((k, policy))
-        })
-        .collect()
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn convert_digest_of(
+    field: FieldName,
+    from_pred: Option<&FieldName>,
+    exact_f: Option<&ExactJson>,
+    fpath: &str,
+) -> Result<ManagedFieldSource, SpecProblem> {
+    let other = exact_f.is_some_and(|f| f.get("default").is_some() || f.get("byField").is_some());
+    if other || from_pred.is_some() {
+        return Err(wire_err(
+            fpath,
+            "digestOf excludes default, byField and fromPredecessor",
+        ));
+    }
+    Ok(ManagedFieldSource::DigestOf(field))
+}
+
+fn convert_managed_source(
+    from_pred: Option<FieldName>,
+    exact_f: Option<&ExactJson>,
+    fpath: &str,
+) -> Result<ManagedFieldSource, SpecProblem> {
+    let default = exact_f.and_then(|f| f.get("default")).cloned();
+    let by_field = exact_f.and_then(|f| f.get("byField"));
+    if let Some(bf) = by_field {
+        if from_pred.is_some() {
+            return Err(wire_err(
+                fpath,
+                "cannot combine byField and fromPredecessor",
+            ));
+        }
+        let def = default
+            .ok_or_else(|| wire_err(&format!("{fpath}.default"), "byField requires default"))?;
+        return convert_managed_by_field(bf, def, &format!("{fpath}.byField"));
+    }
+    if let Some(fp) = from_pred {
+        if default.is_some() {
+            return Err(wire_err(
+                &format!("{fpath}.default"),
+                "fromPredecessor forbids default",
+            ));
+        }
+        return Ok(ManagedFieldSource::FromPredecessor(fp));
+    }
+    Ok(default.map_or(ManagedFieldSource::Unsourced, ManagedFieldSource::Default))
+}
+
+fn convert_managed_by_field(
+    bf: &ExactJson,
+    default: ExactJson,
+    path: &str,
+) -> Result<ManagedFieldSource, SpecProblem> {
+    let field_raw = bf
+        .get("field")
+        .and_then(ExactJson::as_str)
+        .ok_or_else(|| wire_err(&format!("{path}.field"), "missing byField.field"))?;
+    let field =
+        FieldName::new(field_raw).map_err(|e| wire_err(&format!("{path}.field"), e.to_string()))?;
+    let values = bf
+        .get("values")
+        .and_then(ExactJson::as_object)
+        .ok_or_else(|| wire_err(&format!("{path}.values"), "missing byField.values"))?
+        .clone();
+    Ok(ManagedFieldSource::ByField {
+        field,
+        values,
+        default,
+    })
 }
 
 fn convert_protocol_bounds(
@@ -587,10 +667,12 @@ fn convert_need(
             protocol,
             condition,
             state,
+            filter,
             allow_empty,
         } => Ok(NeedSpec::Children {
             protocol,
             condition: convert_child_cond(condition, state, npath)?,
+            filter: filter.map(|f| ChildFilter::new_admitted(f.child_field, f.parent_field)),
             allow_empty,
         }),
         RawNeed::Message {
@@ -647,6 +729,9 @@ fn convert_child_cond(
         RawChildrenCondition::Ended => Ok(ChildrenCondition::Ended),
         RawChildrenCondition::State => state
             .map(ChildrenCondition::State)
+            .ok_or_else(|| wire_err(&format!("{npath}.state"), "children state required")),
+        RawChildrenCondition::EndedIn => state
+            .map(|s| ChildrenCondition::EndedIn(FinalStateName::new_admitted(s)))
             .ok_or_else(|| wire_err(&format!("{npath}.state"), "children state required")),
     }
 }
