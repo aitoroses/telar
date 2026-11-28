@@ -2,15 +2,18 @@ use super::effects::{EffectContext, PendingEffect, recompute_step_effects, resol
 use super::reducer::has_open_children;
 use super::{
     BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable,
-    ExactCheckArgs, ReplayError, StepMove, impossible_step, join_display, proto_for,
+    ExactCheckArgs, PendingBound, ReplayError, StepMove, impossible_step, join_display, proto_for,
     require_pinned_case, resolve_args,
 };
 use crate::protocol::{
     AdmittedRoleAnswerShape, AuthorizationTarget, BoundLimit, CaseId, CasesSpec, ChildrenCondition,
-    DataMap, ExactJson, NeedSpec, ProtocolName, ProtocolSpec, RecordMode, RoleName, SchemaName,
-    StateName, StepName, StepSpec, ValidatorRegistry, validate_data_map,
+    DataMap, ExactJson, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RecordMode, RoleName,
+    SchemaName, StateName, StepName, StepSpec, ValidatorRegistry, validate_data_map,
 };
-use crate::trail::{Fact, MessageOrigin, OpenOrigin};
+use crate::trail::{
+    BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageOrigin, OpenOrigin,
+};
+use std::collections::VecDeque;
 
 pub(super) const USED_ANS: u8 = 1;
 pub(super) const USED_AUTH: u8 = 2;
@@ -186,6 +189,161 @@ fn mutate_case_data(
         });
     };
     arr.push(value.clone());
+    Ok(())
+}
+
+pub(super) fn apply_bound_limit(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    fact: &Fact,
+) -> Result<(), ReplayError> {
+    let Fact::BoundLimitReached {
+        case_id,
+        bound,
+        step,
+        limit,
+        owner_role,
+    } = fact
+    else {
+        return Ok(());
+    };
+    let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
+    let proto = proto_for(spec, &rec.snapshot.protocol)?;
+    let Some(step_spec) = proto.step_by_name(step) else {
+        return Err(inv_bound(case_id, format!("step {step} is not bounded")));
+    };
+    let Some((resolved_key, bspec)) = proto.resolve_bound(step_spec) else {
+        return Err(inv_bound(case_id, format!("step {step} is not bounded")));
+    };
+    let count = rec.bound_counts.get(bound).copied().unwrap_or(0);
+    if rec.snapshot.phase != CasePhase::Open
+        || rec.pending_bound.is_some()
+        || step_spec.from != rec.snapshot.state
+        || &resolved_key != bound
+        || rec.effective_bounds.get(bound) != Some(limit)
+        || count != limit.get()
+        || &bspec.on_limit != owner_role
+        || rec.locked_bounds.contains(bound)
+    {
+        return Err(inv_bound(
+            case_id,
+            "bound-limit-reached does not match case bound state",
+        ));
+    }
+    rec.pending_bound = Some(PendingBound {
+        bound: bound.clone(),
+        step: step.clone(),
+        limit: *limit,
+        owner_role: owner_role.clone(),
+    });
+    Ok(())
+}
+
+pub(super) fn apply_bound_resolved(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    fact: &Fact,
+) -> Result<(), ReplayError> {
+    let Fact::BoundResolved {
+        case_id,
+        bound,
+        step,
+        resolution,
+        note,
+    } = fact
+    else {
+        return Ok(());
+    };
+    let ans = table.batch_answers.remove(case_id).ok_or_else(|| {
+        inv_bound(
+            case_id,
+            "bound-resolved requires causal answer-recorded in batch",
+        )
+    })?;
+    let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
+    let Some(pb) = rec.pending_bound.clone() else {
+        return Err(inv_bound(case_id, "no pending bound limit on case"));
+    };
+    let parsed = BoundResolution::from_exact(&ExactJson::Object(ans.payload.clone()))
+        .map_err(|e| inv_bound(case_id, e.to_string()))?;
+    if &pb.bound != bound
+        || &pb.step != step
+        || ans.role != pb.owner_role
+        || !ans.shape.is_bound_resolution()
+        || parsed.kind() != *resolution
+        || parsed.note() != note
+    {
+        return Err(inv_bound(
+            case_id,
+            "bound-resolved disagrees with pending bound or causal answer",
+        ));
+    }
+    rec.pending_bound = None;
+    match resolution {
+        BoundResolutionKind::Hold => {
+            rec.locked_bounds.insert(bound.clone());
+        }
+        BoundResolutionKind::Abort => {
+            queue_abort_tree(table, case_id, note);
+        }
+    }
+    Ok(())
+}
+
+fn queue_abort_tree(table: &mut CaseTable, root: &CaseId, note: &NonEmptyString) {
+    let mut queue = VecDeque::from([root.clone()]);
+    while let Some(id) = queue.pop_front() {
+        let Some(rec) = table.cases.get(&id) else {
+            continue;
+        };
+        if !matches!(
+            rec.snapshot.phase,
+            CasePhase::Open | CasePhase::FinalPendingEffects
+        ) {
+            continue;
+        }
+        if table.pending_aborts.insert(id, note.clone()).is_none() {
+            queue.extend(rec.children.iter().cloned());
+        }
+    }
+}
+
+pub(super) fn apply_child_ended(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    fact: &Fact,
+) -> Result<(), ReplayError> {
+    let Fact::ChildEnded {
+        parent_case_id: parent_id,
+        child_case_id: child_id,
+        protocol,
+        outcome,
+    } = fact
+    else {
+        return Ok(());
+    };
+    let _ = require_pinned_case(table, parent_id, spec.cases_hash())?;
+    let Some(child) = table.cases.get(child_id) else {
+        return Err(ReplayError::InvalidChildEnded {
+            case_id: parent_id.as_str().to_owned(),
+            reason: format!("unknown child {child_id}"),
+        });
+    };
+    let expected = match outcome {
+        ChildEndOutcome::Closed => CasePhase::Closed,
+        ChildEndOutcome::Cancelled => CasePhase::Cancelled,
+    };
+    if child.snapshot.parent.as_ref() != Some(parent_id)
+        || &child.snapshot.protocol != protocol
+        || child.snapshot.phase != expected
+        || table.pending_child_ended.remove(child_id)
+            != Some((parent_id.clone(), protocol.clone(), *outcome))
+    {
+        return Err(ReplayError::InvalidChildEnded {
+            case_id: parent_id.as_str().to_owned(),
+            reason: String::from("child-ended disagrees with child case state"),
+        });
+    }
     Ok(())
 }
 

@@ -1,11 +1,14 @@
 mod effects;
 mod engine;
+mod queries;
 mod reducer;
 mod steps;
 
 pub use self::engine::{Engine, EngineError, OpenedCase};
+pub use self::queries::{DebtReason, OpenDebt};
 
 use self::effects::PendingEffect;
+use self::queries::{compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use self::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
 use self::steps::{apply_step_taken_t5a, step_auto_enabled};
 use crate::protocol::{
@@ -13,10 +16,10 @@ use crate::protocol::{
     MessageKindName, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName,
     StepName, StepSpec, ValidatorRegistry, cmp_data_map, validate_data_map,
 };
-use crate::seat::{SeatId, SeatRecord};
+use crate::seat::{SeatId, SeatRecord, SeatView};
 use crate::trail::{
-    AnswerShape, BatchId, Entry, ExtensionObservation, Fact, StepIndex, StoreError, StoredEntry,
-    TrailError, TrailStore,
+    AnswerShape, BatchId, ChildEndOutcome, Entry, ExtensionObservation, Fact, StepIndex,
+    StoreError, StoredEntry, TrailError, TrailStore,
 };
 use core::cmp::Ordering;
 use core::fmt::Display;
@@ -242,8 +245,6 @@ pub enum ReplayError {
     IncompleteBatchPendingEffects { batch_id: String },
     #[error("batch {batch_id} ended with unconsumed evidence on {case_id}")]
     OrphanBatchEvidence { batch_id: String, case_id: String },
-    #[error("unsupported trail fact kind {kind}")]
-    UnsupportedFact { kind: String },
     #[error("duplicate extension observation for step {step_index}")]
     DuplicateExtensionObservation { step_index: u64 },
 }
@@ -334,6 +335,8 @@ impl CaseRecord {
     }
 }
 
+pub(super) type PendingChildEnd = (CaseId, ProtocolName, ChildEndOutcome);
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct CaseTable {
     pub cases: BTreeMap<CaseId, CaseRecord>,
@@ -343,7 +346,8 @@ pub(super) struct CaseTable {
     pub batch_authorizations: BTreeMap<CaseId, BatchAuthorization>,
     pub batch_messages: BTreeMap<CaseId, BatchMessage>,
     pub pending_effects: VecDeque<PendingEffect>,
-    pub pending_aborts: BTreeSet<CaseId>,
+    pub pending_aborts: BTreeMap<CaseId, NonEmptyString>,
+    pub pending_child_ended: BTreeMap<CaseId, PendingChildEnd>,
 }
 
 #[derive(Debug, Default)]
@@ -483,7 +487,13 @@ impl WorldReducer {
                 case_id: cid.as_str().to_owned(),
             });
         }
-        if let Some(cid) = self.table.pending_aborts.iter().next() {
+        if let Some(cid) = self
+            .table
+            .pending_aborts
+            .keys()
+            .chain(self.table.pending_child_ended.keys())
+            .next()
+        {
             return Err(ReplayError::IncompleteBatch {
                 batch_id: batch_id.as_str().to_owned(),
                 case_id: cid.as_str().to_owned(),
@@ -678,6 +688,16 @@ fn apply_case_closed(
         });
     }
     record.snapshot.phase = CasePhase::Closed;
+    let parent_meta = record
+        .snapshot
+        .parent
+        .clone()
+        .map(|pid| (pid, record.snapshot.protocol.clone()));
+    if let Some((pid, proto_name)) = parent_meta {
+        table
+            .pending_child_ended
+            .insert(case_id.clone(), (pid, proto_name, ChildEndOutcome::Closed));
+    }
     Ok(())
 }
 
@@ -687,25 +707,48 @@ fn apply_case_cancelled(
     case_id: &CaseId,
     reason: &str,
 ) -> Result<(), ReplayError> {
+    let inv = |msg: String| ReplayError::InvalidCancel {
+        case_id: case_id.as_str().to_owned(),
+        reason: msg,
+    };
+    let has_open = table
+        .cases
+        .get(case_id)
+        .is_some_and(|r| has_open_children(table, r));
     let record = require_pinned_case(table, case_id, spec.cases_hash())?;
     if !matches!(
         record.snapshot.phase,
         CasePhase::Open | CasePhase::FinalPendingEffects
     ) {
-        let msg = format!(
+        return Err(inv(format!(
             "case is already in terminal phase {}",
             record.snapshot.phase.as_str()
-        );
-        return Err(ReplayError::InvalidCancel {
-            case_id: case_id.as_str().to_owned(),
-            reason: msg,
-        });
+        )));
     }
+    if has_open {
+        return Err(inv(String::from("open children remain")));
+    }
+    if let Some(expected) = table.pending_aborts.remove(case_id)
+        && expected.as_str() != reason
+    {
+        return Err(inv(format!(
+            "cancel reason {reason:?} disagrees with abort note {:?}",
+            expected.as_str()
+        )));
+    }
+    let Some(record) = table.cases.get_mut(case_id) else {
+        return Ok(());
+    };
     record.snapshot.phase = CasePhase::Cancelled;
     record.snapshot.cancel_reason = Some(reason.to_owned());
     record.observations.clear();
     record.pending_bound = None;
-    table.pending_aborts.remove(case_id);
+    if let Some(pid) = record.snapshot.parent.clone() {
+        let proto = record.snapshot.protocol.clone();
+        table
+            .pending_child_ended
+            .insert(case_id.clone(), (pid, proto, ChildEndOutcome::Cancelled));
+    }
     Ok(())
 }
 
@@ -841,6 +884,9 @@ pub struct ReplayedWorld {
     cases: BTreeMap<CaseId, CaseSnapshot>,
     seats: BTreeMap<SeatId, SeatRecord>,
     role_availability: BTreeMap<RoleName, bool>,
+    debts: BTreeMap<CaseId, Vec<OpenDebt>>,
+    seat_debts: BTreeMap<SeatId, Vec<OpenDebt>>,
+    seat_views: BTreeMap<SeatId, SeatView>,
     extension_observations: BTreeMap<StepIndex, ExtensionObservation>,
     entries: Vec<Entry>,
     awaited_checks: Vec<AwaitedCheck>,
@@ -858,6 +904,18 @@ impl ReplayedWorld {
     #[must_use]
     pub const fn role_availability(&self) -> &BTreeMap<RoleName, bool> {
         &self.role_availability
+    }
+    #[must_use]
+    pub fn debts(&self, case_id: &CaseId) -> &[OpenDebt] {
+        self.debts.get(case_id).map_or(&[], Vec::as_slice)
+    }
+    #[must_use]
+    pub fn seat_debts(&self, seat_id: &SeatId) -> &[OpenDebt] {
+        self.seat_debts.get(seat_id).map_or(&[], Vec::as_slice)
+    }
+    #[must_use]
+    pub fn seat_view(&self, seat_id: &SeatId) -> Option<&SeatView> {
+        self.seat_views.get(seat_id)
     }
     #[must_use]
     pub const fn extension_observations(&self) -> &BTreeMap<StepIndex, ExtensionObservation> {
@@ -893,14 +951,52 @@ pub fn replay_from_store(
     if let Some(last) = active_batch {
         reducer.verify_batch_complete(last)?;
     }
-    Ok(ReplayedWorld {
+    Ok(build_replayed_world(&reducer, entries))
+}
+
+fn build_replayed_world(reducer: &WorldReducer, entries: Vec<Entry>) -> ReplayedWorld {
+    let debts = reducer
+        .table
+        .cases
+        .keys()
+        .map(|cid| {
+            (
+                cid.clone(),
+                compute_case_debts(&reducer.artifacts, &reducer.table, cid),
+            )
+        })
+        .collect();
+    let seat_debts = reducer
+        .table
+        .seats
+        .keys()
+        .map(|sid| {
+            (
+                sid.clone(),
+                compute_seat_debts(&reducer.artifacts, &reducer.table, sid),
+            )
+        })
+        .collect();
+    let seat_views = reducer
+        .table
+        .seats
+        .keys()
+        .filter_map(|sid| {
+            compute_table_seat_view(&reducer.artifacts, &reducer.table, sid)
+                .map(|v| (sid.clone(), v))
+        })
+        .collect();
+    ReplayedWorld {
         cases: reducer.snapshots(),
         seats: reducer.table.seats.clone(),
         role_availability: reducer.table.role_availability.clone(),
+        debts,
+        seat_debts,
+        seat_views,
         awaited_checks: reducer.awaited_checks(),
-        extension_observations: reducer.extension_observations,
+        extension_observations: reducer.extension_observations.clone(),
         entries,
-    })
+    }
 }
 
 fn load_replay_artifacts(

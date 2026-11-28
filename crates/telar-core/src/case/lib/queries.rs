@@ -1,0 +1,214 @@
+use super::steps::children_need_met;
+use super::{CasePhase, CaseRecord, CaseTable};
+use crate::protocol::{
+    BoundLimit, CaseId, CasesHash, CasesSpec, ExactJson, NeedSpec, NonEmptyString, ProtocolSpec,
+    RoleName, StepName, StepSpec,
+};
+use crate::seat::{
+    SeatId, SeatRecord, SeatView, ViewCaseNode, compute_seat_view, seat_eligible_for_case,
+};
+use crate::trail::AnswerShape;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DebtReason {
+    BoundReached { step: StepName, limit: BoundLimit },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenDebt {
+    pub case_id: CaseId,
+    pub role: RoleName,
+    pub shape: AnswerShape,
+    pub variants: Option<Vec<String>>,
+    pub reason: Option<DebtReason>,
+}
+
+enum ReachableRole {
+    Unreachable,
+    CatchAll,
+    Variants(Vec<String>),
+}
+
+pub(super) fn compute_case_debts(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    case_id: &CaseId,
+) -> Vec<OpenDebt> {
+    let Some(rec) = table.cases.get(case_id) else {
+        return Vec::new();
+    };
+    if rec.snapshot.phase != CasePhase::Open {
+        return Vec::new();
+    }
+    if let Some(pb) = &rec.pending_bound {
+        return vec![OpenDebt {
+            case_id: case_id.clone(),
+            role: pb.owner_role.clone(),
+            shape: AnswerShape::bound_resolution(),
+            variants: Some(vec![String::from("Abort"), String::from("Hold")]),
+            reason: Some(DebtReason::BoundReached {
+                step: pb.step.clone(),
+                limit: pb.limit,
+            }),
+        }];
+    }
+    let Some(proto) = artifacts
+        .get(&rec.snapshot.spec_version)
+        .and_then(|s| s.protocols().get(&rec.snapshot.protocol))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ((st, role), admitted) in &proto.role_answer_shapes {
+        if st != &rec.snapshot.state {
+            continue;
+        }
+        let variants = match reachable_role(proto, table, rec, role) {
+            ReachableRole::Unreachable => continue,
+            ReachableRole::CatchAll => None,
+            ReachableRole::Variants(vs) => Some(vs),
+        };
+        let Ok(shape) = AnswerShape::schema(admitted.shape().clone()) else {
+            continue;
+        };
+        out.push(OpenDebt {
+            case_id: case_id.clone(),
+            role: role.clone(),
+            shape,
+            variants,
+            reason: None,
+        });
+    }
+    out
+}
+
+fn reachable_role(
+    proto: &ProtocolSpec,
+    table: &CaseTable,
+    rec: &CaseRecord,
+    role: &RoleName,
+) -> ReachableRole {
+    let (mut reachable, mut catch_all, mut variants) = (false, false, BTreeSet::new());
+    for step in proto.steps.iter().filter(|s| s.from == rec.snapshot.state) {
+        if !step_reachable_for_debt(step, table, rec) {
+            continue;
+        }
+        for need in &step.needs {
+            if let NeedSpec::Answer {
+                roles,
+                variants: vs,
+                ..
+            } = need
+                && roles.contains(role)
+            {
+                reachable = true;
+                match vs {
+                    Some(list) => variants.extend(list.iter().cloned()),
+                    None => catch_all = true,
+                }
+            }
+        }
+    }
+    if !reachable {
+        ReachableRole::Unreachable
+    } else if catch_all || variants.is_empty() {
+        ReachableRole::CatchAll
+    } else {
+        ReachableRole::Variants(variants.into_iter().collect())
+    }
+}
+
+fn step_reachable_for_debt(step: &StepSpec, table: &CaseTable, rec: &CaseRecord) -> bool {
+    if let Some(key) = step.bound_key()
+        && rec.locked_bounds.contains(&key)
+    {
+        return false;
+    }
+    step.needs.iter().all(|n| match n {
+        NeedSpec::Children {
+            protocol,
+            condition,
+            allow_empty,
+        } => children_need_met(table, rec, (protocol.as_ref(), condition, *allow_empty)),
+        NeedSpec::Check { .. }
+        | NeedSpec::Any { .. }
+        | NeedSpec::Answer { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Message { .. }
+        | NeedSpec::BoundReached { .. } => true,
+    })
+}
+
+pub(super) fn compute_seat_debts(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    seat_id: &SeatId,
+) -> Vec<OpenDebt> {
+    let Some(active) = table.seats.get(seat_id).and_then(SeatRecord::as_active) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (case_id, rec) in &table.cases {
+        let scope = rec.snapshot.scope.as_ref().map(NonEmptyString::as_str);
+        if seat_eligible_for_case(active, case_id, scope).is_none() {
+            continue;
+        }
+        for debt in compute_case_debts(artifacts, table, case_id) {
+            if &debt.role == active.role() {
+                out.push(debt);
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn compute_table_seat_view(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    seat_id: &SeatId,
+) -> Option<SeatView> {
+    let seat = table.seats.get(seat_id)?;
+    let mut preds: BTreeMap<CaseId, CaseId> = BTreeMap::new();
+    for (cid, rec) in &table.cases {
+        if let Some(proto) = artifacts
+            .get(&rec.snapshot.spec_version)
+            .and_then(|s| s.protocols().get(&rec.snapshot.protocol))
+            && let Some(pf) = &proto.predecessor_field
+            && let Some(ExactJson::String(pid)) = rec.snapshot.data.get(pf)
+            && let Ok(parsed) = CaseId::new(pid)
+        {
+            preds.insert(cid.clone(), parsed);
+        }
+    }
+    let mut nodes = BTreeMap::new();
+    for (cid, rec) in &table.cases {
+        let Some(spec) = artifacts.get(&rec.snapshot.spec_version) else {
+            continue;
+        };
+        let Some(proto) = spec.protocols().get(&rec.snapshot.protocol) else {
+            continue;
+        };
+        let Some(&policy) = proto
+            .role_views
+            .get(seat.role())
+            .or_else(|| spec.roles().get(seat.role()))
+        else {
+            continue;
+        };
+        nodes.insert(
+            cid.clone(),
+            ViewCaseNode {
+                id: &rec.snapshot.id,
+                protocol: &rec.snapshot.protocol,
+                parent: rec.snapshot.parent.as_ref(),
+                scope: rec.snapshot.scope.as_ref().map(NonEmptyString::as_str),
+                is_closed: rec.snapshot.phase == CasePhase::Closed,
+                predecessor: preds.get(cid),
+                data: &rec.snapshot.data,
+                policy,
+            },
+        );
+    }
+    Some(compute_seat_view(seat, &nodes))
+}

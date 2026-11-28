@@ -431,7 +431,7 @@ fn check_val(
             }
         }
         TypeSchema::Array { .. } => check_arr_val(ctx, schema, value, path, errors),
-        TypeSchema::Struct { .. } => check_struct_val(ctx, schema, value, path, errors),
+        TypeSchema::Struct { .. } => check_struct_val(ctx, schema, value, path, (None, errors)),
         TypeSchema::Union { .. } => check_union_val(ctx, schema, value, path, errors),
         TypeSchema::Ref(target) => {
             if let Some(resolved) = ctx.schemas.get(target) {
@@ -529,7 +529,7 @@ fn check_struct_val(
     schema: &TypeSchema,
     value: &ExactJson,
     path: &str,
-    errors: &mut Vec<ValueError>,
+    (union_tag, errors): (Option<&str>, &mut Vec<ValueError>),
 ) {
     let TypeSchema::Struct { fields, validator } = schema else {
         return;
@@ -539,7 +539,7 @@ fn check_struct_val(
         return;
     };
     for key in obj.keys() {
-        if !fields.contains_key(key) {
+        if !fields.contains_key(key) && union_tag != Some(key.as_str()) {
             errors.push(ValueError::new(
                 &join(path, key),
                 format!("unknown field {key:?}"),
@@ -596,5 +596,14 @@ fn check_union_val(
         ));
         return;
     };
-    check_val(ctx, variant, value, path, errors);
+    let resolved = if let TypeSchema::Ref(target) = variant {
+        ctx.schemas.get(target).unwrap_or(variant)
+    } else {
+        variant
+    };
+    if matches!(resolved, TypeSchema::Struct { .. }) {
+        check_struct_val(ctx, resolved, value, path, (Some(tag.as_str()), errors));
+    } else {
+        check_val(ctx, variant, value, path, errors);
+    }
 }
