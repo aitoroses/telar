@@ -1,11 +1,14 @@
 mod effects;
 mod engine;
+mod queries;
 mod reducer;
 mod steps;
 
 pub use self::engine::{Engine, EngineError, OpenedCase};
+pub use self::queries::{DebtReason, OpenDebt};
 
 use self::effects::PendingEffect;
+use self::queries::{compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use self::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
 use self::steps::{apply_step_taken_t5a, step_auto_enabled};
 use crate::protocol::{
@@ -13,7 +16,7 @@ use crate::protocol::{
     MessageKindName, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName,
     StepName, StepSpec, ValidatorRegistry, canonicalize_json, validate_data_map,
 };
-use crate::seat::{SeatId, SeatRecord};
+use crate::seat::{SeatId, SeatRecord, SeatView};
 use crate::trail::{
     AnswerShape, BatchId, Entry, Fact, StoreError, StoredEntry, TrailError, TrailStore,
 };
@@ -241,8 +244,6 @@ pub enum ReplayError {
     IncompleteBatchPendingEffects { batch_id: String },
     #[error("batch {batch_id} ended with unconsumed evidence on {case_id}")]
     OrphanBatchEvidence { batch_id: String, case_id: String },
-    #[error("unsupported trail fact kind {kind}")]
-    UnsupportedFact { kind: String },
 }
 
 pub(super) enum CheckArgProblem {
@@ -770,6 +771,9 @@ pub struct ReplayedWorld {
     cases: BTreeMap<CaseId, CaseSnapshot>,
     seats: BTreeMap<SeatId, SeatRecord>,
     role_availability: BTreeMap<RoleName, bool>,
+    debts: BTreeMap<CaseId, Vec<OpenDebt>>,
+    seat_debts: BTreeMap<SeatId, Vec<OpenDebt>>,
+    seat_views: BTreeMap<SeatId, SeatView>,
     entries: Vec<Entry>,
     awaited_checks: Vec<AwaitedCheck>,
 }
@@ -786,6 +790,18 @@ impl ReplayedWorld {
     #[must_use]
     pub const fn role_availability(&self) -> &BTreeMap<RoleName, bool> {
         &self.role_availability
+    }
+    #[must_use]
+    pub fn debts(&self, case_id: &CaseId) -> &[OpenDebt] {
+        self.debts.get(case_id).map_or(&[], Vec::as_slice)
+    }
+    #[must_use]
+    pub fn seat_debts(&self, seat_id: &SeatId) -> &[OpenDebt] {
+        self.seat_debts.get(seat_id).map_or(&[], Vec::as_slice)
+    }
+    #[must_use]
+    pub fn seat_view(&self, seat_id: &SeatId) -> Option<&SeatView> {
+        self.seat_views.get(seat_id)
     }
     #[must_use]
     pub fn entries(&self) -> &[Entry] {
@@ -817,13 +833,51 @@ pub fn replay_from_store(
     if let Some(last) = active_batch {
         reducer.verify_batch_complete(last)?;
     }
-    Ok(ReplayedWorld {
+    Ok(build_replayed_world(&reducer, entries))
+}
+
+fn build_replayed_world(reducer: &WorldReducer, entries: Vec<Entry>) -> ReplayedWorld {
+    let debts = reducer
+        .table
+        .cases
+        .keys()
+        .map(|cid| {
+            (
+                cid.clone(),
+                compute_case_debts(&reducer.artifacts, &reducer.table, cid),
+            )
+        })
+        .collect();
+    let seat_debts = reducer
+        .table
+        .seats
+        .keys()
+        .map(|sid| {
+            (
+                sid.clone(),
+                compute_seat_debts(&reducer.artifacts, &reducer.table, sid),
+            )
+        })
+        .collect();
+    let seat_views = reducer
+        .table
+        .seats
+        .keys()
+        .filter_map(|sid| {
+            compute_table_seat_view(&reducer.artifacts, &reducer.table, sid)
+                .map(|v| (sid.clone(), v))
+        })
+        .collect();
+    ReplayedWorld {
         cases: reducer.snapshots(),
         seats: reducer.table.seats.clone(),
         role_availability: reducer.table.role_availability.clone(),
+        debts,
+        seat_debts,
+        seat_views,
         awaited_checks: reducer.awaited_checks(),
         entries,
-    })
+    }
 }
 
 fn load_replay_artifacts(

@@ -1,5 +1,8 @@
 use super::effects::{authorize_seat, resolve_effective_bounds};
-use super::steps::{apply_data_recorded, verify_child_effect_open, verify_step_effect_message};
+use super::steps::{
+    apply_bound_limit, apply_bound_resolved, apply_child_ended, apply_data_recorded,
+    verify_child_effect_open, verify_step_effect_message,
+};
 use super::{
     BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseSnapshot, CaseTable,
     ReplayError, join_display, proto_for, require_pinned_case,
@@ -158,11 +161,9 @@ pub(super) fn apply_t5a_fact(
         Fact::AnswerRecorded { .. } => apply_answer_recorded(table, spec, fact, validators),
         Fact::AuthorizationRecorded { .. } => apply_auth_recorded(table, spec, fact),
         Fact::MessageRecorded { .. } => apply_message_recorded(table, spec, fact, validators),
-        Fact::BoundLimitReached { .. } | Fact::BoundResolved { .. } | Fact::ChildEnded { .. } => {
-            Err(ReplayError::UnsupportedFact {
-                kind: fact.kind_str().to_owned(),
-            })
-        }
+        Fact::BoundLimitReached { .. } => apply_bound_limit(table, spec, fact),
+        Fact::BoundResolved { .. } => apply_bound_resolved(table, spec, fact),
+        Fact::ChildEnded { .. } => apply_child_ended(table, spec, fact),
         Fact::CaseDataRecorded { .. } => apply_data_recorded(table, spec, fact, validators),
         Fact::CaseOpened { .. }
         | Fact::CheckObserved { .. }
