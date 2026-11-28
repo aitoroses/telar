@@ -1,0 +1,115 @@
+{
+  "vectors": [
+    {
+      "name": "message-allow",
+      "args": {
+        "subject": {
+          "_tag": "Message",
+          "message": "f-000012",
+          "messageKind": "ask-brief"
+        },
+        "case": {
+          "id": "c-000003",
+          "protocol": "conversation",
+          "project": "alpha",
+          "scope": "alpha"
+        },
+        "toRole": "lead",
+        "seat": {
+          "id": "s-000002",
+          "role": "lead",
+          "labels": {}
+        },
+        "rendered": "# Drop legacy v1 endpoint\n\nUrgency: normal"
+      },
+      "verdict": {
+        "allow": true
+      }
+    },
+    {
+      "name": "message-deny",
+      "args": {
+        "subject": {
+          "_tag": "Message",
+          "message": "f-000019",
+          "messageKind": "note"
+        },
+        "case": {
+          "id": "c-000004",
+          "protocol": "conversation"
+        },
+        "toRole": "owner",
+        "seat": {
+          "id": "s-000005",
+          "role": "owner",
+          "labels": {
+            "channel": "direct"
+          }
+        },
+        "rendered": "Secret project beta note"
+      },
+      "verdict": {
+        "allow": false,
+        "reason": "cross-project text"
+      }
+    },
+    {
+      "name": "draft-allow",
+      "args": {
+        "subject": {
+          "_tag": "Draft",
+          "shape": "outcome-answer",
+          "variant": "Merge"
+        },
+        "case": {
+          "id": "c-000003",
+          "protocol": "conversation",
+          "scope": "alpha"
+        },
+        "toRole": "lead",
+        "seat": {
+          "id": "s-000002",
+          "role": "lead",
+          "labels": {}
+        },
+        "rendered": "{\"format\":\"telar.draft/1\"}"
+      },
+      "verdict": {
+        "allow": true
+      }
+    },
+    {
+      "name": "draft-deny",
+      "args": {
+        "subject": {
+          "_tag": "Draft",
+          "shape": "review-answer"
+        },
+        "case": {
+          "id": "c-000007",
+          "protocol": "review",
+          "project": "beta"
+        },
+        "toRole": "reviewer",
+        "seat": {
+          "id": "s-000009",
+          "role": "reviewer",
+          "labels": {}
+        },
+        "rendered": "{\"format\":\"telar.draft/1\"}"
+      },
+      "verdict": {
+        "allow": false,
+        "reason": "draft blocked by send policy"
+      }
+    }
+  ],
+  "malformedVerdicts": [
+    {},
+    { "allow": "yes" },
+    { "allow": true, "reason": "unexpected" },
+    { "allow": false },
+    { "allow": false, "reason": "" },
+    { "allow": false, "reason": "ok", "extra": 1 }
+  ]
+}

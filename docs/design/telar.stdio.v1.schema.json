@@ -36,7 +36,7 @@
         "capabilities": { "type": "array", "items": { "$ref": "#/$defs/nonEmptyString" } },
         "opens": { "type": "array", "items": { "$ref": "#/$defs/openDecl" } },
         "fills": {
-          "description": "Points this plugin fills: input:<ns>.<name> for scenario inputs and check:<ns>.<name> for computed checks.",
+          "description": "Points this plugin fills: input:<ns>.<name> for scenario inputs, hook:<ns>.<name> for the send hook and check:<ns>.<name> for computed checks.",
           "type": "array",
           "items": { "$ref": "#/$defs/nonEmptyString" }
         },

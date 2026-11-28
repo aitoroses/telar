@@ -125,11 +125,16 @@ fn preflight_spec(
     for (name, schema) in cases.schemas() {
         collect_unregistered_validators(schema, &format!("spec.schemas.{name}"), validators, out);
     }
-    if let Some(send_hook) = &cases.hooks().send {
+    if let Some(send_hook) = &cases.hooks().send
+        && !plugin_namespaces.contains(send_hook.namespace())
+    {
         out.push(UnsupportedFeature::new(
             "spec.hooks.send",
             format!("hook:{send_hook}"),
-            format!("hooks.send ({send_hook}) is not yet supported"),
+            format!(
+                "hooks.send ({send_hook}) requires --plugin {}",
+                send_hook.namespace()
+            ),
         ));
     }
     for (check_id, decl) in cases.checks() {

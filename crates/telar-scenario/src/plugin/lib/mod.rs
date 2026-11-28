@@ -1,9 +1,11 @@
 mod codec;
+mod send_hook;
 
 use self::codec::decode_check_answer;
 pub use self::codec::{
     OpenDecl, StdioFrame, decode_wire_frame, encode_wire_frame, stdio_schema_value,
 };
+pub use self::send_hook::StdioSendGate;
 
 use core::fmt;
 use core::time::Duration;
@@ -77,7 +79,7 @@ impl From<ProcessError> for PluginError {
 }
 
 enum Fill {
-    Input(ExtensionPoint),
+    Point(ExtensionPoint),
     Check(NamespacedName),
 }
 
@@ -90,7 +92,7 @@ fn parse_fill(raw: &str, expected: &Namespace) -> Result<Fill, PluginError> {
     } else {
         let point = ExtensionPoint::parse(raw).map_err(|err| bad(err.to_string()))?;
         let namespace = point.namespace().clone();
-        (Fill::Input(point), namespace)
+        (Fill::Point(point), namespace)
     };
     if &namespace == expected {
         Ok(fill)
@@ -151,7 +153,7 @@ impl DeclaredPlugin {
         let mut check_fills = BTreeSet::new();
         for raw_point in &fills {
             match parse_fill(raw_point, expected_namespace)? {
-                Fill::Input(point) => parsed_fills.insert(point),
+                Fill::Point(point) => parsed_fills.insert(point),
                 Fill::Check(name) => check_fills.insert(name),
             };
         }
@@ -297,10 +299,10 @@ impl PluginSet {
     }
 }
 
-struct LivePlugin {
-    declared: DeclaredPlugin,
-    process: GrantedStdioProcess,
-    next_call_id: u64,
+pub(super) struct LivePlugin {
+    pub(super) declared: DeclaredPlugin,
+    pub(super) process: GrantedStdioProcess,
+    pub(super) next_call_id: u64,
 }
 
 #[derive(Debug)]
@@ -410,6 +412,50 @@ impl PluginHost {
         decode_check_reply(&id, reply)
     }
 
+    pub fn declared(&mut self, ns: &Namespace) -> Result<&DeclaredPlugin, PluginError> {
+        self.ensure_started(ns)?;
+        self.live
+            .get(ns)
+            .map(|plugin| &plugin.declared)
+            .ok_or_else(|| PluginError::NotConfigured {
+                namespace: ns.as_str().to_owned(),
+            })
+    }
+
+    pub fn call_hook(
+        &mut self,
+        hook: &NamespacedName,
+        args: Value,
+    ) -> Result<(String, StdioFrame), PluginError> {
+        let ns = hook.namespace().clone();
+        self.ensure_started(&ns)?;
+        let call_timeout = self.call_timeout;
+        let plugin = self
+            .live
+            .get_mut(&ns)
+            .ok_or_else(|| PluginError::NotConfigured {
+                namespace: ns.as_str().to_owned(),
+            })?;
+        let id = format!("h-{}", plugin.next_call_id);
+        plugin.next_call_id = plugin.next_call_id.saturating_add(1);
+        let active = plugin
+            .declared
+            .begin_call(id, ExtensionPoint::Hook(hook.clone()))?;
+        let point = active.point().to_string();
+        let call = StdioFrame::Call {
+            id: active.id().to_owned(),
+            point: point.clone(),
+            args: Some(args),
+            wrap: None,
+        };
+        let deadline = CallDeadline::start(call_timeout);
+        plugin
+            .process
+            .write_line_before(&encode_wire_frame(&call)?, deadline)?;
+        let reply = read_reply_handling_callbacks(&mut plugin.process, &point, deadline)?;
+        Ok((active.id().to_owned(), reply))
+    }
+
     pub fn shutdown(&mut self) -> Result<(), PluginError> {
         let mut first_err: Option<PluginError> = None;
         for (_, live) in mem::take(&mut self.live) {
@@ -494,7 +540,7 @@ fn decode_check_reply(call_id: &str, frame: StdioFrame) -> Result<CheckAnswer, P
     decode_check_answer(&value).map_err(|msg| invalid(&msg))
 }
 
-fn check_trailing_stdout(lines: &[String]) -> Option<PluginError> {
+pub(super) fn check_trailing_stdout(lines: &[String]) -> Option<PluginError> {
     let mut first_err = None;
     for line in lines {
         let err = match decode_wire_frame(line) {
@@ -536,7 +582,7 @@ fn build_call_frame(
     }
 }
 
-fn read_reply_handling_callbacks(
+pub(super) fn read_reply_handling_callbacks(
     proc_handle: &mut GrantedStdioProcess,
     active_point: &str,
     deadline: CallDeadline,

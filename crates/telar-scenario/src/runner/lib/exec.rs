@@ -10,7 +10,7 @@ use crate::loader::{
 use crate::matcher::{
     entry_to_match_value, matches_subset, substitute_aliases, substitute_exact_aliases,
 };
-use crate::plugin::{PluginHost, PluginSet};
+use crate::plugin::{PluginHost, PluginSet, StdioSendGate};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,7 +23,7 @@ use telar_core::protocol::{
 use telar_core::trail::{
     Entry, ExtensionObservation, ExtensionOutcome, ExtensionPoint, StepIndex, TrailStore,
 };
-use telar_core::world::{EvaluatorRegistry, ManualClock};
+use telar_core::world::{EvaluatorRegistry, ManualClock, SendGate};
 use telar_powers::files::FilesPower;
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -280,6 +280,35 @@ struct StepCtx<'a> {
     scenario_config: Option<&'a Value>,
 }
 
+fn start_engine(
+    scenario: &LoadedScenario,
+    store: SqliteTrailStore,
+    (validators, evaluators): (ValidatorRegistry, EvaluatorRegistry),
+    plugin_host: &Rc<RefCell<PluginHost>>,
+) -> Result<Engine<SqliteTrailStore, ManualClock>, ScenarioOutcome> {
+    let fail = |at: &str, message: String| ScenarioOutcome::Failed {
+        failures: vec![ScenarioFailure::new(0, at, message)],
+    };
+    let send_gate = match scenario.spec.cases().hooks().send.clone() {
+        None => None,
+        Some(hook) => {
+            let gate = StdioSendGate::from_host(hook, Rc::clone(plugin_host))
+                .map_err(|err| fail("send_hook", err.to_string()))?;
+            let boxed: Box<dyn SendGate> = Box::new(gate);
+            Some(boxed)
+        }
+    };
+    let run_evaluators = RunEvaluators::new(evaluators, Rc::clone(plugin_host));
+    Engine::new(
+        scenario.spec.clone(),
+        store,
+        ManualClock::new(scenario.world.clock_start),
+        validators,
+        (Box::new(run_evaluators), send_gate),
+    )
+    .map_err(|err| fail("engine.init", err.to_string()))
+}
+
 fn execute_steps(
     scenario: &LoadedScenario,
     store: SqliteTrailStore,
@@ -287,17 +316,7 @@ fn execute_steps(
     plugins: Option<&PluginSet>,
 ) -> Result<ExecOutput, ScenarioOutcome> {
     let plugin_host = Rc::new(RefCell::new(PluginHost::new(plugins)));
-    let run_evaluators = RunEvaluators::new(evaluators, Rc::clone(&plugin_host));
-    let mut engine = Engine::new(
-        scenario.spec.clone(),
-        store,
-        ManualClock::new(scenario.world.clock_start),
-        validators,
-        (Box::new(run_evaluators), None),
-    )
-    .map_err(|err| ScenarioOutcome::Failed {
-        failures: vec![ScenarioFailure::new(0, "engine.init", err.to_string())],
-    })?;
+    let mut engine = start_engine(scenario, store, (validators, evaluators), &plugin_host)?;
     let mut state = StepState {
         aliases: BTreeMap::new(),
         consumed: BTreeMap::new(),
