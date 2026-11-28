@@ -29,20 +29,24 @@ impl CheckEvaluator for LadderEvaluator {
     }
 
     fn admit_literals(&self, _id: &EvaluatorId, literals: &DataMap) -> Result<(), String> {
-        let (Some(count), Some(params)) = (literals.get("rungCount"), literals.get("params"))
-        else {
+        let Some(params) = literals.get("params") else {
+            return Ok(());
+        };
+        let thresholds = params
+            .get("thresholds")
+            .and_then(ExactJson::as_array)
+            .ok_or_else(|| String::from("params.thresholds must be an array"))?;
+        if !thresholds.iter().all(is_number) {
+            return Err(String::from("params.thresholds must hold only numbers"));
+        }
+        let Some(count) = literals.get("rungCount") else {
             return Ok(());
         };
         let count = index(count, "rungCount")?;
-        let given = params
-            .get("thresholds")
-            .and_then(ExactJson::as_array)
-            .ok_or_else(|| String::from("params.thresholds must be an array"))?
-            .len();
-        let need = count.saturating_sub(1);
-        if given < need {
+        let (need, given) = (count.saturating_sub(1), thresholds.len());
+        if given != need {
             return Err(format!(
-                "a {count}-rung ladder needs {need} thresholds in params.thresholds, got {given}"
+                "a {count}-rung ladder needs exactly {need} thresholds in params.thresholds, got {given}"
             ));
         }
         Ok(())
@@ -52,6 +56,10 @@ impl CheckEvaluator for LadderEvaluator {
 fn arg<'a>(args: &'a DataMap, name: &str) -> Result<&'a ExactJson, String> {
     args.get(name)
         .ok_or_else(|| format!("missing argument {name}"))
+}
+
+const fn is_number(value: &ExactJson) -> bool {
+    value.as_number().is_some()
 }
 
 fn index(value: &ExactJson, what: &str) -> Result<usize, String> {
@@ -78,12 +86,14 @@ fn decide(args: &DataMap) -> Result<Decision, String> {
     }
     let probability = last
         .get("probability")
-        .ok_or_else(|| String::from("the last answer needs a probability"))?;
+        .filter(|p| is_number(p))
+        .ok_or_else(|| String::from("the last answer needs a numeric probability"))?;
     let threshold = arg(args, "params")?
         .get("thresholds")
         .and_then(ExactJson::as_array)
         .and_then(|all| all.get(rung))
-        .ok_or_else(|| format!("params.thresholds has no entry for rung {rung}"))?;
+        .filter(|t| is_number(t))
+        .ok_or_else(|| format!("params.thresholds has no number for rung {rung}"))?;
     if cmp_exact_json(probability, threshold) == Ordering::Less {
         Ok(Decision::Continue)
     } else {
