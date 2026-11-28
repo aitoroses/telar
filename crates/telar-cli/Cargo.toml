@@ -14,6 +14,7 @@ path = "src/main.rs"
 telar-core.workspace = true
 telar-powers.workspace = true
 telar-scenario.workspace = true
+telar-std.workspace = true
 telar-store.workspace = true
 
 [dev-dependencies]

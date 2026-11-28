@@ -75,6 +75,10 @@ mod tests {
             &steps(over_idx),
             "steps[0].bind.c.index,steps[0].bind.s.index",
         );
+        let near_idx = steps(over_idx)
+            .replace("9007199254740992", "1.00000000000000001")
+            .replace("-1.00000000000000001", "1.00000000000000001");
+        fail(&near_idx, "steps[0].bind.c.index,steps[0].bind.s.index");
         let f10_p = "steps[0].input.role,steps[0].input.case,steps[1].input.seat,steps[2].input.role,steps[3].input.case,steps[3].input.seat,steps[4].input.case,steps[4].input.seat,steps[4].input.toRole,steps[4].input.messageKind";
         fail(&steps(F10), f10_p);
         let bad_scope =
@@ -83,8 +87,8 @@ mod tests {
         let mut bad_inline = gated();
         bad_inline["spec"]["schemas"]["bad-lit"] = json!({"kind": "literal", "value": null});
         fail(&bad_inline.to_string(), "spec.schemas.bad-lit.value");
-        assert!(load(&steps(F13_Z)).steps[0].has_bind);
-        assert!(load(&steps(F13_A)).steps[0].has_bind);
+        assert!(!load(&steps(F13_Z)).steps[0].binds.is_empty());
+        assert!(!load(&steps(F13_A)).steps[0].binds.is_empty());
         fail(&steps(F13_BAD), "steps[0].bind.a-seat.case");
     }
 
@@ -106,8 +110,72 @@ mod tests {
         );
 
         let acyclic_case = r#"[{"input":{"kind":"open","protocol":"release","data":{"version":"1.0.0"},"as":"r1"},"bind":{"a-child":{"kind":"case","protocol":"release","parent":"$z-parent"},"z-parent":{"kind":"case","protocol":"release","parent":"$r1"}}}]"#;
-        assert!(load(&steps(acyclic_case)).steps[0].has_bind);
-        assert!(load(&steps(F13_Z)).steps[0].has_bind);
+        assert!(!load(&steps(acyclic_case)).steps[0].binds.is_empty());
+        assert!(!load(&steps(F13_Z)).steps[0].binds.is_empty());
+    }
+
+    #[test]
+    fn t5a_loader_decodes_full_surface_inputs_binds_world_seats_and_expects() {
+        let mut s = gated();
+        s["spec"]["messages"] = json!({"note-msg":{"payload":"release-data","template":"v={{version}}","ack":{"kind":"none"}}});
+        s["world"] = json!({
+            "seats": {
+                "owner": [
+                    { "onCase": "$r1", "onShape": "release-data", "payload": { "version": "1.0.0" } },
+                    { "onShape": "bound-resolution", "payload": { "_tag": "Hold", "rationale": "ok" } }
+                ]
+            }
+        });
+        s["steps"] = json!([
+            {
+                "input": { "kind": "open", "protocol": "release", "scope": "alpha", "forRole": "owner", "data": { "version": "1.0.0" }, "as": "r1" },
+                "bind": {
+                    "c-neg": { "kind": "case", "protocol": "release", "index": -2 },
+                    "s-pos": { "kind": "seat", "role": "owner", "case": "$r1", "index": 0 }
+                }
+            },
+            { "input": { "kind": "bind-seat", "binding": "case", "role": "owner", "case": "$r1", "as": "s1" } },
+            { "input": { "kind": "bind-seat", "binding": "scope", "role": "owner", "scope": "alpha", "as": "s2" } },
+            { "input": { "kind": "bind-seat", "binding": "all", "role": "owner", "as": "s3" } },
+            { "input": { "kind": "role-availability", "role": "owner", "available": false, "reason": "away" } },
+            { "input": { "kind": "message", "case": "$r1", "seat": "$s1", "toRole": "owner", "messageKind": "note-msg", "payload": { "version": "1.0.0" } } },
+            {
+                "input": { "kind": "answer", "case": "$r1", "seat": "$s1", "payload": {} },
+                "expect": {
+                    "debts": { "$r1": { "owner": { "shape": "bound-resolution", "reason": "bound-reached" } } },
+                    "seatDebts": { "$s1": [{ "case": "$r1", "shape": "bound-resolution", "reason": "bound-reached" }] },
+                    "views": { "$s1": { "visibleCases": ["$r1"], "hiddenCases": [], "caseData": { "$r1": { "version": "1.0.0" } } } }
+                }
+            },
+            { "input": { "kind": "close-seat", "seat": "$s1" } }
+        ]);
+        let loaded = load(&s.to_string());
+        assert_eq!(loaded.world.seats.len(), 1);
+        assert_eq!(loaded.steps.len(), 8);
+        assert!(loaded.steps[0].binds.contains_key("c-neg"));
+        assert!(
+            loaded.steps[6]
+                .expect
+                .as_ref()
+                .unwrap()
+                .debts
+                .contains_key("$r1")
+        );
+    }
+
+    #[test]
+    fn t5a_loader_rejects_bad_world_seats_and_message_kind() {
+        let mut s = gated();
+        s["world"] = json!({
+            "seats": {
+                "ghost": [{ "payload": {} }],
+                "owner": [{ "onCase": "$missing", "onShape": "nope", "payload": {} }]
+            }
+        });
+        fail(
+            &s.to_string(),
+            "world.seats.ghost,world.seats.owner[0].onCase,world.seats.owner[0].onShape",
+        );
     }
 
     #[test]

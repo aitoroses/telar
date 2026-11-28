@@ -484,6 +484,7 @@ dependencies = [
  "telar-powers",
  "telar-scenario",
  "telar-scratch",
+ "telar-std",
  "telar-store",
 ]
 
@@ -522,6 +523,7 @@ dependencies = [
  "telar-core",
  "telar-powers",
  "telar-scratch",
+ "telar-std",
  "telar-store",
 ]
 

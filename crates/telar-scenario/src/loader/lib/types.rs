@@ -1,8 +1,9 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
-use telar_core::case::{CasePhase, CheckOutcome};
+use telar_core::case::{CasePhase, CheckOutcome, RoleAvailability};
 use telar_core::protocol::{
-    CheckId, DataMap, InstallationSpec, NamespacedName, ProtocolName, StateName,
+    CheckId, DataMap, InstallationSpec, MessageKindName, NamespacedName, NonEmptyString,
+    ProtocolName, RoleName, StateName,
 };
 use telar_core::world::TimestampMs;
 
@@ -30,8 +31,16 @@ pub struct UnsupportedNotice {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptedSeatReply {
+    pub on_case: Option<String>,
+    pub on_shape: Option<String>,
+    pub payload: DataMap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScenarioWorld {
     pub clock_start: TimestampMs,
+    pub seats: BTreeMap<RoleName, Vec<ScriptedSeatReply>>,
     pub unsupported_fields: Vec<UnsupportedNotice>,
 }
 
@@ -47,20 +56,71 @@ pub struct LoadedScenario {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepBind {
+    Case {
+        protocol: ProtocolName,
+        parent: Option<String>,
+        for_role: Option<RoleName>,
+        scope: Option<NonEmptyString>,
+        index: i64,
+    },
+    Seat {
+        role: RoleName,
+        case: Option<String>,
+        scope: Option<NonEmptyString>,
+        index: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScenarioStep {
     pub note: Option<String>,
     pub input: ScenarioInput,
-    pub has_bind: bool,
+    pub binds: BTreeMap<String, StepBind>,
     pub expect: Option<StepExpect>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScenarioSeatBinding {
+    Case { case_alias: String },
+    Scope { scope: NonEmptyString },
+    All,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScenarioInput {
     Open {
         protocol: ProtocolName,
+        parent: Option<String>,
+        for_role: Option<RoleName>,
+        scope: Option<NonEmptyString>,
         data: DataMap,
         alias: Option<String>,
-        unsupported_fields: Vec<&'static str>,
+    },
+    BindSeat {
+        role: RoleName,
+        binding: ScenarioSeatBinding,
+        alias: String,
+    },
+    CloseSeat {
+        seat_alias: String,
+    },
+    RoleAvailability {
+        role: RoleName,
+        available: RoleAvailability,
+        reason: Option<NonEmptyString>,
+    },
+    Answer {
+        case_alias: String,
+        seat_alias: String,
+        payload: DataMap,
+    },
+    Message {
+        case_alias: String,
+        seat_alias: String,
+        to_role: RoleName,
+        message_kind: MessageKindName,
+        payload: DataMap,
     },
     CheckEvent {
         check: CheckId,
@@ -124,11 +184,36 @@ pub struct WorldExpect {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebtExpect {
+    pub shape: String,
+    pub scope: Option<String>,
+    pub variants: Option<Vec<String>>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatDebtExpect {
+    pub case_alias: String,
+    pub shape: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewExpect {
+    pub visible_cases: Option<Vec<String>>,
+    pub hidden_cases: Option<Vec<String>>,
+    pub case_data: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepExpect {
     pub result: Option<ResultExpect>,
     pub states: BTreeMap<String, StateName>,
     pub phases: BTreeMap<String, CasePhase>,
     pub data: BTreeMap<String, Value>,
+    pub debts: BTreeMap<String, BTreeMap<RoleName, DebtExpect>>,
+    pub seat_debts: BTreeMap<String, Vec<SeatDebtExpect>>,
+    pub views: BTreeMap<String, ViewExpect>,
     pub trail: Option<TrailExpect>,
     pub world: Option<WorldExpect>,
     pub extensions: BTreeMap<NamespacedName, Value>,

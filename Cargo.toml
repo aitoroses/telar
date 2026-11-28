@@ -26,6 +26,7 @@ telar-core = { path = "crates/telar-core" }
 telar-powers = { path = "crates/telar-powers" }
 telar-scenario = { path = "crates/telar-scenario" }
 telar-scratch = { path = "crates/telar-scratch" }
+telar-std = { path = "crates/telar-std" }
 telar-store = { path = "crates/telar-store" }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
@@ -59,10 +60,16 @@ dev = ["rusqlite", "serde_json", "telar-scratch"]
 
 [workspace.metadata.dependencies.telar-scenario]
 normal = ["serde_json", "telar-core", "telar-powers", "telar-store"]
-dev = ["serde_json", "telar-scratch"]
+dev = ["serde_json", "telar-scratch", "telar-std"]
 
 [workspace.metadata.dependencies.telar-cli]
-normal = ["telar-core", "telar-powers", "telar-scenario", "telar-store"]
+normal = [
+  "telar-core",
+  "telar-powers",
+  "telar-scenario",
+  "telar-std",
+  "telar-store",
+]
 dev = ["assert_cmd", "predicates", "rusqlite", "serde_json", "telar-scratch"]
 
 [workspace.metadata.dependencies.telar-scratch]

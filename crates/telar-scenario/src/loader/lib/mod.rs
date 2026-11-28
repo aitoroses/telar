@@ -2,19 +2,20 @@ mod steps;
 mod types;
 
 pub use self::types::{
-    AwaitedCheckExpect, CountExpect, LoadedScenario, ResultExpect, ScenarioInput, ScenarioStep,
-    ScenarioWorld, StepExpect, TrailExpect, TrailScope, UnsupportedNotice, ValidationIssue,
+    AwaitedCheckExpect, CountExpect, DebtExpect, LoadedScenario, ResultExpect, ScenarioInput,
+    ScenarioSeatBinding, ScenarioStep, ScenarioWorld, ScriptedSeatReply, SeatDebtExpect, StepBind,
+    StepExpect, TrailExpect, TrailScope, UnsupportedNotice, ValidationIssue, ViewExpect,
     WorldExpect,
 };
 
-use self::steps::{join, parse_steps};
+use self::steps::{extract_data_map, join, parse_steps};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use telar_core::protocol::{
-    ExactJson, InstallationSpec, PatternMatcher, StoredInstallationSpec, is_identifier,
-    parse_exact_json, spec_schema_value, validate_json_schema_with_patterns,
+    ExactJson, InstallationSpec, PatternMatcher, RoleName, SchemaName, StoredInstallationSpec,
+    is_identifier, parse_exact_json, spec_schema_value, validate_json_schema_with_patterns,
 };
 use telar_core::world::TimestampMs;
 use telar_powers::files::FilesPower;
@@ -74,10 +75,11 @@ pub fn load_scenario_from_str(
     let mut issues = Vec::new();
     let spec = load_spec_field(obj, files, base_dir, &mut issues);
     let config = load_config_field(obj, files, base_dir, &mut issues);
-    let world = parse_world(obj, &mut issues);
-    let steps = obj
-        .get("steps")
-        .map_or_else(Vec::new, |s| parse_steps(s, spec.as_ref(), &mut issues));
+    let (steps, case_aliases) = obj.get("steps").map_or_else(
+        || (Vec::new(), BTreeSet::new()),
+        |s| parse_steps(s, spec.as_ref(), &mut issues),
+    );
+    let world = parse_world(obj, spec.as_ref(), &case_aliases, &mut issues);
     if !issues.is_empty() {
         return Err(issues);
     }
@@ -234,6 +236,8 @@ fn join_relative_path(base_dir: &str, rel: &str) -> Option<String> {
 
 fn parse_world(
     obj: &BTreeMap<String, ExactJson>,
+    spec: Option<&InstallationSpec>,
+    case_aliases: &BTreeSet<String>,
     issues: &mut Vec<ValidationIssue>,
 ) -> ScenarioWorld {
     let def =
@@ -241,6 +245,7 @@ fn parse_world(
     let Some(map) = obj.get("world").and_then(ExactJson::as_object) else {
         return ScenarioWorld {
             clock_start: def,
+            seats: BTreeMap::new(),
             unsupported_fields: Vec::new(),
         };
     };
@@ -255,15 +260,19 @@ fn parse_world(
                 def
             })
     });
+    let seats = map
+        .get("seats")
+        .and_then(ExactJson::as_object)
+        .map_or_default(|m| parse_world_seats(m, spec, case_aliases, issues));
     let mut unsup = Vec::new();
-    for key in ["checks", "actions", "seats"] {
+    for key in ["checks", "actions"] {
         if map
             .get(key)
             .and_then(ExactJson::as_object)
             .is_some_and(|m| !m.is_empty())
         {
             let f = format!("world.{key}");
-            let r = format!("declarative {f} stubs are not implemented in T2");
+            let r = format!("declarative {f} stubs are not implemented yet");
             unsup.push(notice(f, r));
         }
     }
@@ -271,12 +280,85 @@ fn parse_world(
         for key in ext.keys() {
             unsup.push(notice(
                 format!("world.extensions.{key}"),
-                "world extensions require a plugin (outside T2)",
+                "world extensions require a plugin",
             ));
         }
     }
     ScenarioWorld {
         clock_start,
+        seats,
         unsupported_fields: unsup,
     }
+}
+
+fn parse_world_seats(
+    map: &BTreeMap<String, ExactJson>,
+    spec: Option<&InstallationSpec>,
+    case_aliases: &BTreeSet<String>,
+    issues: &mut Vec<ValidationIssue>,
+) -> BTreeMap<RoleName, Vec<ScriptedSeatReply>> {
+    let mut out = BTreeMap::new();
+    for (raw_role, raw_replies) in map {
+        let rpath = format!("world.seats.{raw_role}");
+        let Ok(role) = RoleName::new(raw_role) else {
+            issues.push(ValidationIssue::new(&rpath, "invalid role identifier"));
+            continue;
+        };
+        if spec.is_some_and(|s| !s.cases().roles().contains_key(&role)) {
+            issues.push(ValidationIssue::new(&rpath, format!("unknown role {role}")));
+            continue;
+        }
+        let Some(arr) = raw_replies.as_array() else {
+            continue;
+        };
+        let mut replies = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            if let Some(reply) =
+                parse_seat_reply(item, &format!("{rpath}[{idx}]"), spec, case_aliases, issues)
+            {
+                replies.push(reply);
+            }
+        }
+        out.insert(role, replies);
+    }
+    out
+}
+
+fn parse_seat_reply(
+    item: &ExactJson,
+    path: &str,
+    spec: Option<&InstallationSpec>,
+    case_aliases: &BTreeSet<String>,
+    issues: &mut Vec<ValidationIssue>,
+) -> Option<ScriptedSeatReply> {
+    let obj = item.as_object()?;
+    let on_case = obj.get("onCase").and_then(ExactJson::as_str).map(|s| {
+        if !s
+            .strip_prefix('$')
+            .is_some_and(|a| case_aliases.contains(a))
+        {
+            issues.push(ValidationIssue::new(
+                &join(path, "onCase"),
+                format!("unbound case alias {s:?}"),
+            ));
+        }
+        s.to_owned()
+    });
+    let on_shape = obj.get("onShape").and_then(ExactJson::as_str).map(|s| {
+        let valid = s == "bound-resolution"
+            || SchemaName::new(s)
+                .is_ok_and(|sn| spec.is_none_or(|sp| sp.cases().schemas().contains_key(&sn)));
+        if !valid {
+            issues.push(ValidationIssue::new(
+                &join(path, "onShape"),
+                format!("unknown answer shape {s:?}"),
+            ));
+        }
+        s.to_owned()
+    });
+    Some(ScriptedSeatReply {
+        on_case,
+        on_shape,
+        payload: extract_data_map(obj.get("payload")),
+    })
 }

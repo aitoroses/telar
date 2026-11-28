@@ -279,43 +279,41 @@ fn run_single_input(
             data,
             alias,
             ..
-        } => Ok(run_open_input(
-            ctx.engine,
-            protocol,
-            data,
-            alias.as_deref(),
-            ctx.aliases,
-        )),
+        } => Ok(run_open_input(ctx, protocol, data, alias.as_deref())),
         ScenarioInput::CheckEvent {
             check,
             args,
             outcome,
             hint,
-        } => {
-            let resolved = substitute_data_map(args, ctx.aliases);
-            Ok(
-                match ctx
-                    .engine
-                    .observe_check(check, &resolved, *outcome, hint.as_deref())
-                {
-                    Ok(entries) => StepResult::ok(entries),
-                    Err(err) => StepResult::err(&err),
-                },
+        } => Ok(ctx
+            .engine
+            .observe_check(
+                check,
+                &substitute_data_map(args, ctx.aliases),
+                *outcome,
+                hint.as_deref(),
             )
-        }
+            .map_or_else(|e| StepResult::err(&e), StepResult::ok)),
         ScenarioInput::ClockAt(ts) => {
             ctx.engine.clock_mut().set(*ts);
             Ok(StepResult::ok(Vec::new()))
         }
-        ScenarioInput::ClockAdvanceMs(ms) => Ok(match ctx.engine.clock_mut().advance_ms(*ms) {
-            Ok(_) => StepResult::ok(Vec::new()),
-            Err(err) => StepResult::fail("CLOCK_ERROR", err.to_string()),
-        }),
-        ScenarioInput::Cancel { case_alias, reason } => Ok(run_cancel_input(
-            ctx.engine,
-            case_alias,
-            reason,
-            ctx.aliases,
+        ScenarioInput::ClockAdvanceMs(ms) => {
+            Ok(ctx.engine.clock_mut().advance_ms(*ms).map_or_else(
+                |e| StepResult::fail("CLOCK_ERROR", e.to_string()),
+                |_| StepResult::ok(Vec::new()),
+            ))
+        }
+        ScenarioInput::Cancel { case_alias, reason } => {
+            Ok(run_cancel_input(ctx, case_alias, reason))
+        }
+        ScenarioInput::BindSeat { .. }
+        | ScenarioInput::CloseSeat { .. }
+        | ScenarioInput::RoleAvailability { .. }
+        | ScenarioInput::Answer { .. }
+        | ScenarioInput::Message { .. } => Ok(StepResult::fail(
+            "UNSUPPORTED",
+            "T5a runner execution lands in the next PR",
         )),
         ScenarioInput::Extension { kind, payload } => run_extension_input(idx, kind, payload, ctx),
         ScenarioInput::Unsupported { kind } => Ok(StepResult::fail(
@@ -378,17 +376,17 @@ fn run_extension_input(
 }
 
 fn run_open_input(
-    engine: &mut Engine<SqliteTrailStore, ManualClock>,
+    ctx: &mut StepCtx<'_, '_>,
     protocol: &ProtocolName,
     data: &DataMap,
     alias: Option<&str>,
-    aliases: &mut BTreeMap<String, String>,
 ) -> StepResult {
-    let resolved = substitute_data_map(data, aliases);
-    match engine.open_case(protocol, resolved) {
+    let resolved = substitute_data_map(data, ctx.aliases);
+    match ctx.engine.open_case(protocol, resolved) {
         Ok(opened) => {
             if let Some(name) = alias {
-                aliases.insert(name.to_owned(), opened.case_id.as_str().to_owned());
+                ctx.aliases
+                    .insert(name.to_owned(), opened.case_id.as_str().to_owned());
             }
             StepResult::ok(opened.entries)
         }
@@ -396,13 +394,8 @@ fn run_open_input(
     }
 }
 
-fn run_cancel_input(
-    engine: &mut Engine<SqliteTrailStore, ManualClock>,
-    case_alias: &str,
-    reason: &str,
-    aliases: &BTreeMap<String, String>,
-) -> StepResult {
-    let Some(case_id) = resolve_case_alias(case_alias, aliases) else {
+fn run_cancel_input(ctx: &mut StepCtx<'_, '_>, case_alias: &str, reason: &str) -> StepResult {
+    let Some(case_id) = resolve_case_alias(case_alias, ctx.aliases) else {
         return StepResult {
             ok: false,
             code: Some(String::from("UNKNOWN_CASE")),
@@ -411,7 +404,7 @@ fn run_cancel_input(
             extensions: BTreeMap::new(),
         };
     };
-    match engine.cancel_case(&case_id, reason.to_owned()) {
+    match ctx.engine.cancel_case(&case_id, reason.to_owned()) {
         Ok(entries) => StepResult::ok(entries),
         Err(err) => StepResult::err(&err),
     }

@@ -42,6 +42,13 @@ pub fn preflight(
             "installation config requires at least one configured --plugin",
         ));
     }
+    if !scenario.world.seats.is_empty() {
+        out.push(UnsupportedFeature::new(
+            "world.seats",
+            "world.seats",
+            "scripted world.seats execution is wired in the next PR",
+        ));
+    }
     for notice in &scenario.world.unsupported_fields {
         out.push(UnsupportedFeature::new(
             notice.path.clone(),
@@ -254,40 +261,8 @@ fn preflight_step(
     out: &mut Vec<UnsupportedFeature>,
 ) {
     let base = format!("steps[{idx}]");
-    match &step.input {
-        ScenarioInput::Open {
-            unsupported_fields, ..
-        } => {
-            for field in unsupported_fields {
-                out.push(UnsupportedFeature::new(
-                    format!("{base}.input.{field}"),
-                    format!("input.open.{field}"),
-                    format!("open.{field} is outside T2 (belongs to T5a)"),
-                ));
-            }
-        }
-        ScenarioInput::Extension { kind, .. } => {
-            if !plugin_namespaces.contains(kind.namespace()) {
-                out.push(UnsupportedFeature::new(
-                    format!("{base}.input.kind"),
-                    format!("input.{kind}"),
-                    format!("input kind {kind:?} requires --plugin {}", kind.namespace()),
-                ));
-            }
-        }
-        ScenarioInput::Unsupported { kind } => {
-            out.push(UnsupportedFeature::new(
-                format!("{base}.input.kind"),
-                format!("input.{kind}"),
-                format!("input kind {kind:?} is outside T2"),
-            ));
-        }
-        ScenarioInput::CheckEvent { .. }
-        | ScenarioInput::ClockAt(_)
-        | ScenarioInput::ClockAdvanceMs(_)
-        | ScenarioInput::Cancel { .. } => {}
-    }
-    if step.has_bind {
+    preflight_step_input(&base, &step.input, plugin_namespaces, out);
+    if !step.binds.is_empty() {
         out.push(UnsupportedFeature::new(
             format!("{base}.bind"),
             "step.bind",
@@ -305,6 +280,19 @@ fn preflight_step_expect(
     plugin_namespaces: &BTreeSet<Namespace>,
     out: &mut Vec<UnsupportedFeature>,
 ) {
+    for (present, field) in [
+        (!expect.debts.is_empty(), "debts"),
+        (!expect.seat_debts.is_empty(), "seatDebts"),
+        (!expect.views.is_empty(), "views"),
+    ] {
+        if present {
+            out.push(UnsupportedFeature::new(
+                format!("{base}.expect.{field}"),
+                format!("expect.{field}"),
+                format!("expect.{field} is outside T2"),
+            ));
+        }
+    }
     for field in &expect.unsupported_fields {
         out.push(UnsupportedFeature::new(
             format!("{base}.expect.{field}"),
@@ -329,6 +317,66 @@ fn preflight_step_expect(
             format!("{base}.expect.world.calls"),
             "expect.world.calls",
             "world action calls are outside T2",
+        ));
+    }
+}
+
+const fn unsupported_input_kind(input: &ScenarioInput) -> Option<&str> {
+    match input {
+        ScenarioInput::BindSeat { .. } => Some("bind-seat"),
+        ScenarioInput::CloseSeat { .. } => Some("close-seat"),
+        ScenarioInput::RoleAvailability { .. } => Some("role-availability"),
+        ScenarioInput::Answer { .. } => Some("answer"),
+        ScenarioInput::Message { .. } => Some("message"),
+        ScenarioInput::Unsupported { kind } => Some(kind.as_str()),
+        ScenarioInput::Open { .. }
+        | ScenarioInput::CheckEvent { .. }
+        | ScenarioInput::ClockAt(_)
+        | ScenarioInput::ClockAdvanceMs(_)
+        | ScenarioInput::Cancel { .. }
+        | ScenarioInput::Extension { .. } => None,
+    }
+}
+
+fn preflight_step_input(
+    base: &str,
+    input: &ScenarioInput,
+    plugin_namespaces: &BTreeSet<Namespace>,
+    out: &mut Vec<UnsupportedFeature>,
+) {
+    if let ScenarioInput::Open {
+        parent,
+        for_role,
+        scope,
+        ..
+    } = input
+    {
+        for (present, field) in [
+            (parent.is_some(), "parent"),
+            (for_role.is_some(), "forRole"),
+            (scope.is_some(), "scope"),
+        ] {
+            if present {
+                out.push(UnsupportedFeature::new(
+                    format!("{base}.input.{field}"),
+                    format!("input.open.{field}"),
+                    format!("open.{field} is outside T2 (belongs to T5a)"),
+                ));
+            }
+        }
+    } else if let ScenarioInput::Extension { kind, .. } = input {
+        if !plugin_namespaces.contains(kind.namespace()) {
+            out.push(UnsupportedFeature::new(
+                format!("{base}.input.kind"),
+                format!("input.{kind}"),
+                format!("input kind {kind:?} requires --plugin {}", kind.namespace()),
+            ));
+        }
+    } else if let Some(kind) = unsupported_input_kind(input) {
+        out.push(UnsupportedFeature::new(
+            format!("{base}.input.kind"),
+            format!("input.{kind}"),
+            format!("input kind {kind:?} is outside T2"),
         ));
     }
 }

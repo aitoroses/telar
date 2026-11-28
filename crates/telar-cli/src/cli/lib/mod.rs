@@ -13,7 +13,14 @@ use telar_powers::process::ExitCode;
 use telar_scenario::loader::{ValidationIssue, load_scenario};
 use telar_scenario::plugin::PluginSet;
 use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
+use telar_std::register_validators;
 use telar_store::sqlite::SqliteTrailStore;
+
+fn default_validators() -> ValidatorRegistry {
+    let mut registry = ValidatorRegistry::new();
+    register_validators(&mut registry);
+    registry
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UnsupportedPolicy {
@@ -272,7 +279,7 @@ fn run_one_item<O: Write, E: Write>(
             return Ok(1);
         }
     };
-    let base_opts = RunOptions::in_memory(ValidatorRegistry::new()).with_plugins(plugins);
+    let base_opts = RunOptions::in_memory(default_validators()).with_plugins(plugins);
     let outcome = if let Some(trail_path) = trail {
         match grant_for_path(trail_path) {
             Ok((files, rel)) => run_loaded_scenario(&loaded, base_opts.with_trail(&files, &rel)),
@@ -379,7 +386,7 @@ fn cmd_replay<O: Write, E: Write>(
             return Ok(ExitCode::from(1));
         }
     };
-    match replay_from_store(&store, &ValidatorRegistry::new()) {
+    match replay_from_store(&store, &default_validators()) {
         Ok(world) => {
             writeln!(
                 streams.out,
