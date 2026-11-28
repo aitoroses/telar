@@ -110,15 +110,17 @@ The engine runs a judgment as an ordinary protocol, generated from a question an
 | Policy contract | An evaluator takes `{ answers, params, rung, rungCount, expect }` and holds iff the policy's decision equals `expect`. At the last rung every policy must settle; if it does not, the engine fails the batch with `NO_DECISION` |
 | std evaluators | `telar.std/ladder/1` (params: thresholds per rung. It settles on the last answer's option when its probability is at or above the rung's threshold, and always at the last rung) and `telar.std/compare/1` (`{ left, op: eq \| ne \| lt \| le \| gt \| ge, right }`) |
 
-Exactly one `deciding-k` step holds for any input, because the policy decides one thing. An evaluator that breaks this fails the batch with `AMBIGUOUS_STEP` or `NO_DECISION`. **Vectors** (`examples/std-judgment-vectors.json`, PR 4). Each entry holds the generator's input as data (question, input `TypeSchema`, rationale `TypeSchema`, kind, policy) and the expected protocol JCS and hash. All use only PR 1–3 features and plain string schemas, so they run at T7a PR 4 before T6a:
+Exactly one `deciding-k` step holds for any input, because the policy decides one thing. An evaluator that breaks this fails the batch with `AMBIGUOUS_STEP` or `NO_DECISION`.
 
-| Fixture | Kind | Input `TypeSchema` | Rungs |
-|---|---|---|---|
-| `choice-struct-3` | `choice`, options `yes`, `no` | struct `{ title: string, lines: integer }` | 3, the second and third of one role |
-| `choice-string-1` | `choice`, options `one`, `split` | string | 1 |
-| `kind-score-3` | a non-choice kind: answer `{ score: integer, cost, rationale }`, outcomes `agreed`, `decided`, record `[score]` | string | 3 |
+**Vectors** (`examples/std-judgment-vectors.json`, PR 4). Each entry holds the generator's input as data (question, input `TypeSchema`, rationale `TypeSchema`, kind, policy with its evaluator id) and the expected protocol JCS and hash. All use only PR 1–3 features and plain string schemas:
 
-An installation proves its generator on the `choice` fixtures with the vector's own rationale schema, and on `kind-score-3` once it has a score kind.
+| Fixture | Kind | Input `TypeSchema` | Rungs | Evaluator | In telar |
+|---|---|---|---|---|---|
+| `choice-struct-3` | `choice`, options `yes`, `no` | struct `{ title: string, lines: integer }` | 3, the second and third of one role | `telar.std/ladder/1` | runs with replay |
+| `choice-string-1` | `choice`, options `one`, `split` | string | 1 | `telar.std/ladder/1` | runs with replay |
+| `kind-score-3` | a non-choice kind: answer `{ score: integer, cost, rationale }`, outcomes `agreed`, `decided`, record `[score]` | string | 3 | `guild.score` (a plugin point) | data only: its JCS hashes to the recorded hash and its spec is admitted, with the evaluator reported as an unfilled plugin point. It never runs in telar |
+
+So T7a PR 4 proves alone, with no installation present. An installation proves its generator on the `choice` fixtures with the vector's own rationale schema, and on `kind-score-3`, evaluator id included, once it has a score kind; it runs that kind's settlement in its own scenarios with its plugin.
 
 ## 3. Module Map
 
@@ -139,7 +141,7 @@ An installation proves its generator on the `choice` fixtures with the vector's 
 | Spec JSON | `telar.spec.v1.schema.json` | The existing admission path. Admission decides `CheckKind` once | Negatives: evaluator id not registered → `UNSUPPORTED` at preflight; `$seat` without an answer need; `seatLabel` value not in `roles[r].seatLabels`; `digestOf` naming an undeclared field |
 | Evaluator arguments | The check's `input` `TypeSchema` | Arguments are resolved and then validated against `input` before the evaluator runs. An evaluator receives only validated data | A malformed argument fails with `INVALID_CHECK_ARGS` before evaluation |
 | stdio fill `check:<ns>.<name>` | `telar.stdio.v1.schema.json` (T4a), with `fills` extended to `check:` points | T4a's call/answer path. The answer `value` decodes as `{ holds: bool, evidence?: string }` | A plugin answering a non-boolean `holds` fails the run loudly |
-| Judgment protocol shape | `docs/design/std-judgment.md` plus `examples/std-judgment-vectors.json` | Each installation's generator | telar runs the vector specs in its own scenarios; guild compares its generator to the vectors (telar-guild T7 PR 1) |
+| Judgment protocol shape | `docs/design/std-judgment.md` plus `examples/std-judgment-vectors.json` | Each installation's generator | telar runs the choice vector specs in its own scenarios and checks the score vector as data; guild compares its generator to the vectors (telar-guild T7 PR 1) |
 
 ## 5. Invariants as Types
 
@@ -171,7 +173,7 @@ About 3,050 changed lines in 4 PRs. Each builds and proves alone on the PRs befo
 | 1 | Schema: `checks[id].evaluator`, `seatLabel` with `values`, `$seat`, `digestOf`, `roles[r].seatLabels`; decoding and admission; preflight reports `UNSUPPORTED` for every computed check and `$seat` until PR 2 and PR 3 | ~650 | Admission positives and negatives; T2 vectors unchanged |
 | 2 | `CheckEvaluator`, computed evaluation, deciding states with `AMBIGUOUS_STEP` and `NO_DECISION`, `CheckMethod` on `CheckObserved`, store round-trip, replay recompute; `telar-std::judgment` `compare` and `ladder`; runner registry; preflight enables computed checks | ~950 | Engine tests: a compare-gated step, ambiguity refused, std replay recompute, tampered `ok` fails replay |
 | 3 | Seat labels (bind, projection, `WRONG_SEAT_LABEL`), `$seat`, `$cause`, `digestOf`; stdio `check:` fills in `telar-scenario` | ~850 | Refusal-order test with the label; plugin-filled check replays without the plugin; digest recomputed after `set` |
-| 4 | `std-judgment.md` with the kind seam, vectors, scenario suite: 3-rung ladder climbing to the last rung, 3-rung ladder stopping at rung 0, 1-rung ladder, a non-choice kind | ~600 | `telar scenario run` on the vector specs with replay |
+| 4 | `std-judgment.md` with the kind seam, vectors, scenario suite: 3-rung ladder climbing to the last rung, 3-rung ladder stopping at rung 0, 1-rung ladder; the data-only `kind-score-3` hash and admission check | ~600 | `telar scenario run` on the vector specs with replay |
 
 ## 8. First Failing Tests
 
@@ -195,3 +197,4 @@ From design review round 2. Each is binding and proved by its named test.
 | Requirement | Test |
 |---|---|
 | A deciding state has at least one exit and only computed-only exits. A non-final sink that an incremental protocol proof enters does not fail with `NO_DECISION` | `entering_a_sink_state_does_not_fail`, beside `no_step_holding_in_deciding_state_is_no_decision` (PR 2) |
+| A kind's `record` entries may not name an engine-supplied field (`question`, `questionVersion`, `inputHash`, `seat`, `rung`, `cost`); the generator boundary refuses the kind | `judgment_kind_record_rejects_reserved_field_collision` (PR 4) |

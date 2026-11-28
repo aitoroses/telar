@@ -89,3 +89,13 @@ D9, D12, D13 and D16 change only telar-guild.
 | Builder requirements | Sink states vs deciding states (T7a §10); deadline boundary order (T9a §10) | T7a §10, T9a §10 |
 
 D9, D12, D16 and D17 change only telar-guild.
+
+## Milestone B review round 3
+
+| Finding | Change | Section |
+| --- | --- | --- |
+| D1 | `kind-score-3` names its evaluator `guild.score` and is data-only in telar: hash and admission checked, never run, so T7a PR 4 proves alone; guild T7.3 runs its settlement | T7a §2, §7 |
+| D18 | No engine change: the ack stays message-level, and guild's story 44 now asserts it | telar-guild T9 §8 |
+| Builder requirement (D5) | A kind's `record` may not collide with engine-supplied fields | T7a §10 |
+
+D17 and the D7 and D12 builder requirements change only telar-guild.
