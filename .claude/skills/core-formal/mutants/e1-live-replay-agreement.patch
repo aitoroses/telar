@@ -1,0 +1,18 @@
+expect: live-replay agreement violated
+bug: the engine stages a child-ended fact into its live table but drops it from the batch it appends
+
+diff --git a/crates/telar-core/src/case/lib/engine.rs b/crates/telar-core/src/case/lib/engine.rs
+index 310cd3f..5062565 100644
+--- a/crates/telar-core/src/case/lib/engine.rs
++++ b/crates/telar-core/src/case/lib/engine.rs
+@@ -751,7 +751,9 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
+             &entry,
+             &self.validators,
+         )?;
+-        staged.entries.push(entry);
++        if method != "child-ended" {
++            staged.entries.push(entry);
++        }
+         Ok(())
+     }
+ 
