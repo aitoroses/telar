@@ -311,7 +311,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     fn find_next_step(&self, table: &CaseTable) -> Option<NextStep> {
         for (case_id, rec) in &table.cases {
-            let Some((proto, step)) = find_enabled_step(self.reducer.artifacts(), rec) else {
+            let Some((proto, step)) = find_enabled_step(self.reducer.artifacts(), table, case_id)
+            else {
                 continue;
             };
             return Some(NextStep {

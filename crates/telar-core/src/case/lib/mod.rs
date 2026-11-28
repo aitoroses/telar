@@ -1,10 +1,13 @@
 mod effects;
 mod engine;
 mod reducer;
+mod steps;
 
 pub use self::engine::{Engine, EngineError, OpenedCase};
 
+use self::effects::PendingEffect;
 use self::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
+use self::steps::{apply_step_taken_t5a, step_auto_enabled};
 use crate::protocol::{
     ArgValue, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, ClassName, DataMap,
     MessageKindName, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName,
@@ -16,7 +19,7 @@ use crate::trail::{
 };
 use core::fmt::Display;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,10 +231,14 @@ pub enum ReplayError {
     UnjustifiedAuthorization { case_id: String, reason: String },
     #[error("invalid message on {case_id}: {reason}")]
     InvalidMessage { case_id: String, reason: String },
+    #[error("unjustified effect on {case_id}: {reason}")]
+    UnjustifiedEffect { case_id: String, reason: String },
     #[error("invalid bound on {case_id}: {reason}")]
     InvalidBound { case_id: String, reason: String },
     #[error("invalid child-ended on {case_id}: {reason}")]
     InvalidChildEnded { case_id: String, reason: String },
+    #[error("batch {batch_id} ended with pending step effects")]
+    IncompleteBatchPendingEffects { batch_id: String },
     #[error("batch {batch_id} ended with unconsumed evidence on {case_id}")]
     OrphanBatchEvidence { batch_id: String, case_id: String },
     #[error("unsupported trail fact kind {kind}")]
@@ -309,6 +316,7 @@ pub(super) struct CaseTable {
     pub batch_answers: BTreeMap<CaseId, BatchAnswer>,
     pub batch_authorizations: BTreeMap<CaseId, BatchAuthorization>,
     pub batch_messages: BTreeMap<CaseId, BatchMessage>,
+    pub pending_effects: VecDeque<PendingEffect>,
     pub pending_aborts: BTreeSet<CaseId>,
 }
 
@@ -385,6 +393,11 @@ impl WorldReducer {
     }
 
     pub(super) fn verify_batch_complete(&mut self, batch_id: &BatchId) -> Result<(), ReplayError> {
+        if !self.table.pending_effects.is_empty() {
+            return Err(ReplayError::IncompleteBatchPendingEffects {
+                batch_id: batch_id.as_str().to_owned(),
+            });
+        }
         if let Some(cid) = self
             .table
             .batch_answers
@@ -411,7 +424,7 @@ impl WorldReducer {
                     case_id: id.as_str().to_owned(),
                 });
             }
-            if let Some((_, step)) = find_enabled_step(&self.artifacts, rec) {
+            if let Some((_, step)) = find_enabled_step(&self.artifacts, &self.table, id) {
                 return Err(ReplayError::IncompleteBatchPendingStep {
                     batch_id: batch_id.as_str().to_owned(),
                     case_id: id.as_str().to_owned(),
@@ -466,7 +479,7 @@ fn apply_fact_to_table(
                 to,
                 visit: *visit,
             };
-            apply_step_taken(table, spec, case_id, &mv)
+            apply_step_taken_t5a(table, spec, case_id, &mv, validators)
         }
         Fact::CaseClosed { case_id, state } => apply_case_closed(table, spec, case_id, state),
         Fact::CaseCancelled { case_id, reason } => {
@@ -543,61 +556,22 @@ fn apply_check_observed(
     Ok(())
 }
 
-fn apply_step_taken(
-    table: &mut CaseTable,
-    spec: &CasesSpec,
-    case_id: &CaseId,
-    mv: &StepMove<'_>,
-) -> Result<(), ReplayError> {
-    let record = require_pinned_case(table, case_id, spec.cases_hash())?;
-    let proto = proto_for(spec, &record.snapshot.protocol)?;
-    let Some(step_spec) = proto.step_by_name(mv.step) else {
-        return Err(impossible_step(case_id, mv));
-    };
-    if record.snapshot.phase != CasePhase::Open
-        || &record.snapshot.state != mv.from
-        || record.snapshot.visit != mv.visit
-        || &step_spec.from != mv.from
-        || &step_spec.to != mv.to
-    {
-        return Err(impossible_step(case_id, mv));
-    }
-    if !step_needs_met(&step_spec.needs, record) {
-        return Err(ReplayError::UnjustifiedTransition {
-            case_id: case_id.as_str().to_owned(),
-            step: mv.step.as_str().to_owned(),
-        });
-    }
-    if let Some(key) = step_spec.bound_key() {
-        let count = record.bound_counts.get(&key).copied().unwrap_or(0);
-        let max = record
-            .effective_bounds
-            .get(&key)
-            .copied()
-            .map_or(0, BoundLimit::get);
-        if record.locked_bounds.contains(&key) || count >= max {
-            return Err(ReplayError::InvalidBound {
-                case_id: case_id.as_str().to_owned(),
-                reason: format!("bound exhausted for {}", mv.step),
-            });
-        }
-        record.bound_counts.insert(key, count.saturating_add(1));
-    }
-    record.snapshot.state = mv.to.clone();
-    record.snapshot.visit = record.snapshot.visit.saturating_add(1);
-    record.observations.clear();
-    if proto.is_final(mv.to) {
-        record.snapshot.phase = CasePhase::FinalPendingEffects;
-    }
-    Ok(())
-}
-
 fn apply_case_closed(
     table: &mut CaseTable,
     spec: &CasesSpec,
     case_id: &CaseId,
     state: &StateName,
 ) -> Result<(), ReplayError> {
+    if table
+        .pending_effects
+        .iter()
+        .any(|eff| eff.owner_case_id() == case_id)
+    {
+        return Err(ReplayError::InvalidClose {
+            case_id: case_id.as_str().to_owned(),
+            reason: String::from("pending step effects remain"),
+        });
+    }
     let has_open = table
         .cases
         .get(case_id)
@@ -774,8 +748,10 @@ pub(super) fn case_listens_for_check(
 
 pub(super) fn find_enabled_step<'a>(
     artifacts: &'a BTreeMap<CasesHash, CasesSpec>,
-    rec: &CaseRecord,
+    table: &CaseTable,
+    case_id: &CaseId,
 ) -> Option<(&'a ProtocolSpec, &'a StepSpec)> {
+    let rec = table.cases.get(case_id)?;
     if rec.snapshot.phase != CasePhase::Open {
         return None;
     }
@@ -785,29 +761,8 @@ pub(super) fn find_enabled_step<'a>(
     let step = proto
         .steps
         .iter()
-        .find(|s| s.from == rec.snapshot.state && step_needs_met(&s.needs, rec))?;
+        .find(|s| s.from == rec.snapshot.state && step_auto_enabled(proto, s, table, case_id))?;
     Some((proto, step))
-}
-
-fn step_needs_met(needs: &[NeedSpec], record: &CaseRecord) -> bool {
-    needs.iter().all(|need| need_met(need, record))
-}
-
-fn need_met(need: &NeedSpec, record: &CaseRecord) -> bool {
-    match need {
-        NeedSpec::Check { check, args } => {
-            resolve_args(args, &record.snapshot.data).is_some_and(|resolved| {
-                let key = (check.clone(), canonical_data_map(&resolved));
-                record.observations.get(&key) == Some(&true)
-            })
-        }
-        NeedSpec::Any { of } => of.iter().any(|branch| need_met(branch, record)),
-        NeedSpec::Answer { .. }
-        | NeedSpec::Authorization(_)
-        | NeedSpec::Children { .. }
-        | NeedSpec::Message { .. }
-        | NeedSpec::BoundReached { .. } => false,
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

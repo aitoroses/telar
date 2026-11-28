@@ -1,10 +1,12 @@
-use super::join_display;
+use super::{BatchAnswer, BatchMessage, join_display};
 use crate::protocol::{
-    BoundKey, BoundLimit, BoundSpec, CasesSpec, ClassName, DataMap, ProtocolSpec, RoleName,
-    StepBound, ValidatorRegistry, validate_data_map,
+    ArgValue, AuthorizationTarget, BoundKey, BoundLimit, BoundSpec, CaseId, CasesSpec, ClassName,
+    DataMap, EffectSpec, MessageKindName, NonEmptyString, ProtocolName, ProtocolSpec,
+    RecordDataSource, RecordMode, RoleName, StepBound, StepName, StepSpec, ValidatorRegistry,
+    validate_data_map,
 };
 use crate::seat::{EligibleSeat, SeatId};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,4 +127,291 @@ pub(super) fn resolve_effective_bounds(
         }
     }
     out
+}
+
+pub(super) fn admit_child_open_data(
+    proto: &ProtocolSpec,
+    mut data: DataMap,
+    spec: &CasesSpec,
+    validators: &ValidatorRegistry,
+) -> Result<AdmittedCaseData, OpenDataProblem> {
+    for (field, policy) in &proto.engine_managed_fields {
+        if data.contains_key(field) {
+            if !policy.allow_from_parent_effect {
+                return Err(OpenDataProblem::ForbiddenField(field.clone()));
+            }
+        } else if let Some(default) = &policy.default {
+            data.insert(field.clone(), default.clone());
+        }
+    }
+    let errs = validate_data_map(&proto.data_schema, &data, spec.schemas(), validators);
+    if !errs.is_empty() {
+        return Err(OpenDataProblem::InvalidData(join_display(errs)));
+    }
+    Ok(AdmittedCaseData(data))
+}
+
+pub(super) fn resolve_auth_class(
+    target: &AuthorizationTarget,
+    data: &DataMap,
+) -> Result<ClassName, String> {
+    match target {
+        AuthorizationTarget::Fixed(class) => Ok(class.clone()),
+        AuthorizationTarget::FromCaseField {
+            field,
+            allowed_classes,
+        } => {
+            let raw = data
+                .get(field)
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("missing string class field {field:?}"))?;
+            let class = ClassName::new(raw).map_err(|e| e.to_string())?;
+            if !allowed_classes.contains(&class) {
+                return Err(format!("class {class} is not in allowedClasses"));
+            }
+            Ok(class)
+        }
+    }
+}
+
+pub(super) fn derive_step_effect_from_role(
+    batch_answer: Option<&BatchAnswer>,
+    batch_message: Option<&BatchMessage>,
+    case_for_role: Option<&RoleName>,
+) -> Option<RoleName> {
+    batch_answer
+        .map(|a| a.role.clone())
+        .or_else(|| batch_message.and_then(|m| m.from_role.clone()))
+        .or_else(|| case_for_role.cloned())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::case) enum PendingEffect {
+    RecordData {
+        case_id: CaseId,
+        field: String,
+        mode: RecordMode,
+        value: Value,
+    },
+    OpenChild {
+        parent_case_id: CaseId,
+        parent_step: StepName,
+        protocol: ProtocolName,
+        for_role: RoleName,
+        scope: Option<NonEmptyString>,
+        data: DataMap,
+    },
+    EmitMessage {
+        case_id: CaseId,
+        step: StepName,
+        from_role: Option<RoleName>,
+        to_role: RoleName,
+        message_kind: MessageKindName,
+        payload: DataMap,
+        rendered: String,
+    },
+}
+
+impl PendingEffect {
+    pub(super) const fn owner_case_id(&self) -> &CaseId {
+        match self {
+            Self::RecordData { case_id, .. } | Self::EmitMessage { case_id, .. } => case_id,
+            Self::OpenChild { parent_case_id, .. } => parent_case_id,
+        }
+    }
+}
+
+pub(super) struct EffectContext<'a> {
+    pub case_id: &'a CaseId,
+    pub case_data: &'a DataMap,
+    pub case_for_role: Option<&'a RoleName>,
+    pub batch_answer: Option<&'a BatchAnswer>,
+    pub batch_message: Option<&'a BatchMessage>,
+}
+
+pub(super) fn recompute_step_effects(
+    step: &StepSpec,
+    ctx: &EffectContext<'_>,
+    spec: &CasesSpec,
+    validators: &ValidatorRegistry,
+) -> Result<Vec<PendingEffect>, String> {
+    let mut out = Vec::with_capacity(step.then.len());
+    let ans = ctx.batch_answer.map(|a| &a.payload);
+    for effect in &step.then {
+        let item = match effect {
+            EffectSpec::RecordData {
+                mode,
+                target_field,
+                source,
+            } => PendingEffect::RecordData {
+                case_id: ctx.case_id.clone(),
+                field: target_field.clone(),
+                mode: *mode,
+                value: eval_record_source(source, ctx.case_data, ans)?,
+            },
+            EffectSpec::OpenChild {
+                protocol,
+                for_role,
+                seat_scope_from_field,
+                data_map,
+            } => build_open_child(
+                (ctx.case_id, &step.name),
+                (
+                    protocol,
+                    for_role,
+                    seat_scope_from_field.as_deref(),
+                    data_map,
+                ),
+                (ctx.case_data, ans),
+                spec,
+                validators,
+            )?,
+            EffectSpec::EmitMessage {
+                message_kind,
+                to_role,
+                payload_map,
+            } => build_emit_message(
+                step,
+                ctx,
+                (message_kind, to_role, payload_map),
+                spec,
+                validators,
+            )?,
+            EffectSpec::CallAction { action, .. } => {
+                return Err(format!("unsupported action effect {action}"));
+            }
+        };
+        out.push(item);
+    }
+    Ok(out)
+}
+
+fn eval_arg(
+    arg: &ArgValue,
+    case_data: &DataMap,
+    answer: Option<&DataMap>,
+) -> Result<Value, String> {
+    match arg {
+        ArgValue::Field(f) => case_data
+            .get(f)
+            .cloned()
+            .ok_or_else(|| format!("missing case field {f:?}")),
+        ArgValue::Answer(f) => answer
+            .and_then(|a| a.get(f))
+            .cloned()
+            .ok_or_else(|| format!("missing answer field {f:?}")),
+        ArgValue::Literal(v) => Ok(v.clone()),
+    }
+}
+
+fn eval_arg_map(
+    map: &BTreeMap<String, ArgValue>,
+    case_data: &DataMap,
+    answer: Option<&DataMap>,
+) -> Result<DataMap, String> {
+    map.iter()
+        .map(|(k, v)| Ok((k.clone(), eval_arg(v, case_data, answer)?)))
+        .collect()
+}
+
+fn eval_record_source(
+    source: &RecordDataSource,
+    case_data: &DataMap,
+    answer: Option<&DataMap>,
+) -> Result<Value, String> {
+    match source {
+        RecordDataSource::FromAnswerField(f) => answer
+            .and_then(|a| a.get(f))
+            .cloned()
+            .ok_or_else(|| format!("missing answer field {f:?}")),
+        RecordDataSource::Value(arg) => eval_arg(arg, case_data, answer),
+        RecordDataSource::ValueMap(map) => {
+            let mut obj = Map::new();
+            for (k, v) in map {
+                obj.insert(k.clone(), eval_arg(v, case_data, answer)?);
+            }
+            Ok(Value::Object(obj))
+        }
+    }
+}
+
+type ChildSpecTuple<'a> = (
+    &'a ProtocolName,
+    &'a RoleName,
+    Option<&'a str>,
+    &'a BTreeMap<String, ArgValue>,
+);
+type EmitSpecTuple<'a> = (
+    &'a MessageKindName,
+    &'a RoleName,
+    &'a BTreeMap<String, ArgValue>,
+);
+
+fn build_open_child(
+    (parent_case_id, parent_step): (&CaseId, &StepName),
+    (protocol, for_role, scope_field, data_map): ChildSpecTuple<'_>,
+    (case_data, answer): (&DataMap, Option<&DataMap>),
+    spec: &CasesSpec,
+    validators: &ValidatorRegistry,
+) -> Result<PendingEffect, String> {
+    let child_proto = spec
+        .protocols()
+        .get(protocol)
+        .ok_or_else(|| format!("unknown child protocol {protocol}"))?;
+    let raw_data = eval_arg_map(data_map, case_data, answer)?;
+    let admitted = admit_child_open_data(child_proto, raw_data, spec, validators)
+        .map_err(|err| format!("{err:?}"))?
+        .into_inner();
+    let scope = match scope_field {
+        Some(sf) => {
+            let s = admitted
+                .get(sf)
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("missing child string scope field {sf:?}"))?;
+            Some(NonEmptyString::new(s).map_err(|e| e.to_string())?)
+        }
+        None => None,
+    };
+    Ok(PendingEffect::OpenChild {
+        parent_case_id: parent_case_id.clone(),
+        parent_step: parent_step.clone(),
+        protocol: protocol.clone(),
+        for_role: for_role.clone(),
+        scope,
+        data: admitted,
+    })
+}
+
+fn build_emit_message(
+    step: &StepSpec,
+    ctx: &EffectContext<'_>,
+    (kind, to_role, payload_map): EmitSpecTuple<'_>,
+    spec: &CasesSpec,
+    validators: &ValidatorRegistry,
+) -> Result<PendingEffect, String> {
+    let decl = spec
+        .messages()
+        .get(kind)
+        .ok_or_else(|| format!("unknown message kind {kind}"))?;
+    let payload = eval_arg_map(
+        payload_map,
+        ctx.case_data,
+        ctx.batch_answer.map(|a| &a.payload),
+    )?;
+    let errs = validate_data_map(&decl.payload_schema, &payload, spec.schemas(), validators);
+    if !errs.is_empty() {
+        return Err(join_display(errs));
+    }
+    let rendered = decl.parsed_template.render(&payload)?;
+    let from_role =
+        derive_step_effect_from_role(ctx.batch_answer, ctx.batch_message, ctx.case_for_role);
+    Ok(PendingEffect::EmitMessage {
+        case_id: ctx.case_id.clone(),
+        step: step.name.clone(),
+        from_role,
+        to_role: to_role.clone(),
+        message_kind: kind.clone(),
+        payload,
+        rendered,
+    })
 }
