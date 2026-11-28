@@ -1,3 +1,4 @@
+use super::acks::{open_clock_batch, stage_record_read};
 use super::answer::AdmittedAnswer;
 use super::computed::{BatchEvaluator, Decision, Memo, RecordedPlugins, Selector, select_step};
 use super::delivery::{build_message_send_input, build_send_input};
@@ -11,7 +12,7 @@ use super::{
     replay_from_store_with, validate_check_observation,
 };
 use crate::protocol::{
-    AckDecl, BoundLimit, CaseId, CasesSpec, CheckId, CheckKind, DataMap, FieldProblems,
+    AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FieldProblems,
     InstallationSpec, JsonInteger, MessageKindName, NamespacedName, NonEmptyString, ProtocolName,
     ProtocolSpec, RoleName, SchemaName, StateName, ValidatorRegistry,
 };
@@ -151,6 +152,10 @@ pub enum EngineError {
     NoDecision { case_id: String, state: String },
     #[error("unsupported {feature}: {reason}")]
     Unsupported { feature: String, reason: String },
+    #[error("message {message} is unknown")]
+    DebtNotOpen { message: String },
+    #[error("seat {seat_id} has no recorded delivery of message {message}")]
+    MessageNotDelivered { seat_id: String, message: String },
 }
 
 impl EngineError {
@@ -228,6 +233,8 @@ impl EngineError {
             Self::AmbiguousStep { .. } => "AMBIGUOUS_STEP",
             Self::NoDecision { .. } => "NO_DECISION",
             Self::Unsupported { .. } => "UNSUPPORTED",
+            Self::DebtNotOpen { .. } => "DEBT_NOT_OPEN",
+            Self::MessageNotDelivered { .. } => "MESSAGE_NOT_DELIVERED",
         }
     }
 }
@@ -374,15 +381,6 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         })
     }
 
-    fn with_recorded<R>(&self, memo: &mut Memo, f: impl FnOnce(super::Seams<'_>) -> R) -> R {
-        let mut inner = self.evaluators.borrow_mut();
-        let mut plugins = RecordedPlugins(&mut **inner);
-        f((
-            &self.validators,
-            &mut BatchEvaluator::new(&mut plugins, memo),
-        ))
-    }
-
     #[must_use]
     pub const fn store(&self) -> &S {
         &self.store
@@ -463,7 +461,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.reducer
             .check_extension_observation(&spec_hash, &observation)?;
         let mut staged = self.begin_batch();
-        self.stage_with(
+        self.stager().stage_with(
             &mut staged,
             provenance,
             Fact::ExtensionObserved(observation.clone()),
@@ -724,6 +722,28 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.commit_batch(staged)
     }
 
+    pub fn advance_clock(&mut self) -> Result<Vec<Entry>, EngineError> {
+        let mut staged = self.begin_batch();
+        open_clock_batch(&self.stager(), &mut staged)?;
+        self.commit_batch(staged)
+    }
+
+    pub fn record_read(
+        &mut self,
+        case_id: &CaseId,
+        seat_id: &SeatId,
+        message: &FactId,
+    ) -> Result<Vec<Entry>, EngineError> {
+        let mut staged = self.begin_batch();
+        let read = Fact::MessageRead {
+            case_id: case_id.clone(),
+            message: message.clone(),
+            seat_id: seat_id.clone(),
+        };
+        stage_record_read(&self.stager(), &mut staged, &read)?;
+        self.commit_batch(staged)
+    }
+
     pub fn cancel_case(
         &mut self,
         case_id: &CaseId,
@@ -850,8 +870,18 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         }
     }
 
+    fn stager(&mut self) -> Stager<'_> {
+        Stager {
+            cases: &self.cases,
+            artifacts: self.reducer.artifacts(),
+            validators: &self.validators,
+            evaluators: &mut **self.evaluators.get_mut(),
+            gate: self.send_gate.as_mut(),
+        }
+    }
+
     pub(super) fn stage_cascading_cancel(
-        &self,
+        &mut self,
         staged: &mut StagedBatch,
         root: &CaseId,
         reason: &NonEmptyString,
@@ -888,7 +918,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     pub(super) fn drain_pending_effects(
-        &self,
+        &mut self,
         staged: &mut StagedBatch,
     ) -> Result<(), EngineError> {
         while let Some(effect) = staged.table.pending_effects.front().cloned() {
@@ -899,7 +929,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     pub(super) fn close_case_and_notify(
-        &self,
+        &mut self,
         staged: &mut StagedBatch,
         case_id: &CaseId,
         state: StateName,
@@ -958,7 +988,10 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         ids
     }
 
-    pub(super) fn advance_ready_steps(&self, staged: &mut StagedBatch) -> Result<(), EngineError> {
+    pub(super) fn advance_ready_steps(
+        &mut self,
+        staged: &mut StagedBatch,
+    ) -> Result<(), EngineError> {
         let mut iterations = 0_usize;
         while let Some(next) = self.find_next_step(staged)? {
             iterations = iterations.saturating_add(1);
@@ -1033,7 +1066,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         }))
     }
 
-    fn stage_stays(&self, staged: &mut StagedBatch) -> Result<(), EngineError> {
+    fn stage_stays(&mut self, staged: &mut StagedBatch) -> Result<(), EngineError> {
         let ids: Vec<CaseId> = staged.table.batch_touched.iter().cloned().collect();
         for case_id in &ids {
             let stay = match self.decide(staged, case_id)? {
@@ -1048,7 +1081,76 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     pub(super) fn stage(
-        &self,
+        &mut self,
+        staged: &mut StagedBatch,
+        method: &str,
+        fact: Fact,
+    ) -> Result<(), EngineError> {
+        self.stager().stage(staged, method, fact)
+    }
+
+    fn drain_pending_deliveries(&mut self, staged: &mut StagedBatch) -> Result<(), EngineError> {
+        self.stager().drain_pending_deliveries(staged)
+    }
+
+    pub(super) fn commit_batch(
+        &mut self,
+        mut staged: StagedBatch,
+    ) -> Result<Vec<Entry>, EngineError> {
+        self.stage_stays(&mut staged)?;
+        self.drain_pending_deliveries(&mut staged)?;
+        let mut writer = self.stager();
+        let artifacts = writer.artifacts;
+        writer.with_recorded(&mut staged.memo, |seams| {
+            super::verify_table_batch_complete(
+                artifacts,
+                &mut staged.table,
+                &staged.batch_id,
+                seams,
+            )
+        })?;
+        if self.rehearsing {
+            return Ok(staged.entries);
+        }
+        let seqs = self.store.append_batch(&staged.entries)?;
+        let committed = staged
+            .entries
+            .into_iter()
+            .zip(seqs)
+            .map(|(e, s)| e.with_seq(s))
+            .collect();
+        self.reducer.replace_table(staged.table);
+        self.next_case = staged.next_case;
+        self.next_batch = self.next_batch.saturating_add(1);
+        self.next_fact = staged.next_fact;
+        self.next_hook_step = staged.next_hook_step;
+        Ok(committed)
+    }
+}
+
+pub(super) struct Stager<'a> {
+    pub(super) cases: &'a CasesSpec,
+    pub(super) artifacts: &'a BTreeMap<CasesHash, CasesSpec>,
+    pub(super) validators: &'a ValidatorRegistry,
+    pub(super) evaluators: &'a mut dyn CheckEvaluator,
+    pub(super) gate: Option<&'a mut HookGate>,
+}
+
+impl Stager<'_> {
+    pub(super) fn with_recorded<R>(
+        &mut self,
+        memo: &mut Memo,
+        f: impl FnOnce(super::Seams<'_>) -> R,
+    ) -> R {
+        let mut plugins = RecordedPlugins(&mut *self.evaluators);
+        f((
+            self.validators,
+            &mut BatchEvaluator::new(&mut plugins, memo),
+        ))
+    }
+
+    fn stage(
+        &mut self,
         staged: &mut StagedBatch,
         method: &str,
         fact: Fact,
@@ -1056,23 +1158,33 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.stage_with(staged, Provenance::engine(method), fact)
     }
 
-    fn stage_with(
+    pub(super) fn entry_for(
         &self,
         staged: &mut StagedBatch,
         provenance: Provenance,
         fact: Fact,
-    ) -> Result<(), EngineError> {
+    ) -> Entry {
         let id = FactId::from_counter(staged.next_fact);
         staged.next_fact = staged.next_fact.saturating_add(1);
-        let entry = Entry::from_engine(
+        Entry::from_engine(
             (staged.batch_id.clone(), id),
             staged.at,
             self.cases.cases_hash().clone(),
             provenance,
             fact,
-        );
+        )
+    }
+
+    pub(super) fn stage_with(
+        &mut self,
+        staged: &mut StagedBatch,
+        provenance: Provenance,
+        fact: Fact,
+    ) -> Result<(), EngineError> {
+        let entry = self.entry_for(staged, provenance, fact);
+        let artifacts = self.artifacts;
         self.with_recorded(&mut staged.memo, |seams| {
-            apply_entry_to_table(self.reducer.artifacts(), &mut staged.table, &entry, seams)
+            apply_entry_to_table(artifacts, &mut staged.table, &entry, seams)
         })
         .map_err(EngineError::from_staged)?;
         staged.entries.push(entry);
@@ -1084,7 +1196,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         staged: &mut StagedBatch,
         input: &SendInput,
     ) -> Result<SendVerdict, EngineError> {
-        let Some(HookGate { hook, gate }) = self.send_gate.as_mut() else {
+        let Some(HookGate { hook, gate }) = self.gate.as_deref_mut() else {
             return Ok(SendVerdict::Allow);
         };
         let send_hook = hook.clone();
@@ -1112,7 +1224,10 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         Ok(verdict)
     }
 
-    fn drain_pending_deliveries(&mut self, staged: &mut StagedBatch) -> Result<(), EngineError> {
+    pub(super) fn drain_pending_deliveries(
+        &mut self,
+        staged: &mut StagedBatch,
+    ) -> Result<(), EngineError> {
         while let Some(pending) = staged.table.pending_deliveries.front().cloned() {
             let input = build_message_send_input(&staged.table, &pending).ok_or_else(|| {
                 EngineError::SendGate {
@@ -1146,38 +1261,6 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn commit_batch(
-        &mut self,
-        mut staged: StagedBatch,
-    ) -> Result<Vec<Entry>, EngineError> {
-        self.stage_stays(&mut staged)?;
-        self.drain_pending_deliveries(&mut staged)?;
-        self.with_recorded(&mut staged.memo, |seams| {
-            super::verify_table_batch_complete(
-                self.reducer.artifacts(),
-                &mut staged.table,
-                &staged.batch_id,
-                seams,
-            )
-        })?;
-        if self.rehearsing {
-            return Ok(staged.entries);
-        }
-        let seqs = self.store.append_batch(&staged.entries)?;
-        let committed = staged
-            .entries
-            .into_iter()
-            .zip(seqs)
-            .map(|(e, s)| e.with_seq(s))
-            .collect();
-        self.reducer.replace_table(staged.table);
-        self.next_case = staged.next_case;
-        self.next_batch = self.next_batch.saturating_add(1);
-        self.next_fact = staged.next_fact;
-        self.next_hook_step = staged.next_hook_step;
-        Ok(committed)
     }
 }
 
@@ -1370,7 +1453,7 @@ fn refuse_unshipped_acks(cases: &CasesSpec) -> Result<(), EngineError> {
     Ok(())
 }
 
-struct HookGate {
+pub(super) struct HookGate {
     hook: NamespacedName,
     gate: Box<dyn SendGate>,
 }
