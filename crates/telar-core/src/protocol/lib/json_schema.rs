@@ -238,7 +238,7 @@ pub fn validate_json_schema_with_patterns(
     errors
 }
 
-fn join_path(base: &str, seg: &str) -> String {
+pub(super) fn join_path(base: &str, seg: &str) -> String {
     if base.is_empty() {
         seg.to_owned()
     } else {

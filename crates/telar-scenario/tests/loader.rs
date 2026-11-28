@@ -75,8 +75,14 @@ mod tests {
             &steps(over_idx),
             "steps[0].bind.c.index,steps[0].bind.s.index",
         );
-        let f10_p = "steps[0].input.role,steps[0].input.case,steps[1].input.seat,steps[2].input.role,steps[3].input.case,steps[3].input.seat,steps[4].input.case,steps[4].input.seat,steps[4].input.toRole";
+        let f10_p = "steps[0].input.role,steps[0].input.case,steps[1].input.seat,steps[2].input.role,steps[3].input.case,steps[3].input.seat,steps[4].input.case,steps[4].input.seat,steps[4].input.toRole,steps[4].input.messageKind";
         fail(&steps(F10), f10_p);
+        let bad_scope =
+            r#"[{"input":{"kind":"bind-seat","binding":"scope","role":"owner","as":"s1"}}]"#;
+        fail(&steps(bad_scope), "steps[0].input.scope");
+        let mut bad_inline = gated();
+        bad_inline["spec"]["schemas"]["bad-lit"] = json!({"kind": "literal", "value": null});
+        fail(&bad_inline.to_string(), "spec.schemas.bad-lit.value");
         assert!(!load(&steps(F13_Z)).steps[0].binds.is_empty());
         assert!(!load(&steps(F13_A)).steps[0].binds.is_empty());
         fail(&steps(F13_BAD), "steps[0].bind.a-seat.case");
@@ -166,5 +172,22 @@ mod tests {
             &s.to_string(),
             "world.seats.ghost,world.seats.owner[0].onCase,world.seats.owner[0].onShape",
         );
+    }
+
+    #[test]
+    fn inline_spec_shape_errors_aggregate_and_block_semantic_checks() {
+        let mut both_shape = gated();
+        both_shape["spec"]["profile"] = json!("bogus");
+        both_shape["title"] = json!(42);
+        let errs = load_scenario_from_str(&both_shape.to_string(), None, "").unwrap_err();
+        let paths: Vec<&str> = errs.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(paths, vec!["spec.profile", "title"]);
+
+        let mut shape_and_semantic = gated();
+        shape_and_semantic["spec"]["profile"] = json!("bogus");
+        shape_and_semantic["steps"][0]["input"]["protocol"] = json!("!");
+        let errs = load_scenario_from_str(&shape_and_semantic.to_string(), None, "").unwrap_err();
+        let paths: Vec<&str> = errs.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(paths, vec!["spec.profile"]);
     }
 }
