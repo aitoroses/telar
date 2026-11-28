@@ -226,6 +226,7 @@ pub(super) fn apply_delivery_fact(
     else {
         return Ok(());
     };
+    table.delivery_recorded = true;
     if attempt != Attempt::FIRST {
         return Err(inv_del(
             case_id.as_str(),

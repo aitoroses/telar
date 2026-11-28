@@ -26,4 +26,5 @@ Installations need both:
 
 - `telar-core` stays pure and synchronous (rule A2); stdio plugins remain in `telar-scenario` and `telar-cli`.
 - Dropping or tampering with a delivery fact or hook observation fails replay.
+- A trail written before T6a replays as it did. As with T8a, the new rule is keyed on what the trail pins, not on a second version field. A pinned artifact that declares `hooks.send` always requires every recorded message to settle its deliveries in its batch, because no artifact written before T6a can declare the hook. A trail whose artifacts do not declare the hook is held to the same rule from its first `message-delivered` or `message-withheld` fact onward. Before that fact, a recorded message leaves no pending delivery. A trail with no delivery facts and no `hooks.send` is therefore read as a pre-T6a trail.
 - `telar draft`, `telar check`, and `telar answer` reuse the same `SendGate` contract with `SendSubject::Draft`.

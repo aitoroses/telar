@@ -407,6 +407,7 @@ pub(super) struct CaseTable {
     pub pending_child_ended: BTreeMap<CaseId, PendingChildEnd>,
     pub pending_deliveries: VecDeque<PendingDelivery>,
     pub pending_hook_observation: Option<PendingHookObservation>,
+    pub delivery_recorded: bool,
 }
 
 #[derive(Debug, Default)]
@@ -582,15 +583,31 @@ pub(super) fn verify_table_batch_complete(
             });
         }
     }
-    verify_batch_deliveries_settled(table, batch_id)?;
+    verify_batch_deliveries_settled(artifacts, table, batch_id)?;
     table.batch_messages.clear();
     Ok(())
 }
 
 fn verify_batch_deliveries_settled(
-    table: &CaseTable,
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &mut CaseTable,
     batch_id: &BatchId,
 ) -> Result<(), ReplayError> {
+    let declares_send_hook = |case_id: &CaseId| {
+        table
+            .cases
+            .get(case_id)
+            .and_then(|rec| artifacts.get(rec.snapshot.spec_version()))
+            .is_some_and(|spec| spec.hooks().send.is_some())
+    };
+    let pre_delivery_trail = !table.delivery_recorded
+        && !table
+            .pending_deliveries
+            .iter()
+            .any(|p| declares_send_hook(&p.case_id));
+    if pre_delivery_trail {
+        table.pending_deliveries.clear();
+    }
     if let Some(pending) = table.pending_deliveries.front() {
         return Err(ReplayError::IncompleteBatchPendingDelivery {
             batch_id: batch_id.as_str().to_owned(),

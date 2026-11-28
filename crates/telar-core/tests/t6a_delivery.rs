@@ -147,6 +147,15 @@ mod tests {
             matches!(late.entries[1].fact(), Fact::MessageDelivered(d) if d.seat_id() == &late.seat_id)
         );
         replay_from_store(eng.store(), eng.validators()).unwrap();
+        let mut dropped = TestStore {
+            artifacts: eng.store().artifacts.clone(),
+            entries: eng.store().entries.clone(),
+        };
+        dropped.entries.pop();
+        assert!(matches!(
+            replay_from_store(&dropped, eng.validators()),
+            Err(ReplayError::IncompleteBatchPendingDelivery { .. })
+        ));
         eng.admit_answer(
             &c1,
             &l1,
