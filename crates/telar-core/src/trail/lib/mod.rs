@@ -1,11 +1,16 @@
+mod codec;
+
+use self::codec::{encode_t5a_payload, parse_bound_resolution, parse_open_origin, parse_t5a_fact};
 use crate::protocol::{
-    CaseId, CasesHash, CheckId, DataMap, ProtocolName, StateName, StepName, is_non_empty_id,
-    sha256_hex,
+    BoundKey, BoundLimit, CaseId, CasesHash, CheckId, ClassName, DataMap, JsonInteger,
+    MessageKindName, NonEmptyString, ProtocolName, RecordMode, RoleName, SchemaName, StateName,
+    StepName, is_non_empty_id, sha256_hex,
 };
+use crate::seat::{SeatBinding, SeatId};
 use crate::world::TimestampMs;
 use core::fmt;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -260,12 +265,170 @@ impl Provenance {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenOrigin {
+    External,
+    ChildEffect {
+        parent_case_id: CaseId,
+        parent_step: StepName,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageOrigin {
+    DirectSeat { from_seat: SeatId },
+    StepEffect { step: StepName },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundResolutionKind {
+    Hold,
+    Abort,
+}
+
+impl BoundResolutionKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hold => "hold",
+            Self::Abort => "abort",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundResolution {
+    Hold { rationale: NonEmptyString },
+    Abort { reason: NonEmptyString },
+}
+
+impl BoundResolution {
+    pub fn from_value(value: &Value) -> Result<Self, TrailError> {
+        parse_bound_resolution(value)
+    }
+    #[must_use]
+    pub const fn kind(&self) -> BoundResolutionKind {
+        match self {
+            Self::Hold { .. } => BoundResolutionKind::Hold,
+            Self::Abort { .. } => BoundResolutionKind::Abort,
+        }
+    }
+    #[must_use]
+    pub const fn note(&self) -> &NonEmptyString {
+        match self {
+            Self::Hold { rationale } => rationale,
+            Self::Abort { reason } => reason,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildEndOutcome {
+    Closed,
+    Cancelled,
+}
+
+impl ChildEndOutcome {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerShape {
+    Schema(SchemaName),
+    BoundResolution,
+}
+
+impl AnswerShape {
+    pub const BOUND_RESOLUTION_STR: &'static str = "bound-resolution";
+
+    pub fn parse(raw: &str) -> Result<Self, TrailError> {
+        if raw == Self::BOUND_RESOLUTION_STR {
+            return Ok(Self::BoundResolution);
+        }
+        SchemaName::new(raw)
+            .map(Self::Schema)
+            .map_err(|err| malformed("answer-recorded", err.to_string()))
+    }
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Schema(name) => name.as_str(),
+            Self::BoundResolution => Self::BOUND_RESOLUTION_STR,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fact {
     CaseOpened {
         case_id: CaseId,
         protocol: ProtocolName,
         parent: Option<CaseId>,
+        for_role: Option<RoleName>,
+        scope: Option<NonEmptyString>,
+        origin: OpenOrigin,
         data: DataMap,
+    },
+    SeatBound {
+        seat_id: SeatId,
+        role: RoleName,
+        binding: SeatBinding,
+    },
+    SeatClosed {
+        seat_id: SeatId,
+    },
+    RoleAvailabilityChanged {
+        role: RoleName,
+        available: bool,
+        reason: Option<NonEmptyString>,
+    },
+    AnswerRecorded {
+        case_id: CaseId,
+        seat_id: SeatId,
+        role: RoleName,
+        shape: AnswerShape,
+        payload: DataMap,
+    },
+    AuthorizationRecorded {
+        case_id: CaseId,
+        class: ClassName,
+        by_seat: SeatId,
+        by_role: RoleName,
+        on_behalf_of: Option<RoleName>,
+    },
+    MessageRecorded {
+        case_id: CaseId,
+        origin: MessageOrigin,
+        from_role: Option<RoleName>,
+        to_role: RoleName,
+        message_kind: MessageKindName,
+        payload: DataMap,
+        rendered: String,
+    },
+    CaseDataRecorded {
+        case_id: CaseId,
+        field: String,
+        mode: RecordMode,
+        value: Value,
+    },
+    BoundLimitReached {
+        case_id: CaseId,
+        bound: BoundKey,
+        step: StepName,
+        limit: BoundLimit,
+        owner_role: RoleName,
+    },
+    BoundResolved {
+        case_id: CaseId,
+        bound: BoundKey,
+        step: StepName,
+        resolution: BoundResolutionKind,
+        note: NonEmptyString,
     },
     CheckObserved {
         case_id: CaseId,
@@ -287,7 +450,13 @@ pub enum Fact {
     },
     CaseCancelled {
         case_id: CaseId,
-        reason: String,
+        reason: NonEmptyString,
+    },
+    ChildEnded {
+        parent_case_id: CaseId,
+        child_case_id: CaseId,
+        protocol: ProtocolName,
+        outcome: ChildEndOutcome,
     },
 }
 
@@ -296,21 +465,43 @@ impl Fact {
     pub const fn kind_str(&self) -> &'static str {
         match self {
             Self::CaseOpened { .. } => "case-opened",
+            Self::SeatBound { .. } => "seat-bound",
+            Self::SeatClosed { .. } => "seat-closed",
+            Self::RoleAvailabilityChanged { .. } => "role-availability-changed",
+            Self::AnswerRecorded { .. } => "answer-recorded",
+            Self::AuthorizationRecorded { .. } => "authorization-recorded",
+            Self::MessageRecorded { .. } => "message-recorded",
+            Self::CaseDataRecorded { .. } => "case-data-recorded",
+            Self::BoundLimitReached { .. } => "bound-limit-reached",
+            Self::BoundResolved { .. } => "bound-resolved",
             Self::CheckObserved { .. } => "check-observed",
             Self::StepTaken { .. } => "step-taken",
             Self::CaseClosed { .. } => "case-closed",
             Self::CaseCancelled { .. } => "case-cancelled",
+            Self::ChildEnded { .. } => "child-ended",
         }
     }
 
     #[must_use]
-    pub const fn case_id(&self) -> &CaseId {
+    pub const fn case_id(&self) -> Option<&CaseId> {
         match self {
             Self::CaseOpened { case_id, .. }
+            | Self::AnswerRecorded { case_id, .. }
+            | Self::AuthorizationRecorded { case_id, .. }
+            | Self::MessageRecorded { case_id, .. }
+            | Self::CaseDataRecorded { case_id, .. }
+            | Self::BoundLimitReached { case_id, .. }
+            | Self::BoundResolved { case_id, .. }
             | Self::CheckObserved { case_id, .. }
             | Self::StepTaken { case_id, .. }
             | Self::CaseClosed { case_id, .. }
-            | Self::CaseCancelled { case_id, .. } => case_id,
+            | Self::CaseCancelled { case_id, .. } => Some(case_id),
+            Self::ChildEnded { parent_case_id, .. } => Some(parent_case_id),
+            Self::SeatBound { binding, .. } => match binding {
+                SeatBinding::Case { case_id } => Some(case_id),
+                SeatBinding::Scope { .. } | SeatBinding::All => None,
+            },
+            Self::SeatClosed { .. } | Self::RoleAvailabilityChanged { .. } => None,
         }
     }
 
@@ -321,8 +512,16 @@ impl Fact {
                 case_id,
                 protocol,
                 parent,
+                for_role,
+                scope,
+                origin,
                 data,
-            } => payload_case_opened(case_id, protocol, parent.as_ref(), data),
+            } => payload_case_opened(
+                case_id,
+                protocol,
+                (parent.as_ref(), for_role.as_ref(), scope.as_ref(), origin),
+                data,
+            ),
             Self::CheckObserved {
                 case_id,
                 check,
@@ -338,25 +537,30 @@ impl Fact {
                 visit,
             } => payload_step_taken(case_id, step, from, to, *visit),
             Self::CaseClosed { case_id, state } => {
-                let mut map = Map::new();
-                map.insert(
-                    "case_id".to_owned(),
-                    Value::String(case_id.as_str().to_owned()),
-                );
-                map.insert("state".to_owned(), Value::String(state.as_str().to_owned()));
-                Value::Object(map)
+                payload_pair("case_id", case_id.as_str(), "state", state.as_str())
             }
             Self::CaseCancelled { case_id, reason } => {
-                let mut map = Map::new();
-                map.insert(
-                    "case_id".to_owned(),
-                    Value::String(case_id.as_str().to_owned()),
-                );
-                map.insert("reason".to_owned(), Value::String(reason.clone()));
-                Value::Object(map)
+                payload_pair("case_id", case_id.as_str(), "reason", reason.as_str())
             }
+            Self::SeatBound { .. }
+            | Self::SeatClosed { .. }
+            | Self::RoleAvailabilityChanged { .. }
+            | Self::AnswerRecorded { .. }
+            | Self::AuthorizationRecorded { .. }
+            | Self::MessageRecorded { .. }
+            | Self::CaseDataRecorded { .. }
+            | Self::BoundLimitReached { .. }
+            | Self::BoundResolved { .. }
+            | Self::ChildEnded { .. } => encode_t5a_payload(self),
         }
     }
+}
+
+fn payload_pair(k1: &str, v1: &str, k2: &str, v2: &str) -> Value {
+    let mut map = Map::new();
+    map.insert(k1.to_owned(), Value::String(v1.to_owned()));
+    map.insert(k2.to_owned(), Value::String(v2.to_owned()));
+    Value::Object(map)
 }
 
 fn payload_step_taken(
@@ -378,10 +582,17 @@ fn payload_step_taken(
     Value::Object(map)
 }
 
+type OpenMeta<'a> = (
+    Option<&'a CaseId>,
+    Option<&'a RoleName>,
+    Option<&'a NonEmptyString>,
+    &'a OpenOrigin,
+);
+
 fn payload_case_opened(
     case_id: &CaseId,
     protocol: &ProtocolName,
-    parent: Option<&CaseId>,
+    (parent, for_role, scope, origin): OpenMeta<'_>,
     data: &DataMap,
 ) -> Value {
     let mut map = Map::new();
@@ -396,6 +607,24 @@ fn payload_case_opened(
     if let Some(p) = parent {
         map.insert("parent".to_owned(), Value::String(p.as_str().to_owned()));
     }
+    if let Some(r) = for_role {
+        map.insert("for_role".to_owned(), Value::String(r.as_str().to_owned()));
+    }
+    if let Some(s) = scope {
+        map.insert("scope".to_owned(), Value::String(s.as_str().to_owned()));
+    }
+    let origin_val = match origin {
+        OpenOrigin::External => json!({ "kind": "external" }),
+        OpenOrigin::ChildEffect {
+            parent_case_id,
+            parent_step,
+        } => json!({
+            "kind": "child-effect",
+            "parent_case_id": parent_case_id.as_str(),
+            "parent_step": parent_step.as_str(),
+        }),
+    };
+    map.insert("origin".to_owned(), origin_val);
     map.insert("data".to_owned(), data_map_to_value(data));
     Value::Object(map)
 }
@@ -464,7 +693,7 @@ impl StoredEntry {
         })?;
         let provenance = self.provenance.check()?;
         let fact = parse_fact(&self.kind, &self.payload)?;
-        if self.case_id.as_deref() != Some(fact.case_id().as_str()) {
+        if self.case_id.as_deref() != fact.case_id().map(CaseId::as_str) {
             return Err(TrailError::CaseIdMismatch);
         }
         Ok(Entry {
@@ -548,7 +777,7 @@ impl Entry {
             id: self.id.as_str().to_owned(),
             at_ms: self.at.as_i64(),
             spec_version: self.spec_version.as_str().to_owned(),
-            case_id: Some(self.fact.case_id().as_str().to_owned()),
+            case_id: self.fact.case_id().map(|id| id.as_str().to_owned()),
             provenance: self.provenance.to_stored(),
             kind: self.fact.kind_str().to_owned(),
             payload: self.fact.to_payload_value(),
@@ -556,14 +785,14 @@ impl Entry {
     }
 }
 
-fn malformed(kind: &str, message: impl Into<String>) -> TrailError {
+pub(super) fn malformed(kind: &str, message: impl Into<String>) -> TrailError {
     TrailError::MalformedPayload {
         kind: kind.to_owned(),
         message: message.into(),
     }
 }
 
-fn check_allowed_fields(
+pub(super) fn check_allowed_fields(
     obj: &Map<String, Value>,
     allowed: &[&str],
     kind: &str,
@@ -576,13 +805,33 @@ fn check_allowed_fields(
     Ok(())
 }
 
-fn req_str<'a>(obj: &'a Map<String, Value>, key: &str, kind: &str) -> Result<&'a str, TrailError> {
+pub(super) fn req_str<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+    kind: &str,
+) -> Result<&'a str, TrailError> {
     obj.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| malformed(kind, format!("missing string field {key}")))
 }
 
-fn req_data_map(obj: &Map<String, Value>, key: &str, kind: &str) -> Result<DataMap, TrailError> {
+pub(super) fn opt_str<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+    kind: &str,
+) -> Result<Option<&'a str>, TrailError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(malformed(kind, format!("{key} must be string or null"))),
+    }
+}
+
+pub(super) fn req_data_map(
+    obj: &Map<String, Value>,
+    key: &str,
+    kind: &str,
+) -> Result<DataMap, TrailError> {
     let map = obj
         .get(key)
         .and_then(Value::as_object)
@@ -600,31 +849,41 @@ fn parse_fact(kind: &str, payload: &Value) -> Result<Fact, TrailError> {
         "step-taken" => parse_step_taken(obj),
         "case-closed" => parse_case_closed(obj),
         "case-cancelled" => parse_case_cancelled(obj),
-        other => Err(TrailError::UnknownFactKind {
-            kind: other.to_owned(),
-        }),
+        other => parse_t5a_fact(other, obj),
     }
 }
 
 fn parse_case_opened(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
     const KIND: &str = "case-opened";
-    check_allowed_fields(obj, &["case_id", "protocol", "parent", "data"], KIND)?;
+    check_allowed_fields(
+        obj,
+        &[
+            "case_id", "protocol", "parent", "for_role", "scope", "origin", "data",
+        ],
+        KIND,
+    )?;
     let case_id = CaseId::new(req_str(obj, "case_id", KIND)?)
         .map_err(|err| malformed(KIND, err.to_string()))?;
     let protocol = ProtocolName::new(req_str(obj, "protocol", KIND)?)
         .map_err(|err| malformed(KIND, err.to_string()))?;
-    let parent = match obj.get("parent") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => {
-            Some(CaseId::new(s).map_err(|err| malformed(KIND, err.to_string()))?)
-        }
-        Some(_) => return Err(malformed(KIND, "parent must be string or null")),
-    };
+    let parent = opt_str(obj, "parent", KIND)?
+        .map(|s| CaseId::new(s).map_err(|err| malformed(KIND, err.to_string())))
+        .transpose()?;
+    let for_role = opt_str(obj, "for_role", KIND)?
+        .map(|s| RoleName::new(s).map_err(|err| malformed(KIND, err.to_string())))
+        .transpose()?;
+    let scope = opt_str(obj, "scope", KIND)?
+        .map(|s| NonEmptyString::new(s).map_err(|err| malformed(KIND, err.to_string())))
+        .transpose()?;
+    let origin = parse_open_origin(obj.get("origin"), parent.as_ref())?;
     let data = req_data_map(obj, "data", KIND)?;
     Ok(Fact::CaseOpened {
         case_id,
         protocol,
         parent,
+        for_role,
+        scope,
+        origin,
         data,
     })
 }
@@ -669,6 +928,7 @@ fn parse_step_taken(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
     let visit = obj
         .get("visit")
         .and_then(Value::as_u64)
+        .filter(|&v| v <= JsonInteger::MAX)
         .ok_or_else(|| malformed(KIND, "missing integer field visit"))?;
     Ok(Fact::StepTaken {
         case_id,
@@ -694,14 +954,9 @@ fn parse_case_cancelled(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
     check_allowed_fields(obj, &["case_id", "reason"], KIND)?;
     let case_id = CaseId::new(req_str(obj, "case_id", KIND)?)
         .map_err(|err| malformed(KIND, err.to_string()))?;
-    let reason = req_str(obj, "reason", KIND)?;
-    if reason.is_empty() {
-        return Err(malformed(KIND, "reason must not be empty"));
-    }
-    Ok(Fact::CaseCancelled {
-        case_id,
-        reason: reason.to_owned(),
-    })
+    let reason = NonEmptyString::new(req_str(obj, "reason", KIND)?)
+        .map_err(|err| malformed(KIND, err.to_string()))?;
+    Ok(Fact::CaseCancelled { case_id, reason })
 }
 
 pub trait TrailStore {
@@ -721,6 +976,7 @@ pub trait TrailStore {
 #[cfg(test)]
 mod tests {
     use super::{StoredEntry, StoredProvenance, TrailError};
+    use crate::protocol::CaseId;
     use serde_json::json;
 
     #[test]
@@ -742,7 +998,7 @@ mod tests {
         };
         let entry = valid.check().unwrap();
         assert_eq!(entry.id().as_str(), "f-000001");
-        assert_eq!(entry.fact().case_id().as_str(), "c-000001");
+        assert_eq!(entry.fact().case_id().map(CaseId::as_str), Some("c-000001"));
 
         let mut empty = entry.to_stored();
         empty.id = String::from("   ");

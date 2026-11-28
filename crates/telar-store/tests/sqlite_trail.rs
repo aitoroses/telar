@@ -8,7 +8,9 @@ mod tests {
         CasesHash, CheckId, DataMap, InstallationSpec, ProtocolName, StoredInstallationSpec,
         ValidatorRegistry,
     };
-    use telar_core::trail::{Entry, StoreError, StoredEntry, StoredProvenance, TrailStore};
+    use telar_core::trail::{
+        BoundResolution, Entry, StoreError, StoredEntry, StoredProvenance, TrailError, TrailStore,
+    };
     use telar_core::world::{GrantIssuer, ManualClock, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
     use telar_scratch::scratch;
@@ -230,5 +232,90 @@ mod tests {
             replay_from_store(&store2, &ValidatorRegistry::new()),
             Err(ReplayError::PinnedVersionMismatch { .. })
         ));
+    }
+
+    const BOUND_PARITY_JSON: &str =
+        include_str!("../../../docs/design/examples/bound-resolution-parity.json");
+    const T5A_TRAIL_LINES: &str = concat!(
+        "case-opened|c-1|{\"case_id\":\"c-1\",\"protocol\":\"release\",\"origin\":{\"kind\":\"external\"},\"data\":{\"version\":\"1\"}}\n",
+        "case-opened|c-2|{\"case_id\":\"c-2\",\"protocol\":\"release\",\"parent\":\"c-1\",\"for_role\":\"lead\",\"scope\":\"alpha\",\"origin\":{\"kind\":\"child-effect\",\"parent_case_id\":\"c-1\",\"parent_step\":\"spawn\"},\"data\":{\"version\":\"2\"}}\n",
+        "seat-bound|c-1|{\"seat_id\":\"s-1\",\"role\":\"lead\",\"binding\":{\"kind\":\"case\",\"case_id\":\"c-1\"}}\n",
+        "seat-bound|-|{\"seat_id\":\"s-2\",\"role\":\"lead\",\"binding\":{\"kind\":\"scope\",\"scope\":\"alpha\"}}\n",
+        "seat-bound|-|{\"seat_id\":\"s-3\",\"role\":\"owner\",\"binding\":{\"kind\":\"all\"}}\n",
+        "seat-closed|-|{\"seat_id\":\"s-2\"}\n",
+        "role-availability-changed|-|{\"role\":\"owner\",\"available\":false,\"reason\":\"away\"}\n",
+        "answer-recorded|c-1|{\"case_id\":\"c-1\",\"seat_id\":\"s-1\",\"role\":\"lead\",\"shape\":\"bound-resolution\",\"payload\":{\"_tag\":\"Hold\",\"rationale\":\"wait\"}}\n",
+        "authorization-recorded|c-1|{\"case_id\":\"c-1\",\"class\":\"money\",\"by_seat\":\"s-1\",\"by_role\":\"lead\",\"on_behalf_of\":\"owner\"}\n",
+        "message-recorded|c-1|{\"case_id\":\"c-1\",\"origin\":{\"kind\":\"direct-seat\",\"from_seat\":\"s-1\"},\"from_role\":\"lead\",\"to_role\":\"owner\",\"message_kind\":\"note\",\"payload\":{\"text\":\"hi\"},\"rendered\":\"hi\"}\n",
+        "message-recorded|c-1|{\"case_id\":\"c-1\",\"origin\":{\"kind\":\"step-effect\",\"step\":\"ask\"},\"to_role\":\"owner\",\"message_kind\":\"note\",\"payload\":{\"text\":\"yo\"},\"rendered\":\"yo\"}\n",
+        "case-data-recorded|c-1|{\"case_id\":\"c-1\",\"field\":\"log\",\"mode\":\"append\",\"value\":{\"ok\":true}}\n",
+        "bound-limit-reached|c-1|{\"case_id\":\"c-1\",\"bound\":{\"kind\":\"shared\",\"name\":\"exchanges\"},\"step\":\"talk\",\"limit\":2,\"owner_role\":\"lead\"}\n",
+        "bound-resolved|c-1|{\"case_id\":\"c-1\",\"bound\":{\"kind\":\"inline\",\"step\":\"talk\"},\"step\":\"talk\",\"resolution\":\"hold\",\"note\":\"keep open\"}\n",
+        "check-observed|c-1|{\"case_id\":\"c-1\",\"check\":\"release.ci-green\",\"args\":{\"version\":\"1\"},\"ok\":true}\n",
+        "step-taken|c-1|{\"case_id\":\"c-1\",\"step\":\"verify-ci\",\"from\":\"boarded\",\"to\":\"verified\",\"visit\":1}\n",
+        "case-closed|c-1|{\"case_id\":\"c-1\",\"state\":\"released\"}\n",
+        "case-cancelled|c-2|{\"case_id\":\"c-2\",\"reason\":\"stopped\"}\n",
+        "child-ended|c-1|{\"parent_case_id\":\"c-1\",\"child_case_id\":\"c-2\",\"protocol\":\"release\",\"outcome\":\"cancelled\"}\n",
+    );
+
+    #[test]
+    fn t5a_all_fact_variants_round_trip_and_bound_parity() {
+        let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
+        let (hash, cases_json) = (
+            spec.cases().cases_hash(),
+            spec.cases().canonical_cases_json(),
+        );
+        let mut store = SqliteTrailStore::open_in_memory().unwrap();
+        store
+            .put_spec_artifact(hash, cases_json, TimestampMs::new(1))
+            .unwrap();
+        let prov = StoredProvenance {
+            source: "engine".into(),
+            r#ref: None,
+            method: "test".into(),
+        };
+        let checked: Vec<Entry> = T5A_TRAIL_LINES
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                let mut p = line.splitn(3, '|');
+                let (k, c, raw) = (p.next().unwrap(), p.next().unwrap(), p.next().unwrap());
+                StoredEntry {
+                    seq: None,
+                    batch_id: "b-1".into(),
+                    id: format!("f-{i:06}"),
+                    at_ms: 10,
+                    spec_version: hash.as_str().into(),
+                    case_id: (c != "-").then(|| c.into()),
+                    provenance: prov.clone(),
+                    kind: k.into(),
+                    payload: serde_json::from_str(raw).unwrap(),
+                }
+                .check()
+                .unwrap()
+            })
+            .collect();
+        store.append_batch(&checked).unwrap();
+        let reloaded = store.read_all().unwrap();
+        assert_eq!(reloaded.len(), checked.len());
+        for (orig, raw) in checked.iter().zip(reloaded) {
+            assert_eq!(raw.check().unwrap().fact(), orig.fact());
+        }
+        let mut bad = checked[5].to_stored();
+        bad.case_id = Some("c-1".into());
+        assert_eq!(bad.check().unwrap_err(), TrailError::CaseIdMismatch);
+    }
+
+    #[test]
+    fn t5a_bound_resolution_parity() {
+        let doc: Value = serde_json::from_str(BOUND_PARITY_JSON).unwrap();
+        for item in doc["valid"].as_array().unwrap() {
+            let parsed = BoundResolution::from_value(&item["payload"]).unwrap();
+            assert_eq!(parsed.kind().as_str(), item["expectedKind"]);
+            assert_eq!(parsed.note().as_str(), item["expectedNote"]);
+        }
+        for item in doc["invalid"].as_array().unwrap() {
+            assert!(BoundResolution::from_value(&item["payload"]).is_err());
+        }
     }
 }
