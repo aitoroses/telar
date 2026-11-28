@@ -6,7 +6,7 @@ mod tests {
     use telar_core::case::{CasePhase, CheckOutcome, Engine, ReplayError, replay_from_store};
     use telar_core::protocol::{
         CasesHash, CheckId, DataMap, InstallationSpec, ProtocolName, StoredInstallationSpec,
-        ValidatorRegistry,
+        ValidatorRegistry, parse_exact_json,
     };
     use telar_core::trail::{Entry, StoreError, StoredEntry, StoredProvenance, TrailStore};
     use telar_core::world::{GrantIssuer, ManualClock, PowerKind, TimestampMs};
@@ -171,7 +171,10 @@ mod tests {
                 method: String::from("cancel"),
             },
             kind: String::from("case-cancelled"),
-            payload: json!({ "case_id": case_id, "reason": "cross-version" }),
+            payload: parse_exact_json(&format!(
+                r#"{{"case_id":"{case_id}","reason":"cross-version"}}"#
+            ))
+            .unwrap(),
         }
         .check()
         .unwrap()
@@ -230,5 +233,52 @@ mod tests {
             replay_from_store(&store2, &ValidatorRegistry::new()),
             Err(ReplayError::PinnedVersionMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn f1_t2_sqlite_replay_rejects_near_integer_visit_and_accepts_integral_float() {
+        let dir = scratch("store-exact-visit").unwrap();
+        let files = files_power_for(&dir);
+        let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
+        let store = SqliteTrailStore::open_granted(files.open_sqlite("v.sqlite").unwrap()).unwrap();
+        let mut engine = Engine::new(
+            spec,
+            store,
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+        )
+        .unwrap();
+        let ver = dm(&[("version", json!("1.0.0"))]);
+        engine
+            .open_case(&ProtocolName::new("release").unwrap(), ver.clone())
+            .unwrap();
+        engine
+            .observe_check(
+                &CheckId::new("release.ci-green").unwrap(),
+                &ver,
+                CheckOutcome::Passed,
+                None,
+            )
+            .unwrap();
+        drop(engine);
+
+        let sql = |from: &str, to: &str| {
+            let raw = Connection::open(dir.join("v.sqlite")).unwrap();
+            raw.execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS facts_no_update; UPDATE facts SET payload = replace(payload, '{from}', '{to}') WHERE kind = 'step-taken';"
+            ))
+            .unwrap();
+        };
+        let replay = || {
+            let ro = files.open_existing_sqlite("v.sqlite").unwrap();
+            replay_from_store(
+                &SqliteTrailStore::open_existing_granted(ro).unwrap(),
+                &ValidatorRegistry::new(),
+            )
+        };
+        sql(r#""visit":1"#, r#""visit":0.99999999999999999"#);
+        assert!(replay().is_err());
+        sql(r#""visit":0.99999999999999999"#, r#""visit":1.0"#);
+        assert!(replay().is_ok());
     }
 }

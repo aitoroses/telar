@@ -10,7 +10,8 @@ mod spec;
 pub use self::admit::spec_schema_value;
 pub use self::ids::{
     ActionId, CaseId, CasesHash, CheckId, ClassName, HashError, IdError, MessageKindName,
-    ProtocolName, RoleName, RosterHash, SchemaName, SpecHash, StateName, StepName, is_identifier,
+    Namespace, NamespacedName, ProtocolName, RoleName, RosterHash, SchemaName, Sha256Hex, SpecHash,
+    StateName, StepName, is_identifier,
 };
 pub use self::jcs::{
     CanonicalError, ExactJson, JsonNumber, StrictJsonError, canonicalize_json, parse_exact_json,

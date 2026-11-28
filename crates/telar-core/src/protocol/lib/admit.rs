@@ -1,6 +1,6 @@
 use super::admit_wire::{RawSpec, convert_raw_spec};
 use super::ids::{CasesHash, RosterHash, SpecHash};
-use super::jcs::{ExactJson, canonicalize_json, parse_exact_json, parse_strict_json, sha256_hex};
+use super::jcs::{ExactJson, canonicalize_json, parse_exact_json, sha256_hex};
 use super::json_schema::validate_json_schema;
 use super::spec::{CasesSpec, InstallationSpec, SpecProblem, SpecProblemKind, SpecVersion};
 use serde_json::{Map, Value};
@@ -8,13 +8,13 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 const SPEC_SCHEMA_JSON: &str = include_str!("../../../../../docs/design/telar.spec.v1.schema.json");
-static SPEC_SCHEMA: OnceLock<Value> = OnceLock::new();
+static SPEC_SCHEMA: OnceLock<ExactJson> = OnceLock::new();
 
-pub fn spec_schema_value() -> Result<&'static Value, String> {
+pub fn spec_schema_value() -> Result<&'static ExactJson, String> {
     if let Some(val) = SPEC_SCHEMA.get() {
         return Ok(val);
     }
-    let parsed = parse_strict_json(SPEC_SCHEMA_JSON).map_err(|err| err.to_string())?;
+    let parsed = parse_exact_json(SPEC_SCHEMA_JSON).map_err(|err| err.to_string())?;
     Ok(SPEC_SCHEMA.get_or_init(|| parsed))
 }
 

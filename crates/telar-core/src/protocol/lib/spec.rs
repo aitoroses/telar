@@ -8,7 +8,6 @@ use super::json_schema::JsonInteger;
 use super::schema::TypeSchema;
 use crate::seat::ViewPolicy;
 use core::fmt;
-use core::num::NonZeroU64;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -236,25 +235,28 @@ pub enum EffectSpec {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct BoundLimit(NonZeroU64);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoundLimit(JsonInteger);
 
 impl BoundLimit {
     #[must_use]
     pub fn new(value: u64) -> Option<Self> {
-        (value <= JsonInteger::MAX)
-            .then(|| NonZeroU64::new(value).map(Self))
-            .flatten()
+        JsonInteger::from_u64(value).and_then(Self::from_json_integer)
     }
 
     #[must_use]
     pub fn from_json_integer(value: JsonInteger) -> Option<Self> {
-        value.to_u64().and_then(Self::new)
+        value.is_positive().then_some(Self(value))
+    }
+
+    #[must_use]
+    pub const fn as_json_integer(self) -> JsonInteger {
+        self.0
     }
 
     #[must_use]
     pub const fn get(self) -> u64 {
-        self.0.get()
+        self.0.as_i64().unsigned_abs()
     }
 }
 
