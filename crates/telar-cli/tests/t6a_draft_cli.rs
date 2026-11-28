@@ -375,4 +375,56 @@ mod tests {
             String::from_utf8_lossy(&out.stdout)
         );
     }
+
+    #[test]
+    fn check_and_answer_give_the_same_refusal_for_a_variant_the_debt_cannot_pay() {
+        let dir = scratch("t6a-cli-unpayable").unwrap();
+        let mut scenario = scenario_json("");
+        let p = &mut scenario["spec"]["protocols"]["p"];
+        let finish = p["steps"][0].clone();
+        let (mut merge, mut defer) = (finish.clone(), finish.clone());
+        merge["name"] = json!("merge");
+        merge["needs"][0]["variants"] = json!(["Merge"]);
+        defer["name"] = json!("defer");
+        defer["needs"][0]["variants"] = json!(["Defer"]);
+        defer["needs"].as_array_mut().unwrap().push(json!(
+            { "kind": "children", "protocol": "child", "condition": "ended", "allowEmpty": false }
+        ));
+        p["children"] = json!(["child"]);
+        p["steps"] = json!([merge, defer]);
+        scenario["spec"]["protocols"]["child"] = json!({
+            "states": ["open", "done"], "start": "open", "final": ["done"], "data": "d",
+            "children": [], "steps": [finish]
+        });
+        let trail = seed_trail(&dir, &scenario, None);
+        let draft_path = dir.join("draft.json");
+        let out = telar_bin()
+            .args(["draft", "--trail"])
+            .arg(&trail)
+            .args(["--seat", "s-000001", "--case", "c-000001", "--out"])
+            .arg(&draft_path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        write_answer(
+            &draft_path,
+            json!({ "_tag": "Defer", "reason": "Wait for a child." }),
+        );
+        let check = run_file_cmd("check", &trail, &draft_path, &[]);
+        let answer = run_file_cmd("answer", &trail, &draft_path, &[]);
+        let first_line = |o: &Output| {
+            String::from_utf8_lossy(&o.stderr)
+                .lines()
+                .next()
+                .map(str::to_owned)
+        };
+        assert_eq!(check.status.code(), Some(1));
+        assert_eq!(answer.status.code(), Some(1));
+        assert!(first_line(&check).unwrap().starts_with("UNSATISFIED_NEED"));
+        assert_eq!(first_line(&check), first_line(&answer));
+    }
 }

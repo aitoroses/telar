@@ -443,34 +443,26 @@ pub(super) fn cmd_check_draft<O: Write, E: Write>(
     args: &DraftFileArgs,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let mut opened = match open_trail(&args.trail, TrailMode::ReadOnly, &args.plugins) {
-        Ok(o) => o,
-        Err(msg) => return fail_err(streams.err, &msg),
-    };
-    let outcome = admit_draft(&args.file, &mut opened);
-    close_plugin(opened.plugin, streams.err)?;
-    match outcome {
-        Ok((_, Ok(_))) => {
-            writeln!(streams.out, "{{\"ok\":true,\"fields\":[]}}")?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Ok((_, Err(problems))) => {
-            writeln!(streams.out, "{}", format_field_problems_json(&problems))?;
-            Ok(ExitCode::from(1))
-        }
-        Err(msg) => fail_err(streams.err, &msg),
-    }
+    run_draft_file(args, streams, TrailMode::ReadOnly)
 }
 
 pub(super) fn cmd_answer<O: Write, E: Write>(
     args: &DraftFileArgs,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let mut opened = match open_trail(&args.trail, TrailMode::ReadWrite, &args.plugins) {
+    run_draft_file(args, streams, TrailMode::ReadWrite)
+}
+
+fn run_draft_file<O: Write, E: Write>(
+    args: &DraftFileArgs,
+    streams: &mut Streams<'_, O, E>,
+    mode: TrailMode,
+) -> io::Result<ExitCode> {
+    let mut opened = match open_trail(&args.trail, mode, &args.plugins) {
         Ok(o) => o,
         Err(msg) => return fail_err(streams.err, &msg),
     };
-    let outcome = execute_answer(&args.file, &mut opened);
+    let outcome = stage_draft(&args.file, &mut opened, mode);
     close_plugin(opened.plugin, streams.err)?;
     match outcome {
         Ok(Ok(summary)) => {
@@ -485,25 +477,31 @@ pub(super) fn cmd_answer<O: Write, E: Write>(
     }
 }
 
-fn execute_answer(
+fn stage_draft(
     file: &str,
     opened: &mut OpenedTrail,
+    mode: TrailMode,
 ) -> Result<Result<String, FieldProblems>, String> {
     let (raw, admitted) = admit_draft(file, opened)?;
     let admitted = match admitted {
         Ok(admitted) => admitted,
         Err(problems) => return Ok(Err(problems)),
     };
-    let entries = opened
-        .engine
-        .submit_answer(&raw.seat_id, admitted)
-        .map_err(|e| engine_err(&e))?;
-    Ok(Ok(format!(
-        "ANSWER_RECORDED {} {} ({} entries)",
-        raw.case_id,
-        raw.seat_id,
-        entries.len()
-    )))
+    let staged = match mode {
+        TrailMode::ReadOnly => opened.engine.rehearse_answer(&raw.seat_id, admitted),
+        TrailMode::ReadWrite => opened.engine.submit_answer(&raw.seat_id, admitted),
+    };
+    match (staged, mode) {
+        (Ok(_), TrailMode::ReadOnly) => Ok(Ok(String::from("{\"ok\":true,\"fields\":[]}"))),
+        (Ok(entries), TrailMode::ReadWrite) => Ok(Ok(format!(
+            "ANSWER_RECORDED {} {} ({} entries)",
+            raw.case_id,
+            raw.seat_id,
+            entries.len()
+        ))),
+        (Err(EngineError::InvalidAnswerShape { problems }), _) => Ok(Err(problems)),
+        (Err(err), _) => Err(engine_err(&err)),
+    }
 }
 
 fn fail_err(err: &mut impl Write, msg: &str) -> io::Result<ExitCode> {
