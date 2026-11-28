@@ -261,7 +261,7 @@ fn attach_send_gate(
     engine: &mut Engine<SqliteTrailStore, ManualClock>,
     plugins: Option<&PluginSet<'_>>,
 ) -> Result<Option<StdioSendGate>, ScenarioOutcome> {
-    let Some(send_hook) = engine.spec().cases().hooks().send.clone() else {
+    let Some(send_hook) = engine.cases_spec().hooks().send.clone() else {
         return Ok(None);
     };
     let set = plugins.ok_or_else(|| ScenarioOutcome::Failed {

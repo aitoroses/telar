@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://telar.dev/schemas/telar.draft.v1.schema.json",
+  "title": "telar.draft/1",
+  "description": "Draft file written by telar draft and admitted by telar check and telar answer.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "debt", "instructions", "answer"],
+  "properties": {
+    "format": { "const": "telar.draft/1" },
+    "debt": { "$ref": "#/$defs/debt" },
+    "instructions": { "$ref": "#/$defs/instructions" },
+    "answer": { "type": "object" }
+  },
+  "$defs": {
+    "nonEmptyString": { "type": "string", "minLength": 1 },
+    "debt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["case", "seat", "role", "shape", "variants"],
+      "properties": {
+        "case": { "$ref": "#/$defs/nonEmptyString" },
+        "seat": { "$ref": "#/$defs/nonEmptyString" },
+        "role": { "$ref": "#/$defs/nonEmptyString" },
+        "shape": { "$ref": "#/$defs/nonEmptyString" },
+        "variants": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "nonEmpty": { "type": "boolean" },
+        "maxLength": { "type": "integer", "minimum": 1 },
+        "integer": { "type": "boolean" },
+        "min": { "type": "string" },
+        "max": { "type": "string" },
+        "exclusiveMin": { "type": "string" },
+        "exclusiveMax": { "type": "string" },
+        "enumValues": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "validator": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
+    "fieldInstruction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "kind", "required", "examples", "limits"],
+      "properties": {
+        "path": { "type": "string" },
+        "kind": { "$ref": "#/$defs/nonEmptyString" },
+        "required": { "type": "boolean" },
+        "description": { "$ref": "#/$defs/nonEmptyString" },
+        "examples": { "type": "array" },
+        "limits": { "$ref": "#/$defs/limits" },
+        "audience": { "enum": ["person", "agent"] }
+      }
+    },
+    "instructions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["shape", "variants", "fields"],
+      "properties": {
+        "shape": { "$ref": "#/$defs/nonEmptyString" },
+        "variants": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        },
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/fieldInstruction" }
+        }
+      }
+    }
+  }
+}

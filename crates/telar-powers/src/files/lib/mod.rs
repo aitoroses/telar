@@ -82,6 +82,16 @@ impl FilesPower {
         })
     }
 
+    pub fn write_string(&self, relative_path: &str, content: &str) -> Result<(), FilesError> {
+        let canonical_root = canonical_root_dir(&self.root)?;
+        let rel = parse_relative_path(relative_path)?;
+        let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
+        reject_if_symlink(&target)?;
+        fs::write(&target, content).map_err(|err| FilesError::Io {
+            message: err.to_string(),
+        })
+    }
+
     pub fn expand_scenario_paths(&self, relative_path: &str) -> Result<Vec<String>, FilesError> {
         let canonical_root = canonical_root_dir(&self.root)?;
         let (target, rel_prefix) = resolve_entry_under_root(&canonical_root, relative_path)?;
@@ -115,6 +125,21 @@ impl FilesPower {
     }
 
     pub fn open_existing_sqlite(&self, relative_path: &str) -> Result<GrantedSqlite, FilesError> {
+        let candidate = self.validate_existing_sqlite_target(relative_path)?;
+        let conn = open_guarded_ro_connection(&candidate)?;
+        Ok(GrantedSqlite { conn })
+    }
+
+    pub fn open_existing_sqlite_rw(
+        &self,
+        relative_path: &str,
+    ) -> Result<GrantedSqlite, FilesError> {
+        let candidate = self.validate_existing_sqlite_target(relative_path)?;
+        let conn = open_guarded_existing_rw_connection(&candidate)?;
+        Ok(GrantedSqlite { conn })
+    }
+
+    fn validate_existing_sqlite_target(&self, relative_path: &str) -> Result<PathBuf, FilesError> {
         let canonical_root = canonical_root_dir(&self.root)?;
         let rel = parse_relative_path(relative_path)?;
         let candidate = walk_existing_without_symlinks(&canonical_root, &rel)?;
@@ -145,8 +170,7 @@ impl FilesPower {
             });
         }
         check_sqlite_and_sidecars(&candidate)?;
-        let conn = open_guarded_ro_connection(&candidate)?;
-        Ok(GrantedSqlite { conn })
+        Ok(candidate)
     }
 }
 
@@ -352,6 +376,20 @@ fn open_guarded_ro_connection(target: &Path) -> Result<Connection, FilesError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let mut conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
     harden_connection(&mut conn)?;
+    Ok(conn)
+}
+
+fn open_guarded_existing_rw_connection(target: &Path) -> Result<Connection, FilesError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let mut conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
+    harden_connection(&mut conn)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = FULL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA recursive_triggers = ON;",
+    )
+    .map_err(|err| sqlite_err(&err))?;
     Ok(conn)
 }
 

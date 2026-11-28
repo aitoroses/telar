@@ -6,8 +6,8 @@ use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_t
 use super::reducer::has_open_children;
 use super::{
     AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome, ReplayError,
-    WorldReducer, apply_entry_to_table, case_listens_for_check, find_enabled_step,
-    validate_check_observation,
+    WorldReducer, apply_entry_to_table, case_listens_for_check, check_and_verify_batches,
+    find_enabled_step, load_replay_artifacts, validate_check_observation,
 };
 use crate::protocol::{
     BoundLimit, CaseId, CasesSpec, CheckId, DataMap, FieldProblems, InstallationSpec,
@@ -176,7 +176,7 @@ struct NextStep {
 }
 
 pub struct Engine<S: TrailStore, C: Clock> {
-    spec: InstallationSpec,
+    cases: CasesSpec,
     store: S,
     clock: C,
     validators: ValidatorRegistry,
@@ -192,7 +192,7 @@ pub struct Engine<S: TrailStore, C: Clock> {
 impl<S: TrailStore + fmt::Debug, C: Clock + fmt::Debug> fmt::Debug for Engine<S, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Engine")
-            .field("spec", &self.spec)
+            .field("cases", &self.cases)
             .field("store", &self.store)
             .field("clock", &self.clock)
             .field("validators", &self.validators)
@@ -214,15 +214,12 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         validators: ValidatorRegistry,
     ) -> Result<Self, EngineError> {
         let now = clock.now_utc_ms();
-        store.put_spec_artifact(
-            spec.cases().cases_hash(),
-            spec.cases().canonical_cases_json(),
-            now,
-        )?;
+        let cases = spec.into_cases();
+        store.put_spec_artifact(cases.cases_hash(), cases.canonical_cases_json(), now)?;
         let mut reducer = WorldReducer::new();
-        reducer.register_artifact(spec.cases().clone());
+        reducer.register_artifact(cases.clone());
         Ok(Self {
-            spec,
+            cases,
             store,
             clock,
             validators,
@@ -233,6 +230,44 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             next_batch: 1,
             next_fact: 1,
             next_hook_step: 0,
+        })
+    }
+
+    pub fn open_existing(
+        store: S,
+        clock: C,
+        validators: ValidatorRegistry,
+    ) -> Result<Self, EngineError> {
+        let mut reducer = WorldReducer::new();
+        load_replay_artifacts(&store, &mut reducer)?;
+        let entries = check_and_verify_batches(store.read_all()?)?;
+        let mut active_batch: Option<&BatchId> = None;
+        for entry in &entries {
+            if let Some(prev) = active_batch
+                && prev != entry.batch_id()
+            {
+                reducer.verify_batch_complete(prev)?;
+            }
+            active_batch = Some(entry.batch_id());
+            reducer.apply_entry(entry, &validators)?;
+        }
+        if let Some(last) = active_batch {
+            reducer.verify_batch_complete(last)?;
+        }
+        let cases = active_cases_spec(&reducer, &entries)?;
+        let counters = compute_next_counters(&entries);
+        Ok(Self {
+            cases,
+            store,
+            clock,
+            validators,
+            send_gate: Box::new(AllowAll),
+            reducer,
+            next_case: counters.case,
+            next_seat: counters.seat,
+            next_batch: counters.batch,
+            next_fact: counters.fact,
+            next_hook_step: counters.hook_step,
         })
     }
 
@@ -318,7 +353,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     ) -> Result<Entry, EngineError> {
         let provenance = Provenance::new("engine", provenance_ref, "extension-observed")
             .map_err(ReplayError::InvalidTrailEntry)?;
-        let spec_hash = self.spec.cases().cases_hash();
+        let spec_hash = self.cases.cases_hash();
         self.reducer
             .check_extension_observation(spec_hash, &observation)?;
         let entry = Entry::from_engine(
@@ -364,17 +399,14 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     pub fn open_case_with(&mut self, req: OpenCaseRequest) -> Result<OpenedCase, EngineError> {
         let proto = self.validate_open_request(&req)?;
-        let admitted =
-            admit_external_open_data(proto, req.data, self.spec.cases(), &self.validators)
-                .map_err(|err| match err {
-                    OpenDataProblem::ForbiddenField(field) => {
-                        EngineError::ForbiddenInitialField { field }
-                    }
-                    OpenDataProblem::InvalidData(message) => {
-                        EngineError::InvalidCaseData { message }
-                    }
-                })?
-                .into_inner();
+        let admitted = admit_external_open_data(proto, req.data, &self.cases, &self.validators)
+            .map_err(|err| match err {
+                OpenDataProblem::ForbiddenField(field) => {
+                    EngineError::ForbiddenInitialField { field }
+                }
+                OpenDataProblem::InvalidData(message) => EngineError::InvalidCaseData { message },
+            })?
+            .into_inner();
         let mut staged = self.begin_batch();
         let case_id = CaseId::from_counter(staged.next_case);
         staged.next_case = staged.next_case.saturating_add(1);
@@ -394,7 +426,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     fn validate_open_request(&self, req: &OpenCaseRequest) -> Result<&ProtocolSpec, EngineError> {
-        let Some(proto) = self.spec.cases().protocols().get(&req.protocol) else {
+        let Some(proto) = self.cases.protocols().get(&req.protocol) else {
             return Err(EngineError::UnknownProtocol {
                 protocol: req.protocol.as_str().to_owned(),
             });
@@ -411,8 +443,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                 });
             }
             let allowed = self
-                .spec
-                .cases()
+                .cases
                 .protocols()
                 .get(&prec.snapshot.protocol)
                 .is_some_and(|pp| pp.children.contains(&req.protocol));
@@ -426,7 +457,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             }
         }
         if let Some(role) = &req.for_role
-            && !self.spec.cases().roles().contains_key(role)
+            && !self.cases.roles().contains_key(role)
         {
             return Err(EngineError::UnknownRole {
                 role: role.as_str().to_owned(),
@@ -448,7 +479,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             });
         }
         let validated =
-            ValidatedSeatBinding::new(&role, binding, self.spec.cases()).map_err(|e| match e {
+            ValidatedSeatBinding::new(&role, binding, &self.cases).map_err(|e| match e {
                 SeatError::UnknownRole { role } => EngineError::UnknownRole { role },
                 SeatError::AllBindingRequiresAllView { .. } | SeatError::InvalidId { .. } => {
                     EngineError::InvalidSeatBinding {
@@ -500,7 +531,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         availability: RoleAvailability,
         reason: Option<NonEmptyString>,
     ) -> Result<Vec<Entry>, EngineError> {
-        if !self.spec.cases().roles().contains_key(&role) {
+        if !self.cases.roles().contains_key(&role) {
             return Err(EngineError::UnknownRole {
                 role: role.as_str().to_owned(),
             });
@@ -522,8 +553,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         outcome: CheckOutcome,
         hint: Option<&str>,
     ) -> Result<Vec<Entry>, EngineError> {
-        validate_check_observation(self.spec.cases(), check, args, &self.validators).map_err(
-            |err| match err {
+        validate_check_observation(&self.cases, check, args, &self.validators).map_err(|err| {
+            match err {
                 CheckArgProblem::UnknownCheck => EngineError::UnknownCheck {
                     check: check.as_str().to_owned(),
                 },
@@ -531,8 +562,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                     check: check.as_str().to_owned(),
                     message,
                 },
-            },
-        )?;
+            }
+        })?;
         let matching_cases = self.find_listening_cases(check, args);
         if matching_cases.is_empty() {
             return Ok(Vec::new());
@@ -604,8 +635,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     #[must_use]
-    pub const fn spec(&self) -> &InstallationSpec {
-        &self.spec
+    pub const fn cases_spec(&self) -> &CasesSpec {
+        &self.cases
     }
 
     pub fn send_message(&mut self, req: SendMessageRequest) -> Result<Vec<Entry>, EngineError> {
@@ -617,7 +648,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     pub(super) const fn spec_cases(&self) -> &CasesSpec {
-        self.spec.cases()
+        &self.cases
     }
 
     pub(super) const fn reducer(&self) -> &WorldReducer {
@@ -794,7 +825,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         let entry = Entry::from_engine(
             (staged.batch_id.clone(), id),
             staged.at,
-            self.spec.cases().cases_hash().clone(),
+            self.cases.cases_hash().clone(),
             Provenance::engine(method),
             fact,
         );
@@ -813,7 +844,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         staged: &mut StagedBatch,
         input: &SendInput,
     ) -> Result<SendVerdict, EngineError> {
-        let Some(send_hook) = self.spec.cases().hooks().send.clone() else {
+        let Some(send_hook) = self.cases.hooks().send.clone() else {
             return Ok(SendVerdict::Allow);
         };
         let verdict = self
@@ -999,4 +1030,80 @@ fn open_child_effect_to_fact(effect: PendingEffect, next_case: &mut u64) -> (&'s
         );
     }
     pending_effect_to_fact(effect, next_case)
+}
+
+struct NextCounters {
+    case: u64,
+    seat: u64,
+    batch: u64,
+    fact: u64,
+    hook_step: u64,
+}
+
+fn active_cases_spec(reducer: &WorldReducer, entries: &[Entry]) -> Result<CasesSpec, EngineError> {
+    let chosen = entries
+        .last()
+        .and_then(|e| reducer.artifacts().get(e.spec_version()))
+        .or_else(|| reducer.artifacts().values().next());
+    chosen.cloned().ok_or_else(|| {
+        EngineError::Replay(ReplayError::MissingSpecArtifact {
+            cases_hash: String::from("<none>"),
+        })
+    })
+}
+
+fn parse_prefixed_counter(raw: &str, prefix: &str) -> Option<u64> {
+    raw.strip_prefix(prefix)?.parse::<u64>().ok()
+}
+
+fn compute_next_counters(entries: &[Entry]) -> NextCounters {
+    let mut next = NextCounters {
+        case: 1,
+        seat: 1,
+        batch: 1,
+        fact: 1,
+        hook_step: 0,
+    };
+    for entry in entries {
+        if let Some(n) = parse_prefixed_counter(entry.batch_id().as_str(), "b-") {
+            next.batch = next.batch.max(n.saturating_add(1));
+        }
+        if let Some(n) = parse_prefixed_counter(entry.id().as_str(), "f-") {
+            next.fact = next.fact.max(n.saturating_add(1));
+        }
+        match entry.fact() {
+            Fact::CaseOpened { case_id, .. } => {
+                if let Some(n) = parse_prefixed_counter(case_id.as_str(), "c-") {
+                    next.case = next.case.max(n.saturating_add(1));
+                }
+            }
+            Fact::SeatBound { seat_id, .. } => {
+                if let Some(n) = parse_prefixed_counter(seat_id.as_str(), "s-") {
+                    next.seat = next.seat.max(n.saturating_add(1));
+                }
+            }
+            Fact::ExtensionObserved(obs) if matches!(obs.point(), ExtensionPoint::Hook(_)) => {
+                next.hook_step = next
+                    .hook_step
+                    .max(obs.step_index().as_u64().saturating_add(1));
+            }
+            Fact::CaseClosed { .. }
+            | Fact::CaseCancelled { .. }
+            | Fact::CheckObserved { .. }
+            | Fact::StepTaken { .. }
+            | Fact::SeatClosed { .. }
+            | Fact::RoleAvailabilityChanged { .. }
+            | Fact::AnswerRecorded { .. }
+            | Fact::AuthorizationRecorded { .. }
+            | Fact::MessageRecorded { .. }
+            | Fact::MessageDelivered(_)
+            | Fact::MessageWithheld { .. }
+            | Fact::CaseDataRecorded { .. }
+            | Fact::BoundLimitReached { .. }
+            | Fact::BoundResolved { .. }
+            | Fact::ChildEnded { .. }
+            | Fact::ExtensionObserved(_) => {}
+        }
+    }
+    next
 }

@@ -192,7 +192,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(bad, EngineError::InvalidAnswerShape { .. }));
         let admitted = check_answer(
-            eng.spec().cases(),
+            eng.cases_spec(),
             &open_debt,
             &dm(&[("_tag", r#""Note""#), ("text", r#""clean""#)]),
             eng.validators(),
@@ -206,5 +206,45 @@ mod tests {
                 .get(&cid),
             eng.snapshot(&cid)
         );
+    }
+
+    #[test]
+    fn open_existing_reconstructs_state_and_submits_answer() {
+        let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
+        let mut eng = Engine::new(
+            spec,
+            TestStore::default(),
+            ManualClock::new(TimestampMs::new(10)),
+            reg(),
+        )
+        .unwrap();
+        let cid = eng
+            .open_case(&ProtocolName::new("p").unwrap(), DataMap::new())
+            .unwrap()
+            .case_id;
+        let sid = eng
+            .bind_seat(RoleName::new("actor").unwrap(), SeatBinding::All)
+            .unwrap()
+            .seat_id;
+        let cloned_store = TestStore {
+            artifacts: eng.store().artifacts.clone(),
+            entries: eng.store().entries.clone(),
+        };
+        let mut reopened =
+            Engine::open_existing(cloned_store, ManualClock::new(TimestampMs::new(20)), reg())
+                .unwrap();
+        let open_debt = reopened.seat_debts(&sid).into_iter().next().unwrap();
+        let inst = answer_instructions(reopened.cases_spec(), &open_debt);
+        assert!(inst.to_json_value().get("fields").is_some());
+        let admitted = check_answer(
+            reopened.cases_spec(),
+            &open_debt,
+            &dm(&[("_tag", r#""Note""#), ("text", r#""clean""#)]),
+            reopened.validators(),
+        )
+        .unwrap();
+        reopened.submit_admitted_answer(&sid, admitted).unwrap();
+        let replayed = replay_from_store(reopened.store(), reopened.validators()).unwrap();
+        assert_eq!(replayed.cases().get(&cid), reopened.snapshot(&cid));
     }
 }
