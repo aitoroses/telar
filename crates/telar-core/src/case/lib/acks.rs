@@ -1,14 +1,17 @@
 use super::computed::evaluate_step_computed;
 use super::delivery::{AckStatus, RecordedMessage, queue_message_deliveries};
+use super::effects::{PendingEffect, admit_child_open_data};
 use super::engine::{EngineError, HookGate, StagedBatch, Stager, parse_prefixed_counter};
 use super::engine_ops::{
     AnswerFacts, admitted_step, check_receipt_case_and_seat, parse_bound_resolution,
     stage_answer_step, stage_bound_answer, stage_direct_message,
 };
-use super::{CaseSnapshot, CaseTable, ReplayError, WorldReducer, recorded_answers};
+use super::reducer::map_open_data_problem;
+use super::{CaseSnapshot, CaseTable, ReplayError, WorldReducer, proto_for, recorded_answers};
 use crate::protocol::{
-    AckDecl, CaseId, CasesHash, CasesSpec, DataMap, JsonInteger, MissAction, NamespacedName,
-    NonEmptyString, RoleName, ValidatorRegistry,
+    AckDecl, Attempt, CaseId, CasesHash, CasesSpec, DataMap, DurationMs, ExactJson, JsonInteger,
+    MessageField, MissAction, MissArg, MissPolicy, NamespacedName, NonEmptyString, ProtocolSpec,
+    RoleName, ValidatorRegistry,
 };
 use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint, Fact,
@@ -35,20 +38,32 @@ fn ack_of<'a>(
     Some(spec.effective_ack(snap.protocol(), &msg.message_kind))
 }
 
-fn due_action(ack: &AckDecl, msg: &RecordedMessage, at: TimestampMs) -> Option<MissActionKind> {
-    let (AckDecl::Read { within, on_miss }
-    | AckDecl::Answer {
-        within, on_miss, ..
-    }) = ack
-    else {
-        return None;
-    };
-    let action = on_miss.action_for(msg.current_attempt)?;
-    let deadline = msg.deadline_base_at.checked_add_ms(within.get()).ok()?;
-    (msg.ack_status == AckStatus::Open && deadline < at).then_some(match action {
+const fn deadline_policy(ack: &AckDecl) -> Option<(&DurationMs, &MissPolicy)> {
+    match ack {
+        AckDecl::Read { within, on_miss }
+        | AckDecl::Answer {
+            within, on_miss, ..
+        } => Some((within, on_miss)),
+        AckDecl::None => None,
+    }
+}
+
+const fn kind_of(action: &MissAction) -> MissActionKind {
+    match action {
         MissAction::Redeliver => MissActionKind::Redeliver,
         MissAction::Open { .. } => MissActionKind::Open,
-    })
+    }
+}
+
+fn due_action<'a>(
+    ack: &'a AckDecl,
+    msg: &RecordedMessage,
+    at: TimestampMs,
+) -> Option<&'a MissAction> {
+    let (within, on_miss) = deadline_policy(ack)?;
+    let action = on_miss.action_for(msg.current_attempt)?;
+    let deadline = msg.deadline_base_at.checked_add_ms(within.get()).ok()?;
+    (msg.ack_status == AckStatus::Open && deadline < at).then_some(action)
 }
 
 fn due_misses(artifacts: &Artifacts, table: &CaseTable, at: TimestampMs) -> Vec<Fact> {
@@ -60,19 +75,73 @@ fn due_misses(artifacts: &Artifacts, table: &CaseTable, at: TimestampMs) -> Vec<
                 case_id: case_id.clone(),
                 message: msg.fact_id.clone(),
                 attempt: msg.current_attempt,
-                action,
+                action: kind_of(action),
             }));
         }
     }
     due
 }
 
-pub(super) fn apply_ack_missed(
-    table: &mut CaseTable,
+fn resolve_miss_open_data(
+    msg: &RecordedMessage,
+    case_id: &CaseId,
+    data_map: &BTreeMap<String, MissArg>,
+) -> DataMap {
+    let text = |value: &str| ExactJson::String(value.to_owned());
+    let resolve = |arg: &MissArg| match arg {
+        MissArg::Literal(value) => value.clone(),
+        MissArg::Message(MessageField::Id) => text(msg.fact_id.as_str()),
+        MissArg::Message(MessageField::Kind) => text(msg.message_kind.as_str()),
+        MissArg::Message(MessageField::ToRole) => text(msg.to_role.as_str()),
+        MissArg::Message(MessageField::Case) => text(case_id.as_str()),
+    };
+    data_map
+        .iter()
+        .map(|(field, arg)| (field.clone(), resolve(arg)))
+        .collect()
+}
+
+fn miss_open_effect(
+    table: &CaseTable,
+    (case_id, msg, attempt): (&CaseId, &RecordedMessage, Attempt),
+    action: &MissAction,
+    (spec, validators): (&CasesSpec, &ValidatorRegistry),
+) -> Result<Option<PendingEffect>, ReplayError> {
+    let MissAction::Open {
+        protocol,
+        for_role,
+        data_map,
+    } = action
+    else {
+        return Ok(None);
+    };
+    let target = proto_for(spec, protocol)?;
+    let data = resolve_miss_open_data(msg, case_id, data_map);
+    let admitted = admit_child_open_data(target, data, &table.cases, (spec, validators))
+        .map_err(|err| map_open_data_problem(case_id, err))?;
+    Ok(Some(PendingEffect::OpenForMiss {
+        case_id: case_id.clone(),
+        message: msg.fact_id.clone(),
+        attempt,
+        protocol: protocol.clone(),
+        for_role: for_role.clone(),
+        data: admitted.into_inner(),
+    }))
+}
+
+struct MissPlan {
+    next: Attempt,
+    open: Option<PendingEffect>,
+    exhausted: bool,
+}
+
+fn plan_miss(
+    table: &CaseTable,
     artifacts: &Artifacts,
+    seams: (&CasesSpec, &ValidatorRegistry),
     at: TimestampMs,
     fact: &Fact,
-) -> Result<(), ReplayError> {
+) -> Result<MissPlan, ReplayError> {
     let Fact::AckMissed {
         case_id,
         message,
@@ -80,31 +149,60 @@ pub(super) fn apply_ack_missed(
         action,
     } = fact
     else {
-        return Ok(());
+        return Err(unjustified(fact, "not a miss"));
     };
     let refuse = |reason: &str| unjustified(fact, reason);
-    let rec = table
-        .cases
-        .get_mut(case_id)
-        .ok_or_else(|| refuse("unknown case"))?;
+    let rec = (table.cases.get(case_id)).ok_or_else(|| refuse("unknown case"))?;
+    let msg = (rec.messages.iter().find(|m| &m.fact_id == message))
+        .ok_or_else(|| refuse("unknown message"))?;
+    let ack = ack_of(artifacts, &rec.snapshot, msg);
+    let due = ack.and_then(|ack| due_action(ack, msg, at));
+    let justified = msg.current_attempt == *attempt && due.map(kind_of) == Some(*action);
+    let next = (attempt.next().filter(|_| justified))
+        .ok_or_else(|| refuse("the miss is not due or already ran"))?;
+    let open = match due {
+        Some(action) => miss_open_effect(table, (case_id, msg, *attempt), action, seams)?,
+        None => None,
+    };
+    let last = ack.and_then(deadline_policy);
+    Ok(MissPlan {
+        next,
+        open,
+        exhausted: last.is_some_and(|(_, policy)| policy.action_for(next).is_none()),
+    })
+}
+
+pub(super) fn apply_ack_missed(
+    table: &mut CaseTable,
+    artifacts: &Artifacts,
+    seams: (&CasesSpec, &ValidatorRegistry),
+    at: TimestampMs,
+    fact: &Fact,
+) -> Result<(), ReplayError> {
+    let Fact::AckMissed {
+        case_id, message, ..
+    } = fact
+    else {
+        return Ok(());
+    };
+    let plan = plan_miss(table, artifacts, seams, at, fact)?;
+    let refuse = |reason: &str| unjustified(fact, reason);
+    let rec = (table.cases.get_mut(case_id)).ok_or_else(|| refuse("unknown case"))?;
     let msg = (rec.messages.iter_mut().find(|m| &m.fact_id == message))
         .ok_or_else(|| refuse("unknown message"))?;
-    let due = ack_of(artifacts, &rec.snapshot, msg).and_then(|ack| due_action(ack, msg, at));
-    let justified = msg.current_attempt == *attempt && due == Some(*action);
-    let next = (attempt
-        .next()
-        .filter(|_| justified && *action == MissActionKind::Redeliver))
-    .ok_or_else(|| refuse("the miss is not due, already ran or is not a redelivery"))?;
-    (msg.deadline_base_at, msg.current_attempt) = (at, next);
+    (msg.deadline_base_at, msg.current_attempt) = (at, plan.next);
+    if let Some(effect) = plan.open {
+        if plan.exhausted {
+            msg.ack_status = AckStatus::Exhausted;
+        }
+        table.pending_effects.push_back(effect);
+        return Ok(());
+    }
     msg.withheld_seats.clear();
     let to_role = msg.to_role.clone();
     let scope = rec.snapshot.scope().map(ToOwned::to_owned);
-    queue_message_deliveries(
-        table,
-        (case_id, message),
-        (&to_role, scope.as_deref()),
-        next,
-    );
+    let target = (case_id, message);
+    queue_message_deliveries(table, target, (&to_role, scope.as_deref()), plan.next);
     Ok(())
 }
 
@@ -191,6 +289,7 @@ pub(super) fn open_batch(
 ) -> Result<(), EngineError> {
     for miss in due_misses(writer.artifacts, &staged.table, staged.at) {
         writer.stage_with(staged, Provenance::engine("ack-missed"), miss)?;
+        writer.drain_pending_effects(staged)?;
         writer.drain_pending_deliveries(staged)?;
     }
     Ok(())
@@ -228,7 +327,7 @@ pub(super) fn stage_record_read(
         });
     }
     let ack = ack_of(writer.artifacts, &rec.snapshot, msg);
-    let met = matches!(ack, Some(AckDecl::Read { .. }));
+    let met = msg.ack_status == AckStatus::Open && matches!(ack, Some(AckDecl::Read { .. }));
     let entry = writer.entry_for(staged, Provenance::engine("read"), read.clone());
     staged.entries.push(entry);
     if met
@@ -238,6 +337,47 @@ pub(super) fn stage_record_read(
         msg.ack_status = AckStatus::Met;
     }
     Ok(())
+}
+
+pub(super) fn verify_miss_open(
+    table: &mut CaseTable,
+    proto: &ProtocolSpec,
+    fact: &Fact,
+) -> Result<(), ReplayError> {
+    let Fact::CaseOpened {
+        protocol,
+        parent,
+        for_role,
+        scope,
+        links_bounds,
+        tracks_delivery,
+        origin: OpenOrigin::AckMissed { message, attempt },
+        data,
+        ..
+    } = fact
+    else {
+        return Ok(());
+    };
+    let refuse = || unjustified(fact, "does not match the pending miss open");
+    let Some(PendingEffect::OpenForMiss {
+        message: owed_message,
+        attempt: owed_attempt,
+        protocol: owed_protocol,
+        for_role: owed_role,
+        data: owed_data,
+        ..
+    }) = table.pending_effects.pop_front()
+    else {
+        return Err(refuse());
+    };
+    let same = (&owed_message, owed_attempt, &owed_protocol, &owed_data)
+        == (message, *attempt, protocol, data);
+    let shape = parent.is_none()
+        && scope.is_none()
+        && *tracks_delivery
+        && *links_bounds == proto.links_bounds()
+        && for_role.as_ref() == Some(&owed_role);
+    if same && shape { Ok(()) } else { Err(refuse()) }
 }
 
 fn prefix_error(staged: &StagedBatch, batch: &[Entry]) -> Option<ReplayError> {

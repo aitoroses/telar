@@ -181,6 +181,50 @@ mod tests {
     }
 
     #[test]
+    fn open_miss_literal_that_does_not_fit_its_field_is_refused() {
+        let at = format!("{OPEN_PATH}.dataMap.messageKind");
+        let target = format!("{OPEN}/dataMap/messageKind");
+        for bad in [json!({"$literal": 5}), json!({"$literal": ""})] {
+            assert_refused(&target, Some(bad), &at);
+        }
+        let mut s = spec();
+        s["messages"]["ask-brief"]["ack"]["onMiss"][1]["dataMap"]["messageKind"] =
+            json!({"$literal": "late"});
+        admit(&s).unwrap();
+    }
+
+    #[test]
+    fn open_miss_message_field_that_is_not_a_string_is_refused() {
+        let at = |k: &str| format!("{OPEN_PATH}.dataMap.{k}");
+        let widen = |s: &mut Value, k: &str, schema: Value| {
+            s["schemas"]["miss-data"]["fields"][k]["schema"] = schema;
+        };
+        let mut s = spec();
+        widen(
+            &mut s,
+            "messageKind",
+            json!({"kind": "number", "integer": true}),
+        );
+        widen(
+            &mut s,
+            "toRole",
+            json!({"kind": "enum", "values": ["lead"]}),
+        );
+        let errs = admit(&s).unwrap_err();
+        for k in ["messageKind", "toRole"] {
+            assert!(errs.iter().any(|e| e.path == at(k)), "{k}: {errs:?}");
+        }
+        let roles = json!({"kind": "enum", "values": ["lead", "chief-of-staff"]});
+        widen(&mut s, "toRole", roles);
+        widen(
+            &mut s,
+            "messageKind",
+            json!({"kind": "ref", "schema": "str"}),
+        );
+        admit(&s).unwrap();
+    }
+
+    #[test]
     fn within_is_read_from_the_exact_token() {
         let mut s = spec();
         s["messages"]["ask-brief"]["ack"]["within"] = json!("INTEGRAL");

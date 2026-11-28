@@ -13,8 +13,8 @@ use super::{
 };
 use crate::protocol::{
     AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FactId,
-    FieldProblems, InstallationSpec, JsonInteger, MessageKindName, MissAction, NamespacedName,
-    NonEmptyString, ProtocolName, ProtocolSpec, RoleName, SchemaName, StateName, ValidatorRegistry,
+    FieldProblems, InstallationSpec, JsonInteger, MessageKindName, NamespacedName, NonEmptyString,
+    ProtocolName, ProtocolSpec, RoleName, SchemaName, StateName, ValidatorRegistry,
 };
 use crate::seat::{
     SeatBinding, SeatError, SeatId, SeatLabels, SeatPhase, SeatRecord, SeatView,
@@ -1331,6 +1331,7 @@ fn pending_effect_to_fact(
             },
         ),
         PendingEffect::OpenChild { .. } => open_child_effect_to_fact(effect, next_case, cases),
+        PendingEffect::OpenForMiss { .. } => miss_open_effect_to_fact(effect, next_case, cases),
         PendingEffect::EmitMessage {
             case_id,
             step,
@@ -1368,32 +1369,62 @@ fn open_child_effect_to_fact(
         data,
     } = effect
     {
-        let child_id = CaseId::from_counter(*next_case);
-        *next_case = next_case.saturating_add(1);
         let origin = OpenOrigin::ChildEffect {
             parent_case_id: parent_case_id.clone(),
             parent_step,
         };
-        let links_bounds = cases
-            .protocols()
-            .get(&protocol)
-            .is_some_and(ProtocolSpec::links_bounds);
-        return (
-            "effect:open-child",
-            Fact::CaseOpened {
-                case_id: child_id,
-                protocol,
-                parent: Some(parent_case_id),
-                for_role: Some(for_role),
-                scope,
-                links_bounds,
-                tracks_delivery: true,
-                origin,
-                data,
-            },
-        );
+        let open = (protocol, for_role, origin, data);
+        let fact = opened_fact(next_case, cases, open, (Some(parent_case_id), scope));
+        return ("effect:open-child", fact);
     }
     pending_effect_to_fact(effect, next_case, cases)
+}
+
+fn miss_open_effect_to_fact(
+    effect: PendingEffect,
+    next_case: &mut u64,
+    cases: &CasesSpec,
+) -> (&'static str, Fact) {
+    if let PendingEffect::OpenForMiss {
+        message,
+        attempt,
+        protocol,
+        for_role,
+        data,
+        ..
+    } = effect
+    {
+        let origin = OpenOrigin::AckMissed { message, attempt };
+        let open = (protocol, for_role, origin, data);
+        let fact = opened_fact(next_case, cases, open, (None, None));
+        return ("effect:open-for-miss", fact);
+    }
+    pending_effect_to_fact(effect, next_case, cases)
+}
+
+fn opened_fact(
+    next_case: &mut u64,
+    cases: &CasesSpec,
+    (protocol, for_role, origin, data): (ProtocolName, RoleName, OpenOrigin, DataMap),
+    (parent, scope): (Option<CaseId>, Option<NonEmptyString>),
+) -> Fact {
+    let case_id = CaseId::from_counter(*next_case);
+    *next_case = next_case.saturating_add(1);
+    let links_bounds = cases
+        .protocols()
+        .get(&protocol)
+        .is_some_and(ProtocolSpec::links_bounds);
+    Fact::CaseOpened {
+        case_id,
+        protocol,
+        parent,
+        for_role: Some(for_role),
+        scope,
+        links_bounds,
+        tracks_delivery: true,
+        origin,
+        data,
+    }
 }
 
 struct NextCounters {
@@ -1459,18 +1490,11 @@ fn compute_next_counters(entries: &[Entry]) -> NextCounters {
 fn refuse_unshipped_acks(cases: &CasesSpec) -> Result<(), EngineError> {
     for protocol in cases.protocols().keys() {
         for kind in cases.messages().keys() {
-            let feature = match cases.effective_ack(protocol, kind) {
-                AckDecl::None => continue,
-                AckDecl::Read { on_miss, .. }
-                    if on_miss.iter().all(|a| matches!(a, MissAction::Redeliver)) =>
-                {
-                    continue;
-                }
-                AckDecl::Read { .. } => "message.ack.open",
-                AckDecl::Answer { .. } => "message.ack.answer",
-            };
+            if let AckDecl::None | AckDecl::Read { .. } = cases.effective_ack(protocol, kind) {
+                continue;
+            }
             return Err(EngineError::Unsupported {
-                feature: feature.to_owned(),
+                feature: String::from("message.ack.answer"),
                 reason: format!(
                     "{kind} on {protocol} declares an ack this engine does not run yet"
                 ),
