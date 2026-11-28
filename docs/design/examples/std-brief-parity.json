@@ -1,0 +1,143 @@
+{
+  "valid": [
+    {
+      "name": "valid-brief-with-pr-ref",
+      "payload": {
+        "headline": "Drop legacy v1 endpoint before launch",
+        "context": "Two integration suites still target v1 while v2 is green across all repos.",
+        "ask": "Approve dropping v1 now or keep a 30-day shim?",
+        "options": [
+          {
+            "id": "drop-v1",
+            "label": "Drop v1 now",
+            "consequence": "Removes shim maintenance immediately."
+          },
+          {
+            "id": "keep-shim",
+            "label": "Keep 30-day shim",
+            "consequence": "Delays cleanup by one cycle."
+          }
+        ],
+        "recommendation": {
+          "optionId": "drop-v1",
+          "reason": "Zero live traffic on v1 for 14 days."
+        },
+        "evidence": [
+          {
+            "kind": "pr",
+            "id": "42",
+            "title": "Migrate integration tests to v2"
+          }
+        ],
+        "urgency": "normal"
+      }
+    },
+    {
+      "name": "valid-brief-blocking-empty-evidence",
+      "payload": {
+        "headline": "Approve Q4 infrastructure spend",
+        "context": "Staging cluster hits memory ceiling under load tests.",
+        "ask": "Authorize $500 monthly increase?",
+        "options": [
+          {
+            "id": "approve",
+            "label": "Approve increase",
+            "consequence": "Adds $500/mo to infra budget."
+          }
+        ],
+        "recommendation": {
+          "optionId": "approve",
+          "reason": "Unblocks release verification."
+        },
+        "evidence": [],
+        "urgency": "blocking"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "invalid-recommendation-option-id",
+      "payload": {
+        "headline": "Pick rollout order",
+        "context": "Two regions are ready.",
+        "ask": "Which region goes first?",
+        "options": [
+          {
+            "id": "eu",
+            "label": "EU first",
+            "consequence": "Lower peak traffic."
+          }
+        ],
+        "recommendation": {
+          "optionId": "us",
+          "reason": "Does not match any declared option."
+        },
+        "evidence": [],
+        "urgency": "low"
+      }
+    },
+    {
+      "name": "duplicate-option-ids",
+      "payload": {
+        "headline": "Duplicate choices",
+        "context": "Context text.",
+        "ask": "Choose one?",
+        "options": [
+          {
+            "id": "same",
+            "label": "First",
+            "consequence": "One"
+          },
+          {
+            "id": "same",
+            "label": "Second",
+            "consequence": "Two"
+          }
+        ],
+        "recommendation": {
+          "optionId": "same",
+          "reason": "Ambiguous id."
+        },
+        "evidence": [],
+        "urgency": "normal"
+      }
+    },
+    {
+      "name": "empty-options",
+      "payload": {
+        "headline": "No choices",
+        "context": "Context text.",
+        "ask": "Choose?",
+        "options": [],
+        "recommendation": {
+          "optionId": "none",
+          "reason": "No options exist."
+        },
+        "evidence": [],
+        "urgency": "normal"
+      }
+    },
+    {
+      "name": "unknown-extra-field",
+      "payload": {
+        "headline": "Extra key",
+        "context": "Context text.",
+        "ask": "Choose?",
+        "options": [
+          {
+            "id": "ok",
+            "label": "Proceed",
+            "consequence": "Ships."
+          }
+        ],
+        "recommendation": {
+          "optionId": "ok",
+          "reason": "Clean."
+        },
+        "evidence": [],
+        "urgency": "low",
+        "extra": true
+      }
+    }
+  ]
+}

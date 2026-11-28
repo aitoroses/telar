@@ -50,8 +50,8 @@ normal = ["telar-core"]
 dev = ["telar-scratch"]
 
 [workspace.metadata.dependencies.telar-std]
-normal = ["telar-core"]
-dev = ["telar-scratch"]
+normal = ["serde", "serde_json", "telar-core", "thiserror"]
+dev = ["serde_json", "telar-scratch"]
 
 [workspace.metadata.dependencies.telar-store]
 normal = ["rusqlite", "serde_json", "telar-core", "telar-powers"]
