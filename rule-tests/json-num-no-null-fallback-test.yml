@@ -1,0 +1,10 @@
+id: json-num-no-null-fallback
+valid:
+  - "fn f(s: &str) -> Result<ExactJson, StrictJsonError> { parse_exact_json(s) }"
+  - "fn f(v: Option<ExactJson>) -> ExactJson { v.unwrap_or(ExactJson::Bool(false)) }"
+  - "#[cfg(test)]\nmod tests { fn f(s: &str) -> ExactJson { parse_exact_json(s).unwrap_or(ExactJson::Null) } }"
+invalid:
+  - "fn f(s: &str) -> ExactJson { parse_exact_json(s).unwrap_or(ExactJson::Null) }"
+  - "fn f(r: Result<ExactJson, ()>) -> ExactJson { r.unwrap_or(ExactJson::Null) }"
+  - "fn f(r: Result<ExactJson, ()>) -> ExactJson { r.unwrap_or_else(|| ExactJson::Null) }"
+  - "fn f(s: &str) -> ExactJson { parse_exact_json(s).unwrap_or_else(|_| ExactJson::Null) }"
