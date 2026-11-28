@@ -1,7 +1,6 @@
 use serde::Deserialize;
-use serde_json::Value;
 use std::collections::BTreeSet;
-use telar_core::protocol::{NonEmptyString, ValidatorRegistry, ValueValidator};
+use telar_core::protocol::{ExactJson, NonEmptyString, ValidatorRegistry, ValueValidator};
 use thiserror::Error;
 
 pub const BRIEF_VALIDATOR_ID: &str = "telar.std/brief/1";
@@ -164,7 +163,7 @@ impl Brief {
         })
     }
 
-    pub fn from_value(value: &Value) -> Result<Self, BriefError> {
+    pub fn from_exact(value: &ExactJson) -> Result<Self, BriefError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Wire {
@@ -177,7 +176,7 @@ impl Brief {
             urgency: Urgency,
         }
         let wire: Wire =
-            serde_json::from_value(value.clone()).map_err(|err| BriefError::InvalidPayload {
+            serde_json::from_value(value.to_value()).map_err(|err| BriefError::InvalidPayload {
                 message: err.to_string(),
             })?;
         Self::new(
@@ -229,8 +228,8 @@ impl Brief {
 pub struct BriefValidator;
 
 impl ValueValidator for BriefValidator {
-    fn validate(&self, value: &Value) -> Result<(), String> {
-        Brief::from_value(value)
+    fn validate(&self, value: &ExactJson) -> Result<(), String> {
+        Brief::from_exact(value)
             .map(|_| ())
             .map_err(|err| err.to_string())
     }

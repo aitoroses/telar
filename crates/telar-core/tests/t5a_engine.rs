@@ -2,13 +2,13 @@
 mod tests {
     include!("common/mod.rs");
 
-    use serde_json::{Value, json};
     use telar_core::case::{
         CasePhase, Engine, OpenCaseRequest, RoleAvailability, SendMessageRequest, replay_from_store,
     };
     use telar_core::protocol::{
-        CaseId, DataMap, InstallationSpec, MessageKindName, NonEmptyString, ProtocolName, RoleName,
-        StoredInstallationSpec, ValidatorRegistry, ValueValidator,
+        CaseId, DataMap, ExactJson, InstallationSpec, MessageKindName, NonEmptyString,
+        ProtocolName, RoleName, StoredInstallationSpec, ValidatorRegistry, ValueValidator,
+        parse_exact_json,
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatPhase};
     use telar_core::trail::AnswerShape;
@@ -16,10 +16,10 @@ mod tests {
 
     const GUILD_LIKE_SPEC: &str = r#"{"format":"telar.spec/1","name":"t5a-engine","governedBy":"ops","schemas":{"conv-open":{"kind":"struct","fields":{"area":{"schema":{"kind":"string","nonEmpty":true}}}},"conv-data":{"kind":"struct","fields":{"area":{"schema":{"kind":"string","nonEmpty":true}},"notes":{"schema":{"kind":"array","item":{"kind":"string","nonEmpty":true}}},"decisions":{"schema":{"kind":"array","item":{"kind":"struct","fields":{"outcome":{"schema":{"kind":"string","nonEmpty":true}},"class":{"schema":{"kind":"string","nonEmpty":true}}}}}},"pendingClass":{"schema":{"kind":"string","nonEmpty":true},"optional":true}}},"out-open":{"kind":"struct","fields":{"project":{"schema":{"kind":"string","nonEmpty":true}}}},"out-data":{"kind":"struct","fields":{"project":{"schema":{"kind":"string","nonEmpty":true}},"governing":{"schema":{"kind":"array","item":{"kind":"struct","fields":{"outcome":{"schema":{"kind":"string","nonEmpty":true}},"class":{"schema":{"kind":"string","nonEmpty":true}}}}}}}},"talk-ans":{"kind":"union","tag":"_tag","variants":{"Note":{"kind":"struct","fields":{"text":{"schema":{"kind":"string","nonEmpty":true}}}},"DecideSpend":{"kind":"struct","fields":{"outcome":{"schema":{"kind":"string","nonEmpty":true}}}},"AskOps":{"kind":"struct","fields":{"msg":{"schema":{"kind":"string","nonEmpty":true}}}},"AskMoney":{"kind":"struct","fields":{"msg":{"schema":{"kind":"string","nonEmpty":true}}}},"Order":{"kind":"struct","fields":{"project":{"schema":{"kind":"string","nonEmpty":true}}}},"Close":{"kind":"struct","fields":{}}}},"wait-ans":{"kind":"union","tag":"_tag","variants":{"UserReply":{"kind":"struct","fields":{"reply":{"schema":{"kind":"string","nonEmpty":true}}}},"ResolveDecision":{"kind":"struct","fields":{"outcome":{"schema":{"kind":"string","nonEmpty":true}}}}}},"reopen-ans":{"kind":"struct","fields":{"reason":{"schema":{"kind":"string","nonEmpty":true}}}},"out-ans":{"kind":"union","tag":"_tag","variants":{"Escalate":{"kind":"struct","fields":{"area":{"schema":{"kind":"string","nonEmpty":true}}}},"OutcomeResult":{"kind":"struct","fields":{}}}},"brief-msg":{"kind":"struct","fields":{"msg":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["owner"],"delegatedWhenAway":[{"role":"cos","forRole":"owner"}],"requires":[],"admitsImpossible":false},"money":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"},"cos":{"view":"all"},"lead":{"view":"lineage"}},"checks":{},"actions":{},"messages":{"ask-brief":{"payload":"brief-msg","template":"Ask: {{msg}}","ack":{"kind":"none"}}},"root":"conv","protocols":{"conv":{"states":["open","talking","waiting","closing","closed"],"start":"open","final":["closed"],"data":"conv-data","openData":"conv-open","engineManagedFields":{"notes":{"default":[],"allowFromParentEffect":false},"decisions":{"default":[],"allowFromParentEffect":false},"pendingClass":{"allowFromParentEffect":false}},"children":["outcome"],"bounds":{"exchanges":{"max":5,"byField":{"field":"area","values":{"alpha":2,"beta":50}},"onLimit":"cos"}},"steps":[{"name":"start","from":"open","to":"talking","needs":[],"then":[]},{"name":"exchange","from":"talking","to":"talking","needs":[{"kind":"answer","roles":["cos"],"shape":"talk-ans","variants":["Note"]}],"then":[{"kind":"record-data","mode":"append","targetField":"notes","fromAnswerField":"text"}],"bound":{"ref":"exchanges"}},{"name":"decide-money","from":"talking","to":"talking","needs":[{"kind":"answer","roles":["owner","cos"],"shape":"talk-ans","variants":["DecideSpend"]},{"kind":"authorization","class":"money"}],"then":[{"kind":"record-data","mode":"append","targetField":"decisions","valueMap":{"outcome":{"$answer":"outcome"},"class":{"$literal":"money"}}}],"bound":{"ref":"exchanges"}},{"name":"order-outcome","from":"talking","to":"talking","needs":[{"kind":"answer","roles":["cos"],"shape":"talk-ans","variants":["Order"]}],"then":[{"kind":"open-child","protocol":"outcome","forRole":"lead","seatScopeFromField":"project","dataMap":{"project":{"$answer":"project"},"governing":{"$field":"decisions"}}}],"bound":{"ref":"exchanges"}},{"name":"ask-ops","from":"talking","to":"waiting","needs":[{"kind":"answer","roles":["cos"],"shape":"talk-ans","variants":["AskOps"]}],"then":[{"kind":"record-data","mode":"set","targetField":"pendingClass","value":{"$literal":"ops"}},{"kind":"emit-message","messageKind":"ask-brief","toRole":"owner","payloadMap":{"msg":{"$answer":"msg"}}}],"bound":{"ref":"exchanges"}},{"name":"ask-money","from":"talking","to":"waiting","needs":[{"kind":"answer","roles":["cos"],"shape":"talk-ans","variants":["AskMoney"]}],"then":[{"kind":"record-data","mode":"set","targetField":"pendingClass","value":{"$literal":"money"}},{"kind":"emit-message","messageKind":"ask-brief","toRole":"owner","payloadMap":{"msg":{"$answer":"msg"}}}],"bound":{"ref":"exchanges"}},{"name":"user-answers","from":"waiting","to":"talking","needs":[{"kind":"answer","roles":["owner"],"shape":"wait-ans","variants":["UserReply"]}],"then":[{"kind":"record-data","mode":"append","targetField":"notes","fromAnswerField":"reply"}]},{"name":"resolve-pending","from":"waiting","to":"talking","needs":[{"kind":"answer","roles":["owner","cos"],"shape":"wait-ans","variants":["ResolveDecision"]},{"kind":"authorization","classFromCaseField":"pendingClass","allowedClasses":["ops","money"]}],"then":[{"kind":"record-data","mode":"append","targetField":"decisions","valueMap":{"outcome":{"$answer":"outcome"},"class":{"$field":"pendingClass"}}}]},{"name":"begin-close","from":"talking","to":"closing","needs":[{"kind":"answer","roles":["owner","cos"],"shape":"talk-ans","variants":["Close"]}],"then":[]},{"name":"reopen-close","from":"closing","to":"talking","needs":[{"kind":"answer","roles":["owner","cos"],"shape":"reopen-ans"}],"then":[],"bound":{"ref":"exchanges"}},{"name":"finish","from":"closing","to":"closed","needs":[{"kind":"children","condition":"ended","allowEmpty":true}],"then":[]}]},"outcome":{"states":["ordered","closed"],"start":"ordered","final":["closed"],"data":"out-data","openData":"out-open","engineManagedFields":{"governing":{"default":[],"allowFromParentEffect":true}},"children":["conv"],"steps":[{"name":"escalate","from":"ordered","to":"ordered","needs":[{"kind":"answer","roles":["lead"],"shape":"out-ans","variants":["Escalate"]}],"then":[{"kind":"open-child","protocol":"conv","forRole":"cos","dataMap":{"area":{"$answer":"area"}}}],"bound":{"max":3,"onLimit":"lead"}},{"name":"complete","from":"ordered","to":"closed","needs":[{"kind":"answer","roles":["lead"],"shape":"out-ans","variants":["OutcomeResult"]},{"kind":"children","condition":"ended","allowEmpty":true}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
-    fn dm(pairs: &[(&str, Value)]) -> DataMap {
+    fn dm(pairs: &[(&str, &str)]) -> DataMap {
         pairs
             .iter()
-            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .map(|(k, raw)| ((*k).to_owned(), parse_exact_json(raw).unwrap()))
             .collect()
     }
 
@@ -56,33 +56,27 @@ mod tests {
         let conv = ProtocolName::new("conv").unwrap();
         let out = ProtocolName::new("outcome").unwrap();
         assert_eq!(
-            eng.open_case(
-                &conv,
-                dm(&[("area", json!("beta")), ("decisions", json!([]))])
-            )
-            .unwrap_err()
-            .code(),
+            eng.open_case(&conv, dm(&[("area", r#""beta""#), ("decisions", "[]")]))
+                .unwrap_err()
+                .code(),
             "FORBIDDEN_INITIAL_FIELD"
         );
         assert_eq!(
-            eng.open_case(
-                &out,
-                dm(&[("project", json!("p1")), ("governing", json!([]))])
-            )
-            .unwrap_err()
-            .code(),
+            eng.open_case(&out, dm(&[("project", r#""p1""#), ("governing", "[]")]))
+                .unwrap_err()
+                .code(),
             "FORBIDDEN_INITIAL_FIELD"
         );
         assert_eq!(eng.store().read_all().unwrap().len(), 0);
 
         let c1 = eng
-            .open_case(&conv, dm(&[("area", json!("beta"))]))
+            .open_case(&conv, dm(&[("area", r#""beta""#)]))
             .unwrap()
             .case_id;
         assert_eq!(eng.snapshot(&c1).unwrap().state().as_str(), "talking");
         assert_eq!(
             eng.snapshot(&c1).unwrap().data().get("decisions"),
-            Some(&json!([]))
+            Some(&ExactJson::Array(Vec::new()))
         );
         assert_replay_matches(&eng);
     }
@@ -92,7 +86,7 @@ mod tests {
         let mut eng = make_engine();
         let conv = ProtocolName::new("conv").unwrap();
         let c1 = eng
-            .open_case(&conv, dm(&[("area", json!("alpha"))]))
+            .open_case(&conv, dm(&[("area", r#""alpha""#)]))
             .unwrap()
             .case_id;
         assert_eq!(
@@ -136,7 +130,7 @@ mod tests {
         let conv = ProtocolName::new("conv").unwrap();
         let out = ProtocolName::new("outcome").unwrap();
         let c1 = eng
-            .open_case(&conv, dm(&[("area", json!("alpha"))]))
+            .open_case(&conv, dm(&[("area", r#""alpha""#)]))
             .unwrap()
             .case_id;
         let o1 = eng
@@ -145,7 +139,7 @@ mod tests {
                 parent: Some(c1.clone()),
                 for_role: Some(RoleName::new("lead").unwrap()),
                 scope: Some(NonEmptyString::new("beta").unwrap()),
-                data: dm(&[("project", json!("beta"))]),
+                data: dm(&[("project", r#""beta""#)]),
             })
             .unwrap()
             .case_id;
@@ -176,22 +170,29 @@ mod tests {
         assert_replay_matches(&eng);
     }
 
+    fn str_dm(pairs: &[(&str, &str)]) -> DataMap {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), ExactJson::String((*v).to_owned())))
+            .collect()
+    }
+
     fn ans(
         eng: &mut Engine<TestStore, ManualClock>,
         cid: &CaseId,
         sid: &SeatId,
-        p: &[(&str, Value)],
+        p: &[(&str, &str)],
     ) {
-        eng.submit_answer(cid, sid, dm(p)).unwrap();
+        eng.submit_answer(cid, sid, str_dm(p)).unwrap();
     }
 
     fn ans_err(
         eng: &mut Engine<TestStore, ManualClock>,
         cid: &CaseId,
         sid: &SeatId,
-        p: &[(&str, Value)],
+        p: &[(&str, &str)],
     ) -> &'static str {
-        eng.submit_answer(cid, sid, dm(p)).unwrap_err().code()
+        eng.submit_answer(cid, sid, str_dm(p)).unwrap_err().code()
     }
 
     fn seat(eng: &mut Engine<TestStore, ManualClock>, role: &str, binding: SeatBinding) -> SeatId {
@@ -203,7 +204,7 @@ mod tests {
     fn open_conv(eng: &mut Engine<TestStore, ManualClock>, area: &str) -> CaseId {
         eng.open_case(
             &ProtocolName::new("conv").unwrap(),
-            dm(&[("area", json!(area))]),
+            str_dm(&[("area", area)]),
         )
         .unwrap()
         .case_id
@@ -225,10 +226,7 @@ mod tests {
         let s_closed = seat(&mut eng, "cos", SeatBinding::All);
         eng.close_seat(&s_closed).unwrap();
         let (bad_c, bad_s) = (CaseId::new("c-999").unwrap(), SeatId::new("s-999").unwrap());
-        let (note, bad) = (
-            [("_tag", json!("Note")), ("text", json!("x"))],
-            [("_tag", json!("Bad"))],
-        );
+        let (note, bad) = ([("_tag", "Note"), ("text", "x")], [("_tag", "Bad")]);
         assert_eq!(ans_err(&mut eng, &bad_c, &s_cos, &[]), "UNKNOWN_CASE");
         assert_eq!(ans_err(&mut eng, &c1, &bad_s, &[]), "UNKNOWN_SEAT");
         assert_eq!(ans_err(&mut eng, &c1, &s_closed, &[]), "SEAT_CLOSED");
@@ -255,16 +253,10 @@ mod tests {
         let owner = RoleName::new("owner").unwrap();
         eng.set_role_availability(owner, RoleAvailability::Away, None)
             .unwrap();
-        let spend = [
-            ("_tag", json!("DecideSpend")),
-            ("outcome", json!("approve")),
-        ];
-        let resolve = [
-            ("_tag", json!("ResolveDecision")),
-            ("outcome", json!("approve")),
-        ];
-        let ask_m = [("_tag", json!("AskMoney")), ("msg", json!("pay?"))];
-        let ask_o = [("_tag", json!("AskOps")), ("msg", json!("prio?"))];
+        let spend = [("_tag", "DecideSpend"), ("outcome", "approve")];
+        let resolve = [("_tag", "ResolveDecision"), ("outcome", "approve")];
+        let ask_m = [("_tag", "AskMoney"), ("msg", "pay?")];
+        let ask_o = [("_tag", "AskOps"), ("msg", "prio?")];
         assert_eq!(ans_err(&mut eng, &c1, &s_cos, &spend), "UNAUTHORIZED_CLASS");
         ans(&mut eng, &c1, &s_cos, &ask_m);
         let debts = eng.debts(&c1);
@@ -306,8 +298,8 @@ mod tests {
             scope_seat(&mut eng, "lead", "alpha"),
         );
         let (order, done) = (
-            [("_tag", json!("Order")), ("project", json!("beta"))],
-            [("_tag", json!("OutcomeResult"))],
+            [("_tag", "Order"), ("project", "beta")],
+            [("_tag", "OutcomeResult")],
         );
         ans(&mut eng, &c1, &s_cos, &order);
         let o1 = CaseId::new("c-000002").unwrap();
@@ -319,18 +311,18 @@ mod tests {
             (1, 0)
         );
         assert_eq!(ans_err(&mut eng, &o1, &s_alpha, &done), "SEAT_NOT_ELIGIBLE");
-        let ask = [("_tag", json!("AskOps")), ("msg", json!("hi"))];
-        let reply = [("_tag", json!("UserReply")), ("reply", json!("ok"))];
+        let ask = [("_tag", "AskOps"), ("msg", "hi")];
+        let reply = [("_tag", "UserReply"), ("reply", "ok")];
         ans(&mut eng, &c1, &s_cos, &ask);
         ans(&mut eng, &c1, &s_own, &reply);
-        ans(&mut eng, &c1, &s_cos, &[("_tag", json!("Close"))]);
+        ans(&mut eng, &c1, &s_cos, &[("_tag", "Close")]);
         assert_eq!(
-            ans_err(&mut eng, &c1, &s_cos, &[("reason", json!("more"))]),
+            ans_err(&mut eng, &c1, &s_cos, &[("reason", "more")]),
             "BOUND_REACHED"
         );
         assert_eq!(eng.debts(&c1)[0].shape, AnswerShape::bound_resolution());
-        let hold = [("_tag", json!("Hold")), ("rationale", json!("wait child"))];
-        let esc_ans = [("_tag", json!("Escalate")), ("area", json!("beta"))];
+        let hold = [("_tag", "Hold"), ("rationale", "wait child")];
+        let esc_ans = [("_tag", "Escalate"), ("area", "beta")];
         ans(&mut eng, &c1, &s_cos, &hold);
         ans(&mut eng, &o1, &s_beta, &esc_ans);
         let esc = CaseId::new("c-000003").unwrap();
@@ -351,14 +343,11 @@ mod tests {
         let c1 = open_conv(&mut eng, "alpha");
         let s_cos = seat(&mut eng, "cos", SeatBinding::All);
         let owner = RoleName::new("owner").unwrap();
-        let n1 = [("_tag", json!("Note")), ("text", json!("n1"))];
-        let ask = [("_tag", json!("AskOps")), ("msg", json!("q"))];
-        let res = [
-            ("_tag", json!("ResolveDecision")),
-            ("outcome", json!("approve")),
-        ];
-        let n3 = [("_tag", json!("Note")), ("text", json!("n3"))];
-        let hold = [("_tag", json!("Hold")), ("rationale", json!("close"))];
+        let n1 = [("_tag", "Note"), ("text", "n1")];
+        let ask = [("_tag", "AskOps"), ("msg", "q")];
+        let res = [("_tag", "ResolveDecision"), ("outcome", "approve")];
+        let n3 = [("_tag", "Note"), ("text", "n3")];
+        let hold = [("_tag", "Hold"), ("rationale", "close")];
         ans(&mut eng, &c1, &s_cos, &n1);
         ans(&mut eng, &c1, &s_cos, &ask);
         eng.set_role_availability(owner.clone(), RoleAvailability::Away, None)
@@ -371,10 +360,10 @@ mod tests {
             seat_id: s_cos.clone(),
             to_role: owner,
             message_kind: MessageKindName::new("ask-brief").unwrap(),
-            payload: dm(&[("msg", json!("ping"))]),
+            payload: str_dm(&[("msg", "ping")]),
         };
         eng.send_message(req).unwrap();
-        ans(&mut eng, &c1, &s_cos, &[("_tag", json!("Close"))]);
+        ans(&mut eng, &c1, &s_cos, &[("_tag", "Close")]);
         assert_eq!(eng.snapshot(&c1).unwrap().phase(), CasePhase::Closed);
         assert_replay_matches(&eng);
     }
@@ -384,10 +373,10 @@ mod tests {
         let mut eng = make_engine();
         let c1 = open_conv(&mut eng, "alpha");
         let s_cos = seat(&mut eng, "cos", SeatBinding::All);
-        let ord = [("_tag", json!("Order")), ("project", json!("alpha"))];
-        let n2 = [("_tag", json!("Note")), ("text", json!("n2"))];
-        let n3 = [("_tag", json!("Note")), ("text", json!("n3"))];
-        let abort = [("_tag", json!("Abort")), ("reason", json!("stop"))];
+        let ord = [("_tag", "Order"), ("project", "alpha")];
+        let n2 = [("_tag", "Note"), ("text", "n2")];
+        let n3 = [("_tag", "Note"), ("text", "n3")];
+        let abort = [("_tag", "Abort"), ("reason", "stop")];
         ans(&mut eng, &c1, &s_cos, &ord);
         ans(&mut eng, &c1, &s_cos, &n2);
         assert_eq!(ans_err(&mut eng, &c1, &s_cos, &n3), "BOUND_REACHED");
@@ -402,9 +391,9 @@ mod tests {
         eng: &mut Engine<TestStore, ManualClock>,
         cid: &CaseId,
         sid: &SeatId,
-        p: &[(&str, Value)],
+        p: DataMap,
     ) -> (&'static str, String) {
-        let e = eng.submit_answer(cid, sid, dm(p)).unwrap_err();
+        let e = eng.submit_answer(cid, sid, p).unwrap_err();
         (e.code(), e.to_string())
     }
 
@@ -458,10 +447,10 @@ mod tests {
         );
         let (c, s) = open_and_seat(&mut eng, "w");
         assert_eq!(send_ping(&mut eng, &c, &s), None);
-        ans(&mut eng, &c, &s, &[("note", json!("ok"))]);
+        ans(&mut eng, &c, &s, &[("note", "ok")]);
         let before = eng.store().read_all().unwrap().len();
         assert_eq!(
-            ans_err(&mut eng, &c, &s, &[("note", json!("ok"))]),
+            ans_err(&mut eng, &c, &s, &[("note", "ok")]),
             "UNSATISFIED_NEED"
         );
         assert_eq!(eng.store().read_all().unwrap().len(), before);
@@ -478,8 +467,8 @@ mod tests {
             ValidatorRegistry::new(),
         );
         let (c, s) = open_and_seat(&mut eng, "w");
-        let (go, close) = ([("_tag", json!("Go"))], [("_tag", json!("Close"))]);
-        let hold = [("_tag", json!("Hold")), ("rationale", json!("ok"))];
+        let (go, close) = ([("_tag", "Go")], [("_tag", "Close")]);
+        let hold = [("_tag", "Hold"), ("rationale", "ok")];
         ans(&mut eng, &c, &s, &go);
         assert_eq!(ans_err(&mut eng, &c, &s, &go), "BOUND_REACHED");
         assert_eq!(ans_err(&mut eng, &c, &s, &close), "INVALID_ANSWER_SHAPE");
@@ -501,14 +490,9 @@ mod tests {
             ValidatorRegistry::new(),
         );
         let (c, s) = open_and_seat(&mut eng, "w");
-        let (code, msg) = ans_res(&mut eng, &c, &s, &[("kind", json!("Abort"))]);
+        let (code, msg) = ans_res(&mut eng, &c, &s, str_dm(&[("kind", "Abort")]));
         assert!(code == "INVALID_ANSWER_SHAPE" && msg.contains("kind"));
-        ans(
-            &mut eng,
-            &c,
-            &s,
-            &[("kind", json!("Hold")), ("note", json!("ok"))],
-        );
+        ans(&mut eng, &c, &s, &[("kind", "Hold"), ("note", "ok")]);
         assert_eq!(eng.snapshot(&c).unwrap().phase(), CasePhase::Closed);
         assert_replay_matches(&eng);
     }
@@ -523,7 +507,7 @@ mod tests {
             ValidatorRegistry::new(),
         );
         let (c, s) = open_and_seat(&mut eng, "w");
-        let hold = [("_tag", json!("Hold")), ("rationale", json!("ok"))];
+        let hold = [("_tag", "Hold"), ("rationale", "ok")];
         assert_eq!(send_ping(&mut eng, &c, &s), None);
         assert_eq!(send_ping(&mut eng, &c, &s), Some("BOUND_REACHED"));
         assert_eq!(eng.debts(&c)[0].shape, AnswerShape::bound_resolution());
@@ -560,8 +544,8 @@ mod tests {
 
     struct RejectBadValidator;
     impl ValueValidator for RejectBadValidator {
-        fn validate(&self, value: &Value) -> Result<(), String> {
-            (value.get("ok").and_then(Value::as_bool) == Some(true))
+        fn validate(&self, value: &ExactJson) -> Result<(), String> {
+            (value.get("ok").and_then(ExactJson::as_bool) == Some(true))
                 .then_some(())
                 .ok_or_else(|| String::from("custom validator rejected payload"))
         }
@@ -583,14 +567,14 @@ mod tests {
             &mut eng,
             &c,
             &s,
-            &[("note", json!(2)), ("nested", json!({"ok": true}))],
+            dm(&[("note", "2"), ("nested", r#"{"ok":true}"#)]),
         );
         assert!(k1 == "INVALID_ANSWER_SHAPE" && m1.contains("note"));
         let (k2, m2) = ans_res(
             &mut eng,
             &c,
             &s,
-            &[("note", json!("ok")), ("nested", json!({"ok": false}))],
+            dm(&[("note", r#""ok""#), ("nested", r#"{"ok":false}"#)]),
         );
         assert!(
             k2 == "INVALID_ANSWER_SHAPE"

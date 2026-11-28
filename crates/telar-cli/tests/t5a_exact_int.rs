@@ -1,0 +1,264 @@
+#[cfg(test)]
+mod tests {
+    use assert_cmd::Command;
+    use predicates::str::contains;
+    use rusqlite::Connection;
+    use std::fs;
+    use std::path::Path;
+    use telar_scratch::scratch;
+
+    const NEAR: &str = "1.00000000000000001";
+
+    const INT_SPEC: &str = r#"{"format":"telar.spec/1","name":"t5a-int","governedBy":"ops","schemas":{"d-open":{"kind":"struct","fields":{"area":{"schema":{"kind":"string","nonEmpty":true}},"count":{"schema":{"kind":"number","integer":true}}}},"d-full":{"kind":"struct","fields":{"area":{"schema":{"kind":"string","nonEmpty":true}},"count":{"schema":{"kind":"number","integer":true}},"recorded":{"schema":{"kind":"number","integer":true}}}},"ans":{"kind":"struct","fields":{"n":{"schema":{"kind":"number","integer":true}}}},"msg":{"kind":"struct","fields":{"n":{"schema":{"kind":"number","integer":true}}}}},"classes":{"ops":{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}},"roles":{"actor":{"view":"all"}},"checks":{},"actions":{},"messages":{"note":{"payload":"msg","template":"n={{n}}","ack":{"kind":"none"}}},"root":"w","protocols":{"w":{"states":["open","done"],"start":"open","final":["done"],"data":"d-full","openData":"d-open","engineManagedFields":{"recorded":{"default":0,"allowFromParentEffect":false}},"children":[],"bounds":{"b":{"max":2,"byField":{"field":"area","values":{"alpha":1}},"onLimit":"actor"}},"steps":[{"name":"step1","from":"open","to":"open","needs":[{"kind":"answer","roles":["actor"],"shape":"ans"}],"then":[{"kind":"record-data","mode":"set","targetField":"recorded","fromAnswerField":"n"}],"bound":{"ref":"b"}},{"name":"finish","from":"open","to":"done","needs":[{"kind":"message","messageKind":"note","fromRoles":["actor"]}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+
+    fn telar() -> Command {
+        Command::cargo_bin("telar").unwrap()
+    }
+
+    fn scen_json(id: &str, spec: &str, world: &str, steps: &str) -> String {
+        format!(
+            r#"{{"format":"telar.scenario/1","id":"{id}","title":"{id}","spec":{spec},"world":{world},"steps":{steps}}}"#
+        )
+    }
+
+    fn write_text(dir: &Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    fn run_trail(dir: &Path, name: &str, body: &str) -> String {
+        let spath = write_text(dir, &format!("{name}.scenario.json"), body);
+        let tpath = dir.join(format!("{name}.sqlite"));
+        let tstr = tpath.to_str().unwrap().to_owned();
+        telar()
+            .args(["scenario", "run", &spath, "--trail", &tstr])
+            .assert()
+            .code(0)
+            .stdout(contains("PASSED"));
+        tstr
+    }
+
+    fn tamper_fact_and_expect_replay_err(src_trail: &str, dst: &Path, kind: &str, from: &str) {
+        fs::copy(src_trail, dst).unwrap();
+        let conn = Connection::open(dst).unwrap();
+        let to = from.replace(['2', '1'], NEAR);
+        conn.execute_batch("DROP TRIGGER facts_no_update;").unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE facts SET payload = replace(payload, ?1, ?2) WHERE kind = ?3",
+                [from, to.as_str(), kind],
+            )
+            .unwrap();
+        assert!(changed > 0, "expected row for kind {kind}");
+        drop(conn);
+        telar()
+            .args(["scenario", "replay", dst.to_str().unwrap()])
+            .assert()
+            .code(1)
+            .stderr(contains("REPLAY_ERROR"));
+    }
+
+    #[test]
+    fn t5a_open_data_near_integer_refused_live_and_on_replay() {
+        let dir = scratch("t5a-int-open").unwrap();
+        let live_steps = format!(
+            r#"[{{"input":{{"kind":"open","protocol":"w","data":{{"area":"alpha","count":{NEAR}}}}},"expect":{{"result":{{"ok":false,"code":"INVALID_CASE_DATA"}}}}}}]"#
+        );
+        let live_path = write_text(
+            &dir,
+            "live.scenario.json",
+            &scen_json("t5a/int-open-live", INT_SPEC, "{}", &live_steps),
+        );
+        telar()
+            .args(["scenario", "run", &live_path])
+            .assert()
+            .code(0)
+            .stdout(contains("PASSED"));
+
+        let ok_steps = r#"[{"input":{"kind":"open","protocol":"w","data":{"area":"alpha","count":2.0},"as":"c"}}]"#;
+        let trail = run_trail(
+            &dir,
+            "ok",
+            &scen_json("t5a/int-open-ok", INT_SPEC, "{}", ok_steps),
+        );
+        tamper_fact_and_expect_replay_err(
+            &trail,
+            &dir.join("bad.sqlite"),
+            "case-opened",
+            r#""count":2"#,
+        );
+    }
+
+    #[test]
+    fn t5a_answer_and_record_data_near_integer_refused_live_and_on_replay() {
+        let dir = scratch("t5a-int-ans").unwrap();
+        let live_steps = format!(
+            r#"[{{"input":{{"kind":"open","protocol":"w","data":{{"area":"beta","count":2}},"as":"c"}}}},{{"input":{{"kind":"bind-seat","binding":"all","role":"actor","as":"s"}}}},{{"input":{{"kind":"answer","case":"$c","seat":"$s","payload":{{"n":{NEAR}}}}},"expect":{{"result":{{"ok":false,"code":"INVALID_ANSWER_SHAPE"}}}}}}]"#
+        );
+        let live_path = write_text(
+            &dir,
+            "live.scenario.json",
+            &scen_json("t5a/int-ans-live", INT_SPEC, "{}", &live_steps),
+        );
+        telar()
+            .args(["scenario", "run", &live_path])
+            .assert()
+            .code(0)
+            .stdout(contains("PASSED"));
+
+        let ok_steps = r#"[{"input":{"kind":"open","protocol":"w","data":{"area":"beta","count":2},"as":"c"}},{"input":{"kind":"bind-seat","binding":"all","role":"actor","as":"s"}},{"input":{"kind":"answer","case":"$c","seat":"$s","payload":{"n":2.0}}}]"#;
+        let trail = run_trail(
+            &dir,
+            "ok",
+            &scen_json("t5a/int-ans-ok", INT_SPEC, "{}", ok_steps),
+        );
+        tamper_fact_and_expect_replay_err(
+            &trail,
+            &dir.join("bad-ans.sqlite"),
+            "answer-recorded",
+            r#""n":2"#,
+        );
+        tamper_fact_and_expect_replay_err(
+            &trail,
+            &dir.join("bad-data.sqlite"),
+            "case-data-recorded",
+            r#""value":2"#,
+        );
+    }
+
+    #[test]
+    fn t5a_message_payload_near_integer_refused_live_and_on_replay() {
+        let dir = scratch("t5a-int-msg").unwrap();
+        let live_steps = format!(
+            r#"[{{"input":{{"kind":"open","protocol":"w","data":{{"area":"beta","count":2}},"as":"c"}}}},{{"input":{{"kind":"bind-seat","binding":"all","role":"actor","as":"s"}}}},{{"input":{{"kind":"message","case":"$c","seat":"$s","toRole":"actor","messageKind":"note","payload":{{"n":{NEAR}}}}},"expect":{{"result":{{"ok":false,"code":"INVALID_MESSAGE"}}}}}}]"#
+        );
+        let live_path = write_text(
+            &dir,
+            "live.scenario.json",
+            &scen_json("t5a/int-msg-live", INT_SPEC, "{}", &live_steps),
+        );
+        telar()
+            .args(["scenario", "run", &live_path])
+            .assert()
+            .code(0)
+            .stdout(contains("PASSED"));
+
+        let ok_steps = r#"[{"input":{"kind":"open","protocol":"w","data":{"area":"beta","count":2},"as":"c"}},{"input":{"kind":"bind-seat","binding":"all","role":"actor","as":"s"}},{"input":{"kind":"message","case":"$c","seat":"$s","toRole":"actor","messageKind":"note","payload":{"n":2.0}}}]"#;
+        let trail = run_trail(
+            &dir,
+            "ok",
+            &scen_json("t5a/int-msg-ok", INT_SPEC, "{}", ok_steps),
+        );
+        tamper_fact_and_expect_replay_err(
+            &trail,
+            &dir.join("bad.sqlite"),
+            "message-recorded",
+            r#""n":2"#,
+        );
+    }
+
+    #[test]
+    fn t5a_world_seats_payload_near_integer_refused_live_and_on_replay() {
+        let dir = scratch("t5a-int-seats").unwrap();
+        let steps = r#"[{"input":{"kind":"open","protocol":"w","data":{"area":"beta","count":2},"as":"c"}},{"input":{"kind":"bind-seat","binding":"all","role":"actor","as":"s"}}]"#;
+        let bad_world = format!(
+            r#"{{"seats":{{"actor":[{{"onCase":"$c","onShape":"ans","payload":{{"n":{NEAR}}}}}]}}}}"#
+        );
+        let bad_path = write_text(
+            &dir,
+            "bad.scenario.json",
+            &scen_json("t5a/int-seats-bad", INT_SPEC, &bad_world, steps),
+        );
+        telar()
+            .args(["scenario", "run", &bad_path])
+            .assert()
+            .code(1)
+            .stderr(contains("FAILED"))
+            .stderr(contains("INVALID_ANSWER_SHAPE"));
+
+        let ok_world =
+            r#"{"seats":{"actor":[{"onCase":"$c","onShape":"ans","payload":{"n":2.0}}]}}"#;
+        let trail = run_trail(
+            &dir,
+            "ok",
+            &scen_json("t5a/int-seats-ok", INT_SPEC, ok_world, steps),
+        );
+        tamper_fact_and_expect_replay_err(
+            &trail,
+            &dir.join("bad.sqlite"),
+            "answer-recorded",
+            r#""n":2"#,
+        );
+    }
+
+    #[test]
+    fn t5a_bind_index_and_bound_limit_near_integer_refused_live_and_on_replay() {
+        let dir = scratch("t5a-int-bound").unwrap();
+        let bad_bind = format!(
+            r#"[{{"input":{{"kind":"open","protocol":"w","data":{{"area":"alpha","count":2}},"as":"c"}},"bind":{{"c2":{{"kind":"case","protocol":"w","index":{NEAR}}}}}}}]"#
+        );
+        let bind_path = write_text(
+            &dir,
+            "bind.scenario.json",
+            &scen_json("t5a/int-bind", INT_SPEC, "{}", &bad_bind),
+        );
+        telar()
+            .args(["check", "scenario", &bind_path])
+            .assert()
+            .code(1)
+            .stderr(contains("steps[0].bind.c2.index"));
+
+        let ok_steps = r#"[{"input":{"kind":"open","protocol":"w","data":{"area":"alpha","count":2},"as":"c"}},{"input":{"kind":"bind-seat","binding":"all","role":"actor","as":"s"}},{"input":{"kind":"answer","case":"$c","seat":"$s","payload":{"n":2}}},{"input":{"kind":"answer","case":"$c","seat":"$s","payload":{"n":2}},"expect":{"result":{"ok":false,"code":"BOUND_REACHED"}}}]"#;
+        let trail = run_trail(
+            &dir,
+            "ok",
+            &scen_json("t5a/int-bound-ok", INT_SPEC, "{}", ok_steps),
+        );
+        tamper_fact_and_expect_replay_err(
+            &trail,
+            &dir.join("bad-limit.sqlite"),
+            "bound-limit-reached",
+            r#""limit":1"#,
+        );
+    }
+
+    #[test]
+    fn t5a_spec_by_field_bound_near_integer_refused_live_and_on_replay() {
+        let dir = scratch("t5a-int-spec").unwrap();
+        let bad_spec = INT_SPEC.replace(r#""alpha":1"#, &format!(r#""alpha":{NEAR}"#));
+        let steps = r#"[{"input":{"kind":"open","protocol":"w","data":{"area":"alpha","count":2},"as":"c"}}]"#;
+        let bad_path = write_text(
+            &dir,
+            "bad-spec.scenario.json",
+            &scen_json("t5a/int-spec-bad", &bad_spec, "{}", steps),
+        );
+        telar()
+            .args(["check", "scenario", &bad_path])
+            .assert()
+            .code(1)
+            .stderr(contains("INVALID"));
+
+        let trail = run_trail(
+            &dir,
+            "ok",
+            &scen_json("t5a/int-spec-ok", INT_SPEC, "{}", steps),
+        );
+        let dst = dir.join("bad-art.sqlite");
+        fs::copy(&trail, &dst).unwrap();
+        let conn = Connection::open(&dst).unwrap();
+        conn.execute_batch("DROP TRIGGER spec_artifacts_no_update;")
+            .unwrap();
+        conn.execute(
+            "UPDATE spec_artifacts SET canonical_json = replace(canonical_json, ?1, ?2)",
+            [r#""alpha":1"#, &format!(r#""alpha":{NEAR}"#)],
+        )
+        .unwrap();
+        drop(conn);
+        telar()
+            .args(["scenario", "replay", dst.to_str().unwrap()])
+            .assert()
+            .code(1)
+            .stderr(contains("REPLAY_ERROR"));
+    }
+}

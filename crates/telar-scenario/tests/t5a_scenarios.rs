@@ -5,9 +5,7 @@ mod tests {
     use telar_core::world::{GrantIssuer, PowerKind};
     use telar_powers::files::FilesPower;
     use telar_scenario::loader::load_scenario_from_str;
-    use telar_scenario::runner::{
-        ScenarioOutcome, run_loaded_scenario_in_memory, run_loaded_scenario_with_trail,
-    };
+    use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
     use telar_scratch::scratch;
     use telar_std::register_validators;
 
@@ -42,7 +40,7 @@ mod tests {
             "steps": steps
         });
         let loaded = load_scenario_from_str(&scen.to_string(), None, "").unwrap();
-        run_loaded_scenario_in_memory(&loaded, std_reg())
+        run_loaded_scenario(&loaded, RunOptions::in_memory(std_reg()))
     }
 
     #[test]
@@ -185,22 +183,10 @@ mod tests {
         });
         let steps_ok = json!([
             { "input": { "kind": "open", "protocol": "conversation", "data": { "kind": "subject", "title": "Auto", "doneWhen": "d", "area": "alpha", "notes": [] }, "as": "c1" } },
-            {
-                "input": { "kind": "bind-seat", "binding": "all", "role": "chief-of-staff", "as": "cos" },
-                "expect": { "data": { "$c1": { "notes": ["auto-1", "auto-2"] } } }
-            },
-            {
-                "input": { "kind": "answer", "case": "$c1", "seat": "$cos", "payload": { "_tag": "Note", "understood": "over" } },
-                "expect": { "result": { "ok": false, "code": "BOUND_REACHED" }, "debts": { "$c1": { "chief-of-staff": { "shape": "bound-resolution", "reason": "bound-reached" } } } }
-            },
-            {
-                "input": { "kind": "clock", "advanceMs": 1000 },
-                "expect": { "trail": { "scope": "step", "contains": [{ "kind": "bound-resolved", "resolution": "hold" }] } }
-            },
-            {
-                "input": { "kind": "answer", "case": "$c1", "seat": "$cos", "payload": { "_tag": "CloseRequest", "reason": "finish" } },
-                "expect": { "phases": { "$c1": "closed" } }
-            }
+            { "input": { "kind": "bind-seat", "binding": "all", "role": "chief-of-staff", "as": "cos" }, "expect": { "data": { "$c1": { "notes": ["auto-1", "auto-2"] } } } },
+            { "input": { "kind": "answer", "case": "$c1", "seat": "$cos", "payload": { "_tag": "Note", "understood": "over" } }, "expect": { "result": { "ok": false, "code": "BOUND_REACHED" }, "debts": { "$c1": { "chief-of-staff": { "shape": "bound-resolution", "reason": "bound-reached" } } } } },
+            { "input": { "kind": "clock", "advanceMs": 1000 }, "expect": { "trail": { "scope": "step", "contains": [{ "kind": "bound-resolved", "resolution": "hold" }] } } },
+            { "input": { "kind": "answer", "case": "$c1", "seat": "$cos", "payload": { "_tag": "CloseRequest", "reason": "finish" } }, "expect": { "phases": { "$c1": "closed" } } }
         ]);
         let spec: Value = serde_json::from_str(GUILD_SPEC).unwrap();
         let scen = json!({ "format": "telar.scenario/1", "id": "guild/world-seats", "title": "seats", "spec": spec, "world": world_ok, "steps": steps_ok });
@@ -209,10 +195,12 @@ mod tests {
         let kind = PowerKind::Files {
             root: dir.to_str().unwrap().to_owned(),
         };
-        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
-        let files = FilesPower::from_grant(grant).unwrap();
+        let files =
+            FilesPower::from_grant(GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap())
+                .unwrap();
+        let opts = RunOptions::in_memory(std_reg()).with_trail(&files, "trail.sqlite");
         assert_eq!(
-            run_loaded_scenario_with_trail(&loaded, &files, "trail.sqlite", std_reg()),
+            run_loaded_scenario(&loaded, opts),
             ScenarioOutcome::Passed { steps_run: 5 }
         );
         let bad_world = json!({ "seats": { "chief-of-staff": [{ "onCase": "$c1", "payload": { "_tag": "Bogus" } }] } });
@@ -279,11 +267,9 @@ mod tests {
         let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
         let files = FilesPower::from_grant(grant).unwrap();
         assert_eq!(
-            run_loaded_scenario_with_trail(
+            run_loaded_scenario(
                 &loaded,
-                &files,
-                "trail.sqlite",
-                ValidatorRegistry::new()
+                RunOptions::in_memory(ValidatorRegistry::new()).with_trail(&files, "trail.sqlite")
             ),
             ScenarioOutcome::Passed { steps_run: 2 }
         );
