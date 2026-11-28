@@ -6,8 +6,8 @@ use super::steps::{
     select_message_step, step_bound_blocked, verify_child_effect_open, verify_step_effect_message,
 };
 use super::{
-    BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseSnapshot, CaseTable,
-    ReplayError, join_display, proto_for, require_pinned_case,
+    BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase, CaseRecord, CaseSnapshot,
+    CaseTable, ReplayError, join_display, proto_for, require_pinned_case,
 };
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ExactJson, JsonInteger, MessageKindName, NonEmptyString,
@@ -56,6 +56,7 @@ pub(super) fn apply_open_t5a(
         scope,
         origin,
         data,
+        ..
     } = fact
     else {
         return Ok(());
@@ -73,6 +74,7 @@ pub(super) fn apply_open_t5a(
         });
     }
     let proto = proto_for(spec, protocol)?;
+    let bound_rule = open_bound_rule(proto, fact)?;
     verify_open_origin(table, proto, fact, spec, validators)?;
     if let Some(pid) = parent {
         verify_and_link_parent(artifacts, table, spec, (case_id, protocol, pid), origin)?;
@@ -92,9 +94,28 @@ pub(super) fn apply_open_t5a(
     };
     table.cases.insert(
         case_id.clone(),
-        CaseRecord::new_open(snapshot, resolve_effective_bounds(proto, data)),
+        CaseRecord::new_open(snapshot, resolve_effective_bounds(proto, data), bound_rule),
     );
     Ok(())
+}
+
+fn open_bound_rule(proto: &ProtocolSpec, fact: &Fact) -> Result<BoundRule, ReplayError> {
+    let Fact::CaseOpened {
+        case_id,
+        links_bounds,
+        ..
+    } = fact
+    else {
+        return Ok(BoundRule::PreT8a);
+    };
+    match (*links_bounds, proto.links_bounds()) {
+        (true, true) => Ok(BoundRule::Linked),
+        (false, _) => Ok(BoundRule::PreT8a),
+        (true, false) => Err(ReplayError::InvalidBound {
+            case_id: case_id.as_str().to_owned(),
+            reason: String::from("links_bounds on a protocol without linked bounds"),
+        }),
+    }
 }
 
 fn verify_and_link_parent(
@@ -157,34 +178,23 @@ fn verify_open_origin(
     };
     match origin {
         OpenOrigin::External => {
-            for (field, policy) in &proto.engine_managed_fields {
-                if data.get(field) != policy.default.as_ref() {
+            let mut caller_data = data.clone();
+            for field in proto.engine_managed_fields.keys() {
+                caller_data.remove(field);
+            }
+            let expected =
+                admit_external_open_data(proto, caller_data, &table.cases, (spec, validators))
+                    .map_err(|err| map_open_data_problem(case_id, err))?
+                    .into_inner();
+            for field in proto.engine_managed_fields.keys() {
+                if data.get(field) != expected.get(field) {
                     return Err(ReplayError::ForbiddenInitialField {
                         case_id: case_id.as_str().to_owned(),
                         field: field.clone(),
                     });
                 }
             }
-            let mut caller_data = data.clone();
-            for field in proto.engine_managed_fields.keys() {
-                caller_data.remove(field);
-            }
-            let admitted =
-                admit_external_open_data(proto, caller_data, spec, validators).map_err(|err| {
-                    match err {
-                        OpenDataProblem::ForbiddenField(field) => {
-                            ReplayError::ForbiddenInitialField {
-                                case_id: case_id.as_str().to_owned(),
-                                field,
-                            }
-                        }
-                        OpenDataProblem::InvalidData(message) => ReplayError::InvalidCaseData {
-                            case_id: case_id.as_str().to_owned(),
-                            message,
-                        },
-                    }
-                })?;
-            if admitted.into_inner() != *data {
+            if expected != *data {
                 return Err(ReplayError::InvalidCaseData {
                     case_id: case_id.as_str().to_owned(),
                     message: String::from("external open data does not match admitted data"),
@@ -193,6 +203,46 @@ fn verify_open_origin(
             Ok(())
         }
         OpenOrigin::ChildEffect { .. } => verify_child_effect_open(table, fact),
+    }
+}
+
+pub(super) fn map_open_data_problem(case_id: &CaseId, err: OpenDataProblem) -> ReplayError {
+    let cid = case_id.as_str().to_owned();
+    match err {
+        OpenDataProblem::ForbiddenField(field) => ReplayError::ForbiddenInitialField {
+            case_id: cid,
+            field,
+        },
+        OpenDataProblem::InvalidData(message) => ReplayError::InvalidCaseData {
+            case_id: cid,
+            message,
+        },
+        OpenDataProblem::UnknownCase(predecessor) => ReplayError::UnknownPredecessor {
+            case_id: cid,
+            predecessor,
+        },
+        OpenDataProblem::PredecessorNotClosed(predecessor) => ReplayError::PredecessorNotClosed {
+            case_id: cid,
+            predecessor,
+        },
+        OpenDataProblem::PredecessorProtocolMismatch {
+            case_id: predecessor,
+            expected,
+            actual,
+        } => ReplayError::PredecessorProtocolMismatch {
+            case_id: cid,
+            predecessor,
+            expected,
+            actual,
+        },
+        OpenDataProblem::PredecessorFieldMissing {
+            case_id: predecessor,
+            field,
+        } => ReplayError::PredecessorFieldMissing {
+            case_id: cid,
+            predecessor,
+            field,
+        },
     }
 }
 
