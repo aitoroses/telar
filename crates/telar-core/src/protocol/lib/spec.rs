@@ -423,6 +423,7 @@ fn collect_answer_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<AnswerNeedRef<'
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManagedFieldSource {
+    Unsourced,
     Default(ExactJson),
     ByField {
         field: FieldName,
@@ -434,8 +435,19 @@ pub enum ManagedFieldSource {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineManagedFieldPolicy {
-    pub source: Option<ManagedFieldSource>,
+    pub source: ManagedFieldSource,
     pub allow_from_parent_effect: bool,
+}
+
+impl EngineManagedFieldPolicy {
+    #[must_use]
+    pub const fn default(&self) -> Option<&ExactJson> {
+        match &self.source {
+            ManagedFieldSource::Default(value)
+            | ManagedFieldSource::ByField { default: value, .. } => Some(value),
+            ManagedFieldSource::Unsourced | ManagedFieldSource::FromPredecessor(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

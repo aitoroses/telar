@@ -5,8 +5,9 @@ mod tests {
     use serde_json::{Value, json};
     use telar_core::case::{Engine, EngineError, ReplayError, replay_from_store};
     use telar_core::protocol::{
-        CaseId, DataMap, ExactJson, InstallationSpec, ProtocolName, RoleName, SpecProblem,
-        StoredInstallationSpec, ValidatorRegistry, parse_exact_json, parse_strict_json,
+        CaseId, DataMap, ExactJson, InstallationSpec, ManagedFieldSource, ProtocolName, RoleName,
+        SpecProblem, StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
+        parse_strict_json,
     };
     use telar_core::seat::{SeatBinding, SeatId};
     use telar_core::trail::{Fact, StoredProvenance};
@@ -311,5 +312,17 @@ mod tests {
             .unwrap();
         assert_eq!(launch(&mut eng, &no_rung), "PREDECESSOR_FIELD_MISSING");
         replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+    }
+
+    #[test]
+    fn managed_field_policy_names_an_unsourced_field_and_its_default() {
+        let spec = InstallationSpec::from_json(SPEC).unwrap();
+        let fields =
+            &spec.cases().protocols()[&ProtocolName::new("outcome").unwrap()].engine_managed_fields;
+        let unsourced = &fields["settledRungIndex"];
+        assert_eq!(unsourced.source, ManagedFieldSource::Unsourced);
+        assert_eq!(unsourced.default(), None);
+        let none = parse_exact_json(r#""none""#).unwrap();
+        assert_eq!(fields["seenBy"].default(), Some(&none));
     }
 }

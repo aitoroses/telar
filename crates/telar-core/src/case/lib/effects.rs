@@ -85,7 +85,7 @@ fn resolve_predecessor_for_open<'a>(
     let needs_pred = proto
         .engine_managed_fields
         .values()
-        .any(|p| matches!(p.source, Some(ManagedFieldSource::FromPredecessor(_))));
+        .any(|p| matches!(p.source, ManagedFieldSource::FromPredecessor(_)));
     let Some(raw_val) = data.get(pf) else {
         return if needs_pred {
             Err(OpenDataProblem::InvalidData(format!(
@@ -126,10 +126,8 @@ fn fill_managed_fields(
         if data.contains_key(field) {
             continue;
         }
-        let Some(source) = &policy.source else {
-            continue;
-        };
-        let value = match source {
+        let value = match &policy.source {
+            ManagedFieldSource::Unsourced => continue,
             ManagedFieldSource::Default(v) => v.clone(),
             ManagedFieldSource::ByField {
                 field: key_field,

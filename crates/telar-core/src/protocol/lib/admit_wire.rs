@@ -332,7 +332,7 @@ fn convert_managed_source(
     from_pred: Option<FieldName>,
     exact_f: Option<&ExactJson>,
     fpath: &str,
-) -> Result<Option<ManagedFieldSource>, SpecProblem> {
+) -> Result<ManagedFieldSource, SpecProblem> {
     let default = exact_f.and_then(|f| f.get("default")).cloned();
     let by_field = exact_f.and_then(|f| f.get("byField"));
     if let Some(bf) = by_field {
@@ -344,7 +344,7 @@ fn convert_managed_source(
         }
         let def = default
             .ok_or_else(|| wire_err(&format!("{fpath}.default"), "byField requires default"))?;
-        return convert_managed_by_field(bf, def, &format!("{fpath}.byField")).map(Some);
+        return convert_managed_by_field(bf, def, &format!("{fpath}.byField"));
     }
     if let Some(fp) = from_pred {
         if default.is_some() {
@@ -353,9 +353,9 @@ fn convert_managed_source(
                 "fromPredecessor forbids default",
             ));
         }
-        return Ok(Some(ManagedFieldSource::FromPredecessor(fp)));
+        return Ok(ManagedFieldSource::FromPredecessor(fp));
     }
-    Ok(default.map(ManagedFieldSource::Default))
+    Ok(default.map_or(ManagedFieldSource::Unsourced, ManagedFieldSource::Default))
 }
 
 fn convert_managed_by_field(

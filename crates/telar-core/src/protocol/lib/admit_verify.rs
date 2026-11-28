@@ -877,10 +877,8 @@ impl<'a, 'b> Verifier<'a, 'b> {
         (fs, pol, reg): (&FieldSchema, &EngineManagedFieldPolicy, &ValidatorRegistry),
         fp: &str,
     ) {
-        let Some(src) = &pol.source else {
-            return;
-        };
-        match src {
+        match &pol.source {
+            ManagedFieldSource::Unsourced => {}
             ManagedFieldSource::Default(v) => {
                 self.check_managed_val(fs, v, reg, &format!("{fp}.default"));
             }
@@ -1365,7 +1363,11 @@ impl<'a, 'b> Verifier<'a, 'b> {
             }
         }
         for (f, fs) in cf {
-            if !fs.optional && !map.contains_key(f) && m.get(f).is_none_or(|p| p.source.is_none()) {
+            if !fs.optional
+                && !map.contains_key(f)
+                && m.get(f)
+                    .is_none_or(|p| p.source == ManagedFieldSource::Unsourced)
+            {
                 self.viol(&dp, format!("missing child field {f:?}"));
             }
         }
