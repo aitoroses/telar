@@ -399,9 +399,26 @@ fn check_brief_prose(brief: &Brief, at: &JsonPointer) -> Vec<FieldProblem> {
     ));
     for (idx, ev) in brief.evidence().iter().enumerate() {
         let path = at.child("evidence").index(idx).child("title");
+        problems.extend(check_inline_title(ev.title().as_str(), &path));
         problems.extend(check_prose_str(ev.title().as_str(), &path));
     }
     problems
+}
+
+fn check_inline_title(title: &str, at: &JsonPointer) -> Option<FieldProblem> {
+    let breaks_line = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if !title.chars().any(breaks_line) {
+        return None;
+    }
+    Some(FieldProblem::new(
+        at.clone(),
+        ProblemCode::Validator(ValidatorId::new(BRIEF_V2_VALIDATOR_ID).ok()?),
+        NonEmptyString::new("an evidence title must render as one link label").ok()?,
+        NonEmptyString::new(
+            "write the evidence title on one line, with no line breaks or control characters",
+        )
+        .ok()?,
+    ))
 }
 
 impl ValueValidator for BriefV2Validator {
