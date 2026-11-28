@@ -7,8 +7,12 @@ use crate::protocol::{
     CaseId, CheckId, DataMap, InstallationSpec, NonEmptyString, ProtocolName, StateName,
     ValidatorRegistry,
 };
-use crate::trail::{BatchId, Entry, Fact, FactId, OpenOrigin, StoreError, TrailStore};
+use crate::trail::{
+    BatchId, Entry, ExtensionObservation, Fact, FactId, OpenOrigin, Provenance, StepIndex,
+    StoreError, TrailStore,
+};
 use crate::world::{Clock, TimestampMs};
+use core::slice;
 use std::collections::BTreeMap;
 use thiserror::Error;
 
@@ -143,6 +147,48 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     #[must_use]
     pub fn awaited_checks(&self) -> Vec<AwaitedCheck> {
         self.reducer.awaited_checks()
+    }
+
+    #[must_use]
+    pub const fn extension_observations(&self) -> &BTreeMap<StepIndex, ExtensionObservation> {
+        self.reducer.extension_observations()
+    }
+
+    pub fn record_extension_observation(
+        &mut self,
+        observation: ExtensionObservation,
+        provenance_ref: Option<String>,
+    ) -> Result<Entry, EngineError> {
+        let provenance = Provenance::new("engine", provenance_ref, "extension-observed")
+            .map_err(ReplayError::InvalidTrailEntry)?;
+        let spec_hash = self.spec.cases().cases_hash();
+        self.reducer
+            .check_extension_observation(spec_hash, &observation)?;
+        let entry = Entry::from_engine(
+            (
+                BatchId::from_counter(self.next_batch),
+                FactId::from_counter(self.next_fact),
+            ),
+            self.clock.now_utc_ms(),
+            spec_hash.clone(),
+            provenance,
+            Fact::ExtensionObserved(observation.clone()),
+        );
+        let seq = self
+            .store
+            .append_batch(slice::from_ref(&entry))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                EngineError::Store(StoreError::Backend {
+                    message: String::from("extension observation commit returned no entry"),
+                })
+            })?;
+        self.reducer
+            .apply_extension_observation(spec_hash, observation)?;
+        self.next_batch = self.next_batch.saturating_add(1);
+        self.next_fact = self.next_fact.saturating_add(1);
+        Ok(entry.with_seq(seq))
     }
 
     pub fn open_case(
@@ -327,7 +373,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             (staged.batch_id.clone(), id),
             staged.at,
             self.spec.cases().cases_hash().clone(),
-            method,
+            Provenance::engine(method),
             fact,
         );
         apply_entry_to_table(

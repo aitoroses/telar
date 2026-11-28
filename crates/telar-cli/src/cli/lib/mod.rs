@@ -1,3 +1,7 @@
+mod plugins;
+
+use self::plugins::{PluginArgParser, PluginSpec, mint_process_power};
+use core::slice;
 use std::env;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -6,10 +10,9 @@ use telar_core::protocol::ValidatorRegistry;
 use telar_core::world::{GrantIssuer, PowerKind};
 use telar_powers::files::FilesPower;
 use telar_powers::process::ExitCode;
-use telar_scenario::loader::{LoadedScenario, ValidationIssue, load_scenario};
-use telar_scenario::runner::{
-    ScenarioOutcome, run_loaded_scenario_in_memory, run_loaded_scenario_with_trail,
-};
+use telar_scenario::loader::{ValidationIssue, load_scenario};
+use telar_scenario::plugin::PluginSet;
+use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
 use telar_store::sqlite::SqliteTrailStore;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,6 +30,7 @@ enum Command {
         paths: Vec<String>,
         unsupported: UnsupportedPolicy,
         trail: Option<String>,
+        plugins: Vec<PluginSpec>,
     },
     ScenarioReplay {
         trail_path: String,
@@ -36,6 +40,12 @@ enum Command {
 struct Streams<'a, O: Write, E: Write> {
     out: &'a mut O,
     err: &'a mut E,
+}
+
+struct ExpandedScenario {
+    display: String,
+    files: FilesPower,
+    rel: String,
 }
 
 pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::Result<ExitCode> {
@@ -50,7 +60,14 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
             paths,
             unsupported,
             trail,
-        }) => cmd_run(&paths, unsupported, trail.as_deref(), &mut streams),
+            plugins,
+        }) => cmd_run(
+            &paths,
+            unsupported,
+            trail.as_deref(),
+            &plugins,
+            &mut streams,
+        ),
         Ok(Command::ScenarioReplay { trail_path }) => cmd_replay(&trail_path, &mut streams),
         Err(msg) => {
             writeln!(streams.err, "error: {msg}")?;
@@ -70,23 +87,28 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         (Some("scenario"), Some("run")) => parse_run_args(args.get(2..).unwrap_or_default()),
         (Some("scenario"), Some("replay")) => parse_replay_args(args.get(2..).unwrap_or_default()),
         _ => Err(String::from(
-            "usage: telar <--version | check scenario <paths...> | scenario run <paths...> [--allow-unsupported] [--trail <path>] | scenario replay <trail.sqlite>>",
+            "usage: telar <--version | check scenario <paths...> | scenario run [--plugin <ns> --exec <bin> [--arg <v>...]] [--allow-unsupported] [--trail <path>] [--] <paths...> | scenario replay <trail.sqlite>>",
         )),
     }
 }
 
 fn parse_check_args(rest: &[String]) -> Result<Command, String> {
-    if rest.is_empty() {
-        return Err(String::from("usage: telar check scenario <paths...>"));
-    }
+    let mut paths = Vec::new();
+    let mut positional_only = false;
     for arg in rest {
-        if arg.starts_with('-') {
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        if !positional_only && arg.starts_with('-') {
             return Err(format!("unknown flag {arg}"));
         }
+        paths.push(arg.clone());
     }
-    Ok(Command::CheckScenario {
-        paths: rest.to_vec(),
-    })
+    if paths.is_empty() {
+        return Err(String::from("usage: telar check scenario <paths...>"));
+    }
+    Ok(Command::CheckScenario { paths })
 }
 
 fn parse_replay_args(rest: &[String]) -> Result<Command, String> {
@@ -106,55 +128,79 @@ fn parse_run_args(rest: &[String]) -> Result<Command, String> {
     let mut paths = Vec::new();
     let mut unsupported = UnsupportedPolicy::Fail;
     let mut trail: Option<String> = None;
+    let mut parser = PluginArgParser::default();
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--allow-unsupported" => unsupported = UnsupportedPolicy::Allow,
+            "--" => {
+                parser.finish_active()?;
+                paths.extend(iter.cloned());
+                break;
+            }
+            "--plugin" => parser.start_plugin(req_flag_val(&mut iter, "--plugin")?)?,
+            "--exec" => parser.set_exec(req_flag_val(&mut iter, "--exec")?)?,
+            "--arg" => parser.push_arg(req_flag_val(&mut iter, "--arg")?)?,
+            "--allow-unsupported" => {
+                parser.finish_active()?;
+                unsupported = UnsupportedPolicy::Allow;
+            }
             "--trail" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| String::from("--trail requires a path argument"))?;
-                trail = Some(value.clone());
+                parser.finish_active()?;
+                trail = Some(req_flag_val(&mut iter, "--trail")?.to_owned());
             }
-            other if other.starts_with('-') => {
-                return Err(format!("unknown flag {other}"));
+            other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
+            _ => {
+                parser.finish_active()?;
+                paths.push(arg.clone());
             }
-            _ => paths.push(arg.clone()),
         }
     }
+    let plugins = parser.finish()?;
     if paths.is_empty() {
         return Err(String::from(
-            "usage: telar scenario run <paths...> [--allow-unsupported] [--trail <path>]",
+            "usage: telar scenario run [--plugin <ns> --exec <bin> [--arg <v>...]] [--allow-unsupported] [--trail <path>] [--] <paths...>",
         ));
-    }
-    if trail.is_some() && paths.len() > 1 {
-        return Err(String::from("--trail supports one scenario path at a time"));
     }
     Ok(Command::ScenarioRun {
         paths,
         unsupported,
         trail,
+        plugins,
     })
+}
+
+fn req_flag_val<'a>(iter: &mut slice::Iter<'a, String>, flag: &str) -> Result<&'a str, String> {
+    iter.next()
+        .map(String::as_str)
+        .ok_or_else(|| format!("{flag} requires a value"))
 }
 
 fn cmd_check<O: Write, E: Write>(
     paths: &[String],
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
+    let expanded = match expand_cli_paths(paths) {
+        Ok(items) => items,
+        Err(msg) => {
+            writeln!(streams.err, "error: {msg}")?;
+            return Ok(ExitCode::from(1));
+        }
+    };
     let mut invalid = false;
-    for raw_path in paths {
-        match load_from_cli_path(raw_path) {
+    for item in &expanded {
+        match load_scenario(&item.files, &item.rel) {
             Ok(loaded) => {
                 writeln!(
                     streams.out,
-                    "VALID {raw_path}: {} ({} steps)",
+                    "VALID {}: {} ({} steps)",
+                    item.display,
                     loaded.id,
                     loaded.steps.len()
                 )?;
             }
             Err(issues) => {
                 invalid = true;
-                write_issues(raw_path, &issues, streams.err)?;
+                write_issues(&item.display, &issues, streams.err)?;
             }
         }
     }
@@ -169,11 +215,40 @@ fn cmd_run<O: Write, E: Write>(
     paths: &[String],
     policy: UnsupportedPolicy,
     trail: Option<&str>,
+    plugin_specs: &[PluginSpec],
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
+    let expanded = match expand_cli_paths(paths) {
+        Ok(items) => items,
+        Err(msg) => {
+            writeln!(streams.err, "error: {msg}")?;
+            return Ok(ExitCode::from(1));
+        }
+    };
+    if trail.is_some() && expanded.len() > 1 {
+        writeln!(
+            streams.err,
+            "error: --trail supports one scenario path at a time"
+        )?;
+        return Ok(ExitCode::from(1));
+    }
+    let minted = if plugin_specs.is_empty() {
+        None
+    } else {
+        match mint_process_power(plugin_specs) {
+            Ok(pair) => Some(pair),
+            Err(msg) => {
+                writeln!(streams.err, "error: {msg}")?;
+                return Ok(ExitCode::from(1));
+            }
+        }
+    };
+    let plugin_set = minted
+        .as_ref()
+        .map(|(power, cmds)| PluginSet::new(power, cmds.clone()));
     let mut exit_code: u8 = 0;
-    for raw_path in paths {
-        let code = run_one_path(raw_path, policy, trail, streams)?;
+    for item in &expanded {
+        let code = run_one_item(item, policy, trail, plugin_set.as_ref(), streams)?;
         if code == 1 {
             exit_code = 1;
         } else if code == 2 && exit_code == 0 {
@@ -183,33 +258,33 @@ fn cmd_run<O: Write, E: Write>(
     Ok(ExitCode::from(exit_code))
 }
 
-fn run_one_path<O: Write, E: Write>(
-    raw_path: &str,
+fn run_one_item<O: Write, E: Write>(
+    item: &ExpandedScenario,
     policy: UnsupportedPolicy,
     trail: Option<&str>,
+    plugins: Option<&PluginSet<'_>>,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<u8> {
-    let loaded = match load_from_cli_path(raw_path) {
+    let loaded = match load_scenario(&item.files, &item.rel) {
         Ok(s) => s,
         Err(issues) => {
-            write_issues(raw_path, &issues, streams.err)?;
+            write_issues(&item.display, &issues, streams.err)?;
             return Ok(1);
         }
     };
+    let base_opts = RunOptions::in_memory(ValidatorRegistry::new()).with_plugins(plugins);
     let outcome = if let Some(trail_path) = trail {
         match grant_for_path(trail_path) {
-            Ok((files, rel)) => {
-                run_loaded_scenario_with_trail(&loaded, &files, &rel, ValidatorRegistry::new())
-            }
+            Ok((files, rel)) => run_loaded_scenario(&loaded, base_opts.with_trail(&files, &rel)),
             Err(msg) => {
-                writeln!(streams.err, "FAILED {raw_path}: {msg}")?;
+                writeln!(streams.err, "FAILED {}: {msg}", item.display)?;
                 return Ok(1);
             }
         }
     } else {
-        run_loaded_scenario_in_memory(&loaded, ValidatorRegistry::new())
+        run_loaded_scenario(&loaded, base_opts)
     };
-    report_outcome(raw_path, &loaded.id, outcome, policy, streams)
+    report_outcome(&item.display, &loaded.id, outcome, policy, streams)
 }
 
 fn report_outcome<O: Write, E: Write>(
@@ -321,10 +396,31 @@ fn cmd_replay<O: Write, E: Write>(
     }
 }
 
-fn load_from_cli_path(raw_path: &str) -> Result<LoadedScenario, Vec<ValidationIssue>> {
-    let (files, rel) =
-        grant_for_path(raw_path).map_err(|msg| vec![ValidationIssue::new("", msg)])?;
-    load_scenario(&files, &rel)
+fn expand_cli_paths(paths: &[String]) -> Result<Vec<ExpandedScenario>, String> {
+    let mut out = Vec::new();
+    for raw_path in paths {
+        let (files, rel) = grant_for_path(raw_path)?;
+        let entries = files
+            .expand_scenario_paths(&rel)
+            .map_err(|err| format!("{raw_path}: {err}"))?;
+        if entries.is_empty() {
+            return Err(format!("no *.scenario.json files found in {raw_path}"));
+        }
+        let single_same = entries.len() == 1 && entries.first().map(String::as_str) == Some(&rel);
+        for item_rel in entries {
+            let display = if single_same {
+                raw_path.clone()
+            } else {
+                item_rel.clone()
+            };
+            out.push(ExpandedScenario {
+                display,
+                files: files.clone(),
+                rel: item_rel,
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn grant_for_path(raw_path: &str) -> Result<(FilesPower, String), String> {

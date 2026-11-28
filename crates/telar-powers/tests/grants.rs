@@ -16,24 +16,25 @@ mod tests {
         let files_kind = PowerKind::Files {
             root: String::from("/granted"),
         };
+        let process_kind = PowerKind::Process {
+            allowed_execs: Vec::new(),
+        };
         let issuer = GrantIssuer::new(vec![
             PowerKind::Clock,
             files_kind.clone(),
             PowerKind::Network,
-            PowerKind::Process,
+            process_kind.clone(),
         ]);
         let clock = issuer.issue(PowerKind::Clock).unwrap();
-        let files = issuer.issue(files_kind.clone()).unwrap();
+        let files = issuer.issue(files_kind).unwrap();
         let network = issuer.issue(PowerKind::Network).unwrap();
-        let process = issuer.issue(PowerKind::Process).unwrap();
+        let process = issuer.issue(process_kind.clone()).unwrap();
 
         assert_eq!(
             GrantIssuer::new(Vec::new())
-                .issue(PowerKind::Process)
+                .issue(process_kind.clone())
                 .unwrap_err(),
-            GrantError::NotGranted {
-                kind: PowerKind::Process,
-            }
+            GrantError::NotGranted { kind: process_kind }
         );
         assert_eq!(
             ClockPower::from_grant(clock.clone()).unwrap().grant(),
@@ -51,20 +52,16 @@ mod tests {
             ProcessPower::from_grant(process.clone()).unwrap().grant(),
             &process
         );
-        assert_wrong_powers(files_kind, files, network, clock, process);
+        assert_wrong_powers(files, network, clock, process);
     }
 
-    fn assert_wrong_powers(
-        files_kind: PowerKind,
-        files: Grant,
-        network: Grant,
-        clock: Grant,
-        process: Grant,
-    ) {
+    fn assert_wrong_powers(files: Grant, network: Grant, clock: Grant, process: Grant) {
+        let files_kind = files.kind().clone();
+        let process_kind = process.kind().clone();
         assert_eq!(
             ProcessPower::from_grant(files).unwrap_err(),
             GrantError::WrongPower {
-                expected: PowerKind::Process,
+                expected: process_kind.clone(),
                 actual: files_kind,
             }
         );
@@ -88,7 +85,7 @@ mod tests {
             ClockPower::from_grant(process).unwrap_err(),
             GrantError::WrongPower {
                 expected: PowerKind::Clock,
-                actual: PowerKind::Process,
+                actual: process_kind,
             }
         );
     }

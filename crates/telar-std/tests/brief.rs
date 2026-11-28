@@ -2,8 +2,8 @@
 mod tests {
     use serde_json::{Value, json};
     use telar_core::protocol::{
-        NonEmptyString, SchemaName, StoredInstallationSpec, ValidatorRegistry, parse_strict_json,
-        validate_value,
+        ExactJson, NonEmptyString, SchemaName, StoredInstallationSpec, ValidatorRegistry,
+        parse_exact_json, validate_value,
     };
     use telar_std::brief::{
         BRIEF_VALIDATOR_ID, Brief, BriefError, BriefOption, BriefRecommendation, Urgency,
@@ -60,8 +60,9 @@ mod tests {
 
     #[test]
     fn std_brief_parity_fixture_matches_decoder_and_validator_seam() {
-        let doc = parse_strict_json(PARITY_JSON).unwrap();
-        let spec = StoredInstallationSpec::from_value(brief_spec())
+        let doc = parse_exact_json(PARITY_JSON).unwrap();
+        let spec = StoredInstallationSpec::from_json_str(&brief_spec().to_string())
+            .unwrap()
             .admit()
             .unwrap();
         let schemas = spec.cases().schemas();
@@ -69,21 +70,24 @@ mod tests {
         let mut reg = ValidatorRegistry::new();
         telar_std::register_validators(&mut reg);
 
-        for case in doc["valid"].as_array().unwrap() {
-            let name = case["name"].as_str().unwrap();
-            let brief = Brief::from_value(&case["payload"]).unwrap();
+        let valid = doc.get("valid").unwrap().as_array().unwrap();
+        for case in valid {
+            let name = case.get("name").and_then(ExactJson::as_str).unwrap();
+            let payload = case.get("payload").unwrap();
+            let brief = Brief::from_exact(payload).unwrap();
             assert!(!brief.options().is_empty(), "{name}");
-            let errs = validate_value(schema, &case["payload"], schemas, &reg);
+            let errs = validate_value(schema, payload, schemas, &reg);
             assert_eq!(errs, vec![], "valid case {name}");
         }
-        let first = Brief::from_value(&doc["valid"][0]["payload"]).unwrap();
+        let first = Brief::from_exact(valid[0].get("payload").unwrap()).unwrap();
         assert_eq!(first.evidence()[0].kind().as_str(), "pr");
         assert_eq!(first.urgency(), Urgency::Normal);
 
-        for case in doc["invalid"].as_array().unwrap() {
-            let name = case["name"].as_str().unwrap();
-            assert!(Brief::from_value(&case["payload"]).is_err(), "{name}");
-            let errs = validate_value(schema, &case["payload"], schemas, &reg);
+        for case in doc.get("invalid").unwrap().as_array().unwrap() {
+            let name = case.get("name").and_then(ExactJson::as_str).unwrap();
+            let payload = case.get("payload").unwrap();
+            assert!(Brief::from_exact(payload).is_err(), "{name}");
+            let errs = validate_value(schema, payload, schemas, &reg);
             assert!(!errs.is_empty(), "invalid case {name}");
         }
     }

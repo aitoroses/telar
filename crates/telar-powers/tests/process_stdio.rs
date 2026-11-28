@@ -1,0 +1,190 @@
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+    use std::time::Instant;
+    use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
+    use telar_powers::process::{CallDeadline, ProcessError, ProcessPower};
+    use telar_scratch::scratch;
+
+    fn process_power(allowed: Vec<AllowedCommand>) -> ProcessPower {
+        let kind = PowerKind::Process {
+            allowed_execs: allowed,
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        ProcessPower::from_grant(grant).unwrap()
+    }
+
+    fn sh_args(script: &str) -> Vec<String> {
+        vec![String::from("-c"), script.to_owned()]
+    }
+
+    #[test]
+    fn process_power_allows_granted_command_and_exchanges_stdio_lines() {
+        let args = sh_args(
+            "echo '{\"type\":\"declare\"}'; while IFS= read -r line; do printf 'echo:%s\\n' \"$line\"; done",
+        );
+        let cmd = AllowedCommand::new("/bin/sh", args.clone()).unwrap();
+        let power = process_power(vec![cmd]);
+        let mut child = power.spawn_stdio("/bin/sh", &args).unwrap();
+        assert_eq!(
+            child.read_line().unwrap().as_deref(),
+            Some("{\"type\":\"declare\"}")
+        );
+        child.write_line("{\"id\":\"s-1\"}").unwrap();
+        assert_eq!(
+            child.read_line().unwrap().as_deref(),
+            Some("echo:{\"id\":\"s-1\"}")
+        );
+        let shutdown = child.close_stdin_and_wait().unwrap();
+        assert_eq!(shutdown.exit_code(), 0);
+        assert_eq!(shutdown.trailing_stdout(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn process_power_refuses_ungranted_executable_or_args_without_spawning() {
+        let dir = scratch("proc-refuse").unwrap();
+        let canary = dir.join("should-not-exist");
+        let granted_args = sh_args("echo ok");
+        let cmd = AllowedCommand::new("/bin/sh", granted_args).unwrap();
+        let power = process_power(vec![cmd]);
+
+        let ungranted_args = sh_args(&format!("touch '{}'", canary.display()));
+        let err = power.spawn_stdio("/bin/sh", &ungranted_args).unwrap_err();
+        assert!(matches!(err, ProcessError::CommandNotGranted { .. }));
+        assert!(!canary.exists());
+
+        let err2 = power.spawn_stdio("/usr/bin/env", &[]).unwrap_err();
+        assert!(matches!(err2, ProcessError::CommandNotGranted { .. }));
+    }
+
+    #[test]
+    fn process_power_enforces_timeout_and_captures_stderr() {
+        let args = sh_args("echo 'hanging plugin' >&2; sleep 30");
+        let cmd = AllowedCommand::new("/bin/sh", args.clone()).unwrap();
+        let power = process_power(vec![cmd]);
+        let mut child = power.spawn_stdio("/bin/sh", &args).unwrap();
+        let err = child
+            .read_line_timeout(Duration::from_millis(150))
+            .unwrap_err();
+        let ProcessError::TimedOut { stderr, .. } = err else {
+            panic!("expected TimedOut, got {err:?}");
+        };
+        assert!(stderr.contains("hanging plugin"), "stderr was {stderr:?}");
+    }
+
+    #[test]
+    fn process_power_reports_crash_with_exit_code_and_stderr_and_rejects_multiline() {
+        let crash_args = sh_args("echo 'fatal boom' >&2; exit 42");
+        let ok_args = sh_args("cat");
+        let power = process_power(vec![
+            AllowedCommand::new("/bin/sh", crash_args.clone()).unwrap(),
+            AllowedCommand::new("/bin/sh", ok_args.clone()).unwrap(),
+        ]);
+
+        let mut crashed = power.spawn_stdio("/bin/sh", &crash_args).unwrap();
+        let err = crashed.read_line().unwrap_err();
+        let ProcessError::Crashed { exit_code, stderr } = err else {
+            panic!("expected Crashed, got {err:?}");
+        };
+        assert_eq!(exit_code, Some(42));
+        assert!(stderr.contains("fatal boom"), "stderr was {stderr:?}");
+
+        let mut ok_proc = power.spawn_stdio("/bin/sh", &ok_args).unwrap();
+        assert!(matches!(
+            ok_proc.write_line("line1\nline2").unwrap_err(),
+            ProcessError::InvalidLine { .. }
+        ));
+        assert_eq!(ok_proc.close_stdin_and_wait().unwrap().exit_code(), 0);
+    }
+
+    #[test]
+    fn f2_requires_trailing_lf_and_returns_trailing_stdout_on_shutdown() {
+        let no_lf = sh_args("printf '{\"type\":\"declare\"}'");
+        let trailing = sh_args("cat >/dev/null; echo 'trailing-frame'");
+        let bad_trailing = sh_args("cat >/dev/null; printf 'unterminated'");
+        let power = process_power(vec![
+            AllowedCommand::new("/bin/sh", no_lf.clone()).unwrap(),
+            AllowedCommand::new("/bin/sh", trailing.clone()).unwrap(),
+            AllowedCommand::new("/bin/sh", bad_trailing.clone()).unwrap(),
+        ]);
+
+        let mut p1 = power.spawn_stdio("/bin/sh", &no_lf).unwrap();
+        let err = p1.read_line().unwrap_err();
+        assert!(
+            matches!(err, ProcessError::Io { ref message, .. } if message.contains("LF")),
+            "got: {err:?}"
+        );
+
+        let p2 = power.spawn_stdio("/bin/sh", &trailing).unwrap();
+        let shutdown = p2.close_stdin_and_wait().unwrap();
+        assert_eq!(shutdown.exit_code(), 0);
+        assert_eq!(shutdown.trailing_stdout(), ["trailing-frame"]);
+
+        let p3 = power.spawn_stdio("/bin/sh", &bad_trailing).unwrap();
+        let err3 = p3.close_stdin_and_wait().unwrap_err();
+        assert!(
+            matches!(err3, ProcessError::Io { ref message, .. } if message.contains("LF")),
+            "got: {err3:?}"
+        );
+    }
+
+    #[test]
+    fn f4_eof_and_shutdown_respect_deadline_even_when_child_sleeps() {
+        let close_stdout = sh_args("exec 1>&-; sleep 30");
+        let close_both = sh_args("exec 1>&- 2>&-; sleep 30");
+        let power = process_power(vec![
+            AllowedCommand::new("/bin/sh", close_stdout.clone()).unwrap(),
+            AllowedCommand::new("/bin/sh", close_both.clone()).unwrap(),
+        ]);
+
+        let start = Instant::now();
+        let mut p1 = power.spawn_stdio("/bin/sh", &close_stdout).unwrap();
+        let err1 = p1
+            .read_line_timeout(Duration::from_millis(150))
+            .unwrap_err();
+        assert!(matches!(err1, ProcessError::TimedOut { .. }), "{err1:?}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let start2 = Instant::now();
+        let mut p2 = power.spawn_stdio("/bin/sh", &close_both).unwrap();
+        let err2 = p2
+            .read_line_timeout(Duration::from_millis(150))
+            .unwrap_err();
+        assert!(matches!(err2, ProcessError::TimedOut { .. }), "{err2:?}");
+        assert!(start2.elapsed() < Duration::from_secs(2));
+
+        let start3 = Instant::now();
+        let p3 = power.spawn_stdio("/bin/sh", &close_both).unwrap();
+        let err3 = p3
+            .close_stdin_and_wait_timeout(Duration::from_millis(150))
+            .unwrap_err();
+        assert!(matches!(err3, ProcessError::TimedOut { .. }), "{err3:?}");
+        assert!(start3.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn f4_write_line_before_bounds_slow_stdin_reader_and_expired_deadline() {
+        let sleeper = sh_args("sleep 30");
+        let power = process_power(vec![
+            AllowedCommand::new("/bin/sh", sleeper.clone()).unwrap(),
+        ]);
+        let big = "a".repeat(262_144);
+
+        let start = Instant::now();
+        let mut proc_slow = power.spawn_stdio("/bin/sh", &sleeper).unwrap();
+        let err = proc_slow
+            .write_line_timeout(&big, Duration::from_millis(150))
+            .unwrap_err();
+        assert!(matches!(err, ProcessError::TimedOut { .. }), "{err:?}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let mut proc_expired = power.spawn_stdio("/bin/sh", &sleeper).unwrap();
+        let err_exp = proc_expired
+            .write_line_before("small", CallDeadline::start(Duration::ZERO))
+            .unwrap_err();
+        assert!(
+            matches!(err_exp, ProcessError::TimedOut { .. }),
+            "{err_exp:?}"
+        );
+    }
+}

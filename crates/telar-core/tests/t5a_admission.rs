@@ -3,12 +3,17 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use telar_core::protocol::{
-        InstallationSpec, MessageKindName, ProtocolName, RoleName, SchemaName, SpecProblem,
-        SpecProblemKind, StateName, StepName, StoredInstallationSpec, parse_strict_json,
+        ExactJson, InstallationSpec, MessageKindName, ProtocolName, RoleName, SchemaName,
+        SpecProblem, SpecProblemKind, StateName, StepName, StoredInstallationSpec,
+        parse_exact_json, parse_strict_json,
     };
 
     const BASE: &str = r#"{"format":"telar.spec/1","profile":"m1","name":"t5a-semantic","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"dec":{"kind":"struct","fields":{"outcome":{"schema":{"kind":"enum","values":["approve","reject"]}},"class":{"schema":{"kind":"ref","schema":"str"}}}},"open-data":{"kind":"struct","fields":{"area":{"schema":{"kind":"ref","schema":"str"}},"prev":{"schema":{"kind":"ref","schema":"str"},"optional":true}}},"conv-data":{"kind":"struct","fields":{"area":{"schema":{"kind":"ref","schema":"str"}},"prev":{"schema":{"kind":"ref","schema":"str"},"optional":true},"notes":{"schema":{"kind":"array","item":{"kind":"ref","schema":"str"}}},"decisions":{"schema":{"kind":"array","item":{"kind":"ref","schema":"dec"}}},"pendingClass":{"schema":{"kind":"ref","schema":"str"},"optional":true}}},"child-data":{"kind":"struct","fields":{"project":{"schema":{"kind":"ref","schema":"str"}},"governing":{"schema":{"kind":"array","item":{"kind":"ref","schema":"dec"}}},"summary":{"schema":{"kind":"ref","schema":"str"},"optional":true}}},"talk-answer":{"kind":"union","tag":"_tag","variants":{"Note":{"kind":"struct","fields":{"_tag":{"schema":{"kind":"literal","value":"Note"}},"text":{"schema":{"kind":"ref","schema":"str"}}}},"Order":{"kind":"struct","fields":{"_tag":{"schema":{"kind":"literal","value":"Order"}},"project":{"schema":{"kind":"ref","schema":"str"}}}},"Close":{"kind":"struct","fields":{"_tag":{"schema":{"kind":"literal","value":"Close"}}}}}},"other-answer":{"kind":"struct","fields":{"text":{"schema":{"kind":"ref","schema":"str"}}}},"msg-payload":{"kind":"struct","fields":{"title":{"schema":{"kind":"ref","schema":"str"}},"count":{"schema":{"kind":"number","integer":true}},"meta":{"schema":{"kind":"ref","schema":"dec"}}}}},"classes":{"ops":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"},"worker":{"view":"lineage","includePredecessor":true}},"checks":{},"actions":{},"messages":{"ask":{"payload":"msg-payload","template":"{{title}} (#{{count}}): {{meta}}","ack":{"kind":"none"}}},"root":"conv","protocols":{"child":{"states":["ordered","done"],"start":"ordered","final":["done"],"data":"child-data","engineManagedFields":{"governing":{"default":[],"allowFromParentEffect":true},"summary":{"allowFromParentEffect":false}},"children":[],"steps":[{"name":"complete","from":"ordered","to":"done","needs":[{"kind":"answer","roles":["worker"],"shape":"other-answer"}],"then":[{"kind":"record-data","mode":"set","targetField":"summary","fromAnswerField":"text"}]}]},"conv":{"states":["talking","closed"],"start":"talking","final":["closed"],"data":"conv-data","openData":"open-data","engineManagedFields":{"notes":{"default":[],"allowFromParentEffect":false},"decisions":{"default":[],"allowFromParentEffect":false},"pendingClass":{"allowFromParentEffect":false}},"predecessorField":"prev","children":["child"],"bounds":{"exchanges":{"max":5,"byField":{"field":"area","values":{"alpha":2}},"onLimit":"owner"}},"steps":[{"name":"note","from":"talking","to":"talking","bound":{"ref":"exchanges"},"needs":[{"kind":"answer","roles":["owner"],"shape":"talk-answer","variants":["Note"]},{"kind":"authorization","classFromCaseField":"pendingClass","allowedClasses":["ops"]}],"then":[{"kind":"record-data","mode":"append","targetField":"notes","fromAnswerField":"text"},{"kind":"record-data","mode":"append","targetField":"decisions","valueMap":{"outcome":{"$literal":"approve"},"class":{"$literal":"ops"}}},{"kind":"emit-message","messageKind":"ask","toRole":"worker","payloadMap":{"title":{"$answer":"text"},"count":{"$literal":2},"meta":{"$literal":{"outcome":"approve","class":"ops"}}}}]},{"name":"order","from":"talking","to":"talking","bound":{"ref":"exchanges"},"needs":[{"kind":"answer","roles":["owner"],"shape":"talk-answer","variants":["Order"]}],"then":[{"kind":"open-child","protocol":"child","forRole":"worker","seatScopeFromField":"project","dataMap":{"project":{"$answer":"project"},"governing":{"$field":"decisions"}}}]},{"name":"close","from":"talking","to":"closed","needs":[{"kind":"answer","roles":["owner"],"shape":"talk-answer","variants":["Close"]},{"kind":"children","condition":"ended","allowEmpty":true}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
     const CUSTOM_UNION: &str = r#"{"kind":"union","tag":"kind","variants":{"Note":{"kind":"struct","fields":{"kind":{"schema":{"kind":"literal","value":"Note"}},"text":{"schema":{"kind":"ref","schema":"str"}}}},"Order":{"kind":"struct","fields":{"kind":{"schema":{"kind":"literal","value":"Order"}},"project":{"schema":{"kind":"ref","schema":"str"}}}},"Hold":{"kind":"struct","fields":{"kind":{"schema":{"kind":"literal","value":"Hold"}}}}}}"#;
+
+    fn stored(val: &Value) -> StoredInstallationSpec {
+        StoredInstallationSpec::from_json_str(&val.to_string()).unwrap()
+    }
 
     fn admit_mut(ptr: &str, key: Option<&str>, val: Option<Value>) -> Vec<SpecProblem> {
         let mut s = parse_strict_json(BASE).unwrap();
@@ -23,7 +28,7 @@ mod tests {
             (None, Some(v)) => *slot = v,
             (None, None) => {}
         }
-        StoredInstallationSpec::from_value(s).admit().unwrap_err()
+        stored(&s).admit().unwrap_err()
     }
 
     fn set_c(sub: &str, val: Value, want: &str) {
@@ -57,21 +62,24 @@ mod tests {
         assert_eq!(rs.catch_all_step(), None);
         let msg = &spec.cases().messages()[&MessageKindName::new("ask").unwrap()];
         let data = BTreeMap::from([
-            ("title".into(), json!("Need yes")),
-            ("count".into(), json!(3)),
-            ("meta".into(), json!({"outcome": "approve", "class": "ops"})),
+            ("title".into(), ExactJson::String("Need yes".into())),
+            ("count".into(), parse_exact_json("3").unwrap()),
+            (
+                "meta".into(),
+                parse_exact_json(r#"{"outcome":"approve","class":"ops"}"#).unwrap(),
+            ),
         ]);
         let r = msg.parsed_template.render(&data).unwrap();
         assert_eq!(r, r#"Need yes (#3): {"class":"ops","outcome":"approve"}"#);
         let mut custom = parse_strict_json(BASE).unwrap();
         custom["schemas"]["talk-answer"] = parse_strict_json(CUSTOM_UNION).unwrap();
         custom["protocols"]["conv"]["steps"][2]["needs"][0]["variants"] = json!(["Hold"]);
-        let adm = StoredInstallationSpec::from_value(custom).admit().unwrap();
+        let adm = stored(&custom).admit().unwrap();
         let p = &adm.cases().protocols()[&ProtocolName::new("conv").unwrap()];
         let crs = &p.role_answer_shapes[&key];
         assert_eq!(crs.tag(), Some("kind"));
-        let by_kind = BTreeMap::from([("kind".into(), json!("Hold"))]);
-        let by_tag = BTreeMap::from([("_tag".into(), json!("Hold"))]);
+        let by_kind = BTreeMap::from([("kind".into(), ExactJson::String("Hold".into()))]);
+        let by_tag = BTreeMap::from([("_tag".into(), ExactJson::String("Hold".into()))]);
         let close = StepName::new("close").unwrap();
         assert_eq!(crs.resolve_step(&by_kind), Some(&close));
         assert_eq!(crs.resolve_step(&by_tag), None);
@@ -124,7 +132,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(rec);
-        let errs = StoredInstallationSpec::from_value(s).admit().unwrap_err();
+        let errs = stored(&s).admit().unwrap_err();
         has_p(&errs, "protocols.conv.steps[0].then[3]");
     }
 
