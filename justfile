@@ -26,9 +26,10 @@ rules:
 lint:
     cargo clippy --workspace --all-targets --locked -- -D warnings
 
-test:
+test: test-workspace test-core
+
+test-workspace:
     cargo nextest run --workspace --locked
-    cargo nextest run --locked -p telar-core
     cargo test --doc --workspace --locked
 
 formal:
@@ -47,6 +48,9 @@ formal-mutants:
         [ "$status" -ne 0 ] && grep -qF -- "$expect" <<<"$out" || { echo "missed $name: wanted \"$expect\" (exit $status)"; exit 1; }
         echo "caught $name: $expect"
     done
+
+test-core:
+    cargo nextest run --locked -p telar-core
 
 watch:
     bacon test

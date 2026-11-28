@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+skill="$root/.claude/skills/verify"
+target="${CARGO_TARGET_DIR:-$root/target}"
+bin="$target/debug/telar"
+
+usage() {
+    echo "usage: verify.sh build | doctor | new <label> | run <run-dir> <name> [telar args...] | trail <run-dir> <trail.sqlite> | cleanup <run-dir>" >&2
+    exit 64
+}
+
+scratch_of() {
+    local run_dir="$1"
+    [ -f "$run_dir/scratch" ] || { echo "not a verify run dir: $run_dir" >&2; exit 64; }
+    cat "$run_dir/scratch"
+}
+
+cmd_build() {
+    cargo build --quiet --locked -p telar-cli --manifest-path "$root/Cargo.toml"
+    "$bin" --version
+}
+
+cmd_doctor() {
+    local problems=0 pkgid want got stale
+    for tool in cargo jq sqlite3; do
+        command -v "$tool" >/dev/null || { echo "MISSING tool $tool"; problems=1; }
+    done
+    [ "$problems" -eq 0 ] || exit 1
+    pkgid="$(cargo pkgid --offline --manifest-path "$root/Cargo.toml" -p telar-cli)"
+    want="telar ${pkgid##*[#@]}"
+    if [ ! -x "$bin" ]; then
+        echo "MISSING binary $bin: run verify.sh build"
+        exit 1
+    fi
+    got="$("$bin" --version)"
+    [ "$got" = "$want" ] || { echo "VERSION got '$got' want '$want'"; problems=1; }
+    stale="$(cd "$root" && find crates Cargo.toml Cargo.lock -type f -newer "$bin" -not -path '*/target/*' | head -n 1)"
+    [ -z "$stale" ] || { echo "STALE $stale is newer than $bin: run verify.sh build"; problems=1; }
+    [ "$problems" -eq 0 ] || exit 1
+    echo "doctor: ok $got $bin head $(git -C "$root" rev-parse --short HEAD)"
+}
+
+cmd_new() {
+    local label="${1:?label}" doctor run_dir scratch tmp="${TMPDIR:-/tmp}"
+    doctor="$(cmd_doctor)" || { echo "$doctor"; exit 1; }
+    run_dir="$target/verify/$(date -u +%Y%m%dT%H%M%SZ)-$label"
+    scratch="$(mktemp -d "${tmp%/}/telar-verify.XXXXXX")"
+    mkdir -p "$run_dir"
+    printf '%s\n' "$scratch" >"$run_dir/scratch"
+    git -C "$root" rev-parse HEAD >"$run_dir/head"
+    echo "$doctor" | tee "$run_dir/doctor.txt"
+    cp "$root"/docs/design/examples/t2-gated-check.scenario.json "$root"/docs/design/examples/t2-gated-check.spec.json "$scratch/"
+    cp "$skill"/fixtures/* "$scratch/"
+    echo "run dir: $run_dir"
+    echo "scratch: $scratch"
+}
+
+cmd_run() {
+    local run_dir="${1:?run-dir}" name="${2:?name}" scratch code
+    shift 2
+    scratch="$(scratch_of "$run_dir")"
+    printf '%q ' telar "$@" >"$run_dir/$name.cmd"
+    echo >>"$run_dir/$name.cmd"
+    set +e
+    (cd "$scratch" && "$bin" "$@") >"$run_dir/$name.stdout" 2>"$run_dir/$name.stderr"
+    code=$?
+    set -e
+    echo "$code" >"$run_dir/$name.exit"
+    cat "$run_dir/$name.cmd" "$run_dir/$name.stdout" "$run_dir/$name.stderr"
+    echo "exit=$code"
+}
+
+cmd_trail() {
+    local run_dir="${1:?run-dir}" trail="${2:?trail}" scratch base
+    scratch="$(scratch_of "$run_dir")"
+    base="$(basename "$trail")"
+    [ -f "$scratch/$trail" ] || { echo "no trail at $scratch/$trail" >&2; exit 1; }
+    sqlite3 "$scratch/$trail" ".backup '$run_dir/$base'"
+    sqlite3 -header -separator "$(printf '\t')" "$scratch/$trail" \
+        'select seq, kind, case_id, source, method, payload from facts order by seq' | tee "$run_dir/$base.facts.tsv"
+}
+
+cmd_cleanup() {
+    local run_dir="${1:?run-dir}" scratch strays
+    scratch="$(scratch_of "$run_dir")"
+    case "$scratch" in
+        */telar-verify.*) ;;
+        *) echo "refusing to remove $scratch" >&2; exit 1 ;;
+    esac
+    strays="$(pgrep -f "$scratch" || true)"
+    [ -z "$strays" ] || kill $strays
+    rm -rf "$scratch"
+    [ ! -e "$scratch" ] || { echo "scratch still present: $scratch" >&2; exit 1; }
+    echo "removed $scratch; evidence kept in $run_dir:"
+    ls "$run_dir"
+}
+
+case "${1:-}" in
+    build) cmd_build ;;
+    doctor) cmd_doctor ;;
+    new) shift; cmd_new "$@" ;;
+    run) shift; cmd_run "$@" ;;
+    trail) shift; cmd_trail "$@" ;;
+    cleanup) shift; cmd_cleanup "$@" ;;
+    *) usage ;;
+esac
