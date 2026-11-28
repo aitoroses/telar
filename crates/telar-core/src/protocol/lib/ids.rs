@@ -193,6 +193,7 @@ branded_id!(
 );
 branded_id!(ClassName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(BoundName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+branded_id!(FieldName, is_non_empty_text, "must not be empty");
 branded_id!(NonEmptyString, is_non_empty_text, "must not be empty");
 
 impl NonEmptyString {
