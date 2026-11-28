@@ -1,7 +1,7 @@
 use super::effects::{EffectContext, PendingEffect, recompute_step_effects, resolve_auth_class};
 use super::reducer::has_open_children;
 use super::{
-    BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable,
+    BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable, ComputedHolds,
     ExactCheckArgs, PendingBound, ReplayError, StepMove, impossible_step, join_display, proto_for,
     require_pinned_case, resolve_args,
 };
@@ -29,6 +29,7 @@ pub(super) struct NeedInputs<'a> {
     pub answer: Option<&'a BatchAnswer>,
     pub auth: Option<&'a BatchAuthorization>,
     pub message: Option<&'a BatchMessage>,
+    pub computed: Option<&'a ComputedHolds>,
 }
 
 fn inv_bound(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
@@ -361,6 +362,7 @@ pub(super) fn apply_step_taken_t5a(
         answer: table.batch_answers.get(case_id),
         auth: table.batch_authorizations.get(case_id),
         message: table.batch_messages.get(case_id),
+        computed: None,
     };
     let Some(used) = eval_step_needs(proto, step_spec, table, case_id, inputs)? else {
         return Err(ReplayError::UnjustifiedTransition {
@@ -456,6 +458,7 @@ fn verify_first_message_step(
         answer: None,
         auth: inputs.auth,
         message: inputs.message,
+        computed: None,
     };
     if select_message_step(table, proto, rec, mi).map(|s| &s.name) != Some(&step_spec.name) {
         return Err(ReplayError::UnjustifiedTransition {
@@ -560,7 +563,9 @@ fn eval_need(
     match need {
         NeedSpec::Check { check, args } => {
             Ok(resolve_args(args, &rec.snapshot.data).is_some_and(|r| {
-                rec.observations.get(&(check.clone(), ExactCheckArgs(r))) == Some(&true)
+                let key = (check.clone(), ExactCheckArgs(r));
+                rec.observations.get(&key) == Some(&true)
+                    || inputs.computed.is_some_and(|c| c.get(&key) == Some(&true))
             }))
         }
         NeedSpec::Any { of } => {
@@ -719,25 +724,30 @@ pub(super) fn children_need_met(
     matched > 0 || allow_empty
 }
 
-pub(super) fn step_auto_enabled(
+pub(super) fn step_blocked(
     proto: &ProtocolSpec,
     step: &StepSpec,
     table: &CaseTable,
     case_id: &CaseId,
 ) -> bool {
-    let Some(rec) = table.cases.get(case_id) else {
-        return false;
-    };
-    if rec.pending_bound.is_some()
-        || (proto.is_final(&step.to) && has_open_children(table, rec))
-        || step_bound_blocked(rec, step)
-    {
-        return false;
-    }
+    table.cases.get(case_id).is_none_or(|rec| {
+        rec.pending_bound.is_some()
+            || (proto.is_final(&step.to) && has_open_children(table, rec))
+            || step_bound_blocked(rec, step)
+    })
+}
+
+pub(super) fn step_needs_hold(
+    (proto, step): (&ProtocolSpec, &StepSpec),
+    table: &CaseTable,
+    case_id: &CaseId,
+    computed: Option<&ComputedHolds>,
+) -> bool {
     let inputs = NeedInputs {
         answer: None,
         auth: None,
         message: table.batch_messages.get(case_id),
+        computed,
     };
     matches!(
         eval_step_needs(proto, step, table, case_id, inputs),

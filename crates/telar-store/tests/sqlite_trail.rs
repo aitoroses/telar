@@ -7,15 +7,18 @@ mod tests {
     use std::path::Path;
     use telar_core::case::{CasePhase, CheckOutcome, Engine, ReplayError, replay_from_store};
     use telar_core::protocol::{
-        CasesHash, CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, JsonNumber,
-        NamespacedName, ProtocolName, StoredInstallationSpec, StrictJsonError, ValidatorRegistry,
-        parse_exact_json,
+        CasesHash, CheckId, DataMap, EvaluatorId, ExactJson, InstallationSpec, JsonInteger,
+        JsonNumber, NamespacedName, ProtocolName, StoredInstallationSpec, StrictJsonError,
+        ValidatorRegistry, parse_exact_json,
     };
     use telar_core::trail::{
         BoundResolution, Entry, ExtensionObservation, ExtensionPoint, InputDigest, StepIndex,
         StoreError, StoredEntry, StoredProvenance, TrailError, TrailStore,
     };
-    use telar_core::world::{GrantIssuer, ManualClock, PowerKind, TimestampMs};
+    use telar_core::world::{
+        CheckEvaluator, Evaluation, EvaluatorError, GrantIssuer, ManualClock, PowerKind,
+        TimestampMs,
+    };
     use telar_powers::files::FilesPower;
     use telar_scratch::scratch;
     use telar_store::sqlite::SqliteTrailStore;
@@ -608,5 +611,59 @@ mod tests {
                 .get(&StepIndex::new(0).unwrap()),
             Some(&good)
         );
+    }
+
+    #[derive(Debug)]
+    struct Holds;
+
+    impl CheckEvaluator for Holds {
+        fn evaluate(&mut self, _: &EvaluatorId, _: &DataMap) -> Result<Evaluation, EvaluatorError> {
+            Ok(Evaluation::pass(None))
+        }
+    }
+
+    const PLUGIN_SPEC: &str = r#"{"format":"telar.spec/1","name":"method","governedBy":"ops","schemas":{"d":{"kind":"struct","fields":{"count":{"schema":{"kind":"number"}}}}},"classes":{"ops":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"vote":{"input":"d","evaluator":"guild.majority"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"vote","args":{"count":{"$field":"count"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+
+    #[test]
+    fn check_method_round_trips_and_a_plugin_check_replays_without_its_plugin() {
+        let dir = scratch("store-method").unwrap();
+        let files = files_power_for(&dir);
+        let store = SqliteTrailStore::open_granted(files.open_sqlite("m.sqlite").unwrap()).unwrap();
+        let spec = InstallationSpec::from_json(PLUGIN_SPEC).unwrap();
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let mut eng = Engine::new(spec, store, clock, ValidatorRegistry::new())
+            .unwrap()
+            .with_evaluators(Box::new(Holds));
+        eng.open_case(&ProtocolName::new("p").unwrap(), dm(&[("count", json!(2))]))
+            .unwrap();
+        drop(eng);
+        let reopen = || {
+            let db = files.open_existing_sqlite("m.sqlite").unwrap();
+            SqliteTrailStore::open_existing_granted(db).unwrap()
+        };
+        let facts = reopen().read_all().unwrap();
+        let method = facts.iter().find_map(|e| e.payload.get("method")).unwrap();
+        let text = |key: &str| {
+            method
+                .get(key)
+                .and_then(ExactJson::as_str)
+                .map(str::to_owned)
+        };
+        assert_eq!(text("evaluator").as_deref(), Some("guild.majority"));
+        let args_digest = text("args_digest").unwrap();
+        assert!(replay_from_store(&reopen(), &ValidatorRegistry::new()).is_ok());
+        let zeros = "0".repeat(64);
+        let forge = format!(
+            "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, '{args_digest}', '{zeros}');"
+        );
+        Connection::open(dir.join("m.sqlite"))
+            .unwrap()
+            .execute_batch(&forge)
+            .unwrap();
+        let replayed = replay_from_store(&reopen(), &ValidatorRegistry::new());
+        assert!(matches!(
+            replayed,
+            Err(ReplayError::InvalidCheckMethod { .. })
+        ));
     }
 }

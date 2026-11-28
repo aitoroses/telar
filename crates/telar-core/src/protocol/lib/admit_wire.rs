@@ -340,6 +340,7 @@ fn convert_protocol(
         bounds,
         steps,
         role_answer_shapes: BTreeMap::new(),
+        deciding_states: BTreeSet::new(),
     })
 }
 

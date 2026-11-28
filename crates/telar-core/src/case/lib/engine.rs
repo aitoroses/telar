@@ -1,24 +1,27 @@
+use super::computed::{Candidate, holding_steps};
 use super::effects::{OpenDataProblem, PendingEffect, admit_external_open_data};
 use super::engine_ops::{run_send_message, run_submit_answer};
 use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use super::reducer::has_open_children;
+use super::steps::step_blocked;
 use super::{
-    AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome, ReplayError,
-    WorldReducer, apply_entry_to_table, case_listens_for_check, find_enabled_step,
+    AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome,
+    ReplayError, WorldReducer, apply_entry_to_table, case_listens_for_check,
     validate_check_observation,
 };
 use crate::protocol::{
-    BoundLimit, CaseId, CasesSpec, CheckId, DataMap, InstallationSpec, MessageKindName,
-    NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName, ValidatorRegistry,
+    BoundLimit, CaseId, CasesSpec, CheckId, CheckKind, DataMap, InstallationSpec, MessageKindName,
+    NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName, StepName, ValidatorRegistry,
 };
 use crate::seat::{
     SeatBinding, SeatError, SeatId, SeatPhase, SeatRecord, SeatView, ValidatedSeatBinding,
 };
 use crate::trail::{
-    BatchId, ChildEndOutcome, Entry, ExtensionObservation, Fact, FactId, MessageOrigin, OpenOrigin,
-    Provenance, StepIndex, StoreError, TrailStore,
+    BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, Fact, FactId,
+    MessageOrigin, OpenOrigin, Provenance, StepIndex, StoreError, TrailStore,
 };
-use crate::world::{Clock, TimestampMs};
+use crate::world::{CheckEvaluator, Clock, NoEvaluators, TimestampMs};
+use core::cell::RefCell;
 use core::slice;
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -112,6 +115,14 @@ pub enum EngineError {
     InvalidCancel { case_id: String, reason: String },
     #[error("step loop limit exceeded on {case_id}")]
     StepLoopLimit { case_id: String },
+    #[error("computed check {check} cannot be observed from the world")]
+    ComputedCheckNotObservable { check: String },
+    #[error("evaluating {check} failed: {reason}")]
+    EvaluatorFailed { check: String, reason: String },
+    #[error("ambiguous step on {case_id}: {}", .steps.join(", "))]
+    AmbiguousStep { case_id: String, steps: Vec<String> },
+    #[error("no step holds in deciding state {state} of {case_id}")]
+    NoDecision { case_id: String, state: String },
 }
 
 impl EngineError {
@@ -141,6 +152,10 @@ impl EngineError {
             Self::InvalidMessage { .. } => "INVALID_MESSAGE",
             Self::InvalidCancel { .. } => "INVALID_CANCEL",
             Self::StepLoopLimit { .. } => "STEP_LOOP_LIMIT",
+            Self::ComputedCheckNotObservable { .. } => "COMPUTED_CHECK_NOT_OBSERVABLE",
+            Self::EvaluatorFailed { .. } => "EVALUATOR_FAILED",
+            Self::AmbiguousStep { .. } => "AMBIGUOUS_STEP",
+            Self::NoDecision { .. } => "NO_DECISION",
         }
     }
 }
@@ -162,6 +177,7 @@ pub(super) struct StagedBatch {
 
 struct NextStep {
     case_id: CaseId,
+    observed: Vec<Fact>,
     fact: Fact,
     close_state: Option<StateName>,
 }
@@ -172,6 +188,7 @@ pub struct Engine<S: TrailStore, C: Clock> {
     store: S,
     clock: C,
     validators: ValidatorRegistry,
+    evaluators: RefCell<Box<dyn CheckEvaluator>>,
     reducer: WorldReducer,
     next_case: u64,
     next_seat: u64,
@@ -199,12 +216,23 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             store,
             clock,
             validators,
+            evaluators: RefCell::new(Box::new(NoEvaluators)),
             reducer,
             next_case: 1,
             next_seat: 1,
             next_batch: 1,
             next_fact: 1,
         })
+    }
+
+    #[must_use]
+    pub fn with_evaluators(mut self, evaluators: Box<dyn CheckEvaluator>) -> Self {
+        self.evaluators = RefCell::new(evaluators);
+        self
+    }
+
+    pub(super) const fn evaluators(&self) -> &RefCell<Box<dyn CheckEvaluator>> {
+        &self.evaluators
     }
 
     #[must_use]
@@ -483,6 +511,12 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         outcome: CheckOutcome,
         hint: Option<&str>,
     ) -> Result<Vec<Entry>, EngineError> {
+        let declared = self.spec.cases().checks().get(check).map(|decl| &decl.kind);
+        if matches!(declared, Some(CheckKind::Computed(_))) {
+            return Err(EngineError::ComputedCheckNotObservable {
+                check: check.as_str().to_owned(),
+            });
+        }
         validate_check_observation(self.spec.cases(), check, args, &self.validators).map_err(
             |err| match err {
                 CheckArgProblem::UnknownCheck => EngineError::UnknownCheck {
@@ -506,6 +540,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                 args: args.clone(),
                 ok: outcome.is_ok(),
                 hint: hint.map(ToOwned::to_owned),
+                method: CheckMethod::Observed,
             };
             self.stage(&mut staged, "world-event:check", fact)?;
         }
@@ -693,12 +728,15 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     pub(super) fn advance_ready_steps(&self, staged: &mut StagedBatch) -> Result<(), EngineError> {
         let mut iterations = 0_usize;
-        while let Some(next) = self.find_next_step(&staged.table) {
+        while let Some(next) = self.find_next_step(staged)? {
             iterations = iterations.saturating_add(1);
             if iterations > 1_024 {
                 return Err(EngineError::StepLoopLimit {
                     case_id: next.case_id.as_str().to_owned(),
                 });
+            }
+            for fact in next.observed {
+                self.stage(staged, "computed-check", fact)?;
             }
             self.stage(staged, "step", next.fact)?;
             self.drain_pending_effects(staged)?;
@@ -709,25 +747,55 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         Ok(())
     }
 
-    fn find_next_step(&self, table: &CaseTable) -> Option<NextStep> {
-        for (case_id, rec) in &table.cases {
-            let Some((proto, step)) = find_enabled_step(self.reducer.artifacts(), table, case_id)
-            else {
-                continue;
-            };
-            return Some(NextStep {
-                case_id: case_id.clone(),
-                close_state: proto.is_final(&step.to).then(|| step.to.clone()),
-                fact: Fact::StepTaken {
-                    case_id: case_id.clone(),
-                    step: step.name.clone(),
-                    from: step.from.clone(),
-                    to: step.to.clone(),
-                    visit: rec.snapshot.visit_int(),
-                },
-            });
+    fn find_next_step(&self, staged: &StagedBatch) -> Result<Option<NextStep>, EngineError> {
+        for (case_id, rec) in &staged.table.cases {
+            if let Some(next) = self.next_step_for(staged, case_id, rec)? {
+                return Ok(Some(next));
+            }
         }
-        None
+        Ok(None)
+    }
+
+    fn next_step_for(
+        &self,
+        staged: &StagedBatch,
+        case_id: &CaseId,
+        rec: &CaseRecord,
+    ) -> Result<Option<NextStep>, EngineError> {
+        let snap = &rec.snapshot;
+        let Some(spec) = self.reducer.artifacts().get(snap.spec_version()) else {
+            return Ok(None);
+        };
+        let Some(proto) = spec.protocols().get(snap.protocol()) else {
+            return Ok(None);
+        };
+        if snap.phase() != CasePhase::Open {
+            return Ok(None);
+        }
+        let holding = holding_steps(self, &staged.table, (spec, proto), case_id)?;
+        let enabled: Vec<&Candidate<'_>> = holding
+            .iter()
+            .filter(|c| !step_blocked(proto, c.step, &staged.table, case_id))
+            .collect();
+        if entered_in_batch(staged, case_id) && proto.deciding_states.contains(snap.state()) {
+            verify_deciding((case_id, snap.state()), &holding)?;
+        } else if enabled.len() > 1 && enabled.iter().any(|c| !c.facts.is_empty()) {
+            return Err(ambiguous(case_id, enabled.iter().map(|c| &c.step.name)));
+        }
+        Ok(enabled.first().map(|first| NextStep {
+            case_id: case_id.clone(),
+            observed: first.facts.clone(),
+            close_state: proto
+                .is_final(&first.step.to)
+                .then(|| first.step.to.clone()),
+            fact: Fact::StepTaken {
+                case_id: case_id.clone(),
+                step: first.step.name.clone(),
+                from: first.step.from.clone(),
+                to: first.step.to.clone(),
+                visit: snap.visit_int(),
+            },
+        }))
     }
 
     pub(super) fn stage(
@@ -749,7 +817,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             self.reducer.artifacts(),
             &mut staged.table,
             &entry,
-            &self.validators,
+            (&self.validators, &mut **self.evaluators.borrow_mut()),
         )?;
         staged.entries.push(entry);
         Ok(())
@@ -776,6 +844,33 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.next_batch = self.next_batch.saturating_add(1);
         self.next_fact = staged.next_fact;
         Ok(committed)
+    }
+}
+
+fn entered_in_batch(staged: &StagedBatch, case_id: &CaseId) -> bool {
+    staged.entries.iter().any(|entry| {
+        matches!(entry.fact(), Fact::CaseOpened { case_id: id, .. } | Fact::StepTaken { case_id: id, .. } if id == case_id)
+    })
+}
+
+fn ambiguous<'a>(case_id: &CaseId, steps: impl Iterator<Item = &'a StepName>) -> EngineError {
+    EngineError::AmbiguousStep {
+        case_id: case_id.as_str().to_owned(),
+        steps: steps.map(|name| name.as_str().to_owned()).collect(),
+    }
+}
+
+fn verify_deciding(
+    (case_id, state): (&CaseId, &StateName),
+    holding: &[Candidate<'_>],
+) -> Result<(), EngineError> {
+    match holding {
+        [] => Err(EngineError::NoDecision {
+            case_id: case_id.as_str().to_owned(),
+            state: state.as_str().to_owned(),
+        }),
+        [_] => Ok(()),
+        _ => Err(ambiguous(case_id, holding.iter().map(|c| &c.step.name))),
     }
 }
 
