@@ -7,11 +7,10 @@ use super::{
 };
 use crate::protocol::{
     AdmittedRoleAnswerShape, AuthorizationTarget, BoundLimit, CaseId, CasesSpec, ChildrenCondition,
-    DataMap, NeedSpec, ProtocolName, ProtocolSpec, RecordMode, RoleName, SchemaName, StateName,
-    StepName, StepSpec, ValidatorRegistry, validate_data_map,
+    DataMap, ExactJson, NeedSpec, ProtocolName, ProtocolSpec, RecordMode, RoleName, SchemaName,
+    StateName, StepName, StepSpec, ValidatorRegistry, validate_data_map,
 };
 use crate::trail::{Fact, MessageOrigin, OpenOrigin};
-use serde_json::Value;
 
 pub(super) const USED_ANS: u8 = 1;
 pub(super) const USED_AUTH: u8 = 2;
@@ -171,7 +170,7 @@ fn mutate_case_data(
     data: &mut DataMap,
     field: &str,
     mode: RecordMode,
-    value: &Value,
+    value: &ExactJson,
 ) -> Result<(), ReplayError> {
     if mode == RecordMode::Set {
         data.insert(field.to_owned(), value.clone());
@@ -179,8 +178,8 @@ fn mutate_case_data(
     }
     let entry = data
         .entry(field.to_owned())
-        .or_insert_with(|| Value::Array(Vec::new()));
-    let Some(arr) = entry.as_array_mut() else {
+        .or_insert_with(|| ExactJson::Array(Vec::new()));
+    let ExactJson::Array(arr) = entry else {
         return Err(ReplayError::InvalidCaseData {
             case_id: case_id.as_str().to_owned(),
             message: format!("non-array field {field:?}"),
@@ -448,7 +447,7 @@ fn eval_answer_need(
             .get(&(step_from.clone(), a.role.clone()))
             .and_then(AdmittedRoleAnswerShape::tag)
             .and_then(|tag| a.payload.get(tag))
-            .and_then(Value::as_str)
+            .and_then(ExactJson::as_str)
             .is_some_and(|t| vs.iter().any(|v| v == t))
     });
     let ok = roles.contains(&a.role) && a.shape.as_schema() == Some(shape) && v_ok;

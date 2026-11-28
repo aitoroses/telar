@@ -8,7 +8,6 @@ use super::json_schema::JsonInteger;
 use super::schema::{DataMap, TypeSchema};
 use super::template::ParsedTemplate;
 use core::fmt;
-use core::num::NonZeroU64;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -186,15 +185,11 @@ pub struct MessageDecl {
     pub ack: AckDecl,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArgValue {
-    #[serde(rename = "$field")]
     Field(String),
-    #[serde(rename = "$answer")]
     Answer(String),
-    #[serde(rename = "$literal")]
-    Literal(Value),
+    Literal(ExactJson),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,25 +274,28 @@ pub enum EffectSpec {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct BoundLimit(NonZeroU64);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoundLimit(JsonInteger);
 
 impl BoundLimit {
     #[must_use]
     pub fn new(value: u64) -> Option<Self> {
-        (value <= JsonInteger::MAX)
-            .then(|| NonZeroU64::new(value).map(Self))
-            .flatten()
+        JsonInteger::from_u64(value).and_then(Self::from_json_integer)
     }
 
     #[must_use]
     pub fn from_json_integer(value: JsonInteger) -> Option<Self> {
-        value.to_u64().and_then(Self::new)
+        value.is_positive().then_some(Self(value))
+    }
+
+    #[must_use]
+    pub const fn as_json_integer(self) -> JsonInteger {
+        self.0
     }
 
     #[must_use]
     pub const fn get(self) -> u64 {
-        self.0.get()
+        self.0.as_i64().unsigned_abs()
     }
 }
 
@@ -347,11 +345,9 @@ impl StepSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineManagedFieldPolicy {
-    pub default: Option<Value>,
-    #[serde(default)]
+    pub default: Option<ExactJson>,
     pub allow_from_parent_effect: bool,
 }
 
@@ -501,7 +497,7 @@ pub struct RosterSpec {
     pub roster_hash: RosterHash,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CasesSpec {
     name: String,
     governed_by: ClassName,
@@ -685,12 +681,6 @@ impl Serialize for StoredInstallationSpec {
     }
 }
 
-impl<'de> Deserialize<'de> for StoredInstallationSpec {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Value::deserialize(deserializer).map(Self::from_value)
-    }
-}
-
 impl StoredInstallationSpec {
     #[must_use]
     pub fn from_exact(exact: ExactJson) -> Self {
@@ -698,12 +688,6 @@ impl StoredInstallationSpec {
             raw: exact.to_value(),
             exact,
         }
-    }
-
-    #[must_use]
-    pub fn from_value(raw: Value) -> Self {
-        let exact = ExactJson::from_value(&raw);
-        Self { raw, exact }
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self, Vec<SpecProblem>> {

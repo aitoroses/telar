@@ -7,15 +7,14 @@ use super::{
     ReplayError, join_display, proto_for, require_pinned_case,
 };
 use crate::protocol::{
-    CaseId, CasesHash, CasesSpec, DataMap, MessageKindName, NonEmptyString, ProtocolName,
-    ProtocolSpec, RoleName, ValidatorRegistry, validate_data_map,
+    CaseId, CasesHash, CasesSpec, DataMap, ExactJson, MessageKindName, NonEmptyString,
+    ProtocolName, ProtocolSpec, RoleName, ValidatorRegistry, validate_data_map,
 };
 use crate::seat::{
     EligibleSeat, SeatBinding, SeatId, SeatPhase, SeatRecord, ValidatedSeatBinding,
     seat_eligible_for_case,
 };
 use crate::trail::{AnswerShape, BoundResolution, Fact, MessageOrigin, OpenOrigin};
-use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 fn inv_ans(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
@@ -231,7 +230,8 @@ pub(super) fn apply_t5a_fact(
         | Fact::CheckObserved { .. }
         | Fact::StepTaken { .. }
         | Fact::CaseClosed { .. }
-        | Fact::CaseCancelled { .. } => Ok(()),
+        | Fact::CaseCancelled { .. }
+        | Fact::ExtensionObserved(_) => Ok(()),
     }
 }
 
@@ -361,11 +361,7 @@ fn validate_answer_payload(
             return Err(inv_ans(case_id, join_display(errs)));
         }
     } else {
-        let obj: Map<String, Value> = payload
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        BoundResolution::from_value(&Value::Object(obj))
+        BoundResolution::from_exact(&ExactJson::Object(payload.clone()))
             .map_err(|e| inv_ans(case_id, e.to_string()))?;
     }
     Ok(())

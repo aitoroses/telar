@@ -1,6 +1,5 @@
-use super::jcs::canonicalize_json;
+use super::jcs::{ExactJson, canonicalize_json};
 use super::schema::{DataMap, FieldSchema};
-use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,9 +69,11 @@ impl ParsedTemplate {
                 TemplatePart::Literal(lit) => out.push_str(lit),
                 TemplatePart::Placeholder(f) => match payload.get(f) {
                     None => return Err(format!("missing field {f:?}")),
-                    Some(Value::String(s)) => out.push_str(s),
-                    Some(Value::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
-                    Some(v) => out.push_str(&canonicalize_json(v).map_err(|e| e.to_string())?),
+                    Some(ExactJson::String(s)) => out.push_str(s),
+                    Some(ExactJson::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
+                    Some(v) => {
+                        out.push_str(&canonicalize_json(&v.to_value()).map_err(|e| e.to_string())?);
+                    }
                 },
             }
         }

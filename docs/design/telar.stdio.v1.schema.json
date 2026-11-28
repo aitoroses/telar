@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://telar.dev/schemas/telar.stdio.v1.schema.json",
+  "title": "telar.stdio/1",
+  "description": "Line-delimited JSON wire contract for stdio v1 plugins (telar-proto#5 op/ext/PROTOCOL.md).",
+  "oneOf": [
+    { "$ref": "#/$defs/declareFrame" },
+    { "$ref": "#/$defs/callFrame" },
+    { "$ref": "#/$defs/answerFrame" },
+    { "$ref": "#/$defs/errorFrame" }
+  ],
+  "$defs": {
+    "nonEmptyString": { "type": "string", "minLength": 1 },
+    "openDecl": {
+      "oneOf": [
+        { "$ref": "#/$defs/nonEmptyString" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["point", "mode"],
+          "properties": {
+            "point": { "$ref": "#/$defs/nonEmptyString" },
+            "mode": { "enum": ["one", "many"] }
+          }
+        }
+      ]
+    },
+    "declareFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "v", "name"],
+      "properties": {
+        "type": { "const": "declare" },
+        "v": { "type": "integer", "const": 1 },
+        "name": { "$ref": "#/$defs/nonEmptyString" },
+        "capabilities": { "type": "array", "items": { "$ref": "#/$defs/nonEmptyString" } },
+        "opens": { "type": "array", "items": { "$ref": "#/$defs/openDecl" } },
+        "fills": { "type": "array", "items": { "$ref": "#/$defs/nonEmptyString" } },
+        "wraps": { "type": "array", "items": { "$ref": "#/$defs/nonEmptyString" } }
+      }
+    },
+    "callFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id", "point"],
+      "properties": {
+        "type": { "const": "call" },
+        "id": { "$ref": "#/$defs/nonEmptyString" },
+        "point": { "$ref": "#/$defs/nonEmptyString" },
+        "args": {},
+        "wrap": { "type": "boolean" }
+      }
+    },
+    "answerFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id", "value"],
+      "properties": {
+        "type": { "const": "answer" },
+        "id": { "$ref": "#/$defs/nonEmptyString" },
+        "value": {}
+      }
+    },
+    "errorFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id", "code", "message"],
+      "properties": {
+        "type": { "const": "error" },
+        "id": { "$ref": "#/$defs/nonEmptyString" },
+        "code": { "$ref": "#/$defs/nonEmptyString" },
+        "message": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    }
+  }
+}
