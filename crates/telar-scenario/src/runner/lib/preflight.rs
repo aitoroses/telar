@@ -46,7 +46,7 @@ pub fn preflight(
         out.push(UnsupportedFeature::new(
             "world.seats",
             "world.seats",
-            "scripted world.seats execution is wired in the next PR",
+            "scripted world.seats drain lands in the next PR",
         ));
     }
     for notice in &scenario.world.unsupported_fields {
@@ -74,7 +74,7 @@ fn preflight_spec(
         out.push(UnsupportedFeature::new(
             format!("spec.actions.{action_id}"),
             "spec.actions",
-            "action execution, class, revert, and release are outside T2",
+            "action execution, class, revert, and release are outside T5a",
         ));
     }
     for (pname, proto) in cases.protocols() {
@@ -87,54 +87,10 @@ fn preflight_protocol(
     proto: &ProtocolSpec,
     out: &mut Vec<UnsupportedFeature>,
 ) {
-    preflight_protocol_fields(pname, proto, out);
     for (idx, step) in proto.steps.iter().enumerate() {
         let base = format!("spec.protocols.{pname}.steps[{idx}]");
-        if step.bound.is_some() {
-            out.push(UnsupportedFeature::new(
-                format!("{base}.bound"),
-                "step.bound",
-                "bound limit handling is outside T2 (belongs to T5a)",
-            ));
-        }
         preflight_needs(&step.needs, &format!("{base}.needs"), out);
         preflight_effects(&step.then, &format!("{base}.then"), out);
-    }
-}
-
-fn preflight_protocol_fields(
-    pname: &ProtocolName,
-    proto: &ProtocolSpec,
-    out: &mut Vec<UnsupportedFeature>,
-) {
-    let flags = [
-        (proto.open_data.is_some(), "openData", "protocol.openData"),
-        (
-            !proto.engine_managed_fields.is_empty(),
-            "engineManagedFields",
-            "protocol.engineManagedFields",
-        ),
-        (
-            !proto.role_views.is_empty(),
-            "roleViews",
-            "protocol.roleViews",
-        ),
-        (
-            proto.predecessor_field.is_some(),
-            "predecessorField",
-            "protocol.predecessorField",
-        ),
-        (!proto.children.is_empty(), "children", "protocol.children"),
-        (!proto.bounds.is_empty(), "bounds", "protocol.bounds"),
-    ];
-    for (present, field, feature) in flags {
-        if present {
-            out.push(UnsupportedFeature::new(
-                format!("spec.protocols.{pname}.{field}"),
-                feature,
-                format!("{feature} is outside T2 (belongs to T5a)"),
-            ));
-        }
     }
 }
 
@@ -144,31 +100,11 @@ fn preflight_needs(needs: &[NeedSpec], base: &str, out: &mut Vec<UnsupportedFeat
         match need {
             NeedSpec::Check { args, .. } => preflight_check_args(args, &npath, out),
             NeedSpec::Any { of } => preflight_needs(of, &format!("{npath}.of"), out),
-            NeedSpec::Answer { .. } => out.push(UnsupportedFeature::new(
-                npath,
-                "need.answer",
-                "answer needs are outside T2 (belongs to T5a)",
-            )),
-            NeedSpec::Authorization(_) => out.push(UnsupportedFeature::new(
-                npath,
-                "need.authorization",
-                "authorization needs are outside T2 (belongs to T5a)",
-            )),
-            NeedSpec::Children { .. } => out.push(UnsupportedFeature::new(
-                npath,
-                "need.children",
-                "children needs are outside T2 (belongs to T5a)",
-            )),
-            NeedSpec::Message { .. } => out.push(UnsupportedFeature::new(
-                npath,
-                "need.message",
-                "message needs are outside T2 (belongs to T5a)",
-            )),
-            NeedSpec::BoundReached { .. } => out.push(UnsupportedFeature::new(
-                npath,
-                "need.bound-reached",
-                "bound-reached needs are outside T2 (belongs to T5a)",
-            )),
+            NeedSpec::Answer { .. }
+            | NeedSpec::Authorization(_)
+            | NeedSpec::Children { .. }
+            | NeedSpec::Message { .. }
+            | NeedSpec::BoundReached { .. } => {}
         }
     }
 }
@@ -183,7 +119,7 @@ fn preflight_check_args(
             out.push(UnsupportedFeature::new(
                 format!("{npath}.args.{arg_name}"),
                 "need.check.answer-arg",
-                "answer-derived check arguments ($answer) are outside T2 (belongs to T5a)",
+                "answer-derived check arguments ($answer) are not yet supported",
             ));
         }
     }
@@ -191,18 +127,13 @@ fn preflight_check_args(
 
 fn preflight_effects(effects: &[EffectSpec], base: &str, out: &mut Vec<UnsupportedFeature>) {
     for (idx, effect) in effects.iter().enumerate() {
-        let epath = format!("{base}[{idx}]");
-        let feature = match effect {
-            EffectSpec::RecordData { .. } => "effect.record-data",
-            EffectSpec::OpenChild { .. } => "effect.open-child",
-            EffectSpec::EmitMessage { .. } => "effect.emit-message",
-            EffectSpec::CallAction { .. } => "effect.call-action",
-        };
-        out.push(UnsupportedFeature::new(
-            epath,
-            feature,
-            format!("{feature} is outside T2"),
-        ));
+        if matches!(effect, EffectSpec::CallAction { .. }) {
+            out.push(UnsupportedFeature::new(
+                format!("{base}[{idx}]"),
+                "effect.call-action",
+                "effect.call-action is outside T5a",
+            ));
+        }
     }
 }
 
@@ -220,7 +151,7 @@ fn collect_unregistered_validators(
                 out.push(UnsupportedFeature::new(
                     format!("{path}.validator"),
                     format!("validator:{id}"),
-                    format!("validator {id} is not registered in T2"),
+                    format!("validator {id} is not registered"),
                 ));
             }
             for (fname, fschema) in fields {
@@ -261,13 +192,33 @@ fn preflight_step(
     out: &mut Vec<UnsupportedFeature>,
 ) {
     let base = format!("steps[{idx}]");
-    preflight_step_input(&base, &step.input, plugin_namespaces, out);
-    if !step.binds.is_empty() {
-        out.push(UnsupportedFeature::new(
-            format!("{base}.bind"),
-            "step.bind",
-            "step.bind is outside T2 (belongs to T5a)",
-        ));
+    match &step.input {
+        ScenarioInput::Extension { kind, .. } => {
+            if !plugin_namespaces.contains(kind.namespace()) {
+                out.push(UnsupportedFeature::new(
+                    format!("{base}.input.kind"),
+                    format!("input.{kind}"),
+                    format!("input kind {kind:?} requires --plugin {}", kind.namespace()),
+                ));
+            }
+        }
+        ScenarioInput::Unsupported { kind } => {
+            out.push(UnsupportedFeature::new(
+                format!("{base}.input.kind"),
+                format!("input.{kind}"),
+                format!("input kind {kind:?} is outside T5a"),
+            ));
+        }
+        ScenarioInput::Open { .. }
+        | ScenarioInput::BindSeat { .. }
+        | ScenarioInput::CloseSeat { .. }
+        | ScenarioInput::RoleAvailability { .. }
+        | ScenarioInput::Answer { .. }
+        | ScenarioInput::Message { .. }
+        | ScenarioInput::CheckEvent { .. }
+        | ScenarioInput::ClockAt(_)
+        | ScenarioInput::ClockAdvanceMs(_)
+        | ScenarioInput::Cancel { .. } => {}
     }
     if let Some(expect) = &step.expect {
         preflight_step_expect(&base, expect, plugin_namespaces, out);
@@ -280,24 +231,11 @@ fn preflight_step_expect(
     plugin_namespaces: &BTreeSet<Namespace>,
     out: &mut Vec<UnsupportedFeature>,
 ) {
-    for (present, field) in [
-        (!expect.debts.is_empty(), "debts"),
-        (!expect.seat_debts.is_empty(), "seatDebts"),
-        (!expect.views.is_empty(), "views"),
-    ] {
-        if present {
-            out.push(UnsupportedFeature::new(
-                format!("{base}.expect.{field}"),
-                format!("expect.{field}"),
-                format!("expect.{field} is outside T2"),
-            ));
-        }
-    }
     for field in &expect.unsupported_fields {
         out.push(UnsupportedFeature::new(
             format!("{base}.expect.{field}"),
             format!("expect.{field}"),
-            format!("expect.{field} is outside T2"),
+            format!("expect.{field} is outside T5a"),
         ));
     }
     for key in expect.extensions.keys() {
@@ -316,67 +254,7 @@ fn preflight_step_expect(
         out.push(UnsupportedFeature::new(
             format!("{base}.expect.world.calls"),
             "expect.world.calls",
-            "world action calls are outside T2",
-        ));
-    }
-}
-
-const fn unsupported_input_kind(input: &ScenarioInput) -> Option<&str> {
-    match input {
-        ScenarioInput::BindSeat { .. } => Some("bind-seat"),
-        ScenarioInput::CloseSeat { .. } => Some("close-seat"),
-        ScenarioInput::RoleAvailability { .. } => Some("role-availability"),
-        ScenarioInput::Answer { .. } => Some("answer"),
-        ScenarioInput::Message { .. } => Some("message"),
-        ScenarioInput::Unsupported { kind } => Some(kind.as_str()),
-        ScenarioInput::Open { .. }
-        | ScenarioInput::CheckEvent { .. }
-        | ScenarioInput::ClockAt(_)
-        | ScenarioInput::ClockAdvanceMs(_)
-        | ScenarioInput::Cancel { .. }
-        | ScenarioInput::Extension { .. } => None,
-    }
-}
-
-fn preflight_step_input(
-    base: &str,
-    input: &ScenarioInput,
-    plugin_namespaces: &BTreeSet<Namespace>,
-    out: &mut Vec<UnsupportedFeature>,
-) {
-    if let ScenarioInput::Open {
-        parent,
-        for_role,
-        scope,
-        ..
-    } = input
-    {
-        for (present, field) in [
-            (parent.is_some(), "parent"),
-            (for_role.is_some(), "forRole"),
-            (scope.is_some(), "scope"),
-        ] {
-            if present {
-                out.push(UnsupportedFeature::new(
-                    format!("{base}.input.{field}"),
-                    format!("input.open.{field}"),
-                    format!("open.{field} is outside T2 (belongs to T5a)"),
-                ));
-            }
-        }
-    } else if let ScenarioInput::Extension { kind, .. } = input {
-        if !plugin_namespaces.contains(kind.namespace()) {
-            out.push(UnsupportedFeature::new(
-                format!("{base}.input.kind"),
-                format!("input.{kind}"),
-                format!("input kind {kind:?} requires --plugin {}", kind.namespace()),
-            ));
-        }
-    } else if let Some(kind) = unsupported_input_kind(input) {
-        out.push(UnsupportedFeature::new(
-            format!("{base}.input.kind"),
-            format!("input.{kind}"),
-            format!("input kind {kind:?} is outside T2"),
+            "world action calls are outside T5a",
         ));
     }
 }

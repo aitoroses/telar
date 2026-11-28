@@ -246,13 +246,13 @@ mod tests {
     }
 
     #[test]
-    fn bn2_bounded_cycle_admits_on_check_and_reports_unsupported_on_run() {
+    fn bn2_bounded_cycle_admits_on_check_and_passes_on_run() {
         let dir = scratch("cli-bn2").unwrap();
         let vectors: Value = serde_json::from_str(VECTORS_JSON).unwrap();
         let bounded = json!({
             "format": "telar.scenario/1",
             "id": "t2/bounded-cycle",
-            "title": "bounded cycle admitted statically, refused as unsupported at runtime",
+            "title": "bounded cycle admitted statically and executed in T5a",
             "spec": vectors["hashVectors"][2]["spec"].clone(),
             "steps": [
                 { "input": { "kind": "open", "protocol": "release", "data": { "version": "1.0.0" }, "as": "r1" } }
@@ -266,13 +266,8 @@ mod tests {
         telar_cmd()
             .args(["scenario", "run", &bounded_path])
             .assert()
-            .code(2)
-            .stderr(contains("UNSUPPORTED"))
-            .stderr(contains("step.bound"));
-        telar_cmd()
-            .args(["scenario", "run", "--allow-unsupported", &bounded_path])
-            .assert()
-            .code(0);
+            .code(0)
+            .stdout(contains("PASSED"));
     }
 
     #[test]
@@ -282,7 +277,7 @@ mod tests {
         let future = json!({
             "format": "telar.scenario/1",
             "id": "t2/loud-unsupported",
-            "title": "lists every unsupported feature and exits 2 by default",
+            "title": "lists remaining unsupported features and exits 2 by default",
             "spec": vectors["hashVectors"][6]["spec"].clone(),
             "steps": [
                 { "input": { "kind": "open", "protocol": "release", "data": { "version": "1.0.0" }, "as": "r1" } },
@@ -301,8 +296,6 @@ mod tests {
             .assert()
             .code(2)
             .stderr(contains("spec.actions"))
-            .stderr(contains("protocol.roleViews"))
-            .stderr(contains("input.answer"))
             .stderr(contains("input.guild.config-check"));
     }
 
@@ -432,12 +425,6 @@ mod tests {
                 .assert()
                 .code(0)
                 .stdout(contains("VALID"));
-            telar_cmd()
-                .args(["scenario", "run", &p])
-                .assert()
-                .code(2)
-                .stderr(contains("UNSUPPORTED"))
-                .stderr(contains("steps[0].bind"));
         }
     }
 
@@ -472,9 +459,8 @@ mod tests {
         telar_cmd()
             .args(["scenario", "run", &ok_p])
             .assert()
-            .code(2)
-            .stderr(contains("UNSUPPORTED"))
-            .stderr(contains("step.bound"));
+            .code(0)
+            .stdout(contains("PASSED"));
     }
 
     fn write_bind_step(dir: &Path, name: &str, bind: &Value) -> String {
@@ -532,11 +518,5 @@ mod tests {
             .assert()
             .code(0)
             .stdout(contains("VALID"));
-        telar_cmd()
-            .args(["scenario", "run", &fwd_p])
-            .assert()
-            .code(2)
-            .stderr(contains("UNSUPPORTED"))
-            .stderr(contains("steps[0].bind"));
     }
 }

@@ -1,5 +1,6 @@
 mod exec;
 mod preflight;
+mod t5a;
 
 pub use self::exec::{
     LiveWorld, ReplayDiff, RunOptions, ScenarioFailure, ScenarioOutcome, compare_replayed_world,

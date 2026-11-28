@@ -1,7 +1,8 @@
 use super::preflight::{UnsupportedFeature, preflight};
+use super::t5a::{check_t5a_expects, resolve_step_binds, run_t5a_input, verify_t5a_replay};
 use crate::loader::{
-    AwaitedCheckExpect, LoadedScenario, ResultExpect, ScenarioInput, ScenarioStep, StepExpect,
-    TrailExpect, TrailScope, ValidationIssue, WorldExpect,
+    AwaitedCheckExpect, LoadedScenario, ResultExpect, ScenarioInput, ScenarioStep, StepBind,
+    StepExpect, TrailExpect, TrailScope, ValidationIssue, WorldExpect,
 };
 use crate::matcher::{
     entry_to_match_value, matches_subset, substitute_aliases, substitute_exact_aliases,
@@ -13,8 +14,7 @@ use telar_core::case::{
     AwaitedCheck, CaseSnapshot, Engine, EngineError, ReplayedWorld, replay_from_store,
 };
 use telar_core::protocol::{
-    CaseId, DataMap, NamespacedName, ProtocolName, ValidatorRegistry, canonicalize_json,
-    data_map_to_value,
+    CaseId, DataMap, NamespacedName, ValidatorRegistry, canonicalize_json, data_map_to_value,
 };
 use telar_core::trail::{
     Entry, ExtensionObservation, ExtensionOutcome, ExtensionPoint, StepIndex, TrailStore,
@@ -31,7 +31,11 @@ pub struct ScenarioFailure {
 }
 
 impl ScenarioFailure {
-    fn new(step_index: usize, check: impl Into<String>, message: impl Into<String>) -> Self {
+    pub(super) fn new(
+        step_index: usize,
+        check: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             step_index,
             check: check.into(),
@@ -54,7 +58,7 @@ pub enum ScenarioOutcome {
     Invalid { errors: Vec<ValidationIssue> },
 }
 
-struct StepResult {
+pub(super) struct StepResult {
     ok: bool,
     code: Option<String>,
     reason: Option<String>,
@@ -63,7 +67,7 @@ struct StepResult {
 }
 
 impl StepResult {
-    const fn ok(entries: Vec<Entry>) -> Self {
+    pub(super) const fn ok(entries: Vec<Entry>) -> Self {
         Self {
             ok: true,
             code: None,
@@ -73,8 +77,30 @@ impl StepResult {
         }
     }
 
-    fn err(err: &EngineError) -> Self {
-        Self::fail(err.code(), err.to_string())
+    pub(super) fn err(err: &EngineError) -> Self {
+        let entries = if let EngineError::BoundReached { entries, .. } = err {
+            entries.clone()
+        } else {
+            Vec::new()
+        };
+        Self {
+            ok: false,
+            code: Some(err.code().to_owned()),
+            reason: Some(err.to_string()),
+            entries,
+            extensions: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn from_res(res: Result<Vec<Entry>, EngineError>) -> Self {
+        match res {
+            Ok(entries) => Self::ok(entries),
+            Err(err) => Self::err(&err),
+        }
+    }
+
+    pub(super) fn custom_err(code: &str, reason: impl Into<String>) -> Self {
+        Self::fail(code, reason)
     }
 
     fn fail(code: impl Into<String>, reason: impl Into<String>) -> Self {
@@ -146,7 +172,6 @@ pub fn run_loaded_scenario(scenario: &LoadedScenario, options: RunOptions<'_>) -
         Err(outcome) => return outcome,
     };
     if let Some((files, rel)) = options.trail {
-        let validators = live.engine.into_validators();
         let reopened = match open_existing_granted_store(files, rel) {
             Ok(s) => s,
             Err(detail) => {
@@ -155,11 +180,11 @@ pub fn run_loaded_scenario(scenario: &LoadedScenario, options: RunOptions<'_>) -
                 };
             }
         };
-        verify_replay(&reopened, &validators, &live.baseline, live.steps_run)
+        verify_replay(&reopened, &live.engine, &live.baseline, live.steps_run)
     } else {
         verify_replay(
             live.engine.store(),
-            live.engine.validators(),
+            &live.engine,
             &live.baseline,
             live.steps_run,
         )
@@ -231,6 +256,9 @@ fn execute_steps(
             scenario_config: scenario.config.as_ref(),
         };
         let result = run_single_input(idx, &step.input, &mut ctx)?;
+        if result.ok && !step.binds.is_empty() {
+            apply_step_binds(idx, &step.binds, &result.entries, &mut aliases)?;
+        }
         all_entries.extend(result.entries.iter().cloned());
         let view = RunView {
             engine: &engine,
@@ -242,15 +270,10 @@ fn execute_steps(
             return Err(ScenarioOutcome::Failed { failures });
         }
     }
-    if let Err(err) = plugin_host.shutdown() {
-        return Err(ScenarioOutcome::Failed {
-            failures: vec![ScenarioFailure::new(
-                scenario.steps.len(),
-                "plugin.shutdown",
-                err.to_string(),
-            )],
-        });
-    }
+    plugin_host.shutdown().map_err(|err| {
+        let f = ScenarioFailure::new(scenario.steps.len(), "plugin.shutdown", err.to_string());
+        ScenarioOutcome::Failed { failures: vec![f] }
+    })?;
     let baseline = LiveWorld {
         cases: engine.snapshots(),
         extensions: engine.extension_observations().clone(),
@@ -268,18 +291,32 @@ struct RunView<'a> {
     all_entries: &'a [Entry],
 }
 
+fn apply_step_binds(
+    idx: usize,
+    binds: &BTreeMap<String, StepBind>,
+    entries: &[Entry],
+    aliases: &mut BTreeMap<String, String>,
+) -> Result<(), ScenarioOutcome> {
+    let unresolved = resolve_step_binds(binds, entries, aliases);
+    if unresolved.is_empty() {
+        return Ok(());
+    }
+    let failures = unresolved
+        .into_iter()
+        .map(|(n, msg)| ScenarioFailure::new(idx, format!("bind.{n}"), msg))
+        .collect();
+    Err(ScenarioOutcome::Failed { failures })
+}
+
 fn run_single_input(
     idx: usize,
     input: &ScenarioInput,
     ctx: &mut StepCtx<'_, '_>,
 ) -> Result<StepResult, ScenarioOutcome> {
+    if let Some(res) = run_t5a_input(ctx.engine, idx, input, ctx.aliases) {
+        return Ok(res);
+    }
     match input {
-        ScenarioInput::Open {
-            protocol,
-            data,
-            alias,
-            ..
-        } => Ok(run_open_input(ctx, protocol, data, alias.as_deref())),
         ScenarioInput::CheckEvent {
             check,
             args,
@@ -307,14 +344,14 @@ fn run_single_input(
         ScenarioInput::Cancel { case_alias, reason } => {
             Ok(run_cancel_input(ctx, case_alias, reason))
         }
-        ScenarioInput::BindSeat { .. }
+        ScenarioInput::Open { .. }
+        | ScenarioInput::BindSeat { .. }
         | ScenarioInput::CloseSeat { .. }
         | ScenarioInput::RoleAvailability { .. }
         | ScenarioInput::Answer { .. }
-        | ScenarioInput::Message { .. } => Ok(StepResult::fail(
-            "UNSUPPORTED",
-            "T5a runner execution lands in the next PR",
-        )),
+        | ScenarioInput::Message { .. } => {
+            Ok(StepResult::fail("UNSUPPORTED", "handled by run_t5a_input"))
+        }
         ScenarioInput::Extension { kind, payload } => run_extension_input(idx, kind, payload, ctx),
         ScenarioInput::Unsupported { kind } => Ok(StepResult::fail(
             "UNSUPPORTED",
@@ -375,25 +412,6 @@ fn run_extension_input(
     }
 }
 
-fn run_open_input(
-    ctx: &mut StepCtx<'_, '_>,
-    protocol: &ProtocolName,
-    data: &DataMap,
-    alias: Option<&str>,
-) -> StepResult {
-    let resolved = substitute_data_map(data, ctx.aliases);
-    match ctx.engine.open_case(protocol, resolved) {
-        Ok(opened) => {
-            if let Some(name) = alias {
-                ctx.aliases
-                    .insert(name.to_owned(), opened.case_id.as_str().to_owned());
-            }
-            StepResult::ok(opened.entries)
-        }
-        Err(err) => StepResult::err(&err),
-    }
-}
-
 fn run_cancel_input(ctx: &mut StepCtx<'_, '_>, case_alias: &str, reason: &str) -> StepResult {
     let Some(case_id) = resolve_case_alias(case_alias, ctx.aliases) else {
         return StepResult {
@@ -432,6 +450,7 @@ fn check_step_expect(
     };
     check_result_expect(idx, expect.result.as_ref(), result, &mut failures);
     check_case_expectations(idx, expect, view.engine, view.aliases, &mut failures);
+    check_t5a_expects(idx, expect, view.engine, view.aliases, &mut failures);
     if let Some(world_exp) = &expect.world {
         check_world_expect(
             idx,
@@ -774,11 +793,11 @@ fn compare_extension_maps(
 
 fn verify_replay(
     store: &dyn TrailStore,
-    validators: &ValidatorRegistry,
+    engine: &Engine<SqliteTrailStore, ManualClock>,
     live: &LiveWorld,
     steps_run: usize,
 ) -> ScenarioOutcome {
-    let replayed = match replay_from_store(store, validators) {
+    let replayed = match replay_from_store(store, engine.validators()) {
         Ok(world) => world,
         Err(err) => {
             return ScenarioOutcome::ReplayMismatch {
@@ -788,7 +807,8 @@ fn verify_replay(
             };
         }
     };
-    let diffs = compare_replayed_world(live, &replayed);
+    let mut diffs = compare_replayed_world(live, &replayed);
+    verify_t5a_replay(engine, &replayed, &mut diffs);
     if diffs.is_empty() {
         ScenarioOutcome::Passed { steps_run }
     } else {
@@ -796,14 +816,20 @@ fn verify_replay(
     }
 }
 
-fn resolve_case_alias(alias_ref: &str, aliases: &BTreeMap<String, String>) -> Option<CaseId> {
+pub(super) fn resolve_case_alias(
+    alias_ref: &str,
+    aliases: &BTreeMap<String, String>,
+) -> Option<CaseId> {
     let name = alias_ref.strip_prefix('$')?;
     let raw_id = aliases.get(name)?;
     CaseId::new(raw_id).ok()
 }
 
-fn substitute_data_map(data: &DataMap, aliases: &BTreeMap<String, String>) -> DataMap {
+pub(super) fn substitute_data_map(data: &DataMap, aliases: &BTreeMap<String, String>) -> DataMap {
     data.iter()
         .map(|(k, v)| (k.clone(), substitute_exact_aliases(v, aliases)))
         .collect()
+}
+pub(super) fn data_map_value(data: &DataMap) -> Value {
+    data_map_to_value(data)
 }

@@ -85,7 +85,7 @@ mod tests {
     }
 
     #[test]
-    fn t5a_pr1_preflight_reports_shared_protocol_bounds_unsupported() {
+    fn t5a_preflight_accepts_shared_protocol_bounds() {
         let mut scen = inlined_gated_scenario();
         scen["spec"]["protocols"]["release"]["bounds"] = json!({
             "retries": { "max": 2, "onLimit": "owner" }
@@ -94,8 +94,7 @@ mod tests {
         let loaded =
             load_scenario_from_str(&serde_json::to_string(&scen).unwrap(), None, "").unwrap();
         let reasons = preflight(&loaded, &ValidatorRegistry::new(), &BTreeSet::new());
-        assert!(reasons.iter().any(|r| r.feature == "protocol.bounds"));
-        assert!(reasons.iter().any(|r| r.feature == "step.bound"));
+        assert_eq!(reasons, vec![]);
     }
 
     #[test]
