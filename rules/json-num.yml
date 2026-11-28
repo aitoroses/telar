@@ -1,11 +1,11 @@
 id: json-num-no-unchecked-struct
 language: rust
 severity: warning
-message: JsonNumber constructed outside checked admission or JsonInteger conversion (structural)
+message: JsonNumber struct literal (unqualified, module-qualified, or Self with normalized) outside build_json_number/from_json_integer (structural)
 note: |
-  Pressure: constructing JsonNumber directly bypasses the RFC 8785 canonical round-trip invariant.
+  Pressure: constructing JsonNumber via struct literal bypasses the RFC 8785 canonical round-trip invariant.
   Question: can this value go through JsonNumber::parse, JsonNumber::from_u64, or JsonNumber::from_json_integer?
-  Ideal: every JsonNumber satisfies round_trips_canonical
+  Ideal: every JsonNumber satisfies round_trips_canonical; guards JsonNumber, path::JsonNumber, and Self { normalized, .. } literals outside build_json_number/from_json_integer
 files:
   - crates/*/src/**/*.rs
 rule:
@@ -18,32 +18,35 @@ rule:
           has:
             field: name
             regex: ^(build_json_number|from_json_integer)$
-  any:
-    - pattern: JsonNumber { $$$ }
-    - all:
-        - kind: struct_expression
+  all:
+    - kind: struct_expression
+    - any:
         - has:
             field: name
-            regex: ^Self$
-        - has:
-            kind: field_initializer_list
-            has:
-              any:
-                - kind: shorthand_field_initializer
-                  regex: ^normalized$
-                - kind: field_initializer
-                  has:
-                    field: field
-                    regex: ^normalized$
+            regex: (^|::)JsonNumber$
+        - all:
+            - has:
+                field: name
+                regex: ^Self$
+            - has:
+                kind: field_initializer_list
+                has:
+                  any:
+                    - kind: shorthand_field_initializer
+                      regex: ^normalized$
+                    - kind: field_initializer
+                      has:
+                        field: field
+                        regex: ^normalized$
 ---
 id: json-num-exact-number-via-reader
 language: rust
 severity: warning
-message: ExactJson::Number constructed outside jcs reader without JsonInteger (structural)
+message: ExactJson::Number call outside jcs.rs without JsonNumber::from_json_integer or checked JsonNumber::{parse,from_u64}? (structural)
 note: |
-  Pressure: building ExactJson::Number outside jcs.rs risks bypassing exact-JSON admission.
-  Question: can this value come from parse_exact_json or JsonNumber::from_json_integer?
-  Ideal: ExactJson::Number comes only from the exact-JSON reader or JsonInteger
+  Pressure: building ExactJson::Number from an unchecked or unwrapped value outside jcs.rs risks bypassing exact-JSON admission.
+  Question: can this value come from parse_exact_json, JsonNumber::from_json_integer, or a checked JsonNumber::{parse,from_u64}? call?
+  Ideal: guards direct ExactJson::Number(...) and path::ExactJson::Number(...) calls outside jcs.rs unless the argument is JsonNumber::from_json_integer(...) or JsonNumber::{parse,from_u64}(...)?
 files:
   - crates/*/src/**/*.rs
 ignores:
@@ -52,26 +55,97 @@ rule:
   not:
     any:
       - matches: in-test
-      - pattern: ExactJson::Number(JsonNumber::from_json_integer($V))
+      - has:
+          field: arguments
+          has:
+            kind: call_expression
+            has:
+              field: function
+              regex: (^|::)JsonNumber::from_json_integer$
+      - has:
+          field: arguments
+          has:
+            kind: try_expression
+            has:
+              kind: call_expression
+              has:
+                field: function
+                regex: (^|::)JsonNumber::(from_u64|parse)$
   all:
     - kind: call_expression
-    - pattern: ExactJson::Number($X)
+    - has:
+        field: function
+        regex: (^|::)ExactJson::Number$
 ---
 id: json-num-no-null-fallback
 language: rust
 severity: warning
-message: failed exact-JSON parse or encode swallowed as ExactJson::Null (structural)
+message: parse_exact_json error swallowed via unwrap_or/unwrap_or_else/match/if-let/let-else into ExactJson::Null (structural)
 note: |
-  Pressure: turning a failed exact-JSON parse or encode into ExactJson::Null writes corrupt null facts to the trail.
+  Pressure: turning a failed exact-JSON parse into ExactJson::Null writes corrupt null facts to the trail.
   Question: how can this value be admitted at typed construction or return the error before append?
-  Ideal: trail encoders never swallow errors into ExactJson::Null
+  Ideal: guards direct parse_exact_json(...) results swallowed by unwrap_or, unwrap_or_else, match, if-let, or let-else into ExactJson::Null (does not track indirect local bindings across statements)
 files:
   - crates/*/src/**/*.rs
 rule:
   not:
     matches: in-test
   any:
-    - pattern: $X.unwrap_or(ExactJson::Null)
-    - pattern: $X.unwrap_or_else(|| ExactJson::Null)
-    - pattern: parse_exact_json($$$).unwrap_or($$$)
-    - pattern: parse_exact_json($$$).unwrap_or_else($$$)
+    - all:
+        - kind: call_expression
+        - has:
+            field: function
+            kind: field_expression
+            all:
+              - has:
+                  field: field
+                  regex: ^(unwrap_or|unwrap_or_else)$
+              - has:
+                  field: value
+                  stopBy: end
+                  kind: call_expression
+                  has:
+                    field: function
+                    regex: (^|::)parse_exact_json$
+    - all:
+        - kind: match_expression
+        - has:
+            field: value
+            stopBy: end
+            kind: call_expression
+            has:
+              field: function
+              regex: (^|::)parse_exact_json$
+        - has:
+            field: body
+            has:
+              kind: match_arm
+              has:
+                field: value
+                stopBy: end
+                regex: (^|::)ExactJson::Null$
+    - all:
+        - kind: if_expression
+        - has:
+            field: condition
+            stopBy: end
+            kind: call_expression
+            has:
+              field: function
+              regex: (^|::)parse_exact_json$
+        - has:
+            stopBy: end
+            regex: (^|::)ExactJson::Null$
+    - all:
+        - kind: let_declaration
+        - has:
+            field: value
+            stopBy: end
+            kind: call_expression
+            has:
+              field: function
+              regex: (^|::)parse_exact_json$
+        - has:
+            field: alternative
+            stopBy: end
+            regex: (^|::)ExactJson::Null$
