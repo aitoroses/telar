@@ -16,7 +16,7 @@ mod tests {
     use telar_core::seat::{SeatBinding, SeatId};
     use telar_core::trail::Fact;
     use telar_core::world::{
-        GateError, ManualClock, SendGate, SendInput, SendSubject, SendVerdict,
+        GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendSubject, SendVerdict,
     };
 
     #[derive(Clone, Copy)]
@@ -66,7 +66,7 @@ mod tests {
                 TestStore::default(),
                 ManualClock::new(TimestampMs::new(10)),
                 ValidatorRegistry::new(),
-                gate,
+                (Box::new(NoEvaluators), gate),
             )
             .map(|_| ())
             .map_err(|err| err.code())
@@ -97,7 +97,10 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(10)),
             ValidatorRegistry::new(),
-            Some(Box::new(Recording(Rc::clone(&seen)))),
+            (
+                Box::new(NoEvaluators),
+                Some(Box::new(Recording(Rc::clone(&seen)))),
+            ),
         )
         .unwrap();
         let c1 = eng
@@ -142,7 +145,7 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(10)),
             ValidatorRegistry::new(),
-            gate_for(mode),
+            (Box::new(NoEvaluators), gate_for(mode)),
         )
         .unwrap();
         let c1 = eng

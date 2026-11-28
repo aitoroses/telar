@@ -18,7 +18,7 @@ mod tests {
     use telar_core::seat::{SeatBinding, SeatId, SeatRecord};
     use telar_core::trail::{BoundResolutionKind, Fact};
     use telar_core::world::{
-        GateError, ManualClock, SendGate, SendInput, SendSubject, SendVerdict,
+        GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendSubject, SendVerdict,
     };
 
     const SPEC: &str = include_str!("fixtures/guild-like.spec.json");
@@ -148,7 +148,7 @@ mod tests {
             TestStore::default(),
             clock,
             ValidatorRegistry::new(),
-            Some(Box::new(DenyOddMessages)),
+            (Box::new(NoEvaluators), Some(Box::new(DenyOddMessages))),
         )
         .unwrap();
         let area = payload(&[("area", "alpha")]);

@@ -33,7 +33,7 @@ test-workspace:
     cargo test --doc --workspace --locked
 
 formal:
-    cargo nextest run --locked --cargo-profile release -p telar-core --run-ignored all --test explore --test number_rule
+    cargo nextest run --locked --cargo-profile release -p telar-core --run-ignored all --test explore --test explore_decisions --test number_rule
 
 formal-mutants:
     #!/usr/bin/env bash
@@ -42,7 +42,7 @@ formal-mutants:
         expect="$(sed -n 's/^expect: //p' "$patch")" name="$(basename "$patch" .patch)"
         git apply "$patch"
         trap 'git apply -R "$patch"' EXIT
-        out="$(cargo test --release --locked -p telar-core --test explore --test number_rule -- --include-ignored 2>&1)" && status=0 || status=$?
+        out="$(cargo test --release --locked -p telar-core --test explore --test explore_decisions --test number_rule -- --include-ignored 2>&1)" && status=0 || status=$?
         git apply -R "$patch"
         trap - EXIT
         [ "$status" -ne 0 ] && grep -qF -- "$expect" <<<"$out" || { echo "missed $name: wanted \"$expect\" (exit $status)"; exit 1; }

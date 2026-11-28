@@ -5,20 +5,28 @@ use core::slice;
 use std::env;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
-use telar_core::case::replay_from_store;
+use telar_core::case::replay_from_store_with;
 use telar_core::protocol::ValidatorRegistry;
-use telar_core::world::{GrantIssuer, PowerKind};
+use telar_core::world::{EvaluatorRegistry, GrantIssuer, PowerKind};
 use telar_powers::files::FilesPower;
 use telar_powers::process::ExitCode;
 use telar_scenario::loader::{ValidationIssue, load_scenario};
 use telar_scenario::plugin::PluginSet;
-use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
-use telar_std::register_validators;
+use telar_scenario::runner::{
+    RunOptions, ScenarioOutcome, admit_check_literals, run_loaded_scenario,
+};
+use telar_std::{register_evaluators, register_validators};
 use telar_store::sqlite::SqliteTrailStore;
 
 fn default_validators() -> ValidatorRegistry {
     let mut registry = ValidatorRegistry::new();
     register_validators(&mut registry);
+    registry
+}
+
+fn default_evaluators() -> EvaluatorRegistry {
+    let mut registry = EvaluatorRegistry::new();
+    register_evaluators(&mut registry);
     registry
 }
 
@@ -195,7 +203,15 @@ fn cmd_check<O: Write, E: Write>(
     };
     let mut invalid = false;
     for item in &expanded {
-        match load_scenario(&item.files, &item.rel) {
+        let admitted = load_scenario(&item.files, &item.rel).and_then(|loaded| {
+            let issues = admit_check_literals(loaded.spec.cases(), &default_evaluators());
+            if issues.is_empty() {
+                Ok(loaded)
+            } else {
+                Err(issues)
+            }
+        });
+        match admitted {
             Ok(loaded) => {
                 writeln!(
                     streams.out,
@@ -269,7 +285,7 @@ fn run_one_item<O: Write, E: Write>(
     item: &ExpandedScenario,
     policy: UnsupportedPolicy,
     trail: Option<&str>,
-    plugins: Option<&PluginSet<'_>>,
+    plugins: Option<&PluginSet>,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<u8> {
     let loaded = match load_scenario(&item.files, &item.rel) {
@@ -279,7 +295,9 @@ fn run_one_item<O: Write, E: Write>(
             return Ok(1);
         }
     };
-    let base_opts = RunOptions::in_memory(default_validators()).with_plugins(plugins);
+    let base_opts = RunOptions::in_memory(default_validators())
+        .with_evaluators(default_evaluators())
+        .with_plugins(plugins);
     let outcome = if let Some(trail_path) = trail {
         match grant_for_path(trail_path) {
             Ok((files, rel)) => run_loaded_scenario(&loaded, base_opts.with_trail(&files, &rel)),
@@ -386,7 +404,7 @@ fn cmd_replay<O: Write, E: Write>(
             return Ok(ExitCode::from(1));
         }
     };
-    match replay_from_store(&store, &default_validators()) {
+    match replay_from_store_with(&store, &default_validators(), &mut default_evaluators()) {
         Ok(world) => {
             writeln!(
                 streams.out,
