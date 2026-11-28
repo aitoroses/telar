@@ -1,12 +1,14 @@
-use super::effects::{authorize_seat, resolve_effective_bounds};
+use super::effects::{
+    OpenDataProblem, admit_external_open_data, authorize_seat, resolve_effective_bounds,
+};
 use super::steps::{apply_data_recorded, verify_child_effect_open, verify_step_effect_message};
 use super::{
     BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseSnapshot, CaseTable,
     ReplayError, join_display, proto_for, require_pinned_case,
 };
 use crate::protocol::{
-    CaseId, CasesSpec, DataMap, MessageKindName, NonEmptyString, ProtocolSpec, RoleName,
-    ValidatorRegistry, validate_data_map,
+    CaseId, CasesHash, CasesSpec, DataMap, MessageKindName, NonEmptyString, ProtocolName,
+    ProtocolSpec, RoleName, ValidatorRegistry, validate_data_map,
 };
 use crate::seat::{
     EligibleSeat, SeatBinding, SeatId, SeatPhase, SeatRecord, ValidatedSeatBinding,
@@ -38,6 +40,7 @@ fn inv_msg(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
 }
 
 pub(super) fn apply_open_t5a(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
     spec: &CasesSpec,
     fact: &Fact,
@@ -49,8 +52,8 @@ pub(super) fn apply_open_t5a(
         parent,
         for_role,
         scope,
+        origin,
         data,
-        ..
     } = fact
     else {
         return Ok(());
@@ -60,17 +63,17 @@ pub(super) fn apply_open_t5a(
             case_id: case_id.as_str().to_owned(),
         });
     }
+    if let Some(role) = for_role
+        && !spec.roles().contains_key(role)
+    {
+        return Err(ReplayError::UnknownRole {
+            role: role.as_str().to_owned(),
+        });
+    }
     let proto = proto_for(spec, protocol)?;
     verify_open_origin(table, proto, fact, spec, validators)?;
     if let Some(pid) = parent {
-        let prec = table
-            .cases
-            .get_mut(pid)
-            .ok_or_else(|| ReplayError::UnjustifiedChildOpen {
-                case_id: case_id.as_str().to_owned(),
-                reason: format!("unknown parent {pid}"),
-            })?;
-        prec.children.insert(case_id.clone());
+        verify_and_link_parent(artifacts, table, spec, (case_id, protocol, pid), origin)?;
     }
     let snapshot = CaseSnapshot {
         id: case_id.clone(),
@@ -89,6 +92,48 @@ pub(super) fn apply_open_t5a(
         case_id.clone(),
         CaseRecord::new_open(snapshot, resolve_effective_bounds(proto, data)),
     );
+    Ok(())
+}
+
+fn verify_and_link_parent(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    (case_id, protocol, pid): (&CaseId, &ProtocolName, &CaseId),
+    origin: &OpenOrigin,
+) -> Result<(), ReplayError> {
+    let prec = table
+        .cases
+        .get_mut(pid)
+        .ok_or_else(|| ReplayError::UnjustifiedChildOpen {
+            case_id: case_id.as_str().to_owned(),
+            reason: format!("unknown parent {pid}"),
+        })?;
+    let phase_ok = match origin {
+        OpenOrigin::External => prec.snapshot.phase == CasePhase::Open,
+        OpenOrigin::ChildEffect { .. } => matches!(
+            prec.snapshot.phase,
+            CasePhase::Open | CasePhase::FinalPendingEffects
+        ),
+    };
+    if !phase_ok {
+        return Err(ReplayError::UnjustifiedChildOpen {
+            case_id: case_id.as_str().to_owned(),
+            reason: format!("parent {pid} is not open"),
+        });
+    }
+    let parent_spec = artifacts.get(&prec.snapshot.spec_version).unwrap_or(spec);
+    let parent_proto = proto_for(parent_spec, &prec.snapshot.protocol)?;
+    if !parent_proto.children.contains(protocol) {
+        return Err(ReplayError::UnjustifiedChildOpen {
+            case_id: case_id.as_str().to_owned(),
+            reason: format!(
+                "{protocol} is not a declared child of {}",
+                prec.snapshot.protocol
+            ),
+        });
+    }
+    prec.children.insert(case_id.clone());
     Ok(())
 }
 
@@ -118,11 +163,29 @@ fn verify_open_origin(
                     });
                 }
             }
-            let errs = validate_data_map(&proto.data_schema, data, spec.schemas(), validators);
-            if !errs.is_empty() {
+            let mut caller_data = data.clone();
+            for field in proto.engine_managed_fields.keys() {
+                caller_data.remove(field);
+            }
+            let admitted =
+                admit_external_open_data(proto, caller_data, spec, validators).map_err(|err| {
+                    match err {
+                        OpenDataProblem::ForbiddenField(field) => {
+                            ReplayError::ForbiddenInitialField {
+                                case_id: case_id.as_str().to_owned(),
+                                field,
+                            }
+                        }
+                        OpenDataProblem::InvalidData(message) => ReplayError::InvalidCaseData {
+                            case_id: case_id.as_str().to_owned(),
+                            message,
+                        },
+                    }
+                })?;
+            if admitted.into_inner() != *data {
                 return Err(ReplayError::InvalidCaseData {
                     case_id: case_id.as_str().to_owned(),
-                    message: join_display(errs),
+                    message: String::from("external open data does not match admitted data"),
                 });
             }
             Ok(())
@@ -251,10 +314,8 @@ fn apply_answer_recorded(
     else {
         return Ok(());
     };
-    let (phase, scope) = {
-        let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
-        (rec.snapshot.phase, rec.snapshot.scope.clone())
-    };
+    let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
+    let (phase, scope) = (rec.snapshot.phase, rec.snapshot.scope.clone());
     if phase != CasePhase::Open {
         return Err(inv_ans(case_id, "case is not open"));
     }
@@ -294,21 +355,18 @@ fn validate_answer_payload(
     spec: &CasesSpec,
     validators: &ValidatorRegistry,
 ) -> Result<(), ReplayError> {
-    match shape {
-        AnswerShape::BoundResolution => {
-            let obj: Map<String, Value> = payload
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            BoundResolution::from_value(&Value::Object(obj))
-                .map_err(|e| inv_ans(case_id, e.to_string()))?;
+    if let Some(schema) = shape.as_schema() {
+        let errs = validate_data_map(schema, payload, spec.schemas(), validators);
+        if !errs.is_empty() {
+            return Err(inv_ans(case_id, join_display(errs)));
         }
-        AnswerShape::Schema(schema) => {
-            let errs = validate_data_map(schema, payload, spec.schemas(), validators);
-            if !errs.is_empty() {
-                return Err(inv_ans(case_id, join_display(errs)));
-            }
-        }
+    } else {
+        let obj: Map<String, Value> = payload
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        BoundResolution::from_value(&Value::Object(obj))
+            .map_err(|e| inv_ans(case_id, e.to_string()))?;
     }
     Ok(())
 }
@@ -383,10 +441,8 @@ fn apply_message_recorded(
     else {
         return Ok(());
     };
-    let (phase, scope) = {
-        let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
-        (rec.snapshot.phase, rec.snapshot.scope.clone())
-    };
+    let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
+    let (phase, scope) = (rec.snapshot.phase, rec.snapshot.scope.clone());
     let MessageOrigin::DirectSeat { from_seat } = origin else {
         return verify_step_effect_message(table, fact);
     };
@@ -409,6 +465,9 @@ fn apply_message_recorded(
         spec,
         validators,
     )?;
+    if table.batch_messages.contains_key(case_id) {
+        return Err(inv_msg(case_id, "duplicate unconsumed message in batch"));
+    }
     table.batch_messages.insert(
         case_id.clone(),
         BatchMessage {

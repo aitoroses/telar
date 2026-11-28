@@ -136,11 +136,12 @@ pub(super) fn admit_child_open_data(
     validators: &ValidatorRegistry,
 ) -> Result<AdmittedCaseData, OpenDataProblem> {
     for (field, policy) in &proto.engine_managed_fields {
-        if data.contains_key(field) {
-            if !policy.allow_from_parent_effect {
-                return Err(OpenDataProblem::ForbiddenField(field.clone()));
-            }
-        } else if let Some(default) = &policy.default {
+        if data.contains_key(field) && !policy.allow_from_parent_effect {
+            return Err(OpenDataProblem::ForbiddenField(field.clone()));
+        }
+        if !data.contains_key(field)
+            && let Some(default) = &policy.default
+        {
             data.insert(field.clone(), default.clone());
         }
     }
@@ -235,20 +236,20 @@ pub(super) fn recompute_step_effects(
     spec: &CasesSpec,
     validators: &ValidatorRegistry,
 ) -> Result<Vec<PendingEffect>, String> {
-    let mut out = Vec::with_capacity(step.then.len());
     let ans = ctx.batch_answer.map(|a| &a.payload);
-    for effect in &step.then {
-        let item = match effect {
+    step.then
+        .iter()
+        .map(|effect| match effect {
             EffectSpec::RecordData {
                 mode,
                 target_field,
                 source,
-            } => PendingEffect::RecordData {
+            } => Ok(PendingEffect::RecordData {
                 case_id: ctx.case_id.clone(),
                 field: target_field.clone(),
                 mode: *mode,
                 value: eval_record_source(source, ctx.case_data, ans)?,
-            },
+            }),
             EffectSpec::OpenChild {
                 protocol,
                 for_role,
@@ -265,7 +266,7 @@ pub(super) fn recompute_step_effects(
                 (ctx.case_data, ans),
                 spec,
                 validators,
-            )?,
+            ),
             EffectSpec::EmitMessage {
                 message_kind,
                 to_role,
@@ -276,27 +277,21 @@ pub(super) fn recompute_step_effects(
                 (message_kind, to_role, payload_map),
                 spec,
                 validators,
-            )?,
+            ),
             EffectSpec::CallAction { action, .. } => {
-                return Err(format!("unsupported action effect {action}"));
+                Err(format!("unsupported action effect {action}"))
             }
-        };
-        out.push(item);
-    }
-    Ok(out)
+        })
+        .collect()
 }
 
-fn eval_arg(
-    arg: &ArgValue,
-    case_data: &DataMap,
-    answer: Option<&DataMap>,
-) -> Result<Value, String> {
+fn eval_arg(arg: &ArgValue, data: &DataMap, ans: Option<&DataMap>) -> Result<Value, String> {
     match arg {
-        ArgValue::Field(f) => case_data
+        ArgValue::Field(f) => data
             .get(f)
             .cloned()
             .ok_or_else(|| format!("missing case field {f:?}")),
-        ArgValue::Answer(f) => answer
+        ArgValue::Answer(f) => ans
             .and_then(|a| a.get(f))
             .cloned()
             .ok_or_else(|| format!("missing answer field {f:?}")),
@@ -306,32 +301,30 @@ fn eval_arg(
 
 fn eval_arg_map(
     map: &BTreeMap<String, ArgValue>,
-    case_data: &DataMap,
-    answer: Option<&DataMap>,
+    data: &DataMap,
+    ans: Option<&DataMap>,
 ) -> Result<DataMap, String> {
     map.iter()
-        .map(|(k, v)| Ok((k.clone(), eval_arg(v, case_data, answer)?)))
+        .map(|(k, v)| Ok((k.clone(), eval_arg(v, data, ans)?)))
         .collect()
 }
 
 fn eval_record_source(
     source: &RecordDataSource,
-    case_data: &DataMap,
-    answer: Option<&DataMap>,
+    data: &DataMap,
+    ans: Option<&DataMap>,
 ) -> Result<Value, String> {
     match source {
-        RecordDataSource::FromAnswerField(f) => answer
+        RecordDataSource::FromAnswerField(f) => ans
             .and_then(|a| a.get(f))
             .cloned()
             .ok_or_else(|| format!("missing answer field {f:?}")),
-        RecordDataSource::Value(arg) => eval_arg(arg, case_data, answer),
-        RecordDataSource::ValueMap(map) => {
-            let mut obj = Map::new();
-            for (k, v) in map {
-                obj.insert(k.clone(), eval_arg(v, case_data, answer)?);
-            }
-            Ok(Value::Object(obj))
-        }
+        RecordDataSource::Value(arg) => eval_arg(arg, data, ans),
+        RecordDataSource::ValueMap(map) => Ok(Value::Object(
+            map.iter()
+                .map(|(k, v)| Ok((k.clone(), eval_arg(v, data, ans)?)))
+                .collect::<Result<Map<_, _>, String>>()?,
+        )),
     }
 }
 
@@ -362,16 +355,15 @@ fn build_open_child(
     let admitted = admit_child_open_data(child_proto, raw_data, spec, validators)
         .map_err(|err| format!("{err:?}"))?
         .into_inner();
-    let scope = match scope_field {
-        Some(sf) => {
+    let scope = scope_field
+        .map(|sf| {
             let s = admitted
                 .get(sf)
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("missing child string scope field {sf:?}"))?;
-            Some(NonEmptyString::new(s).map_err(|e| e.to_string())?)
-        }
-        None => None,
-    };
+            NonEmptyString::new(s).map_err(|e| e.to_string())
+        })
+        .transpose()?;
     Ok(PendingEffect::OpenChild {
         parent_case_id: parent_case_id.clone(),
         parent_step: parent_step.clone(),
@@ -402,16 +394,17 @@ fn build_emit_message(
     if !errs.is_empty() {
         return Err(join_display(errs));
     }
-    let rendered = decl.parsed_template.render(&payload)?;
-    let from_role =
-        derive_step_effect_from_role(ctx.batch_answer, ctx.batch_message, ctx.case_for_role);
     Ok(PendingEffect::EmitMessage {
         case_id: ctx.case_id.clone(),
         step: step.name.clone(),
-        from_role,
+        from_role: derive_step_effect_from_role(
+            ctx.batch_answer,
+            ctx.batch_message,
+            ctx.case_for_role,
+        ),
         to_role: to_role.clone(),
         message_kind: kind.clone(),
+        rendered: decl.parsed_template.render(&payload)?,
         payload,
-        rendered,
     })
 }
