@@ -29,7 +29,7 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 
 - `just test` runs the explorer to depth 3 (232 states, under 2 s) and the number properties.
 - `just formal` runs everything, with the explorer at depth 6 in release mode. That is 18,456 states, about 207,000 calls and 45,000 replays, in 8–11 s on 10 cores.
-- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 2 minutes.
+- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 2 minutes for 13 patches.
 
 Run `just formal` on every change to the covered files, and `just formal-mutants` after you change a check or when a patch stops applying.
 
