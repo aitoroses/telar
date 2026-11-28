@@ -181,6 +181,12 @@
         }
       ]
     },
+    "seatLabels": {
+      "description": "Labels the seat carries, each admitted by roles[role].seatLabels in the spec.",
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z][a-z0-9-]*$" },
+      "additionalProperties": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+    },
     "bindSeatInput": {
       "description": "Trusted host/scenario-driver control input binding an authenticated seat with explicit case, scope, or installation-wide ('all') authority.",
       "oneOf": [
@@ -193,7 +199,8 @@
             "binding": { "const": "case" },
             "role": { "type": "string", "minLength": 1 },
             "case": { "type": "string", "minLength": 1 },
-            "as": { "type": "string", "minLength": 1 }
+            "as": { "type": "string", "minLength": 1 },
+            "labels": { "$ref": "#/$defs/seatLabels" }
           }
         },
         {
@@ -205,7 +212,8 @@
             "binding": { "const": "scope" },
             "role": { "type": "string", "minLength": 1 },
             "scope": { "type": "string", "minLength": 1 },
-            "as": { "type": "string", "minLength": 1 }
+            "as": { "type": "string", "minLength": 1 },
+            "labels": { "$ref": "#/$defs/seatLabels" }
           }
         },
         {
@@ -216,7 +224,8 @@
             "kind": { "const": "bind-seat" },
             "binding": { "const": "all" },
             "role": { "type": "string", "minLength": 1 },
-            "as": { "type": "string", "minLength": 1 }
+            "as": { "type": "string", "minLength": 1 },
+            "labels": { "$ref": "#/$defs/seatLabels" }
           }
         }
       ]

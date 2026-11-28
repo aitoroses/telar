@@ -5,6 +5,7 @@ mod tests {
     use telar_core::protocol::{
         Namespace, ValidatorRegistry, parse_exact_json, validate_json_schema,
     };
+    use telar_core::world::EvaluatorRegistry;
     use telar_scenario::loader::load_scenario_from_str;
     use telar_scenario::matcher::{matches_subset, substitute_aliases};
     use telar_scenario::runner::preflight;
@@ -45,7 +46,11 @@ mod tests {
         }]);
         let loaded =
             load_scenario_from_str(&serde_json::to_string(&scen).unwrap(), None, "").unwrap();
-        let reasons = preflight(&loaded, &ValidatorRegistry::new(), &BTreeSet::new());
+        let reasons = preflight(
+            &loaded,
+            (&ValidatorRegistry::new(), &EvaluatorRegistry::new()),
+            &BTreeSet::new(),
+        );
         assert!(
             reasons.iter().any(|r| {
                 r.path == "spec.protocols.release.steps[0].needs[0].of[1].args.version"
@@ -61,7 +66,11 @@ mod tests {
         good["world"] = json!({ "checks": { "release.ci-green": { "default": true } } });
         let loaded =
             load_scenario_from_str(&serde_json::to_string(&good).unwrap(), None, "").unwrap();
-        let reasons = preflight(&loaded, &ValidatorRegistry::new(), &BTreeSet::new());
+        let reasons = preflight(
+            &loaded,
+            (&ValidatorRegistry::new(), &EvaluatorRegistry::new()),
+            &BTreeSet::new(),
+        );
         assert!(reasons.iter().any(|r| r.feature == "world.checks"));
     }
 
@@ -95,7 +104,11 @@ mod tests {
         scen["spec"]["protocols"]["release"]["steps"][0]["bound"] = json!({ "ref": "retries" });
         let loaded =
             load_scenario_from_str(&serde_json::to_string(&scen).unwrap(), None, "").unwrap();
-        let reasons = preflight(&loaded, &ValidatorRegistry::new(), &BTreeSet::new());
+        let reasons = preflight(
+            &loaded,
+            (&ValidatorRegistry::new(), &EvaluatorRegistry::new()),
+            &BTreeSet::new(),
+        );
         assert_eq!(reasons, vec![]);
     }
 
@@ -137,7 +150,11 @@ mod tests {
         scen["spec"]["hooks"] = json!({ "send": "guild.send" });
         let loaded =
             load_scenario_from_str(&serde_json::to_string(&scen).unwrap(), None, "").unwrap();
-        let without_plugins = preflight(&loaded, &ValidatorRegistry::new(), &BTreeSet::new());
+        let without_plugins = preflight(
+            &loaded,
+            (&ValidatorRegistry::new(), &EvaluatorRegistry::new()),
+            &BTreeSet::new(),
+        );
         assert!(
             without_plugins
                 .iter()
@@ -145,7 +162,11 @@ mod tests {
             "got: {without_plugins:?}"
         );
         let plugins = BTreeSet::from([Namespace::new("guild").unwrap()]);
-        let reasons = preflight(&loaded, &ValidatorRegistry::new(), &plugins);
+        let reasons = preflight(
+            &loaded,
+            (&ValidatorRegistry::new(), &EvaluatorRegistry::new()),
+            &plugins,
+        );
         assert!(
             reasons.iter().any(|r| {
                 r.path == "spec.schemas.prose-line.validator"

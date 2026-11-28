@@ -1,8 +1,10 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::path::Path;
+    use std::rc::Rc;
     use telar_core::case::replay_from_store;
     use telar_core::protocol::NamespacedName;
     use telar_core::protocol::{
@@ -18,7 +20,7 @@ mod tests {
     use telar_powers::files::FilesPower;
     use telar_powers::process::ProcessPower;
     use telar_scenario::loader::load_scenario_from_str;
-    use telar_scenario::plugin::{PluginSet, StdioSendGate};
+    use telar_scenario::plugin::{PluginHost, PluginSet, StdioSendGate};
     use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
     use telar_scratch::scratch;
     use telar_store::sqlite::SqliteTrailStore;
@@ -46,6 +48,10 @@ mod tests {
             power,
             BTreeMap::from([(Namespace::new("guild").unwrap(), cmd)]),
         )
+    }
+
+    fn host(plugins: &PluginSet) -> Rc<RefCell<PluginHost>> {
+        Rc::new(RefCell::new(PluginHost::new(Some(plugins))))
     }
 
     fn hook_scenario(with_hook: &str, text: &str, expect_trail: &Value) -> Value {
@@ -183,14 +189,14 @@ mod tests {
             r#"printf '%s\n' '{"type":"declare","v":1,"name":"other","fills":["input:guild.other"]}'; cat >/dev/null"#,
         );
         let plugins = PluginSet::new(&power, cmds);
-        let refused = StdioSendGate::from_plugin_set(hook.clone(), &plugins).unwrap_err();
+        let refused = StdioSendGate::from_host(hook.clone(), host(&plugins)).unwrap_err();
         assert!(
             matches!(refused, GateError::PluginRequired { .. }),
             "{refused:?}"
         );
         let (none_power, _) = sh_plugin("true");
         let unconfigured = PluginSet::new(&none_power, BTreeMap::new());
-        let missing = StdioSendGate::from_plugin_set(hook, &unconfigured).unwrap_err();
+        let missing = StdioSendGate::from_host(hook, host(&unconfigured)).unwrap_err();
         assert!(
             matches!(missing, GateError::PluginRequired { .. }),
             "{missing:?}"
