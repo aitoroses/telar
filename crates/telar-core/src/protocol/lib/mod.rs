@@ -19,8 +19,8 @@ pub use self::jcs::{
     parse_strict_json, sha256_hex,
 };
 pub use self::json_schema::{
-    JsonInteger, JsonSchemaError, PatternMatcher, validate_json_schema,
-    validate_json_schema_with_patterns,
+    JsonInteger, JsonSchemaError, PatternMatcher, cmp_data_map, cmp_exact_json,
+    validate_json_schema, validate_json_schema_with_patterns,
 };
 pub use self::schema::{
     DataMap, FieldSchema, LiteralValue, TypeSchema, ValidatorRegistry, ValueError, ValueValidator,
