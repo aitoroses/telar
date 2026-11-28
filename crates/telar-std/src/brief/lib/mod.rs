@@ -1,6 +1,9 @@
 use serde::Deserialize;
 use std::collections::BTreeSet;
-use telar_core::protocol::{ExactJson, NonEmptyString, ValidatorRegistry, ValueValidator};
+use telar_core::protocol::{
+    ExactJson, FieldProblem, JsonPointer, NonEmptyString, ProblemCode, ValidatorId,
+    ValidatorRegistry, ValueValidator,
+};
 use thiserror::Error;
 
 pub const BRIEF_VALIDATOR_ID: &str = "telar.std/brief/1";
@@ -228,10 +231,42 @@ impl Brief {
 pub struct BriefValidator;
 
 impl ValueValidator for BriefValidator {
-    fn validate(&self, value: &ExactJson) -> Result<(), String> {
-        Brief::from_exact(value)
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+    fn check(&self, value: &ExactJson, at: &JsonPointer) -> Vec<FieldProblem> {
+        let Err(err) = Brief::from_exact(value) else {
+            return Vec::new();
+        };
+        let Ok(vid) = ValidatorId::new(BRIEF_VALIDATOR_ID) else {
+            return Vec::new();
+        };
+        let (path, fix) = match &err {
+            BriefError::InvalidPayload { .. } => {
+                (at.clone(), String::from("provide a valid Brief object"))
+            }
+            BriefError::EmptyOptions => (
+                at.child("options"),
+                String::from("provide at least one option"),
+            ),
+            BriefError::DuplicateOptionId { id } => (
+                at.child("options"),
+                format!("give option {id:?} a unique id"),
+            ),
+            BriefError::UnknownRecommendationOption { option_id } => (
+                at.child("recommendation").child("optionId"),
+                format!("set optionId to one of the declared option ids instead of {option_id:?}"),
+            ),
+        };
+        let Ok(message) = NonEmptyString::new(err.to_string()) else {
+            return Vec::new();
+        };
+        let Ok(fix_text) = NonEmptyString::new(fix) else {
+            return Vec::new();
+        };
+        vec![FieldProblem::new(
+            path,
+            ProblemCode::Validator(vid),
+            message,
+            fix_text,
+        )]
     }
 }
 
