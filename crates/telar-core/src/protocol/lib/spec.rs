@@ -13,7 +13,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ViewKind {
     Lineage,
     Blind,
@@ -114,32 +115,41 @@ impl SpecVersion {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DelegationDecl {
     pub role: RoleName,
     pub for_role: RoleName,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ClassDecl {
     pub authorized_roles: Vec<RoleName>,
+    #[serde(default)]
     pub delegated_when_away: Vec<DelegationDecl>,
     pub requires: Vec<CheckId>,
     pub admits_impossible: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CheckDecl {
+    #[serde(rename = "input")]
     pub input_schema: SchemaName,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActionDecl {
+    #[serde(rename = "input")]
     pub input_schema: SchemaName,
+    #[serde(rename = "output")]
     pub output_schema: SchemaName,
     pub class: Option<ClassName>,
     pub revert: Option<ActionId>,
     pub release: Option<ActionId>,
+    #[serde(default)]
     pub reversible: bool,
 }
 
@@ -148,18 +158,42 @@ pub enum AckDecl {
     None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl<'de> Deserialize<'de> for AckDecl {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum K {
+            None,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct W {
+            kind: K,
+        }
+        let W { kind: K::None } = W::deserialize(deserializer)?;
+        Ok(Self::None)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MessageDecl {
+    #[serde(rename = "payload")]
     pub payload_schema: SchemaName,
     pub template: String,
+    #[serde(skip, default = "ParsedTemplate::uninitialized")]
     pub parsed_template: ParsedTemplate,
     pub ack: AckDecl,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ArgValue {
+    #[serde(rename = "$field")]
     Field(String),
+    #[serde(rename = "$answer")]
     Answer(String),
+    #[serde(rename = "$literal")]
     Literal(Value),
 }
 
@@ -207,7 +241,8 @@ pub enum NeedSpec {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum RecordMode {
     Set,
     Append,
@@ -312,9 +347,11 @@ impl StepSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EngineManagedFieldPolicy {
     pub default: Option<Value>,
+    #[serde(default)]
     pub allow_from_parent_effect: bool,
 }
 
@@ -411,21 +448,24 @@ impl ProtocolSpec {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum EffortLevel {
     Low,
     Medium,
     High,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FallbackSeatBinding {
     pub provider: String,
     pub model: String,
     pub effort: EffortLevel,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SeatBinding {
     pub provider: String,
     pub model: String,
