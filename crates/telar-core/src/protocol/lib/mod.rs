@@ -11,8 +11,8 @@ mod template;
 pub use self::admit::spec_schema_value;
 pub use self::ids::{
     ActionId, BoundName, CaseId, CasesHash, CheckId, ClassName, HashError, IdError,
-    MessageKindName, NonEmptyString, ProtocolName, RoleName, RosterHash, SchemaName, SpecHash,
-    StateName, StepName, is_identifier,
+    MessageKindName, Namespace, NamespacedName, NonEmptyString, ProtocolName, RoleName, RosterHash,
+    SchemaName, Sha256Hex, SpecHash, StateName, StepName, is_identifier,
 };
 pub use self::jcs::{
     CanonicalError, ExactJson, JsonNumber, StrictJsonError, canonicalize_json, parse_exact_json,

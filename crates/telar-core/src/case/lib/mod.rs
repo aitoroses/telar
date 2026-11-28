@@ -7,7 +7,10 @@ use crate::protocol::{
     StateName, StepName, StepSpec, ValidatorRegistry, canonicalize_json, data_map_to_value,
     validate_data_map,
 };
-use crate::trail::{BatchId, Entry, Fact, StoreError, StoredEntry, TrailError, TrailStore};
+use crate::trail::{
+    BatchId, Entry, ExtensionObservation, Fact, StepIndex, StoreError, StoredEntry, TrailError,
+    TrailStore,
+};
 use core::fmt::Display;
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -189,6 +192,8 @@ pub enum ReplayError {
     },
     #[error("unsupported parent case on {case_id}")]
     UnsupportedParent { case_id: String },
+    #[error("duplicate extension observation for step {step_index}")]
+    DuplicateExtensionObservation { step_index: u64 },
 }
 
 pub(super) enum CheckArgProblem {
@@ -211,6 +216,7 @@ pub(super) struct CaseTable {
 pub(super) struct WorldReducer {
     artifacts: BTreeMap<CasesHash, CasesSpec>,
     table: CaseTable,
+    extension_observations: BTreeMap<StepIndex, ExtensionObservation>,
 }
 
 struct StepMove<'a> {
@@ -227,6 +233,7 @@ impl WorldReducer {
             table: CaseTable {
                 cases: BTreeMap::new(),
             },
+            extension_observations: BTreeMap::new(),
         }
     }
 
@@ -252,6 +259,51 @@ impl WorldReducer {
 
     pub(super) const fn table(&self) -> &CaseTable {
         &self.table
+    }
+
+    pub(super) const fn extension_observations(
+        &self,
+    ) -> &BTreeMap<StepIndex, ExtensionObservation> {
+        &self.extension_observations
+    }
+
+    pub(super) fn check_extension_observation(
+        &self,
+        spec_hash: &CasesHash,
+        obs: &ExtensionObservation,
+    ) -> Result<(), ReplayError> {
+        if !self.artifacts.contains_key(spec_hash) {
+            return Err(ReplayError::MissingSpecArtifact {
+                cases_hash: spec_hash.as_str().to_owned(),
+            });
+        }
+        if self.extension_observations.contains_key(&obs.step_index()) {
+            return Err(ReplayError::DuplicateExtensionObservation {
+                step_index: obs.step_index().as_u64(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_extension_observation(
+        &mut self,
+        spec_hash: &CasesHash,
+        obs: ExtensionObservation,
+    ) -> Result<(), ReplayError> {
+        self.check_extension_observation(spec_hash, &obs)?;
+        self.extension_observations.insert(obs.step_index(), obs);
+        Ok(())
+    }
+
+    pub(super) fn apply_entry(
+        &mut self,
+        entry: &Entry,
+        validators: &ValidatorRegistry,
+    ) -> Result<(), ReplayError> {
+        if let Fact::ExtensionObserved(obs) = entry.fact() {
+            return self.apply_extension_observation(entry.spec_version(), obs.clone());
+        }
+        apply_entry_to_table(&self.artifacts, &mut self.table, entry, validators)
     }
 
     pub(super) fn replace_table(&mut self, table: CaseTable) {
@@ -353,6 +405,7 @@ pub(super) fn apply_entry_to_table(
         Fact::CaseCancelled { case_id, reason } => {
             apply_case_cancelled(table, spec, case_id, reason)
         }
+        Fact::ExtensionObserved(_) => Ok(()),
     }
 }
 
@@ -703,6 +756,7 @@ fn need_met(need: &NeedSpec, record: &CaseRecord) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayedWorld {
     cases: BTreeMap<CaseId, CaseSnapshot>,
+    extension_observations: BTreeMap<StepIndex, ExtensionObservation>,
     entries: Vec<Entry>,
     awaited_checks: Vec<AwaitedCheck>,
 }
@@ -711,6 +765,10 @@ impl ReplayedWorld {
     #[must_use]
     pub const fn cases(&self) -> &BTreeMap<CaseId, CaseSnapshot> {
         &self.cases
+    }
+    #[must_use]
+    pub const fn extension_observations(&self) -> &BTreeMap<StepIndex, ExtensionObservation> {
+        &self.extension_observations
     }
     #[must_use]
     pub fn entries(&self) -> &[Entry] {
@@ -737,7 +795,7 @@ pub fn replay_from_store(
             reducer.verify_batch_complete(prev)?;
         }
         active_batch = Some(entry.batch_id());
-        apply_entry_to_table(&reducer.artifacts, &mut reducer.table, entry, validators)?;
+        reducer.apply_entry(entry, validators)?;
     }
     if let Some(last) = active_batch {
         reducer.verify_batch_complete(last)?;
@@ -745,6 +803,7 @@ pub fn replay_from_store(
     Ok(ReplayedWorld {
         cases: reducer.snapshots(),
         awaited_checks: reducer.awaited_checks(),
+        extension_observations: reducer.extension_observations,
         entries,
     })
 }
