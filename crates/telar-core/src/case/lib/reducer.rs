@@ -1,3 +1,6 @@
+use super::delivery::{
+    MessageMeta, queue_seat_bound_deliveries, record_message_and_queue_deliveries,
+};
 use super::effects::{
     OpenDataProblem, admit_external_open_data, authorize_seat, resolve_effective_bounds,
 };
@@ -7,17 +10,18 @@ use super::steps::{
 };
 use super::{
     AnswerEvidence, BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase,
-    CaseRecord, CaseSnapshot, CaseTable, ReplayError, join_display, proto_for, require_pinned_case,
+    CaseRecord, CaseSnapshot, CaseTable, DeliveryRule, ReplayError, join_display, proto_for,
+    require_pinned_case,
 };
 use crate::protocol::{
-    CaseId, CasesHash, CasesSpec, DataMap, ExactJson, JsonInteger, MessageKindName, NonEmptyString,
-    ProtocolName, ProtocolSpec, RoleName, ValidatorRegistry, validate_data_map,
+    CaseId, CasesHash, CasesSpec, DataMap, ExactJson, FactId, JsonInteger, MessageKindName,
+    NonEmptyString, ProtocolName, ProtocolSpec, RoleName, ValidatorRegistry, validate_data_map,
 };
 use crate::seat::{
     EligibleSeat, SeatBinding, SeatId, SeatLabels, SeatPhase, SeatRecord, ValidatedSeatBinding,
     seat_eligible_for_case,
 };
-use crate::trail::{AnswerShape, BoundResolution, Fact, FactId, MessageOrigin, OpenOrigin};
+use crate::trail::{AnswerShape, BoundResolution, Fact, MessageOrigin, OpenOrigin};
 use std::collections::BTreeMap;
 
 fn inv_ans(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
@@ -74,7 +78,7 @@ pub(super) fn apply_open_t5a(
         });
     }
     let proto = proto_for(spec, protocol)?;
-    let bound_rule = open_bound_rule(proto, fact)?;
+    let rules = open_rules(spec, proto, fact)?;
     verify_open_origin(table, proto, fact, spec, validators)?;
     if let Some(pid) = parent {
         verify_and_link_parent(artifacts, table, spec, (case_id, protocol, pid), origin)?;
@@ -94,28 +98,46 @@ pub(super) fn apply_open_t5a(
     };
     table.cases.insert(
         case_id.clone(),
-        CaseRecord::new_open(snapshot, resolve_effective_bounds(proto, data), bound_rule),
+        CaseRecord::new_open(snapshot, resolve_effective_bounds(proto, data), rules),
     );
     Ok(())
 }
 
-fn open_bound_rule(proto: &ProtocolSpec, fact: &Fact) -> Result<BoundRule, ReplayError> {
+fn open_rules(
+    spec: &CasesSpec,
+    proto: &ProtocolSpec,
+    fact: &Fact,
+) -> Result<(BoundRule, DeliveryRule), ReplayError> {
     let Fact::CaseOpened {
         case_id,
         links_bounds,
+        tracks_delivery,
         ..
     } = fact
     else {
-        return Ok(BoundRule::PreT8a);
+        return Ok((BoundRule::PreT8a, DeliveryRule::PreT6a));
     };
-    match (*links_bounds, proto.links_bounds()) {
-        (true, true) => Ok(BoundRule::Linked),
-        (false, _) => Ok(BoundRule::PreT8a),
-        (true, false) => Err(ReplayError::InvalidBound {
-            case_id: case_id.as_str().to_owned(),
-            reason: String::from("links_bounds on a protocol without linked bounds"),
-        }),
-    }
+    let bound_rule = match (*links_bounds, proto.links_bounds()) {
+        (true, true) => BoundRule::Linked,
+        (false, _) => BoundRule::PreT8a,
+        (true, false) => {
+            return Err(ReplayError::InvalidBound {
+                case_id: case_id.as_str().to_owned(),
+                reason: String::from("links_bounds on a protocol without linked bounds"),
+            });
+        }
+    };
+    let delivery_rule = match (*tracks_delivery, spec.hooks().send.is_some()) {
+        (true, _) => DeliveryRule::Tracked,
+        (false, false) => DeliveryRule::PreT6a,
+        (false, true) => {
+            return Err(ReplayError::InvalidDelivery {
+                case_id: case_id.as_str().to_owned(),
+                reason: String::from("a case pinning hooks.send must track delivery"),
+            });
+        }
+    };
+    Ok((bound_rule, delivery_rule))
 }
 
 fn verify_and_link_parent(
@@ -275,7 +297,9 @@ pub(super) fn apply_t5a_fact(
             apply_answer_recorded(table, spec, (fact, fact_id), validators)
         }
         Fact::AuthorizationRecorded { .. } => apply_auth_recorded(table, spec, fact),
-        Fact::MessageRecorded { .. } => apply_message_recorded(table, spec, fact, validators),
+        Fact::MessageRecorded { .. } => {
+            apply_message_recorded(table, spec, fact_id, fact, validators)
+        }
         Fact::BoundLimitReached { .. } => apply_bound_limit(table, spec, fact),
         Fact::BoundResolved { .. } => apply_bound_resolved(table, spec, fact),
         Fact::ChildEnded { .. } => apply_child_ended(table, spec, fact),
@@ -318,6 +342,7 @@ fn apply_seat_bound(
         seat_id.clone(),
         SeatRecord::new(seat_id.clone(), role.clone(), validated),
     );
+    queue_seat_bound_deliveries(table, seat_id);
     Ok(())
 }
 
@@ -481,6 +506,7 @@ fn apply_auth_recorded(
 fn apply_message_recorded(
     table: &mut CaseTable,
     spec: &CasesSpec,
+    fact_id: &FactId,
     fact: &Fact,
     validators: &ValidatorRegistry,
 ) -> Result<(), ReplayError> {
@@ -498,9 +524,52 @@ fn apply_message_recorded(
     };
     let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
     let (phase, scope) = (rec.snapshot.phase, rec.snapshot.scope.clone());
-    let MessageOrigin::DirectSeat { from_seat } = origin else {
-        return verify_step_effect_message(table, fact);
-    };
+    match origin {
+        MessageOrigin::StepEffect { .. } => verify_step_effect_message(table, fact)?,
+        MessageOrigin::DirectSeat { from_seat } => {
+            verify_direct_message_recorded(
+                table,
+                spec,
+                (case_id, from_seat, phase, scope.as_ref()),
+                (from_role.as_ref(), to_role, message_kind, payload, rendered),
+                validators,
+            )?;
+        }
+    }
+    record_message_and_queue_deliveries(
+        table,
+        MessageMeta {
+            fact_id,
+            case_id,
+            to_role,
+            message_kind,
+            rendered,
+        },
+    );
+    Ok(())
+}
+
+type DirectMsgTarget<'a> = (
+    &'a CaseId,
+    &'a SeatId,
+    CasePhase,
+    Option<&'a NonEmptyString>,
+);
+type DirectMsgFields<'a> = (
+    Option<&'a RoleName>,
+    &'a RoleName,
+    &'a MessageKindName,
+    &'a DataMap,
+    &'a str,
+);
+
+fn verify_direct_message_recorded(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    (case_id, from_seat, phase, scope): DirectMsgTarget<'_>,
+    (from_role, to_role, message_kind, payload, rendered): DirectMsgFields<'_>,
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
     if phase != CasePhase::Open {
         return Err(inv_msg(case_id, "case is not open"));
     }
@@ -508,10 +577,10 @@ fn apply_message_recorded(
         &table.seats,
         from_seat,
         case_id,
-        scope.as_ref().map(NonEmptyString::as_str),
+        scope.map(NonEmptyString::as_str),
     )
     .map_err(|r| inv_msg(case_id, r))?;
-    if from_role.as_ref() != Some(seat.role()) {
+    if from_role != Some(seat.role()) {
         return Err(inv_msg(case_id, "from_role mismatch"));
     }
     verify_message_decl(
@@ -524,7 +593,7 @@ fn apply_message_recorded(
         return Err(inv_msg(case_id, "duplicate unconsumed message in batch"));
     }
     let batch_msg = BatchMessage {
-        from_role: from_role.clone(),
+        from_role: from_role.cloned(),
         message_kind: message_kind.clone(),
     };
     verify_message_not_bound_blocked(table, spec, case_id, &batch_msg)?;

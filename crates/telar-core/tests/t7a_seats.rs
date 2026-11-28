@@ -23,7 +23,7 @@ mod tests {
             TestStore::default(),
             clock,
             ValidatorRegistry::new(),
-            Box::new(NoEvaluators),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap()
     }
@@ -340,7 +340,14 @@ mod tests {
         let clock = ManualClock::new(TimestampMs::new(100));
         let validators = ValidatorRegistry::new();
         let store = TestStore::default();
-        let mut eng = Engine::new(spec, store, clock, validators, Box::new(NoEvaluators)).unwrap();
+        let mut eng = Engine::new(
+            spec,
+            store,
+            clock,
+            validators,
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
         let outer = ProtocolName::new("outer").unwrap();
         let parent = eng
             .open_case(&outer, dm(&[("input", "\"alpha\"")]))

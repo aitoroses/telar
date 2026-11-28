@@ -41,7 +41,7 @@ mod tests {
             TestStore::new(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
-            Box::new(NoEvaluators),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         let opened = engine
@@ -74,7 +74,7 @@ mod tests {
             TestStore::new(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
-            Box::new(NoEvaluators),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         let opened = engine
@@ -124,7 +124,7 @@ mod tests {
             TestStore::new(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
-            Box::new(NoEvaluators),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         let ci = CheckId::new("release.ci-green").unwrap();
@@ -177,7 +177,7 @@ mod tests {
             TestStore::new(),
             clock,
             ValidatorRegistry::new(),
-            Box::new(NoEvaluators),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         let (proto, ci) = (ProtocolName::new("p").unwrap(), CheckId::new("ci").unwrap());

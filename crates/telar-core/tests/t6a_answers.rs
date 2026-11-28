@@ -56,7 +56,7 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             reg(),
-            Box::new(NoEvaluators),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         let cid = eng
@@ -197,7 +197,7 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             reg(),
-            Box::new(NoEvaluators),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         let cid = eng
@@ -238,7 +238,7 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             reg(),
-            Box::new(NoEvaluators),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         let cid = eng
@@ -290,7 +290,7 @@ mod variant_instructions {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             ValidatorRegistry::new(),
-            Box::new(NoEvaluators),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         eng.open_case(&ProtocolName::new("p").unwrap(), DataMap::new())

@@ -127,7 +127,7 @@ mod tests {
             TestStore::default(),
             clock,
             ValidatorRegistry::new(),
-            Box::new(NoEvaluators),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         let area = payload(&[("area", "alpha")]);

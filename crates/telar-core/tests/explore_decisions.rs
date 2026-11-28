@@ -82,7 +82,7 @@ mod tests {
         let clock = ManualClock::new(TimestampMs::new(100));
         let validators = ValidatorRegistry::new();
         let store = TestStore::default();
-        let mut eng = Engine::new(spec, store, clock, validators, Box::new(judge)).unwrap();
+        let mut eng = Engine::new(spec, store, clock, validators, (Box::new(judge), None)).unwrap();
         let data: DataMap = [("x".to_owned(), parse_exact_json(x).unwrap())].into();
         eng.open_case(&ProtocolName::new("p").unwrap(), data).ok()?;
         Some(Run {

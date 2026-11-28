@@ -75,7 +75,7 @@ mod tests {
             TestStore::default(),
             clock,
             ValidatorRegistry::new(),
-            Box::new(GreaterThan),
+            (Box::new(GreaterThan), None),
         )
         .unwrap()
     }
@@ -289,7 +289,7 @@ mod tests {
             TestStore::default(),
             clock,
             ValidatorRegistry::new(),
-            Box::new(Counting(Rc::clone(&calls))),
+            (Box::new(Counting(Rc::clone(&calls))), None),
         )
         .unwrap();
         let case = eng.open_case(&proto(), data("5")).unwrap().case_id;
@@ -381,7 +381,7 @@ mod tests {
             TestStore::default(),
             clock,
             ValidatorRegistry::new(),
-            Box::new(GreaterThan),
+            (Box::new(GreaterThan), None),
         )
         .unwrap()
     }

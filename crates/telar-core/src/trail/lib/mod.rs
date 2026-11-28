@@ -19,7 +19,7 @@ use crate::protocol::{
     StateName, StepName, sha256_hex,
 };
 use crate::seat::{SeatBinding, SeatId, SeatLabels};
-use crate::world::TimestampMs;
+use crate::world::{SendVerdict, TimestampMs};
 use core::fmt;
 use core::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
@@ -69,6 +69,24 @@ pub struct MessageDelivery {
 }
 
 impl MessageDelivery {
+    pub(crate) fn from_verdict(
+        case_id: CaseId,
+        message: FactId,
+        seat_id: SeatId,
+        attempt: Attempt,
+        verdict: &SendVerdict,
+    ) -> Result<Self, NonEmptyString> {
+        match verdict {
+            SendVerdict::Allow => Ok(Self {
+                case_id,
+                message,
+                seat_id,
+                attempt,
+            }),
+            SendVerdict::Deny { reason } => Err(reason.clone()),
+        }
+    }
+
     pub(super) const fn from_stored(
         case_id: CaseId,
         message: FactId,
@@ -472,6 +490,7 @@ pub enum Fact {
         origin: OpenOrigin,
         data: DataMap,
         links_bounds: bool,
+        tracks_delivery: bool,
     },
     SeatBound {
         seat_id: SeatId,
@@ -729,12 +748,16 @@ fn write_case_opened(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
         origin,
         data,
         links_bounds,
+        tracks_delivery,
     } = fact
     else {
         return;
     };
     if *links_bounds {
         map.insert("links_bounds".to_owned(), ExactJson::Bool(true));
+    }
+    if *tracks_delivery {
+        map.insert("tracks_delivery".to_owned(), ExactJson::Bool(true));
     }
     map.insert(
         "case_id".to_owned(),
@@ -982,6 +1005,18 @@ fn parse_fact(kind: &str, payload: &ExactJson) -> Result<Fact, TrailError> {
     }
 }
 
+fn flag_true_when_present(
+    obj: &BTreeMap<String, ExactJson>,
+    key: &str,
+    kind: &str,
+) -> Result<bool, TrailError> {
+    match obj.get(key) {
+        None => Ok(false),
+        Some(ExactJson::Bool(true)) => Ok(true),
+        Some(_) => Err(malformed(kind, format!("{key} must be true when present"))),
+    }
+}
+
 fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
     const KIND: &str = "case-opened";
     check_allowed_fields(
@@ -995,6 +1030,7 @@ fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErr
             "origin",
             "data",
             "links_bounds",
+            "tracks_delivery",
         ],
         KIND,
     )?;
@@ -1013,11 +1049,8 @@ fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErr
         .transpose()?;
     let origin = parse_open_origin(obj.get("origin"), parent.as_ref())?;
     let data = req_data_map(obj, "data", KIND)?;
-    let links_bounds = match obj.get("links_bounds") {
-        None => false,
-        Some(ExactJson::Bool(true)) => true,
-        Some(_) => return Err(malformed(KIND, "links_bounds must be true when present")),
-    };
+    let links_bounds = flag_true_when_present(obj, "links_bounds", KIND)?;
+    let tracks_delivery = flag_true_when_present(obj, "tracks_delivery", KIND)?;
     Ok(Fact::CaseOpened {
         case_id,
         protocol,
@@ -1027,6 +1060,7 @@ fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErr
         origin,
         data,
         links_bounds,
+        tracks_delivery,
     })
 }
 

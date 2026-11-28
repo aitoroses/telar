@@ -202,7 +202,7 @@ mod tests {
             MemStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
-            Box::new(NoEvaluators),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         let obs = sample_observation(0);

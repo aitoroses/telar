@@ -5,7 +5,7 @@ pub use self::evaluator::{
     CheckEvaluator, Evaluation, EvaluatorError, EvaluatorRegistry, NoEvaluators,
 };
 pub use self::send_gate::{
-    AllowAll, CaseSummary, GateError, SeatSummary, SendGate, SendInput, SendSubject, SendVerdict,
+    CaseSummary, GateError, SeatSummary, SendGate, SendInput, SendSubject, SendVerdict,
 };
 
 use crate::protocol::CaseId;
