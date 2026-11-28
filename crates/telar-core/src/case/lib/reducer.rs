@@ -1,0 +1,451 @@
+use super::effects::{authorize_seat, resolve_effective_bounds};
+use super::{
+    BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseSnapshot, CaseTable,
+    ReplayError, join_display, proto_for, require_pinned_case,
+};
+use crate::protocol::{
+    CaseId, CasesSpec, DataMap, MessageKindName, NonEmptyString, ProtocolSpec, RoleName,
+    ValidatorRegistry, validate_data_map,
+};
+use crate::seat::{
+    EligibleSeat, SeatBinding, SeatId, SeatPhase, SeatRecord, ValidatedSeatBinding,
+    seat_eligible_for_case,
+};
+use crate::trail::{AnswerShape, BoundResolution, Fact, MessageOrigin, OpenOrigin};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+fn inv_ans(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
+    ReplayError::InvalidAnswer {
+        case_id: cid.as_str().to_owned(),
+        reason: reason.into(),
+    }
+}
+
+fn unj_auth(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
+    ReplayError::UnjustifiedAuthorization {
+        case_id: cid.as_str().to_owned(),
+        reason: reason.into(),
+    }
+}
+
+fn inv_msg(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
+    ReplayError::InvalidMessage {
+        case_id: cid.as_str().to_owned(),
+        reason: reason.into(),
+    }
+}
+
+pub(super) fn apply_open_t5a(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    fact: &Fact,
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    let Fact::CaseOpened {
+        case_id,
+        protocol,
+        parent,
+        for_role,
+        scope,
+        origin,
+        data,
+    } = fact
+    else {
+        return Ok(());
+    };
+    if table.cases.contains_key(case_id) {
+        return Err(ReplayError::DuplicateCaseOpen {
+            case_id: case_id.as_str().to_owned(),
+        });
+    }
+    let proto = proto_for(spec, protocol)?;
+    verify_external_open(proto, (case_id, origin, data), spec, validators)?;
+    if let Some(pid) = parent {
+        let prec = table
+            .cases
+            .get_mut(pid)
+            .ok_or_else(|| ReplayError::UnjustifiedChildOpen {
+                case_id: case_id.as_str().to_owned(),
+                reason: format!("unknown parent {pid}"),
+            })?;
+        prec.children.insert(case_id.clone());
+    }
+    let snapshot = CaseSnapshot {
+        id: case_id.clone(),
+        protocol: protocol.clone(),
+        spec_version: spec.cases_hash().clone(),
+        parent: parent.clone(),
+        for_role: for_role.clone(),
+        scope: scope.clone(),
+        state: proto.start.clone(),
+        phase: CasePhase::Open,
+        visit: 1,
+        data: data.clone(),
+        cancel_reason: None,
+    };
+    table.cases.insert(
+        case_id.clone(),
+        CaseRecord::new_open(snapshot, resolve_effective_bounds(proto, data)),
+    );
+    Ok(())
+}
+
+fn verify_external_open(
+    proto: &ProtocolSpec,
+    (case_id, origin, data): (&CaseId, &OpenOrigin, &DataMap),
+    spec: &CasesSpec,
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    match origin {
+        OpenOrigin::External => {
+            for (field, policy) in &proto.engine_managed_fields {
+                if data.get(field) != policy.default.as_ref() {
+                    return Err(ReplayError::ForbiddenInitialField {
+                        case_id: case_id.as_str().to_owned(),
+                        field: field.clone(),
+                    });
+                }
+            }
+            let errs = validate_data_map(&proto.data_schema, data, spec.schemas(), validators);
+            if !errs.is_empty() {
+                return Err(ReplayError::InvalidCaseData {
+                    case_id: case_id.as_str().to_owned(),
+                    message: join_display(errs),
+                });
+            }
+            Ok(())
+        }
+        OpenOrigin::ChildEffect { .. } => Err(ReplayError::UnsupportedFact {
+            kind: String::from("case-opened:child-effect"),
+        }),
+    }
+}
+
+pub(super) fn apply_t5a_fact(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    fact: &Fact,
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    match fact {
+        Fact::SeatBound {
+            seat_id,
+            role,
+            binding,
+        } => apply_seat_bound(table, spec, seat_id, role, binding),
+        Fact::SeatClosed { seat_id } => apply_seat_closed(table, seat_id),
+        Fact::RoleAvailabilityChanged {
+            role, available, ..
+        } => {
+            if !spec.roles().contains_key(role) {
+                return Err(ReplayError::UnknownRole {
+                    role: role.as_str().to_owned(),
+                });
+            }
+            table.role_availability.insert(role.clone(), *available);
+            Ok(())
+        }
+        Fact::AnswerRecorded { .. } => apply_answer_recorded(table, spec, fact, validators),
+        Fact::AuthorizationRecorded { .. } => apply_auth_recorded(table, spec, fact),
+        Fact::MessageRecorded { .. } => apply_message_recorded(table, spec, fact, validators),
+        Fact::BoundLimitReached { .. }
+        | Fact::BoundResolved { .. }
+        | Fact::ChildEnded { .. }
+        | Fact::CaseDataRecorded { .. } => Err(ReplayError::UnsupportedFact {
+            kind: fact.kind_str().to_owned(),
+        }),
+        Fact::CaseOpened { .. }
+        | Fact::CheckObserved { .. }
+        | Fact::StepTaken { .. }
+        | Fact::CaseClosed { .. }
+        | Fact::CaseCancelled { .. } => Ok(()),
+    }
+}
+
+fn apply_seat_bound(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    seat_id: &SeatId,
+    role: &RoleName,
+    binding: &SeatBinding,
+) -> Result<(), ReplayError> {
+    if table.seats.contains_key(seat_id) {
+        return Err(ReplayError::DuplicateSeat {
+            seat_id: seat_id.as_str().to_owned(),
+        });
+    }
+    if let SeatBinding::Case { case_id } = binding
+        && !table.cases.contains_key(case_id)
+    {
+        return Err(ReplayError::UnknownCase {
+            case_id: case_id.as_str().to_owned(),
+        });
+    }
+    let validated = ValidatedSeatBinding::new(role, binding.clone(), spec).map_err(|err| {
+        ReplayError::InvalidSeat {
+            seat_id: seat_id.as_str().to_owned(),
+            reason: err.to_string(),
+        }
+    })?;
+    table.seats.insert(
+        seat_id.clone(),
+        SeatRecord::new(seat_id.clone(), role.clone(), validated),
+    );
+    Ok(())
+}
+
+fn apply_seat_closed(table: &mut CaseTable, seat_id: &SeatId) -> Result<(), ReplayError> {
+    let Some(seat) = table.seats.get_mut(seat_id) else {
+        return Err(ReplayError::InvalidSeat {
+            seat_id: seat_id.as_str().to_owned(),
+            reason: String::from("unknown seat"),
+        });
+    };
+    if seat.phase() != SeatPhase::Active {
+        return Err(ReplayError::InvalidSeat {
+            seat_id: seat_id.as_str().to_owned(),
+            reason: String::from("seat already closed"),
+        });
+    }
+    seat.close();
+    Ok(())
+}
+
+fn require_eligible_seat<'a>(
+    seats: &'a BTreeMap<SeatId, SeatRecord>,
+    seat_id: &SeatId,
+    case_id: &CaseId,
+    scope: Option<&str>,
+) -> Result<EligibleSeat<'a>, String> {
+    let active = seats
+        .get(seat_id)
+        .and_then(SeatRecord::as_active)
+        .ok_or_else(|| format!("seat {seat_id} is unknown or closed"))?;
+    seat_eligible_for_case(active, case_id, scope)
+        .ok_or_else(|| format!("seat {seat_id} is not eligible for case {case_id}"))
+}
+
+fn apply_answer_recorded(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    fact: &Fact,
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    let Fact::AnswerRecorded {
+        case_id,
+        seat_id,
+        role,
+        shape,
+        payload,
+    } = fact
+    else {
+        return Ok(());
+    };
+    let (phase, scope) = {
+        let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
+        (rec.snapshot.phase, rec.snapshot.scope.clone())
+    };
+    if phase != CasePhase::Open {
+        return Err(inv_ans(case_id, "case is not open"));
+    }
+    let eligible = require_eligible_seat(
+        &table.seats,
+        seat_id,
+        case_id,
+        scope.as_ref().map(NonEmptyString::as_str),
+    )
+    .map_err(|r| inv_ans(case_id, r))?;
+    if eligible.role() != role {
+        return Err(inv_ans(
+            case_id,
+            format!("seat role {} != {role}", eligible.role()),
+        ));
+    }
+    validate_answer_payload(case_id, shape, payload, spec, validators)?;
+    if table.batch_answers.contains_key(case_id) {
+        return Err(inv_ans(case_id, "duplicate unconsumed answer in batch"));
+    }
+    table.batch_answers.insert(
+        case_id.clone(),
+        BatchAnswer {
+            seat_id: seat_id.clone(),
+            role: role.clone(),
+            shape: shape.clone(),
+            payload: payload.clone(),
+        },
+    );
+    Ok(())
+}
+
+fn validate_answer_payload(
+    case_id: &CaseId,
+    shape: &AnswerShape,
+    payload: &DataMap,
+    spec: &CasesSpec,
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    match shape {
+        AnswerShape::BoundResolution => {
+            let obj: Map<String, Value> = payload
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            BoundResolution::from_value(&Value::Object(obj))
+                .map_err(|e| inv_ans(case_id, e.to_string()))?;
+        }
+        AnswerShape::Schema(schema) => {
+            let errs = validate_data_map(schema, payload, spec.schemas(), validators);
+            if !errs.is_empty() {
+                return Err(inv_ans(case_id, join_display(errs)));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_auth_recorded(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    fact: &Fact,
+) -> Result<(), ReplayError> {
+    let Fact::AuthorizationRecorded {
+        case_id,
+        class,
+        by_seat,
+        by_role,
+        on_behalf_of,
+    } = fact
+    else {
+        return Ok(());
+    };
+    let scope = require_pinned_case(table, case_id, spec.cases_hash())?
+        .snapshot
+        .scope
+        .clone();
+    let seat = require_eligible_seat(
+        &table.seats,
+        by_seat,
+        case_id,
+        scope.as_ref().map(NonEmptyString::as_str),
+    )
+    .map_err(|r| unj_auth(case_id, r))?;
+    if seat.role() != by_role {
+        return Err(unj_auth(
+            case_id,
+            format!("by_role {by_role} != {}", seat.role()),
+        ));
+    }
+    let proof = authorize_seat(seat, class, &table.role_availability, spec)
+        .map_err(|r| unj_auth(case_id, r))?;
+    if proof.on_behalf_of != *on_behalf_of || table.batch_authorizations.contains_key(case_id) {
+        return Err(unj_auth(
+            case_id,
+            "on_behalf_of mismatch or duplicate authorization",
+        ));
+    }
+    table.batch_authorizations.insert(
+        case_id.clone(),
+        BatchAuthorization {
+            class: proof.class,
+            by_seat: proof.by_seat,
+            by_role: proof.by_role,
+            on_behalf_of: proof.on_behalf_of,
+        },
+    );
+    Ok(())
+}
+
+fn apply_message_recorded(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    fact: &Fact,
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    let Fact::MessageRecorded {
+        case_id,
+        origin,
+        from_role,
+        to_role,
+        message_kind,
+        payload,
+        rendered,
+    } = fact
+    else {
+        return Ok(());
+    };
+    let (phase, scope) = {
+        let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
+        (rec.snapshot.phase, rec.snapshot.scope.clone())
+    };
+    let MessageOrigin::DirectSeat { from_seat } = origin else {
+        return Err(ReplayError::UnsupportedFact {
+            kind: String::from("message-recorded:step-effect"),
+        });
+    };
+    if phase != CasePhase::Open {
+        return Err(inv_msg(case_id, "case is not open"));
+    }
+    let seat = require_eligible_seat(
+        &table.seats,
+        from_seat,
+        case_id,
+        scope.as_ref().map(NonEmptyString::as_str),
+    )
+    .map_err(|r| inv_msg(case_id, r))?;
+    if from_role.as_ref() != Some(seat.role()) {
+        return Err(inv_msg(case_id, "from_role mismatch"));
+    }
+    verify_message_decl(
+        case_id,
+        (to_role, message_kind, payload, rendered),
+        spec,
+        validators,
+    )?;
+    table.batch_messages.insert(
+        case_id.clone(),
+        BatchMessage {
+            from_role: from_role.clone(),
+            message_kind: message_kind.clone(),
+        },
+    );
+    Ok(())
+}
+
+fn verify_message_decl(
+    case_id: &CaseId,
+    (to_role, kind, payload, rendered): (&RoleName, &MessageKindName, &DataMap, &str),
+    spec: &CasesSpec,
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    if !spec.roles().contains_key(to_role) {
+        return Err(inv_msg(case_id, format!("unknown to_role {to_role}")));
+    }
+    let decl = spec
+        .messages()
+        .get(kind)
+        .ok_or_else(|| inv_msg(case_id, format!("unknown message kind {kind}")))?;
+    let errs = validate_data_map(&decl.payload_schema, payload, spec.schemas(), validators);
+    if !errs.is_empty() {
+        return Err(inv_msg(case_id, join_display(errs)));
+    }
+    let expected = decl
+        .parsed_template
+        .render(payload)
+        .map_err(|r| inv_msg(case_id, r))?;
+    if expected != rendered {
+        return Err(inv_msg(case_id, "rendered text does not match template"));
+    }
+    Ok(())
+}
+
+pub(super) fn has_open_children(table: &CaseTable, parent: &CaseRecord) -> bool {
+    parent.children.iter().any(|cid| {
+        table.cases.get(cid).is_some_and(|c| {
+            matches!(
+                c.snapshot.phase,
+                CasePhase::Open | CasePhase::FinalPendingEffects
+            )
+        })
+    })
+}

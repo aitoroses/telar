@@ -1,3 +1,4 @@
+use super::effects::{OpenDataProblem, admit_external_open_data};
 use super::{
     AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome, ReplayError,
     WorldReducer, apply_entry_to_table, canonical_data_map, case_listens_for_check,
@@ -150,11 +151,19 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         protocol: &ProtocolName,
         data: DataMap,
     ) -> Result<OpenedCase, EngineError> {
-        if !self.spec.cases().protocols().contains_key(protocol) {
+        let Some(proto) = self.spec.cases().protocols().get(protocol) else {
             return Err(EngineError::UnknownProtocol {
                 protocol: protocol.as_str().to_owned(),
             });
-        }
+        };
+        let admitted = admit_external_open_data(proto, data, self.spec.cases(), &self.validators)
+            .map_err(|err| match err {
+                OpenDataProblem::ForbiddenField(f) => EngineError::InvalidCaseData {
+                    message: format!("forbidden initial field {f:?}"),
+                },
+                OpenDataProblem::InvalidData(message) => EngineError::InvalidCaseData { message },
+            })?
+            .into_inner();
         let case_id = CaseId::from_counter(self.next_case);
         let mut staged = self.begin_batch();
         let fact = Fact::CaseOpened {
@@ -164,7 +173,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             for_role: None,
             scope: None,
             origin: OpenOrigin::External,
-            data,
+            data: admitted,
         };
         if let Err(err) = self.stage(&mut staged, "open", fact) {
             return Err(if let ReplayError::InvalidCaseData { message, .. } = err {

@@ -1,12 +1,19 @@
+mod effects;
 mod engine;
+mod reducer;
 
 pub use self::engine::{Engine, EngineError, OpenedCase};
 
+use self::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
 use crate::protocol::{
-    ArgValue, CaseId, CasesHash, CasesSpec, CheckId, DataMap, NeedSpec, ProtocolName, ProtocolSpec,
-    StateName, StepName, StepSpec, ValidatorRegistry, canonicalize_json, validate_data_map,
+    ArgValue, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, ClassName, DataMap,
+    MessageKindName, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName,
+    StepName, StepSpec, ValidatorRegistry, canonicalize_json, validate_data_map,
 };
-use crate::trail::{BatchId, Entry, Fact, StoreError, StoredEntry, TrailError, TrailStore};
+use crate::seat::{SeatId, SeatRecord};
+use crate::trail::{
+    AnswerShape, BatchId, Entry, Fact, StoreError, StoredEntry, TrailError, TrailStore,
+};
 use core::fmt::Display;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,6 +57,9 @@ pub struct CaseSnapshot {
     id: CaseId,
     protocol: ProtocolName,
     spec_version: CasesHash,
+    parent: Option<CaseId>,
+    for_role: Option<RoleName>,
+    scope: Option<NonEmptyString>,
     state: StateName,
     phase: CasePhase,
     visit: u64,
@@ -71,6 +81,21 @@ impl CaseSnapshot {
     #[must_use]
     pub const fn spec_version(&self) -> &CasesHash {
         &self.spec_version
+    }
+
+    #[must_use]
+    pub const fn parent(&self) -> Option<&CaseId> {
+        self.parent.as_ref()
+    }
+
+    #[must_use]
+    pub const fn for_role(&self) -> Option<&RoleName> {
+        self.for_role.as_ref()
+    }
+
+    #[must_use]
+    pub fn scope(&self) -> Option<&str> {
+        self.scope.as_ref().map(NonEmptyString::as_str)
     }
 
     #[must_use]
@@ -187,8 +212,28 @@ pub enum ReplayError {
         check: String,
         message: String,
     },
-    #[error("unsupported parent case on {case_id}")]
-    UnsupportedParent { case_id: String },
+    #[error("forbidden initial field {field:?} on case {case_id}")]
+    ForbiddenInitialField { case_id: String, field: String },
+    #[error("unjustified child open on {case_id}: {reason}")]
+    UnjustifiedChildOpen { case_id: String, reason: String },
+    #[error("duplicate seat {seat_id}")]
+    DuplicateSeat { seat_id: String },
+    #[error("invalid seat {seat_id}: {reason}")]
+    InvalidSeat { seat_id: String, reason: String },
+    #[error("unknown role {role}")]
+    UnknownRole { role: String },
+    #[error("invalid answer on {case_id}: {reason}")]
+    InvalidAnswer { case_id: String, reason: String },
+    #[error("unjustified authorization on {case_id}: {reason}")]
+    UnjustifiedAuthorization { case_id: String, reason: String },
+    #[error("invalid message on {case_id}: {reason}")]
+    InvalidMessage { case_id: String, reason: String },
+    #[error("invalid bound on {case_id}: {reason}")]
+    InvalidBound { case_id: String, reason: String },
+    #[error("invalid child-ended on {case_id}: {reason}")]
+    InvalidChildEnded { case_id: String, reason: String },
+    #[error("batch {batch_id} ended with unconsumed evidence on {case_id}")]
+    OrphanBatchEvidence { batch_id: String, case_id: String },
     #[error("unsupported trail fact kind {kind}")]
     UnsupportedFact { kind: String },
 }
@@ -198,15 +243,73 @@ pub(super) enum CheckArgProblem {
     InvalidArgs(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PendingBound {
+    pub bound: BoundKey,
+    pub step: StepName,
+    pub limit: BoundLimit,
+    pub owner_role: RoleName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BatchAnswer {
+    pub seat_id: SeatId,
+    pub role: RoleName,
+    pub shape: AnswerShape,
+    pub payload: DataMap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BatchAuthorization {
+    pub class: ClassName,
+    pub by_seat: SeatId,
+    pub by_role: RoleName,
+    pub on_behalf_of: Option<RoleName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BatchMessage {
+    pub from_role: Option<RoleName>,
+    pub message_kind: MessageKindName,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct CaseRecord {
     pub snapshot: CaseSnapshot,
     pub observations: BTreeMap<(CheckId, String), bool>,
+    pub effective_bounds: BTreeMap<BoundKey, BoundLimit>,
+    pub bound_counts: BTreeMap<BoundKey, u64>,
+    pub pending_bound: Option<PendingBound>,
+    pub locked_bounds: BTreeSet<BoundKey>,
+    pub children: BTreeSet<CaseId>,
+}
+
+impl CaseRecord {
+    pub(super) const fn new_open(
+        snapshot: CaseSnapshot,
+        effective_bounds: BTreeMap<BoundKey, BoundLimit>,
+    ) -> Self {
+        Self {
+            snapshot,
+            observations: BTreeMap::new(),
+            effective_bounds,
+            bound_counts: BTreeMap::new(),
+            pending_bound: None,
+            locked_bounds: BTreeSet::new(),
+            children: BTreeSet::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct CaseTable {
     pub cases: BTreeMap<CaseId, CaseRecord>,
+    pub seats: BTreeMap<SeatId, SeatRecord>,
+    pub role_availability: BTreeMap<RoleName, bool>,
+    pub batch_answers: BTreeMap<CaseId, BatchAnswer>,
+    pub batch_authorizations: BTreeMap<CaseId, BatchAuthorization>,
+    pub batch_messages: BTreeMap<CaseId, BatchMessage>,
+    pub pending_aborts: BTreeSet<CaseId>,
 }
 
 #[derive(Debug, Default)]
@@ -215,20 +318,18 @@ pub(super) struct WorldReducer {
     table: CaseTable,
 }
 
-struct StepMove<'a> {
-    step: &'a StepName,
-    from: &'a StateName,
-    to: &'a StateName,
-    visit: u64,
+pub(super) struct StepMove<'a> {
+    pub step: &'a StepName,
+    pub from: &'a StateName,
+    pub to: &'a StateName,
+    pub visit: u64,
 }
 
 impl WorldReducer {
-    pub(super) const fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             artifacts: BTreeMap::new(),
-            table: CaseTable {
-                cases: BTreeMap::new(),
-            },
+            table: CaseTable::default(),
         }
     }
 
@@ -283,7 +384,26 @@ impl WorldReducer {
         out
     }
 
-    pub(super) fn verify_batch_complete(&self, batch_id: &BatchId) -> Result<(), ReplayError> {
+    pub(super) fn verify_batch_complete(&mut self, batch_id: &BatchId) -> Result<(), ReplayError> {
+        if let Some(cid) = self
+            .table
+            .batch_answers
+            .keys()
+            .chain(self.table.batch_authorizations.keys())
+            .next()
+        {
+            return Err(ReplayError::OrphanBatchEvidence {
+                batch_id: batch_id.as_str().to_owned(),
+                case_id: cid.as_str().to_owned(),
+            });
+        }
+        if let Some(cid) = self.table.pending_aborts.iter().next() {
+            return Err(ReplayError::IncompleteBatch {
+                batch_id: batch_id.as_str().to_owned(),
+                case_id: cid.as_str().to_owned(),
+            });
+        }
+        self.table.batch_messages.clear();
         for (id, rec) in &self.table.cases {
             if rec.snapshot.phase == CasePhase::FinalPendingEffects {
                 return Err(ReplayError::IncompleteBatch {
@@ -325,18 +445,7 @@ fn apply_fact_to_table(
     validators: &ValidatorRegistry,
 ) -> Result<(), ReplayError> {
     match fact {
-        Fact::CaseOpened {
-            case_id,
-            protocol,
-            parent,
-            data,
-            ..
-        } => apply_open(
-            table,
-            spec,
-            (case_id, protocol, parent.as_ref(), data),
-            validators,
-        ),
+        Fact::CaseOpened { .. } => apply_open_t5a(table, spec, fact, validators),
         Fact::CheckObserved {
             case_id,
             check,
@@ -372,17 +481,11 @@ fn apply_fact_to_table(
         | Fact::CaseDataRecorded { .. }
         | Fact::BoundLimitReached { .. }
         | Fact::BoundResolved { .. }
-        | Fact::ChildEnded { .. } => unsupported_fact(fact),
+        | Fact::ChildEnded { .. } => apply_t5a_fact(table, spec, fact, validators),
     }
 }
 
-fn unsupported_fact(fact: &Fact) -> Result<(), ReplayError> {
-    Err(ReplayError::UnsupportedFact {
-        kind: fact.kind_str().to_owned(),
-    })
-}
-
-fn join_display<T: Display>(items: Vec<T>) -> String {
+pub(super) fn join_display<T: Display>(items: Vec<T>) -> String {
     items
         .into_iter()
         .map(|e| e.to_string())
@@ -390,57 +493,7 @@ fn join_display<T: Display>(items: Vec<T>) -> String {
         .join("; ")
 }
 
-type OpenFields<'a> = (
-    &'a CaseId,
-    &'a ProtocolName,
-    Option<&'a CaseId>,
-    &'a DataMap,
-);
 type CheckFields<'a> = (&'a CaseId, &'a CheckId, &'a DataMap, bool);
-
-fn apply_open(
-    table: &mut CaseTable,
-    spec: &CasesSpec,
-    (case_id, protocol, parent, data): OpenFields<'_>,
-    validators: &ValidatorRegistry,
-) -> Result<(), ReplayError> {
-    if parent.is_some() {
-        return Err(ReplayError::UnsupportedParent {
-            case_id: case_id.as_str().to_owned(),
-        });
-    }
-    if table.cases.contains_key(case_id) {
-        return Err(ReplayError::DuplicateCaseOpen {
-            case_id: case_id.as_str().to_owned(),
-        });
-    }
-    let proto = proto_for(spec, protocol)?;
-    let errs = validate_data_map(&proto.data_schema, data, spec.schemas(), validators);
-    if !errs.is_empty() {
-        return Err(ReplayError::InvalidCaseData {
-            case_id: case_id.as_str().to_owned(),
-            message: join_display(errs),
-        });
-    }
-    let snapshot = CaseSnapshot {
-        id: case_id.clone(),
-        protocol: protocol.clone(),
-        spec_version: spec.cases_hash().clone(),
-        state: proto.start.clone(),
-        phase: CasePhase::Open,
-        visit: 1,
-        data: data.clone(),
-        cancel_reason: None,
-    };
-    table.cases.insert(
-        case_id.clone(),
-        CaseRecord {
-            snapshot,
-            observations: BTreeMap::new(),
-        },
-    );
-    Ok(())
-}
 
 pub(super) fn validate_check_observation(
     spec: &CasesSpec,
@@ -515,6 +568,21 @@ fn apply_step_taken(
             step: mv.step.as_str().to_owned(),
         });
     }
+    if let Some(key) = step_spec.bound_key() {
+        let count = record.bound_counts.get(&key).copied().unwrap_or(0);
+        let max = record
+            .effective_bounds
+            .get(&key)
+            .copied()
+            .map_or(0, BoundLimit::get);
+        if record.locked_bounds.contains(&key) || count >= max {
+            return Err(ReplayError::InvalidBound {
+                case_id: case_id.as_str().to_owned(),
+                reason: format!("bound exhausted for {}", mv.step),
+            });
+        }
+        record.bound_counts.insert(key, count.saturating_add(1));
+    }
     record.snapshot.state = mv.to.clone();
     record.snapshot.visit = record.snapshot.visit.saturating_add(1);
     record.observations.clear();
@@ -530,6 +598,10 @@ fn apply_case_closed(
     case_id: &CaseId,
     state: &StateName,
 ) -> Result<(), ReplayError> {
+    let has_open = table
+        .cases
+        .get(case_id)
+        .is_some_and(|rec| has_open_children(table, rec));
     let record = require_pinned_case(table, case_id, spec.cases_hash())?;
     let proto = proto_for(spec, &record.snapshot.protocol)?;
     if record.snapshot.phase != CasePhase::FinalPendingEffects
@@ -544,6 +616,12 @@ fn apply_case_closed(
         return Err(ReplayError::InvalidClose {
             case_id: case_id.as_str().to_owned(),
             reason,
+        });
+    }
+    if has_open {
+        return Err(ReplayError::InvalidClose {
+            case_id: case_id.as_str().to_owned(),
+            reason: String::from("open children remain"),
         });
     }
     record.snapshot.phase = CasePhase::Closed;
@@ -573,10 +651,12 @@ fn apply_case_cancelled(
     record.snapshot.phase = CasePhase::Cancelled;
     record.snapshot.cancel_reason = Some(reason.to_owned());
     record.observations.clear();
+    record.pending_bound = None;
+    table.pending_aborts.remove(case_id);
     Ok(())
 }
 
-fn require_pinned_case<'a>(
+pub(super) fn require_pinned_case<'a>(
     table: &'a mut CaseTable,
     case_id: &CaseId,
     spec_version: &CasesHash,
@@ -597,7 +677,7 @@ fn require_pinned_case<'a>(
     Ok(record)
 }
 
-fn impossible_step(case_id: &CaseId, mv: &StepMove<'_>) -> ReplayError {
+pub(super) fn impossible_step(case_id: &CaseId, mv: &StepMove<'_>) -> ReplayError {
     ReplayError::ImpossibleTransition {
         case_id: case_id.as_str().to_owned(),
         step: mv.step.as_str().to_owned(),
@@ -607,7 +687,10 @@ fn impossible_step(case_id: &CaseId, mv: &StepMove<'_>) -> ReplayError {
     }
 }
 
-fn proto_for<'a>(spec: &'a CasesSpec, p: &ProtocolName) -> Result<&'a ProtocolSpec, ReplayError> {
+pub(super) fn proto_for<'a>(
+    spec: &'a CasesSpec,
+    p: &ProtocolName,
+) -> Result<&'a ProtocolSpec, ReplayError> {
     spec.protocols()
         .get(p)
         .ok_or_else(|| ReplayError::UnknownProtocol {
@@ -706,7 +789,7 @@ pub(super) fn find_enabled_step<'a>(
     Some((proto, step))
 }
 
-pub(super) fn step_needs_met(needs: &[NeedSpec], record: &CaseRecord) -> bool {
+fn step_needs_met(needs: &[NeedSpec], record: &CaseRecord) -> bool {
     needs.iter().all(|need| need_met(need, record))
 }
 
@@ -730,6 +813,8 @@ fn need_met(need: &NeedSpec, record: &CaseRecord) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayedWorld {
     cases: BTreeMap<CaseId, CaseSnapshot>,
+    seats: BTreeMap<SeatId, SeatRecord>,
+    role_availability: BTreeMap<RoleName, bool>,
     entries: Vec<Entry>,
     awaited_checks: Vec<AwaitedCheck>,
 }
@@ -738,6 +823,14 @@ impl ReplayedWorld {
     #[must_use]
     pub const fn cases(&self) -> &BTreeMap<CaseId, CaseSnapshot> {
         &self.cases
+    }
+    #[must_use]
+    pub const fn seats(&self) -> &BTreeMap<SeatId, SeatRecord> {
+        &self.seats
+    }
+    #[must_use]
+    pub const fn role_availability(&self) -> &BTreeMap<RoleName, bool> {
+        &self.role_availability
     }
     #[must_use]
     pub fn entries(&self) -> &[Entry] {
@@ -771,6 +864,8 @@ pub fn replay_from_store(
     }
     Ok(ReplayedWorld {
         cases: reducer.snapshots(),
+        seats: reducer.table.seats.clone(),
+        role_availability: reducer.table.role_availability.clone(),
         awaited_checks: reducer.awaited_checks(),
         entries,
     })
