@@ -11,6 +11,7 @@ name = "telar"
 path = "src/main.rs"
 
 [dependencies]
+serde_json.workspace = true
 telar-core.workspace = true
 telar-powers.workspace = true
 telar-scenario.workspace = true
