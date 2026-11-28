@@ -7,9 +7,10 @@ use super::schema::{
     validate_value,
 };
 use super::spec::{
-    AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, CasesSpec, ChildrenCondition,
-    EffectSpec, MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode,
-    RoleAnswerShapeMap, RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
+    AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundKey, CasesSpec, ChildFilter,
+    ChildrenCondition, EffectSpec, EngineManagedFieldPolicy, ManagedFieldSource, MessageDecl,
+    NeedSpec, ProtocolAdmission, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
+    RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
 };
 use super::template::ParsedTemplate;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -53,9 +54,9 @@ pub(super) fn verify_semantics(
     }
     verify_classes_and_checks(cases, problems);
     let templates = verify_actions_and_messages(cases, problems);
-    let mut role_shapes = BTreeMap::new();
+    let mut admitted = BTreeMap::new();
     for (pname, proto) in cases.protocols() {
-        role_shapes.insert(
+        admitted.insert(
             pname.clone(),
             verify_protocol(pname, proto, cases, problems),
         );
@@ -65,7 +66,60 @@ pub(super) fn verify_semantics(
     }
     if problems.is_empty() {
         cases.set_parsed_templates(templates);
-        cases.set_role_shapes(role_shapes);
+        cases.set_protocol_admission(admitted);
+    }
+}
+
+pub(super) fn verify_new_installation_rules(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
+    for (pname, proto) in cases.protocols() {
+        for (ri, remedy) in proto.steps.iter().enumerate() {
+            let mut found = Vec::new();
+            let path = format!("protocols.{pname}.steps[{ri}].needs");
+            collect_bound_reached(&remedy.needs, &path, &mut found);
+            problems.extend(found.into_iter().filter_map(|(target, path)| {
+                let message = remedy_problem(proto, remedy, target)?;
+                Some(SpecProblem::new(
+                    &path,
+                    message,
+                    SpecProblemKind::SchemaViolation,
+                ))
+            }));
+        }
+    }
+}
+
+fn remedy_problem(proto: &ProtocolSpec, remedy: &StepSpec, target: &StepName) -> Option<String> {
+    let (key, bspec) = proto
+        .step_by_name(target)
+        .and_then(|s| proto.resolve_bound(s))?;
+    if remedy.bound_key() == Some(key) {
+        return Some(format!(
+            "bound-reached step must not spend the bound of {target} it resolves"
+        ));
+    }
+    let on_limit = &bspec.on_limit;
+    let payable = remedy
+        .answer_needs()
+        .iter()
+        .any(|(r, _)| r.contains(on_limit));
+    (!payable).then(|| format!("bound-reached step must be payable by onLimit role {on_limit}"))
+}
+
+fn collect_bound_reached<'a>(
+    needs: &'a [NeedSpec],
+    path: &str,
+    out: &mut Vec<(&'a StepName, String)>,
+) {
+    for (ni, need) in needs.iter().enumerate() {
+        match need {
+            NeedSpec::BoundReached { step } => out.push((step, format!("{path}[{ni}]"))),
+            NeedSpec::Any { of } => collect_bound_reached(of, &format!("{path}[{ni}].of"), out),
+            NeedSpec::Check { .. }
+            | NeedSpec::Answer { .. }
+            | NeedSpec::Authorization(_)
+            | NeedSpec::Children { .. }
+            | NeedSpec::Message { .. } => {}
+        }
     }
 }
 
@@ -206,7 +260,7 @@ fn verify_protocol(
     proto: &ProtocolSpec,
     cases: &CasesSpec,
     problems: &mut Vec<SpecProblem>,
-) -> RoleAnswerShapeMap {
+) -> ProtocolAdmission {
     let ppath = format!("protocols.{pname}");
     if !proto.states.contains(&proto.start) {
         problems.push(SpecProblem::new(
@@ -233,6 +287,7 @@ fn verify_protocol(
     if let Some(od) = &proto.open_data {
         check_schema_exists(cases, od, &format!("{ppath}.openData"), problems);
     }
+    verify_predecessor_protocol(proto, &ppath, cases, problems);
     for role in proto.role_views.keys() {
         check_role_exists(cases, role, &format!("{ppath}.roleViews.{role}"), problems);
     }
@@ -258,12 +313,44 @@ fn verify_protocol(
     shapes
 }
 
+fn verify_predecessor_protocol(
+    proto: &ProtocolSpec,
+    ppath: &str,
+    cases: &CasesSpec,
+    problems: &mut Vec<SpecProblem>,
+) {
+    let Some(pp) = &proto.predecessor_protocol else {
+        return;
+    };
+    let path = format!("{ppath}.predecessorProtocol");
+    if !cases.protocols().contains_key(pp) {
+        problems.push(SpecProblem::new(
+            &path,
+            format!("unknown predecessor protocol {pp}"),
+            SpecProblemKind::UnknownReference,
+        ));
+    }
+    if proto.predecessor_field.is_none() {
+        problems.push(SpecProblem::new(
+            &path,
+            "predecessorProtocol requires predecessorField",
+            SpecProblemKind::SchemaViolation,
+        ));
+    }
+}
+
+struct NeedAcc<'a> {
+    bounded: &'a BTreeSet<&'a StepName>,
+    shapes: &'a mut RoleAccMap,
+    linked: &'a mut BTreeSet<BoundKey>,
+}
+
 fn verify_protocol_steps(
     proto: &ProtocolSpec,
     ppath: &str,
     cases: &CasesSpec,
     problems: &mut Vec<SpecProblem>,
-) -> RoleAnswerShapeMap {
+) -> ProtocolAdmission {
     let mut seen = BTreeSet::new();
     let bounded: BTreeSet<&StepName> = proto
         .steps
@@ -274,26 +361,35 @@ fn verify_protocol_steps(
     let pinned = collect_pinned(proto);
     let data = Verifier::new(cases, problems).verify_proto_data(proto, ppath);
     let mut shapes = RoleAccMap::new();
+    let mut linked = BTreeSet::new();
     for (idx, step) in proto.steps.iter().enumerate() {
         let spath = format!("{ppath}.steps[{idx}]");
         verify_step_endpoints(proto, step, &spath, &mut seen, problems);
         let ctx = StepCtx::new(proto, data, &pinned, step);
         let mut v = Verifier::new(cases, problems);
         v.verify_step_bound(&ctx, step.bound.as_ref(), &spath);
+        let mut acc = NeedAcc {
+            bounded: &bounded,
+            shapes: &mut shapes,
+            linked: &mut linked,
+        };
         for (ni, need) in step.needs.iter().enumerate() {
             verify_need(
                 &mut v,
                 &ctx,
                 need,
                 &format!("{spath}.needs[{ni}]"),
-                (&bounded, &mut shapes),
+                &mut acc,
             );
         }
         for (ei, eff) in step.then.iter().enumerate() {
             verify_effect(&mut v, &ctx, eff, &format!("{spath}.then[{ei}]"));
         }
     }
-    Verifier::new(cases, problems).finalize_shapes(shapes)
+    (
+        Verifier::new(cases, problems).finalize_shapes(shapes),
+        linked,
+    )
 }
 
 fn verify_step_endpoints<'a>(
@@ -337,7 +433,7 @@ fn verify_need(
     ctx: &StepCtx<'_>,
     need: &NeedSpec,
     path: &str,
-    (bounded, sh): (&BTreeSet<&StepName>, &mut RoleAccMap),
+    acc: &mut NeedAcc<'_>,
 ) {
     match need {
         NeedSpec::Check { check, args } => {
@@ -350,16 +446,14 @@ fn verify_need(
         }
         NeedSpec::Any { of } => {
             for (i, sub) in of.iter().enumerate() {
-                verify_need(v, ctx, sub, &format!("{path}.of[{i}]"), (bounded, sh));
+                verify_need(v, ctx, sub, &format!("{path}.of[{i}]"), acc);
             }
         }
         NeedSpec::Answer {
             roles,
             shape,
             variants,
-        } => {
-            v.record_ans(ctx, (roles, shape, variants.as_deref()), path, sh);
-        }
+        } => v.record_ans(ctx, (roles, shape, variants.as_deref()), path, acc.shapes),
         NeedSpec::Authorization(target) => {
             verify_auth_target(target, path, v.cases, v.problems);
             v.verify_auth_pinned(ctx, target, path);
@@ -367,23 +461,23 @@ fn verify_need(
         NeedSpec::Children {
             protocol,
             condition,
+            filter,
             ..
-        } => {
-            v.verify_children(ctx, protocol.as_ref(), condition, path);
-        }
+        } => v.verify_children(ctx, (protocol.as_ref(), condition, filter.as_ref()), path),
         NeedSpec::Message {
             message_kind,
             from_roles,
-        } => {
-            verify_message_need(message_kind, from_roles, path, v.cases, v.problems);
-        }
-        NeedSpec::BoundReached { step } if !bounded.contains(step) => {
+        } => verify_message_need(message_kind, from_roles, path, v.cases, v.problems),
+        NeedSpec::BoundReached { step } if !acc.bounded.contains(step) => {
             v.unknown(
                 &format!("{path}.step"),
                 format!("bound-reached step {step} has no bound"),
             );
         }
-        NeedSpec::BoundReached { .. } => {}
+        NeedSpec::BoundReached { step } => {
+            acc.linked
+                .extend(ctx.proto.step_by_name(step).and_then(StepSpec::bound_key));
+        }
     }
 }
 
@@ -452,14 +546,29 @@ fn check_children_protocol_ref(
         ));
         return;
     };
-    if let ChildrenCondition::State(st) = condition
-        && !cp.states.contains(st)
-    {
-        problems.push(SpecProblem::new(
-            &format!("{path}.state"),
-            format!("unknown state {st} on protocol {p}"),
-            SpecProblemKind::UnknownReference,
-        ));
+    match condition {
+        ChildrenCondition::State(st) if !cp.states.contains(st) => {
+            problems.push(SpecProblem::new(
+                &format!("{path}.state"),
+                format!("unknown state {st} on protocol {p}"),
+                SpecProblemKind::UnknownReference,
+            ));
+        }
+        ChildrenCondition::EndedIn(fs) if !cp.states.contains(fs.as_state()) => {
+            problems.push(SpecProblem::new(
+                &format!("{path}.state"),
+                format!("unknown state {fs} on protocol {p}"),
+                SpecProblemKind::UnknownReference,
+            ));
+        }
+        ChildrenCondition::EndedIn(fs) if !cp.is_final(fs.as_state()) => {
+            problems.push(SpecProblem::new(
+                &format!("{path}.state"),
+                format!("state {fs} is not final on protocol {p}"),
+                SpecProblemKind::SchemaViolation,
+            ));
+        }
+        ChildrenCondition::Ended | ChildrenCondition::State(_) | ChildrenCondition::EndedIn(_) => {}
     }
 }
 
@@ -639,6 +748,11 @@ type ArgMap = BTreeMap<String, ArgValue>;
 type RoleAccMap = BTreeMap<(StateName, RoleName), RoleShapeAcc>;
 type PinnedClassMap<'a> = BTreeMap<&'a str, BTreeSet<&'a ClassName>>;
 type AnsParts<'a> = (&'a [RoleName], &'a SchemaName, Option<&'a [String]>);
+type ChildrenNeedRef<'a> = (
+    Option<&'a ProtocolName>,
+    &'a ChildrenCondition,
+    Option<&'a ChildFilter>,
+);
 
 #[derive(Clone, Copy)]
 enum StrKind {
@@ -785,11 +899,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
                 self.unknown(&fp, format!("unknown engineManagedField {f:?}"));
                 continue;
             };
-            if let Some(v) = &pol.default
-                && let Some(e) = validate_value(&fs.schema, v, self.cases.schemas(), &reg).first()
-            {
-                self.viol(&format!("{fp}.default"), format!("invalid default: {e}"));
-            }
+            self.verify_managed_field(proto, data, (fs, pol, &reg), &fp);
         }
         if let Some(pred) = &proto.predecessor_field {
             self.check_str(
@@ -810,6 +920,150 @@ impl<'a, 'b> Verifier<'a, 'b> {
             }
         }
         Some(data)
+    }
+    fn verify_managed_field(
+        &mut self,
+        proto: &ProtocolSpec,
+        data: &FieldMap,
+        (fs, pol, reg): (&FieldSchema, &EngineManagedFieldPolicy, &ValidatorRegistry),
+        fp: &str,
+    ) {
+        match &pol.source {
+            ManagedFieldSource::Unsourced => {}
+            ManagedFieldSource::Default(v) => {
+                self.check_managed_val(fs, v, reg, &format!("{fp}.default"));
+            }
+            ManagedFieldSource::ByField {
+                field,
+                values,
+                default,
+            } => {
+                if pol.allow_from_parent_effect {
+                    self.viol(
+                        &format!("{fp}.allowFromParentEffect"),
+                        "byField cannot allowFromParentEffect",
+                    );
+                }
+                let fpath = format!("{fp}.byField.field");
+                self.check_str(data, field.as_str(), &fpath, StrKind::OrEnum);
+                if proto.engine_managed_fields.contains_key(field.as_str()) {
+                    self.viol(&fpath, "byField.field cannot be engine-managed");
+                }
+                self.check_managed_val(fs, default, reg, &format!("{fp}.default"));
+                for (k, v) in values {
+                    self.check_managed_val(fs, v, reg, &format!("{fp}.byField.values.{k}"));
+                }
+            }
+            ManagedFieldSource::FromPredecessor(pred_field) => {
+                if pol.allow_from_parent_effect {
+                    self.viol(
+                        &format!("{fp}.allowFromParentEffect"),
+                        "fromPredecessor cannot allowFromParentEffect",
+                    );
+                }
+                self.verify_from_predecessor(proto, fs, pred_field.as_str(), fp);
+            }
+        }
+    }
+    fn check_managed_val(
+        &mut self,
+        fs: &FieldSchema,
+        v: &ExactJson,
+        reg: &ValidatorRegistry,
+        path: &str,
+    ) {
+        if let Some(e) = validate_value(&fs.schema, v, self.cases.schemas(), reg).first() {
+            self.viol(path, format!("invalid managed value: {e}"));
+        }
+    }
+    fn verify_from_predecessor(
+        &mut self,
+        proto: &ProtocolSpec,
+        fs: &FieldSchema,
+        pred_field: &str,
+        fp: &str,
+    ) {
+        let ppath = format!("{fp}.fromPredecessor");
+        if proto.predecessor_field.is_none() {
+            return self.viol(&ppath, "fromPredecessor requires predecessorField");
+        }
+        let Some(pred_proto_name) = &proto.predecessor_protocol else {
+            return self.viol(&ppath, "fromPredecessor requires predecessorProtocol");
+        };
+        let Some(pred_proto) = self.cases.protocols().get(pred_proto_name) else {
+            return;
+        };
+        let Some(pred_fields) = self.struct_fields(&pred_proto.data_schema) else {
+            return;
+        };
+        let Some(pred_fs) = pred_fields.get(pred_field) else {
+            return self.unknown(
+                &ppath,
+                format!("unknown field {pred_field:?} on {pred_proto_name}"),
+            );
+        };
+        if !self.schemas_equal(&pred_fs.schema, &fs.schema) {
+            self.viol(
+                &ppath,
+                format!("type mismatch with {pred_proto_name}.{pred_field}"),
+            );
+        }
+    }
+    fn schemas_equal(&self, a: &'a TypeSchema, b: &'a TypeSchema) -> bool {
+        let (Some(ra), Some(rb)) = (self.resolve(a), self.resolve(b)) else {
+            return false;
+        };
+        match (&ra.kind, &rb.kind) {
+            (
+                TypeSchemaKind::Array {
+                    item: ia,
+                    non_empty: na,
+                },
+                TypeSchemaKind::Array {
+                    item: ib,
+                    non_empty: nb,
+                },
+            ) => na == nb && self.schemas_equal(ia, ib),
+            (
+                TypeSchemaKind::Struct {
+                    fields: fa,
+                    validator: va,
+                },
+                TypeSchemaKind::Struct {
+                    fields: fb,
+                    validator: vb,
+                },
+            ) => va == vb && self.field_maps_equal(fa, fb),
+            (
+                TypeSchemaKind::Union {
+                    tag: ta,
+                    variants: va,
+                },
+                TypeSchemaKind::Union {
+                    tag: tb,
+                    variants: vb,
+                },
+            ) => ta == tb && self.schema_maps_equal(va, vb),
+            (l, r) => l == r,
+        }
+    }
+    fn field_maps_equal(&self, fa: &'a FieldMap, fb: &'a FieldMap) -> bool {
+        fa.len() == fb.len()
+            && fa.iter().all(|(k, fsa)| {
+                fb.get(k).is_some_and(|fsb| {
+                    fsa.optional == fsb.optional && self.schemas_equal(&fsa.schema, &fsb.schema)
+                })
+            })
+    }
+    fn schema_maps_equal(
+        &self,
+        va: &'a BTreeMap<String, TypeSchema>,
+        vb: &'a BTreeMap<String, TypeSchema>,
+    ) -> bool {
+        va.len() == vb.len()
+            && va
+                .iter()
+                .all(|(k, sa)| vb.get(k).is_some_and(|sb| self.schemas_equal(sa, sb)))
     }
     fn verify_open_data(
         &mut self,
@@ -851,10 +1105,12 @@ impl<'a, 'b> Verifier<'a, 'b> {
     fn verify_children(
         &mut self,
         ctx: &StepCtx<'_>,
-        p: Option<&ProtocolName>,
-        c: &ChildrenCondition,
+        (p, c, filter): ChildrenNeedRef<'_>,
         np: &str,
     ) {
+        if let Some(f) = filter {
+            self.verify_children_filter(ctx, p, f, np);
+        }
         if let Some(p) = p {
             check_children_protocol_ref(p, c, np, self.cases, self.problems);
             if self.cases.protocols().contains_key(p) && !ctx.proto.children.contains(p) {
@@ -862,21 +1118,85 @@ impl<'a, 'b> Verifier<'a, 'b> {
             }
             return;
         }
-        let ChildrenCondition::State(st) = c else {
+        self.verify_any_child_cond(ctx, c, &format!("{np}.state"));
+    }
+    fn verify_any_child_cond(&mut self, ctx: &StepCtx<'_>, c: &ChildrenCondition, sp: &str) {
+        match c {
+            ChildrenCondition::Ended => {}
+            ChildrenCondition::State(st) => {
+                if ctx.proto.children.is_empty() {
+                    self.unknown(sp, format!("state {st} requires children"));
+                }
+                for child in &ctx.proto.children {
+                    self.check_child_state(child, st, sp);
+                }
+            }
+            ChildrenCondition::EndedIn(fs) => {
+                if ctx.proto.children.is_empty() {
+                    self.unknown(sp, format!("ended-in state {fs} requires children"));
+                }
+                for child in &ctx.proto.children {
+                    self.check_child_final(child, fs.as_state(), sp);
+                }
+            }
+        }
+    }
+    fn check_child_state(&mut self, child: &ProtocolName, st: &StateName, sp: &str) {
+        if self
+            .cases
+            .protocols()
+            .get(child)
+            .is_some_and(|cp| !cp.states.contains(st))
+        {
+            self.unknown(sp, format!("unknown state {st} on {child}"));
+        }
+    }
+    fn check_child_final(&mut self, child: &ProtocolName, st: &StateName, sp: &str) {
+        let Some(cp) = self.cases.protocols().get(child) else {
             return;
         };
-        let sp = format!("{np}.state");
+        if !cp.states.contains(st) {
+            self.unknown(sp, format!("unknown state {st} on {child}"));
+        } else if !cp.is_final(st) {
+            self.viol(sp, format!("state {st} is not final on {child}"));
+        }
+    }
+    fn verify_children_filter(
+        &mut self,
+        ctx: &StepCtx<'_>,
+        p: Option<&ProtocolName>,
+        f: &ChildFilter,
+        np: &str,
+    ) {
+        let pf = f.parent_field().as_str();
+        if ctx.data.is_some_and(|df| !df.contains_key(pf)) {
+            self.unknown(
+                &format!("{np}.where.parentField"),
+                format!("unknown parent field {pf:?}"),
+            );
+        }
+        let cf = f.child_field().as_str();
+        let cp_path = format!("{np}.where.childField");
+        if let Some(p) = p {
+            if let Some(cp) = self.cases.protocols().get(p)
+                && self
+                    .struct_fields(&cp.data_schema)
+                    .is_some_and(|fields| !fields.contains_key(cf))
+            {
+                self.unknown(&cp_path, format!("unknown child field {cf:?} on {p}"));
+            }
+            return;
+        }
         if ctx.proto.children.is_empty() {
-            self.unknown(&sp, format!("state {st} requires children"));
+            self.unknown(&cp_path, "where filter requires children");
         }
         for child in &ctx.proto.children {
-            if self
-                .cases
-                .protocols()
-                .get(child)
-                .is_some_and(|cp| !cp.states.contains(st))
+            if let Some(cp) = self.cases.protocols().get(child)
+                && self
+                    .struct_fields(&cp.data_schema)
+                    .is_some_and(|fields| !fields.contains_key(cf))
             {
-                self.unknown(&sp, format!("unknown state {st} on {child}"));
+                self.unknown(&cp_path, format!("unknown child field {cf:?} on {child}"));
             }
         }
     }
@@ -1063,7 +1383,10 @@ impl<'a, 'b> Verifier<'a, 'b> {
             }
         }
         for (f, fs) in cf {
-            if !fs.optional && !map.contains_key(f) && m.get(f).is_none_or(|p| p.default.is_none())
+            if !fs.optional
+                && !map.contains_key(f)
+                && m.get(f)
+                    .is_none_or(|p| p.source == ManagedFieldSource::Unsourced)
             {
                 self.viol(&dp, format!("missing child field {f:?}"));
             }

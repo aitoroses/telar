@@ -12,9 +12,9 @@ mod template;
 
 pub use self::admit::spec_schema_value;
 pub use self::ids::{
-    ActionId, BoundName, CaseId, CasesHash, CheckId, ClassName, FactId, HashError, IdError,
-    MessageKindName, Namespace, NamespacedName, NonEmptyString, ProtocolName, RoleName, RosterHash,
-    SchemaName, Sha256Hex, SpecHash, StateName, StepName, ValidatorId, is_identifier,
+    ActionId, BoundName, CaseId, CasesHash, CheckId, ClassName, FactId, FieldName, HashError,
+    IdError, MessageKindName, Namespace, NamespacedName, NonEmptyString, ProtocolName, RoleName,
+    RosterHash, SchemaName, Sha256Hex, SpecHash, StateName, StepName, ValidatorId, is_identifier,
 };
 pub use self::instructions::{FieldInstruction, Instructions, Limits, build_instructions};
 pub use self::jcs::{
@@ -33,10 +33,11 @@ pub use self::schema::{
 };
 pub use self::spec::{
     AckDecl, ActionDecl, AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundByField,
-    BoundKey, BoundLimit, BoundSpec, CasesSpec, CheckDecl, ChildrenCondition, ClassDecl,
-    DelegationDecl, EffectSpec, EffortLevel, EngineManagedFieldPolicy, FallbackSeatBinding,
-    HooksDecl, InstallationSpec, MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode,
-    RoleAnswerShapeMap, RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, SpecVersion,
-    StepBound, StepSpec, StoredInstallationSpec, ViewKind, ViewPolicy,
+    BoundKey, BoundLimit, BoundSpec, CasesSpec, CheckDecl, ChildFilter, ChildrenCondition,
+    ClassDecl, DelegationDecl, EffectSpec, EffortLevel, EngineManagedFieldPolicy,
+    FallbackSeatBinding, FinalStateName, HooksDecl, InstallationSpec, ManagedFieldSource,
+    MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
+    RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, SpecVersion, StepBound, StepSpec,
+    StoredInstallationSpec, ViewKind, ViewPolicy,
 };
 pub use self::template::ParsedTemplate;
