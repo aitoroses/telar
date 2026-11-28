@@ -150,7 +150,8 @@ mod tests {
         );
 
         let child = first_opened(
-            &eng.submit_answer(&alpha, &lead, data(&[("_tag", json!("Spawn"))]))
+            &eng.admit_answer(&alpha, &lead, &data(&[("_tag", json!("Spawn"))]))
+                .and_then(|admitted| eng.submit_answer(&lead, admitted))
                 .unwrap(),
         );
         assert_eq!(
@@ -217,7 +218,9 @@ mod tests {
         let (mut eng, lead) = new_engine();
         let pred = open_outcome(&mut eng, "alpha");
         let settle = data(&[("_tag", json!("Settle")), ("rung", json!(2))]);
-        eng.submit_answer(&pred, &lead, settle).unwrap();
+        eng.admit_answer(&pred, &lead, &settle)
+            .and_then(|admitted| eng.submit_answer(&lead, admitted))
+            .unwrap();
         let ov_p = ProtocolName::new("override").unwrap();
         let ov = eng.open_case(&ov_p, ov_data(&pred, "ok")).unwrap().case_id;
         let two = parse_exact_json("2").unwrap();
@@ -257,12 +260,16 @@ mod tests {
             .bind_seat(RoleName::new("reader").unwrap(), sb)
             .unwrap()
             .seat_id;
-        eng.submit_answer(&wrong, &reader, DataMap::new()).unwrap();
+        eng.admit_answer(&wrong, &reader, &DataMap::new())
+            .and_then(|admitted| eng.submit_answer(&reader, admitted))
+            .unwrap();
         let e2 = eng.open_case(&ov, ov_data(&wrong, "w")).unwrap_err();
         assert_eq!(e2.code(), "PREDECESSOR_PROTOCOL_MISMATCH");
         let no_rung = open_outcome(&mut eng, "alpha");
         let close = data(&[("_tag", json!("Close"))]);
-        eng.submit_answer(&no_rung, &lead, close).unwrap();
+        eng.admit_answer(&no_rung, &lead, &close)
+            .and_then(|admitted| eng.submit_answer(&lead, admitted))
+            .unwrap();
         let e3 = eng.open_case(&ov, ov_data(&no_rung, "m")).unwrap_err();
         assert_eq!(e3.code(), "PREDECESSOR_FIELD_MISSING");
     }
@@ -287,7 +294,8 @@ mod tests {
                 ("_tag", json!("Launch")),
                 ("judgment", json!(pred.as_str())),
             ]);
-            eng.submit_answer(&launcher, &lead, payload)
+            eng.admit_answer(&launcher, &lead, &payload)
+                .and_then(|admitted| eng.submit_answer(&lead, admitted))
                 .unwrap_err()
                 .code()
         };
@@ -305,10 +313,13 @@ mod tests {
             .bind_seat(RoleName::new("reader").unwrap(), sb)
             .unwrap()
             .seat_id;
-        eng.submit_answer(&wrong, &reader, DataMap::new()).unwrap();
+        eng.admit_answer(&wrong, &reader, &DataMap::new())
+            .and_then(|admitted| eng.submit_answer(&reader, admitted))
+            .unwrap();
         assert_eq!(launch(&mut eng, &wrong), "PREDECESSOR_PROTOCOL_MISMATCH");
         let no_rung = open_outcome(&mut eng, "alpha");
-        eng.submit_answer(&no_rung, &lead, data(&[("_tag", json!("Close"))]))
+        eng.admit_answer(&no_rung, &lead, &data(&[("_tag", json!("Close"))]))
+            .and_then(|admitted| eng.submit_answer(&lead, admitted))
             .unwrap();
         assert_eq!(launch(&mut eng, &no_rung), "PREDECESSOR_FIELD_MISSING");
         replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
