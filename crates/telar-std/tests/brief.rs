@@ -1,9 +1,9 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use std::collections::BTreeMap;
     use telar_core::protocol::{
-        NonEmptyString, ValidatorRegistry, decode_type_schema, parse_strict_json, validate_value,
+        NonEmptyString, SchemaName, StoredInstallationSpec, ValidatorRegistry, parse_strict_json,
+        validate_value,
     };
     use telar_std::brief::{
         BRIEF_VALIDATOR_ID, Brief, BriefError, BriefOption, BriefRecommendation, Urgency,
@@ -11,60 +11,61 @@ mod tests {
 
     const PARITY_JSON: &str = include_str!("../../../docs/design/examples/std-brief-parity.json");
 
-    fn brief_schema() -> Value {
+    fn brief_spec() -> Value {
         json!({
-            "kind": "struct",
-            "validator": BRIEF_VALIDATOR_ID,
-            "fields": {
-                "headline": { "schema": { "kind": "string", "nonEmpty": true } },
-                "context": { "schema": { "kind": "string", "nonEmpty": true } },
-                "ask": { "schema": { "kind": "string", "nonEmpty": true } },
-                "options": {
-                    "schema": {
-                        "kind": "array",
-                        "nonEmpty": true,
-                        "item": {
-                            "kind": "struct",
-                            "fields": {
-                                "id": { "schema": { "kind": "string", "nonEmpty": true } },
-                                "label": { "schema": { "kind": "string", "nonEmpty": true } },
-                                "consequence": { "schema": { "kind": "string", "nonEmpty": true } }
+            "format": "telar.spec/1", "name": "brief-test", "governedBy": "ops",
+            "schemas": {
+                "brief": {
+                    "kind": "struct",
+                    "validator": BRIEF_VALIDATOR_ID,
+                    "fields": {
+                        "headline": { "schema": { "kind": "string", "nonEmpty": true } },
+                        "context": { "schema": { "kind": "string", "nonEmpty": true } },
+                        "ask": { "schema": { "kind": "string", "nonEmpty": true } },
+                        "options": {
+                            "schema": {
+                                "kind": "array", "nonEmpty": true,
+                                "item": { "kind": "struct", "fields": {
+                                    "id": { "schema": { "kind": "string", "nonEmpty": true } },
+                                    "label": { "schema": { "kind": "string", "nonEmpty": true } },
+                                    "consequence": { "schema": { "kind": "string", "nonEmpty": true } }
+                                } }
                             }
-                        }
-                    }
-                },
-                "recommendation": {
-                    "schema": {
-                        "kind": "struct",
-                        "fields": {
+                        },
+                        "recommendation": { "schema": { "kind": "struct", "fields": {
                             "optionId": { "schema": { "kind": "string", "nonEmpty": true } },
                             "reason": { "schema": { "kind": "string", "nonEmpty": true } }
-                        }
-                    }
-                },
-                "evidence": {
-                    "schema": {
-                        "kind": "array",
-                        "item": {
-                            "kind": "struct",
-                            "fields": {
-                                "kind": { "schema": { "kind": "string", "nonEmpty": true } },
-                                "id": { "schema": { "kind": "string", "nonEmpty": true } },
-                                "title": { "schema": { "kind": "string", "nonEmpty": true } }
+                        } } },
+                        "evidence": {
+                            "schema": {
+                                "kind": "array",
+                                "item": { "kind": "struct", "fields": {
+                                    "kind": { "schema": { "kind": "string", "nonEmpty": true } },
+                                    "id": { "schema": { "kind": "string", "nonEmpty": true } },
+                                    "title": { "schema": { "kind": "string", "nonEmpty": true } }
+                                } }
                             }
-                        }
+                        },
+                        "urgency": { "schema": { "kind": "enum", "values": ["low", "normal", "blocking"] } }
                     }
-                },
-                "urgency": { "schema": { "kind": "enum", "values": ["low", "normal", "blocking"] } }
-            }
+                }
+            },
+            "classes": { "ops": { "authorizedRoles": ["owner"], "requires": [], "admitsImpossible": false } },
+            "roles": { "owner": { "view": "all" } },
+            "checks": {}, "actions": {}, "messages": {}, "root": "p",
+            "protocols": { "p": { "states": ["open", "done"], "start": "open", "final": ["done"], "data": "brief", "children": [], "steps": [{ "name": "go", "from": "open", "to": "done", "needs": [], "then": [] }] } },
+            "roster": { "seating": {}, "caps": {}, "grants": {} }
         })
     }
 
     #[test]
     fn std_brief_parity_fixture_matches_decoder_and_validator_seam() {
         let doc = parse_strict_json(PARITY_JSON).unwrap();
-        let schema = decode_type_schema(&brief_schema()).unwrap();
-        let schemas = BTreeMap::new();
+        let spec = StoredInstallationSpec::from_value(brief_spec())
+            .admit()
+            .unwrap();
+        let schemas = spec.cases().schemas();
+        let schema = schemas.get(&SchemaName::new("brief").unwrap()).unwrap();
         let mut reg = ValidatorRegistry::new();
         telar_std::register_validators(&mut reg);
 
@@ -72,7 +73,7 @@ mod tests {
             let name = case["name"].as_str().unwrap();
             let brief = Brief::from_value(&case["payload"]).unwrap();
             assert!(!brief.options().is_empty(), "{name}");
-            let errs = validate_value(&schema, &case["payload"], &schemas, &reg);
+            let errs = validate_value(schema, &case["payload"], schemas, &reg);
             assert_eq!(errs, vec![], "valid case {name}");
         }
         let first = Brief::from_value(&doc["valid"][0]["payload"]).unwrap();
@@ -82,7 +83,7 @@ mod tests {
         for case in doc["invalid"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
             assert!(Brief::from_value(&case["payload"]).is_err(), "{name}");
-            let errs = validate_value(&schema, &case["payload"], &schemas, &reg);
+            let errs = validate_value(schema, &case["payload"], schemas, &reg);
             assert!(!errs.is_empty(), "invalid case {name}");
         }
     }
