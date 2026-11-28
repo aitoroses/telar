@@ -32,6 +32,9 @@ test-workspace:
     cargo nextest run --workspace --locked
     cargo test --doc --workspace --locked
 
+formal:
+    cargo nextest run --locked --cargo-profile release -p telar-core --run-ignored all --test explore --test number_rule
+
 test-core:
     cargo nextest run --locked -p telar-core
 
