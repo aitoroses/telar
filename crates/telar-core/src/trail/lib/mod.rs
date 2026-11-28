@@ -10,7 +10,7 @@ use self::codec::{
     encode_open_origin, parse_bound_resolution, parse_open_origin, parse_t5a_fact, write_t5a_fields,
 };
 use self::extension::{parse_extension_observed, write_extension_observed};
-pub use self::method::{CheckMethod, args_digest};
+pub use self::method::CheckMethod;
 use self::method::{parse_method, write_method};
 use crate::protocol::{
     BoundKey, BoundLimit, CaseId, CasesHash, CheckId, ClassName, DataMap, ExactJson, JsonInteger,

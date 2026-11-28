@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use std::cell::Cell;
+    use std::rc::Rc;
     use telar_core::case::{
         CheckOutcome, Engine, EngineError, ReplayError, ReplayedWorld, replay_from_store_with,
     };
@@ -11,7 +13,7 @@ mod tests {
     use telar_core::seat::SeatBinding;
     use telar_core::world::{CheckEvaluator, Evaluation, EvaluatorError, ManualClock};
 
-    const SPEC: &str = r#"{"format":"telar.spec/1","name":"t7a-computed","governedBy":"ops","schemas":{"cmp-args":{"kind":"struct","fields":{"left":{"schema":{"kind":"number"}},"right":{"schema":{"kind":"number"}}}},"pos-args":{"kind":"struct","fields":{"left":{"schema":{"kind":"number","min":0}},"right":{"schema":{"kind":"number"}}}},"ci-args":{"kind":"struct","fields":{"tag":{"schema":{"kind":"string","nonEmpty":true}}}},"data":{"kind":"struct","fields":{"score":{"schema":{"kind":"number"}},"limit":{"schema":{"kind":"number"}},"tag":{"schema":{"kind":"string","nonEmpty":true}}}},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{"cmp.gt":{"input":"cmp-args","evaluator":"telar.std/compare/1"},"cmp.pos":{"input":"pos-args","evaluator":"telar.std/compare/1"},"world.ci":{"input":"ci-args"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["waiting","left","right"],"start":"waiting","final":["left","right"],"data":"data","openData":"data","children":[],"steps":[STEPS]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+    const SPEC: &str = r#"{"format":"telar.spec/1","name":"t7a-computed","governedBy":"ops","schemas":{"cmp-args":{"kind":"struct","fields":{"left":{"schema":{"kind":"number"}},"right":{"schema":{"kind":"number"}}}},"pos-args":{"kind":"struct","fields":{"left":{"schema":{"kind":"number","min":0}},"right":{"schema":{"kind":"number"}}}},"ci-args":{"kind":"struct","fields":{"tag":{"schema":{"kind":"string","nonEmpty":true}}}},"data":{"kind":"struct","fields":{"score":{"schema":{"kind":"number"}},"limit":{"schema":{"kind":"number"}},"tag":{"schema":{"kind":"string","nonEmpty":true}},"missing":{"schema":{"kind":"number"},"optional":true}}},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{"cmp.gt":{"input":"cmp-args","evaluator":"telar.std/compare/1"},"cmp.pos":{"input":"pos-args","evaluator":"telar.std/compare/1"},"guild.gt":{"input":"cmp-args","evaluator":"guild.gt"},"world.ci":{"input":"ci-args"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["waiting","left","right"],"start":"waiting","final":["left","right"],"data":"data","openData":"data","children":[],"steps":[STEPS]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
     const CI: &str = r#"{"kind":"check","check":"world.ci","args":{"tag":{"$field":"tag"}}}"#;
     const ANSWER: &str = r#"{"kind":"answer","roles":["lead"],"shape":"ans"}"#;
 
@@ -36,6 +38,20 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct Counting(Rc<Cell<usize>>);
+
+    impl CheckEvaluator for Counting {
+        fn evaluate(
+            &mut self,
+            id: &EvaluatorId,
+            args: &DataMap,
+        ) -> Result<Evaluation, EvaluatorError> {
+            self.0.set(self.0.get().saturating_add(1));
+            GreaterThan.evaluate(id, args)
+        }
+    }
+
     fn cmp(check: &str) -> String {
         format!(
             r#"{{"kind":"check","check":"{check}","args":{{"left":{{"$field":"score"}},"right":{{"$field":"limit"}}}}}}"#
@@ -54,9 +70,14 @@ mod tests {
             .admit()
             .unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
-        Engine::new(spec, TestStore::default(), clock, ValidatorRegistry::new())
-            .unwrap()
-            .with_evaluators(Box::new(GreaterThan))
+        Engine::new(
+            spec,
+            TestStore::default(),
+            clock,
+            ValidatorRegistry::new(),
+            Box::new(GreaterThan),
+        )
+        .unwrap()
     }
 
     fn dm(pairs: &[(&str, &str)]) -> DataMap {
@@ -200,5 +221,87 @@ mod tests {
             matches!(err, ReplayError::InvalidCheckMethod { .. }),
             "{err:?}"
         );
+    }
+
+    fn cut(eng: &Engine<TestStore, ManualClock>, keep: usize) -> ReplayError {
+        let mut entries = eng.store().read_all().unwrap();
+        entries.truncate(keep);
+        let artifacts = eng.store().read_spec_artifacts().unwrap();
+        let cut = TestStore { artifacts, entries };
+        replay_from_store_with(&cut, &ValidatorRegistry::new(), &mut GreaterThan).unwrap_err()
+    }
+
+    #[test]
+    fn replay_refuses_a_batch_cut_before_its_computed_step() {
+        let mut eng = gated();
+        eng.open_case(&proto(), data("5")).unwrap();
+        observe_ci(&mut eng).unwrap();
+        let err = cut(&eng, 2);
+        assert!(
+            matches!(&err, ReplayError::IncompleteBatchPendingStep { step, .. } if step == "go"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn replay_refuses_a_deciding_case_left_without_its_std_exit() {
+        let mut eng = engine(&[step("a", "left", &[&cmp("cmp.gt")])]);
+        eng.open_case(&proto(), data("5")).unwrap();
+        let err = cut(&eng, 1);
+        assert!(
+            matches!(&err, ReplayError::IncompleteBatchPendingStep { step, .. } if step == "a"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn replay_refuses_a_deciding_case_left_without_its_plugin_exit() {
+        let mut eng = engine(&[step("a", "left", &[&cmp("guild.gt")])]);
+        eng.open_case(&proto(), data("5")).unwrap();
+        assert_eq!(replay(&eng).cases(), &eng.snapshots());
+        let err = cut(&eng, 1);
+        assert!(
+            matches!(&err, ReplayError::UndecidedBatch { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_repeated_computed_check_is_called_and_recorded_once() {
+        let calls = Rc::new(Cell::new(0));
+        let (std, plugin) = (cmp("cmp.gt"), cmp("guild.gt"));
+        let json = SPEC.replace(
+            "STEPS",
+            &step("go", "left", &[&std, &plugin, &std, &plugin]),
+        );
+        let spec: InstallationSpec = StoredInstallationSpec::from_json_str(&json)
+            .unwrap()
+            .admit()
+            .unwrap();
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let mut eng = Engine::new(
+            spec,
+            TestStore::default(),
+            clock,
+            ValidatorRegistry::new(),
+            Box::new(Counting(Rc::clone(&calls))),
+        )
+        .unwrap();
+        let case = eng.open_case(&proto(), data("5")).unwrap().case_id;
+        assert_eq!(eng.snapshot(&case).unwrap().state().as_str(), "left");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(computed(&eng), 2);
+        assert_eq!(replay(&eng).cases(), &eng.snapshots());
+    }
+
+    #[test]
+    fn an_unresolved_computed_alternative_does_not_stop_a_held_any() {
+        let missing = r#"{"kind":"check","check":"cmp.gt","args":{"left":{"$field":"missing"},"right":{"$field":"limit"}}}"#;
+        let any = format!(r#"{{"kind":"any","of":[{CI},{missing}]}}"#);
+        let mut eng = engine(&[step("go", "left", &[&any])]);
+        let case = eng.open_case(&proto(), data("5")).unwrap().case_id;
+        observe_ci(&mut eng).unwrap();
+        assert_eq!(eng.snapshot(&case).unwrap().state().as_str(), "left");
+        assert_eq!(replay(&eng).cases(), &eng.snapshots());
     }
 }

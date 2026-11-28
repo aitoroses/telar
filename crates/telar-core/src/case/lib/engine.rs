@@ -1,17 +1,16 @@
-use super::computed::{Candidate, holding_steps};
+use super::computed::{BatchEvaluator, Memo, Plugins, Selector, select_step};
 use super::effects::{OpenDataProblem, PendingEffect, admit_external_open_data};
 use super::engine_ops::{run_send_message, run_submit_answer};
 use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use super::reducer::has_open_children;
-use super::steps::step_blocked;
 use super::{
-    AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome,
-    ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table, case_listens_for_check,
+    AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome, ReplayError,
+    ReplayedWorld, WorldReducer, apply_entry_to_table, case_listens_for_check,
     replay_from_store_with, validate_check_observation,
 };
 use crate::protocol::{
     BoundLimit, CaseId, CasesSpec, CheckId, CheckKind, DataMap, InstallationSpec, MessageKindName,
-    NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName, StepName, ValidatorRegistry,
+    NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName, ValidatorRegistry,
 };
 use crate::seat::{
     SeatBinding, SeatError, SeatId, SeatPhase, SeatRecord, SeatView, ValidatedSeatBinding,
@@ -20,7 +19,7 @@ use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, Fact, FactId,
     MessageOrigin, OpenOrigin, Provenance, StepIndex, StoreError, TrailStore,
 };
-use crate::world::{CheckEvaluator, Clock, NoEvaluators, TimestampMs};
+use crate::world::{CheckEvaluator, Clock, TimestampMs};
 use core::cell::RefCell;
 use core::slice;
 use std::collections::BTreeMap;
@@ -222,6 +221,7 @@ pub(super) struct StagedBatch {
     pub next_fact: u64,
     pub table: CaseTable,
     pub entries: Vec<Entry>,
+    pub memo: Memo,
 }
 
 struct NextStep {
@@ -251,6 +251,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         mut store: S,
         clock: C,
         validators: ValidatorRegistry,
+        evaluators: Box<dyn CheckEvaluator>,
     ) -> Result<Self, EngineError> {
         let now = clock.now_utc_ms();
         store.put_spec_artifact(
@@ -265,7 +266,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             store,
             clock,
             validators,
-            evaluators: RefCell::new(Box::new(NoEvaluators)),
+            evaluators: RefCell::new(evaluators),
             reducer,
             next_case: 1,
             next_seat: 1,
@@ -274,18 +275,22 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         })
     }
 
-    #[must_use]
-    pub fn with_evaluators(mut self, evaluators: Box<dyn CheckEvaluator>) -> Self {
-        self.evaluators = RefCell::new(evaluators);
-        self
-    }
-
     pub fn replay_store(&self, store: &dyn TrailStore) -> Result<ReplayedWorld, ReplayError> {
         replay_from_store_with(store, &self.validators, &mut **self.evaluators.borrow_mut())
     }
 
-    pub(super) const fn evaluators(&self) -> &RefCell<Box<dyn CheckEvaluator>> {
-        &self.evaluators
+    pub(super) fn with_selector<R>(
+        &self,
+        memo: &mut Memo,
+        f: impl FnOnce(&mut Selector<'_>) -> R,
+    ) -> R {
+        let mut inner = self.evaluators.borrow_mut();
+        let mut batch = BatchEvaluator::new(&mut **inner, memo);
+        f(&mut Selector {
+            validators: &self.validators,
+            evaluators: &mut batch,
+            plugins: Plugins::Call,
+        })
     }
 
     #[must_use]
@@ -686,6 +691,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             next_fact: self.next_fact,
             table: self.reducer.table().clone(),
             entries: Vec::new(),
+            memo: Memo::new(),
         }
     }
 
@@ -819,9 +825,10 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         Ok(())
     }
 
-    fn find_next_step(&self, staged: &StagedBatch) -> Result<Option<NextStep>, EngineError> {
-        for (case_id, rec) in &staged.table.cases {
-            if let Some(next) = self.next_step_for(staged, case_id, rec)? {
+    fn find_next_step(&self, staged: &mut StagedBatch) -> Result<Option<NextStep>, EngineError> {
+        let ids: Vec<CaseId> = staged.table.cases.keys().cloned().collect();
+        for case_id in &ids {
+            if let Some(next) = self.next_step_for(staged, case_id)? {
                 return Ok(Some(next));
             }
         }
@@ -830,10 +837,12 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     fn next_step_for(
         &self,
-        staged: &StagedBatch,
+        staged: &mut StagedBatch,
         case_id: &CaseId,
-        rec: &CaseRecord,
     ) -> Result<Option<NextStep>, EngineError> {
+        let Some(rec) = staged.table.cases.get(case_id) else {
+            return Ok(None);
+        };
         let snap = &rec.snapshot;
         let Some(spec) = self.reducer.artifacts().get(snap.spec_version()) else {
             return Ok(None);
@@ -841,30 +850,19 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         let Some(proto) = spec.protocols().get(snap.protocol()) else {
             return Ok(None);
         };
-        if snap.phase() != CasePhase::Open {
-            return Ok(None);
-        }
-        let holding = holding_steps(self, &staged.table, (spec, proto), case_id)?;
-        let enabled: Vec<&Candidate<'_>> = holding
-            .iter()
-            .filter(|c| !step_blocked(proto, c.step, &staged.table, case_id))
-            .collect();
-        if entered_in_batch(staged, case_id) && proto.deciding_states.contains(snap.state()) {
-            verify_deciding((case_id, snap.state()), &holding)?;
-        } else if enabled.len() > 1 && enabled.iter().any(|c| !c.facts.is_empty()) {
-            return Err(ambiguous(case_id, enabled.iter().map(|c| &c.step.name)));
-        }
-        Ok(enabled.first().map(|first| NextStep {
+        let table = &staged.table;
+        let chosen = self.with_selector(&mut staged.memo, |sel| {
+            select_step(table, (spec, proto), case_id, sel)
+        })?;
+        Ok(chosen.map(|c| NextStep {
             case_id: case_id.clone(),
-            observed: first.facts.clone(),
-            close_state: proto
-                .is_final(&first.step.to)
-                .then(|| first.step.to.clone()),
+            observed: c.facts,
+            close_state: proto.is_final(&c.step.to).then(|| c.step.to.clone()),
             fact: Fact::StepTaken {
                 case_id: case_id.clone(),
-                step: first.step.name.clone(),
-                from: first.step.from.clone(),
-                to: first.step.to.clone(),
+                step: c.step.name.clone(),
+                from: c.step.from.clone(),
+                to: c.step.to.clone(),
                 visit: snap.visit_int(),
             },
         }))
@@ -889,7 +887,10 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             self.reducer.artifacts(),
             &mut staged.table,
             &entry,
-            (&self.validators, &mut **self.evaluators.borrow_mut()),
+            (
+                &self.validators,
+                &mut BatchEvaluator::new(&mut **self.evaluators.borrow_mut(), &mut staged.memo),
+            ),
         )
         .map_err(EngineError::from_staged)?;
         staged.entries.push(entry);
@@ -904,6 +905,10 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             self.reducer.artifacts(),
             &mut staged.table,
             &staged.batch_id,
+            (
+                &self.validators,
+                &mut BatchEvaluator::new(&mut **self.evaluators.borrow_mut(), &mut staged.memo),
+            ),
         )?;
         let seqs = self.store.append_batch(&staged.entries)?;
         let committed = staged
@@ -917,33 +922,6 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.next_batch = self.next_batch.saturating_add(1);
         self.next_fact = staged.next_fact;
         Ok(committed)
-    }
-}
-
-fn entered_in_batch(staged: &StagedBatch, case_id: &CaseId) -> bool {
-    staged.entries.iter().any(|entry| {
-        matches!(entry.fact(), Fact::CaseOpened { case_id: id, .. } | Fact::StepTaken { case_id: id, .. } if id == case_id)
-    })
-}
-
-fn ambiguous<'a>(case_id: &CaseId, steps: impl Iterator<Item = &'a StepName>) -> EngineError {
-    EngineError::AmbiguousStep {
-        case_id: case_id.as_str().to_owned(),
-        steps: steps.map(|name| name.as_str().to_owned()).collect(),
-    }
-}
-
-fn verify_deciding(
-    (case_id, state): (&CaseId, &StateName),
-    holding: &[Candidate<'_>],
-) -> Result<(), EngineError> {
-    match holding {
-        [] => Err(EngineError::NoDecision {
-            case_id: case_id.as_str().to_owned(),
-            state: state.as_str().to_owned(),
-        }),
-        [_] => Ok(()),
-        _ => Err(ambiguous(case_id, holding.iter().map(|c| &c.step.name))),
     }
 }
 
