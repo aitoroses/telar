@@ -88,7 +88,7 @@ pub(super) fn admit_installation_exact(
     let mut problems = Vec::new();
     super::admit_verify::verify_semantics(&mut cases, &roster, &mut problems);
     if admit == Admit::Installation {
-        super::admit_verify::verify_linked_remedies(&cases, &mut problems);
+        super::admit_verify::verify_new_installation_rules(&cases, &mut problems);
     }
     if !problems.is_empty() {
         return Err(problems);
