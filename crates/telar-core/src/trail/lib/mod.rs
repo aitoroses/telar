@@ -7,7 +7,7 @@ pub use self::extension::{
 use self::extension::{parse_extension_observed, payload_extension_observed};
 use crate::protocol::{
     CaseId, CasesHash, CheckId, DataMap, ExactJson, JsonInteger, JsonNumber, ProtocolName,
-    StateName, StepName, sha256_hex,
+    StateName, StepName, parse_exact_json, sha256_hex,
 };
 use crate::world::TimestampMs;
 use core::fmt;
@@ -383,7 +383,10 @@ impl Fact {
                 map.insert("reason".to_owned(), ExactJson::String(reason.clone()));
                 ExactJson::Object(map)
             }
-            Self::ExtensionObserved(obs) => payload_extension_observed(obs),
+            Self::ExtensionObserved(obs) => {
+                parse_exact_json(&payload_extension_observed(obs).to_string())
+                    .unwrap_or(ExactJson::Null)
+            }
         }
     }
 
