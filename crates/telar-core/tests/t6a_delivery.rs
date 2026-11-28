@@ -4,7 +4,9 @@ mod tests {
 
     use telar_core::case::Engine;
     use telar_core::protocol::{InstallationSpec, NonEmptyString, ValidatorRegistry};
-    use telar_core::world::{GateError, ManualClock, SendGate, SendInput, SendVerdict};
+    use telar_core::world::{
+        GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendVerdict,
+    };
 
     #[derive(Clone, Copy)]
     enum HookMode {
@@ -53,7 +55,7 @@ mod tests {
                 TestStore::default(),
                 ManualClock::new(TimestampMs::new(10)),
                 ValidatorRegistry::new(),
-                gate,
+                (Box::new(NoEvaluators), gate),
             )
             .map(|_| ())
             .map_err(|err| err.code())

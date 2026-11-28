@@ -2,11 +2,11 @@ expect: live-replay agreement violated
 bug: replay refuses a redundant role-availability fact, which the live engine appends when the owner is set to the value it already has
 
 diff --git a/crates/telar-core/src/case/lib/mod.rs b/crates/telar-core/src/case/lib/mod.rs
-index dc2f427..5a70622 100644
+index 401771b..0de3dea 100644
 --- a/crates/telar-core/src/case/lib/mod.rs
 +++ b/crates/telar-core/src/case/lib/mod.rs
-@@ -501,6 +501,15 @@ impl WorldReducer {
-         {
+@@ -461,6 +461,15 @@ impl WorldReducer {
+         if let Fact::ExtensionObserved(obs) = entry.fact() {
              return self.apply_extension_observation(entry.spec_version(), obs.clone());
          }
 +        if let Fact::RoleAvailabilityChanged {
@@ -18,6 +18,6 @@ index dc2f427..5a70622 100644
 +                role: role.as_str().to_owned(),
 +            });
 +        }
-         apply_entry_to_table(&self.artifacts, &mut self.table, entry, validators)
-     }
- 
+         apply_entry_to_table(
+             &self.artifacts,
+             &mut self.table,

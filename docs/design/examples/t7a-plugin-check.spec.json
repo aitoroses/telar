@@ -1,0 +1,98 @@
+{
+  "format": "telar.spec/1",
+  "name": "t7a-plugin-check",
+  "governedBy": "ops",
+  "schemas": {
+    "chk": {
+      "kind": "struct",
+      "fields": {
+        "tag": {
+          "schema": {
+            "kind": "string",
+            "nonEmpty": true
+          }
+        }
+      }
+    },
+    "ans": {
+      "kind": "struct",
+      "fields": {
+        "text": {
+          "schema": {
+            "kind": "string",
+            "nonEmpty": true
+          }
+        }
+      }
+    }
+  },
+  "classes": {
+    "ops": {
+      "authorizedRoles": [
+        "lead"
+      ],
+      "requires": [],
+      "admitsImpossible": false
+    }
+  },
+  "roles": {
+    "lead": {
+      "view": "all"
+    }
+  },
+  "checks": {
+    "guild.majority": {
+      "input": "chk",
+      "evaluator": "guild.majority"
+    }
+  },
+  "actions": {},
+  "messages": {},
+  "root": "p",
+  "protocols": {
+    "p": {
+      "states": [
+        "start",
+        "done"
+      ],
+      "start": "start",
+      "final": [
+        "done"
+      ],
+      "data": "chk",
+      "openData": "chk",
+      "children": [],
+      "steps": [
+        {
+          "name": "go",
+          "from": "start",
+          "to": "done",
+          "needs": [
+            {
+              "kind": "answer",
+              "roles": [
+                "lead"
+              ],
+              "shape": "ans"
+            },
+            {
+              "kind": "check",
+              "check": "guild.majority",
+              "args": {
+                "tag": {
+                  "$field": "tag"
+                }
+              }
+            }
+          ],
+          "then": []
+        }
+      ]
+    }
+  },
+  "roster": {
+    "seating": {},
+    "caps": {},
+    "grants": {}
+  }
+}

@@ -1,0 +1,371 @@
+#[cfg(test)]
+mod tests {
+    include!("common/mod.rs");
+    use telar_core::case::{Engine, EngineError, ReplayError, replay_from_store};
+    use telar_core::protocol::{
+        CaseId, DataMap, ExactJson, InstallationSpec, LabelKey, LabelValue, ProtocolName, RoleName,
+        SpecProblem, StoredInstallationSpec, ValidatorRegistry, canonicalize_json,
+        parse_exact_json, sha256_hex,
+    };
+    use telar_core::seat::{SeatBinding, SeatId, SeatLabels};
+    use telar_core::world::{ManualClock, NoEvaluators};
+
+    const SPEC: &str = r#"{"format":"telar.spec/1","name":"t7a-seats","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"answer":{"kind":"struct","fields":{"text":{"schema":{"kind":"ref","schema":"str"}}}},"open":{"kind":"struct","fields":{"input":{"schema":{"kind":"ref","schema":"str"}}}},"data":{"kind":"struct","fields":{"input":{"schema":{"kind":"ref","schema":"str"}},"inputHash":{"schema":{"kind":"ref","schema":"str"}},"who":{"schema":{"kind":"ref","schema":"str"},"optional":true},"role":{"schema":{"kind":"ref","schema":"str"},"optional":true},"causes":{"schema":{"kind":"array","item":{"kind":"ref","schema":"str"}},"optional":true}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all","seatLabels":{"rung":["cheap","strong"]}},"other":{"view":"all"}},"checks":{},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["asking","mid","done"],"start":"asking","final":["done"],"data":"data","openData":"open","engineManagedFields":{"inputHash":{"digestOf":"input","allowFromParentEffect":false}},"children":[],"steps":[{"name":"ask1","from":"asking","to":"mid","needs":[{"kind":"answer","roles":["lead"],"shape":"answer","seatLabel":{"key":"rung","values":["cheap"]}}],"then":[{"kind":"record-data","mode":"set","targetField":"who","value":{"$seat":"id"}},{"kind":"record-data","mode":"set","targetField":"role","value":{"$seat":"role"}},{"kind":"record-data","mode":"append","targetField":"causes","value":{"$cause":"fact"}}]},{"name":"ask2","from":"mid","to":"done","needs":[{"kind":"answer","roles":["lead"],"shape":"answer","seatLabel":{"key":"rung","values":["cheap","strong"]}}],"then":[{"kind":"record-data","mode":"append","targetField":"causes","value":{"$cause":"fact"}},{"kind":"record-data","mode":"set","targetField":"input","value":{"$answer":"text"}}]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+
+    fn engine() -> Engine<TestStore, ManualClock> {
+        let spec: InstallationSpec = StoredInstallationSpec::from_json_str(SPEC)
+            .unwrap()
+            .admit()
+            .unwrap();
+        let clock = ManualClock::new(TimestampMs::new(100));
+        Engine::new(
+            spec,
+            TestStore::default(),
+            clock,
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap()
+    }
+
+    fn dm(pairs: &[(&str, &str)]) -> DataMap {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), parse_exact_json(v).unwrap()))
+            .collect()
+    }
+
+    fn open(eng: &mut Engine<TestStore, ManualClock>, input: &str) -> CaseId {
+        let data = dm(&[("input", &format!("\"{input}\""))]);
+        let name = ProtocolName::new("p").unwrap();
+        eng.open_case(&name, data).unwrap().case_id
+    }
+
+    fn label(key: &str, value: &str) -> SeatLabels {
+        let pair = (LabelKey::new(key).unwrap(), LabelValue::new(value).unwrap());
+        SeatLabels::from([pair])
+    }
+
+    fn rung(value: &str) -> SeatLabels {
+        label("rung", value)
+    }
+
+    fn role_name(role: &str) -> RoleName {
+        RoleName::new(role).unwrap()
+    }
+
+    fn seat(
+        eng: &mut Engine<TestStore, ManualClock>,
+        role: &str,
+        labels: SeatLabels,
+    ) -> Result<SeatId, EngineError> {
+        eng.bind_seat_with_labels(role_name(role), SeatBinding::All, labels)
+            .map(|bound| bound.seat_id)
+    }
+
+    fn say(text: &str) -> DataMap {
+        dm(&[("text", &format!("\"{text}\""))])
+    }
+
+    fn code(
+        eng: &mut Engine<TestStore, ManualClock>,
+        case: &CaseId,
+        seat: &SeatId,
+        payload: &DataMap,
+    ) -> &'static str {
+        eng.admit_answer(case, seat, payload)
+            .and_then(|admitted| eng.submit_answer(seat, admitted))
+            .unwrap_err()
+            .code()
+    }
+
+    fn field(eng: &Engine<TestStore, ManualClock>, case: &CaseId, name: &str) -> ExactJson {
+        eng.snapshot(case)
+            .unwrap()
+            .data()
+            .get(name)
+            .unwrap()
+            .clone()
+    }
+
+    fn hash(eng: &Engine<TestStore, ManualClock>, case: &CaseId) -> String {
+        field(eng, case, "inputHash").as_str().unwrap().to_owned()
+    }
+
+    fn digest(text: &str) -> String {
+        let jcs = canonicalize_json(&ExactJson::String(text.to_owned()).to_value()).unwrap();
+        sha256_hex(&jcs)
+    }
+
+    #[test]
+    fn rung_answer_from_unlabelled_seat_is_wrong_seat_label() {
+        let mut eng = engine();
+        let case = open(&mut eng, "alpha");
+        let plain = seat(&mut eng, "lead", SeatLabels::new()).unwrap();
+        let strong = seat(&mut eng, "lead", rung("strong")).unwrap();
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        let before = eng.store().read_all().unwrap().len();
+        assert_eq!(code(&mut eng, &case, &plain, &say("x")), "WRONG_SEAT_LABEL");
+        assert_eq!(
+            code(&mut eng, &case, &strong, &say("x")),
+            "WRONG_SEAT_LABEL"
+        );
+        assert_eq!(eng.store().read_all().unwrap().len(), before);
+        assert_eq!(eng.debts(&case).len(), 1);
+        eng.admit_answer(&case, &cheap, &say("x"))
+            .and_then(|admitted| eng.submit_answer(&cheap, admitted))
+            .unwrap();
+    }
+
+    #[test]
+    fn an_answer_admitted_for_a_labelled_seat_cannot_be_submitted_by_an_unlabelled_one() {
+        let mut eng = engine();
+        let case = open(&mut eng, "alpha");
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        let plain = seat(&mut eng, "lead", SeatLabels::new()).unwrap();
+        let before = eng.store().read_all().unwrap().len();
+        let admitted = eng.admit_answer(&case, &cheap, &say("x")).unwrap();
+        let err = eng.submit_answer(&plain, admitted).unwrap_err();
+        assert_eq!(err.code(), "WRONG_SEAT_LABEL", "{err}");
+        assert_eq!(eng.store().read_all().unwrap().len(), before);
+    }
+
+    #[test]
+    fn label_set_admits_any_listed_value() {
+        let mut eng = engine();
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        let strong = seat(&mut eng, "lead", rung("strong")).unwrap();
+        for who in [&cheap, &strong] {
+            let case = open(&mut eng, "alpha");
+            eng.admit_answer(&case, &cheap, &say("x"))
+                .and_then(|admitted| eng.submit_answer(&cheap, admitted))
+                .unwrap();
+            eng.admit_answer(&case, who, &say("y"))
+                .and_then(|admitted| eng.submit_answer(who, admitted))
+                .unwrap();
+            assert_eq!(eng.snapshot(&case).unwrap().state().as_str(), "done");
+        }
+    }
+
+    #[test]
+    fn refusal_order_puts_the_label_after_the_role() {
+        let mut eng = engine();
+        let case = open(&mut eng, "alpha");
+        let plain = seat(&mut eng, "lead", SeatLabels::new()).unwrap();
+        let other = seat(&mut eng, "other", SeatLabels::new()).unwrap();
+        let shape = code(&mut eng, &case, &plain, &dm(&[("nope", "1")]));
+        assert_eq!(shape, "INVALID_ANSWER_SHAPE");
+        assert_eq!(code(&mut eng, &case, &other, &say("x")), "WRONG_ROLE");
+        assert_eq!(code(&mut eng, &case, &plain, &say("x")), "WRONG_SEAT_LABEL");
+    }
+
+    #[test]
+    fn debt_is_hidden_from_an_unlabelled_seat_of_the_right_role() {
+        let mut eng = engine();
+        let case = open(&mut eng, "alpha");
+        let plain = seat(&mut eng, "lead", SeatLabels::new()).unwrap();
+        let strong = seat(&mut eng, "lead", rung("strong")).unwrap();
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        assert_eq!(eng.debts(&case).len(), 1);
+        let counts = [&plain, &strong, &cheap].map(|s| eng.seat_debts(s).len());
+        assert_eq!(counts, [0, 0, 1]);
+        eng.admit_answer(&case, &cheap, &say("x"))
+            .and_then(|admitted| eng.submit_answer(&cheap, admitted))
+            .unwrap();
+        assert_eq!(eng.seat_debts(&strong).len(), 1);
+        assert_eq!(eng.seat_debts(&plain).len(), 0);
+    }
+
+    #[test]
+    fn binding_a_label_the_role_does_not_declare_is_refused() {
+        let mut eng = engine();
+        let attempts = [
+            ("lead", "rung", "medium"),
+            ("lead", "tier", "a"),
+            ("other", "rung", "cheap"),
+        ];
+        for (role, key, value) in attempts {
+            let err = seat(&mut eng, role, label(key, value)).unwrap_err();
+            assert_eq!(err.code(), "INVALID_SEAT_BINDING", "{err}");
+        }
+    }
+
+    #[test]
+    fn seat_id_and_role_are_stored_by_record_data() {
+        let mut eng = engine();
+        let case = open(&mut eng, "alpha");
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        eng.admit_answer(&case, &cheap, &say("x"))
+            .and_then(|admitted| eng.submit_answer(&cheap, admitted))
+            .unwrap();
+        assert_eq!(field(&eng, &case, "who").as_str().unwrap(), cheap.as_str());
+        assert_eq!(field(&eng, &case, "role").as_str().unwrap(), "lead");
+    }
+
+    #[test]
+    fn cause_fact_differs_for_two_equal_answers() {
+        let mut eng = engine();
+        let case = open(&mut eng, "alpha");
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        eng.admit_answer(&case, &cheap, &say("same"))
+            .and_then(|admitted| eng.submit_answer(&cheap, admitted))
+            .unwrap();
+        eng.admit_answer(&case, &cheap, &say("same"))
+            .and_then(|admitted| eng.submit_answer(&cheap, admitted))
+            .unwrap();
+        let ExactJson::Array(causes) = field(&eng, &case, "causes") else {
+            panic!("causes is an array");
+        };
+        assert_eq!(causes.len(), 2);
+        assert_ne!(causes.first(), causes.get(1));
+        let answers: Vec<String> = eng
+            .store()
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "answer-recorded")
+            .map(|e| e.id)
+            .collect();
+        let recorded: Vec<String> = causes
+            .iter()
+            .map(|c| c.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(recorded, answers);
+        let replayed = replay_from_store(eng.store(), eng.validators()).unwrap();
+        assert_eq!(replayed.cases(), &eng.snapshots());
+    }
+
+    fn forged(eng: &Engine<TestStore, ManualClock>, edit: impl Fn(&mut StoredEntry)) -> TestStore {
+        let mut entries = eng.store().read_all().unwrap();
+        entries.iter_mut().for_each(edit);
+        let artifacts = eng.store().read_spec_artifacts().unwrap();
+        TestStore { artifacts, entries }
+    }
+
+    fn set_value(entry: &mut StoredEntry, key: &str, value: ExactJson) {
+        if let ExactJson::Object(map) = &mut entry.payload {
+            map.insert(key.to_owned(), value);
+        }
+    }
+
+    #[test]
+    fn digest_of_is_set_on_open_and_recomputed_after_a_write() {
+        let mut eng = engine();
+        let case = open(&mut eng, "alpha");
+        assert_eq!(hash(&eng, &case), digest("alpha"));
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        eng.admit_answer(&case, &cheap, &say("x"))
+            .and_then(|admitted| eng.submit_answer(&cheap, admitted))
+            .unwrap();
+        assert_eq!(hash(&eng, &case), digest("alpha"));
+        eng.admit_answer(&case, &cheap, &say("beta"))
+            .and_then(|admitted| eng.submit_answer(&cheap, admitted))
+            .unwrap();
+        assert_eq!(field(&eng, &case, "input").as_str().unwrap(), "beta");
+        assert_eq!(hash(&eng, &case), digest("beta"));
+    }
+
+    #[test]
+    fn a_tampered_digest_fails_replay() {
+        let mut eng = engine();
+        let case = open(&mut eng, "alpha");
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        eng.admit_answer(&case, &cheap, &say("x"))
+            .and_then(|admitted| eng.submit_answer(&cheap, admitted))
+            .unwrap();
+        eng.admit_answer(&case, &cheap, &say("beta"))
+            .and_then(|admitted| eng.submit_answer(&cheap, admitted))
+            .unwrap();
+        let wrong = || ExactJson::String(digest("forged"));
+        let on_write = forged(&eng, |entry| {
+            let is_digest =
+                entry.payload.get("field").and_then(ExactJson::as_str) == Some("inputHash");
+            if entry.kind == "case-data-recorded" && is_digest {
+                set_value(entry, "value", wrong());
+            }
+        });
+        let err = replay_from_store(&on_write, &ValidatorRegistry::new()).unwrap_err();
+        assert!(
+            matches!(err, ReplayError::UnjustifiedEffect { .. }),
+            "{err:?}"
+        );
+        let on_open = forged(&eng, |entry| {
+            if entry.kind == "case-opened"
+                && let ExactJson::Object(map) = &mut entry.payload
+                && let Some(ExactJson::Object(data)) = map.get_mut("data")
+            {
+                data.insert("inputHash".to_owned(), wrong());
+            }
+        });
+        let err = replay_from_store(&on_open, &ValidatorRegistry::new()).unwrap_err();
+        assert!(
+            matches!(err, ReplayError::ForbiddenInitialField { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn replay_refuses_an_answer_from_a_seat_that_lost_its_label() {
+        let mut eng = engine();
+        let case = open(&mut eng, "alpha");
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        eng.admit_answer(&case, &cheap, &say("x"))
+            .and_then(|admitted| eng.submit_answer(&cheap, admitted))
+            .unwrap();
+        let stripped = forged(&eng, |entry| {
+            if entry.kind == "seat-bound"
+                && let ExactJson::Object(map) = &mut entry.payload
+            {
+                map.remove("labels");
+            }
+        });
+        let err = replay_from_store(&stripped, &ValidatorRegistry::new()).unwrap_err();
+        assert!(
+            matches!(err, ReplayError::UnjustifiedTransition { .. }),
+            "{err:?}"
+        );
+    }
+
+    const OUTER: &str = r#""outer":{"states":["start","waiting","closed"],"start":"start","final":["closed"],"data":"open","openData":"open","children":["p"],"steps":[{"name":"spawn","from":"start","to":"waiting","needs":[],"then":[{"kind":"open-child","protocol":"p","forRole":"lead","dataMap":{"input":{"$field":"input"}HASH}}]},{"name":"finish","from":"waiting","to":"closed","needs":[{"kind":"answer","roles":["lead"],"shape":"answer"}],"then":[]}]},"#;
+
+    fn parent_spec(hash: &str) -> Result<InstallationSpec, Vec<SpecProblem>> {
+        let outer = OUTER.replace("HASH", hash);
+        let json = SPEC.replace(r#""protocols":{"#, &format!(r#""protocols":{{{outer}"#));
+        StoredInstallationSpec::from_json_str(&json).and_then(StoredInstallationSpec::admit)
+    }
+
+    #[test]
+    fn a_parent_opens_a_child_whose_digest_of_field_the_engine_fills() {
+        let spec = parent_spec("").unwrap();
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let validators = ValidatorRegistry::new();
+        let store = TestStore::default();
+        let mut eng = Engine::new(
+            spec,
+            store,
+            clock,
+            validators,
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
+        let outer = ProtocolName::new("outer").unwrap();
+        let parent = eng
+            .open_case(&outer, dm(&[("input", "\"alpha\"")]))
+            .unwrap()
+            .case_id;
+        let snapshots = eng.snapshots();
+        let child = snapshots.keys().find(|id| **id != parent).unwrap();
+        assert_eq!(snapshots[child].protocol().as_str(), "p");
+        assert_eq!(hash(&eng, child), digest("alpha"));
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.cases(), &snapshots);
+
+        let supplied = parent_spec(r#","inputHash":{"$field":"input"}"#).unwrap_err();
+        assert!(
+            supplied.iter().any(|p| p
+                .message
+                .contains("managed field \"inputHash\" forbids open-child")),
+            "{supplied:?}"
+        );
+    }
+}
