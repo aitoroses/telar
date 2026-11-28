@@ -4,11 +4,11 @@ pub use self::engine::{Engine, EngineError, OpenedCase};
 
 use crate::protocol::{
     ArgValue, CaseId, CasesHash, CasesSpec, CheckId, DataMap, NeedSpec, ProtocolName, ProtocolSpec,
-    StateName, StepName, StepSpec, ValidatorRegistry, canonicalize_json, validate_data_map,
+    StateName, StepName, StepSpec, ValidatorRegistry, canonicalize_json, data_map_to_value,
+    validate_data_map,
 };
 use crate::trail::{BatchId, Entry, Fact, StoreError, StoredEntry, TrailError, TrailStore};
 use core::fmt::Display;
-use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
@@ -630,8 +630,7 @@ pub(super) fn resolve_args(args: &BTreeMap<String, ArgValue>, data: &DataMap) ->
 }
 
 pub(super) fn canonical_data_map(data: &DataMap) -> String {
-    let obj: Map<String, Value> = data.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    canonicalize_json(&Value::Object(obj)).unwrap_or_default()
+    canonicalize_json(&data_map_to_value(data)).unwrap_or_default()
 }
 
 pub(super) struct ResolvedCheck {

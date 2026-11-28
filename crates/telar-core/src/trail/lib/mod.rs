@@ -4,7 +4,7 @@ use self::codec::{encode_t5a_payload, parse_bound_resolution, parse_open_origin,
 use crate::protocol::{
     BoundKey, BoundLimit, CaseId, CasesHash, CheckId, ClassName, DataMap, JsonInteger,
     MessageKindName, NonEmptyString, ProtocolName, RecordMode, RoleName, SchemaName, StateName,
-    StepName, is_non_empty_id, sha256_hex,
+    StepName, data_map_to_value, sha256_hex,
 };
 use crate::seat::{SeatBinding, SeatId};
 use crate::world::TimestampMs;
@@ -19,7 +19,7 @@ pub struct FactId(String);
 impl FactId {
     pub fn new(value: impl Into<String>) -> Result<Self, TrailError> {
         let raw = value.into();
-        if !is_non_empty_id(&raw) {
+        if !CaseId::is_valid_non_empty(&raw) {
             return Err(TrailError::EmptyId);
         }
         Ok(Self(raw))
@@ -48,7 +48,7 @@ pub struct BatchId(String);
 impl BatchId {
     pub fn new(value: impl Into<String>) -> Result<Self, TrailError> {
         let raw = value.into();
-        if !is_non_empty_id(&raw) {
+        if !CaseId::is_valid_non_empty(&raw) {
             return Err(TrailError::InvalidBatchId { value: raw });
         }
         Ok(Self(raw))
@@ -188,20 +188,20 @@ pub struct Provenance {
 
 impl StoredProvenance {
     pub fn check(self) -> Result<Provenance, TrailError> {
-        if !is_non_empty_id(&self.source) {
+        if !CaseId::is_valid_non_empty(&self.source) {
             return Err(TrailError::InvalidProvenance {
                 field: "source",
                 message: "must be non-empty trimmed text",
             });
         }
-        if !is_non_empty_id(&self.method) {
+        if !CaseId::is_valid_non_empty(&self.method) {
             return Err(TrailError::InvalidProvenance {
                 field: "method",
                 message: "must be non-empty trimmed text",
             });
         }
         if let Some(ref reference) = self.r#ref
-            && !is_non_empty_id(reference)
+            && !CaseId::is_valid_non_empty(reference)
         {
             return Err(TrailError::InvalidProvenance {
                 field: "ref",
@@ -648,14 +648,6 @@ fn payload_check_observed(
         map.insert("hint".to_owned(), Value::String(h.to_owned()));
     }
     Value::Object(map)
-}
-
-fn data_map_to_value(data: &DataMap) -> Value {
-    let mut obj = Map::new();
-    for (k, v) in data {
-        obj.insert(k.clone(), v.clone());
-    }
-    Value::Object(obj)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
