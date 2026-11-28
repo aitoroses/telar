@@ -104,4 +104,35 @@ mod tests {
         assert_eq!(admit(id, &json!({})), Ok(()));
         assert_eq!(admit("telar.std/compare/1", &json!({"op": "gt"})), Ok(()));
     }
+
+    #[test]
+    fn a_ladder_admits_only_numeric_thresholds_exactly_one_per_non_final_rung() {
+        let id = "telar.std/ladder/1";
+        let with = |thresholds: Value| {
+            admit(
+                id,
+                &json!({"rungCount": 3, "params": {"thresholds": thresholds}}),
+            )
+        };
+        let strings = with(json!(["x", "y"])).unwrap_err();
+        assert!(strings.contains("numbers"), "{strings}");
+        assert!(with(json!([0.9, "y"])).is_err());
+        let extra = with(json!([0.9, 0.8, 0.7])).unwrap_err();
+        assert!(extra.contains("exactly 2 thresholds"), "{extra}");
+        let unknown_count = admit(id, &json!({"params": {"thresholds": ["x"]}}));
+        assert!(unknown_count.is_err(), "{unknown_count:?}");
+    }
+
+    #[test]
+    fn a_ladder_refuses_a_threshold_that_is_not_a_number_at_evaluation() {
+        let args = |threshold: Value| {
+            json!({
+                "answers": [{"option": "no", "probability": 0.99}],
+                "params": {"thresholds": [threshold, 0.8]},
+                "rung": 0, "rungCount": 3, "expect": {"kind": "continue"}
+            })
+        };
+        assert_eq!(run("telar.std/ladder/1", &args(json!(0.9))), Ok(false));
+        assert!(run("telar.std/ladder/1", &args(json!("x"))).is_err());
+    }
 }
