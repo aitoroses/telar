@@ -1,72 +1,33 @@
 use super::ids::{
-    ActionId, CasesHash, CheckId, ClassName, IdError, MessageKindName, ProtocolName, RoleName,
-    RosterHash, SchemaName, StateName, StepName,
+    ActionId, CasesHash, CheckId, ClassName, MessageKindName, ProtocolName, RoleName, RosterHash,
+    SchemaName, StateName, StepName,
 };
 use super::jcs::ExactJson;
 use super::json_schema::JsonInteger;
 use super::schema::decode_type_schema;
 use super::spec::{
-    AckDecl, ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec,
-    CasesSpec, CasesSpecParts, CheckDecl, ChildrenCondition, ClassDecl, DelegationDecl, EffectSpec,
-    EffortLevel, EngineManagedFieldPolicy, FallbackSeatBinding, MessageDecl, NeedSpec,
-    ProtocolSpec, RecordDataSource, RecordMode, RosterSpec, SeatBinding, SpecProblem,
-    SpecProblemKind, StepSpec,
+    ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec, CasesSpec,
+    CasesSpecParts, CheckDecl, ChildrenCondition, ClassDecl, EffectSpec, EngineManagedFieldPolicy,
+    MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RosterSpec, SeatBinding,
+    SpecProblem, SpecProblemKind, StepSpec,
 };
 use crate::seat::{ViewKind, ViewPolicy};
-use serde::de::Error as _;
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-trait FromWire: Sized {
-    fn from_wire(raw: String) -> Result<Self, IdError>;
-}
-
-macro_rules! impl_from_wire {
-    ($($ty:ty),* $(,)?) => { $(impl FromWire for $ty {
-        fn from_wire(raw: String) -> Result<Self, IdError> { Self::new(raw) }
-    })* };
-}
-
-impl_from_wire!(
-    ActionId,
-    CheckId,
-    ClassName,
-    MessageKindName,
-    ProtocolName,
-    RoleName,
-    SchemaName,
-    StateName,
-    StepName
-);
-
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Wire<T>(T);
-
-impl<'de, T: FromWire> Deserialize<'de> for Wire<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        T::from_wire(String::deserialize(deserializer)?)
-            .map(Self)
-            .map_err(D::Error::custom)
-    }
-}
-
-fn unwrap_vec<T>(items: Vec<Wire<T>>) -> Vec<T> {
-    items.into_iter().map(|w| w.0).collect()
-}
-
-fn map_wire<K: Ord, R, V>(raw: BTreeMap<Wire<K>, R>, f: impl Fn(R) -> V) -> BTreeMap<K, V> {
-    raw.into_iter().map(|(k, v)| (k.0, f(v))).collect()
+fn map_views(raw: BTreeMap<RoleName, RawViewPolicy>) -> BTreeMap<RoleName, ViewPolicy> {
+    BTreeMap::from_iter(raw.into_iter().map(|(k, v)| (k, convert_view_policy(&v))))
 }
 
 type MapRes<K, V> = Result<BTreeMap<K, V>, Vec<SpecProblem>>;
 
-fn try_map_wire<K: Ord, R, V>(
-    raw: BTreeMap<Wire<K>, R>,
+fn try_map<K: Ord, R, V>(
+    raw: BTreeMap<K, R>,
     f: impl Fn(&K, R) -> Result<V, SpecProblem>,
 ) -> MapRes<K, V> {
     raw.into_iter()
-        .map(|(k, v)| f(&k.0, v).map(|val| (k.0, val)).map_err(|p| vec![p]))
+        .map(|(k, v)| f(&k, v).map(|val| (k, val)).map_err(|p| vec![p]))
         .collect()
 }
 
@@ -78,113 +39,63 @@ pub(super) struct RawSpec {
     #[serde(default, rename = "profile")]
     _profile: Option<String>,
     name: String,
-    governed_by: Wire<ClassName>,
-    schemas: BTreeMap<Wire<SchemaName>, Value>,
-    classes: BTreeMap<Wire<ClassName>, RawClass>,
-    roles: BTreeMap<Wire<RoleName>, RawViewPolicy>,
-    checks: BTreeMap<Wire<CheckId>, RawCheck>,
-    actions: BTreeMap<Wire<ActionId>, RawAction>,
-    messages: BTreeMap<Wire<MessageKindName>, RawMessage>,
-    root: Wire<ProtocolName>,
-    protocols: BTreeMap<Wire<ProtocolName>, RawProtocol>,
+    governed_by: ClassName,
+    schemas: BTreeMap<SchemaName, Value>,
+    classes: BTreeMap<ClassName, ClassDecl>,
+    roles: BTreeMap<RoleName, RawViewPolicy>,
+    checks: BTreeMap<CheckId, CheckDecl>,
+    actions: BTreeMap<ActionId, ActionDecl>,
+    messages: BTreeMap<MessageKindName, MessageDecl>,
+    root: ProtocolName,
+    protocols: BTreeMap<ProtocolName, RawProtocol>,
     roster: RawRoster,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawViewPolicy {
-    view: String,
+    view: ViewKind,
     #[serde(default)]
     include_predecessor: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawDelegation {
-    role: Wire<RoleName>,
-    for_role: Wire<RoleName>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawClass {
-    authorized_roles: Vec<Wire<RoleName>>,
-    #[serde(default)]
-    delegated_when_away: Vec<RawDelegation>,
-    requires: Vec<Wire<CheckId>>,
-    admits_impossible: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawCheck {
-    input: Wire<SchemaName>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawAction {
-    input: Wire<SchemaName>,
-    output: Wire<SchemaName>,
-    class: Option<Wire<ClassName>>,
-    revert: Option<Wire<ActionId>>,
-    release: Option<Wire<ActionId>>,
-    #[serde(default)]
-    reversible: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawAck {
-    kind: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawMessage {
-    payload: Wire<SchemaName>,
-    template: String,
-    ack: RawAck,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawProtocol {
-    states: Vec<Wire<StateName>>,
-    start: Wire<StateName>,
+    states: Vec<StateName>,
+    start: StateName,
     #[serde(rename = "final")]
-    final_states: Vec<Wire<StateName>>,
-    data: Wire<SchemaName>,
-    open_data: Option<Wire<SchemaName>>,
+    final_states: Vec<StateName>,
+    data: SchemaName,
+    open_data: Option<SchemaName>,
     #[serde(default)]
-    engine_managed_fields: BTreeMap<String, RawEngineManaged>,
+    engine_managed_fields: BTreeMap<String, EngineManagedFieldPolicy>,
     predecessor_field: Option<String>,
     #[serde(default)]
-    role_views: BTreeMap<Wire<RoleName>, RawViewPolicy>,
-    children: Vec<Wire<ProtocolName>>,
+    role_views: BTreeMap<RoleName, RawViewPolicy>,
+    children: Vec<ProtocolName>,
     steps: Vec<RawStep>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawEngineManaged {
-    default: Option<Value>,
-    #[serde(default)]
-    allow_from_parent_effect: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawStep {
-    name: Wire<StepName>,
-    from: Wire<StateName>,
-    to: Wire<StateName>,
+    name: StepName,
+    from: StateName,
+    to: StateName,
     needs: Vec<RawNeed>,
     then: Vec<RawEffect>,
     #[serde(rename = "bound")]
     _bound: Option<Value>,
     #[serde(default)]
     optional: bool,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RawChildrenCondition {
+    Ended,
+    State,
 }
 
 #[derive(Deserialize)]
@@ -196,35 +107,35 @@ struct RawStep {
 )]
 enum RawNeed {
     Check {
-        check: Wire<CheckId>,
-        args: BTreeMap<String, RawArgValue>,
+        check: CheckId,
+        args: BTreeMap<String, ArgValue>,
     },
     Any {
         of: Vec<Self>,
     },
     Answer {
-        roles: Vec<Wire<RoleName>>,
-        shape: Wire<SchemaName>,
+        roles: Vec<RoleName>,
+        shape: SchemaName,
         variants: Option<Vec<String>>,
     },
     Authorization {
-        class: Option<Wire<ClassName>>,
+        class: Option<ClassName>,
         class_from_case_field: Option<String>,
         #[serde(default)]
-        allowed_classes: Vec<Wire<ClassName>>,
+        allowed_classes: Vec<ClassName>,
     },
     Children {
-        protocol: Option<Wire<ProtocolName>>,
-        condition: String,
-        state: Option<Wire<StateName>>,
+        protocol: Option<ProtocolName>,
+        condition: RawChildrenCondition,
+        state: Option<StateName>,
         allow_empty: bool,
     },
     Message {
-        message_kind: Wire<MessageKindName>,
-        from_roles: Vec<Wire<RoleName>>,
+        message_kind: MessageKindName,
+        from_roles: Vec<RoleName>,
     },
     BoundReached {
-        step: Wire<StepName>,
+        step: StepName,
     },
 }
 
@@ -237,62 +148,34 @@ enum RawNeed {
 )]
 enum RawEffect {
     RecordData {
-        mode: String,
+        mode: RecordMode,
         target_field: String,
         from_answer_field: Option<String>,
-        value: Option<RawArgValue>,
-        value_map: Option<BTreeMap<String, RawArgValue>>,
+        value: Option<ArgValue>,
+        value_map: Option<BTreeMap<String, ArgValue>>,
     },
     OpenChild {
-        protocol: Wire<ProtocolName>,
-        for_role: Wire<RoleName>,
+        protocol: ProtocolName,
+        for_role: RoleName,
         seat_scope_from_field: Option<String>,
-        data_map: BTreeMap<String, RawArgValue>,
+        data_map: BTreeMap<String, ArgValue>,
     },
     EmitMessage {
-        message_kind: Wire<MessageKindName>,
-        to_role: Wire<RoleName>,
+        message_kind: MessageKindName,
+        to_role: RoleName,
         #[serde(default)]
-        payload_map: BTreeMap<String, RawArgValue>,
+        payload_map: BTreeMap<String, ArgValue>,
     },
     CallAction {
-        action: Wire<ActionId>,
-        args: BTreeMap<String, RawArgValue>,
+        action: ActionId,
+        args: BTreeMap<String, ArgValue>,
     },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-enum RawArgValue {
-    #[serde(rename = "$field")]
-    Field(String),
-    #[serde(rename = "$answer")]
-    Answer(String),
-    #[serde(rename = "$literal")]
-    Literal(Value),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawFallbackSeatBinding {
-    provider: String,
-    model: String,
-    effort: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawSeatBinding {
-    provider: String,
-    model: String,
-    effort: String,
-    fallback: Option<RawFallbackSeatBinding>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawRoster {
-    seating: BTreeMap<Wire<RoleName>, RawSeatBinding>,
+    seating: BTreeMap<RoleName, SeatBinding>,
     caps: BTreeMap<String, f64>,
     spend_cap_usd: Option<f64>,
     grants: BTreeMap<String, Value>,
@@ -311,32 +194,29 @@ pub(super) fn convert_raw_spec(
     exact: &ExactJson,
     (canonical_cases_json, cases_hash, canonical_roster_json, roster_hash): HashParts,
 ) -> Result<BuiltSpec, Vec<SpecProblem>> {
-    let schemas = try_map_wire(raw.schemas, |k, v| {
+    let schemas = try_map(raw.schemas, |k, v| {
         decode_type_schema(&v).map_err(|e| wire_err(&format!("schemas.{k}"), e))
     })?;
     let exact_protos = exact.get("protocols");
-    let protocols = try_map_wire(raw.protocols, |k, v| {
+    let protocols = try_map(raw.protocols, |k, v| {
         convert_protocol(k, v, exact_protos.and_then(|p| p.get(k.as_str())))
     })?;
-    let messages = try_map_wire(raw.messages, convert_message)?;
     let cases = CasesSpec::from_parts(CasesSpecParts {
         name: raw.name,
-        governed_by: raw.governed_by.0,
+        governed_by: raw.governed_by,
         schemas,
-        roles: map_wire(raw.roles, |v| convert_view_policy(&v)),
-        classes: map_wire(raw.classes, convert_class),
-        checks: map_wire(raw.checks, |c| CheckDecl {
-            input_schema: c.input.0,
-        }),
-        actions: map_wire(raw.actions, convert_action),
-        messages,
-        root: raw.root.0,
+        roles: map_views(raw.roles),
+        classes: raw.classes,
+        checks: raw.checks,
+        actions: raw.actions,
+        messages: raw.messages,
+        root: raw.root,
         protocols,
         canonical_cases_json,
         cases_hash,
     });
     let roster = RosterSpec {
-        seating: map_wire(raw.roster.seating, convert_seat_binding),
+        seating: raw.roster.seating,
         caps: raw.roster.caps,
         spend_cap_usd: raw.roster.spend_cap_usd,
         grants: raw.roster.grants,
@@ -346,60 +226,13 @@ pub(super) fn convert_raw_spec(
     Ok((cases, roster))
 }
 
-fn convert_view_policy(raw: &RawViewPolicy) -> ViewPolicy {
-    let kind = match raw.view.as_str() {
-        "lineage" => ViewKind::Lineage,
-        "blind" => ViewKind::Blind,
-        _ => ViewKind::All,
-    };
-    let policy = ViewPolicy::new(kind);
+const fn convert_view_policy(raw: &RawViewPolicy) -> ViewPolicy {
+    let policy = ViewPolicy::new(raw.view);
     if raw.include_predecessor {
         policy.with_predecessor()
     } else {
         policy
     }
-}
-
-fn convert_class(raw: RawClass) -> ClassDecl {
-    let delegated_when_away = raw
-        .delegated_when_away
-        .into_iter()
-        .map(|d| DelegationDecl {
-            role: d.role.0,
-            for_role: d.for_role.0,
-        })
-        .collect();
-    ClassDecl {
-        authorized_roles: unwrap_vec(raw.authorized_roles),
-        delegated_when_away,
-        requires: unwrap_vec(raw.requires),
-        admits_impossible: raw.admits_impossible,
-    }
-}
-
-fn convert_action(raw: RawAction) -> ActionDecl {
-    ActionDecl {
-        input_schema: raw.input.0,
-        output_schema: raw.output.0,
-        class: raw.class.map(|w| w.0),
-        revert: raw.revert.map(|w| w.0),
-        release: raw.release.map(|w| w.0),
-        reversible: raw.reversible,
-    }
-}
-
-fn convert_message(mid: &MessageKindName, raw: RawMessage) -> Result<MessageDecl, SpecProblem> {
-    if raw.ack.kind != "none" {
-        return Err(wire_err(
-            &format!("messages.{mid}.ack.kind"),
-            "expected \"none\"",
-        ));
-    }
-    Ok(MessageDecl {
-        payload_schema: raw.payload.0,
-        template: raw.template,
-        ack: AckDecl::None,
-    })
 }
 
 fn convert_protocol(
@@ -408,17 +241,6 @@ fn convert_protocol(
     exact_proto: Option<&ExactJson>,
 ) -> Result<ProtocolSpec, SpecProblem> {
     let ppath = format!("protocols.{pname}");
-    let engine_managed_fields = raw
-        .engine_managed_fields
-        .into_iter()
-        .map(|(k, v)| {
-            let p = EngineManagedFieldPolicy {
-                default: v.default,
-                allow_from_parent_effect: v.allow_from_parent_effect,
-            };
-            (k, p)
-        })
-        .collect();
     let exact_steps = exact_proto.and_then(|p| p.get("steps")?.as_array());
     let steps = raw
         .steps
@@ -433,15 +255,15 @@ fn convert_protocol(
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(ProtocolSpec {
-        states: unwrap_vec(raw.states),
-        start: raw.start.0,
-        final_states: unwrap_vec(raw.final_states),
-        data_schema: raw.data.0,
-        open_data: raw.open_data.map(|w| w.0),
-        engine_managed_fields,
+        states: raw.states,
+        start: raw.start,
+        final_states: raw.final_states,
+        data_schema: raw.data,
+        open_data: raw.open_data,
+        engine_managed_fields: raw.engine_managed_fields,
         predecessor_field: raw.predecessor_field,
-        role_views: map_wire(raw.role_views, |v| convert_view_policy(&v)),
-        children: unwrap_vec(raw.children),
+        role_views: map_views(raw.role_views),
+        children: raw.children,
         steps,
     })
 }
@@ -467,9 +289,9 @@ fn convert_step(
         .map(|b| convert_bound(b, &format!("{spath}.bound")))
         .transpose()?;
     Ok(StepSpec {
-        name: raw.name.0,
-        from: raw.from.0,
-        to: raw.to.0,
+        name: raw.name,
+        from: raw.from,
+        to: raw.to,
         needs,
         then,
         bound,
@@ -518,24 +340,9 @@ fn parse_bound_limit(raw: Option<&ExactJson>, path: &str) -> Result<BoundLimit, 
     BoundLimit::from_json_integer(int).ok_or_else(|| wire_err(path, "bound must be >= 1"))
 }
 
-fn convert_arg(raw: RawArgValue) -> ArgValue {
-    match raw {
-        RawArgValue::Field(s) => ArgValue::Field(s),
-        RawArgValue::Answer(s) => ArgValue::Answer(s),
-        RawArgValue::Literal(v) => ArgValue::Literal(v),
-    }
-}
-
-fn convert_args(raw: BTreeMap<String, RawArgValue>) -> BTreeMap<String, ArgValue> {
-    raw.into_iter().map(|(k, v)| (k, convert_arg(v))).collect()
-}
-
 fn convert_need(raw: RawNeed, npath: &str) -> Result<NeedSpec, SpecProblem> {
     match raw {
-        RawNeed::Check { check, args } => Ok(NeedSpec::Check {
-            check: check.0,
-            args: convert_args(args),
-        }),
+        RawNeed::Check { check, args } => Ok(NeedSpec::Check { check, args }),
         RawNeed::Any { of } => Ok(NeedSpec::Any {
             of: of
                 .into_iter()
@@ -548,8 +355,8 @@ fn convert_need(raw: RawNeed, npath: &str) -> Result<NeedSpec, SpecProblem> {
             shape,
             variants,
         } => Ok(NeedSpec::Answer {
-            roles: unwrap_vec(roles),
-            shape: shape.0,
+            roles,
+            shape,
             variants,
         }),
         RawNeed::Authorization {
@@ -563,51 +370,47 @@ fn convert_need(raw: RawNeed, npath: &str) -> Result<NeedSpec, SpecProblem> {
             state,
             allow_empty,
         } => Ok(NeedSpec::Children {
-            protocol: protocol.map(|w| w.0),
-            condition: convert_child_cond(&condition, state, npath)?,
+            protocol,
+            condition: convert_child_cond(condition, state, npath)?,
             allow_empty,
         }),
         RawNeed::Message {
             message_kind,
             from_roles,
         } => Ok(NeedSpec::Message {
-            message_kind: message_kind.0,
-            from_roles: unwrap_vec(from_roles),
+            message_kind,
+            from_roles,
         }),
-        RawNeed::BoundReached { step } => Ok(NeedSpec::BoundReached { step: step.0 }),
+        RawNeed::BoundReached { step } => Ok(NeedSpec::BoundReached { step }),
     }
 }
 
 fn convert_auth(
-    class: Option<Wire<ClassName>>,
+    class: Option<ClassName>,
     field: Option<String>,
-    allowed: Vec<Wire<ClassName>>,
+    allowed_classes: Vec<ClassName>,
     npath: &str,
 ) -> Result<NeedSpec, SpecProblem> {
     let target = match class {
-        Some(c) => AuthorizationTarget::Fixed(c.0),
+        Some(c) => AuthorizationTarget::Fixed(c),
         None => AuthorizationTarget::FromCaseField {
             field: field.ok_or_else(|| wire_err(npath, "missing classFromCaseField"))?,
-            allowed_classes: unwrap_vec(allowed),
+            allowed_classes,
         },
     };
     Ok(NeedSpec::Authorization(target))
 }
 
 fn convert_child_cond(
-    cond: &str,
-    state: Option<Wire<StateName>>,
+    condition: RawChildrenCondition,
+    state: Option<StateName>,
     npath: &str,
 ) -> Result<ChildrenCondition, SpecProblem> {
-    match cond {
-        "ended" => Ok(ChildrenCondition::Ended),
-        "state" => state
-            .map(|s| ChildrenCondition::State(s.0))
+    match condition {
+        RawChildrenCondition::Ended => Ok(ChildrenCondition::Ended),
+        RawChildrenCondition::State => state
+            .map(ChildrenCondition::State)
             .ok_or_else(|| wire_err(&format!("{npath}.state"), "children state required")),
-        other => Err(wire_err(
-            &format!("{npath}.condition"),
-            format!("invalid children condition {other:?}"),
-        )),
     }
 }
 
@@ -620,15 +423,10 @@ fn convert_effect(raw: RawEffect) -> Result<EffectSpec, SpecProblem> {
             value,
             value_map,
         } => {
-            let mode = if mode == "append" {
-                RecordMode::Append
-            } else {
-                RecordMode::Set
-            };
             let source = match (from_answer_field, value, value_map) {
                 (Some(f), _, _) => RecordDataSource::FromAnswerField(f),
-                (_, Some(v), _) => RecordDataSource::Value(convert_arg(v)),
-                (_, _, Some(m)) => RecordDataSource::ValueMap(convert_args(m)),
+                (_, Some(v), _) => RecordDataSource::Value(v),
+                (_, _, Some(m)) => RecordDataSource::ValueMap(m),
                 (None, None, None) => return Err(wire_err("", "missing record-data source")),
             };
             Ok(EffectSpec::RecordData {
@@ -643,44 +441,43 @@ fn convert_effect(raw: RawEffect) -> Result<EffectSpec, SpecProblem> {
             seat_scope_from_field,
             data_map,
         } => Ok(EffectSpec::OpenChild {
-            protocol: protocol.0,
-            for_role: for_role.0,
+            protocol,
+            for_role,
             seat_scope_from_field,
-            data_map: convert_args(data_map),
+            data_map,
         }),
         RawEffect::EmitMessage {
             message_kind,
             to_role,
             payload_map,
         } => Ok(EffectSpec::EmitMessage {
-            message_kind: message_kind.0,
-            to_role: to_role.0,
-            payload_map: convert_args(payload_map),
+            message_kind,
+            to_role,
+            payload_map,
         }),
-        RawEffect::CallAction { action, args } => Ok(EffectSpec::CallAction {
-            action: action.0,
-            args: convert_args(args),
-        }),
+        RawEffect::CallAction { action, args } => Ok(EffectSpec::CallAction { action, args }),
     }
 }
 
-fn convert_effort(effort: &str) -> EffortLevel {
-    match effort {
-        "low" => EffortLevel::Low,
-        "high" => EffortLevel::High,
-        _ => EffortLevel::Medium,
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::{RawChildrenCondition, RawEffect, RawViewPolicy};
+    use crate::protocol::lib::schema::decode_type_schema;
+    use crate::protocol::lib::spec::{AckDecl, EffortLevel};
+    use serde_json::from_str;
 
-fn convert_seat_binding(raw: RawSeatBinding) -> SeatBinding {
-    SeatBinding {
-        provider: raw.provider,
-        model: raw.model,
-        effort: convert_effort(&raw.effort),
-        fallback: raw.fallback.map(|fb| FallbackSeatBinding {
-            provider: fb.provider,
-            model: fb.model,
-            effort: convert_effort(&fb.effort),
-        }),
+    #[test]
+    fn closed_wire_enums_and_schema_reject_invalid_values() {
+        assert!(from_str::<RawViewPolicy>(r#"{"view":"x"}"#).is_err());
+        assert!(from_str::<EffortLevel>(r#""x""#).is_err());
+        assert!(from_str::<AckDecl>(r#"{"kind":"x"}"#).is_err());
+        assert!(from_str::<AckDecl>(r#"{"kind":"none","x":1}"#).is_err());
+        assert!(from_str::<RawChildrenCondition>(r#""x""#).is_err());
+        let e = r#"{"kind":"record-data","mode":"x","targetField":"a","fromAnswerField":"b"}"#;
+        assert!(from_str::<RawEffect>(e).is_err());
+        let bad = |s| assert!(decode_type_schema(&from_str(s).unwrap()).is_err());
+        bad(r#"{"kind":"ref","target":"x"}"#);
+        bad(r#"{"kind":"array","item":{"kind":"string"},"minItems":1}"#);
+        bad(r#"{"kind":"array","item":{"kind":"string"},"unique":true}"#);
     }
 }

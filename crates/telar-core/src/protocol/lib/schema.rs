@@ -1,11 +1,16 @@
 use super::ids::SchemaName;
-use super::json_schema::JsonInteger;
+use super::json_schema::{JsonInteger, join_path as join};
 use core::fmt;
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type DataMap = BTreeMap<String, Value>;
+
+#[must_use]
+pub fn data_map_to_value(data: &DataMap) -> Value {
+    Value::Object(data.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LiteralValue {
@@ -165,7 +170,7 @@ enum RawTypeSchema {
         variants: BTreeMap<String, Self>,
     },
     Ref {
-        schema: String,
+        schema: SchemaName,
     },
 }
 
@@ -177,7 +182,7 @@ struct RawFieldSchema {
     optional: bool,
 }
 
-pub fn decode_type_schema(value: &Value) -> Result<TypeSchema, String> {
+pub(super) fn decode_type_schema(value: &Value) -> Result<TypeSchema, String> {
     let raw: RawTypeSchema =
         serde_json::from_value(value.clone()).map_err(|err| err.to_string())?;
     convert_raw_schema(raw)
@@ -227,9 +232,7 @@ fn convert_raw_schema(raw: RawTypeSchema) -> Result<TypeSchema, String> {
             }
             Ok(TypeSchema::Union { tag, variants: out })
         }
-        RawTypeSchema::Ref { schema } => SchemaName::new(schema)
-            .map(TypeSchema::Ref)
-            .map_err(|e| e.to_string()),
+        RawTypeSchema::Ref { schema } => Ok(TypeSchema::Ref(schema)),
     }
 }
 
@@ -249,7 +252,9 @@ fn convert_literal(value: Value) -> Result<TypeSchema, String> {
 }
 
 #[must_use]
-pub fn find_schema_ref_issues(schemas: &BTreeMap<SchemaName, TypeSchema>) -> Vec<ValueError> {
+pub(super) fn find_schema_ref_issues(
+    schemas: &BTreeMap<SchemaName, TypeSchema>,
+) -> Vec<ValueError> {
     let mut errors = Vec::new();
     for (name, schema) in schemas {
         let mut refs = Vec::new();
@@ -337,13 +342,9 @@ pub fn validate_data_map(
     schemas: &BTreeMap<SchemaName, TypeSchema>,
     validators: &ValidatorRegistry,
 ) -> Vec<ValueError> {
-    let mut map = Map::new();
-    for (k, v) in data {
-        map.insert(k.clone(), v.clone());
-    }
     validate_value(
         &TypeSchema::Ref(schema_name.clone()),
-        &Value::Object(map),
+        &data_map_to_value(data),
         schemas,
         validators,
     )
@@ -369,14 +370,6 @@ pub fn validate_value(
 struct ValCtx<'a> {
     schemas: &'a BTreeMap<SchemaName, TypeSchema>,
     validators: &'a ValidatorRegistry,
-}
-
-fn join(base: &str, seg: &str) -> String {
-    if base.is_empty() {
-        seg.to_owned()
-    } else {
-        format!("{base}.{seg}")
-    }
 }
 
 fn check_val(

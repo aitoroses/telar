@@ -1,4 +1,4 @@
-use crate::protocol::is_non_empty_id;
+use crate::protocol::CaseId;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -85,7 +85,7 @@ pub struct AllowedCommand {
 impl AllowedCommand {
     pub fn new(executable: impl Into<String>, args: Vec<String>) -> Result<Self, CommandError> {
         let executable = executable.into();
-        if !is_non_empty_id(&executable) {
+        if !CaseId::is_valid_non_empty(&executable) {
             return Err(CommandError::InvalidExecutable { value: executable });
         }
         Ok(Self { executable, args })
