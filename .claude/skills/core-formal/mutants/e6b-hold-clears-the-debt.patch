@@ -1,0 +1,21 @@
+expect: bound debt is payable violated: Hold left the debt
+bug: answering Hold no longer clears the pending bound, so the case keeps owing the debt
+
+diff --git a/crates/telar-core/src/case/lib/steps.rs b/crates/telar-core/src/case/lib/steps.rs
+index f43f62d..069d08d 100644
+--- a/crates/telar-core/src/case/lib/steps.rs
++++ b/crates/telar-core/src/case/lib/steps.rs
+@@ -280,12 +280,12 @@ pub(super) fn apply_bound_resolved(
+             "bound-resolved disagrees with pending bound or causal answer",
+         ));
+     }
+-    rec.pending_bound = None;
+     match resolution {
+         BoundResolutionKind::Hold => {
+             rec.locked_bounds.insert(bound.clone());
+         }
+         BoundResolutionKind::Abort => {
++            rec.pending_bound = None;
+             queue_abort_tree(table, case_id, note);
+         }
+     }
