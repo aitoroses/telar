@@ -3,6 +3,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::fs;
     use std::path::Path;
     use std::rc::Rc;
     use telar_core::case::replay_from_store;
@@ -180,6 +181,47 @@ mod tests {
             RunOptions::in_memory(ValidatorRegistry::new()).with_plugins(Some(&bad_plugins)),
         );
         assert!(matches!(out, ScenarioOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn a_plugin_filling_the_send_hook_and_a_check_starts_once() {
+        let dir = scratch("t6a-send-hook-shared").unwrap();
+        let canary = dir.join("launches.log");
+        let delivered = json!({
+            "scope": "step",
+            "contains": [{ "kind": "message-delivered", "seat_id": "$l", "attempt": 1 }]
+        });
+        let mut scen = hook_scenario("guild.send", "hello", &delivered);
+        scen["spec"]["checks"] = json!({ "vote": { "input": "d", "evaluator": "guild.majority" } });
+        let need = json!({ "kind": "check", "check": "vote", "args": {} });
+        scen["spec"]["protocols"]["p"]["steps"][0]["needs"]
+            .as_array_mut()
+            .unwrap()
+            .push(need);
+        scen["steps"].as_array_mut().unwrap().push(json!({
+            "input": { "kind": "answer", "case": "$c", "seat": "$l", "payload": { "text": "x" } },
+            "expect": { "states": { "$c": "done" } }
+        }));
+        let script = format!(
+            concat!(
+                "echo x >> '{}';",
+                r#"echo '{{"type":"declare","v":1,"name":"both","fills":["hook:guild.send","check:guild.majority"]}}';"#,
+                r#"while IFS= read -r line; do id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'); "#,
+                r#"case "$line" in *hook:guild.send*) v='{{"allow":true}}';; *) v='{{"holds":true,"evidence":"seen"}}';; esac; "#,
+                r#"echo "{{\"type\":\"answer\",\"id\":\"$id\",\"value\":$v}}"; done"#
+            ),
+            canary.display()
+        );
+        let loaded = load_scenario_from_str(&scen.to_string(), None, "").unwrap();
+        let (power, cmds) = sh_plugin(&script);
+        let plugins = PluginSet::new(&power, cmds);
+        let outcome = run_loaded_scenario(
+            &loaded,
+            RunOptions::in_memory(ValidatorRegistry::new()).with_plugins(Some(&plugins)),
+        );
+        assert_eq!(outcome, ScenarioOutcome::Passed { steps_run: 5 });
+        let launches = fs::read_to_string(&canary).unwrap();
+        assert_eq!(launches.lines().count(), 1, "{launches}");
     }
 
     #[test]
