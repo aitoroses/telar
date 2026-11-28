@@ -188,13 +188,18 @@ mod tests {
         let reply = || dm(&[("text", "\"ok\"")]);
         let refused = eng.open_case(&proto(), data("1")).unwrap().case_id;
         let before = eng.store().read_all().unwrap().len();
-        let err = eng.submit_answer(&refused, &seat, reply()).unwrap_err();
+        let err = eng
+            .admit_answer(&refused, &seat, &reply())
+            .and_then(|admitted| eng.submit_answer(&seat, admitted))
+            .unwrap_err();
         assert_eq!(err.code(), "UNSATISFIED_NEED");
         assert_eq!(eng.store().read_all().unwrap().len(), before);
         assert_eq!(eng.debts(&refused).len(), 1);
 
         let accepted = eng.open_case(&proto(), data("5")).unwrap().case_id;
-        eng.submit_answer(&accepted, &seat, reply()).unwrap();
+        eng.admit_answer(&accepted, &seat, &reply())
+            .and_then(|admitted| eng.submit_answer(&seat, admitted))
+            .unwrap();
         assert_eq!(eng.snapshot(&accepted).unwrap().state().as_str(), "left");
         assert_eq!(computed(&eng), 1);
         assert_eq!(replay(&eng).cases(), &eng.snapshots());

@@ -17,11 +17,38 @@ pub enum DebtReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenDebt {
-    pub case_id: CaseId,
-    pub role: RoleName,
-    pub shape: AnswerShape,
-    pub variants: Option<Vec<String>>,
-    pub reason: Option<DebtReason>,
+    pub(in crate::case) case_id: CaseId,
+    pub(in crate::case) role: RoleName,
+    pub(in crate::case) shape: AnswerShape,
+    pub(in crate::case) variants: Option<Vec<String>>,
+    pub(in crate::case) reason: Option<DebtReason>,
+}
+
+impl OpenDebt {
+    #[must_use]
+    pub const fn case_id(&self) -> &CaseId {
+        &self.case_id
+    }
+
+    #[must_use]
+    pub const fn role(&self) -> &RoleName {
+        &self.role
+    }
+
+    #[must_use]
+    pub const fn shape(&self) -> &AnswerShape {
+        &self.shape
+    }
+
+    #[must_use]
+    pub fn variants(&self) -> Option<&[String]> {
+        self.variants.as_deref()
+    }
+
+    #[must_use]
+    pub const fn reason(&self) -> Option<&DebtReason> {
+        self.reason.as_ref()
+    }
 }
 
 enum ReachableRole {

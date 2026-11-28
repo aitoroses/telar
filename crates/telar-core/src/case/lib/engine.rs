@@ -1,6 +1,7 @@
+use super::answer::AdmittedAnswer;
 use super::computed::{BatchEvaluator, Decision, Memo, RecordedPlugins, Selector, select_step};
 use super::effects::{OpenDataProblem, PendingEffect, admit_external_open_data};
-use super::engine_ops::{run_send_message, run_submit_answer};
+use super::engine_ops::{run_admit_answer, run_send_message, run_submit_answer};
 use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use super::reducer::has_open_children;
 use super::{
@@ -9,8 +10,8 @@ use super::{
     replay_from_store_with, validate_check_observation,
 };
 use crate::protocol::{
-    BoundLimit, CaseId, CasesSpec, CheckId, CheckKind, DataMap, InstallationSpec, JsonInteger,
-    MessageKindName, NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName,
+    BoundLimit, CaseId, CasesSpec, CheckId, CheckKind, DataMap, FieldProblems, InstallationSpec,
+    JsonInteger, MessageKindName, NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName,
     ValidatorRegistry,
 };
 use crate::seat::{
@@ -104,8 +105,8 @@ pub enum EngineError {
     SeatNotEligible { seat_id: String, case_id: String },
     #[error("unknown role: {role}")]
     UnknownRole { role: String },
-    #[error("invalid answer shape: {reason}")]
-    InvalidAnswerShape { reason: String },
+    #[error("invalid answer shape: {problems}")]
+    InvalidAnswerShape { problems: FieldProblems },
     #[error("wrong role: {role}")]
     WrongRole { role: String },
     #[error("seat {seat_id} does not hold the seat label {key} this answer needs")]
@@ -248,6 +249,7 @@ pub struct Engine<S: TrailStore, C: Clock> {
     next_seat: u64,
     next_batch: u64,
     next_fact: u64,
+    rehearsing: bool,
 }
 
 impl<S: TrailStore, C: Clock> Engine<S, C> {
@@ -277,6 +279,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             next_seat: 1,
             next_batch: 1,
             next_fact: 1,
+            rehearsing: false,
         })
     }
 
@@ -687,13 +690,37 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.commit_batch(staged)
     }
 
-    pub fn submit_answer(
-        &mut self,
+    pub fn admit_answer(
+        &self,
         case_id: &CaseId,
         seat_id: &SeatId,
-        payload: DataMap,
+        payload: &DataMap,
+    ) -> Result<AdmittedAnswer, EngineError> {
+        run_admit_answer(self, case_id, seat_id, payload)
+    }
+
+    pub fn submit_answer(
+        &mut self,
+        seat_id: &SeatId,
+        admitted: AdmittedAnswer,
     ) -> Result<Vec<Entry>, EngineError> {
-        run_submit_answer(self, case_id, seat_id, payload)
+        run_submit_answer(self, seat_id, admitted)
+    }
+
+    pub fn rehearse_answer(
+        &mut self,
+        seat_id: &SeatId,
+        admitted: AdmittedAnswer,
+    ) -> Result<Vec<Entry>, EngineError> {
+        self.rehearsing = true;
+        let staged = run_submit_answer(self, seat_id, admitted);
+        self.rehearsing = false;
+        staged
+    }
+
+    #[must_use]
+    pub const fn spec(&self) -> &InstallationSpec {
+        &self.spec
     }
 
     pub fn send_message(&mut self, req: SendMessageRequest) -> Result<Vec<Entry>, EngineError> {
@@ -958,6 +985,9 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                 seams,
             )
         })?;
+        if self.rehearsing {
+            return Ok(staged.entries);
+        }
         let seqs = self.store.append_batch(&staged.entries)?;
         let committed = staged
             .entries

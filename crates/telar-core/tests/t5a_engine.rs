@@ -184,7 +184,9 @@ mod tests {
         sid: &SeatId,
         p: &[(&str, &str)],
     ) {
-        eng.submit_answer(cid, sid, str_dm(p)).unwrap();
+        eng.admit_answer(cid, sid, &str_dm(p))
+            .and_then(|admitted| eng.submit_answer(sid, admitted))
+            .unwrap();
     }
 
     fn ans_err(
@@ -193,7 +195,10 @@ mod tests {
         sid: &SeatId,
         p: &[(&str, &str)],
     ) -> &'static str {
-        eng.submit_answer(cid, sid, str_dm(p)).unwrap_err().code()
+        eng.admit_answer(cid, sid, &str_dm(p))
+            .and_then(|admitted| eng.submit_answer(sid, admitted))
+            .unwrap_err()
+            .code()
     }
 
     fn seat(eng: &mut Engine<TestStore, ManualClock>, role: &str, binding: SeatBinding) -> SeatId {
@@ -261,10 +266,10 @@ mod tests {
         assert_eq!(ans_err(&mut eng, &c1, &s_cos, &spend), "UNAUTHORIZED_CLASS");
         ans(&mut eng, &c1, &s_cos, &ask_m);
         let debts = eng.debts(&c1);
-        let owner_debt = debts.iter().find(|d| d.role.as_str() == "owner").unwrap();
-        assert_eq!(owner_debt.shape.as_str(), "wait-ans");
+        let owner_debt = debts.iter().find(|d| d.role().as_str() == "owner").unwrap();
+        assert_eq!(owner_debt.shape().as_str(), "wait-ans");
         assert_eq!(
-            owner_debt.variants.as_deref(),
+            owner_debt.variants(),
             Some(&["ResolveDecision".to_owned(), "UserReply".to_owned()][..])
         );
         assert_eq!(
@@ -321,7 +326,7 @@ mod tests {
             ans_err(&mut eng, &c1, &s_cos, &[("reason", "more")]),
             "BOUND_REACHED"
         );
-        assert_eq!(eng.debts(&c1)[0].shape, AnswerShape::bound_resolution());
+        assert_eq!(eng.debts(&c1)[0].shape(), &AnswerShape::bound_resolution());
         let hold = [("_tag", "Hold"), ("rationale", "wait child")];
         let esc_ans = [("_tag", "Escalate"), ("area", "beta")];
         ans(&mut eng, &c1, &s_cos, &hold);
@@ -392,9 +397,12 @@ mod tests {
         eng: &mut Engine<TestStore, ManualClock>,
         cid: &CaseId,
         sid: &SeatId,
-        p: DataMap,
+        p: &DataMap,
     ) -> (&'static str, String) {
-        let e = eng.submit_answer(cid, sid, p).unwrap_err();
+        let e = eng
+            .admit_answer(cid, sid, p)
+            .and_then(|admitted| eng.submit_answer(sid, admitted))
+            .unwrap_err();
         (e.code(), e.to_string())
     }
 
@@ -498,7 +506,7 @@ mod tests {
             ValidatorRegistry::new(),
         );
         let (c, s) = open_and_seat(&mut eng, "w");
-        let (code, msg) = ans_res(&mut eng, &c, &s, str_dm(&[("kind", "Abort")]));
+        let (code, msg) = ans_res(&mut eng, &c, &s, &str_dm(&[("kind", "Abort")]));
         assert!(code == "INVALID_ANSWER_SHAPE" && msg.contains("kind"));
         ans(&mut eng, &c, &s, &[("kind", "Hold"), ("note", "ok")]);
         assert_eq!(eng.snapshot(&c).unwrap().phase(), CasePhase::Closed);
@@ -518,7 +526,7 @@ mod tests {
         let hold = [("_tag", "Hold"), ("rationale", "ok")];
         assert_eq!(send_ping(&mut eng, &c, &s), None);
         assert_eq!(send_ping(&mut eng, &c, &s), Some("BOUND_REACHED"));
-        assert_eq!(eng.debts(&c)[0].shape, AnswerShape::bound_resolution());
+        assert_eq!(eng.debts(&c)[0].shape(), &AnswerShape::bound_resolution());
         ans(&mut eng, &c, &s, &hold);
         ans(&mut eng, &c, &s, &[]);
         assert_eq!(eng.snapshot(&c).unwrap().phase(), CasePhase::Closed);
@@ -581,14 +589,14 @@ mod tests {
             &mut eng,
             &c,
             &s,
-            dm(&[("note", "2"), ("nested", r#"{"ok":true}"#)]),
+            &dm(&[("note", "2"), ("nested", r#"{"ok":true}"#)]),
         );
         assert!(k1 == "INVALID_ANSWER_SHAPE" && m1.contains("note"));
         let (k2, m2) = ans_res(
             &mut eng,
             &c,
             &s,
-            dm(&[("note", r#""ok""#), ("nested", r#"{"ok":false}"#)]),
+            &dm(&[("note", r#""ok""#), ("nested", r#"{"ok":false}"#)]),
         );
         assert!(
             k2 == "INVALID_ANSWER_SHAPE"
