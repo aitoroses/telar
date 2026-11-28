@@ -62,7 +62,8 @@ mod tests {
         seat: &SeatId,
         pairs: &[(&str, Value)],
     ) -> Result<Vec<Entry>, EngineError> {
-        eng.submit_answer(cid, seat, data(pairs))
+        eng.admit_answer(cid, seat, &data(pairs))
+            .and_then(|admitted| eng.submit_answer(seat, admitted))
     }
 
     fn reopen(
@@ -188,7 +189,7 @@ mod tests {
         let cid = open_outcome(&mut eng, "h0");
         let has_esc = |e: &Eng| {
             e.debts(&cid).iter().any(|d| {
-                d.variants
+                d.variants()
                     .as_ref()
                     .is_some_and(|vs| vs.iter().any(|v| v == "LoopEscalation"))
             })
@@ -232,8 +233,8 @@ mod tests {
         );
         let live_debts = eng.debts(&cid);
         assert_eq!(live_debts.len(), 1);
-        assert!(!live_debts[0].shape.is_bound_resolution());
-        let vars = live_debts[0].variants.as_ref().unwrap();
+        assert!(!live_debts[0].shape().is_bound_resolution());
+        let vars = live_debts[0].variants().unwrap();
         assert!(vars.iter().any(|v| v == "LoopEscalation") && !vars.iter().any(|v| v == "Reopen"));
         let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
         assert_eq!(replayed.debts(&cid), live_debts.as_slice());
@@ -253,8 +254,8 @@ mod tests {
         let over = ans(&mut eng, &unlinked, &lead, &[("_tag", json!("Ping"))]);
         assert!(matches!(over, Err(EngineError::BoundReached { .. })));
         assert_eq!(
-            eng.debts(&unlinked)[0].shape,
-            AnswerShape::bound_resolution()
+            eng.debts(&unlinked)[0].shape(),
+            &AnswerShape::bound_resolution()
         );
         replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
     }
@@ -288,11 +289,11 @@ mod tests {
         let lead_debt = eng
             .debts(&cid)
             .into_iter()
-            .find(|d| d.role.as_str() == "lead")
+            .find(|d| d.role().as_str() == "lead")
             .unwrap();
         assert!(
             lead_debt
-                .variants
+                .variants()
                 .unwrap()
                 .iter()
                 .any(|v| v == "LoopEscalation")
@@ -370,7 +371,7 @@ mod tests {
         assert_eq!(replayed.cases()[&cid].phase(), CasePhase::Open);
         let debts = replayed.debts(&cid);
         assert_eq!(debts.len(), 1);
-        assert!(!debts[0].shape.is_bound_resolution());
+        assert!(!debts[0].shape().is_bound_resolution());
     }
 
     #[test]
@@ -389,7 +390,7 @@ mod tests {
             reopen(&mut eng, &cid, &lead, h).unwrap();
         }
         reopen(&mut eng, &cid, &lead, "h3").unwrap_err();
-        assert_eq!(eng.debts(&cid)[0].shape, AnswerShape::bound_resolution());
+        assert_eq!(eng.debts(&cid)[0].shape(), &AnswerShape::bound_resolution());
         let hold = [("_tag", json!("Hold")), ("rationale", json!("stuck"))];
         ans(&mut eng, &cid, &lead, &hold).unwrap();
         replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();

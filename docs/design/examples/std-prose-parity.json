@@ -15,6 +15,10 @@
     {
       "name": "short-alphanumeric-tokens",
       "value": "Release v2 and utf8 encoding passed in eu1."
+    },
+    {
+      "name": "colon-after-a-word",
+      "value": "Note: retry at 10:30 with key:value pairs."
     }
   ],
   "invalid": [
@@ -65,6 +69,12 @@
       "value": "Details live at https://github.com/org/repo/pull/42.",
       "token": "https://github.com/org/repo/pull/42",
       "fix": "put \"https://github.com/org/repo/pull/42\" in evidence as a typed ref { kind, id, title } and name it by its title"
+    },
+    {
+      "name": "bare-mailto-url",
+      "value": "Email mailto:build@example.org for status.",
+      "token": "mailto:build@example.org",
+      "fix": "put \"mailto:build@example.org\" in evidence as a typed ref { kind, id, title } and name it by its title"
     }
   ]
 }
