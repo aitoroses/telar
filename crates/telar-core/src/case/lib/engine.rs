@@ -466,11 +466,16 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             provenance,
             Fact::ExtensionObserved(observation.clone()),
         )?;
-        let entry = self.commit_batch(staged)?.pop().ok_or_else(|| {
-            EngineError::Store(StoreError::Backend {
-                message: String::from("extension observation commit returned no entry"),
-            })
-        })?;
+        let own = staged.entries.len().saturating_sub(1);
+        let entry = self
+            .commit_batch(staged)?
+            .into_iter()
+            .nth(own)
+            .ok_or_else(|| {
+                EngineError::Store(StoreError::Backend {
+                    message: String::from("extension observation commit returned no entry"),
+                })
+            })?;
         self.reducer
             .apply_extension_observation(&spec_hash, observation)?;
         Ok(entry)
@@ -535,7 +540,6 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             tracks_delivery: true,
         };
         self.stage(&mut staged, "open", fact)?;
-        self.advance_ready_steps(&mut staged)?;
         let entries = self.commit_batch(staged)?;
         Ok(OpenedCase { case_id, entries })
     }
@@ -714,7 +718,6 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             };
             self.stage(&mut staged, "world-event:check", fact)?;
         }
-        self.advance_ready_steps(&mut staged)?;
         self.commit_batch(staged)
     }
 
@@ -769,8 +772,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             });
         }
         let mut staged = self.begin_batch()?;
-        self.stage_cascading_cancel(&mut staged, case_id, &reason)?;
-        self.advance_ready_steps(&mut staged)?;
+        self.stager()
+            .stage_cascading_cancel(&mut staged, case_id, &reason)?;
         self.commit_batch(staged)
     }
 
@@ -872,7 +875,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         Ok(staged)
     }
 
-    fn stager(&mut self) -> Stager<'_> {
+    pub(super) fn stager(&mut self) -> Stager<'_> {
         Stager {
             cases: &self.cases,
             artifacts: self.reducer.artifacts(),
@@ -882,6 +885,67 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         }
     }
 
+    fn find_listening_cases(&self, check: &CheckId, args: &DataMap) -> Vec<CaseId> {
+        let mut ids = Vec::new();
+        for (id, rec) in &self.reducer.table().cases {
+            if rec.snapshot.phase() != CasePhase::Open {
+                continue;
+            }
+            if let Some(proto) = self
+                .reducer
+                .artifacts()
+                .get(rec.snapshot.spec_version())
+                .and_then(|spec| spec.protocols().get(rec.snapshot.protocol()))
+                && case_listens_for_check(proto, rec, check, args)
+            {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
+
+    pub(super) fn stage(
+        &mut self,
+        staged: &mut StagedBatch,
+        method: &str,
+        fact: Fact,
+    ) -> Result<(), EngineError> {
+        self.stager().stage(staged, method, fact)
+    }
+
+    pub(super) fn commit_batch(
+        &mut self,
+        mut staged: StagedBatch,
+    ) -> Result<Vec<Entry>, EngineError> {
+        self.stager().stage_cascade_and_deliveries(&mut staged)?;
+        if self.rehearsing {
+            return Ok(staged.entries);
+        }
+        let seqs = self.store.append_batch(&staged.entries)?;
+        let committed = staged
+            .entries
+            .into_iter()
+            .zip(seqs)
+            .map(|(e, s)| e.with_seq(s))
+            .collect();
+        self.reducer.replace_table(staged.table);
+        self.next_case = staged.next_case;
+        self.next_batch = self.next_batch.saturating_add(1);
+        self.next_fact = staged.next_fact;
+        self.next_hook_step = staged.next_hook_step;
+        Ok(committed)
+    }
+}
+
+pub(super) struct Stager<'a> {
+    pub(super) cases: &'a CasesSpec,
+    pub(super) artifacts: &'a BTreeMap<CasesHash, CasesSpec>,
+    pub(super) validators: &'a ValidatorRegistry,
+    pub(super) evaluators: &'a mut dyn CheckEvaluator,
+    pub(super) gate: Option<&'a mut HookGate>,
+}
+
+impl<'a> Stager<'a> {
     pub(super) fn stage_cascading_cancel(
         &mut self,
         staged: &mut StagedBatch,
@@ -924,7 +988,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         staged: &mut StagedBatch,
     ) -> Result<(), EngineError> {
         while let Some(effect) = staged.table.pending_effects.front().cloned() {
-            let (method, fact) = pending_effect_to_fact(effect, &mut staged.next_case, &self.cases);
+            let (method, fact) = pending_effect_to_fact(effect, &mut staged.next_case, self.cases);
             self.stage(staged, method, fact)?;
         }
         Ok(())
@@ -971,29 +1035,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         Ok(())
     }
 
-    fn find_listening_cases(&self, check: &CheckId, args: &DataMap) -> Vec<CaseId> {
-        let mut ids = Vec::new();
-        for (id, rec) in &self.reducer.table().cases {
-            if rec.snapshot.phase() != CasePhase::Open {
-                continue;
-            }
-            if let Some(proto) = self
-                .reducer
-                .artifacts()
-                .get(rec.snapshot.spec_version())
-                .and_then(|spec| spec.protocols().get(rec.snapshot.protocol()))
-                && case_listens_for_check(proto, rec, check, args)
-            {
-                ids.push(id.clone());
-            }
-        }
-        ids
-    }
-
-    pub(super) fn advance_ready_steps(
-        &mut self,
-        staged: &mut StagedBatch,
-    ) -> Result<(), EngineError> {
+    fn advance_ready_steps(&mut self, staged: &mut StagedBatch) -> Result<(), EngineError> {
         let mut iterations = 0_usize;
         while let Some(next) = self.find_next_step(staged)? {
             iterations = iterations.saturating_add(1);
@@ -1014,7 +1056,10 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         Ok(())
     }
 
-    fn find_next_step(&self, staged: &mut StagedBatch) -> Result<Option<NextStep>, EngineError> {
+    fn find_next_step(
+        &mut self,
+        staged: &mut StagedBatch,
+    ) -> Result<Option<NextStep>, EngineError> {
         let ids: Vec<CaseId> = staged.table.batch_touched.iter().cloned().collect();
         for case_id in &ids {
             if let Some(next) = self.next_step_for(staged, case_id)? {
@@ -1025,15 +1070,16 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     fn decide(
-        &self,
+        &mut self,
         staged: &mut StagedBatch,
         case_id: &CaseId,
-    ) -> Result<Option<Decided<'_>>, EngineError> {
+    ) -> Result<Option<Decided<'a>>, EngineError> {
+        let artifacts = self.artifacts;
         let Some(rec) = staged.table.cases.get(case_id) else {
             return Ok(None);
         };
         let snap = &rec.snapshot;
-        let Some(spec) = self.reducer.artifacts().get(snap.spec_version()) else {
+        let Some(spec) = artifacts.get(snap.spec_version()) else {
             return Ok(None);
         };
         let Some(proto) = spec.protocols().get(snap.protocol()) else {
@@ -1047,7 +1093,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     fn next_step_for(
-        &self,
+        &mut self,
         staged: &mut StagedBatch,
         case_id: &CaseId,
     ) -> Result<Option<NextStep>, EngineError> {
@@ -1082,28 +1128,23 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         Ok(())
     }
 
-    pub(super) fn stage(
+    fn with_selector<R>(&mut self, memo: &mut Memo, f: impl FnOnce(&mut Selector<'_>) -> R) -> R {
+        let mut batch = BatchEvaluator::new(&mut *self.evaluators, memo);
+        f(&mut Selector {
+            validators: self.validators,
+            evaluators: &mut batch,
+        })
+    }
+
+    pub(super) fn stage_cascade_and_deliveries(
         &mut self,
         staged: &mut StagedBatch,
-        method: &str,
-        fact: Fact,
     ) -> Result<(), EngineError> {
-        self.stager().stage(staged, method, fact)
-    }
-
-    fn drain_pending_deliveries(&mut self, staged: &mut StagedBatch) -> Result<(), EngineError> {
-        self.stager().drain_pending_deliveries(staged)
-    }
-
-    pub(super) fn commit_batch(
-        &mut self,
-        mut staged: StagedBatch,
-    ) -> Result<Vec<Entry>, EngineError> {
-        self.stage_stays(&mut staged)?;
-        self.drain_pending_deliveries(&mut staged)?;
-        let mut writer = self.stager();
-        let artifacts = writer.artifacts;
-        writer.with_recorded(&mut staged.memo, |seams| {
+        self.advance_ready_steps(staged)?;
+        self.stage_stays(staged)?;
+        self.drain_pending_deliveries(staged)?;
+        let artifacts = self.artifacts;
+        self.with_recorded(&mut staged.memo, |seams| {
             super::verify_table_batch_complete(
                 artifacts,
                 &mut staged.table,
@@ -1111,34 +1152,9 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                 seams,
             )
         })?;
-        if self.rehearsing {
-            return Ok(staged.entries);
-        }
-        let seqs = self.store.append_batch(&staged.entries)?;
-        let committed = staged
-            .entries
-            .into_iter()
-            .zip(seqs)
-            .map(|(e, s)| e.with_seq(s))
-            .collect();
-        self.reducer.replace_table(staged.table);
-        self.next_case = staged.next_case;
-        self.next_batch = self.next_batch.saturating_add(1);
-        self.next_fact = staged.next_fact;
-        self.next_hook_step = staged.next_hook_step;
-        Ok(committed)
+        Ok(())
     }
-}
 
-pub(super) struct Stager<'a> {
-    pub(super) cases: &'a CasesSpec,
-    pub(super) artifacts: &'a BTreeMap<CasesHash, CasesSpec>,
-    pub(super) validators: &'a ValidatorRegistry,
-    pub(super) evaluators: &'a mut dyn CheckEvaluator,
-    pub(super) gate: Option<&'a mut HookGate>,
-}
-
-impl Stager<'_> {
     pub(super) fn with_recorded<R>(
         &mut self,
         memo: &mut Memo,

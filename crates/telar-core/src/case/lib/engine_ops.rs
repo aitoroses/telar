@@ -321,10 +321,11 @@ fn handle_pending_bound_admitted<S: TrailStore, C: Clock>(
         },
     )?;
     match res.kind() {
-        BoundResolutionKind::Hold => engine.advance_ready_steps(&mut staged)?,
+        BoundResolutionKind::Hold => {}
         BoundResolutionKind::Abort => {
-            engine.stage_cascading_cancel(&mut staged, &case_id, res.note())?;
-            engine.advance_ready_steps(&mut staged)?;
+            engine
+                .stager()
+                .stage_cascading_cancel(&mut staged, &case_id, res.note())?;
         }
     }
     engine.commit_batch(staged)
@@ -558,7 +559,6 @@ fn commit_answer_step<S: TrailStore, C: Clock>(
         )?;
     }
     stage_step_and_close(engine, &mut staged, case_id, (proto, step), visit)?;
-    engine.advance_ready_steps(&mut staged)?;
     engine.commit_batch(staged)
 }
 
@@ -608,7 +608,6 @@ pub(super) fn run_send_message<S: TrailStore, C: Clock>(
     if let (Some(p), Some(step)) = (proto.as_ref(), msg_step.as_ref()) {
         stage_step_and_close(engine, &mut staged, case_id, (p, step), visit)?;
     }
-    engine.advance_ready_steps(&mut staged)?;
     engine.commit_batch(staged)
 }
 
@@ -630,9 +629,10 @@ fn stage_step_and_close<S: TrailStore, C: Clock>(
             visit,
         },
     )?;
-    engine.drain_pending_effects(staged)?;
+    let mut cascade = engine.stager();
+    cascade.drain_pending_effects(staged)?;
     if proto.is_final(&step.to) {
-        engine.close_case_and_notify(staged, case_id, step.to.clone())?;
+        cascade.close_case_and_notify(staged, case_id, step.to.clone())?;
     }
     Ok(())
 }

@@ -10,12 +10,14 @@ mod tests {
         CheckOutcome, Engine, EngineError, ReplayError, SendMessageRequest, replay_from_store_with,
     };
     use telar_core::protocol::{
-        CaseId, CheckId, DataMap, EvaluatorId, FactId, InstallationSpec, MessageKindName,
-        NamespacedName, NonEmptyString, ProtocolName, RoleName, ValidatorRegistry,
+        CaseId, CheckId, DataMap, EvaluatorId, FactId, InstallationSpec, JsonInteger,
+        MessageKindName, NamespacedName, NonEmptyString, ProtocolName, RoleName, ValidatorRegistry,
         parse_exact_json,
     };
     use telar_core::seat::{SeatBinding, SeatId};
-    use telar_core::trail::{ExtensionObservation, ExtensionPoint, Fact, InputDigest, StepIndex};
+    use telar_core::trail::{
+        ExtensionObservation, ExtensionPoint, Fact, InputDigest, StepIndex, StoredProvenance,
+    };
     use telar_core::world::{
         CheckEvaluator, Evaluation, EvaluatorError, GateError, ManualClock, SendGate, SendInput,
         SendVerdict,
@@ -84,9 +86,12 @@ mod tests {
 
     type Eng = Engine<TestStore, ManualClock>;
 
+    type Spare = Rc<RefCell<VecDeque<bool>>>;
+
     struct World {
         eng: Eng,
         plugin: Rc<Cell<usize>>,
+        spare: Spare,
         case: CaseId,
         lead: SeatId,
         writer: SeatId,
@@ -123,6 +128,7 @@ mod tests {
         World {
             eng,
             plugin,
+            spare: Rc::new(RefCell::new([false; 8].into())),
             case,
             lead,
             writer,
@@ -169,8 +175,7 @@ mod tests {
         fn reopen(&self, store: &TestStore) -> Result<Eng, EngineError> {
             let plugin: Box<dyn CheckEvaluator> = Box::new(Plugin(Rc::clone(&self.plugin)));
             let gate = |_: Option<&NamespacedName>| {
-                let deny: Box<dyn SendGate> =
-                    Box::new(Gate(Rc::new(RefCell::new([false; 8].into()))));
+                let deny: Box<dyn SendGate> = Box::new(Gate(Rc::clone(&self.spare)));
                 Ok(Some(deny))
             };
             let (artifacts, entries) = (store.artifacts.clone(), store.entries.clone());
@@ -184,6 +189,7 @@ mod tests {
             let reopened = self.reopen(self.eng.store()).unwrap();
             assert_eq!(reopened.snapshots(), self.eng.snapshots());
             assert_eq!(self.plugin.get(), calls, "replay runs no plugin");
+            assert_eq!(self.spare.borrow().len(), 8, "replay calls no live gate");
             reopened
         }
 
@@ -200,6 +206,7 @@ mod tests {
             let EngineError::Replay(reopened) = self.reopen(&store).map(drop).unwrap_err() else {
                 panic!("expected a replay error");
             };
+            assert_eq!(self.spare.borrow().len(), 8, "replay calls no live gate");
             [self.replay_only(&store).unwrap_err(), reopened]
         }
     }
@@ -573,5 +580,144 @@ mod tests {
         assert_eq!(kinds(&w.tick(100_000)), ["clock-advanced"]);
         assert_eq!(kinds(&w.read(&once).unwrap()), ["message-read"]);
         silent_after(w.replays());
+    }
+
+    fn overdue(host_message: Option<&str>) -> (World, usize) {
+        let mut w = world(&[], 2);
+        w.message("brief");
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        let batch = match host_message {
+            Some(kind) => w.send(kind),
+            None => w.eng.advance_clock().unwrap(),
+        };
+        let start = w.eng.store().entries.len().saturating_sub(batch.len());
+        let hook = (batch.iter())
+            .position(|e| matches!(e.fact(), Fact::ExtensionObserved(_)))
+            .unwrap();
+        (w, start.saturating_add(hook))
+    }
+
+    fn reshape(entry: &mut StoredEntry, edit: impl FnOnce(&mut Value)) {
+        let mut payload: Value = serde_json::from_str(&entry.payload.to_json_string()).unwrap();
+        edit(&mut payload);
+        entry.payload = parse_exact_json(&payload.to_string()).unwrap();
+    }
+
+    type Tamper = (&'static str, fn(&mut Vec<StoredEntry>, usize), &'static str);
+
+    fn tampers() -> [Tamper; 4] {
+        [
+            ("removed", |e, at| drop(e.remove(at)), "recorded"),
+            (
+                "digest",
+                |e, at| reshape(&mut e[at], |p| p["input_digest"] = json!("a".repeat(64))),
+                "digest differs",
+            ),
+            (
+                "foreign hook",
+                |e, at| {
+                    reshape(&mut e[at], |p| {
+                        p["point"] = json!("hook:guild.other");
+                        p["extensions"] = json!({"guild.other": {"allow": true}});
+                    });
+                },
+                "unexpected send hook observation",
+            ),
+            (
+                "unparsable verdict",
+                |e, at| {
+                    reshape(&mut e[at], |p| {
+                        p["extensions"]["guild.send"] = json!({"allow": "yes"});
+                    });
+                },
+                "allow",
+            ),
+        ]
+    }
+
+    fn assert_lockstep((w, hook): (World, usize), (tamper, apply, cause): Tamper) {
+        for err in w.fails(|e| apply(e, hook)) {
+            let ReplayError::InvalidDelivery { reason, .. } = &err else {
+                panic!("{tamper}: {err:?}");
+            };
+            assert!(reason.contains(cause), "{tamper}: {reason}");
+        }
+    }
+
+    #[test]
+    fn recorded_gate_is_lockstep_on_both_replay_paths() {
+        for host_message in [None, Some("quiet")] {
+            for tamper in tampers() {
+                assert_lockstep(overdue(host_message), tamper);
+            }
+        }
+    }
+
+    fn fixture_store(raw: &str) -> TestStore {
+        let v: Value = serde_json::from_str(raw).unwrap();
+        let text = |e: &Value, k: &str| e[k].as_str().unwrap().to_owned();
+        let int = |n: &Value| {
+            let exact = parse_exact_json(&n.to_string()).unwrap();
+            JsonInteger::from_exact(&exact).unwrap().as_i64()
+        };
+        let artifact = |a: &Value| StoredSpecArtifact {
+            cases_hash: text(a, "cases_hash"),
+            canonical_json: text(a, "canonical_json"),
+            stored_at_ms: int(&a["stored_at_ms"]),
+        };
+        let entry = |e: &Value| StoredEntry {
+            seq: u64::try_from(int(&e["seq"])).ok(),
+            batch_id: text(e, "batch_id"),
+            id: text(e, "id"),
+            at_ms: int(&e["at_ms"]),
+            spec_version: text(e, "spec_version"),
+            case_id: e["case_id"].as_str().map(str::to_owned),
+            provenance: StoredProvenance {
+                source: text(&e["provenance"], "source"),
+                r#ref: e["provenance"]["ref"].as_str().map(str::to_owned),
+                method: text(&e["provenance"], "method"),
+            },
+            kind: text(e, "kind"),
+            payload: parse_exact_json(&e["payload"].to_string()).unwrap(),
+        };
+        TestStore {
+            artifacts: v["artifacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(artifact)
+                .collect(),
+            entries: v["entries"].as_array().unwrap().iter().map(entry).collect(),
+        }
+    }
+
+    #[test]
+    fn t9a_2b2_trail_reopens_on_both_paths() {
+        let raw = include_str!("fixtures/t9a-2b2-trail.json");
+        let plugin = Rc::new(Cell::new(0));
+        let spare: Spare = Rc::new(RefCell::new([false; 8].into()));
+        let none = &ValidatorRegistry::new();
+        let replayed =
+            replay_from_store_with(&fixture_store(raw), none, &mut Plugin(Rc::clone(&plugin)))
+                .unwrap();
+        let live = |_: Option<&NamespacedName>| {
+            let gate: Box<dyn SendGate> = Box::new(Gate(Rc::clone(&spare)));
+            Ok(Some(gate))
+        };
+        let seams: Box<dyn CheckEvaluator> = Box::new(Plugin(Rc::clone(&plugin)));
+        let mut eng = Engine::open_existing(
+            fixture_store(raw),
+            at(7000),
+            ValidatorRegistry::new(),
+            (seams, live),
+        )
+        .unwrap();
+        assert_eq!(&eng.snapshots(), replayed.cases());
+        assert_eq!(eng.store().entries.len(), 45);
+        let case = |id: &str| replayed.cases()[&CaseId::new(id).unwrap()].phase().as_str();
+        assert_eq!((case("c-000001"), case("c-000002")), ("cancelled", "open"));
+        assert_eq!((plugin.get(), spare.borrow().len()), (0, 8));
+        assert_eq!(kinds(&eng.advance_clock().unwrap()), ["clock-advanced"]);
+        replay_from_store_with(eng.store(), none, &mut Plugin(plugin)).unwrap();
     }
 }
