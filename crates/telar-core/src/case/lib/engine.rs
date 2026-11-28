@@ -1,4 +1,5 @@
 use super::effects::{OpenDataProblem, PendingEffect, admit_external_open_data};
+use super::engine_ops::{run_send_message, run_submit_answer};
 use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use super::reducer::has_open_children;
 use super::{
@@ -7,8 +8,8 @@ use super::{
     find_enabled_step, validate_check_observation,
 };
 use crate::protocol::{
-    BoundLimit, CaseId, CheckId, DataMap, InstallationSpec, NonEmptyString, ProtocolName,
-    ProtocolSpec, RoleName, StateName, ValidatorRegistry,
+    BoundLimit, CaseId, CasesSpec, CheckId, DataMap, InstallationSpec, MessageKindName,
+    NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName, ValidatorRegistry,
 };
 use crate::seat::{
     SeatBinding, SeatError, SeatId, SeatPhase, SeatRecord, SeatView, ValidatedSeatBinding,
@@ -47,6 +48,15 @@ pub struct OpenCaseRequest {
 pub struct BoundSeat {
     pub seat_id: SeatId,
     pub entries: Vec<Entry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendMessageRequest {
+    pub case_id: CaseId,
+    pub seat_id: SeatId,
+    pub to_role: RoleName,
+    pub message_kind: MessageKindName,
+    pub payload: DataMap,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -493,6 +503,31 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.stage_cascading_cancel(&mut staged, case_id, &reason)?;
         self.advance_ready_steps(&mut staged)?;
         self.commit_batch(staged)
+    }
+
+    pub fn submit_answer(
+        &mut self,
+        case_id: &CaseId,
+        seat_id: &SeatId,
+        payload: DataMap,
+    ) -> Result<Vec<Entry>, EngineError> {
+        run_submit_answer(self, case_id, seat_id, payload)
+    }
+
+    pub fn send_message(&mut self, req: SendMessageRequest) -> Result<Vec<Entry>, EngineError> {
+        run_send_message(
+            self,
+            (&req.case_id, &req.seat_id),
+            (&req.to_role, &req.message_kind, req.payload),
+        )
+    }
+
+    pub(super) const fn spec_cases(&self) -> &CasesSpec {
+        self.spec.cases()
+    }
+
+    pub(super) const fn reducer(&self) -> &WorldReducer {
+        &self.reducer
     }
 
     pub(super) fn begin_batch(&self) -> StagedBatch {
