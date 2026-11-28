@@ -16,7 +16,7 @@ use crate::protocol::{
     StateName, StepName, sha256_hex,
 };
 use crate::seat::{SeatBinding, SeatId};
-use crate::world::{SendVerdict, TimestampMs};
+use crate::world::TimestampMs;
 use core::fmt;
 use core::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
@@ -66,24 +66,6 @@ pub struct MessageDelivery {
 }
 
 impl MessageDelivery {
-    pub(crate) fn from_verdict(
-        case_id: CaseId,
-        message: FactId,
-        seat_id: SeatId,
-        attempt: Attempt,
-        verdict: &SendVerdict,
-    ) -> Result<Self, NonEmptyString> {
-        match verdict {
-            SendVerdict::Allow => Ok(Self {
-                case_id,
-                message,
-                seat_id,
-                attempt,
-            }),
-            SendVerdict::Deny { reason } => Err(reason.clone()),
-        }
-    }
-
     pub(super) const fn from_stored(
         case_id: CaseId,
         message: FactId,
@@ -1193,18 +1175,10 @@ mod tests {
             FactId::from_counter(2),
             SeatId::from_counter(3),
         );
-        let deliv = MessageDelivery::from_verdict(
-            c.clone(),
-            m.clone(),
-            s.clone(),
-            Attempt::FIRST,
-            &SendVerdict::Allow,
-        )
-        .unwrap();
+        let deliv = MessageDelivery::from_stored(c, m, s, Attempt::FIRST);
         let deny = SendVerdict::Deny {
             reason: NonEmptyString::new("blocked").unwrap(),
         };
-        assert!(MessageDelivery::from_verdict(c, m, s, Attempt::FIRST, &deny).is_err());
         let fact = Fact::MessageDelivered(deliv);
         let stored = StoredEntry {
             seq: Some(1),
