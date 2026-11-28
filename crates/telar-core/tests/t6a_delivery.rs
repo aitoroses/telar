@@ -265,4 +265,49 @@ mod tests {
             Err(ReplayError::InvalidDelivery { .. })
         ));
     }
+
+    fn copy_store(store: &TestStore) -> TestStore {
+        TestStore {
+            artifacts: store.artifacts.clone(),
+            entries: store.entries.clone(),
+        }
+    }
+
+    #[test]
+    fn a_no_hook_trail_that_loses_its_only_delivery_fact_is_refused() {
+        let Fixture {
+            mut eng, c1, w1, ..
+        } = setup(HookMode::Absent);
+        let sent = eng.send_message(note(c1, w1, "first update")).unwrap();
+        assert!(matches!(
+            sent.last().unwrap().fact(),
+            Fact::MessageDelivered(_)
+        ));
+        replay_from_store(eng.store(), eng.validators()).unwrap();
+        let mut dropped = copy_store(eng.store());
+        dropped.entries.pop();
+        assert!(matches!(
+            replay_from_store(&dropped, eng.validators()),
+            Err(ReplayError::IncompleteBatchPendingDelivery { .. })
+        ));
+    }
+
+    #[test]
+    fn a_hooked_case_opened_without_delivery_tracking_is_refused() {
+        let Fixture { eng, .. } = setup(HookMode::Send);
+        let mut untracked = copy_store(eng.store());
+        let opened = &mut untracked.entries[0];
+        assert_eq!(opened.kind, "case-opened");
+        let ExactJson::Object(payload) = &mut opened.payload else {
+            panic!("case-opened payload is an object");
+        };
+        assert_eq!(
+            payload.remove("tracks_delivery"),
+            Some(ExactJson::Bool(true))
+        );
+        assert!(matches!(
+            replay_from_store(&untracked, eng.validators()),
+            Err(ReplayError::InvalidDelivery { .. })
+        ));
+    }
 }

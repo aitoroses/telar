@@ -10,7 +10,7 @@ use super::steps::{
 };
 use super::{
     BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase, CaseRecord, CaseSnapshot,
-    CaseTable, ReplayError, join_display, proto_for, require_pinned_case,
+    CaseTable, DeliveryRule, ReplayError, join_display, proto_for, require_pinned_case,
 };
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ExactJson, FactId, JsonInteger, MessageKindName,
@@ -77,7 +77,7 @@ pub(super) fn apply_open_t5a(
         });
     }
     let proto = proto_for(spec, protocol)?;
-    let bound_rule = open_bound_rule(proto, fact)?;
+    let rules = open_rules(spec, proto, fact)?;
     verify_open_origin(table, proto, fact, spec, validators)?;
     if let Some(pid) = parent {
         verify_and_link_parent(artifacts, table, spec, (case_id, protocol, pid), origin)?;
@@ -97,28 +97,46 @@ pub(super) fn apply_open_t5a(
     };
     table.cases.insert(
         case_id.clone(),
-        CaseRecord::new_open(snapshot, resolve_effective_bounds(proto, data), bound_rule),
+        CaseRecord::new_open(snapshot, resolve_effective_bounds(proto, data), rules),
     );
     Ok(())
 }
 
-fn open_bound_rule(proto: &ProtocolSpec, fact: &Fact) -> Result<BoundRule, ReplayError> {
+fn open_rules(
+    spec: &CasesSpec,
+    proto: &ProtocolSpec,
+    fact: &Fact,
+) -> Result<(BoundRule, DeliveryRule), ReplayError> {
     let Fact::CaseOpened {
         case_id,
         links_bounds,
+        tracks_delivery,
         ..
     } = fact
     else {
-        return Ok(BoundRule::PreT8a);
+        return Ok((BoundRule::PreT8a, DeliveryRule::PreT6a));
     };
-    match (*links_bounds, proto.links_bounds()) {
-        (true, true) => Ok(BoundRule::Linked),
-        (false, _) => Ok(BoundRule::PreT8a),
-        (true, false) => Err(ReplayError::InvalidBound {
-            case_id: case_id.as_str().to_owned(),
-            reason: String::from("links_bounds on a protocol without linked bounds"),
-        }),
-    }
+    let bound_rule = match (*links_bounds, proto.links_bounds()) {
+        (true, true) => BoundRule::Linked,
+        (false, _) => BoundRule::PreT8a,
+        (true, false) => {
+            return Err(ReplayError::InvalidBound {
+                case_id: case_id.as_str().to_owned(),
+                reason: String::from("links_bounds on a protocol without linked bounds"),
+            });
+        }
+    };
+    let delivery_rule = match (*tracks_delivery, spec.hooks().send.is_some()) {
+        (true, _) => DeliveryRule::Tracked,
+        (false, false) => DeliveryRule::PreT6a,
+        (false, true) => {
+            return Err(ReplayError::InvalidDelivery {
+                case_id: case_id.as_str().to_owned(),
+                reason: String::from("a case pinning hooks.send must track delivery"),
+            });
+        }
+    };
+    Ok((bound_rule, delivery_rule))
 }
 
 fn verify_and_link_parent(
