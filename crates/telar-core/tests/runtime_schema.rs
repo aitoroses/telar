@@ -69,58 +69,33 @@ mod tests {
 
     #[test]
     fn f11_b1_n4_exact_integer_bound_and_literal_validation() {
-        let schemas = BTreeMap::new();
-        let reg = ValidatorRegistry::new();
-        let zero = TypeSchema::Literal(LiteralValue::Number(JsonNumber::parse("0.0").unwrap()));
-        assert_eq!(validate_value(&zero, &ex("0"), &schemas, &reg), vec![]);
-        assert_eq!(validate_value(&zero, &ex("-0.0"), &schemas, &reg), vec![]);
-        assert_eq!(validate_value(&zero, &ex("1e-17"), &schemas, &reg).len(), 1);
-
-        let one = TypeSchema::Literal(LiteralValue::Number(JsonNumber::parse("1").unwrap()));
-        assert_eq!(validate_value(&one, &ex("10e-1"), &schemas, &reg), vec![]);
-        assert_eq!(
-            validate_value(&one, &ex("1.00000000000000001"), &schemas, &reg).len(),
-            1
-        );
-
-        let bounded_int = TypeSchema::Number {
+        let (schemas, reg) = (BTreeMap::new(), ValidatorRegistry::new());
+        let ok = |s: &TypeSchema, v: &str| validate_value(s, &ex(v), &schemas, &reg).is_empty();
+        let num = |s| JsonNumber::parse(s).unwrap();
+        let zero = TypeSchema::Literal(LiteralValue::Number(num("0.0")));
+        assert!(ok(&zero, "0") && ok(&zero, "-0.0") && !ok(&zero, "1e-17"));
+        let one = TypeSchema::Literal(LiteralValue::Number(num("1")));
+        assert!(ok(&one, "10e-1") && !ok(&one, "1.00000000000000001"));
+        let b_int = TypeSchema::Number {
             brand: None,
             integer: true,
-            min: Some(JsonNumber::parse("1").unwrap()),
-            max: Some(JsonNumber::parse("9007199254740991").unwrap()),
+            min: Some(num("1")),
+            max: Some(num("9007199254740991")),
         };
-        assert_eq!(
-            validate_value(&bounded_int, &ex("10e-1"), &schemas, &reg),
-            vec![]
-        );
-        assert_eq!(
-            validate_value(&bounded_int, &ex("9007199254740991"), &schemas, &reg),
-            vec![]
-        );
+        assert!(ok(&b_int, "10e-1") && ok(&b_int, "9007199254740991"));
         for bad in [
             "1.00000000000000001",
             "0.99999999999999999",
             "9007199254740992",
         ] {
-            assert!(
-                !validate_value(&bounded_int, &ex(bad), &schemas, &reg).is_empty(),
-                "{bad} should be rejected"
-            );
+            assert!(!ok(&b_int, bad), "{bad} should be rejected");
         }
-
-        let bounded_float = TypeSchema::Number {
+        let b_flt = TypeSchema::Number {
             brand: None,
             integer: false,
-            min: Some(JsonNumber::parse("1").unwrap()),
-            max: Some(JsonNumber::parse("1").unwrap()),
+            min: Some(num("1")),
+            max: Some(num("1")),
         };
-        assert_eq!(
-            validate_value(&bounded_float, &ex("0.99999999999999999"), &schemas, &reg).len(),
-            1
-        );
-        assert_eq!(
-            validate_value(&bounded_float, &ex("1.00000000000000001"), &schemas, &reg).len(),
-            1
-        );
+        assert!(!ok(&b_flt, "0.99999999999999999") && !ok(&b_flt, "1.00000000000000001"));
     }
 }

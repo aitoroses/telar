@@ -363,49 +363,47 @@ fn parse_bound_limit(raw: Option<&ExactJson>, path: &str) -> Result<BoundLimit, 
 fn parse_arg_value(exact: &ExactJson, path: &str) -> Result<ArgValue, SpecProblem> {
     let obj = exact
         .as_object()
-        .ok_or_else(|| wire_err(path, "expected arg value object"))?;
-    if obj.len() != 1 {
-        return Err(wire_err(path, "arg value must have exactly one key"));
-    }
+        .filter(|m| m.len() == 1)
+        .ok_or_else(|| wire_err(path, "expected single-key arg value object"))?;
     if let Some(f) = obj.get("$field").and_then(ExactJson::as_str) {
         return Ok(ArgValue::Field(f.to_owned()));
     }
     if let Some(a) = obj.get("$answer").and_then(ExactJson::as_str) {
         return Ok(ArgValue::Answer(a.to_owned()));
     }
-    if let Some(lit) = obj.get("$literal") {
-        return Ok(ArgValue::Literal(lit.clone()));
-    }
-    Err(wire_err(path, "invalid arg value"))
+    obj.get("$literal")
+        .map(|lit| ArgValue::Literal(lit.clone()))
+        .ok_or_else(|| wire_err(path, "invalid arg value"))
 }
 
 fn parse_arg_map(
     exact: Option<&ExactJson>,
-    path: &str,
+    key: &str,
+    base: &str,
 ) -> Result<BTreeMap<String, ArgValue>, SpecProblem> {
+    let path = format!("{base}.{key}");
     let map = exact
-        .and_then(ExactJson::as_object)
-        .ok_or_else(|| wire_err(path, "expected arg map object"))?;
-    let mut out = BTreeMap::new();
-    for (k, v) in map {
-        out.insert(k.clone(), parse_arg_value(v, &format!("{path}.{k}"))?);
-    }
-    Ok(out)
+        .and_then(|e| e.get(key)?.as_object())
+        .ok_or_else(|| wire_err(&path, "expected arg map object"))?;
+    map.iter()
+        .map(|(k, v)| Ok((k.clone(), parse_arg_value(v, &format!("{path}.{k}"))?)))
+        .collect()
 }
 
 fn decode_exact_schemas(raw: Option<&ExactJson>) -> MapRes<SchemaName, TypeSchema> {
     let map = raw
         .and_then(ExactJson::as_object)
         .ok_or_else(|| vec![wire_err("schemas", "expected schemas object")])?;
-    let mut out = BTreeMap::new();
-    for (k, v) in map {
-        let name = SchemaName::new(k)
-            .map_err(|e| vec![wire_err(&format!("schemas.{k}"), e.to_string())])?;
-        let schema =
-            decode_type_schema(v).map_err(|e| vec![wire_err(&format!("schemas.{k}"), e)])?;
-        out.insert(name, schema);
-    }
-    Ok(out)
+    map.iter()
+        .map(|(k, v)| {
+            let p = format!("schemas.{k}");
+            let name = SchemaName::new(k).map_err(|e| vec![wire_err(&p, e.to_string())])?;
+            Ok((
+                name,
+                decode_type_schema(v).map_err(|e| vec![wire_err(&p, e)])?,
+            ))
+        })
+        .collect()
 }
 
 fn convert_need(
@@ -416,10 +414,7 @@ fn convert_need(
     match raw {
         RawNeed::Check { check, .. } => Ok(NeedSpec::Check {
             check,
-            args: parse_arg_map(
-                exact_need.and_then(|n| n.get("args")),
-                &format!("{npath}.args"),
-            )?,
+            args: parse_arg_map(exact_need, "args", npath)?,
         }),
         RawNeed::Any { of } => convert_any_need(of, exact_need, npath),
         RawNeed::Answer {
@@ -459,20 +454,14 @@ fn convert_need(
 
 fn convert_any_need(
     of: Vec<RawNeed>,
-    exact_need: Option<&ExactJson>,
+    exact: Option<&ExactJson>,
     npath: &str,
 ) -> Result<NeedSpec, SpecProblem> {
-    let exact_of = exact_need.and_then(|n| n.get("of")?.as_array());
+    let arr = exact.and_then(|n| n.get("of")?.as_array());
     let of = of
         .into_iter()
         .enumerate()
-        .map(|(i, n)| {
-            convert_need(
-                n,
-                exact_of.and_then(|a| a.get(i)),
-                &format!("{npath}.of[{i}]"),
-            )
-        })
+        .map(|(i, n)| convert_need(n, arr.and_then(|a| a.get(i)), &format!("{npath}.of[{i}]")))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(NeedSpec::Any { of })
 }
@@ -517,8 +506,8 @@ fn convert_record_data(
         RecordDataSource::FromAnswerField(f)
     } else if let Some(v) = exact_eff.and_then(|e| e.get("value")) {
         RecordDataSource::Value(parse_arg_value(v, &format!("{epath}.value"))?)
-    } else if let Some(m) = exact_eff.and_then(|e| e.get("valueMap")) {
-        RecordDataSource::ValueMap(parse_arg_map(Some(m), &format!("{epath}.valueMap"))?)
+    } else if exact_eff.and_then(|e| e.get("valueMap")).is_some() {
+        RecordDataSource::ValueMap(parse_arg_map(exact_eff, "valueMap", epath)?)
     } else {
         return Err(wire_err(epath, "missing record-data source"));
     };
@@ -550,32 +539,24 @@ fn convert_effect(
             protocol,
             for_role,
             seat_scope_from_field,
-            data_map: parse_arg_map(
-                exact_eff.and_then(|e| e.get("dataMap")),
-                &format!("{epath}.dataMap"),
-            )?,
+            data_map: parse_arg_map(exact_eff, "dataMap", epath)?,
         }),
         RawEffect::EmitMessage {
             message_kind,
             to_role,
             ..
-        } => {
-            let payload_map = match exact_eff.and_then(|e| e.get("payloadMap")) {
-                Some(m) => parse_arg_map(Some(m), &format!("{epath}.payloadMap"))?,
-                None => BTreeMap::new(),
-            };
-            Ok(EffectSpec::EmitMessage {
-                message_kind,
-                to_role,
-                payload_map,
-            })
-        }
+        } => Ok(EffectSpec::EmitMessage {
+            message_kind,
+            to_role,
+            payload_map: if exact_eff.and_then(|e| e.get("payloadMap")).is_some() {
+                parse_arg_map(exact_eff, "payloadMap", epath)?
+            } else {
+                BTreeMap::new()
+            },
+        }),
         RawEffect::CallAction { action, .. } => Ok(EffectSpec::CallAction {
             action,
-            args: parse_arg_map(
-                exact_eff.and_then(|e| e.get("args")),
-                &format!("{epath}.args"),
-            )?,
+            args: parse_arg_map(exact_eff, "args", epath)?,
         }),
     }
 }
