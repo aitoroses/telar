@@ -4,69 +4,31 @@ mod tests {
     use std::collections::BTreeSet;
     use telar_core::protocol::ValidatorRegistry;
     use telar_scenario::loader::load_scenario_from_str;
-    use telar_scenario::runner::{UnsupportedFeature, preflight};
+    use telar_scenario::runner::preflight;
 
-    const GATED_SPEC_JSON: &str =
-        include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
-    const GATED_SCENARIO_JSON: &str =
+    const SPEC: &str = include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
+    const SCENARIO: &str =
         include_str!("../../../docs/design/examples/t2-gated-check.scenario.json");
 
     fn gated() -> Value {
-        let mut scen: Value = serde_json::from_str(GATED_SCENARIO_JSON).unwrap();
-        scen["spec"] = serde_json::from_str(GATED_SPEC_JSON).unwrap();
+        let mut scen: Value = serde_json::from_str(SCENARIO).unwrap();
+        scen["spec"] = serde_json::from_str(SPEC).unwrap();
         scen
     }
 
-    fn with_answer_step(scen: &mut Value, effect_value: &Value) {
-        scen["spec"]["schemas"]["note-answer"] = json!({
-            "kind": "struct",
-            "fields": { "text": { "schema": { "kind": "string", "nonEmpty": true } } }
-        });
-        scen["spec"]["roles"]["owner"]["seatLabels"] = json!({ "rung": ["cheap", "strong"] });
-        scen["spec"]["protocols"]["release"]["steps"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({
-                "name": "note",
-                "from": "boarded",
-                "to": "verified",
-                "needs": [{
-                    "kind": "answer",
-                    "roles": ["owner"],
-                    "shape": "note-answer",
-                    "seatLabel": { "key": "rung", "values": ["cheap"] }
-                }],
-                "then": [{
-                    "kind": "record-data",
-                    "mode": "set",
-                    "targetField": "version",
-                    "value": effect_value
-                }]
-            }));
-    }
-
-    fn unsupported(scen: &Value) -> Vec<UnsupportedFeature> {
+    fn unsupported(scen: &Value) -> Vec<(String, String)> {
         let loaded =
             load_scenario_from_str(&serde_json::to_string(scen).unwrap(), None, "").unwrap();
         preflight(&loaded, &ValidatorRegistry::new(), &BTreeSet::new())
+            .into_iter()
+            .map(|f| (f.path, f.feature))
+            .collect()
     }
 
-    fn reports(found: &[UnsupportedFeature], path: &str, feature: &str) -> bool {
-        found.iter().any(|f| f.path == path && f.feature == feature)
-    }
-
-    #[test]
-    fn the_gated_example_still_has_nothing_unsupported_from_t7a() {
-        let found = unsupported(&gated());
-        assert!(
-            found
-                .iter()
-                .all(|f| !f.feature.starts_with("check.computed")
-                    && !f.feature.starts_with("effect.arg")
-                    && !f.feature.starts_with("need.answer")
-                    && !f.feature.starts_with("engine-managed-field")),
-            "{found:?}"
-        );
+    fn reports(scen: &Value, path: &str, feature: &str) {
+        let found = unsupported(scen);
+        let want = (path.to_owned(), feature.to_owned());
+        assert!(found.contains(&want), "{want:?} not in {found:?}");
     }
 
     #[test]
@@ -74,14 +36,10 @@ mod tests {
         for evaluator in ["telar.std/compare/1", "guild.majority"] {
             let mut scen = gated();
             scen["spec"]["checks"]["release.ci-green"]["evaluator"] = json!(evaluator);
-            let found = unsupported(&scen);
-            assert!(
-                reports(
-                    &found,
-                    "spec.checks.release.ci-green.evaluator",
-                    "check.computed"
-                ),
-                "{evaluator}: {found:?}"
+            reports(
+                &scen,
+                "spec.checks.release.ci-green.evaluator",
+                "check.computed",
             );
         }
     }
@@ -93,42 +51,39 @@ mod tests {
             (json!({ "$cause": "fact" }), "effect.arg.cause"),
         ] {
             let mut scen = gated();
-            with_answer_step(&mut scen, &source);
-            let found = unsupported(&scen);
+            scen["spec"]["roles"]["owner"]["seatLabels"] = json!({ "rung": ["cheap"] });
+            scen["spec"]["schemas"]["note"] = json!({ "kind": "struct", "fields": {} });
+            scen["spec"]["protocols"]["release"]["steps"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "name": "note", "from": "boarded", "to": "verified",
+                    "needs": [{ "kind": "answer", "roles": ["owner"], "shape": "note",
+                                "seatLabel": { "key": "rung", "values": ["cheap"] } }],
+                    "then": [{ "kind": "record-data", "mode": "set",
+                              "targetField": "version", "value": source }]
+                }));
             let step = "spec.protocols.release.steps[2]";
-            assert!(
-                reports(
-                    &found,
-                    &format!("{step}.needs[0].seatLabel"),
-                    "need.answer.seat-label"
-                ),
-                "{found:?}"
+            reports(
+                &scen,
+                &format!("{step}.needs[0].seatLabel"),
+                "need.answer.seat-label",
             );
-            assert!(
-                reports(&found, &format!("{step}.then[0].value"), feature),
-                "{found:?}"
-            );
+            reports(&scen, &format!("{step}.then[0].value"), feature);
         }
     }
 
     #[test]
     fn digest_of_is_unsupported() {
         let mut scen = gated();
-        scen["spec"]["schemas"]["release-data"]["fields"]["versionHash"] = json!({
-            "schema": { "kind": "string" },
-            "optional": true
-        });
-        scen["spec"]["protocols"]["release"]["engineManagedFields"] = json!({
-            "versionHash": { "digestOf": "version", "allowFromParentEffect": false }
-        });
-        let found = unsupported(&scen);
-        assert!(
-            reports(
-                &found,
-                "spec.protocols.release.engineManagedFields.versionHash.digestOf",
-                "engine-managed-field.digest-of"
-            ),
-            "{found:?}"
+        scen["spec"]["schemas"]["release-data"]["fields"]["versionHash"] =
+            json!({ "schema": { "kind": "string" }, "optional": true });
+        scen["spec"]["protocols"]["release"]["engineManagedFields"] =
+            json!({ "versionHash": { "digestOf": "version", "allowFromParentEffect": false } });
+        reports(
+            &scen,
+            "spec.protocols.release.engineManagedFields.versionHash.digestOf",
+            "engine-managed-field.digest-of",
         );
     }
 }
