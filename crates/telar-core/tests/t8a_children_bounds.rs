@@ -29,8 +29,12 @@ mod tests {
     }
 
     fn new_engine() -> (Eng, SeatId) {
+        engine_for(SPEC)
+    }
+
+    fn engine_for(spec: &str) -> (Eng, SeatId) {
         let mut eng = Engine::new(
-            InstallationSpec::from_json(SPEC).unwrap(),
+            InstallationSpec::from_json(spec).unwrap(),
             TestStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
@@ -263,6 +267,33 @@ mod tests {
                 o["steps"][2]["bound"] = json!({ "ref": "tries" });
             },
             "protocols.outcome.steps[2].needs[0]",
+        );
+    }
+
+    #[test]
+    fn linked_bound_debt_offers_an_owner_answer_nested_in_any() {
+        let mut spec = parse_strict_json(SPEC).unwrap();
+        spec["protocols"]["outcome"]["steps"][2]["needs"][1] = json!({ "kind": "any", "of": [
+            { "kind": "answer", "roles": ["lead"], "shape": "parent-ans", "variants": ["LoopEscalation"] },
+            { "kind": "answer", "roles": ["reader"], "shape": "parent-ans", "variants": ["LoopEscalation"] }
+        ] });
+        let (mut eng, lead) = engine_for(&spec.to_string());
+        let cid = open_outcome(&mut eng, "h0");
+        for h in ["h1", "h2"] {
+            reopen(&mut eng, &cid, &lead, h).unwrap();
+        }
+        reopen(&mut eng, &cid, &lead, "h3").unwrap_err();
+        let lead_debt = eng
+            .debts(&cid)
+            .into_iter()
+            .find(|d| d.role.as_str() == "lead")
+            .unwrap();
+        assert!(
+            lead_debt
+                .variants
+                .unwrap()
+                .iter()
+                .any(|v| v == "LoopEscalation")
         );
     }
 

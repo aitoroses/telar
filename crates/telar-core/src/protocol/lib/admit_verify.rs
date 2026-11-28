@@ -692,20 +692,6 @@ struct StepCtx<'a> {
     step_from: &'a StateName,
 }
 
-fn collect_answer_roles<'a>(needs: &'a [NeedSpec], out: &mut BTreeSet<&'a RoleName>) {
-    for need in needs {
-        match need {
-            NeedSpec::Answer { roles, .. } => out.extend(roles),
-            NeedSpec::Any { of } => collect_answer_roles(of, out),
-            NeedSpec::Check { .. }
-            | NeedSpec::Authorization(_)
-            | NeedSpec::Children { .. }
-            | NeedSpec::Message { .. }
-            | NeedSpec::BoundReached { .. } => {}
-        }
-    }
-}
-
 impl<'a> StepCtx<'a> {
     fn new(
         p: &'a ProtocolSpec,
@@ -723,8 +709,11 @@ impl<'a> StepCtx<'a> {
                 None
             }
         });
-        let mut answer_roles = BTreeSet::new();
-        collect_answer_roles(&s.needs, &mut answer_roles);
+        let answer_roles = s
+            .answer_needs()
+            .into_iter()
+            .flat_map(|(roles, _)| roles)
+            .collect();
         Self {
             proto: p,
             data: d,
