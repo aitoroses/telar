@@ -279,9 +279,9 @@ impl Brief {
             for ev in &self.evidence {
                 lines.push(format!(
                     "- [{}](telar:{}/{})",
-                    ev.title().as_str(),
-                    ev.kind().as_str(),
-                    ev.id().as_str()
+                    escape_link_label(ev.title().as_str()),
+                    encode_link_segment(ev.kind().as_str()),
+                    encode_link_segment(ev.id().as_str())
                 ));
             }
         }
@@ -289,6 +289,32 @@ impl Brief {
         lines.push(format!("Urgency: {}", self.urgency.as_str()));
         lines.join("\n")
     }
+}
+
+fn escape_link_label(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '\\' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn encode_link_segment(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            for nibble in [byte >> 4, byte & 0x0f] {
+                out.extend(char::from_digit(u32::from(nibble), 16).map(|c| c.to_ascii_uppercase()));
+            }
+        }
+    }
+    out
 }
 
 fn check_brief_structure(
