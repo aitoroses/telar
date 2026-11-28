@@ -1,27 +1,46 @@
-use super::{Fact, TrailError, malformed};
+use super::{Fact, TrailError, check_allowed_fields, malformed, req_str};
 use crate::protocol::{
-    CanonicalError, Namespace, NamespacedName, Sha256Hex, canonicalize_json, json_integer_u64,
-    sha256_hex,
+    CanonicalError, ExactJson, JsonInteger, Namespace, NamespacedName, Sha256Hex,
+    canonicalize_json, sha256_hex,
 };
 use core::fmt;
-use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 const KIND: &str = "extension-observed";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct StepIndex(u64);
+pub struct StepIndex(JsonInteger);
 
 impl StepIndex {
     #[must_use]
-    pub const fn new(value: u64) -> Self {
-        Self(value)
+    pub fn new(value: u64) -> Option<Self> {
+        JsonInteger::from_u64(value).and_then(Self::from_json_integer)
+    }
+
+    #[must_use]
+    pub fn from_usize(value: usize) -> Option<Self> {
+        JsonInteger::from_usize(value).and_then(Self::from_json_integer)
+    }
+
+    #[must_use]
+    pub fn from_json_integer(value: JsonInteger) -> Option<Self> {
+        value.is_non_negative().then_some(Self(value))
+    }
+
+    #[must_use]
+    pub fn from_exact(value: &ExactJson) -> Option<Self> {
+        JsonInteger::from_exact(value).and_then(Self::from_json_integer)
+    }
+
+    #[must_use]
+    pub const fn as_json_integer(self) -> JsonInteger {
+        self.0
     }
 
     #[must_use]
     pub const fn as_u64(self) -> u64 {
-        self.0
+        self.0.as_i64().unsigned_abs()
     }
 }
 
@@ -151,11 +170,17 @@ impl ExtensionOutput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtensionOutcome {
+    Answer(ExtensionOutput),
+    Error { code: String, message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtensionObservation {
     step_index: StepIndex,
     point: ExtensionPoint,
     input_digest: InputDigest,
-    extensions: ExtensionOutput,
+    outcome: ExtensionOutcome,
 }
 
 impl ExtensionObservation {
@@ -170,7 +195,28 @@ impl ExtensionObservation {
             step_index,
             point,
             input_digest,
-            extensions,
+            outcome: ExtensionOutcome::Answer(extensions),
+        })
+    }
+
+    pub fn new_error(
+        step_index: StepIndex,
+        point: ExtensionPoint,
+        input_digest: InputDigest,
+        code: String,
+        message: String,
+    ) -> Result<Self, TrailError> {
+        if code.is_empty() || message.is_empty() {
+            return Err(malformed(
+                KIND,
+                "extension error code and message must be non-empty",
+            ));
+        }
+        Ok(Self {
+            step_index,
+            point,
+            input_digest,
+            outcome: ExtensionOutcome::Error { code, message },
         })
     }
 
@@ -190,27 +236,20 @@ impl ExtensionObservation {
     }
 
     #[must_use]
-    pub const fn extensions(&self) -> &ExtensionOutput {
-        &self.extensions
+    pub const fn outcome(&self) -> &ExtensionOutcome {
+        &self.outcome
+    }
+
+    #[must_use]
+    pub const fn extensions(&self) -> Option<&ExtensionOutput> {
+        match &self.outcome {
+            ExtensionOutcome::Answer(ext) => Some(ext),
+            ExtensionOutcome::Error { .. } => None,
+        }
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredExtensionObservedPayload {
-    step_index: Value,
-    point: String,
-    input_digest: String,
-    extensions: BTreeMap<String, Value>,
-}
-
 pub(super) fn payload_extension_observed(obs: &ExtensionObservation) -> Value {
-    let ext_obj: Map<String, Value> = obs
-        .extensions()
-        .entries()
-        .iter()
-        .map(|(k, v)| (k.as_str().to_owned(), v.clone()))
-        .collect();
     let mut map = Map::new();
     map.insert(
         String::from("step_index"),
@@ -224,22 +263,80 @@ pub(super) fn payload_extension_observed(obs: &ExtensionObservation) -> Value {
         String::from("input_digest"),
         Value::String(obs.input_digest().as_str().to_owned()),
     );
-    map.insert(String::from("extensions"), Value::Object(ext_obj));
+    match obs.outcome() {
+        ExtensionOutcome::Answer(ext) => {
+            let ext_obj: Map<String, Value> = ext
+                .entries()
+                .iter()
+                .map(|(k, v)| (k.as_str().to_owned(), v.clone()))
+                .collect();
+            map.insert(String::from("extensions"), Value::Object(ext_obj));
+        }
+        ExtensionOutcome::Error { code, message } => {
+            let mut err_obj = Map::new();
+            err_obj.insert(String::from("code"), Value::String(code.clone()));
+            err_obj.insert(String::from("message"), Value::String(message.clone()));
+            map.insert(String::from("error"), Value::Object(err_obj));
+        }
+    }
     Value::Object(map)
 }
 
-pub(super) fn parse_extension_observed(payload: &Value) -> Result<Fact, TrailError> {
-    let raw: StoredExtensionObservedPayload =
-        serde_json::from_value(payload.clone()).map_err(|err| malformed(KIND, err.to_string()))?;
-    let step_u64 = json_integer_u64(&raw.step_index)
+pub(super) fn parse_extension_observed(
+    obj: &BTreeMap<String, ExactJson>,
+) -> Result<Fact, TrailError> {
+    check_allowed_fields(
+        obj,
+        &["step_index", "point", "input_digest", "extensions", "error"],
+        KIND,
+    )?;
+    let step_index = obj
+        .get("step_index")
+        .and_then(StepIndex::from_exact)
         .ok_or_else(|| malformed(KIND, "step_index must be a non-negative safe integer"))?;
-    let point = ExtensionPoint::parse(&raw.point)?;
-    let input_digest = InputDigest::parse(&raw.input_digest)?;
-    let mut entries = BTreeMap::new();
-    for (k, v) in raw.extensions {
-        let name = NamespacedName::new(k).map_err(|err| malformed(KIND, err.to_string()))?;
-        entries.insert(name, v);
-    }
-    let obs = ExtensionObservation::new(StepIndex::new(step_u64), point, input_digest, entries)?;
+    let point = ExtensionPoint::parse(req_str(obj, "point", KIND)?)?;
+    let input_digest = InputDigest::parse(req_str(obj, "input_digest", KIND)?)?;
+    let obs = match (obj.get("extensions"), obj.get("error")) {
+        (Some(ext_val), None) => parse_answer_outcome(step_index, point, input_digest, ext_val)?,
+        (None, Some(err_val)) => parse_error_outcome(step_index, point, input_digest, err_val)?,
+        _ => {
+            return Err(malformed(
+                KIND,
+                "payload must contain exactly one of `extensions` or `error`",
+            ));
+        }
+    };
     Ok(Fact::ExtensionObserved(obs))
+}
+
+fn parse_answer_outcome(
+    step_index: StepIndex,
+    point: ExtensionPoint,
+    input_digest: InputDigest,
+    ext_val: &ExactJson,
+) -> Result<ExtensionObservation, TrailError> {
+    let ext_map = ext_val
+        .as_object()
+        .ok_or_else(|| malformed(KIND, "extensions must be a JSON object"))?;
+    let mut entries = BTreeMap::new();
+    for (k, v) in ext_map {
+        let name = NamespacedName::new(k).map_err(|err| malformed(KIND, err.to_string()))?;
+        entries.insert(name, v.to_value());
+    }
+    ExtensionObservation::new(step_index, point, input_digest, entries)
+}
+
+fn parse_error_outcome(
+    step_index: StepIndex,
+    point: ExtensionPoint,
+    input_digest: InputDigest,
+    err_val: &ExactJson,
+) -> Result<ExtensionObservation, TrailError> {
+    let err_map = err_val
+        .as_object()
+        .ok_or_else(|| malformed(KIND, "error must be a JSON object"))?;
+    check_allowed_fields(err_map, &["code", "message"], KIND)?;
+    let code = req_str(err_map, "code", KIND)?.to_owned();
+    let message = req_str(err_map, "message", KIND)?.to_owned();
+    ExtensionObservation::new_error(step_index, point, input_digest, code, message)
 }

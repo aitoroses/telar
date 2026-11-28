@@ -1,5 +1,5 @@
 use rusqlite::{Error as RusqliteError, Row, params};
-use telar_core::protocol::{CasesHash, parse_strict_json, sha256_hex};
+use telar_core::protocol::{CasesHash, parse_exact_json, sha256_hex};
 use telar_core::trail::{
     Entry, Seq, StoreError, StoredEntry, StoredProvenance, StoredSpecArtifact, TrailStore,
 };
@@ -158,7 +158,7 @@ impl TrailStore for SqliteTrailStore {
     }
 
     fn append_batch(&mut self, entries: &[Entry]) -> Result<Vec<Seq>, StoreError> {
-        let prepared = prepare_entries(entries)?;
+        let prepared = prepare_entries(entries);
         self.db
             .with_transaction(|tx| {
                 let mut seqs = Vec::with_capacity(prepared.len());
@@ -182,7 +182,10 @@ impl TrailStore for SqliteTrailStore {
                     let seq_u64 = u64::try_from(rowid).map_err(|_err| FilesError::Sqlite {
                         message: format!("negative rowid {rowid}"),
                     })?;
-                    seqs.push(Seq::new(seq_u64));
+                    let seq = Seq::new(seq_u64).ok_or_else(|| FilesError::Sqlite {
+                        message: format!("seq {seq_u64} exceeds safe integer range"),
+                    })?;
+                    seqs.push(seq);
                 }
                 Ok(seqs)
             })
@@ -225,16 +228,14 @@ struct RawEntryRow {
 
 type PreparedEntry = (StoredEntry, String);
 
-fn prepare_entries(entries: &[Entry]) -> Result<Vec<PreparedEntry>, StoreError> {
+fn prepare_entries(entries: &[Entry]) -> Vec<PreparedEntry> {
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
         let stored = entry.to_stored();
-        let text = serde_json::to_string(&stored.payload).map_err(|err| StoreError::Backend {
-            message: err.to_string(),
-        })?;
+        let text = stored.payload.to_json_string();
         out.push((stored, text));
     }
-    Ok(out)
+    out
 }
 
 fn map_artifact_row(row: &Row<'_>) -> Result<StoredSpecArtifact, RusqliteError> {
@@ -267,7 +268,7 @@ fn decode_raw_rows(rows: Vec<RawEntryRow>) -> Result<Vec<StoredEntry>, StoreErro
         let seq = u64::try_from(row.seq).map_err(|_err| StoreError::Constraint {
             message: format!("negative seq {}", row.seq),
         })?;
-        let payload = parse_strict_json(&row.payload_json).map_err(|err| StoreError::Backend {
+        let payload = parse_exact_json(&row.payload_json).map_err(|err| StoreError::Backend {
             message: format!("corrupt JSON payload at seq {seq}: {err}"),
         })?;
         out.push(StoredEntry {

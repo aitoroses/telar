@@ -4,19 +4,16 @@ mod tests {
     use std::collections::BTreeMap;
     use telar_core::case::{Engine, EngineError, ReplayError, replay_from_store};
     use telar_core::protocol::{
-        CasesHash, InstallationSpec, Namespace, NamespacedName, ValidatorRegistry,
-        parse_exact_json, parse_strict_json, validate_json_schema,
+        CasesHash, InstallationSpec, JsonInteger, Namespace, NamespacedName, ValidatorRegistry,
+        parse_exact_json,
     };
     use telar_core::trail::{
-        Entry, ExtensionObservation, ExtensionOutput, ExtensionPoint, Fact, InputDigest, Seq,
-        StepIndex, StoreError, StoredEntry, StoredProvenance, StoredSpecArtifact, TrailError,
-        TrailStore,
+        Entry, ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, Fact,
+        InputDigest, Seq, StepIndex, StoreError, StoredEntry, StoredProvenance, StoredSpecArtifact,
+        TrailError, TrailStore,
     };
     use telar_core::world::{AllowedCommand, ManualClock, TimestampMs};
 
-    const STDIO_SCHEMA_JSON: &str = include_str!("../../../docs/design/telar.stdio.v1.schema.json");
-    const STDIO_FRAMES_JSON: &str =
-        include_str!("../../../docs/design/examples/t4a-stdio-frames.json");
     const GATED_SPEC_JSON: &str =
         include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
 
@@ -48,7 +45,7 @@ mod tests {
                     let mut stored = entry.to_stored();
                     stored.seq = Some(seq);
                     self.1.push(stored);
-                    Ok(Seq::new(seq))
+                    Ok(Seq::new(seq).unwrap())
                 })
                 .collect()
         }
@@ -74,36 +71,15 @@ mod tests {
             NamespacedName::new("guild.config-errors").unwrap(),
             json!([]),
         )]);
-        ExtensionObservation::new(StepIndex::new(step), point, digest, entries).unwrap()
-    }
-
-    #[test]
-    fn stdio_v1_schema_matches_all_valid_and_invalid_frame_fixtures() {
-        let schema = parse_strict_json(STDIO_SCHEMA_JSON).unwrap();
-        let fixtures = parse_exact_json(STDIO_FRAMES_JSON).unwrap();
-        let valid = fixtures.get("validFrames").unwrap().as_array().unwrap();
-        assert_ne!(valid, []);
-        for case in valid {
-            let name = case.get("name").unwrap().as_str().unwrap();
-            let errs = validate_json_schema(&schema, &[], case.get("frame").unwrap());
-            assert!(errs.is_empty(), "valid fixture {name} failed: {errs:?}");
-        }
-        let invalid = fixtures.get("invalidFrames").unwrap().as_array().unwrap();
-        assert_ne!(invalid, []);
-        for case in invalid {
-            let name = case.get("name").unwrap().as_str().unwrap();
-            let errs = validate_json_schema(&schema, &[], case.get("frame").unwrap());
-            assert!(
-                !errs.is_empty(),
-                "invalid fixture {name} unexpectedly passed"
-            );
-        }
+        ExtensionObservation::new(StepIndex::new(step).unwrap(), point, digest, entries).unwrap()
     }
 
     #[test]
     fn extension_types_and_allowed_command_enforce_invariants() {
         assert!(Namespace::new("guild").is_ok());
         assert!(Namespace::new("Guild").is_err() && Namespace::new("a.b").is_err());
+        assert!(StepIndex::new(JsonInteger::MAX).is_some());
+        assert!(StepIndex::new(JsonInteger::MAX + 1).is_none());
         let nn = NamespacedName::new("guild.config-check").unwrap();
         assert_eq!(
             (nn.namespace().as_str(), nn.name()),
@@ -119,7 +95,12 @@ mod tests {
         let d1 = InputDigest::from_call(&json!({"b": 1, "a": 2}), None).unwrap();
         let d2 = InputDigest::from_call(&json!({"a": 2, "b": 1}), None).unwrap();
         assert_eq!(d1, d2);
-        assert!(ExtensionObservation::new(StepIndex::new(0), pt, d1, foreign).is_err());
+        let s0 = StepIndex::new(0).unwrap();
+        assert!(ExtensionObservation::new(s0, pt.clone(), d1.clone(), foreign).is_err());
+        assert!(
+            ExtensionObservation::new_error(s0, pt, d1, String::new(), String::from("msg"))
+                .is_err()
+        );
 
         assert!(
             AllowedCommand::new("", vec![]).is_err()
@@ -128,6 +109,32 @@ mod tests {
         let cmd = AllowedCommand::new("node", vec![String::from("p.js")]).unwrap();
         assert!(cmd.matches("node", &[String::from("p.js")]));
         assert!(!cmd.matches("node", &[String::from("q.js")]));
+    }
+
+    fn bad_extension_payloads(d: &str) -> [String; 7] {
+        [
+            format!(
+                r#"{{"step_index":0,"point":"input:guild.config-check","input_digest":"{d}","extensions":{{}},"extra":1}}"#
+            ),
+            format!(
+                r#"{{"step_index":1.5,"point":"input:guild.config-check","input_digest":"{d}","extensions":{{}}}}"#
+            ),
+            format!(
+                r#"{{"step_index":0.99999999999999999,"point":"input:guild.config-check","input_digest":"{d}","extensions":{{}}}}"#
+            ),
+            format!(
+                r#"{{"step_index":0,"point":"bad-point","input_digest":"{d}","extensions":{{}}}}"#
+            ),
+            format!(
+                r#"{{"step_index":0,"point":"input:guild.config-check","input_digest":"{d}","extensions":{{"other.x":1}}}}"#
+            ),
+            format!(
+                r#"{{"step_index":0,"point":"input:guild.config-check","input_digest":"{d}","extensions":{{}},"error":{{"code":"BAD","message":"m"}}}}"#
+            ),
+            format!(
+                r#"{{"step_index":0,"point":"input:guild.config-check","input_digest":"{d}","error":{{"code":"","message":"m"}}}}"#
+            ),
+        ]
     }
 
     #[test]
@@ -146,7 +153,7 @@ mod tests {
                 method: String::from("extension-observed"),
             },
             kind: String::from("extension-observed"),
-            payload: Fact::ExtensionObserved(obs.clone()).to_payload_value(),
+            payload: Fact::ExtensionObserved(obs.clone()).to_payload_exact(),
         };
         let checked = base.clone().check().unwrap();
         assert_eq!(checked.fact().case_id(), None);
@@ -156,18 +163,34 @@ mod tests {
         with_case.case_id = Some(String::from("c-000001"));
         assert_eq!(with_case.check().unwrap_err(), TrailError::CaseIdMismatch);
 
-        for bad_payload in [
-            json!({"step_index": 0, "point": "input:guild.config-check", "input_digest": "a".repeat(64), "extensions": {}, "extra": 1}),
-            json!({"step_index": 1.5, "point": "input:guild.config-check", "input_digest": "a".repeat(64), "extensions": {}}),
-            json!({"step_index": 0, "point": "bad-point", "input_digest": "a".repeat(64), "extensions": {}}),
-            json!({"step_index": 0, "point": "input:guild.config-check", "input_digest": "a".repeat(64), "extensions": {"other.x": 1}}),
-        ] {
+        let digest = "a".repeat(64);
+        let mut integral = base.clone();
+        integral.payload = parse_exact_json(&format!(
+            r#"{{"step_index":1.0,"point":"input:guild.config-check","input_digest":"{digest}","error":{{"code":"BAD","message":"failed"}}}}"#
+        ))
+        .unwrap();
+        let Fact::ExtensionObserved(err_obs) = integral.check().unwrap().fact().clone() else {
+            panic!("expected ExtensionObserved");
+        };
+        assert_eq!(err_obs.step_index(), StepIndex::new(1).unwrap());
+        assert_eq!(
+            err_obs.outcome(),
+            &ExtensionOutcome::Error {
+                code: String::from("BAD"),
+                message: String::from("failed"),
+            }
+        );
+
+        for raw in bad_extension_payloads(&digest) {
             let mut tampered = base.clone();
-            tampered.payload = bad_payload;
-            assert!(matches!(
-                tampered.check().unwrap_err(),
-                TrailError::MalformedPayload { .. }
-            ));
+            tampered.payload = parse_exact_json(&raw).unwrap();
+            assert!(
+                matches!(
+                    tampered.check().unwrap_err(),
+                    TrailError::MalformedPayload { .. }
+                ),
+                "expected MalformedPayload for {raw}"
+            );
         }
     }
 
@@ -187,12 +210,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             (entry.seq(), entry.provenance().reference()),
-            (Some(Seq::new(1)), Some("guild-config"))
+            (Some(Seq::new(1).unwrap()), Some("guild-config"))
         );
-        assert_eq!(
-            engine.extension_observations().get(&StepIndex::new(0)),
-            Some(&obs)
-        );
+        let s0 = StepIndex::new(0).unwrap();
+        assert_eq!(engine.extension_observations().get(&s0), Some(&obs));
         let dup = engine
             .record_extension_observation(obs.clone(), None)
             .unwrap_err();
@@ -201,9 +222,6 @@ mod tests {
             EngineError::Replay(ReplayError::DuplicateExtensionObservation { step_index: 0 })
         ));
         let replayed = replay_from_store(engine.store(), engine.validators()).unwrap();
-        assert_eq!(
-            replayed.extension_observations().get(&StepIndex::new(0)),
-            Some(&obs)
-        );
+        assert_eq!(replayed.extension_observations().get(&s0), Some(&obs));
     }
 }

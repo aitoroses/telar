@@ -60,7 +60,7 @@ mod tests {
                 let mut stored = entry.to_stored();
                 stored.seq = Some(seq);
                 self.entries.push(stored);
-                seqs.push(Seq::new(seq));
+                seqs.push(Seq::new(seq).unwrap());
             }
             Ok(seqs)
         }

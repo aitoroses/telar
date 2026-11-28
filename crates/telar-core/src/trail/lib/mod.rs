@@ -1,18 +1,19 @@
 mod extension;
 
 pub use self::extension::{
-    ExtensionObservation, ExtensionOutput, ExtensionPoint, InputDigest, StepIndex,
+    ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, InputDigest, StepIndex,
 };
 
 use self::extension::{parse_extension_observed, payload_extension_observed};
 use crate::protocol::{
-    CaseId, CasesHash, CheckId, DataMap, ProtocolName, StateName, StepName, is_non_empty_id,
-    sha256_hex,
+    CaseId, CasesHash, CheckId, DataMap, ExactJson, JsonInteger, ProtocolName, StateName, StepName,
+    is_non_empty_id, sha256_hex,
 };
 use crate::world::TimestampMs;
 use core::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -74,17 +75,27 @@ impl fmt::Display for BatchId {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Seq(u64);
+pub struct Seq(JsonInteger);
 
 impl Seq {
     #[must_use]
-    pub const fn new(value: u64) -> Self {
-        Self(value)
+    pub fn new(value: u64) -> Option<Self> {
+        JsonInteger::from_u64(value).map(Self)
+    }
+
+    #[must_use]
+    pub fn from_json_integer(value: JsonInteger) -> Option<Self> {
+        value.is_non_negative().then_some(Self(value))
+    }
+
+    #[must_use]
+    pub const fn as_json_integer(self) -> JsonInteger {
+        self.0
     }
 
     #[must_use]
     pub const fn as_u64(self) -> u64 {
-        self.0
+        self.0.as_i64().unsigned_abs()
     }
 }
 
@@ -92,6 +103,8 @@ impl Seq {
 pub enum TrailError {
     #[error("trail entry id must not be empty")]
     EmptyId,
+    #[error("invalid trail sequence: {value}")]
+    InvalidSeq { value: u64 },
     #[error("invalid batch id: {value:?}")]
     InvalidBatchId { value: String },
     #[error("invalid spec version hash: {value:?}")]
@@ -325,6 +338,11 @@ impl Fact {
     }
 
     #[must_use]
+    pub fn to_payload_exact(&self) -> ExactJson {
+        ExactJson::from_value(&self.to_payload_value())
+    }
+
+    #[must_use]
     pub fn to_payload_value(&self) -> Value {
         match self {
             Self::CaseOpened {
@@ -440,7 +458,7 @@ fn data_map_to_value(data: &DataMap) -> Value {
     Value::Object(obj)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredEntry {
     pub seq: Option<u64>,
     pub batch_id: String,
@@ -450,7 +468,7 @@ pub struct StoredEntry {
     pub case_id: Option<String>,
     pub provenance: StoredProvenance,
     pub kind: String,
-    pub payload: Value,
+    pub payload: ExactJson,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -468,6 +486,10 @@ impl StoredEntry {
     pub fn check(self) -> Result<Entry, TrailError> {
         let id = FactId::new(self.id)?;
         let batch_id = BatchId::new(self.batch_id)?;
+        let seq = self
+            .seq
+            .map(|value| Seq::new(value).ok_or(TrailError::InvalidSeq { value }))
+            .transpose()?;
         let spec_version = CasesHash::new(self.spec_version.clone()).map_err(|_err| {
             TrailError::InvalidSpecVersion {
                 value: self.spec_version,
@@ -479,7 +501,7 @@ impl StoredEntry {
             return Err(TrailError::CaseIdMismatch);
         }
         Ok(Entry {
-            seq: self.seq.map(Seq::new),
+            seq,
             batch_id,
             id,
             at: TimestampMs::new(self.at_ms),
@@ -562,7 +584,7 @@ impl Entry {
             case_id: self.fact.case_id().map(|id| id.as_str().to_owned()),
             provenance: self.provenance.to_stored(),
             kind: self.fact.kind_str().to_owned(),
-            payload: self.fact.to_payload_value(),
+            payload: self.fact.to_payload_exact(),
         }
     }
 }
@@ -575,7 +597,7 @@ fn malformed(kind: &str, message: impl Into<String>) -> TrailError {
 }
 
 fn check_allowed_fields(
-    obj: &Map<String, Value>,
+    obj: &BTreeMap<String, ExactJson>,
     allowed: &[&str],
     kind: &str,
 ) -> Result<(), TrailError> {
@@ -587,21 +609,29 @@ fn check_allowed_fields(
     Ok(())
 }
 
-fn req_str<'a>(obj: &'a Map<String, Value>, key: &str, kind: &str) -> Result<&'a str, TrailError> {
+fn req_str<'a>(
+    obj: &'a BTreeMap<String, ExactJson>,
+    key: &str,
+    kind: &str,
+) -> Result<&'a str, TrailError> {
     obj.get(key)
-        .and_then(Value::as_str)
+        .and_then(ExactJson::as_str)
         .ok_or_else(|| malformed(kind, format!("missing string field {key}")))
 }
 
-fn req_data_map(obj: &Map<String, Value>, key: &str, kind: &str) -> Result<DataMap, TrailError> {
+fn req_data_map(
+    obj: &BTreeMap<String, ExactJson>,
+    key: &str,
+    kind: &str,
+) -> Result<DataMap, TrailError> {
     let map = obj
         .get(key)
-        .and_then(Value::as_object)
+        .and_then(ExactJson::as_object)
         .ok_or_else(|| malformed(kind, format!("missing object field {key}")))?;
-    Ok(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+    Ok(map.iter().map(|(k, v)| (k.clone(), v.to_value())).collect())
 }
 
-fn parse_fact(kind: &str, payload: &Value) -> Result<Fact, TrailError> {
+fn parse_fact(kind: &str, payload: &ExactJson) -> Result<Fact, TrailError> {
     let obj = payload
         .as_object()
         .ok_or_else(|| malformed(kind, "payload must be a JSON object"))?;
@@ -611,14 +641,14 @@ fn parse_fact(kind: &str, payload: &Value) -> Result<Fact, TrailError> {
         "step-taken" => parse_step_taken(obj),
         "case-closed" => parse_case_closed(obj),
         "case-cancelled" => parse_case_cancelled(obj),
-        "extension-observed" => parse_extension_observed(payload),
+        "extension-observed" => parse_extension_observed(obj),
         other => Err(TrailError::UnknownFactKind {
             kind: other.to_owned(),
         }),
     }
 }
 
-fn parse_case_opened(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
+fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
     const KIND: &str = "case-opened";
     check_allowed_fields(obj, &["case_id", "protocol", "parent", "data"], KIND)?;
     let case_id = CaseId::new(req_str(obj, "case_id", KIND)?)
@@ -626,8 +656,8 @@ fn parse_case_opened(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
     let protocol = ProtocolName::new(req_str(obj, "protocol", KIND)?)
         .map_err(|err| malformed(KIND, err.to_string()))?;
     let parent = match obj.get("parent") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => {
+        None | Some(ExactJson::Null) => None,
+        Some(ExactJson::String(s)) => {
             Some(CaseId::new(s).map_err(|err| malformed(KIND, err.to_string()))?)
         }
         Some(_) => return Err(malformed(KIND, "parent must be string or null")),
@@ -641,7 +671,7 @@ fn parse_case_opened(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
     })
 }
 
-fn parse_check_observed(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
+fn parse_check_observed(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
     const KIND: &str = "check-observed";
     check_allowed_fields(obj, &["case_id", "check", "args", "ok", "hint"], KIND)?;
     let case_id = CaseId::new(req_str(obj, "case_id", KIND)?)
@@ -651,11 +681,11 @@ fn parse_check_observed(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
     let args = req_data_map(obj, "args", KIND)?;
     let ok = obj
         .get("ok")
-        .and_then(Value::as_bool)
+        .and_then(ExactJson::as_bool)
         .ok_or_else(|| malformed(KIND, "missing boolean field ok"))?;
     let hint = match obj.get("hint") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
+        None | Some(ExactJson::Null) => None,
+        Some(ExactJson::String(s)) => Some(s.clone()),
         Some(_) => return Err(malformed(KIND, "hint must be string or null")),
     };
     Ok(Fact::CheckObserved {
@@ -667,7 +697,7 @@ fn parse_check_observed(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
     })
 }
 
-fn parse_step_taken(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
+fn parse_step_taken(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
     const KIND: &str = "step-taken";
     check_allowed_fields(obj, &["case_id", "step", "from", "to", "visit"], KIND)?;
     let case_id = CaseId::new(req_str(obj, "case_id", KIND)?)
@@ -680,8 +710,10 @@ fn parse_step_taken(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
         .map_err(|err| malformed(KIND, err.to_string()))?;
     let visit = obj
         .get("visit")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| malformed(KIND, "missing integer field visit"))?;
+        .and_then(JsonInteger::from_exact)
+        .filter(|v| v.is_positive())
+        .and_then(JsonInteger::to_u64)
+        .ok_or_else(|| malformed(KIND, "visit must be a positive safe integer"))?;
     Ok(Fact::StepTaken {
         case_id,
         step,
@@ -691,7 +723,7 @@ fn parse_step_taken(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
     })
 }
 
-fn parse_case_closed(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
+fn parse_case_closed(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
     const KIND: &str = "case-closed";
     check_allowed_fields(obj, &["case_id", "state"], KIND)?;
     let case_id = CaseId::new(req_str(obj, "case_id", KIND)?)
@@ -701,7 +733,7 @@ fn parse_case_closed(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
     Ok(Fact::CaseClosed { case_id, state })
 }
 
-fn parse_case_cancelled(obj: &Map<String, Value>) -> Result<Fact, TrailError> {
+fn parse_case_cancelled(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
     const KIND: &str = "case-cancelled";
     check_allowed_fields(obj, &["case_id", "reason"], KIND)?;
     let case_id = CaseId::new(req_str(obj, "case_id", KIND)?)
@@ -733,7 +765,7 @@ pub trait TrailStore {
 #[cfg(test)]
 mod tests {
     use super::{StoredEntry, StoredProvenance, TrailError};
-    use serde_json::json;
+    use crate::protocol::parse_exact_json;
 
     #[test]
     fn stored_entry_yields_trusted_entry_only_through_checked_constructor() {
@@ -750,7 +782,7 @@ mod tests {
                 method: String::from("open"),
             },
             kind: String::from("case-closed"),
-            payload: json!({ "case_id": "c-000001", "state": "released" }),
+            payload: parse_exact_json(r#"{"case_id":"c-000001","state":"released"}"#).unwrap(),
         };
         let entry = valid.check().unwrap();
         assert_eq!(entry.id().as_str(), "f-000001");
@@ -776,7 +808,7 @@ mod tests {
 
         let mut empty_cancel = entry.to_stored();
         empty_cancel.kind = String::from("case-cancelled");
-        empty_cancel.payload = json!({ "case_id": "c-000001", "reason": "" });
+        empty_cancel.payload = parse_exact_json(r#"{"case_id":"c-000001","reason":""}"#).unwrap();
         assert!(matches!(
             empty_cancel.check().unwrap_err(),
             TrailError::MalformedPayload { .. }
