@@ -403,31 +403,26 @@ mod tests {
         let int_spec = r#"{"format":"telar.spec/1","name":"int-replay","governedBy":"spec-change","schemas":{"d":{"kind":"struct","fields":{"count":{"schema":{"kind":"number","integer":true,"min":0}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"ci","args":{"count":{"$field":"count"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
         let spec = InstallationSpec::from_json(int_spec).unwrap();
         let store = SqliteTrailStore::open_granted(files.open_sqlite("d.sqlite").unwrap()).unwrap();
-        let mut engine = Engine::new(
-            spec,
-            store,
-            ManualClock::new(TimestampMs::new(100)),
-            ValidatorRegistry::new(),
-        )
-        .unwrap();
-        engine
-            .open_case(&ProtocolName::new("p").unwrap(), dm(&[("count", json!(1))]))
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let mut eng = Engine::new(spec, store, clock, ValidatorRegistry::new()).unwrap();
+        eng.open_case(&ProtocolName::new("p").unwrap(), dm(&[("count", json!(1))]))
             .unwrap();
-        drop(engine);
-
+        drop(eng);
         let sql = |from: &str, to: &str| {
-            let raw = Connection::open(dir.join("d.sqlite")).unwrap();
-            raw.execute_batch(&format!(
+            let q = format!(
                 "DROP TRIGGER IF EXISTS facts_no_update; UPDATE facts SET payload = replace(payload, '{from}', '{to}') WHERE kind = 'case-opened';"
-            ))
-            .unwrap();
+            );
+            Connection::open(dir.join("d.sqlite"))
+                .unwrap()
+                .execute_batch(&q)
+                .unwrap();
         };
         let replay = || {
-            let ro = files.open_existing_sqlite("d.sqlite").unwrap();
-            replay_from_store(
-                &SqliteTrailStore::open_existing_granted(ro).unwrap(),
-                &ValidatorRegistry::new(),
+            let ro = SqliteTrailStore::open_existing_granted(
+                files.open_existing_sqlite("d.sqlite").unwrap(),
             )
+            .unwrap();
+            replay_from_store(&ro, &ValidatorRegistry::new())
         };
         sql(r#""count":1"#, r#""count":1.00000000000000001"#);
         assert!(matches!(replay(), Err(ReplayError::InvalidCaseData { .. })));
