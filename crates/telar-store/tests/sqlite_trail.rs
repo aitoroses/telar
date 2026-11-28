@@ -2,14 +2,17 @@
 mod tests {
     use rusqlite::Connection;
     use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use std::fs;
     use std::path::Path;
     use telar_core::case::{CasePhase, CheckOutcome, Engine, ReplayError, replay_from_store};
     use telar_core::protocol::{
-        CasesHash, CheckId, DataMap, InstallationSpec, ProtocolName, StoredInstallationSpec,
-        ValidatorRegistry,
+        CasesHash, CheckId, DataMap, ExactJson, InstallationSpec, NamespacedName, ProtocolName,
+        StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::trail::{
-        BoundResolution, Entry, StoreError, StoredEntry, StoredProvenance, TrailError, TrailStore,
+        BoundResolution, Entry, ExtensionObservation, ExtensionPoint, InputDigest, StepIndex,
+        StoreError, StoredEntry, StoredProvenance, TrailError, TrailStore,
     };
     use telar_core::world::{GrantIssuer, ManualClock, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
@@ -30,7 +33,7 @@ mod tests {
     fn dm(entries: &[(&str, Value)]) -> DataMap {
         entries
             .iter()
-            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .map(|(k, v)| ((*k).to_owned(), parse_exact_json(&v.to_string()).unwrap()))
             .collect()
     }
 
@@ -173,7 +176,10 @@ mod tests {
                 method: String::from("cancel"),
             },
             kind: String::from("case-cancelled"),
-            payload: json!({ "case_id": case_id, "reason": "cross-version" }),
+            payload: parse_exact_json(&format!(
+                r#"{{"case_id":"{case_id}","reason":"cross-version"}}"#
+            ))
+            .unwrap(),
         }
         .check()
         .unwrap()
@@ -186,7 +192,8 @@ mod tests {
         let spec_a = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
         let mut spec_b_val: Value = serde_json::from_str(GATED_SPEC_JSON).unwrap();
         spec_b_val["name"] = json!("check-gated-release-v2");
-        let spec_b = StoredInstallationSpec::from_value(spec_b_val)
+        let spec_b = StoredInstallationSpec::from_json_str(&spec_b_val.to_string())
+            .unwrap()
             .admit()
             .unwrap();
         let db = files.open_sqlite("multi.sqlite").unwrap();
@@ -249,7 +256,7 @@ mod tests {
         "message-recorded|c-1|{\"case_id\":\"c-1\",\"origin\":{\"kind\":\"direct-seat\",\"from_seat\":\"s-1\"},\"from_role\":\"lead\",\"to_role\":\"owner\",\"message_kind\":\"note\",\"payload\":{\"text\":\"hi\"},\"rendered\":\"hi\"}\n",
         "message-recorded|c-1|{\"case_id\":\"c-1\",\"origin\":{\"kind\":\"step-effect\",\"step\":\"ask\"},\"to_role\":\"owner\",\"message_kind\":\"note\",\"payload\":{\"text\":\"yo\"},\"rendered\":\"yo\"}\n",
         "case-data-recorded|c-1|{\"case_id\":\"c-1\",\"field\":\"log\",\"mode\":\"append\",\"value\":{\"ok\":true}}\n",
-        "bound-limit-reached|c-1|{\"case_id\":\"c-1\",\"bound\":{\"kind\":\"shared\",\"name\":\"exchanges\"},\"step\":\"talk\",\"limit\":2,\"owner_role\":\"lead\"}\n",
+        "bound-limit-reached|c-1|{\"case_id\":\"c-1\",\"bound\":{\"kind\":\"shared\",\"name\":\"exchanges\"},\"step\":\"talk\",\"limit\":2.0,\"owner_role\":\"lead\"}\n",
         "bound-resolved|c-1|{\"case_id\":\"c-1\",\"bound\":{\"kind\":\"inline\",\"step\":\"talk\"},\"step\":\"talk\",\"resolution\":\"hold\",\"note\":\"keep open\"}\n",
         "check-observed|c-1|{\"case_id\":\"c-1\",\"check\":\"release.ci-green\",\"args\":{\"version\":\"1\"},\"ok\":true}\n",
         "step-taken|c-1|{\"case_id\":\"c-1\",\"step\":\"verify-ci\",\"from\":\"boarded\",\"to\":\"verified\",\"visit\":1}\n",
@@ -261,38 +268,31 @@ mod tests {
     #[test]
     fn t5a_all_fact_variants_round_trip_and_bound_parity() {
         let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
-        let (hash, cases_json) = (
-            spec.cases().cases_hash(),
-            spec.cases().canonical_cases_json(),
-        );
         let mut store = SqliteTrailStore::open_in_memory().unwrap();
+        let hash = spec.cases().cases_hash();
         store
-            .put_spec_artifact(hash, cases_json, TimestampMs::new(1))
+            .put_spec_artifact(
+                hash,
+                spec.cases().canonical_cases_json(),
+                TimestampMs::new(1),
+            )
             .unwrap();
-        let prov = StoredProvenance {
-            source: "engine".into(),
-            r#ref: None,
-            method: "test".into(),
-        };
+        let hash = hash.as_str();
         let checked: Vec<Entry> = T5A_TRAIL_LINES
             .lines()
             .enumerate()
             .map(|(i, line)| {
                 let mut p = line.splitn(3, '|');
                 let (k, c, raw) = (p.next().unwrap(), p.next().unwrap(), p.next().unwrap());
-                StoredEntry {
-                    seq: None,
-                    batch_id: "b-1".into(),
-                    id: format!("f-{i:06}"),
-                    at_ms: 10,
-                    spec_version: hash.as_str().into(),
-                    case_id: (c != "-").then(|| c.into()),
-                    provenance: prov.clone(),
-                    kind: k.into(),
-                    payload: serde_json::from_str(raw).unwrap(),
-                }
-                .check()
-                .unwrap()
+                let mut row = make_cross_entry(hash, "c-1").to_stored();
+                (row.batch_id, row.id, row.case_id, row.kind, row.payload) = (
+                    "b-1".into(),
+                    format!("f-{i:06}"),
+                    (c != "-").then(|| c.into()),
+                    k.into(),
+                    parse_exact_json(raw).unwrap(),
+                );
+                row.check().unwrap()
             })
             .collect();
         store.append_batch(&checked).unwrap();
@@ -308,14 +308,209 @@ mod tests {
 
     #[test]
     fn t5a_bound_resolution_parity() {
-        let doc: Value = serde_json::from_str(BOUND_PARITY_JSON).unwrap();
-        for item in doc["valid"].as_array().unwrap() {
-            let parsed = BoundResolution::from_value(&item["payload"]).unwrap();
-            assert_eq!(parsed.kind().as_str(), item["expectedKind"]);
-            assert_eq!(parsed.note().as_str(), item["expectedNote"]);
+        let doc = parse_exact_json(BOUND_PARITY_JSON).unwrap();
+        for item in doc.get("valid").unwrap().as_array().unwrap() {
+            let p = BoundResolution::from_exact(item.get("payload").unwrap()).unwrap();
+            let g = |k| item.get(k).and_then(ExactJson::as_str);
+            assert_eq!(Some(p.kind().as_str()), g("expectedKind"));
+            assert_eq!(Some(p.note().as_str()), g("expectedNote"));
         }
-        for item in doc["invalid"].as_array().unwrap() {
-            assert!(BoundResolution::from_value(&item["payload"]).is_err());
+        for item in doc.get("invalid").unwrap().as_array().unwrap() {
+            assert!(BoundResolution::from_exact(item.get("payload").unwrap()).is_err());
         }
+        let mut bad_lim = make_cross_entry(&"a".repeat(64), "c-1").to_stored();
+        let raw = r#"{"case_id":"c-1","bound":{"kind":"shared","name":"exchanges"},"step":"talk","limit":1.00000000000000001,"owner_role":"lead"}"#;
+        bad_lim.kind = "bound-limit-reached".into();
+        bad_lim.payload = parse_exact_json(raw).unwrap();
+        assert!(bad_lim.check().is_err());
+    }
+
+    fn write_extension_trail(
+        path: &Path,
+        name: &str,
+    ) -> (FilesPower, ExtensionObservation, ExtensionObservation) {
+        let files = files_power_for(path);
+        let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
+        let store = SqliteTrailStore::open_granted(files.open_sqlite(name).unwrap()).unwrap();
+        let mut engine = Engine::new(
+            spec,
+            store,
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+        )
+        .unwrap();
+        engine
+            .open_case(
+                &ProtocolName::new("release").unwrap(),
+                dm(&[("version", json!("1.0.0"))]),
+            )
+            .unwrap();
+        let point = ExtensionPoint::parse("input:guild.config-check").unwrap();
+        let digest = InputDigest::from_call(&json!({"kind": "guild.config-check"}), None).unwrap();
+        let ext = BTreeMap::from([(
+            NamespacedName::new("guild.config-errors").unwrap(),
+            json!([]),
+        )]);
+        let obs = ExtensionObservation::new(
+            StepIndex::new(0).unwrap(),
+            point.clone(),
+            digest.clone(),
+            ext,
+        )
+        .unwrap();
+        let err_obs = ExtensionObservation::new_error(
+            StepIndex::new(1).unwrap(),
+            point,
+            digest,
+            String::from("BAD"),
+            String::from("sample error"),
+        )
+        .unwrap();
+        engine
+            .record_extension_observation(obs.clone(), Some(String::from("guild-config")))
+            .unwrap();
+        engine
+            .record_extension_observation(err_obs.clone(), Some(String::from("guild-config")))
+            .unwrap();
+        (files, obs, err_obs)
+    }
+
+    const EXT_TAMPER_CASES: &[(&str, &str)] = &[
+        (
+            "case_id",
+            "DROP TRIGGER facts_no_update; UPDATE facts SET case_id = 'c-000001' WHERE kind = 'extension-observed';",
+        ),
+        (
+            "extra",
+            "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, '}', ',\"extra\":1}') WHERE kind = 'extension-observed';",
+        ),
+        (
+            "frac",
+            "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, '\"step_index\":0', '\"step_index\":0.5') WHERE kind = 'extension-observed';",
+        ),
+        (
+            "near_int",
+            "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, '\"step_index\":0', '\"step_index\":0.99999999999999999') WHERE kind = 'extension-observed';",
+        ),
+        (
+            "ns",
+            "DROP TRIGGER facts_no_update; UPDATE facts SET payload = replace(payload, 'guild.config-errors', 'other.config-errors') WHERE kind = 'extension-observed';",
+        ),
+        (
+            "dup",
+            "INSERT INTO facts (batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload) SELECT 'b-000099', 'f-000099', at_ms, spec_version, NULL, source, ref, method, kind, payload FROM facts WHERE kind = 'extension-observed' LIMIT 1;",
+        ),
+    ];
+
+    #[test]
+    fn extension_observed_sqlite_round_trip_and_tamper_rejection() {
+        let dir = scratch("store-ext-obs").unwrap();
+        let (files, obs, err_obs) = write_extension_trail(&dir, "ext.sqlite");
+        let ro = files.open_existing_sqlite("ext.sqlite").unwrap();
+        let world = replay_from_store(
+            &SqliteTrailStore::open_existing_granted(ro).unwrap(),
+            &ValidatorRegistry::new(),
+        )
+        .unwrap();
+        assert_eq!(world.cases().len(), 1);
+        let ext_map = world.extension_observations();
+        assert_eq!(ext_map.get(&StepIndex::new(0).unwrap()), Some(&obs));
+        assert_eq!(ext_map.get(&StepIndex::new(1).unwrap()), Some(&err_obs));
+
+        for (label, sql) in EXT_TAMPER_CASES {
+            let copy = format!("{label}.sqlite");
+            fs::copy(dir.join("ext.sqlite"), dir.join(&copy)).unwrap();
+            let raw = Connection::open(dir.join(&copy)).unwrap();
+            raw.execute_batch(sql).unwrap();
+            drop(raw);
+            let reopened =
+                SqliteTrailStore::open_existing_granted(files.open_existing_sqlite(&copy).unwrap())
+                    .unwrap();
+            assert!(
+                replay_from_store(&reopened, &ValidatorRegistry::new()).is_err(),
+                "tamper case {label} unexpectedly replayed"
+            );
+        }
+    }
+
+    #[test]
+    fn f1_t2_sqlite_replay_rejects_near_integer_visit_and_accepts_integral_float() {
+        let dir = scratch("store-exact-visit").unwrap();
+        let files = files_power_for(&dir);
+        let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
+        let store = SqliteTrailStore::open_granted(files.open_sqlite("v.sqlite").unwrap()).unwrap();
+        let mut engine = Engine::new(
+            spec,
+            store,
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+        )
+        .unwrap();
+        let ver = dm(&[("version", json!("1.0.0"))]);
+        engine
+            .open_case(&ProtocolName::new("release").unwrap(), ver.clone())
+            .unwrap();
+        engine
+            .observe_check(
+                &CheckId::new("release.ci-green").unwrap(),
+                &ver,
+                CheckOutcome::Passed,
+                None,
+            )
+            .unwrap();
+        drop(engine);
+
+        let sql = |from: &str, to: &str| {
+            let raw = Connection::open(dir.join("v.sqlite")).unwrap();
+            raw.execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS facts_no_update; UPDATE facts SET payload = replace(payload, '{from}', '{to}') WHERE kind = 'step-taken';"
+            ))
+            .unwrap();
+        };
+        let replay = || {
+            let ro = files.open_existing_sqlite("v.sqlite").unwrap();
+            replay_from_store(
+                &SqliteTrailStore::open_existing_granted(ro).unwrap(),
+                &ValidatorRegistry::new(),
+            )
+        };
+        sql(r#""visit":1"#, r#""visit":0.99999999999999999"#);
+        assert!(replay().is_err());
+        sql(r#""visit":0.99999999999999999"#, r#""visit":1.0"#);
+        assert!(replay().is_ok());
+    }
+
+    #[test]
+    fn n4_sqlite_replay_rejects_near_integer_case_data_and_accepts_exact_exponent() {
+        let dir = scratch("store-exact-data").unwrap();
+        let files = files_power_for(&dir);
+        let int_spec = r#"{"format":"telar.spec/1","name":"int-replay","governedBy":"spec-change","schemas":{"d":{"kind":"struct","fields":{"count":{"schema":{"kind":"number","integer":true,"min":0}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"ci","args":{"count":{"$field":"count"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+        let spec = InstallationSpec::from_json(int_spec).unwrap();
+        let store = SqliteTrailStore::open_granted(files.open_sqlite("d.sqlite").unwrap()).unwrap();
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let mut eng = Engine::new(spec, store, clock, ValidatorRegistry::new()).unwrap();
+        eng.open_case(&ProtocolName::new("p").unwrap(), dm(&[("count", json!(1))]))
+            .unwrap();
+        drop(eng);
+        let sql = |from: &str, to: &str| {
+            let q = format!(
+                "DROP TRIGGER IF EXISTS facts_no_update; UPDATE facts SET payload = replace(payload, '{from}', '{to}') WHERE kind = 'case-opened';"
+            );
+            Connection::open(dir.join("d.sqlite"))
+                .unwrap()
+                .execute_batch(&q)
+                .unwrap();
+        };
+        let replay = || {
+            let ro = SqliteTrailStore::open_existing_granted(
+                files.open_existing_sqlite("d.sqlite").unwrap(),
+            )
+            .unwrap();
+            replay_from_store(&ro, &ValidatorRegistry::new())
+        };
+        sql(r#""count":1"#, r#""count":1.00000000000000001"#);
+        assert!(matches!(replay(), Err(ReplayError::InvalidCaseData { .. })));
+        sql(r#""count":1.00000000000000001"#, r#""count":10e-1"#);
+        assert!(replay().is_ok());
     }
 }

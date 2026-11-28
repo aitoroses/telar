@@ -1,10 +1,9 @@
 use super::join_display;
 use crate::protocol::{
-    BoundKey, BoundLimit, BoundSpec, CasesSpec, ClassName, DataMap, ProtocolSpec, RoleName,
-    StepBound, ValidatorRegistry, validate_data_map,
+    BoundKey, BoundLimit, BoundSpec, CasesSpec, ClassName, DataMap, ExactJson, ProtocolSpec,
+    RoleName, StepBound, ValidatorRegistry, validate_data_map,
 };
 use crate::seat::{EligibleSeat, SeatId};
-use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +99,7 @@ pub(super) fn authorize_seat(
 
 fn effective_limit(bspec: &BoundSpec, data: &DataMap) -> BoundLimit {
     if let Some(bf) = &bspec.by_field
-        && let Some(Value::String(val)) = data.get(&bf.field)
+        && let Some(ExactJson::String(val)) = data.get(&bf.field)
         && let Some(&lim) = bf.values.get(val)
     {
         return lim;
