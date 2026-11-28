@@ -192,6 +192,8 @@ pub enum ReplayError {
     },
     #[error("unsupported parent case on {case_id}")]
     UnsupportedParent { case_id: String },
+    #[error("unsupported trail fact kind {kind}")]
+    UnsupportedFact { kind: String },
     #[error("duplicate extension observation for step {step_index}")]
     DuplicateExtensionObservation { step_index: u64 },
 }
@@ -365,25 +367,30 @@ pub(super) fn apply_entry_to_table(
         .ok_or_else(|| ReplayError::MissingSpecArtifact {
             cases_hash: spec_hash.as_str().to_owned(),
         })?;
-    match entry.fact() {
+    apply_fact_to_table(table, spec, entry.fact(), validators)
+}
+
+fn apply_fact_to_table(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    fact: &Fact,
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    match fact {
         Fact::CaseOpened {
-            case_id,
-            protocol,
+            case_id: id,
+            protocol: p,
             parent,
             data,
-        } => apply_open(
-            table,
-            spec,
-            (case_id, protocol, parent.as_ref(), data),
-            validators,
-        ),
+            ..
+        } => apply_open(table, spec, (id, p, parent.as_ref(), data), validators),
         Fact::CheckObserved {
-            case_id,
+            case_id: id,
             check,
             args,
             ok,
             ..
-        } => apply_check_observed(table, spec, (case_id, check, args, *ok), validators),
+        } => apply_check_observed(table, spec, (id, check, args, *ok), validators),
         Fact::StepTaken {
             case_id,
             step,
@@ -403,10 +410,26 @@ pub(super) fn apply_entry_to_table(
         ),
         Fact::CaseClosed { case_id, state } => apply_case_closed(table, spec, case_id, state),
         Fact::CaseCancelled { case_id, reason } => {
-            apply_case_cancelled(table, spec, case_id, reason)
+            apply_case_cancelled(table, spec, case_id, reason.as_str())
         }
         Fact::ExtensionObserved(_) => Ok(()),
+        Fact::SeatBound { .. }
+        | Fact::SeatClosed { .. }
+        | Fact::RoleAvailabilityChanged { .. }
+        | Fact::AnswerRecorded { .. }
+        | Fact::AuthorizationRecorded { .. }
+        | Fact::MessageRecorded { .. }
+        | Fact::CaseDataRecorded { .. }
+        | Fact::BoundLimitReached { .. }
+        | Fact::BoundResolved { .. }
+        | Fact::ChildEnded { .. } => unsupported_fact(fact),
     }
+}
+
+fn unsupported_fact(fact: &Fact) -> Result<(), ReplayError> {
+    Err(ReplayError::UnsupportedFact {
+        kind: fact.kind_str().to_owned(),
+    })
 }
 
 fn join_display<T: Display>(items: Vec<T>) -> String {

@@ -4,11 +4,12 @@ use super::{
     find_enabled_step, validate_check_observation,
 };
 use crate::protocol::{
-    CaseId, CheckId, DataMap, InstallationSpec, ProtocolName, StateName, ValidatorRegistry,
+    CaseId, CheckId, DataMap, InstallationSpec, NonEmptyString, ProtocolName, StateName,
+    ValidatorRegistry,
 };
 use crate::trail::{
-    BatchId, Entry, ExtensionObservation, Fact, FactId, Provenance, StepIndex, StoreError,
-    TrailStore,
+    BatchId, Entry, ExtensionObservation, Fact, FactId, OpenOrigin, Provenance, StepIndex,
+    StoreError, TrailStore,
 };
 use crate::world::{Clock, TimestampMs};
 use core::slice;
@@ -206,6 +207,9 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             case_id: case_id.clone(),
             protocol: protocol.clone(),
             parent: None,
+            for_role: None,
+            scope: None,
+            origin: OpenOrigin::External,
             data,
         };
         if let Err(err) = self.stage(&mut staged, "open", fact) {
@@ -264,12 +268,12 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         case_id: &CaseId,
         reason: String,
     ) -> Result<Vec<Entry>, EngineError> {
-        if reason.is_empty() {
+        let Ok(reason) = NonEmptyString::new(reason) else {
             return Err(EngineError::InvalidCancel {
                 case_id: case_id.as_str().to_owned(),
                 reason: String::from("cancel reason must not be empty"),
             });
-        }
+        };
         if !self.reducer.table().cases.contains_key(case_id) {
             return Err(EngineError::UnknownCase {
                 case_id: case_id.as_str().to_owned(),

@@ -7,12 +7,12 @@ mod tests {
     use std::path::Path;
     use telar_core::case::{CasePhase, CheckOutcome, Engine, ReplayError, replay_from_store};
     use telar_core::protocol::{
-        CasesHash, CheckId, DataMap, InstallationSpec, NamespacedName, ProtocolName,
+        CasesHash, CheckId, DataMap, ExactJson, InstallationSpec, NamespacedName, ProtocolName,
         StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::trail::{
-        Entry, ExtensionObservation, ExtensionPoint, InputDigest, StepIndex, StoreError,
-        StoredEntry, StoredProvenance, TrailStore,
+        BoundResolution, Entry, ExtensionObservation, ExtensionPoint, InputDigest, StepIndex,
+        StoreError, StoredEntry, StoredProvenance, TrailError, TrailStore,
     };
     use telar_core::world::{GrantIssuer, ManualClock, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
@@ -239,6 +239,90 @@ mod tests {
             replay_from_store(&store2, &ValidatorRegistry::new()),
             Err(ReplayError::PinnedVersionMismatch { .. })
         ));
+    }
+
+    const BOUND_PARITY_JSON: &str =
+        include_str!("../../../docs/design/examples/bound-resolution-parity.json");
+    const T5A_TRAIL_LINES: &str = concat!(
+        "case-opened|c-1|{\"case_id\":\"c-1\",\"protocol\":\"release\",\"origin\":{\"kind\":\"external\"},\"data\":{\"version\":\"1\"}}\n",
+        "case-opened|c-2|{\"case_id\":\"c-2\",\"protocol\":\"release\",\"parent\":\"c-1\",\"for_role\":\"lead\",\"scope\":\"alpha\",\"origin\":{\"kind\":\"child-effect\",\"parent_case_id\":\"c-1\",\"parent_step\":\"spawn\"},\"data\":{\"version\":\"2\"}}\n",
+        "seat-bound|c-1|{\"seat_id\":\"s-1\",\"role\":\"lead\",\"binding\":{\"kind\":\"case\",\"case_id\":\"c-1\"}}\n",
+        "seat-bound|-|{\"seat_id\":\"s-2\",\"role\":\"lead\",\"binding\":{\"kind\":\"scope\",\"scope\":\"alpha\"}}\n",
+        "seat-bound|-|{\"seat_id\":\"s-3\",\"role\":\"owner\",\"binding\":{\"kind\":\"all\"}}\n",
+        "seat-closed|-|{\"seat_id\":\"s-2\"}\n",
+        "role-availability-changed|-|{\"role\":\"owner\",\"available\":false,\"reason\":\"away\"}\n",
+        "answer-recorded|c-1|{\"case_id\":\"c-1\",\"seat_id\":\"s-1\",\"role\":\"lead\",\"shape\":\"bound-resolution\",\"payload\":{\"_tag\":\"Hold\",\"rationale\":\"wait\"}}\n",
+        "authorization-recorded|c-1|{\"case_id\":\"c-1\",\"class\":\"money\",\"by_seat\":\"s-1\",\"by_role\":\"lead\",\"on_behalf_of\":\"owner\"}\n",
+        "message-recorded|c-1|{\"case_id\":\"c-1\",\"origin\":{\"kind\":\"direct-seat\",\"from_seat\":\"s-1\"},\"from_role\":\"lead\",\"to_role\":\"owner\",\"message_kind\":\"note\",\"payload\":{\"text\":\"hi\"},\"rendered\":\"hi\"}\n",
+        "message-recorded|c-1|{\"case_id\":\"c-1\",\"origin\":{\"kind\":\"step-effect\",\"step\":\"ask\"},\"to_role\":\"owner\",\"message_kind\":\"note\",\"payload\":{\"text\":\"yo\"},\"rendered\":\"yo\"}\n",
+        "case-data-recorded|c-1|{\"case_id\":\"c-1\",\"field\":\"log\",\"mode\":\"append\",\"value\":{\"ok\":true}}\n",
+        "bound-limit-reached|c-1|{\"case_id\":\"c-1\",\"bound\":{\"kind\":\"shared\",\"name\":\"exchanges\"},\"step\":\"talk\",\"limit\":2.0,\"owner_role\":\"lead\"}\n",
+        "bound-resolved|c-1|{\"case_id\":\"c-1\",\"bound\":{\"kind\":\"inline\",\"step\":\"talk\"},\"step\":\"talk\",\"resolution\":\"hold\",\"note\":\"keep open\"}\n",
+        "check-observed|c-1|{\"case_id\":\"c-1\",\"check\":\"release.ci-green\",\"args\":{\"version\":\"1\"},\"ok\":true}\n",
+        "step-taken|c-1|{\"case_id\":\"c-1\",\"step\":\"verify-ci\",\"from\":\"boarded\",\"to\":\"verified\",\"visit\":1}\n",
+        "case-closed|c-1|{\"case_id\":\"c-1\",\"state\":\"released\"}\n",
+        "case-cancelled|c-2|{\"case_id\":\"c-2\",\"reason\":\"stopped\"}\n",
+        "child-ended|c-1|{\"parent_case_id\":\"c-1\",\"child_case_id\":\"c-2\",\"protocol\":\"release\",\"outcome\":\"cancelled\"}\n",
+    );
+
+    #[test]
+    fn t5a_all_fact_variants_round_trip_and_bound_parity() {
+        let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
+        let mut store = SqliteTrailStore::open_in_memory().unwrap();
+        let hash = spec.cases().cases_hash();
+        store
+            .put_spec_artifact(
+                hash,
+                spec.cases().canonical_cases_json(),
+                TimestampMs::new(1),
+            )
+            .unwrap();
+        let hash = hash.as_str();
+        let checked: Vec<Entry> = T5A_TRAIL_LINES
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                let mut p = line.splitn(3, '|');
+                let (k, c, raw) = (p.next().unwrap(), p.next().unwrap(), p.next().unwrap());
+                let mut row = make_cross_entry(hash, "c-1").to_stored();
+                (row.batch_id, row.id, row.case_id, row.kind, row.payload) = (
+                    "b-1".into(),
+                    format!("f-{i:06}"),
+                    (c != "-").then(|| c.into()),
+                    k.into(),
+                    parse_exact_json(raw).unwrap(),
+                );
+                row.check().unwrap()
+            })
+            .collect();
+        store.append_batch(&checked).unwrap();
+        let reloaded = store.read_all().unwrap();
+        assert_eq!(reloaded.len(), checked.len());
+        for (orig, raw) in checked.iter().zip(reloaded) {
+            assert_eq!(raw.check().unwrap().fact(), orig.fact());
+        }
+        let mut bad = checked[5].to_stored();
+        bad.case_id = Some("c-1".into());
+        assert_eq!(bad.check().unwrap_err(), TrailError::CaseIdMismatch);
+    }
+
+    #[test]
+    fn t5a_bound_resolution_parity() {
+        let doc = parse_exact_json(BOUND_PARITY_JSON).unwrap();
+        for item in doc.get("valid").unwrap().as_array().unwrap() {
+            let p = BoundResolution::from_exact(item.get("payload").unwrap()).unwrap();
+            let g = |k| item.get(k).and_then(ExactJson::as_str);
+            assert_eq!(Some(p.kind().as_str()), g("expectedKind"));
+            assert_eq!(Some(p.note().as_str()), g("expectedNote"));
+        }
+        for item in doc.get("invalid").unwrap().as_array().unwrap() {
+            assert!(BoundResolution::from_exact(item.get("payload").unwrap()).is_err());
+        }
+        let mut bad_lim = make_cross_entry(&"a".repeat(64), "c-1").to_stored();
+        let raw = r#"{"case_id":"c-1","bound":{"kind":"shared","name":"exchanges"},"step":"talk","limit":1.00000000000000001,"owner_role":"lead"}"#;
+        bad_lim.kind = "bound-limit-reached".into();
+        bad_lim.payload = parse_exact_json(raw).unwrap();
+        assert!(bad_lim.check().is_err());
     }
 
     fn write_extension_trail(
