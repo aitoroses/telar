@@ -83,6 +83,10 @@ mod tests {
         let close = StepName::new("close").unwrap();
         assert_eq!(crs.resolve_step(&by_kind), Some(&close));
         assert_eq!(crs.resolve_step(&by_tag), None);
+        let mut n1 = parse_strict_json(BASE).unwrap();
+        n1["classes"]["other"] = n1["classes"]["ops"].clone();
+        n1["protocols"]["conv"]["engineManagedFields"]["pendingClass"]["default"] = json!("other");
+        assert!(stored(&n1).admit().is_ok());
     }
 
     #[test]
