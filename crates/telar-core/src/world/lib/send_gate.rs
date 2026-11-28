@@ -12,6 +12,8 @@ pub enum GateError {
     Failed { message: String },
     #[error("malformed send gate verdict: {message}")]
     MalformedVerdict { message: String },
+    #[error("{message}")]
+    PluginRequired { message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
