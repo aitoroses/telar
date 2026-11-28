@@ -175,3 +175,118 @@ From design review round 2. Each is binding and proved by its named test.
 | Requirement | Test |
 |---|---|
 | Deadline boundary: the deadline is the last instant a receipt counts. A batch at time `t` first records the misses whose deadline is strictly before `t`, then applies its own input. So a receipt at exactly the deadline meets the ack, and one a millisecond after it is recorded after that attempt's miss. Live and replay order them the same way | `receipt_at_deadline_boundary_live_and_replay`: receipts at deadline − 1 ms and at the deadline meet the ack, one at deadline + 1 ms follows the miss, each live and on replay (PR 2, replay half in PR 3) |
+
+## 11. Addendum for PRs 2–4 (Post-T6a / T7a / T8a / T9a-1)
+
+Settled against `telar` `main` (`a44a355`, T8a) and the T7a (`origin/t7a/4b`), T6a (`origin/t6a/5b`), and T9a slice 1 (`origin/t9a/2`) stacks. PR 1 (`#77`, `#78`) already landed `AckDecl`, `DurationMs`, `MissPolicy`, `builtin_ack_schema()`, `AnswerShape::ack()`, the four trail facts, and `OpenOrigin::AckMissed`. PRs 2–4 build on T7a + T6a + PR 1 with the exact seams below.
+
+### 11.1 `Attempt` in `protocol` and `MissPolicy` Cleanup
+
+1. Move `Attempt(NonZeroU32)` from `crates/telar-core/src/trail/lib/mod.rs` to `crates/telar-core/src/protocol/lib/ids.rs` (beside `FactId`, which T6a already moved), and re-export `pub use crate::protocol::Attempt;` from `telar-core::trail` so external callers keep working.
+2. Add `Attempt::next(self) -> Option<Self>` (`self.0.checked_add(1).map(Self)`).
+3. Change `MissPolicy::action_for(&self, attempt: Attempt) -> Option<&MissAction>` (zero is unrepresentable) and back `MissPolicy` with T6a's `protocol::NonEmptyVec<MissAction>` instead of `Vec<MissAction>`.
+4. Delete the duplicate `parse_attempt` / `encode_attempt` helpers between `trail/lib/acks.rs` and `trail/lib/codec.rs`; keep one pair in `trail/lib/codec.rs`.
+5. Adapt `protocol::builtin_ack_schema()` to T6a's `TypeSchema { kind, annotations }` struct with descriptions on `Understood`, `WillDo`, and `Cannot.reason` so `answer_instructions` and `telar draft` work on `"ack"` debts without special cases.
+
+### 11.2 `RecordedMessage` and `PendingDelivery` Shape (`case/lib/delivery.rs`)
+
+T6a's `RecordedMessage` collapses delivered and withheld seats into one `settled_seats` set and drops the emission timestamp, and `PendingDelivery` hard-codes `Attempt::FIRST`. Replace them with:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::case) enum AckStatus {
+    None,      // effective_ack == AckDecl::None
+    Open,      // unmet, payable (if Answer) and eligible for due misses while policy has an action
+    Met,       // met by MessageRead (for Read) or MessageAcked (for Answer)
+    Exhausted, // last MissAction ran as Open (no further delivery)
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::case) struct RecordedMessage {
+    pub fact_id: FactId,
+    pub to_role: RoleName,
+    pub message_kind: MessageKindName,
+    pub rendered: String,
+    pub recorded_at: TimestampMs,          // from MessageRecorded Entry::at()
+    pub delivered_seats: BTreeSet<SeatId>, // monotonic; populated ONLY by Fact::MessageDelivered
+    pub withheld_seats: BTreeSet<SeatId>,  // withheld on current_attempt; cleared on Redeliver
+    pub current_attempt: Attempt,          // starts at Attempt::FIRST; increments on Redeliver
+    pub deadline_base_at: TimestampMs,     // recorded_at for Attempt 1; AckMissed Entry::at() for Attempt k+1
+    pub ack_status: AckStatus,
+    pub missed_attempts: BTreeSet<Attempt>, // enforces (FactId, Attempt) uniqueness in reducer
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::case) struct PendingDelivery {
+    pub case_id: CaseId,
+    pub message: FactId,
+    pub seat_id: SeatId,
+    pub attempt: Attempt,
+}
+```
+
+Rules:
+- **Delivered vs. withheld stays strictly separate:** `apply_delivery_fact` inserts into `msg.delivered_seats` ONLY on `Fact::MessageDelivered(MessageDelivery)` (and removes `seat_id` from `withheld_seats` if a prior attempt had withheld it); `Fact::MessageWithheld` inserts ONLY into `msg.withheld_seats`. `record_read`, message-subject `admit_answer`/`submit_answer`, and replay of `MessageRead`/`MessageAcked` check `msg.delivered_seats.contains(seat_id)` exclusively — a withheld seat is always refused with `MESSAGE_NOT_DELIVERED`.
+- **`PendingDelivery.attempt` replaces the `Attempt::FIRST` hard-code:** `record_message_and_queue_deliveries` passes `entry.at()` via `MessageMeta` and queues `Attempt::FIRST`; `drain_pending_deliveries` passes `pending.attempt` into `MessageDelivery::from_verdict` and `Fact::MessageWithheld`; `apply_delivery_fact` checks `expected.attempt == attempt` instead of `attempt == Attempt::FIRST`.
+- **Redelivery attempt update:** applying `Fact::AckMissed { action: MissActionKind::Redeliver, attempt, .. }` inserts `attempt` into `msg.missed_attempts`, sets `msg.current_attempt = attempt.next()`, sets `msg.deadline_base_at = entry.at()`, clears `msg.withheld_seats`, and queues `PendingDelivery { case_id, message, seat_id, attempt: next_attempt }` for every currently active eligible seat of `msg.to_role` in `BTreeMap` `SeatId` order.
+- **Exhaustion is trail-driven, never clock-driven:** `debts()` is a pure function of `CaseTable` (never `Clock::now()`). Applying `Fact::AckMissed { action: MissActionKind::Open, attempt, .. }` inserts `attempt` into `msg.missed_attempts`; when `policy.action_for(attempt.next())` is `None`, `msg.ack_status` becomes `AckStatus::Exhausted` (ending the ack debt deterministically from the trail). A `Redeliver` leaves `ack_status == AckStatus::Open` even if `policy.action_for(next)` is `None`, so the freshly redelivered attempt remains readable/payable while no further `ack-missed` can fire.
+- **Late `bind_seat` delivery on closed cases:** in `queue_seat_bound_deliveries`, keep T6a's rule for `CasePhase::Open` (`msg.current_attempt` for unsettled seats). For `CasePhase::Closed | CasePhase::Cancelled`, queue `msg.current_attempt` ONLY for messages with `msg.ack_status == AckStatus::Open` that are not yet in `delivered_seats` or `withheld_seats` for `seat_id` (so seat handoff across `close-seat` + `bind-seat` can receive and pay an outliving ack debt, while closed cases without open acks get no spurious deliveries).
+
+### 11.3 Widening `queries.rs` and `engine_ops.rs` Without Weakening Closed-Case Immutability
+
+Keep state-mutating operations and receipt operations separated by typed guards so a closed or cancelled case can never change state, data, bounds, or emit new messages.
+
+1. **`queries.rs` (`compute_case_debts`):** split into two composed functions:
+   - `compute_state_debts(artifacts, table, rec, viewer)`: returns `Vec::new()` immediately when `rec.snapshot.phase() != CasePhase::Open`. Emits `OpenDebt` with `subject: DebtSubject::State` (pending bound or reachable `(state, role)` shapes with T7a seat-label filtering).
+   - `compute_ack_debts(artifacts, table, rec)`: runs for **every** `CasePhase` (`Open`, `Closed`, `Cancelled`, `FinalPendingEffects`). Uses `rec.snapshot.spec_version()` (pinned artifact, never `engine.spec_cases()`). For each `msg` in `rec.messages` with `msg.ack_status == AckStatus::Open` and `effective_ack(pinned_spec, proto, &msg.message_kind) == AckDecl::Answer { shape, .. }`, emits `OpenDebt { case_id, role: msg.to_role, shape: AnswerShape::from_ack_schema(shape), variants: None, reason: None, subject: DebtSubject::Message(msg.fact_id) }`.
+   - `compute_seat_debts` continues checking `seat_eligible_for_case(active, case_id, scope)`; because `case_id` and `scope` are immutable after `CaseOpened`, eligibility on a closed case matches eligibility when it closed.
+2. **`engine_ops.rs` (two distinct seat/case guards):**
+   - `check_open_case_and_seat(table, case_id, seat_id) -> Result<(&CaseRecord, EligibleSeat<'_>), EngineError>`: keeps `rec.snapshot.phase() != CasePhase::Open => Err(CaseNotOpen)`. Every state-mutating entry (`DebtSubject::State` admit/submit, `send_message`, `cancel_case`) calls ONLY this guard.
+   - `check_receipt_case_and_seat(table, case_id, seat_id) -> Result<(&CaseRecord, EligibleSeat<'_>), EngineError>`: checks `UnknownCase`, `UnknownSeat`, `SeatClosed`, `SeatNotEligible` across all `CasePhase`s. Called ONLY by `record_read` and `DebtSubject::Message(_)` admit/submit.
+3. **One answer admission path (`admit_answer` + `submit_answer`):**
+   - Extend `Engine::admit_answer` to take `subject: DebtSubject` (and store `spec_version: CasesHash` on `AdmittedAnswer` alongside `debt: OpenDebt`). Never add a second ack admission path.
+   - Extend `resolve_debt_schema` in `case/lib/answer.rs` to map `AnswerShape::ack()` to `protocol::builtin_ack_schema()` alongside `AnswerShape::bound_resolution()` and `spec.schemas().get(name)`.
+   - For `DebtSubject::Message(msg_id)`, refusal precedence in `run_admit_answer` is:
+     1. `check_receipt_case_and_seat` (`UnknownCase` → `UnknownSeat` → `SeatClosed` → `SeatNotEligible`),
+     2. message lookup in `rec.messages` and `AckDecl::Answer` + `ack_status == AckStatus::Open` (`DebtNotOpen`),
+     3. role match `eligible.role() == &msg.to_role` (`WrongRole`),
+     4. delivery check `msg.delivered_seats.contains(seat_id)` (`MessageNotDelivered`),
+     5. schema check via `check_answer(pinned_spec, &ack_debt, payload, validators)` (`InvalidAnswerShape { problems }`).
+   - On `submit_answer(seat_id, admitted)` when `admitted.debt().subject()` is `DebtSubject::Message(msg_id)`: stage due misses first (see §11.4), re-check `check_receipt_case_and_seat` + `ack_status == AckStatus::Open` + `delivered_seats.contains(seat_id)` on `staged.table`, stage `Fact::MessageAcked`, do NOT advance steps on `case_id`, advance only `batch_touched` cases (e.g., a case opened by a due `open` miss in the same batch), drain pending deliveries, commit.
+   - `Engine::record_read(case_id, message, seat_id)`: stage due misses first, check `check_receipt_case_and_seat`, message exists (`UnknownMessage` / `DebtNotOpen`), `eligible.role() == &msg.to_role` (`WrongRole`), `msg.delivered_seats.contains(seat_id)` (`MessageNotDelivered`), stage `Fact::MessageRead`, mark `ack_status = AckStatus::Met` if `effective_ack` is `AckDecl::Read` (recording `MessageRead` is also valid for `Answer` and `None` messages so time-to-read measures work), advance only `batch_touched` cases, drain deliveries, commit.
+
+### 11.4 Shared Due-Miss Function and Replay Ordering (Lesson 21)
+
+Place one pure module `crates/telar-core/src/case/lib/acks.rs` shared by live `Engine` and `replay_from_store_with`:
+
+- `due_misses(artifacts, table, batch_at: TimestampMs) -> Vec<DueMiss>`: scans cases in `BTreeMap` `CaseId` order, messages in emission order; yields every message with `ack_status == AckStatus::Open`, `effective_ack` having `(within, on_miss)`, `on_miss.action_for(msg.current_attempt) == Some(action)`, and `deadline_at < batch_at` (strict `<`, saturating addition `deadline_base_at + within` checked against `TimestampMs`, preserving §10 where a receipt at `== deadline_at` beats the miss).
+- `resolve_miss_open_data(msg, case_id, data_map) -> DataMap`: one pure mapper for `MissAction::Open.dataMap` (`$message: id|kind|toRole|case`, `$literal`) used by both live staging and replay verification.
+- **Batch layout (satisfies formal property E2 and §10):**
+  - `Engine::advance_clock()`: stages `Fact::ClockAdvanced { at_ms }` first with `at_ms = JsonInteger::from_i64(now.as_i64())`, then runs `stage_due_misses(&mut staged)` at `now`, then `advance_ready_steps` on `batch_touched`, then `drain_pending_deliveries`, then commits. A clock tick with zero due misses appends `[ClockAdvanced]` (never an empty batch).
+  - Every other batch-writing `Engine` method (including `rehearse_answer` so `telar check` and `telar answer` agree) runs `stage_due_misses(&mut staged)` at `now` immediately after `begin_batch` and before staging its own input fact.
+  - Replay checks `at_ms.as_i64() == entry.at().as_i64()` on `ClockAdvanced`, computes `due_misses(artifacts, table, batch[0].at())` right after `ClockAdvanced` (if present) or at batch index 0, and requires the exact `AckMissed` + mandatory effect sequence (`Redeliver` → `PendingDelivery` with `attempt + 1` settled in the batch; `Open` → `CaseOpened { origin: AckMissed { message, attempt } }` with exact `resolve_miss_open_data` and target `for_role`) before the batch's own input fact. Missing due misses fail with `MISSING_DUE_MISS`; missing effects fail with `MISSING_MISS_EFFECT`; early, duplicate, or already-met misses fail replay.
+- **Constructors & `SendGate`:** `Engine::new` and `Engine::open_existing` take both `evaluators: Box<dyn CheckEvaluator>` (T7a) and `send_gate: Option<Box<dyn SendGate>>` (T6a). `redeliver` runs through that same required `send_gate` (no `AllowAll` fallback; Lesson 20).
+
+### 11.5 Scoping Step Evaluation to Batch-Touched Cases (T7a r1 F2)
+
+In T7a, `find_next_step` (`engine.rs:857`) and `stage_stays` (`engine.rs:911`) iterate over every `case_id` in `staged.table.cases`. With T9a, every `clock-advanced` tick or closed-case `read`/`ack` would re-invoke plugin evaluators on every unrelated waiting case in the world.
+
+Fix in `CaseTable` (shared by live and replay):
+1. Add `pub batch_touched: BTreeSet<CaseId>` on `CaseTable` (cleared at end of batch alongside `batch_entered`, `batch_answers`, `batch_messages`).
+2. Populate `batch_touched` inside `apply_entry_to_table` strictly for facts that can enable an auto-step on a case:
+   - `CaseOpened { case_id, .. }` | `StepTaken { case_id, .. }` | `CheckObserved { case_id, .. }` | `AnswerRecorded { case_id, .. }` | `AuthorizationRecorded { case_id, .. }` | `MessageRecorded { case_id, .. }` | `CaseDataRecorded { case_id, .. }` | `BoundLimitReached { case_id, .. }` | `BoundResolved { case_id, .. }` → insert `case_id`.
+   - `ChildEnded { parent_case_id, .. }` → insert `parent_case_id` (covers parent `children(ended | ended-in)` needs; `CaseClosed`/`CaseCancelled` emit `ChildEnded` and have no outgoing steps of their own).
+   - `ClockAdvanced`, `MessageDelivered`, `MessageWithheld`, `MessageRead`, `MessageAcked`, `AckMissed`, `SeatBound`, `SeatClosed`, `RoleAvailabilityChanged`, `ExtensionObserved` → insert **nothing**.
+3. Restrict `Engine::find_next_step`, `Engine::stage_stays`, and replay's `verify_table_batch_complete` step/stay checks to `table.batch_touched` (in deterministic `BTreeSet` order), keeping `table.batch_entered` for deciding-state entry checks. Soundness: no `NeedSpec` depends on seats, role availability, or another open case's data (`children` matches only ended children via `ChildEnded`), and `std` checks are pure functions of the case's own resolved args, so an untouched case cannot become newly enabled by this batch.
+4. Consequence: a `clock-advanced` tick with no `open` miss touches zero cases and invokes zero evaluators; a tick whose `open` miss opens case `c-k` evaluates only `c-k` (and anything `c-k` cascades into).
+
+### 11.6 Additional Binding Tests and Formal Guard for PRs 2–3
+
+| Requirement | Test / Mutant |
+|---|---|
+| Closed-case immutability stays intact while ack debts stay payable | `closed_case_rejects_state_answer_message_and_cancel_while_accepting_ack_and_read` (PR 2) |
+| Withheld delivery never satisfies `read` or `ack`; later redelivery that succeeds does | `withheld_seat_refused_until_redelivery_delivers` (PR 2) |
+| Clock tick and closed-case receipt do not call evaluators on unrelated waiting cases; an `open` miss evaluates only the newly opened case | `clock_tick_does_not_call_unrelated_plugin_evaluator` (PR 2) |
+| `ClockAdvanced.at_ms` must equal `Entry::at()` on replay | `clock_advanced_at_ms_mismatch_fails_replay` (PR 3) |
+| Formal explorer & mutant guard (Lesson 19) | Extend `core-formal` explorer with an ack-bearing message + clock advance + closed-case receipt, and add a seeded mutant (e.g., skipping a due miss or treating withheld as delivered) caught by `just formal-mutants` (PR 3) |
+
