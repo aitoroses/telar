@@ -1,4 +1,4 @@
-use super::steps::children_need_met;
+use super::steps::{bound_reached_met, children_need_met};
 use super::{CasePhase, CaseRecord, CaseTable};
 use crate::protocol::{
     BoundLimit, CaseId, CasesHash, CasesSpec, ExactJson, NeedSpec, NonEmptyString, ProtocolSpec,
@@ -91,7 +91,7 @@ fn reachable_role(
 ) -> ReachableRole {
     let (mut reachable, mut catch_all, mut variants) = (false, false, BTreeSet::new());
     for step in proto.steps.iter().filter(|s| s.from == rec.snapshot.state) {
-        if !step_reachable_for_debt(step, table, rec) {
+        if !step_reachable_for_debt(proto, step, table, rec) {
             continue;
         }
         for need in &step.needs {
@@ -119,25 +119,48 @@ fn reachable_role(
     }
 }
 
-fn step_reachable_for_debt(step: &StepSpec, table: &CaseTable, rec: &CaseRecord) -> bool {
+fn step_reachable_for_debt(
+    proto: &ProtocolSpec,
+    step: &StepSpec,
+    table: &CaseTable,
+    rec: &CaseRecord,
+) -> bool {
     if let Some(key) = step.bound_key()
-        && rec.locked_bounds.contains(&key)
+        && (rec.locked_bounds.contains(&key) || rec.reached_bounds.contains(&key))
     {
         return false;
     }
-    step.needs.iter().all(|n| match n {
+    step.needs
+        .iter()
+        .all(|n| need_reachable_for_debt(proto, n, table, rec))
+}
+
+fn need_reachable_for_debt(
+    proto: &ProtocolSpec,
+    need: &NeedSpec,
+    table: &CaseTable,
+    rec: &CaseRecord,
+) -> bool {
+    match need {
         NeedSpec::Children {
             protocol,
             condition,
+            filter,
             allow_empty,
-        } => children_need_met(table, rec, (protocol.as_ref(), condition, *allow_empty)),
+        } => children_need_met(
+            table,
+            rec,
+            (protocol.as_ref(), condition, filter.as_ref(), *allow_empty),
+        ),
+        NeedSpec::BoundReached { step } => bound_reached_met(proto, rec, step),
+        NeedSpec::Any { of } => of
+            .iter()
+            .any(|sub| need_reachable_for_debt(proto, sub, table, rec)),
         NeedSpec::Check { .. }
-        | NeedSpec::Any { .. }
         | NeedSpec::Answer { .. }
         | NeedSpec::Authorization(_)
-        | NeedSpec::Message { .. }
-        | NeedSpec::BoundReached { .. } => true,
-    })
+        | NeedSpec::Message { .. } => true,
+    }
 }
 
 pub(super) fn compute_seat_debts(

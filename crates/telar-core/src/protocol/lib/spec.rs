@@ -1,7 +1,7 @@
 use super::admit::{admit_cases_json, admit_installation_exact};
 use super::ids::{
-    ActionId, BoundName, CasesHash, CheckId, ClassName, MessageKindName, ProtocolName, RoleName,
-    RosterHash, SchemaName, SpecHash, StateName, StepName,
+    ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, MessageKindName, ProtocolName,
+    RoleName, RosterHash, SchemaName, SpecHash, StateName, StepName,
 };
 use super::jcs::{ExactJson, JsonInteger, parse_exact_json};
 use super::schema::{DataMap, TypeSchema};
@@ -9,7 +9,7 @@ use super::template::ParsedTemplate;
 use core::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -200,10 +200,61 @@ pub enum AuthorizationTarget {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FinalStateName(StateName);
+
+impl FinalStateName {
+    pub(super) const fn new_admitted(state: StateName) -> Self {
+        Self(state)
+    }
+
+    #[must_use]
+    pub const fn as_state(&self) -> &StateName {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for FinalStateName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildFilter {
+    child_field: FieldName,
+    parent_field: FieldName,
+}
+
+impl ChildFilter {
+    pub(super) const fn new_admitted(child_field: FieldName, parent_field: FieldName) -> Self {
+        Self {
+            child_field,
+            parent_field,
+        }
+    }
+
+    #[must_use]
+    pub const fn child_field(&self) -> &FieldName {
+        &self.child_field
+    }
+
+    #[must_use]
+    pub const fn parent_field(&self) -> &FieldName {
+        &self.parent_field
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildrenCondition {
     Ended,
     State(StateName),
+    EndedIn(FinalStateName),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,6 +275,7 @@ pub enum NeedSpec {
     Children {
         protocol: Option<ProtocolName>,
         condition: ChildrenCondition,
+        filter: Option<ChildFilter>,
         allow_empty: bool,
     },
     Message {
@@ -410,6 +462,7 @@ impl AdmittedRoleAnswerShape {
 }
 
 pub type RoleAnswerShapeMap = BTreeMap<(StateName, RoleName), AdmittedRoleAnswerShape>;
+pub(super) type ProtocolAdmission = (RoleAnswerShapeMap, BTreeSet<BoundKey>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolSpec {
@@ -425,12 +478,18 @@ pub struct ProtocolSpec {
     pub bounds: BTreeMap<BoundName, BoundSpec>,
     pub steps: Vec<StepSpec>,
     pub role_answer_shapes: RoleAnswerShapeMap,
+    pub linked_bounds: BTreeSet<BoundKey>,
 }
 
 impl ProtocolSpec {
     #[must_use]
     pub fn is_final(&self, state: &StateName) -> bool {
         self.final_states.contains(state)
+    }
+
+    #[must_use]
+    pub fn is_bound_linked(&self, key: &BoundKey) -> bool {
+        self.linked_bounds.contains(key)
     }
 
     #[must_use]
@@ -556,13 +615,14 @@ impl CasesSpec {
         }
     }
 
-    pub(super) fn set_role_shapes(
+    pub(super) fn set_protocol_admission(
         &mut self,
-        role_shapes: BTreeMap<ProtocolName, RoleAnswerShapeMap>,
+        admitted: BTreeMap<ProtocolName, ProtocolAdmission>,
     ) {
-        for (pname, shapes) in role_shapes {
+        for (pname, (shapes, linked)) in admitted {
             if let Some(proto) = self.protocols.get_mut(&pname) {
                 proto.role_answer_shapes = shapes;
+                proto.linked_bounds = linked;
             }
         }
     }

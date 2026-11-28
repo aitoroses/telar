@@ -6,9 +6,10 @@ use super::schema::{
     FieldSchema, TypeSchema, ValidatorRegistry, find_schema_ref_issues, validate_value,
 };
 use super::spec::{
-    AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, CasesSpec, ChildrenCondition,
-    EffectSpec, MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode,
-    RoleAnswerShapeMap, RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
+    AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundKey, CasesSpec, ChildFilter,
+    ChildrenCondition, EffectSpec, MessageDecl, NeedSpec, ProtocolAdmission, ProtocolSpec,
+    RecordDataSource, RecordMode, RoleAnswerShapeMap, RosterSpec, SpecProblem, SpecProblemKind,
+    StepBound, StepSpec,
 };
 use super::template::ParsedTemplate;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -52,9 +53,9 @@ pub(super) fn verify_semantics(
     }
     verify_classes_and_checks(cases, problems);
     let templates = verify_actions_and_messages(cases, problems);
-    let mut role_shapes = BTreeMap::new();
+    let mut admitted = BTreeMap::new();
     for (pname, proto) in cases.protocols() {
-        role_shapes.insert(
+        admitted.insert(
             pname.clone(),
             verify_protocol(pname, proto, cases, problems),
         );
@@ -64,7 +65,7 @@ pub(super) fn verify_semantics(
     }
     if problems.is_empty() {
         cases.set_parsed_templates(templates);
-        cases.set_role_shapes(role_shapes);
+        cases.set_protocol_admission(admitted);
     }
 }
 
@@ -205,7 +206,7 @@ fn verify_protocol(
     proto: &ProtocolSpec,
     cases: &CasesSpec,
     problems: &mut Vec<SpecProblem>,
-) -> RoleAnswerShapeMap {
+) -> ProtocolAdmission {
     let ppath = format!("protocols.{pname}");
     if !proto.states.contains(&proto.start) {
         problems.push(SpecProblem::new(
@@ -257,12 +258,18 @@ fn verify_protocol(
     shapes
 }
 
+struct NeedAcc<'a> {
+    bounded: &'a BTreeSet<&'a StepName>,
+    shapes: &'a mut RoleAccMap,
+    linked: &'a mut BTreeSet<BoundKey>,
+}
+
 fn verify_protocol_steps(
     proto: &ProtocolSpec,
     ppath: &str,
     cases: &CasesSpec,
     problems: &mut Vec<SpecProblem>,
-) -> RoleAnswerShapeMap {
+) -> ProtocolAdmission {
     let mut seen = BTreeSet::new();
     let bounded: BTreeSet<&StepName> = proto
         .steps
@@ -273,26 +280,35 @@ fn verify_protocol_steps(
     let pinned = collect_pinned(proto);
     let data = Verifier::new(cases, problems).verify_proto_data(proto, ppath);
     let mut shapes = RoleAccMap::new();
+    let mut linked = BTreeSet::new();
     for (idx, step) in proto.steps.iter().enumerate() {
         let spath = format!("{ppath}.steps[{idx}]");
         verify_step_endpoints(proto, step, &spath, &mut seen, problems);
         let ctx = StepCtx::new(proto, data, &pinned, step);
         let mut v = Verifier::new(cases, problems);
         v.verify_step_bound(&ctx, step.bound.as_ref(), &spath);
+        let mut acc = NeedAcc {
+            bounded: &bounded,
+            shapes: &mut shapes,
+            linked: &mut linked,
+        };
         for (ni, need) in step.needs.iter().enumerate() {
             verify_need(
                 &mut v,
                 &ctx,
                 need,
                 &format!("{spath}.needs[{ni}]"),
-                (&bounded, &mut shapes),
+                &mut acc,
             );
         }
         for (ei, eff) in step.then.iter().enumerate() {
             verify_effect(&mut v, &ctx, eff, &format!("{spath}.then[{ei}]"));
         }
     }
-    Verifier::new(cases, problems).finalize_shapes(shapes)
+    (
+        Verifier::new(cases, problems).finalize_shapes(shapes),
+        linked,
+    )
 }
 
 fn verify_step_endpoints<'a>(
@@ -336,7 +352,7 @@ fn verify_need(
     ctx: &StepCtx<'_>,
     need: &NeedSpec,
     path: &str,
-    (bounded, sh): (&BTreeSet<&StepName>, &mut RoleAccMap),
+    acc: &mut NeedAcc<'_>,
 ) {
     match need {
         NeedSpec::Check { check, args } => {
@@ -349,16 +365,14 @@ fn verify_need(
         }
         NeedSpec::Any { of } => {
             for (i, sub) in of.iter().enumerate() {
-                verify_need(v, ctx, sub, &format!("{path}.of[{i}]"), (bounded, sh));
+                verify_need(v, ctx, sub, &format!("{path}.of[{i}]"), acc);
             }
         }
         NeedSpec::Answer {
             roles,
             shape,
             variants,
-        } => {
-            v.record_ans(ctx, (roles, shape, variants.as_deref()), path, sh);
-        }
+        } => v.record_ans(ctx, (roles, shape, variants.as_deref()), path, acc.shapes),
         NeedSpec::Authorization(target) => {
             verify_auth_target(target, path, v.cases, v.problems);
             v.verify_auth_pinned(ctx, target, path);
@@ -366,23 +380,20 @@ fn verify_need(
         NeedSpec::Children {
             protocol,
             condition,
+            filter,
             ..
-        } => {
-            v.verify_children(ctx, protocol.as_ref(), condition, path);
-        }
+        } => v.verify_children(ctx, (protocol.as_ref(), condition, filter.as_ref()), path),
         NeedSpec::Message {
             message_kind,
             from_roles,
-        } => {
-            verify_message_need(message_kind, from_roles, path, v.cases, v.problems);
-        }
-        NeedSpec::BoundReached { step } if !bounded.contains(step) => {
+        } => verify_message_need(message_kind, from_roles, path, v.cases, v.problems),
+        NeedSpec::BoundReached { step } if !acc.bounded.contains(step) => {
             v.unknown(
                 &format!("{path}.step"),
                 format!("bound-reached step {step} has no bound"),
             );
         }
-        NeedSpec::BoundReached { .. } => {}
+        NeedSpec::BoundReached { step } => v.verify_bound_reached(ctx, step, path, acc.linked),
     }
 }
 
@@ -451,14 +462,29 @@ fn check_children_protocol_ref(
         ));
         return;
     };
-    if let ChildrenCondition::State(st) = condition
-        && !cp.states.contains(st)
-    {
-        problems.push(SpecProblem::new(
-            &format!("{path}.state"),
-            format!("unknown state {st} on protocol {p}"),
-            SpecProblemKind::UnknownReference,
-        ));
+    match condition {
+        ChildrenCondition::State(st) if !cp.states.contains(st) => {
+            problems.push(SpecProblem::new(
+                &format!("{path}.state"),
+                format!("unknown state {st} on protocol {p}"),
+                SpecProblemKind::UnknownReference,
+            ));
+        }
+        ChildrenCondition::EndedIn(fs) if !cp.states.contains(fs.as_state()) => {
+            problems.push(SpecProblem::new(
+                &format!("{path}.state"),
+                format!("unknown state {fs} on protocol {p}"),
+                SpecProblemKind::UnknownReference,
+            ));
+        }
+        ChildrenCondition::EndedIn(fs) if !cp.is_final(fs.as_state()) => {
+            problems.push(SpecProblem::new(
+                &format!("{path}.state"),
+                format!("state {fs} is not final on protocol {p}"),
+                SpecProblemKind::SchemaViolation,
+            ));
+        }
+        ChildrenCondition::Ended | ChildrenCondition::State(_) | ChildrenCondition::EndedIn(_) => {}
     }
 }
 
@@ -638,6 +664,11 @@ type ArgMap = BTreeMap<String, ArgValue>;
 type RoleAccMap = BTreeMap<(StateName, RoleName), RoleShapeAcc>;
 type PinnedClassMap<'a> = BTreeMap<&'a str, BTreeSet<&'a ClassName>>;
 type AnsParts<'a> = (&'a [RoleName], &'a SchemaName, Option<&'a [String]>);
+type ChildrenNeedRef<'a> = (
+    Option<&'a ProtocolName>,
+    &'a ChildrenCondition,
+    Option<&'a ChildFilter>,
+);
 
 #[derive(Clone, Copy)]
 enum StrKind {
@@ -656,8 +687,23 @@ struct StepCtx<'a> {
     data: Option<&'a FieldMap>,
     pinned: &'a PinnedClassMap<'a>,
     answer: Option<AnsRef<'a>>,
+    answer_roles: BTreeSet<&'a RoleName>,
     step_name: &'a StepName,
     step_from: &'a StateName,
+}
+
+fn collect_answer_roles<'a>(needs: &'a [NeedSpec], out: &mut BTreeSet<&'a RoleName>) {
+    for need in needs {
+        match need {
+            NeedSpec::Answer { roles, .. } => out.extend(roles),
+            NeedSpec::Any { of } => collect_answer_roles(of, out),
+            NeedSpec::Check { .. }
+            | NeedSpec::Authorization(_)
+            | NeedSpec::Children { .. }
+            | NeedSpec::Message { .. }
+            | NeedSpec::BoundReached { .. } => {}
+        }
+    }
 }
 
 impl<'a> StepCtx<'a> {
@@ -677,11 +723,14 @@ impl<'a> StepCtx<'a> {
                 None
             }
         });
+        let mut answer_roles = BTreeSet::new();
+        collect_answer_roles(&s.needs, &mut answer_roles);
         Self {
             proto: p,
             data: d,
             pinned: pin,
             answer,
+            answer_roles,
             step_name: &s.name,
             step_from: &s.from,
         }
@@ -846,13 +895,40 @@ impl<'a, 'b> Verifier<'a, 'b> {
             self.viol(&fp, format!("{f:?} cannot allowFromParentEffect"));
         }
     }
+    fn verify_bound_reached(
+        &mut self,
+        ctx: &StepCtx<'_>,
+        step: &StepName,
+        path: &str,
+        linked: &mut BTreeSet<BoundKey>,
+    ) {
+        let Some((key, bspec)) = ctx
+            .proto
+            .step_by_name(step)
+            .and_then(|s| ctx.proto.resolve_bound(s))
+        else {
+            return;
+        };
+        if !ctx.answer_roles.contains(&bspec.on_limit) {
+            self.viol(
+                path,
+                format!(
+                    "bound-reached step must be payable by onLimit role {}",
+                    bspec.on_limit
+                ),
+            );
+        }
+        linked.insert(key);
+    }
     fn verify_children(
         &mut self,
         ctx: &StepCtx<'_>,
-        p: Option<&ProtocolName>,
-        c: &ChildrenCondition,
+        (p, c, filter): ChildrenNeedRef<'_>,
         np: &str,
     ) {
+        if let Some(f) = filter {
+            self.verify_children_filter(ctx, p, f, np);
+        }
         if let Some(p) = p {
             check_children_protocol_ref(p, c, np, self.cases, self.problems);
             if self.cases.protocols().contains_key(p) && !ctx.proto.children.contains(p) {
@@ -860,21 +936,85 @@ impl<'a, 'b> Verifier<'a, 'b> {
             }
             return;
         }
-        let ChildrenCondition::State(st) = c else {
+        self.verify_any_child_cond(ctx, c, &format!("{np}.state"));
+    }
+    fn verify_any_child_cond(&mut self, ctx: &StepCtx<'_>, c: &ChildrenCondition, sp: &str) {
+        match c {
+            ChildrenCondition::Ended => {}
+            ChildrenCondition::State(st) => {
+                if ctx.proto.children.is_empty() {
+                    self.unknown(sp, format!("state {st} requires children"));
+                }
+                for child in &ctx.proto.children {
+                    self.check_child_state(child, st, sp);
+                }
+            }
+            ChildrenCondition::EndedIn(fs) => {
+                if ctx.proto.children.is_empty() {
+                    self.unknown(sp, format!("ended-in state {fs} requires children"));
+                }
+                for child in &ctx.proto.children {
+                    self.check_child_final(child, fs.as_state(), sp);
+                }
+            }
+        }
+    }
+    fn check_child_state(&mut self, child: &ProtocolName, st: &StateName, sp: &str) {
+        if self
+            .cases
+            .protocols()
+            .get(child)
+            .is_some_and(|cp| !cp.states.contains(st))
+        {
+            self.unknown(sp, format!("unknown state {st} on {child}"));
+        }
+    }
+    fn check_child_final(&mut self, child: &ProtocolName, st: &StateName, sp: &str) {
+        let Some(cp) = self.cases.protocols().get(child) else {
             return;
         };
-        let sp = format!("{np}.state");
+        if !cp.states.contains(st) {
+            self.unknown(sp, format!("unknown state {st} on {child}"));
+        } else if !cp.is_final(st) {
+            self.viol(sp, format!("state {st} is not final on {child}"));
+        }
+    }
+    fn verify_children_filter(
+        &mut self,
+        ctx: &StepCtx<'_>,
+        p: Option<&ProtocolName>,
+        f: &ChildFilter,
+        np: &str,
+    ) {
+        let pf = f.parent_field().as_str();
+        if ctx.data.is_some_and(|df| !df.contains_key(pf)) {
+            self.unknown(
+                &format!("{np}.where.parentField"),
+                format!("unknown parent field {pf:?}"),
+            );
+        }
+        let cf = f.child_field().as_str();
+        let cp_path = format!("{np}.where.childField");
+        if let Some(p) = p {
+            if let Some(cp) = self.cases.protocols().get(p)
+                && self
+                    .struct_fields(&cp.data_schema)
+                    .is_some_and(|fields| !fields.contains_key(cf))
+            {
+                self.unknown(&cp_path, format!("unknown child field {cf:?} on {p}"));
+            }
+            return;
+        }
         if ctx.proto.children.is_empty() {
-            self.unknown(&sp, format!("state {st} requires children"));
+            self.unknown(&cp_path, "where filter requires children");
         }
         for child in &ctx.proto.children {
-            if self
-                .cases
-                .protocols()
-                .get(child)
-                .is_some_and(|cp| !cp.states.contains(st))
+            if let Some(cp) = self.cases.protocols().get(child)
+                && self
+                    .struct_fields(&cp.data_schema)
+                    .is_some_and(|fields| !fields.contains_key(cf))
             {
-                self.unknown(&sp, format!("unknown state {st} on {child}"));
+                self.unknown(&cp_path, format!("unknown child field {cf:?} on {child}"));
             }
         }
     }

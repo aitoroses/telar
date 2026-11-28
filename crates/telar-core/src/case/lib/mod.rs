@@ -323,6 +323,7 @@ pub(super) struct CaseRecord {
     pub bound_counts: BTreeMap<BoundKey, u64>,
     pub pending_bound: Option<PendingBound>,
     pub locked_bounds: BTreeSet<BoundKey>,
+    pub reached_bounds: BTreeSet<BoundKey>,
     pub children: BTreeSet<CaseId>,
 }
 
@@ -338,6 +339,7 @@ impl CaseRecord {
             bound_counts: BTreeMap::new(),
             pending_bound: None,
             locked_bounds: BTreeSet::new(),
+            reached_bounds: BTreeSet::new(),
             children: BTreeSet::new(),
         }
     }
