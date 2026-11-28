@@ -212,7 +212,7 @@ mod tests {
             .unwrap();
         let facts =
             |entries: &[Entry]| entries.iter().map(|e| e.fact().clone()).collect::<Vec<_>>();
-        assert!(!rehearsed.is_empty());
+        assert_ne!(rehearsed, Vec::new());
         assert_eq!(facts(&rehearsed), facts(&submitted));
     }
 }
