@@ -493,6 +493,11 @@ impl ProtocolSpec {
     }
 
     #[must_use]
+    pub fn links_bounds(&self) -> bool {
+        !self.linked_bounds.is_empty()
+    }
+
+    #[must_use]
     pub fn step_by_name(&self, name: &StepName) -> Option<&StepSpec> {
         self.steps.iter().find(|s| &s.name == name)
     }

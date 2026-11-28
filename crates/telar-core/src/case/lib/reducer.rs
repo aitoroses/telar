@@ -56,6 +56,7 @@ pub(super) fn apply_open_t5a(
         scope,
         origin,
         data,
+        links_bounds,
     } = fact
     else {
         return Ok(());
@@ -73,6 +74,12 @@ pub(super) fn apply_open_t5a(
         });
     }
     let proto = proto_for(spec, protocol)?;
+    if *links_bounds && !proto.links_bounds() {
+        return Err(ReplayError::InvalidBound {
+            case_id: case_id.as_str().to_owned(),
+            reason: String::from("links_bounds on a protocol without linked bounds"),
+        });
+    }
     verify_open_origin(table, proto, fact, spec, validators)?;
     if let Some(pid) = parent {
         verify_and_link_parent(artifacts, table, spec, (case_id, protocol, pid), origin)?;
@@ -92,7 +99,11 @@ pub(super) fn apply_open_t5a(
     };
     table.cases.insert(
         case_id.clone(),
-        CaseRecord::new_open(snapshot, resolve_effective_bounds(proto, data)),
+        CaseRecord::new_open(
+            snapshot,
+            resolve_effective_bounds(proto, data),
+            *links_bounds,
+        ),
     );
     Ok(())
 }
