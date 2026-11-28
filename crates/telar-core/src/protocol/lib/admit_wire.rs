@@ -10,10 +10,9 @@ use super::spec::{
     CasesSpec, CasesSpecParts, CheckDecl, ChildrenCondition, ClassDecl, DelegationDecl, EffectSpec,
     EffortLevel, EngineManagedFieldPolicy, FallbackSeatBinding, MessageDecl, NeedSpec,
     ProtocolSpec, RecordDataSource, RecordMode, RosterSpec, SeatBinding, SpecProblem,
-    SpecProblemKind, StepBound, StepSpec,
+    SpecProblemKind, StepBound, StepSpec, ViewKind, ViewPolicy,
 };
 use super::template::ParsedTemplate;
-use crate::seat::{ViewKind, ViewPolicy};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;

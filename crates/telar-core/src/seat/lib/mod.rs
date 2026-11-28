@@ -1,9 +1,20 @@
+use crate::protocol::{
+    CaseId, CasesSpec, DataMap, NonEmptyString, ProtocolName, RoleName, is_non_empty_id,
+};
+pub use crate::protocol::{ViewKind, ViewPolicy};
+use core::fmt;
+use core::ops::Deref;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SeatError {
     #[error("seat id must be non-empty, trimmed, and free of control characters: {value:?}")]
     InvalidId { value: String },
+    #[error("unknown role {role}")]
+    UnknownRole { role: String },
+    #[error("binding: all requires role {role} default view to be all")]
+    AllBindingRequiresAllView { role: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -12,53 +23,384 @@ pub struct SeatId(String);
 impl SeatId {
     pub fn new(value: impl Into<String>) -> Result<Self, SeatError> {
         let raw = value.into();
-        if raw.is_empty() || raw.trim() != raw || raw.chars().any(char::is_control) {
+        if !is_non_empty_id(&raw) {
             return Err(SeatError::InvalidId { value: raw });
         }
         Ok(Self(raw))
     }
-
+    #[must_use]
+    pub fn from_counter(counter: u64) -> Self {
+        Self(format!("s-{counter:06}"))
+    }
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViewKind {
-    Lineage,
-    Blind,
+impl fmt::Display for SeatId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeatBinding {
+    Case { case_id: CaseId },
+    Scope { scope: NonEmptyString },
     All,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ViewPolicy {
-    kind: ViewKind,
-    include_predecessor: bool,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedSeatBinding(SeatBinding);
+
+impl ValidatedSeatBinding {
+    pub fn new(role: &RoleName, binding: SeatBinding, spec: &CasesSpec) -> Result<Self, SeatError> {
+        let Some(policy) = spec.roles().get(role) else {
+            return Err(SeatError::UnknownRole {
+                role: role.as_str().to_owned(),
+            });
+        };
+        if matches!(binding, SeatBinding::All) && policy.kind() != ViewKind::All {
+            return Err(SeatError::AllBindingRequiresAllView {
+                role: role.as_str().to_owned(),
+            });
+        }
+        Ok(Self(binding))
+    }
+    #[must_use]
+    pub const fn as_binding(&self) -> &SeatBinding {
+        &self.0
+    }
+    #[must_use]
+    pub fn into_inner(self) -> SeatBinding {
+        self.0
+    }
 }
 
-impl ViewPolicy {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatPhase {
+    Active,
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatRecord {
+    id: SeatId,
+    role: RoleName,
+    binding: SeatBinding,
+    phase: SeatPhase,
+}
+
+impl SeatRecord {
     #[must_use]
-    pub const fn new(kind: ViewKind) -> Self {
+    pub fn new(id: SeatId, role: RoleName, binding: ValidatedSeatBinding) -> Self {
         Self {
-            kind,
-            include_predecessor: false,
+            id,
+            role,
+            binding: binding.into_inner(),
+            phase: SeatPhase::Active,
+        }
+    }
+    pub const fn close(&mut self) {
+        self.phase = SeatPhase::Closed;
+    }
+    #[must_use]
+    pub const fn id(&self) -> &SeatId {
+        &self.id
+    }
+    #[must_use]
+    pub const fn role(&self) -> &RoleName {
+        &self.role
+    }
+    #[must_use]
+    pub const fn binding(&self) -> &SeatBinding {
+        &self.binding
+    }
+    #[must_use]
+    pub const fn phase(&self) -> SeatPhase {
+        self.phase
+    }
+    #[must_use]
+    pub const fn as_active(&self) -> Option<ActiveSeat<'_>> {
+        match self.phase {
+            SeatPhase::Active => Some(ActiveSeat(self)),
+            SeatPhase::Closed => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveSeat<'a>(&'a SeatRecord);
+
+impl<'a> ActiveSeat<'a> {
+    #[must_use]
+    pub const fn record(self) -> &'a SeatRecord {
+        self.0
+    }
+}
+
+impl Deref for ActiveSeat<'_> {
+    type Target = SeatRecord;
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EligibleSeat<'a>(&'a SeatRecord);
+
+impl<'a> EligibleSeat<'a> {
+    #[must_use]
+    pub const fn record(self) -> &'a SeatRecord {
+        self.0
+    }
+}
+
+impl Deref for EligibleSeat<'_> {
+    type Target = SeatRecord;
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+#[must_use]
+pub fn seat_eligible_for_case<'a>(
+    seat: ActiveSeat<'a>,
+    case_id: &CaseId,
+    case_scope: Option<&str>,
+) -> Option<EligibleSeat<'a>> {
+    let ok = match seat.binding() {
+        SeatBinding::Case { case_id: bound } => bound == case_id,
+        SeatBinding::Scope { scope } => case_scope == Some(scope.as_str()),
+        SeatBinding::All => true,
+    };
+    ok.then_some(EligibleSeat(seat.record()))
+}
+
+#[must_use]
+pub fn is_seat_eligible(seat: &SeatRecord, case_id: &CaseId, case_scope: Option<&str>) -> bool {
+    seat.as_active()
+        .and_then(|active| seat_eligible_for_case(active, case_id, case_scope))
+        .is_some()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatView {
+    visible_cases: BTreeSet<CaseId>,
+    case_data: BTreeMap<CaseId, DataMap>,
+}
+
+impl SeatView {
+    #[must_use]
+    pub const fn visible_cases(&self) -> &BTreeSet<CaseId> {
+        &self.visible_cases
+    }
+    #[must_use]
+    pub const fn case_data(&self) -> &BTreeMap<CaseId, DataMap> {
+        &self.case_data
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ViewCaseNode<'a> {
+    pub id: &'a CaseId,
+    pub protocol: &'a ProtocolName,
+    pub parent: Option<&'a CaseId>,
+    pub scope: Option<&'a str>,
+    pub is_closed: bool,
+    pub predecessor: Option<&'a CaseId>,
+    pub data: &'a DataMap,
+    pub policy: ViewPolicy,
+}
+
+#[must_use]
+pub fn compute_seat_view(
+    seat: &SeatRecord,
+    nodes: &BTreeMap<CaseId, ViewCaseNode<'_>>,
+) -> SeatView {
+    let anchors: Vec<CaseId> = match seat.binding() {
+        SeatBinding::Case { case_id } => {
+            if nodes.contains_key(case_id) {
+                vec![case_id.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+        SeatBinding::Scope { scope } => nodes
+            .values()
+            .filter(|n| n.scope == Some(scope.as_str()))
+            .map(|n| n.id.clone())
+            .collect(),
+        SeatBinding::All => nodes.keys().cloned().collect(),
+    };
+    let mut visible = BTreeSet::new();
+    for id in anchors {
+        let Some(node) = nodes.get(&id) else {
+            continue;
+        };
+        match node.policy.kind() {
+            ViewKind::All => visible.extend(nodes.keys().cloned()),
+            ViewKind::Blind => {
+                visible.insert(node.id.clone());
+                if let Some(p) = node.parent
+                    && nodes.contains_key(p)
+                {
+                    visible.insert(p.clone());
+                }
+            }
+            ViewKind::Lineage => collect_lineage(node, nodes, &mut visible),
+        }
+    }
+    let case_data = visible
+        .iter()
+        .filter_map(|id| nodes.get(id).map(|n| (id.clone(), n.data.clone())))
+        .collect();
+    SeatView {
+        visible_cases: visible,
+        case_data,
+    }
+}
+
+fn collect_lineage(
+    anchor: &ViewCaseNode<'_>,
+    nodes: &BTreeMap<CaseId, ViewCaseNode<'_>>,
+    visible: &mut BTreeSet<CaseId>,
+) {
+    let mut cur = Some(anchor.id);
+    while let Some(id) = cur {
+        if !visible.insert(id.clone()) {
+            break;
+        }
+        cur = nodes.get(id).and_then(|n| n.parent);
+    }
+    let mut queue = VecDeque::from([anchor.id.clone()]);
+    while let Some(pid) = queue.pop_front() {
+        for child in nodes.values().filter(|n| n.parent == Some(&pid)) {
+            if visible.insert(child.id.clone()) {
+                queue.push_back(child.id.clone());
+            }
+        }
+    }
+    if anchor.policy.include_predecessor() {
+        let mut pred = anchor.predecessor;
+        while let Some(pid) = pred {
+            let Some(pnode) = nodes.get(pid) else {
+                break;
+            };
+            if !pnode.is_closed || !visible.insert(pid.clone()) {
+                break;
+            }
+            pred = pnode.predecessor;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        SeatBinding, SeatError, SeatId, SeatRecord, ValidatedSeatBinding, ViewCaseNode, ViewKind,
+        ViewPolicy, compute_seat_view, is_seat_eligible,
+    };
+    use crate::protocol::{
+        CaseId, DataMap, InstallationSpec, NonEmptyString, ProtocolName, RoleName,
+    };
+    use std::collections::BTreeMap;
+
+    const SPEC_JSON: &str =
+        include_str!("../../../../../docs/design/examples/t2-gated-check.spec.json");
+
+    #[test]
+    fn seat_binding_eligibility_and_views() {
+        let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
+        let owner = RoleName::new("owner").unwrap();
+        let all_b = ValidatedSeatBinding::new(&owner, SeatBinding::All, spec.cases()).unwrap();
+        let (c1, c2) = (CaseId::new("c-1").unwrap(), CaseId::new("c-2").unwrap());
+        let alpha = NonEmptyString::new("alpha").unwrap();
+        let scope_b =
+            ValidatedSeatBinding::new(&owner, SeatBinding::Scope { scope: alpha }, spec.cases())
+                .unwrap();
+        let mut s_scope = SeatRecord::new(SeatId::from_counter(1), owner.clone(), scope_b);
+        assert!(is_seat_eligible(&s_scope, &c1, Some("alpha")));
+        assert!(!is_seat_eligible(&s_scope, &c2, Some("beta")));
+        s_scope.close();
+        assert!(!is_seat_eligible(&s_scope, &c1, Some("alpha")));
+        assert!(matches!(
+            ValidatedSeatBinding::new(
+                &RoleName::new("missing").unwrap(),
+                SeatBinding::All,
+                spec.cases(),
+            ),
+            Err(SeatError::UnknownRole { .. })
+        ));
+        let s_all = SeatRecord::new(SeatId::from_counter(2), owner, all_b);
+        assert!(is_seat_eligible(&s_all, &c2, None));
+    }
+
+    fn mk_node<'a>(
+        id: &'a CaseId,
+        protocol: &'a ProtocolName,
+        parent: Option<&'a CaseId>,
+        predecessor: Option<&'a CaseId>,
+        data: &'a DataMap,
+    ) -> ViewCaseNode<'a> {
+        ViewCaseNode {
+            id,
+            protocol,
+            parent,
+            scope: Some("alpha"),
+            is_closed: predecessor.is_none() && parent.is_none(),
+            predecessor,
+            data,
+            policy: if parent.is_some() {
+                ViewPolicy::new(ViewKind::Blind)
+            } else {
+                ViewPolicy::new(ViewKind::Lineage).with_predecessor()
+            },
         }
     }
 
-    #[must_use]
-    pub const fn with_predecessor(mut self) -> Self {
-        self.include_predecessor = true;
-        self
-    }
-
-    #[must_use]
-    pub const fn kind(self) -> ViewKind {
-        self.kind
-    }
-
-    #[must_use]
-    pub const fn include_predecessor(self) -> bool {
-        self.include_predecessor
+    #[test]
+    fn seat_views_lineage_blind_and_all() {
+        let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
+        let owner = RoleName::new("owner").unwrap();
+        let (c1, c2, c3) = (
+            CaseId::new("c-1").unwrap(),
+            CaseId::new("c-2").unwrap(),
+            CaseId::new("c-3").unwrap(),
+        );
+        let p = ProtocolName::new("release").unwrap();
+        let empty = DataMap::new();
+        let nodes = BTreeMap::from([
+            (c1.clone(), mk_node(&c1, &p, None, None, &empty)),
+            (c2.clone(), mk_node(&c2, &p, None, Some(&c1), &empty)),
+            (c3.clone(), mk_node(&c3, &p, Some(&c2), None, &empty)),
+        ]);
+        let bind = |b| ValidatedSeatBinding::new(&owner, b, spec.cases()).unwrap();
+        let s_case = SeatRecord::new(
+            SeatId::from_counter(2),
+            owner.clone(),
+            bind(SeatBinding::Case {
+                case_id: c2.clone(),
+            }),
+        );
+        let view = compute_seat_view(&s_case, &nodes);
+        assert_eq!(view.visible_cases().len(), 3);
+        let s_blind = SeatRecord::new(
+            SeatId::from_counter(3),
+            owner.clone(),
+            bind(SeatBinding::Case {
+                case_id: c3.clone(),
+            }),
+        );
+        let bview = compute_seat_view(&s_blind, &nodes);
+        assert!(bview.visible_cases().contains(&c3) && bview.visible_cases().contains(&c2));
+        assert!(!bview.visible_cases().contains(&c1));
+        let s_all = SeatRecord::new(
+            SeatId::from_counter(4),
+            owner.clone(),
+            bind(SeatBinding::All),
+        );
+        assert_eq!(compute_seat_view(&s_all, &nodes).visible_cases().len(), 3);
     }
 }
