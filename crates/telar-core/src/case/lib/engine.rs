@@ -1,4 +1,4 @@
-use super::computed::{BatchEvaluator, Memo, Plugins, Selector, select_step};
+use super::computed::{BatchEvaluator, Decision, Memo, RecordedPlugins, Selector, select_step};
 use super::effects::{OpenDataProblem, PendingEffect, admit_external_open_data};
 use super::engine_ops::{run_send_message, run_submit_answer};
 use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view};
@@ -9,8 +9,9 @@ use super::{
     replay_from_store_with, validate_check_observation,
 };
 use crate::protocol::{
-    BoundLimit, CaseId, CasesSpec, CheckId, CheckKind, DataMap, InstallationSpec, MessageKindName,
-    NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName, ValidatorRegistry,
+    BoundLimit, CaseId, CasesSpec, CheckId, CheckKind, DataMap, InstallationSpec, JsonInteger,
+    MessageKindName, NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName,
+    ValidatorRegistry,
 };
 use crate::seat::{
     SeatBinding, SeatError, SeatId, SeatPhase, SeatRecord, SeatView, ValidatedSeatBinding,
@@ -289,8 +290,16 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         f(&mut Selector {
             validators: &self.validators,
             evaluators: &mut batch,
-            plugins: Plugins::Call,
         })
+    }
+
+    fn with_recorded<R>(&self, memo: &mut Memo, f: impl FnOnce(super::Seams<'_>) -> R) -> R {
+        let mut inner = self.evaluators.borrow_mut();
+        let mut plugins = RecordedPlugins(&mut **inner);
+        f((
+            &self.validators,
+            &mut BatchEvaluator::new(&mut plugins, memo),
+        ))
     }
 
     #[must_use]
@@ -835,11 +844,11 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         Ok(None)
     }
 
-    fn next_step_for(
+    fn decide(
         &self,
         staged: &mut StagedBatch,
         case_id: &CaseId,
-    ) -> Result<Option<NextStep>, EngineError> {
+    ) -> Result<Option<Decided<'_>>, EngineError> {
         let Some(rec) = staged.table.cases.get(case_id) else {
             return Ok(None);
         };
@@ -851,21 +860,46 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             return Ok(None);
         };
         let table = &staged.table;
-        let chosen = self.with_selector(&mut staged.memo, |sel| {
+        let decision = self.with_selector(&mut staged.memo, |sel| {
             select_step(table, (spec, proto), case_id, sel)
         })?;
-        Ok(chosen.map(|c| NextStep {
+        Ok(Some((proto, snap.visit_int(), decision)))
+    }
+
+    fn next_step_for(
+        &self,
+        staged: &mut StagedBatch,
+        case_id: &CaseId,
+    ) -> Result<Option<NextStep>, EngineError> {
+        let Some((proto, visit, decision)) = self.decide(staged, case_id)? else {
+            return Ok(None);
+        };
+        Ok(decision.step.map(|step| NextStep {
             case_id: case_id.clone(),
-            observed: c.facts,
-            close_state: proto.is_final(&c.step.to).then(|| c.step.to.clone()),
+            observed: decision.facts,
+            close_state: proto.is_final(&step.to).then(|| step.to.clone()),
             fact: Fact::StepTaken {
                 case_id: case_id.clone(),
-                step: c.step.name.clone(),
-                from: c.step.from.clone(),
-                to: c.step.to.clone(),
-                visit: snap.visit_int(),
+                step: step.name.clone(),
+                from: step.from.clone(),
+                to: step.to.clone(),
+                visit,
             },
         }))
+    }
+
+    fn stage_stays(&self, staged: &mut StagedBatch) -> Result<(), EngineError> {
+        let ids: Vec<CaseId> = staged.table.cases.keys().cloned().collect();
+        for case_id in &ids {
+            let stay = match self.decide(staged, case_id)? {
+                Some((_, _, decision)) if decision.step.is_none() => decision.facts,
+                _ => Vec::new(),
+            };
+            for fact in stay {
+                self.stage(staged, "computed-check", fact)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn stage(
@@ -883,15 +917,9 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             Provenance::engine(method),
             fact,
         );
-        apply_entry_to_table(
-            self.reducer.artifacts(),
-            &mut staged.table,
-            &entry,
-            (
-                &self.validators,
-                &mut BatchEvaluator::new(&mut **self.evaluators.borrow_mut(), &mut staged.memo),
-            ),
-        )
+        self.with_recorded(&mut staged.memo, |seams| {
+            apply_entry_to_table(self.reducer.artifacts(), &mut staged.table, &entry, seams)
+        })
         .map_err(EngineError::from_staged)?;
         staged.entries.push(entry);
         Ok(())
@@ -901,15 +929,15 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         &mut self,
         mut staged: StagedBatch,
     ) -> Result<Vec<Entry>, EngineError> {
-        super::verify_table_batch_complete(
-            self.reducer.artifacts(),
-            &mut staged.table,
-            &staged.batch_id,
-            (
-                &self.validators,
-                &mut BatchEvaluator::new(&mut **self.evaluators.borrow_mut(), &mut staged.memo),
-            ),
-        )?;
+        self.stage_stays(&mut staged)?;
+        self.with_recorded(&mut staged.memo, |seams| {
+            super::verify_table_batch_complete(
+                self.reducer.artifacts(),
+                &mut staged.table,
+                &staged.batch_id,
+                seams,
+            )
+        })?;
         let seqs = self.store.append_batch(&staged.entries)?;
         let committed = staged
             .entries
@@ -924,6 +952,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         Ok(committed)
     }
 }
+
+type Decided<'a> = (&'a ProtocolSpec, JsonInteger, Decision<'a>);
 
 fn collect_cancel_order(table: &CaseTable, root: &CaseId) -> Vec<CaseId> {
     let mut out = Vec::new();

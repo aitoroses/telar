@@ -12,7 +12,9 @@ pub use self::engine::{
 };
 pub use self::queries::{DebtReason, OpenDebt};
 
-use self::computed::{BatchEvaluator, Memo, Plugins, Selector, select_step, verify_check_method};
+use self::computed::{
+    BatchEvaluator, RecordedPlugins, Selector, recorded_answers, select_step, verify_check_method,
+};
 use self::effects::PendingEffect;
 use self::queries::{compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use self::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
@@ -195,6 +197,16 @@ pub enum ReplayError {
         case_id: String,
         reason: String,
     },
+    #[error("step {step} on {case_id} is not the step live chooses: {reason}")]
+    UndecidedStep {
+        case_id: String,
+        step: String,
+        reason: String,
+    },
+    #[error(
+        "check {check} on case {case_id} answers an evaluation its batch already answered differently"
+    )]
+    ConflictingCheckAnswer { case_id: String, check: String },
     #[error("duplicate case open for {case_id}")]
     DuplicateCaseOpen { case_id: String },
     #[error("unknown case {case_id}")]
@@ -412,6 +424,7 @@ pub(super) struct CaseTable {
     pub pending_aborts: BTreeMap<CaseId, NonEmptyString>,
     pub pending_child_ended: BTreeMap<CaseId, PendingChildEnd>,
     pub batch_entered: BTreeSet<CaseId>,
+    pub batch_checks: BTreeMap<CaseId, Vec<Fact>>,
 }
 
 #[derive(Debug, Default)]
@@ -599,13 +612,13 @@ pub(super) fn verify_table_batch_complete(
     let mut sel = Selector {
         validators,
         evaluators,
-        plugins: Plugins::Recorded,
     };
     for id in table.cases.keys() {
         verify_no_step_left(artifacts, table, (batch_id, id), &mut sel)?;
     }
     table.batch_messages.clear();
     table.batch_entered.clear();
+    table.batch_checks.clear();
     Ok(())
 }
 
@@ -615,29 +628,37 @@ fn verify_no_step_left(
     (batch_id, id): (&BatchId, &CaseId),
     sel: &mut Selector<'_>,
 ) -> Result<(), ReplayError> {
+    let undecided = |reason: String| ReplayError::UndecidedBatch {
+        batch_id: batch_id.as_str().to_owned(),
+        case_id: id.as_str().to_owned(),
+        reason,
+    };
     let Some(rec) = table.cases.get(id) else {
         return Ok(());
     };
+    let recorded = table.batch_checks.get(id).map_or(&[][..], Vec::as_slice);
     let Some(spec) = artifacts.get(&rec.snapshot.spec_version) else {
         return Ok(());
     };
     let Some(proto) = spec.protocols().get(&rec.snapshot.protocol) else {
         return Ok(());
     };
-    match select_step(table, (spec, proto), id, sel) {
-        Ok(None) => Ok(()),
-        Ok(Some(c)) => Err(ReplayError::IncompleteBatchPendingStep {
+    let decision =
+        select_step(table, (spec, proto), id, sel).map_err(|e| undecided(e.to_string()))?;
+    if let Some(step) = decision.step {
+        return Err(ReplayError::IncompleteBatchPendingStep {
             batch_id: batch_id.as_str().to_owned(),
             case_id: id.as_str().to_owned(),
-            step: c.step.name.as_str().to_owned(),
-        }),
-        Err(err) => Err(ReplayError::UndecidedBatch {
-            batch_id: batch_id.as_str().to_owned(),
-            case_id: id.as_str().to_owned(),
-            reason: err.to_string(),
-        }),
+            step: step.name.as_str().to_owned(),
+        });
     }
+    if decision.facts != recorded {
+        return Err(undecided(String::from(UNDECIDED_CHECKS)));
+    }
+    Ok(())
 }
+
+pub(super) const UNDECIDED_CHECKS: &str = "recorded checks are not the ones its decision rests on";
 
 pub(super) fn apply_entry_to_table(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
@@ -677,7 +698,7 @@ fn apply_fact_to_table(
         } => apply_check_observed(
             table,
             spec,
-            (id, check, args, *ok),
+            (fact, (id, check, args, *ok)),
             method,
             (validators, evaluators),
         ),
@@ -697,7 +718,7 @@ fn apply_fact_to_table(
                 to,
                 visit: *visit,
             },
-            validators,
+            (validators, evaluators),
         ),
         Fact::CaseClosed { case_id, state } => apply_case_closed(table, spec, case_id, state),
         Fact::CaseCancelled { case_id, reason } => {
@@ -747,7 +768,7 @@ pub(super) fn validate_check_observation(
 fn apply_check_observed(
     table: &mut CaseTable,
     spec: &CasesSpec,
-    (case_id, check, args, ok): CheckFields<'_>,
+    (fact, (case_id, check, args, ok)): (&Fact, CheckFields<'_>),
     method: &CheckMethod,
     (validators, evaluators): Seams<'_>,
 ) -> Result<(), ReplayError> {
@@ -769,6 +790,14 @@ fn apply_check_observed(
         },
     })?;
     verify_check_method(spec, (case_id, check, args, ok), method, evaluators)?;
+    if let CheckMethod::Computed { .. } = method {
+        table
+            .batch_checks
+            .entry(case_id.clone())
+            .or_default()
+            .push(fact.clone());
+        return Ok(());
+    }
     let proto = proto_for(spec, &record.snapshot.protocol)?;
     if case_listens_for_check(proto, record, check, args) {
         record
@@ -1060,23 +1089,16 @@ pub fn replay_from_store_with(
     let mut reducer = WorldReducer::new();
     load_replay_artifacts(store, &mut reducer)?;
     let entries = check_and_verify_batches(store.read_all()?)?;
-    let mut active_batch: Option<&BatchId> = None;
-    let mut memo = Memo::new();
-    for entry in &entries {
-        if let Some(prev) = active_batch
-            && prev != entry.batch_id()
-        {
-            let mut batch = BatchEvaluator::new(evaluators, &mut memo);
-            reducer.verify_batch_complete(prev, (validators, &mut batch))?;
-            memo.clear();
+    let mut plugins = RecordedPlugins(evaluators);
+    for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
+        let mut memo = recorded_answers(batch)?;
+        let mut answers = BatchEvaluator::new(&mut plugins, &mut memo);
+        for entry in batch {
+            reducer.apply_entry(entry, validators, &mut answers)?;
         }
-        active_batch = Some(entry.batch_id());
-        let mut batch = BatchEvaluator::new(evaluators, &mut memo);
-        reducer.apply_entry(entry, validators, &mut batch)?;
-    }
-    if let Some(last) = active_batch {
-        let mut batch = BatchEvaluator::new(evaluators, &mut memo);
-        reducer.verify_batch_complete(last, (validators, &mut batch))?;
+        if let Some(last) = batch.last() {
+            reducer.verify_batch_complete(last.batch_id(), (validators, &mut answers))?;
+        }
     }
     Ok(build_replayed_world(&reducer, entries))
 }
