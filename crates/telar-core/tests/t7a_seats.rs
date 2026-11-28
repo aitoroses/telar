@@ -4,7 +4,8 @@ mod tests {
     use telar_core::case::{Engine, EngineError, ReplayError, replay_from_store};
     use telar_core::protocol::{
         CaseId, DataMap, ExactJson, InstallationSpec, LabelKey, LabelValue, ProtocolName, RoleName,
-        StoredInstallationSpec, ValidatorRegistry, canonicalize_json, parse_exact_json, sha256_hex,
+        SpecProblem, StoredInstallationSpec, ValidatorRegistry, canonicalize_json,
+        parse_exact_json, sha256_hex,
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatLabels};
     use telar_core::world::{ManualClock, NoEvaluators};
@@ -284,7 +285,7 @@ mod tests {
 
     const OUTER: &str = r#""outer":{"states":["start","waiting","closed"],"start":"start","final":["closed"],"data":"open","openData":"open","children":["p"],"steps":[{"name":"spawn","from":"start","to":"waiting","needs":[],"then":[{"kind":"open-child","protocol":"p","forRole":"lead","dataMap":{"input":{"$field":"input"}HASH}}]},{"name":"finish","from":"waiting","to":"closed","needs":[{"kind":"answer","roles":["lead"],"shape":"answer"}],"then":[]}]},"#;
 
-    fn parent_spec(hash: &str) -> Result<InstallationSpec, Vec<telar_core::protocol::SpecProblem>> {
+    fn parent_spec(hash: &str) -> Result<InstallationSpec, Vec<SpecProblem>> {
         let outer = OUTER.replace("HASH", hash);
         let json = SPEC.replace(r#""protocols":{"#, &format!(r#""protocols":{{{outer}"#));
         StoredInstallationSpec::from_json_str(&json).and_then(StoredInstallationSpec::admit)
