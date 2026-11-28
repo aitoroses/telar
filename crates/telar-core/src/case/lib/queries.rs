@@ -113,6 +113,27 @@ fn reachable_role(
     }
 }
 
+pub(super) fn bound_opens_owner_step(
+    proto: &ProtocolSpec,
+    table: &CaseTable,
+    (before, after): (&CaseRecord, &CaseRecord),
+    owner: &RoleName,
+) -> bool {
+    proto
+        .steps
+        .iter()
+        .filter(|s| s.from == after.snapshot.state)
+        .filter(|s| {
+            s.answer_needs()
+                .iter()
+                .any(|(roles, _)| roles.contains(owner))
+        })
+        .any(|s| {
+            step_reachable_for_debt(proto, s, table, after)
+                && !step_reachable_for_debt(proto, s, table, before)
+        })
+}
+
 fn step_reachable_for_debt(
     proto: &ProtocolSpec,
     step: &StepSpec,

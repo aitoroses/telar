@@ -69,29 +69,39 @@ pub(super) fn verify_semantics(
     }
 }
 
-pub(super) fn verify_linked_remedies(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
+pub(super) fn verify_new_installation_rules(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
     for (pname, proto) in cases.protocols() {
         for (ri, remedy) in proto.steps.iter().enumerate() {
             let mut found = Vec::new();
             let path = format!("protocols.{pname}.steps[{ri}].needs");
             collect_bound_reached(&remedy.needs, &path, &mut found);
-            let own = remedy.bound_key();
-            problems.extend(
-                found
-                    .into_iter()
-                    .filter(|(target, _)| {
-                        own.is_some() && proto.step_by_name(target).and_then(StepSpec::bound_key) == own
-                    })
-                    .map(|(target, path)| {
-                        SpecProblem::new(
-                            &path,
-                            format!("bound-reached step must not spend the bound of {target} it resolves"),
-                            SpecProblemKind::SchemaViolation,
-                        )
-                    }),
-            );
+            problems.extend(found.into_iter().filter_map(|(target, path)| {
+                let message = remedy_problem(proto, remedy, target)?;
+                Some(SpecProblem::new(
+                    &path,
+                    message,
+                    SpecProblemKind::SchemaViolation,
+                ))
+            }));
         }
     }
+}
+
+fn remedy_problem(proto: &ProtocolSpec, remedy: &StepSpec, target: &StepName) -> Option<String> {
+    let (key, bspec) = proto
+        .step_by_name(target)
+        .and_then(|s| proto.resolve_bound(s))?;
+    if remedy.bound_key() == Some(key) {
+        return Some(format!(
+            "bound-reached step must not spend the bound of {target} it resolves"
+        ));
+    }
+    let on_limit = &bspec.on_limit;
+    let payable = remedy
+        .answer_needs()
+        .iter()
+        .any(|(r, _)| r.contains(on_limit));
+    (!payable).then(|| format!("bound-reached step must be payable by onLimit role {on_limit}"))
 }
 
 fn collect_bound_reached<'a>(
@@ -304,7 +314,7 @@ fn verify_protocol(
 struct NeedAcc<'a> {
     bounded: &'a BTreeSet<&'a StepName>,
     shapes: &'a mut RoleAccMap,
-    linked: &'a mut BTreeSet<(BoundKey, StateName)>,
+    linked: &'a mut BTreeSet<BoundKey>,
 }
 
 fn verify_protocol_steps(
@@ -436,7 +446,10 @@ fn verify_need(
                 format!("bound-reached step {step} has no bound"),
             );
         }
-        NeedSpec::BoundReached { step } => v.verify_bound_reached(ctx, step, path, acc.linked),
+        NeedSpec::BoundReached { step } => {
+            acc.linked
+                .extend(ctx.proto.step_by_name(step).and_then(StepSpec::bound_key));
+        }
     }
 }
 
@@ -730,7 +743,6 @@ struct StepCtx<'a> {
     data: Option<&'a FieldMap>,
     pinned: &'a PinnedClassMap<'a>,
     answer: Option<AnsRef<'a>>,
-    answer_roles: BTreeSet<&'a RoleName>,
     step_name: &'a StepName,
     step_from: &'a StateName,
 }
@@ -752,17 +764,11 @@ impl<'a> StepCtx<'a> {
                 None
             }
         });
-        let answer_roles = s
-            .answer_needs()
-            .into_iter()
-            .flat_map(|(roles, _)| roles)
-            .collect();
         Self {
             proto: p,
             data: d,
             pinned: pin,
             answer,
-            answer_roles,
             step_name: &s.name,
             step_from: &s.from,
         }
@@ -926,31 +932,6 @@ impl<'a, 'b> Verifier<'a, 'b> {
         if pol.allow_from_parent_effect {
             self.viol(&fp, format!("{f:?} cannot allowFromParentEffect"));
         }
-    }
-    fn verify_bound_reached(
-        &mut self,
-        ctx: &StepCtx<'_>,
-        step: &StepName,
-        path: &str,
-        linked: &mut BTreeSet<(BoundKey, StateName)>,
-    ) {
-        let Some((key, bspec)) = ctx
-            .proto
-            .step_by_name(step)
-            .and_then(|s| ctx.proto.resolve_bound(s))
-        else {
-            return;
-        };
-        if !ctx.answer_roles.contains(&bspec.on_limit) {
-            self.viol(
-                path,
-                format!(
-                    "bound-reached step must be payable by onLimit role {}",
-                    bspec.on_limit
-                ),
-            );
-        }
-        linked.insert((key, ctx.step_from.clone()));
     }
     fn verify_children(
         &mut self,

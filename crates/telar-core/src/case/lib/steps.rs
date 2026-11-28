@@ -1,4 +1,5 @@
 use super::effects::{EffectContext, PendingEffect, recompute_step_effects, resolve_auth_class};
+use super::queries::bound_opens_owner_step;
 use super::reducer::has_open_children;
 use super::{
     BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase, CaseRecord, CaseTable,
@@ -6,9 +7,9 @@ use super::{
     require_pinned_case, resolve_args,
 };
 use crate::protocol::{
-    AdmittedRoleAnswerShape, AuthorizationTarget, BoundLimit, CaseId, CasesSpec, ChildFilter,
-    ChildrenCondition, DataMap, ExactJson, JsonInteger, NeedSpec, NonEmptyString, ProtocolName,
-    ProtocolSpec, RecordMode, RoleName, SchemaName, StateName, StepName, StepSpec,
+    AdmittedRoleAnswerShape, AuthorizationTarget, BoundKey, BoundLimit, CaseId, CasesSpec,
+    ChildFilter, ChildrenCondition, DataMap, ExactJson, JsonInteger, NeedSpec, NonEmptyString,
+    ProtocolName, ProtocolSpec, RecordMode, RoleName, SchemaName, StateName, StepName, StepSpec,
     ValidatorRegistry, cmp_exact_json, validate_data_map,
 };
 use crate::trail::{
@@ -235,7 +236,10 @@ pub(super) fn apply_bound_limit(
             "bound-limit-reached does not match case bound state",
         ));
     }
-    if rec.bound_rule == BoundRule::Linked && proto.is_bound_linked(bound, &step_spec.from) {
+    let before = rec.clone();
+    let linked = links_at_limit(proto, table, &before, (bound, owner_role));
+    let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
+    if linked {
         rec.reached_bounds.insert(bound.clone());
     } else {
         rec.pending_bound = Some(PendingBound {
@@ -246,6 +250,18 @@ pub(super) fn apply_bound_limit(
         });
     }
     Ok(())
+}
+
+fn links_at_limit(
+    proto: &ProtocolSpec,
+    table: &CaseTable,
+    before: &CaseRecord,
+    (bound, owner): (&BoundKey, &RoleName),
+) -> bool {
+    let mut after = before.clone();
+    after.reached_bounds.insert(bound.clone());
+    before.bound_rule == BoundRule::Linked
+        && bound_opens_owner_step(proto, table, (before, &after), owner)
 }
 
 pub(super) fn apply_bound_resolved(

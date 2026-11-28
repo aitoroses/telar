@@ -487,7 +487,7 @@ impl AdmittedRoleAnswerShape {
 }
 
 pub type RoleAnswerShapeMap = BTreeMap<(StateName, RoleName), AdmittedRoleAnswerShape>;
-pub(super) type ProtocolAdmission = (RoleAnswerShapeMap, BTreeSet<(BoundKey, StateName)>);
+pub(super) type ProtocolAdmission = (RoleAnswerShapeMap, BTreeSet<BoundKey>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolSpec {
@@ -503,18 +503,13 @@ pub struct ProtocolSpec {
     pub bounds: BTreeMap<BoundName, BoundSpec>,
     pub steps: Vec<StepSpec>,
     pub role_answer_shapes: RoleAnswerShapeMap,
-    pub linked_bounds: BTreeSet<(BoundKey, StateName)>,
+    pub linked_bounds: BTreeSet<BoundKey>,
 }
 
 impl ProtocolSpec {
     #[must_use]
     pub fn is_final(&self, state: &StateName) -> bool {
         self.final_states.contains(state)
-    }
-
-    #[must_use]
-    pub fn is_bound_linked(&self, key: &BoundKey, state: &StateName) -> bool {
-        self.linked_bounds.contains(&(key.clone(), state.clone()))
     }
 
     #[must_use]
