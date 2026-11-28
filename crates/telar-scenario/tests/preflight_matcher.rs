@@ -113,7 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn t9a_preflight_reports_read_and_answer_acks_until_the_engine_runs_them() {
+    fn t9a_preflight_lets_read_and_answer_acks_run() {
         let mut scen = inlined_gated_scenario();
         let miss = json!([{ "kind": "redeliver" }]);
         scen["spec"]["schemas"]["t9a-note"] = json!({ "kind": "struct", "fields": {} });
@@ -131,17 +131,7 @@ mod tests {
             (&ValidatorRegistry::new(), &EvaluatorRegistry::new()),
             &BTreeSet::new(),
         );
-        let got: Vec<(&str, &str)> = reasons
-            .iter()
-            .map(|r| (r.path.as_str(), r.feature.as_str()))
-            .collect();
-        assert_eq!(
-            got,
-            vec![
-                ("spec.messages.seen.ack", "message.ack.read"),
-                ("spec.protocols.release.acks.quiet", "message.ack.answer"),
-            ]
-        );
+        assert_eq!(reasons, vec![]);
     }
 
     #[test]

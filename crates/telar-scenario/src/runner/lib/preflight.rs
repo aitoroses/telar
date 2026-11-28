@@ -2,8 +2,8 @@ use crate::loader::{LoadedScenario, ScenarioInput, ScenarioStep, StepExpect, Val
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::protocol::DataMap;
 use telar_core::protocol::{
-    AckDecl, ArgValue, CasesSpec, CheckDecl, CheckId, CheckKind, EffectSpec, EvaluatorId,
-    Namespace, NeedSpec, ProtocolName, ProtocolSpec, TypeSchema, TypeSchemaKind, ValidatorRegistry,
+    ArgValue, CasesSpec, CheckDecl, CheckId, CheckKind, EffectSpec, EvaluatorId, Namespace,
+    NeedSpec, ProtocolName, ProtocolSpec, TypeSchema, TypeSchemaKind, ValidatorRegistry,
 };
 use telar_core::world::{CheckEvaluator, EvaluatorRegistry};
 
@@ -156,13 +156,7 @@ fn preflight_spec(
             "action execution, class, revert, and release are outside T5a",
         ));
     }
-    for (kind, msg) in cases.messages() {
-        preflight_ack(&msg.ack, format!("spec.messages.{kind}.ack"), out);
-    }
     for (pname, proto) in cases.protocols() {
-        for (kind, ack) in &proto.acks {
-            preflight_ack(ack, format!("spec.protocols.{pname}.acks.{kind}"), out);
-        }
         preflight_protocol(pname, proto, cases.checks(), out);
     }
 }
@@ -198,19 +192,6 @@ fn is_configured_plugin(evaluator: &EvaluatorId, namespaces: &BTreeSet<Namespace
         EvaluatorId::Plugin(name) => namespaces.contains(name.namespace()),
         EvaluatorId::Std(_) => false,
     }
-}
-
-fn preflight_ack(ack: &AckDecl, path: String, out: &mut Vec<UnsupportedFeature>) {
-    let feature = match ack {
-        AckDecl::None => return,
-        AckDecl::Read { .. } => "message.ack.read",
-        AckDecl::Answer { .. } => "message.ack.answer",
-    };
-    out.push(UnsupportedFeature::new(
-        path,
-        feature,
-        "acks, deadlines and miss policies are not run by this engine yet",
-    ));
 }
 
 fn preflight_protocol(
@@ -364,6 +345,7 @@ fn preflight_step(
         | ScenarioInput::CloseSeat { .. }
         | ScenarioInput::RoleAvailability { .. }
         | ScenarioInput::Answer { .. }
+        | ScenarioInput::Read { .. }
         | ScenarioInput::Message { .. }
         | ScenarioInput::CheckEvent { .. }
         | ScenarioInput::ClockAt(_)

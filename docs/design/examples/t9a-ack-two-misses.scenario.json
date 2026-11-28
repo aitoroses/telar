@@ -1,0 +1,36 @@
+{
+  "format": "telar.scenario/1",
+  "id": "t9a/ack-two-misses",
+  "title": "std's default policy redelivers, then opens a case, then goes silent",
+  "spec": "t9a-ack.spec.json",
+  "steps": [
+    {"input": {"kind": "open", "protocol": "work", "data": {}, "as": "c"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "writer", "as": "w"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {
+      "input": {"kind": "answer", "case": "$c", "seat": "$w", "payload": {}},
+      "bind": {"m1": {"kind": "message", "messageKind": "ask"}}
+    },
+    {
+      "input": {"kind": "clock", "advanceMs": 1001},
+      "expect": {"trail": {"sequence": [
+        {"kind": "clock-advanced"},
+        {"kind": "ack-missed", "message": "$m1", "attempt": 1, "action": "redeliver"},
+        {"kind": "message-delivered", "message": "$m1", "seat_id": "$l", "attempt": 2}
+      ]}}
+    },
+    {
+      "input": {"kind": "clock", "advanceMs": 1001},
+      "bind": {"esc": {"kind": "case", "protocol": "missed-ack"}},
+      "expect": {
+        "trail": {"sequence": [{"kind": "ack-missed", "message": "$m1", "attempt": 2, "action": "open"}, {"kind": "case-opened", "protocol": "missed-ack", "for_role": "chief"}]},
+        "data": {"$esc": {"message": "$m1", "messageKind": "ask", "toRole": "lead"}},
+        "debts": {"$c": {}}
+      }
+    },
+    {
+      "input": {"kind": "clock", "advanceMs": 60000},
+      "expect": {"trail": {"scope": "all", "counts": [{"match": {"kind": "ack-missed"}, "equals": 2}, {"match": {"kind": "case-opened", "protocol": "missed-ack"}, "equals": 1}], "absent": [{"kind": "ack-missed", "attempt": 3}]}}
+    }
+  ]
+}

@@ -71,6 +71,11 @@ pub enum StepBind {
         scope: Option<NonEmptyString>,
         index: i64,
     },
+    Message {
+        kind: MessageKindName,
+        case: Option<String>,
+        index: i64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +120,12 @@ pub enum ScenarioInput {
     Answer {
         case_alias: String,
         seat_alias: String,
+        message_alias: Option<String>,
         payload: DataMap,
+    },
+    Read {
+        seat_alias: String,
+        message_alias: String,
     },
     Message {
         case_alias: String,
@@ -209,12 +219,15 @@ pub struct InstructionsExpect {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DebtExpect {
+    pub message: Option<String>,
     pub shape: String,
     pub scope: Option<String>,
     pub variants: Option<Vec<String>>,
     pub reason: Option<String>,
     pub instructions: Option<InstructionsExpect>,
 }
+
+pub type RoleDebts = BTreeMap<RoleName, Vec<DebtExpect>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeatDebtExpect {
@@ -236,7 +249,7 @@ pub struct StepExpect {
     pub states: BTreeMap<String, StateName>,
     pub phases: BTreeMap<String, CasePhase>,
     pub data: BTreeMap<String, Value>,
-    pub debts: BTreeMap<String, BTreeMap<RoleName, DebtExpect>>,
+    pub debts: BTreeMap<String, RoleDebts>,
     pub seat_debts: BTreeMap<String, Vec<SeatDebtExpect>>,
     pub views: BTreeMap<String, ViewExpect>,
     pub trail: Option<TrailExpect>,

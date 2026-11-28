@@ -1,0 +1,29 @@
+{
+  "format": "telar.scenario/1",
+  "id": "t9a/ack-read-met",
+  "title": "A read inside the deadline meets the ack, and each read carries its seat's labels",
+  "spec": "t9a-ack.spec.json",
+  "steps": [
+    {"input": {"kind": "open", "protocol": "work", "data": {}, "as": "c"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "writer", "as": "w"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "labels": {"model": "m-1"}, "as": "a"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "labels": {"model": "m-2"}, "as": "b"}},
+    {
+      "input": {"kind": "message", "case": "$c", "seat": "$w", "toRole": "lead", "messageKind": "brief", "payload": {"text": "hello"}},
+      "bind": {"m1": {"kind": "message", "messageKind": "brief", "case": "$c"}},
+      "expect": {"trail": {"counts": [{"match": {"kind": "message-delivered", "message": "$m1", "attempt": 1}, "equals": 2}]}}
+    },
+    {
+      "input": {"kind": "read", "seat": "$a", "message": "$m1"},
+      "expect": {"trail": {"sequence": [{"kind": "message-read", "message": "$m1", "seat_id": "$a"}]}}
+    },
+    {
+      "input": {"kind": "clock", "advanceMs": 5000},
+      "expect": {"trail": {"contains": [{"kind": "clock-advanced"}], "absent": [{"kind": "ack-missed"}]}}
+    },
+    {
+      "input": {"kind": "read", "seat": "$b", "message": "$m1"},
+      "expect": {"trail": {"scope": "all", "counts": [{"match": {"kind": "message-read"}, "equals": 2}, {"match": {"kind": "ack-missed"}, "equals": 0}]}}
+    }
+  ]
+}
