@@ -1,0 +1,16 @@
+expect: ack debts violated
+bug: an ack that was met or exhausted is still listed as a debt and can be paid again
+
+diff --git a/crates/telar-core/src/case/lib/queries.rs b/crates/telar-core/src/case/lib/queries.rs
+index 4b9365f..a196112 100644
+--- a/crates/telar-core/src/case/lib/queries.rs
++++ b/crates/telar-core/src/case/lib/queries.rs
+@@ -94,7 +94,7 @@ pub(super) fn ack_debt<'a>(
+     else {
+         return None;
+     };
+-    (msg.ack_status == AckStatus::Open).then(|| {
++    (msg.ack_status != AckStatus::None).then(|| {
+         let debt = OpenDebt {
+             case_id: rec.snapshot.id.clone(),
+             role: msg.to_role.clone(),

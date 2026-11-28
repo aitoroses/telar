@@ -1,0 +1,25 @@
+expect: parent follows child violated
+bug: a child changing state leaves its parent out of the batch, so a parent step that waits on the child never runs
+
+diff --git a/crates/telar-core/src/case/lib/mod.rs b/crates/telar-core/src/case/lib/mod.rs
+index c079264..dfdbb7f 100644
+--- a/crates/telar-core/src/case/lib/mod.rs
++++ b/crates/telar-core/src/case/lib/mod.rs
+@@ -782,12 +782,11 @@ fn touched_cases(table: &CaseTable, fact: &Fact) -> Vec<CaseId> {
+             .into_iter()
+             .flatten()
+             .collect(),
+-        Fact::StepTaken { case_id, .. } | Fact::CaseDataRecorded { case_id, .. } => {
+-            [Some(case_id.clone()), parent_of(case_id)]
+-                .into_iter()
+-                .flatten()
+-                .collect()
+-        }
++        Fact::StepTaken { case_id, .. } => vec![case_id.clone()],
++        Fact::CaseDataRecorded { case_id, .. } => [Some(case_id.clone()), parent_of(case_id)]
++            .into_iter()
++            .flatten()
++            .collect(),
+         Fact::ChildEnded { parent_case_id, .. } => vec![parent_case_id.clone()],
+         Fact::CheckObserved { case_id, .. }
+         | Fact::AnswerRecorded { case_id, .. }

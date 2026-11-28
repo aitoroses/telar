@@ -2,22 +2,25 @@
 mod tests {
     include!("common/mod.rs");
 
+    use serde_json::{Value, json};
+    use std::cell::Cell;
     use std::collections::hash_map::DefaultHasher;
     use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::hash::{Hash, Hasher};
     use std::num::NonZeroUsize;
+    use std::rc::Rc;
     use std::sync::OnceLock;
     use std::{panic, thread};
     use telar_core::case::{
-        CasePhase, CaseSnapshot, DebtSubject::State, Engine, EngineError, OpenDebt,
+        CasePhase, CaseSnapshot, DebtSubject, DebtSubject::State, Engine, EngineError, OpenDebt,
         RoleAvailability, replay_from_store,
     };
     use telar_core::protocol::{
-        BoundKey, CaseId, DataMap, ExactJson, InstallationSpec, NonEmptyString, ProtocolName,
-        RoleName, StoredInstallationSpec, ValidatorRegistry,
+        BoundKey, CaseId, DataMap, ExactJson, FactId, InstallationSpec, NonEmptyString,
+        ProtocolName, RoleName, StoredInstallationSpec, ValidatorRegistry,
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatRecord};
-    use telar_core::trail::{BoundResolutionKind, Fact};
+    use telar_core::trail::{BoundResolutionKind, Fact, MissActionKind};
     use telar_core::world::{
         GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendSubject, SendVerdict,
     };
@@ -36,6 +39,20 @@ mod tests {
         "message delivered",
         "message withheld",
     ];
+    const ACK_REACHED: &[&str] = &[
+        "message delivered",
+        "message withheld",
+        "miss redelivered",
+        "miss opened a case",
+        "withheld then delivered",
+        "receipt on a closed case",
+        "receipt refused undelivered",
+        "parent followed its child",
+    ];
+    const START: i64 = 100;
+    const WITHIN: i64 = 10;
+    const LATE: i64 = 110;
+    const MISSES: usize = 2;
 
     type Eng = Engine<TestStore, ManualClock>;
     type Payload = &'static [(&'static str, &'static str)];
@@ -47,11 +64,45 @@ mod tests {
         Lead,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Receipt {
+        Read,
+        Ack,
+        Stranger,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Edge {
+        Before,
+        At,
+        After,
+    }
+
+    impl Edge {
+        const fn offset(self) -> i64 {
+            match self {
+                Self::Before => -1,
+                Self::At => 0,
+                Self::After => 1,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Profile {
+        Base,
+        Acks,
+    }
+
     #[derive(Debug, Clone, Copy)]
     enum Op {
+        Start(Profile),
         Answer(usize, Who, Payload),
         Cancel(usize),
         Owner(RoleAvailability),
+        Receipt(usize, Receipt),
+        Wait,
+        Tick(Edge),
     }
 
     const HOLD: Payload = &[("_tag", "Hold"), ("rationale", "wait")];
@@ -77,9 +128,25 @@ mod tests {
         (Who::Lead, ABORT),
     ];
 
+    const ACK_ANSWERS: &[(Who, Payload)] = &[
+        (Who::Cos, &[("_tag", "AskOps"), ("msg", "q")]),
+        (Who::Cos, &[("_tag", "AskMoney"), ("msg", "q")]),
+        (Who::Cos, &[("_tag", "Close")]),
+        (Who::Cos, &[("reason", "more")]),
+        (Who::Owner, &[("_tag", "UserReply"), ("reply", "r")]),
+    ];
+    type Placed = (usize, Who, Payload);
+    const ACK_NESTING: &[Placed] = &[
+        (0, Who::Cos, &[("_tag", "Order"), ("project", "alpha")]),
+        (1, Who::Lead, &[("_tag", "Escalate"), ("area", "alpha")]),
+        (2, Who::Cos, &[("_tag", "Order"), ("project", "alpha")]),
+    ];
+
     struct World {
         eng: Eng,
         seats: [SeatId; 3],
+        now: Rc<Cell<i64>>,
+        profile: Profile,
     }
 
     impl World {
@@ -93,6 +160,22 @@ mod tests {
 
         fn case(&self, index: usize) -> CaseId {
             self.eng.snapshots().keys().nth(index).cloned().unwrap()
+        }
+
+        fn ledger(&self) -> Vec<Msg> {
+            self.ledger_of(&self.eng.store().read_all().unwrap())
+        }
+
+        fn ledger_of(&self, trail: &[StoredEntry]) -> Vec<Msg> {
+            match self.profile {
+                Profile::Base => Vec::new(),
+                Profile::Acks => ledger(trail),
+            }
+        }
+
+        fn set_clock(&mut self, at: i64) {
+            self.now.set(at);
+            self.eng.clock_mut().set(TimestampMs::new(at));
         }
     }
 
@@ -116,13 +199,13 @@ mod tests {
         }
     }
 
-    struct DenyOddMessages;
+    struct DenyEarlyOddMessages(Rc<Cell<i64>>);
 
-    impl SendGate for DenyOddMessages {
+    impl SendGate for DenyEarlyOddMessages {
         fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
             let odd = matches!(&input.subject, SendSubject::Message { message, .. }
                 if message.as_str().ends_with(['1', '3', '5', '7', '9']));
-            if !odd {
+            if !odd || self.0.get() > LATE {
                 return Ok(SendVerdict::Allow);
             }
             let reason = NonEmptyString::new("odd message").map_err(|err| GateError::Failed {
@@ -132,24 +215,73 @@ mod tests {
         }
     }
 
-    fn start() -> World {
-        static ADMITTED: OnceLock<InstallationSpec> = OnceLock::new();
-        let spec = ADMITTED
-            .get_or_init(|| {
-                let hooked = SPEC.replacen('{', r#"{"hooks":{"send":"guild.send"},"#, 1);
-                StoredInstallationSpec::from_json_str(&hooked)
-                    .unwrap()
-                    .admit()
-                    .unwrap()
-            })
-            .clone();
-        let clock = ManualClock::new(TimestampMs::new(100));
+    fn ack_spec(spec: &mut Value) {
+        let open = json!({"kind": "open", "protocol": "missed", "forRole": "cos",
+            "dataMap": {"message": {"$message": "id"}}});
+        let on_miss = json!([{"kind": "redeliver"}, open]);
+        let ack =
+            |kind: Value| json!({"payload": "brief-msg", "template": "Ask: {{msg}}", "ack": kind});
+        let read = json!({"kind": "read", "within": WITHIN, "onMiss": on_miss});
+        let answer = json!({"kind": "answer", "shape": "ack", "within": WITHIN, "onMiss": on_miss});
+        let text = json!({"schema": {"kind": "string", "nonEmpty": true}});
+        let settle = json!({"name": "settle", "from": "open", "to": "done", "then": [],
+            "needs": [{"kind": "answer", "roles": ["cos"], "shape": "reopen-ans"}]});
+        spec["messages"] = json!({"ask-brief": ack(read), "ask-answer": ack(answer)});
+        spec["schemas"]["missed-data"] = json!({"kind": "struct", "fields": {"message": text}});
+        spec["protocols"]["missed"] = json!({"states": ["open", "done"], "start": "open",
+            "final": ["done"], "data": "missed-data", "openData": "missed-data",
+            "children": [], "steps": [settle]});
+        let steps = spec["protocols"]["conv"]["steps"].as_array_mut().unwrap();
+        let money = steps.iter_mut().find(|s| s["name"] == "ask-money").unwrap();
+        money["then"][1]["messageKind"] = json!("ask-answer");
+    }
+
+    fn follow_spec(spec: &mut Value) {
+        let seen = json!({"name": "see-closing", "from": "ordered", "to": "winding", "then": [],
+            "needs": [{"kind": "children", "protocol": "conv", "condition": "state", "state": "closing", "allowEmpty": false}]});
+        let finish = json!({"name": "wind-up", "from": "winding", "to": "closed", "then": [],
+            "needs": [{"kind": "answer", "roles": ["lead"], "shape": "out-ans", "variants": ["OutcomeResult"]},
+                {"kind": "children", "condition": "ended", "allowEmpty": true}]});
+        let outcome = &mut spec["protocols"]["outcome"];
+        outcome["states"] = json!(["ordered", "winding", "closed"]);
+        outcome["steps"]
+            .as_array_mut()
+            .unwrap()
+            .extend([seen, finish]);
+    }
+
+    fn admitted(profile: Profile) -> InstallationSpec {
+        static BASE: OnceLock<InstallationSpec> = OnceLock::new();
+        static ACKS: OnceLock<InstallationSpec> = OnceLock::new();
+        let cell = if profile == Profile::Base {
+            &BASE
+        } else {
+            &ACKS
+        };
+        cell.get_or_init(|| {
+            let mut spec: Value = serde_json::from_str(SPEC).unwrap();
+            spec["hooks"] = json!({"send": "guild.send"});
+            if profile == Profile::Acks {
+                ack_spec(&mut spec);
+                follow_spec(&mut spec);
+            }
+            let stored = StoredInstallationSpec::from_json_str(&spec.to_string());
+            stored.unwrap().admit().unwrap()
+        })
+        .clone()
+    }
+
+    fn start(profile: Profile) -> World {
+        let spec = admitted(profile);
+        let now = Rc::new(Cell::new(START));
+        let clock = ManualClock::new(TimestampMs::new(START));
+        let gate = DenyEarlyOddMessages(Rc::clone(&now));
         let mut eng = Engine::new(
             spec,
             TestStore::default(),
             clock,
             ValidatorRegistry::new(),
-            (Box::new(NoEvaluators), Some(Box::new(DenyOddMessages))),
+            (Box::new(NoEvaluators), Some(Box::new(gate))),
         )
         .unwrap();
         let area = payload(&[("area", "alpha")]);
@@ -164,11 +296,17 @@ mod tests {
             ("lead", scope),
         ];
         let seats = bindings.map(|(r, b)| eng.bind_seat(role(r), b).unwrap().seat_id);
-        World { eng, seats }
+        World {
+            eng,
+            seats,
+            now,
+            profile,
+        }
     }
 
     fn apply(w: &mut World, op: Op) -> Result<Vec<Entry>, EngineError> {
         match op {
+            Op::Start(_) => Ok(Vec::new()),
             Op::Answer(i, who, p) => {
                 let case = w.case(i);
                 let seat = w.seat(who).clone();
@@ -178,12 +316,46 @@ mod tests {
             }
             Op::Cancel(i) => w.eng.cancel_case(&w.case(i), String::from("stop")),
             Op::Owner(a) => w.eng.set_role_availability(role("owner"), a, None),
+            Op::Receipt(j, kind) => receipt(w, &w.ledger()[j], kind),
+            Op::Wait => {
+                move_clock(w, Edge::After);
+                Ok(Vec::new())
+            }
+            Op::Tick(edge) => {
+                move_clock(w, edge);
+                w.eng.advance_clock()
+            }
         }
     }
 
+    fn move_clock(w: &mut World, edge: Edge) {
+        let due = next_deadline(&w.ledger(), w.now.get());
+        w.set_clock(due.map_or_else(|| w.now.get(), |d| d.saturating_add(edge.offset())));
+    }
+
+    fn receipt(w: &mut World, msg: &Msg, kind: Receipt) -> Result<Vec<Entry>, EngineError> {
+        let seat = w
+            .seat(if kind == Receipt::Stranger {
+                Who::Cos
+            } else {
+                Who::Owner
+            })
+            .clone();
+        if kind == Receipt::Read {
+            return w.eng.record_read(&msg.case, &seat, &msg.id);
+        }
+        let ack = payload(&[("_tag", "Understood")]);
+        let subject = DebtSubject::Message(msg.id.clone());
+        let admitted = w.eng.admit_answer(&msg.case, &seat, subject, &ack)?;
+        w.eng.submit_answer(&seat, admitted)
+    }
+
     fn build(path: &[Op]) -> World {
-        let mut w = start();
-        for op in path {
+        let Some((Op::Start(profile), rest)) = path.split_first() else {
+            panic!("a path starts with its profile");
+        };
+        let mut w = start(*profile);
+        for op in rest {
             drop(apply(&mut w, *op));
         }
         w
@@ -191,31 +363,72 @@ mod tests {
 
     fn ops(w: &World) -> Vec<Op> {
         let cases = w.eng.snapshots().len();
-        let mut out = vec![
-            Op::Owner(RoleAvailability::Away),
-            Op::Owner(RoleAvailability::Available),
-        ];
+        let (answers, cancels, mut out) = match w.profile {
+            Profile::Base => (
+                ANSWERS,
+                cases,
+                vec![
+                    Op::Owner(RoleAvailability::Away),
+                    Op::Owner(RoleAvailability::Available),
+                ],
+            ),
+            Profile::Acks => (ACK_ANSWERS, 1, ack_ops(w)),
+        };
         for i in 0..cases {
-            out.extend(ANSWERS.iter().map(|(who, p)| Op::Answer(i, *who, p)));
-            out.push(Op::Cancel(i));
+            out.extend(answers.iter().map(|(who, p)| Op::Answer(i, *who, p)));
+            out.extend((i < cancels).then_some(Op::Cancel(i)));
+        }
+        if w.profile == Profile::Acks {
+            let nested = ACK_NESTING.iter().filter(|(i, ..)| *i < cases);
+            out.extend(nested.map(|(i, who, p)| Op::Answer(*i, *who, p)));
+        }
+        out
+    }
+
+    fn ack_ops(w: &World) -> Vec<Op> {
+        let ledger = w.ledger();
+        let mut out = Vec::new();
+        for (j, msg) in ledger.iter().enumerate() {
+            match msg.ack {
+                Ack::Read if msg.open() => out.push(Op::Receipt(j, Receipt::Read)),
+                Ack::Answer => out.extend([
+                    Op::Receipt(j, Receipt::Ack),
+                    Op::Receipt(j, Receipt::Stranger),
+                ]),
+                Ack::Read => {}
+            }
+        }
+        let now = w.now.get();
+        if let Some(due) = next_deadline(&ledger, now) {
+            let ahead = |e: Edge| due.saturating_add(e.offset()) > now;
+            let early = [Edge::Before, Edge::At].into_iter().filter(|e| ahead(*e));
+            out.extend(early.map(Op::Tick));
+            out.push(Op::Tick(Edge::After));
+            if ahead(Edge::After) {
+                out.push(Op::Wait);
+            }
         }
         out
     }
 
     fn describe(w: &World, op: Op) -> String {
         match op {
+            Op::Start(profile) => format!("start the {profile:?} world"),
             Op::Answer(i, who, p) => format!("{who:?} answers {p:?} on {}", w.case(i)),
             Op::Cancel(i) => format!("cancel {}", w.case(i)),
             Op::Owner(a) => format!("owner becomes {a:?}"),
+            Op::Receipt(j, kind) => format!("{kind:?} receipt for {}", w.ledger()[j].id),
+            Op::Wait => String::from("the clock passes the next deadline"),
+            Op::Tick(edge) => format!("the clock ticks {edge:?} the next deadline"),
         }
     }
 
     fn story(path: &[Op]) -> String {
-        let mut w = start();
+        let mut w = build(&path[..1]);
         let mut steps = vec![String::from(
             "open conv area=alpha; seat cos, owner, lead@alpha",
         )];
-        for op in path {
+        for op in &path[1..] {
             steps.push(describe(&w, *op));
             drop(apply(&mut w, *op));
         }
@@ -226,19 +439,275 @@ mod tests {
         panic!("{property} violated: {detail}\n  {}", story(path))
     }
 
-    fn key(eng: &Eng) -> u64 {
+    fn key(w: &World) -> u64 {
         let mut h = DefaultHasher::new();
-        let debts: Vec<_> = eng.snapshots().keys().map(|c| eng.debts(c)).collect();
-        let held = held(&eng.store().read_all().unwrap());
+        let eng = &w.eng;
+        let owed = |c: &CaseId| eng.debts(c).into_iter().filter(|d| *d.subject() == State);
+        let debts: Vec<Vec<_>> = eng.snapshots().keys().map(|c| owed(c).collect()).collect();
+        let trail = eng.store().read_all().unwrap();
+        let msgs: Vec<_> = w
+            .ledger_of(&trail)
+            .iter()
+            .map(|m| m.digest(w.now.get()))
+            .collect();
         let state = (
             eng.snapshots(),
             eng.seats(),
             eng.role_availability(),
             debts,
-            held,
+            held(&trail),
+            msgs,
+            w.now.get().min(LATE.saturating_add(1)),
         );
         format!("{state:?}").hash(&mut h);
         h.finish()
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Ack {
+        Read,
+        Answer,
+    }
+
+    #[derive(Debug, Clone)]
+    struct Msg {
+        id: FactId,
+        case: CaseId,
+        ack: Ack,
+        at: i64,
+        held: BTreeSet<SeatId>,
+        misses: Vec<(u32, i64)>,
+        met: Option<usize>,
+    }
+
+    type Digest = (CaseId, Ack, BTreeSet<SeatId>, usize, Option<i64>);
+
+    enum Event {
+        Delivered(SeatId),
+        Missed(u32),
+        Read,
+        Acked,
+    }
+
+    impl Msg {
+        fn recorded(id: &FactId, case: &CaseId, kind: &str, at: i64) -> Self {
+            let ack = if kind == "ask-answer" {
+                Ack::Answer
+            } else {
+                Ack::Read
+            };
+            Self {
+                id: id.clone(),
+                case: case.clone(),
+                ack,
+                at,
+                held: BTreeSet::new(),
+                misses: Vec::new(),
+                met: None,
+            }
+        }
+
+        fn base(&self) -> i64 {
+            self.misses.last().map_or(self.at, |m| m.1)
+        }
+
+        fn deadline(&self) -> i64 {
+            self.base().saturating_add(WITHIN)
+        }
+
+        fn open(&self) -> bool {
+            self.met.is_none() && self.misses.len() < MISSES
+        }
+
+        fn due(&self, now: i64) -> bool {
+            self.open() && self.deadline() < now
+        }
+
+        fn digest(&self, now: i64) -> Digest {
+            if !self.open() {
+                return (self.case.clone(), self.ack, BTreeSet::new(), 0, None);
+            }
+            let wait = Some(self.deadline().saturating_sub(now));
+            let (case, held) = (self.case.clone(), self.held.clone());
+            (case, self.ack, held, self.misses.len(), wait)
+        }
+
+        fn apply(&mut self, event: Event, at: i64) {
+            let meets = |ack| ack == self.ack && self.open();
+            match event {
+                Event::Delivered(seat) => drop(self.held.insert(seat)),
+                Event::Missed(attempt) => self.misses.push((attempt, at)),
+                Event::Read if meets(Ack::Read) => self.met = Some(self.misses.len()),
+                Event::Acked if meets(Ack::Answer) => self.met = Some(self.misses.len()),
+                Event::Read | Event::Acked => {}
+            }
+        }
+
+        fn settled(&self, now: i64, owner: &SeatId) -> Self {
+            let mut next = self.clone();
+            while next.due(now) {
+                let attempt = u32::try_from(next.misses.len().saturating_add(1)).unwrap();
+                next.apply(Event::Missed(attempt), now);
+                next.held.extend((attempt == 1).then(|| owner.clone()));
+            }
+            next
+        }
+    }
+
+    fn event(fact: &Fact) -> Option<(&FactId, Event)> {
+        if let Fact::MessageDelivered(d) = fact {
+            return Some((d.message(), Event::Delivered(d.seat_id().clone())));
+        }
+        if let Fact::AckMissed {
+            message, attempt, ..
+        } = fact
+        {
+            return Some((message, Event::Missed(attempt.get())));
+        }
+        if let Fact::MessageRead { message, .. } = fact {
+            return Some((message, Event::Read));
+        }
+        if let Fact::MessageAcked { message, .. } = fact {
+            return Some((message, Event::Acked));
+        }
+        None
+    }
+
+    fn ledger(trail: &[StoredEntry]) -> Vec<Msg> {
+        let mut out: Vec<Msg> = Vec::new();
+        for entry in trail.iter().map(|e| e.clone().check().unwrap()) {
+            let at = entry.at().as_i64();
+            if let Fact::MessageRecorded {
+                case_id,
+                message_kind,
+                ..
+            } = entry.fact()
+            {
+                out.push(Msg::recorded(
+                    entry.id(),
+                    case_id,
+                    message_kind.as_str(),
+                    at,
+                ));
+            }
+            let Some((id, event)) = event(entry.fact()) else {
+                continue;
+            };
+            if let Some(msg) = out.iter_mut().find(|m| &m.id == id) {
+                msg.apply(event, at);
+            }
+        }
+        out
+    }
+
+    fn next_deadline(ledger: &[Msg], now: i64) -> Option<i64> {
+        let open = ledger.iter().filter(|m| m.open());
+        open.map(Msg::deadline)
+            .filter(|d| d.saturating_add(1) >= now)
+            .min()
+    }
+
+    fn miss_fault(m: &Msg, now: i64) -> Option<&'static str> {
+        let mut base = m.at;
+        for (n, (attempt, at)) in m.misses.iter().enumerate() {
+            if usize::try_from(*attempt) != Ok(n.saturating_add(1)) {
+                return Some("an attempt ran twice or out of order");
+            }
+            if *at <= base.saturating_add(WITHIN) {
+                return Some("a miss ran before its deadline");
+            }
+            base = *at;
+        }
+        if m.misses.len() > MISSES || m.met.is_some_and(|k| m.misses.len() > k) {
+            return Some("a miss ran that the policy or the ack forbids");
+        }
+        m.due(now).then_some("a due miss was skipped")
+    }
+
+    fn check_misses(ledger: &[Msg], now: i64, path: &[Op]) {
+        for m in ledger {
+            if let Some(fault) = miss_fault(m, now) {
+                let d = format!("{fault}: {} {:?} at {now}", m.id, m.misses);
+                violated("due misses", &d, path);
+            }
+        }
+    }
+
+    fn verdict(m: &Msg, kind: Receipt, owner: &SeatId, now: i64) -> Option<&'static str> {
+        let after = m.settled(now, owner);
+        let payable = |m: &Msg| m.ack == Ack::Answer && m.open();
+        let ack = kind != Receipt::Read;
+        if ack && !payable(m) {
+            return Some("DEBT_NOT_OPEN");
+        }
+        if kind == Receipt::Stranger {
+            return Some("WRONG_ROLE");
+        }
+        if ack && !payable(&after) {
+            return Some("DEBT_NOT_OPEN");
+        }
+        (!after.held.contains(owner)).then_some("MESSAGE_NOT_DELIVERED")
+    }
+
+    fn check_receipt(before: &Before, w: &World, op: Op, res: &Called, path: &[Op]) {
+        let Op::Receipt(j, kind) = op else { return };
+        let msg = &before.ledger[j];
+        let want = verdict(msg, kind, w.seat(Who::Owner), before.now);
+        let got = res.as_ref().err().map(EngineError::code);
+        let what = match (want, got) {
+            (None, None) => return,
+            (Some(a), Some(b)) if a == b => return,
+            (Some(_), None) => "a receipt the trail does not justify was accepted",
+            (None, Some(_)) => "a receipt was refused though the trail justifies it",
+            (Some(_), Some(_)) => "a receipt was refused with the wrong code",
+        };
+        let d = format!(
+            "{what}: {kind:?} on {}, wanted {want:?}, got {got:?}",
+            msg.id
+        );
+        violated("receipts", &d, path);
+    }
+
+    fn check_debts(ledger: &[Msg], eng: &Eng, path: &[Op]) {
+        for case in eng.snapshots().keys() {
+            let owed: BTreeSet<FactId> = eng
+                .debts(case)
+                .iter()
+                .filter_map(|d| match d.subject() {
+                    DebtSubject::Message(id) => Some(id.clone()),
+                    State => None,
+                })
+                .collect();
+            let payable = ledger
+                .iter()
+                .filter(|m| &m.case == case && m.ack == Ack::Answer);
+            let open: BTreeSet<_> = payable.filter(|m| m.open()).map(|m| m.id.clone()).collect();
+            if owed != open {
+                let d = format!("{case} owes {owed:?}, the trail leaves {open:?} open");
+                violated("ack debts", &d, path);
+            }
+        }
+    }
+
+    fn check_parent(eng: &Eng, path: &[Op]) {
+        let all = eng.snapshots();
+        let ordered = |s: &&CaseSnapshot| {
+            s.protocol().as_str() == "outcome"
+                && s.state().as_str() == "ordered"
+                && s.phase() == CasePhase::Open
+        };
+        let closing =
+            |c: &&CaseSnapshot| c.phase() == CasePhase::Open && c.state().as_str() == "closing";
+        for snap in all.values().filter(ordered) {
+            let kids: Vec<_> = all
+                .values()
+                .filter(|c| c.parent() == Some(snap.id()))
+                .collect();
+            if !kids.is_empty() && kids.iter().all(closing) {
+                let d = format!("{} waits though all its children are closing", snap.id());
+                violated("parent follows child", &d, path);
+            }
+        }
     }
 
     fn check_replay(w: &World, path: &[Op]) {
@@ -314,6 +783,8 @@ mod tests {
         debts: Vec<Vec<OpenDebt>>,
         bound_owner: Vec<(CaseId, Who)>,
         held: BTreeSet<(CaseId, BoundKey)>,
+        ledger: Vec<Msg>,
+        now: i64,
     }
 
     fn all_debts(eng: &Eng) -> Vec<Vec<OpenDebt>> {
@@ -342,7 +813,8 @@ mod tests {
     }
 
     impl Before {
-        fn of(eng: &Eng) -> Self {
+        fn of(w: &World) -> Self {
+            let eng = &w.eng;
             let bound_owner = eng
                 .snapshots()
                 .keys()
@@ -353,6 +825,8 @@ mod tests {
             let trail = eng.store().read_all().unwrap();
             Self {
                 held: held(&trail),
+                ledger: w.ledger_of(&trail),
+                now: w.now.get(),
                 trail,
                 cases: eng.snapshots(),
                 seats: eng.seats().clone(),
@@ -459,9 +933,36 @@ mod tests {
         check_batch(before, &after, res, path);
         check_bound(before, w, op, res, path);
         check_locks(before, &after, path);
+        check_receipt(before, w, op, res, path);
+        if after.len() != before.trail.len() {
+            let ledger = w.ledger_of(&after);
+            check_misses(&ledger, w.now.get(), path);
+            check_debts(&ledger, &w.eng, path);
+            if w.profile == Profile::Acks {
+                check_parent(&w.eng, path);
+            }
+        }
         if let Err(e) = res {
             check_refusal(before, w, e, path);
         }
+    }
+
+    fn receipt_labels(before: &Before, w: &World, op: Op, res: &Called) -> Vec<&'static str> {
+        let Op::Receipt(j, _) = op else {
+            return Vec::new();
+        };
+        let closed = w
+            .eng
+            .snapshot(&before.ledger[j].case)
+            .is_some_and(|c| c.phase() == CasePhase::Closed);
+        let refused = res.as_ref().err().map(EngineError::code) == Some("MESSAGE_NOT_DELIVERED");
+        [
+            (res.is_ok() && closed, "receipt on a closed case"),
+            (refused, "receipt refused undelivered"),
+        ]
+        .into_iter()
+        .filter_map(|(hit, label)| hit.then_some(label))
+        .collect()
     }
 
     fn call_labels(before: &Before, op: Op, res: &Called) -> Vec<&'static str> {
@@ -528,6 +1029,24 @@ mod tests {
         .collect()
     }
 
+    fn redelivered(trail: &[Fact]) -> bool {
+        let mut withheld = BTreeSet::new();
+        for fact in trail {
+            if let Fact::MessageWithheld {
+                message, seat_id, ..
+            } = fact
+            {
+                withheld.insert((message.clone(), seat_id.clone()));
+            }
+            if let Fact::MessageDelivered(d) = fact
+                && withheld.contains(&(d.message().clone(), d.seat_id().clone()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn world_labels(eng: &Eng) -> Vec<&'static str> {
         let away = eng.role_availability().values().any(|available| !available);
         let trail = facts(&eng.store().read_all().unwrap());
@@ -535,25 +1054,52 @@ mod tests {
         let withheld = trail
             .iter()
             .any(|f| matches!(f, Fact::MessageWithheld { .. }));
-        let cases = eng.snapshots().into_values().flat_map(|c| labels(&c, eng));
-        cases
+        let missed = |kind| {
+            trail
+                .iter()
+                .any(|f| matches!(f, Fact::AckMissed { action, .. } if *action == kind))
+        };
+        let followed = |c: &CaseSnapshot| {
+            c.protocol().as_str() == "outcome" && c.state().as_str() == "winding"
+        };
+        let cases: Vec<_> = eng.snapshots().into_values().collect();
+        let by_case: Vec<_> = cases.iter().flat_map(|c| labels(c, eng)).collect();
+        by_case
+            .into_iter()
             .chain(away.then_some("owner away"))
             .chain(delivered.then_some("message delivered"))
             .chain(withheld.then_some("message withheld"))
+            .chain(missed(MissActionKind::Redeliver).then_some("miss redelivered"))
+            .chain(missed(MissActionKind::Open).then_some("miss opened a case"))
+            .chain(redelivered(&trail).then_some("withheld then delivered"))
+            .chain(
+                cases
+                    .iter()
+                    .any(followed)
+                    .then_some("parent followed its child"),
+            )
             .collect()
     }
 
     fn expand(path: &[Op], seen: &HashSet<u64>) -> Vec<Found> {
         let mut w = build(path);
-        let before = Before::of(&w.eng);
+        let before = Before::of(&w);
         let mut found = Vec::new();
         for op in ops(&w) {
             let res = apply(&mut w, op);
             let mut trail = path.to_vec();
             trail.push(op);
-            check_call(&before, &w, op, &res, &trail);
-            let labels = call_labels(&before, op, &res);
-            if before.trail.len() == w.eng.store().read_all().unwrap().len() {
+            let waited = matches!(op, Op::Wait);
+            if !waited {
+                check_call(&before, &w, op, &res, &trail);
+            }
+            let labels = [
+                call_labels(&before, op, &res),
+                receipt_labels(&before, &w, op, &res),
+            ]
+            .concat();
+            let appended = before.trail.len() != w.eng.store().read_all().unwrap().len();
+            if !appended && !waited {
                 found.push(Found {
                     key: None,
                     path: trail,
@@ -561,8 +1107,10 @@ mod tests {
                 });
                 continue;
             }
-            check_replay(&w, &trail);
-            let key = key(&w.eng);
+            if appended {
+                check_replay(&w, &trail);
+            }
+            let key = key(&w);
             let fresh = !seen.contains(&key);
             if fresh {
                 check_children(&w.eng, &trail);
@@ -609,14 +1157,15 @@ mod tests {
         next
     }
 
-    fn explore(depth: usize) -> Search {
-        let root = start();
-        check_replay(&root, &[]);
+    fn explore(profile: Profile, depth: usize) -> Search {
+        let root = start(profile);
+        let start = vec![Op::Start(profile)];
+        check_replay(&root, &start);
         let mut search = Search {
-            seen: HashSet::from([key(&root.eng)]),
+            seen: HashSet::from([key(&root)]),
             reached: BTreeSet::new(),
         };
-        let mut frontier = vec![Vec::new()];
+        let mut frontier = vec![start];
         for _ in 0..depth {
             frontier = advance(&mut search, &frontier);
         }
@@ -625,7 +1174,7 @@ mod tests {
 
     #[test]
     fn every_call_sequence_keeps_the_engine_promises() {
-        let search = explore(SHALLOW);
+        let search = explore(Profile::Base, SHALLOW);
         assert_reached(
             &search,
             &[
@@ -640,7 +1189,21 @@ mod tests {
     #[test]
     #[ignore = "deep run in release: just formal"]
     fn every_deeper_call_sequence_keeps_the_engine_promises() {
-        let search = explore(DEEP);
+        let search = explore(Profile::Base, DEEP);
         assert_reached(&search, REACHED);
+    }
+
+    #[test]
+    fn every_ack_sequence_keeps_the_engine_promises() {
+        let search = explore(Profile::Acks, SHALLOW);
+        let wanted = ["miss redelivered", "miss opened a case", "message withheld"];
+        assert_reached(&search, &wanted);
+    }
+
+    #[test]
+    #[ignore = "deep run in release: just formal"]
+    fn every_deeper_ack_sequence_keeps_the_engine_promises() {
+        let search = explore(Profile::Acks, DEEP);
+        assert_reached(&search, ACK_REACHED);
     }
 }
