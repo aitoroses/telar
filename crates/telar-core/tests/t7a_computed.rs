@@ -13,7 +13,7 @@ mod tests {
     use telar_core::seat::SeatBinding;
     use telar_core::world::{CheckEvaluator, Evaluation, EvaluatorError, ManualClock};
 
-    const SPEC: &str = r#"{"format":"telar.spec/1","name":"t7a-computed","governedBy":"ops","schemas":{"cmp-args":{"kind":"struct","fields":{"left":{"schema":{"kind":"number"}},"right":{"schema":{"kind":"number"}}}},"pos-args":{"kind":"struct","fields":{"left":{"schema":{"kind":"number","min":0}},"right":{"schema":{"kind":"number"}}}},"ci-args":{"kind":"struct","fields":{"tag":{"schema":{"kind":"string","nonEmpty":true}}}},"data":{"kind":"struct","fields":{"score":{"schema":{"kind":"number"}},"limit":{"schema":{"kind":"number"}},"tag":{"schema":{"kind":"string","nonEmpty":true}},"missing":{"schema":{"kind":"number"},"optional":true}}},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{"cmp.gt":{"input":"cmp-args","evaluator":"telar.std/compare/1"},"cmp.pos":{"input":"pos-args","evaluator":"telar.std/compare/1"},"guild.gt":{"input":"cmp-args","evaluator":"guild.gt"},"world.ci":{"input":"ci-args"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["waiting","left","right"],"start":"waiting","final":["left","right"],"data":"data","openData":"data","children":[],"steps":[STEPS]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+    const SPEC: &str = r#"{"format":"telar.spec/1","name":"t7a-computed","governedBy":"ops","schemas":{"cmp-args":{"kind":"struct","fields":{"left":{"schema":{"kind":"number"}},"right":{"schema":{"kind":"number"}}}},"pos-args":{"kind":"struct","fields":{"left":{"schema":{"kind":"number","min":0}},"right":{"schema":{"kind":"number"}}}},"ci-args":{"kind":"struct","fields":{"tag":{"schema":{"kind":"string","nonEmpty":true}}}},"data":{"kind":"struct","fields":{"score":{"schema":{"kind":"number"}},"limit":{"schema":{"kind":"number"}},"tag":{"schema":{"kind":"string","nonEmpty":true}},"missing":{"schema":{"kind":"number"},"optional":true}}},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{"cmp.gt":{"input":"cmp-args","evaluator":"telar.std/compare/1"},"cmp.pos":{"input":"pos-args","evaluator":"telar.std/compare/1"},"guild.gt":{"input":"cmp-args","evaluator":"guild.gt"},"guild.alias":{"input":"cmp-args","evaluator":"guild.gt"},"world.ci":{"input":"ci-args"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["waiting","left","right"],"start":"waiting","final":["left","right"],"data":"data","openData":"data","children":[],"steps":[STEPS]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
     const CI: &str = r#"{"kind":"check","check":"world.ci","args":{"tag":{"$field":"tag"}}}"#;
     const ANSWER: &str = r#"{"kind":"answer","roles":["lead"],"shape":"ans"}"#;
 
@@ -303,5 +303,149 @@ mod tests {
         observe_ci(&mut eng).unwrap();
         assert_eq!(eng.snapshot(&case).unwrap().state().as_str(), "left");
         assert_eq!(replay(&eng).cases(), &eng.snapshots());
+    }
+
+    fn forge(
+        eng: &Engine<TestStore, ManualClock>,
+        edit: impl FnOnce(&mut Vec<StoredEntry>),
+    ) -> Result<ReplayedWorld, ReplayError> {
+        let mut entries = eng.store().read_all()?;
+        edit(&mut entries);
+        let artifacts = eng.store().read_spec_artifacts()?;
+        let forged = TestStore { artifacts, entries };
+        replay_from_store_with(&forged, &ValidatorRegistry::new(), &mut GreaterThan)
+    }
+
+    fn set_open_score(entries: &mut [StoredEntry], score: &str) {
+        let opened = entries
+            .iter_mut()
+            .find(|e| e.kind == "case-opened")
+            .unwrap();
+        let ExactJson::Object(payload) = &mut opened.payload else {
+            panic!("case-opened payload is not an object");
+        };
+        let Some(ExactJson::Object(data)) = payload.get_mut("data") else {
+            panic!("case-opened has no data");
+        };
+        data.insert("score".to_owned(), parse_exact_json(score).unwrap());
+    }
+
+    fn undecided(err: &ReplayError, needle: &str) -> bool {
+        matches!(err, ReplayError::UndecidedStep { reason, .. } | ReplayError::UndecidedBatch { reason, .. } if reason.contains(needle))
+    }
+
+    #[test]
+    fn replay_refuses_an_exit_taken_where_an_altered_open_value_makes_two_hold() {
+        let always = r#"{"kind":"check","check":"cmp.gt","args":{"left":{"$literal":4},"right":{"$literal":3}}}"#;
+        let mut eng = engine(&[
+            step("a", "left", &[always]),
+            step("b", "right", &[&cmp("cmp.gt")]),
+        ]);
+        let case = eng.open_case(&proto(), data("1")).unwrap().case_id;
+        assert_eq!(eng.snapshot(&case).unwrap().state().as_str(), "left");
+        assert!(forge(&eng, |_| {}).is_ok());
+        let err = forge(&eng, |e| set_open_score(e, "5")).unwrap_err();
+        assert!(undecided(&err, "hold together"), "{err:?}");
+    }
+
+    const KID: &str = r#""kid":{"states":["open","done"],"start":"open","final":["done"],"data":"ans","openData":"ans","children":[],"steps":[{"name":"finish","from":"open","to":"done","needs":[ANSWER],"then":[]}]}"#;
+
+    fn spawning(check: &str) -> Engine<TestStore, ManualClock> {
+        let spawn = r#"{"name":"spawn","from":"start","to":"waiting","needs":[],"then":[{"kind":"open-child","protocol":"kid","forRole":"lead","dataMap":{"text":{"$literal":"n"}}}]}"#;
+        let finish = format!(
+            r#"{{"name":"finish","from":"waiting","to":"left","needs":[{}],"then":[]}}"#,
+            cmp(check)
+        );
+        let json = SPEC
+            .replace(r#""states":["waiting","#, r#""states":["start","waiting","#)
+            .replace(r#""start":"waiting""#, r#""start":"start""#)
+            .replace(
+                r#""children":[],"steps":[STEPS]}"#,
+                &format!(
+                    r#""children":["kid"],"steps":[{spawn},{finish}]}},{}"#,
+                    KID.replace("ANSWER", ANSWER)
+                ),
+            );
+        let spec: InstallationSpec = StoredInstallationSpec::from_json_str(&json)
+            .unwrap()
+            .admit()
+            .unwrap();
+        let clock = ManualClock::new(TimestampMs::new(100));
+        Engine::new(
+            spec,
+            TestStore::default(),
+            clock,
+            ValidatorRegistry::new(),
+            Box::new(GreaterThan),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn replay_refuses_a_stay_whose_blocked_exit_does_not_hold() {
+        let mut eng = spawning("cmp.gt");
+        assert_eq!(
+            eng.open_case(&proto(), data("1")).unwrap_err().code(),
+            "NO_DECISION"
+        );
+        let case = eng.open_case(&proto(), data("5")).unwrap().case_id;
+        assert_eq!(eng.snapshot(&case).unwrap().state().as_str(), "waiting");
+        assert!(forge(&eng, |_| {}).is_ok());
+        let err = forge(&eng, |e| set_open_score(e, "1")).unwrap_err();
+        assert!(undecided(&err, "no exit of deciding state"), "{err:?}");
+    }
+
+    #[test]
+    fn a_blocked_plugin_exit_is_recorded_and_replays_without_its_plugin() {
+        let mut eng = spawning("guild.gt");
+        let case = eng.open_case(&proto(), data("5")).unwrap().case_id;
+        assert_eq!(eng.snapshot(&case).unwrap().state().as_str(), "waiting");
+        assert_eq!(computed(&eng), 1);
+        assert_eq!(forge(&eng, |_| {}).unwrap().cases(), &eng.snapshots());
+        let err = forge(&eng, |e| e.retain(|e| e.payload.get("method").is_none())).unwrap_err();
+        assert!(undecided(&err, "no exit of deciding state"), "{err:?}");
+    }
+
+    fn twin_plugin_checks() -> Engine<TestStore, ManualClock> {
+        let twin = cmp("guild.gt").replace("guild.gt", "guild.alias");
+        let any = format!(r#"{{"kind":"any","of":[{},{twin}]}}"#, cmp("guild.gt"));
+        let mut eng = engine(&[step("go", "left", &[&any])]);
+        eng.open_case(&proto(), data("5")).unwrap();
+        assert_eq!(computed(&eng), 2);
+        assert!(forge(&eng, |_| {}).is_ok());
+        eng
+    }
+
+    #[test]
+    fn replay_refuses_two_answers_to_one_plugin_evaluation_in_a_batch() {
+        let eng = twin_plugin_checks();
+        let err = forge(&eng, |entries| {
+            let first = entries
+                .iter_mut()
+                .find(|e| e.payload.get("method").is_some())
+                .unwrap();
+            if let ExactJson::Object(map) = &mut first.payload {
+                map.insert("ok".to_owned(), ExactJson::Bool(false));
+            }
+        })
+        .unwrap_err();
+        assert!(
+            matches!(&err, ReplayError::ConflictingCheckAnswer { check, .. } if check == "guild.alias"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn replay_refuses_a_step_whose_recorded_checks_are_not_its_decisions() {
+        let eng = twin_plugin_checks();
+        let err = forge(&eng, |entries| {
+            let last = entries
+                .iter()
+                .rposition(|e| e.payload.get("method").is_some())
+                .unwrap();
+            entries.remove(last);
+        })
+        .unwrap_err();
+        assert!(undecided(&err, "recorded checks"), "{err:?}");
     }
 }
