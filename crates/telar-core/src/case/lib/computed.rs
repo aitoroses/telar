@@ -5,10 +5,11 @@ use super::{
     resolve_args,
 };
 use crate::protocol::{
-    ArgValue, CaseId, CasesSpec, CheckId, CheckKind, DataMap, EvaluatorId, NeedSpec, ProtocolSpec,
-    SchemaName, StateName, StepName, StepSpec, ValidatorRegistry, validate_data_map,
+    ArgValue, CaseId, CasesSpec, CheckId, CheckKind, DataMap, EvaluatorId, NeedSpec,
+    NonEmptyString, ProtocolSpec, SchemaName, StateName, StepName, StepSpec, ValidatorRegistry,
+    validate_data_map,
 };
-use crate::trail::{CheckMethod, Fact};
+use crate::trail::{CheckMethod, Entry, Fact};
 use crate::world::{CheckEvaluator, Evaluation, EvaluatorError};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -29,6 +30,24 @@ pub(super) struct Evaluated {
 pub(super) struct Candidate<'a> {
     pub step: &'a StepSpec,
     pub facts: Vec<Fact>,
+}
+
+pub(super) struct Decision<'a> {
+    pub step: Option<&'a StepSpec>,
+    pub facts: Vec<Fact>,
+}
+
+impl<'a> Decision<'a> {
+    fn take(c: Candidate<'a>) -> Self {
+        Self {
+            step: Some(c.step),
+            facts: c.facts,
+        }
+    }
+
+    const fn stay(facts: Vec<Fact>) -> Self {
+        Self { step: None, facts }
+    }
 }
 
 pub(super) type Memo = BTreeMap<(EvaluatorId, ExactCheckArgs), Evaluation>;
@@ -57,16 +76,56 @@ impl CheckEvaluator for BatchEvaluator<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Plugins {
-    Call,
-    Recorded,
+#[derive(Debug)]
+pub(super) struct RecordedPlugins<'e>(pub &'e mut dyn CheckEvaluator);
+
+impl CheckEvaluator for RecordedPlugins<'_> {
+    fn evaluate(&mut self, id: &EvaluatorId, args: &DataMap) -> Result<Evaluation, EvaluatorError> {
+        match id {
+            EvaluatorId::Std(_) => self.0.evaluate(id, args),
+            EvaluatorId::Plugin(_) => Ok(Evaluation::fail(None)),
+        }
+    }
+}
+
+pub(super) fn recorded_answers(batch: &[Entry]) -> Result<Memo, ReplayError> {
+    let mut memo = Memo::new();
+    for entry in batch {
+        let Fact::CheckObserved {
+            case_id,
+            check,
+            args,
+            ok,
+            hint,
+            method:
+                CheckMethod::Computed {
+                    evaluator: evaluator @ EvaluatorId::Plugin(_),
+                },
+        } = entry.fact()
+        else {
+            continue;
+        };
+        let evidence = hint.clone().and_then(|h| NonEmptyString::new(h).ok());
+        let answer = if *ok {
+            Evaluation::pass(evidence)
+        } else {
+            Evaluation::fail(evidence)
+        };
+        let key = (evaluator.clone(), ExactCheckArgs(args.clone()));
+        if memo.get(&key).is_some_and(|known| known != &answer) {
+            return Err(ReplayError::ConflictingCheckAnswer {
+                case_id: case_id.as_str().to_owned(),
+                check: check.as_str().to_owned(),
+            });
+        }
+        memo.insert(key, answer);
+    }
+    Ok(memo)
 }
 
 pub(super) struct Selector<'e> {
     pub validators: &'e ValidatorRegistry,
     pub evaluators: &'e mut dyn CheckEvaluator,
-    pub plugins: Plugins,
 }
 
 #[derive(Debug, Error)]
@@ -179,9 +238,6 @@ fn evaluate_resolved(
 ) -> Result<Evaluated, SelectError> {
     let mut out = Evaluated::default();
     for rc in resolved {
-        if sel.plugins == Plugins::Recorded && matches!(rc.evaluator, EvaluatorId::Plugin(_)) {
-            continue;
-        }
         let errs = validate_data_map(rc.input, &rc.args, spec.schemas(), sel.validators);
         if !errs.is_empty() {
             return Err(SelectError::InvalidCheckArgs {
@@ -243,40 +299,43 @@ pub(super) fn select_step<'a>(
     (spec, proto): (&'a CasesSpec, &'a ProtocolSpec),
     case_id: &CaseId,
     sel: &mut Selector<'_>,
-) -> Result<Option<Candidate<'a>>, SelectError> {
+) -> Result<Decision<'a>, SelectError> {
     let Some(rec) = table.cases.get(case_id) else {
-        return Ok(None);
+        return Ok(Decision::stay(Vec::new()));
     };
     if rec.snapshot.phase != CasePhase::Open {
-        return Ok(None);
+        return Ok(Decision::stay(Vec::new()));
     }
     let state = &rec.snapshot.state;
     let holding = holding_steps(table, (spec, proto), (case_id, rec), sel)?;
-    let blocked = |step: &StepSpec| step_blocked(proto, step, table, case_id);
     let ambiguous = |cs: &[Candidate<'_>]| SelectError::Ambiguous {
         case_id: case_id.clone(),
         steps: cs.iter().map(|c| c.step.name.clone()).collect(),
     };
     let deciding = table.batch_entered.contains(case_id) && proto.deciding_states.contains(state);
-    if deciding {
-        let exit_blocked = sel.plugins == Plugins::Recorded
-            && proto.steps.iter().any(|s| &s.from == state && blocked(s));
-        match holding.len() {
-            0 if !exit_blocked => {
-                return Err(SelectError::NoDecision {
-                    case_id: case_id.clone(),
-                    state: state.clone(),
-                });
-            }
-            0 | 1 => {}
-            _ => return Err(ambiguous(&holding)),
-        }
+    if deciding && holding.len() > 1 {
+        return Err(ambiguous(&holding));
     }
-    let enabled: Vec<Candidate<'a>> = holding.into_iter().filter(|c| !blocked(c.step)).collect();
-    if !deciding && enabled.len() > 1 && enabled.iter().any(|c| !c.facts.is_empty()) {
+    let (blocked, mut enabled): (Vec<_>, Vec<_>) = holding
+        .into_iter()
+        .partition(|c| step_blocked(proto, c.step, table, case_id));
+    if deciding {
+        return match (enabled.pop(), blocked.into_iter().next()) {
+            (Some(taken), _) => Ok(Decision::take(taken)),
+            (None, Some(held)) => Ok(Decision::stay(held.facts)),
+            (None, None) => Err(SelectError::NoDecision {
+                case_id: case_id.clone(),
+                state: state.clone(),
+            }),
+        };
+    }
+    if enabled.len() > 1 && enabled.iter().any(|c| !c.facts.is_empty()) {
         return Err(ambiguous(&enabled));
     }
-    Ok(enabled.into_iter().next())
+    Ok(enabled
+        .into_iter()
+        .next()
+        .map_or_else(|| Decision::stay(Vec::new()), Decision::take))
 }
 
 pub(super) fn verify_check_method(
