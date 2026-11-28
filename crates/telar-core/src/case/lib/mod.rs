@@ -16,13 +16,14 @@ use self::steps::{apply_step_taken_t5a, step_auto_enabled};
 use crate::protocol::{
     ArgValue, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, ClassName, DataMap,
     MessageKindName, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName,
-    StepName, StepSpec, ValidatorRegistry, canonicalize_json, data_map_to_value, validate_data_map,
+    StepName, StepSpec, ValidatorRegistry, cmp_data_map, validate_data_map,
 };
 use crate::seat::{SeatId, SeatRecord, SeatView};
 use crate::trail::{
     AnswerShape, BatchId, ChildEndOutcome, Entry, ExtensionObservation, Fact, StepIndex,
     StoreError, StoredEntry, TrailError, TrailStore,
 };
+use core::cmp::Ordering;
 use core::fmt::Display;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
@@ -286,9 +287,32 @@ pub(super) struct BatchMessage {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct ExactCheckArgs(pub DataMap);
+
+impl Ord for ExactCheckArgs {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_data_map(&self.0, &other.0)
+    }
+}
+
+impl PartialOrd for ExactCheckArgs {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for ExactCheckArgs {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for ExactCheckArgs {}
+
+#[derive(Debug, Clone)]
 pub(super) struct CaseRecord {
     pub snapshot: CaseSnapshot,
-    pub observations: BTreeMap<(CheckId, String), bool>,
+    pub observations: BTreeMap<(CheckId, ExactCheckArgs), bool>,
     pub effective_bounds: BTreeMap<BoundKey, BoundLimit>,
     pub bound_counts: BTreeMap<BoundKey, u64>,
     pub pending_bound: Option<PendingBound>,
@@ -425,7 +449,7 @@ impl WorldReducer {
     }
 
     pub(super) fn awaited_checks(&self) -> Vec<AwaitedCheck> {
-        let mut seen: BTreeSet<(CheckId, String)> = BTreeSet::new();
+        let mut seen: BTreeSet<(CheckId, ExactCheckArgs)> = BTreeSet::new();
         let mut out = Vec::new();
         for rec in self.table.cases.values() {
             if rec.snapshot.phase != CasePhase::Open {
@@ -439,7 +463,7 @@ impl WorldReducer {
                 continue;
             };
             let checks = resolved_step_checks(proto, rec).into_iter().filter(|rc| {
-                let key = (rc.check.clone(), rc.canonical_args.clone());
+                let key = (rc.check.clone(), ExactCheckArgs(rc.args.clone()));
                 rec.observations.get(&key) != Some(&true) && seen.insert(key)
             });
             out.extend(checks.map(|rc| AwaitedCheck::new(rc.check, rc.args)));
@@ -621,9 +645,10 @@ fn apply_check_observed(
         },
     })?;
     let proto = proto_for(spec, &record.snapshot.protocol)?;
-    let key_str = canonical_data_map(args);
-    if case_listens_for_check(proto, record, check, &key_str) {
-        record.observations.insert((check.clone(), key_str), ok);
+    if case_listens_for_check(proto, record, check, args) {
+        record
+            .observations
+            .insert((check.clone(), ExactCheckArgs(args.clone())), ok);
     }
     Ok(())
 }
@@ -791,14 +816,9 @@ pub(super) fn resolve_args(args: &BTreeMap<String, ArgValue>, data: &DataMap) ->
         .collect()
 }
 
-pub(super) fn canonical_data_map(data: &DataMap) -> String {
-    canonicalize_json(&data_map_to_value(data)).unwrap_or_default()
-}
-
 pub(super) struct ResolvedCheck {
     pub check: CheckId,
     pub args: DataMap,
-    pub canonical_args: String,
 }
 
 pub(super) fn resolved_step_checks(
@@ -821,11 +841,9 @@ fn collect_resolved_checks(needs: &[NeedSpec], data: &DataMap, out: &mut Vec<Res
         match need {
             NeedSpec::Check { check, args } => {
                 if let Some(args) = resolve_args(args, data) {
-                    let canonical_args = canonical_data_map(&args);
                     out.push(ResolvedCheck {
                         check: check.clone(),
                         args,
-                        canonical_args,
                     });
                 }
             }
@@ -843,11 +861,11 @@ pub(super) fn case_listens_for_check(
     proto: &ProtocolSpec,
     record: &CaseRecord,
     check: &CheckId,
-    target_key: &str,
+    args: &DataMap,
 ) -> bool {
     resolved_step_checks(proto, record)
         .iter()
-        .any(|rc| &rc.check == check && rc.canonical_args == target_key)
+        .any(|rc| &rc.check == check && cmp_data_map(&rc.args, args) == Ordering::Equal)
 }
 
 pub(super) fn find_enabled_step<'a>(
