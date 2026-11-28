@@ -97,4 +97,23 @@ mod tests {
             }));
         assert_eq!(unsupported(&scen), Vec::new());
     }
+
+    #[test]
+    fn a_message_step_with_a_computed_check_is_unsupported() {
+        let mut scen = gated();
+        scen["spec"]["schemas"]["ping"] = json!({ "kind": "struct", "fields": {} });
+        scen["spec"]["messages"] = json!({
+            "ping": { "payload": "ping", "template": "ping", "ack": { "kind": "none" } }
+        });
+        scen["spec"]["checks"]["release.ci-green"]["evaluator"] = json!("telar.std/compare/1");
+        scen["spec"]["protocols"]["release"]["steps"][0]["needs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "kind": "message", "messageKind": "ping", "fromRoles": ["owner"] }));
+        reports(
+            &scen,
+            "spec.protocols.release.steps[0].needs",
+            "need.message.computed-check",
+        );
+    }
 }

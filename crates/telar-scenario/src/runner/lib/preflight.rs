@@ -2,8 +2,8 @@ use crate::loader::{LoadedScenario, ScenarioInput, ScenarioStep, StepExpect, Val
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::protocol::DataMap;
 use telar_core::protocol::{
-    ArgValue, CasesSpec, CheckKind, EffectSpec, Namespace, NeedSpec, ProtocolName, ProtocolSpec,
-    TypeSchema, ValidatorRegistry,
+    ArgValue, CasesSpec, CheckDecl, CheckId, CheckKind, EffectSpec, EvaluatorId, Namespace,
+    NeedSpec, ProtocolName, ProtocolSpec, TypeSchema, ValidatorRegistry,
 };
 use telar_core::world::{CheckEvaluator, EvaluatorRegistry};
 
@@ -36,7 +36,11 @@ pub fn preflight(
     plugin_namespaces: &BTreeSet<Namespace>,
 ) -> Vec<UnsupportedFeature> {
     let mut out = Vec::new();
-    preflight_spec(scenario.spec.cases(), (validators, evaluators), &mut out);
+    preflight_spec(
+        scenario.spec.cases(),
+        (validators, evaluators),
+        (plugin_namespaces, &mut out),
+    );
     if scenario.config.is_some() && plugin_namespaces.is_empty() {
         out.push(UnsupportedFeature::new(
             "config",
@@ -116,7 +120,7 @@ fn admit_need_literals(
 fn preflight_spec(
     cases: &CasesSpec,
     (validators, evaluators): (&ValidatorRegistry, &EvaluatorRegistry),
-    out: &mut Vec<UnsupportedFeature>,
+    (plugin_namespaces, out): (&BTreeSet<Namespace>, &mut Vec<UnsupportedFeature>),
 ) {
     for (name, schema) in cases.schemas() {
         collect_unregistered_validators(schema, &format!("spec.schemas.{name}"), validators, out);
@@ -124,6 +128,7 @@ fn preflight_spec(
     for (check_id, decl) in cases.checks() {
         if let CheckKind::Computed(evaluator) = &decl.kind
             && !evaluators.contains(evaluator)
+            && !is_configured_plugin(evaluator, plugin_namespaces)
         {
             out.push(UnsupportedFeature::new(
                 format!("spec.checks.{check_id}.evaluator"),
@@ -140,17 +145,58 @@ fn preflight_spec(
         ));
     }
     for (pname, proto) in cases.protocols() {
-        preflight_protocol(pname, proto, out);
+        preflight_protocol(pname, proto, cases.checks(), out);
+    }
+}
+
+fn has_message_need(needs: &[NeedSpec]) -> bool {
+    needs.iter().any(|need| match need {
+        NeedSpec::Message { .. } => true,
+        NeedSpec::Any { of } => has_message_need(of),
+        NeedSpec::Answer { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Check { .. }
+        | NeedSpec::Children { .. }
+        | NeedSpec::BoundReached { .. } => false,
+    })
+}
+
+fn has_computed_check(needs: &[NeedSpec], checks: &BTreeMap<CheckId, CheckDecl>) -> bool {
+    needs.iter().any(|need| match need {
+        NeedSpec::Check { check, .. } => checks
+            .get(check)
+            .is_some_and(|decl| matches!(decl.kind, CheckKind::Computed(_))),
+        NeedSpec::Any { of } => has_computed_check(of, checks),
+        NeedSpec::Answer { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Children { .. }
+        | NeedSpec::Message { .. }
+        | NeedSpec::BoundReached { .. } => false,
+    })
+}
+
+fn is_configured_plugin(evaluator: &EvaluatorId, namespaces: &BTreeSet<Namespace>) -> bool {
+    match evaluator {
+        EvaluatorId::Plugin(name) => namespaces.contains(name.namespace()),
+        EvaluatorId::Std(_) => false,
     }
 }
 
 fn preflight_protocol(
     pname: &ProtocolName,
     proto: &ProtocolSpec,
+    checks: &BTreeMap<CheckId, CheckDecl>,
     out: &mut Vec<UnsupportedFeature>,
 ) {
     for (idx, step) in proto.steps.iter().enumerate() {
         let base = format!("spec.protocols.{pname}.steps[{idx}]");
+        if has_message_need(&step.needs) && has_computed_check(&step.needs, checks) {
+            out.push(UnsupportedFeature::new(
+                format!("{base}.needs"),
+                "need.message.computed-check",
+                "a message step cannot yet evaluate a computed check",
+            ));
+        }
         preflight_needs(&step.needs, &format!("{base}.needs"), out);
         preflight_effects(&step.then, &format!("{base}.then"), out);
     }

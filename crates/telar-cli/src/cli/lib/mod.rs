@@ -285,7 +285,7 @@ fn run_one_item<O: Write, E: Write>(
     item: &ExpandedScenario,
     policy: UnsupportedPolicy,
     trail: Option<&str>,
-    plugins: Option<&PluginSet<'_>>,
+    plugins: Option<&PluginSet>,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<u8> {
     let loaded = match load_scenario(&item.files, &item.rel) {
