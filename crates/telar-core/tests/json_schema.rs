@@ -14,6 +14,9 @@ mod tests {
         include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
     const GATED_SCENARIO_JSON: &str =
         include_str!("../../../docs/design/examples/t2-gated-check.scenario.json");
+    const STDIO_SCHEMA_JSON: &str = include_str!("../../../docs/design/telar.stdio.v1.schema.json");
+    const STDIO_FRAMES_JSON: &str =
+        include_str!("../../../docs/design/examples/t4a-stdio-frames.json");
     const VECTORS_JSON: &str = include_str!("../../../docs/design/examples/t2-spec-vectors.json");
 
     fn is_scenario_id(value: &str) -> bool {
@@ -221,6 +224,18 @@ mod tests {
         ] {
             let errs = validate_json_schema(&schema, &[], &parse_exact_json(bad).unwrap());
             assert!(!errs.is_empty(), "{bad} unexpectedly passed");
+        }
+        let stdio_schema = parse_exact_json(STDIO_SCHEMA_JSON).unwrap();
+        let fixtures = parse_exact_json(STDIO_FRAMES_JSON).unwrap();
+        for case in fixtures.get("validFrames").unwrap().as_array().unwrap() {
+            let name = case.get("name").unwrap().as_str().unwrap();
+            let errs = validate_json_schema(&stdio_schema, &[], case.get("frame").unwrap());
+            assert!(errs.is_empty(), "valid fixture {name} failed: {errs:?}");
+        }
+        for case in fixtures.get("invalidFrames").unwrap().as_array().unwrap() {
+            let name = case.get("name").unwrap().as_str().unwrap();
+            let errs = validate_json_schema(&stdio_schema, &[], case.get("frame").unwrap());
+            assert!(!errs.is_empty(), "invalid fixture {name} passed");
         }
     }
 }
