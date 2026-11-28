@@ -343,6 +343,15 @@
         }
       ]
     },
+    "childFilter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["childField", "parentField"],
+      "properties": {
+        "childField": { "type": "string", "minLength": 1 },
+        "parentField": { "type": "string", "minLength": 1 }
+      }
+    },
     "needDecl": {
       "oneOf": [
         {
@@ -427,6 +436,7 @@
               "description": "Optional filter; when omitted, checks all direct children of any protocol."
             },
             "condition": { "const": "ended" },
+            "where": { "$ref": "#/$defs/childFilter" },
             "allowEmpty": { "type": "boolean" }
           }
         },
@@ -442,6 +452,23 @@
             },
             "condition": { "const": "state" },
             "state": { "$ref": "#/$defs/identifier" },
+            "where": { "$ref": "#/$defs/childFilter" },
+            "allowEmpty": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "condition", "state", "allowEmpty"],
+          "properties": {
+            "kind": { "const": "children" },
+            "protocol": {
+              "$ref": "#/$defs/identifier",
+              "description": "Optional filter; when omitted, checks all direct children of any protocol."
+            },
+            "condition": { "const": "ended-in" },
+            "state": { "$ref": "#/$defs/identifier" },
+            "where": { "$ref": "#/$defs/childFilter" },
             "allowEmpty": { "type": "boolean" }
           }
         },

@@ -1,20 +1,22 @@
 use super::effects::{EffectContext, PendingEffect, recompute_step_effects, resolve_auth_class};
+use super::queries::bound_opens_owner_step;
 use super::reducer::has_open_children;
 use super::{
-    BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable,
+    BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase, CaseRecord, CaseTable,
     ExactCheckArgs, PendingBound, ReplayError, StepMove, impossible_step, join_display, proto_for,
     require_pinned_case, resolve_args,
 };
 use crate::protocol::{
-    AdmittedRoleAnswerShape, AuthorizationTarget, BoundLimit, CaseId, CasesSpec, ChildrenCondition,
-    DataMap, ExactJson, JsonInteger, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec,
-    RecordMode, RoleName, SchemaName, StateName, StepName, StepSpec, ValidatorRegistry,
-    validate_data_map,
+    AdmittedRoleAnswerShape, AuthorizationTarget, BoundKey, BoundLimit, CaseId, CasesSpec,
+    ChildFilter, ChildrenCondition, DataMap, ExactJson, JsonInteger, NeedSpec, NonEmptyString,
+    ProtocolName, ProtocolSpec, RecordMode, RoleName, SchemaName, StateName, StepName, StepSpec,
+    ValidatorRegistry, cmp_exact_json, validate_data_map,
 };
 use crate::trail::{
     BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageOrigin, OpenOrigin,
     TrailError,
 };
+use core::cmp::Ordering;
 use std::collections::VecDeque;
 
 pub(super) const USED_ANS: u8 = 1;
@@ -68,6 +70,7 @@ pub(super) fn verify_child_effect_open(
                 parent_step,
             },
         data,
+        ..
     } = fact
     else {
         return Ok(());
@@ -226,19 +229,39 @@ pub(super) fn apply_bound_limit(
         || count != limit.get()
         || &bspec.on_limit != owner_role
         || rec.locked_bounds.contains(bound)
+        || rec.reached_bounds.contains(bound)
     {
         return Err(inv_bound(
             case_id,
             "bound-limit-reached does not match case bound state",
         ));
     }
-    rec.pending_bound = Some(PendingBound {
-        bound: bound.clone(),
-        step: step.clone(),
-        limit: *limit,
-        owner_role: owner_role.clone(),
-    });
+    let before = rec.clone();
+    let linked = links_at_limit(proto, table, &before, (bound, owner_role));
+    let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
+    if linked {
+        rec.reached_bounds.insert(bound.clone());
+    } else {
+        rec.pending_bound = Some(PendingBound {
+            bound: bound.clone(),
+            step: step.clone(),
+            limit: *limit,
+            owner_role: owner_role.clone(),
+        });
+    }
     Ok(())
+}
+
+fn links_at_limit(
+    proto: &ProtocolSpec,
+    table: &CaseTable,
+    before: &CaseRecord,
+    (bound, owner): (&BoundKey, &RoleName),
+) -> bool {
+    let mut after = before.clone();
+    after.reached_bounds.insert(bound.clone());
+    before.bound_rule == BoundRule::Linked
+        && bound_opens_owner_step(proto, table, (before, &after), owner)
 }
 
 pub(super) fn apply_bound_resolved(
@@ -580,11 +603,12 @@ fn eval_need(
         NeedSpec::Children {
             protocol,
             condition,
+            filter,
             allow_empty,
         } => Ok(children_need_met(
             table,
             rec,
-            (protocol.as_ref(), condition, *allow_empty),
+            (protocol.as_ref(), condition, filter.as_ref(), *allow_empty),
         )),
         NeedSpec::Message {
             message_kind,
@@ -675,11 +699,14 @@ fn eval_auth_need(
     Ok(true)
 }
 
-fn bound_reached_met(proto: &ProtocolSpec, rec: &CaseRecord, step: &StepName) -> bool {
+pub(super) fn bound_reached_met(proto: &ProtocolSpec, rec: &CaseRecord, step: &StepName) -> bool {
     proto
         .step_by_name(step)
         .and_then(StepSpec::bound_key)
         .is_some_and(|k| {
+            if rec.bound_rule == BoundRule::Linked {
+                return rec.reached_bounds.contains(&k);
+            }
             let c = rec.bound_counts.get(&k).copied().unwrap_or(0);
             rec.effective_bounds
                 .get(&k)
@@ -687,10 +714,17 @@ fn bound_reached_met(proto: &ProtocolSpec, rec: &CaseRecord, step: &StepName) ->
         })
 }
 
+pub(super) type ChildrenQuery<'a> = (
+    Option<&'a ProtocolName>,
+    &'a ChildrenCondition,
+    Option<&'a ChildFilter>,
+    bool,
+);
+
 pub(super) fn children_need_met(
     table: &CaseTable,
     parent: &CaseRecord,
-    (protocol, condition, allow_empty): (Option<&ProtocolName>, &ChildrenCondition, bool),
+    (protocol, condition, filter, allow_empty): ChildrenQuery<'_>,
 ) -> bool {
     let mut matched = 0_usize;
     for child in parent
@@ -699,6 +733,11 @@ pub(super) fn children_need_met(
         .filter_map(|cid| table.cases.get(cid))
     {
         if protocol.is_some_and(|p| &child.snapshot.protocol != p) {
+            continue;
+        }
+        if let Some(f) = filter
+            && !child_matches_filter(parent, child, f)
+        {
             continue;
         }
         matched = matched.saturating_add(1);
@@ -710,12 +749,25 @@ pub(super) fn children_need_met(
             ChildrenCondition::State(st) => {
                 child.snapshot.phase == CasePhase::Open && &child.snapshot.state == st
             }
+            ChildrenCondition::EndedIn(fs) => {
+                child.snapshot.phase == CasePhase::Closed && &child.snapshot.state == fs.as_state()
+            }
         };
         if !ok {
             return false;
         }
     }
     matched > 0 || allow_empty
+}
+
+fn child_matches_filter(parent: &CaseRecord, child: &CaseRecord, filter: &ChildFilter) -> bool {
+    let Some(pval) = parent.snapshot.data.get(filter.parent_field().as_str()) else {
+        return false;
+    };
+    let Some(cval) = child.snapshot.data.get(filter.child_field().as_str()) else {
+        return false;
+    };
+    cmp_exact_json(cval, pval) == Ordering::Equal
 }
 
 pub(super) fn step_auto_enabled(

@@ -1,19 +1,20 @@
 use super::ids::{
-    ActionId, BoundName, CasesHash, CheckId, ClassName, MessageKindName, ProtocolName, RoleName,
-    RosterHash, SchemaName, StateName, StepName,
+    ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, MessageKindName, ProtocolName,
+    RoleName, RosterHash, SchemaName, StateName, StepName,
 };
 use super::jcs::{ExactJson, JsonInteger};
 use super::schema::{TypeSchema, decode_type_schema};
 use super::spec::{
     ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec, CasesSpec,
-    CasesSpecParts, CheckDecl, ChildrenCondition, ClassDecl, EffectSpec, EngineManagedFieldPolicy,
-    MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RosterSpec, SeatBinding,
-    SpecProblem, SpecProblemKind, StepBound, StepSpec, ViewKind, ViewPolicy,
+    CasesSpecParts, CheckDecl, ChildFilter, ChildrenCondition, ClassDecl, EffectSpec,
+    EngineManagedFieldPolicy, FinalStateName, MessageDecl, NeedSpec, ProtocolSpec,
+    RecordDataSource, RecordMode, RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, StepBound,
+    StepSpec, ViewKind, ViewPolicy,
 };
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn map_views(raw: BTreeMap<RoleName, RawViewPolicy>) -> BTreeMap<RoleName, ViewPolicy> {
     BTreeMap::from_iter(raw.into_iter().map(|(k, v)| (k, convert_view_policy(&v))))
@@ -103,10 +104,18 @@ struct RawStep {
 }
 
 #[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 enum RawChildrenCondition {
     Ended,
     State,
+    EndedIn,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawChildFilter {
+    child_field: FieldName,
+    parent_field: FieldName,
 }
 
 #[derive(Deserialize)]
@@ -140,6 +149,8 @@ enum RawNeed {
         protocol: Option<ProtocolName>,
         condition: RawChildrenCondition,
         state: Option<StateName>,
+        #[serde(rename = "where")]
+        filter: Option<RawChildFilter>,
         allow_empty: bool,
     },
     Message {
@@ -283,6 +294,7 @@ fn convert_protocol(
         bounds,
         steps,
         role_answer_shapes: BTreeMap::new(),
+        linked_bounds: BTreeSet::new(),
     })
 }
 
@@ -503,10 +515,12 @@ fn convert_need(
             protocol,
             condition,
             state,
+            filter,
             allow_empty,
         } => Ok(NeedSpec::Children {
             protocol,
             condition: convert_child_cond(condition, state, npath)?,
+            filter: filter.map(|f| ChildFilter::new_admitted(f.child_field, f.parent_field)),
             allow_empty,
         }),
         RawNeed::Message {
@@ -563,6 +577,9 @@ fn convert_child_cond(
         RawChildrenCondition::Ended => Ok(ChildrenCondition::Ended),
         RawChildrenCondition::State => state
             .map(ChildrenCondition::State)
+            .ok_or_else(|| wire_err(&format!("{npath}.state"), "children state required")),
+        RawChildrenCondition::EndedIn => state
+            .map(|s| ChildrenCondition::EndedIn(FinalStateName::new_admitted(s)))
             .ok_or_else(|| wire_err(&format!("{npath}.state"), "children state required")),
     }
 }

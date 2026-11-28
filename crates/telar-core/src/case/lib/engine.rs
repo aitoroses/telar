@@ -325,6 +325,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     pub fn open_case_with(&mut self, req: OpenCaseRequest) -> Result<OpenedCase, EngineError> {
         let proto = self.validate_open_request(&req)?;
+        let links_bounds = proto.links_bounds();
         let admitted =
             admit_external_open_data(proto, req.data, self.spec.cases(), &self.validators)
                 .map_err(|err| match err {
@@ -347,6 +348,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             scope: req.scope,
             origin: OpenOrigin::External,
             data: admitted,
+            links_bounds,
         };
         self.stage(&mut staged, "open", fact)?;
         self.advance_ready_steps(&mut staged)?;
@@ -625,7 +627,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         staged: &mut StagedBatch,
     ) -> Result<(), EngineError> {
         while let Some(effect) = staged.table.pending_effects.front().cloned() {
-            let (method, fact) = pending_effect_to_fact(effect, &mut staged.next_case);
+            let (method, fact) =
+                pending_effect_to_fact(effect, &mut staged.next_case, self.spec.cases());
             self.stage(staged, method, fact)?;
         }
         Ok(())
@@ -801,7 +804,11 @@ fn collect_cancel_rec(table: &CaseTable, case_id: &CaseId, out: &mut Vec<CaseId>
     out.push(case_id.clone());
 }
 
-fn pending_effect_to_fact(effect: PendingEffect, next_case: &mut u64) -> (&'static str, Fact) {
+fn pending_effect_to_fact(
+    effect: PendingEffect,
+    next_case: &mut u64,
+    cases: &CasesSpec,
+) -> (&'static str, Fact) {
     match effect {
         PendingEffect::RecordData {
             case_id,
@@ -817,7 +824,7 @@ fn pending_effect_to_fact(effect: PendingEffect, next_case: &mut u64) -> (&'stat
                 value,
             },
         ),
-        PendingEffect::OpenChild { .. } => open_child_effect_to_fact(effect, next_case),
+        PendingEffect::OpenChild { .. } => open_child_effect_to_fact(effect, next_case, cases),
         PendingEffect::EmitMessage {
             case_id,
             step,
@@ -841,7 +848,11 @@ fn pending_effect_to_fact(effect: PendingEffect, next_case: &mut u64) -> (&'stat
     }
 }
 
-fn open_child_effect_to_fact(effect: PendingEffect, next_case: &mut u64) -> (&'static str, Fact) {
+fn open_child_effect_to_fact(
+    effect: PendingEffect,
+    next_case: &mut u64,
+    cases: &CasesSpec,
+) -> (&'static str, Fact) {
     if let PendingEffect::OpenChild {
         parent_case_id,
         parent_step,
@@ -857,6 +868,10 @@ fn open_child_effect_to_fact(effect: PendingEffect, next_case: &mut u64) -> (&'s
             parent_case_id: parent_case_id.clone(),
             parent_step,
         };
+        let links_bounds = cases
+            .protocols()
+            .get(&protocol)
+            .is_some_and(ProtocolSpec::links_bounds);
         return (
             "effect:open-child",
             Fact::CaseOpened {
@@ -865,10 +880,11 @@ fn open_child_effect_to_fact(effect: PendingEffect, next_case: &mut u64) -> (&'s
                 parent: Some(parent_case_id),
                 for_role: Some(for_role),
                 scope,
+                links_bounds,
                 origin,
                 data,
             },
         );
     }
-    pending_effect_to_fact(effect, next_case)
+    pending_effect_to_fact(effect, next_case, cases)
 }
