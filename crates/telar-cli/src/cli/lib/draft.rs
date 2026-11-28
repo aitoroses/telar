@@ -183,7 +183,7 @@ fn find_open_debt(
     engine
         .seat_debts(seat_id)
         .into_iter()
-        .find(|d| &d.case_id == case_id)
+        .find(|d| &d.case_id() == case_id)
         .ok_or_else(|| format!("DEBT_NOT_OPEN: seat {seat_id} has no open debt on case {case_id}"))
 }
 
@@ -242,7 +242,7 @@ fn run_draft_gate(
 }
 
 fn union_tag_name(engine: &Engine<SqliteTrailStore, ManualClock>, debt: &OpenDebt) -> String {
-    let Some(schema_name) = debt.shape.as_schema() else {
+    let Some(schema_name) = debt.shape().as_schema() else {
         return String::from("_tag");
     };
     let Some(schema) = engine.cases_spec().schemas().get(schema_name) else {
@@ -437,7 +437,7 @@ fn verify_draft_debt(
         .get(&raw.seat_id)
         .ok_or_else(|| format!("DEBT_NOT_OPEN: unknown seat {}", raw.seat_id))?
         .role();
-    if seat_role != &raw.role || open.shape.as_str() != raw.shape {
+    if seat_role != &raw.role || open.shape().as_str() != raw.shape {
         return Err(format!(
             "DEBT_NOT_OPEN: draft debt ({}, {}) does not match open debt",
             raw.role, raw.shape
