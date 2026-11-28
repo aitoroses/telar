@@ -1,4 +1,5 @@
 use super::admit::{Admit, admit_cases_json, admit_installation_exact};
+use super::computed::{CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel};
 use super::ids::{
     ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, MessageKindName, ProtocolName,
     RoleName, RosterHash, SchemaName, SpecHash, StateName, StepName,
@@ -131,10 +132,26 @@ pub struct ClassDecl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "RawCheckDecl")]
 pub struct CheckDecl {
-    #[serde(rename = "input")]
     pub input_schema: SchemaName,
+    pub kind: CheckKind,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCheckDecl {
+    input: SchemaName,
+    evaluator: Option<EvaluatorId>,
+}
+
+impl From<RawCheckDecl> for CheckDecl {
+    fn from(raw: RawCheckDecl) -> Self {
+        Self {
+            input_schema: raw.input,
+            kind: CheckKind::from_evaluator(raw.evaluator),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -189,6 +206,8 @@ pub enum ArgValue {
     Field(String),
     Answer(String),
     Literal(ExactJson),
+    Seat(SeatField),
+    Cause(CauseField),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,6 +289,7 @@ pub enum NeedSpec {
         roles: Vec<RoleName>,
         shape: SchemaName,
         variants: Option<Vec<String>>,
+        seat_label: Option<SeatLabel>,
     },
     Authorization(AuthorizationTarget),
     Children {
@@ -431,6 +451,7 @@ pub enum ManagedFieldSource {
         default: ExactJson,
     },
     FromPredecessor(FieldName),
+    DigestOf(FieldName),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -445,7 +466,9 @@ impl EngineManagedFieldPolicy {
         match &self.source {
             ManagedFieldSource::Default(value)
             | ManagedFieldSource::ByField { default: value, .. } => Some(value),
-            ManagedFieldSource::Unsourced | ManagedFieldSource::FromPredecessor(_) => None,
+            ManagedFieldSource::Unsourced
+            | ManagedFieldSource::FromPredecessor(_)
+            | ManagedFieldSource::DigestOf(_) => None,
         }
     }
 }
@@ -611,6 +634,7 @@ pub struct CasesSpec {
     schemas: BTreeMap<SchemaName, TypeSchema>,
     classes: BTreeMap<ClassName, ClassDecl>,
     roles: BTreeMap<RoleName, ViewPolicy>,
+    role_seat_labels: BTreeMap<RoleName, RoleSeatLabels>,
     checks: BTreeMap<CheckId, CheckDecl>,
     actions: BTreeMap<ActionId, ActionDecl>,
     messages: BTreeMap<MessageKindName, MessageDecl>,
@@ -626,6 +650,7 @@ pub(super) struct CasesSpecParts {
     pub schemas: BTreeMap<SchemaName, TypeSchema>,
     pub classes: BTreeMap<ClassName, ClassDecl>,
     pub roles: BTreeMap<RoleName, ViewPolicy>,
+    pub role_seat_labels: BTreeMap<RoleName, RoleSeatLabels>,
     pub checks: BTreeMap<CheckId, CheckDecl>,
     pub actions: BTreeMap<ActionId, ActionDecl>,
     pub messages: BTreeMap<MessageKindName, MessageDecl>,
@@ -643,6 +668,7 @@ impl CasesSpec {
             schemas: parts.schemas,
             classes: parts.classes,
             roles: parts.roles,
+            role_seat_labels: parts.role_seat_labels,
             checks: parts.checks,
             actions: parts.actions,
             messages: parts.messages,
@@ -703,6 +729,11 @@ impl CasesSpec {
     #[must_use]
     pub const fn roles(&self) -> &BTreeMap<RoleName, ViewPolicy> {
         &self.roles
+    }
+
+    #[must_use]
+    pub const fn role_seat_labels(&self) -> &BTreeMap<RoleName, RoleSeatLabels> {
+        &self.role_seat_labels
     }
 
     #[must_use]

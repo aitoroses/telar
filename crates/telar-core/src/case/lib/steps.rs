@@ -611,6 +611,7 @@ fn eval_need(
             roles,
             shape,
             variants,
+            ..
         } => Ok(eval_answer_need(
             (proto, step_from),
             inputs.answer,

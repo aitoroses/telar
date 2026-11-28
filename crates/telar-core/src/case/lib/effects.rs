@@ -127,7 +127,7 @@ fn fill_managed_fields(
             continue;
         }
         let value = match &policy.source {
-            ManagedFieldSource::Unsourced => continue,
+            ManagedFieldSource::Unsourced | ManagedFieldSource::DigestOf(_) => continue,
             ManagedFieldSource::Default(v) => v.clone(),
             ManagedFieldSource::ByField {
                 field: key_field,
@@ -400,6 +400,9 @@ fn eval_arg(arg: &ArgValue, data: &DataMap, ans: Option<&DataMap>) -> Result<Exa
             .cloned()
             .ok_or_else(|| format!("missing answer field {f:?}")),
         ArgValue::Literal(v) => Ok(v.clone()),
+        ArgValue::Seat(_) | ArgValue::Cause(_) => {
+            Err(String::from("$seat and $cause are not yet supported"))
+        }
     }
 }
 

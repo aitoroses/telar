@@ -1,5 +1,6 @@
+use super::admit_computed::{verify_digest_of, verify_seat_label};
 use super::ids::{
-    ClassName, MessageKindName, ProtocolName, RoleName, SchemaName, StateName, StepName,
+    CheckId, ClassName, MessageKindName, ProtocolName, RoleName, SchemaName, StateName, StepName,
 };
 use super::jcs::ExactJson;
 use super::schema::{
@@ -435,14 +436,7 @@ fn verify_need(
     acc: &mut NeedAcc<'_>,
 ) {
     match need {
-        NeedSpec::Check { check, args } => {
-            if !v.cases.checks().contains_key(check) {
-                v.unknown(&format!("{path}.check"), format!("unknown check {check}"));
-            }
-            for (k, a) in args.iter().filter(|(_, a)| matches!(a, ArgValue::Field(_))) {
-                v.verify_arg(ctx, a, &format!("{path}.args.{k}"));
-            }
-        }
+        NeedSpec::Check { check, args } => verify_check_need(v, ctx, (check, args), path),
         NeedSpec::Any { of } => {
             for (i, sub) in of.iter().enumerate() {
                 verify_need(v, ctx, sub, &format!("{path}.of[{i}]"), acc);
@@ -452,7 +446,14 @@ fn verify_need(
             roles,
             shape,
             variants,
-        } => v.record_ans(ctx, (roles, shape, variants.as_deref()), path, acc.shapes),
+            seat_label,
+        } => {
+            v.record_ans(ctx, (roles, shape, variants.as_deref()), path, acc.shapes);
+            if let Some(label) = seat_label {
+                let lp = format!("{path}.seatLabel");
+                verify_seat_label(v.cases, roles, label, &lp, v.problems);
+            }
+        }
         NeedSpec::Authorization(target) => {
             verify_auth_target(target, path, v.cases, v.problems);
             v.verify_auth_pinned(ctx, target, path);
@@ -477,6 +478,20 @@ fn verify_need(
             acc.linked
                 .extend(ctx.proto.step_by_name(step).and_then(StepSpec::bound_key));
         }
+    }
+}
+
+fn verify_check_need(
+    v: &mut Verifier<'_, '_>,
+    ctx: &StepCtx<'_>,
+    (check, args): (&CheckId, &ArgMap),
+    path: &str,
+) {
+    if !v.cases.checks().contains_key(check) {
+        v.unknown(&format!("{path}.check"), format!("unknown check {check}"));
+    }
+    for (k, a) in args {
+        v.verify_check_arg(ctx, a, &format!("{path}.args.{k}"));
     }
 }
 
@@ -897,7 +912,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
                 self.unknown(&fp, format!("unknown engineManagedField {f:?}"));
                 continue;
             };
-            self.verify_managed_field(proto, data, (fs, pol, &reg), &fp);
+            self.verify_managed_field(proto, data, (f, fs, pol, &reg), &fp);
         }
         if let Some(pred) = &proto.predecessor_field {
             self.check_str(
@@ -923,7 +938,12 @@ impl<'a, 'b> Verifier<'a, 'b> {
         &mut self,
         proto: &ProtocolSpec,
         data: &FieldMap,
-        (fs, pol, reg): (&FieldSchema, &EngineManagedFieldPolicy, &ValidatorRegistry),
+        (field, fs, pol, reg): (
+            &str,
+            &FieldSchema,
+            &EngineManagedFieldPolicy,
+            &ValidatorRegistry,
+        ),
         fp: &str,
     ) {
         match &pol.source {
@@ -960,6 +980,10 @@ impl<'a, 'b> Verifier<'a, 'b> {
                     );
                 }
                 self.verify_from_predecessor(proto, fs, pred_field.as_str(), fp);
+            }
+            ManagedFieldSource::DigestOf(_) => {
+                verify_digest_of(proto, data, (field, pol), self.problems, fp);
+                self.check_str(data, field, fp, StrKind::Strict);
             }
         }
     }
@@ -1403,7 +1427,19 @@ impl<'a, 'b> Verifier<'a, 'b> {
                 self.unknown(p, format!("unknown $field {f:?}"));
             }
             ArgValue::Answer(f) => self.verify_ans_field(ctx, f, p),
-            ArgValue::Field(_) | ArgValue::Literal(_) => {}
+            ArgValue::Seat(_) | ArgValue::Cause(_) if ctx.answer.is_none() => {
+                self.viol(p, "$seat and $cause require answer need");
+            }
+            ArgValue::Field(_) | ArgValue::Literal(_) | ArgValue::Seat(_) | ArgValue::Cause(_) => {}
+        }
+    }
+    fn verify_check_arg(&mut self, ctx: &StepCtx<'_>, arg: &ArgValue, p: &str) {
+        match arg {
+            ArgValue::Field(_) => self.verify_arg(ctx, arg, p),
+            ArgValue::Seat(_) | ArgValue::Cause(_) => {
+                self.viol(p, "$seat and $cause are not allowed in check args");
+            }
+            ArgValue::Answer(_) | ArgValue::Literal(_) => {}
         }
     }
     fn verify_map_struct(&mut self, map: &ArgMap, fields: &FieldMap, p: &str) {

@@ -851,7 +851,7 @@ pub(super) fn resolve_args(args: &BTreeMap<String, ArgValue>, data: &DataMap) ->
             let val = match v {
                 ArgValue::Field(f) => data.get(f)?.clone(),
                 ArgValue::Literal(v) => v.clone(),
-                ArgValue::Answer(_) => return None,
+                ArgValue::Answer(_) | ArgValue::Seat(_) | ArgValue::Cause(_) => return None,
             };
             Some((k.clone(), val))
         })

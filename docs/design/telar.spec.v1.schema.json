@@ -96,6 +96,11 @@
       "minLength": 1,
       "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?$"
     },
+    "namespacedId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"
+    },
     "validatorId": {
       "type": "string",
       "minLength": 1,
@@ -261,14 +266,43 @@
       }
     },
     "roleDecl": {
-      "$ref": "#/$defs/viewPolicyDecl"
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["view"],
+      "properties": {
+        "view": {
+          "enum": ["lineage", "blind", "all"]
+        },
+        "includePredecessor": {
+          "type": "boolean",
+          "description": "When true with lineage view, includes the closed predecessor case named by the protocol's predecessorField."
+        },
+        "seatLabels": {
+          "type": "object",
+          "description": "The label values a seat of this role may carry, by label key.",
+          "propertyNames": { "$ref": "#/$defs/identifier" },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": { "$ref": "#/$defs/identifier" }
+          }
+        }
+      }
     },
     "checkDecl": {
       "type": "object",
       "additionalProperties": false,
       "required": ["input"],
       "properties": {
-        "input": { "$ref": "#/$defs/identifier" }
+        "input": { "$ref": "#/$defs/identifier" },
+        "evaluator": {
+          "description": "Present: the check is computed by this evaluator, a std id (namespace/name/version) or a plugin id (namespace.name). Absent: the check is observed from the world.",
+          "oneOf": [
+            { "$ref": "#/$defs/validatorId" },
+            { "$ref": "#/$defs/namespacedId" }
+          ]
+        }
       }
     },
     "actionDecl": {
@@ -336,6 +370,22 @@
         {
           "type": "object",
           "additionalProperties": false,
+          "required": ["$seat"],
+          "properties": {
+            "$seat": { "enum": ["id", "role"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["$cause"],
+          "properties": {
+            "$cause": { "enum": ["fact"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
           "required": ["$literal"],
           "properties": {
             "$literal": {}
@@ -398,6 +448,20 @@
               "minItems": 1,
               "uniqueItems": true,
               "items": { "type": "string", "minLength": 1 }
+            },
+            "seatLabel": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["key", "values"],
+              "properties": {
+                "key": { "$ref": "#/$defs/identifier" },
+                "values": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": { "$ref": "#/$defs/identifier" }
+                }
+              }
             }
           }
         },
@@ -683,6 +747,19 @@
                 "properties": {
                   "fromPredecessor": { "type": "string", "minLength": 1 },
                   "allowFromParentEffect": { "const": false }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["digestOf"],
+                "properties": {
+                  "digestOf": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The field whose RFC 8785 form this field holds the SHA-256 of. Excludes default, byField and fromPredecessor."
+                  },
+                  "allowFromParentEffect": { "type": "boolean" }
                 }
               }
             ]
