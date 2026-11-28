@@ -1,0 +1,173 @@
+# T7a Design: Computed Checks, Seat Labels and std Judgment (`telar`)
+
+## Ticket
+
+**T7a: A judgment runs in the engine as a protocol, with its policy in std and replaceable from user land.**
+
+A judgment is a closed question answered by a ladder of seats ([telar ADR 0011](../adr/0011-the-core-knows-three-kinds-of-need.md), [telar-guild ADR 0018](https://github.com/aitoroses/telar-guild/blob/main/docs/adr/0018-every-need-is-a-check-a-judgment-or-an-authorization.md)). Running it needs four things the engine lacks:
+
+1. **Computed checks.** A ladder stops when a confidence reaches a threshold. That is a comparison, and comparisons are named checks ([ADR 0010](../adr/0010-the-spec-is-data-with-no-expression-language.md)). Today every check is observed from the world. A computed check is evaluated by a registered function over the step's arguments.
+2. **Seat labels.** Each rung of a ladder is a seat, not a role. The cheap classifier and the strong model can hold seats of the same role. The engine must refuse a rung's answer from a seat that does not sit on that rung, and authority comes from the seat ([ADR 0022](../adr/0022-authority-comes-from-the-seat-never-from-the-payload.md)).
+3. **`$seat` in effects.** Each answer fact must hold the seat that gave it.
+4. **Digest fields.** Each answer fact must hold the hash of the judgment's input.
+
+Blocks telar-guild T7, and through it T6 (story 42) and T8. Depends on nothing beyond `main`. Can run in parallel with T6a and T8a. Its schema PR lands after T8a's.
+
+Acceptance criteria:
+
+- [ ] A step whose needs are an answer plus a computed check advances only when the check holds, live and on replay, and replay recomputes std checks.
+- [ ] A computed check filled by a stdio plugin is recorded and replays without the plugin.
+- [ ] An answer need with `seatLabel` refuses a seat without that label (`WRONG_SEAT_LABEL`), and the debt is shown only to seats with it.
+- [ ] `record-data` with `$seat.id` stores the answering seat, and replay recomputes it from the causal answer.
+- [ ] A `digestOf` field holds the SHA-256 of the RFC 8785 form of its source field after every write to the source.
+- [ ] The std judgment contract and its vectors are published, and telar's own scenarios run a ladder that climbs and one that stops at the first rung.
+
+## 1. Goal and Binding Decisions
+
+- std is user land and compiles against the core's public surface only ([ADR 0012](../adr/0012-std-is-user-land-and-that-is-checked.md)). std's evaluators register at the runner boundary, as the Brief validator does ([ADR 0026](../adr/0026-the-core-validates-values-through-a-seam-std-fills.md)). `telar-core` never names them.
+- A plugin that needs more than the core gives is a missing core point. Majority and score policies are user land: guild fills them through the stdio hook ([ADR 0023](../adr/0023-an-installation-extends-a-scenario-run-through-a-stdio-hook.md)). They use the same contract as std's ladder.
+- Replay and live share one evidence reducer ([ADR 0024](../adr/0024-replay-and-live-share-one-evidence-reducer.md)).
+- Two choices here are new spec concepts and get telar ADRs with their PRs: computed checks (PR 1), and seat labels as a source of authority (PR 3).
+
+## 2. Data Shapes
+
+Spec additions, all optional:
+
+```jsonc
+// checks[id]: a computed check names its evaluator
+"checks": { "std.ladder": { "input": "ladder-args", "evaluator": "telar.std/ladder/1" },
+            "guild.majority": { "input": "majority-args", "evaluator": "guild.majority" } }
+
+// needDecl kind "check" is unchanged: { "kind": "check", "check": "std.ladder", "args": { ... } }
+
+// needDecl kind "answer": optional seat label
+{ "kind": "answer", "roles": ["lead"], "shape": "size-answer", "seatLabel": { "key": "rung", "value": "cheap" } }
+
+// argValue: one more source, legal only in effects of a step with an answer need
+{ "$seat": "id" }   // or "role"
+
+// engineManagedFields[f]: a digest of another field
+{ "inputHash": { "digestOf": "input", "allowFromParentEffect": false } }
+
+// roles[r]: the label values a seat of this role may carry
+"roles": { "lead": { "view": "...", "seatLabels": { "rung": ["cheap", "strong"] } } }
+```
+
+Scenario addition: `bind-seat` gains optional `labels: { "<key>": "<value>" }`, checked against `roles[role].seatLabels`.
+
+Core types:
+
+```rust
+// telar-core::world
+pub trait CheckEvaluator {
+    fn evaluate(&mut self, id: &EvaluatorId, args: &DataMap) -> Result<Evaluation, EvaluatorError>;
+}
+pub struct Evaluation { holds: bool, evidence: Option<NonEmptyString> }
+pub enum EvaluatorId { Std(ValidatorId), Plugin(NamespacedId) } // decided once at admission
+
+// telar-core::protocol
+pub enum CheckKind { Observed, Computed(EvaluatorId) }
+pub struct SeatLabel { key: LabelKey, value: LabelValue }   // both admitted in roles[r].seatLabels
+pub enum ArgValue { Field(String), Answer(String), Literal(ExactJson), Seat(SeatField) }
+pub enum SeatField { Id, Role }
+pub enum ManagedFieldSource { /* T8a variants */ DigestOf(FieldName) }
+
+// telar-core::seat
+pub struct SeatRecord { /* existing */ labels: BTreeMap<LabelKey, LabelValue> }
+
+// telar-core::trail, on the existing fact
+CheckObserved { case_id, check, args, ok, hint, method: CheckMethod }
+pub enum CheckMethod { Observed, Computed { evaluator: EvaluatorId, args_digest: Sha256 } }
+```
+
+Rules:
+
+- A world event for a `Computed` check is refused (`COMPUTED_CHECK_NOT_OBSERVABLE`). An `Observed` check is never evaluated. Admission decides the kind once.
+- After each batch, `advance_ready_steps` evaluates the computed checks of every step whose other needs hold. If two steps from one state can fire, the batch fails with `AMBIGUOUS_STEP`. The engine stages one `CheckObserved { method: Computed }` for each check of the step it takes.
+- Replay: a `Std` check is evaluated again and must give the same `holds`. A `Plugin` check is trusted from the trail once its `args_digest` matches the resolved arguments. This is T4a's rule for plugin answers.
+- The admission order of answers gains one refusal after `WRONG_ROLE`: `WRONG_SEAT_LABEL`.
+- `$seat` resolves from the batch's causal `AnswerRecorded`. Admission refuses `$seat` in a step with no answer need.
+- `digestOf` is recomputed by the engine after every `case-data-recorded` on its source field and on open. Replay recomputes it the same way.
+
+### std judgment contract (`telar-std::judgment`, published in `docs/design/std-judgment.md`)
+
+The engine runs a judgment as an ordinary protocol, generated from a question and a policy. telar owns its shape. Installations generate it in their own builder and prove it equal to the published vectors.
+
+| Element | Contract |
+|---|---|
+| Case data | `question` (id), `questionVersion` (64-hex), `options` (ids), `input` (any), `inputHash` (`digestOf: input`), `answers` (array of `JudgmentAnswerRecord`), `lastRationale` (string, set by each rung's answer), `settled` (option id, optional) |
+| Answer shape | `{ option: enum(options), probability: number 0..1, cost: number ≥ 0, rationale: string, evidence?: [ref] }`. `evidence` is required when the question says so |
+| `JudgmentAnswerRecord` | `{ question, questionVersion, inputHash, seat, rung, option, probability, cost }`, built by `record-data` with `$field`, `$seat.id`, `$literal(rung)` and `$answer` |
+| States | `asking-k` and `deciding-k` for each rung `k`, and one final state per option, `settled-<option>` |
+| Steps | `asking-k → deciding-k`: answer from the rung's role with `seatLabel { key: "rung", value: <rung> }`, then append to `answers` and set `lastRationale`. `deciding-k → settled-o`: computed check `policy(answers, params, expect: settled o)`, then set `settled`, then the question's own effects for `o` if any (for example a message to the writer). `deciding-k → asking-(k+1)`: computed check `policy(..., expect: continue)` |
+| Policy contract | An evaluator takes `{ answers, params, rung, rungCount, expect }` and holds iff the policy's decision equals `expect`. At the last rung every policy must settle |
+| std evaluators | `telar.std/ladder/1` (params: thresholds per rung. It settles on the last answer's option when its probability is at or above the rung's threshold, and always at the last rung) and `telar.std/compare/1` (`{ left, op: eq \| ne \| lt \| le \| gt \| ge, right }`) |
+
+Exactly one `deciding-k` step holds for any input, because the policy decides one thing. An evaluator that breaks this makes the batch fail with `AMBIGUOUS_STEP`.
+
+## 3. Module Map
+
+| Module | Change |
+|---|---|
+| `telar-core::protocol` | `CheckKind`, `EvaluatorId`, `SeatLabel`, `ArgValue::Seat`, `DigestOf`, `roles[r].seatLabels`; admission checks |
+| `telar-core::world` | `CheckEvaluator` trait, `NoEvaluators` default |
+| `telar-core::seat` | `labels` on `SeatRecord`; the debt projection and the answer admission share the one label check |
+| `telar-core::case` | Computed evaluation in `advance_ready_steps`, `AMBIGUOUS_STEP`, `$seat` resolution, `digestOf` recompute, replay rules |
+| `telar-std::judgment` (new) | `LadderEvaluator`, `CompareEvaluator`, `register_evaluators` |
+| `telar-scenario`, `telar-cli` | Evaluator registry (std plus stdio fills `check:<ns>.<name>`), `bind-seat.labels` |
+| `docs/design/std-judgment.md`, `examples/std-judgment-vectors.json` | The contract and vectors: two questions × (ladder of 3 rungs, ladder of 1 rung) → expected protocol JCS and hash |
+
+## 4. Boundaries
+
+| Boundary | Single source of truth | Single decode path | Conformance test |
+|---|---|---|---|
+| Spec JSON | `telar.spec.v1.schema.json` | The existing admission path. Admission decides `CheckKind` once | Negatives: evaluator id not registered → `UNSUPPORTED` at preflight; `$seat` without an answer need; `seatLabel` value not in `roles[r].seatLabels`; `digestOf` naming an undeclared field |
+| Evaluator arguments | The check's `input` `TypeSchema` | Arguments are resolved and then validated against `input` before the evaluator runs. An evaluator receives only validated data | A malformed argument fails with `INVALID_CHECK_ARGS` before evaluation |
+| stdio fill `check:<ns>.<name>` | `telar.stdio.v1.schema.json` (T4a), with `fills` extended to `check:` points | T4a's call/answer path. The answer `value` decodes as `{ holds: bool, evidence?: string }` | A plugin answering a non-boolean `holds` fails the run loudly |
+| Judgment protocol shape | `docs/design/std-judgment.md` plus `examples/std-judgment-vectors.json` | Each installation's generator | telar runs the vector specs in its own scenarios; guild compares its generator to the vectors (telar-guild T7 PR 1) |
+
+## 5. Invariants as Types
+
+| Type | Invariant | Failure it rules out |
+|---|---|---|
+| `CheckKind` | Decided once at admission. `Computed` carries an `EvaluatorId` that is registered or reported unsupported | A comparison faked by a world event, or a world check evaluated in-process |
+| `CheckMethod::Computed { args_digest }` | The digest of the validated arguments the evaluator saw | A replay accepting a plugin's answer for different arguments |
+| `SeatLabel` | Key and value admitted in `roles[r].seatLabels`. `ValidatedSeatBinding::new` checks the seat's labels the same way | A rung answered by a seat that does not sit on it, or a label typo that matches nothing |
+| `ArgValue::Seat` | Admitted only in effects of a step with an answer need | A `$seat` that resolves to nothing |
+| `ManagedFieldSource::DigestOf` | The engine is its only writer. It is never in `openData` and never `allowFromParentEffect` | A caller choosing the input hash |
+
+Threat model: these types guard against honest mistakes in an installation's spec and code. A plugin that lies about `holds` is trusted the way T4a trusts plugin answers.
+
+## 6. Cross-Repo Contracts
+
+| Contract | Owner | Consumer |
+|---|---|---|
+| Spec additions above and `bind-seat.labels` | telar (this ticket) | telar-guild T7 PR 1 (lowering, builder) |
+| std judgment contract and `std-judgment-vectors.json` | telar (this ticket) | telar-guild `judgmentProtocol` generator |
+| stdio `check:<ns>.<name>` fill and its answer value | telar (this ticket) | telar-guild plugin (`guild.majority`, `guild.score`) |
+
+## 7. Size Plan
+
+About 2,900 changed lines in 4 PRs. Each builds and proves alone on the PRs before it. Generated files: none. The vectors are hand-checked fixtures, about 150 lines in PR 4.
+
+| PR | Scope | Est. lines | Proof |
+|---|---|---:|---|
+| 1 | Schema: `checks[id].evaluator`, `seatLabel`, `$seat`, `digestOf`, `roles[r].seatLabels`; decoding and admission; preflight reports `UNSUPPORTED` for every computed check and `$seat` until PR 2 and PR 3 | ~650 | Admission positives and negatives; T2 vectors unchanged |
+| 2 | `CheckEvaluator`, computed evaluation and `AMBIGUOUS_STEP`, `CheckMethod` on `CheckObserved`, store round-trip, replay recompute; `telar-std::judgment` `compare` and `ladder`; runner registry; preflight enables computed checks | ~950 | Engine tests: a compare-gated step, ambiguity refused, std replay recompute, tampered `ok` fails replay |
+| 3 | Seat labels (bind, projection, `WRONG_SEAT_LABEL`), `$seat`, `digestOf`; stdio `check:` fills in `telar-scenario` | ~800 | Refusal-order test with the label; plugin-filled check replays without the plugin; digest recomputed after `set` |
+| 4 | `std-judgment.md`, vectors, scenario suite: 3-rung ladder climbing to the last rung, 3-rung ladder stopping at rung 0, 1-rung ladder | ~500 | `telar scenario run` on the vector specs with replay |
+
+## 8. First Failing Tests
+
+1. `computed_check_gates_step_and_replays` (PR 2).
+2. `world_event_for_computed_check_is_refused` (PR 2).
+3. `two_steps_holding_is_ambiguous` (PR 2).
+4. `rung_answer_from_unlabelled_seat_is_wrong_seat_label` (PR 3).
+5. `plugin_check_replays_without_plugin_and_rejects_changed_args` (PR 3).
+6. `ladder_stops_at_first_confident_rung` (PR 4).
+
+## 9. Out of Scope
+
+- Calibration, overrides and accuracy. They are queries and cases in the installation (telar-guild T7).
+- A Rust `examples/score` outside the workspace ([ADR 0012](../adr/0012-std-is-user-land-and-that-is-checked.md)). guild's score kind is user land through stdio. The Rust example stays for later.
+- Thresholds that change without a new spec version. A threshold is behavior, so it is in the cases part.

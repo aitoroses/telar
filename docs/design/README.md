@@ -1,8 +1,21 @@
-# Milestone A Design — telar
+# Design — telar
 
-Design documents for Milestone A (tracer bullet) in the `telar` Rust workspace. Each document defines the data shapes, module seams, wire contracts, test scenarios, exclusions, and builder notes before production code is written.
+Design documents for the `telar` Rust workspace, by milestone. Each document defines the data shapes, module seams, wire contracts, test scenarios, exclusions, and builder notes before production code is written.
 
-## Documents
+## Milestone B
+
+Engine slices for telar-guild T6–T9. Each is its own ticket, and each blocks the guild ticket that needs it.
+
+- [T8a: Child filters and projected fields](t8a-child-filters-and-projected-fields.md): `children.where`, `condition: "ended-in"`, engine-managed `byField` values, and `bound-reached` steps offered only at their limit. Blocks T8 and the last PR of T6.
+- [T7a: Computed checks, seat labels and std judgment](t7a-computed-checks-and-seat-labels.md): checks evaluated by registered or plugin-filled functions, seat labels for ladder rungs, `$seat`, `digestOf`, and std's judgment contract with its vectors. Blocks T7.
+- [T6a: Answers by file, prose checks and delivery](t6a-answers-by-file-and-delivery.md): field problems with fixes, instructions from schema annotations, `telar draft`/`check`/`answer`, `telar.std/prose/1`, `telar.std/brief/2`, and delivery facts gated by an installation's send hook. Blocks T6 and T9a.
+- [T9a: Acks, deadlines and miss policies](t9a-acks-and-deadlines.md): ack declarations, read and acked facts, deadlines with one `ack-missed` per attempt, and redeliver or open as miss actions. Blocks T9.
+
+Order: T8a first (one PR). Then T7a and T6a in parallel. Then T9a, once T6a PR 4 (delivery) and T7a PR 3 (seat labels) land. All four change `telar.spec.v1.schema.json`, so their schema PRs land in that order: T8a, T7a PR 1, T6a PR 1, T9a PR 1. Every addition is optional, so the published vectors keep their hashes.
+
+## Milestone A
+
+### Documents
 
 - [T2: Minimal engine running `telar.scenario/1`](t2-minimal-engine.md) — pure core state machine, `telar.spec/1` (`m1` profile) admission with RFC 8785 (JCS) canonicalization and runtime schema validation, append-only SQLite trail with durable `spec_artifacts` and atomic `batch_id` evidence-checked replay (`telar-store`), grant-bound `FilesPower::open_sqlite` (`telar-powers`), and single `telar` CLI binary (`telar-cli`).
 - [T4a: Stdio extension hook](t4a-stdio-hook.md) — T4's engine slice implementing `telar-proto#5` `op/ext/PROTOCOL.md` (`declare`, ID-correlated `call`/`answer`/`error`) via `telar-powers::process` with explicit executable + argv and persisted `Fact::ExtensionObserved` for plugin-free replay.
