@@ -189,6 +189,12 @@ pub enum ReplayError {
         case_id: String,
         step: String,
     },
+    #[error("batch {batch_id} left case {case_id} undecided: {reason}")]
+    UndecidedBatch {
+        batch_id: String,
+        case_id: String,
+        reason: String,
+    },
     #[error("duplicate case open for {case_id}")]
     DuplicateCaseOpen { case_id: String },
     #[error("unknown case {case_id}")]
