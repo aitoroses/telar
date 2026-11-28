@@ -318,22 +318,53 @@ pub(super) fn cmp_exact_number(a: &JsonNumber, b: &JsonNumber) -> Ordering {
     canonical_decimal(a.as_str()).cmp_decimal(&canonical_decimal(b.as_str()))
 }
 
-fn exact_json_eq(a: &ExactJson, b: &ExactJson) -> bool {
-    match (a, b) {
-        (ExactJson::Null, ExactJson::Null) => true,
-        (ExactJson::Bool(x), ExactJson::Bool(y)) => x == y,
-        (ExactJson::Number(x), ExactJson::Number(y)) => cmp_exact_number(x, y) == Ordering::Equal,
-        (ExactJson::String(x), ExactJson::String(y)) => x == y,
-        (ExactJson::Array(x), ExactJson::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y.iter()).all(|(l, r)| exact_json_eq(l, r))
-        }
-        (ExactJson::Object(x), ExactJson::Object(y)) => {
-            x.len() == y.len()
-                && x.iter()
-                    .all(|(k, v)| y.get(k).is_some_and(|ov| exact_json_eq(v, ov)))
-        }
-        _ => false,
+const fn exact_rank(value: &ExactJson) -> u8 {
+    match value {
+        ExactJson::Null => 0,
+        ExactJson::Bool(_) => 1,
+        ExactJson::Number(_) => 2,
+        ExactJson::String(_) => 3,
+        ExactJson::Array(_) => 4,
+        ExactJson::Object(_) => 5,
     }
+}
+
+#[must_use]
+pub fn cmp_exact_json(a: &ExactJson, b: &ExactJson) -> Ordering {
+    match (a, b) {
+        (ExactJson::Null, ExactJson::Null) => Ordering::Equal,
+        (ExactJson::Bool(x), ExactJson::Bool(y)) => x.cmp(y),
+        (ExactJson::Number(x), ExactJson::Number(y)) => cmp_exact_number(x, y),
+        (ExactJson::String(x), ExactJson::String(y)) => x.cmp(y),
+        (ExactJson::Array(x), ExactJson::Array(y)) => cmp_exact_slice(x, y),
+        (ExactJson::Object(x), ExactJson::Object(y)) => cmp_data_map(x, y),
+        (l, r) => exact_rank(l).cmp(&exact_rank(r)),
+    }
+}
+
+fn cmp_exact_slice(a: &[ExactJson], b: &[ExactJson]) -> Ordering {
+    for (l, r) in a.iter().zip(b.iter()) {
+        let ord = cmp_exact_json(l, r);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+#[must_use]
+pub fn cmp_data_map(a: &BTreeMap<String, ExactJson>, b: &BTreeMap<String, ExactJson>) -> Ordering {
+    for ((lk, lv), (rk, rv)) in a.iter().zip(b.iter()) {
+        let ord = lk.cmp(rk).then_with(|| cmp_exact_json(lv, rv));
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn exact_json_eq(a: &ExactJson, b: &ExactJson) -> bool {
+    cmp_exact_json(a, b) == Ordering::Equal
 }
 
 #[derive(Clone, Copy)]
