@@ -1,0 +1,28 @@
+expect: refusal changes nothing violated: it appended other than its entries
+bug: a bound refusal returns entries with a wrong sequence number instead of the ones it appended
+
+diff --git a/crates/telar-core/src/case/lib/engine_ops.rs b/crates/telar-core/src/case/lib/engine_ops.rs
+index 37dd1d3..9f7ccd5 100644
+--- a/crates/telar-core/src/case/lib/engine_ops.rs
++++ b/crates/telar-core/src/case/lib/engine_ops.rs
+@@ -15,6 +15,7 @@ use crate::seat::{EligibleSeat, SeatId, seat_eligible_for_case};
+ use crate::trail::{
+     AnswerShape, BoundResolution, BoundResolutionKind, Entry, Fact, MessageOrigin, TrailStore,
+ };
++use crate::trail::Seq;
+ use crate::world::Clock;
+ 
+ fn check_case_and_seat<'a>(
+@@ -232,7 +233,11 @@ fn check_step_bound<S: TrailStore, C: Clock>(
+             owner_role: bspec.on_limit.clone(),
+         };
+         engine.stage(&mut staged, "bound-limit", fact)?;
+-        engine.commit_batch(staged)?
++        engine
++            .commit_batch(staged)?
++            .into_iter()
++            .map(|e| Seq::new(1).map_or_else(|| e.clone(), |s| e.clone().with_seq(s)))
++            .collect()
+     } else {
+         Vec::new()
+     };
