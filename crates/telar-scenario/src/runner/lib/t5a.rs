@@ -9,7 +9,7 @@ use crate::loader::{
 use crate::matcher::{matches_subset, substitute_aliases};
 use std::collections::BTreeMap;
 use telar_core::case::{
-    DebtReason, Engine, OpenCaseRequest, OpenDebt, ReplayedWorld, SendMessageRequest,
+    DebtReason, Engine, EngineError, OpenCaseRequest, OpenDebt, ReplayedWorld, SendMessageRequest,
 };
 use telar_core::protocol::{CaseId, DataMap, MessageKindName, RoleName};
 use telar_core::seat::{SeatBinding, SeatId, SeatView};
@@ -35,6 +35,7 @@ pub(super) fn resolve_seat_alias(alias_ref: &str, aliases: &Aliases) -> Option<S
 
 pub(super) fn run_t5a_input(
     engine: &mut LiveEngine,
+    idx: usize,
     input: &ScenarioInput,
     aliases: &mut Aliases,
 ) -> Option<StepResult> {
@@ -64,7 +65,10 @@ pub(super) fn run_t5a_input(
             case_alias,
             seat_alias,
             payload,
-        } => Some(run_answer(engine, case_alias, seat_alias, payload, aliases)),
+        } => {
+            let pair = (case_alias.as_str(), seat_alias.as_str());
+            Some(run_answer(engine, idx, pair, payload, aliases))
+        }
         ScenarioInput::Message {
             case_alias,
             seat_alias,
@@ -168,17 +172,21 @@ fn resolve_case_seat(
 
 fn run_answer(
     engine: &mut Engine<SqliteTrailStore, ManualClock>,
-    case_alias: &str,
-    seat_alias: &str,
+    idx: usize,
+    (case_alias, seat_alias): (&str, &str),
     payload: &DataMap,
     aliases: &BTreeMap<String, String>,
 ) -> StepResult {
     match resolve_case_seat(case_alias, seat_alias, aliases) {
-        Ok((cid, sid)) => StepResult::from_res(engine.submit_answer(
-            &cid,
-            &sid,
-            substitute_data_map(payload, aliases),
-        )),
+        Ok((cid, sid)) => {
+            match engine.submit_answer(&cid, &sid, substitute_data_map(payload, aliases)) {
+                Ok(entries) => StepResult::ok(entries),
+                Err(err @ EngineError::InvalidAnswerShape { .. }) => {
+                    StepResult::custom_err(err.code(), format!("steps[{idx}].input.payload: {err}"))
+                }
+                Err(err) => StepResult::err(&err),
+            }
+        }
         Err(e) => e,
     }
 }

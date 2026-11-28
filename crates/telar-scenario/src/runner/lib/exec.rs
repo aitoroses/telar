@@ -204,7 +204,7 @@ fn execute_steps(
     let mut aliases: BTreeMap<String, String> = BTreeMap::new();
     let mut all_entries: Vec<Entry> = Vec::new();
     for (idx, step) in scenario.steps.iter().enumerate() {
-        let result = run_single_input(&mut engine, &step.input, &mut aliases);
+        let result = run_single_input(&mut engine, idx, &step.input, &mut aliases);
         if result.ok && !step.binds.is_empty() {
             let unresolved = resolve_step_binds(&step.binds, &result.entries, &mut aliases);
             if !unresolved.is_empty() {
@@ -238,10 +238,11 @@ struct RunView<'a> {
 
 fn run_single_input(
     engine: &mut Engine<SqliteTrailStore, ManualClock>,
+    idx: usize,
     input: &ScenarioInput,
     aliases: &mut BTreeMap<String, String>,
 ) -> StepResult {
-    if let Some(res) = run_t5a_input(engine, input, aliases) {
+    if let Some(res) = run_t5a_input(engine, idx, input, aliases) {
         return res;
     }
     match input {
