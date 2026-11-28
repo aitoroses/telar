@@ -1,0 +1,318 @@
+use super::{CasePhase, CaseTable, DeliveryRule, ReplayError};
+use crate::protocol::{CaseId, CasesSpec, ExactJson, FactId, MessageKindName, RoleName};
+use crate::seat::{SeatId, seat_eligible_for_case};
+use crate::trail::{Attempt, ExtensionObservation, ExtensionPoint, Fact, InputDigest};
+use crate::world::{CaseSummary, SeatSummary, SendInput, SendSubject, SendVerdict};
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone)]
+pub(in crate::case) struct RecordedMessage {
+    pub fact_id: FactId,
+    pub to_role: RoleName,
+    pub message_kind: MessageKindName,
+    pub rendered: String,
+    pub settled_seats: BTreeSet<SeatId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::case) struct PendingDelivery {
+    pub case_id: CaseId,
+    pub message: FactId,
+    pub seat_id: SeatId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::case) struct PendingHookObservation {
+    pub input_digest: InputDigest,
+    pub verdict: SendVerdict,
+}
+
+fn inv_del(case_id: &str, reason: impl Into<String>) -> ReplayError {
+    ReplayError::InvalidDelivery {
+        case_id: case_id.to_owned(),
+        reason: reason.into(),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MessageMeta<'a> {
+    pub fact_id: &'a FactId,
+    pub case_id: &'a CaseId,
+    pub to_role: &'a RoleName,
+    pub message_kind: &'a MessageKindName,
+    pub rendered: &'a str,
+}
+
+pub(super) fn record_message_and_queue_deliveries(table: &mut CaseTable, meta: MessageMeta<'_>) {
+    let scope = {
+        let Some(rec) = table.cases.get_mut(meta.case_id) else {
+            return;
+        };
+        if rec.delivery_rule != DeliveryRule::Tracked {
+            return;
+        }
+        rec.messages.push(RecordedMessage {
+            fact_id: meta.fact_id.clone(),
+            to_role: meta.to_role.clone(),
+            message_kind: meta.message_kind.clone(),
+            rendered: meta.rendered.to_owned(),
+            settled_seats: BTreeSet::new(),
+        });
+        rec.snapshot.scope().map(ToOwned::to_owned)
+    };
+    for (seat_id, seat) in &table.seats {
+        if seat.role() != meta.to_role {
+            continue;
+        }
+        let eligible = seat
+            .as_active()
+            .and_then(|active| seat_eligible_for_case(active, meta.case_id, scope.as_deref()))
+            .is_some();
+        if eligible {
+            table.pending_deliveries.push_back(PendingDelivery {
+                case_id: meta.case_id.clone(),
+                message: meta.fact_id.clone(),
+                seat_id: seat_id.clone(),
+            });
+        }
+    }
+}
+
+pub(super) fn queue_seat_bound_deliveries(table: &mut CaseTable, seat_id: &SeatId) {
+    let Some(seat) = table.seats.get(seat_id) else {
+        return;
+    };
+    let Some(active) = seat.as_active() else {
+        return;
+    };
+    let mut queued = Vec::new();
+    for (case_id, rec) in &table.cases {
+        if rec.snapshot.phase() != CasePhase::Open || rec.delivery_rule != DeliveryRule::Tracked {
+            continue;
+        }
+        if seat_eligible_for_case(active, case_id, rec.snapshot.scope()).is_none() {
+            continue;
+        }
+        for msg in &rec.messages {
+            if &msg.to_role == seat.role() && !msg.settled_seats.contains(seat_id) {
+                queued.push(PendingDelivery {
+                    case_id: case_id.clone(),
+                    message: msg.fact_id.clone(),
+                    seat_id: seat_id.clone(),
+                });
+            }
+        }
+    }
+    table.pending_deliveries.extend(queued);
+}
+
+pub(super) fn build_message_send_input(
+    table: &CaseTable,
+    pending: &PendingDelivery,
+) -> Option<SendInput> {
+    let rec = table.cases.get(&pending.case_id)?;
+    let msg = rec.messages.iter().find(|m| m.fact_id == pending.message)?;
+    let subject = SendSubject::Message {
+        message: msg.fact_id.clone(),
+        message_kind: msg.message_kind.clone(),
+    };
+    let to = (&pending.seat_id, &msg.to_role);
+    build_send_input(table, &pending.case_id, to, subject, msg.rendered.clone())
+}
+
+pub(super) fn build_send_input(
+    table: &CaseTable,
+    case_id: &CaseId,
+    (seat_id, to_role): (&SeatId, &RoleName),
+    subject: SendSubject,
+    rendered: String,
+) -> Option<SendInput> {
+    let rec = table.cases.get(case_id)?;
+    let seat = table.seats.get(seat_id)?;
+    let project = rec
+        .snapshot
+        .data()
+        .get("project")
+        .and_then(ExactJson::as_str)
+        .map(ToOwned::to_owned);
+    Some(SendInput {
+        subject,
+        case: CaseSummary {
+            id: case_id.clone(),
+            protocol: rec.snapshot.protocol().clone(),
+            project,
+            scope: rec.snapshot.scope().map(ToOwned::to_owned),
+        },
+        to_role: to_role.clone(),
+        seat: SeatSummary {
+            id: seat.id().clone(),
+            role: seat.role().clone(),
+            labels: seat
+                .labels()
+                .iter()
+                .map(|(key, value)| (key.as_str().to_owned(), value.as_str().to_owned()))
+                .collect(),
+        },
+        rendered,
+    })
+}
+
+pub(super) fn apply_hook_observed(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    obs: &ExtensionObservation,
+) -> Result<(), ReplayError> {
+    let ExtensionPoint::Hook(hook_name) = obs.point() else {
+        return Ok(());
+    };
+    if spec.hooks().send.as_ref() != Some(hook_name) {
+        return Err(inv_del(
+            "",
+            format!("unexpected send hook observation for {hook_name}"),
+        ));
+    }
+    if table.pending_hook_observation.is_some() {
+        return Err(inv_del("", "duplicate unconsumed send hook observation"));
+    }
+    let verdict_val = obs
+        .extensions()
+        .and_then(|ext| ext.entries().get(hook_name))
+        .ok_or_else(|| {
+            inv_del(
+                "",
+                format!("hook observation missing verdict for {hook_name}"),
+            )
+        })?;
+    let verdict =
+        SendVerdict::from_wire_value(verdict_val).map_err(|err| inv_del("", err.to_string()))?;
+    table.pending_hook_observation = Some(PendingHookObservation {
+        input_digest: obs.input_digest().clone(),
+        verdict,
+    });
+    Ok(())
+}
+
+type DeliveryParts<'a> = (&'a CaseId, &'a FactId, &'a SeatId, Attempt, SendVerdict);
+
+fn extract_delivery_parts(fact: &Fact) -> Option<DeliveryParts<'_>> {
+    match fact {
+        Fact::MessageDelivered(d) => Some((
+            d.case_id(),
+            d.message(),
+            d.seat_id(),
+            d.attempt(),
+            SendVerdict::Allow,
+        )),
+        Fact::MessageWithheld {
+            case_id,
+            message,
+            seat_id,
+            attempt,
+            reason,
+        } => Some((
+            case_id,
+            message,
+            seat_id,
+            *attempt,
+            SendVerdict::Deny {
+                reason: reason.clone(),
+            },
+        )),
+        Fact::CaseOpened { .. }
+        | Fact::ClockAdvanced { .. }
+        | Fact::MessageRead { .. }
+        | Fact::MessageAcked { .. }
+        | Fact::AckMissed { .. }
+        | Fact::SeatBound { .. }
+        | Fact::SeatClosed { .. }
+        | Fact::RoleAvailabilityChanged { .. }
+        | Fact::AnswerRecorded { .. }
+        | Fact::AuthorizationRecorded { .. }
+        | Fact::MessageRecorded { .. }
+        | Fact::CaseDataRecorded { .. }
+        | Fact::BoundLimitReached { .. }
+        | Fact::BoundResolved { .. }
+        | Fact::CheckObserved { .. }
+        | Fact::StepTaken { .. }
+        | Fact::CaseClosed { .. }
+        | Fact::CaseCancelled { .. }
+        | Fact::ChildEnded { .. }
+        | Fact::ExtensionObserved(_) => None,
+    }
+}
+
+pub(super) fn apply_delivery_fact(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    fact: &Fact,
+) -> Result<(), ReplayError> {
+    let Some((case_id, message, seat_id, attempt, expected_verdict)) = extract_delivery_parts(fact)
+    else {
+        return Ok(());
+    };
+    if attempt != Attempt::FIRST {
+        return Err(inv_del(
+            case_id.as_str(),
+            format!("unexpected delivery attempt {attempt}"),
+        ));
+    }
+    let expected = table.pending_deliveries.pop_front().ok_or_else(|| {
+        inv_del(
+            case_id.as_str(),
+            "delivery fact has no matching pending delivery",
+        )
+    })?;
+    if &expected.case_id != case_id || &expected.message != message || &expected.seat_id != seat_id
+    {
+        return Err(inv_del(
+            case_id.as_str(),
+            format!(
+                "expected delivery for ({}, {}, {}), got ({case_id}, {message}, {seat_id})",
+                expected.case_id, expected.message, expected.seat_id
+            ),
+        ));
+    }
+    verify_hook_match(table, spec, &expected, &expected_verdict)?;
+    if let Some(rec) = table.cases.get_mut(case_id)
+        && let Some(msg) = rec.messages.iter_mut().find(|m| &m.fact_id == message)
+    {
+        msg.settled_seats.insert(seat_id.clone());
+    }
+    Ok(())
+}
+
+fn verify_hook_match(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    pending: &PendingDelivery,
+    actual_verdict: &SendVerdict,
+) -> Result<(), ReplayError> {
+    let cid = pending.case_id.as_str();
+    if spec.hooks().send.is_none() {
+        if table.pending_hook_observation.is_some() {
+            return Err(inv_del(cid, "hook observation present without hooks.send"));
+        }
+        if *actual_verdict != SendVerdict::Allow {
+            return Err(inv_del(cid, "message-withheld requires hooks.send"));
+        }
+        return Ok(());
+    }
+    let obs = table
+        .pending_hook_observation
+        .take()
+        .ok_or_else(|| inv_del(cid, "delivery fact missing preceding send hook observation"))?;
+    let input = build_message_send_input(table, pending)
+        .ok_or_else(|| inv_del(cid, "cannot build send input for delivery"))?;
+    let expected_digest = InputDigest::from_hook_args(&input.to_hook_args())
+        .map_err(|err| inv_del(cid, err.to_string()))?;
+    if obs.input_digest != expected_digest {
+        return Err(inv_del(cid, "send hook input_digest mismatch"));
+    }
+    if &obs.verdict != actual_verdict {
+        return Err(inv_del(
+            cid,
+            "delivery fact disagrees with send hook verdict",
+        ));
+    }
+    Ok(())
+}

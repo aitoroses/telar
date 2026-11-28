@@ -1,28 +1,29 @@
-use super::preflight::{UnsupportedFeature, preflight};
+use super::evaluators::RunEvaluators;
+use super::preflight::{UnsupportedFeature, admit_check_literals, preflight};
 use super::t5a::{
     check_t5a_expects, drain_world_seats, resolve_step_binds, run_t5a_input, verify_t5a_replay,
 };
 use crate::loader::{
-    AwaitedCheckExpect, LoadedScenario, ResultExpect, ScenarioInput, ScenarioStep, StepBind,
-    StepExpect, TrailExpect, TrailScope, ValidationIssue, WorldExpect,
+    AwaitedCheckExpect, FieldProblemExpect, LoadedScenario, ResultExpect, ScenarioInput,
+    ScenarioStep, StepBind, StepExpect, TrailExpect, TrailScope, ValidationIssue, WorldExpect,
 };
 use crate::matcher::{
     entry_to_match_value, matches_subset, substitute_aliases, substitute_exact_aliases,
 };
-use crate::plugin::{PluginHost, PluginSet};
+use crate::plugin::{PluginHost, PluginSet, StdioSendGate};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use telar_core::case::{
-    AwaitedCheck, CaseSnapshot, Engine, EngineError, ReplayedWorld, replay_from_store,
-};
+use std::rc::Rc;
+use telar_core::case::{AwaitedCheck, CaseSnapshot, Engine, EngineError, ReplayedWorld};
 use telar_core::protocol::{
-    CaseId, DataMap, NamespacedName, RoleName, ValidatorRegistry, canonicalize_json,
-    data_map_to_value,
+    CaseId, DataMap, FieldProblem, Namespace, NamespacedName, RoleName, ValidatorRegistry,
+    canonicalize_json, data_map_to_value,
 };
 use telar_core::trail::{
     Entry, ExtensionObservation, ExtensionOutcome, ExtensionPoint, StepIndex, TrailStore,
 };
-use telar_core::world::ManualClock;
+use telar_core::world::{EvaluatorRegistry, ManualClock, SendGate};
 use telar_powers::files::FilesPower;
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -65,6 +66,7 @@ pub(super) struct StepResult {
     ok: bool,
     code: Option<String>,
     reason: Option<String>,
+    fields: Vec<FieldProblem>,
     entries: Vec<Entry>,
     extensions: BTreeMap<NamespacedName, Value>,
 }
@@ -75,6 +77,7 @@ impl StepResult {
             ok: true,
             code: None,
             reason: None,
+            fields: Vec::new(),
             entries,
             extensions: BTreeMap::new(),
         }
@@ -86,10 +89,16 @@ impl StepResult {
         } else {
             Vec::new()
         };
+        let fields = if let EngineError::InvalidAnswerShape { problems } = err {
+            problems.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
         Self {
             ok: false,
             code: Some(err.code().to_owned()),
             reason: Some(err.to_string()),
+            fields,
             entries,
             extensions: BTreeMap::new(),
         }
@@ -106,11 +115,27 @@ impl StepResult {
         Self::fail(code, reason)
     }
 
+    pub(super) fn custom_err_with_fields(
+        code: &str,
+        reason: impl Into<String>,
+        fields: Vec<FieldProblem>,
+    ) -> Self {
+        Self {
+            ok: false,
+            code: Some(code.to_owned()),
+            reason: Some(reason.into()),
+            fields,
+            entries: Vec::new(),
+            extensions: BTreeMap::new(),
+        }
+    }
+
     fn fail(code: impl Into<String>, reason: impl Into<String>) -> Self {
         Self {
             ok: false,
             code: Some(code.into()),
             reason: Some(reason.into()),
+            fields: Vec::new(),
             entries: Vec::new(),
             extensions: BTreeMap::new(),
         }
@@ -120,7 +145,8 @@ impl StepResult {
 #[derive(Debug)]
 pub struct RunOptions<'a> {
     pub validators: ValidatorRegistry,
-    pub plugins: Option<&'a PluginSet<'a>>,
+    pub evaluators: EvaluatorRegistry,
+    pub plugins: Option<&'a PluginSet>,
     pub trail: Option<(&'a FilesPower, &'a str)>,
 }
 
@@ -129,13 +155,20 @@ impl<'a> RunOptions<'a> {
     pub const fn in_memory(validators: ValidatorRegistry) -> Self {
         Self {
             validators,
+            evaluators: EvaluatorRegistry::new(),
             plugins: None,
             trail: None,
         }
     }
 
     #[must_use]
-    pub const fn with_plugins(mut self, plugins: Option<&'a PluginSet<'a>>) -> Self {
+    pub fn with_evaluators(mut self, evaluators: EvaluatorRegistry) -> Self {
+        self.evaluators = evaluators;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_plugins(mut self, plugins: Option<&'a PluginSet>) -> Self {
         self.plugins = plugins;
         self
     }
@@ -147,18 +180,32 @@ impl<'a> RunOptions<'a> {
     }
 }
 
+fn refuse_before_play(
+    scenario: &LoadedScenario,
+    (validators, evaluators): (&ValidatorRegistry, &EvaluatorRegistry),
+    namespaces: &BTreeSet<Namespace>,
+) -> Option<ScenarioOutcome> {
+    let errors = admit_check_literals(scenario.spec.cases(), evaluators);
+    if !errors.is_empty() {
+        return Some(ScenarioOutcome::Invalid { errors });
+    }
+    let reasons = preflight(scenario, (validators, evaluators), namespaces);
+    (!reasons.is_empty()).then_some(ScenarioOutcome::Unsupported { reasons })
+}
+
 #[must_use]
 pub fn run_loaded_scenario(scenario: &LoadedScenario, options: RunOptions<'_>) -> ScenarioOutcome {
-    let namespaces = options
-        .plugins
-        .map_or_else(BTreeSet::new, PluginSet::namespaces);
-    let unsupported = preflight(scenario, &options.validators, &namespaces);
-    if !unsupported.is_empty() {
-        return ScenarioOutcome::Unsupported {
-            reasons: unsupported,
-        };
+    let RunOptions {
+        validators,
+        evaluators,
+        plugins,
+        trail,
+    } = options;
+    let namespaces = plugins.map_or_else(BTreeSet::new, PluginSet::namespaces);
+    if let Some(refused) = refuse_before_play(scenario, (&validators, &evaluators), &namespaces) {
+        return refused;
     }
-    let store = match options.trail {
+    let store = match trail {
         Some((files, rel)) => open_granted_store(files, rel),
         None => SqliteTrailStore::open_in_memory().map_err(|err| err.to_string()),
     };
@@ -170,11 +217,11 @@ pub fn run_loaded_scenario(scenario: &LoadedScenario, options: RunOptions<'_>) -
             };
         }
     };
-    let live = match execute_steps(scenario, store, options.validators, options.plugins) {
+    let live = match execute_steps(scenario, store, (validators, evaluators), plugins) {
         Ok(res) => res,
         Err(outcome) => return outcome,
     };
-    if let Some((files, rel)) = options.trail {
+    if let Some((files, rel)) = trail {
         let reopened = match open_existing_granted_store(files, rel) {
             Ok(s) => s,
             Err(detail) => {
@@ -226,39 +273,60 @@ struct ExecOutput {
     engine: Engine<SqliteTrailStore, ManualClock>,
 }
 
-struct StepCtx<'a, 'b> {
+struct StepCtx<'a> {
     engine: &'a mut Engine<SqliteTrailStore, ManualClock>,
     aliases: &'a mut BTreeMap<String, String>,
-    plugins: &'a mut PluginHost<'b>,
+    plugins: &'a RefCell<PluginHost>,
     scenario_config: Option<&'a Value>,
+}
+
+fn start_engine(
+    scenario: &LoadedScenario,
+    store: SqliteTrailStore,
+    (validators, evaluators): (ValidatorRegistry, EvaluatorRegistry),
+    plugin_host: &Rc<RefCell<PluginHost>>,
+) -> Result<Engine<SqliteTrailStore, ManualClock>, ScenarioOutcome> {
+    let fail = |at: &str, message: String| ScenarioOutcome::Failed {
+        failures: vec![ScenarioFailure::new(0, at, message)],
+    };
+    let send_gate = match scenario.spec.cases().hooks().send.clone() {
+        None => None,
+        Some(hook) => {
+            let gate = StdioSendGate::from_host(hook, Rc::clone(plugin_host))
+                .map_err(|err| fail("send_hook", err.to_string()))?;
+            let boxed: Box<dyn SendGate> = Box::new(gate);
+            Some(boxed)
+        }
+    };
+    let run_evaluators = RunEvaluators::new(evaluators, Rc::clone(plugin_host));
+    Engine::new(
+        scenario.spec.clone(),
+        store,
+        ManualClock::new(scenario.world.clock_start),
+        validators,
+        (Box::new(run_evaluators), send_gate),
+    )
+    .map_err(|err| fail("engine.init", err.to_string()))
 }
 
 fn execute_steps(
     scenario: &LoadedScenario,
     store: SqliteTrailStore,
-    validators: ValidatorRegistry,
-    plugins: Option<&PluginSet<'_>>,
+    (validators, evaluators): (ValidatorRegistry, EvaluatorRegistry),
+    plugins: Option<&PluginSet>,
 ) -> Result<ExecOutput, ScenarioOutcome> {
-    let mut engine = Engine::new(
-        scenario.spec.clone(),
-        store,
-        ManualClock::new(scenario.world.clock_start),
-        validators,
-    )
-    .map_err(|err| ScenarioOutcome::Failed {
-        failures: vec![ScenarioFailure::new(0, "engine.init", err.to_string())],
-    })?;
+    let plugin_host = Rc::new(RefCell::new(PluginHost::new(plugins)));
+    let mut engine = start_engine(scenario, store, (validators, evaluators), &plugin_host)?;
     let mut state = StepState {
         aliases: BTreeMap::new(),
         consumed: BTreeMap::new(),
     };
     let mut all_entries: Vec<Entry> = Vec::new();
-    let mut plugin_host = PluginHost::new(plugins);
     for (idx, step) in scenario.steps.iter().enumerate() {
         let mut ctx = StepCtx {
             engine: &mut engine,
             aliases: &mut state.aliases,
-            plugins: &mut plugin_host,
+            plugins: &plugin_host,
             scenario_config: scenario.config.as_ref(),
         };
         let mut result = run_single_input(idx, &step.input, &mut ctx)?;
@@ -274,7 +342,7 @@ fn execute_steps(
             return Err(ScenarioOutcome::Failed { failures });
         }
     }
-    plugin_host.shutdown().map_err(|err| {
+    plugin_host.borrow_mut().shutdown().map_err(|err| {
         let f = ScenarioFailure::new(scenario.steps.len(), "plugin.shutdown", err.to_string());
         ScenarioOutcome::Failed { failures: vec![f] }
     })?;
@@ -353,7 +421,7 @@ fn apply_step_binds(
 fn run_single_input(
     idx: usize,
     input: &ScenarioInput,
-    ctx: &mut StepCtx<'_, '_>,
+    ctx: &mut StepCtx<'_>,
 ) -> Result<StepResult, ScenarioOutcome> {
     if let Some(res) = run_t5a_input(ctx.engine, idx, input, ctx.aliases) {
         return Ok(res);
@@ -406,7 +474,7 @@ fn run_extension_input(
     idx: usize,
     kind: &NamespacedName,
     payload: &Value,
-    ctx: &mut StepCtx<'_, '_>,
+    ctx: &mut StepCtx<'_>,
 ) -> Result<StepResult, ScenarioOutcome> {
     let resolved_input = substitute_aliases(payload, ctx.aliases);
     let Some(step_idx) = StepIndex::from_usize(idx) else {
@@ -419,10 +487,11 @@ fn run_extension_input(
         });
     };
     let point = ExtensionPoint::Input(kind.clone());
-    match ctx
-        .plugins
-        .invoke(step_idx, point, &resolved_input, ctx.scenario_config)
-    {
+    let invoked =
+        ctx.plugins
+            .borrow_mut()
+            .invoke(step_idx, point, &resolved_input, ctx.scenario_config);
+    match invoked {
         Ok((plugin_name, obs)) => {
             let outcome = obs.outcome().clone();
             match ctx
@@ -434,6 +503,7 @@ fn run_extension_input(
                         ok: true,
                         code: None,
                         reason: None,
+                        fields: Vec::new(),
                         entries: vec![entry],
                         extensions: ext.entries().clone(),
                     },
@@ -441,6 +511,7 @@ fn run_extension_input(
                         ok: false,
                         code: Some(code),
                         reason: Some(message),
+                        fields: Vec::new(),
                         entries: vec![entry],
                         extensions: BTreeMap::new(),
                     },
@@ -454,12 +525,13 @@ fn run_extension_input(
     }
 }
 
-fn run_cancel_input(ctx: &mut StepCtx<'_, '_>, case_alias: &str, reason: &str) -> StepResult {
+fn run_cancel_input(ctx: &mut StepCtx<'_>, case_alias: &str, reason: &str) -> StepResult {
     let Some(case_id) = resolve_case_alias(case_alias, ctx.aliases) else {
         return StepResult {
             ok: false,
             code: Some(String::from("UNKNOWN_CASE")),
             reason: Some(format!("unbound case alias {case_alias}")),
+            fields: Vec::new(),
             entries: Vec::new(),
             extensions: BTreeMap::new(),
         };
@@ -585,6 +657,54 @@ fn check_result_expect(
             ),
         ));
     }
+    if let Some(want_fields) = &exp.fields
+        && !field_problems_match_exact(want_fields, &actual.fields)
+    {
+        failures.push(ScenarioFailure::new(
+            idx,
+            "result.fields",
+            format!("expected fields {want_fields:?}, got {:?}", actual.fields),
+        ));
+    }
+}
+
+fn field_problems_match_exact(want: &[FieldProblemExpect], actual: &[FieldProblem]) -> bool {
+    if want.len() != actual.len() {
+        return false;
+    }
+    let mut used = vec![false; actual.len()];
+    match_fields_rec(want, actual, &mut used)
+}
+
+fn match_fields_rec(
+    want: &[FieldProblemExpect],
+    actual: &[FieldProblem],
+    used: &mut [bool],
+) -> bool {
+    let Some((head, tail)) = want.split_first() else {
+        return true;
+    };
+    for (idx, act) in actual.iter().enumerate() {
+        if used.get(idx).copied().unwrap_or(true) || !one_field_matches(head, act) {
+            continue;
+        }
+        if let Some(slot) = used.get_mut(idx) {
+            *slot = true;
+        }
+        if match_fields_rec(tail, actual, used) {
+            return true;
+        }
+        if let Some(slot) = used.get_mut(idx) {
+            *slot = false;
+        }
+    }
+    false
+}
+
+fn one_field_matches(want: &FieldProblemExpect, actual: &FieldProblem) -> bool {
+    want.path == actual.path.as_str()
+        && want.code == actual.code.to_string()
+        && want.fix.as_deref().is_none_or(|f| actual.fix.as_str() == f)
 }
 
 fn check_case_expectations(
@@ -839,7 +959,7 @@ fn verify_replay(
     live: &LiveWorld,
     steps_run: usize,
 ) -> ScenarioOutcome {
-    let replayed = match replay_from_store(store, engine.validators()) {
+    let replayed = match engine.replay_store(store) {
         Ok(world) => world,
         Err(err) => {
             return ScenarioOutcome::ReplayMismatch {

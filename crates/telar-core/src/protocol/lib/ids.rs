@@ -45,6 +45,13 @@ pub(super) fn is_namespaced_or_id(value: &str) -> bool {
 }
 
 #[must_use]
+pub(super) fn is_namespaced(value: &str) -> bool {
+    value
+        .split_once('.')
+        .is_some_and(|(ns, rest)| is_identifier(ns) && is_identifier(rest))
+}
+
+#[must_use]
 pub(super) fn is_validator_id(value: &str) -> bool {
     let mut parts = value.split('/');
     let Some(namespace) = parts.next() else {
@@ -157,11 +164,31 @@ impl CaseId {
         is_non_empty_id(value)
     }
 }
+
+branded_id!(
+    FactId,
+    is_non_empty_id,
+    "must be non-empty, trimmed, and free of control characters"
+);
+
+impl FactId {
+    #[must_use]
+    pub fn from_counter(counter: u64) -> Self {
+        Self(format!("f-{counter:06}"))
+    }
+}
 branded_id!(ProtocolName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(StateName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(StepName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(RoleName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(SchemaName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+
+impl SchemaName {
+    #[must_use]
+    pub(crate) fn bound_resolution() -> Self {
+        Self(String::from("bound-resolution"))
+    }
+}
 branded_id!(
     CheckId,
     is_namespaced_or_id,
@@ -181,7 +208,29 @@ branded_id!(ClassName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(BoundName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(FieldName, is_non_empty_text, "must not be empty");
 branded_id!(NonEmptyString, is_non_empty_text, "must not be empty");
+
+impl NonEmptyString {
+    #[must_use]
+    pub(crate) fn fallback_non_empty(value: &str, default: &'static str) -> Self {
+        if value.is_empty() {
+            Self(if default.is_empty() {
+                String::from("invalid")
+            } else {
+                default.to_owned()
+            })
+        } else {
+            Self(value.to_owned())
+        }
+    }
+}
 branded_id!(Namespace, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+branded_id!(LabelKey, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+branded_id!(LabelValue, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+branded_id!(
+    ValidatorId,
+    is_validator_id,
+    "must match ^<namespace>/<name>/<version>$"
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NamespacedName {
@@ -231,6 +280,12 @@ impl NamespacedName {
 impl fmt::Display for NamespacedName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.full)
+    }
+}
+
+impl<'de> Deserialize<'de> for NamespacedName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(String::deserialize(deserializer)?).map_err(D::Error::custom)
     }
 }
 

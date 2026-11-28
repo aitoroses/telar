@@ -1,14 +1,14 @@
-use super::acks::{encode_attempt, parse_attempt};
 use super::{
-    AnswerShape, BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, FactId,
-    MessageOrigin, OpenOrigin, TrailError, check_allowed_fields, malformed, opt_str, req_data_map,
-    req_str,
+    AnswerShape, Attempt, BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, FactId,
+    MessageDelivery, MessageOrigin, OpenOrigin, TrailError, check_allowed_fields, malformed,
+    opt_str, req_data_map, req_str,
 };
 use crate::protocol::{
     BoundKey, BoundLimit, BoundName, CaseId, ClassName, DataMap, ExactJson, JsonInteger,
-    JsonNumber, MessageKindName, NonEmptyString, ProtocolName, RecordMode, RoleName, StepName,
+    JsonNumber, LabelKey, LabelValue, MessageKindName, NonEmptyString, ProtocolName, RecordMode,
+    RoleName, StepName,
 };
-use crate::seat::{SeatBinding, SeatId};
+use crate::seat::{SeatBinding, SeatId, SeatLabels};
 use core::fmt::Display;
 use std::collections::BTreeMap;
 
@@ -23,7 +23,10 @@ fn s(v: &str) -> ExactJson {
 }
 
 #[derive(Clone, Copy)]
-struct Obj<'a>(&'a BTreeMap<String, ExactJson>, &'a str);
+pub(super) struct Obj<'a>(
+    pub(super) &'a BTreeMap<String, ExactJson>,
+    pub(super) &'a str,
+);
 
 impl<'a> Obj<'a> {
     fn from(val: &'a ExactJson, kind: &'a str, what: &str) -> Result<Self, TrailError> {
@@ -125,7 +128,7 @@ pub(super) fn parse_open_origin(
             }
             Ok(OpenOrigin::AckMissed {
                 message: o.id("message", FactId::new)?,
-                attempt: parse_attempt(o.0, o.1)?,
+                attempt: parse_attempt(o)?,
             })
         }
         "child-effect" => {
@@ -156,18 +159,7 @@ pub(super) fn parse_t5a_fact(
                 seat_id: o.id("seat_id", SeatId::new)?,
             })
         }
-        "role-availability-changed" => {
-            o.allow(&["role", "available", "reason"])?;
-            let available = obj
-                .get("available")
-                .and_then(ExactJson::as_bool)
-                .ok_or_else(|| malformed(kind, "missing bool available"))?;
-            Ok(Fact::RoleAvailabilityChanged {
-                role: o.id("role", RoleName::new)?,
-                available,
-                reason: o.opt("reason", NonEmptyString::new)?,
-            })
-        }
+        "role-availability-changed" => parse_role_availability(o),
         "answer-recorded" => {
             o.allow(&["case_id", "seat_id", "role", "shape", "payload"])?;
             Ok(Fact::AnswerRecorded {
@@ -189,6 +181,8 @@ pub(super) fn parse_t5a_fact(
             })
         }
         "message-recorded" => parse_message(o),
+        "message-delivered" => parse_message_delivered(o),
+        "message-withheld" => parse_message_withheld(o),
         "case-data-recorded" => parse_case_data(o),
         "bound-limit-reached" => parse_bound_limit(o),
         "bound-resolved" => parse_bound_resolved(o),
@@ -199,8 +193,21 @@ pub(super) fn parse_t5a_fact(
     }
 }
 
+fn parse_role_availability(o: Obj<'_>) -> Result<Fact, TrailError> {
+    o.allow(&["role", "available", "reason"])?;
+    let available =
+        o.0.get("available")
+            .and_then(ExactJson::as_bool)
+            .ok_or_else(|| malformed(o.1, "missing bool available"))?;
+    Ok(Fact::RoleAvailabilityChanged {
+        role: o.id("role", RoleName::new)?,
+        available,
+        reason: o.opt("reason", NonEmptyString::new)?,
+    })
+}
+
 fn parse_seat_bound(o: Obj<'_>) -> Result<Fact, TrailError> {
-    o.allow(&["seat_id", "role", "binding"])?;
+    o.allow(&["seat_id", "role", "binding", "labels"])?;
     let b = o.obj("binding")?;
     let binding = match b.str("kind")? {
         "case" => SeatBinding::Case {
@@ -216,7 +223,25 @@ fn parse_seat_bound(o: Obj<'_>) -> Result<Fact, TrailError> {
         seat_id: o.id("seat_id", SeatId::new)?,
         role: o.id("role", RoleName::new)?,
         binding,
+        labels: parse_seat_labels(o)?,
     })
+}
+
+fn parse_seat_labels(o: Obj<'_>) -> Result<SeatLabels, TrailError> {
+    if !o.0.contains_key("labels") {
+        return Ok(SeatLabels::new());
+    }
+    let labels = o.obj("labels")?;
+    labels
+        .0
+        .keys()
+        .map(|key| {
+            Ok((
+                LabelKey::new(key).map_err(|e| malformed(o.1, e.to_string()))?,
+                labels.id(key, LabelValue::new)?,
+            ))
+        })
+        .collect()
 }
 
 fn parse_message(o: Obj<'_>) -> Result<Fact, TrailError> {
@@ -248,6 +273,39 @@ fn parse_message(o: Obj<'_>) -> Result<Fact, TrailError> {
         message_kind: o.id("message_kind", MessageKindName::new)?,
         payload: o.map("payload")?,
         rendered: o.str("rendered")?.to_owned(),
+    })
+}
+
+pub(super) fn encode_attempt(attempt: Attempt) -> ExactJson {
+    ExactJson::Number(JsonNumber::from_json_integer(
+        JsonInteger::from_i64(i64::from(attempt.get())).unwrap_or(JsonInteger::ONE),
+    ))
+}
+
+pub(super) fn parse_attempt(o: Obj<'_>) -> Result<Attempt, TrailError> {
+    o.0.get("attempt")
+        .and_then(Attempt::from_exact)
+        .ok_or_else(|| malformed(o.1, "attempt must be a positive 32-bit integer"))
+}
+
+fn parse_message_delivered(o: Obj<'_>) -> Result<Fact, TrailError> {
+    o.allow(&["case_id", "message", "seat_id", "attempt"])?;
+    Ok(Fact::MessageDelivered(MessageDelivery::from_stored(
+        o.id("case_id", CaseId::new)?,
+        o.id("message", FactId::new)?,
+        o.id("seat_id", SeatId::new)?,
+        parse_attempt(o)?,
+    )))
+}
+
+fn parse_message_withheld(o: Obj<'_>) -> Result<Fact, TrailError> {
+    o.allow(&["case_id", "message", "seat_id", "attempt", "reason"])?;
+    Ok(Fact::MessageWithheld {
+        case_id: o.id("case_id", CaseId::new)?,
+        message: o.id("message", FactId::new)?,
+        seat_id: o.id("seat_id", SeatId::new)?,
+        attempt: parse_attempt(o)?,
+        reason: o.id("reason", NonEmptyString::new)?,
     })
 }
 
@@ -360,11 +418,19 @@ pub(super) fn write_t5a_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson
         seat_id: sid,
         role: r,
         binding,
+        labels,
     } = fact
     {
         map.insert("seat_id".to_owned(), s(sid.as_str()));
         map.insert("role".to_owned(), s(r.as_str()));
         map.insert("binding".to_owned(), enc_binding(binding));
+        if !labels.is_empty() {
+            let body = labels
+                .iter()
+                .map(|(k, v)| (k.as_str().to_owned(), s(v.as_str())))
+                .collect();
+            map.insert("labels".to_owned(), ExactJson::Object(body));
+        }
         return;
     }
     if let Fact::SeatClosed { seat_id: sid } = fact {
@@ -512,5 +578,51 @@ fn write_t5a_end(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
         map.insert("child_case_id".to_owned(), s(c.as_str()));
         map.insert("protocol".to_owned(), s(pr.as_str()));
         map.insert("outcome".to_owned(), s(o.as_str()));
+        return;
+    }
+    write_delivery_fields(fact, map);
+}
+
+fn write_delivery_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
+    match fact {
+        Fact::MessageDelivered(delivery) => {
+            map.insert("case_id".to_owned(), s(delivery.case_id().as_str()));
+            map.insert("message".to_owned(), s(delivery.message().as_str()));
+            map.insert("seat_id".to_owned(), s(delivery.seat_id().as_str()));
+            map.insert("attempt".to_owned(), encode_attempt(delivery.attempt()));
+        }
+        Fact::MessageWithheld {
+            case_id,
+            message,
+            seat_id,
+            attempt,
+            reason,
+        } => {
+            map.insert("case_id".to_owned(), s(case_id.as_str()));
+            map.insert("message".to_owned(), s(message.as_str()));
+            map.insert("seat_id".to_owned(), s(seat_id.as_str()));
+            map.insert("attempt".to_owned(), encode_attempt(*attempt));
+            map.insert("reason".to_owned(), s(reason.as_str()));
+        }
+        Fact::CaseOpened { .. }
+        | Fact::ClockAdvanced { .. }
+        | Fact::MessageRead { .. }
+        | Fact::MessageAcked { .. }
+        | Fact::AckMissed { .. }
+        | Fact::SeatBound { .. }
+        | Fact::SeatClosed { .. }
+        | Fact::RoleAvailabilityChanged { .. }
+        | Fact::AnswerRecorded { .. }
+        | Fact::AuthorizationRecorded { .. }
+        | Fact::MessageRecorded { .. }
+        | Fact::CaseDataRecorded { .. }
+        | Fact::BoundLimitReached { .. }
+        | Fact::BoundResolved { .. }
+        | Fact::CheckObserved { .. }
+        | Fact::StepTaken { .. }
+        | Fact::CaseClosed { .. }
+        | Fact::CaseCancelled { .. }
+        | Fact::ChildEnded { .. }
+        | Fact::ExtensionObserved(_) => {}
     }
 }

@@ -117,6 +117,98 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_evaluator_validates_but_exits_two_unsupported() {
+        let dir = scratch("cli-computed").unwrap();
+        let mut scen = inlined_gated();
+        scen["spec"]["checks"]["release.ci-green"]["evaluator"] = json!("guild.majority");
+        let path = write_json(&dir, "computed.scenario.json", &scen);
+        telar_cmd()
+            .args(["check", "scenario", &path])
+            .assert()
+            .code(0)
+            .stdout(contains("VALID"));
+        telar_cmd()
+            .args(["scenario", "run", &path])
+            .assert()
+            .code(2)
+            .stderr(contains("UNSUPPORTED"))
+            .stderr(contains("spec.checks.release.ci-green.evaluator"))
+            .stderr(contains("check.computed"));
+    }
+
+    fn compare_gated() -> Value {
+        let num = json!({ "schema": { "kind": "number" } });
+        json!({
+            "format": "telar.scenario/1", "id": "t7a/compare-gated", "title": "a std compare check gates a step",
+            "spec": {
+                "format": "telar.spec/1", "name": "compare-gated", "governedBy": "ops",
+                "schemas": {
+                    "data": { "kind": "struct", "fields": { "score": num, "limit": num } },
+                    "cmp-args": { "kind": "struct", "fields": {
+                        "left": num, "right": num,
+                        "op": { "schema": { "kind": "enum", "values": ["eq", "ne", "lt", "le", "gt", "ge"] } }
+                    } }
+                },
+                "classes": { "ops": { "authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false } },
+                "roles": { "lead": { "view": "all" } },
+                "checks": { "gate.over": { "input": "cmp-args", "evaluator": "telar.std/compare/1" } },
+                "actions": {}, "messages": {}, "root": "gate",
+                "protocols": { "gate": {
+                    "states": ["checking", "passed"], "start": "checking", "final": ["passed"],
+                    "data": "data", "openData": "data", "children": [],
+                    "steps": [{ "name": "pass", "from": "checking", "to": "passed", "then": [],
+                        "needs": [{ "kind": "check", "check": "gate.over", "args": {
+                            "left": { "$field": "score" }, "op": { "$literal": "gt" }, "right": { "$field": "limit" }
+                        } }] }]
+                } },
+                "roster": { "seating": {}, "caps": {}, "grants": {} }
+            },
+            "world": { "clockStart": "2026-01-01T00:00:00Z" },
+            "steps": [
+                { "input": { "kind": "open", "protocol": "gate", "data": { "score": 5, "limit": 3 }, "as": "g1" },
+                  "expect": { "result": { "ok": true }, "states": { "$g1": "passed" }, "phases": { "$g1": "closed" },
+                    "trail": { "sequence": [
+                        { "kind": "check-observed", "case": "$g1", "check": "gate.over", "ok": true },
+                        { "kind": "step-taken", "case": "$g1", "from": "checking", "to": "passed" }
+                    ] } } },
+                { "input": { "kind": "open", "protocol": "gate", "data": { "score": 1, "limit": 3 } },
+                  "expect": { "result": { "ok": false, "code": "NO_DECISION" } } }
+            ]
+        })
+    }
+
+    #[test]
+    fn a_compare_gated_step_passes_and_its_trail_replays_in_a_fresh_process() {
+        let dir = scratch("cli-compare").unwrap();
+        let path = write_json(&dir, "compare.scenario.json", &compare_gated());
+        let trail = dir.join("compare.sqlite");
+        telar_cmd()
+            .args(["scenario", "run", "--trail", trail.to_str().unwrap(), &path])
+            .assert()
+            .code(0)
+            .stdout(contains("PASSED"))
+            .stdout(contains("replay ok"));
+        telar_cmd()
+            .args(["scenario", "replay", trail.to_str().unwrap()])
+            .assert()
+            .code(0)
+            .stdout(contains("REPLAY_OK"));
+        let conn = Connection::open(&trail).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER facts_no_update; \
+             UPDATE facts SET payload = replace(payload, '\"ok\":true', '\"ok\":false') \
+             WHERE kind = 'check-observed';",
+        )
+        .unwrap();
+        drop(conn);
+        telar_cmd()
+            .args(["scenario", "replay", trail.to_str().unwrap()])
+            .assert()
+            .code(1)
+            .stderr(contains("REPLAY_ERROR"));
+    }
+
+    #[test]
     fn f2_replay_rejects_missing_unrelated_and_flag_without_creating_files() {
         let dir = scratch("cli-f2").unwrap();
         let missing = dir.join("does-not-exist.sqlite");

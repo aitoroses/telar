@@ -11,7 +11,7 @@ mod tests {
     };
     use telar_core::seat::{SeatBinding, SeatId};
     use telar_core::trail::{Fact, StoredProvenance};
-    use telar_core::world::ManualClock;
+    use telar_core::world::{ManualClock, NoEvaluators};
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"t8a-mf","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"int":{"kind":"number","integer":true,"min":0},"out-open":{"kind":"struct","fields":{"project":{"schema":{"kind":"ref","schema":"str"}},"head":{"schema":{"kind":"ref","schema":"str"}}}},"out-data":{"kind":"struct","fields":{"project":{"schema":{"kind":"ref","schema":"str"}},"head":{"schema":{"kind":"ref","schema":"str"}},"seenBy":{"schema":{"kind":"enum","values":["none","check","judgment"]}},"prodReady":{"schema":{"kind":"boolean"}},"settledRungIndex":{"schema":{"kind":"ref","schema":"int"},"optional":true}}},"read-data":{"kind":"struct","fields":{"project":{"schema":{"kind":"ref","schema":"str"}},"seenBy":{"schema":{"kind":"enum","values":["none","check","judgment"]}}}},"ov-open":{"kind":"struct","fields":{"judgment":{"schema":{"kind":"ref","schema":"str"}},"reason":{"schema":{"kind":"ref","schema":"str"}}}},"ov-data":{"kind":"struct","fields":{"judgment":{"schema":{"kind":"ref","schema":"str"}},"reason":{"schema":{"kind":"ref","schema":"str"}},"settledRungIndex":{"schema":{"kind":"ref","schema":"int"}}}},"out-ans":{"kind":"union","tag":"_tag","variants":{"Spawn":{"kind":"struct","fields":{}},"Settle":{"kind":"struct","fields":{"rung":{"schema":{"kind":"ref","schema":"int"}}}},"Close":{"kind":"struct","fields":{}}}},"read-ans":{"kind":"struct","fields":{}},"ov-ans":{"kind":"struct","fields":{"ok":{"schema":{"kind":"boolean"}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"},"reader":{"view":"lineage"}},"checks":{},"actions":{},"messages":{},"root":"outcome","protocols":{"reading":{"states":["open","done"],"start":"open","final":["done"],"data":"read-data","engineManagedFields":{"seenBy":{"byField":{"field":"project","values":{"alpha":"check","beta":"judgment"}},"default":"none","allowFromParentEffect":false}},"children":[],"steps":[{"name":"ok","from":"open","to":"done","needs":[{"kind":"answer","roles":["reader"],"shape":"read-ans"}],"then":[]}]},"outcome":{"states":["working","closed"],"start":"working","final":["closed"],"data":"out-data","openData":"out-open","engineManagedFields":{"seenBy":{"byField":{"field":"project","values":{"alpha":"check","beta":"judgment"}},"default":"none","allowFromParentEffect":false},"prodReady":{"byField":{"field":"project","values":{"alpha":true}},"default":false,"allowFromParentEffect":false},"settledRungIndex":{"allowFromParentEffect":false}},"children":["reading"],"steps":[{"name":"spawn","from":"working","to":"working","bound":{"max":3,"onLimit":"lead"},"needs":[{"kind":"answer","roles":["lead"],"shape":"out-ans","variants":["Spawn"]}],"then":[{"kind":"open-child","protocol":"reading","forRole":"reader","dataMap":{"project":{"$field":"project"}}}]},{"name":"settle","from":"working","to":"closed","needs":[{"kind":"answer","roles":["lead"],"shape":"out-ans","variants":["Settle"]}],"then":[{"kind":"record-data","mode":"set","targetField":"settledRungIndex","fromAnswerField":"rung"}]},{"name":"close","from":"working","to":"closed","needs":[{"kind":"answer","roles":["lead"],"shape":"out-ans","variants":["Close"]}],"then":[]}]},"override":{"states":["open","done"],"start":"open","final":["done"],"data":"ov-data","openData":"ov-open","predecessorField":"judgment","predecessorProtocol":"outcome","engineManagedFields":{"settledRungIndex":{"fromPredecessor":"settledRungIndex","allowFromParentEffect":false}},"children":[],"steps":[{"name":"finish","from":"open","to":"done","needs":[{"kind":"answer","roles":["lead"],"shape":"ov-ans"}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
@@ -38,6 +38,7 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         let lead = eng
@@ -150,7 +151,8 @@ mod tests {
         );
 
         let child = first_opened(
-            &eng.submit_answer(&alpha, &lead, data(&[("_tag", json!("Spawn"))]))
+            &eng.admit_answer(&alpha, &lead, &data(&[("_tag", json!("Spawn"))]))
+                .and_then(|admitted| eng.submit_answer(&lead, admitted))
                 .unwrap(),
         );
         assert_eq!(
@@ -217,7 +219,9 @@ mod tests {
         let (mut eng, lead) = new_engine();
         let pred = open_outcome(&mut eng, "alpha");
         let settle = data(&[("_tag", json!("Settle")), ("rung", json!(2))]);
-        eng.submit_answer(&pred, &lead, settle).unwrap();
+        eng.admit_answer(&pred, &lead, &settle)
+            .and_then(|admitted| eng.submit_answer(&lead, admitted))
+            .unwrap();
         let ov_p = ProtocolName::new("override").unwrap();
         let ov = eng.open_case(&ov_p, ov_data(&pred, "ok")).unwrap().case_id;
         let two = parse_exact_json("2").unwrap();
@@ -257,12 +261,16 @@ mod tests {
             .bind_seat(RoleName::new("reader").unwrap(), sb)
             .unwrap()
             .seat_id;
-        eng.submit_answer(&wrong, &reader, DataMap::new()).unwrap();
+        eng.admit_answer(&wrong, &reader, &DataMap::new())
+            .and_then(|admitted| eng.submit_answer(&reader, admitted))
+            .unwrap();
         let e2 = eng.open_case(&ov, ov_data(&wrong, "w")).unwrap_err();
         assert_eq!(e2.code(), "PREDECESSOR_PROTOCOL_MISMATCH");
         let no_rung = open_outcome(&mut eng, "alpha");
         let close = data(&[("_tag", json!("Close"))]);
-        eng.submit_answer(&no_rung, &lead, close).unwrap();
+        eng.admit_answer(&no_rung, &lead, &close)
+            .and_then(|admitted| eng.submit_answer(&lead, admitted))
+            .unwrap();
         let e3 = eng.open_case(&ov, ov_data(&no_rung, "m")).unwrap_err();
         assert_eq!(e3.code(), "PREDECESSOR_FIELD_MISSING");
     }
@@ -287,7 +295,8 @@ mod tests {
                 ("_tag", json!("Launch")),
                 ("judgment", json!(pred.as_str())),
             ]);
-            eng.submit_answer(&launcher, &lead, payload)
+            eng.admit_answer(&launcher, &lead, &payload)
+                .and_then(|admitted| eng.submit_answer(&lead, admitted))
                 .unwrap_err()
                 .code()
         };
@@ -305,10 +314,13 @@ mod tests {
             .bind_seat(RoleName::new("reader").unwrap(), sb)
             .unwrap()
             .seat_id;
-        eng.submit_answer(&wrong, &reader, DataMap::new()).unwrap();
+        eng.admit_answer(&wrong, &reader, &DataMap::new())
+            .and_then(|admitted| eng.submit_answer(&reader, admitted))
+            .unwrap();
         assert_eq!(launch(&mut eng, &wrong), "PREDECESSOR_PROTOCOL_MISMATCH");
         let no_rung = open_outcome(&mut eng, "alpha");
-        eng.submit_answer(&no_rung, &lead, data(&[("_tag", json!("Close"))]))
+        eng.admit_answer(&no_rung, &lead, &data(&[("_tag", json!("Close"))]))
+            .and_then(|admitted| eng.submit_answer(&lead, admitted))
             .unwrap();
         assert_eq!(launch(&mut eng, &no_rung), "PREDECESSOR_FIELD_MISSING");
         replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();

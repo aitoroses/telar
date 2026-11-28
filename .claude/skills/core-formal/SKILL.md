@@ -5,8 +5,9 @@ description: Exhaustively checks telar-core's engine promises (live and replay a
 
 # telar-core formal checks
 
-Two checks run the real code, not a model of it:
+Three checks run the real code, not a model of it:
 - `crates/telar-core/tests/explore.rs` is a bounded model check of `Engine`. telar-core is pure and synchronous (rule A2), so every interleaving is a sequence of calls. A breadth-first search runs every sequence of calls from a fixed set up to a depth, merges states that look the same, and checks every property after every call, so the first failure is a shortest counterexample.
+- `crates/telar-core/tests/explore_decisions.rs` runs every input of two small computed-check specs live, forges each trail live writes (another open value, a flipped plugin answer, a dropped check, a swapped step) and replays every forgery.
 - `crates/telar-core/tests/number_rule.rs` is a proptest of the exact-JSON reader. It compares the reader against an oracle written independently from Rust's float parsing and formatting. The seed is fixed, so every run checks the same 4,096 cases per property.
 
 ## Properties
@@ -21,6 +22,8 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 | E4 | No call fails with `STORE_ERROR`, `REPLAY_ERROR` or `STEP_LOOP_LIMIT`. | The engine staged a fact its own reducer refuses, so the user gets an internal error instead of a refusal. |
 | E5 | No case is closed or cancelled while a descendant is open, and no case rests in `FinalPendingEffects` between calls. | A parent ends with live children, or a batch ends half done. |
 | E6 | When a case owes a bound debt, both `Hold` and `Abort` from the owing role are accepted, `Hold` clears the debt and locks the bound so it never reaches its limit again on that case, and `Abort` cancels the case and all its descendants. | A bounded case gets stuck with a debt nobody can pay. |
+| E7 | Replay accepts a trail exactly when live writes it, over every open value and plugin answer of the two specs in `explore_decisions.rs` and every forgery of their trails. | Replay accepts a trail live could never write, such as an exit taken where two hold, a blocked exit whose check is false, or two answers to one plugin evaluation. |
+| E8 | The explored spec declares `hooks.send` with a gate that denies some messages. Every message to an eligible seat records its hook observation and then `message-delivered` or `message-withheld` in the same batch, and the explorer reaches both outcomes. | A denied or delivered message leaves no fact, so replay and the seat disagree about what was sent. |
 | N1 | A JSON number is admitted exactly when its decimal value equals the canonical (RFC 8785) form of the double it denotes. | The engine checks one value and stores or hashes another (telar#45, F2). |
 | N2 | Every finite double is admitted in canonical form, also with trailing zeros, and parses back to the same double. The same digits plus `…00000000000000000001` are refused. Every ±2^k and its two neighbours read back from their RFC 8785 text. | Valid numbers are refused, or near-miss numbers get in. |
 | N3 | An admitted number written by `ExactJson::to_json_string`, and the canonical text that is hashed, both read back to the same decimal. | A trail or spec hash cannot be read back. |
@@ -29,7 +32,7 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 
 - `just test` runs the explorer to depth 3 (232 states, under 2 s) and the number properties.
 - `just formal` runs everything, with the explorer at depth 6 in release mode. That is 18,456 states, about 207,000 calls and 45,000 replays, in 8–11 s on 10 cores.
-- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 2 minutes for 13 patches.
+- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 2 minutes for 14 patches.
 
 Run `just formal` on every change to the covered files, and `just formal-mutants` after you change a check or when a patch stops applying.
 
@@ -78,6 +81,7 @@ Last confirmed at telar commit `76408eb`: these checks describe this code as it 
 | Check | Code it covers |
 |---|---|
 | E1–E6 | `crates/telar-core/src/case/lib/engine.rs` (`begin_batch`, `stage`, `commit_batch`, `stage_cascading_cancel`, `collect_cancel_order`, `close_case_and_notify`, `advance_ready_steps`, `cancel_case`, `set_role_availability`), `engine_ops.rs` (`run_submit_answer`, `handle_pending_bound_answer`, `check_step_bound`), `mod.rs` (`WorldReducer`, `apply_entry_to_table`, `verify_table_batch_complete`, `apply_case_closed`, `apply_case_cancelled`, `replay_from_store`, `check_and_verify_batches`), `reducer.rs`, `steps.rs`, `queries.rs`, `effects.rs`; `crates/telar-core/src/trail/lib/` (`StoredEntry::check`, the fact codec) |
+| E7 | `crates/telar-core/src/case/lib/computed.rs` (`select_step`, `recorded_answers`, `RecordedPlugins`), `steps.rs` (`verify_step_decision`), `mod.rs` (`verify_no_step_left`, `apply_check_observed`, `replay_from_store_with`), `engine.rs` (`stage_stays`) |
 | N1–N3 | `crates/telar-core/src/protocol/lib/jcs.rs` (`Cursor::parse_number`, `build_json_number`, `round_trips_canonical`, `JsonNumber::parse`, `ExactJson::to_json_string`, `ExactJson::to_value`, `canonicalize_json`) |
 
 To see whether the checks need another look, list the commits that changed covered code since the sync commit:

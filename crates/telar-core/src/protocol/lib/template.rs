@@ -1,5 +1,6 @@
+use super::ids::{SchemaName, ValidatorId};
 use super::jcs::{ExactJson, canonicalize_json};
-use super::schema::{DataMap, FieldSchema};
+use super::schema::{DataMap, FieldSchema, TypeSchema, TypeSchemaKind, ValidatorRegistry};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,18 +68,130 @@ impl ParsedTemplate {
         for part in &self.parts {
             match part {
                 TemplatePart::Literal(lit) => out.push_str(lit),
-                TemplatePart::Placeholder(f) => match payload.get(f) {
-                    None => return Err(format!("missing field {f:?}")),
-                    Some(ExactJson::String(s)) => out.push_str(s),
-                    Some(ExactJson::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
-                    Some(v) => {
-                        out.push_str(&canonicalize_json(&v.to_value()).map_err(|e| e.to_string())?);
-                    }
-                },
+                TemplatePart::Placeholder(f) => {
+                    let val = payload
+                        .get(f)
+                        .ok_or_else(|| format!("missing field {f:?}"))?;
+                    push_default_value(&mut out, val)?;
+                }
             }
         }
         Ok(out)
     }
+
+    pub fn render_with_validators(
+        &self,
+        payload: &DataMap,
+        payload_schema: &SchemaName,
+        schemas: &BTreeMap<SchemaName, TypeSchema>,
+        validators: &ValidatorRegistry,
+    ) -> Result<String, String> {
+        let env = RenderEnv {
+            payload,
+            fields: resolve_struct_fields(payload_schema, schemas),
+            schemas,
+            validators,
+        };
+        let mut out = String::new();
+        for part in &self.parts {
+            match part {
+                TemplatePart::Literal(lit) => out.push_str(lit),
+                TemplatePart::Placeholder(f) => push_placeholder(&mut out, f, env)?,
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RenderEnv<'a> {
+    payload: &'a DataMap,
+    fields: Option<&'a BTreeMap<String, FieldSchema>>,
+    schemas: &'a BTreeMap<SchemaName, TypeSchema>,
+    validators: &'a ValidatorRegistry,
+}
+
+fn push_placeholder(out: &mut String, field_name: &str, env: RenderEnv<'_>) -> Result<(), String> {
+    let val = env
+        .payload
+        .get(field_name)
+        .ok_or_else(|| format!("missing field {field_name:?}"))?;
+    let field_schema = env.fields.and_then(|map| map.get(field_name));
+    if let Some(rendered) = render_via_validator(field_schema, val, env.schemas, env.validators) {
+        out.push_str(&rendered);
+        return Ok(());
+    }
+    push_default_value(out, val)
+}
+
+fn resolve_struct_fields<'a>(
+    name: &SchemaName,
+    schemas: &'a BTreeMap<SchemaName, TypeSchema>,
+) -> Option<&'a BTreeMap<String, FieldSchema>> {
+    let mut schema = schemas.get(name)?;
+    let max_hops = schemas.len().saturating_add(1);
+    for _ in 0..max_hops {
+        match &schema.kind {
+            TypeSchemaKind::Ref(target) => {
+                schema = schemas.get(target)?;
+            }
+            TypeSchemaKind::Struct { fields, .. } => return Some(fields),
+            TypeSchemaKind::String { .. }
+            | TypeSchemaKind::Number { .. }
+            | TypeSchemaKind::Boolean { .. }
+            | TypeSchemaKind::Literal(_)
+            | TypeSchemaKind::Enum { .. }
+            | TypeSchemaKind::Array { .. }
+            | TypeSchemaKind::Union { .. } => return None,
+        }
+    }
+    None
+}
+
+fn render_via_validator(
+    field: Option<&FieldSchema>,
+    val: &ExactJson,
+    schemas: &BTreeMap<SchemaName, TypeSchema>,
+    validators: &ValidatorRegistry,
+) -> Option<String> {
+    let field_schema = field?;
+    let vid = resolve_validator(&field_schema.schema, schemas)?;
+    validators.get(vid.as_str())?.render_text(val)
+}
+
+fn resolve_validator<'a>(
+    mut schema: &'a TypeSchema,
+    schemas: &'a BTreeMap<SchemaName, TypeSchema>,
+) -> Option<&'a ValidatorId> {
+    let max_hops = schemas.len().saturating_add(1);
+    for _ in 0..max_hops {
+        match &schema.kind {
+            TypeSchemaKind::Ref(target) => {
+                schema = schemas.get(target)?;
+            }
+            TypeSchemaKind::Struct { validator, .. } | TypeSchemaKind::String { validator, .. } => {
+                return validator.as_ref();
+            }
+            TypeSchemaKind::Number { .. }
+            | TypeSchemaKind::Boolean { .. }
+            | TypeSchemaKind::Literal(_)
+            | TypeSchemaKind::Enum { .. }
+            | TypeSchemaKind::Array { .. }
+            | TypeSchemaKind::Union { .. } => return None,
+        }
+    }
+    None
+}
+
+fn push_default_value(out: &mut String, val: &ExactJson) -> Result<(), String> {
+    match val {
+        ExactJson::String(s) => out.push_str(s),
+        ExactJson::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        ExactJson::Null | ExactJson::Number(_) | ExactJson::Array(_) | ExactJson::Object(_) => {
+            out.push_str(&canonicalize_json(&val.to_value()).map_err(|e| e.to_string())?);
+        }
+    }
+    Ok(())
 }
 
 fn push_lit(s: &str, parts: &mut Vec<TemplatePart>) -> Result<(), String> {

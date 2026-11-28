@@ -7,7 +7,7 @@ mod tests {
         DataMap, InstallationSpec, ProtocolName, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::trail::StoredProvenance;
-    use telar_core::world::ManualClock;
+    use telar_core::world::{ManualClock, NoEvaluators};
 
     const SPEC: &str = include_str!("fixtures/t9a-acks.spec.json");
 
@@ -150,6 +150,7 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         eng.open_case(&ProtocolName::new("work").unwrap(), DataMap::new())

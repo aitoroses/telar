@@ -1,24 +1,37 @@
+mod draft;
 mod plugins;
 
+use self::draft::{
+    DraftArgs, DraftFileArgs, cmd_answer, cmd_check_draft, cmd_draft, parse_draft_args,
+    parse_draft_file_args,
+};
 use self::plugins::{PluginArgParser, PluginSpec, mint_process_power};
 use core::slice;
 use std::env;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
-use telar_core::case::replay_from_store;
+use telar_core::case::replay_from_store_with;
 use telar_core::protocol::ValidatorRegistry;
-use telar_core::world::{GrantIssuer, PowerKind};
+use telar_core::world::{EvaluatorRegistry, GrantIssuer, PowerKind};
 use telar_powers::files::FilesPower;
 use telar_powers::process::ExitCode;
 use telar_scenario::loader::{ValidationIssue, load_scenario};
 use telar_scenario::plugin::PluginSet;
-use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
-use telar_std::register_validators;
+use telar_scenario::runner::{
+    RunOptions, ScenarioOutcome, admit_check_literals, run_loaded_scenario,
+};
+use telar_std::{register_evaluators, register_validators};
 use telar_store::sqlite::SqliteTrailStore;
 
-fn default_validators() -> ValidatorRegistry {
+pub(super) fn default_validators() -> ValidatorRegistry {
     let mut registry = ValidatorRegistry::new();
     register_validators(&mut registry);
+    registry
+}
+
+fn default_evaluators() -> EvaluatorRegistry {
+    let mut registry = EvaluatorRegistry::new();
+    register_evaluators(&mut registry);
     registry
 }
 
@@ -42,11 +55,14 @@ enum Command {
     ScenarioReplay {
         trail_path: String,
     },
+    Draft(DraftArgs),
+    CheckDraft(DraftFileArgs),
+    Answer(DraftFileArgs),
 }
 
-struct Streams<'a, O: Write, E: Write> {
-    out: &'a mut O,
-    err: &'a mut E,
+pub(super) struct Streams<'a, O: Write, E: Write> {
+    pub(super) out: &'a mut O,
+    pub(super) err: &'a mut E,
 }
 
 struct ExpandedScenario {
@@ -76,6 +92,9 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
             &mut streams,
         ),
         Ok(Command::ScenarioReplay { trail_path }) => cmd_replay(&trail_path, &mut streams),
+        Ok(Command::Draft(draft_args)) => cmd_draft(&draft_args, &mut streams),
+        Ok(Command::CheckDraft(file_args)) => cmd_check_draft(&file_args, &mut streams),
+        Ok(Command::Answer(file_args)) => cmd_answer(&file_args, &mut streams),
         Err(msg) => {
             writeln!(streams.err, "error: {msg}")?;
             Ok(ExitCode::from(1))
@@ -91,10 +110,18 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     }
     match (first, second) {
         (Some("check"), Some("scenario")) => parse_check_args(args.get(2..).unwrap_or_default()),
+        (Some("check"), _) => parse_draft_file_args(args.get(1..).unwrap_or_default(), "check")
+            .map(Command::CheckDraft),
+        (Some("draft"), _) => {
+            parse_draft_args(args.get(1..).unwrap_or_default()).map(Command::Draft)
+        }
+        (Some("answer"), _) => {
+            parse_draft_file_args(args.get(1..).unwrap_or_default(), "answer").map(Command::Answer)
+        }
         (Some("scenario"), Some("run")) => parse_run_args(args.get(2..).unwrap_or_default()),
         (Some("scenario"), Some("replay")) => parse_replay_args(args.get(2..).unwrap_or_default()),
         _ => Err(String::from(
-            "usage: telar <--version | check scenario <paths...> | scenario run [--plugin <ns> --exec <bin> [--arg <v>...]] [--allow-unsupported] [--trail <path>] [--] <paths...> | scenario replay <trail.sqlite>>",
+            "usage: telar <--version | draft ... | check <file | scenario ...> | answer ... | scenario run ... | scenario replay <trail.sqlite>>",
         )),
     }
 }
@@ -176,7 +203,10 @@ fn parse_run_args(rest: &[String]) -> Result<Command, String> {
     })
 }
 
-fn req_flag_val<'a>(iter: &mut slice::Iter<'a, String>, flag: &str) -> Result<&'a str, String> {
+pub(super) fn req_flag_val<'a>(
+    iter: &mut slice::Iter<'a, String>,
+    flag: &str,
+) -> Result<&'a str, String> {
     iter.next()
         .map(String::as_str)
         .ok_or_else(|| format!("{flag} requires a value"))
@@ -195,7 +225,15 @@ fn cmd_check<O: Write, E: Write>(
     };
     let mut invalid = false;
     for item in &expanded {
-        match load_scenario(&item.files, &item.rel) {
+        let admitted = load_scenario(&item.files, &item.rel).and_then(|loaded| {
+            let issues = admit_check_literals(loaded.spec.cases(), &default_evaluators());
+            if issues.is_empty() {
+                Ok(loaded)
+            } else {
+                Err(issues)
+            }
+        });
+        match admitted {
             Ok(loaded) => {
                 writeln!(
                     streams.out,
@@ -269,7 +307,7 @@ fn run_one_item<O: Write, E: Write>(
     item: &ExpandedScenario,
     policy: UnsupportedPolicy,
     trail: Option<&str>,
-    plugins: Option<&PluginSet<'_>>,
+    plugins: Option<&PluginSet>,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<u8> {
     let loaded = match load_scenario(&item.files, &item.rel) {
@@ -279,7 +317,9 @@ fn run_one_item<O: Write, E: Write>(
             return Ok(1);
         }
     };
-    let base_opts = RunOptions::in_memory(default_validators()).with_plugins(plugins);
+    let base_opts = RunOptions::in_memory(default_validators())
+        .with_evaluators(default_evaluators())
+        .with_plugins(plugins);
     let outcome = if let Some(trail_path) = trail {
         match grant_for_path(trail_path) {
             Ok((files, rel)) => run_loaded_scenario(&loaded, base_opts.with_trail(&files, &rel)),
@@ -386,7 +426,7 @@ fn cmd_replay<O: Write, E: Write>(
             return Ok(ExitCode::from(1));
         }
     };
-    match replay_from_store(&store, &default_validators()) {
+    match replay_from_store_with(&store, &default_validators(), &mut default_evaluators()) {
         Ok(world) => {
             writeln!(
                 streams.out,
@@ -430,7 +470,7 @@ fn expand_cli_paths(paths: &[String]) -> Result<Vec<ExpandedScenario>, String> {
     Ok(out)
 }
 
-fn grant_for_path(raw_path: &str) -> Result<(FilesPower, String), String> {
+pub(super) fn grant_for_path(raw_path: &str) -> Result<(FilesPower, String), String> {
     let cwd =
         env::current_dir().map_err(|err| format!("failed to resolve working directory: {err}"))?;
     let path = Path::new(raw_path);

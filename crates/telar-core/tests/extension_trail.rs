@@ -12,7 +12,7 @@ mod tests {
         InputDigest, Seq, StepIndex, StoreError, StoredEntry, StoredProvenance, StoredSpecArtifact,
         TrailError, TrailStore,
     };
-    use telar_core::world::{AllowedCommand, ManualClock, TimestampMs};
+    use telar_core::world::{AllowedCommand, ManualClock, NoEvaluators, TimestampMs};
 
     const GATED_SPEC_JSON: &str =
         include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
@@ -202,6 +202,7 @@ mod tests {
             MemStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         let obs = sample_observation(0);

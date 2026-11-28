@@ -181,6 +181,12 @@
         }
       ]
     },
+    "seatLabels": {
+      "description": "Labels the seat carries, each admitted by roles[role].seatLabels in the spec.",
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z][a-z0-9-]*$" },
+      "additionalProperties": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+    },
     "bindSeatInput": {
       "description": "Trusted host/scenario-driver control input binding an authenticated seat with explicit case, scope, or installation-wide ('all') authority.",
       "oneOf": [
@@ -193,7 +199,8 @@
             "binding": { "const": "case" },
             "role": { "type": "string", "minLength": 1 },
             "case": { "type": "string", "minLength": 1 },
-            "as": { "type": "string", "minLength": 1 }
+            "as": { "type": "string", "minLength": 1 },
+            "labels": { "$ref": "#/$defs/seatLabels" }
           }
         },
         {
@@ -205,7 +212,8 @@
             "binding": { "const": "scope" },
             "role": { "type": "string", "minLength": 1 },
             "scope": { "type": "string", "minLength": 1 },
-            "as": { "type": "string", "minLength": 1 }
+            "as": { "type": "string", "minLength": 1 },
+            "labels": { "$ref": "#/$defs/seatLabels" }
           }
         },
         {
@@ -216,7 +224,8 @@
             "kind": { "const": "bind-seat" },
             "binding": { "const": "all" },
             "role": { "type": "string", "minLength": 1 },
-            "as": { "type": "string", "minLength": 1 }
+            "as": { "type": "string", "minLength": 1 },
+            "labels": { "$ref": "#/$defs/seatLabels" }
           }
         }
       ]
@@ -417,7 +426,28 @@
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
         },
-        "reason": { "$ref": "#/$defs/debtReason" }
+        "reason": { "$ref": "#/$defs/debtReason" },
+        "instructions": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "fields": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path"],
+                "properties": {
+                  "path": { "type": "string" },
+                  "description": { "type": "string", "minLength": 1 },
+                  "kind": { "type": "string", "minLength": 1 },
+                  "required": { "type": "boolean" },
+                  "audience": { "enum": ["person", "agent"] }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "viewExpect": {
@@ -509,7 +539,20 @@
           "properties": {
             "ok": { "type": "boolean" },
             "code": { "type": "string", "minLength": 1 },
-            "reasonContains": { "type": "string" }
+            "reasonContains": { "type": "string" },
+            "fields": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "code"],
+                "properties": {
+                  "path": { "type": "string" },
+                  "code": { "type": "string", "minLength": 1 },
+                  "fix": { "type": "string", "minLength": 1 }
+                }
+              }
+            }
           }
         },
         "states": {

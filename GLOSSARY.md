@@ -37,14 +37,15 @@ Every loop passes a bound, so every case can end.
 installations.
 
 **Seat** — a credential to answer for a role on a case. Whoever holds it answers: a person, an agent
-or a program; telar does not tell them apart.
+or a program; telar does not tell them apart. A seat can carry labels its role declares, and an
+answer need can require one ([ADR 0029](docs/adr/0029-a-seat-label-is-a-source-of-authority.md)).
 _Avoid_: thread, session, turn.
 
 **View** — what a seat sees of the trail. A blind reader's view is its own case and its parent.
 
 **Effect** — what a step makes happen: a check or an action.
 
-**Check** — an effect that reads the world and gives evidence, such as "CI is green on this head".
+**Check** — an effect that reads the world and gives evidence, such as "CI is green on this head". A check is observed from the world, or computed by an evaluator the spec names ([ADR 0028](docs/adr/0028-a-check-is-observed-from-the-world-or-computed-by-a-named-evaluator.md)).
 
 **Action** — an effect that changes the world, such as opening a draft PR. Each action has a class,
 and says how it is reverted when its case is cancelled and released when its case ends.

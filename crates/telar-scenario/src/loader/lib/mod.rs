@@ -2,10 +2,10 @@ mod steps;
 mod types;
 
 pub use self::types::{
-    AwaitedCheckExpect, CountExpect, DebtExpect, LoadedScenario, ResultExpect, ScenarioInput,
-    ScenarioSeatBinding, ScenarioStep, ScenarioWorld, ScriptedSeatReply, SeatDebtExpect, StepBind,
-    StepExpect, TrailExpect, TrailScope, UnsupportedNotice, ValidationIssue, ViewExpect,
-    WorldExpect,
+    AwaitedCheckExpect, CountExpect, DebtExpect, FieldProblemExpect, InstructionFieldExpect,
+    InstructionsExpect, LoadedScenario, ResultExpect, ScenarioInput, ScenarioSeatBinding,
+    ScenarioStep, ScenarioWorld, ScriptedSeatReply, SeatDebtExpect, StepBind, StepExpect,
+    TrailExpect, TrailScope, UnsupportedNotice, ValidationIssue, ViewExpect, WorldExpect,
 };
 
 use self::steps::{extract_data_map, join, parse_steps};

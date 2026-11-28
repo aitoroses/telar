@@ -1,4 +1,5 @@
-use super::{Attempt, Fact, FactId, TrailError, check_allowed_fields, malformed, req_str};
+use super::codec::{Obj as Fields, encode_attempt, parse_attempt};
+use super::{Fact, FactId, TrailError, check_allowed_fields, malformed, req_str};
 use crate::protocol::{CaseId, ExactJson, JsonInteger, JsonNumber, RoleName};
 use crate::seat::SeatId;
 use core::fmt::Display;
@@ -45,16 +46,6 @@ fn id<'a, T, E: Display>(
     f: impl FnOnce(&'a str) -> Result<T, E>,
 ) -> Result<T, TrailError> {
     f(req_str(obj, key, kind)?).map_err(|e| malformed(kind, e.to_string()))
-}
-
-pub(super) fn parse_attempt(obj: &Obj, kind: &str) -> Result<Attempt, TrailError> {
-    obj.get("attempt")
-        .and_then(Attempt::from_exact)
-        .ok_or_else(|| malformed(kind, "attempt must be a positive integer"))
-}
-
-pub(super) fn encode_attempt(attempt: Attempt) -> ExactJson {
-    int(JsonInteger::from_i64(i64::from(attempt.get())).unwrap_or(JsonInteger::ONE))
 }
 
 pub(super) fn parse_ack_fact(kind: &str, obj: &Obj) -> Option<Result<Fact, TrailError>> {
@@ -114,7 +105,7 @@ fn parse_missed(obj: &Obj) -> Result<Fact, TrailError> {
     Ok(Fact::AckMissed {
         case_id: id(obj, "case_id", KIND, CaseId::new)?,
         message: id(obj, "message", KIND, FactId::new)?,
-        attempt: parse_attempt(obj, KIND)?,
+        attempt: parse_attempt(Fields(obj, KIND))?,
         action,
     })
 }

@@ -11,7 +11,7 @@ mod tests {
     };
     use telar_core::seat::{SeatBinding, SeatId};
     use telar_core::trail::{AnswerShape, Fact, StoredProvenance};
-    use telar_core::world::ManualClock;
+    use telar_core::world::{ManualClock, NoEvaluators};
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"t8a-cb","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"parent-data":{"kind":"struct","fields":{"head":{"schema":{"kind":"ref","schema":"str"}}}},"reading-data":{"kind":"struct","fields":{"head":{"schema":{"kind":"ref","schema":"str"}}}},"parent-ans":{"kind":"union","tag":"_tag","variants":{"StartRound":{"kind":"struct","fields":{"head":{"schema":{"kind":"ref","schema":"str"}}}},"Reopen":{"kind":"struct","fields":{"head":{"schema":{"kind":"ref","schema":"str"}}}},"LoopEscalation":{"kind":"struct","fields":{"note":{"schema":{"kind":"ref","schema":"str"}}}},"Ping":{"kind":"struct","fields":{}},"Merge":{"kind":"struct","fields":{}}}},"reading-ans":{"kind":"union","tag":"_tag","variants":{"Ready":{"kind":"struct","fields":{}},"Reopen":{"kind":"struct","fields":{}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"},"reader":{"view":"lineage"}},"checks":{},"actions":{},"messages":{},"root":"outcome","protocols":{"reading":{"states":["open","ready","reopen"],"start":"open","final":["ready","reopen"],"data":"reading-data","children":[],"steps":[{"name":"mark-ready","from":"open","to":"ready","needs":[{"kind":"answer","roles":["reader"],"shape":"reading-ans","variants":["Ready"]}],"then":[]},{"name":"mark-reopen","from":"open","to":"reopen","needs":[{"kind":"answer","roles":["reader"],"shape":"reading-ans","variants":["Reopen"]}],"then":[]}]},"outcome":{"states":["working","escalated","merged"],"start":"working","final":["escalated","merged"],"data":"parent-data","children":["reading"],"steps":[{"name":"start-round","from":"working","to":"working","bound":{"max":5,"onLimit":"lead"},"needs":[{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["StartRound"]}],"then":[{"kind":"record-data","mode":"set","targetField":"head","fromAnswerField":"head"},{"kind":"open-child","protocol":"reading","forRole":"reader","dataMap":{"head":{"$answer":"head"}}},{"kind":"open-child","protocol":"reading","forRole":"reader","dataMap":{"head":{"$answer":"head"}}}]},{"name":"reopen","from":"working","to":"working","bound":{"max":2,"onLimit":"lead"},"needs":[{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["Reopen"]}],"then":[{"kind":"record-data","mode":"set","targetField":"head","fromAnswerField":"head"}]},{"name":"loop-escalation","from":"working","to":"escalated","needs":[{"kind":"bound-reached","step":"reopen"},{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["LoopEscalation"]}],"then":[]},{"name":"ping","from":"working","to":"working","bound":{"max":1,"onLimit":"lead"},"needs":[{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["Ping"]}],"then":[]},{"name":"merge","from":"working","to":"merged","needs":[{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["Merge"]},{"kind":"children","protocol":"reading","condition":"ended-in","state":"ready","where":{"childField":"head","parentField":"head"},"allowEmpty":false}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
@@ -38,6 +38,7 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
         )
         .unwrap();
         let lead = eng
@@ -62,7 +63,8 @@ mod tests {
         seat: &SeatId,
         pairs: &[(&str, Value)],
     ) -> Result<Vec<Entry>, EngineError> {
-        eng.submit_answer(cid, seat, data(pairs))
+        eng.admit_answer(cid, seat, &data(pairs))
+            .and_then(|admitted| eng.submit_answer(seat, admitted))
     }
 
     fn reopen(
@@ -106,6 +108,8 @@ mod tests {
                 | Fact::CaseCancelled { .. }
                 | Fact::ChildEnded { .. }
                 | Fact::ExtensionObserved(_)
+                | Fact::MessageDelivered(_)
+                | Fact::MessageWithheld { .. }
                 | Fact::ClockAdvanced { .. }
                 | Fact::MessageRead { .. }
                 | Fact::MessageAcked { .. }
@@ -190,7 +194,7 @@ mod tests {
         let cid = open_outcome(&mut eng, "h0");
         let has_esc = |e: &Eng| {
             e.debts(&cid).iter().any(|d| {
-                d.variants
+                d.variants()
                     .as_ref()
                     .is_some_and(|vs| vs.iter().any(|v| v == "LoopEscalation"))
             })
@@ -234,8 +238,8 @@ mod tests {
         );
         let live_debts = eng.debts(&cid);
         assert_eq!(live_debts.len(), 1);
-        assert!(!live_debts[0].shape.is_bound_resolution());
-        let vars = live_debts[0].variants.as_ref().unwrap();
+        assert!(!live_debts[0].shape().is_bound_resolution());
+        let vars = live_debts[0].variants().unwrap();
         assert!(vars.iter().any(|v| v == "LoopEscalation") && !vars.iter().any(|v| v == "Reopen"));
         let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
         assert_eq!(replayed.debts(&cid), live_debts.as_slice());
@@ -255,8 +259,8 @@ mod tests {
         let over = ans(&mut eng, &unlinked, &lead, &[("_tag", json!("Ping"))]);
         assert!(matches!(over, Err(EngineError::BoundReached { .. })));
         assert_eq!(
-            eng.debts(&unlinked)[0].shape,
-            AnswerShape::bound_resolution()
+            eng.debts(&unlinked)[0].shape(),
+            &AnswerShape::bound_resolution()
         );
         replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
     }
@@ -290,11 +294,11 @@ mod tests {
         let lead_debt = eng
             .debts(&cid)
             .into_iter()
-            .find(|d| d.role.as_str() == "lead")
+            .find(|d| d.role().as_str() == "lead")
             .unwrap();
         assert!(
             lead_debt
-                .variants
+                .variants()
                 .unwrap()
                 .iter()
                 .any(|v| v == "LoopEscalation")
@@ -372,7 +376,7 @@ mod tests {
         assert_eq!(replayed.cases()[&cid].phase(), CasePhase::Open);
         let debts = replayed.debts(&cid);
         assert_eq!(debts.len(), 1);
-        assert!(!debts[0].shape.is_bound_resolution());
+        assert!(!debts[0].shape().is_bound_resolution());
     }
 
     #[test]
@@ -391,7 +395,7 @@ mod tests {
             reopen(&mut eng, &cid, &lead, h).unwrap();
         }
         reopen(&mut eng, &cid, &lead, "h3").unwrap_err();
-        assert_eq!(eng.debts(&cid)[0].shape, AnswerShape::bound_resolution());
+        assert_eq!(eng.debts(&cid)[0].shape(), &AnswerShape::bound_resolution());
         let hold = [("_tag", json!("Hold")), ("rationale", json!("stuck"))];
         ans(&mut eng, &cid, &lead, &hold).unwrap();
         replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
@@ -417,5 +421,14 @@ mod tests {
             errs.iter()
                 .any(|e| e.path == "protocols.outcome.steps[2].needs[0]")
         );
+    }
+
+    #[test]
+    fn pre_t6a_message_trail_replays_as_it_did() {
+        let store = fixture_store(include_str!("fixtures/t6a-pre-delivery-message-trail.json"));
+        let replayed = replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.entries().len(), 4);
+        let cid = CaseId::new("c-000001").unwrap();
+        assert_eq!(replayed.cases()[&cid].phase(), CasePhase::Open);
     }
 }

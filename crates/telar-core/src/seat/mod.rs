@@ -1,7 +1,7 @@
 mod lib;
 
 pub use self::lib::{
-    ActiveSeat, EligibleSeat, SeatBinding, SeatError, SeatId, SeatPhase, SeatRecord, SeatView,
-    ValidatedSeatBinding, ViewCaseNode, ViewKind, ViewPolicy, compute_seat_view,
+    ActiveSeat, EligibleSeat, SeatBinding, SeatError, SeatId, SeatLabels, SeatPhase, SeatRecord,
+    SeatView, ValidatedSeatBinding, ViewCaseNode, ViewKind, ViewPolicy, compute_seat_view,
     seat_eligible_for_case,
 };

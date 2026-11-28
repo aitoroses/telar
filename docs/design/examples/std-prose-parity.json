@@ -1,0 +1,98 @@
+{
+  "valid": [
+    {
+      "name": "plain-english-prose",
+      "value": "Drop legacy v1 endpoint before launch after two green release cycles."
+    },
+    {
+      "name": "hex-like-english-words-without-digits",
+      "value": "The facade decided to defer deadbeef cleanup until next week."
+    },
+    {
+      "name": "long-decimal-number-without-hex-letters",
+      "value": "Annual traffic crossed 1234567 requests with zero errors."
+    },
+    {
+      "name": "short-alphanumeric-tokens",
+      "value": "Release v2 and utf8 encoding passed in eu1."
+    },
+    {
+      "name": "colon-after-a-word",
+      "value": "Note: ready to retry at 12:30 with odds of 3:1."
+    }
+  ],
+  "invalid": [
+    {
+      "name": "bare-case-id",
+      "value": "Blocked on c-000001 before we can merge.",
+      "token": "c-000001",
+      "fix": "put \"c-000001\" in evidence as a typed ref { kind, id, title } and name it by its title"
+    },
+    {
+      "name": "bare-seat-id",
+      "value": "Waiting for s-000002 to reply.",
+      "token": "s-000002",
+      "fix": "put \"s-000002\" in evidence as a typed ref { kind, id, title } and name it by its title"
+    },
+    {
+      "name": "bare-fact-id",
+      "value": "Recorded in f-000012 yesterday.",
+      "token": "f-000012",
+      "fix": "put \"f-000012\" in evidence as a typed ref { kind, id, title } and name it by its title"
+    },
+    {
+      "name": "bare-spec-hash-64-hex",
+      "value": "Pinned spec 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef changed.",
+      "token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "fix": "put \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\" in evidence as a typed ref { kind, id, title } and name it by its title"
+    },
+    {
+      "name": "bare-spec-hash-64-digits",
+      "value": "Hash 0000000000000000000000000000000000000000000000000000000000000000 failed.",
+      "token": "0000000000000000000000000000000000000000000000000000000000000000",
+      "fix": "put \"0000000000000000000000000000000000000000000000000000000000000000\" in evidence as a typed ref { kind, id, title } and name it by its title"
+    },
+    {
+      "name": "bare-issue-number",
+      "value": "See #42 for full context.",
+      "token": "#42",
+      "fix": "put \"#42\" in evidence as a typed ref { kind, id, title } and name it by its title"
+    },
+    {
+      "name": "bare-short-git-sha",
+      "value": "Regression started at a1b2c3d on release.",
+      "token": "a1b2c3d",
+      "fix": "put \"a1b2c3d\" in evidence as a typed ref { kind, id, title } and name it by its title"
+    },
+    {
+      "name": "bare-url-with-scheme",
+      "value": "Details live at https://github.com/org/repo/pull/42.",
+      "token": "https://github.com/org/repo/pull/42",
+      "fix": "put \"https://github.com/org/repo/pull/42\" in evidence as a typed ref { kind, id, title } and name it by its title"
+    },
+    {
+      "name": "bare-mailto-url",
+      "value": "Email mailto:build@example.org for status.",
+      "token": "mailto:build@example.org",
+      "fix": "put \"mailto:build@example.org\" in evidence as a typed ref { kind, id, title } and name it by its title"
+    },
+    {
+      "name": "bare-telar-url",
+      "value": "Read telar:doc/runbook before closing.",
+      "token": "telar:doc/runbook",
+      "fix": "put \"telar:doc/runbook\" in evidence as a typed ref { kind, id, title } and name it by its title"
+    },
+    {
+      "name": "bare-file-url",
+      "value": "The summary is in file:/tmp/x for now.",
+      "token": "file:/tmp/x",
+      "fix": "put \"file:/tmp/x\" in evidence as a typed ref { kind, id, title } and name it by its title"
+    },
+    {
+      "name": "bare-key-value-uri",
+      "value": "Set key:value before the run.",
+      "token": "key:value",
+      "fix": "put \"key:value\" in evidence as a typed ref { kind, id, title } and name it by its title"
+    }
+  ]
+}
