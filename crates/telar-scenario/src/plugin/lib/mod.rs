@@ -331,7 +331,7 @@ impl<'a> PluginHost<'a> {
         let deadline = CallDeadline::start(call_timeout);
         plugin
             .process
-            .write_line(&encode_wire_frame(&call_frame)?)?;
+            .write_line_before(&encode_wire_frame(&call_frame)?, deadline)?;
         let reply = read_reply_handling_callbacks(&mut plugin.process, active.point(), deadline)?;
         let name = plugin.declared.name().to_owned();
         let obs = active.accept_reply(reply, step_index, digest)?;
@@ -445,7 +445,7 @@ fn read_reply_handling_callbacks(
                 id, point, wrap, ..
             } => {
                 let err_frame = callback_refusal(id, &point, wrap);
-                proc_handle.write_line(&encode_wire_frame(&err_frame)?)?;
+                proc_handle.write_line_before(&encode_wire_frame(&err_frame)?, deadline)?;
             }
             other @ (StdioFrame::Answer { .. }
             | StdioFrame::Error { .. }

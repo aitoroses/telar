@@ -3,7 +3,7 @@ mod tests {
     use core::time::Duration;
     use std::time::Instant;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
-    use telar_powers::process::{ProcessError, ProcessPower};
+    use telar_powers::process::{CallDeadline, ProcessError, ProcessPower};
     use telar_scratch::scratch;
 
     fn process_power(allowed: Vec<AllowedCommand>) -> ProcessPower {
@@ -160,5 +160,31 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err3, ProcessError::TimedOut { .. }), "{err3:?}");
         assert!(start3.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn f4_write_line_before_bounds_slow_stdin_reader_and_expired_deadline() {
+        let sleeper = sh_args("sleep 30");
+        let power = process_power(vec![
+            AllowedCommand::new("/bin/sh", sleeper.clone()).unwrap(),
+        ]);
+        let big = "a".repeat(262_144);
+
+        let start = Instant::now();
+        let mut proc_slow = power.spawn_stdio("/bin/sh", &sleeper).unwrap();
+        let err = proc_slow
+            .write_line_timeout(&big, Duration::from_millis(150))
+            .unwrap_err();
+        assert!(matches!(err, ProcessError::TimedOut { .. }), "{err:?}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let mut proc_expired = power.spawn_stdio("/bin/sh", &sleeper).unwrap();
+        let err_exp = proc_expired
+            .write_line_before("small", CallDeadline::start(Duration::ZERO))
+            .unwrap_err();
+        assert!(
+            matches!(err_exp, ProcessError::TimedOut { .. }),
+            "{err_exp:?}"
+        );
     }
 }

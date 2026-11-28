@@ -3,6 +3,7 @@ mod tests {
     use core::time::Duration;
     use serde_json::json;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::time::Instant;
     use telar_core::protocol::{
         ExactJson, Namespace, NamespacedName, parse_exact_json, validate_json_schema,
     };
@@ -157,5 +158,47 @@ mod tests {
             matches!(err, PluginError::Process(ProcessError::TimedOut { .. })),
             "expected timeout across callback, got: {err}"
         );
+    }
+
+    #[test]
+    fn f4_slow_request_read_and_slow_callback_refusal_respect_call_deadline() {
+        let pt = ExtensionPoint::parse("input:guild.config-check").unwrap();
+        let slow_req = concat!(
+            r#"echo '{"type":"declare","v":1,"name":"slow-req","fills":["input:guild.config-check"]}';"#,
+            r#"sleep 30; read -r _;"#,
+            r#"echo '{"type":"answer","id":"s-1","value":{"extensions":{"guild.ok":true}}}'"#
+        );
+        let (p1, c1) = host_for(slow_req);
+        let s1 = PluginSet::new(&p1, c1);
+        let mut h1 = PluginHost::new(Some(&s1)).with_call_timeout(Duration::from_millis(250));
+        let big_req = json!({"kind": "guild.config-check", "payload": "a".repeat(262_144)});
+        let t1 = Instant::now();
+        let err1 = h1
+            .invoke(StepIndex::new(0).unwrap(), pt.clone(), &big_req, None)
+            .unwrap_err();
+        assert!(
+            matches!(err1, PluginError::Process(ProcessError::TimedOut { .. })),
+            "expected slow-request timeout, got: {err1}"
+        );
+        assert!(t1.elapsed() < Duration::from_secs(2));
+
+        let slow_refusal = concat!(
+            r#"echo '{"type":"declare","v":1,"name":"slow-cb","fills":["input:guild.config-check"]}';"#,
+            r#"read -r _;"#,
+            r#"printf '{"type":"call","id":"'; head -c 262144 /dev/zero | tr '\0' 'a'; printf '","point":"cap:clock.now"}\n';"#,
+            r#"sleep 30"#
+        );
+        let (p2, c2) = host_for(slow_refusal);
+        let s2 = PluginSet::new(&p2, c2);
+        let mut h2 = PluginHost::new(Some(&s2)).with_call_timeout(Duration::from_millis(250));
+        let t2 = Instant::now();
+        let err2 = h2
+            .invoke(StepIndex::new(0).unwrap(), pt, &json!({}), None)
+            .unwrap_err();
+        assert!(
+            matches!(err2, PluginError::Process(ProcessError::TimedOut { .. })),
+            "expected slow-refusal timeout, got: {err2}"
+        );
+        assert!(t2.elapsed() < Duration::from_secs(2));
     }
 }

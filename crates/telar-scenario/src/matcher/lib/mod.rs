@@ -8,32 +8,23 @@ pub fn substitute_exact_aliases(
     value: &ExactJson,
     aliases: &BTreeMap<String, String>,
 ) -> ExactJson {
+    let sub = |s: &str| {
+        s.strip_prefix('$')
+            .and_then(|n| aliases.get(n))
+            .map_or_else(|| s.to_owned(), Clone::clone)
+    };
     match value {
-        ExactJson::String(text) => text
-            .strip_prefix('$')
-            .and_then(|name| aliases.get(name))
-            .map_or_else(
-                || ExactJson::String(text.clone()),
-                |resolved| ExactJson::String(resolved.clone()),
-            ),
-        ExactJson::Array(items) => ExactJson::Array(
-            items
-                .iter()
-                .map(|item| substitute_exact_aliases(item, aliases))
+        ExactJson::String(s) => ExactJson::String(sub(s)),
+        ExactJson::Array(xs) => ExactJson::Array(
+            xs.iter()
+                .map(|x| substitute_exact_aliases(x, aliases))
                 .collect(),
         ),
-        ExactJson::Object(map) => {
-            let mut out = BTreeMap::new();
-            for (k, v) in map {
-                let new_key = k
-                    .strip_prefix('$')
-                    .and_then(|name| aliases.get(name))
-                    .cloned()
-                    .unwrap_or_else(|| k.clone());
-                out.insert(new_key, substitute_exact_aliases(v, aliases));
-            }
-            ExactJson::Object(out)
-        }
+        ExactJson::Object(map) => ExactJson::Object(
+            map.iter()
+                .map(|(k, v)| (sub(k), substitute_exact_aliases(v, aliases)))
+                .collect(),
+        ),
         ExactJson::Null | ExactJson::Bool(_) | ExactJson::Number(_) => value.clone(),
     }
 }
