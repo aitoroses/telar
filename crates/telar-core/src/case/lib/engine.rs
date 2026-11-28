@@ -1,17 +1,53 @@
-use super::effects::{OpenDataProblem, admit_external_open_data};
+use super::effects::{OpenDataProblem, PendingEffect, admit_external_open_data};
+use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view};
+use super::reducer::has_open_children;
 use super::{
     AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome, ReplayError,
     WorldReducer, apply_entry_to_table, canonical_data_map, case_listens_for_check,
     find_enabled_step, validate_check_observation,
 };
 use crate::protocol::{
-    CaseId, CheckId, DataMap, InstallationSpec, NonEmptyString, ProtocolName, StateName,
-    ValidatorRegistry,
+    BoundLimit, CaseId, CheckId, DataMap, InstallationSpec, NonEmptyString, ProtocolName,
+    ProtocolSpec, RoleName, StateName, ValidatorRegistry,
 };
-use crate::trail::{BatchId, Entry, Fact, FactId, OpenOrigin, StoreError, TrailStore};
+use crate::seat::{
+    SeatBinding, SeatError, SeatId, SeatPhase, SeatRecord, SeatView, ValidatedSeatBinding,
+};
+use crate::trail::{
+    BatchId, ChildEndOutcome, Entry, Fact, FactId, MessageOrigin, OpenOrigin, StoreError,
+    TrailStore,
+};
 use crate::world::{Clock, TimestampMs};
 use std::collections::BTreeMap;
 use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleAvailability {
+    Available,
+    Away,
+}
+
+impl RoleAvailability {
+    #[must_use]
+    pub const fn is_available(self) -> bool {
+        matches!(self, Self::Available)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenCaseRequest {
+    pub protocol: ProtocolName,
+    pub parent: Option<CaseId>,
+    pub for_role: Option<RoleName>,
+    pub scope: Option<NonEmptyString>,
+    pub data: DataMap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundSeat {
+    pub seat_id: SeatId,
+    pub entries: Vec<Entry>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EngineError {
@@ -21,6 +57,8 @@ pub enum EngineError {
     Replay(#[from] ReplayError),
     #[error("unknown protocol: {protocol}")]
     UnknownProtocol { protocol: String },
+    #[error("forbidden initial field: {field:?}")]
+    ForbiddenInitialField { field: String },
     #[error("invalid case data: {message}")]
     InvalidCaseData { message: String },
     #[error("unknown check: {check}")]
@@ -29,6 +67,36 @@ pub enum EngineError {
     InvalidCheckArgs { check: String, message: String },
     #[error("unknown case: {case_id}")]
     UnknownCase { case_id: String },
+    #[error("case is not open: {case_id}")]
+    CaseNotOpen { case_id: String },
+    #[error("unknown seat: {seat_id}")]
+    UnknownSeat { seat_id: String },
+    #[error("seat is closed: {seat_id}")]
+    SeatClosed { seat_id: String },
+    #[error("invalid seat binding: {reason}")]
+    InvalidSeatBinding { reason: String },
+    #[error("seat {seat_id} is not eligible for case {case_id}")]
+    SeatNotEligible { seat_id: String, case_id: String },
+    #[error("unknown role: {role}")]
+    UnknownRole { role: String },
+    #[error("invalid answer shape: {reason}")]
+    InvalidAnswerShape { reason: String },
+    #[error("wrong role: {role}")]
+    WrongRole { role: String },
+    #[error("bound reached on step {step} (limit {})", .limit.get())]
+    BoundReached {
+        step: String,
+        limit: BoundLimit,
+        entries: Vec<Entry>,
+    },
+    #[error("role {role} is not authorized for class {class}")]
+    UnauthorizedClass { class: String, role: String },
+    #[error("open children remain on case {case_id}")]
+    OpenChildrenRemain { case_id: String },
+    #[error("unsatisfied need: {reason}")]
+    UnsatisfiedNeed { reason: String },
+    #[error("invalid message: {reason}")]
+    InvalidMessage { reason: String },
     #[error("invalid cancel on {case_id}: {reason}")]
     InvalidCancel { case_id: String, reason: String },
     #[error("step loop limit exceeded on {case_id}")]
@@ -42,10 +110,24 @@ impl EngineError {
             Self::Store(_) => "STORE_ERROR",
             Self::Replay(_) => "REPLAY_ERROR",
             Self::UnknownProtocol { .. } => "UNKNOWN_PROTOCOL",
+            Self::ForbiddenInitialField { .. } => "FORBIDDEN_INITIAL_FIELD",
             Self::InvalidCaseData { .. } => "INVALID_CASE_DATA",
             Self::UnknownCheck { .. } => "UNKNOWN_CHECK",
             Self::InvalidCheckArgs { .. } => "INVALID_CHECK_ARGS",
             Self::UnknownCase { .. } => "UNKNOWN_CASE",
+            Self::CaseNotOpen { .. } => "CASE_NOT_OPEN",
+            Self::UnknownSeat { .. } => "UNKNOWN_SEAT",
+            Self::SeatClosed { .. } => "SEAT_CLOSED",
+            Self::InvalidSeatBinding { .. } => "INVALID_SEAT_BINDING",
+            Self::SeatNotEligible { .. } => "SEAT_NOT_ELIGIBLE",
+            Self::UnknownRole { .. } => "UNKNOWN_ROLE",
+            Self::InvalidAnswerShape { .. } => "INVALID_ANSWER_SHAPE",
+            Self::WrongRole { .. } => "WRONG_ROLE",
+            Self::BoundReached { .. } => "BOUND_REACHED",
+            Self::UnauthorizedClass { .. } => "UNAUTHORIZED_CLASS",
+            Self::OpenChildrenRemain { .. } => "OPEN_CHILDREN_REMAIN",
+            Self::UnsatisfiedNeed { .. } => "UNSATISFIED_NEED",
+            Self::InvalidMessage { .. } => "INVALID_MESSAGE",
             Self::InvalidCancel { .. } => "INVALID_CANCEL",
             Self::StepLoopLimit { .. } => "STEP_LOOP_LIMIT",
         }
@@ -58,12 +140,13 @@ pub struct OpenedCase {
     pub entries: Vec<Entry>,
 }
 
-struct StagedBatch {
-    batch_id: BatchId,
-    at: TimestampMs,
-    next_fact: u64,
-    table: CaseTable,
-    entries: Vec<Entry>,
+pub(super) struct StagedBatch {
+    pub batch_id: BatchId,
+    pub at: TimestampMs,
+    pub next_case: u64,
+    pub next_fact: u64,
+    pub table: CaseTable,
+    pub entries: Vec<Entry>,
 }
 
 struct NextStep {
@@ -80,6 +163,7 @@ pub struct Engine<S: TrailStore, C: Clock> {
     validators: ValidatorRegistry,
     reducer: WorldReducer,
     next_case: u64,
+    next_seat: u64,
     next_batch: u64,
     next_fact: u64,
 }
@@ -106,6 +190,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             validators,
             reducer,
             next_case: 1,
+            next_seat: 1,
             next_batch: 1,
             next_fact: 1,
         })
@@ -142,6 +227,31 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     #[must_use]
+    pub const fn seats(&self) -> &BTreeMap<SeatId, SeatRecord> {
+        &self.reducer.table().seats
+    }
+
+    #[must_use]
+    pub const fn role_availability(&self) -> &BTreeMap<RoleName, bool> {
+        &self.reducer.table().role_availability
+    }
+
+    #[must_use]
+    pub fn debts(&self, case_id: &CaseId) -> Vec<OpenDebt> {
+        compute_case_debts(self.reducer.artifacts(), self.reducer.table(), case_id)
+    }
+
+    #[must_use]
+    pub fn seat_debts(&self, seat_id: &SeatId) -> Vec<OpenDebt> {
+        compute_seat_debts(self.reducer.artifacts(), self.reducer.table(), seat_id)
+    }
+
+    #[must_use]
+    pub fn seat_view(&self, seat_id: &SeatId) -> Option<SeatView> {
+        compute_table_seat_view(self.reducer.artifacts(), self.reducer.table(), seat_id)
+    }
+
+    #[must_use]
     pub fn awaited_checks(&self) -> Vec<AwaitedCheck> {
         self.reducer.awaited_checks()
     }
@@ -151,41 +261,166 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         protocol: &ProtocolName,
         data: DataMap,
     ) -> Result<OpenedCase, EngineError> {
-        let Some(proto) = self.spec.cases().protocols().get(protocol) else {
-            return Err(EngineError::UnknownProtocol {
-                protocol: protocol.as_str().to_owned(),
-            });
-        };
-        let admitted = admit_external_open_data(proto, data, self.spec.cases(), &self.validators)
-            .map_err(|err| match err {
-                OpenDataProblem::ForbiddenField(f) => EngineError::InvalidCaseData {
-                    message: format!("forbidden initial field {f:?}"),
-                },
-                OpenDataProblem::InvalidData(message) => EngineError::InvalidCaseData { message },
-            })?
-            .into_inner();
-        let case_id = CaseId::from_counter(self.next_case);
-        let mut staged = self.begin_batch();
-        let fact = Fact::CaseOpened {
-            case_id: case_id.clone(),
+        self.open_case_with(OpenCaseRequest {
             protocol: protocol.clone(),
             parent: None,
             for_role: None,
             scope: None,
+            data,
+        })
+    }
+
+    pub fn open_case_with(&mut self, req: OpenCaseRequest) -> Result<OpenedCase, EngineError> {
+        let proto = self.validate_open_request(&req)?;
+        let admitted =
+            admit_external_open_data(proto, req.data, self.spec.cases(), &self.validators)
+                .map_err(|err| match err {
+                    OpenDataProblem::ForbiddenField(field) => {
+                        EngineError::ForbiddenInitialField { field }
+                    }
+                    OpenDataProblem::InvalidData(message) => {
+                        EngineError::InvalidCaseData { message }
+                    }
+                })?
+                .into_inner();
+        let mut staged = self.begin_batch();
+        let case_id = CaseId::from_counter(staged.next_case);
+        staged.next_case = staged.next_case.saturating_add(1);
+        let fact = Fact::CaseOpened {
+            case_id: case_id.clone(),
+            protocol: req.protocol,
+            parent: req.parent,
+            for_role: req.for_role,
+            scope: req.scope,
             origin: OpenOrigin::External,
             data: admitted,
         };
-        if let Err(err) = self.stage(&mut staged, "open", fact) {
-            return Err(if let ReplayError::InvalidCaseData { message, .. } = err {
-                EngineError::InvalidCaseData { message }
-            } else {
-                EngineError::Replay(err)
-            });
-        }
+        self.stage(&mut staged, "open", fact)?;
         self.advance_ready_steps(&mut staged)?;
         let entries = self.commit_batch(staged)?;
-        self.next_case = self.next_case.saturating_add(1);
         Ok(OpenedCase { case_id, entries })
+    }
+
+    fn validate_open_request(&self, req: &OpenCaseRequest) -> Result<&ProtocolSpec, EngineError> {
+        let Some(proto) = self.spec.cases().protocols().get(&req.protocol) else {
+            return Err(EngineError::UnknownProtocol {
+                protocol: req.protocol.as_str().to_owned(),
+            });
+        };
+        if let Some(pid) = &req.parent {
+            let Some(prec) = self.reducer.table().cases.get(pid) else {
+                return Err(EngineError::UnknownCase {
+                    case_id: pid.as_str().to_owned(),
+                });
+            };
+            if prec.snapshot.phase() != CasePhase::Open {
+                return Err(EngineError::CaseNotOpen {
+                    case_id: pid.as_str().to_owned(),
+                });
+            }
+            let allowed = self
+                .spec
+                .cases()
+                .protocols()
+                .get(&prec.snapshot.protocol)
+                .is_some_and(|pp| pp.children.contains(&req.protocol));
+            if !allowed {
+                return Err(EngineError::InvalidCaseData {
+                    message: format!(
+                        "protocol {} is not a declared child of {}",
+                        req.protocol, prec.snapshot.protocol
+                    ),
+                });
+            }
+        }
+        if let Some(role) = &req.for_role
+            && !self.spec.cases().roles().contains_key(role)
+        {
+            return Err(EngineError::UnknownRole {
+                role: role.as_str().to_owned(),
+            });
+        }
+        Ok(proto)
+    }
+
+    pub fn bind_seat(
+        &mut self,
+        role: RoleName,
+        binding: SeatBinding,
+    ) -> Result<BoundSeat, EngineError> {
+        if let SeatBinding::Case { case_id } = &binding
+            && !self.reducer.table().cases.contains_key(case_id)
+        {
+            return Err(EngineError::UnknownCase {
+                case_id: case_id.as_str().to_owned(),
+            });
+        }
+        let validated =
+            ValidatedSeatBinding::new(&role, binding, self.spec.cases()).map_err(|e| match e {
+                SeatError::UnknownRole { role } => EngineError::UnknownRole { role },
+                SeatError::AllBindingRequiresAllView { .. } | SeatError::InvalidId { .. } => {
+                    EngineError::InvalidSeatBinding {
+                        reason: e.to_string(),
+                    }
+                }
+            })?;
+        let seat_id = SeatId::from_counter(self.next_seat);
+        let mut staged = self.begin_batch();
+        let fact = Fact::SeatBound {
+            seat_id: seat_id.clone(),
+            role,
+            binding: validated.into_inner(),
+        };
+        self.stage(&mut staged, "bind-seat", fact)?;
+        let entries = self.commit_batch(staged)?;
+        self.next_seat = self.next_seat.saturating_add(1);
+        Ok(BoundSeat { seat_id, entries })
+    }
+
+    pub fn close_seat(&mut self, seat_id: &SeatId) -> Result<Vec<Entry>, EngineError> {
+        match self.reducer.table().seats.get(seat_id) {
+            None => {
+                return Err(EngineError::UnknownSeat {
+                    seat_id: seat_id.as_str().to_owned(),
+                });
+            }
+            Some(s) if s.phase() != SeatPhase::Active => {
+                return Err(EngineError::SeatClosed {
+                    seat_id: seat_id.as_str().to_owned(),
+                });
+            }
+            Some(_) => {}
+        }
+        let mut staged = self.begin_batch();
+        self.stage(
+            &mut staged,
+            "close-seat",
+            Fact::SeatClosed {
+                seat_id: seat_id.clone(),
+            },
+        )?;
+        self.commit_batch(staged)
+    }
+
+    pub fn set_role_availability(
+        &mut self,
+        role: RoleName,
+        availability: RoleAvailability,
+        reason: Option<NonEmptyString>,
+    ) -> Result<Vec<Entry>, EngineError> {
+        if !self.spec.cases().roles().contains_key(&role) {
+            return Err(EngineError::UnknownRole {
+                role: role.as_str().to_owned(),
+            });
+        }
+        let mut staged = self.begin_batch();
+        let fact = Fact::RoleAvailabilityChanged {
+            role,
+            available: availability.is_available(),
+            reason,
+        };
+        self.stage(&mut staged, "role-availability", fact)?;
+        self.commit_batch(staged)
     }
 
     pub fn observe_check(
@@ -237,36 +472,127 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                 reason: String::from("cancel reason must not be empty"),
             });
         };
-        if !self.reducer.table().cases.contains_key(case_id) {
+        let Some(rec) = self.reducer.table().cases.get(case_id) else {
             return Err(EngineError::UnknownCase {
                 case_id: case_id.as_str().to_owned(),
             });
+        };
+        if !matches!(
+            rec.snapshot.phase(),
+            CasePhase::Open | CasePhase::FinalPendingEffects
+        ) {
+            return Err(EngineError::InvalidCancel {
+                case_id: case_id.as_str().to_owned(),
+                reason: format!(
+                    "case is already in terminal phase {}",
+                    rec.snapshot.phase().as_str()
+                ),
+            });
         }
         let mut staged = self.begin_batch();
-        let fact = Fact::CaseCancelled {
-            case_id: case_id.clone(),
-            reason,
-        };
-        if let Err(err) = self.stage(&mut staged, "cancel", fact) {
-            return Err(
-                if let ReplayError::InvalidCancel { case_id, reason } = err {
-                    EngineError::InvalidCancel { case_id, reason }
-                } else {
-                    EngineError::Replay(err)
-                },
-            );
-        }
+        self.stage_cascading_cancel(&mut staged, case_id, &reason)?;
+        self.advance_ready_steps(&mut staged)?;
         self.commit_batch(staged)
     }
 
-    fn begin_batch(&self) -> StagedBatch {
+    pub(super) fn begin_batch(&self) -> StagedBatch {
         StagedBatch {
             batch_id: BatchId::from_counter(self.next_batch),
             at: self.clock.now_utc_ms(),
+            next_case: self.next_case,
             next_fact: self.next_fact,
             table: self.reducer.table().clone(),
             entries: Vec::new(),
         }
+    }
+
+    pub(super) fn stage_cascading_cancel(
+        &self,
+        staged: &mut StagedBatch,
+        root: &CaseId,
+        reason: &NonEmptyString,
+    ) -> Result<(), EngineError> {
+        let order = collect_cancel_order(&staged.table, root);
+        for cid in order {
+            let meta = staged
+                .table
+                .cases
+                .get(&cid)
+                .map(|r| (r.snapshot.parent().cloned(), r.snapshot.protocol().clone()));
+            self.stage(
+                staged,
+                "cancel",
+                Fact::CaseCancelled {
+                    case_id: cid.clone(),
+                    reason: reason.clone(),
+                },
+            )?;
+            if let Some((Some(pid), protocol)) = meta {
+                self.stage(
+                    staged,
+                    "child-ended",
+                    Fact::ChildEnded {
+                        parent_case_id: pid,
+                        child_case_id: cid,
+                        protocol,
+                        outcome: ChildEndOutcome::Cancelled,
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn drain_pending_effects(
+        &self,
+        staged: &mut StagedBatch,
+    ) -> Result<(), EngineError> {
+        while let Some(effect) = staged.table.pending_effects.front().cloned() {
+            let (method, fact) = pending_effect_to_fact(effect, &mut staged.next_case);
+            self.stage(staged, method, fact)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn close_case_and_notify(
+        &self,
+        staged: &mut StagedBatch,
+        case_id: &CaseId,
+        state: StateName,
+    ) -> Result<(), EngineError> {
+        let meta = staged.table.cases.get(case_id).map(|r| {
+            (
+                r.snapshot.parent().cloned(),
+                r.snapshot.protocol().clone(),
+                has_open_children(&staged.table, r),
+            )
+        });
+        if meta.as_ref().is_some_and(|m| m.2) {
+            return Err(EngineError::OpenChildrenRemain {
+                case_id: case_id.as_str().to_owned(),
+            });
+        }
+        self.stage(
+            staged,
+            "close",
+            Fact::CaseClosed {
+                case_id: case_id.clone(),
+                state,
+            },
+        )?;
+        if let Some((Some(pid), protocol, _)) = meta {
+            self.stage(
+                staged,
+                "child-ended",
+                Fact::ChildEnded {
+                    parent_case_id: pid,
+                    child_case_id: case_id.clone(),
+                    protocol,
+                    outcome: ChildEndOutcome::Closed,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     fn find_listening_cases(&self, check: &CheckId, target_key: &str) -> Vec<CaseId> {
@@ -288,7 +614,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         ids
     }
 
-    fn advance_ready_steps(&self, staged: &mut StagedBatch) -> Result<(), EngineError> {
+    pub(super) fn advance_ready_steps(&self, staged: &mut StagedBatch) -> Result<(), EngineError> {
         let mut iterations = 0_usize;
         while let Some(next) = self.find_next_step(&staged.table) {
             iterations = iterations.saturating_add(1);
@@ -298,12 +624,9 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                 });
             }
             self.stage(staged, "step", next.fact)?;
+            self.drain_pending_effects(staged)?;
             if let Some(state) = next.close_state {
-                let close = Fact::CaseClosed {
-                    case_id: next.case_id,
-                    state,
-                };
-                self.stage(staged, "close", close)?;
+                self.close_case_and_notify(staged, &next.case_id, state)?;
             }
         }
         Ok(())
@@ -330,7 +653,12 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         None
     }
 
-    fn stage(&self, staged: &mut StagedBatch, method: &str, fact: Fact) -> Result<(), ReplayError> {
+    pub(super) fn stage(
+        &self,
+        staged: &mut StagedBatch,
+        method: &str,
+        fact: Fact,
+    ) -> Result<(), ReplayError> {
         let id = FactId::from_counter(staged.next_fact);
         staged.next_fact = staged.next_fact.saturating_add(1);
         let entry = Entry::from_engine(
@@ -350,17 +678,112 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         Ok(())
     }
 
-    fn commit_batch(&mut self, staged: StagedBatch) -> Result<Vec<Entry>, EngineError> {
+    pub(super) fn commit_batch(&mut self, staged: StagedBatch) -> Result<Vec<Entry>, EngineError> {
         let seqs = self.store.append_batch(&staged.entries)?;
         let committed = staged
             .entries
             .into_iter()
             .zip(seqs)
-            .map(|(entry, seq)| entry.with_seq(seq))
+            .map(|(e, s)| e.with_seq(s))
             .collect();
         self.reducer.replace_table(staged.table);
+        self.next_case = staged.next_case;
         self.next_batch = self.next_batch.saturating_add(1);
         self.next_fact = staged.next_fact;
         Ok(committed)
     }
+}
+
+fn collect_cancel_order(table: &CaseTable, root: &CaseId) -> Vec<CaseId> {
+    let mut out = Vec::new();
+    collect_cancel_rec(table, root, &mut out);
+    out
+}
+
+fn collect_cancel_rec(table: &CaseTable, case_id: &CaseId, out: &mut Vec<CaseId>) {
+    let Some(rec) = table.cases.get(case_id) else {
+        return;
+    };
+    if !matches!(
+        rec.snapshot.phase(),
+        CasePhase::Open | CasePhase::FinalPendingEffects
+    ) {
+        return;
+    }
+    for child_id in &rec.children {
+        collect_cancel_rec(table, child_id, out);
+    }
+    out.push(case_id.clone());
+}
+
+fn pending_effect_to_fact(effect: PendingEffect, next_case: &mut u64) -> (&'static str, Fact) {
+    match effect {
+        PendingEffect::RecordData {
+            case_id,
+            field,
+            mode,
+            value,
+        } => (
+            "effect:record-data",
+            Fact::CaseDataRecorded {
+                case_id,
+                field,
+                mode,
+                value,
+            },
+        ),
+        PendingEffect::OpenChild { .. } => open_child_effect_to_fact(effect, next_case),
+        PendingEffect::EmitMessage {
+            case_id,
+            step,
+            from_role,
+            to_role,
+            message_kind,
+            payload,
+            rendered,
+        } => (
+            "effect:emit-message",
+            Fact::MessageRecorded {
+                case_id,
+                origin: MessageOrigin::StepEffect { step },
+                from_role,
+                to_role,
+                message_kind,
+                payload,
+                rendered,
+            },
+        ),
+    }
+}
+
+fn open_child_effect_to_fact(effect: PendingEffect, next_case: &mut u64) -> (&'static str, Fact) {
+    if let PendingEffect::OpenChild {
+        parent_case_id,
+        parent_step,
+        protocol,
+        for_role,
+        scope,
+        data,
+    } = effect
+    {
+        let child_id = CaseId::from_counter(*next_case);
+        *next_case = next_case.saturating_add(1);
+        let origin = OpenOrigin::ChildEffect {
+            parent_case_id: parent_case_id.clone(),
+            parent_step,
+        };
+        return (
+            "effect:open-child",
+            Fact::CaseOpened {
+                case_id: child_id,
+                protocol,
+                parent: Some(parent_case_id),
+                for_role: Some(for_role),
+                scope,
+                origin,
+                data,
+            },
+        );
+    }
+    pending_effect_to_fact(effect, next_case)
 }

@@ -4,7 +4,9 @@ mod queries;
 mod reducer;
 mod steps;
 
-pub use self::engine::{Engine, EngineError, OpenedCase};
+pub use self::engine::{
+    BoundSeat, Engine, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability,
+};
 pub use self::queries::{DebtReason, OpenDebt};
 
 use self::effects::PendingEffect;
