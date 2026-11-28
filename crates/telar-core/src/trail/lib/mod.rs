@@ -423,6 +423,14 @@ impl AnswerShape {
     pub const fn ack() -> Self {
         Self(AnswerShapeKind::Ack)
     }
+    #[must_use]
+    pub fn from_ack_schema(name: &SchemaName) -> Self {
+        if name.as_str() == Self::ACK_STR {
+            Self::ack()
+        } else {
+            Self(AnswerShapeKind::Schema(name.clone()))
+        }
+    }
     pub fn schema(name: SchemaName) -> Result<Self, TrailError> {
         if name.as_str() == Self::BOUND_RESOLUTION_STR {
             return Err(malformed(

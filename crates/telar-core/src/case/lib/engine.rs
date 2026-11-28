@@ -4,7 +4,9 @@ use super::computed::{BatchEvaluator, Decision, Memo, RecordedPlugins, Selector,
 use super::delivery::{build_message_send_input, build_send_input};
 use super::effects::{OpenDataProblem, PendingEffect, admit_external_open_data};
 use super::engine_ops::{run_admit_answer, run_send_message, run_submit_answer};
-use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view};
+use super::queries::{
+    DebtSubject, OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view,
+};
 use super::reducer::has_open_children;
 use super::{
     AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome, ReplayError,
@@ -12,9 +14,9 @@ use super::{
     replay_from_store_with, validate_check_observation,
 };
 use crate::protocol::{
-    AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FactId,
-    FieldProblems, InstallationSpec, JsonInteger, MessageKindName, NamespacedName, NonEmptyString,
-    ProtocolName, ProtocolSpec, RoleName, SchemaName, StateName, ValidatorRegistry,
+    BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FactId, FieldProblems,
+    InstallationSpec, JsonInteger, MessageKindName, NamespacedName, NonEmptyString, ProtocolName,
+    ProtocolSpec, RoleName, SchemaName, StateName, ValidatorRegistry,
 };
 use crate::seat::{
     SeatBinding, SeatError, SeatId, SeatLabels, SeatPhase, SeatRecord, SeatView,
@@ -150,9 +152,7 @@ pub enum EngineError {
     AmbiguousStep { case_id: String, steps: Vec<String> },
     #[error("no step holds in deciding state {state} of {case_id}")]
     NoDecision { case_id: String, state: String },
-    #[error("unsupported {feature}: {reason}")]
-    Unsupported { feature: String, reason: String },
-    #[error("message {message} is unknown")]
+    #[error("message {message} is unknown or no longer open")]
     DebtNotOpen { message: String },
     #[error("seat {seat_id} has no recorded delivery of message {message}")]
     MessageNotDelivered { seat_id: String, message: String },
@@ -232,7 +232,6 @@ impl EngineError {
             Self::EvaluatorFailed { .. } => "EVALUATOR_FAILED",
             Self::AmbiguousStep { .. } => "AMBIGUOUS_STEP",
             Self::NoDecision { .. } => "NO_DECISION",
-            Self::Unsupported { .. } => "UNSUPPORTED",
             Self::DebtNotOpen { .. } => "DEBT_NOT_OPEN",
             Self::MessageNotDelivered { .. } => "MESSAGE_NOT_DELIVERED",
         }
@@ -306,7 +305,6 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         validators: ValidatorRegistry,
         (evaluators, send_gate): WorldSeams,
     ) -> Result<Self, EngineError> {
-        refuse_unshipped_acks(spec.cases())?;
         let send_gate = pair_send_gate(spec.cases(), send_gate)?;
         let now = clock.now_utc_ms();
         let cases = spec.into_cases();
@@ -343,7 +341,6 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         let (reducer, entries) =
             replay_entries(&store, &validators, &mut **evaluators.borrow_mut())?;
         let cases = active_cases_spec(&reducer, &entries)?;
-        refuse_unshipped_acks(&cases)?;
         let gate = send_gate(cases.hooks().send.as_ref()).map_err(EngineError::Gate)?;
         let send_gate = pair_send_gate(&cases, gate)?;
         let counters = compute_next_counters(&entries);
@@ -811,9 +808,10 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         &self,
         case_id: &CaseId,
         seat_id: &SeatId,
+        subject: DebtSubject,
         payload: &DataMap,
     ) -> Result<AdmittedAnswer, EngineError> {
-        run_admit_answer(self, case_id, seat_id, payload)
+        run_admit_answer(self, (case_id, seat_id), subject, payload)
     }
 
     pub fn submit_answer(
@@ -1485,23 +1483,6 @@ fn compute_next_counters(entries: &[Entry]) -> NextCounters {
         }
     }
     next
-}
-
-fn refuse_unshipped_acks(cases: &CasesSpec) -> Result<(), EngineError> {
-    for protocol in cases.protocols().keys() {
-        for kind in cases.messages().keys() {
-            if let AckDecl::None | AckDecl::Read { .. } = cases.effective_ack(protocol, kind) {
-                continue;
-            }
-            return Err(EngineError::Unsupported {
-                feature: String::from("message.ack.answer"),
-                reason: format!(
-                    "{kind} on {protocol} declares an ack this engine does not run yet"
-                ),
-            });
-        }
-    }
-    Ok(())
 }
 
 pub(super) struct HookGate {

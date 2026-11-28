@@ -1,7 +1,9 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
-    use telar_core::case::{Engine, EngineError, ReplayError, replay_from_store};
+    use telar_core::case::{
+        DebtSubject::State, Engine, EngineError, ReplayError, replay_from_store,
+    };
     use telar_core::protocol::{
         CaseId, DataMap, ExactJson, InstallationSpec, LabelKey, LabelValue, ProtocolName, RoleName,
         SpecProblem, StoredInstallationSpec, ValidatorRegistry, canonicalize_json,
@@ -73,7 +75,7 @@ mod tests {
         seat: &SeatId,
         payload: &DataMap,
     ) -> &'static str {
-        eng.admit_answer(case, seat, payload)
+        eng.admit_answer(case, seat, State, payload)
             .and_then(|admitted| eng.submit_answer(seat, admitted))
             .unwrap_err()
             .code()
@@ -112,7 +114,7 @@ mod tests {
         );
         assert_eq!(eng.store().read_all().unwrap().len(), before);
         assert_eq!(eng.debts(&case).len(), 1);
-        eng.admit_answer(&case, &cheap, &say("x"))
+        eng.admit_answer(&case, &cheap, State, &say("x"))
             .and_then(|admitted| eng.submit_answer(&cheap, admitted))
             .unwrap();
     }
@@ -124,7 +126,7 @@ mod tests {
         let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
         let plain = seat(&mut eng, "lead", SeatLabels::new()).unwrap();
         let before = eng.store().read_all().unwrap().len();
-        let admitted = eng.admit_answer(&case, &cheap, &say("x")).unwrap();
+        let admitted = eng.admit_answer(&case, &cheap, State, &say("x")).unwrap();
         let err = eng.submit_answer(&plain, admitted).unwrap_err();
         assert_eq!(err.code(), "WRONG_SEAT_LABEL", "{err}");
         assert_eq!(eng.store().read_all().unwrap().len(), before);
@@ -137,10 +139,10 @@ mod tests {
         let strong = seat(&mut eng, "lead", rung("strong")).unwrap();
         for who in [&cheap, &strong] {
             let case = open(&mut eng, "alpha");
-            eng.admit_answer(&case, &cheap, &say("x"))
+            eng.admit_answer(&case, &cheap, State, &say("x"))
                 .and_then(|admitted| eng.submit_answer(&cheap, admitted))
                 .unwrap();
-            eng.admit_answer(&case, who, &say("y"))
+            eng.admit_answer(&case, who, State, &say("y"))
                 .and_then(|admitted| eng.submit_answer(who, admitted))
                 .unwrap();
             assert_eq!(eng.snapshot(&case).unwrap().state().as_str(), "done");
@@ -169,7 +171,7 @@ mod tests {
         assert_eq!(eng.debts(&case).len(), 1);
         let counts = [&plain, &strong, &cheap].map(|s| eng.seat_debts(s).len());
         assert_eq!(counts, [0, 0, 1]);
-        eng.admit_answer(&case, &cheap, &say("x"))
+        eng.admit_answer(&case, &cheap, State, &say("x"))
             .and_then(|admitted| eng.submit_answer(&cheap, admitted))
             .unwrap();
         assert_eq!(eng.seat_debts(&strong).len(), 1);
@@ -195,7 +197,7 @@ mod tests {
         let mut eng = engine();
         let case = open(&mut eng, "alpha");
         let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
-        eng.admit_answer(&case, &cheap, &say("x"))
+        eng.admit_answer(&case, &cheap, State, &say("x"))
             .and_then(|admitted| eng.submit_answer(&cheap, admitted))
             .unwrap();
         assert_eq!(field(&eng, &case, "who").as_str().unwrap(), cheap.as_str());
@@ -207,10 +209,10 @@ mod tests {
         let mut eng = engine();
         let case = open(&mut eng, "alpha");
         let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
-        eng.admit_answer(&case, &cheap, &say("same"))
+        eng.admit_answer(&case, &cheap, State, &say("same"))
             .and_then(|admitted| eng.submit_answer(&cheap, admitted))
             .unwrap();
-        eng.admit_answer(&case, &cheap, &say("same"))
+        eng.admit_answer(&case, &cheap, State, &say("same"))
             .and_then(|admitted| eng.submit_answer(&cheap, admitted))
             .unwrap();
         let ExactJson::Array(causes) = field(&eng, &case, "causes") else {
@@ -254,11 +256,11 @@ mod tests {
         let case = open(&mut eng, "alpha");
         assert_eq!(hash(&eng, &case), digest("alpha"));
         let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
-        eng.admit_answer(&case, &cheap, &say("x"))
+        eng.admit_answer(&case, &cheap, State, &say("x"))
             .and_then(|admitted| eng.submit_answer(&cheap, admitted))
             .unwrap();
         assert_eq!(hash(&eng, &case), digest("alpha"));
-        eng.admit_answer(&case, &cheap, &say("beta"))
+        eng.admit_answer(&case, &cheap, State, &say("beta"))
             .and_then(|admitted| eng.submit_answer(&cheap, admitted))
             .unwrap();
         assert_eq!(field(&eng, &case, "input").as_str().unwrap(), "beta");
@@ -270,10 +272,10 @@ mod tests {
         let mut eng = engine();
         let case = open(&mut eng, "alpha");
         let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
-        eng.admit_answer(&case, &cheap, &say("x"))
+        eng.admit_answer(&case, &cheap, State, &say("x"))
             .and_then(|admitted| eng.submit_answer(&cheap, admitted))
             .unwrap();
-        eng.admit_answer(&case, &cheap, &say("beta"))
+        eng.admit_answer(&case, &cheap, State, &say("beta"))
             .and_then(|admitted| eng.submit_answer(&cheap, admitted))
             .unwrap();
         let wrong = || ExactJson::String(digest("forged"));
@@ -309,7 +311,7 @@ mod tests {
         let mut eng = engine();
         let case = open(&mut eng, "alpha");
         let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
-        eng.admit_answer(&case, &cheap, &say("x"))
+        eng.admit_answer(&case, &cheap, State, &say("x"))
             .and_then(|admitted| eng.submit_answer(&cheap, admitted))
             .unwrap();
         let stripped = forged(&eng, |entry| {

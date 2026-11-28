@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::io::{self, Write};
 use std::rc::Rc;
 use telar_core::case::{
-    AdmittedAnswer, Engine, EngineError, OpenDebt, answer_instructions,
+    AdmittedAnswer, DebtSubject, Engine, EngineError, OpenDebt, answer_instructions,
     answer_instructions_for_variant,
 };
 use telar_core::protocol::{
@@ -410,7 +410,7 @@ fn admit_draft(file: &str, opened: &mut OpenedTrail) -> Result<Admission, String
     )?;
     match opened
         .engine
-        .admit_answer(&raw.case_id, &raw.seat_id, &raw.answer)
+        .admit_answer(&raw.case_id, &raw.seat_id, DebtSubject::State, &raw.answer)
     {
         Ok(admitted) => Ok((raw, Ok(admitted))),
         Err(EngineError::InvalidAnswerShape { problems }) => Ok((raw, Err(problems))),

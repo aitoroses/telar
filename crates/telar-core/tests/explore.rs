@@ -9,7 +9,8 @@ mod tests {
     use std::sync::OnceLock;
     use std::{panic, thread};
     use telar_core::case::{
-        CasePhase, CaseSnapshot, Engine, EngineError, OpenDebt, RoleAvailability, replay_from_store,
+        CasePhase, CaseSnapshot, DebtSubject::State, Engine, EngineError, OpenDebt,
+        RoleAvailability, replay_from_store,
     };
     use telar_core::protocol::{
         BoundKey, CaseId, DataMap, ExactJson, InstallationSpec, NonEmptyString, ProtocolName,
@@ -172,7 +173,7 @@ mod tests {
                 let case = w.case(i);
                 let seat = w.seat(who).clone();
                 w.eng
-                    .admit_answer(&case, &seat, &payload(p))
+                    .admit_answer(&case, &seat, State, &payload(p))
                     .and_then(|admitted| w.eng.submit_answer(&seat, admitted))
             }
             Op::Cancel(i) => w.eng.cancel_case(&w.case(i), String::from("stop")),
