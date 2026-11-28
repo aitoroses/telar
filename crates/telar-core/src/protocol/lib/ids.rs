@@ -37,6 +37,13 @@ pub fn is_identifier(value: &str) -> bool {
 }
 
 #[must_use]
+pub(super) fn is_namespaced_name(value: &str) -> bool {
+    value
+        .split_once('.')
+        .is_some_and(|(ns, rest)| is_identifier(ns) && is_identifier(rest))
+}
+
+#[must_use]
 pub(super) fn is_namespaced_or_id(value: &str) -> bool {
     match value.split_once('.') {
         Some((ns, rest)) => is_identifier(ns) && is_identifier(rest),
@@ -181,6 +188,11 @@ branded_id!(ClassName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(BoundName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(NonEmptyString, is_non_empty_text, "must not be empty");
 branded_id!(Namespace, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+branded_id!(
+    ValidatorId,
+    is_validator_id,
+    "must match ^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*/[a-z][a-z0-9-]*/[1-9][0-9]*$"
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NamespacedName {
@@ -230,6 +242,12 @@ impl NamespacedName {
 impl fmt::Display for NamespacedName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.full)
+    }
+}
+
+impl<'de> Deserialize<'de> for NamespacedName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(String::deserialize(deserializer)?).map_err(D::Error::custom)
     }
 }
 

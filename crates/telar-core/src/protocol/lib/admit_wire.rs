@@ -7,8 +7,8 @@ use super::schema::{TypeSchema, decode_type_schema};
 use super::spec::{
     ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec, CasesSpec,
     CasesSpecParts, CheckDecl, ChildrenCondition, ClassDecl, EffectSpec, EngineManagedFieldPolicy,
-    MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RosterSpec, SeatBinding,
-    SpecProblem, SpecProblemKind, StepBound, StepSpec, ViewKind, ViewPolicy,
+    HooksDecl, MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RosterSpec,
+    SeatBinding, SpecProblem, SpecProblemKind, StepBound, StepSpec, ViewKind, ViewPolicy,
 };
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -48,6 +48,8 @@ pub(super) struct RawSpec {
     messages: BTreeMap<MessageKindName, MessageDecl>,
     root: ProtocolName,
     protocols: BTreeMap<ProtocolName, RawProtocol>,
+    #[serde(default)]
+    hooks: HooksDecl,
     roster: RawRoster,
 }
 
@@ -226,6 +228,7 @@ pub(super) fn convert_raw_spec(
         messages: raw.messages,
         root: raw.root,
         protocols,
+        hooks: raw.hooks,
         canonical_cases_json,
         cases_hash,
     });
