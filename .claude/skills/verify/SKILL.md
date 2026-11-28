@@ -1,0 +1,88 @@
+---
+name: verify
+description: Drive the real `telar` CLI binary the way a user does and capture proof. Covers `telar --version`, `check scenario`, `scenario run` (with `--trail`, `--allow-unsupported`), `scenario replay`, and stdio plugins through `--plugin/--exec/--arg`. Use to prove a change to telar-cli, telar-scenario, telar-store or the stdio protocol works end to end, not just in unit tests.
+---
+
+# Verify telar
+
+The user surface is one short-lived binary, `telar`. There is no server. Each drive builds the binary once, runs it in a scratch directory that only this run owns, and writes the command, stdout, stderr, exit code and trail contents to an evidence directory that cleanup keeps.
+
+All steps go through [`scripts/verify.sh`](scripts/verify.sh). Run it from anywhere inside the checkout. It locates the repo with `git` and the binary with `cargo metadata`, so it works from a worktree. The feature recipes are in [`features/README.md`](features/README.md).
+
+## Launch
+
+```sh
+S=.claude/skills/verify/scripts/verify.sh
+$S build                 # cargo build --locked -p telar-cli, then prints "telar 0.1.0"
+$S new <label>           # prints "run dir: ..." and "scratch: ..."
+```
+
+`new` runs the doctor, records `HEAD`, creates a fresh scratch directory under `$TMPDIR/telar-verify.XXXXXX` and copies into it the shipped example `t2-gated-check.scenario.json`, its spec `t2-gated-check.spec.json`, and the fixtures from [`fixtures/`](fixtures/). Ready means `new` printed `doctor: ok`. Keep the two printed paths as `RUN` and `SCRATCH` for the rest of the run.
+
+Two runs never share state. Each `new` makes its own scratch and evidence directory, and trails are written inside the scratch.
+
+## Doctor
+
+```sh
+$S doctor
+```
+
+Read only. It prints `doctor: ok telar <version> <binary> head <sha>` and exits 0, or names each problem and exits 1:
+
+- `MISSING binary`: run `$S build`.
+- `VERSION`: the binary's `--version` differs from `telar-cli`'s `Cargo.toml` version.
+- `STALE <file>`: a source file under `crates/`, `Cargo.toml` or `Cargo.lock` is newer than the binary. Rebuild before you trust any result.
+- `MISSING tool jq|sqlite3`: the plugin stub needs `jq` and trail evidence needs `sqlite3`.
+
+## Drive
+
+```sh
+$S run "$RUN" <name> <telar args...>
+```
+
+`run` executes the built binary with the scratch directory as its working directory, so relative paths name files in `SCRATCH`. It saves `<name>.cmd`, `<name>.stdout`, `<name>.stderr` and `<name>.exit` in `RUN`, prints them, and ends with `exit=<code>`. Use a new `<name>` for every command.
+
+Use absolute `SCRATCH` paths for `--exec` and `--arg` values. Pass plugin flags before `--`, and scenario paths after it.
+
+```sh
+$S run "$RUN" check   check scenario t2-gated-check.scenario.json
+$S run "$RUN" live    scenario run --trail live.sqlite t2-gated-check.scenario.json
+$S run "$RUN" replay  scenario replay live.sqlite
+$S trail "$RUN" live.sqlite
+```
+
+The output contract a drive asserts on:
+
+| Command | Success line (stdout, exit 0) | Failure (stderr) |
+|---|---|---|
+| `--version` | `telar <version>` | none |
+| `check scenario <paths>` | `VALID <path>: <id> (<n> steps)` | `INVALID <path>:` then `  <json-path>: <message>`, exit 1 |
+| `scenario run <paths>` | `PASSED <path> (<id>, <n> steps, replay ok)` | `FAILED` or `REPLAY_MISMATCH` or `INVALID`, exit 1. `UNSUPPORTED`, exit 2, or 0 with `--allow-unsupported` |
+| `scenario replay <trail>` | `REPLAY_OK <trail>: <c> cases, <e> entries` | `REPLAY_ERROR <trail>: <reason>`, exit 1 |
+| bad arguments | none | `error: <message>` or `error: usage: ...`, exit 1 |
+
+## Evidence
+
+Evidence lives in `RUN`, which is `<cargo target dir>/verify/<UTC stamp>-<label>/`, normally `target/verify/...` in the checkout. It is git-ignored and survives cleanup. `cargo clean` deletes it.
+
+- Every drive leaves `<name>.cmd`, `.stdout`, `.stderr` and `.exit`. A proof quotes the success or failure line and the exit code from these files, not from memory.
+- A run with `--trail` has a side effect: the SQLite trail. Run `$S trail "$RUN" <trail.sqlite>` to copy it into `RUN` and dump its `facts` table to `<trail>.facts.tsv`. Prove the side effect from this dump, then prove the trail is usable with a separate `scenario replay` process.
+- A stdio plugin proof includes the plugin's own record. The stub writes each call frame it receives to the file given as its first argument and one line per launch to `<that file>.launches`. Copy both into `RUN` before cleanup.
+- `PASSED ... replay ok` from `scenario run` is the runner replaying its own in-memory trail. It does not prove that a stored trail replays. Only a separate `scenario replay` process proves that.
+- A run without `--trail` writes no files. Confirm it with `ls "$SCRATCH"` before and after when a change touches the store.
+- `doctor.txt` and `head` in `RUN` record which binary and commit the evidence is for.
+
+## Cleanup
+
+```sh
+$S cleanup "$RUN"
+```
+
+It stops any process whose command line contains the scratch path (only plugin children this run started can match), removes the scratch directory, and lists the evidence it kept. It refuses any path that is not a `telar-verify.*` scratch directory. Run it after every run, failed ones too. To drop old evidence, delete `target/verify/<run>` by hand.
+
+## Helpers
+
+- [`scripts/verify.sh`](scripts/verify.sh): `build | doctor | new <label> | run <run-dir> <name> [telar args...] | trail <run-dir> <trail.sqlite> | cleanup <run-dir>`.
+- [`fixtures/plugin.sh`](fixtures/plugin.sh): a stdio plugin that fills `input:guild.config-check`. Invoke it as `--plugin guild --exec "$SCRATCH/plugin.sh" --arg "$SCRATCH/calls.log"`. It answers with `guild.team` from the scenario config's `team`, or sends an error frame `BAD_CFG` when the config has no `team`.
+- [`fixtures/plugin.scenario.json`](fixtures/plugin.scenario.json): one step that needs the `guild` plugin and expects `guild.team` = `alpha`.
+- [`fixtures/invalid.scenario.json`](fixtures/invalid.scenario.json): a scenario that `check scenario` refuses.
