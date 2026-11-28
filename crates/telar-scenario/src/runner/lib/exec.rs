@@ -9,7 +9,7 @@ use crate::loader::{
 use crate::matcher::{
     entry_to_match_value, matches_subset, substitute_aliases, substitute_exact_aliases,
 };
-use crate::plugin::{PluginHost, PluginSet};
+use crate::plugin::{PluginHost, PluginSet, StdioSendGate};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{
@@ -257,6 +257,45 @@ struct StepCtx<'a, 'b> {
     scenario_config: Option<&'a Value>,
 }
 
+fn attach_send_gate(
+    engine: &mut Engine<SqliteTrailStore, ManualClock>,
+    plugins: Option<&PluginSet<'_>>,
+) -> Result<Option<StdioSendGate>, ScenarioOutcome> {
+    let Some(send_hook) = engine.spec().cases().hooks().send.clone() else {
+        return Ok(None);
+    };
+    let set = plugins.ok_or_else(|| ScenarioOutcome::Failed {
+        failures: vec![ScenarioFailure::new(
+            0,
+            "send_hook",
+            format!("hooks.send ({send_hook}) requires a configured plugin"),
+        )],
+    })?;
+    let gate =
+        StdioSendGate::from_plugin_set(send_hook, set).map_err(|err| ScenarioOutcome::Failed {
+            failures: vec![ScenarioFailure::new(0, "send_hook", err.to_string())],
+        })?;
+    engine.set_send_gate(Box::new(gate.clone()));
+    Ok(Some(gate))
+}
+
+fn shutdown_hosts(
+    steps_len: usize,
+    send_gate: Option<StdioSendGate>,
+    plugin_host: PluginHost<'_>,
+) -> Result<(), ScenarioOutcome> {
+    if let Some(gate) = send_gate {
+        gate.shutdown().map_err(|err| {
+            let f = ScenarioFailure::new(steps_len, "send_hook.shutdown", err.to_string());
+            ScenarioOutcome::Failed { failures: vec![f] }
+        })?;
+    }
+    plugin_host.shutdown().map_err(|err| {
+        let f = ScenarioFailure::new(steps_len, "plugin.shutdown", err.to_string());
+        ScenarioOutcome::Failed { failures: vec![f] }
+    })
+}
+
 fn execute_steps(
     scenario: &LoadedScenario,
     store: SqliteTrailStore,
@@ -272,6 +311,7 @@ fn execute_steps(
     .map_err(|err| ScenarioOutcome::Failed {
         failures: vec![ScenarioFailure::new(0, "engine.init", err.to_string())],
     })?;
+    let send_gate = attach_send_gate(&mut engine, plugins)?;
     let mut state = StepState {
         aliases: BTreeMap::new(),
         consumed: BTreeMap::new(),
@@ -295,13 +335,13 @@ fn execute_steps(
         };
         let failures = check_step_expect(idx, step, &result, &view);
         if !failures.is_empty() {
+            if let Some(gate) = &send_gate {
+                drop(gate.shutdown());
+            }
             return Err(ScenarioOutcome::Failed { failures });
         }
     }
-    plugin_host.shutdown().map_err(|err| {
-        let f = ScenarioFailure::new(scenario.steps.len(), "plugin.shutdown", err.to_string());
-        ScenarioOutcome::Failed { failures: vec![f] }
-    })?;
+    shutdown_hosts(scenario.steps.len(), send_gate, plugin_host)?;
     let baseline = LiveWorld {
         cases: engine.snapshots(),
         extensions: engine.extension_observations().clone(),

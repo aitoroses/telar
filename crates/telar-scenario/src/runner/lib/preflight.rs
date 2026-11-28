@@ -34,7 +34,12 @@ pub fn preflight(
     plugin_namespaces: &BTreeSet<Namespace>,
 ) -> Vec<UnsupportedFeature> {
     let mut out = Vec::new();
-    preflight_spec(scenario.spec.cases(), validators, &mut out);
+    preflight_spec(
+        scenario.spec.cases(),
+        validators,
+        plugin_namespaces,
+        &mut out,
+    );
     if scenario.config.is_some() && plugin_namespaces.is_empty() {
         out.push(UnsupportedFeature::new(
             "config",
@@ -58,16 +63,22 @@ pub fn preflight(
 fn preflight_spec(
     cases: &CasesSpec,
     validators: &ValidatorRegistry,
+    plugin_namespaces: &BTreeSet<Namespace>,
     out: &mut Vec<UnsupportedFeature>,
 ) {
     for (name, schema) in cases.schemas() {
         collect_unregistered_validators(schema, &format!("spec.schemas.{name}"), validators, out);
     }
-    if let Some(send_hook) = &cases.hooks().send {
+    if let Some(send_hook) = &cases.hooks().send
+        && !plugin_namespaces.contains(send_hook.namespace())
+    {
         out.push(UnsupportedFeature::new(
             "spec.hooks.send",
             format!("hook:{send_hook}"),
-            format!("hooks.send ({send_hook}) is not yet supported"),
+            format!(
+                "hooks.send ({send_hook}) requires --plugin {}",
+                send_hook.namespace()
+            ),
         ));
     }
     for action_id in cases.actions().keys() {

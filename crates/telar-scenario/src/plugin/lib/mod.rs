@@ -1,8 +1,10 @@
 mod codec;
+mod send_hook;
 
 pub use self::codec::{
     OpenDecl, StdioFrame, decode_wire_frame, encode_wire_frame, stdio_schema_value,
 };
+pub use self::send_hook::StdioSendGate;
 
 use core::fmt;
 use core::time::Duration;
@@ -264,12 +266,20 @@ impl<'a> PluginSet<'a> {
     pub fn is_empty(&self) -> bool {
         self.commands.is_empty()
     }
+
+    #[must_use]
+    pub fn command_for(&self, namespace: &Namespace) -> Option<(ProcessPower, AllowedCommand)> {
+        self.commands
+            .get(namespace)
+            .cloned()
+            .map(|cmd| (self.process.clone(), cmd))
+    }
 }
 
-struct LivePlugin {
-    declared: DeclaredPlugin,
-    process: GrantedStdioProcess,
-    next_call_id: u64,
+pub(super) struct LivePlugin {
+    pub(super) declared: DeclaredPlugin,
+    pub(super) process: GrantedStdioProcess,
+    pub(super) next_call_id: u64,
 }
 
 #[derive(Debug)]
@@ -385,7 +395,7 @@ impl<'a> PluginHost<'a> {
     }
 }
 
-fn check_trailing_stdout(lines: &[String]) -> Option<PluginError> {
+pub(super) fn check_trailing_stdout(lines: &[String]) -> Option<PluginError> {
     let mut first_err = None;
     for line in lines {
         let err = match decode_wire_frame(line) {
@@ -427,7 +437,7 @@ fn build_call_frame(
     }
 }
 
-fn read_reply_handling_callbacks(
+pub(super) fn read_reply_handling_callbacks(
     proc_handle: &mut GrantedStdioProcess,
     active_point: &ExtensionPoint,
     deadline: CallDeadline,

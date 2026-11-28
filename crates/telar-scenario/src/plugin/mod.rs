@@ -2,5 +2,5 @@ mod lib;
 
 pub use self::lib::{
     ActiveCall, DeclaredPlugin, OpenDecl, PluginError, PluginHost, PluginSet, StdioFrame,
-    decode_wire_frame, encode_wire_frame, stdio_schema_value,
+    StdioSendGate, decode_wire_frame, encode_wire_frame, stdio_schema_value,
 };

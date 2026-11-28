@@ -137,6 +137,13 @@ mod tests {
         scen["spec"]["hooks"] = json!({ "send": "guild.send" });
         let loaded =
             load_scenario_from_str(&serde_json::to_string(&scen).unwrap(), None, "").unwrap();
+        let without_plugins = preflight(&loaded, &ValidatorRegistry::new(), &BTreeSet::new());
+        assert!(
+            without_plugins
+                .iter()
+                .any(|r| r.path == "spec.hooks.send" && r.feature == "hook:guild.send"),
+            "got: {without_plugins:?}"
+        );
         let plugins = BTreeSet::from([Namespace::new("guild").unwrap()]);
         let reasons = preflight(&loaded, &ValidatorRegistry::new(), &plugins);
         assert!(
@@ -147,9 +154,7 @@ mod tests {
             "got: {reasons:?}"
         );
         assert!(
-            reasons
-                .iter()
-                .any(|r| r.path == "spec.hooks.send" && r.feature == "hook:guild.send"),
+            !reasons.iter().any(|r| r.path == "spec.hooks.send"),
             "got: {reasons:?}"
         );
     }
