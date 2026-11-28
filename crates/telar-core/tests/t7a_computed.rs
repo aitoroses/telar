@@ -309,9 +309,9 @@ mod tests {
         eng: &Engine<TestStore, ManualClock>,
         edit: impl FnOnce(&mut Vec<StoredEntry>),
     ) -> Result<ReplayedWorld, ReplayError> {
-        let mut entries = eng.store().read_all().unwrap();
+        let mut entries = eng.store().read_all()?;
         edit(&mut entries);
-        let artifacts = eng.store().read_spec_artifacts().unwrap();
+        let artifacts = eng.store().read_spec_artifacts()?;
         let forged = TestStore { artifacts, entries };
         replay_from_store_with(&forged, &ValidatorRegistry::new(), &mut GreaterThan)
     }
