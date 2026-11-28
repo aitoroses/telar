@@ -2,14 +2,14 @@ expect: one batch per call violated
 bug: commit_batch forgets to advance the batch counter, so two calls share one batch id
 
 diff --git a/crates/telar-core/src/case/lib/engine.rs b/crates/telar-core/src/case/lib/engine.rs
-index 310cd3f..1b92439 100644
+index bca5f32..df88bcd 100644
 --- a/crates/telar-core/src/case/lib/engine.rs
 +++ b/crates/telar-core/src/case/lib/engine.rs
-@@ -773,7 +773,6 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
+@@ -965,7 +965,6 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
              .collect();
          self.reducer.replace_table(staged.table);
          self.next_case = staged.next_case;
 -        self.next_batch = self.next_batch.saturating_add(1);
          self.next_fact = staged.next_fact;
+         self.next_hook_step = staged.next_hook_step;
          Ok(committed)
-     }
