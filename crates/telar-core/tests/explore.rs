@@ -9,14 +9,14 @@ mod tests {
     use std::sync::OnceLock;
     use std::{panic, thread};
     use telar_core::case::{
-        CasePhase, CaseSnapshot, Engine, EngineError, RoleAvailability, replay_from_store,
+        CasePhase, CaseSnapshot, Engine, EngineError, OpenDebt, RoleAvailability, replay_from_store,
     };
     use telar_core::protocol::{
-        CaseId, DataMap, ExactJson, InstallationSpec, NonEmptyString, ProtocolName, RoleName,
-        StoredInstallationSpec, ValidatorRegistry,
+        BoundKey, CaseId, DataMap, ExactJson, InstallationSpec, NonEmptyString, ProtocolName,
+        RoleName, StoredInstallationSpec, ValidatorRegistry,
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatRecord};
-    use telar_core::trail::AnswerShape;
+    use telar_core::trail::{AnswerShape, BoundResolutionKind, Fact};
     use telar_core::world::ManualClock;
 
     const SPEC: &str = include_str!("fixtures/guild-like.spec.json");
@@ -28,6 +28,8 @@ mod tests {
         "cancelled parent of a child",
         "closed parent of a child",
         "owner away",
+        "bound held",
+        "held bound refused",
     ];
 
     type Eng = Engine<TestStore, ManualClock>;
@@ -137,21 +139,15 @@ mod tests {
         World { eng, seats }
     }
 
-    fn apply(w: &mut World, op: Op) -> Result<(), EngineError> {
+    fn apply(w: &mut World, op: Op) -> Result<Vec<Entry>, EngineError> {
         match op {
             Op::Answer(i, who, p) => {
                 let case = w.case(i);
                 let seat = w.seat(who).clone();
-                w.eng.submit_answer(&case, &seat, payload(p)).map(drop)
+                w.eng.submit_answer(&case, &seat, payload(p))
             }
-            Op::Cancel(i) => {
-                let case = w.case(i);
-                w.eng.cancel_case(&case, String::from("stop")).map(drop)
-            }
-            Op::Owner(a) => w
-                .eng
-                .set_role_availability(role("owner"), a, None)
-                .map(drop),
+            Op::Cancel(i) => w.eng.cancel_case(&w.case(i), String::from("stop")),
+            Op::Owner(a) => w.eng.set_role_availability(role("owner"), a, None),
         }
     }
 
@@ -203,7 +199,14 @@ mod tests {
     fn key(eng: &Eng) -> u64 {
         let mut h = DefaultHasher::new();
         let debts: Vec<_> = eng.snapshots().keys().map(|c| eng.debts(c)).collect();
-        let state = (eng.snapshots(), eng.seats(), eng.role_availability(), debts);
+        let held = held(&eng.store().read_all().unwrap());
+        let state = (
+            eng.snapshots(),
+            eng.seats(),
+            eng.role_availability(),
+            debts,
+            held,
+        );
         format!("{state:?}").hash(&mut h);
         h.finish()
     }
@@ -271,12 +274,41 @@ mod tests {
         }
     }
 
+    type Called = Result<Vec<Entry>, EngineError>;
+
     struct Before {
         trail: Vec<StoredEntry>,
         cases: BTreeMap<CaseId, CaseSnapshot>,
         seats: BTreeMap<SeatId, SeatRecord>,
         available: BTreeMap<RoleName, bool>,
+        debts: Vec<Vec<OpenDebt>>,
         bound_owner: Vec<(CaseId, Who)>,
+        held: BTreeSet<(CaseId, BoundKey)>,
+    }
+
+    fn all_debts(eng: &Eng) -> Vec<Vec<OpenDebt>> {
+        eng.snapshots().keys().map(|c| eng.debts(c)).collect()
+    }
+
+    fn facts(trail: &[StoredEntry]) -> Vec<Fact> {
+        let checked = trail.iter().map(|e| e.clone().check().unwrap());
+        checked.map(|e| e.fact().clone()).collect()
+    }
+
+    fn held(trail: &[StoredEntry]) -> BTreeSet<(CaseId, BoundKey)> {
+        let mut out = BTreeSet::new();
+        for fact in facts(trail) {
+            if let Fact::BoundResolved {
+                case_id,
+                bound,
+                resolution: BoundResolutionKind::Hold,
+                ..
+            } = fact
+            {
+                out.insert((case_id, bound));
+            }
+        }
+        out
     }
 
     impl Before {
@@ -288,41 +320,46 @@ mod tests {
                 .filter(|(_, d)| d.shape == AnswerShape::bound_resolution())
                 .filter_map(|(c, d)| who_of(&d.role).map(|w| (c, w)))
                 .collect();
+            let trail = eng.store().read_all().unwrap();
             Self {
-                trail: eng.store().read_all().unwrap(),
+                held: held(&trail),
+                trail,
                 cases: eng.snapshots(),
                 seats: eng.seats().clone(),
                 available: eng.role_availability().clone(),
+                debts: all_debts(eng),
                 bound_owner,
             }
         }
     }
 
-    fn check_batch(before: &Before, after: &[StoredEntry], expect: Option<usize>, path: &[Op]) {
+    fn check_batch(before: &Before, after: &[StoredEntry], res: &Called, path: &[Op]) {
         let fail = |d: &str| violated("one batch per call", d, path);
         if after.get(..before.trail.len()) != Some(before.trail.as_slice()) {
             fail("an earlier trail entry changed or vanished");
         }
         let added = after.get(before.trail.len()..).unwrap_or_default();
         let batches: BTreeSet<_> = added.iter().map(|e| e.batch_id.as_str()).collect();
-        if batches.len() > 1
-            || before
-                .trail
-                .iter()
-                .any(|e| batches.contains(e.batch_id.as_str()))
-        {
+        let reused = |e: &StoredEntry| batches.contains(e.batch_id.as_str());
+        if batches.len() > 1 || before.trail.iter().any(reused) {
             fail(&format!("appended entries span batches {batches:?}"));
         }
-        match expect {
-            Some(n) if n != added.len() => {
-                violated(
-                    "refusal changes nothing",
-                    "it appended other than its entries",
-                    path,
-                );
-            }
-            None if added.is_empty() => fail("accepted call appended nothing"),
-            Some(_) | None => {}
+        let reported: Vec<_> = match res {
+            Ok(entries) | Err(EngineError::BoundReached { entries, .. }) => entries.as_slice(),
+            Err(_) => &[],
+        }
+        .iter()
+        .map(Entry::to_stored)
+        .collect();
+        match (res.is_ok(), added == reported.as_slice()) {
+            (true, false) => fail("accepted call reported other entries than it appended"),
+            (false, false) => violated(
+                "refusal changes nothing",
+                "it appended other than its entries",
+                path,
+            ),
+            (true, true) if added.is_empty() => fail("accepted call appended nothing"),
+            (true | false, true) => {}
         }
     }
 
@@ -336,7 +373,8 @@ mod tests {
         let eng = &w.eng;
         let changed = before.cases != eng.snapshots()
             || &before.seats != eng.seats()
-            || &before.available != eng.role_availability();
+            || &before.available != eng.role_availability()
+            || before.debts != all_debts(eng);
         let appended =
             !matches!(err, EngineError::BoundReached { entries, .. } if !entries.is_empty());
         if changed && appended {
@@ -344,7 +382,14 @@ mod tests {
         }
     }
 
-    fn check_bound(before: &Before, w: &World, op: Op, res: &Result<(), EngineError>, path: &[Op]) {
+    fn owes_bound(eng: &Eng, case: &CaseId) -> bool {
+        let debts = eng.debts(case);
+        debts
+            .iter()
+            .any(|d| d.shape == AnswerShape::bound_resolution())
+    }
+
+    fn check_bound(before: &Before, w: &World, op: Op, res: &Called, path: &[Op]) {
         let Op::Answer(i, who, p) = op else { return };
         let case = w.case(i);
         if !before.bound_owner.contains(&(case.clone(), who)) || (p != HOLD && p != ABORT) {
@@ -352,6 +397,13 @@ mod tests {
         }
         if let Err(e) = res {
             violated("bound debt is payable", &format!("{e}"), path);
+        }
+        if p == HOLD && owes_bound(&w.eng, &case) {
+            violated(
+                "bound debt is payable",
+                &format!("Hold left the debt on {case}"),
+                path,
+            );
         }
         let cancelled = |s: &CaseSnapshot| s.phase() == CasePhase::Cancelled;
         let tree_cancelled = w.eng.snapshot(&case).is_some_and(cancelled)
@@ -362,18 +414,48 @@ mod tests {
         }
     }
 
-    fn check_call(before: &Before, w: &World, op: Op, res: &Result<(), EngineError>, path: &[Op]) {
+    fn check_locks(before: &Before, after: &[StoredEntry], path: &[Op]) {
+        let added = after.get(before.trail.len()..).unwrap_or_default();
+        for fact in facts(added) {
+            if let Fact::BoundLimitReached { case_id, bound, .. } = fact
+                && before.held.contains(&(case_id.clone(), bound.clone()))
+            {
+                let d = format!("held bound {bound:?} on {case_id} reached its limit again");
+                violated("bound debt is payable", &d, path);
+            }
+        }
+    }
+
+    fn check_call(before: &Before, w: &World, op: Op, res: &Called, path: &[Op]) {
         let after = w.eng.store().read_all().unwrap();
-        let expect = match res {
-            Ok(()) => None,
-            Err(EngineError::BoundReached { entries, .. }) => Some(entries.len()),
-            Err(_) => Some(0),
-        };
-        check_batch(before, &after, expect, path);
+        check_batch(before, &after, res, path);
         check_bound(before, w, op, res, path);
+        check_locks(before, &after, path);
         if let Err(e) = res {
             check_refusal(before, w, e, path);
         }
+    }
+
+    fn call_labels(before: &Before, op: Op, res: &Called) -> Vec<&'static str> {
+        let Op::Answer(i, who, p) = op else {
+            return Vec::new();
+        };
+        let held = before
+            .held
+            .iter()
+            .any(|(c, _)| before.cases.keys().nth(i) == Some(c));
+        let owed = before
+            .bound_owner
+            .iter()
+            .any(|(c, w)| *w == who && before.cases.keys().nth(i) == Some(c));
+        let refused = matches!(res, Err(EngineError::BoundReached { .. }));
+        [
+            (owed && p == HOLD && res.is_ok(), "bound held"),
+            (held && refused, "held bound refused"),
+        ]
+        .into_iter()
+        .filter_map(|(hit, label)| hit.then_some(label))
+        .collect()
     }
 
     struct Search {
@@ -382,7 +464,7 @@ mod tests {
     }
 
     struct Found {
-        key: u64,
+        key: Option<u64>,
         path: Vec<Op>,
         labels: Vec<&'static str>,
     }
@@ -433,16 +515,28 @@ mod tests {
             let mut trail = path.to_vec();
             trail.push(op);
             check_call(&before, &w, op, &res, &trail);
+            let labels = call_labels(&before, op, &res);
             if before.trail.len() == w.eng.store().read_all().unwrap().len() {
+                found.push(Found {
+                    key: None,
+                    path: trail,
+                    labels,
+                });
                 continue;
             }
+            check_replay(&w, &trail);
             let key = key(&w.eng);
-            if !seen.contains(&key) {
-                check_replay(&w, &trail);
+            let fresh = !seen.contains(&key);
+            if fresh {
                 check_children(&w.eng, &trail);
-                let (path, labels) = (trail, world_labels(&w.eng));
-                found.push(Found { key, path, labels });
             }
+            let labels = [labels, world_labels(&w.eng)].concat();
+            let key = fresh.then_some(key);
+            found.push(Found {
+                key,
+                path: trail,
+                labels,
+            });
             w = build(path);
         }
         found
@@ -471,7 +565,7 @@ mod tests {
         let mut next = Vec::new();
         for found in expand_level(frontier, &search.seen) {
             search.reached.extend(found.labels);
-            if search.seen.insert(found.key) {
+            if found.key.is_some_and(|k| search.seen.insert(k)) {
                 next.push(found.path);
             }
         }

@@ -2,6 +2,7 @@
 mod tests {
     use proptest::prelude::*;
     use proptest::test_runner::RngSeed;
+    use serde_json::Value;
     use telar_core::protocol::{JsonNumber, canonicalize_json, parse_exact_json};
 
     #[derive(Debug, PartialEq, Eq)]
@@ -38,7 +39,9 @@ mod tests {
         let shortest = format!("{x:e}");
         let digits = shortest.split('e').next().unwrap_or_default();
         let count = digits.chars().filter(char::is_ascii_digit).count();
-        format!("{x:.prec$e}", prec = count.saturating_sub(1))
+        let fixed = format!("{x:.prec$e}", prec = count.saturating_sub(1));
+        let round_trips = fixed.parse().is_ok_and(|y| same_double(x, y));
+        if round_trips { fixed } else { shortest }
     }
 
     fn admitted_by_rule(text: &str) -> bool {
@@ -50,6 +53,32 @@ mod tests {
 
     fn same_double(a: f64, b: f64) -> bool {
         a.to_bits() == b.to_bits() || (a == 0.0 && b == 0.0)
+    }
+
+    fn power_of_two_bits() -> impl Iterator<Item = u64> {
+        let subnormal = (0..52).map(|k| 1_u64 << k);
+        let normal = (1..2047_u64).map(|e| e << 52);
+        subnormal.chain(normal)
+    }
+
+    #[test]
+    fn every_power_of_two_and_its_neighbours_follow_rfc_8785() {
+        let near = |b: u64| [b.saturating_sub(1), b, b.saturating_add(1)];
+        let bits = power_of_two_bits().flat_map(near);
+        let doubles = bits.flat_map(|b| [f64::from_bits(b), -f64::from_bits(b)]);
+        for x in doubles.filter(|x| x.is_finite()) {
+            let rfc = canonicalize_json(&Value::from(x)).unwrap();
+            assert_eq!(
+                decimal(&rfc),
+                decimal(&canonical(x)),
+                "oracle disagrees on {x:e}"
+            );
+            let read = JsonNumber::parse(&rfc).map(|n| n.as_f64());
+            assert!(
+                read.is_ok_and(|y| same_double(x, y)),
+                "reader refuses {rfc}"
+            );
+        }
     }
 
     fn config() -> ProptestConfig {
