@@ -2,7 +2,8 @@
 mod tests {
     use serde_json::Value;
     use telar_core::protocol::{
-        canonicalize_json, parse_exact_json, parse_strict_json, sha256_hex,
+        JsonNumber, StrictJsonError, canonicalize_json, parse_exact_json, parse_strict_json,
+        sha256_hex,
     };
 
     const VECTORS_JSON: &str = include_str!("../../../docs/design/examples/t2-spec-vectors.json");
@@ -50,19 +51,48 @@ mod tests {
             assert!(parse_strict_json(bad).is_err(), "expected error for {bad}");
         }
         let exact =
-            parse_exact_json(r#"{"a":1.00000000000000001,"b":0.99999999999999999,"c":5000.0}"#)
+            parse_exact_json(r#"{"a":1.0000000000000002,"b":0.9999999999999999,"c":5000.0}"#)
                 .unwrap();
         assert_eq!(
             exact.get("a").unwrap().as_number().unwrap().as_str(),
-            "1.00000000000000001"
+            "1.0000000000000002"
         );
         assert_eq!(
             exact.get("b").unwrap().as_number().unwrap().as_str(),
-            "0.99999999999999999"
+            "0.9999999999999999"
         );
         assert_eq!(
             exact.get("c").unwrap().as_number().unwrap().as_str(),
             "5000.0"
         );
+    }
+
+    #[test]
+    fn runtime_exact_json_enforces_canonical_number_roundtrip_with_path() {
+        for raw in ["1e-324", "0.30000000000000001", "1e400"] {
+            let doc = format!(r#"{{"payload":{{"operation":{{"maxUsd":{raw}}}}}}}"#);
+            let err = parse_exact_json(&doc).unwrap_err();
+            assert_eq!(
+                err.path(),
+                "payload.operation.maxUsd",
+                "raw={raw} err={err}"
+            );
+            assert!(
+                err.to_string().contains("payload.operation.maxUsd"),
+                "raw={raw} err={err}"
+            );
+            assert!(JsonNumber::parse(raw).is_err(), "raw={raw}");
+        }
+        for raw in ["1e-324", "0.30000000000000001"] {
+            let err = parse_exact_json(&format!(r#"{{"n":{raw}}}"#)).unwrap_err();
+            assert!(
+                matches!(err, StrictJsonError::NonCanonicalNumber { ref path, .. } if path == "n"),
+                "expected NonCanonicalNumber at n for {raw}, got {err:?}"
+            );
+        }
+        for ok in ["0.1", "5000.0", "5e-324"] {
+            let parsed = parse_exact_json(&format!(r#"{{"n":{ok}}}"#)).unwrap();
+            assert_eq!(parsed.get("n").unwrap().as_number().unwrap().as_str(), ok);
+        }
     }
 }

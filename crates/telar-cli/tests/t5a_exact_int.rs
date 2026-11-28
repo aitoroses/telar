@@ -7,7 +7,7 @@ mod tests {
     use std::path::Path;
     use telar_scratch::scratch;
 
-    const NEAR: &str = "1.00000000000000001";
+    const NEAR: &str = "1.0000000000000002";
 
     const INT_SPEC: &str = r#"{"format":"telar.spec/1","name":"t5a-int","governedBy":"ops","schemas":{"d-open":{"kind":"struct","fields":{"area":{"schema":{"kind":"string","nonEmpty":true}},"count":{"schema":{"kind":"number","integer":true}}}},"d-full":{"kind":"struct","fields":{"area":{"schema":{"kind":"string","nonEmpty":true}},"count":{"schema":{"kind":"number","integer":true}},"recorded":{"schema":{"kind":"number","integer":true}}}},"ans":{"kind":"struct","fields":{"n":{"schema":{"kind":"number","integer":true}}}},"msg":{"kind":"struct","fields":{"n":{"schema":{"kind":"number","integer":true}}}}},"classes":{"ops":{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}},"roles":{"actor":{"view":"all"}},"checks":{},"actions":{},"messages":{"note":{"payload":"msg","template":"n={{n}}","ack":{"kind":"none"}}},"root":"w","protocols":{"w":{"states":["open","done"],"start":"open","final":["done"],"data":"d-full","openData":"d-open","engineManagedFields":{"recorded":{"default":0,"allowFromParentEffect":false}},"children":[],"bounds":{"b":{"max":2,"byField":{"field":"area","values":{"alpha":1}},"onLimit":"actor"}},"steps":[{"name":"step1","from":"open","to":"open","needs":[{"kind":"answer","roles":["actor"],"shape":"ans"}],"then":[{"kind":"record-data","mode":"set","targetField":"recorded","fromAnswerField":"n"}],"bound":{"ref":"b"}},{"name":"finish","from":"open","to":"done","needs":[{"kind":"message","messageKind":"note","fromRoles":["actor"]}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
@@ -393,6 +393,68 @@ mod tests {
                 &dir,
                 &format!("n4-{tag}"),
                 &scen_json(&format!("t5a/n4-{tag}"), N4_SPEC, "{}", &steps),
+            );
+            telar()
+                .args(["scenario", "replay", &trail])
+                .assert()
+                .code(0)
+                .stdout(contains("REPLAY_OK"));
+        }
+    }
+
+    const SPEND_SPEC: &str = r#"{"format":"telar.spec/1","name":"spend-num","governedBy":"policy","schemas":{"data":{"kind":"struct","fields":{"budget":{"schema":{"kind":"number","exclusiveMin":0}},"approved":{"optional":true,"schema":{"kind":"number","exclusiveMin":0}}}},"open-data":{"kind":"struct","fields":{"budget":{"schema":{"kind":"number","exclusiveMin":0}}}},"reply":{"kind":"struct","fields":{"maxUsd":{"schema":{"kind":"number","exclusiveMin":0}}}}},"classes":{"policy":{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}},"roles":{"actor":{"view":"all"}},"checks":{},"actions":{},"messages":{},"root":"work","protocols":{"work":{"states":["open","done"],"start":"open","final":["done"],"data":"data","openData":"open-data","steps":[{"name":"approve","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"reply"}],"then":[{"kind":"record-data","mode":"set","targetField":"approved","fromAnswerField":"maxUsd"}]}],"children":[]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+
+    #[test]
+    fn f2_runtime_numbers_refuse_non_roundtrippable_at_field_path() {
+        let dir = scratch("t5a-f2-bad").unwrap();
+        for (tag, bad) in [
+            ("underflow", "1e-324"),
+            ("inexact", "0.30000000000000001"),
+            ("overflow", "1e400"),
+        ] {
+            let steps = format!(
+                r#"[{{"input":{{"kind":"open","protocol":"work","data":{{"budget":10}},"as":"c"}}}},{{"input":{{"kind":"bind-seat","role":"actor","binding":"all","as":"s"}}}},{{"input":{{"kind":"answer","case":"$c","seat":"$s","payload":{{"maxUsd":{bad}}}}},"expect":{{"phases":{{"$c":"closed"}}}}}}]"#
+            );
+            let p = write_text(
+                &dir,
+                &format!("bad-ans-{tag}.scenario.json"),
+                &scen_json(&format!("t5a/f2-bad-{tag}"), SPEND_SPEC, "{}", &steps),
+            );
+            telar()
+                .args(["scenario", "run", &p])
+                .assert()
+                .code(1)
+                .stderr(contains("steps[2].input.payload.maxUsd"));
+        }
+        let bad_open =
+            r#"[{"input":{"kind":"open","protocol":"work","data":{"budget":1e-324},"as":"c"}}]"#;
+        let p_open = write_text(
+            &dir,
+            "bad-open.scenario.json",
+            &scen_json("t5a/f2-bad-open", SPEND_SPEC, "{}", bad_open),
+        );
+        telar()
+            .args(["scenario", "run", &p_open])
+            .assert()
+            .code(1)
+            .stderr(contains("steps[0].input.data.budget"));
+    }
+
+    #[test]
+    fn f2_runtime_numbers_accept_canonical_and_replay_unaffected() {
+        let dir = scratch("t5a-f2-ok").unwrap();
+        for (tag, ok) in [
+            ("tenth", "0.1"),
+            ("whole-float", "5000.0"),
+            ("min-val", "5e-324"),
+        ] {
+            let steps = format!(
+                r#"[{{"input":{{"kind":"open","protocol":"work","data":{{"budget":{ok}}},"as":"c"}}}},{{"input":{{"kind":"bind-seat","role":"actor","binding":"all","as":"s"}}}},{{"input":{{"kind":"answer","case":"$c","seat":"$s","payload":{{"maxUsd":{ok}}}}},"expect":{{"phases":{{"$c":"closed"}}}}}}]"#
+            );
+            let trail = run_trail(
+                &dir,
+                &format!("ok-{tag}"),
+                &scen_json(&format!("t5a/f2-ok-{tag}"), SPEND_SPEC, "{}", &steps),
             );
             telar()
                 .args(["scenario", "replay", &trail])

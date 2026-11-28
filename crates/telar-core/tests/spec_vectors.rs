@@ -3,9 +3,9 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use telar_core::protocol::{
-        AckDecl, BoundKey, BoundLimit, BoundName, CasesSpec, ExactJson, MessageKindName,
-        NonEmptyString, ProtocolName, RoleName, SchemaName, SpecProblemKind, StepBound,
-        StoredInstallationSpec, ValidatorRegistry, parse_strict_json, validate_data_map,
+        AckDecl, BoundKey, BoundLimit, BoundName, CasesSpec, ExactJson, InstallationSpec,
+        MessageKindName, NonEmptyString, ProtocolName, RoleName, SchemaName, SpecProblemKind,
+        StepBound, StoredInstallationSpec, ValidatorRegistry, parse_strict_json, validate_data_map,
     };
 
     const VECTORS_JSON: &str = include_str!("../../../docs/design/examples/t2-spec-vectors.json");
@@ -104,10 +104,7 @@ mod tests {
     #[test]
     fn f12_non_integer_bound_rejected_at_field_path() {
         let bad = ALL_SHAPES_JSON.replace("\"max\":1.0", "\"max\":1.00000000000000001");
-        let errs = StoredInstallationSpec::from_json_str(&bad)
-            .unwrap()
-            .admit()
-            .unwrap_err();
+        let errs = InstallationSpec::from_json(&bad).unwrap_err();
         assert!(
             errs.iter()
                 .any(|e| e.path == "protocols.main.steps[0].bound.max")
@@ -124,10 +121,7 @@ mod tests {
     #[test]
     fn f14_bound_cap_rejects_above_safe_integer_and_roundtrips_max_safe() {
         for over in ["9007199254740992.0", "9007199254740993.0", "1e25"] {
-            let errs = StoredInstallationSpec::from_json_str(&spec_with_bound(over))
-                .unwrap()
-                .admit()
-                .unwrap_err();
+            let errs = InstallationSpec::from_json(&spec_with_bound(over)).unwrap_err();
             assert!(
                 errs.iter()
                     .any(|e| e.path == "protocols.release.steps[0].bound.max")
@@ -272,10 +266,7 @@ mod tests {
         let bad_near = spec
             .to_string()
             .replace("\"max\":3", "\"max\":1.00000000000000001");
-        let near_errs = StoredInstallationSpec::from_json_str(&bad_near)
-            .unwrap()
-            .admit()
-            .unwrap_err();
+        let near_errs = InstallationSpec::from_json(&bad_near).unwrap_err();
         assert!(
             near_errs
                 .iter()
@@ -302,10 +293,7 @@ mod tests {
             "\"exclusiveMin\":-1",
             "\"exclusiveMin\":1.00000000000000001",
         );
-        let excl_errs = StoredInstallationSpec::from_json_str(&bad_excl)
-            .unwrap()
-            .admit()
-            .unwrap_err();
+        let excl_errs = InstallationSpec::from_json(&bad_excl).unwrap_err();
         assert!(
             excl_errs
                 .iter()
@@ -315,14 +303,11 @@ mod tests {
 
         let bad_def =
             ALL_SHAPES_JSON.replace("\"default\":[\"init\"]", "\"default\":1.00000000000000001");
-        let def_errs = StoredInstallationSpec::from_json_str(&bad_def)
-            .unwrap()
-            .admit()
-            .unwrap_err();
+        let def_errs = InstallationSpec::from_json(&bad_def).unwrap_err();
         assert!(
             def_errs
                 .iter()
-                .any(|e| e.path == "protocols.main.engineManagedFields.tags.default"),
+                .any(|e| e.path == "protocols.child.engineManagedFields.tags.default"),
             "got {def_errs:?}"
         );
     }

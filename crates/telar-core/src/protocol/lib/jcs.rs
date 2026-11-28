@@ -21,19 +21,29 @@ fn format_strict_json_error(path: &str, message: &str) -> String {
 pub enum StrictJsonError {
     #[error("{}", format_strict_json_error(path, message))]
     Invalid { path: String, message: String },
+    #[error(
+        "{}",
+        format_strict_json_error(path, &format!("number {raw} is not exact in canonical JSON"))
+    )]
+    NonCanonicalNumber { path: String, raw: String },
 }
 
 impl StrictJsonError {
     #[must_use]
     pub fn path(&self) -> &str {
-        let Self::Invalid { path, .. } = self;
-        path
+        match self {
+            Self::Invalid { path, .. } | Self::NonCanonicalNumber { path, .. } => path,
+        }
     }
 
     #[must_use]
     pub fn detail(&self) -> String {
-        let Self::Invalid { message, .. } = self;
-        format!("invalid JSON: {message}")
+        match self {
+            Self::Invalid { message, .. } => format!("invalid JSON: {message}"),
+            Self::NonCanonicalNumber { raw, .. } => {
+                format!("number {raw} is not exact in canonical JSON")
+            }
+        }
     }
 }
 
@@ -470,17 +480,35 @@ impl<'a> Cursor<'a> {
             self.eat_digits();
         }
         let raw = self.slice(start, self.pos)?;
+        self.build_json_number(raw)
+    }
+
+    fn build_json_number(&self, raw: &str) -> Result<JsonNumber, StrictJsonError> {
         let Some(normalized) = normalize_decimal(raw) else {
             return Err(self.err("number exponent outside +/-10000"));
         };
         if raw.parse::<f64>().ok().is_none_or(|f| !f.is_finite()) {
             return Err(self.err("non-finite JSON number"));
         }
-        Ok(JsonNumber {
+        let num = JsonNumber {
             raw: raw.to_owned(),
             normalized,
-        })
+        };
+        if !round_trips_canonical(&num) {
+            return Err(StrictJsonError::NonCanonicalNumber {
+                path: self.format_path(),
+                raw: num.raw,
+            });
+        }
+        Ok(num)
     }
+}
+
+fn round_trips_canonical(num: &JsonNumber) -> bool {
+    canonicalize_json(&Value::Number(num.to_serde_number()))
+        .ok()
+        .and_then(|canon| normalize_decimal(&canon))
+        .is_some_and(|stored| num.normalized.cmp_decimal(&stored) == Ordering::Equal)
 }
 
 fn scan_digits(int_part: &str, frac_part: &str) -> Option<(usize, usize)> {

@@ -75,7 +75,7 @@ mod tests {
         let zero = TypeSchema::Literal(LiteralValue::Number(num("0.0")));
         assert!(ok(&zero, "0") && ok(&zero, "-0.0") && !ok(&zero, "1e-17"));
         let one = TypeSchema::Literal(LiteralValue::Number(num("1")));
-        assert!(ok(&one, "10e-1") && !ok(&one, "1.00000000000000001"));
+        assert!(ok(&one, "10e-1") && !ok(&one, "1.0000000000000002"));
         let b_int = TypeSchema::Number {
             brand: None,
             integer: true,
@@ -86,8 +86,8 @@ mod tests {
         };
         assert!(ok(&b_int, "10e-1") && ok(&b_int, "9007199254740991"));
         for bad in [
-            "1.00000000000000001",
-            "0.99999999999999999",
+            "1.0000000000000002",
+            "0.9999999999999999",
             "9007199254740992",
         ] {
             assert!(!ok(&b_int, bad), "{bad} should be rejected");
@@ -100,7 +100,7 @@ mod tests {
             exclusive_min: None,
             exclusive_max: None,
         };
-        assert!(!ok(&b_flt, "0.99999999999999999") && !ok(&b_flt, "1.00000000000000001"));
+        assert!(!ok(&b_flt, "0.9999999999999999") && !ok(&b_flt, "1.0000000000000002"));
     }
 
     #[test]
@@ -118,7 +118,7 @@ mod tests {
         };
         assert_eq!(validate_value(&positive, &ex("1"), &schemas, &reg).len(), 1);
         assert_eq!(
-            validate_value(&positive, &ex("0.99999999999999999"), &schemas, &reg).len(),
+            validate_value(&positive, &ex("0.9999999999999999"), &schemas, &reg).len(),
             1
         );
         assert_eq!(
@@ -126,15 +126,15 @@ mod tests {
             1
         );
         assert_eq!(
-            validate_value(&positive, &ex("10.00000000000000001"), &schemas, &reg).len(),
+            validate_value(&positive, &ex("10.000000000000002"), &schemas, &reg).len(),
             1
         );
         assert_eq!(
-            validate_value(&positive, &ex("1.00000000000000001"), &schemas, &reg),
+            validate_value(&positive, &ex("1.0000000000000002"), &schemas, &reg),
             vec![]
         );
         assert_eq!(
-            validate_value(&positive, &ex("9.99999999999999999"), &schemas, &reg),
+            validate_value(&positive, &ex("9.999999999999998"), &schemas, &reg),
             vec![]
         );
     }

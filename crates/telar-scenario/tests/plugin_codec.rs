@@ -201,4 +201,53 @@ mod tests {
         );
         assert!(t2.elapsed() < Duration::from_secs(2));
     }
+
+    #[test]
+    fn f2_stdio_frames_refuse_non_roundtrippable_and_accept_canonical_numbers() {
+        for bad in ["1e-324", "0.30000000000000001", "1e400"] {
+            let frame = format!(
+                r#"{{"type":"answer","id":"s-1","value":{{"extensions":{{"guild.maxUsd":{bad}}}}}}}"#
+            );
+            let err = decode_wire_frame(&frame).unwrap_err();
+            assert!(
+                matches!(err, PluginError::WireSchema { ref message } if message.contains("value.extensions.guild.maxUsd")),
+                "bad={bad}: got {err:?}"
+            );
+        }
+        for ok in ["0.1", "5000.0", "5e-324"] {
+            let frame = format!(
+                r#"{{"type":"answer","id":"s-1","value":{{"extensions":{{"guild.maxUsd":{ok}}}}}}}"#
+            );
+            assert!(decode_wire_frame(&frame).is_ok(), "ok={ok}");
+        }
+        let pt = ExtensionPoint::parse("input:guild.config-check").unwrap();
+        let bad_script = concat!(
+            r#"echo '{"type":"declare","v":1,"name":"num-bad","fills":["input:guild.config-check"]}';"#,
+            r#"read -r _;"#,
+            r#"echo '{"type":"answer","id":"s-1","value":{"extensions":{"guild.maxUsd":1e-324}}}'"#
+        );
+        let (p_bad, c_bad) = host_for(bad_script);
+        let s_bad = PluginSet::new(&p_bad, c_bad);
+        let mut h_bad = PluginHost::new(Some(&s_bad));
+        let err = h_bad
+            .invoke(StepIndex::new(0).unwrap(), pt.clone(), &json!({}), None)
+            .unwrap_err();
+        assert!(
+            matches!(err, PluginError::WireSchema { ref message } if message.contains("value.extensions.guild.maxUsd")),
+            "got {err:?}"
+        );
+        let ok_script = concat!(
+            r#"echo '{"type":"declare","v":1,"name":"num-ok","fills":["input:guild.config-check"]}';"#,
+            r#"read -r _;"#,
+            r#"echo '{"type":"answer","id":"s-1","value":{"extensions":{"guild.a":0.1,"guild.b":5000.0,"guild.c":5e-324}}}'"#
+        );
+        let (p_ok, c_ok) = host_for(ok_script);
+        let s_ok = PluginSet::new(&p_ok, c_ok);
+        let mut h_ok = PluginHost::new(Some(&s_ok));
+        assert!(
+            h_ok.invoke(StepIndex::new(0).unwrap(), pt, &json!({}), None)
+                .is_ok()
+        );
+        h_ok.shutdown().unwrap();
+    }
 }

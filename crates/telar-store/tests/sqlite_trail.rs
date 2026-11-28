@@ -319,7 +319,7 @@ mod tests {
             assert!(BoundResolution::from_exact(item.get("payload").unwrap()).is_err());
         }
         let mut bad_lim = make_cross_entry(&"a".repeat(64), "c-1").to_stored();
-        let raw = r#"{"case_id":"c-1","bound":{"kind":"shared","name":"exchanges"},"step":"talk","limit":1.00000000000000001,"owner_role":"lead"}"#;
+        let raw = r#"{"case_id":"c-1","bound":{"kind":"shared","name":"exchanges"},"step":"talk","limit":1.0000000000000002,"owner_role":"lead"}"#;
         bad_lim.kind = "bound-limit-reached".into();
         bad_lim.payload = parse_exact_json(raw).unwrap();
         assert!(bad_lim.check().is_err());
@@ -508,8 +508,13 @@ mod tests {
             .unwrap();
             replay_from_store(&ro, &ValidatorRegistry::new())
         };
-        sql(r#""count":1"#, r#""count":1.00000000000000001"#);
+        sql(r#""count":1"#, r#""count":1.0000000000000002"#);
         assert!(matches!(replay(), Err(ReplayError::InvalidCaseData { .. })));
+        sql(
+            r#""count":1.0000000000000002"#,
+            r#""count":1.00000000000000001"#,
+        );
+        assert!(matches!(replay(), Err(ReplayError::Store(_))));
         sql(r#""count":1.00000000000000001"#, r#""count":10e-1"#);
         assert!(replay().is_ok());
     }

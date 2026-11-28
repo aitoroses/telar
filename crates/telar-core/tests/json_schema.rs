@@ -86,12 +86,15 @@ mod tests {
         assert!(!int_from("-1").unwrap().is_positive());
         for non_int in [
             "1.5",
-            "1.00000000000000001",
-            "0.99999999999999999",
-            "1e-400",
+            "1.0000000000000002",
+            "0.9999999999999999",
+            "5e-324",
             "100e-3",
         ] {
             assert!(int_from(non_int).is_none(), "{non_int}");
+        }
+        for non_canon in ["1.00000000000000001", "0.99999999999999999", "1e-400"] {
+            assert!(JsonNumber::parse(non_canon).is_err(), "{non_canon}");
         }
     }
 
@@ -109,7 +112,6 @@ mod tests {
         for out_of_range in [
             "9007199254740992",
             "9007199254740992.0",
-            "9007199254740993.0",
             "-9007199254740992",
             "1e25",
         ] {
@@ -118,12 +120,14 @@ mod tests {
                 "{out_of_range} should be rejected"
             );
         }
+        assert!(JsonNumber::parse("9007199254740993.0").is_err());
         let tiny_schema = parse_exact_json(r#"{"type":"number","minimum":1e-10}"#).unwrap();
-        let tiny_admitted = parse_exact_json("1e-10000").unwrap();
+        let tiny_admitted = parse_exact_json("5e-324").unwrap();
         assert_eq!(
             validate_json_schema(&tiny_schema, &[], &tiny_admitted).len(),
             1
         );
+        assert!(parse_exact_json("1e-10000").is_err());
         assert!(parse_exact_json("0.0001e-170141183460469231731687303715884105727").is_err());
     }
 
@@ -131,7 +135,14 @@ mod tests {
     fn n4_exact_reader_refuses_out_of_range_exponents_at_field_path() {
         let rev_a = "1e-1000000000000000000000000000000000000000";
         let rev_b = "1e-1000000000000000000000000000000000000001";
-        for bad in [rev_a, rev_b, "1e-10001", "0.1e-10000", "1e10001"] {
+        for bad in [
+            rev_a,
+            rev_b,
+            "1e-10001",
+            "0.1e-10000",
+            "1e10001",
+            "1e-10000",
+        ] {
             let doc = format!(r#"{{"steps":[{{"input":{{"args":{{"n":{bad}}}}}}}]}}"#);
             let err = parse_exact_json(&doc).unwrap_err();
             assert_eq!(err.path(), "steps[0].input.args.n", "bad={bad} err={err}");
@@ -157,8 +168,8 @@ mod tests {
         );
         assert_eq!(
             cmp_exact_json(
-                &parse_exact_json("1e-10000").unwrap(),
-                &parse_exact_json("10e-10001").unwrap()
+                &parse_exact_json("5e-324").unwrap(),
+                &parse_exact_json("50e-325").unwrap()
             ),
             Ordering::Equal
         );
@@ -181,13 +192,25 @@ mod tests {
         }
         for bad in [
             r#"{"v":1.5}"#,
-            r#"{"v":1.00000000000000001}"#,
-            r#"{"v":0.99999999999999999}"#,
-            r#"{"v":1,"e":1.00000000000000001}"#,
+            r#"{"v":1.0000000000000002}"#,
+            r#"{"v":0.9999999999999999}"#,
+            r#"{"v":1,"e":1.0000000000000002}"#,
         ] {
             let errs = validate_json_schema(&schema, &[], &parse_exact_json(bad).unwrap());
             assert!(!errs.is_empty(), "{bad} unexpectedly passed");
         }
+        assert_eq!(
+            parse_exact_json(r#"{"v":1.00000000000000001}"#)
+                .unwrap_err()
+                .path(),
+            "v"
+        );
+        assert_eq!(
+            parse_exact_json(r#"{"v":1,"e":1.00000000000000001}"#)
+                .unwrap_err()
+                .path(),
+            "e"
+        );
         let stdio_schema = parse_exact_json(STDIO_SCHEMA_JSON).unwrap();
         let fixtures = parse_exact_json(STDIO_FRAMES_JSON).unwrap();
         for case in fixtures.get("validFrames").unwrap().as_array().unwrap() {
