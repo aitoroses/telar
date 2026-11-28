@@ -1144,6 +1144,17 @@ pub fn replay_from_store_with(
     validators: &ValidatorRegistry,
     evaluators: &mut dyn CheckEvaluator,
 ) -> Result<ReplayedWorld, ReplayError> {
+    let (reducer, entries) = replay_entries(store, validators, evaluators)?;
+    Ok(build_replayed_world(&reducer, entries))
+}
+
+pub(super) type ReplayedTrail = (WorldReducer, Vec<Entry>);
+
+pub(super) fn replay_entries(
+    store: &dyn TrailStore,
+    validators: &ValidatorRegistry,
+    evaluators: &mut dyn CheckEvaluator,
+) -> Result<ReplayedTrail, ReplayError> {
     let mut reducer = WorldReducer::new();
     load_replay_artifacts(store, &mut reducer)?;
     let entries = check_and_verify_batches(store.read_all()?)?;
@@ -1158,7 +1169,7 @@ pub fn replay_from_store_with(
             reducer.verify_batch_complete(last.batch_id(), (validators, &mut answers))?;
         }
     }
-    Ok(build_replayed_world(&reducer, entries))
+    Ok((reducer, entries))
 }
 
 fn build_replayed_world(reducer: &WorldReducer, entries: Vec<Entry>) -> ReplayedWorld {
@@ -1206,7 +1217,7 @@ fn build_replayed_world(reducer: &WorldReducer, entries: Vec<Entry>) -> Replayed
     }
 }
 
-fn load_replay_artifacts(
+pub(super) fn load_replay_artifacts(
     store: &dyn TrailStore,
     reducer: &mut WorldReducer,
 ) -> Result<(), ReplayError> {
@@ -1236,7 +1247,9 @@ fn load_replay_artifacts(
     Ok(())
 }
 
-fn check_and_verify_batches(stored: Vec<StoredEntry>) -> Result<Vec<Entry>, ReplayError> {
+pub(super) fn check_and_verify_batches(
+    stored: Vec<StoredEntry>,
+) -> Result<Vec<Entry>, ReplayError> {
     let mut entries = Vec::with_capacity(stored.len());
     let (mut last_seq, mut closed_batches, mut current) = (None, BTreeSet::new(), None);
     for raw in stored {

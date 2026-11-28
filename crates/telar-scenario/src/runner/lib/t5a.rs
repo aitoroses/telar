@@ -543,7 +543,7 @@ fn check_debts_expect(
         for (role, want) in want_roles {
             if !actual
                 .get(role)
-                .is_some_and(|a| debt_matches(engine.spec().cases(), a, scope, want))
+                .is_some_and(|a| debt_matches(engine.cases_spec(), a, scope, want))
             {
                 push_fail(
                     failures,

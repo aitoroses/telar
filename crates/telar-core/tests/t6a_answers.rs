@@ -231,6 +231,47 @@ mod tests {
     }
 
     #[test]
+    fn open_existing_reconstructs_state_and_submits_answer() {
+        let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
+        let mut eng = Engine::new(
+            spec,
+            TestStore::default(),
+            ManualClock::new(TimestampMs::new(10)),
+            reg(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
+        let cid = eng
+            .open_case(&ProtocolName::new("p").unwrap(), DataMap::new())
+            .unwrap()
+            .case_id;
+        let sid = eng
+            .bind_seat(RoleName::new("actor").unwrap(), SeatBinding::All)
+            .unwrap()
+            .seat_id;
+        let cloned_store = TestStore {
+            artifacts: eng.store().artifacts.clone(),
+            entries: eng.store().entries.clone(),
+        };
+        let clock = ManualClock::new(TimestampMs::new(20));
+        let mut reopened = Engine::open_existing(
+            cloned_store,
+            clock,
+            reg(),
+            (Box::new(NoEvaluators), |_hook| Ok(None)),
+        )
+        .unwrap();
+        let open_debt = reopened.seat_debts(&sid).into_iter().next().unwrap();
+        let inst = answer_instructions(reopened.cases_spec(), &open_debt);
+        assert!(inst.to_json_value().get("fields").is_some());
+        let note = dm(&[("_tag", r#""Note""#), ("text", r#""clean""#)]);
+        let admitted = reopened.admit_answer(&cid, &sid, &note).unwrap();
+        reopened.submit_answer(&sid, admitted).unwrap();
+        let replayed = replay_from_store(reopened.store(), reopened.validators()).unwrap();
+        assert_eq!(replayed.cases().get(&cid), reopened.snapshot(&cid));
+    }
+
+    #[test]
     fn a_rehearsed_answer_stages_what_submit_appends_and_writes_nothing() {
         let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
         let mut eng = Engine::new(

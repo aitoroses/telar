@@ -5,6 +5,7 @@ use super::schema::{
     Audience, FieldSchema, MaxLength, TypeAnnotations, TypeSchema, TypeSchemaKind,
 };
 use serde::Serialize;
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -48,6 +49,66 @@ pub struct Instructions {
     pub tag: Option<String>,
     pub variants: Vec<String>,
     pub fields: Vec<FieldInstruction>,
+}
+
+impl Instructions {
+    #[must_use]
+    pub fn to_json_value(&self) -> Value {
+        let fields: Vec<Value> = self.fields.iter().map(field_instruction_to_value).collect();
+        let mut map = Map::new();
+        map.insert(
+            String::from("shape"),
+            Value::String(self.shape.as_str().to_owned()),
+        );
+        if let Some(tag) = &self.tag {
+            map.insert(String::from("tag"), Value::String(tag.clone()));
+        }
+        map.insert(
+            String::from("variants"),
+            Value::Array(
+                self.variants
+                    .iter()
+                    .map(|v| Value::String(v.clone()))
+                    .collect(),
+            ),
+        );
+        map.insert(String::from("fields"), Value::Array(fields));
+        Value::Object(map)
+    }
+}
+
+fn field_instruction_to_value(field: &FieldInstruction) -> Value {
+    let mut map = Map::new();
+    map.insert(
+        String::from("path"),
+        Value::String(field.path.as_str().to_owned()),
+    );
+    map.insert(String::from("kind"), Value::String(field.kind.to_owned()));
+    map.insert(String::from("required"), Value::Bool(field.required));
+    if let Some(variant) = &field.variant {
+        map.insert(String::from("variant"), Value::String(variant.clone()));
+    }
+    if let Some(desc) = &field.description {
+        map.insert(
+            String::from("description"),
+            Value::String(desc.as_str().to_owned()),
+        );
+    }
+    map.insert(
+        String::from("examples"),
+        Value::Array(field.examples.iter().map(ExactJson::to_value).collect()),
+    );
+    let limits =
+        serde_json::to_value(&field.limits).unwrap_or_else(|_err| Value::Object(Map::new()));
+    map.insert(String::from("limits"), limits);
+    if let Some(aud) = field.audience {
+        let label = match aud {
+            Audience::Person => "person",
+            Audience::Agent => "agent",
+        };
+        map.insert(String::from("audience"), Value::String(label.to_owned()));
+    }
+    Value::Object(map)
 }
 
 #[derive(Clone, Copy)]

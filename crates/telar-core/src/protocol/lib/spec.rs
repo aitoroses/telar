@@ -825,6 +825,11 @@ impl InstallationSpec {
     }
 
     #[must_use]
+    pub fn into_cases(self) -> CasesSpec {
+        self.cases
+    }
+
+    #[must_use]
     pub const fn roster(&self) -> &RosterSpec {
         &self.roster
     }
