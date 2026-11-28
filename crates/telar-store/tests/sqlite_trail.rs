@@ -94,6 +94,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            None,
         )
         .unwrap();
         engine
@@ -139,6 +140,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            None,
         )
         .unwrap();
         engine
@@ -192,6 +194,13 @@ mod tests {
         .unwrap()
     }
 
+    fn admit_value(value: &Value) -> InstallationSpec {
+        StoredInstallationSpec::from_json_str(&value.to_string())
+            .unwrap()
+            .admit()
+            .unwrap()
+    }
+
     #[test]
     fn two_artifact_restart_replay_and_cross_artifact_rejection_via_checked_entry() {
         let dir = scratch("store-two-art").unwrap();
@@ -199,12 +208,9 @@ mod tests {
         let spec_a = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
         let mut spec_b_val: Value = serde_json::from_str(GATED_SPEC_JSON).unwrap();
         spec_b_val["name"] = json!("check-gated-release-v2");
-        let spec_b = StoredInstallationSpec::from_json_str(&spec_b_val.to_string())
-            .unwrap()
-            .admit()
-            .unwrap();
-        let db = files.open_sqlite("multi.sqlite").unwrap();
-        let mut store = SqliteTrailStore::open_granted(db).unwrap();
+        let spec_b = admit_value(&spec_b_val);
+        let mut store =
+            SqliteTrailStore::open_granted(files.open_sqlite("multi.sqlite").unwrap()).unwrap();
         store
             .put_spec_artifact(
                 spec_b.cases().cases_hash(),
@@ -217,6 +223,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            None,
         )
         .unwrap();
         let opened = engine
@@ -344,6 +351,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            None,
         )
         .unwrap();
         engine
@@ -451,6 +459,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            None,
         )
         .unwrap();
         let ver = dm(&[("version", json!("1.0.0"))]);
@@ -495,7 +504,7 @@ mod tests {
         let spec = InstallationSpec::from_json(int_spec).unwrap();
         let store = SqliteTrailStore::open_granted(files.open_sqlite("d.sqlite").unwrap()).unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
-        let mut eng = Engine::new(spec, store, clock, ValidatorRegistry::new()).unwrap();
+        let mut eng = Engine::new(spec, store, clock, ValidatorRegistry::new(), None).unwrap();
         eng.open_case(&ProtocolName::new("p").unwrap(), dm(&[("count", json!(1))]))
             .unwrap();
         drop(eng);
@@ -536,6 +545,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -571,6 +581,7 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            None,
         )
         .unwrap();
         let point = ExtensionPoint::parse("input:guild.check").unwrap();
@@ -640,9 +651,9 @@ mod tests {
             store,
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            Some(Box::new(SqliteDenyGate)),
         )
-        .unwrap()
-        .with_send_gate(Box::new(SqliteDenyGate));
+        .unwrap();
         let cid = engine
             .open_case(&ProtocolName::new("p").unwrap(), BTreeMap::new())
             .unwrap()

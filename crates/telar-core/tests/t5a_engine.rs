@@ -33,6 +33,7 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            None,
         )
         .unwrap()
     }
@@ -420,7 +421,7 @@ mod tests {
             .admit()
             .unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
-        Engine::new(spec, TestStore::default(), clock, validators).unwrap()
+        Engine::new(spec, TestStore::default(), clock, validators, None).unwrap()
     }
 
     fn open_and_seat(eng: &mut Engine<TestStore, ManualClock>, proto: &str) -> (CaseId, SeatId) {

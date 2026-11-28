@@ -122,8 +122,14 @@ mod tests {
             })
             .clone();
         let clock = ManualClock::new(TimestampMs::new(100));
-        let mut eng =
-            Engine::new(spec, TestStore::default(), clock, ValidatorRegistry::new()).unwrap();
+        let mut eng = Engine::new(
+            spec,
+            TestStore::default(),
+            clock,
+            ValidatorRegistry::new(),
+            None,
+        )
+        .unwrap();
         let area = payload(&[("area", "alpha")]);
         eng.open_case(&ProtocolName::new("conv").unwrap(), area)
             .unwrap();

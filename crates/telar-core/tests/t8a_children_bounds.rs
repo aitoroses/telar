@@ -38,6 +38,7 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
+            None,
         )
         .unwrap();
         let lead = eng

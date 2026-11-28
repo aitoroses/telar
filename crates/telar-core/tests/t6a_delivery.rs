@@ -46,6 +46,35 @@ mod tests {
         }
     }
 
+    fn gate_for(mode: HookMode) -> Option<Box<dyn SendGate>> {
+        match mode {
+            HookMode::Absent => None,
+            HookMode::Send => Some(Box::new(DenySecretGate)),
+        }
+    }
+
+    #[test]
+    fn a_declared_send_hook_without_a_gate_never_delivers() {
+        let fresh = |mode: HookMode, gate: Option<Box<dyn SendGate>>| {
+            Engine::new(
+                InstallationSpec::from_json(&spec_json(mode)).unwrap(),
+                TestStore::default(),
+                ManualClock::new(TimestampMs::new(10)),
+                ValidatorRegistry::new(),
+                gate,
+            )
+            .map(|_| ())
+            .map_err(|err| err.code())
+        };
+        assert_eq!(fresh(HookMode::Send, None), Err("SEND_GATE_REQUIRED"));
+        assert_eq!(
+            fresh(HookMode::Absent, Some(Box::new(DenySecretGate))),
+            Err("SEND_GATE_UNDECLARED")
+        );
+        assert_eq!(fresh(HookMode::Absent, None), Ok(()));
+        assert_eq!(fresh(HookMode::Send, gate_for(HookMode::Send)), Ok(()));
+    }
+
     struct Fixture {
         eng: Engine<TestStore, ManualClock>,
         c1: CaseId,
@@ -60,9 +89,9 @@ mod tests {
             TestStore::default(),
             ManualClock::new(TimestampMs::new(10)),
             ValidatorRegistry::new(),
+            gate_for(mode),
         )
-        .unwrap()
-        .with_send_gate(Box::new(DenySecretGate));
+        .unwrap();
         let c1 = eng
             .open_case_with(OpenCaseRequest {
                 protocol: ProtocolName::new("p").unwrap(),
