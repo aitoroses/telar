@@ -19,6 +19,7 @@ enum UnsupportedPolicy {
 }
 
 enum Command {
+    Version,
     CheckScenario {
         paths: Vec<String>,
     },
@@ -40,6 +41,10 @@ struct Streams<'a, O: Write, E: Write> {
 pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::Result<ExitCode> {
     let mut streams = Streams { out, err };
     match parse_args(args) {
+        Ok(Command::Version) => {
+            writeln!(streams.out, "telar {}", env!("CARGO_PKG_VERSION"))?;
+            Ok(ExitCode::SUCCESS)
+        }
         Ok(Command::CheckScenario { paths }) => cmd_check(&paths, &mut streams),
         Ok(Command::ScenarioRun {
             paths,
@@ -57,12 +62,15 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
 fn parse_args(args: &[String]) -> Result<Command, String> {
     let first = args.first().map(String::as_str);
     let second = args.get(1).map(String::as_str);
+    if args.len() == 1 && first == Some("--version") {
+        return Ok(Command::Version);
+    }
     match (first, second) {
         (Some("check"), Some("scenario")) => parse_check_args(args.get(2..).unwrap_or_default()),
         (Some("scenario"), Some("run")) => parse_run_args(args.get(2..).unwrap_or_default()),
         (Some("scenario"), Some("replay")) => parse_replay_args(args.get(2..).unwrap_or_default()),
         _ => Err(String::from(
-            "usage: telar <check scenario <paths...> | scenario run <paths...> [--allow-unsupported] [--trail <path>] | scenario replay <trail.sqlite>>",
+            "usage: telar <--version | check scenario <paths...> | scenario run <paths...> [--allow-unsupported] [--trail <path>] | scenario replay <trail.sqlite>>",
         )),
     }
 }
