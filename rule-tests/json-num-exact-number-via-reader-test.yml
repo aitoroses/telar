@@ -1,0 +1,9 @@
+id: json-num-exact-number-via-reader
+valid:
+  - "fn f(v: JsonInteger) -> ExactJson { ExactJson::Number(JsonNumber::from_json_integer(v)) }"
+  - "fn f(v: &ExactJson) -> bool { matches!(v, ExactJson::Number(_)) }"
+  - "fn f(v: ExactJson) -> Option<JsonNumber> { match v { ExactJson::Number(n) => Some(n), _ => None } }"
+  - "#[cfg(test)]\nmod tests { fn f(n: JsonNumber) -> ExactJson { ExactJson::Number(n) } }"
+invalid:
+  - "fn f(n: JsonNumber) -> ExactJson { ExactJson::Number(n) }"
+  - "fn f(v: u64) -> ExactJson { ExactJson::Number(JsonNumber::from_u64(v).unwrap()) }"

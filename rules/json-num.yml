@@ -1,0 +1,77 @@
+id: json-num-no-unchecked-struct
+language: rust
+severity: warning
+message: JsonNumber constructed outside checked admission or JsonInteger conversion (structural)
+note: |
+  Pressure: constructing JsonNumber directly bypasses the RFC 8785 canonical round-trip invariant.
+  Question: can this value go through JsonNumber::parse, JsonNumber::from_u64, or JsonNumber::from_json_integer?
+  Ideal: every JsonNumber satisfies round_trips_canonical
+files:
+  - crates/*/src/**/*.rs
+rule:
+  not:
+    any:
+      - matches: in-test
+      - inside:
+          stopBy: end
+          kind: function_item
+          has:
+            field: name
+            regex: ^(build_json_number|from_json_integer)$
+  any:
+    - pattern: JsonNumber { $$$ }
+    - all:
+        - kind: struct_expression
+        - has:
+            field: name
+            regex: ^Self$
+        - has:
+            kind: field_initializer_list
+            has:
+              any:
+                - kind: shorthand_field_initializer
+                  regex: ^normalized$
+                - kind: field_initializer
+                  has:
+                    field: field
+                    regex: ^normalized$
+---
+id: json-num-exact-number-via-reader
+language: rust
+severity: warning
+message: ExactJson::Number constructed outside jcs reader without JsonInteger (structural)
+note: |
+  Pressure: building ExactJson::Number outside jcs.rs risks bypassing exact-JSON admission.
+  Question: can this value come from parse_exact_json or JsonNumber::from_json_integer?
+  Ideal: ExactJson::Number comes only from the exact-JSON reader or JsonInteger
+files:
+  - crates/*/src/**/*.rs
+ignores:
+  - crates/telar-core/src/protocol/lib/jcs.rs
+rule:
+  not:
+    any:
+      - matches: in-test
+      - pattern: ExactJson::Number(JsonNumber::from_json_integer($V))
+  all:
+    - kind: call_expression
+    - pattern: ExactJson::Number($X)
+---
+id: json-num-no-null-fallback
+language: rust
+severity: warning
+message: failed exact-JSON parse or encode swallowed as ExactJson::Null (structural)
+note: |
+  Pressure: turning a failed exact-JSON parse or encode into ExactJson::Null writes corrupt null facts to the trail.
+  Question: how can this value be admitted at typed construction or return the error before append?
+  Ideal: trail encoders never swallow errors into ExactJson::Null
+files:
+  - crates/*/src/**/*.rs
+rule:
+  not:
+    matches: in-test
+  any:
+    - pattern: $X.unwrap_or(ExactJson::Null)
+    - pattern: $X.unwrap_or_else(|| ExactJson::Null)
+    - pattern: parse_exact_json($$$).unwrap_or($$$)
+    - pattern: parse_exact_json($$$).unwrap_or_else($$$)
