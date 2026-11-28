@@ -1,7 +1,9 @@
 use super::plugins::{PluginArgParser, PluginSpec, mint_process_power};
-use super::{Streams, default_validators, grant_for_path, req_flag_val};
+use super::{Streams, default_evaluators, default_validators, grant_for_path, req_flag_val};
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::io::{self, Write};
+use std::rc::Rc;
 use telar_core::case::{
     AdmittedAnswer, Engine, EngineError, OpenDebt, answer_instructions,
     answer_instructions_for_variant,
@@ -14,7 +16,8 @@ use telar_core::seat::SeatId;
 use telar_core::trail::TrailStore;
 use telar_core::world::{GateError, ManualClock, SendGate, SendVerdict, TimestampMs};
 use telar_powers::process::ExitCode;
-use telar_scenario::plugin::{PluginSet, StdioSendGate};
+use telar_scenario::plugin::{PluginHost, PluginSet, StdioSendGate};
+use telar_scenario::runner::RunEvaluators;
 use telar_store::sqlite::SqliteTrailStore;
 
 const DRAFT_SCHEMA_JSON: &str =
@@ -126,7 +129,7 @@ pub(super) fn parse_draft_file_args(rest: &[String], cmd: &str) -> Result<DraftF
 
 struct OpenedTrail {
     engine: Engine<SqliteTrailStore, ManualClock>,
-    plugin: Option<StdioSendGate>,
+    plugins: Rc<RefCell<PluginHost>>,
 }
 
 fn open_trail(
@@ -147,20 +150,20 @@ fn open_trail(
         .map_err(|err| format!("TRAIL_ERROR: {err}"))?
         .last()
         .map_or(1, |e| e.at_ms.saturating_add(1));
-    let mut plugin = None;
+    let plugins = plugin_host(plugin_specs)?;
+    let evaluators = RunEvaluators::new(default_evaluators(), Rc::clone(&plugins));
     let engine = Engine::open_existing(
         store,
         ManualClock::new(TimestampMs::new(next_ts)),
         default_validators(),
-        |hook| {
+        (Box::new(evaluators), |hook: Option<&NamespacedName>| {
             let Some(hook) = hook else {
                 return Ok(None);
             };
-            let gate = start_send_gate(hook.clone(), plugin_specs)?;
-            plugin = Some(gate.clone());
+            let gate = StdioSendGate::from_host(hook.clone(), Rc::clone(&plugins))?;
             let gate: Box<dyn SendGate> = Box::new(gate);
             Ok(Some(gate))
-        },
+        }),
     )
     .map_err(|err| {
         if let EngineError::Gate(GateError::PluginRequired { message }) = &err {
@@ -171,31 +174,22 @@ fn open_trail(
             format!("REPLAY_ERROR: {err}")
         }
     })?;
-    Ok(OpenedTrail { engine, plugin })
+    Ok(OpenedTrail { engine, plugins })
 }
 
-fn start_send_gate(
-    hook: NamespacedName,
-    plugin_specs: &[PluginSpec],
-) -> Result<StdioSendGate, GateError> {
-    if plugin_specs.is_empty() {
-        return Err(GateError::PluginRequired {
-            message: format!(
-                "hooks.send ({hook}) requires --plugin {}",
-                hook.namespace().as_str()
-            ),
-        });
-    }
-    let (power, cmds) =
-        mint_process_power(plugin_specs).map_err(|message| GateError::Failed { message })?;
-    StdioSendGate::from_plugin_set(hook, &PluginSet::new(&power, cmds))
+fn plugin_host(plugin_specs: &[PluginSpec]) -> Result<Rc<RefCell<PluginHost>>, String> {
+    let set = if plugin_specs.is_empty() {
+        None
+    } else {
+        let (power, cmds) = mint_process_power(plugin_specs)?;
+        Some(PluginSet::new(&power, cmds))
+    };
+    Ok(Rc::new(RefCell::new(PluginHost::new(set.as_ref()))))
 }
 
-fn close_plugin(plugin: Option<StdioSendGate>, err: &mut impl Write) -> io::Result<()> {
-    if let Some(gate) = plugin
-        && let Err(shutdown) = gate.shutdown()
-    {
-        writeln!(err, "WARNING: send hook plugin shutdown failed: {shutdown}")?;
+fn close_plugins(plugins: &RefCell<PluginHost>, err: &mut impl Write) -> io::Result<()> {
+    if let Err(shutdown) = plugins.borrow_mut().shutdown() {
+        writeln!(err, "WARNING: plugin shutdown failed: {shutdown}")?;
     }
     Ok(())
 }
@@ -261,7 +255,7 @@ pub(super) fn cmd_draft<O: Write, E: Write>(
         Err(msg) => return fail_err(streams.err, &msg),
     };
     let res = execute_draft(args, &mut opened);
-    close_plugin(opened.plugin, streams.err)?;
+    close_plugins(&opened.plugins, streams.err)?;
     match res {
         Ok(out_path) => {
             writeln!(streams.out, "DRAFT_WRITTEN {out_path}")?;
@@ -463,7 +457,7 @@ fn run_draft_file<O: Write, E: Write>(
         Err(msg) => return fail_err(streams.err, &msg),
     };
     let outcome = stage_draft(&args.file, &mut opened, mode);
-    close_plugin(opened.plugin, streams.err)?;
+    close_plugins(&opened.plugins, streams.err)?;
     match outcome {
         Ok(Ok(summary)) => {
             writeln!(streams.out, "{summary}")?;
