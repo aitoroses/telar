@@ -32,6 +32,6 @@ pub use self::spec::{
     DelegationDecl, EffectSpec, EffortLevel, EngineManagedFieldPolicy, FallbackSeatBinding,
     InstallationSpec, MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode,
     RoleAnswerShapeMap, RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, SpecVersion,
-    StepBound, StepSpec, StoredInstallationSpec,
+    StepBound, StepSpec, StoredInstallationSpec, ViewKind, ViewPolicy,
 };
 pub use self::template::ParsedTemplate;

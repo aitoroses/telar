@@ -9,9 +9,8 @@ use super::spec::{
     ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec, CasesSpec,
     CasesSpecParts, CheckDecl, ChildrenCondition, ClassDecl, EffectSpec, EngineManagedFieldPolicy,
     MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RosterSpec, SeatBinding,
-    SpecProblem, SpecProblemKind, StepBound, StepSpec,
+    SpecProblem, SpecProblemKind, StepBound, StepSpec, ViewKind, ViewPolicy,
 };
-use crate::seat::{ViewKind, ViewPolicy};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;

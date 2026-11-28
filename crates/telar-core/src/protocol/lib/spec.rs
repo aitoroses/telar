@@ -7,11 +7,50 @@ use super::jcs::{ExactJson, parse_exact_json};
 use super::json_schema::JsonInteger;
 use super::schema::{DataMap, TypeSchema};
 use super::template::ParsedTemplate;
-use crate::seat::ViewPolicy;
 use core::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewKind {
+    Lineage,
+    Blind,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewPolicy {
+    kind: ViewKind,
+    include_predecessor: bool,
+}
+
+impl ViewPolicy {
+    #[must_use]
+    pub const fn new(kind: ViewKind) -> Self {
+        Self {
+            kind,
+            include_predecessor: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_predecessor(mut self) -> Self {
+        self.include_predecessor = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn kind(self) -> ViewKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub const fn include_predecessor(self) -> bool {
+        self.include_predecessor
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecProblemKind {
