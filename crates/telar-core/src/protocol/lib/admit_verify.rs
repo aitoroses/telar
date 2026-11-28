@@ -71,6 +71,7 @@ pub(super) fn verify_semantics(
 }
 
 pub(super) fn verify_new_installation_rules(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
+    super::admit_acks::verify_new_installation_acks(cases, problems);
     for (pname, proto) in cases.protocols() {
         for (ri, remedy) in proto.steps.iter().enumerate() {
             let mut found = Vec::new();

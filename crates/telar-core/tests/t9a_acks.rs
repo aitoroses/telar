@@ -1,9 +1,11 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use std::collections::BTreeMap;
     use telar_core::protocol::{
-        AckDecl, InstallationSpec, MessageField, MessageKindName, MissAction, MissArg,
-        ProtocolName, RoleName, SpecProblem, StoredInstallationSpec,
+        AckDecl, CasesSpec, InstallationSpec, MessageField, MessageKindName, MissAction, MissArg,
+        ProtocolName, RoleName, SpecProblem, SpecProblemKind, StoredInstallationSpec,
+        ValidatorRegistry, builtin_ack_schema, parse_exact_json, validate_value,
     };
 
     const SPEC: &str = include_str!("fixtures/t9a-acks.spec.json");
@@ -177,5 +179,94 @@ mod tests {
             panic!("read ack");
         };
         assert_eq!(within.get(), 5000);
+    }
+
+    #[test]
+    fn builtin_ack_schema_validates_its_three_variants_only() {
+        let schema = builtin_ack_schema();
+        let schemas = BTreeMap::new();
+        let validators = ValidatorRegistry::new();
+        let check = |raw: &str| {
+            let val = parse_exact_json(raw).unwrap();
+            validate_value(&schema, &val, &schemas, &validators)
+        };
+        for ok in [
+            r#"{"_tag":"Understood"}"#,
+            r#"{"_tag":"WillDo"}"#,
+            r#"{"_tag":"Cannot","reason":"busy"}"#,
+        ] {
+            assert!(check(ok).is_empty(), "{ok} should be valid");
+        }
+        for bad in [
+            r#"{"_tag":"Cannot","reason":""}"#,
+            r#"{"_tag":"Cannot"}"#,
+            r#"{"_tag":"Cannot","reason":1}"#,
+            r#"{"_tag":"Understood","extra":1}"#,
+            r#"{"_tag":"WillDo","reason":"x"}"#,
+            r#"{"_tag":"Other"}"#,
+            "{}",
+            r#""Understood""#,
+        ] {
+            assert!(!check(bad).is_empty(), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    fn open_miss_requires_unsourced_target_data_fields_even_with_open_data() {
+        let mut s = spec();
+        let str_ref = json!({"schema": {"kind": "ref", "schema": "str"}});
+        s["schemas"]["miss-data"]["fields"]["source"] = str_ref;
+        s["protocols"]["missed-ack"]["engineManagedFields"] =
+            json!({"source": {"allowFromParentEffect": true}});
+        let errs = admit(&s).unwrap_err();
+        for want in [
+            "messages.ask-brief.ack.onMiss[1].dataMap",
+            "protocols.work.acks.ask-brief.onMiss[0].dataMap",
+        ] {
+            assert!(
+                errs.iter().any(|e| e.path == want),
+                "want missing required field at {want}, got {errs:?}"
+            );
+        }
+        let lit = json!({"$literal": "escalation"});
+        s["messages"]["ask-brief"]["ack"]["onMiss"][1]["dataMap"]["source"] = lit.clone();
+        s["protocols"]["work"]["acks"]["ask-brief"]["onMiss"][0]["dataMap"]["source"] = lit;
+        admit(&s).unwrap();
+    }
+
+    #[test]
+    fn pinned_artifact_may_name_schema_ack_unless_an_answer_ack_uses_it() {
+        let mut s = spec();
+        s["schemas"]["ack"] = json!({"kind": "struct", "fields": {}});
+        s["messages"]["ping"]["ack"] = json!({"kind": "none"});
+        let fresh_errs = admit(&s).unwrap_err();
+        assert!(
+            fresh_errs
+                .iter()
+                .any(|e| e.path == "schemas.ack" && e.kind == SpecProblemKind::SchemaViolation),
+            "new installation must refuse schemas.ack: {fresh_errs:?}"
+        );
+        let mut pinned = s.clone();
+        pinned.as_object_mut().unwrap().remove("roster");
+        CasesSpec::from_canonical_json(&pinned.to_string()).unwrap();
+
+        let ack_ref = json!({
+            "kind": "answer",
+            "shape": "ack",
+            "within": 3_600_000,
+            "onMiss": [{"kind": "redeliver"}]
+        });
+        let mut by_msg = pinned.clone();
+        by_msg["messages"]["ping"]["ack"] = ack_ref.clone();
+        let mut by_proto = pinned;
+        by_proto["protocols"]["work"]["acks"]["quiet"] = ack_ref;
+        for case in [by_msg, by_proto] {
+            let errs = CasesSpec::from_canonical_json(&case.to_string()).unwrap_err();
+            assert!(
+                errs.iter()
+                    .any(|e| e.path == "schemas.ack" && e.kind == SpecProblemKind::SchemaViolation),
+                "pinned artifact using built-in ack must refuse schemas.ack: {errs:?}"
+            );
+        }
     }
 }

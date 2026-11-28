@@ -74,6 +74,33 @@ pub enum TypeSchema {
     Ref(SchemaName),
 }
 
+#[must_use]
+pub fn builtin_ack_schema() -> TypeSchema {
+    let empty = || TypeSchema::Struct {
+        fields: BTreeMap::new(),
+        validator: None,
+    };
+    let reason = FieldSchema {
+        schema: TypeSchema::String {
+            brand: None,
+            non_empty: true,
+        },
+        optional: false,
+    };
+    let cannot = TypeSchema::Struct {
+        fields: BTreeMap::from([(String::from("reason"), reason)]),
+        validator: None,
+    };
+    TypeSchema::Union {
+        tag: String::from("_tag"),
+        variants: BTreeMap::from([
+            (String::from("Understood"), empty()),
+            (String::from("WillDo"), empty()),
+            (String::from("Cannot"), cannot),
+        ]),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValueError {
     pub path: String,
