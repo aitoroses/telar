@@ -359,7 +359,7 @@ fn case_waits_on(spec: &CasesSpec, table: &CaseTable, rec: &CaseRecord, role: &R
         return false;
     }
     if let Some(pb) = &rec.pending_bound {
-        return &pb.owner_role == role;
+        return &pb.owner_role == role && !clock_can_move(spec, rec, role);
     }
     let Some(proto) = spec.protocols().get(&rec.snapshot.protocol) else {
         return false;

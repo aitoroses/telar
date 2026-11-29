@@ -11,11 +11,11 @@ mod tests {
     use std::{panic, thread};
     use telar_core::case::{
         Admission, Candidate, CasePhase, CaseSnapshot, DebtSubject, DebtSubject::State, Engine,
-        EngineError, MessageMove, OpenDebt, ReceiptKind, RoleAvailability, SendMessageRequest,
-        replay_from_store,
+        EngineError, MessageMove, OpenDebt, OpenReceipt, ReceiptKind, RoleAvailability,
+        SendMessageRequest, replay_from_store,
     };
     use telar_core::protocol::{
-        BoundKey, CaseId, DataMap, ExactJson, FactId, InstallationSpec, MessageKindName,
+        BoundKey, CaseId, DataMap, ExactJson, FactId, InstallationSpec, MessageKindName, NeedSpec,
         NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StoredInstallationSpec,
         ValidatorRegistry, validate_data_map,
     };
@@ -70,6 +70,7 @@ mod tests {
         "listed send moved",
         "locked send refused",
         "conjoined variant refused",
+        "other-role send blocks waiting",
     ];
     const START: i64 = 100;
     const WITHIN: i64 = 10;
@@ -343,8 +344,11 @@ mod tests {
         let nudge = json!({"name": "nudge", "from": "talking", "to": "talking", "then": [],
             "bound": {"ref": "exchanges"},
             "needs": [{"kind": "message", "messageKind": "ask-brief", "fromRoles": ["cos"]}]});
+        let remind = json!({"name": "remind", "from": "waiting", "to": "waiting", "then": [],
+            "bound": {"ref": "exchanges"},
+            "needs": [{"kind": "message", "messageKind": "ask-brief", "fromRoles": ["cos"]}]});
         let steps = spec["protocols"]["conv"]["steps"].as_array_mut().unwrap();
-        steps.extend([conjoined, nudge]);
+        steps.extend([conjoined, nudge, remind]);
     }
 
     fn admitted(profile: Profile) -> InstallationSpec {
@@ -1582,6 +1586,257 @@ mod tests {
         }
     }
 
+    const WAITING_PROP: &str = "waiting debt means nothing else can move the case";
+
+    fn moved_by_other(
+        before: &Before,
+        w: &World,
+        op: Op,
+        (case, role): (&CaseId, &RoleName),
+    ) -> bool {
+        match op {
+            Op::Answer(i, who, _) => {
+                if before.cases.keys().nth(i) == Some(case) {
+                    w.eng
+                        .seats()
+                        .get(w.seat(who))
+                        .is_some_and(|s| s.role() != role)
+                } else {
+                    before
+                        .cases
+                        .values()
+                        .nth(i)
+                        .is_some_and(|c| c.parent() == Some(case))
+                }
+            }
+            Op::Send => before.cases.keys().next() == Some(case) && role.as_str() != "cos",
+            Op::Cancel(i) => before
+                .cases
+                .values()
+                .nth(i)
+                .is_some_and(|c| c.parent() == Some(case)),
+            Op::Start(_) | Op::Owner(_) | Op::Receipt(..) | Op::Wait | Op::Tick(_) | Op::Bind => {
+                false
+            }
+        }
+    }
+
+    fn clock_missed_other(
+        before: &Before,
+        res: &Called,
+        (case, role): (&CaseId, &RoleName),
+    ) -> bool {
+        let Ok(entries) = res else {
+            return false;
+        };
+        entries.iter().any(|e| {
+            let Fact::AckMissed {
+                case_id, message, ..
+            } = e.fact()
+            else {
+                return false;
+            };
+            case_id == case
+                && before
+                    .ledger
+                    .iter()
+                    .any(|m| &m.id == message && &m.to_role != role)
+        })
+    }
+
+    fn check_waiting_move(before: &Before, w: &World, op: Op, res: &Called, path: &[Op]) {
+        if before.ledger.iter().any(|m| m.due(before.now)) {
+            return;
+        }
+        for debt in before.debts.iter().flatten() {
+            if *debt.subject() != State || !debt.is_waiting() {
+                continue;
+            }
+            let target = (debt.case_id(), debt.role());
+            if moved(target.0, res) && moved_by_other(before, w, op, target) {
+                let d = format!("{} waited on {} but {op:?} moved it", target.0, target.1);
+                violated(WAITING_PROP, &d, path);
+            }
+            if matches!(op, Op::Tick(_)) && clock_missed_other(before, res, target) {
+                let d = format!(
+                    "{} waited on {} but receipt clock fired",
+                    target.0, target.1
+                );
+                violated(WAITING_PROP, &d, path);
+            }
+        }
+    }
+
+    fn step_waits_on_child(needs: &[NeedSpec], open_children: &[&CaseSnapshot]) -> bool {
+        needs.iter().any(|need| match need {
+            NeedSpec::Children { protocol, .. } => open_children
+                .iter()
+                .any(|c| protocol.as_ref().is_none_or(|p| c.protocol() == p)),
+            NeedSpec::Any { of } => step_waits_on_child(of, open_children),
+            NeedSpec::Check { .. }
+            | NeedSpec::Answer { .. }
+            | NeedSpec::Authorization(_)
+            | NeedSpec::Message { .. }
+            | NeedSpec::BoundReached { .. } => false,
+        })
+    }
+
+    type WorldSnaps<'a> = (&'a BTreeMap<CaseId, CaseSnapshot>, &'a [OpenReceipt]);
+
+    fn child_blocks_waiting(
+        eng: &Eng,
+        snaps: &BTreeMap<CaseId, CaseSnapshot>,
+        snap: &CaseSnapshot,
+    ) -> bool {
+        let open_children: Vec<&CaseSnapshot> = snaps
+            .values()
+            .filter(|c| {
+                c.parent() == Some(snap.id())
+                    && matches!(c.phase(), CasePhase::Open | CasePhase::FinalPendingEffects)
+            })
+            .collect();
+        !open_children.is_empty()
+            && eng
+                .cases_spec()
+                .protocols()
+                .get(snap.protocol())
+                .is_some_and(|proto| {
+                    proto
+                        .steps
+                        .iter()
+                        .filter(|s| &s.from == snap.state())
+                        .any(|s| {
+                            proto.is_final(&s.to) || step_waits_on_child(&s.needs, &open_children)
+                        })
+                })
+    }
+
+    fn waiting_conflict(
+        eng: &Eng,
+        (snaps, receipts): WorldSnaps<'_>,
+        (snap, debts): (&CaseSnapshot, &[OpenDebt]),
+        debt: &OpenDebt,
+    ) -> Option<String> {
+        let (case, role) = (snap.id(), debt.role());
+        if debts
+            .iter()
+            .any(|d| *d.subject() == State && d.role() != role)
+            || eng
+                .payable_answer_needs(case)
+                .iter()
+                .any(|n| n.role() != role)
+        {
+            return Some(format!(
+                "{case} waited on {role} while another role could answer"
+            ));
+        }
+        if other_role_sends(eng, &eng.message_moves(case), role) {
+            return Some(format!(
+                "{case} waited on {role} while another role could send"
+            ));
+        }
+        let clock_blocks = receipts
+            .iter()
+            .any(|r| r.case_id() == case && r.to_role() != role && r.deadline_at().is_some());
+        if clock_blocks {
+            return Some(format!(
+                "{case} waited on {role} while another role had a receipt clock"
+            ));
+        }
+        if debt.shape().is_bound_resolution() {
+            return None;
+        }
+        if !eng.case_awaited_checks(case).is_empty() {
+            return Some(format!("{case} waited on {role} while a check was awaited"));
+        }
+        child_blocks_waiting(eng, snaps, snap)
+            .then(|| format!("{case} waited on {role} while an open child could move it"))
+    }
+
+    fn same_debt_key(a: &OpenDebt, b: &OpenDebt) -> bool {
+        (a.role(), a.shape(), a.subject()) == (b.role(), b.shape(), b.subject())
+            && (a.reason(), a.seat_label()) == (b.reason(), b.seat_label())
+    }
+
+    fn check_seat_waiting_parity(
+        eng: &Eng,
+        by_case: &BTreeMap<CaseId, Vec<OpenDebt>>,
+        path: &[Op],
+    ) {
+        let pairs = eng
+            .seats()
+            .keys()
+            .flat_map(|seat| eng.seat_debts(seat).into_iter().map(move |sd| (seat, sd)));
+        for (seat, sd) in pairs {
+            let matched = by_case
+                .get(sd.case_id())
+                .and_then(|ds| ds.iter().find(|cd| same_debt_key(cd, &sd)));
+            if matched.is_none_or(|cd| cd.is_waiting() != sd.is_waiting()) {
+                let d = format!(
+                    "{seat} waiting disagreed with case debts on {}",
+                    sd.case_id()
+                );
+                violated(WAITING_PROP, &d, path);
+            }
+        }
+    }
+
+    fn check_case_waiting(
+        eng: &Eng,
+        world: WorldSnaps<'_>,
+        (snap, debts): (&CaseSnapshot, &[OpenDebt]),
+        path: &[Op],
+    ) {
+        let case = snap.id();
+        for debt in debts {
+            if *debt.subject() != State && !debt.is_waiting() {
+                let d = format!("ack debt on {case} for {} was not waiting", debt.role());
+                violated(WAITING_PROP, &d, path);
+            }
+            if *debt.subject() == State
+                && debt.is_waiting()
+                && let Some(detail) = waiting_conflict(eng, world, (snap, debts), debt)
+            {
+                violated(WAITING_PROP, &detail, path);
+            }
+        }
+    }
+
+    fn check_waiting(eng: &Eng, path: &[Op]) {
+        let snaps = eng.snapshots();
+        let receipts = eng.open_receipts();
+        let by_case: BTreeMap<CaseId, Vec<OpenDebt>> =
+            snaps.keys().map(|c| (c.clone(), eng.debts(c))).collect();
+        for (case, snap) in &snaps {
+            if let Some(debts) = by_case.get(case) {
+                check_case_waiting(eng, (&snaps, &receipts), (snap, debts), path);
+            }
+        }
+        check_seat_waiting_parity(eng, &by_case, path);
+    }
+
+    fn other_role_sends(eng: &Eng, moves: &[MessageMove], role: &RoleName) -> bool {
+        moves.iter().any(|m| {
+            eng.seats()
+                .get(m.seat_id())
+                .is_some_and(|s| s.role() != role)
+        })
+    }
+
+    fn send_blocks_waiting(eng: &Eng, cases: &[CaseSnapshot]) -> bool {
+        cases.iter().any(|c| {
+            let debts = eng.debts(c.id());
+            let needs = eng.payable_answer_needs(c.id());
+            let moves = eng.message_moves(c.id());
+            debts.iter().any(|d| {
+                *d.subject() == State
+                    && !d.is_waiting()
+                    && needs.iter().all(|n| n.role() == d.role())
+                    && other_role_sends(eng, &moves, d.role())
+            })
+        })
+    }
+
     fn moves_labels(before: &Before, w: &World, op: Op, res: &Called) -> Vec<&'static str> {
         let shown = listed(before, w, op);
         let code = res.as_ref().err().map(EngineError::code);
@@ -1829,6 +2084,7 @@ mod tests {
             c.protocol().as_str() == "outcome" && c.state().as_str() == "winding"
         };
         let cases: Vec<_> = eng.snapshots().into_values().collect();
+        let send_blocks = send_blocks_waiting(eng, &cases);
         let by_case: Vec<_> = cases.iter().flat_map(|c| labels(c, eng)).collect();
         by_case
             .into_iter()
@@ -1844,6 +2100,7 @@ mod tests {
                     .any(followed)
                     .then_some("parent followed its child"),
             )
+            .chain(send_blocks.then_some("other-role send blocks waiting"))
             .chain(origin_labels(&entries))
             .collect()
     }
@@ -1868,6 +2125,7 @@ mod tests {
             if !waited {
                 check_call(&before, &w, op, &res, &trail);
                 check_moves(&before, &w, (op, &judged), &res, &trail);
+                check_waiting_move(&before, &w, op, &res, &trail);
             }
             let labels = [
                 call_labels(&before, op, &res),
@@ -1892,6 +2150,7 @@ mod tests {
             let fresh = !seen.contains(&key);
             if fresh {
                 check_children(&w.eng, &trail);
+                check_waiting(&w.eng, &trail);
             }
             let labels = [labels, world_labels(&w.eng)].concat();
             let key = fresh.then_some(key);
@@ -1943,6 +2202,7 @@ mod tests {
         let root = start(profile);
         let start = vec![Op::Start(profile)];
         check_replay(&root, &start);
+        check_waiting(&root.eng, &start);
         let mut search = Search {
             seen: HashSet::from([key(&root)]),
             reached: BTreeSet::new(),
