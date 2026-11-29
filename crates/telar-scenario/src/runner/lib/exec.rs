@@ -21,9 +21,10 @@ use telar_core::protocol::{
     canonicalize_json, data_map_to_value,
 };
 use telar_core::trail::{
-    Entry, ExtensionObservation, ExtensionOutcome, ExtensionPoint, StepIndex, TrailStore,
+    Entry, ExtensionObservation, ExtensionOutcome, ExtensionPoint, MemoryTrailStore, StepIndex,
+    TrailStore,
 };
-use telar_core::world::{EvaluatorRegistry, ManualClock, SendGate};
+use telar_core::world::{Clock, EvaluatorRegistry, ManualClock, SendGate, TimestampMs};
 use telar_powers::files::FilesPower;
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -239,6 +240,46 @@ pub fn run_loaded_scenario(scenario: &LoadedScenario, options: RunOptions<'_>) -
             live.steps_run,
         )
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct SeedTrail {
+    pub trail: MemoryTrailStore,
+    pub now: TimestampMs,
+}
+
+pub fn seed_trail(
+    scenario: &LoadedScenario,
+    options: RunOptions<'_>,
+) -> Result<SeedTrail, ScenarioOutcome> {
+    let RunOptions {
+        validators,
+        evaluators,
+        plugins,
+        ..
+    } = options;
+    let namespaces = plugins.map_or_else(BTreeSet::new, PluginSet::namespaces);
+    if let Some(refused) = refuse_before_play(scenario, (&validators, &evaluators), &namespaces) {
+        return Err(refused);
+    }
+    let failed = |detail: String| ScenarioOutcome::Failed {
+        failures: vec![ScenarioFailure::new(0, "store", detail)],
+    };
+    let store = SqliteTrailStore::open_in_memory().map_err(|err| failed(err.to_string()))?;
+    let mut live = execute_steps(scenario, store, (validators, evaluators), plugins)?;
+    let store = live.engine.store();
+    let outcome = verify_replay(store, &live.engine, &live.baseline, live.steps_run);
+    if !matches!(outcome, ScenarioOutcome::Passed { .. }) {
+        return Err(outcome);
+    }
+    let artifacts = store
+        .read_spec_artifacts()
+        .map_err(|err| failed(err.to_string()))?;
+    let entries = store.read_all().map_err(|err| failed(err.to_string()))?;
+    Ok(SeedTrail {
+        trail: MemoryTrailStore::from_parts(artifacts, entries),
+        now: live.engine.clock_mut().now_utc_ms(),
+    })
 }
 
 fn open_granted_store(

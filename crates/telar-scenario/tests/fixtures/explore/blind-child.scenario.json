@@ -1,0 +1,15 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/blind-child",
+  "title": "A reader blind on its reading answers only through a seat bound to that reading; the second reading has none",
+  "spec": "blind-child.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {"input": {"kind": "open", "protocol": "review", "data": {}, "as": "r1"}},
+    {"input": {"kind": "answer", "case": "$r1", "seat": "$l", "payload": {}}, "bind": {"c1": {"kind": "case", "protocol": "reading"}}},
+    {"input": {"kind": "bind-seat", "binding": "case", "case": "$c1", "role": "reader", "as": "rd"}},
+    {"input": {"kind": "answer", "case": "$c1", "seat": "$rd", "payload": {}}},
+    {"input": {"kind": "open", "protocol": "review", "data": {}, "as": "r2"}},
+    {"input": {"kind": "answer", "case": "$r2", "seat": "$l", "payload": {}}, "bind": {"c2": {"kind": "case", "protocol": "reading"}}}
+  ]
+}
