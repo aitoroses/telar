@@ -19,5 +19,5 @@ stdio is language-neutral and keeps QuickJS out of the first milestone (rule A6)
 
 ## Amended
 
-[ADR 0037](0037-telar-loads-installations-and-runs-guild.md) replaces stdio for
+[ADR 0037](0037-telar-loads-and-runs-installations.md) replaces stdio for
 guild's configuration code. The stdio hook remains available to installations.
