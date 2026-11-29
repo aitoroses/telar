@@ -1,0 +1,12 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/missed-ack-for-lead",
+  "title": "The lead never confirms the ask: the second miss opens a missed-ack case for the lead",
+  "spec": "missed-ack-for-lead.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "writer", "as": "w"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {"input": {"kind": "open", "protocol": "work", "data": {}, "as": "c"}},
+    {"input": {"kind": "answer", "case": "$c", "seat": "$w", "payload": {}}}
+  ]
+}

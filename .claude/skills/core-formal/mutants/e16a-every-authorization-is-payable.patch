@@ -1,16 +1,25 @@
 expect: shown debts are payable violated
-bug: authorized_class ignores the class's authorized roles, so a role the case class does not authorize is shown the step
+bug: the admission check builds a proof for a role the case class does not authorize, so that role is shown the step
 
-diff --git a/crates/telar-core/src/case/lib/queries.rs b/crates/telar-core/src/case/lib/queries.rs
-index 0f7b36e..5653682 100644
---- a/crates/telar-core/src/case/lib/queries.rs
-+++ b/crates/telar-core/src/case/lib/queries.rs
-@@ -318,7 +318,7 @@ fn authorized_class(
- ) -> Option<ClassName> {
-     let class = target.resolve_class(&rec.snapshot.data).ok()?;
-     let decl = spec.classes().get(&class)?;
--    decl.role_authority(role, |r| table.role_available(r))?;
-+    let _ = decl.role_authority(role, |r| table.role_available(r));
-     Some(class)
- }
- 
+diff --git a/crates/telar-core/src/case/lib/admission.rs b/crates/telar-core/src/case/lib/admission.rs
+index 3d6cccc..855ff57 100644
+--- a/crates/telar-core/src/case/lib/admission.rs
++++ b/crates/telar-core/src/case/lib/admission.rs
+@@ -141,7 +141,16 @@ fn admit_answer(
+         BoundOutcome::Spent { limit } => return Err(bound_reached(&step, limit, Vec::new())),
+     }
+     let target = step.authorization();
+-    let proof = target.map(|t| step_authorization((spec, table), (rec, seat), t));
++    let proof = target.map(|t| {
++        let class = t.resolve_class(rec.snapshot.data());
++        let proof = |class| super::effects::AuthorizationProof {
++            class,
++            by_seat: seat.id().clone(),
++            by_role: seat.role().clone(),
++            on_behalf_of: None,
++        };
++        step_authorization((spec, table), (rec, seat), t).or_else(|e| class.map(proof).map_err(|_| e))
++    });
+     let proof = proof.transpose()?;
+     let computed = possible_computed(spec, rec, &step);
+     let tag = (proto

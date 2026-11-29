@@ -1,0 +1,13 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/ack-shapes",
+  "title": "The lead confirms the ask but never answers the ping, whose ack has its own shape",
+  "spec": "ack-shapes.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "writer", "as": "w"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {"input": {"kind": "open", "protocol": "work", "data": {}, "as": "c"}},
+    {"input": {"kind": "answer", "case": "$c", "seat": "$w", "payload": {}}, "bind": {"m1": {"kind": "message", "messageKind": "ask"}}},
+    {"input": {"kind": "answer", "case": "$c", "seat": "$l", "message": "$m1", "payload": {"_tag": "Understood"}}}
+  ]
+}

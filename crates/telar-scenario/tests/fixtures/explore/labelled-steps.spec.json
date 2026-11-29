@@ -1,0 +1,29 @@
+{
+  "format": "telar.spec/1",
+  "name": "labelled-steps",
+  "governedBy": "ops",
+  "schemas": {
+    "empty": {"kind": "struct", "fields": {}},
+    "pick": {"kind": "union", "tag": "_tag", "variants": {"Cheap": {"kind": "struct", "fields": {}}, "Strong": {"kind": "struct", "fields": {}}}}
+  },
+  "classes": {"ops": {"authorizedRoles": ["writer"], "requires": [], "admitsImpossible": false}},
+  "roles": {"writer": {"view": "all", "seatLabels": {"rung": ["cheap", "strong"]}}, "lead": {"view": "all"}},
+  "checks": {},
+  "actions": {},
+  "messages": {"reply": {"payload": "empty", "template": "ok", "ack": {"kind": "none"}}},
+  "root": "work",
+  "protocols": {
+    "work": {
+      "states": ["open", "done"],
+      "start": "open",
+      "final": ["done"],
+      "data": "empty",
+      "children": [],
+      "steps": [
+        {"name": "cheap", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["writer"], "shape": "pick", "variants": ["Cheap"], "seatLabel": {"key": "rung", "values": ["cheap"]}}, {"kind": "message", "messageKind": "reply", "fromRoles": ["lead"]}], "then": []},
+        {"name": "strong", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["writer"], "shape": "pick", "variants": ["Strong"], "seatLabel": {"key": "rung", "values": ["strong"]}}], "then": []}
+      ]
+    }
+  },
+  "roster": {"seating": {}, "caps": {}, "grants": {}}
+}

@@ -1,0 +1,12 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/clean",
+  "title": "A job the lead finishes, and a second job left open",
+  "spec": "clean.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {"input": {"kind": "open", "protocol": "job", "data": {}, "as": "j1"}},
+    {"input": {"kind": "answer", "case": "$j1", "seat": "$l", "payload": {}}},
+    {"input": {"kind": "open", "protocol": "job", "data": {}, "as": "j2"}}
+  ]
+}

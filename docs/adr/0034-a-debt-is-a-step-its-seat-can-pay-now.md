@@ -28,10 +28,13 @@ A debt is listed for a seat only when that seat, answering now, can meet the ste
 
 `Engine::debts`, the case-level list with no seat, filters its state debts by the same rule for each role, without seat labels, so a role that cannot pay now is not listed there either. It keeps every open receipt debt of the case, because a receipt is owed by the role whichever seat was delivered the message.
 
+**R3 fix 2.** A move is a candidate that admission itself accepts: a seat's debt lists a variant, `Engine::payable_answer_needs` lists a role, its labels and a variant, and `Engine::message_moves` lists a seat and a message kind exactly when `Engine::admission` accepts that seat, case and variant or message kind, running submission's own checks in submission's order and stopping only at the payload's shape and validators. So the variant is judged against the whole step it selects, with every answer need on it, and a step whose bound is locked or already reached is not a move. `Engine::debts` judges each role the same way, with a seat bound to the case that holds the labels the variant's step names.
+
 Debts stay queries. No fact or marker is added, and the T8a linked-bound rule (`bound_opens_owner_step`) still decides facts with the earlier reachability rule, so old trails replay unchanged.
 
 ## Consequences
 
 - A seat's debt list changes with role availability and with observed checks, without a new case fact. Replay agrees, because both read the same table.
 - A withheld seat whose redelivery is due sees the receipt debt after the clock batch that delivers it. ADR 0031 still accepts its answer in a batch whose due redelivery delivers it first.
+- A seat's debt can list fewer variants than before R3 fix 2: a variant that another answer need of its step refuses is no longer listed, and nor is a step whose bound is locked or already reached.
 - A case can now be open while no seat holds a debt on it, for example an authorization step whose class no seated role meets. R3 reports that world as stranded instead of listing a debt nobody can pay.

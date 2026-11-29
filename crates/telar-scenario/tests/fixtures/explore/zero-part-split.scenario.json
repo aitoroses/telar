@@ -1,0 +1,17 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/zero-part-split",
+  "title": "A split into one part merges; the seed also banks a split into no parts, from a job it cancelled",
+  "spec": "zero-part-split.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "worker", "as": "w"}},
+    {"input": {"kind": "open", "protocol": "job", "data": {}, "as": "j1"}},
+    {"input": {"kind": "answer", "case": "$j1", "seat": "$l", "payload": {"_tag": "One"}}, "bind": {"p1": {"kind": "case", "protocol": "part"}}},
+    {"input": {"kind": "answer", "case": "$p1", "seat": "$w", "payload": {}}},
+    {"input": {"kind": "open", "protocol": "job", "data": {}, "as": "j2"}},
+    {"input": {"kind": "answer", "case": "$j2", "seat": "$l", "payload": {"_tag": "None"}}},
+    {"input": {"kind": "cancel", "case": "$j2", "reason": "split into no parts"}},
+    {"input": {"kind": "open", "protocol": "job", "data": {}, "as": "j3"}}
+  ]
+}

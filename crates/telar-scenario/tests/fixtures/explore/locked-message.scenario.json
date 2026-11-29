@@ -1,0 +1,14 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/locked-message",
+  "title": "The lead loops on a tick until its bound is held and locked; only an unseated writer can finish",
+  "spec": "locked-message.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {"input": {"kind": "open", "protocol": "loop", "data": {}, "as": "c1"}},
+    {"input": {"kind": "message", "case": "$c1", "seat": "$l", "toRole": "lead", "messageKind": "tick", "payload": {}}},
+    {"input": {"kind": "message", "case": "$c1", "seat": "$l", "toRole": "lead", "messageKind": "tick", "payload": {}}, "expect": {"result": {"ok": false, "code": "BOUND_REACHED"}}},
+    {"input": {"kind": "answer", "case": "$c1", "seat": "$l", "payload": {"_tag": "Hold", "rationale": "one more round"}}},
+    {"input": {"kind": "message", "case": "$c1", "seat": "$l", "toRole": "lead", "messageKind": "tick", "payload": {}}, "expect": {"result": {"ok": false, "code": "BOUND_REACHED"}}}
+  ]
+}

@@ -1,17 +1,15 @@
 use super::acks::ack_deadline;
-use super::computed::possible_computed;
+use super::admission::{Candidate, admit_seated, admit_unseated, message_kinds, role_labels};
 use super::delivery::{AckStatus, RecordedMessage};
-use super::steps::{
-    AnswerInput, NeedInputs, Payer, bound_reached_met, children_need_met,
-    closes_over_open_children, eval_step_needs,
-};
+use super::engine_ops::answer_debts;
+use super::steps::{bound_reached_met, children_need_met};
 use super::{CasePhase, CaseRecord, CaseTable};
 use crate::protocol::{
-    AckDecl, AuthorizationTarget, BoundLimit, CaseId, CasesHash, CasesSpec, ClassName, ExactJson,
-    FactId, NeedSpec, NonEmptyString, ProtocolSpec, RoleName, StepName, StepSpec,
+    AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, ExactJson, FactId, MessageKindName,
+    NeedSpec, NonEmptyString, ProtocolSpec, RoleName, StepName, StepSpec,
 };
 use crate::seat::{
-    SeatId, SeatLabels, SeatRecord, SeatView, ViewCaseNode, compute_seat_view,
+    EligibleSeat, SeatId, SeatLabels, SeatRecord, SeatView, ViewCaseNode, compute_seat_view,
     seat_eligible_for_case,
 };
 use crate::trail::AnswerShape;
@@ -68,6 +66,48 @@ impl OpenDebt {
     #[must_use]
     pub const fn subject(&self) -> &DebtSubject {
         &self.subject
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerNeed {
+    role: RoleName,
+    variants: Option<Vec<String>>,
+    labels: SeatLabels,
+}
+
+impl AnswerNeed {
+    #[must_use]
+    pub const fn role(&self) -> &RoleName {
+        &self.role
+    }
+
+    #[must_use]
+    pub fn variants(&self) -> Option<&[String]> {
+        self.variants.as_deref()
+    }
+
+    #[must_use]
+    pub const fn labels(&self) -> &SeatLabels {
+        &self.labels
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageMove {
+    pub(in crate::case) seat_id: SeatId,
+    pub(in crate::case) message_kind: MessageKindName,
+}
+
+impl MessageMove {
+    #[must_use]
+    pub const fn seat_id(&self) -> &SeatId {
+        &self.seat_id
+    }
+
+    #[must_use]
+    pub const fn message_kind(&self) -> &MessageKindName {
+        &self.message_kind
     }
 }
 
@@ -167,22 +207,20 @@ fn open_receipt(
     })
 }
 
-enum ReachableRole {
-    Unreachable,
-    CatchAll,
-    Variants(Vec<String>),
-}
-
 pub(super) fn compute_case_debts(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
-    (case_id, viewer): (&CaseId, Option<&SeatRecord>),
+    (case_id, viewer): (&CaseId, Option<EligibleSeat<'_>>),
 ) -> Vec<OpenDebt> {
     let Some(rec) = table.cases.get(case_id) else {
         return Vec::new();
     };
     let mut debts = compute_state_debts(artifacts, table, rec, viewer);
-    debts.extend(compute_ack_debts(artifacts, rec, viewer));
+    debts.extend(compute_ack_debts(
+        artifacts,
+        rec,
+        viewer.map(EligibleSeat::record),
+    ));
     debts
 }
 
@@ -227,86 +265,134 @@ fn compute_state_debts(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
     rec: &CaseRecord,
-    viewer: Option<&SeatRecord>,
+    viewer: Option<EligibleSeat<'_>>,
 ) -> Vec<OpenDebt> {
+    let Some(spec) = artifacts.get(&rec.snapshot.spec_version) else {
+        return Vec::new();
+    };
     if rec.snapshot.phase != CasePhase::Open {
         return Vec::new();
     }
-    let case_id = &rec.snapshot.id;
-    if let Some(pb) = &rec.pending_bound {
-        return vec![OpenDebt {
-            case_id: case_id.clone(),
-            role: pb.owner_role.clone(),
-            shape: AnswerShape::bound_resolution(),
-            variants: Some(vec![String::from("Abort"), String::from("Hold")]),
-            reason: Some(DebtReason::BoundReached {
-                step: pb.step.clone(),
-                limit: pb.limit,
-            }),
-            subject: DebtSubject::State,
-        }];
+    let mut out = Vec::new();
+    for debt in answer_debts(spec, rec, &rec.snapshot.id) {
+        if viewer.is_some_and(|seat| seat.role() != debt.role()) {
+            continue;
+        }
+        let admits = |variant: Option<&str>| {
+            let candidate = Candidate::Answer {
+                variant: variant.map(str::to_owned),
+            };
+            let seated = |seat: EligibleSeat<'_>| {
+                admit_seated(spec, table, (&rec.snapshot.id, seat.id()), &candidate)
+            };
+            let unseated = || {
+                let labels = role_labels(spec, rec, (debt.role(), variant));
+                admit_unseated((spec, table), rec, (debt.role(), labels), &candidate)
+            };
+            viewer
+                .map_or_else(unseated, seated)
+                .is_ok_and(|a| a.moves())
+        };
+        let kept: Vec<Option<&str>> = candidates(debt.variants())
+            .into_iter()
+            .filter(|v| admits(*v))
+            .collect();
+        if kept.is_empty() {
+            continue;
+        }
+        let variants = debt
+            .variants()
+            .map(|_| kept.into_iter().flatten().map(str::to_owned).collect());
+        out.push(OpenDebt {
+            variants,
+            ..debt.clone()
+        });
     }
+    out
+}
+
+fn candidates(listed: Option<&[String]>) -> Vec<Option<&str>> {
+    listed.map_or_else(
+        || vec![None],
+        |vs| vs.iter().map(|v| Some(v.as_str())).collect(),
+    )
+}
+
+pub(super) fn compute_answer_needs(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    case_id: &CaseId,
+) -> Vec<AnswerNeed> {
+    let Some(rec) = table.cases.get(case_id) else {
+        return Vec::new();
+    };
+    let Some(spec) = artifacts.get(&rec.snapshot.spec_version) else {
+        return Vec::new();
+    };
+    let mut out: Vec<AnswerNeed> = Vec::new();
+    for debt in answer_debts(spec, rec, case_id) {
+        let role = debt.role();
+        for variant in candidates(debt.variants()) {
+            let labels = role_labels(spec, rec, (role, variant));
+            let candidate = Candidate::Answer {
+                variant: variant.map(str::to_owned),
+            };
+            let seat = (role, labels.clone());
+            let admitted = admit_unseated((spec, table), rec, seat, &candidate);
+            if admitted.is_ok_and(|a| a.moves()) {
+                add_need(&mut out, (role, labels), variant);
+            }
+        }
+    }
+    out
+}
+
+fn add_need(out: &mut Vec<AnswerNeed>, (role, labels): (&RoleName, SeatLabels), v: Option<&str>) {
+    let same = |n: &&mut AnswerNeed| &n.role == role && n.labels == labels;
+    match (out.iter_mut().find(same), v) {
+        (Some(need), Some(v)) => {
+            if let Some(vs) = need.variants.as_mut() {
+                vs.push(v.to_owned());
+            }
+        }
+        (Some(_), None) => {}
+        (None, v) => out.push(AnswerNeed {
+            role: role.clone(),
+            variants: v.map(|v| vec![v.to_owned()]),
+            labels,
+        }),
+    }
+}
+
+pub(super) fn compute_message_moves(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    case_id: &CaseId,
+) -> Vec<MessageMove> {
+    let Some(rec) = table.cases.get(case_id) else {
+        return Vec::new();
+    };
     let Some(spec) = artifacts.get(&rec.snapshot.spec_version) else {
         return Vec::new();
     };
     let Some(proto) = spec.protocols().get(&rec.snapshot.protocol) else {
         return Vec::new();
     };
+    let kinds = message_kinds(proto.steps.iter().filter(|s| s.from == rec.snapshot.state));
     let mut out = Vec::new();
-    for ((st, role), admitted) in &proto.role_answer_shapes {
-        if st != &rec.snapshot.state {
-            continue;
-        }
-        let variants = match reachable_role((spec, proto), (table, rec), (role, viewer)) {
-            ReachableRole::Unreachable => continue,
-            ReachableRole::CatchAll => None,
-            ReachableRole::Variants(vs) => Some(vs),
-        };
-        let Ok(shape) = AnswerShape::schema(admitted.shape().clone()) else {
-            continue;
-        };
-        out.push(OpenDebt {
-            case_id: case_id.clone(),
-            role: role.clone(),
-            shape,
-            variants,
-            reason: None,
-            subject: DebtSubject::State,
-        });
-    }
-    out
-}
-
-fn reachable_role(
-    (spec, proto): (&CasesSpec, &ProtocolSpec),
-    (table, rec): (&CaseTable, &CaseRecord),
-    (role, viewer): (&RoleName, Option<&SeatRecord>),
-) -> ReachableRole {
-    let (mut reachable, mut catch_all, mut variants) = (false, false, BTreeSet::new());
-    for step in proto.steps.iter().filter(|s| s.from == rec.snapshot.state) {
-        let payer = (role, viewer.map(SeatRecord::labels));
-        if !step_payable_by((spec, proto), step, (table, rec), payer) {
-            continue;
-        }
-        for (roles, vs, seat_label) in step.answer_needs() {
-            if roles.contains(role)
-                && viewer.is_none_or(|seat| seat_label.is_none_or(|l| seat.holds(l)))
-            {
-                reachable = true;
-                match vs {
-                    Some(list) => variants.extend(list.iter().cloned()),
-                    None => catch_all = true,
-                }
+    for seat_id in table.seats.keys() {
+        for kind in &kinds {
+            let candidate = Candidate::Message { kind: kind.clone() };
+            let admitted = admit_seated(spec, table, (case_id, seat_id), &candidate);
+            if admitted.is_ok_and(|a| a.moves()) {
+                out.push(MessageMove {
+                    seat_id: seat_id.clone(),
+                    message_kind: kind.clone(),
+                });
             }
         }
     }
-    if !reachable {
-        ReachableRole::Unreachable
-    } else if catch_all || variants.is_empty() {
-        ReachableRole::CatchAll
-    } else {
-        ReachableRole::Variants(variants.into_iter().collect())
-    }
+    out
 }
 
 pub(super) fn bound_opens_owner_step(
@@ -376,50 +462,6 @@ fn need_reachable_for_debt(
     }
 }
 
-fn step_payable_by(
-    (spec, proto): (&CasesSpec, &ProtocolSpec),
-    step: &StepSpec,
-    (table, rec): (&CaseTable, &CaseRecord),
-    (role, labels): (&RoleName, Option<&SeatLabels>),
-) -> bool {
-    if bound_spent(step, rec) || closes_over_open_children(proto, step, table, rec) {
-        return false;
-    }
-    let authorization = step.authorization();
-    let class = authorization.and_then(|t| authorized_class(spec, t, (table, rec), role));
-    if authorization.is_some() && class.is_none() {
-        return false;
-    }
-    let payer = Payer {
-        role,
-        labels,
-        class,
-    };
-    let computed = possible_computed(spec, rec, step);
-    let inputs = NeedInputs {
-        answer: Some(AnswerInput::Possible(&payer)),
-        auth: None,
-        message: None,
-        computed: Some(&computed),
-    };
-    matches!(
-        eval_step_needs(proto, step, table, &rec.snapshot.id, inputs),
-        Ok(Some(_))
-    )
-}
-
-fn authorized_class(
-    spec: &CasesSpec,
-    target: &AuthorizationTarget,
-    (table, rec): (&CaseTable, &CaseRecord),
-    role: &RoleName,
-) -> Option<ClassName> {
-    let class = target.resolve_class(&rec.snapshot.data).ok()?;
-    let decl = spec.classes().get(&class)?;
-    decl.role_authority(role, |r| table.role_available(r))?;
-    Some(class)
-}
-
 pub(super) fn compute_seat_debts(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
@@ -430,10 +472,10 @@ pub(super) fn compute_seat_debts(
     };
     let mut out = Vec::new();
     for (case_id, rec) in &table.cases {
-        if seat_eligible_for_case(active, rec.seating()).is_none() {
+        let Some(seat) = seat_eligible_for_case(active, rec.seating()) else {
             continue;
-        }
-        for debt in compute_case_debts(artifacts, table, (case_id, Some(active.record()))) {
+        };
+        for debt in compute_case_debts(artifacts, table, (case_id, Some(seat))) {
             if &debt.role == active.role() {
                 out.push(debt);
             }
