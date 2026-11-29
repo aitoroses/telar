@@ -2,19 +2,16 @@ expect: refusal changes nothing violated: it appended other than its entries
 bug: a bound refusal commits its bound-limit batch but reports no entries, so callers cannot tell the trail moved
 
 diff --git a/crates/telar-core/src/case/lib/engine_ops.rs b/crates/telar-core/src/case/lib/engine_ops.rs
-index 37dd1d3..1636f3c 100644
+index 7dfbabd..12581ba 100644
 --- a/crates/telar-core/src/case/lib/engine_ops.rs
 +++ b/crates/telar-core/src/case/lib/engine_ops.rs
-@@ -236,10 +236,11 @@ fn check_step_bound<S: TrailStore, C: Clock>(
-     } else {
-         Vec::new()
+@@ -495,7 +495,8 @@ fn check_step_bound<S: TrailStore, C: Clock>(
+             (limit, engine.commit_batch(staged)?)
+         }
      };
+-    Err(bound_reached(step, limit, entries))
 +    drop(entries);
-     Err(EngineError::BoundReached {
-         step: step.name.as_str().to_owned(),
-         limit,
--        entries,
-+        entries: Vec::new(),
-     })
++    Err(bound_reached(step, limit, Vec::new()))
  }
  
+ fn check_step_auth<S: TrailStore, C: Clock>(
