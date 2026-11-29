@@ -1,5 +1,9 @@
 # The core knows three kinds of need
 
+## Status
+
+Accepted.
+
 2026-11-27 · [telar-proto#29](https://github.com/aitoroses/telar-proto/issues/29), decisions 23 and 29.
 
 On 2026-11-27 the User (Aitor) chose that the core knows exactly three kinds of need for a step: a **check** (a program reads the world), an **answer of a given shape**, and an **authorization** (a class).

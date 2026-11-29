@@ -1,5 +1,9 @@
 # A case opens with caller data and engine-managed fields apart
 
+## Status
+
+Accepted.
+
 2026-11-27 · build log, a design decision for the engine slice of guild's first protocol (the reviewer's finding F2).
 
 A cold read found that data supplied when a case opens could seed an unauthorized decision, such as a forged approval or a pending decision, with no authorization.

@@ -1,5 +1,9 @@
 # telar-core may use serde_json
 
+## Status
+
+Accepted.
+
 2026-11-27 · build log, a design decision for the first engine slice.
 
 `telar-core` keeps its dependencies to a short allowed list (rules A2 and A4, [ADR 0002](0002-telar-is-a-new-repo-with-strict-rules-enforced-from-the-first-commit.md)). The spec, scenarios and facts are JSON.

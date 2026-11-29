@@ -1,5 +1,9 @@
 # A seat label is a source of authority
 
+## Status
+
+Accepted.
+
 2026-11-28 · [telar#53](https://github.com/aitoroses/telar/issues/53) (T7a); extends [ADR 0022](0022-authority-comes-from-the-seat-never-from-the-payload.md).
 
 A judgment is a ladder of rungs. The cheap classifier and the strong model can hold seats of the same role, yet only the cheap one may answer rung 0. If the role were the only authority, any seat of the role could answer any rung, and a rung's answer would claim a source it never had.

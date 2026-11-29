@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        recipe: [fmt-check, source-check, rules, lint, test-workspace, test-core, hygiene]
+        recipe: [fmt-check, source-check, rules, lint, test-workspace, test-core, hygiene, adr-status]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:

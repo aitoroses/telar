@@ -1,5 +1,9 @@
 # The core is Rust, embedding QuickJS
 
+## Status
+
+Accepted.
+
 2026-11-27 · [telar-proto#25](https://github.com/aitoroses/telar-proto/issues/25).
 
 On 2026-11-27 the User (Aitor) chose a Rust core that embeds QuickJS (through `rquickjs`) over a TypeScript core running on Deno. The prototype measured a cold start of 3.5 ms against 33 ms on Deno, replay 8 to 11 times faster, and a 2.1 MB binary.

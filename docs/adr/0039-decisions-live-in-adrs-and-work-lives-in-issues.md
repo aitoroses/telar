@@ -1,0 +1,15 @@
+# ADR 0039: Decisions live in ADRs and work lives in issues
+
+## Status
+
+Accepted. User, 2026-11-29.
+
+## Decision
+
+A decision has one binding home: an ADR in the repo it governs, citing the User.
+Work has an open issue that names its roadmap item. Under `docs/`, ADRs,
+schemas, and JSON vectors are binding. Keep other material only as history or
+guidance.
+
+Each ADR records its status. A superseded or amended ADR links to its successor
+under `## Superseded` or `## Amended`. The status check runs locally and in CI.

@@ -1,5 +1,9 @@
 # The spec is data, with no expression language
 
+## Status
+
+Accepted.
+
 2026-11-27 · [telar-proto#6](https://github.com/aitoroses/telar-proto/issues/6).
 
 On 2026-11-27 the User (Aitor) chose, on a prototype, that the spec compiles to data the core runs, over a spec the core loads as code. guild's 63 scenarios and the catalog round-tripped through compile, JSON, parse and load, and malformed data was refused with reasons.

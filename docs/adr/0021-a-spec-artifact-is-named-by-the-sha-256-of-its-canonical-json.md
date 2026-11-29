@@ -1,5 +1,9 @@
 # A spec artifact is named by the SHA-256 of its canonical JSON
 
+## Status
+
+Accepted.
+
 2026-11-27 · build log, design decisions for the first engine slice; [ADR 0008](0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md).
 
 A version is a content hash ([ADR 0008](0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)), so the same content must give the same hash on every machine.

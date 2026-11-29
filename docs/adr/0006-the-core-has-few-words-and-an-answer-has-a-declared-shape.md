@@ -1,5 +1,9 @@
 # The core has few words, and an answer has a declared shape
 
+## Status
+
+Accepted.
+
 2026-11-27 · [telar-proto#3](https://github.com/aitoroses/telar-proto/issues/3).
 
 On 2026-11-27 the User (Aitor) chose the words of the core: case, protocol, step, bound, role, debt, answer, message, seat, view, effect (check and action), class, revert, release, world, trail and installation. [GLOSSARY.md](../../GLOSSARY.md) defines them.

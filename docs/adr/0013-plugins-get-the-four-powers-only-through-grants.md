@@ -1,5 +1,9 @@
 # Plugins get the four powers only through grants
 
+## Status
+
+Accepted. The Superseded section covers the prototype.
+
 2026-11-27 · [telar-proto#5](https://github.com/aitoroses/telar-proto/issues/5).
 
 On 2026-11-27 the User (Aitor) chose, on a prototype, how telar is extended:

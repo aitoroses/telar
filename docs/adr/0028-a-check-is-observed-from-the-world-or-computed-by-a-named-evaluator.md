@@ -1,5 +1,9 @@
 # A check is observed from the world or computed by a named evaluator
 
+## Status
+
+Accepted.
+
 2026-11-28 · [telar#53](https://github.com/aitoroses/telar/issues/53) (T7a); [ADR 0010](0010-the-spec-is-data-with-no-expression-language.md), [ADR 0012](0012-std-is-user-land-and-that-is-checked.md), [ADR 0023](0023-an-installation-extends-a-scenario-run-through-a-stdio-hook.md), [ADR 0024](0024-replay-and-live-share-one-evidence-reducer.md).
 
 A judgment's ladder stops when a confidence reaches a threshold. That is a comparison, and [ADR 0010](0010-the-spec-is-data-with-no-expression-language.md) says comparisons are named checks. Until now every check was observed: the world reported it. A comparison has no world to report it. The engine has the arguments and needs a function.

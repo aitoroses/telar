@@ -1,5 +1,9 @@
 # The core validates values through a seam std fills
 
+## Status
+
+Accepted.
+
 2026-11-27 · build log, design decisions for the engine slice of guild's first protocol; [ADR 0012](0012-std-is-user-land-and-that-is-checked.md).
 
 Some answers must be checked beyond their schema. A Brief's recommendation, for example, must name one of its own options. The Brief lives in std, and the core may not depend on std ([ADR 0012](0012-std-is-user-land-and-that-is-checked.md)).

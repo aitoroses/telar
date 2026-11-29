@@ -1,5 +1,9 @@
 # An ack is a debt on a message, and a miss is judged on the clock
 
+## Status
+
+Accepted.
+
 2026-11-28 · [telar#55](https://github.com/aitoroses/telar/issues/55) (T9a); extends [ADR 0022](0022-authority-comes-from-the-seat-never-from-the-payload.md), [ADR 0024](0024-replay-and-live-share-one-evidence-reducer.md) and [ADR 0030](0030-message-delivery-is-a-fact-gated-by-a-send-hook.md).
 
 A message can ask for an answer by a deadline. [ADR 0030](0030-message-delivery-is-a-fact-gated-by-a-send-hook.md) records that the message reached a seat. Two things were open: what its receiver owes, and when a missing answer counts. A debt was one shape per state and role on an open case. The step that closes a case often sends the message, so the receipt outlives the case. The core also has no timer: it runs only when a caller calls it, and replay must reach the verdict the live run did ([ADR 0024](0024-replay-and-live-share-one-evidence-reducer.md)).

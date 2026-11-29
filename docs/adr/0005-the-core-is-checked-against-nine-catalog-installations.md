@@ -1,5 +1,9 @@
 # The core is checked against nine catalog installations
 
+## Status
+
+Accepted.
+
 2026-11-27 · [telar-proto#2](https://github.com/aitoroses/telar-proto/issues/2), [telar-proto#19](https://github.com/aitoroses/telar-proto/issues/19); [telar-proto#29](https://github.com/aitoroses/telar-proto/issues/29), decision 33.
 
 On 2026-11-27 the User (Aitor) chose nine installations the core must be able to express, and that every core decision is checked against them:

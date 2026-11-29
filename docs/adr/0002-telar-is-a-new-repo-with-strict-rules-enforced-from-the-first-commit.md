@@ -1,5 +1,9 @@
 # telar is a new repo, with strict rules enforced from the first commit
 
+## Status
+
+Accepted.
+
 2026-11-27 · [telar-proto#25](https://github.com/aitoroses/telar-proto/issues/25), [telar-proto#27](https://github.com/aitoroses/telar-proto/issues/27) and [telar-proto#26](https://github.com/aitoroses/telar-proto/issues/26).
 
 On 2026-11-27 the User (Aitor) chose to write telar in a new repository, a clean Rust workspace, over porting inside op, the earlier engine. It starts from op's strict setup, with the architecture rules enforced from the first commit. op is frozen (fixes only); guild migrates to telar, and then op is archived.

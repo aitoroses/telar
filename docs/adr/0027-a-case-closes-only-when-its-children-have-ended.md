@@ -1,5 +1,9 @@
 # A case closes only when its children have ended
 
+## Status
+
+Accepted.
+
 2026-11-27 · build log, design decisions for the engine slice of guild's first protocol.
 
 On 2026-11-27 the maintainer, running the build on the User's (Aitor) handover, chose these rules for children and bounds:

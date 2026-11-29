@@ -1,5 +1,9 @@
 # The machine is an installation of std
 
+## Status
+
+Accepted.
+
 2026-11-27 · [telar-proto#14](https://github.com/aitoroses/telar-proto/issues/14).
 
 On 2026-11-27 the User (Aitor) chose that what several installations on one machine share is held by the machine, and that the machine is itself an installation of std, not a new concept.
@@ -11,6 +15,6 @@ On 2026-11-27 the User (Aitor) chose that what several installations on one mach
 
 The human interface holds the person's seats in every installation the machine lists: one inbox, filtered by installation.
 
-## Superseded
+## Guild prototype history
 
-The resolution named guild's conductor as the seat of the priority role. guild's later redesign has no conductor (telar-proto#29, decision 6), so guild's configuration names the seats of the machine's priority role.
+The resolution named guild's conductor as the seat of the priority role. guild's later redesign has no conductor ([guild ADR 0004](https://github.com/aitoroses/telar-guild/blob/main/docs/adr/0004-seven-roles-and-the-hubs-four-jobs-go-to-four-places.md)), so guild's configuration names the seats of the machine's priority role.
