@@ -1,7 +1,7 @@
 use super::admit_verify::{FieldMap, Verifier};
 use super::ids::{CaseId, FactId, MessageKindName, ProtocolName};
 use super::jcs::ExactJson;
-use super::schema::{ValidatorRegistry, validate_value};
+use super::schema::{TypeSchema, TypeSchemaKind, ValidatorRegistry, validate_value};
 use super::spec::{
     AckDecl, CasesSpec, ManagedFieldSource, MessageField, MissAction, MissArg, SpecProblem,
     SpecProblemKind,
@@ -133,20 +133,11 @@ fn verify_open_values(
     (map, kind): (&BTreeMap<String, MissArg>, &MessageKindName),
     dp: &str,
 ) {
-    let registry = ValidatorRegistry::new();
     for (k, arg) in map {
         let Some(field) = fields.get(k) else {
             continue;
         };
-        let misfit = arg_samples(v.cases, arg, kind)
-            .into_iter()
-            .find_map(|sample| {
-                let schemas = v.cases.schemas();
-                validate_value(&field.schema, &sample, schemas, &registry)
-                    .into_iter()
-                    .next()
-            });
-        if let Some(err) = misfit {
+        if let Some(err) = misfit(v.cases, &field.schema, (arg, kind)) {
             v.viol(
                 &format!("{dp}.{k}"),
                 format!("value does not fit field {k:?}: {err}"),
@@ -155,17 +146,55 @@ fn verify_open_values(
     }
 }
 
-fn arg_samples(cases: &CasesSpec, arg: &MissArg, kind: &MessageKindName) -> Vec<ExactJson> {
+fn misfit(
+    cases: &CasesSpec,
+    schema: &TypeSchema,
+    (arg, kind): (&MissArg, &MessageKindName),
+) -> Option<String> {
     let text = |value: &str| ExactJson::String(value.to_owned());
-    match arg {
+    let values = match arg {
         MissArg::Literal(value) => vec![value.clone()],
-        MissArg::Message(MessageField::Id) => vec![text(FactId::from_counter(1).as_str())],
-        MissArg::Message(MessageField::Case) => vec![text(CaseId::from_counter(1).as_str())],
         MissArg::Message(MessageField::Kind) => vec![text(kind.as_str())],
-        MissArg::Message(MessageField::ToRole) => cases
-            .roles()
-            .keys()
+        MissArg::Message(MessageField::ToRole) => (cases.roles().keys())
             .map(|role| text(role.as_str()))
             .collect(),
+        MissArg::Message(MessageField::Id | MessageField::Case) => {
+            return (!fits_every_engine_id(cases, schema)).then(|| {
+                format!("an engine-generated id fits only a string field with no enum, literal, validator or maxLength below {}", longest_engine_id())
+            });
+        }
+    };
+    let registry = ValidatorRegistry::new();
+    values.iter().find_map(|value| {
+        validate_value(schema, value, cases.schemas(), &registry)
+            .into_iter()
+            .next()
+            .map(|err| err.to_string())
+    })
+}
+
+fn longest_engine_id() -> u64 {
+    let ids = [
+        FactId::from_counter(u64::MAX).as_str().chars().count(),
+        CaseId::from_counter(u64::MAX).as_str().chars().count(),
+    ];
+    ids.into_iter()
+        .max()
+        .and_then(|n| u64::try_from(n).ok())
+        .unwrap_or(u64::MAX)
+}
+
+fn fits_every_engine_id(cases: &CasesSpec, schema: &TypeSchema) -> bool {
+    let mut kind = &schema.kind;
+    for _ in 0..=cases.schemas().len() {
+        let TypeSchemaKind::Ref(name) = kind else {
+            return matches!(kind, TypeSchemaKind::String { max_length, validator: None, .. }
+                if max_length.is_none_or(|max| max.get() >= longest_engine_id()));
+        };
+        let Some(target) = cases.schemas().get(name) else {
+            return false;
+        };
+        kind = &target.kind;
     }
+    false
 }

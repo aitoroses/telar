@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Drive the real `telar` CLI binary the way a user does and capture proof. Covers `telar --version`, `check scenario`, `scenario run` (with `--trail`, `--allow-unsupported`), `scenario replay`, and stdio plugins through `--plugin/--exec/--arg`. Use to prove a change to telar-cli, telar-scenario, telar-store or the stdio protocol works end to end, not just in unit tests.
+description: Drive the real `telar` CLI binary the way a user does and capture proof. Covers `telar --version`, `check scenario`, `scenario run` (with `--trail`, `--allow-unsupported`), `scenario replay`, stdio plugins through `--plugin/--exec/--arg`, and message acks (read, `answer --message`, `draft --message`, ack debts, corrupted-trail replay on both paths). Use to prove a change to telar-cli, telar-scenario, telar-store or the stdio protocol works end to end, not just in unit tests.
 ---
 
 # Verify telar
@@ -17,7 +17,7 @@ $S build                 # cargo build --locked -p telar-cli, then prints "telar
 $S new <label>           # prints "run dir: ..." and "scratch: ..."
 ```
 
-`new` runs the doctor, records `HEAD`, creates a fresh scratch directory under `$TMPDIR/telar-verify.XXXXXX` and copies into it the shipped example `t2-gated-check.scenario.json`, its spec `t2-gated-check.spec.json`, and the fixtures from [`fixtures/`](fixtures/). Ready means `new` printed `doctor: ok`. When the doctor fails, `new` prints its problems, exits 1 and creates nothing. Keep the two printed paths as `RUN` and `SCRATCH` for the rest of the run.
+`new` runs the doctor, records `HEAD`, creates a fresh scratch directory under `$TMPDIR/telar-verify.XXXXXX` and copies into it the shipped examples `t2-gated-check.*.json` and `t9a-ack*.json`, and the fixtures from [`fixtures/`](fixtures/). Ready means `new` printed `doctor: ok`. When the doctor fails, `new` prints its problems, exits 1 and creates nothing. Keep the two printed paths as `RUN` and `SCRATCH` for the rest of the run.
 
 Two runs never share state. Each `new` makes its own scratch and evidence directory, and trails are written inside the scratch.
 
@@ -82,7 +82,9 @@ It stops any process whose command line contains the scratch path (only plugin c
 
 ## Helpers
 
-- [`scripts/verify.sh`](scripts/verify.sh): `build | doctor | new <label> | run <run-dir> <name> [telar args...] | trail <run-dir> <trail.sqlite> | cleanup <run-dir>`.
+- [`scripts/verify.sh`](scripts/verify.sh): `build | doctor | new <label> | run <run-dir> <name> [telar args...] | trail <run-dir> <trail.sqlite> | tamper <run-dir> <trail.sqlite> <copy.sqlite> <sql> | cleanup <run-dir>`. `tamper` copies a scratch trail, drops the copy's append-only triggers, applies the SQL, and saves the SQL and a `facts` dump of the copy in `RUN`.
+- [`fixtures/gate.sh`](fixtures/gate.sh): the `hook:guild.send` stub the `t9a-ack` spec needs. Invoke it as `--plugin guild --exec "$SCRATCH/gate.sh" --arg "$SCRATCH/<dir>"`. It allows each call, or answers the next line of `<dir>/verdicts` (`allow` or `deny`), and records calls and launches in `<dir>`.
+- [`fixtures/ack-owed.scenario.json`](fixtures/ack-owed.scenario.json): a closed case that owes an `answer` ack, for `draft --message`.
 - [`fixtures/plugin.sh`](fixtures/plugin.sh): a stdio plugin that fills `input:guild.config-check`. Invoke it as `--plugin guild --exec "$SCRATCH/plugin.sh" --arg "$SCRATCH/calls.log"`. It answers with `guild.team` from the scenario config's `team`, or sends an error frame `BAD_CFG` when the config has no `team`.
 - [`fixtures/plugin.scenario.json`](fixtures/plugin.scenario.json): two steps that each need the `guild` plugin and expect `guild.team` = `alpha`.
 - [`fixtures/invalid.scenario.json`](fixtures/invalid.scenario.json): a scenario that `check scenario` refuses.
