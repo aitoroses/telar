@@ -66,20 +66,40 @@ impl FilesPower {
     }
 
     pub fn read_to_string(&self, relative_path: &str) -> Result<String, FilesError> {
+        let canonical_target = self.resolve_readable_file(relative_path)?;
+        fs::read_to_string(&canonical_target).map_err(|err| FilesError::Io {
+            message: err.to_string(),
+        })
+    }
+
+    pub fn read_bytes(&self, relative_path: &str) -> Result<Vec<u8>, FilesError> {
+        let canonical_target = self.resolve_readable_file(relative_path)?;
+        fs::read(&canonical_target).map_err(|err| FilesError::Io {
+            message: err.to_string(),
+        })
+    }
+
+    fn resolve_readable_file(&self, relative_path: &str) -> Result<PathBuf, FilesError> {
         let canonical_root = canonical_root_dir(&self.root)?;
         let rel = parse_relative_path(relative_path)?;
         let candidate = walk_existing_without_symlinks(&canonical_root, &rel)?;
-        let canonical_target = fs::canonicalize(&candidate).map_err(|err| FilesError::Io {
-            message: err.to_string(),
+        let canonical_target = fs::canonicalize(&candidate).map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                FilesError::NotFound {
+                    path: relative_path.to_owned(),
+                }
+            } else {
+                FilesError::Io {
+                    message: err.to_string(),
+                }
+            }
         })?;
         if !canonical_target.starts_with(&canonical_root) {
             return Err(FilesError::PathEscape {
                 path: relative_path.to_owned(),
             });
         }
-        fs::read_to_string(&canonical_target).map_err(|err| FilesError::Io {
-            message: err.to_string(),
-        })
+        Ok(canonical_target)
     }
 
     pub fn write_string(&self, relative_path: &str, content: &str) -> Result<(), FilesError> {
