@@ -202,10 +202,17 @@ pub(super) fn build_send_input(
 
 pub(super) fn apply_hook_observed(
     table: &mut CaseTable,
+    spec: &CasesSpec,
     obs: &ExtensionObservation,
 ) -> Result<(), ReplayError> {
-    if !matches!(obs.point(), ExtensionPoint::Hook(_)) {
+    let ExtensionPoint::Hook(hook_name) = obs.point() else {
         return Ok(());
+    };
+    if spec.hooks().send.as_ref() != Some(hook_name) {
+        return Err(inv_del(
+            "",
+            format!("unexpected send hook observation for {hook_name}"),
+        ));
     }
     if table.pending_hook_observation.is_some() {
         return Err(inv_del("", "duplicate unconsumed send hook observation"));
