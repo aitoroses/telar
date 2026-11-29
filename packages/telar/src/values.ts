@@ -43,7 +43,7 @@ export type ArgInput<T = unknown> =
   | SeatRef
   | CauseRef
   | LiteralRef
-  | (T extends JsonValue ? T : never);
+  | (NonNullable<T> extends JsonValue ? NonNullable<T> : never);
 
 export type ArgMapInput<T extends Readonly<Record<string, unknown>>> = {
   readonly [K in keyof T]: ArgInput<T[K]>;
@@ -81,7 +81,7 @@ export function literal<const T extends JsonValue>(value: T): LiteralRef<T> {
 export interface EngineFieldDef<S extends AnyFieldSchemaEntry = AnyFieldSchemaEntry> {
   readonly kind: "engine-field";
   readonly schema: S;
-  readonly policy: EngineManagedFieldPolicy;
+  readonly policy?: EngineManagedFieldPolicy;
 }
 
 export type ProtocolFieldEntry = AnyFieldSchemaEntry | EngineFieldDef;
@@ -106,9 +106,12 @@ function makeEngineField<S extends AnyFieldSchemaEntry>(
   schema: S,
   opts?: EngineFieldOpts,
 ): EngineFieldDef<S> {
+  if (opts?.default === undefined && opts?.allowFromParentEffect === undefined) {
+    return Object.freeze({ kind: "engine-field", schema });
+  }
   const policy: EngineManagedFieldPolicy = {
-    ...(opts?.default !== undefined ? { default: opts.default } : {}),
-    allowFromParentEffect: opts?.allowFromParentEffect ?? false,
+    ...(opts.default !== undefined ? { default: opts.default } : {}),
+    allowFromParentEffect: opts.allowFromParentEffect ?? false,
   };
   return Object.freeze({ kind: "engine-field", schema, policy });
 }
