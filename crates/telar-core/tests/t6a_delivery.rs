@@ -64,7 +64,7 @@ mod tests {
         let fresh = |mode: HookMode, gate: Option<Box<dyn SendGate>>| {
             Engine::new(
                 InstallationSpec::from_json(&spec_json(mode)).unwrap(),
-                TestStore::default(),
+                MemoryTrailStore::default(),
                 ManualClock::new(TimestampMs::new(10)),
                 ValidatorRegistry::new(),
                 (Box::new(NoEvaluators), gate),
@@ -95,7 +95,7 @@ mod tests {
         let seen = Rc::new(RefCell::new(Vec::new()));
         let mut eng = Engine::new(
             InstallationSpec::from_json(&spec_json(HookMode::Send)).unwrap(),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(10)),
             ValidatorRegistry::new(),
             (
@@ -143,7 +143,7 @@ mod tests {
     }
 
     struct Fixture {
-        eng: Engine<TestStore, ManualClock>,
+        eng: Engine<MemoryTrailStore, ManualClock>,
         c1: CaseId,
         w1: SeatId,
         l1: SeatId,
@@ -153,7 +153,7 @@ mod tests {
         let spec = InstallationSpec::from_json(&spec_json(mode)).unwrap();
         let mut eng = Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(10)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), gate_for(mode)),
@@ -214,7 +214,7 @@ mod tests {
             matches!(late.entries[1].fact(), Fact::MessageDelivered(d) if d.seat_id() == &late.seat_id)
         );
         replay_from_store(eng.store(), eng.validators()).unwrap();
-        let mut dropped = TestStore {
+        let mut dropped = MemoryTrailStore {
             artifacts: eng.store().artifacts.clone(),
             entries: eng.store().entries.clone(),
         };
@@ -258,7 +258,7 @@ mod tests {
         assert!(matches!(allowed[2].fact(), Fact::MessageDelivered(_)));
         replay_from_store(eng.store(), eng.validators()).unwrap();
 
-        let mut dropped = TestStore {
+        let mut dropped = MemoryTrailStore {
             artifacts: eng.store().artifacts.clone(),
             entries: eng.store().entries.clone(),
         };
@@ -268,7 +268,7 @@ mod tests {
             Err(ReplayError::IncompleteBatchPendingDelivery { .. })
         ));
 
-        let mut missing_obs = TestStore {
+        let mut missing_obs = MemoryTrailStore {
             artifacts: eng.store().artifacts.clone(),
             entries: eng.store().entries.clone(),
         };
@@ -281,8 +281,8 @@ mod tests {
         ));
     }
 
-    fn copy_store(store: &TestStore) -> TestStore {
-        TestStore {
+    fn copy_store(store: &MemoryTrailStore) -> MemoryTrailStore {
+        MemoryTrailStore {
             artifacts: store.artifacts.clone(),
             entries: store.entries.clone(),
         }
@@ -392,7 +392,7 @@ mod origin {
     }
 
     struct World {
-        eng: Engine<TestStore, ManualClock>,
+        eng: Engine<MemoryTrailStore, ManualClock>,
         seen: Seen,
         case: CaseId,
         sender: SeatId,
@@ -406,7 +406,7 @@ mod origin {
         let seen = Seen::default();
         let mut eng = Engine::new(
             InstallationSpec::from_json(spec).unwrap(),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (
@@ -543,7 +543,10 @@ mod origin {
         replay_from_store(w.eng.store(), w.eng.validators()).unwrap();
     }
 
-    fn reopen(store: TestStore, seen: &Seen) -> Result<Engine<TestStore, ManualClock>, String> {
+    fn reopen(
+        store: MemoryTrailStore,
+        seen: &Seen,
+    ) -> Result<Engine<MemoryTrailStore, ManualClock>, String> {
         let seen = Rc::clone(seen);
         let gate = move |_: Option<&NamespacedName>| {
             let gate: Box<dyn SendGate> = Box::new(BriefPolicy(seen));
@@ -598,7 +601,7 @@ mod origin {
         payload
     }
 
-    fn without_origin(store: &TestStore, seen: &Seen, hook: usize) -> TestStore {
+    fn without_origin(store: &MemoryTrailStore, seen: &Seen, hook: usize) -> MemoryTrailStore {
         let mut input = seen.borrow()[hook].clone();
         let SendSubject::Message { origin, .. } = &mut input.subject else {
             panic!("a message delivery");
@@ -623,7 +626,7 @@ mod origin {
         assert!(reason.contains("digest differs"), "{reason}");
     }
 
-    fn replayed(store: &TestStore) -> Result<(), String> {
+    fn replayed(store: &MemoryTrailStore) -> Result<(), String> {
         let none = &ValidatorRegistry::new();
         let world = replay_from_store_with(store, none, &mut NoEvaluators);
         world.map(drop).map_err(|err| err.to_string())

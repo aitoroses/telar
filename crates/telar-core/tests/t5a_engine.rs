@@ -24,14 +24,14 @@ mod tests {
             .collect()
     }
 
-    fn make_engine() -> Engine<TestStore, ManualClock> {
+    fn make_engine() -> Engine<MemoryTrailStore, ManualClock> {
         let spec: InstallationSpec = StoredInstallationSpec::from_json_str(GUILD_LIKE_SPEC)
             .unwrap()
             .admit()
             .unwrap();
         Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), None),
@@ -39,7 +39,7 @@ mod tests {
         .unwrap()
     }
 
-    fn assert_replay_matches(engine: &Engine<TestStore, ManualClock>) {
+    fn assert_replay_matches(engine: &Engine<MemoryTrailStore, ManualClock>) {
         let world = replay_from_store(engine.store(), engine.validators()).unwrap();
         assert_eq!(world.cases(), &engine.snapshots());
         assert_eq!(world.seats(), engine.seats());
@@ -180,7 +180,7 @@ mod tests {
     }
 
     fn ans(
-        eng: &mut Engine<TestStore, ManualClock>,
+        eng: &mut Engine<MemoryTrailStore, ManualClock>,
         cid: &CaseId,
         sid: &SeatId,
         p: &[(&str, &str)],
@@ -191,7 +191,7 @@ mod tests {
     }
 
     fn ans_err(
-        eng: &mut Engine<TestStore, ManualClock>,
+        eng: &mut Engine<MemoryTrailStore, ManualClock>,
         cid: &CaseId,
         sid: &SeatId,
         p: &[(&str, &str)],
@@ -202,13 +202,17 @@ mod tests {
             .code()
     }
 
-    fn seat(eng: &mut Engine<TestStore, ManualClock>, role: &str, binding: SeatBinding) -> SeatId {
+    fn seat(
+        eng: &mut Engine<MemoryTrailStore, ManualClock>,
+        role: &str,
+        binding: SeatBinding,
+    ) -> SeatId {
         eng.bind_seat(RoleName::new(role).unwrap(), binding)
             .unwrap()
             .seat_id
     }
 
-    fn open_conv(eng: &mut Engine<TestStore, ManualClock>, area: &str) -> CaseId {
+    fn open_conv(eng: &mut Engine<MemoryTrailStore, ManualClock>, area: &str) -> CaseId {
         eng.open_case(
             &ProtocolName::new("conv").unwrap(),
             str_dm(&[("area", area)]),
@@ -285,7 +289,11 @@ mod tests {
         assert_replay_matches(&eng);
     }
 
-    fn scope_seat(eng: &mut Engine<TestStore, ManualClock>, role: &str, scope: &str) -> SeatId {
+    fn scope_seat(
+        eng: &mut Engine<MemoryTrailStore, ManualClock>,
+        role: &str,
+        scope: &str,
+    ) -> SeatId {
         let binding = SeatBinding::Scope {
             scope: NonEmptyString::new(scope).unwrap(),
         };
@@ -395,7 +403,7 @@ mod tests {
     }
 
     fn ans_res(
-        eng: &mut Engine<TestStore, ManualClock>,
+        eng: &mut Engine<MemoryTrailStore, ManualClock>,
         cid: &CaseId,
         sid: &SeatId,
         p: &DataMap,
@@ -413,7 +421,7 @@ mod tests {
         root: &str,
         protocols: &str,
         validators: ValidatorRegistry,
-    ) -> Engine<TestStore, ManualClock> {
+    ) -> Engine<MemoryTrailStore, ManualClock> {
         let json = format!(
             r#"{{"format":"telar.spec/1","name":"t","governedBy":"p","schemas":{{{schemas}}},"classes":{{"p":{{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}}}},"roles":{{"actor":{{"view":"all"}}}},"checks":{{}},"actions":{{}},"messages":{{{messages}}},"root":"{root}","protocols":{{{protocols}}},"roster":{{"seating":{{}},"caps":{{}},"grants":{{}}}}}}"#
         );
@@ -424,7 +432,7 @@ mod tests {
         let clock = ManualClock::new(TimestampMs::new(100));
         Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             clock,
             validators,
             (Box::new(NoEvaluators), None),
@@ -432,14 +440,17 @@ mod tests {
         .unwrap()
     }
 
-    fn open_and_seat(eng: &mut Engine<TestStore, ManualClock>, proto: &str) -> (CaseId, SeatId) {
+    fn open_and_seat(
+        eng: &mut Engine<MemoryTrailStore, ManualClock>,
+        proto: &str,
+    ) -> (CaseId, SeatId) {
         let p = ProtocolName::new(proto).unwrap();
         let c = eng.open_case(&p, dm(&[])).unwrap().case_id;
         (c, seat(eng, "actor", SeatBinding::All))
     }
 
     fn send_ping(
-        eng: &mut Engine<TestStore, ManualClock>,
+        eng: &mut Engine<MemoryTrailStore, ManualClock>,
         c: &CaseId,
         s: &SeatId,
     ) -> Option<&'static str> {

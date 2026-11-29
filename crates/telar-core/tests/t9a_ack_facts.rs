@@ -27,10 +27,10 @@ mod tests {
         InstallationSpec::from_json(&spec.to_string()).unwrap()
     }
 
-    fn new_engine(spec: &Value) -> Result<Engine<TestStore, ManualClock>, EngineError> {
+    fn new_engine(spec: &Value) -> Result<Engine<MemoryTrailStore, ManualClock>, EngineError> {
         Engine::new(
             admit(spec),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), None),
@@ -198,7 +198,7 @@ mod tests {
     fn replay_refuses_ack_facts_this_engine_does_not_record() {
         let mut eng = Engine::new(
             admit(&ack_free_value()),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), None),
@@ -209,7 +209,7 @@ mod tests {
         replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
         let last = eng.store().entries.last().unwrap().clone();
         for &(kind, case_id, payload) in REPLAY_REFUSED_ROWS {
-            let mut store = TestStore {
+            let mut store = MemoryTrailStore {
                 artifacts: eng.store().artifacts.clone(),
                 entries: eng.store().entries.clone(),
             };
@@ -254,7 +254,7 @@ mod tests {
             new_engine(&spec).unwrap();
         }
         let acked = admit(&original);
-        let mut store = TestStore::default();
+        let mut store = MemoryTrailStore::default();
         store
             .put_spec_artifact(
                 acked.cases().cases_hash(),

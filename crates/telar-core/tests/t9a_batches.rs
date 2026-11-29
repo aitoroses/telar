@@ -30,7 +30,7 @@ mod tests {
         }
     }
 
-    type Eng = Engine<TestStore, ManualClock>;
+    type Eng = Engine<MemoryTrailStore, ManualClock>;
 
     fn data(head: &str) -> DataMap {
         BTreeMap::from([(
@@ -47,7 +47,7 @@ mod tests {
         let calls = Rc::new(Cell::new(0));
         let eng = Engine::new(
             InstallationSpec::from_json(SPEC).unwrap(),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(Counting(Rc::clone(&calls))), None),
@@ -56,14 +56,14 @@ mod tests {
         (eng, calls)
     }
 
-    fn copy_of(store: &TestStore) -> TestStore {
-        TestStore {
+    fn copy_of(store: &MemoryTrailStore) -> MemoryTrailStore {
+        MemoryTrailStore {
             artifacts: store.artifacts.clone(),
             entries: store.entries.clone(),
         }
     }
 
-    fn reopen(store: TestStore) -> Result<Eng, EngineError> {
+    fn reopen(store: MemoryTrailStore) -> Result<Eng, EngineError> {
         Engine::open_existing(
             store,
             ManualClock::new(TimestampMs::new(900)),
@@ -72,7 +72,7 @@ mod tests {
         )
     }
 
-    fn replay_error(store: &TestStore) -> ReplayError {
+    fn replay_error(store: &MemoryTrailStore) -> ReplayError {
         replay_from_store_with(
             store,
             &ValidatorRegistry::new(),
@@ -81,7 +81,7 @@ mod tests {
         .unwrap_err()
     }
 
-    fn reopen_error(store: &TestStore) -> ReplayError {
+    fn reopen_error(store: &MemoryTrailStore) -> ReplayError {
         let EngineError::Replay(err) = reopen(copy_of(store)).unwrap_err() else {
             panic!("expected a replay error");
         };
@@ -181,7 +181,7 @@ mod tests {
         assert_replays_on_both_paths(&w.eng);
     }
 
-    fn batches(store: &TestStore) -> Vec<Vec<usize>> {
+    fn batches(store: &MemoryTrailStore) -> Vec<Vec<usize>> {
         let mut out: Vec<Vec<usize>> = Vec::new();
         for (idx, entry) in store.entries.iter().enumerate() {
             match out.last_mut() {

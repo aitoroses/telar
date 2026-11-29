@@ -1,4 +1,4 @@
-fn fixture_store(raw: &str) -> TestStore {
+fn fixture_store(raw: &str) -> MemoryTrailStore {
     use serde_json::Value;
     use telar_core::protocol::{JsonInteger, parse_exact_json};
     use telar_core::trail::StoredProvenance;
@@ -29,7 +29,7 @@ fn fixture_store(raw: &str) -> TestStore {
         payload: parse_exact_json(&e["payload"].to_string()).unwrap(),
     };
     let list = |key: &str| v[key].as_array().unwrap().clone();
-    TestStore {
+    MemoryTrailStore {
         artifacts: list("artifacts").iter().map(artifact).collect(),
         entries: list("entries").iter().map(entry).collect(),
     }

@@ -14,7 +14,7 @@ mod tests {
     use telar_core::trail::Fact;
     use telar_core::world::{CheckEvaluator, ManualClock, NoEvaluators};
 
-    type Eng = Engine<TestStore, ManualClock>;
+    type Eng = Engine<MemoryTrailStore, ManualClock>;
 
     fn answer(roles: &[&str], tag: &str) -> serde_json::Value {
         json!({"kind": "answer", "roles": roles, "shape": "ans", "variants": [tag]})
@@ -80,7 +80,7 @@ mod tests {
         let hooks = (evaluator, None);
         let mut eng = Engine::new(
             spec(),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             clock,
             ValidatorRegistry::new(),
             hooks,

@@ -81,7 +81,7 @@ mod tests {
             .unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
         let validators = ValidatorRegistry::new();
-        let store = TestStore::default();
+        let store = MemoryTrailStore::default();
         let mut eng = Engine::new(spec, store, clock, validators, (Box::new(judge), None)).unwrap();
         let data: DataMap = [("x".to_owned(), parse_exact_json(x).unwrap())].into();
         eng.open_case(&ProtocolName::new("p").unwrap(), data).ok()?;
@@ -181,7 +181,7 @@ mod tests {
     }
 
     fn verdict(run: &Run, (label, forged): &Forgery, writes: &BTreeSet<Written>) -> String {
-        let forged_store = TestStore {
+        let forged_store = MemoryTrailStore {
             artifacts: run.artifacts.clone(),
             entries: forged.clone(),
         };

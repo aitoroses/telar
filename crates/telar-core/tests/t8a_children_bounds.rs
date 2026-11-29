@@ -15,7 +15,7 @@ mod tests {
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"t8a-cb","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"parent-data":{"kind":"struct","fields":{"head":{"schema":{"kind":"ref","schema":"str"}}}},"reading-data":{"kind":"struct","fields":{"head":{"schema":{"kind":"ref","schema":"str"}}}},"parent-ans":{"kind":"union","tag":"_tag","variants":{"StartRound":{"kind":"struct","fields":{"head":{"schema":{"kind":"ref","schema":"str"}}}},"Reopen":{"kind":"struct","fields":{"head":{"schema":{"kind":"ref","schema":"str"}}}},"LoopEscalation":{"kind":"struct","fields":{"note":{"schema":{"kind":"ref","schema":"str"}}}},"Ping":{"kind":"struct","fields":{}},"Merge":{"kind":"struct","fields":{}}}},"reading-ans":{"kind":"union","tag":"_tag","variants":{"Ready":{"kind":"struct","fields":{}},"Reopen":{"kind":"struct","fields":{}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"},"reader":{"view":"lineage"}},"checks":{},"actions":{},"messages":{},"root":"outcome","protocols":{"reading":{"states":["open","ready","reopen"],"start":"open","final":["ready","reopen"],"data":"reading-data","children":[],"steps":[{"name":"mark-ready","from":"open","to":"ready","needs":[{"kind":"answer","roles":["reader"],"shape":"reading-ans","variants":["Ready"]}],"then":[]},{"name":"mark-reopen","from":"open","to":"reopen","needs":[{"kind":"answer","roles":["reader"],"shape":"reading-ans","variants":["Reopen"]}],"then":[]}]},"outcome":{"states":["working","escalated","merged"],"start":"working","final":["escalated","merged"],"data":"parent-data","children":["reading"],"steps":[{"name":"start-round","from":"working","to":"working","bound":{"max":5,"onLimit":"lead"},"needs":[{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["StartRound"]}],"then":[{"kind":"record-data","mode":"set","targetField":"head","fromAnswerField":"head"},{"kind":"open-child","protocol":"reading","forRole":"reader","dataMap":{"head":{"$answer":"head"}}},{"kind":"open-child","protocol":"reading","forRole":"reader","dataMap":{"head":{"$answer":"head"}}}]},{"name":"reopen","from":"working","to":"working","bound":{"max":2,"onLimit":"lead"},"needs":[{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["Reopen"]}],"then":[{"kind":"record-data","mode":"set","targetField":"head","fromAnswerField":"head"}]},{"name":"loop-escalation","from":"working","to":"escalated","needs":[{"kind":"bound-reached","step":"reopen"},{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["LoopEscalation"]}],"then":[]},{"name":"ping","from":"working","to":"working","bound":{"max":1,"onLimit":"lead"},"needs":[{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["Ping"]}],"then":[]},{"name":"merge","from":"working","to":"merged","needs":[{"kind":"answer","roles":["lead"],"shape":"parent-ans","variants":["Merge"]},{"kind":"children","protocol":"reading","condition":"ended-in","state":"ready","where":{"childField":"head","parentField":"head"},"allowEmpty":false}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
-    type Eng = Engine<TestStore, ManualClock>;
+    type Eng = Engine<MemoryTrailStore, ManualClock>;
 
     fn admit_val(val: &Value) -> Result<InstallationSpec, Vec<SpecProblem>> {
         StoredInstallationSpec::from_json_str(&val.to_string())?.admit()
@@ -35,7 +35,7 @@ mod tests {
     fn engine_for(spec: &str) -> (Eng, SeatId) {
         let mut eng = Engine::new(
             InstallationSpec::from_json(spec).unwrap(),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), None),
@@ -306,7 +306,7 @@ mod tests {
         );
     }
 
-    fn fixture_store(raw: &str) -> TestStore {
+    fn fixture_store(raw: &str) -> MemoryTrailStore {
         let v: Value = serde_json::from_str(raw).unwrap();
         let text = |e: &Value, k: &str| e[k].as_str().unwrap().to_owned();
         let int = |n: &Value| {
@@ -314,7 +314,7 @@ mod tests {
                 .unwrap()
                 .as_i64()
         };
-        TestStore {
+        MemoryTrailStore {
             artifacts: v["artifacts"]
                 .as_array()
                 .unwrap()

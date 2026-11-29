@@ -17,7 +17,7 @@ mod tests {
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"t8a-mf","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"int":{"kind":"number","integer":true,"min":0},"out-open":{"kind":"struct","fields":{"project":{"schema":{"kind":"ref","schema":"str"}},"head":{"schema":{"kind":"ref","schema":"str"}}}},"out-data":{"kind":"struct","fields":{"project":{"schema":{"kind":"ref","schema":"str"}},"head":{"schema":{"kind":"ref","schema":"str"}},"seenBy":{"schema":{"kind":"enum","values":["none","check","judgment"]}},"prodReady":{"schema":{"kind":"boolean"}},"settledRungIndex":{"schema":{"kind":"ref","schema":"int"},"optional":true}}},"read-data":{"kind":"struct","fields":{"project":{"schema":{"kind":"ref","schema":"str"}},"seenBy":{"schema":{"kind":"enum","values":["none","check","judgment"]}}}},"ov-open":{"kind":"struct","fields":{"judgment":{"schema":{"kind":"ref","schema":"str"}},"reason":{"schema":{"kind":"ref","schema":"str"}}}},"ov-data":{"kind":"struct","fields":{"judgment":{"schema":{"kind":"ref","schema":"str"}},"reason":{"schema":{"kind":"ref","schema":"str"}},"settledRungIndex":{"schema":{"kind":"ref","schema":"int"}}}},"out-ans":{"kind":"union","tag":"_tag","variants":{"Spawn":{"kind":"struct","fields":{}},"Settle":{"kind":"struct","fields":{"rung":{"schema":{"kind":"ref","schema":"int"}}}},"Close":{"kind":"struct","fields":{}}}},"read-ans":{"kind":"struct","fields":{}},"ov-ans":{"kind":"struct","fields":{"ok":{"schema":{"kind":"boolean"}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"},"reader":{"view":"lineage"}},"checks":{},"actions":{},"messages":{},"root":"outcome","protocols":{"reading":{"states":["open","done"],"start":"open","final":["done"],"data":"read-data","engineManagedFields":{"seenBy":{"byField":{"field":"project","values":{"alpha":"check","beta":"judgment"}},"default":"none","allowFromParentEffect":false}},"children":[],"steps":[{"name":"ok","from":"open","to":"done","needs":[{"kind":"answer","roles":["reader"],"shape":"read-ans"}],"then":[]}]},"outcome":{"states":["working","closed"],"start":"working","final":["closed"],"data":"out-data","openData":"out-open","engineManagedFields":{"seenBy":{"byField":{"field":"project","values":{"alpha":"check","beta":"judgment"}},"default":"none","allowFromParentEffect":false},"prodReady":{"byField":{"field":"project","values":{"alpha":true}},"default":false,"allowFromParentEffect":false},"settledRungIndex":{"allowFromParentEffect":false}},"children":["reading"],"steps":[{"name":"spawn","from":"working","to":"working","bound":{"max":3,"onLimit":"lead"},"needs":[{"kind":"answer","roles":["lead"],"shape":"out-ans","variants":["Spawn"]}],"then":[{"kind":"open-child","protocol":"reading","forRole":"reader","dataMap":{"project":{"$field":"project"}}}]},{"name":"settle","from":"working","to":"closed","needs":[{"kind":"answer","roles":["lead"],"shape":"out-ans","variants":["Settle"]}],"then":[{"kind":"record-data","mode":"set","targetField":"settledRungIndex","fromAnswerField":"rung"}]},{"name":"close","from":"working","to":"closed","needs":[{"kind":"answer","roles":["lead"],"shape":"out-ans","variants":["Close"]}],"then":[]}]},"override":{"states":["open","done"],"start":"open","final":["done"],"data":"ov-data","openData":"ov-open","predecessorField":"judgment","predecessorProtocol":"outcome","engineManagedFields":{"settledRungIndex":{"fromPredecessor":"settledRungIndex","allowFromParentEffect":false}},"children":[],"steps":[{"name":"finish","from":"open","to":"done","needs":[{"kind":"answer","roles":["lead"],"shape":"ov-ans"}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
-    type Eng = Engine<TestStore, ManualClock>;
+    type Eng = Engine<MemoryTrailStore, ManualClock>;
 
     fn admit_val(val: &Value) -> Result<InstallationSpec, Vec<SpecProblem>> {
         StoredInstallationSpec::from_json_str(&val.to_string())?.admit()
@@ -37,7 +37,7 @@ mod tests {
     fn engine_for(spec: &str) -> (Eng, SeatId) {
         let mut eng = Engine::new(
             InstallationSpec::from_json(spec).unwrap(),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), None),
@@ -188,7 +188,7 @@ mod tests {
     #[test]
     fn replay_rejects_tampered_by_field_value() {
         let base = InstallationSpec::from_json(SPEC).unwrap();
-        let mut store = TestStore::default();
+        let mut store = MemoryTrailStore::default();
         store
             .put_spec_artifact(
                 base.cases().cases_hash(),
@@ -230,7 +230,7 @@ mod tests {
         assert_eq!(eng.snapshot(&ov).unwrap().data()["settledRungIndex"], two);
         let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
         assert_eq!(replayed.cases()[&ov].data()["settledRungIndex"], two);
-        let mut tampered = TestStore {
+        let mut tampered = MemoryTrailStore {
             artifacts: eng.store().artifacts.clone(),
             entries: eng.store().entries.clone(),
         };

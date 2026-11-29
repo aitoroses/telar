@@ -13,7 +13,7 @@ mod tests {
         CheckEvaluator, GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendVerdict,
     };
 
-    type Eng = Engine<TestStore, ManualClock>;
+    type Eng = Engine<MemoryTrailStore, ManualClock>;
     type Opened = (String, Vec<&'static str>);
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,7 +89,7 @@ mod tests {
         let spec = StoredInstallationSpec::from_json_str(&spawning_spec(hooks)).unwrap();
         let mut eng = Engine::new(
             spec.admit().unwrap(),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), (hooks == Hooks::Send).then(allow)),
@@ -106,19 +106,19 @@ mod tests {
         eng
     }
 
-    fn reopen(store: TestStore) -> Result<Eng, EngineError> {
+    fn reopen(store: MemoryTrailStore) -> Result<Eng, EngineError> {
         let clock = ManualClock::new(TimestampMs::new(200));
         let gate = |hook: Option<&NamespacedName>| Ok::<_, GateError>(hook.map(|_| allow()));
         let plugins: (Box<dyn CheckEvaluator>, _) = (Box::new(NoEvaluators), gate);
         Engine::open_existing(store, clock, ValidatorRegistry::new(), plugins)
     }
 
-    fn both_paths_accept(store: &TestStore) -> Eng {
+    fn both_paths_accept(store: &MemoryTrailStore) -> Eng {
         replay_from_store(store, &ValidatorRegistry::new()).unwrap();
         reopen(store.clone()).unwrap()
     }
 
-    fn both_paths_refuse(store: &TestStore) -> [ReplayError; 2] {
+    fn both_paths_refuse(store: &MemoryTrailStore) -> [ReplayError; 2] {
         let replayed = replay_from_store(store, &ValidatorRegistry::new()).unwrap_err();
         let Err(EngineError::Replay(reopened)) = reopen(store.clone()).map(drop) else {
             panic!("reopening must fail replay");
@@ -152,7 +152,7 @@ mod tests {
         opens.map(marked).collect()
     }
 
-    fn without(store: &TestStore, nth_open: usize, marker: &str) -> TestStore {
+    fn without(store: &MemoryTrailStore, nth_open: usize, marker: &str) -> MemoryTrailStore {
         let mut forged = store.clone();
         let open = forged
             .entries

@@ -47,13 +47,13 @@ mod tests {
     const UNION_STEPS: &str = r#""steps":[{"name":"s-note","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"union-ans","variants":["Note"]}],"then":[]},{"name":"s-merge","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"union-ans","variants":["Merge"]}],"then":[]}]"#;
     const MATRIX_STEPS: &str = r#""steps":[{"name":"s-mat","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"matrix-ans"}],"then":[]}]"#;
 
-    type Eng = Engine<TestStore, ManualClock>;
+    type Eng = Engine<MemoryTrailStore, ManualClock>;
 
     fn seated(steps: &str) -> (Eng, CaseId, SeatId) {
         let spec = InstallationSpec::from_json(&SPEC_JSON.replace(UNION_STEPS, steps)).unwrap();
         let mut eng = Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             reg(),
             (Box::new(NoEvaluators), None),
@@ -194,7 +194,7 @@ mod tests {
         let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
         let mut eng = Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             reg(),
             (Box::new(NoEvaluators), None),
@@ -236,7 +236,7 @@ mod tests {
         let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
         let mut eng = Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(10)),
             reg(),
             (Box::new(NoEvaluators), None),
@@ -250,7 +250,7 @@ mod tests {
             .bind_seat(RoleName::new("actor").unwrap(), SeatBinding::All)
             .unwrap()
             .seat_id;
-        let cloned_store = TestStore {
+        let cloned_store = MemoryTrailStore {
             artifacts: eng.store().artifacts.clone(),
             entries: eng.store().entries.clone(),
         };
@@ -277,7 +277,7 @@ mod tests {
         let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
         let mut eng = Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             reg(),
             (Box::new(NoEvaluators), None),
@@ -329,7 +329,7 @@ mod variant_instructions {
         let cases = spec.cases().clone();
         let mut eng = Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), None),

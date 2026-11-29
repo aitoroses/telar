@@ -1,12 +1,12 @@
 use super::{Entry, Seq, StoreError, StoredEntry, StoredSpecArtifact, TrailStore};
 use crate::protocol::{CasesHash, sha256_hex};
 use crate::world::TimestampMs;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Default, Clone)]
 pub struct MemoryTrailStore {
-    artifacts: BTreeMap<String, StoredSpecArtifact>,
-    entries: Vec<StoredEntry>,
+    pub artifacts: Vec<StoredSpecArtifact>,
+    pub entries: Vec<StoredEntry>,
 }
 
 impl MemoryTrailStore {
@@ -16,11 +16,7 @@ impl MemoryTrailStore {
     }
 
     #[must_use]
-    pub fn from_parts(artifacts: Vec<StoredSpecArtifact>, entries: Vec<StoredEntry>) -> Self {
-        let artifacts = artifacts
-            .into_iter()
-            .map(|a| (a.cases_hash.clone(), a))
-            .collect();
+    pub const fn from_parts(artifacts: Vec<StoredSpecArtifact>, entries: Vec<StoredEntry>) -> Self {
         Self { artifacts, entries }
     }
 }
@@ -42,18 +38,24 @@ impl TrailStore for MemoryTrailStore {
             });
         }
         let hash = cases_hash.as_str().to_owned();
-        self.artifacts
-            .entry(hash.clone())
-            .or_insert_with(|| StoredSpecArtifact {
+        if !self
+            .artifacts
+            .iter()
+            .any(|artifact| artifact.cases_hash == hash)
+        {
+            self.artifacts.push(StoredSpecArtifact {
                 cases_hash: hash,
                 canonical_json: canonical_cases_json.to_owned(),
                 stored_at_ms: stored_at.as_i64(),
             });
+        }
         Ok(())
     }
 
     fn read_spec_artifacts(&self) -> Result<Vec<StoredSpecArtifact>, StoreError> {
-        Ok(self.artifacts.values().cloned().collect())
+        let mut artifacts = self.artifacts.clone();
+        artifacts.sort_by(|left, right| left.cases_hash.cmp(&right.cases_hash));
+        Ok(artifacts)
     }
 
     fn append_batch(&mut self, entries: &[Entry]) -> Result<Vec<Seq>, StoreError> {

@@ -29,7 +29,7 @@ mod tests {
         }
     }
 
-    fn reopen(store: TestStore, seen: &Seen) -> Engine<TestStore, ManualClock> {
+    fn reopen(store: MemoryTrailStore, seen: &Seen) -> Engine<MemoryTrailStore, ManualClock> {
         let live = Rc::clone(seen);
         let gate = move |_: Option<&NamespacedName>| {
             let gate: Box<dyn SendGate> = Box::new(Capture(live));
@@ -40,7 +40,7 @@ mod tests {
         Engine::open_existing(store, clock, ValidatorRegistry::new(), (evaluators, gate)).unwrap()
     }
 
-    fn opened_markers(store: &TestStore) -> Vec<(String, bool)> {
+    fn opened_markers(store: &MemoryTrailStore) -> Vec<(String, bool)> {
         let entries = store.entries.iter().filter(|e| e.kind == "case-opened");
         let marker = |e: &StoredEntry| {
             let ExactJson::Object(payload) = &e.payload else {
@@ -52,7 +52,7 @@ mod tests {
         entries.map(marker).collect()
     }
 
-    fn send_late(eng: &mut Engine<TestStore, ManualClock>) {
+    fn send_late(eng: &mut Engine<MemoryTrailStore, ManualClock>) {
         let text = ExactJson::String(String::from("again"));
         eng.send_message(SendMessageRequest {
             case_id: CaseId::new("c-000001").unwrap(),
@@ -130,7 +130,7 @@ mod withheld {
         CheckEvaluator, GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendVerdict,
     };
 
-    type Eng = Engine<TestStore, ManualClock>;
+    type Eng = Engine<MemoryTrailStore, ManualClock>;
 
     struct DenySeat(&'static str);
 
@@ -170,7 +170,7 @@ mod withheld {
         let gate: Box<dyn SendGate> = Box::new(DenySeat(denied));
         let mut eng = Engine::new(
             InstallationSpec::from_json(&with_answer_ack()).unwrap(),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), Some(gate)),
@@ -199,7 +199,7 @@ mod withheld {
         batch.iter().map(|e: &Entry| e.fact().kind_str()).collect()
     }
 
-    fn both_replays_accept(store: &TestStore) {
+    fn both_replays_accept(store: &MemoryTrailStore) {
         let none = &ValidatorRegistry::new();
         replay_from_store_with(store, none, &mut NoEvaluators).unwrap();
         let gate = |_: Option<&NamespacedName>| {

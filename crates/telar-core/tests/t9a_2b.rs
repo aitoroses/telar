@@ -163,7 +163,7 @@ mod tests {
         }
     }
 
-    type Eng = Engine<TestStore, ManualClock>;
+    type Eng = Engine<MemoryTrailStore, ManualClock>;
 
     type Spare = Rc<RefCell<VecDeque<bool>>>;
 
@@ -204,7 +204,7 @@ mod tests {
         let plugin = Rc::new(Cell::new(0));
         let gate = Gate(Rc::new(RefCell::new(verdicts.iter().copied().collect())));
         let hooks: Seams = (Box::new(Plugin(Rc::clone(&plugin))), Some(Box::new(gate)));
-        let (store, validators) = (TestStore::default(), registry());
+        let (store, validators) = (MemoryTrailStore::default(), registry());
         let mut eng = Engine::new(spec, store, at(100), validators, hooks).unwrap();
         let case = eng
             .open_case(&ProtocolName::new("work").unwrap(), data("head", "w"))
@@ -291,19 +291,19 @@ mod tests {
             self.eng.submit_answer(seat, admitted)
         }
 
-        fn replay_only(&self, store: &TestStore) -> Result<ReplayedWorld, ReplayError> {
+        fn replay_only(&self, store: &MemoryTrailStore) -> Result<ReplayedWorld, ReplayError> {
             let mut plugin = Plugin(Rc::clone(&self.plugin));
             replay_from_store_with(store, &(self.validators)(), &mut plugin)
         }
 
-        fn reopen(&self, store: &TestStore) -> Result<Eng, EngineError> {
+        fn reopen(&self, store: &MemoryTrailStore) -> Result<Eng, EngineError> {
             let plugin: Box<dyn CheckEvaluator> = Box::new(Plugin(Rc::clone(&self.plugin)));
             let gate = |_: Option<&NamespacedName>| {
                 let deny: Box<dyn SendGate> = Box::new(Gate(Rc::clone(&self.spare)));
                 Ok(Some(deny))
             };
             let (artifacts, entries) = (store.artifacts.clone(), store.entries.clone());
-            let stored = TestStore { artifacts, entries };
+            let stored = MemoryTrailStore { artifacts, entries };
             Engine::open_existing(stored, at(100), (self.validators)(), (plugin, gate))
         }
 
@@ -319,9 +319,9 @@ mod tests {
             reopened
         }
 
-        fn edited(&self, edit: impl FnOnce(&mut Vec<StoredEntry>)) -> TestStore {
+        fn edited(&self, edit: impl FnOnce(&mut Vec<StoredEntry>)) -> MemoryTrailStore {
             let live = self.eng.store();
-            let mut store = TestStore {
+            let mut store = MemoryTrailStore {
                 artifacts: live.artifacts.clone(),
                 entries: live.entries.clone(),
             };
@@ -960,7 +960,7 @@ mod tests {
         let seams: Seams = (Box::new(Plugin(Rc::default())), Some(gate));
         let eng = Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             at(100),
             ValidatorRegistry::new(),
             seams,
@@ -1004,7 +1004,7 @@ mod tests {
         }
     }
 
-    fn fixture_store(raw: &str) -> TestStore {
+    fn fixture_store(raw: &str) -> MemoryTrailStore {
         let v: Value = serde_json::from_str(raw).unwrap();
         let text = |e: &Value, k: &str| e[k].as_str().unwrap().to_owned();
         let int = |n: &Value| {
@@ -1031,7 +1031,7 @@ mod tests {
             kind: text(e, "kind"),
             payload: parse_exact_json(&e["payload"].to_string()).unwrap(),
         };
-        TestStore {
+        MemoryTrailStore {
             artifacts: v["artifacts"]
                 .as_array()
                 .unwrap()

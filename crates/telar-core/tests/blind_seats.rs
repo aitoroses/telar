@@ -16,13 +16,13 @@ mod tests {
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"blind-seats","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"ref","schema":"str"}}}},"d":{"kind":"struct","fields":{}}},"classes":{"ops":{"authorizedRoles":["architect"],"requires":[],"admitsImpossible":false}},"roles":{"architect":{"view":"all"},"verifier":{"view":"blind"}},"checks":{},"actions":{},"messages":{"brief":{"payload":"ans","template":"{{text}}","ack":{"kind":"none"}}},"root":"outcome","protocols":{"outcome":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":["reading"],"steps":[{"name":"end","from":"open","to":"done","needs":[{"kind":"answer","roles":["architect"],"shape":"ans"}],"then":[]}]},"reading":{"states":["open","asked","done"],"start":"open","final":["done"],"data":"d","children":[],"roleViews":{"architect":{"view":"blind"}},"steps":[{"name":"brief","from":"open","to":"asked","needs":[],"then":[{"kind":"emit-message","messageKind":"brief","payloadMap":{"text":{"$literal":"read"}},"toRole":"architect"}]},{"name":"judge","from":"asked","to":"done","needs":[{"kind":"answer","roles":["architect","verifier"],"shape":"ans"}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
-    type Eng = Engine<TestStore, ManualClock>;
+    type Eng = Engine<MemoryTrailStore, ManualClock>;
 
     fn engine() -> Eng {
         let spec = StoredInstallationSpec::from_json_str(SPEC).unwrap();
         Engine::new(
             spec.admit().unwrap(),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), None),
@@ -30,7 +30,7 @@ mod tests {
         .unwrap()
     }
 
-    fn reopen(store: TestStore) -> Eng {
+    fn reopen(store: MemoryTrailStore) -> Eng {
         let clock = ManualClock::new(TimestampMs::new(200));
         let none = |_: Option<&_>| Ok(None);
         let plugins: (Box<dyn CheckEvaluator>, _) = (Box::new(NoEvaluators), none);
