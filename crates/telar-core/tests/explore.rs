@@ -1082,13 +1082,16 @@ mod tests {
     fn check_hook_origins(w: &World, after: &[StoredEntry], path: &[Op]) {
         let checked: Vec<_> = after.iter().map(|e| e.clone().check().unwrap()).collect();
         let marked: BTreeSet<_> = (checked.iter())
-            .filter_map(|e| match e.fact() {
-                Fact::CaseOpened {
+            .filter_map(|e| {
+                let Fact::CaseOpened {
                     case_id,
                     send_origin: true,
                     ..
-                } => Some(case_id),
-                _ => None,
+                } = e.fact()
+                else {
+                    return None;
+                };
+                Some(case_id)
             })
             .collect();
         let recorded: BTreeMap<_, _> = (checked.iter())
