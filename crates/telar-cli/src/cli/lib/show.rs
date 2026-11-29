@@ -7,7 +7,7 @@ use telar_core::case::{
     CasePhase, CaseSnapshot, DebtReason, DebtSubject, Engine, OpenDebt, ReceiptKind, SeatDelivery,
     SeatMessage,
 };
-use telar_core::protocol::{CaseId, FactId, data_map_to_value};
+use telar_core::protocol::{CaseId, FactId, LabelValue, data_map_to_value};
 use telar_core::seat::{SeatBinding, SeatId, SeatPhase, SeatRecord};
 use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
@@ -133,17 +133,25 @@ fn debt_value(debt: &OpenDebt) -> Value {
         "variants": debt.variants(),
     });
     let message = match debt.subject() {
-        DebtSubject::Message(id) => Some(("message", id.as_str())),
+        DebtSubject::Message(id) => Some(("message", json!(id.as_str()))),
         DebtSubject::State => None,
     };
     let bound = (debt.reason())
-        .map(|DebtReason::BoundReached { step, .. }| ("boundReached", step.as_str()));
+        .map(|DebtReason::BoundReached { step, .. }| ("boundReached", json!(step.as_str())));
+    let label = debt.seat_label().map(|label| {
+        let values: Vec<&str> = label.values().iter().map(LabelValue::as_str).collect();
+        (
+            "seatLabel",
+            json!({"key": label.key().as_str(), "values": values}),
+        )
+    });
     if let Some(map) = value.as_object_mut() {
         map.extend(
             message
                 .into_iter()
                 .chain(bound)
-                .map(|(k, v)| (k.to_owned(), json!(v))),
+                .chain(label)
+                .map(|(k, v)| (k.to_owned(), v)),
         );
     }
     value
@@ -232,7 +240,7 @@ fn active_seats(engine: &TrailEngine) -> impl Iterator<Item = &SeatId> {
 
 fn same_debt(a: &OpenDebt, b: &OpenDebt) -> bool {
     (a.case_id(), a.role(), a.shape()) == (b.case_id(), b.role(), b.shape())
-        && (a.subject(), a.reason()) == (b.subject(), b.reason())
+        && (a.subject(), a.reason(), a.seat_label()) == (b.subject(), b.reason(), b.seat_label())
 }
 
 fn uncovered(debt: &OpenDebt, seated: &[OpenDebt]) -> Option<Value> {

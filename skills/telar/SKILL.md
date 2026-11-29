@@ -49,7 +49,7 @@ Every verb opens the trail, replays it, does one thing and exits. The engine dec
    ```
 
    - `awaitedChecks`: checks an open case waits on, with the `args` an observation must match.
-   - `unseatedDebts`: debts no active seat owes. Bind a seat for the role, or escalate.
+   - `unseatedDebts`: debts no active seat owes. When the step requires a seat label, the debt carries `seatLabel: {"key", "values"}`. Bind a seat for the role (with `labels: {<key>: <one of values>}` when `seatLabel` is set), or escalate.
    - `unreadSeats`: seats with delivered messages they have not read.
    - `openReceipts` and `nextDeadline`: acks still owed, and the earliest deadline in ms since the epoch. Apply a `clock` input at or after it.
    - `endedSeats`: seats whose cases have all closed or been cancelled. Close them with `close-seat`.

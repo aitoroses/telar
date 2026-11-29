@@ -4,6 +4,7 @@ mod tests {
     use assert_cmd::assert::Assert;
     use predicates::str::contains;
     use serde_json::{Value, json};
+    use std::fs;
     use std::path::{Path, PathBuf};
     use telar_core::protocol::{parse_exact_json, validate_json_schema};
     use telar_scratch::scratch;
@@ -230,7 +231,7 @@ mod tests {
 
     fn apply_json(trail: &Path, spec: Option<&str>, dir: &Path, name: &str, body: &str) {
         let inputs = dir.join(format!("{name}.json"));
-        std::fs::write(&inputs, body).unwrap();
+        fs::write(&inputs, body).unwrap();
         let mut cmd = telar();
         cmd.args(["apply", "--trail"]).arg(trail);
         if let Some(spec) = spec {
