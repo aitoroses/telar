@@ -853,7 +853,7 @@ fn apply_fact_to_table(
         Fact::CaseCancelled { case_id, reason } => {
             apply_case_cancelled(table, spec, case_id, reason.as_str())
         }
-        Fact::ExtensionObserved(obs) => apply_hook_observed(table, obs),
+        Fact::ExtensionObserved(obs) => apply_hook_observed(table, spec, obs),
         Fact::MessageDelivered(_) | Fact::MessageWithheld { .. } => {
             apply_delivery_fact(table, spec, fact)
         }
