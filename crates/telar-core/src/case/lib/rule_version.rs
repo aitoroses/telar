@@ -3,7 +3,7 @@ use crate::protocol::{CaseId, CasesHash, CasesSpec, ProtocolName, ProtocolSpec};
 use crate::trail::{Entry, Fact};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum RuleVersion {
     Unmarked,
     LinkedBounds,
@@ -42,12 +42,12 @@ impl Marker {
 impl RuleVersion {
     pub(super) const CURRENT: Self = Self::BlindCaseBound;
 
-    const NEWEST_FIRST: [Self; 5] = [
-        Self::BlindCaseBound,
-        Self::SendOrigin,
-        Self::TrackedDelivery,
-        Self::LinkedBounds,
+    const ALL: [Self; 5] = [
         Self::Unmarked,
+        Self::LinkedBounds,
+        Self::TrackedDelivery,
+        Self::SendOrigin,
+        Self::BlindCaseBound,
     ];
 
     pub(super) fn markers(self, proto: &ProtocolSpec) -> OpenMarkers {
@@ -75,10 +75,14 @@ impl RuleVersion {
             .collect()
     }
 
+    fn writers(open: &RecordedOpen<'_>, proto: &ProtocolSpec) -> BTreeSet<Self> {
+        let wrote = |v: &Self| v.markers(proto) == open.markers;
+        Self::ALL.into_iter().filter(wrote).collect()
+    }
+
     pub(super) fn read(open: &RecordedOpen<'_>, proto: &ProtocolSpec) -> Result<Self, ReplayError> {
-        let mut written = Self::NEWEST_FIRST.into_iter();
-        let found = written.find(|v| v.markers(proto) == open.markers);
-        found.ok_or_else(|| {
+        let newest = Self::writers(open, proto).last().copied();
+        newest.ok_or_else(|| {
             let names: Vec<&str> = open.markers.iter().map(|m| m.as_str()).collect();
             ReplayError::UnwrittenOpenMarkers {
                 case_id: open.case_id.as_str().to_owned(),
@@ -141,7 +145,7 @@ pub(super) fn batch_version(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     batch: &[Entry],
 ) -> Result<RuleVersion, ReplayError> {
-    let mut opens = Vec::new();
+    let mut common: Option<BTreeSet<RuleVersion>> = None;
     for entry in batch {
         let Some(open) = recorded_open(entry.fact()) else {
             continue;
@@ -151,14 +155,21 @@ pub(super) fn batch_version(
             continue;
         };
         RuleVersion::read(&open, proto)?;
-        opens.push((open.markers, proto));
+        let wrote = RuleVersion::writers(&open, proto);
+        common = Some(match common {
+            Some(seen) => &seen & &wrote,
+            None => wrote,
+        });
     }
-    let (Some(first), false) = (batch.first(), opens.is_empty()) else {
+    let Some(common) = common else {
         return Ok(RuleVersion::CURRENT);
     };
-    let wrote_all = |v: &RuleVersion| opens.iter().all(|(m, proto)| v.markers(proto) == *m);
-    let version = RuleVersion::NEWEST_FIRST.into_iter().find(wrote_all);
-    version.ok_or_else(|| ReplayError::MixedOpenMarkers {
-        batch_id: first.batch_id().as_str().to_owned(),
-    })
+    common
+        .last()
+        .copied()
+        .ok_or_else(|| ReplayError::MixedOpenMarkers {
+            batch_id: batch
+                .first()
+                .map_or_else(String::new, |e| e.batch_id().as_str().to_owned()),
+        })
 }
