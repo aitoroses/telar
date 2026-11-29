@@ -1,0 +1,430 @@
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
+    use telar_js::{JsError, JsPlugin, Limits, VerifiedModule};
+
+    const SIMPLE_MODULE: &str = r#"export const declare = { type: "declare", v: 1, name: "simple", capabilities: [], opens: [], fills: ["input:p.go"], wraps: [] };
+export function call(frame) { return { type: "answer", id: frame.id, value: { ok: true } }; }"#;
+
+    fn verified(source: &str) -> VerifiedModule {
+        let bytes = source.as_bytes();
+        let hash = Sha256Hex::new(sha256_bytes_hex(bytes)).unwrap();
+        VerifiedModule::from_bytes(bytes, &hash).unwrap()
+    }
+
+    fn deadline_after(ms: u64) -> impl Fn() -> bool + Send + Sync + 'static {
+        let start = Instant::now();
+        let limit = Duration::from_millis(ms);
+        move || start.elapsed() >= limit
+    }
+
+    fn expire_at_check(
+        target: usize,
+    ) -> (Arc<AtomicUsize>, impl Fn() -> bool + Send + Sync + 'static) {
+        let checks = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&checks);
+        let pred = move || counter.fetch_add(1, Ordering::SeqCst) >= target;
+        (checks, pred)
+    }
+
+    #[test]
+    fn js_plugin_satisfies_send_and_unwind_safety_bounds() {
+        const fn assert_bounds<T: Send + UnwindSafe + RefUnwindSafe>() {}
+        assert_bounds::<JsPlugin>();
+
+        let plugin =
+            JsPlugin::load(&verified(SIMPLE_MODULE), Limits::standard(), || false).unwrap();
+        let mut plugin = thread::spawn(move || {
+            let mut moved = plugin;
+            assert!(moved.declare_line().unwrap().contains(r#""name":"simple""#));
+            moved
+        })
+        .join()
+        .unwrap();
+
+        let ref_ok = catch_unwind(|| format!("{plugin:?}")).unwrap();
+        assert!(ref_ok.contains("JsPlugin"), "{ref_ok}");
+
+        let checks = AtomicUsize::new(0);
+        let unwind_pred = move || {
+            assert_ne!(
+                checks.fetch_add(1, Ordering::SeqCst),
+                2,
+                "simulated host predicate unwind"
+            );
+            false
+        };
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let _res = plugin.call_line(
+                r#"{"type":"call","id":"s-0","point":"input:p.go"}"#,
+                unwind_pred,
+            );
+        }));
+        assert!(caught.is_err());
+
+        let mut plugin = catch_unwind(|| {
+            let mut moved = plugin;
+            let ok = moved
+                .call_line(r#"{"type":"call","id":"s-1","point":"input:p.go"}"#, || {
+                    false
+                })
+                .unwrap();
+            assert!(ok.contains(r#""ok":true"#), "{ok}");
+            moved
+        })
+        .unwrap();
+        assert!(
+            plugin
+                .declare_line()
+                .unwrap()
+                .contains(r#""name":"simple""#)
+        );
+    }
+
+    #[test]
+    fn verified_module_refuses_hash_mismatch_and_invalid_utf8_before_js_runs() {
+        let bad_js = b"for (;;) {} syntax error @@@";
+        let wrong = Sha256Hex::new("0".repeat(64)).unwrap();
+        let err = VerifiedModule::from_bytes(bad_js, &wrong).unwrap_err();
+        assert!(matches!(err, JsError::HashMismatch { .. }), "{err}");
+
+        let raw = [0xff_u8, 0xfe_u8];
+        let hash = Sha256Hex::new(sha256_bytes_hex(&raw)).unwrap();
+        let err = VerifiedModule::from_bytes(&raw, &hash).unwrap_err();
+        assert!(matches!(err, JsError::InvalidUtf8 { .. }), "{err}");
+    }
+
+    #[test]
+    fn post_completion_deadline_rejects_load() {
+        let (checks, pred) = expire_at_check(2);
+        assert_eq!(
+            JsPlugin::load(&verified(SIMPLE_MODULE), Limits::standard(), pred).unwrap_err(),
+            JsError::TimedOut
+        );
+        assert_eq!(checks.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn post_completion_deadline_rejects_declare() {
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_flag = Arc::clone(&armed);
+        let checks = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&checks);
+        let mut plugin = JsPlugin::load(&verified(SIMPLE_MODULE), Limits::standard(), move || {
+            armed_flag.load(Ordering::SeqCst) && counter.fetch_add(1, Ordering::SeqCst) >= 1
+        })
+        .unwrap();
+        armed.store(true, Ordering::SeqCst);
+        assert_eq!(plugin.declare_line().unwrap_err(), JsError::TimedOut);
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn post_completion_deadline_rejects_call() {
+        let mut plugin =
+            JsPlugin::load(&verified(SIMPLE_MODULE), Limits::standard(), || false).unwrap();
+        let (checks, pred) = expire_at_check(2);
+        assert_eq!(
+            plugin
+                .call_line(r#"{"type":"call","id":"s-1","point":"input:p.go"}"#, pred)
+                .unwrap_err(),
+            JsError::TimedOut
+        );
+        assert_eq!(checks.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn shared_startup_deadline_cuts_declare_without_entering_guest_code() {
+        let module = verified(
+            r#"let touched = 0;
+export const declare = {
+  toJSON() {
+    touched += 1;
+    return { type: "declare", v: 1, name: "shared", capabilities: [], opens: [], fills: ["input:p.go"], wraps: [] };
+  }
+};
+export function call(frame) {
+  return { type: "answer", id: frame.id, value: { touched } };
+}"#,
+        );
+        let expired = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&expired);
+        let mut plugin = JsPlugin::load(&module, Limits::standard(), move || {
+            flag.load(Ordering::SeqCst)
+        })
+        .unwrap();
+
+        expired.store(true, Ordering::SeqCst);
+        assert_eq!(plugin.declare_line().unwrap_err(), JsError::TimedOut);
+
+        let reply = plugin
+            .call_line(r#"{"type":"call","id":"s-1","point":"input:p.go"}"#, || {
+                false
+            })
+            .unwrap();
+        assert!(reply.contains(r#""touched":0"#), "{reply}");
+
+        expired.store(false, Ordering::SeqCst);
+        let decl = plugin.declare_line().unwrap();
+        assert!(decl.contains(r#""name":"shared""#), "{decl}");
+    }
+
+    #[test]
+    fn declare_refuses_non_empty_non_array_and_spoofed_capabilities() {
+        let bad_cases = [
+            (
+                "direct non-empty",
+                r#"export const declare = { type: "declare", v: 1, name: "bad", capabilities: ["files"], opens: [], fills: [], wraps: [] }; export function call(f) { return f; }"#,
+            ),
+            (
+                "toJSON spoofed",
+                r#"export const declare = { toJSON() { return { type: "declare", v: 1, name: "bad", capabilities: ["network"], opens: [], fills: [], wraps: [] }; } }; export function call(f) { return f; }"#,
+            ),
+            (
+                "non-array string",
+                r#"export const declare = { type: "declare", v: 1, name: "bad", capabilities: "files" }; export function call(f) { return f; }"#,
+            ),
+            (
+                "null capabilities",
+                r#"export const declare = { type: "declare", v: 1, name: "bad", capabilities: null }; export function call(f) { return f; }"#,
+            ),
+            (
+                "non-object declare",
+                "export const declare = []; export function call(f) { return f; }",
+            ),
+        ];
+        for (label, src) in bad_cases {
+            let mut plugin = JsPlugin::load(&verified(src), Limits::standard(), || false).unwrap();
+            let err = plugin.declare_line().unwrap_err();
+            assert!(
+                matches!(err, JsError::InvalidDeclare { .. }),
+                "{label}: expected InvalidDeclare, got {err:?}"
+            );
+        }
+
+        let absent = verified(
+            r#"export const declare = { type: "declare", v: 1, name: "ok" }; export function call(f) { return f; }"#,
+        );
+        let mut p_absent = JsPlugin::load(&absent, Limits::standard(), || false).unwrap();
+        assert!(p_absent.declare_line().unwrap().contains(r#""name":"ok""#));
+
+        let mut p_empty =
+            JsPlugin::load(&verified(SIMPLE_MODULE), Limits::standard(), || false).unwrap();
+        assert!(
+            p_empty
+                .declare_line()
+                .unwrap()
+                .contains(r#""capabilities":[]"#)
+        );
+    }
+
+    #[test]
+    fn interrupt_cuts_looping_initializer_and_declare() {
+        let init_loop = verified(
+            "for (;;) {} export const declare = {}; export function call(f) { return f; }",
+        );
+        assert_eq!(
+            JsPlugin::load(&init_loop, Limits::standard(), deadline_after(40)).unwrap_err(),
+            JsError::TimedOut
+        );
+
+        let declare_loop = verified(
+            "export const declare = { toJSON() { for (;;) {} } }; export function call(f) { return f; }",
+        );
+        let mut decl_plugin =
+            JsPlugin::load(&declare_loop, Limits::standard(), deadline_after(40)).unwrap();
+        assert_eq!(decl_plugin.declare_line().unwrap_err(), JsError::TimedOut);
+    }
+
+    #[test]
+    fn rejected_pending_and_importing_initializers_fail_load() {
+        let cases = [
+            (
+                "sync throw",
+                "throw new Error('boom'); export const declare = {}; export function call(f) { return f; }",
+            ),
+            (
+                "pending await",
+                "await new Promise(() => {}); export const declare = {}; export function call(f) { return f; }",
+            ),
+            (
+                "rejected await",
+                "await Promise.reject(new Error('async boom')); export const declare = {}; export function call(f) { return f; }",
+            ),
+            (
+                "pending job",
+                "Promise.resolve().then(() => {}); export const declare = {}; export function call(f) { return f; }",
+            ),
+            (
+                "static import without loader",
+                "import x from './other.js'; export const declare = { x }; export function call(f) { return f; }",
+            ),
+        ];
+        for (label, src) in cases {
+            let err = JsPlugin::load(&verified(src), Limits::standard(), || false).unwrap_err();
+            assert!(
+                matches!(err, JsError::Runtime { .. }),
+                "{label}: expected Runtime error, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn call_deadline_resets_after_timeout_on_same_plugin() {
+        let call_loop = verified(
+            r#"export const declare = { type: "declare", v: 1, name: "looper", fills: ["input:p.go"] };
+export function call(frame) {
+  if (frame.args && frame.args.spin) { for (;;) {} }
+  return { type: "answer", id: frame.id, value: { ok: true } };
+}"#,
+        );
+        let startup_ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_clone = Arc::clone(&startup_ticks);
+        let mut plugin = JsPlugin::load(&call_loop, Limits::standard(), move || {
+            ticks_clone.fetch_add(1, Ordering::SeqCst) > 10_000
+        })
+        .unwrap();
+        let before = startup_ticks.load(Ordering::SeqCst);
+
+        let expired_first = Arc::new(AtomicBool::new(false));
+        let first_flag = Arc::clone(&expired_first);
+        let first_deadline = deadline_after(40);
+        let err = plugin
+            .call_line(
+                r#"{"type":"call","id":"s-1","point":"input:p.go","args":{"spin":true}}"#,
+                move || {
+                    let done = first_deadline();
+                    if done {
+                        first_flag.store(true, Ordering::SeqCst);
+                    }
+                    done
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err, JsError::TimedOut);
+        assert!(expired_first.load(Ordering::SeqCst));
+
+        let ok = plugin
+            .call_line(
+                r#"{"type":"call","id":"s-2","point":"input:p.go","args":{"spin":false}}"#,
+                deadline_after(500),
+            )
+            .unwrap();
+        assert!(ok.contains(r#""ok":true"#), "{ok}");
+        assert_eq!(startup_ticks.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn zero_grant_context_blocks_non_ecmascript_and_host_globals() {
+        let probes = [
+            ("InternalError", "new InternalError('x')"),
+            ("InternalError ref", "InternalError"),
+            ("DOMException", "new DOMException('x')"),
+            ("DOMException ref", "DOMException"),
+            ("queueMicrotask", "queueMicrotask(() => {})"),
+            ("Date.now", "Date.now()"),
+            ("new Date", "new Date()"),
+            ("performance", "performance.now()"),
+            ("require", "require('fs')"),
+            ("fs", "fs.readFileSync('/etc/passwd')"),
+            ("process", "process.exit(1)"),
+            ("fetch", "fetch('https://example.invalid')"),
+        ];
+        for (label, expr) in probes {
+            let src = format!(
+                r#"export const declare = {{ type: "declare", v: 1, name: "probe", capabilities: [], opens: [], fills: ["input:p.run"], wraps: [] }};
+export function call(frame) {{ const x = {expr}; return {{ type: "answer", id: frame.id, value: {{ x }} }}; }}"#
+            );
+            let mut plugin = JsPlugin::load(&verified(&src), Limits::standard(), || false).unwrap();
+            let err = plugin
+                .call_line(
+                    r#"{"type":"call","id":"s-1","point":"input:p.run","args":{}}"#,
+                    || false,
+                )
+                .unwrap_err();
+            let JsError::Runtime { message } = err else {
+                panic!("{label}: expected Runtime error, got {err:?}");
+            };
+            assert!(
+                message.contains("ReferenceError"),
+                "{label}: expected ReferenceError, got {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn global_this_omits_non_ecmascript_properties() {
+        let enum_src = r#"export const declare = { type: "declare", v: 1, name: "g", capabilities: [], opens: [], fills: [], wraps: [] };
+export function call(f) { return { type: "answer", id: f.id, value: { globals: Object.getOwnPropertyNames(globalThis).sort() } }; }"#;
+        let mut p = JsPlugin::load(&verified(enum_src), Limits::standard(), || false).unwrap();
+        let out = p
+            .call_line(
+                r#"{"type":"call","id":"g-1","point":"input:p.run"}"#,
+                || false,
+            )
+            .unwrap();
+        for forbidden in [
+            "Date",
+            "DOMException",
+            "InternalError",
+            "Performance",
+            "performance",
+            "queueMicrotask",
+        ] {
+            assert!(
+                !out.contains(&format!(r#""{forbidden}""#)),
+                "globalThis unexpectedly exposed {forbidden}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn stack_overflow_and_missing_exports_return_typed_errors() {
+        let recurse = verified(
+            r#"export const declare = { type: "declare", v: 1, name: "rec", fills: [] };
+export function call() { function f(n) { return f(n + 1) + 1; } return f(0); }"#,
+        );
+        let mut plugin = JsPlugin::load(&recurse, Limits::standard(), || false).unwrap();
+        let err = plugin
+            .call_line(r#"{"type":"call","id":"s-1","point":"input:p.go"}"#, || {
+                false
+            })
+            .unwrap_err();
+        assert!(matches!(err, JsError::Runtime { .. }), "{err}");
+
+        let no_declare = verified("export function call(f) { return f; }");
+        let mut p1 = JsPlugin::load(&no_declare, Limits::standard(), || false).unwrap();
+        assert_eq!(
+            p1.declare_line().unwrap_err(),
+            JsError::MissingExport { name: "declare" }
+        );
+
+        let no_call = verified(r#"export const declare = { type: "declare", v: 1, name: "x" };"#);
+        let mut p2 = JsPlugin::load(&no_call, Limits::standard(), || false).unwrap();
+        assert_eq!(
+            p2.call_line(r#"{"type":"call","id":"s-1","point":"input:p.go"}"#, || {
+                false
+            })
+            .unwrap_err(),
+            JsError::MissingExport { name: "call" }
+        );
+
+        let undef_reply = verified(
+            r#"export const declare = { type: "declare", v: 1, name: "u" };
+export function call() { return undefined; }"#,
+        );
+        let mut p3 = JsPlugin::load(&undef_reply, Limits::standard(), || false).unwrap();
+        assert!(matches!(
+            p3.call_line(r#"{"type":"call","id":"s-1","point":"input:p.go"}"#, || {
+                false
+            })
+            .unwrap_err(),
+            JsError::InvalidReply { .. }
+        ));
+    }
+}
