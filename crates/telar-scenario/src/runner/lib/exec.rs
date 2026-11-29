@@ -4,7 +4,7 @@ use super::t5a::{
     check_t5a_expects, drain_world_seats, resolve_step_binds, run_t5a_input, verify_t5a_replay,
 };
 use crate::loader::{
-    AwaitedCheckExpect, FieldProblemExpect, LoadedScenario, ResultExpect, ScenarioInput,
+    AwaitedCheckExpect, FieldProblemExpect, LiveInput, LoadedScenario, ResultExpect, ScenarioInput,
     ScenarioStep, StepBind, StepExpect, TrailExpect, TrailScope, ValidationIssue, WorldExpect,
 };
 use crate::matcher::{
@@ -21,7 +21,8 @@ use telar_core::protocol::{
     canonicalize_json, data_map_to_value,
 };
 use telar_core::trail::{
-    Entry, ExtensionObservation, ExtensionOutcome, ExtensionPoint, StepIndex, TrailStore,
+    Entry, ExtensionObservation, ExtensionOutcome, ExtensionPoint, Fact, StepIndex, StoreError,
+    TrailStore,
 };
 use telar_core::world::{EvaluatorRegistry, ManualClock, SendGate};
 use telar_powers::files::FilesPower;
@@ -467,6 +468,74 @@ fn run_single_input(
             format!("unsupported input {kind}"),
         )),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveRefusal {
+    pub code: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveApplied {
+    pub entries: Vec<Entry>,
+    pub refusal: Option<LiveRefusal>,
+}
+
+pub fn apply_live_input(
+    engine: &mut Engine<SqliteTrailStore, ManualClock>,
+    input: &LiveInput,
+    plugins: &RefCell<PluginHost>,
+) -> LiveApplied {
+    let mut aliases = match live_ids(engine) {
+        Ok(ids) => ids,
+        Err(err) => {
+            return LiveApplied {
+                entries: Vec::new(),
+                refusal: Some(LiveRefusal {
+                    code: String::from("TRAIL_ERROR"),
+                    reason: err.to_string(),
+                }),
+            };
+        }
+    };
+    let mut ctx = StepCtx {
+        engine,
+        aliases: &mut aliases,
+        plugins,
+        scenario_config: None,
+    };
+    let result = run_single_input(0, input.input(), &mut ctx)
+        .unwrap_or_else(|outcome| StepResult::fail("INTERNAL", format!("{outcome:?}")));
+    let refusal = (!result.ok).then(|| LiveRefusal {
+        code: result.code.unwrap_or_default(),
+        reason: result.reason.unwrap_or_default(),
+    });
+    LiveApplied {
+        entries: result.entries,
+        refusal,
+    }
+}
+
+fn live_ids(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+) -> Result<BTreeMap<String, String>, StoreError> {
+    let stored = engine.store().read_all()?;
+    let message_ids = stored
+        .into_iter()
+        .filter_map(|row| row.check().ok())
+        .filter(|entry| matches!(entry.fact(), Fact::MessageRecorded { .. }))
+        .map(|entry| entry.id().as_str().to_owned());
+    let case_ids = engine
+        .snapshots()
+        .into_keys()
+        .map(|id| id.as_str().to_owned());
+    let seat_ids = engine.seats().keys().map(|id| id.as_str().to_owned());
+    Ok(case_ids
+        .chain(seat_ids)
+        .chain(message_ids)
+        .map(|id| (id.clone(), id))
+        .collect())
 }
 
 fn run_extension_input(

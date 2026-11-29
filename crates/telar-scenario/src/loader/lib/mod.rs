@@ -9,7 +9,7 @@ pub use self::types::{
     WorldExpect,
 };
 
-use self::steps::{extract_data_map, join, parse_steps};
+use self::steps::{extract_data_map, join, parse_live_input, parse_steps};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -46,6 +46,20 @@ fn notice(feature: String, reason: impl Into<String>) -> UnsupportedNotice {
         path: feature.clone(),
         feature,
         reason: reason.into(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveInput(ScenarioInput);
+
+impl LiveInput {
+    pub fn parse(raw: &ExactJson, path: &str) -> Result<Self, Vec<ValidationIssue>> {
+        parse_live_input(raw, path).map(Self)
+    }
+
+    #[must_use]
+    pub const fn input(&self) -> &ScenarioInput {
+        &self.0
     }
 }
 
