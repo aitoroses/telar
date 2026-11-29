@@ -36,7 +36,7 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 ## Run it
 
 - `just test` runs both explorer worlds to depth 3 and the number properties, in under 2 s.
-- `just formal` runs everything, with the explorer at depth 6 in release mode. The base world is 18,538 states, about 209,500 calls and 45,000 replays, in 8–9 s on 10 cores. The ack world, with `Send` and `Bind`, runs in about 5 s when run alone, plus two or three forged replays for each re-staged batch (E13). Both run together in 13–16 s.
+- `just formal` runs everything, with the explorer at depth 6 in release mode. The base world is 18,538 states, about 209,500 calls and 45,000 replays, in 8–9 s on 10 cores. The ack world, with `Send` and `Bind`, runs in about 5 s when run alone, plus two or three forged replays for each re-staged batch (E13). Both run together in 14–15 s.
 - `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 7 minutes for 26 patches.
 
 Run `just formal` on every change to the covered files, and `just formal-mutants` after you change a check or when a patch stops applying.

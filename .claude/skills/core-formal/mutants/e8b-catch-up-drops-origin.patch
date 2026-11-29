@@ -1,0 +1,17 @@
+expect: hook origin violated
+bug: the send hook args lose the origin once the message has reached one seat, so a seat that binds later catches up without it
+
+diff --git a/crates/telar-core/src/case/lib/delivery.rs b/crates/telar-core/src/case/lib/delivery.rs
+index 4260c04..303ca9e 100644
+--- a/crates/telar-core/src/case/lib/delivery.rs
++++ b/crates/telar-core/src/case/lib/delivery.rs
+@@ -163,7 +163,8 @@ pub(super) fn build_message_send_input(
+     let origin = match rec.delivery_rule {
+         DeliveryRule::Tracked(HookArgs::WithOrigin) => Some(msg.origin.clone()),
+         DeliveryRule::Tracked(HookArgs::NoOrigin) | DeliveryRule::PreT6a => None,
+-    };
++    }
++    .filter(|_| msg.delivered_seats.is_empty() && msg.withheld_seats.is_empty());
+     let subject = SendSubject::Message {
+         message: msg.fact_id.clone(),
+         message_kind: msg.message_kind.clone(),

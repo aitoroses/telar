@@ -327,6 +327,15 @@ mod tests {
     }
 
     fn apply(w: &mut World, op: Op) -> Result<Vec<Entry>, EngineError> {
+        let mark = w.hooked.borrow().len();
+        let res = call(w, op);
+        if res.is_err() {
+            w.hooked.borrow_mut().truncate(mark);
+        }
+        res
+    }
+
+    fn call(w: &mut World, op: Op) -> Result<Vec<Entry>, EngineError> {
         match op {
             Op::Start(_) => Ok(Vec::new()),
             Op::Answer(i, who, p) => {
