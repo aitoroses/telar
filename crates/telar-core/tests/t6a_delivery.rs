@@ -325,4 +325,21 @@ mod tests {
             Err(ReplayError::InvalidDelivery { .. })
         ));
     }
+
+    #[test]
+    fn send_origin_without_tracks_delivery_is_refused() {
+        let Fixture { eng, .. } = setup(HookMode::Absent);
+        let mut store = copy_store(eng.store());
+        let ExactJson::Object(opened) = &mut store.entries[0].payload else {
+            panic!("case-opened payload is an object");
+        };
+        assert_eq!(opened.get("send_origin"), Some(&ExactJson::Bool(true)));
+        opened.remove("tracks_delivery");
+        let Err(ReplayError::InvalidDelivery { reason, .. }) =
+            replay_from_store(&store, eng.validators())
+        else {
+            panic!("send_origin needs tracks_delivery");
+        };
+        assert_eq!(reason, "send_origin requires tracks_delivery");
+    }
 }

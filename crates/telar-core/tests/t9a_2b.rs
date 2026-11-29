@@ -1418,6 +1418,7 @@ mod tests {
             scope,
             links_bounds,
             tracks_delivery,
+            send_origin,
             origin,
             data,
         } = miss[2].fact()
@@ -1439,7 +1440,8 @@ mod tests {
         assert_eq!((protocol.as_str(), origin), ("esc", &cause));
         assert_eq!(for_role.as_ref().map(RoleName::as_str), Some("lead"));
         assert_eq!((parent, scope), (&None, &None));
-        assert_eq!((*links_bounds, *tracks_delivery), (false, true));
+        let markers = (*links_bounds, *tracks_delivery, *send_origin);
+        assert_eq!(markers, (false, true, true));
         let snap = w.eng.snapshot(case_id).unwrap();
         assert_eq!(snap.state().as_str(), "triaged");
         silent_after(w.replays());

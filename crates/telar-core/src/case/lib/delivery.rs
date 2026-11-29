@@ -62,7 +62,7 @@ pub(super) fn record_message_and_queue_deliveries(
         let Some(rec) = table.cases.get_mut(meta.case_id) else {
             return;
         };
-        if rec.delivery_rule != DeliveryRule::Tracked {
+        if !matches!(rec.delivery_rule, DeliveryRule::Tracked(_)) {
             return;
         }
         let ack_status = match spec.effective_ack(rec.snapshot.protocol(), meta.message_kind) {
@@ -125,7 +125,7 @@ pub(super) fn queue_seat_bound_deliveries(table: &mut CaseTable, seat_id: &SeatI
     };
     let mut queued = Vec::new();
     for (case_id, rec) in &table.cases {
-        if rec.delivery_rule != DeliveryRule::Tracked {
+        if !matches!(rec.delivery_rule, DeliveryRule::Tracked(_)) {
             continue;
         }
         if seat_eligible_for_case(active, case_id, rec.snapshot.scope()).is_none() {
