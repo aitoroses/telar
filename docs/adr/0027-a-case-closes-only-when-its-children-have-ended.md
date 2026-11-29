@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Amended.
 
 2026-11-27 · build log, design decisions for the engine slice of guild's first protocol.
 
@@ -13,3 +13,7 @@ On 2026-11-27 the maintainer, running the build on the User's (Aitor) handover, 
 - **Cancel cascades.** Cancelling a case cancels its unended descendants, deepest first, and the case itself, in one atomic batch.
 - **Bounds are static per case.** When a case opens, each bounded step's limit is resolved from a field of the case's data (`bound.byField`) or else from the bound's maximum, strictly from the pinned spec.
 - **A reached bound is a payable debt.** It refuses the step and gives the role named for the limit a debt to answer hold or abort, from every bounded state, including closing with open children. Hold keeps the exhausted step locked, so closing waits for the children; abort cancels the case and its children.
+
+## Amended
+
+[ADR 0041](0041-a-reached-bound-records-a-fact-on-first-hit-and-opens-its-linked-step.md) adds the linked-bound rule: when `bound-limit-reached` opens a `bound-reached` step for `onLimit`, the engine marks the bound reached instead of raising a `Hold`/`Abort` debt. Unlinked bounds and states where no linked step opens keep the `Hold`/`Abort` debt.
