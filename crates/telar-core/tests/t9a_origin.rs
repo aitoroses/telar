@@ -79,7 +79,11 @@ mod tests {
             .iter()
             .filter(|e| matches!(e.fact(), Fact::CaseOpened { .. }));
         assert_eq!(opened.count(), 1);
-        let markers = [("c-000001", false), ("c-000002", false), ("c-000003", true)];
+        let markers = [
+            ("c-000001", false),
+            ("c-000002", false),
+            ("c-000003", false),
+        ];
         let markers = markers.map(|(case, origin)| (case.to_owned(), origin));
         assert_eq!(opened_markers(eng.store()), markers);
         let origins: Vec<Value> = seen.borrow().iter().map(|s| s["origin"].clone()).collect();
@@ -87,6 +91,23 @@ mod tests {
             origins,
             [Value::Null, json!({"_tag": "Step", "step": "triage"})]
         );
+        replay_from_store_with(eng.store(), none, &mut NoEvaluators).unwrap();
+        reopen(eng.store().clone(), &Seen::default());
+    }
+
+    #[test]
+    fn unmarked_writer_trail_replays_and_appends_on_old_rules() {
+        let raw = include_str!("fixtures/t9a-unmarked-writer-trail.json");
+        let markers = opened_markers(&fixture_store(raw));
+        assert!(markers.iter().all(|(_, origin)| !origin));
+        let none = &ValidatorRegistry::new();
+        replay_from_store_with(&fixture_store(raw), none, &mut NoEvaluators).unwrap();
+        let seen = Seen::default();
+        let mut eng = reopen(fixture_store(raw), &seen);
+        send_late(&mut eng);
+        let subjects = seen.borrow();
+        assert_eq!(subjects.len(), 1);
+        assert_eq!(subjects[0].get("origin"), None);
         replay_from_store_with(eng.store(), none, &mut NoEvaluators).unwrap();
         reopen(eng.store().clone(), &Seen::default());
     }

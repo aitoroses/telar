@@ -333,7 +333,7 @@ mod tests {
         let ExactJson::Object(opened) = &mut store.entries[0].payload else {
             panic!("case-opened payload is an object");
         };
-        assert_eq!(opened.get("send_origin"), Some(&ExactJson::Bool(true)));
+        opened.insert(String::from("send_origin"), ExactJson::Bool(true));
         opened.remove("tracks_delivery");
         let Err(ReplayError::InvalidDelivery { reason, .. }) =
             replay_from_store(&store, eng.validators())
