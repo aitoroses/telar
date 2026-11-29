@@ -284,7 +284,7 @@ mod tests {
 
         spec["protocols"]["outcome"]["steps"][1]["needs"][2]["class"] = json!("ops");
         spec["protocols"]["outcome"]["steps"][1]["needs"][1]["of"] =
-            json!([close_answer(&["lead"])]);
+            json!([close_answer(&["lead"]), close_answer(&["user"])]);
         let errs = admit(&spec).unwrap_err();
         assert_unpayable(
             &errs,

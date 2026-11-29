@@ -153,39 +153,94 @@ fn class_payable_by(decl: &ClassDecl, answer_roles: &BTreeSet<&RoleName>) -> boo
         .any(|role| answer_roles.contains(role))
 }
 
-fn step_answer_roles(needs: &[NeedSpec]) -> Option<BTreeSet<&RoleName>> {
-    let mut roles: Option<BTreeSet<&RoleName>> = None;
-    for need in needs {
-        let Some(next) = need_answer_roles(need) else {
-            continue;
-        };
-        roles = Some(match roles {
-            None => next,
-            Some(cur) => cur.intersection(&next).copied().collect(),
-        });
-    }
-    roles
+enum RoleConstraint<'a> {
+    Unrestricted,
+    Only(BTreeSet<&'a RoleName>),
 }
 
-fn need_answer_roles(need: &NeedSpec) -> Option<BTreeSet<&RoleName>> {
-    match need {
-        NeedSpec::Answer { roles, .. } => Some(roles.iter().collect()),
-        NeedSpec::Any { of } => {
-            let mut union = BTreeSet::new();
-            let mut found = false;
-            for sub in of {
-                if let Some(sub_roles) = need_answer_roles(sub) {
-                    found = true;
-                    union.extend(sub_roles);
-                }
+impl RoleConstraint<'_> {
+    fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unrestricted, Self::Unrestricted | Self::Only(_))
+            | (Self::Only(_), Self::Unrestricted) => Self::Unrestricted,
+            (Self::Only(mut a), Self::Only(b)) => {
+                a.extend(b);
+                Self::Only(a)
             }
-            found.then_some(union)
+        }
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unrestricted, Self::Unrestricted) => Self::Unrestricted,
+            (Self::Unrestricted, Self::Only(roles)) | (Self::Only(roles), Self::Unrestricted) => {
+                Self::Only(roles)
+            }
+            (Self::Only(a), Self::Only(b)) => Self::Only(a.intersection(&b).copied().collect()),
+        }
+    }
+}
+
+struct NeedAnswerInfo<'a> {
+    constraint: RoleConstraint<'a>,
+    declared: BTreeSet<&'a RoleName>,
+    has_answer: bool,
+}
+
+fn step_answer_roles(needs: &[NeedSpec]) -> Option<BTreeSet<&RoleName>> {
+    let mut constraint = RoleConstraint::Unrestricted;
+    let mut declared = BTreeSet::new();
+    let mut has_answer = false;
+    for need in needs {
+        let info = need_answer_info(need);
+        has_answer |= info.has_answer;
+        declared.extend(info.declared);
+        constraint = constraint.intersect(info.constraint);
+    }
+    if !has_answer {
+        return None;
+    }
+    Some(match constraint {
+        RoleConstraint::Unrestricted => declared,
+        RoleConstraint::Only(roles) => roles,
+    })
+}
+
+fn need_answer_info(need: &NeedSpec) -> NeedAnswerInfo<'_> {
+    match need {
+        NeedSpec::Answer { roles, .. } => {
+            let set: BTreeSet<&RoleName> = roles.iter().collect();
+            NeedAnswerInfo {
+                constraint: RoleConstraint::Only(set.clone()),
+                declared: set,
+                has_answer: true,
+            }
+        }
+        NeedSpec::Any { of } => {
+            let mut constraint = RoleConstraint::Only(BTreeSet::new());
+            let mut declared = BTreeSet::new();
+            let mut has_answer = false;
+            for sub in of {
+                let info = need_answer_info(sub);
+                has_answer |= info.has_answer;
+                declared.extend(info.declared);
+                constraint = constraint.union(info.constraint);
+            }
+            NeedAnswerInfo {
+                constraint,
+                declared,
+                has_answer,
+            }
         }
         NeedSpec::Check { .. }
         | NeedSpec::Authorization(_)
         | NeedSpec::Children { .. }
         | NeedSpec::Message { .. }
-        | NeedSpec::BoundReached { .. } => None,
+        | NeedSpec::BoundReached { .. } => NeedAnswerInfo {
+            constraint: RoleConstraint::Unrestricted,
+            declared: BTreeSet::new(),
+            has_answer: false,
+        },
     }
 }
 
