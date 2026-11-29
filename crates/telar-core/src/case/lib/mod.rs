@@ -432,8 +432,25 @@ pub(super) enum BoundRule {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeliveryRule {
-    Tracked(HookArgs),
+    Tracked(TrackedRule),
     PreT6a,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TrackedRule {
+    pub hook_args: HookArgs,
+    pub withheld_owes_no_receipt: bool,
+}
+
+impl TrackedRule {
+    pub(super) const PRE_ORIGIN: Self = Self {
+        hook_args: HookArgs::NoOrigin,
+        withheld_owes_no_receipt: false,
+    };
+    pub(super) const SEND_ORIGIN: Self = Self {
+        hook_args: HookArgs::WithOrigin,
+        withheld_owes_no_receipt: true,
+    };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

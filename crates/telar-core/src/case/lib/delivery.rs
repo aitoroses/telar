@@ -1,4 +1,4 @@
-use super::{CasePhase, CaseTable, DeliveryRule, HookArgs, ReplayError};
+use super::{CasePhase, CaseTable, DeliveryRule, HookArgs, ReplayError, TrackedRule};
 use crate::protocol::{
     AckDecl, CaseId, CasesSpec, ExactJson, FactId, MessageKindName, NamespacedName, RoleName,
 };
@@ -161,10 +161,14 @@ pub(super) fn build_message_send_input(
 ) -> Option<SendInput> {
     let rec = table.cases.get(&pending.case_id)?;
     let msg = rec.messages.iter().find(|m| m.fact_id == pending.message)?;
-    let origin = match rec.delivery_rule {
-        DeliveryRule::Tracked(HookArgs::WithOrigin) => Some(msg.origin.clone()),
-        DeliveryRule::Tracked(HookArgs::NoOrigin) | DeliveryRule::PreT6a => None,
-    };
+    let origin = matches!(
+        rec.delivery_rule,
+        DeliveryRule::Tracked(TrackedRule {
+            hook_args: HookArgs::WithOrigin,
+            ..
+        })
+    )
+    .then(|| msg.origin.clone());
     let subject = SendSubject::Message {
         message: msg.fact_id.clone(),
         message_kind: msg.message_kind.clone(),
@@ -349,7 +353,13 @@ pub(super) fn apply_delivery_fact(
             }
         } else {
             msg.withheld_seats.insert(seat_id.clone());
-            let settles = rec.delivery_rule == DeliveryRule::Tracked(HookArgs::WithOrigin);
+            let settles = matches!(
+                rec.delivery_rule,
+                DeliveryRule::Tracked(TrackedRule {
+                    withheld_owes_no_receipt: true,
+                    ..
+                })
+            );
             if settles && msg.ack_status == AckStatus::Open && msg.delivered_seats.is_empty() {
                 msg.ack_status = AckStatus::Withheld;
             }
