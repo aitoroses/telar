@@ -11,8 +11,11 @@ name = "telar"
 path = "src/main.rs"
 
 [dependencies]
+oxc.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 telar-core.workspace = true
+telar-js.workspace = true
 telar-powers.workspace = true
 telar-scenario.workspace = true
 telar-std.workspace = true

@@ -45,7 +45,7 @@ pub fn preflight(
         out.push(UnsupportedFeature::new(
             "config",
             "scenario.config",
-            "installation config requires at least one configured --plugin",
+            "installation config requires at least one configured plugin",
         ));
     }
     for notice in &scenario.world.unsupported_fields {
