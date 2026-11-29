@@ -9,8 +9,23 @@
     "ids": {"type": "array", "items": {"$ref": "#/$defs/id"}},
     "optionalId": {"type": ["string", "null"], "minLength": 1},
     "ms": {"type": ["integer", "null"], "minimum": 0},
+    "seatLabel": {
+      "description": "A seat label the step requires: the label key and the values a seat may hold to pay the debt.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "values"],
+      "properties": {
+        "key": {"$ref": "#/$defs/id"},
+        "values": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/id"}
+        }
+      }
+    },
     "debt": {
-      "description": "An open debt. message names the message an ack debt answers. boundReached names the step whose bound was reached.",
+      "description": "An open debt. seatLabel names the label a seat must hold to pay it. message names the message an ack debt answers. boundReached names the step whose bound was reached.",
       "type": "object",
       "additionalProperties": false,
       "required": ["case", "role", "shape", "variants"],
@@ -19,6 +34,7 @@
         "role": {"$ref": "#/$defs/id"},
         "shape": {"$ref": "#/$defs/id"},
         "variants": {"type": ["array", "null"], "items": {"$ref": "#/$defs/id"}},
+        "seatLabel": {"$ref": "#/$defs/seatLabel"},
         "message": {"$ref": "#/$defs/id"},
         "boundReached": {"$ref": "#/$defs/id"}
       }

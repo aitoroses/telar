@@ -8,7 +8,7 @@ use super::engine_ops::{
 use super::queries::OpenDebt;
 use super::{AnswerEvidence, CasePhase, CaseRecord, CaseTable};
 use crate::protocol::{
-    CaseId, CasesSpec, DataMap, ExactJson, MessageKindName, RoleName, StepName, StepSpec,
+    CaseId, CasesSpec, DataMap, ExactJson, MessageKindName, RoleName, SeatLabel, StepName, StepSpec,
 };
 use crate::seat::{
     EligibleSeat, SeatBinding, SeatId, SeatLabels, SeatRecord, ValidatedSeatBinding,
@@ -74,6 +74,23 @@ pub(super) fn admit_unseated(
         case_id: case_id.as_str().to_owned(),
     })?;
     admit_candidate((spec, table), (rec, seat), candidate)
+}
+
+pub(super) fn step_seat_label(
+    spec: &CasesSpec,
+    rec: &CaseRecord,
+    (role, variant): (&RoleName, Option<&str>),
+) -> Option<SeatLabel> {
+    let Ok((_, step)) = variant_step(spec, rec, role, variant) else {
+        return None;
+    };
+    step.answer_needs()
+        .into_iter()
+        .find_map(|(roles, vars, label)| {
+            let matches = roles.contains(role)
+                && vars.is_none_or(|vs| variant.is_some_and(|v| vs.iter().any(|nv| nv == v)));
+            matches.then_some(label).flatten().cloned()
+        })
 }
 
 pub(super) fn role_labels(

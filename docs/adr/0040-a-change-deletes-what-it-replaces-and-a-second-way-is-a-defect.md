@@ -15,7 +15,8 @@ in [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) runs the same
 recipes as `just check`.
 
 `just hygiene` runs [`scripts/just-recipes.sh`](../../scripts/just-recipes.sh)
-to compare `just --summary` against the committed allowed list in
+to compare every recipe, private ones included (`just --dump --dump-format json`),
+against the committed allowed list in
 [`scripts/just-recipes.txt`](../../scripts/just-recipes.txt). An extra recipe
 fails the check. A removed recipe leaves the list in the same pull request. The
 allowed list may only shrink against the base branch.

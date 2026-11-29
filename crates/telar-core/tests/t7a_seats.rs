@@ -170,14 +170,31 @@ mod tests {
         let plain = seat(&mut eng, "lead", SeatLabels::new()).unwrap();
         let strong = seat(&mut eng, "lead", rung("strong")).unwrap();
         let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
-        assert_eq!(eng.debts(&case).len(), 1);
+        let asking_debts = eng.debts(&case);
+        assert_eq!(asking_debts.len(), 1);
+        let asking_label = asking_debts[0].seat_label().unwrap();
+        assert_eq!(asking_label.key().as_str(), "rung");
+        let asking_vals: Vec<&str> = asking_label
+            .values()
+            .iter()
+            .map(LabelValue::as_str)
+            .collect();
+        assert_eq!(asking_vals, ["cheap"]);
         let counts = [&plain, &strong, &cheap].map(|s| eng.seat_debts(s).len());
         assert_eq!(counts, [0, 0, 1]);
+        assert_eq!(eng.seat_debts(&cheap), asking_debts);
         eng.admit_answer(&case, &cheap, State, &say("x"))
             .and_then(|admitted| eng.submit_answer(&cheap, admitted))
             .unwrap();
-        assert_eq!(eng.seat_debts(&strong).len(), 1);
+        let mid_debts = eng.debts(&case);
+        assert_eq!(mid_debts.len(), 1);
+        let mid_label = mid_debts[0].seat_label().unwrap();
+        let mid_vals: Vec<&str> = mid_label.values().iter().map(LabelValue::as_str).collect();
+        assert_eq!(mid_vals, ["cheap", "strong"]);
+        assert_eq!(eng.seat_debts(&strong), mid_debts);
         assert_eq!(eng.seat_debts(&plain).len(), 0);
+        let replayed = replay_from_store(eng.store(), eng.validators()).unwrap();
+        assert_eq!(replayed.debts(&case), mid_debts.as_slice());
     }
 
     #[test]

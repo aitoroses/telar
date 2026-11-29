@@ -1,12 +1,14 @@
 use super::acks::ack_deadline;
-use super::admission::{Candidate, admit_seated, admit_unseated, message_kinds, role_labels};
+use super::admission::{
+    Candidate, admit_seated, admit_unseated, message_kinds, role_labels, step_seat_label,
+};
 use super::delivery::{AckStatus, RecordedMessage};
 use super::engine_ops::answer_debts;
 use super::steps::{bound_reached_met, children_need_met};
 use super::{CasePhase, CaseRecord, CaseTable};
 use crate::protocol::{
     AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, ExactJson, FactId, MessageKindName,
-    NeedSpec, NonEmptyString, ProtocolSpec, RoleName, StepName, StepSpec,
+    NeedSpec, NonEmptyString, ProtocolSpec, RoleName, SeatLabel, StepName, StepSpec,
 };
 use crate::seat::{
     EligibleSeat, SeatId, SeatLabels, SeatRecord, SeatView, ViewCaseNode, compute_seat_view,
@@ -33,6 +35,7 @@ pub struct OpenDebt {
     pub(in crate::case) role: RoleName,
     pub(in crate::case) shape: AnswerShape,
     pub(in crate::case) variants: Option<Vec<String>>,
+    pub(in crate::case) seat_label: Option<SeatLabel>,
     pub(in crate::case) reason: Option<DebtReason>,
     pub(in crate::case) subject: DebtSubject,
 }
@@ -56,6 +59,11 @@ impl OpenDebt {
     #[must_use]
     pub fn variants(&self) -> Option<&[String]> {
         self.variants.as_deref()
+    }
+
+    #[must_use]
+    pub const fn seat_label(&self) -> Option<&SeatLabel> {
+        self.seat_label.as_ref()
     }
 
     #[must_use]
@@ -241,6 +249,7 @@ pub(super) fn ack_debt<'a>(
             role: msg.to_role.clone(),
             shape: AnswerShape::from_ack_schema(shape),
             variants: None,
+            seat_label: None,
             reason: None,
             subject: DebtSubject::Message(msg.fact_id.clone()),
         };
@@ -300,15 +309,40 @@ fn compute_state_debts(
         if kept.is_empty() {
             continue;
         }
-        let variants = debt
-            .variants()
-            .map(|_| kept.into_iter().flatten().map(str::to_owned).collect());
+        push_grouped_debts(&mut out, spec, rec, &debt, &kept);
+    }
+    out
+}
+
+type LabelGroup = (Option<SeatLabel>, Vec<String>);
+
+fn push_grouped_debts(
+    out: &mut Vec<OpenDebt>,
+    spec: &CasesSpec,
+    rec: &CaseRecord,
+    debt: &OpenDebt,
+    kept: &[Option<&str>],
+) {
+    let mut groups: Vec<LabelGroup> = Vec::new();
+    for &variant in kept {
+        let label = (!debt.shape().is_bound_resolution())
+            .then(|| step_seat_label(spec, rec, (debt.role(), variant)))
+            .flatten();
+        if let Some((_, vars)) = groups.iter_mut().find(|(l, _)| l == &label) {
+            if let Some(name) = variant {
+                vars.push(name.to_owned());
+            }
+        } else {
+            groups.push((label, variant.map(str::to_owned).into_iter().collect()));
+        }
+    }
+    for (seat_label, vars) in groups {
         out.push(OpenDebt {
-            variants,
+            variants: debt.variants().map(|_| vars),
+            seat_label,
             ..debt.clone()
         });
     }
-    out
 }
 
 fn candidates(listed: Option<&[String]>) -> Vec<Option<&str>> {

@@ -137,6 +137,7 @@ pub(super) fn answer_debts(spec: &CasesSpec, rec: &CaseRecord, case_id: &CaseId)
             role: pb.owner_role.clone(),
             shape: AnswerShape::bound_resolution(),
             variants: Some(vec![String::from("Abort"), String::from("Hold")]),
+            seat_label: None,
             reason: Some(DebtReason::BoundReached {
                 step: pb.step.clone(),
                 limit: pb.limit,
@@ -160,6 +161,7 @@ pub(super) fn answer_debts(spec: &CasesSpec, rec: &CaseRecord, case_id: &CaseId)
                     .catch_all_step()
                     .is_none()
                     .then(|| info.variant_steps().keys().cloned().collect()),
+                seat_label: None,
                 reason: None,
                 subject: DebtSubject::State,
             })

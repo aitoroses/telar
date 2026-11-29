@@ -4,6 +4,7 @@ mod tests {
     use assert_cmd::assert::Assert;
     use predicates::str::contains;
     use serde_json::{Value, json};
+    use std::fs;
     use std::path::{Path, PathBuf};
     use telar_core::protocol::{parse_exact_json, validate_json_schema};
     use telar_scratch::scratch;
@@ -200,16 +201,71 @@ mod tests {
     #[test]
     fn host_counts_a_variant_as_seated_when_any_seat_can_pay_it() {
         let dir = scratch("show-rungs").unwrap();
-        let strong =
-            json!([{"case": OUTCOME, "role": "writer", "shape": "pick", "variants": ["Strong"]}]);
+        let cheap = json!({
+            "case": OUTCOME,
+            "role": "writer",
+            "shape": "pick",
+            "variants": ["Cheap"],
+            "seatLabel": {"key": "rung", "values": ["cheap"]}
+        });
+        let strong = json!({
+            "case": OUTCOME,
+            "role": "writer",
+            "shape": "pick",
+            "variants": ["Strong"],
+            "seatLabel": {"key": "rung", "values": ["strong"]}
+        });
+        assert_eq!(
+            show(&trail(&dir, "rung-none"), None)["unseatedDebts"],
+            json!([cheap, strong])
+        );
         assert_eq!(
             show(&trail(&dir, "rung-one"), None)["unseatedDebts"],
-            strong
+            json!([strong])
         );
         assert_eq!(
             show(&trail(&dir, "rung-both"), None)["unseatedDebts"],
             json!([])
         );
+    }
+
+    fn apply_json(trail: &Path, spec: Option<&str>, dir: &Path, name: &str, body: &str) {
+        let inputs = dir.join(format!("{name}.json"));
+        fs::write(&inputs, body).unwrap();
+        let mut cmd = telar();
+        cmd.args(["apply", "--trail"]).arg(trail);
+        if let Some(spec) = spec {
+            cmd.args(["--spec", spec]);
+        }
+        cmd.arg(&inputs).assert().code(0);
+    }
+
+    #[test]
+    fn host_lists_seat_label_on_unseated_debt_until_a_matching_seat_is_bound() {
+        let dir = scratch("show-label").unwrap();
+        let trail = dir.join("label.sqlite");
+        let spec = format!("{FIXTURES}/label.spec.json");
+        let open = r#"[{"kind":"open","protocol":"judge","data":{}}]"#;
+        let plain =
+            r#"[{"kind":"bind-seat","role":"reviewer","binding":"case","case":"c-000001"}]"#;
+        let wrong = r#"[{"kind":"bind-seat","role":"reviewer","binding":"case","case":"c-000001","labels":{"rung":"strong"}}]"#;
+        let cheap = r#"[{"kind":"bind-seat","role":"reviewer","binding":"case","case":"c-000001","labels":{"rung":"cheap"}}]"#;
+        let expected = json!([{
+            "case": OUTCOME,
+            "role": "reviewer",
+            "shape": "verdict",
+            "variants": null,
+            "seatLabel": {"key": "rung", "values": ["cheap"]}
+        }]);
+        apply_json(&trail, Some(&spec), &dir, "open", open);
+        assert_eq!(show(&trail, None)["unseatedDebts"], expected);
+        apply_json(&trail, None, &dir, "plain", plain);
+        assert_eq!(show(&trail, None)["unseatedDebts"], expected);
+        apply_json(&trail, None, &dir, "wrong", wrong);
+        assert_eq!(show(&trail, None)["unseatedDebts"], expected);
+        apply_json(&trail, None, &dir, "cheap", cheap);
+        assert_eq!(show(&trail, None)["unseatedDebts"], json!([]));
+        assert_eq!(show(&trail, Some("s-000003"))["debts"], expected);
     }
 
     fn hooked(verb: &str, trail: &Path) -> Command {

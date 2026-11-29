@@ -245,11 +245,17 @@ fn find_open_debt(
     engine: &Engine<SqliteTrailStore, ManualClock>,
     (case_id, seat_id): (&CaseId, &SeatId),
     subject: Option<&DebtSubject>,
+    variant: Option<&str>,
 ) -> Result<OpenDebt, String> {
-    engine
+    let matching: Vec<OpenDebt> = engine
         .seat_debts(seat_id)
         .into_iter()
-        .find(|d| d.case_id() == case_id && subject.is_none_or(|s| d.subject() == s))
+        .filter(|d| d.case_id() == case_id && subject.is_none_or(|s| d.subject() == s))
+        .collect();
+    let covers = |d: &OpenDebt, v: &str| d.variants().is_none_or(|vs| vs.iter().any(|x| x == v));
+    let by_variant = variant.and_then(|v| matching.iter().find(|d| covers(d, v)).cloned());
+    by_variant
+        .or_else(|| matching.into_iter().next())
         .ok_or_else(|| format!("DEBT_NOT_OPEN: seat {seat_id} has no open debt on case {case_id}"))
 }
 
@@ -330,7 +336,12 @@ fn execute_draft(args: &DraftArgs, opened: &mut OpenedTrail) -> Result<String, S
     let case_id = CaseId::new(&args.case).map_err(|e| format!("INVALID_CASE: {e}"))?;
     let seat_id = SeatId::new(&args.seat).map_err(|e| format!("INVALID_SEAT: {e}"))?;
     let subject = args.message.clone().map(DebtSubject::Message);
-    let debt = find_open_debt(&opened.engine, (&case_id, &seat_id), subject.as_ref())?;
+    let debt = find_open_debt(
+        &opened.engine,
+        (&case_id, &seat_id),
+        subject.as_ref(),
+        args.variant.as_deref(),
+    )?;
     let seat_role = opened
         .engine
         .seats()
@@ -443,7 +454,7 @@ fn verify_draft_debt(
         .message
         .clone()
         .map_or(DebtSubject::State, DebtSubject::Message);
-    let open = find_open_debt(engine, (&raw.case_id, &raw.seat_id), Some(&subject))?;
+    let open = find_open_debt(engine, (&raw.case_id, &raw.seat_id), Some(&subject), None)?;
     let seat_role = engine
         .seats()
         .get(&raw.seat_id)

@@ -1,0 +1,41 @@
+{
+  "format": "telar.spec/1",
+  "name": "show-label",
+  "governedBy": "ops",
+  "schemas": {
+    "empty": {"kind": "struct", "fields": {}},
+    "verdict": {"kind": "struct", "fields": {"text": {"schema": {"kind": "string", "nonEmpty": true}}}}
+  },
+  "classes": {"ops": {"authorizedRoles": ["reviewer"], "requires": [], "admitsImpossible": false}},
+  "roles": {"reviewer": {"view": "all", "seatLabels": {"rung": ["cheap", "strong"]}}},
+  "checks": {},
+  "actions": {},
+  "messages": {},
+  "root": "judge",
+  "protocols": {
+    "judge": {
+      "states": ["asking", "done"],
+      "start": "asking",
+      "final": ["done"],
+      "data": "empty",
+      "children": [],
+      "steps": [
+        {
+          "name": "answer",
+          "from": "asking",
+          "to": "done",
+          "needs": [
+            {
+              "kind": "answer",
+              "roles": ["reviewer"],
+              "shape": "verdict",
+              "seatLabel": {"key": "rung", "values": ["cheap"]}
+            }
+          ],
+          "then": []
+        }
+      ]
+    }
+  },
+  "roster": {"seating": {}, "caps": {}, "grants": {}}
+}
