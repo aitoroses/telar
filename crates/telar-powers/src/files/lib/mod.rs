@@ -1,16 +1,16 @@
 use core::fmt;
 use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use rusqlite::{
-    Connection, Error as RusqliteError, OpenFlags, Row, ToSql, Transaction, TransactionBehavior,
-};
+use rusqlite::{Connection, Error as RusqliteError, OpenFlags, Row, ToSql, TransactionBehavior};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 use telar_core::world::{Grant, GrantError, PowerKind};
 use thiserror::Error;
 
 const SQLITE_SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
+const WRITE_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum FilesError {
@@ -220,23 +220,44 @@ impl GrantedSqlite {
         Ok(out)
     }
 
+    pub fn begin_write(&self) -> Result<(), FilesError> {
+        self.conn
+            .busy_timeout(WRITE_WAIT)
+            .and_then(|()| self.conn.execute_batch("BEGIN IMMEDIATE"))
+            .map_err(|err| sqlite_err(&err))
+    }
+
+    pub fn commit_write(&self) -> Result<(), FilesError> {
+        if self.conn.is_autocommit() {
+            return Ok(());
+        }
+        self.conn
+            .execute_batch("COMMIT")
+            .map_err(|err| sqlite_err(&err))
+    }
+
     pub fn with_transaction<T>(
         &mut self,
         work: impl FnOnce(&GrantedTx<'_>) -> Result<T, FilesError>,
     ) -> Result<T, FilesError> {
+        if !self.conn.is_autocommit() {
+            let savepoint = self.conn.savepoint().map_err(|err| sqlite_err(&err))?;
+            let result = work(&GrantedTx { conn: &savepoint })?;
+            savepoint.commit().map_err(|err| sqlite_err(&err))?;
+            return Ok(result);
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| sqlite_err(&err))?;
-        let guard = GrantedTx { tx };
-        let result = work(&guard)?;
-        guard.tx.commit().map_err(|err| sqlite_err(&err))?;
+        let result = work(&GrantedTx { conn: &tx })?;
+        tx.commit().map_err(|err| sqlite_err(&err))?;
         Ok(result)
     }
 }
 
 pub struct GrantedTx<'conn> {
-    tx: Transaction<'conn>,
+    conn: &'conn Connection,
 }
 
 impl fmt::Debug for GrantedTx<'_> {
@@ -247,12 +268,14 @@ impl fmt::Debug for GrantedTx<'_> {
 
 impl GrantedTx<'_> {
     pub fn execute(&self, sql: &str, params: &[&dyn ToSql]) -> Result<usize, FilesError> {
-        self.tx.execute(sql, params).map_err(|err| sqlite_err(&err))
+        self.conn
+            .execute(sql, params)
+            .map_err(|err| sqlite_err(&err))
     }
 
     #[must_use]
     pub fn last_insert_rowid(&self) -> i64 {
-        self.tx.last_insert_rowid()
+        self.conn.last_insert_rowid()
     }
 }
 

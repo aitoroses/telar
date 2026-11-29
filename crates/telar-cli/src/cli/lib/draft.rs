@@ -14,7 +14,11 @@ use telar_core::protocol::{
 };
 use telar_core::seat::SeatId;
 use telar_core::trail::TrailStore;
-use telar_core::world::{GateError, ManualClock, SendGate, SendVerdict, TimestampMs};
+use telar_core::world::{
+    Clock, GateError, GrantIssuer, ManualClock, PowerKind, SendGate, SendVerdict, TimestampMs,
+};
+use telar_powers::clock::ClockPower;
+use telar_powers::files::GrantedSqlite;
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginHost, PluginSet, StdioSendGate};
 use telar_scenario::runner::RunEvaluators;
@@ -136,8 +140,35 @@ pub(super) fn parse_draft_file_args(rest: &[String], cmd: &str) -> Result<DraftF
 }
 
 pub(super) struct OpenedTrail {
-    pub(super) engine: Engine<SqliteTrailStore, ManualClock>,
-    pub(super) plugins: Rc<RefCell<PluginHost>>,
+    pub engine: Engine<SqliteTrailStore, ManualClock>,
+    pub plugins: Rc<RefCell<PluginHost>>,
+}
+
+impl OpenedTrail {
+    pub(super) fn commit(&self) -> Result<(), String> {
+        self.engine
+            .store()
+            .handle()
+            .commit_write()
+            .map_err(|err| format!("TRAIL_ERROR: {err}"))
+    }
+}
+
+pub(super) fn live_clock(last_at_ms: Option<i64>) -> Result<ManualClock, String> {
+    let grant = GrantIssuer::new(vec![PowerKind::Clock])
+        .issue(PowerKind::Clock)
+        .map_err(|err| err.to_string())?;
+    let wall = ClockPower::from_grant(grant)
+        .map_err(|err| err.to_string())?
+        .now_utc_ms()
+        .as_i64();
+    let floor = last_at_ms.map_or(wall, |at| at.saturating_add(1));
+    Ok(ManualClock::new(TimestampMs::new(wall.max(floor))))
+}
+
+pub(super) fn lock_for_write(db: &GrantedSqlite) -> Result<(), String> {
+    db.begin_write()
+        .map_err(|err| format!("TRAIL_ERROR: {err}"))
 }
 
 pub(super) fn open_trail(
@@ -151,18 +182,22 @@ pub(super) fn open_trail(
         TrailMode::ReadWrite => files.open_existing_sqlite_rw(&rel),
     }
     .map_err(|err| format!("TRAIL_ERROR: {err}"))?;
+    if matches!(mode, TrailMode::ReadWrite) {
+        lock_for_write(&db)?;
+    }
     let store =
         SqliteTrailStore::open_existing_granted(db).map_err(|err| format!("TRAIL_ERROR: {err}"))?;
-    let next_ts = store
+    let last_at_ms = store
         .read_all()
         .map_err(|err| format!("TRAIL_ERROR: {err}"))?
         .last()
-        .map_or(1, |e| e.at_ms.saturating_add(1));
+        .map(|e| e.at_ms);
+    let clock = live_clock(last_at_ms)?;
     let plugins = plugin_host(plugin_specs)?;
     let evaluators = RunEvaluators::new(default_evaluators(), Rc::clone(&plugins));
     let engine = Engine::open_existing(
         store,
-        ManualClock::new(TimestampMs::new(next_ts)),
+        clock,
         default_validators(),
         (Box::new(evaluators), |hook: Option<&NamespacedName>| {
             let Some(hook) = hook else {
@@ -185,7 +220,7 @@ pub(super) fn open_trail(
     Ok(OpenedTrail { engine, plugins })
 }
 
-fn plugin_host(plugin_specs: &[PluginSpec]) -> Result<Rc<RefCell<PluginHost>>, String> {
+pub(super) fn plugin_host(plugin_specs: &[PluginSpec]) -> Result<Rc<RefCell<PluginHost>>, String> {
     let set = if plugin_specs.is_empty() {
         None
     } else {
@@ -492,6 +527,9 @@ fn run_draft_file<O: Write, E: Write>(
     };
     let outcome = stage_draft(&args.file, &mut opened, mode);
     close_plugins(&opened.plugins, streams.err)?;
+    if let Err(msg) = opened.commit() {
+        return fail_err(streams.err, &msg);
+    }
     match outcome {
         Ok(Ok(summary)) => {
             writeln!(streams.out, "{summary}")?;

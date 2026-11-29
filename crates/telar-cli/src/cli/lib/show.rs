@@ -118,6 +118,7 @@ fn record_read(
         .ok_or_else(|| format!("UNKNOWN_MESSAGE: {message} was never sent to seat {seat_id}"))?;
     let entries =
         (opened.engine.record_read(&case_id, seat_id, message)).map_err(|e| engine_err(&e))?;
+    opened.commit()?;
     Ok(format!(
         "READ_RECORDED {case_id} {seat_id} {message} ({} entries)",
         entries.len()

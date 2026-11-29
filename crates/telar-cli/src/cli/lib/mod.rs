@@ -1,8 +1,10 @@
+mod apply;
 mod draft;
 mod explore;
 mod plugins;
 mod show;
 
+use self::apply::{ApplyArgs, cmd_apply, parse_apply_args};
 use self::draft::{
     DraftArgs, DraftFileArgs, cmd_answer, cmd_check_draft, cmd_draft, parse_draft_args,
     parse_draft_file_args,
@@ -64,6 +66,7 @@ enum Command {
     CheckDraft(DraftFileArgs),
     Answer(DraftFileArgs),
     Show(ShowArgs),
+    Apply(ApplyArgs),
 }
 
 pub(super) struct Streams<'a, O: Write, E: Write> {
@@ -103,6 +106,7 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
         Ok(Command::CheckDraft(file_args)) => cmd_check_draft(&file_args, &mut streams),
         Ok(Command::Answer(file_args)) => cmd_answer(&file_args, &mut streams),
         Ok(Command::Show(show_args)) => cmd_show(&show_args, &mut streams),
+        Ok(Command::Apply(apply_args)) => cmd_apply(&apply_args, &mut streams),
         Err(msg) => {
             writeln!(streams.err, "error: {msg}")?;
             let explore = args
@@ -135,13 +139,16 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         (Some("read"), _) => {
             parse_show_args(args.get(1..).unwrap_or_default(), Verb::Read).map(Command::Show)
         }
+        (Some("apply"), _) => {
+            parse_apply_args(args.get(1..).unwrap_or_default()).map(Command::Apply)
+        }
         (Some("scenario"), Some("run")) => parse_run_args(args.get(2..).unwrap_or_default()),
         (Some("scenario"), Some("replay")) => parse_replay_args(args.get(2..).unwrap_or_default()),
         (Some("scenario"), Some("explore")) => {
             parse_explore_args(args.get(2..).unwrap_or_default()).map(Command::ScenarioExplore)
         }
         _ => Err(String::from(
-            "usage: telar <--version | draft ... | check <file | scenario ...> | answer ... | show ... | read ... | scenario run ... | scenario replay <trail.sqlite> | scenario explore ...>",
+            "usage: telar <--version | apply ... | draft ... | check <file | scenario ...> | answer ... | show ... | read ... | scenario run ... | scenario replay <trail.sqlite> | scenario explore ...>",
         )),
     }
 }
