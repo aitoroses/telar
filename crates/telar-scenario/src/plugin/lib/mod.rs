@@ -14,6 +14,7 @@ use core::time::Duration;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::Arc;
 use telar_core::protocol::{Namespace, NamespacedName, NonEmptyString};
 use telar_core::trail::{ExtensionObservation, ExtensionPoint, InputDigest, StepIndex};
@@ -557,9 +558,15 @@ fn decode_check_reply(call_id: &str, frame: StdioFrame) -> Result<CheckAnswer, P
 const _: fn() = || {
     const fn assert_send<T: Send>() {}
     const fn assert_sync<T: Sync>() {}
+    const fn assert_unwind_safe<T: UnwindSafe>() {}
+    const fn assert_ref_unwind_safe<T: RefUnwindSafe>() {}
     assert_send::<PluginSet>();
     assert_sync::<PluginSet>();
+    assert_unwind_safe::<PluginSet>();
+    assert_ref_unwind_safe::<PluginSet>();
     assert_send::<PluginHost>();
+    assert_unwind_safe::<PluginHost>();
+    assert_ref_unwind_safe::<PluginHost>();
 };
 
 fn build_call_frame(

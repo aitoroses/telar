@@ -2,11 +2,12 @@ use super::{
     MAX_CALLBACKS_PER_CALL, PluginError, StdioFrame, decode_wire_frame, encode_wire_frame,
 };
 use core::fmt;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::Arc;
 use telar_core::world::AllowedCommand;
 use telar_powers::process::{CallDeadline, GrantedStdioProcess, ProcessPower};
 
-pub trait PluginTransport: Send {
+pub trait PluginTransport: Send + UnwindSafe + RefUnwindSafe {
     fn declare(&mut self, deadline: CallDeadline) -> Result<StdioFrame, PluginError>;
     fn exchange(
         &mut self,
@@ -16,7 +17,7 @@ pub trait PluginTransport: Send {
     fn shutdown(self: Box<Self>) -> Result<(), PluginError>;
 }
 
-pub trait TransportFactory: Send + Sync {
+pub trait TransportFactory: Send + Sync + UnwindSafe + RefUnwindSafe {
     fn open(&self, deadline: CallDeadline) -> Result<Box<dyn PluginTransport>, PluginError>;
 }
 
