@@ -25,6 +25,7 @@ const DEFAULT_CLOCK_START: &str = "2026-01-01T00:00:00Z";
 const SCENARIO_SCHEMA_JSON: &str =
     include_str!("../../../../../docs/design/telar.scenario.v1.schema.json");
 static SCENARIO_SCHEMA: OnceLock<ExactJson> = OnceLock::new();
+static LIVE_INPUT_SCHEMA: OnceLock<ExactJson> = OnceLock::new();
 
 fn is_scenario_id(v: &str) -> bool {
     let mut b = v.bytes();
@@ -54,6 +55,7 @@ pub struct LiveInput(ScenarioInput);
 
 impl LiveInput {
     pub fn parse(raw: &ExactJson, path: &str) -> Result<Self, Vec<ValidationIssue>> {
+        validate_live_shape(raw, path)?;
         parse_live_input(raw, path).map(Self)
     }
 
@@ -137,26 +139,80 @@ pub fn load_scenario_from_str(
     })
 }
 
+fn scenario_schema() -> Result<&'static ExactJson, Vec<ValidationIssue>> {
+    if let Some(v) = SCENARIO_SCHEMA.get() {
+        return Ok(v);
+    }
+    let p = parse_exact_json(SCENARIO_SCHEMA_JSON).map_err(|e| err_one("", e.to_string()))?;
+    Ok(SCENARIO_SCHEMA.get_or_init(|| p))
+}
+
 fn validate_scenario_shape(value: &ExactJson) -> Result<(), Vec<ValidationIssue>> {
-    let sc = if let Some(v) = SCENARIO_SCHEMA.get() {
+    validate_against(scenario_schema()?, value, "")
+}
+
+fn validate_live_shape(value: &ExactJson, path: &str) -> Result<(), Vec<ValidationIssue>> {
+    let sc = if let Some(v) = LIVE_INPUT_SCHEMA.get() {
         v
     } else {
-        let p = parse_exact_json(SCENARIO_SCHEMA_JSON).map_err(|e| err_one("", e.to_string()))?;
-        SCENARIO_SCHEMA.get_or_init(|| p)
+        let mut defs = scenario_schema()?
+            .get("$defs")
+            .cloned()
+            .ok_or_else(|| err_one("", "scenario schema has no $defs"))?;
+        make_alias_optional(&mut defs);
+        let root = BTreeMap::from([
+            (String::from("$defs"), defs),
+            (
+                String::from("$ref"),
+                ExactJson::String(String::from("#/$defs/input")),
+            ),
+        ]);
+        LIVE_INPUT_SCHEMA.get_or_init(|| ExactJson::Object(root))
     };
+    validate_against(sc, value, path)
+}
+
+fn make_alias_optional(schema: &mut ExactJson) {
+    match schema {
+        ExactJson::Object(map) => {
+            for (key, value) in map.iter_mut() {
+                if let (true, ExactJson::Array(required)) = (key == "required", &mut *value) {
+                    required.retain(|r| r.as_str() != Some("as"));
+                } else {
+                    make_alias_optional(value);
+                }
+            }
+        }
+        ExactJson::Array(items) => items.iter_mut().for_each(make_alias_optional),
+        ExactJson::Null | ExactJson::Bool(_) | ExactJson::Number(_) | ExactJson::String(_) => {}
+    }
+}
+
+fn validate_against(
+    sc: &ExactJson,
+    value: &ExactJson,
+    path: &str,
+) -> Result<(), Vec<ValidationIssue>> {
     let spec_sc = spec_schema_value().map_err(|e| err_one("", e))?;
     let ext = [("./telar.spec.v1.schema.json", spec_sc)];
-    let pats: [(&str, PatternMatcher); 2] = [
+    let patterns: [(&str, PatternMatcher); 2] = [
         ("^[a-z0-9][a-z0-9/_.-]*$", is_scenario_id),
         ("^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$", is_namespaced_kind),
     ];
-    let errs = validate_json_schema_with_patterns(sc, &ext, &pats, value);
+    let errs = validate_json_schema_with_patterns(sc, &ext, &patterns, value);
     if errs.is_empty() {
         Ok(())
     } else {
         Err(errs
             .into_iter()
-            .map(|e| ValidationIssue::new(&e.path, e.message))
+            .map(|e| {
+                let at = if e.path.is_empty() {
+                    path.to_owned()
+                } else {
+                    join(path, &e.path)
+                };
+                ValidationIssue::new(&at, e.message)
+            })
             .collect())
     }
 }

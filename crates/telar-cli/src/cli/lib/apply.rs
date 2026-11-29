@@ -14,7 +14,7 @@ use telar_powers::process::ExitCode;
 use telar_scenario::loader::LiveInput;
 use telar_scenario::matcher::entry_to_match_value;
 use telar_scenario::plugin::StdioSendGate;
-use telar_scenario::runner::{RunEvaluators, apply_live_input};
+use telar_scenario::runner::{LiveOutcome, RunEvaluators, apply_live_input};
 use telar_store::sqlite::SqliteTrailStore;
 
 pub(super) struct ApplyArgs {
@@ -77,36 +77,56 @@ pub(super) fn cmd_apply<O: Write, E: Write>(
         Ok(o) => o,
         Err(msg) => return fail_err(streams.err, &msg),
     };
-    let (lines, refusal) = apply_all(&inputs, &mut opened);
+    let applied = apply_all(&inputs, &mut opened);
     close_plugins(&opened.plugins, streams.err)?;
     if let Err(msg) = opened.commit() {
         return fail_err(streams.err, &msg);
     }
-    for line in lines {
+    for line in applied.lines {
         writeln!(streams.out, "{line}")?;
     }
-    match refusal {
+    for notice in applied.notices {
+        writeln!(streams.err, "notice: {notice}")?;
+    }
+    match applied.refusal {
         Some(msg) => fail_err(streams.err, &msg),
         None => Ok(ExitCode::SUCCESS),
     }
 }
 
-fn apply_all(inputs: &[LiveInput], opened: &mut OpenedTrail) -> (Vec<String>, Option<String>) {
-    let mut lines = Vec::new();
+#[derive(Default)]
+struct AppliedAll {
+    lines: Vec<String>,
+    notices: Vec<String>,
+    refusal: Option<String>,
+}
+
+fn apply_all(inputs: &[LiveInput], opened: &mut OpenedTrail) -> AppliedAll {
+    let mut all = AppliedAll::default();
     for (idx, input) in inputs.iter().enumerate() {
         let applied = apply_live_input(&mut opened.engine, input, &opened.plugins);
-        lines.extend(
+        all.lines.extend(
             applied
                 .entries
                 .iter()
                 .map(|e| entry_to_match_value(e).to_string()),
         );
-        if let Some(refused) = applied.refusal {
-            let msg = format!("{}: inputs[{idx}]: {}", refused.code, refused.reason);
-            return (lines, Some(msg));
+        match applied.outcome {
+            LiveOutcome::Accepted => {}
+            LiveOutcome::BoundReached { reason } => {
+                all.notices
+                    .push(format!("BOUND_REACHED: inputs[{idx}]: {reason}"));
+            }
+            LiveOutcome::Refused(refused) => {
+                all.refusal = Some(format!(
+                    "{}: inputs[{idx}]: {}",
+                    refused.code, refused.reason
+                ));
+                return all;
+            }
         }
     }
-    (lines, None)
+    all
 }
 
 fn read_text(path: &str) -> Result<String, String> {

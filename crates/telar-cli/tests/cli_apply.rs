@@ -115,6 +115,36 @@ mod tests {
             .stdout(contains("REPLAY_OK"));
     }
 
+    fn at_ms(trail: &Path) -> Vec<i64> {
+        let conn = rusqlite::Connection::open(trail).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT at_ms FROM facts ORDER BY seq")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn assert_ok(out: &Output) {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn printed_seqs(written: &[Value]) -> Vec<Value> {
+        written.iter().map(|e| e["seq"].clone()).collect()
+    }
+
+    fn seqs_after(trail: &Path, before: &[i64]) -> Vec<Value> {
+        seqs(trail)[before.len()..]
+            .iter()
+            .map(|&n| json!(n))
+            .collect()
+    }
+
     fn seqs(trail: &Path) -> Vec<i64> {
         let conn = rusqlite::Connection::open(trail).unwrap();
         let mut stmt = conn.prepare("SELECT seq FROM facts ORDER BY seq").unwrap();
@@ -171,6 +201,7 @@ mod tests {
     fn apply_prints_new_ids_and_stops_at_the_first_refusal() {
         let dir = scratch("cli-apply-refuse").unwrap();
         let trail = install(&dir, &[]);
+        let before = seqs(&trail);
         let inputs = json!([
             { "kind": "open", "protocol": "p", "data": { "project": "beta" } },
             { "kind": "cancel", "case": "c-000009", "reason": "no such case" },
@@ -185,6 +216,7 @@ mod tests {
                 .any(|e| e["kind"] == "case-opened" && e["case"] == "c-000001")
         );
         assert!(!written.iter().any(|e| e["case"] == "c-000002"));
+        assert_eq!(seqs_after(&trail, &before), printed_seqs(&written));
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(stderr.starts_with("UNKNOWN_CASE: inputs[1]:"), "{stderr}");
         replay_ok(&trail);
@@ -260,6 +292,187 @@ mod tests {
         assert_eq!(landed, 1);
         let refused = outs.iter().find(|o| !o.status.success()).unwrap();
         assert!(String::from_utf8_lossy(&refused.stderr).starts_with("DEBT_NOT_OPEN"));
+        replay_ok(&trail);
+    }
+
+    #[test]
+    fn a_stale_clock_tick_writes_no_earlier_timestamp() {
+        let dir = scratch("cli-apply-stale-clock").unwrap();
+        let trail = install(&dir, &[]);
+        let floor = *at_ms(&trail).last().unwrap();
+        let inputs = json!([
+            { "kind": "clock", "at": "2020-01-01T00:00:00Z" },
+            { "kind": "open", "protocol": "p", "data": { "project": "late" } }
+        ]);
+        let out = apply(&trail, None, &write_json(&dir, "stale.json", &inputs));
+        assert_ok(&out);
+        let ats = at_ms(&trail);
+        assert!(ats.windows(2).all(|w| w[0] <= w[1]), "{ats:?}");
+        assert!(ats.iter().all(|&at| at >= ats[0]), "{ats:?}");
+        assert!(*ats.last().unwrap() > floor, "{ats:?}");
+        replay_ok(&trail);
+    }
+
+    #[test]
+    fn a_later_invocation_keeps_the_trail_floor() {
+        let dir = scratch("cli-apply-floor").unwrap();
+        let trail = install(&dir, &[]);
+        let future = json!([{ "kind": "clock", "at": "2100-01-01T00:00:00Z" }]);
+        assert_ok(&apply(
+            &trail,
+            None,
+            &write_json(&dir, "future.json", &future),
+        ));
+        let prev = *at_ms(&trail).last().unwrap();
+        assert!(prev >= 4_102_444_800_000, "{prev}");
+        let open = json!([{ "kind": "open", "protocol": "p", "data": { "project": "next" } }]);
+        assert_ok(&apply(&trail, None, &write_json(&dir, "next.json", &open)));
+        assert_eq!(*at_ms(&trail).last().unwrap(), prev + 1);
+        replay_ok(&trail);
+    }
+
+    fn bound_spec() -> Value {
+        let empty = json!({ "kind": "struct", "fields": {} });
+        let answer = |variant: &str| json!([{ "kind": "answer", "roles": ["lead"], "shape": "pick", "variants": [variant] }]);
+        json!({
+            "format": "telar.spec/1", "name": "bound-hold", "governedBy": "ops",
+            "schemas": {
+                "empty": empty,
+                "pick": { "kind": "union", "tag": "_tag", "variants": { "Again": empty, "Finish": empty } }
+            },
+            "classes": { "ops": { "authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false } },
+            "roles": { "lead": { "view": "all" } },
+            "checks": {}, "actions": {}, "messages": {},
+            "root": "loop",
+            "protocols": { "loop": {
+                "states": ["open", "done"], "start": "open", "final": ["done"], "data": "empty", "children": [],
+                "steps": [
+                    { "name": "again", "from": "open", "to": "open", "bound": { "max": 1, "onLimit": "lead" }, "needs": answer("Again"), "then": [] },
+                    { "name": "finish", "from": "open", "to": "done", "needs": answer("Finish"), "then": [] }
+                ]
+            } },
+            "roster": { "seating": {}, "caps": {}, "grants": {} }
+        })
+    }
+
+    #[test]
+    fn a_bound_hit_is_accepted_and_the_next_input_runs() {
+        let dir = scratch("cli-apply-bound").unwrap();
+        let trail = dir.join("trail.sqlite");
+        let spec = write_json(&dir, "spec.json", &bound_spec());
+        let init = json!([
+            { "kind": "bind-seat", "binding": "all", "role": "lead" },
+            { "kind": "open", "protocol": "loop", "data": {} }
+        ]);
+        assert_ok(&apply(
+            &trail,
+            Some(&spec),
+            &write_json(&dir, "init.json", &init),
+        ));
+        let installed = seqs(&trail);
+        let again = json!({ "kind": "answer", "case": "c-000001", "seat": "s-000001", "payload": { "_tag": "Again" } });
+        let inputs = json!([again, again, { "kind": "open", "protocol": "loop", "data": {} }]);
+        let out = apply(&trail, None, &write_json(&dir, "again.json", &inputs));
+        assert_ok(&out);
+        let written = lines(&out);
+        let kinds: Vec<&str> = written
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "answer-recorded",
+                "step-taken",
+                "bound-limit-reached",
+                "case-opened"
+            ]
+        );
+        let mut batches: Vec<&str> = written
+            .iter()
+            .map(|e| e["batchId"].as_str().unwrap())
+            .collect();
+        batches.dedup();
+        assert_eq!(batches.len(), 3, "{batches:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.starts_with("notice: BOUND_REACHED: inputs[1]:"),
+            "{stderr}"
+        );
+        assert_eq!(seqs_after(&trail, &installed), printed_seqs(&written));
+        replay_ok(&trail);
+    }
+
+    #[test]
+    fn a_supplied_parent_of_the_wrong_type_is_refused_before_any_write() {
+        let dir = scratch("cli-apply-bad-parent").unwrap();
+        let trail = install(&dir, &[]);
+        let before = seqs(&trail);
+        let inputs = json!([{ "kind": "open", "protocol": "p", "parent": 12, "data": { "project": "gamma" } }]);
+        let out = apply(&trail, None, &write_json(&dir, "parent.json", &inputs));
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.starts_with("INVALID_INPUT: inputs[0].parent"),
+            "{stderr}"
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+        assert_eq!(seqs(&trail), before);
+    }
+
+    fn kinds_after(trail: &Path, before: &[i64]) -> Vec<String> {
+        let conn = rusqlite::Connection::open(trail).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT kind FROM facts WHERE seq > ?1 ORDER BY seq")
+            .unwrap();
+        stmt.query_map([before.last().unwrap()], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_waits_for_an_answer_that_holds_the_trail() {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use telar_scratch::wait_until;
+
+        let dir = scratch("cli-apply-lock").unwrap();
+        let trail = install(&dir, &["alpha"]);
+        let draft = draft_answer(&dir, &trail, "c-000001", "a.draft.json");
+        let fifo = dir.join("answer.fifo");
+        Command::new("mkfifo").arg(&fifo).assert().success();
+        let open = json!([{ "kind": "open", "protocol": "p", "data": { "project": "new" } }]);
+        let open = write_json(&dir, "open.json", &open);
+        let applied = AtomicBool::new(false);
+        let before = thread::scope(|s| {
+            let held = s.spawn(|| answer(&trail, &fifo));
+            let mut pipe = fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+            let before = seqs(&trail);
+            let waiting = s.spawn(|| {
+                let out = apply(&trail, None, &open);
+                applied.store(true, Ordering::SeqCst);
+                out
+            });
+            let early = wait_until(Duration::from_millis(400), "apply", || {
+                applied.load(Ordering::SeqCst)
+            });
+            assert!(early.is_err(), "apply ran while answer held the trail");
+            assert_eq!(seqs(&trail), before);
+            pipe.write_all(&fs::read(&draft).unwrap()).unwrap();
+            drop(pipe);
+            assert_ok(&held.join().unwrap());
+            let out = waiting.join().unwrap();
+            assert_ok(&out);
+            assert_eq!(seqs_after(&trail, &before)[2..], printed_seqs(&lines(&out)));
+            before
+        });
+        assert_eq!(
+            kinds_after(&trail, &before),
+            ["answer-recorded", "step-taken", "case-opened"]
+        );
         replay_ok(&trail);
     }
 }

@@ -22,7 +22,7 @@ use telar_core::protocol::{
 };
 use telar_core::trail::{
     Entry, ExtensionObservation, ExtensionOutcome, ExtensionPoint, Fact, MemoryTrailStore,
-    StepIndex, StoreError, StoredEntry, TrailStore,
+    StepIndex, StoredEntry, TrailStore,
 };
 use telar_core::world::{Clock, EvaluatorRegistry, ManualClock, SendGate, TimestampMs};
 use telar_powers::files::FilesPower;
@@ -516,9 +516,16 @@ pub struct LiveRefusal {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveOutcome {
+    Accepted,
+    BoundReached { reason: String },
+    Refused(LiveRefusal),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveApplied {
     pub entries: Vec<Entry>,
-    pub refusal: Option<LiveRefusal>,
+    pub outcome: LiveOutcome,
 }
 
 pub fn apply_live_input(
@@ -526,17 +533,29 @@ pub fn apply_live_input(
     input: &LiveInput,
     plugins: &RefCell<PluginHost>,
 ) -> LiveApplied {
-    let mut aliases = match live_ids(engine) {
-        Ok(ids) => ids,
+    let stored = match engine.store().read_all() {
+        Ok(stored) => stored,
         Err(err) => {
             return LiveApplied {
                 entries: Vec::new(),
-                refusal: Some(LiveRefusal {
+                outcome: LiveOutcome::Refused(LiveRefusal {
                     code: String::from("TRAIL_ERROR"),
                     reason: err.to_string(),
                 }),
             };
         }
+    };
+    let floor = stored
+        .last()
+        .map(|row| TimestampMs::new(row.at_ms.saturating_add(1)));
+    let mut aliases = live_ids(engine, stored);
+    let clamped;
+    let scenario_input = match (input.input(), floor) {
+        (ScenarioInput::ClockAt(at), Some(floor)) if *at < floor => {
+            clamped = ScenarioInput::ClockAt(floor);
+            &clamped
+        }
+        (other, _) => other,
     };
     let mut ctx = StepCtx {
         engine,
@@ -544,22 +563,27 @@ pub fn apply_live_input(
         plugins,
         scenario_config: None,
     };
-    let result = run_single_input(0, input.input(), &mut ctx)
+    let result = run_single_input(0, scenario_input, &mut ctx)
         .unwrap_or_else(|outcome| StepResult::fail("INTERNAL", format!("{outcome:?}")));
-    let refusal = (!result.ok).then(|| LiveRefusal {
-        code: result.code.unwrap_or_default(),
-        reason: result.reason.unwrap_or_default(),
-    });
+    let code = result.code.unwrap_or_default();
+    let reason = result.reason.unwrap_or_default();
+    let outcome = if result.ok {
+        LiveOutcome::Accepted
+    } else if code == "BOUND_REACHED" && !result.entries.is_empty() {
+        LiveOutcome::BoundReached { reason }
+    } else {
+        LiveOutcome::Refused(LiveRefusal { code, reason })
+    };
     LiveApplied {
         entries: result.entries,
-        refusal,
+        outcome,
     }
 }
 
 fn live_ids(
     engine: &Engine<SqliteTrailStore, ManualClock>,
-) -> Result<BTreeMap<String, String>, StoreError> {
-    let stored = engine.store().read_all()?;
+    stored: Vec<StoredEntry>,
+) -> BTreeMap<String, String> {
     let message_ids = stored
         .into_iter()
         .filter_map(|row| row.check().ok())
@@ -570,11 +594,11 @@ fn live_ids(
         .into_keys()
         .map(|id| id.as_str().to_owned());
     let seat_ids = engine.seats().keys().map(|id| id.as_str().to_owned());
-    Ok(case_ids
+    case_ids
         .chain(seat_ids)
         .chain(message_ids)
         .map(|id| (id.clone(), id))
-        .collect())
+        .collect()
 }
 
 fn run_extension_input(
