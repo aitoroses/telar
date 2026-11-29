@@ -1,4 +1,5 @@
-use super::plugins::{PluginArgParser, PluginSpec, mint_process_power};
+use super::installation::{build_plugin_set, load_installation};
+use super::plugins::{PluginArgParser, PluginSpec};
 use super::{
     Streams, default_evaluators, default_validators, grant_for_path, req_flag_val, write_issues,
 };
@@ -6,16 +7,16 @@ use std::io::{self, Write};
 use telar_powers::process::ExitCode;
 use telar_scenario::explore::{ExploreOptions, explore};
 use telar_scenario::loader::load_scenario;
-use telar_scenario::plugin::PluginSet;
 use telar_scenario::runner::{RunOptions, seed_trail};
 
-const USAGE: &str = "usage: telar scenario explore <scenario> --depth <n> [--max-states <m>] [--plugin <ns> --exec <bin> [--arg <v>...]]";
+const USAGE: &str = "usage: telar scenario explore <scenario> --depth <n> [--max-states <m>] [--installation <file>] [--plugin <ns> --exec <bin> [--arg <v>...]]";
 const DEFAULT_MAX_STATES: usize = 10_000;
 
 pub(super) struct ExploreArgs {
     path: String,
     depth: usize,
     max_states: usize,
+    installation: Option<String>,
     plugins: Vec<PluginSpec>,
 }
 
@@ -26,6 +27,7 @@ fn count(raw: &str, flag: &str) -> Result<usize, String> {
 
 pub(super) fn parse_explore_args(rest: &[String]) -> Result<ExploreArgs, String> {
     let (mut path, mut depth, mut max_states) = (None, None, DEFAULT_MAX_STATES);
+    let mut installation = None;
     let mut parser = PluginArgParser::default();
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
@@ -33,8 +35,16 @@ pub(super) fn parse_explore_args(rest: &[String]) -> Result<ExploreArgs, String>
             "--plugin" => parser.start_plugin(req_flag_val(&mut iter, "--plugin")?)?,
             "--exec" => parser.set_exec(req_flag_val(&mut iter, "--exec")?)?,
             "--arg" => parser.push_arg(req_flag_val(&mut iter, "--arg")?)?,
-            "--depth" => depth = Some(count(req_flag_val(&mut iter, "--depth")?, "--depth")?),
+            "--installation" => {
+                parser.finish_active()?;
+                installation = Some(req_flag_val(&mut iter, "--installation")?.to_owned());
+            }
+            "--depth" => {
+                parser.finish_active()?;
+                depth = Some(count(req_flag_val(&mut iter, "--depth")?, "--depth")?);
+            }
             "--max-states" => {
+                parser.finish_active()?;
                 max_states = count(req_flag_val(&mut iter, "--max-states")?, "--max-states")?;
             }
             other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
@@ -51,6 +61,7 @@ pub(super) fn parse_explore_args(rest: &[String]) -> Result<ExploreArgs, String>
             path,
             depth,
             max_states,
+            installation,
             plugins,
         }),
         _ => Err(String::from(USAGE)),
@@ -75,17 +86,19 @@ pub(super) fn cmd_explore<O: Write, E: Write>(
             return Ok(ExitCode::from(2));
         }
     };
-    let wanted = (!args.plugins.is_empty()).then(|| mint_process_power(&args.plugins));
-    let minted = match wanted.transpose() {
-        Ok(minted) => minted,
+    let installation = match load_installation(args.installation.as_deref()) {
+        Ok(inst) => inst,
         Err(msg) => return usage(streams, msg),
     };
-    let plugins = minted
-        .as_ref()
-        .map(|(power, cmds)| PluginSet::new(power, cmds.clone()));
+    let plugins = match build_plugin_set(&args.plugins, installation.as_ref()) {
+        Ok(set) => set,
+        Err(msg) => return usage(streams, msg),
+    };
+    let default_config = installation.as_ref().and_then(|inst| inst.config.as_ref());
     let options = RunOptions::in_memory(default_validators())
         .with_evaluators(default_evaluators())
-        .with_plugins(plugins.as_ref());
+        .with_plugins(plugins.as_ref())
+        .with_default_config(default_config);
     let seed = match seed_trail(&loaded, options) {
         Ok(seed) => seed,
         Err(outcome) => {

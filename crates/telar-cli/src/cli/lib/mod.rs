@@ -1,8 +1,12 @@
 mod apply;
 mod draft;
 mod explore;
+mod installation;
+mod js_transport;
 mod plugins;
 mod show;
+
+pub use self::js_transport::JsTransportFactory;
 
 use self::apply::{ApplyArgs, cmd_apply, parse_apply_args};
 use self::draft::{
@@ -10,9 +14,11 @@ use self::draft::{
     parse_draft_file_args,
 };
 use self::explore::{ExploreArgs, cmd_explore, parse_explore_args};
-use self::plugins::{PluginArgParser, PluginSpec, mint_process_power};
+use self::installation::{build_plugin_set, load_installation};
+use self::plugins::{PluginArgParser, PluginSpec};
 use self::show::{ShowArgs, Verb, cmd_show, parse_show_args};
 use core::slice;
+use serde_json::Value;
 use std::env;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -47,20 +53,19 @@ enum UnsupportedPolicy {
     Allow,
 }
 
+struct RunArgs {
+    paths: Vec<String>,
+    unsupported: UnsupportedPolicy,
+    trail: Option<String>,
+    installation: Option<String>,
+    plugins: Vec<PluginSpec>,
+}
+
 enum Command {
     Version,
-    CheckScenario {
-        paths: Vec<String>,
-    },
-    ScenarioRun {
-        paths: Vec<String>,
-        unsupported: UnsupportedPolicy,
-        trail: Option<String>,
-        plugins: Vec<PluginSpec>,
-    },
-    ScenarioReplay {
-        trail_path: String,
-    },
+    CheckScenario { paths: Vec<String> },
+    ScenarioRun(RunArgs),
+    ScenarioReplay { trail_path: String },
     ScenarioExplore(ExploreArgs),
     Draft(DraftArgs),
     CheckDraft(DraftFileArgs),
@@ -88,18 +93,7 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
             Ok(ExitCode::SUCCESS)
         }
         Ok(Command::CheckScenario { paths }) => cmd_check(&paths, &mut streams),
-        Ok(Command::ScenarioRun {
-            paths,
-            unsupported,
-            trail,
-            plugins,
-        }) => cmd_run(
-            &paths,
-            unsupported,
-            trail.as_deref(),
-            &plugins,
-            &mut streams,
-        ),
+        Ok(Command::ScenarioRun(run_args)) => cmd_run(&run_args, &mut streams),
         Ok(Command::ScenarioReplay { trail_path }) => cmd_replay(&trail_path, &mut streams),
         Ok(Command::ScenarioExplore(explore_args)) => cmd_explore(&explore_args, &mut streams),
         Ok(Command::Draft(draft_args)) => cmd_draft(&draft_args, &mut streams),
@@ -189,6 +183,7 @@ fn parse_run_args(rest: &[String]) -> Result<Command, String> {
     let mut paths = Vec::new();
     let mut unsupported = UnsupportedPolicy::Fail;
     let mut trail: Option<String> = None;
+    let mut installation: Option<String> = None;
     let mut parser = PluginArgParser::default();
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
@@ -209,6 +204,10 @@ fn parse_run_args(rest: &[String]) -> Result<Command, String> {
                 parser.finish_active()?;
                 trail = Some(req_flag_val(&mut iter, "--trail")?.to_owned());
             }
+            "--installation" => {
+                parser.finish_active()?;
+                installation = Some(req_flag_val(&mut iter, "--installation")?.to_owned());
+            }
             other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
             _ => {
                 parser.finish_active()?;
@@ -219,15 +218,16 @@ fn parse_run_args(rest: &[String]) -> Result<Command, String> {
     let plugins = parser.finish()?;
     if paths.is_empty() {
         return Err(String::from(
-            "usage: telar scenario run [--plugin <ns> --exec <bin> [--arg <v>...]] [--allow-unsupported] [--trail <path>] [--] <paths...>",
+            "usage: telar scenario run [--installation <file>] [--plugin <ns> --exec <bin> [--arg <v>...]] [--allow-unsupported] [--trail <path>] [--] <paths...>",
         ));
     }
-    Ok(Command::ScenarioRun {
+    Ok(Command::ScenarioRun(RunArgs {
         paths,
         unsupported,
         trail,
+        installation,
         plugins,
-    })
+    }))
 }
 
 pub(super) fn req_flag_val<'a>(
@@ -284,43 +284,47 @@ fn cmd_check<O: Write, E: Write>(
 }
 
 fn cmd_run<O: Write, E: Write>(
-    paths: &[String],
-    policy: UnsupportedPolicy,
-    trail: Option<&str>,
-    plugin_specs: &[PluginSpec],
+    args: &RunArgs,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let expanded = match expand_cli_paths(paths) {
+    let expanded = match expand_cli_paths(&args.paths) {
         Ok(items) => items,
         Err(msg) => {
             writeln!(streams.err, "error: {msg}")?;
             return Ok(ExitCode::from(1));
         }
     };
-    if trail.is_some() && expanded.len() > 1 {
+    if args.trail.is_some() && expanded.len() > 1 {
         writeln!(
             streams.err,
             "error: --trail supports one scenario path at a time"
         )?;
         return Ok(ExitCode::from(1));
     }
-    let minted = if plugin_specs.is_empty() {
-        None
-    } else {
-        match mint_process_power(plugin_specs) {
-            Ok(pair) => Some(pair),
-            Err(msg) => {
-                writeln!(streams.err, "error: {msg}")?;
-                return Ok(ExitCode::from(1));
-            }
+    let installation = match load_installation(args.installation.as_deref()) {
+        Ok(loaded) => loaded,
+        Err(msg) => {
+            writeln!(streams.err, "{msg}")?;
+            return Ok(ExitCode::from(1));
         }
     };
-    let plugin_set = minted
-        .as_ref()
-        .map(|(power, cmds)| PluginSet::new(power, cmds.clone()));
+    let plugin_set = match build_plugin_set(&args.plugins, installation.as_ref()) {
+        Ok(set) => set,
+        Err(msg) => {
+            writeln!(streams.err, "{msg}")?;
+            return Ok(ExitCode::from(1));
+        }
+    };
+    let default_config = installation.as_ref().and_then(|inst| inst.config.as_ref());
     let mut exit_code: u8 = 0;
     for item in &expanded {
-        let code = run_one_item(item, policy, trail, plugin_set.as_ref(), streams)?;
+        let code = run_one_item(
+            item,
+            args.unsupported,
+            args.trail.as_deref(),
+            (plugin_set.as_ref(), default_config),
+            streams,
+        )?;
         if code == 1 {
             exit_code = 1;
         } else if code == 2 && exit_code == 0 {
@@ -334,7 +338,7 @@ fn run_one_item<O: Write, E: Write>(
     item: &ExpandedScenario,
     policy: UnsupportedPolicy,
     trail: Option<&str>,
-    plugins: Option<&PluginSet>,
+    (plugins, default_config): (Option<&PluginSet>, Option<&Value>),
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<u8> {
     let loaded = match load_scenario(&item.files, &item.rel) {
@@ -346,7 +350,8 @@ fn run_one_item<O: Write, E: Write>(
     };
     let base_opts = RunOptions::in_memory(default_validators())
         .with_evaluators(default_evaluators())
-        .with_plugins(plugins);
+        .with_plugins(plugins)
+        .with_default_config(default_config);
     let outcome = if let Some(trail_path) = trail {
         match grant_for_path(trail_path) {
             Ok((files, rel)) => run_loaded_scenario(&loaded, base_opts.with_trail(&files, &rel)),
@@ -545,7 +550,7 @@ fn relative_within(abs: &Path, base: &Path) -> Option<String> {
     }
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(super) fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {

@@ -148,6 +148,7 @@ pub struct RunOptions<'a> {
     pub validators: ValidatorRegistry,
     pub evaluators: EvaluatorRegistry,
     pub plugins: Option<&'a PluginSet>,
+    pub default_config: Option<&'a Value>,
     pub trail: Option<(&'a FilesPower, &'a str)>,
 }
 
@@ -158,6 +159,7 @@ impl<'a> RunOptions<'a> {
             validators,
             evaluators: EvaluatorRegistry::new(),
             plugins: None,
+            default_config: None,
             trail: None,
         }
     }
@@ -171,6 +173,12 @@ impl<'a> RunOptions<'a> {
     #[must_use]
     pub const fn with_plugins(mut self, plugins: Option<&'a PluginSet>) -> Self {
         self.plugins = plugins;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_default_config(mut self, config: Option<&'a Value>) -> Self {
+        self.default_config = config;
         self
     }
 
@@ -199,6 +207,7 @@ fn play(scenario: &LoadedScenario, options: RunOptions<'_>) -> Result<ExecOutput
         validators,
         evaluators,
         plugins,
+        default_config,
         trail,
     } = options;
     let namespaces = plugins.map_or_else(BTreeSet::new, PluginSet::namespaces);
@@ -212,7 +221,13 @@ fn play(scenario: &LoadedScenario, options: RunOptions<'_>) -> Result<ExecOutput
     let store = store.map_err(|detail| ScenarioOutcome::Failed {
         failures: vec![ScenarioFailure::new(0, "store", detail)],
     })?;
-    execute_steps(scenario, store, (validators, evaluators), plugins)
+    execute_steps(
+        scenario,
+        store,
+        (validators, evaluators),
+        plugins,
+        default_config,
+    )
 }
 
 #[must_use]
@@ -354,6 +369,7 @@ fn execute_steps(
     store: SqliteTrailStore,
     (validators, evaluators): (ValidatorRegistry, EvaluatorRegistry),
     plugins: Option<&PluginSet>,
+    default_config: Option<&Value>,
 ) -> Result<ExecOutput, ScenarioOutcome> {
     let plugin_host = Rc::new(RefCell::new(PluginHost::new(plugins)));
     let mut engine = start_engine(scenario, store, (validators, evaluators), &plugin_host)?;
@@ -362,12 +378,13 @@ fn execute_steps(
         consumed: BTreeMap::new(),
     };
     let mut all_entries: Vec<Entry> = Vec::new();
+    let effective_config = scenario.config.as_ref().or(default_config);
     for (idx, step) in scenario.steps.iter().enumerate() {
         let mut ctx = StepCtx {
             engine: &mut engine,
             aliases: &mut state.aliases,
             plugins: &plugin_host,
-            scenario_config: scenario.config.as_ref(),
+            scenario_config: effective_config,
         };
         let mut result = run_single_input(idx, &step.input, &mut ctx)?;
         finish_step_effects((idx, step, scenario), &mut engine, &mut result, &mut state)?;

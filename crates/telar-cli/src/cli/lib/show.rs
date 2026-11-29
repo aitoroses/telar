@@ -18,6 +18,7 @@ type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
 pub(super) struct ShowArgs {
     trail: String,
     request: Request,
+    installation: Option<String>,
     plugins: Vec<PluginSpec>,
 }
 
@@ -32,11 +33,13 @@ pub(super) enum Verb {
     Read,
 }
 
-const SHOW_USAGE: &str = "usage: telar show --trail <db> [--seat <id>] --json [--plugin ...]";
-const READ_USAGE: &str = "usage: telar read --trail <db> --seat <id> --message <id> [--plugin ...]";
+const SHOW_USAGE: &str =
+    "usage: telar show --trail <db> [--seat <id>] --json [--installation <file>] [--plugin ...]";
+const READ_USAGE: &str = "usage: telar read --trail <db> --seat <id> --message <id> [--installation <file>] [--plugin ...]";
 
 pub(super) fn parse_show_args(rest: &[String], verb: Verb) -> Result<ShowArgs, String> {
     let (mut trail, mut seat, mut message, mut json) = (None, None, None, false);
+    let mut installation = None;
     let mut parser = PluginArgParser::default();
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
@@ -44,6 +47,9 @@ pub(super) fn parse_show_args(rest: &[String], verb: Verb) -> Result<ShowArgs, S
             (_, "--plugin") => parser.start_plugin(req_flag_val(&mut iter, "--plugin")?)?,
             (_, "--exec") => parser.set_exec(req_flag_val(&mut iter, "--exec")?)?,
             (_, "--arg") => parser.push_arg(req_flag_val(&mut iter, "--arg")?)?,
+            (_, "--installation") => {
+                installation = Some(req_flag_val(&mut iter, "--installation")?.to_owned());
+            }
             (_, "--trail") => trail = Some(req_flag_val(&mut iter, "--trail")?.to_owned()),
             (_, "--seat") => {
                 let raw = req_flag_val(&mut iter, "--seat")?;
@@ -76,6 +82,7 @@ pub(super) fn parse_show_args(rest: &[String], verb: Verb) -> Result<ShowArgs, S
     Ok(ShowArgs {
         trail,
         request,
+        installation,
         plugins,
     })
 }
@@ -88,7 +95,12 @@ pub(super) fn cmd_show<O: Write, E: Write>(
         Request::Show(_) => TrailMode::ReadOnly,
         Request::Read(..) => TrailMode::ReadWrite,
     };
-    let mut opened = match open_trail(&args.trail, mode, &args.plugins) {
+    let mut opened = match open_trail(
+        &args.trail,
+        mode,
+        &args.plugins,
+        args.installation.as_deref(),
+    ) {
         Ok(o) => o,
         Err(msg) => return fail_err(streams.err, &msg),
     };

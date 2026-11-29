@@ -18,6 +18,7 @@ pub use self::lib::{
     TypeAnnotations, TypeSchema, TypeSchemaKind, ValidatorId, ValidatorRegistry, ValueError,
     ValueValidator, ViewKind, ViewPolicy, build_instructions, builtin_ack_schema,
     canonicalize_json, check_value_problems, cmp_data_map, cmp_exact_json, data_map_to_value,
-    is_identifier, parse_exact_json, parse_strict_json, sha256_hex, spec_schema_value,
-    validate_data_map, validate_json_schema, validate_json_schema_with_patterns, validate_value,
+    is_identifier, parse_exact_json, parse_strict_json, sha256_bytes_hex, sha256_hex,
+    spec_schema_value, validate_data_map, validate_json_schema, validate_json_schema_with_patterns,
+    validate_value,
 };

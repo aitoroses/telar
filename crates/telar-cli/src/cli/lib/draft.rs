@@ -1,4 +1,5 @@
-use super::plugins::{PluginArgParser, PluginSpec, mint_process_power};
+use super::installation::{build_plugin_set, load_installation};
+use super::plugins::{PluginArgParser, PluginSpec};
 use super::{Streams, default_evaluators, default_validators, grant_for_path, req_flag_val};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
@@ -20,7 +21,7 @@ use telar_core::world::{
 use telar_powers::clock::ClockPower;
 use telar_powers::files::GrantedSqlite;
 use telar_powers::process::ExitCode;
-use telar_scenario::plugin::{PluginHost, PluginSet, StdioSendGate};
+use telar_scenario::plugin::{PluginHost, StdioSendGate};
 use telar_scenario::runner::RunEvaluators;
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -40,18 +41,20 @@ pub(super) struct DraftArgs {
     pub message: Option<FactId>,
     pub variant: Option<String>,
     pub out: String,
+    pub installation: Option<String>,
     pub plugins: Vec<PluginSpec>,
 }
 
 pub(super) struct DraftFileArgs {
     pub trail: String,
     pub file: String,
+    pub installation: Option<String>,
     pub plugins: Vec<PluginSpec>,
 }
 
 pub(super) fn parse_draft_args(rest: &[String]) -> Result<DraftArgs, String> {
     let (mut trail, mut seat, mut case, mut variant, mut out) = (None, None, None, None, None);
-    let mut message = None;
+    let (mut message, mut installation) = (None, None);
     let mut parser = PluginArgParser::default();
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
@@ -59,32 +62,22 @@ pub(super) fn parse_draft_args(rest: &[String]) -> Result<DraftArgs, String> {
             "--plugin" => parser.start_plugin(req_flag_val(&mut iter, "--plugin")?)?,
             "--exec" => parser.set_exec(req_flag_val(&mut iter, "--exec")?)?,
             "--arg" => parser.push_arg(req_flag_val(&mut iter, "--arg")?)?,
-            "--trail" => {
-                parser.finish_active()?;
-                trail = Some(req_flag_val(&mut iter, "--trail")?.to_owned());
+            "--installation" => {
+                installation = Some(req_flag_val(&mut iter, "--installation")?.to_owned());
             }
-            "--seat" => {
-                parser.finish_active()?;
-                seat = Some(req_flag_val(&mut iter, "--seat")?.to_owned());
-            }
-            "--case" => {
-                parser.finish_active()?;
-                case = Some(req_flag_val(&mut iter, "--case")?.to_owned());
-            }
+            "--trail" => trail = Some(req_flag_val(&mut iter, "--trail")?.to_owned()),
+            "--seat" => seat = Some(req_flag_val(&mut iter, "--seat")?.to_owned()),
+            "--case" => case = Some(req_flag_val(&mut iter, "--case")?.to_owned()),
             "--message" => {
-                parser.finish_active()?;
                 let raw = req_flag_val(&mut iter, "--message")?;
                 message = Some(FactId::new(raw).map_err(|e| format!("INVALID_MESSAGE: {e}"))?);
             }
-            "--variant" => {
-                parser.finish_active()?;
-                variant = Some(req_flag_val(&mut iter, "--variant")?.to_owned());
-            }
-            "--out" => {
-                parser.finish_active()?;
-                out = Some(req_flag_val(&mut iter, "--out")?.to_owned());
-            }
+            "--variant" => variant = Some(req_flag_val(&mut iter, "--variant")?.to_owned()),
+            "--out" => out = Some(req_flag_val(&mut iter, "--out")?.to_owned()),
             other => return Err(format!("unknown argument {other}")),
+        }
+        if !matches!(arg.as_str(), "--plugin" | "--exec" | "--arg") {
+            parser.finish_active()?;
         }
     }
     let plugins = parser.finish()?;
@@ -95,12 +88,13 @@ pub(super) fn parse_draft_args(rest: &[String]) -> Result<DraftArgs, String> {
         message,
         variant,
         out: out.ok_or_else(|| String::from("draft requires --out <file>"))?,
+        installation,
         plugins,
     })
 }
 
 pub(super) fn parse_draft_file_args(rest: &[String], cmd: &str) -> Result<DraftFileArgs, String> {
-    let (mut trail, mut file) = (None, None);
+    let (mut trail, mut file, mut installation) = (None, None, None);
     let mut parser = PluginArgParser::default();
     let mut positional_only = false;
     let mut iter = rest.iter();
@@ -115,6 +109,10 @@ pub(super) fn parse_draft_file_args(rest: &[String], cmd: &str) -> Result<DraftF
             }
             "--exec" if !positional_only => parser.set_exec(req_flag_val(&mut iter, "--exec")?)?,
             "--arg" if !positional_only => parser.push_arg(req_flag_val(&mut iter, "--arg")?)?,
+            "--installation" if !positional_only => {
+                parser.finish_active()?;
+                installation = Some(req_flag_val(&mut iter, "--installation")?.to_owned());
+            }
             "--trail" if !positional_only => {
                 parser.finish_active()?;
                 trail = Some(req_flag_val(&mut iter, "--trail")?.to_owned());
@@ -135,6 +133,7 @@ pub(super) fn parse_draft_file_args(rest: &[String], cmd: &str) -> Result<DraftF
     Ok(DraftFileArgs {
         trail: trail.ok_or_else(|| format!("{cmd} requires --trail <db>"))?,
         file: file.ok_or_else(|| format!("{cmd} requires <file>"))?,
+        installation,
         plugins,
     })
 }
@@ -175,6 +174,7 @@ pub(super) fn open_trail(
     trail_path: &str,
     mode: TrailMode,
     plugin_specs: &[PluginSpec],
+    installation_path: Option<&str>,
 ) -> Result<OpenedTrail, String> {
     let (files, rel) = grant_for_path(trail_path)?;
     let db = match mode {
@@ -193,7 +193,7 @@ pub(super) fn open_trail(
         .last()
         .map(|e| e.at_ms);
     let clock = live_clock(last_at_ms)?;
-    let plugins = plugin_host(plugin_specs)?;
+    let plugins = plugin_host(plugin_specs, installation_path)?;
     let evaluators = RunEvaluators::new(default_evaluators(), Rc::clone(&plugins));
     let engine = Engine::open_existing(
         store,
@@ -220,13 +220,12 @@ pub(super) fn open_trail(
     Ok(OpenedTrail { engine, plugins })
 }
 
-pub(super) fn plugin_host(plugin_specs: &[PluginSpec]) -> Result<Rc<RefCell<PluginHost>>, String> {
-    let set = if plugin_specs.is_empty() {
-        None
-    } else {
-        let (power, cmds) = mint_process_power(plugin_specs)?;
-        Some(PluginSet::new(&power, cmds))
-    };
+pub(super) fn plugin_host(
+    plugin_specs: &[PluginSpec],
+    installation_path: Option<&str>,
+) -> Result<Rc<RefCell<PluginHost>>, String> {
+    let installation = load_installation(installation_path)?;
+    let set = build_plugin_set(plugin_specs, installation.as_ref())?;
     Ok(Rc::new(RefCell::new(PluginHost::new(set.as_ref()))))
 }
 
@@ -293,7 +292,12 @@ pub(super) fn cmd_draft<O: Write, E: Write>(
     args: &DraftArgs,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let mut opened = match open_trail(&args.trail, TrailMode::ReadOnly, &args.plugins) {
+    let mut opened = match open_trail(
+        &args.trail,
+        TrailMode::ReadOnly,
+        &args.plugins,
+        args.installation.as_deref(),
+    ) {
         Ok(o) => o,
         Err(msg) => return fail_err(streams.err, &msg),
     };
@@ -521,7 +525,12 @@ fn run_draft_file<O: Write, E: Write>(
     streams: &mut Streams<'_, O, E>,
     mode: TrailMode,
 ) -> io::Result<ExitCode> {
-    let mut opened = match open_trail(&args.trail, mode, &args.plugins) {
+    let mut opened = match open_trail(
+        &args.trail,
+        mode,
+        &args.plugins,
+        args.installation.as_deref(),
+    ) {
         Ok(o) => o,
         Err(msg) => return fail_err(streams.err, &msg),
     };

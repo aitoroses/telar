@@ -21,11 +21,12 @@ pub(super) struct ApplyArgs {
     trail: String,
     spec: Option<String>,
     inputs: String,
+    installation: Option<String>,
     plugins: Vec<PluginSpec>,
 }
 
 pub(super) fn parse_apply_args(rest: &[String]) -> Result<ApplyArgs, String> {
-    let (mut trail, mut spec, mut inputs) = (None, None, None);
+    let (mut trail, mut spec, mut inputs, mut installation) = (None, None, None, None);
     let mut parser = PluginArgParser::default();
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
@@ -33,6 +34,10 @@ pub(super) fn parse_apply_args(rest: &[String]) -> Result<ApplyArgs, String> {
             "--plugin" => parser.start_plugin(req_flag_val(&mut iter, "--plugin")?)?,
             "--exec" => parser.set_exec(req_flag_val(&mut iter, "--exec")?)?,
             "--arg" => parser.push_arg(req_flag_val(&mut iter, "--arg")?)?,
+            "--installation" => {
+                parser.finish_active()?;
+                installation = Some(req_flag_val(&mut iter, "--installation")?.to_owned());
+            }
             "--trail" => {
                 parser.finish_active()?;
                 trail = Some(req_flag_val(&mut iter, "--trail")?.to_owned());
@@ -57,6 +62,7 @@ pub(super) fn parse_apply_args(rest: &[String]) -> Result<ApplyArgs, String> {
         trail: trail.ok_or_else(|| String::from("apply requires --trail <db>"))?,
         spec,
         inputs: inputs.ok_or_else(|| String::from("apply requires <inputs.json | ->"))?,
+        installation,
         plugins,
     })
 }
@@ -69,9 +75,10 @@ pub(super) fn cmd_apply<O: Write, E: Write>(
         Ok(inputs) => inputs,
         Err(msg) => return fail_err(streams.err, &msg),
     };
+    let inst = args.installation.as_deref();
     let opened = args.spec.as_ref().map_or_else(
-        || open_trail(&args.trail, TrailMode::ReadWrite, &args.plugins),
-        |spec| install_trail(&args.trail, spec, &args.plugins),
+        || open_trail(&args.trail, TrailMode::ReadWrite, &args.plugins, inst),
+        |spec| install_trail(&args.trail, spec, &args.plugins, inst),
     );
     let mut opened = match opened {
         Ok(o) => o,
@@ -186,6 +193,7 @@ fn install_trail(
     trail_path: &str,
     spec_path: &str,
     plugin_specs: &[PluginSpec],
+    installation_path: Option<&str>,
 ) -> Result<OpenedTrail, String> {
     let spec = read_spec(spec_path)?;
     let (files, rel) = grant_for_path(trail_path)?;
@@ -202,7 +210,7 @@ fn install_trail(
             "TRAIL_EXISTS: {trail_path} already holds a spec; drop --spec to apply to it"
         ));
     }
-    let plugins = plugin_host(plugin_specs)?;
+    let plugins = plugin_host(plugin_specs, installation_path)?;
     let gate = match spec.cases().hooks().send.clone() {
         None => None,
         Some(hook) => {
