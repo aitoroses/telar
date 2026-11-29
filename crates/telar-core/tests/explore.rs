@@ -10,13 +10,14 @@ mod tests {
     use std::sync::OnceLock;
     use std::{panic, thread};
     use telar_core::case::{
-        CasePhase, CaseSnapshot, DebtSubject, DebtSubject::State, Engine, EngineError, OpenDebt,
-        ReceiptKind, RoleAvailability, SendMessageRequest, replay_from_store,
+        Admission, Candidate, CasePhase, CaseSnapshot, DebtSubject, DebtSubject::State, Engine,
+        EngineError, MessageMove, OpenDebt, ReceiptKind, RoleAvailability, SendMessageRequest,
+        replay_from_store,
     };
     use telar_core::protocol::{
         BoundKey, CaseId, DataMap, ExactJson, FactId, InstallationSpec, MessageKindName,
         NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StoredInstallationSpec,
-        ValidatorRegistry,
+        ValidatorRegistry, validate_data_map,
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatRecord, ViewKind};
     use telar_core::trail::{
@@ -66,6 +67,9 @@ mod tests {
     const BLIND_REACHED: &[&str] = &[
         "blind case answered by its case seat",
         "blind case refused another seat",
+        "listed send moved",
+        "locked send refused",
+        "conjoined variant refused",
     ];
     const START: i64 = 100;
     const WITHIN: i64 = 10;
@@ -171,7 +175,12 @@ mod tests {
         (Who::Owner, &[("_tag", "Close")]),
         (Who::Reader, &[("_tag", "Close")]),
         (Who::Lead, &[("_tag", "Escalate"), ("area", "alpha")]),
+        (Who::Cos, HOLD),
+        (Who::Cos, LEFT),
+        (Who::Cos, RIGHT),
     ];
+    const LEFT: Payload = &[("_tag", "Left")];
+    const RIGHT: Payload = &[("_tag", "Right")];
     type Placed = (usize, Who, Payload);
     const ACK_NESTING: &[Placed] = &[
         (0, Who::Cos, &[("_tag", "Order"), ("project", "alpha")]),
@@ -323,6 +332,21 @@ mod tests {
         steps.extend([waive, abandon]);
     }
 
+    fn moves_spec(spec: &mut Value) {
+        let empty = json!({"kind": "struct", "fields": {}});
+        let variants = &mut spec["schemas"]["talk-ans"]["variants"];
+        variants["Left"] = empty.clone();
+        variants["Right"] = empty;
+        let cos = |tag: &str| json!({"kind": "answer", "roles": ["cos"], "shape": "talk-ans", "variants": [tag]});
+        let conjoined = json!({"name": "conjoined", "from": "talking", "to": "closing", "then": [],
+            "needs": [cos("Left"), cos("Right")]});
+        let nudge = json!({"name": "nudge", "from": "talking", "to": "talking", "then": [],
+            "bound": {"ref": "exchanges"},
+            "needs": [{"kind": "message", "messageKind": "ask-brief", "fromRoles": ["cos"]}]});
+        let steps = spec["protocols"]["conv"]["steps"].as_array_mut().unwrap();
+        steps.extend([conjoined, nudge]);
+    }
+
     fn admitted(profile: Profile) -> InstallationSpec {
         static BASE: OnceLock<InstallationSpec> = OnceLock::new();
         static ACKS: OnceLock<InstallationSpec> = OnceLock::new();
@@ -344,6 +368,7 @@ mod tests {
             }
             if profile == Profile::Blind {
                 spec["protocols"]["conv"]["roleViews"] = json!({"owner": {"view": "blind"}});
+                moves_spec(&mut spec);
             }
             let stored = StoredInstallationSpec::from_json_str(&spec.to_string());
             stored.unwrap().admit().unwrap()
@@ -486,7 +511,7 @@ mod tests {
                 ],
             ),
             Profile::Acks => (ACK_ANSWERS, 1, ack_ops(w)),
-            Profile::Blind => (BLIND_ANSWERS, 1, Vec::new()),
+            Profile::Blind => (BLIND_ANSWERS, 1, vec![Op::Send]),
         };
         for i in 0..cases {
             out.extend(answers.iter().map(|(who, p)| Op::Answer(i, *who, p)));
@@ -1017,6 +1042,7 @@ mod tests {
         available: BTreeMap<RoleName, bool>,
         debts: Vec<Vec<OpenDebt>>,
         seat_debts: BTreeMap<SeatId, Vec<OpenDebt>>,
+        moves: Vec<MessageMove>,
         bound_owner: Vec<(CaseId, Who)>,
         held: BTreeSet<(CaseId, BoundKey)>,
         ledger: Vec<Msg>,
@@ -1073,6 +1099,8 @@ mod tests {
                     .keys()
                     .map(|s| (s.clone(), eng.seat_debts(s)))
                     .collect(),
+                moves: (eng.snapshots().keys().next())
+                    .map_or_else(Vec::new, |root| eng.message_moves(root)),
                 bound_owner,
             }
         }
@@ -1430,6 +1458,155 @@ mod tests {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Fit {
+        Own,
+        NoShape,
+        Misfit,
+    }
+
+    type Judged = Option<(CaseId, Result<Admission, EngineError>, Fit)>;
+
+    fn fit(w: &World, (case, seat): (&CaseId, &SeatId), p: Payload) -> Fit {
+        let eng = &w.eng;
+        let debts = eng.debts(case);
+        if debts.iter().any(|d| d.shape().is_bound_resolution()) {
+            return if p == HOLD || p == ABORT {
+                Fit::Own
+            } else {
+                Fit::NoShape
+            };
+        }
+        let (Some(snap), Some(rec)) = (eng.snapshot(case), eng.seats().get(seat)) else {
+            return Fit::NoShape;
+        };
+        let spec = eng.cases_spec();
+        let key = (snap.state().clone(), rec.role().clone());
+        let proto = spec.protocols().get(snap.protocol());
+        let Some(info) = proto.and_then(|p| p.role_answer_shapes.get(&key)) else {
+            return Fit::NoShape;
+        };
+        let validators = ValidatorRegistry::new();
+        let errs = validate_data_map(info.shape(), &payload(p), spec.schemas(), &validators);
+        if errs.is_empty() {
+            Fit::Own
+        } else {
+            Fit::Misfit
+        }
+    }
+
+    fn judge(w: &World, op: Op) -> Judged {
+        let (case, seat, candidate, fits) = match op {
+            Op::Answer(i, who, p) => {
+                let tag = p.iter().find(|(k, _)| *k == "_tag");
+                let variant = tag.map(|(_, v)| (*v).to_owned());
+                let (case, seat) = (w.case(i), w.seat(who).clone());
+                let fits = fit(w, (&case, &seat), p);
+                (case, seat, Candidate::Answer { variant }, fits)
+            }
+            Op::Send => {
+                let kind = brief();
+                let seat = w.seat(Who::Cos).clone();
+                (w.case(0), seat, Candidate::Message { kind }, Fit::Own)
+            }
+            Op::Start(_)
+            | Op::Cancel(_)
+            | Op::Owner(_)
+            | Op::Receipt(..)
+            | Op::Wait
+            | Op::Tick(_)
+            | Op::Bind => return None,
+        };
+        let admission = w.eng.admission((&case, &seat), &candidate);
+        Some((case, admission, fits))
+    }
+
+    fn listed(before: &Before, w: &World, op: Op) -> bool {
+        match op {
+            Op::Send => (before.moves.iter())
+                .any(|m| m.seat_id() == w.seat(Who::Cos) && m.message_kind() == &brief()),
+            Op::Start(_)
+            | Op::Answer(..)
+            | Op::Cancel(_)
+            | Op::Owner(_)
+            | Op::Receipt(..)
+            | Op::Wait
+            | Op::Tick(_)
+            | Op::Bind => attempted(before, w, op).is_some(),
+        }
+    }
+
+    fn moved(case: &CaseId, res: &Called) -> bool {
+        let (Ok(entries) | Err(EngineError::BoundReached { entries, .. })) = res else {
+            return false;
+        };
+        entries.iter().any(|e| {
+            let fact = e.fact();
+            let moving = matches!(
+                fact,
+                Fact::StepTaken { .. }
+                    | Fact::BoundLimitReached { .. }
+                    | Fact::BoundResolved { .. }
+            );
+            moving && fact.case_id() == Some(case)
+        })
+    }
+
+    fn check_moves(
+        before: &Before,
+        w: &World,
+        (op, judged): (Op, &Judged),
+        res: &Called,
+        path: &[Op],
+    ) {
+        if before.ledger.iter().any(|m| m.due(before.now)) {
+            return;
+        }
+        let Some((case, admission, fits)) = judged else {
+            return;
+        };
+        if *fits == Fit::Misfit {
+            return;
+        }
+        let (shown, moves) = (listed(before, w, op), moved(case, res));
+        let admits = admission.as_ref().is_ok_and(Admission::moves);
+        let codes = (admission.as_ref().err(), res.as_ref().err());
+        let code = |e: Option<&EngineError>| e.map(EngineError::code);
+        let agree = *fits == Fit::NoShape
+            || code(codes.0) == code(codes.1)
+            || codes.0.is_none()
+            || codes.1.is_none();
+        if shown != moves || admits != moves || !agree {
+            let d = format!("listed {shown}, admitted {admission:?}, called {res:?}");
+            violated("listed moves are the moves submission takes", &d, path);
+        }
+    }
+
+    fn moves_labels(before: &Before, w: &World, op: Op, res: &Called) -> Vec<&'static str> {
+        let shown = listed(before, w, op);
+        let code = res.as_ref().err().map(EngineError::code);
+        let locked =
+            matches!(res, Err(EngineError::BoundReached { entries, .. }) if entries.is_empty());
+        let answered = |payload| matches!(op, Op::Answer(_, _, p) if p == payload);
+        [
+            (
+                shown && matches!(op, Op::Send) && res.is_ok(),
+                "listed send moved",
+            ),
+            (
+                !shown && matches!(op, Op::Send) && locked,
+                "locked send refused",
+            ),
+            (
+                !shown && (answered(LEFT) || answered(RIGHT)) && code == Some("UNSATISFIED_NEED"),
+                "conjoined variant refused",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(hit, label)| hit.then_some(label))
+        .collect()
+    }
+
     fn check_call(before: &Before, w: &World, op: Op, res: &Called, path: &[Op]) {
         let after = w.eng.store().read_all().unwrap();
         if w.profile != Profile::Base {
@@ -1683,17 +1860,20 @@ mod tests {
         let before = Before::of(&w);
         let mut found = Vec::new();
         for op in ops(&w) {
+            let judged = judge(&w, op);
             let res = apply(&mut w, op);
             let mut trail = path.to_vec();
             trail.push(op);
             let waited = matches!(op, Op::Wait);
             if !waited {
                 check_call(&before, &w, op, &res, &trail);
+                check_moves(&before, &w, (op, &judged), &res, &trail);
             }
             let labels = [
                 call_labels(&before, op, &res),
                 receipt_labels(&before, &w, op, &res),
                 payable_labels(&before, &w, op, &res),
+                moves_labels(&before, &w, op, &res),
                 restaged_labels(&before, &w),
             ]
             .concat();
@@ -1815,7 +1995,13 @@ mod tests {
 
     #[test]
     fn every_blind_sequence_keeps_the_engine_promises() {
-        assert_reached(&explore(Profile::Blind, SHALLOW), BLIND_REACHED);
+        let shallow = BLIND_REACHED
+            .iter()
+            .filter(|l| **l != "locked send refused");
+        assert_reached(
+            &explore(Profile::Blind, SHALLOW),
+            &shallow.copied().collect::<Vec<_>>(),
+        );
     }
 
     #[test]
