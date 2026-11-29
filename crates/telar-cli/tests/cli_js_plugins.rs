@@ -4,6 +4,7 @@ mod tests {
     use predicates::str::contains;
     use serde_json::{Value, json};
     use std::fs;
+    use std::path::Path;
     use telar_core::protocol::sha256_bytes_hex;
     use telar_scratch::scratch;
 
@@ -62,7 +63,7 @@ export function call(frame) {
     }
 
     fn assert_locked_execution(
-        dir: &std::path::Path,
+        dir: &Path,
         telar: &impl Fn() -> Command,
         run: &impl Fn() -> Command,
     ) {

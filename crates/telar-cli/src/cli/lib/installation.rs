@@ -39,6 +39,7 @@ struct LockedImport {
 }
 
 type InstallationPlugin = (Namespace, Arc<JsFactory>);
+type VerifiedInstallation = (String, VerifiedModule);
 
 pub(super) fn load_installation() -> Result<Option<InstallationPlugin>, Refusal> {
     let Some((source, module)) = verified_installation()? else {
@@ -49,7 +50,7 @@ pub(super) fn load_installation() -> Result<Option<InstallationPlugin>, Refusal>
         .map_err(installation_error)
 }
 
-pub(super) fn verified_installation() -> Result<Option<(String, VerifiedModule)>, Refusal> {
+pub(super) fn verified_installation() -> Result<Option<VerifiedInstallation>, Refusal> {
     let (files, config_path) = grant_for_path(CONFIG).map_err(installation_error)?;
     let config = match files.read_to_string(&config_path) {
         Ok(config) => config,
