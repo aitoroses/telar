@@ -65,7 +65,7 @@ export default score.config({ name });
             .arg("check")
             .assert()
             .failure()
-            .stderr(contains("CONFIG_TYPES"));
+            .stderr(contains("Type 'number' is not assignable to type 'string'"));
         assert_eq!(fs::read_to_string(dir.join("telar.lock")).unwrap(), lock);
     }
 }

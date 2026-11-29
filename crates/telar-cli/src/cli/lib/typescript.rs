@@ -6,10 +6,11 @@ use oxc::span::SourceType;
 use oxc::transformer::{TransformOptions, Transformer};
 use std::path::Path;
 use std::sync::Arc;
+use tsrs_compiler::diagnosticwriter::{FormattingOptions, write_format_diagnostic};
 use tsrs_compiler::{
     Context, ProgramOptions, get_diagnostics_of_any_program, new_compiler_host, new_program,
 };
-use tsrs_core::tspath::Path as TsPath;
+use tsrs_core::tspath::{ComparePathsOptions, Path as TsPath};
 use tsrs_vfs::{bundled, vfstest};
 
 pub(super) const TS_CONFIG: &str = r#"{
@@ -55,11 +56,17 @@ pub(super) fn check_types(
         &mut |ctx, file| program.get_semantic_diagnostics(ctx, file),
     );
     if let Some(error) = errors.first() {
-        let mut message = error.message_text().to_owned();
-        for (index, arg) in error.message_args().iter().enumerate() {
-            message = message.replace(&format!("{{{index}}}"), arg);
-        }
-        return Err(format!("CONFIG_TYPES: TS{} {message}", error.code()));
+        let format = FormattingOptions {
+            compare_paths_options: ComparePathsOptions {
+                use_case_sensitive_file_names: true,
+                current_directory: project.to_owned(),
+            },
+            new_line: String::from("\n"),
+        };
+        let mut message = Vec::new();
+        write_format_diagnostic(&mut message, *error, &format);
+        let rendered = String::from_utf8_lossy(&message);
+        return Err(format!("CONFIG_TYPES: {}", rendered.trim_end()));
     }
     Ok(())
 }
