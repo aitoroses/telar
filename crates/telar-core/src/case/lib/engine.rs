@@ -1437,7 +1437,7 @@ pub(super) fn opened_fact(
 ) -> Fact {
     let case_id = CaseId::from_counter(staged.next_case);
     staged.next_case = staged.next_case.saturating_add(1);
-    let args = (staged.recorded_opens.pop_front()).unwrap_or(HookArgs::NoOrigin);
+    let args = (staged.recorded_opens.pop_front()).unwrap_or(HookArgs::WithOrigin);
     let links_bounds = cases
         .protocols()
         .get(&protocol)
