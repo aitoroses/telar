@@ -432,8 +432,14 @@ pub(super) enum BoundRule {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeliveryRule {
-    Tracked,
+    Tracked(HookArgs),
     PreT6a,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HookArgs {
+    NoOrigin,
+    WithOrigin,
 }
 
 impl CaseRecord {

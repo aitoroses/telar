@@ -11,7 +11,9 @@ use super::engine_ops::{
     stage_answer_step, stage_bound_answer, stage_direct_message,
 };
 use super::queries::ack_debt;
-use super::{CaseSnapshot, CaseTable, ReplayError, WorldReducer, proto_for, recorded_answers};
+use super::{
+    CaseSnapshot, CaseTable, HookArgs, ReplayError, WorldReducer, proto_for, recorded_answers,
+};
 use crate::protocol::{
     AckDecl, Attempt, CaseId, CasesHash, CasesSpec, DataMap, DurationMs, ExactJson, FactId,
     JsonInteger, MessageField, MissAction, MissArg, MissPolicy, NamespacedName, NonEmptyString,
@@ -705,7 +707,7 @@ fn recorded_input_with_engine_ids(
             data.clone(),
         );
         let at = (parent.clone(), scope.clone());
-        return opened_fact(&mut staged.next_case, writer.cases, open, at);
+        return opened_fact(staged, writer.cases, open, at);
     }
     if let Fact::SeatBound {
         role,
@@ -828,6 +830,20 @@ fn restage(
     done.map_err(|err| refused(err, kind, &staged.batch_id))
 }
 
+fn recorded_opens(batch: &[Entry]) -> VecDeque<HookArgs> {
+    let opens = batch.iter().filter_map(|entry| {
+        let Fact::CaseOpened { send_origin, .. } = entry.fact() else {
+            return None;
+        };
+        Some(if *send_origin {
+            HookArgs::WithOrigin
+        } else {
+            HookArgs::NoOrigin
+        })
+    });
+    opens.collect()
+}
+
 fn recorded_gate(spec: &CasesSpec, batch: &[Entry]) -> Option<HookGate> {
     let hook = spec.hooks().send.clone()?;
     let gate = Box::new(RecordedSendGate::from_batch(batch, hook.clone()));
@@ -863,6 +879,7 @@ pub(super) fn restage_batch(
         table: table.clone(),
         entries: Vec::new(),
         memo: recorded_answers(batch)?,
+        recorded_opens: recorded_opens(batch),
     };
     let mut writer = Stager {
         cases: spec,

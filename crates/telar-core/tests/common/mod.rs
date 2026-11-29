@@ -2,7 +2,7 @@ use telar_core::protocol::CasesHash;
 use telar_core::trail::{Entry, Seq, StoreError, StoredEntry, StoredSpecArtifact, TrailStore};
 use telar_core::world::TimestampMs;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct TestStore {
     artifacts: Vec<StoredSpecArtifact>,
     entries: Vec<StoredEntry>,

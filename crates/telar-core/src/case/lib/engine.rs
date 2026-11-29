@@ -10,8 +10,8 @@ use super::queries::{
 use super::reducer::has_open_children;
 use super::{
     AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome,
-    ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table, case_listens_for_check,
-    replay_entries, replay_from_store_with, validate_check_observation,
+    HookArgs, ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table,
+    case_listens_for_check, replay_entries, replay_from_store_with, validate_check_observation,
 };
 use crate::protocol::{
     BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FactId, FieldProblems,
@@ -32,7 +32,7 @@ use crate::world::{
 };
 use core::cell::RefCell;
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +253,7 @@ pub(super) struct StagedBatch {
     pub table: CaseTable,
     pub entries: Vec<Entry>,
     pub memo: Memo,
+    pub recorded_opens: VecDeque<HookArgs>,
 }
 
 struct NextStep {
@@ -524,12 +525,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         let mut staged = self.begin_batch()?;
         let case_id = CaseId::from_counter(staged.next_case);
         let open = (req.protocol, req.for_role, OpenOrigin::External, admitted);
-        let fact = opened_fact(
-            &mut staged.next_case,
-            &self.cases,
-            open,
-            (req.parent, req.scope),
-        );
+        let fact = opened_fact(&mut staged, &self.cases, open, (req.parent, req.scope));
         self.stage(&mut staged, "open", fact)?;
         let entries = self.commit_batch(staged)?;
         Ok(OpenedCase { case_id, entries })
@@ -840,6 +836,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             table: self.reducer.table().clone(),
             entries: Vec::new(),
             memo: Memo::new(),
+            recorded_opens: VecDeque::new(),
         }
     }
 
@@ -980,7 +977,7 @@ impl<'a> Stager<'a> {
         staged: &mut StagedBatch,
     ) -> Result<(), EngineError> {
         while let Some(effect) = staged.table.pending_effects.front().cloned() {
-            let (method, fact) = pending_effect_to_fact(effect, &mut staged.next_case, self.cases);
+            let (method, fact) = pending_effect_to_fact(effect, staged, self.cases);
             self.stage(staged, method, fact)?;
         }
         Ok(())
@@ -1323,7 +1320,7 @@ fn collect_cancel_rec(table: &CaseTable, case_id: &CaseId, out: &mut Vec<CaseId>
 
 fn pending_effect_to_fact(
     effect: PendingEffect,
-    next_case: &mut u64,
+    staged: &mut StagedBatch,
     cases: &CasesSpec,
 ) -> (&'static str, Fact) {
     match effect {
@@ -1341,9 +1338,9 @@ fn pending_effect_to_fact(
                 value,
             },
         ),
-        PendingEffect::OpenChild { .. } => open_child_effect_to_fact(effect, next_case, cases),
+        PendingEffect::OpenChild { .. } => open_child_effect_to_fact(effect, staged, cases),
         PendingEffect::OpenForMiss { .. } | PendingEffect::MissOpenRefused { .. } => {
-            miss_effect_to_fact(effect, next_case, cases)
+            miss_effect_to_fact(effect, staged, cases)
         }
         PendingEffect::EmitMessage {
             case_id,
@@ -1370,7 +1367,7 @@ fn pending_effect_to_fact(
 
 fn open_child_effect_to_fact(
     effect: PendingEffect,
-    next_case: &mut u64,
+    staged: &mut StagedBatch,
     cases: &CasesSpec,
 ) -> (&'static str, Fact) {
     if let PendingEffect::OpenChild {
@@ -1387,15 +1384,15 @@ fn open_child_effect_to_fact(
             parent_step,
         };
         let open = (protocol, Some(for_role), origin, data);
-        let fact = opened_fact(next_case, cases, open, (Some(parent_case_id), scope));
+        let fact = opened_fact(staged, cases, open, (Some(parent_case_id), scope));
         return ("effect:open-child", fact);
     }
-    pending_effect_to_fact(effect, next_case, cases)
+    pending_effect_to_fact(effect, staged, cases)
 }
 
 fn miss_effect_to_fact(
     effect: PendingEffect,
-    next_case: &mut u64,
+    staged: &mut StagedBatch,
     cases: &CasesSpec,
 ) -> (&'static str, Fact) {
     if let PendingEffect::MissOpenRefused {
@@ -1426,20 +1423,21 @@ fn miss_effect_to_fact(
     {
         let origin = OpenOrigin::AckMissed { message, attempt };
         let open = (protocol, Some(for_role), origin, data);
-        let fact = opened_fact(next_case, cases, open, (None, None));
+        let fact = opened_fact(staged, cases, open, (None, None));
         return ("effect:open-for-miss", fact);
     }
-    pending_effect_to_fact(effect, next_case, cases)
+    pending_effect_to_fact(effect, staged, cases)
 }
 
 pub(super) fn opened_fact(
-    next_case: &mut u64,
+    staged: &mut StagedBatch,
     cases: &CasesSpec,
     (protocol, for_role, origin, data): (ProtocolName, Option<RoleName>, OpenOrigin, DataMap),
     (parent, scope): (Option<CaseId>, Option<NonEmptyString>),
 ) -> Fact {
-    let case_id = CaseId::from_counter(*next_case);
-    *next_case = next_case.saturating_add(1);
+    let case_id = CaseId::from_counter(staged.next_case);
+    staged.next_case = staged.next_case.saturating_add(1);
+    let args = (staged.recorded_opens.pop_front()).unwrap_or(HookArgs::NoOrigin);
     let links_bounds = cases
         .protocols()
         .get(&protocol)
@@ -1452,6 +1450,7 @@ pub(super) fn opened_fact(
         scope,
         links_bounds,
         tracks_delivery: true,
+        send_origin: args == HookArgs::WithOrigin,
         origin,
         data,
     }

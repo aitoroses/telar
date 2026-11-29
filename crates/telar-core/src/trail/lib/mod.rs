@@ -492,6 +492,7 @@ pub enum Fact {
         data: DataMap,
         links_bounds: bool,
         tracks_delivery: bool,
+        send_origin: bool,
     },
     SeatBound {
         seat_id: SeatId,
@@ -797,15 +798,18 @@ fn write_case_opened(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
         data,
         links_bounds,
         tracks_delivery,
+        send_origin,
     } = fact
     else {
         return;
     };
-    if *links_bounds {
-        map.insert("links_bounds".to_owned(), ExactJson::Bool(true));
-    }
-    if *tracks_delivery {
-        map.insert("tracks_delivery".to_owned(), ExactJson::Bool(true));
+    let markers = [
+        ("links_bounds", links_bounds),
+        ("tracks_delivery", tracks_delivery),
+        ("send_origin", send_origin),
+    ];
+    for (name, _) in markers.into_iter().filter(|(_, on)| **on) {
+        map.insert(name.to_owned(), ExactJson::Bool(true));
     }
     map.insert(
         "case_id".to_owned(),
@@ -1079,6 +1083,7 @@ fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErr
             "data",
             "links_bounds",
             "tracks_delivery",
+            "send_origin",
         ],
         KIND,
     )?;
@@ -1099,6 +1104,7 @@ fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErr
     let data = req_data_map(obj, "data", KIND)?;
     let links_bounds = flag_true_when_present(obj, "links_bounds", KIND)?;
     let tracks_delivery = flag_true_when_present(obj, "tracks_delivery", KIND)?;
+    let send_origin = flag_true_when_present(obj, "send_origin", KIND)?;
     Ok(Fact::CaseOpened {
         case_id,
         protocol,
@@ -1109,6 +1115,7 @@ fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErr
         data,
         links_bounds,
         tracks_delivery,
+        send_origin,
     })
 }
 

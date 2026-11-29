@@ -11,8 +11,8 @@ use super::steps::{
 };
 use super::{
     AnswerEvidence, BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase,
-    CaseRecord, CaseSnapshot, CaseTable, DeliveryRule, ReplayError, join_display, proto_for,
-    require_pinned_case,
+    CaseRecord, CaseSnapshot, CaseTable, DeliveryRule, HookArgs, ReplayError, join_display,
+    proto_for, require_pinned_case,
 };
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ExactJson, FactId, JsonInteger, MessageKindName,
@@ -114,6 +114,7 @@ fn open_rules(
         case_id,
         links_bounds,
         tracks_delivery,
+        send_origin,
         ..
     } = fact
     else {
@@ -129,15 +130,18 @@ fn open_rules(
             });
         }
     };
-    let delivery_rule = match (*tracks_delivery, spec.hooks().send.is_some()) {
-        (true, _) => DeliveryRule::Tracked,
-        (false, false) => DeliveryRule::PreT6a,
-        (false, true) => {
-            return Err(ReplayError::InvalidDelivery {
-                case_id: case_id.as_str().to_owned(),
-                reason: String::from("a case pinning hooks.send must track delivery"),
-            });
+    let refuse = |reason: &str| ReplayError::InvalidDelivery {
+        case_id: case_id.as_str().to_owned(),
+        reason: reason.to_owned(),
+    };
+    let delivery_rule = match (*tracks_delivery, *send_origin, spec.hooks().send.is_some()) {
+        (true, false, _) => DeliveryRule::Tracked(HookArgs::NoOrigin),
+        (true, true, _) => DeliveryRule::Tracked(HookArgs::WithOrigin),
+        (false, false, false) => DeliveryRule::PreT6a,
+        (false, false, true) => {
+            return Err(refuse("a case pinning hooks.send must track delivery"));
         }
+        (false, true, _) => return Err(refuse("send_origin requires tracks_delivery")),
     };
     Ok((bound_rule, delivery_rule))
 }
