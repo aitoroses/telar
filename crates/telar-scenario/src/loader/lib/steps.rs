@@ -28,6 +28,7 @@ struct StepCtx<'a> {
     spec: Option<&'a InstallationSpec>,
     aliases: BTreeMap<String, Alias>,
     issues: &'a mut Vec<ValidationIssue>,
+    live: bool,
 }
 
 impl StepCtx<'_> {
@@ -36,6 +37,9 @@ impl StepCtx<'_> {
     }
 
     fn bind(&mut self, alias: &str, kind: Alias, path: &str) {
+        if self.live {
+            return;
+        }
         if alias.starts_with('$') {
             self.issue(path, "alias name must not start with $");
         } else if self.aliases.contains_key(alias) {
@@ -69,6 +73,9 @@ impl StepCtx<'_> {
 
     fn check_seat_alias(&mut self, obj: &Obj, key: &str, path: &str) -> Option<String> {
         let t = str_opt(obj, key)?;
+        if self.live {
+            return Some(format!("${t}"));
+        }
         if !self.is_seat_alias(t) {
             self.issue(&join(path, key), format!("unbound seat alias {t:?}"));
             return None;
@@ -78,6 +85,9 @@ impl StepCtx<'_> {
 
     fn check_message_alias(&mut self, obj: &Obj, key: &str, path: &str) -> Option<String> {
         let t = str_opt(obj, key)?;
+        if self.live {
+            return Some(format!("${t}"));
+        }
         if !self.is_message_alias(t) {
             self.issue(&join(path, key), format!("unbound message alias {t:?}"));
             return None;
@@ -331,7 +341,7 @@ impl StepCtx<'_> {
             "all" => Some(ScenarioSeatBinding::All),
             _ => None,
         };
-        let alias = str_opt(obj, "as")?.to_owned();
+        let alias = str_opt(obj, "as").unwrap_or_default().to_owned();
         self.bind(&alias, Alias::Seat, &join(path, "as"));
         let labels = self.parse_labels(obj, path);
         Some(ScenarioInput::BindSeat {
@@ -794,6 +804,9 @@ impl StepCtx<'_> {
 
     fn check_case_alias(&mut self, val: &ExactJson, path: &str) -> Option<String> {
         let text = val.as_str()?;
+        if self.live {
+            return Some(format!("${text}"));
+        }
         if self.case_proto(text).is_none() {
             self.issue(path, format!("unbound case alias {text:?}"));
             return None;
@@ -918,6 +931,7 @@ pub(super) fn parse_steps(
         spec,
         aliases: BTreeMap::new(),
         issues,
+        live: false,
     };
     let mut out = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
@@ -935,6 +949,35 @@ pub(super) fn parse_steps(
         .filter_map(|(k, v)| matches!(v, Alias::Case(_)).then_some(k))
         .collect();
     (out, case_aliases)
+}
+
+pub(super) fn parse_live_input(
+    raw: &ExactJson,
+    path: &str,
+) -> Result<ScenarioInput, Vec<ValidationIssue>> {
+    let mut issues = Vec::new();
+    let mut ctx = StepCtx {
+        spec: None,
+        aliases: BTreeMap::new(),
+        issues: &mut issues,
+        live: true,
+    };
+    let parsed = ctx.parse_input(raw, path);
+    let not_live = match &parsed {
+        Some(ScenarioInput::Extension { kind, .. }) => Some(format!("{kind} is not a live input")),
+        Some(ScenarioInput::Unsupported { kind }) => Some(format!("unsupported input {kind}")),
+        Some(_) | None => None,
+    };
+    if let Some(message) = not_live {
+        issues.push(ValidationIssue::new(&join(path, "kind"), message));
+    }
+    match parsed {
+        Some(input) if issues.is_empty() => Ok(input),
+        Some(_) | None if issues.is_empty() => {
+            Err(vec![ValidationIssue::new(path, "failed to decode input")])
+        }
+        Some(_) | None => Err(issues),
+    }
 }
 
 pub(super) fn extract_data_map(raw: Option<&ExactJson>) -> DataMap {
