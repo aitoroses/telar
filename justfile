@@ -53,6 +53,7 @@ hygiene:
     actionlint
     zizmor .github/workflows
     awk -f scripts/adr-status.awk docs/adr/*.md
+    scripts/just-recipes.sh "{{justfile()}}"
 
 map:
     #!/usr/bin/env bash

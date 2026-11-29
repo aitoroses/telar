@@ -1,0 +1,11 @@
+check
+fmt
+fmt-check
+formal
+formal-mutants
+hygiene
+lint
+map
+map-diff
+test
+watch
