@@ -2,9 +2,12 @@ use super::delivery::{AckStatus, RecordedMessage, queue_message_deliveries};
 use super::engine::{EngineError, HookGate, StagedBatch, Stager};
 use super::engine_ops::check_receipt_case_and_seat;
 use super::{CaseSnapshot, CaseTable, ReplayError, WorldReducer, recorded_answers};
-use crate::protocol::{AckDecl, CasesHash, CasesSpec, JsonInteger, MissAction, ValidatorRegistry};
+use crate::protocol::{
+    AckDecl, CasesHash, CasesSpec, JsonInteger, MissAction, NamespacedName, ValidatorRegistry,
+};
 use crate::trail::{
-    Entry, ExtensionObservation, ExtensionPoint, Fact, MissActionKind, Provenance, StoreError,
+    Entry, ExtensionObservation, ExtensionPoint, Fact, InputDigest, MissActionKind, Provenance,
+    StoreError,
 };
 use crate::world::{CheckEvaluator, GateError, SendGate, SendInput, SendVerdict, TimestampMs};
 use std::collections::{BTreeMap, VecDeque};
@@ -100,21 +103,63 @@ pub(super) fn apply_ack_missed(
     Ok(())
 }
 
-pub(super) struct RecordedSendGate(VecDeque<SendVerdict>);
+pub(super) struct RecordedSendGate(VecDeque<(InputDigest, SendVerdict)>);
 
-impl SendGate for RecordedSendGate {
-    fn decide(&mut self, _: &SendInput) -> Result<SendVerdict, GateError> {
-        Ok(self.0.pop_front().unwrap_or(SendVerdict::Allow))
+impl RecordedSendGate {
+    pub(super) fn from_batch(batch: &[Entry], hook: &NamespacedName) -> Result<Self, ReplayError> {
+        let queue = recorded_hooks(batch).map(|(name, obs)| {
+            recorded_verdict(name, obs, hook).map(|verdict| (obs.input_digest().clone(), verdict))
+        });
+        Ok(Self(queue.collect::<Result<_, _>>()?))
     }
 }
 
-fn recorded_hooks(batch: &[Entry]) -> impl Iterator<Item = &ExtensionObservation> {
+impl SendGate for RecordedSendGate {
+    fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
+        let failed = |message: String| GateError::Failed { message };
+        let digest = InputDigest::from_hook_args(&input.to_hook_args())
+            .map_err(|err| failed(err.to_string()))?;
+        let (recorded, verdict) = (self.0.pop_front())
+            .ok_or_else(|| failed(String::from("no recorded hook observation left to consume")))?;
+        (recorded == digest).then_some(verdict).ok_or_else(|| {
+            failed(String::from(
+                "hook input digest differs from the recorded one",
+            ))
+        })
+    }
+}
+
+fn recorded_hooks(
+    batch: &[Entry],
+) -> impl Iterator<Item = (&NamespacedName, &ExtensionObservation)> {
     batch.iter().filter_map(|entry| {
         let Fact::ExtensionObserved(obs) = entry.fact() else {
             return None;
         };
-        matches!(obs.point(), ExtensionPoint::Hook(_)).then_some(obs)
+        let ExtensionPoint::Hook(name) = obs.point() else {
+            return None;
+        };
+        Some((name, obs))
     })
+}
+
+fn recorded_verdict(
+    name: &NamespacedName,
+    obs: &ExtensionObservation,
+    hook: &NamespacedName,
+) -> Result<SendVerdict, ReplayError> {
+    let invalid = |reason: String| ReplayError::InvalidDelivery {
+        case_id: String::new(),
+        reason,
+    };
+    if name != hook {
+        return Err(invalid(format!(
+            "unexpected send hook observation for {name}"
+        )));
+    }
+    let wire = (obs.extensions().and_then(|ext| ext.entries().get(hook)))
+        .ok_or_else(|| invalid(format!("hook observation missing verdict for {hook}")))?;
+    SendVerdict::from_wire_value(wire).map_err(|err| invalid(err.to_string()))
 }
 
 pub(super) fn open_clock_batch(
@@ -213,19 +258,24 @@ fn restage(
         batch.first().map(Entry::fact),
         Some(Fact::ClockAdvanced { .. })
     );
-    if clock {
+    let opened = if clock {
         open_clock_batch(writer, staged)
     } else {
         open_batch(writer, staged)
-    }
-    .map_err(refused)?;
+    };
     if let Some(err) = batch_error(staged, batch) {
         return Err(err);
     }
+    let kind = if clock {
+        "clock-advanced"
+    } else {
+        "ack-missed"
+    };
+    opened.map_err(|err| refused(err, kind))?;
     let read = batch.get(staged.entries.len()).map(Entry::fact);
     let read = read.filter(|fact| !clock && matches!(fact, Fact::MessageRead { .. }));
     if let Some(fact) = read {
-        stage_record_read(writer, staged, fact).map_err(refused)?;
+        stage_record_read(writer, staged, fact).map_err(|err| refused(err, "message-read"))?;
     }
     if (clock || read.is_some()) && batch.len() > staged.entries.len() {
         return Err(ReplayError::UnjustifiedAckFact {
@@ -234,6 +284,14 @@ fn restage(
         });
     }
     Ok(())
+}
+
+fn recorded_gate(spec: &CasesSpec, batch: &[Entry]) -> Result<Option<HookGate>, ReplayError> {
+    let Some(hook) = spec.hooks().send.clone() else {
+        return Ok(None);
+    };
+    let gate = Box::new(RecordedSendGate::from_batch(batch, &hook)?);
+    Ok(Some(HookGate { hook, gate }))
 }
 
 type Restaged = Option<(CaseTable, usize)>;
@@ -257,16 +315,7 @@ pub(super) fn restage_batch(
     let Some(spec) = artifacts.get(first.spec_version()) else {
         return Ok(None);
     };
-    let verdicts = recorded_hooks(batch).filter_map(|obs| {
-        let ExtensionPoint::Hook(hook) = obs.point() else {
-            return None;
-        };
-        SendVerdict::from_wire_value(obs.extensions()?.entries().get(hook)?).ok()
-    });
-    let mut gate = spec.hooks().send.clone().map(|hook| HookGate {
-        hook,
-        gate: Box::new(RecordedSendGate(verdicts.collect())),
-    });
+    let mut gate = recorded_gate(spec, batch)?;
     let mut staged = StagedBatch {
         batch_id: first.batch_id().clone(),
         at: first.at(),
@@ -274,7 +323,7 @@ pub(super) fn restage_batch(
         next_fact: 0,
         next_hook_step: recorded_hooks(batch)
             .next()
-            .map_or(0, |o| o.step_index().as_u64()),
+            .map_or(0, |(_, obs)| obs.step_index().as_u64()),
         table: table.clone(),
         entries: Vec::new(),
         memo: recorded_answers(batch)?,
@@ -290,12 +339,17 @@ pub(super) fn restage_batch(
     Ok(Some((staged.table, staged.entries.len())))
 }
 
-fn refused(err: EngineError) -> ReplayError {
+fn refused(err: EngineError, kind: &str) -> ReplayError {
     if let EngineError::Replay(inner) = err {
         inner
+    } else if matches!(err, EngineError::Gate(_) | EngineError::SendGate { .. }) {
+        ReplayError::InvalidDelivery {
+            case_id: String::new(),
+            reason: err.to_string(),
+        }
     } else {
         ReplayError::UnjustifiedAckFact {
-            kind: String::from("message-read"),
+            kind: kind.to_owned(),
             reason: err.to_string(),
         }
     }
