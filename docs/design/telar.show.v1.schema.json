@@ -25,15 +25,16 @@
       }
     },
     "debt": {
-      "description": "An open debt. seatLabel names the label a seat must hold to pay it. message names the message an ack debt answers. boundReached names the step whose bound was reached.",
+      "description": "An open debt. waiting is true when the case waits on this role alone (no other role, pending observed check, open child on an outgoing step, or other role's receipt deadline can move it) or when the debt is an open answer-ack receipt. seatLabel names the label a seat must hold to pay it. message names the message an ack debt answers. boundReached names the step whose bound was reached.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["case", "role", "shape", "variants"],
+      "required": ["case", "role", "shape", "variants", "waiting"],
       "properties": {
         "case": {"$ref": "#/$defs/id"},
         "role": {"$ref": "#/$defs/id"},
         "shape": {"$ref": "#/$defs/id"},
         "variants": {"type": ["array", "null"], "items": {"$ref": "#/$defs/id"}},
+        "waiting": {"type": "boolean"},
         "seatLabel": {"$ref": "#/$defs/seatLabel"},
         "message": {"$ref": "#/$defs/id"},
         "boundReached": {"$ref": "#/$defs/id"}

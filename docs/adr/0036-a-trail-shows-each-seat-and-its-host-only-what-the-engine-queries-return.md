@@ -19,6 +19,7 @@ A seat run by an agent, and the host that seats it, need to see a live trail: wh
 5. **The table records reads per seat.** `stage_record_read` marks the reading seat on the message, so live and replayed tables agree. No new fact is added, and old trails replay unchanged.
 6. **`read` finds the message's case in the seat's own messages and lets `record_read` decide.** A message never sent to the seat is refused as `UNKNOWN_MESSAGE`. Every other refusal is the engine's.
 7. **`show` and `read` take `--plugin` like `draft`.** A spec with a send hook needs its plugin to open the trail, and a read can cascade into a delivery.
+8. **Waiting debt (2026-11-29).** Each debt carries `waiting` (`true` or `false`), computed by the engine. A state debt is `waiting: true` when the case waits on that role alone: either the role holds the case's pending bound, or no other role (by answer or direct message), pending observed check, open child on an outgoing final or child-need step, or open receipt deadline for another role can move the case. An open answer-ack receipt debt is `waiting: true`, because only its addressed role can answer it.
 
 ## Consequences
 

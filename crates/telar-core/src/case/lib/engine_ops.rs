@@ -143,6 +143,7 @@ pub(super) fn answer_debts(spec: &CasesSpec, rec: &CaseRecord, case_id: &CaseId)
                 limit: pb.limit,
             }),
             subject: DebtSubject::State,
+            waiting: false,
         }];
     }
     let Some(proto) = spec.protocols().get(rec.snapshot.protocol()) else {
@@ -164,6 +165,7 @@ pub(super) fn answer_debts(spec: &CasesSpec, rec: &CaseRecord, case_id: &CaseId)
                 seat_label: None,
                 reason: None,
                 subject: DebtSubject::State,
+                waiting: false,
             })
         })
         .collect()
