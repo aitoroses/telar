@@ -149,6 +149,62 @@ pub enum TypeSchemaKind {
     Ref(SchemaName),
 }
 
+fn described(kind: TypeSchemaKind, text: &'static str) -> TypeSchema {
+    TypeSchema::with_annotations(
+        kind,
+        TypeAnnotations {
+            description: Some(NonEmptyString::fallback_non_empty(text, text)),
+            ..TypeAnnotations::default()
+        },
+    )
+}
+
+#[must_use]
+pub fn builtin_ack_schema() -> TypeSchema {
+    let empty = |text| {
+        described(
+            TypeSchemaKind::Struct {
+                fields: BTreeMap::new(),
+                validator: None,
+            },
+            text,
+        )
+    };
+    let reason = FieldSchema {
+        schema: described(
+            TypeSchemaKind::String {
+                brand: None,
+                non_empty: true,
+                max_length: None,
+                validator: None,
+            },
+            "Why the message cannot be acted on.",
+        ),
+        optional: false,
+    };
+    let cannot = described(
+        TypeSchemaKind::Struct {
+            fields: BTreeMap::from([(String::from("reason"), reason)]),
+            validator: None,
+        },
+        "The message was read and cannot be acted on.",
+    );
+    TypeSchema::new(TypeSchemaKind::Union {
+        tag: String::from("_tag"),
+        variants: BTreeMap::from([
+            (
+                String::from("Understood"),
+                empty("The message was read and understood."),
+            ),
+            (
+                String::from("WillDo"),
+                empty("The message was read and will be acted on."),
+            ),
+            (String::from("Cannot"), cannot),
+        ]),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValueError {
     pub path: String,

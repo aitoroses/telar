@@ -1,4 +1,5 @@
 mod admit;
+mod admit_acks;
 mod admit_computed;
 mod admit_verify;
 mod admit_wire;
@@ -34,16 +35,17 @@ pub use self::json_schema::{
 pub use self::problems::{FieldProblem, FieldProblems, JsonPointer, NonEmptyVec, ProblemCode};
 pub use self::schema::{
     Audience, DataMap, FieldSchema, LiteralValue, MaxLength, TypeAnnotations, TypeSchema,
-    TypeSchemaKind, ValidatorRegistry, ValueError, ValueValidator, check_value_problems,
-    data_map_to_value, validate_data_map, validate_value,
+    TypeSchemaKind, ValidatorRegistry, ValueError, ValueValidator, builtin_ack_schema,
+    check_value_problems, data_map_to_value, validate_data_map, validate_value,
 };
 pub use self::spec::{
     AckDecl, ActionDecl, AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundByField,
     BoundKey, BoundLimit, BoundSpec, CasesSpec, CheckDecl, ChildFilter, ChildrenCondition,
-    ClassDecl, DelegationDecl, EffectSpec, EffortLevel, EngineManagedFieldPolicy,
+    ClassDecl, DelegationDecl, DurationMs, EffectSpec, EffortLevel, EngineManagedFieldPolicy,
     FallbackSeatBinding, FinalStateName, HooksDecl, InstallationSpec, ManagedFieldSource,
-    MessageDecl, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
-    RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, SpecVersion, StepBound, StepSpec,
-    StoredInstallationSpec, ViewKind, ViewPolicy,
+    MessageDecl, MessageField, MissAction, MissArg, MissPolicy, NeedSpec, ProtocolSpec,
+    RecordDataSource, RecordMode, RoleAnswerShapeMap, RosterSpec, SeatBinding, SpecProblem,
+    SpecProblemKind, SpecVersion, StepBound, StepSpec, StoredInstallationSpec, ViewKind,
+    ViewPolicy,
 };
 pub use self::template::ParsedTemplate;

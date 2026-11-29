@@ -54,6 +54,7 @@ pub(super) fn verify_semantics(
         ));
     }
     verify_classes_and_checks(cases, problems);
+    super::admit_acks::verify_acks(cases, problems);
     let templates = verify_actions_and_messages(cases, problems);
     let mut admitted = BTreeMap::new();
     for (pname, proto) in cases.protocols() {
@@ -72,6 +73,7 @@ pub(super) fn verify_semantics(
 }
 
 pub(super) fn verify_new_installation_rules(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
+    super::admit_acks::verify_new_installation_acks(cases, problems);
     for (pname, proto) in cases.protocols() {
         for (ri, remedy) in proto.steps.iter().enumerate() {
             let mut found = Vec::new();
@@ -758,7 +760,7 @@ fn check_schema_exists(
 }
 
 type AnsRef<'a> = (&'a SchemaName, Option<&'a [String]>);
-type FieldMap = BTreeMap<String, FieldSchema>;
+pub(super) type FieldMap = BTreeMap<String, FieldSchema>;
 type ArgMap = BTreeMap<String, ArgValue>;
 type RoleAccMap = BTreeMap<(StateName, RoleName), RoleShapeAcc>;
 type PinnedClassMap<'a> = BTreeMap<&'a str, BTreeSet<&'a ClassName>>;
@@ -818,22 +820,22 @@ impl<'a> StepCtx<'a> {
     }
 }
 
-struct Verifier<'a, 'b> {
-    cases: &'a CasesSpec,
+pub(super) struct Verifier<'a, 'b> {
+    pub(super) cases: &'a CasesSpec,
     problems: &'b mut Vec<SpecProblem>,
 }
 
 impl<'a, 'b> Verifier<'a, 'b> {
-    const fn new(cases: &'a CasesSpec, problems: &'b mut Vec<SpecProblem>) -> Self {
+    pub(super) const fn new(cases: &'a CasesSpec, problems: &'b mut Vec<SpecProblem>) -> Self {
         Self { cases, problems }
     }
     fn err(&mut self, p: &str, m: impl Into<String>, k: SpecProblemKind) {
         self.problems.push(SpecProblem::new(p, m, k));
     }
-    fn unknown(&mut self, p: &str, m: impl Into<String>) {
+    pub(super) fn unknown(&mut self, p: &str, m: impl Into<String>) {
         self.err(p, m, SpecProblemKind::UnknownReference);
     }
-    fn viol(&mut self, p: &str, m: impl Into<String>) {
+    pub(super) fn viol(&mut self, p: &str, m: impl Into<String>) {
         self.err(p, m, SpecProblemKind::SchemaViolation);
     }
     fn ambig(&mut self, p: &str, m: impl Into<String>) {
@@ -852,7 +854,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
     fn resolve_name(&self, name: &SchemaName) -> Option<&'a TypeSchema> {
         self.cases.schemas().get(name).and_then(|s| self.resolve(s))
     }
-    fn struct_fields(&self, name: &SchemaName) -> Option<&'a FieldMap> {
+    pub(super) fn struct_fields(&self, name: &SchemaName) -> Option<&'a FieldMap> {
         if let TypeSchemaKind::Struct { fields, .. } = &self.resolve_name(name)?.kind {
             Some(fields)
         } else {

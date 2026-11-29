@@ -9,7 +9,8 @@ use super::jcs::{ExactJson, JsonInteger, parse_exact_json};
 use super::schema::{DataMap, TypeSchema};
 use super::template::ParsedTemplate;
 use core::fmt;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use core::num::NonZeroU64;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -170,34 +171,100 @@ pub struct ActionDecl {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AckDecl {
-    None,
-}
+pub struct DurationMs(NonZeroU64);
 
-impl<'de> Deserialize<'de> for AckDecl {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "lowercase")]
-        enum K {
-            None,
-        }
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct W {
-            kind: K,
-        }
-        let W { kind: K::None } = W::deserialize(deserializer)?;
-        Ok(Self::None)
+impl DurationMs {
+    #[must_use]
+    pub fn from_json_integer(value: JsonInteger) -> Option<Self> {
+        value.to_u64().and_then(NonZeroU64::new).map(Self)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MessageField {
+    Id,
+    Kind,
+    ToRole,
+    Case,
+}
+
+impl MessageField {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "id" => Some(Self::Id),
+            "kind" => Some(Self::Kind),
+            "toRole" => Some(Self::ToRole),
+            "case" => Some(Self::Case),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MissArg {
+    Message(MessageField),
+    Literal(ExactJson),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MissAction {
+    Redeliver,
+    Open {
+        protocol: ProtocolName,
+        for_role: RoleName,
+        data_map: BTreeMap<String, MissArg>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissPolicy(Vec<MissAction>);
+
+impl MissPolicy {
+    #[must_use]
+    pub fn new(actions: Vec<MissAction>) -> Option<Self> {
+        (!actions.is_empty()).then_some(Self(actions))
+    }
+
+    #[must_use]
+    pub fn actions(&self) -> &[MissAction] {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn action_for(&self, attempt: u32) -> Option<&MissAction> {
+        let index = usize::try_from(attempt.checked_sub(1)?).ok()?;
+        self.0.get(index)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AckDecl {
+    None,
+    Read {
+        within: DurationMs,
+        on_miss: MissPolicy,
+    },
+    Answer {
+        shape: SchemaName,
+        within: DurationMs,
+        on_miss: MissPolicy,
+    },
+}
+
+impl AckDecl {
+    pub const BUILTIN_SHAPE: &'static str = "ack";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageDecl {
-    #[serde(rename = "payload")]
     pub payload_schema: SchemaName,
     pub template: String,
-    #[serde(skip, default = "ParsedTemplate::uninitialized")]
     pub parsed_template: ParsedTemplate,
     pub ack: AckDecl,
 }
@@ -556,6 +623,7 @@ pub struct ProtocolSpec {
     pub role_answer_shapes: RoleAnswerShapeMap,
     pub deciding_states: BTreeSet<StateName>,
     pub linked_bounds: BTreeSet<BoundKey>,
+    pub acks: BTreeMap<MessageKindName, AckDecl>,
 }
 
 impl ProtocolSpec {
@@ -721,6 +789,16 @@ impl CasesSpec {
 
     pub fn from_canonical_json(raw: &str) -> Result<Self, Vec<SpecProblem>> {
         admit_cases_json(raw)
+    }
+
+    #[must_use]
+    pub fn effective_ack(&self, protocol: &ProtocolName, kind: &MessageKindName) -> &AckDecl {
+        static NO_ACK: AckDecl = AckDecl::None;
+        self.protocols
+            .get(protocol)
+            .and_then(|p| p.acks.get(kind))
+            .or_else(|| self.messages.get(kind).map(|m| &m.ack))
+            .unwrap_or(&NO_ACK)
     }
 
     #[must_use]
