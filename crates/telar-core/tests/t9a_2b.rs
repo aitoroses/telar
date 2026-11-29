@@ -80,6 +80,10 @@ mod tests {
     }
 
     fn spec_with(change: impl FnOnce(&mut Value)) -> InstallationSpec {
+        InstallationSpec::from_json(&raw_spec(change).to_string()).unwrap()
+    }
+
+    fn raw_spec(change: impl FnOnce(&mut Value)) -> Value {
         let redeliver = json!({"kind": "redeliver"});
         let field = json!({"schema": {"kind": "ref", "schema": "str"}});
         let tag = json!({"kind": "struct", "fields": {}});
@@ -123,7 +127,7 @@ mod tests {
         extend(&mut raw["messages"], &messages);
         extend(&mut raw["protocols"], &protocols);
         change(&mut raw);
-        InstallationSpec::from_json(&raw.to_string()).unwrap()
+        raw
     }
 
     struct Gate(Rc<RefCell<VecDeque<bool>>>);
@@ -390,6 +394,15 @@ mod tests {
             e[last].case_id = Some(String::from("c-000099"));
             reshape(&mut e[last], |p| p["case_id"] = json!("c-000099"));
         }));
+    }
+
+    #[test]
+    fn open_miss_case_id_aimed_at_an_enum_is_refused_at_admission() {
+        let narrow = json!({"kind": "enum", "values": ["c-000001"]});
+        let raw = raw_spec(|raw| raw["schemas"]["escalation"]["fields"]["case"]["schema"] = narrow);
+        let err = InstallationSpec::from_json(&raw.to_string()).unwrap_err();
+        let at = "messages.late.ack.onMiss[0].dataMap.case";
+        assert!(format!("{err:?}").contains(at), "{err:?}");
     }
 
     fn kinds(entries: &[Entry]) -> Vec<&'static str> {

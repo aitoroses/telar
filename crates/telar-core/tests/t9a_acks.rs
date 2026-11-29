@@ -225,6 +225,33 @@ mod tests {
     }
 
     #[test]
+    fn open_miss_engine_id_aimed_at_a_field_it_cannot_always_fit_is_refused() {
+        let id = format!("{OPEN_PATH}.dataMap.message");
+        let case = "protocols.work.acks.ask-brief.onMiss[0].dataMap.message";
+        let with = |schema: Value| {
+            let mut s = spec();
+            s["schemas"]["miss-data"]["fields"]["message"]["schema"] = schema;
+            admit(&s)
+        };
+        let longest = "f-18446744073709551615".len();
+        for narrow in [
+            json!({"kind": "enum", "values": ["f-000001", "c-000001"]}),
+            json!({"kind": "literal", "value": "c-000001"}),
+            json!({"kind": "string", "maxLength": longest - 1}),
+        ] {
+            let errs = with(narrow.clone()).unwrap_err();
+            for at in [id.as_str(), case] {
+                assert!(
+                    errs.iter().any(|e| e.path == at),
+                    "{narrow} at {at}: {errs:?}"
+                );
+            }
+        }
+        with(json!({"kind": "string", "maxLength": longest})).unwrap();
+        with(json!({"kind": "string", "nonEmpty": true})).unwrap();
+    }
+
+    #[test]
     fn within_is_read_from_the_exact_token() {
         let mut s = spec();
         s["messages"]["ask-brief"]["ack"]["within"] = json!("INTEGRAL");
