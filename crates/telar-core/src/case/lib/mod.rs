@@ -17,7 +17,7 @@ pub use self::engine::{
 };
 pub use self::queries::{DebtReason, DebtSubject, OpenDebt};
 
-use self::acks::{apply_ack_missed, restage_batch};
+use self::acks::{apply_ack_missed, apply_miss_open_refused, restage_batch};
 use self::computed::{
     BatchEvaluator, RecordedPlugins, Selector, recorded_answers, select_step, verify_check_method,
 };
@@ -804,6 +804,7 @@ fn touched_cases(table: &CaseTable, fact: &Fact) -> Vec<CaseId> {
         | Fact::MessageRead { .. }
         | Fact::MessageAcked { .. }
         | Fact::AckMissed { .. }
+        | Fact::AckMissOpenRefused { .. }
         | Fact::SeatBound { .. }
         | Fact::SeatClosed { .. }
         | Fact::RoleAvailabilityChanged { .. }
@@ -860,6 +861,7 @@ fn apply_fact_to_table(
             apply_delivery_fact(table, spec, fact)
         }
         Fact::AckMissed { .. } => apply_ack_missed(table, artifacts, (spec, seams.0), at, fact),
+        Fact::AckMissOpenRefused { .. } => apply_miss_open_refused(table, fact),
         Fact::ClockAdvanced { .. } | Fact::MessageRead { .. } | Fact::MessageAcked { .. } => {
             Err(unjustified_ack_fact(fact))
         }

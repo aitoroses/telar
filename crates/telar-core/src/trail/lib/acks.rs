@@ -1,6 +1,6 @@
 use super::codec::{Obj as Fields, encode_attempt, parse_attempt};
 use super::{Fact, FactId, TrailError, check_allowed_fields, malformed, req_str};
-use crate::protocol::{CaseId, ExactJson, JsonInteger, JsonNumber, RoleName};
+use crate::protocol::{CaseId, ExactJson, JsonInteger, JsonNumber, NonEmptyString, RoleName};
 use crate::seat::SeatId;
 use core::fmt::Display;
 use std::collections::BTreeMap;
@@ -61,6 +61,7 @@ pub(super) fn parse_ack_fact(kind: &str, obj: &Obj) -> Option<Result<Fact, Trail
             }),
         "message-acked" => parse_acked(obj),
         "ack-missed" => parse_missed(obj),
+        "ack-miss-open-refused" => parse_open_refused(obj),
         _ => return None,
     };
     Some(parsed)
@@ -110,6 +111,29 @@ fn parse_missed(obj: &Obj) -> Result<Fact, TrailError> {
     })
 }
 
+fn parse_open_refused(obj: &Obj) -> Result<Fact, TrailError> {
+    const KIND: &str = "ack-miss-open-refused";
+    let fields = ["case_id", "message", "attempt", "code", "problems"];
+    check_allowed_fields(obj, &fields, KIND)?;
+    let problems = (obj.get("problems").and_then(ExactJson::as_array))
+        .ok_or_else(|| malformed(KIND, "missing array field problems"))?
+        .iter()
+        .map(|p| {
+            let text = p
+                .as_str()
+                .ok_or_else(|| malformed(KIND, "a problem is text"))?;
+            NonEmptyString::new(text).map_err(|e| malformed(KIND, e.to_string()))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Fact::AckMissOpenRefused {
+        case_id: id(obj, "case_id", KIND, CaseId::new)?,
+        message: id(obj, "message", KIND, FactId::new)?,
+        attempt: parse_attempt(Fields(obj, KIND))?,
+        code: id(obj, "code", KIND, NonEmptyString::new)?,
+        problems,
+    })
+}
+
 const fn ack_subject(fact: &Fact) -> Option<(&CaseId, &FactId)> {
     if let Fact::MessageRead {
         case_id, message, ..
@@ -118,6 +142,9 @@ const fn ack_subject(fact: &Fact) -> Option<(&CaseId, &FactId)> {
         case_id, message, ..
     }
     | Fact::AckMissed {
+        case_id, message, ..
+    }
+    | Fact::AckMissOpenRefused {
         case_id, message, ..
     } = fact
     {
@@ -160,5 +187,17 @@ pub(super) fn write_ack_fields(fact: &Fact, map: &mut Obj) {
     {
         put("attempt", encode_attempt(*attempt));
         put("action", text(action.as_str()));
+    }
+    if let Fact::AckMissOpenRefused {
+        attempt,
+        code,
+        problems,
+        ..
+    } = fact
+    {
+        put("attempt", encode_attempt(*attempt));
+        put("code", text(code.as_str()));
+        let problems = problems.iter().map(|p| text(p.as_str()));
+        put("problems", ExactJson::Array(problems.collect()));
     }
 }

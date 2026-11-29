@@ -1342,7 +1342,9 @@ fn pending_effect_to_fact(
             },
         ),
         PendingEffect::OpenChild { .. } => open_child_effect_to_fact(effect, next_case, cases),
-        PendingEffect::OpenForMiss { .. } => miss_open_effect_to_fact(effect, next_case, cases),
+        PendingEffect::OpenForMiss { .. } | PendingEffect::MissOpenRefused { .. } => {
+            miss_effect_to_fact(effect, next_case, cases)
+        }
         PendingEffect::EmitMessage {
             case_id,
             step,
@@ -1391,11 +1393,28 @@ fn open_child_effect_to_fact(
     pending_effect_to_fact(effect, next_case, cases)
 }
 
-fn miss_open_effect_to_fact(
+fn miss_effect_to_fact(
     effect: PendingEffect,
     next_case: &mut u64,
     cases: &CasesSpec,
 ) -> (&'static str, Fact) {
+    if let PendingEffect::MissOpenRefused {
+        case_id,
+        message,
+        attempt,
+        code,
+        problems,
+    } = effect
+    {
+        let refused = Fact::AckMissOpenRefused {
+            case_id,
+            message,
+            attempt,
+            code,
+            problems,
+        };
+        return ("effect:miss-open-refused", refused);
+    }
     if let PendingEffect::OpenForMiss {
         message,
         attempt,

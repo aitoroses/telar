@@ -52,6 +52,51 @@ pub(super) fn verify_new_installation_acks(cases: &CasesSpec, problems: &mut Vec
             SpecProblemKind::SchemaViolation,
         ));
     }
+    let mut v = Verifier::new(cases, problems);
+    for (apath, protocol, map) in open_actions(cases) {
+        let target = cases.protocols().get(protocol);
+        let Some(fields) = target.and_then(|t| v.struct_fields(&t.data_schema)) else {
+            continue;
+        };
+        for (k, arg) in map {
+            let id = matches!(arg, MissArg::Message(MessageField::Id | MessageField::Case));
+            if id
+                && fields
+                    .get(k)
+                    .is_some_and(|f| !fits_every_engine_id(cases, &f.schema))
+            {
+                v.viol(
+                    &format!("{apath}.dataMap.{k}"),
+                    format!("value does not fit field {k:?}: an engine-generated id fits only a string field with no enum, literal, validator or maxLength below {}", longest_engine_id()),
+                );
+            }
+        }
+    }
+}
+
+type OpenAction<'a> = (String, &'a ProtocolName, &'a BTreeMap<String, MissArg>);
+
+fn open_actions(cases: &CasesSpec) -> Vec<OpenAction<'_>> {
+    let in_messages =
+        (cases.messages().iter()).map(|(kind, msg)| (&msg.ack, format!("messages.{kind}.ack")));
+    let in_protocols = cases.protocols().iter().flat_map(|(pname, proto)| {
+        (proto.acks.iter()).map(move |(kind, ack)| (ack, format!("protocols.{pname}.acks.{kind}")))
+    });
+    let mut out = Vec::new();
+    for (ack, path) in in_messages.chain(in_protocols) {
+        let (AckDecl::Read { on_miss, .. } | AckDecl::Answer { on_miss, .. }) = ack else {
+            continue;
+        };
+        for (i, action) in on_miss.iter().enumerate() {
+            if let MissAction::Open {
+                protocol, data_map, ..
+            } = action
+            {
+                out.push((format!("{path}.onMiss[{i}]"), protocol, data_map));
+            }
+        }
+    }
+    out
 }
 
 fn verify_ack(v: &mut Verifier<'_, '_>, ack: &AckDecl, (kind, path): (&MessageKindName, &str)) {
@@ -158,11 +203,8 @@ fn misfit(
         MissArg::Message(MessageField::ToRole) => (cases.roles().keys())
             .map(|role| text(role.as_str()))
             .collect(),
-        MissArg::Message(MessageField::Id | MessageField::Case) => {
-            return (!fits_every_engine_id(cases, schema)).then(|| {
-                format!("an engine-generated id fits only a string field with no enum, literal, validator or maxLength below {}", longest_engine_id())
-            });
-        }
+        MissArg::Message(MessageField::Id) => vec![text(FactId::from_counter(1).as_str())],
+        MissArg::Message(MessageField::Case) => vec![text(CaseId::from_counter(1).as_str())],
     };
     let registry = ValidatorRegistry::new();
     values.iter().find_map(|value| {

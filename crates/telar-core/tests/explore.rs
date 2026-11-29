@@ -48,6 +48,7 @@ mod tests {
         "receipt on a closed case",
         "receipt refused undelivered",
         "parent followed its child",
+        "copied input re-staged",
     ];
     const START: i64 = 100;
     const WITHIN: i64 = 10;
@@ -948,12 +949,31 @@ mod tests {
         replay_from_store(&store, w.eng.validators()).is_ok()
     }
 
+    const COPIED: [(&str, &str); 6] = [
+        ("case-opened", "open"),
+        ("seat-bound", "bind-seat"),
+        ("seat-closed", "close-seat"),
+        ("role-availability-changed", "role-availability"),
+        ("extension-observed", "extension-observed"),
+        ("bound-limit-reached", "bound-limit"),
+    ];
+
+    fn restaged(before: &Before, after: &[StoredEntry]) -> bool {
+        (after.get(before.trail.len())).is_some_and(|e| RESTAGED.contains(&e.kind.as_str()))
+    }
+
+    fn copied_input(before: &Before, after: &[StoredEntry]) -> Option<usize> {
+        let first = before.trail.len();
+        let batch = after.get(first..).unwrap_or_default();
+        let at = (batch.iter())
+            .position(|e| COPIED.contains(&(e.kind.as_str(), e.provenance.method.as_str())));
+        at.filter(|_| restaged(before, after))
+            .map(|at| first.saturating_add(at))
+    }
+
     fn check_restaged(before: &Before, w: &World, after: &[StoredEntry], path: &[Op]) {
         let first = before.trail.len();
-        if !after
-            .get(first)
-            .is_some_and(|e| RESTAGED.contains(&e.kind.as_str()))
-        {
+        if !restaged(before, after) {
             return;
         }
         let fail = |d: &str| violated("re-staged batches compare every field", d, path);
@@ -964,6 +984,11 @@ mod tests {
         let method = |e: &mut StoredEntry| e.provenance.method = String::from("forged");
         if forged_replays(w, after, first, method) {
             fail("replay accepted a forged provenance");
+        }
+        if let Some(input) = copied_input(before, after)
+            && forged_replays(w, after, input, method)
+        {
+            fail("replay accepted a forged provenance on a copied host input");
         }
     }
 
@@ -1003,6 +1028,15 @@ mod tests {
         .into_iter()
         .filter_map(|(hit, label)| hit.then_some(label))
         .collect()
+    }
+
+    fn restaged_labels(before: &Before, w: &World) -> Vec<&'static str> {
+        let after = w.eng.store().read_all().unwrap();
+        let copied = copied_input(before, &after).is_some();
+        copied
+            .then_some("copied input re-staged")
+            .into_iter()
+            .collect()
     }
 
     fn call_labels(before: &Before, op: Op, res: &Called) -> Vec<&'static str> {
@@ -1136,6 +1170,7 @@ mod tests {
             let labels = [
                 call_labels(&before, op, &res),
                 receipt_labels(&before, &w, op, &res),
+                restaged_labels(&before, &w),
             ]
             .concat();
             let appended = before.trail.len() != w.eng.store().read_all().unwrap().len();

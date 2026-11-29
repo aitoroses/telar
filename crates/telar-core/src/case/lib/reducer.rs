@@ -319,7 +319,8 @@ pub(super) fn apply_t5a_fact(
         | Fact::ClockAdvanced { .. }
         | Fact::MessageRead { .. }
         | Fact::MessageAcked { .. }
-        | Fact::AckMissed { .. } => Ok(()),
+        | Fact::AckMissed { .. }
+        | Fact::AckMissOpenRefused { .. } => Ok(()),
     }
 }
 

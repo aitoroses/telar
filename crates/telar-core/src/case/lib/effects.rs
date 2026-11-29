@@ -35,6 +35,35 @@ pub(super) enum OpenDataProblem {
     },
 }
 
+impl OpenDataProblem {
+    pub(super) fn refusal(&self) -> (&'static str, String) {
+        match self {
+            Self::ForbiddenField(field) => (
+                "FORBIDDEN_INITIAL_FIELD",
+                format!("field {field:?} is engine-managed"),
+            ),
+            Self::InvalidData(message) => ("INVALID_CASE_DATA", message.clone()),
+            Self::UnknownCase(case_id) => ("UNKNOWN_CASE", format!("unknown case {case_id}")),
+            Self::PredecessorNotClosed(case_id) => (
+                "PREDECESSOR_NOT_CLOSED",
+                format!("predecessor {case_id} is not closed"),
+            ),
+            Self::PredecessorProtocolMismatch {
+                case_id,
+                expected,
+                actual,
+            } => (
+                "PREDECESSOR_PROTOCOL_MISMATCH",
+                format!("predecessor {case_id} runs {actual}, not {expected}"),
+            ),
+            Self::PredecessorFieldMissing { case_id, field } => (
+                "PREDECESSOR_FIELD_MISSING",
+                format!("predecessor {case_id} has no field {field:?}"),
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum EffectProblem {
     ChildOpen(OpenDataProblem),
@@ -324,6 +353,13 @@ pub(in crate::case) enum PendingEffect {
         for_role: RoleName,
         data: DataMap,
     },
+    MissOpenRefused {
+        case_id: CaseId,
+        message: FactId,
+        attempt: Attempt,
+        code: NonEmptyString,
+        problems: Vec<NonEmptyString>,
+    },
 }
 
 impl PendingEffect {
@@ -331,7 +367,8 @@ impl PendingEffect {
         match self {
             Self::RecordData { case_id, .. }
             | Self::EmitMessage { case_id, .. }
-            | Self::OpenForMiss { case_id, .. } => case_id,
+            | Self::OpenForMiss { case_id, .. }
+            | Self::MissOpenRefused { case_id, .. } => case_id,
             Self::OpenChild { parent_case_id, .. } => parent_case_id,
         }
     }
