@@ -484,8 +484,7 @@ fn apply_auth_recorded(
             format!("by_role {by_role} != {}", seat.role()),
         ));
     }
-    let proof = authorize_seat(seat, class, &table.role_availability, spec)
-        .map_err(|r| unj_auth(case_id, r))?;
+    let proof = authorize_seat(seat, class, table, spec).map_err(|r| unj_auth(case_id, r))?;
     if proof.on_behalf_of != *on_behalf_of || table.batch_authorizations.contains_key(case_id) {
         return Err(unj_auth(
             case_id,

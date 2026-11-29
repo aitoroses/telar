@@ -513,6 +513,12 @@ pub(super) struct CaseTable {
     pub batch_checks: BTreeMap<CaseId, Vec<Fact>>,
 }
 
+impl CaseTable {
+    pub(super) fn role_available(&self, role: &RoleName) -> bool {
+        self.role_availability.get(role).copied().unwrap_or(true)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct WorldReducer {
     artifacts: BTreeMap<CasesHash, CasesSpec>,

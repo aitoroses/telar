@@ -9,9 +9,9 @@ use super::schema::{
 };
 use super::spec::{
     AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundKey, CasesSpec, ChildFilter,
-    ChildrenCondition, ClassDecl, EffectSpec, EngineManagedFieldPolicy, ManagedFieldSource,
-    MessageDecl, NeedSpec, ProtocolAdmission, ProtocolSpec, RecordDataSource, RecordMode,
-    RoleAnswerShapeMap, RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
+    ChildrenCondition, EffectSpec, EngineManagedFieldPolicy, ManagedFieldSource, MessageDecl,
+    NeedSpec, ProtocolAdmission, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
+    RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
 };
 use super::template::ParsedTemplate;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -133,7 +133,10 @@ fn check_step_auth_payable(
         let Some(decl) = cases.classes().get(class) else {
             continue;
         };
-        if !class_payable_by(decl, answer_roles) {
+        if !answer_roles
+            .iter()
+            .any(|role| decl.role_authority(role, |_| false).is_some())
+        {
             problems.push(SpecProblem::new(
                 &cpath,
                 format!(
@@ -144,13 +147,6 @@ fn check_step_auth_payable(
             ));
         }
     }
-}
-
-fn class_payable_by(decl: &ClassDecl, answer_roles: &BTreeSet<&RoleName>) -> bool {
-    decl.authorized_roles
-        .iter()
-        .chain(decl.delegated_when_away.iter().map(|d| &d.role))
-        .any(|role| answer_roles.contains(role))
 }
 
 enum RoleConstraint<'a> {

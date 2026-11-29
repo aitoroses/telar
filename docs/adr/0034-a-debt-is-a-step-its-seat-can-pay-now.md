@@ -16,16 +16,17 @@ A state debt listed every step from the case's state whose answer need names the
 
 ## Decision
 
-A debt is listed for a seat only when that seat, answering now, can meet the step's needs. Per need:
+A debt is listed for a seat only when that seat, answering now, can meet the step's needs. The query runs the need rule that submission runs (`eval_step_needs`), with the evidence submission would have: an answer from the seat's role and labels, the authorization proof `check_step_auth` would build, no message, and each computed check assumed to pass. Per need:
 
 1. **Answer.** The role is in the need's roles and the seat holds its `seatLabel`, as before.
-2. **Authorization.** The class resolves from the case's pinned spec: `class` directly, or `classFromCaseField` read from the case data and in `allowedClasses`. The role is in the class's `authorizedRoles`, or is delegated for a role that is away now. Admission and the debt share one rule, `role_authority`.
+2. **Authorization.** An answer carries a proof only for the step's first top-level authorization need (`StepSpec::authorization`). Its class resolves from the case's pinned spec (`AuthorizationTarget::resolve_class`): `class` directly, or `classFromCaseField` read from the case data and in `allowedClasses`. The role is in the class's `authorizedRoles`, or is delegated for a role that is away now. Spec admission, submission, replay and the debt share one rule, `ClassDecl::role_authority`. An authorization need inside `any` has no proof of its own, so it counts as unmet and only another branch of the `any` can make the step payable.
 3. **Observed check.** The check has passed for the step's current arguments. A failed or missing observation hides the debt until a pass is observed.
-4. **Computed check.** It stays possible. A query cannot run a plugin, so the answer runs it.
-5. **Receipt.** A seat sees a message's receipt debt only when the message was delivered to that seat.
-6. **Children, bound and bound-reached needs** keep their earlier rule.
+4. **Computed check.** It stays possible when its arguments resolve from the case data. A query cannot run a plugin, so the answer runs it. A check whose arguments do not resolve is never evaluated, so it hides the debt.
+5. **Message.** An answer carries no message, so a step with a message need is not an answer debt.
+6. **Receipt.** A seat sees a message's receipt debt only when the message was delivered to that seat.
+7. **Children, bound and bound-reached needs** keep their earlier rule. A step to a final state is hidden while the case has an open child, because submission refuses it with `OPEN_CHILDREN_REMAIN`.
 
-`Engine::debts`, the case-level list with no seat, keeps every receipt debt of the case, because it says what the role owes, not what one seat can pay.
+`Engine::debts`, the case-level list with no seat, filters its state debts by the same rule for each role, without seat labels, so a role that cannot pay now is not listed there either. It keeps every open receipt debt of the case, because a receipt is owed by the role whichever seat was delivered the message.
 
 Debts stay queries. No fact or marker is added, and the T8a linked-bound rule (`bound_opens_owner_step`) still decides facts with the earlier reachability rule, so old trails replay unchanged.
 
@@ -34,4 +35,3 @@ Debts stay queries. No fact or marker is added, and the T8a linked-bound rule (`
 - A seat's debt list changes with role availability and with observed checks, without a new case fact. Replay agrees, because both read the same table.
 - A withheld seat whose redelivery is due sees the receipt debt after the clock batch that delivers it. ADR 0031 still accepts its answer in a batch whose due redelivery delivers it first.
 - A case can now be open while no seat holds a debt on it, for example an authorization step whose class no seated role meets. R3 reports that world as stranded instead of listing a debt nobody can pay.
-- An authorization need inside `any` is judged by the same role rule, although the engine does not yet accept an authorization proof there.

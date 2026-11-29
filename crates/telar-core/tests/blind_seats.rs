@@ -135,7 +135,9 @@ mod tests {
         not_eligible(answer(&mut eng, &reading, &architect));
         not_eligible(eng.send_message(brief(&reading, &architect)));
         assert!(!owes_on(&eng, &architect, &reading));
-        assert!(owes_on(&eng, &architect, &outcome));
+        assert!(!owes_on(&eng, &architect, &outcome));
+        let ended_first = answer(&mut eng, &outcome, &architect).unwrap_err();
+        assert_eq!(ended_first.code(), "OPEN_CHILDREN_REMAIN");
         assert_eq!(delivered_to(&eng, &architect), Vec::<String>::new());
         assert_eq!(visible(&eng, &architect), [outcome, reading]);
         agrees_on_replay(&eng);

@@ -150,6 +150,29 @@ pub struct ClassDecl {
     pub admits_impossible: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassAuthority<'a> {
+    Own,
+    OnBehalfOf(&'a RoleName),
+}
+
+impl ClassDecl {
+    #[must_use]
+    pub fn role_authority(
+        &self,
+        role: &RoleName,
+        available: impl Fn(&RoleName) -> bool,
+    ) -> Option<ClassAuthority<'_>> {
+        if self.authorized_roles.contains(role) {
+            return Some(ClassAuthority::Own);
+        }
+        self.delegated_when_away
+            .iter()
+            .find(|d| &d.role == role && !available(&d.for_role))
+            .map(|d| ClassAuthority::OnBehalfOf(&d.for_role))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(from = "RawCheckDecl")]
 pub struct CheckDecl {
@@ -301,6 +324,28 @@ pub enum AuthorizationTarget {
         field: String,
         allowed_classes: Vec<ClassName>,
     },
+}
+
+impl AuthorizationTarget {
+    pub fn resolve_class(&self, data: &DataMap) -> Result<ClassName, String> {
+        match self {
+            Self::Fixed(class) => Ok(class.clone()),
+            Self::FromCaseField {
+                field,
+                allowed_classes,
+            } => {
+                let raw = data
+                    .get(field)
+                    .and_then(ExactJson::as_str)
+                    .ok_or_else(|| format!("missing string class field {field:?}"))?;
+                let class = ClassName::new(raw).map_err(|e| e.to_string())?;
+                if !allowed_classes.contains(&class) {
+                    return Err(format!("class {class} is not in allowedClasses"));
+                }
+                Ok(class)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -497,6 +542,19 @@ impl StepSpec {
             StepBound::Inline(_) => Some(BoundKey::Inline(self.name.clone())),
             StepBound::Shared(name) => Some(BoundKey::Shared(name.clone())),
         }
+    }
+
+    #[must_use]
+    pub fn authorization(&self) -> Option<&AuthorizationTarget> {
+        self.needs.iter().find_map(|need| match need {
+            NeedSpec::Authorization(target) => Some(target),
+            NeedSpec::Check { .. }
+            | NeedSpec::Any { .. }
+            | NeedSpec::Answer { .. }
+            | NeedSpec::Children { .. }
+            | NeedSpec::Message { .. }
+            | NeedSpec::BoundReached { .. } => None,
+        })
     }
 
     #[must_use]
