@@ -1,9 +1,10 @@
 use super::delivery::{AckStatus, RecordedMessage};
+use super::effects::{resolve_auth_class, role_authority};
 use super::steps::{bound_reached_met, children_need_met};
-use super::{CasePhase, CaseRecord, CaseTable};
+use super::{CasePhase, CaseRecord, CaseTable, ExactCheckArgs, resolve_args};
 use crate::protocol::{
-    AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, ExactJson, FactId, NeedSpec, NonEmptyString,
-    ProtocolSpec, RoleName, StepName, StepSpec,
+    AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, CheckKind, ExactJson, FactId, NeedSpec,
+    NonEmptyString, ProtocolSpec, RoleName, StepName, StepSpec,
 };
 use crate::seat::{
     SeatId, SeatRecord, SeatView, ViewCaseNode, compute_seat_view, seat_eligible_for_case,
@@ -79,7 +80,7 @@ pub(super) fn compute_case_debts(
         return Vec::new();
     };
     let mut debts = compute_state_debts(artifacts, table, rec, viewer);
-    debts.extend(compute_ack_debts(artifacts, rec));
+    debts.extend(compute_ack_debts(artifacts, rec, viewer));
     debts
 }
 
@@ -110,8 +111,13 @@ pub(super) fn ack_debt<'a>(
 fn compute_ack_debts(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     rec: &CaseRecord,
+    viewer: Option<&SeatRecord>,
 ) -> Vec<OpenDebt> {
-    let debts = rec.messages.iter().map(|msg| ack_debt(artifacts, rec, msg));
+    let delivered = rec
+        .messages
+        .iter()
+        .filter(|msg| viewer.is_none_or(|seat| msg.delivered_seats.contains(seat.id())));
+    let debts = delivered.map(|msg| ack_debt(artifacts, rec, msg));
     debts.flatten().map(|(_, debt)| debt).collect()
 }
 
@@ -138,10 +144,10 @@ fn compute_state_debts(
             subject: DebtSubject::State,
         }];
     }
-    let Some(proto) = artifacts
-        .get(&rec.snapshot.spec_version)
-        .and_then(|s| s.protocols().get(&rec.snapshot.protocol))
-    else {
+    let Some(spec) = artifacts.get(&rec.snapshot.spec_version) else {
+        return Vec::new();
+    };
+    let Some(proto) = spec.protocols().get(&rec.snapshot.protocol) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -149,7 +155,7 @@ fn compute_state_debts(
         if st != &rec.snapshot.state {
             continue;
         }
-        let variants = match reachable_role(proto, (table, rec), (role, viewer)) {
+        let variants = match reachable_role((spec, proto), (table, rec), (role, viewer)) {
             ReachableRole::Unreachable => continue,
             ReachableRole::CatchAll => None,
             ReachableRole::Variants(vs) => Some(vs),
@@ -170,13 +176,13 @@ fn compute_state_debts(
 }
 
 fn reachable_role(
-    proto: &ProtocolSpec,
+    (spec, proto): (&CasesSpec, &ProtocolSpec),
     (table, rec): (&CaseTable, &CaseRecord),
     (role, viewer): (&RoleName, Option<&SeatRecord>),
 ) -> ReachableRole {
     let (mut reachable, mut catch_all, mut variants) = (false, false, BTreeSet::new());
     for step in proto.steps.iter().filter(|s| s.from == rec.snapshot.state) {
-        if !step_reachable_for_debt(proto, step, table, rec) {
+        if !step_payable_by((spec, proto), step, (table, rec), role) {
             continue;
         }
         for (roles, vs, seat_label) in step.answer_needs() {
@@ -262,6 +268,50 @@ fn need_reachable_for_debt(
         | NeedSpec::Answer { .. }
         | NeedSpec::Authorization(_)
         | NeedSpec::Message { .. } => true,
+    }
+}
+
+fn step_payable_by(
+    (spec, proto): (&CasesSpec, &ProtocolSpec),
+    step: &StepSpec,
+    (table, rec): (&CaseTable, &CaseRecord),
+    role: &RoleName,
+) -> bool {
+    step_reachable_for_debt(proto, step, table, rec)
+        && step
+            .needs
+            .iter()
+            .all(|n| need_payable_by((spec, proto), n, (table, rec), role))
+}
+
+fn need_payable_by(
+    (spec, proto): (&CasesSpec, &ProtocolSpec),
+    need: &NeedSpec,
+    (table, rec): (&CaseTable, &CaseRecord),
+    role: &RoleName,
+) -> bool {
+    match need {
+        NeedSpec::Authorization(target) => resolve_auth_class(target, &rec.snapshot.data)
+            .ok()
+            .and_then(|class| spec.classes().get(&class))
+            .and_then(|decl| role_authority(decl, role, &table.role_availability))
+            .is_some(),
+        NeedSpec::Check { check, args } => {
+            spec.checks()
+                .get(check)
+                .is_none_or(|decl| decl.kind != CheckKind::Observed)
+                || resolve_args(args, &rec.snapshot.data).is_some_and(|data| {
+                    let key = (check.clone(), ExactCheckArgs(data));
+                    rec.observations.get(&key) == Some(&true)
+                })
+        }
+        NeedSpec::Any { of } => of
+            .iter()
+            .any(|sub| need_payable_by((spec, proto), sub, (table, rec), role)),
+        NeedSpec::Children { .. }
+        | NeedSpec::Answer { .. }
+        | NeedSpec::Message { .. }
+        | NeedSpec::BoundReached { .. } => need_reachable_for_debt(proto, need, table, rec),
     }
 }
 

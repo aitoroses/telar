@@ -2,7 +2,7 @@ use super::digest::fill_digests;
 use super::{BatchAnswer, BatchMessage, CasePhase, CaseRecord, join_display};
 use crate::protocol::{
     ArgValue, Attempt, AuthorizationTarget, BoundKey, BoundLimit, BoundSpec, CaseId, CasesSpec,
-    CauseField, ClassName, DataMap, EffectSpec, ExactJson, FactId, ManagedFieldSource,
+    CauseField, ClassDecl, ClassName, DataMap, EffectSpec, ExactJson, FactId, ManagedFieldSource,
     MessageKindName, NonEmptyString, ProtocolName, ProtocolSpec, RecordDataSource, RecordMode,
     RoleName, SeatField, StepBound, StepName, StepSpec, ValidatorRegistry, validate_data_map,
 };
@@ -203,6 +203,25 @@ pub(super) fn is_role_available(availability: &BTreeMap<RoleName, bool>, role: &
     availability.get(role).copied().unwrap_or(true)
 }
 
+pub(super) enum Authority<'a> {
+    Own,
+    OnBehalfOf(&'a RoleName),
+}
+
+pub(super) fn role_authority<'a>(
+    decl: &'a ClassDecl,
+    role: &RoleName,
+    availability: &BTreeMap<RoleName, bool>,
+) -> Option<Authority<'a>> {
+    if decl.authorized_roles.contains(role) {
+        return Some(Authority::Own);
+    }
+    decl.delegated_when_away
+        .iter()
+        .find(|d| &d.role == role && !is_role_available(availability, &d.for_role))
+        .map(|d| Authority::OnBehalfOf(&d.for_role))
+}
+
 pub(super) fn authorize_seat(
     seat: EligibleSeat<'_>,
     class: &ClassName,
@@ -213,29 +232,17 @@ pub(super) fn authorize_seat(
         .classes()
         .get(class)
         .ok_or_else(|| format!("unknown class {class}"))?;
-    if decl.authorized_roles.contains(seat.role()) {
-        return Ok(AuthorizationProof {
-            class: class.clone(),
-            by_seat: seat.id().clone(),
-            by_role: seat.role().clone(),
-            on_behalf_of: None,
-        });
-    }
-    for delegation in &decl.delegated_when_away {
-        if &delegation.role == seat.role() && !is_role_available(availability, &delegation.for_role)
-        {
-            return Ok(AuthorizationProof {
-                class: class.clone(),
-                by_seat: seat.id().clone(),
-                by_role: seat.role().clone(),
-                on_behalf_of: Some(delegation.for_role.clone()),
-            });
-        }
-    }
-    Err(format!(
-        "role {} is not authorized for class {class}",
-        seat.role()
-    ))
+    let authority = role_authority(decl, seat.role(), availability)
+        .ok_or_else(|| format!("role {} is not authorized for class {class}", seat.role()))?;
+    Ok(AuthorizationProof {
+        class: class.clone(),
+        by_seat: seat.id().clone(),
+        by_role: seat.role().clone(),
+        on_behalf_of: match authority {
+            Authority::Own => None,
+            Authority::OnBehalfOf(role) => Some(role.clone()),
+        },
+    })
 }
 
 fn effective_limit(bspec: &BoundSpec, data: &DataMap) -> BoundLimit {
