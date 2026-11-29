@@ -3,8 +3,8 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use telar_core::protocol::{
-        AckDecl, CasesSpec, InstallationSpec, MessageField, MessageKindName, MissAction, MissArg,
-        ProtocolName, RoleName, SpecProblem, SpecProblemKind, StoredInstallationSpec,
+        AckDecl, Attempt, CasesSpec, InstallationSpec, MessageField, MessageKindName, MissAction,
+        MissArg, ProtocolName, RoleName, SpecProblem, SpecProblemKind, StoredInstallationSpec,
         ValidatorRegistry, builtin_ack_schema, parse_exact_json, validate_value,
     };
 
@@ -43,6 +43,19 @@ mod tests {
         ProtocolName::new(s).unwrap()
     }
 
+    fn attempt(n: u32) -> Attempt {
+        Attempt::new(n).unwrap()
+    }
+
+    #[test]
+    fn attempt_lives_in_protocol_and_trail_re_exports_it() {
+        use telar_core::trail::Attempt as TrailAttempt;
+        let from_trail: TrailAttempt = Attempt::FIRST;
+        assert_eq!(from_trail.next(), Attempt::new(2));
+        assert_eq!(Attempt::new(u32::MAX).and_then(Attempt::next), None);
+        assert_eq!(Attempt::new(0), None);
+    }
+
     #[test]
     fn protocol_acks_override_message_kind_ack() {
         let inst = admit(&spec()).unwrap();
@@ -57,19 +70,22 @@ mod tests {
         };
         assert_eq!(shape.as_str(), "done-ans");
         assert_eq!(within.get(), 7_200_000);
-        assert_eq!(on_miss.actions().len(), 1);
+        assert_eq!(on_miss.iter().count(), 1);
         let AckDecl::Read { within, on_miss } =
             cases.effective_ack(&proto("missed-ack"), &kind("ask-brief"))
         else {
             panic!("missed-ack keeps the message kind's read ack");
         };
         assert_eq!(within.get(), 14_400_000);
-        assert!(matches!(on_miss.action_for(1), Some(MissAction::Redeliver)));
+        assert!(matches!(
+            on_miss.action_for(attempt(1)),
+            Some(MissAction::Redeliver)
+        ));
         let Some(MissAction::Open {
             protocol,
             for_role,
             data_map,
-        }) = on_miss.action_for(2)
+        }) = on_miss.action_for(attempt(2))
         else {
             panic!("attempt 2 opens a case");
         };
@@ -79,7 +95,7 @@ mod tests {
             data_map.get("toRole"),
             Some(&MissArg::Message(MessageField::ToRole))
         );
-        assert!(on_miss.action_for(3).is_none());
+        assert!(on_miss.action_for(attempt(3)).is_none());
         assert!(matches!(
             cases.effective_ack(&proto("work"), &kind("ping")),
             AckDecl::Answer { shape, .. } if shape.as_str() == "ack"

@@ -323,6 +323,8 @@ pub enum ReplayError {
     InvalidDelivery { case_id: String, reason: String },
     #[error("batch {batch_id} ended with pending message delivery on {case_id}")]
     IncompleteBatchPendingDelivery { batch_id: String, case_id: String },
+    #[error("batch {batch_id} has entries recorded at different times")]
+    InconsistentBatchTimestamp { batch_id: String },
 }
 
 pub(super) enum CheckArgProblem {
@@ -466,6 +468,7 @@ pub(super) struct CaseTable {
     pub pending_deliveries: VecDeque<PendingDelivery>,
     pub pending_hook_observation: Option<PendingHookObservation>,
     pub batch_entered: BTreeSet<CaseId>,
+    pub batch_touched: BTreeSet<CaseId>,
     pub batch_checks: BTreeMap<CaseId, Vec<Fact>>,
 }
 
@@ -657,12 +660,13 @@ pub(super) fn verify_table_batch_complete(
         validators,
         evaluators,
     };
-    for id in table.cases.keys() {
+    for id in &table.batch_touched {
         verify_no_step_left(artifacts, table, (batch_id, id), &mut sel)?;
     }
     verify_batch_deliveries_settled(table, batch_id)?;
     table.batch_messages.clear();
     table.batch_entered.clear();
+    table.batch_touched.clear();
     table.batch_checks.clear();
     Ok(())
 }
@@ -739,7 +743,51 @@ pub(super) fn apply_entry_to_table(
     if let Fact::CaseOpened { case_id, .. } | Fact::StepTaken { case_id, .. } = entry.fact() {
         table.batch_entered.insert(case_id.clone());
     }
+    let touched = touched_cases(table, entry.fact());
+    table.batch_touched.extend(touched);
     Ok(())
+}
+
+fn touched_cases(table: &CaseTable, fact: &Fact) -> Vec<CaseId> {
+    let parent_of = |case_id: &CaseId| {
+        table
+            .cases
+            .get(case_id)
+            .and_then(|rec| rec.snapshot.parent.clone())
+    };
+    match fact {
+        Fact::CaseOpened {
+            case_id, parent, ..
+        } => [Some(case_id.clone()), parent.clone()]
+            .into_iter()
+            .flatten()
+            .collect(),
+        Fact::StepTaken { case_id, .. } | Fact::CaseDataRecorded { case_id, .. } => {
+            [Some(case_id.clone()), parent_of(case_id)]
+                .into_iter()
+                .flatten()
+                .collect()
+        }
+        Fact::ChildEnded { parent_case_id, .. } => vec![parent_case_id.clone()],
+        Fact::CheckObserved { case_id, .. }
+        | Fact::AnswerRecorded { case_id, .. }
+        | Fact::AuthorizationRecorded { case_id, .. }
+        | Fact::MessageRecorded { case_id, .. }
+        | Fact::BoundLimitReached { case_id, .. }
+        | Fact::BoundResolved { case_id, .. } => vec![case_id.clone()],
+        Fact::CaseClosed { .. }
+        | Fact::CaseCancelled { .. }
+        | Fact::ClockAdvanced { .. }
+        | Fact::MessageDelivered(_)
+        | Fact::MessageWithheld { .. }
+        | Fact::MessageRead { .. }
+        | Fact::MessageAcked { .. }
+        | Fact::AckMissed { .. }
+        | Fact::SeatBound { .. }
+        | Fact::SeatClosed { .. }
+        | Fact::RoleAvailabilityChanged { .. }
+        | Fact::ExtensionObserved(_) => Vec::new(),
+    }
 }
 
 pub(super) fn unjustified_ack_fact(fact: &Fact) -> ReplayError {
@@ -1171,6 +1219,7 @@ pub(super) fn replay_entries(
     let entries = check_and_verify_batches(store.read_all()?)?;
     let mut plugins = RecordedPlugins(evaluators);
     for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
+        verify_batch_timestamp(batch)?;
         let mut memo = recorded_answers(batch)?;
         let mut answers = BatchEvaluator::new(&mut plugins, &mut memo);
         for entry in batch {
@@ -1181,6 +1230,18 @@ pub(super) fn replay_entries(
         }
     }
     Ok((reducer, entries))
+}
+
+fn verify_batch_timestamp(batch: &[Entry]) -> Result<(), ReplayError> {
+    let Some(first) = batch.first() else {
+        return Ok(());
+    };
+    if batch.iter().any(|entry| entry.at() != first.at()) {
+        return Err(ReplayError::InconsistentBatchTimestamp {
+            batch_id: first.batch_id().as_str().to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn build_replayed_world(reducer: &WorldReducer, entries: Vec<Entry>) -> ReplayedWorld {

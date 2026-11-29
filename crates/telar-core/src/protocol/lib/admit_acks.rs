@@ -62,7 +62,7 @@ fn verify_ack(v: &mut Verifier<'_, '_>, ack: &AckDecl, path: &str) {
             on_miss
         }
     };
-    for (i, action) in on_miss.actions().iter().enumerate() {
+    for (i, action) in on_miss.iter().enumerate() {
         if let MissAction::Open {
             protocol,
             for_role,

@@ -7,7 +7,7 @@ pub use self::acks::MissActionKind;
 pub use self::extension::{
     ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, InputDigest, StepIndex,
 };
-pub use crate::protocol::FactId;
+pub use crate::protocol::{Attempt, FactId};
 
 use self::acks::{parse_ack_fact, write_ack_fields};
 use self::codec::{
@@ -24,44 +24,10 @@ use crate::protocol::{
 use crate::seat::{SeatBinding, SeatId, SeatLabels};
 use crate::world::{SendVerdict, TimestampMs};
 use core::fmt;
-use core::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use thiserror::Error;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Attempt(NonZeroU32);
-
-impl Attempt {
-    pub const FIRST: Self = Self(NonZeroU32::MIN);
-
-    #[must_use]
-    pub const fn new(value: u32) -> Option<Self> {
-        match NonZeroU32::new(value) {
-            Some(nz) => Some(Self(nz)),
-            None => None,
-        }
-    }
-
-    #[must_use]
-    pub fn from_exact(value: &ExactJson) -> Option<Self> {
-        let int = JsonInteger::from_exact(value)?;
-        let raw = u32::try_from(int.as_i64()).ok()?;
-        Self::new(raw)
-    }
-
-    #[must_use]
-    pub const fn get(self) -> u32 {
-        self.0.get()
-    }
-}
-
-impl fmt::Display for Attempt {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageDelivery {

@@ -11,17 +11,17 @@ use super::{
     replay_from_store_with, validate_check_observation,
 };
 use crate::protocol::{
-    BoundLimit, CaseId, CasesSpec, CheckId, CheckKind, DataMap, FieldProblems, InstallationSpec,
-    JsonInteger, MessageKindName, NamespacedName, NonEmptyString, ProtocolName, ProtocolSpec,
-    RoleName, SchemaName, StateName, ValidatorRegistry,
+    AckDecl, BoundLimit, CaseId, CasesSpec, CheckId, CheckKind, DataMap, FieldProblems,
+    InstallationSpec, JsonInteger, MessageKindName, NamespacedName, NonEmptyString, ProtocolName,
+    ProtocolSpec, RoleName, SchemaName, StateName, ValidatorRegistry,
 };
 use crate::seat::{
     SeatBinding, SeatError, SeatId, SeatLabels, SeatPhase, SeatRecord, SeatView,
     ValidatedSeatBinding,
 };
 use crate::trail::{
-    Attempt, BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint,
-    Fact, FactId, InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, StepIndex,
+    BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint, Fact,
+    FactId, InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, StepIndex,
     StoreError, TrailStore,
 };
 use crate::world::{
@@ -29,7 +29,6 @@ use crate::world::{
 };
 use core::cell::RefCell;
 use core::fmt;
-use core::slice;
 use std::collections::BTreeMap;
 use thiserror::Error;
 
@@ -150,6 +149,8 @@ pub enum EngineError {
     AmbiguousStep { case_id: String, steps: Vec<String> },
     #[error("no step holds in deciding state {state} of {case_id}")]
     NoDecision { case_id: String, state: String },
+    #[error("unsupported {feature}: {reason}")]
+    Unsupported { feature: String, reason: String },
 }
 
 impl EngineError {
@@ -226,6 +227,7 @@ impl EngineError {
             Self::EvaluatorFailed { .. } => "EVALUATOR_FAILED",
             Self::AmbiguousStep { .. } => "AMBIGUOUS_STEP",
             Self::NoDecision { .. } => "NO_DECISION",
+            Self::Unsupported { .. } => "UNSUPPORTED",
         }
     }
 }
@@ -297,6 +299,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         validators: ValidatorRegistry,
         (evaluators, send_gate): WorldSeams,
     ) -> Result<Self, EngineError> {
+        refuse_unshipped_acks(spec.cases())?;
         let send_gate = pair_send_gate(spec.cases(), send_gate)?;
         let now = clock.now_utc_ms();
         let cases = spec.into_cases();
@@ -333,6 +336,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         let (reducer, entries) =
             replay_entries(&store, &validators, &mut **evaluators.borrow_mut())?;
         let cases = active_cases_spec(&reducer, &entries)?;
+        refuse_unshipped_acks(&cases)?;
         let gate = send_gate(cases.hooks().send.as_ref()).map_err(EngineError::Gate)?;
         let send_gate = pair_send_gate(&cases, gate)?;
         let counters = compute_next_counters(&entries);
@@ -455,22 +459,17 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     ) -> Result<Entry, EngineError> {
         let provenance = Provenance::new("engine", provenance_ref, "extension-observed")
             .map_err(ReplayError::InvalidTrailEntry)?;
-        let spec_hash = self.cases.cases_hash();
+        let spec_hash = self.cases.cases_hash().clone();
         self.reducer
-            .check_extension_observation(spec_hash, &observation)?;
-        let entry = Entry::from_engine(
-            (
-                BatchId::from_counter(self.next_batch),
-                FactId::from_counter(self.next_fact),
-            ),
-            self.clock.now_utc_ms(),
-            spec_hash.clone(),
+            .check_extension_observation(&spec_hash, &observation)?;
+        let mut staged = self.begin_batch();
+        self.stage_with(
+            &mut staged,
             provenance,
             Fact::ExtensionObserved(observation.clone()),
-        );
-        let seq = self
-            .store
-            .append_batch(slice::from_ref(&entry))?
+        )?;
+        let entry = self
+            .commit_batch(staged)?
             .into_iter()
             .next()
             .ok_or_else(|| {
@@ -479,10 +478,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                 })
             })?;
         self.reducer
-            .apply_extension_observation(spec_hash, observation)?;
-        self.next_batch = self.next_batch.saturating_add(1);
-        self.next_fact = self.next_fact.saturating_add(1);
-        Ok(entry.with_seq(seq))
+            .apply_extension_observation(&spec_hash, observation)?;
+        Ok(entry)
     }
 
     pub fn open_case(
@@ -983,7 +980,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     fn find_next_step(&self, staged: &mut StagedBatch) -> Result<Option<NextStep>, EngineError> {
-        let ids: Vec<CaseId> = staged.table.cases.keys().cloned().collect();
+        let ids: Vec<CaseId> = staged.table.batch_touched.iter().cloned().collect();
         for case_id in &ids {
             if let Some(next) = self.next_step_for(staged, case_id)? {
                 return Ok(Some(next));
@@ -1037,7 +1034,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     fn stage_stays(&self, staged: &mut StagedBatch) -> Result<(), EngineError> {
-        let ids: Vec<CaseId> = staged.table.cases.keys().cloned().collect();
+        let ids: Vec<CaseId> = staged.table.batch_touched.iter().cloned().collect();
         for case_id in &ids {
             let stay = match self.decide(staged, case_id)? {
                 Some((_, _, decision)) if decision.step.is_none() => decision.facts,
@@ -1056,13 +1053,22 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         method: &str,
         fact: Fact,
     ) -> Result<(), EngineError> {
+        self.stage_with(staged, Provenance::engine(method), fact)
+    }
+
+    fn stage_with(
+        &self,
+        staged: &mut StagedBatch,
+        provenance: Provenance,
+        fact: Fact,
+    ) -> Result<(), EngineError> {
         let id = FactId::from_counter(staged.next_fact);
         staged.next_fact = staged.next_fact.saturating_add(1);
         let entry = Entry::from_engine(
             (staged.batch_id.clone(), id),
             staged.at,
             self.cases.cases_hash().clone(),
-            Provenance::engine(method),
+            provenance,
             fact,
         );
         self.with_recorded(&mut staged.memo, |seams| {
@@ -1118,7 +1124,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                 pending.case_id.clone(),
                 pending.message.clone(),
                 pending.seat_id.clone(),
-                Attempt::FIRST,
+                pending.attempt,
                 &verdict,
             ) {
                 Ok(delivery) => {
@@ -1132,7 +1138,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                             case_id: pending.case_id,
                             message: pending.message,
                             seat_id: pending.seat_id,
-                            attempt: Attempt::FIRST,
+                            attempt: pending.attempt,
                             reason,
                         },
                     )?;
@@ -1343,6 +1349,25 @@ fn compute_next_counters(entries: &[Entry]) -> NextCounters {
         }
     }
     next
+}
+
+fn refuse_unshipped_acks(cases: &CasesSpec) -> Result<(), EngineError> {
+    for protocol in cases.protocols().keys() {
+        for kind in cases.messages().keys() {
+            let feature = match cases.effective_ack(protocol, kind) {
+                AckDecl::None => continue,
+                AckDecl::Read { .. } => "message.ack.read",
+                AckDecl::Answer { .. } => "message.ack.answer",
+            };
+            return Err(EngineError::Unsupported {
+                feature: feature.to_owned(),
+                reason: format!(
+                    "{kind} on {protocol} declares an ack, and this engine does not run acks or deadlines yet"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 struct HookGate {

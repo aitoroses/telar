@@ -2,10 +2,11 @@ use super::admit::{Admit, admit_cases_json, admit_installation_exact};
 use super::admit_computed::deciding_states;
 use super::computed::{CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel};
 use super::ids::{
-    ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, MessageKindName, NamespacedName,
-    ProtocolName, RoleName, RosterHash, SchemaName, SpecHash, StateName, StepName,
+    ActionId, Attempt, BoundName, CasesHash, CheckId, ClassName, FieldName, MessageKindName,
+    NamespacedName, ProtocolName, RoleName, RosterHash, SchemaName, SpecHash, StateName, StepName,
 };
 use super::jcs::{ExactJson, JsonInteger, parse_exact_json};
+use super::problems::NonEmptyVec;
 use super::schema::{DataMap, TypeSchema};
 use super::template::ParsedTemplate;
 use core::fmt;
@@ -223,22 +224,21 @@ pub enum MissAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissPolicy(Vec<MissAction>);
+pub struct MissPolicy(NonEmptyVec<MissAction>);
 
 impl MissPolicy {
     #[must_use]
     pub fn new(actions: Vec<MissAction>) -> Option<Self> {
-        (!actions.is_empty()).then_some(Self(actions))
+        NonEmptyVec::from_vec(actions).map(Self)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &MissAction> {
+        self.0.iter()
     }
 
     #[must_use]
-    pub fn actions(&self) -> &[MissAction] {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn action_for(&self, attempt: u32) -> Option<&MissAction> {
-        let index = usize::try_from(attempt.checked_sub(1)?).ok()?;
+    pub fn action_for(&self, attempt: Attempt) -> Option<&MissAction> {
+        let index = usize::try_from(attempt.get().saturating_sub(1)).ok()?;
         self.0.get(index)
     }
 }

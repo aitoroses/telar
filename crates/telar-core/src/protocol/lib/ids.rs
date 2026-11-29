@@ -1,4 +1,6 @@
+use super::jcs::{ExactJson, JsonInteger};
 use core::fmt;
+use core::num::NonZeroU32;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use thiserror::Error;
 
@@ -177,6 +179,44 @@ impl FactId {
         Self(format!("f-{counter:06}"))
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Attempt(NonZeroU32);
+
+impl Attempt {
+    pub const FIRST: Self = Self(NonZeroU32::MIN);
+
+    #[must_use]
+    pub const fn new(value: u32) -> Option<Self> {
+        match NonZeroU32::new(value) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub fn from_exact(value: &ExactJson) -> Option<Self> {
+        let int = JsonInteger::from_exact(value)?;
+        let raw = u32::try_from(int.as_i64()).ok()?;
+        Self::new(raw)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+
+    #[must_use]
+    pub fn next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+}
+
+impl fmt::Display for Attempt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 branded_id!(ProtocolName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(StateName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(StepName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
