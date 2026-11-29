@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. User, 2026-11-29.
+Accepted. User, 2026-11-29. Built verb by verb; until each lands, `telar --help` and skills/telar describe the verbs the binary has.
 
 ## Decision
 
