@@ -5,63 +5,46 @@ use std::collections::BTreeSet;
 use telar_core::case::CaseSnapshot;
 use telar_core::protocol::data_map_to_value;
 use telar_core::trail::FactId;
-use telar_core::world::TimestampMs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Violation {
-    property: &'static str,
-    code: &'static str,
-    case: Option<String>,
-    protocol: Option<String>,
-    state: Option<String>,
-    detail: Option<String>,
+    kind: Value,
     worlds: usize,
     path: Vec<Value>,
 }
 
 impl Violation {
     pub(super) fn stranded(case: &CaseSnapshot, path: &[Value]) -> Self {
+        let kind = json!({"property": "P1", "code": "STRANDED", "case": case.id().as_str(),
+            "protocol": case.protocol().as_str(), "state": case.state().as_str()});
         Self {
-            property: "P1",
-            code: "STRANDED",
-            case: Some(case.id().to_string()),
-            protocol: Some(case.protocol().to_string()),
-            state: Some(case.state().to_string()),
-            detail: None,
+            kind,
             worlds: 1,
             path: path.to_vec(),
         }
     }
 
-    pub(super) fn replay(code: &'static str, detail: String, path: &[Value]) -> Self {
+    pub(super) fn replay(code: &str, detail: &str, path: &[Value]) -> Self {
+        let kind = json!({"property": "P3", "code": code, "detail": detail});
         Self {
-            property: "P3",
-            code,
-            case: None,
-            protocol: None,
-            state: None,
-            detail: Some(detail),
+            kind,
             worlds: 1,
             path: path.to_vec(),
         }
     }
 
     fn same_kind(&self, other: &Self) -> bool {
-        (self.code, &self.protocol, &self.state, &self.detail)
-            == (other.code, &other.protocol, &other.state, &other.detail)
+        let fields = ["code", "protocol", "state", "detail"];
+        fields.iter().all(|f| self.kind.get(f) == other.kind.get(f))
     }
 
     fn to_json(&self) -> Value {
-        json!({
-            "property": self.property,
-            "code": self.code,
-            "case": self.case,
-            "protocol": self.protocol,
-            "state": self.state,
-            "detail": self.detail,
-            "worlds": self.worlds,
-            "path": self.path,
-        })
+        let mut out = self.kind.clone();
+        if let Some(fields) = out.as_object_mut() {
+            fields.insert(String::from("worlds"), Value::from(self.worlds));
+            fields.insert(String::from("path"), Value::from(self.path.clone()));
+        }
+        out
     }
 }
 
@@ -119,7 +102,9 @@ impl ExploreReport {
 
     #[must_use]
     pub fn to_json(&self) -> Value {
-        let gaps: Vec<Value> = self.gaps.iter().map(|g| json!({"protocol": g.protocol, "state": g.state, "role": g.role, "shape": g.shape})).collect();
+        let gaps = self.gaps.iter().map(|[protocol, state, role, shape]| {
+            json!({"protocol": protocol, "state": state, "role": role, "shape": shape})
+        });
         json!({
             "format": "telar.explore.v1",
             "scenario": self.scenario,
@@ -131,12 +116,12 @@ impl ExploreReport {
             "budgetHit": self.budget_hit,
             "violations": self.violations.iter().map(Violation::to_json).collect::<Vec<_>>(),
             "refusals": self.refusals,
-            "gaps": gaps,
+            "gaps": gaps.collect::<Vec<_>>(),
         })
     }
 }
 
-pub(super) fn step(action: &Action, now: TimestampMs) -> Value {
+pub(super) fn step(action: &Action) -> Value {
     let input = match action {
         Action::Answer {
             case,
@@ -145,12 +130,6 @@ pub(super) fn step(action: &Action, now: TimestampMs) -> Value {
             payload,
         } => {
             json!({"kind": "answer", "case": case.as_str(), "seat": seat.as_str(), "message": message.as_ref().map(FactId::as_str), "payload": data_map_to_value(payload)})
-        }
-        Action::Clock { to } => {
-            json!({"kind": "clock", "advanceMs": to.as_i64().saturating_sub(now.as_i64())})
-        }
-        Action::Read { seat, message, .. } => {
-            json!({"kind": "read", "seat": seat.as_str(), "message": message.as_str()})
         }
         Action::Seat { case, role, labels } => {
             json!({"kind": "bind-seat", "binding": "case", "case": case.as_str(), "role": role.as_str(), "labels": labels.iter().map(|(k, v)| (k.as_str().to_owned(), Value::from(v.as_str()))).collect::<serde_json::Map<_, _>>(), "as": format!("{role}@{case}")})

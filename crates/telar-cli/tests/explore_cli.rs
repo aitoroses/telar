@@ -60,43 +60,26 @@ mod tests {
     }
 
     #[test]
-    fn a_blind_child_with_no_bound_seat_is_seated_and_finishes() {
-        let (code, report) = explore("blind-child", &[]);
-        assert_eq!(code, 0, "{report:#}");
-        assert_eq!(report["gaps"], Value::Array(Vec::new()));
-        assert_eq!(report["deepest"], 1);
-    }
-
-    #[test]
     fn bad_usage_and_an_unreadable_seed_exit_two() {
-        let telar = || {
-            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
-            cmd.current_dir(FIXTURES);
-            cmd
-        };
-        let no_depth = ["scenario", "explore", "clean.scenario.json"];
-        telar()
-            .args(no_depth)
-            .assert()
-            .code(2)
-            .stderr(contains("usage: telar scenario explore"));
-        let bad_depth = ["scenario", "explore", "clean.scenario.json", "--depth", "x"];
-        telar()
-            .args(bad_depth)
-            .assert()
-            .code(2)
-            .stderr(contains("--depth takes a whole number"));
-        let unplugged = [
-            "scenario",
-            "explore",
-            "withheld-brief.scenario.json",
-            "--depth",
-            "1",
+        let cases = [
+            (vec!["clean.scenario.json"], "usage: telar scenario explore"),
+            (
+                vec!["clean.scenario.json", "--depth", "x"],
+                "--depth takes a whole number",
+            ),
+            (
+                vec!["missing.scenario.json", "--depth", "1"],
+                "INVALID missing.scenario.json",
+            ),
         ];
-        telar()
-            .args(unplugged)
-            .assert()
-            .code(2)
-            .stderr(contains("does not pass"));
+        for (args, said) in cases {
+            assert_cmd::cargo::cargo_bin_cmd!("telar")
+                .current_dir(FIXTURES)
+                .args(["scenario", "explore"])
+                .args(args)
+                .assert()
+                .code(2)
+                .stderr(contains(said));
+        }
     }
 }

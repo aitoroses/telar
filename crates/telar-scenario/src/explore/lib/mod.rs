@@ -110,7 +110,7 @@ impl Search<'_> {
             return;
         }
         let mut path = node.path.clone();
-        path.push(report::step(action, node.now));
+        path.push(report::step(action));
         self.settle(live, path, node.depth.saturating_add(1));
     }
 
@@ -118,7 +118,7 @@ impl Search<'_> {
         let now = live.clock_mut().now_utc_ms();
         for seat in seatings(&live, self.spec) {
             match apply(&mut live, &seat) {
-                Ok(()) => path.push(report::step(&seat, now)),
+                Ok(()) => path.push(report::step(&seat)),
                 Err(err) => self.report.refused(err.code()),
             }
         }
@@ -129,18 +129,18 @@ impl Search<'_> {
             Ok(engine) => engine,
             Err(err) => {
                 self.report
-                    .violate(Violation::replay("REPLAY_REFUSED", err.to_string(), &path));
+                    .violate(Violation::replay("REPLAY_REFUSED", &err.to_string(), &path));
                 return;
             }
         };
         if let Some(detail) = replay_diff(&live, &replayed) {
             self.report
-                .violate(Violation::replay("REPLAY_MISMATCH", detail, &path));
+                .violate(Violation::replay("REPLAY_MISMATCH", &detail, &path));
         }
         for case in stranded(&replayed) {
             self.report.violate(Violation::stranded(&case, &path));
         }
-        let (actions, gaps) = actions(&replayed, &self.bank, now);
+        let (actions, gaps) = actions(&replayed, &self.bank);
         self.report.gaps.extend(gaps);
         self.frontier.push_back(Node {
             trail,

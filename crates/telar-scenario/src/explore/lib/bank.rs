@@ -80,40 +80,23 @@ fn track(spec: &CasesSpec, at: &mut Places, fact: &Fact) {
 }
 
 fn banked_of(spec: &CasesSpec, at: &Places, fact: &Fact) -> Option<Banked> {
-    if let Fact::AnswerRecorded {
+    let Fact::AnswerRecorded {
         case_id,
         role,
         shape,
         payload,
         ..
     } = fact
-    {
-        let (protocol, state) = at.get(case_id)?;
-        return Some(Banked {
-            protocol: protocol.clone(),
-            state: Some(state.clone()),
-            role: role.clone(),
-            shape: Some(shape.clone()),
-            variant: variant_of(spec, (protocol, state, role), payload),
-            payload: payload.clone(),
-        });
-    }
-    let Fact::MessageAcked {
-        case_id,
-        role,
-        payload,
-        ..
-    } = fact
     else {
         return None;
     };
-    let (protocol, _) = at.get(case_id)?;
+    let (protocol, state) = at.get(case_id)?;
     Some(Banked {
         protocol: protocol.clone(),
-        state: None,
+        state: Some(state.clone()),
         role: role.clone(),
-        shape: None,
-        variant: None,
+        shape: Some(shape.clone()),
+        variant: variant_of(spec, (protocol, state, role), payload),
         payload: payload.clone(),
     })
 }

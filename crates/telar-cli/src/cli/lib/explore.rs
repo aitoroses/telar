@@ -7,7 +7,7 @@ use telar_powers::process::ExitCode;
 use telar_scenario::explore::{ExploreOptions, explore};
 use telar_scenario::loader::load_scenario;
 use telar_scenario::plugin::PluginSet;
-use telar_scenario::runner::{RunOptions, ScenarioOutcome, seed_trail};
+use telar_scenario::runner::{RunOptions, seed_trail};
 
 const USAGE: &str = "usage: telar scenario explore <scenario> --depth <n> [--max-states <m>] [--plugin <ns> --exec <bin> [--arg <v>...]]";
 const DEFAULT_MAX_STATES: usize = 10_000;
@@ -75,13 +75,10 @@ pub(super) fn cmd_explore<O: Write, E: Write>(
             return Ok(ExitCode::from(2));
         }
     };
-    let minted = if args.plugins.is_empty() {
-        None
-    } else {
-        match mint_process_power(&args.plugins) {
-            Ok(pair) => Some(pair),
-            Err(msg) => return usage(streams, msg),
-        }
+    let wanted = (!args.plugins.is_empty()).then(|| mint_process_power(&args.plugins));
+    let minted = match wanted.transpose() {
+        Ok(minted) => minted,
+        Err(msg) => return usage(streams, msg),
     };
     let plugins = minted
         .as_ref()
@@ -91,7 +88,10 @@ pub(super) fn cmd_explore<O: Write, E: Write>(
         .with_plugins(plugins.as_ref());
     let seed = match seed_trail(&loaded, options) {
         Ok(seed) => seed,
-        Err(outcome) => return usage(streams, seed_problem(&args.path, &outcome)),
+        Err(outcome) => {
+            let msg = format!("seed scenario {} does not pass: {outcome:?}", args.path);
+            return usage(streams, msg);
+        }
     };
     let options = ExploreOptions {
         depth: args.depth,
@@ -107,8 +107,4 @@ pub(super) fn cmd_explore<O: Write, E: Write>(
         }
         Err(msg) => usage(streams, msg),
     }
-}
-
-fn seed_problem(path: &str, outcome: &ScenarioOutcome) -> String {
-    format!("seed scenario {path} does not pass: {outcome:?}")
 }
