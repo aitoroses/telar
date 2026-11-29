@@ -9,9 +9,9 @@ use super::schema::{
 };
 use super::spec::{
     AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundKey, CasesSpec, ChildFilter,
-    ChildrenCondition, EffectSpec, EngineManagedFieldPolicy, ManagedFieldSource, MessageDecl,
-    NeedSpec, ProtocolAdmission, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
-    RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
+    ChildrenCondition, ClassDecl, EffectSpec, EngineManagedFieldPolicy, ManagedFieldSource,
+    MessageDecl, NeedSpec, ProtocolAdmission, ProtocolSpec, RecordDataSource, RecordMode,
+    RoleAnswerShapeMap, RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
 };
 use super::template::ParsedTemplate;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -74,6 +74,7 @@ pub(super) fn verify_semantics(
 
 pub(super) fn verify_new_installation_rules(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
     super::admit_acks::verify_new_installation_acks(cases, problems);
+    verify_new_installation_authorizations(cases, problems);
     for (pname, proto) in cases.protocols() {
         for (ri, remedy) in proto.steps.iter().enumerate() {
             let mut found = Vec::new();
@@ -87,6 +88,176 @@ pub(super) fn verify_new_installation_rules(cases: &CasesSpec, problems: &mut Ve
                     SpecProblemKind::SchemaViolation,
                 ))
             }));
+        }
+    }
+}
+
+fn verify_new_installation_authorizations(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
+    for (pname, proto) in cases.protocols() {
+        for (si, step) in proto.steps.iter().enumerate() {
+            let Some(answer_roles) = step_answer_roles(&step.needs) else {
+                continue;
+            };
+            let mut auths = Vec::new();
+            let path = format!("protocols.{pname}.steps[{si}].needs");
+            collect_auth_targets(&step.needs, &path, &mut auths);
+            for (target, npath) in auths {
+                check_step_auth_payable(
+                    cases,
+                    (&step.name, &answer_roles),
+                    (target, &npath),
+                    problems,
+                );
+            }
+        }
+    }
+}
+
+fn check_step_auth_payable(
+    cases: &CasesSpec,
+    (step, answer_roles): (&StepName, &BTreeSet<&RoleName>),
+    (target, npath): (&AuthorizationTarget, &str),
+    problems: &mut Vec<SpecProblem>,
+) {
+    let classes: Vec<(&ClassName, String)> = match target {
+        AuthorizationTarget::Fixed(class) => vec![(class, format!("{npath}.class"))],
+        AuthorizationTarget::FromCaseField {
+            allowed_classes, ..
+        } => allowed_classes
+            .iter()
+            .enumerate()
+            .map(|(i, class)| (class, format!("{npath}.allowedClasses[{i}]")))
+            .collect(),
+    };
+    for (class, cpath) in classes {
+        let Some(decl) = cases.classes().get(class) else {
+            continue;
+        };
+        if !class_payable_by(decl, answer_roles) {
+            problems.push(SpecProblem::new(
+                &cpath,
+                format!(
+                    "{}: step {step} cannot satisfy authorization class {class} from its answer roles",
+                    SpecProblemKind::UnpayableAuthorization.code(),
+                ),
+                SpecProblemKind::UnpayableAuthorization,
+            ));
+        }
+    }
+}
+
+fn class_payable_by(decl: &ClassDecl, answer_roles: &BTreeSet<&RoleName>) -> bool {
+    decl.authorized_roles
+        .iter()
+        .chain(decl.delegated_when_away.iter().map(|d| &d.role))
+        .any(|role| answer_roles.contains(role))
+}
+
+enum RoleConstraint<'a> {
+    Unrestricted,
+    Only(BTreeSet<&'a RoleName>),
+}
+
+impl RoleConstraint<'_> {
+    fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unrestricted, Self::Unrestricted | Self::Only(_))
+            | (Self::Only(_), Self::Unrestricted) => Self::Unrestricted,
+            (Self::Only(mut a), Self::Only(b)) => {
+                a.extend(b);
+                Self::Only(a)
+            }
+        }
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unrestricted, Self::Unrestricted) => Self::Unrestricted,
+            (Self::Unrestricted, Self::Only(roles)) | (Self::Only(roles), Self::Unrestricted) => {
+                Self::Only(roles)
+            }
+            (Self::Only(a), Self::Only(b)) => Self::Only(a.intersection(&b).copied().collect()),
+        }
+    }
+}
+
+struct NeedAnswerInfo<'a> {
+    constraint: RoleConstraint<'a>,
+    declared: BTreeSet<&'a RoleName>,
+    has_answer: bool,
+}
+
+fn step_answer_roles(needs: &[NeedSpec]) -> Option<BTreeSet<&RoleName>> {
+    let mut constraint = RoleConstraint::Unrestricted;
+    let mut declared = BTreeSet::new();
+    let mut has_answer = false;
+    for need in needs {
+        let info = need_answer_info(need);
+        has_answer |= info.has_answer;
+        declared.extend(info.declared);
+        constraint = constraint.intersect(info.constraint);
+    }
+    if !has_answer {
+        return None;
+    }
+    Some(match constraint {
+        RoleConstraint::Unrestricted => declared,
+        RoleConstraint::Only(roles) => roles,
+    })
+}
+
+fn need_answer_info(need: &NeedSpec) -> NeedAnswerInfo<'_> {
+    match need {
+        NeedSpec::Answer { roles, .. } => {
+            let set: BTreeSet<&RoleName> = roles.iter().collect();
+            NeedAnswerInfo {
+                constraint: RoleConstraint::Only(set.clone()),
+                declared: set,
+                has_answer: true,
+            }
+        }
+        NeedSpec::Any { of } => {
+            let mut constraint = RoleConstraint::Only(BTreeSet::new());
+            let mut declared = BTreeSet::new();
+            let mut has_answer = false;
+            for sub in of {
+                let info = need_answer_info(sub);
+                has_answer |= info.has_answer;
+                declared.extend(info.declared);
+                constraint = constraint.union(info.constraint);
+            }
+            NeedAnswerInfo {
+                constraint,
+                declared,
+                has_answer,
+            }
+        }
+        NeedSpec::Check { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Children { .. }
+        | NeedSpec::Message { .. }
+        | NeedSpec::BoundReached { .. } => NeedAnswerInfo {
+            constraint: RoleConstraint::Unrestricted,
+            declared: BTreeSet::new(),
+            has_answer: false,
+        },
+    }
+}
+
+fn collect_auth_targets<'a>(
+    needs: &'a [NeedSpec],
+    path: &str,
+    out: &mut Vec<(&'a AuthorizationTarget, String)>,
+) {
+    for (ni, need) in needs.iter().enumerate() {
+        match need {
+            NeedSpec::Authorization(target) => out.push((target, format!("{path}[{ni}]"))),
+            NeedSpec::Any { of } => collect_auth_targets(of, &format!("{path}[{ni}].of"), out),
+            NeedSpec::Check { .. }
+            | NeedSpec::Answer { .. }
+            | NeedSpec::Children { .. }
+            | NeedSpec::Message { .. }
+            | NeedSpec::BoundReached { .. } => {}
         }
     }
 }
