@@ -37,7 +37,7 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 
 - `just test` runs both explorer worlds to depth 3 and the number properties, in under 2 s.
 - `just formal` runs everything, with the explorer at depth 6 in release mode. The base world is 18,538 states, about 209,500 calls and 45,000 replays, in 8–9 s on 10 cores. The ack world, with `Send` and `Bind`, runs in about 5 s when run alone, plus two or three forged replays for each re-staged batch (E13). Both run together in 14–15 s.
-- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 7 minutes for 26 patches.
+- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 8 minutes for 28 patches.
 
 Run `just formal` on every change to the covered files, and `just formal-mutants` after you change a check or when a patch stops applying.
 
@@ -69,7 +69,7 @@ The explorer checks:
 - these calls on every existing case: the answers in `ANSWERS` (every answer variant in the spec, `Hold` and `Abort` from each role), `cancel_case`, and the owner going away or coming back;
 - every call sequence up to depth 6, with nested `outcome` and `conv` children, bound debts while talking and while closing, cascades, and delegation while the owner is away.
 
-The ack world is the same spec with `ask-ops` sending a message with a `read` ack and `ask-money` one with an `answer` ack. Both have `within: 10` and the policy `redeliver`, then `open` a `missed` case for `cos`. The `outcome` protocol also moves from `ordered` to `winding` when all its `conv` children are `closing`, and `winding` ends on `OutcomeResult` from `lead`. The send gate denies a message a seat sent directly, and an odd-numbered message to the late-bound seat while the clock is at or before 110, and allows the rest. A message withheld from every seat therefore stays `Withheld` until the late seat binds, and a step message withheld from the late seat is delivered by its redelivery. In the base world the gate denies an odd-numbered early message to every seat. Its calls are:
+The ack world is the same spec with `ask-ops` sending a message with a `read` ack and `ask-money` one with an `answer` ack. Both have `within: 10` and the policy `redeliver`, then `open` a `missed` case for `cos`. The `outcome` protocol also moves from `ordered` to `winding` when all its `conv` children are `closing`, and `winding` ends on `OutcomeResult` from `lead`. Until the clock passes 110, the send gate denies an odd-numbered step message to the late-bound seat. It denies a message a seat sent directly, except to the late-bound seat after 110. It allows the rest. A direct message therefore stays `Withheld` until the late seat binds after 110, which opens its receipt, and a step message withheld from the late seat is delivered by its redelivery. In the base world the gate denies a direct message, and an odd-numbered early message to every seat. Its calls are:
 
 - a small set of answers (`AskOps`, `AskMoney`, `Close`, `reason` from `cos`, `UserReply` from `owner`), `Order` on the root case and on the first nested `conv`, `Escalate` on the first `outcome` case, and `cancel_case` on the root case only;
 - for each message, a `read` and an ack from `owner`, and an ack from `cos` (the wrong role);

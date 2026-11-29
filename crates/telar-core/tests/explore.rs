@@ -52,6 +52,7 @@ mod tests {
         "copied input re-staged",
         "direct message withheld",
         "late seat caught up",
+        "withheld receipt reopened",
     ];
     const START: i64 = 100;
     const WITHIN: i64 = 10;
@@ -225,9 +226,13 @@ mod tests {
             };
             self.1.borrow_mut().push((message.clone(), origin.clone()));
             let odd = message.as_str().ends_with(['1', '3', '5', '7', '9']);
-            let late_seat = self.2 == Profile::Base || input.seat.id.as_str() == LATE_SEAT;
-            let direct = matches!(origin, Some(SendOrigin::Seat { .. }));
-            if !direct && (!odd || !late_seat || self.0.get() > LATE) {
+            let (early, late) = (self.0.get() <= LATE, input.seat.id.as_str() == LATE_SEAT);
+            let held = if matches!(origin, Some(SendOrigin::Seat { .. })) {
+                early || !late
+            } else {
+                odd && early && (late || self.2 == Profile::Base)
+            };
+            if !held {
                 return Ok(SendVerdict::Allow);
             }
             let reason = NonEmptyString::new("odd message").map_err(|err| GateError::Failed {
@@ -541,6 +546,7 @@ mod tests {
         Owed,
         Withheld,
         Reopened(i64),
+        Breached,
     }
 
     enum Event {
@@ -575,7 +581,7 @@ mod tests {
             let miss = self.misses.last().map(|m| m.1);
             let opened = match self.hold {
                 Hold::Reopened(at) => Some(at),
-                Hold::Owed | Hold::Withheld => None,
+                Hold::Owed | Hold::Withheld | Hold::Breached => None,
             };
             miss.into_iter().chain(opened).max().unwrap_or(self.at)
         }
@@ -606,7 +612,7 @@ mod tests {
             match event {
                 Event::Delivered(seat) => self.deliver(seat, at),
                 Event::Withheld => self.withhold(),
-                Event::Missed(attempt) => self.misses.push((attempt, at)),
+                Event::Missed(attempt) => self.miss(attempt, at),
                 Event::Read if meets(Ack::Read) => self.met = Some(self.misses.len()),
                 Event::Acked if meets(Ack::Answer) => self.met = Some(self.misses.len()),
                 Event::Read | Event::Acked => {}
@@ -618,6 +624,13 @@ mod tests {
                 self.hold = Hold::Reopened(at);
             }
             self.held.insert(seat);
+        }
+
+        fn miss(&mut self, attempt: u32, at: i64) {
+            if self.hold == Hold::Withheld {
+                self.hold = Hold::Breached;
+            }
+            self.misses.push((attempt, at));
         }
 
         fn withhold(&mut self) {
@@ -692,10 +705,20 @@ mod tests {
     }
 
     fn miss_fault(m: &Msg, now: i64) -> Option<&'static str> {
+        if m.hold == Hold::Breached {
+            return Some("a message withheld from every seat ran a miss");
+        }
+        let reopened = match m.hold {
+            Hold::Reopened(at) => at,
+            Hold::Owed | Hold::Withheld | Hold::Breached => m.at,
+        };
         let mut base = m.at;
         for (n, (attempt, at)) in m.misses.iter().enumerate() {
             if usize::try_from(*attempt) != Ok(n.saturating_add(1)) {
                 return Some("an attempt ran twice or out of order");
+            }
+            if reopened < *at {
+                base = base.max(reopened);
             }
             if *at <= base.saturating_add(WITHIN) {
                 return Some("a miss ran before its deadline");
@@ -1258,6 +1281,10 @@ mod tests {
             let caught_up = matches!(e.fact(), Fact::MessageDelivered(_)) && binds(e);
             out.extend(caught_up.then_some("late seat caught up"));
         }
+        let reopened = ledger(trail)
+            .iter()
+            .any(|m| matches!(m.hold, Hold::Reopened(_)));
+        out.extend(reopened.then_some("withheld receipt reopened"));
         out
     }
 
