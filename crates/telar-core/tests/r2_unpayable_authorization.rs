@@ -247,4 +247,76 @@ mod tests {
             closed.cases()
         );
     }
+
+    fn close_answer(roles: &[&str]) -> Value {
+        json!({
+            "kind": "answer",
+            "roles": roles,
+            "shape": "outcome-ans",
+            "variants": ["CloseDespiteRegression"]
+        })
+    }
+
+    #[test]
+    fn mixed_any_with_non_answer_branch_preserves_answer_roles() {
+        let mut spec = base_spec();
+        spec["protocols"]["outcome"]["steps"][1]["needs"] = json!([
+            close_answer(&["chief-of-staff"]),
+            {
+                "kind": "any",
+                "of": [
+                    close_answer(&["lead"]),
+                    { "kind": "children", "condition": "ended", "allowEmpty": true }
+                ]
+            },
+            { "kind": "authorization", "class": "ops" }
+        ]);
+        admit(&spec).unwrap();
+
+        spec["protocols"]["outcome"]["steps"][1]["needs"][2]["class"] = json!("money");
+        let errs = admit(&spec).unwrap_err();
+        assert_unpayable(
+            &errs,
+            "protocols.outcome.steps[1].needs[2].class",
+            "close-despite-regression",
+            "money",
+        );
+
+        spec["protocols"]["outcome"]["steps"][1]["needs"][2]["class"] = json!("ops");
+        spec["protocols"]["outcome"]["steps"][1]["needs"][1]["of"] =
+            json!([close_answer(&["lead"])]);
+        let errs = admit(&spec).unwrap_err();
+        assert_unpayable(
+            &errs,
+            "protocols.outcome.steps[1].needs[2].class",
+            "close-despite-regression",
+            "ops",
+        );
+    }
+
+    #[test]
+    fn mixed_any_without_outer_answer_bounds_to_declared_answer_roles() {
+        let mut spec = base_spec();
+        spec["protocols"]["outcome"]["steps"][1]["needs"] = json!([
+            {
+                "kind": "any",
+                "of": [
+                    close_answer(&["lead"]),
+                    { "kind": "children", "condition": "ended", "allowEmpty": true }
+                ]
+            },
+            { "kind": "authorization", "class": "money" }
+        ]);
+        let errs = admit(&spec).unwrap_err();
+        assert_unpayable(
+            &errs,
+            "protocols.outcome.steps[1].needs[1].class",
+            "close-despite-regression",
+            "money",
+        );
+
+        spec["protocols"]["outcome"]["steps"][1]["needs"][0]["of"][0]["roles"] =
+            json!(["lead", "user"]);
+        admit(&spec).unwrap();
+    }
 }
