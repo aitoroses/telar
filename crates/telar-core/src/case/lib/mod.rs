@@ -7,6 +7,7 @@ mod digest;
 mod effects;
 mod engine;
 mod engine_ops;
+mod inbox;
 mod queries;
 mod reducer;
 mod rule_version;
@@ -14,10 +15,12 @@ mod steps;
 
 pub use self::admission::{Admission, Candidate};
 pub use self::answer::{AdmittedAnswer, answer_instructions, answer_instructions_for_variant};
+pub use self::delivery::AckStatus;
 pub use self::engine::{
     BoundSeat, Engine, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability,
     SendMessageRequest,
 };
+pub use self::inbox::{SeatDelivery, SeatMessage};
 pub use self::queries::{
     AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,
 };

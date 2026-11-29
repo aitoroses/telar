@@ -1,0 +1,11 @@
+{
+  "format": "telar.scenario/1",
+  "id": "show/rung-both",
+  "title": "Each rung has its own seat, so no variant is unseated",
+  "spec": "rung.spec.json",
+  "steps": [
+    {"input": {"kind": "open", "protocol": "work", "data": {}, "as": "c"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "writer", "labels": {"rung": "cheap"}, "as": "cheap"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "writer", "labels": {"rung": "strong"}, "as": "strong"}}
+  ]
+}

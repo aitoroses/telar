@@ -1,0 +1,22 @@
+{
+  "format": "telar.scenario/1",
+  "id": "show/withheld",
+  "title": "A message withheld from a seat that then closes stays in its view after the redelivery",
+  "spec": "withheld.spec.json",
+  "steps": [
+    {"input": {"kind": "open", "protocol": "work", "data": {}, "as": "c"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "writer", "as": "w"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "labels": {"model": "m-1"}, "as": "a"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "labels": {"model": "m-2"}, "as": "b"}},
+    {
+      "input": {"kind": "message", "case": "$c", "seat": "$w", "toRole": "lead", "messageKind": "brief", "payload": {"text": "hello"}},
+      "bind": {"m1": {"kind": "message", "messageKind": "brief", "case": "$c"}},
+      "expect": {"trail": {"counts": [{"match": {"kind": "message-withheld", "message": "$m1"}, "equals": 1}, {"match": {"kind": "message-delivered", "message": "$m1"}, "equals": 1}]}}
+    },
+    {"input": {"kind": "close-seat", "seat": "$a"}},
+    {
+      "input": {"kind": "clock", "advanceMs": 5000},
+      "expect": {"trail": {"contains": [{"kind": "ack-missed", "message": "$m1"}, {"kind": "message-delivered", "message": "$m1", "attempt": 2}]}}
+    }
+  ]
+}

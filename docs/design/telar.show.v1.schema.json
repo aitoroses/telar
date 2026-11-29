@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://telar.dev/schemas/telar.show.v1.schema.json",
+  "title": "telar.show/1",
+  "description": "View printed by telar show --json: the seat view with --seat, the host view without. Every field comes from an engine query.",
+  "oneOf": [{"$ref": "#/$defs/seatView"}, {"$ref": "#/$defs/hostView"}],
+  "$defs": {
+    "id": {"type": "string", "minLength": 1},
+    "ids": {"type": "array", "items": {"$ref": "#/$defs/id"}},
+    "optionalId": {"type": ["string", "null"], "minLength": 1},
+    "ms": {"type": ["integer", "null"], "minimum": 0},
+    "debt": {
+      "description": "An open debt. message names the message an ack debt answers. boundReached names the step whose bound was reached.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["case", "role", "shape", "variants"],
+      "properties": {
+        "case": {"$ref": "#/$defs/id"},
+        "role": {"$ref": "#/$defs/id"},
+        "shape": {"$ref": "#/$defs/id"},
+        "variants": {"type": ["array", "null"], "items": {"$ref": "#/$defs/id"}},
+        "message": {"$ref": "#/$defs/id"},
+        "boundReached": {"$ref": "#/$defs/id"}
+      }
+    },
+    "binding": {
+      "oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["kind", "case"], "properties": {"kind": {"const": "case"}, "case": {"$ref": "#/$defs/id"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "scope"], "properties": {"kind": {"const": "scope"}, "scope": {"$ref": "#/$defs/id"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "all"}}}
+      ]
+    },
+    "seat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "role", "binding", "labels", "phase"],
+      "properties": {"id": {"$ref": "#/$defs/id"}, "role": {"$ref": "#/$defs/id"}, "binding": {"$ref": "#/$defs/binding"}, "labels": {"type": "object"}, "phase": {"enum": ["active", "closed"]}}
+    },
+    "case": {
+      "description": "A case in the seat's view. Blind rule C decides which cases appear and their data.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "protocol", "parent", "scope", "state", "phase", "data"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "protocol": {"$ref": "#/$defs/id"},
+        "parent": {"$ref": "#/$defs/optionalId"},
+        "scope": {"$ref": "#/$defs/optionalId"},
+        "state": {"$ref": "#/$defs/id"},
+        "phase": {"enum": ["open", "final-pending-effects", "closed", "cancelled"]},
+        "data": {"type": "object"}
+      }
+    },
+    "message": {
+      "description": "A message delivered or withheld to this seat. text is null and read is false when it was withheld.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["case", "message", "kind", "ack", "delivery", "text", "read"],
+      "properties": {
+        "case": {"$ref": "#/$defs/id"},
+        "message": {"$ref": "#/$defs/id"},
+        "kind": {"$ref": "#/$defs/id"},
+        "ack": {"enum": ["none", "open", "withheld", "met", "exhausted"]},
+        "delivery": {"enum": ["delivered", "withheld"]},
+        "text": {"type": ["string", "null"]},
+        "read": {"type": "boolean"}
+      }
+    },
+    "seatView": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "view", "seat", "debts", "cases", "messages"],
+      "properties": {
+        "format": {"const": "telar.show/1"},
+        "view": {"const": "seat"},
+        "seat": {"$ref": "#/$defs/seat"},
+        "debts": {"type": "array", "items": {"$ref": "#/$defs/debt"}},
+        "cases": {"type": "array", "items": {"$ref": "#/$defs/case"}},
+        "messages": {"type": "array", "items": {"$ref": "#/$defs/message"}}
+      }
+    },
+    "awaitedCheck": {"type": "object", "additionalProperties": false, "required": ["check", "args"], "properties": {"check": {"$ref": "#/$defs/id"}, "args": {"type": "object"}}},
+    "unreadSeat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seat", "messages"],
+      "properties": {
+        "seat": {"$ref": "#/$defs/id"},
+        "messages": {
+          "type": "array",
+          "items": {"type": "object", "additionalProperties": false, "required": ["case", "message"], "properties": {"case": {"$ref": "#/$defs/id"}, "message": {"$ref": "#/$defs/id"}}}
+        }
+      }
+    },
+    "openReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["case", "message", "toRole", "kind", "deliveredSeats", "deadlineAt"],
+      "properties": {
+        "case": {"$ref": "#/$defs/id"},
+        "message": {"$ref": "#/$defs/id"},
+        "toRole": {"$ref": "#/$defs/id"},
+        "kind": {"enum": ["read", "answer"]},
+        "deliveredSeats": {"$ref": "#/$defs/ids"},
+        "deadlineAt": {"$ref": "#/$defs/ms"}
+      }
+    },
+    "hostView": {
+      "description": "unseatedDebts are debts no active seat owes. unreadSeats are active seats with delivered messages they have not read. endedSeats are active seats whose admitted cases have all closed or been cancelled.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "view", "awaitedChecks", "unseatedDebts", "unreadSeats", "openReceipts", "nextDeadline", "endedSeats"],
+      "properties": {
+        "format": {"const": "telar.show/1"},
+        "view": {"const": "host"},
+        "awaitedChecks": {"type": "array", "items": {"$ref": "#/$defs/awaitedCheck"}},
+        "unseatedDebts": {"type": "array", "items": {"$ref": "#/$defs/debt"}},
+        "unreadSeats": {"type": "array", "items": {"$ref": "#/$defs/unreadSeat"}},
+        "openReceipts": {"type": "array", "items": {"$ref": "#/$defs/openReceipt"}},
+        "nextDeadline": {"$ref": "#/$defs/ms"},
+        "endedSeats": {"$ref": "#/$defs/ids"}
+      }
+    }
+  }
+}

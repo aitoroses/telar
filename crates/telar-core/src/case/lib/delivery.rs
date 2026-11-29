@@ -1,3 +1,4 @@
+use super::inbox::record_withholding;
 use super::{CasePhase, CaseRecord, CaseTable, DeliveryRule, HookArgs, ReplayError, TrackedRule};
 use crate::protocol::{
     AckDecl, CaseId, CasesSpec, ExactJson, FactId, MessageKindName, NamespacedName, RoleName,
@@ -10,12 +11,25 @@ use crate::world::{
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::case) enum AckStatus {
+pub enum AckStatus {
     None,
     Open,
     Withheld,
     Met,
     Exhausted,
+}
+
+impl AckStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Open => "open",
+            Self::Withheld => "withheld",
+            Self::Met => "met",
+            Self::Exhausted => "exhausted",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +41,8 @@ pub(in crate::case) struct RecordedMessage {
     pub origin: SendOrigin,
     pub delivered_seats: BTreeSet<SeatId>,
     pub withheld_seats: BTreeSet<SeatId>,
+    pub read_seats: BTreeSet<SeatId>,
+    pub withheld_from: BTreeSet<SeatId>,
     pub current_attempt: Attempt,
     pub deadline_base_at: TimestampMs,
     pub ack_status: AckStatus,
@@ -82,6 +98,8 @@ pub(super) fn record_message_and_queue_deliveries(
             origin: meta.origin.clone(),
             delivered_seats: BTreeSet::new(),
             withheld_seats: BTreeSet::new(),
+            read_seats: BTreeSet::new(),
+            withheld_from: BTreeSet::new(),
             current_attempt: Attempt::FIRST,
             deadline_base_at: meta.at,
             ack_status,
@@ -339,6 +357,7 @@ pub(super) fn apply_delivery_fact(
         ));
     }
     verify_hook_match(table, spec, &expected, &expected_verdict)?;
+    record_withholding(table, fact);
     if let Some(rec) = table.cases.get_mut(case_id)
         && let Some(msg) = rec.messages.iter_mut().find(|m| &m.fact_id == message)
     {
