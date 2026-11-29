@@ -1,0 +1,13 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/two-stranded",
+  "title": "Two jobs split into no parts in the seed, so one world strands both",
+  "spec": "zero-part-split.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {"input": {"kind": "open", "protocol": "job", "data": {}, "as": "j1"}},
+    {"input": {"kind": "answer", "case": "$j1", "seat": "$l", "payload": {"_tag": "None"}}},
+    {"input": {"kind": "open", "protocol": "job", "data": {}, "as": "j2"}},
+    {"input": {"kind": "answer", "case": "$j2", "seat": "$l", "payload": {"_tag": "None"}}}
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/withheld-brief",
+  "title": "The send hook withholds a brief from the User; the conversation still owes chief-of-staff's reply",
+  "spec": "withheld-brief.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "cos", "as": "cos"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "user", "as": "u"}},
+    {"input": {"kind": "open", "protocol": "conv", "data": {}, "as": "c1"}},
+    {"input": {"kind": "answer", "case": "$c1", "seat": "$cos", "payload": {}}},
+    {"input": {"kind": "open", "protocol": "conv", "data": {}, "as": "c2"}},
+    {
+      "input": {"kind": "message", "case": "$c2", "seat": "$cos", "toRole": "user", "messageKind": "brief", "payload": {"text": "secret plan"}},
+      "bind": {"m1": {"kind": "message", "messageKind": "brief"}},
+      "expect": {"trail": {"contains": [{"kind": "message-withheld", "message": "$m1", "seat_id": "$u"}], "absent": [{"kind": "message-delivered"}]}}
+    }
+  ]
+}

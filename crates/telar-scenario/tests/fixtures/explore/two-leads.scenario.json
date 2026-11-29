@@ -1,0 +1,13 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/two-leads",
+  "title": "Two leads can each finish the open job",
+  "spec": "clean.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l1"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l2"}},
+    {"input": {"kind": "open", "protocol": "job", "data": {}, "as": "j1"}},
+    {"input": {"kind": "answer", "case": "$j1", "seat": "$l1", "payload": {}}},
+    {"input": {"kind": "open", "protocol": "job", "data": {}, "as": "j2"}}
+  ]
+}
