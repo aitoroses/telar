@@ -1,5 +1,9 @@
 # Authority comes from the seat, never from the payload
 
+## Status
+
+Accepted.
+
 2026-11-27 · build log, design decisions for the engine slice of guild's first protocol.
 
 An installation such as guild lets one seat decide in the User's name when the User is away, except for some classes. If an answer could carry a field saying under whose authority it is given, any seat could claim any authority.

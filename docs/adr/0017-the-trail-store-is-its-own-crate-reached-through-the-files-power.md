@@ -1,5 +1,9 @@
 # The trail store is its own crate, reached through the files power
 
+## Status
+
+Accepted.
+
 2026-11-27 · build log, design decisions for the first engine slice.
 
 On 2026-11-27 the maintainer, running the build on the User's (Aitor) handover, chose to put the SQLite trail store in its own crate, `telar-store`, beside `telar-std`, over putting it in `telar-std`. SQLite is a C build, and keeping it out leaves `telar-std` pure Rust and the core pure (rules A2 and A3, [ADR 0002](0002-telar-is-a-new-repo-with-strict-rules-enforced-from-the-first-commit.md)).

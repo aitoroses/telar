@@ -1,6 +1,8 @@
 # std judgment contract (`telar-std::judgment`)
 
-A judgment is a closed question answered by a ladder of seats. The engine runs it as an ordinary protocol. This document is the published contract for that protocol. It is written from [T7a §2](t7a-computed-checks-and-seat-labels.md) and proved by [`examples/std-judgment-vectors.json`](examples/std-judgment-vectors.json).
+A judgment is a closed question answered by a ladder of seats. The engine runs it as an ordinary protocol. This document is the published contract for that protocol. It is proved by [`examples/std-judgment-vectors.json`](../design/examples/std-judgment-vectors.json).
+
+[telar#124](https://github.com/aitoroses/telar/issues/124) tracks the std generator that will replace this contract for installations.
 
 telar owns the shape. An installation generates the protocol in its own builder and proves its generator equal to the vectors. `telar-std::judgment` ships the reference generator (`JudgmentSpec::generate`), which compiles against the public surface of `telar-core` only ([ADR 0012](../adr/0012-std-is-user-land-and-that-is-checked.md)).
 
@@ -17,14 +19,14 @@ The generator takes its input (below) and returns the judgment protocol: one JSO
 
 `<q>` is the question id. It must be an identifier (`^[a-z][a-z0-9-]*$`), so its names never collide with another question's.
 
-**What is hashed.** The protocol hash is the SHA-256, as 64 lowercase hex digits, of the UTF-8 bytes of the RFC 8785 (JCS) form of this four-member object. The design says "the protocol object's JCS". The protocol declaration alone names schemas, a check and role labels it does not define, so a generator could match it and still differ in an answer shape. The four members pin all of it. `roles` carries only `seatLabels`, because the `view` of a role is the installation's choice.
+**What is hashed.** The protocol hash is the SHA-256, as 64 lowercase hex digits, of the UTF-8 bytes of the RFC 8785 (JCS) form of this four-member object. The protocol declaration alone names schemas, a check and role labels it does not define, so a generator could match it and still differ in an answer shape. The four members pin all of it. `roles` carries only `seatLabels`, because the `view` of a role is the installation's choice.
 
 Check a vector by hand:
 
 ```sh
-jq -j '.vectors[0].protocolJcs' std-judgment-vectors.json | shasum -a 256
-jq -r '.vectors[0].protocolHash' std-judgment-vectors.json
-jq -j '.vectors[0].protocolJcs | fromjson' std-judgment-vectors.json | jq -cS . | tr -d '\n' | shasum -a 256
+jq -j '.vectors[0].protocolJcs' docs/design/examples/std-judgment-vectors.json | shasum -a 256
+jq -r '.vectors[0].protocolHash' docs/design/examples/std-judgment-vectors.json
+jq -j '.vectors[0].protocolJcs | fromjson' docs/design/examples/std-judgment-vectors.json | jq -cS . | tr -d '\n' | shasum -a 256
 ```
 
 The first two lines print the same hash. The third re-sorts the parsed object with `jq` and prints it again, which proves the string is in canonical key order.
@@ -37,7 +39,7 @@ An installation puts the object into its spec by taking the union of each sectio
 |---|---|
 | `question` | The question id, an identifier. It is the protocol name |
 | `input` | The `TypeSchema` of the question's input. The case data field `input` has this schema |
-| `rationale` | The rationale schema, a `TypeSchema` of kind `string`. An installation may annotate it ([T6a](t6a-answers-by-file-and-delivery.md)). The vectors use `{ "kind": "string", "nonEmpty": true }` |
+| `rationale` | The rationale schema, a `TypeSchema` of kind `string`. An installation may annotate it. The vectors use `{ "kind": "string", "nonEmpty": true }` |
 | `kind` | `{ "choice": { "options": [id, ...], "evidenceRequired": bool } }` or `{ "custom": { "fields": { <name>: <field decl> }, "outcomes": [id, ...], "record": [name, ...] } }` |
 | `rungs` | Non-empty list of `{ "role", "label" }`, rung 0 first. Two rungs of one role need distinct labels |
 | `policy` | `{ "evaluator", "params", "paramsSchema" }`: the evaluator id, its parameters as data, and the `TypeSchema` the engine validates them against |
@@ -122,11 +124,11 @@ An evaluator holds if and only if the policy's decision equals `expect`. At the 
 - `telar.std/ladder/1`. Params: `{ "thresholds": [number, ...] }`, one entry per rung except the last. At rung `k`, the policy settles on the last answer's `option` when its `probability` is at or above `thresholds[k]`. Otherwise it continues. At the last rung it always settles on that option.
 - `telar.std/compare/1`. Arguments `{ left, op, right }` with `op` one of `eq`, `ne`, `lt`, `le`, `gt`, `ge`. `lt`, `le`, `gt` and `ge` compare two numbers or two strings.
 
-Majority and score policies are user land. A guild plugin fills them through the stdio hook with the same arguments ([ADR 0023](../adr/0023-an-installation-extends-a-scenario-run-through-a-stdio-hook.md)).
+Majority and score policies are user land. An installation supplies those evaluators with the same arguments.
 
 ## Vectors
 
-[`examples/std-judgment-vectors.json`](examples/std-judgment-vectors.json) holds `specShell` (a full spec with no protocol, used to admit each vector) and three fixtures. Each fixture has the generator `input` as data, `protocolJcs` and `protocolHash`.
+[`examples/std-judgment-vectors.json`](../design/examples/std-judgment-vectors.json) holds `specShell` (a full spec with no protocol, used to admit each vector) and three fixtures. Each fixture has the generator `input` as data, `protocolJcs` and `protocolHash`.
 
 | Fixture | Kind | Rungs | Evaluator | In telar |
 |---|---|---|---|---|
@@ -136,7 +138,7 @@ Majority and score policies are user land. A guild plugin fills them through the
 
 `kind-score-3` never runs in telar. Its spec is admitted, and preflight reports `guild.score` as an unfilled plugin point. An installation proves its generator on the `choice` fixtures with the vector's rationale schema, and on `kind-score-3` once it has a score kind.
 
-## Choices the design left open
+## Generator rules
 
 - The hashed object is the four-member protocol, not the protocol declaration alone.
 - A kind declares its own fields, and the generator adds `cost` and `rationale`.

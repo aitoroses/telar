@@ -1,4 +1,4 @@
-check: fmt-check source-check rules lint test hygiene
+check: fmt-check source-check rules lint test hygiene adr-status
 
 fmt:
     cargo fmt --all
@@ -60,6 +60,9 @@ hygiene:
     taplo check
     actionlint
     zizmor .github/workflows
+
+adr-status:
+    awk -f scripts/adr-status.awk docs/adr/*.md
 
 map:
     #!/usr/bin/env bash

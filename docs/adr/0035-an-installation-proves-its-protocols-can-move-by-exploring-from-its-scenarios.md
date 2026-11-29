@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted with R3 PR 1a ([design](../design/r3-explore.md)). PR 1a builds answers with banked payloads (A1), the next deadline (A3), reads (A4), seating (A5), P1 and P3. Observed checks (A2), generated payloads, P2 and `--strict-payloads` follow in PR 1b. Availability (A6) and message-need sends (A7) follow in PR 2.
+Accepted. Remaining implementation is tracked in [telar#132](https://github.com/aitoroses/telar/issues/132).
 
 ## Context
 

@@ -1,5 +1,9 @@
 # Replay and live share one evidence reducer
 
+## Status
+
+Accepted.
+
 2026-11-27 · build log, design decisions for the first engine slices (the reviewer's finding F18).
 
 A step moves only when its needs are justified by recorded evidence, and replay must reach the same verdict as the live run did. The first design let a check's evidence count if it was recorded on the current visit of a state or earlier in the same batch. The reviewer's finding F18 asked to remove that exception and give live and replay one reducer.

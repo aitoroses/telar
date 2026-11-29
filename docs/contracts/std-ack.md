@@ -1,6 +1,8 @@
 # std ack contract
 
-A message kind can ask its receiver for an ack. std publishes two things about it: the shape of an answer ack, and the miss policy it installs by default. This document is the contract. It is written from [T9a §2](t9a-acks-and-deadlines.md) and proved by [`examples/std-ack-parity.json`](examples/std-ack-parity.json) and the runnable examples named under [Check it](#check-it).
+A message kind can ask its receiver for an ack. std publishes two things about it: the shape of an answer ack, and the miss policy it installs by default. This document is the contract. It is proved by [`examples/std-ack-parity.json`](../design/examples/std-ack-parity.json) and the runnable examples named under [Check it](#check-it).
+
+[telar#124](https://github.com/aitoroses/telar/issues/124) tracks the std generator that will replace this contract for installations.
 
 telar owns the shape. An installation declares it in its spec and proves its builder equal to the fixture. The core does not know the default policy below. It is data in the spec, so an installation replaces it by writing a different list ([ADR 0012](../adr/0012-std-is-user-land-and-that-is-checked.md)).
 
@@ -68,7 +70,7 @@ WHERE r.kind IN ('message-read', 'message-acked');
 
 ## Check it
 
-The scenarios use the spec `examples/t9a-ack.spec.json`, which declares std's default policy with a protocol `missed-ack` and a responsible role `chief`. They need the send hook plugin that the spec names, as `crates/telar-cli/tests/t9a_acks_cli.rs` shows.
+The scenarios use the spec [`examples/t9a-ack.spec.json`](../design/examples/t9a-ack.spec.json), which declares std's default policy with a protocol `missed-ack` and a responsible role `chief`. They need the send hook plugin that the spec names, as [`crates/telar-cli/tests/t9a_acks_cli.rs`](../../crates/telar-cli/tests/t9a_acks_cli.rs) shows.
 
 | Scenario | Proves |
 |---|---|

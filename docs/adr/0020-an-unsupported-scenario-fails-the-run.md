@@ -1,5 +1,9 @@
 # An unsupported scenario fails the run
 
+## Status
+
+Accepted.
+
 2026-11-27 · build log, a design decision for the first engine slice; [ADR 0016](0016-scenarios-are-written-in-code-and-run-as-data.md).
 
 A runner reports a scenario it cannot run as unsupported, never as passed ([ADR 0016](0016-scenarios-are-written-in-code-and-run-as-data.md)). A run in which most scenarios are unsupported and none fail would still read as green.
