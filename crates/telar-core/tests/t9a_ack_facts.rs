@@ -146,7 +146,7 @@ mod tests {
     }
 
     const REPLAY_REFUSED_ROWS: &[Row] = &[
-        ("clock-advanced", None, r#"{"at_ms":500}"#),
+        ("clock-advanced", None, r#"{"at_ms":501}"#),
         (
             "message-read",
             Some("c-000001"),

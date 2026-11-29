@@ -26,15 +26,31 @@ fn check_case_and_seat<'a>(
     case_id: &CaseId,
     seat_id: &SeatId,
 ) -> Result<(&'a CaseRecord, EligibleSeat<'a>), EngineError> {
+    let rec = table
+        .cases
+        .get(case_id)
+        .ok_or_else(|| EngineError::UnknownCase {
+            case_id: case_id.as_str().to_owned(),
+        })?;
+    if rec.snapshot.phase() != CasePhase::Open {
+        return Err(EngineError::CaseNotOpen {
+            case_id: case_id.as_str().to_owned(),
+        });
+    }
+    check_receipt_case_and_seat(table, case_id, seat_id)
+}
+
+pub(super) fn check_receipt_case_and_seat<'a>(
+    table: &'a CaseTable,
+    case_id: &CaseId,
+    seat_id: &SeatId,
+) -> Result<(&'a CaseRecord, EligibleSeat<'a>), EngineError> {
     let cid = || case_id.as_str().to_owned();
     let sid = || seat_id.as_str().to_owned();
     let rec = table
         .cases
         .get(case_id)
         .ok_or_else(|| EngineError::UnknownCase { case_id: cid() })?;
-    if rec.snapshot.phase() != CasePhase::Open {
-        return Err(EngineError::CaseNotOpen { case_id: cid() });
-    }
     let seat = table
         .seats
         .get(seat_id)
@@ -597,7 +613,7 @@ pub(super) fn run_send_message<S: TrailStore, C: Clock>(
 }
 
 fn stage_step_and_close<S: TrailStore, C: Clock>(
-    engine: &Engine<S, C>,
+    engine: &mut Engine<S, C>,
     staged: &mut StagedBatch,
     case_id: &CaseId,
     (proto, step): (&ProtocolSpec, &StepSpec),

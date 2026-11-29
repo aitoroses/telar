@@ -1,3 +1,4 @@
+mod acks;
 mod answer;
 mod computed;
 mod delivery;
@@ -16,6 +17,7 @@ pub use self::engine::{
 };
 pub use self::queries::{DebtReason, OpenDebt};
 
+use self::acks::restage_batch;
 use self::computed::{
     BatchEvaluator, RecordedPlugins, Selector, recorded_answers, select_step, verify_check_method,
 };
@@ -1220,9 +1222,10 @@ pub(super) fn replay_entries(
     let mut plugins = RecordedPlugins(evaluators);
     for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
         verify_batch_timestamp(batch)?;
+        let consumed = restage_batch(&reducer, batch, (validators, &mut plugins))?;
         let mut memo = recorded_answers(batch)?;
         let mut answers = BatchEvaluator::new(&mut plugins, &mut memo);
-        for entry in batch {
+        for entry in batch.iter().skip(consumed) {
             reducer.apply_entry(entry, validators, &mut answers)?;
         }
         if let Some(last) = batch.last() {
