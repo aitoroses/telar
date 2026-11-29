@@ -20,13 +20,13 @@ mod tests {
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatRecord, ViewKind};
     use telar_core::trail::{
-        BoundResolutionKind, Entry, Fact, MessageOrigin, MissActionKind, StoredEntry, TrailStore,
+        BoundResolutionKind, Entry, Fact, MemoryTrailStore, MessageOrigin, MissActionKind,
+        StoredEntry, TrailStore,
     };
     use telar_core::world::{
         GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendOrigin, SendSubject,
         SendVerdict, TimestampMs,
     };
-    use telar_store::memory::MemoryTrailStore;
 
     const SPEC: &str = include_str!("fixtures/guild-like.spec.json");
     const SHALLOW: usize = 3;

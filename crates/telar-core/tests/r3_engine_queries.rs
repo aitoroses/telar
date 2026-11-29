@@ -8,11 +8,11 @@ mod tests {
         StoredInstallationSpec, ValidatorRegistry,
     };
     use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::trail::MemoryTrailStore;
     use telar_core::world::{
         CheckEvaluator, GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendVerdict,
         TimestampMs,
     };
-    use telar_store::memory::MemoryTrailStore;
 
     type Eng = Engine<MemoryTrailStore, ManualClock>;
 

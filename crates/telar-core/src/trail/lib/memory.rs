@@ -1,7 +1,7 @@
+use super::{Entry, Seq, StoreError, StoredEntry, StoredSpecArtifact, TrailStore};
+use crate::protocol::{CasesHash, sha256_hex};
+use crate::world::TimestampMs;
 use std::collections::{BTreeMap, BTreeSet};
-use telar_core::protocol::{CasesHash, sha256_hex};
-use telar_core::trail::{Entry, Seq, StoreError, StoredEntry, StoredSpecArtifact, TrailStore};
-use telar_core::world::TimestampMs;
 
 #[derive(Debug, Default, Clone)]
 pub struct MemoryTrailStore {

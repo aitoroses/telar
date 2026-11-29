@@ -6,9 +6,8 @@ mod tests {
         CasesHash, CheckId, DataMap, InstallationSpec, ProtocolName, ValidatorRegistry,
         parse_exact_json,
     };
-    use telar_core::trail::{Seq, StoreError, TrailStore};
+    use telar_core::trail::{MemoryTrailStore, Seq, StoreError, TrailStore};
     use telar_core::world::{CheckEvaluator, ManualClock, NoEvaluators, TimestampMs};
-    use telar_store::memory::MemoryTrailStore;
 
     const GATED_SPEC_JSON: &str =
         include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
