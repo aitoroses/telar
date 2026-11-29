@@ -3,8 +3,8 @@ use super::computed::evaluate_step_computed;
 use super::delivery::{AckStatus, RecordedMessage, checked_hook_verdict, queue_message_deliveries};
 use super::effects::{PendingEffect, admit_child_open_data};
 use super::engine::{
-    EngineError, HookGate, NextCounters, StagedBatch, Stager, WorldCheck, check_recipients,
-    opened_fact,
+    EngineError, HookGate, NextCounters, OpenMarkers, StagedBatch, Stager, WorldCheck,
+    check_recipients, opened_fact,
 };
 use super::engine_ops::{
     AnswerFacts, admitted_step, check_receipt_case_and_seat, parse_bound_resolution,
@@ -220,9 +220,7 @@ pub(super) fn apply_ack_missed(
     }
     msg.withheld_seats.clear();
     let to_role = msg.to_role.clone();
-    let scope = rec.snapshot.scope().map(ToOwned::to_owned);
-    let target = (case_id, message);
-    queue_message_deliveries(table, target, (&to_role, scope.as_deref()), plan.next);
+    queue_message_deliveries(table, (case_id, message), &to_role, plan.next);
     Ok(())
 }
 
@@ -830,15 +828,24 @@ fn restage(
     done.map_err(|err| refused(err, kind, &staged.batch_id))
 }
 
-fn recorded_opens(batch: &[Entry]) -> VecDeque<HookArgs> {
+fn recorded_opens(batch: &[Entry]) -> VecDeque<OpenMarkers> {
     let opens = batch.iter().filter_map(|entry| {
-        let Fact::CaseOpened { send_origin, .. } = entry.fact() else {
+        let Fact::CaseOpened {
+            send_origin,
+            blind_case_bound,
+            ..
+        } = entry.fact()
+        else {
             return None;
         };
-        Some(if *send_origin {
+        let args = if *send_origin {
             HookArgs::WithOrigin
         } else {
             HookArgs::NoOrigin
+        };
+        Some(OpenMarkers {
+            args,
+            blind_case_bound: *blind_case_bound,
         })
     });
     opens.collect()

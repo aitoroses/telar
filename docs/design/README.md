@@ -13,6 +13,7 @@ Engine slices for telar-guild T6–T9. Each is its own ticket, and each blocks t
 - [T9a: Acks, deadlines and miss policies](t9a-acks-and-deadlines.md): ack declarations, read and acked facts, deadlines with one `ack-missed` per attempt, and redeliver or open as miss actions. Blocks T9.
 - [std ack contract](std-ack.md): the built-in `ack` answer shape, std's default miss policy `[redeliver, open]`, and how read and ack times group by seat label, with its [parity fixture](examples/std-ack-parity.json).
 - [T6a follow-up: the send hook sees a message's origin](t6a-send-origin.md): the send hook's message args carry `origin` (the emitting step or the sending seat), so an installation's hook can withhold by origin. Builds after T9a PR 2. Unblocks telar-guild T6.4 F2.
+- [T8 follow-up: a blind case admits only its case-bound seat](t8-blind-case-eligibility.md): on a case whose view for a seat's role is `blind`, only a seat bound to that case answers, owes, sends, receives or anchors a view there. Unblocks telar-guild T8 F1.
 
 Order: the PRs land on `main` as T8a, T7a 1–4, T6a 1–5, T9a 1–4. T7a and T6a may be built in parallel, but merge in that order, because all four tickets change `telar.spec.v1.schema.json`. Every addition is optional, so the published vectors keep their hashes. telar-guild pins only merge commits of `main`; its design README lists which of these PRs each guild PR's pin contains.
 

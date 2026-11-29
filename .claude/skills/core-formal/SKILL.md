@@ -1,12 +1,12 @@
 ---
 name: core-formal
-description: Exhaustively checks telar-core's engine promises (live and replay agree, one batch per call, refusals change nothing, children end before their parent, a reached bound is always payable, every due ack miss is recorded once, a receipt needs a delivery) and the exact-JSON number rule. Use when a change touches crates/telar-core/src/case/, crates/telar-core/src/trail/, or crates/telar-core/src/protocol/lib/jcs.rs, or when asked whether those promises still hold.
+description: Exhaustively checks telar-core's engine promises (live and replay agree, one batch per call, refusals change nothing, children end before their parent, a reached bound is always payable, every due ack miss is recorded once, a receipt needs a delivery, a blind case admits only its case seat) and the exact-JSON number rule. Use when a change touches crates/telar-core/src/case/, crates/telar-core/src/trail/, or crates/telar-core/src/protocol/lib/jcs.rs, or when asked whether those promises still hold.
 ---
 
 # telar-core formal checks
 
 Three checks run the real code, not a model of it:
-- `crates/telar-core/tests/explore.rs` is a bounded model check of `Engine`. telar-core is pure and synchronous (rule A2), so every interleaving is a sequence of calls. A breadth-first search runs every sequence of calls from a fixed set up to a depth, merges states that look the same, and checks every property after every call, so the first failure is a shortest counterexample. It runs two worlds: the base world of E1–E6 and E8, and a smaller ack world for acks, deadlines and receipts (E9–E13) that keeps its state space bounded.
+- `crates/telar-core/tests/explore.rs` is a bounded model check of `Engine`. telar-core is pure and synchronous (rule A2), so every interleaving is a sequence of calls. A breadth-first search runs every sequence of calls from a fixed set up to a depth, merges states that look the same, and checks every property after every call, so the first failure is a shortest counterexample. It runs three worlds: the base world of E1–E6 and E8, a smaller ack world for acks, deadlines and receipts (E9–E13) that keeps its state space bounded, and a blind world for E14.
 - `crates/telar-core/tests/explore_decisions.rs` runs every input of two small computed-check specs live, forges each trail live writes (another open value, a flipped plugin answer, a dropped check, a swapped step) and replays every forgery.
 - `crates/telar-core/tests/number_rule.rs` is a proptest of the exact-JSON reader. It compares the reader against an oracle written independently from Rust's float parsing and formatting. The seed is fixed, so every run checks the same 4,096 cases per property.
 
@@ -29,6 +29,7 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 | E11 | The ack debts of each case are exactly the open `answer` acks the trail leaves unpaid and not exhausted. | A met or exhausted ack is still owed, or an open one is not. |
 | E12 | A parent whose step waits on its children's state moves as soon as all its children reach that state. | A child's state change does not reach its waiting parent. |
 | E13 | In the ack world, after every call that appends a re-staged batch (one that starts with `clock-advanced`, `message-read`, `message-acked` or `ack-missed`), replay refuses the trail when the batch's last entry gets another fact id, its first entry another provenance method, or its copied host input (a `bound-limit-reached` here) another provenance method. | Replay compares a re-staged batch on fewer fields than live writes, or copies a host input's provenance from the recording, so a trail with a phantom message id or a rewritten provenance reopens. |
+| E14 | After every call, each recorded answer and each seat debt on a case whose view for the seat's role is `blind` (read from the spec, not the engine) belongs to a seat bound to that case. In the blind world `conv` is blind for `owner`, which has an `all` seat and a seat bound to the root case. | An all-seeing or scoped seat answers a blind reading it was not seated for, and replay agrees because it runs the same predicate. |
 | N1 | A JSON number is admitted exactly when its decimal value equals the canonical (RFC 8785) form of the double it denotes. | The engine checks one value and stores or hashes another (telar#45, F2). |
 | N2 | Every finite double is admitted in canonical form, also with trailing zeros, and parses back to the same double. The same digits plus `…00000000000000000001` are refused. Every ±2^k and its two neighbours read back from their RFC 8785 text. | Valid numbers are refused, or near-miss numbers get in. |
 | N3 | An admitted number written by `ExactJson::to_json_string`, and the canonical text that is hashed, both read back to the same decimal. | A trail or spec hash cannot be read back. |
@@ -36,8 +37,8 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 ## Run it
 
 - `just test` runs both explorer worlds to depth 3 and the number properties, in under 2 s.
-- `just formal` runs everything, with the explorer at depth 6 in release mode. The base world is 18,538 states, about 209,500 calls and 45,000 replays, in 8–9 s on 10 cores. The ack world, with `Send` and `Bind`, runs in about 5 s when run alone, plus two or three forged replays for each re-staged batch (E13). Both run together in 14–15 s.
-- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 8 minutes for 29 patches.
+- `just formal` runs everything, with the explorer at depth 6 in release mode. The base world is 18,538 states, about 209,500 calls and 45,000 replays, in 8–9 s on 10 cores. The ack world, with `Send` and `Bind`, runs in about 5 s when run alone, plus two or three forged replays for each re-staged batch (E13). The blind world runs to depth 6 in about 1.3 s. All three run together in 14–15 s.
+- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 8 minutes for 30 patches.
 
 Run `just formal` on every change to the covered files, and `just formal-mutants` after you change a check or when a patch stops applying.
 
@@ -76,6 +77,8 @@ The ack world is the same spec with `ask-ops` sending a message with a `read` ac
 - before any message exists, `Send`: `cos` sends `ask-brief` to `owner` on the root case. Once that message and one more exist, `Bind`: a second `owner` seat binds and catches up;
 - while an ack is open, `Tick` (move the clock to one ms before, exactly at or one ms after the next deadline, then `advance_clock`) and `Wait` (move the clock one ms past it and call nothing, so the next call carries the due misses as its prefix).
 
+The blind world adds a fourth seat, `owner` bound to the root case, and sets `conv`'s `roleViews` to `owner: blind`. Its calls are `AskOps`, `Order` and `Escalate`, `UserReply` and `Close` from both owner seats, and `cancel_case` on the root case.
+
 The owner toggle, the other answers and nested cancels are left out of the ack world to bound it. With the base world's answers, the owner toggle and nested cancels added, the same world is 44,000 states and 20 s.
 
 `assert_reached` fails the run if the search never reaches one of the situations in `REACHED`, so a change that makes the search vacuous fails too. The state key includes the bounds held so far, read from the trail, because the lock is not visible through the public API. Bound counts are not in the key. In this spec the case data tells bounded paths apart, but a new fixture may not.
@@ -103,6 +106,7 @@ Last confirmed at telar commit `5f09e23`: these checks describe this code as it 
 | E11 | `queries.rs` (`ack_debt`, `compute_ack_debts`) |
 | E12 | `mod.rs` (`touched_cases`, `apply_entry_to_table`), `engine.rs` (`find_next_step`, `stage_stays`) |
 | E13 | `acks.rs` (`restage_error`, `written`, `restage_batch`, `stage_recorded_input`), `engine.rs` (`NextCounters`), `mod.rs` (`replay_entries`) |
+| E14 | `crates/telar-core/src/seat/lib/mod.rs` (`binding_admits`, `seat_eligible_for_case`, `compute_seat_view`), `reducer.rs` (`open_rules`, `blind_roles`), `mod.rs` (`CaseRecord::seating`) |
 | N1–N3 | `crates/telar-core/src/protocol/lib/jcs.rs` (`Cursor::parse_number`, `build_json_number`, `round_trips_canonical`, `JsonNumber::parse`, `ExactJson::to_json_string`, `ExactJson::to_value`, `canonicalize_json`) |
 
 To see whether the checks need another look, list the commits that changed covered code since the sync commit:

@@ -253,7 +253,20 @@ pub(super) struct StagedBatch {
     pub table: CaseTable,
     pub entries: Vec<Entry>,
     pub memo: Memo,
-    pub recorded_opens: VecDeque<HookArgs>,
+    pub recorded_opens: VecDeque<OpenMarkers>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OpenMarkers {
+    pub args: HookArgs,
+    pub blind_case_bound: bool,
+}
+
+impl OpenMarkers {
+    const CURRENT: Self = Self {
+        args: HookArgs::WithOrigin,
+        blind_case_bound: true,
+    };
 }
 
 struct NextStep {
@@ -1437,7 +1450,7 @@ pub(super) fn opened_fact(
 ) -> Fact {
     let case_id = CaseId::from_counter(staged.next_case);
     staged.next_case = staged.next_case.saturating_add(1);
-    let args = (staged.recorded_opens.pop_front()).unwrap_or(HookArgs::WithOrigin);
+    let markers = (staged.recorded_opens.pop_front()).unwrap_or(OpenMarkers::CURRENT);
     let links_bounds = cases
         .protocols()
         .get(&protocol)
@@ -1450,7 +1463,8 @@ pub(super) fn opened_fact(
         scope,
         links_bounds,
         tracks_delivery: true,
-        send_origin: args == HookArgs::WithOrigin,
+        send_origin: markers.args == HookArgs::WithOrigin,
+        blind_case_bound: markers.blind_case_bound,
         origin,
         data,
     }

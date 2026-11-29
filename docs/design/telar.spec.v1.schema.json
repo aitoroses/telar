@@ -300,7 +300,8 @@
       "required": ["view"],
       "properties": {
         "view": {
-          "enum": ["lineage", "blind", "all"]
+          "enum": ["lineage", "blind", "all"],
+          "description": "blind: the seat sees its case and that case's parent, and on that case only a seat bound to it is eligible."
         },
         "includePredecessor": {
           "type": "boolean",
@@ -314,7 +315,8 @@
       "required": ["view"],
       "properties": {
         "view": {
-          "enum": ["lineage", "blind", "all"]
+          "enum": ["lineage", "blind", "all"],
+          "description": "blind: the seat sees its case and that case's parent, and on that case only a seat bound to it is eligible."
         },
         "includePredecessor": {
           "type": "boolean",
