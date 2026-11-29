@@ -253,4 +253,27 @@ mod tests {
         assert_eq!(code, 0, "{report:#}");
         assert_eq!(report["deepest"], 2, "{report:#}");
     }
+
+    fn stranded_at_the_seed(name: &str) {
+        let (code, report) = explore_to(name, "2", &[]);
+        assert_eq!(code, 1, "{report:#}");
+        let stranded = only(&report);
+        let found = (&stranded["code"], &stranded["state"], &stranded["path"]);
+        assert_eq!(
+            found,
+            (&json!("STRANDED"), &json!("open"), &json!([])),
+            "{report:#}"
+        );
+        assert_eq!(stranded["cases"], json!(["c-000001"]), "{report:#}");
+    }
+
+    #[test]
+    fn a_send_its_locked_bound_refuses_does_not_keep_a_case_live() {
+        stranded_at_the_seed("locked-message");
+    }
+
+    #[test]
+    fn a_variant_the_rest_of_its_step_refuses_does_not_keep_a_case_live() {
+        stranded_at_the_seed("conjoined-variants");
+    }
 }

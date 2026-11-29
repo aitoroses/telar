@@ -1,0 +1,12 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/conjoined-variants",
+  "title": "One step asks the lead for Again and Finish at once, so no answer can move the case",
+  "spec": "conjoined-variants.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {"input": {"kind": "open", "protocol": "loop", "data": {}, "as": "c1"}},
+    {"input": {"kind": "answer", "case": "$c1", "seat": "$l", "payload": {"_tag": "Again"}}, "expect": {"result": {"ok": false, "code": "UNSATISFIED_NEED"}}},
+    {"input": {"kind": "answer", "case": "$c1", "seat": "$l", "payload": {"_tag": "Finish"}}, "expect": {"result": {"ok": false, "code": "UNSATISFIED_NEED"}}}
+  ]
+}
