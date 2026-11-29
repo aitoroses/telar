@@ -2,14 +2,14 @@ expect: receipts violated: a receipt the trail does not justify was accepted
 bug: a withheld seat is recorded as delivered, so it can read and ack a message it never got
 
 diff --git a/crates/telar-core/src/case/lib/delivery.rs b/crates/telar-core/src/case/lib/delivery.rs
-index e89c677..18adc62 100644
+index ce5a20b..f33ae31 100644
 --- a/crates/telar-core/src/case/lib/delivery.rs
 +++ b/crates/telar-core/src/case/lib/delivery.rs
-@@ -325,6 +325,7 @@ pub(super) fn apply_delivery_fact(
-             msg.delivered_seats.insert(seat_id.clone());
+@@ -342,6 +342,7 @@ pub(super) fn apply_delivery_fact(
+             }
          } else {
              msg.withheld_seats.insert(seat_id.clone());
 +            msg.delivered_seats.insert(seat_id.clone());
-         }
-     }
-     Ok(())
+             let settles = rec.delivery_rule == DeliveryRule::Tracked(HookArgs::WithOrigin);
+             if settles && msg.ack_status == AckStatus::Open && msg.delivered_seats.is_empty() {
+                 msg.ack_status = AckStatus::Withheld;
