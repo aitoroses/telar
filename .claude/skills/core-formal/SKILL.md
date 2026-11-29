@@ -31,7 +31,7 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 | E13 | In the ack world, after every call that appends a re-staged batch (one that starts with `clock-advanced`, `message-read`, `message-acked` or `ack-missed`), replay refuses the trail when the batch's last entry gets another fact id, its first entry another provenance method, or its copied host input (a `bound-limit-reached` here) another provenance method. | Replay compares a re-staged batch on fewer fields than live writes, or copies a host input's provenance from the recording, so a trail with a phantom message id or a rewritten provenance reopens. |
 | E14 | After every call, each recorded answer and each seat debt on a case whose view for the seat's role is `blind` (read from the spec, not the engine) belongs to a seat bound to that case. In the blind world `conv` is blind for `owner`, which has an `all` seat and a seat bound to the root case. | An all-seeing or scoped seat answers a blind reading it was not seated for, and replay agrees because it runs the same predicate. |
 | E15 | In the ack and blind worlds, after every call that appends a `case-opened`, replay refuses each forgery of the batch that sets one open's four markers (`links_bounds`, `tracks_delivery`, `send_origin`, `blind_case_bound`) to a combination no single writer version gives every open of that batch. The oracle is its own table of the five writer versions (unmarked, T8a, T6a, origin, blind), with `links_bounds` written only for a protocol that links bounds. | Replay accepts a marker set no engine wrote, such as `blind_case_bound` without `send_origin`, and runs the case under rules no writer chose for it. |
-| E16 | In every world, an answer or an ack by a seat that targets a debt the seat was shown before the call is accepted, or refused only with `BOUND_REACHED`. A call whose batch carries a due miss is skipped, because the miss changes the debts before the answer is judged. The search must reach a refused authorization the seat was not shown and, in the ack world, a refused ack from a withheld seat that was not shown the receipt. | A seat is shown a debt it cannot pay, such as a step its role's class does not authorize or a receipt for a message withheld from it, and a caller that pays what it is shown is refused. |
+| E16 | In every world, an answer or an ack by a seat that targets a debt the seat was shown before the call is accepted, or refused only with `BOUND_REACHED`. A call whose batch carries a due miss is skipped, because the miss changes the debts before the answer is judged. The search must reach a refused authorization the seat was not shown, a refused `Waive` (an authorization inside `any`) the owner was not shown, a `Waive` paid by the other branch of its `any` once a child has ended, a refused `Abandon` (a step to a final state) the owner was not shown while a child is open and, in the ack world, a refused ack from a withheld seat that was not shown the receipt. | A seat is shown a debt it cannot pay, such as a step its role's class does not authorize, an authorization no answer can prove, a final step while children are open, or a receipt for a message withheld from it, and a caller that pays what it is shown is refused. |
 | N1 | A JSON number is admitted exactly when its decimal value equals the canonical (RFC 8785) form of the double it denotes. | The engine checks one value and stores or hashes another (telar#45, F2). |
 | N2 | Every finite double is admitted in canonical form, also with trailing zeros, and parses back to the same double. The same digits plus `…00000000000000000001` are refused. Every ±2^k and its two neighbours read back from their RFC 8785 text. | Valid numbers are refused, or near-miss numbers get in. |
 | N3 | An admitted number written by `ExactJson::to_json_string`, and the canonical text that is hashed, both read back to the same decimal. | A trail or spec hash cannot be read back. |
@@ -39,8 +39,8 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 ## Run it
 
 - `just test` runs both explorer worlds to depth 3 and the number properties, in under 2 s.
-- `just formal` runs everything, with the explorer at depth 6 in release mode. The base world is 18,538 states, about 209,500 calls and 45,000 replays, in 8–9 s on 10 cores. The ack world, with `Send` and `Bind`, runs in about 5 s when run alone, plus two or three forged replays for each re-staged batch (E13). The blind world runs to depth 6 in about 1.3 s. E15's forged replays add about 2.5 s to each of the ack and blind worlds. All three run together in about 17 s.
-- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 10 minutes for 33 patches.
+- `just formal` runs everything, with the explorer at depth 6 in release mode. The base world is 20,743 states, in about 14 s on 10 cores when run alone. The ack world, with `Send` and `Bind`, runs in about 5 s when run alone, plus two or three forged replays for each re-staged batch (E13). The blind world runs to depth 6 in about 1.3 s. E15's forged replays add about 2.5 s to each of the ack and blind worlds. All three run together in about 20 s.
+- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes over 10 minutes for 35 patches.
 
 Run `just formal` on every change to the covered files, and `just formal-mutants` after you change a check or when a patch stops applying.
 
@@ -66,7 +66,7 @@ A number failure prints proptest's minimal input. Before you call it a reader bu
 
 The explorer checks:
 
-- the spec `crates/telar-core/tests/fixtures/guild-like.spec.json`, the same spec `t5a_engine.rs` uses;
+- the spec `crates/telar-core/tests/fixtures/guild-like.spec.json`, the same spec `t5a_engine.rs` uses. The base world adds two `conv` steps for `owner` in `parity_spec`: `waive` (`talking` to `closing`, an `any` of the `money` authorization and ended children) and `abandon` (`talking` to the final `closed`, with no children need), so E16 judges an authorization inside `any` and a final step with open children. They live in `explore.rs`, not in the fixture, so `t5a_engine.rs` is unchanged;
 - one root `conv` case with area `alpha`, which sets the `exchanges` bound to 2;
 - three seats: `cos` and `owner` bound to all cases, and `lead` scoped to `alpha`;
 - these calls on every existing case: the answers in `ANSWERS` (every answer variant in the spec, `Hold` and `Abort` from each role), `cancel_case`, and the owner going away or coming back;
@@ -111,13 +111,13 @@ Last confirmed at telar commit `6ab8cdc`: these checks describe this code as it 
 | E13 | `acks.rs` (`restage_error`, `written`, `restage_batch`, `stage_recorded_input`), `engine.rs` (`NextCounters`), `mod.rs` (`replay_entries`) |
 | E14 | `crates/telar-core/src/seat/lib/mod.rs` (`binding_admits`, `seat_eligible_for_case`, `compute_seat_view`), `reducer.rs` (`open_rules`, `blind_roles`), `mod.rs` (`CaseRecord::seating`), `crates/telar-core/src/protocol/lib/spec.rs` (`CasesSpec::effective_role_view`) |
 | E15 | `crates/telar-core/src/case/lib/rule_version.rs` (`RuleVersion::markers`, `writers`, `read`, `batch_version`), `reducer.rs` (`open_rules`), `engine.rs` (`opened_fact`), `mod.rs` (`replay_entries`) |
-| E16 | `queries.rs` (`step_payable_by`, `need_payable_by`, `compute_ack_debts`, `compute_seat_debts`), `effects.rs` (`role_authority`, `authorize_seat`) |
+| E16 | `queries.rs` (`step_payable_by`, `authorized_class`, `compute_ack_debts`, `compute_seat_debts`), `steps.rs` (`eval_step_needs`, `eval_answer_need`, `eval_auth_need`, `closes_over_open_children`), `computed.rs` (`possible_computed`), `effects.rs` (`authorize_seat`), `crates/telar-core/src/protocol/lib/spec.rs` (`ClassDecl::role_authority`, `AuthorizationTarget::resolve_class`, `StepSpec::authorization`) |
 | N1–N3 | `crates/telar-core/src/protocol/lib/jcs.rs` (`Cursor::parse_number`, `build_json_number`, `round_trips_canonical`, `JsonNumber::parse`, `ExactJson::to_json_string`, `ExactJson::to_value`, `canonicalize_json`) |
 
 To see whether the checks need another look, list the commits that changed covered code since the sync commit:
 
 ```
-git log --oneline 6ab8cdc..HEAD -- crates/telar-core/src/case crates/telar-core/src/trail crates/telar-core/src/protocol/lib/jcs.rs crates/telar-core/tests/fixtures/guild-like.spec.json
+git log --oneline 6ab8cdc..HEAD -- crates/telar-core/src/case crates/telar-core/src/trail crates/telar-core/src/protocol/lib/jcs.rs crates/telar-core/src/protocol/lib/spec.rs crates/telar-core/tests/fixtures/guild-like.spec.json
 ```
 
 For each commit listed:
