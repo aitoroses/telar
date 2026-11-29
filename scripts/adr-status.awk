@@ -20,8 +20,6 @@ function check_section() {
 
 function check_file() {
     check_section()
-    if (!has_status)
-        fail("add ## Status")
     if (changed && !markers[changed])
         fail("add ## " changed " with a successor ADR link")
 }
@@ -31,7 +29,6 @@ FILENAME != file {
         check_file()
     file = FILENAME
     section = ""
-    has_status = 0
     changed = ""
     delete markers["Amended"]
     delete markers["Superseded"]
@@ -56,7 +53,7 @@ length(fence) { next }
         section = ""
     sub(/[[:space:]]+$/, "", section)
     if (section == "Status")
-        has_status = 1
+        has_status[file] = 1
     if (section == "Superseded" || section == "Amended")
         markers[section] = 1
     content = 0
@@ -89,5 +86,10 @@ section == "Superseded" || section == "Amended" {
 END {
     if (file != "")
         check_file()
+    for (name in adrs) {
+        file = adrs[name]
+        if (!has_status[file])
+            fail("add ## Status")
+    }
     exit failed
 }
