@@ -10,7 +10,7 @@ list_rel="scripts/just-recipes.txt"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-just --justfile "$justfile" --summary | tr ' ' '\n' | sed '/^$/d' | sort -u >"$work/now"
+just --justfile "$justfile" --dump --dump-format json | jq -r '.recipes | keys[]' | sort -u >"$work/now"
 sed '/^$/d' "$list" | sort -u >"$work/listed"
 
 failed=0
