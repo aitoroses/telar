@@ -919,6 +919,56 @@ mod tests {
         }
     }
 
+    fn foreign_hook_artifact() -> StoredSpecArtifact {
+        let spec = spec_with(|raw| raw["hooks"]["send"] = json!("guild.other"));
+        let gate: Box<dyn SendGate> = Box::new(Gate(Rc::default()));
+        let seams: Seams = (Box::new(Plugin(Rc::default())), Some(gate));
+        let eng = Engine::new(
+            spec,
+            TestStore::default(),
+            at(100),
+            ValidatorRegistry::new(),
+            seams,
+        );
+        eng.unwrap().store().artifacts[0].clone()
+    }
+
+    fn denied_send() -> (World, usize) {
+        let mut w = world(&[false], 2);
+        let batch = w.send("brief");
+        let start = w.eng.store().entries.len().saturating_sub(batch.len());
+        let hook = (batch.iter())
+            .position(|e| matches!(e.fact(), Fact::ExtensionObserved(_)))
+            .unwrap();
+        (w, start.saturating_add(hook))
+    }
+
+    fn under_foreign_spec((w, hook): (World, usize)) -> [ReplayError; 2] {
+        let foreign = foreign_hook_artifact();
+        let mut store = w.edited(|e| e[hook].spec_version.clone_from(&foreign.cases_hash));
+        store.artifacts.push(foreign);
+        let EngineError::Replay(reopened) = w.reopen(&store).map(drop).unwrap_err() else {
+            panic!("expected a replay error");
+        };
+        [w.replay_only(&store).unwrap_err(), reopened]
+    }
+
+    #[test]
+    fn hook_observation_under_a_spec_declaring_another_hook_fails_replay() {
+        for err in under_foreign_spec(denied_send()) {
+            let ReplayError::InvalidDelivery { reason, .. } = &err else {
+                panic!("{err:?}");
+            };
+            assert!(
+                reason.contains("unexpected send hook observation"),
+                "{reason}"
+            );
+        }
+        for host_message in [None, Some("quiet")] {
+            assert_restaged(under_foreign_spec(overdue(host_message)));
+        }
+    }
+
     fn fixture_store(raw: &str) -> TestStore {
         let v: Value = serde_json::from_str(raw).unwrap();
         let text = |e: &Value, k: &str| e[k].as_str().unwrap().to_owned();
@@ -1443,7 +1493,7 @@ mod tests {
         assert_eq!(for_role.as_ref().map(RoleName::as_str), Some("lead"));
         assert_eq!((parent, scope), (&None, &None));
         let markers = (*links_bounds, *tracks_delivery, *send_origin);
-        assert_eq!(markers, (false, true, true));
+        assert_eq!(markers, (false, true, false));
         let snap = w.eng.snapshot(case_id).unwrap();
         assert_eq!(snap.state().as_str(), "triaged");
         silent_after(w.replays());

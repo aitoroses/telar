@@ -333,7 +333,7 @@ mod tests {
         let ExactJson::Object(opened) = &mut store.entries[0].payload else {
             panic!("case-opened payload is an object");
         };
-        assert_eq!(opened.get("send_origin"), Some(&ExactJson::Bool(true)));
+        opened.insert(String::from("send_origin"), ExactJson::Bool(true));
         opened.remove("tracks_delivery");
         let Err(ReplayError::InvalidDelivery { reason, .. }) =
             replay_from_store(&store, eng.validators())
@@ -420,12 +420,28 @@ mod origin {
         let case = eng.open_case(&protocol, DataMap::new()).unwrap().case_id;
         let sender = eng.bind_seat(role(sender), SeatBinding::All);
         let sender = sender.unwrap().seat_id;
+        let eng = marked(eng.store(), &seen);
         World {
             eng,
             seen,
             case,
             sender,
         }
+    }
+
+    fn marked(store: &TestStore, seen: &Seen) -> Engine<TestStore, ManualClock> {
+        let mut store = store.clone();
+        for entry in (store.entries.iter_mut()).filter(|e| e.kind == "case-opened") {
+            payload(entry).insert(String::from("send_origin"), ExactJson::Bool(true));
+        }
+        let seen = Rc::clone(seen);
+        let gate = move |_: Option<&NamespacedName>| {
+            let gate: Box<dyn SendGate> = Box::new(BriefPolicy(seen));
+            Ok(Some(gate))
+        };
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let evaluators: Box<dyn CheckEvaluator> = Box::new(NoEvaluators);
+        Engine::open_existing(store, clock, ValidatorRegistry::new(), (evaluators, gate)).unwrap()
     }
 
     fn origin_world() -> World {
@@ -584,11 +600,10 @@ mod origin {
         let Fact::CaseOpened { send_origin, .. } = opened.entries[0].fact() else {
             panic!("an open records case-opened");
         };
-        assert!(send_origin);
+        assert!(!send_origin);
         w.case = opened.case_id;
         let fresh = recorded(&w.send(("ask-brief", "user")));
-        let seat = seat_subject(&fresh, &w.sender);
-        assert_eq!(w.subjects()[4..], [seat.clone(), seat]);
+        assert_eq!(w.subjects()[4..], [old(&fresh), old(&fresh)]);
         replay_from_store(w.eng.store(), w.eng.validators()).unwrap();
     }
 
@@ -642,9 +657,24 @@ mod origin {
         w.bind("lead");
         w.send(("late", "lead"));
         w.eng.clock_mut().set(TimestampMs::new(1101));
-        let batch = w.eng.advance_clock().unwrap();
-        assert!(matches!(batch[1].fact(), Fact::AckMissed { .. }));
-        let tampered = without_origin(w.eng.store(), &w.seen, 1);
+        let batch = w.send(("quiet", "lead"));
+        assert!(
+            batch
+                .iter()
+                .any(|e| matches!(e.fact(), Fact::AckMissed { .. }))
+        );
+        let with_origin = |i: &SendInput| {
+            matches!(
+                &i.subject,
+                SendSubject::Message {
+                    origin: Some(_),
+                    ..
+                }
+            )
+        };
+        let direct = w.seen.borrow().iter().rposition(with_origin).unwrap();
+        assert!(direct > 0, "the hook in the due-miss batch");
+        let tampered = without_origin(w.eng.store(), &w.seen, direct);
         assert_digest_refused(replayed(&tampered));
         assert_digest_refused(reopen(tampered, &Seen::default()));
     }
