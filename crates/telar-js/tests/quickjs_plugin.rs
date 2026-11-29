@@ -322,6 +322,8 @@ export function call(frame) {
     #[test]
     fn zero_grant_context_blocks_non_ecmascript_and_host_globals() {
         let probes = [
+            ("InternalError", "new InternalError('x')"),
+            ("InternalError ref", "InternalError"),
             ("DOMException", "new DOMException('x')"),
             ("DOMException ref", "DOMException"),
             ("queueMicrotask", "queueMicrotask(() => {})"),
@@ -351,6 +353,32 @@ export function call(frame) {{ const x = {expr}; return {{ type: "answer", id: f
             assert!(
                 message.contains("ReferenceError"),
                 "{label}: expected ReferenceError, got {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn global_this_omits_non_ecmascript_properties() {
+        let enum_src = r#"export const declare = { type: "declare", v: 1, name: "g", capabilities: [], opens: [], fills: [], wraps: [] };
+export function call(f) { return { type: "answer", id: f.id, value: { globals: Object.getOwnPropertyNames(globalThis).sort() } }; }"#;
+        let mut p = JsPlugin::load(&verified(enum_src), Limits::standard(), || false).unwrap();
+        let out = p
+            .call_line(
+                r#"{"type":"call","id":"g-1","point":"input:p.run"}"#,
+                || false,
+            )
+            .unwrap();
+        for forbidden in [
+            "Date",
+            "DOMException",
+            "InternalError",
+            "Performance",
+            "performance",
+            "queueMicrotask",
+        ] {
+            assert!(
+                !out.contains(&format!(r#""{forbidden}""#)),
+                "globalThis unexpectedly exposed {forbidden}: {out}"
             );
         }
     }

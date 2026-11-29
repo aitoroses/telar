@@ -141,6 +141,11 @@ fn with_interrupt<T>(
     expired: impl FnMut() -> bool + Send + 'static,
     work: impl FnOnce(&Runtime) -> Result<T, JsError>,
 ) -> Result<T, JsError> {
+    if slot.handler_installed {
+        return Err(JsError::Runtime {
+            message: String::from("interrupt handler slot already in use"),
+        });
+    }
     let shared = Arc::new(Mutex::new(expired));
     if check_expired(&shared) {
         return Err(JsError::TimedOut);
@@ -190,10 +195,11 @@ fn map_caught(err: CaughtError<'_>) -> JsError {
 }
 
 fn strip_host_globals(ctx: &Ctx<'_>) -> Result<(), JsError> {
-    ctx.globals()
-        .remove("queueMicrotask")
-        .catch(ctx)
-        .map_err(map_caught)
+    let globals = ctx.globals();
+    for name in ["queueMicrotask", "InternalError"] {
+        globals.remove(name).catch(ctx).map_err(map_caught)?;
+    }
+    Ok(())
 }
 
 fn stringify_value<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<String, JsError> {
