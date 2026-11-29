@@ -1,0 +1,16 @@
+expect: due misses violated: a miss ran before its deadline
+bug: a miss is recorded at the deadline itself instead of one millisecond after it
+
+diff --git a/crates/telar-core/src/case/lib/acks.rs b/crates/telar-core/src/case/lib/acks.rs
+index 7ecefb2..f7825a7 100644
+--- a/crates/telar-core/src/case/lib/acks.rs
++++ b/crates/telar-core/src/case/lib/acks.rs
+@@ -66,7 +66,7 @@ fn due_action<'a>(
+     let (within, on_miss) = deadline_policy(ack)?;
+     let action = on_miss.action_for(msg.current_attempt)?;
+     let deadline = msg.deadline_base_at.checked_add_ms(within.get()).ok()?;
+-    (msg.ack_status == AckStatus::Open && deadline < at).then_some(action)
++    (msg.ack_status == AckStatus::Open && deadline <= at).then_some(action)
+ }
+ 
+ fn due_misses(artifacts: &Artifacts, table: &CaseTable, at: TimestampMs) -> Vec<Fact> {

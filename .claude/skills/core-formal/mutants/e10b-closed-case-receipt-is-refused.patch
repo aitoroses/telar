@@ -1,0 +1,17 @@
+expect: receipts violated: a receipt was refused
+bug: a read or an ack on a closed case is refused although the seat holds the message
+
+diff --git a/crates/telar-core/src/case/lib/engine_ops.rs b/crates/telar-core/src/case/lib/engine_ops.rs
+index 95b884c..e6bc126 100644
+--- a/crates/telar-core/src/case/lib/engine_ops.rs
++++ b/crates/telar-core/src/case/lib/engine_ops.rs
+@@ -52,6 +52,9 @@ pub(super) fn check_receipt_case_and_seat<'a>(
+         .cases
+         .get(case_id)
+         .ok_or_else(|| EngineError::UnknownCase { case_id: cid() })?;
++    if rec.snapshot.phase() == CasePhase::Closed {
++        return Err(EngineError::CaseNotOpen { case_id: cid() });
++    }
+     let seat = table
+         .seats
+         .get(seat_id)
