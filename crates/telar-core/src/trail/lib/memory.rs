@@ -63,13 +63,15 @@ impl TrailStore for MemoryTrailStore {
                 message: format!("UNIQUE constraint failed: fact id {}", dup.id()),
             });
         }
+        let mut last = self.entries.iter().filter_map(|e| e.seq).max().unwrap_or(0);
         let mut stored = Vec::with_capacity(entries.len());
         let mut seqs = Vec::with_capacity(entries.len());
-        for (n, entry) in (self.entries.len()..).zip(entries) {
-            let next = u64::try_from(n).ok().and_then(|n| n.checked_add(1));
-            let seq = next.and_then(Seq::new).ok_or_else(|| StoreError::Backend {
-                message: format!("seq after {n} exceeds safe integer range"),
+        for entry in entries {
+            let next = last.checked_add(1).and_then(Seq::new);
+            let seq = next.ok_or_else(|| StoreError::Backend {
+                message: format!("seq after {last} exceeds safe integer range"),
             })?;
+            last = seq.as_u64();
             let mut row = entry.to_stored();
             row.seq = Some(seq.as_u64());
             stored.push(row);

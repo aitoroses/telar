@@ -47,6 +47,47 @@ mod tests {
         assert_eq!(world.cases(), &eng.snapshots());
     }
 
+    fn renumbered(seq: fn(u64) -> u64) -> Eng {
+        let old = released().store().clone();
+        let mut entries = old.read_all().unwrap();
+        for e in &mut entries {
+            e.seq = e.seq.map(seq);
+        }
+        let artifacts = old.read_spec_artifacts().unwrap();
+        let store = MemoryTrailStore::from_parts(artifacts, entries);
+        let none = |_: Option<&_>| Ok(None);
+        let plugins: (Box<dyn CheckEvaluator>, _) = (Box::new(NoEvaluators), none);
+        let clock = ManualClock::new(TimestampMs::new(200));
+        Engine::open_existing(store, clock, ValidatorRegistry::new(), plugins).unwrap()
+    }
+
+    fn assert_appends_after_the_highest_sequence(seq: fn(u64) -> u64) {
+        let mut eng = renumbered(seq);
+        let last = eng.store().read_all().unwrap().last().unwrap().seq.unwrap();
+        let release = ProtocolName::new("release").unwrap();
+        let next = parse_exact_json(&json!("2.0.0").to_string()).unwrap();
+        let input = DataMap::from([(String::from("version"), next)]);
+        eng.open_case(&release, input).unwrap();
+        let appended = eng.store().read_since(Seq::new(last).unwrap()).unwrap();
+        assert_eq!(appended.first().and_then(|e| e.seq), last.checked_add(1));
+        let store = eng.store().clone();
+        let none = |_: Option<&_>| Ok(None);
+        let plugins: (Box<dyn CheckEvaluator>, _) = (Box::new(NoEvaluators), none);
+        let clock = ManualClock::new(TimestampMs::new(300));
+        let reopened = Engine::open_existing(store, clock, ValidatorRegistry::new(), plugins);
+        assert_eq!(reopened.unwrap().snapshots(), eng.snapshots());
+    }
+
+    #[test]
+    fn a_trail_with_sequence_gaps_replays_after_an_append() {
+        assert_appends_after_the_highest_sequence(|s| s.saturating_mul(2).saturating_sub(1));
+    }
+
+    #[test]
+    fn a_trail_that_starts_after_one_replays_after_an_append() {
+        assert_appends_after_the_highest_sequence(|s| s.saturating_add(100));
+    }
+
     #[test]
     fn a_batch_with_a_known_fact_id_appends_nothing() {
         let eng = released();
