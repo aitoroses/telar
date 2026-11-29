@@ -86,7 +86,8 @@ mod tests {
         ];
         let markers = markers.map(|(case, origin)| (case.to_owned(), origin));
         assert_eq!(opened_markers(eng.store()), markers);
-        assert_eq!(seen.borrow().len(), 2);
+        let origins: Vec<Value> = seen.borrow().iter().map(|s| s["origin"].clone()).collect();
+        assert_eq!(origins, [Value::Null, Value::Null]);
         replay_from_store_with(eng.store(), none, &mut NoEvaluators).unwrap();
         reopen(eng.store().clone(), &Seen::default());
     }

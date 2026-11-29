@@ -1,10 +1,12 @@
-use super::{CasePhase, CaseTable, DeliveryRule, ReplayError};
+use super::{CasePhase, CaseTable, DeliveryRule, HookArgs, ReplayError};
 use crate::protocol::{
     AckDecl, CaseId, CasesSpec, ExactJson, FactId, MessageKindName, NamespacedName, RoleName,
 };
 use crate::seat::{SeatId, seat_eligible_for_case};
 use crate::trail::{Attempt, ExtensionObservation, ExtensionPoint, Fact, InputDigest};
-use crate::world::{CaseSummary, SeatSummary, SendInput, SendSubject, SendVerdict, TimestampMs};
+use crate::world::{
+    CaseSummary, SeatSummary, SendInput, SendOrigin, SendSubject, SendVerdict, TimestampMs,
+};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +23,7 @@ pub(in crate::case) struct RecordedMessage {
     pub to_role: RoleName,
     pub message_kind: MessageKindName,
     pub rendered: String,
+    pub origin: SendOrigin,
     pub delivered_seats: BTreeSet<SeatId>,
     pub withheld_seats: BTreeSet<SeatId>,
     pub current_attempt: Attempt,
@@ -50,6 +53,7 @@ pub(super) struct MessageMeta<'a> {
     pub to_role: &'a RoleName,
     pub message_kind: &'a MessageKindName,
     pub rendered: &'a str,
+    pub origin: &'a SendOrigin,
     pub at: TimestampMs,
 }
 
@@ -74,6 +78,7 @@ pub(super) fn record_message_and_queue_deliveries(
             to_role: meta.to_role.clone(),
             message_kind: meta.message_kind.clone(),
             rendered: meta.rendered.to_owned(),
+            origin: meta.origin.clone(),
             delivered_seats: BTreeSet::new(),
             withheld_seats: BTreeSet::new(),
             current_attempt: Attempt::FIRST,
@@ -155,9 +160,14 @@ pub(super) fn build_message_send_input(
 ) -> Option<SendInput> {
     let rec = table.cases.get(&pending.case_id)?;
     let msg = rec.messages.iter().find(|m| m.fact_id == pending.message)?;
+    let origin = match rec.delivery_rule {
+        DeliveryRule::Tracked(HookArgs::WithOrigin) => Some(msg.origin.clone()),
+        DeliveryRule::Tracked(HookArgs::NoOrigin) | DeliveryRule::PreT6a => None,
+    };
     let subject = SendSubject::Message {
         message: msg.fact_id.clone(),
         message_kind: msg.message_kind.clone(),
+        origin,
     };
     let to = (&pending.seat_id, &msg.to_role);
     build_send_input(table, &pending.case_id, to, subject, msg.rendered.clone())

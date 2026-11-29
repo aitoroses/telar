@@ -3,7 +3,7 @@ mod tests {
     include!("common/mod.rs");
 
     use serde_json::{Value, json};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::collections::hash_map::DefaultHasher;
     use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::hash::{Hash, Hasher};
@@ -13,16 +13,18 @@ mod tests {
     use std::{panic, thread};
     use telar_core::case::{
         CasePhase, CaseSnapshot, DebtSubject, DebtSubject::State, Engine, EngineError, OpenDebt,
-        RoleAvailability, replay_from_store,
+        RoleAvailability, SendMessageRequest, replay_from_store,
     };
     use telar_core::protocol::{
-        BoundKey, CaseId, DataMap, ExactJson, FactId, InstallationSpec, NonEmptyString,
-        ProtocolName, RoleName, StoredInstallationSpec, ValidatorRegistry,
+        BoundKey, CaseId, DataMap, ExactJson, FactId, InstallationSpec, MessageKindName,
+        NamespacedName, NonEmptyString, ProtocolName, RoleName, StoredInstallationSpec,
+        ValidatorRegistry,
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatRecord};
-    use telar_core::trail::{BoundResolutionKind, Fact, MissActionKind};
+    use telar_core::trail::{BoundResolutionKind, Fact, MessageOrigin, MissActionKind};
     use telar_core::world::{
-        GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendSubject, SendVerdict,
+        CheckEvaluator, GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendOrigin,
+        SendSubject, SendVerdict,
     };
 
     const SPEC: &str = include_str!("fixtures/guild-like.spec.json");
@@ -49,6 +51,8 @@ mod tests {
         "receipt refused undelivered",
         "parent followed its child",
         "copied input re-staged",
+        "direct message withheld",
+        "late seat caught up",
     ];
     const START: i64 = 100;
     const WITHIN: i64 = 10;
@@ -104,6 +108,8 @@ mod tests {
         Receipt(usize, Receipt),
         Wait,
         Tick(Edge),
+        Send,
+        Bind,
     }
 
     const HOLD: Payload = &[("_tag", "Hold"), ("rationale", "wait")];
@@ -143,10 +149,13 @@ mod tests {
         (2, Who::Cos, &[("_tag", "Order"), ("project", "alpha")]),
     ];
 
+    type Hooked = Rc<RefCell<Vec<(FactId, Option<SendOrigin>)>>>;
+
     struct World {
         eng: Eng,
         seats: [SeatId; 3],
         now: Rc<Cell<i64>>,
+        hooked: Hooked,
         profile: Profile,
     }
 
@@ -191,6 +200,10 @@ mod tests {
         RoleName::new(name).unwrap()
     }
 
+    fn brief() -> MessageKindName {
+        MessageKindName::new("ask-brief").unwrap()
+    }
+
     fn who_of(role: &RoleName) -> Option<Who> {
         match role.as_str() {
             "cos" => Some(Who::Cos),
@@ -200,13 +213,20 @@ mod tests {
         }
     }
 
-    struct DenyEarlyOddMessages(Rc<Cell<i64>>);
+    struct SendPolicy(Rc<Cell<i64>>, Hooked);
 
-    impl SendGate for DenyEarlyOddMessages {
+    impl SendGate for SendPolicy {
         fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
-            let odd = matches!(&input.subject, SendSubject::Message { message, .. }
-                if message.as_str().ends_with(['1', '3', '5', '7', '9']));
-            if !odd || self.0.get() > LATE {
+            let SendSubject::Message {
+                message, origin, ..
+            } = &input.subject
+            else {
+                return Ok(SendVerdict::Allow);
+            };
+            self.1.borrow_mut().push((message.clone(), origin.clone()));
+            let odd = message.as_str().ends_with(['1', '3', '5', '7', '9']);
+            let direct = matches!(origin, Some(SendOrigin::Seat { .. }));
+            if !direct && (!odd || self.0.get() > LATE) {
                 return Ok(SendVerdict::Allow);
             }
             let reason = NonEmptyString::new("odd message").map_err(|err| GateError::Failed {
@@ -276,7 +296,8 @@ mod tests {
         let spec = admitted(profile);
         let now = Rc::new(Cell::new(START));
         let clock = ManualClock::new(TimestampMs::new(START));
-        let gate = DenyEarlyOddMessages(Rc::clone(&now));
+        let hooked = Hooked::default();
+        let gate = SendPolicy(Rc::clone(&now), Rc::clone(&hooked));
         let mut eng = Engine::new(
             spec,
             TestStore::default(),
@@ -297,15 +318,44 @@ mod tests {
             ("lead", scope),
         ];
         let seats = bindings.map(|(r, b)| eng.bind_seat(role(r), b).unwrap().seat_id);
+        let gate = SendPolicy(Rc::clone(&now), Rc::clone(&hooked));
         World {
-            eng,
+            eng: marked(eng.store(), gate),
             seats,
             now,
+            hooked,
             profile,
         }
     }
 
+    fn marked(store: &TestStore, gate: SendPolicy) -> Eng {
+        let mut store = store.clone();
+        for entry in (store.entries.iter_mut()).filter(|e| e.kind == "case-opened") {
+            let ExactJson::Object(payload) = &mut entry.payload else {
+                panic!("a fact payload is an object");
+            };
+            payload.insert(String::from("send_origin"), ExactJson::Bool(true));
+        }
+        let mut gate = Some(gate);
+        let gate = move |_: Option<&NamespacedName>| {
+            let gate: Box<dyn SendGate> = Box::new(gate.take().unwrap());
+            Ok(Some(gate))
+        };
+        let clock = ManualClock::new(TimestampMs::new(START));
+        let evaluators: Box<dyn CheckEvaluator> = Box::new(NoEvaluators);
+        Engine::open_existing(store, clock, ValidatorRegistry::new(), (evaluators, gate)).unwrap()
+    }
+
     fn apply(w: &mut World, op: Op) -> Result<Vec<Entry>, EngineError> {
+        let mark = w.hooked.borrow().len();
+        let res = call(w, op);
+        if res.is_err() {
+            w.hooked.borrow_mut().truncate(mark);
+        }
+        res
+    }
+
+    fn call(w: &mut World, op: Op) -> Result<Vec<Entry>, EngineError> {
         match op {
             Op::Start(_) => Ok(Vec::new()),
             Op::Answer(i, who, p) => {
@@ -325,6 +375,17 @@ mod tests {
             Op::Tick(edge) => {
                 move_clock(w, edge);
                 w.eng.advance_clock()
+            }
+            Op::Send => w.eng.send_message(SendMessageRequest {
+                case_id: w.case(0),
+                seat_id: w.seat(Who::Cos).clone(),
+                to_role: role("owner"),
+                message_kind: brief(),
+                payload: payload(&[("msg", "direct")]),
+            }),
+            Op::Bind => {
+                let bound = w.eng.bind_seat(role("owner"), SeatBinding::All);
+                bound.map(|seat| seat.entries)
             }
         }
     }
@@ -388,7 +449,11 @@ mod tests {
 
     fn ack_ops(w: &World) -> Vec<Op> {
         let ledger = w.ledger();
+        let sent = ledger.iter().any(|m| m.direct);
         let mut out = Vec::new();
+        out.extend(ledger.is_empty().then_some(Op::Send));
+        let unbound = w.eng.seats().len() == w.seats.len();
+        out.extend((sent && unbound && ledger.len() > 1).then_some(Op::Bind));
         for (j, msg) in ledger.iter().enumerate() {
             match msg.ack {
                 Ack::Read if msg.open() => out.push(Op::Receipt(j, Receipt::Read)),
@@ -421,6 +486,8 @@ mod tests {
             Op::Receipt(j, kind) => format!("{kind:?} receipt for {}", w.ledger()[j].id),
             Op::Wait => String::from("the clock passes the next deadline"),
             Op::Tick(edge) => format!("the clock ticks {edge:?} the next deadline"),
+            Op::Send => format!("cos sends ask-brief to owner on {}", w.case(0)),
+            Op::Bind => String::from("a second owner seat binds"),
         }
     }
 
@@ -475,6 +542,7 @@ mod tests {
         id: FactId,
         case: CaseId,
         ack: Ack,
+        direct: bool,
         at: i64,
         held: BTreeSet<SeatId>,
         misses: Vec<(u32, i64)>,
@@ -491,7 +559,7 @@ mod tests {
     }
 
     impl Msg {
-        fn recorded(id: &FactId, case: &CaseId, kind: &str, at: i64) -> Self {
+        fn recorded(id: &FactId, case: &CaseId, (kind, direct): (&str, bool), at: i64) -> Self {
             let ack = if kind == "ask-answer" {
                 Ack::Answer
             } else {
@@ -501,6 +569,7 @@ mod tests {
                 id: id.clone(),
                 case: case.clone(),
                 ack,
+                direct,
                 at,
                 held: BTreeSet::new(),
                 misses: Vec::new(),
@@ -549,7 +618,8 @@ mod tests {
             while next.due(now) {
                 let attempt = u32::try_from(next.misses.len().saturating_add(1)).unwrap();
                 next.apply(Event::Missed(attempt), now);
-                next.held.extend((attempt == 1).then(|| owner.clone()));
+                let allowed = attempt == 1 && !next.direct;
+                next.held.extend(allowed.then(|| owner.clone()));
             }
             next
         }
@@ -584,12 +654,9 @@ mod tests {
                 ..
             } = entry.fact()
             {
-                out.push(Msg::recorded(
-                    entry.id(),
-                    case_id,
-                    message_kind.as_str(),
-                    at,
-                ));
+                let direct = direct_message(entry.fact()).is_some();
+                let kind = (message_kind.as_str(), direct);
+                out.push(Msg::recorded(entry.id(), case_id, kind, at));
             }
             let Some((id, event)) = event(entry.fact()) else {
                 continue;
@@ -992,8 +1059,56 @@ mod tests {
         }
     }
 
+    fn recorded_origin(fact: &Fact) -> Option<SendOrigin> {
+        let Fact::MessageRecorded {
+            origin, from_role, ..
+        } = fact
+        else {
+            return None;
+        };
+        Some(match origin {
+            MessageOrigin::StepEffect { step } => SendOrigin::Step { step: step.clone() },
+            MessageOrigin::DirectSeat { from_seat } => SendOrigin::Seat {
+                seat: from_seat.clone(),
+                role: from_role.clone()?,
+            },
+        })
+    }
+
+    fn direct_message(fact: &Fact) -> Option<SendOrigin> {
+        recorded_origin(fact).filter(|o| matches!(o, SendOrigin::Seat { .. }))
+    }
+
+    fn check_hook_origins(w: &World, after: &[StoredEntry], path: &[Op]) {
+        let checked: Vec<_> = after.iter().map(|e| e.clone().check().unwrap()).collect();
+        let marked: BTreeSet<_> = (checked.iter())
+            .filter_map(|e| {
+                let Fact::CaseOpened {
+                    case_id,
+                    send_origin: true,
+                    ..
+                } = e.fact()
+                else {
+                    return None;
+                };
+                Some(case_id)
+            })
+            .collect();
+        let recorded: BTreeMap<_, _> = (checked.iter())
+            .filter(|e| matches!(e.fact(), Fact::MessageRecorded { case_id, .. } if marked.contains(case_id)))
+            .filter_map(|e| recorded_origin(e.fact()).map(|o| (e.id().clone(), o)))
+            .collect();
+        for (message, seen) in w.hooked.borrow().iter() {
+            if seen.as_ref() != recorded.get(message) {
+                let detail = format!("the hook saw {seen:?} for {message}");
+                violated("hook origin", &detail, path);
+            }
+        }
+    }
+
     fn check_call(before: &Before, w: &World, op: Op, res: &Called, path: &[Op]) {
         let after = w.eng.store().read_all().unwrap();
+        check_hook_origins(w, &after, path);
         check_batch(before, &after, res, path);
         check_bound(before, w, op, res, path);
         check_locks(before, &after, path);
@@ -1121,9 +1236,32 @@ mod tests {
         false
     }
 
+    fn origin_labels(trail: &[StoredEntry]) -> Vec<&'static str> {
+        let checked: Vec<_> = trail.iter().map(|e| e.clone().check().unwrap()).collect();
+        let direct = |m: &FactId| {
+            (checked.iter()).any(|e| e.id() == m && direct_message(e.fact()).is_some())
+        };
+        let binds = |e: &Entry| {
+            let batch = checked.iter().filter(|b| b.batch_id() == e.batch_id());
+            batch
+                .into_iter()
+                .any(|b| matches!(b.fact(), Fact::SeatBound { .. }))
+        };
+        let mut out = Vec::new();
+        for e in &checked {
+            let withheld =
+                matches!(e.fact(), Fact::MessageWithheld { message, .. } if direct(message));
+            out.extend(withheld.then_some("direct message withheld"));
+            let caught_up = matches!(e.fact(), Fact::MessageDelivered(_)) && binds(e);
+            out.extend(caught_up.then_some("late seat caught up"));
+        }
+        out
+    }
+
     fn world_labels(eng: &Eng) -> Vec<&'static str> {
         let away = eng.role_availability().values().any(|available| !available);
-        let trail = facts(&eng.store().read_all().unwrap());
+        let entries = eng.store().read_all().unwrap();
+        let trail = facts(&entries);
         let delivered = trail.iter().any(|f| matches!(f, Fact::MessageDelivered(_)));
         let withheld = trail
             .iter()
@@ -1152,6 +1290,7 @@ mod tests {
                     .any(followed)
                     .then_some("parent followed its child"),
             )
+            .chain(origin_labels(&entries))
             .collect()
     }
 
