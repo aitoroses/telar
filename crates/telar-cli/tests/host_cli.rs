@@ -463,4 +463,177 @@ export default {{
             world.telar().args(["host", flag, "value"]).assert().code(1);
         }
     }
+
+    const ACK_INSTALL_JS: &str = r#"export const declare = {
+  type: "declare",
+  v: 1,
+  name: "ack-app",
+  fills: [],
+  capabilities: [],
+};
+
+export function call(req) {
+  return { type: "answer", id: req.id, value: { ok: true } };
+}
+
+export const ackSpec = {
+  format: "telar.spec/1",
+  name: "ack-acceptance",
+  governedBy: "ops",
+  schemas: {
+    empty: { kind: "struct", fields: {} },
+    note: { kind: "struct", fields: { text: { schema: { kind: "string", nonEmpty: true } } } },
+    reply: { kind: "struct", fields: { confirmed: { schema: { kind: "boolean" } } } },
+  },
+  classes: { ops: { authorizedRoles: ["worker"], requires: [], admitsImpossible: false } },
+  roles: { worker: { view: "all" } },
+  checks: {},
+  actions: {},
+  messages: {
+    confirm: {
+      payload: "note",
+      template: "{{text}}",
+      ack: { kind: "answer", shape: "reply", within: 60000, onMiss: [{ kind: "redeliver" }] },
+    },
+  },
+  root: "work",
+  protocols: {
+    work: {
+      states: ["open", "asked", "done"],
+      start: "open",
+      final: ["done"],
+      data: "empty",
+      children: [],
+      steps: [
+        {
+          name: "ask",
+          from: "open",
+          to: "asked",
+          needs: [],
+          then: [{ kind: "emit-message", messageKind: "confirm", toRole: "worker", payloadMap: { text: { $literal: "confirm this" } } }],
+        },
+        {
+          name: "finish",
+          from: "asked",
+          to: "done",
+          needs: [{ kind: "answer", roles: ["worker"], shape: "empty" }],
+          then: [],
+        },
+      ],
+    },
+  },
+  roster: { seating: {}, caps: {}, grants: {} },
+};
+"#;
+
+    fn write_ack_setup(world: &FakeWorld, bb_bin: &Path) {
+        fs::write(world.config_dir.join("installation.js"), ACK_INSTALL_JS).unwrap();
+        let cfg = format!(
+            r#"import {{ ackSpec }} from "./installation.js";
+
+export default {{
+  name: "ack-app",
+  spec: ackSpec,
+  initialCases: [
+    {{ kind: "open", protocol: "work", data: {{}} }},
+  ],
+  seating: {{
+    runner: "bb",
+    bbBin: {:?},
+    roles: {{ worker: {{ binding: "case" }} }},
+  }},
+}};
+"#,
+            bb_bin.to_str().unwrap()
+        );
+        fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    fn seat_json(world: &FakeWorld, args: &[&str]) -> Value {
+        let out = world
+            .seat_cmd("ack-app/s-000001", &world.root)
+            .args(args)
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    }
+
+    fn assert_message_ack_answer(world: &FakeWorld, msg_id: &str) {
+        let msg_draft = seat_json(world, &["answer", msg_id]);
+        assert_eq!(msg_draft["debt"]["message"], json!(msg_id));
+        assert_eq!(msg_draft["debt"]["shape"], json!("reply"));
+
+        let ack_file = world.root.join("ack.json");
+        fs::write(&ack_file, r#"{"confirmed":true}"#).unwrap();
+        let dry = seat_json(
+            world,
+            &["answer", msg_id, ack_file.to_str().unwrap(), "--dry-run"],
+        );
+        assert_eq!(dry["ok"], json!(true));
+        assert_eq!(
+            seat_json(world, &["show"])["debts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        world
+            .seat_cmd("ack-app/s-000001", &world.root)
+            .args(["answer", msg_id, ack_file.to_str().unwrap()])
+            .assert()
+            .code(0);
+        assert_eq!(
+            seat_json(world, &["show"])["debts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn seat_answer_distinguishes_case_and_message_ids_and_refuses_message_flag() {
+        let world = FakeWorld::new("seat-answer-ids");
+        let bb_bin = write_fake_bb(&world);
+        write_ack_setup(&world, &bb_bin);
+        drop(world.host_once());
+
+        for bad in [
+            vec!["answer", "--message", "f-000001"],
+            vec!["answer", "c-000001", "--message", "f-000001"],
+        ] {
+            world
+                .seat_cmd("ack-app/s-000001", &world.root)
+                .args(&bad)
+                .assert()
+                .code(1);
+        }
+
+        let before = seat_json(&world, &["show"]);
+        let debts = before["debts"].as_array().unwrap();
+        assert_eq!(debts.len(), 2);
+        let msg_id = debts
+            .iter()
+            .find_map(|d| d.get("message").and_then(Value::as_str))
+            .unwrap()
+            .to_owned();
+        assert_message_ack_answer(&world, &msg_id);
+
+        let case_draft = seat_json(&world, &["answer", "c-000001"]);
+        assert!(case_draft["debt"].get("message").is_none());
+        assert_eq!(case_draft["debt"]["shape"], json!("empty"));
+
+        let empty_file = world.root.join("empty.json");
+        fs::write(&empty_file, "{}\n").unwrap();
+        world
+            .seat_cmd("ack-app/s-000001", &world.root)
+            .args(["answer", "c-000001", empty_file.to_str().unwrap()])
+            .assert()
+            .code(0);
+        assert_eq!(seat_json(&world, &["show"])["debts"], json!([]));
+    }
 }

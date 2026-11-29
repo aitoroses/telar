@@ -524,9 +524,8 @@ pub(super) enum SeatAnswerMode {
 }
 
 pub(super) struct SeatAnswerArgs {
-    pub case: String,
+    pub target: String,
     pub payload_file: Option<String>,
-    pub message: Option<FactId>,
     pub mode: SeatAnswerMode,
 }
 
@@ -543,35 +542,21 @@ pub(super) fn parse_answer_args(rest: &[String]) -> Result<AnswerCommand, String
 }
 
 fn parse_seat_answer_args(rest: &[String]) -> Result<SeatAnswerArgs, String> {
-    let (mut case, mut payload_file, mut message, mut dry_run) = (None, None, None, false);
-    let mut iter = rest.iter();
-    while let Some(arg) = iter.next() {
+    const USAGE: &str = "usage: telar answer <case-or-message> [file] [--dry-run]";
+    let (mut target, mut payload_file, mut dry_run) = (None, None, false);
+    for arg in rest {
         match arg.as_str() {
             "--dry-run" => dry_run = true,
-            "--message" => {
-                let raw = req_flag_val(&mut iter, "--message")?;
-                message = Some(FactId::new(raw).map_err(|e| format!("INVALID_MESSAGE: {e}"))?);
-            }
             other if other != "-" && other.starts_with('-') => {
                 return Err(format!("unknown flag {other}"));
             }
-            other => {
-                if case.is_none() {
-                    case = Some(other.to_owned());
-                } else if payload_file.is_none() {
-                    payload_file = Some(other.to_owned());
-                } else {
-                    return Err(String::from(
-                        "usage: telar answer <case> [file] [--message <id>] [--dry-run]",
-                    ));
-                }
-            }
+            other if target.is_none() => target = Some(other.to_owned()),
+            other if payload_file.is_none() => payload_file = Some(other.to_owned()),
+            _ => return Err(USAGE.to_owned()),
         }
     }
-    let Some(case) = case else {
-        return Err(String::from(
-            "usage: telar answer <case> [file] [--message <id>] [--dry-run]",
-        ));
+    let Some(target) = target else {
+        return Err(USAGE.to_owned());
     };
     let mode = match (&payload_file, dry_run) {
         (None, _) => SeatAnswerMode::PrintDraft,
@@ -579,9 +564,8 @@ fn parse_seat_answer_args(rest: &[String]) -> Result<SeatAnswerArgs, String> {
         (Some(_), false) => SeatAnswerMode::Submit,
     };
     Ok(SeatAnswerArgs {
-        case,
+        target,
         payload_file,
-        message,
         mode,
     })
 }
@@ -643,15 +627,35 @@ fn run_seat_answer<O: Write, E: Write>(
     }
 }
 
+fn resolve_seat_answer_target(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    seat_id: &SeatId,
+    raw_target: &str,
+) -> Result<(CaseId, OpenDebt), String> {
+    if raw_target.starts_with("f-") {
+        let msg_id = FactId::new(raw_target).map_err(|e| format!("INVALID_MESSAGE: {e}"))?;
+        let subject = DebtSubject::Message(msg_id.clone());
+        let debt = engine
+            .seat_debts(seat_id)
+            .into_iter()
+            .find(|d| d.subject() == &subject)
+            .ok_or_else(|| {
+                format!("DEBT_NOT_OPEN: seat {seat_id} has no open debt on message {msg_id}")
+            })?;
+        return Ok((debt.case_id().clone(), debt));
+    }
+    let case_id = CaseId::new(raw_target).map_err(|e| format!("INVALID_CASE: {e}"))?;
+    let debt = find_open_debt(engine, (&case_id, seat_id), Some(&DebtSubject::State), None)?;
+    Ok((case_id, debt))
+}
+
 fn execute_seat_answer(
     args: &SeatAnswerArgs,
     raw_seat: &str,
     opened: &mut OpenedTrail,
 ) -> Result<Result<String, FieldProblems>, String> {
-    let case_id = CaseId::new(&args.case).map_err(|e| format!("INVALID_CASE: {e}"))?;
     let seat_id = SeatId::new(raw_seat).map_err(|e| format!("INVALID_SEAT: {e}"))?;
-    let subject = args.message.clone().map(DebtSubject::Message);
-    let debt = find_open_debt(&opened.engine, (&case_id, &seat_id), subject.as_ref(), None)?;
+    let (case_id, debt) = resolve_seat_answer_target(&opened.engine, &seat_id, &args.target)?;
     if args.mode == SeatAnswerMode::PrintDraft {
         return render_seat_draft(&opened.engine, &case_id, &seat_id, &debt).map(Ok);
     }
