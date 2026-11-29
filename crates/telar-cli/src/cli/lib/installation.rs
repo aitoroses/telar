@@ -1,6 +1,7 @@
 use super::config_imports::installation_source;
 use super::grant_for_path;
 use super::js_transport::{JsFactory, JsTransport};
+use super::lock_schema::validate_lock_document;
 use super::release::GitHubRelease;
 use super::typescript::strip_types;
 use core::iter;
@@ -80,6 +81,7 @@ fn lock_module(files: &FilesPower, source: &str, bytes: &[u8]) -> Result<Verifie
         }
         Err(err) => return Err(invalid_lock(err)),
     };
+    validate_lock_document(&lock).map_err(|err| format!("INVALID_LOCK: {LOCK}: {err}"))?;
     let lock: LockFile =
         serde_json::from_str(&lock).map_err(|err| format!("INVALID_LOCK: {LOCK}: {err}"))?;
     let mut matches = lock
