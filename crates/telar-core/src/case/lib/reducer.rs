@@ -5,15 +5,15 @@ use super::delivery::{
 use super::effects::{
     OpenDataProblem, admit_external_open_data, authorize_seat, resolve_effective_bounds,
 };
-use super::queries::role_view;
+use super::rule_version::{OpenRules, RuleVersion, recorded_open};
 use super::steps::{
     NeedInputs, apply_bound_limit, apply_bound_resolved, apply_child_ended, apply_data_recorded,
     select_message_step, step_bound_blocked, verify_child_effect_open, verify_step_effect_message,
 };
 use super::{
-    AnswerEvidence, BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase,
-    CaseRecord, CaseSnapshot, CaseTable, DeliveryRule, OpenRules, ReplayError, TrackedRule,
-    join_display, proto_for, require_pinned_case,
+    AnswerEvidence, BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord,
+    CaseSnapshot, CaseTable, DeliveryRule, ReplayError, join_display, proto_for,
+    require_pinned_case,
 };
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ExactJson, FactId, JsonInteger, MessageKindName,
@@ -111,51 +111,32 @@ fn open_rules(
     proto: &ProtocolSpec,
     fact: &Fact,
 ) -> Result<OpenRules, ReplayError> {
-    let Fact::CaseOpened {
-        case_id,
-        links_bounds,
-        tracks_delivery,
-        send_origin,
-        blind_case_bound,
-        ..
-    } = fact
-    else {
-        return Ok((BoundRule::PreT8a, DeliveryRule::PreT6a, BTreeSet::new()));
+    let Some(open) = recorded_open(fact) else {
+        return Ok(OpenRules::UNMARKED);
     };
-    let bound_rule = match (*links_bounds, proto.links_bounds()) {
-        (true, true) => BoundRule::Linked,
-        (false, _) => BoundRule::PreT8a,
-        (true, false) => {
-            return Err(ReplayError::InvalidBound {
-                case_id: case_id.as_str().to_owned(),
-                reason: String::from("links_bounds on a protocol without linked bounds"),
-            });
-        }
-    };
-    let refuse = |reason: &str| ReplayError::InvalidDelivery {
-        case_id: case_id.as_str().to_owned(),
-        reason: reason.to_owned(),
-    };
-    let delivery_rule = match (*tracks_delivery, *send_origin, spec.hooks().send.is_some()) {
-        (true, false, _) => DeliveryRule::Tracked(TrackedRule::PRE_ORIGIN),
-        (true, true, _) => DeliveryRule::Tracked(TrackedRule::SEND_ORIGIN),
-        (false, false, false) => DeliveryRule::PreT6a,
-        (false, false, true) => {
-            return Err(refuse("a case pinning hooks.send must track delivery"));
-        }
-        (false, true, _) => return Err(refuse("send_origin requires tracks_delivery")),
-    };
-    let case_bound_roles = if *blind_case_bound {
-        blind_roles(spec, proto)
+    let version = RuleVersion::read(&open, proto)?;
+    if version.delivery_rule() == DeliveryRule::PreT6a && spec.hooks().send.is_some() {
+        return Err(ReplayError::InvalidDelivery {
+            case_id: open.case_id.as_str().to_owned(),
+            reason: String::from("a case pinning hooks.send must track delivery"),
+        });
+    }
+    let case_bound_roles = if version.binds_blind_cases() {
+        blind_roles(spec, open.protocol)
     } else {
         BTreeSet::new()
     };
-    Ok((bound_rule, delivery_rule, case_bound_roles))
+    Ok(OpenRules {
+        version,
+        bound_rule: version.bound_rule(proto),
+        case_bound_roles,
+    })
 }
 
-fn blind_roles(spec: &CasesSpec, proto: &ProtocolSpec) -> BTreeSet<RoleName> {
+fn blind_roles(spec: &CasesSpec, protocol: &ProtocolName) -> BTreeSet<RoleName> {
     let blind = |role: &&RoleName| {
-        role_view(spec, proto, role).is_some_and(|view| view.kind() == ViewKind::Blind)
+        let view = spec.effective_role_view(protocol, role);
+        view.is_some_and(|view| view.kind() == ViewKind::Blind)
     };
     spec.roles().keys().filter(blind).cloned().collect()
 }
@@ -390,21 +371,16 @@ fn apply_seat_closed(table: &mut CaseTable, seat_id: &SeatId) -> Result<(), Repl
     Ok(())
 }
 
-type SeatsAndCases<'a, 'b> = (
-    &'a BTreeMap<SeatId, SeatRecord>,
-    &'b BTreeMap<CaseId, CaseRecord>,
-);
-
 fn require_eligible_seat<'a>(
-    (seats, cases): SeatsAndCases<'a, '_>,
+    table: &'a CaseTable,
     seat_id: &SeatId,
     case_id: &CaseId,
 ) -> Result<EligibleSeat<'a>, String> {
-    let case = cases
+    let case = (table.cases)
         .get(case_id)
         .map(CaseRecord::seating)
         .ok_or_else(|| format!("case {case_id} is unknown"))?;
-    let active = seats
+    let active = (table.seats)
         .get(seat_id)
         .and_then(SeatRecord::as_active)
         .ok_or_else(|| format!("seat {seat_id} is unknown or closed"))?;
@@ -432,8 +408,8 @@ fn apply_answer_recorded(
     if rec.snapshot.phase != CasePhase::Open {
         return Err(inv_ans(case_id, "case is not open"));
     }
-    let eligible = require_eligible_seat((&table.seats, &table.cases), seat_id, case_id)
-        .map_err(|r| inv_ans(case_id, r))?;
+    let eligible =
+        require_eligible_seat(table, seat_id, case_id).map_err(|r| inv_ans(case_id, r))?;
     if eligible.role() != role {
         return Err(inv_ans(
             case_id,
@@ -501,8 +477,7 @@ fn apply_auth_recorded(
         return Ok(());
     };
     require_pinned_case(table, case_id, spec.cases_hash())?;
-    let seat = require_eligible_seat((&table.seats, &table.cases), by_seat, case_id)
-        .map_err(|r| unj_auth(case_id, r))?;
+    let seat = require_eligible_seat(table, by_seat, case_id).map_err(|r| unj_auth(case_id, r))?;
     if seat.role() != by_role {
         return Err(unj_auth(
             case_id,
@@ -601,8 +576,7 @@ fn verify_direct_message_recorded(
     if phase != CasePhase::Open {
         return Err(inv_msg(case_id, "case is not open"));
     }
-    let seat = require_eligible_seat((&table.seats, &table.cases), from_seat, case_id)
-        .map_err(|r| inv_msg(case_id, r))?;
+    let seat = require_eligible_seat(table, from_seat, case_id).map_err(|r| inv_msg(case_id, r))?;
     if from_role != Some(seat.role()) {
         return Err(inv_msg(case_id, "from_role mismatch"));
     }

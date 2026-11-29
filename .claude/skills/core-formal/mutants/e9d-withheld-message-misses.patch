@@ -2,21 +2,21 @@ expect: due misses violated: a message withheld from every seat ran a miss
 bug: a message the send hook withheld from every seat still runs its deadline and misses
 
 diff --git a/crates/telar-core/src/case/lib/delivery.rs b/crates/telar-core/src/case/lib/delivery.rs
-index 69bfc76..16edfac 100644
+index 417f7ce..303bde0 100644
 --- a/crates/telar-core/src/case/lib/delivery.rs
 +++ b/crates/telar-core/src/case/lib/delivery.rs
-@@ -353,13 +353,7 @@ pub(super) fn apply_delivery_fact(
+@@ -350,13 +350,7 @@ pub(super) fn apply_delivery_fact(
              }
          } else {
              msg.withheld_seats.insert(seat_id.clone());
 -            let settles = matches!(
--                rec.delivery_rule,
+-                rec.rules.version.delivery_rule(),
 -                DeliveryRule::Tracked(TrackedRule {
 -                    withheld_owes_no_receipt: true,
 -                    ..
 -                })
 -            );
-+            let settles = rec.delivery_rule == DeliveryRule::PreT6a;
++            let settles = rec.rules.version.delivery_rule() == DeliveryRule::PreT6a;
              if settles && msg.ack_status == AckStatus::Open && msg.delivered_seats.is_empty() {
                  msg.ack_status = AckStatus::Withheld;
              }

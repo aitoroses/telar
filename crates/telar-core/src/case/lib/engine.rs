@@ -8,10 +8,11 @@ use super::queries::{
     DebtSubject, OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view,
 };
 use super::reducer::has_open_children;
+use super::rule_version::{Marker, RuleVersion};
 use super::{
     AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome,
-    HookArgs, ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table,
-    case_listens_for_check, replay_entries, replay_from_store_with, validate_check_observation,
+    ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table, case_listens_for_check,
+    replay_entries, replay_from_store_with, validate_check_observation,
 };
 use crate::protocol::{
     BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FactId, FieldProblems,
@@ -32,7 +33,7 @@ use crate::world::{
 };
 use core::cell::RefCell;
 use core::fmt;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,20 +254,7 @@ pub(super) struct StagedBatch {
     pub table: CaseTable,
     pub entries: Vec<Entry>,
     pub memo: Memo,
-    pub recorded_opens: VecDeque<OpenMarkers>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct OpenMarkers {
-    pub args: HookArgs,
-    pub blind_case_bound: bool,
-}
-
-impl OpenMarkers {
-    const CURRENT: Self = Self {
-        args: HookArgs::WithOrigin,
-        blind_case_bound: true,
-    };
+    pub rule_version: RuleVersion,
 }
 
 struct NextStep {
@@ -849,7 +837,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             table: self.reducer.table().clone(),
             entries: Vec::new(),
             memo: Memo::new(),
-            recorded_opens: VecDeque::new(),
+            rule_version: RuleVersion::CURRENT,
         }
     }
 
@@ -1450,21 +1438,18 @@ pub(super) fn opened_fact(
 ) -> Fact {
     let case_id = CaseId::from_counter(staged.next_case);
     staged.next_case = staged.next_case.saturating_add(1);
-    let markers = (staged.recorded_opens.pop_front()).unwrap_or(OpenMarkers::CURRENT);
-    let links_bounds = cases
-        .protocols()
-        .get(&protocol)
-        .is_some_and(ProtocolSpec::links_bounds);
+    let markers = (cases.protocols().get(&protocol))
+        .map_or_else(BTreeSet::new, |proto| staged.rule_version.markers(proto));
     Fact::CaseOpened {
         case_id,
         protocol,
         parent,
         for_role,
         scope,
-        links_bounds,
-        tracks_delivery: true,
-        send_origin: markers.args == HookArgs::WithOrigin,
-        blind_case_bound: markers.blind_case_bound,
+        links_bounds: markers.contains(&Marker::LinksBounds),
+        tracks_delivery: markers.contains(&Marker::TracksDelivery),
+        send_origin: markers.contains(&Marker::SendOrigin),
+        blind_case_bound: markers.contains(&Marker::BlindCaseBound),
         origin,
         data,
     }

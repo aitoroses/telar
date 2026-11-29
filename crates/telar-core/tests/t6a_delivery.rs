@@ -316,10 +316,9 @@ mod tests {
         let ExactJson::Object(payload) = &mut opened.payload else {
             panic!("case-opened payload is an object");
         };
-        assert_eq!(
-            payload.remove("tracks_delivery"),
-            Some(ExactJson::Bool(true))
-        );
+        for marker in ["tracks_delivery", "send_origin", "blind_case_bound"] {
+            assert_eq!(payload.remove(marker), Some(ExactJson::Bool(true)));
+        }
         assert!(matches!(
             replay_from_store(&untracked, eng.validators()),
             Err(ReplayError::InvalidDelivery { .. })
@@ -335,12 +334,12 @@ mod tests {
         };
         assert_eq!(opened.get("send_origin"), Some(&ExactJson::Bool(true)));
         opened.remove("tracks_delivery");
-        let Err(ReplayError::InvalidDelivery { reason, .. }) =
+        let Err(ReplayError::UnwrittenOpenMarkers { markers, .. }) =
             replay_from_store(&store, eng.validators())
         else {
             panic!("send_origin needs tracks_delivery");
         };
-        assert_eq!(reason, "send_origin requires tracks_delivery");
+        assert_eq!(markers, "{send_origin, blind_case_bound}");
     }
 }
 

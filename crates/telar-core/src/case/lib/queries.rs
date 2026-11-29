@@ -6,8 +6,7 @@ use crate::protocol::{
     ProtocolSpec, RoleName, StepName, StepSpec,
 };
 use crate::seat::{
-    SeatId, SeatRecord, SeatView, ViewCaseNode, ViewPolicy, compute_seat_view,
-    seat_eligible_for_case,
+    SeatId, SeatRecord, SeatView, ViewCaseNode, compute_seat_view, seat_eligible_for_case,
 };
 use crate::trail::AnswerShape;
 use std::collections::{BTreeMap, BTreeSet};
@@ -288,18 +287,6 @@ pub(super) fn compute_seat_debts(
     out
 }
 
-pub(super) fn role_view(
-    spec: &CasesSpec,
-    proto: &ProtocolSpec,
-    role: &RoleName,
-) -> Option<ViewPolicy> {
-    let policy = proto
-        .role_views
-        .get(role)
-        .or_else(|| spec.roles().get(role));
-    policy.copied()
-}
-
 pub(super) fn compute_table_seat_view(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
@@ -323,10 +310,7 @@ pub(super) fn compute_table_seat_view(
         let Some(spec) = artifacts.get(&rec.snapshot.spec_version) else {
             continue;
         };
-        let Some(proto) = spec.protocols().get(&rec.snapshot.protocol) else {
-            continue;
-        };
-        let Some(policy) = role_view(spec, proto, seat.role()) else {
+        let Some(policy) = spec.effective_role_view(&rec.snapshot.protocol, seat.role()) else {
             continue;
         };
         nodes.insert(
@@ -340,7 +324,7 @@ pub(super) fn compute_table_seat_view(
                 predecessor: preds.get(cid),
                 data: &rec.snapshot.data,
                 policy,
-                case_bound_roles: &rec.case_bound_roles,
+                case_bound_roles: &rec.rules.case_bound_roles,
             },
         );
     }

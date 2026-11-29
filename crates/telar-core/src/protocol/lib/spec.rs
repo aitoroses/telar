@@ -818,6 +818,19 @@ impl CasesSpec {
     }
 
     #[must_use]
+    pub fn effective_role_view(
+        &self,
+        protocol: &ProtocolName,
+        role: &RoleName,
+    ) -> Option<ViewPolicy> {
+        self.protocols
+            .get(protocol)
+            .and_then(|p| p.role_views.get(role))
+            .or_else(|| self.roles.get(role))
+            .copied()
+    }
+
+    #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }

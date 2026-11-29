@@ -3,17 +3,16 @@ use super::computed::evaluate_step_computed;
 use super::delivery::{AckStatus, RecordedMessage, checked_hook_verdict, queue_message_deliveries};
 use super::effects::{PendingEffect, admit_child_open_data};
 use super::engine::{
-    EngineError, HookGate, NextCounters, OpenMarkers, StagedBatch, Stager, WorldCheck,
-    check_recipients, opened_fact,
+    EngineError, HookGate, NextCounters, StagedBatch, Stager, WorldCheck, check_recipients,
+    opened_fact,
 };
 use super::engine_ops::{
     AnswerFacts, admitted_step, check_receipt_case_and_seat, parse_bound_resolution,
     stage_answer_step, stage_bound_answer, stage_direct_message,
 };
 use super::queries::ack_debt;
-use super::{
-    CaseSnapshot, CaseTable, HookArgs, ReplayError, WorldReducer, proto_for, recorded_answers,
-};
+use super::rule_version::RuleVersion;
+use super::{CaseSnapshot, CaseTable, ReplayError, WorldReducer, proto_for, recorded_answers};
 use crate::protocol::{
     AckDecl, Attempt, CaseId, CasesHash, CasesSpec, DataMap, DurationMs, ExactJson, FactId,
     JsonInteger, MessageField, MissAction, MissArg, MissPolicy, NamespacedName, NonEmptyString,
@@ -828,29 +827,6 @@ fn restage(
     done.map_err(|err| refused(err, kind, &staged.batch_id))
 }
 
-fn recorded_opens(batch: &[Entry]) -> VecDeque<OpenMarkers> {
-    let opens = batch.iter().filter_map(|entry| {
-        let Fact::CaseOpened {
-            send_origin,
-            blind_case_bound,
-            ..
-        } = entry.fact()
-        else {
-            return None;
-        };
-        let args = if *send_origin {
-            HookArgs::WithOrigin
-        } else {
-            HookArgs::NoOrigin
-        };
-        Some(OpenMarkers {
-            args,
-            blind_case_bound: *blind_case_bound,
-        })
-    });
-    opens.collect()
-}
-
 fn recorded_gate(spec: &CasesSpec, batch: &[Entry]) -> Option<HookGate> {
     let hook = spec.hooks().send.clone()?;
     let gate = Box::new(RecordedSendGate::from_batch(batch, hook.clone()));
@@ -858,7 +834,7 @@ fn recorded_gate(spec: &CasesSpec, batch: &[Entry]) -> Option<HookGate> {
 }
 
 pub(super) fn restage_batch(
-    (reducer, counters): (&WorldReducer, &NextCounters),
+    (reducer, counters, version): (&WorldReducer, &NextCounters, RuleVersion),
     batch: &[Entry],
     (validators, plugins): (&ValidatorRegistry, &mut dyn CheckEvaluator),
 ) -> Result<Option<CaseTable>, ReplayError> {
@@ -886,7 +862,7 @@ pub(super) fn restage_batch(
         table: table.clone(),
         entries: Vec::new(),
         memo: recorded_answers(batch)?,
-        recorded_opens: recorded_opens(batch),
+        rule_version: version,
     };
     let mut writer = Stager {
         cases: spec,

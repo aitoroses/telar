@@ -1,6 +1,6 @@
 ---
 name: core-formal
-description: Exhaustively checks telar-core's engine promises (live and replay agree, one batch per call, refusals change nothing, children end before their parent, a reached bound is always payable, every due ack miss is recorded once, a receipt needs a delivery, a blind case admits only its case seat) and the exact-JSON number rule. Use when a change touches crates/telar-core/src/case/, crates/telar-core/src/trail/, or crates/telar-core/src/protocol/lib/jcs.rs, or when asked whether those promises still hold.
+description: Exhaustively checks telar-core's engine promises (live and replay agree, one batch per call, refusals change nothing, children end before their parent, a reached bound is always payable, every due ack miss is recorded once, a receipt needs a delivery, a blind case admits only its case seat, replay reads only the case-opened markers a writer wrote) and the exact-JSON number rule. Use when a change touches crates/telar-core/src/case/, crates/telar-core/src/trail/, or crates/telar-core/src/protocol/lib/jcs.rs, or when asked whether those promises still hold.
 ---
 
 # telar-core formal checks
@@ -30,6 +30,7 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 | E12 | A parent whose step waits on its children's state moves as soon as all its children reach that state. | A child's state change does not reach its waiting parent. |
 | E13 | In the ack world, after every call that appends a re-staged batch (one that starts with `clock-advanced`, `message-read`, `message-acked` or `ack-missed`), replay refuses the trail when the batch's last entry gets another fact id, its first entry another provenance method, or its copied host input (a `bound-limit-reached` here) another provenance method. | Replay compares a re-staged batch on fewer fields than live writes, or copies a host input's provenance from the recording, so a trail with a phantom message id or a rewritten provenance reopens. |
 | E14 | After every call, each recorded answer and each seat debt on a case whose view for the seat's role is `blind` (read from the spec, not the engine) belongs to a seat bound to that case. In the blind world `conv` is blind for `owner`, which has an `all` seat and a seat bound to the root case. | An all-seeing or scoped seat answers a blind reading it was not seated for, and replay agrees because it runs the same predicate. |
+| E15 | In the ack and blind worlds, after every call that appends a `case-opened`, replay refuses each forgery of the batch that sets one open's four markers (`links_bounds`, `tracks_delivery`, `send_origin`, `blind_case_bound`) to a combination no single writer version gives every open of that batch. The oracle is its own table of the five writer versions (unmarked, T8a, T6a, origin, blind), with `links_bounds` written only for a protocol that links bounds. | Replay accepts a marker set no engine wrote, such as `blind_case_bound` without `send_origin`, and runs the case under rules no writer chose for it. |
 | N1 | A JSON number is admitted exactly when its decimal value equals the canonical (RFC 8785) form of the double it denotes. | The engine checks one value and stores or hashes another (telar#45, F2). |
 | N2 | Every finite double is admitted in canonical form, also with trailing zeros, and parses back to the same double. The same digits plus `…00000000000000000001` are refused. Every ±2^k and its two neighbours read back from their RFC 8785 text. | Valid numbers are refused, or near-miss numbers get in. |
 | N3 | An admitted number written by `ExactJson::to_json_string`, and the canonical text that is hashed, both read back to the same decimal. | A trail or spec hash cannot be read back. |
@@ -37,8 +38,8 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 ## Run it
 
 - `just test` runs both explorer worlds to depth 3 and the number properties, in under 2 s.
-- `just formal` runs everything, with the explorer at depth 6 in release mode. The base world is 18,538 states, about 209,500 calls and 45,000 replays, in 8–9 s on 10 cores. The ack world, with `Send` and `Bind`, runs in about 5 s when run alone, plus two or three forged replays for each re-staged batch (E13). The blind world runs to depth 6 in about 1.3 s. All three run together in 14–15 s.
-- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 8 minutes for 30 patches.
+- `just formal` runs everything, with the explorer at depth 6 in release mode. The base world is 18,538 states, about 209,500 calls and 45,000 replays, in 8–9 s on 10 cores. The ack world, with `Send` and `Bind`, runs in about 5 s when run alone, plus two or three forged replays for each re-staged batch (E13). The blind world runs to depth 6 in about 1.3 s. E15's forged replays add about 2.5 s to each of the ack and blind worlds. All three run together in about 17 s.
+- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 9 minutes for 31 patches.
 
 Run `just formal` on every change to the covered files, and `just formal-mutants` after you change a check or when a patch stops applying.
 
@@ -86,6 +87,7 @@ The owner toggle, the other answers and nested cancels are left out of the ack w
 It does not check:
 
 - `send_message` beyond the ack world's one `Send`, `observe_check` (the spec has no checks), `record_extension_observation`, a second root case, binding seats mid-run beyond the ack world's one `Bind`, closing seats, other specs, or sequences longer than 6;
+- a batch that opens two cases outside a re-staged miss batch, because the explored spec never does. `open_rule_versions.rs` checks such a batch with mixed markers on both replay paths. Inside a re-staged batch the entry comparison also refuses it. E15 also skips the base world, whose opens are the same protocols the ack world opens;
 - a forged ack trail, for example a `message-acked` with another role: `tampered_message_acked_role_fails_replay` covers it, and no seeded bug does;
 - the SQLite store (`telar-store`) or a crash part-way through an append, because the explorer uses the in-memory `TestStore` from `tests/common/mod.rs`;
 - the "state changed without an append" half of E3. Only `Engine::commit_batch` writes the live table, so no plausible seeded bug produces it. The append half of E3 is seeded.
@@ -106,7 +108,8 @@ Last confirmed at telar commit `5f09e23`: these checks describe this code as it 
 | E11 | `queries.rs` (`ack_debt`, `compute_ack_debts`) |
 | E12 | `mod.rs` (`touched_cases`, `apply_entry_to_table`), `engine.rs` (`find_next_step`, `stage_stays`) |
 | E13 | `acks.rs` (`restage_error`, `written`, `restage_batch`, `stage_recorded_input`), `engine.rs` (`NextCounters`), `mod.rs` (`replay_entries`) |
-| E14 | `crates/telar-core/src/seat/lib/mod.rs` (`binding_admits`, `seat_eligible_for_case`, `compute_seat_view`), `reducer.rs` (`open_rules`, `blind_roles`), `mod.rs` (`CaseRecord::seating`) |
+| E14 | `crates/telar-core/src/seat/lib/mod.rs` (`binding_admits`, `seat_eligible_for_case`, `compute_seat_view`), `reducer.rs` (`open_rules`, `blind_roles`), `mod.rs` (`CaseRecord::seating`), `crates/telar-core/src/protocol/lib/spec.rs` (`CasesSpec::effective_role_view`) |
+| E15 | `crates/telar-core/src/case/lib/rule_version.rs` (`RuleVersion::markers`, `writers`, `read`, `batch_version`), `reducer.rs` (`open_rules`), `engine.rs` (`opened_fact`), `mod.rs` (`replay_entries`) |
 | N1–N3 | `crates/telar-core/src/protocol/lib/jcs.rs` (`Cursor::parse_number`, `build_json_number`, `round_trips_canonical`, `JsonNumber::parse`, `ExactJson::to_json_string`, `ExactJson::to_value`, `canonicalize_json`) |
 
 To see whether the checks need another look, list the commits that changed covered code since the sync commit:

@@ -408,6 +408,41 @@ mod tests {
     }
 
     #[test]
+    fn a_miss_batch_whose_opens_disagree_on_blind_case_bound_fails_both_replay_paths() {
+        let mut w = world(&[], 2);
+        w.message("late");
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        let work = ProtocolName::new("work").unwrap();
+        let opened = w.eng.open_case(&work, data("head", "x")).unwrap();
+        let opens = opened
+            .entries
+            .iter()
+            .filter(|e| e.fact().kind_str() == "case-opened");
+        assert_eq!(opens.count(), 2, "the miss and the host each open a case");
+        w.replays();
+        let first = w.eng.store().entries.len() - opened.entries.len();
+        let miss_open = first
+            + kinds(&opened.entries)
+                .iter()
+                .position(|k| *k == "case-opened")
+                .unwrap();
+        let unbound = |e: &mut Vec<StoredEntry>| {
+            reshape(&mut e[miss_open], |p| {
+                assert_eq!(
+                    p.as_object_mut().unwrap().remove("blind_case_bound"),
+                    Some(json!(true))
+                );
+            });
+        };
+        for err in w.fails(unbound) {
+            assert!(
+                matches!(err, ReplayError::MixedOpenMarkers { .. }),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn open_miss_case_id_aimed_at_an_enum_is_refused_at_admission() {
         let narrow = json!({"kind": "enum", "values": ["c-000001"]});
         let raw = raw_spec(|raw| raw["schemas"]["escalation"]["fields"]["case"]["schema"] = narrow);

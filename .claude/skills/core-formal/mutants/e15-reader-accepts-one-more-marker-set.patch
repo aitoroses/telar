@@ -1,0 +1,18 @@
+expect: open markers name one writer violated
+bug: the case-opened reader also accepts blind_case_bound without send_origin, a marker set no engine version wrote, and replays it under the current rules
+
+diff --git a/crates/telar-core/src/case/lib/rule_version.rs b/crates/telar-core/src/case/lib/rule_version.rs
+index 10ba09c..6c24ca8 100644
+--- a/crates/telar-core/src/case/lib/rule_version.rs
++++ b/crates/telar-core/src/case/lib/rule_version.rs
+@@ -76,7 +76,9 @@ impl RuleVersion {
+     }
+ 
+     fn writers(open: &RecordedOpen<'_>, proto: &ProtocolSpec) -> BTreeSet<Self> {
+-        let wrote = |v: &Self| v.markers(proto) == open.markers;
++        let mut no_origin = Self::CURRENT.markers(proto);
++        no_origin.remove(&Marker::SendOrigin);
++        let wrote = |v: &Self| v.markers(proto) == open.markers || open.markers == no_origin;
+         Self::ALL.into_iter().filter(wrote).collect()
+     }
+ 

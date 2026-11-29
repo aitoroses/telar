@@ -8,6 +8,7 @@ mod engine;
 mod engine_ops;
 mod queries;
 mod reducer;
+mod rule_version;
 mod steps;
 
 pub use self::answer::{AdmittedAnswer, answer_instructions, answer_instructions_for_variant};
@@ -26,6 +27,7 @@ use self::effects::PendingEffect;
 use self::engine::NextCounters;
 use self::queries::{compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use self::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
+use self::rule_version::{OpenRules, batch_version};
 use self::steps::apply_step_taken_t5a;
 use crate::protocol::{
     ArgValue, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, ClassName,
@@ -325,6 +327,10 @@ pub enum ReplayError {
     IncompleteBatchPendingDelivery { batch_id: String, case_id: String },
     #[error("batch {batch_id} has entries recorded at different times")]
     InconsistentBatchTimestamp { batch_id: String },
+    #[error("case-opened {case_id} records markers {markers}, which no rule version writes")]
+    UnwrittenOpenMarkers { case_id: String, markers: String },
+    #[error("batch {batch_id} opens cases under more than one rule version")]
+    MixedOpenMarkers { batch_id: String },
     #[error("batch {batch_id} omits a due ack-missed")]
     MissingDueMiss { batch_id: String },
     #[error("batch {batch_id} omits or alters the effect of a miss")]
@@ -418,9 +424,7 @@ pub(super) struct CaseRecord {
     pub pending_bound: Option<PendingBound>,
     pub locked_bounds: BTreeSet<BoundKey>,
     pub reached_bounds: BTreeSet<BoundKey>,
-    pub bound_rule: BoundRule,
-    pub delivery_rule: DeliveryRule,
-    pub case_bound_roles: BTreeSet<RoleName>,
+    pub rules: OpenRules,
     pub children: BTreeSet<CaseId>,
     pub messages: Vec<RecordedMessage>,
 }
@@ -460,13 +464,11 @@ pub(super) enum HookArgs {
     WithOrigin,
 }
 
-pub(super) type OpenRules = (BoundRule, DeliveryRule, BTreeSet<RoleName>);
-
 impl CaseRecord {
-    pub(super) fn new_open(
+    pub(super) const fn new_open(
         snapshot: CaseSnapshot,
         effective_bounds: BTreeMap<BoundKey, BoundLimit>,
-        (bound_rule, delivery_rule, case_bound_roles): OpenRules,
+        rules: OpenRules,
     ) -> Self {
         Self {
             snapshot,
@@ -476,9 +478,7 @@ impl CaseRecord {
             pending_bound: None,
             locked_bounds: BTreeSet::new(),
             reached_bounds: BTreeSet::new(),
-            bound_rule,
-            delivery_rule,
-            case_bound_roles,
+            rules,
             children: BTreeSet::new(),
             messages: Vec::new(),
         }
@@ -488,7 +488,7 @@ impl CaseRecord {
         SeatingCase {
             id: &self.snapshot.id,
             scope: self.snapshot.scope(),
-            case_bound_roles: &self.case_bound_roles,
+            case_bound_roles: &self.rules.case_bound_roles,
         }
     }
 }
@@ -1276,7 +1276,12 @@ pub(super) fn replay_entries(
     let mut counters = NextCounters::FIRST;
     for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
         verify_batch_timestamp(batch)?;
-        let restaged = restage_batch((&reducer, &counters), batch, (validators, &mut plugins))?;
+        let version = batch_version(reducer.artifacts(), batch)?;
+        let restaged = restage_batch(
+            (&reducer, &counters, version),
+            batch,
+            (validators, &mut plugins),
+        )?;
         for entry in batch {
             counters.observe(entry);
         }
