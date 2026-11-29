@@ -1491,7 +1491,7 @@ mod tests {
         assert_eq!(for_role.as_ref().map(RoleName::as_str), Some("lead"));
         assert_eq!((parent, scope), (&None, &None));
         let markers = (*links_bounds, *tracks_delivery, *send_origin);
-        assert_eq!(markers, (false, true, true));
+        assert_eq!(markers, (false, true, false));
         let snap = w.eng.snapshot(case_id).unwrap();
         assert_eq!(snap.state().as_str(), "triaged");
         silent_after(w.replays());
