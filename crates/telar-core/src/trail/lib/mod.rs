@@ -609,6 +609,13 @@ pub enum Fact {
         attempt: Attempt,
         action: MissActionKind,
     },
+    AckMissOpenRefused {
+        case_id: CaseId,
+        message: FactId,
+        attempt: Attempt,
+        code: NonEmptyString,
+        problems: Vec<NonEmptyString>,
+    },
 }
 
 impl Fact {
@@ -637,6 +644,7 @@ impl Fact {
             Self::MessageRead { .. } => "message-read",
             Self::MessageAcked { .. } => "message-acked",
             Self::AckMissed { .. } => "ack-missed",
+            Self::AckMissOpenRefused { .. } => "ack-miss-open-refused",
         }
     }
 
@@ -657,7 +665,8 @@ impl Fact {
             | Self::CaseCancelled { case_id, .. }
             | Self::MessageRead { case_id, .. }
             | Self::MessageAcked { case_id, .. }
-            | Self::AckMissed { case_id, .. } => Some(case_id),
+            | Self::AckMissed { case_id, .. }
+            | Self::AckMissOpenRefused { case_id, .. } => Some(case_id),
             Self::MessageDelivered(delivery) => Some(delivery.case_id()),
             Self::ChildEnded { parent_case_id, .. } => Some(parent_case_id),
             Self::SeatBound { binding, .. } => match binding {
@@ -704,7 +713,8 @@ impl Fact {
             Self::ClockAdvanced { .. }
             | Self::MessageRead { .. }
             | Self::MessageAcked { .. }
-            | Self::AckMissed { .. } => write_ack_fields(self, map),
+            | Self::AckMissed { .. }
+            | Self::AckMissOpenRefused { .. } => write_ack_fields(self, map),
             Self::SeatBound { .. }
             | Self::SeatClosed { .. }
             | Self::RoleAvailabilityChanged { .. }

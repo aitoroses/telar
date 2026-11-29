@@ -270,6 +270,7 @@ fn extract_delivery_parts(fact: &Fact) -> Option<DeliveryParts<'_>> {
         | Fact::MessageRead { .. }
         | Fact::MessageAcked { .. }
         | Fact::AckMissed { .. }
+        | Fact::AckMissOpenRefused { .. }
         | Fact::SeatBound { .. }
         | Fact::SeatClosed { .. }
         | Fact::RoleAvailabilityChanged { .. }

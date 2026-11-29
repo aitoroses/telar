@@ -609,6 +609,7 @@ fn write_delivery_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
         | Fact::MessageRead { .. }
         | Fact::MessageAcked { .. }
         | Fact::AckMissed { .. }
+        | Fact::AckMissOpenRefused { .. }
         | Fact::SeatBound { .. }
         | Fact::SeatClosed { .. }
         | Fact::RoleAvailabilityChanged { .. }

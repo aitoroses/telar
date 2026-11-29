@@ -84,6 +84,11 @@ mod tests {
             Some("c-2"),
             r#"{"case_id":"c-2","data":{},"for_role":"chief-of-staff","origin":{"attempt":2,"kind":"ack-missed","message":"f-000002"},"protocol":"missed-ack"}"#,
         ),
+        (
+            "ack-miss-open-refused",
+            Some("c-1"),
+            r#"{"attempt":2,"case_id":"c-1","code":"PREDECESSOR_NOT_CLOSED","message":"f-000002","problems":["predecessor c-1 is not closed"]}"#,
+        ),
     ];
 
     const BAD_ROWS: &[Row] = &[
@@ -123,6 +128,26 @@ mod tests {
             "case-opened",
             Some("c-2"),
             r#"{"case_id":"c-2","data":{},"parent":"c-1","origin":{"attempt":1,"kind":"ack-missed","message":"f-2"},"protocol":"p"}"#,
+        ),
+        (
+            "ack-miss-open-refused",
+            None,
+            r#"{"attempt":1,"case_id":"c-1","code":"INVALID_CASE_DATA","message":"f-2","problems":["x"]}"#,
+        ),
+        (
+            "ack-miss-open-refused",
+            Some("c-1"),
+            r#"{"attempt":1,"case_id":"c-1","code":"","message":"f-2","problems":["x"]}"#,
+        ),
+        (
+            "ack-miss-open-refused",
+            Some("c-1"),
+            r#"{"attempt":1,"case_id":"c-1","code":"INVALID_CASE_DATA","message":"f-2","problems":[""]}"#,
+        ),
+        (
+            "ack-miss-open-refused",
+            Some("c-1"),
+            r#"{"attempt":1,"case_id":"c-1","code":"INVALID_CASE_DATA","message":"f-2"}"#,
         ),
     ];
 

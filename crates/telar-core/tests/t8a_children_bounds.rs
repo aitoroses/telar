@@ -113,7 +113,8 @@ mod tests {
                 | Fact::ClockAdvanced { .. }
                 | Fact::MessageRead { .. }
                 | Fact::MessageAcked { .. }
-                | Fact::AckMissed { .. } => None,
+                | Fact::AckMissed { .. }
+                | Fact::AckMissOpenRefused { .. } => None,
             })
             .collect();
         assert_eq!(kids.len(), 2);

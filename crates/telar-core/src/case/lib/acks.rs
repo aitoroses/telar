@@ -11,7 +11,6 @@ use super::engine_ops::{
     stage_answer_step, stage_bound_answer, stage_direct_message,
 };
 use super::queries::ack_debt;
-use super::reducer::map_open_data_problem;
 use super::{CaseSnapshot, CaseTable, ReplayError, WorldReducer, proto_for, recorded_answers};
 use crate::protocol::{
     AckDecl, Attempt, CaseId, CasesHash, CasesSpec, DataMap, DurationMs, ExactJson, FactId,
@@ -123,16 +122,29 @@ fn miss_open_effect(
     };
     let target = proto_for(spec, protocol)?;
     let data = resolve_miss_open_data(msg, case_id, data_map);
-    let admitted = admit_child_open_data(target, data, &table.cases, (spec, validators))
-        .map_err(|err| map_open_data_problem(case_id, err))?;
-    Ok(Some(PendingEffect::OpenForMiss {
-        case_id: case_id.clone(),
-        message: msg.fact_id.clone(),
-        attempt,
-        protocol: protocol.clone(),
-        for_role: for_role.clone(),
-        data: admitted.into_inner(),
-    }))
+    let (case_id, message) = (case_id.clone(), msg.fact_id.clone());
+    Ok(Some(
+        match admit_child_open_data(target, data, &table.cases, (spec, validators)) {
+            Ok(admitted) => PendingEffect::OpenForMiss {
+                case_id,
+                message,
+                attempt,
+                protocol: protocol.clone(),
+                for_role: for_role.clone(),
+                data: admitted.into_inner(),
+            },
+            Err(problem) => {
+                let (code, problem) = problem.refusal();
+                PendingEffect::MissOpenRefused {
+                    case_id,
+                    message,
+                    attempt,
+                    code: NonEmptyString::fallback_non_empty(code, "OPEN_REFUSED"),
+                    problems: vec![NonEmptyString::fallback_non_empty(&problem, code)],
+                }
+            }
+        },
+    ))
 }
 
 struct MissPlan {
@@ -438,6 +450,37 @@ pub(super) fn verify_miss_open(
         && *links_bounds == proto.links_bounds()
         && for_role.as_ref() == Some(&owed_role);
     if same && shape { Ok(()) } else { Err(refuse()) }
+}
+
+pub(super) fn apply_miss_open_refused(
+    table: &mut CaseTable,
+    fact: &Fact,
+) -> Result<(), ReplayError> {
+    let Fact::AckMissOpenRefused {
+        case_id,
+        message,
+        attempt,
+        code,
+        problems,
+    } = fact
+    else {
+        return Ok(());
+    };
+    let owed = PendingEffect::MissOpenRefused {
+        case_id: case_id.clone(),
+        message: message.clone(),
+        attempt: *attempt,
+        code: code.clone(),
+        problems: problems.clone(),
+    };
+    if table.pending_effects.front() != Some(&owed) {
+        return Err(unjustified(
+            fact,
+            "does not match the pending miss open refusal",
+        ));
+    }
+    table.pending_effects.pop_front();
+    Ok(())
 }
 
 fn prefix_error(staged: &StagedBatch, batch: &[Entry]) -> Option<ReplayError> {

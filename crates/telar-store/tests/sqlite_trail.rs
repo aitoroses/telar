@@ -340,6 +340,7 @@ mod tests {
         "message-acked|c-1|{\"case_id\":\"c-1\",\"message\":\"f-000002\",\"seat_id\":\"s-1\",\"role\":\"lead\",\"payload\":{\"_tag\":\"Cannot\",\"reason\":\"busy\"}}\n",
         "ack-missed|c-1|{\"case_id\":\"c-1\",\"message\":\"f-000002\",\"attempt\":2,\"action\":\"open\"}\n",
         "case-opened|c-3|{\"case_id\":\"c-3\",\"protocol\":\"release\",\"for_role\":\"lead\",\"origin\":{\"kind\":\"ack-missed\",\"message\":\"f-000002\",\"attempt\":2},\"data\":{\"version\":\"3\"}}\n",
+        "ack-miss-open-refused|c-1|{\"case_id\":\"c-1\",\"message\":\"f-000002\",\"attempt\":3,\"code\":\"INVALID_CASE_DATA\",\"problems\":[\"note: not reviewed\"]}\n",
     );
 
     #[test]

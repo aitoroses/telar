@@ -12,9 +12,9 @@ mod tests {
         answer_instructions, replay_from_store_with,
     };
     use telar_core::protocol::{
-        CaseId, CheckId, DataMap, EvaluatorId, FactId, InstallationSpec, JsonInteger,
-        MessageKindName, NamespacedName, NonEmptyString, ProtocolName, RoleName, ValidatorRegistry,
-        parse_exact_json,
+        CaseId, CheckId, DataMap, EvaluatorId, ExactJson, FactId, FieldProblem, InstallationSpec,
+        JsonInteger, JsonPointer, MessageKindName, NamespacedName, NonEmptyString, ProblemCode,
+        ProtocolName, RoleName, ValidatorId, ValidatorRegistry, ValueValidator, parse_exact_json,
     };
     use telar_core::seat::{SeatBinding, SeatId};
     use telar_core::trail::{
@@ -174,6 +174,7 @@ mod tests {
         case: CaseId,
         lead: SeatId,
         writer: SeatId,
+        validators: fn() -> ValidatorRegistry,
     }
 
     fn data(key: &str, value: &str) -> DataMap {
@@ -192,10 +193,18 @@ mod tests {
     }
 
     fn world_with(verdicts: &[bool], seats: usize, spec: InstallationSpec) -> World {
+        world_validated((verdicts, seats), spec, ValidatorRegistry::new)
+    }
+
+    fn world_validated(
+        (verdicts, seats): (&[bool], usize),
+        spec: InstallationSpec,
+        registry: fn() -> ValidatorRegistry,
+    ) -> World {
         let plugin = Rc::new(Cell::new(0));
         let gate = Gate(Rc::new(RefCell::new(verdicts.iter().copied().collect())));
         let hooks: Seams = (Box::new(Plugin(Rc::clone(&plugin))), Some(Box::new(gate)));
-        let (store, validators) = (TestStore::default(), ValidatorRegistry::new());
+        let (store, validators) = (TestStore::default(), registry());
         let mut eng = Engine::new(spec, store, at(100), validators, hooks).unwrap();
         let case = eng
             .open_case(&ProtocolName::new("work").unwrap(), data("head", "w"))
@@ -215,6 +224,7 @@ mod tests {
             case,
             lead,
             writer,
+            validators: registry,
         }
     }
 
@@ -282,7 +292,7 @@ mod tests {
 
         fn replay_only(&self, store: &TestStore) -> Result<ReplayedWorld, ReplayError> {
             let mut plugin = Plugin(Rc::clone(&self.plugin));
-            replay_from_store_with(store, &ValidatorRegistry::new(), &mut plugin)
+            replay_from_store_with(store, &(self.validators)(), &mut plugin)
         }
 
         fn reopen(&self, store: &TestStore) -> Result<Eng, EngineError> {
@@ -293,7 +303,7 @@ mod tests {
             };
             let (artifacts, entries) = (store.artifacts.clone(), store.entries.clone());
             let stored = TestStore { artifacts, entries };
-            Engine::open_existing(stored, at(100), ValidatorRegistry::new(), (plugin, gate))
+            Engine::open_existing(stored, at(100), (self.validators)(), (plugin, gate))
         }
 
         fn replays(&self) -> Eng {
@@ -985,8 +995,105 @@ mod tests {
         reopens_fixture(raw, 15, &[("c-000001", "closed")]);
     }
 
+    #[derive(Debug)]
+    struct ReviewNote;
+
+    impl ValueValidator for ReviewNote {
+        fn check(&self, value: &ExactJson, at: &JsonPointer) -> Vec<FieldProblem> {
+            let note = value.as_object().and_then(|o| o.get("note"));
+            if note.and_then(ExactJson::as_str) == Some("reviewed") {
+                return Vec::new();
+            }
+            vec![FieldProblem::new(
+                at.clone(),
+                ProblemCode::Validator(ValidatorId::new("test.ns/review-note/1").unwrap()),
+                NonEmptyString::new("the note is not reviewed").unwrap(),
+                NonEmptyString::new("review the note").unwrap(),
+            )]
+        }
+    }
+
+    fn review_note() -> ValidatorRegistry {
+        let mut registry = ValidatorRegistry::new();
+        registry.register("test.ns/review-note/1", Box::new(ReviewNote));
+        registry
+    }
+
+    fn refused_late_miss(mut w: World, code: &str) -> World {
+        let late = w.message("late");
+        let miss = w.tick(1101);
+        let refused = ["clock-advanced", "ack-missed", "ack-miss-open-refused"];
+        assert_eq!(kinds(&miss), refused);
+        let Fact::AckMissOpenRefused {
+            case_id,
+            message,
+            attempt,
+            code: recorded,
+            problems,
+        } = miss[2].fact()
+        else {
+            panic!("a refused miss open is recorded");
+        };
+        assert_eq!(
+            (case_id, message, *attempt),
+            (&w.case, &late, Attempt::FIRST)
+        );
+        assert_eq!((recorded.as_str(), problems.len()), (code, 1));
+        assert_eq!(w.eng.snapshots().len(), 1, "no case opens");
+        writer_away(&mut w);
+        let away = w.eng.store().entries.last().unwrap();
+        assert_eq!(away.kind, "role-availability-changed");
+        silent_after(w.replays());
+        w
+    }
+
     #[test]
-    fn a_trail_pinned_to_a_spec_admitted_before_the_id_fit_rule_reopens_on_both_paths() {
+    fn due_miss_open_refused_by_predecessor_records_and_settles() {
+        let spec = spec_with(|raw| {
+            raw["protocols"]["esc"]["predecessorField"] = json!("case");
+            raw["protocols"]["esc"]["predecessorProtocol"] = json!("work");
+        });
+        refused_late_miss(world_with(&[], 2, spec), "PREDECESSOR_NOT_CLOSED");
+    }
+
+    #[test]
+    fn due_miss_open_refused_by_validator_records_and_settles() {
+        let validator = json!("test.ns/review-note/1");
+        let spec = spec_with(|raw| raw["schemas"]["escalation"]["validator"] = validator);
+        let w = world_validated((&[], 2), spec, review_note);
+        refused_late_miss(w, "INVALID_CASE_DATA");
+    }
+
+    #[test]
+    fn a_tampered_or_dropped_miss_open_refusal_fails_both_replay_paths() {
+        let validator = json!("test.ns/review-note/1");
+        let spec = spec_with(|raw| raw["schemas"]["escalation"]["validator"] = validator);
+        let w = refused_late_miss(
+            world_validated((&[], 2), spec, review_note),
+            "INVALID_CASE_DATA",
+        );
+        let at = (w.eng.store().entries.iter())
+            .position(|e| e.kind == "ack-miss-open-refused")
+            .unwrap();
+        let batch_id = w.eng.store().entries[at].batch_id.clone();
+        let missing = ReplayError::MissingMissEffect { batch_id };
+        let tampers: [Edit; 3] = [
+            |e| reshape(e.last_mut().unwrap(), |p| p["code"] = json!("UNKNOWN_CASE")),
+            |e| reshape(e.last_mut().unwrap(), |p| p["problems"] = json!(["other"])),
+            |e| drop(e.pop()),
+        ];
+        for tamper in tampers {
+            let errors = w.fails(|e| {
+                let mut after = e.split_off(at.saturating_add(1));
+                tamper(e);
+                e.append(&mut after);
+            });
+            assert_eq!(errors, [missing.clone(), missing.clone()]);
+        }
+    }
+
+    #[test]
+    fn earlier_t9a_trail_with_admitted_singleton_enum_replays() {
         let raw = include_str!("fixtures/t9a-827c432-enum-trail.json");
         reopens_fixture(raw, 10, &[("c-000001", "open"), ("c-000002", "open")]);
     }
