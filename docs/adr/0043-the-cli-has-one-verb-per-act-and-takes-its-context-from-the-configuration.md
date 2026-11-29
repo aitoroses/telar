@@ -1,0 +1,27 @@
+# ADR 0043: The CLI has one verb per act and takes its context from the configuration
+
+## Status
+
+Accepted. User, 2026-11-29.
+
+## Decision
+
+The context comes from `telar.config.ts` in the working directory, the installation's home, and `TELAR_SEAT`. No verb takes a flag for the trail, the spec, the installation or a plugin.
+
+| Who | Verb | Act |
+|---|---|---|
+| Team | `telar init <installation>` | Writes a starting `telar.config.ts`, `telar.lock` and `tsconfig.json` |
+| Team, CI | `telar check` | Locks the imports, checks the types, runs the installation's admission and telar's admission of the generated spec, runs the installation's pack against this configuration on a fake world, and replays |
+| Operator | `telar adopt` | Shows the version change (the cases hash, the roster hash, the open cases per version, the one migration if there is one), then adopts it as an action of the governing class ([ADR 0008](0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)) |
+| Operator | `telar host [--once]` | Runs the installation, and creates its home on the first run |
+| Seat | `telar show` | The seat's debts, cases and messages (`telar.show/1`). With no `TELAR_SEAT`, it shows the host view |
+| Seat | `telar read <message>` | Prints the message and records the read |
+| Seat | `telar answer <case> [file]` | With no file, prints the draft. With a file, checks and submits. `--dry-run` only checks |
+| Author, debug | `telar test`, `telar replay`, `telar explore` | Scenarios, replay and exploration |
+
+A terminal gets a rendered view, and a pipe gets JSON. A refusal is `{"code","message","fix"}`. The skill's table of codes is generated from the code list.
+
+## Consequences
+
+- Deleted as each verb lands: `--plugin`, `--exec`, `--arg`, `--trail`, `--spec`, `--installation` and `--json`; the `draft` and `check` verbs; the `scenario` namespace; and `apply` as a user verb.
+- [ADR 0036](0036-a-trail-shows-each-seat-and-its-host-only-what-the-engine-queries-return.md) §7 is deleted when `--plugin` leaves.

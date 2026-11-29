@@ -1,9 +1,22 @@
-# Repository rules
+# telar
 
-This table pairs the rules it lists with what enforces each one. Run `just check` before every review. To prove a change on the real `telar` binary, follow [.claude/skills/verify/SKILL.md](.claude/skills/verify/SKILL.md).
+telar is the engine, the only CLI and the only runtime for installations. An installation, such as guild, is a specification that telar loads. A team writes only its `telar.config.ts` and needs no source ([ADR 0042](docs/adr/0042-a-team-writes-telar-config-ts-and-telar-locks-and-homes-the-installation.md), [ADR 0043](docs/adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md)).
 
-- Before changing core words, the spec format, the scenario format, the powers or the trail store, read [GLOSSARY.md](GLOSSARY.md) and [docs/adr/](docs/adr/): why the engine is shaped as it is. Rules A1–A7 are [ADR 0002](docs/adr/0002-telar-is-a-new-repo-with-strict-rules-enforced-from-the-first-commit.md).
-- For where decisions and work live, see [ADR 0039](docs/adr/0039-decisions-live-in-adrs-and-work-lives-in-issues.md). [Guild ADR 0038](https://github.com/aitoroses/telar-guild/blob/main/docs/adr/0038-the-architecture-lives-in-the-repos-as-a-glossary-and-adrs.md) describes when to write an ADR.
+## The truth
+
+Decisions decide, and everything else derives from them: designs, issues, PR text and briefs. Before you design, write a ticket, or call a question open, search these, newest first:
+- [telar-proto#1](https://github.com/aitoroses/telar-proto/issues/1), the map: destination, north star, and the 16 decisions it links.
+- [telar-proto#29](https://github.com/aitoroses/telar-proto/issues/29): decisions 1–84.
+- [docs/adr/](docs/adr/) here and [guild's docs/adr/](https://github.com/aitoroses/telar-guild/tree/main/docs/adr).
+- [telar-guild#1](https://github.com/aitoroses/telar-guild/issues/1): the spec and its stories.
+
+A User decision that lives anywhere else is written into an ADR before work relies on it. Issues hold work ([ADR 0039](docs/adr/0039-decisions-live-in-adrs-and-work-lives-in-issues.md)).
+
+## When to read what
+
+- **Core words, spec or scenario format, powers, trail store:** read [GLOSSARY.md](GLOSSARY.md) and [docs/adr/](docs/adr/). Rules A1–A7 are in the table below.
+- **A verb, a flag or a published format** (`telar.show/1`, `telar.trail/1`, `telar.scenario/1`, `telar.lock/1`): read [ADR 0043](docs/adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md). A change that adds a verb, a flag or a step for a team starts with an ADR.
+- **Proving a change on the real binary:** follow [.claude/skills/verify/SKILL.md](.claude/skills/verify/SKILL.md). Run `just check` before every review.
 
 | Rule | Enforced by | Decision |
 |---|---|---|
