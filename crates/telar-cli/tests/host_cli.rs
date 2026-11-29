@@ -112,8 +112,19 @@ mod tests {
         fs::set_permissions(path, perms).unwrap();
     }
 
-    fn write_spec_module(dir: &Path) {
-        let spec_ts = r#"export const workSpec = {
+    const INSTALL_JS: &str = r#"export const declare = {
+  type: "declare",
+  v: 1,
+  name: "acme",
+  fills: ["check:acme.ok"],
+  capabilities: [],
+};
+
+export function call(req) {
+  return { type: "answer", id: req.id, value: { ok: true } };
+}
+
+export const workSpec = {
   format: "telar.spec/1",
   name: "host-acceptance",
   governedBy: "ops",
@@ -133,24 +144,34 @@ mod tests {
   root: "work",
   protocols: {
     work: {
-      states: ["open", "moved", "waiting", "done"],
+      states: ["open", "waiting", "done"],
       start: "open",
       final: ["done"],
       data: "open",
       children: [],
       steps: [
-        { name: "move", from: "open", to: "moved", needs: [{ kind: "check", check: "world.moved", args: {} }], then: [] },
-        { name: "submit-open", from: "open", to: "waiting", needs: [{ kind: "answer", roles: ["worker"], shape: "empty" }], then: [] },
-        { name: "submit-moved", from: "moved", to: "waiting", needs: [{ kind: "answer", roles: ["worker"], shape: "empty" }], then: [] },
+        { name: "submit", from: "open", to: "waiting", needs: [{ kind: "answer", roles: ["worker"], shape: "empty" }], then: [] },
         { name: "reopen", from: "waiting", to: "open", needs: [{ kind: "check", check: "world.reopen", args: {} }], then: [], bound: { max: 3, onLimit: "worker" } },
         { name: "finish", from: "waiting", to: "done", needs: [{ kind: "check", check: "world.done", args: {} }], then: [] },
       ],
     },
+    watcher: {
+      states: ["open", "moved"],
+      start: "open",
+      final: ["moved"],
+      data: "open",
+      children: [],
+      steps: [
+        { name: "move", from: "open", to: "moved", needs: [{ kind: "check", check: "world.moved", args: {} }], then: [] },
+      ],
+    },
   },
   roster: { seating: {}, caps: {}, grants: {} },
-} as const;
+};
 "#;
-        fs::write(dir.join("spec.ts"), spec_ts).unwrap();
+
+    fn write_installation_module(dir: &Path) {
+        fs::write(dir.join("installation.js"), INSTALL_JS).unwrap();
     }
 
     fn write_fake_bb(world: &FakeWorld) -> PathBuf {
@@ -217,15 +238,16 @@ mod tests {
     }
 
     fn write_bb_config(world: &FakeWorld, bb_bin: &Path, check_bin: &Path) {
-        write_spec_module(&world.config_dir);
+        write_installation_module(&world.config_dir);
         let cfg = format!(
-            r#"import {{ workSpec }} from "./spec.ts";
+            r#"import {{ workSpec }} from "./installation.js";
 
 export default {{
   name: "acme",
   spec: workSpec,
   initialCases: [
     {{ kind: "open", protocol: "work", data: {{ title: "Ship host" }} }},
+    {{ kind: "open", protocol: "watcher", data: {{ title: "Other case" }} }},
   ],
   seating: {{
     runner: "bb",
@@ -336,6 +358,7 @@ export default {{
         let initial = world.host_once();
         assert_eq!(initial["unseatedDebts"], json!([]));
         assert_eq!(initial["stuckSeats"], json!([]));
+        assert!(world.config_dir.join("telar.lock").exists());
         assert!(world.xdg_config.join("telar/acme/host.json").exists());
         assert!(world.xdg_data.join("telar/acme/trail.sqlite").exists());
         assert!(
@@ -369,7 +392,7 @@ export default {{
     }
 
     fn write_claude_setup(world: &FakeWorld) {
-        write_spec_module(&world.config_dir);
+        write_installation_module(&world.config_dir);
         let telar_bin = PathBuf::from(env!("CARGO_BIN_EXE_telar"));
         let fake_claude = world.root.join("fake-claude");
         let script = format!(
@@ -385,7 +408,7 @@ export default {{
         );
         write_executable(&fake_claude, &script);
         let cfg = format!(
-            r#"import {{ workSpec }} from "./spec.ts";
+            r#"import {{ workSpec }} from "./installation.js";
 
 export default {{
   name: "beta",

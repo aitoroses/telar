@@ -509,6 +509,7 @@ fn debt_exact_json(debt: &OpenDebt) -> ExactJson {
         ExactJson::Array(vs.iter().cloned().map(ExactJson::String).collect())
     });
     map.insert(String::from("variants"), variants);
+    map.insert(String::from("waiting"), ExactJson::Bool(debt.is_waiting()));
     if let DebtSubject::Message(id) = debt.subject() {
         map.insert(
             String::from("message"),
