@@ -2,6 +2,7 @@ use super::config_imports::installation_source;
 use super::grant_for_path;
 use super::js_transport::{JsFactory, JsTransport};
 use super::lock_schema::validate_lock_document;
+use super::refusal::Refusal;
 use super::release::GitHubRelease;
 use super::typescript::strip_types;
 use core::iter;
@@ -39,18 +40,51 @@ struct LockedImport {
 
 type InstallationPlugin = (Namespace, Arc<JsFactory>);
 
-pub(super) fn load_installation() -> Result<Option<InstallationPlugin>, String> {
-    let (files, config_path) = grant_for_path(CONFIG)?;
+pub(super) fn load_installation() -> Result<Option<InstallationPlugin>, Refusal> {
+    let Some((source, module)) = verified_installation()? else {
+        return Ok(None);
+    };
+    plugin_factory(&source, module)
+        .map(Some)
+        .map_err(installation_error)
+}
+
+pub(super) fn verified_installation() -> Result<Option<(String, VerifiedModule)>, Refusal> {
+    let (files, config_path) = grant_for_path(CONFIG).map_err(installation_error)?;
     let config = match files.read_to_string(&config_path) {
         Ok(config) => config,
         Err(FilesError::NotFound { .. }) => return Ok(None),
-        Err(err) => return Err(format!("INVALID_CONFIG: {CONFIG}: {err}")),
+        Err(err) => return Err(installation_error(format!("{CONFIG}: {err}"))),
     };
-    let source =
-        installation_source(&config).map_err(|err| format!("INVALID_CONFIG: {CONFIG}: {err}"))?;
-    let bytes = read_module(&source)?;
-    let module = prepare_module(&source, lock_module(&files, &source, &bytes)?)?;
-    plugin_factory(&source, module).map(Some)
+    let lock = read_lock(&files)?;
+    let source = installation_source(&config).map_err(installation_error)?;
+    let hash = locked_hash(lock, &source)?;
+    let bytes = read_module(&source).map_err(installation_error)?;
+    let verified =
+        VerifiedModule::from_bytes(&bytes, &hash).map_err(|err| js_refusal(&source, &err))?;
+    let module = prepare_module(&source, verified).map_err(installation_error)?;
+    Ok(Some((source, module)))
+}
+
+fn installation_error(message: String) -> Refusal {
+    Refusal::new(
+        "INSTALLATION_ERROR",
+        message,
+        "Check the installation and run telar check.",
+    )
+}
+
+fn js_refusal(source: &str, err: &JsError) -> Refusal {
+    let message = format!("{source}: {err}");
+    if matches!(err, JsError::HashMismatch { .. }) {
+        Refusal::new(
+            "INSTALLATION_HASH_MISMATCH",
+            message,
+            "the installation changed since telar.lock was written; review it, then run telar check to lock it again",
+        )
+    } else {
+        installation_error(message)
+    }
 }
 
 pub(super) fn plugin_factory(
@@ -65,25 +99,23 @@ pub(super) fn plugin_factory(
     Ok((namespace, Arc::new(JsFactory::new(module, transport))))
 }
 
-fn lock_module(files: &FilesPower, source: &str, bytes: &[u8]) -> Result<VerifiedModule, String> {
-    let invalid_lock = |err| format!("INVALID_LOCK: {LOCK}: {err}");
+fn read_lock(files: &FilesPower) -> Result<LockFile, Refusal> {
     let lock = match files.read_to_string(LOCK) {
         Ok(lock) => lock,
         Err(FilesError::NotFound { .. }) => {
-            let (module, serialized) = candidate(source, bytes, [])?;
-            if files
-                .write_new_string(LOCK, &serialized)
-                .map_err(invalid_lock)?
-            {
-                return Ok(module);
-            }
-            files.read_to_string(LOCK).map_err(invalid_lock)?
+            return Err(Refusal::new(
+                "LOCK_MISSING",
+                format!("{LOCK} is missing"),
+                "run telar check",
+            ));
         }
-        Err(err) => return Err(invalid_lock(err)),
+        Err(err) => return Err(invalid_lock(err.to_string())),
     };
-    validate_lock_document(&lock).map_err(|err| format!("INVALID_LOCK: {LOCK}: {err}"))?;
-    let lock: LockFile =
-        serde_json::from_str(&lock).map_err(|err| format!("INVALID_LOCK: {LOCK}: {err}"))?;
+    validate_lock_document(&lock).map_err(invalid_lock)?;
+    serde_json::from_str(&lock).map_err(|err| invalid_lock(err.to_string()))
+}
+
+fn locked_hash(lock: LockFile, source: &str) -> Result<Sha256Hex, Refusal> {
     let mut matches = lock
         .imports
         .into_iter()
@@ -91,10 +123,12 @@ fn lock_module(files: &FilesPower, source: &str, bytes: &[u8]) -> Result<Verifie
     let entry = matches
         .next()
         .filter(|_| matches.next().is_none())
-        .ok_or_else(|| format!("INVALID_LOCK: {LOCK} must pin {source:?} exactly once"))?;
-    let sha256 =
-        Sha256Hex::new(entry.sha256).map_err(|err| format!("INVALID_LOCK: {LOCK}: {err}"))?;
-    verify_module(source, bytes, &sha256)
+        .ok_or_else(|| invalid_lock(format!("{LOCK} must pin {source:?} exactly once")))?;
+    Sha256Hex::new(entry.sha256).map_err(|err| invalid_lock(err.to_string()))
+}
+
+fn invalid_lock(message: String) -> Refusal {
+    Refusal::new("INVALID_LOCK", message, "run telar check")
 }
 
 pub(super) fn read_module(source: &str) -> Result<Vec<u8>, String> {

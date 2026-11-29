@@ -47,6 +47,25 @@ export function call(frame) {
             cmd.args(["scenario", "run", "plugin.scenario.json"]);
             cmd
         };
+        let missing = run().assert().failure();
+        let error: Value = serde_json::from_slice(&missing.get_output().stderr).unwrap();
+        assert_eq!(error["code"], "LOCK_MISSING");
+        assert_eq!(error["fix"], "run telar check");
+        assert!(!dir.join("telar.lock").exists());
+        fs::remove_file(dir.join("telar.config.ts")).unwrap();
+        telar()
+            .args(["init", "./installation.mjs"])
+            .assert()
+            .success();
+        fs::write(dir.join("telar.config.ts"), CONFIG).unwrap();
+        assert_locked_execution(&dir, &telar, &run);
+    }
+
+    fn assert_locked_execution(
+        dir: &std::path::Path,
+        telar: &impl Fn() -> Command,
+        run: &impl Fn() -> Command,
+    ) {
         let mut first_run = run();
         first_run.args(["--trail", "out.sqlite"]);
         first_run.assert().success().stdout(contains("PASSED"));
@@ -59,10 +78,14 @@ export function call(frame) {
         );
         run().assert().success().stdout(contains("PASSED"));
         fs::write(dir.join("installation.mjs"), "throw new Error('changed');").unwrap();
-        run()
-            .assert()
-            .failure()
-            .stderr(contains("INSTALLATION_HASH_MISMATCH"));
+        let mismatch = run().assert().failure();
+        let error: Value = serde_json::from_slice(&mismatch.get_output().stderr).unwrap();
+        assert_eq!(error["code"], "INSTALLATION_HASH_MISMATCH");
+        assert_eq!(
+            error["fix"],
+            "the installation changed since telar.lock was written; review it, then run telar check to lock it again"
+        );
+
         fs::write(dir.join("another.mjs"), MODULE).unwrap();
         fs::write(
             dir.join("telar.config.ts"),
@@ -71,6 +94,7 @@ export function call(frame) {
         .unwrap();
         run().assert().failure().stderr(contains("INVALID_LOCK"));
         assert_eq!(fs::read_to_string(&lock).unwrap(), locked);
+        fs::remove_file(dir.join("telar.config.ts")).unwrap();
         telar()
             .args(["scenario", "replay", "out.sqlite"])
             .assert()

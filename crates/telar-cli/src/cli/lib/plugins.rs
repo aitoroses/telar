@@ -1,4 +1,5 @@
 use super::installation::load_installation;
+use super::refusal::Refusal;
 use core::mem;
 use std::collections::BTreeMap;
 use telar_core::protocol::Namespace;
@@ -75,16 +76,19 @@ impl PluginArgParser {
     }
 }
 
-pub(super) fn load_plugins(specs: &[PluginSpec]) -> Result<Option<PluginSet>, String> {
+pub(super) fn load_plugins(specs: &[PluginSpec]) -> Result<Option<PluginSet>, Refusal> {
     let mut plugins = if specs.is_empty() {
         PluginSet::empty()
     } else {
-        stdio_plugins(specs)?
+        stdio_plugins(specs)
+            .map_err(|err| Refusal::new("PLUGIN_SETUP", err, "Check the stdio plugin command."))?
     };
     if let Some((namespace, factory)) = load_installation()? {
         if plugins.contains_namespace(&namespace) {
-            return Err(format!(
-                "INSTALLATION_NAMESPACE: {namespace} is also configured by --plugin"
+            return Err(Refusal::new(
+                "INSTALLATION_NAMESPACE",
+                format!("{namespace} is also configured by --plugin"),
+                "Use one plugin for the namespace.",
             ));
         }
         plugins.insert_module(namespace, factory);

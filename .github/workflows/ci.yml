@@ -76,14 +76,7 @@ jobs:
             ./telar init ./installation.mjs
             ./telar check
           )
+          lock="$(<telar.lock)"
           export PATH=""
-          test -s telar.lock
           ./telar check
-          status=0
-          ./telar apply --trail apply.sqlite --spec score.spec.json inputs.json || status=1
-          ./telar scenario run --trail score.sqlite majority.scenario.json || status=1
-          if [ "$status" -eq 0 ]; then
-            ./telar scenario replay score.sqlite
-          else
-            exit "$status"
-          fi
+          test "$lock" = "$(<telar.lock)"

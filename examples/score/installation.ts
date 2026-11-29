@@ -1,7 +1,6 @@
 import { runSync, sync } from "effect/Effect";
 import { isBoolean, isObject, isString } from "effect/Predicate";
-import spec from "./score.spec.json";
-import scenario from "./majority.scenario.json";
+import { scenario, spec } from "./pack.ts";
 
 export const score = {
   config: (config: { readonly name: string }) => config,

@@ -221,7 +221,7 @@ pub(super) fn open_trail(
 }
 
 pub(super) fn plugin_host(plugin_specs: &[PluginSpec]) -> Result<Rc<RefCell<PluginHost>>, String> {
-    let set = load_plugins(plugin_specs)?;
+    let set = load_plugins(plugin_specs).map_err(|err| err.to_string())?;
     Ok(Rc::new(RefCell::new(PluginHost::new(set.as_ref()))))
 }
 

@@ -76,7 +76,10 @@ pub(super) fn cmd_explore<O: Write, E: Write>(
     };
     let plugins = match load_plugins(&args.plugins) {
         Ok(plugins) => plugins,
-        Err(msg) => return usage(streams, msg),
+        Err(msg) => {
+            writeln!(streams.err, "{msg}")?;
+            return Ok(ExitCode::from(2));
+        }
     };
     let options = RunOptions::in_memory(default_validators())
         .with_evaluators(default_evaluators())

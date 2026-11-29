@@ -3,6 +3,7 @@ use super::installation::{
     CONFIG, LOCK, candidate, plugin_factory, prepare_module, read_module, verify_source,
 };
 use super::js_transport::JsTransport;
+use super::refusal::Refusal;
 use super::release::GitHubRelease;
 use super::typescript::{TS_CONFIG, check_types, strip_types};
 use super::{Streams, default_evaluators, default_validators, grant_for_path, normalize_lexical};
@@ -71,15 +72,11 @@ pub(super) fn cmd_check_config(
 
 pub(super) fn refuse(
     err: &mut impl Write,
-    code: &str,
+    code: &'static str,
     message: &str,
-    fix: &str,
+    fix: &'static str,
 ) -> io::Result<ExitCode> {
-    writeln!(
-        err,
-        "{}",
-        json!({ "code": code, "message": message, "fix": fix })
-    )?;
+    writeln!(err, "{}", Refusal::new(code, message, fix))?;
     Ok(ExitCode::from(1))
 }
 

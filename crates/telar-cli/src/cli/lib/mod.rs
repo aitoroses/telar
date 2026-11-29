@@ -7,6 +7,7 @@ mod installation;
 mod js_transport;
 mod lock_schema;
 mod plugins;
+mod refusal;
 mod release;
 mod show;
 mod typescript;
@@ -18,6 +19,7 @@ use self::draft::{
     parse_draft_file_args,
 };
 use self::explore::{ExploreArgs, cmd_explore, parse_explore_args};
+use self::installation::verified_installation;
 use self::plugins::{PluginArgParser, PluginSpec, load_plugins};
 use self::show::{ShowArgs, Verb, cmd_show, parse_show_args};
 use core::slice;
@@ -92,7 +94,16 @@ struct ExpandedScenario {
 
 pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::Result<ExitCode> {
     let mut streams = Streams { out, err };
-    match parse_args(args) {
+    let command = parse_args(args);
+    if matches!(
+        &command,
+        Ok(Command::CheckScenario { .. } | Command::ScenarioReplay { .. })
+    ) && let Err(refusal) = verified_installation()
+    {
+        writeln!(streams.err, "{refusal}")?;
+        return Ok(ExitCode::from(1));
+    }
+    match command {
         Ok(Command::Version) => {
             writeln!(streams.out, "telar {}", env!("CARGO_PKG_VERSION"))?;
             Ok(ExitCode::SUCCESS)
@@ -322,7 +333,7 @@ fn cmd_run<O: Write, E: Write>(
     let plugin_set = match load_plugins(plugin_specs) {
         Ok(plugins) => plugins,
         Err(msg) => {
-            writeln!(streams.err, "error: {msg}")?;
+            writeln!(streams.err, "{msg}")?;
             return Ok(ExitCode::from(1));
         }
     };
