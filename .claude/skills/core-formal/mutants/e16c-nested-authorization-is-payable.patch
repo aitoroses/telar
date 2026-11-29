@@ -1,0 +1,17 @@
+expect: shown debts are payable violated
+bug: the query counts an authorization inside any as met, although submission builds a proof only for a top-level authorization
+
+diff --git a/crates/telar-core/src/case/lib/steps.rs b/crates/telar-core/src/case/lib/steps.rs
+index 2adf224..3a34421 100644
+--- a/crates/telar-core/src/case/lib/steps.rs
++++ b/crates/telar-core/src/case/lib/steps.rs
+@@ -781,7 +781,8 @@ fn eval_auth_need(
+     let class = match (inputs.auth, inputs.answer) {
+         (Some(auth), _) => &auth.class,
+         (None, Some(AnswerInput::Possible(Payer { class: Some(c), .. }))) => c,
+-        (None, Some(AnswerInput::Possible(_) | AnswerInput::Recorded(_)) | None) => {
++        (None, Some(AnswerInput::Possible(_))) => return Ok(true),
++        (None, Some(AnswerInput::Recorded(_)) | None) => {
+             return Ok(false);
+         }
+     };

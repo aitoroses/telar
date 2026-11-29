@@ -42,6 +42,9 @@ mod tests {
         "message withheld",
         "shown debt paid",
         "hidden authorization refused",
+        "hidden any authorization refused",
+        "any authorization paid by its other branch",
+        "hidden final step refused",
     ];
     const ACK_REACHED: &[&str] = &[
         "message delivered",
@@ -127,6 +130,8 @@ mod tests {
 
     const HOLD: Payload = &[("_tag", "Hold"), ("rationale", "wait")];
     const ABORT: Payload = &[("_tag", "Abort"), ("reason", "stop")];
+    const WAIVE: Payload = &[("_tag", "Waive")];
+    const ABANDON: Payload = &[("_tag", "Abandon")];
 
     const ANSWERS: &[(Who, Payload)] = &[
         (Who::Cos, &[("_tag", "Note"), ("text", "n")]),
@@ -142,6 +147,8 @@ mod tests {
         (Who::Owner, &[("_tag", "UserReply"), ("reply", "r")]),
         (Who::Owner, &[("_tag", "ResolveDecision"), ("outcome", "y")]),
         (Who::Owner, &[("_tag", "DecideSpend"), ("outcome", "ok")]),
+        (Who::Owner, WAIVE),
+        (Who::Owner, ABANDON),
         (Who::Lead, &[("_tag", "Escalate"), ("area", "alpha")]),
         (Who::Lead, &[("_tag", "OutcomeResult")]),
         (Who::Lead, HOLD),
@@ -299,6 +306,22 @@ mod tests {
             .extend([seen, finish]);
     }
 
+    fn parity_spec(spec: &mut Value) {
+        let empty = json!({"kind": "struct", "fields": {}});
+        let variants = &mut spec["schemas"]["talk-ans"]["variants"];
+        variants["Waive"] = empty.clone();
+        variants["Abandon"] = empty;
+        let owner = |tag: &str| json!({"kind": "answer", "roles": ["owner"], "shape": "talk-ans", "variants": [tag]});
+        let ended = json!({"kind": "children", "condition": "ended", "allowEmpty": false});
+        let money = json!({"kind": "authorization", "class": "money"});
+        let waive = json!({"name": "waive", "from": "talking", "to": "closing", "then": [],
+            "needs": [owner("Waive"), {"kind": "any", "of": [money, ended]}]});
+        let abandon = json!({"name": "abandon", "from": "talking", "to": "closed", "then": [],
+            "needs": [owner("Abandon")]});
+        let steps = spec["protocols"]["conv"]["steps"].as_array_mut().unwrap();
+        steps.extend([waive, abandon]);
+    }
+
     fn admitted(profile: Profile) -> InstallationSpec {
         static BASE: OnceLock<InstallationSpec> = OnceLock::new();
         static ACKS: OnceLock<InstallationSpec> = OnceLock::new();
@@ -311,6 +334,9 @@ mod tests {
         cell.get_or_init(|| {
             let mut spec: Value = serde_json::from_str(SPEC).unwrap();
             spec["hooks"] = json!({"send": "guild.send"});
+            if profile == Profile::Base {
+                parity_spec(&mut spec);
+            }
             if profile == Profile::Acks {
                 ack_spec(&mut spec);
                 follow_spec(&mut spec);
@@ -1400,11 +1426,24 @@ mod tests {
     fn payable_labels(before: &Before, w: &World, op: Op, res: &Called) -> Vec<&'static str> {
         let shown = attempted(before, w, op).is_some();
         let code = res.as_ref().err().map(EngineError::code);
+        let answered = |payload| matches!(op, Op::Answer(_, _, p) if p == payload);
         [
             (shown && res.is_ok(), "shown debt paid"),
             (
                 !shown && code == Some("UNAUTHORIZED_CLASS"),
                 "hidden authorization refused",
+            ),
+            (
+                !shown && answered(WAIVE) && code == Some("UNSATISFIED_NEED"),
+                "hidden any authorization refused",
+            ),
+            (
+                shown && answered(WAIVE) && res.is_ok(),
+                "any authorization paid by its other branch",
+            ),
+            (
+                !shown && answered(ABANDON) && code == Some("OPEN_CHILDREN_REMAIN"),
+                "hidden final step refused",
             ),
             (
                 !shown

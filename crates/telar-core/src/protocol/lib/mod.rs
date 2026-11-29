@@ -41,11 +41,11 @@ pub use self::schema::{
 pub use self::spec::{
     AckDecl, ActionDecl, AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundByField,
     BoundKey, BoundLimit, BoundSpec, CasesSpec, CheckDecl, ChildFilter, ChildrenCondition,
-    ClassDecl, DelegationDecl, DurationMs, EffectSpec, EffortLevel, EngineManagedFieldPolicy,
-    FallbackSeatBinding, FinalStateName, HooksDecl, InstallationSpec, ManagedFieldSource,
-    MessageDecl, MessageField, MissAction, MissArg, MissPolicy, NeedSpec, ProtocolSpec,
-    RecordDataSource, RecordMode, RoleAnswerShapeMap, RosterSpec, SeatBinding, SpecProblem,
-    SpecProblemKind, SpecVersion, StepBound, StepSpec, StoredInstallationSpec, ViewKind,
-    ViewPolicy,
+    ClassAuthority, ClassDecl, DelegationDecl, DurationMs, EffectSpec, EffortLevel,
+    EngineManagedFieldPolicy, FallbackSeatBinding, FinalStateName, HooksDecl, InstallationSpec,
+    ManagedFieldSource, MessageDecl, MessageField, MissAction, MissArg, MissPolicy, NeedSpec,
+    ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap, RosterSpec, SeatBinding,
+    SpecProblem, SpecProblemKind, SpecVersion, StepBound, StepSpec, StoredInstallationSpec,
+    ViewKind, ViewPolicy,
 };
 pub use self::template::ParsedTemplate;

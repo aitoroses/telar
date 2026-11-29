@@ -217,6 +217,18 @@ fn holds_key(rc: &ResolvedComputed<'_>) -> (CheckId, ExactCheckArgs) {
     (rc.check.clone(), ExactCheckArgs(rc.args.clone()))
 }
 
+fn assume_pass(resolved: &[ResolvedComputed<'_>]) -> ComputedHolds {
+    resolved.iter().map(|rc| (holds_key(rc), true)).collect()
+}
+
+pub(super) fn possible_computed(
+    spec: &CasesSpec,
+    rec: &CaseRecord,
+    step: &StepSpec,
+) -> ComputedHolds {
+    assume_pass(&resolve_computed(spec, rec, step))
+}
+
 pub(super) fn evaluate_step_computed(
     (spec, table): (&CasesSpec, &CaseTable),
     case_id: &CaseId,
@@ -279,7 +291,7 @@ fn holding_steps<'a>(
     for step in proto.steps.iter().filter(|s| s.from == rec.snapshot.state) {
         let resolved = resolve_computed(spec, rec, step);
         let holds = |overlay| step_needs_hold((proto, step), table, case_id, overlay);
-        let assumed: ComputedHolds = resolved.iter().map(|rc| (holds_key(rc), true)).collect();
+        let assumed = assume_pass(&resolved);
         if !holds((!assumed.is_empty()).then_some(&assumed)) {
             continue;
         }

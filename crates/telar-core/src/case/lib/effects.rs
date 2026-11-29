@@ -1,8 +1,8 @@
 use super::digest::fill_digests;
-use super::{BatchAnswer, BatchMessage, CasePhase, CaseRecord, join_display};
+use super::{BatchAnswer, BatchMessage, CasePhase, CaseRecord, CaseTable, join_display};
 use crate::protocol::{
-    ArgValue, Attempt, AuthorizationTarget, BoundKey, BoundLimit, BoundSpec, CaseId, CasesSpec,
-    CauseField, ClassDecl, ClassName, DataMap, EffectSpec, ExactJson, FactId, ManagedFieldSource,
+    ArgValue, Attempt, BoundKey, BoundLimit, BoundSpec, CaseId, CasesSpec, CauseField,
+    ClassAuthority, ClassName, DataMap, EffectSpec, ExactJson, FactId, ManagedFieldSource,
     MessageKindName, NonEmptyString, ProtocolName, ProtocolSpec, RecordDataSource, RecordMode,
     RoleName, SeatField, StepBound, StepName, StepSpec, ValidatorRegistry, validate_data_map,
 };
@@ -199,48 +199,26 @@ pub(super) struct AuthorizationProof {
     pub on_behalf_of: Option<RoleName>,
 }
 
-pub(super) fn is_role_available(availability: &BTreeMap<RoleName, bool>, role: &RoleName) -> bool {
-    availability.get(role).copied().unwrap_or(true)
-}
-
-pub(super) enum Authority<'a> {
-    Own,
-    OnBehalfOf(&'a RoleName),
-}
-
-pub(super) fn role_authority<'a>(
-    decl: &'a ClassDecl,
-    role: &RoleName,
-    availability: &BTreeMap<RoleName, bool>,
-) -> Option<Authority<'a>> {
-    if decl.authorized_roles.contains(role) {
-        return Some(Authority::Own);
-    }
-    decl.delegated_when_away
-        .iter()
-        .find(|d| &d.role == role && !is_role_available(availability, &d.for_role))
-        .map(|d| Authority::OnBehalfOf(&d.for_role))
-}
-
 pub(super) fn authorize_seat(
     seat: EligibleSeat<'_>,
     class: &ClassName,
-    availability: &BTreeMap<RoleName, bool>,
+    table: &CaseTable,
     spec: &CasesSpec,
 ) -> Result<AuthorizationProof, String> {
     let decl = spec
         .classes()
         .get(class)
         .ok_or_else(|| format!("unknown class {class}"))?;
-    let authority = role_authority(decl, seat.role(), availability)
+    let authority = decl
+        .role_authority(seat.role(), |role| table.role_available(role))
         .ok_or_else(|| format!("role {} is not authorized for class {class}", seat.role()))?;
     Ok(AuthorizationProof {
         class: class.clone(),
         by_seat: seat.id().clone(),
         by_role: seat.role().clone(),
         on_behalf_of: match authority {
-            Authority::Own => None,
-            Authority::OnBehalfOf(role) => Some(role.clone()),
+            ClassAuthority::Own => None,
+            ClassAuthority::OnBehalfOf(role) => Some(role.clone()),
         },
     })
 }
@@ -291,29 +269,6 @@ pub(super) fn admit_child_open_data(
         return Err(OpenDataProblem::InvalidData(join_display(errs)));
     }
     Ok(AdmittedCaseData(data))
-}
-
-pub(super) fn resolve_auth_class(
-    target: &AuthorizationTarget,
-    data: &DataMap,
-) -> Result<ClassName, String> {
-    match target {
-        AuthorizationTarget::Fixed(class) => Ok(class.clone()),
-        AuthorizationTarget::FromCaseField {
-            field,
-            allowed_classes,
-        } => {
-            let raw = data
-                .get(field)
-                .and_then(ExactJson::as_str)
-                .ok_or_else(|| format!("missing string class field {field:?}"))?;
-            let class = ClassName::new(raw).map_err(|e| e.to_string())?;
-            if !allowed_classes.contains(&class) {
-                return Err(format!("class {class} is not in allowedClasses"));
-            }
-            Ok(class)
-        }
-    }
 }
 
 pub(super) fn derive_step_effect_from_role(

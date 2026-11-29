@@ -1,11 +1,14 @@
 use super::acks::{admit_message_ack, stage_message_ack};
 use super::answer::{AdmittedAnswer, check_answer};
 use super::computed::{Evaluated, Memo, evaluate_step_computed};
-use super::effects::{AuthorizationProof, authorize_seat, resolve_auth_class};
+use super::effects::{AuthorizationProof, authorize_seat};
 use super::engine::{Engine, EngineError, StagedBatch, Stager};
 use super::queries::{DebtReason, DebtSubject, OpenDebt};
 use super::reducer::has_open_children;
-use super::steps::{NeedInputs, children_need_met, eval_step_needs, select_message_step};
+use super::steps::{
+    AnswerInput, NeedInputs, children_need_met, closes_over_open_children, eval_step_needs,
+    select_message_step,
+};
 use super::{
     AnswerEvidence, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable,
     PendingBound, join_display,
@@ -446,30 +449,19 @@ fn check_step_auth<S: TrailStore, C: Clock>(
     seat_id: &SeatId,
     step: &StepSpec,
 ) -> Result<Option<AuthorizationProof>, EngineError> {
-    let target = step.needs.iter().find_map(|n| match n {
-        NeedSpec::Authorization(t) => Some(t),
-        NeedSpec::Check { .. }
-        | NeedSpec::Any { .. }
-        | NeedSpec::Answer { .. }
-        | NeedSpec::Children { .. }
-        | NeedSpec::Message { .. }
-        | NeedSpec::BoundReached { .. } => None,
-    });
-    let Some(target) = target else {
+    let Some(target) = step.authorization() else {
         return Ok(None);
     };
-    let (rec, eligible) = check_case_and_seat(engine.reducer().table(), case_id, seat_id)?;
-    let class = resolve_auth_class(target, rec.snapshot.data())
+    let table = engine.reducer().table();
+    let (rec, eligible) = check_case_and_seat(table, case_id, seat_id)?;
+    let class = target
+        .resolve_class(rec.snapshot.data())
         .map_err(|reason| EngineError::UnsatisfiedNeed { reason })?;
-    let proof = authorize_seat(
-        eligible,
-        &class,
-        &engine.reducer().table().role_availability,
-        engine.spec_cases(),
-    )
-    .map_err(|_err| EngineError::UnauthorizedClass {
-        class: class.as_str().to_owned(),
-        role: eligible.role().as_str().to_owned(),
+    let proof = authorize_seat(eligible, &class, table, engine.spec_cases()).map_err(|_err| {
+        EngineError::UnauthorizedClass {
+            class: class.as_str().to_owned(),
+            role: eligible.role().as_str().to_owned(),
+        }
     })?;
     Ok(Some(proof))
 }
@@ -484,7 +476,7 @@ fn verify_answer_step_needs(
     let Some(rec) = table.cases.get(case_id) else {
         return Ok(());
     };
-    if proto.is_final(&step.to) && has_open_children(table, rec) {
+    if closes_over_open_children(proto, step, table, rec) {
         return Err(EngineError::OpenChildrenRemain {
             case_id: case_id.as_str().to_owned(),
         });
@@ -506,7 +498,7 @@ fn verify_answer_step_needs(
         on_behalf_of: p.on_behalf_of.clone(),
     });
     let inputs = NeedInputs {
-        answer: Some(&ans),
+        answer: Some(AnswerInput::Recorded(&ans)),
         auth: auth.as_ref(),
         message: None,
         computed: computed.map(|e| &e.holds),

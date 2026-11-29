@@ -1,16 +1,16 @@
 expect: shown debts are payable violated
-bug: step_payable_by counts every authorization as met, so a role the case class does not authorize is shown the step
+bug: authorized_class ignores the class's authorized roles, so a role the case class does not authorize is shown the step
 
 diff --git a/crates/telar-core/src/case/lib/queries.rs b/crates/telar-core/src/case/lib/queries.rs
-index af2a2c5..7495e6b 100644
+index 0f7b36e..5653682 100644
 --- a/crates/telar-core/src/case/lib/queries.rs
 +++ b/crates/telar-core/src/case/lib/queries.rs
-@@ -295,7 +295,7 @@ fn need_payable_by(
-             .ok()
-             .and_then(|class| spec.classes().get(&class))
-             .and_then(|decl| role_authority(decl, role, &table.role_availability))
--            .is_some(),
-+            .is_some() || true,
-         NeedSpec::Check { check, args } => {
-             spec.checks()
-                 .get(check)
+@@ -318,7 +318,7 @@ fn authorized_class(
+ ) -> Option<ClassName> {
+     let class = target.resolve_class(&rec.snapshot.data).ok()?;
+     let decl = spec.classes().get(&class)?;
+-    decl.role_authority(role, |r| table.role_available(r))?;
++    let _ = decl.role_authority(role, |r| table.role_available(r));
+     Some(class)
+ }
+ 

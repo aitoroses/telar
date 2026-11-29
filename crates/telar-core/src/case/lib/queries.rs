@@ -1,13 +1,17 @@
+use super::computed::possible_computed;
 use super::delivery::{AckStatus, RecordedMessage};
-use super::effects::{resolve_auth_class, role_authority};
-use super::steps::{bound_reached_met, children_need_met};
-use super::{CasePhase, CaseRecord, CaseTable, ExactCheckArgs, resolve_args};
+use super::steps::{
+    AnswerInput, NeedInputs, Payer, bound_reached_met, children_need_met,
+    closes_over_open_children, eval_step_needs,
+};
+use super::{CasePhase, CaseRecord, CaseTable};
 use crate::protocol::{
-    AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, CheckKind, ExactJson, FactId, NeedSpec,
-    NonEmptyString, ProtocolSpec, RoleName, StepName, StepSpec,
+    AckDecl, AuthorizationTarget, BoundLimit, CaseId, CasesHash, CasesSpec, ClassName, ExactJson,
+    FactId, NeedSpec, NonEmptyString, ProtocolSpec, RoleName, StepName, StepSpec,
 };
 use crate::seat::{
-    SeatId, SeatRecord, SeatView, ViewCaseNode, compute_seat_view, seat_eligible_for_case,
+    SeatId, SeatLabels, SeatRecord, SeatView, ViewCaseNode, compute_seat_view,
+    seat_eligible_for_case,
 };
 use crate::trail::AnswerShape;
 use std::collections::{BTreeMap, BTreeSet};
@@ -182,7 +186,8 @@ fn reachable_role(
 ) -> ReachableRole {
     let (mut reachable, mut catch_all, mut variants) = (false, false, BTreeSet::new());
     for step in proto.steps.iter().filter(|s| s.from == rec.snapshot.state) {
-        if !step_payable_by((spec, proto), step, (table, rec), role) {
+        let payer = (role, viewer.map(SeatRecord::labels));
+        if !step_payable_by((spec, proto), step, (table, rec), payer) {
             continue;
         }
         for (roles, vs, seat_label) in step.answer_needs() {
@@ -233,14 +238,16 @@ fn step_reachable_for_debt(
     table: &CaseTable,
     rec: &CaseRecord,
 ) -> bool {
-    if let Some(key) = step.bound_key()
-        && (rec.locked_bounds.contains(&key) || rec.reached_bounds.contains(&key))
-    {
-        return false;
-    }
-    step.needs
-        .iter()
-        .all(|n| need_reachable_for_debt(proto, n, table, rec))
+    !bound_spent(step, rec)
+        && step
+            .needs
+            .iter()
+            .all(|n| need_reachable_for_debt(proto, n, table, rec))
+}
+
+fn bound_spent(step: &StepSpec, rec: &CaseRecord) -> bool {
+    step.bound_key()
+        .is_some_and(|key| rec.locked_bounds.contains(&key) || rec.reached_bounds.contains(&key))
 }
 
 fn need_reachable_for_debt(
@@ -275,44 +282,44 @@ fn step_payable_by(
     (spec, proto): (&CasesSpec, &ProtocolSpec),
     step: &StepSpec,
     (table, rec): (&CaseTable, &CaseRecord),
-    role: &RoleName,
+    (role, labels): (&RoleName, Option<&SeatLabels>),
 ) -> bool {
-    step_reachable_for_debt(proto, step, table, rec)
-        && step
-            .needs
-            .iter()
-            .all(|n| need_payable_by((spec, proto), n, (table, rec), role))
+    if bound_spent(step, rec) || closes_over_open_children(proto, step, table, rec) {
+        return false;
+    }
+    let authorization = step.authorization();
+    let class = authorization.and_then(|t| authorized_class(spec, t, (table, rec), role));
+    if authorization.is_some() && class.is_none() {
+        return false;
+    }
+    let payer = Payer {
+        role,
+        labels,
+        class,
+    };
+    let computed = possible_computed(spec, rec, step);
+    let inputs = NeedInputs {
+        answer: Some(AnswerInput::Possible(&payer)),
+        auth: None,
+        message: None,
+        computed: Some(&computed),
+    };
+    matches!(
+        eval_step_needs(proto, step, table, &rec.snapshot.id, inputs),
+        Ok(Some(_))
+    )
 }
 
-fn need_payable_by(
-    (spec, proto): (&CasesSpec, &ProtocolSpec),
-    need: &NeedSpec,
+fn authorized_class(
+    spec: &CasesSpec,
+    target: &AuthorizationTarget,
     (table, rec): (&CaseTable, &CaseRecord),
     role: &RoleName,
-) -> bool {
-    match need {
-        NeedSpec::Authorization(target) => resolve_auth_class(target, &rec.snapshot.data)
-            .ok()
-            .and_then(|class| spec.classes().get(&class))
-            .and_then(|decl| role_authority(decl, role, &table.role_availability))
-            .is_some(),
-        NeedSpec::Check { check, args } => {
-            spec.checks()
-                .get(check)
-                .is_none_or(|decl| decl.kind != CheckKind::Observed)
-                || resolve_args(args, &rec.snapshot.data).is_some_and(|data| {
-                    let key = (check.clone(), ExactCheckArgs(data));
-                    rec.observations.get(&key) == Some(&true)
-                })
-        }
-        NeedSpec::Any { of } => of
-            .iter()
-            .any(|sub| need_payable_by((spec, proto), sub, (table, rec), role)),
-        NeedSpec::Children { .. }
-        | NeedSpec::Answer { .. }
-        | NeedSpec::Message { .. }
-        | NeedSpec::BoundReached { .. } => need_reachable_for_debt(proto, need, table, rec),
-    }
+) -> Option<ClassName> {
+    let class = target.resolve_class(&rec.snapshot.data).ok()?;
+    let decl = spec.classes().get(&class)?;
+    decl.role_authority(role, |r| table.role_available(r))?;
+    Some(class)
 }
 
 pub(super) fn compute_seat_debts(
