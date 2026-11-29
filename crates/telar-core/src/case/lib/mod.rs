@@ -26,6 +26,7 @@ use self::delivery::{
     apply_hook_observed,
 };
 use self::effects::PendingEffect;
+use self::engine::NextCounters;
 use self::queries::{compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use self::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
 use self::steps::apply_step_taken_t5a;
@@ -1238,9 +1239,14 @@ pub(super) fn replay_entries(
     load_replay_artifacts(store, &mut reducer)?;
     let entries = check_and_verify_batches(store.read_all()?)?;
     let mut plugins = RecordedPlugins(evaluators);
+    let mut counters = NextCounters::FIRST;
     for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
         verify_batch_timestamp(batch)?;
-        if let Some(table) = restage_batch(&reducer, batch, (validators, &mut plugins))? {
+        let restaged = restage_batch((&reducer, &counters), batch, (validators, &mut plugins))?;
+        for entry in batch {
+            counters.observe(entry);
+        }
+        if let Some(table) = restaged {
             reducer.replace_table(table);
             reducer.apply_input_observations(batch)?;
             continue;

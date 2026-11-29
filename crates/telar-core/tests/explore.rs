@@ -928,6 +928,45 @@ mod tests {
         }
     }
 
+    const RESTAGED: [&str; 4] = [
+        "clock-advanced",
+        "message-read",
+        "message-acked",
+        "ack-missed",
+    ];
+
+    fn forged_replays(
+        w: &World,
+        after: &[StoredEntry],
+        at: usize,
+        edit: fn(&mut StoredEntry),
+    ) -> bool {
+        let mut entries = after.to_vec();
+        edit(&mut entries[at]);
+        let artifacts = w.eng.store().artifacts.clone();
+        let store = TestStore { artifacts, entries };
+        replay_from_store(&store, w.eng.validators()).is_ok()
+    }
+
+    fn check_restaged(before: &Before, w: &World, after: &[StoredEntry], path: &[Op]) {
+        let first = before.trail.len();
+        if !after
+            .get(first)
+            .is_some_and(|e| RESTAGED.contains(&e.kind.as_str()))
+        {
+            return;
+        }
+        let fail = |d: &str| violated("re-staged batches compare every field", d, path);
+        let last = after.len().saturating_sub(1);
+        if forged_replays(w, after, last, |e| e.id = String::from("f-999999")) {
+            fail("replay accepted a forged fact id");
+        }
+        let method = |e: &mut StoredEntry| e.provenance.method = String::from("forged");
+        if forged_replays(w, after, first, method) {
+            fail("replay accepted a forged provenance");
+        }
+    }
+
     fn check_call(before: &Before, w: &World, op: Op, res: &Called, path: &[Op]) {
         let after = w.eng.store().read_all().unwrap();
         check_batch(before, &after, res, path);
@@ -940,6 +979,7 @@ mod tests {
             check_debts(&ledger, &w.eng, path);
             if w.profile == Profile::Acks {
                 check_parent(&w.eng, path);
+                check_restaged(before, w, &after, path);
             }
         }
         if let Err(e) = res {

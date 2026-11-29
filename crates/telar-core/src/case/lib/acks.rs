@@ -2,7 +2,10 @@ use super::answer::{AdmittedAnswer, check_answer};
 use super::computed::evaluate_step_computed;
 use super::delivery::{AckStatus, RecordedMessage, queue_message_deliveries};
 use super::effects::{PendingEffect, admit_child_open_data};
-use super::engine::{EngineError, HookGate, StagedBatch, Stager, parse_prefixed_counter};
+use super::engine::{
+    EngineError, HookGate, NextCounters, StagedBatch, Stager, WorldCheck, check_recipients,
+    opened_fact,
+};
 use super::engine_ops::{
     AnswerFacts, admitted_step, check_receipt_case_and_seat, parse_bound_resolution,
     stage_answer_step, stage_bound_answer, stage_direct_message,
@@ -456,9 +459,7 @@ fn restage_error(
     batch: &[Entry],
     done: &Result<(), EngineError>,
 ) -> Option<ReplayError> {
-    let same = |produced: &Entry, recorded: &Entry| {
-        (produced.fact(), produced.spec_version()) == (recorded.fact(), recorded.spec_version())
-    };
+    let same = |produced: &Entry, recorded: &Entry| written(produced) == written(recorded);
     let (made, recorded) = (staged.entries.len(), batch.len());
     let differs = (staged.entries.iter().zip(batch)).position(|(p, r)| !same(p, r));
     let index = differs.or_else(|| {
@@ -470,9 +471,30 @@ fn restage_error(
     })
 }
 
+type Written<'a> = (
+    &'a BatchId,
+    &'a FactId,
+    TimestampMs,
+    &'a CasesHash,
+    &'a Provenance,
+    &'a Fact,
+);
+
+const fn written(entry: &Entry) -> Written<'_> {
+    (
+        entry.batch_id(),
+        entry.id(),
+        entry.at(),
+        entry.spec_version(),
+        entry.provenance(),
+        entry.fact(),
+    )
+}
+
 enum Input<'a> {
     Clock,
-    Facts(&'a [Entry]),
+    Recorded(&'a Entry),
+    World(WorldCheck<'a>),
     Read(&'a Fact),
     Ack(&'a CaseId, &'a FactId, &'a SeatId, &'a DataMap),
     Message(&'a Fact),
@@ -493,16 +515,6 @@ const fn is_computed(fact: &Fact) -> bool {
         fact,
         Fact::CheckObserved {
             method: CheckMethod::Computed { .. },
-            ..
-        }
-    )
-}
-
-const fn is_observed(fact: &Fact) -> bool {
-    matches!(
-        fact,
-        Fact::CheckObserved {
-            method: CheckMethod::Observed,
             ..
         }
     )
@@ -571,6 +583,26 @@ fn recorded_cancel(rest: &[Entry]) -> Option<Input<'_>> {
         .map(|(case_id, reason)| Input::Cancel(case_id, reason))
 }
 
+fn world_check(fact: &Fact) -> Option<WorldCheck<'_>> {
+    let Fact::CheckObserved {
+        check,
+        args,
+        ok,
+        hint,
+        method: CheckMethod::Observed,
+        ..
+    } = fact
+    else {
+        return None;
+    };
+    Some(WorldCheck {
+        check,
+        args,
+        ok: *ok,
+        hint: hint.as_deref(),
+    })
+}
+
 fn recover_input(batch: &[Entry], at: usize) -> Result<Input<'_>, ReplayError> {
     if matches!(
         batch.first().map(Entry::fact),
@@ -610,28 +642,69 @@ fn recover_input(batch: &[Entry], at: usize) -> Result<Input<'_>, ReplayError> {
         recorded_cancel(rest)
     } else if is_computed(fact) || matches!(fact, Fact::AnswerRecorded { .. }) {
         recorded_answer(rest).map(Input::Answer)
-    } else if is_observed(fact) {
-        let run = rest.iter().take_while(|e| is_observed(e.fact())).count();
-        rest.get(..run).map(Input::Facts)
+    } else if let Some(observed) = world_check(fact) {
+        Some(Input::World(observed))
     } else if is_single_fact_input(fact) {
-        rest.get(..1).map(Input::Facts)
+        Some(Input::Recorded(first))
     } else {
         None
     };
     input.ok_or_else(|| unjustified(fact, "this is not a host input"))
 }
 
-fn stage_recorded(
+struct Before<'a> {
+    table: &'a CaseTable,
+    next_seat: u64,
+}
+
+fn recorded_input_with_engine_ids(
+    writer: &Stager<'_>,
+    staged: &mut StagedBatch,
+    (fact, next_seat): (&Fact, u64),
+) -> Fact {
+    if let Fact::CaseOpened {
+        protocol,
+        parent,
+        for_role,
+        scope,
+        origin: OpenOrigin::External,
+        data,
+        ..
+    } = fact
+    {
+        let open = (
+            protocol.clone(),
+            for_role.clone(),
+            OpenOrigin::External,
+            data.clone(),
+        );
+        let at = (parent.clone(), scope.clone());
+        return opened_fact(&mut staged.next_case, writer.cases, open, at);
+    }
+    if let Fact::SeatBound {
+        role,
+        binding,
+        labels,
+        ..
+    } = fact
+    {
+        return Fact::SeatBound {
+            seat_id: SeatId::from_counter(next_seat),
+            role: role.clone(),
+            binding: binding.clone(),
+            labels: labels.clone(),
+        };
+    }
+    fact.clone()
+}
+
+fn stage_recorded_input_keeping_its_provenance(
     writer: &mut Stager<'_>,
     staged: &mut StagedBatch,
-    fact: &Fact,
+    (input, next_seat): (&Entry, u64),
 ) -> Result<(), EngineError> {
-    if let Fact::CaseOpened { case_id, .. } = fact
-        && let Some(n) = parse_prefixed_counter(case_id.as_str(), "c-")
-    {
-        staged.next_case = staged.next_case.max(n.saturating_add(1));
-    }
-    writer.stage(staged, "recorded", fact.clone())
+    let fact = recorded_input_with_engine_ids(writer, staged, (input.fact(), next_seat));
+    writer.stage_with(staged, input.provenance().clone(), fact)
 }
 
 fn stage_recorded_answer(
@@ -668,12 +741,18 @@ fn stage_recorded_answer(
 fn stage_input(
     writer: &mut Stager<'_>,
     staged: &mut StagedBatch,
-    input: Input<'_>,
+    (input, before): (Input<'_>, &Before<'_>),
 ) -> Result<(), EngineError> {
     match input {
         Input::Clock => Ok(()),
-        Input::Facts(entries) => {
-            (entries.iter()).try_for_each(|e| stage_recorded(writer, staged, e.fact()))
+        Input::Recorded(entry) => {
+            stage_recorded_input_keeping_its_provenance(writer, staged, (entry, before.next_seat))
+        }
+        Input::World(observed) => {
+            let seams = (writer.cases, writer.validators);
+            let world = (writer.artifacts, before.table);
+            let recipients = check_recipients(seams, world, (observed.check, observed.args))?;
+            writer.stage_world_check(staged, recipients, &observed)
         }
         Input::Read(fact) => stage_record_read(writer, staged, fact),
         Input::Ack(case_id, message, seat_id, payload) => {
@@ -688,7 +767,7 @@ fn stage_input(
 fn restage(
     writer: &mut Stager<'_>,
     staged: &mut StagedBatch,
-    batch: &[Entry],
+    (batch, before): (&[Entry], &Before<'_>),
 ) -> Result<(), ReplayError> {
     let clock = matches!(
         batch.first().map(Entry::fact),
@@ -710,7 +789,7 @@ fn restage(
     opened.map_err(|err| refused(err, kind, &staged.batch_id))?;
     let input = recover_input(batch, staged.entries.len())?;
     let kind = (batch.get(staged.entries.len())).map_or(kind, |entry| entry.fact().kind_str());
-    let done = stage_input(writer, staged, input)
+    let done = stage_input(writer, staged, (input, before))
         .and_then(|()| writer.stage_cascade_and_deliveries(staged));
     if let Some(err) = restage_error(staged, batch, &done) {
         return Err(err);
@@ -727,7 +806,7 @@ fn recorded_gate(spec: &CasesSpec, batch: &[Entry]) -> Result<Option<HookGate>, 
 }
 
 pub(super) fn restage_batch(
-    reducer: &WorldReducer,
+    (reducer, counters): (&WorldReducer, &NextCounters),
     batch: &[Entry],
     (validators, plugins): (&ValidatorRegistry, &mut dyn CheckEvaluator),
 ) -> Result<Option<CaseTable>, ReplayError> {
@@ -747,13 +826,11 @@ pub(super) fn restage_batch(
     };
     let mut gate = recorded_gate(spec, batch)?;
     let mut staged = StagedBatch {
-        batch_id: first.batch_id().clone(),
+        batch_id: BatchId::from_counter(counters.batch),
         at: first.at(),
-        next_case: next_case(table),
-        next_fact: parse_prefixed_counter(first.id().as_str(), "f-").unwrap_or(0),
-        next_hook_step: recorded_hooks(batch)
-            .next()
-            .map_or(0, |(_, obs)| obs.step_index().as_u64()),
+        next_case: counters.case,
+        next_fact: counters.fact,
+        next_hook_step: counters.hook_step,
         table: table.clone(),
         entries: Vec::new(),
         memo: recorded_answers(batch)?,
@@ -765,16 +842,12 @@ pub(super) fn restage_batch(
         evaluators: plugins,
         gate: gate.as_mut(),
     };
-    restage(&mut writer, &mut staged, batch)?;
+    let before = Before {
+        table,
+        next_seat: counters.seat,
+    };
+    restage(&mut writer, &mut staged, (batch, &before))?;
     Ok(Some(staged.table))
-}
-
-fn next_case(table: &CaseTable) -> u64 {
-    let ids = table
-        .cases
-        .keys()
-        .filter_map(|id| parse_prefixed_counter(id.as_str(), "c-"));
-    ids.max().map_or(1, |n| n.saturating_add(1))
 }
 
 fn refused(err: EngineError, kind: &str, batch_id: &BatchId) -> ReplayError {

@@ -76,6 +76,10 @@ mod tests {
     }
 
     fn spec() -> InstallationSpec {
+        spec_with(|_| {})
+    }
+
+    fn spec_with(change: impl FnOnce(&mut Value)) -> InstallationSpec {
         let redeliver = json!({"kind": "redeliver"});
         let field = json!({"schema": {"kind": "ref", "schema": "str"}});
         let tag = json!({"kind": "struct", "fields": {}});
@@ -118,6 +122,7 @@ mod tests {
         let (messages, protocols) = open_misses();
         extend(&mut raw["messages"], &messages);
         extend(&mut raw["protocols"], &protocols);
+        change(&mut raw);
         InstallationSpec::from_json(&raw.to_string()).unwrap()
     }
 
@@ -179,11 +184,15 @@ mod tests {
     type Seams = (Box<dyn CheckEvaluator>, Option<Box<dyn SendGate>>);
 
     fn world(verdicts: &[bool], seats: usize) -> World {
+        world_with(verdicts, seats, spec())
+    }
+
+    fn world_with(verdicts: &[bool], seats: usize, spec: InstallationSpec) -> World {
         let plugin = Rc::new(Cell::new(0));
         let gate = Gate(Rc::new(RefCell::new(verdicts.iter().copied().collect())));
         let hooks: Seams = (Box::new(Plugin(Rc::clone(&plugin))), Some(Box::new(gate)));
         let (store, validators) = (TestStore::default(), ValidatorRegistry::new());
-        let mut eng = Engine::new(spec(), store, at(100), validators, hooks).unwrap();
+        let mut eng = Engine::new(spec, store, at(100), validators, hooks).unwrap();
         let case = eng
             .open_case(&ProtocolName::new("work").unwrap(), data("head", "w"))
             .unwrap()
@@ -322,6 +331,65 @@ mod tests {
             self.replay_only(&store).unwrap();
             self.reopen(&store).unwrap();
         }
+    }
+
+    fn observed_in_a_miss_batch() -> World {
+        let mut w = world(&[], 2);
+        w.message("brief");
+        let listen = ProtocolName::new("listen").unwrap();
+        for _ in 0..2 {
+            w.eng.open_case(&listen, data("head", "h")).unwrap();
+        }
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        let check = CheckId::new("world.ready").unwrap();
+        let args = data("head", "h");
+        let observed = w
+            .eng
+            .observe_check(&check, &args, CheckOutcome::Passed, None);
+        let observed = observed.unwrap();
+        assert_eq!(kinds(&observed[3..]), ["check-observed", "check-observed"]);
+        w.replays();
+        w
+    }
+
+    #[test]
+    fn removed_world_observation_in_a_miss_batch_fails_both_replay_paths() {
+        let w = observed_in_a_miss_batch();
+        assert_restaged(w.fails(|e| drop(e.pop())));
+    }
+
+    #[test]
+    fn two_world_inputs_grouped_in_a_miss_batch_fail_both_replay_paths() {
+        let w = observed_in_a_miss_batch();
+        let last = w.eng.store().entries.len() - 1;
+        assert_restaged(w.fails(|e| reshape(&mut e[last], |p| p["ok"] = json!(false))));
+    }
+
+    #[test]
+    fn regenerated_message_id_differs_from_the_trail_fails_both_replay_paths() {
+        let mut w = world(&[], 1);
+        w.message("brief");
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        assert_eq!(kinds(&w.send("ask")), ["ack-missed", "message-recorded"]);
+        w.replays();
+        let last = w.eng.store().entries.len() - 1;
+        assert_restaged(w.fails(|e| e[last].id = String::from("f-999999")));
+    }
+
+    #[test]
+    fn generated_case_id_of_an_open_in_a_miss_batch_is_rederived_on_both_replay_paths() {
+        let mut w = world(&[], 2);
+        w.message("brief");
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        let work = ProtocolName::new("work").unwrap();
+        let opened = w.eng.open_case(&work, data("head", "x")).unwrap();
+        assert_eq!(kinds(&opened.entries)[3..], ["case-opened"]);
+        w.replays();
+        let last = w.eng.store().entries.len() - 1;
+        assert_restaged(w.fails(|e| {
+            e[last].case_id = Some(String::from("c-000099"));
+            reshape(&mut e[last], |p| p["case_id"] = json!("c-000099"));
+        }));
     }
 
     fn kinds(entries: &[Entry]) -> Vec<&'static str> {
@@ -929,7 +997,7 @@ mod tests {
                     let cascade: Vec<_> = e.drain(2..4).collect();
                     e.splice(1..1, cascade);
                 },
-                6,
+                4,
             ),
             ("cascade fact dropped", |e| drop(e.remove(4)), 7),
             (

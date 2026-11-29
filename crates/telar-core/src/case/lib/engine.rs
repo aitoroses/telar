@@ -9,9 +9,9 @@ use super::queries::{
 };
 use super::reducer::has_open_children;
 use super::{
-    AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome, ReplayError,
-    ReplayedWorld, WorldReducer, apply_entry_to_table, case_listens_for_check, replay_entries,
-    replay_from_store_with, validate_check_observation,
+    AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome,
+    ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table, case_listens_for_check,
+    replay_entries, replay_from_store_with, validate_check_observation,
 };
 use crate::protocol::{
     BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FactId, FieldProblems,
@@ -494,7 +494,6 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     pub fn open_case_with(&mut self, req: OpenCaseRequest) -> Result<OpenedCase, EngineError> {
         let proto = self.validate_open_request(&req)?;
-        let links_bounds = proto.links_bounds();
         let admitted = admit_external_open_data(
             proto,
             req.data,
@@ -524,18 +523,13 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         .into_inner();
         let mut staged = self.begin_batch()?;
         let case_id = CaseId::from_counter(staged.next_case);
-        staged.next_case = staged.next_case.saturating_add(1);
-        let fact = Fact::CaseOpened {
-            case_id: case_id.clone(),
-            protocol: req.protocol,
-            parent: req.parent,
-            for_role: req.for_role,
-            scope: req.scope,
-            origin: OpenOrigin::External,
-            data: admitted,
-            links_bounds,
-            tracks_delivery: true,
-        };
+        let open = (req.protocol, req.for_role, OpenOrigin::External, admitted);
+        let fact = opened_fact(
+            &mut staged.next_case,
+            &self.cases,
+            open,
+            (req.parent, req.scope),
+        );
         self.stage(&mut staged, "open", fact)?;
         let entries = self.commit_batch(staged)?;
         Ok(OpenedCase { case_id, entries })
@@ -682,39 +676,21 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         outcome: CheckOutcome,
         hint: Option<&str>,
     ) -> Result<Vec<Entry>, EngineError> {
-        let declared = self.cases.checks().get(check).map(|decl| &decl.kind);
-        if matches!(declared, Some(CheckKind::Computed(_))) {
-            return Err(EngineError::ComputedCheckNotObservable {
-                check: check.as_str().to_owned(),
-            });
-        }
-        validate_check_observation(&self.cases, check, args, &self.validators).map_err(|err| {
-            match err {
-                CheckArgProblem::UnknownCheck => EngineError::UnknownCheck {
-                    check: check.as_str().to_owned(),
-                },
-                CheckArgProblem::InvalidArgs(message) => EngineError::InvalidCheckArgs {
-                    check: check.as_str().to_owned(),
-                    message,
-                },
-            }
-        })?;
-        let matching_cases = self.find_listening_cases(check, args);
-        if matching_cases.is_empty() {
+        let seams = (&self.cases, &self.validators);
+        let world = (self.reducer.artifacts(), self.reducer.table());
+        let recipients = check_recipients(seams, world, (check, args))?;
+        if recipients.is_empty() {
             return Ok(Vec::new());
         }
         let mut staged = self.begin_batch()?;
-        for case_id in matching_cases {
-            let fact = Fact::CheckObserved {
-                case_id,
-                check: check.clone(),
-                args: args.clone(),
-                ok: outcome.is_ok(),
-                hint: hint.map(ToOwned::to_owned),
-                method: CheckMethod::Observed,
-            };
-            self.stage(&mut staged, "world-event:check", fact)?;
-        }
+        let observed = WorldCheck {
+            check,
+            args,
+            ok: outcome.is_ok(),
+            hint,
+        };
+        self.stager()
+            .stage_world_check(&mut staged, recipients, &observed)?;
         self.commit_batch(staged)
     }
 
@@ -883,25 +859,6 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         }
     }
 
-    fn find_listening_cases(&self, check: &CheckId, args: &DataMap) -> Vec<CaseId> {
-        let mut ids = Vec::new();
-        for (id, rec) in &self.reducer.table().cases {
-            if rec.snapshot.phase() != CasePhase::Open {
-                continue;
-            }
-            if let Some(proto) = self
-                .reducer
-                .artifacts()
-                .get(rec.snapshot.spec_version())
-                .and_then(|spec| spec.protocols().get(rec.snapshot.protocol()))
-                && case_listens_for_check(proto, rec, check, args)
-            {
-                ids.push(id.clone());
-            }
-        }
-        ids
-    }
-
     pub(super) fn stage(
         &mut self,
         staged: &mut StagedBatch,
@@ -933,6 +890,43 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.next_hook_step = staged.next_hook_step;
         Ok(committed)
     }
+}
+
+pub(super) struct WorldCheck<'a> {
+    pub(super) check: &'a CheckId,
+    pub(super) args: &'a DataMap,
+    pub(super) ok: bool,
+    pub(super) hint: Option<&'a str>,
+}
+
+pub(super) fn check_recipients(
+    (cases, validators): (&CasesSpec, &ValidatorRegistry),
+    (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
+    (check, args): (&CheckId, &DataMap),
+) -> Result<Vec<CaseId>, EngineError> {
+    let declared = cases.checks().get(check).map(|decl| &decl.kind);
+    if matches!(declared, Some(CheckKind::Computed(_))) {
+        return Err(EngineError::ComputedCheckNotObservable {
+            check: check.as_str().to_owned(),
+        });
+    }
+    validate_check_observation(cases, check, args, validators).map_err(|err| match err {
+        CheckArgProblem::UnknownCheck => EngineError::UnknownCheck {
+            check: check.as_str().to_owned(),
+        },
+        CheckArgProblem::InvalidArgs(message) => EngineError::InvalidCheckArgs {
+            check: check.as_str().to_owned(),
+            message,
+        },
+    })?;
+    let listens = |rec: &&CaseRecord| {
+        rec.snapshot.phase() == CasePhase::Open
+            && (artifacts.get(rec.snapshot.spec_version()))
+                .and_then(|spec| spec.protocols().get(rec.snapshot.protocol()))
+                .is_some_and(|proto| case_listens_for_check(proto, rec, check, args))
+    };
+    let open = table.cases.iter().filter(|(_, rec)| listens(rec));
+    Ok(open.map(|(id, _)| id.clone()).collect())
 }
 
 pub(super) struct Stager<'a> {
@@ -1178,6 +1172,25 @@ impl<'a> Stager<'a> {
         self.stage_with(staged, Provenance::engine(method), fact)
     }
 
+    pub(super) fn stage_world_check(
+        &mut self,
+        staged: &mut StagedBatch,
+        recipients: Vec<CaseId>,
+        observed: &WorldCheck<'_>,
+    ) -> Result<(), EngineError> {
+        recipients.into_iter().try_for_each(|case_id| {
+            let fact = Fact::CheckObserved {
+                case_id,
+                check: observed.check.clone(),
+                args: observed.args.clone(),
+                ok: observed.ok,
+                hint: observed.hint.map(ToOwned::to_owned),
+                method: CheckMethod::Observed,
+            };
+            self.stage(staged, "world-event:check", fact)
+        })
+    }
+
     pub(super) fn entry_for(
         &self,
         staged: &mut StagedBatch,
@@ -1371,7 +1384,7 @@ fn open_child_effect_to_fact(
             parent_case_id: parent_case_id.clone(),
             parent_step,
         };
-        let open = (protocol, for_role, origin, data);
+        let open = (protocol, Some(for_role), origin, data);
         let fact = opened_fact(next_case, cases, open, (Some(parent_case_id), scope));
         return ("effect:open-child", fact);
     }
@@ -1393,17 +1406,17 @@ fn miss_open_effect_to_fact(
     } = effect
     {
         let origin = OpenOrigin::AckMissed { message, attempt };
-        let open = (protocol, for_role, origin, data);
+        let open = (protocol, Some(for_role), origin, data);
         let fact = opened_fact(next_case, cases, open, (None, None));
         return ("effect:open-for-miss", fact);
     }
     pending_effect_to_fact(effect, next_case, cases)
 }
 
-fn opened_fact(
+pub(super) fn opened_fact(
     next_case: &mut u64,
     cases: &CasesSpec,
-    (protocol, for_role, origin, data): (ProtocolName, RoleName, OpenOrigin, DataMap),
+    (protocol, for_role, origin, data): (ProtocolName, Option<RoleName>, OpenOrigin, DataMap),
     (parent, scope): (Option<CaseId>, Option<NonEmptyString>),
 ) -> Fact {
     let case_id = CaseId::from_counter(*next_case);
@@ -1416,7 +1429,7 @@ fn opened_fact(
         case_id,
         protocol,
         parent,
-        for_role: Some(for_role),
+        for_role,
         scope,
         links_bounds,
         tracks_delivery: true,
@@ -1425,12 +1438,12 @@ fn opened_fact(
     }
 }
 
-struct NextCounters {
-    case: u64,
-    seat: u64,
-    batch: u64,
-    fact: u64,
-    hook_step: u64,
+pub(super) struct NextCounters {
+    pub(super) case: u64,
+    pub(super) seat: u64,
+    pub(super) batch: u64,
+    pub(super) fact: u64,
+    pub(super) hook_step: u64,
 }
 
 fn active_cases_spec(reducer: &WorldReducer, entries: &[Entry]) -> Result<CasesSpec, EngineError> {
@@ -1450,39 +1463,43 @@ pub(super) fn parse_prefixed_counter(raw: &str, prefix: &str) -> Option<u64> {
 }
 
 fn compute_next_counters(entries: &[Entry]) -> NextCounters {
-    let mut next = NextCounters {
+    let mut next = NextCounters::FIRST;
+    for entry in entries {
+        next.observe(entry);
+    }
+    next
+}
+
+impl NextCounters {
+    pub(super) const FIRST: Self = Self {
         case: 1,
         seat: 1,
         batch: 1,
         fact: 1,
         hook_step: 0,
     };
-    for entry in entries {
-        if let Some(n) = parse_prefixed_counter(entry.batch_id().as_str(), "b-") {
-            next.batch = next.batch.max(n.saturating_add(1));
+
+    pub(super) fn observe(&mut self, entry: &Entry) {
+        let after = |next: &mut u64, raw: &str, prefix: &str| {
+            if let Some(n) = parse_prefixed_counter(raw, prefix) {
+                *next = (*next).max(n.saturating_add(1));
+            }
+        };
+        after(&mut self.batch, entry.batch_id().as_str(), "b-");
+        after(&mut self.fact, entry.id().as_str(), "f-");
+        if let Fact::CaseOpened { case_id, .. } = entry.fact() {
+            after(&mut self.case, case_id.as_str(), "c-");
         }
-        if let Some(n) = parse_prefixed_counter(entry.id().as_str(), "f-") {
-            next.fact = next.fact.max(n.saturating_add(1));
-        }
-        if let Fact::CaseOpened { case_id, .. } = entry.fact()
-            && let Some(n) = parse_prefixed_counter(case_id.as_str(), "c-")
-        {
-            next.case = next.case.max(n.saturating_add(1));
-        }
-        if let Fact::SeatBound { seat_id, .. } = entry.fact()
-            && let Some(n) = parse_prefixed_counter(seat_id.as_str(), "s-")
-        {
-            next.seat = next.seat.max(n.saturating_add(1));
+        if let Fact::SeatBound { seat_id, .. } = entry.fact() {
+            after(&mut self.seat, seat_id.as_str(), "s-");
         }
         if let Fact::ExtensionObserved(obs) = entry.fact()
             && matches!(obs.point(), ExtensionPoint::Hook(_))
         {
-            next.hook_step = next
-                .hook_step
-                .max(obs.step_index().as_u64().saturating_add(1));
+            let step = obs.step_index().as_u64().saturating_add(1);
+            self.hook_step = self.hook_step.max(step);
         }
     }
-    next
 }
 
 pub(super) struct HookGate {
