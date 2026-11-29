@@ -5,6 +5,8 @@ mod explore;
 mod home;
 mod host;
 mod host_runner;
+mod installation;
+mod js_transport;
 mod plugins;
 mod show;
 
@@ -16,7 +18,7 @@ use self::draft::{
 use self::explore::{ExploreArgs, cmd_explore, parse_explore_args};
 use self::home::CliEnv;
 use self::host::{HostMode, cmd_host, parse_host_args};
-use self::plugins::{PluginArgParser, PluginSpec, mint_process_power};
+use self::plugins::{PluginArgParser, PluginSpec, load_plugins};
 use self::show::{ShowArgs, Verb, cmd_show, parse_show_args};
 use core::slice;
 use std::env;
@@ -314,20 +316,13 @@ fn cmd_run<O: Write, E: Write>(
         )?;
         return Ok(ExitCode::from(1));
     }
-    let minted = if plugin_specs.is_empty() {
-        None
-    } else {
-        match mint_process_power(plugin_specs) {
-            Ok(pair) => Some(pair),
-            Err(msg) => {
-                writeln!(streams.err, "error: {msg}")?;
-                return Ok(ExitCode::from(1));
-            }
+    let plugin_set = match load_plugins(plugin_specs) {
+        Ok(plugins) => plugins,
+        Err(msg) => {
+            writeln!(streams.err, "error: {msg}")?;
+            return Ok(ExitCode::from(1));
         }
     };
-    let plugin_set = minted
-        .as_ref()
-        .map(|(power, cmds)| PluginSet::new(power, cmds.clone()));
     let mut exit_code: u8 = 0;
     for item in &expanded {
         let code = run_one_item(item, policy, trail, plugin_set.as_ref(), streams)?;

@@ -3,7 +3,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, Error as RusqliteError, OpenFlags, Row, ToSql, TransactionBehavior};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use telar_core::world::{Grant, GrantError, PowerKind};
@@ -175,6 +175,25 @@ impl FilesPower {
             Err(err) => Err(FilesError::Io {
                 message: err.to_string(),
             }),
+        }
+    }
+
+    pub fn write_new_string(&self, relative_path: &str, content: &str) -> Result<bool, FilesError> {
+        let io_error = |err: io::Error| FilesError::Io {
+            message: err.to_string(),
+        };
+        let canonical_root = canonical_root_dir(&self.root)?;
+        let rel = parse_relative_path(relative_path)?;
+        let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
+        let parent = target.parent().ok_or_else(|| FilesError::PathEscape {
+            path: relative_path.to_owned(),
+        })?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
+        temporary.write_all(content.as_bytes()).map_err(io_error)?;
+        match temporary.persist_noclobber(target) {
+            Ok(_) => Ok(true),
+            Err(err) if err.error.kind() == ErrorKind::AlreadyExists => Ok(false),
+            Err(err) => Err(io_error(err.error)),
         }
     }
 

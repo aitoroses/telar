@@ -1,5 +1,5 @@
 use super::home::{CliEnv, InstallationHome};
-use super::plugins::{PluginArgParser, PluginSpec, mint_process_power};
+use super::plugins::{PluginArgParser, PluginSpec, load_plugins};
 use super::{Streams, default_evaluators, default_validators, grant_for_path, req_flag_val};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
@@ -21,7 +21,7 @@ use telar_core::world::{
 use telar_powers::clock::ClockPower;
 use telar_powers::files::GrantedSqlite;
 use telar_powers::process::ExitCode;
-use telar_scenario::plugin::{PluginHost, PluginSet, StdioSendGate};
+use telar_scenario::plugin::{PluginHost, StdioSendGate};
 use telar_scenario::runner::RunEvaluators;
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -222,12 +222,7 @@ pub(super) fn open_trail(
 }
 
 pub(super) fn plugin_host(plugin_specs: &[PluginSpec]) -> Result<Rc<RefCell<PluginHost>>, String> {
-    let set = if plugin_specs.is_empty() {
-        None
-    } else {
-        let (power, cmds) = mint_process_power(plugin_specs)?;
-        Some(PluginSet::new(&power, cmds))
-    };
+    let set = load_plugins(plugin_specs)?;
     Ok(Rc::new(RefCell::new(PluginHost::new(set.as_ref()))))
 }
 

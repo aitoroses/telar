@@ -1,8 +1,10 @@
+use super::installation::load_installation;
 use core::mem;
 use std::collections::BTreeMap;
 use telar_core::protocol::Namespace;
 use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
 use telar_powers::process::ProcessPower;
+use telar_scenario::plugin::PluginSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PluginSpec {
@@ -73,9 +75,24 @@ impl PluginArgParser {
     }
 }
 
-pub(super) type MintedPlugins = (ProcessPower, BTreeMap<Namespace, AllowedCommand>);
+pub(super) fn load_plugins(specs: &[PluginSpec]) -> Result<Option<PluginSet>, String> {
+    let mut plugins = if specs.is_empty() {
+        PluginSet::empty()
+    } else {
+        stdio_plugins(specs)?
+    };
+    if let Some((namespace, factory)) = load_installation()? {
+        if plugins.contains_namespace(&namespace) {
+            return Err(format!(
+                "INSTALLATION_NAMESPACE: {namespace} is also configured by --plugin"
+            ));
+        }
+        plugins.insert_module(namespace, factory);
+    }
+    Ok((!plugins.is_empty()).then_some(plugins))
+}
 
-pub(super) fn mint_process_power(specs: &[PluginSpec]) -> Result<MintedPlugins, String> {
+fn stdio_plugins(specs: &[PluginSpec]) -> Result<PluginSet, String> {
     let allowed_execs: Vec<AllowedCommand> = specs.iter().map(|s| s.command.clone()).collect();
     let kind = PowerKind::Process { allowed_execs };
     let grant = GrantIssuer::new(vec![kind.clone()])
@@ -86,5 +103,5 @@ pub(super) fn mint_process_power(specs: &[PluginSpec]) -> Result<MintedPlugins, 
         .iter()
         .map(|s| (s.namespace.clone(), s.command.clone()))
         .collect();
-    Ok((power, map))
+    Ok(PluginSet::new(&power, map))
 }

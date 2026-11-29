@@ -187,6 +187,7 @@ fn debt_value(debt: &OpenDebt) -> Value {
         "role": debt.role().as_str(),
         "shape": debt.shape().as_str(),
         "variants": debt.variants(),
+        "waiting": debt.is_waiting(),
     });
     let message = match debt.subject() {
         DebtSubject::Message(id) => Some(("message", json!(id.as_str()))),

@@ -1184,7 +1184,11 @@ pub(super) fn resolved_step_checks(
     out
 }
 
-fn collect_resolved_checks(needs: &[NeedSpec], data: &DataMap, out: &mut Vec<ResolvedCheck>) {
+pub(super) fn collect_resolved_checks(
+    needs: &[NeedSpec],
+    data: &DataMap,
+    out: &mut Vec<ResolvedCheck>,
+) {
     for need in needs {
         match need {
             NeedSpec::Check { check, args } => {

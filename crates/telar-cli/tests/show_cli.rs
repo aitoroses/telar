@@ -112,7 +112,7 @@ mod tests {
         assert_eq!(checked["awaitedChecks"], json!([]));
         assert_eq!(
             checked["unseatedDebts"],
-            json!([{"case": OUTCOME, "role": "owner", "shape": "verdict", "variants": null}])
+            json!([{"case": OUTCOME, "role": "owner", "shape": "verdict", "variants": null, "waiting": true}])
         );
         let seated = trail(&dir, "seated");
         assert_eq!(show(&seated, None)["unseatedDebts"], json!([]));
@@ -206,6 +206,7 @@ mod tests {
             "role": "writer",
             "shape": "pick",
             "variants": ["Cheap"],
+            "waiting": true,
             "seatLabel": {"key": "rung", "values": ["cheap"]}
         });
         let strong = json!({
@@ -213,6 +214,7 @@ mod tests {
             "role": "writer",
             "shape": "pick",
             "variants": ["Strong"],
+            "waiting": true,
             "seatLabel": {"key": "rung", "values": ["strong"]}
         });
         assert_eq!(
@@ -255,6 +257,7 @@ mod tests {
             "role": "reviewer",
             "shape": "verdict",
             "variants": null,
+            "waiting": true,
             "seatLabel": {"key": "rung", "values": ["cheap"]}
         }]);
         apply_json(&trail, Some(&spec), &dir, "open", open);
@@ -305,5 +308,95 @@ mod tests {
             .args(["--seat", READER_1, "--message", "f-000005"])
             .assert();
         read.code(1).stderr(contains("SEAT_CLOSED"));
+    }
+
+    fn waiting_spec_json() -> Value {
+        let empty = json!({"kind": "struct", "fields": {}});
+        let text = json!({"schema": {"kind": "string", "nonEmpty": true}});
+        json!({
+            "format": "telar.spec/1", "name": "show-waiting", "governedBy": "go",
+            "schemas": {
+                "empty": empty,
+                "out-data": {"kind": "struct", "fields": {"head": text}},
+                "head-args": {"kind": "struct", "fields": {"head": text}},
+                "conv-ans": {"kind": "union", "tag": "_tag", "variants": {"Order": empty, "CloseRequest": empty}},
+                "reopen-req": {"kind": "struct", "fields": {"reason": text}},
+                "lead-ans": {"kind": "union", "tag": "_tag", "variants": {"Go": empty, "Escalate": empty, "Merge": empty}}
+            },
+            "classes": {"go": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
+            "roles": {"cos": {"view": "all"}, "lead": {"view": "all"}},
+            "checks": {"ci.green": {"input": "head-args"}},
+            "actions": {}, "messages": {}, "root": "conv",
+            "protocols": {
+                "conv": {
+                    "states": ["talking", "closing", "closed"], "start": "talking", "final": ["closed"],
+                    "data": "empty", "children": ["outcome"],
+                    "steps": [
+                        {"name": "order", "from": "talking", "to": "talking", "bound": {"max": 5, "onLimit": "cos"},
+                         "needs": [{"kind": "answer", "roles": ["cos"], "shape": "conv-ans", "variants": ["Order"]}],
+                         "then": [{"kind": "open-child", "protocol": "outcome", "forRole": "lead", "dataMap": {"head": {"$literal": "h1"}}}]},
+                        {"name": "begin-close", "from": "talking", "to": "closing",
+                         "needs": [{"kind": "answer", "roles": ["cos"], "shape": "conv-ans", "variants": ["CloseRequest"]}], "then": []},
+                        {"name": "reopen-close", "from": "closing", "to": "talking", "bound": {"max": 5, "onLimit": "cos"},
+                         "needs": [{"kind": "answer", "roles": ["cos"], "shape": "reopen-req"}], "then": []},
+                        {"name": "finish", "from": "closing", "to": "closed",
+                         "needs": [{"kind": "children", "condition": "ended", "allowEmpty": true}], "then": []}
+                    ]
+                },
+                "outcome": {
+                    "states": ["shaped", "merging", "closed"], "start": "shaped", "final": ["closed"],
+                    "data": "out-data", "children": [],
+                    "steps": [
+                        {"name": "go", "from": "shaped", "to": "merging",
+                         "needs": [{"kind": "answer", "roles": ["lead"], "shape": "lead-ans", "variants": ["Go"]}, {"kind": "authorization", "class": "go"}], "then": []},
+                        {"name": "escalate-shaped", "from": "shaped", "to": "shaped", "bound": {"max": 5, "onLimit": "lead"},
+                         "needs": [{"kind": "answer", "roles": ["lead"], "shape": "lead-ans", "variants": ["Escalate"]}], "then": []},
+                        {"name": "merge", "from": "merging", "to": "closed",
+                         "needs": [{"kind": "answer", "roles": ["lead"], "shape": "lead-ans", "variants": ["Merge"]},
+                                   {"kind": "check", "check": "ci.green", "args": {"head": {"$field": "head"}}}], "then": []},
+                        {"name": "escalate-merging", "from": "merging", "to": "merging", "bound": {"max": 5, "onLimit": "lead"},
+                         "needs": [{"kind": "answer", "roles": ["lead"], "shape": "lead-ans", "variants": ["Escalate"]}], "then": []}
+                    ]
+                }
+            },
+            "roster": {"seating": {}, "caps": {}, "grants": {}}
+        })
+    }
+
+    #[test]
+    fn show_marks_waiting_for_shaped_go_and_false_for_closing_reopen_or_pending_check() {
+        let dir = scratch("show-waiting").unwrap();
+        let trail = dir.join("waiting.sqlite");
+        let spec_path = dir.join("waiting.spec.json");
+        fs::write(&spec_path, waiting_spec_json().to_string()).unwrap();
+        let init = r#"[
+            {"kind":"open","protocol":"conv","data":{}},
+            {"kind":"bind-seat","role":"cos","binding":"all"},
+            {"kind":"bind-seat","role":"lead","binding":"all"},
+            {"kind":"answer","case":"c-000001","seat":"s-000001","payload":{"_tag":"Order"}},
+            {"kind":"answer","case":"c-000001","seat":"s-000001","payload":{"_tag":"CloseRequest"}}
+        ]"#;
+        apply_json(
+            &trail,
+            Some(spec_path.to_str().unwrap()),
+            &dir,
+            "init",
+            init,
+        );
+        let cos_view = show(&trail, Some("s-000001"));
+        assert_eq!(cos_view["debts"][0]["case"], json!("c-000001"));
+        assert_eq!(cos_view["debts"][0]["waiting"], json!(false));
+        let lead_shaped = show(&trail, Some("s-000002"));
+        assert_eq!(lead_shaped["debts"][0]["case"], json!("c-000002"));
+        assert_eq!(lead_shaped["debts"][0]["waiting"], json!(true));
+        let go =
+            r#"[{"kind":"answer","case":"c-000002","seat":"s-000002","payload":{"_tag":"Go"}}]"#;
+        apply_json(&trail, None, &dir, "go", go);
+        let lead_merging = show(&trail, Some("s-000002"));
+        assert_eq!(lead_merging["debts"][0]["waiting"], json!(false));
+        let check = r#"[{"kind":"world-event","event":{"kind":"check","check":"ci.green","args":{"head":"h1"},"ok":true}}]"#;
+        apply_json(&trail, None, &dir, "check", check);
+        let lead_green = show(&trail, Some("s-000002"));
+        assert_eq!(lead_green["debts"][0]["waiting"], json!(true));
     }
 }

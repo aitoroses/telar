@@ -4,11 +4,12 @@ use super::admission::{
 };
 use super::delivery::{AckStatus, RecordedMessage};
 use super::engine_ops::answer_debts;
-use super::steps::{bound_reached_met, children_need_met};
-use super::{CasePhase, CaseRecord, CaseTable};
+use super::steps::{bound_reached_met, children_need_met, step_bound_blocked};
+use super::{CasePhase, CaseRecord, CaseTable, ExactCheckArgs, collect_resolved_checks};
 use crate::protocol::{
-    AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, ExactJson, FactId, MessageKindName,
-    NeedSpec, NonEmptyString, ProtocolSpec, RoleName, SeatLabel, StepName, StepSpec,
+    AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, CheckKind, ExactJson, FactId,
+    MessageKindName, NeedSpec, NonEmptyString, ProtocolSpec, RoleName, SeatLabel, StepName,
+    StepSpec,
 };
 use crate::seat::{
     EligibleSeat, SeatId, SeatLabels, SeatRecord, SeatView, ViewCaseNode, compute_seat_view,
@@ -38,6 +39,7 @@ pub struct OpenDebt {
     pub(in crate::case) seat_label: Option<SeatLabel>,
     pub(in crate::case) reason: Option<DebtReason>,
     pub(in crate::case) subject: DebtSubject,
+    pub(in crate::case) waiting: bool,
 }
 
 impl OpenDebt {
@@ -74,6 +76,11 @@ impl OpenDebt {
     #[must_use]
     pub const fn subject(&self) -> &DebtSubject {
         &self.subject
+    }
+
+    #[must_use]
+    pub const fn is_waiting(&self) -> bool {
+        self.waiting
     }
 }
 
@@ -252,6 +259,7 @@ pub(super) fn ack_debt<'a>(
             seat_label: None,
             reason: None,
             subject: DebtSubject::Message(msg.fact_id.clone()),
+            waiting: true,
         };
         (spec, debt)
     })
@@ -283,7 +291,7 @@ fn compute_state_debts(
         return Vec::new();
     }
     let mut out = Vec::new();
-    for debt in answer_debts(spec, rec, &rec.snapshot.id) {
+    for mut debt in answer_debts(spec, rec, &rec.snapshot.id) {
         if viewer.is_some_and(|seat| seat.role() != debt.role()) {
             continue;
         }
@@ -302,13 +310,14 @@ fn compute_state_debts(
                 .map_or_else(unseated, seated)
                 .is_ok_and(|a| a.moves())
         };
-        let kept: Vec<Option<&str>> = candidates(debt.variants())
+        let kept: Vec<Option<&str>> = candidates(debt.variants.as_deref())
             .into_iter()
             .filter(|v| admits(*v))
             .collect();
         if kept.is_empty() {
             continue;
         }
+        debt.waiting = case_waits_on(spec, table, rec, &debt.role);
         push_grouped_debts(&mut out, spec, rec, &debt, &kept);
     }
     out
@@ -343,6 +352,163 @@ fn push_grouped_debts(
             ..debt.clone()
         });
     }
+}
+
+fn case_waits_on(spec: &CasesSpec, table: &CaseTable, rec: &CaseRecord, role: &RoleName) -> bool {
+    if rec.snapshot.phase != CasePhase::Open {
+        return false;
+    }
+    if let Some(pb) = &rec.pending_bound {
+        return &pb.owner_role == role && !clock_can_move(spec, rec, role);
+    }
+    let Some(proto) = spec.protocols().get(&rec.snapshot.protocol) else {
+        return false;
+    };
+    !check_can_move(spec, proto, rec)
+        && !child_can_move(table, proto, rec)
+        && !clock_can_move(spec, rec, role)
+        && !other_role_can_move(spec, table, (proto, rec), role)
+}
+
+fn other_role_can_move(
+    spec: &CasesSpec,
+    table: &CaseTable,
+    (proto, rec): (&ProtocolSpec, &CaseRecord),
+    role: &RoleName,
+) -> bool {
+    other_role_answer_moves(spec, table, rec, role)
+        || other_role_message_moves(spec, table, (proto, rec), role)
+}
+
+fn other_role_answer_moves(
+    spec: &CasesSpec,
+    table: &CaseTable,
+    rec: &CaseRecord,
+    role: &RoleName,
+) -> bool {
+    for debt in answer_debts(spec, rec, &rec.snapshot.id) {
+        if debt.role() == role {
+            continue;
+        }
+        for variant in candidates(debt.variants()) {
+            let labels = role_labels(spec, rec, (debt.role(), variant));
+            let candidate = Candidate::Answer {
+                variant: variant.map(str::to_owned),
+            };
+            let seat = (debt.role(), labels);
+            if admit_unseated((spec, table), rec, seat, &candidate).is_ok_and(|a| a.moves()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn other_role_message_moves(
+    spec: &CasesSpec,
+    table: &CaseTable,
+    (proto, rec): (&ProtocolSpec, &CaseRecord),
+    role: &RoleName,
+) -> bool {
+    let outgoing = proto.steps.iter().filter(|s| s.from == rec.snapshot.state);
+    for (kind, from_roles) in outgoing.flat_map(StepSpec::message_needs) {
+        let candidate = Candidate::Message { kind: kind.clone() };
+        for other in from_roles.iter().filter(|r| *r != role) {
+            let seat = (other, SeatLabels::new());
+            if admit_unseated((spec, table), rec, seat, &candidate).is_ok_and(|a| a.moves()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn check_can_move(spec: &CasesSpec, proto: &ProtocolSpec, rec: &CaseRecord) -> bool {
+    let outgoing = proto
+        .steps
+        .iter()
+        .filter(|s| s.from == rec.snapshot.state && !step_bound_blocked(rec, s));
+    for step in outgoing {
+        let mut checks = Vec::new();
+        collect_resolved_checks(&step.needs, &rec.snapshot.data, &mut checks);
+        for rc in checks {
+            let observed = spec
+                .checks()
+                .get(&rc.check)
+                .is_some_and(|decl| decl.kind == CheckKind::Observed);
+            let key = (rc.check, ExactCheckArgs(rc.args));
+            if observed && rec.observations.get(&key) != Some(&true) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn child_can_move(table: &CaseTable, proto: &ProtocolSpec, rec: &CaseRecord) -> bool {
+    let open_children: Vec<&CaseRecord> = rec
+        .children
+        .iter()
+        .filter_map(|cid| table.cases.get(cid))
+        .filter(|c| {
+            matches!(
+                c.snapshot.phase,
+                CasePhase::Open | CasePhase::FinalPendingEffects
+            )
+        })
+        .collect();
+    if open_children.is_empty() {
+        return false;
+    }
+    proto
+        .steps
+        .iter()
+        .filter(|s| s.from == rec.snapshot.state && !step_bound_blocked(rec, s))
+        .any(|step| {
+            proto.is_final(&step.to) || needs_open_child(table, rec, &open_children, &step.needs)
+        })
+}
+
+fn needs_open_child(
+    table: &CaseTable,
+    rec: &CaseRecord,
+    open_children: &[&CaseRecord],
+    needs: &[NeedSpec],
+) -> bool {
+    needs.iter().any(|need| match need {
+        NeedSpec::Children {
+            protocol,
+            condition,
+            filter,
+            allow_empty,
+        } => {
+            let matching = open_children
+                .iter()
+                .any(|c| protocol.as_ref().is_none_or(|p| &c.snapshot.protocol == p));
+            matching
+                && !children_need_met(
+                    table,
+                    rec,
+                    (protocol.as_ref(), condition, filter.as_ref(), *allow_empty),
+                )
+        }
+        NeedSpec::Any { of } => needs_open_child(table, rec, open_children, of),
+        NeedSpec::Check { .. }
+        | NeedSpec::Answer { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Message { .. }
+        | NeedSpec::BoundReached { .. } => false,
+    })
+}
+
+fn clock_can_move(spec: &CasesSpec, rec: &CaseRecord, role: &RoleName) -> bool {
+    rec.messages.iter().any(|msg| {
+        if &msg.to_role == role || msg.ack_status != AckStatus::Open {
+            return false;
+        }
+        let ack = spec.effective_ack(rec.snapshot.protocol(), &msg.message_kind);
+        ack_deadline(ack, msg).is_some()
+    })
 }
 
 fn candidates(listed: Option<&[String]>) -> Vec<Option<&str>> {
