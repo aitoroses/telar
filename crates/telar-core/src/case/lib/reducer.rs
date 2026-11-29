@@ -11,7 +11,7 @@ use super::steps::{
 };
 use super::{
     AnswerEvidence, BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase,
-    CaseRecord, CaseSnapshot, CaseTable, DeliveryRule, HookArgs, ReplayError, join_display,
+    CaseRecord, CaseSnapshot, CaseTable, DeliveryRule, ReplayError, TrackedRule, join_display,
     proto_for, require_pinned_case,
 };
 use crate::protocol::{
@@ -135,8 +135,8 @@ fn open_rules(
         reason: reason.to_owned(),
     };
     let delivery_rule = match (*tracks_delivery, *send_origin, spec.hooks().send.is_some()) {
-        (true, false, _) => DeliveryRule::Tracked(HookArgs::NoOrigin),
-        (true, true, _) => DeliveryRule::Tracked(HookArgs::WithOrigin),
+        (true, false, _) => DeliveryRule::Tracked(TrackedRule::PRE_ORIGIN),
+        (true, true, _) => DeliveryRule::Tracked(TrackedRule::SEND_ORIGIN),
         (false, false, false) => DeliveryRule::PreT6a,
         (false, false, true) => {
             return Err(refuse("a case pinning hooks.send must track delivery"));

@@ -17,14 +17,13 @@ mod tests {
     };
     use telar_core::protocol::{
         BoundKey, CaseId, DataMap, ExactJson, FactId, InstallationSpec, MessageKindName,
-        NamespacedName, NonEmptyString, ProtocolName, RoleName, StoredInstallationSpec,
-        ValidatorRegistry,
+        NonEmptyString, ProtocolName, RoleName, StoredInstallationSpec, ValidatorRegistry,
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatRecord};
     use telar_core::trail::{BoundResolutionKind, Fact, MessageOrigin, MissActionKind};
     use telar_core::world::{
-        CheckEvaluator, GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendOrigin,
-        SendSubject, SendVerdict,
+        GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendOrigin, SendSubject,
+        SendVerdict,
     };
 
     const SPEC: &str = include_str!("fixtures/guild-like.spec.json");
@@ -53,10 +52,12 @@ mod tests {
         "copied input re-staged",
         "direct message withheld",
         "late seat caught up",
+        "withheld receipt reopened",
     ];
     const START: i64 = 100;
     const WITHIN: i64 = 10;
     const LATE: i64 = 110;
+    const LATE_SEAT: &str = "s-000004";
     const MISSES: usize = 2;
 
     type Eng = Engine<TestStore, ManualClock>;
@@ -213,7 +214,7 @@ mod tests {
         }
     }
 
-    struct SendPolicy(Rc<Cell<i64>>, Hooked);
+    struct SendPolicy(Rc<Cell<i64>>, Hooked, Profile);
 
     impl SendGate for SendPolicy {
         fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
@@ -225,8 +226,13 @@ mod tests {
             };
             self.1.borrow_mut().push((message.clone(), origin.clone()));
             let odd = message.as_str().ends_with(['1', '3', '5', '7', '9']);
-            let direct = matches!(origin, Some(SendOrigin::Seat { .. }));
-            if !direct && (!odd || self.0.get() > LATE) {
+            let (early, late) = (self.0.get() <= LATE, input.seat.id.as_str() == LATE_SEAT);
+            let held = if matches!(origin, Some(SendOrigin::Seat { .. })) {
+                early || !late
+            } else {
+                odd && early && (late || self.2 == Profile::Base)
+            };
+            if !held {
                 return Ok(SendVerdict::Allow);
             }
             let reason = NonEmptyString::new("odd message").map_err(|err| GateError::Failed {
@@ -297,7 +303,7 @@ mod tests {
         let now = Rc::new(Cell::new(START));
         let clock = ManualClock::new(TimestampMs::new(START));
         let hooked = Hooked::default();
-        let gate = SendPolicy(Rc::clone(&now), Rc::clone(&hooked));
+        let gate = SendPolicy(Rc::clone(&now), Rc::clone(&hooked), profile);
         let mut eng = Engine::new(
             spec,
             TestStore::default(),
@@ -318,32 +324,13 @@ mod tests {
             ("lead", scope),
         ];
         let seats = bindings.map(|(r, b)| eng.bind_seat(role(r), b).unwrap().seat_id);
-        let gate = SendPolicy(Rc::clone(&now), Rc::clone(&hooked));
         World {
-            eng: marked(eng.store(), gate),
+            eng,
             seats,
             now,
             hooked,
             profile,
         }
-    }
-
-    fn marked(store: &TestStore, gate: SendPolicy) -> Eng {
-        let mut store = store.clone();
-        for entry in (store.entries.iter_mut()).filter(|e| e.kind == "case-opened") {
-            let ExactJson::Object(payload) = &mut entry.payload else {
-                panic!("a fact payload is an object");
-            };
-            payload.insert(String::from("send_origin"), ExactJson::Bool(true));
-        }
-        let mut gate = Some(gate);
-        let gate = move |_: Option<&NamespacedName>| {
-            let gate: Box<dyn SendGate> = Box::new(gate.take().unwrap());
-            Ok(Some(gate))
-        };
-        let clock = ManualClock::new(TimestampMs::new(START));
-        let evaluators: Box<dyn CheckEvaluator> = Box::new(NoEvaluators);
-        Engine::open_existing(store, clock, ValidatorRegistry::new(), (evaluators, gate)).unwrap()
     }
 
     fn apply(w: &mut World, op: Op) -> Result<Vec<Entry>, EngineError> {
@@ -456,7 +443,9 @@ mod tests {
         out.extend((sent && unbound && ledger.len() > 1).then_some(Op::Bind));
         for (j, msg) in ledger.iter().enumerate() {
             match msg.ack {
-                Ack::Read if msg.open() => out.push(Op::Receipt(j, Receipt::Read)),
+                Ack::Read if msg.open() || msg.hold == Hold::Withheld => {
+                    out.push(Op::Receipt(j, Receipt::Read));
+                }
                 Ack::Answer => out.extend([
                     Op::Receipt(j, Receipt::Ack),
                     Op::Receipt(j, Receipt::Stranger),
@@ -545,14 +534,24 @@ mod tests {
         direct: bool,
         at: i64,
         held: BTreeSet<SeatId>,
+        hold: Hold,
         misses: Vec<(u32, i64)>,
         met: Option<usize>,
     }
 
     type Digest = (CaseId, Ack, BTreeSet<SeatId>, usize, Option<i64>);
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Hold {
+        Owed,
+        Withheld,
+        Reopened(i64),
+        Breached,
+    }
+
     enum Event {
         Delivered(SeatId),
+        Withheld,
         Missed(u32),
         Read,
         Acked,
@@ -572,13 +571,19 @@ mod tests {
                 direct,
                 at,
                 held: BTreeSet::new(),
+                hold: Hold::Owed,
                 misses: Vec::new(),
                 met: None,
             }
         }
 
         fn base(&self) -> i64 {
-            self.misses.last().map_or(self.at, |m| m.1)
+            let miss = self.misses.last().map(|m| m.1);
+            let opened = match self.hold {
+                Hold::Reopened(at) => Some(at),
+                Hold::Owed | Hold::Withheld | Hold::Breached => None,
+            };
+            miss.into_iter().chain(opened).max().unwrap_or(self.at)
         }
 
         fn deadline(&self) -> i64 {
@@ -586,7 +591,7 @@ mod tests {
         }
 
         fn open(&self) -> bool {
-            self.met.is_none() && self.misses.len() < MISSES
+            self.met.is_none() && self.misses.len() < MISSES && self.hold != Hold::Withheld
         }
 
         fn due(&self, now: i64) -> bool {
@@ -605,11 +610,32 @@ mod tests {
         fn apply(&mut self, event: Event, at: i64) {
             let meets = |ack| ack == self.ack && self.open();
             match event {
-                Event::Delivered(seat) => drop(self.held.insert(seat)),
-                Event::Missed(attempt) => self.misses.push((attempt, at)),
+                Event::Delivered(seat) => self.deliver(seat, at),
+                Event::Withheld => self.withhold(),
+                Event::Missed(attempt) => self.miss(attempt, at),
                 Event::Read if meets(Ack::Read) => self.met = Some(self.misses.len()),
                 Event::Acked if meets(Ack::Answer) => self.met = Some(self.misses.len()),
                 Event::Read | Event::Acked => {}
+            }
+        }
+
+        fn deliver(&mut self, seat: SeatId, at: i64) {
+            if self.hold == Hold::Withheld {
+                self.hold = Hold::Reopened(at);
+            }
+            self.held.insert(seat);
+        }
+
+        fn miss(&mut self, attempt: u32, at: i64) {
+            if self.hold == Hold::Withheld {
+                self.hold = Hold::Breached;
+            }
+            self.misses.push((attempt, at));
+        }
+
+        fn withhold(&mut self) {
+            if self.held.is_empty() && self.open() {
+                self.hold = Hold::Withheld;
             }
         }
 
@@ -628,6 +654,9 @@ mod tests {
     fn event(fact: &Fact) -> Option<(&FactId, Event)> {
         if let Fact::MessageDelivered(d) = fact {
             return Some((d.message(), Event::Delivered(d.seat_id().clone())));
+        }
+        if let Fact::MessageWithheld { message, .. } = fact {
+            return Some((message, Event::Withheld));
         }
         if let Fact::AckMissed {
             message, attempt, ..
@@ -676,10 +705,20 @@ mod tests {
     }
 
     fn miss_fault(m: &Msg, now: i64) -> Option<&'static str> {
+        if m.hold == Hold::Breached {
+            return Some("a message withheld from every seat ran a miss");
+        }
+        let reopened = match m.hold {
+            Hold::Reopened(at) => at,
+            Hold::Owed | Hold::Withheld | Hold::Breached => m.at,
+        };
         let mut base = m.at;
         for (n, (attempt, at)) in m.misses.iter().enumerate() {
             if usize::try_from(*attempt) != Ok(n.saturating_add(1)) {
                 return Some("an attempt ran twice or out of order");
+            }
+            if reopened < *at {
+                base = base.max(reopened);
             }
             if *at <= base.saturating_add(WITHIN) {
                 return Some("a miss ran before its deadline");
@@ -1081,21 +1120,8 @@ mod tests {
 
     fn check_hook_origins(w: &World, after: &[StoredEntry], path: &[Op]) {
         let checked: Vec<_> = after.iter().map(|e| e.clone().check().unwrap()).collect();
-        let marked: BTreeSet<_> = (checked.iter())
-            .filter_map(|e| {
-                let Fact::CaseOpened {
-                    case_id,
-                    send_origin: true,
-                    ..
-                } = e.fact()
-                else {
-                    return None;
-                };
-                Some(case_id)
-            })
-            .collect();
-        let recorded: BTreeMap<_, _> = (checked.iter())
-            .filter(|e| matches!(e.fact(), Fact::MessageRecorded { case_id, .. } if marked.contains(case_id)))
+        let recorded: BTreeMap<_, _> = checked
+            .iter()
             .filter_map(|e| recorded_origin(e.fact()).map(|o| (e.id().clone(), o)))
             .collect();
         for (message, seen) in w.hooked.borrow().iter() {
@@ -1255,6 +1281,10 @@ mod tests {
             let caught_up = matches!(e.fact(), Fact::MessageDelivered(_)) && binds(e);
             out.extend(caught_up.then_some("late seat caught up"));
         }
+        let reopened = ledger(trail)
+            .iter()
+            .any(|m| matches!(m.hold, Hold::Reopened(_)));
+        out.extend(reopened.then_some("withheld receipt reopened"));
         out
     }
 

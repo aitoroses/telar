@@ -117,7 +117,8 @@ mod tests {
     fn a_withheld_read_is_refused_and_the_trail_replays() {
         let dir = scratch("t9a-withheld").unwrap();
         let kinds = kinds(&run_then_replay(&dir, "withheld-read"));
-        assert_eq!(count(&kinds, "message-withheld"), 2);
+        assert_eq!(count(&kinds, "message-withheld"), 1);
+        assert_eq!(count(&kinds, "ack-missed"), 0);
         assert_eq!(count(&kinds, "message-read"), 0);
         assert_eq!(count(&kinds, "message-delivered"), 0);
     }

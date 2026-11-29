@@ -1,0 +1,16 @@
+expect: due misses violated: a miss ran before its deadline
+bug: a withheld receipt that a later delivery opens keeps the deadline of its send instead of counting from that delivery
+
+diff --git a/crates/telar-core/src/case/lib/delivery.rs b/crates/telar-core/src/case/lib/delivery.rs
+index ce5a20b..65c8b7f 100644
+--- a/crates/telar-core/src/case/lib/delivery.rs
++++ b/crates/telar-core/src/case/lib/delivery.rs
+@@ -338,7 +338,7 @@ pub(super) fn apply_delivery_fact(
+             msg.withheld_seats.remove(seat_id);
+             msg.delivered_seats.insert(seat_id.clone());
+             if msg.ack_status == AckStatus::Withheld {
+-                (msg.ack_status, msg.deadline_base_at) = (AckStatus::Open, at);
++                (msg.ack_status, msg.deadline_base_at) = (AckStatus::Open, msg.deadline_base_at.min(at));
+             }
+         } else {
+             msg.withheld_seats.insert(seat_id.clone());

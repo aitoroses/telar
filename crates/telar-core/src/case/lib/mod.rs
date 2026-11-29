@@ -432,8 +432,25 @@ pub(super) enum BoundRule {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeliveryRule {
-    Tracked(HookArgs),
+    Tracked(TrackedRule),
     PreT6a,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TrackedRule {
+    pub hook_args: HookArgs,
+    pub withheld_owes_no_receipt: bool,
+}
+
+impl TrackedRule {
+    pub(super) const PRE_ORIGIN: Self = Self {
+        hook_args: HookArgs::NoOrigin,
+        withheld_owes_no_receipt: false,
+    };
+    pub(super) const SEND_ORIGIN: Self = Self {
+        hook_args: HookArgs::WithOrigin,
+        withheld_owes_no_receipt: true,
+    };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -861,7 +878,7 @@ fn apply_fact_to_table(
         }
         Fact::ExtensionObserved(obs) => apply_hook_observed(table, spec, obs),
         Fact::MessageDelivered(_) | Fact::MessageWithheld { .. } => {
-            apply_delivery_fact(table, spec, fact)
+            apply_delivery_fact(table, spec, at, fact)
         }
         Fact::AckMissed { .. } => apply_ack_missed(table, artifacts, (spec, seams.0), at, fact),
         Fact::AckMissOpenRefused { .. } => apply_miss_open_refused(table, fact),
