@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::{StoredEntry, StoredSpecArtifact, TrailStore};
+    use telar_core::world::TimestampMs;
     include!("common/fixture.rs");
 
     use serde_json::json;
@@ -160,7 +162,7 @@ mod tests {
             panic!("case-opened payload is an object");
         };
         assert_eq!(payload.remove(marker), Some(ExactJson::Bool(true)));
-        MemoryTrailStore::from_parts(store.artifacts(), entries)
+        MemoryTrailStore::from_parts(store.read_spec_artifacts().unwrap(), entries)
     }
 
     fn head(value: &str) -> DataMap {

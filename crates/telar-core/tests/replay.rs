@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::{StoredEntry, StoredSpecArtifact, TrailStore};
 
     use telar_core::case::{CasePhase, ReplayError, ReplayedWorld, replay_from_store};
     use telar_core::protocol::{

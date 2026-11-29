@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::{Entry, TrailStore};
+    use telar_core::world::TimestampMs;
 
     use telar_core::case::{
         DebtSubject::State, Engine, EngineError, OpenDebt, answer_instructions,
@@ -325,7 +327,7 @@ mod variant_instructions {
         DataMap, InstallationSpec, NonEmptyString, ProtocolName, RoleName, ValidatorRegistry,
     };
     use telar_core::seat::SeatBinding;
-    use telar_core::world::{ManualClock, NoEvaluators};
+    use telar_core::world::{ManualClock, NoEvaluators, TimestampMs};
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"t6a-var","governedBy":"ops","schemas":{"d":{"kind":"struct","fields":{}},"ans":{"kind":"union","tag":"_tag","variants":{"Defer":{"kind":"struct","fields":{"_tag":{"schema":{"kind":"literal","value":"Defer"}},"shared":{"schema":{"kind":"number","integer":true,"description":"Defer days"}}}},"Merge":{"kind":"struct","fields":{"_tag":{"schema":{"kind":"literal","value":"Merge"}},"shared":{"schema":{"kind":"string","nonEmpty":true,"description":"Merge summary"}}}}}}},"classes":{"ops":{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}},"roles":{"actor":{"view":"all"}},"checks":{},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"s-defer","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"ans","variants":["Defer"]}],"then":[]},{"name":"s-merge","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"ans","variants":["Merge"]}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 

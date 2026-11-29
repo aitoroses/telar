@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::TrailStore;
+    use telar_core::world::TimestampMs;
 
     use telar_core::case::{
         CasePhase, DebtSubject::State, Engine, OpenCaseRequest, RoleAvailability,

@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::{Entry, Seq, StoredEntry, StoredSpecArtifact, TrailStore};
+    use telar_core::world::TimestampMs;
 
     use serde_json::{Value, json};
     use std::cell::{Cell, RefCell};
@@ -302,9 +304,7 @@ mod tests {
                 let deny: Box<dyn SendGate> = Box::new(Gate(Rc::clone(&self.spare)));
                 Ok(Some(deny))
             };
-            let (artifacts, entries) = (store.artifacts(), store.entries().to_vec());
-            let stored = MemoryTrailStore::from_parts(artifacts, entries);
-            Engine::open_existing(stored, at(100), (self.validators)(), (plugin, gate))
+            Engine::open_existing(store.clone(), at(100), (self.validators)(), (plugin, gate))
         }
 
         fn replays(&self) -> Eng {
@@ -321,7 +321,7 @@ mod tests {
 
         fn edited(&self, edit: impl FnOnce(&mut Vec<StoredEntry>)) -> MemoryTrailStore {
             let live = self.eng.store();
-            let artifacts = live.artifacts();
+            let artifacts = live.read_spec_artifacts().unwrap();
             let mut entries = live.read_all().unwrap();
             edit(&mut entries);
             for (seq, entry) in (1_u64..).zip(entries.iter_mut()) {
@@ -991,7 +991,7 @@ mod tests {
     fn under_foreign_spec((w, hook): (World, usize)) -> [ReplayError; 2] {
         let foreign = foreign_hook_artifact();
         let store = w.edited(|e| e[hook].spec_version.clone_from(&foreign.cases_hash));
-        let mut artifacts = store.artifacts();
+        let mut artifacts = store.read_spec_artifacts().unwrap();
         artifacts.push(foreign);
         let store = MemoryTrailStore::from_parts(artifacts, store.read_all().unwrap());
         let EngineError::Replay(reopened) = w.reopen(&store).map(drop).unwrap_err() else {

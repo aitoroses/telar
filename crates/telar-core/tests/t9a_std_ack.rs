@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::world::TimestampMs;
 
     use telar_core::case::{DebtSubject, Engine, EngineError, SendMessageRequest};
     use telar_core::protocol::{

@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::Entry;
+    use telar_core::world::TimestampMs;
 
     use serde_json::json;
     use telar_core::case::{

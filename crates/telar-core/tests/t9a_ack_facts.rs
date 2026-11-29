@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::{StoredEntry, TrailStore};
+    use telar_core::world::TimestampMs;
 
     use serde_json::{Value, json};
     use telar_core::case::{Engine, EngineError, ReplayError, replay_from_store};

@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::TrailStore;
+    use telar_core::world::TimestampMs;
 
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -278,7 +280,10 @@ mod tests {
     }
 
     fn copy_store(store: &MemoryTrailStore) -> MemoryTrailStore {
-        MemoryTrailStore::from_parts(store.artifacts(), store.read_all().unwrap())
+        MemoryTrailStore::from_parts(
+            store.read_spec_artifacts().unwrap(),
+            store.read_all().unwrap(),
+        )
     }
 
     #[test]
@@ -293,7 +298,7 @@ mod tests {
         ));
         replay_from_store(eng.store(), eng.validators()).unwrap();
         let dropped = copy_store(eng.store());
-        let artifacts = dropped.artifacts();
+        let artifacts = dropped.read_spec_artifacts().unwrap();
         let mut entries = dropped.read_all().unwrap();
         entries.pop();
         let dropped = MemoryTrailStore::from_parts(artifacts, entries);
@@ -316,7 +321,8 @@ mod tests {
         for marker in ["tracks_delivery", "send_origin", "blind_case_bound"] {
             assert_eq!(payload.remove(marker), Some(ExactJson::Bool(true)));
         }
-        let untracked = MemoryTrailStore::from_parts(untracked.artifacts(), entries);
+        let untracked =
+            MemoryTrailStore::from_parts(untracked.read_spec_artifacts().unwrap(), entries);
         assert!(matches!(
             replay_from_store(&untracked, eng.validators()),
             Err(ReplayError::InvalidDelivery { .. })
@@ -333,7 +339,7 @@ mod tests {
         };
         assert_eq!(opened.get("send_origin"), Some(&ExactJson::Bool(true)));
         opened.remove("tracks_delivery");
-        let store = MemoryTrailStore::from_parts(store.artifacts(), entries);
+        let store = MemoryTrailStore::from_parts(store.read_spec_artifacts().unwrap(), entries);
         let Err(ReplayError::UnwrittenOpenMarkers { markers, .. }) =
             replay_from_store(&store, eng.validators())
         else {
@@ -360,10 +366,12 @@ mod origin {
         NonEmptyString, ProtocolName, RoleName, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::{SeatBinding, SeatId};
-    use telar_core::trail::{Fact, InputDigest};
+    use telar_core::trail::{
+        Entry, Fact, InputDigest, StoredEntry, StoredSpecArtifact, TrailStore,
+    };
     use telar_core::world::{
         CheckEvaluator, GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendOrigin,
-        SendSubject, SendVerdict,
+        SendSubject, SendVerdict, TimestampMs,
     };
 
     type Seen = Rc<RefCell<Vec<SendInput>>>;
@@ -608,7 +616,7 @@ mod origin {
         };
         assert!(origin.take().is_some());
         let digest = InputDigest::from_hook_args(&input.to_hook_args()).unwrap();
-        let artifacts = store.artifacts();
+        let artifacts = store.read_spec_artifacts().unwrap();
         let mut entries = store.read_all().unwrap();
         let mut hooks = entries
             .iter_mut()

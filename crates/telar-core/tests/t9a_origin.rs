@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::{StoredEntry, StoredSpecArtifact};
+    use telar_core::world::TimestampMs;
     include!("common/fixture.rs");
 
     use serde_json::{Value, json};
@@ -125,7 +127,8 @@ mod withheld {
         NonEmptyString, ProtocolName, RoleName, ValidatorRegistry,
     };
     use telar_core::seat::{SeatBinding, SeatId};
-    use telar_core::trail::Fact;
+    use telar_core::trail::{Entry, Fact, StoredEntry, StoredSpecArtifact, TrailStore};
+    use telar_core::world::TimestampMs;
     use telar_core::world::{
         CheckEvaluator, GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendVerdict,
     };

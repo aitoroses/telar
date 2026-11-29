@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::{Seq, TrailStore};
+    use telar_core::world::TimestampMs;
 
     use serde_json::{Value, json};
     use std::cell::Cell;
@@ -57,7 +59,10 @@ mod tests {
     }
 
     fn copy_of(store: &MemoryTrailStore) -> MemoryTrailStore {
-        MemoryTrailStore::from_parts(store.artifacts(), store.read_all().unwrap())
+        MemoryTrailStore::from_parts(
+            store.read_spec_artifacts().unwrap(),
+            store.read_all().unwrap(),
+        )
     }
 
     fn reopen(store: MemoryTrailStore) -> Result<Eng, EngineError> {
@@ -203,7 +208,8 @@ mod tests {
         for idx in multi.into_iter().flatten() {
             let mut entries = store.read_all().unwrap();
             entries[idx].at_ms += 1;
-            let tampered = MemoryTrailStore::from_parts(store.artifacts(), entries);
+            let tampered =
+                MemoryTrailStore::from_parts(store.read_spec_artifacts().unwrap(), entries);
             for err in [replay_error(&tampered), reopen_error(&tampered)] {
                 assert!(
                     matches!(&err, ReplayError::InconsistentBatchTimestamp { batch_id }
@@ -223,13 +229,14 @@ mod tests {
         let multi = groups.iter().find(|b| b.len() > 1).unwrap();
         let mut entries = store.read_all().unwrap();
         entries[multi[1]].at_ms += 1;
-        let skewed = MemoryTrailStore::from_parts(store.artifacts(), entries);
+        let skewed = MemoryTrailStore::from_parts(store.read_spec_artifacts().unwrap(), entries);
         let mut entries = skewed.read_all().unwrap();
         let last = entries.len() - 1;
 
         let mut malformed_entries = entries.clone();
         malformed_entries[last].kind = String::from("not-a-fact");
-        let malformed = MemoryTrailStore::from_parts(skewed.artifacts(), malformed_entries);
+        let malformed =
+            MemoryTrailStore::from_parts(skewed.read_spec_artifacts().unwrap(), malformed_entries);
         for err in [replay_error(&malformed), reopen_error(&malformed)] {
             assert!(matches!(err, ReplayError::InvalidTrailEntry(_)), "{err:?}");
         }
@@ -237,7 +244,7 @@ mod tests {
         entries[last]
             .batch_id
             .clone_from(&store.entries()[0].batch_id);
-        let split = MemoryTrailStore::from_parts(skewed.artifacts(), entries);
+        let split = MemoryTrailStore::from_parts(skewed.read_spec_artifacts().unwrap(), entries);
         for err in [replay_error(&split), reopen_error(&split)] {
             assert!(matches!(err, ReplayError::SplitBatch { .. }), "{err:?}");
         }
@@ -281,7 +288,7 @@ mod tests {
             .unwrap();
         let ids: Vec<String> = batches(w.eng.store())
             .iter()
-            .map(|b| w.eng.store().read_all().unwrap()[b[0]].batch_id.clone())
+            .map(|b| w.eng.store().entries()[b[0]].batch_id.clone())
             .collect();
         let want: Vec<String> = (1..=ids.len()).map(|n| format!("b-{n:06}")).collect();
         assert_eq!(ids, want);

@@ -4,7 +4,6 @@ include!("common/mod.rs");
 
 mod tests {
     use super::MemoryTrailStore;
-    use super::TrailStore;
     use serde_json::{Value, json};
     use telar_core::case::{CasePhase, DebtSubject, Engine, replay_from_store};
     use telar_core::protocol::{
@@ -12,6 +11,7 @@ mod tests {
         StateName, StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::SeatId;
+    use telar_core::trail::TrailStore;
     use telar_core::trail::{StoredEntry, StoredProvenance, StoredSpecArtifact};
     use telar_core::world::{Clock, NoEvaluators, TimestampMs};
 
@@ -108,7 +108,10 @@ mod tests {
     }
 
     fn clone_store(store: &MemoryTrailStore) -> MemoryTrailStore {
-        MemoryTrailStore::from_parts(store.artifacts(), store.read_all().unwrap())
+        MemoryTrailStore::from_parts(
+            store.read_spec_artifacts().unwrap(),
+            store.read_all().unwrap(),
+        )
     }
 
     fn reopen(store: &MemoryTrailStore, at_ms: i64) -> Engine<MemoryTrailStore, FixedClock> {

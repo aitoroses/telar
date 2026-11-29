@@ -12,6 +12,8 @@ mod tests {
         StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::SeatBinding;
+    use telar_core::trail::{StoredEntry, TrailStore};
+    use telar_core::world::TimestampMs;
     use telar_core::world::{CheckEvaluator, Evaluation, EvaluatorError, ManualClock};
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"t7a-computed","governedBy":"ops","schemas":{"cmp-args":{"kind":"struct","fields":{"left":{"schema":{"kind":"number"}},"right":{"schema":{"kind":"number"}}}},"pos-args":{"kind":"struct","fields":{"left":{"schema":{"kind":"number","min":0}},"right":{"schema":{"kind":"number"}}}},"ci-args":{"kind":"struct","fields":{"tag":{"schema":{"kind":"string","nonEmpty":true}}}},"data":{"kind":"struct","fields":{"score":{"schema":{"kind":"number"}},"limit":{"schema":{"kind":"number"}},"tag":{"schema":{"kind":"string","nonEmpty":true}},"missing":{"schema":{"kind":"number"},"optional":true}}},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{"cmp.gt":{"input":"cmp-args","evaluator":"telar.std/compare/1"},"cmp.pos":{"input":"pos-args","evaluator":"telar.std/compare/1"},"guild.gt":{"input":"cmp-args","evaluator":"guild.gt"},"guild.alias":{"input":"cmp-args","evaluator":"guild.gt"},"world.ci":{"input":"ci-args"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["waiting","left","right"],"start":"waiting","final":["left","right"],"data":"data","openData":"data","children":[],"steps":[STEPS]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;

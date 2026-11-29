@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::{Entry, StoredEntry, StoredSpecArtifact, TrailStore};
+    use telar_core::world::TimestampMs;
 
     use serde_json::{Value, json};
     use telar_core::case::{CasePhase, DebtSubject::State, Engine, EngineError, replay_from_store};
@@ -365,7 +367,9 @@ mod tests {
         let store = fixture_store(include_str!(
             "fixtures/t8a-pre-legacy-shared-bound-trail.json"
         ));
-        let pinned = CasesSpec::from_canonical_json(&store.artifacts()[0].canonical_json).unwrap();
+        let pinned =
+            CasesSpec::from_canonical_json(&store.read_spec_artifacts().unwrap()[0].canonical_json)
+                .unwrap();
         let mut fresh = parse_strict_json(pinned.canonical_cases_json()).unwrap();
         fresh["roster"] = json!({ "seating": {}, "caps": {}, "grants": {} });
         let errs = admit_val(&fresh).unwrap_err();
@@ -411,11 +415,14 @@ mod tests {
             include_str!("fixtures/t8a-pre-legacy-nonowner-trail.json"),
         ] {
             let store = fixture_store(raw);
-            CasesSpec::from_canonical_json(&store.artifacts()[0].canonical_json).unwrap();
+            CasesSpec::from_canonical_json(&store.read_spec_artifacts().unwrap()[0].canonical_json)
+                .unwrap();
             replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
         }
         let store = fixture_store(include_str!("fixtures/t8a-pre-legacy-nonowner-trail.json"));
-        let pinned = CasesSpec::from_canonical_json(&store.artifacts()[0].canonical_json).unwrap();
+        let pinned =
+            CasesSpec::from_canonical_json(&store.read_spec_artifacts().unwrap()[0].canonical_json)
+                .unwrap();
         let mut fresh = parse_strict_json(pinned.canonical_cases_json()).unwrap();
         fresh["roster"] = json!({ "seating": {}, "caps": {}, "grants": {} });
         let errs = admit_val(&fresh).unwrap_err();

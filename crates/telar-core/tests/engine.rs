@@ -7,6 +7,8 @@ mod tests {
         CheckId, DataMap, InstallationSpec, ProtocolName, StoredInstallationSpec,
         ValidatorRegistry, parse_exact_json,
     };
+    use telar_core::trail::TrailStore;
+    use telar_core::world::TimestampMs;
     use telar_core::world::{ManualClock, NoEvaluators};
 
     const GATED_SPEC_JSON: &str =

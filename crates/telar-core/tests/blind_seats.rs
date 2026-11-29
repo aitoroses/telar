@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::{Entry, StoredEntry, StoredSpecArtifact, TrailStore};
+    use telar_core::world::TimestampMs;
     include!("common/fixture.rs");
 
     use telar_core::case::{

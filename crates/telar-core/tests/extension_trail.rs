@@ -4,63 +4,17 @@ mod tests {
     use std::collections::BTreeMap;
     use telar_core::case::{Engine, EngineError, ReplayError, replay_from_store};
     use telar_core::protocol::{
-        CasesHash, InstallationSpec, JsonInteger, Namespace, NamespacedName, ValidatorRegistry,
+        InstallationSpec, JsonInteger, Namespace, NamespacedName, ValidatorRegistry,
         parse_exact_json,
     };
     use telar_core::trail::{
-        Entry, ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, Fact,
-        InputDigest, Seq, StepIndex, StoreError, StoredEntry, StoredProvenance, StoredSpecArtifact,
-        TrailError, TrailStore,
+        ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, Fact, InputDigest,
+        MemoryTrailStore, Seq, StepIndex, StoredEntry, StoredProvenance, TrailError,
     };
     use telar_core::world::{AllowedCommand, ManualClock, NoEvaluators, TimestampMs};
 
     const GATED_SPEC_JSON: &str =
         include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
-
-    #[derive(Default)]
-    struct MemStore(Vec<StoredSpecArtifact>, Vec<StoredEntry>);
-
-    impl TrailStore for MemStore {
-        fn put_spec_artifact(
-            &mut self,
-            cases_hash: &CasesHash,
-            canonical_cases_json: &str,
-            stored_at: TimestampMs,
-        ) -> Result<(), StoreError> {
-            self.0.push(StoredSpecArtifact {
-                cases_hash: cases_hash.as_str().to_owned(),
-                canonical_json: canonical_cases_json.to_owned(),
-                stored_at_ms: stored_at.as_i64(),
-            });
-            Ok(())
-        }
-        fn read_spec_artifacts(&self) -> Result<Vec<StoredSpecArtifact>, StoreError> {
-            Ok(self.0.clone())
-        }
-        fn append_batch(&mut self, entries: &[Entry]) -> Result<Vec<Seq>, StoreError> {
-            entries
-                .iter()
-                .map(|entry| {
-                    let seq = u64::try_from(self.1.len()).map_or(0, |n| n.saturating_add(1));
-                    let mut stored = entry.to_stored();
-                    stored.seq = Some(seq);
-                    self.1.push(stored);
-                    Ok(Seq::new(seq).unwrap())
-                })
-                .collect()
-        }
-        fn read_all(&self) -> Result<Vec<StoredEntry>, StoreError> {
-            Ok(self.1.clone())
-        }
-        fn read_since(&self, after: Seq) -> Result<Vec<StoredEntry>, StoreError> {
-            Ok(self
-                .1
-                .iter()
-                .filter(|e| e.seq > Some(after.as_u64()))
-                .cloned()
-                .collect())
-        }
-    }
 
     fn sample_observation(step: u64) -> ExtensionObservation {
         let point = ExtensionPoint::parse("input:guild.config-check").unwrap();
@@ -199,7 +153,7 @@ mod tests {
         let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
         let mut engine = Engine::new(
             spec,
-            MemStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), None),

@@ -28,11 +28,6 @@ impl MemoryTrailStore {
     pub fn entries(&self) -> &[StoredEntry] {
         &self.entries
     }
-
-    #[must_use]
-    pub fn artifacts(&self) -> Vec<StoredSpecArtifact> {
-        self.artifacts.values().cloned().collect()
-    }
 }
 
 impl TrailStore for MemoryTrailStore {
