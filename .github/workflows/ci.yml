@@ -46,3 +46,37 @@ jobs:
         with:
           key: ${{ matrix.recipe }}
       - run: just ${{ matrix.recipe }}
+
+  score-example:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - id: rustup
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu
+          key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
+      - if: steps.rustup.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: score-example
+      - run: cargo build --locked --release --bin telar
+      - name: Run examples/score from an isolated directory
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/score-dist/bin"
+          consumer="$RUNNER_TEMP/score-consumer"
+          rm -rf "$dist" "$consumer"
+          mkdir -p "$dist" "$consumer"
+          cp target/release/telar "$dist/telar"
+          cp -R examples/score/. "$consumer/"
+          cd "$consumer"
+          PATH="$dist:$PATH" telar scenario run scenarios/*.scenario.json
+          PATH="$dist:$PATH" telar apply --trail trail.sqlite --spec spec.json inputs.json
+          PATH="$dist:$PATH" telar scenario replay trail.sqlite

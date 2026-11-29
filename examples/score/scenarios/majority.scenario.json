@@ -1,0 +1,101 @@
+{
+  "format": "telar.scenario/1",
+  "id": "score/majority-and-send",
+  "title": "score plugin evaluates majority check and gates send hook",
+  "spec": "../spec.json",
+  "steps": [
+    {
+      "input": {
+        "kind": "open",
+        "protocol": "review",
+        "data": { "scores": [2, 3, 8], "threshold": 5 },
+        "as": "low"
+      }
+    },
+    {
+      "input": {
+        "kind": "open",
+        "protocol": "review",
+        "data": { "scores": [6, 8, 3], "threshold": 5 },
+        "as": "high"
+      }
+    },
+    {
+      "input": {
+        "kind": "bind-seat",
+        "role": "judge",
+        "binding": "all",
+        "as": "judge"
+      }
+    },
+    {
+      "input": {
+        "kind": "bind-seat",
+        "role": "clerk",
+        "binding": "all",
+        "as": "clerk"
+      }
+    },
+    {
+      "input": {
+        "kind": "message",
+        "case": "$high",
+        "seat": "$clerk",
+        "toRole": "judge",
+        "messageKind": "notice",
+        "payload": { "text": "FORBIDDEN leak" }
+      },
+      "expect": {
+        "trail": {
+          "scope": "step",
+          "contains": [
+            { "kind": "extension-observed", "point": "hook:score.send" },
+            { "kind": "message-withheld", "seat_id": "$judge", "reason": "forbidden token in message" }
+          ],
+          "absent": [{ "kind": "message-delivered" }]
+        }
+      }
+    },
+    {
+      "input": {
+        "kind": "message",
+        "case": "$high",
+        "seat": "$clerk",
+        "toRole": "judge",
+        "messageKind": "notice",
+        "payload": { "text": "scores ready" }
+      },
+      "expect": {
+        "trail": {
+          "scope": "step",
+          "contains": [
+            { "kind": "extension-observed", "point": "hook:score.send" },
+            { "kind": "message-delivered", "seat_id": "$judge" }
+          ]
+        }
+      }
+    },
+    {
+      "input": {
+        "kind": "answer",
+        "case": "$low",
+        "seat": "$judge",
+        "payload": { "note": "insufficient" }
+      },
+      "expect": {
+        "result": { "ok": false, "code": "UNSATISFIED_NEED" }
+      }
+    },
+    {
+      "input": {
+        "kind": "answer",
+        "case": "$high",
+        "seat": "$judge",
+        "payload": { "note": "approved" }
+      },
+      "expect": {
+        "states": { "$high": "decided" }
+      }
+    }
+  ]
+}

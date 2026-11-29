@@ -1,0 +1,122 @@
+{
+  "format": "telar.spec/1",
+  "name": "score-example",
+  "governedBy": "ops",
+  "hooks": {
+    "send": "score.send"
+  },
+  "schemas": {
+    "review": {
+      "kind": "struct",
+      "fields": {
+        "scores": {
+          "schema": {
+            "kind": "array",
+            "item": {
+              "kind": "number",
+              "integer": true
+            }
+          }
+        },
+        "threshold": {
+          "schema": {
+            "kind": "number",
+            "integer": true
+          }
+        }
+      }
+    },
+    "decision": {
+      "kind": "struct",
+      "fields": {
+        "note": {
+          "schema": {
+            "kind": "string",
+            "nonEmpty": true
+          }
+        }
+      }
+    },
+    "notice": {
+      "kind": "struct",
+      "fields": {
+        "text": {
+          "schema": {
+            "kind": "string",
+            "nonEmpty": true
+          }
+        }
+      }
+    }
+  },
+  "classes": {
+    "ops": {
+      "authorizedRoles": ["judge"],
+      "requires": [],
+      "admitsImpossible": false
+    }
+  },
+  "roles": {
+    "judge": {
+      "view": "all"
+    },
+    "clerk": {
+      "view": "all"
+    }
+  },
+  "checks": {
+    "score.majority": {
+      "input": "review",
+      "evaluator": "score.majority"
+    }
+  },
+  "actions": {},
+  "messages": {
+    "notice": {
+      "payload": "notice",
+      "template": "{{text}}",
+      "ack": {
+        "kind": "none"
+      }
+    }
+  },
+  "root": "review",
+  "protocols": {
+    "review": {
+      "states": ["open", "decided"],
+      "start": "open",
+      "final": ["decided"],
+      "data": "review",
+      "openData": "review",
+      "children": [],
+      "steps": [
+        {
+          "name": "decide",
+          "from": "open",
+          "to": "decided",
+          "needs": [
+            {
+              "kind": "answer",
+              "roles": ["judge"],
+              "shape": "decision"
+            },
+            {
+              "kind": "check",
+              "check": "score.majority",
+              "args": {
+                "scores": { "$field": "scores" },
+                "threshold": { "$field": "threshold" }
+              }
+            }
+          ],
+          "then": []
+        }
+      ]
+    }
+  },
+  "roster": {
+    "seating": {},
+    "caps": {},
+    "grants": {}
+  }
+}

@@ -1,0 +1,31 @@
+[
+  {
+    "kind": "open",
+    "protocol": "review",
+    "data": { "scores": [6, 8, 3], "threshold": 5 }
+  },
+  {
+    "kind": "bind-seat",
+    "role": "judge",
+    "binding": "all"
+  },
+  {
+    "kind": "bind-seat",
+    "role": "clerk",
+    "binding": "all"
+  },
+  {
+    "kind": "message",
+    "case": "c-000001",
+    "seat": "s-000002",
+    "toRole": "judge",
+    "messageKind": "notice",
+    "payload": { "text": "scores ready" }
+  },
+  {
+    "kind": "answer",
+    "case": "c-000001",
+    "seat": "s-000001",
+    "payload": { "note": "approved by majority" }
+  }
+]

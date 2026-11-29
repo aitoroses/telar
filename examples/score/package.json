@@ -1,0 +1,14 @@
+{
+  "name": "telar-example-score",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/score.ts --bundle --format=esm --target=es2020 --minify-whitespace --minify-syntax --outfile=score.js"
+  },
+  "dependencies": {
+    "effect": "^3.15.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

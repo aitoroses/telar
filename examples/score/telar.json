@@ -1,0 +1,8 @@
+{
+  "format": "telar.installation/1",
+  "installation": {
+    "namespace": "score",
+    "module": "score.js",
+    "sha256": "a98a67bfdb0175a2ec75b20bf347672aeddc75c86089bc91e51120db0633cbbc"
+  }
+}
