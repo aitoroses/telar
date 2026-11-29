@@ -8,6 +8,7 @@ mod engine;
 mod engine_ops;
 mod queries;
 mod reducer;
+mod rule_version;
 mod steps;
 
 pub use self::answer::{AdmittedAnswer, answer_instructions, answer_instructions_for_variant};
@@ -26,6 +27,7 @@ use self::effects::PendingEffect;
 use self::engine::NextCounters;
 use self::queries::{compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use self::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
+use self::rule_version::batch_version;
 use self::steps::apply_step_taken_t5a;
 use crate::protocol::{
     ArgValue, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, ClassName,
@@ -325,6 +327,10 @@ pub enum ReplayError {
     IncompleteBatchPendingDelivery { batch_id: String, case_id: String },
     #[error("batch {batch_id} has entries recorded at different times")]
     InconsistentBatchTimestamp { batch_id: String },
+    #[error("case-opened {case_id} records markers {markers}, which no rule version writes")]
+    UnwrittenOpenMarkers { case_id: String, markers: String },
+    #[error("batch {batch_id} opens cases under more than one rule version")]
+    MixedOpenMarkers { batch_id: String },
     #[error("batch {batch_id} omits a due ack-missed")]
     MissingDueMiss { batch_id: String },
     #[error("batch {batch_id} omits or alters the effect of a miss")]
@@ -1276,7 +1282,12 @@ pub(super) fn replay_entries(
     let mut counters = NextCounters::FIRST;
     for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
         verify_batch_timestamp(batch)?;
-        let restaged = restage_batch((&reducer, &counters), batch, (validators, &mut plugins))?;
+        let version = batch_version(reducer.artifacts(), batch)?;
+        let restaged = restage_batch(
+            (&reducer, &counters, version),
+            batch,
+            (validators, &mut plugins),
+        )?;
         for entry in batch {
             counters.observe(entry);
         }

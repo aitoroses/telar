@@ -6,14 +6,15 @@ use super::effects::{
     OpenDataProblem, admit_external_open_data, authorize_seat, resolve_effective_bounds,
 };
 use super::queries::role_view;
+use super::rule_version::{RuleVersion, recorded_open};
 use super::steps::{
     NeedInputs, apply_bound_limit, apply_bound_resolved, apply_child_ended, apply_data_recorded,
     select_message_step, step_bound_blocked, verify_child_effect_open, verify_step_effect_message,
 };
 use super::{
     AnswerEvidence, BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase,
-    CaseRecord, CaseSnapshot, CaseTable, DeliveryRule, OpenRules, ReplayError, TrackedRule,
-    join_display, proto_for, require_pinned_case,
+    CaseRecord, CaseSnapshot, CaseTable, DeliveryRule, OpenRules, ReplayError, join_display,
+    proto_for, require_pinned_case,
 };
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ExactJson, FactId, JsonInteger, MessageKindName,
@@ -111,46 +112,23 @@ fn open_rules(
     proto: &ProtocolSpec,
     fact: &Fact,
 ) -> Result<OpenRules, ReplayError> {
-    let Fact::CaseOpened {
-        case_id,
-        links_bounds,
-        tracks_delivery,
-        send_origin,
-        blind_case_bound,
-        ..
-    } = fact
-    else {
+    let Some(open) = recorded_open(fact) else {
         return Ok((BoundRule::PreT8a, DeliveryRule::PreT6a, BTreeSet::new()));
     };
-    let bound_rule = match (*links_bounds, proto.links_bounds()) {
-        (true, true) => BoundRule::Linked,
-        (false, _) => BoundRule::PreT8a,
-        (true, false) => {
-            return Err(ReplayError::InvalidBound {
-                case_id: case_id.as_str().to_owned(),
-                reason: String::from("links_bounds on a protocol without linked bounds"),
-            });
-        }
-    };
-    let refuse = |reason: &str| ReplayError::InvalidDelivery {
-        case_id: case_id.as_str().to_owned(),
-        reason: reason.to_owned(),
-    };
-    let delivery_rule = match (*tracks_delivery, *send_origin, spec.hooks().send.is_some()) {
-        (true, false, _) => DeliveryRule::Tracked(TrackedRule::PRE_ORIGIN),
-        (true, true, _) => DeliveryRule::Tracked(TrackedRule::SEND_ORIGIN),
-        (false, false, false) => DeliveryRule::PreT6a,
-        (false, false, true) => {
-            return Err(refuse("a case pinning hooks.send must track delivery"));
-        }
-        (false, true, _) => return Err(refuse("send_origin requires tracks_delivery")),
-    };
-    let case_bound_roles = if *blind_case_bound {
+    let version = RuleVersion::read(&open, proto)?;
+    let delivery_rule = version.delivery_rule();
+    if delivery_rule == DeliveryRule::PreT6a && spec.hooks().send.is_some() {
+        return Err(ReplayError::InvalidDelivery {
+            case_id: open.case_id.as_str().to_owned(),
+            reason: String::from("a case pinning hooks.send must track delivery"),
+        });
+    }
+    let case_bound_roles = if version.binds_blind_cases() {
         blind_roles(spec, proto)
     } else {
         BTreeSet::new()
     };
-    Ok((bound_rule, delivery_rule, case_bound_roles))
+    Ok((version.bound_rule(proto), delivery_rule, case_bound_roles))
 }
 
 fn blind_roles(spec: &CasesSpec, proto: &ProtocolSpec) -> BTreeSet<RoleName> {
