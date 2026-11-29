@@ -56,6 +56,7 @@ mod tests {
     const START: i64 = 100;
     const WITHIN: i64 = 10;
     const LATE: i64 = 110;
+    const LATE_SEAT: &str = "s-000004";
     const MISSES: usize = 2;
 
     type Eng = Engine<TestStore, ManualClock>;
@@ -212,7 +213,7 @@ mod tests {
         }
     }
 
-    struct SendPolicy(Rc<Cell<i64>>, Hooked);
+    struct SendPolicy(Rc<Cell<i64>>, Hooked, Profile);
 
     impl SendGate for SendPolicy {
         fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
@@ -224,8 +225,9 @@ mod tests {
             };
             self.1.borrow_mut().push((message.clone(), origin.clone()));
             let odd = message.as_str().ends_with(['1', '3', '5', '7', '9']);
+            let late_seat = self.2 == Profile::Base || input.seat.id.as_str() == LATE_SEAT;
             let direct = matches!(origin, Some(SendOrigin::Seat { .. }));
-            if !direct && (!odd || self.0.get() > LATE) {
+            if !direct && (!odd || !late_seat || self.0.get() > LATE) {
                 return Ok(SendVerdict::Allow);
             }
             let reason = NonEmptyString::new("odd message").map_err(|err| GateError::Failed {
@@ -296,7 +298,7 @@ mod tests {
         let now = Rc::new(Cell::new(START));
         let clock = ManualClock::new(TimestampMs::new(START));
         let hooked = Hooked::default();
-        let gate = SendPolicy(Rc::clone(&now), Rc::clone(&hooked));
+        let gate = SendPolicy(Rc::clone(&now), Rc::clone(&hooked), profile);
         let mut eng = Engine::new(
             spec,
             TestStore::default(),
@@ -436,7 +438,9 @@ mod tests {
         out.extend((sent && unbound && ledger.len() > 1).then_some(Op::Bind));
         for (j, msg) in ledger.iter().enumerate() {
             match msg.ack {
-                Ack::Read if msg.open() => out.push(Op::Receipt(j, Receipt::Read)),
+                Ack::Read if msg.open() || msg.hold == Hold::Withheld => {
+                    out.push(Op::Receipt(j, Receipt::Read));
+                }
                 Ack::Answer => out.extend([
                     Op::Receipt(j, Receipt::Ack),
                     Op::Receipt(j, Receipt::Stranger),
@@ -525,14 +529,23 @@ mod tests {
         direct: bool,
         at: i64,
         held: BTreeSet<SeatId>,
+        hold: Hold,
         misses: Vec<(u32, i64)>,
         met: Option<usize>,
     }
 
     type Digest = (CaseId, Ack, BTreeSet<SeatId>, usize, Option<i64>);
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Hold {
+        Owed,
+        Withheld,
+        Reopened(i64),
+    }
+
     enum Event {
         Delivered(SeatId),
+        Withheld,
         Missed(u32),
         Read,
         Acked,
@@ -552,13 +565,19 @@ mod tests {
                 direct,
                 at,
                 held: BTreeSet::new(),
+                hold: Hold::Owed,
                 misses: Vec::new(),
                 met: None,
             }
         }
 
         fn base(&self) -> i64 {
-            self.misses.last().map_or(self.at, |m| m.1)
+            let miss = self.misses.last().map(|m| m.1);
+            let opened = match self.hold {
+                Hold::Reopened(at) => Some(at),
+                Hold::Owed | Hold::Withheld => None,
+            };
+            miss.into_iter().chain(opened).max().unwrap_or(self.at)
         }
 
         fn deadline(&self) -> i64 {
@@ -566,7 +585,7 @@ mod tests {
         }
 
         fn open(&self) -> bool {
-            self.met.is_none() && self.misses.len() < MISSES
+            self.met.is_none() && self.misses.len() < MISSES && self.hold != Hold::Withheld
         }
 
         fn due(&self, now: i64) -> bool {
@@ -585,11 +604,25 @@ mod tests {
         fn apply(&mut self, event: Event, at: i64) {
             let meets = |ack| ack == self.ack && self.open();
             match event {
-                Event::Delivered(seat) => drop(self.held.insert(seat)),
+                Event::Delivered(seat) => self.deliver(seat, at),
+                Event::Withheld => self.withhold(),
                 Event::Missed(attempt) => self.misses.push((attempt, at)),
                 Event::Read if meets(Ack::Read) => self.met = Some(self.misses.len()),
                 Event::Acked if meets(Ack::Answer) => self.met = Some(self.misses.len()),
                 Event::Read | Event::Acked => {}
+            }
+        }
+
+        fn deliver(&mut self, seat: SeatId, at: i64) {
+            if self.hold == Hold::Withheld {
+                self.hold = Hold::Reopened(at);
+            }
+            self.held.insert(seat);
+        }
+
+        fn withhold(&mut self) {
+            if self.held.is_empty() && self.open() {
+                self.hold = Hold::Withheld;
             }
         }
 
@@ -608,6 +641,9 @@ mod tests {
     fn event(fact: &Fact) -> Option<(&FactId, Event)> {
         if let Fact::MessageDelivered(d) = fact {
             return Some((d.message(), Event::Delivered(d.seat_id().clone())));
+        }
+        if let Fact::MessageWithheld { message, .. } = fact {
+            return Some((message, Event::Withheld));
         }
         if let Fact::AckMissed {
             message, attempt, ..

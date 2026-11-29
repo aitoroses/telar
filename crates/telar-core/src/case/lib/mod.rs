@@ -861,7 +861,7 @@ fn apply_fact_to_table(
         }
         Fact::ExtensionObserved(obs) => apply_hook_observed(table, obs),
         Fact::MessageDelivered(_) | Fact::MessageWithheld { .. } => {
-            apply_delivery_fact(table, spec, fact)
+            apply_delivery_fact(table, spec, at, fact)
         }
         Fact::AckMissed { .. } => apply_ack_missed(table, artifacts, (spec, seams.0), at, fact),
         Fact::AckMissOpenRefused { .. } => apply_miss_open_refused(table, fact),

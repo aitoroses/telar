@@ -22,7 +22,7 @@
     },
     {
       "input": {"kind": "clock", "advanceMs": 1001},
-      "expect": {"trail": {"scope": "all", "absent": [{"kind": "message-read"}], "counts": [{"match": {"kind": "ack-missed", "action": "redeliver"}, "equals": 1}]}}
+      "expect": {"trail": {"scope": "all", "absent": [{"kind": "message-read"}], "counts": [{"match": {"kind": "ack-missed"}, "equals": 0}, {"match": {"kind": "message-withheld"}, "equals": 1}]}}
     }
   ]
 }

@@ -210,13 +210,14 @@ mod tests {
             .open_case(&ProtocolName::new("work").unwrap(), data("head", "w"))
             .unwrap()
             .case_id;
-        let mut bound = ["writer", "lead"].into_iter().take(seats).map(|role| {
+        let roles = ["writer", "lead", "lead"].into_iter().take(seats);
+        let mut bound = roles.map(|role| {
             let role = RoleName::new(role).unwrap();
             eng.bind_seat(role, SeatBinding::All).unwrap().seat_id
         });
         let writer = bound.next().unwrap();
         let lead = bound.next().unwrap_or_else(|| SeatId::from_counter(2));
-        drop(bound);
+        bound.for_each(drop);
         World {
             eng,
             plugin,
@@ -592,7 +593,7 @@ mod tests {
 
     #[test]
     fn withheld_seat_refused_until_redelivery_delivers() {
-        let mut w = world(&[false], 2);
+        let mut w = world(&[false], 3);
         let m = w.message("brief");
         let stored = w.eng.store().entries.len();
         assert_eq!(w.read(&m).unwrap_err().code(), "MESSAGE_NOT_DELIVERED");
@@ -601,7 +602,8 @@ mod tests {
             stored,
             "a refusal appends nothing"
         );
-        assert_eq!(kinds(&w.tick(1101)), MISS);
+        let redelivered = [&MISS[..], &MISS[2..]].concat();
+        assert_eq!(kinds(&w.tick(1101)), redelivered);
         assert_eq!(kinds(&w.read(&m).unwrap()), ["message-read"]);
         w.replays();
     }
@@ -1655,7 +1657,7 @@ mod tests {
 
     #[test]
     fn wrong_role_invalid_ack_payload_returns_invalid_answer_shape_before_wrong_role() {
-        let mut w = world(&[false], 2);
+        let mut w = world(&[false], 3);
         let subject = DebtSubject::Message(w.message("ask"));
         let (writer, lead) = (w.writer.clone(), w.lead.clone());
         let code = |w: &World, seat: &SeatId, tag: &str| {
@@ -1720,23 +1722,18 @@ mod tests {
 
     #[test]
     fn withheld_attempt1_redelivered_and_acked_in_same_batch() {
-        let mut w = world(&[false], 2);
+        let mut w = world(&[false], 3);
         let ask = w.message("ask");
         refused(&mut w, "MESSAGE_NOT_DELIVERED", |w| {
             lead_ack(w, &ask).unwrap_err()
         });
         w.eng.clock_mut().set(TimestampMs::new(1101));
         let acked = lead_ack(&mut w, &ask).unwrap();
-        let want = [
-            "ack-missed",
-            "extension-observed",
-            "message-delivered",
-            "message-acked",
-        ];
+        let want = [&MISS[1..], &MISS[2..], &["message-acked"]].concat();
         assert_eq!(kinds(&acked), want);
         assert!(matches!(acked[2].fact(), Fact::MessageDelivered(d) if d.attempt().get() == 2));
         silent_after(w.replays());
-        let mut held = world(&[false, false], 2);
+        let mut held = world(&[false, true, false], 3);
         let ask = held.message("ask");
         held.eng.clock_mut().set(TimestampMs::new(1101));
         refused(&mut held, "MESSAGE_NOT_DELIVERED", |w| {

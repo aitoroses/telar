@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 pub(in crate::case) enum AckStatus {
     None,
     Open,
+    Withheld,
     Met,
     Exhausted,
 }
@@ -303,6 +304,7 @@ fn extract_delivery_parts(fact: &Fact) -> Option<DeliveryParts<'_>> {
 pub(super) fn apply_delivery_fact(
     table: &mut CaseTable,
     spec: &CasesSpec,
+    at: TimestampMs,
     fact: &Fact,
 ) -> Result<(), ReplayError> {
     let Some((case_id, message, seat_id, attempt, expected_verdict)) = extract_delivery_parts(fact)
@@ -335,8 +337,15 @@ pub(super) fn apply_delivery_fact(
         if matches!(fact, Fact::MessageDelivered(_)) {
             msg.withheld_seats.remove(seat_id);
             msg.delivered_seats.insert(seat_id.clone());
+            if msg.ack_status == AckStatus::Withheld {
+                (msg.ack_status, msg.deadline_base_at) = (AckStatus::Open, at);
+            }
         } else {
             msg.withheld_seats.insert(seat_id.clone());
+            let settles = rec.delivery_rule == DeliveryRule::Tracked(HookArgs::WithOrigin);
+            if settles && msg.ack_status == AckStatus::Open && msg.delivered_seats.is_empty() {
+                msg.ack_status = AckStatus::Withheld;
+            }
         }
     }
     Ok(())
