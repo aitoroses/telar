@@ -1,0 +1,36 @@
+{
+  "format": "telar.scenario/1",
+  "id": "t9a/ack-answer-closed",
+  "title": "An answer ack is payable after its case has closed",
+  "spec": "t9a-ack.spec.json",
+  "steps": [
+    {"input": {"kind": "open", "protocol": "work", "data": {}, "as": "c"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "writer", "as": "w"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "labels": {"model": "m-1"}, "as": "l"}},
+    {
+      "input": {"kind": "answer", "case": "$c", "seat": "$w", "payload": {}},
+      "bind": {"m1": {"kind": "message", "messageKind": "ask"}},
+      "expect": {
+        "phases": {"$c": "closed"},
+        "debts": {"$c": {"lead": {"message": "$m1", "shape": "ack"}}},
+        "seatDebts": {"$l": [{"case": "$c", "shape": "ack"}]}
+      }
+    },
+    {
+      "input": {"kind": "answer", "case": "$c", "seat": "$l", "message": "$m1", "payload": {"_tag": "WillDo"}},
+      "expect": {
+        "phases": {"$c": "closed"},
+        "debts": {"$c": {}},
+        "trail": {"sequence": [{"kind": "message-acked", "message": "$m1", "seat_id": "$l", "role": "lead"}]}
+      }
+    },
+    {
+      "input": {"kind": "clock", "advanceMs": 10000},
+      "expect": {"trail": {"contains": [{"kind": "clock-advanced"}], "absent": [{"kind": "ack-missed"}]}}
+    },
+    {
+      "input": {"kind": "answer", "case": "$c", "seat": "$l", "message": "$m1", "payload": {"_tag": "WillDo"}},
+      "expect": {"result": {"ok": false, "code": "DEBT_NOT_OPEN"}}
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "format": "telar.scenario/1",
+  "id": "t9a/ack-withheld-read",
+  "title": "A seat whose delivery was withheld cannot read, and a seat of another role cannot read at all",
+  "spec": "t9a-ack.spec.json",
+  "steps": [
+    {"input": {"kind": "open", "protocol": "work", "data": {}, "as": "c"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "writer", "as": "w"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {
+      "input": {"kind": "message", "case": "$c", "seat": "$w", "toRole": "lead", "messageKind": "brief", "payload": {"text": "secret plan"}},
+      "bind": {"m1": {"kind": "message", "messageKind": "brief"}},
+      "expect": {"trail": {"contains": [{"kind": "message-withheld", "message": "$m1", "seat_id": "$l"}], "absent": [{"kind": "message-delivered"}]}}
+    },
+    {
+      "input": {"kind": "read", "seat": "$w", "message": "$m1"},
+      "expect": {"result": {"ok": false, "code": "WRONG_ROLE"}}
+    },
+    {
+      "input": {"kind": "read", "seat": "$l", "message": "$m1"},
+      "expect": {"result": {"ok": false, "code": "MESSAGE_NOT_DELIVERED"}}
+    },
+    {
+      "input": {"kind": "clock", "advanceMs": 1001},
+      "expect": {"trail": {"scope": "all", "absent": [{"kind": "message-read"}], "counts": [{"match": {"kind": "ack-missed", "action": "redeliver"}, "equals": 1}]}}
+    }
+  ]
+}

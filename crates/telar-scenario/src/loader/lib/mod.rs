@@ -3,9 +3,10 @@ mod types;
 
 pub use self::types::{
     AwaitedCheckExpect, CountExpect, DebtExpect, FieldProblemExpect, InstructionFieldExpect,
-    InstructionsExpect, LoadedScenario, ResultExpect, ScenarioInput, ScenarioSeatBinding,
-    ScenarioStep, ScenarioWorld, ScriptedSeatReply, SeatDebtExpect, StepBind, StepExpect,
-    TrailExpect, TrailScope, UnsupportedNotice, ValidationIssue, ViewExpect, WorldExpect,
+    InstructionsExpect, LoadedScenario, ResultExpect, RoleDebts, ScenarioInput,
+    ScenarioSeatBinding, ScenarioStep, ScenarioWorld, ScriptedSeatReply, SeatDebtExpect, StepBind,
+    StepExpect, TrailExpect, TrailScope, UnsupportedNotice, ValidationIssue, ViewExpect,
+    WorldExpect,
 };
 
 use self::steps::{extract_data_map, join, parse_steps};
@@ -370,7 +371,7 @@ fn parse_seat_reply(
         s.to_owned()
     });
     let on_shape = obj.get("onShape").and_then(ExactJson::as_str).map(|s| {
-        let valid = s == "bound-resolution"
+        let valid = matches!(s, "bound-resolution" | "ack")
             || SchemaName::new(s)
                 .is_ok_and(|sn| spec.is_none_or(|sp| sp.cases().schemas().contains_key(&sn)));
         if !valid {

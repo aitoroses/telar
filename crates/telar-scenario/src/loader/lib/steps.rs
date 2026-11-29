@@ -1,12 +1,13 @@
 use super::types::{
     AwaitedCheckExpect, CountExpect, DebtExpect, FieldProblemExpect, InstructionFieldExpect,
-    InstructionsExpect, ResultExpect, ScenarioInput, ScenarioSeatBinding, ScenarioStep,
+    InstructionsExpect, ResultExpect, RoleDebts, ScenarioInput, ScenarioSeatBinding, ScenarioStep,
     SeatDebtExpect, StepBind, StepExpect, TrailExpect, TrailScope, ValidationIssue, ViewExpect,
     WorldExpect,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
+use std::slice;
 use telar_core::case::{CasePhase, CheckOutcome, RoleAvailability};
 use telar_core::protocol::{
     Audience, CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, LabelKey, LabelValue,
@@ -17,9 +18,15 @@ use telar_core::world::TimestampMs;
 
 type Obj = BTreeMap<String, ExactJson>;
 
+enum Alias {
+    Case(ProtocolName),
+    Seat,
+    Message,
+}
+
 struct StepCtx<'a> {
     spec: Option<&'a InstallationSpec>,
-    aliases: BTreeMap<String, Option<ProtocolName>>,
+    aliases: BTreeMap<String, Alias>,
     issues: &'a mut Vec<ValidationIssue>,
 }
 
@@ -28,24 +35,31 @@ impl StepCtx<'_> {
         self.issues.push(ValidationIssue::new(path, msg));
     }
 
-    fn bind(&mut self, alias: &str, proto: Option<ProtocolName>, path: &str) {
+    fn bind(&mut self, alias: &str, kind: Alias, path: &str) {
         if alias.starts_with('$') {
             self.issue(path, "alias name must not start with $");
         } else if self.aliases.contains_key(alias) {
             self.issue(path, format!("duplicate alias {alias:?}"));
         } else {
-            self.aliases.insert(alias.to_owned(), proto);
+            self.aliases.insert(alias.to_owned(), kind);
         }
     }
 
     fn case_proto(&self, r: &str) -> Option<&ProtocolName> {
-        r.strip_prefix('$')
-            .and_then(|n| self.aliases.get(n)?.as_ref())
+        match self.aliases.get(r.strip_prefix('$')?)? {
+            Alias::Case(proto) => Some(proto),
+            Alias::Seat | Alias::Message => None,
+        }
     }
 
     fn is_seat_alias(&self, r: &str) -> bool {
         r.strip_prefix('$')
-            .is_some_and(|n| matches!(self.aliases.get(n), Some(None)))
+            .is_some_and(|n| matches!(self.aliases.get(n), Some(Alias::Seat)))
+    }
+
+    fn is_message_alias(&self, r: &str) -> bool {
+        r.strip_prefix('$')
+            .is_some_and(|n| matches!(self.aliases.get(n), Some(Alias::Message)))
     }
 
     fn opt_case(&mut self, obj: &Obj, key: &str, path: &str) -> Option<String> {
@@ -57,6 +71,15 @@ impl StepCtx<'_> {
         let t = str_opt(obj, key)?;
         if !self.is_seat_alias(t) {
             self.issue(&join(path, key), format!("unbound seat alias {t:?}"));
+            return None;
+        }
+        Some(t.to_owned())
+    }
+
+    fn check_message_alias(&mut self, obj: &Obj, key: &str, path: &str) -> Option<String> {
+        let t = str_opt(obj, key)?;
+        if !self.is_message_alias(t) {
+            self.issue(&join(path, key), format!("unbound message alias {t:?}"));
             return None;
         }
         Some(t.to_owned())
@@ -155,11 +178,13 @@ impl StepCtx<'_> {
         protos: &mut BTreeMap<&'b str, ProtocolName>,
     ) {
         if str_opt(bobj, "kind") == Some("seat") {
-            self.bind(alias, None, apath);
+            self.bind(alias, Alias::Seat, apath);
+        } else if str_opt(bobj, "kind") == Some("message") {
+            self.bind(alias, Alias::Message, apath);
         } else if str_opt(bobj, "kind") == Some("case")
             && let Some(proto) = self.check_proto(bobj, apath)
         {
-            self.bind(alias, Some(proto.clone()), apath);
+            self.bind(alias, Alias::Case(proto.clone()), apath);
             protos.insert(alias, proto);
         }
     }
@@ -198,6 +223,11 @@ impl StepCtx<'_> {
                     scope,
                     index,
                 })
+            }
+            "message" => {
+                let kind = self.check_msg_kind(bobj, "messageKind", apath)?;
+                let case = self.opt_case(bobj, "case", apath);
+                Some(StepBind::Message { kind, case, index })
             }
             _ => None,
         }
@@ -238,6 +268,14 @@ impl StepCtx<'_> {
             }),
             "role-availability" => self.parse_role_avail_input(obj, path),
             "answer" => self.parse_answer_input(obj, path),
+            "read" => {
+                let seat_alias = self.check_seat_alias(obj, "seat", path);
+                let message_alias = self.check_message_alias(obj, "message", path);
+                Some(ScenarioInput::Read {
+                    seat_alias: seat_alias?,
+                    message_alias: message_alias?,
+                })
+            }
             "message" => self.parse_message_input(obj, path),
             "world-event" => self.parse_world_event_input(obj, path),
             "clock" => self.parse_clock_input(obj, path),
@@ -269,7 +307,7 @@ impl StepCtx<'_> {
         let scope = self.opt_non_empty(obj, "scope", path);
         let alias = str_opt(obj, "as").map(ToOwned::to_owned);
         if let (Some(proto), Some(name)) = (&protocol, &alias) {
-            self.bind(name, Some(proto.clone()), &join(path, "as"));
+            self.bind(name, Alias::Case(proto.clone()), &join(path, "as"));
         }
         Some(ScenarioInput::Open {
             protocol: protocol?,
@@ -294,7 +332,7 @@ impl StepCtx<'_> {
             _ => None,
         };
         let alias = str_opt(obj, "as")?.to_owned();
-        self.bind(&alias, None, &join(path, "as"));
+        self.bind(&alias, Alias::Seat, &join(path, "as"));
         let labels = self.parse_labels(obj, path);
         Some(ScenarioInput::BindSeat {
             role: role?,
@@ -342,9 +380,11 @@ impl StepCtx<'_> {
     fn parse_answer_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {
         let case_alias = self.opt_case(obj, "case", path);
         let seat_alias = self.check_seat_alias(obj, "seat", path);
+        let message_alias = self.check_message_alias(obj, "message", path);
         Some(ScenarioInput::Answer {
             case_alias: case_alias?,
             seat_alias: seat_alias?,
+            message_alias,
             payload: extract_data_map(obj.get("payload")),
         })
     }
@@ -443,21 +483,13 @@ impl StepCtx<'_> {
         }
     }
 
-    fn parse_debts_expect(
-        &mut self,
-        obj: &Obj,
-        path: &str,
-    ) -> BTreeMap<String, BTreeMap<RoleName, DebtExpect>> {
+    fn parse_debts_expect(&mut self, obj: &Obj, path: &str) -> BTreeMap<String, RoleDebts> {
         self.map_case_expect(obj, "debts", path, |ctx, _, val, apath| {
             val.as_object().map(|m| ctx.parse_case_debts_map(m, apath))
         })
     }
 
-    fn parse_case_debts_map(
-        &mut self,
-        role_map: &Obj,
-        apath: &str,
-    ) -> BTreeMap<RoleName, DebtExpect> {
+    fn parse_case_debts_map(&mut self, role_map: &Obj, apath: &str) -> RoleDebts {
         let mut out = BTreeMap::new();
         for (raw_role, raw_debt) in role_map {
             let rpath = join(apath, raw_role);
@@ -472,11 +504,37 @@ impl StepCtx<'_> {
                 self.issue(&rpath, format!("unknown role {role}"));
                 continue;
             }
-            if let Some(d) = raw_debt.as_object().and_then(parse_debt_expect) {
-                out.insert(role, d);
+            let each = raw_debt
+                .as_array()
+                .map_or_else(|| slice::from_ref(raw_debt), |items| items);
+            let debts: Vec<DebtExpect> = each
+                .iter()
+                .filter_map(|d| self.parse_debt_expect(d.as_object()?, &rpath))
+                .collect();
+            if !debts.is_empty() {
+                out.insert(role, debts);
             }
         }
         out
+    }
+
+    fn parse_debt_expect(&mut self, obj: &Obj, path: &str) -> Option<DebtExpect> {
+        let message = self.check_message_alias(obj, "message", path);
+        let variants = arr_opt(obj, "variants").map(|a| {
+            a.iter()
+                .filter_map(ExactJson::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        });
+        let instructions = obj_opt(obj, "instructions").map(parse_instructions_expect);
+        Some(DebtExpect {
+            message,
+            shape: str_opt(obj, "shape")?.to_owned(),
+            scope: str_opt(obj, "scope").map(ToOwned::to_owned),
+            variants,
+            reason: str_opt(obj, "reason").map(ToOwned::to_owned),
+            instructions,
+        })
     }
 
     fn parse_seat_debts_expect(
@@ -765,23 +823,6 @@ fn parse_result_expect(m: &Obj) -> ResultExpect {
     }
 }
 
-fn parse_debt_expect(obj: &Obj) -> Option<DebtExpect> {
-    let variants = arr_opt(obj, "variants").map(|a| {
-        a.iter()
-            .filter_map(ExactJson::as_str)
-            .map(ToOwned::to_owned)
-            .collect()
-    });
-    let instructions = obj_opt(obj, "instructions").map(parse_instructions_expect);
-    Some(DebtExpect {
-        shape: str_opt(obj, "shape")?.to_owned(),
-        scope: str_opt(obj, "scope").map(ToOwned::to_owned),
-        variants,
-        reason: str_opt(obj, "reason").map(ToOwned::to_owned),
-        instructions,
-    })
-}
-
 fn parse_instructions_expect(obj: &Obj) -> InstructionsExpect {
     let fields = arr_opt(obj, "fields").map_or_else(Vec::new, |arr| {
         arr.iter()
@@ -891,7 +932,7 @@ pub(super) fn parse_steps(
     let case_aliases = ctx
         .aliases
         .into_iter()
-        .filter_map(|(k, v)| v.map(|_| k))
+        .filter_map(|(k, v)| matches!(v, Alias::Case(_)).then_some(k))
         .collect();
     (out, case_aliases)
 }

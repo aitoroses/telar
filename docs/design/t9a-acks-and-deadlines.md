@@ -50,8 +50,11 @@ Scenario (`telar.scenario.v1.schema.json`):
 { "kind": "answer", "case": "$c", "seat": "$lead", "message": "$m1", "payload": { "_tag": "Understood" } }
 { "kind": "bind-seat", "binding": "scope", "role": "lead", "scope": "alpha", "as": "$lead",
   "labels": { "model": "m-1", "account": "a-1" } }                     // labels: from T7a, opaque here
-// step.bind gains { "message": { "kind": "<message kind>", "index": -1 } } to name emitted messages
-// expect.debts[c][role] may hold an ack debt: { "message": "$m1", "shape": "ack", "variants": [...] }
+// step.bind gains a message binding, which names the index-th message recorded in the step (default -1), optionally on one case:
+{ "bind": { "m1": { "kind": "message", "messageKind": "ask-brief", "case": "$c", "index": -1 } } }
+// expect.debts[c][role] holds one debt, or an array when the role owes a state debt and an ack debt.
+// An ack debt names its message. Its shape is "ack" (or the declared schema), and it has no "variants":
+{ "message": "$m1", "shape": "ack" }
 ```
 
 Core types:

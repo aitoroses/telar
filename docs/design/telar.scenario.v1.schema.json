@@ -178,6 +178,18 @@
             "scope": { "type": "string", "minLength": 1 },
             "index": { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991, "default": -1 }
           }
+        },
+        {
+          "type": "object",
+          "description": "Names the index-th message recorded in the step (negative counts from the end), optionally on one bound case.",
+          "additionalProperties": false,
+          "required": ["kind", "messageKind"],
+          "properties": {
+            "kind": { "const": "message" },
+            "messageKind": { "type": "string", "minLength": 1 },
+            "case": { "type": "string", "minLength": 1 },
+            "index": { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991, "default": -1 }
+          }
         }
       ]
     },
@@ -327,7 +339,23 @@
               "minLength": 1,
               "description": "Bound SeatAlias; the engine derives caller role and authority strictly from this authenticated seat."
             },
+            "message": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Bound message alias. When present, the answer pays that message's ack debt and not the case's state debt."
+            },
             "payload": { "$ref": "#/$defs/jsonObject" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Trusted host input: the seat read the message. The seat must hold a delivery of it.",
+          "additionalProperties": false,
+          "required": ["kind", "seat", "message"],
+          "properties": {
+            "kind": { "const": "read" },
+            "seat": { "type": "string", "minLength": 1 },
+            "message": { "type": "string", "minLength": 1 }
           }
         },
         {
@@ -420,6 +448,11 @@
       "additionalProperties": false,
       "required": ["shape"],
       "properties": {
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Bound message alias. Present on an ack debt, absent on a state debt."
+        },
         "shape": { "type": "string", "minLength": 1 },
         "scope": { "type": "string", "minLength": 1 },
         "variants": {
@@ -574,10 +607,15 @@
         },
         "debts": {
           "type": "object",
-          "description": "Exact open debt map per bound case alias (role -> debt).",
+          "description": "Exact open debts per bound case alias (role -> debt). A role that owes a state debt and an ack debt lists both as an array.",
           "additionalProperties": {
             "type": "object",
-            "additionalProperties": { "$ref": "#/$defs/debtExpect" }
+            "additionalProperties": {
+              "oneOf": [
+                { "$ref": "#/$defs/debtExpect" },
+                { "type": "array", "items": { "$ref": "#/$defs/debtExpect" } }
+              ]
+            }
           }
         },
         "seatDebts": {

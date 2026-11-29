@@ -443,14 +443,12 @@ fn run_single_input(
             .map_or_else(|e| StepResult::err(&e), StepResult::ok)),
         ScenarioInput::ClockAt(ts) => {
             ctx.engine.clock_mut().set(*ts);
-            Ok(StepResult::ok(Vec::new()))
+            Ok(StepResult::from_res(ctx.engine.advance_clock()))
         }
-        ScenarioInput::ClockAdvanceMs(ms) => {
-            Ok(ctx.engine.clock_mut().advance_ms(*ms).map_or_else(
-                |e| StepResult::fail("CLOCK_ERROR", e.to_string()),
-                |_| StepResult::ok(Vec::new()),
-            ))
-        }
+        ScenarioInput::ClockAdvanceMs(ms) => Ok(match ctx.engine.clock_mut().advance_ms(*ms) {
+            Ok(_) => StepResult::from_res(ctx.engine.advance_clock()),
+            Err(e) => StepResult::fail("CLOCK_ERROR", e.to_string()),
+        }),
         ScenarioInput::Cancel { case_alias, reason } => {
             Ok(run_cancel_input(ctx, case_alias, reason))
         }
@@ -459,6 +457,7 @@ fn run_single_input(
         | ScenarioInput::CloseSeat { .. }
         | ScenarioInput::RoleAvailability { .. }
         | ScenarioInput::Answer { .. }
+        | ScenarioInput::Read { .. }
         | ScenarioInput::Message { .. } => {
             Ok(StepResult::fail("UNSUPPORTED", "handled by run_t5a_input"))
         }

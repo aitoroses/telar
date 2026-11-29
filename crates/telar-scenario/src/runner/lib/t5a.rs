@@ -3,8 +3,9 @@ use super::exec::{
     substitute_data_map,
 };
 use crate::loader::{
-    DebtExpect, InstructionFieldExpect, InstructionsExpect, LoadedScenario, ScenarioInput,
-    ScenarioSeatBinding, ScriptedSeatReply, SeatDebtExpect, StepBind, StepExpect, ViewExpect,
+    DebtExpect, InstructionFieldExpect, InstructionsExpect, LoadedScenario, RoleDebts,
+    ScenarioInput, ScenarioSeatBinding, ScriptedSeatReply, SeatDebtExpect, StepBind, StepExpect,
+    ViewExpect,
 };
 use crate::matcher::{matches_subset, substitute_aliases};
 use std::collections::BTreeMap;
@@ -13,10 +14,10 @@ use telar_core::case::{
     SendMessageRequest, answer_instructions,
 };
 use telar_core::protocol::{
-    CaseId, CasesSpec, DataMap, FieldInstruction, MessageKindName, NonEmptyString, RoleName,
+    CaseId, CasesSpec, DataMap, FactId, FieldInstruction, MessageKindName, NonEmptyString, RoleName,
 };
 use telar_core::seat::{SeatBinding, SeatId, SeatPhase, SeatView};
-use telar_core::trail::{Entry, Fact};
+use telar_core::trail::{Entry, Fact, TrailStore};
 use telar_core::world::ManualClock;
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -60,14 +61,11 @@ pub(super) fn run_t5a_input(
             *available,
             reason.clone(),
         ))),
-        ScenarioInput::Answer {
-            case_alias,
+        ScenarioInput::Answer { .. } => Some(run_answer(engine, idx, input, aliases)),
+        ScenarioInput::Read {
             seat_alias,
-            payload,
-        } => {
-            let pair = (case_alias.as_str(), seat_alias.as_str());
-            Some(run_answer(engine, idx, pair, payload, aliases))
-        }
+            message_alias,
+        } => Some(run_read(engine, (seat_alias, message_alias), aliases)),
         ScenarioInput::Message {
             case_alias,
             seat_alias,
@@ -187,22 +185,72 @@ fn resolve_case_seat(
     Ok((cid, sid))
 }
 
+fn resolve_message(alias_ref: &str, aliases: &Aliases) -> Result<FactId, Box<StepResult>> {
+    alias_ref
+        .strip_prefix('$')
+        .and_then(|name| aliases.get(name))
+        .and_then(|raw| FactId::new(raw).ok())
+        .ok_or_else(|| {
+            Box::new(StepResult::custom_err(
+                "UNKNOWN_MESSAGE",
+                format!("unbound {alias_ref}"),
+            ))
+        })
+}
+
+fn message_case(engine: &LiveEngine, message: &FactId) -> Option<CaseId> {
+    let stored = engine.store().read_all().ok()?;
+    stored.into_iter().find_map(|row| {
+        let entry = row.check().ok()?;
+        let recorded = matches!(entry.fact(), Fact::MessageRecorded { .. });
+        (recorded && entry.id() == message)
+            .then(|| entry.fact().case_id().cloned())
+            .flatten()
+    })
+}
+
+fn run_read(
+    engine: &mut LiveEngine,
+    (seat_alias, message_alias): (&str, &str),
+    aliases: &Aliases,
+) -> StepResult {
+    let Some(sid) = resolve_seat_alias(seat_alias, aliases) else {
+        return StepResult::custom_err("UNKNOWN_SEAT", format!("unbound {seat_alias}"));
+    };
+    let mid = match resolve_message(message_alias, aliases) {
+        Ok(mid) => mid,
+        Err(unbound) => return *unbound,
+    };
+    message_case(engine, &mid).map_or_else(
+        || StepResult::custom_err("UNKNOWN_MESSAGE", format!("{mid} was never recorded")),
+        |cid| StepResult::from_res(engine.record_read(&cid, &sid, &mid)),
+    )
+}
+
 fn run_answer(
     engine: &mut Engine<SqliteTrailStore, ManualClock>,
     idx: usize,
-    (case_alias, seat_alias): (&str, &str),
-    payload: &DataMap,
+    input: &ScenarioInput,
     aliases: &BTreeMap<String, String>,
 ) -> StepResult {
-    match resolve_case_seat(case_alias, seat_alias, aliases) {
-        Ok((cid, sid)) => {
+    let ScenarioInput::Answer {
+        case_alias,
+        seat_alias,
+        message_alias,
+        payload,
+    } = input
+    else {
+        return StepResult::custom_err("INTERNAL", "not an answer input");
+    };
+    let subject = message_alias
+        .as_deref()
+        .map_or(Ok(DebtSubject::State), |m| {
+            resolve_message(m, aliases).map(DebtSubject::Message)
+        });
+    match (resolve_case_seat(case_alias, seat_alias, aliases), subject) {
+        (Ok((cid, sid)), Ok(subject)) => {
             match engine
-                .admit_answer(
-                    &cid,
-                    &sid,
-                    DebtSubject::State,
-                    &substitute_data_map(payload, aliases),
-                )
+                .admit_answer(&cid, &sid, subject, &substitute_data_map(payload, aliases))
                 .and_then(|admitted| engine.submit_answer(&sid, admitted))
             {
                 Ok(entries) => StepResult::ok(entries),
@@ -216,7 +264,7 @@ fn run_answer(
                 Err(err) => StepResult::err(&err),
             }
         }
-        Err(e) => *e,
+        (Err(e), _) | (_, Err(e)) => *e,
     }
 }
 
@@ -297,7 +345,35 @@ fn match_step_bind(
     match bind {
         StepBind::Case { .. } => match_case_bind(bind, entries, aliases),
         StepBind::Seat { .. } => match_seat_bind(bind, entries, aliases),
+        StepBind::Message { .. } => match_message_bind(bind, entries, aliases),
     }
+}
+
+fn match_message_bind(
+    bind: &StepBind,
+    entries: &[Entry],
+    aliases: &BTreeMap<String, String>,
+) -> Option<String> {
+    let StepBind::Message { kind, case, index } = bind else {
+        return None;
+    };
+    let want_case = CaseFilter::from_opt(case.as_deref(), aliases)?;
+    let matches: Vec<String> = entries
+        .iter()
+        .filter_map(|e| {
+            let Fact::MessageRecorded {
+                case_id,
+                message_kind,
+                ..
+            } = e.fact()
+            else {
+                return None;
+            };
+            (message_kind == kind && want_case.matches(Some(case_id)))
+                .then(|| e.id().as_str().to_owned())
+        })
+        .collect();
+    pick_signed_index(&matches, *index)
 }
 
 fn match_case_bind(
@@ -397,6 +473,7 @@ struct ScriptedReplyPick {
     role: RoleName,
     reply_idx: usize,
     case_id: CaseId,
+    subject: DebtSubject,
     payload: DataMap,
 }
 
@@ -420,7 +497,7 @@ pub(super) fn drain_world_seats(
             .admit_answer(
                 &pick.case_id,
                 &pick.seat_id,
-                DebtSubject::State,
+                pick.subject.clone(),
                 &pick.payload,
             )
             .and_then(|admitted| engine.submit_answer(&pick.seat_id, admitted))
@@ -480,6 +557,7 @@ fn next_scripted_reply(
                 role,
                 reply_idx: pos,
                 case_id: debt.case_id().clone(),
+                subject: debt.subject().clone(),
                 payload: substitute_data_map(&reply.payload, aliases),
             });
         }
@@ -525,7 +603,7 @@ const fn debt_reason_str(reason: Option<&DebtReason>) -> Option<&'static str> {
 
 fn check_debts_expect(
     idx: usize,
-    expected: &BTreeMap<String, BTreeMap<RoleName, DebtExpect>>,
+    expected: &BTreeMap<String, RoleDebts>,
     engine: &LiveEngine,
     aliases: &Aliases,
     failures: &mut Vec<ScenarioFailure>,
@@ -536,34 +614,42 @@ fn check_debts_expect(
             continue;
         };
         let scope = engine.snapshot(&cid).and_then(|s| s.scope());
-        let actual: BTreeMap<RoleName, OpenDebt> = engine
-            .debts(&cid)
-            .into_iter()
-            .map(|d| (d.role().clone(), d))
-            .collect();
-        if actual.len() != want_roles.len() {
+        let actual = engine.debts(&cid);
+        let want_count: usize = want_roles.values().map(Vec::len).sum();
+        if actual.len() != want_count {
             push_fail(
                 failures,
                 idx,
                 format!("debts.{alias}"),
-                format!("expected {} debts, got {actual:?}", want_roles.len()),
+                format!("expected {want_count} debts, got {actual:?}"),
             );
             continue;
         }
-        for (role, want) in want_roles {
-            if !actual
-                .get(role)
-                .is_some_and(|a| debt_matches(engine.cases_spec(), a, scope, want))
-            {
-                push_fail(
-                    failures,
-                    idx,
-                    format!("debts.{alias}.{role}"),
-                    format!("expected {want:?}, got {:?}", actual.get(role)),
-                );
+        let wants = want_roles
+            .iter()
+            .flat_map(|(role, list)| list.iter().map(move |want| (role, want)));
+        for (role, want) in wants {
+            let subject = want_subject(want, aliases);
+            let found = actual.iter().any(|a| {
+                a.role() == role
+                    && Some(a.subject()) == subject.as_ref()
+                    && debt_matches(engine.cases_spec(), a, scope, want)
+            });
+            if !found {
+                let msg = format!("expected {want:?} on {subject:?}, got {actual:?}");
+                push_fail(failures, idx, format!("debts.{alias}.{role}"), msg);
             }
         }
     }
+}
+
+fn want_subject(want: &DebtExpect, aliases: &Aliases) -> Option<DebtSubject> {
+    let Some(alias) = want.message.as_deref() else {
+        return Some(DebtSubject::State);
+    };
+    resolve_message(alias, aliases)
+        .ok()
+        .map(DebtSubject::Message)
 }
 
 fn debt_matches(
