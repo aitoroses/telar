@@ -34,13 +34,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["id", "role", "binding", "labels", "phase"],
-      "properties": {
-        "id": {"$ref": "#/$defs/id"},
-        "role": {"$ref": "#/$defs/id"},
-        "binding": {"$ref": "#/$defs/binding"},
-        "labels": {"type": "object"},
-        "phase": {"enum": ["active", "closed"]}
-      }
+      "properties": {"id": {"$ref": "#/$defs/id"}, "role": {"$ref": "#/$defs/id"}, "binding": {"$ref": "#/$defs/binding"}, "labels": {"type": "object"}, "phase": {"enum": ["active", "closed"]}}
     },
     "case": {
       "description": "A case in the seat's view. Blind rule C decides which cases appear and their data.",
@@ -85,12 +79,7 @@
         "messages": {"type": "array", "items": {"$ref": "#/$defs/message"}}
       }
     },
-    "awaitedCheck": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["check", "args"],
-      "properties": {"check": {"$ref": "#/$defs/id"}, "args": {"type": "object"}}
-    },
+    "awaitedCheck": {"type": "object", "additionalProperties": false, "required": ["check", "args"], "properties": {"check": {"$ref": "#/$defs/id"}, "args": {"type": "object"}}},
     "unreadSeat": {
       "type": "object",
       "additionalProperties": false,

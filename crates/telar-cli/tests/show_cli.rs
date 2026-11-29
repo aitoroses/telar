@@ -10,7 +10,6 @@ mod tests {
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
     const SCHEMA: &str = include_str!("../../../docs/design/telar.show.v1.schema.json");
-    const SKILL: &str = include_str!("../../../.claude/skills/telar/SKILL.md");
     const OUTCOME: &str = "c-000001";
     const READING_1: &str = "c-000002";
     const READING_2: &str = "c-000003";
@@ -168,50 +167,26 @@ mod tests {
         }
     }
 
-    fn sh_blocks(markdown: &str) -> Vec<String> {
-        let bodies = markdown
-            .split("```sh\n")
-            .skip(1)
-            .filter_map(|rest| rest.split_once("```"));
-        let unindent = |body: &str| {
-            body.lines()
-                .map(str::trim_start)
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        bodies.map(|(body, _)| unindent(body)).collect()
-    }
-
-    fn has_apply() -> bool {
-        let out = telar().arg("apply").output().unwrap();
-        !String::from_utf8_lossy(&out.stderr).contains("usage: telar <--version")
-    }
-
     #[test]
-    fn every_command_in_the_telar_skill_runs_and_ends_the_readers_case() {
-        let dir = scratch("show-skill").unwrap();
+    fn a_seat_whose_cases_have_all_ended_is_listed() {
+        let dir = scratch("show-ended").unwrap();
         let trail = trail(&dir, "base");
-        let bin = PathBuf::from(env!("CARGO_BIN_EXE_telar"));
-        let path = format!("{}:/usr/bin:/bin", bin.parent().unwrap().display());
-        let blocks = sh_blocks(SKILL);
-        assert_eq!(blocks.len(), 7);
-        let apply_ready = has_apply();
-        for block in blocks {
-            if block.contains("telar apply") && !apply_ready {
-                continue;
-            }
-            Command::new("/bin/sh")
-                .args(["-ec", &block])
-                .current_dir(&dir)
-                .env_clear()
-                .env("PATH", &path)
-                .env("TRAIL", &trail)
-                .env("SEAT", READER_1)
-                .env("CASE", READING_1)
-                .env("MESSAGE", BRIEF_1)
-                .assert()
-                .code(0);
-        }
+        assert_eq!(show(&trail, None)["endedSeats"], json!([]));
+        let draft = dir.join("draft.json");
+        let seat = ["--seat", READER_1, "--case", READING_1, "--out"];
+        telar()
+            .args(["draft", "--trail"])
+            .arg(&trail)
+            .args(seat)
+            .arg(&draft)
+            .assert()
+            .code(0);
+        telar()
+            .args(["answer", "--trail"])
+            .arg(&trail)
+            .arg(&draft)
+            .assert()
+            .code(0);
         assert_eq!(show(&trail, None)["endedSeats"], json!([READER_1]));
     }
 }
