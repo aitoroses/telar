@@ -1,0 +1,19 @@
+{
+  "format": "telar.spec/1",
+  "name": "locked-message",
+  "governedBy": "ops",
+  "schemas": {
+    "empty": {"kind": "struct", "fields": {}},
+    "pick": {"kind": "union", "tag": "_tag", "variants": {"Again": {"kind": "struct", "fields": {}}, "Finish": {"kind": "struct", "fields": {}}}}
+  },
+  "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
+  "roles": {"lead": {"view": "all"}, "writer": {"view": "all"}},
+  "checks": {},
+  "actions": {},
+  "messages": {"tick": {"payload": "empty", "template": "ok", "ack": {"kind": "none"}}, "finish": {"payload": "empty", "template": "ok", "ack": {"kind": "none"}}},
+  "root": "loop",
+  "protocols": {
+    "loop": {"states": ["open", "done"], "start": "open", "final": ["done"], "data": "empty", "children": [], "steps": [{"name": "again", "from": "open", "to": "open", "bound": {"max": 1, "onLimit": "lead"}, "needs": [{"kind": "message", "messageKind": "tick", "fromRoles": ["lead"]}], "then": []}, {"name": "finish", "from": "open", "to": "done", "needs": [{"kind": "message", "messageKind": "finish", "fromRoles": ["writer"]}], "then": []}]}
+  },
+  "roster": {"seating": {}, "caps": {}, "grants": {}}
+}
