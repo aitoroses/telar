@@ -8,7 +8,7 @@ Accepted. User, 2026-11-29.
 
 A decision has one binding home: an ADR in the repo it governs, citing the User.
 Work has an open issue that names its roadmap item. Under `docs/`, ADRs,
-schemas, and JSON vectors are binding. Keep other material only as history or
+schemas, JSON vectors, and [published contracts](../contracts/) are binding. Keep other material only as history or
 guidance.
 
 Each ADR records its status. A superseded or amended ADR links to its successor
