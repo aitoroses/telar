@@ -7,7 +7,7 @@ target="${CARGO_TARGET_DIR:-$root/target}"
 bin="$target/debug/telar"
 
 usage() {
-    echo "usage: verify.sh build | doctor | new <label> | run <run-dir> <name> [telar args...] | trail <run-dir> <trail.sqlite> | cleanup <run-dir>" >&2
+    echo "usage: verify.sh build | doctor | new <label> | run <run-dir> <name> [telar args...] | trail <run-dir> <trail.sqlite> | tamper <run-dir> <trail.sqlite> <copy.sqlite> <sql> | cleanup <run-dir>" >&2
     exit 64
 }
 
@@ -52,6 +52,7 @@ cmd_new() {
     git -C "$root" rev-parse HEAD >"$run_dir/head"
     echo "$doctor" | tee "$run_dir/doctor.txt"
     cp "$root"/docs/design/examples/t2-gated-check.scenario.json "$root"/docs/design/examples/t2-gated-check.spec.json "$scratch/"
+    cp "$root"/docs/design/examples/t9a-ack*.json "$scratch/"
     cp "$skill"/fixtures/* "$scratch/"
     echo "run dir: $run_dir"
     echo "scratch: $scratch"
@@ -82,6 +83,18 @@ cmd_trail() {
         'select seq, kind, case_id, source, method, payload from facts order by seq' | tee "$run_dir/$base.facts.tsv"
 }
 
+cmd_tamper() {
+    local run_dir="${1:?run-dir}" trail="${2:?trail}" copy="${3:?copy}" sql="${4:?sql}" scratch
+    scratch="$(scratch_of "$run_dir")"
+    [ -f "$scratch/$trail" ] || { echo "no trail at $scratch/$trail" >&2; exit 1; }
+    sqlite3 "$scratch/$trail" ".backup '$scratch/$copy'"
+    sqlite3 "$scratch/$copy" "drop trigger facts_no_update; drop trigger facts_no_delete; $sql"
+    printf '%s\n' "$sql" >"$run_dir/$copy.sql"
+    sqlite3 -header -separator "$(printf '\t')" "$scratch/$copy" \
+        'select seq, kind, id, case_id, method from facts order by seq' >"$run_dir/$copy.facts.tsv"
+    echo "tampered $copy: $sql"
+}
+
 cmd_cleanup() {
     local run_dir="${1:?run-dir}" scratch strays
     scratch="$(scratch_of "$run_dir")"
@@ -103,6 +116,7 @@ case "${1:-}" in
     new) shift; cmd_new "$@" ;;
     run) shift; cmd_run "$@" ;;
     trail) shift; cmd_trail "$@" ;;
+    tamper) shift; cmd_tamper "$@" ;;
     cleanup) shift; cmd_cleanup "$@" ;;
     *) usage ;;
 esac
