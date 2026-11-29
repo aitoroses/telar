@@ -1,4 +1,4 @@
-use super::plugins::{PluginArgParser, PluginSpec, mint_process_power};
+use super::plugins::{PluginArgParser, PluginSpec, load_plugins};
 use super::{
     Streams, default_evaluators, default_validators, grant_for_path, req_flag_val, write_issues,
 };
@@ -6,7 +6,6 @@ use std::io::{self, Write};
 use telar_powers::process::ExitCode;
 use telar_scenario::explore::{ExploreOptions, explore};
 use telar_scenario::loader::load_scenario;
-use telar_scenario::plugin::PluginSet;
 use telar_scenario::runner::{RunOptions, seed_trail};
 
 const USAGE: &str = "usage: telar scenario explore <scenario> --depth <n> [--max-states <m>] [--plugin <ns> --exec <bin> [--arg <v>...]]";
@@ -75,14 +74,10 @@ pub(super) fn cmd_explore<O: Write, E: Write>(
             return Ok(ExitCode::from(2));
         }
     };
-    let wanted = (!args.plugins.is_empty()).then(|| mint_process_power(&args.plugins));
-    let minted = match wanted.transpose() {
-        Ok(minted) => minted,
+    let plugins = match load_plugins(&args.plugins) {
+        Ok(plugins) => plugins,
         Err(msg) => return usage(streams, msg),
     };
-    let plugins = minted
-        .as_ref()
-        .map(|(power, cmds)| PluginSet::new(power, cmds.clone()));
     let options = RunOptions::in_memory(default_validators())
         .with_evaluators(default_evaluators())
         .with_plugins(plugins.as_ref());
