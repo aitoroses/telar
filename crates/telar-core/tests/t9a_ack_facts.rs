@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::{StoredEntry, TrailStore};
+    use telar_core::world::TimestampMs;
 
     use serde_json::{Value, json};
     use telar_core::case::{Engine, EngineError, ReplayError, replay_from_store};
@@ -27,10 +29,10 @@ mod tests {
         InstallationSpec::from_json(&spec.to_string()).unwrap()
     }
 
-    fn new_engine(spec: &Value) -> Result<Engine<TestStore, ManualClock>, EngineError> {
+    fn new_engine(spec: &Value) -> Result<Engine<MemoryTrailStore, ManualClock>, EngineError> {
         Engine::new(
             admit(spec),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), None),
@@ -198,7 +200,7 @@ mod tests {
     fn replay_refuses_ack_facts_this_engine_does_not_record() {
         let mut eng = Engine::new(
             admit(&ack_free_value()),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), None),
@@ -207,18 +209,17 @@ mod tests {
         eng.open_case(&ProtocolName::new("work").unwrap(), DataMap::new())
             .unwrap();
         replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
-        let last = eng.store().entries.last().unwrap().clone();
+        let last = eng.store().read_all().unwrap().last().unwrap().clone();
         for &(kind, case_id, payload) in REPLAY_REFUSED_ROWS {
-            let mut store = TestStore {
-                artifacts: eng.store().artifacts.clone(),
-                entries: eng.store().entries.clone(),
-            };
+            let artifacts = eng.store().read_spec_artifacts().unwrap();
+            let mut entries = eng.store().read_all().unwrap();
             let mut row = stored(kind, case_id, payload);
             row.seq = last.seq.map(|n| n + 1);
             row.batch_id = String::from("b-999999");
             row.id = String::from("f-999999");
             row.spec_version.clone_from(&last.spec_version);
-            store.entries.push(row);
+            entries.push(row);
+            let store = MemoryTrailStore::from_parts(artifacts, entries);
             let err = replay_from_store(&store, &ValidatorRegistry::new()).unwrap_err();
             assert!(
                 matches!(&err, ReplayError::UnjustifiedAckFact { kind: k, .. } if k == kind),
@@ -254,7 +255,7 @@ mod tests {
             new_engine(&spec).unwrap();
         }
         let acked = admit(&original);
-        let mut store = TestStore::default();
+        let mut store = MemoryTrailStore::default();
         store
             .put_spec_artifact(
                 acked.cases().cases_hash(),

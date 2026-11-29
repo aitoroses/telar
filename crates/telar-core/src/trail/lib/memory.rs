@@ -23,6 +23,11 @@ impl MemoryTrailStore {
             .collect();
         Self { artifacts, entries }
     }
+
+    #[must_use]
+    pub fn entries(&self) -> &[StoredEntry] {
+        &self.entries
+    }
 }
 
 impl TrailStore for MemoryTrailStore {

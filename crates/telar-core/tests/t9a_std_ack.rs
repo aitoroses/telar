@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::world::TimestampMs;
 
     use telar_core::case::{DebtSubject, Engine, EngineError, SendMessageRequest};
     use telar_core::protocol::{
@@ -14,7 +15,7 @@ mod tests {
     const SPEC: &str = include_str!("fixtures/t9a-acks.spec.json");
     const PARITY: &str = include_str!("../../../docs/design/examples/std-ack-parity.json");
 
-    type Eng = Engine<TestStore, ManualClock>;
+    type Eng = Engine<MemoryTrailStore, ManualClock>;
 
     fn object(value: &ExactJson) -> DataMap {
         value.as_object().cloned().unwrap()
@@ -33,7 +34,7 @@ mod tests {
     fn world() -> (Eng, CaseId, SeatId, FactId) {
         let spec = InstallationSpec::from_json(SPEC).unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
-        let store = TestStore::default();
+        let store = MemoryTrailStore::default();
         let validators = ValidatorRegistry::new();
         let mut eng = Engine::new(
             spec,

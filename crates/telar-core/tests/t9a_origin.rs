@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::{StoredEntry, StoredSpecArtifact};
+    use telar_core::world::TimestampMs;
     include!("common/fixture.rs");
 
     use serde_json::{Value, json};
@@ -29,7 +31,7 @@ mod tests {
         }
     }
 
-    fn reopen(store: TestStore, seen: &Seen) -> Engine<TestStore, ManualClock> {
+    fn reopen(store: MemoryTrailStore, seen: &Seen) -> Engine<MemoryTrailStore, ManualClock> {
         let live = Rc::clone(seen);
         let gate = move |_: Option<&NamespacedName>| {
             let gate: Box<dyn SendGate> = Box::new(Capture(live));
@@ -40,8 +42,8 @@ mod tests {
         Engine::open_existing(store, clock, ValidatorRegistry::new(), (evaluators, gate)).unwrap()
     }
 
-    fn opened_markers(store: &TestStore) -> Vec<(String, bool)> {
-        let entries = store.entries.iter().filter(|e| e.kind == "case-opened");
+    fn opened_markers(store: &MemoryTrailStore) -> Vec<(String, bool)> {
+        let entries = store.entries().iter().filter(|e| e.kind == "case-opened");
         let marker = |e: &StoredEntry| {
             let ExactJson::Object(payload) = &e.payload else {
                 panic!("a fact payload is an object");
@@ -52,7 +54,7 @@ mod tests {
         entries.map(marker).collect()
     }
 
-    fn send_late(eng: &mut Engine<TestStore, ManualClock>) {
+    fn send_late(eng: &mut Engine<MemoryTrailStore, ManualClock>) {
         let text = ExactJson::String(String::from("again"));
         eng.send_message(SendMessageRequest {
             case_id: CaseId::new("c-000001").unwrap(),
@@ -125,12 +127,13 @@ mod withheld {
         NonEmptyString, ProtocolName, RoleName, ValidatorRegistry,
     };
     use telar_core::seat::{SeatBinding, SeatId};
-    use telar_core::trail::Fact;
+    use telar_core::trail::{Entry, Fact, StoredEntry, StoredSpecArtifact, TrailStore};
+    use telar_core::world::TimestampMs;
     use telar_core::world::{
         CheckEvaluator, GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendVerdict,
     };
 
-    type Eng = Engine<TestStore, ManualClock>;
+    type Eng = Engine<MemoryTrailStore, ManualClock>;
 
     struct DenySeat(&'static str);
 
@@ -170,7 +173,7 @@ mod withheld {
         let gate: Box<dyn SendGate> = Box::new(DenySeat(denied));
         let mut eng = Engine::new(
             InstallationSpec::from_json(&with_answer_ack()).unwrap(),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), Some(gate)),
@@ -199,7 +202,7 @@ mod withheld {
         batch.iter().map(|e: &Entry| e.fact().kind_str()).collect()
     }
 
-    fn both_replays_accept(store: &TestStore) {
+    fn both_replays_accept(store: &MemoryTrailStore) {
         let none = &ValidatorRegistry::new();
         replay_from_store_with(store, none, &mut NoEvaluators).unwrap();
         let gate = |_: Option<&NamespacedName>| {
@@ -243,7 +246,9 @@ mod withheld {
     fn delivery_then_withhold_keeps_deadline() {
         let mut eng = sent_denying("s-000002", &["lead", "lead", "writer"], "late");
         let seat_of = |e: &StoredEntry| e.payload.as_object()?.get("seat_id").cloned();
-        let outcomes: Vec<_> = (eng.store().entries.iter())
+        let entries = eng.store().read_all().unwrap();
+        let outcomes: Vec<_> = entries
+            .iter()
             .filter_map(|e| Some((e.kind.as_str(), seat_of(e)?)))
             .collect();
         let seat = |id: &str| ExactJson::String(id.to_owned());
@@ -267,7 +272,8 @@ mod withheld {
     #[test]
     fn answer_withheld_from_its_only_seat_owes_nothing_until_a_later_seat() {
         let mut eng = sent_denying(FIRST, &["lead", "writer"], "ask");
-        let asked = (eng.store().entries.iter()).rfind(|e| e.kind == "message-recorded");
+        let entries = eng.store().read_all().unwrap();
+        let asked = entries.iter().rfind(|e| e.kind == "message-recorded");
         let owed = DebtSubject::Message(FactId::new(&asked.unwrap().id).unwrap());
         let case = CaseId::new("c-000001").unwrap();
         let (first, late) = (

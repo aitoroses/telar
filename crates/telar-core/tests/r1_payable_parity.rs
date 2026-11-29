@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::Entry;
+    use telar_core::world::TimestampMs;
 
     use serde_json::json;
     use telar_core::case::{
@@ -13,7 +15,7 @@ mod tests {
     use telar_core::seat::{SeatBinding, SeatId};
     use telar_core::world::{CheckEvaluator, ManualClock, NoEvaluators};
 
-    type Eng = Engine<TestStore, ManualClock>;
+    type Eng = Engine<MemoryTrailStore, ManualClock>;
 
     fn answer(tag: &str) -> serde_json::Value {
         json!({"kind": "answer", "roles": ["lead"], "shape": "ans", "variants": [tag]})
@@ -69,7 +71,7 @@ mod tests {
         let evaluator: Box<dyn CheckEvaluator> = Box::new(NoEvaluators);
         let mut eng = Engine::new(
             spec(),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             clock,
             ValidatorRegistry::new(),
             (evaluator, None),

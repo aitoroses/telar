@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::{StoredEntry, TrailStore};
+    use telar_core::world::TimestampMs;
 
     use telar_core::case::{CasePhase, ReplayError, ReplayedWorld, replay_from_store};
     use telar_core::protocol::{
@@ -13,9 +15,10 @@ mod tests {
 
     const T5A_SPEC: &str = r#"{"format":"telar.spec/1","name":"t5a-replay","governedBy":"ops","schemas":{"conv-open":{"kind":"struct","fields":{"area":{"schema":{"kind":"string","nonEmpty":true}}}},"conv-data":{"kind":"struct","fields":{"area":{"schema":{"kind":"string","nonEmpty":true}},"decisions":{"schema":{"kind":"array","item":{"kind":"struct","fields":{"outcome":{"schema":{"kind":"string","nonEmpty":true}},"class":{"schema":{"kind":"string","nonEmpty":true}}}}}},"pendingClass":{"schema":{"kind":"string","nonEmpty":true},"optional":true}}},"child-data":{"kind":"struct","fields":{"project":{"schema":{"kind":"string","nonEmpty":true}}}},"talk-ans":{"kind":"union","tag":"_tag","variants":{"Ask":{"kind":"struct","fields":{"msg":{"schema":{"kind":"string","nonEmpty":true}}}},"Order":{"kind":"struct","fields":{"project":{"schema":{"kind":"string","nonEmpty":true}}}},"Close":{"kind":"struct","fields":{}}}},"wait-ans":{"kind":"union","tag":"_tag","variants":{"Resolve":{"kind":"struct","fields":{"outcome":{"schema":{"kind":"string","nonEmpty":true}}}}}},"child-ans":{"kind":"union","tag":"_tag","variants":{"Done":{"kind":"struct","fields":{}}}},"brief-msg":{"kind":"struct","fields":{"msg":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["owner"],"delegatedWhenAway":[{"role":"cos","forRole":"owner"}],"requires":[],"admitsImpossible":false},"money":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"},"cos":{"view":"all"},"lead":{"view":"lineage"}},"checks":{},"actions":{},"messages":{"ask-brief":{"payload":"brief-msg","template":"Ask: {{msg}}","ack":{"kind":"none"}}},"root":"conv","protocols":{"conv":{"states":["talking","waiting","closing","closed"],"start":"talking","final":["closed"],"data":"conv-data","openData":"conv-open","engineManagedFields":{"decisions":{"default":[],"allowFromParentEffect":false},"pendingClass":{"allowFromParentEffect":false}},"children":["child"],"bounds":{"exchanges":{"max":1,"byField":{"field":"area","values":{"alpha":1,"beta":5}},"onLimit":"cos"}},"steps":[{"name":"ask","from":"talking","to":"waiting","needs":[{"kind":"answer","roles":["cos"],"shape":"talk-ans","variants":["Ask"]}],"then":[{"kind":"record-data","mode":"set","targetField":"pendingClass","value":{"$literal":"ops"}},{"kind":"emit-message","messageKind":"ask-brief","toRole":"owner","payloadMap":{"msg":{"$answer":"msg"}}}],"bound":{"ref":"exchanges"}},{"name":"order","from":"talking","to":"talking","needs":[{"kind":"answer","roles":["cos"],"shape":"talk-ans","variants":["Order"]}],"then":[{"kind":"open-child","protocol":"child","forRole":"lead","seatScopeFromField":"project","dataMap":{"project":{"$answer":"project"}}}],"bound":{"ref":"exchanges"}},{"name":"resolve","from":"waiting","to":"talking","needs":[{"kind":"answer","roles":["owner","cos"],"shape":"wait-ans","variants":["Resolve"]},{"kind":"authorization","classFromCaseField":"pendingClass","allowedClasses":["ops","money"]}],"then":[{"kind":"record-data","mode":"append","targetField":"decisions","valueMap":{"outcome":{"$answer":"outcome"},"class":{"$field":"pendingClass"}}}]},{"name":"begin-close","from":"talking","to":"closing","needs":[{"kind":"answer","roles":["owner","cos"],"shape":"talk-ans","variants":["Close"]}],"then":[]},{"name":"finish","from":"closing","to":"closed","needs":[{"kind":"children","condition":"ended","allowEmpty":true}],"then":[]}]},"child":{"states":["ordered","closed"],"start":"ordered","final":["closed"],"data":"child-data","children":[],"steps":[{"name":"complete","from":"ordered","to":"closed","needs":[{"kind":"answer","roles":["lead"],"shape":"child-ans","variants":["Done"]}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
-    fn build_store(spec: &InstallationSpec, lines: &[&str]) -> TestStore {
+    fn build_store(spec: &InstallationSpec, lines: &[&str]) -> MemoryTrailStore {
         let h = spec.cases().cases_hash().as_str();
-        let mut store = TestStore::default();
+        let mut store = MemoryTrailStore::default();
+        let mut entries = Vec::new();
         store
             .put_spec_artifact(
                 spec.cases().cases_hash(),
@@ -32,7 +35,7 @@ mod tests {
                 p.next().unwrap(),
             );
             let seq = u64::try_from(i).unwrap().saturating_add(1);
-            store.entries.push(StoredEntry {
+            entries.push(StoredEntry {
                 seq: Some(seq),
                 batch_id: batch.into(),
                 id: format!("f-{seq:06}"),
@@ -48,7 +51,7 @@ mod tests {
                 payload: parse_exact_json(raw).unwrap(),
             });
         }
-        store
+        MemoryTrailStore::from_parts(store.read_spec_artifacts().unwrap(), entries)
     }
 
     fn run_lines(spec: &InstallationSpec, lines: &[&str]) -> Result<ReplayedWorld, ReplayError> {

@@ -10,11 +10,13 @@ mod tests {
         parse_exact_json, sha256_hex,
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatLabels};
+    use telar_core::trail::{StoredEntry, TrailStore};
+    use telar_core::world::TimestampMs;
     use telar_core::world::{ManualClock, NoEvaluators};
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"t7a-seats","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"answer":{"kind":"struct","fields":{"text":{"schema":{"kind":"ref","schema":"str"}}}},"open":{"kind":"struct","fields":{"input":{"schema":{"kind":"ref","schema":"str"}}}},"data":{"kind":"struct","fields":{"input":{"schema":{"kind":"ref","schema":"str"}},"inputHash":{"schema":{"kind":"ref","schema":"str"}},"who":{"schema":{"kind":"ref","schema":"str"},"optional":true},"role":{"schema":{"kind":"ref","schema":"str"},"optional":true},"causes":{"schema":{"kind":"array","item":{"kind":"ref","schema":"str"}},"optional":true}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all","seatLabels":{"rung":["cheap","strong"]}},"other":{"view":"all"}},"checks":{},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["asking","mid","done"],"start":"asking","final":["done"],"data":"data","openData":"open","engineManagedFields":{"inputHash":{"digestOf":"input","allowFromParentEffect":false}},"children":[],"steps":[{"name":"ask1","from":"asking","to":"mid","needs":[{"kind":"answer","roles":["lead"],"shape":"answer","seatLabel":{"key":"rung","values":["cheap"]}}],"then":[{"kind":"record-data","mode":"set","targetField":"who","value":{"$seat":"id"}},{"kind":"record-data","mode":"set","targetField":"role","value":{"$seat":"role"}},{"kind":"record-data","mode":"append","targetField":"causes","value":{"$cause":"fact"}}]},{"name":"ask2","from":"mid","to":"done","needs":[{"kind":"answer","roles":["lead"],"shape":"answer","seatLabel":{"key":"rung","values":["cheap","strong"]}}],"then":[{"kind":"record-data","mode":"append","targetField":"causes","value":{"$cause":"fact"}},{"kind":"record-data","mode":"set","targetField":"input","value":{"$answer":"text"}}]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
-    fn engine() -> Engine<TestStore, ManualClock> {
+    fn engine() -> Engine<MemoryTrailStore, ManualClock> {
         let spec: InstallationSpec = StoredInstallationSpec::from_json_str(SPEC)
             .unwrap()
             .admit()
@@ -22,7 +24,7 @@ mod tests {
         let clock = ManualClock::new(TimestampMs::new(100));
         Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             clock,
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), None),
@@ -37,7 +39,7 @@ mod tests {
             .collect()
     }
 
-    fn open(eng: &mut Engine<TestStore, ManualClock>, input: &str) -> CaseId {
+    fn open(eng: &mut Engine<MemoryTrailStore, ManualClock>, input: &str) -> CaseId {
         let data = dm(&[("input", &format!("\"{input}\""))]);
         let name = ProtocolName::new("p").unwrap();
         eng.open_case(&name, data).unwrap().case_id
@@ -57,7 +59,7 @@ mod tests {
     }
 
     fn seat(
-        eng: &mut Engine<TestStore, ManualClock>,
+        eng: &mut Engine<MemoryTrailStore, ManualClock>,
         role: &str,
         labels: SeatLabels,
     ) -> Result<SeatId, EngineError> {
@@ -70,7 +72,7 @@ mod tests {
     }
 
     fn code(
-        eng: &mut Engine<TestStore, ManualClock>,
+        eng: &mut Engine<MemoryTrailStore, ManualClock>,
         case: &CaseId,
         seat: &SeatId,
         payload: &DataMap,
@@ -81,7 +83,7 @@ mod tests {
             .code()
     }
 
-    fn field(eng: &Engine<TestStore, ManualClock>, case: &CaseId, name: &str) -> ExactJson {
+    fn field(eng: &Engine<MemoryTrailStore, ManualClock>, case: &CaseId, name: &str) -> ExactJson {
         eng.snapshot(case)
             .unwrap()
             .data()
@@ -90,7 +92,7 @@ mod tests {
             .clone()
     }
 
-    fn hash(eng: &Engine<TestStore, ManualClock>, case: &CaseId) -> String {
+    fn hash(eng: &Engine<MemoryTrailStore, ManualClock>, case: &CaseId) -> String {
         field(eng, case, "inputHash").as_str().unwrap().to_owned()
     }
 
@@ -237,11 +239,14 @@ mod tests {
         assert_eq!(replayed.cases(), &eng.snapshots());
     }
 
-    fn forged(eng: &Engine<TestStore, ManualClock>, edit: impl Fn(&mut StoredEntry)) -> TestStore {
+    fn forged(
+        eng: &Engine<MemoryTrailStore, ManualClock>,
+        edit: impl Fn(&mut StoredEntry),
+    ) -> MemoryTrailStore {
         let mut entries = eng.store().read_all().unwrap();
         entries.iter_mut().for_each(edit);
         let artifacts = eng.store().read_spec_artifacts().unwrap();
-        TestStore { artifacts, entries }
+        MemoryTrailStore::from_parts(artifacts, entries)
     }
 
     fn set_value(entry: &mut StoredEntry, key: &str, value: ExactJson) {
@@ -341,7 +346,7 @@ mod tests {
         let spec = parent_spec("").unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
         let validators = ValidatorRegistry::new();
-        let store = TestStore::default();
+        let store = MemoryTrailStore::default();
         let mut eng = Engine::new(
             spec,
             store,

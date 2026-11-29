@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::TrailStore;
+    use telar_core::world::TimestampMs;
 
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -64,7 +66,7 @@ mod tests {
         let fresh = |mode: HookMode, gate: Option<Box<dyn SendGate>>| {
             Engine::new(
                 InstallationSpec::from_json(&spec_json(mode)).unwrap(),
-                TestStore::default(),
+                MemoryTrailStore::default(),
                 ManualClock::new(TimestampMs::new(10)),
                 ValidatorRegistry::new(),
                 (Box::new(NoEvaluators), gate),
@@ -95,7 +97,7 @@ mod tests {
         let seen = Rc::new(RefCell::new(Vec::new()));
         let mut eng = Engine::new(
             InstallationSpec::from_json(&spec_json(HookMode::Send)).unwrap(),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(10)),
             ValidatorRegistry::new(),
             (
@@ -143,7 +145,7 @@ mod tests {
     }
 
     struct Fixture {
-        eng: Engine<TestStore, ManualClock>,
+        eng: Engine<MemoryTrailStore, ManualClock>,
         c1: CaseId,
         w1: SeatId,
         l1: SeatId,
@@ -153,7 +155,7 @@ mod tests {
         let spec = InstallationSpec::from_json(&spec_json(mode)).unwrap();
         let mut eng = Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(10)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), gate_for(mode)),
@@ -214,11 +216,10 @@ mod tests {
             matches!(late.entries[1].fact(), Fact::MessageDelivered(d) if d.seat_id() == &late.seat_id)
         );
         replay_from_store(eng.store(), eng.validators()).unwrap();
-        let mut dropped = TestStore {
-            artifacts: eng.store().artifacts.clone(),
-            entries: eng.store().entries.clone(),
-        };
-        dropped.entries.pop();
+        let artifacts = eng.store().read_spec_artifacts().unwrap();
+        let mut entries = eng.store().read_all().unwrap();
+        entries.pop();
+        let dropped = MemoryTrailStore::from_parts(artifacts, entries);
         assert!(matches!(
             replay_from_store(&dropped, eng.validators()),
             Err(ReplayError::IncompleteBatchPendingDelivery { .. })
@@ -258,34 +259,31 @@ mod tests {
         assert!(matches!(allowed[2].fact(), Fact::MessageDelivered(_)));
         replay_from_store(eng.store(), eng.validators()).unwrap();
 
-        let mut dropped = TestStore {
-            artifacts: eng.store().artifacts.clone(),
-            entries: eng.store().entries.clone(),
-        };
-        dropped.entries.pop();
+        let artifacts = eng.store().read_spec_artifacts().unwrap();
+        let mut entries = eng.store().read_all().unwrap();
+        entries.pop();
+        let dropped = MemoryTrailStore::from_parts(artifacts.clone(), entries);
         assert!(matches!(
             replay_from_store(&dropped, eng.validators()),
             Err(ReplayError::IncompleteBatchPendingDelivery { .. })
         ));
 
-        let mut missing_obs = TestStore {
-            artifacts: eng.store().artifacts.clone(),
-            entries: eng.store().entries.clone(),
-        };
-        let last = missing_obs.entries.pop().unwrap();
-        missing_obs.entries.pop();
-        missing_obs.entries.push(last);
+        let mut entries = eng.store().read_all().unwrap();
+        let last = entries.pop().unwrap();
+        entries.pop();
+        entries.push(last);
+        let missing_obs = MemoryTrailStore::from_parts(artifacts, entries);
         assert!(matches!(
             replay_from_store(&missing_obs, eng.validators()),
             Err(ReplayError::InvalidDelivery { .. })
         ));
     }
 
-    fn copy_store(store: &TestStore) -> TestStore {
-        TestStore {
-            artifacts: store.artifacts.clone(),
-            entries: store.entries.clone(),
-        }
+    fn copy_store(store: &MemoryTrailStore) -> MemoryTrailStore {
+        MemoryTrailStore::from_parts(
+            store.read_spec_artifacts().unwrap(),
+            store.read_all().unwrap(),
+        )
     }
 
     #[test]
@@ -299,8 +297,11 @@ mod tests {
             Fact::MessageDelivered(_)
         ));
         replay_from_store(eng.store(), eng.validators()).unwrap();
-        let mut dropped = copy_store(eng.store());
-        dropped.entries.pop();
+        let dropped = copy_store(eng.store());
+        let artifacts = dropped.read_spec_artifacts().unwrap();
+        let mut entries = dropped.read_all().unwrap();
+        entries.pop();
+        let dropped = MemoryTrailStore::from_parts(artifacts, entries);
         assert!(matches!(
             replay_from_store(&dropped, eng.validators()),
             Err(ReplayError::IncompleteBatchPendingDelivery { .. })
@@ -310,8 +311,9 @@ mod tests {
     #[test]
     fn a_hooked_case_opened_without_delivery_tracking_is_refused() {
         let Fixture { eng, .. } = setup(HookMode::Send);
-        let mut untracked = copy_store(eng.store());
-        let opened = &mut untracked.entries[0];
+        let untracked = copy_store(eng.store());
+        let mut entries = untracked.read_all().unwrap();
+        let opened = &mut entries[0];
         assert_eq!(opened.kind, "case-opened");
         let ExactJson::Object(payload) = &mut opened.payload else {
             panic!("case-opened payload is an object");
@@ -319,6 +321,8 @@ mod tests {
         for marker in ["tracks_delivery", "send_origin", "blind_case_bound"] {
             assert_eq!(payload.remove(marker), Some(ExactJson::Bool(true)));
         }
+        let untracked =
+            MemoryTrailStore::from_parts(untracked.read_spec_artifacts().unwrap(), entries);
         assert!(matches!(
             replay_from_store(&untracked, eng.validators()),
             Err(ReplayError::InvalidDelivery { .. })
@@ -328,12 +332,14 @@ mod tests {
     #[test]
     fn send_origin_without_tracks_delivery_is_refused() {
         let Fixture { eng, .. } = setup(HookMode::Absent);
-        let mut store = copy_store(eng.store());
-        let ExactJson::Object(opened) = &mut store.entries[0].payload else {
+        let store = copy_store(eng.store());
+        let mut entries = store.read_all().unwrap();
+        let ExactJson::Object(opened) = &mut entries[0].payload else {
             panic!("case-opened payload is an object");
         };
         assert_eq!(opened.get("send_origin"), Some(&ExactJson::Bool(true)));
         opened.remove("tracks_delivery");
+        let store = MemoryTrailStore::from_parts(store.read_spec_artifacts().unwrap(), entries);
         let Err(ReplayError::UnwrittenOpenMarkers { markers, .. }) =
             replay_from_store(&store, eng.validators())
         else {
@@ -360,10 +366,12 @@ mod origin {
         NonEmptyString, ProtocolName, RoleName, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::{SeatBinding, SeatId};
-    use telar_core::trail::{Fact, InputDigest};
+    use telar_core::trail::{
+        Entry, Fact, InputDigest, StoredEntry, StoredSpecArtifact, TrailStore,
+    };
     use telar_core::world::{
         CheckEvaluator, GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendOrigin,
-        SendSubject, SendVerdict,
+        SendSubject, SendVerdict, TimestampMs,
     };
 
     type Seen = Rc<RefCell<Vec<SendInput>>>;
@@ -392,7 +400,7 @@ mod origin {
     }
 
     struct World {
-        eng: Engine<TestStore, ManualClock>,
+        eng: Engine<MemoryTrailStore, ManualClock>,
         seen: Seen,
         case: CaseId,
         sender: SeatId,
@@ -406,7 +414,7 @@ mod origin {
         let seen = Seen::default();
         let mut eng = Engine::new(
             InstallationSpec::from_json(spec).unwrap(),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (
@@ -543,7 +551,10 @@ mod origin {
         replay_from_store(w.eng.store(), w.eng.validators()).unwrap();
     }
 
-    fn reopen(store: TestStore, seen: &Seen) -> Result<Engine<TestStore, ManualClock>, String> {
+    fn reopen(
+        store: MemoryTrailStore,
+        seen: &Seen,
+    ) -> Result<Engine<MemoryTrailStore, ManualClock>, String> {
         let seen = Rc::clone(seen);
         let gate = move |_: Option<&NamespacedName>| {
             let gate: Box<dyn SendGate> = Box::new(BriefPolicy(seen));
@@ -598,22 +609,22 @@ mod origin {
         payload
     }
 
-    fn without_origin(store: &TestStore, seen: &Seen, hook: usize) -> TestStore {
+    fn without_origin(store: &MemoryTrailStore, seen: &Seen, hook: usize) -> MemoryTrailStore {
         let mut input = seen.borrow()[hook].clone();
         let SendSubject::Message { origin, .. } = &mut input.subject else {
             panic!("a message delivery");
         };
         assert!(origin.take().is_some());
         let digest = InputDigest::from_hook_args(&input.to_hook_args()).unwrap();
-        let mut tampered = store.clone();
-        let mut hooks = tampered
-            .entries
+        let artifacts = store.read_spec_artifacts().unwrap();
+        let mut entries = store.read_all().unwrap();
+        let mut hooks = entries
             .iter_mut()
             .filter(|e| e.kind == "extension-observed");
         let obs = payload(hooks.nth(hook).unwrap());
         let digest = parse_exact_json(&json!(digest.as_str()).to_string()).unwrap();
         obs.insert(String::from("input_digest"), digest);
-        tampered
+        MemoryTrailStore::from_parts(artifacts, entries)
     }
 
     fn assert_digest_refused<T>(result: Result<T, String>) {
@@ -623,7 +634,7 @@ mod origin {
         assert!(reason.contains("digest differs"), "{reason}");
     }
 
-    fn replayed(store: &TestStore) -> Result<(), String> {
+    fn replayed(store: &MemoryTrailStore) -> Result<(), String> {
         let none = &ValidatorRegistry::new();
         let world = replay_from_store_with(store, none, &mut NoEvaluators);
         world.map(drop).map_err(|err| err.to_string())

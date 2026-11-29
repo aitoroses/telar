@@ -7,17 +7,13 @@ mod tests {
         CheckId, DataMap, InstallationSpec, ProtocolName, StoredInstallationSpec,
         ValidatorRegistry, parse_exact_json,
     };
+    use telar_core::trail::TrailStore;
+    use telar_core::world::TimestampMs;
     use telar_core::world::{ManualClock, NoEvaluators};
 
     const GATED_SPEC_JSON: &str =
         include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
     const TWO_CHECK_JSON: &str = r#"{"format":"telar.spec/1","name":"two-check-gate","governedBy":"spec-change","schemas":{"d":{"kind":"struct","fields":{"v":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"},"health":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["boarded","released"],"start":"boarded","final":["released"],"data":"d","children":[],"steps":[{"name":"ship","from":"boarded","to":"released","needs":[{"kind":"check","check":"ci","args":{"v":{"$field":"v"}}},{"kind":"check","check":"health","args":{"v":{"$field":"v"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
-
-    impl TestStore {
-        fn new() -> Self {
-            Self::default()
-        }
-    }
 
     fn dm(entries: &[(&str, Value)]) -> DataMap {
         entries
@@ -38,7 +34,7 @@ mod tests {
         let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
         let mut engine = Engine::new(
             spec,
-            TestStore::new(),
+            MemoryTrailStore::new(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), None),
@@ -71,7 +67,7 @@ mod tests {
             .unwrap();
         let mut engine = Engine::new(
             spec,
-            TestStore::new(),
+            MemoryTrailStore::new(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), None),
@@ -121,7 +117,7 @@ mod tests {
             .unwrap();
         let mut engine = Engine::new(
             spec,
-            TestStore::new(),
+            MemoryTrailStore::new(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), None),
@@ -174,7 +170,7 @@ mod tests {
         let clock = ManualClock::new(TimestampMs::new(100));
         let mut eng = Engine::new(
             spec,
-            TestStore::new(),
+            MemoryTrailStore::new(),
             clock,
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), None),

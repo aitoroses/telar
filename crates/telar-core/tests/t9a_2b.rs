@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::{Entry, Seq, StoredEntry, StoredSpecArtifact, TrailStore};
+    use telar_core::world::TimestampMs;
 
     use serde_json::{Value, json};
     use std::cell::{Cell, RefCell};
@@ -163,7 +165,7 @@ mod tests {
         }
     }
 
-    type Eng = Engine<TestStore, ManualClock>;
+    type Eng = Engine<MemoryTrailStore, ManualClock>;
 
     type Spare = Rc<RefCell<VecDeque<bool>>>;
 
@@ -204,7 +206,7 @@ mod tests {
         let plugin = Rc::new(Cell::new(0));
         let gate = Gate(Rc::new(RefCell::new(verdicts.iter().copied().collect())));
         let hooks: Seams = (Box::new(Plugin(Rc::clone(&plugin))), Some(Box::new(gate)));
-        let (store, validators) = (TestStore::default(), registry());
+        let (store, validators) = (MemoryTrailStore::default(), registry());
         let mut eng = Engine::new(spec, store, at(100), validators, hooks).unwrap();
         let case = eng
             .open_case(&ProtocolName::new("work").unwrap(), data("head", "w"))
@@ -291,20 +293,18 @@ mod tests {
             self.eng.submit_answer(seat, admitted)
         }
 
-        fn replay_only(&self, store: &TestStore) -> Result<ReplayedWorld, ReplayError> {
+        fn replay_only(&self, store: &MemoryTrailStore) -> Result<ReplayedWorld, ReplayError> {
             let mut plugin = Plugin(Rc::clone(&self.plugin));
             replay_from_store_with(store, &(self.validators)(), &mut plugin)
         }
 
-        fn reopen(&self, store: &TestStore) -> Result<Eng, EngineError> {
+        fn reopen(&self, store: &MemoryTrailStore) -> Result<Eng, EngineError> {
             let plugin: Box<dyn CheckEvaluator> = Box::new(Plugin(Rc::clone(&self.plugin)));
             let gate = |_: Option<&NamespacedName>| {
                 let deny: Box<dyn SendGate> = Box::new(Gate(Rc::clone(&self.spare)));
                 Ok(Some(deny))
             };
-            let (artifacts, entries) = (store.artifacts.clone(), store.entries.clone());
-            let stored = TestStore { artifacts, entries };
-            Engine::open_existing(stored, at(100), (self.validators)(), (plugin, gate))
+            Engine::open_existing(store.clone(), at(100), (self.validators)(), (plugin, gate))
         }
 
         fn replays(&self) -> Eng {
@@ -319,17 +319,15 @@ mod tests {
             reopened
         }
 
-        fn edited(&self, edit: impl FnOnce(&mut Vec<StoredEntry>)) -> TestStore {
+        fn edited(&self, edit: impl FnOnce(&mut Vec<StoredEntry>)) -> MemoryTrailStore {
             let live = self.eng.store();
-            let mut store = TestStore {
-                artifacts: live.artifacts.clone(),
-                entries: live.entries.clone(),
-            };
-            edit(&mut store.entries);
-            for (seq, entry) in (1_u64..).zip(store.entries.iter_mut()) {
+            let artifacts = live.read_spec_artifacts().unwrap();
+            let mut entries = live.read_all().unwrap();
+            edit(&mut entries);
+            for (seq, entry) in (1_u64..).zip(entries.iter_mut()) {
                 entry.seq = Some(seq);
             }
-            store
+            MemoryTrailStore::from_parts(artifacts, entries)
         }
 
         fn fails(&self, edit: impl FnOnce(&mut Vec<StoredEntry>)) -> [ReplayError; 2] {
@@ -376,7 +374,7 @@ mod tests {
     #[test]
     fn two_world_inputs_grouped_in_a_miss_batch_fail_both_replay_paths() {
         let w = observed_in_a_miss_batch();
-        let last = w.eng.store().entries.len() - 1;
+        let last = w.eng.store().read_all().unwrap().len() - 1;
         assert_restaged(w.fails(|e| reshape(&mut e[last], |p| p["ok"] = json!(false))));
     }
 
@@ -387,7 +385,7 @@ mod tests {
         w.eng.clock_mut().set(TimestampMs::new(1101));
         assert_eq!(kinds(&w.send("ask")), ["ack-missed", "message-recorded"]);
         w.replays();
-        let last = w.eng.store().entries.len() - 1;
+        let last = w.eng.store().read_all().unwrap().len() - 1;
         assert_restaged(w.fails(|e| e[last].id = String::from("f-999999")));
     }
 
@@ -400,7 +398,7 @@ mod tests {
         let opened = w.eng.open_case(&work, data("head", "x")).unwrap();
         assert_eq!(kinds(&opened.entries)[3..], ["case-opened"]);
         w.replays();
-        let last = w.eng.store().entries.len() - 1;
+        let last = w.eng.store().read_all().unwrap().len() - 1;
         assert_restaged(w.fails(|e| {
             e[last].case_id = Some(String::from("c-000099"));
             reshape(&mut e[last], |p| p["case_id"] = json!("c-000099"));
@@ -420,7 +418,7 @@ mod tests {
             .filter(|e| e.fact().kind_str() == "case-opened");
         assert_eq!(opens.count(), 2, "the miss and the host each open a case");
         w.replays();
-        let first = w.eng.store().entries.len() - opened.entries.len();
+        let first = w.eng.store().read_all().unwrap().len() - opened.entries.len();
         let miss_open = first
             + kinds(&opened.entries)
                 .iter()
@@ -503,10 +501,10 @@ mod tests {
         let mut held = world(&[false], 2);
         let withheld = held.message("quiet");
         let refused = |w: &mut World, message: &FactId, code: &str| {
-            let stored = w.eng.store().entries.len();
+            let stored = w.eng.store().read_all().unwrap().len();
             assert_eq!(w.read(message).unwrap_err().code(), code);
             assert_eq!(
-                w.eng.store().entries.len(),
+                w.eng.store().read_all().unwrap().len(),
                 stored,
                 "a refusal appends nothing"
             );
@@ -550,7 +548,7 @@ mod tests {
     fn clock_advanced_at_ms_mismatch_fails_replay() {
         let mut w = world(&[], 2);
         w.tick(500);
-        let last = w.eng.store().entries.len() - 1;
+        let last = w.eng.store().read_all().unwrap().len() - 1;
         for err in w.fails(|e| e[last].payload = parse_exact_json(r#"{"at_ms":501}"#).unwrap()) {
             assert!(
                 matches!(&err, ReplayError::UnjustifiedAckFact { kind, .. } if kind == "clock-advanced"),
@@ -630,10 +628,10 @@ mod tests {
     fn withheld_seat_refused_until_redelivery_delivers() {
         let mut w = world(&[false], 3);
         let m = w.message("brief");
-        let stored = w.eng.store().entries.len();
+        let stored = w.eng.store().read_all().unwrap().len();
         assert_eq!(w.read(&m).unwrap_err().code(), "MESSAGE_NOT_DELIVERED");
         assert_eq!(
-            w.eng.store().entries.len(),
+            w.eng.store().read_all().unwrap().len(),
             stored,
             "a refusal appends nothing"
         );
@@ -684,7 +682,7 @@ mod tests {
             .eng
             .record_extension_observation(observation, None)
             .unwrap();
-        let stored = &w.eng.store().entries;
+        let stored = &w.eng.store().read_all().unwrap();
         let tail: Vec<&str> = stored[stored.len() - 4..]
             .iter()
             .map(|e| e.kind.as_str())
@@ -713,7 +711,7 @@ mod tests {
         ];
         assert_eq!(kinds(&batch), want);
         w.replays();
-        let n = w.eng.store().entries.len() - 6;
+        let n = w.eng.store().read_all().unwrap().len() - 6;
         for step in 0..3 {
             let errors = w.fails(|e| match step {
                 0 => drop(e.drain(n + 1..n + 3)),
@@ -804,7 +802,7 @@ mod tests {
             "message-read",
         ];
         assert_eq!(kinds(&w.read(&m).unwrap()), late);
-        let read = w.eng.store().entries.len() - 1;
+        let read = w.eng.store().read_all().unwrap().len() - 1;
         for err in w.fails(|e| e[read].at_ms = 1100) {
             assert!(
                 matches!(err, ReplayError::InconsistentBatchTimestamp { .. }),
@@ -842,7 +840,7 @@ mod tests {
         let mut w = world(&[], 2);
         w.message("brief");
         assert_eq!(kinds(&w.tick(1101)), MISS);
-        let n = w.eng.store().entries.len();
+        let n = w.eng.store().read_all().unwrap().len();
         for err in w.fails(|e| drop(e.drain(n - 3..))) {
             assert!(matches!(err, ReplayError::MissingDueMiss { .. }), "{err:?}");
         }
@@ -853,7 +851,7 @@ mod tests {
         let mut w = world(&[], 2);
         w.message("brief");
         assert_eq!(kinds(&w.tick(1101)), MISS);
-        let miss = w.eng.store().entries.len() - 3;
+        let miss = w.eng.store().read_all().unwrap().len() - 3;
         assert_eq!(kinds(&w.tick(1200)), ["clock-advanced"]);
         w.replays();
         assert_restaged(w.fails(|e| stray_miss(e, miss, 1)));
@@ -864,7 +862,7 @@ mod tests {
         let mut w = world(&[], 2);
         let m = w.message("brief");
         assert_eq!(kinds(&w.tick(1101)), MISS);
-        let n = w.eng.store().entries.len();
+        let n = w.eng.store().read_all().unwrap().len();
         assert_restaged(w.fails(|e| early(&mut e[n - 4..])));
         w.eng.clock_mut().set(TimestampMs::new(1150));
         assert_eq!(kinds(&w.read(&m).unwrap()), ["message-read"]);
@@ -891,7 +889,13 @@ mod tests {
             Some(kind) => w.send(kind),
             None => w.eng.advance_clock().unwrap(),
         };
-        let start = w.eng.store().entries.len().saturating_sub(batch.len());
+        let start = w
+            .eng
+            .store()
+            .read_all()
+            .unwrap()
+            .len()
+            .saturating_sub(batch.len());
         let hook = (batch.iter())
             .position(|e| matches!(e.fact(), Fact::ExtensionObserved(_)))
             .unwrap();
@@ -960,18 +964,24 @@ mod tests {
         let seams: Seams = (Box::new(Plugin(Rc::default())), Some(gate));
         let eng = Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             at(100),
             ValidatorRegistry::new(),
             seams,
         );
-        eng.unwrap().store().artifacts[0].clone()
+        eng.unwrap().store().read_spec_artifacts().unwrap()[0].clone()
     }
 
     fn denied_send() -> (World, usize) {
         let mut w = world(&[false], 2);
         let batch = w.send("brief");
-        let start = w.eng.store().entries.len().saturating_sub(batch.len());
+        let start = w
+            .eng
+            .store()
+            .read_all()
+            .unwrap()
+            .len()
+            .saturating_sub(batch.len());
         let hook = (batch.iter())
             .position(|e| matches!(e.fact(), Fact::ExtensionObserved(_)))
             .unwrap();
@@ -980,8 +990,10 @@ mod tests {
 
     fn under_foreign_spec((w, hook): (World, usize)) -> [ReplayError; 2] {
         let foreign = foreign_hook_artifact();
-        let mut store = w.edited(|e| e[hook].spec_version.clone_from(&foreign.cases_hash));
-        store.artifacts.push(foreign);
+        let store = w.edited(|e| e[hook].spec_version.clone_from(&foreign.cases_hash));
+        let mut artifacts = store.read_spec_artifacts().unwrap();
+        artifacts.push(foreign);
+        let store = MemoryTrailStore::from_parts(artifacts, store.read_all().unwrap());
         let EngineError::Replay(reopened) = w.reopen(&store).map(drop).unwrap_err() else {
             panic!("expected a replay error");
         };
@@ -1004,7 +1016,7 @@ mod tests {
         }
     }
 
-    fn fixture_store(raw: &str) -> TestStore {
+    fn fixture_store(raw: &str) -> MemoryTrailStore {
         let v: Value = serde_json::from_str(raw).unwrap();
         let text = |e: &Value, k: &str| e[k].as_str().unwrap().to_owned();
         let int = |n: &Value| {
@@ -1031,15 +1043,15 @@ mod tests {
             kind: text(e, "kind"),
             payload: parse_exact_json(&e["payload"].to_string()).unwrap(),
         };
-        TestStore {
-            artifacts: v["artifacts"]
+        MemoryTrailStore::from_parts(
+            v["artifacts"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .map(artifact)
                 .collect(),
-            entries: v["entries"].as_array().unwrap().iter().map(entry).collect(),
-        }
+            v["entries"].as_array().unwrap().iter().map(entry).collect(),
+        )
     }
 
     fn reopens_fixture(raw: &str, entries: usize, phases: &[(&str, &str)]) {
@@ -1059,7 +1071,7 @@ mod tests {
             Engine::open_existing(store, at(7000), ValidatorRegistry::new(), (seams, live))
                 .unwrap();
         assert_eq!(&eng.snapshots(), replayed.cases());
-        assert_eq!(eng.store().entries.len(), entries);
+        assert_eq!(eng.store().read_all().unwrap().len(), entries);
         let case = |id: &str| replayed.cases()[&CaseId::new(id).unwrap()].phase().as_str();
         for &(id, phase) in phases {
             assert_eq!(case(id), phase);
@@ -1128,7 +1140,8 @@ mod tests {
         assert_eq!((recorded.as_str(), problems.len()), (code, 1));
         assert_eq!(w.eng.snapshots().len(), 1, "no case opens");
         writer_away(&mut w);
-        let away = w.eng.store().entries.last().unwrap();
+        let entries = w.eng.store().read_all().unwrap();
+        let away = entries.last().unwrap();
         assert_eq!(away.kind, "role-availability-changed");
         silent_after(w.replays());
         w
@@ -1159,10 +1172,10 @@ mod tests {
             world_validated((&[], 2), spec, review_note),
             "INVALID_CASE_DATA",
         );
-        let at = (w.eng.store().entries.iter())
+        let at = (w.eng.store().read_all().unwrap().iter())
             .position(|e| e.kind == "ack-miss-open-refused")
             .unwrap();
-        let batch_id = w.eng.store().entries[at].batch_id.clone();
+        let batch_id = w.eng.store().read_all().unwrap()[at].batch_id.clone();
         let missing = ReplayError::MissingMissEffect { batch_id };
         let tampers: [Edit; 3] = [
             |e| reshape(e.last_mut().unwrap(), |p| p["code"] = json!("UNKNOWN_CASE")),
@@ -1195,7 +1208,7 @@ mod tests {
         watchers(&mut w);
         w.eng.clock_mut().set(TimestampMs::new(1101));
         observe(&mut w);
-        let host_input = w.eng.store().entries.len().saturating_sub(6);
+        let host_input = w.eng.store().read_all().unwrap().len().saturating_sub(6);
         (w, host_input)
     }
 
@@ -1233,7 +1246,7 @@ mod tests {
     fn host_input_tampers_fail_both_replay_paths_after_a_miss_prefix() {
         for (tamper, edit, index) in host_input_tampers() {
             let (w, at) = watched(with_brief());
-            let stored = &w.eng.store().entries;
+            let stored = &w.eng.store().read_all().unwrap();
             let layout: Vec<&str> = stored[at - 3..].iter().map(|e| e.kind.as_str()).collect();
             let steps = ["step-taken", "case-closed"];
             let want = [&MISS[1..], &["check-observed"; 2], &steps[..], &steps[..]].concat();
@@ -1420,7 +1433,7 @@ mod tests {
             setup(&mut w);
             w.eng.clock_mut().set(TimestampMs::new(1101));
             write(&mut w);
-            let stored = &w.eng.store().entries;
+            let stored = &w.eng.store().read_all().unwrap();
             let batch = &stored.last().unwrap().batch_id;
             let tail: Vec<&str> = (stored.iter())
                 .filter(|e| &e.batch_id == batch)
@@ -1454,7 +1467,7 @@ mod tests {
         setup(&mut w);
         w.eng.clock_mut().set(TimestampMs::new(1101));
         write(&mut w);
-        let stored = &w.eng.store().entries;
+        let stored = &w.eng.store().read_all().unwrap();
         let batch = &stored.last().unwrap().batch_id;
         let at = (stored.iter().position(|e| &e.batch_id == batch)).unwrap();
         let at = at.saturating_add(3);
@@ -1581,7 +1594,7 @@ mod tests {
         w.message("late");
         w.eng.clock_mut().set(TimestampMs::new(1101));
         writer_away(&mut w);
-        let stored = &w.eng.store().entries;
+        let stored = &w.eng.store().read_all().unwrap();
         let n = stored.len() - 4;
         let tail: Vec<&str> = stored[n..].iter().map(|e| e.kind.as_str()).collect();
         let host = "role-availability-changed";
@@ -1602,7 +1615,7 @@ mod tests {
         let mut w = world(&[], 2);
         w.message("late");
         w.tick(1101);
-        let opened = w.eng.store().entries.len() - 2;
+        let opened = w.eng.store().read_all().unwrap().len() - 2;
         let edits: [EditAt; 4] = [
             |e, at| drop(e.remove(at)),
             |e, at| reshape(&mut e[at], |p| p["data"]["note"] = json!("other")),
@@ -1668,10 +1681,10 @@ mod tests {
     }
 
     fn refused(w: &mut World, code: &str, write: impl FnOnce(&mut World) -> EngineError) {
-        let stored = w.eng.store().entries.len();
+        let stored = w.eng.store().read_all().unwrap().len();
         assert_eq!(write(w).code(), code);
         assert_eq!(
-            w.eng.store().entries.len(),
+            w.eng.store().read_all().unwrap().len(),
             stored,
             "{code} appends nothing"
         );
@@ -1856,8 +1869,8 @@ mod tests {
         let mut w = world(&[], 2);
         let ask = w.message("ask");
         lead_ack(&mut w, &ask).unwrap();
-        let acked = w.eng.store().entries.len() - 1;
-        let batch_id = w.eng.store().entries[acked].batch_id.clone();
+        let acked = w.eng.store().read_all().unwrap().len() - 1;
+        let batch_id = w.eng.store().read_all().unwrap()[acked].batch_id.clone();
         for err in w.fails(|e| reshape(&mut e[acked], |p| p["role"] = json!("writer"))) {
             assert_eq!(
                 err,

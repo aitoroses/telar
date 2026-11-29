@@ -12,6 +12,8 @@ mod tests {
         StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::SeatBinding;
+    use telar_core::trail::{StoredEntry, TrailStore};
+    use telar_core::world::TimestampMs;
     use telar_core::world::{CheckEvaluator, Evaluation, EvaluatorError, ManualClock};
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"t7a-computed","governedBy":"ops","schemas":{"cmp-args":{"kind":"struct","fields":{"left":{"schema":{"kind":"number"}},"right":{"schema":{"kind":"number"}}}},"pos-args":{"kind":"struct","fields":{"left":{"schema":{"kind":"number","min":0}},"right":{"schema":{"kind":"number"}}}},"ci-args":{"kind":"struct","fields":{"tag":{"schema":{"kind":"string","nonEmpty":true}}}},"data":{"kind":"struct","fields":{"score":{"schema":{"kind":"number"}},"limit":{"schema":{"kind":"number"}},"tag":{"schema":{"kind":"string","nonEmpty":true}},"missing":{"schema":{"kind":"number"},"optional":true}}},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{"cmp.gt":{"input":"cmp-args","evaluator":"telar.std/compare/1"},"cmp.pos":{"input":"pos-args","evaluator":"telar.std/compare/1"},"guild.gt":{"input":"cmp-args","evaluator":"guild.gt"},"guild.alias":{"input":"cmp-args","evaluator":"guild.gt"},"world.ci":{"input":"ci-args"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["waiting","left","right"],"start":"waiting","final":["left","right"],"data":"data","openData":"data","children":[],"steps":[STEPS]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
@@ -64,7 +66,7 @@ mod tests {
         format!(r#"{{"name":"{name}","from":"waiting","to":"{to}","needs":[{needs}],"then":[]}}"#)
     }
 
-    fn engine(steps: &[String]) -> Engine<TestStore, ManualClock> {
+    fn engine(steps: &[String]) -> Engine<MemoryTrailStore, ManualClock> {
         let json = SPEC.replace("STEPS", &steps.join(","));
         let spec: InstallationSpec = StoredInstallationSpec::from_json_str(&json)
             .unwrap()
@@ -73,7 +75,7 @@ mod tests {
         let clock = ManualClock::new(TimestampMs::new(100));
         Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             clock,
             ValidatorRegistry::new(),
             (Box::new(GreaterThan), None),
@@ -100,21 +102,21 @@ mod tests {
         CheckId::new("world.ci").unwrap()
     }
 
-    fn observe_ci(eng: &mut Engine<TestStore, ManualClock>) -> Result<(), EngineError> {
+    fn observe_ci(eng: &mut Engine<MemoryTrailStore, ManualClock>) -> Result<(), EngineError> {
         let args = dm(&[("tag", "\"t\"")]);
         eng.observe_check(&ci_id(), &args, CheckOutcome::Passed, None)
             .map(drop)
     }
 
-    fn gated() -> Engine<TestStore, ManualClock> {
+    fn gated() -> Engine<MemoryTrailStore, ManualClock> {
         engine(&[step("go", "left", &[CI, &cmp("cmp.gt")])])
     }
 
-    fn replay(eng: &Engine<TestStore, ManualClock>) -> ReplayedWorld {
+    fn replay(eng: &Engine<MemoryTrailStore, ManualClock>) -> ReplayedWorld {
         replay_from_store_with(eng.store(), eng.validators(), &mut GreaterThan).unwrap()
     }
 
-    fn computed(eng: &Engine<TestStore, ManualClock>) -> usize {
+    fn computed(eng: &Engine<MemoryTrailStore, ManualClock>) -> usize {
         let facts = eng.store().read_all().unwrap();
         facts
             .iter()
@@ -220,7 +222,7 @@ mod tests {
             }
         }
         let artifacts = eng.store().read_spec_artifacts().unwrap();
-        let forged = TestStore { artifacts, entries };
+        let forged = MemoryTrailStore::from_parts(artifacts, entries);
         let err = replay_from_store_with(&forged, &ValidatorRegistry::new(), &mut GreaterThan)
             .unwrap_err();
         assert!(
@@ -229,11 +231,11 @@ mod tests {
         );
     }
 
-    fn cut(eng: &Engine<TestStore, ManualClock>, keep: usize) -> ReplayError {
+    fn cut(eng: &Engine<MemoryTrailStore, ManualClock>, keep: usize) -> ReplayError {
         let mut entries = eng.store().read_all().unwrap();
         entries.truncate(keep);
         let artifacts = eng.store().read_spec_artifacts().unwrap();
-        let cut = TestStore { artifacts, entries };
+        let cut = MemoryTrailStore::from_parts(artifacts, entries);
         replay_from_store_with(&cut, &ValidatorRegistry::new(), &mut GreaterThan).unwrap_err()
     }
 
@@ -287,7 +289,7 @@ mod tests {
         let clock = ManualClock::new(TimestampMs::new(100));
         let mut eng = Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             clock,
             ValidatorRegistry::new(),
             (Box::new(Counting(Rc::clone(&calls))), None),
@@ -312,13 +314,13 @@ mod tests {
     }
 
     fn forge(
-        eng: &Engine<TestStore, ManualClock>,
+        eng: &Engine<MemoryTrailStore, ManualClock>,
         edit: impl FnOnce(&mut Vec<StoredEntry>),
     ) -> Result<ReplayedWorld, ReplayError> {
         let mut entries = eng.store().read_all()?;
         edit(&mut entries);
         let artifacts = eng.store().read_spec_artifacts()?;
-        let forged = TestStore { artifacts, entries };
+        let forged = MemoryTrailStore::from_parts(artifacts, entries);
         replay_from_store_with(&forged, &ValidatorRegistry::new(), &mut GreaterThan)
     }
 
@@ -356,7 +358,7 @@ mod tests {
 
     const KID: &str = r#""kid":{"states":["open","done"],"start":"open","final":["done"],"data":"ans","openData":"ans","children":[],"steps":[{"name":"finish","from":"open","to":"done","needs":[ANSWER],"then":[]}]}"#;
 
-    fn spawning(check: &str) -> Engine<TestStore, ManualClock> {
+    fn spawning(check: &str) -> Engine<MemoryTrailStore, ManualClock> {
         let spawn = r#"{"name":"spawn","from":"start","to":"waiting","needs":[],"then":[{"kind":"open-child","protocol":"kid","forRole":"lead","dataMap":{"text":{"$literal":"n"}}}]}"#;
         let finish = format!(
             r#"{{"name":"finish","from":"waiting","to":"left","needs":[{}],"then":[]}}"#,
@@ -379,7 +381,7 @@ mod tests {
         let clock = ManualClock::new(TimestampMs::new(100));
         Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             clock,
             ValidatorRegistry::new(),
             (Box::new(GreaterThan), None),
@@ -412,7 +414,7 @@ mod tests {
         assert!(undecided(&err, "no exit of deciding state"), "{err:?}");
     }
 
-    fn twin_plugin_checks() -> Engine<TestStore, ManualClock> {
+    fn twin_plugin_checks() -> Engine<MemoryTrailStore, ManualClock> {
         let twin = cmp("guild.gt").replace("guild.gt", "guild.alias");
         let any = format!(r#"{{"kind":"any","of":[{},{twin}]}}"#, cmp("guild.gt"));
         let mut eng = engine(&[step("go", "left", &[&any])]);

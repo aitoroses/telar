@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::{StoredEntry, StoredSpecArtifact, TrailStore};
+    use telar_core::world::TimestampMs;
 
     use std::collections::BTreeSet;
     use telar_core::case::{Engine, replay_from_store_with};
@@ -81,7 +83,7 @@ mod tests {
             .unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
         let validators = ValidatorRegistry::new();
-        let store = TestStore::default();
+        let store = MemoryTrailStore::default();
         let mut eng = Engine::new(spec, store, clock, validators, (Box::new(judge), None)).unwrap();
         let data: DataMap = [("x".to_owned(), parse_exact_json(x).unwrap())].into();
         eng.open_case(&ProtocolName::new("p").unwrap(), data).ok()?;
@@ -181,10 +183,7 @@ mod tests {
     }
 
     fn verdict(run: &Run, (label, forged): &Forgery, writes: &BTreeSet<Written>) -> String {
-        let forged_store = TestStore {
-            artifacts: run.artifacts.clone(),
-            entries: forged.clone(),
-        };
+        let forged_store = MemoryTrailStore::from_parts(run.artifacts.clone(), forged.clone());
         let validators = ValidatorRegistry::new();
         let outcome = replay_from_store_with(&forged_store, &validators, &mut Judge(None));
         let story = format!(

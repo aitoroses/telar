@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::{StoredEntry, StoredSpecArtifact, TrailStore};
+    use telar_core::world::TimestampMs;
     include!("common/fixture.rs");
 
     use serde_json::json;
@@ -13,7 +15,7 @@ mod tests {
         CheckEvaluator, GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendVerdict,
     };
 
-    type Eng = Engine<TestStore, ManualClock>;
+    type Eng = Engine<MemoryTrailStore, ManualClock>;
     type Opened = (String, Vec<&'static str>);
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,14 +91,14 @@ mod tests {
         let spec = StoredInstallationSpec::from_json_str(&spawning_spec(hooks)).unwrap();
         let mut eng = Engine::new(
             spec.admit().unwrap(),
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), (hooks == Hooks::Send).then(allow)),
         )
         .unwrap();
         let opened = append_open(&mut eng, "outcome", DataMap::new());
-        let opens = opened_markers(&eng.store().entries);
+        let opens = opened_markers(&eng.store().read_all().unwrap());
         assert_eq!(
             opens.len(),
             2,
@@ -106,19 +108,19 @@ mod tests {
         eng
     }
 
-    fn reopen(store: TestStore) -> Result<Eng, EngineError> {
+    fn reopen(store: MemoryTrailStore) -> Result<Eng, EngineError> {
         let clock = ManualClock::new(TimestampMs::new(200));
         let gate = |hook: Option<&NamespacedName>| Ok::<_, GateError>(hook.map(|_| allow()));
         let plugins: (Box<dyn CheckEvaluator>, _) = (Box::new(NoEvaluators), gate);
         Engine::open_existing(store, clock, ValidatorRegistry::new(), plugins)
     }
 
-    fn both_paths_accept(store: &TestStore) -> Eng {
+    fn both_paths_accept(store: &MemoryTrailStore) -> Eng {
         replay_from_store(store, &ValidatorRegistry::new()).unwrap();
         reopen(store.clone()).unwrap()
     }
 
-    fn both_paths_refuse(store: &TestStore) -> [ReplayError; 2] {
+    fn both_paths_refuse(store: &MemoryTrailStore) -> [ReplayError; 2] {
         let replayed = replay_from_store(store, &ValidatorRegistry::new()).unwrap_err();
         let Err(EngineError::Replay(reopened)) = reopen(store.clone()).map(drop) else {
             panic!("reopening must fail replay");
@@ -152,18 +154,15 @@ mod tests {
         opens.map(marked).collect()
     }
 
-    fn without(store: &TestStore, nth_open: usize, marker: &str) -> TestStore {
-        let mut forged = store.clone();
-        let open = forged
-            .entries
-            .iter_mut()
-            .filter(|e| e.kind == "case-opened");
+    fn without(store: &MemoryTrailStore, nth_open: usize, marker: &str) -> MemoryTrailStore {
+        let mut entries = store.read_all().unwrap();
+        let open = entries.iter_mut().filter(|e| e.kind == "case-opened");
         let entry = open.into_iter().nth(nth_open).unwrap();
         let ExactJson::Object(payload) = &mut entry.payload else {
             panic!("case-opened payload is an object");
         };
         assert_eq!(payload.remove(marker), Some(ExactJson::Bool(true)));
-        forged
+        MemoryTrailStore::from_parts(store.read_spec_artifacts().unwrap(), entries)
     }
 
     fn head(value: &str) -> DataMap {
@@ -172,9 +171,9 @@ mod tests {
 
     fn appends_a_current_open(raw: &str, protocol: &str, data: DataMap) {
         let mut eng = both_paths_accept(&fixture_store(raw));
-        let before = opened_markers(&eng.store().entries).len();
+        let before = opened_markers(&eng.store().read_all().unwrap()).len();
         append_open(&mut eng, protocol, data);
-        let after = opened_markers(&eng.store().entries);
+        let after = opened_markers(&eng.store().read_all().unwrap());
         let (_, appended) = &after[before];
         let linked = appended.first() == Some(&"links_bounds");
         assert_eq!(&appended[usize::from(linked)..], BLIND_CASE_BOUND);
@@ -183,7 +182,7 @@ mod tests {
 
     fn assert_versions(raw: &str, expected: &[&[&str]]) {
         let store = fixture_store(raw);
-        let recorded = opened_markers(&store.entries);
+        let recorded = opened_markers(store.entries());
         let markers: Vec<&[&str]> = recorded.iter().map(|(_, m)| m.as_slice()).collect();
         assert_eq!(markers, expected);
     }
@@ -253,7 +252,7 @@ mod tests {
     #[test]
     fn blind_case_bound_writer_trail_replays_on_both_paths() {
         let eng = spawned(Hooks::Send);
-        let opens = opened_markers(&eng.store().entries);
+        let opens = opened_markers(&eng.store().read_all().unwrap());
         let batch = String::from("b-000001");
         assert_eq!(
             opens,

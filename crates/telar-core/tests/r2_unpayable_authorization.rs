@@ -3,7 +3,7 @@
 include!("common/mod.rs");
 
 mod tests {
-    use super::TestStore;
+    use super::MemoryTrailStore;
     use serde_json::{Value, json};
     use telar_core::case::{CasePhase, DebtSubject, Engine, replay_from_store};
     use telar_core::protocol::{
@@ -11,6 +11,7 @@ mod tests {
         StateName, StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::SeatId;
+    use telar_core::trail::TrailStore;
     use telar_core::trail::{StoredEntry, StoredProvenance, StoredSpecArtifact};
     use telar_core::world::{Clock, NoEvaluators, TimestampMs};
 
@@ -69,18 +70,18 @@ mod tests {
         }
     }
 
-    fn pinned_unpayable_store(spec: &Value) -> TestStore {
+    fn pinned_unpayable_store(spec: &Value) -> MemoryTrailStore {
         let mut cases_only = spec.clone();
         cases_only.as_object_mut().unwrap().remove("roster");
         let pinned = CasesSpec::from_canonical_json(&cases_only.to_string()).unwrap();
         let hash = pinned.cases_hash().as_str().to_owned();
-        TestStore {
-            artifacts: vec![StoredSpecArtifact {
+        MemoryTrailStore::from_parts(
+            vec![StoredSpecArtifact {
                 cases_hash: hash.clone(),
                 canonical_json: pinned.canonical_cases_json().to_owned(),
                 stored_at_ms: 1_767_225_600_000,
             }],
-            entries: vec![
+            vec![
                 stored_entry(
                     (1, "b-000001", "f-000001"),
                     (Some("c-000001"), &hash),
@@ -103,17 +104,17 @@ mod tests {
                     }),
                 ),
             ],
-        }
+        )
     }
 
-    fn clone_store(store: &TestStore) -> TestStore {
-        TestStore {
-            artifacts: store.artifacts.clone(),
-            entries: store.entries.clone(),
-        }
+    fn clone_store(store: &MemoryTrailStore) -> MemoryTrailStore {
+        MemoryTrailStore::from_parts(
+            store.read_spec_artifacts().unwrap(),
+            store.read_all().unwrap(),
+        )
     }
 
-    fn reopen(store: &TestStore, at_ms: i64) -> Engine<TestStore, FixedClock> {
+    fn reopen(store: &MemoryTrailStore, at_ms: i64) -> Engine<MemoryTrailStore, FixedClock> {
         Engine::open_existing(
             clone_store(store),
             FixedClock(at_ms),

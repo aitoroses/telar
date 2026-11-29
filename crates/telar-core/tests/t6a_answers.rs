@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
     include!("common/mod.rs");
+    use telar_core::trail::{Entry, TrailStore};
+    use telar_core::world::TimestampMs;
 
     use telar_core::case::{
         DebtSubject::State, Engine, EngineError, OpenDebt, answer_instructions,
@@ -47,13 +49,13 @@ mod tests {
     const UNION_STEPS: &str = r#""steps":[{"name":"s-note","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"union-ans","variants":["Note"]}],"then":[]},{"name":"s-merge","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"union-ans","variants":["Merge"]}],"then":[]}]"#;
     const MATRIX_STEPS: &str = r#""steps":[{"name":"s-mat","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"matrix-ans"}],"then":[]}]"#;
 
-    type Eng = Engine<TestStore, ManualClock>;
+    type Eng = Engine<MemoryTrailStore, ManualClock>;
 
     fn seated(steps: &str) -> (Eng, CaseId, SeatId) {
         let spec = InstallationSpec::from_json(&SPEC_JSON.replace(UNION_STEPS, steps)).unwrap();
         let mut eng = Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             reg(),
             (Box::new(NoEvaluators), None),
@@ -194,7 +196,7 @@ mod tests {
         let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
         let mut eng = Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             reg(),
             (Box::new(NoEvaluators), None),
@@ -236,7 +238,7 @@ mod tests {
         let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
         let mut eng = Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(10)),
             reg(),
             (Box::new(NoEvaluators), None),
@@ -250,10 +252,10 @@ mod tests {
             .bind_seat(RoleName::new("actor").unwrap(), SeatBinding::All)
             .unwrap()
             .seat_id;
-        let cloned_store = TestStore {
-            artifacts: eng.store().artifacts.clone(),
-            entries: eng.store().entries.clone(),
-        };
+        let cloned_store = MemoryTrailStore::from_parts(
+            eng.store().read_spec_artifacts().unwrap(),
+            eng.store().read_all().unwrap(),
+        );
         let clock = ManualClock::new(TimestampMs::new(20));
         let mut reopened = Engine::open_existing(
             cloned_store,
@@ -277,7 +279,7 @@ mod tests {
         let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
         let mut eng = Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             reg(),
             (Box::new(NoEvaluators), None),
@@ -292,12 +294,18 @@ mod tests {
             .unwrap()
             .seat_id;
         let note = dm(&[("_tag", r#""Note""#), ("text", r#""clean""#)]);
-        let before = (eng.store().entries.len(), eng.snapshot(&cid).cloned());
+        let before = (
+            eng.store().read_all().unwrap().len(),
+            eng.snapshot(&cid).cloned(),
+        );
         let rehearsed = eng
             .rehearse_answer(&sid, eng.admit_answer(&cid, &sid, State, &note).unwrap())
             .unwrap();
         assert_eq!(
-            (eng.store().entries.len(), eng.snapshot(&cid).cloned()),
+            (
+                eng.store().read_all().unwrap().len(),
+                eng.snapshot(&cid).cloned()
+            ),
             before
         );
         let submitted = eng
@@ -319,7 +327,7 @@ mod variant_instructions {
         DataMap, InstallationSpec, NonEmptyString, ProtocolName, RoleName, ValidatorRegistry,
     };
     use telar_core::seat::SeatBinding;
-    use telar_core::world::{ManualClock, NoEvaluators};
+    use telar_core::world::{ManualClock, NoEvaluators, TimestampMs};
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"t6a-var","governedBy":"ops","schemas":{"d":{"kind":"struct","fields":{}},"ans":{"kind":"union","tag":"_tag","variants":{"Defer":{"kind":"struct","fields":{"_tag":{"schema":{"kind":"literal","value":"Defer"}},"shared":{"schema":{"kind":"number","integer":true,"description":"Defer days"}}}},"Merge":{"kind":"struct","fields":{"_tag":{"schema":{"kind":"literal","value":"Merge"}},"shared":{"schema":{"kind":"string","nonEmpty":true,"description":"Merge summary"}}}}}}},"classes":{"ops":{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}},"roles":{"actor":{"view":"all"}},"checks":{},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"s-defer","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"ans","variants":["Defer"]}],"then":[]},{"name":"s-merge","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"ans","variants":["Merge"]}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
@@ -329,7 +337,7 @@ mod variant_instructions {
         let cases = spec.cases().clone();
         let mut eng = Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(0)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), None),
