@@ -694,12 +694,19 @@ impl AdmittedRoleAnswerShape {
 
     #[must_use]
     pub fn resolve_step(&self, payload: &DataMap) -> Option<&StepName> {
+        let variant = self
+            .tag
+            .as_deref()
+            .and_then(|tag| payload.get(tag)?.as_str());
+        self.resolve_variant(variant)
+    }
+
+    #[must_use]
+    pub fn resolve_variant(&self, variant: Option<&str>) -> Option<&StepName> {
         if let Some(step) = &self.catch_all_step {
             return Some(step);
         }
-        let tag_field = self.tag.as_deref()?;
-        let variant = payload.get(tag_field)?.as_str()?;
-        self.variant_steps.get(variant)
+        self.variant_steps.get(variant?)
     }
 }
 

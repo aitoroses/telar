@@ -211,7 +211,7 @@ pub(super) fn seatings(eng: &Eng) -> Vec<Action> {
             let seat = Action::Seat {
                 case: case.clone(),
                 role: need.role().clone(),
-                labels: need_labels(&need),
+                labels: need.labels().clone(),
             };
             if uncovered && !out.contains(&seat) {
                 out.push(seat);
@@ -219,12 +219,6 @@ pub(super) fn seatings(eng: &Eng) -> Vec<Action> {
         }
     }
     out
-}
-
-fn need_labels(need: &AnswerNeed) -> SeatLabels {
-    let label = need.label();
-    let pair = label.and_then(|l| l.values().first().map(|v| (l.key().clone(), v.clone())));
-    pair.into_iter().collect()
 }
 
 pub(super) fn stranded(eng: &Eng) -> Vec<CaseSnapshot> {

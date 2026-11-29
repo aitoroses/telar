@@ -1,4 +1,5 @@
 mod acks;
+mod admission;
 mod answer;
 mod computed;
 mod delivery;
@@ -11,6 +12,7 @@ mod reducer;
 mod rule_version;
 mod steps;
 
+pub use self::admission::{Admission, Candidate};
 pub use self::answer::{AdmittedAnswer, answer_instructions, answer_instructions_for_variant};
 pub use self::engine::{
     BoundSeat, Engine, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability,
