@@ -28,7 +28,22 @@ test:
     cargo test --doc --workspace --locked
 
 formal:
+    #!/usr/bin/env bash
+    set -euo pipefail
     cargo nextest run --locked --cargo-profile release -p telar-core --run-ignored all --test explore --test explore_decisions --test number_rule
+    meta="$(mktemp -d)"
+    trap 'rm -rf "$meta"' EXIT
+    pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/pass" -config formal/host-nudge/HostNudge.cfg formal/host-nudge/HostNudge.tla
+    check_violation() {
+        cfg="$1" expect="$2"
+        out="$(pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/$(basename "$cfg" .cfg)" -config "$cfg" formal/host-nudge/HostNudge.tla 2>&1)" && status=0 || status=$?
+        [ "$status" -ne 0 ] && grep -qF -- "$expect" <<<"$out" || { echo "missed $(basename "$cfg"): wanted \"$expect\" (exit $status)"; echo "$out"; exit 1; }
+        echo "caught $(basename "$cfg" .cfg): $expect"
+    }
+    check_violation formal/host-nudge/HostNudgeReachesReported.cfg "Error: Invariant NeverReported is violated."
+    check_violation formal/host-nudge/HostNudgeToldOnce.cfg "Error: Temporal property Liveness was violated."
+    check_violation formal/host-nudge/HostNudgeToldSet.cfg "Error: Invariant RecurrenceWakes is violated."
+    check_violation formal/host-nudge/HostNudgeWithCaseState.cfg "Error: Invariant NoRepeat is violated."
 
 formal-mutants:
     #!/usr/bin/env bash

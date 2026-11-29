@@ -725,8 +725,8 @@ pub fn canonicalize_json(value: &Value) -> Result<String, CanonicalError> {
 }
 
 #[must_use]
-pub fn sha256_hex(input: &str) -> String {
-    let digest = Sha256::digest(input.as_bytes());
+pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
     for byte in digest {
         if write!(out, "{byte:02x}").is_err() {
@@ -734,4 +734,9 @@ pub fn sha256_hex(input: &str) -> String {
         }
     }
     out
+}
+
+#[must_use]
+pub fn sha256_hex(input: &str) -> String {
+    sha256_bytes_hex(input.as_bytes())
 }

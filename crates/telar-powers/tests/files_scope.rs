@@ -26,6 +26,11 @@ mod tests {
 
         let power = files_power_for(&dir);
         assert_eq!(power.read_to_string("hello.txt").unwrap(), "ok");
+        assert_eq!(power.read_bytes("hello.txt").unwrap(), b"ok");
+        assert!(matches!(
+            power.read_bytes("missing.txt").unwrap_err(),
+            FilesError::NotFound { .. }
+        ));
         assert!(matches!(
             power.read_to_string("../secret.txt").unwrap_err(),
             FilesError::PathEscape { .. }
