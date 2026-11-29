@@ -112,6 +112,72 @@ impl FilesPower {
         })
     }
 
+    pub fn ensure_root(&self) -> Result<(), FilesError> {
+        reject_if_symlink(&self.root)?;
+        fs::create_dir_all(&self.root).map_err(|err| FilesError::Io {
+            message: err.to_string(),
+        })?;
+        drop(canonical_root_dir(&self.root)?);
+        Ok(())
+    }
+
+    pub fn exists(&self, relative_path: &str) -> Result<bool, FilesError> {
+        let canonical_root = canonical_root_dir(&self.root)?;
+        let rel = parse_relative_path(relative_path)?;
+        let candidate = walk_existing_without_symlinks(&canonical_root, &rel)?;
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(FilesError::Io {
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    pub fn list_files(&self, relative_path: &str) -> Result<Vec<String>, FilesError> {
+        let canonical_root = canonical_root_dir(&self.root)?;
+        let (target, _) = match resolve_entry_under_root(&canonical_root, relative_path) {
+            Ok(pair) => pair,
+            Err(FilesError::NotFound { .. }) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let entries = fs::read_dir(&target).map_err(|err| FilesError::Io {
+            message: err.to_string(),
+        })?;
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|err| FilesError::Io {
+                message: err.to_string(),
+            })?;
+            let path = entry.path();
+            reject_if_symlink(&path)?;
+            let meta = fs::symlink_metadata(&path).map_err(|err| FilesError::Io {
+                message: err.to_string(),
+            })?;
+            if !meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && let Some(name) = entry.file_name().to_str()
+            {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    pub fn remove_file(&self, relative_path: &str) -> Result<(), FilesError> {
+        let canonical_root = canonical_root_dir(&self.root)?;
+        let rel = parse_relative_path(relative_path)?;
+        let candidate = walk_existing_without_symlinks(&canonical_root, &rel)?;
+        match fs::remove_file(&candidate) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(FilesError::Io {
+                message: err.to_string(),
+            }),
+        }
+    }
+
     pub fn write_new_string(&self, relative_path: &str, content: &str) -> Result<bool, FilesError> {
         let io_error = |err: io::Error| FilesError::Io {
             message: err.to_string(),
