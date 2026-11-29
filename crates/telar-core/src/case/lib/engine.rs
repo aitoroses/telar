@@ -3,10 +3,12 @@ use super::answer::AdmittedAnswer;
 use super::computed::{BatchEvaluator, Decision, Memo, RecordedPlugins, Selector, select_step};
 use super::delivery::{build_message_send_input, build_send_input};
 use super::effects::{OpenDataProblem, PendingEffect, admit_external_open_data};
-use super::engine_ops::{run_admit_answer, run_send_message, run_submit_answer};
+use super::engine_ops::{
+    compute_message_moves, run_admit_answer, run_send_message, run_submit_answer,
+};
 use super::queries::{
-    DebtSubject, OpenDebt, OpenReceipt, compute_case_debts, compute_open_receipts,
-    compute_seat_debts, compute_table_seat_view,
+    AnswerNeed, DebtSubject, MessageMove, OpenDebt, OpenReceipt, compute_answer_needs,
+    compute_case_debts, compute_open_receipts, compute_seat_debts, compute_table_seat_view,
 };
 use super::reducer::has_open_children;
 use super::rule_version::{Marker, RuleVersion};
@@ -433,6 +435,16 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     #[must_use]
     pub fn seat_debts(&self, seat_id: &SeatId) -> Vec<OpenDebt> {
         compute_seat_debts(self.reducer.artifacts(), self.reducer.table(), seat_id)
+    }
+
+    #[must_use]
+    pub fn payable_answer_needs(&self, case_id: &CaseId) -> Vec<AnswerNeed> {
+        compute_answer_needs(self.reducer.artifacts(), self.reducer.table(), case_id)
+    }
+
+    #[must_use]
+    pub fn message_moves(&self, case_id: &CaseId) -> Vec<MessageMove> {
+        compute_message_moves(&self.cases, self.reducer.table(), case_id)
     }
 
     #[must_use]
