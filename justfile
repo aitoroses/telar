@@ -1,4 +1,4 @@
-check: fmt-check source-check rules lint test hygiene adr-status
+check: fmt-check lint test hygiene
 
 fmt:
     cargo fmt --all
@@ -6,12 +6,11 @@ fmt:
 fmt-check:
     cargo fmt --all --check
 
-source-check:
-    cargo run --quiet --locked -p telar-source-check -- .
-
-rules:
+lint:
     #!/usr/bin/env bash
     set -euo pipefail
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo run --quiet --locked -p telar-source-check -- .
     ast-grep test --skip-snapshot-tests
     base=""
     if git rev-parse --verify --quiet "${TELAR_MAIN:-origin/main}" >/dev/null 2>&1; then
@@ -23,13 +22,9 @@ rules:
         scripts/rules.sh check
     fi
 
-lint:
-    cargo clippy --workspace --all-targets --locked -- -D warnings
-
-test: test-workspace test-core
-
-test-workspace:
-    cargo nextest run --workspace --locked
+test:
+    cargo nextest run --locked -p telar-core
+    cargo nextest run --workspace --exclude telar-core --locked
     cargo test --doc --workspace --locked
 
 formal:
@@ -49,9 +44,6 @@ formal-mutants:
         echo "caught $name: $expect"
     done
 
-test-core:
-    cargo nextest run --locked -p telar-core
-
 watch:
     bacon test
 
@@ -60,8 +52,6 @@ hygiene:
     taplo check
     actionlint
     zizmor .github/workflows
-
-adr-status:
     awk -f scripts/adr-status.awk docs/adr/*.md
 
 map:
