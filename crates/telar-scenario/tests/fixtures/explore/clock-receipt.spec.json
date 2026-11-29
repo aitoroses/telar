@@ -1,0 +1,33 @@
+{
+  "format": "telar.spec/1",
+  "name": "clock-receipt",
+  "governedBy": "ops",
+  "schemas": {
+    "empty": {"kind": "struct", "fields": {}},
+    "str": {"kind": "string", "nonEmpty": true},
+    "note": {"kind": "struct", "fields": {"text": {"schema": {"kind": "ref", "schema": "str"}}}}
+  },
+  "classes": {"ops": {"authorizedRoles": ["writer"], "requires": [], "admitsImpossible": false}},
+  "roles": {"writer": {"view": "all"}, "lead": {"view": "all"}},
+  "checks": {},
+  "actions": {},
+  "messages": {
+    "brief": {"payload": "note", "template": "{{text}}", "ack": {"kind": "read", "within": 1000, "onMiss": [{"kind": "redeliver"}]}},
+    "reply": {"payload": "note", "template": "{{text}}", "ack": {"kind": "none"}}
+  },
+  "root": "work",
+  "protocols": {
+    "work": {
+      "states": ["open", "asked", "done"],
+      "start": "open",
+      "final": ["done"],
+      "data": "empty",
+      "children": [],
+      "steps": [
+        {"name": "ask", "from": "open", "to": "asked", "needs": [{"kind": "answer", "roles": ["writer"], "shape": "empty"}], "then": [{"kind": "emit-message", "messageKind": "brief", "toRole": "lead", "payloadMap": {"text": {"$literal": "read this"}}}]},
+        {"name": "close", "from": "asked", "to": "done", "needs": [{"kind": "message", "messageKind": "reply", "fromRoles": ["lead"]}], "then": []}
+      ]
+    }
+  },
+  "roster": {"seating": {}, "caps": {}, "grants": {}}
+}

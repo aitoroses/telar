@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use telar_core::case::CaseSnapshot;
 use telar_core::protocol::data_map_to_value;
 use telar_core::trail::FactId;
+use telar_core::world::TimestampMs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Violation {
@@ -121,7 +122,7 @@ impl ExploreReport {
     }
 }
 
-pub(super) fn step(action: &Action) -> Value {
+pub(super) fn step(action: &Action, now: TimestampMs) -> Value {
     let input = match action {
         Action::Answer {
             case,
@@ -130,6 +131,12 @@ pub(super) fn step(action: &Action) -> Value {
             payload,
         } => {
             json!({"kind": "answer", "case": case.as_str(), "seat": seat.as_str(), "message": message.as_ref().map(FactId::as_str), "payload": data_map_to_value(payload)})
+        }
+        Action::Clock { to } => {
+            json!({"kind": "clock", "advanceMs": to.as_i64().saturating_sub(now.as_i64())})
+        }
+        Action::Read { seat, message, .. } => {
+            json!({"kind": "read", "seat": seat.as_str(), "message": message.as_str()})
         }
         Action::Seat { case, role, labels } => {
             json!({"kind": "bind-seat", "binding": "case", "case": case.as_str(), "role": role.as_str(), "labels": labels.iter().map(|(k, v)| (k.as_str().to_owned(), Value::from(v.as_str()))).collect::<serde_json::Map<_, _>>(), "as": format!("{role}@{case}")})

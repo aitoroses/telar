@@ -1,0 +1,26 @@
+# ADR 0035: An installation proves its protocols can move by exploring from its scenarios
+
+## Status
+
+Accepted with R3 PR 1a ([design](../design/r3-explore.md)). PR 1a builds answers with banked payloads (A1), the next deadline (A3), reads (A4), seating (A5), P1 and P3. Observed checks (A2), generated payloads, P2 and `--strict-payloads` follow in PR 1b. Availability (A6) and message-need sends (A7) follow in PR 2.
+
+## Context
+
+Four of guild T8's six defects were liveness (B1, B2, N2, L1), found by hand in readings. telar's explorer checks "every case can end" only on telar's own test specs. R1 ([ADR 0034](0034-a-debt-is-a-step-its-seat-can-pay-now.md)) made a debt mean payable now, and R2 refuses statically unpayable authorization at admission. Neither can see a world-dependent stranding, such as a split with zero parts.
+
+## Decision
+
+1. `telar scenario explore <scenario> --depth N [--max-states M] [--strict-payloads] [plugin flags]` starts from the world a scenario reaches. It applies every action the engine's own queries generate: answers to shown debts, observations of awaited checks, advancing to the next deadline, reads, and seating a role that has a payable debt and no seat whose debts cover it.
+2. It reports three properties:
+   - **P1:** no open case lacks every way to move: a shown debt, an awaited check, an open child, or an open receipt with a deadline still ahead or a delivered seat that can read it.
+   - **P2:** every shown debt, paid with a payload the installation accepted before or a generated valid one, is accepted. The exemptions are a computed check that evaluated false, and a gap in generated payloads.
+   - **P3:** every step is equal live and on replay: cases, seats, availability, debts, seat debts, open receipts, awaited checks and extension observations.
+3. A world is its trail. The explorer reopens each world by replay over `MemoryTrailStore`. Plugins run live on each new edge and never on replay.
+4. The command writes no trail outside memory. It is a check, not a runner of real work. It prints a `telar.explore.v1` report and exits 0 with no violation, 1 on a violation, and 2 on bad usage or a seed scenario that does not pass.
+
+## Consequences
+
+- An installation runs it in CI over its scenarios. A violation names its path as scenario-style steps that become a failing scenario once their engine ids are replaced by aliases.
+- The search is bounded and starts only from worlds the scenarios reach. A branch that needs specific data stays unexplored unless the scenarios hold a payload for it, and the report lists each debt without one as a gap.
+- Seating stands in for "the installation seats someone", so any declared role with a payable debt is seated. A case that only another role can answer is therefore not stranded. P1 finds only cases that no role could move. Guild T9 P1's shape (a `missed-ack` case for `lead` that only `chief-of-staff` answers) is not reported, and the `missed-ack-for-lead` fixture shows that.
+- `crates/telar-core/tests/explore.rs` stays the engine's own oracle-based check.

@@ -26,6 +26,14 @@ pub(super) enum Action {
         message: Option<FactId>,
         payload: DataMap,
     },
+    Clock {
+        to: TimestampMs,
+    },
+    Read {
+        case: CaseId,
+        seat: SeatId,
+        message: FactId,
+    },
     Seat {
         case: CaseId,
         role: RoleName,
@@ -77,6 +85,15 @@ pub(super) fn apply(eng: &mut Eng, action: &Action) -> Result<(), EngineError> {
             let admitted = eng.admit_answer(&case, &seat, subject, &payload)?;
             eng.submit_answer(&seat, admitted).map(drop)
         }
+        Action::Clock { to } => {
+            eng.clock_mut().set(to);
+            eng.advance_clock().map(drop)
+        }
+        Action::Read {
+            case,
+            seat,
+            message,
+        } => eng.record_read(&case, &seat, &message).map(drop),
         Action::Seat { case, role, labels } => eng
             .bind_seat_with_labels(role, SeatBinding::Case { case_id: case }, labels)
             .map(drop),
@@ -99,8 +116,23 @@ fn shown_debts(eng: &Eng) -> Vec<(SeatId, OpenDebt)> {
     debts.collect()
 }
 
-pub(super) fn actions(eng: &Eng, bank: &Bank) -> (Vec<Action>, BTreeSet<Gap>) {
-    answers(eng, bank)
+pub(super) fn actions(eng: &Eng, bank: &Bank, now: TimestampMs) -> (Vec<Action>, BTreeSet<Gap>) {
+    let (mut out, gaps) = answers(eng, bank);
+    if let Some(due) = eng.next_deadline() {
+        let to = due.checked_add_ms(1).map_or(due, |next| next.max(now));
+        out.push(Action::Clock { to });
+    }
+    for receipt in eng.open_receipts() {
+        if let (ReceiptKind::Read, Some(seat)) = (receipt.kind(), receipt.delivered_seats().first())
+        {
+            out.push(Action::Read {
+                case: receipt.case_id().clone(),
+                seat: seat.clone(),
+                message: receipt.message().clone(),
+            });
+        }
+    }
+    (out, gaps)
 }
 
 fn answers(eng: &Eng, bank: &Bank) -> (Vec<Action>, BTreeSet<Gap>) {

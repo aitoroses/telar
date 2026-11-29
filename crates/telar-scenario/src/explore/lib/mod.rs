@@ -110,7 +110,7 @@ impl Search<'_> {
             return;
         }
         let mut path = node.path.clone();
-        path.push(report::step(action));
+        path.push(report::step(action, node.now));
         self.settle(live, path, node.depth.saturating_add(1));
     }
 
@@ -118,7 +118,7 @@ impl Search<'_> {
         let now = live.clock_mut().now_utc_ms();
         for seat in seatings(&live, self.spec) {
             match apply(&mut live, &seat) {
-                Ok(()) => path.push(report::step(&seat)),
+                Ok(()) => path.push(report::step(&seat, now)),
                 Err(err) => self.report.refused(err.code()),
             }
         }
@@ -140,7 +140,7 @@ impl Search<'_> {
         for case in stranded(&replayed) {
             self.report.violate(Violation::stranded(&case, &path));
         }
-        let (actions, gaps) = actions(&replayed, &self.bank);
+        let (actions, gaps) = actions(&replayed, &self.bank, now);
         self.report.gaps.extend(gaps);
         self.frontier.push_back(Node {
             trail,
