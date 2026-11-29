@@ -114,10 +114,13 @@ mod withheld {
     include!("common/mod.rs");
     include!("common/fixture.rs");
 
+    use serde_json::{Value, json};
     use std::collections::BTreeMap;
-    use telar_core::case::{Engine, SendMessageRequest, replay_from_store_with};
+    use telar_core::case::{
+        DebtSubject, Engine, EngineError, OpenDebt, SendMessageRequest, replay_from_store_with,
+    };
     use telar_core::protocol::{
-        CaseId, DataMap, ExactJson, InstallationSpec, MessageKindName, NamespacedName,
+        CaseId, DataMap, ExactJson, FactId, InstallationSpec, MessageKindName, NamespacedName,
         NonEmptyString, ProtocolName, RoleName, ValidatorRegistry,
     };
     use telar_core::seat::{SeatBinding, SeatId};
@@ -149,14 +152,23 @@ mod withheld {
     }
 
     fn sent_late(roles: &[&str]) -> Eng {
-        sent_late_denying(FIRST, roles)
+        sent_denying(FIRST, roles, "late")
     }
 
-    fn sent_late_denying(denied: &'static str, roles: &[&str]) -> Eng {
-        let spec = include_str!("fixtures/t9a-origin-miss.spec.json");
+    fn with_answer_ack() -> String {
+        let raw = include_str!("fixtures/t9a-origin-miss.spec.json");
+        let mut spec: Value = serde_json::from_str(raw).unwrap();
+        let mut ask = spec["messages"]["late"].clone();
+        ask["ack"]["kind"] = json!("answer");
+        ask["ack"]["shape"] = json!("ans");
+        spec["messages"]["ask"] = ask;
+        spec.to_string()
+    }
+
+    fn sent_denying(denied: &'static str, roles: &[&str], kind: &str) -> Eng {
         let gate: Box<dyn SendGate> = Box::new(DenySeat(denied));
         let mut eng = Engine::new(
-            InstallationSpec::from_json(spec).unwrap(),
+            InstallationSpec::from_json(&with_answer_ack()).unwrap(),
             TestStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
@@ -173,7 +185,7 @@ mod withheld {
             case_id: CaseId::new("c-000001").unwrap(),
             seat_id: SeatId::new(format!("s-{:06}", roles.len())).unwrap(),
             to_role: role("lead"),
-            message_kind: MessageKindName::new("late").unwrap(),
+            message_kind: MessageKindName::new(kind).unwrap(),
             payload: BTreeMap::from([(String::from("text"), text)]),
         })
         .unwrap();
@@ -228,7 +240,7 @@ mod withheld {
 
     #[test]
     fn delivery_then_withhold_keeps_deadline() {
-        let mut eng = sent_late_denying("s-000002", &["lead", "lead", "writer"]);
+        let mut eng = sent_denying("s-000002", &["lead", "lead", "writer"], "late");
         let seat_of = |e: &StoredEntry| e.payload.as_object()?.get("seat_id").cloned();
         let outcomes: Vec<_> = (eng.store().entries.iter())
             .filter_map(|e| Some((e.kind.as_str(), seat_of(e)?)))
@@ -241,6 +253,37 @@ mod withheld {
         assert_eq!(outcomes[3..], expected);
         assert_eq!(tick(&mut eng, 1100), ["clock-advanced"]);
         assert_eq!(tick(&mut eng, 1101)[..2], ["clock-advanced", "ack-missed"]);
+        both_replays_accept(eng.store());
+    }
+
+    fn message_debts(debts: &[OpenDebt]) -> Vec<DebtSubject> {
+        let subjects = debts.iter().map(|debt| debt.subject().clone());
+        subjects
+            .filter(|s| matches!(s, DebtSubject::Message(_)))
+            .collect()
+    }
+
+    #[test]
+    fn answer_withheld_from_its_only_seat_owes_nothing_until_a_later_seat() {
+        let mut eng = sent_denying(FIRST, &["lead", "writer"], "ask");
+        let asked = (eng.store().entries.iter()).rfind(|e| e.kind == "message-recorded");
+        let owed = DebtSubject::Message(FactId::new(&asked.unwrap().id).unwrap());
+        let case = CaseId::new("c-000001").unwrap();
+        let (first, late) = (
+            SeatId::new(FIRST).unwrap(),
+            SeatId::new("s-000003").unwrap(),
+        );
+        assert_eq!(message_debts(&eng.debts(&case)), []);
+        assert_eq!(message_debts(&eng.seat_debts(&first)), []);
+        let ok = BTreeMap::from([(String::from("ok"), ExactJson::Bool(true))]);
+        let refused = eng.admit_answer(&case, &first, owed.clone(), &ok);
+        assert!(matches!(refused, Err(EngineError::DebtNotOpen { .. })));
+        eng.bind_seat(role("lead"), SeatBinding::All).unwrap();
+        assert_eq!(message_debts(&eng.debts(&case)), [owed.clone()]);
+        assert_eq!(message_debts(&eng.seat_debts(&late)), [owed.clone()]);
+        let admitted = eng.admit_answer(&case, &late, owed, &ok).unwrap();
+        eng.submit_answer(&late, admitted).unwrap();
+        assert_eq!(message_debts(&eng.debts(&case)), []);
         both_replays_accept(eng.store());
     }
 
