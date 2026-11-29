@@ -10,7 +10,7 @@ An installation proves, by machine and before a reading, that its protocols cann
 
 **A world is a trail.** A node is the list of entries from the seed scenario's trail plus the batches of its path. The explorer opens a node with `Engine::open_existing` over an in-memory store. That replays and verifies every batch, so P3 holds by construction (section 2).
 
-From an opened node, the explorer runs one action live on the real engine. Plugins come from the same `--plugin/--exec/--arg` flags as `scenario run`. The new batch's trail is the child node, so a plugin is called once per edge and never on replay. explore.rs already works this way: it re-runs paths from a fresh `TestStore`, and needs no clone of `Engine`.
+From an opened node, the explorer runs one action live on the real engine. Plugins come from the same `--plugin/--exec/--arg` flags as `scenario run`. The new batch's trail is the child node, so a plugin is called once per edge and never on replay. explore.rs already works this way: it re-runs paths from a fresh `MemoryTrailStore`, and needs no clone of `Engine`.
 
 Every action is generated from engine queries. Nothing is hand-listed per protocol.
 
@@ -72,12 +72,12 @@ The command exits 0 when there is no violation, 1 on a violation, and 2 on bad u
 
 These are read-only queries on `Engine` in telar-core, and the in-memory store. They exist so `telar-scenario` duplicates no engine rule.
 
-- `open_receipts() -> Vec<OpenReceipt { case_id, message, to_role, kind: Read | Answer, delivered_seats, deadline_at: Option<TimestampMs> }>`, with `next_deadline() -> Option<TimestampMs>` derived from it. explore.rs's actions and clock moves read it instead of its own `Msg` ledger. The ledger stays as the trail-only oracle of E9–E11, because the seeded bugs of E9–E11 corrupt the engine's message record that `open_receipts` reads. A new check, E17, compares `open_receipts` and `next_deadline` with that oracle at every state of the ack world.
+- `open_receipts() -> Vec<OpenReceipt { case_id, message, to_role, kind: Read | Answer, delivered_seats, deadline_at: Option<TimestampMs> }>`, with `next_deadline() -> Option<TimestampMs>` derived from it. `delivered_seats` lists only seats still active, the rule `record_read` and seat debts apply, so A4 never reads from a closed seat. explore.rs's actions and clock moves read it instead of its own `Msg` ledger. The ledger stays as the trail-only oracle of E9–E11, because the seeded bugs of E9–E11 corrupt the engine's message record that `open_receipts` reads. A new check, E17, compares `open_receipts` and `next_deadline` with that oracle at every state of the ack world.
 - `case_awaited_checks(case_id) -> Vec<AwaitedCheck>`, the per-case form of the world-wide `awaited_checks`.
 - `case_debts(case_id)` with viewer none, for A5. It is already public as `Engine::debts`.
 - `CasesSpec::effective_role_view(protocol, role)` public beside `effective_ack`. Already on main (22e2645).
 - C3: `step_payable_by` refuses a final-target step while children are open. This is query-only, so trails do not change. Already on main (#105).
-- `telar-store::MemoryTrailStore`: a public in-memory `TrailStore` (ADR 0017's crate). explore.rs's `TestStore` becomes this store.
+- `telar_core::trail::MemoryTrailStore`: a public in-memory `TrailStore` beside `ManualClock`. It needs only std and core, so telar-core takes no dependency on telar-store (A4, ADR 0017). It refuses a spec artifact whose hash does not match and a known fact id, and numbers appended rows after the highest stored sequence, so an imported trail with gaps or a later start still replays. explore.rs's `TestStore` becomes this store.
 
 They come first because R3 PR 1 cannot otherwise be written without copying the ledger. Replacing explore.rs's ledger with `open_receipts` proves the query with the existing E1–E16 and mutants.
 
@@ -85,7 +85,7 @@ They come first because R3 PR 1 cannot otherwise be written without copying the 
 
 | PR | Content | Lines | Proof it ends in |
 |---|---|---|---|
-| 0, telar-core and telar-store | Section 3 | ~450 (+620 −170) | `just check`. `just formal` at depth 6 with E1–E16 reached as before (`REACHED`, `ACK_REACHED`, `BLIND_REACHED`), with explore.rs on `open_receipts` and `MemoryTrailStore`. `just formal-mutants`: every mutant still caught. A unit test per query, with a closed case and a withheld receipt. |
+| 0, telar-core | Section 3 | ~450 (+620 −170) | `just check`. `just formal` at depth 6 with E1–E16 reached as before (`REACHED`, `ACK_REACHED`, `BLIND_REACHED`), with explore.rs on `open_receipts` and `MemoryTrailStore`. `just formal-mutants`: every mutant still caught. A unit test per query, with a closed case and a withheld receipt. |
 | 1a, telar-scenario and telar-cli | Library `explore` module: node = trail, open by replay, A1 with the bank only, A3, A4, A5, P1, P3, the CLI and the report schema | ~750 | Fixture specs in `crates/telar-scenario/tests/fixtures/explore/`, each with a seed scenario (list below). Two seeded mutants of explore itself: P1 ignoring open receipts (the receipt fixture goes red) and A5 turned off (blind-child goes red). `verify` skill journey `scenario explore`. |
 | 1b | Payload generator with the built-in ack shape, A2 pass/fail, the P2 classification table, `--strict-payloads` | ~650 | Fixture specs (list below). A mutant that treats every `UNSATISFIED_NEED` as exempt makes `unpayable-override` pass. |
 | 2 | A6 availability, A7 message-need sends, exploring from every step of a scenario, world-digest dedup, `--max-states` | ~550 | A fixture where only the away delegate can pay is red in 1b and green in 2. State counts with and without dedup on telar's own scenarios, reported in the PR. |
