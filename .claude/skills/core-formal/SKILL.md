@@ -6,7 +6,7 @@ description: Exhaustively checks telar-core's engine promises (live and replay a
 # telar-core formal checks
 
 Three checks run the real code, not a model of it:
-- `crates/telar-core/tests/explore.rs` is a bounded model check of `Engine`. telar-core is pure and synchronous (rule A2), so every interleaving is a sequence of calls. A breadth-first search runs every sequence of calls from a fixed set up to a depth, merges states that look the same, and checks every property after every call, so the first failure is a shortest counterexample. It runs two worlds: the base world of E1–E6 and E8, and a smaller ack world for acks, deadlines and receipts (E9–E12) that keeps its state space bounded.
+- `crates/telar-core/tests/explore.rs` is a bounded model check of `Engine`. telar-core is pure and synchronous (rule A2), so every interleaving is a sequence of calls. A breadth-first search runs every sequence of calls from a fixed set up to a depth, merges states that look the same, and checks every property after every call, so the first failure is a shortest counterexample. It runs two worlds: the base world of E1–E6 and E8, and a smaller ack world for acks, deadlines and receipts (E9–E13) that keeps its state space bounded.
 - `crates/telar-core/tests/explore_decisions.rs` runs every input of two small computed-check specs live, forges each trail live writes (another open value, a flipped plugin answer, a dropped check, a swapped step) and replays every forgery.
 - `crates/telar-core/tests/number_rule.rs` is a proptest of the exact-JSON reader. It compares the reader against an oracle written independently from Rust's float parsing and formatting. The seed is fixed, so every run checks the same 4,096 cases per property.
 
@@ -28,6 +28,7 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 | E10 | A `read` or an `answer` ack from a seat is accepted exactly when the trail shows that seat holds the message, on an open or a closed case, and otherwise refused with the code of the first failing check, after the due misses of that batch. A redelivery in the same batch counts. | A withheld seat acts on a message it never got, or a closed case refuses a receipt it owes. |
 | E11 | The ack debts of each case are exactly the open `answer` acks the trail leaves unpaid and not exhausted. | A met or exhausted ack is still owed, or an open one is not. |
 | E12 | A parent whose step waits on its children's state moves as soon as all its children reach that state. | A child's state change does not reach its waiting parent. |
+| E13 | In the ack world, after every call that appends a re-staged batch (one that starts with `clock-advanced`, `message-read`, `message-acked` or `ack-missed`), replay refuses the trail when the batch's last entry gets another fact id or its first entry another provenance method. | Replay compares a re-staged batch on fewer fields than live writes, so a trail with a phantom message id or a rewritten provenance reopens. |
 | N1 | A JSON number is admitted exactly when its decimal value equals the canonical (RFC 8785) form of the double it denotes. | The engine checks one value and stores or hashes another (telar#45, F2). |
 | N2 | Every finite double is admitted in canonical form, also with trailing zeros, and parses back to the same double. The same digits plus `…00000000000000000001` are refused. Every ±2^k and its two neighbours read back from their RFC 8785 text. | Valid numbers are refused, or near-miss numbers get in. |
 | N3 | An admitted number written by `ExactJson::to_json_string`, and the canonical text that is hashed, both read back to the same decimal. | A trail or spec hash cannot be read back. |
@@ -35,8 +36,8 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 ## Run it
 
 - `just test` runs both explorer worlds to depth 3 (234 and 92 states, under 2 s) and the number properties.
-- `just formal` runs everything, with the explorer at depth 6 in release mode. The base world is 18,538 states, about 209,500 calls and 45,000 replays, in 8–9 s on 10 cores. The ack world is 5,511 states, about 27,300 calls and 8,900 replays, in under 2 s when run alone. Both run together in 9–10 s.
-- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 6 minutes for 22 patches.
+- `just formal` runs everything, with the explorer at depth 6 in release mode. The base world is 18,538 states, about 209,500 calls and 45,000 replays, in 8–9 s on 10 cores. The ack world is 5,511 states, about 27,300 calls and 8,900 replays, plus two forged replays for each re-staged batch (E13), in about 3 s when run alone. Both run together in 11–12 s.
+- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 6 minutes for 24 patches.
 
 Run `just formal` on every change to the covered files, and `just formal-mutants` after you change a check or when a patch stops applying.
 
@@ -99,6 +100,7 @@ Last confirmed at telar commit `15149ad`: these checks describe this code as it 
 | E10 | `acks.rs` (`stage_record_read`, `admit_message_ack`, `stage_message_ack`), `delivery.rs` (`apply_delivery_fact`, `queue_message_deliveries`), `engine_ops.rs` (`check_receipt_case_and_seat`, `run_submit_answer`), `engine.rs` (`record_read`) |
 | E11 | `queries.rs` (`ack_debt`, `compute_ack_debts`) |
 | E12 | `mod.rs` (`touched_cases`, `apply_entry_to_table`), `engine.rs` (`find_next_step`, `stage_stays`) |
+| E13 | `acks.rs` (`restage_error`, `written`, `restage_batch`), `engine.rs` (`NextCounters`), `mod.rs` (`replay_entries`) |
 | N1–N3 | `crates/telar-core/src/protocol/lib/jcs.rs` (`Cursor::parse_number`, `build_json_number`, `round_trips_canonical`, `JsonNumber::parse`, `ExactJson::to_json_string`, `ExactJson::to_value`, `canonicalize_json`) |
 
 To see whether the checks need another look, list the commits that changed covered code since the sync commit:

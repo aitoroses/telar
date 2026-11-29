@@ -1,0 +1,19 @@
+expect: re-staged batches compare every field violated: replay accepted a forged provenance
+bug: replay re-stages a batch but never compares the provenance live writes
+
+diff --git a/crates/telar-core/src/case/lib/acks.rs b/crates/telar-core/src/case/lib/acks.rs
+index a504329..48acd30 100644
+--- a/crates/telar-core/src/case/lib/acks.rs
++++ b/crates/telar-core/src/case/lib/acks.rs
+@@ -459,7 +459,10 @@ fn restage_error(
+     batch: &[Entry],
+     done: &Result<(), EngineError>,
+ ) -> Option<ReplayError> {
+-    let same = |produced: &Entry, recorded: &Entry| written(produced) == written(recorded);
++    let same = |produced: &Entry, recorded: &Entry| {
++        let ((b, i, a, s, _, f), (rb, ri, ra, rs, _, rf)) = (written(produced), written(recorded));
++        (b, i, a, s, f) == (rb, ri, ra, rs, rf)
++    };
+     let (made, recorded) = (staged.entries.len(), batch.len());
+     let differs = (staged.entries.iter().zip(batch)).position(|(p, r)| !same(p, r));
+     let index = differs.or_else(|| {
