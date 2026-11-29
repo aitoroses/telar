@@ -8,7 +8,8 @@ use super::steps::{
 use super::{CasePhase, CaseRecord, CaseTable};
 use crate::protocol::{
     AckDecl, AuthorizationTarget, BoundLimit, CaseId, CasesHash, CasesSpec, ClassName, ExactJson,
-    FactId, NeedSpec, NonEmptyString, ProtocolSpec, RoleName, StepName, StepSpec,
+    FactId, MessageKindName, NeedSpec, NonEmptyString, ProtocolSpec, RoleName, SeatLabel, StepName,
+    StepSpec,
 };
 use crate::seat::{
     SeatId, SeatLabels, SeatRecord, SeatView, ViewCaseNode, compute_seat_view,
@@ -68,6 +69,48 @@ impl OpenDebt {
     #[must_use]
     pub const fn subject(&self) -> &DebtSubject {
         &self.subject
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerNeed {
+    role: RoleName,
+    variants: Option<Vec<String>>,
+    label: Option<SeatLabel>,
+}
+
+impl AnswerNeed {
+    #[must_use]
+    pub const fn role(&self) -> &RoleName {
+        &self.role
+    }
+
+    #[must_use]
+    pub fn variants(&self) -> Option<&[String]> {
+        self.variants.as_deref()
+    }
+
+    #[must_use]
+    pub const fn label(&self) -> Option<&SeatLabel> {
+        self.label.as_ref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageMove {
+    pub(in crate::case) seat_id: SeatId,
+    pub(in crate::case) message_kind: MessageKindName,
+}
+
+impl MessageMove {
+    #[must_use]
+    pub const fn seat_id(&self) -> &SeatId {
+        &self.seat_id
+    }
+
+    #[must_use]
+    pub const fn message_kind(&self) -> &MessageKindName {
+        &self.message_kind
     }
 }
 
@@ -273,6 +316,52 @@ fn compute_state_debts(
             reason: None,
             subject: DebtSubject::State,
         });
+    }
+    out
+}
+
+pub(super) fn compute_answer_needs(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    case_id: &CaseId,
+) -> Vec<AnswerNeed> {
+    let Some(rec) = table.cases.get(case_id) else {
+        return Vec::new();
+    };
+    if rec.snapshot.phase != CasePhase::Open {
+        return Vec::new();
+    }
+    if let Some(pb) = &rec.pending_bound {
+        return vec![AnswerNeed {
+            role: pb.owner_role.clone(),
+            variants: Some(vec![String::from("Abort"), String::from("Hold")]),
+            label: None,
+        }];
+    }
+    let Some(spec) = artifacts.get(&rec.snapshot.spec_version) else {
+        return Vec::new();
+    };
+    let Some(proto) = spec.protocols().get(&rec.snapshot.protocol) else {
+        return Vec::new();
+    };
+    let steps = proto.steps.iter().filter(|s| s.from == rec.snapshot.state);
+    let pairs = steps.flat_map(|step| {
+        let needs = step.answer_needs().into_iter();
+        needs.flat_map(move |(roles, variants, label)| {
+            roles.iter().map(move |role| (step, role, variants, label))
+        })
+    });
+    let mut out = Vec::new();
+    for (step, role, variants, label) in pairs {
+        let need = AnswerNeed {
+            role: role.clone(),
+            variants: variants.map(<[String]>::to_vec),
+            label: label.cloned(),
+        };
+        if !out.contains(&need) && step_payable_by((spec, proto), step, (table, rec), (role, None))
+        {
+            out.push(need);
+        }
     }
     out
 }

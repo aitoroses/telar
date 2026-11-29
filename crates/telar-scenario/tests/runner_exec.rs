@@ -1,11 +1,13 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use telar_core::case::replay_from_store;
     use telar_core::protocol::ValidatorRegistry;
+    use telar_core::trail::TrailStore;
     use telar_core::world::{GrantIssuer, PowerKind};
     use telar_powers::files::FilesPower;
     use telar_scenario::loader::load_scenario_from_str;
-    use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
+    use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario, seed_trail};
     use telar_scratch::scratch;
 
     const GATED_SPEC_JSON: &str =
@@ -124,5 +126,20 @@ mod tests {
                 ScenarioOutcome::Passed { steps_run: 1 }
             );
         }
+    }
+
+    #[test]
+    fn a_seed_trail_holds_the_checked_entries_of_a_scenario_that_passes() {
+        let loaded =
+            load_scenario_from_str(&inlined_gated_scenario().to_string(), None, "").unwrap();
+        let seed = seed_trail(&loaded, RunOptions::in_memory(ValidatorRegistry::new())).unwrap();
+        let replayed = replay_from_store(&seed.trail, &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.entries(), seed.entries.as_slice());
+        assert_eq!(seed.trail.read_all().unwrap().len(), seed.entries.len());
+        let mut failing = inlined_gated_scenario();
+        failing["steps"][0]["expect"] = json!({"result": {"ok": false, "code": "NOPE"}});
+        let loaded = load_scenario_from_str(&failing.to_string(), None, "").unwrap();
+        let refused = seed_trail(&loaded, RunOptions::in_memory(ValidatorRegistry::new()));
+        assert!(refused.is_err());
     }
 }

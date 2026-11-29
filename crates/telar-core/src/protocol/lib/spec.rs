@@ -563,9 +563,35 @@ impl StepSpec {
         collect_answer_needs(&self.needs, &mut out);
         out
     }
+
+    #[must_use]
+    pub fn message_needs(&self) -> Vec<MessageNeedRef<'_>> {
+        let mut out = Vec::new();
+        collect_message_needs(&self.needs, &mut out);
+        out
+    }
 }
 
 type AnswerNeedRef<'a> = (&'a [RoleName], Option<&'a [String]>, Option<&'a SeatLabel>);
+
+type MessageNeedRef<'a> = (&'a MessageKindName, &'a [RoleName]);
+
+fn collect_message_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<MessageNeedRef<'a>>) {
+    for need in needs {
+        match need {
+            NeedSpec::Message {
+                message_kind,
+                from_roles,
+            } => out.push((message_kind, from_roles)),
+            NeedSpec::Any { of } => collect_message_needs(of, out),
+            NeedSpec::Check { .. }
+            | NeedSpec::Authorization(_)
+            | NeedSpec::Children { .. }
+            | NeedSpec::Answer { .. }
+            | NeedSpec::BoundReached { .. } => {}
+        }
+    }
+}
 
 fn collect_answer_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<AnswerNeedRef<'a>>) {
     for need in needs {
