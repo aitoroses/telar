@@ -586,6 +586,7 @@ dependencies = [
  "serde_json",
  "serde_json_canonicalizer",
  "sha2",
+ "telar-store",
  "thiserror",
  "trybuild",
 ]

@@ -41,7 +41,7 @@ normal = [
   "sha2",
   "thiserror",
 ]
-dev = ["proptest", "serde_json", "telar-scratch", "trybuild"]
+dev = ["proptest", "serde_json", "telar-scratch", "telar-store", "trybuild"]
 
 [workspace.metadata.dependencies.telar-powers]
 normal = ["rusqlite", "telar-core", "thiserror"]

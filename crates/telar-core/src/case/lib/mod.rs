@@ -16,7 +16,7 @@ pub use self::engine::{
     BoundSeat, Engine, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability,
     SendMessageRequest,
 };
-pub use self::queries::{DebtReason, DebtSubject, OpenDebt};
+pub use self::queries::{DebtReason, DebtSubject, OpenDebt, OpenReceipt, ReceiptKind};
 
 use self::acks::{apply_ack_missed, apply_miss_open_refused, restage_batch};
 use self::computed::{
@@ -635,33 +635,42 @@ impl WorldReducer {
     }
 
     pub(super) fn awaited_checks(&self) -> Vec<AwaitedCheck> {
-        let mut seen: BTreeSet<(CheckId, ExactCheckArgs)> = BTreeSet::new();
-        let mut out = Vec::new();
-        for rec in self.table.cases.values() {
-            if rec.snapshot.phase != CasePhase::Open {
-                continue;
-            }
-            let Some(proto) = self
-                .artifacts
-                .get(&rec.snapshot.spec_version)
-                .and_then(|spec| spec.protocols().get(&rec.snapshot.protocol))
-            else {
-                continue;
-            };
-            let Some(spec) = self.artifacts.get(&rec.snapshot.spec_version) else {
-                continue;
-            };
-            let checks = resolved_step_checks(proto, rec).into_iter().filter(|rc| {
-                let key = (rc.check.clone(), ExactCheckArgs(rc.args.clone()));
-                spec.checks()
-                    .get(&rc.check)
-                    .is_some_and(|decl| decl.kind == CheckKind::Observed)
-                    && rec.observations.get(&key) != Some(&true)
-                    && seen.insert(key)
-            });
-            out.extend(checks.map(|rc| AwaitedCheck::new(rc.check, rc.args)));
+        let mut seen = BTreeSet::new();
+        let all = self
+            .table
+            .cases
+            .values()
+            .flat_map(|rec| self.awaited_by(rec));
+        let fresh = all.filter(|c| seen.insert((c.check.clone(), ExactCheckArgs(c.args.clone()))));
+        fresh.collect()
+    }
+
+    pub(super) fn case_awaited_checks(&self, case_id: &CaseId) -> Vec<AwaitedCheck> {
+        (self.table.cases.get(case_id)).map_or_else(Vec::new, |rec| self.awaited_by(rec))
+    }
+
+    fn awaited_by(&self, rec: &CaseRecord) -> Vec<AwaitedCheck> {
+        if rec.snapshot.phase != CasePhase::Open {
+            return Vec::new();
         }
-        out
+        let Some(spec) = self.artifacts.get(&rec.snapshot.spec_version) else {
+            return Vec::new();
+        };
+        let Some(proto) = spec.protocols().get(&rec.snapshot.protocol) else {
+            return Vec::new();
+        };
+        let mut seen: BTreeSet<(CheckId, ExactCheckArgs)> = BTreeSet::new();
+        let checks = resolved_step_checks(proto, rec).into_iter().filter(|rc| {
+            let key = (rc.check.clone(), ExactCheckArgs(rc.args.clone()));
+            spec.checks()
+                .get(&rc.check)
+                .is_some_and(|decl| decl.kind == CheckKind::Observed)
+                && rec.observations.get(&key) != Some(&true)
+                && seen.insert(key)
+        });
+        checks
+            .map(|rc| AwaitedCheck::new(rc.check, rc.args))
+            .collect()
     }
 
     pub(super) fn verify_batch_complete(
