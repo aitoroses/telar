@@ -40,6 +40,8 @@ mod tests {
         "held bound refused",
         "message delivered",
         "message withheld",
+        "shown debt paid",
+        "hidden authorization refused",
     ];
     const ACK_REACHED: &[&str] = &[
         "message delivered",
@@ -54,6 +56,8 @@ mod tests {
         "direct message withheld",
         "late seat caught up",
         "withheld receipt reopened",
+        "shown debt paid",
+        "hidden receipt refused",
     ];
     const BLIND_REACHED: &[&str] = &[
         "blind case answered by its case seat",
@@ -81,6 +85,7 @@ mod tests {
         Read,
         Ack,
         Stranger,
+        Late,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -408,14 +413,16 @@ mod tests {
         w.set_clock(due.map_or_else(|| w.now.get(), |d| d.saturating_add(edge.offset())));
     }
 
+    fn receipt_seat(w: &World, kind: Receipt) -> SeatId {
+        match kind {
+            Receipt::Stranger => w.seat(Who::Cos).clone(),
+            Receipt::Late => SeatId::from_counter(4),
+            Receipt::Read | Receipt::Ack => w.seat(Who::Owner).clone(),
+        }
+    }
+
     fn receipt(w: &mut World, msg: &Msg, kind: Receipt) -> Result<Vec<Entry>, EngineError> {
-        let seat = w
-            .seat(if kind == Receipt::Stranger {
-                Who::Cos
-            } else {
-                Who::Owner
-            })
-            .clone();
+        let seat = receipt_seat(w, kind);
         if kind == Receipt::Read {
             return w.eng.record_read(&msg.case, &seat, &msg.id);
         }
@@ -473,10 +480,13 @@ mod tests {
                 Ack::Read if msg.open() || msg.hold == Hold::Withheld => {
                     out.push(Op::Receipt(j, Receipt::Read));
                 }
-                Ack::Answer => out.extend([
-                    Op::Receipt(j, Receipt::Ack),
-                    Op::Receipt(j, Receipt::Stranger),
-                ]),
+                Ack::Answer => {
+                    out.extend([
+                        Op::Receipt(j, Receipt::Ack),
+                        Op::Receipt(j, Receipt::Stranger),
+                    ]);
+                    out.extend((!unbound).then_some(Op::Receipt(j, Receipt::Late)));
+                }
                 Ack::Read => {}
             }
         }
@@ -791,7 +801,7 @@ mod tests {
     fn check_receipt(before: &Before, w: &World, op: Op, res: &Called, path: &[Op]) {
         let Op::Receipt(j, kind) = op else { return };
         let msg = &before.ledger[j];
-        let want = verdict(msg, kind, w.seat(Who::Owner), before.now);
+        let want = verdict(msg, kind, &receipt_seat(w, kind), before.now);
         let got = res.as_ref().err().map(EngineError::code);
         let what = match (want, got) {
             (None, None) => return,
@@ -920,6 +930,7 @@ mod tests {
         seats: BTreeMap<SeatId, SeatRecord>,
         available: BTreeMap<RoleName, bool>,
         debts: Vec<Vec<OpenDebt>>,
+        seat_debts: BTreeMap<SeatId, Vec<OpenDebt>>,
         bound_owner: Vec<(CaseId, Who)>,
         held: BTreeSet<(CaseId, BoundKey)>,
         ledger: Vec<Msg>,
@@ -971,6 +982,11 @@ mod tests {
                 seats: eng.seats().clone(),
                 available: eng.role_availability().clone(),
                 debts: all_debts(eng),
+                seat_debts: eng
+                    .seats()
+                    .keys()
+                    .map(|s| (s.clone(), eng.seat_debts(s)))
+                    .collect(),
                 bound_owner,
             }
         }
@@ -1281,6 +1297,53 @@ mod tests {
         }
     }
 
+    fn attempted<'a>(before: &'a Before, w: &World, op: Op) -> Option<(&'a OpenDebt, SeatId)> {
+        let (seat, case, subject, tag) = match op {
+            Op::Answer(i, who, p) => {
+                let tag = p.iter().find(|(k, _)| *k == "_tag").map(|(_, v)| *v);
+                (w.seat(who).clone(), before.cases.keys().nth(i)?, State, tag)
+            }
+            Op::Receipt(j, kind @ (Receipt::Ack | Receipt::Late)) => {
+                let msg = before.ledger.get(j)?;
+                let subject = DebtSubject::Message(msg.id.clone());
+                (receipt_seat(w, kind), &msg.case, subject, None)
+            }
+            Op::Start(_)
+            | Op::Cancel(_)
+            | Op::Owner(_)
+            | Op::Receipt(..)
+            | Op::Wait
+            | Op::Tick(_)
+            | Op::Send
+            | Op::Bind => return None,
+        };
+        let covers = |d: &OpenDebt| match (d.variants(), tag) {
+            (Some(vs), Some(t)) => vs.iter().any(|v| v == t),
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        };
+        let shown = before.seat_debts.get(&seat)?.iter();
+        let mut matching = shown.filter(|d| d.case_id() == case && d.subject() == &subject);
+        matching.find(|d| covers(d)).map(|d| (d, seat))
+    }
+
+    fn check_payable(before: &Before, w: &World, op: Op, res: &Called, path: &[Op]) {
+        if before.ledger.iter().any(|m| m.due(before.now)) {
+            return;
+        }
+        let Some((debt, seat)) = attempted(before, w, op) else {
+            return;
+        };
+        match res {
+            Ok(_) | Err(EngineError::BoundReached { .. }) => {}
+            Err(e) => {
+                let (case, subject) = (debt.case_id(), debt.subject());
+                let d = format!("{seat} was shown {subject:?} on {case} and was refused: {e}");
+                violated("shown debts are payable", &d, path);
+            }
+        }
+    }
+
     fn check_call(before: &Before, w: &World, op: Op, res: &Called, path: &[Op]) {
         let after = w.eng.store().read_all().unwrap();
         if w.profile != Profile::Base {
@@ -1292,6 +1355,7 @@ mod tests {
         check_bound(before, w, op, res, path);
         check_locks(before, &after, path);
         check_receipt(before, w, op, res, path);
+        check_payable(before, w, op, res, path);
         if after.len() != before.trail.len() {
             let ledger = w.ledger_of(&after);
             check_misses(&ledger, w.now.get(), path);
@@ -1331,6 +1395,27 @@ mod tests {
             .then_some("copied input re-staged")
             .into_iter()
             .collect()
+    }
+
+    fn payable_labels(before: &Before, w: &World, op: Op, res: &Called) -> Vec<&'static str> {
+        let shown = attempted(before, w, op).is_some();
+        let code = res.as_ref().err().map(EngineError::code);
+        [
+            (shown && res.is_ok(), "shown debt paid"),
+            (
+                !shown && code == Some("UNAUTHORIZED_CLASS"),
+                "hidden authorization refused",
+            ),
+            (
+                !shown
+                    && matches!(op, Op::Receipt(_, Receipt::Ack | Receipt::Late))
+                    && code == Some("MESSAGE_NOT_DELIVERED"),
+                "hidden receipt refused",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(hit, label)| hit.then_some(label))
+        .collect()
     }
 
     fn call_labels(before: &Before, op: Op, res: &Called) -> Vec<&'static str> {
@@ -1498,6 +1583,7 @@ mod tests {
             let labels = [
                 call_labels(&before, op, &res),
                 receipt_labels(&before, &w, op, &res),
+                payable_labels(&before, &w, op, &res),
                 restaged_labels(&before, &w),
             ]
             .concat();

@@ -1,0 +1,16 @@
+expect: shown debts are payable violated
+bug: a seat sees the receipt debt of a message the send hook withheld from it
+
+diff --git a/crates/telar-core/src/case/lib/queries.rs b/crates/telar-core/src/case/lib/queries.rs
+index af2a2c5..f6bc1cb 100644
+--- a/crates/telar-core/src/case/lib/queries.rs
++++ b/crates/telar-core/src/case/lib/queries.rs
+@@ -116,7 +116,7 @@ fn compute_ack_debts(
+     let delivered = rec
+         .messages
+         .iter()
+-        .filter(|msg| viewer.is_none_or(|seat| msg.delivered_seats.contains(seat.id())));
++        .filter(|msg| viewer.is_none_or(|seat| msg.delivered_seats.contains(seat.id()) || true));
+     let debts = delivered.map(|msg| ack_debt(artifacts, rec, msg));
+     debts.flatten().map(|(_, debt)| debt).collect()
+ }

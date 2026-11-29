@@ -125,8 +125,7 @@ mod tests {
                 "expect": {
                     "debts": {
                         "$c_esc": {
-                            "user": { "shape": "waiting-on-you-answer", "variants": ["ResolveDecision", "UserReply"] },
-                            "chief-of-staff": { "shape": "waiting-on-you-answer", "variants": ["ResolveDecision"] }
+                            "user": { "shape": "waiting-on-you-answer", "variants": ["ResolveDecision", "UserReply"] }
                         },
                         "$o1": { "lead": { "shape": "outcome-answer", "variants": ["LeadEscalation"] } }
                     },

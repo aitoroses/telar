@@ -1807,6 +1807,29 @@ mod tests {
     }
 
     #[test]
+    fn a_withheld_seat_owes_no_receipt_and_a_delivered_seat_of_its_role_does() {
+        let mut w = world(&[false, true], 3);
+        let ask = w.message("ask");
+        let (withheld, delivered) = (w.lead.clone(), SeatId::from_counter(3));
+        let owes = |debts: Vec<OpenDebt>| {
+            let receipt = DebtSubject::Message(ask.clone());
+            debts.iter().any(|d| d.subject() == &receipt)
+        };
+        assert!(!owes(w.eng.seat_debts(&withheld)));
+        assert!(owes(w.eng.seat_debts(&delivered)));
+        assert!(owes(w.eng.debts(&w.case)), "the case still owes it");
+        assert!(!owes(w.replays().seat_debts(&withheld)));
+        refused(&mut w, "MESSAGE_NOT_DELIVERED", |w| {
+            w.ack(&withheld, &ask, "WillDo").unwrap_err()
+        });
+        assert_eq!(
+            kinds(&w.ack(&delivered, &ask, "WillDo").unwrap()),
+            ["message-acked"]
+        );
+        w.replays();
+    }
+
+    #[test]
     fn withheld_attempt1_redelivered_and_acked_in_same_batch() {
         let mut w = world(&[false], 3);
         let ask = w.message("ask");

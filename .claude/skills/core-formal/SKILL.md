@@ -1,6 +1,6 @@
 ---
 name: core-formal
-description: Exhaustively checks telar-core's engine promises (live and replay agree, one batch per call, refusals change nothing, children end before their parent, a reached bound is always payable, every due ack miss is recorded once, a receipt needs a delivery, a blind case admits only its case seat, replay reads only the case-opened markers a writer wrote) and the exact-JSON number rule. Use when a change touches crates/telar-core/src/case/, crates/telar-core/src/trail/, or crates/telar-core/src/protocol/lib/jcs.rs, or when asked whether those promises still hold.
+description: Exhaustively checks telar-core's engine promises (live and replay agree, one batch per call, refusals change nothing, children end before their parent, a reached bound is always payable, every due ack miss is recorded once, a receipt needs a delivery, a blind case admits only its case seat, replay reads only the case-opened markers a writer wrote, every debt a seat is shown it can pay) and the exact-JSON number rule. Use when a change touches crates/telar-core/src/case/, crates/telar-core/src/trail/, or crates/telar-core/src/protocol/lib/jcs.rs, or when asked whether those promises still hold.
 ---
 
 # telar-core formal checks
@@ -31,6 +31,7 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 | E13 | In the ack world, after every call that appends a re-staged batch (one that starts with `clock-advanced`, `message-read`, `message-acked` or `ack-missed`), replay refuses the trail when the batch's last entry gets another fact id, its first entry another provenance method, or its copied host input (a `bound-limit-reached` here) another provenance method. | Replay compares a re-staged batch on fewer fields than live writes, or copies a host input's provenance from the recording, so a trail with a phantom message id or a rewritten provenance reopens. |
 | E14 | After every call, each recorded answer and each seat debt on a case whose view for the seat's role is `blind` (read from the spec, not the engine) belongs to a seat bound to that case. In the blind world `conv` is blind for `owner`, which has an `all` seat and a seat bound to the root case. | An all-seeing or scoped seat answers a blind reading it was not seated for, and replay agrees because it runs the same predicate. |
 | E15 | In the ack and blind worlds, after every call that appends a `case-opened`, replay refuses each forgery of the batch that sets one open's four markers (`links_bounds`, `tracks_delivery`, `send_origin`, `blind_case_bound`) to a combination no single writer version gives every open of that batch. The oracle is its own table of the five writer versions (unmarked, T8a, T6a, origin, blind), with `links_bounds` written only for a protocol that links bounds. | Replay accepts a marker set no engine wrote, such as `blind_case_bound` without `send_origin`, and runs the case under rules no writer chose for it. |
+| E16 | In every world, an answer or an ack by a seat that targets a debt the seat was shown before the call is accepted, or refused only with `BOUND_REACHED`. A call whose batch carries a due miss is skipped, because the miss changes the debts before the answer is judged. The search must reach a refused authorization the seat was not shown and, in the ack world, a refused ack from a withheld seat that was not shown the receipt. | A seat is shown a debt it cannot pay, such as a step its role's class does not authorize or a receipt for a message withheld from it, and a caller that pays what it is shown is refused. |
 | N1 | A JSON number is admitted exactly when its decimal value equals the canonical (RFC 8785) form of the double it denotes. | The engine checks one value and stores or hashes another (telar#45, F2). |
 | N2 | Every finite double is admitted in canonical form, also with trailing zeros, and parses back to the same double. The same digits plus `…00000000000000000001` are refused. Every ±2^k and its two neighbours read back from their RFC 8785 text. | Valid numbers are refused, or near-miss numbers get in. |
 | N3 | An admitted number written by `ExactJson::to_json_string`, and the canonical text that is hashed, both read back to the same decimal. | A trail or spec hash cannot be read back. |
@@ -39,7 +40,7 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 
 - `just test` runs both explorer worlds to depth 3 and the number properties, in under 2 s.
 - `just formal` runs everything, with the explorer at depth 6 in release mode. The base world is 18,538 states, about 209,500 calls and 45,000 replays, in 8–9 s on 10 cores. The ack world, with `Send` and `Bind`, runs in about 5 s when run alone, plus two or three forged replays for each re-staged batch (E13). The blind world runs to depth 6 in about 1.3 s. E15's forged replays add about 2.5 s to each of the ack and blind worlds. All three run together in about 17 s.
-- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 9 minutes for 31 patches.
+- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 10 minutes for 33 patches.
 
 Run `just formal` on every change to the covered files, and `just formal-mutants` after you change a check or when a patch stops applying.
 
@@ -74,7 +75,7 @@ The explorer checks:
 The ack world is the same spec with `ask-ops` sending a message with a `read` ack and `ask-money` one with an `answer` ack. Both have `within: 10` and the policy `redeliver`, then `open` a `missed` case for `cos`. The `outcome` protocol also moves from `ordered` to `winding` when all its `conv` children are `closing`, and `winding` ends on `OutcomeResult` from `lead`. Until the clock passes 110, the send gate denies an odd-numbered step message to the late-bound seat. It denies a message a seat sent directly, except to the late-bound seat after 110. It allows the rest. A direct message therefore stays `Withheld` until the late seat binds after 110, which opens its receipt, and a step message withheld from the late seat is delivered by its redelivery. In the base world the gate denies a direct message, and an odd-numbered early message to every seat. Its calls are:
 
 - a small set of answers (`AskOps`, `AskMoney`, `Close`, `reason` from `cos`, `UserReply` from `owner`), `Order` on the root case and on the first nested `conv`, `Escalate` on the first `outcome` case, and `cancel_case` on the root case only;
-- for each message, a `read` and an ack from `owner`, and an ack from `cos` (the wrong role);
+- for each message, a `read` and an ack from `owner`, an ack from `cos` (the wrong role), and once the late seat is bound an ack from it;
 - before any message exists, `Send`: `cos` sends `ask-brief` to `owner` on the root case. Once that message and one more exist, `Bind`: a second `owner` seat binds and catches up;
 - while an ack is open, `Tick` (move the clock to one ms before, exactly at or one ms after the next deadline, then `advance_clock`) and `Wait` (move the clock one ms past it and call nothing, so the next call carries the due misses as its prefix).
 
@@ -96,7 +97,7 @@ The number properties check the reader for texts up to 24 integer digits, 24 fra
 
 ## Coverage and sync
 
-Last confirmed at telar commit `5f09e23`: these checks describe this code as it is at that commit.
+Last confirmed at telar commit `6ab8cdc`: these checks describe this code as it is at that commit.
 
 | Check | Code it covers |
 |---|---|
@@ -110,12 +111,13 @@ Last confirmed at telar commit `5f09e23`: these checks describe this code as it 
 | E13 | `acks.rs` (`restage_error`, `written`, `restage_batch`, `stage_recorded_input`), `engine.rs` (`NextCounters`), `mod.rs` (`replay_entries`) |
 | E14 | `crates/telar-core/src/seat/lib/mod.rs` (`binding_admits`, `seat_eligible_for_case`, `compute_seat_view`), `reducer.rs` (`open_rules`, `blind_roles`), `mod.rs` (`CaseRecord::seating`), `crates/telar-core/src/protocol/lib/spec.rs` (`CasesSpec::effective_role_view`) |
 | E15 | `crates/telar-core/src/case/lib/rule_version.rs` (`RuleVersion::markers`, `writers`, `read`, `batch_version`), `reducer.rs` (`open_rules`), `engine.rs` (`opened_fact`), `mod.rs` (`replay_entries`) |
+| E16 | `queries.rs` (`step_payable_by`, `need_payable_by`, `compute_ack_debts`, `compute_seat_debts`), `effects.rs` (`role_authority`, `authorize_seat`) |
 | N1–N3 | `crates/telar-core/src/protocol/lib/jcs.rs` (`Cursor::parse_number`, `build_json_number`, `round_trips_canonical`, `JsonNumber::parse`, `ExactJson::to_json_string`, `ExactJson::to_value`, `canonicalize_json`) |
 
 To see whether the checks need another look, list the commits that changed covered code since the sync commit:
 
 ```
-git log --oneline 5f09e23..HEAD -- crates/telar-core/src/case crates/telar-core/src/trail crates/telar-core/src/protocol/lib/jcs.rs crates/telar-core/tests/fixtures/guild-like.spec.json
+git log --oneline 6ab8cdc..HEAD -- crates/telar-core/src/case crates/telar-core/src/trail crates/telar-core/src/protocol/lib/jcs.rs crates/telar-core/tests/fixtures/guild-like.spec.json
 ```
 
 For each commit listed:
@@ -123,6 +125,6 @@ For each commit listed:
 1. Run `just formal` and `just formal-mutants`.
 2. If a patch no longer applies, the code it breaks has moved. Write the same bug against the new code. Each patch is a plain `git diff` with `expect:` and `bug:` lines above it.
 3. If the change adds a call, an answer variant or a protocol shape, add it to `ANSWERS`, `ops` or the fixture spec. Add a `REACHED` label if it creates a situation the search must reach.
-4. Once both commands pass and the checks describe the code at the new commit, replace `5f09e23` above with that commit. Move it only then.
+4. Once both commands pass and the checks describe the code at the new commit, replace `6ab8cdc` above with that commit. Move it only then.
 
 For a change that moved the checks out of line without rechecking them, use `/maintain-formal-verification-skill`.
