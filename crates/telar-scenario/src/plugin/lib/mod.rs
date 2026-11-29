@@ -14,7 +14,7 @@ use core::time::Duration;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
-use std::rc::Rc;
+use std::sync::Arc;
 use telar_core::protocol::{Namespace, NamespacedName, NonEmptyString};
 use telar_core::trail::{ExtensionObservation, ExtensionPoint, InputDigest, StepIndex};
 use telar_core::world::AllowedCommand;
@@ -301,7 +301,7 @@ impl PluginSet {
         }
     }
 
-    pub fn insert_module(&mut self, namespace: Namespace, factory: Rc<dyn TransportFactory>) {
+    pub fn insert_module(&mut self, namespace: Namespace, factory: Arc<dyn TransportFactory>) {
         self.sources
             .insert(namespace, PluginSource::Module(factory));
     }
@@ -553,6 +553,14 @@ fn decode_check_reply(call_id: &str, frame: StdioFrame) -> Result<CheckAnswer, P
     }
     decode_check_answer(&value).map_err(|msg| invalid(&msg))
 }
+
+const _: fn() = || {
+    const fn assert_send<T: Send>() {}
+    const fn assert_sync<T: Sync>() {}
+    assert_send::<PluginSet>();
+    assert_sync::<PluginSet>();
+    assert_send::<PluginHost>();
+};
 
 fn build_call_frame(
     active: &ActiveCall,
