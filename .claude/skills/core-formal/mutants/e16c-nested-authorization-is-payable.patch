@@ -1,17 +1,24 @@
 expect: shown debts are payable violated
-bug: the query counts an authorization inside any as met, although submission builds a proof only for a top-level authorization
+bug: the admission check builds a proof for an authorization inside any, although submission builds one only for a top-level authorization
 
-diff --git a/crates/telar-core/src/case/lib/steps.rs b/crates/telar-core/src/case/lib/steps.rs
-index 2adf224..3a34421 100644
---- a/crates/telar-core/src/case/lib/steps.rs
-+++ b/crates/telar-core/src/case/lib/steps.rs
-@@ -781,7 +781,8 @@ fn eval_auth_need(
-     let class = match (inputs.auth, inputs.answer) {
-         (Some(auth), _) => &auth.class,
-         (None, Some(AnswerInput::Possible(Payer { class: Some(c), .. }))) => c,
--        (None, Some(AnswerInput::Possible(_) | AnswerInput::Recorded(_)) | None) => {
-+        (None, Some(AnswerInput::Possible(_))) => return Ok(true),
-+        (None, Some(AnswerInput::Recorded(_)) | None) => {
-             return Ok(false);
-         }
-     };
+diff --git a/crates/telar-core/src/case/lib/admission.rs b/crates/telar-core/src/case/lib/admission.rs
+index 3d6cccc..6427d27 100644
+--- a/crates/telar-core/src/case/lib/admission.rs
++++ b/crates/telar-core/src/case/lib/admission.rs
+@@ -140,7 +140,15 @@ fn admit_answer(
+         BoundOutcome::FirstHit { .. } => return Ok(Admission::BoundLimit(step.name)),
+         BoundOutcome::Spent { limit } => return Err(bound_reached(&step, limit, Vec::new())),
+     }
+-    let target = step.authorization();
++    let target = step.authorization().or_else(|| {
++        step.needs.iter().find_map(|n| match n {
++            crate::protocol::NeedSpec::Any { of } => of.iter().find_map(|b| match b {
++                crate::protocol::NeedSpec::Authorization(t) => Some(t),
++                _ => None,
++            }),
++            _ => None,
++        })
++    });
+     let proof = target.map(|t| step_authorization((spec, table), (rec, seat), t));
+     let proof = proof.transpose()?;
+     let computed = possible_computed(spec, rec, &step);
