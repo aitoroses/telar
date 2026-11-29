@@ -3,6 +3,7 @@ mod draft;
 mod explore;
 mod installation;
 mod js_transport;
+mod lock_schema;
 mod plugins;
 mod show;
 

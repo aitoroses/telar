@@ -69,6 +69,7 @@ jobs:
           cp -R examples/score/. "$team/"
           cd "$team"
           export PATH=""
+          test -s telar.lock
           status=0
           ./telar apply --trail apply.sqlite --spec score.spec.json inputs.json || status=1
           ./telar scenario run --trail score.sqlite majority.scenario.json || status=1
