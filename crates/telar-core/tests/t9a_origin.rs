@@ -128,11 +128,13 @@ mod withheld {
 
     type Eng = Engine<TestStore, ManualClock>;
 
-    struct DenyFirstSeat;
+    struct DenySeat(&'static str);
 
-    impl SendGate for DenyFirstSeat {
+    const FIRST: &str = "s-000001";
+
+    impl SendGate for DenySeat {
         fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
-            if input.seat.id.as_str() != "s-000001" {
+            if input.seat.id.as_str() != self.0 {
                 return Ok(SendVerdict::Allow);
             }
             let reason = NonEmptyString::new("held").map_err(|err| GateError::Failed {
@@ -147,8 +149,12 @@ mod withheld {
     }
 
     fn sent_late(roles: &[&str]) -> Eng {
+        sent_late_denying(FIRST, roles)
+    }
+
+    fn sent_late_denying(denied: &'static str, roles: &[&str]) -> Eng {
         let spec = include_str!("fixtures/t9a-origin-miss.spec.json");
-        let gate: Box<dyn SendGate> = Box::new(DenyFirstSeat);
+        let gate: Box<dyn SendGate> = Box::new(DenySeat(denied));
         let mut eng = Engine::new(
             InstallationSpec::from_json(spec).unwrap(),
             TestStore::default(),
@@ -184,7 +190,7 @@ mod withheld {
         let none = &ValidatorRegistry::new();
         replay_from_store_with(store, none, &mut NoEvaluators).unwrap();
         let gate = |_: Option<&NamespacedName>| {
-            let gate: Box<dyn SendGate> = Box::new(DenyFirstSeat);
+            let gate: Box<dyn SendGate> = Box::new(DenySeat(FIRST));
             Ok(Some(gate))
         };
         let evaluators: Box<dyn CheckEvaluator> = Box::new(NoEvaluators);
@@ -221,6 +227,24 @@ mod withheld {
     }
 
     #[test]
+    fn delivery_then_withhold_keeps_deadline() {
+        let mut eng = sent_late_denying("s-000002", &["lead", "lead", "writer"]);
+        let seat_of = |e: &StoredEntry| e.payload.as_object()?.get("seat_id").cloned();
+        let outcomes: Vec<_> = (eng.store().entries.iter())
+            .filter_map(|e| Some((e.kind.as_str(), seat_of(e)?)))
+            .collect();
+        let seat = |id: &str| ExactJson::String(id.to_owned());
+        let expected = [
+            ("message-delivered", seat(FIRST)),
+            ("message-withheld", seat("s-000002")),
+        ];
+        assert_eq!(outcomes[3..], expected);
+        assert_eq!(tick(&mut eng, 1100), ["clock-advanced"]);
+        assert_eq!(tick(&mut eng, 1101)[..2], ["clock-advanced", "ack-missed"]);
+        both_replays_accept(eng.store());
+    }
+
+    #[test]
     fn message_with_no_eligible_seat_still_misses() {
         let mut eng = sent_late(&["writer"]);
         assert_eq!(tick(&mut eng, 1101)[..2], ["clock-advanced", "ack-missed"]);
@@ -232,7 +256,7 @@ mod withheld {
         let mut store = fixture_store(include_str!("fixtures/t9a-pre-origin-withheld-trail.json"));
         both_replays_accept(&store);
         let gate = |_: Option<&NamespacedName>| {
-            let gate: Box<dyn SendGate> = Box::new(DenyFirstSeat);
+            let gate: Box<dyn SendGate> = Box::new(DenySeat(FIRST));
             Ok(Some(gate))
         };
         let evaluators: Box<dyn CheckEvaluator> = Box::new(NoEvaluators);

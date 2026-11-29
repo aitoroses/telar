@@ -1,0 +1,16 @@
+expect: ack debts violated
+bug: a seat the send hook denies after another seat received the message suspends its receipt, so the deadline and its miss are lost
+
+diff --git a/crates/telar-core/src/case/lib/delivery.rs b/crates/telar-core/src/case/lib/delivery.rs
+index 2f9453c..d186cb6 100644
+--- a/crates/telar-core/src/case/lib/delivery.rs
++++ b/crates/telar-core/src/case/lib/delivery.rs
+@@ -350,7 +350,7 @@ pub(super) fn apply_delivery_fact(
+         } else {
+             msg.withheld_seats.insert(seat_id.clone());
+             let settles = rec.delivery_rule == DeliveryRule::Tracked(HookArgs::WithOrigin);
+-            if settles && msg.ack_status == AckStatus::Open && msg.delivered_seats.is_empty() {
++            if settles && msg.ack_status == AckStatus::Open {
+                 msg.ack_status = AckStatus::Withheld;
+             }
+         }
