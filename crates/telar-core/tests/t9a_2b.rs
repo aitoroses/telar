@@ -1232,6 +1232,49 @@ mod tests {
         }
     }
 
+    const COPIED: [&str; 6] = [
+        "case-opened",
+        "seat-bound",
+        "seat-closed",
+        "role-availability-changed",
+        "extension-observed",
+        "bound-limit-reached",
+    ];
+
+    type Forge = (&'static str, fn(&mut StoredProvenance));
+
+    const FORGED: [Forge; 3] = [
+        ("method", |p| p.method = String::from("forged")),
+        ("source", |p| p.source = String::from("forged")),
+        ("ref", |p| p.r#ref = Some(String::from("forged"))),
+    ];
+
+    fn forged_copied_input((name, setup, write, first): Row, (field, forge): Forge) {
+        let mut w = with_brief();
+        setup(&mut w);
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        write(&mut w);
+        let stored = &w.eng.store().entries;
+        let batch = &stored.last().unwrap().batch_id;
+        let at = (stored.iter().position(|e| &e.batch_id == batch)).unwrap();
+        let at = at.saturating_add(3);
+        assert_eq!(stored[at].kind, first, "{name}");
+        let edit = |e: &mut Vec<StoredEntry>| forge(&mut e[at].provenance);
+        if (first, field) == ("extension-observed", "ref") {
+            w.accepts(edit);
+        } else {
+            assert_restaged(w.fails(edit));
+        }
+    }
+
+    #[test]
+    fn a_copied_host_input_keeps_only_the_provenance_its_caller_supplies_on_both_paths() {
+        let copied = rows().into_iter().filter(|row| COPIED.contains(&row.3));
+        for (row, forge) in copied.flat_map(|row| FORGED.map(|forge| (row, forge))) {
+            forged_copied_input(row, forge);
+        }
+    }
+
     const OPENED: [&str; 4] = ["clock-advanced", "ack-missed", "case-opened", "step-taken"];
 
     fn strings(pairs: &[(&str, &str)]) -> DataMap {

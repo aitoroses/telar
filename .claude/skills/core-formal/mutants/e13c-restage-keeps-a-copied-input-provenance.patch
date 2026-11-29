@@ -1,0 +1,19 @@
+expect: re-staged batches compare every field violated: replay accepted a forged provenance on a copied host input
+bug: replay re-stages a copied host input with the source and method its recording names, not the ones live writes
+
+diff --git a/crates/telar-core/src/case/lib/acks.rs b/crates/telar-core/src/case/lib/acks.rs
+index e1c5f6c..f508e08 100644
+--- a/crates/telar-core/src/case/lib/acks.rs
++++ b/crates/telar-core/src/case/lib/acks.rs
+@@ -716,8 +716,9 @@ fn stage_recorded_input(
+     let supplied = matches!(input.fact(), Fact::ExtensionObserved(_))
+         .then(|| input.provenance().reference().map(ToOwned::to_owned))
+         .flatten();
+-    let provenance =
+-        Provenance::new("engine", supplied, method).map_err(ReplayError::InvalidTrailEntry)?;
++    let recorded = (input.provenance().source(), input.provenance().method(), method);
++    let provenance = Provenance::new(recorded.0, supplied, recorded.1)
++        .map_err(ReplayError::InvalidTrailEntry)?;
+     let fact = recorded_input_with_engine_ids(writer, staged, (input.fact(), next_seat));
+     writer.stage_with(staged, provenance, fact)
+ }

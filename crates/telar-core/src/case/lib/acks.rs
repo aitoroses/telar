@@ -493,7 +493,7 @@ const fn written(entry: &Entry) -> Written<'_> {
 
 enum Input<'a> {
     Clock,
-    Recorded(&'a Entry),
+    Recorded(&'a Entry, &'static str),
     World(WorldCheck<'a>),
     Read(&'a Fact),
     Ack(&'a CaseId, &'a FactId, &'a SeatId, &'a DataMap),
@@ -520,22 +520,37 @@ const fn is_computed(fact: &Fact) -> bool {
     )
 }
 
-const fn is_single_fact_input(fact: &Fact) -> bool {
+fn single_fact_input_method(fact: &Fact) -> Option<&'static str> {
     let input_point = matches!(
         fact,
         Fact::ExtensionObserved(obs) if matches!(obs.point(), ExtensionPoint::Input(_))
     );
-    input_point
-        || matches!(
-            fact,
-            Fact::CaseOpened {
-                origin: OpenOrigin::External,
-                ..
-            } | Fact::SeatBound { .. }
-                | Fact::SeatClosed { .. }
-                | Fact::RoleAvailabilityChanged { .. }
-                | Fact::BoundLimitReached { .. }
-        )
+    let methods = [
+        (input_point, "extension-observed"),
+        (
+            matches!(
+                fact,
+                Fact::CaseOpened {
+                    origin: OpenOrigin::External,
+                    ..
+                }
+            ),
+            "open",
+        ),
+        (matches!(fact, Fact::SeatBound { .. }), "bind-seat"),
+        (matches!(fact, Fact::SeatClosed { .. }), "close-seat"),
+        (
+            matches!(fact, Fact::RoleAvailabilityChanged { .. }),
+            "role-availability",
+        ),
+        (
+            matches!(fact, Fact::BoundLimitReached { .. }),
+            "bound-limit",
+        ),
+    ];
+    methods
+        .into_iter()
+        .find_map(|(input, method)| input.then_some(method))
 }
 
 fn recorded_answer(rest: &[Entry]) -> Option<RecordedAnswer<'_>> {
@@ -644,10 +659,8 @@ fn recover_input(batch: &[Entry], at: usize) -> Result<Input<'_>, ReplayError> {
         recorded_answer(rest).map(Input::Answer)
     } else if let Some(observed) = world_check(fact) {
         Some(Input::World(observed))
-    } else if is_single_fact_input(fact) {
-        Some(Input::Recorded(first))
     } else {
-        None
+        single_fact_input_method(fact).map(|method| Input::Recorded(first, method))
     };
     input.ok_or_else(|| unjustified(fact, "this is not a host input"))
 }
@@ -698,13 +711,18 @@ fn recorded_input_with_engine_ids(
     fact.clone()
 }
 
-fn stage_recorded_input_keeping_its_provenance(
+fn stage_recorded_input(
     writer: &mut Stager<'_>,
     staged: &mut StagedBatch,
-    (input, next_seat): (&Entry, u64),
+    (input, method, next_seat): (&Entry, &str, u64),
 ) -> Result<(), EngineError> {
+    let supplied = matches!(input.fact(), Fact::ExtensionObserved(_))
+        .then(|| input.provenance().reference().map(ToOwned::to_owned))
+        .flatten();
+    let provenance =
+        Provenance::new("engine", supplied, method).map_err(ReplayError::InvalidTrailEntry)?;
     let fact = recorded_input_with_engine_ids(writer, staged, (input.fact(), next_seat));
-    writer.stage_with(staged, input.provenance().clone(), fact)
+    writer.stage_with(staged, provenance, fact)
 }
 
 fn stage_recorded_answer(
@@ -745,8 +763,8 @@ fn stage_input(
 ) -> Result<(), EngineError> {
     match input {
         Input::Clock => Ok(()),
-        Input::Recorded(entry) => {
-            stage_recorded_input_keeping_its_provenance(writer, staged, (entry, before.next_seat))
+        Input::Recorded(entry, method) => {
+            stage_recorded_input(writer, staged, (entry, method, before.next_seat))
         }
         Input::World(observed) => {
             let seams = (writer.cases, writer.validators);
