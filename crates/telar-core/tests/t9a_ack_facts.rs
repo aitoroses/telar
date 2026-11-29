@@ -203,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn engine_refuses_answer_acks_as_unsupported_while_reads_are_admitted_with_any_policy() {
+    fn engine_admits_read_and_answer_acks_with_any_policy() {
         let original: Value = serde_json::from_str(SPEC).unwrap();
         let read = original["messages"]["ask-brief"]["ack"].clone();
         let answer = original["messages"]["ping"]["ack"].clone();
@@ -215,16 +215,19 @@ mod tests {
         by_message_answer["messages"]["ping"]["ack"] = answer;
         let mut by_protocol = ack_free_value();
         by_protocol["protocols"]["work"]["acks"] = json!({"ask-brief": protocol_read});
+        let mut by_protocol_answer = ack_free_value();
+        by_protocol_answer["protocols"]["work"]["acks"] =
+            original["protocols"]["work"]["acks"].clone();
 
-        new_engine(&ack_free_value()).unwrap();
-        new_engine(&by_protocol).unwrap();
-        new_engine(&by_message_read).unwrap();
-        let err = new_engine(&by_message_answer).unwrap_err();
-        assert_eq!(err.code(), "UNSUPPORTED");
-        assert!(
-            matches!(&err, EngineError::Unsupported { feature, .. } if feature == "message.ack.answer"),
-            "{err:?}"
-        );
+        for spec in [
+            ack_free_value(),
+            by_protocol,
+            by_message_read,
+            by_message_answer,
+            by_protocol_answer,
+        ] {
+            new_engine(&spec).unwrap();
+        }
         let acked = admit(&original);
         let mut store = TestStore::default();
         store
@@ -234,12 +237,12 @@ mod tests {
                 TimestampMs::new(100),
             )
             .unwrap();
-        let reopened = Engine::open_existing(
+        Engine::open_existing(
             store,
             ManualClock::new(TimestampMs::new(200)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), |_hook| Ok(None)),
-        );
-        assert_eq!(reopened.unwrap_err().code(), "UNSUPPORTED");
+        )
+        .unwrap();
     }
 }

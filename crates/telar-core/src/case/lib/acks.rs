@@ -1,3 +1,4 @@
+use super::answer::{AdmittedAnswer, check_answer};
 use super::computed::evaluate_step_computed;
 use super::delivery::{AckStatus, RecordedMessage, queue_message_deliveries};
 use super::effects::{PendingEffect, admit_child_open_data};
@@ -6,13 +7,15 @@ use super::engine_ops::{
     AnswerFacts, admitted_step, check_receipt_case_and_seat, parse_bound_resolution,
     stage_answer_step, stage_bound_answer, stage_direct_message,
 };
+use super::queries::ack_debt;
 use super::reducer::map_open_data_problem;
 use super::{CaseSnapshot, CaseTable, ReplayError, WorldReducer, proto_for, recorded_answers};
 use crate::protocol::{
-    AckDecl, Attempt, CaseId, CasesHash, CasesSpec, DataMap, DurationMs, ExactJson, JsonInteger,
-    MessageField, MissAction, MissArg, MissPolicy, NamespacedName, NonEmptyString, ProtocolSpec,
-    RoleName, ValidatorRegistry,
+    AckDecl, Attempt, CaseId, CasesHash, CasesSpec, DataMap, DurationMs, ExactJson, FactId,
+    JsonInteger, MessageField, MissAction, MissArg, MissPolicy, NamespacedName, NonEmptyString,
+    ProtocolSpec, RoleName, ValidatorRegistry,
 };
+use crate::seat::SeatId;
 use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint, Fact,
     InputDigest, MessageOrigin, MissActionKind, OpenOrigin, Provenance, StoreError,
@@ -330,12 +333,66 @@ pub(super) fn stage_record_read(
     let met = msg.ack_status == AckStatus::Open && matches!(ack, Some(AckDecl::Read { .. }));
     let entry = writer.entry_for(staged, Provenance::engine("read"), read.clone());
     staged.entries.push(entry);
-    if met
-        && let Some(msg) = (staged.table.cases.get_mut(case_id))
-            .and_then(|rec| rec.messages.iter_mut().find(|m| &m.fact_id == message))
-    {
+    if met {
+        mark_met(&mut staged.table, case_id, message);
+    }
+    Ok(())
+}
+
+fn mark_met(table: &mut CaseTable, case_id: &CaseId, message: &FactId) {
+    let rec = table.cases.get_mut(case_id);
+    if let Some(msg) = rec.and_then(|rec| rec.messages.iter_mut().find(|m| &m.fact_id == message)) {
         msg.ack_status = AckStatus::Met;
     }
+}
+
+pub(super) fn admit_message_ack<'t>(
+    (artifacts, validators): (&Artifacts, &ValidatorRegistry),
+    table: &'t CaseTable,
+    (case_id, message, seat_id): (&CaseId, &FactId, &SeatId),
+    payload: &DataMap,
+) -> Result<(AdmittedAnswer, &'t RecordedMessage), EngineError> {
+    let (rec, eligible) = check_receipt_case_and_seat(table, case_id, seat_id)?;
+    let not_open = || EngineError::DebtNotOpen {
+        message: message.as_str().to_owned(),
+    };
+    let msg = (rec.messages.iter().find(|m| &m.fact_id == message)).ok_or_else(not_open)?;
+    let (spec, debt) = ack_debt(artifacts, rec, msg).ok_or_else(not_open)?;
+    let admitted = check_answer(spec, &debt, payload.clone(), validators)
+        .map_err(|problems| EngineError::InvalidAnswerShape { problems })?;
+    if eligible.role() != &msg.to_role {
+        return Err(EngineError::WrongRole {
+            role: eligible.role().as_str().to_owned(),
+        });
+    }
+    Ok((admitted, msg))
+}
+
+pub(super) fn stage_message_ack(
+    writer: &Stager<'_>,
+    staged: &mut StagedBatch,
+    target: (&CaseId, &FactId, &SeatId),
+    payload: &DataMap,
+) -> Result<(), EngineError> {
+    let (case_id, message, seat_id) = target;
+    let seams = (writer.artifacts, writer.validators);
+    let (admitted, msg) = admit_message_ack(seams, &staged.table, target, payload)?;
+    if !msg.delivered_seats.contains(seat_id) {
+        return Err(EngineError::MessageNotDelivered {
+            seat_id: seat_id.as_str().to_owned(),
+            message: message.as_str().to_owned(),
+        });
+    }
+    let acked = Fact::MessageAcked {
+        case_id: case_id.clone(),
+        message: message.clone(),
+        seat_id: seat_id.clone(),
+        role: admitted.role().clone(),
+        payload: payload.clone(),
+    };
+    let entry = writer.entry_for(staged, Provenance::engine("ack"), acked);
+    staged.entries.push(entry);
+    mark_met(&mut staged.table, case_id, message);
     Ok(())
 }
 
@@ -417,6 +474,7 @@ enum Input<'a> {
     Clock,
     Facts(&'a [Entry]),
     Read(&'a Fact),
+    Ack(&'a CaseId, &'a FactId, &'a SeatId, &'a DataMap),
     Message(&'a Fact),
     Answer(RecordedAnswer<'a>),
     Cancel(&'a CaseId, &'a NonEmptyString),
@@ -537,6 +595,15 @@ fn recover_input(batch: &[Entry], at: usize) -> Result<Input<'_>, ReplayError> {
     );
     let input = if matches!(fact, Fact::MessageRead { .. }) {
         Some(Input::Read(fact))
+    } else if let Fact::MessageAcked {
+        case_id,
+        message,
+        seat_id,
+        payload,
+        ..
+    } = fact
+    {
+        Some(Input::Ack(case_id, message, seat_id, payload))
     } else if direct {
         Some(Input::Message(fact))
     } else if matches!(fact, Fact::CaseCancelled { .. }) {
@@ -609,6 +676,9 @@ fn stage_input(
             (entries.iter()).try_for_each(|e| stage_recorded(writer, staged, e.fact()))
         }
         Input::Read(fact) => stage_record_read(writer, staged, fact),
+        Input::Ack(case_id, message, seat_id, payload) => {
+            stage_message_ack(writer, staged, (case_id, message, seat_id), payload)
+        }
         Input::Message(fact) => stage_direct_message(writer, staged, fact.clone()),
         Input::Answer(recorded) => stage_recorded_answer(writer, staged, &recorded),
         Input::Cancel(root, reason) => writer.stage_cascading_cancel(staged, root, reason),
@@ -667,7 +737,7 @@ pub(super) fn restage_batch(
     let (artifacts, table) = (reducer.artifacts(), reducer.table());
     let opens = matches!(
         first.fact(),
-        Fact::ClockAdvanced { .. } | Fact::MessageRead { .. }
+        Fact::ClockAdvanced { .. } | Fact::MessageRead { .. } | Fact::MessageAcked { .. }
     );
     if !opens && due_misses(artifacts, table, first.at()).is_empty() {
         return Ok(None);

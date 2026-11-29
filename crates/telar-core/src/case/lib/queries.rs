@@ -1,8 +1,9 @@
+use super::delivery::{AckStatus, RecordedMessage};
 use super::steps::{bound_reached_met, children_need_met};
 use super::{CasePhase, CaseRecord, CaseTable};
 use crate::protocol::{
-    BoundLimit, CaseId, CasesHash, CasesSpec, ExactJson, NeedSpec, NonEmptyString, ProtocolSpec,
-    RoleName, StepName, StepSpec,
+    AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, ExactJson, FactId, NeedSpec, NonEmptyString,
+    ProtocolSpec, RoleName, StepName, StepSpec,
 };
 use crate::seat::{
     SeatId, SeatRecord, SeatView, ViewCaseNode, compute_seat_view, seat_eligible_for_case,
@@ -16,12 +17,19 @@ pub enum DebtReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DebtSubject {
+    State,
+    Message(FactId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenDebt {
     pub(in crate::case) case_id: CaseId,
     pub(in crate::case) role: RoleName,
     pub(in crate::case) shape: AnswerShape,
     pub(in crate::case) variants: Option<Vec<String>>,
     pub(in crate::case) reason: Option<DebtReason>,
+    pub(in crate::case) subject: DebtSubject,
 }
 
 impl OpenDebt {
@@ -49,6 +57,11 @@ impl OpenDebt {
     pub const fn reason(&self) -> Option<&DebtReason> {
         self.reason.as_ref()
     }
+
+    #[must_use]
+    pub const fn subject(&self) -> &DebtSubject {
+        &self.subject
+    }
 }
 
 enum ReachableRole {
@@ -65,9 +78,53 @@ pub(super) fn compute_case_debts(
     let Some(rec) = table.cases.get(case_id) else {
         return Vec::new();
     };
+    let mut debts = compute_state_debts(artifacts, table, rec, viewer);
+    debts.extend(compute_ack_debts(artifacts, rec));
+    debts
+}
+
+pub(super) fn ack_debt<'a>(
+    artifacts: &'a BTreeMap<CasesHash, CasesSpec>,
+    rec: &CaseRecord,
+    msg: &RecordedMessage,
+) -> Option<(&'a CasesSpec, OpenDebt)> {
+    let spec = artifacts.get(rec.snapshot.spec_version())?;
+    let AckDecl::Answer { shape, .. } =
+        spec.effective_ack(rec.snapshot.protocol(), &msg.message_kind)
+    else {
+        return None;
+    };
+    (msg.ack_status == AckStatus::Open).then(|| {
+        let debt = OpenDebt {
+            case_id: rec.snapshot.id.clone(),
+            role: msg.to_role.clone(),
+            shape: AnswerShape::from_ack_schema(shape),
+            variants: None,
+            reason: None,
+            subject: DebtSubject::Message(msg.fact_id.clone()),
+        };
+        (spec, debt)
+    })
+}
+
+fn compute_ack_debts(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    rec: &CaseRecord,
+) -> Vec<OpenDebt> {
+    let debts = rec.messages.iter().map(|msg| ack_debt(artifacts, rec, msg));
+    debts.flatten().map(|(_, debt)| debt).collect()
+}
+
+fn compute_state_debts(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    rec: &CaseRecord,
+    viewer: Option<&SeatRecord>,
+) -> Vec<OpenDebt> {
     if rec.snapshot.phase != CasePhase::Open {
         return Vec::new();
     }
+    let case_id = &rec.snapshot.id;
     if let Some(pb) = &rec.pending_bound {
         return vec![OpenDebt {
             case_id: case_id.clone(),
@@ -78,6 +135,7 @@ pub(super) fn compute_case_debts(
                 step: pb.step.clone(),
                 limit: pb.limit,
             }),
+            subject: DebtSubject::State,
         }];
     }
     let Some(proto) = artifacts
@@ -105,6 +163,7 @@ pub(super) fn compute_case_debts(
             shape,
             variants,
             reason: None,
+            subject: DebtSubject::State,
         });
     }
     out

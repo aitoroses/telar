@@ -9,8 +9,8 @@ use crate::loader::{
 use crate::matcher::{matches_subset, substitute_aliases};
 use std::collections::BTreeMap;
 use telar_core::case::{
-    DebtReason, Engine, EngineError, OpenCaseRequest, OpenDebt, ReplayedWorld, SendMessageRequest,
-    answer_instructions,
+    DebtReason, DebtSubject, Engine, EngineError, OpenCaseRequest, OpenDebt, ReplayedWorld,
+    SendMessageRequest, answer_instructions,
 };
 use telar_core::protocol::{
     CaseId, CasesSpec, DataMap, FieldInstruction, MessageKindName, NonEmptyString, RoleName,
@@ -197,7 +197,12 @@ fn run_answer(
     match resolve_case_seat(case_alias, seat_alias, aliases) {
         Ok((cid, sid)) => {
             match engine
-                .admit_answer(&cid, &sid, &substitute_data_map(payload, aliases))
+                .admit_answer(
+                    &cid,
+                    &sid,
+                    DebtSubject::State,
+                    &substitute_data_map(payload, aliases),
+                )
                 .and_then(|admitted| engine.submit_answer(&sid, admitted))
             {
                 Ok(entries) => StepResult::ok(entries),
@@ -412,7 +417,12 @@ pub(super) fn drain_world_seats(
             return Ok(emitted);
         };
         match engine
-            .admit_answer(&pick.case_id, &pick.seat_id, &pick.payload)
+            .admit_answer(
+                &pick.case_id,
+                &pick.seat_id,
+                DebtSubject::State,
+                &pick.payload,
+            )
             .and_then(|admitted| engine.submit_answer(&pick.seat_id, admitted))
         {
             Ok(entries) => emitted.extend(entries),

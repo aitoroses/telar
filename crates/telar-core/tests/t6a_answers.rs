@@ -3,8 +3,8 @@ mod tests {
     include!("common/mod.rs");
 
     use telar_core::case::{
-        Engine, EngineError, OpenDebt, answer_instructions, answer_instructions_for_variant,
-        replay_from_store,
+        DebtSubject::State, Engine, EngineError, OpenDebt, answer_instructions,
+        answer_instructions_for_variant, replay_from_store,
     };
     use telar_core::protocol::{
         Audience, CaseId, DataMap, ExactJson, FieldProblem, FieldProblems, InstallationSpec,
@@ -77,7 +77,7 @@ mod tests {
 
     fn admit_problems(steps: &str, payload: &DataMap) -> FieldProblems {
         let (eng, cid, sid) = seated(steps);
-        match eng.admit_answer(&cid, &sid, payload) {
+        match eng.admit_answer(&cid, &sid, State, payload) {
             Err(EngineError::InvalidAnswerShape { problems }) => problems,
             other => panic!("expected InvalidAnswerShape, got {other:?}"),
         }
@@ -212,13 +212,14 @@ mod tests {
             .admit_answer(
                 &cid,
                 &sid,
+                State,
                 &dm(&[("_tag", r#""Note""#), ("text", r#""bad!""#)]),
             )
             .unwrap_err();
         assert!(matches!(bad, EngineError::InvalidAnswerShape { .. }));
         let note = dm(&[("_tag", r#""Note""#), ("text", r#""clean""#)]);
-        let admitted = eng.admit_answer(&cid, &sid, &note).unwrap();
-        let stale = eng.admit_answer(&cid, &sid, &note).unwrap();
+        let admitted = eng.admit_answer(&cid, &sid, State, &note).unwrap();
+        let stale = eng.admit_answer(&cid, &sid, State, &note).unwrap();
         eng.submit_answer(&sid, admitted).unwrap();
         assert!(eng.submit_answer(&sid, stale).is_err());
         assert_eq!(
@@ -265,7 +266,7 @@ mod tests {
         let inst = answer_instructions(reopened.cases_spec(), &open_debt);
         assert!(inst.to_json_value().get("fields").is_some());
         let note = dm(&[("_tag", r#""Note""#), ("text", r#""clean""#)]);
-        let admitted = reopened.admit_answer(&cid, &sid, &note).unwrap();
+        let admitted = reopened.admit_answer(&cid, &sid, State, &note).unwrap();
         reopened.submit_answer(&sid, admitted).unwrap();
         let replayed = replay_from_store(reopened.store(), reopened.validators()).unwrap();
         assert_eq!(replayed.cases().get(&cid), reopened.snapshot(&cid));
@@ -293,14 +294,14 @@ mod tests {
         let note = dm(&[("_tag", r#""Note""#), ("text", r#""clean""#)]);
         let before = (eng.store().entries.len(), eng.snapshot(&cid).cloned());
         let rehearsed = eng
-            .rehearse_answer(&sid, eng.admit_answer(&cid, &sid, &note).unwrap())
+            .rehearse_answer(&sid, eng.admit_answer(&cid, &sid, State, &note).unwrap())
             .unwrap();
         assert_eq!(
             (eng.store().entries.len(), eng.snapshot(&cid).cloned()),
             before
         );
         let submitted = eng
-            .submit_answer(&sid, eng.admit_answer(&cid, &sid, &note).unwrap())
+            .submit_answer(&sid, eng.admit_answer(&cid, &sid, State, &note).unwrap())
             .unwrap();
         let facts =
             |entries: &[Entry]| entries.iter().map(|e| e.fact().clone()).collect::<Vec<_>>();

@@ -7,7 +7,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::rc::Rc;
     use telar_core::case::{
-        CheckOutcome, Engine, EngineError, OpenCaseRequest, ReplayError, replay_from_store_with,
+        CheckOutcome, DebtSubject::State, Engine, EngineError, OpenCaseRequest, ReplayError,
+        replay_from_store_with,
     };
     use telar_core::protocol::{
         CaseId, CheckId, DataMap, EvaluatorId, InstallationSpec, NamespacedName, ProtocolName,
@@ -94,7 +95,7 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.clone(), parse_exact_json(&v.to_string()).unwrap()))
             .collect();
-        let admitted = eng.admit_answer(case, seat, &payload).unwrap();
+        let admitted = eng.admit_answer(case, seat, State, &payload).unwrap();
         eng.submit_answer(seat, admitted).unwrap();
     }
 

@@ -1,8 +1,9 @@
+use super::acks::{admit_message_ack, stage_message_ack};
 use super::answer::{AdmittedAnswer, check_answer};
 use super::computed::{Evaluated, Memo, evaluate_step_computed};
 use super::effects::{AuthorizationProof, authorize_seat, resolve_auth_class};
 use super::engine::{Engine, EngineError, StagedBatch, Stager};
-use super::queries::{DebtReason, OpenDebt};
+use super::queries::{DebtReason, DebtSubject, OpenDebt};
 use super::reducer::has_open_children;
 use super::steps::{NeedInputs, children_need_met, eval_step_needs, select_message_step};
 use super::{
@@ -70,8 +71,22 @@ pub(super) fn check_receipt_case_and_seat<'a>(
 
 pub(super) fn run_admit_answer<S: TrailStore, C: Clock>(
     engine: &Engine<S, C>,
-    case_id: &CaseId,
-    seat_id: &SeatId,
+    (case_id, seat_id): (&CaseId, &SeatId),
+    subject: DebtSubject,
+    payload: &DataMap,
+) -> Result<AdmittedAnswer, EngineError> {
+    let DebtSubject::Message(message) = subject else {
+        return admit_state_answer(engine, (case_id, seat_id), payload);
+    };
+    let seams = (engine.reducer().artifacts(), engine.validators());
+    let target = (case_id, &message, seat_id);
+    admit_message_ack(seams, engine.reducer().table(), target, payload)
+        .map(|(admitted, _)| admitted)
+}
+
+fn admit_state_answer<S: TrailStore, C: Clock>(
+    engine: &Engine<S, C>,
+    (case_id, seat_id): (&CaseId, &SeatId),
     payload: &DataMap,
 ) -> Result<AdmittedAnswer, EngineError> {
     let table = engine.reducer().table();
@@ -125,6 +140,7 @@ fn answer_debts(spec: &CasesSpec, rec: &CaseRecord, case_id: &CaseId) -> Vec<Ope
                 step: pb.step.clone(),
                 limit: pb.limit,
             }),
+            subject: DebtSubject::State,
         }];
     }
     let Some(proto) = spec.protocols().get(rec.snapshot.protocol()) else {
@@ -144,6 +160,7 @@ fn answer_debts(spec: &CasesSpec, rec: &CaseRecord, case_id: &CaseId) -> Vec<Ope
                     .is_none()
                     .then(|| info.variant_steps().keys().cloned().collect()),
                 reason: None,
+                subject: DebtSubject::State,
             })
         })
         .collect()
@@ -185,6 +202,12 @@ pub(super) fn run_submit_answer<S: TrailStore, C: Clock>(
     seat_id: &SeatId,
     admitted: AdmittedAnswer,
 ) -> Result<Vec<Entry>, EngineError> {
+    if let DebtSubject::Message(message) = admitted.debt().subject() {
+        let mut staged = engine.begin_batch()?;
+        let target = (admitted.case_id(), message, seat_id);
+        stage_message_ack(&engine.stager(), &mut staged, target, admitted.payload())?;
+        return engine.commit_batch(staged);
+    }
     let table = engine.reducer().table();
     let (rec, eligible) = check_case_and_seat(table, admitted.case_id(), seat_id)?;
     if eligible.role() != admitted.role() {

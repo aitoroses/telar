@@ -6,7 +6,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::rc::Rc;
     use telar_core::case::{
-        Engine, OpenCaseRequest, ReplayError, SendMessageRequest, replay_from_store,
+        DebtSubject::State, Engine, OpenCaseRequest, ReplayError, SendMessageRequest,
+        replay_from_store,
     };
     use telar_core::protocol::SchemaName;
     use telar_core::protocol::{
@@ -225,6 +226,7 @@ mod tests {
         eng.admit_answer(
             &c1,
             &l1,
+            State,
             &BTreeMap::from([(String::from("ok"), ExactJson::Bool(true))]),
         )
         .and_then(|admitted| eng.submit_answer(&l1, admitted))

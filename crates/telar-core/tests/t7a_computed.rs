@@ -4,7 +4,8 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
     use telar_core::case::{
-        CheckOutcome, Engine, EngineError, ReplayError, ReplayedWorld, replay_from_store_with,
+        CheckOutcome, DebtSubject::State, Engine, EngineError, ReplayError, ReplayedWorld,
+        replay_from_store_with,
     };
     use telar_core::protocol::{
         CheckId, DataMap, EvaluatorId, ExactJson, InstallationSpec, ProtocolName, RoleName,
@@ -189,7 +190,7 @@ mod tests {
         let refused = eng.open_case(&proto(), data("1")).unwrap().case_id;
         let before = eng.store().read_all().unwrap().len();
         let err = eng
-            .admit_answer(&refused, &seat, &reply())
+            .admit_answer(&refused, &seat, State, &reply())
             .and_then(|admitted| eng.submit_answer(&seat, admitted))
             .unwrap_err();
         assert_eq!(err.code(), "UNSATISFIED_NEED");
@@ -197,7 +198,7 @@ mod tests {
         assert_eq!(eng.debts(&refused).len(), 1);
 
         let accepted = eng.open_case(&proto(), data("5")).unwrap().case_id;
-        eng.admit_answer(&accepted, &seat, &reply())
+        eng.admit_answer(&accepted, &seat, State, &reply())
             .and_then(|admitted| eng.submit_answer(&seat, admitted))
             .unwrap();
         assert_eq!(eng.snapshot(&accepted).unwrap().state().as_str(), "left");

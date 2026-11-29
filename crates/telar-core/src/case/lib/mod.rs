@@ -15,7 +15,7 @@ pub use self::engine::{
     BoundSeat, Engine, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability,
     SendMessageRequest,
 };
-pub use self::queries::{DebtReason, OpenDebt};
+pub use self::queries::{DebtReason, DebtSubject, OpenDebt};
 
 use self::acks::{apply_ack_missed, restage_batch};
 use self::computed::{

@@ -3,7 +3,7 @@ mod tests {
     include!("common/mod.rs");
 
     use serde_json::{Value, json};
-    use telar_core::case::{CasePhase, Engine, EngineError, replay_from_store};
+    use telar_core::case::{CasePhase, DebtSubject::State, Engine, EngineError, replay_from_store};
     use telar_core::protocol::{
         CaseId, CasesSpec, DataMap, InstallationSpec, JsonInteger, ProtocolName, RoleName,
         SpecProblem, SpecProblemKind, StateName, StoredInstallationSpec, ValidatorRegistry,
@@ -63,7 +63,7 @@ mod tests {
         seat: &SeatId,
         pairs: &[(&str, Value)],
     ) -> Result<Vec<Entry>, EngineError> {
-        eng.admit_answer(cid, seat, &data(pairs))
+        eng.admit_answer(cid, seat, State, &data(pairs))
             .and_then(|admitted| eng.submit_answer(seat, admitted))
     }
 

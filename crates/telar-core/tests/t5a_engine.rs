@@ -3,7 +3,8 @@ mod tests {
     include!("common/mod.rs");
 
     use telar_core::case::{
-        CasePhase, Engine, OpenCaseRequest, RoleAvailability, SendMessageRequest, replay_from_store,
+        CasePhase, DebtSubject::State, Engine, OpenCaseRequest, RoleAvailability,
+        SendMessageRequest, replay_from_store,
     };
     use telar_core::protocol::{
         CaseId, DataMap, ExactJson, FieldProblem, InstallationSpec, JsonPointer, MessageKindName,
@@ -184,7 +185,7 @@ mod tests {
         sid: &SeatId,
         p: &[(&str, &str)],
     ) {
-        eng.admit_answer(cid, sid, &str_dm(p))
+        eng.admit_answer(cid, sid, State, &str_dm(p))
             .and_then(|admitted| eng.submit_answer(sid, admitted))
             .unwrap();
     }
@@ -195,7 +196,7 @@ mod tests {
         sid: &SeatId,
         p: &[(&str, &str)],
     ) -> &'static str {
-        eng.admit_answer(cid, sid, &str_dm(p))
+        eng.admit_answer(cid, sid, State, &str_dm(p))
             .and_then(|admitted| eng.submit_answer(sid, admitted))
             .unwrap_err()
             .code()
@@ -400,7 +401,7 @@ mod tests {
         p: &DataMap,
     ) -> (&'static str, String) {
         let e = eng
-            .admit_answer(cid, sid, p)
+            .admit_answer(cid, sid, State, p)
             .and_then(|admitted| eng.submit_answer(sid, admitted))
             .unwrap_err();
         (e.code(), e.to_string())

@@ -7,8 +7,9 @@ mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::rc::Rc;
     use telar_core::case::{
-        CheckOutcome, Engine, EngineError, ReplayError, RoleAvailability, SendMessageRequest,
-        replay_from_store_with,
+        AdmittedAnswer, CheckOutcome, DebtSubject, DebtSubject::State, Engine, EngineError,
+        OpenDebt, ReplayError, ReplayedWorld, RoleAvailability, SendMessageRequest,
+        answer_instructions, replay_from_store_with,
     };
     use telar_core::protocol::{
         CaseId, CheckId, DataMap, EvaluatorId, FactId, InstallationSpec, JsonInteger,
@@ -38,13 +39,22 @@ mod tests {
         json!({"payload": "note", "template": "{{text}}", "ack": ack})
     }
 
+    fn answer_message(shape: &str, on_miss: &Value) -> Value {
+        let ack = json!({"kind": "answer", "shape": shape, "within": 1000, "onMiss": on_miss});
+        json!({"payload": "note", "template": "{{text}}", "ack": ack})
+    }
+
     fn open_misses() -> (Value, Value) {
         let esc = |note| json!({"kind": "open", "protocol": "esc", "forRole": "lead", "dataMap": {"message": {"$message": "id"}, "kind": {"$message": "kind"}, "toRole": {"$message": "toRole"}, "case": {"$message": "case"}, "note": {"$literal": note}}});
         let linked = json!({"kind": "open", "protocol": "linked", "forRole": "lead", "dataMap": {"head": {"$message": "id"}}});
         let lead_ends =
             json!({"kind": "answer", "roles": ["lead"], "shape": "cmd", "variants": ["End"]});
+        let redeliver = json!({"kind": "redeliver"});
         let messages = json!({"late": read_message(&json!([esc("late")])),
-            "twice": read_message(&json!([esc("first"), linked]))});
+            "twice": read_message(&json!([esc("first"), linked])),
+            "ask": answer_message("ack", &json!([redeliver, redeliver])),
+            "tally": answer_message("cmd", &json!([redeliver])),
+            "urgent": answer_message("ack", &json!([esc("first"), esc("second")]))});
         let protocols = json!({
             "esc": {"states": ["open", "triaged", "done"], "start": "open", "final": ["done"], "data": "escalation", "children": [], "steps": [
                 {"name": "triage", "from": "open", "to": "triaged", "needs": [], "then": []},
@@ -79,7 +89,7 @@ mod tests {
                 "note": {"kind": "struct", "fields": {"text": field}}, "node": {"kind": "struct", "fields": {"head": field}},
                 "vetted": {"kind": "struct", "fields": {"head": field, "cause": {"schema": {"kind": "ref", "schema": "str"}, "optional": true}}},
                 "escalation": {"kind": "struct", "fields": {"message": field, "kind": field, "toRole": field, "case": field, "note": field}},
-                "cmd": {"kind": "union", "tag": "_tag", "variants": {"Tick": tag, "End": tag, "Rush": tag, "Late": tag}}},
+                "cmd": {"kind": "union", "tag": "_tag", "variants": {"Tick": tag, "End": tag, "Rush": tag, "Late": tag, "Ask": tag}}},
             "classes": {"ops": {"authorizedRoles": ["writer"], "requires": [], "admitsImpossible": false}},
             "roles": {"lead": {"view": "all"}, "writer": {"view": "all"}},
             "checks": {"world.ready": {"input": "node"}, "guild.probe": {"input": "node", "evaluator": "guild.probe"}},
@@ -92,7 +102,8 @@ mod tests {
                     {"name": "tick", "from": "open", "to": "open", "bound": {"max": 1, "onLimit": "lead"}, "needs": [cmd("Tick")], "then": []},
                     {"name": "end", "from": "open", "to": "done", "needs": [cmd("End")], "then": [emit("quiet")]},
                     {"name": "rush", "from": "open", "to": "done", "needs": [cmd("Rush")], "then": [emit("brief")]},
-                    {"name": "late", "from": "open", "to": "done", "needs": [cmd("Late")], "then": [emit("late")]}]},
+                    {"name": "late", "from": "open", "to": "done", "needs": [cmd("Late")], "then": [emit("late")]},
+                    {"name": "ask", "from": "open", "to": "done", "needs": [cmd("Ask")], "then": [emit("ask")]}]},
                 "listen": {"states": ["waiting", "done"], "start": "waiting", "final": ["done"], "data": "node", "children": [], "steps": [
                     {"name": "go", "from": "waiting", "to": "done", "needs": [check("world.ready"), check("guild.probe")], "then": []}]},
                 "watch": {"states": ["waiting", "done"], "start": "waiting", "final": ["done"], "data": "node", "children": [], "steps": [
@@ -200,15 +211,18 @@ mod tests {
             self.eng.advance_clock().unwrap()
         }
 
-        fn send(&mut self, kind: &str) -> Vec<Entry> {
-            let req = SendMessageRequest {
+        fn request(&self, kind: &str) -> SendMessageRequest {
+            SendMessageRequest {
                 case_id: self.case.clone(),
                 seat_id: self.writer.clone(),
                 to_role: RoleName::new("lead").unwrap(),
                 message_kind: MessageKindName::new(kind).unwrap(),
                 payload: data("text", "hi"),
-            };
-            self.eng.send_message(req).unwrap()
+            }
+        }
+
+        fn send(&mut self, kind: &str) -> Vec<Entry> {
+            self.eng.send_message(self.request(kind)).unwrap()
         }
 
         fn message(&mut self, kind: &str) -> FactId {
@@ -220,15 +234,42 @@ mod tests {
         }
 
         fn answer(&mut self, tag: &str) -> Result<Vec<Entry>, EngineError> {
-            let admitted = self
-                .eng
-                .admit_answer(&self.case, &self.writer, &data("_tag", tag))?;
-            self.eng.submit_answer(&self.writer, admitted)
+            let writer = self.writer.clone();
+            self.pay(&writer, State, tag)
         }
 
-        fn replay_only(&self, store: &TestStore) -> Result<(), ReplayError> {
+        fn ack(
+            &mut self,
+            seat: &SeatId,
+            message: &FactId,
+            tag: &str,
+        ) -> Result<Vec<Entry>, EngineError> {
+            self.pay(seat, DebtSubject::Message(message.clone()), tag)
+        }
+
+        fn admit(
+            &self,
+            seat: &SeatId,
+            subject: DebtSubject,
+            tag: &str,
+        ) -> Result<AdmittedAnswer, EngineError> {
+            let payload = data("_tag", tag);
+            self.eng.admit_answer(&self.case, seat, subject, &payload)
+        }
+
+        fn pay(
+            &mut self,
+            seat: &SeatId,
+            subject: DebtSubject,
+            tag: &str,
+        ) -> Result<Vec<Entry>, EngineError> {
+            let admitted = self.admit(seat, subject, tag)?;
+            self.eng.submit_answer(seat, admitted)
+        }
+
+        fn replay_only(&self, store: &TestStore) -> Result<ReplayedWorld, ReplayError> {
             let mut plugin = Plugin(Rc::clone(&self.plugin));
-            replay_from_store_with(store, &ValidatorRegistry::new(), &mut plugin).map(|_| ())
+            replay_from_store_with(store, &ValidatorRegistry::new(), &mut plugin)
         }
 
         fn reopen(&self, store: &TestStore) -> Result<Eng, EngineError> {
@@ -763,9 +804,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn t9a_2b2_trail_reopens_on_both_paths() {
-        let raw = include_str!("fixtures/t9a-2b2-trail.json");
+    fn reopens_fixture(raw: &str, entries: usize, phases: &[(&str, &str)]) {
         let plugin = Rc::new(Cell::new(0));
         let spare: Spare = Rc::new(RefCell::new([false; 8].into()));
         let none = &ValidatorRegistry::new();
@@ -777,20 +816,32 @@ mod tests {
             Ok(Some(gate))
         };
         let seams: Box<dyn CheckEvaluator> = Box::new(Plugin(Rc::clone(&plugin)));
-        let mut eng = Engine::open_existing(
-            fixture_store(raw),
-            at(7000),
-            ValidatorRegistry::new(),
-            (seams, live),
-        )
-        .unwrap();
+        let store = fixture_store(raw);
+        let mut eng =
+            Engine::open_existing(store, at(7000), ValidatorRegistry::new(), (seams, live))
+                .unwrap();
         assert_eq!(&eng.snapshots(), replayed.cases());
-        assert_eq!(eng.store().entries.len(), 45);
+        assert_eq!(eng.store().entries.len(), entries);
         let case = |id: &str| replayed.cases()[&CaseId::new(id).unwrap()].phase().as_str();
-        assert_eq!((case("c-000001"), case("c-000002")), ("cancelled", "open"));
+        for &(id, phase) in phases {
+            assert_eq!(case(id), phase);
+        }
         assert_eq!((plugin.get(), spare.borrow().len()), (0, 8));
         assert_eq!(kinds(&eng.advance_clock().unwrap()), ["clock-advanced"]);
         replay_from_store_with(eng.store(), none, &mut Plugin(plugin)).unwrap();
+    }
+
+    #[test]
+    fn t9a_2b2_trail_reopens_on_both_paths() {
+        let raw = include_str!("fixtures/t9a-2b2-trail.json");
+        let phases = [("c-000001", "cancelled"), ("c-000002", "open")];
+        reopens_fixture(raw, 45, &phases);
+    }
+
+    #[test]
+    fn reopen_2b_closed_case_read_bind_trail_on_2c() {
+        let raw = include_str!("fixtures/t9a-2b3c-closed-trail.json");
+        reopens_fixture(raw, 15, &[("c-000001", "closed")]);
     }
 
     fn with_brief() -> World {
@@ -893,7 +944,10 @@ mod tests {
             .into_iter()
             .chain(data(key, note))
             .collect::<DataMap>();
-        let admitted = w.eng.admit_answer(&w.case, &w.lead, &answer).unwrap();
+        let admitted = w
+            .eng
+            .admit_answer(&w.case, &w.lead, State, &answer)
+            .unwrap();
         w.eng.submit_answer(&w.lead, admitted).unwrap();
     }
 
@@ -970,7 +1024,7 @@ mod tests {
         let (case, _) = found.unwrap();
         let admitted = w
             .eng
-            .admit_answer(&case, &w.writer, &data("_tag", "End"))
+            .admit_answer(&case, &w.writer, State, &data("_tag", "End"))
             .unwrap();
         w.eng.submit_answer(&w.writer, admitted).unwrap();
     }
@@ -1223,6 +1277,322 @@ mod tests {
         assert_eq!(opened.case_id.as_str(), "c-000003");
         let unique = ["c-000001", "c-000002", "c-000003", "c-000002", "c-000003"];
         assert_eq!(ids, [&unique[..], &["c-000004"]].concat());
+        w.replays();
+    }
+
+    fn refused(w: &mut World, code: &str, write: impl FnOnce(&mut World) -> EngineError) {
+        let stored = w.eng.store().entries.len();
+        assert_eq!(write(w).code(), code);
+        assert_eq!(
+            w.eng.store().entries.len(),
+            stored,
+            "{code} appends nothing"
+        );
+    }
+
+    fn lead_ack(w: &mut World, message: &FactId) -> Result<Vec<Entry>, EngineError> {
+        let lead = w.lead.clone();
+        w.ack(&lead, message, "Understood")
+    }
+
+    #[test]
+    fn ack_debt_on_closed_case_is_payable() {
+        let (mut w, ask, _) = closed_world("Ask");
+        assert_eq!(w.eng.snapshot(&w.case).unwrap().phase().as_str(), "closed");
+        let owed = w.eng.debts(&w.case);
+        let subject = DebtSubject::Message(ask.clone());
+        let shown = owed
+            .iter()
+            .map(|d| (d.subject(), d.role().as_str(), d.shape().as_str()));
+        assert_eq!(shown.collect::<Vec<_>>(), [(&subject, "lead", "ack")]);
+        assert_eq!(w.eng.seat_debts(&w.lead), owed);
+        let tags = answer_instructions(w.eng.cases_spec(), &owed[0]).variants;
+        assert_eq!(tags, ["Cannot", "Understood", "WillDo"]);
+        assert_eq!(w.replay_only(w.eng.store()).unwrap().debts(&w.case), owed);
+        let admitted = w.admit(&w.lead, subject, "WillDo").unwrap();
+        let rehearsed = w.eng.rehearse_answer(&w.lead, admitted.clone()).unwrap();
+        assert_eq!(kinds(&rehearsed), ["message-acked"]);
+        assert_eq!(w.eng.debts(&w.case), owed, "a rehearsal pays nothing");
+        let paid = w.eng.submit_answer(&w.lead, admitted).unwrap();
+        let acked = Fact::MessageAcked {
+            case_id: w.case.clone(),
+            message: ask.clone(),
+            seat_id: w.lead.clone(),
+            role: RoleName::new("lead").unwrap(),
+            payload: data("_tag", "WillDo"),
+        };
+        assert_eq!(paid.iter().map(Entry::fact).collect::<Vec<_>>(), [&acked]);
+        assert_eq!(w.eng.debts(&w.case), Vec::new());
+        refused(&mut w, "DEBT_NOT_OPEN", |w| lead_ack(w, &ask).unwrap_err());
+        silent_after(w.replays());
+    }
+
+    #[test]
+    fn closed_case_rejects_state_answer_message_and_cancel_while_accepting_ack_and_read() {
+        let (mut w, ask, _) = closed_world("Ask");
+        let writer = w.writer.clone();
+        let end = data("_tag", "End");
+        refused(&mut w, "CASE_NOT_OPEN", |w| {
+            let admitted = w.eng.admit_answer(&w.case, &writer, State, &end);
+            admitted.unwrap_err()
+        });
+        refused(&mut w, "CASE_NOT_OPEN", |w| {
+            w.eng.send_message(w.request("quiet")).unwrap_err()
+        });
+        refused(&mut w, "INVALID_CANCEL", |w| {
+            w.eng
+                .cancel_case(&w.case, String::from("stop"))
+                .unwrap_err()
+        });
+        assert_eq!(kinds(&w.read(&ask).unwrap()), ["message-read"]);
+        assert_eq!(
+            w.eng.debts(&w.case).len(),
+            1,
+            "a read does not pay an answer ack"
+        );
+        assert_eq!(kinds(&lead_ack(&mut w, &ask).unwrap()), ["message-acked"]);
+        silent_after(w.replays());
+    }
+
+    #[test]
+    fn wrong_role_invalid_ack_payload_returns_invalid_answer_shape_before_wrong_role() {
+        let mut w = world(&[false], 2);
+        let subject = DebtSubject::Message(w.message("ask"));
+        let (writer, lead) = (w.writer.clone(), w.lead.clone());
+        let code = |w: &World, seat: &SeatId, tag: &str| {
+            w.admit(seat, subject.clone(), tag).unwrap_err().code()
+        };
+        assert_eq!(code(&w, &writer, "Nope"), "INVALID_ANSWER_SHAPE");
+        assert_eq!(code(&w, &writer, "Understood"), "WRONG_ROLE");
+        assert_eq!(code(&w, &lead, "Cannot"), "INVALID_ANSWER_SHAPE");
+        let admitted = w.admit(&lead, subject.clone(), "Understood").unwrap();
+        refused(&mut w, "WRONG_ROLE", |w| {
+            w.eng.submit_answer(&writer, admitted.clone()).unwrap_err()
+        });
+        refused(&mut w, "MESSAGE_NOT_DELIVERED", |w| {
+            w.eng.submit_answer(&lead, admitted).unwrap_err()
+        });
+        w.replays();
+    }
+
+    #[test]
+    fn ack_refusals_follow_the_t5a_order_and_append_nothing() {
+        let mut w = world(&[], 2);
+        let ask = w.message("ask");
+        let (lead, writer, case) = (w.lead.clone(), w.writer.clone(), w.case.clone());
+        let (role, scope) = (
+            RoleName::new("lead").unwrap(),
+            NonEmptyString::new("x").unwrap(),
+        );
+        let outsider = SeatBinding::Scope { scope };
+        let outsider = w.eng.bind_seat(role.clone(), outsider).unwrap().seat_id;
+        let (no_case, no_seat) = (CaseId::new("c-999999").unwrap(), SeatId::from_counter(99));
+        let no_message = FactId::new("f-999999").unwrap();
+        let rows = [
+            ("UNKNOWN_CASE", (&no_case, &lead, &ask)),
+            ("UNKNOWN_SEAT", (&case, &no_seat, &ask)),
+            ("SEAT_NOT_ELIGIBLE", (&case, &outsider, &ask)),
+            ("DEBT_NOT_OPEN", (&case, &lead, &no_message)),
+            ("INVALID_ANSWER_SHAPE", (&case, &writer, &ask)),
+        ];
+        for (code, (case, seat, message)) in rows {
+            let subject = DebtSubject::Message(message.clone());
+            let nope = data("_tag", "Nope");
+            let err = w.eng.admit_answer(case, seat, subject, &nope).unwrap_err();
+            assert_eq!(err.code(), code);
+        }
+        let admitted = w
+            .admit(&lead, DebtSubject::Message(ask.clone()), "WillDo")
+            .unwrap();
+        w.eng.close_seat(&lead).unwrap();
+        refused(&mut w, "SEAT_CLOSED", |w| {
+            w.eng.submit_answer(&lead, admitted).unwrap_err()
+        });
+        let seat = w.eng.bind_seat(role, SeatBinding::All).unwrap().seat_id;
+        assert_eq!(
+            kinds(&w.ack(&seat, &ask, "WillDo").unwrap()),
+            ["message-acked"]
+        );
+        refused(&mut w, "DEBT_NOT_OPEN", |w| {
+            w.ack(&seat, &ask, "WillDo").unwrap_err()
+        });
+        w.replays();
+    }
+
+    #[test]
+    fn withheld_attempt1_redelivered_and_acked_in_same_batch() {
+        let mut w = world(&[false], 2);
+        let ask = w.message("ask");
+        refused(&mut w, "MESSAGE_NOT_DELIVERED", |w| {
+            lead_ack(w, &ask).unwrap_err()
+        });
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        let acked = lead_ack(&mut w, &ask).unwrap();
+        let want = [
+            "ack-missed",
+            "extension-observed",
+            "message-delivered",
+            "message-acked",
+        ];
+        assert_eq!(kinds(&acked), want);
+        assert!(matches!(acked[2].fact(), Fact::MessageDelivered(d) if d.attempt().get() == 2));
+        silent_after(w.replays());
+        let mut held = world(&[false, false], 2);
+        let ask = held.message("ask");
+        held.eng.clock_mut().set(TimestampMs::new(1101));
+        refused(&mut held, "MESSAGE_NOT_DELIVERED", |w| {
+            lead_ack(w, &ask).unwrap_err()
+        });
+        held.replays();
+    }
+
+    #[test]
+    fn tampered_message_acked_role_fails_replay() {
+        let mut w = world(&[], 2);
+        let ask = w.message("ask");
+        lead_ack(&mut w, &ask).unwrap();
+        let acked = w.eng.store().entries.len() - 1;
+        let batch_id = w.eng.store().entries[acked].batch_id.clone();
+        for err in w.fails(|e| reshape(&mut e[acked], |p| p["role"] = json!("writer"))) {
+            assert_eq!(
+                err,
+                ReplayError::RestageMismatch {
+                    batch_id: batch_id.clone(),
+                    index: 0
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn receipt_at_deadline_boundary_live_and_replay_answer() {
+        let miss = [
+            "ack-missed",
+            "extension-observed",
+            "message-delivered",
+            "message-acked",
+        ];
+        for (when, want) in [(1099, &miss[3..]), (1100, &miss[3..]), (1101, &miss[..])] {
+            let mut w = world(&[], 2);
+            let ask = w.message("ask");
+            w.eng.clock_mut().set(TimestampMs::new(when));
+            assert_eq!(
+                kinds(&lead_ack(&mut w, &ask).unwrap()),
+                want,
+                "ack at {when}"
+            );
+            silent_after(w.replays());
+        }
+    }
+
+    #[test]
+    fn late_seat_handoff_on_a_closed_case_delivers_and_pays_the_ack() {
+        let mut w = world(&[], 2);
+        let ask = recorded(&w.answer("Ask").unwrap());
+        let old = w.lead.clone();
+        w.eng.close_seat(&old).unwrap();
+        refused(&mut w, "SEAT_CLOSED", |w| {
+            w.ack(&old, &ask, "Understood").unwrap_err()
+        });
+        let lead = RoleName::new("lead").unwrap();
+        let bound = w.eng.bind_seat(lead.clone(), SeatBinding::All).unwrap();
+        assert_eq!(
+            kinds(&bound.entries),
+            ["seat-bound", "extension-observed", "message-delivered"]
+        );
+        assert_eq!(
+            kinds(&w.ack(&bound.seat_id, &ask, "WillDo").unwrap()),
+            ["message-acked"]
+        );
+        let after = w.eng.bind_seat(lead, SeatBinding::All).unwrap();
+        assert_eq!(
+            kinds(&after.entries),
+            ["seat-bound"],
+            "a paid ack is not delivered again"
+        );
+        silent_after(w.replays());
+    }
+
+    #[test]
+    fn an_ack_pays_only_its_message_never_a_state_debt() {
+        let mut w = world(&[], 2);
+        tick_to_the_bound(&mut w);
+        let ask = w.message("ask");
+        let owed = w.eng.debts(&w.case);
+        let subjects: Vec<&DebtSubject> = owed.iter().map(OpenDebt::subject).collect();
+        assert_eq!(subjects, [&State, &DebtSubject::Message(ask.clone())]);
+        let lead = w.lead.clone();
+        let hold = strings(&[("_tag", "Hold"), ("rationale", "stuck")]);
+        let wrong = |w: &World, subject, payload| {
+            w.eng
+                .admit_answer(&w.case, &lead, subject, payload)
+                .unwrap_err()
+                .code()
+        };
+        assert_eq!(
+            wrong(&w, DebtSubject::Message(ask.clone()), &hold),
+            "INVALID_ANSWER_SHAPE"
+        );
+        assert_eq!(
+            wrong(&w, State, &data("_tag", "Understood")),
+            "INVALID_ANSWER_SHAPE"
+        );
+        assert_eq!(kinds(&lead_ack(&mut w, &ask).unwrap()), ["message-acked"]);
+        assert_eq!(w.eng.debts(&w.case), owed[..1], "the bound is still owed");
+        lead_holds(&mut w);
+        let rest = w.eng.debts(&w.case);
+        assert!(rest.iter().all(|debt| debt.subject() == &State));
+        w.replays();
+    }
+
+    #[test]
+    fn an_ack_racing_a_due_open_miss_replays_and_is_refused_once_the_ack_is_exhausted() {
+        let mut w = world(&[], 2);
+        let urgent = w.message("urgent");
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        let acked = lead_ack(&mut w, &urgent).unwrap();
+        let want = ["ack-missed", "case-opened", "message-acked", "step-taken"];
+        assert_eq!(kinds(&acked), want);
+        w.replays();
+        let mut late = world(&[], 2);
+        let urgent = late.message("urgent");
+        late.tick(1101);
+        late.eng.clock_mut().set(TimestampMs::new(2101));
+        let lead = late.lead.clone();
+        let subject = DebtSubject::Message(urgent.clone());
+        let admitted =
+            late.eng
+                .admit_answer(&late.case, &lead, subject, &data("_tag", "Understood"));
+        late.eng.clock_mut().set(TimestampMs::new(2102));
+        refused(&mut late, "DEBT_NOT_OPEN", |w| {
+            w.eng.submit_answer(&lead, admitted.unwrap()).unwrap_err()
+        });
+        assert_eq!(
+            kinds(&late.tick(2102)),
+            OPENED[..].iter().copied().chain([]).collect::<Vec<_>>()
+        );
+        refused(&mut late, "DEBT_NOT_OPEN", |w| {
+            lead_ack(w, &urgent).unwrap_err()
+        });
+        silent_after(late.replays());
+    }
+
+    #[test]
+    fn a_declared_schema_is_an_ack_shape_beside_the_built_in_one() {
+        let mut w = world(&[], 2);
+        let tally = w.message("tally");
+        let lead = w.lead.clone();
+        let shapes: Vec<_> = (w.eng.seat_debts(&lead).iter())
+            .map(|d| d.shape().as_str().to_owned())
+            .collect();
+        assert_eq!(shapes, ["cmd"]);
+        refused(&mut w, "INVALID_ANSWER_SHAPE", |w| {
+            w.ack(&lead, &tally, "Understood").unwrap_err()
+        });
+        assert_eq!(
+            kinds(&w.ack(&lead, &tally, "End").unwrap()),
+            ["message-acked"]
+        );
         w.replays();
     }
 }

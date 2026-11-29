@@ -2,7 +2,8 @@ use super::queries::OpenDebt;
 use crate::protocol::{
     CaseId, CasesSpec, DataMap, ExactJson, FieldProblem, FieldProblems, FieldSchema, Instructions,
     JsonPointer, LiteralValue, NonEmptyString, ProblemCode, RoleName, SchemaName, TypeAnnotations,
-    TypeSchema, TypeSchemaKind, ValidatorRegistry, build_instructions, check_value_problems,
+    TypeSchema, TypeSchemaKind, ValidatorRegistry, build_instructions, builtin_ack_schema,
+    check_value_problems,
 };
 use crate::trail::AnswerShape;
 use std::collections::BTreeMap;
@@ -125,6 +126,9 @@ fn answer_instructions_with_variants(
 }
 
 fn resolve_debt_schema(spec: &CasesSpec, shape: &AnswerShape) -> Option<TypeSchema> {
+    if shape.is_ack() {
+        return Some(builtin_ack_schema());
+    }
     shape.as_schema().map_or_else(
         || Some(bound_resolution_schema()),
         |name| spec.schemas().get(name).cloned(),
