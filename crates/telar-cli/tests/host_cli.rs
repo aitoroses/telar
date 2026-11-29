@@ -1,0 +1,443 @@
+#[cfg(test)]
+mod tests {
+    use assert_cmd::Command;
+    use serde_json::{Value, json};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use telar_core::protocol::{parse_exact_json, validate_json_schema};
+    use telar_scratch::{Scratch, scratch};
+
+    const SHOW_SCHEMA: &str = include_str!("../../../docs/design/telar.show.v1.schema.json");
+
+    struct FakeWorld {
+        root: Scratch,
+        config_dir: PathBuf,
+        xdg_config: PathBuf,
+        xdg_data: PathBuf,
+        xdg_state: PathBuf,
+        log_file: PathBuf,
+        state_file: PathBuf,
+        check_file: PathBuf,
+    }
+
+    impl FakeWorld {
+        fn new(tag: &str) -> Self {
+            let root = scratch(tag).unwrap();
+            let config_dir = root.join("team-config");
+            let xdg_config = root.join("xdg-config");
+            let xdg_data = root.join("xdg-data");
+            let xdg_state = root.join("xdg-state");
+            fs::create_dir_all(&config_dir).unwrap();
+            let log_file = root.join("calls.log");
+            let state_file = root.join("bb-state.json");
+            let check_file = root.join("check-verdict.json");
+            Self {
+                root,
+                config_dir,
+                xdg_config,
+                xdg_data,
+                xdg_state,
+                log_file,
+                state_file,
+                check_file,
+            }
+        }
+
+        fn telar(&self) -> Command {
+            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            cmd.current_dir(&self.config_dir)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("XDG_CONFIG_HOME", &self.xdg_config)
+                .env("XDG_DATA_HOME", &self.xdg_data)
+                .env("XDG_STATE_HOME", &self.xdg_state);
+            cmd
+        }
+
+        fn host_once(&self) -> Value {
+            let out = self
+                .telar()
+                .args(["host", "--once"])
+                .assert()
+                .code(0)
+                .get_output()
+                .stdout
+                .clone();
+            parse_and_validate_show(&out)
+        }
+
+        fn host_show(&self) -> Value {
+            let out = self
+                .telar()
+                .arg("show")
+                .assert()
+                .code(0)
+                .get_output()
+                .stdout
+                .clone();
+            parse_and_validate_show(&out)
+        }
+
+        fn seat_cmd(&self, addr: &str, cwd: &Path) -> Command {
+            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            cmd.current_dir(cwd)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("XDG_CONFIG_HOME", &self.xdg_config)
+                .env("XDG_DATA_HOME", &self.xdg_data)
+                .env("XDG_STATE_HOME", &self.xdg_state)
+                .env("TELAR_SEAT", addr);
+            cmd
+        }
+
+        fn read_log(&self) -> String {
+            fs::read_to_string(&self.log_file).unwrap_or_default()
+        }
+    }
+
+    fn parse_and_validate_show(bytes: &[u8]) -> Value {
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let schema = parse_exact_json(SHOW_SCHEMA).unwrap();
+        let exact = parse_exact_json(&text).unwrap();
+        let errors = validate_json_schema(&schema, &[], &exact);
+        assert!(errors.is_empty(), "{text} breaks telar.show/1: {errors:?}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn write_executable(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    fn write_spec_module(dir: &Path) {
+        let spec_ts = r#"export const workSpec = {
+  format: "telar.spec/1",
+  name: "host-acceptance",
+  governedBy: "ops",
+  schemas: {
+    empty: { kind: "struct", fields: {} },
+    open: { kind: "struct", fields: { title: { schema: { kind: "string", nonEmpty: true } } } },
+  },
+  classes: { ops: { authorizedRoles: ["worker"], requires: [], admitsImpossible: false } },
+  roles: { worker: { view: "all" } },
+  checks: {
+    "world.moved": { input: "empty" },
+    "world.reopen": { input: "empty" },
+    "world.done": { input: "empty" },
+  },
+  actions: {},
+  messages: {},
+  root: "work",
+  protocols: {
+    work: {
+      states: ["open", "moved", "waiting", "done"],
+      start: "open",
+      final: ["done"],
+      data: "open",
+      children: [],
+      steps: [
+        { name: "move", from: "open", to: "moved", needs: [{ kind: "check", check: "world.moved", args: {} }], then: [] },
+        { name: "submit-open", from: "open", to: "waiting", needs: [{ kind: "answer", roles: ["worker"], shape: "empty" }], then: [] },
+        { name: "submit-moved", from: "moved", to: "waiting", needs: [{ kind: "answer", roles: ["worker"], shape: "empty" }], then: [] },
+        { name: "reopen", from: "waiting", to: "open", needs: [{ kind: "check", check: "world.reopen", args: {} }], then: [], bound: { max: 3, onLimit: "worker" } },
+        { name: "finish", from: "waiting", to: "done", needs: [{ kind: "check", check: "world.done", args: {} }], then: [] },
+      ],
+    },
+  },
+  roster: { seating: {}, caps: {}, grants: {} },
+} as const;
+"#;
+        fs::write(dir.join("spec.ts"), spec_ts).unwrap();
+    }
+
+    fn write_fake_bb(world: &FakeWorld) -> PathBuf {
+        let bin = world.root.join("fake-bb");
+        let script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "set -eu\n",
+                "STATE='{}'\n",
+                "LOG='{}'\n",
+                "sub=\"$2\"\n",
+                "case \"$sub\" in\n",
+                "  list)\n",
+                "    if [ -f \"$STATE\" ]; then cat \"$STATE\"; else printf '[]\\n'; fi\n",
+                "    ;;\n",
+                "  spawn)\n",
+                "    title=\"\"; prompt=\"\"\n",
+                "    while [ $# -gt 0 ]; do\n",
+                "      case \"$1\" in\n",
+                "        --title) title=\"$2\"; shift 2 ;;\n",
+                "        --prompt-file) prompt=\"$(cat \"$2\")\"; shift 2 ;;\n",
+                "        *) shift ;;\n",
+                "      esac\n",
+                "    done\n",
+                "    printf 'SPAWN seat=%s title=%s prompt=%s\\n' \"${{TELAR_SEAT:-}}\" \"$title\" \"$prompt\" >> \"$LOG\"\n",
+                "    printf '[{{\"id\":\"thread-1\",\"title\":\"%s\",\"status\":\"idle\",\"completedTurns\":0}}]\\n' \"$title\" > \"$STATE\"\n",
+                "    printf '{{\"id\":\"thread-1\",\"title\":\"%s\",\"status\":\"idle\",\"completedTurns\":0}}\\n' \"$title\"\n",
+                "    ;;\n",
+                "  tell)\n",
+                "    tid=\"$3\"; body=\"$(cat)\"\n",
+                "    printf 'TELL thread=%s seat=%s body=%s\\n' \"$tid\" \"${{TELAR_SEAT:-}}\" \"$(printf '%s' \"$body\" | tr '\\n' '|')\" >> \"$LOG\"\n",
+                "    ;;\n",
+                "  archive)\n",
+                "    printf 'ARCHIVE thread=%s\\n' \"$3\" >> \"$LOG\"\n",
+                "    ;;\n",
+                "esac\n"
+            ),
+            world.state_file.display(),
+            world.log_file.display()
+        );
+        write_executable(&bin, &script);
+        bin
+    }
+
+    fn write_fake_checker(world: &FakeWorld) -> PathBuf {
+        let bin = world.root.join("fake-check");
+        let script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "set -eu\n",
+                "input=\"$(cat)\"\n",
+                "if [ ! -f '{}' ]; then printf '{{\"ok\":null}}\\n'; exit 0; fi\n",
+                "want=\"$(cat '{}')\"\n",
+                "case \"$input\" in\n",
+                "  *\"$want\"*) printf '{{\"ok\":true}}\\n' ;;\n",
+                "  *) printf '{{\"ok\":null}}\\n' ;;\n",
+                "esac\n"
+            ),
+            world.check_file.display(),
+            world.check_file.display()
+        );
+        write_executable(&bin, &script);
+        bin
+    }
+
+    fn write_bb_config(world: &FakeWorld, bb_bin: &Path, check_bin: &Path) {
+        write_spec_module(&world.config_dir);
+        let cfg = format!(
+            r#"import {{ workSpec }} from "./spec.ts";
+
+export default {{
+  name: "acme",
+  spec: workSpec,
+  initialCases: [
+    {{ kind: "open", protocol: "work", data: {{ title: "Ship host" }} }},
+  ],
+  seating: {{
+    runner: "bb",
+    bbBin: {:?},
+    roles: {{ worker: {{ binding: "case" }} }},
+  }},
+  checks: {{ command: [{:?}] }},
+}};
+"#,
+            bb_bin.to_str().unwrap(),
+            check_bin.to_str().unwrap()
+        );
+        fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    fn set_bb_thread(world: &FakeWorld, status: &str, turns: u64) {
+        let json = json!([{
+            "id": "thread-1",
+            "title": "telar acme s-000001 · worker",
+            "status": status,
+            "completedTurns": turns,
+        }]);
+        fs::write(&world.state_file, format!("{json}\n")).unwrap();
+    }
+
+    fn tell_lines(world: &FakeWorld) -> Vec<String> {
+        world
+            .read_log()
+            .lines()
+            .filter(|l| l.starts_with("TELL "))
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
+    fn assert_incident_4_and_no_repeat(world: &FakeWorld) {
+        set_bb_thread(world, "active", 0);
+        drop(world.host_once());
+        assert_eq!(tell_lines(world).len(), 0);
+
+        set_bb_thread(world, "idle", 0);
+        fs::write(&world.check_file, "world.moved").unwrap();
+        let moved_view = world.host_once();
+        assert_eq!(moved_view["stuckSeats"], json!([]));
+        assert_eq!(tell_lines(world).len(), 0);
+
+        set_bb_thread(world, "idle", 1);
+        drop(world.host_once());
+        let tells = tell_lines(world);
+        assert_eq!(tells.len(), 1);
+        assert!(tells[0].contains("your turn ended with this still owed"));
+
+        drop(world.host_once());
+        assert_eq!(tell_lines(world).len(), 1);
+
+        set_bb_thread(world, "idle", 2);
+        let stuck_view = world.host_once();
+        assert_eq!(tell_lines(world).len(), 1);
+        assert_eq!(stuck_view["stuckSeats"].as_array().unwrap().len(), 1);
+        assert_eq!(stuck_view["stuckSeats"][0]["seat"], json!("s-000001"));
+        assert_eq!(stuck_view["stuckSeats"][0]["thread"], json!("thread-1"));
+        assert_eq!(world.host_show()["stuckSeats"], stuck_view["stuckSeats"]);
+
+        set_bb_thread(world, "idle", 3);
+        drop(world.host_once());
+        assert_eq!(tell_lines(world).len(), 1);
+    }
+
+    fn assert_recurrence_and_close(world: &FakeWorld, seat_cwd: &Path) {
+        let payload = world.root.join("empty.json");
+        fs::write(&payload, "{}\n").unwrap();
+        world
+            .seat_cmd("acme/s-000001", seat_cwd)
+            .args(["answer", "c-000001"])
+            .arg(&payload)
+            .assert()
+            .code(0);
+
+        fs::remove_file(&world.check_file).unwrap();
+        let clear_view = world.host_once();
+        assert_eq!(clear_view["stuckSeats"], json!([]));
+        assert_eq!(tell_lines(world).len(), 1);
+
+        fs::write(&world.check_file, "world.reopen").unwrap();
+        drop(world.host_once());
+        let tells = tell_lines(world);
+        assert_eq!(tells.len(), 2);
+        assert!(tells[1].contains("you have work."));
+
+        world
+            .seat_cmd("acme/s-000001", seat_cwd)
+            .args(["answer", "c-000001"])
+            .arg(&payload)
+            .assert()
+            .code(0);
+        fs::write(&world.check_file, "world.done").unwrap();
+        let done_view = world.host_once();
+        assert_eq!(done_view["endedSeats"], json!([]));
+        assert!(world.read_log().contains("ARCHIVE thread=thread-1"));
+    }
+
+    #[test]
+    fn outside_host_once_proves_h1_h2_h3_and_replays_incident_4_on_bb_world() {
+        let world = FakeWorld::new("host-bb-outside");
+        let bb_bin = write_fake_bb(&world);
+        let check_bin = write_fake_checker(&world);
+        write_bb_config(&world, &bb_bin, &check_bin);
+
+        let initial = world.host_once();
+        assert_eq!(initial["unseatedDebts"], json!([]));
+        assert_eq!(initial["stuckSeats"], json!([]));
+        assert!(world.xdg_config.join("telar/acme/host.json").exists());
+        assert!(world.xdg_data.join("telar/acme/trail.sqlite").exists());
+        assert!(
+            world
+                .xdg_state
+                .join("telar/acme/told/s-000001.json")
+                .exists()
+        );
+        let log = world.read_log();
+        assert!(log.contains("SPAWN seat=acme/s-000001"));
+        assert!(
+            log.contains("You are seat acme/s-000001 of a telar installation. Run `telar show`.")
+        );
+
+        let seat_cwd = world.root.join("unrelated-repo");
+        fs::create_dir_all(&seat_cwd).unwrap();
+        let seat_out = world
+            .seat_cmd("acme/s-000001", &seat_cwd)
+            .arg("show")
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        let seat_view = parse_and_validate_show(&seat_out);
+        assert_eq!(seat_view["seat"]["id"], json!("s-000001"));
+        assert_eq!(seat_view["debts"].as_array().unwrap().len(), 1);
+
+        assert_incident_4_and_no_repeat(&world);
+        assert_recurrence_and_close(&world, &seat_cwd);
+    }
+
+    fn write_claude_setup(world: &FakeWorld) {
+        write_spec_module(&world.config_dir);
+        let telar_bin = PathBuf::from(env!("CARGO_BIN_EXE_telar"));
+        let fake_claude = world.root.join("fake-claude");
+        let script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "set -eu\n",
+                "shown=\"$('{}' show)\"\n",
+                "printf 'CLAUDE seat=%s args=%s shown=%s\\n' \"${{TELAR_SEAT:-}}\" \"$(printf '%s' \"$*\" | tr '\\n' '|')\" \"$(printf '%s' \"$shown\" | tr '\\n' ' ')\" >> '{}'\n",
+                "printf '{{\"session_id\":\"sess_1\"}}\\n'\n"
+            ),
+            telar_bin.display(),
+            world.log_file.display()
+        );
+        write_executable(&fake_claude, &script);
+        let cfg = format!(
+            r#"import {{ workSpec }} from "./spec.ts";
+
+export default {{
+  name: "beta",
+  spec: workSpec,
+  initialCases: [
+    {{ kind: "open", protocol: "work", data: {{ title: "Claude turn" }} }},
+  ],
+  seating: {{
+    runner: "claude-code",
+    claudeBin: {:?},
+    model: "sonnet",
+  }},
+}};
+"#,
+            fake_claude.to_str().unwrap()
+        );
+        fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    #[test]
+    fn outside_host_once_with_claude_runner_sets_telar_seat_and_replays_incident_4() {
+        let world = FakeWorld::new("host-claude-outside");
+        write_claude_setup(&world);
+
+        let p1 = world.host_once();
+        assert_eq!(p1["stuckSeats"], json!([]));
+        assert_eq!(world.read_log().lines().count(), 1);
+        assert!(world.read_log().contains("CLAUDE seat=beta/s-000001"));
+        assert!(world.read_log().contains(r#""view":"seat""#));
+
+        let p2 = world.host_once();
+        assert_eq!(p2["stuckSeats"], json!([]));
+        let lines: Vec<String> = world.read_log().lines().map(ToOwned::to_owned).collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("--resume sess_1"));
+        assert!(lines[1].contains("your turn ended with this still owed"));
+
+        let p3 = world.host_once();
+        assert_eq!(p3["stuckSeats"].as_array().unwrap().len(), 1);
+        assert_eq!(p3["stuckSeats"][0]["seat"], json!("s-000001"));
+        assert_eq!(world.read_log().lines().count(), 2);
+
+        let p4 = world.host_once();
+        assert_eq!(p4["stuckSeats"], p3["stuckSeats"]);
+        assert_eq!(world.read_log().lines().count(), 2);
+    }
+
+    #[test]
+    fn host_refuses_legacy_context_flags() {
+        let world = FakeWorld::new("host-flags");
+        for flag in ["--trail", "--spec", "--installation", "--plugin"] {
+            world.telar().args(["host", flag, "value"]).assert().code(1);
+        }
+    }
+}

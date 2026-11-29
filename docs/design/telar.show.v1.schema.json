@@ -121,11 +121,22 @@
         "deadlineAt": {"$ref": "#/$defs/ms"}
       }
     },
-    "hostView": {
-      "description": "unseatedDebts are debts no active seat owes. unreadSeats are active seats with delivered messages they have not read. endedSeats are active seats whose admitted cases have all closed or been cancelled.",
+    "stuckSeat": {
+      "description": "An active seat whose turn ended with identical work still owed after its single re-wake.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["format", "view", "awaitedChecks", "unseatedDebts", "unreadSeats", "openReceipts", "nextDeadline", "endedSeats"],
+      "required": ["seat", "thread", "digest"],
+      "properties": {
+        "seat": {"$ref": "#/$defs/id"},
+        "thread": {"$ref": "#/$defs/id"},
+        "digest": {"$ref": "#/$defs/id"}
+      }
+    },
+    "hostView": {
+      "description": "unseatedDebts are debts no active seat owes. unreadSeats are active seats with delivered messages they have not read. endedSeats are active seats whose admitted cases have all closed or been cancelled. stuckSeats are active seats marked stuck after a re-wake ended with unchanged work.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "view", "awaitedChecks", "unseatedDebts", "unreadSeats", "openReceipts", "nextDeadline", "endedSeats", "stuckSeats"],
       "properties": {
         "format": {"const": "telar.show/1"},
         "view": {"const": "host"},
@@ -134,7 +145,8 @@
         "unreadSeats": {"type": "array", "items": {"$ref": "#/$defs/unreadSeat"}},
         "openReceipts": {"type": "array", "items": {"$ref": "#/$defs/openReceipt"}},
         "nextDeadline": {"$ref": "#/$defs/ms"},
-        "endedSeats": {"$ref": "#/$defs/ids"}
+        "endedSeats": {"$ref": "#/$defs/ids"},
+        "stuckSeats": {"type": "array", "items": {"$ref": "#/$defs/stuckSeat"}}
       }
     }
   }

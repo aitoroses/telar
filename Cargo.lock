@@ -616,6 +616,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "telar-core",
+ "telar-js",
  "telar-powers",
  "telar-scenario",
  "telar-scratch",

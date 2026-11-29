@@ -1,8 +1,9 @@
+use super::home::{CliEnv, InstallationHome};
 use super::plugins::{PluginArgParser, PluginSpec, mint_process_power};
 use super::{Streams, default_evaluators, default_validators, grant_for_path, req_flag_val};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::rc::Rc;
 use telar_core::case::{
     AdmittedAnswer, DebtSubject, Engine, EngineError, OpenDebt, answer_instructions,
@@ -520,11 +521,223 @@ pub(super) fn cmd_check_draft<O: Write, E: Write>(
     run_draft_file(args, streams, TrailMode::ReadOnly)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SeatAnswerMode {
+    PrintDraft,
+    DryRun,
+    Submit,
+}
+
+pub(super) struct SeatAnswerArgs {
+    pub case: String,
+    pub payload_file: Option<String>,
+    pub message: Option<FactId>,
+    pub mode: SeatAnswerMode,
+}
+
+pub(super) enum AnswerCommand {
+    DraftFile(DraftFileArgs),
+    Seat(SeatAnswerArgs),
+}
+
+pub(super) fn parse_answer_args(rest: &[String]) -> Result<AnswerCommand, String> {
+    if rest.iter().any(|arg| arg == "--trail") {
+        return parse_draft_file_args(rest, "answer").map(AnswerCommand::DraftFile);
+    }
+    parse_seat_answer_args(rest).map(AnswerCommand::Seat)
+}
+
+fn parse_seat_answer_args(rest: &[String]) -> Result<SeatAnswerArgs, String> {
+    let (mut case, mut payload_file, mut message, mut dry_run) = (None, None, None, false);
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--dry-run" => dry_run = true,
+            "--message" => {
+                let raw = req_flag_val(&mut iter, "--message")?;
+                message = Some(FactId::new(raw).map_err(|e| format!("INVALID_MESSAGE: {e}"))?);
+            }
+            other if other != "-" && other.starts_with('-') => {
+                return Err(format!("unknown flag {other}"));
+            }
+            other => {
+                if case.is_none() {
+                    case = Some(other.to_owned());
+                } else if payload_file.is_none() {
+                    payload_file = Some(other.to_owned());
+                } else {
+                    return Err(String::from(
+                        "usage: telar answer <case> [file] [--message <id>] [--dry-run]",
+                    ));
+                }
+            }
+        }
+    }
+    let Some(case) = case else {
+        return Err(String::from(
+            "usage: telar answer <case> [file] [--message <id>] [--dry-run]",
+        ));
+    };
+    let mode = match (&payload_file, dry_run) {
+        (None, _) => SeatAnswerMode::PrintDraft,
+        (Some(_), true) => SeatAnswerMode::DryRun,
+        (Some(_), false) => SeatAnswerMode::Submit,
+    };
+    Ok(SeatAnswerArgs {
+        case,
+        payload_file,
+        message,
+        mode,
+    })
+}
+
 pub(super) fn cmd_answer<O: Write, E: Write>(
-    args: &DraftFileArgs,
+    cmd: &AnswerCommand,
+    cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    run_draft_file(args, streams, TrailMode::ReadWrite)
+    match cmd {
+        AnswerCommand::DraftFile(args) => run_draft_file(args, streams, TrailMode::ReadWrite),
+        AnswerCommand::Seat(args) => run_seat_answer(args, cli_env, streams),
+    }
+}
+
+fn run_seat_answer<O: Write, E: Write>(
+    args: &SeatAnswerArgs,
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let addr = match cli_env.seat_address() {
+        Ok(Some(a)) => a,
+        Ok(None) => return fail_err(streams.err, "INVALID_SEAT: TELAR_SEAT is not set"),
+        Err(msg) => return fail_err(streams.err, &msg),
+    };
+    let home = match InstallationHome::resolve(&addr.installation, cli_env) {
+        Ok(h) => h,
+        Err(msg) => return fail_err(streams.err, &msg),
+    };
+    let trail = match home.trail_path_str() {
+        Ok(t) => t,
+        Err(msg) => return fail_err(streams.err, &msg),
+    };
+    let mode = match args.mode {
+        SeatAnswerMode::Submit => TrailMode::ReadWrite,
+        SeatAnswerMode::PrintDraft | SeatAnswerMode::DryRun => TrailMode::ReadOnly,
+    };
+    let mut opened = match open_trail(&trail, mode, &[]) {
+        Ok(o) => o,
+        Err(msg) => return fail_err(streams.err, &msg),
+    };
+    let result = execute_seat_answer(args, &addr.seat, &mut opened);
+    close_plugins(&opened.plugins, streams.err)?;
+    if matches!(args.mode, SeatAnswerMode::Submit)
+        && let Err(msg) = opened.commit()
+    {
+        return fail_err(streams.err, &msg);
+    }
+    match result {
+        Ok(Ok(out)) => {
+            writeln!(streams.out, "{out}")?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Ok(Err(problems)) => {
+            writeln!(streams.out, "{}", format_field_problems_json(&problems))?;
+            Ok(ExitCode::from(1))
+        }
+        Err(msg) => fail_err(streams.err, &msg),
+    }
+}
+
+fn execute_seat_answer(
+    args: &SeatAnswerArgs,
+    raw_seat: &str,
+    opened: &mut OpenedTrail,
+) -> Result<Result<String, FieldProblems>, String> {
+    let case_id = CaseId::new(&args.case).map_err(|e| format!("INVALID_CASE: {e}"))?;
+    let seat_id = SeatId::new(raw_seat).map_err(|e| format!("INVALID_SEAT: {e}"))?;
+    let subject = args.message.clone().map(DebtSubject::Message);
+    let debt = find_open_debt(&opened.engine, (&case_id, &seat_id), subject.as_ref(), None)?;
+    if args.mode == SeatAnswerMode::PrintDraft {
+        return render_seat_draft(&opened.engine, &case_id, &seat_id, &debt).map(Ok);
+    }
+    let path = args
+        .payload_file
+        .as_deref()
+        .ok_or_else(|| String::from("INVALID_DRAFT: missing answer file"))?;
+    let payload = read_answer_payload(path)?;
+    let admitted =
+        match opened
+            .engine
+            .admit_answer(&case_id, &seat_id, debt.subject().clone(), &payload)
+        {
+            Ok(a) => a,
+            Err(EngineError::InvalidAnswerShape { problems }) => return Ok(Err(problems)),
+            Err(err) => return Err(engine_err(&err)),
+        };
+    let staged = match args.mode {
+        SeatAnswerMode::DryRun => opened.engine.rehearse_answer(&seat_id, admitted),
+        SeatAnswerMode::Submit => opened.engine.submit_answer(&seat_id, admitted),
+        SeatAnswerMode::PrintDraft => return Ok(Ok(String::new())),
+    };
+    match (staged, args.mode) {
+        (Ok(_), SeatAnswerMode::DryRun) => Ok(Ok(String::from("{\"ok\":true,\"fields\":[]}"))),
+        (Ok(entries), SeatAnswerMode::Submit) => Ok(Ok(format!(
+            "ANSWER_RECORDED {case_id} {seat_id} ({} entries)",
+            entries.len()
+        ))),
+        (Ok(_), SeatAnswerMode::PrintDraft) => Ok(Ok(String::new())),
+        (Err(EngineError::InvalidAnswerShape { problems }), _) => Ok(Err(problems)),
+        (Err(err), _) => Err(engine_err(&err)),
+    }
+}
+
+fn render_seat_draft(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    case_id: &CaseId,
+    seat_id: &SeatId,
+    debt: &OpenDebt,
+) -> Result<String, String> {
+    let seat_role = engine
+        .seats()
+        .get(seat_id)
+        .ok_or_else(|| format!("DEBT_NOT_OPEN: unknown seat {seat_id}"))?
+        .role()
+        .clone();
+    let inst = answer_instructions(engine.cases_spec(), debt);
+    let selected = match inst.variants.as_slice() {
+        [only] => Some(only.clone()),
+        _ => None,
+    };
+    let draft_val = json!({
+        "format": "telar.draft/1",
+        "debt": debt_json((case_id, seat_id, &seat_role), &inst, debt.subject()),
+        "instructions": inst.to_json_value(),
+        "answer": answer_skeleton(&inst, selected.as_deref()),
+    });
+    serde_json::to_string_pretty(&draft_val).map_err(|e| e.to_string())
+}
+
+fn read_answer_payload(path: &str) -> Result<DataMap, String> {
+    let text = if path == "-" {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("READ_ERROR: {e}"))?;
+        buf
+    } else {
+        let (files, rel) = grant_for_path(path)?;
+        files
+            .read_to_string(&rel)
+            .map_err(|e| format!("READ_ERROR: {e}"))?
+    };
+    let exact = parse_exact_json(&text).map_err(|e| format!("INVALID_DRAFT: {e}"))?;
+    if let Some(obj) = exact.get("answer").and_then(ExactJson::as_object) {
+        return Ok(obj.clone());
+    }
+    exact
+        .as_object()
+        .cloned()
+        .ok_or_else(|| String::from("INVALID_DRAFT: expected a JSON object"))
 }
 
 fn run_draft_file<O: Write, E: Write>(
