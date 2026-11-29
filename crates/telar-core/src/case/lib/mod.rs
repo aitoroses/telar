@@ -1,5 +1,6 @@
 mod acks;
 mod admission;
+mod adoption;
 mod answer;
 mod computed;
 mod delivery;
@@ -14,6 +15,7 @@ mod rule_version;
 mod steps;
 
 pub use self::admission::{Admission, Candidate};
+pub use self::adoption::AdoptionPlan;
 pub use self::answer::{AdmittedAnswer, answer_instructions, answer_instructions_for_variant};
 pub use self::delivery::AckStatus;
 pub use self::engine::{
@@ -188,6 +190,8 @@ impl AwaitedCheck {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ReplayError {
+    #[error("invalid spec adoption: {reason}")]
+    InvalidAdoption { reason: String },
     #[error("trail store error: {0}")]
     Store(#[from] StoreError),
     #[error("invalid trail entry: {0}")]
@@ -531,6 +535,7 @@ pub(super) struct WorldReducer {
     artifacts: BTreeMap<CasesHash, CasesSpec>,
     table: CaseTable,
     extension_observations: BTreeMap<StepIndex, ExtensionObservation>,
+    adoption: Option<adoption::AdoptedVersion>,
 }
 
 pub(super) struct StepMove<'a> {
@@ -546,6 +551,7 @@ impl WorldReducer {
             artifacts: BTreeMap::new(),
             table: CaseTable::default(),
             extension_observations: BTreeMap::new(),
+            adoption: None,
         }
     }
 
@@ -577,6 +583,14 @@ impl WorldReducer {
         &self,
     ) -> &BTreeMap<StepIndex, ExtensionObservation> {
         &self.extension_observations
+    }
+
+    pub(super) const fn adopted(&self) -> Option<&adoption::AdoptedVersion> {
+        self.adoption.as_ref()
+    }
+
+    pub(super) fn record_adoption(&mut self, version: adoption::AdoptedVersion) {
+        self.adoption = Some(version);
     }
 
     pub(super) fn check_extension_observation(
@@ -850,7 +864,8 @@ fn touched_cases(table: &CaseTable, fact: &Fact) -> Vec<CaseId> {
         | Fact::MessageRecorded { case_id, .. }
         | Fact::BoundLimitReached { case_id, .. }
         | Fact::BoundResolved { case_id, .. } => vec![case_id.clone()],
-        Fact::CaseClosed { .. }
+        Fact::SpecAdopted { .. }
+        | Fact::CaseClosed { .. }
         | Fact::CaseCancelled { .. }
         | Fact::ClockAdvanced { .. }
         | Fact::MessageDelivered(_)
@@ -881,6 +896,7 @@ fn apply_fact_to_table(
     seams: Seams<'_>,
 ) -> Result<(), ReplayError> {
     match fact {
+        Fact::SpecAdopted { .. } => Ok(()),
         Fact::CaseOpened { .. } => apply_open_t5a(artifacts, table, spec, fact, seams.0),
         Fact::CheckObserved {
             case_id: id,
@@ -1300,7 +1316,15 @@ pub(super) fn replay_entries(
     let entries = check_and_verify_batches(store.read_all()?)?;
     let mut plugins = RecordedPlugins(evaluators);
     let mut counters = NextCounters::FIRST;
+    let mut legacy_active = None;
     for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
+        if adoption::replay_adoption(&mut reducer, batch, legacy_active)? {
+            for entry in batch {
+                counters.observe(entry);
+            }
+            continue;
+        }
+        legacy_active = batch.last().map(Entry::spec_version).or(legacy_active);
         verify_batch_timestamp(batch)?;
         let version = batch_version(reducer.artifacts(), batch)?;
         let restaged = restage_batch(

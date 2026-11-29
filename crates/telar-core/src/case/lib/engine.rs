@@ -1,5 +1,6 @@
 use super::acks::{open_batch, open_clock_batch, stage_record_read};
 use super::admission::{Admission, Candidate, admit_seated};
+use super::adoption::{AdoptedVersion, AdoptionPlan, plan};
 use super::answer::AdmittedAnswer;
 use super::computed::{BatchEvaluator, Decision, Memo, RecordedPlugins, Selector, select_step};
 use super::delivery::{build_message_send_input, build_send_input};
@@ -36,7 +37,7 @@ use crate::world::{
     CheckEvaluator, Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs,
 };
 use core::cell::RefCell;
-use core::fmt;
+use core::{fmt, slice};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
@@ -79,6 +80,8 @@ pub struct SendMessageRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EngineError {
+    #[error("spec adoption refused: {reason}")]
+    AdoptionRefused { reason: String },
     #[error("trail store error: {0}")]
     Store(#[from] StoreError),
     #[error("replay error: {0}")]
@@ -203,6 +206,7 @@ impl EngineError {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::AdoptionRefused { .. } => "ADOPTION_REFUSED",
             Self::Store(_) => "STORE_ERROR",
             Self::Replay(_) => "REPLAY_ERROR",
             Self::UnknownProtocol { .. } => "UNKNOWN_PROTOCOL",
@@ -365,6 +369,72 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             next_hook_step: counters.hook_step,
             rehearsing: false,
         })
+    }
+
+    pub fn plan_adoption(
+        &self,
+        spec: &InstallationSpec,
+        seat: &SeatId,
+    ) -> Result<AdoptionPlan, EngineError> {
+        plan(
+            &self.reducer,
+            &self.cases,
+            (spec.cases(), spec.version().roster_hash()),
+            seat,
+        )
+    }
+
+    pub fn adopt(
+        &mut self,
+        spec: InstallationSpec,
+        seat: &SeatId,
+        gate: Option<Box<dyn SendGate>>,
+    ) -> Result<Option<Entry>, EngineError> {
+        let plan = self.plan_adoption(&spec, seat)?;
+        if plan.previous == plan.next && plan.previous_roster.as_ref() == Some(&plan.roster) {
+            return Ok(None);
+        }
+        let send_gate = pair_send_gate(spec.cases(), gate)?;
+        let provenance =
+            Provenance::new("engine", None, "adopt").map_err(ReplayError::InvalidTrailEntry)?;
+        let cases = spec.into_cases();
+        let at = self.clock.now_utc_ms();
+        let fact = Fact::SpecAdopted {
+            previous: plan.previous,
+            roster: plan.roster.clone(),
+            class: plan.class,
+            by_seat: seat.clone(),
+        };
+        let entry = Entry::from_engine(
+            (
+                BatchId::from_counter(self.next_batch),
+                FactId::from_counter(self.next_fact),
+            ),
+            at,
+            plan.next.clone(),
+            provenance,
+            fact,
+        );
+        self.store
+            .put_spec_artifact(cases.cases_hash(), cases.canonical_cases_json(), at)?;
+        let seq = self
+            .store
+            .append_batch(slice::from_ref(&entry))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| StoreError::Backend {
+                message: String::from("spec adoption returned no sequence"),
+            })?;
+        self.reducer.register_artifact(cases.clone());
+        self.reducer.record_adoption(AdoptedVersion {
+            cases: plan.next,
+            roster: plan.roster,
+        });
+        self.cases = cases;
+        self.send_gate = send_gate;
+        self.next_batch = self.next_batch.saturating_add(1);
+        self.next_fact = self.next_fact.saturating_add(1);
+        Ok(Some(entry.with_seq(seq)))
     }
 
     pub fn replay_store(&self, store: &dyn TrailStore) -> Result<ReplayedWorld, ReplayError> {
@@ -1517,9 +1587,12 @@ pub(super) struct NextCounters {
 }
 
 fn active_cases_spec(reducer: &WorldReducer, entries: &[Entry]) -> Result<CasesSpec, EngineError> {
-    let chosen = entries
-        .last()
-        .and_then(|e| reducer.artifacts().get(e.spec_version()))
+    let active = reducer
+        .adopted()
+        .map(|version| &version.cases)
+        .or_else(|| entries.last().map(Entry::spec_version));
+    let chosen = active
+        .and_then(|cases| reducer.artifacts().get(cases))
         .or_else(|| reducer.artifacts().values().next());
     chosen.cloned().ok_or_else(|| {
         EngineError::Replay(ReplayError::MissingSpecArtifact {

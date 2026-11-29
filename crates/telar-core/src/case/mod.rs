@@ -1,8 +1,8 @@
 mod lib;
 
 pub use self::lib::{
-    AckStatus, Admission, AdmittedAnswer, AnswerNeed, AwaitedCheck, BoundSeat, Candidate,
-    CasePhase, CaseSnapshot, CheckOutcome, DebtReason, DebtSubject, Engine, EngineError,
+    AckStatus, Admission, AdmittedAnswer, AdoptionPlan, AnswerNeed, AwaitedCheck, BoundSeat,
+    Candidate, CasePhase, CaseSnapshot, CheckOutcome, DebtReason, DebtSubject, Engine, EngineError,
     MessageMove, OpenCaseRequest, OpenDebt, OpenReceipt, OpenedCase, ReceiptKind, ReplayError,
     ReplayedWorld, RoleAvailability, SeatDelivery, SeatMessage, SendMessageRequest,
     answer_instructions, answer_instructions_for_variant, replay_from_store,
