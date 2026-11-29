@@ -1,0 +1,129 @@
+{
+  "format": "telar.spec/1",
+  "name": "score",
+  "governedBy": "ops",
+  "schemas": {
+    "chk": {
+      "kind": "struct",
+      "fields": {
+        "votes": {
+          "schema": {
+            "kind": "array",
+            "item": {
+              "kind": "boolean"
+            },
+            "nonEmpty": true
+          }
+        }
+      }
+    },
+    "ans": {
+      "kind": "struct",
+      "fields": {
+        "text": {
+          "schema": {
+            "kind": "string",
+            "nonEmpty": true
+          }
+        }
+      }
+    }
+  },
+  "classes": {
+    "ops": {
+      "authorizedRoles": [
+        "lead"
+      ],
+      "requires": [],
+      "admitsImpossible": false
+    }
+  },
+  "roles": {
+    "lead": {
+      "view": "all"
+    }
+  },
+  "checks": {
+    "score.majority": {
+      "input": "chk",
+      "evaluator": "score.majority"
+    }
+  },
+  "actions": {},
+  "messages": {
+    "decision": {
+      "payload": "ans",
+      "template": "{{text}}",
+      "ack": {
+        "kind": "read",
+        "within": 1000,
+        "onMiss": [
+          {
+            "kind": "redeliver"
+          }
+        ]
+      }
+    }
+  },
+  "root": "p",
+  "protocols": {
+    "p": {
+      "states": [
+        "start",
+        "done"
+      ],
+      "start": "start",
+      "final": [
+        "done"
+      ],
+      "data": "chk",
+      "openData": "chk",
+      "children": [],
+      "steps": [
+        {
+          "name": "go",
+          "from": "start",
+          "to": "done",
+          "needs": [
+            {
+              "kind": "answer",
+              "roles": [
+                "lead"
+              ],
+              "shape": "ans"
+            },
+            {
+              "kind": "check",
+              "check": "score.majority",
+              "args": {
+                "votes": {
+                  "$field": "votes"
+                }
+              }
+            }
+          ],
+          "then": [
+            {
+              "kind": "emit-message",
+              "messageKind": "decision",
+              "toRole": "lead",
+              "payloadMap": {
+                "text": {
+                  "$literal": "Majority reached"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "roster": {
+    "seating": {},
+    "caps": {},
+    "grants": {}
+  },
+  "hooks": {
+    "send": "score.send"
+  }
+}
