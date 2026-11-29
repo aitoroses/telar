@@ -108,7 +108,7 @@ Last confirmed at telar commit `5f09e23`: these checks describe this code as it 
 | E11 | `queries.rs` (`ack_debt`, `compute_ack_debts`) |
 | E12 | `mod.rs` (`touched_cases`, `apply_entry_to_table`), `engine.rs` (`find_next_step`, `stage_stays`) |
 | E13 | `acks.rs` (`restage_error`, `written`, `restage_batch`, `stage_recorded_input`), `engine.rs` (`NextCounters`), `mod.rs` (`replay_entries`) |
-| E14 | `crates/telar-core/src/seat/lib/mod.rs` (`binding_admits`, `seat_eligible_for_case`, `compute_seat_view`), `reducer.rs` (`open_rules`, `blind_roles`), `mod.rs` (`CaseRecord::seating`) |
+| E14 | `crates/telar-core/src/seat/lib/mod.rs` (`binding_admits`, `seat_eligible_for_case`, `compute_seat_view`), `reducer.rs` (`open_rules`, `blind_roles`), `mod.rs` (`CaseRecord::seating`), `crates/telar-core/src/protocol/lib/spec.rs` (`CasesSpec::effective_role_view`) |
 | E15 | `crates/telar-core/src/case/lib/rule_version.rs` (`RuleVersion::markers`, `writers`, `read`, `batch_version`), `reducer.rs` (`open_rules`), `engine.rs` (`opened_fact`), `mod.rs` (`replay_entries`) |
 | N1–N3 | `crates/telar-core/src/protocol/lib/jcs.rs` (`Cursor::parse_number`, `build_json_number`, `round_trips_canonical`, `JsonNumber::parse`, `ExactJson::to_json_string`, `ExactJson::to_value`, `canonicalize_json`) |
 
