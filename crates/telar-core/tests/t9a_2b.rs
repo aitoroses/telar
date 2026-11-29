@@ -985,6 +985,12 @@ mod tests {
         reopens_fixture(raw, 15, &[("c-000001", "closed")]);
     }
 
+    #[test]
+    fn a_trail_pinned_to_a_spec_admitted_before_the_id_fit_rule_reopens_on_both_paths() {
+        let raw = include_str!("fixtures/t9a-827c432-enum-trail.json");
+        reopens_fixture(raw, 10, &[("c-000001", "open"), ("c-000002", "open")]);
+    }
+
     fn with_brief() -> World {
         let mut w = world(&[], 2);
         w.message("brief");
