@@ -784,14 +784,26 @@ mod tests {
 
     type Owed = (FactId, CaseId, RoleName, Ack, BTreeSet<SeatId>, Option<i64>);
 
-    fn trail_receipts(ledger: &[Msg]) -> Vec<Owed> {
+    fn closed_seats(trail: &[StoredEntry]) -> BTreeSet<SeatId> {
+        let facts = trail.iter().map(|e| e.clone().check().unwrap());
+        let closed = facts.filter_map(|e| {
+            let Fact::SeatClosed { seat_id } = e.fact() else {
+                return None;
+            };
+            Some(seat_id.clone())
+        });
+        closed.collect()
+    }
+
+    fn trail_receipts(ledger: &[Msg], closed: &BTreeSet<SeatId>) -> Vec<Owed> {
         let owed = ledger
             .iter()
             .filter(|m| m.open() || m.hold == Hold::Withheld);
         let row = |m: &Msg| {
             let deadline = m.open().then(|| m.deadline());
             let (id, case, to) = (m.id.clone(), m.case.clone(), m.to_role.clone());
-            (id, case, to, m.ack, m.held.clone(), deadline)
+            let active = m.held.difference(closed).cloned().collect();
+            (id, case, to, m.ack, active, deadline)
         };
         owed.map(row).collect()
     }
@@ -810,7 +822,8 @@ mod tests {
             })
             .collect();
         engine.sort_by(|a, b| a.0.cmp(&b.0));
-        let trail = trail_receipts(&w.ledger());
+        let entries = w.eng.store().read_all().unwrap();
+        let trail = trail_receipts(&w.ledger_of(&entries), &closed_seats(&entries));
         let due = trail.iter().filter_map(|r| r.5).min();
         if engine != trail {
             return Some(format!("the engine owes {engine:?}, the trail {trail:?}"));

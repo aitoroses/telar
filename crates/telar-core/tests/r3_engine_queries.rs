@@ -132,6 +132,24 @@ mod tests {
     }
 
     #[test]
+    fn a_receipt_lists_only_the_delivered_seats_still_active() {
+        let mut eng = engine(Gate::Allow);
+        let (closed, kept) = (seat(&mut eng, "owner"), seat(&mut eng, "owner"));
+        let case = open(&mut eng, "1");
+        let both = BTreeSet::from([closed.clone(), kept.clone()]);
+        assert_eq!(eng.open_receipts()[0].delivered_seats(), &both);
+        eng.close_seat(&closed).unwrap();
+        let receipts = eng.open_receipts();
+        assert_eq!(receipts[0].delivered_seats(), &BTreeSet::from([kept]));
+        same_on_replay(&eng, Gate::Allow);
+        let message = receipts[0].message().clone();
+        for seat in receipts[0].delivered_seats() {
+            eng.record_read(&case, seat, &message).unwrap();
+        }
+        assert_eq!(eng.open_receipts(), Vec::new());
+    }
+
+    #[test]
     fn a_withheld_receipt_has_no_seat_and_no_deadline() {
         let mut eng = engine(Gate::Deny);
         seat(&mut eng, "owner");

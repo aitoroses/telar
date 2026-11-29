@@ -127,12 +127,13 @@ pub(super) fn compute_open_receipts(
         .cases
         .values()
         .flat_map(|rec| rec.messages.iter().map(move |msg| (rec, msg)));
-    let open = messages.filter_map(|(rec, msg)| open_receipt(artifacts, rec, msg));
+    let open = messages.filter_map(|(rec, msg)| open_receipt(artifacts, table, rec, msg));
     open.collect()
 }
 
 fn open_receipt(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
     rec: &CaseRecord,
     msg: &RecordedMessage,
 ) -> Option<OpenReceipt> {
@@ -148,12 +149,20 @@ fn open_receipt(
         AckStatus::Withheld => None,
         AckStatus::None | AckStatus::Met | AckStatus::Exhausted => return None,
     };
+    let active = |seat: &&SeatId| {
+        table
+            .seats
+            .get(*seat)
+            .and_then(SeatRecord::as_active)
+            .is_some()
+    };
+    let delivered_seats = msg.delivered_seats.iter().filter(active);
     Some(OpenReceipt {
         case_id: rec.snapshot.id.clone(),
         message: msg.fact_id.clone(),
         to_role: msg.to_role.clone(),
         kind,
-        delivered_seats: msg.delivered_seats.clone(),
+        delivered_seats: delivered_seats.cloned().collect(),
         deadline_at,
     })
 }
