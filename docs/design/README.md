@@ -2,6 +2,10 @@
 
 Design documents for the `telar` Rust workspace, by milestone. Each document defines the data shapes, module seams, wire contracts, test scenarios, exclusions, and builder notes before production code is written.
 
+## R3
+
+- [R3: `telar scenario explore`](r3-explore.md): an installation proves its protocols cannot strand a case or show a debt they then refuse, by exploring from its scenarios. PR 0 adds the read-only engine queries and the in-memory trail store it needs.
+
 ## Milestone B
 
 Engine slices for telar-guild T6–T9. Each is its own ticket, and each blocks the guild ticket that needs it.

@@ -1,0 +1,16 @@
+expect: open receipts agree with the trail violated
+bug: a receipt the send hook withheld from every seat shows a deadline, so the next deadline is one no miss will meet
+
+diff --git a/crates/telar-core/src/case/lib/queries.rs b/crates/telar-core/src/case/lib/queries.rs
+index 3218c32..4bd3a07 100644
+--- a/crates/telar-core/src/case/lib/queries.rs
++++ b/crates/telar-core/src/case/lib/queries.rs
+@@ -146,7 +146,7 @@ fn open_receipt(
+     };
+     let deadline_at = match msg.ack_status {
+         AckStatus::Open => ack_deadline(ack, msg).map(|(at, _)| at),
+-        AckStatus::Withheld => None,
++        AckStatus::Withheld => ack_deadline(ack, msg).map(|(at, _)| at),
+         AckStatus::None | AckStatus::Met | AckStatus::Exhausted => return None,
+     };
+     let active = |seat: &&SeatId| {

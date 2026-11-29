@@ -5,7 +5,8 @@ use super::delivery::{build_message_send_input, build_send_input};
 use super::effects::{OpenDataProblem, PendingEffect, admit_external_open_data};
 use super::engine_ops::{run_admit_answer, run_send_message, run_submit_answer};
 use super::queries::{
-    DebtSubject, OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view,
+    DebtSubject, OpenDebt, OpenReceipt, compute_case_debts, compute_open_receipts,
+    compute_seat_debts, compute_table_seat_view,
 };
 use super::reducer::has_open_children;
 use super::rule_version::{Marker, RuleVersion};
@@ -442,6 +443,22 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     #[must_use]
     pub fn awaited_checks(&self) -> Vec<AwaitedCheck> {
         self.reducer.awaited_checks()
+    }
+
+    #[must_use]
+    pub fn case_awaited_checks(&self, case_id: &CaseId) -> Vec<AwaitedCheck> {
+        self.reducer.case_awaited_checks(case_id)
+    }
+
+    #[must_use]
+    pub fn open_receipts(&self) -> Vec<OpenReceipt> {
+        compute_open_receipts(self.reducer.artifacts(), self.reducer.table())
+    }
+
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<TimestampMs> {
+        let receipts = self.open_receipts();
+        receipts.iter().filter_map(OpenReceipt::deadline_at).min()
     }
 
     #[must_use]

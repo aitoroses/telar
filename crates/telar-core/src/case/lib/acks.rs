@@ -66,10 +66,18 @@ fn due_action<'a>(
     msg: &RecordedMessage,
     at: TimestampMs,
 ) -> Option<&'a MissAction> {
+    let (deadline, action) = ack_deadline(ack, msg)?;
+    (msg.ack_status == AckStatus::Open && deadline < at).then_some(action)
+}
+
+pub(super) fn ack_deadline<'a>(
+    ack: &'a AckDecl,
+    msg: &RecordedMessage,
+) -> Option<(TimestampMs, &'a MissAction)> {
     let (within, on_miss) = deadline_policy(ack)?;
     let action = on_miss.action_for(msg.current_attempt)?;
     let deadline = msg.deadline_base_at.checked_add_ms(within.get()).ok()?;
-    (msg.ack_status == AckStatus::Open && deadline < at).then_some(action)
+    Some((deadline, action))
 }
 
 fn due_misses(artifacts: &Artifacts, table: &CaseTable, at: TimestampMs) -> Vec<Fact> {

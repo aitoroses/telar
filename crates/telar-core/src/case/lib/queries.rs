@@ -1,3 +1,4 @@
+use super::acks::ack_deadline;
 use super::computed::possible_computed;
 use super::delivery::{AckStatus, RecordedMessage};
 use super::steps::{
@@ -14,6 +15,7 @@ use crate::seat::{
     seat_eligible_for_case,
 };
 use crate::trail::AnswerShape;
+use crate::world::TimestampMs;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +69,102 @@ impl OpenDebt {
     pub const fn subject(&self) -> &DebtSubject {
         &self.subject
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReceiptKind {
+    Read,
+    Answer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenReceipt {
+    case_id: CaseId,
+    message: FactId,
+    to_role: RoleName,
+    kind: ReceiptKind,
+    delivered_seats: BTreeSet<SeatId>,
+    deadline_at: Option<TimestampMs>,
+}
+
+impl OpenReceipt {
+    #[must_use]
+    pub const fn case_id(&self) -> &CaseId {
+        &self.case_id
+    }
+
+    #[must_use]
+    pub const fn message(&self) -> &FactId {
+        &self.message
+    }
+
+    #[must_use]
+    pub const fn to_role(&self) -> &RoleName {
+        &self.to_role
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> ReceiptKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub const fn delivered_seats(&self) -> &BTreeSet<SeatId> {
+        &self.delivered_seats
+    }
+
+    #[must_use]
+    pub const fn deadline_at(&self) -> Option<TimestampMs> {
+        self.deadline_at
+    }
+}
+
+pub(super) fn compute_open_receipts(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+) -> Vec<OpenReceipt> {
+    let messages = table
+        .cases
+        .values()
+        .flat_map(|rec| rec.messages.iter().map(move |msg| (rec, msg)));
+    let open = messages.filter_map(|(rec, msg)| open_receipt(artifacts, table, rec, msg));
+    open.collect()
+}
+
+fn open_receipt(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    rec: &CaseRecord,
+    msg: &RecordedMessage,
+) -> Option<OpenReceipt> {
+    let spec = artifacts.get(rec.snapshot.spec_version())?;
+    let ack = spec.effective_ack(rec.snapshot.protocol(), &msg.message_kind);
+    let kind = match ack {
+        AckDecl::Read { .. } => ReceiptKind::Read,
+        AckDecl::Answer { .. } => ReceiptKind::Answer,
+        AckDecl::None => return None,
+    };
+    let deadline_at = match msg.ack_status {
+        AckStatus::Open => ack_deadline(ack, msg).map(|(at, _)| at),
+        AckStatus::Withheld => None,
+        AckStatus::None | AckStatus::Met | AckStatus::Exhausted => return None,
+    };
+    let active = |seat: &&SeatId| {
+        table
+            .seats
+            .get(*seat)
+            .and_then(SeatRecord::as_active)
+            .is_some()
+    };
+    let delivered_seats = msg.delivered_seats.iter().filter(active);
+    Some(OpenReceipt {
+        case_id: rec.snapshot.id.clone(),
+        message: msg.fact_id.clone(),
+        to_role: msg.to_role.clone(),
+        kind,
+        delivered_seats: delivered_seats.cloned().collect(),
+        deadline_at,
+    })
 }
 
 enum ReachableRole {

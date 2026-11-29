@@ -1,7 +1,5 @@
 #[cfg(test)]
 mod tests {
-    include!("common/mod.rs");
-
     use serde_json::{Value, json};
     use std::cell::{Cell, RefCell};
     use std::collections::hash_map::DefaultHasher;
@@ -13,7 +11,7 @@ mod tests {
     use std::{panic, thread};
     use telar_core::case::{
         CasePhase, CaseSnapshot, DebtSubject, DebtSubject::State, Engine, EngineError, OpenDebt,
-        RoleAvailability, SendMessageRequest, replay_from_store,
+        ReceiptKind, RoleAvailability, SendMessageRequest, replay_from_store,
     };
     use telar_core::protocol::{
         BoundKey, CaseId, DataMap, ExactJson, FactId, InstallationSpec, MessageKindName,
@@ -21,10 +19,13 @@ mod tests {
         ValidatorRegistry,
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatRecord, ViewKind};
-    use telar_core::trail::{BoundResolutionKind, Fact, MessageOrigin, MissActionKind};
+    use telar_core::trail::{
+        BoundResolutionKind, Entry, Fact, MemoryTrailStore, MessageOrigin, MissActionKind,
+        StoredEntry, TrailStore,
+    };
     use telar_core::world::{
         GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendOrigin, SendSubject,
-        SendVerdict,
+        SendVerdict, TimestampMs,
     };
 
     const SPEC: &str = include_str!("fixtures/guild-like.spec.json");
@@ -72,7 +73,7 @@ mod tests {
     const LATE_SEAT: &str = "s-000004";
     const MISSES: usize = 2;
 
-    type Eng = Engine<TestStore, ManualClock>;
+    type Eng = Engine<MemoryTrailStore, ManualClock>;
     type Payload = &'static [(&'static str, &'static str)];
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,7 +359,7 @@ mod tests {
         let gate = SendPolicy(Rc::clone(&now), Rc::clone(&hooked), profile);
         let mut eng = Engine::new(
             spec,
-            TestStore::default(),
+            MemoryTrailStore::new(),
             clock,
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), Some(Box::new(gate))),
@@ -434,8 +435,12 @@ mod tests {
         }
     }
 
+    fn next_deadline(w: &World) -> Option<i64> {
+        w.eng.next_deadline().map(TimestampMs::as_i64)
+    }
+
     fn move_clock(w: &mut World, edge: Edge) {
-        let due = next_deadline(&w.ledger(), w.now.get());
+        let due = next_deadline(w);
         w.set_clock(due.map_or_else(|| w.now.get(), |d| d.saturating_add(edge.offset())));
     }
 
@@ -497,13 +502,17 @@ mod tests {
     fn ack_ops(w: &World) -> Vec<Op> {
         let ledger = w.ledger();
         let sent = ledger.iter().any(|m| m.direct);
+        let readable: BTreeSet<FactId> = (w.eng.open_receipts().into_iter())
+            .filter(|r| r.kind() == ReceiptKind::Read)
+            .map(|r| r.message().clone())
+            .collect();
         let mut out = Vec::new();
         out.extend(ledger.is_empty().then_some(Op::Send));
         let unbound = w.eng.seats().len() == w.seats.len();
         out.extend((sent && unbound && ledger.len() > 1).then_some(Op::Bind));
         for (j, msg) in ledger.iter().enumerate() {
             match msg.ack {
-                Ack::Read if msg.open() || msg.hold == Hold::Withheld => {
+                Ack::Read if readable.contains(&msg.id) => {
                     out.push(Op::Receipt(j, Receipt::Read));
                 }
                 Ack::Answer => {
@@ -517,7 +526,7 @@ mod tests {
             }
         }
         let now = w.now.get();
-        if let Some(due) = next_deadline(&ledger, now) {
+        if let Some(due) = next_deadline(w) {
             let ahead = |e: Edge| due.saturating_add(e.offset()) > now;
             let early = [Edge::Before, Edge::At].into_iter().filter(|e| ahead(*e));
             out.extend(early.map(Op::Tick));
@@ -598,6 +607,7 @@ mod tests {
     struct Msg {
         id: FactId,
         case: CaseId,
+        to_role: RoleName,
         ack: Ack,
         direct: bool,
         at: i64,
@@ -626,7 +636,12 @@ mod tests {
     }
 
     impl Msg {
-        fn recorded(id: &FactId, case: &CaseId, (kind, direct): (&str, bool), at: i64) -> Self {
+        fn recorded(
+            id: &FactId,
+            (case, to_role): (&CaseId, &RoleName),
+            (kind, direct): (&str, bool),
+            at: i64,
+        ) -> Self {
             let ack = if kind == "ask-answer" {
                 Ack::Answer
             } else {
@@ -635,6 +650,7 @@ mod tests {
             Self {
                 id: id.clone(),
                 case: case.clone(),
+                to_role: to_role.clone(),
                 ack,
                 direct,
                 at,
@@ -747,13 +763,14 @@ mod tests {
             let at = entry.at().as_i64();
             if let Fact::MessageRecorded {
                 case_id,
+                to_role,
                 message_kind,
                 ..
             } = entry.fact()
             {
                 let direct = direct_message(entry.fact()).is_some();
                 let kind = (message_kind.as_str(), direct);
-                out.push(Msg::recorded(entry.id(), case_id, kind, at));
+                out.push(Msg::recorded(entry.id(), (case_id, to_role), kind, at));
             }
             let Some((id, event)) = event(entry.fact()) else {
                 continue;
@@ -765,11 +782,54 @@ mod tests {
         out
     }
 
-    fn next_deadline(ledger: &[Msg], now: i64) -> Option<i64> {
-        let open = ledger.iter().filter(|m| m.open());
-        open.map(Msg::deadline)
-            .filter(|d| d.saturating_add(1) >= now)
-            .min()
+    type Owed = (FactId, CaseId, RoleName, Ack, BTreeSet<SeatId>, Option<i64>);
+
+    fn closed_seats(trail: &[StoredEntry]) -> BTreeSet<SeatId> {
+        let facts = trail.iter().map(|e| e.clone().check().unwrap());
+        let closed = facts.filter_map(|e| {
+            let Fact::SeatClosed { seat_id } = e.fact() else {
+                return None;
+            };
+            Some(seat_id.clone())
+        });
+        closed.collect()
+    }
+
+    fn trail_receipts(ledger: &[Msg], closed: &BTreeSet<SeatId>) -> Vec<Owed> {
+        let owed = ledger
+            .iter()
+            .filter(|m| m.open() || m.hold == Hold::Withheld);
+        let row = |m: &Msg| {
+            let deadline = m.open().then(|| m.deadline());
+            let (id, case, to) = (m.id.clone(), m.case.clone(), m.to_role.clone());
+            let active = m.held.difference(closed).cloned().collect();
+            (id, case, to, m.ack, active, deadline)
+        };
+        owed.map(row).collect()
+    }
+
+    fn receipts_fault(w: &World) -> Option<String> {
+        let mut engine: Vec<Owed> = (w.eng.open_receipts().into_iter())
+            .map(|r| {
+                let ack = match r.kind() {
+                    ReceiptKind::Read => Ack::Read,
+                    ReceiptKind::Answer => Ack::Answer,
+                };
+                let (id, case) = (r.message().clone(), r.case_id().clone());
+                let seats = r.delivered_seats().clone();
+                let deadline = r.deadline_at().map(TimestampMs::as_i64);
+                (id, case, r.to_role().clone(), ack, seats, deadline)
+            })
+            .collect();
+        engine.sort_by(|a, b| a.0.cmp(&b.0));
+        let entries = w.eng.store().read_all().unwrap();
+        let trail = trail_receipts(&w.ledger_of(&entries), &closed_seats(&entries));
+        let due = trail.iter().filter_map(|r| r.5).min();
+        if engine != trail {
+            return Some(format!("the engine owes {engine:?}, the trail {trail:?}"));
+        }
+        (next_deadline(w) != due)
+            .then(|| format!("next deadline {:?}, the trail {due:?}", next_deadline(w)))
     }
 
     fn miss_fault(m: &Msg, now: i64) -> Option<&'static str> {
@@ -785,7 +845,7 @@ mod tests {
             if usize::try_from(*attempt) != Ok(n.saturating_add(1)) {
                 return Some("an attempt ran twice or out of order");
             }
-            if reopened < *at {
+            if reopened <= *at {
                 base = base.max(reopened);
             }
             if *at <= base.saturating_add(WITHIN) {
@@ -1124,8 +1184,8 @@ mod tests {
     ) -> bool {
         let mut entries = after.to_vec();
         edit(&mut entries[at]);
-        let artifacts = w.eng.store().artifacts.clone();
-        let store = TestStore { artifacts, entries };
+        let artifacts = w.eng.store().read_spec_artifacts().unwrap();
+        let store = MemoryTrailStore::from_parts(artifacts, entries);
         replay_from_store(&store, w.eng.validators()).is_ok()
     }
 
@@ -1314,8 +1374,8 @@ mod tests {
         for (n, bits) in forgeries.filter(unwritten) {
             let mut entries = after.to_vec();
             set_markers(&mut entries[at[n]], bits);
-            let artifacts = w.eng.store().artifacts.clone();
-            let store = TestStore { artifacts, entries };
+            let artifacts = w.eng.store().read_spec_artifacts().unwrap();
+            let store = MemoryTrailStore::from_parts(artifacts, entries);
             if replay_from_store(&store, w.eng.validators()).is_ok() {
                 let d = format!("replay accepted markers {bits:04b} on entry {}", at[n]);
                 violated("open markers name one writer", &d, path);
@@ -1485,15 +1545,19 @@ mod tests {
         .collect()
     }
 
+    type Fault = (String, Vec<Op>);
+
     struct Search {
         seen: HashSet<u64>,
         reached: BTreeSet<&'static str>,
+        receipts: Option<Fault>,
     }
 
     struct Found {
         key: Option<u64>,
         path: Vec<Op>,
         labels: Vec<&'static str>,
+        receipts: Option<String>,
     }
 
     fn assert_reached(search: &Search, wanted: &[&str]) {
@@ -1607,6 +1671,13 @@ mod tests {
             .collect()
     }
 
+    fn check_appended(w: &World, path: &[Op]) -> Option<String> {
+        check_replay(w, path);
+        (w.profile == Profile::Acks)
+            .then(|| receipts_fault(w))
+            .flatten()
+    }
+
     fn expand(path: &[Op], seen: &HashSet<u64>) -> Vec<Found> {
         let mut w = build(path);
         let before = Before::of(&w);
@@ -1632,12 +1703,11 @@ mod tests {
                     key: None,
                     path: trail,
                     labels,
+                    receipts: None,
                 });
                 continue;
             }
-            if appended {
-                check_replay(&w, &trail);
-            }
+            let receipts = appended.then(|| check_appended(&w, &trail)).flatten();
             let key = key(&w);
             let fresh = !seen.contains(&key);
             if fresh {
@@ -1649,6 +1719,7 @@ mod tests {
                 key,
                 path: trail,
                 labels,
+                receipts,
             });
             w = build(path);
         }
@@ -1678,6 +1749,9 @@ mod tests {
         let mut next = Vec::new();
         for found in expand_level(frontier, &search.seen) {
             search.reached.extend(found.labels);
+            if search.receipts.is_none() {
+                search.receipts = found.receipts.map(|d| (d, found.path.clone()));
+            }
             if found.key.is_some_and(|k| search.seen.insert(k)) {
                 next.push(found.path);
             }
@@ -1692,10 +1766,14 @@ mod tests {
         let mut search = Search {
             seen: HashSet::from([key(&root)]),
             reached: BTreeSet::new(),
+            receipts: None,
         };
         let mut frontier = vec![start];
         for _ in 0..depth {
             frontier = advance(&mut search, &frontier);
+        }
+        if let Some((detail, path)) = &search.receipts {
+            violated("open receipts agree with the trail", detail, path);
         }
         search
     }
