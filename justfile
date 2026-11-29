@@ -40,6 +40,8 @@ formal:
         [ "$status" -ne 0 ] && grep -qF -- "$expect" <<<"$out" || { echo "missed $(basename "$cfg"): wanted \"$expect\" (exit $status)"; echo "$out"; exit 1; }
         echo "caught $(basename "$cfg" .cfg): $expect"
     }
+    check_violation formal/host-nudge/HostNudgeReachesReported.cfg "Error: Invariant NeverReported is violated."
+    check_violation formal/host-nudge/HostNudgeToldOnce.cfg "Error: Temporal property Liveness was violated."
     check_violation formal/host-nudge/HostNudgeToldSet.cfg "Error: Invariant RecurrenceWakes is violated."
     check_violation formal/host-nudge/HostNudgeWithCaseState.cfg "Error: Invariant NoRepeat is violated."
 

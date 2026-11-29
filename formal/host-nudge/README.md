@@ -4,31 +4,40 @@ Formal `tla-ts` model of the per-seat-thread nudge rule for `telar host` (accept
 
 ## Rule
 
-On each pass for a seat thread:
+A seat thread is either `idle` or `busy`. `Pass(s)` runs only when the thread is `idle`. A tell queues a wake; `Wake(s)` moves the thread from `idle` to `busy`; `TurnEnds(s)` returns it to `idle` with the work either changed or unchanged and advances the thread's completed-turn marker.
+
+On each idle pass for a seat thread:
 
 1. Read the seat's work: `(debts, unread)` only.
 2. Compute its digest and compare it with the single last digest written for that thread.
-3. Write the new digest on every pass, including when the seat has no work.
-4. Tell the seat thread only when the digest differs from the previous value and the seat has work (at least one debt or one unread message).
+3. Write the new digest on every idle pass, including when the seat has no work (which clears attempts and stuck status).
+4. If the seat has work and the digest differs from the previous digest, send an initial wake (`attempts = 1`, recording the thread's current turn marker, clearing stuck status).
+5. If the seat has work, the digest matches the previous digest, and the turn started by the last wake has not ended, do not tell again.
+6. If the seat has work, the digest matches the previous digest, and the turn started by the last wake has ended:
+   - at `attempts = 1`: send one re-wake ("your turn ended with this still owed", `attempts = 2`, recording the new turn marker).
+   - at `attempts = 2`: mark the seat `reported` (stuck in the host view for `telar host` #126 to report) with no further tells.
 
 ## Properties (P1)
 
 | Property | Formula | Meaning |
 |---|---|---|
-| Liveness (within one pass) | `WokenWithinOnePass`, `EventuallyWoken` | A seat with a debt or unread message is woken on the next pass, and under weak fairness on `Pass(s)` is eventually woken unless the work clears first. |
-| No repeat | `NoRepeat`, `NoWakeWithoutWork` | A seat is never woken twice for the same `(debts, unread)` state, even when visible case states change, and is never woken without work. |
-| Recurrence | `RecurrenceWakes` | A `(debts, unread)` state that recurs identical after a pass observed any different state (including no work) wakes the seat again. |
+| Liveness | `Liveness`, `ActedWithinOnePass` | `(thread = "idle" /\ HasWork) ~> (thread = "busy" \/ ~HasWork \/ reported)`, and every idle pass with work leaves the seat woken or `reported`. |
+| No repeat | `NoRepeat`, `NoWakeWithoutWork` | No second wake for the same `(debts, unread)` work while the turn the last wake started has not ended, even when visible case states change; never wakes without work. |
+| Bounded re-wake and stuck | `StuckBounded`, `NeverReported` (violated) | Unchanged work gets at most one re-wake after a turn ends unchanged, then reaches `reported` with zero further tells. |
+| Recurrence | `RecurrenceWakes` | A `(debts, unread)` state that recurs identical after an idle pass observed any different state (including no work) wakes the seat again. |
 
 ## Checked designs
 
-- `HostNudge.cfg` (`Mode = "last_work"`): stores the single last digest of `(seat, debts, unread)` and overwrites it on every pass including empty work. Exhaustively checks all reachable states for two seat threads; all invariants and `EventuallyWoken` hold.
-- `HostNudgeToldSet.cfg` (`Mode = "told_set"`): stores a set of every digest ever told. Violates `RecurrenceWakes` (and `WokenWithinOnePass`) once previously told work clears, a pass runs, and the same work returns.
-- `HostNudgeWithCaseState.cfg` (`Mode = "with_case_state"`): includes visible `caseState` in the digest. Violates `NoRepeat` when `caseState` changes while `debts` and `unread` are unchanged.
+- `HostNudge.cfg` (`Mode = "rewake_then_stuck"`): proves all invariants and `Liveness` exhaustively over all reachable states.
+- `HostNudgeReachesReported.cfg` (`Mode = "rewake_then_stuck"`, `INVARIANT NeverReported`): fails on incident 4's shape (initial wake -> turn ends unchanged -> one re-wake -> turn ends unchanged -> `reported`), proving `reported` is reachable.
+- `HostNudgeToldOnce.cfg` (`Mode = "told_once"`): stores one last digest written on every idle pass without re-wake or stuck reporting (the rule merged in `telar-guild#95`). Violates `Liveness` when a turn ends with the work unchanged.
+- `HostNudgeToldSet.cfg` (`Mode = "told_set"`): stores a set of every digest ever told. Violates `RecurrenceWakes` once previously told work clears, an idle pass runs, and the same work returns.
+- `HostNudgeWithCaseState.cfg` (`Mode = "with_case_state"`): includes visible `caseState` in the digest. Violates `NoRepeat` when `caseState` changes while `debts` and `unread` are unchanged and the turn started by the last wake has not ended.
 
 ## Boundary
 
-A pass loop that digests only the current `(debts, unread)` snapshot detects every recurrence separated by at least one pass observing an intervening work state (empty or different). A round-trip `W -> W' -> W` that starts and finishes completely between two consecutive passes leaves the snapshot unchanged and is outside what a snapshot digest can observe.
+A pass loop that digests only the current `(debts, unread)` snapshot while the thread is idle detects every recurrence separated by at least one idle pass observing an intervening work state (empty or different). A round-trip `W -> W' -> W` that starts and finishes within one busy turn (or between two idle passes) leaves the snapshot unchanged and is outside what a snapshot digest can observe.
 
 ## Run it
 
-`just formal` runs `HostNudge.tla` through `pnpm dlx tla-ts` against all three configurations and verifies that `HostNudge.cfg` passes while both failed designs fail with their expected invariant violation.
+`just formal` runs `HostNudge.tla` through `pnpm dlx tla-ts` against all five configurations and verifies that `HostNudge.cfg` passes, `HostNudgeReachesReported.cfg` reaches `reported`, and each of the three incomplete/failed designs (`told_once`, `told_set`, `with_case_state`) violates its expected property.
