@@ -106,9 +106,12 @@ function makeEngineField<S extends AnyFieldSchemaEntry>(
   schema: S,
   opts?: EngineFieldOpts,
 ): EngineFieldDef<S> {
+  if (opts?.default === undefined && opts?.allowFromParentEffect === undefined) {
+    return Object.freeze({ kind: "engine-field", schema });
+  }
   const policy: EngineManagedFieldPolicy = {
-    ...(opts?.default !== undefined ? { default: opts.default } : {}),
-    allowFromParentEffect: opts?.allowFromParentEffect ?? false,
+    ...(opts.default !== undefined ? { default: opts.default } : {}),
+    allowFromParentEffect: opts.allowFromParentEffect ?? false,
   };
   return Object.freeze({ kind: "engine-field", schema, policy });
 }
@@ -125,7 +128,6 @@ export const engine: {
     sourceField: string | FieldRef,
     opts?: EngineDigestOpts,
   ) => EngineFieldDef<S>;
-  readonly recorded: <S extends AnyFieldSchemaEntry>(schema: S) => EngineFieldDef<S>;
 } = Object.freeze(
   Object.assign(makeEngineField, {
     byField<S extends AnyTypeDef>(schema: S, opts: EngineByFieldOpts): EngineFieldDef<S> {
@@ -170,9 +172,6 @@ export const engine: {
             : {}),
         },
       });
-    },
-    recorded<S extends AnyFieldSchemaEntry>(schema: S): EngineFieldDef<S> {
-      return Object.freeze({ kind: "engine-field", schema });
     },
   }),
 );

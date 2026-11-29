@@ -377,9 +377,9 @@ export function judgmentProtocol<const Q extends string, const O extends string>
     subject: t.optional(nonEmpty),
     inputHash: engine.digestOf(nonEmpty, "input", { allowFromParentEffect: false }),
     answers: engine(t.array(recordContract), { default: [], allowFromParentEffect: false }),
-    lastRationale: engine.recorded(t.optional(rationale)),
-    settled: engine.recorded(t.optional(outcomeSchema)),
-    settledRungIndex: engine.recorded(t.optional(rungIndex)),
+    lastRationale: engine(t.optional(rationale)),
+    settled: engine(t.optional(outcomeSchema)),
+    settledRungIndex: engine(t.optional(rungIndex)),
   });
 
   const statesList: string[] = [];
@@ -566,8 +566,8 @@ export function judgmentOverrideProtocol<const Q extends string, const O extends
     judgment: nonEmpty,
     settled: engine.fromPredecessor(optionSchema, "settled"),
     settledRungIndex: engine.fromPredecessor(t.int({ min: 0 }), "settledRungIndex"),
-    option: engine.recorded(t.optional(optionSchema)),
-    rationale: engine.recorded(t.optional(rationale)),
+    option: engine(t.optional(optionSchema)),
+    rationale: engine(t.optional(rationale)),
   });
 
   const belowCount = def.rungs.length - 1;
