@@ -1,23 +1,24 @@
 mod codec;
 mod send_hook;
+mod transport;
 
 use self::codec::decode_check_answer;
 pub use self::codec::{
     OpenDecl, StdioFrame, decode_wire_frame, encode_wire_frame, stdio_schema_value,
 };
 pub use self::send_hook::StdioSendGate;
+pub use self::transport::{PluginSource, PluginTransport, StdioTransport, TransportFactory};
 
 use core::fmt;
 use core::time::Duration;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
+use std::rc::Rc;
 use telar_core::protocol::{Namespace, NamespacedName, NonEmptyString};
 use telar_core::trail::{ExtensionObservation, ExtensionPoint, InputDigest, StepIndex};
 use telar_core::world::AllowedCommand;
-use telar_powers::process::{
-    CallDeadline, DEFAULT_CALL_TIMEOUT, GrantedStdioProcess, ProcessError, ProcessPower,
-};
+use telar_powers::process::{CallDeadline, DEFAULT_CALL_TIMEOUT, ProcessError, ProcessPower};
 
 const MAX_CALLBACKS_PER_CALL: usize = 64;
 
@@ -275,33 +276,55 @@ fn decode_extensions_object(value: &Value) -> Result<BTreeMap<NamespacedName, Va
 
 #[derive(Debug, Clone)]
 pub struct PluginSet {
-    process: ProcessPower,
-    commands: BTreeMap<Namespace, AllowedCommand>,
+    process: Option<ProcessPower>,
+    sources: BTreeMap<Namespace, PluginSource>,
 }
 
 impl PluginSet {
     #[must_use]
     pub fn new(process: &ProcessPower, commands: BTreeMap<Namespace, AllowedCommand>) -> Self {
+        let sources = commands
+            .into_iter()
+            .map(|(ns, cmd)| (ns, PluginSource::Command(cmd)))
+            .collect();
         Self {
-            process: process.clone(),
-            commands,
+            process: Some(process.clone()),
+            sources,
         }
     }
 
     #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            process: None,
+            sources: BTreeMap::new(),
+        }
+    }
+
+    pub fn insert_module(&mut self, namespace: Namespace, factory: Rc<dyn TransportFactory>) {
+        self.sources
+            .insert(namespace, PluginSource::Module(factory));
+    }
+
+    #[must_use]
+    pub fn contains_namespace(&self, namespace: &Namespace) -> bool {
+        self.sources.contains_key(namespace)
+    }
+
+    #[must_use]
     pub fn namespaces(&self) -> BTreeSet<Namespace> {
-        self.commands.keys().cloned().collect()
+        self.sources.keys().cloned().collect()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.commands.is_empty()
+        self.sources.is_empty()
     }
 }
 
 pub(super) struct LivePlugin {
     pub(super) declared: DeclaredPlugin,
-    pub(super) process: GrantedStdioProcess,
+    pub(super) transport: Box<dyn PluginTransport>,
     pub(super) next_call_id: u64,
 }
 
@@ -362,14 +385,7 @@ impl PluginHost {
         })?;
         let call_frame = build_call_frame(&active, step_index, input, scenario_config);
         let deadline = CallDeadline::start(call_timeout);
-        plugin
-            .process
-            .write_line_before(&encode_wire_frame(&call_frame)?, deadline)?;
-        let reply = read_reply_handling_callbacks(
-            &mut plugin.process,
-            &active.point().to_string(),
-            deadline,
-        )?;
+        let reply = plugin.transport.exchange(&call_frame, deadline)?;
         let name = plugin.declared.name().to_owned();
         let obs = active.accept_reply(reply, step_index, digest)?;
         Ok((name, obs))
@@ -400,15 +416,12 @@ impl PluginHost {
         plugin.next_call_id = plugin.next_call_id.saturating_add(1);
         let call = StdioFrame::Call {
             id: id.clone(),
-            point: point.clone(),
+            point,
             args: Some(args.clone()),
             wrap: None,
         };
         let deadline = CallDeadline::start(call_timeout);
-        plugin
-            .process
-            .write_line_before(&encode_wire_frame(&call)?, deadline)?;
-        let reply = read_reply_handling_callbacks(&mut plugin.process, &point, deadline)?;
+        let reply = plugin.transport.exchange(&call, deadline)?;
         decode_check_reply(&id, reply)
     }
 
@@ -441,30 +454,24 @@ impl PluginHost {
         let active = plugin
             .declared
             .begin_call(id, ExtensionPoint::Hook(hook.clone()))?;
-        let point = active.point().to_string();
         let call = StdioFrame::Call {
             id: active.id().to_owned(),
-            point: point.clone(),
+            point: active.point().to_string(),
             args: Some(args),
             wrap: None,
         };
         let deadline = CallDeadline::start(call_timeout);
-        plugin
-            .process
-            .write_line_before(&encode_wire_frame(&call)?, deadline)?;
-        let reply = read_reply_handling_callbacks(&mut plugin.process, &point, deadline)?;
+        let reply = plugin.transport.exchange(&call, deadline)?;
         Ok((active.id().to_owned(), reply))
     }
 
     pub fn shutdown(&mut self) -> Result<(), PluginError> {
         let mut first_err: Option<PluginError> = None;
         for (_, live) in mem::take(&mut self.live) {
-            let err = match live.process.close_stdin_and_wait() {
-                Ok(shutdown) => check_trailing_stdout(shutdown.trailing_stdout()),
-                Err(err) => Some(PluginError::Process(err)),
-            };
-            if first_err.is_none() {
-                first_err = err;
+            if let Err(err) = live.transport.shutdown()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
             }
         }
         first_err.map_or(Ok(()), Err)
@@ -480,25 +487,32 @@ impl PluginHost {
             .ok_or_else(|| PluginError::NotConfigured {
                 namespace: ns.as_str().to_owned(),
             })?;
-        let cmd = set
-            .commands
+        let source = set
+            .sources
             .get(ns)
             .ok_or_else(|| PluginError::NotConfigured {
                 namespace: ns.as_str().to_owned(),
             })?;
-        let mut proc_handle = set.process.spawn_stdio(cmd.executable(), cmd.args())?;
-        let first_line = proc_handle
-            .read_line()?
-            .ok_or_else(|| PluginError::PrematureEof {
-                stderr: proc_handle.stderr_output().to_owned(),
-            })?;
-        let frame = decode_wire_frame(&first_line)?;
+        let startup = CallDeadline::start(self.call_timeout);
+        let mut transport: Box<dyn PluginTransport> = match source {
+            PluginSource::Command(cmd) => {
+                let process = set
+                    .process
+                    .as_ref()
+                    .ok_or_else(|| PluginError::NotConfigured {
+                        namespace: ns.as_str().to_owned(),
+                    })?;
+                Box::new(StdioTransport::spawn(process, cmd)?)
+            }
+            PluginSource::Module(factory) => factory.open(startup)?,
+        };
+        let frame = transport.declare(startup)?;
         let declared = DeclaredPlugin::from_declare(ns, &BTreeSet::new(), frame)?;
         self.live.insert(
             ns.clone(),
             LivePlugin {
                 declared,
-                process: proc_handle,
+                transport,
                 next_call_id: 1,
             },
         );
@@ -540,24 +554,6 @@ fn decode_check_reply(call_id: &str, frame: StdioFrame) -> Result<CheckAnswer, P
     decode_check_answer(&value).map_err(|msg| invalid(&msg))
 }
 
-pub(super) fn check_trailing_stdout(lines: &[String]) -> Option<PluginError> {
-    let mut first_err = None;
-    for line in lines {
-        let err = match decode_wire_frame(line) {
-            Err(wire_err) => wire_err,
-            Ok(_) => PluginError::InvalidAnswer {
-                message: String::from(
-                    "unexpected trailing frame after shutdown with no active call",
-                ),
-            },
-        };
-        if first_err.is_none() {
-            first_err = Some(err);
-        }
-    }
-    first_err
-}
-
 fn build_call_frame(
     active: &ActiveCall,
     step_index: StepIndex,
@@ -579,57 +575,5 @@ fn build_call_frame(
         point: active.point().to_string(),
         args: Some(Value::Object(args)),
         wrap: None,
-    }
-}
-
-pub(super) fn read_reply_handling_callbacks(
-    proc_handle: &mut GrantedStdioProcess,
-    active_point: &str,
-    deadline: CallDeadline,
-) -> Result<StdioFrame, PluginError> {
-    for _ in 0..MAX_CALLBACKS_PER_CALL {
-        let line =
-            proc_handle
-                .read_line_before(deadline)?
-                .ok_or_else(|| PluginError::PrematureEof {
-                    stderr: proc_handle.stderr_output().to_owned(),
-                })?;
-        let frame = decode_wire_frame(&line)?;
-        match frame {
-            StdioFrame::Call {
-                id, point, wrap, ..
-            } => {
-                let err_frame = callback_refusal(id, &point, wrap);
-                proc_handle.write_line_before(&encode_wire_frame(&err_frame)?, deadline)?;
-            }
-            other @ (StdioFrame::Answer { .. }
-            | StdioFrame::Error { .. }
-            | StdioFrame::Declare { .. }) => return Ok(other),
-        }
-    }
-    Err(PluginError::CallbackLimit {
-        point: active_point.to_owned(),
-    })
-}
-
-fn callback_refusal(id: String, point: &str, wrap: Option<bool>) -> StdioFrame {
-    if wrap == Some(true) {
-        return StdioFrame::Error {
-            id,
-            code: String::from("unsupported_wrap"),
-            message: String::from("wrap calls are not supported in scenario hook"),
-        };
-    }
-    if point.starts_with("cap:") {
-        return StdioFrame::Error {
-            id,
-            code: String::from("capability_refused"),
-            message: format!("capability {point} is not granted"),
-        };
-    }
-    StdioFrame::Error {
-        id,
-        code: String::from("unsupported_callback"),
-        message: format!("callback {point} is not supported in scenario hook"),
     }
 }
