@@ -14,7 +14,7 @@ An installation can require that a kind of message reach a role only through one
 2. The origin comes from the message's `message-recorded` fact, and the args rule from the message's case. Every delivery attempt of one message builds the same origin: the first attempt, seat-bound catch-up and every redelivery.
 3. Policy stays in the installation. The engine adds no spec key, role rule or refusal code. `Step` proves that a spec step emitted the message, not that the message is clear.
 4. One operation, `checked_hook_verdict`, decides whether replay accepts a recorded hook observation: the point is the spec's `hooks.send`, the input digest matches the args replay builds, and the verdict parses. Both replay paths call it, per-fact replay and T9a re-staging.
-5. The args rule is a per-case marker, as `tracks_delivery` is. This engine writes `send_origin: true` on every `case-opened` fact. A tracked case without the marker builds args without `origin`. Replay refuses `send_origin` without `tracks_delivery`. A re-staged open takes its marker from its recorded `case-opened` fact, before it stages any effect of that case.
+5. The args rule is a per-case marker, as `tracks_delivery` is. This engine writes `send_origin: true` on every `case-opened` fact, but only once both rules the marker selects take effect: these args and the withheld receipt. Until then new opens stay unmarked, so no trail is read under rules its writer did not run. A tracked case without the marker builds args without `origin`. Replay refuses `send_origin` without `tracks_delivery`. A re-staged open takes its marker from its recorded `case-opened` fact, before it stages any effect of that case.
 
 ## Consequences
 

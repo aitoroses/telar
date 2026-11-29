@@ -3,7 +3,7 @@ mod tests {
     include!("common/mod.rs");
     include!("common/fixture.rs");
 
-    use serde_json::{Value, json};
+    use serde_json::Value;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::rc::Rc;
@@ -87,10 +87,7 @@ mod tests {
         let markers = markers.map(|(case, origin)| (case.to_owned(), origin));
         assert_eq!(opened_markers(eng.store()), markers);
         let origins: Vec<Value> = seen.borrow().iter().map(|s| s["origin"].clone()).collect();
-        assert_eq!(
-            origins,
-            [Value::Null, json!({"_tag": "Step", "step": "triage"})]
-        );
+        assert_eq!(origins, [Value::Null, Value::Null]);
         replay_from_store_with(eng.store(), none, &mut NoEvaluators).unwrap();
         reopen(eng.store().clone(), &Seen::default());
     }

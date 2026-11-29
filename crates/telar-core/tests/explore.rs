@@ -17,13 +17,14 @@ mod tests {
     };
     use telar_core::protocol::{
         BoundKey, CaseId, DataMap, ExactJson, FactId, InstallationSpec, MessageKindName,
-        NonEmptyString, ProtocolName, RoleName, StoredInstallationSpec, ValidatorRegistry,
+        NamespacedName, NonEmptyString, ProtocolName, RoleName, StoredInstallationSpec,
+        ValidatorRegistry,
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatRecord};
     use telar_core::trail::{BoundResolutionKind, Fact, MessageOrigin, MissActionKind};
     use telar_core::world::{
-        GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendOrigin, SendSubject,
-        SendVerdict,
+        CheckEvaluator, GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendOrigin,
+        SendSubject, SendVerdict,
     };
 
     const SPEC: &str = include_str!("fixtures/guild-like.spec.json");
@@ -317,13 +318,32 @@ mod tests {
             ("lead", scope),
         ];
         let seats = bindings.map(|(r, b)| eng.bind_seat(role(r), b).unwrap().seat_id);
+        let gate = SendPolicy(Rc::clone(&now), Rc::clone(&hooked));
         World {
-            eng,
+            eng: marked(eng.store(), gate),
             seats,
             now,
             hooked,
             profile,
         }
+    }
+
+    fn marked(store: &TestStore, gate: SendPolicy) -> Eng {
+        let mut store = store.clone();
+        for entry in (store.entries.iter_mut()).filter(|e| e.kind == "case-opened") {
+            let ExactJson::Object(payload) = &mut entry.payload else {
+                panic!("a fact payload is an object");
+            };
+            payload.insert(String::from("send_origin"), ExactJson::Bool(true));
+        }
+        let mut gate = Some(gate);
+        let gate = move |_: Option<&NamespacedName>| {
+            let gate: Box<dyn SendGate> = Box::new(gate.take().unwrap());
+            Ok(Some(gate))
+        };
+        let clock = ManualClock::new(TimestampMs::new(START));
+        let evaluators: Box<dyn CheckEvaluator> = Box::new(NoEvaluators);
+        Engine::open_existing(store, clock, ValidatorRegistry::new(), (evaluators, gate)).unwrap()
     }
 
     fn apply(w: &mut World, op: Op) -> Result<Vec<Entry>, EngineError> {
@@ -1061,8 +1081,18 @@ mod tests {
 
     fn check_hook_origins(w: &World, after: &[StoredEntry], path: &[Op]) {
         let checked: Vec<_> = after.iter().map(|e| e.clone().check().unwrap()).collect();
-        let recorded: BTreeMap<_, _> = checked
-            .iter()
+        let marked: BTreeSet<_> = (checked.iter())
+            .filter_map(|e| match e.fact() {
+                Fact::CaseOpened {
+                    case_id,
+                    send_origin: true,
+                    ..
+                } => Some(case_id),
+                _ => None,
+            })
+            .collect();
+        let recorded: BTreeMap<_, _> = (checked.iter())
+            .filter(|e| matches!(e.fact(), Fact::MessageRecorded { case_id, .. } if marked.contains(case_id)))
             .filter_map(|e| recorded_origin(e.fact()).map(|o| (e.id().clone(), o)))
             .collect();
         for (message, seen) in w.hooked.borrow().iter() {
