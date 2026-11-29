@@ -7,7 +7,8 @@ mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::rc::Rc;
     use telar_core::case::{
-        CheckOutcome, Engine, EngineError, ReplayError, SendMessageRequest, replay_from_store_with,
+        CheckOutcome, Engine, EngineError, ReplayError, RoleAvailability, SendMessageRequest,
+        replay_from_store_with,
     };
     use telar_core::protocol::{
         CaseId, CheckId, DataMap, EvaluatorId, FactId, InstallationSpec, JsonInteger,
@@ -36,10 +37,13 @@ mod tests {
         let emit = |kind| json!({"kind": "emit-message", "messageKind": kind, "toRole": "lead", "payloadMap": {"text": {"$literal": "hi"}}});
         let check =
             |name| json!({"kind": "check", "check": name, "args": {"head": {"$field": "head"}}});
+        let spawn = json!({"kind": "open-child", "protocol": "kid", "forRole": "writer", "dataMap": {"head": {"$field": "head"}}});
+        let cite = json!({"kind": "record-data", "mode": "set", "targetField": "cause", "value": {"$cause": "fact"}});
         let raw = json!({
             "format": "telar.spec/1", "name": "t9a-2b", "governedBy": "ops", "hooks": {"send": "guild.send"},
             "schemas": {"str": {"kind": "string", "nonEmpty": true},
                 "note": {"kind": "struct", "fields": {"text": field}}, "node": {"kind": "struct", "fields": {"head": field}},
+                "vetted": {"kind": "struct", "fields": {"head": field, "cause": {"schema": {"kind": "ref", "schema": "str"}, "optional": true}}},
                 "cmd": {"kind": "union", "tag": "_tag", "variants": {"Tick": tag, "End": tag, "Rush": tag}}},
             "classes": {"ops": {"authorizedRoles": ["writer"], "requires": [], "admitsImpossible": false}},
             "roles": {"lead": {"view": "all"}, "writer": {"view": "all"}},
@@ -54,7 +58,14 @@ mod tests {
                     {"name": "end", "from": "open", "to": "done", "needs": [cmd("End")], "then": [emit("quiet")]},
                     {"name": "rush", "from": "open", "to": "done", "needs": [cmd("Rush")], "then": [emit("brief")]}]},
                 "listen": {"states": ["waiting", "done"], "start": "waiting", "final": ["done"], "data": "node", "children": [], "steps": [
-                    {"name": "go", "from": "waiting", "to": "done", "needs": [check("world.ready"), check("guild.probe")], "then": []}]}},
+                    {"name": "go", "from": "waiting", "to": "done", "needs": [check("world.ready"), check("guild.probe")], "then": []}]},
+                "watch": {"states": ["waiting", "done"], "start": "waiting", "final": ["done"], "data": "node", "children": [], "steps": [
+                    {"name": "go", "from": "waiting", "to": "done", "needs": [check("world.ready")], "then": []}]},
+                "vet": {"states": ["open", "done"], "start": "open", "final": ["done"], "data": "vetted", "children": ["kid"], "steps": [
+                    {"name": "pass", "from": "open", "to": "open", "bound": {"max": 9, "onLimit": "lead"}, "needs": [cmd("End"), check("guild.probe")], "then": [cite, spawn]},
+                    {"name": "done", "from": "open", "to": "done", "needs": [cmd("Rush")], "then": []}]},
+                "kid": {"states": ["open", "done"], "start": "open", "final": ["done"], "data": "node", "children": [], "steps": [
+                    {"name": "end", "from": "open", "to": "done", "needs": [cmd("End")], "then": []}]}},
             "roster": {"seating": {}, "caps": {}, "grants": {}}
         });
         InstallationSpec::from_json(&raw.to_string()).unwrap()
@@ -78,9 +89,18 @@ mod tests {
     struct Plugin(Rc<Cell<usize>>);
 
     impl CheckEvaluator for Plugin {
-        fn evaluate(&mut self, _: &EvaluatorId, _: &DataMap) -> Result<Evaluation, EvaluatorError> {
+        fn evaluate(
+            &mut self,
+            _: &EvaluatorId,
+            args: &DataMap,
+        ) -> Result<Evaluation, EvaluatorError> {
             self.0.set(self.0.get().saturating_add(1));
-            Ok(Evaluation::fail(None))
+            let approved = *args == data("head", "ok");
+            Ok(if approved {
+                Evaluation::pass(None)
+            } else {
+                Evaluation::fail(None)
+            })
         }
     }
 
@@ -188,12 +208,14 @@ mod tests {
             self.replay_only(self.eng.store()).unwrap();
             let reopened = self.reopen(self.eng.store()).unwrap();
             assert_eq!(reopened.snapshots(), self.eng.snapshots());
+            let seen = reopened.extension_observations();
+            assert_eq!(seen, self.eng.extension_observations());
             assert_eq!(self.plugin.get(), calls, "replay runs no plugin");
             assert_eq!(self.spare.borrow().len(), 8, "replay calls no live gate");
             reopened
         }
 
-        fn fails(&self, edit: impl FnOnce(&mut Vec<StoredEntry>)) -> [ReplayError; 2] {
+        fn edited(&self, edit: impl FnOnce(&mut Vec<StoredEntry>)) -> TestStore {
             let live = self.eng.store();
             let mut store = TestStore {
                 artifacts: live.artifacts.clone(),
@@ -203,11 +225,22 @@ mod tests {
             for (seq, entry) in (1_u64..).zip(store.entries.iter_mut()) {
                 entry.seq = Some(seq);
             }
+            store
+        }
+
+        fn fails(&self, edit: impl FnOnce(&mut Vec<StoredEntry>)) -> [ReplayError; 2] {
+            let store = self.edited(edit);
             let EngineError::Replay(reopened) = self.reopen(&store).map(drop).unwrap_err() else {
                 panic!("expected a replay error");
             };
             assert_eq!(self.spare.borrow().len(), 8, "replay calls no live gate");
             [self.replay_only(&store).unwrap_err(), reopened]
+        }
+
+        fn accepts(&self, edit: impl FnOnce(&mut Vec<StoredEntry>)) {
+            let store = self.edited(edit);
+            self.replay_only(&store).unwrap();
+            self.reopen(&store).unwrap();
         }
     }
 
@@ -719,5 +752,249 @@ mod tests {
         assert_eq!((plugin.get(), spare.borrow().len()), (0, 8));
         assert_eq!(kinds(&eng.advance_clock().unwrap()), ["clock-advanced"]);
         replay_from_store_with(eng.store(), none, &mut Plugin(plugin)).unwrap();
+    }
+
+    fn with_brief() -> World {
+        let mut w = world(&[], 2);
+        w.message("brief");
+        w
+    }
+
+    fn watched(mut w: World) -> (World, usize) {
+        watchers(&mut w);
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        observe(&mut w);
+        let host_input = w.eng.store().entries.len().saturating_sub(6);
+        (w, host_input)
+    }
+
+    type Edit = fn(&mut Vec<StoredEntry>);
+    type HostTamper = (&'static str, Edit, usize);
+
+    fn host_input_tampers() -> [HostTamper; 3] {
+        [
+            (
+                "cascade moved ahead of the host input",
+                |e| {
+                    let cascade: Vec<_> = e.drain(2..4).collect();
+                    e.splice(1..1, cascade);
+                },
+                6,
+            ),
+            ("cascade fact dropped", |e| drop(e.remove(4)), 7),
+            (
+                "derived fact altered",
+                |e| reshape(&mut e[4], |p| p["visit"] = json!(2)),
+                7,
+            ),
+        ]
+    }
+
+    fn at_host_input(edit: Edit, at: usize) -> impl FnOnce(&mut Vec<StoredEntry>) {
+        move |entries| {
+            let mut input = entries.split_off(at);
+            edit(&mut input);
+            entries.append(&mut input);
+        }
+    }
+
+    #[test]
+    fn host_input_tampers_fail_both_replay_paths_after_a_miss_prefix() {
+        for (tamper, edit, index) in host_input_tampers() {
+            let (w, at) = watched(with_brief());
+            let stored = &w.eng.store().entries;
+            let layout: Vec<&str> = stored[at - 3..].iter().map(|e| e.kind.as_str()).collect();
+            let steps = ["step-taken", "case-closed"];
+            let want = [&MISS[1..], &["check-observed"; 2], &steps[..], &steps[..]].concat();
+            assert_eq!(layout, want);
+            let batch_id = stored[at].batch_id.clone();
+            for err in w.fails(at_host_input(edit, at)) {
+                assert_eq!(
+                    err,
+                    ReplayError::RestageMismatch {
+                        batch_id: batch_id.clone(),
+                        index
+                    },
+                    "{tamper}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_miss_prefix_the_per_fact_verifier_accepts_a_cascade_moved_ahead_of_its_host_input()
+    {
+        let (bare, at) = watched(world(&[], 2));
+        let (_, moved, _) = host_input_tampers()[0];
+        bare.accepts(at_host_input(moved, at));
+    }
+
+    type Row = (&'static str, fn(&mut World), fn(&mut World), &'static str);
+
+    fn nothing(_: &mut World) {}
+
+    fn tick_once(w: &mut World) {
+        w.answer("Tick").unwrap();
+    }
+
+    fn watchers(w: &mut World) {
+        let watch = ProtocolName::new("watch").unwrap();
+        for _ in 0..2 {
+            w.eng.open_case(&watch, data("head", "h")).unwrap();
+        }
+    }
+
+    fn tick_to_the_bound(w: &mut World) {
+        tick_once(w);
+        w.answer("Tick").unwrap_err();
+    }
+
+    fn lead_resolves(w: &mut World, tag: &str, (key, note): (&str, &str)) {
+        let answer = data("_tag", tag)
+            .into_iter()
+            .chain(data(key, note))
+            .collect::<DataMap>();
+        let admitted = w.eng.admit_answer(&w.case, &w.lead, &answer).unwrap();
+        w.eng.submit_answer(&w.lead, admitted).unwrap();
+    }
+
+    fn lead_holds(w: &mut World) {
+        lead_resolves(w, "Hold", ("rationale", "stuck"));
+    }
+
+    fn lead_aborts(w: &mut World) {
+        lead_resolves(w, "Abort", ("reason", "stop"));
+    }
+
+    fn observe(w: &mut World) {
+        let ready = CheckId::new("world.ready").unwrap();
+        let args = data("head", "h");
+        w.eng
+            .observe_check(&ready, &args, CheckOutcome::Passed, None)
+            .unwrap();
+    }
+
+    fn record_input(w: &mut World) {
+        let point = ExtensionPoint::parse("input:guild.config-check").unwrap();
+        let digest = InputDigest::from_call(&json!({"kind": "guild.config-check"}), None).unwrap();
+        let errors = NamespacedName::new("guild.config-errors").unwrap();
+        let extensions = BTreeMap::from([(errors, json!([]))]);
+        let step = StepIndex::new(7).unwrap();
+        let seen = ExtensionObservation::new(step, point, digest, extensions).unwrap();
+        w.eng.record_extension_observation(seen, None).unwrap();
+    }
+
+    fn open(w: &mut World) {
+        let work = ProtocolName::new("work").unwrap();
+        w.eng.open_case(&work, data("head", "w")).unwrap();
+    }
+
+    fn end(w: &mut World) {
+        w.answer("End").unwrap();
+    }
+
+    fn past_the_bound(w: &mut World) {
+        w.answer("Tick").unwrap_err();
+    }
+
+    fn quiet(w: &mut World) {
+        w.send("quiet");
+    }
+
+    fn cancel(w: &mut World) {
+        w.eng.cancel_case(&w.case, String::from("stop")).unwrap();
+    }
+
+    fn bind_lead(w: &mut World) {
+        let lead = RoleName::new("lead").unwrap();
+        w.eng.bind_seat(lead, SeatBinding::All).unwrap();
+    }
+
+    fn close_lead(w: &mut World) {
+        w.eng.close_seat(&w.lead).unwrap();
+    }
+
+    fn writer_away(w: &mut World) {
+        let writer = RoleName::new("writer").unwrap();
+        let away = RoleAvailability::Away;
+        w.eng.set_role_availability(writer, away, None).unwrap();
+    }
+
+    fn open_vet(w: &mut World) {
+        let vet = ProtocolName::new("vet").unwrap();
+        w.eng.open_case(&vet, data("head", "ok")).unwrap();
+    }
+
+    fn vet_answers(w: &mut World) {
+        let vet = ProtocolName::new("vet").unwrap();
+        let found = (w.eng.snapshots().into_iter()).find(|(_, snap)| snap.protocol() == &vet);
+        let (case, _) = found.unwrap();
+        let admitted = w
+            .eng
+            .admit_answer(&case, &w.writer, &data("_tag", "End"))
+            .unwrap();
+        w.eng.submit_answer(&w.writer, admitted).unwrap();
+    }
+
+    fn rows() -> [Row; 13] {
+        [
+            ("open_case", nothing, open, "case-opened"),
+            ("observe_check", watchers, observe, "check-observed"),
+            ("state answer", nothing, end, "answer-recorded"),
+            ("computed answer", open_vet, vet_answers, "check-observed"),
+            (
+                "bound answer",
+                tick_to_the_bound,
+                lead_holds,
+                "answer-recorded",
+            ),
+            (
+                "bound abort",
+                tick_to_the_bound,
+                lead_aborts,
+                "answer-recorded",
+            ),
+            ("send_message", nothing, quiet, "message-recorded"),
+            ("cancel_case", nothing, cancel, "case-cancelled"),
+            ("bind_seat", nothing, bind_lead, "seat-bound"),
+            ("close_seat", nothing, close_lead, "seat-closed"),
+            (
+                "set_role_availability",
+                nothing,
+                writer_away,
+                "role-availability-changed",
+            ),
+            (
+                "record_extension_observation",
+                nothing,
+                record_input,
+                "extension-observed",
+            ),
+            (
+                "check_step_bound",
+                tick_once,
+                past_the_bound,
+                "bound-limit-reached",
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_writer_reopens_with_a_miss_prefix_on_both_paths() {
+        for (name, setup, write, first) in rows() {
+            let mut w = with_brief();
+            setup(&mut w);
+            w.eng.clock_mut().set(TimestampMs::new(1101));
+            write(&mut w);
+            let stored = &w.eng.store().entries;
+            let batch = &stored.last().unwrap().batch_id;
+            let tail: Vec<&str> = (stored.iter())
+                .filter(|e| &e.batch_id == batch)
+                .map(|e| e.kind.as_str())
+                .collect();
+            assert_eq!(tail[..3], MISS[1..], "{name}");
+            assert_eq!(tail[3], first, "{name}");
+            w.replays();
+        }
     }
 }

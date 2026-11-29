@@ -1,13 +1,18 @@
+use super::computed::evaluate_step_computed;
 use super::delivery::{AckStatus, RecordedMessage, queue_message_deliveries};
-use super::engine::{EngineError, HookGate, StagedBatch, Stager};
-use super::engine_ops::check_receipt_case_and_seat;
+use super::engine::{EngineError, HookGate, StagedBatch, Stager, parse_prefixed_counter};
+use super::engine_ops::{
+    AnswerFacts, admitted_step, check_receipt_case_and_seat, parse_bound_resolution,
+    stage_answer_step, stage_bound_answer, stage_direct_message,
+};
 use super::{CaseSnapshot, CaseTable, ReplayError, WorldReducer, recorded_answers};
 use crate::protocol::{
-    AckDecl, CasesHash, CasesSpec, JsonInteger, MissAction, NamespacedName, ValidatorRegistry,
+    AckDecl, CaseId, CasesHash, CasesSpec, DataMap, JsonInteger, MissAction, NamespacedName,
+    NonEmptyString, RoleName, ValidatorRegistry,
 };
 use crate::trail::{
-    Entry, ExtensionObservation, ExtensionPoint, Fact, InputDigest, MissActionKind, Provenance,
-    StoreError,
+    BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint, Fact,
+    InputDigest, MessageOrigin, MissActionKind, OpenOrigin, Provenance, StoreError,
 };
 use crate::world::{CheckEvaluator, GateError, SendGate, SendInput, SendVerdict, TimestampMs};
 use std::collections::{BTreeMap, VecDeque};
@@ -235,7 +240,7 @@ pub(super) fn stage_record_read(
     Ok(())
 }
 
-fn batch_error(staged: &StagedBatch, batch: &[Entry]) -> Option<ReplayError> {
+fn prefix_error(staged: &StagedBatch, batch: &[Entry]) -> Option<ReplayError> {
     let batch_id = staged.batch_id.as_str().to_owned();
     let (_, produced) = (staged.entries.iter().enumerate())
         .find(|(idx, produced)| batch.get(*idx).map(Entry::fact) != Some(produced.fact()))?;
@@ -247,6 +252,227 @@ fn batch_error(staged: &StagedBatch, batch: &[Entry]) -> Option<ReplayError> {
     } else {
         ReplayError::MissingMissEffect { batch_id }
     })
+}
+
+fn restage_error(
+    staged: &StagedBatch,
+    batch: &[Entry],
+    done: &Result<(), EngineError>,
+) -> Option<ReplayError> {
+    let same = |produced: &Entry, recorded: &Entry| {
+        (produced.fact(), produced.spec_version()) == (recorded.fact(), recorded.spec_version())
+    };
+    let (made, recorded) = (staged.entries.len(), batch.len());
+    let differs = (staged.entries.iter().zip(batch)).position(|(p, r)| !same(p, r));
+    let index = differs.or_else(|| {
+        (made > recorded || (done.is_ok() && made < recorded)).then_some(made.min(recorded))
+    })?;
+    Some(ReplayError::RestageMismatch {
+        batch_id: staged.batch_id.as_str().to_owned(),
+        index,
+    })
+}
+
+enum Input<'a> {
+    Clock,
+    Facts(&'a [Entry]),
+    Read(&'a Fact),
+    Message(&'a Fact),
+    Answer(RecordedAnswer<'a>),
+    Cancel(&'a CaseId, &'a NonEmptyString),
+}
+
+struct RecordedAnswer<'a> {
+    case_id: &'a CaseId,
+    role: &'a RoleName,
+    payload: &'a DataMap,
+    answer: &'a Fact,
+    authorization: Option<&'a Fact>,
+}
+
+const fn is_computed(fact: &Fact) -> bool {
+    matches!(
+        fact,
+        Fact::CheckObserved {
+            method: CheckMethod::Computed { .. },
+            ..
+        }
+    )
+}
+
+const fn is_observed(fact: &Fact) -> bool {
+    matches!(
+        fact,
+        Fact::CheckObserved {
+            method: CheckMethod::Observed,
+            ..
+        }
+    )
+}
+
+const fn is_single_fact_input(fact: &Fact) -> bool {
+    let input_point = matches!(
+        fact,
+        Fact::ExtensionObserved(obs) if matches!(obs.point(), ExtensionPoint::Input(_))
+    );
+    input_point
+        || matches!(
+            fact,
+            Fact::CaseOpened {
+                origin: OpenOrigin::External,
+                ..
+            } | Fact::SeatBound { .. }
+                | Fact::SeatClosed { .. }
+                | Fact::RoleAvailabilityChanged { .. }
+                | Fact::BoundLimitReached { .. }
+        )
+}
+
+fn recorded_answer(rest: &[Entry]) -> Option<RecordedAnswer<'_>> {
+    let lead = rest.iter().take_while(|e| is_computed(e.fact())).count();
+    let answer = rest.get(lead)?.fact();
+    let Fact::AnswerRecorded {
+        case_id,
+        role,
+        payload,
+        ..
+    } = answer
+    else {
+        return None;
+    };
+    let authorization = rest.get(lead.saturating_add(1)).map(Entry::fact);
+    Some(RecordedAnswer {
+        case_id,
+        role,
+        payload,
+        answer,
+        authorization: authorization.filter(|f| matches!(f, Fact::AuthorizationRecorded { .. })),
+    })
+}
+
+fn recorded_cancel(rest: &[Entry]) -> Option<Input<'_>> {
+    let cancels = |fact: &Fact| {
+        matches!(
+            fact,
+            Fact::CaseCancelled { .. }
+                | Fact::ChildEnded {
+                    outcome: ChildEndOutcome::Cancelled,
+                    ..
+                }
+        )
+    };
+    let run = rest.iter().take_while(|e| cancels(e.fact()));
+    let root = run.filter_map(|e| {
+        if let Fact::CaseCancelled { case_id, reason } = e.fact() {
+            Some((case_id, reason))
+        } else {
+            None
+        }
+    });
+    root.last()
+        .map(|(case_id, reason)| Input::Cancel(case_id, reason))
+}
+
+fn recover_input(batch: &[Entry], at: usize) -> Result<Input<'_>, ReplayError> {
+    if matches!(
+        batch.first().map(Entry::fact),
+        Some(Fact::ClockAdvanced { .. })
+    ) {
+        return Ok(Input::Clock);
+    }
+    let rest = batch.get(at..).unwrap_or_default();
+    let Some(first) = rest.first() else {
+        return Err(ReplayError::UnjustifiedAckFact {
+            kind: String::from("ack-missed"),
+            reason: String::from("a batch with misses ends with its host input"),
+        });
+    };
+    let fact = first.fact();
+    let direct = matches!(
+        fact,
+        Fact::MessageRecorded {
+            origin: MessageOrigin::DirectSeat { .. },
+            ..
+        }
+    );
+    let input = if matches!(fact, Fact::MessageRead { .. }) {
+        Some(Input::Read(fact))
+    } else if direct {
+        Some(Input::Message(fact))
+    } else if matches!(fact, Fact::CaseCancelled { .. }) {
+        recorded_cancel(rest)
+    } else if is_computed(fact) || matches!(fact, Fact::AnswerRecorded { .. }) {
+        recorded_answer(rest).map(Input::Answer)
+    } else if is_observed(fact) {
+        let run = rest.iter().take_while(|e| is_observed(e.fact())).count();
+        rest.get(..run).map(Input::Facts)
+    } else if is_single_fact_input(fact) {
+        rest.get(..1).map(Input::Facts)
+    } else {
+        None
+    };
+    input.ok_or_else(|| unjustified(fact, "this is not a host input"))
+}
+
+fn stage_recorded(
+    writer: &mut Stager<'_>,
+    staged: &mut StagedBatch,
+    fact: &Fact,
+) -> Result<(), EngineError> {
+    if let Fact::CaseOpened { case_id, .. } = fact
+        && let Some(n) = parse_prefixed_counter(case_id.as_str(), "c-")
+    {
+        staged.next_case = staged.next_case.max(n.saturating_add(1));
+    }
+    writer.stage(staged, "recorded", fact.clone())
+}
+
+fn stage_recorded_answer(
+    writer: &mut Stager<'_>,
+    staged: &mut StagedBatch,
+    recorded: &RecordedAnswer<'_>,
+) -> Result<(), EngineError> {
+    let Some(rec) = staged.table.cases.get(recorded.case_id) else {
+        return Err(EngineError::UnknownCase {
+            case_id: recorded.case_id.as_str().to_owned(),
+        });
+    };
+    let answer = recorded.answer.clone();
+    if let Some(pending) = rec.pending_bound.clone() {
+        let res = parse_bound_resolution(recorded.payload)?;
+        let case = (recorded.case_id, &pending);
+        return stage_bound_answer(writer, staged, case, (answer, &res));
+    }
+    let spec = writer.cases;
+    let (proto, step) = admitted_step(spec, rec, (recorded.role, recorded.payload))?;
+    let table = &staged.table;
+    let evaluated = writer.with_selector(&mut staged.memo, |sel| {
+        evaluate_step_computed((spec, table), recorded.case_id, &step, sel)
+    })?;
+    let facts = AnswerFacts {
+        computed: evaluated.map_or_default(|e| e.facts),
+        answer,
+        authorization: recorded.authorization.cloned(),
+    };
+    let case = (recorded.case_id, &proto, &step);
+    stage_answer_step(writer, staged, case, facts)
+}
+
+fn stage_input(
+    writer: &mut Stager<'_>,
+    staged: &mut StagedBatch,
+    input: Input<'_>,
+) -> Result<(), EngineError> {
+    match input {
+        Input::Clock => Ok(()),
+        Input::Facts(entries) => {
+            (entries.iter()).try_for_each(|e| stage_recorded(writer, staged, e.fact()))
+        }
+        Input::Read(fact) => stage_record_read(writer, staged, fact),
+        Input::Message(fact) => stage_direct_message(writer, staged, fact.clone()),
+        Input::Answer(recorded) => stage_recorded_answer(writer, staged, &recorded),
+        Input::Cancel(root, reason) => writer.stage_cascading_cancel(staged, root, reason),
+    }
 }
 
 fn restage(
@@ -263,7 +489,7 @@ fn restage(
     } else {
         open_batch(writer, staged)
     };
-    if let Some(err) = batch_error(staged, batch) {
+    if let Some(err) = prefix_error(staged, batch) {
         return Err(err);
     }
     let kind = if clock {
@@ -271,19 +497,15 @@ fn restage(
     } else {
         "ack-missed"
     };
-    opened.map_err(|err| refused(err, kind))?;
-    let read = batch.get(staged.entries.len()).map(Entry::fact);
-    let read = read.filter(|fact| !clock && matches!(fact, Fact::MessageRead { .. }));
-    if let Some(fact) = read {
-        stage_record_read(writer, staged, fact).map_err(|err| refused(err, "message-read"))?;
+    opened.map_err(|err| refused(err, kind, &staged.batch_id))?;
+    let input = recover_input(batch, staged.entries.len())?;
+    let kind = (batch.get(staged.entries.len())).map_or(kind, |entry| entry.fact().kind_str());
+    let done = stage_input(writer, staged, input)
+        .and_then(|()| writer.stage_cascade_and_deliveries(staged));
+    if let Some(err) = restage_error(staged, batch, &done) {
+        return Err(err);
     }
-    if (clock || read.is_some()) && batch.len() > staged.entries.len() {
-        return Err(ReplayError::UnjustifiedAckFact {
-            kind: String::from("clock-advanced"),
-            reason: String::from("a clock or read batch ends with its misses and read"),
-        });
-    }
-    Ok(())
+    done.map_err(|err| refused(err, kind, &staged.batch_id))
 }
 
 fn recorded_gate(spec: &CasesSpec, batch: &[Entry]) -> Result<Option<HookGate>, ReplayError> {
@@ -294,13 +516,11 @@ fn recorded_gate(spec: &CasesSpec, batch: &[Entry]) -> Result<Option<HookGate>, 
     Ok(Some(HookGate { hook, gate }))
 }
 
-type Restaged = Option<(CaseTable, usize)>;
-
 pub(super) fn restage_batch(
     reducer: &WorldReducer,
     batch: &[Entry],
     (validators, plugins): (&ValidatorRegistry, &mut dyn CheckEvaluator),
-) -> Result<Restaged, ReplayError> {
+) -> Result<Option<CaseTable>, ReplayError> {
     let Some(first) = batch.first() else {
         return Ok(None);
     };
@@ -319,8 +539,8 @@ pub(super) fn restage_batch(
     let mut staged = StagedBatch {
         batch_id: first.batch_id().clone(),
         at: first.at(),
-        next_case: 0,
-        next_fact: 0,
+        next_case: next_case(table),
+        next_fact: parse_prefixed_counter(first.id().as_str(), "f-").unwrap_or(0),
         next_hook_step: recorded_hooks(batch)
             .next()
             .map_or(0, |(_, obs)| obs.step_index().as_u64()),
@@ -336,21 +556,38 @@ pub(super) fn restage_batch(
         gate: gate.as_mut(),
     };
     restage(&mut writer, &mut staged, batch)?;
-    Ok(Some((staged.table, staged.entries.len())))
+    Ok(Some(staged.table))
 }
 
-fn refused(err: EngineError, kind: &str) -> ReplayError {
+fn next_case(table: &CaseTable) -> u64 {
+    let ids = table
+        .cases
+        .keys()
+        .filter_map(|id| parse_prefixed_counter(id.as_str(), "c-"));
+    ids.max().map_or(1, |n| n.saturating_add(1))
+}
+
+fn refused(err: EngineError, kind: &str, batch_id: &BatchId) -> ReplayError {
     if let EngineError::Replay(inner) = err {
-        inner
-    } else if matches!(err, EngineError::Gate(_) | EngineError::SendGate { .. }) {
-        ReplayError::InvalidDelivery {
+        return inner;
+    }
+    if matches!(err, EngineError::Gate(_) | EngineError::SendGate { .. }) {
+        return ReplayError::InvalidDelivery {
             case_id: String::new(),
             reason: err.to_string(),
-        }
-    } else {
-        ReplayError::UnjustifiedAckFact {
-            kind: kind.to_owned(),
+        };
+    }
+    if let EngineError::NoDecision { case_id, .. } | EngineError::AmbiguousStep { case_id, .. } =
+        &err
+    {
+        return ReplayError::UndecidedBatch {
+            batch_id: batch_id.as_str().to_owned(),
+            case_id: case_id.clone(),
             reason: err.to_string(),
-        }
+        };
+    }
+    ReplayError::UnjustifiedAckFact {
+        kind: kind.to_owned(),
+        reason: err.to_string(),
     }
 }

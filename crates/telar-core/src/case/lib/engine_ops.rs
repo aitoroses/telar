@@ -1,7 +1,7 @@
 use super::answer::{AdmittedAnswer, check_answer};
 use super::computed::{Evaluated, Memo, evaluate_step_computed};
 use super::effects::{AuthorizationProof, authorize_seat, resolve_auth_class};
-use super::engine::{Engine, EngineError, StagedBatch};
+use super::engine::{Engine, EngineError, StagedBatch, Stager};
 use super::queries::{DebtReason, OpenDebt};
 use super::reducer::has_open_children;
 use super::steps::{NeedInputs, children_need_met, eval_step_needs, select_message_step};
@@ -85,7 +85,8 @@ pub(super) fn run_admit_answer<S: TrailStore, C: Clock>(
         Some(debt) => match admit_against(ctx, debt, payload) {
             Ok(admitted) => {
                 if !admitted.debt().shape().is_bound_resolution() {
-                    let (_, step) = admitted_step(engine.spec_cases(), rec, &admitted)?;
+                    let answer = (admitted.role(), admitted.payload());
+                    let (_, step) = admitted_step(engine.spec_cases(), rec, answer)?;
                     check_seat_label(&step, eligible.record())?;
                 }
                 return Ok(admitted);
@@ -202,24 +203,25 @@ pub(super) fn run_submit_answer<S: TrailStore, C: Clock>(
     if let Some(pb) = rec.pending_bound.clone() {
         return handle_pending_bound_admitted(engine, seat_id, &pb, admitted);
     }
-    let (proto, step) = admitted_step(engine.spec_cases(), rec, &admitted)?;
+    let answer = (admitted.role(), admitted.payload());
+    let (proto, step) = admitted_step(engine.spec_cases(), rec, answer)?;
     check_seat_label(&step, eligible.record())?;
     commit_checked_answer(engine, seat_id, (&proto, &step), admitted)
 }
 
-fn admitted_step(
+pub(super) fn admitted_step(
     spec: &CasesSpec,
     rec: &CaseRecord,
-    admitted: &AdmittedAnswer,
+    (role, payload): (&RoleName, &DataMap),
 ) -> Result<(ProtocolSpec, StepSpec), EngineError> {
     let proto = lookup_proto(spec, rec.snapshot.protocol())?;
-    let key = (rec.snapshot.state().clone(), admitted.role().clone());
+    let key = (rec.snapshot.state().clone(), role.clone());
     let Some(shape_info) = proto.role_answer_shapes.get(&key) else {
         return Err(EngineError::InvalidAnswerShape {
             problems: no_shape_problem(rec.snapshot.state()),
         });
     };
-    let step = resolve_step_for_admitted(&proto, shape_info, admitted.payload())?;
+    let step = resolve_step_for_admitted(&proto, shape_info, payload)?;
     Ok((proto, step))
 }
 
@@ -292,43 +294,51 @@ fn handle_pending_bound_admitted<S: TrailStore, C: Clock>(
     admitted: AdmittedAnswer,
 ) -> Result<Vec<Entry>, EngineError> {
     let (case_id, role, shape, payload) = admitted.into_parts();
-    let res = BoundResolution::from_exact(&ExactJson::Object(payload.clone())).map_err(|e| {
+    let res = parse_bound_resolution(&payload)?;
+    let mut staged = engine.begin_batch()?;
+    let answer = Fact::AnswerRecorded {
+        case_id: case_id.clone(),
+        seat_id: seat_id.clone(),
+        role,
+        shape,
+        payload,
+    };
+    stage_bound_answer(
+        &mut engine.stager(),
+        &mut staged,
+        (&case_id, pb),
+        (answer, &res),
+    )?;
+    engine.commit_batch(staged)
+}
+
+pub(super) fn parse_bound_resolution(payload: &DataMap) -> Result<BoundResolution, EngineError> {
+    BoundResolution::from_exact(&ExactJson::Object(payload.clone())).map_err(|e| {
         EngineError::InvalidAnswerShape {
             problems: root_problem(&e.to_string(), "provide Hold or Abort"),
         }
-    })?;
-    let mut staged = engine.begin_batch()?;
-    engine.stage(
-        &mut staged,
-        "answer",
-        Fact::AnswerRecorded {
-            case_id: case_id.clone(),
-            seat_id: seat_id.clone(),
-            role,
-            shape,
-            payload,
-        },
-    )?;
-    engine.stage(
-        &mut staged,
-        "bound-resolve",
-        Fact::BoundResolved {
-            case_id: case_id.clone(),
-            bound: pb.bound.clone(),
-            step: pb.step.clone(),
-            resolution: res.kind(),
-            note: res.note().clone(),
-        },
-    )?;
+    })
+}
+
+pub(super) fn stage_bound_answer(
+    writer: &mut Stager<'_>,
+    staged: &mut StagedBatch,
+    (case_id, pb): (&CaseId, &PendingBound),
+    (answer, res): (Fact, &BoundResolution),
+) -> Result<(), EngineError> {
+    writer.stage(staged, "answer", answer)?;
+    let resolved = Fact::BoundResolved {
+        case_id: case_id.clone(),
+        bound: pb.bound.clone(),
+        step: pb.step.clone(),
+        resolution: res.kind(),
+        note: res.note().clone(),
+    };
+    writer.stage(staged, "bound-resolve", resolved)?;
     match res.kind() {
-        BoundResolutionKind::Hold => {}
-        BoundResolutionKind::Abort => {
-            engine
-                .stager()
-                .stage_cascading_cancel(&mut staged, &case_id, res.note())?;
-        }
+        BoundResolutionKind::Hold => Ok(()),
+        BoundResolutionKind::Abort => writer.stage_cascading_cancel(staged, case_id, res.note()),
     }
-    engine.commit_batch(staged)
 }
 
 fn resolve_step_for_admitted(
@@ -521,45 +531,58 @@ fn commit_answer_step<S: TrailStore, C: Clock>(
     (case_id, seat_id, role): (&CaseId, &SeatId, &RoleName),
     (proto, step, shape): (&ProtocolSpec, &StepSpec, AnswerShape),
     (payload, auth_proof): (DataMap, Option<AuthorizationProof>),
-    (computed_facts, memo): (Vec<Fact>, Memo),
+    (computed, memo): (Vec<Fact>, Memo),
 ) -> Result<Vec<Entry>, EngineError> {
-    let visit = engine
-        .reducer()
-        .table()
-        .cases
-        .get(case_id)
-        .map_or(JsonInteger::ONE, |r| r.snapshot.visit_int());
     let mut staged = engine.begin_batch()?;
     staged.memo = memo;
-    for fact in computed_facts {
-        engine.stage(&mut staged, "computed-check", fact)?;
-    }
-    engine.stage(
+    let answer = Fact::AnswerRecorded {
+        case_id: case_id.clone(),
+        seat_id: seat_id.clone(),
+        role: role.clone(),
+        shape,
+        payload,
+    };
+    let authorization = auth_proof.map(|proof| Fact::AuthorizationRecorded {
+        case_id: case_id.clone(),
+        class: proof.class,
+        by_seat: proof.by_seat,
+        by_role: proof.by_role,
+        on_behalf_of: proof.on_behalf_of,
+    });
+    let facts = AnswerFacts {
+        computed,
+        answer,
+        authorization,
+    };
+    stage_answer_step(
+        &mut engine.stager(),
         &mut staged,
-        "answer",
-        Fact::AnswerRecorded {
-            case_id: case_id.clone(),
-            seat_id: seat_id.clone(),
-            role: role.clone(),
-            shape,
-            payload,
-        },
+        (case_id, proto, step),
+        facts,
     )?;
-    if let Some(proof) = auth_proof {
-        engine.stage(
-            &mut staged,
-            "authorize",
-            Fact::AuthorizationRecorded {
-                case_id: case_id.clone(),
-                class: proof.class,
-                by_seat: proof.by_seat,
-                by_role: proof.by_role,
-                on_behalf_of: proof.on_behalf_of,
-            },
-        )?;
-    }
-    stage_step_and_close(engine, &mut staged, case_id, (proto, step), visit)?;
     engine.commit_batch(staged)
+}
+
+pub(super) struct AnswerFacts {
+    pub computed: Vec<Fact>,
+    pub answer: Fact,
+    pub authorization: Option<Fact>,
+}
+
+pub(super) fn stage_answer_step(
+    writer: &mut Stager<'_>,
+    staged: &mut StagedBatch,
+    (case_id, proto, step): (&CaseId, &ProtocolSpec, &StepSpec),
+    facts: AnswerFacts,
+) -> Result<(), EngineError> {
+    for fact in facts.computed {
+        writer.stage(staged, "computed-check", fact)?;
+    }
+    writer.stage(staged, "answer", facts.answer)?;
+    if let Some(authorization) = facts.authorization {
+        writer.stage(staged, "authorize", authorization)?;
+    }
+    stage_step_and_close(writer, staged, case_id, (proto, step))
 }
 
 pub(super) fn run_send_message<S: TrailStore, C: Clock>(
@@ -576,63 +599,87 @@ pub(super) fn run_send_message<S: TrailStore, C: Clock>(
         message_kind,
         &payload,
     )?;
-    let proto = engine
-        .spec_cases()
-        .protocols()
-        .get(rec.snapshot.protocol())
-        .cloned();
+    let proto = (engine.spec_cases().protocols().get(rec.snapshot.protocol())).cloned();
     let msg_step = proto.as_ref().and_then(|p| {
-        direct_message_step(engine.reducer().table(), p, rec, &from_role, message_kind)
+        direct_message_step(
+            engine.reducer().table(),
+            p,
+            rec,
+            (Some(&from_role), message_kind),
+        )
     });
-    let visit = rec.snapshot.visit_int();
     if let (Some(p), Some(step)) = (proto.as_ref(), msg_step.as_ref()) {
         check_step_bound(engine, case_id, p, step)?;
     }
     let mut staged = engine.begin_batch()?;
-    let origin = MessageOrigin::DirectSeat {
-        from_seat: seat_id.clone(),
-    };
-    engine.stage(
-        &mut staged,
-        "message",
-        Fact::MessageRecorded {
-            case_id: case_id.clone(),
-            origin,
-            from_role: Some(from_role),
-            to_role: to_role.clone(),
-            message_kind: message_kind.clone(),
-            payload,
-            rendered,
+    let fact = Fact::MessageRecorded {
+        case_id: case_id.clone(),
+        origin: MessageOrigin::DirectSeat {
+            from_seat: seat_id.clone(),
         },
-    )?;
-    if let (Some(p), Some(step)) = (proto.as_ref(), msg_step.as_ref()) {
-        stage_step_and_close(engine, &mut staged, case_id, (p, step), visit)?;
-    }
+        from_role: Some(from_role),
+        to_role: to_role.clone(),
+        message_kind: message_kind.clone(),
+        payload,
+        rendered,
+    };
+    stage_direct_message(&mut engine.stager(), &mut staged, fact)?;
     engine.commit_batch(staged)
 }
 
-fn stage_step_and_close<S: TrailStore, C: Clock>(
-    engine: &mut Engine<S, C>,
+pub(super) fn stage_direct_message(
+    writer: &mut Stager<'_>,
+    staged: &mut StagedBatch,
+    fact: Fact,
+) -> Result<(), EngineError> {
+    let Fact::MessageRecorded {
+        case_id,
+        from_role,
+        message_kind,
+        ..
+    } = &fact
+    else {
+        return Err(EngineError::InvalidMessage {
+            reason: String::from("only a recorded message can be staged as a direct message"),
+        });
+    };
+    let case_id = case_id.clone();
+    let step = staged.table.cases.get(&case_id).and_then(|rec| {
+        let proto = writer.cases.protocols().get(rec.snapshot.protocol())?;
+        let step = direct_message_step(
+            &staged.table,
+            proto,
+            rec,
+            (from_role.as_ref(), message_kind),
+        )?;
+        Some((proto, step))
+    });
+    writer.stage(staged, "message", fact)?;
+    match step {
+        Some((proto, step)) => stage_step_and_close(writer, staged, &case_id, (proto, &step)),
+        None => Ok(()),
+    }
+}
+
+fn stage_step_and_close(
+    writer: &mut Stager<'_>,
     staged: &mut StagedBatch,
     case_id: &CaseId,
     (proto, step): (&ProtocolSpec, &StepSpec),
-    visit: JsonInteger,
 ) -> Result<(), EngineError> {
-    engine.stage(
-        staged,
-        "step",
-        Fact::StepTaken {
-            case_id: case_id.clone(),
-            step: step.name.clone(),
-            from: step.from.clone(),
-            to: step.to.clone(),
-            visit,
-        },
-    )?;
-    let mut cascade = engine.stager();
-    cascade.drain_pending_effects(staged)?;
+    let visit =
+        (staged.table.cases.get(case_id)).map_or(JsonInteger::ONE, |r| r.snapshot.visit_int());
+    let moved = Fact::StepTaken {
+        case_id: case_id.clone(),
+        step: step.name.clone(),
+        from: step.from.clone(),
+        to: step.to.clone(),
+        visit,
+    };
+    writer.stage(staged, "step", moved)?;
+    writer.drain_pending_effects(staged)?;
     if proto.is_final(&step.to) {
-        cascade.close_case_and_notify(staged, case_id, step.to.clone())?;
+        writer.close_case_and_notify(staged, case_id, step.to.clone())?;
     }
     Ok(())
 }
@@ -669,14 +716,13 @@ fn direct_message_step(
     table: &CaseTable,
     proto: &ProtocolSpec,
     rec: &CaseRecord,
-    from_role: &RoleName,
-    kind: &MessageKindName,
+    (from_role, kind): (Option<&RoleName>, &MessageKindName),
 ) -> Option<StepSpec> {
     if rec.pending_bound.is_some() {
         return None;
     }
     let msg = BatchMessage {
-        from_role: Some(from_role.clone()),
+        from_role: from_role.cloned(),
         message_kind: kind.clone(),
     };
     let inputs = NeedInputs {

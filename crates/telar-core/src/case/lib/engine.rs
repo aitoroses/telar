@@ -1128,7 +1128,11 @@ impl<'a> Stager<'a> {
         Ok(())
     }
 
-    fn with_selector<R>(&mut self, memo: &mut Memo, f: impl FnOnce(&mut Selector<'_>) -> R) -> R {
+    pub(super) fn with_selector<R>(
+        &mut self,
+        memo: &mut Memo,
+        f: impl FnOnce(&mut Selector<'_>) -> R,
+    ) -> R {
         let mut batch = BatchEvaluator::new(&mut *self.evaluators, memo);
         f(&mut Selector {
             validators: self.validators,
@@ -1167,7 +1171,7 @@ impl<'a> Stager<'a> {
         ))
     }
 
-    fn stage(
+    pub(super) fn stage(
         &mut self,
         staged: &mut StagedBatch,
         method: &str,
@@ -1412,7 +1416,7 @@ fn active_cases_spec(reducer: &WorldReducer, entries: &[Entry]) -> Result<CasesS
     })
 }
 
-fn parse_prefixed_counter(raw: &str, prefix: &str) -> Option<u64> {
+pub(super) fn parse_prefixed_counter(raw: &str, prefix: &str) -> Option<u64> {
     raw.strip_prefix(prefix)?.parse::<u64>().ok()
 }
 
