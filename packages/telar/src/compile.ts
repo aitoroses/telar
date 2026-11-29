@@ -1,0 +1,1171 @@
+import type { Guide } from "./guide.js";
+import type {
+  AckDef,
+  AnyAction,
+  AnyAuthClass,
+  AnyCheck,
+  AnyMessageKind,
+  AnyRole,
+  BoundSpecInput,
+  MissActionDef,
+  MissArgInput,
+} from "./pieces.js";
+import type { AnyProtocol, Effect, Need, ProtocolDataInput } from "./protocol.js";
+import type {
+  AnyContract,
+  AnyFieldSchemaEntry,
+  AnyStructType,
+  AnyTypeDef,
+  FieldSchemaMap,
+} from "./schema.js";
+import type {
+  ActionDecl,
+  ArgValue,
+  BoundDecl,
+  CheckDecl,
+  ClassDecl,
+  EffectDecl,
+  EngineManagedFieldPolicy,
+  HooksDecl,
+  JsonValue,
+  MessageDecl,
+  MissActionDecl,
+  MissArgDecl,
+  NeedDecl,
+  NonEmpty,
+  ProtocolDecl,
+  Rec,
+  RoleDecl,
+  RosterDecl,
+  SeatBindingDecl,
+  SpecAckDecl,
+  StepBoundDecl,
+  StepDecl,
+  StructFieldDecl,
+  TelarSpecV1,
+  TypeSchema,
+  ViewPolicyDecl,
+} from "./types.js";
+import {
+  assertJsonValue,
+  isArgRef,
+  liftArg,
+  readFieldTableMeta,
+  type ProtocolFieldMap,
+} from "./values.js";
+
+const ID_RE = /^[a-z][a-z0-9-]*$/;
+const NS_ID_RE = /^[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*$/;
+const NS_OR_ID_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)?$/;
+const VALIDATOR_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*\/[a-z][a-z0-9-]*\/[1-9][0-9]*$/;
+const LOGIC_PREFIXES = new Set(["#", "/", "^", "!", ">", "&"]);
+const THEN = "then" as const;
+
+function exhaustive(value: never): never {
+  throw new Error(`Unexpected variant: ${String(value)}`);
+}
+
+export class SpecCompileError extends Error {
+  override readonly name: string = "SpecCompileError";
+  readonly path: string;
+
+  constructor(path: string, message: string) {
+    super(path.length > 0 ? `${path}: ${message}` : message);
+    this.path = path;
+  }
+}
+
+export interface RosterInput {
+  readonly seating: Rec<SeatBindingDecl>;
+  readonly caps: Rec<number>;
+  readonly spendCapUsd?: number | undefined;
+  readonly grants?: Rec<JsonValue> | undefined;
+}
+
+export interface InstallationInput {
+  readonly name: string;
+  readonly profile?: "m1" | undefined;
+  readonly governedBy: AnyAuthClass;
+  readonly roles: readonly AnyRole[];
+  readonly classes: readonly AnyAuthClass[];
+  readonly root: AnyProtocol;
+  readonly protocols: readonly AnyProtocol[];
+  readonly checks?: readonly AnyCheck[] | undefined;
+  readonly actions?: readonly AnyAction[] | undefined;
+  readonly messages?: readonly AnyMessageKind[] | undefined;
+  readonly schemas?: readonly AnyContract[] | undefined;
+  readonly roster: RosterInput;
+  readonly hooks?: HooksDecl | undefined;
+}
+
+export interface Installation {
+  readonly kind: "installation";
+  readonly name: string;
+  readonly profile?: "m1";
+  readonly governedBy: AnyAuthClass;
+  readonly roles: readonly AnyRole[];
+  readonly classes: readonly AnyAuthClass[];
+  readonly root: AnyProtocol;
+  readonly protocols: readonly AnyProtocol[];
+  readonly checks: readonly AnyCheck[];
+  readonly actions: readonly AnyAction[];
+  readonly messages: readonly AnyMessageKind[];
+  readonly schemas: readonly AnyContract[];
+  readonly roster: RosterInput;
+  readonly hooks?: HooksDecl;
+}
+
+export function installation(def: InstallationInput): Installation {
+  return Object.freeze({
+    kind: "installation",
+    name: def.name,
+    ...(def.profile !== undefined ? { profile: def.profile } : {}),
+    governedBy: def.governedBy,
+    roles: Object.freeze([...def.roles]),
+    classes: Object.freeze([...def.classes]),
+    root: def.root,
+    protocols: Object.freeze([...def.protocols]),
+    checks: Object.freeze([...(def.checks ?? [])]),
+    actions: Object.freeze([...(def.actions ?? [])]),
+    messages: Object.freeze([...(def.messages ?? [])]),
+    schemas: Object.freeze([...(def.schemas ?? [])]),
+    roster: def.roster,
+    ...(def.hooks !== undefined ? { hooks: def.hooks } : {}),
+  });
+}
+
+function fail(path: string, message: string): never {
+  throw new SpecCompileError(path, message);
+}
+
+function checkId(value: string, path: string): string {
+  if (!ID_RE.test(value)) {
+    fail(path, `invalid identifier ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+function checkNsOrId(value: string, path: string): string {
+  if (!NS_OR_ID_RE.test(value)) {
+    fail(path, `invalid namespaced id ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+function checkNsId(value: string, path: string): string {
+  if (!NS_ID_RE.test(value)) {
+    fail(path, `invalid namespaced id ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+function checkValidatorId(value: string, path: string): string {
+  if (!VALIDATOR_RE.test(value)) {
+    fail(path, `invalid validator id ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+function checkPositiveInt(value: number, path: string): number {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    fail(path, `expected positive safe integer, got ${String(value)}`);
+  }
+  return value;
+}
+
+function checkFinite(value: number, path: string): number {
+  if (!Number.isFinite(value)) {
+    fail(path, `expected finite number, got ${String(value)}`);
+  }
+  return value;
+}
+
+function stableEqual(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+interface CompileCtx {
+  readonly schemas: Record<string, TypeSchema>;
+  readonly checks: Record<string, CheckDecl>;
+  readonly actions: Record<string, ActionDecl>;
+  readonly messages: Record<string, MessageDecl>;
+  readonly roleNames: Set<string>;
+  readonly classNames: Set<string>;
+  readonly protocolNames: Set<string>;
+  readonly visitedContracts: Set<string>;
+}
+
+function registerSchema(ctx: CompileCtx, name: string, schema: TypeSchema, path: string): void {
+  checkId(name, path);
+  const existing = ctx.schemas[name];
+  if (existing !== undefined) {
+    if (!stableEqual(existing, schema)) {
+      fail(path, `conflicting schema definition for ${JSON.stringify(name)}`);
+    }
+    return;
+  }
+  ctx.schemas[name] = schema;
+}
+
+function validateWireSchema(schema: TypeSchema, path: string): TypeSchema {
+  if (schema.description !== undefined && schema.description.length === 0) {
+    fail(`${path}.description`, "description must be non-empty");
+  }
+  switch (schema.kind) {
+    case "string":
+      if (schema.brand !== undefined && schema.brand.length === 0) {
+        fail(`${path}.brand`, "brand must be non-empty");
+      }
+      if (schema.maxLength !== undefined) {
+        checkPositiveInt(schema.maxLength, `${path}.maxLength`);
+      }
+      if (schema.validator !== undefined) {
+        checkValidatorId(schema.validator, `${path}.validator`);
+      }
+      return schema;
+    case "number":
+      if (schema.brand !== undefined && schema.brand.length === 0) {
+        fail(`${path}.brand`, "brand must be non-empty");
+      }
+      if (schema.min !== undefined) checkFinite(schema.min, `${path}.min`);
+      if (schema.max !== undefined) checkFinite(schema.max, `${path}.max`);
+      if (schema.exclusiveMin !== undefined) {
+        checkFinite(schema.exclusiveMin, `${path}.exclusiveMin`);
+      }
+      if (schema.exclusiveMax !== undefined) {
+        checkFinite(schema.exclusiveMax, `${path}.exclusiveMax`);
+      }
+      return schema;
+    case "boolean":
+      if (schema.brand !== undefined && schema.brand.length === 0) {
+        fail(`${path}.brand`, "brand must be non-empty");
+      }
+      return schema;
+    case "literal":
+      if (typeof schema.value === "number") {
+        checkFinite(schema.value, `${path}.value`);
+      }
+      return schema;
+    case "enum": {
+      const seen = new Set<string>();
+      for (const v of schema.values) {
+        if (v.length === 0) fail(`${path}.values`, "enum values must be non-empty");
+        if (seen.has(v)) fail(`${path}.values`, `duplicate enum value ${JSON.stringify(v)}`);
+        seen.add(v);
+      }
+      return schema;
+    }
+    case "ref":
+      checkId(schema.schema, `${path}.schema`);
+      return schema;
+    case "array":
+    case "struct":
+    case "union":
+      return schema;
+    default:
+      return exhaustive(schema);
+  }
+}
+
+function lowerFieldMap(
+  ctx: CompileCtx,
+  map: Readonly<Record<string, AnyFieldSchemaEntry>>,
+  path: string,
+): Record<string, StructFieldDecl> {
+  const out: Record<string, StructFieldDecl> = {};
+  for (const [k, entry] of Object.entries(map)) {
+    if (k.length === 0) fail(path, "struct field name must be non-empty");
+    if (entry.kind === "optional") {
+      out[k] = { schema: lowerTypeDef(ctx, entry.inner, `${path}.${k}`), optional: true };
+    } else {
+      out[k] = { schema: lowerTypeDef(ctx, entry, `${path}.${k}`) };
+    }
+  }
+  return out;
+}
+
+function lowerStructType(ctx: CompileCtx, s: AnyStructType, path: string): TypeSchema {
+  if (s.node.tag !== "struct") {
+    fail(path, "expected struct schema");
+  }
+  if (s.node.validator !== undefined) {
+    checkValidatorId(s.node.validator, `${path}.validator`);
+  }
+  return validateWireSchema(
+    {
+      kind: "struct",
+      fields: lowerFieldMap(ctx, s.node.fields, `${path}.fields`),
+      ...(s.node.validator !== undefined ? { validator: s.node.validator } : {}),
+      ...s.node.annotations,
+    },
+    path,
+  );
+}
+
+function lowerContract(ctx: CompileCtx, c: AnyContract, path: string): string {
+  checkId(c.name, `${path}.name`);
+  if (!ctx.visitedContracts.has(c.name)) {
+    ctx.visitedContracts.add(c.name);
+    const lowered = lowerTypeDef(ctx, c.schema, `schemas.${c.name}`);
+    registerSchema(ctx, c.name, lowered, `schemas.${c.name}`);
+  } else {
+    const lowered = lowerTypeDef(ctx, c.schema, `schemas.${c.name}`);
+    registerSchema(ctx, c.name, lowered, `schemas.${c.name}`);
+  }
+  return c.name;
+}
+
+function lowerTypeDef(ctx: CompileCtx, def: AnyTypeDef, path: string): TypeSchema {
+  if (def.kind === "contract") {
+    const name = lowerContract(ctx, def, path);
+    return { kind: "ref", schema: name };
+  }
+  const node = def.node;
+  switch (node.tag) {
+    case "primitive":
+      return validateWireSchema(node.wire, path);
+    case "array":
+      return validateWireSchema(
+        {
+          kind: "array",
+          item: lowerTypeDef(ctx, node.item, `${path}.item`),
+          ...(node.nonEmpty !== undefined ? { nonEmpty: node.nonEmpty } : {}),
+          ...node.annotations,
+        },
+        path,
+      );
+    case "struct":
+      if (node.validator !== undefined) {
+        checkValidatorId(node.validator, `${path}.validator`);
+      }
+      return validateWireSchema(
+        {
+          kind: "struct",
+          fields: lowerFieldMap(ctx, node.fields, `${path}.fields`),
+          ...(node.validator !== undefined ? { validator: node.validator } : {}),
+          ...node.annotations,
+        },
+        path,
+      );
+    case "tagged": {
+      if (node.tagKey.length === 0) fail(path, "tag key must be non-empty");
+      if (node.tagValue.length === 0) fail(path, "tag value must be non-empty");
+      if (node.validator !== undefined) {
+        checkValidatorId(node.validator, `${path}.validator`);
+      }
+      const fields: Record<string, StructFieldDecl> = {
+        [node.tagKey]: { schema: { kind: "literal", value: node.tagValue } },
+        ...lowerFieldMap(ctx, node.fields, `${path}.fields`),
+      };
+      return validateWireSchema(
+        {
+          kind: "struct",
+          fields,
+          ...(node.validator !== undefined ? { validator: node.validator } : {}),
+          ...node.annotations,
+        },
+        path,
+      );
+    }
+    case "union": {
+      if (node.tagKey.length === 0) fail(path, "union tag must be non-empty");
+      const entries = Object.entries(node.variants);
+      if (entries.length === 0) fail(path, "union must have at least one variant");
+      const variants: Record<string, TypeSchema> = {};
+      for (const [k, v] of entries) {
+        if (k.length === 0) fail(`${path}.variants`, "union variant name must be non-empty");
+        variants[k] = lowerStructType(ctx, v, `${path}.variants.${k}`);
+      }
+      return validateWireSchema(
+        {
+          kind: "union",
+          tag: node.tagKey,
+          variants,
+          ...node.annotations,
+        },
+        path,
+      );
+    }
+    default:
+      return exhaustive(node);
+  }
+}
+
+function registerCheck(ctx: CompileCtx, c: AnyCheck, path: string): string {
+  checkNsOrId(c.id, `${path}.id`);
+  const input = lowerContract(ctx, c.input, `${path}.input`);
+  if (c.evaluator !== undefined) {
+    if (!VALIDATOR_RE.test(c.evaluator) && !NS_ID_RE.test(c.evaluator)) {
+      fail(`${path}.evaluator`, `invalid evaluator id ${JSON.stringify(c.evaluator)}`);
+    }
+  }
+  const decl: CheckDecl = {
+    input,
+    ...(c.evaluator !== undefined ? { evaluator: c.evaluator } : {}),
+  };
+  const existing = ctx.checks[c.id];
+  if (existing !== undefined && !stableEqual(existing, decl)) {
+    fail(path, `conflicting check definition for ${JSON.stringify(c.id)}`);
+  }
+  ctx.checks[c.id] = decl;
+  return c.id;
+}
+
+function registerAction(ctx: CompileCtx, a: AnyAction, path: string): string {
+  checkNsOrId(a.id, `${path}.id`);
+  const input = lowerContract(ctx, a.input, `${path}.input`);
+  const output = lowerContract(ctx, a.output, `${path}.output`);
+  if (a.class !== undefined && !ctx.classNames.has(a.class.name)) {
+    fail(`${path}.class`, `unknown class ${JSON.stringify(a.class.name)}`);
+  }
+  const revert =
+    a.revert !== undefined ? registerAction(ctx, a.revert, `${path}.revert`) : undefined;
+  const release =
+    a.release !== undefined ? registerAction(ctx, a.release, `${path}.release`) : undefined;
+  const decl: ActionDecl = {
+    input,
+    output,
+    ...(a.class !== undefined ? { class: a.class.name } : {}),
+    ...(revert !== undefined ? { revert } : {}),
+    ...(release !== undefined ? { release } : {}),
+    ...(a.reversible !== undefined ? { reversible: a.reversible } : {}),
+  };
+  const existing = ctx.actions[a.id];
+  if (existing !== undefined && !stableEqual(existing, decl)) {
+    fail(path, `conflicting action definition for ${JSON.stringify(a.id)}`);
+  }
+  ctx.actions[a.id] = decl;
+  return a.id;
+}
+
+function validateTemplate(
+  template: string,
+  declaredFields: ReadonlySet<string>,
+  path: string,
+): void {
+  if (template.length === 0) fail(path, "template must be non-empty");
+  let rest = template;
+  while (rest.length > 0) {
+    const open = rest.indexOf("{{");
+    if (open === -1) {
+      if (rest.includes("}}")) fail(path, "unexpected `}}` in template");
+      break;
+    }
+    if (rest.slice(0, open).includes("}}")) fail(path, "unexpected `}}` in template");
+    const after = rest.slice(open + 2);
+    const close = after.indexOf("}}");
+    if (close === -1) fail(path, "unclosed `{{` in template");
+    const key = after.slice(0, close);
+    const first = key[0] ?? "";
+    if (
+      key.length === 0 ||
+      key.includes("{") ||
+      key.includes("}") ||
+      LOGIC_PREFIXES.has(first) ||
+      /\s/.test(key)
+    ) {
+      fail(path, `invalid template placeholder ${JSON.stringify(key)}`);
+    }
+    if (!declaredFields.has(key)) {
+      fail(path, `unknown template placeholder ${JSON.stringify(key)}`);
+    }
+    rest = after.slice(close + 2);
+  }
+}
+
+function isMessageFieldName(value: unknown): value is "id" | "kind" | "toRole" | "case" {
+  return value === "id" || value === "kind" || value === "toRole" || value === "case";
+}
+
+function lowerMissArg(arg: MissArgInput, path: string): MissArgDecl {
+  if (
+    typeof arg === "object" &&
+    arg !== null &&
+    "kind" in arg &&
+    arg.kind === "message-arg" &&
+    "field" in arg &&
+    isMessageFieldName(arg.field)
+  ) {
+    return { $message: arg.field };
+  }
+  if (
+    typeof arg === "object" &&
+    arg !== null &&
+    "kind" in arg &&
+    arg.kind === "literal-ref" &&
+    "value" in arg
+  ) {
+    return { $literal: assertJsonValue(arg.value, path) };
+  }
+  return { $literal: assertJsonValue(arg, path) };
+}
+
+function lowerMissAction(ctx: CompileCtx, action: MissActionDef, path: string): MissActionDecl {
+  if (action.kind === "redeliver") {
+    return { kind: "redeliver" };
+  }
+  checkId(action.protocol.name, `${path}.protocol`);
+  if (!ctx.roleNames.has(action.forRole.name)) {
+    fail(`${path}.forRole`, `unknown role ${JSON.stringify(action.forRole.name)}`);
+  }
+  const dataMap: Record<string, MissArgDecl> = {};
+  for (const [k, v] of Object.entries(action.data)) {
+    dataMap[k] = lowerMissArg(v, `${path}.dataMap.${k}`);
+  }
+  return {
+    kind: "open",
+    protocol: action.protocol.name,
+    forRole: action.forRole.name,
+    dataMap,
+  };
+}
+
+function lowerAck(ctx: CompileCtx, ackDef: AckDef, path: string): SpecAckDecl {
+  if (ackDef.kind === "none") {
+    return { kind: "none" };
+  }
+  const within = checkPositiveInt(ackDef.within, `${path}.within`);
+  const [first, ...rest] = ackDef.onMiss;
+  const onMiss: NonEmpty<MissActionDecl> = [
+    lowerMissAction(ctx, first, `${path}.onMiss[0]`),
+    ...rest.map((item, idx) => lowerMissAction(ctx, item, `${path}.onMiss[${String(idx + 1)}]`)),
+  ];
+  if (ackDef.kind === "read") {
+    return { kind: "read", within, onMiss };
+  }
+  const shape = ackDef.shape === "ack" ? "ack" : lowerContract(ctx, ackDef.shape, `${path}.shape`);
+  return { kind: "answer", shape, within, onMiss };
+}
+
+function registerMessage(ctx: CompileCtx, m: AnyMessageKind, path: string): string {
+  checkId(m.name, `${path}.name`);
+  const payloadName = lowerContract(ctx, m.payload, `${path}.payload`);
+  const payloadSchema = ctx.schemas[payloadName];
+  if (payloadSchema === undefined || payloadSchema.kind !== "struct") {
+    fail(`${path}.payload`, `message payload ${JSON.stringify(payloadName)} must be a struct`);
+  }
+  validateTemplate(
+    m.template.template,
+    new Set(Object.keys(payloadSchema.fields)),
+    `${path}.template`,
+  );
+  const ack = lowerAck(ctx, m.ack, `${path}.ack`);
+  const decl: MessageDecl = {
+    payload: payloadName,
+    template: m.template.template,
+    ack,
+  };
+  const existing = ctx.messages[m.name];
+  if (existing !== undefined && !stableEqual(existing, decl)) {
+    fail(path, `conflicting message definition for ${JSON.stringify(m.name)}`);
+  }
+  ctx.messages[m.name] = decl;
+  return m.name;
+}
+
+function checkGuideHoles(g: Guide | undefined, fields: ReadonlySet<string>, path: string): void {
+  if (g === undefined) return;
+  for (const hole of g.holes) {
+    if (!fields.has(hole.name)) {
+      fail(path, `guide hole ${JSON.stringify(hole.name)} is not a declared protocol field`);
+    }
+  }
+}
+
+function lowerArgMap(map: Rec<unknown>, path: string): Record<string, ArgValue> {
+  const out: Record<string, ArgValue> = {};
+  for (const [k, v] of Object.entries(map)) {
+    if (v === undefined) continue;
+    out[k] = liftArg(v, `${path}.${k}`);
+  }
+  return out;
+}
+
+function lowerBoundSpec(ctx: CompileCtx, spec: BoundSpecInput, path: string): BoundDecl {
+  const max = checkPositiveInt(spec.max, `${path}.max`);
+  if (!ctx.roleNames.has(spec.onLimit.name)) {
+    fail(`${path}.onLimit`, `unknown role ${JSON.stringify(spec.onLimit.name)}`);
+  }
+  if (spec.byField !== undefined && Object.keys(spec.byField.values).length > 0) {
+    const fieldName =
+      typeof spec.byField.field === "string" ? spec.byField.field : spec.byField.field.name;
+    if (fieldName.length === 0) fail(`${path}.byField.field`, "field name must be non-empty");
+    const values: Record<string, number> = {};
+    for (const [k, v] of Object.entries(spec.byField.values)) {
+      values[k] = checkPositiveInt(v, `${path}.byField.values.${k}`);
+    }
+    return { max, byField: { field: fieldName, values }, onLimit: spec.onLimit.name };
+  }
+  return { max, onLimit: spec.onLimit.name };
+}
+
+function isPlainRecord(value: unknown): value is Rec<unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value) && !isArgRef(value);
+}
+
+function lowerNeed(ctx: CompileCtx, need: Need, path: string): NeedDecl {
+  switch (need.kind) {
+    case "check-need": {
+      const id = registerCheck(ctx, need.check, `${path}.check`);
+      return { kind: "check", check: id, args: lowerArgMap(need.args, `${path}.args`) };
+    }
+    case "any-need": {
+      const [first, second, ...rest] = need.of;
+      return {
+        kind: "any",
+        of: [
+          lowerNeed(ctx, first, `${path}.of[0]`),
+          lowerNeed(ctx, second, `${path}.of[1]`),
+          ...rest.map((item, idx) => lowerNeed(ctx, item, `${path}.of[${String(idx + 2)}]`)),
+        ],
+      };
+    }
+    case "answer-need": {
+      const [firstRole, ...restRoles] = need.roles;
+      for (const r of need.roles) {
+        if (!ctx.roleNames.has(r.name)) {
+          fail(`${path}.roles`, `unknown role ${JSON.stringify(r.name)}`);
+        }
+      }
+      const shape = lowerContract(ctx, need.shape, `${path}.shape`);
+      return {
+        kind: "answer",
+        roles: [firstRole.name, ...restRoles.map((r) => r.name)],
+        shape,
+        ...(need.variants !== undefined ? { variants: [...need.variants] } : {}),
+        ...(need.seatLabel !== undefined
+          ? { seatLabel: { key: need.seatLabel.key, values: [...need.seatLabel.values] } }
+          : {}),
+      };
+    }
+    case "auth-need": {
+      if (!ctx.classNames.has(need.cls.name)) {
+        fail(`${path}.class`, `unknown class ${JSON.stringify(need.cls.name)}`);
+      }
+      return { kind: "authorization", class: need.cls.name };
+    }
+    case "auth-from-field-need": {
+      const [firstCls, ...restCls] = need.allowed;
+      for (const cls of need.allowed) {
+        if (!ctx.classNames.has(cls.name)) {
+          fail(`${path}.allowedClasses`, `unknown class ${JSON.stringify(cls.name)}`);
+        }
+      }
+      return {
+        kind: "authorization",
+        classFromCaseField: need.field,
+        allowedClasses: [firstCls.name, ...restCls.map((c) => c.name)],
+      };
+    }
+    case "children-need": {
+      const where =
+        need.where === undefined
+          ? undefined
+          : {
+              childField:
+                typeof need.where.childField === "string"
+                  ? need.where.childField
+                  : need.where.childField.name,
+              parentField:
+                typeof need.where.parentField === "string"
+                  ? need.where.parentField
+                  : need.where.parentField.name,
+            };
+      const protocol =
+        need.protocol !== undefined ? checkId(need.protocol.name, `${path}.protocol`) : undefined;
+      if (need.condition === "ended") {
+        return {
+          kind: "children",
+          condition: "ended",
+          allowEmpty: need.allowEmpty,
+          ...(protocol !== undefined ? { protocol } : {}),
+          ...(where !== undefined ? { where } : {}),
+        };
+      }
+      if (need.state === undefined) {
+        fail(`${path}.state`, "state is required for children condition");
+      }
+      checkId(need.state, `${path}.state`);
+      return {
+        kind: "children",
+        condition: need.condition,
+        state: need.state,
+        allowEmpty: need.allowEmpty,
+        ...(protocol !== undefined ? { protocol } : {}),
+        ...(where !== undefined ? { where } : {}),
+      };
+    }
+    case "message-need": {
+      const messageKind = registerMessage(ctx, need.message, `${path}.messageKind`);
+      const [firstRole, ...restRoles] = need.from;
+      for (const r of need.from) {
+        if (!ctx.roleNames.has(r.name)) {
+          fail(`${path}.fromRoles`, `unknown role ${JSON.stringify(r.name)}`);
+        }
+      }
+      return {
+        kind: "message",
+        messageKind,
+        fromRoles: [firstRole.name, ...restRoles.map((r) => r.name)],
+      };
+    }
+    case "bound-reached-need":
+      return { kind: "bound-reached", step: checkId(need.step, `${path}.step`) };
+    default:
+      return exhaustive(need);
+  }
+}
+
+function lowerEffect(ctx: CompileCtx, eff: Effect, path: string): EffectDecl {
+  switch (eff.kind) {
+    case "call-action-effect": {
+      const id = registerAction(ctx, eff.action, `${path}.action`);
+      return { kind: "call-action", action: id, args: lowerArgMap(eff.args, `${path}.args`) };
+    }
+    case "record-data-effect": {
+      if (isPlainRecord(eff.source)) {
+        return {
+          kind: "record-data",
+          mode: eff.mode,
+          targetField: eff.targetField,
+          valueMap: lowerArgMap(eff.source, `${path}.valueMap`),
+        };
+      }
+      return {
+        kind: "record-data",
+        mode: eff.mode,
+        targetField: eff.targetField,
+        value: liftArg(eff.source, `${path}.value`),
+      };
+    }
+    case "open-child-effect": {
+      checkId(eff.protocol.name, `${path}.protocol`);
+      if (!ctx.roleNames.has(eff.forRole.name)) {
+        fail(`${path}.forRole`, `unknown role ${JSON.stringify(eff.forRole.name)}`);
+      }
+      return {
+        kind: "open-child",
+        protocol: eff.protocol.name,
+        forRole: eff.forRole.name,
+        ...(eff.seatScopeFrom !== undefined ? { seatScopeFromField: eff.seatScopeFrom } : {}),
+        dataMap: lowerArgMap(eff.data, `${path}.dataMap`),
+      };
+    }
+    case "emit-message-effect": {
+      const messageKind = registerMessage(ctx, eff.message, `${path}.messageKind`);
+      if (!ctx.roleNames.has(eff.toRole.name)) {
+        fail(`${path}.toRole`, `unknown role ${JSON.stringify(eff.toRole.name)}`);
+      }
+      return {
+        kind: "emit-message",
+        messageKind,
+        toRole: eff.toRole.name,
+        ...(eff.payload !== undefined
+          ? { payloadMap: lowerArgMap(eff.payload, `${path}.payloadMap`) }
+          : {}),
+      };
+    }
+    default:
+      return exhaustive(eff);
+  }
+}
+
+interface LoweredProtocolData {
+  readonly dataName: string;
+  readonly openDataName?: string;
+  readonly engineManagedFields?: Rec<EngineManagedFieldPolicy>;
+  readonly fieldNames: ReadonlySet<string>;
+}
+
+function isContract(value: ProtocolDataInput): value is AnyContract {
+  return "kind" in value && value.kind === "contract";
+}
+
+function isFieldSchemaEntry(value: unknown): value is AnyFieldSchemaEntry {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "kind" in value &&
+    (value.kind === "type" || value.kind === "contract" || value.kind === "optional")
+  );
+}
+
+function extractPlainFieldMap(value: object, protoName: string): FieldSchemaMap {
+  const out: Record<string, AnyFieldSchemaEntry> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (!isFieldSchemaEntry(v)) {
+      fail(`protocols.${protoName}.data.${k}`, "expected a schema or optional schema");
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+function lowerProtocolFieldMap(
+  ctx: CompileCtx,
+  entries: ProtocolFieldMap,
+  protoName: string,
+  dataNameOverride: string | undefined,
+  openDataNameOverride: string | undefined,
+): LoweredProtocolData {
+  const dataName = dataNameOverride ?? `${protoName}-data`;
+  const openDataName = openDataNameOverride ?? `${protoName}-open-data`;
+  const dataFields: Record<string, StructFieldDecl> = {};
+  const openFields: Record<string, StructFieldDecl> = {};
+  const engineManaged: Record<string, EngineManagedFieldPolicy> = {};
+  let hasEngine = false;
+
+  for (const [k, entry] of Object.entries(entries)) {
+    const isEngine = entry.kind === "engine-field";
+    const schemaEntry: AnyFieldSchemaEntry = isEngine ? entry.schema : entry;
+    const decl: StructFieldDecl =
+      schemaEntry.kind === "optional"
+        ? {
+            schema: lowerTypeDef(ctx, schemaEntry.inner, `protocols.${protoName}.data.${k}`),
+            optional: true,
+          }
+        : { schema: lowerTypeDef(ctx, schemaEntry, `protocols.${protoName}.data.${k}`) };
+    dataFields[k] = decl;
+    if (isEngine) {
+      hasEngine = true;
+      engineManaged[k] = entry.policy;
+    } else {
+      openFields[k] = decl;
+    }
+  }
+
+  registerSchema(ctx, dataName, { kind: "struct", fields: dataFields }, `schemas.${dataName}`);
+  const fieldNames = new Set(Object.keys(dataFields));
+  if (!hasEngine) {
+    return { dataName, fieldNames };
+  }
+  registerSchema(
+    ctx,
+    openDataName,
+    { kind: "struct", fields: openFields },
+    `schemas.${openDataName}`,
+  );
+  return { dataName, openDataName, engineManagedFields: engineManaged, fieldNames };
+}
+
+function lowerProtocolData(ctx: CompileCtx, p: AnyProtocol): LoweredProtocolData {
+  const meta = readFieldTableMeta(p.data);
+  if (meta !== undefined) {
+    return lowerProtocolFieldMap(ctx, meta.entries, p.name, p.dataName, p.openDataName);
+  }
+  if (isContract(p.data)) {
+    const dataName = lowerContract(ctx, p.data, `protocols.${p.name}.data`);
+    const schema = ctx.schemas[dataName];
+    const fieldNames =
+      schema !== undefined && schema.kind === "struct"
+        ? new Set(Object.keys(schema.fields))
+        : new Set<string>();
+    return { dataName, fieldNames };
+  }
+  return lowerProtocolFieldMap(
+    ctx,
+    extractPlainFieldMap(p.data, p.name),
+    p.name,
+    p.dataName,
+    p.openDataName,
+  );
+}
+
+function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
+  const ppath = `protocols.${p.name}`;
+  checkId(p.name, `${ppath}.name`);
+  const stateSet = new Set<string>();
+  for (const s of p.states) {
+    checkId(s, `${ppath}.states`);
+    if (stateSet.has(s)) fail(`${ppath}.states`, `duplicate state ${JSON.stringify(s)}`);
+    stateSet.add(s);
+  }
+  if (!stateSet.has(p.start)) {
+    fail(`${ppath}.start`, `start state ${JSON.stringify(p.start)} not in states`);
+  }
+  const finalSet = new Set<string>();
+  for (const f of p.final) {
+    if (!stateSet.has(f)) fail(`${ppath}.final`, `final state ${JSON.stringify(f)} not in states`);
+    if (finalSet.has(f)) fail(`${ppath}.final`, `duplicate final state ${JSON.stringify(f)}`);
+    finalSet.add(f);
+  }
+
+  const data = lowerProtocolData(ctx, p);
+  checkGuideHoles(p.guide, data.fieldNames, `${ppath}.guide`);
+
+  const roleViews: Record<string, ViewPolicyDecl> = {};
+  for (const rv of p.roleViews) {
+    if (!ctx.roleNames.has(rv.role.name)) {
+      fail(`${ppath}.roleViews`, `unknown role ${JSON.stringify(rv.role.name)}`);
+    }
+    roleViews[rv.role.name] = {
+      view: rv.view,
+      ...(rv.includePredecessor !== undefined ? { includePredecessor: rv.includePredecessor } : {}),
+    };
+  }
+
+  const acks: Record<string, SpecAckDecl> = {};
+  for (const ov of p.acks) {
+    const mk = registerMessage(ctx, ov.message, `${ppath}.acks.${ov.message.name}`);
+    acks[mk] = lowerAck(ctx, ov.ack, `${ppath}.acks.${mk}`);
+  }
+
+  const bounds: Record<string, BoundDecl> = {};
+  const childNames: string[] = [];
+  const childSet = new Set<string>();
+  const addChild = (name: string, path: string): void => {
+    checkId(name, path);
+    if (!childSet.has(name)) {
+      childSet.add(name);
+      childNames.push(name);
+    }
+  };
+  for (const child of p.children) {
+    addChild(child.name, `${ppath}.children`);
+  }
+
+  const seenSteps = new Set<string>();
+  const loweredSteps: StepDecl[] = [];
+  for (const [idx, s] of p.steps.entries()) {
+    const spath = `${ppath}.steps[${String(idx)}]`;
+    checkId(s.name, `${spath}.name`);
+    if (seenSteps.has(s.name)) {
+      fail(`${spath}.name`, `duplicate step ${JSON.stringify(s.name)}`);
+    }
+    seenSteps.add(s.name);
+    if (!stateSet.has(s.from)) fail(`${spath}.from`, `unknown state ${JSON.stringify(s.from)}`);
+    if (!stateSet.has(s.to)) fail(`${spath}.to`, `unknown state ${JSON.stringify(s.to)}`);
+    checkGuideHoles(s.guide, data.fieldNames, `${spath}.guide`);
+
+    const needs = s.needs.map((n, ni) => lowerNeed(ctx, n, `${spath}.needs[${String(ni)}]`));
+    const thenEffects = s.then.map((e, ei) => {
+      if (e.kind === "open-child-effect") {
+        addChild(e.protocol.name, `${spath}.then[${String(ei)}].protocol`);
+      }
+      return lowerEffect(ctx, e, `${spath}.then[${String(ei)}]`);
+    });
+
+    let stepBound: StepBoundDecl | undefined;
+    if (s.bound !== undefined) {
+      if (s.bound.kind === "inline-bound") {
+        stepBound = lowerBoundSpec(ctx, s.bound.spec, `${spath}.bound`);
+      } else {
+        const bName = checkId(s.bound.name, `${spath}.bound`);
+        const bDecl = lowerBoundSpec(ctx, s.bound.spec, `${ppath}.bounds.${bName}`);
+        const prev = bounds[bName];
+        if (prev !== undefined && !stableEqual(prev, bDecl)) {
+          fail(`${ppath}.bounds.${bName}`, `conflicting shared bound ${JSON.stringify(bName)}`);
+        }
+        bounds[bName] = bDecl;
+        stepBound = { ref: bName };
+      }
+    }
+
+    loweredSteps.push({
+      name: s.name,
+      from: s.from,
+      to: s.to,
+      needs,
+      [THEN]: thenEffects,
+      ...(stepBound !== undefined ? { bound: stepBound } : {}),
+      ...(s.optional === true ? { optional: true } : {}),
+    });
+  }
+
+  const [firstStep, ...restSteps] = loweredSteps;
+  if (firstStep === undefined) {
+    fail(`${ppath}.steps`, "protocol must declare at least one step");
+  }
+
+  return {
+    states: [...p.states],
+    start: p.start,
+    final: [...p.final],
+    data: data.dataName,
+    ...(data.openDataName !== undefined ? { openData: data.openDataName } : {}),
+    ...(data.engineManagedFields !== undefined
+      ? { engineManagedFields: data.engineManagedFields }
+      : {}),
+    ...(p.predecessor !== undefined ? { predecessorField: p.predecessor.field } : {}),
+    ...(p.predecessor?.protocol !== undefined
+      ? {
+          predecessorProtocol: checkId(p.predecessor.protocol.name, `${ppath}.predecessorProtocol`),
+        }
+      : {}),
+    ...(Object.keys(roleViews).length > 0 ? { roleViews } : {}),
+    children: childNames,
+    ...(Object.keys(bounds).length > 0 ? { bounds } : {}),
+    ...(Object.keys(acks).length > 0 ? { acks } : {}),
+    steps: [firstStep, ...restSteps],
+  };
+}
+
+function lowerRoster(roster: RosterInput): RosterDecl {
+  const seating: Record<string, SeatBindingDecl> = {};
+  for (const [k, v] of Object.entries(roster.seating)) {
+    checkId(k, `roster.seating.${k}`);
+    if (v.provider.length === 0 || v.model.length === 0) {
+      fail(`roster.seating.${k}`, "provider and model must be non-empty");
+    }
+    seating[k] = v;
+  }
+  const caps: Record<string, number> = {};
+  for (const [k, v] of Object.entries(roster.caps)) {
+    if (!Number.isFinite(v) || v <= 0 || v > 1) {
+      fail(`roster.caps.${k}`, `cap must be in (0, 1], got ${String(v)}`);
+    }
+    caps[k] = v;
+  }
+  if (roster.spendCapUsd !== undefined) {
+    if (!Number.isFinite(roster.spendCapUsd) || roster.spendCapUsd <= 0) {
+      fail("roster.spendCapUsd", `spendCapUsd must be > 0, got ${String(roster.spendCapUsd)}`);
+    }
+  }
+  const grants: Record<string, JsonValue> = {};
+  if (roster.grants !== undefined) {
+    for (const [k, v] of Object.entries(roster.grants)) {
+      grants[k] = assertJsonValue(v, `roster.grants.${k}`);
+    }
+  }
+  return {
+    seating,
+    caps,
+    ...(roster.spendCapUsd !== undefined ? { spendCapUsd: roster.spendCapUsd } : {}),
+    grants,
+  };
+}
+
+export function compile(inst: Installation): TelarSpecV1 {
+  checkId(inst.name, "name");
+  if (inst.protocols.length === 0) {
+    fail("protocols", "installation must declare at least one protocol");
+  }
+
+  const roles: Record<string, RoleDecl> = {};
+  const roleNames = new Set<string>();
+  for (const r of inst.roles) {
+    checkId(r.name, `roles.${r.name}`);
+    if (roleNames.has(r.name)) fail(`roles.${r.name}`, `duplicate role ${JSON.stringify(r.name)}`);
+    roleNames.add(r.name);
+    if (r.seatLabels !== undefined) {
+      for (const [lk, lvs] of Object.entries(r.seatLabels)) {
+        checkId(lk, `roles.${r.name}.seatLabels.${lk}`);
+        const seen = new Set<string>();
+        for (const lv of lvs) {
+          checkId(lv, `roles.${r.name}.seatLabels.${lk}`);
+          if (seen.has(lv)) {
+            fail(`roles.${r.name}.seatLabels.${lk}`, `duplicate seat label ${JSON.stringify(lv)}`);
+          }
+          seen.add(lv);
+        }
+      }
+    }
+    roles[r.name] = {
+      view: r.view,
+      ...(r.includePredecessor !== undefined ? { includePredecessor: r.includePredecessor } : {}),
+      ...(r.seatLabels !== undefined ? { seatLabels: r.seatLabels } : {}),
+    };
+  }
+
+  const classNames = new Set<string>();
+  for (const cls of inst.classes) {
+    checkId(cls.name, `classes.${cls.name}`);
+    if (classNames.has(cls.name)) {
+      fail(`classes.${cls.name}`, `duplicate class ${JSON.stringify(cls.name)}`);
+    }
+    classNames.add(cls.name);
+  }
+  if (!classNames.has(inst.governedBy.name)) {
+    fail("governedBy", `unknown governing class ${JSON.stringify(inst.governedBy.name)}`);
+  }
+
+  const protocolNames = new Set<string>();
+  for (const p of inst.protocols) {
+    checkId(p.name, `protocols.${p.name}`);
+    if (protocolNames.has(p.name)) {
+      fail(`protocols.${p.name}`, `duplicate protocol ${JSON.stringify(p.name)}`);
+    }
+    protocolNames.add(p.name);
+  }
+  if (!protocolNames.has(inst.root.name)) {
+    fail("root", `unknown root protocol ${JSON.stringify(inst.root.name)}`);
+  }
+
+  const ctx: CompileCtx = {
+    schemas: {},
+    checks: {},
+    actions: {},
+    messages: {},
+    roleNames,
+    classNames,
+    protocolNames,
+    visitedContracts: new Set<string>(),
+  };
+
+  const classes: Record<string, ClassDecl> = {};
+  for (const cls of inst.classes) {
+    const [firstAuth, ...restAuth] = cls.authorized;
+    for (const r of cls.authorized) {
+      if (!roleNames.has(r.name)) {
+        fail(`classes.${cls.name}.authorizedRoles`, `unknown role ${JSON.stringify(r.name)}`);
+      }
+    }
+    const delegated = cls.delegatedWhenAway?.map((d, idx) => {
+      if (!roleNames.has(d.role.name)) {
+        fail(
+          `classes.${cls.name}.delegatedWhenAway[${String(idx)}].role`,
+          `unknown role ${JSON.stringify(d.role.name)}`,
+        );
+      }
+      if (!roleNames.has(d.for.name)) {
+        fail(
+          `classes.${cls.name}.delegatedWhenAway[${String(idx)}].forRole`,
+          `unknown role ${JSON.stringify(d.for.name)}`,
+        );
+      }
+      return { role: d.role.name, forRole: d.for.name };
+    });
+    const requires = cls.requires.map((c, idx) =>
+      registerCheck(ctx, c, `classes.${cls.name}.requires[${String(idx)}]`),
+    );
+    classes[cls.name] = {
+      authorizedRoles: [firstAuth.name, ...restAuth.map((r) => r.name)],
+      ...(delegated !== undefined ? { delegatedWhenAway: delegated } : {}),
+      requires,
+      admitsImpossible: cls.admitsImpossible,
+    };
+  }
+
+  for (const s of inst.schemas) lowerContract(ctx, s, `schemas.${s.name}`);
+  for (const c of inst.checks) registerCheck(ctx, c, `checks.${c.id}`);
+  for (const a of inst.actions) registerAction(ctx, a, `actions.${a.id}`);
+  for (const m of inst.messages) registerMessage(ctx, m, `messages.${m.name}`);
+
+  const protocols: Record<string, ProtocolDecl> = {};
+  for (const p of inst.protocols) {
+    protocols[p.name] = lowerProtocol(ctx, p);
+  }
+
+  const roster = lowerRoster(inst.roster);
+  let hooks: HooksDecl | undefined;
+  if (inst.hooks?.send !== undefined) {
+    hooks = { send: checkNsId(inst.hooks.send, "hooks.send") };
+  }
+
+  return {
+    format: "telar.spec/1",
+    ...(inst.profile !== undefined ? { profile: inst.profile } : {}),
+    name: inst.name,
+    governedBy: inst.governedBy.name,
+    schemas: ctx.schemas,
+    classes,
+    roles,
+    checks: ctx.checks,
+    actions: ctx.actions,
+    messages: ctx.messages,
+    root: inst.root.name,
+    protocols,
+    roster,
+    ...(hooks !== undefined ? { hooks } : {}),
+  };
+}

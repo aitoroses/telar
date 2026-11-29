@@ -2,9 +2,11 @@ check: fmt-check lint test hygiene
 
 fmt:
     cargo fmt --all
+    pnpm --dir packages/telar fmt
 
 fmt-check:
     cargo fmt --all --check
+    pnpm --dir packages/telar fmt:check
 
 lint:
     #!/usr/bin/env bash
@@ -21,11 +23,14 @@ lint:
     else
         scripts/rules.sh check
     fi
+    pnpm --dir packages/telar typecheck
+    pnpm --dir packages/telar lint
 
 test:
     cargo nextest run --locked -p telar-core
     cargo nextest run --workspace --exclude telar-core --locked
     cargo test --doc --workspace --locked
+    pnpm --dir packages/telar test
 
 formal:
     cargo nextest run --locked --cargo-profile release -p telar-core --run-ignored all --test explore --test explore_decisions --test number_rule
