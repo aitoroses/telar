@@ -93,12 +93,11 @@ export const t = {
 export function contract<const Name extends string, F extends FieldSchemaMap>(
   name: Name,
   fields: F,
-  opts?: StructOpts & { readonly guide?: Guide },
+  opts?: StructOpts,
 ): Contract<Name, StructType<F>>;
 export function contract<const Name extends string, S extends AnyTypeDef>(
   name: Name,
   schema: S,
-  opts?: { readonly guide?: Guide },
 ): Contract<Name, S>;
 ```
 
@@ -180,18 +179,17 @@ export function openOnMiss(
 
 - `guide` compiles its interpolation holes to logic-less `{{field}}` placeholders.
 - In `message`, `template: (p) => guide\`${p.brief}\`` lets `tsrs` verify every placeholder against the payload contract's fields.
-- On `step`, `protocol`, `role`, `defineClass`, and `contract`, `guide` is stored on the authored IR and its holes are checked against declared fields in `compile()`, preparing directly for ADR 0044 without violating `telar.spec/1` `m1`'s `additionalProperties: false` (see Tradeoff T2).
+- `guide` is accepted only where `telar.spec/1` carries it on the wire: `message.template` today. Adding `guide` to steps, protocols, roles, classes, and contracts lands in the same PR as the wire field (`#147`, ADR 0044), so no authored guide is silently dropped (see §6, T2).
 
 ### 3.4 Roles, Classes, World Effects, and Bounds
 
 ```ts
-export function role<const Name extends string, const Labels extends SeatLabelsDef = Record<never, never>>(
+export function role<const Name extends string, const Labels extends SeatLabelsDef = NoSeatLabels>(
   name: Name,
   def: {
     readonly view: "lineage" | "blind" | "all";
     readonly includePredecessor?: boolean;
     readonly seatLabels?: Labels;
-    readonly guide?: Guide;
   },
 ): Role<Name, Labels>;
 
@@ -208,7 +206,6 @@ export function defineClass<const Name extends string>(
     readonly delegatedWhenAway?: readonly { readonly role: AnyRole; readonly for: AnyRole }[];
     readonly requires?: readonly AnyCheck[];
     readonly admitsImpossible?: boolean;
-    readonly guide?: Guide;
   },
 ): AuthClass<Name>;
 
@@ -301,7 +298,6 @@ export function step<const Name extends string, const From extends string, const
     readonly then?: readonly Effect[];
     readonly bound?: InlineBound | AnyNamedBound;
     readonly optional?: true;
-    readonly guide?: Guide;
   },
 ): Step<Name, From, To>;
 
@@ -332,7 +328,6 @@ export function protocol<
     readonly children?: readonly (AnyProtocol | AnyProtocolRef)[];
     readonly acks?: readonly { readonly message: AnyMessageKind; readonly ack: AckDef }[];
     readonly steps: readonly [Step<string, NoInfer<S>, NoInfer<S>>, ...Step<string, NoInfer<S>, NoInfer<S>>[]];
-    readonly guide?: Guide;
   },
 ): Protocol<Name, S, F>;
 
@@ -347,7 +342,6 @@ export function installation(def: {
   readonly checks?: readonly AnyCheck[];
   readonly actions?: readonly AnyAction[];
   readonly messages?: readonly AnyMessageKind[];
-  readonly schemas?: readonly AnyContract[];
   readonly roster: RosterInput;
   readonly hooks?: { readonly send?: string };
 }): Installation;
@@ -653,7 +647,6 @@ const release = protocol("release", {
       to: "published",
       needs: [answer(user, decision, ["Publish"]), authorize(usersYes)],
       then: [publish({ version: releaseData.version })],
-      guide: guide`Publish ${releaseData.version}?`,
     }),
     step("hold", { from: "green", to: "held", needs: [answer(user, decision, ["Hold"])] }),
   ],
@@ -665,19 +658,20 @@ const release = protocol("release", {
 | Layer | Enforces |
 |---|---|
 | **`tsrs` (compile time)** | `from`, `to`, `start`, `final` belong to `states`; `answer` variants belong to the union contract; `seatLabel` key/values belong to the role; `childrenEndedIn` names a final state; `check`/`action`/`emit` args match declared input/payload keys and types; `append` targets an array field; `message` template holes belong to payload fields; `anyOf` has >= 2 needs |
-| **`compile()` (runtime)** | Identifier/namespaced/validator regexes; positive integers and finite bounds; no conflicting duplicate names (schemas, roles, classes, checks, actions, messages, steps, bounds); logic-less message templates; `guide` holes exist in protocol data; `root` in `protocols`, `governedBy` in `classes`; emits valid `TelarSpecV1` |
+| **`compile()` (runtime)** | Identifier/namespaced/validator regexes; positive integers and finite bounds; no conflicting duplicate names (schemas, roles, classes, checks, actions, messages, steps, bounds); logic-less message templates; `root` in `protocols`, `governedBy` in `classes`; emits valid `TelarSpecV1` |
 | **`telar-core` admission** | Graph reachability, unbounded cycles, ambiguous role debt shapes, unpayable authorizations, ack deadline/miss-action field fit, canonical JCS hashing |
 
-## 6. Tradeoffs for Architect Review
+## 6. Decisions (Architect review of #151, `review-telar-151.md`)
 
-- **T1 (`record-data`: `fromAnswerField` vs `value: { $answer }`).** `telar.spec/1` admits both `{ fromAnswerField: "understood" }` and `{ value: { $answer: "understood" } }`; `telar-core` evaluates them identically (`crates/telar-core/src/case/lib/effects.rs:441-445`). Guild's hand-written `conversation.ts` uses `fromAnswerField` on 2 steps (`exchange`, `user-answers`) and `value: { $answer }` on `ask-*`. Recommendation: `set`/`append` emit one canonical form (`value: { $answer }`, ADR 0040) unless exact byte-for-byte parity with guild's current `casesHash` during migration is preferred (in which case bare `fromAnswer(...)` can emit `fromAnswerField`, or a dedicated `fromAnswerField` option can be kept only if required).
-- **T2 (`guide` on steps/protocols/roles/classes under `telar.spec/1` `m1`).** `telar.spec.v1.schema.json` sets `additionalProperties: false` and has no `guide` property yet (ADR 0044 lists wire support as not built yet). `telar/spec` accepts typed `guide` on every piece, validates its holes in `compile()`, compiles `message.template` to `"{{field}}"`, and omits non-message guides from `m1` wire output until ADR 0044 extends the wire schema.
-- **T3 (Automatic schema collection).** Any `Contract` referenced inside a protocol, check, action, message, or another contract is emitted as `{ kind: "ref", schema: name }` and collected into `spec.schemas` automatically. Installations that want additional unreferenced named schemas pass `schemas: [...]` to `installation(...)`.
-- **T4 (Scope boundary).** `telar/spec` covers spec authoring and `TelarSpecV1` wire types (`packages/telar`, export `"./spec"`). Scenario authoring (`telar/scenario`, T-B) and stdio/send-hook wire types remain separate subpaths.
+- **T1 (`record-data`: one canonical form).** `set`/`append` emit `value: { $answer: ... }` and never emit `fromAnswerField` (ADR 0040). Parity for guild's `conversation` port means admission and existing scenarios passing on the compiled spec, not an identical `casesHash` (open cases finish on their prior version per ADR 0008). `telar.spec/1` wire types still describe `fromAnswerField` until a later wire cleanup.
+- **T2 (`guide` only where the wire carries it).** `telar/spec` accepts `guide` only on `message.template` today. Adding `guide` on steps, protocols, roles, classes, and contracts lands in the same PR that adds the wire field (`#147`, ADR 0044), so no authored guide is silently dropped.
+- **T3 (Automatic schema collection only).** Any `Contract` referenced inside a protocol, check, action, message, or another contract emits `{ kind: "ref", schema: name }` and registers `schemas[name]` automatically. `installation({ schemas })` is omitted because unreferenced schemas are dead and a second registration path is drift (ADR 0040). Two distinct contracts with the same name remain a `compile()` error.
+- **T4 (Scope boundary).** `telar/spec` covers spec authoring and `TelarSpecV1` wire types (`packages/telar`, export `"./spec"`). Scenario authoring (`telar/scenario`, T-B) and stdio/send-hook wire types remain separate subpaths tracked under #123 / T-B.
+- **T5 (Delivery embedded in the `telar` binary).** Per ADR 0042 §4 ("no Node, no package manager"), the final delivery embeds `telar/spec` inside the `telar` binary (`.d.ts` written to telar's cache for `tsrs` and editors, ESM module resolved by `telar-js` in QuickJS, `telar init` writing `tsconfig.json`). That lands in lane B right after #121; until then, the `pnpm pack` tarball check is the interim outside proof, and #123 stays open until a scratch directory with only the `telar` binary resolves `telar/spec` via `telar check`.
 
 ## 7. Step 2 Verification Plan
 
-1. **Catalog port:** port `telar-proto/catalog/04-gated-train` (checks, impossible action, governing class, guide) to `telar/spec`, compile to `telar.spec/1`, and admit via `telar-core`.
-2. **Guild `conversation` parity fixture:** port guild's `conversation` protocol (with all schemas, messages, bounds, and companion stubs) as a test fixture in `telar`, compile to `telar.spec/1`, assert exact structural parity against guild's current compiled `conversation` JSON, and admit via `telar-core`.
-3. **Outside check (telar#123):** pack `packages/telar` into a tarball, install into a fresh scratch directory with no `telar` source checkout, run `tsrs --noEmit` (positive + `@ts-expect-error` negative checks), execute the consumer to emit `telar.spec/1` JSON, and admit it with the `telar` binary.
+1. **Catalog port:** port `telar-proto/catalog/04-gated-train` (checks, impossible action, governing class) to `telar/spec`, compile to `telar.spec/1`, and admit via the `telar` binary.
+2. **Guild `conversation` parity fixture:** port guild's `conversation` protocol (17 steps, 20 schemas, messages, `exchanges` bound with `byField`, classes, roles) as a test fixture in `telar`, compile to `telar.spec/1` (with T1 `$answer` normalization), and admit via the `telar` binary.
+3. **Interim outside check (telar#123, T5):** pack `packages/telar` into a tarball, install into a fresh scratch directory with no `telar` source checkout, run `tsrs --noEmit` (positive + `@ts-expect-error` negative checks), execute the consumer to emit `telar.spec/1` JSON, and admit it with the `telar` binary.
 4. **Repo gates:** `just check` green with no new `just` recipes (TS checks wired inside existing recipes per `scripts/just-recipes.sh` / ADR 0040).
