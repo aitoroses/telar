@@ -1,12 +1,12 @@
 use super::{Entry, Seq, StoreError, StoredEntry, StoredSpecArtifact, TrailStore};
 use crate::protocol::{CasesHash, sha256_hex};
 use crate::world::TimestampMs;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default, Clone)]
 pub struct MemoryTrailStore {
-    pub artifacts: Vec<StoredSpecArtifact>,
-    pub entries: Vec<StoredEntry>,
+    artifacts: BTreeMap<String, StoredSpecArtifact>,
+    entries: Vec<StoredEntry>,
 }
 
 impl MemoryTrailStore {
@@ -16,8 +16,22 @@ impl MemoryTrailStore {
     }
 
     #[must_use]
-    pub const fn from_parts(artifacts: Vec<StoredSpecArtifact>, entries: Vec<StoredEntry>) -> Self {
+    pub fn from_parts(artifacts: Vec<StoredSpecArtifact>, entries: Vec<StoredEntry>) -> Self {
+        let artifacts = artifacts
+            .into_iter()
+            .map(|a| (a.cases_hash.clone(), a))
+            .collect();
         Self { artifacts, entries }
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[StoredEntry] {
+        &self.entries
+    }
+
+    #[must_use]
+    pub fn artifacts(&self) -> Vec<StoredSpecArtifact> {
+        self.artifacts.values().cloned().collect()
     }
 }
 
@@ -38,24 +52,18 @@ impl TrailStore for MemoryTrailStore {
             });
         }
         let hash = cases_hash.as_str().to_owned();
-        if !self
-            .artifacts
-            .iter()
-            .any(|artifact| artifact.cases_hash == hash)
-        {
-            self.artifacts.push(StoredSpecArtifact {
+        self.artifacts
+            .entry(hash.clone())
+            .or_insert_with(|| StoredSpecArtifact {
                 cases_hash: hash,
                 canonical_json: canonical_cases_json.to_owned(),
                 stored_at_ms: stored_at.as_i64(),
             });
-        }
         Ok(())
     }
 
     fn read_spec_artifacts(&self) -> Result<Vec<StoredSpecArtifact>, StoreError> {
-        let mut artifacts = self.artifacts.clone();
-        artifacts.sort_by(|left, right| left.cases_hash.cmp(&right.cases_hash));
-        Ok(artifacts)
+        Ok(self.artifacts.values().cloned().collect())
     }
 
     fn append_batch(&mut self, entries: &[Entry]) -> Result<Vec<Seq>, StoreError> {

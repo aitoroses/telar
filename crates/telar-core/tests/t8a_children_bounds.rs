@@ -231,7 +231,8 @@ mod tests {
         );
         assert_eq!(
             eng.store()
-                .entries
+                .read_all()
+                .unwrap()
                 .iter()
                 .filter(|e| e.kind == "bound-limit-reached")
                 .count(),
@@ -314,8 +315,8 @@ mod tests {
                 .unwrap()
                 .as_i64()
         };
-        MemoryTrailStore {
-            artifacts: v["artifacts"]
+        MemoryTrailStore::from_parts(
+            v["artifacts"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -325,7 +326,7 @@ mod tests {
                     stored_at_ms: int(&a["stored_at_ms"]),
                 })
                 .collect(),
-            entries: v["entries"]
+            v["entries"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -345,7 +346,7 @@ mod tests {
                     payload: parse_exact_json(&e["payload"].to_string()).unwrap(),
                 })
                 .collect(),
-        }
+        )
     }
 
     #[test]
@@ -364,7 +365,7 @@ mod tests {
         let store = fixture_store(include_str!(
             "fixtures/t8a-pre-legacy-shared-bound-trail.json"
         ));
-        let pinned = CasesSpec::from_canonical_json(&store.artifacts[0].canonical_json).unwrap();
+        let pinned = CasesSpec::from_canonical_json(&store.artifacts()[0].canonical_json).unwrap();
         let mut fresh = parse_strict_json(pinned.canonical_cases_json()).unwrap();
         fresh["roster"] = json!({ "seating": {}, "caps": {}, "grants": {} });
         let errs = admit_val(&fresh).unwrap_err();
@@ -410,11 +411,11 @@ mod tests {
             include_str!("fixtures/t8a-pre-legacy-nonowner-trail.json"),
         ] {
             let store = fixture_store(raw);
-            CasesSpec::from_canonical_json(&store.artifacts[0].canonical_json).unwrap();
+            CasesSpec::from_canonical_json(&store.artifacts()[0].canonical_json).unwrap();
             replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
         }
         let store = fixture_store(include_str!("fixtures/t8a-pre-legacy-nonowner-trail.json"));
-        let pinned = CasesSpec::from_canonical_json(&store.artifacts[0].canonical_json).unwrap();
+        let pinned = CasesSpec::from_canonical_json(&store.artifacts()[0].canonical_json).unwrap();
         let mut fresh = parse_strict_json(pinned.canonical_cases_json()).unwrap();
         fresh["roster"] = json!({ "seating": {}, "caps": {}, "grants": {} });
         let errs = admit_val(&fresh).unwrap_err();

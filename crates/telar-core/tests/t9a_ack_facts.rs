@@ -207,18 +207,17 @@ mod tests {
         eng.open_case(&ProtocolName::new("work").unwrap(), DataMap::new())
             .unwrap();
         replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
-        let last = eng.store().entries.last().unwrap().clone();
+        let last = eng.store().read_all().unwrap().last().unwrap().clone();
         for &(kind, case_id, payload) in REPLAY_REFUSED_ROWS {
-            let mut store = MemoryTrailStore {
-                artifacts: eng.store().artifacts.clone(),
-                entries: eng.store().entries.clone(),
-            };
+            let artifacts = eng.store().read_spec_artifacts().unwrap();
+            let mut entries = eng.store().read_all().unwrap();
             let mut row = stored(kind, case_id, payload);
             row.seq = last.seq.map(|n| n + 1);
             row.batch_id = String::from("b-999999");
             row.id = String::from("f-999999");
             row.spec_version.clone_from(&last.spec_version);
-            store.entries.push(row);
+            entries.push(row);
+            let store = MemoryTrailStore::from_parts(artifacts, entries);
             let err = replay_from_store(&store, &ValidatorRegistry::new()).unwrap_err();
             assert!(
                 matches!(&err, ReplayError::UnjustifiedAckFact { kind: k, .. } if k == kind),

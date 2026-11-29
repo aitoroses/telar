@@ -244,7 +244,7 @@ mod tests {
         let mut entries = eng.store().read_all().unwrap();
         entries.iter_mut().for_each(edit);
         let artifacts = eng.store().read_spec_artifacts().unwrap();
-        MemoryTrailStore { artifacts, entries }
+        MemoryTrailStore::from_parts(artifacts, entries)
     }
 
     fn set_value(entry: &mut StoredEntry, key: &str, value: ExactJson) {

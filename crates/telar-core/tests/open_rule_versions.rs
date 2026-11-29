@@ -96,7 +96,7 @@ mod tests {
         )
         .unwrap();
         let opened = append_open(&mut eng, "outcome", DataMap::new());
-        let opens = opened_markers(&eng.store().entries);
+        let opens = opened_markers(&eng.store().read_all().unwrap());
         assert_eq!(
             opens.len(),
             2,
@@ -153,17 +153,14 @@ mod tests {
     }
 
     fn without(store: &MemoryTrailStore, nth_open: usize, marker: &str) -> MemoryTrailStore {
-        let mut forged = store.clone();
-        let open = forged
-            .entries
-            .iter_mut()
-            .filter(|e| e.kind == "case-opened");
+        let mut entries = store.read_all().unwrap();
+        let open = entries.iter_mut().filter(|e| e.kind == "case-opened");
         let entry = open.into_iter().nth(nth_open).unwrap();
         let ExactJson::Object(payload) = &mut entry.payload else {
             panic!("case-opened payload is an object");
         };
         assert_eq!(payload.remove(marker), Some(ExactJson::Bool(true)));
-        forged
+        MemoryTrailStore::from_parts(store.artifacts(), entries)
     }
 
     fn head(value: &str) -> DataMap {
@@ -172,9 +169,9 @@ mod tests {
 
     fn appends_a_current_open(raw: &str, protocol: &str, data: DataMap) {
         let mut eng = both_paths_accept(&fixture_store(raw));
-        let before = opened_markers(&eng.store().entries).len();
+        let before = opened_markers(&eng.store().read_all().unwrap()).len();
         append_open(&mut eng, protocol, data);
-        let after = opened_markers(&eng.store().entries);
+        let after = opened_markers(&eng.store().read_all().unwrap());
         let (_, appended) = &after[before];
         let linked = appended.first() == Some(&"links_bounds");
         assert_eq!(&appended[usize::from(linked)..], BLIND_CASE_BOUND);
@@ -183,7 +180,7 @@ mod tests {
 
     fn assert_versions(raw: &str, expected: &[&[&str]]) {
         let store = fixture_store(raw);
-        let recorded = opened_markers(&store.entries);
+        let recorded = opened_markers(store.entries());
         let markers: Vec<&[&str]> = recorded.iter().map(|(_, m)| m.as_slice()).collect();
         assert_eq!(markers, expected);
     }
@@ -253,7 +250,7 @@ mod tests {
     #[test]
     fn blind_case_bound_writer_trail_replays_on_both_paths() {
         let eng = spawned(Hooks::Send);
-        let opens = opened_markers(&eng.store().entries);
+        let opens = opened_markers(&eng.store().read_all().unwrap());
         let batch = String::from("b-000001");
         assert_eq!(
             opens,

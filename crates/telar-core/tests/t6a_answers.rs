@@ -250,10 +250,10 @@ mod tests {
             .bind_seat(RoleName::new("actor").unwrap(), SeatBinding::All)
             .unwrap()
             .seat_id;
-        let cloned_store = MemoryTrailStore {
-            artifacts: eng.store().artifacts.clone(),
-            entries: eng.store().entries.clone(),
-        };
+        let cloned_store = MemoryTrailStore::from_parts(
+            eng.store().read_spec_artifacts().unwrap(),
+            eng.store().read_all().unwrap(),
+        );
         let clock = ManualClock::new(TimestampMs::new(20));
         let mut reopened = Engine::open_existing(
             cloned_store,
@@ -292,12 +292,18 @@ mod tests {
             .unwrap()
             .seat_id;
         let note = dm(&[("_tag", r#""Note""#), ("text", r#""clean""#)]);
-        let before = (eng.store().entries.len(), eng.snapshot(&cid).cloned());
+        let before = (
+            eng.store().read_all().unwrap().len(),
+            eng.snapshot(&cid).cloned(),
+        );
         let rehearsed = eng
             .rehearse_answer(&sid, eng.admit_answer(&cid, &sid, State, &note).unwrap())
             .unwrap();
         assert_eq!(
-            (eng.store().entries.len(), eng.snapshot(&cid).cloned()),
+            (
+                eng.store().read_all().unwrap().len(),
+                eng.snapshot(&cid).cloned()
+            ),
             before
         );
         let submitted = eng

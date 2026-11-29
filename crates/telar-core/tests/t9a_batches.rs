@@ -57,10 +57,7 @@ mod tests {
     }
 
     fn copy_of(store: &MemoryTrailStore) -> MemoryTrailStore {
-        MemoryTrailStore {
-            artifacts: store.artifacts.clone(),
-            entries: store.entries.clone(),
-        }
+        MemoryTrailStore::from_parts(store.artifacts(), store.read_all().unwrap())
     }
 
     fn reopen(store: MemoryTrailStore) -> Result<Eng, EngineError> {
@@ -183,9 +180,9 @@ mod tests {
 
     fn batches(store: &MemoryTrailStore) -> Vec<Vec<usize>> {
         let mut out: Vec<Vec<usize>> = Vec::new();
-        for (idx, entry) in store.entries.iter().enumerate() {
+        for (idx, entry) in store.entries().iter().enumerate() {
             match out.last_mut() {
-                Some(last) if store.entries[last[0]].batch_id == entry.batch_id => last.push(idx),
+                Some(last) if store.entries()[last[0]].batch_id == entry.batch_id => last.push(idx),
                 Some(_) | None => out.push(vec![idx]),
             }
         }
@@ -204,12 +201,13 @@ mod tests {
             "a cascading batch exists"
         );
         for idx in multi.into_iter().flatten() {
-            let mut tampered = copy_of(store);
-            tampered.entries[idx].at_ms += 1;
+            let mut entries = store.read_all().unwrap();
+            entries[idx].at_ms += 1;
+            let tampered = MemoryTrailStore::from_parts(store.artifacts(), entries);
             for err in [replay_error(&tampered), reopen_error(&tampered)] {
                 assert!(
                     matches!(&err, ReplayError::InconsistentBatchTimestamp { batch_id }
-                        if batch_id == &store.entries[idx].batch_id),
+                        if batch_id == &store.entries()[idx].batch_id),
                     "entry {idx}: {err:?}"
                 );
             }
@@ -223,20 +221,23 @@ mod tests {
         let store = w.eng.store();
         let groups = batches(store);
         let multi = groups.iter().find(|b| b.len() > 1).unwrap();
-        let mut skewed = copy_of(store);
-        skewed.entries[multi[1]].at_ms += 1;
-        let last = skewed.entries.len() - 1;
+        let mut entries = store.read_all().unwrap();
+        entries[multi[1]].at_ms += 1;
+        let skewed = MemoryTrailStore::from_parts(store.artifacts(), entries);
+        let mut entries = skewed.read_all().unwrap();
+        let last = entries.len() - 1;
 
-        let mut malformed = copy_of(&skewed);
-        malformed.entries[last].kind = String::from("not-a-fact");
+        let mut malformed_entries = entries.clone();
+        malformed_entries[last].kind = String::from("not-a-fact");
+        let malformed = MemoryTrailStore::from_parts(skewed.artifacts(), malformed_entries);
         for err in [replay_error(&malformed), reopen_error(&malformed)] {
             assert!(matches!(err, ReplayError::InvalidTrailEntry(_)), "{err:?}");
         }
 
-        let mut split = copy_of(&skewed);
-        split.entries[last]
+        entries[last]
             .batch_id
-            .clone_from(&store.entries[0].batch_id);
+            .clone_from(&store.entries()[0].batch_id);
+        let split = MemoryTrailStore::from_parts(skewed.artifacts(), entries);
         for err in [replay_error(&split), reopen_error(&split)] {
             assert!(matches!(err, ReplayError::SplitBatch { .. }), "{err:?}");
         }
@@ -256,13 +257,13 @@ mod tests {
     fn record_extension_observation_commits_in_its_own_batch_and_replays() {
         let mut w = world();
         let baseline = w.calls.get();
-        let before = w.eng.store().entries.len();
+        let before = w.eng.store().read_all().unwrap().len();
         w.eng.clock_mut().set(TimestampMs::new(500));
         let entry = w
             .eng
             .record_extension_observation(observation(0), Some(String::from("guild-config")))
             .unwrap();
-        let stored = &w.eng.store().entries;
+        let stored = &w.eng.store().read_all().unwrap();
         assert_eq!(stored.len(), before + 1);
         assert_eq!(
             entry.seq().map(Seq::as_u64),
@@ -280,7 +281,7 @@ mod tests {
             .unwrap();
         let ids: Vec<String> = batches(w.eng.store())
             .iter()
-            .map(|b| w.eng.store().entries[b[0]].batch_id.clone())
+            .map(|b| w.eng.store().read_all().unwrap()[b[0]].batch_id.clone())
             .collect();
         let want: Vec<String> = (1..=ids.len()).map(|n| format!("b-{n:06}")).collect();
         assert_eq!(ids, want);

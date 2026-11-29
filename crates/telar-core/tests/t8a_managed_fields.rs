@@ -188,15 +188,12 @@ mod tests {
     #[test]
     fn replay_rejects_tampered_by_field_value() {
         let base = InstallationSpec::from_json(SPEC).unwrap();
-        let mut store = MemoryTrailStore::default();
-        store
-            .put_spec_artifact(
-                base.cases().cases_hash(),
-                base.cases().canonical_cases_json(),
-                TimestampMs::new(100),
-            )
-            .unwrap();
-        store.entries.push(StoredEntry {
+        let artifacts = vec![StoredSpecArtifact {
+            cases_hash: base.cases().cases_hash().as_str().to_owned(),
+            canonical_json: base.cases().canonical_cases_json().to_owned(),
+            stored_at_ms: 100,
+        }];
+        let entries = vec![StoredEntry {
             seq: Some(1),
             batch_id: "b-1".into(),
             id: "f-000001".into(),
@@ -209,7 +206,8 @@ mod tests {
                 r#"{"case_id":"c-1","protocol":"outcome","origin":{"kind":"external"},"data":{"project":"alpha","head":"h1","seenBy":"judgment","prodReady":true}}"#,
             )
             .unwrap(),
-        });
+        }];
+        let store = MemoryTrailStore::from_parts(artifacts, entries);
         let err = replay_from_store(&store, &ValidatorRegistry::new()).unwrap_err();
         assert!(
             matches!(err, ReplayError::ForbiddenInitialField { ref field, .. } if field == "seenBy")
@@ -230,14 +228,13 @@ mod tests {
         assert_eq!(eng.snapshot(&ov).unwrap().data()["settledRungIndex"], two);
         let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
         assert_eq!(replayed.cases()[&ov].data()["settledRungIndex"], two);
-        let mut tampered = MemoryTrailStore {
-            artifacts: eng.store().artifacts.clone(),
-            entries: eng.store().entries.clone(),
-        };
         let bad = format!(
             r#"{{"case_id":"{ov}","protocol":"override","origin":{{"kind":"external"}},"data":{{"judgment":"{pred}","reason":"ok","settledRungIndex":9}}}}"#,
         );
-        tampered.entries.last_mut().unwrap().payload = parse_exact_json(&bad).unwrap();
+        let mut entries = eng.store().read_all().unwrap();
+        entries.last_mut().unwrap().payload = parse_exact_json(&bad).unwrap();
+        let tampered =
+            MemoryTrailStore::from_parts(eng.store().read_spec_artifacts().unwrap(), entries);
         let err = replay_from_store(&tampered, &ValidatorRegistry::new()).unwrap_err();
         assert!(
             matches!(err, ReplayError::ForbiddenInitialField { ref field, .. } if field == "settledRungIndex")

@@ -220,7 +220,7 @@ mod tests {
             }
         }
         let artifacts = eng.store().read_spec_artifacts().unwrap();
-        let forged = MemoryTrailStore { artifacts, entries };
+        let forged = MemoryTrailStore::from_parts(artifacts, entries);
         let err = replay_from_store_with(&forged, &ValidatorRegistry::new(), &mut GreaterThan)
             .unwrap_err();
         assert!(
@@ -233,7 +233,7 @@ mod tests {
         let mut entries = eng.store().read_all().unwrap();
         entries.truncate(keep);
         let artifacts = eng.store().read_spec_artifacts().unwrap();
-        let cut = MemoryTrailStore { artifacts, entries };
+        let cut = MemoryTrailStore::from_parts(artifacts, entries);
         replay_from_store_with(&cut, &ValidatorRegistry::new(), &mut GreaterThan).unwrap_err()
     }
 
@@ -318,7 +318,7 @@ mod tests {
         let mut entries = eng.store().read_all()?;
         edit(&mut entries);
         let artifacts = eng.store().read_spec_artifacts()?;
-        let forged = MemoryTrailStore { artifacts, entries };
+        let forged = MemoryTrailStore::from_parts(artifacts, entries);
         replay_from_store_with(&forged, &ValidatorRegistry::new(), &mut GreaterThan)
     }
 

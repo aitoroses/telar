@@ -41,7 +41,7 @@ mod tests {
     }
 
     fn opened_markers(store: &MemoryTrailStore) -> Vec<(String, bool)> {
-        let entries = store.entries.iter().filter(|e| e.kind == "case-opened");
+        let entries = store.entries().iter().filter(|e| e.kind == "case-opened");
         let marker = |e: &StoredEntry| {
             let ExactJson::Object(payload) = &e.payload else {
                 panic!("a fact payload is an object");
@@ -243,7 +243,9 @@ mod withheld {
     fn delivery_then_withhold_keeps_deadline() {
         let mut eng = sent_denying("s-000002", &["lead", "lead", "writer"], "late");
         let seat_of = |e: &StoredEntry| e.payload.as_object()?.get("seat_id").cloned();
-        let outcomes: Vec<_> = (eng.store().entries.iter())
+        let entries = eng.store().read_all().unwrap();
+        let outcomes: Vec<_> = entries
+            .iter()
             .filter_map(|e| Some((e.kind.as_str(), seat_of(e)?)))
             .collect();
         let seat = |id: &str| ExactJson::String(id.to_owned());
@@ -267,7 +269,8 @@ mod withheld {
     #[test]
     fn answer_withheld_from_its_only_seat_owes_nothing_until_a_later_seat() {
         let mut eng = sent_denying(FIRST, &["lead", "writer"], "ask");
-        let asked = (eng.store().entries.iter()).rfind(|e| e.kind == "message-recorded");
+        let entries = eng.store().read_all().unwrap();
+        let asked = entries.iter().rfind(|e| e.kind == "message-recorded");
         let owed = DebtSubject::Message(FactId::new(&asked.unwrap().id).unwrap());
         let case = CaseId::new("c-000001").unwrap();
         let (first, late) = (

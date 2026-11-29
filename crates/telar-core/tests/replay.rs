@@ -23,20 +23,16 @@ mod tests {
                 stored_at_ms: 100,
             })
             .collect();
-        FakeStore {
-            artifacts,
-            entries: Vec::new(),
-        }
+        FakeStore::from_parts(artifacts, Vec::new())
     }
 
     fn fake_store_push(store: &mut FakeStore, hash: &str, lines: &[&str]) {
+        let mut entries = store.read_all().unwrap();
         for &line in lines {
             let mut p = line.splitn(3, '|');
             let (batch, kind) = (p.next().unwrap(), p.next().unwrap());
             let payload = parse_exact_json(p.next().unwrap()).unwrap();
-            let seq = u64::try_from(store.entries.len())
-                .unwrap()
-                .saturating_add(1);
+            let seq = u64::try_from(entries.len()).unwrap().saturating_add(1);
             let case_id = payload
                 .get("case_id")
                 .and_then(|v| v.as_str())
@@ -46,7 +42,7 @@ mod tests {
                 r#ref: None,
                 method: "test".into(),
             };
-            store.entries.push(StoredEntry {
+            entries.push(StoredEntry {
                 seq: Some(seq),
                 batch_id: batch.into(),
                 id: format!("f-{seq:06}"),
@@ -58,6 +54,7 @@ mod tests {
                 payload,
             });
         }
+        *store = FakeStore::from_parts(store.read_spec_artifacts().unwrap(), entries);
     }
 
     fn run(spec: &InstallationSpec, lines: &[&str]) -> Result<ReplayedWorld, ReplayError> {

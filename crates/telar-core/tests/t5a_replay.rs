@@ -16,6 +16,7 @@ mod tests {
     fn build_store(spec: &InstallationSpec, lines: &[&str]) -> MemoryTrailStore {
         let h = spec.cases().cases_hash().as_str();
         let mut store = MemoryTrailStore::default();
+        let mut entries = Vec::new();
         store
             .put_spec_artifact(
                 spec.cases().cases_hash(),
@@ -32,7 +33,7 @@ mod tests {
                 p.next().unwrap(),
             );
             let seq = u64::try_from(i).unwrap().saturating_add(1);
-            store.entries.push(StoredEntry {
+            entries.push(StoredEntry {
                 seq: Some(seq),
                 batch_id: batch.into(),
                 id: format!("f-{seq:06}"),
@@ -48,7 +49,7 @@ mod tests {
                 payload: parse_exact_json(raw).unwrap(),
             });
         }
-        store
+        MemoryTrailStore::from_parts(store.read_spec_artifacts().unwrap(), entries)
     }
 
     fn run_lines(spec: &InstallationSpec, lines: &[&str]) -> Result<ReplayedWorld, ReplayError> {

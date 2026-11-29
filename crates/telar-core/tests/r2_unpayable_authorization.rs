@@ -4,6 +4,7 @@ include!("common/mod.rs");
 
 mod tests {
     use super::MemoryTrailStore;
+    use super::TrailStore;
     use serde_json::{Value, json};
     use telar_core::case::{CasePhase, DebtSubject, Engine, replay_from_store};
     use telar_core::protocol::{
@@ -74,13 +75,13 @@ mod tests {
         cases_only.as_object_mut().unwrap().remove("roster");
         let pinned = CasesSpec::from_canonical_json(&cases_only.to_string()).unwrap();
         let hash = pinned.cases_hash().as_str().to_owned();
-        MemoryTrailStore {
-            artifacts: vec![StoredSpecArtifact {
+        MemoryTrailStore::from_parts(
+            vec![StoredSpecArtifact {
                 cases_hash: hash.clone(),
                 canonical_json: pinned.canonical_cases_json().to_owned(),
                 stored_at_ms: 1_767_225_600_000,
             }],
-            entries: vec![
+            vec![
                 stored_entry(
                     (1, "b-000001", "f-000001"),
                     (Some("c-000001"), &hash),
@@ -103,14 +104,11 @@ mod tests {
                     }),
                 ),
             ],
-        }
+        )
     }
 
     fn clone_store(store: &MemoryTrailStore) -> MemoryTrailStore {
-        MemoryTrailStore {
-            artifacts: store.artifacts.clone(),
-            entries: store.entries.clone(),
-        }
+        MemoryTrailStore::from_parts(store.artifacts(), store.read_all().unwrap())
     }
 
     fn reopen(store: &MemoryTrailStore, at_ms: i64) -> Engine<MemoryTrailStore, FixedClock> {

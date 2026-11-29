@@ -181,10 +181,7 @@ mod tests {
     }
 
     fn verdict(run: &Run, (label, forged): &Forgery, writes: &BTreeSet<Written>) -> String {
-        let forged_store = MemoryTrailStore {
-            artifacts: run.artifacts.clone(),
-            entries: forged.clone(),
-        };
+        let forged_store = MemoryTrailStore::from_parts(run.artifacts.clone(), forged.clone());
         let validators = ValidatorRegistry::new();
         let outcome = replay_from_store_with(&forged_store, &validators, &mut Judge(None));
         let story = format!(

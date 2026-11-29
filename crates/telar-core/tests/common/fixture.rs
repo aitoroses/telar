@@ -29,8 +29,8 @@ fn fixture_store(raw: &str) -> MemoryTrailStore {
         payload: parse_exact_json(&e["payload"].to_string()).unwrap(),
     };
     let list = |key: &str| v[key].as_array().unwrap().clone();
-    MemoryTrailStore {
-        artifacts: list("artifacts").iter().map(artifact).collect(),
-        entries: list("entries").iter().map(entry).collect(),
-    }
+    MemoryTrailStore::from_parts(
+        list("artifacts").iter().map(artifact).collect(),
+        list("entries").iter().map(entry).collect(),
+    )
 }

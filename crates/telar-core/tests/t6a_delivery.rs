@@ -214,11 +214,10 @@ mod tests {
             matches!(late.entries[1].fact(), Fact::MessageDelivered(d) if d.seat_id() == &late.seat_id)
         );
         replay_from_store(eng.store(), eng.validators()).unwrap();
-        let mut dropped = MemoryTrailStore {
-            artifacts: eng.store().artifacts.clone(),
-            entries: eng.store().entries.clone(),
-        };
-        dropped.entries.pop();
+        let artifacts = eng.store().read_spec_artifacts().unwrap();
+        let mut entries = eng.store().read_all().unwrap();
+        entries.pop();
+        let dropped = MemoryTrailStore::from_parts(artifacts, entries);
         assert!(matches!(
             replay_from_store(&dropped, eng.validators()),
             Err(ReplayError::IncompleteBatchPendingDelivery { .. })
@@ -258,23 +257,20 @@ mod tests {
         assert!(matches!(allowed[2].fact(), Fact::MessageDelivered(_)));
         replay_from_store(eng.store(), eng.validators()).unwrap();
 
-        let mut dropped = MemoryTrailStore {
-            artifacts: eng.store().artifacts.clone(),
-            entries: eng.store().entries.clone(),
-        };
-        dropped.entries.pop();
+        let artifacts = eng.store().read_spec_artifacts().unwrap();
+        let mut entries = eng.store().read_all().unwrap();
+        entries.pop();
+        let dropped = MemoryTrailStore::from_parts(artifacts.clone(), entries);
         assert!(matches!(
             replay_from_store(&dropped, eng.validators()),
             Err(ReplayError::IncompleteBatchPendingDelivery { .. })
         ));
 
-        let mut missing_obs = MemoryTrailStore {
-            artifacts: eng.store().artifacts.clone(),
-            entries: eng.store().entries.clone(),
-        };
-        let last = missing_obs.entries.pop().unwrap();
-        missing_obs.entries.pop();
-        missing_obs.entries.push(last);
+        let mut entries = eng.store().read_all().unwrap();
+        let last = entries.pop().unwrap();
+        entries.pop();
+        entries.push(last);
+        let missing_obs = MemoryTrailStore::from_parts(artifacts, entries);
         assert!(matches!(
             replay_from_store(&missing_obs, eng.validators()),
             Err(ReplayError::InvalidDelivery { .. })
@@ -282,10 +278,7 @@ mod tests {
     }
 
     fn copy_store(store: &MemoryTrailStore) -> MemoryTrailStore {
-        MemoryTrailStore {
-            artifacts: store.artifacts.clone(),
-            entries: store.entries.clone(),
-        }
+        MemoryTrailStore::from_parts(store.artifacts(), store.read_all().unwrap())
     }
 
     #[test]
@@ -299,8 +292,11 @@ mod tests {
             Fact::MessageDelivered(_)
         ));
         replay_from_store(eng.store(), eng.validators()).unwrap();
-        let mut dropped = copy_store(eng.store());
-        dropped.entries.pop();
+        let dropped = copy_store(eng.store());
+        let artifacts = dropped.artifacts();
+        let mut entries = dropped.read_all().unwrap();
+        entries.pop();
+        let dropped = MemoryTrailStore::from_parts(artifacts, entries);
         assert!(matches!(
             replay_from_store(&dropped, eng.validators()),
             Err(ReplayError::IncompleteBatchPendingDelivery { .. })
@@ -310,8 +306,9 @@ mod tests {
     #[test]
     fn a_hooked_case_opened_without_delivery_tracking_is_refused() {
         let Fixture { eng, .. } = setup(HookMode::Send);
-        let mut untracked = copy_store(eng.store());
-        let opened = &mut untracked.entries[0];
+        let untracked = copy_store(eng.store());
+        let mut entries = untracked.read_all().unwrap();
+        let opened = &mut entries[0];
         assert_eq!(opened.kind, "case-opened");
         let ExactJson::Object(payload) = &mut opened.payload else {
             panic!("case-opened payload is an object");
@@ -319,6 +316,7 @@ mod tests {
         for marker in ["tracks_delivery", "send_origin", "blind_case_bound"] {
             assert_eq!(payload.remove(marker), Some(ExactJson::Bool(true)));
         }
+        let untracked = MemoryTrailStore::from_parts(untracked.artifacts(), entries);
         assert!(matches!(
             replay_from_store(&untracked, eng.validators()),
             Err(ReplayError::InvalidDelivery { .. })
@@ -328,12 +326,14 @@ mod tests {
     #[test]
     fn send_origin_without_tracks_delivery_is_refused() {
         let Fixture { eng, .. } = setup(HookMode::Absent);
-        let mut store = copy_store(eng.store());
-        let ExactJson::Object(opened) = &mut store.entries[0].payload else {
+        let store = copy_store(eng.store());
+        let mut entries = store.read_all().unwrap();
+        let ExactJson::Object(opened) = &mut entries[0].payload else {
             panic!("case-opened payload is an object");
         };
         assert_eq!(opened.get("send_origin"), Some(&ExactJson::Bool(true)));
         opened.remove("tracks_delivery");
+        let store = MemoryTrailStore::from_parts(store.artifacts(), entries);
         let Err(ReplayError::UnwrittenOpenMarkers { markers, .. }) =
             replay_from_store(&store, eng.validators())
         else {
@@ -608,15 +608,15 @@ mod origin {
         };
         assert!(origin.take().is_some());
         let digest = InputDigest::from_hook_args(&input.to_hook_args()).unwrap();
-        let mut tampered = store.clone();
-        let mut hooks = tampered
-            .entries
+        let artifacts = store.artifacts();
+        let mut entries = store.read_all().unwrap();
+        let mut hooks = entries
             .iter_mut()
             .filter(|e| e.kind == "extension-observed");
         let obs = payload(hooks.nth(hook).unwrap());
         let digest = parse_exact_json(&json!(digest.as_str()).to_string()).unwrap();
         obs.insert(String::from("input_digest"), digest);
-        tampered
+        MemoryTrailStore::from_parts(artifacts, entries)
     }
 
     fn assert_digest_refused<T>(result: Result<T, String>) {
