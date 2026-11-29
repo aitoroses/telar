@@ -19,7 +19,7 @@ mod tests {
         BoundKey, CaseId, DataMap, ExactJson, FactId, InstallationSpec, MessageKindName,
         NonEmptyString, ProtocolName, RoleName, StoredInstallationSpec, ValidatorRegistry,
     };
-    use telar_core::seat::{SeatBinding, SeatId, SeatRecord};
+    use telar_core::seat::{SeatBinding, SeatId, SeatRecord, ViewKind};
     use telar_core::trail::{BoundResolutionKind, Fact, MessageOrigin, MissActionKind};
     use telar_core::world::{
         GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendOrigin, SendSubject,
@@ -54,6 +54,10 @@ mod tests {
         "late seat caught up",
         "withheld receipt reopened",
     ];
+    const BLIND_REACHED: &[&str] = &[
+        "blind case answered by its case seat",
+        "blind case refused another seat",
+    ];
     const START: i64 = 100;
     const WITHIN: i64 = 10;
     const LATE: i64 = 110;
@@ -68,6 +72,7 @@ mod tests {
         Cos,
         Owner,
         Lead,
+        Reader,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +103,7 @@ mod tests {
     enum Profile {
         Base,
         Acks,
+        Blind,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -143,6 +149,15 @@ mod tests {
         (Who::Cos, &[("reason", "more")]),
         (Who::Owner, &[("_tag", "UserReply"), ("reply", "r")]),
     ];
+    const BLIND_ANSWERS: &[(Who, Payload)] = &[
+        (Who::Cos, &[("_tag", "AskOps"), ("msg", "q")]),
+        (Who::Cos, &[("_tag", "Order"), ("project", "alpha")]),
+        (Who::Owner, &[("_tag", "UserReply"), ("reply", "r")]),
+        (Who::Reader, &[("_tag", "UserReply"), ("reply", "r")]),
+        (Who::Owner, &[("_tag", "Close")]),
+        (Who::Reader, &[("_tag", "Close")]),
+        (Who::Lead, &[("_tag", "Escalate"), ("area", "alpha")]),
+    ];
     type Placed = (usize, Who, Payload);
     const ACK_NESTING: &[Placed] = &[
         (0, Who::Cos, &[("_tag", "Order"), ("project", "alpha")]),
@@ -154,7 +169,7 @@ mod tests {
 
     struct World {
         eng: Eng,
-        seats: [SeatId; 3],
+        seats: Vec<SeatId>,
         now: Rc<Cell<i64>>,
         hooked: Hooked,
         profile: Profile,
@@ -166,6 +181,7 @@ mod tests {
                 Who::Cos => &self.seats[0],
                 Who::Owner => &self.seats[1],
                 Who::Lead => &self.seats[2],
+                Who::Reader => &self.seats[3],
             }
         }
 
@@ -179,7 +195,7 @@ mod tests {
 
         fn ledger_of(&self, trail: &[StoredEntry]) -> Vec<Msg> {
             match self.profile {
-                Profile::Base => Vec::new(),
+                Profile::Base | Profile::Blind => Vec::new(),
                 Profile::Acks => ledger(trail),
             }
         }
@@ -280,10 +296,11 @@ mod tests {
     fn admitted(profile: Profile) -> InstallationSpec {
         static BASE: OnceLock<InstallationSpec> = OnceLock::new();
         static ACKS: OnceLock<InstallationSpec> = OnceLock::new();
-        let cell = if profile == Profile::Base {
-            &BASE
-        } else {
-            &ACKS
+        static BLIND: OnceLock<InstallationSpec> = OnceLock::new();
+        let cell = match profile {
+            Profile::Base => &BASE,
+            Profile::Acks => &ACKS,
+            Profile::Blind => &BLIND,
         };
         cell.get_or_init(|| {
             let mut spec: Value = serde_json::from_str(SPEC).unwrap();
@@ -291,6 +308,9 @@ mod tests {
             if profile == Profile::Acks {
                 ack_spec(&mut spec);
                 follow_spec(&mut spec);
+            }
+            if profile == Profile::Blind {
+                spec["protocols"]["conv"]["roleViews"] = json!({"owner": {"view": "blind"}});
             }
             let stored = StoredInstallationSpec::from_json_str(&spec.to_string());
             stored.unwrap().admit().unwrap()
@@ -313,8 +333,10 @@ mod tests {
         )
         .unwrap();
         let area = payload(&[("area", "alpha")]);
-        eng.open_case(&ProtocolName::new("conv").unwrap(), area)
-            .unwrap();
+        let root = eng.open_case(&ProtocolName::new("conv").unwrap(), area);
+        let reader = SeatBinding::Case {
+            case_id: root.unwrap().case_id,
+        };
         let scope = SeatBinding::Scope {
             scope: NonEmptyString::new("alpha").unwrap(),
         };
@@ -323,7 +345,10 @@ mod tests {
             ("owner", SeatBinding::All),
             ("lead", scope),
         ];
-        let seats = bindings.map(|(r, b)| eng.bind_seat(role(r), b).unwrap().seat_id);
+        let blind = (profile == Profile::Blind).then_some(("owner", reader));
+        let bound = bindings.into_iter().chain(blind);
+        let seats = bound.map(|(r, b)| eng.bind_seat(role(r), b).unwrap().seat_id);
+        let seats = seats.collect();
         World {
             eng,
             seats,
@@ -422,6 +447,7 @@ mod tests {
                 ],
             ),
             Profile::Acks => (ACK_ANSWERS, 1, ack_ops(w)),
+            Profile::Blind => (BLIND_ANSWERS, 1, Vec::new()),
         };
         for i in 0..cases {
             out.extend(answers.iter().map(|(who, p)| Op::Answer(i, *who, p)));
@@ -482,8 +508,13 @@ mod tests {
 
     fn story(path: &[Op]) -> String {
         let mut w = build(&path[..1]);
-        let mut steps = vec![String::from(
-            "open conv area=alpha; seat cos, owner, lead@alpha",
+        let reader = if matches!(path[0], Op::Start(Profile::Blind)) {
+            ", owner@c-000001"
+        } else {
+            ""
+        };
+        let mut steps = vec![format!(
+            "open conv area=alpha; seat cos, owner, lead@alpha{reader}"
         )];
         for op in &path[1..] {
             steps.push(describe(&w, *op));
@@ -1132,8 +1163,47 @@ mod tests {
         }
     }
 
+    fn blind_for(w: &World, case: &CaseId, role: &RoleName) -> bool {
+        let spec = admitted(w.profile);
+        let Some(snap) = w.eng.snapshot(case) else {
+            return false;
+        };
+        let proto = &spec.cases().protocols()[snap.protocol()];
+        let policy = proto
+            .role_views
+            .get(role)
+            .or_else(|| spec.cases().roles().get(role));
+        policy.is_some_and(|p| p.kind() == ViewKind::Blind)
+    }
+
+    fn check_blind(before: &Before, w: &World, after: &[StoredEntry], path: &[Op]) {
+        let seats = w.eng.seats();
+        let mut acts: Vec<(CaseId, SeatId)> = Vec::new();
+        for fact in facts(&after[before.trail.len()..]) {
+            if let Fact::AnswerRecorded {
+                case_id, seat_id, ..
+            } = fact
+            {
+                acts.push((case_id, seat_id));
+            }
+        }
+        for seat in seats.keys() {
+            let owed = w.eng.seat_debts(seat).into_iter();
+            acts.extend(owed.map(|d| (d.case_id().clone(), seat.clone())));
+        }
+        for (case_id, seat_id) in acts {
+            let seat = &seats[&seat_id];
+            let bound = matches!(seat.binding(), SeatBinding::Case { case_id: c } if *c == case_id);
+            if blind_for(w, &case_id, seat.role()) && !bound {
+                let d = format!("{seat_id} answers or owes on {case_id} without a case binding");
+                violated("blind case binds its seats", &d, path);
+            }
+        }
+    }
+
     fn check_call(before: &Before, w: &World, op: Op, res: &Called, path: &[Op]) {
         let after = w.eng.store().read_all().unwrap();
+        check_blind(before, w, &after, path);
         check_hook_origins(w, &after, path);
         check_batch(before, &after, res, path);
         check_bound(before, w, op, res, path);
@@ -1193,9 +1263,15 @@ mod tests {
             .iter()
             .any(|(c, w)| *w == who && before.cases.keys().nth(i) == Some(c));
         let refused = matches!(res, Err(EngineError::BoundReached { .. }));
+        let other = who == Who::Owner && matches!(res, Err(EngineError::SeatNotEligible { .. }));
         [
             (owed && p == HOLD && res.is_ok(), "bound held"),
             (held && refused, "held bound refused"),
+            (
+                who == Who::Reader && res.is_ok(),
+                "blind case answered by its case seat",
+            ),
+            (other, "blind case refused another seat"),
         ]
         .into_iter()
         .filter_map(|(hit, label)| hit.then_some(label))
@@ -1449,5 +1525,16 @@ mod tests {
     fn every_deeper_ack_sequence_keeps_the_engine_promises() {
         let search = explore(Profile::Acks, DEEP);
         assert_reached(&search, ACK_REACHED);
+    }
+
+    #[test]
+    fn every_blind_sequence_keeps_the_engine_promises() {
+        assert_reached(&explore(Profile::Blind, SHALLOW), BLIND_REACHED);
+    }
+
+    #[test]
+    #[ignore = "deep run in release: just formal"]
+    fn every_deeper_blind_sequence_keeps_the_engine_promises() {
+        assert_reached(&explore(Profile::Blind, DEEP), BLIND_REACHED);
     }
 }
