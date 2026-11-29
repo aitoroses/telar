@@ -7,7 +7,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 - `S=.claude/skills/verify/scripts/verify.sh`, run from the repo root. Every recipe calls the helper as `$S`.
 - `$S build` has built the binary at this checkout's `HEAD`.
 - `$S new <label>` printed `doctor: ok` and the `RUN` and `SCRATCH` paths.
-- `SCRATCH` holds `t2-gated-check.scenario.json`, `t2-gated-check.spec.json`, the four `t9a-ack-*.scenario.json` with `t9a-ack.spec.json`, `plugin.scenario.json`, `plugin.sh`, `gate.sh`, `ack-owed.scenario.json` and `invalid.scenario.json`.
+- `SCRATCH` holds `t2-gated-check.scenario.json`, `t2-gated-check.spec.json`, the four `t9a-ack-*.scenario.json` with `t9a-ack.spec.json`, `plugin.scenario.json`, `plugin.sh`, `gate.sh`, `ack-owed.scenario.json` and `invalid.scenario.json`, and `explore/` with the six explore fixtures, each a `<name>.scenario.json` with its `<name>.spec.json`.
 
 ## Driving conventions
 
@@ -35,4 +35,5 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Run scenarios](./scenario-run.md): `telar scenario run`, exit codes 0/1/2, `--allow-unsupported`, `--trail`.
 - [Replay a trail](./scenario-replay.md): `telar scenario replay` on a stored SQLite trail.
 - [Stdio plugins](./stdio-plugins.md): `--plugin/--exec/--arg` hosts that fill namespaced inputs, with a stored trail and replay.
+- [Explore from a scenario](./scenario-explore.md): `telar scenario explore`, the `telar.explore.v1` report, stranded cases, exit codes 0/1/2.
 - [Message acks](./acks.md): read and answer acks, misses, withheld seats, `draft --message`, and corrupted trails refused on both replay paths.

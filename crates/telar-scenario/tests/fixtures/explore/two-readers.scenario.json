@@ -1,0 +1,13 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/two-readers",
+  "title": "The brief reaches two lead seats, and either can read it",
+  "spec": "clock-receipt.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "writer", "as": "w"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l1"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l2"}},
+    {"input": {"kind": "open", "protocol": "work", "data": {}, "as": "c"}},
+    {"input": {"kind": "answer", "case": "$c", "seat": "$w", "payload": {}}}
+  ]
+}

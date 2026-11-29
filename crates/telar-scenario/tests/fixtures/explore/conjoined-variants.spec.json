@@ -1,0 +1,19 @@
+{
+  "format": "telar.spec/1",
+  "name": "conjoined-variants",
+  "governedBy": "ops",
+  "schemas": {
+    "empty": {"kind": "struct", "fields": {}},
+    "pick": {"kind": "union", "tag": "_tag", "variants": {"Again": {"kind": "struct", "fields": {}}, "Finish": {"kind": "struct", "fields": {}}}}
+  },
+  "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
+  "roles": {"lead": {"view": "all"}},
+  "checks": {},
+  "actions": {},
+  "messages": {},
+  "root": "loop",
+  "protocols": {
+    "loop": {"states": ["open", "done"], "start": "open", "final": ["done"], "data": "empty", "children": [], "steps": [{"name": "again", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["lead"], "shape": "pick", "variants": ["Again"]}, {"kind": "answer", "roles": ["lead"], "shape": "pick", "variants": ["Finish"]}], "then": []}]}
+  },
+  "roster": {"seating": {}, "caps": {}, "grants": {}}
+}

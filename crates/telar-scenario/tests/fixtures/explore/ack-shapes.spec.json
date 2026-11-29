@@ -1,0 +1,29 @@
+{
+  "format": "telar.spec/1",
+  "name": "ack-shapes",
+  "governedBy": "ops",
+  "schemas": {"empty": {"kind": "struct", "fields": {}}},
+  "classes": {"ops": {"authorizedRoles": ["writer"], "requires": [], "admitsImpossible": false}},
+  "roles": {"writer": {"view": "all"}, "lead": {"view": "all"}},
+  "checks": {},
+  "actions": {},
+  "messages": {
+    "ask": {"payload": "empty", "template": "confirm", "ack": {"kind": "answer", "shape": "ack", "within": 1000, "onMiss": [{"kind": "redeliver"}]}},
+    "ping": {"payload": "empty", "template": "ping", "ack": {"kind": "answer", "shape": "empty", "within": 1000, "onMiss": [{"kind": "redeliver"}]}}
+  },
+  "root": "work",
+  "protocols": {
+    "work": {
+      "states": ["open", "done"],
+      "start": "open",
+      "final": ["done"],
+      "data": "empty",
+      "children": [],
+      "steps": [{"name": "finish", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["writer"], "shape": "empty"}], "then": [
+        {"kind": "emit-message", "messageKind": "ask", "toRole": "lead", "payloadMap": {}},
+        {"kind": "emit-message", "messageKind": "ping", "toRole": "lead", "payloadMap": {}}
+      ]}]
+    }
+  },
+  "roster": {"seating": {}, "caps": {}, "grants": {}}
+}

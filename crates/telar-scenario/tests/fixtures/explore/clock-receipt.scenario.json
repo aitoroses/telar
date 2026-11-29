@@ -1,0 +1,13 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/clock-receipt",
+  "title": "The lead's seat closes before it reads the brief: only the read deadline keeps the case moving, until the miss",
+  "spec": "clock-receipt.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "writer", "as": "w"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {"input": {"kind": "open", "protocol": "work", "data": {}, "as": "c"}},
+    {"input": {"kind": "answer", "case": "$c", "seat": "$w", "payload": {}}, "bind": {"m1": {"kind": "message", "messageKind": "brief"}}},
+    {"input": {"kind": "close-seat", "seat": "$l"}}
+  ]
+}

@@ -54,6 +54,8 @@ cmd_new() {
     cp "$root"/docs/design/examples/t2-gated-check.scenario.json "$root"/docs/design/examples/t2-gated-check.spec.json "$scratch/"
     cp "$root"/docs/design/examples/t9a-ack*.json "$scratch/"
     cp "$skill"/fixtures/* "$scratch/"
+    mkdir "$scratch/explore"
+    cp "$root"/crates/telar-scenario/tests/fixtures/explore/*.json "$scratch/explore/"
     echo "run dir: $run_dir"
     echo "scratch: $scratch"
 }

@@ -1,0 +1,16 @@
+expect: listed moves are the moves submission takes violated
+bug: a send whose bound is locked or already reached is listed as a move, as message_moves did before (R3 F6)
+
+diff --git a/crates/telar-core/src/case/lib/admission.rs b/crates/telar-core/src/case/lib/admission.rs
+index 3d6cccc..42138bd 100644
+--- a/crates/telar-core/src/case/lib/admission.rs
++++ b/crates/telar-core/src/case/lib/admission.rs
+@@ -191,7 +191,7 @@ fn admit_message(
+     match bound_outcome(rec, proto, &step) {
+         BoundOutcome::Free => Ok(Admission::Step(step.name)),
+         BoundOutcome::FirstHit { .. } => Ok(Admission::BoundLimit(step.name)),
+-        BoundOutcome::Spent { limit } => Err(bound_reached(&step, limit, Vec::new())),
++        BoundOutcome::Spent { .. } => Ok(Admission::Step(step.name)),
+     }
+ }
+ 

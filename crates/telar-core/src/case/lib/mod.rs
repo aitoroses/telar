@@ -1,4 +1,5 @@
 mod acks;
+mod admission;
 mod answer;
 mod computed;
 mod delivery;
@@ -12,6 +13,7 @@ mod reducer;
 mod rule_version;
 mod steps;
 
+pub use self::admission::{Admission, Candidate};
 pub use self::answer::{AdmittedAnswer, answer_instructions, answer_instructions_for_variant};
 pub use self::delivery::AckStatus;
 pub use self::engine::{
@@ -19,7 +21,9 @@ pub use self::engine::{
     SendMessageRequest,
 };
 pub use self::inbox::{SeatDelivery, SeatMessage};
-pub use self::queries::{DebtReason, DebtSubject, OpenDebt, OpenReceipt, ReceiptKind};
+pub use self::queries::{
+    AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,
+};
 
 use self::acks::{apply_ack_missed, apply_miss_open_refused, restage_batch};
 use self::computed::{

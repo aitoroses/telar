@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Drive the real `telar` CLI binary the way a user does and capture proof. Covers `telar --version`, `check scenario`, `scenario run` (with `--trail`, `--allow-unsupported`), `scenario replay`, stdio plugins through `--plugin/--exec/--arg`, and message acks (read, `answer --message`, `draft --message`, ack debts, corrupted-trail replay on both paths). Use to prove a change to telar-cli, telar-scenario, telar-store or the stdio protocol works end to end, not just in unit tests.
+description: Drive the real `telar` CLI binary the way a user does and capture proof. Covers `telar --version`, `check scenario`, `scenario run` (with `--trail`, `--allow-unsupported`), `scenario replay`, `scenario explore` (the `telar.explore.v1` report and stranded cases), stdio plugins through `--plugin/--exec/--arg`, and message acks (read, `answer --message`, `draft --message`, ack debts, corrupted-trail replay on both paths). Use to prove a change to telar-cli, telar-scenario, telar-store or the stdio protocol works end to end, not just in unit tests.
 ---
 
 # Verify telar
@@ -59,6 +59,7 @@ The output contract a drive asserts on:
 | `check scenario <paths>` | `VALID <path>: <id> (<n> steps)` | `INVALID <path>:` then `  <json-path>: <message>`, exit 1 |
 | `scenario run <paths>` | `PASSED <path> (<id>, <n> steps, replay ok)` | `FAILED` or `REPLAY_MISMATCH` or `INVALID`, exit 1. `UNSUPPORTED`, exit 2, or 0 with `--allow-unsupported` |
 | `scenario replay <trail>` | `REPLAY_OK <trail>: <c> cases, <e> entries` | `REPLAY_ERROR <trail>: <reason>`, exit 1 |
+| `scenario explore <scenario> --depth <n>` | the `telar.explore.v1` JSON report with `"violations": []` | the same report with violations on stdout, exit 1. `error: ...` on stderr for bad usage or a seed that does not pass, exit 2 |
 | bad arguments | none | `error: <message>` or `error: usage: ...`, exit 1 |
 
 ## Evidence

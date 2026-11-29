@@ -1,0 +1,15 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/bound-hold",
+  "title": "The lead loops past the bound once, holds, and finishes; a second loop is left open",
+  "spec": "bound-hold.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {"input": {"kind": "open", "protocol": "loop", "data": {}, "as": "c1"}},
+    {"input": {"kind": "answer", "case": "$c1", "seat": "$l", "payload": {"_tag": "Again"}}},
+    {"input": {"kind": "answer", "case": "$c1", "seat": "$l", "payload": {"_tag": "Again"}}, "expect": {"result": {"ok": false, "code": "BOUND_REACHED"}}},
+    {"input": {"kind": "answer", "case": "$c1", "seat": "$l", "payload": {"_tag": "Hold", "rationale": "one more round"}}},
+    {"input": {"kind": "answer", "case": "$c1", "seat": "$l", "payload": {"_tag": "Finish"}}},
+    {"input": {"kind": "open", "protocol": "loop", "data": {}, "as": "c2"}}
+  ]
+}
