@@ -21,10 +21,7 @@ use self::acks::{apply_ack_missed, apply_miss_open_refused, restage_batch};
 use self::computed::{
     BatchEvaluator, RecordedPlugins, Selector, recorded_answers, select_step, verify_check_method,
 };
-use self::delivery::{
-    PendingDelivery, PendingHookObservation, RecordedMessage, apply_delivery_fact,
-    apply_hook_observed,
-};
+use self::delivery::{PendingDelivery, RecordedMessage, apply_delivery_fact, apply_hook_observed};
 use self::effects::PendingEffect;
 use self::engine::NextCounters;
 use self::queries::{compute_case_debts, compute_seat_debts, compute_table_seat_view};
@@ -475,7 +472,7 @@ pub(super) struct CaseTable {
     pub pending_aborts: BTreeMap<CaseId, NonEmptyString>,
     pub pending_child_ended: BTreeMap<CaseId, PendingChildEnd>,
     pub pending_deliveries: VecDeque<PendingDelivery>,
-    pub pending_hook_observation: Option<PendingHookObservation>,
+    pub pending_hook_observation: Option<ExtensionObservation>,
     pub batch_entered: BTreeSet<CaseId>,
     pub batch_touched: BTreeSet<CaseId>,
     pub batch_checks: BTreeMap<CaseId, Vec<Fact>>,
@@ -856,7 +853,7 @@ fn apply_fact_to_table(
         Fact::CaseCancelled { case_id, reason } => {
             apply_case_cancelled(table, spec, case_id, reason.as_str())
         }
-        Fact::ExtensionObserved(obs) => apply_hook_observed(table, spec, obs),
+        Fact::ExtensionObserved(obs) => apply_hook_observed(table, obs),
         Fact::MessageDelivered(_) | Fact::MessageWithheld { .. } => {
             apply_delivery_fact(table, spec, fact)
         }

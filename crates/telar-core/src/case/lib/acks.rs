@@ -1,6 +1,6 @@
 use super::answer::{AdmittedAnswer, check_answer};
 use super::computed::evaluate_step_computed;
-use super::delivery::{AckStatus, RecordedMessage, queue_message_deliveries};
+use super::delivery::{AckStatus, RecordedMessage, checked_hook_verdict, queue_message_deliveries};
 use super::effects::{PendingEffect, admit_child_open_data};
 use super::engine::{
     EngineError, HookGate, NextCounters, StagedBatch, Stager, WorldCheck, check_recipients,
@@ -20,7 +20,7 @@ use crate::protocol::{
 use crate::seat::SeatId;
 use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint, Fact,
-    InputDigest, MessageOrigin, MissActionKind, OpenOrigin, Provenance, StoreError,
+    MessageOrigin, MissActionKind, OpenOrigin, Provenance, StoreError,
 };
 use crate::world::{CheckEvaluator, GateError, SendGate, SendInput, SendVerdict, TimestampMs};
 use std::collections::{BTreeMap, VecDeque};
@@ -224,63 +224,33 @@ pub(super) fn apply_ack_missed(
     Ok(())
 }
 
-pub(super) struct RecordedSendGate(VecDeque<(InputDigest, SendVerdict)>);
+pub(super) struct RecordedSendGate {
+    hook: NamespacedName,
+    recorded: VecDeque<ExtensionObservation>,
+}
 
 impl RecordedSendGate {
-    pub(super) fn from_batch(batch: &[Entry], hook: &NamespacedName) -> Result<Self, ReplayError> {
-        let queue = recorded_hooks(batch).map(|(name, obs)| {
-            recorded_verdict(name, obs, hook).map(|verdict| (obs.input_digest().clone(), verdict))
+    pub(super) fn from_batch(batch: &[Entry], hook: NamespacedName) -> Self {
+        let recorded = batch.iter().filter_map(|entry| {
+            let Fact::ExtensionObserved(obs) = entry.fact() else {
+                return None;
+            };
+            matches!(obs.point(), ExtensionPoint::Hook(_)).then(|| obs.clone())
         });
-        Ok(Self(queue.collect::<Result<_, _>>()?))
+        Self {
+            hook,
+            recorded: recorded.collect(),
+        }
     }
 }
 
 impl SendGate for RecordedSendGate {
     fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
         let failed = |message: String| GateError::Failed { message };
-        let digest = InputDigest::from_hook_args(&input.to_hook_args())
-            .map_err(|err| failed(err.to_string()))?;
-        let (recorded, verdict) = (self.0.pop_front())
+        let obs = (self.recorded.pop_front())
             .ok_or_else(|| failed(String::from("no recorded hook observation left to consume")))?;
-        (recorded == digest).then_some(verdict).ok_or_else(|| {
-            failed(String::from(
-                "hook input digest differs from the recorded one",
-            ))
-        })
+        checked_hook_verdict(&self.hook, &obs, input).map_err(|err| failed(err.to_string()))
     }
-}
-
-fn recorded_hooks(
-    batch: &[Entry],
-) -> impl Iterator<Item = (&NamespacedName, &ExtensionObservation)> {
-    batch.iter().filter_map(|entry| {
-        let Fact::ExtensionObserved(obs) = entry.fact() else {
-            return None;
-        };
-        let ExtensionPoint::Hook(name) = obs.point() else {
-            return None;
-        };
-        Some((name, obs))
-    })
-}
-
-fn recorded_verdict(
-    name: &NamespacedName,
-    obs: &ExtensionObservation,
-    hook: &NamespacedName,
-) -> Result<SendVerdict, ReplayError> {
-    let invalid = |reason: String| ReplayError::InvalidDelivery {
-        case_id: String::new(),
-        reason,
-    };
-    if name != hook {
-        return Err(invalid(format!(
-            "unexpected send hook observation for {name}"
-        )));
-    }
-    let wire = (obs.extensions().and_then(|ext| ext.entries().get(hook)))
-        .ok_or_else(|| invalid(format!("hook observation missing verdict for {hook}")))?;
-    SendVerdict::from_wire_value(wire).map_err(|err| invalid(err.to_string()))
 }
 
 pub(super) fn open_clock_batch(
@@ -858,12 +828,10 @@ fn restage(
     done.map_err(|err| refused(err, kind, &staged.batch_id))
 }
 
-fn recorded_gate(spec: &CasesSpec, batch: &[Entry]) -> Result<Option<HookGate>, ReplayError> {
-    let Some(hook) = spec.hooks().send.clone() else {
-        return Ok(None);
-    };
-    let gate = Box::new(RecordedSendGate::from_batch(batch, &hook)?);
-    Ok(Some(HookGate { hook, gate }))
+fn recorded_gate(spec: &CasesSpec, batch: &[Entry]) -> Option<HookGate> {
+    let hook = spec.hooks().send.clone()?;
+    let gate = Box::new(RecordedSendGate::from_batch(batch, hook.clone()));
+    Some(HookGate { hook, gate })
 }
 
 pub(super) fn restage_batch(
@@ -885,7 +853,7 @@ pub(super) fn restage_batch(
     let Some(spec) = artifacts.get(first.spec_version()) else {
         return Ok(None);
     };
-    let mut gate = recorded_gate(spec, batch)?;
+    let mut gate = recorded_gate(spec, batch);
     let mut staged = StagedBatch {
         batch_id: BatchId::from_counter(counters.batch),
         at: first.at(),
