@@ -9,9 +9,9 @@ use super::schema::{
 };
 use super::spec::{
     AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundKey, CasesSpec, ChildFilter,
-    ChildrenCondition, EffectSpec, EngineManagedFieldPolicy, ManagedFieldSource, MessageDecl,
-    NeedSpec, ProtocolAdmission, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
-    RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
+    ChildrenCondition, ClassDecl, EffectSpec, EngineManagedFieldPolicy, ManagedFieldSource,
+    MessageDecl, NeedSpec, ProtocolAdmission, ProtocolSpec, RecordDataSource, RecordMode,
+    RoleAnswerShapeMap, RosterSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
 };
 use super::template::ParsedTemplate;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -74,6 +74,7 @@ pub(super) fn verify_semantics(
 
 pub(super) fn verify_new_installation_rules(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
     super::admit_acks::verify_new_installation_acks(cases, problems);
+    verify_new_installation_authorizations(cases, problems);
     for (pname, proto) in cases.protocols() {
         for (ri, remedy) in proto.steps.iter().enumerate() {
             let mut found = Vec::new();
@@ -87,6 +88,121 @@ pub(super) fn verify_new_installation_rules(cases: &CasesSpec, problems: &mut Ve
                     SpecProblemKind::SchemaViolation,
                 ))
             }));
+        }
+    }
+}
+
+fn verify_new_installation_authorizations(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
+    for (pname, proto) in cases.protocols() {
+        for (si, step) in proto.steps.iter().enumerate() {
+            let Some(answer_roles) = step_answer_roles(&step.needs) else {
+                continue;
+            };
+            let mut auths = Vec::new();
+            let path = format!("protocols.{pname}.steps[{si}].needs");
+            collect_auth_targets(&step.needs, &path, &mut auths);
+            for (target, npath) in auths {
+                check_step_auth_payable(
+                    cases,
+                    (&step.name, &answer_roles),
+                    (target, &npath),
+                    problems,
+                );
+            }
+        }
+    }
+}
+
+fn check_step_auth_payable(
+    cases: &CasesSpec,
+    (step, answer_roles): (&StepName, &BTreeSet<&RoleName>),
+    (target, npath): (&AuthorizationTarget, &str),
+    problems: &mut Vec<SpecProblem>,
+) {
+    let classes: Vec<(&ClassName, String)> = match target {
+        AuthorizationTarget::Fixed(class) => vec![(class, format!("{npath}.class"))],
+        AuthorizationTarget::FromCaseField {
+            allowed_classes, ..
+        } => allowed_classes
+            .iter()
+            .enumerate()
+            .map(|(i, class)| (class, format!("{npath}.allowedClasses[{i}]")))
+            .collect(),
+    };
+    for (class, cpath) in classes {
+        let Some(decl) = cases.classes().get(class) else {
+            continue;
+        };
+        if !class_payable_by(decl, answer_roles) {
+            problems.push(SpecProblem::new(
+                &cpath,
+                format!(
+                    "{}: step {step} cannot satisfy authorization class {class} from its answer roles",
+                    SpecProblemKind::UnpayableAuthorization.code(),
+                ),
+                SpecProblemKind::UnpayableAuthorization,
+            ));
+        }
+    }
+}
+
+fn class_payable_by(decl: &ClassDecl, answer_roles: &BTreeSet<&RoleName>) -> bool {
+    decl.authorized_roles
+        .iter()
+        .chain(decl.delegated_when_away.iter().map(|d| &d.role))
+        .any(|role| answer_roles.contains(role))
+}
+
+fn step_answer_roles(needs: &[NeedSpec]) -> Option<BTreeSet<&RoleName>> {
+    let mut roles: Option<BTreeSet<&RoleName>> = None;
+    for need in needs {
+        let Some(next) = need_answer_roles(need) else {
+            continue;
+        };
+        roles = Some(match roles {
+            None => next,
+            Some(cur) => cur.intersection(&next).copied().collect(),
+        });
+    }
+    roles
+}
+
+fn need_answer_roles(need: &NeedSpec) -> Option<BTreeSet<&RoleName>> {
+    match need {
+        NeedSpec::Answer { roles, .. } => Some(roles.iter().collect()),
+        NeedSpec::Any { of } => {
+            let mut union = BTreeSet::new();
+            let mut found = false;
+            for sub in of {
+                if let Some(sub_roles) = need_answer_roles(sub) {
+                    found = true;
+                    union.extend(sub_roles);
+                }
+            }
+            found.then_some(union)
+        }
+        NeedSpec::Check { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Children { .. }
+        | NeedSpec::Message { .. }
+        | NeedSpec::BoundReached { .. } => None,
+    }
+}
+
+fn collect_auth_targets<'a>(
+    needs: &'a [NeedSpec],
+    path: &str,
+    out: &mut Vec<(&'a AuthorizationTarget, String)>,
+) {
+    for (ni, need) in needs.iter().enumerate() {
+        match need {
+            NeedSpec::Authorization(target) => out.push((target, format!("{path}[{ni}]"))),
+            NeedSpec::Any { of } => collect_auth_targets(of, &format!("{path}[{ni}].of"), out),
+            NeedSpec::Check { .. }
+            | NeedSpec::Answer { .. }
+            | NeedSpec::Children { .. }
+            | NeedSpec::Message { .. }
+            | NeedSpec::BoundReached { .. } => {}
         }
     }
 }

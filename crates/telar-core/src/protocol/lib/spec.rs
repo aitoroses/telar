@@ -63,6 +63,22 @@ pub enum SpecProblemKind {
     UnboundedCycle,
     InvalidGraph,
     AmbiguousRoleDebtShape,
+    UnpayableAuthorization,
+}
+
+impl SpecProblemKind {
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::InvalidJson => "INVALID_JSON",
+            Self::SchemaViolation => "SCHEMA_VIOLATION",
+            Self::UnknownReference => "UNKNOWN_REFERENCE",
+            Self::UnboundedCycle => "UNBOUNDED_CYCLE",
+            Self::InvalidGraph => "INVALID_GRAPH",
+            Self::AmbiguousRoleDebtShape => "AMBIGUOUS_ROLE_DEBT_SHAPE",
+            Self::UnpayableAuthorization => "UNPAYABLE_AUTHORIZATION",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
