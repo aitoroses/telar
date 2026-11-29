@@ -22,6 +22,7 @@ use crate::seat::{
     seat_eligible_for_case,
 };
 use crate::trail::{AnswerShape, BoundResolution, Fact, MessageOrigin, OpenOrigin};
+use crate::world::TimestampMs;
 use std::collections::BTreeMap;
 
 fn inv_ans(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
@@ -272,7 +273,7 @@ pub(super) fn map_open_data_problem(case_id: &CaseId, err: OpenDataProblem) -> R
 
 pub(super) fn apply_t5a_fact(
     table: &mut CaseTable,
-    spec: &CasesSpec,
+    (spec, at): (&CasesSpec, TimestampMs),
     (fact, fact_id): (&Fact, &FactId),
     validators: &ValidatorRegistry,
 ) -> Result<(), ReplayError> {
@@ -300,7 +301,7 @@ pub(super) fn apply_t5a_fact(
         }
         Fact::AuthorizationRecorded { .. } => apply_auth_recorded(table, spec, fact),
         Fact::MessageRecorded { .. } => {
-            apply_message_recorded(table, spec, fact_id, fact, validators)
+            apply_message_recorded(table, (spec, at), fact_id, fact, validators)
         }
         Fact::BoundLimitReached { .. } => apply_bound_limit(table, spec, fact),
         Fact::BoundResolved { .. } => apply_bound_resolved(table, spec, fact),
@@ -516,7 +517,7 @@ fn apply_auth_recorded(
 
 fn apply_message_recorded(
     table: &mut CaseTable,
-    spec: &CasesSpec,
+    (spec, at): (&CasesSpec, TimestampMs),
     fact_id: &FactId,
     fact: &Fact,
     validators: &ValidatorRegistry,
@@ -549,12 +550,14 @@ fn apply_message_recorded(
     }
     record_message_and_queue_deliveries(
         table,
+        spec,
         MessageMeta {
             fact_id,
             case_id,
             to_role,
             message_kind,
             rendered,
+            at,
         },
     );
     Ok(())
