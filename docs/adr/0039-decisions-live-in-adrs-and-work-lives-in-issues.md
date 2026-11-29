@@ -13,3 +13,5 @@ guidance.
 
 Each ADR records its status. A superseded or amended ADR links to its successor
 under `## Superseded` or `## Amended`. The status check runs locally and in CI.
+For a successor in another repository, verify the ADR and register its
+commit-pinned URL in [the status check](../../scripts/adr-status.awk).

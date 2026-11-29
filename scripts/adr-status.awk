@@ -1,4 +1,5 @@
 BEGIN {
+    external_adrs["https://github.com/aitoroses/telar-guild/blob/f841aaa22f41917b9b58dd793bd6a0a5ff8c1b43/docs/adr/0004-seven-roles-and-the-hubs-four-jobs-go-to-four-places.md"] = 1
     for (arg = 1; arg < ARGC; arg++) {
         name = ARGV[arg]
         sub(/^.*\//, "", name)
@@ -71,12 +72,16 @@ section == "Status" && /[^[:space:]]/ {
 
 section == "Superseded" || section == "Amended" {
     rest = $0
-    while (match(rest, /\]\((\.\/)?[0-9][0-9][0-9][0-9]-[a-z0-9-]+\.md(#[^)]*)?\)/)) {
+    while (match(rest, /\]\(((\.\/)|https:\/\/github\.com\/[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+\/blob\/[0-9a-f]+\/docs\/adr\/)?[0-9][0-9][0-9][0-9]-[a-z0-9-]+\.md(#[^)]*)?\)/)) {
         target = substr(rest, RSTART + 2, RLENGTH - 3)
         rest = substr(rest, RSTART + RLENGTH)
         sub(/^\.\//, "", target)
         sub(/#.*/, "", target)
-        if (!(target in adrs) || adrs[target] == file)
+        if (target in external_adrs)
+            successor = 1
+        else if (target ~ /^https:/)
+            fail("unregistered external successor ADR " target)
+        else if (!(target in adrs) || adrs[target] == file)
             fail("invalid successor ADR " target)
         else
             successor = 1
