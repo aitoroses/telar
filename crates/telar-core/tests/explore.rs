@@ -17,7 +17,8 @@ mod tests {
     };
     use telar_core::protocol::{
         BoundKey, CaseId, DataMap, ExactJson, FactId, InstallationSpec, MessageKindName,
-        NonEmptyString, ProtocolName, RoleName, StoredInstallationSpec, ValidatorRegistry,
+        NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StoredInstallationSpec,
+        ValidatorRegistry,
     };
     use telar_core::seat::{SeatBinding, SeatId, SeatRecord, ViewKind};
     use telar_core::trail::{BoundResolutionKind, Fact, MessageOrigin, MissActionKind};
@@ -1201,8 +1202,90 @@ mod tests {
         }
     }
 
+    const MARKERS: [&str; 4] = [
+        "links_bounds",
+        "tracks_delivery",
+        "send_origin",
+        "blind_case_bound",
+    ];
+    const BITS: [u8; 4] = [1, 2, 4, 8];
+    const WRITERS: [u8; 5] = [0b0000, 0b0001, 0b0011, 0b0111, 0b1111];
+
+    fn marker_bits(entry: &StoredEntry) -> u8 {
+        let ExactJson::Object(payload) = &entry.payload else {
+            return 0;
+        };
+        let on = |(name, _): &(&str, u8)| payload.get(*name) == Some(&ExactJson::Bool(true));
+        let set = MARKERS.into_iter().zip(BITS).filter(on);
+        set.fold(0, |bits, (_, bit)| bits | bit)
+    }
+
+    fn set_markers(entry: &mut StoredEntry, bits: u8) {
+        let ExactJson::Object(payload) = &mut entry.payload else {
+            return;
+        };
+        for (name, bit) in MARKERS.into_iter().zip(BITS) {
+            payload.remove(name);
+            if bits & bit != 0 {
+                payload.insert(name.to_owned(), ExactJson::Bool(true));
+            }
+        }
+    }
+
+    fn written_mask(w: &World, entry: &StoredEntry) -> u8 {
+        let ExactJson::Object(payload) = &entry.payload else {
+            return 0;
+        };
+        let Some(ExactJson::String(name)) = payload.get("protocol") else {
+            return 0;
+        };
+        let spec = admitted(w.profile);
+        let proto = spec
+            .cases()
+            .protocols()
+            .get(&ProtocolName::new(name).unwrap());
+        if proto.is_some_and(ProtocolSpec::links_bounds) {
+            0b1111
+        } else {
+            0b1110
+        }
+    }
+
+    fn one_writer_wrote(opens: &[(u8, u8)]) -> bool {
+        let wrote = |row: &u8| opens.iter().all(|(bits, mask)| row & mask == *bits);
+        WRITERS.iter().any(wrote)
+    }
+
+    fn check_open_markers(before: &Before, w: &World, after: &[StoredEntry], path: &[Op]) {
+        let opened = |i: &usize| after[*i].kind == "case-opened";
+        let at: Vec<usize> = (before.trail.len()..after.len()).filter(opened).collect();
+        let recorded: Vec<(u8, u8)> = at
+            .iter()
+            .map(|i| (marker_bits(&after[*i]), written_mask(w, &after[*i])))
+            .collect();
+        let unwritten = |&(n, bits): &(usize, u8)| {
+            let mut forged = recorded.clone();
+            forged[n].0 = bits;
+            !one_writer_wrote(&forged)
+        };
+        let forgeries = (0..at.len()).flat_map(|n| (0..16).map(move |bits| (n, bits)));
+        for (n, bits) in forgeries.filter(unwritten) {
+            let mut entries = after.to_vec();
+            set_markers(&mut entries[at[n]], bits);
+            let artifacts = w.eng.store().artifacts.clone();
+            let store = TestStore { artifacts, entries };
+            if replay_from_store(&store, w.eng.validators()).is_ok() {
+                let d = format!("replay accepted markers {bits:04b} on entry {}", at[n]);
+                violated("open markers name one writer", &d, path);
+            }
+        }
+    }
+
     fn check_call(before: &Before, w: &World, op: Op, res: &Called, path: &[Op]) {
         let after = w.eng.store().read_all().unwrap();
+        if w.profile != Profile::Base {
+            check_open_markers(before, w, &after, path);
+        }
         check_blind(before, w, &after, path);
         check_hook_origins(w, &after, path);
         check_batch(before, &after, res, path);
