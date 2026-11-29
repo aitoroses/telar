@@ -1,4 +1,3 @@
-import type { Guide } from "./guide.js";
 import type {
   AckDef,
   AnyAction,
@@ -93,7 +92,6 @@ export interface InstallationInput {
   readonly checks?: readonly AnyCheck[] | undefined;
   readonly actions?: readonly AnyAction[] | undefined;
   readonly messages?: readonly AnyMessageKind[] | undefined;
-  readonly schemas?: readonly AnyContract[] | undefined;
   readonly roster: RosterInput;
   readonly hooks?: HooksDecl | undefined;
 }
@@ -110,7 +108,6 @@ export interface Installation {
   readonly checks: readonly AnyCheck[];
   readonly actions: readonly AnyAction[];
   readonly messages: readonly AnyMessageKind[];
-  readonly schemas: readonly AnyContract[];
   readonly roster: RosterInput;
   readonly hooks?: HooksDecl;
 }
@@ -128,7 +125,6 @@ export function installation(def: InstallationInput): Installation {
     checks: Object.freeze([...(def.checks ?? [])]),
     actions: Object.freeze([...(def.actions ?? [])]),
     messages: Object.freeze([...(def.messages ?? [])]),
-    schemas: Object.freeze([...(def.schemas ?? [])]),
     roster: def.roster,
     ...(def.hooks !== undefined ? { hooks: def.hooks } : {}),
   });
@@ -563,15 +559,6 @@ function registerMessage(ctx: CompileCtx, m: AnyMessageKind, path: string): stri
   return m.name;
 }
 
-function checkGuideHoles(g: Guide | undefined, fields: ReadonlySet<string>, path: string): void {
-  if (g === undefined) return;
-  for (const hole of g.holes) {
-    if (!fields.has(hole.name)) {
-      fail(path, `guide hole ${JSON.stringify(hole.name)} is not a declared protocol field`);
-    }
-  }
-}
-
 function lowerArgMap(map: Rec<unknown>, path: string): Record<string, ArgValue> {
   const out: Record<string, ArgValue> = {};
   for (const [k, v] of Object.entries(map)) {
@@ -774,7 +761,6 @@ interface LoweredProtocolData {
   readonly dataName: string;
   readonly openDataName?: string;
   readonly engineManagedFields?: Rec<EngineManagedFieldPolicy>;
-  readonly fieldNames: ReadonlySet<string>;
 }
 
 function isContract(value: ProtocolDataInput): value is AnyContract {
@@ -835,9 +821,8 @@ function lowerProtocolFieldMap(
   }
 
   registerSchema(ctx, dataName, { kind: "struct", fields: dataFields }, `schemas.${dataName}`);
-  const fieldNames = new Set(Object.keys(dataFields));
   if (!hasEngine) {
-    return { dataName, fieldNames };
+    return { dataName };
   }
   registerSchema(
     ctx,
@@ -845,7 +830,7 @@ function lowerProtocolFieldMap(
     { kind: "struct", fields: openFields },
     `schemas.${openDataName}`,
   );
-  return { dataName, openDataName, engineManagedFields: engineManaged, fieldNames };
+  return { dataName, openDataName, engineManagedFields: engineManaged };
 }
 
 function lowerProtocolData(ctx: CompileCtx, p: AnyProtocol): LoweredProtocolData {
@@ -855,12 +840,7 @@ function lowerProtocolData(ctx: CompileCtx, p: AnyProtocol): LoweredProtocolData
   }
   if (isContract(p.data)) {
     const dataName = lowerContract(ctx, p.data, `protocols.${p.name}.data`);
-    const schema = ctx.schemas[dataName];
-    const fieldNames =
-      schema !== undefined && schema.kind === "struct"
-        ? new Set(Object.keys(schema.fields))
-        : new Set<string>();
-    return { dataName, fieldNames };
+    return { dataName };
   }
   return lowerProtocolFieldMap(
     ctx,
@@ -891,7 +871,6 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
   }
 
   const data = lowerProtocolData(ctx, p);
-  checkGuideHoles(p.guide, data.fieldNames, `${ppath}.guide`);
 
   const roleViews: Record<string, ViewPolicyDecl> = {};
   for (const rv of p.roleViews) {
@@ -935,7 +914,6 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
     seenSteps.add(s.name);
     if (!stateSet.has(s.from)) fail(`${spath}.from`, `unknown state ${JSON.stringify(s.from)}`);
     if (!stateSet.has(s.to)) fail(`${spath}.to`, `unknown state ${JSON.stringify(s.to)}`);
-    checkGuideHoles(s.guide, data.fieldNames, `${spath}.guide`);
 
     const needs = s.needs.map((n, ni) => lowerNeed(ctx, n, `${spath}.needs[${String(ni)}]`));
     const thenEffects = s.then.map((e, ei) => {
@@ -1136,7 +1114,6 @@ export function compile(inst: Installation): TelarSpecV1 {
     };
   }
 
-  for (const s of inst.schemas) lowerContract(ctx, s, `schemas.${s.name}`);
   for (const c of inst.checks) registerCheck(ctx, c, `checks.${c.id}`);
   for (const a of inst.actions) registerAction(ctx, a, `actions.${a.id}`);
   for (const m of inst.messages) registerMessage(ctx, m, `messages.${m.name}`);

@@ -1,7 +1,11 @@
-import type { GuideRef } from "./schema.js";
 import type { FieldRef } from "./values.js";
 
-export type Guide = GuideRef;
+export interface Guide {
+  readonly kind: "guide";
+  readonly text: readonly string[];
+  readonly holes: readonly FieldRef[];
+  readonly template: string;
+}
 
 export function guide(text: TemplateStringsArray, ...holes: readonly FieldRef[]): Guide {
   const parts: string[] = [];

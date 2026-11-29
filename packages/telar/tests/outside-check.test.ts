@@ -76,14 +76,17 @@ writeFileSync(${JSON.stringify(join(consumerDir, "package.json"))}, JSON.stringi
       writeFileSync(
         join(consumerDir, "spec.ts"),
         `import {
+  ack,
   answer,
   authorize,
   compile,
   contract,
   defineClass,
+  emit,
   fields,
   guide,
   installation,
+  message,
   protocol,
   role,
   step,
@@ -94,6 +97,12 @@ const nonEmpty = t.string({ nonEmpty: true });
 const owner = role("owner", { view: "all" });
 const gov = defineClass("gov", { authorized: [owner] });
 const reply = contract("reply", t.union({ Done: { summary: nonEmpty } }));
+const noticePayload = contract("notice-payload", { title: nonEmpty });
+const notice = message("done-notice", {
+  payload: noticePayload,
+  template: (p) => guide\`Finished \${p.title}\`,
+  ack: ack.none(),
+});
 const taskFields = fields({ title: nonEmpty });
 
 const task = protocol("task", {
@@ -106,7 +115,7 @@ const task = protocol("task", {
       from: "open",
       to: "done",
       needs: [answer(owner, reply, ["Done"]), authorize(gov)],
-      guide: guide\`Finish \${taskFields.title}\`,
+      then: [emit(notice, { to: owner, payload: { title: taskFields.title } })],
     }),
   ],
 });

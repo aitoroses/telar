@@ -20,7 +20,6 @@ export interface Role<Name extends string = string, Labels extends SeatLabelsDef
   readonly view: ViewKind;
   readonly includePredecessor?: boolean;
   readonly seatLabels?: Labels;
-  readonly guide?: Guide;
 }
 
 export type AnyRole = Role;
@@ -44,7 +43,6 @@ export interface AuthClass<Name extends string = string> {
   readonly delegatedWhenAway?: readonly DelegationInput[];
   readonly requires: readonly AnyCheck[];
   readonly admitsImpossible: boolean;
-  readonly guide?: Guide;
 }
 
 export type AnyAuthClass = AuthClass;
@@ -178,7 +176,6 @@ export function role<const Name extends string, const Labels extends SeatLabelsD
     readonly view: ViewKind;
     readonly includePredecessor?: boolean | undefined;
     readonly seatLabels?: Labels | undefined;
-    readonly guide?: Guide | undefined;
   },
 ): Role<Name, Labels> {
   return Object.freeze({
@@ -187,7 +184,6 @@ export function role<const Name extends string, const Labels extends SeatLabelsD
     view: def.view,
     ...(def.includePredecessor !== undefined ? { includePredecessor: def.includePredecessor } : {}),
     ...(def.seatLabels !== undefined ? { seatLabels: def.seatLabels } : {}),
-    ...(def.guide !== undefined ? { guide: def.guide } : {}),
   });
 }
 
@@ -218,7 +214,6 @@ export function defineClass<const Name extends string>(
     readonly delegatedWhenAway?: readonly DelegationInput[] | undefined;
     readonly requires?: readonly AnyCheck[] | undefined;
     readonly admitsImpossible?: boolean | undefined;
-    readonly guide?: Guide | undefined;
   },
 ): AuthClass<Name> {
   return Object.freeze({
@@ -230,7 +225,6 @@ export function defineClass<const Name extends string>(
       : {}),
     requires: Object.freeze([...(def.requires ?? [])]),
     admitsImpossible: def.admitsImpossible ?? false,
-    ...(def.guide !== undefined ? { guide: def.guide } : {}),
   });
 }
 

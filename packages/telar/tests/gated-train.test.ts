@@ -9,7 +9,6 @@ import {
   contract,
   defineClass,
   fields,
-  guide,
   installation,
   protocol,
   role,
@@ -63,7 +62,6 @@ export function gatedTrainSpec() {
         to: "published",
         needs: [answer(user, releaseDecision, ["Publish"]), authorize(usersYes)],
         then: [publish({ version: releaseData.version })],
-        guide: guide`Publish ${releaseData.version}?`,
       }),
       step("hold", {
         from: "green",

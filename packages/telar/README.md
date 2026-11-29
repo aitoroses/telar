@@ -241,7 +241,6 @@ const work = protocol("work", {
       from: "open",
       to: "done",
       needs: [answer(lead, answerShape, ["Close"])],
-      guide: guide`Close work in ${caseData.area}.`,
     }),
   ],
 });

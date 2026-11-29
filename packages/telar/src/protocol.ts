@@ -1,4 +1,3 @@
-import type { Guide } from "./guide.js";
 import type {
   AckDef,
   AnyAuthClass,
@@ -102,7 +101,6 @@ export interface Step<
   readonly then: readonly Effect[];
   readonly bound?: StepBoundInput;
   readonly optional?: true;
-  readonly guide?: Guide;
 }
 
 export type AnyStep = Step;
@@ -148,7 +146,6 @@ export interface Protocol<
   readonly children: readonly ProtocolTarget[];
   readonly acks: readonly ProtocolAckOverride[];
   readonly steps: NonEmpty<AnyStep>;
-  readonly guide?: Guide;
 }
 
 export type AnyProtocol = Protocol;
@@ -366,7 +363,6 @@ export function step<const Name extends string, const From extends string, const
     readonly then?: readonly Effect[] | undefined;
     readonly bound?: StepBoundInput | undefined;
     readonly optional?: true | undefined;
-    readonly guide?: Guide | undefined;
   },
 ): Step<Name, From, To> {
   return Object.freeze({
@@ -378,7 +374,6 @@ export function step<const Name extends string, const From extends string, const
     [THEN]: Object.freeze([...(def.then ?? [])]),
     ...(def.bound !== undefined ? { bound: def.bound } : {}),
     ...(def.optional !== undefined ? { optional: def.optional } : {}),
-    ...(def.guide !== undefined ? { guide: def.guide } : {}),
   });
 }
 
@@ -421,7 +416,6 @@ export function protocol<
     readonly children?: readonly ProtocolTarget[] | undefined;
     readonly acks?: readonly ProtocolAckOverride[] | undefined;
     readonly steps: NonEmpty<Step<string, NoInfer<S>, NoInfer<S>>>;
-    readonly guide?: Guide | undefined;
   },
 ): Protocol<Name, S, F> {
   const [s0, s1, ...sRest] = def.states;
@@ -449,6 +443,5 @@ export function protocol<
     children: Object.freeze([...(def.children ?? [])]),
     acks: Object.freeze([...(def.acks ?? [])]),
     steps: freezeNonEmpty<AnyStep>(def.steps),
-    ...(def.guide !== undefined ? { guide: def.guide } : {}),
   });
 }

@@ -89,7 +89,6 @@ describe("tsrs compile-time type safety", () => {
         publish({ repo: caseFields.repo, head: caseFields.head }),
       ],
       bound: bound({ max: 2, onLimit: user }),
-      guide: guide`Approve ${caseFields.repo}`,
     });
 
     const p = protocol("work", {

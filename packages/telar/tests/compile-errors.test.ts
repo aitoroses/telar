@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   SpecCompileError,
   ack,
+  answer,
   bound,
   compile,
   contract,
@@ -65,19 +66,17 @@ describe("compile() structural validation", () => {
   it("rejects conflicting schemas with the same name", () => {
     const s1 = contract("dup", { a: nonEmpty });
     const s2 = contract("dup", { b: nonEmpty });
-    expect(() => compile(minimalInst({ schemas: [s1, s2] }))).toThrow(/conflicting schema/);
-  });
-
-  it("rejects a guide hole that does not exist in protocol data", () => {
-    const missing = field<string>("doesNotExist");
     const p = protocol("root", {
-      states: ["open", "done"],
+      states: ["open", "mid", "done"],
       start: "open",
       final: ["done"],
       data: baseData,
-      steps: [step("close", { from: "open", to: "done", guide: guide`Missing ${missing}` })],
+      steps: [
+        step("one", { from: "open", to: "mid", needs: [answer(user, s1)] }),
+        step("two", { from: "mid", to: "done", needs: [answer(user, s2)] }),
+      ],
     });
-    expect(() => compile(minimalInst({ root: p, protocols: [p] }))).toThrow(/guide hole/);
+    expect(() => compile(minimalInst({ root: p, protocols: [p] }))).toThrow(/conflicting schema/);
   });
 
   it("rejects a message template referencing an unknown payload field", () => {

@@ -6,13 +6,6 @@ declare const variantSymbol: unique symbol;
 
 export type Brand<T, B extends string> = T & { readonly [brandSymbol]: B };
 
-export interface GuideRef {
-  readonly kind: "guide";
-  readonly text: readonly string[];
-  readonly holes: readonly { readonly kind: "field"; readonly name: string }[];
-  readonly template: string;
-}
-
 export interface TypedFieldHandle<Name extends string = string, T = unknown> {
   readonly kind: "field";
   readonly name: Name;
@@ -109,7 +102,6 @@ export interface AnyContract {
   readonly kind: "contract";
   readonly name: string;
   readonly schema: AnyTypeDef;
-  readonly guide?: GuideRef;
   readonly [phantomType]?: unknown;
   readonly [variantSymbol]?: unknown;
 }
@@ -250,7 +242,6 @@ export interface Contract<
   readonly kind: "contract";
   readonly name: Name;
   readonly schema: S;
-  readonly guide?: GuideRef;
   readonly [phantomType]?: T;
   readonly [variantSymbol]?: V;
 }
@@ -579,24 +570,22 @@ type VariantOfTypeDef<S> =
 export function contract<const Name extends string, F extends FieldSchemaMap>(
   name: Name,
   fields: F,
-  opts?: StructOpts & { readonly guide?: GuideRef | undefined },
+  opts?: StructOpts,
 ): StructContract<Name, F>;
 export function contract<const Name extends string, S extends AnyTypeDef>(
   name: Name,
   schema: S,
-  opts?: { readonly guide?: GuideRef | undefined },
 ): Contract<Name, S, ValueOf<S>, VariantOfTypeDef<S>>;
 export function contract(
   name: string,
   shape: FieldSchemaMap | AnyTypeDef,
-  opts?: StructOpts & { readonly guide?: GuideRef | undefined },
+  opts?: StructOpts,
 ): AnyContract {
   if (isAnyTypeDef(shape)) {
     return Object.freeze({
       kind: "contract",
       name,
       schema: shape,
-      ...(opts?.guide !== undefined ? { guide: opts.guide } : {}),
     });
   }
   const struct = makeStructType(shape, opts);
@@ -613,6 +602,5 @@ export function contract(
       }
       return handle;
     },
-    ...(opts?.guide !== undefined ? { guide: opts.guide } : {}),
   });
 }
