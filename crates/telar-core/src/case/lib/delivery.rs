@@ -1,5 +1,7 @@
 use super::{CasePhase, CaseTable, DeliveryRule, ReplayError};
-use crate::protocol::{AckDecl, CaseId, CasesSpec, ExactJson, FactId, MessageKindName, RoleName};
+use crate::protocol::{
+    AckDecl, CaseId, CasesSpec, ExactJson, FactId, MessageKindName, NamespacedName, RoleName,
+};
 use crate::seat::{SeatId, seat_eligible_for_case};
 use crate::trail::{Attempt, ExtensionObservation, ExtensionPoint, Fact, InputDigest};
 use crate::world::{CaseSummary, SeatSummary, SendInput, SendSubject, SendVerdict, TimestampMs};
@@ -32,12 +34,6 @@ pub(in crate::case) struct PendingDelivery {
     pub message: FactId,
     pub seat_id: SeatId,
     pub attempt: Attempt,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::case) struct PendingHookObservation {
-    pub input_digest: InputDigest,
-    pub verdict: SendVerdict,
 }
 
 fn inv_del(case_id: &str, reason: impl Into<String>) -> ReplayError {
@@ -221,22 +217,34 @@ pub(super) fn apply_hook_observed(
     if table.pending_hook_observation.is_some() {
         return Err(inv_del("", "duplicate unconsumed send hook observation"));
     }
-    let verdict_val = obs
-        .extensions()
-        .and_then(|ext| ext.entries().get(hook_name))
-        .ok_or_else(|| {
-            inv_del(
-                "",
-                format!("hook observation missing verdict for {hook_name}"),
-            )
-        })?;
-    let verdict =
-        SendVerdict::from_wire_value(verdict_val).map_err(|err| inv_del("", err.to_string()))?;
-    table.pending_hook_observation = Some(PendingHookObservation {
-        input_digest: obs.input_digest().clone(),
-        verdict,
-    });
+    table.pending_hook_observation = Some(obs.clone());
     Ok(())
+}
+
+pub(super) fn checked_hook_verdict(
+    hook: &NamespacedName,
+    obs: &ExtensionObservation,
+    input: &SendInput,
+) -> Result<SendVerdict, ReplayError> {
+    let refuse = |reason: String| inv_del(input.case.id.as_str(), reason);
+    let ExtensionPoint::Hook(name) = obs.point() else {
+        return Err(refuse(String::from("not a send hook observation")));
+    };
+    if name != hook {
+        return Err(refuse(format!(
+            "unexpected send hook observation for {name}"
+        )));
+    }
+    let digest = InputDigest::from_hook_args(&input.to_hook_args())
+        .map_err(|err| refuse(err.to_string()))?;
+    if obs.input_digest() != &digest {
+        return Err(refuse(String::from(
+            "hook input digest differs from the recorded one",
+        )));
+    }
+    let wire = (obs.extensions().and_then(|ext| ext.entries().get(hook)))
+        .ok_or_else(|| refuse(format!("hook observation missing verdict for {hook}")))?;
+    SendVerdict::from_wire_value(wire).map_err(|err| refuse(err.to_string()))
 }
 
 type DeliveryParts<'a> = (&'a CaseId, &'a FactId, &'a SeatId, Attempt, SendVerdict);
@@ -338,7 +346,7 @@ fn verify_hook_match(
     actual_verdict: &SendVerdict,
 ) -> Result<(), ReplayError> {
     let cid = pending.case_id.as_str();
-    if spec.hooks().send.is_none() {
+    let Some(hook) = spec.hooks().send.as_ref() else {
         if table.pending_hook_observation.is_some() {
             return Err(inv_del(cid, "hook observation present without hooks.send"));
         }
@@ -346,19 +354,14 @@ fn verify_hook_match(
             return Err(inv_del(cid, "message-withheld requires hooks.send"));
         }
         return Ok(());
-    }
+    };
     let obs = table
         .pending_hook_observation
         .take()
         .ok_or_else(|| inv_del(cid, "delivery fact missing preceding send hook observation"))?;
     let input = build_message_send_input(table, pending)
         .ok_or_else(|| inv_del(cid, "cannot build send input for delivery"))?;
-    let expected_digest = InputDigest::from_hook_args(&input.to_hook_args())
-        .map_err(|err| inv_del(cid, err.to_string()))?;
-    if obs.input_digest != expected_digest {
-        return Err(inv_del(cid, "send hook input_digest mismatch"));
-    }
-    if &obs.verdict != actual_verdict {
+    if &checked_hook_verdict(hook, &obs, &input)? != actual_verdict {
         return Err(inv_del(
             cid,
             "delivery fact disagrees with send hook verdict",
