@@ -832,7 +832,7 @@ mod tests {
             if usize::try_from(*attempt) != Ok(n.saturating_add(1)) {
                 return Some("an attempt ran twice or out of order");
             }
-            if reopened < *at {
+            if reopened <= *at {
                 base = base.max(reopened);
             }
             if *at <= base.saturating_add(WITHIN) {
