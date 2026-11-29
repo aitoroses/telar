@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Drive the real `telar` CLI binary the way a user does and capture proof. Covers `telar --version`, `check scenario`, `scenario run` (with `--trail`, `--allow-unsupported`), `scenario replay`, stdio plugins through `--plugin/--exec/--arg`, and message acks (read, `answer --message`, `draft --message`, ack debts, corrupted-trail replay on both paths). Use to prove a change to telar-cli, telar-scenario, telar-store or the stdio protocol works end to end, not just in unit tests.
+description: Drive the real `telar` CLI binary the way a user does and capture proof. Covers `telar --version`, `apply` on a live trail (with `--spec`, stdin and concurrent writers), `check scenario`, `scenario run` (with `--trail`, `--allow-unsupported`), `scenario replay`, stdio plugins through `--plugin/--exec/--arg`, and message acks (read, `answer --message`, `draft --message`, ack debts, corrupted-trail replay on both paths). Use to prove a change to telar-cli, telar-scenario, telar-store or the stdio protocol works end to end, not just in unit tests.
 ---
 
 # Verify telar
