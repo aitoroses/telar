@@ -288,8 +288,7 @@ mod tests {
         "child-ended|c-1|{\"parent_case_id\":\"c-1\",\"child_case_id\":\"c-2\",\"protocol\":\"release\",\"outcome\":\"cancelled\"}\n",
     );
 
-    #[test]
-    fn t5a_all_fact_variants_round_trip_and_bound_parity() {
+    fn sqlite_round_trip(lines: &str) -> Vec<Entry> {
         let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
         let mut store = SqliteTrailStore::open_in_memory().unwrap();
         let hash = spec.cases().cases_hash();
@@ -301,7 +300,7 @@ mod tests {
             )
             .unwrap();
         let hash = hash.as_str();
-        let checked: Vec<Entry> = T5A_TRAIL_LINES
+        let checked: Vec<Entry> = lines
             .lines()
             .enumerate()
             .map(|(i, line)| {
@@ -324,7 +323,29 @@ mod tests {
         for (orig, raw) in checked.iter().zip(reloaded) {
             assert_eq!(raw.check().unwrap().fact(), orig.fact());
         }
+        checked
+    }
+
+    #[test]
+    fn t5a_all_fact_variants_round_trip_and_bound_parity() {
+        let checked = sqlite_round_trip(T5A_TRAIL_LINES);
         let mut bad = checked[5].to_stored();
+        bad.case_id = Some("c-1".into());
+        assert_eq!(bad.check().unwrap_err(), TrailError::CaseIdMismatch);
+    }
+
+    const T9A_TRAIL_LINES: &str = concat!(
+        "clock-advanced|-|{\"at_ms\":500}\n",
+        "message-read|c-1|{\"case_id\":\"c-1\",\"message\":\"f-000002\",\"seat_id\":\"s-1\"}\n",
+        "message-acked|c-1|{\"case_id\":\"c-1\",\"message\":\"f-000002\",\"seat_id\":\"s-1\",\"role\":\"lead\",\"payload\":{\"_tag\":\"Cannot\",\"reason\":\"busy\"}}\n",
+        "ack-missed|c-1|{\"case_id\":\"c-1\",\"message\":\"f-000002\",\"attempt\":2,\"action\":\"open\"}\n",
+        "case-opened|c-3|{\"case_id\":\"c-3\",\"protocol\":\"release\",\"for_role\":\"lead\",\"origin\":{\"kind\":\"ack-missed\",\"message\":\"f-000002\",\"attempt\":2},\"data\":{\"version\":\"3\"}}\n",
+    );
+
+    #[test]
+    fn t9a_ack_facts_round_trip_through_sqlite() {
+        let checked = sqlite_round_trip(T9A_TRAIL_LINES);
+        let mut bad = checked[0].to_stored();
         bad.case_id = Some("c-1".into());
         assert_eq!(bad.check().unwrap_err(), TrailError::CaseIdMismatch);
     }

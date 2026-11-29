@@ -317,6 +317,8 @@ pub enum ReplayError {
     },
     #[error("duplicate extension observation for step {step_index}")]
     DuplicateExtensionObservation { step_index: u64 },
+    #[error("unjustified {kind}: {reason}")]
+    UnjustifiedAckFact { kind: String, reason: String },
     #[error("invalid delivery on {case_id}: {reason}")]
     InvalidDelivery { case_id: String, reason: String },
     #[error("batch {batch_id} ended with pending message delivery on {case_id}")]
@@ -740,6 +742,13 @@ pub(super) fn apply_entry_to_table(
     Ok(())
 }
 
+pub(super) fn unjustified_ack_fact(fact: &Fact) -> ReplayError {
+    ReplayError::UnjustifiedAckFact {
+        kind: fact.kind_str().to_owned(),
+        reason: String::from("this engine does not record acks or deadlines"),
+    }
+}
+
 fn apply_fact_to_table(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
@@ -763,18 +772,16 @@ fn apply_fact_to_table(
             from,
             to,
             visit,
-        } => apply_step_taken_t5a(
-            table,
-            spec,
-            case_id,
-            &StepMove {
+        } => {
+            let visit = *visit;
+            let mv = StepMove {
                 step,
                 from,
                 to,
-                visit: *visit,
-            },
-            seams,
-        ),
+                visit,
+            };
+            apply_step_taken_t5a(table, spec, case_id, &mv, seams)
+        }
         Fact::CaseClosed { case_id, state } => apply_case_closed(table, spec, case_id, state),
         Fact::CaseCancelled { case_id, reason } => {
             apply_case_cancelled(table, spec, case_id, reason.as_str())
@@ -783,6 +790,10 @@ fn apply_fact_to_table(
         Fact::MessageDelivered(_) | Fact::MessageWithheld { .. } => {
             apply_delivery_fact(table, spec, fact)
         }
+        Fact::ClockAdvanced { .. }
+        | Fact::MessageRead { .. }
+        | Fact::MessageAcked { .. }
+        | Fact::AckMissed { .. } => Err(unjustified_ack_fact(fact)),
         Fact::SeatBound { .. }
         | Fact::SeatClosed { .. }
         | Fact::RoleAvailabilityChanged { .. }

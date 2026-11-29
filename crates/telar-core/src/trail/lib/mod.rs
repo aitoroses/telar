@@ -1,12 +1,15 @@
+mod acks;
 mod codec;
 mod extension;
 mod method;
 
+pub use self::acks::MissActionKind;
 pub use self::extension::{
     ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, InputDigest, StepIndex,
 };
 pub use crate::protocol::FactId;
 
+use self::acks::{parse_ack_fact, write_ack_fields};
 use self::codec::{
     encode_open_origin, parse_bound_resolution, parse_open_origin, parse_t5a_fact, write_t5a_fields,
 };
@@ -14,9 +17,9 @@ use self::extension::{parse_extension_observed, write_extension_observed};
 pub use self::method::CheckMethod;
 use self::method::{parse_method, write_method};
 use crate::protocol::{
-    BoundKey, BoundLimit, CaseId, CasesHash, CheckId, ClassName, DataMap, ExactJson, JsonInteger,
-    JsonNumber, MessageKindName, NonEmptyString, ProtocolName, RecordMode, RoleName, SchemaName,
-    StateName, StepName, sha256_hex,
+    AckDecl, BoundKey, BoundLimit, CaseId, CasesHash, CheckId, ClassName, DataMap, ExactJson,
+    JsonInteger, JsonNumber, MessageKindName, NonEmptyString, ProtocolName, RecordMode, RoleName,
+    SchemaName, StateName, StepName, sha256_hex,
 };
 use crate::seat::{SeatBinding, SeatId, SeatLabels};
 use crate::world::{SendVerdict, TimestampMs};
@@ -363,6 +366,10 @@ pub enum OpenOrigin {
         parent_case_id: CaseId,
         parent_step: StepName,
     },
+    AckMissed {
+        message: FactId,
+        attempt: Attempt,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -433,6 +440,7 @@ impl ChildEndOutcome {
 enum AnswerShapeKind {
     Schema(SchemaName),
     BoundResolution,
+    Ack,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,9 +448,14 @@ pub struct AnswerShape(AnswerShapeKind);
 
 impl AnswerShape {
     pub const BOUND_RESOLUTION_STR: &'static str = "bound-resolution";
+    pub const ACK_STR: &'static str = AckDecl::BUILTIN_SHAPE;
     #[must_use]
     pub const fn bound_resolution() -> Self {
         Self(AnswerShapeKind::BoundResolution)
+    }
+    #[must_use]
+    pub const fn ack() -> Self {
+        Self(AnswerShapeKind::Ack)
     }
     pub fn schema(name: SchemaName) -> Result<Self, TrailError> {
         if name.as_str() == Self::BOUND_RESOLUTION_STR {
@@ -451,11 +464,20 @@ impl AnswerShape {
                 "schema name \"bound-resolution\" is reserved",
             ));
         }
+        if name.as_str() == Self::ACK_STR {
+            return Err(malformed(
+                "answer-recorded",
+                "schema name \"ack\" is reserved",
+            ));
+        }
         Ok(Self(AnswerShapeKind::Schema(name)))
     }
     pub fn parse(raw: &str) -> Result<Self, TrailError> {
         if raw == Self::BOUND_RESOLUTION_STR {
             return Ok(Self::bound_resolution());
+        }
+        if raw == Self::ACK_STR {
+            return Ok(Self::ack());
         }
         Self::schema(SchemaName::new(raw).map_err(|e| malformed("answer-recorded", e.to_string()))?)
     }
@@ -464,18 +486,23 @@ impl AnswerShape {
         match &self.0 {
             AnswerShapeKind::Schema(name) => name.as_str(),
             AnswerShapeKind::BoundResolution => Self::BOUND_RESOLUTION_STR,
+            AnswerShapeKind::Ack => Self::ACK_STR,
         }
     }
     #[must_use]
     pub const fn as_schema(&self) -> Option<&SchemaName> {
         match &self.0 {
             AnswerShapeKind::Schema(name) => Some(name),
-            AnswerShapeKind::BoundResolution => None,
+            AnswerShapeKind::BoundResolution | AnswerShapeKind::Ack => None,
         }
     }
     #[must_use]
     pub const fn is_bound_resolution(&self) -> bool {
         matches!(self.0, AnswerShapeKind::BoundResolution)
+    }
+    #[must_use]
+    pub const fn is_ack(&self) -> bool {
+        matches!(self.0, AnswerShapeKind::Ack)
     }
 }
 
@@ -587,6 +614,27 @@ pub enum Fact {
         outcome: ChildEndOutcome,
     },
     ExtensionObserved(ExtensionObservation),
+    ClockAdvanced {
+        at_ms: JsonInteger,
+    },
+    MessageRead {
+        case_id: CaseId,
+        message: FactId,
+        seat_id: SeatId,
+    },
+    MessageAcked {
+        case_id: CaseId,
+        message: FactId,
+        seat_id: SeatId,
+        role: RoleName,
+        payload: DataMap,
+    },
+    AckMissed {
+        case_id: CaseId,
+        message: FactId,
+        attempt: Attempt,
+        action: MissActionKind,
+    },
 }
 
 impl Fact {
@@ -611,6 +659,10 @@ impl Fact {
             Self::CaseCancelled { .. } => "case-cancelled",
             Self::ChildEnded { .. } => "child-ended",
             Self::ExtensionObserved(_) => "extension-observed",
+            Self::ClockAdvanced { .. } => "clock-advanced",
+            Self::MessageRead { .. } => "message-read",
+            Self::MessageAcked { .. } => "message-acked",
+            Self::AckMissed { .. } => "ack-missed",
         }
     }
 
@@ -628,7 +680,10 @@ impl Fact {
             | Self::CheckObserved { case_id, .. }
             | Self::StepTaken { case_id, .. }
             | Self::CaseClosed { case_id, .. }
-            | Self::CaseCancelled { case_id, .. } => Some(case_id),
+            | Self::CaseCancelled { case_id, .. }
+            | Self::MessageRead { case_id, .. }
+            | Self::MessageAcked { case_id, .. }
+            | Self::AckMissed { case_id, .. } => Some(case_id),
             Self::MessageDelivered(delivery) => Some(delivery.case_id()),
             Self::ChildEnded { parent_case_id, .. } => Some(parent_case_id),
             Self::SeatBound { binding, .. } => match binding {
@@ -637,7 +692,8 @@ impl Fact {
             },
             Self::SeatClosed { .. }
             | Self::RoleAvailabilityChanged { .. }
-            | Self::ExtensionObserved(_) => None,
+            | Self::ExtensionObserved(_)
+            | Self::ClockAdvanced { .. } => None,
         }
     }
 
@@ -669,21 +725,12 @@ impl Fact {
                 to,
                 visit,
             } => write_step_taken(map, (case_id, step, from, to), *visit),
-            Self::CaseClosed { case_id, state } => {
-                write_pair(
-                    map,
-                    ("case_id", case_id.as_str()),
-                    ("state", state.as_str()),
-                );
-            }
-            Self::CaseCancelled { case_id, reason } => {
-                write_pair(
-                    map,
-                    ("case_id", case_id.as_str()),
-                    ("reason", reason.as_str()),
-                );
-            }
+            Self::CaseClosed { .. } | Self::CaseCancelled { .. } => write_case_end(self, map),
             Self::ExtensionObserved(obs) => write_extension_observed(obs, map),
+            Self::ClockAdvanced { .. }
+            | Self::MessageRead { .. }
+            | Self::MessageAcked { .. }
+            | Self::AckMissed { .. } => write_ack_fields(self, map),
             Self::SeatBound { .. }
             | Self::SeatClosed { .. }
             | Self::RoleAvailabilityChanged { .. }
@@ -702,6 +749,23 @@ impl Fact {
     #[must_use]
     pub fn to_payload_value(&self) -> Value {
         self.to_payload_exact().to_value()
+    }
+}
+
+fn write_case_end(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
+    if let Fact::CaseClosed { case_id, state } = fact {
+        write_pair(
+            map,
+            ("case_id", case_id.as_str()),
+            ("state", state.as_str()),
+        );
+    }
+    if let Fact::CaseCancelled { case_id, reason } = fact {
+        write_pair(
+            map,
+            ("case_id", case_id.as_str()),
+            ("reason", reason.as_str()),
+        );
     }
 }
 
@@ -1001,7 +1065,7 @@ fn parse_fact(kind: &str, payload: &ExactJson) -> Result<Fact, TrailError> {
         "case-closed" => parse_case_closed(obj),
         "case-cancelled" => parse_case_cancelled(obj),
         "extension-observed" => parse_extension_observed(obj),
-        other => parse_t5a_fact(other, obj),
+        other => parse_ack_fact(other, obj).unwrap_or_else(|| parse_t5a_fact(other, obj)),
     }
 }
 
@@ -1205,19 +1269,30 @@ mod tests {
     }
 
     #[test]
-    fn answer_shape_is_injective_and_reserves_bound_resolution() {
+    fn answer_shape_is_injective_and_reserves_builtins() {
         use super::AnswerShape;
         use crate::protocol::SchemaName;
         assert!(AnswerShape::schema(SchemaName::new("bound-resolution").unwrap()).is_err());
+        assert!(AnswerShape::schema(SchemaName::new("ack").unwrap()).is_err());
         let br = AnswerShape::bound_resolution();
         assert!(
             br.is_bound_resolution()
+                && !br.is_ack()
                 && br.as_schema().is_none()
                 && AnswerShape::parse(br.as_str()).unwrap() == br
+        );
+        let ack = AnswerShape::ack();
+        assert!(
+            ack.is_ack()
+                && !ack.is_bound_resolution()
+                && ack.as_schema().is_none()
+                && ack.as_str() == "ack"
+                && AnswerShape::parse(ack.as_str()).unwrap() == ack
         );
         let s = AnswerShape::schema(SchemaName::new("talk-answer").unwrap()).unwrap();
         assert!(
             !s.is_bound_resolution()
+                && !s.is_ack()
                 && s.as_schema().map(SchemaName::as_str) == Some("talk-answer")
                 && AnswerShape::parse(s.as_str()).unwrap() == s
         );

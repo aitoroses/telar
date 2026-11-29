@@ -219,6 +219,10 @@ fn extract_delivery_parts(fact: &Fact) -> Option<DeliveryParts<'_>> {
             },
         )),
         Fact::CaseOpened { .. }
+        | Fact::ClockAdvanced { .. }
+        | Fact::MessageRead { .. }
+        | Fact::MessageAcked { .. }
+        | Fact::AckMissed { .. }
         | Fact::SeatBound { .. }
         | Fact::SeatClosed { .. }
         | Fact::RoleAvailabilityChanged { .. }

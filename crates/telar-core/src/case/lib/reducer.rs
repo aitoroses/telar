@@ -11,7 +11,7 @@ use super::steps::{
 use super::{
     AnswerEvidence, BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase,
     CaseRecord, CaseSnapshot, CaseTable, DeliveryRule, ReplayError, join_display, proto_for,
-    require_pinned_case,
+    require_pinned_case, unjustified_ack_fact,
 };
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ExactJson, FactId, JsonInteger, MessageKindName,
@@ -160,6 +160,7 @@ fn verify_and_link_parent(
             prec.snapshot.phase,
             CasePhase::Open | CasePhase::FinalPendingEffects
         ),
+        OpenOrigin::AckMissed { .. } => false,
     };
     if !phase_ok {
         return Err(ReplayError::UnjustifiedChildOpen {
@@ -225,6 +226,7 @@ fn verify_open_origin(
             Ok(())
         }
         OpenOrigin::ChildEffect { .. } => verify_child_effect_open(table, fact),
+        OpenOrigin::AckMissed { .. } => Err(unjustified_ack_fact(fact)),
     }
 }
 
@@ -311,7 +313,11 @@ pub(super) fn apply_t5a_fact(
         | Fact::CaseCancelled { .. }
         | Fact::MessageDelivered(_)
         | Fact::MessageWithheld { .. }
-        | Fact::ExtensionObserved(_) => Ok(()),
+        | Fact::ExtensionObserved(_)
+        | Fact::ClockAdvanced { .. }
+        | Fact::MessageRead { .. }
+        | Fact::MessageAcked { .. }
+        | Fact::AckMissed { .. } => Ok(()),
     }
 }
 
@@ -444,9 +450,14 @@ fn validate_answer_payload(
         if !errs.is_empty() {
             return Err(inv_ans(case_id, join_display(errs)));
         }
-    } else {
+    } else if shape.is_bound_resolution() {
         BoundResolution::from_exact(&ExactJson::Object(payload.clone()))
             .map_err(|e| inv_ans(case_id, e.to_string()))?;
+    } else {
+        return Err(inv_ans(
+            case_id,
+            "built-in ack shape requires message-acked",
+        ));
     }
     Ok(())
 }

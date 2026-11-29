@@ -23,7 +23,10 @@ fn s(v: &str) -> ExactJson {
 }
 
 #[derive(Clone, Copy)]
-struct Obj<'a>(&'a BTreeMap<String, ExactJson>, &'a str);
+pub(super) struct Obj<'a>(
+    pub(super) &'a BTreeMap<String, ExactJson>,
+    pub(super) &'a str,
+);
 
 impl<'a> Obj<'a> {
     fn from(val: &'a ExactJson, kind: &'a str, what: &str) -> Result<Self, TrailError> {
@@ -115,6 +118,19 @@ pub(super) fn parse_open_origin(
     let o = Obj::from(val, "case-opened", "origin")?;
     match o.str("kind")? {
         "external" => o.allow(&["kind"]).map(|()| OpenOrigin::External),
+        "ack-missed" => {
+            o.allow(&["kind", "message", "attempt"])?;
+            if parent.is_some() {
+                return Err(malformed(
+                    o.1,
+                    "ack-missed origin opens a case with no parent",
+                ));
+            }
+            Ok(OpenOrigin::AckMissed {
+                message: o.id("message", FactId::new)?,
+                attempt: parse_attempt(o)?,
+            })
+        }
         "child-effect" => {
             o.allow(&["kind", "parent_case_id", "parent_step"])?;
             let pid = o.id("parent_case_id", CaseId::new)?;
@@ -260,7 +276,13 @@ fn parse_message(o: Obj<'_>) -> Result<Fact, TrailError> {
     })
 }
 
-fn parse_attempt(o: Obj<'_>) -> Result<Attempt, TrailError> {
+pub(super) fn encode_attempt(attempt: Attempt) -> ExactJson {
+    ExactJson::Number(JsonNumber::from_json_integer(
+        JsonInteger::from_i64(i64::from(attempt.get())).unwrap_or(JsonInteger::ONE),
+    ))
+}
+
+pub(super) fn parse_attempt(o: Obj<'_>) -> Result<Attempt, TrailError> {
     o.0.get("attempt")
         .and_then(Attempt::from_exact)
         .ok_or_else(|| malformed(o.1, "attempt must be a positive 32-bit integer"))
@@ -363,6 +385,9 @@ pub(super) fn encode_open_origin(origin: &OpenOrigin) -> ExactJson {
             parent_step: st,
         } => {
             ex!("kind" => s("child-effect"), "parent_case_id" => s(p.as_str()), "parent_step" => s(st.as_str()))
+        }
+        OpenOrigin::AckMissed { message, attempt } => {
+            ex!("kind" => s("ack-missed"), "message" => s(message.as_str()), "attempt" => encode_attempt(*attempt))
         }
     }
 }
@@ -564,13 +589,7 @@ fn write_delivery_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
             map.insert("case_id".to_owned(), s(delivery.case_id().as_str()));
             map.insert("message".to_owned(), s(delivery.message().as_str()));
             map.insert("seat_id".to_owned(), s(delivery.seat_id().as_str()));
-            map.insert(
-                "attempt".to_owned(),
-                ExactJson::Number(JsonNumber::from_json_integer(
-                    JsonInteger::from_i64(i64::from(delivery.attempt().get()))
-                        .unwrap_or(JsonInteger::ONE),
-                )),
-            );
+            map.insert("attempt".to_owned(), encode_attempt(delivery.attempt()));
         }
         Fact::MessageWithheld {
             case_id,
@@ -582,15 +601,14 @@ fn write_delivery_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
             map.insert("case_id".to_owned(), s(case_id.as_str()));
             map.insert("message".to_owned(), s(message.as_str()));
             map.insert("seat_id".to_owned(), s(seat_id.as_str()));
-            map.insert(
-                "attempt".to_owned(),
-                ExactJson::Number(JsonNumber::from_json_integer(
-                    JsonInteger::from_i64(i64::from(attempt.get())).unwrap_or(JsonInteger::ONE),
-                )),
-            );
+            map.insert("attempt".to_owned(), encode_attempt(*attempt));
             map.insert("reason".to_owned(), s(reason.as_str()));
         }
         Fact::CaseOpened { .. }
+        | Fact::ClockAdvanced { .. }
+        | Fact::MessageRead { .. }
+        | Fact::MessageAcked { .. }
+        | Fact::AckMissed { .. }
         | Fact::SeatBound { .. }
         | Fact::SeatClosed { .. }
         | Fact::RoleAvailabilityChanged { .. }

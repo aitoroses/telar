@@ -1324,38 +1324,22 @@ fn compute_next_counters(entries: &[Entry]) -> NextCounters {
         if let Some(n) = parse_prefixed_counter(entry.id().as_str(), "f-") {
             next.fact = next.fact.max(n.saturating_add(1));
         }
-        match entry.fact() {
-            Fact::CaseOpened { case_id, .. } => {
-                if let Some(n) = parse_prefixed_counter(case_id.as_str(), "c-") {
-                    next.case = next.case.max(n.saturating_add(1));
-                }
-            }
-            Fact::SeatBound { seat_id, .. } => {
-                if let Some(n) = parse_prefixed_counter(seat_id.as_str(), "s-") {
-                    next.seat = next.seat.max(n.saturating_add(1));
-                }
-            }
-            Fact::ExtensionObserved(obs) if matches!(obs.point(), ExtensionPoint::Hook(_)) => {
-                next.hook_step = next
-                    .hook_step
-                    .max(obs.step_index().as_u64().saturating_add(1));
-            }
-            Fact::CaseClosed { .. }
-            | Fact::CaseCancelled { .. }
-            | Fact::CheckObserved { .. }
-            | Fact::StepTaken { .. }
-            | Fact::SeatClosed { .. }
-            | Fact::RoleAvailabilityChanged { .. }
-            | Fact::AnswerRecorded { .. }
-            | Fact::AuthorizationRecorded { .. }
-            | Fact::MessageRecorded { .. }
-            | Fact::MessageDelivered(_)
-            | Fact::MessageWithheld { .. }
-            | Fact::CaseDataRecorded { .. }
-            | Fact::BoundLimitReached { .. }
-            | Fact::BoundResolved { .. }
-            | Fact::ChildEnded { .. }
-            | Fact::ExtensionObserved(_) => {}
+        if let Fact::CaseOpened { case_id, .. } = entry.fact()
+            && let Some(n) = parse_prefixed_counter(case_id.as_str(), "c-")
+        {
+            next.case = next.case.max(n.saturating_add(1));
+        }
+        if let Fact::SeatBound { seat_id, .. } = entry.fact()
+            && let Some(n) = parse_prefixed_counter(seat_id.as_str(), "s-")
+        {
+            next.seat = next.seat.max(n.saturating_add(1));
+        }
+        if let Fact::ExtensionObserved(obs) = entry.fact()
+            && matches!(obs.point(), ExtensionPoint::Hook(_))
+        {
+            next.hook_step = next
+                .hook_step
+                .max(obs.step_index().as_u64().saturating_add(1));
         }
     }
     next
