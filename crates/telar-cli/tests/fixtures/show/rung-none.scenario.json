@@ -1,0 +1,9 @@
+{
+  "format": "telar.scenario/1",
+  "id": "show/rung-none",
+  "title": "Neither rung is seated, so both variants appear with their own seat labels",
+  "spec": "rung.spec.json",
+  "steps": [
+    {"input": {"kind": "open", "protocol": "work", "data": {}, "as": "c"}}
+  ]
+}
