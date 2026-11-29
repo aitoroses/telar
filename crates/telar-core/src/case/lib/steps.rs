@@ -12,11 +12,10 @@ use super::{
 };
 use crate::protocol::{
     AdmittedRoleAnswerShape, AuthorizationTarget, BoundKey, BoundLimit, CaseId, CasesSpec,
-    ChildFilter, ChildrenCondition, ClassName, DataMap, ExactJson, JsonInteger, NeedSpec,
-    NonEmptyString, ProtocolName, ProtocolSpec, RecordMode, RoleName, SchemaName, SeatLabel,
-    StateName, StepName, StepSpec, ValidatorRegistry, cmp_exact_json, validate_data_map,
+    ChildFilter, ChildrenCondition, DataMap, ExactJson, JsonInteger, NeedSpec, NonEmptyString,
+    ProtocolName, ProtocolSpec, RecordMode, RoleName, SchemaName, SeatLabel, StateName, StepName,
+    StepSpec, ValidatorRegistry, cmp_exact_json, validate_data_map,
 };
-use crate::seat::SeatLabels;
 use crate::trail::{
     BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageOrigin, OpenOrigin,
     TrailError,
@@ -31,21 +30,9 @@ pub(super) const USED_MSG: u8 = 4;
 #[derive(Default, Clone, Copy)]
 pub(super) struct UsedNeeds(pub u8);
 
-pub(super) struct Payer<'a> {
-    pub role: &'a RoleName,
-    pub labels: Option<&'a SeatLabels>,
-    pub class: Option<ClassName>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum AnswerInput<'a> {
-    Recorded(&'a AnswerEvidence),
-    Possible(&'a Payer<'a>),
-}
-
 #[derive(Clone, Copy, Default)]
 pub(super) struct NeedInputs<'a> {
-    pub answer: Option<AnswerInput<'a>>,
+    pub answer: Option<&'a AnswerEvidence>,
     pub auth: Option<&'a BatchAuthorization>,
     pub message: Option<&'a BatchMessage>,
     pub computed: Option<&'a ComputedHolds>,
@@ -468,10 +455,7 @@ fn verify_step_decision(
         .map_err(|e| undecided(e.to_string()))?
         .unwrap_or_default();
     let inputs = NeedInputs {
-        answer: table
-            .batch_answers
-            .get(case_id)
-            .map(|b| AnswerInput::Recorded(&b.evidence)),
+        answer: table.batch_answers.get(case_id).map(|b| &b.evidence),
         auth: table.batch_authorizations.get(case_id),
         message: table.batch_messages.get(case_id),
         computed: Some(&evaluated.holds),
@@ -743,17 +727,12 @@ type AnswerExpect<'a> = (
 
 fn eval_answer_need(
     (proto, step_from): (&ProtocolSpec, &StateName),
-    answer: Option<AnswerInput<'_>>,
+    answer: Option<&AnswerEvidence>,
     (roles, shape, variants, seat_label): AnswerExpect<'_>,
     used: &mut UsedNeeds,
 ) -> bool {
-    let a = match answer {
-        None => return false,
-        Some(AnswerInput::Recorded(a)) => a,
-        Some(AnswerInput::Possible(p)) => {
-            let held = |labels| seat_label.is_none_or(|label| label.is_held_by(labels));
-            return roles.contains(p.role) && p.labels.is_none_or(held);
-        }
+    let Some(a) = answer else {
+        return false;
     };
     let v_ok = variants.is_none_or(|vs| {
         proto
@@ -778,13 +757,10 @@ fn eval_auth_need(
     rec: &CaseRecord,
     used: &mut UsedNeeds,
 ) -> Result<bool, ReplayError> {
-    let class = match (inputs.auth, inputs.answer) {
-        (Some(auth), _) => &auth.class,
-        (None, Some(AnswerInput::Possible(Payer { class: Some(c), .. }))) => c,
-        (None, Some(AnswerInput::Possible(_) | AnswerInput::Recorded(_)) | None) => {
-            return Ok(false);
-        }
+    let Some(auth) = inputs.auth else {
+        return Ok(false);
     };
+    let class = &auth.class;
     let expected = target
         .resolve_class(&rec.snapshot.data)
         .map_err(|r| unj_auth(case_id, r))?;
@@ -794,7 +770,7 @@ fn eval_auth_need(
             format!("expected {expected}, got {class}"),
         ));
     }
-    if let (Some(auth), Some(AnswerInput::Recorded(a))) = (inputs.auth, inputs.answer)
+    if let Some(a) = inputs.answer
         && (auth.by_seat != a.seat_id || auth.by_role != a.role)
     {
         return Err(unj_auth(
