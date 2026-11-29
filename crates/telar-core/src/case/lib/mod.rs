@@ -6,16 +6,19 @@ mod digest;
 mod effects;
 mod engine;
 mod engine_ops;
+mod inbox;
 mod queries;
 mod reducer;
 mod rule_version;
 mod steps;
 
 pub use self::answer::{AdmittedAnswer, answer_instructions, answer_instructions_for_variant};
+pub use self::delivery::AckStatus;
 pub use self::engine::{
     BoundSeat, Engine, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability,
     SendMessageRequest,
 };
+pub use self::inbox::{SeatDelivery, SeatMessage};
 pub use self::queries::{DebtReason, DebtSubject, OpenDebt, OpenReceipt, ReceiptKind};
 
 use self::acks::{apply_ack_missed, apply_miss_open_refused, restage_batch};

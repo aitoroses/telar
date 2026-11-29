@@ -24,7 +24,7 @@ const DRAFT_SCHEMA_JSON: &str =
     include_str!("../../../../../docs/design/telar.draft.v1.schema.json");
 
 #[derive(Clone, Copy)]
-enum TrailMode {
+pub(super) enum TrailMode {
     ReadOnly,
     ReadWrite,
 }
@@ -135,12 +135,12 @@ pub(super) fn parse_draft_file_args(rest: &[String], cmd: &str) -> Result<DraftF
     })
 }
 
-struct OpenedTrail {
-    engine: Engine<SqliteTrailStore, ManualClock>,
-    plugins: Rc<RefCell<PluginHost>>,
+pub(super) struct OpenedTrail {
+    pub(super) engine: Engine<SqliteTrailStore, ManualClock>,
+    pub(super) plugins: Rc<RefCell<PluginHost>>,
 }
 
-fn open_trail(
+pub(super) fn open_trail(
     trail_path: &str,
     mode: TrailMode,
     plugin_specs: &[PluginSpec],
@@ -195,14 +195,14 @@ fn plugin_host(plugin_specs: &[PluginSpec]) -> Result<Rc<RefCell<PluginHost>>, S
     Ok(Rc::new(RefCell::new(PluginHost::new(set.as_ref()))))
 }
 
-fn close_plugins(plugins: &RefCell<PluginHost>, err: &mut impl Write) -> io::Result<()> {
+pub(super) fn close_plugins(plugins: &RefCell<PluginHost>, err: &mut impl Write) -> io::Result<()> {
     if let Err(shutdown) = plugins.borrow_mut().shutdown() {
         writeln!(err, "WARNING: plugin shutdown failed: {shutdown}")?;
     }
     Ok(())
 }
 
-fn engine_err(err: &EngineError) -> String {
+pub(super) fn engine_err(err: &EngineError) -> String {
     format!("{}: {err}", err.code())
 }
 
@@ -532,7 +532,7 @@ fn stage_draft(
     }
 }
 
-fn fail_err(err: &mut impl Write, msg: &str) -> io::Result<ExitCode> {
+pub(super) fn fail_err(err: &mut impl Write, msg: &str) -> io::Result<ExitCode> {
     writeln!(err, "{msg}")?;
     Ok(ExitCode::from(1))
 }

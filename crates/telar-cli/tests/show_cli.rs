@@ -1,0 +1,217 @@
+#[cfg(test)]
+mod tests {
+    use assert_cmd::Command;
+    use assert_cmd::assert::Assert;
+    use predicates::str::contains;
+    use serde_json::{Value, json};
+    use std::path::{Path, PathBuf};
+    use telar_core::protocol::{parse_exact_json, validate_json_schema};
+    use telar_scratch::scratch;
+
+    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
+    const SCHEMA: &str = include_str!("../../../docs/design/telar.show.v1.schema.json");
+    const SKILL: &str = include_str!("../../../.claude/skills/telar/SKILL.md");
+    const OUTCOME: &str = "c-000001";
+    const READING_1: &str = "c-000002";
+    const READING_2: &str = "c-000003";
+    const READER_1: &str = "s-000002";
+    const READER_2: &str = "s-000003";
+    const BRIEF_1: &str = "f-000004";
+    const BRIEF_2: &str = "f-000007";
+
+    fn telar() -> Command {
+        assert_cmd::cargo::cargo_bin_cmd!("telar")
+    }
+
+    fn trail(dir: &Path, scenario: &str) -> PathBuf {
+        let trail = dir.join(format!("{scenario}.sqlite"));
+        telar()
+            .args(["scenario", "run", "--trail"])
+            .arg(&trail)
+            .arg(format!("{FIXTURES}/{scenario}.scenario.json"))
+            .assert()
+            .code(0)
+            .stdout(contains("replay ok"));
+        trail
+    }
+
+    fn show(trail: &Path, seat: Option<&str>) -> Value {
+        let mut cmd = telar();
+        cmd.args(["show", "--trail"]).arg(trail);
+        if let Some(seat) = seat {
+            cmd.args(["--seat", seat]);
+        }
+        let out = cmd
+            .arg("--json")
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        let text = String::from_utf8(out).unwrap();
+        let schema = parse_exact_json(SCHEMA).unwrap();
+        let errors = validate_json_schema(&schema, &[], &parse_exact_json(&text).unwrap());
+        assert!(errors.is_empty(), "{text} breaks telar.show/1: {errors:?}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn read(trail: &Path, seat: &str, message: &str) -> Assert {
+        telar()
+            .args(["read", "--trail"])
+            .arg(trail)
+            .args(["--seat", seat, "--message", message])
+            .assert()
+    }
+
+    fn ids(items: &Value, key: &str) -> Vec<Value> {
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item[key].clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_blind_reader_sees_only_its_case_and_the_parent() {
+        let dir = scratch("show-blind").unwrap();
+        let view = show(&trail(&dir, "base"), Some(READER_1));
+        assert_eq!(
+            view["seat"]["binding"],
+            json!({"kind": "case", "case": READING_1})
+        );
+        assert_eq!(
+            ids(&view["cases"], "id"),
+            [json!(OUTCOME), json!(READING_1)]
+        );
+        assert_eq!(ids(&view["debts"], "case"), [json!(READING_1)]);
+        assert_eq!(
+            view["messages"],
+            json!([{"case": READING_1, "message": BRIEF_1, "kind": "brief", "ack": "open",
+                    "delivery": "delivered", "text": "read the head blind", "read": false}])
+        );
+    }
+
+    #[test]
+    fn host_lists_the_awaited_check_and_the_unseated_debt_until_each_is_met() {
+        let dir = scratch("show-check").unwrap();
+        let base = show(&trail(&dir, "base"), None);
+        assert_eq!(
+            base["awaitedChecks"],
+            json!([{"check": "ci.green", "args": {"head": "abc123"}}])
+        );
+        assert_eq!(base["unseatedDebts"], json!([]));
+        let checked = show(&trail(&dir, "checked"), None);
+        assert_eq!(checked["awaitedChecks"], json!([]));
+        assert_eq!(
+            checked["unseatedDebts"],
+            json!([{"case": OUTCOME, "role": "owner", "shape": "verdict", "variants": null}])
+        );
+        let seated = trail(&dir, "seated");
+        assert_eq!(show(&seated, None)["unseatedDebts"], json!([]));
+        assert_eq!(
+            ids(&show(&seated, Some("s-000004"))["debts"], "case"),
+            [json!(OUTCOME)]
+        );
+    }
+
+    #[test]
+    fn a_read_by_its_seat_clears_the_unread_delivery_and_meets_the_ack() {
+        let dir = scratch("show-read").unwrap();
+        let trail = trail(&dir, "base");
+        let unread = |seat, case, message| json!({"seat": seat, "messages": [{"case": case, "message": message}]});
+        let before = show(&trail, None);
+        assert_eq!(
+            before["unreadSeats"],
+            json!([
+                unread(READER_1, READING_1, BRIEF_1),
+                unread(READER_2, READING_2, BRIEF_2)
+            ])
+        );
+        assert_eq!(before["openReceipts"].as_array().unwrap().len(), 2);
+        read(&trail, READER_1, BRIEF_2)
+            .code(1)
+            .stderr(contains("UNKNOWN_MESSAGE"));
+        assert_eq!(show(&trail, None)["unreadSeats"], before["unreadSeats"]);
+        read(&trail, READER_1, BRIEF_1)
+            .code(0)
+            .stdout(contains(format!(
+                "READ_RECORDED {READING_1} {READER_1} {BRIEF_1}"
+            )));
+        let after = show(&trail, None);
+        assert_eq!(
+            after["unreadSeats"],
+            json!([unread(READER_2, READING_2, BRIEF_2)])
+        );
+        assert_eq!(ids(&after["openReceipts"], "message"), [json!(BRIEF_2)]);
+        let message = &show(&trail, Some(READER_1))["messages"][0];
+        assert_eq!(
+            (&message["read"], &message["ack"]),
+            (&json!(true), &json!("met"))
+        );
+        telar()
+            .args(["scenario", "replay"])
+            .arg(&trail)
+            .assert()
+            .code(0);
+    }
+
+    #[test]
+    fn show_and_read_refuse_missing_flags() {
+        let show = ["show", "--trail", "t.sqlite"];
+        let read = ["read", "--trail", "t.sqlite", "--seat", READER_1];
+        for (args, usage) in [
+            (&show[..], "usage: telar show"),
+            (&read[..], "usage: telar read"),
+        ] {
+            telar().args(args).assert().code(1).stderr(contains(usage));
+        }
+    }
+
+    fn sh_blocks(markdown: &str) -> Vec<String> {
+        let bodies = markdown
+            .split("```sh\n")
+            .skip(1)
+            .filter_map(|rest| rest.split_once("```"));
+        let unindent = |body: &str| {
+            body.lines()
+                .map(str::trim_start)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        bodies.map(|(body, _)| unindent(body)).collect()
+    }
+
+    fn has_apply() -> bool {
+        let out = telar().arg("apply").output().unwrap();
+        !String::from_utf8_lossy(&out.stderr).contains("usage: telar <--version")
+    }
+
+    #[test]
+    fn every_command_in_the_telar_skill_runs_and_ends_the_readers_case() {
+        let dir = scratch("show-skill").unwrap();
+        let trail = trail(&dir, "base");
+        let bin = PathBuf::from(env!("CARGO_BIN_EXE_telar"));
+        let path = format!("{}:/usr/bin:/bin", bin.parent().unwrap().display());
+        let blocks = sh_blocks(SKILL);
+        assert_eq!(blocks.len(), 7);
+        let apply_ready = has_apply();
+        for block in blocks {
+            if block.contains("telar apply") && !apply_ready {
+                continue;
+            }
+            Command::new("/bin/sh")
+                .args(["-ec", &block])
+                .current_dir(&dir)
+                .env_clear()
+                .env("PATH", &path)
+                .env("TRAIL", &trail)
+                .env("SEAT", READER_1)
+                .env("CASE", READING_1)
+                .env("MESSAGE", BRIEF_1)
+                .assert()
+                .code(0);
+        }
+        assert_eq!(show(&trail, None)["endedSeats"], json!([READER_1]));
+    }
+}

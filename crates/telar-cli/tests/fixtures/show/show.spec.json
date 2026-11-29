@@ -1,0 +1,51 @@
+{
+  "format": "telar.spec/1",
+  "name": "show-views",
+  "governedBy": "ops",
+  "schemas": {
+    "str": {"kind": "string", "nonEmpty": true},
+    "note": {"kind": "struct", "fields": {"text": {"schema": {"kind": "ref", "schema": "str"}}}},
+    "outcome-data": {"kind": "struct", "fields": {"head": {"schema": {"kind": "ref", "schema": "str"}}}},
+    "reading-data": {"kind": "struct", "fields": {}},
+    "head-args": {"kind": "struct", "fields": {"head": {"schema": {"kind": "ref", "schema": "str"}}}},
+    "verdict": {"kind": "struct", "fields": {}}
+  },
+  "classes": {"ops": {"authorizedRoles": ["owner"], "requires": [], "admitsImpossible": false}},
+  "roles": {"lead": {"view": "all"}, "owner": {"view": "all"}, "reader": {"view": "blind"}},
+  "checks": {"ci.green": {"input": "head-args"}},
+  "actions": {},
+  "messages": {"brief": {"payload": "note", "template": "{{text}}", "ack": {"kind": "read", "within": 60000, "onMiss": [{"kind": "redeliver"}]}}},
+  "root": "outcome",
+  "protocols": {
+    "outcome": {
+      "states": ["open", "checked", "accepted", "done"],
+      "start": "open",
+      "final": ["done"],
+      "data": "outcome-data",
+      "children": ["reading"],
+      "steps": [
+        {"name": "verify", "from": "open", "to": "checked", "needs": [{"kind": "check", "check": "ci.green", "args": {"head": {"$field": "head"}}}], "then": []},
+        {"name": "accept", "from": "checked", "to": "accepted", "needs": [{"kind": "answer", "roles": ["owner"], "shape": "verdict"}], "then": []},
+        {"name": "end", "from": "accepted", "to": "done", "needs": [{"kind": "answer", "roles": ["lead"], "shape": "verdict"}], "then": []}
+      ]
+    },
+    "reading": {
+      "states": ["open", "asked", "done"],
+      "start": "open",
+      "final": ["done"],
+      "data": "reading-data",
+      "children": [],
+      "steps": [
+        {
+          "name": "brief",
+          "from": "open",
+          "to": "asked",
+          "needs": [],
+          "then": [{"kind": "emit-message", "messageKind": "brief", "toRole": "reader", "payloadMap": {"text": {"$literal": "read the head blind"}}}]
+        },
+        {"name": "judge", "from": "asked", "to": "done", "needs": [{"kind": "answer", "roles": ["reader"], "shape": "verdict"}], "then": []}
+      ]
+    }
+  },
+  "roster": {"seating": {}, "caps": {}, "grants": {}}
+}

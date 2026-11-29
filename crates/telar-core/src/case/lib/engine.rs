@@ -4,6 +4,7 @@ use super::computed::{BatchEvaluator, Decision, Memo, RecordedPlugins, Selector,
 use super::delivery::{build_message_send_input, build_send_input};
 use super::effects::{OpenDataProblem, PendingEffect, admit_external_open_data};
 use super::engine_ops::{run_admit_answer, run_send_message, run_submit_answer};
+use super::inbox::{SeatMessage, compute_seat_cases, compute_seat_messages};
 use super::queries::{
     DebtSubject, OpenDebt, OpenReceipt, compute_case_debts, compute_open_receipts,
     compute_seat_debts, compute_table_seat_view,
@@ -438,6 +439,16 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     #[must_use]
     pub fn seat_view(&self, seat_id: &SeatId) -> Option<SeatView> {
         compute_table_seat_view(self.reducer.artifacts(), self.reducer.table(), seat_id)
+    }
+
+    #[must_use]
+    pub fn seat_messages(&self, seat_id: &SeatId) -> Vec<SeatMessage> {
+        compute_seat_messages(self.reducer.table(), seat_id)
+    }
+
+    #[must_use]
+    pub fn seat_cases(&self, seat_id: &SeatId) -> Vec<CaseId> {
+        compute_seat_cases(self.reducer.table(), seat_id)
     }
 
     #[must_use]

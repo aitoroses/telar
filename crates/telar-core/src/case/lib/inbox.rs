@@ -1,0 +1,64 @@
+use super::delivery::{AckStatus, RecordedMessage};
+use super::{CaseRecord, CaseTable};
+use crate::protocol::{CaseId, FactId, MessageKindName};
+use crate::seat::{SeatId, SeatRecord, seat_eligible_for_case};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeatDelivery {
+    Delivered { rendered: String, read: bool },
+    Withheld,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatMessage {
+    pub case_id: CaseId,
+    pub message: FactId,
+    pub message_kind: MessageKindName,
+    pub delivery: SeatDelivery,
+    pub ack: AckStatus,
+}
+
+impl SeatMessage {
+    #[must_use]
+    pub const fn is_unread(&self) -> bool {
+        matches!(self.delivery, SeatDelivery::Delivered { read: false, .. })
+    }
+}
+
+fn seat_message(case_id: &CaseId, msg: &RecordedMessage, seat_id: &SeatId) -> Option<SeatMessage> {
+    let delivery = if msg.delivered_seats.contains(seat_id) {
+        let read = msg.read_seats.contains(seat_id);
+        SeatDelivery::Delivered {
+            rendered: msg.rendered.clone(),
+            read,
+        }
+    } else if msg.withheld_seats.contains(seat_id) {
+        SeatDelivery::Withheld
+    } else {
+        return None;
+    };
+    Some(SeatMessage {
+        case_id: case_id.clone(),
+        message: msg.fact_id.clone(),
+        message_kind: msg.message_kind.clone(),
+        delivery,
+        ack: msg.ack_status,
+    })
+}
+
+pub(super) fn compute_seat_messages(table: &CaseTable, seat_id: &SeatId) -> Vec<SeatMessage> {
+    let mut out = Vec::new();
+    for (case_id, rec) in &table.cases {
+        out.extend((rec.messages.iter()).filter_map(|msg| seat_message(case_id, msg, seat_id)));
+    }
+    out
+}
+
+pub(super) fn compute_seat_cases(table: &CaseTable, seat_id: &SeatId) -> Vec<CaseId> {
+    let Some(active) = table.seats.get(seat_id).and_then(SeatRecord::as_active) else {
+        return Vec::new();
+    };
+    let admits = |rec: &&CaseRecord| seat_eligible_for_case(active, rec.seating()).is_some();
+    let cases = table.cases.values().filter(admits);
+    cases.map(|rec| rec.snapshot.id().clone()).collect()
+}

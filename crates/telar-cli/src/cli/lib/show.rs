@@ -1,0 +1,299 @@
+use super::draft::{OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, open_trail};
+use super::plugins::{PluginArgParser, PluginSpec};
+use super::{Streams, req_flag_val};
+use serde_json::{Map, Value, json};
+use std::io::{self, Write};
+use telar_core::case::{
+    CasePhase, CaseSnapshot, DebtReason, DebtSubject, Engine, OpenDebt, ReceiptKind, SeatDelivery,
+    SeatMessage,
+};
+use telar_core::protocol::{CaseId, FactId, data_map_to_value};
+use telar_core::seat::{SeatBinding, SeatId, SeatPhase, SeatRecord};
+use telar_core::world::{ManualClock, TimestampMs};
+use telar_powers::process::ExitCode;
+use telar_store::sqlite::SqliteTrailStore;
+
+type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
+
+pub(super) struct ShowArgs {
+    trail: String,
+    request: Request,
+    plugins: Vec<PluginSpec>,
+}
+
+enum Request {
+    Show(Option<SeatId>),
+    Read(SeatId, FactId),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Verb {
+    Show,
+    Read,
+}
+
+const SHOW_USAGE: &str = "usage: telar show --trail <db> [--seat <id>] --json [--plugin ...]";
+const READ_USAGE: &str = "usage: telar read --trail <db> --seat <id> --message <id> [--plugin ...]";
+
+pub(super) fn parse_show_args(rest: &[String], verb: Verb) -> Result<ShowArgs, String> {
+    let (mut trail, mut seat, mut message, mut json) = (None, None, None, false);
+    let mut parser = PluginArgParser::default();
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        match (verb, arg.as_str()) {
+            (_, "--plugin") => parser.start_plugin(req_flag_val(&mut iter, "--plugin")?)?,
+            (_, "--exec") => parser.set_exec(req_flag_val(&mut iter, "--exec")?)?,
+            (_, "--arg") => parser.push_arg(req_flag_val(&mut iter, "--arg")?)?,
+            (_, "--trail") => trail = Some(req_flag_val(&mut iter, "--trail")?.to_owned()),
+            (_, "--seat") => {
+                let raw = req_flag_val(&mut iter, "--seat")?;
+                seat = Some(SeatId::new(raw).map_err(|e| format!("INVALID_SEAT: {e}"))?);
+            }
+            (Verb::Read, "--message") => {
+                let raw = req_flag_val(&mut iter, "--message")?;
+                message = Some(FactId::new(raw).map_err(|e| format!("INVALID_MESSAGE: {e}"))?);
+            }
+            (Verb::Show, "--json") => json = true,
+            (_, other) => return Err(format!("unknown argument {other}")),
+        }
+        if !matches!(arg.as_str(), "--plugin" | "--exec" | "--arg") {
+            parser.finish_active()?;
+        }
+    }
+    let plugins = parser.finish()?;
+    let request = match (verb, seat, message) {
+        (Verb::Show, seat, None) if json => Some(Request::Show(seat)),
+        (Verb::Read, Some(seat), Some(message)) => Some(Request::Read(seat, message)),
+        _ => None,
+    };
+    let usage = match verb {
+        Verb::Show => SHOW_USAGE,
+        Verb::Read => READ_USAGE,
+    };
+    let (Some(trail), Some(request)) = (trail, request) else {
+        return Err(usage.to_owned());
+    };
+    Ok(ShowArgs {
+        trail,
+        request,
+        plugins,
+    })
+}
+
+pub(super) fn cmd_show<O: Write, E: Write>(
+    args: &ShowArgs,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let mode = match args.request {
+        Request::Show(_) => TrailMode::ReadOnly,
+        Request::Read(..) => TrailMode::ReadWrite,
+    };
+    let mut opened = match open_trail(&args.trail, mode, &args.plugins) {
+        Ok(o) => o,
+        Err(msg) => return fail_err(streams.err, &msg),
+    };
+    let res = match &args.request {
+        Request::Show(Some(seat_id)) => seat_view(&opened.engine, seat_id).map(|v| v.to_string()),
+        Request::Show(None) => Ok(host_view(&opened.engine).to_string()),
+        Request::Read(seat_id, message) => record_read(&mut opened, seat_id, message),
+    };
+    close_plugins(&opened.plugins, streams.err)?;
+    match res {
+        Ok(line) => {
+            writeln!(streams.out, "{line}")?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(msg) => fail_err(streams.err, &msg),
+    }
+}
+
+fn record_read(
+    opened: &mut OpenedTrail,
+    seat_id: &SeatId,
+    message: &FactId,
+) -> Result<String, String> {
+    let messages = opened.engine.seat_messages(seat_id).into_iter();
+    let case_id = (messages.map(|m| (m.case_id, m.message)))
+        .find_map(|(case_id, id)| (&id == message).then_some(case_id))
+        .ok_or_else(|| format!("UNKNOWN_MESSAGE: {message} was never sent to seat {seat_id}"))?;
+    let entries =
+        (opened.engine.record_read(&case_id, seat_id, message)).map_err(|e| engine_err(&e))?;
+    Ok(format!(
+        "READ_RECORDED {case_id} {seat_id} {message} ({} entries)",
+        entries.len()
+    ))
+}
+
+fn debt_value(debt: &OpenDebt) -> Value {
+    let mut value = json!({
+        "case": debt.case_id().as_str(),
+        "role": debt.role().as_str(),
+        "shape": debt.shape().as_str(),
+        "variants": debt.variants(),
+    });
+    let message = match debt.subject() {
+        DebtSubject::Message(id) => Some(("message", id.as_str())),
+        DebtSubject::State => None,
+    };
+    let bound = (debt.reason())
+        .map(|DebtReason::BoundReached { step, .. }| ("boundReached", step.as_str()));
+    if let Some(map) = value.as_object_mut() {
+        map.extend(
+            message
+                .into_iter()
+                .chain(bound)
+                .map(|(k, v)| (k.to_owned(), json!(v))),
+        );
+    }
+    value
+}
+
+fn seat_value(seat: &SeatRecord) -> Value {
+    let binding = match seat.binding() {
+        SeatBinding::Case { case_id } => json!({"kind": "case", "case": case_id.as_str()}),
+        SeatBinding::Scope { scope } => json!({"kind": "scope", "scope": scope.as_str()}),
+        SeatBinding::All => json!({"kind": "all"}),
+    };
+    let labels: Map<String, Value> = seat
+        .labels()
+        .iter()
+        .map(|(k, v)| (k.as_str().to_owned(), json!(v.as_str())))
+        .collect();
+    let phase = match seat.phase() {
+        SeatPhase::Active => "active",
+        SeatPhase::Closed => "closed",
+    };
+    json!({
+        "id": seat.id().as_str(),
+        "role": seat.role().as_str(),
+        "binding": binding,
+        "labels": labels,
+        "phase": phase,
+    })
+}
+
+fn message_value(msg: &SeatMessage) -> Value {
+    let (delivery, text, read) = match &msg.delivery {
+        SeatDelivery::Delivered { rendered, read } => ("delivered", Some(rendered), *read),
+        SeatDelivery::Withheld => ("withheld", None, false),
+    };
+    json!({
+        "case": msg.case_id.as_str(),
+        "message": msg.message.as_str(),
+        "kind": msg.message_kind.as_str(),
+        "ack": msg.ack.as_str(),
+        "delivery": delivery,
+        "text": text,
+        "read": read,
+    })
+}
+
+fn seat_view(engine: &TrailEngine, seat_id: &SeatId) -> Result<Value, String> {
+    let unknown = || format!("UNKNOWN_SEAT: {seat_id}");
+    let seat = engine.seats().get(seat_id).ok_or_else(unknown)?;
+    let view = engine.seat_view(seat_id).ok_or_else(unknown)?;
+    let cases: Vec<Value> = view
+        .case_data()
+        .iter()
+        .filter_map(|(cid, data)| {
+            let snap = engine.snapshot(cid)?;
+            Some(json!({
+                "id": cid.as_str(),
+                "protocol": snap.protocol().as_str(),
+                "parent": snap.parent().map(CaseId::as_str),
+                "scope": snap.scope(),
+                "state": snap.state().as_str(),
+                "phase": snap.phase().as_str(),
+                "data": data_map_to_value(data),
+            }))
+        })
+        .collect();
+    let debts: Vec<Value> = engine.seat_debts(seat_id).iter().map(debt_value).collect();
+    let messages: Vec<Value> = (engine.seat_messages(seat_id).iter())
+        .map(message_value)
+        .collect();
+    Ok(json!({
+        "format": "telar.show/1",
+        "view": "seat",
+        "seat": seat_value(seat),
+        "debts": debts,
+        "cases": cases,
+        "messages": messages,
+    }))
+}
+
+fn active_seats(engine: &TrailEngine) -> impl Iterator<Item = &SeatId> {
+    let seats = engine.seats().iter();
+    seats
+        .filter(|(_, s)| s.as_active().is_some())
+        .map(|(id, _)| id)
+}
+
+fn unseated_debts(engine: &TrailEngine) -> Vec<Value> {
+    let seated: Vec<OpenDebt> = active_seats(engine)
+        .flat_map(|sid| engine.seat_debts(sid))
+        .collect();
+    let all = engine
+        .snapshots()
+        .into_keys()
+        .flat_map(|cid| engine.debts(&cid));
+    all.filter(|debt| !seated.contains(debt))
+        .map(|debt| debt_value(&debt))
+        .collect()
+}
+
+fn unread_seats(engine: &TrailEngine) -> Vec<Value> {
+    let unread = active_seats(engine).filter_map(|sid| {
+        let messages: Vec<Value> = (engine.seat_messages(sid).iter())
+            .filter(|m| m.is_unread())
+            .map(|m| json!({"case": m.case_id.as_str(), "message": m.message.as_str()}))
+            .collect();
+        (!messages.is_empty()).then(|| json!({"seat": sid.as_str(), "messages": messages}))
+    });
+    unread.collect()
+}
+
+fn ended_seats(engine: &TrailEngine) -> Vec<Value> {
+    let ended = |cid: &CaseId| {
+        let phase = engine.snapshot(cid).map(CaseSnapshot::phase);
+        matches!(phase, Some(CasePhase::Closed | CasePhase::Cancelled))
+    };
+    let seats = active_seats(engine).filter(|sid| {
+        let cases = engine.seat_cases(sid);
+        !cases.is_empty() && cases.iter().all(ended)
+    });
+    seats.map(|sid| json!(sid.as_str())).collect()
+}
+
+fn host_view(engine: &TrailEngine) -> Value {
+    let checks: Vec<Value> = (engine.awaited_checks().iter())
+        .map(|c| json!({"check": c.check().as_str(), "args": data_map_to_value(c.args())}))
+        .collect();
+    let receipts: Vec<Value> = (engine.open_receipts().iter())
+        .map(|r| {
+            let kind = match r.kind() {
+                ReceiptKind::Read => "read",
+                ReceiptKind::Answer => "answer",
+            };
+            let delivered: Vec<&str> = r.delivered_seats().iter().map(SeatId::as_str).collect();
+            json!({
+                "case": r.case_id().as_str(),
+                "message": r.message().as_str(),
+                "toRole": r.to_role().as_str(),
+                "kind": kind,
+                "deliveredSeats": delivered,
+                "deadlineAt": r.deadline_at().map(TimestampMs::as_i64),
+            })
+        })
+        .collect();
+    json!({
+        "format": "telar.show/1",
+        "view": "host",
+        "awaitedChecks": checks,
+        "unseatedDebts": unseated_debts(engine),
+        "unreadSeats": unread_seats(engine),
+        "openReceipts": receipts,
+        "nextDeadline": engine.next_deadline().map(TimestampMs::as_i64),
+        "endedSeats": ended_seats(engine),
+    })
+}

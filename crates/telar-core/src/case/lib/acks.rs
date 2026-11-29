@@ -325,10 +325,18 @@ pub(super) fn stage_record_read(
     let met = msg.ack_status == AckStatus::Open && matches!(ack, Some(AckDecl::Read { .. }));
     let entry = writer.entry_for(staged, Provenance::engine("read"), read.clone());
     staged.entries.push(entry);
+    mark_read(&mut staged.table, (case_id, message), seat_id);
     if met {
         mark_met(&mut staged.table, case_id, message);
     }
     Ok(())
+}
+
+fn mark_read(table: &mut CaseTable, (case_id, message): (&CaseId, &FactId), seat_id: &SeatId) {
+    let rec = table.cases.get_mut(case_id);
+    if let Some(msg) = rec.and_then(|rec| rec.messages.iter_mut().find(|m| &m.fact_id == message)) {
+        msg.read_seats.insert(seat_id.clone());
+    }
 }
 
 fn mark_met(table: &mut CaseTable, case_id: &CaseId, message: &FactId) {

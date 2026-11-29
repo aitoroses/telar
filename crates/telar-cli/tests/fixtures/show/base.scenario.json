@@ -1,0 +1,14 @@
+{
+  "format": "telar.scenario/1",
+  "id": "show/base",
+  "title": "An outcome awaits ci.green while two blind readers hold unread briefs",
+  "spec": "show.spec.json",
+  "steps": [
+    {"input": {"kind": "open", "protocol": "outcome", "data": {"head": "abc123"}, "as": "o"}, "expect": {"states": {"$o": "open"}}},
+    {"input": {"kind": "open", "protocol": "reading", "parent": "$o", "data": {}, "as": "r1"}},
+    {"input": {"kind": "open", "protocol": "reading", "parent": "$o", "data": {}, "as": "r2"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {"input": {"kind": "bind-seat", "binding": "case", "case": "$r1", "role": "reader", "as": "a"}, "expect": {"trail": {"contains": [{"kind": "message-delivered"}]}}},
+    {"input": {"kind": "bind-seat", "binding": "case", "case": "$r2", "role": "reader", "as": "b"}}
+  ]
+}
