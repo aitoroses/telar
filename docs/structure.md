@@ -1,5 +1,7 @@
 # Structure
 
+This guide explains the rules in [ADR 0002](adr/0002-telar-is-a-new-repo-with-strict-rules-enforced-from-the-first-commit.md).
+
 The structural ideal for `telar`, enforced by the type system, crate boundaries, `[workspace.metadata.dependencies]`, the ast-grep rules in `rules/`, and `scripts/rules.sh`.
 
 Why these rules exist from the first commit: [ADR 0002](adr/0002-telar-is-a-new-repo-with-strict-rules-enforced-from-the-first-commit.md).

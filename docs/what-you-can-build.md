@@ -1,5 +1,7 @@
 # What you can build with telar
 
+This guide illustrates how to use telar with sketches of possible installations.
+
 telar runs cases: pieces of work, each with one outcome, that move through the steps of a protocol
 as their needs hold. Everything below is built from those words (see [GLOSSARY.md](../GLOSSARY.md)),
 so every pattern here is something your installation can write, change or replace. telar's std
