@@ -3,11 +3,10 @@ use super::answer::{AdmittedAnswer, check_answer};
 use super::computed::{Memo, evaluate_step_computed};
 use super::effects::{AuthorizationProof, authorize_seat};
 use super::engine::{Engine, EngineError, StagedBatch, Stager};
-use super::queries::{DebtReason, DebtSubject, MessageMove, OpenDebt};
+use super::queries::{DebtReason, DebtSubject, OpenDebt};
 use super::reducer::has_open_children;
 use super::steps::{
-    AnswerInput, NeedInputs, children_need_met, closes_over_open_children, eval_step_needs,
-    select_message_step,
+    NeedInputs, children_need_met, closes_over_open_children, eval_step_needs, select_message_step,
 };
 use super::{
     AnswerEvidence, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable,
@@ -549,7 +548,7 @@ pub(super) fn verify_answer_step_needs(
         on_behalf_of: p.on_behalf_of.clone(),
     });
     let inputs = NeedInputs {
-        answer: Some(AnswerInput::Recorded(ans)),
+        answer: Some(ans),
         auth: auth.as_ref(),
         message: None,
         computed,
@@ -771,43 +770,6 @@ fn validate_direct_message(
     decl.parsed_template
         .render_with_validators(payload, &decl.payload_schema, spec.schemas(), validators)
         .map_err(|reason| EngineError::InvalidMessage { reason })
-}
-
-pub(super) fn compute_message_moves(
-    spec: &CasesSpec,
-    table: &CaseTable,
-    case_id: &CaseId,
-) -> Vec<MessageMove> {
-    let Some(rec) = table.cases.get(case_id) else {
-        return Vec::new();
-    };
-    let Some(proto) = spec.protocols().get(rec.snapshot.protocol()) else {
-        return Vec::new();
-    };
-    let steps = proto
-        .steps
-        .iter()
-        .filter(|s| &s.from == rec.snapshot.state());
-    let needs = steps.flat_map(StepSpec::message_needs);
-    let pairs = needs.flat_map(|need| table.seats.keys().map(move |seat_id| (need, seat_id)));
-    let mut out = Vec::new();
-    for ((kind, from_roles), seat_id) in pairs {
-        let Ok((_, eligible)) = check_case_and_seat(table, case_id, seat_id) else {
-            continue;
-        };
-        let role = eligible.role();
-        let found = MessageMove {
-            seat_id: seat_id.clone(),
-            message_kind: kind.clone(),
-        };
-        if from_roles.contains(role)
-            && !out.contains(&found)
-            && direct_message_step(table, proto, rec, (Some(role), kind)).is_some()
-        {
-            out.push(found);
-        }
-    }
-    out
 }
 
 pub(super) fn message_decl<'a>(

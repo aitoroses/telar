@@ -80,11 +80,9 @@ mod tests {
         let need = &needs[0];
         assert_eq!(need.role().as_str(), "writer");
         assert_eq!(need.variants(), Some(&[String::from("Strong")][..]));
-        let label = need.label().unwrap();
-        assert_eq!(label.key().as_str(), "rung");
         let strong = LabelValue::new("strong").unwrap();
-        assert_eq!(label.values().iter().collect::<Vec<_>>(), vec![&strong]);
         let labels: SeatLabels = [(LabelKey::new("rung").unwrap(), strong)].into();
+        assert_eq!(need.labels(), &labels);
         let writer = RoleName::new("writer").unwrap();
         let binding = SeatBinding::Case {
             case_id: case.clone(),

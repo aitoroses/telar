@@ -1,16 +1,17 @@
 expect: shown debts are payable violated
-bug: step_payable_by shows a step to a final state while the case has an open child, which submission refuses with OPEN_CHILDREN_REMAIN
+bug: the admission check takes a step to a final state without its needs, so it is shown while the case has an open child, which submission refuses with OPEN_CHILDREN_REMAIN
 
-diff --git a/crates/telar-core/src/case/lib/queries.rs b/crates/telar-core/src/case/lib/queries.rs
-index 0f7b36e..8e0894c 100644
---- a/crates/telar-core/src/case/lib/queries.rs
-+++ b/crates/telar-core/src/case/lib/queries.rs
-@@ -284,7 +284,7 @@ fn step_payable_by(
-     (table, rec): (&CaseTable, &CaseRecord),
-     (role, labels): (&RoleName, Option<&SeatLabels>),
- ) -> bool {
--    if bound_spent(step, rec) || closes_over_open_children(proto, step, table, rec) {
-+    if bound_spent(step, rec) || (closes_over_open_children(proto, step, table, rec) && false) {
-         return false;
-     }
-     let authorization = step.authorization();
+diff --git a/crates/telar-core/src/case/lib/admission.rs b/crates/telar-core/src/case/lib/admission.rs
+index 3d6cccc..7b2736f 100644
+--- a/crates/telar-core/src/case/lib/admission.rs
++++ b/crates/telar-core/src/case/lib/admission.rs
+@@ -155,6 +155,9 @@ fn admit_answer(
+         shape: debt.shape().clone(),
+         payload: variant_payload(tag, variant),
+     };
++    if proto.is_final(&step.to) {
++        return Ok(Admission::Step(step.name));
++    }
+     let needs = (&evidence, proof.as_ref());
+     verify_answer_step_needs(table, (&proto, &step), case_id, needs, Some(&computed))?;
+     Ok(Admission::Step(step.name))
