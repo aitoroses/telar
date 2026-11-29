@@ -122,7 +122,8 @@ A refusal exits 1 and prints `<CODE>: <detail>` on stderr. Field problems are th
 | `UNKNOWN_MESSAGE` | The message was never sent to your seat. | Read only messages your view lists. |
 | `MESSAGE_NOT_DELIVERED` | The message was withheld from your seat. | Nothing to read. Wait for a redelivery. |
 | `WRONG_ROLE`, `WRONG_SEAT_LABEL`, `SEAT_NOT_ELIGIBLE`, `SEAT_CLOSED` | This seat cannot answer here. | Stop and tell the host. |
-| `CASE_NOT_OPEN`, `UNSATISFIED_NEED`, `OPEN_CHILDREN_REMAIN`, `BOUND_REACHED`, `UNAUTHORIZED_CLASS` | The step cannot be taken now. | Show again. The debt is no longer listed. |
+| `BOUND_REACHED` | The step's bound is at its limit. On `answer`, the first refusal records `bound-limit-reached` on the trail (`check` writes nothing). | If `check` returned it, submit the draft with `answer` to record the limit. Then show again: `show` drops the exhausted step and lists the step the bound opens (or `Hold`/`Abort` for the `onLimit` role). |
+| `CASE_NOT_OPEN`, `UNSATISFIED_NEED`, `OPEN_CHILDREN_REMAIN`, `UNAUTHORIZED_CLASS` | The step cannot be taken now. | Show again. The debt is no longer listed. |
 | `INVALID_INPUT`, `INVALID_SPEC`, `TRAIL_EXISTS` | `apply` got a bad inputs file or spec, or `--spec` on a trail that has one. | Fix the file, or drop `--spec`. |
 | `READ_ERROR`, `WRITE_ERROR`, `TRAIL_ERROR`, `REPLAY_ERROR`, `INTERNAL` | A file or the trail cannot be read or written. | Stop and report the full line. |
 
