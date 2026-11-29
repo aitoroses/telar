@@ -6,12 +6,15 @@ use rquickjs::promise::PromiseState;
 use rquickjs::{
     CatchResultExt, CaughtError, Context, Ctx, Module, Object, Persistent, Runtime, Value,
 };
-use std::sync::Arc;
+use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
+use std::sync::{Arc, Mutex};
+use telar_core::protocol::{Sha256Hex, parse_exact_json, sha256_bytes_hex};
 
 pub const DEFAULT_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_STACK_BYTES: usize = 1024 * 1024;
+
+const HOST_NS_GLOBAL: &str = "__telar_module_ns";
 
 type StartupCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
@@ -25,7 +28,6 @@ type PureIntrinsics = (
     intrinsic::TypedArrays,
     intrinsic::Promise,
     intrinsic::WeakRef,
-    intrinsic::DOMException,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +59,7 @@ pub enum JsError {
     TimedOut,
     Runtime { message: String },
     MissingExport { name: &'static str },
+    InvalidDeclare { message: String },
     InvalidReply { message: String },
 }
 
@@ -73,6 +76,7 @@ impl fmt::Display for JsError {
             Self::TimedOut => write!(f, "JavaScript execution timed out"),
             Self::Runtime { message } => write!(f, "JavaScript runtime error: {message}"),
             Self::MissingExport { name } => write!(f, "module missing required export {name:?}"),
+            Self::InvalidDeclare { message } => write!(f, "invalid JavaScript declare: {message}"),
             Self::InvalidReply { message } => write!(f, "invalid JavaScript reply: {message}"),
         }
     }
@@ -112,37 +116,54 @@ impl VerifiedModule {
     }
 }
 
+struct InterruptSlot {
+    runtime: Runtime,
+    handler_installed: bool,
+}
+
 struct InterruptGuard<'a> {
-    runtime: &'a Runtime,
+    slot: &'a mut InterruptSlot,
 }
 
 impl Drop for InterruptGuard<'_> {
     fn drop(&mut self) {
-        self.runtime.set_interrupt_handler(None);
+        self.slot.runtime.set_interrupt_handler(None);
+        self.slot.handler_installed = false;
     }
 }
 
+fn check_expired<F: FnMut() -> bool>(expired: &Arc<Mutex<F>>) -> bool {
+    expired.lock().map_or(true, |mut guard| (*guard)())
+}
+
 fn with_interrupt<T>(
-    runtime: &Runtime,
-    mut expired: impl FnMut() -> bool + Send + 'static,
-    work: impl FnOnce() -> Result<T, JsError>,
+    slot: &mut InterruptSlot,
+    expired: impl FnMut() -> bool + Send + 'static,
+    work: impl FnOnce(&Runtime) -> Result<T, JsError>,
 ) -> Result<T, JsError> {
-    if expired() {
+    let shared = Arc::new(Mutex::new(expired));
+    if check_expired(&shared) {
         return Err(JsError::TimedOut);
     }
     let tripped = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&tripped);
-    runtime.set_interrupt_handler(Some(Box::new(move || {
-        if expired() {
-            flag.store(true, Ordering::SeqCst);
-            true
-        } else {
-            false
-        }
-    })));
-    let _guard = InterruptGuard { runtime };
-    let result = work();
-    if tripped.load(Ordering::SeqCst) {
+    let check = Arc::clone(&shared);
+    let guard = InterruptGuard { slot };
+    guard.slot.handler_installed = true;
+    guard
+        .slot
+        .runtime
+        .set_interrupt_handler(Some(Box::new(move || {
+            if check_expired(&check) {
+                flag.store(true, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        })));
+    let result = work(&guard.slot.runtime);
+    drop(guard);
+    if tripped.load(Ordering::SeqCst) || check_expired(&shared) {
         return Err(JsError::TimedOut);
     }
     result
@@ -187,11 +208,28 @@ fn stringify_value<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<String, JsE
     })
 }
 
+fn store_namespace(ctx: &Ctx<'_>, saved: Persistent<Object<'static>>) -> Result<(), JsError> {
+    let ns = saved.restore(ctx).catch(ctx).map_err(map_caught)?;
+    ctx.globals()
+        .set(HOST_NS_GLOBAL, ns)
+        .catch(ctx)
+        .map_err(map_caught)
+}
+
+fn load_namespace(ctx: &Ctx<'_>) -> Result<Persistent<Object<'static>>, JsError> {
+    let ns: Object<'_> = ctx
+        .globals()
+        .get(HOST_NS_GLOBAL)
+        .catch(ctx)
+        .map_err(map_caught)?;
+    Ok(Persistent::save(ctx, ns))
+}
+
 pub struct JsPlugin {
-    namespace: Persistent<Object<'static>>,
+    host_context: Context,
     context: Context,
-    runtime: Runtime,
-    startup_expired: StartupCheck,
+    runtime: InterruptSlot,
+    startup_expired: AssertUnwindSafe<StartupCheck>,
 }
 
 impl fmt::Debug for JsPlugin {
@@ -211,51 +249,61 @@ impl JsPlugin {
         })?;
         runtime.set_memory_limit(limits.memory_bytes);
         runtime.set_max_stack_size(limits.max_stack_bytes);
+        let host_context = Context::custom::<()>(&runtime).map_err(|err| JsError::Runtime {
+            message: err.to_string(),
+        })?;
         let context =
             Context::custom::<PureIntrinsics>(&runtime).map_err(|err| JsError::Runtime {
                 message: err.to_string(),
             })?;
         context.with(|ctx| strip_host_globals(&ctx))?;
+        let mut slot = InterruptSlot {
+            runtime,
+            handler_installed: false,
+        };
         let startup_expired: StartupCheck = Arc::new(startup_expired);
         let check = Arc::clone(&startup_expired);
-        let namespace = with_interrupt(
-            &runtime,
+        with_interrupt(
+            &mut slot,
             move || check(),
-            || {
-                let ns = context.with(|ctx| evaluate_module(&ctx, &module.source))?;
-                if runtime.is_job_pending() {
+            |rt| {
+                let saved = context.with(|ctx| evaluate_module(&ctx, &module.source))?;
+                if rt.is_job_pending() {
                     return Err(JsError::Runtime {
                         message: String::from("module left pending asynchronous jobs"),
                     });
                 }
-                Ok(ns)
+                host_context.with(|ctx| store_namespace(&ctx, saved))
             },
         )?;
         Ok(Self {
-            namespace,
+            host_context,
             context,
-            runtime,
-            startup_expired,
+            runtime: slot,
+            startup_expired: AssertUnwindSafe(startup_expired),
         })
     }
 
-    pub fn declare_line(&self) -> Result<String, JsError> {
-        let check = Arc::clone(&self.startup_expired);
+    pub fn declare_line(&mut self) -> Result<String, JsError> {
+        let check = Arc::clone(&self.startup_expired.0);
         with_interrupt(
-            &self.runtime,
+            &mut self.runtime,
             move || check(),
-            || self.context.with(|ctx| read_declare(&ctx, &self.namespace)),
+            |_| {
+                let saved = self.host_context.with(|ctx| load_namespace(&ctx))?;
+                self.context.with(|ctx| read_declare(&ctx, &saved))
+            },
         )
     }
 
     pub fn call_line(
-        &self,
+        &mut self,
         line: &str,
         expired: impl FnMut() -> bool + Send + 'static,
     ) -> Result<String, JsError> {
-        with_interrupt(&self.runtime, expired, || {
-            self.context
-                .with(|ctx| invoke_call(&ctx, &self.namespace, line))
+        with_interrupt(&mut self.runtime, expired, |_| {
+            let saved = self.host_context.with(|ctx| load_namespace(&ctx))?;
+            self.context.with(|ctx| invoke_call(&ctx, &saved, line))
         })
     }
 }
@@ -287,13 +335,41 @@ fn evaluate_module(ctx: &Ctx<'_>, source: &str) -> Result<Persistent<Object<'sta
     Ok(Persistent::save(ctx, ns))
 }
 
+fn validate_declare_capabilities(json: &str) -> Result<(), JsError> {
+    let parsed = parse_exact_json(json).map_err(|err| JsError::InvalidDeclare {
+        message: err.to_string(),
+    })?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(JsError::InvalidDeclare {
+            message: String::from("declare must serialize to a JSON object"),
+        });
+    };
+    let Some(capabilities) = obj.get("capabilities") else {
+        return Ok(());
+    };
+    let Some(items) = capabilities.as_array() else {
+        return Err(JsError::InvalidDeclare {
+            message: String::from("declare.capabilities must be an empty array"),
+        });
+    };
+    if items.is_empty() {
+        Ok(())
+    } else {
+        Err(JsError::InvalidDeclare {
+            message: String::from("declare.capabilities must be empty"),
+        })
+    }
+}
+
 fn read_declare(ctx: &Ctx<'_>, saved: &Persistent<Object<'static>>) -> Result<String, JsError> {
     let ns = saved.clone().restore(ctx).catch(ctx).map_err(map_caught)?;
     let value: Value<'_> = ns.get("declare").catch(ctx).map_err(map_caught)?;
     if value.is_undefined() {
         return Err(JsError::MissingExport { name: "declare" });
     }
-    stringify_value(ctx, value)
+    let line = stringify_value(ctx, value)?;
+    validate_declare_capabilities(&line)?;
+    Ok(line)
 }
 
 fn invoke_call(
@@ -310,3 +386,12 @@ fn invoke_call(
     let reply: Value<'_> = func.call((arg,)).catch(ctx).map_err(map_caught)?;
     stringify_value(ctx, reply)
 }
+
+const _: fn() = || {
+    const fn assert_send<T: Send>() {}
+    const fn assert_unwind_safe<T: UnwindSafe>() {}
+    const fn assert_ref_unwind_safe<T: RefUnwindSafe>() {}
+    assert_send::<JsPlugin>();
+    assert_unwind_safe::<JsPlugin>();
+    assert_ref_unwind_safe::<JsPlugin>();
+};
