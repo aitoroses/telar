@@ -116,6 +116,7 @@ mod withheld {
 
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
+    use std::slice;
     use telar_core::case::{
         DebtSubject, Engine, EngineError, OpenDebt, SendMessageRequest, replay_from_store_with,
     };
@@ -279,8 +280,11 @@ mod withheld {
         let refused = eng.admit_answer(&case, &first, owed.clone(), &ok);
         assert!(matches!(refused, Err(EngineError::DebtNotOpen { .. })));
         eng.bind_seat(role("lead"), SeatBinding::All).unwrap();
-        assert_eq!(message_debts(&eng.debts(&case)), [owed.clone()]);
-        assert_eq!(message_debts(&eng.seat_debts(&late)), [owed.clone()]);
+        assert_eq!(message_debts(&eng.debts(&case)), slice::from_ref(&owed));
+        assert_eq!(
+            message_debts(&eng.seat_debts(&late)),
+            slice::from_ref(&owed)
+        );
         let admitted = eng.admit_answer(&case, &late, owed, &ok).unwrap();
         eng.submit_answer(&late, admitted).unwrap();
         assert_eq!(message_debts(&eng.debts(&case)), []);
