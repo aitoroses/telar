@@ -229,17 +229,39 @@ fn active_seats(engine: &TrailEngine) -> impl Iterator<Item = &SeatId> {
         .map(|(id, _)| id)
 }
 
+fn same_debt(a: &OpenDebt, b: &OpenDebt) -> bool {
+    (a.case_id(), a.role(), a.shape()) == (b.case_id(), b.role(), b.shape())
+        && (a.subject(), a.reason()) == (b.subject(), b.reason())
+}
+
+fn uncovered(debt: &OpenDebt, seated: &[OpenDebt]) -> Option<Value> {
+    let covering: Vec<&OpenDebt> = seated.iter().filter(|s| same_debt(s, debt)).collect();
+    let covers = |v: &String| {
+        covering
+            .iter()
+            .any(|s| s.variants().is_none_or(|sv| sv.contains(v)))
+    };
+    let variants = match debt.variants() {
+        None => covering.is_empty().then_some(Value::Null)?,
+        Some(all) => {
+            let left: Vec<&String> = all.iter().filter(|v| !covers(v)).collect();
+            (!left.is_empty()).then(|| json!(left))?
+        }
+    };
+    let mut value = debt_value(debt);
+    if let Some(map) = value.as_object_mut() {
+        map.insert("variants".to_owned(), variants);
+    }
+    Some(value)
+}
+
 fn unseated_debts(engine: &TrailEngine) -> Vec<Value> {
     let seated: Vec<OpenDebt> = active_seats(engine)
         .flat_map(|sid| engine.seat_debts(sid))
         .collect();
-    let all = engine
-        .snapshots()
-        .into_keys()
-        .flat_map(|cid| engine.debts(&cid));
-    all.filter(|debt| !seated.contains(debt))
-        .map(|debt| debt_value(&debt))
-        .collect()
+    let cases = engine.snapshots().into_keys();
+    let debts = cases.flat_map(|cid| engine.debts(&cid));
+    debts.filter_map(|debt| uncovered(&debt, &seated)).collect()
 }
 
 fn unread_seats(engine: &TrailEngine) -> Vec<Value> {

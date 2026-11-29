@@ -1,0 +1,10 @@
+{
+  "format": "telar.scenario/1",
+  "id": "show/rung-one",
+  "title": "Only the cheap rung is seated, so the strong variant is unseated",
+  "spec": "rung.spec.json",
+  "steps": [
+    {"input": {"kind": "open", "protocol": "work", "data": {}, "as": "c"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "writer", "labels": {"rung": "cheap"}, "as": "cheap"}}
+  ]
+}

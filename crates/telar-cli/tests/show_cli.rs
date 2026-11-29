@@ -17,6 +17,13 @@ mod tests {
     const READER_2: &str = "s-000003";
     const BRIEF_1: &str = "f-000004";
     const BRIEF_2: &str = "f-000007";
+    const HOLD_M1: &str = concat!(
+        r#"printf '%s\n' '{"type":"declare","v":1,"name":"guild-send","fills":["hook:guild.send"]}';"#,
+        r#"while IFS= read -r line; do "#,
+        r#"id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p');"#,
+        r#"case "$line" in *m-1*) printf '{"type":"answer","id":"%s","value":{"allow":false,"reason":"held"}}\n' "$id";;"#,
+        r#"*) printf '{"type":"answer","id":"%s","value":{"allow":true}}\n' "$id";; esac; done"#
+    );
 
     fn telar() -> Command {
         assert_cmd::cargo::cargo_bin_cmd!("telar")
@@ -188,5 +195,59 @@ mod tests {
             .assert()
             .code(0);
         assert_eq!(show(&trail, None)["endedSeats"], json!([READER_1]));
+    }
+
+    #[test]
+    fn host_counts_a_variant_as_seated_when_any_seat_can_pay_it() {
+        let dir = scratch("show-rungs").unwrap();
+        let strong =
+            json!([{"case": OUTCOME, "role": "writer", "shape": "pick", "variants": ["Strong"]}]);
+        assert_eq!(
+            show(&trail(&dir, "rung-one"), None)["unseatedDebts"],
+            strong
+        );
+        assert_eq!(
+            show(&trail(&dir, "rung-both"), None)["unseatedDebts"],
+            json!([])
+        );
+    }
+
+    fn hooked(verb: &str, trail: &Path) -> Command {
+        let mut cmd = telar();
+        cmd.args([verb, "--trail"]).arg(trail);
+        cmd.args([
+            "--plugin", "guild", "--exec", "/bin/sh", "--arg", "-c", "--arg", HOLD_M1,
+        ]);
+        cmd
+    }
+
+    #[test]
+    fn a_closed_seat_keeps_its_withheld_message_after_the_redelivery() {
+        let dir = scratch("show-withheld").unwrap();
+        let trail = dir.join("withheld.sqlite");
+        telar()
+            .args(["scenario", "run", "--trail"])
+            .arg(&trail)
+            .args([
+                "--plugin", "guild", "--exec", "/bin/sh", "--arg", "-c", "--arg", HOLD_M1,
+            ])
+            .arg(format!("{FIXTURES}/withheld.scenario.json"))
+            .assert()
+            .code(0);
+        let out = hooked("show", &trail)
+            .args(["--seat", READER_1, "--json"])
+            .assert()
+            .code(0);
+        let view: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        assert_eq!(view["seat"]["phase"], json!("closed"));
+        assert_eq!(
+            view["messages"],
+            json!([{"case": OUTCOME, "message": "f-000005", "kind": "brief", "ack": "open",
+                    "delivery": "withheld", "text": null, "read": false}])
+        );
+        let read = hooked("read", &trail)
+            .args(["--seat", READER_1, "--message", "f-000005"])
+            .assert();
+        read.code(1).stderr(contains("SEAT_CLOSED"));
     }
 }

@@ -2,6 +2,7 @@ use super::delivery::{AckStatus, RecordedMessage};
 use super::{CaseRecord, CaseTable};
 use crate::protocol::{CaseId, FactId, MessageKindName};
 use crate::seat::{SeatId, SeatRecord, seat_eligible_for_case};
+use crate::trail::Fact;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SeatDelivery {
@@ -32,7 +33,7 @@ fn seat_message(case_id: &CaseId, msg: &RecordedMessage, seat_id: &SeatId) -> Op
             rendered: msg.rendered.clone(),
             read,
         }
-    } else if msg.withheld_seats.contains(seat_id) {
+    } else if msg.withheld_from.contains(seat_id) {
         SeatDelivery::Withheld
     } else {
         return None;
@@ -61,4 +62,20 @@ pub(super) fn compute_seat_cases(table: &CaseTable, seat_id: &SeatId) -> Vec<Cas
     let admits = |rec: &&CaseRecord| seat_eligible_for_case(active, rec.seating()).is_some();
     let cases = table.cases.values().filter(admits);
     cases.map(|rec| rec.snapshot.id().clone()).collect()
+}
+
+pub(super) fn record_withholding(table: &mut CaseTable, fact: &Fact) {
+    let Fact::MessageWithheld {
+        case_id,
+        message,
+        seat_id,
+        ..
+    } = fact
+    else {
+        return;
+    };
+    let rec = table.cases.get_mut(case_id);
+    if let Some(msg) = rec.and_then(|rec| rec.messages.iter_mut().find(|m| &m.fact_id == message)) {
+        msg.withheld_from.insert(seat_id.clone());
+    }
 }
