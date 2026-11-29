@@ -1,0 +1,13 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/labelled-steps",
+  "title": "Only the strong step can move a work case: its writer seat closes and a second case opens",
+  "spec": "labelled-steps.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "writer", "labels": {"rung": "strong"}, "as": "w"}},
+    {"input": {"kind": "open", "protocol": "work", "data": {}, "as": "c1"}},
+    {"input": {"kind": "answer", "case": "$c1", "seat": "$w", "payload": {"_tag": "Strong"}}},
+    {"input": {"kind": "close-seat", "seat": "$w"}},
+    {"input": {"kind": "open", "protocol": "work", "data": {}, "as": "c2"}}
+  ]
+}

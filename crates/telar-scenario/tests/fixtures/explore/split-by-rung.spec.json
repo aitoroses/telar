@@ -1,0 +1,38 @@
+{
+  "format": "telar.spec/1",
+  "name": "split-by-rung",
+  "governedBy": "ops",
+  "schemas": {
+    "empty": {"kind": "struct", "fields": {}},
+    "split-ans": {"kind": "union", "tag": "_tag", "variants": {"None": {"kind": "struct", "fields": {}}, "One": {"kind": "struct", "fields": {}}}}
+  },
+  "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
+  "roles": {"lead": {"view": "all", "seatLabels": {"rung": ["cheap", "strong"]}}, "worker": {"view": "all"}},
+  "checks": {},
+  "actions": {},
+  "messages": {},
+  "root": "job",
+  "protocols": {
+    "job": {
+      "states": ["split", "waiting-parts", "done"],
+      "start": "split",
+      "final": ["done"],
+      "data": "empty",
+      "children": ["part"],
+      "steps": [
+        {"name": "split-none", "from": "split", "to": "waiting-parts", "needs": [{"kind": "answer", "roles": ["lead"], "shape": "split-ans", "variants": ["None"], "seatLabel": {"key": "rung", "values": ["strong"]}}], "then": []},
+        {"name": "split-one", "from": "split", "to": "waiting-parts", "needs": [{"kind": "answer", "roles": ["lead"], "shape": "split-ans", "variants": ["One"], "seatLabel": {"key": "rung", "values": ["cheap"]}}], "then": [{"kind": "open-child", "protocol": "part", "forRole": "worker", "dataMap": {}}]},
+        {"name": "merge", "from": "waiting-parts", "to": "done", "needs": [{"kind": "children", "protocol": "part", "condition": "ended", "allowEmpty": false}], "then": []}
+      ]
+    },
+    "part": {
+      "states": ["open", "done"],
+      "start": "open",
+      "final": ["done"],
+      "data": "empty",
+      "children": [],
+      "steps": [{"name": "finish", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["worker"], "shape": "empty"}], "then": []}]
+    }
+  },
+  "roster": {"seating": {}, "caps": {}, "grants": {}}
+}

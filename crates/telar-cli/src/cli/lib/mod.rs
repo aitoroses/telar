@@ -1,10 +1,12 @@
 mod draft;
+mod explore;
 mod plugins;
 
 use self::draft::{
     DraftArgs, DraftFileArgs, cmd_answer, cmd_check_draft, cmd_draft, parse_draft_args,
     parse_draft_file_args,
 };
+use self::explore::{ExploreArgs, cmd_explore, parse_explore_args};
 use self::plugins::{PluginArgParser, PluginSpec, mint_process_power};
 use core::slice;
 use std::env;
@@ -29,7 +31,7 @@ pub(super) fn default_validators() -> ValidatorRegistry {
     registry
 }
 
-fn default_evaluators() -> EvaluatorRegistry {
+pub(super) fn default_evaluators() -> EvaluatorRegistry {
     let mut registry = EvaluatorRegistry::new();
     register_evaluators(&mut registry);
     registry
@@ -55,6 +57,7 @@ enum Command {
     ScenarioReplay {
         trail_path: String,
     },
+    ScenarioExplore(ExploreArgs),
     Draft(DraftArgs),
     CheckDraft(DraftFileArgs),
     Answer(DraftFileArgs),
@@ -92,12 +95,16 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
             &mut streams,
         ),
         Ok(Command::ScenarioReplay { trail_path }) => cmd_replay(&trail_path, &mut streams),
+        Ok(Command::ScenarioExplore(explore_args)) => cmd_explore(&explore_args, &mut streams),
         Ok(Command::Draft(draft_args)) => cmd_draft(&draft_args, &mut streams),
         Ok(Command::CheckDraft(file_args)) => cmd_check_draft(&file_args, &mut streams),
         Ok(Command::Answer(file_args)) => cmd_answer(&file_args, &mut streams),
         Err(msg) => {
             writeln!(streams.err, "error: {msg}")?;
-            Ok(ExitCode::from(1))
+            let explore = args
+                .get(..2)
+                .is_some_and(|head| head == ["scenario", "explore"]);
+            Ok(ExitCode::from(if explore { 2 } else { 1 }))
         }
     }
 }
@@ -120,8 +127,11 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         }
         (Some("scenario"), Some("run")) => parse_run_args(args.get(2..).unwrap_or_default()),
         (Some("scenario"), Some("replay")) => parse_replay_args(args.get(2..).unwrap_or_default()),
+        (Some("scenario"), Some("explore")) => {
+            parse_explore_args(args.get(2..).unwrap_or_default()).map(Command::ScenarioExplore)
+        }
         _ => Err(String::from(
-            "usage: telar <--version | draft ... | check <file | scenario ...> | answer ... | scenario run ... | scenario replay <trail.sqlite>>",
+            "usage: telar <--version | draft ... | check <file | scenario ...> | answer ... | scenario run ... | scenario replay <trail.sqlite> | scenario explore ...>",
         )),
     }
 }
@@ -389,7 +399,7 @@ fn report_outcome<O: Write, E: Write>(
     }
 }
 
-fn write_issues(
+pub(super) fn write_issues(
     raw_path: &str,
     issues: &[ValidationIssue],
     err: &mut impl Write,

@@ -1,0 +1,12 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/live-seat",
+  "title": "The lead keeps its seat, so after reading the brief it can still send the reply the case waits on",
+  "spec": "clock-receipt.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "writer", "as": "w"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {"input": {"kind": "open", "protocol": "work", "data": {}, "as": "c"}},
+    {"input": {"kind": "answer", "case": "$c", "seat": "$w", "payload": {}}}
+  ]
+}

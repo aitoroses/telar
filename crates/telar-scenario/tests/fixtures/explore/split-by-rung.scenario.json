@@ -1,0 +1,19 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/split-by-rung",
+  "title": "Only a strong lead splits into no parts, and its seat closes: a cheap lead still splits into one",
+  "spec": "split-by-rung.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "labels": {"rung": "strong"}, "as": "ls"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "labels": {"rung": "cheap"}, "as": "lc"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "worker", "as": "w"}},
+    {"input": {"kind": "open", "protocol": "job", "data": {}, "as": "j1"}},
+    {"input": {"kind": "answer", "case": "$j1", "seat": "$lc", "payload": {"_tag": "One"}}, "bind": {"p1": {"kind": "case", "protocol": "part"}}},
+    {"input": {"kind": "answer", "case": "$p1", "seat": "$w", "payload": {}}},
+    {"input": {"kind": "open", "protocol": "job", "data": {}, "as": "j2"}},
+    {"input": {"kind": "answer", "case": "$j2", "seat": "$ls", "payload": {"_tag": "None"}}},
+    {"input": {"kind": "cancel", "case": "$j2", "reason": "split into no parts"}},
+    {"input": {"kind": "close-seat", "seat": "$ls"}},
+    {"input": {"kind": "open", "protocol": "job", "data": {}, "as": "j3"}}
+  ]
+}

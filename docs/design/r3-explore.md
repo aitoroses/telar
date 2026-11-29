@@ -93,7 +93,7 @@ They come first because R3 PR 1 cannot otherwise be written without copying the 
 PR 1a fixtures, with the expected result:
 
 - `zero-part-split`: B2. `STRANDED` in `waiting-parts`.
-- `missed-ack-for-lead`: guild T9 P1. `STRANDED`.
+- `missed-ack-for-lead`: guild T9 P1. Not stranded, because A5 seats `chief`, the role that answers it (ADR 0035).
 - `blind-child`: rule C. Not stranded.
 - `withheld-brief`: P5. Not stranded.
 - `clock-receipt`: not stranded, then the miss.
@@ -120,7 +120,7 @@ PR 1b fixtures:
 
 Status: Accepted (with R3 PR 1a).
 
-**Context.** Four of guild T8's six defects were liveness (B1, B2, N2, L1), found by hand in readings. telar's explorer checks "every case can end" only on telar's own test specs. R1 made debts mean payable now, and R2 refuses statically unpayable authorization at admission. Neither can see a world-dependent stranding, such as a split with zero parts or a miss opening a case only another role can answer.
+**Context.** Four of guild T8's six defects were liveness (B1, B2, N2, L1), found by hand in readings. telar's explorer checks "every case can end" only on telar's own test specs. R1 made debts mean payable now, and R2 refuses statically unpayable authorization at admission. Neither can see a world-dependent stranding, such as a split with zero parts.
 
 **Decision.**
 
@@ -146,7 +146,7 @@ Size: about 200 lines. It lands after telar 1b is pinned.
 - **Guild trips:**
   - A send hook that withholds a Brief from the User produces no `STRANDED` (P5).
   - Scenario packs that index steps by position are not affected, because explore reads only the final trail.
-  - Guild's T9 P1 (`missed-ack` for `lead`) shows up as `STRANDED` until P1 is fixed in guild.
+  - Guild's T9 P1 (`missed-ack` for `lead`) is not reported as `STRANDED`, because A5 seats the role that answers it (ADR 0035).
 
 ## Order
 

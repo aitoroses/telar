@@ -1,0 +1,30 @@
+{
+  "format": "telar.spec/1",
+  "name": "withheld-brief",
+  "governedBy": "ops",
+  "hooks": {"send": "guild.send"},
+  "schemas": {
+    "empty": {"kind": "struct", "fields": {}},
+    "str": {"kind": "string", "nonEmpty": true},
+    "note": {"kind": "struct", "fields": {"text": {"schema": {"kind": "ref", "schema": "str"}}}}
+  },
+  "classes": {"ops": {"authorizedRoles": ["cos"], "requires": [], "admitsImpossible": false}},
+  "roles": {"cos": {"view": "all"}, "user": {"view": "all"}},
+  "checks": {},
+  "actions": {},
+  "messages": {
+    "brief": {"payload": "note", "template": "{{text}}", "ack": {"kind": "read", "within": 1000, "onMiss": [{"kind": "redeliver"}]}}
+  },
+  "root": "conv",
+  "protocols": {
+    "conv": {
+      "states": ["open", "done"],
+      "start": "open",
+      "final": ["done"],
+      "data": "empty",
+      "children": [],
+      "steps": [{"name": "reply", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["cos"], "shape": "empty"}], "then": []}]
+    }
+  },
+  "roster": {"seating": {}, "caps": {}, "grants": {}}
+}

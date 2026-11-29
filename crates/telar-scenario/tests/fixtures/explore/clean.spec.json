@@ -1,0 +1,23 @@
+{
+  "format": "telar.spec/1",
+  "name": "clean",
+  "governedBy": "ops",
+  "schemas": {"empty": {"kind": "struct", "fields": {}}},
+  "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
+  "roles": {"lead": {"view": "all"}},
+  "checks": {},
+  "actions": {},
+  "messages": {},
+  "root": "job",
+  "protocols": {
+    "job": {
+      "states": ["open", "done"],
+      "start": "open",
+      "final": ["done"],
+      "data": "empty",
+      "children": [],
+      "steps": [{"name": "finish", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["lead"], "shape": "empty"}], "then": []}]
+    }
+  },
+  "roster": {"seating": {}, "caps": {}, "grants": {}}
+}
