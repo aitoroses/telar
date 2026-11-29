@@ -1,12 +1,17 @@
 mod apply;
+mod config_imports;
+mod configuration;
 mod draft;
 mod explore;
 mod installation;
 mod js_transport;
 mod plugins;
+mod release;
 mod show;
+mod typescript;
 
 use self::apply::{ApplyArgs, cmd_apply, parse_apply_args};
+use self::configuration::{cmd_check_config, cmd_init};
 use self::draft::{
     DraftArgs, DraftFileArgs, cmd_answer, cmd_check_draft, cmd_draft, parse_draft_args,
     parse_draft_file_args,
@@ -51,6 +56,8 @@ enum UnsupportedPolicy {
 
 enum Command {
     Version,
+    Init(String),
+    CheckConfig,
     CheckScenario {
         paths: Vec<String>,
     },
@@ -89,6 +96,8 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
             writeln!(streams.out, "telar {}", env!("CARGO_PKG_VERSION"))?;
             Ok(ExitCode::SUCCESS)
         }
+        Ok(Command::Init(source)) => cmd_init(&source, &mut streams),
+        Ok(Command::CheckConfig) => cmd_check_config(&mut streams),
         Ok(Command::CheckScenario { paths }) => cmd_check(&paths, &mut streams),
         Ok(Command::ScenarioRun {
             paths,
@@ -126,6 +135,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         return Ok(Command::Version);
     }
     match (first, second) {
+        (Some("init"), Some(source)) if args.len() == 2 => Ok(Command::Init(source.to_owned())),
+        (Some("init"), _) => Err(String::from("usage: telar init <installation>")),
+        (Some("check"), None) => Ok(Command::CheckConfig),
         (Some("check"), Some("scenario")) => parse_check_args(args.get(2..).unwrap_or_default()),
         (Some("check"), _) => parse_draft_file_args(args.get(1..).unwrap_or_default(), "check")
             .map(Command::CheckDraft),
@@ -150,7 +162,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             parse_explore_args(args.get(2..).unwrap_or_default()).map(Command::ScenarioExplore)
         }
         _ => Err(String::from(
-            "usage: telar <--version | apply ... | draft ... | check <file | scenario ...> | answer ... | show ... | read ... | scenario run ... | scenario replay <trail.sqlite> | scenario explore ...>",
+            "usage: telar <--version | init <installation> | apply ... | draft ... | check [file | scenario ...] | answer ... | show ... | read ... | scenario run ... | scenario replay <trail.sqlite> | scenario explore ...>",
         )),
     }
 }

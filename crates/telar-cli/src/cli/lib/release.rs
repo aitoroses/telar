@@ -1,0 +1,113 @@
+use super::grant_for_path;
+use std::env;
+use std::path::{Path, PathBuf};
+use telar_core::protocol::sha256_hex;
+use telar_core::world::{GrantIssuer, PowerKind};
+use telar_powers::files::{FilesError, FilesPower};
+use telar_powers::network::NetworkPower;
+
+const MODULE: &str = "installation.mjs";
+const TYPES: &str = "installation.d.mts";
+
+pub(super) struct GitHubRelease<'a> {
+    source: &'a str,
+    owner: &'a str,
+    repo: &'a str,
+    tag: &'a str,
+}
+
+impl<'a> GitHubRelease<'a> {
+    pub(super) fn parse(source: &'a str) -> Result<Option<Self>, String> {
+        let Some(raw) = source.strip_prefix("github:") else {
+            return Ok(None);
+        };
+        let invalid =
+            || format!("INVALID_INSTALLATION: expected github:owner/repo@tag, got {source:?}");
+        let (repository, tag) = raw.rsplit_once('@').ok_or_else(invalid)?;
+        let (owner, repo) = repository.split_once('/').ok_or_else(invalid)?;
+        if ![owner, repo, tag].into_iter().all(valid_segment) {
+            return Err(invalid());
+        }
+        Ok(Some(Self {
+            source,
+            owner,
+            repo,
+            tag,
+        }))
+    }
+
+    pub(super) fn module(&self) -> Result<Vec<u8>, String> {
+        self.asset(MODULE).map(|(text, _)| text.into_bytes())
+    }
+
+    pub(super) fn declarations(&self) -> Result<(String, PathBuf), String> {
+        self.asset(TYPES)
+    }
+
+    fn asset(&self, asset: &str) -> Result<(String, PathBuf), String> {
+        let (files, relative) = self.cache_path(asset)?;
+        let path = files.root().join(&relative);
+        match files.read_to_string(&relative) {
+            Ok(contents) => return Ok((contents, path)),
+            Err(FilesError::NotFound { .. }) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        let url = format!(
+            "https://github.com/{}/{}/releases/download/{}/{asset}",
+            self.owner, self.repo, self.tag
+        );
+        let kind = PowerKind::Network;
+        let grant = GrantIssuer::new(vec![kind.clone()])
+            .issue(kind)
+            .map_err(|err| err.to_string())?;
+        let network = NetworkPower::from_grant(grant).map_err(|err| err.to_string())?;
+        let contents = network
+            .get_text(&url)
+            .map_err(|err| format!("INSTALLATION_RELEASE: {url}: {err}"))?;
+        if files
+            .write_new_string(&relative, &contents)
+            .map_err(|err| err.to_string())?
+        {
+            return Ok((contents, path));
+        }
+        let contents = files
+            .read_to_string(&relative)
+            .map_err(|err| err.to_string())?;
+        Ok((contents, path))
+    }
+
+    fn cache_path(&self, asset: &str) -> Result<(FilesPower, String), String> {
+        let cache = env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        let cache = match cache {
+            Some(path) => path,
+            None => env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".cache"))
+                .ok_or_else(|| String::from("set XDG_CACHE_HOME or HOME to an absolute path"))?,
+        };
+        let cache = cache
+            .to_str()
+            .ok_or_else(|| String::from("non-UTF-8 cache path"))?;
+        let (files, root) = grant_for_path(cache)?;
+        let root = Path::new(&root)
+            .join("telar")
+            .join("releases")
+            .join(sha256_hex(self.source));
+        let relative = root
+            .join(asset)
+            .to_str()
+            .ok_or_else(|| String::from("non-UTF-8 cache path"))?
+            .to_owned();
+        Ok((files, relative))
+    }
+}
+
+fn valid_segment(segment: &str) -> bool {
+    !matches!(segment, "" | "." | "..")
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}

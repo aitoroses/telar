@@ -34,6 +34,12 @@ pub struct FilesPower {
     root: PathBuf,
 }
 
+#[derive(Clone, Copy)]
+enum PublishMode {
+    Replace,
+    Create,
+}
+
 impl FilesPower {
     pub fn from_grant(grant: Grant) -> Result<Self, GrantError> {
         match grant.kind() {
@@ -112,7 +118,21 @@ impl FilesPower {
         })
     }
 
+    pub fn replace_string(&self, relative_path: &str, content: &str) -> Result<(), FilesError> {
+        self.publish_string(relative_path, content, PublishMode::Replace)
+            .map(|_| ())
+    }
+
     pub fn write_new_string(&self, relative_path: &str, content: &str) -> Result<bool, FilesError> {
+        self.publish_string(relative_path, content, PublishMode::Create)
+    }
+
+    fn publish_string(
+        &self,
+        relative_path: &str,
+        content: &str,
+        mode: PublishMode,
+    ) -> Result<bool, FilesError> {
         let io_error = |err: io::Error| FilesError::Io {
             message: err.to_string(),
         };
@@ -124,6 +144,12 @@ impl FilesPower {
         })?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
         temporary.write_all(content.as_bytes()).map_err(io_error)?;
+        if matches!(mode, PublishMode::Replace) {
+            temporary
+                .persist(target)
+                .map_err(|err| io_error(err.error))?;
+            return Ok(true);
+        }
         match temporary.persist_noclobber(target) {
             Ok(_) => Ok(true),
             Err(err) if err.error.kind() == ErrorKind::AlreadyExists => Ok(false),

@@ -67,8 +67,17 @@ jobs:
           team="$(mktemp -d)"
           cp target/debug/telar "$team/telar"
           cp -R examples/score/. "$team/"
+          mkdir "$team/new-team"
+          cp "$team/telar" "$team"/installation.{mjs,d.mts} "$team/new-team/"
           cd "$team"
+          (
+            cd new-team
+            export PATH=""
+            ./telar init ./installation.mjs
+            ./telar check
+          )
           export PATH=""
+          ./telar check
           status=0
           ./telar apply --trail apply.sqlite --spec score.spec.json inputs.json || status=1
           ./telar scenario run --trail score.sqlite majority.scenario.json || status=1

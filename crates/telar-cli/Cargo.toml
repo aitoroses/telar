@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 oxc.workspace = true
+relative-path.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 telar-core.workspace = true
@@ -20,6 +21,9 @@ telar-powers.workspace = true
 telar-scenario.workspace = true
 telar-std.workspace = true
 telar-store.workspace = true
+tsrs_compiler.workspace = true
+tsrs_core.workspace = true
+tsrs_vfs.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true

@@ -1,10 +1,11 @@
-use core::error::Error;
+use core::error::Error as StdError;
 use core::fmt;
 use core::str;
 use rquickjs::context::intrinsic;
+use rquickjs::loader::{BuiltinLoader, BuiltinResolver};
 use rquickjs::promise::PromiseState;
 use rquickjs::{
-    CatchResultExt, CaughtError, Context, Ctx, Module, Object, Persistent, Runtime, Value,
+    CatchResultExt, CaughtError, Context, Ctx, Error, Module, Object, Persistent, Runtime, Value,
 };
 use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -82,7 +83,7 @@ impl fmt::Display for JsError {
     }
 }
 
-impl Error for JsError {}
+impl StdError for JsError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedModule {
@@ -108,6 +109,11 @@ impl VerifiedModule {
             source,
             sha256: expected.clone(),
         })
+    }
+
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     #[must_use]
@@ -250,19 +256,10 @@ impl JsPlugin {
         limits: Limits,
         startup_expired: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Self, JsError> {
-        let runtime = Runtime::new().map_err(|err| JsError::Runtime {
-            message: err.to_string(),
-        })?;
-        runtime.set_memory_limit(limits.memory_bytes);
-        runtime.set_max_stack_size(limits.max_stack_bytes);
-        let host_context = Context::custom::<()>(&runtime).map_err(|err| JsError::Runtime {
-            message: err.to_string(),
-        })?;
-        let context =
-            Context::custom::<PureIntrinsics>(&runtime).map_err(|err| JsError::Runtime {
-                message: err.to_string(),
-            })?;
-        context.with(|ctx| strip_host_globals(&ctx))?;
+        let runtime = new_runtime(limits)?;
+        let host_context =
+            Context::custom::<()>(&runtime).map_err(|error| runtime_error(&error))?;
+        let context = pure_context(&runtime)?;
         let mut slot = InterruptSlot {
             runtime,
             handler_installed: false,
@@ -273,7 +270,8 @@ impl JsPlugin {
             &mut slot,
             move || check(),
             |rt| {
-                let saved = context.with(|ctx| evaluate_module(&ctx, &module.source))?;
+                let saved =
+                    context.with(|ctx| evaluate_module(&ctx, "plugin.js", &module.source))?;
                 if rt.is_job_pending() {
                     return Err(JsError::Runtime {
                         message: String::from("module left pending asynchronous jobs"),
@@ -314,8 +312,66 @@ impl JsPlugin {
     }
 }
 
-fn evaluate_module(ctx: &Ctx<'_>, source: &str) -> Result<Persistent<Object<'static>>, JsError> {
-    let declared = Module::declare(ctx.clone(), "plugin.js", source.as_bytes())
+pub fn evaluate_config(
+    config: &str,
+    modules: impl IntoIterator<Item = (String, VerifiedModule)>,
+    expired: impl FnMut() -> bool + Send + 'static,
+) -> Result<String, JsError> {
+    let runtime = new_runtime(Limits::standard())?;
+    let mut resolver = BuiltinResolver::default();
+    let mut loader = BuiltinLoader::default();
+    for (name, module) in modules {
+        resolver.add_module(name.clone());
+        loader.add_module(name, module.source);
+    }
+    runtime.set_loader(resolver, loader);
+    let context = pure_context(&runtime)?;
+    let mut slot = InterruptSlot {
+        runtime,
+        handler_installed: false,
+    };
+    with_interrupt(&mut slot, expired, |runtime| {
+        let json = context.with(|ctx| {
+            let saved = evaluate_module(&ctx, "telar.config.js", config)?;
+            let namespace = saved.restore(&ctx).catch(&ctx).map_err(map_caught)?;
+            let value = namespace.get("default").catch(&ctx).map_err(map_caught)?;
+            stringify_value(&ctx, value)
+        })?;
+        if runtime.is_job_pending() {
+            return Err(JsError::Runtime {
+                message: String::from("configuration left pending asynchronous jobs"),
+            });
+        }
+        Ok(json)
+    })
+}
+
+fn new_runtime(limits: Limits) -> Result<Runtime, JsError> {
+    let runtime = Runtime::new().map_err(|error| runtime_error(&error))?;
+    runtime.set_memory_limit(limits.memory_bytes);
+    runtime.set_max_stack_size(limits.max_stack_bytes);
+    Ok(runtime)
+}
+
+fn pure_context(runtime: &Runtime) -> Result<Context, JsError> {
+    let context =
+        Context::custom::<PureIntrinsics>(runtime).map_err(|error| runtime_error(&error))?;
+    context.with(|ctx| strip_host_globals(&ctx))?;
+    Ok(context)
+}
+
+fn runtime_error(error: &Error) -> JsError {
+    JsError::Runtime {
+        message: error.to_string(),
+    }
+}
+
+fn evaluate_module(
+    ctx: &Ctx<'_>,
+    name: &str,
+    source: &str,
+) -> Result<Persistent<Object<'static>>, JsError> {
+    let declared = Module::declare(ctx.clone(), name, source.as_bytes())
         .catch(ctx)
         .map_err(map_caught)?;
     let (evaluated, promise) = declared.eval().catch(ctx).map_err(map_caught)?;
