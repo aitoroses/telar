@@ -23,6 +23,10 @@
         "seat": { "$ref": "#/$defs/nonEmptyString" },
         "role": { "$ref": "#/$defs/nonEmptyString" },
         "shape": { "$ref": "#/$defs/nonEmptyString" },
+        "message": {
+          "description": "The message whose ack debt this draft answers. Absent for a state debt.",
+          "$ref": "#/$defs/nonEmptyString"
+        },
         "variants": {
           "type": "array",
           "items": { "$ref": "#/$defs/nonEmptyString" }

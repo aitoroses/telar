@@ -685,6 +685,66 @@ mod tests {
         }
     }
 
+    fn stray_miss(e: &mut Vec<StoredEntry>, from: usize, attempt: u32) {
+        let mut copy = e[from].clone();
+        let tick = e.last().unwrap();
+        (copy.batch_id, copy.at_ms) = (tick.batch_id.clone(), tick.at_ms);
+        copy.id = String::from("f-999999");
+        reshape(&mut copy, |v| v["attempt"] = json!(attempt));
+        e.push(copy);
+    }
+
+    fn early(e: &mut [StoredEntry]) {
+        let at = e[0].at_ms.checked_sub(1).unwrap();
+        for x in e.iter_mut() {
+            x.at_ms = at;
+        }
+        reshape(&mut e[0], |v| v["at_ms"] = json!(at));
+    }
+
+    fn assert_restaged(errors: [ReplayError; 2]) {
+        for err in errors {
+            let restaged = matches!(err, ReplayError::RestageMismatch { .. });
+            assert!(restaged, "{err:?}");
+        }
+    }
+
+    #[test]
+    fn removed_due_miss_fails_replay() {
+        let mut w = world(&[], 2);
+        w.message("brief");
+        assert_eq!(kinds(&w.tick(1101)), MISS);
+        let n = w.eng.store().entries.len();
+        for err in w.fails(|e| drop(e.drain(n - 3..))) {
+            assert!(matches!(err, ReplayError::MissingDueMiss { .. }), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn duplicate_ack_missed_fails_replay() {
+        let mut w = world(&[], 2);
+        w.message("brief");
+        assert_eq!(kinds(&w.tick(1101)), MISS);
+        let miss = w.eng.store().entries.len() - 3;
+        assert_eq!(kinds(&w.tick(1200)), ["clock-advanced"]);
+        w.replays();
+        assert_restaged(w.fails(|e| stray_miss(e, miss, 1)));
+    }
+
+    #[test]
+    fn early_or_met_ack_missed_fails_replay() {
+        let mut w = world(&[], 2);
+        let m = w.message("brief");
+        assert_eq!(kinds(&w.tick(1101)), MISS);
+        let n = w.eng.store().entries.len();
+        assert_restaged(w.fails(|e| early(&mut e[n - 4..])));
+        w.eng.clock_mut().set(TimestampMs::new(1150));
+        assert_eq!(kinds(&w.read(&m).unwrap()), ["message-read"]);
+        assert_eq!(kinds(&w.tick(9000)), ["clock-advanced"]);
+        w.replays();
+        assert_restaged(w.fails(|e| stray_miss(e, n - 3, 2)));
+    }
+
     #[test]
     fn terminal_redeliver_stays_readable_then_silence_live_and_replay() {
         let mut w = world(&[], 2);
