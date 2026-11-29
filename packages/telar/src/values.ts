@@ -43,7 +43,7 @@ export type ArgInput<T = unknown> =
   | SeatRef
   | CauseRef
   | LiteralRef
-  | (T extends JsonValue ? T : never);
+  | (NonNullable<T> extends JsonValue ? NonNullable<T> : never);
 
 export type ArgMapInput<T extends Readonly<Record<string, unknown>>> = {
   readonly [K in keyof T]: ArgInput<T[K]>;
@@ -81,7 +81,7 @@ export function literal<const T extends JsonValue>(value: T): LiteralRef<T> {
 export interface EngineFieldDef<S extends AnyFieldSchemaEntry = AnyFieldSchemaEntry> {
   readonly kind: "engine-field";
   readonly schema: S;
-  readonly policy: EngineManagedFieldPolicy;
+  readonly policy?: EngineManagedFieldPolicy;
 }
 
 export type ProtocolFieldEntry = AnyFieldSchemaEntry | EngineFieldDef;
@@ -125,6 +125,7 @@ export const engine: {
     sourceField: string | FieldRef,
     opts?: EngineDigestOpts,
   ) => EngineFieldDef<S>;
+  readonly recorded: <S extends AnyFieldSchemaEntry>(schema: S) => EngineFieldDef<S>;
 } = Object.freeze(
   Object.assign(makeEngineField, {
     byField<S extends AnyTypeDef>(schema: S, opts: EngineByFieldOpts): EngineFieldDef<S> {
@@ -169,6 +170,9 @@ export const engine: {
             : {}),
         },
       });
+    },
+    recorded<S extends AnyFieldSchemaEntry>(schema: S): EngineFieldDef<S> {
+      return Object.freeze({ kind: "engine-field", schema });
     },
   }),
 );

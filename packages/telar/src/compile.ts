@@ -814,7 +814,9 @@ function lowerProtocolFieldMap(
     dataFields[k] = decl;
     if (isEngine) {
       hasEngine = true;
-      engineManaged[k] = entry.policy;
+      if (entry.policy !== undefined) {
+        engineManaged[k] = entry.policy;
+      }
     } else {
       openFields[k] = decl;
     }
@@ -830,7 +832,11 @@ function lowerProtocolFieldMap(
     { kind: "struct", fields: openFields },
     `schemas.${openDataName}`,
   );
-  return { dataName, openDataName, engineManagedFields: engineManaged };
+  return {
+    dataName,
+    openDataName,
+    ...(Object.keys(engineManaged).length > 0 ? { engineManagedFields: engineManaged } : {}),
+  };
 }
 
 function lowerProtocolData(ctx: CompileCtx, p: AnyProtocol): LoweredProtocolData {
