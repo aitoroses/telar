@@ -59,13 +59,12 @@ pub(super) fn check_receipt_case_and_seat<'a>(
     let active = seat
         .as_active()
         .ok_or_else(|| EngineError::SeatClosed { seat_id: sid() })?;
-    let eligible =
-        seat_eligible_for_case(active, case_id, rec.snapshot.scope()).ok_or_else(|| {
-            EngineError::SeatNotEligible {
-                seat_id: sid(),
-                case_id: cid(),
-            }
-        })?;
+    let eligible = seat_eligible_for_case(active, rec.seating()).ok_or_else(|| {
+        EngineError::SeatNotEligible {
+            seat_id: sid(),
+            case_id: cid(),
+        }
+    })?;
     Ok((rec, eligible))
 }
 

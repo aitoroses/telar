@@ -33,7 +33,7 @@ use crate::protocol::{
     ProtocolSpec, RoleName, StateName, StepName, ValidatorRegistry, cmp_data_map,
     validate_data_map,
 };
-use crate::seat::{SeatId, SeatLabels, SeatRecord, SeatView};
+use crate::seat::{SeatId, SeatLabels, SeatRecord, SeatView, SeatingCase};
 use crate::trail::{
     AnswerShape, BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation,
     ExtensionPoint, Fact, StepIndex, StoreError, StoredEntry, TrailError, TrailStore,
@@ -420,6 +420,7 @@ pub(super) struct CaseRecord {
     pub reached_bounds: BTreeSet<BoundKey>,
     pub bound_rule: BoundRule,
     pub delivery_rule: DeliveryRule,
+    pub case_bound_roles: BTreeSet<RoleName>,
     pub children: BTreeSet<CaseId>,
     pub messages: Vec<RecordedMessage>,
 }
@@ -459,11 +460,13 @@ pub(super) enum HookArgs {
     WithOrigin,
 }
 
+pub(super) type OpenRules = (BoundRule, DeliveryRule, BTreeSet<RoleName>);
+
 impl CaseRecord {
-    pub(super) const fn new_open(
+    pub(super) fn new_open(
         snapshot: CaseSnapshot,
         effective_bounds: BTreeMap<BoundKey, BoundLimit>,
-        (bound_rule, delivery_rule): (BoundRule, DeliveryRule),
+        (bound_rule, delivery_rule, case_bound_roles): OpenRules,
     ) -> Self {
         Self {
             snapshot,
@@ -475,8 +478,17 @@ impl CaseRecord {
             reached_bounds: BTreeSet::new(),
             bound_rule,
             delivery_rule,
+            case_bound_roles,
             children: BTreeSet::new(),
             messages: Vec::new(),
+        }
+    }
+
+    pub(super) fn seating(&self) -> SeatingCase<'_> {
+        SeatingCase {
+            id: &self.snapshot.id,
+            scope: self.snapshot.scope(),
+            case_bound_roles: &self.case_bound_roles,
         }
     }
 }

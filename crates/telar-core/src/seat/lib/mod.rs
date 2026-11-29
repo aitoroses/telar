@@ -215,18 +215,28 @@ impl Deref for EligibleSeat<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SeatingCase<'a> {
+    pub id: &'a CaseId,
+    pub scope: Option<&'a str>,
+    pub case_bound_roles: &'a BTreeSet<RoleName>,
+}
+
+fn binding_admits(seat: &SeatRecord, case: SeatingCase<'_>) -> bool {
+    let case_bound = case.case_bound_roles.contains(seat.role());
+    match seat.binding() {
+        SeatBinding::Case { case_id } => case_id == case.id,
+        SeatBinding::Scope { scope } => !case_bound && case.scope == Some(scope.as_str()),
+        SeatBinding::All => !case_bound,
+    }
+}
+
 #[must_use]
 pub fn seat_eligible_for_case<'a>(
     seat: ActiveSeat<'a>,
-    case_id: &CaseId,
-    case_scope: Option<&str>,
+    case: SeatingCase<'_>,
 ) -> Option<EligibleSeat<'a>> {
-    let ok = match seat.binding() {
-        SeatBinding::Case { case_id: bound } => bound == case_id,
-        SeatBinding::Scope { scope } => case_scope == Some(scope.as_str()),
-        SeatBinding::All => true,
-    };
-    ok.then_some(EligibleSeat(seat.record()))
+    binding_admits(seat.record(), case).then_some(EligibleSeat(seat.record()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,6 +266,17 @@ pub struct ViewCaseNode<'a> {
     pub predecessor: Option<&'a CaseId>,
     pub data: &'a DataMap,
     pub policy: ViewPolicy,
+    pub case_bound_roles: &'a BTreeSet<RoleName>,
+}
+
+impl<'a> ViewCaseNode<'a> {
+    const fn seating(&self) -> SeatingCase<'a> {
+        SeatingCase {
+            id: self.id,
+            scope: self.scope,
+            case_bound_roles: self.case_bound_roles,
+        }
+    }
 }
 
 #[must_use]
@@ -263,26 +284,9 @@ pub fn compute_seat_view(
     seat: &SeatRecord,
     nodes: &BTreeMap<CaseId, ViewCaseNode<'_>>,
 ) -> SeatView {
-    let anchors: Vec<CaseId> = match seat.binding() {
-        SeatBinding::Case { case_id } => {
-            if nodes.contains_key(case_id) {
-                vec![case_id.clone()]
-            } else {
-                Vec::new()
-            }
-        }
-        SeatBinding::Scope { scope } => nodes
-            .values()
-            .filter(|n| n.scope == Some(scope.as_str()))
-            .map(|n| n.id.clone())
-            .collect(),
-        SeatBinding::All => nodes.keys().cloned().collect(),
-    };
+    let anchors = nodes.values().filter(|n| binding_admits(seat, n.seating()));
     let mut visible = BTreeSet::new();
-    for id in anchors {
-        let Some(node) = nodes.get(&id) else {
-            continue;
-        };
+    for node in anchors {
         match node.policy.kind() {
             ViewKind::All => visible.extend(nodes.keys().cloned()),
             ViewKind::Blind => {
@@ -343,17 +347,24 @@ fn collect_lineage(
 #[cfg(test)]
 mod tests {
     use super::{
-        SeatBinding, SeatError, SeatId, SeatLabels, SeatRecord, ValidatedSeatBinding, ViewCaseNode,
-        ViewKind, ViewPolicy, compute_seat_view, seat_eligible_for_case,
+        SeatBinding, SeatError, SeatId, SeatLabels, SeatRecord, SeatingCase, ValidatedSeatBinding,
+        ViewCaseNode, ViewKind, ViewPolicy, compute_seat_view, seat_eligible_for_case,
     };
     use crate::protocol::{
         CaseId, DataMap, InstallationSpec, NonEmptyString, ProtocolName, RoleName,
     };
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const NONE_BOUND: &BTreeSet<RoleName> = &BTreeSet::new();
 
     fn is_seat_eligible(seat: &SeatRecord, case_id: &CaseId, case_scope: Option<&str>) -> bool {
+        let case = SeatingCase {
+            id: case_id,
+            scope: case_scope,
+            case_bound_roles: NONE_BOUND,
+        };
         seat.as_active()
-            .and_then(|active| seat_eligible_for_case(active, case_id, case_scope))
+            .and_then(|active| seat_eligible_for_case(active, case))
             .is_some()
     }
 
@@ -414,6 +425,7 @@ mod tests {
             } else {
                 ViewPolicy::new(ViewKind::Lineage).with_predecessor()
             },
+            case_bound_roles: NONE_BOUND,
         }
     }
 

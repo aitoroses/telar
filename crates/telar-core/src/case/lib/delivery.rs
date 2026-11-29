@@ -1,4 +1,4 @@
-use super::{CasePhase, CaseTable, DeliveryRule, HookArgs, ReplayError, TrackedRule};
+use super::{CasePhase, CaseRecord, CaseTable, DeliveryRule, HookArgs, ReplayError, TrackedRule};
 use crate::protocol::{
     AckDecl, CaseId, CasesSpec, ExactJson, FactId, MessageKindName, NamespacedName, RoleName,
 };
@@ -63,7 +63,7 @@ pub(super) fn record_message_and_queue_deliveries(
     spec: &CasesSpec,
     meta: MessageMeta<'_>,
 ) {
-    let scope = {
+    {
         let Some(rec) = table.cases.get_mut(meta.case_id) else {
             return;
         };
@@ -86,30 +86,27 @@ pub(super) fn record_message_and_queue_deliveries(
             deadline_base_at: meta.at,
             ack_status,
         });
-        rec.snapshot.scope().map(ToOwned::to_owned)
-    };
+    }
     let target = (meta.case_id, meta.fact_id);
-    queue_message_deliveries(
-        table,
-        target,
-        (meta.to_role, scope.as_deref()),
-        Attempt::FIRST,
-    );
+    queue_message_deliveries(table, target, meta.to_role, Attempt::FIRST);
 }
 
 pub(super) fn queue_message_deliveries(
     table: &mut CaseTable,
     (case_id, message): (&CaseId, &FactId),
-    (to_role, scope): (&RoleName, Option<&str>),
+    to_role: &RoleName,
     attempt: Attempt,
 ) {
+    let Some(case) = table.cases.get(case_id).map(CaseRecord::seating) else {
+        return;
+    };
     for (seat_id, seat) in &table.seats {
         if seat.role() != to_role {
             continue;
         }
         let eligible = seat
             .as_active()
-            .and_then(|active| seat_eligible_for_case(active, case_id, scope))
+            .and_then(|active| seat_eligible_for_case(active, case))
             .is_some();
         if eligible {
             table.pending_deliveries.push_back(PendingDelivery {
@@ -134,7 +131,7 @@ pub(super) fn queue_seat_bound_deliveries(table: &mut CaseTable, seat_id: &SeatI
         if !matches!(rec.delivery_rule, DeliveryRule::Tracked(_)) {
             continue;
         }
-        if seat_eligible_for_case(active, case_id, rec.snapshot.scope()).is_none() {
+        if seat_eligible_for_case(active, rec.seating()).is_none() {
             continue;
         }
         let open_case = rec.snapshot.phase() == CasePhase::Open;

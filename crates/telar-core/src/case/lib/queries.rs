@@ -6,7 +6,8 @@ use crate::protocol::{
     ProtocolSpec, RoleName, StepName, StepSpec,
 };
 use crate::seat::{
-    SeatId, SeatRecord, SeatView, ViewCaseNode, compute_seat_view, seat_eligible_for_case,
+    SeatId, SeatRecord, SeatView, ViewCaseNode, ViewPolicy, compute_seat_view,
+    seat_eligible_for_case,
 };
 use crate::trail::AnswerShape;
 use std::collections::{BTreeMap, BTreeSet};
@@ -275,8 +276,7 @@ pub(super) fn compute_seat_debts(
     };
     let mut out = Vec::new();
     for (case_id, rec) in &table.cases {
-        let scope = rec.snapshot.scope.as_ref().map(NonEmptyString::as_str);
-        if seat_eligible_for_case(active, case_id, scope).is_none() {
+        if seat_eligible_for_case(active, rec.seating()).is_none() {
             continue;
         }
         for debt in compute_case_debts(artifacts, table, (case_id, Some(active.record()))) {
@@ -286,6 +286,18 @@ pub(super) fn compute_seat_debts(
         }
     }
     out
+}
+
+pub(super) fn role_view(
+    spec: &CasesSpec,
+    proto: &ProtocolSpec,
+    role: &RoleName,
+) -> Option<ViewPolicy> {
+    let policy = proto
+        .role_views
+        .get(role)
+        .or_else(|| spec.roles().get(role));
+    policy.copied()
 }
 
 pub(super) fn compute_table_seat_view(
@@ -314,11 +326,7 @@ pub(super) fn compute_table_seat_view(
         let Some(proto) = spec.protocols().get(&rec.snapshot.protocol) else {
             continue;
         };
-        let Some(&policy) = proto
-            .role_views
-            .get(seat.role())
-            .or_else(|| spec.roles().get(seat.role()))
-        else {
+        let Some(policy) = role_view(spec, proto, seat.role()) else {
             continue;
         };
         nodes.insert(
@@ -332,6 +340,7 @@ pub(super) fn compute_table_seat_view(
                 predecessor: preds.get(cid),
                 data: &rec.snapshot.data,
                 policy,
+                case_bound_roles: &rec.case_bound_roles,
             },
         );
     }

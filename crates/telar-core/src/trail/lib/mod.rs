@@ -493,6 +493,7 @@ pub enum Fact {
         links_bounds: bool,
         tracks_delivery: bool,
         send_origin: bool,
+        blind_case_bound: bool,
     },
     SeatBound {
         seat_id: SeatId,
@@ -799,6 +800,7 @@ fn write_case_opened(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
         links_bounds,
         tracks_delivery,
         send_origin,
+        blind_case_bound,
     } = fact
     else {
         return;
@@ -807,6 +809,7 @@ fn write_case_opened(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
         ("links_bounds", links_bounds),
         ("tracks_delivery", tracks_delivery),
         ("send_origin", send_origin),
+        ("blind_case_bound", blind_case_bound),
     ];
     for (name, _) in markers.into_iter().filter(|(_, on)| **on) {
         map.insert(name.to_owned(), ExactJson::Bool(true));
@@ -1084,6 +1087,7 @@ fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErr
             "links_bounds",
             "tracks_delivery",
             "send_origin",
+            "blind_case_bound",
         ],
         KIND,
     )?;
@@ -1105,6 +1109,7 @@ fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErr
     let links_bounds = flag_true_when_present(obj, "links_bounds", KIND)?;
     let tracks_delivery = flag_true_when_present(obj, "tracks_delivery", KIND)?;
     let send_origin = flag_true_when_present(obj, "send_origin", KIND)?;
+    let blind_case_bound = flag_true_when_present(obj, "blind_case_bound", KIND)?;
     Ok(Fact::CaseOpened {
         case_id,
         protocol,
@@ -1116,6 +1121,7 @@ fn parse_case_opened(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErr
         links_bounds,
         tracks_delivery,
         send_origin,
+        blind_case_bound,
     })
 }
 
