@@ -1,10 +1,10 @@
 use super::digest::fill_digests;
 use super::{BatchAnswer, BatchMessage, CasePhase, CaseRecord, join_display};
 use crate::protocol::{
-    ArgValue, AuthorizationTarget, BoundKey, BoundLimit, BoundSpec, CaseId, CasesSpec, CauseField,
-    ClassName, DataMap, EffectSpec, ExactJson, ManagedFieldSource, MessageKindName, NonEmptyString,
-    ProtocolName, ProtocolSpec, RecordDataSource, RecordMode, RoleName, SeatField, StepBound,
-    StepName, StepSpec, ValidatorRegistry, validate_data_map,
+    ArgValue, Attempt, AuthorizationTarget, BoundKey, BoundLimit, BoundSpec, CaseId, CasesSpec,
+    CauseField, ClassName, DataMap, EffectSpec, ExactJson, FactId, ManagedFieldSource,
+    MessageKindName, NonEmptyString, ProtocolName, ProtocolSpec, RecordDataSource, RecordMode,
+    RoleName, SeatField, StepBound, StepName, StepSpec, ValidatorRegistry, validate_data_map,
 };
 use crate::seat::{EligibleSeat, SeatId};
 use std::collections::BTreeMap;
@@ -316,12 +316,22 @@ pub(in crate::case) enum PendingEffect {
         payload: DataMap,
         rendered: String,
     },
+    OpenForMiss {
+        case_id: CaseId,
+        message: FactId,
+        attempt: Attempt,
+        protocol: ProtocolName,
+        for_role: RoleName,
+        data: DataMap,
+    },
 }
 
 impl PendingEffect {
     pub(super) const fn owner_case_id(&self) -> &CaseId {
         match self {
-            Self::RecordData { case_id, .. } | Self::EmitMessage { case_id, .. } => case_id,
+            Self::RecordData { case_id, .. }
+            | Self::EmitMessage { case_id, .. }
+            | Self::OpenForMiss { case_id, .. } => case_id,
             Self::OpenChild { parent_case_id, .. } => parent_case_id,
         }
     }

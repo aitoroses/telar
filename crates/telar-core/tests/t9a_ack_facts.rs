@@ -203,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn engine_refuses_open_and_answer_acks_as_unsupported_while_redeliver_reads_are_admitted() {
+    fn engine_refuses_answer_acks_as_unsupported_while_reads_are_admitted_with_any_policy() {
         let original: Value = serde_json::from_str(SPEC).unwrap();
         let read = original["messages"]["ask-brief"]["ack"].clone();
         let answer = original["messages"]["ping"]["ack"].clone();
@@ -218,17 +218,13 @@ mod tests {
 
         new_engine(&ack_free_value()).unwrap();
         new_engine(&by_protocol).unwrap();
-        for (spec, feature) in [
-            (by_message_read, "message.ack.open"),
-            (by_message_answer, "message.ack.answer"),
-        ] {
-            let err = new_engine(&spec).unwrap_err();
-            assert_eq!(err.code(), "UNSUPPORTED", "{feature}");
-            assert!(
-                matches!(&err, EngineError::Unsupported { feature: f, .. } if f == feature),
-                "{err:?}"
-            );
-        }
+        new_engine(&by_message_read).unwrap();
+        let err = new_engine(&by_message_answer).unwrap_err();
+        assert_eq!(err.code(), "UNSUPPORTED");
+        assert!(
+            matches!(&err, EngineError::Unsupported { feature, .. } if feature == "message.ack.answer"),
+            "{err:?}"
+        );
         let acked = admit(&original);
         let mut store = TestStore::default();
         store

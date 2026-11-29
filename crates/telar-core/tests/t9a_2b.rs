@@ -17,57 +17,96 @@ mod tests {
     };
     use telar_core::seat::{SeatBinding, SeatId};
     use telar_core::trail::{
-        ExtensionObservation, ExtensionPoint, Fact, InputDigest, StepIndex, StoredProvenance,
+        Attempt, ExtensionObservation, ExtensionPoint, Fact, InputDigest, MissActionKind,
+        OpenOrigin, StepIndex, StoredProvenance,
     };
     use telar_core::world::{
         CheckEvaluator, Evaluation, EvaluatorError, GateError, ManualClock, SendGate, SendInput,
         SendVerdict,
     };
 
-    fn spec() -> InstallationSpec {
-        let msg = |on_miss: Value| {
-            let ack = json!({"kind": "read", "within": 1000, "onMiss": on_miss});
-            json!({"payload": "note", "template": "{{text}}", "ack": ack})
+    fn cmd(tag: &str) -> Value {
+        json!({"kind": "answer", "roles": ["writer"], "shape": "cmd", "variants": [tag]})
+    }
+
+    fn spawn() -> Value {
+        json!({"kind": "open-child", "protocol": "kid", "forRole": "writer", "dataMap": {"head": {"$field": "head"}}})
+    }
+
+    fn read_message(on_miss: &Value) -> Value {
+        let ack = json!({"kind": "read", "within": 1000, "onMiss": on_miss});
+        json!({"payload": "note", "template": "{{text}}", "ack": ack})
+    }
+
+    fn open_misses() -> (Value, Value) {
+        let esc = |note| json!({"kind": "open", "protocol": "esc", "forRole": "lead", "dataMap": {"message": {"$message": "id"}, "kind": {"$message": "kind"}, "toRole": {"$message": "toRole"}, "case": {"$message": "case"}, "note": {"$literal": note}}});
+        let linked = json!({"kind": "open", "protocol": "linked", "forRole": "lead", "dataMap": {"head": {"$message": "id"}}});
+        let lead_ends =
+            json!({"kind": "answer", "roles": ["lead"], "shape": "cmd", "variants": ["End"]});
+        let messages = json!({"late": read_message(&json!([esc("late")])),
+            "twice": read_message(&json!([esc("first"), linked]))});
+        let protocols = json!({
+            "esc": {"states": ["open", "triaged", "done"], "start": "open", "final": ["done"], "data": "escalation", "children": [], "steps": [
+                {"name": "triage", "from": "open", "to": "triaged", "needs": [], "then": []},
+                {"name": "settle", "from": "triaged", "to": "done", "needs": [cmd("End")], "then": []}]},
+            "linked": {"states": ["open", "done"], "start": "open", "final": ["done"], "data": "node", "children": [], "steps": [
+                {"name": "tick", "from": "open", "to": "open", "bound": {"max": 1, "onLimit": "lead"}, "needs": [cmd("Tick")], "then": []},
+                {"name": "escalate", "from": "open", "to": "done", "needs": [{"kind": "bound-reached", "step": "tick"}, lead_ends], "then": []}]},
+            "auto": {"states": ["start", "waiting", "done"], "start": "start", "final": ["done"], "data": "node", "children": ["kid"], "steps": [
+                {"name": "spawn", "from": "start", "to": "waiting", "needs": [], "then": [spawn()]},
+                {"name": "finish", "from": "waiting", "to": "done", "needs": [cmd("End")], "then": []}]}});
+        (messages, protocols)
+    }
+
+    fn extend(into: &mut Value, from: &Value) {
+        let (Some(into), Some(from)) = (into.as_object_mut(), from.as_object()) else {
+            panic!("only objects merge");
         };
+        into.extend(from.clone());
+    }
+
+    fn spec() -> InstallationSpec {
         let redeliver = json!({"kind": "redeliver"});
         let field = json!({"schema": {"kind": "ref", "schema": "str"}});
         let tag = json!({"kind": "struct", "fields": {}});
-        let cmd =
-            |tag| json!({"kind": "answer", "roles": ["writer"], "shape": "cmd", "variants": [tag]});
         let emit = |kind| json!({"kind": "emit-message", "messageKind": kind, "toRole": "lead", "payloadMap": {"text": {"$literal": "hi"}}});
         let check =
             |name| json!({"kind": "check", "check": name, "args": {"head": {"$field": "head"}}});
-        let spawn = json!({"kind": "open-child", "protocol": "kid", "forRole": "writer", "dataMap": {"head": {"$field": "head"}}});
         let cite = json!({"kind": "record-data", "mode": "set", "targetField": "cause", "value": {"$cause": "fact"}});
-        let raw = json!({
+        let mut raw = json!({
             "format": "telar.spec/1", "name": "t9a-2b", "governedBy": "ops", "hooks": {"send": "guild.send"},
             "schemas": {"str": {"kind": "string", "nonEmpty": true},
                 "note": {"kind": "struct", "fields": {"text": field}}, "node": {"kind": "struct", "fields": {"head": field}},
                 "vetted": {"kind": "struct", "fields": {"head": field, "cause": {"schema": {"kind": "ref", "schema": "str"}, "optional": true}}},
-                "cmd": {"kind": "union", "tag": "_tag", "variants": {"Tick": tag, "End": tag, "Rush": tag}}},
+                "escalation": {"kind": "struct", "fields": {"message": field, "kind": field, "toRole": field, "case": field, "note": field}},
+                "cmd": {"kind": "union", "tag": "_tag", "variants": {"Tick": tag, "End": tag, "Rush": tag, "Late": tag}}},
             "classes": {"ops": {"authorizedRoles": ["writer"], "requires": [], "admitsImpossible": false}},
             "roles": {"lead": {"view": "all"}, "writer": {"view": "all"}},
             "checks": {"world.ready": {"input": "node"}, "guild.probe": {"input": "node", "evaluator": "guild.probe"}},
             "actions": {},
-            "messages": {"brief": msg(json!([redeliver, redeliver])), "once": msg(json!([redeliver])),
+            "messages": {"brief": read_message(&json!([redeliver, redeliver])), "once": read_message(&json!([redeliver])),
                 "quiet": {"payload": "note", "template": "{{text}}", "ack": {"kind": "none"}}},
             "root": "work",
             "protocols": {
                 "work": {"states": ["open", "done"], "start": "open", "final": ["done"], "data": "node", "children": [], "steps": [
                     {"name": "tick", "from": "open", "to": "open", "bound": {"max": 1, "onLimit": "lead"}, "needs": [cmd("Tick")], "then": []},
                     {"name": "end", "from": "open", "to": "done", "needs": [cmd("End")], "then": [emit("quiet")]},
-                    {"name": "rush", "from": "open", "to": "done", "needs": [cmd("Rush")], "then": [emit("brief")]}]},
+                    {"name": "rush", "from": "open", "to": "done", "needs": [cmd("Rush")], "then": [emit("brief")]},
+                    {"name": "late", "from": "open", "to": "done", "needs": [cmd("Late")], "then": [emit("late")]}]},
                 "listen": {"states": ["waiting", "done"], "start": "waiting", "final": ["done"], "data": "node", "children": [], "steps": [
                     {"name": "go", "from": "waiting", "to": "done", "needs": [check("world.ready"), check("guild.probe")], "then": []}]},
                 "watch": {"states": ["waiting", "done"], "start": "waiting", "final": ["done"], "data": "node", "children": [], "steps": [
                     {"name": "go", "from": "waiting", "to": "done", "needs": [check("world.ready")], "then": []}]},
                 "vet": {"states": ["open", "done"], "start": "open", "final": ["done"], "data": "vetted", "children": ["kid"], "steps": [
-                    {"name": "pass", "from": "open", "to": "open", "bound": {"max": 9, "onLimit": "lead"}, "needs": [cmd("End"), check("guild.probe")], "then": [cite, spawn]},
+                    {"name": "pass", "from": "open", "to": "open", "bound": {"max": 9, "onLimit": "lead"}, "needs": [cmd("End"), check("guild.probe")], "then": [cite, spawn()]},
                     {"name": "done", "from": "open", "to": "done", "needs": [cmd("Rush")], "then": []}]},
                 "kid": {"states": ["open", "done"], "start": "open", "final": ["done"], "data": "node", "children": [], "steps": [
                     {"name": "end", "from": "open", "to": "done", "needs": [cmd("End")], "then": []}]}},
             "roster": {"seating": {}, "caps": {}, "grants": {}}
         });
+        let (messages, protocols) = open_misses();
+        extend(&mut raw["messages"], &messages);
+        extend(&mut raw["protocols"], &protocols);
         InstallationSpec::from_json(&raw.to_string()).unwrap()
     }
 
@@ -996,5 +1035,194 @@ mod tests {
             assert_eq!(tail[3], first, "{name}");
             w.replays();
         }
+    }
+
+    const OPENED: [&str; 4] = ["clock-advanced", "ack-missed", "case-opened", "step-taken"];
+
+    fn strings(pairs: &[(&str, &str)]) -> DataMap {
+        pairs.iter().flat_map(|(k, v)| data(k, v)).collect()
+    }
+
+    #[test]
+    fn open_miss_fills_data_map_from_message() {
+        let mut w = world(&[], 2);
+        let late = w.message("late");
+        let miss = w.tick(1101);
+        assert_eq!(kinds(&miss), OPENED);
+        let first = Attempt::FIRST;
+        assert_eq!(
+            miss[1].fact(),
+            &Fact::AckMissed {
+                case_id: w.case.clone(),
+                message: late.clone(),
+                attempt: first,
+                action: MissActionKind::Open,
+            }
+        );
+        let Fact::CaseOpened {
+            case_id,
+            protocol,
+            parent,
+            for_role,
+            scope,
+            links_bounds,
+            tracks_delivery,
+            origin,
+            data,
+        } = miss[2].fact()
+        else {
+            panic!("a miss opens a case");
+        };
+        let fields = [
+            ("message", late.as_str()),
+            ("kind", "late"),
+            ("toRole", "lead"),
+            ("case", w.case.as_str()),
+            ("note", "late"),
+        ];
+        assert_eq!(data, &strings(&fields));
+        let cause = OpenOrigin::AckMissed {
+            message: late,
+            attempt: first,
+        };
+        assert_eq!((protocol.as_str(), origin), ("esc", &cause));
+        assert_eq!(for_role.as_ref().map(RoleName::as_str), Some("lead"));
+        assert_eq!((parent, scope), (&None, &None));
+        assert_eq!((*links_bounds, *tracks_delivery), (false, true));
+        let snap = w.eng.snapshot(case_id).unwrap();
+        assert_eq!(snap.state().as_str(), "triaged");
+        silent_after(w.replays());
+    }
+
+    #[test]
+    fn miss_opened_case_links_bounds_as_its_protocol_does() {
+        let mut w = world(&[], 2);
+        w.message("twice");
+        w.tick(1101);
+        let second = w.tick(2102);
+        let Fact::CaseOpened { links_bounds, .. } = second[2].fact() else {
+            panic!("the second miss opens a case");
+        };
+        assert!(*links_bounds);
+        w.replays();
+    }
+
+    #[test]
+    fn policy_open_then_open_and_terminal_redeliver_live_and_replay() {
+        let mut w = world(&[], 2);
+        let twice = w.message("twice");
+        assert_eq!(kinds(&w.tick(1100)), ["clock-advanced"]);
+        let first = w.tick(1101);
+        assert_eq!(kinds(&first), OPENED);
+        assert_eq!(kinds(&w.tick(2101)), ["clock-advanced"]);
+        let second = w.tick(2102);
+        assert_eq!(kinds(&second), &OPENED[..3]);
+        let opened = |batch: &[Entry], want: (u32, &str)| {
+            let Fact::AckMissed { attempt, .. } = batch[1].fact() else {
+                panic!("a miss comes first");
+            };
+            let Fact::CaseOpened { protocol, .. } = batch[2].fact() else {
+                panic!("a miss opens a case");
+            };
+            assert_eq!((attempt.get(), protocol.as_str()), want);
+        };
+        opened(&first, (1, "esc"));
+        opened(&second, (2, "linked"));
+        assert_eq!(kinds(&w.tick(1_000_000)), ["clock-advanced"]);
+        assert_eq!(kinds(&w.read(&twice).unwrap()), ["message-read"]);
+        silent_after(w.replays());
+        terminal_redeliver_stays_readable_then_silence_live_and_replay();
+    }
+
+    #[test]
+    fn miss_cascade_moved_ahead_of_host_input_fails_both_replay_paths() {
+        let mut w = world(&[], 2);
+        w.message("late");
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        writer_away(&mut w);
+        let stored = &w.eng.store().entries;
+        let n = stored.len() - 4;
+        let tail: Vec<&str> = stored[n..].iter().map(|e| e.kind.as_str()).collect();
+        let host = "role-availability-changed";
+        assert_eq!(tail, ["ack-missed", "case-opened", host, "step-taken"]);
+        w.replays();
+        for err in w.fails(|e| e.swap(n + 2, n + 3)) {
+            assert!(
+                matches!(&err, ReplayError::UnjustifiedAckFact { kind, .. } if kind == "step-taken"),
+                "{err:?}"
+            );
+        }
+    }
+
+    type EditAt = fn(&mut Vec<StoredEntry>, usize);
+
+    #[test]
+    fn tampered_miss_open_fails_both_replay_paths() {
+        let mut w = world(&[], 2);
+        w.message("late");
+        w.tick(1101);
+        let opened = w.eng.store().entries.len() - 2;
+        let edits: [EditAt; 4] = [
+            |e, at| drop(e.remove(at)),
+            |e, at| reshape(&mut e[at], |p| p["data"]["note"] = json!("other")),
+            |e, at| reshape(&mut e[at], |p| p["for_role"] = json!("writer")),
+            |e, at| reshape(&mut e[at], |p| p["origin"]["attempt"] = json!(2)),
+        ];
+        for edit in edits {
+            for err in w.fails(|e| edit(e, opened)) {
+                assert!(
+                    matches!(err, ReplayError::MissingMissEffect { .. }),
+                    "{err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ack_on_closed_case_misses_when_unpaid() {
+        let mut w = world(&[], 2);
+        let late = recorded(&w.answer("Late").unwrap());
+        assert_eq!(w.eng.snapshot(&w.case).unwrap().phase().as_str(), "closed");
+        let miss = w.tick(1101);
+        assert_eq!(kinds(&miss), OPENED);
+        assert!(matches!(
+            miss[2].fact(),
+            Fact::CaseOpened { origin: OpenOrigin::AckMissed { message, .. }, .. } if message == &late
+        ));
+        let lead = RoleName::new("lead").unwrap();
+        let bound = w.eng.bind_seat(lead, SeatBinding::All).unwrap();
+        assert_eq!(kinds(&bound.entries), ["seat-bound"], "the debt ended");
+        silent_after(w.replays());
+        let mut paid = world(&[], 2);
+        let late = recorded(&paid.answer("Late").unwrap());
+        paid.eng.clock_mut().set(TimestampMs::new(1099));
+        assert_eq!(kinds(&paid.read(&late).unwrap()), ["message-read"]);
+        silent_after(paid.replays());
+    }
+
+    #[test]
+    fn open_case_after_a_miss_open_prefix_replays_with_the_cascade_child() {
+        let mut w = world(&[], 2);
+        w.message("late");
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        let auto = ProtocolName::new("auto").unwrap();
+        let opened = w.eng.open_case(&auto, data("head", "a")).unwrap();
+        let want = [
+            "ack-missed",
+            "case-opened",
+            "case-opened",
+            "step-taken",
+            "step-taken",
+            "case-opened",
+        ];
+        assert_eq!(kinds(&opened.entries), want);
+        let ids: Vec<&str> = (opened.entries.iter())
+            .filter_map(|e| e.fact().case_id())
+            .map(CaseId::as_str)
+            .collect();
+        assert_eq!(opened.case_id.as_str(), "c-000003");
+        let unique = ["c-000001", "c-000002", "c-000003", "c-000002", "c-000003"];
+        assert_eq!(ids, [&unique[..], &["c-000004"]].concat());
+        w.replays();
     }
 }

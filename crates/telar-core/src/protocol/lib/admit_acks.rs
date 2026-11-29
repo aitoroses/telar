@@ -1,7 +1,10 @@
-use super::admit_verify::Verifier;
-use super::ids::ProtocolName;
+use super::admit_verify::{FieldMap, Verifier};
+use super::ids::{CaseId, FactId, MessageKindName, ProtocolName};
+use super::jcs::ExactJson;
+use super::schema::{ValidatorRegistry, validate_value};
 use super::spec::{
-    AckDecl, CasesSpec, ManagedFieldSource, MissAction, MissArg, SpecProblem, SpecProblemKind,
+    AckDecl, CasesSpec, ManagedFieldSource, MessageField, MissAction, MissArg, SpecProblem,
+    SpecProblemKind,
 };
 use std::collections::BTreeMap;
 
@@ -28,7 +31,7 @@ pub(super) fn verify_acks(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
         v.viol("schemas.ack", "schema \"ack\" is reserved");
     }
     for (kind, msg) in cases.messages() {
-        verify_ack(&mut v, &msg.ack, &format!("messages.{kind}.ack"));
+        verify_ack(&mut v, &msg.ack, (kind, &format!("messages.{kind}.ack")));
     }
     for (pname, proto) in cases.protocols() {
         for (kind, ack) in &proto.acks {
@@ -36,7 +39,7 @@ pub(super) fn verify_acks(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
             if !cases.messages().contains_key(kind) {
                 v.unknown(&path, format!("unknown message kind {kind}"));
             }
-            verify_ack(&mut v, ack, &path);
+            verify_ack(&mut v, ack, (kind, &path));
         }
     }
 }
@@ -51,7 +54,7 @@ pub(super) fn verify_new_installation_acks(cases: &CasesSpec, problems: &mut Vec
     }
 }
 
-fn verify_ack(v: &mut Verifier<'_, '_>, ack: &AckDecl, path: &str) {
+fn verify_ack(v: &mut Verifier<'_, '_>, ack: &AckDecl, (kind, path): (&MessageKindName, &str)) {
     let on_miss = match ack {
         AckDecl::None => return,
         AckDecl::Read { on_miss, .. } => on_miss,
@@ -76,14 +79,14 @@ fn verify_ack(v: &mut Verifier<'_, '_>, ack: &AckDecl, path: &str) {
                     format!("unknown role {for_role}"),
                 );
             }
-            verify_open_map(v, protocol, data_map, &apath);
+            verify_open_map(v, (protocol, kind), data_map, &apath);
         }
     }
 }
 
 fn verify_open_map(
     v: &mut Verifier<'_, '_>,
-    protocol: &ProtocolName,
+    (protocol, kind): (&ProtocolName, &MessageKindName),
     map: &BTreeMap<String, MissArg>,
     apath: &str,
 ) {
@@ -112,6 +115,7 @@ fn verify_open_map(
             );
         }
     }
+    verify_open_values(v, data_fields, (map, kind), &dp);
     for (f, fs) in data_fields {
         let filled = managed
             .get(f)
@@ -120,5 +124,48 @@ fn verify_open_map(
         if req && !filled && !map.contains_key(f) {
             v.viol(&dp, format!("missing open data field {f:?}"));
         }
+    }
+}
+
+fn verify_open_values(
+    v: &mut Verifier<'_, '_>,
+    fields: &FieldMap,
+    (map, kind): (&BTreeMap<String, MissArg>, &MessageKindName),
+    dp: &str,
+) {
+    let registry = ValidatorRegistry::new();
+    for (k, arg) in map {
+        let Some(field) = fields.get(k) else {
+            continue;
+        };
+        let misfit = arg_samples(v.cases, arg, kind)
+            .into_iter()
+            .find_map(|sample| {
+                let schemas = v.cases.schemas();
+                validate_value(&field.schema, &sample, schemas, &registry)
+                    .into_iter()
+                    .next()
+            });
+        if let Some(err) = misfit {
+            v.viol(
+                &format!("{dp}.{k}"),
+                format!("value does not fit field {k:?}: {err}"),
+            );
+        }
+    }
+}
+
+fn arg_samples(cases: &CasesSpec, arg: &MissArg, kind: &MessageKindName) -> Vec<ExactJson> {
+    let text = |value: &str| ExactJson::String(value.to_owned());
+    match arg {
+        MissArg::Literal(value) => vec![value.clone()],
+        MissArg::Message(MessageField::Id) => vec![text(FactId::from_counter(1).as_str())],
+        MissArg::Message(MessageField::Case) => vec![text(CaseId::from_counter(1).as_str())],
+        MissArg::Message(MessageField::Kind) => vec![text(kind.as_str())],
+        MissArg::Message(MessageField::ToRole) => cases
+            .roles()
+            .keys()
+            .map(|role| text(role.as_str()))
+            .collect(),
     }
 }

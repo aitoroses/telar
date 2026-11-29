@@ -10,6 +10,7 @@ pub(in crate::case) enum AckStatus {
     None,
     Open,
     Met,
+    Exhausted,
 }
 
 #[derive(Debug, Clone)]

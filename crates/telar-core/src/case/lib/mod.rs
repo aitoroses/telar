@@ -858,7 +858,7 @@ fn apply_fact_to_table(
         Fact::MessageDelivered(_) | Fact::MessageWithheld { .. } => {
             apply_delivery_fact(table, spec, fact)
         }
-        Fact::AckMissed { .. } => apply_ack_missed(table, artifacts, at, fact),
+        Fact::AckMissed { .. } => apply_ack_missed(table, artifacts, (spec, seams.0), at, fact),
         Fact::ClockAdvanced { .. } | Fact::MessageRead { .. } | Fact::MessageAcked { .. } => {
             Err(unjustified_ack_fact(fact))
         }

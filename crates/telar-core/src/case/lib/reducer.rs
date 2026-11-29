@@ -1,3 +1,4 @@
+use super::acks::verify_miss_open;
 use super::delivery::{
     MessageMeta, queue_seat_bound_deliveries, record_message_and_queue_deliveries,
 };
@@ -11,7 +12,7 @@ use super::steps::{
 use super::{
     AnswerEvidence, BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase,
     CaseRecord, CaseSnapshot, CaseTable, DeliveryRule, ReplayError, join_display, proto_for,
-    require_pinned_case, unjustified_ack_fact,
+    require_pinned_case,
 };
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ExactJson, FactId, JsonInteger, MessageKindName,
@@ -227,7 +228,7 @@ fn verify_open_origin(
             Ok(())
         }
         OpenOrigin::ChildEffect { .. } => verify_child_effect_open(table, fact),
-        OpenOrigin::AckMissed { .. } => Err(unjustified_ack_fact(fact)),
+        OpenOrigin::AckMissed { .. } => verify_miss_open(table, proto, fact),
     }
 }
 
