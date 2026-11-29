@@ -6,10 +6,19 @@ Accepted. User, 2026-11-29 (Q8).
 
 ## Decision
 
-An installation such as guild declares named queries. Each declaration supplies
-SQL and an Effect schema for the rows, following
+An installation declares named queries. Each declaration supplies SQL and an
+Effect schema for the returned rows, following
 [telar-proto#30](https://github.com/aitoroses/telar-proto/issues/30). Telar runs
-the queries read-only through the files power
+the SQL read-only through the files power
 ([ADR 0017](0017-the-trail-store-is-its-own-crate-reached-through-the-files-power.md)).
+The installation's query module decodes the returned rows with its Effect
+schema in QuickJS. A renamed fact field that produces an invalid row fails
+at decode.
+
+Telar publishes the queryable trail schema as `telar.trail/1`. Installations
+write SQL against that contract. As with `telar.show/1` in
+[ADR 0036](0036-a-trail-shows-each-seat-and-its-host-only-what-the-engine-queries-return.md),
+additions keep the current version. Removing or renaming a published table
+or field requires a new version.
 
 Implementation is tracked in [telar#131](https://github.com/aitoroses/telar/issues/131).
