@@ -643,7 +643,7 @@ pub(super) fn eval_step_needs(
     Ok(Some(used))
 }
 
-fn eval_need(
+pub(super) fn eval_need(
     (proto, step_from): (&ProtocolSpec, &StateName),
     need: &NeedSpec,
     table: &CaseTable,

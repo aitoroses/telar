@@ -4,10 +4,11 @@ use super::{Streams, req_flag_val};
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
 use telar_core::case::{
-    CasePhase, CaseSnapshot, DebtReason, DebtSubject, Engine, OpenDebt, ReceiptKind, SeatDelivery,
-    SeatMessage,
+    BriefCaseGuide, BriefCaseSummary, BriefCondition, BriefDebt, BriefFileRef, BriefGuideSet,
+    BriefParentOrder, BriefStep, BriefYou, CasePhase, CaseSnapshot, DebtReason, DebtSubject,
+    Engine, OpenDebt, ReceiptKind, SeatBrief, SeatDelivery, SeatMessage,
 };
-use telar_core::protocol::{CaseId, FactId, LabelValue, data_map_to_value};
+use telar_core::protocol::{BriefPiece, CaseId, FactId, LabelValue, data_map_to_value};
 use telar_core::seat::{SeatBinding, SeatId, SeatPhase, SeatRecord};
 use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
@@ -158,12 +159,15 @@ fn debt_value(debt: &OpenDebt) -> Value {
     value
 }
 
-fn seat_value(seat: &SeatRecord) -> Value {
-    let binding = match seat.binding() {
+fn binding_value(binding: &SeatBinding) -> Value {
+    match binding {
         SeatBinding::Case { case_id } => json!({"kind": "case", "case": case_id.as_str()}),
         SeatBinding::Scope { scope } => json!({"kind": "scope", "scope": scope.as_str()}),
         SeatBinding::All => json!({"kind": "all"}),
-    };
+    }
+}
+
+fn seat_value(seat: &SeatRecord) -> Value {
     let labels: Map<String, Value> = seat
         .labels()
         .iter()
@@ -176,10 +180,174 @@ fn seat_value(seat: &SeatRecord) -> Value {
     json!({
         "id": seat.id().as_str(),
         "role": seat.role().as_str(),
-        "binding": binding,
+        "binding": binding_value(seat.binding()),
         "labels": labels,
         "phase": phase,
     })
+}
+
+fn brief_you_value(you: &BriefYou) -> Value {
+    let labels: Map<String, Value> = you
+        .labels
+        .iter()
+        .map(|(k, v)| (k.as_str().to_owned(), json!(v.as_str())))
+        .collect();
+    json!({
+        "id": you.seat_id.as_str(),
+        "role": you.role.as_str(),
+        "binding": binding_value(&you.binding),
+        "labels": labels,
+        "guide": you.guide,
+    })
+}
+
+fn brief_cond_value(c: &BriefCondition) -> Value {
+    json!({
+        "kind": c.kind,
+        "detail": c.detail,
+        "met": c.met,
+        "guide": c.guide,
+    })
+}
+
+fn brief_step_value(s: &BriefStep) -> Value {
+    let conds: Vec<Value> = s.conditions.iter().map(brief_cond_value).collect();
+    json!({
+        "name": s.name.as_str(),
+        "to": s.to.as_str(),
+        "guide": s.guide,
+        "boundGuide": s.bound_guide,
+        "conditions": conds,
+    })
+}
+
+fn brief_debt_value(d: &BriefDebt) -> Value {
+    let steps: Vec<Value> = d.steps.iter().map(brief_step_value).collect();
+    let missing: Vec<Value> = d.missing.iter().map(brief_cond_value).collect();
+    json!({
+        "debt": debt_value(&d.debt),
+        "protocol": d.protocol.as_str(),
+        "state": d.state.as_str(),
+        "specVersion": d.spec_version.as_str(),
+        "contract": d.contract.to_json_value(),
+        "contractGuide": d.contract_guide,
+        "boundGuide": d.bound_guide,
+        "steps": steps,
+        "missing": missing,
+    })
+}
+
+fn brief_case_guide_value(c: &BriefCaseGuide) -> Value {
+    let steps: Vec<Value> = c
+        .steps
+        .iter()
+        .map(|s| json!({"step": s.step.as_str(), "guide": s.guide}))
+        .collect();
+    let conditions: Vec<Value> = c
+        .conditions
+        .iter()
+        .map(|cond| {
+            json!({
+                "step": cond.step.as_str(),
+                "kind": cond.kind,
+                "detail": cond.detail,
+                "met": cond.met,
+                "guide": cond.guide,
+            })
+        })
+        .collect();
+    let classes: Vec<Value> = c
+        .classes
+        .iter()
+        .map(|cl| json!({"class": cl.class.as_str(), "guide": cl.guide}))
+        .collect();
+    let contracts: Vec<Value> = c
+        .contracts
+        .iter()
+        .map(|ct| json!({"shape": ct.shape.as_str(), "guide": ct.guide}))
+        .collect();
+    json!({
+        "case": c.case_id.as_str(),
+        "protocol": c.protocol.as_str(),
+        "state": c.state.as_str(),
+        "specVersion": c.spec_version.as_str(),
+        "role": c.role,
+        "steps": steps,
+        "conditions": conditions,
+        "classes": classes,
+        "contracts": contracts,
+    })
+}
+
+fn brief_guide_value(g: &BriefGuideSet) -> Value {
+    let cases: Vec<Value> = g.cases.iter().map(brief_case_guide_value).collect();
+    json!({ "role": g.role, "cases": cases })
+}
+
+fn brief_parent_value(p: &BriefParentOrder) -> Value {
+    json!({
+        "case": p.case_id.as_str(),
+        "parent": p.parent_id.as_str(),
+        "protocol": p.protocol.as_str(),
+        "state": p.state.as_str(),
+        "data": data_map_to_value(&p.data),
+    })
+}
+
+fn brief_file_value(f: &BriefFileRef) -> Value {
+    json!({
+        "case": f.case_id.as_str(),
+        "field": f.field,
+        "path": f.path,
+    })
+}
+
+fn brief_summary_value(s: &BriefCaseSummary) -> Value {
+    json!({
+        "case": s.case_id.as_str(),
+        "protocol": s.protocol.as_str(),
+        "state": s.state.as_str(),
+        "phase": s.phase.as_str(),
+        "data": data_map_to_value(&s.data),
+    })
+}
+
+fn brief_value(brief: &SeatBrief) -> Value {
+    let pieces: Vec<&str> = brief
+        .pieces
+        .iter()
+        .copied()
+        .map(BriefPiece::as_str)
+        .collect();
+    let mut map = Map::new();
+    map.insert(String::from("pieces"), json!(pieces));
+    if let Some(you) = &brief.you {
+        map.insert(String::from("you"), brief_you_value(you));
+    }
+    if let Some(owes) = &brief.owes {
+        let items: Vec<Value> = owes.iter().map(brief_debt_value).collect();
+        map.insert(String::from("owes"), Value::Array(items));
+    }
+    if let Some(guide) = &brief.guide {
+        map.insert(String::from("guide"), brief_guide_value(guide));
+    }
+    if let Some(asked) = &brief.asked {
+        let items: Vec<Value> = asked.iter().map(message_value).collect();
+        map.insert(String::from("asked"), Value::Array(items));
+    }
+    if let Some(parents) = &brief.parent_order {
+        let items: Vec<Value> = parents.iter().map(brief_parent_value).collect();
+        map.insert(String::from("parentOrder"), Value::Array(items));
+    }
+    if let Some(files) = &brief.file {
+        let items: Vec<Value> = files.iter().map(brief_file_value).collect();
+        map.insert(String::from("file"), Value::Array(items));
+    }
+    if let Some(summaries) = &brief.summary {
+        let items: Vec<Value> = summaries.iter().map(brief_summary_value).collect();
+        map.insert(String::from("summary"), Value::Array(items));
+    }
+    Value::Object(map)
 }
 
 fn message_value(msg: &SeatMessage) -> Value {
@@ -202,6 +370,7 @@ fn seat_view(engine: &TrailEngine, seat_id: &SeatId) -> Result<Value, String> {
     let unknown = || format!("UNKNOWN_SEAT: {seat_id}");
     let seat = engine.seats().get(seat_id).ok_or_else(unknown)?;
     let view = engine.seat_view(seat_id).ok_or_else(unknown)?;
+    let brief = engine.seat_brief(seat_id).ok_or_else(unknown)?;
     let cases: Vec<Value> = view
         .case_data()
         .iter()
@@ -229,6 +398,7 @@ fn seat_view(engine: &TrailEngine, seat_id: &SeatId) -> Result<Value, String> {
         "debts": debts,
         "cases": cases,
         "messages": messages,
+        "brief": brief_value(&brief),
     }))
 }
 

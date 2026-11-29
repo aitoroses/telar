@@ -15,6 +15,62 @@ pub struct ParsedTemplate {
     parts: Vec<TemplatePart>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TemplateErrorKind {
+    Syntax,
+    UnknownField,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuideTemplate {
+    raw: String,
+    parsed: ParsedTemplate,
+}
+
+impl GuideTemplate {
+    #[must_use]
+    pub(super) const fn unparsed(raw: String) -> Self {
+        Self {
+            raw,
+            parsed: ParsedTemplate::uninitialized(),
+        }
+    }
+
+    #[must_use]
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    #[must_use]
+    pub const fn parsed(&self) -> &ParsedTemplate {
+        &self.parsed
+    }
+
+    pub(super) fn set_parsed(&mut self, parsed: ParsedTemplate) {
+        self.parsed = parsed;
+    }
+
+    pub fn render(&self, data: &DataMap) -> Result<String, String> {
+        self.parsed.render(data)
+    }
+
+    #[must_use]
+    pub fn render_lenient(&self, data: &DataMap) -> String {
+        self.parsed.render_lenient(data)
+    }
+
+    pub fn render_with_validators(
+        &self,
+        data: &DataMap,
+        schema: &SchemaName,
+        schemas: &BTreeMap<SchemaName, TypeSchema>,
+        validators: &ValidatorRegistry,
+    ) -> Result<String, String> {
+        self.parsed
+            .render_with_validators(data, schema, schemas, validators)
+    }
+}
+
 impl ParsedTemplate {
     pub(super) const fn uninitialized() -> Self {
         Self {
@@ -24,19 +80,40 @@ impl ParsedTemplate {
     }
 
     pub fn parse(raw: &str, fields: &BTreeMap<String, FieldSchema>) -> Result<Self, String> {
+        Self::parse_checked(raw, fields).map_err(|(_, msg)| msg)
+    }
+
+    pub(super) fn parse_guide(
+        raw: &str,
+        fields: &BTreeMap<String, FieldSchema>,
+    ) -> Result<Self, (TemplateErrorKind, String)> {
+        Self::parse_checked(raw, fields)
+    }
+
+    fn parse_checked(
+        raw: &str,
+        fields: &BTreeMap<String, FieldSchema>,
+    ) -> Result<Self, (TemplateErrorKind, String)> {
         if raw.is_empty() {
-            return Err(String::from("template must not be empty"));
+            return Err((
+                TemplateErrorKind::Syntax,
+                String::from("template must not be empty"),
+            ));
         }
         let (mut parts, mut rest) = (Vec::new(), raw);
         while !rest.is_empty() {
             let Some(open) = rest.find("{{") else {
-                push_lit(rest, &mut parts)?;
+                push_lit(rest, &mut parts).map_err(|e| (TemplateErrorKind::Syntax, e))?;
                 break;
             };
-            push_lit(rest.get(..open).unwrap_or(""), &mut parts)?;
+            push_lit(rest.get(..open).unwrap_or(""), &mut parts)
+                .map_err(|e| (TemplateErrorKind::Syntax, e))?;
             let after = rest.get(open.saturating_add(2)..).unwrap_or("");
             let Some(close) = after.find("}}") else {
-                return Err(String::from("unclosed `{{` in template"));
+                return Err((
+                    TemplateErrorKind::Syntax,
+                    String::from("unclosed `{{` in template"),
+                ));
             };
             let key = after.get(..close).unwrap_or("");
             if key.is_empty()
@@ -44,10 +121,16 @@ impl ParsedTemplate {
                 || key.starts_with(['#', '/', '^', '!', '>', '&'])
                 || key.chars().any(char::is_whitespace)
             {
-                return Err(format!("invalid placeholder {key:?}"));
+                return Err((
+                    TemplateErrorKind::Syntax,
+                    format!("invalid placeholder {key:?}"),
+                ));
             }
             if !fields.contains_key(key) {
-                return Err(format!("unknown payload field {key:?}"));
+                return Err((
+                    TemplateErrorKind::UnknownField,
+                    format!("unknown payload field {key:?}"),
+                ));
             }
             parts.push(TemplatePart::Placeholder(key.to_owned()));
             rest = after.get(close.saturating_add(2)..).unwrap_or("");
@@ -77,6 +160,18 @@ impl ParsedTemplate {
             }
         }
         Ok(out)
+    }
+
+    #[must_use]
+    pub fn render_lenient(&self, payload: &DataMap) -> String {
+        let mut out = String::new();
+        for part in &self.parts {
+            match part {
+                TemplatePart::Literal(lit) => out.push_str(lit),
+                TemplatePart::Placeholder(f) => push_lenient_placeholder(&mut out, payload, f),
+            }
+        }
+        out
     }
 
     pub fn render_with_validators(
@@ -194,6 +289,17 @@ fn push_default_value(out: &mut String, val: &ExactJson) -> Result<(), String> {
     Ok(())
 }
 
+fn push_lenient_placeholder(out: &mut String, payload: &DataMap, key: &str) {
+    let ok = payload
+        .get(key)
+        .is_some_and(|val| push_default_value(out, val).is_ok());
+    if !ok {
+        out.push_str("{{");
+        out.push_str(key);
+        out.push_str("}}");
+    }
+}
+
 fn push_lit(s: &str, parts: &mut Vec<TemplatePart>) -> Result<(), String> {
     if s.contains("}}") {
         return Err(String::from("unexpected `}}` in template"));
@@ -202,4 +308,32 @@ fn push_lit(s: &str, parts: &mut Vec<TemplatePart>) -> Result<(), String> {
         parts.push(TemplatePart::Literal(s.to_owned()));
     }
     Ok(())
+}
+
+#[must_use]
+pub fn render_guide_str(raw: &str, data: &DataMap) -> String {
+    let (mut out, mut rest) = (String::new(), raw);
+    while let Some(open) = rest.find("{{") {
+        out.push_str(rest.get(..open).unwrap_or(""));
+        let after = rest.get(open.saturating_add(2)..).unwrap_or("");
+        let Some(close) = after.find("}}") else {
+            out.push_str(rest.get(open..).unwrap_or(""));
+            return out;
+        };
+        let key = after.get(..close).unwrap_or("");
+        let rendered = data.get(key).and_then(|v| {
+            let mut buf = String::new();
+            push_default_value(&mut buf, v).ok().map(|()| buf)
+        });
+        if let Some(text) = rendered {
+            out.push_str(&text);
+        } else {
+            out.push_str("{{");
+            out.push_str(key);
+            out.push_str("}}");
+        }
+        rest = after.get(close.saturating_add(2)..).unwrap_or("");
+    }
+    out.push_str(rest);
+    out
 }

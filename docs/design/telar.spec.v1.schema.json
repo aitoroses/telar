@@ -110,6 +110,21 @@
     "audience": {
       "enum": ["person", "agent"]
     },
+    "guideText": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Typed guide template whose {{field}} holes are checked against case or effect schema at spec admission."
+    },
+    "briefPiece": {
+      "enum": ["you", "owes", "guide", "asked", "parentOrder", "file", "summary"]
+    },
+    "briefPieces": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/briefPiece" },
+      "description": "Ordered subset of the closed brief piece set composed by telar show at the case's spec version."
+    },
     "namespacedId": {
       "type": "string",
       "minLength": 1,
@@ -135,7 +150,8 @@
             "validator": { "$ref": "#/$defs/validatorId" },
             "description": { "type": "string", "minLength": 1 },
             "examples": { "type": "array" },
-            "audience": { "$ref": "#/$defs/audience" }
+            "audience": { "$ref": "#/$defs/audience" },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         },
         {
@@ -152,7 +168,8 @@
             "exclusiveMax": { "type": "number" },
             "description": { "type": "string", "minLength": 1 },
             "examples": { "type": "array" },
-            "audience": { "$ref": "#/$defs/audience" }
+            "audience": { "$ref": "#/$defs/audience" },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         },
         {
@@ -164,7 +181,8 @@
             "brand": { "type": "string", "minLength": 1 },
             "description": { "type": "string", "minLength": 1 },
             "examples": { "type": "array" },
-            "audience": { "$ref": "#/$defs/audience" }
+            "audience": { "$ref": "#/$defs/audience" },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         },
         {
@@ -176,7 +194,8 @@
             "value": { "type": ["string", "number", "boolean"] },
             "description": { "type": "string", "minLength": 1 },
             "examples": { "type": "array" },
-            "audience": { "$ref": "#/$defs/audience" }
+            "audience": { "$ref": "#/$defs/audience" },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         },
         {
@@ -193,7 +212,8 @@
             },
             "description": { "type": "string", "minLength": 1 },
             "examples": { "type": "array" },
-            "audience": { "$ref": "#/$defs/audience" }
+            "audience": { "$ref": "#/$defs/audience" },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         },
         {
@@ -206,7 +226,8 @@
             "nonEmpty": { "type": "boolean" },
             "description": { "type": "string", "minLength": 1 },
             "examples": { "type": "array" },
-            "audience": { "$ref": "#/$defs/audience" }
+            "audience": { "$ref": "#/$defs/audience" },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         },
         {
@@ -230,7 +251,8 @@
             "validator": { "$ref": "#/$defs/validatorId" },
             "description": { "type": "string", "minLength": 1 },
             "examples": { "type": "array" },
-            "audience": { "$ref": "#/$defs/audience" }
+            "audience": { "$ref": "#/$defs/audience" },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         },
         {
@@ -247,7 +269,8 @@
             },
             "description": { "type": "string", "minLength": 1 },
             "examples": { "type": "array" },
-            "audience": { "$ref": "#/$defs/audience" }
+            "audience": { "$ref": "#/$defs/audience" },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         },
         {
@@ -259,7 +282,8 @@
             "schema": { "$ref": "#/$defs/identifier" },
             "description": { "type": "string", "minLength": 1 },
             "examples": { "type": "array" },
-            "audience": { "$ref": "#/$defs/audience" }
+            "audience": { "$ref": "#/$defs/audience" },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         }
       ]
@@ -291,7 +315,8 @@
           "type": "array",
           "items": { "$ref": "#/$defs/namespacedOrId" }
         },
-        "admitsImpossible": { "type": "boolean" }
+        "admitsImpossible": { "type": "boolean" },
+        "guide": { "$ref": "#/$defs/guideText" }
       }
     },
     "viewPolicyDecl": {
@@ -332,7 +357,9 @@
             "uniqueItems": true,
             "items": { "$ref": "#/$defs/identifier" }
           }
-        }
+        },
+        "guide": { "$ref": "#/$defs/guideText" },
+        "brief": { "$ref": "#/$defs/briefPieces" }
       }
     },
     "checkDecl": {
@@ -347,7 +374,8 @@
             { "$ref": "#/$defs/validatorId" },
             { "$ref": "#/$defs/namespacedId" }
           ]
-        }
+        },
+        "guide": { "$ref": "#/$defs/guideText" }
       }
     },
     "actionDecl": {
@@ -369,7 +397,8 @@
           "$ref": "#/$defs/namespacedOrId",
           "description": "Optional cleanup/release action id on cancel or close (admitted in m1; execution UNSUPPORTED until actions slice)."
         },
-        "reversible": { "type": "boolean" }
+        "reversible": { "type": "boolean" },
+        "guide": { "$ref": "#/$defs/guideText" }
       }
     },
     "messageDecl": {
@@ -547,7 +576,8 @@
             "args": {
               "type": "object",
               "additionalProperties": { "$ref": "#/$defs/argValue" }
-            }
+            },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         },
         {
@@ -560,7 +590,8 @@
               "type": "array",
               "minItems": 2,
               "items": { "$ref": "#/$defs/needDecl" }
-            }
+            },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         },
         {
@@ -595,7 +626,8 @@
                   "items": { "$ref": "#/$defs/identifier" }
                 }
               }
-            }
+            },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         },
         {
@@ -604,7 +636,8 @@
           "required": ["kind", "class"],
           "properties": {
             "kind": { "const": "authorization" },
-            "class": { "$ref": "#/$defs/identifier" }
+            "class": { "$ref": "#/$defs/identifier" },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         },
         {
@@ -619,7 +652,8 @@
               "minItems": 1,
               "uniqueItems": true,
               "items": { "$ref": "#/$defs/identifier" }
-            }
+            },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         },
         {
@@ -634,7 +668,8 @@
             },
             "condition": { "const": "ended" },
             "where": { "$ref": "#/$defs/childFilter" },
-            "allowEmpty": { "type": "boolean" }
+            "allowEmpty": { "type": "boolean" },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         },
         {
@@ -650,7 +685,8 @@
             "condition": { "const": "state" },
             "state": { "$ref": "#/$defs/identifier" },
             "where": { "$ref": "#/$defs/childFilter" },
-            "allowEmpty": { "type": "boolean" }
+            "allowEmpty": { "type": "boolean" },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         },
         {
@@ -666,7 +702,8 @@
             "condition": { "const": "ended-in" },
             "state": { "$ref": "#/$defs/identifier" },
             "where": { "$ref": "#/$defs/childFilter" },
-            "allowEmpty": { "type": "boolean" }
+            "allowEmpty": { "type": "boolean" },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         },
         {
@@ -681,7 +718,8 @@
               "minItems": 1,
               "uniqueItems": true,
               "items": { "$ref": "#/$defs/identifier" }
-            }
+            },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         },
         {
@@ -690,7 +728,8 @@
           "required": ["kind", "step"],
           "properties": {
             "kind": { "const": "bound-reached" },
-            "step": { "$ref": "#/$defs/identifier" }
+            "step": { "$ref": "#/$defs/identifier" },
+            "guide": { "$ref": "#/$defs/guideText" }
           }
         }
       ]
@@ -781,7 +820,8 @@
             }
           }
         },
-        "onLimit": { "$ref": "#/$defs/identifier" }
+        "onLimit": { "$ref": "#/$defs/identifier" },
+        "guide": { "$ref": "#/$defs/guideText" }
       }
     },
     "stepDecl": {
@@ -813,7 +853,8 @@
             }
           ]
         },
-        "optional": { "type": "boolean" }
+        "optional": { "type": "boolean" },
+        "guide": { "$ref": "#/$defs/guideText" }
       }
     },
     "protocolDecl": {
@@ -912,6 +953,13 @@
           "description": "Per-protocol view policy overrides keyed by declared RoleName; overrides roles[role] for seats on this protocol.",
           "propertyNames": { "$ref": "#/$defs/identifier" },
           "additionalProperties": { "$ref": "#/$defs/viewPolicyDecl" }
+        },
+        "brief": { "$ref": "#/$defs/briefPieces" },
+        "roleBriefs": {
+          "type": "object",
+          "description": "Per-role brief piece overrides keyed by declared RoleName.",
+          "propertyNames": { "$ref": "#/$defs/identifier" },
+          "additionalProperties": { "$ref": "#/$defs/briefPieces" }
         },
         "children": {
           "type": "array",

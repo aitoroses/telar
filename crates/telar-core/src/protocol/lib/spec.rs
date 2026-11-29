@@ -8,12 +8,49 @@ use super::ids::{
 use super::jcs::{ExactJson, JsonInteger, parse_exact_json};
 use super::problems::NonEmptyVec;
 use super::schema::{DataMap, TypeSchema};
-use super::template::ParsedTemplate;
+use super::template::{GuideTemplate, ParsedTemplate};
 use core::fmt;
 use core::num::NonZeroU64;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BriefPiece {
+    You,
+    Owes,
+    Guide,
+    Asked,
+    ParentOrder,
+    File,
+    Summary,
+}
+
+impl BriefPiece {
+    pub const ALL: [Self; 7] = [
+        Self::You,
+        Self::Owes,
+        Self::Guide,
+        Self::Asked,
+        Self::ParentOrder,
+        Self::File,
+        Self::Summary,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::You => "you",
+            Self::Owes => "owes",
+            Self::Guide => "guide",
+            Self::Asked => "asked",
+            Self::ParentOrder => "parentOrder",
+            Self::File => "file",
+            Self::Summary => "summary",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -141,13 +178,36 @@ pub struct DelegationDecl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(from = "RawClassDecl")]
 pub struct ClassDecl {
     pub authorized_roles: Vec<RoleName>,
-    #[serde(default)]
     pub delegated_when_away: Vec<DelegationDecl>,
     pub requires: Vec<CheckId>,
     pub admits_impossible: bool,
+    pub guide: Option<GuideTemplate>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawClassDecl {
+    authorized_roles: Vec<RoleName>,
+    #[serde(default)]
+    delegated_when_away: Vec<DelegationDecl>,
+    requires: Vec<CheckId>,
+    admits_impossible: bool,
+    guide: Option<String>,
+}
+
+impl From<RawClassDecl> for ClassDecl {
+    fn from(raw: RawClassDecl) -> Self {
+        Self {
+            authorized_roles: raw.authorized_roles,
+            delegated_when_away: raw.delegated_when_away,
+            requires: raw.requires,
+            admits_impossible: raw.admits_impossible,
+            guide: raw.guide.map(GuideTemplate::unparsed),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +238,7 @@ impl ClassDecl {
 pub struct CheckDecl {
     pub input_schema: SchemaName,
     pub kind: CheckKind,
+    pub guide: Option<GuideTemplate>,
 }
 
 #[derive(Deserialize)]
@@ -185,6 +246,7 @@ pub struct CheckDecl {
 struct RawCheckDecl {
     input: SchemaName,
     evaluator: Option<EvaluatorId>,
+    guide: Option<String>,
 }
 
 impl From<RawCheckDecl> for CheckDecl {
@@ -192,22 +254,48 @@ impl From<RawCheckDecl> for CheckDecl {
         Self {
             input_schema: raw.input,
             kind: CheckKind::from_evaluator(raw.evaluator),
+            guide: raw.guide.map(GuideTemplate::unparsed),
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "RawActionDecl")]
 pub struct ActionDecl {
-    #[serde(rename = "input")]
     pub input_schema: SchemaName,
-    #[serde(rename = "output")]
     pub output_schema: SchemaName,
     pub class: Option<ClassName>,
     pub revert: Option<ActionId>,
     pub release: Option<ActionId>,
-    #[serde(default)]
     pub reversible: bool,
+    pub guide: Option<GuideTemplate>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawActionDecl {
+    input: SchemaName,
+    output: SchemaName,
+    class: Option<ClassName>,
+    revert: Option<ActionId>,
+    release: Option<ActionId>,
+    #[serde(default)]
+    reversible: bool,
+    guide: Option<String>,
+}
+
+impl From<RawActionDecl> for ActionDecl {
+    fn from(raw: RawActionDecl) -> Self {
+        Self {
+            input_schema: raw.input,
+            output_schema: raw.output,
+            class: raw.class,
+            revert: raw.revert,
+            release: raw.release,
+            reversible: raw.reversible,
+            guide: raw.guide.map(GuideTemplate::unparsed),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -510,6 +598,7 @@ pub struct BoundSpec {
     pub max: BoundLimit,
     pub by_field: Option<BoundByField>,
     pub on_limit: RoleName,
+    pub guide: Option<GuideTemplate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -533,9 +622,15 @@ pub struct StepSpec {
     pub then: Vec<EffectSpec>,
     pub bound: Option<StepBound>,
     pub optional: bool,
+    pub guide: Option<GuideTemplate>,
+    pub need_guides: BTreeMap<Vec<usize>, GuideTemplate>,
 }
 
 impl StepSpec {
+    #[must_use]
+    pub fn need_guide(&self, path: &[usize]) -> Option<&GuideTemplate> {
+        self.need_guides.get(path)
+    }
     #[must_use]
     pub fn bound_key(&self) -> Option<BoundKey> {
         match self.bound.as_ref()? {
@@ -724,6 +819,8 @@ pub struct ProtocolSpec {
     pub predecessor_field: Option<String>,
     pub predecessor_protocol: Option<ProtocolName>,
     pub role_views: BTreeMap<RoleName, ViewPolicy>,
+    pub brief: Option<Vec<BriefPiece>>,
+    pub role_briefs: BTreeMap<RoleName, Vec<BriefPiece>>,
     pub children: Vec<ProtocolName>,
     pub bounds: BTreeMap<BoundName, BoundSpec>,
     pub steps: Vec<StepSpec>,
@@ -821,6 +918,8 @@ pub struct CasesSpec {
     classes: BTreeMap<ClassName, ClassDecl>,
     roles: BTreeMap<RoleName, ViewPolicy>,
     role_seat_labels: BTreeMap<RoleName, RoleSeatLabels>,
+    role_guides: BTreeMap<RoleName, GuideTemplate>,
+    role_briefs: BTreeMap<RoleName, Vec<BriefPiece>>,
     checks: BTreeMap<CheckId, CheckDecl>,
     actions: BTreeMap<ActionId, ActionDecl>,
     messages: BTreeMap<MessageKindName, MessageDecl>,
@@ -838,6 +937,8 @@ pub(super) struct CasesSpecParts {
     pub classes: BTreeMap<ClassName, ClassDecl>,
     pub roles: BTreeMap<RoleName, ViewPolicy>,
     pub role_seat_labels: BTreeMap<RoleName, RoleSeatLabels>,
+    pub role_guides: BTreeMap<RoleName, GuideTemplate>,
+    pub role_briefs: BTreeMap<RoleName, Vec<BriefPiece>>,
     pub checks: BTreeMap<CheckId, CheckDecl>,
     pub actions: BTreeMap<ActionId, ActionDecl>,
     pub messages: BTreeMap<MessageKindName, MessageDecl>,
@@ -860,6 +961,8 @@ impl CasesSpec {
             classes: parts.classes,
             roles: parts.roles,
             role_seat_labels: parts.role_seat_labels,
+            role_guides: parts.role_guides,
+            role_briefs: parts.role_briefs,
             checks: parts.checks,
             actions: parts.actions,
             messages: parts.messages,
@@ -869,6 +972,26 @@ impl CasesSpec {
             canonical_cases_json: parts.canonical_cases_json,
             cases_hash: parts.cases_hash,
         }
+    }
+
+    pub(super) const fn classes_mut(&mut self) -> &mut BTreeMap<ClassName, ClassDecl> {
+        &mut self.classes
+    }
+
+    pub(super) const fn role_guides_mut(&mut self) -> &mut BTreeMap<RoleName, GuideTemplate> {
+        &mut self.role_guides
+    }
+
+    pub(super) const fn checks_mut(&mut self) -> &mut BTreeMap<CheckId, CheckDecl> {
+        &mut self.checks
+    }
+
+    pub(super) const fn actions_mut(&mut self) -> &mut BTreeMap<ActionId, ActionDecl> {
+        &mut self.actions
+    }
+
+    pub(super) const fn protocols_mut(&mut self) -> &mut BTreeMap<ProtocolName, ProtocolSpec> {
+        &mut self.protocols
     }
 
     pub(super) fn set_parsed_templates(
@@ -944,6 +1067,29 @@ impl CasesSpec {
     #[must_use]
     pub const fn roles(&self) -> &BTreeMap<RoleName, ViewPolicy> {
         &self.roles
+    }
+
+    #[must_use]
+    pub fn effective_brief(
+        &self,
+        protocol: Option<&ProtocolName>,
+        role: &RoleName,
+    ) -> &[BriefPiece] {
+        let proto = protocol.and_then(|p| self.protocols.get(p));
+        proto
+            .and_then(|p| p.role_briefs.get(role).or(p.brief.as_ref()))
+            .or_else(|| self.role_briefs.get(role))
+            .map_or(&BriefPiece::ALL, Vec::as_slice)
+    }
+
+    #[must_use]
+    pub const fn role_guides(&self) -> &BTreeMap<RoleName, GuideTemplate> {
+        &self.role_guides
+    }
+
+    #[must_use]
+    pub const fn role_briefs(&self) -> &BTreeMap<RoleName, Vec<BriefPiece>> {
+        &self.role_briefs
     }
 
     #[must_use]

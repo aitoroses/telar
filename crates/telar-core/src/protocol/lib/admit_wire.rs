@@ -7,13 +7,13 @@ use super::jcs::{ExactJson, JsonInteger};
 use super::schema::{TypeSchema, decode_type_schema};
 use super::spec::{
     AckDecl, ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec,
-    CasesSpec, CasesSpecParts, CheckDecl, ChildFilter, ChildrenCondition, ClassDecl, DurationMs,
-    EffectSpec, EngineManagedFieldPolicy, FinalStateName, HooksDecl, ManagedFieldSource,
-    MessageDecl, MessageField, MissAction, MissArg, MissPolicy, NeedSpec, ProtocolSpec,
-    RecordDataSource, RecordMode, RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, StepBound,
-    StepSpec, ViewKind, ViewPolicy,
+    BriefPiece, CasesSpec, CasesSpecParts, CheckDecl, ChildFilter, ChildrenCondition, ClassDecl,
+    DurationMs, EffectSpec, EngineManagedFieldPolicy, FinalStateName, HooksDecl,
+    ManagedFieldSource, MessageDecl, MessageField, MissAction, MissArg, MissPolicy, NeedSpec,
+    ProtocolSpec, RecordDataSource, RecordMode, RosterSpec, SeatBinding, SpecProblem,
+    SpecProblemKind, StepBound, StepSpec, ViewKind, ViewPolicy,
 };
-use super::template::ParsedTemplate;
+use super::template::{GuideTemplate, ParsedTemplate};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
@@ -26,11 +26,15 @@ fn map_views(raw: BTreeMap<RoleName, RawViewPolicy>) -> BTreeMap<RoleName, ViewP
 type RoleDecls = (
     BTreeMap<RoleName, ViewPolicy>,
     BTreeMap<RoleName, RoleSeatLabels>,
+    BTreeMap<RoleName, GuideTemplate>,
+    BTreeMap<RoleName, Vec<BriefPiece>>,
 );
 
 fn map_roles(raw: BTreeMap<RoleName, RawRoleDecl>) -> RoleDecls {
     let mut views = BTreeMap::new();
     let mut labels = BTreeMap::new();
+    let mut guides = BTreeMap::new();
+    let mut briefs = BTreeMap::new();
     for (role, decl) in raw {
         let view = convert_view_policy(&RawViewPolicy {
             view: decl.view,
@@ -42,9 +46,15 @@ fn map_roles(raw: BTreeMap<RoleName, RawRoleDecl>) -> RoleDecls {
             .map(|(key, values)| (key, values.into_iter().collect::<BTreeSet<_>>()))
             .collect();
         views.insert(role.clone(), view);
-        labels.insert(role, RoleSeatLabels::new(set));
+        labels.insert(role.clone(), RoleSeatLabels::new(set));
+        if let Some(guide) = decl.guide {
+            guides.insert(role.clone(), GuideTemplate::unparsed(guide));
+        }
+        if let Some(brief) = decl.brief {
+            briefs.insert(role, brief);
+        }
     }
-    (views, labels)
+    (views, labels, guides, briefs)
 }
 
 fn convert_seat_label(raw: RawSeatLabel, path: &str) -> Result<SeatLabel, SpecProblem> {
@@ -115,6 +125,8 @@ struct RawRoleDecl {
     include_predecessor: bool,
     #[serde(default)]
     seat_labels: BTreeMap<LabelKey, Vec<LabelValue>>,
+    guide: Option<String>,
+    brief: Option<Vec<BriefPiece>>,
 }
 
 #[derive(Deserialize)]
@@ -152,6 +164,9 @@ struct RawProtocol {
     predecessor_protocol: Option<ProtocolName>,
     #[serde(default)]
     role_views: BTreeMap<RoleName, RawViewPolicy>,
+    brief: Option<Vec<BriefPiece>>,
+    #[serde(default)]
+    role_briefs: BTreeMap<RoleName, Vec<BriefPiece>>,
     children: Vec<ProtocolName>,
     #[serde(default, rename = "bounds")]
     _bounds: Option<IgnoredAny>,
@@ -172,6 +187,7 @@ struct RawStep {
     _bound: Option<IgnoredAny>,
     #[serde(default)]
     optional: bool,
+    guide: Option<String>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -201,21 +217,29 @@ enum RawNeed {
         check: CheckId,
         #[serde(rename = "args")]
         _args: IgnoredAny,
+        #[serde(rename = "guide")]
+        _guide: Option<String>,
     },
     Any {
         of: Vec<Self>,
+        #[serde(rename = "guide")]
+        _guide: Option<String>,
     },
     Answer {
         roles: Vec<RoleName>,
         shape: SchemaName,
         variants: Option<Vec<String>>,
         seat_label: Option<RawSeatLabel>,
+        #[serde(rename = "guide")]
+        _guide: Option<String>,
     },
     Authorization {
         class: Option<ClassName>,
         class_from_case_field: Option<String>,
         #[serde(default)]
         allowed_classes: Vec<ClassName>,
+        #[serde(rename = "guide")]
+        _guide: Option<String>,
     },
     Children {
         protocol: Option<ProtocolName>,
@@ -224,13 +248,19 @@ enum RawNeed {
         #[serde(rename = "where")]
         filter: Option<RawChildFilter>,
         allow_empty: bool,
+        #[serde(rename = "guide")]
+        _guide: Option<String>,
     },
     Message {
         message_kind: MessageKindName,
         from_roles: Vec<RoleName>,
+        #[serde(rename = "guide")]
+        _guide: Option<String>,
     },
     BoundReached {
         step: StepName,
+        #[serde(rename = "guide")]
+        _guide: Option<String>,
     },
 }
 
@@ -309,13 +339,15 @@ pub(super) fn convert_raw_spec(
             ack: convert_ack(ack, &path)?,
         })
     })?;
-    let (roles, role_seat_labels) = map_roles(raw.roles);
+    let (roles, role_seat_labels, role_guides, role_briefs) = map_roles(raw.roles);
     let cases = CasesSpec::from_parts(CasesSpecParts {
         name: raw.name,
         governed_by: raw.governed_by,
         schemas,
         roles,
         role_seat_labels,
+        role_guides,
+        role_briefs,
         classes: raw.classes,
         checks: raw.checks,
         actions: raw.actions,
@@ -379,6 +411,8 @@ fn convert_protocol(
         predecessor_field: raw.predecessor_field,
         predecessor_protocol: raw.predecessor_protocol,
         role_views: map_views(raw.role_views),
+        brief: raw.brief,
+        role_briefs: raw.role_briefs,
         children: raw.children,
         bounds,
         steps,
@@ -629,16 +663,15 @@ fn convert_step(
     spath: &str,
 ) -> Result<StepSpec, SpecProblem> {
     let exact_needs = exact_step.and_then(|s| s.get("needs")?.as_array());
+    let mut need_guides = BTreeMap::new();
     let needs = raw
         .needs
         .into_iter()
         .enumerate()
         .map(|(i, n)| {
-            convert_need(
-                n,
-                exact_needs.and_then(|a| a.get(i)),
-                &format!("{spath}.needs[{i}]"),
-            )
+            let exact = exact_needs.and_then(|a| a.get(i));
+            collect_need_guides(exact, &[i], &mut need_guides);
+            convert_need(n, exact, &format!("{spath}.needs[{i}]"))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let exact_then = exact_step.and_then(|s| s.get("then")?.as_array());
@@ -666,7 +699,29 @@ fn convert_step(
         then,
         bound,
         optional: raw.optional,
+        guide: raw.guide.map(GuideTemplate::unparsed),
+        need_guides,
     })
+}
+
+fn collect_need_guides(
+    exact: Option<&ExactJson>,
+    path: &[usize],
+    out: &mut BTreeMap<Vec<usize>, GuideTemplate>,
+) {
+    let Some(obj) = exact else {
+        return;
+    };
+    if let Some(guide) = obj.get("guide").and_then(ExactJson::as_str) {
+        out.insert(path.to_vec(), GuideTemplate::unparsed(guide.to_owned()));
+    }
+    if let Some(of) = obj.get("of").and_then(ExactJson::as_array) {
+        for (bi, branch) in of.iter().enumerate() {
+            let mut next = path.to_vec();
+            next.push(bi);
+            collect_need_guides(Some(branch), &next, out);
+        }
+    }
 }
 
 fn convert_step_bound(exact: &ExactJson, bpath: &str) -> Result<StepBound, SpecProblem> {
@@ -708,10 +763,15 @@ fn convert_bound(exact: &ExactJson, bpath: &str) -> Result<BoundSpec, SpecProble
             Ok(BoundByField { field, values })
         })
         .transpose()?;
+    let guide = exact
+        .get("guide")
+        .and_then(ExactJson::as_str)
+        .map(|s| GuideTemplate::unparsed(s.to_owned()));
     Ok(BoundSpec {
         max,
         by_field,
         on_limit,
+        guide,
     })
 }
 
@@ -791,12 +851,13 @@ fn convert_need(
             check,
             args: parse_arg_map(exact_need, "args", npath)?,
         }),
-        RawNeed::Any { of } => convert_any_need(of, exact_need, npath),
+        RawNeed::Any { of, .. } => convert_any_need(of, exact_need, npath),
         RawNeed::Answer {
             roles,
             shape,
             variants,
             seat_label,
+            ..
         } => Ok(NeedSpec::Answer {
             roles,
             shape,
@@ -809,6 +870,7 @@ fn convert_need(
             class,
             class_from_case_field,
             allowed_classes,
+            ..
         } => convert_auth(class, class_from_case_field, allowed_classes, npath),
         RawNeed::Children {
             protocol,
@@ -816,6 +878,7 @@ fn convert_need(
             state,
             filter,
             allow_empty,
+            ..
         } => Ok(NeedSpec::Children {
             protocol,
             condition: convert_child_cond(condition, state, npath)?,
@@ -825,11 +888,12 @@ fn convert_need(
         RawNeed::Message {
             message_kind,
             from_roles,
+            ..
         } => Ok(NeedSpec::Message {
             message_kind,
             from_roles,
         }),
-        RawNeed::BoundReached { step } => Ok(NeedSpec::BoundReached { step }),
+        RawNeed::BoundReached { step, .. } => Ok(NeedSpec::BoundReached { step }),
     }
 }
 

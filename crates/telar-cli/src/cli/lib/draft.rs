@@ -238,7 +238,16 @@ pub(super) fn close_plugins(plugins: &RefCell<PluginHost>, err: &mut impl Write)
 }
 
 pub(super) fn engine_err(err: &EngineError) -> String {
-    format!("{}: {err}", err.code())
+    let refusal = err.to_refusal();
+    let mut obj = json!({
+        "code": refusal.code(),
+        "message": refusal.message(),
+        "fix": refusal.fix(),
+    });
+    if let (Some(map), Some(guide)) = (obj.as_object_mut(), refusal.guide()) {
+        map.insert(String::from("guide"), json!(guide));
+    }
+    format!("{}: {err}\n{obj}", err.code())
 }
 
 fn find_open_debt(
@@ -349,10 +358,14 @@ fn execute_draft(args: &DraftArgs, opened: &mut OpenedTrail) -> Result<String, S
         .ok_or_else(|| format!("DEBT_NOT_OPEN: unknown seat {seat_id}"))?
         .role()
         .clone();
+    let spec = opened
+        .engine
+        .spec_for_case(&case_id)
+        .unwrap_or_else(|| opened.engine.cases_spec());
     let inst = match &args.variant {
-        Some(tag) => answer_instructions_for_variant(opened.engine.cases_spec(), &debt, tag)
+        Some(tag) => answer_instructions_for_variant(spec, &debt, tag)
             .ok_or_else(|| format!("INVALID_VARIANT: variant {tag:?} is not allowed"))?,
-        None => answer_instructions(opened.engine.cases_spec(), &debt),
+        None => answer_instructions(spec, &debt),
     };
     let selected = match inst.variants.as_slice() {
         [only] => Some(only.clone()),
@@ -469,12 +482,17 @@ fn verify_draft_debt(
     Ok(open)
 }
 
-type Admission = (RawDraft, Result<AdmittedAnswer, FieldProblems>);
+type ShapeRefusal = (FieldProblems, Option<String>);
+type Admission = (RawDraft, Result<AdmittedAnswer, ShapeRefusal>);
 
 fn admit_draft(file: &str, opened: &mut OpenedTrail) -> Result<Admission, String> {
     let raw = load_raw_draft(file)?;
     let debt = verify_draft_debt(&opened.engine, &raw)?;
-    let inst = answer_instructions(opened.engine.cases_spec(), &debt);
+    let spec = opened
+        .engine
+        .spec_for_case(&raw.case_id)
+        .unwrap_or_else(|| opened.engine.cases_spec());
+    let inst = answer_instructions(spec, &debt);
     let variant = inst
         .tag
         .as_ref()
@@ -493,12 +511,14 @@ fn admit_draft(file: &str, opened: &mut OpenedTrail) -> Result<Admission, String
         .admit_answer(&raw.case_id, &raw.seat_id, subject, &raw.answer)
     {
         Ok(admitted) => Ok((raw, Ok(admitted))),
-        Err(EngineError::InvalidAnswerShape { problems }) => Ok((raw, Err(problems))),
+        Err(EngineError::InvalidAnswerShape { problems, guide }) => {
+            Ok((raw, Err((*problems, guide))))
+        }
         Err(err) => Err(engine_err(&err)),
     }
 }
 
-fn format_field_problems_json(problems: &FieldProblems) -> Value {
+fn format_field_problems_json(problems: &FieldProblems, guide: Option<&str>) -> Value {
     let items: Vec<Value> = problems
         .iter()
         .map(|p| {
@@ -510,7 +530,21 @@ fn format_field_problems_json(problems: &FieldProblems) -> Value {
             })
         })
         .collect();
-    json!({ "ok": false, "fields": items })
+    let fix = problems
+        .iter()
+        .next()
+        .map_or("provide a valid answer", |p| p.fix.as_str());
+    let mut out = json!({
+        "ok": false,
+        "code": "INVALID_ANSWER_SHAPE",
+        "message": format!("invalid answer shape: {problems}"),
+        "fix": fix,
+        "fields": items,
+    });
+    if let (Some(map), Some(g)) = (out.as_object_mut(), guide) {
+        map.insert(String::from("guide"), json!(g));
+    }
+    out
 }
 
 pub(super) fn cmd_check_draft<O: Write, E: Write>(
@@ -546,8 +580,12 @@ fn run_draft_file<O: Write, E: Write>(
             writeln!(streams.out, "{summary}")?;
             Ok(ExitCode::SUCCESS)
         }
-        Ok(Err(problems)) => {
-            writeln!(streams.out, "{}", format_field_problems_json(&problems))?;
+        Ok(Err((problems, guide))) => {
+            writeln!(
+                streams.out,
+                "{}",
+                format_field_problems_json(&problems, guide.as_deref())
+            )?;
             Ok(ExitCode::from(1))
         }
         Err(msg) => fail_err(streams.err, &msg),
@@ -558,11 +596,11 @@ fn stage_draft(
     file: &str,
     opened: &mut OpenedTrail,
     mode: TrailMode,
-) -> Result<Result<String, FieldProblems>, String> {
+) -> Result<Result<String, ShapeRefusal>, String> {
     let (raw, admitted) = admit_draft(file, opened)?;
     let admitted = match admitted {
         Ok(admitted) => admitted,
-        Err(problems) => return Ok(Err(problems)),
+        Err(refusal) => return Ok(Err(refusal)),
     };
     let staged = match mode {
         TrailMode::ReadOnly => opened.engine.rehearse_answer(&raw.seat_id, admitted),
@@ -576,7 +614,9 @@ fn stage_draft(
             raw.seat_id,
             entries.len()
         ))),
-        (Err(EngineError::InvalidAnswerShape { problems }), _) => Ok(Err(problems)),
+        (Err(EngineError::InvalidAnswerShape { problems, guide }), _) => {
+            Ok(Err((*problems, guide)))
+        }
         (Err(err), _) => Err(engine_err(&err)),
     }
 }
