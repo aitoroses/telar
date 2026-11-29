@@ -59,6 +59,16 @@ impl CallDeadline {
     pub fn default_call() -> Self {
         Self::start(DEFAULT_CALL_TIMEOUT)
     }
+
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
+        remaining_until(self.deadline).is_zero()
+    }
+
+    #[must_use]
+    pub fn timeout_ms(&self) -> u64 {
+        timeout_ms(self.timeout)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

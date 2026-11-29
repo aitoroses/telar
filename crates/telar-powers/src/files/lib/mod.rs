@@ -3,7 +3,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, Error as RusqliteError, OpenFlags, Row, ToSql, TransactionBehavior};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use telar_core::world::{Grant, GrantError, PowerKind};
@@ -66,20 +66,40 @@ impl FilesPower {
     }
 
     pub fn read_to_string(&self, relative_path: &str) -> Result<String, FilesError> {
+        let canonical_target = self.resolve_readable_file(relative_path)?;
+        fs::read_to_string(&canonical_target).map_err(|err| FilesError::Io {
+            message: err.to_string(),
+        })
+    }
+
+    pub fn read_bytes(&self, relative_path: &str) -> Result<Vec<u8>, FilesError> {
+        let canonical_target = self.resolve_readable_file(relative_path)?;
+        fs::read(&canonical_target).map_err(|err| FilesError::Io {
+            message: err.to_string(),
+        })
+    }
+
+    fn resolve_readable_file(&self, relative_path: &str) -> Result<PathBuf, FilesError> {
         let canonical_root = canonical_root_dir(&self.root)?;
         let rel = parse_relative_path(relative_path)?;
         let candidate = walk_existing_without_symlinks(&canonical_root, &rel)?;
-        let canonical_target = fs::canonicalize(&candidate).map_err(|err| FilesError::Io {
-            message: err.to_string(),
+        let canonical_target = fs::canonicalize(&candidate).map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                FilesError::NotFound {
+                    path: relative_path.to_owned(),
+                }
+            } else {
+                FilesError::Io {
+                    message: err.to_string(),
+                }
+            }
         })?;
         if !canonical_target.starts_with(&canonical_root) {
             return Err(FilesError::PathEscape {
                 path: relative_path.to_owned(),
             });
         }
-        fs::read_to_string(&canonical_target).map_err(|err| FilesError::Io {
-            message: err.to_string(),
-        })
+        Ok(canonical_target)
     }
 
     pub fn write_string(&self, relative_path: &str, content: &str) -> Result<(), FilesError> {
@@ -90,6 +110,25 @@ impl FilesPower {
         fs::write(&target, content).map_err(|err| FilesError::Io {
             message: err.to_string(),
         })
+    }
+
+    pub fn write_new_string(&self, relative_path: &str, content: &str) -> Result<bool, FilesError> {
+        let io_error = |err: io::Error| FilesError::Io {
+            message: err.to_string(),
+        };
+        let canonical_root = canonical_root_dir(&self.root)?;
+        let rel = parse_relative_path(relative_path)?;
+        let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
+        let parent = target.parent().ok_or_else(|| FilesError::PathEscape {
+            path: relative_path.to_owned(),
+        })?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
+        temporary.write_all(content.as_bytes()).map_err(io_error)?;
+        match temporary.persist_noclobber(target) {
+            Ok(_) => Ok(true),
+            Err(err) if err.error.kind() == ErrorKind::AlreadyExists => Ok(false),
+            Err(err) => Err(io_error(err.error)),
+        }
     }
 
     pub fn expand_scenario_paths(&self, relative_path: &str) -> Result<Vec<String>, FilesError> {

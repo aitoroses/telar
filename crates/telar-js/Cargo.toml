@@ -6,5 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+rquickjs.workspace = true
+telar-core.workspace = true
+
+[dev-dependencies]
+telar-scratch.workspace = true
+
 [lints]
 workspace = true

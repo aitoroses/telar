@@ -85,23 +85,41 @@ enum Fill {
     Check(NamespacedName),
 }
 
-fn parse_fill(raw: &str, expected: &Namespace) -> Result<Fill, PluginError> {
-    let bad = |message: String| PluginError::BadDeclare { message };
-    let (fill, namespace) = if let Some(rest) = raw.strip_prefix("check:") {
-        let name = NamespacedName::new(rest).map_err(|err| bad(err.to_string()))?;
-        let namespace = name.namespace().clone();
-        (Fill::Check(name), namespace)
-    } else {
-        let point = ExtensionPoint::parse(raw).map_err(|err| bad(err.to_string()))?;
-        let namespace = point.namespace().clone();
-        (Fill::Point(point), namespace)
-    };
-    if &namespace == expected {
+impl Fill {
+    fn parse(raw: &str) -> Result<Self, PluginError> {
+        raw.strip_prefix("check:").map_or_else(
+            || {
+                ExtensionPoint::parse(raw)
+                    .map(Self::Point)
+                    .map_err(|err| PluginError::BadDeclare {
+                        message: err.to_string(),
+                    })
+            },
+            |rest| {
+                NamespacedName::new(rest)
+                    .map(Self::Check)
+                    .map_err(|err| PluginError::BadDeclare {
+                        message: err.to_string(),
+                    })
+            },
+        )
+    }
+
+    fn parse_in(raw: &str, namespace: &Namespace) -> Result<Self, PluginError> {
+        let fill = Self::parse(raw)?;
+        if fill.namespace() != namespace {
+            return Err(PluginError::BadDeclare {
+                message: format!("fill {raw} outside granted namespace {namespace}"),
+            });
+        }
         Ok(fill)
-    } else {
-        Err(bad(format!(
-            "fill {raw} outside granted namespace {expected}"
-        )))
+    }
+
+    const fn namespace(&self) -> &Namespace {
+        match self {
+            Self::Point(point) => point.namespace(),
+            Self::Check(name) => name.namespace(),
+        }
     }
 }
 
@@ -114,6 +132,20 @@ pub struct DeclaredPlugin {
 }
 
 impl DeclaredPlugin {
+    pub fn installation_namespace(frame: &StdioFrame) -> Result<Namespace, PluginError> {
+        let StdioFrame::Declare { name, fills, .. } = frame else {
+            return Err(PluginError::BadDeclare {
+                message: String::from("first plugin frame must be declare"),
+            });
+        };
+        let Some(raw_point) = fills.first() else {
+            return Namespace::new(name.clone()).map_err(|err| PluginError::BadDeclare {
+                message: err.to_string(),
+            });
+        };
+        Ok(Fill::parse(raw_point)?.namespace().clone())
+    }
+
     pub fn from_declare(
         expected_namespace: &Namespace,
         granted_capabilities: &BTreeSet<String>,
@@ -154,7 +186,7 @@ impl DeclaredPlugin {
         let mut parsed_fills = BTreeSet::new();
         let mut check_fills = BTreeSet::new();
         for raw_point in &fills {
-            match parse_fill(raw_point, expected_namespace)? {
+            match Fill::parse_in(raw_point, expected_namespace)? {
                 Fill::Point(point) => parsed_fills.insert(point),
                 Fill::Check(name) => check_fills.insert(name),
             };
