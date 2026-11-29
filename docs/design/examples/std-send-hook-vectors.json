@@ -6,7 +6,11 @@
         "subject": {
           "_tag": "Message",
           "message": "f-000012",
-          "messageKind": "ask-brief"
+          "messageKind": "ask-brief",
+          "origin": {
+            "_tag": "Step",
+            "step": "brief-clear"
+          }
         },
         "case": {
           "id": "c-000003",
@@ -32,7 +36,12 @@
         "subject": {
           "_tag": "Message",
           "message": "f-000019",
-          "messageKind": "note"
+          "messageKind": "note",
+          "origin": {
+            "_tag": "Seat",
+            "seat": "s-000004",
+            "role": "lead"
+          }
         },
         "case": {
           "id": "c-000004",
@@ -51,6 +60,62 @@
       "verdict": {
         "allow": false,
         "reason": "cross-project text"
+      }
+    },
+    {
+      "name": "message-direct-deny",
+      "args": {
+        "subject": {
+          "_tag": "Message",
+          "message": "f-000021",
+          "messageKind": "ask-brief",
+          "origin": {
+            "_tag": "Seat",
+            "seat": "s-000002",
+            "role": "lead"
+          }
+        },
+        "case": {
+          "id": "c-000003",
+          "protocol": "conversation",
+          "project": "alpha",
+          "scope": "alpha"
+        },
+        "toRole": "user",
+        "seat": {
+          "id": "s-000001",
+          "role": "user",
+          "labels": {}
+        },
+        "rendered": "# Ship it today\n\nUrgency: high"
+      },
+      "verdict": {
+        "allow": false,
+        "reason": "a Brief to the user must come from its clarity step"
+      }
+    },
+    {
+      "name": "message-pre-origin",
+      "args": {
+        "subject": {
+          "_tag": "Message",
+          "message": "f-000008",
+          "messageKind": "ask-brief"
+        },
+        "case": {
+          "id": "c-000001",
+          "protocol": "conversation"
+        },
+        "toRole": "user",
+        "seat": {
+          "id": "s-000001",
+          "role": "user",
+          "labels": {}
+        },
+        "rendered": "# Opened before send origins\n\nUrgency: normal"
+      },
+      "verdict": {
+        "allow": true
       }
     },
     {

@@ -23,7 +23,7 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 | E5 | No case is closed or cancelled while a descendant is open, and no case rests in `FinalPendingEffects` between calls. | A parent ends with live children, or a batch ends half done. |
 | E6 | When a case owes a bound debt, both `Hold` and `Abort` from the owing role are accepted, `Hold` clears the debt and locks the bound so it never reaches its limit again on that case, and `Abort` cancels the case and all its descendants. | A bounded case gets stuck with a debt nobody can pay. |
 | E7 | Replay accepts a trail exactly when live writes it, over every open value and plugin answer of the two specs in `explore_decisions.rs` and every forgery of their trails. | Replay accepts a trail live could never write, such as an exit taken where two hold, a blocked exit whose check is false, or two answers to one plugin evaluation. |
-| E8 | The explored spec declares `hooks.send` with a gate that denies some messages. Every message to an eligible seat records its hook observation and then `message-delivered` or `message-withheld` in the same batch, and the explorer reaches both outcomes. | A denied or delivered message leaves no fact, so replay and the seat disagree about what was sent. |
+| E8 | The explored spec declares `hooks.send` with a gate that denies some messages. Every message to an eligible seat records its hook observation and then `message-delivered` or `message-withheld` in the same batch, and the explorer reaches both outcomes. Every hook call carries the origin the message's `message-recorded` fact records, at the first attempt, at seat-bound catch-up and at every redelivery. | A denied or delivered message leaves no fact, so replay and the seat disagree about what was sent. Or the hook judges a direct send as a step's, so a policy that refuses direct sends lets one through. |
 | E9 | In the ack world, after every call that appends, each ack has recorded its misses once per attempt, in attempt order, and none is overdue. No miss comes at or before its deadline (`within` plus one ms), after the ack is met, or beyond the policy. The oracle reads only the trail, so it does not share the engine's due-miss rule. | A seat is never woken again, or no case opens for a missed ack, or one attempt runs twice, and replay still agrees because it runs the same rule. |
 | E10 | A `read` or an `answer` ack from a seat is accepted exactly when the trail shows that seat holds the message, on an open or a closed case, and otherwise refused with the code of the first failing check, after the due misses of that batch. A redelivery in the same batch counts. | A withheld seat acts on a message it never got, or a closed case refuses a receipt it owes. |
 | E11 | The ack debts of each case are exactly the open `answer` acks the trail leaves unpaid and not exhausted. | A met or exhausted ack is still owed, or an open one is not. |
@@ -35,9 +35,9 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 
 ## Run it
 
-- `just test` runs both explorer worlds to depth 3 (234 and 92 states, under 2 s) and the number properties.
-- `just formal` runs everything, with the explorer at depth 6 in release mode. The base world is 18,538 states, about 209,500 calls and 45,000 replays, in 8–9 s on 10 cores. The ack world is 5,511 states, about 27,300 calls and 8,900 replays, plus two or three forged replays for each re-staged batch (E13), in about 3 s when run alone. Both run together in 11–12 s.
-- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 6 minutes for 25 patches.
+- `just test` runs both explorer worlds to depth 3 and the number properties, in under 2 s.
+- `just formal` runs everything, with the explorer at depth 6 in release mode. The base world is 18,538 states, about 209,500 calls and 45,000 replays, in 8–9 s on 10 cores. The ack world, with `Send` and `Bind`, runs in about 5 s when run alone, plus two or three forged replays for each re-staged batch (E13). Both run together in 13–16 s.
+- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes about 7 minutes for 26 patches.
 
 Run `just formal` on every change to the covered files, and `just formal-mutants` after you change a check or when a patch stops applying.
 
@@ -69,10 +69,11 @@ The explorer checks:
 - these calls on every existing case: the answers in `ANSWERS` (every answer variant in the spec, `Hold` and `Abort` from each role), `cancel_case`, and the owner going away or coming back;
 - every call sequence up to depth 6, with nested `outcome` and `conv` children, bound debts while talking and while closing, cascades, and delegation while the owner is away.
 
-The ack world is the same spec with `ask-ops` sending a message with a `read` ack and `ask-money` one with an `answer` ack. Both have `within: 10` and the policy `redeliver`, then `open` a `missed` case for `cos`. The `outcome` protocol also moves from `ordered` to `winding` when all its `conv` children are `closing`, and `winding` ends on `OutcomeResult` from `lead`. The send gate denies an odd-numbered message while the clock is at or before 110 and allows it after, so a withheld message is delivered by its redelivery. Its calls are:
+The ack world is the same spec with `ask-ops` sending a message with a `read` ack and `ask-money` one with an `answer` ack. Both have `within: 10` and the policy `redeliver`, then `open` a `missed` case for `cos`. The `outcome` protocol also moves from `ordered` to `winding` when all its `conv` children are `closing`, and `winding` ends on `OutcomeResult` from `lead`. The send gate denies a message a seat sent directly, and an odd-numbered message while the clock is at or before 110, and allows the rest, so a withheld step message is delivered by its redelivery. Its calls are:
 
 - a small set of answers (`AskOps`, `AskMoney`, `Close`, `reason` from `cos`, `UserReply` from `owner`), `Order` on the root case and on the first nested `conv`, `Escalate` on the first `outcome` case, and `cancel_case` on the root case only;
 - for each message, a `read` and an ack from `owner`, and an ack from `cos` (the wrong role);
+- before any message exists, `Send`: `cos` sends `ask-brief` to `owner` on the root case. Once that message and one more exist, `Bind`: a second `owner` seat binds and catches up;
 - while an ack is open, `Tick` (move the clock to one ms before, exactly at or one ms after the next deadline, then `advance_clock`) and `Wait` (move the clock one ms past it and call nothing, so the next call carries the due misses as its prefix).
 
 The owner toggle, the other answers and nested cancels are left out of the ack world to bound it. With the base world's answers, the owner toggle and nested cancels added, the same world is 44,000 states and 20 s.
@@ -81,7 +82,7 @@ The owner toggle, the other answers and nested cancels are left out of the ack w
 
 It does not check:
 
-- `send_message`, `observe_check` (the spec has no checks), `record_extension_observation`, a second root case, binding or closing seats mid-run (so no late bind to a closed case), other specs, or sequences longer than 6;
+- `send_message` beyond the ack world's one `Send`, `observe_check` (the spec has no checks), `record_extension_observation`, a second root case, binding seats mid-run beyond the ack world's one `Bind`, closing seats, other specs, or sequences longer than 6;
 - a forged ack trail, for example a `message-acked` with another role: `tampered_message_acked_role_fails_replay` covers it, and no seeded bug does;
 - the SQLite store (`telar-store`) or a crash part-way through an append, because the explorer uses the in-memory `TestStore` from `tests/common/mod.rs`;
 - the "state changed without an append" half of E3. Only `Engine::commit_batch` writes the live table, so no plausible seeded bug produces it. The append half of E3 is seeded.
@@ -96,6 +97,7 @@ Last confirmed at telar commit `15149ad`: these checks describe this code as it 
 |---|---|
 | E1–E6 | `crates/telar-core/src/case/lib/engine.rs` (`begin_batch`, `stage`, `commit_batch`, `stage_cascading_cancel`, `collect_cancel_order`, `close_case_and_notify`, `advance_ready_steps`, `cancel_case`, `set_role_availability`), `engine_ops.rs` (`run_submit_answer`, `handle_pending_bound_answer`, `check_step_bound`), `mod.rs` (`WorldReducer`, `apply_entry_to_table`, `verify_table_batch_complete`, `apply_case_closed`, `apply_case_cancelled`, `replay_from_store`, `check_and_verify_batches`), `reducer.rs`, `steps.rs`, `queries.rs`, `effects.rs`; `crates/telar-core/src/trail/lib/` (`StoredEntry::check`, the fact codec) |
 | E7 | `crates/telar-core/src/case/lib/computed.rs` (`select_step`, `recorded_answers`, `RecordedPlugins`), `steps.rs` (`verify_step_decision`), `mod.rs` (`verify_no_step_left`, `apply_check_observed`, `replay_from_store_with`), `engine.rs` (`stage_stays`) |
+| E8 | `delivery.rs` (`build_message_send_input`, `checked_hook_verdict`, `queue_seat_bound_deliveries`), `engine.rs` (`drain_pending_deliveries`, `decide_and_stage_hook`), `reducer.rs` (`apply_message_recorded`, `open_rules`), `acks.rs` (`RecordedSendGate`) |
 | E9 | `crates/telar-core/src/case/lib/acks.rs` (`due_action`, `due_misses`, `apply_ack_missed`, `open_batch`, `open_clock_batch`, `restage_batch`), `delivery.rs` (`RecordedMessage`), `engine.rs` (`advance_clock`) |
 | E10 | `acks.rs` (`stage_record_read`, `admit_message_ack`, `stage_message_ack`), `delivery.rs` (`apply_delivery_fact`, `queue_message_deliveries`), `engine_ops.rs` (`check_receipt_case_and_seat`, `run_submit_answer`), `engine.rs` (`record_read`) |
 | E11 | `queries.rs` (`ack_debt`, `compute_ack_debts`) |

@@ -343,3 +343,309 @@ mod tests {
         assert_eq!(reason, "send_origin requires tracks_delivery");
     }
 }
+
+#[cfg(test)]
+mod origin {
+    include!("common/mod.rs");
+    include!("common/fixture.rs");
+
+    use serde_json::{Value, json};
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+    use telar_core::case::{
+        DebtSubject::State, Engine, SendMessageRequest, replay_from_store, replay_from_store_with,
+    };
+    use telar_core::protocol::{
+        CaseId, DataMap, ExactJson, InstallationSpec, MessageKindName, NamespacedName,
+        NonEmptyString, ProtocolName, RoleName, ValidatorRegistry, parse_exact_json,
+    };
+    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::trail::{Fact, InputDigest};
+    use telar_core::world::{
+        CheckEvaluator, GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendOrigin,
+        SendSubject, SendVerdict,
+    };
+
+    type Seen = Rc<RefCell<Vec<SendInput>>>;
+
+    struct BriefPolicy(Seen);
+
+    impl SendGate for BriefPolicy {
+        fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
+            self.0.borrow_mut().push(input.clone());
+            let direct = matches!(
+                input.subject,
+                SendSubject::Message {
+                    origin: Some(SendOrigin::Seat { .. }),
+                    ..
+                }
+            );
+            if direct && input.to_role.as_str() == "user" {
+                let reason = NonEmptyString::new("a Brief must come from brief-clear");
+                let reason = reason.map_err(|err| GateError::Failed {
+                    message: err.to_string(),
+                })?;
+                return Ok(SendVerdict::Deny { reason });
+            }
+            Ok(SendVerdict::Allow)
+        }
+    }
+
+    struct World {
+        eng: Engine<TestStore, ManualClock>,
+        seen: Seen,
+        case: CaseId,
+        sender: SeatId,
+    }
+
+    fn role(name: &str) -> RoleName {
+        RoleName::new(name).unwrap()
+    }
+
+    fn world(spec: &str, (protocol, sender): (&str, &str)) -> World {
+        let seen = Seen::default();
+        let mut eng = Engine::new(
+            InstallationSpec::from_json(spec).unwrap(),
+            TestStore::default(),
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+            (
+                Box::new(NoEvaluators),
+                Some(Box::new(BriefPolicy(Rc::clone(&seen)))),
+            ),
+        )
+        .unwrap();
+        let protocol = ProtocolName::new(protocol).unwrap();
+        let case = eng.open_case(&protocol, DataMap::new()).unwrap().case_id;
+        let sender = eng.bind_seat(role(sender), SeatBinding::All);
+        let sender = sender.unwrap().seat_id;
+        World {
+            eng,
+            seen,
+            case,
+            sender,
+        }
+    }
+
+    fn origin_world() -> World {
+        world(include_str!("fixtures/t6a-origin.spec.json"), ("p", "lead"))
+    }
+
+    impl World {
+        fn send(&mut self, (kind, to): (&str, &str)) -> Vec<Entry> {
+            let text = ExactJson::String(String::from("direct"));
+            let req = SendMessageRequest {
+                case_id: self.case.clone(),
+                seat_id: self.sender.clone(),
+                to_role: role(to),
+                message_kind: MessageKindName::new(kind).unwrap(),
+                payload: BTreeMap::from([(String::from("text"), text)]),
+            };
+            self.eng.send_message(req).unwrap()
+        }
+
+        fn brief_clear(&mut self) -> Vec<Entry> {
+            let ok = BTreeMap::from([(String::from("ok"), ExactJson::Bool(true))]);
+            let admitted = self.eng.admit_answer(&self.case, &self.sender, State, &ok);
+            self.eng
+                .submit_answer(&self.sender, admitted.unwrap())
+                .unwrap()
+        }
+
+        fn bind(&mut self, name: &str) -> Vec<Entry> {
+            let bound = self.eng.bind_seat(role(name), SeatBinding::All);
+            bound.unwrap().entries
+        }
+
+        fn subjects(&self) -> Vec<Value> {
+            let seen = self.seen.borrow();
+            seen.iter()
+                .map(|i| i.to_hook_args()["subject"].clone())
+                .collect()
+        }
+    }
+
+    fn recorded(batch: &[Entry]) -> String {
+        let id = batch
+            .iter()
+            .find(|e| matches!(e.fact(), Fact::MessageRecorded { .. }));
+        id.unwrap().id().as_str().to_owned()
+    }
+
+    fn deliveries(batch: &[Entry]) -> Vec<(&'static str, String)> {
+        let outcome = |e: &Entry| {
+            if let Fact::MessageDelivered(d) = e.fact() {
+                return Some(("delivered", d.message().as_str().to_owned()));
+            }
+            let Fact::MessageWithheld { message, .. } = e.fact() else {
+                return None;
+            };
+            Some(("withheld", message.as_str().to_owned()))
+        };
+        batch.iter().filter_map(outcome).collect()
+    }
+
+    fn step_subject(message: &str) -> Value {
+        json!({"_tag": "Message", "message": message, "messageKind": "ask-brief",
+            "origin": {"_tag": "Step", "step": "brief-clear"}})
+    }
+
+    fn seat_subject(message: &str, seat: &SeatId) -> Value {
+        json!({"_tag": "Message", "message": message, "messageKind": "ask-brief",
+            "origin": {"_tag": "Seat", "seat": seat.as_str(), "role": "lead"}})
+    }
+
+    #[test]
+    fn hook_sees_step_origin_for_emitted_message() {
+        let mut w = origin_world();
+        w.bind("user");
+        let batch = w.brief_clear();
+        let message = recorded(&batch);
+        assert_eq!(w.subjects(), [step_subject(&message)]);
+        assert_eq!(deliveries(&batch), [("delivered", message)]);
+    }
+
+    #[test]
+    fn hook_sees_sending_seat_for_direct_message() {
+        let mut w = origin_world();
+        w.bind("user");
+        let batch = w.send(("ask-brief", "user"));
+        let message = recorded(&batch);
+        assert_eq!(w.subjects(), [seat_subject(&message, &w.sender)]);
+    }
+
+    #[test]
+    fn hook_denying_direct_sends_withholds_and_replays() {
+        let mut w = origin_world();
+        w.bind("user");
+        let direct = w.send(("ask-brief", "user"));
+        let emitted = w.brief_clear();
+        assert_eq!(deliveries(&direct), [("withheld", recorded(&direct))]);
+        assert_eq!(deliveries(&emitted), [("delivered", recorded(&emitted))]);
+        replay_from_store(w.eng.store(), w.eng.validators()).unwrap();
+    }
+
+    #[test]
+    fn late_bound_seat_gets_original_origins() {
+        let mut w = origin_world();
+        let direct = recorded(&w.send(("ask-brief", "user")));
+        let emitted = recorded(&w.brief_clear());
+        assert!(w.seen.borrow().is_empty());
+        let bound = w.bind("user");
+        assert_eq!(
+            w.subjects(),
+            [seat_subject(&direct, &w.sender), step_subject(&emitted)]
+        );
+        assert_eq!(
+            deliveries(&bound),
+            [("withheld", direct), ("delivered", emitted)]
+        );
+        replay_from_store(w.eng.store(), w.eng.validators()).unwrap();
+    }
+
+    fn reopen(store: TestStore, seen: &Seen) -> Result<Engine<TestStore, ManualClock>, String> {
+        let seen = Rc::clone(seen);
+        let gate = move |_: Option<&NamespacedName>| {
+            let gate: Box<dyn SendGate> = Box::new(BriefPolicy(seen));
+            Ok(Some(gate))
+        };
+        let clock = ManualClock::new(TimestampMs::new(5000));
+        let evaluators: Box<dyn CheckEvaluator> = Box::new(NoEvaluators);
+        Engine::open_existing(store, clock, ValidatorRegistry::new(), (evaluators, gate))
+            .map_err(|err| err.to_string())
+    }
+
+    #[test]
+    fn pre_origin_trail_replays_and_appends_on_old_args() {
+        let raw = include_str!("fixtures/t6a-pre-origin-delivery-trail.json");
+        replay_from_store(&fixture_store(raw), &ValidatorRegistry::new()).unwrap();
+        let seen = Seen::default();
+        let mut w = World {
+            eng: reopen(fixture_store(raw), &seen).unwrap(),
+            seen,
+            case: CaseId::new("c-000001").unwrap(),
+            sender: SeatId::new("s-000001").unwrap(),
+        };
+        let caught_up = w.bind("user");
+        let direct = w.send(("ask-brief", "user"));
+        let old = |message: &str| json!({"_tag": "Message", "message": message, "messageKind": "ask-brief"});
+        let id = recorded(&direct);
+        let expected = [old("f-000003"), old("f-000006"), old(&id), old(&id)];
+        assert_eq!(w.subjects(), expected);
+        let both = [("delivered", "f-000003"), ("delivered", "f-000006")];
+        assert_eq!(deliveries(&caught_up), both.map(|(o, m)| (o, m.to_owned())));
+        assert_eq!(
+            deliveries(&direct),
+            [("delivered", id.clone()), ("delivered", id)]
+        );
+        let protocol = ProtocolName::new("p").unwrap();
+        let opened = w.eng.open_case(&protocol, DataMap::new()).unwrap();
+        let Fact::CaseOpened { send_origin, .. } = opened.entries[0].fact() else {
+            panic!("an open records case-opened");
+        };
+        assert!(send_origin);
+        w.case = opened.case_id;
+        let fresh = recorded(&w.send(("ask-brief", "user")));
+        let seat = seat_subject(&fresh, &w.sender);
+        assert_eq!(w.subjects()[4..], [seat.clone(), seat]);
+        replay_from_store(w.eng.store(), w.eng.validators()).unwrap();
+    }
+
+    fn payload(entry: &mut StoredEntry) -> &mut BTreeMap<String, ExactJson> {
+        let ExactJson::Object(payload) = &mut entry.payload else {
+            panic!("a fact payload is an object");
+        };
+        payload
+    }
+
+    fn without_origin(store: &TestStore, seen: &Seen, hook: usize) -> TestStore {
+        let mut input = seen.borrow()[hook].clone();
+        let SendSubject::Message { origin, .. } = &mut input.subject else {
+            panic!("a message delivery");
+        };
+        assert!(origin.take().is_some());
+        let digest = InputDigest::from_hook_args(&input.to_hook_args()).unwrap();
+        let mut tampered = store.clone();
+        let mut hooks = tampered
+            .entries
+            .iter_mut()
+            .filter(|e| e.kind == "extension-observed");
+        let obs = payload(hooks.nth(hook).unwrap());
+        let digest = parse_exact_json(&json!(digest.as_str()).to_string()).unwrap();
+        obs.insert(String::from("input_digest"), digest);
+        tampered
+    }
+
+    fn assert_digest_refused<T>(result: Result<T, String>) {
+        let Err(reason) = result else {
+            panic!("a digest without the origin must fail replay");
+        };
+        assert!(reason.contains("digest differs"), "{reason}");
+    }
+
+    fn replayed(store: &TestStore) -> Result<(), String> {
+        let none = &ValidatorRegistry::new();
+        let world = replay_from_store_with(store, none, &mut NoEvaluators);
+        world.map(drop).map_err(|err| err.to_string())
+    }
+
+    #[test]
+    fn observation_digest_without_origin_fails_replay() {
+        let mut w = origin_world();
+        w.bind("user");
+        w.send(("ask-brief", "user"));
+        assert_digest_refused(replayed(&without_origin(w.eng.store(), &w.seen, 0)));
+
+        let spec = include_str!("fixtures/t9a-origin-miss.spec.json");
+        let mut w = world(spec, ("work", "writer"));
+        w.bind("lead");
+        w.send(("late", "lead"));
+        w.eng.clock_mut().set(TimestampMs::new(1101));
+        let batch = w.eng.advance_clock().unwrap();
+        assert!(matches!(batch[1].fact(), Fact::AckMissed { .. }));
+        let tampered = without_origin(w.eng.store(), &w.seen, 1);
+        assert_digest_refused(replayed(&tampered));
+        assert_digest_refused(reopen(tampered, &Seen::default()));
+    }
+}

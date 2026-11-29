@@ -1,5 +1,5 @@
 use crate::protocol::{
-    CaseId, FactId, MessageKindName, NonEmptyString, ProtocolName, RoleName, SchemaName,
+    CaseId, FactId, MessageKindName, NonEmptyString, ProtocolName, RoleName, SchemaName, StepName,
 };
 use crate::seat::SeatId;
 use serde_json::{Map, Value};
@@ -21,11 +21,18 @@ pub enum SendSubject {
     Message {
         message: FactId,
         message_kind: MessageKindName,
+        origin: Option<SendOrigin>,
     },
     Draft {
         shape: SchemaName,
         variant: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendOrigin {
+    Step { step: StepName },
+    Seat { seat: SeatId, role: RoleName },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +84,7 @@ fn encode_subject(subject: &SendSubject) -> Value {
         SendSubject::Message {
             message,
             message_kind,
+            origin,
         } => {
             map.insert(String::from("_tag"), Value::String(String::from("Message")));
             map.insert(
@@ -87,6 +95,9 @@ fn encode_subject(subject: &SendSubject) -> Value {
                 String::from("messageKind"),
                 Value::String(message_kind.as_str().to_owned()),
             );
+            if let Some(origin) = origin {
+                map.insert(String::from("origin"), encode_origin(origin));
+            }
         }
         SendSubject::Draft { shape, variant } => {
             map.insert(String::from("_tag"), Value::String(String::from("Draft")));
@@ -97,6 +108,23 @@ fn encode_subject(subject: &SendSubject) -> Value {
             if let Some(tag) = variant {
                 map.insert(String::from("variant"), Value::String(tag.clone()));
             }
+        }
+    }
+    Value::Object(map)
+}
+
+fn encode_origin(origin: &SendOrigin) -> Value {
+    let text = |value: &str| Value::String(value.to_owned());
+    let mut map = Map::new();
+    match origin {
+        SendOrigin::Step { step } => {
+            map.insert(String::from("_tag"), text("Step"));
+            map.insert(String::from("step"), text(step.as_str()));
+        }
+        SendOrigin::Seat { seat, role } => {
+            map.insert(String::from("_tag"), text("Seat"));
+            map.insert(String::from("seat"), text(seat.as_str()));
+            map.insert(String::from("role"), text(role.as_str()));
         }
     }
     Value::Object(map)

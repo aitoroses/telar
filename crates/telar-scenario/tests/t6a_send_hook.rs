@@ -9,14 +9,14 @@ mod tests {
     use telar_core::case::replay_from_store;
     use telar_core::protocol::NamespacedName;
     use telar_core::protocol::{
-        CaseId, FactId, MessageKindName, Namespace, ProtocolName, RoleName, SchemaName,
+        CaseId, FactId, MessageKindName, Namespace, ProtocolName, RoleName, SchemaName, StepName,
         ValidatorRegistry,
     };
     use telar_core::seat::SeatId;
     use telar_core::world::GateError;
     use telar_core::world::{
-        AllowedCommand, CaseSummary, GrantIssuer, PowerKind, SeatSummary, SendInput, SendSubject,
-        SendVerdict,
+        AllowedCommand, CaseSummary, GrantIssuer, PowerKind, SeatSummary, SendInput, SendOrigin,
+        SendSubject, SendVerdict,
     };
     use telar_powers::files::FilesPower;
     use telar_powers::process::ProcessPower;
@@ -253,6 +253,7 @@ mod tests {
                     subject: SendSubject::Message {
                         message: FactId::new("f-000012").unwrap(),
                         message_kind: MessageKindName::new("ask-brief").unwrap(),
+                        origin: Some(step_origin("brief-clear")),
                     },
                     case: CaseSummary {
                         id: CaseId::new("c-000003").unwrap(),
@@ -275,6 +276,7 @@ mod tests {
                     subject: SendSubject::Message {
                         message: FactId::new("f-000019").unwrap(),
                         message_kind: MessageKindName::new("note").unwrap(),
+                        origin: Some(seat_origin("s-000004")),
                     },
                     case: CaseSummary {
                         id: CaseId::new("c-000004").unwrap(),
@@ -292,6 +294,74 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    fn brief_vectors() -> Vec<(&'static str, SendInput)> {
+        vec![
+            brief_vector(
+                "message-direct-deny",
+                ("f-000021", Some(seat_origin("s-000002"))),
+                (alpha_case("c-000003"), "# Ship it today\n\nUrgency: high"),
+            ),
+            brief_vector(
+                "message-pre-origin",
+                ("f-000008", None),
+                (
+                    CaseSummary {
+                        id: CaseId::new("c-000001").unwrap(),
+                        protocol: ProtocolName::new("conversation").unwrap(),
+                        project: None,
+                        scope: None,
+                    },
+                    "# Opened before send origins\n\nUrgency: normal",
+                ),
+            ),
+        ]
+    }
+
+    fn step_origin(step: &str) -> SendOrigin {
+        SendOrigin::Step {
+            step: StepName::new(step).unwrap(),
+        }
+    }
+
+    fn seat_origin(seat: &str) -> SendOrigin {
+        SendOrigin::Seat {
+            seat: SeatId::new(seat).unwrap(),
+            role: RoleName::new("lead").unwrap(),
+        }
+    }
+
+    fn alpha_case(id: &str) -> CaseSummary {
+        CaseSummary {
+            id: CaseId::new(id).unwrap(),
+            protocol: ProtocolName::new("conversation").unwrap(),
+            project: Some(String::from("alpha")),
+            scope: Some(String::from("alpha")),
+        }
+    }
+
+    fn brief_vector(
+        name: &'static str,
+        (message, origin): (&str, Option<SendOrigin>),
+        (case, rendered): (CaseSummary, &str),
+    ) -> (&'static str, SendInput) {
+        let input = SendInput {
+            subject: SendSubject::Message {
+                message: FactId::new(message).unwrap(),
+                message_kind: MessageKindName::new("ask-brief").unwrap(),
+                origin,
+            },
+            case,
+            to_role: RoleName::new("user").unwrap(),
+            seat: SeatSummary {
+                id: SeatId::new("s-000001").unwrap(),
+                role: RoleName::new("user").unwrap(),
+                labels: BTreeMap::new(),
+            },
+            rendered: rendered.to_owned(),
+        };
+        (name, input)
     }
 
     fn draft_vectors() -> Vec<(&'static str, SendInput)> {
@@ -348,6 +418,7 @@ mod tests {
         let doc: Value = serde_json::from_str(VECTORS_JSON).unwrap();
         let vectors = doc["vectors"].as_array().unwrap();
         let mut built = message_vectors();
+        built.extend(brief_vectors());
         built.extend(draft_vectors());
         assert_eq!(vectors.len(), built.len());
         for (vec_json, (name, input)) in vectors.iter().zip(built.iter()) {

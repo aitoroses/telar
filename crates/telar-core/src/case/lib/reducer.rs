@@ -23,7 +23,7 @@ use crate::seat::{
     seat_eligible_for_case,
 };
 use crate::trail::{AnswerShape, BoundResolution, Fact, MessageOrigin, OpenOrigin};
-use crate::world::TimestampMs;
+use crate::world::{SendOrigin, TimestampMs};
 use std::collections::BTreeMap;
 
 fn inv_ans(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
@@ -542,18 +542,22 @@ fn apply_message_recorded(
     };
     let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
     let (phase, scope) = (rec.snapshot.phase, rec.snapshot.scope.clone());
-    match origin {
-        MessageOrigin::StepEffect { .. } => verify_step_effect_message(table, fact)?,
-        MessageOrigin::DirectSeat { from_seat } => {
-            verify_direct_message_recorded(
+    let origin = match origin {
+        MessageOrigin::StepEffect { step } => {
+            verify_step_effect_message(table, fact)?;
+            SendOrigin::Step { step: step.clone() }
+        }
+        MessageOrigin::DirectSeat { from_seat } => SendOrigin::Seat {
+            seat: from_seat.clone(),
+            role: verify_direct_message_recorded(
                 table,
                 spec,
                 (case_id, from_seat, phase, scope.as_ref()),
                 (from_role.as_ref(), to_role, message_kind, payload, rendered),
                 validators,
-            )?;
-        }
-    }
+            )?,
+        },
+    };
     record_message_and_queue_deliveries(
         table,
         spec,
@@ -563,6 +567,7 @@ fn apply_message_recorded(
             to_role,
             message_kind,
             rendered,
+            origin: &origin,
             at,
         },
     );
@@ -589,7 +594,7 @@ fn verify_direct_message_recorded(
     (case_id, from_seat, phase, scope): DirectMsgTarget<'_>,
     (from_role, to_role, message_kind, payload, rendered): DirectMsgFields<'_>,
     validators: &ValidatorRegistry,
-) -> Result<(), ReplayError> {
+) -> Result<RoleName, ReplayError> {
     if phase != CasePhase::Open {
         return Err(inv_msg(case_id, "case is not open"));
     }
@@ -603,6 +608,7 @@ fn verify_direct_message_recorded(
     if from_role != Some(seat.role()) {
         return Err(inv_msg(case_id, "from_role mismatch"));
     }
+    let role = seat.role().clone();
     verify_message_decl(
         case_id,
         (to_role, message_kind, payload, rendered),
@@ -618,7 +624,7 @@ fn verify_direct_message_recorded(
     };
     verify_message_not_bound_blocked(table, spec, case_id, &batch_msg)?;
     table.batch_messages.insert(case_id.clone(), batch_msg);
-    Ok(())
+    Ok(role)
 }
 
 fn verify_message_not_bound_blocked(
