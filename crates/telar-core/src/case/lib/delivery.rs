@@ -67,7 +67,7 @@ pub(super) fn record_message_and_queue_deliveries(
         let Some(rec) = table.cases.get_mut(meta.case_id) else {
             return;
         };
-        if !matches!(rec.delivery_rule, DeliveryRule::Tracked(_)) {
+        if !matches!(rec.rules.version.delivery_rule(), DeliveryRule::Tracked(_)) {
             return;
         }
         let ack_status = match spec.effective_ack(rec.snapshot.protocol(), meta.message_kind) {
@@ -128,7 +128,7 @@ pub(super) fn queue_seat_bound_deliveries(table: &mut CaseTable, seat_id: &SeatI
     };
     let mut queued = Vec::new();
     for (case_id, rec) in &table.cases {
-        if !matches!(rec.delivery_rule, DeliveryRule::Tracked(_)) {
+        if !matches!(rec.rules.version.delivery_rule(), DeliveryRule::Tracked(_)) {
             continue;
         }
         if seat_eligible_for_case(active, rec.seating()).is_none() {
@@ -159,7 +159,7 @@ pub(super) fn build_message_send_input(
     let rec = table.cases.get(&pending.case_id)?;
     let msg = rec.messages.iter().find(|m| m.fact_id == pending.message)?;
     let origin = matches!(
-        rec.delivery_rule,
+        rec.rules.version.delivery_rule(),
         DeliveryRule::Tracked(TrackedRule {
             hook_args: HookArgs::WithOrigin,
             ..
@@ -351,7 +351,7 @@ pub(super) fn apply_delivery_fact(
         } else {
             msg.withheld_seats.insert(seat_id.clone());
             let settles = matches!(
-                rec.delivery_rule,
+                rec.rules.version.delivery_rule(),
                 DeliveryRule::Tracked(TrackedRule {
                     withheld_owes_no_receipt: true,
                     ..

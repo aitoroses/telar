@@ -276,7 +276,7 @@ fn links_at_limit(
 ) -> bool {
     let mut after = before.clone();
     after.reached_bounds.insert(bound.clone());
-    before.bound_rule == BoundRule::Linked
+    before.rules.bound_rule == BoundRule::Linked
         && bound_opens_owner_step(proto, table, (before, &after), owner)
 }
 
@@ -788,7 +788,7 @@ pub(super) fn bound_reached_met(proto: &ProtocolSpec, rec: &CaseRecord, step: &S
         .step_by_name(step)
         .and_then(StepSpec::bound_key)
         .is_some_and(|k| {
-            if rec.bound_rule == BoundRule::Linked {
+            if rec.rules.bound_rule == BoundRule::Linked {
                 return rec.reached_bounds.contains(&k);
             }
             let c = rec.bound_counts.get(&k).copied().unwrap_or(0);

@@ -27,7 +27,7 @@ use self::effects::PendingEffect;
 use self::engine::NextCounters;
 use self::queries::{compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use self::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
-use self::rule_version::batch_version;
+use self::rule_version::{OpenRules, batch_version};
 use self::steps::apply_step_taken_t5a;
 use crate::protocol::{
     ArgValue, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, ClassName,
@@ -424,9 +424,7 @@ pub(super) struct CaseRecord {
     pub pending_bound: Option<PendingBound>,
     pub locked_bounds: BTreeSet<BoundKey>,
     pub reached_bounds: BTreeSet<BoundKey>,
-    pub bound_rule: BoundRule,
-    pub delivery_rule: DeliveryRule,
-    pub case_bound_roles: BTreeSet<RoleName>,
+    pub rules: OpenRules,
     pub children: BTreeSet<CaseId>,
     pub messages: Vec<RecordedMessage>,
 }
@@ -466,13 +464,11 @@ pub(super) enum HookArgs {
     WithOrigin,
 }
 
-pub(super) type OpenRules = (BoundRule, DeliveryRule, BTreeSet<RoleName>);
-
 impl CaseRecord {
-    pub(super) fn new_open(
+    pub(super) const fn new_open(
         snapshot: CaseSnapshot,
         effective_bounds: BTreeMap<BoundKey, BoundLimit>,
-        (bound_rule, delivery_rule, case_bound_roles): OpenRules,
+        rules: OpenRules,
     ) -> Self {
         Self {
             snapshot,
@@ -482,9 +478,7 @@ impl CaseRecord {
             pending_bound: None,
             locked_bounds: BTreeSet::new(),
             reached_bounds: BTreeSet::new(),
-            bound_rule,
-            delivery_rule,
-            case_bound_roles,
+            rules,
             children: BTreeSet::new(),
             messages: Vec::new(),
         }
@@ -494,7 +488,7 @@ impl CaseRecord {
         SeatingCase {
             id: &self.snapshot.id,
             scope: self.snapshot.scope(),
-            case_bound_roles: &self.case_bound_roles,
+            case_bound_roles: &self.rules.case_bound_roles,
         }
     }
 }

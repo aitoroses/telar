@@ -9,9 +9,9 @@ mod tests {
     };
     use telar_core::protocol::{
         CaseId, DataMap, ExactJson, MessageKindName, NonEmptyString, ProtocolName, RoleName,
-        StoredInstallationSpec, ValidatorRegistry,
+        StoredInstallationSpec, ValidatorRegistry, ViewPolicy,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatBinding, SeatId, ViewKind};
     use telar_core::world::{CheckEvaluator, ManualClock, NoEvaluators};
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"blind-seats","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"ref","schema":"str"}}}},"d":{"kind":"struct","fields":{}}},"classes":{"ops":{"authorizedRoles":["architect"],"requires":[],"admitsImpossible":false}},"roles":{"architect":{"view":"all"},"verifier":{"view":"blind"}},"checks":{},"actions":{},"messages":{"brief":{"payload":"ans","template":"{{text}}","ack":{"kind":"none"}}},"root":"outcome","protocols":{"outcome":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":["reading"],"steps":[{"name":"end","from":"open","to":"done","needs":[{"kind":"answer","roles":["architect"],"shape":"ans"}],"then":[]}]},"reading":{"states":["open","asked","done"],"start":"open","final":["done"],"data":"d","children":[],"roleViews":{"architect":{"view":"blind"}},"steps":[{"name":"brief","from":"open","to":"asked","needs":[],"then":[{"kind":"emit-message","messageKind":"brief","payloadMap":{"text":{"$literal":"read"}},"toRole":"architect"}]},{"name":"judge","from":"asked","to":"done","needs":[{"kind":"answer","roles":["architect","verifier"],"shape":"ans"}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
@@ -104,6 +104,26 @@ mod tests {
             assert_eq!(replayed.seat_debts(seat), eng.seat_debts(seat));
             assert_eq!(replayed.seat_view(seat), eng.seat_view(seat).as_ref());
         }
+    }
+
+    #[test]
+    fn effective_role_view_takes_the_protocol_override_before_the_role_default() {
+        let spec = StoredInstallationSpec::from_json_str(SPEC).unwrap();
+        let admitted = spec.admit().unwrap();
+        let view = |protocol: &str, role: &str| {
+            let (protocol, role) = (
+                ProtocolName::new(protocol).unwrap(),
+                RoleName::new(role).unwrap(),
+            );
+            admitted
+                .cases()
+                .effective_role_view(&protocol, &role)
+                .map(ViewPolicy::kind)
+        };
+        assert_eq!(view("reading", "architect"), Some(ViewKind::Blind));
+        assert_eq!(view("outcome", "architect"), Some(ViewKind::All));
+        assert_eq!(view("reading", "verifier"), Some(ViewKind::Blind));
+        assert_eq!(view("reading", "nobody"), None);
     }
 
     #[test]
