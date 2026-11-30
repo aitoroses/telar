@@ -254,7 +254,7 @@ const tests = [{ scenario: cost, proofs: [{ query: "usd-per-outcome", sql: usd, 
         let dir = with_tests(
             "test-must-fail-refusals",
             r#"{ scenario: scenario("demo/empty", "start"), failsWith: "" },
-               { scenario: scenario("demo/proved", "start"), failsWith: "expected state", proofs: [{ name: "p", sql: "SELECT 1 AS one", rows: [{ one: 1 }] }] }"#,
+               { scenario: scenario("demo/proved", "start"), failsWith: "expected state", proofs: [{ query: "p", sql: "SELECT 1 AS one", params: {}, rows: [{ one: 1 }] }] }"#,
         );
         telar(&dir)
             .arg("test")
