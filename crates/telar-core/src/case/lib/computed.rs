@@ -101,6 +101,7 @@ pub(super) fn recorded_answers(batch: &[Entry]) -> Result<Memo, ReplayError> {
                 CheckMethod::Computed {
                     evaluator: evaluator @ EvaluatorId::Plugin(_),
                 },
+            ..
         } = entry.fact()
         else {
             continue;
@@ -275,6 +276,7 @@ fn evaluate_resolved(
             args: rc.args,
             ok: evaluation.holds(),
             hint: evaluation.evidence().map(|e| e.as_str().to_owned()),
+            evidence: None,
             method,
         });
     }

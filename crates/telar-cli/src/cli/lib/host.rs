@@ -32,7 +32,7 @@ use telar_powers::clock::ClockPower;
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::RunEvaluators;
-use telar_std::observe::{ObserverContext, SecretResolver, run_observer};
+use telar_std::observe::{ObserverAnswer, ObserverContext, SecretResolver, run_observer};
 use telar_store::sqlite::SqliteTrailStore;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
@@ -255,7 +255,10 @@ fn observe_awaited_checks(
     };
     for item in awaited {
         match observe_single_check(opened, config, &ctx, &item) {
-            Ok(Some(ok)) => {
+            Ok(ObserverAnswer {
+                ok: Some(ok),
+                evidence,
+            }) => {
                 let outcome = if ok {
                     CheckOutcome::Passed
                 } else {
@@ -264,11 +267,16 @@ fn observe_awaited_checks(
                 drop(
                     opened
                         .engine
-                        .observe_check(item.check(), item.args(), outcome, None)
+                        .observe_check_with_evidence(
+                            item.check(),
+                            item.args(),
+                            outcome,
+                            evidence.as_ref(),
+                        )
                         .map_err(|e| engine_err(&e))?,
                 );
             }
-            Ok(None) => {}
+            Ok(ObserverAnswer { ok: None, .. }) => {}
             Err(rec) => {
                 drop(writeln!(err, "{}: {} ({})", rec.code, rec.message, rec.fix));
                 errors.insert(check_error_key(item.check().as_str(), item.args()), rec);
@@ -283,7 +291,7 @@ fn observe_single_check(
     config: &HostConfig,
     ctx: &ObserverContext<'_>,
     item: &AwaitedCheck,
-) -> Result<Option<bool>, CheckErrorRecord> {
+) -> Result<ObserverAnswer, CheckErrorRecord> {
     let obs = opened
         .engine
         .cases_spec()
@@ -300,16 +308,16 @@ fn observe_single_check(
         });
     }
     let Some(cmd) = config.check_command.as_deref() else {
-        return Ok(None);
+        return Ok(ObserverAnswer::pending());
     };
     let args_val = data_map_to_value(item.args());
-    observe_check_command(cmd, item.check().as_str(), &args_val, &config.checkout_dir).map_err(
-        |msg| CheckErrorRecord {
+    let ok = observe_check_command(cmd, item.check().as_str(), &args_val, &config.checkout_dir)
+        .map_err(|msg| CheckErrorRecord {
             code: String::from("CHECK_ERROR"),
             message: msg,
             fix: String::from("Fix the configured checks.command observer and retry."),
-        },
-    )
+        })?;
+    Ok(ObserverAnswer { ok, evidence: None })
 }
 
 fn bind_unseated_debts(opened: &mut OpenedTrail, config: &HostConfig) -> Result<(), String> {

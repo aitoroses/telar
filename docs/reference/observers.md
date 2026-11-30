@@ -1,0 +1,95 @@
+# Observers
+
+An observed check in `telar.spec/1` may declare how `telar host` (and `world.network` in scenarios) reads the world for it. See [ADR 0045](../adr/0045-an-observed-check-names-a-std-observer-and-the-host-reads-the-world-under-grants.md) and [telar.trail/1](../design/telar.trail.v1.schema.json).
+
+## Contract
+
+On a check declaration (`telar.spec/1`), `observe` is optional and mutually exclusive with `evaluator`:
+
+```ts
+observe?: { observer: string; params: Data } // params may hold { "$check": "<arg>" }
+interface Observed { ok: boolean | null; evidence?: Evidence } // null means "not yet"
+interface Evidence { refs?: Ref[]; status?: number; durationMs?: number; readings?: Readings }
+interface Ref { kind: string; id?: string; url?: string }
+type Readings = Record<string, number>
+```
+
+- `{"$check": "<arg>"}` inside `params` resolves to the check's own input arg `<arg>`, verified against the check's `input` schema at spec admission.
+- `telar host` executes declared observers as grantee `telar.std` under the spec's `roster.grants["telar.std"]`.
+- When an observer answers `ok: null`, no `check-observed` fact is written and the check stays awaited.
+- When an observer answers `ok: true | false`, `telar` writes `check-observed` with optional `evidence` (omitted when empty).
+- Observer failures are isolated per awaited check: the pass continues for other checks, and the failed check carries `{ code, message, fix }` in `awaitedChecks` of `telar.show/1`.
+
+## Standard observers
+
+### `telar.std/observe/github-checks/1`
+
+Reads GitHub check runs (`/repos/{owner}/{name}/commits/{head}/check-runs`) and commit statuses (`/repos/{owner}/{name}/commits/{head}/status`) for a commit SHA.
+
+- **Params:**
+  - Direct: `{ owner, name, required: [string, ...], head?, secretRef?, apiScheme?, apiAuthority? }`
+  - Table lookup: `{ repo: { "$check": "repo" }, head: { "$check": "head" }, byRepo: { "<repo>": { owner, name, required, secretRef?, apiScheme?, apiAuthority? } } }`
+  - Defaults: `apiScheme = "https"`, `apiAuthority = "api.github.com"`.
+- **Grants:** `network` GET to `{apiScheme}://{apiAuthority}/repos/...` on `telar.std`.
+- **Secrets:** Optional `secretRef` resolved from `secrets.json` in the installation config home (`Authorization: Bearer <token>`).
+- **Result:**
+  - `ok: true` when every name in `required` succeeded (`success`, `neutral`, or `skipped`).
+  - `ok: false` when any name in `required` failed.
+  - `ok: null` otherwise (pending or not yet reported).
+- **Evidence (when `ok` is boolean):**
+  - `refs`: `{ kind: "check-run", id, url? }` for each matched required run (using the run's numeric/string `id` or check name, and `html_url` / `details_url` / `target_url`).
+  - `durationMs`: span in milliseconds from the earliest `started_at` to the latest `completed_at` across matched required runs (omitted when timestamps are absent).
+
+### `telar.std/observe/http-status/1`
+
+Performs an HTTP GET against a configured endpoint and optionally verifies a JSON body field against `head`.
+
+- **Params:**
+  - Direct: `{ url, expectStatus, versionField?, head?, secretRef? }`
+  - Table lookup: `{ project: { "$check": "project" }, head?: { "$check": "head" }, byProject: { ... } }` or `byRepo` with `repo`.
+- **Grants:** `network` GET to the endpoint URL's scheme, authority, and path prefix on `telar.std`.
+- **Secrets:** Optional `secretRef` sent as `Authorization: Bearer <token>`.
+- **Result:**
+  - `ok: false` when the HTTP status differs from `expectStatus`.
+  - `ok: true` when the status matches and either `versionField` is unset or the dot-path string field in the JSON body equals `head`.
+  - `ok: null` when the status matches and `versionField` is set but missing or not yet equal to `head`.
+- **Evidence (when `ok` is boolean):**
+  - `refs`: `[{ kind: "http", url }]` for the checked URL.
+  - `status`: observed HTTP status code (`100..=599`).
+
+### `telar.std/observe/command/1`
+
+Runs a single granted executable with `{ "check": "<id>", "args": { ... } }` on stdin and parses `{ "ok": true | false | null, "evidence"?: ... }` from stdout.
+
+- **Params:**
+  - Direct: `{ executable, args?: string[], cwd? }`
+  - Table lookup: `byRepo` (keyed by `repo`) or `byProject` (keyed by `project`).
+- **Grants:** `process` grant on `telar.std` matching `executable` and `args`.
+- **Result:**
+  - `ok`: parsed from stdout JSON (`true`, `false`, or `null`; empty stdout is `null`).
+  - Non-zero exit code fails the check with `OBSERVER_COMMAND_FAILED`.
+- **Evidence (when `ok` is boolean):**
+  - Optional `evidence` object from stdout JSON, validated against the `Evidence` shape (`refs`, `status`, `durationMs`, `readings`). Malformed evidence fails with `INVALID_OBSERVER_RESPONSE`.
+
+## Refusal codes
+
+| Code | Meaning |
+|---|---|
+| `GRANT_REFUSED` | `telar.std` lacks the required `network` or `process` grant in `roster.grants`. |
+| `SECRET_NOT_FOUND` | Named `secretRef` is missing from `secrets.json`. |
+| `SECRET_ERROR` | `secrets.json` could not be read or parsed. |
+| `INVALID_OBSERVER_PARAMS` | `observe.params` is missing a required field or lookup key. |
+| `INVALID_OBSERVER_RESPONSE` | Endpoint or command returned invalid JSON or malformed `evidence`. |
+| `OBSERVER_COMMAND_FAILED` | Command observer exited non-zero. |
+| `GITHUB_API_ERROR` / `NETWORK_ERROR` / `PROCESS_EFFECT_FAILED` | Transport or upstream error. |
+
+## Evidence and readings vocabulary
+
+`check-observed` stores `evidence` on `telar.trail/1` as an additive optional field (old trails without `evidence` replay identically):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `refs` | `Array<{ kind, id?, url? }>` | External references backing the observation (for example `check-run` with run `id` and `url`, or `http` with `url`). |
+| `status` | integer (`100..=599`) | Observed HTTP status code. |
+| `durationMs` | integer (`>= 0`) | Observed duration in milliseconds (for example CI wall-clock duration). |
+| `readings` | `Record<string, number>` | Named exact JSON numbers for measures. Unknown values are absent, never `0`. Shared trail reading keys: `tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`, plus installation-defined measure names. |

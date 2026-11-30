@@ -647,6 +647,7 @@ fn world_check(fact: &Fact) -> Option<WorldCheck<'_>> {
         args,
         ok,
         hint,
+        evidence,
         method: CheckMethod::Observed,
         ..
     } = fact
@@ -658,6 +659,7 @@ fn world_check(fact: &Fact) -> Option<WorldCheck<'_>> {
         args,
         ok: *ok,
         hint: hint.as_deref(),
+        evidence: evidence.as_ref(),
     })
 }
 

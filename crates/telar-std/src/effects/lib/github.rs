@@ -2,7 +2,7 @@ use super::{EffectExecError, HttpExecutor, StdHttpRequest, StdHttpResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use telar_core::world::{HttpMethod, NetworkScheme};
+use telar_core::world::{HttpMethod, NetworkScheme, TimestampMs};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -213,21 +213,46 @@ pub fn github_get_pull(
     parse_pull_info(pr_number, &resp.body)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubCheckRunDetail {
+    pub name: String,
+    pub state: CheckState,
+    pub run_id: Option<String>,
+    pub url: Option<String>,
+    pub started_at_ms: Option<i64>,
+    pub completed_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubCheckRunsReport {
+    pub states: BTreeMap<String, CheckState>,
+    pub runs: Vec<GithubCheckRunDetail>,
+}
+
 pub fn github_check_runs(
     http: &dyn HttpExecutor,
     target: &GithubApiTarget,
     repo: &str,
     head_sha: &str,
 ) -> Result<BTreeMap<String, CheckState>, GithubEffectError> {
+    github_check_runs_detailed(http, target, repo, head_sha).map(|report| report.states)
+}
+
+pub fn github_check_runs_detailed(
+    http: &dyn HttpExecutor,
+    target: &GithubApiTarget,
+    repo: &str,
+    head_sha: &str,
+) -> Result<GithubCheckRunsReport, GithubEffectError> {
     validate_repo(repo)?;
     validate_sha(head_sha)?;
     let runs_path = format!("/repos/{repo}/commits/{head_sha}/check-runs");
     let runs_resp = send_api(http, target, HttpMethod::Get, &runs_path, None)?;
-    let mut checks = parse_check_runs(&runs_resp.body)?;
+    let mut report = parse_check_runs(&runs_resp.body)?;
     let status_path = format!("/repos/{repo}/commits/{head_sha}/status");
     let status_resp = send_api(http, target, HttpMethod::Get, &status_path, None)?;
-    merge_commit_statuses(&status_resp.body, &mut checks)?;
-    Ok(checks)
+    merge_commit_statuses(&status_resp.body, &mut report)?;
+    Ok(report)
 }
 
 pub fn github_merge_pr(
@@ -331,14 +356,17 @@ fn parse_pull_info(fallback_num: u64, raw: &str) -> Result<PullRequestInfo, Gith
     })
 }
 
-fn parse_check_runs(raw: &str) -> Result<BTreeMap<String, CheckState>, GithubEffectError> {
+fn parse_check_runs(raw: &str) -> Result<GithubCheckRunsReport, GithubEffectError> {
     let doc: Value =
         serde_json::from_str(raw).map_err(|err| GithubEffectError::InvalidResponse {
             detail: err.to_string(),
         })?;
-    let mut out = BTreeMap::new();
+    let mut report = GithubCheckRunsReport {
+        states: BTreeMap::new(),
+        runs: Vec::new(),
+    };
     let Some(runs) = doc.get("check_runs").and_then(Value::as_array) else {
-        return Ok(out);
+        return Ok(report);
     };
     for run in runs {
         let Some(name) = run.get("name").and_then(Value::as_str) else {
@@ -347,9 +375,40 @@ fn parse_check_runs(raw: &str) -> Result<BTreeMap<String, CheckState>, GithubEff
         let status = run.get("status").and_then(Value::as_str).unwrap_or("");
         let conclusion = run.get("conclusion").and_then(Value::as_str);
         let state = classify_check_run(status, conclusion);
-        merge_check_state(&mut out, name, state);
+        merge_check_state(&mut report.states, name, state);
+        report.runs.push(GithubCheckRunDetail {
+            name: name.to_owned(),
+            state,
+            run_id: json_id_string(run.get("id")),
+            url: non_empty_str(run.get("html_url"))
+                .or_else(|| non_empty_str(run.get("details_url"))),
+            started_at_ms: parse_iso_ms(run.get("started_at")),
+            completed_at_ms: parse_iso_ms(run.get("completed_at")),
+        });
     }
-    Ok(out)
+    Ok(report)
+}
+
+fn json_id_string(raw: Option<&Value>) -> Option<String> {
+    match raw? {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Null | Value::Bool(_) | Value::String(_) | Value::Array(_) | Value::Object(_) => {
+            None
+        }
+    }
+}
+
+fn non_empty_str(raw: Option<&Value>) -> Option<String> {
+    raw.and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn parse_iso_ms(raw: Option<&Value>) -> Option<i64> {
+    raw.and_then(Value::as_str)
+        .and_then(|s| TimestampMs::parse_iso_utc(s).ok())
+        .map(TimestampMs::as_i64)
 }
 
 fn classify_check_run(status: &str, conclusion: Option<&str>) -> CheckState {
@@ -364,7 +423,7 @@ fn classify_check_run(status: &str, conclusion: Option<&str>) -> CheckState {
 
 fn merge_commit_statuses(
     raw: &str,
-    out: &mut BTreeMap<String, CheckState>,
+    report: &mut GithubCheckRunsReport,
 ) -> Result<(), GithubEffectError> {
     let doc: Value =
         serde_json::from_str(raw).map_err(|err| GithubEffectError::InvalidResponse {
@@ -382,7 +441,15 @@ fn merge_commit_statuses(
             Some("pending") => CheckState::Pending,
             Some(_) | None => CheckState::Failed,
         };
-        merge_check_state(out, ctx, state);
+        merge_check_state(&mut report.states, ctx, state);
+        report.runs.push(GithubCheckRunDetail {
+            name: ctx.to_owned(),
+            state,
+            run_id: json_id_string(st.get("id")),
+            url: non_empty_str(st.get("target_url")),
+            started_at_ms: None,
+            completed_at_ms: None,
+        });
     }
     Ok(())
 }
