@@ -1,0 +1,184 @@
+import { describe, expect, it } from "vitest";
+import {
+  CLAUDE_CODE_RUNNER_ID,
+  RunnerError,
+  contract,
+  defineClass,
+  defineInstallation,
+  defineRunner,
+  fields,
+  installation,
+  protocol,
+  role,
+  step,
+  t,
+  answer,
+  type StandardSchema,
+} from "../src/spec.js";
+
+const worker = role("worker", { view: "all" });
+const ops = defineClass("ops", { authorized: [worker] });
+const empty = contract("empty", {});
+const work = protocol("work", {
+  data: fields({ title: t.string({ nonEmpty: true }) }),
+  states: ["open", "done"],
+  start: "open",
+  final: ["done"],
+  steps: [step("finish", { from: "open", to: "done", needs: [answer(worker, empty)] })],
+});
+
+interface FakeOpts {
+  readonly model?: string;
+}
+
+const fakeOptsSchema: StandardSchema<FakeOpts> = {
+  "~standard": {
+    version: 1,
+    vendor: "test",
+    validate(raw) {
+      if (raw === undefined) return { value: {} };
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+        return { issues: [{ message: "options must be an object" }] };
+      }
+      const entries: readonly [string, unknown][] = Object.entries(raw);
+      let model: string | undefined;
+      for (const [key, value] of entries) {
+        if (key !== "model") {
+          return { issues: [{ path: [key], message: `unknown option ${key}` }] };
+        }
+        if (value !== undefined && typeof value !== "string") {
+          return { issues: [{ path: ["model"], message: "model must be a string" }] };
+        }
+        model = value;
+      }
+      return { value: model !== undefined ? { model } : {} };
+    },
+  },
+};
+
+describe("defineRunner", () => {
+  it("validates id format and wires runner:wake, runner:poll, runner:end, and admission", () => {
+    expect(CLAUDE_CODE_RUNNER_ID).toBe("telar.std/runner/claude-code/1");
+    expect(() =>
+      defineRunner({
+        id: "bad-id",
+        options: fakeOptsSchema,
+        wake: () => ({ ref: "r1", state: "idle" }),
+        poll: () => ({ ref: "r1", state: "idle" }),
+        end: () => {},
+      }),
+    ).toThrow(RunnerError);
+
+    const calls: string[] = [];
+    const fake = defineRunner<FakeOpts>({
+      id: "acme/runner/fake/1",
+      options: fakeOptsSchema,
+      wake({ seat, prompt, ref, options }) {
+        calls.push(`wake:${seat.seat}:${ref ?? "new"}:${options.model ?? ""}:${prompt}`);
+        return {
+          ref: ref ?? "r-1",
+          state: "working",
+          labels: {
+            runner: "fake",
+            ...(options.model !== undefined ? { model: options.model } : {}),
+          },
+        };
+      },
+      poll({ ref }) {
+        calls.push(`poll:${ref}`);
+        return {
+          ref,
+          state: "idle",
+          work: [
+            {
+              id: "w-1",
+              startedAt: "2026-11-30T10:00:00Z",
+              endedAt: "2026-11-30T10:00:05Z",
+              readings: { usd: 0.12, "tokens.input": 100 },
+            },
+          ],
+        };
+      },
+      end({ ref }) {
+        calls.push(`end:${ref}`);
+      },
+    });
+
+    const acme = defineInstallation({
+      name: "acme",
+      capabilities: ["process"],
+      runners: [fake],
+      spec: ({ name }) =>
+        installation({
+          name,
+          governedBy: ops,
+          roles: [worker],
+          classes: [ops],
+          root: work,
+          protocols: [work],
+          roster: { seating: {}, caps: {}, grants: {} },
+        }),
+    });
+
+    expect(acme.declare.fills).toEqual(["runner:wake", "runner:poll", "runner:end"]);
+    expect(acme.call({ type: "call", id: "1", point: "install:runners", args: {} })).toEqual({
+      type: "answer",
+      id: "1",
+      value: ["acme/runner/fake/1"],
+    });
+    expect(
+      acme.call({
+        type: "call",
+        id: "2",
+        point: "install:runner-admit",
+        args: { runner: "acme/runner/fake/1", options: { model: "sonnet" } },
+      }),
+    ).toEqual({ type: "answer", id: "2", value: { ok: true } });
+    expect(
+      acme.call({
+        type: "call",
+        id: "3",
+        point: "install:runner-admit",
+        args: { runner: "acme/runner/fake/1", options: { bad: 1 } },
+      }),
+    ).toEqual({
+      type: "answer",
+      id: "3",
+      value: { ok: false, issues: [{ path: ["bad"], message: "unknown option bad" }] },
+    });
+
+    const woke = acme.call({
+      type: "call",
+      id: "4",
+      point: "runner:wake",
+      args: {
+        runner: "acme/runner/fake/1",
+        seat: { installation: "acme", seat: "s-000001", role: "worker" },
+        prompt: "go",
+        options: { model: "sonnet" },
+      },
+    });
+    expect(woke).toEqual({
+      type: "answer",
+      id: "4",
+      value: { ref: "r-1", state: "working", labels: { runner: "fake", model: "sonnet" } },
+    });
+    expect(
+      acme.call({
+        type: "call",
+        id: "5",
+        point: "runner:poll",
+        args: { runner: "acme/runner/fake/1", ref: "r-1", options: {} },
+      }),
+    ).toMatchObject({ type: "answer", id: "5", value: { ref: "r-1", state: "idle" } });
+    expect(
+      acme.call({
+        type: "call",
+        id: "6",
+        point: "runner:end",
+        args: { runner: "acme/runner/fake/1", ref: "r-1", options: {} },
+      }),
+    ).toEqual({ type: "answer", id: "6", value: {} });
+    expect(calls).toEqual(["wake:s-000001:new:sonnet:go", "poll:r-1", "end:r-1"]);
+  });
+});

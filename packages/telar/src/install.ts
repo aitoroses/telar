@@ -1,5 +1,6 @@
 import { compile, type Installation } from "./compile.js";
 import { QueryError, decodeQueryRows, type Query } from "./query.js";
+import { RunnerError, hostRunnerPowers, type AnyRunner, type RunnerPoint } from "./runner.js";
 import type { TelarScenarioV1 } from "./scenario/types.js";
 import { mergeSeating, type Seating } from "./seating.js";
 import type { TelarSpecV1 } from "./types.js";
@@ -70,6 +71,7 @@ export interface DefineInstallationInput<
   readonly admit?: (config: OutputConfig) => readonly AdmissionProblem[];
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
   readonly queries?: readonly Query[];
+  readonly runners?: readonly AnyRunner[];
   readonly seating?: Seating;
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
@@ -135,6 +137,7 @@ interface RuntimeInstallInput {
   admit?(config: InstallationConfigBase): readonly AdmissionProblem[];
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
   readonly queries?: readonly Query[];
+  readonly runners?: readonly AnyRunner[];
   readonly seating?: Seating;
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
@@ -161,6 +164,57 @@ function queryRows(queries: ReadonlyMap<string, Query>, args: unknown): readonly
   return decodeQueryRows(query, isRec(args) ? args["rows"] : undefined);
 }
 
+const RUNNER_FILL_POINTS = ["runner:wake", "runner:poll", "runner:end"] as const;
+
+function runnerTable(
+  installationName: string,
+  runners: readonly AnyRunner[],
+  fills: Readonly<Record<string, (args: unknown) => unknown>>,
+): ReadonlyMap<string, AnyRunner> {
+  const table = new Map<string, AnyRunner>();
+  const prefix = `${installationName}/runner/`;
+  for (const runner of runners) {
+    if (!runner.id.startsWith(prefix)) {
+      throw new RunnerError(
+        "INVALID_RUNNER",
+        `runner id ${JSON.stringify(runner.id)} must belong to installation ${JSON.stringify(installationName)}`,
+      );
+    }
+    if (table.has(runner.id)) {
+      throw new RunnerError("INVALID_RUNNER", `runner ${runner.id} is declared twice`);
+    }
+    table.set(runner.id, runner);
+  }
+  if (table.size > 0) {
+    for (const point of RUNNER_FILL_POINTS) {
+      if (point in fills) {
+        throw new RunnerError(
+          "INVALID_RUNNER",
+          `do not declare both runners and fills[${JSON.stringify(point)}]`,
+        );
+      }
+    }
+  }
+  return table;
+}
+
+function resolveRunner(runners: ReadonlyMap<string, AnyRunner>, args: unknown): AnyRunner {
+  const id = isRec(args) ? args["runner"] : undefined;
+  const runner = typeof id === "string" ? runners.get(id) : undefined;
+  if (runner === undefined) {
+    throw new RunnerError("UNKNOWN_RUNNER", `no declared runner named ${JSON.stringify(id)}`);
+  }
+  return runner;
+}
+
+function callRunnerPoint(
+  runners: ReadonlyMap<string, AnyRunner>,
+  point: RunnerPoint,
+  args: unknown,
+): unknown {
+  return resolveRunner(runners, args).dispatch(point, args, hostRunnerPowers());
+}
+
 export function defineInstallation<
   const Name extends string,
   InputConfig extends InstallationConfigBase,
@@ -181,13 +235,15 @@ export function defineInstallation(
 ): DefinedInstallation<string, InstallationConfigBase, InstallationConfigBase> {
   const fills = input.fills ?? {};
   const queries = queryTable(input.queries ?? []);
+  const runners = runnerTable(input.name, input.runners ?? [], fills);
+  const fillKeys = [...Object.keys(fills), ...(runners.size > 0 ? RUNNER_FILL_POINTS : [])];
   const declare: DeclareFrame = Object.freeze({
     type: "declare",
     v: 1,
     name: input.name,
     capabilities: Object.freeze([...(input.capabilities ?? [])]),
     opens: Object.freeze([...(input.opens ?? [])]),
-    fills: Object.freeze(Object.keys(fills)),
+    fills: Object.freeze(fillKeys),
     wraps: Object.freeze([...(input.wraps ?? [])]),
   });
 
@@ -249,13 +305,36 @@ export function defineInstallation(
       if (point === "install:query-rows") {
         return { type: "answer", id, value: queryRows(queries, args) };
       }
+      if (point === "install:runners") {
+        return { type: "answer", id, value: [...runners.keys()] };
+      }
+      if (point === "install:runner-admit") {
+        const runner = resolveRunner(runners, args);
+        const rawOptions = isRec(args) ? args["options"] : undefined;
+        const checked = runner.admitOptions(rawOptions);
+        return {
+          type: "answer",
+          id,
+          value: checked.ok ? { ok: true } : { ok: false, issues: checked.issues },
+        };
+      }
+      if (
+        runners.size > 0 &&
+        (point === "runner:wake" || point === "runner:poll" || point === "runner:end")
+      ) {
+        return { type: "answer", id, value: callRunnerPoint(runners, point, args) };
+      }
       const handler = fills[point];
       if (handler !== undefined) {
         return { type: "answer", id, value: handler(args) };
       }
       return errorReply(id, "UNKNOWN_POINT", `Unsupported extension point ${point}`);
     } catch (err) {
-      if (err instanceof PluginCallError || err instanceof QueryError) {
+      if (
+        err instanceof PluginCallError ||
+        err instanceof QueryError ||
+        err instanceof RunnerError
+      ) {
         return errorReply(id, err.code, err.message);
       }
       const message = err instanceof Error ? err.message : String(err);
