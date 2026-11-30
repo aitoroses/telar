@@ -1,3 +1,4 @@
+import { isValidEvaluatorId } from "./evaluator.js";
 import type {
   AckDef,
   AnyAction,
@@ -509,8 +510,11 @@ function registerCheck(ctx: CompileCtx, c: AnyCheck, path: string): string {
   checkNsOrId(c.id, `${path}.id`);
   const input = lowerContract(ctx, c.input, `${path}.input`);
   if (c.evaluator !== undefined) {
-    if (!VALIDATOR_RE.test(c.evaluator) && !NS_ID_RE.test(c.evaluator)) {
-      fail(`${path}.evaluator`, `invalid evaluator id ${JSON.stringify(c.evaluator)}`);
+    if (!VALIDATOR_RE.test(c.evaluator) && !isValidEvaluatorId(c.evaluator)) {
+      fail(
+        `${path}.evaluator`,
+        `evaluator id ${JSON.stringify(c.evaluator)} must be a std evaluator telar.std/<name>/<v> or <installation>/evaluator/<name>/<v>`,
+      );
     }
   }
   if (c.evaluator !== undefined && c.observe !== undefined) {

@@ -6,6 +6,7 @@ export interface WorldProcessRequest {
   readonly args?: readonly string[];
   readonly stdin?: string;
   readonly env?: Readonly<Record<string, string>>;
+  readonly cwd?: string;
 }
 
 export interface WorldProcessResult {
@@ -92,6 +93,7 @@ const HOST_READ: Read = Object.freeze({
     ),
 });
 
+/** The host grants each call under `roster.grants[<namespace>]` of the piece it is calling. */
 export function hostWorldPowers(): WorldPowers {
   return Object.freeze({
     read: HOST_READ,

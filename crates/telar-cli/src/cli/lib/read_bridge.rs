@@ -27,24 +27,24 @@ enum ReadRequest {
 
 pub(super) struct GrantedReadBridge {
     roster: RosterSpec,
-    grantee: Mutex<String>,
+    grantee: Mutex<Option<String>>,
     snapshot: Mutex<Option<ReadSnapshot>>,
     last_refusal: Mutex<Option<Refusal>>,
 }
 
 impl GrantedReadBridge {
-    pub(super) const fn new(roster: RosterSpec, grantee: String) -> Self {
+    pub(super) const fn new(roster: RosterSpec) -> Self {
         Self {
             roster,
-            grantee: Mutex::new(grantee),
+            grantee: Mutex::new(None),
             snapshot: Mutex::new(None),
             last_refusal: Mutex::new(None),
         }
     }
 
-    pub(super) fn set_grantee(&self, grantee: &str) {
+    pub(super) fn call_as(&self, grantee: Option<String>) {
         if let Ok(mut guard) = self.grantee.lock() {
-            grantee.clone_into(&mut guard);
+            *guard = grantee;
         }
     }
 
@@ -59,10 +59,13 @@ impl GrantedReadBridge {
     }
 
     fn granted(&self) -> Result<(), String> {
-        let grantee = self
-            .grantee
-            .lock()
-            .map_or_else(|_| String::new(), |g| g.clone());
+        let Some(grantee) = self.grantee.lock().ok().and_then(|g| g.clone()) else {
+            return Err(self.record(cli_refusal(
+                "GRANT_REFUSED",
+                "a read outside a runner, source or observer call is not granted",
+                "Call powers.read only from a piece's operation.",
+            )));
+        };
         if self
             .roster
             .grants_for(&grantee)
@@ -70,16 +73,19 @@ impl GrantedReadBridge {
         {
             return Ok(());
         }
-        let refusal = cli_refusal(
+        Err(self.record(cli_refusal(
             "GRANT_REFUSED",
             format!("grantee {grantee:?} is not granted read"),
             format!("Set roster.grants[{grantee:?}].read to true."),
-        );
+        )))
+    }
+
+    fn record(&self, refusal: Refusal) -> String {
         let reply = refusal_reply(refusal.code(), refusal.message());
         if let Ok(mut guard) = self.last_refusal.lock() {
             *guard = Some(refusal);
         }
-        Err(reply)
+        reply
     }
 }
 

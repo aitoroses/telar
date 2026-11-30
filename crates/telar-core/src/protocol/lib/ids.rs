@@ -318,6 +318,75 @@ branded_id!(
 );
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PluginEvaluatorId {
+    full: String,
+    namespace: Namespace,
+}
+
+impl PluginEvaluatorId {
+    pub fn new(value: impl Into<String>) -> Result<Self, IdError> {
+        let raw = value.into();
+        if let Some(namespace) = evaluator_namespace(&raw) {
+            let namespace = Namespace(namespace.to_owned());
+            return Ok(Self {
+                full: raw,
+                namespace,
+            });
+        }
+        let retired = NamespacedName::new(raw)?;
+        Ok(Self {
+            namespace: retired.namespace().clone(),
+            full: retired.full,
+        })
+    }
+
+    #[must_use]
+    pub const fn namespace(&self) -> &Namespace {
+        &self.namespace
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.full
+    }
+
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        evaluator_namespace(&self.full).is_none()
+    }
+
+    #[must_use]
+    pub fn current(&self) -> Self {
+        if !self.is_retired() {
+            return self.clone();
+        }
+        self.full
+            .split_once('.')
+            .and_then(|(namespace, name)| Self::new(format!("{namespace}/evaluator/{name}/1")).ok())
+            .unwrap_or_else(|| self.clone())
+    }
+}
+
+impl fmt::Display for PluginEvaluatorId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.full)
+    }
+}
+
+#[must_use]
+pub(super) fn is_evaluator_id(value: &str) -> bool {
+    evaluator_namespace(value).is_some()
+}
+
+fn evaluator_namespace(value: &str) -> Option<&str> {
+    let parts: Vec<&str> = value.split('/').collect();
+    let [namespace, "evaluator", name, version] = parts.as_slice() else {
+        return None;
+    };
+    (is_identifier(namespace) && is_versioned_name(namespace, name, version)).then_some(namespace)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NamespacedName {
     full: String,
     namespace: Namespace,

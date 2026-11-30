@@ -19,6 +19,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/contract.ts"),
     ),
     (
+        "evaluator.ts",
+        include_str!("../../../../../packages/telar/src/evaluator.ts"),
+    ),
+    (
         "guide.ts",
         include_str!("../../../../../packages/telar/src/guide.ts"),
     ),
@@ -29,6 +33,10 @@ const SDK_FILES: &[(&str, &str)] = &[
     (
         "iso.ts",
         include_str!("../../../../../packages/telar/src/iso.ts"),
+    ),
+    (
+        "observer.ts",
+        include_str!("../../../../../packages/telar/src/observer.ts"),
     ),
     (
         "pieces.ts",
@@ -125,6 +133,10 @@ const SDK_FILES: &[(&str, &str)] = &[
     (
         "std/judgment.ts",
         include_str!("../../../../../packages/telar/src/std/judgment.ts"),
+    ),
+    (
+        "std/observe-command.ts",
+        include_str!("../../../../../packages/telar/src/std/observe-command.ts"),
     ),
     (
         "std/plan.ts",

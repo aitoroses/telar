@@ -95,6 +95,11 @@
       "minLength": 1,
       "pattern": "^[a-z][a-z0-9-]*$"
     },
+    "evaluatorId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9-]*/evaluator/[a-z][a-z0-9-]*/[1-9][0-9]*$"
+    },
     "actionId": {
       "type": "string",
       "minLength": 1,
@@ -392,9 +397,10 @@
       "properties": {
         "input": { "$ref": "#/$defs/identifier" },
         "evaluator": {
-          "description": "Present: the check is computed by this evaluator, a std id (namespace/name/version) or a plugin id (namespace.name). Absent: the check is observed from the world.",
+          "description": "Present: the check is computed by this evaluator, a std id (namespace/name/version), an installation evaluator (namespace/evaluator/name/version), or a retired plugin id (namespace.name) that admission refuses. Absent: the check is observed from the world.",
           "oneOf": [
             { "$ref": "#/$defs/validatorId" },
+            { "$ref": "#/$defs/evaluatorId" },
             { "$ref": "#/$defs/namespacedId" }
           ]
         },

@@ -66,6 +66,19 @@ export {
 } from "./runner.js";
 export { formatIsoUtc, parseIsoUtc, zoneOffset } from "./iso.js";
 export {
+  ObserverError,
+  defineObserver,
+  isValidObserverId,
+  type AnyObserver,
+  type DefineObserverInput,
+  type Evidence,
+  type EvidenceRef,
+  type ObserveInput,
+  type Observed,
+  type Observer,
+  type ObserverId,
+} from "./observer.js";
+export {
   PowerError,
   hostWorldPowers,
   type WorldPowers,
@@ -94,6 +107,17 @@ export {
   type SourcePollInput,
   type SourcePollReply,
 } from "./source.js";
+export {
+  EvaluatorError,
+  defineEvaluator,
+  isValidEvaluatorId,
+  type AnyEvaluator,
+  type Evaluation,
+  type EvaluatorArgs,
+  type EvaluatorId,
+  type Evaluator,
+  type StdEvaluatorId,
+} from "./evaluator.js";
 export {
   CaseStoryRow,
   CasesRow,

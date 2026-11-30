@@ -21,6 +21,8 @@ import {
   type JsonObject,
   type NonEmpty,
   type TypeSchema,
+  type EvaluatorId,
+  type StdEvaluatorId,
 } from "../src/spec.js";
 import {
   HOUR_MS,
@@ -144,7 +146,7 @@ interface VectorFixture {
           };
         };
     readonly policy: {
-      readonly evaluator: string;
+      readonly evaluator: EvaluatorId | StdEvaluatorId;
       readonly params: JsonObject;
       readonly paramsSchema: TypeSchema;
     };
