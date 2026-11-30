@@ -230,6 +230,7 @@ fn describe_fact(
         | Fact::ActionRequested { .. }
         | Fact::ActionCompleted { .. } => describe_world(fact, ctx),
         Fact::SpecAdopted { .. }
+        | Fact::RulesAdopted { .. }
         | Fact::SeatClosed { .. }
         | Fact::RoleAvailabilityChanged { .. }
         | Fact::ExtensionObserved(_)

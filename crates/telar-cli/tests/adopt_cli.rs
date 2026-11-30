@@ -12,6 +12,7 @@ mod tests {
         ValidatorRegistry, parse_exact_json, sha256_bytes_hex,
     };
     use telar_core::seat::{SeatId, SeatKey};
+    use telar_core::trail::TrailStore;
     use telar_core::world::{GrantIssuer, ManualClock, NoEvaluators, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
     use telar_scratch::{Scratch, scratch};
@@ -324,5 +325,79 @@ export function call(frame) {{
                 .contains("telar.std/action/process/1"),
             "{refusal}"
         );
+    }
+
+    const CONFIG: &str = "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"adopt-cli-demo\" });\n";
+
+    fn with_rules(tone: &str) -> Value {
+        let mut spec = spec_json(1, "finish-v1");
+        spec["rules"] = json!({"conventions": {"tone": tone}});
+        spec
+    }
+
+    fn install(env: &AdoptEnv, spec: &Value) {
+        fs::write(env.team.join("installation.mjs"), installation_module(spec)).unwrap();
+        fs::write(env.team.join("telar.config.ts"), CONFIG).unwrap();
+        env.telar().arg("check").assert().success();
+    }
+
+    fn rules_adopted(trail: &Path) -> Vec<Value> {
+        let stored = open_store(trail).read_all().unwrap();
+        let rules = stored.into_iter().filter(|e| e.kind == "rules-adopted");
+        rules.map(|e| e.payload.to_value()).collect()
+    }
+
+    #[test]
+    fn host_once_on_a_new_trail_records_the_configured_rules_once() {
+        let env = AdoptEnv::new("rules-new-trail");
+        let spec = with_rules("plain");
+        install(&env, &spec);
+        env.telar().args(["host", "--once"]).assert().success();
+        env.telar().args(["host", "--once"]).assert().success();
+        let hash = admit(&spec).rules().hash().as_str().to_owned();
+        assert_eq!(rules_adopted(&env.trail), vec![json!({"rules": hash})]);
+    }
+
+    fn bind_governor(trail: &Path) -> SeatId {
+        let mut eng = Engine::open_existing(
+            open_store(trail),
+            ManualClock::new(TimestampMs::new(10)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), |_| Ok(None)),
+        )
+        .unwrap();
+        let lead = RoleName::new("lead").unwrap();
+        eng.bind_seat(lead, SeatKey::All).unwrap().seat_id
+    }
+
+    #[test]
+    fn host_once_never_records_rules_on_an_existing_trail_and_adopt_does() {
+        let env = AdoptEnv::new("rules-old-trail");
+        let bare = spec_json(1, "finish-v1");
+        install(&env, &bare);
+        env.telar().args(["host", "--once"]).assert().success();
+        let spec = with_rules("plain");
+        install(&env, &spec);
+        env.telar().args(["host", "--once"]).assert().success();
+        assert_eq!(rules_adopted(&env.trail).len(), 0);
+
+        let gov = bind_governor(&env.trail);
+        let out = env
+            .telar()
+            .env("TELAR_SEAT", format!("adopt-cli-demo/{gov}"))
+            .arg("adopt")
+            .assert()
+            .success();
+        let adopted: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        let hash = admit(&spec).rules().hash().as_str().to_owned();
+        let empty = admit(&bare).rules().hash().as_str().to_owned();
+        assert_eq!(adopted["previousRulesHash"], json!(empty));
+        assert_eq!(adopted["rulesHash"], json!(hash));
+        assert_eq!(adopted["previousCasesHash"], adopted["casesHash"]);
+        assert_eq!(
+            rules_adopted(&env.trail),
+            vec![json!({"rules": hash, "by_seat": gov.as_str()})]
+        );
+        env.telar().arg("replay").assert().success();
     }
 }

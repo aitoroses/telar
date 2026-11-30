@@ -4,7 +4,7 @@ The trail is the append-only SQLite record of everything that ran in an installa
 
 ## Storage and tables
 
-`telar host` stores each installation's trail at `$XDG_DATA_HOME/telar/<name>/trail.sqlite` (default `~/.local/share/telar/<name>/trail.sqlite`). The database contains two `STRICT` append-only tables guarded by `BEFORE UPDATE` and `BEFORE DELETE` triggers. A query also reads the engine's read model (`cases`, `debts`, `clock`), which is computed from the trail and not stored in it: see [Queries](queries.md#the-read-model).
+`telar host` stores each installation's trail at `$XDG_DATA_HOME/telar/<name>/trail.sqlite` (default `~/.local/share/telar/<name>/trail.sqlite`). The database contains three `STRICT` append-only tables guarded by `BEFORE UPDATE` and `BEFORE DELETE` triggers. A query also reads the engine's read model (`cases`, `debts`, `clock`), which is computed from the trail and not stored in it: see [Queries](queries.md#the-read-model).
 
 ### `spec_artifacts`
 
@@ -14,6 +14,16 @@ Stores each adopted installation spec as canonical JCS JSON.
 | --- | --- | --- | --- |
 | `cases_hash` | `TEXT` | `PRIMARY KEY NOT NULL` | 64-hex SHA-256 of `canonical_json` |
 | `canonical_json` | `TEXT` | `NOT NULL` | Canonical JCS text of the spec's cases part |
+| `stored_at_ms` | `INTEGER` | `NOT NULL` | Engine clock timestamp in Unix milliseconds |
+
+### `rules_artifacts`
+
+Stores each adopted set of live rules as canonical JCS JSON. The rules sit outside `cases_hash` and `roster_hash`, and a `rules-adopted` fact names the row in force ([ADR 0009](../adr/0009-a-version-has-a-cases-part-and-a-roster-part.md)). Replay re-hashes each row and refuses a `rules-adopted` whose row is missing or does not match its hash. A trail written before this table existed gets it with its first `rules-adopted`.
+
+| Column | SQLite type | Constraints | Meaning |
+| --- | --- | --- | --- |
+| `rules_hash` | `TEXT` | `PRIMARY KEY NOT NULL` | 64-hex SHA-256 of `canonical_json` |
+| `canonical_json` | `TEXT` | `NOT NULL` | Canonical JCS text of the spec's `rules` object |
 | `stored_at_ms` | `INTEGER` | `NOT NULL` | Engine clock timestamp in Unix milliseconds |
 
 ### `facts`
@@ -45,6 +55,7 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 | Kind | `case_id` column | Payload fields |
 | --- | --- | --- |
 | `spec-adopted` | `NULL` | `previous`, `roster`, `class`, `by_seat` |
+| `rules-adopted` | `NULL` | `rules` (a `rules_artifacts.rules_hash`). Optional: `by_seat`, absent only in a trail's first batch, written by the configuration that created the trail |
 | `case-opened` | opened case | `case_id`, `protocol`, `origin` (`external`, `child-effect`, or `ack-missed`), `data`. Optional: `parent`, `for_role`, `scope`, `links_bounds`, `tracks_delivery`, `send_origin`, `blind_case_bound` |
 | `seat-bound` | bound case for `case` binding, else `NULL` | `seat_id`, `role`, `binding`: the seat's key, the value its role's binding resolved to: `{kind: "case", case_id}`, `{kind: "all"}`, `{kind: "field", field, value}` or `{kind: "ancestor", protocol, case_id}`. A trail written before W68 may hold `{kind: "scope", scope}`, read as `{kind: "field", field: "scope", value: scope}`. Optional: `labels`, `holder` |
 | `seat-closed` | `NULL` | `seat_id` |

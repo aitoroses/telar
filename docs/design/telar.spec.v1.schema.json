@@ -87,6 +87,10 @@
     "hooks": {
       "$ref": "#/$defs/hooksDecl",
       "description": "Optional installation hooks filled by stdio plugins."
+    },
+    "rules": {
+      "type": "object",
+      "description": "Optional live rules, opaque to telar and typed by the installation. Defaults to {}. Hashed apart from cases and roster as rulesHash, and adopted with a rules-adopted fact (ADR 0009)."
     }
   },
   "$defs": {

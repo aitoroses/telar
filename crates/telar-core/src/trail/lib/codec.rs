@@ -682,6 +682,7 @@ fn write_delivery_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
             map.insert("reason".to_owned(), s(reason.as_str()));
         }
         Fact::SpecAdopted { .. }
+        | Fact::RulesAdopted { .. }
         | Fact::CaseOpened { .. }
         | Fact::ClockAdvanced { .. }
         | Fact::MessageRead { .. }

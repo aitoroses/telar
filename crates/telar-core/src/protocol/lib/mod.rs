@@ -12,6 +12,7 @@ mod instructions;
 mod jcs;
 mod json_schema;
 mod problems;
+mod rules;
 mod schema;
 mod spec;
 mod template;
@@ -26,8 +27,8 @@ pub use self::grants::{
 pub use self::ids::{
     ActionId, Attempt, BoundName, CaseId, CasesHash, CheckId, ClassName, FactId, FieldName,
     HashError, IdError, LabelKey, LabelValue, MessageKindName, Namespace, NamespacedName,
-    NonEmptyString, ObserverId, PluginEvaluatorId, ProtocolName, RoleName, RosterHash, SchemaName,
-    Sha256Hex, SpecHash, StateName, StepName, ValidatorId, is_action_id, is_identifier,
+    NonEmptyString, ObserverId, PluginEvaluatorId, ProtocolName, RoleName, RosterHash, RulesHash,
+    SchemaName, Sha256Hex, SpecHash, StateName, StepName, ValidatorId, is_action_id, is_identifier,
 };
 pub use self::instructions::{FieldInstruction, Instructions, Limits, build_instructions};
 pub use self::jcs::{
@@ -39,6 +40,7 @@ pub use self::json_schema::{
     validate_json_schema_with_patterns,
 };
 pub use self::problems::{FieldProblem, FieldProblems, JsonPointer, NonEmptyVec, ProblemCode};
+pub use self::rules::RulesSpec;
 pub use self::schema::{
     Audience, DataMap, FieldSchema, LiteralValue, MaxLength, TypeAnnotations, TypeSchema,
     TypeSchemaKind, ValidatorRegistry, ValueError, ValueValidator, builtin_ack_schema,

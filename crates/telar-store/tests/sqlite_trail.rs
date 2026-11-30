@@ -12,7 +12,7 @@ mod tests {
     use telar_core::protocol::{
         CasesHash, CheckId, DataMap, EvaluatorId, ExactJson, InstallationSpec, JsonInteger,
         JsonNumber, MessageKindName, NamespacedName, NonEmptyString, ProtocolName, RoleName,
-        StoredInstallationSpec, StrictJsonError, ValidatorRegistry, parse_exact_json,
+        RulesSpec, StoredInstallationSpec, StrictJsonError, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::SeatKey;
     use telar_core::trail::{
@@ -82,6 +82,38 @@ mod tests {
         let world = replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
         assert_eq!(world.cases().len(), 0);
         assert_eq!(world.entries().len(), 0);
+    }
+
+    #[test]
+    fn rules_artifacts_store_once_and_a_trail_without_the_table_gains_it_on_first_put() {
+        let dir = scratch("store-rules").unwrap();
+        let files = files_power_for(&dir);
+        let rules = RulesSpec::from_data(dm(&[("tone", json!("plain"))])).unwrap();
+        let mut store =
+            SqliteTrailStore::open_granted(files.open_sqlite("new.sqlite").unwrap()).unwrap();
+        store
+            .put_rules_artifact(&rules, TimestampMs::new(1))
+            .unwrap();
+        store
+            .put_rules_artifact(&rules, TimestampMs::new(2))
+            .unwrap();
+        let stored = store.read_rules_artifacts().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].stored_at_ms, 1);
+        assert_eq!(stored[0].clone().check().unwrap(), rules);
+
+        drop(SqliteTrailStore::open_granted(files.open_sqlite("old.sqlite").unwrap()).unwrap());
+        let raw = Connection::open(dir.join("old.sqlite")).unwrap();
+        raw.execute_batch("DROP TABLE rules_artifacts;").unwrap();
+        drop(raw);
+        let ro = files.open_existing_sqlite("old.sqlite").unwrap();
+        let old = SqliteTrailStore::open_existing_granted(ro).unwrap();
+        assert_eq!(old.read_rules_artifacts().unwrap().len(), 0);
+        assert!(replay_from_store(&old, &ValidatorRegistry::new()).is_ok());
+        let rw = files.open_sqlite("old.sqlite").unwrap();
+        let mut old = SqliteTrailStore::open_existing_granted(rw).unwrap();
+        old.put_rules_artifact(&rules, TimestampMs::new(3)).unwrap();
+        assert_eq!(old.read_rules_artifacts().unwrap().len(), 1);
     }
 
     #[test]

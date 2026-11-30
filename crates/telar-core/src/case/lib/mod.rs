@@ -277,6 +277,8 @@ pub enum ReplayError {
     InvalidSpecArtifact { cases_hash: String, message: String },
     #[error("missing spec artifact {cases_hash}")]
     MissingSpecArtifact { cases_hash: String },
+    #[error("missing rules artifact {rules_hash}")]
+    MissingRulesArtifact { rules_hash: String },
     #[error("invalid or non-monotonic trail sequence")]
     InvalidSequence,
     #[error("batch {batch_id} split across non-contiguous trail entries")]
@@ -621,6 +623,7 @@ pub(super) struct WorldReducer {
     table: CaseTable,
     extension_observations: BTreeMap<StepIndex, ExtensionObservation>,
     adoption: Option<adoption::AdoptedVersion>,
+    rules: adoption::RulesState,
 }
 
 pub(super) struct StepMove<'a> {
@@ -637,6 +640,7 @@ impl WorldReducer {
             table: CaseTable::default(),
             extension_observations: BTreeMap::new(),
             adoption: None,
+            rules: adoption::RulesState::default(),
         }
     }
 
@@ -950,6 +954,7 @@ fn touched_cases(table: &CaseTable, fact: &Fact) -> Vec<CaseId> {
         | Fact::BoundLimitReached { case_id, .. }
         | Fact::BoundResolved { case_id, .. } => vec![case_id.clone()],
         Fact::SpecAdopted { .. }
+        | Fact::RulesAdopted { .. }
         | Fact::CaseClosed { .. }
         | Fact::CaseCancelled { .. }
         | Fact::ClockAdvanced { .. }
@@ -985,6 +990,9 @@ fn apply_fact_to_table(
 ) -> Result<(), ReplayError> {
     match fact {
         Fact::SpecAdopted { .. } => Ok(()),
+        Fact::RulesAdopted { .. } => Err(ReplayError::InvalidAdoption {
+            reason: String::from("rules-adopted shares its batch with other facts"),
+        }),
         Fact::CaseOpened { .. } => apply_open_t5a(artifacts, table, spec, fact, seams.0),
         Fact::CheckObserved {
             case_id: id,
@@ -1454,7 +1462,9 @@ fn apply_replay_batches(
 ) -> Result<(), ReplayError> {
     let mut plugins = RecordedPlugins(evaluators);
     for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
-        if adoption::replay_adoption(reducer, batch, legacy_active.as_ref())? {
+        verify_batch_timestamp(batch)?;
+        let first = counters.batch == NextCounters::FIRST.batch;
+        if adoption::replay_adoption(reducer, batch, (legacy_active.as_ref(), first))? {
             for entry in batch {
                 counters.observe(entry);
             }
@@ -1464,7 +1474,6 @@ fn apply_replay_batches(
             .last()
             .map(|entry| entry.spec_version().clone())
             .or(legacy_active);
-        verify_batch_timestamp(batch)?;
         let version = batch_version(reducer.artifacts(), batch)?;
         let restaged = restage_batch(
             (reducer, counters, version),
@@ -1571,6 +1580,7 @@ fn load_replay_artifacts_with(
     reducer: &mut WorldReducer,
     known_specs: &[CasesSpec],
 ) -> Result<(), ReplayError> {
+    reducer.rules.load(store)?;
     for raw_artifact in store.read_spec_artifacts()? {
         let checked = raw_artifact.check().map_err(|err| {
             if let TrailError::ArtifactHashMismatch { expected, actual } = err {

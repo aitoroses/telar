@@ -9,6 +9,7 @@ use super::ids::{
 };
 use super::jcs::{ExactJson, JsonInteger, parse_exact_json};
 use super::problems::NonEmptyVec;
+use super::rules::RulesSpec;
 use super::schema::{DataMap, TypeSchema};
 use super::template::{GuideTemplate, ParsedTemplate};
 use core::fmt;
@@ -1161,14 +1162,19 @@ pub struct InstallationSpec {
     version: SpecVersion,
     cases: CasesSpec,
     roster: RosterSpec,
+    rules: RulesSpec,
 }
 
 impl InstallationSpec {
-    pub(super) const fn new(version: SpecVersion, cases: CasesSpec, roster: RosterSpec) -> Self {
+    pub(super) fn new(
+        version: SpecVersion,
+        (cases, roster, rules): (CasesSpec, RosterSpec, RulesSpec),
+    ) -> Self {
         Self {
             version,
             cases,
             roster,
+            rules,
         }
     }
 
@@ -1194,6 +1200,11 @@ impl InstallationSpec {
     #[must_use]
     pub const fn roster(&self) -> &RosterSpec {
         &self.roster
+    }
+
+    #[must_use]
+    pub const fn rules(&self) -> &RulesSpec {
+        &self.rules
     }
 }
 

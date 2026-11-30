@@ -86,14 +86,14 @@ fn adopt_on_trail(
         .plan_adoption(&spec, &seat)
         .map_err(|e| e.to_refusal())?;
     let gate = build_adopt_gate(opened, &spec)?;
-    let entry = opened
+    let entries = opened
         .engine
         .adopt_spec(spec, &seat, gate)
         .map_err(|e| e.to_refusal())?;
     opened
         .commit()
         .map_err(|msg| cli_refusal("TRAIL_ERROR", msg, "retry telar adopt"))?;
-    Ok(render_adoption(&plan, &seat, entry.as_ref()))
+    Ok(render_adoption(&plan, &seat, entries.first()))
 }
 
 fn build_adopt_gate(
@@ -227,6 +227,8 @@ fn render_adoption(plan: &AdoptionPlan, seat: &SeatId, entry: Option<&Entry>) ->
         "casesHash": plan.next.as_str(),
         "previousRosterHash": plan.previous_roster.as_ref().map(RosterHash::as_str),
         "rosterHash": plan.roster.as_str(),
+        "previousRulesHash": plan.previous_rules.as_str(),
+        "rulesHash": plan.rules.as_str(),
         "openCasesByVersion": Value::Object(open),
         "migration": Value::Null,
         "class": plan.class.as_str(),

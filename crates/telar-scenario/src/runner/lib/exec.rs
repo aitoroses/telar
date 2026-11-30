@@ -719,7 +719,7 @@ fn run_adopt_input(ctx: &mut StepCtx<'_>, spec: &InstallationSpec) -> StepResult
         }
     }
     match ctx.engine.adopt_spec(spec.clone(), seat, gate) {
-        Ok(entry) => StepResult::ok(entry.into_iter().collect()),
+        Ok(entries) => StepResult::ok(entries),
         Err(err) => StepResult::err(&err),
     }
 }
