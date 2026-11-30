@@ -203,4 +203,5 @@ jobs:
             sleep 60
           done
           echo "::warning::npm: held for review. The publish step succeeded, but @aitoroses/telar@$version is not visible after 30 minutes."
-          echo "npm: held for review. npm accepted the publish of @aitoroses/telar@$version, but it is not visible after 30 minutes. Check the provenance once npm releases it." >> "$GITHUB_STEP_SUMMARY"
+          echo "npm: held for review. npm accepted the publish of @aitoroses/telar@$version, but it is not visible after 30 minutes. Re-run this job once npm releases it." >> "$GITHUB_STEP_SUMMARY"
+          exit 1
