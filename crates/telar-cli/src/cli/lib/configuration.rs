@@ -4,7 +4,7 @@ use super::installation::{
     CONFIG, LOCK, LoadedImport, candidate_lock, plugin_factory, plugin_factory_with_transport,
     prepare_module, read_module_in, verify_source,
 };
-use super::js_transport::{JsTransport, installation_capabilities};
+use super::js_transport::{JsFactory, JsTransport, installation_capabilities};
 use super::observers::validate_observers_with_installation;
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::{GitHubRelease, telar_cache};
@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Arc;
 use telar_core::case::Refusal;
 use telar_core::protocol::{
     InstallationSpec, Namespace, StoredInstallationSpec, parse_exact_json, sha256_hex,
@@ -33,7 +34,7 @@ use telar_core::protocol::{
 use telar_js::{Limits, ModuleSource, VerifiedModule, eval_config_module};
 use telar_powers::files::{FilesError, FilesPower};
 use telar_powers::process::{CallDeadline, ExitCode};
-use telar_scenario::loader::load_scenario_from_str;
+use telar_scenario::loader::{LoadedScenario, load_scenario_from_str};
 use telar_scenario::plugin::{DeclaredPlugin, PluginSet, PluginTransport, StdioFrame};
 use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
 
@@ -45,7 +46,7 @@ pub(super) struct CheckedInstallation {
     pub scenario_count: usize,
 }
 
-enum ConfigFailure {
+pub(super) enum ConfigFailure {
     Failed(String),
     Refused(Refusal),
 }
@@ -151,7 +152,11 @@ fn refused(err: &mut impl Write, refusal: &Refusal) -> io::Result<ExitCode> {
     Ok(ExitCode::from(1))
 }
 
-fn require_named_export(source: &str, text: &str, name: &str) -> Result<(), ConfigFailure> {
+pub(super) fn require_named_export(
+    source: &str,
+    text: &str,
+    name: &str,
+) -> Result<(), ConfigFailure> {
     if exports_value(text, name) {
         return Ok(());
     }
@@ -316,7 +321,7 @@ fn check_config(dir: &Path) -> Result<CheckedInstallation, ConfigFailure> {
     let mut admitted = admitted_config(dir)?;
     let pack = installation_call(&mut admitted.transport, "install:pack", &admitted.config)?;
     let plugins =
-        configured_plugins_with_transport(&admitted.source, admitted.module, admitted.transport)?;
+        ScenarioPlugins::from_transport(&admitted.source, admitted.module, admitted.transport)?;
     let scenario_count = run_pack(&admitted.raw_spec, &admitted.config, pack, &plugins)?;
     let files = files_for_dir(dir)?;
     files
@@ -616,14 +621,52 @@ pub(super) fn admit_spec(spec: &Value) -> Result<InstallationSpec, String> {
         })
 }
 
-pub(super) fn configured_plugins(
-    source: &str,
+pub(super) struct ScenarioPlugins {
+    pub(super) default: PluginSet,
+    namespace: Namespace,
     module: VerifiedModule,
-) -> Result<PluginSet, String> {
-    let (namespace, factory) = plugin_factory(source, module)?;
+}
+
+impl ScenarioPlugins {
+    fn build(namespace: Namespace, factory: Arc<JsFactory>, module: VerifiedModule) -> Self {
+        Self {
+            default: plugin_set(namespace.clone(), factory),
+            namespace,
+            module,
+        }
+    }
+
+    pub(super) fn from_module(source: &str, module: VerifiedModule) -> Result<Self, String> {
+        let (ns, factory) = plugin_factory(source, module.clone())?;
+        Ok(Self::build(ns, factory, module))
+    }
+
+    fn from_transport(
+        source: &str,
+        module: VerifiedModule,
+        transport: JsTransport,
+    ) -> Result<Self, String> {
+        let (ns, factory) = plugin_factory_with_transport(source, module.clone(), transport)?;
+        Ok(Self::build(ns, factory, module))
+    }
+
+    pub(super) fn for_scenario(&self, scenario: &LoadedScenario) -> Option<PluginSet> {
+        if scenario.world.network.is_empty() {
+            return None;
+        }
+        let factory = Arc::new(JsFactory::with_network_stub(
+            self.module.clone(),
+            scenario.spec.roster().clone(),
+            scenario.world.network.clone(),
+        ));
+        Some(plugin_set(self.namespace.clone(), factory))
+    }
+}
+
+fn plugin_set(namespace: Namespace, factory: Arc<JsFactory>) -> PluginSet {
     let mut plugins = PluginSet::empty();
     plugins.insert_module_with_capabilities(namespace, factory, installation_capabilities());
-    Ok(plugins)
+    plugins
 }
 
 fn configured_plugins_with_transport(
@@ -632,16 +675,14 @@ fn configured_plugins_with_transport(
     transport: JsTransport,
 ) -> Result<PluginSet, String> {
     let (namespace, factory) = plugin_factory_with_transport(source, module, transport)?;
-    let mut plugins = PluginSet::empty();
-    plugins.insert_module_with_capabilities(namespace, factory, installation_capabilities());
-    Ok(plugins)
+    Ok(plugin_set(namespace, factory))
 }
 
 fn run_pack(
     spec: &Value,
     config: &Value,
     pack: Value,
-    plugins: &PluginSet,
+    plugins: &ScenarioPlugins,
 ) -> Result<usize, String> {
     let Value::Array(scenarios) = pack else {
         return Err(String::from("install:pack: expected an array of scenarios"));
@@ -661,9 +702,11 @@ fn run_pack(
                     .collect::<Vec<_>>()
                     .join("\n")
             })?;
+        let scoped = plugins.for_scenario(&loaded);
+        let active = scoped.as_ref().unwrap_or(&plugins.default);
         let options = RunOptions::in_memory(default_validators())
             .with_evaluators(default_evaluators())
-            .with_plugins(Some(plugins));
+            .with_plugins(Some(active));
         let outcome = run_loaded_scenario(&loaded, options);
         if !matches!(outcome, ScenarioOutcome::Passed { .. }) {
             let (label, lines) = outcome_lines(&outcome);

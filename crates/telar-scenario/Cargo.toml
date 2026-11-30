@@ -1,6 +1,6 @@
 [package]
 name = "telar-scenario"
-version = "0.1.0"
+version.workspace = true
 description = "Loader, preflight, matcher, and runner for telar.scenario/1."
 edition.workspace = true
 rust-version.workspace = true

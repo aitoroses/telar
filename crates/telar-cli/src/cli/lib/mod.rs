@@ -1,4 +1,5 @@
 mod adopt;
+mod build;
 mod config;
 mod config_imports;
 mod configuration;
@@ -28,11 +29,11 @@ mod sdk;
 mod seam_ids;
 mod show;
 mod sources;
-mod std_queries;
 mod suite;
 mod typescript;
 
 use self::adopt::{cmd_adopt, parse_adopt_args};
+use self::build::{BuildArgs, cmd_build, parse_build_args};
 use self::configuration::{cmd_check_config, cmd_init};
 use self::context::{Context, describe, use_instance};
 use self::draft::{SeatAnswerArgs, cmd_answer, parse_answer_args};
@@ -78,9 +79,10 @@ const HELP: &str = "usage: telar <verb>
   adopt                 show the installation's version change and adopt it
   host [--once]         run the installation
   show                  the seat's debts, cases and messages, or the host view with no TELAR_SEAT
-  show <query> [args]   run a std query (cases, case-story <id>) or a query the installation declares
+  show <query> [args]   run a query the installation declares (std ships cases, case-story <id>)
   read <message>        print a message and record the read
   answer <case> [file]  print the draft, or check and submit the file (--dry-run only checks)
+  build <mod> <types>   pack and verify the installation into <name>.telar.json ([--out <dir>])
   test                  run the installation's scenarios
   replay                replay the installation's trail
   explore --depth <n>   explore every world the installation's scenarios reach ([--max-states <m>])
@@ -91,6 +93,7 @@ enum Command {
     Version,
     Init(String),
     Use(String),
+    Build(BuildArgs),
     Context,
     Replay,
     Answer(SeatAnswerArgs),
@@ -131,6 +134,7 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
             };
             cmd_init(&source, cwd, &mut streams)
         }
+        Ok(Command::Build(build_args)) => cmd_build(&build_args, &mut streams),
         Ok(Command::Use(instance)) => print_line(use_instance(&instance, &cli_env), &mut streams),
         Ok(Command::Context) => print_line(describe(&cli_env), &mut streams),
         Ok(Command::Answer(answer_cmd)) => cmd_answer(&answer_cmd, &cli_env, &mut streams),
@@ -209,6 +213,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         (Some("init"), Some(source)) if args.len() == 2 => Ok(Command::Init(source.to_owned())),
         (Some("init"), _) => Err(String::from("usage: telar init <installation>")),
         (Some("use" | "context"), _) => parse_context_args(args),
+        (Some("build"), _) => {
+            parse_build_args(args.get(1..).unwrap_or_default()).map(Command::Build)
+        }
         (Some("adopt"), _) => parse_adopt_args(args.get(1..).unwrap_or_default())
             .map(|()| Command::InConfig(ConfigVerb::Adopt)),
         (Some("check"), None) => Ok(Command::InConfig(ConfigVerb::Check)),

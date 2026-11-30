@@ -4,7 +4,6 @@ use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, live_clock, lock_for_write,
     open_trail_with, send_gate_for_spec,
 };
-use super::effect_adapters::GrantedHttpExecutor;
 use super::home::{CheckErrorRecord, CliEnv, InstallationHome, check_error_key};
 use super::host_actions::execute_pending_actions;
 use super::host_openings::open_initial_cases;
@@ -35,9 +34,7 @@ use telar_powers::clock::ClockPower;
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::RunEvaluators;
-use telar_std::observe::{
-    ObserverAnswer, ObserverContext, SecretResolver, is_std_observer, run_observer,
-};
+use telar_std::observe::ObserverAnswer;
 use telar_store::sqlite::SqliteTrailStore;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
@@ -208,7 +205,7 @@ fn prepare_pass_state(
 ) -> Result<Vec<ActiveSeatInfo>, String> {
     advance_live_clock(opened)?;
     open_initial_cases(opened, &config.initial_cases)?;
-    poll_sources(opened, config, reports, err)?;
+    poll_sources(opened, config, home, reports, err)?;
     observe_awaited_checks(opened, config, home, err)?;
     let _ = execute_pending_actions(opened, config, home)?;
     bind_unseated_debts(opened, config)?;
@@ -228,16 +225,6 @@ fn advance_live_clock(opened: &mut OpenedTrail) -> Result<(), String> {
     Ok(())
 }
 
-struct HomeSecretResolver<'a> {
-    home: &'a InstallationHome,
-}
-
-impl SecretResolver for HomeSecretResolver<'_> {
-    fn resolve(&self, secret_ref: &str) -> Result<Option<String>, String> {
-        self.home.read_secret(secret_ref)
-    }
-}
-
 fn observe_awaited_checks(
     opened: &mut OpenedTrail,
     config: &HostConfig,
@@ -249,15 +236,9 @@ fn observe_awaited_checks(
     if awaited.is_empty() {
         return home.write_check_errors(&errors);
     }
-    let http =
-        GrantedHttpExecutor::new(GrantIssuer::from_roster(config.spec.roster(), "telar.std"));
-    let secrets = HomeSecretResolver { home };
     let mut observers = CheckObservers {
         config,
-        ctx: ObserverContext {
-            http: Some(&http),
-            secrets: Some(&secrets),
-        },
+        home,
         world: None,
     };
     for item in awaited {
@@ -298,7 +279,7 @@ fn write_observed(
 
 struct CheckObservers<'a> {
     config: &'a HostConfig,
-    ctx: ObserverContext<'a>,
+    home: &'a InstallationHome,
     world: Option<Result<InstallationWorld, String>>,
 }
 
@@ -315,24 +296,12 @@ impl CheckObservers<'_> {
             .get(item.check())
             .and_then(|decl| decl.observe.clone());
         if let Some(observe) = obs {
-            if !is_std_observer(observe.observer.as_str()) {
-                let config = self.config;
-                let world = self
-                    .world
-                    .get_or_insert_with(|| InstallationWorld::open(config));
-                let world = world.as_mut().map_err(|e| e.as_str());
-                return observe_in_installation(
-                    world,
-                    &observe,
-                    item.check().as_str(),
-                    item.args(),
-                );
-            }
-            return run_observer(&observe, item.args(), &self.ctx).map_err(|e| CheckErrorRecord {
-                code: e.code().to_owned(),
-                message: e.to_string(),
-                fix: e.fix(),
-            });
+            let (config, home) = (self.config, self.home);
+            let world = self
+                .world
+                .get_or_insert_with(|| InstallationWorld::open(config, home));
+            let world = world.as_mut().map_err(|e| e.as_str());
+            return observe_in_installation(world, &observe, item.check().as_str(), item.args());
         }
         let Some(cmd) = self.config.check_command.as_deref() else {
             return Ok(ObserverAnswer::pending());
