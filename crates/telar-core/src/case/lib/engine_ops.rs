@@ -5,6 +5,7 @@ use super::effects::{AuthorizationProof, authorize_seat};
 use super::engine::{Engine, EngineError, StagedBatch, Stager};
 use super::queries::{DebtReason, DebtSubject, OpenDebt};
 use super::reducer::has_open_children;
+use super::refusal::{answer_shape_guide, attach_step_guide, role_guide, seat_label_guide};
 use super::steps::{
     NeedInputs, children_need_met, closes_over_open_children, eval_step_needs, select_message_step,
 };
@@ -85,6 +86,17 @@ pub(super) fn run_admit_answer<S: TrailStore, C: Clock>(
         .map(|(admitted, _)| admitted)
 }
 
+fn pinned_spec<'a, S: TrailStore, C: Clock>(
+    engine: &'a Engine<S, C>,
+    rec: &CaseRecord,
+) -> &'a CasesSpec {
+    engine
+        .reducer()
+        .artifacts()
+        .get(rec.snapshot.spec_version())
+        .unwrap_or_else(|| engine.spec_cases())
+}
+
 fn admit_state_answer<S: TrailStore, C: Clock>(
     engine: &Engine<S, C>,
     (case_id, seat_id): (&CaseId, &SeatId),
@@ -92,18 +104,19 @@ fn admit_state_answer<S: TrailStore, C: Clock>(
 ) -> Result<AdmittedAnswer, EngineError> {
     let table = engine.reducer().table();
     let (rec, eligible) = check_case_and_seat(table, case_id, seat_id)?;
+    let spec = pinned_spec(engine, rec);
     let role = eligible.role();
-    let debts = answer_debts(engine.spec_cases(), rec, case_id);
+    let debts = answer_debts(spec, rec, case_id);
     let (own, others): (Vec<&OpenDebt>, Vec<&OpenDebt>) =
         debts.iter().partition(|d| d.role() == role);
-    let ctx = (rec, engine.spec_cases(), engine.validators());
+    let ctx = (rec, spec, engine.validators());
     let own_err = match own.first() {
         Some(debt) => match admit_against(ctx, debt, payload) {
             Ok(admitted) => {
                 if !admitted.debt().shape().is_bound_resolution() {
                     let answer = (admitted.role(), admitted.payload());
-                    let (_, step) = admitted_step(engine.spec_cases(), rec, answer)?;
-                    check_seat_label(&step, eligible.record())?;
+                    let (_, step) = admitted_step(spec, rec, answer)?;
+                    check_seat_label_with_guide(&step, eligible.record(), rec)?;
                 }
                 return Ok(admitted);
             }
@@ -112,11 +125,12 @@ fn admit_state_answer<S: TrailStore, C: Clock>(
         None => None,
     };
     let mut fallback = None;
-    for debt in others {
+    for debt in &others {
         match admit_against(ctx, debt, payload) {
             Ok(_) => {
                 return Err(EngineError::WrongRole {
                     role: role.as_str().to_owned(),
+                    guide: role_guide(spec, debt.role()).or_else(|| role_guide(spec, role)),
                 });
             }
             Err(problems) => {
@@ -124,10 +138,17 @@ fn admit_state_answer<S: TrailStore, C: Clock>(
             }
         }
     }
+    let guide = own
+        .first()
+        .or_else(|| others.first())
+        .and_then(|d| answer_shape_guide(spec, d, payload, None));
     let problems = own_err
         .or(fallback)
         .unwrap_or_else(|| no_shape_problem(rec.snapshot.state()));
-    Err(EngineError::InvalidAnswerShape { problems })
+    Err(EngineError::InvalidAnswerShape {
+        problems: Box::new(problems),
+        guide,
+    })
 }
 
 pub(super) fn answer_debts(spec: &CasesSpec, rec: &CaseRecord, case_id: &CaseId) -> Vec<OpenDebt> {
@@ -215,26 +236,29 @@ pub(super) fn run_submit_answer<S: TrailStore, C: Clock>(
     }
     let table = engine.reducer().table();
     let (rec, eligible) = check_case_and_seat(table, admitted.case_id(), seat_id)?;
+    let spec = pinned_spec(engine, rec).clone();
     if eligible.role() != admitted.role() {
         return Err(EngineError::WrongRole {
             role: eligible.role().as_str().to_owned(),
+            guide: role_guide(&spec, admitted.role()),
         });
     }
-    if !answer_debts(engine.spec_cases(), rec, admitted.case_id()).contains(admitted.debt()) {
+    if !answer_debts(&spec, rec, admitted.case_id()).contains(admitted.debt()) {
         return Err(EngineError::InvalidAnswerShape {
-            problems: root_problem(
+            problems: Box::new(root_problem(
                 "the debt this answer was admitted against is no longer open",
                 "admit the answer again against the case's current debts",
-            ),
+            )),
+            guide: None,
         });
     }
     if let Some(pb) = rec.pending_bound.clone() {
         return handle_pending_bound_admitted(engine, seat_id, &pb, admitted);
     }
     let answer = (admitted.role(), admitted.payload());
-    let (proto, step) = admitted_step(engine.spec_cases(), rec, answer)?;
-    check_seat_label(&step, eligible.record())?;
-    commit_checked_answer(engine, seat_id, (&proto, &step), admitted)
+    let (proto, step) = admitted_step(&spec, rec, answer)?;
+    check_seat_label_with_guide(&step, eligible.record(), rec)?;
+    commit_checked_answer(engine, &spec, seat_id, (&proto, &step), admitted)
 }
 
 pub(super) fn admitted_step(
@@ -260,7 +284,8 @@ pub(super) fn variant_step(
     let key = (rec.snapshot.state().clone(), role.clone());
     let Some(shape_info) = proto.role_answer_shapes.get(&key) else {
         return Err(EngineError::InvalidAnswerShape {
-            problems: no_shape_problem(rec.snapshot.state()),
+            problems: Box::new(no_shape_problem(rec.snapshot.state())),
+            guide: None,
         });
     };
     let step = resolve_step_for_variant(&proto, shape_info, variant)?;
@@ -276,23 +301,36 @@ fn lookup_proto(spec: &CasesSpec, name: &ProtocolName) -> Result<ProtocolSpec, E
         })
 }
 
+type AnswerCheckInputs<'a> = (
+    &'a AnswerEvidence,
+    Option<&'a AuthorizationProof>,
+    Option<&'a ComputedHolds>,
+);
+
 fn commit_checked_answer<S: TrailStore, C: Clock>(
     engine: &mut Engine<S, C>,
+    spec: &CasesSpec,
     seat_id: &SeatId,
     (proto, step): (&ProtocolSpec, &StepSpec),
     admitted: AdmittedAnswer,
 ) -> Result<Vec<Entry>, EngineError> {
     let (case_id, role, answer_shape, payload) = admitted.into_parts();
-    check_step_bound(engine, &case_id, proto, step)?;
-    let auth_proof = check_step_auth(engine, &case_id, seat_id, step)?;
+    let wrap = |table: &CaseTable, err| {
+        attach_case_guide(
+            spec,
+            (proto, step),
+            (table, &case_id),
+            NeedInputs::default(),
+            err,
+        )
+    };
+    check_step_bound(engine, &case_id, proto, step)
+        .map_err(|err| wrap(engine.reducer().table(), err))?;
+    let auth_proof = check_step_auth(engine, spec, &case_id, seat_id, step)
+        .map_err(|err| wrap(engine.reducer().table(), err))?;
     let mut memo = Memo::new();
     let evaluated = engine.with_selector(&mut memo, |sel| {
-        evaluate_step_computed(
-            (engine.spec_cases(), engine.reducer().table()),
-            &case_id,
-            step,
-            sel,
-        )
+        evaluate_step_computed((spec, engine.reducer().table()), &case_id, step, sel)
     })?;
     let table = engine.reducer().table();
     let evidence = AnswerEvidence {
@@ -302,12 +340,11 @@ fn commit_checked_answer<S: TrailStore, C: Clock>(
         shape: answer_shape.clone(),
         payload: payload.clone(),
     };
-    verify_answer_step_needs(
-        table,
-        (proto, step),
-        &case_id,
-        (&evidence, auth_proof.as_ref()),
-        evaluated.as_ref().map(|e| &e.holds),
+    let computed = evaluated.as_ref().map(|e| &e.holds);
+    verify_needs_with_guide(
+        (spec, proto, step),
+        (table, &case_id),
+        (&evidence, auth_proof.as_ref(), computed),
     )?;
     commit_answer_step(
         engine,
@@ -316,6 +353,65 @@ fn commit_checked_answer<S: TrailStore, C: Clock>(
         (payload, auth_proof),
         (evaluated.map_or_default(|e| e.facts), memo),
     )
+}
+
+fn verify_needs_with_guide(
+    (spec, proto, step): (&CasesSpec, &ProtocolSpec, &StepSpec),
+    (table, case_id): (&CaseTable, &CaseId),
+    (evidence, auth_proof, computed): AnswerCheckInputs<'_>,
+) -> Result<(), EngineError> {
+    verify_answer_step_needs(
+        table,
+        (proto, step),
+        case_id,
+        (evidence, auth_proof),
+        computed,
+    )
+    .map_err(|err| {
+        let auth = auth_proof.map(|p| BatchAuthorization {
+            class: p.class.clone(),
+            by_seat: p.by_seat.clone(),
+            by_role: p.by_role.clone(),
+            on_behalf_of: p.on_behalf_of.clone(),
+        });
+        let inputs = NeedInputs {
+            answer: Some(evidence),
+            auth: auth.as_ref(),
+            message: None,
+            computed,
+        };
+        attach_case_guide(spec, (proto, step), (table, case_id), inputs, err)
+    })
+}
+
+fn attach_case_guide(
+    spec: &CasesSpec,
+    (proto, step): (&ProtocolSpec, &StepSpec),
+    (table, case_id): (&CaseTable, &CaseId),
+    inputs: NeedInputs<'_>,
+    err: EngineError,
+) -> EngineError {
+    let Some(rec) = table.cases.get(case_id) else {
+        return err;
+    };
+    attach_step_guide(spec, (proto, step), (table, rec), inputs, err)
+}
+
+fn check_seat_label_with_guide(
+    step: &StepSpec,
+    seat: &SeatRecord,
+    rec: &CaseRecord,
+) -> Result<(), EngineError> {
+    check_seat_label(step, seat).map_err(|err| {
+        if let EngineError::WrongSeatLabel { seat_id, key, .. } = err {
+            return EngineError::WrongSeatLabel {
+                seat_id,
+                key,
+                guide: seat_label_guide(step, seat.role(), rec.snapshot.data()),
+            };
+        }
+        err
+    })
 }
 
 pub(super) fn check_seat_label(step: &StepSpec, seat: &SeatRecord) -> Result<(), EngineError> {
@@ -331,6 +427,7 @@ pub(super) fn check_seat_label(step: &StepSpec, seat: &SeatRecord) -> Result<(),
             return Err(EngineError::WrongSeatLabel {
                 seat_id: seat.id().as_str().to_owned(),
                 key: label.key().as_str().to_owned(),
+                guide: None,
             });
         }
     }
@@ -365,7 +462,8 @@ fn handle_pending_bound_admitted<S: TrailStore, C: Clock>(
 pub(super) fn parse_bound_resolution(payload: &DataMap) -> Result<BoundResolution, EngineError> {
     BoundResolution::from_exact(&ExactJson::Object(payload.clone())).map_err(|e| {
         EngineError::InvalidAnswerShape {
-            problems: root_problem(&e.to_string(), "provide Hold or Abort"),
+            problems: Box::new(root_problem(&e.to_string(), "provide Hold or Abort")),
+            guide: None,
         }
     })
 }
@@ -398,17 +496,22 @@ fn resolve_step_for_variant(
 ) -> Result<StepSpec, EngineError> {
     let Some(step_name) = info.resolve_variant(variant) else {
         return Err(EngineError::InvalidAnswerShape {
-            problems: root_problem(
+            problems: Box::new(root_problem(
                 "variant is not accepted for role",
                 "choose an allowed variant",
-            ),
+            )),
+            guide: None,
         });
     };
     proto
         .step_by_name(step_name)
         .cloned()
         .ok_or_else(|| EngineError::InvalidAnswerShape {
-            problems: root_problem(&format!("unknown step {step_name}"), "check protocol steps"),
+            problems: Box::new(root_problem(
+                &format!("unknown step {step_name}"),
+                "check protocol steps",
+            )),
+            guide: None,
         })
 }
 
@@ -471,6 +574,7 @@ pub(super) fn bound_reached(
         step: step.name.as_str().to_owned(),
         limit,
         entries,
+        guide: None,
     }
 }
 
@@ -504,6 +608,7 @@ fn check_step_bound<S: TrailStore, C: Clock>(
 
 fn check_step_auth<S: TrailStore, C: Clock>(
     engine: &Engine<S, C>,
+    spec: &CasesSpec,
     case_id: &CaseId,
     seat_id: &SeatId,
     step: &StepSpec,
@@ -513,7 +618,7 @@ fn check_step_auth<S: TrailStore, C: Clock>(
     };
     let table = engine.reducer().table();
     let seat = check_case_and_seat(table, case_id, seat_id)?;
-    step_authorization((engine.spec_cases(), table), seat, target).map(Some)
+    step_authorization((spec, table), seat, target).map(Some)
 }
 
 pub(super) fn step_authorization(
@@ -523,10 +628,14 @@ pub(super) fn step_authorization(
 ) -> Result<AuthorizationProof, EngineError> {
     let class = target
         .resolve_class(rec.snapshot.data())
-        .map_err(|reason| EngineError::UnsatisfiedNeed { reason })?;
+        .map_err(|reason| EngineError::UnsatisfiedNeed {
+            reason,
+            guide: None,
+        })?;
     authorize_seat(eligible, &class, table, spec).map_err(|_err| EngineError::UnauthorizedClass {
         class: class.as_str().to_owned(),
         role: eligible.role().as_str().to_owned(),
+        guide: None,
     })
 }
 
@@ -543,6 +652,7 @@ pub(super) fn verify_answer_step_needs(
     if closes_over_open_children(proto, step, table, rec) {
         return Err(EngineError::OpenChildrenRemain {
             case_id: case_id.as_str().to_owned(),
+            guide: None,
         });
     }
     let auth = auth_proof.map(|p| BatchAuthorization {
@@ -563,10 +673,12 @@ pub(super) fn verify_answer_step_needs(
     if ended_children_blocking(table, rec, step) {
         return Err(EngineError::OpenChildrenRemain {
             case_id: case_id.as_str().to_owned(),
+            guide: None,
         });
     }
     Err(EngineError::UnsatisfiedNeed {
         reason: format!("step {} needs are not satisfied", step.name),
+        guide: None,
     })
 }
 
@@ -659,15 +771,11 @@ pub(super) fn run_send_message<S: TrailStore, C: Clock>(
     (to_role, message_kind, payload): (&RoleName, &MessageKindName, DataMap),
 ) -> Result<Vec<Entry>, EngineError> {
     let (rec, eligible) = check_case_and_seat(engine.reducer().table(), case_id, seat_id)?;
+    let spec = pinned_spec(engine, rec).clone();
     let from_role = eligible.role().clone();
-    let rendered = validate_direct_message(
-        engine.spec_cases(),
-        engine.validators(),
-        to_role,
-        message_kind,
-        &payload,
-    )?;
-    let proto = (engine.spec_cases().protocols().get(rec.snapshot.protocol())).cloned();
+    let rendered =
+        validate_direct_message(&spec, engine.validators(), to_role, message_kind, &payload)?;
+    let proto = spec.protocols().get(rec.snapshot.protocol()).cloned();
     let msg_step = proto.as_ref().and_then(|p| {
         direct_message_step(
             engine.reducer().table(),
@@ -677,7 +785,15 @@ pub(super) fn run_send_message<S: TrailStore, C: Clock>(
         )
     });
     if let (Some(p), Some(step)) = (proto.as_ref(), msg_step.as_ref()) {
-        check_step_bound(engine, case_id, p, step)?;
+        check_step_bound(engine, case_id, p, step).map_err(|err| {
+            attach_case_guide(
+                &spec,
+                (p, step),
+                (engine.reducer().table(), case_id),
+                NeedInputs::default(),
+                err,
+            )
+        })?;
     }
     let mut staged = engine.begin_batch()?;
     let fact = Fact::MessageRecorded {

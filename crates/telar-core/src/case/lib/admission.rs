@@ -141,10 +141,11 @@ fn admit_answer(
     let Some(debt) = own.into_iter().find(takes) else {
         if others.iter().any(takes) {
             let role = seat.role().as_str().to_owned();
-            return Err(EngineError::WrongRole { role });
+            return Err(EngineError::WrongRole { role, guide: None });
         }
         return Err(EngineError::InvalidAnswerShape {
-            problems: no_shape_problem(rec.snapshot.state()),
+            problems: Box::new(no_shape_problem(rec.snapshot.state())),
+            guide: None,
         });
     };
     if debt.shape().is_bound_resolution() {

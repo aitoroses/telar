@@ -83,17 +83,186 @@
         "read": {"type": "boolean"}
       }
     },
+    "briefPiece": {
+      "enum": ["you", "owes", "guide", "asked", "parentOrder", "file", "summary"]
+    },
+    "briefYou": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "role", "binding", "labels", "guide"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "role": {"$ref": "#/$defs/id"},
+        "binding": {"$ref": "#/$defs/binding"},
+        "labels": {"type": "object"},
+        "guide": {"type": ["string", "null"]}
+      }
+    },
+    "briefCondition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "detail", "met", "guide"],
+      "properties": {
+        "kind": {"$ref": "#/$defs/id"},
+        "detail": {"type": "string"},
+        "met": {"type": "boolean"},
+        "guide": {"type": ["string", "null"]}
+      }
+    },
+    "briefStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "to", "guide", "boundGuide", "conditions"],
+      "properties": {
+        "name": {"$ref": "#/$defs/id"},
+        "to": {"$ref": "#/$defs/id"},
+        "guide": {"type": ["string", "null"]},
+        "boundGuide": {"type": ["string", "null"]},
+        "conditions": {"type": "array", "items": {"$ref": "#/$defs/briefCondition"}}
+      }
+    },
+    "briefDebt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["debt", "protocol", "state", "specVersion", "contract", "contractGuide", "boundGuide", "steps", "missing"],
+      "properties": {
+        "debt": {"$ref": "#/$defs/debt"},
+        "protocol": {"$ref": "#/$defs/id"},
+        "state": {"$ref": "#/$defs/id"},
+        "specVersion": {"$ref": "#/$defs/id"},
+        "contract": {"type": "object"},
+        "contractGuide": {"type": ["string", "null"]},
+        "boundGuide": {"type": ["string", "null"]},
+        "steps": {"type": "array", "items": {"$ref": "#/$defs/briefStep"}},
+        "missing": {"type": "array", "items": {"$ref": "#/$defs/briefCondition"}}
+      }
+    },
+    "briefCaseGuide": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["case", "protocol", "state", "specVersion", "role", "protocolGuide", "steps", "conditions", "classes", "contracts"],
+      "properties": {
+        "case": {"$ref": "#/$defs/id"},
+        "protocol": {"$ref": "#/$defs/id"},
+        "state": {"$ref": "#/$defs/id"},
+        "specVersion": {"$ref": "#/$defs/id"},
+        "role": {"type": ["string", "null"]},
+        "protocolGuide": {"type": ["string", "null"]},
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["step", "guide"],
+            "properties": {"step": {"$ref": "#/$defs/id"}, "guide": {"type": "string"}}
+          }
+        },
+        "conditions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["step", "kind", "detail", "met", "guide"],
+            "properties": {
+              "step": {"$ref": "#/$defs/id"},
+              "kind": {"$ref": "#/$defs/id"},
+              "detail": {"type": "string"},
+              "met": {"type": "boolean"},
+              "guide": {"type": "string"}
+            }
+          }
+        },
+        "classes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["class", "guide"],
+            "properties": {"class": {"$ref": "#/$defs/id"}, "guide": {"type": "string"}}
+          }
+        },
+        "contracts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["shape", "guide"],
+            "properties": {"shape": {"$ref": "#/$defs/id"}, "guide": {"type": "string"}}
+          }
+        }
+      }
+    },
+    "briefGuide": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "cases"],
+      "properties": {
+        "role": {"type": ["string", "null"]},
+        "cases": {"type": "array", "items": {"$ref": "#/$defs/briefCaseGuide"}}
+      }
+    },
+    "briefParentOrder": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["case", "parent", "protocol", "state", "data"],
+      "properties": {
+        "case": {"$ref": "#/$defs/id"},
+        "parent": {"$ref": "#/$defs/id"},
+        "protocol": {"$ref": "#/$defs/id"},
+        "state": {"$ref": "#/$defs/id"},
+        "data": {"type": "object"}
+      }
+    },
+    "briefFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["case", "field", "path"],
+      "properties": {
+        "case": {"$ref": "#/$defs/id"},
+        "field": {"$ref": "#/$defs/id"},
+        "path": {"type": "string"}
+      }
+    },
+    "briefSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["case", "protocol", "state", "phase", "data"],
+      "properties": {
+        "case": {"$ref": "#/$defs/id"},
+        "protocol": {"$ref": "#/$defs/id"},
+        "state": {"$ref": "#/$defs/id"},
+        "phase": {"enum": ["open", "final-pending-effects", "closed", "cancelled"]},
+        "data": {"type": "object"}
+      }
+    },
+    "brief": {
+      "description": "Seat brief composed from the closed set of brief pieces at each case's pinned spec version (ADR 0044).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pieces"],
+      "properties": {
+        "pieces": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/briefPiece"}},
+        "you": {"$ref": "#/$defs/briefYou"},
+        "owes": {"type": "array", "items": {"$ref": "#/$defs/briefDebt"}},
+        "guide": {"$ref": "#/$defs/briefGuide"},
+        "asked": {"type": "array", "items": {"$ref": "#/$defs/message"}},
+        "parentOrder": {"type": "array", "items": {"$ref": "#/$defs/briefParentOrder"}},
+        "file": {"type": "array", "items": {"$ref": "#/$defs/briefFile"}},
+        "summary": {"type": "array", "items": {"$ref": "#/$defs/briefSummary"}}
+      }
+    },
     "seatView": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["format", "view", "seat", "debts", "cases", "messages"],
+      "required": ["format", "view", "seat", "debts", "cases", "messages", "brief"],
       "properties": {
         "format": {"const": "telar.show/1"},
         "view": {"const": "seat"},
         "seat": {"$ref": "#/$defs/seat"},
         "debts": {"type": "array", "items": {"$ref": "#/$defs/debt"}},
         "cases": {"type": "array", "items": {"$ref": "#/$defs/case"}},
-        "messages": {"type": "array", "items": {"$ref": "#/$defs/message"}}
+        "messages": {"type": "array", "items": {"$ref": "#/$defs/message"}},
+        "brief": {"$ref": "#/$defs/brief"}
       }
     },
     "awaitedCheck": {"type": "object", "additionalProperties": false, "required": ["check", "args"], "properties": {"check": {"$ref": "#/$defs/id"}, "args": {"type": "object"}}},

@@ -123,4 +123,24 @@ describe("compile() structural validation", () => {
       /positive safe integer/,
     );
   });
+
+  it("rejects guide templates referencing unknown fields", () => {
+    const badField = field<string>("missing");
+    const p = protocol("root", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      data: baseData,
+      steps: [
+        step("close", {
+          from: "open",
+          to: "done",
+          guide: guide`Bad ${badField}`,
+        }),
+      ],
+    });
+    expect(() => compile(minimalInst({ root: p, protocols: [p] }))).toThrow(
+      /unknown template placeholder/,
+    );
+  });
 });

@@ -1,3 +1,4 @@
+import { resolveGuide, type Guide, type GuideInput } from "./guide.js";
 import type {
   AckDef,
   AnyAuthClass,
@@ -9,13 +10,21 @@ import type {
   MessageKind,
   ProtocolTarget,
   Role,
+  RoleBriefOverride,
   RoleViewOverride,
   SeatLabelsDef,
   StepBoundInput,
 } from "./pieces.js";
-import type { AnyContract, AnyStructContract, FieldSchemaMap, VariantsOf } from "./schema.js";
-import type { NonEmpty, Rec, RecordMode } from "./types.js";
-import type { FieldRef, FieldTable, RecordInput } from "./values.js";
+import type {
+  AnyContract,
+  AnyStructContract,
+  FieldHandlesOf,
+  FieldSchemaMap,
+  StructContract,
+  VariantsOf,
+} from "./schema.js";
+import type { BriefPiece, NonEmpty, Rec, RecordMode } from "./types.js";
+import { readFieldTableMeta, type FieldRef, type FieldTable, type RecordInput } from "./values.js";
 
 type LabelsOfRole<R> = R extends Role<string, infer L> ? L : never;
 
@@ -43,12 +52,14 @@ export type Need =
       readonly shape: AnyContract;
       readonly variants?: NonEmpty<string>;
       readonly seatLabel?: { readonly key: string; readonly values: NonEmpty<string> };
+      readonly guide?: string;
     }
-  | { readonly kind: "auth-need"; readonly cls: AnyAuthClass }
+  | { readonly kind: "auth-need"; readonly cls: AnyAuthClass; readonly guide?: string }
   | {
       readonly kind: "auth-from-field-need";
       readonly field: string;
       readonly allowed: NonEmpty<AnyAuthClass>;
+      readonly guide?: string;
     }
   | {
       readonly kind: "children-need";
@@ -57,14 +68,20 @@ export type Need =
       readonly state?: string;
       readonly where?: ChildFilterInput;
       readonly allowEmpty: boolean;
+      readonly guide?: string;
     }
   | {
       readonly kind: "message-need";
       readonly message: AnyMessageKind;
       readonly from: NonEmpty<AnyRole>;
+      readonly guide?: string;
     }
-  | { readonly kind: "bound-reached-need"; readonly step: string }
-  | { readonly kind: "any-need"; readonly of: readonly [Need, Need, ...Need[]] };
+  | { readonly kind: "bound-reached-need"; readonly step: string; readonly guide?: string }
+  | {
+      readonly kind: "any-need";
+      readonly of: readonly [Need, Need, ...Need[]];
+      readonly guide?: string;
+    };
 
 export type Effect =
   | CallActionEffectNode
@@ -101,6 +118,7 @@ export interface Step<
   readonly then: readonly Effect[];
   readonly bound?: StepBoundInput;
   readonly optional?: true;
+  readonly guide?: string;
 }
 
 export type AnyStep = Step;
@@ -125,6 +143,15 @@ export interface ProtocolAckOverride {
 
 export type ProtocolDataInput = FieldTable | AnyContract | FieldSchemaMap;
 
+export type FieldHandlesOfProtocolData<D extends ProtocolDataInput> =
+  D extends FieldTable<infer M>
+    ? FieldTable<M>
+    : D extends StructContract<string, infer F>
+      ? FieldHandlesOf<F>
+      : D extends FieldSchemaMap
+        ? FieldHandlesOf<D>
+        : Readonly<Record<string, never>>;
+
 export interface Protocol<
   Name extends string = string,
   S extends string = string,
@@ -143,6 +170,9 @@ export interface Protocol<
     readonly protocol?: ProtocolTarget;
   };
   readonly roleViews: readonly RoleViewOverride[];
+  readonly brief?: readonly BriefPiece[];
+  readonly roleBriefs: readonly RoleBriefOverride[];
+  readonly guide?: string;
   readonly children: readonly ProtocolTarget[];
   readonly acks: readonly ProtocolAckOverride[];
   readonly steps: NonEmpty<AnyStep>;
@@ -169,6 +199,7 @@ function normalizeRoles(roles: AnyRole | NonEmpty<AnyRole>): NonEmpty<AnyRole> {
 export interface AnswerNeedOpts<V extends string, L extends SeatLabelsDef> {
   readonly variants?: NonEmpty<V> | undefined;
   readonly seatLabel?: SeatLabelReq<L> | undefined;
+  readonly guide?: GuideInput | undefined;
 }
 
 function isVariantList<V extends string, L extends SeatLabelsDef>(
@@ -209,29 +240,37 @@ export function answer<R extends AnyRole | NonEmpty<AnyRole>, C extends AnyContr
           }),
         }
       : {}),
+    ...(variantsOrOpts.guide !== undefined ? { guide: resolveGuide(variantsOrOpts.guide) } : {}),
   });
 }
 
-function makeAuthNeed(cls: AnyAuthClass): Need {
-  return Object.freeze({ kind: "auth-need", cls });
+function makeAuthNeed(cls: AnyAuthClass, opts?: { readonly guide?: GuideInput | undefined }): Need {
+  return Object.freeze({
+    kind: "auth-need",
+    cls,
+    ...(opts?.guide !== undefined ? { guide: resolveGuide(opts.guide) } : {}),
+  });
 }
 
 export const authorize: {
-  (cls: AnyAuthClass): Need;
+  (cls: AnyAuthClass, opts?: { readonly guide?: GuideInput | undefined }): Need;
   readonly fromField: (
     fieldRef: FieldRef<string, string | undefined>,
     allowed: NonEmpty<AnyAuthClass>,
+    opts?: { readonly guide?: GuideInput | undefined },
   ) => Need;
 } = Object.freeze(
   Object.assign(makeAuthNeed, {
     fromField(
       fieldRef: FieldRef<string, string | undefined>,
       allowed: NonEmpty<AnyAuthClass>,
+      opts?: { readonly guide?: GuideInput | undefined },
     ): Need {
       return Object.freeze({
         kind: "auth-from-field-need",
         field: fieldRef.name,
         allowed: freezeNonEmpty(allowed),
+        ...(opts?.guide !== undefined ? { guide: resolveGuide(opts.guide) } : {}),
       });
     },
   }),
@@ -241,6 +280,7 @@ export function childrenEnded(opts: {
   readonly protocol?: ProtocolTarget | undefined;
   readonly where?: ChildFilterInput | undefined;
   readonly allowEmpty: boolean;
+  readonly guide?: GuideInput | undefined;
 }): Need {
   return Object.freeze({
     kind: "children-need",
@@ -248,13 +288,18 @@ export function childrenEnded(opts: {
     allowEmpty: opts.allowEmpty,
     ...(opts.protocol !== undefined ? { protocol: opts.protocol } : {}),
     ...(opts.where !== undefined ? { where: opts.where } : {}),
+    ...(opts.guide !== undefined ? { guide: resolveGuide(opts.guide) } : {}),
   });
 }
 
 export function childrenIn<S extends string>(
   target: Protocol<string, S, string> | ProtocolRef<string, S, string>,
   state: NoInfer<S>,
-  opts: { readonly where?: ChildFilterInput | undefined; readonly allowEmpty: boolean },
+  opts: {
+    readonly where?: ChildFilterInput | undefined;
+    readonly allowEmpty: boolean;
+    readonly guide?: GuideInput | undefined;
+  },
 ): Need {
   return Object.freeze({
     kind: "children-need",
@@ -263,13 +308,18 @@ export function childrenIn<S extends string>(
     state,
     allowEmpty: opts.allowEmpty,
     ...(opts.where !== undefined ? { where: opts.where } : {}),
+    ...(opts.guide !== undefined ? { guide: resolveGuide(opts.guide) } : {}),
   });
 }
 
 export function childrenEndedIn<F extends string>(
   target: Protocol<string, string, F> | ProtocolRef<string, string, F>,
   state: NoInfer<F>,
-  opts: { readonly where?: ChildFilterInput | undefined; readonly allowEmpty: boolean },
+  opts: {
+    readonly where?: ChildFilterInput | undefined;
+    readonly allowEmpty: boolean;
+    readonly guide?: GuideInput | undefined;
+  },
 ): Need {
   return Object.freeze({
     kind: "children-need",
@@ -278,27 +328,40 @@ export function childrenEndedIn<F extends string>(
     state,
     allowEmpty: opts.allowEmpty,
     ...(opts.where !== undefined ? { where: opts.where } : {}),
+    ...(opts.guide !== undefined ? { guide: resolveGuide(opts.guide) } : {}),
   });
 }
 
 export function received(
   msgKind: AnyMessageKind,
-  opts: { readonly from: AnyRole | NonEmpty<AnyRole> },
+  opts: { readonly from: AnyRole | NonEmpty<AnyRole>; readonly guide?: GuideInput | undefined },
 ): Need {
   return Object.freeze({
     kind: "message-need",
     message: msgKind,
     from: normalizeRoles(opts.from),
+    ...(opts.guide !== undefined ? { guide: resolveGuide(opts.guide) } : {}),
   });
 }
 
-export function boundReached(stepName: string): Need {
-  return Object.freeze({ kind: "bound-reached-need", step: stepName });
+export function boundReached(
+  stepName: string,
+  opts?: { readonly guide?: GuideInput | undefined },
+): Need {
+  return Object.freeze({
+    kind: "bound-reached-need",
+    step: stepName,
+    ...(opts?.guide !== undefined ? { guide: resolveGuide(opts.guide) } : {}),
+  });
 }
 
 export function anyOf(first: Need, second: Need, ...rest: readonly Need[]): Need {
   const of: readonly [Need, Need, ...Need[]] = Object.freeze([first, second, ...rest]);
   return Object.freeze({ kind: "any-need", of });
+}
+
+export function withGuide(need: Need, g: GuideInput): Need {
+  return Object.freeze({ ...need, guide: resolveGuide(g) });
 }
 
 export function set<T>(target: FieldRef<string, T>, value: RecordInput<T>): Effect {
@@ -363,6 +426,7 @@ export function step<const Name extends string, const From extends string, const
     readonly then?: readonly Effect[] | undefined;
     readonly bound?: StepBoundInput | undefined;
     readonly optional?: true | undefined;
+    readonly guide?: GuideInput | undefined;
   },
 ): Step<Name, From, To> {
   return Object.freeze({
@@ -374,6 +438,7 @@ export function step<const Name extends string, const From extends string, const
     [THEN]: Object.freeze([...(def.then ?? [])]),
     ...(def.bound !== undefined ? { bound: def.bound } : {}),
     ...(def.optional !== undefined ? { optional: def.optional } : {}),
+    ...(def.guide !== undefined ? { guide: resolveGuide(def.guide) } : {}),
   });
 }
 
@@ -393,17 +458,43 @@ export function protocolRef<
   });
 }
 
+function isStructContract(data: ProtocolDataInput): data is AnyStructContract {
+  return "kind" in data && data.kind === "contract" && "fields" in data;
+}
+
+function protocolFieldHandles<D extends ProtocolDataInput>(data: D): FieldHandlesOfProtocolData<D>;
+function protocolFieldHandles(data: ProtocolDataInput): Readonly<Record<string, FieldRef>>;
+function protocolFieldHandles(data: ProtocolDataInput): Readonly<Record<string, FieldRef>> {
+  const meta = readFieldTableMeta(data);
+  if (meta !== undefined) {
+    const handles: Record<string, FieldRef> = {};
+    for (const key of Object.keys(meta.entries)) {
+      handles[key] = Object.freeze({ kind: "field", name: key });
+    }
+    return Object.freeze(handles);
+  }
+  if (isStructContract(data)) {
+    return data.fields;
+  }
+  const handles: Record<string, FieldRef> = {};
+  for (const key of Object.keys(data)) {
+    handles[key] = Object.freeze({ kind: "field", name: key });
+  }
+  return Object.freeze(handles);
+}
+
 export function protocol<
   const Name extends string,
   const S extends string,
   const F extends NoInfer<S>,
+  D extends ProtocolDataInput = ProtocolDataInput,
 >(
   name: Name,
   def: {
     readonly states: readonly [S, S, ...S[]];
     readonly start: NoInfer<S>;
     readonly final: NonEmpty<F>;
-    readonly data: ProtocolDataInput;
+    readonly data: D;
     readonly dataName?: string | undefined;
     readonly openDataName?: string | undefined;
     readonly predecessor?:
@@ -413,6 +504,9 @@ export function protocol<
         }
       | undefined;
     readonly roleViews?: readonly RoleViewOverride[] | undefined;
+    readonly brief?: readonly BriefPiece[] | undefined;
+    readonly roleBriefs?: readonly RoleBriefOverride[] | undefined;
+    readonly guide?: GuideInput | ((data: FieldHandlesOfProtocolData<D>) => Guide) | undefined;
     readonly children?: readonly ProtocolTarget[] | undefined;
     readonly acks?: readonly ProtocolAckOverride[] | undefined;
     readonly steps: NonEmpty<Step<string, NoInfer<S>, NoInfer<S>>>;
@@ -420,6 +514,12 @@ export function protocol<
 ): Protocol<Name, S, F> {
   const [s0, s1, ...sRest] = def.states;
   const states: readonly [S, S, ...S[]] = Object.freeze([s0, s1, ...sRest]);
+  const resolvedGuide =
+    def.guide === undefined
+      ? undefined
+      : typeof def.guide === "function"
+        ? def.guide(protocolFieldHandles(def.data)).template
+        : resolveGuide(def.guide);
   return Object.freeze({
     kind: "protocol",
     name,
@@ -440,6 +540,9 @@ export function protocol<
         }
       : {}),
     roleViews: Object.freeze([...(def.roleViews ?? [])]),
+    ...(def.brief !== undefined ? { brief: Object.freeze([...def.brief]) } : {}),
+    roleBriefs: Object.freeze([...(def.roleBriefs ?? [])]),
+    ...(resolvedGuide !== undefined ? { guide: resolvedGuide } : {}),
     children: Object.freeze([...(def.children ?? [])]),
     acks: Object.freeze([...(def.acks ?? [])]),
     steps: freezeNonEmpty<AnyStep>(def.steps),
