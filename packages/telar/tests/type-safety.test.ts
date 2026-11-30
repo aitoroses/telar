@@ -1,0 +1,269 @@
+import { describe, expect, it } from "vitest";
+import {
+  ack,
+  action,
+  answer,
+  anyOf,
+  append,
+  authorize,
+  bound,
+  check,
+  childrenEndedIn,
+  compile,
+  contract,
+  defineClass,
+  emit,
+  engine,
+  fields,
+  fromAnswer,
+  guide,
+  installation,
+  message,
+  protocol,
+  protocolRef,
+  role,
+  roleBrief,
+  set,
+  step,
+  t,
+  withGuide,
+  type Infer,
+} from "../src/spec.js";
+
+const nonEmpty = t.string({ nonEmpty: true });
+const user = role("user", {
+  view: "all",
+  guide: "Decide with the full view.",
+  brief: ["you", "owes", "guide"],
+});
+const reviewer = role("reviewer", { view: "blind", seatLabels: { rung: ["cheap", "strong"] } });
+const cls = defineClass("users-yes", { authorized: [user], guide: "Only user may approve." });
+
+const inputContract = contract(
+  "check-in",
+  { repo: nonEmpty, head: nonEmpty },
+  { guide: (f) => guide`Check ${f.repo} at ${f.head}` },
+);
+const emptyContract = contract("empty", {});
+const decision = contract(
+  "decision",
+  t.union(
+    {
+      Approve: t.struct({ note: nonEmpty }, { guide: (f) => guide`Explain ${f.note}` }),
+      Reject: { reason: nonEmpty },
+    },
+    { guide: "Approve or reject cleanly." },
+  ),
+);
+const alertPayload = contract("alert-payload", { summary: nonEmpty });
+const alertMsg = message("alert", {
+  payload: alertPayload,
+  template: (p) => guide`Alert: ${p.summary}`,
+  ack: ack.none(),
+});
+const ciGreen = check("ci.green", {
+  input: inputContract,
+  guide: (i) => guide`CI must pass on ${i.head}`,
+});
+const publish = action("repo.publish", {
+  input: inputContract,
+  output: emptyContract,
+  class: cls,
+  guide: (i) => guide`Publish ${i.repo}`,
+});
+const childProto = protocolRef("child", {
+  states: ["open", "settled-yes", "settled-no"],
+  final: ["settled-yes", "settled-no"],
+});
+const caseFields = fields({
+  repo: nonEmpty,
+  head: nonEmpty,
+  notes: t.array(nonEmpty),
+  count: engine(t.int({ min: 0 }), { default: 0 }),
+});
+
+describe("tsrs compile-time type safety", () => {
+  it("infers static types from contracts and rejects invalid authoring at compile time", () => {
+    const sample: Infer<typeof inputContract> = { repo: "telar", head: "abc" };
+    expect(sample.repo).toBe("telar");
+
+    const okStep = step("approve", {
+      from: "open",
+      to: "done",
+      guide: guide`Approve ${caseFields.repo} at ${caseFields.head}`,
+      needs: [
+        answer(reviewer, decision, {
+          variants: ["Approve"],
+          seatLabel: { key: "rung", values: ["cheap"] },
+          guide: guide`Seat must hold rung=cheap for ${caseFields.repo}`,
+        }),
+        authorize(cls, { guide: "Need users-yes class." }),
+        ciGreen(
+          { repo: caseFields.repo, head: caseFields.head },
+          { guide: (i) => guide`Wait for CI on ${i.head}` },
+        ),
+        withGuide(
+          anyOf(answer(user, decision, ["Approve"]), answer(user, decision, ["Reject"])),
+          "Pick Approve or Reject.",
+        ),
+      ],
+      then: [
+        append(caseFields.notes, fromAnswer("note")),
+        set(caseFields.count, 1),
+        emit(alertMsg, { to: user, payload: { summary: caseFields.repo } }),
+        publish({ repo: caseFields.repo, head: caseFields.head }),
+      ],
+      bound: bound({ max: 2, onLimit: user, guide: guide`Limit reached on ${caseFields.repo}` }),
+    });
+
+    const p = protocol("work", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      data: caseFields,
+      guide: (d) => guide`Drive ${d.repo} to done`,
+      brief: ["you", "owes", "guide", "summary"],
+      roleBriefs: [roleBrief(reviewer, ["you", "owes", "file"])],
+      steps: [okStep],
+    });
+    const compiled = compile(
+      installation({
+        name: "type-check",
+        governedBy: cls,
+        roles: [user, reviewer],
+        classes: [cls],
+        root: p,
+        protocols: [p],
+        roster: { seating: {}, caps: {}, grants: {} },
+      }),
+    );
+    expect(compiled.format).toBe("telar.spec/1");
+    expect(compiled.roles["user"]?.guide).toBe("Decide with the full view.");
+    expect(compiled.roles["user"]?.brief).toEqual(["you", "owes", "guide"]);
+    expect(compiled.classes["users-yes"]?.guide).toBe("Only user may approve.");
+    expect(compiled.checks["ci.green"]?.guide).toBe("CI must pass on {{head}}");
+    expect(compiled.actions["repo.publish"]?.guide).toBe("Publish {{repo}}");
+    expect(compiled.schemas["check-in"]?.guide).toBe("Check {{repo}} at {{head}}");
+    expect(compiled.schemas["decision"]?.guide).toBe("Approve or reject cleanly.");
+    const work = compiled.protocols["work"];
+    expect(work?.guide).toBe("Drive {{repo}} to done");
+    expect(work?.brief).toEqual(["you", "owes", "guide", "summary"]);
+    expect(work?.roleBriefs?.["reviewer"]).toEqual(["you", "owes", "file"]);
+    expect(work?.steps[0]?.guide).toBe("Approve {{repo}} at {{head}}");
+    expect(work?.steps[0]?.needs[0]?.guide).toBe("Seat must hold rung=cheap for {{repo}}");
+    expect(work?.steps[0]?.needs[2]?.guide).toBe("Wait for CI on {{head}}");
+    expect(work?.steps[0]?.needs[3]?.guide).toBe("Pick Approve or Reject.");
+  });
+
+  it("holds negative compile-time checks (verified by tsrs --noEmit)", () => {
+    const negativeCases = (): void => {
+      // 1. Invalid start / final / step states
+      protocol("bad-start", {
+        states: ["open", "done"],
+        // @ts-expect-error "missing" is not in states
+        start: "missing",
+        final: ["done"],
+        data: caseFields,
+        steps: [step("s", { from: "open", to: "done" })],
+      });
+      protocol("bad-final", {
+        states: ["open", "done"],
+        start: "open",
+        // @ts-expect-error "nope" is not in states
+        final: ["nope"],
+        data: caseFields,
+        steps: [step("s", { from: "open", to: "done" })],
+      });
+      protocol("bad-step", {
+        states: ["open", "done"],
+        start: "open",
+        final: ["done"],
+        data: caseFields,
+        // @ts-expect-error "typo" is not in states
+        steps: [step("s", { from: "open", to: "typo" })],
+      });
+
+      // 2. Invalid answer variant name
+      // @ts-expect-error "Approvee" is not a variant of decision
+      answer(user, decision, ["Approvee"]);
+
+      // 3. Invalid seatLabel key or value on role
+      // @ts-expect-error "medium" is not in reviewer.seatLabels.rung
+      answer(reviewer, decision, { seatLabel: { key: "rung", values: ["medium"] } });
+      // @ts-expect-error "tier" is not a declared seatLabel key on reviewer
+      answer(reviewer, decision, { seatLabel: { key: "tier", values: ["cheap"] } });
+
+      // 4. Non-final state in childrenEndedIn
+      // @ts-expect-error "open" is not a final state of childProto
+      childrenEndedIn(childProto, "open", { allowEmpty: false });
+
+      // 5. Missing required check / action / emit arg
+      // @ts-expect-error missing required arg "head"
+      ciGreen({ repo: caseFields.repo });
+      // @ts-expect-error missing required arg "head"
+      publish({ repo: caseFields.repo });
+      // @ts-expect-error missing required payload field "summary"
+      emit(alertMsg, { to: user, payload: {} });
+
+      // 6. Appending to a non-array field
+      // @ts-expect-error caseFields.repo is string, not an array
+      append(caseFields.repo, "x");
+
+      // 7. Unknown field in message template callback
+      message("bad-msg", {
+        payload: alertPayload,
+        // @ts-expect-error "unknownField" does not exist on alertPayload
+        template: (p) => guide`${p.unknownField}`,
+        ack: ack.none(),
+      });
+
+      // 8. anyOf with fewer than 2 needs
+      // @ts-expect-error anyOf requires at least 2 needs
+      anyOf(authorize(cls));
+
+      // 9. Raw string instead of Role / AuthClass
+      // @ts-expect-error role must be a Role object, not a string
+      answer("user", decision);
+      // @ts-expect-error class must be an AuthClass object, not a string
+      authorize("users-yes");
+
+      // 10. Guide hole naming a missing field fails tsrs at compile time
+      protocol("bad-proto-guide", {
+        states: ["open", "done"],
+        start: "open",
+        final: ["done"],
+        data: caseFields,
+        // @ts-expect-error "missing" does not exist on caseFields
+        guide: (d) => guide`Work on ${d.missing}`,
+        steps: [
+          step("s", {
+            from: "open",
+            to: "done",
+            // @ts-expect-error "missing" does not exist on caseFields
+            guide: guide`Step on ${caseFields.missing}`,
+          }),
+        ],
+      });
+      check("bad.check", {
+        input: inputContract,
+        // @ts-expect-error "missing" does not exist on inputContract
+        guide: (i) => guide`Check ${i.missing}`,
+      });
+      contract(
+        "bad-contract",
+        { note: nonEmpty },
+        // @ts-expect-error "missing" does not exist on contract fields
+        { guide: (f) => guide`Fill ${f.missing}` },
+      );
+
+      // 11. Invalid brief piece rejected at compile time
+      // @ts-expect-error "bogus" is not in the closed BriefPiece set
+      role("bad-brief-role", { view: "all", brief: ["you", "bogus"] });
+      // @ts-expect-error "bogus" is not in the closed BriefPiece set
+      roleBrief(user, ["you", "bogus"]);
+    };
+
+    expect(typeof negativeCases).toBe("function");
+    expect(childProto.name).toBe("child");
+  });
+});

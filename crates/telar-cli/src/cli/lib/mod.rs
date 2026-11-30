@@ -1,11 +1,17 @@
 mod apply;
+mod config;
 mod config_imports;
 mod configuration;
 mod draft;
 mod explore;
+mod home;
+mod host;
+mod host_runner;
 mod installation;
 mod js_transport;
+mod lock_schema;
 mod plugins;
+mod refusal;
 mod release;
 mod show;
 mod typescript;
@@ -13,11 +19,15 @@ mod typescript;
 use self::apply::{ApplyArgs, cmd_apply, parse_apply_args};
 use self::configuration::{cmd_check_config, cmd_init};
 use self::draft::{
-    DraftArgs, DraftFileArgs, cmd_answer, cmd_check_draft, cmd_draft, parse_draft_args,
-    parse_draft_file_args,
+    AnswerCommand, DraftArgs, DraftFileArgs, cmd_answer, cmd_check_draft, cmd_draft,
+    parse_answer_args, parse_draft_args, parse_draft_file_args,
 };
 use self::explore::{ExploreArgs, cmd_explore, parse_explore_args};
+use self::home::CliEnv;
+use self::host::{HostMode, cmd_host, parse_host_args};
+use self::installation::verified_installation;
 use self::plugins::{PluginArgParser, PluginSpec, load_plugins};
+use self::refusal::render_refusal;
 use self::show::{ShowArgs, Verb, cmd_show, parse_show_args};
 use core::slice;
 use std::env;
@@ -73,9 +83,10 @@ enum Command {
     ScenarioExplore(ExploreArgs),
     Draft(DraftArgs),
     CheckDraft(DraftFileArgs),
-    Answer(DraftFileArgs),
+    Answer(AnswerCommand),
     Show(ShowArgs),
     Apply(ApplyArgs),
+    Host(HostMode),
 }
 
 pub(super) struct Streams<'a, O: Write, E: Write> {
@@ -90,8 +101,18 @@ struct ExpandedScenario {
 }
 
 pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::Result<ExitCode> {
+    let cli_env = CliEnv::from_process();
     let mut streams = Streams { out, err };
-    match parse_args(args) {
+    let command = parse_args(args);
+    if matches!(
+        &command,
+        Ok(Command::CheckScenario { .. } | Command::ScenarioReplay { .. })
+    ) && let Err(refusal) = verified_installation()
+    {
+        writeln!(streams.err, "{}", render_refusal(&refusal))?;
+        return Ok(ExitCode::from(1));
+    }
+    match command {
         Ok(Command::Version) => {
             writeln!(streams.out, "telar {}", env!("CARGO_PKG_VERSION"))?;
             Ok(ExitCode::SUCCESS)
@@ -115,9 +136,10 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
         Ok(Command::ScenarioExplore(explore_args)) => cmd_explore(&explore_args, &mut streams),
         Ok(Command::Draft(draft_args)) => cmd_draft(&draft_args, &mut streams),
         Ok(Command::CheckDraft(file_args)) => cmd_check_draft(&file_args, &mut streams),
-        Ok(Command::Answer(file_args)) => cmd_answer(&file_args, &mut streams),
-        Ok(Command::Show(show_args)) => cmd_show(&show_args, &mut streams),
+        Ok(Command::Answer(answer_cmd)) => cmd_answer(&answer_cmd, &cli_env, &mut streams),
+        Ok(Command::Show(show_args)) => cmd_show(&show_args, &cli_env, &mut streams),
         Ok(Command::Apply(apply_args)) => cmd_apply(&apply_args, &mut streams),
+        Ok(Command::Host(mode)) => cmd_host(mode, &cli_env, &mut streams),
         Err(msg) => {
             writeln!(streams.err, "error: {msg}")?;
             let explore = args
@@ -145,7 +167,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             parse_draft_args(args.get(1..).unwrap_or_default()).map(Command::Draft)
         }
         (Some("answer"), _) => {
-            parse_draft_file_args(args.get(1..).unwrap_or_default(), "answer").map(Command::Answer)
+            parse_answer_args(args.get(1..).unwrap_or_default()).map(Command::Answer)
         }
         (Some("show"), _) => {
             parse_show_args(args.get(1..).unwrap_or_default(), Verb::Show).map(Command::Show)
@@ -156,13 +178,14 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         (Some("apply"), _) => {
             parse_apply_args(args.get(1..).unwrap_or_default()).map(Command::Apply)
         }
+        (Some("host"), _) => parse_host_args(args.get(1..).unwrap_or_default()).map(Command::Host),
         (Some("scenario"), Some("run")) => parse_run_args(args.get(2..).unwrap_or_default()),
         (Some("scenario"), Some("replay")) => parse_replay_args(args.get(2..).unwrap_or_default()),
         (Some("scenario"), Some("explore")) => {
             parse_explore_args(args.get(2..).unwrap_or_default()).map(Command::ScenarioExplore)
         }
         _ => Err(String::from(
-            "usage: telar <--version | init <installation> | apply ... | draft ... | check [file | scenario ...] | answer ... | show ... | read ... | scenario run ... | scenario replay <trail.sqlite> | scenario explore ...>",
+            "usage: telar <--version | init <installation> | host [--once] | apply ... | draft ... | check [file | scenario ...] | answer ... | show ... | read ... | scenario run ... | scenario replay <trail.sqlite> | scenario explore ...>",
         )),
     }
 }
@@ -320,8 +343,8 @@ fn cmd_run<O: Write, E: Write>(
     }
     let plugin_set = match load_plugins(plugin_specs) {
         Ok(plugins) => plugins,
-        Err(msg) => {
-            writeln!(streams.err, "error: {msg}")?;
+        Err(refusal) => {
+            writeln!(streams.err, "{}", render_refusal(&refusal))?;
             return Ok(ExitCode::from(1));
         }
     };

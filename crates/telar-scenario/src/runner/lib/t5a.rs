@@ -254,7 +254,7 @@ fn run_answer(
                 .and_then(|admitted| engine.submit_answer(&sid, admitted))
             {
                 Ok(entries) => StepResult::ok(entries),
-                Err(ref err @ EngineError::InvalidAnswerShape { ref problems }) => {
+                Err(ref err @ EngineError::InvalidAnswerShape { ref problems, .. }) => {
                     StepResult::custom_err_with_fields(
                         err.code(),
                         format!("steps[{idx}].input.payload: {err}"),

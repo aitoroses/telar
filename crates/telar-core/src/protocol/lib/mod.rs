@@ -1,6 +1,7 @@
 mod admit;
 mod admit_acks;
 mod admit_computed;
+mod admit_guides;
 mod admit_verify;
 mod admit_wire;
 mod computed;
@@ -40,12 +41,12 @@ pub use self::schema::{
 };
 pub use self::spec::{
     AckDecl, ActionDecl, AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundByField,
-    BoundKey, BoundLimit, BoundSpec, CasesSpec, CheckDecl, ChildFilter, ChildrenCondition,
-    ClassAuthority, ClassDecl, DelegationDecl, DurationMs, EffectSpec, EffortLevel,
-    EngineManagedFieldPolicy, FallbackSeatBinding, FinalStateName, HooksDecl, InstallationSpec,
-    ManagedFieldSource, MessageDecl, MessageField, MissAction, MissArg, MissPolicy, NeedSpec,
-    ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap, RosterSpec, SeatBinding,
-    SpecProblem, SpecProblemKind, SpecVersion, StepBound, StepSpec, StoredInstallationSpec,
-    ViewKind, ViewPolicy,
+    BoundKey, BoundLimit, BoundSpec, BriefPiece, CasesSpec, CheckDecl, ChildFilter,
+    ChildrenCondition, ClassAuthority, ClassDecl, DelegationDecl, DurationMs, EffectSpec,
+    EffortLevel, EngineManagedFieldPolicy, FallbackSeatBinding, FinalStateName, HooksDecl,
+    InstallationSpec, ManagedFieldSource, MessageDecl, MessageField, MissAction, MissArg,
+    MissPolicy, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
+    RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, SpecVersion, StepBound, StepSpec,
+    StoredInstallationSpec, ViewKind, ViewPolicy,
 };
-pub use self::template::ParsedTemplate;
+pub use self::template::{GuideTemplate, ParsedTemplate, render_guide_str};

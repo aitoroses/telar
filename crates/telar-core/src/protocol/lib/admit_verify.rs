@@ -66,6 +66,7 @@ pub(super) fn verify_semantics(
     for role in roster.seating.keys() {
         check_role_exists(cases, role, &format!("roster.seating.{role}"), problems);
     }
+    super::admit_guides::verify_and_compile_guides(cases, problems);
     if problems.is_empty() {
         cases.set_parsed_templates(templates);
         cases.set_protocol_admission(admitted);

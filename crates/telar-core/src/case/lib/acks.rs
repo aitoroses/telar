@@ -311,8 +311,13 @@ pub(super) fn stage_record_read(
         }
     })?;
     if eligible.role() != &msg.to_role {
+        let guide = writer
+            .artifacts
+            .get(rec.snapshot.spec_version())
+            .and_then(|s| super::refusal::role_guide(s, &msg.to_role));
         return Err(EngineError::WrongRole {
             role: eligible.role().as_str().to_owned(),
+            guide,
         });
     }
     if !msg.delivered_seats.contains(seat_id) {
@@ -358,11 +363,17 @@ pub(super) fn admit_message_ack<'t>(
     };
     let msg = (rec.messages.iter().find(|m| &m.fact_id == message)).ok_or_else(not_open)?;
     let (spec, debt) = ack_debt(artifacts, rec, msg).ok_or_else(not_open)?;
-    let admitted = check_answer(spec, &debt, payload.clone(), validators)
-        .map_err(|problems| EngineError::InvalidAnswerShape { problems })?;
+    let admitted = check_answer(spec, &debt, payload.clone(), validators).map_err(|problems| {
+        let guide = super::refusal::answer_shape_guide(spec, &debt, payload, None);
+        EngineError::InvalidAnswerShape {
+            problems: Box::new(problems),
+            guide,
+        }
+    })?;
     if eligible.role() != &msg.to_role {
         return Err(EngineError::WrongRole {
             role: eligible.role().as_str().to_owned(),
+            guide: super::refusal::role_guide(spec, &msg.to_role),
         });
     }
     Ok((admitted, msg))

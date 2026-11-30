@@ -2,6 +2,7 @@ mod acks;
 mod admission;
 mod adoption;
 mod answer;
+mod brief;
 mod computed;
 mod delivery;
 mod digest;
@@ -11,12 +12,18 @@ mod engine_ops;
 mod inbox;
 mod queries;
 mod reducer;
+mod refusal;
 mod rule_version;
 mod steps;
 
 pub use self::admission::{Admission, Candidate};
 pub use self::adoption::AdoptionPlan;
 pub use self::answer::{AdmittedAnswer, answer_instructions, answer_instructions_for_variant};
+pub use self::brief::{
+    BriefCaseGuide, BriefCaseSummary, BriefClassGuide, BriefCondition, BriefConditionGuide,
+    BriefContractGuide, BriefDebt, BriefFileRef, BriefGuideSet, BriefParentOrder, BriefStep,
+    BriefStepGuide, BriefYou, SeatBrief,
+};
 pub use self::delivery::AckStatus;
 pub use self::engine::{
     BoundSeat, Engine, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability,
@@ -26,8 +33,10 @@ pub use self::inbox::{SeatDelivery, SeatMessage};
 pub use self::queries::{
     AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,
 };
+pub use self::refusal::Refusal;
 
 use self::acks::{apply_ack_missed, apply_miss_open_refused, restage_batch};
+use self::brief::compute_seat_brief;
 use self::computed::{
     BatchEvaluator, RecordedPlugins, Selector, recorded_answers, select_step, verify_check_method,
 };
@@ -1244,6 +1253,7 @@ pub struct ReplayedWorld {
     debts: BTreeMap<CaseId, Vec<OpenDebt>>,
     seat_debts: BTreeMap<SeatId, Vec<OpenDebt>>,
     seat_views: BTreeMap<SeatId, SeatView>,
+    seat_briefs: BTreeMap<SeatId, SeatBrief>,
     extension_observations: BTreeMap<StepIndex, ExtensionObservation>,
     entries: Vec<Entry>,
     awaited_checks: Vec<AwaitedCheck>,
@@ -1273,6 +1283,10 @@ impl ReplayedWorld {
     #[must_use]
     pub fn seat_view(&self, seat_id: &SeatId) -> Option<&SeatView> {
         self.seat_views.get(seat_id)
+    }
+    #[must_use]
+    pub fn seat_brief(&self, seat_id: &SeatId) -> Option<&SeatBrief> {
+        self.seat_briefs.get(seat_id)
     }
     #[must_use]
     pub const fn extension_observations(&self) -> &BTreeMap<StepIndex, ExtensionObservation> {
@@ -1387,15 +1401,8 @@ fn build_replayed_world(reducer: &WorldReducer, entries: Vec<Entry>) -> Replayed
             )
         })
         .collect();
-    let seat_views = reducer
-        .table
-        .seats
-        .keys()
-        .filter_map(|sid| {
-            compute_table_seat_view(&reducer.artifacts, &reducer.table, sid)
-                .map(|v| (sid.clone(), v))
-        })
-        .collect();
+    let seat_views = collect_seat_views(reducer);
+    let seat_briefs = collect_seat_briefs(reducer);
     ReplayedWorld {
         cases: reducer.snapshots(),
         seats: reducer.table.seats.clone(),
@@ -1403,10 +1410,34 @@ fn build_replayed_world(reducer: &WorldReducer, entries: Vec<Entry>) -> Replayed
         debts,
         seat_debts,
         seat_views,
+        seat_briefs,
         awaited_checks: reducer.awaited_checks(),
         extension_observations: reducer.extension_observations.clone(),
         entries,
     }
+}
+
+fn collect_seat_views(reducer: &WorldReducer) -> BTreeMap<SeatId, SeatView> {
+    reducer
+        .table
+        .seats
+        .keys()
+        .filter_map(|sid| {
+            compute_table_seat_view(&reducer.artifacts, &reducer.table, sid)
+                .map(|v| (sid.clone(), v))
+        })
+        .collect()
+}
+
+fn collect_seat_briefs(reducer: &WorldReducer) -> BTreeMap<SeatId, SeatBrief> {
+    reducer
+        .table
+        .seats
+        .keys()
+        .filter_map(|sid| {
+            compute_seat_brief(&reducer.artifacts, &reducer.table, sid).map(|b| (sid.clone(), b))
+        })
+        .collect()
 }
 
 pub(super) fn load_replay_artifacts(

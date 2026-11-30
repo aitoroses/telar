@@ -46,7 +46,8 @@ mod tests {
             r#"
 import { score } from "./installation.mjs";
 import { name } from "./project.ts";
-export default score.config({ name });
+const cfg = score.config({ name });
+export default cfg;
 "#,
         )
         .unwrap();
@@ -57,7 +58,7 @@ export default score.config({ name });
             .stdout(contains("CHECKED outside"));
         let lock = fs::read_to_string(dir.join("telar.lock")).unwrap();
         let locked: Value = serde_json::from_str(&lock).unwrap();
-        assert_eq!(locked["imports"][1]["source"], "project.ts");
+        assert_eq!(locked["imports"][1]["source"], "./project.ts");
         assert_eq!(locked["imports"][1]["sha256"], sha256_hex(project));
 
         fs::write(dir.join("project.ts"), "export const name = 14;\n").unwrap();

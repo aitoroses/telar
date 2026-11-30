@@ -1,0 +1,231 @@
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::env;
+use std::path::{Path, PathBuf};
+use telar_core::world::{GrantIssuer, PowerKind};
+use telar_powers::files::FilesPower;
+use telar_std::host::{NudgePhase, SeatAddress, TELAR_SEAT_ENV, ToldRecord};
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct CliEnv {
+    pub xdg_config_home: Option<String>,
+    pub xdg_data_home: Option<String>,
+    pub xdg_state_home: Option<String>,
+    pub home: Option<String>,
+    pub telar_seat: Option<String>,
+}
+
+impl CliEnv {
+    pub(super) fn from_process() -> Self {
+        Self {
+            xdg_config_home: read_env("XDG_CONFIG_HOME"),
+            xdg_data_home: read_env("XDG_DATA_HOME"),
+            xdg_state_home: read_env("XDG_STATE_HOME"),
+            home: read_env("HOME"),
+            telar_seat: read_env(TELAR_SEAT_ENV),
+        }
+    }
+
+    pub(super) fn seat_address(&self) -> Result<Option<SeatAddress>, String> {
+        self.telar_seat
+            .as_deref()
+            .map(|raw| SeatAddress::parse_env(raw).map_err(|err| format!("INVALID_SEAT: {err}")))
+            .transpose()
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "environment configuration is read once at the CLI edge"
+)]
+fn read_env(key: &str) -> Option<String> {
+    env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct InstallationHome {
+    pub name: String,
+    pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub state_dir: PathBuf,
+}
+
+impl InstallationHome {
+    pub(super) fn resolve(name: &str, cli_env: &CliEnv) -> Result<Self, String> {
+        validate_installation_name(name)?;
+        let config_root = resolve_xdg(
+            cli_env.xdg_config_home.as_deref(),
+            cli_env.home.as_deref(),
+            ".config",
+        )?;
+        let data_root = resolve_xdg(
+            cli_env.xdg_data_home.as_deref(),
+            cli_env.home.as_deref(),
+            ".local/share",
+        )?;
+        let state_root = resolve_xdg(
+            cli_env.xdg_state_home.as_deref(),
+            cli_env.home.as_deref(),
+            ".local/state",
+        )?;
+        Ok(Self {
+            name: name.to_owned(),
+            config_dir: config_root.join("telar").join(name),
+            data_dir: data_root.join("telar").join(name),
+            state_dir: state_root.join("telar").join(name),
+        })
+    }
+
+    pub(super) fn trail_path(&self) -> PathBuf {
+        self.data_dir.join("trail.sqlite")
+    }
+
+    pub(super) fn trail_path_str(&self) -> Result<String, String> {
+        self.trail_path()
+            .to_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| String::from("non-UTF-8 trail path"))
+    }
+
+    pub(super) fn ensure_created(&self, config_checkout: &Path) -> Result<(), String> {
+        let config_files = files_for_dir(&self.config_dir)?;
+        let data_files = files_for_dir(&self.data_dir)?;
+        let state_files = files_for_dir(&self.state_dir)?;
+        config_files
+            .ensure_root()
+            .map_err(|e| format!("HOME_ERROR: {e}"))?;
+        data_files
+            .ensure_root()
+            .map_err(|e| format!("HOME_ERROR: {e}"))?;
+        state_files
+            .ensure_root()
+            .map_err(|e| format!("HOME_ERROR: {e}"))?;
+        let checkout = config_checkout
+            .to_str()
+            .ok_or_else(|| String::from("non-UTF-8 config checkout path"))?;
+        let meta = json!({
+            "format": "telar.home/1",
+            "name": self.name,
+            "configDir": checkout,
+        });
+        let text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?
+        );
+        config_files
+            .write_string("host.json", &text)
+            .map_err(|e| format!("HOME_ERROR: {e}"))
+    }
+
+    pub(super) fn data_files(&self) -> Result<FilesPower, String> {
+        files_for_dir(&self.data_dir)
+    }
+
+    pub(super) fn state_files(&self) -> Result<FilesPower, String> {
+        files_for_dir(&self.state_dir)
+    }
+
+    pub(super) fn read_told(&self, seat: &str) -> Result<Option<ToldRecord>, String> {
+        let state = self.state_files()?;
+        let rel = format!("told/{seat}.json");
+        if !state
+            .exists(&rel)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?
+        {
+            return Ok(None);
+        }
+        let raw = state
+            .read_to_string(&rel)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        let rec: ToldRecord = serde_json::from_str(&raw)
+            .map_err(|e| format!("STATE_ERROR: invalid told record {rel}: {e}"))?;
+        Ok(Some(rec))
+    }
+
+    pub(super) fn write_told(&self, record: &ToldRecord) -> Result<(), String> {
+        let state = self.state_files()?;
+        let rel = format!("told/{}.json", record.seat);
+        let text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(record).map_err(|e| e.to_string())?
+        );
+        state
+            .write_string(&rel, &text)
+            .map_err(|e| format!("STATE_ERROR: {e}"))
+    }
+
+    pub(super) fn read_stuck_seats(
+        &self,
+        active: &BTreeSet<String>,
+    ) -> Result<Vec<ToldRecord>, String> {
+        let state = self.state_files()?;
+        if !state.exists("told").unwrap_or(false) {
+            return Ok(Vec::new());
+        }
+        let files = state
+            .list_files("told")
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        let mut stuck = Vec::new();
+        for name in files {
+            if !Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            {
+                continue;
+            }
+            let rel = format!("told/{name}");
+            let raw = state
+                .read_to_string(&rel)
+                .map_err(|e| format!("STATE_ERROR: {e}"))?;
+            let rec: ToldRecord = serde_json::from_str(&raw)
+                .map_err(|e| format!("STATE_ERROR: invalid told record {rel}: {e}"))?;
+            if rec.phase == NudgePhase::Stuck && active.contains(&rec.seat) {
+                stuck.push(rec);
+            }
+        }
+        stuck.sort_by(|a, b| a.seat.cmp(&b.seat));
+        Ok(stuck)
+    }
+}
+
+pub(super) fn files_for_dir(dir: &Path) -> Result<FilesPower, String> {
+    let root = dir
+        .to_str()
+        .ok_or_else(|| String::from("non-UTF-8 directory path"))?
+        .to_owned();
+    let kind = PowerKind::Files { root };
+    let grant = GrantIssuer::new(vec![kind.clone()])
+        .issue(kind)
+        .map_err(|e| e.to_string())?;
+    FilesPower::from_grant(grant).map_err(|e| e.to_string())
+}
+
+fn validate_installation_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "INVALID_CONFIG: invalid installation name {name:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_xdg(
+    explicit: Option<&str>,
+    home: Option<&str>,
+    suffix: &str,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = explicit {
+        return Ok(PathBuf::from(dir));
+    }
+    let Some(home_dir) = home else {
+        return Err(String::from(
+            "HOME_ERROR: set HOME or XDG_CONFIG_HOME/XDG_DATA_HOME/XDG_STATE_HOME",
+        ));
+    };
+    Ok(PathBuf::from(home_dir).join(suffix))
+}

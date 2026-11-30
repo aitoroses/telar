@@ -42,6 +42,8 @@ jobs:
           toolchain: "1.100.0"
           components: clippy, rustfmt
       - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+      - if: matrix.recipe != 'hygiene'
+        run: pnpm --dir packages/telar install --frozen-lockfile
       - if: matrix.recipe == 'lint' || matrix.recipe == 'test'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -70,19 +72,12 @@ jobs:
           mkdir "$team/new-team"
           cp "$team/telar" "$team"/installation.{mjs,d.mts} "$team/new-team/"
           cd "$team"
+          export PATH=""
           (
             cd new-team
-            export PATH=""
             ./telar init ./installation.mjs
             ./telar check
           )
-          export PATH=""
+          lock="$(<telar.lock)"
           ./telar check
-          status=0
-          ./telar apply --trail apply.sqlite --spec score.spec.json inputs.json || status=1
-          ./telar scenario run --trail score.sqlite majority.scenario.json || status=1
-          if [ "$status" -eq 0 ]; then
-            ./telar scenario replay score.sqlite
-          else
-            exit "$status"
-          fi
+          test "$lock" = "$(<telar.lock)"

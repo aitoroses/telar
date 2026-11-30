@@ -80,7 +80,7 @@ mod tests {
     fn admit_problems(steps: &str, payload: &DataMap) -> FieldProblems {
         let (eng, cid, sid) = seated(steps);
         match eng.admit_answer(&cid, &sid, State, payload) {
-            Err(EngineError::InvalidAnswerShape { problems }) => problems,
+            Err(EngineError::InvalidAnswerShape { problems, .. }) => *problems,
             other => panic!("expected InvalidAnswerShape, got {other:?}"),
         }
     }

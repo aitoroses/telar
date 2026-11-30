@@ -6,8 +6,17 @@ mod tests {
     use serde_json::{Value, json};
     use std::fs;
     use std::path::{Path, PathBuf};
-    use telar_core::protocol::{parse_exact_json, validate_json_schema};
+    use std::process::Output;
+    use telar_core::case::Engine;
+    use telar_core::protocol::{
+        DataMap, ExactJson, InstallationSpec, ProtocolName, RoleName, ValidatorRegistry,
+        parse_exact_json, validate_json_schema,
+    };
+    use telar_core::seat::SeatBinding;
+    use telar_core::world::{GrantIssuer, ManualClock, NoEvaluators, PowerKind, TimestampMs};
+    use telar_powers::files::FilesPower;
     use telar_scratch::scratch;
+    use telar_store::sqlite::SqliteTrailStore;
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
     const SCHEMA: &str = include_str!("../../../docs/design/telar.show.v1.schema.json");
@@ -398,5 +407,184 @@ mod tests {
         apply_json(&trail, None, &dir, "check", check);
         let lead_green = show(&trail, Some("s-000002"));
         assert_eq!(lead_green["debts"][0]["waiting"], json!(true));
+    }
+
+    fn guided_spec_json(v: &str) -> Value {
+        let text = json!({"schema": {"kind": "string", "nonEmpty": true}});
+        let file = json!({"schema": {"kind": "string", "brand": "File", "nonEmpty": true}});
+        let empty = json!({"kind": "struct", "fields": {}});
+        json!({
+            "format": "telar.spec/1", "name": "guided", "governedBy": "go", "root": "work",
+            "schemas": {
+                "work-data": {"kind": "struct", "fields": {"item": text, "branch": text, "file": file}},
+                "check-in": {"kind": "struct", "fields": {"ref": text}},
+                "act": {"kind": "union", "tag": "_tag", "guide": format!("{v}-contract"), "variants": {
+                    "Finish": {"kind": "struct", "guide": format!("{v}-finish-contract"), "fields": {"note": text}},
+                    "Hold": empty
+                }}
+            },
+            "classes": {"go": {"authorizedRoles": ["worker"], "requires": [], "admitsImpossible": false}},
+            "roles": {"worker": {"view": "all", "guide": format!("{v}-role"), "brief": ["you", "owes", "guide", "file"]}},
+            "checks": {"ci.green": {"input": "check-in"}},
+            "actions": {}, "messages": {},
+            "protocols": {"work": {
+                "states": ["open", "done"], "start": "open", "final": ["done"],
+                "data": "work-data", "children": [],
+                "steps": [
+                    {"name": "finish", "from": "open", "to": "done", "then": [],
+                     "guide": format!("{v}-step for {{{{item}}}}"),
+                     "needs": [
+                         {"kind": "answer", "roles": ["worker"], "shape": "act", "variants": ["Finish"]},
+                         {"kind": "check", "check": "ci.green", "args": {"ref": {"$field": "branch"}},
+                          "guide": format!("{v}-check on {{{{ref}}}}")}
+                     ]},
+                    {"name": "hold", "from": "open", "to": "open", "then": [],
+                     "bound": {"max": 3, "onLimit": "worker"},
+                     "needs": [{"kind": "answer", "roles": ["worker"], "shape": "act", "variants": ["Hold"]}]}
+                ]
+            }},
+            "roster": {"seating": {}, "caps": {}, "grants": {}}
+        })
+    }
+
+    fn json_obj(val: &Value) -> DataMap {
+        let ExactJson::Object(map) = parse_exact_json(&val.to_string()).unwrap() else {
+            panic!("expected object");
+        };
+        map
+    }
+
+    fn check_draft_with(trail: &Path, draft: &Path, answer: Value) -> Output {
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(draft).unwrap()).unwrap();
+        doc["answer"] = answer;
+        fs::write(draft, doc.to_string()).unwrap();
+        telar()
+            .args(["check", "--trail"])
+            .arg(trail)
+            .arg(draft)
+            .assert()
+            .code(1)
+            .get_output()
+            .clone()
+    }
+
+    #[test]
+    fn show_composes_brief_and_check_refusal_carries_condition_guide() {
+        let dir = scratch("show-brief").unwrap();
+        let trail = dir.join("brief.sqlite");
+        let spec_path = dir.join("brief.spec.json");
+        fs::write(&spec_path, guided_spec_json("v1").to_string()).unwrap();
+        let init = r#"[
+            {"kind":"open","protocol":"work","data":{"item":"alpha","branch":"main","file":"src/a.rs"}},
+            {"kind":"bind-seat","role":"worker","binding":"all"}
+        ]"#;
+        apply_json(
+            &trail,
+            Some(spec_path.to_str().unwrap()),
+            &dir,
+            "init",
+            init,
+        );
+        let view = show(&trail, Some("s-000001"));
+        assert_eq!(
+            view["brief"]["pieces"],
+            json!(["you", "owes", "guide", "file"])
+        );
+        assert!(view["brief"].get("asked").is_none());
+        assert_eq!(view["brief"]["you"]["guide"], json!("v1-role"));
+        assert_eq!(view["brief"]["file"][0]["path"], json!("src/a.rs"));
+        assert_eq!(
+            view["brief"]["guide"]["cases"][0]["steps"][0]["guide"],
+            json!("v1-step for alpha")
+        );
+        let draft = dir.join("bad.draft.json");
+        telar()
+            .args(["draft", "--trail"])
+            .arg(&trail)
+            .args(["--seat", "s-000001", "--case", "c-000001", "--out"])
+            .arg(&draft)
+            .assert()
+            .code(0);
+        let bad_out = check_draft_with(&trail, &draft, json!({"_tag": "Finish", "note": ""}));
+        let bad_json: Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+        assert_eq!(bad_json["code"], json!("INVALID_ANSWER_SHAPE"));
+        assert_eq!(bad_json["guide"], json!("v1-finish-contract"));
+
+        let err_out = check_draft_with(&trail, &draft, json!({"_tag": "Finish", "note": "ready"}));
+        let err_text = String::from_utf8(err_out.stderr).unwrap();
+        let mut lines = err_text.lines();
+        assert!(lines.next().unwrap().starts_with("UNSATISFIED_NEED"));
+        let refusal: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(refusal["code"], json!("UNSATISFIED_NEED"));
+        assert_eq!(refusal["guide"], json!("v1-check on main"));
+    }
+
+    fn seed_p3_trail(dir: &Path) -> (PathBuf, String, String) {
+        let trail = dir.join("p3.sqlite");
+        let kind = PowerKind::Files {
+            root: dir.to_str().unwrap().to_owned(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let files = FilesPower::from_grant(grant).unwrap();
+        let db = files.open_sqlite("p3.sqlite").unwrap();
+        let store = SqliteTrailStore::open_granted(db).unwrap();
+        let v1 = InstallationSpec::from_json(&guided_spec_json("v1").to_string()).unwrap();
+        let v2 = InstallationSpec::from_json(&guided_spec_json("v2").to_string()).unwrap();
+        let mut eng = Engine::new(
+            v1,
+            store,
+            ManualClock::new(TimestampMs::new(10)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
+        let c1 = eng
+            .open_case(
+                &ProtocolName::new("work").unwrap(),
+                json_obj(&json!({"item": "alpha", "branch": "main", "file": "v1.rs"})),
+            )
+            .unwrap()
+            .case_id;
+        let s1 = eng
+            .bind_seat(
+                RoleName::new("worker").unwrap(),
+                SeatBinding::Case { case_id: c1 },
+            )
+            .unwrap()
+            .seat_id;
+        eng.adopt_spec(v2).unwrap();
+        let c2 = eng
+            .open_case(
+                &ProtocolName::new("work").unwrap(),
+                json_obj(&json!({"item": "beta", "branch": "dev", "file": "v2.rs"})),
+            )
+            .unwrap()
+            .case_id;
+        let s2 = eng
+            .bind_seat(
+                RoleName::new("worker").unwrap(),
+                SeatBinding::Case { case_id: c2 },
+            )
+            .unwrap()
+            .seat_id;
+        (trail, s1.as_str().to_owned(), s2.as_str().to_owned())
+    }
+
+    #[test]
+    fn show_p3_renders_v1_guides_for_v1_case_after_v2_adoption() {
+        let dir = scratch("show-p3").unwrap();
+        let (trail, s1, s2) = seed_p3_trail(&dir);
+        let v1_view = show(&trail, Some(&s1));
+        let v2_view = show(&trail, Some(&s2));
+        assert_eq!(v1_view["brief"]["you"]["guide"], json!("v1-role"));
+        assert_eq!(v2_view["brief"]["you"]["guide"], json!("v2-role"));
+        let v1_case = &v1_view["brief"]["guide"]["cases"][0];
+        let v2_case = &v2_view["brief"]["guide"]["cases"][1];
+        assert_eq!(v1_case["case"], json!("c-000001"));
+        assert_eq!(v2_case["case"], json!("c-000002"));
+        assert_eq!(v1_case["steps"][0]["guide"], json!("v1-step for alpha"));
+        assert_eq!(v2_case["steps"][0]["guide"], json!("v2-step for beta"));
+        assert_eq!(v1_case["conditions"][0]["guide"], json!("v1-check on main"));
+        assert_eq!(v2_case["conditions"][0]["guide"], json!("v2-check on dev"));
     }
 }

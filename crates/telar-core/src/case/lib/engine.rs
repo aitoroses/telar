@@ -2,6 +2,7 @@ use super::acks::{open_batch, open_clock_batch, stage_record_read};
 use super::admission::{Admission, Candidate, admit_seated};
 use super::adoption::{AdoptedVersion, AdoptionPlan, plan};
 use super::answer::AdmittedAnswer;
+use super::brief::{SeatBrief, compute_seat_brief};
 use super::computed::{BatchEvaluator, Decision, Memo, RecordedPlugins, Selector, select_step};
 use super::delivery::{build_message_send_input, build_send_input};
 use super::effects::{OpenDataProblem, PendingEffect, admit_external_open_data};
@@ -13,6 +14,7 @@ use super::queries::{
     compute_table_seat_view,
 };
 use super::reducer::has_open_children;
+use super::refusal::{Refusal, error_fix};
 use super::rule_version::{Marker, RuleVersion};
 use super::{
     AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome,
@@ -121,23 +123,41 @@ pub enum EngineError {
     #[error("unknown role: {role}")]
     UnknownRole { role: String },
     #[error("invalid answer shape: {problems}")]
-    InvalidAnswerShape { problems: FieldProblems },
+    InvalidAnswerShape {
+        problems: Box<FieldProblems>,
+        guide: Option<String>,
+    },
     #[error("wrong role: {role}")]
-    WrongRole { role: String },
+    WrongRole { role: String, guide: Option<String> },
     #[error("seat {seat_id} does not hold the seat label {key} this answer needs")]
-    WrongSeatLabel { seat_id: String, key: String },
+    WrongSeatLabel {
+        seat_id: String,
+        key: String,
+        guide: Option<String>,
+    },
     #[error("bound reached on step {step} (limit {})", .limit.get())]
     BoundReached {
         step: String,
         limit: BoundLimit,
         entries: Vec<Entry>,
+        guide: Option<String>,
     },
     #[error("role {role} is not authorized for class {class}")]
-    UnauthorizedClass { class: String, role: String },
+    UnauthorizedClass {
+        class: String,
+        role: String,
+        guide: Option<String>,
+    },
     #[error("open children remain on case {case_id}")]
-    OpenChildrenRemain { case_id: String },
+    OpenChildrenRemain {
+        case_id: String,
+        guide: Option<String>,
+    },
     #[error("unsatisfied need: {reason}")]
-    UnsatisfiedNeed { reason: String },
+    UnsatisfiedNeed {
+        reason: String,
+        guide: Option<String>,
+    },
     #[error("invalid message: {reason}")]
     InvalidMessage { reason: String },
     #[error("invalid cancel on {case_id}: {reason}")]
@@ -244,6 +264,64 @@ impl EngineError {
             Self::DebtNotOpen { .. } => "DEBT_NOT_OPEN",
             Self::MessageNotDelivered { .. } => "MESSAGE_NOT_DELIVERED",
         }
+    }
+
+    #[must_use]
+    pub fn guide(&self) -> Option<&str> {
+        match self {
+            Self::InvalidAnswerShape { guide, .. }
+            | Self::WrongRole { guide, .. }
+            | Self::WrongSeatLabel { guide, .. }
+            | Self::BoundReached { guide, .. }
+            | Self::UnauthorizedClass { guide, .. }
+            | Self::OpenChildrenRemain { guide, .. }
+            | Self::UnsatisfiedNeed { guide, .. } => guide.as_deref(),
+            Self::Store(_)
+            | Self::Replay(_)
+            | Self::UnknownProtocol { .. }
+            | Self::ForbiddenInitialField { .. }
+            | Self::PredecessorNotClosed { .. }
+            | Self::PredecessorProtocolMismatch { .. }
+            | Self::PredecessorFieldMissing { .. }
+            | Self::InvalidCaseData { .. }
+            | Self::UnknownCheck { .. }
+            | Self::InvalidCheckArgs { .. }
+            | Self::UnknownCase { .. }
+            | Self::CaseNotOpen { .. }
+            | Self::UnknownSeat { .. }
+            | Self::SeatClosed { .. }
+            | Self::InvalidSeatBinding { .. }
+            | Self::SeatNotEligible { .. }
+            | Self::UnknownRole { .. }
+            | Self::InvalidMessage { .. }
+            | Self::InvalidCancel { .. }
+            | Self::StepLoopLimit { .. }
+            | Self::SendGate { .. }
+            | Self::Gate(_)
+            | Self::SendGateRequired { .. }
+            | Self::SendGateUndeclared
+            | Self::ComputedCheckNotObservable { .. }
+            | Self::EvaluatorFailed { .. }
+            | Self::AmbiguousStep { .. }
+            | Self::NoDecision { .. }
+            | Self::DebtNotOpen { .. }
+            | Self::MessageNotDelivered { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn fix(&self) -> String {
+        error_fix(self)
+    }
+
+    #[must_use]
+    pub fn to_refusal(&self) -> Refusal {
+        Refusal::new(
+            self.code(),
+            self.to_string(),
+            self.fix(),
+            self.guide().map(str::to_owned),
+        )
     }
 }
 
@@ -384,7 +462,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         )
     }
 
-    pub fn adopt(
+    pub fn adopt_spec(
         &mut self,
         spec: InstallationSpec,
         seat: &SeatId,
@@ -394,7 +472,11 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         if plan.previous == plan.next && plan.previous_roster.as_ref() == Some(&plan.roster) {
             return Ok(None);
         }
-        let send_gate = pair_send_gate(spec.cases(), gate)?;
+        let next_gate = if gate.is_none() && spec.cases().hooks().send == self.cases.hooks().send {
+            None
+        } else {
+            Some(pair_send_gate(spec.cases(), gate)?)
+        };
         let provenance =
             Provenance::new("engine", None, "adopt").map_err(ReplayError::InvalidTrailEntry)?;
         let cases = spec.into_cases();
@@ -431,7 +513,9 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             roster: plan.roster,
         });
         self.cases = cases;
-        self.send_gate = send_gate;
+        if let Some(updated_gate) = next_gate {
+            self.send_gate = updated_gate;
+        }
         self.next_batch = self.next_batch.saturating_add(1);
         self.next_fact = self.next_fact.saturating_add(1);
         Ok(Some(entry.with_seq(seq)))
@@ -523,17 +607,24 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         (case_id, seat_id): (&CaseId, &SeatId),
         candidate: &Candidate,
     ) -> Result<Admission, EngineError> {
-        admit_seated(
-            &self.cases,
-            self.reducer.table(),
-            (case_id, seat_id),
-            candidate,
-        )
+        let spec = self.spec_for_case(case_id).unwrap_or(&self.cases);
+        admit_seated(spec, self.reducer.table(), (case_id, seat_id), candidate)
+    }
+
+    #[must_use]
+    pub fn spec_for_case(&self, case_id: &CaseId) -> Option<&CasesSpec> {
+        let rec = self.reducer.table().cases.get(case_id)?;
+        self.reducer.artifacts().get(rec.snapshot.spec_version())
     }
 
     #[must_use]
     pub fn seat_view(&self, seat_id: &SeatId) -> Option<SeatView> {
         compute_table_seat_view(self.reducer.artifacts(), self.reducer.table(), seat_id)
+    }
+
+    #[must_use]
+    pub fn seat_brief(&self, seat_id: &SeatId) -> Option<SeatBrief> {
+        compute_seat_brief(self.reducer.artifacts(), self.reducer.table(), seat_id)
     }
 
     #[must_use]
@@ -1123,6 +1214,7 @@ impl<'a> Stager<'a> {
         if meta.as_ref().is_some_and(|m| m.2) {
             return Err(EngineError::OpenChildrenRemain {
                 case_id: case_id.as_str().to_owned(),
+                guide: None,
             });
         }
         self.stage(
@@ -1320,10 +1412,20 @@ impl<'a> Stager<'a> {
     ) -> Entry {
         let id = FactId::from_counter(staged.next_fact);
         staged.next_fact = staged.next_fact.saturating_add(1);
+        let spec_version = if matches!(fact, Fact::CaseOpened { .. } | Fact::SeatBound { .. }) {
+            self.cases.cases_hash().clone()
+        } else {
+            fact.case_id()
+                .and_then(|cid| staged.table.cases.get(cid))
+                .map_or_else(
+                    || self.cases.cases_hash().clone(),
+                    |rec| rec.snapshot.spec_version().clone(),
+                )
+        };
         Entry::from_engine(
             (staged.batch_id.clone(), id),
             staged.at,
-            self.cases.cases_hash().clone(),
+            spec_version,
             provenance,
             fact,
         )

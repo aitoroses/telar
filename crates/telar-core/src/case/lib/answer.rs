@@ -125,7 +125,7 @@ fn answer_instructions_with_variants(
     build_instructions(shape, &root, spec.schemas(), allowed_variants)
 }
 
-fn resolve_debt_schema(spec: &CasesSpec, shape: &AnswerShape) -> Option<TypeSchema> {
+pub(super) fn resolve_debt_schema(spec: &CasesSpec, shape: &AnswerShape) -> Option<TypeSchema> {
     if shape.is_ack() {
         return Some(builtin_ack_schema());
     }
@@ -150,6 +150,7 @@ fn bound_variant(tag: &str, field: &str, desc: &str) -> TypeSchema {
             description: NonEmptyString::new(desc).ok(),
             examples: Vec::new(),
             audience: None,
+            guide: None,
         },
     );
     let req = |schema| FieldSchema {

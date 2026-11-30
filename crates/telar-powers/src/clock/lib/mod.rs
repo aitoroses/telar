@@ -1,4 +1,5 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use telar_core::world::{Clock, Grant, GrantError, PowerKind, TimestampMs};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +23,17 @@ impl ClockPower {
     #[must_use]
     pub const fn grant(&self) -> &Grant {
         &self.grant
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "holding ClockPower proves the clock grant"
+    )]
+    pub fn wait_interval(&self, duration: Duration) {
+        let (_tx, rx) = mpsc::channel::<()>();
+        match rx.recv_timeout(duration) {
+            Ok(()) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+        }
     }
 }
 

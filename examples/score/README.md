@@ -4,10 +4,8 @@ Copy this directory anywhere and put the built `telar` binary on your path. Run 
 
 ```sh
 telar check
-telar scenario run --trail score.sqlite majority.scenario.json
-telar scenario replay score.sqlite
 ```
 
 `telar.config.ts` imports the bundled installation. `telar.lock` pins its bytes. The scenario keeps a tied case open and delivers a decision when the votes reach a majority.
 
-To rebuild the bundle as an installation author, run `pnpm install --frozen-lockfile` and `pnpm bundle`. Run `telar check` after rebuilding the bundle to update the lock.
+To rebuild the bundle as an installation author, run `pnpm install --frozen-lockfile` and `pnpm bundle`. After rebuilding the bundle, run `telar check` to lock it again.
