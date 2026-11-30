@@ -107,6 +107,17 @@ export {
   type SourcePollReply,
 } from "./source.js";
 export {
+  EvaluatorError,
+  defineEvaluator,
+  isValidEvaluatorId,
+  type AnyEvaluator,
+  type Evaluation,
+  type EvaluatorArgs,
+  type EvaluatorId,
+  type Evaluator,
+  type StdEvaluatorId,
+} from "./evaluator.js";
+export {
   CaseStoryRow,
   CasesRow,
   QueryError,

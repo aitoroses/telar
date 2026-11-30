@@ -1,5 +1,11 @@
 import { compile, type Installation } from "./compile.js";
 import {
+  EvaluatorError,
+  decodeEvaluation,
+  type AnyEvaluator,
+  type Evaluation,
+} from "./evaluator.js";
+import {
   QueryError,
   bindQuery,
   decodeQueryRows,
@@ -93,6 +99,7 @@ export interface DefineInstallationInput<
   readonly queries?: readonly Query[];
   readonly runners?: Runners;
   readonly sources?: Sources;
+  readonly evaluators?: readonly AnyEvaluator[];
   readonly observers?: readonly AnyObserver[];
   readonly seating?: Seating<Runners>;
   readonly capabilities?: readonly string[];
@@ -190,6 +197,7 @@ interface RuntimeInstallInput {
   readonly queries?: readonly Query[];
   readonly runners?: readonly AnyRunner[];
   readonly sources?: readonly AnySource[];
+  readonly evaluators?: readonly AnyEvaluator[];
   readonly observers?: readonly AnyObserver[];
   readonly seating?: Seating<readonly AnyRunner[]>;
   readonly capabilities?: readonly string[];
@@ -336,6 +344,56 @@ function sourceTable(sources: readonly AnySource[]): ReadonlyMap<string, AnySour
   return table;
 }
 
+const EVALUATOR_POINT = "evaluator:";
+
+function evaluatorTable(
+  installationName: string,
+  evaluators: readonly AnyEvaluator[],
+  fills: Readonly<Record<string, (args: unknown) => unknown>>,
+): ReadonlyMap<string, AnyEvaluator> {
+  for (const point of Object.keys(fills)) {
+    if (point.startsWith("check:") || point.startsWith(EVALUATOR_POINT)) {
+      throw new EvaluatorError(
+        "INVALID_EVALUATOR",
+        `fills[${JSON.stringify(point)}] is not a fill point; declare the evaluator with defineEvaluator and list it in evaluators`,
+      );
+    }
+  }
+  const table = new Map<string, AnyEvaluator>();
+  for (const evaluator of evaluators) {
+    if (!evaluator.id.startsWith(`${installationName}/evaluator/`)) {
+      throw new EvaluatorError(
+        "INVALID_EVALUATOR",
+        `evaluator id ${JSON.stringify(evaluator.id)} must belong to installation ${JSON.stringify(installationName)}`,
+      );
+    }
+    if (table.has(evaluator.id)) {
+      throw new EvaluatorError("INVALID_EVALUATOR", `evaluator ${evaluator.id} is declared twice`);
+    }
+    table.set(evaluator.id, evaluator);
+  }
+  return table;
+}
+
+function callEvaluator(
+  evaluators: ReadonlyMap<string, AnyEvaluator>,
+  point: string,
+  args: unknown,
+): Evaluation {
+  const id = point.slice(EVALUATOR_POINT.length);
+  const evaluator = evaluators.get(id);
+  if (evaluator === undefined) {
+    throw new EvaluatorError(
+      "UNKNOWN_EVALUATOR",
+      `no declared evaluator named ${JSON.stringify(id)}`,
+    );
+  }
+  if (!isRec(args)) {
+    throw new EvaluatorError("INVALID_INPUT", `evaluator ${id} args must be an object`);
+  }
+  return decodeEvaluation(id, evaluator.evaluate(args));
+}
+
 function observerTable(observers: readonly AnyObserver[]): ReadonlyMap<string, AnyObserver> {
   const table = new Map<string, AnyObserver>();
   for (const observer of observers) {
@@ -413,11 +471,13 @@ export function defineInstallation(
   const runners = runnerTable(input.name, runnerList, fills);
   const sourceList = Object.freeze([...(input.sources ?? [])]);
   const sources = sourceTable(sourceList);
+  const evaluators = evaluatorTable(input.name, input.evaluators ?? [], fills);
   const observers = observerTable(input.observers ?? []);
   const fillKeys = [
     ...Object.keys(fills),
     ...(runners.size > 0 ? RUNNER_FILL_POINTS : []),
     ...(sources.size > 0 ? ["source:poll"] : []),
+    ...[...evaluators.keys()].map((id) => `${EVALUATOR_POINT}${id}`),
     ...(observers.size > 0 ? ["observer:observe"] : []),
   ];
   const declare: DeclareFrame = Object.freeze({
@@ -548,6 +608,9 @@ export function defineInstallation(
       ) {
         return { type: "answer", id, value: callRunnerPoint(runners, point, args) };
       }
+      if (point.startsWith(EVALUATOR_POINT)) {
+        return { type: "answer", id, value: callEvaluator(evaluators, point, args) };
+      }
       const handler = fills[point];
       if (handler !== undefined) {
         return { type: "answer", id, value: handler(args) };
@@ -556,6 +619,7 @@ export function defineInstallation(
     } catch (err) {
       if (
         err instanceof PluginCallError ||
+        err instanceof EvaluatorError ||
         err instanceof QueryError ||
         err instanceof RunnerError ||
         err instanceof SourceError ||
