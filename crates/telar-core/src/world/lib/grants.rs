@@ -1,4 +1,4 @@
-use crate::protocol::{CaseId, GranteeGrants, RosterSpec};
+use crate::protocol::{CaseId, GranteeGrants, NetworkGrantDecl, RosterSpec};
 use core::fmt;
 use thiserror::Error;
 
@@ -455,18 +455,7 @@ impl GrantIssuer {
         let origins: Vec<AllowedOrigin> = grants
             .network
             .iter()
-            .filter_map(|n| {
-                let scheme = NetworkScheme::parse(&n.scheme)?;
-                let methods: Option<Vec<HttpMethod>> =
-                    n.methods.iter().map(|m| HttpMethod::parse(m)).collect();
-                AllowedOrigin::new(
-                    scheme,
-                    n.authority.clone(),
-                    methods?,
-                    n.path_prefixes.clone(),
-                )
-                .ok()
-            })
+            .filter_map(network_grant_origin)
             .collect();
         if !origins.is_empty() {
             allowed.push(PowerKind::Network {
@@ -477,6 +466,21 @@ impl GrantIssuer {
             allowed.push(PowerKind::Clock);
         }
         Self { allowed }
+    }
+
+    #[must_use]
+    pub fn allows_network_secret(
+        roster: &RosterSpec,
+        grantee: &str,
+        secret: &str,
+        requested: &AllowedOrigin,
+    ) -> bool {
+        roster.grants_for(grantee).is_some_and(|grants| {
+            grants.network.iter().any(|n| {
+                n.secrets.iter().any(|s| s == secret)
+                    && network_grant_origin(n).is_some_and(|o| o.subsumes(requested))
+            })
+        })
     }
 
     #[must_use]
@@ -498,6 +502,18 @@ impl GrantIssuer {
             Err(GrantError::NotGranted { kind })
         }
     }
+}
+
+fn network_grant_origin(n: &NetworkGrantDecl) -> Option<AllowedOrigin> {
+    let scheme = NetworkScheme::parse(&n.scheme)?;
+    let methods: Option<Vec<HttpMethod>> = n.methods.iter().map(|m| HttpMethod::parse(m)).collect();
+    AllowedOrigin::new(
+        scheme,
+        n.authority.clone(),
+        methods?,
+        n.path_prefixes.clone(),
+    )
+    .ok()
 }
 
 fn power_subsumes(granted: &PowerKind, requested: &PowerKind) -> bool {
