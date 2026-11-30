@@ -130,3 +130,20 @@ fn valid_segment(segment: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::GitHubRelease;
+
+    #[test]
+    fn missing_fix_names_the_repo_and_tag_and_asks_for_a_published_tag() {
+        let release = GitHubRelease::parse("github:aitoroses/telar-guild@main")
+            .unwrap()
+            .unwrap();
+        let fix = release.missing_fix();
+        assert!(fix.contains("aitoroses/telar-guild"), "{fix}");
+        assert!(fix.contains("release main"), "{fix}");
+        assert!(fix.contains("Name a published release tag"), "{fix}");
+        assert!(!fix.contains("path and working directory"), "{fix}");
+    }
+}
