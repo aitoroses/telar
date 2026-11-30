@@ -31,6 +31,8 @@ export const closedByProtocol = defineQuery({
 });
 ```
 
+Besides `facts`, a query can read the engine's read model: the `cases`, `debts` and `clock` tables, which telar fills from a replay only when the SQL names them ([The read model](../reference/queries.md#the-read-model)). The std `cases` query in `telar/std` is written that way.
+
 Names must match `^[a-z][a-z0-9-]*$` and be unique within the installation. Queries run under `PRAGMA query_only = ON`, so write statements and multi-statement SQL are refused.
 
 To take an argument, declare it in `args` and name it in the SQL as `:<name>`. Each argument's schema decodes the string the caller gives:
@@ -87,7 +89,32 @@ export const demo = defineInstallation({
 });
 ```
 
-## 3. Run the proof and query a live trail
+## 3. Check the query's contract in a unit test
+
+`checkQuery` from `telar/contract` checks what a proof does not: that a missing, extra or refused argument is refused at its path, that the SQL names exactly the declared arguments, and that two runs return the same rows. Run it against a small trail in `node:sqlite`, which needs no telar runtime:
+
+```ts
+import { DatabaseSync } from "node:sqlite";
+import { checkQuery } from "telar/contract";
+
+const db = new DatabaseSync(":memory:");
+db.exec(`
+  CREATE TABLE facts (case_id TEXT, kind TEXT, payload TEXT);
+  INSERT INTO facts VALUES ('c-000001', 'case-opened', '{"protocol":"request"}'),
+                           ('c-000001', 'case-closed', '{}');
+`);
+
+expect(checkQuery(closedOf, {
+  select: (sql, params) => db.prepare(sql).all(params),
+  args: { protocol: "request" },
+  rows: [{ closed: 1 }],
+  invalidArgs: [{ args: { protocol: "" }, path: ["protocol"] }],
+})).toEqual([]);
+```
+
+An empty array means the contract holds. Otherwise each violation names its rule (`name`, `args`, `params`, `rows` or `pure`); see [The contract](../reference/queries.md#the-contract).
+
+## 4. Run the proof and query a live trail
 
 Verify the scenario and its SQL proof from the team's configuration directory:
 

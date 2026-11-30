@@ -90,7 +90,7 @@ In TypeScript, `bindQuery(query, { kind: "case-opened" })` decodes the arguments
 
 ## The contract
 
-`checkQuery(query, fixture)` from `telar/contract` returns the violations of the query contract, empty when it holds. std runs it on `judgmentAccuracy`. Run it in your installation's tests against each query you declare. `select` runs one statement on a trail you build, so the suite needs no runtime of its own. Back it with `node:sqlite`, which refuses a named parameter the SQL does not name.
+`checkQuery(query, fixture)` from `telar/contract` returns the violations of the query contract, empty when it holds. std runs it on `cases`, `caseStory` and `judgmentAccuracy`. Run it in your installation's tests against each query you declare. `select` runs one statement on a trail you build, so the suite needs no runtime of its own. Back it with `node:sqlite`, which refuses a named parameter the SQL does not name.
 
 ```ts
 import { DatabaseSync } from "node:sqlite";
