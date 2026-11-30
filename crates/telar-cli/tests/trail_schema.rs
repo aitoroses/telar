@@ -13,10 +13,6 @@ mod tests {
     const SCHEMA: &str = include_str!("../../../docs/design/telar.trail.v1.schema.json");
     const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     const TABLES: [&str; 2] = ["facts", "spec_artifacts"];
-    /// The fact kinds these scenarios write. The schema's other kinds
-    /// (spec-adopted, role-availability-changed, authorization-recorded,
-    /// message-read, ack-miss-open-refused, action-requested,
-    /// action-completed) have no fixture that `telar test` runs yet.
     const COVERED: &[&str] = &[
         "ack-missed",
         "answer-recorded",
@@ -127,8 +123,6 @@ export function call(frame) {{
         ]
     }
 
-    /// `telar test` keeps each trail in memory. A proof that expects no rows
-    /// fails and prints the rows the trail holds; those rows are the trail.
     type Dumped = (String, Map<String, Value>);
 
     fn trails_from(stderr: &str) -> Vec<Dumped> {
