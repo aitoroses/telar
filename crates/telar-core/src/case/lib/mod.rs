@@ -34,7 +34,7 @@ pub use self::inbox::{SeatDelivery, SeatMessage};
 pub use self::queries::{
     AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,
 };
-pub use self::read::{CaseDoc, ReadScope, SeatDoc, SeatFilter};
+pub use self::read::{CaseDoc, ReadScope, ReadSnapshot, SeatDoc, SeatFilter};
 pub use self::refusal::Refusal;
 
 use self::acks::{apply_ack_missed, apply_miss_open_refused, restage_batch};

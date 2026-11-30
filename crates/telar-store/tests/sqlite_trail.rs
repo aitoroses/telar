@@ -6,7 +6,8 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use telar_core::case::{
-        CasePhase, CheckOutcome, Engine, ReplayError, SendMessageRequest, replay_from_store,
+        CasePhase, CheckOutcome, Engine, ReadScope, ReplayError, SendMessageRequest,
+        replay_from_store,
     };
     use telar_core::protocol::{
         CasesHash, CheckId, DataMap, EvaluatorId, ExactJson, InstallationSpec, JsonInteger,
@@ -668,7 +669,11 @@ mod tests {
     struct SqliteDenyGate;
 
     impl SendGate for SqliteDenyGate {
-        fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
+        fn decide(
+            &mut self,
+            input: &SendInput,
+            _read: &ReadScope<'_>,
+        ) -> Result<SendVerdict, GateError> {
             if !input.rendered.contains("deny") {
                 return Ok(SendVerdict::Allow);
             }

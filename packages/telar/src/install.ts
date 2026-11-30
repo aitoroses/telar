@@ -1,5 +1,11 @@
 import { compile, type Installation } from "./compile.js";
 import {
+  EvaluatorError,
+  decodeEvaluation,
+  type AnyEvaluator,
+  type Evaluation,
+} from "./evaluator.js";
+import {
   QueryError,
   bindQuery,
   decodeQueryRows,
@@ -10,6 +16,8 @@ import {
   type QueryArgs,
   type QueryParam,
 } from "./query.js";
+import { ObserverError, type AnyObserver } from "./observer.js";
+import { ActionError, type RunnableAction } from "./pieces.js";
 import { PowerError, hostWorldPowers } from "./powers.js";
 import { RunnerError, type AnyRunner, type RunnerPoint } from "./runner.js";
 import { SourceError, type AnySource, type SourcesConfig } from "./source.js";
@@ -41,10 +49,22 @@ export interface TrailProof<Row = unknown, A extends QueryArgs = QueryArgs> {
   readonly rows: readonly Row[];
 }
 
-export interface InstallationTest {
-  readonly scenario: TelarScenarioV1;
-  readonly proofs?: readonly TrailProof[];
-}
+/**
+ * One scenario `telar test` runs. With `failsWith` it is a mutant: it must fail, and its failure
+ * output must contain that text (name the refusal code where the failure has one). A test that
+ * must fail takes no proofs.
+ */
+export type InstallationTest =
+  | {
+      readonly scenario: TelarScenarioV1;
+      readonly proofs?: readonly TrailProof[];
+      readonly failsWith?: undefined;
+    }
+  | {
+      readonly scenario: TelarScenarioV1;
+      readonly failsWith: string;
+      readonly proofs?: undefined;
+    };
 
 export interface DeclareFrame<Name extends string = string> {
   readonly type: "declare";
@@ -92,6 +112,9 @@ export interface DefineInstallationInput<
   readonly queries?: readonly Query[];
   readonly runners?: Runners;
   readonly sources?: Sources;
+  readonly evaluators?: readonly AnyEvaluator[];
+  readonly observers?: readonly AnyObserver[];
+  readonly actions?: readonly RunnableAction[];
   readonly seating?: Seating<Runners>;
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
@@ -188,6 +211,9 @@ interface RuntimeInstallInput {
   readonly queries?: readonly Query[];
   readonly runners?: readonly AnyRunner[];
   readonly sources?: readonly AnySource[];
+  readonly evaluators?: readonly AnyEvaluator[];
+  readonly observers?: readonly AnyObserver[];
+  readonly actions?: readonly RunnableAction[];
   readonly seating?: Seating<readonly AnyRunner[]>;
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
@@ -333,6 +359,110 @@ function sourceTable(sources: readonly AnySource[]): ReadonlyMap<string, AnySour
   return table;
 }
 
+const EVALUATOR_POINT = "evaluator:";
+
+function evaluatorTable(
+  installationName: string,
+  evaluators: readonly AnyEvaluator[],
+  fills: Readonly<Record<string, (args: unknown) => unknown>>,
+): ReadonlyMap<string, AnyEvaluator> {
+  for (const point of Object.keys(fills)) {
+    if (point.startsWith("check:") || point.startsWith(EVALUATOR_POINT)) {
+      throw new EvaluatorError(
+        "INVALID_EVALUATOR",
+        `fills[${JSON.stringify(point)}] is not a fill point; declare the evaluator with defineEvaluator and list it in evaluators`,
+      );
+    }
+  }
+  const table = new Map<string, AnyEvaluator>();
+  for (const evaluator of evaluators) {
+    if (!evaluator.id.startsWith(`${installationName}/evaluator/`)) {
+      throw new EvaluatorError(
+        "INVALID_EVALUATOR",
+        `evaluator id ${JSON.stringify(evaluator.id)} must belong to installation ${JSON.stringify(installationName)}`,
+      );
+    }
+    if (table.has(evaluator.id)) {
+      throw new EvaluatorError("INVALID_EVALUATOR", `evaluator ${evaluator.id} is declared twice`);
+    }
+    table.set(evaluator.id, evaluator);
+  }
+  return table;
+}
+
+function callEvaluator(
+  evaluators: ReadonlyMap<string, AnyEvaluator>,
+  point: string,
+  args: unknown,
+): Evaluation {
+  const id = point.slice(EVALUATOR_POINT.length);
+  const evaluator = evaluators.get(id);
+  if (evaluator === undefined) {
+    throw new EvaluatorError(
+      "UNKNOWN_EVALUATOR",
+      `no declared evaluator named ${JSON.stringify(id)}`,
+    );
+  }
+  if (!isRec(args)) {
+    throw new EvaluatorError("INVALID_INPUT", `evaluator ${id} args must be an object`);
+  }
+  return decodeEvaluation(id, evaluator.evaluate(args));
+}
+
+function actionTable(
+  installationName: string,
+  actions: readonly RunnableAction[],
+): ReadonlyMap<string, RunnableAction> {
+  const table = new Map<string, RunnableAction>();
+  for (const action of actions) {
+    const ns = action.id.slice(0, action.id.indexOf("/action/"));
+    if (ns !== installationName && ns !== "telar.std") {
+      throw new ActionError(
+        "INVALID_ACTION",
+        `action id ${JSON.stringify(action.id)} must belong to installation ${JSON.stringify(installationName)} or be a std action`,
+      );
+    }
+    if (table.has(action.id)) {
+      throw new ActionError("INVALID_ACTION", `action ${action.id} is declared twice`);
+    }
+    table.set(action.id, action);
+  }
+  return table;
+}
+
+function runAction(actions: ReadonlyMap<string, RunnableAction>, args: unknown): unknown {
+  const id = isRec(args) ? args["action"] : undefined;
+  const action = typeof id === "string" ? actions.get(id) : undefined;
+  if (action === undefined) {
+    throw new ActionError("UNKNOWN_ACTION", `no declared action named ${JSON.stringify(id)}`);
+  }
+  const input = isRec(args) ? args["input"] : undefined;
+  if (!isRec(input)) {
+    throw new ActionError("INVALID_INPUT", `action ${action.id} input must be an object`);
+  }
+  return action.run(input, hostWorldPowers());
+}
+
+function observerTable(observers: readonly AnyObserver[]): ReadonlyMap<string, AnyObserver> {
+  const table = new Map<string, AnyObserver>();
+  for (const observer of observers) {
+    if (table.has(observer.id)) {
+      throw new ObserverError("INVALID_OBSERVER", `observer ${observer.id} is declared twice`);
+    }
+    table.set(observer.id, observer);
+  }
+  return table;
+}
+
+function resolveObserver(observers: ReadonlyMap<string, AnyObserver>, args: unknown): AnyObserver {
+  const id = isRec(args) ? args["observer"] : undefined;
+  const observer = typeof id === "string" ? observers.get(id) : undefined;
+  if (observer === undefined) {
+    throw new ObserverError("UNKNOWN_OBSERVER", `no declared observer named ${JSON.stringify(id)}`);
+  }
+  return observer;
+}
+
 function resolveSource(sources: ReadonlyMap<string, AnySource>, args: unknown): AnySource {
   const id = isRec(args) ? args["source"] : undefined;
   const source = typeof id === "string" ? sources.get(id) : undefined;
@@ -390,10 +520,16 @@ export function defineInstallation(
   const runners = runnerTable(input.name, runnerList, fills);
   const sourceList = Object.freeze([...(input.sources ?? [])]);
   const sources = sourceTable(sourceList);
+  const evaluators = evaluatorTable(input.name, input.evaluators ?? [], fills);
+  const observers = observerTable(input.observers ?? []);
+  const actions = actionTable(input.name, input.actions ?? []);
   const fillKeys = [
     ...Object.keys(fills),
     ...(runners.size > 0 ? RUNNER_FILL_POINTS : []),
     ...(sources.size > 0 ? ["source:poll"] : []),
+    ...[...evaluators.keys()].map((id) => `${EVALUATOR_POINT}${id}`),
+    ...(observers.size > 0 ? ["observer:observe"] : []),
+    ...(actions.size > 0 ? ["action:run"] : []),
   ];
   const declare: DeclareFrame = Object.freeze({
     type: "declare",
@@ -496,6 +632,29 @@ export function defineInstallation(
           value: checked.ok ? { ok: true } : { ok: false, issues: checked.issues },
         };
       }
+      if (point === "install:observers") {
+        return { type: "answer", id, value: [...observers.keys()] };
+      }
+      if (point === "install:observer-admit") {
+        const checked = resolveObserver(observers, args).admitParams(
+          isRec(args) ? args["params"] : undefined,
+        );
+        return {
+          type: "answer",
+          id,
+          value: checked.ok ? { ok: true } : { ok: false, issues: checked.issues },
+        };
+      }
+      if (point === "install:actions") {
+        return { type: "answer", id, value: [...actions.keys()] };
+      }
+      if (actions.size > 0 && point === "action:run") {
+        return { type: "answer", id, value: runAction(actions, args) };
+      }
+      if (observers.size > 0 && point === "observer:observe") {
+        const value = resolveObserver(observers, args).dispatch(args, hostWorldPowers());
+        return { type: "answer", id, value };
+      }
       if (sources.size > 0 && point === "source:poll") {
         const value = resolveSource(sources, args).dispatch(args, hostWorldPowers());
         return { type: "answer", id, value };
@@ -506,6 +665,9 @@ export function defineInstallation(
       ) {
         return { type: "answer", id, value: callRunnerPoint(runners, point, args) };
       }
+      if (point.startsWith(EVALUATOR_POINT)) {
+        return { type: "answer", id, value: callEvaluator(evaluators, point, args) };
+      }
       const handler = fills[point];
       if (handler !== undefined) {
         return { type: "answer", id, value: handler(args) };
@@ -514,9 +676,12 @@ export function defineInstallation(
     } catch (err) {
       if (
         err instanceof PluginCallError ||
+        err instanceof ActionError ||
+        err instanceof EvaluatorError ||
         err instanceof QueryError ||
         err instanceof RunnerError ||
         err instanceof SourceError ||
+        err instanceof ObserverError ||
         err instanceof PowerError
       ) {
         return errorReply(id, err.code, err.message);
