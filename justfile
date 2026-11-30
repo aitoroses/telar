@@ -28,17 +28,11 @@ lint:
     pnpm --dir packages/telar lint
 
 # Explore uses TELAR_EXPLORE_WORKERS (default min(4, cores)) and one of TELAR_EXPLORE_SLOTS (default 2) locks ${TMPDIR:-/tmp}/telar-explore.lock.N.
-test:
-    #!/usr/bin/env bash
-    set -euo pipefail
+# Runs the crates changed against origin/main and their dependents; a change outside crates/ runs everything, and so does --all.
+test *args:
     scripts/explore-lock-test.sh
-    scripts/explore-lock.sh cargo nextest run --workspace --locked
-    cargo test --doc --workspace --locked
-    pnpm --dir packages/telar test
-    TELAR="$(cargo metadata --locked --format-version 1 --no-deps | jq -r .target_directory)/debug/telar"
-    export TELAR
-    examples/score/check.sh
-    scripts/outside.sh
+    scripts/test-plan-test.sh
+    scripts/test.sh {{args}}
 
 # Deep explore uses TELAR_EXPLORE_WORKERS and one of the TELAR_EXPLORE_SLOTS locks.
 formal:

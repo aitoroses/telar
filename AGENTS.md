@@ -38,5 +38,13 @@ A User decision that lives anywhere else is written into an ADR before work reli
 | ADR status and successor links | `just hygiene`: `scripts/adr-status.awk docs/adr/*.md` | [ADR 0039](docs/adr/0039-decisions-live-in-adrs-and-work-lives-in-issues.md) |
 | Every change deletes what it replaces in the same PR; a second way to do one thing is a defect, also in tooling: a new check is a step inside an existing just recipe, never a new recipe | `just hygiene`: `scripts/just-recipes.sh` (`scripts/just-recipes.txt`); review for code deletions | [ADR 0040](docs/adr/0040-a-change-deletes-what-it-replaces-and-a-second-way-is-a-defect.md) |
 
+## Speed
+
+- `just check` runs only what the change affects and is fast when warm. `just test --all` runs everything, and CI runs it on main.
+- If a recipe warns that it is slow, follow its diagnosis before anything else.
+- One integration-test binary per crate.
+- Tests do not sleep, use the network or share state.
+- Never raise a time limit (a test's slow-timeout or testTimeout, a job's timeout-minutes) without a reason in the PR.
+
 Keep changes within the requested scope. Do not add attribution or co-author lines to commits
 or pull requests. Never raise a test timeout or add a retry to hide a failure.
