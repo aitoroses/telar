@@ -47,6 +47,36 @@ impl ObserverError {
             Self::CommandFailed { .. } => "OBSERVER_COMMAND_FAILED",
         }
     }
+
+    #[must_use]
+    pub fn fix(&self) -> String {
+        match self {
+            Self::GrantRefused { .. } => String::from(
+                "Grant the required network origin or process executable to telar.std in the roster grants.",
+            ),
+            Self::MissingSecret { secret_ref } => format!(
+                "Add secret {secret_ref:?} to secrets.json in the installation config home."
+            ),
+            Self::SecretError { .. } => String::from(
+                "Fix secrets.json in the installation config home so it contains valid JSON string values.",
+            ),
+            Self::UnsupportedObserver { observer } => {
+                format!("Use a supported std observer instead of {observer:?}.")
+            }
+            Self::InvalidParams { .. } => String::from(
+                "Fix the check's observe.params in the installation spec and run telar check.",
+            ),
+            Self::InvalidResponse { .. } => String::from(
+                "Return valid JSON matching the observer contract from the configured endpoint or command.",
+            ),
+            Self::Transport { .. } => {
+                String::from("Check network or process availability and observer settings.")
+            }
+            Self::CommandFailed { .. } => String::from(
+                "Fix the configured observer command so it exits 0 and writes {\"ok\": true|false|null}.",
+            ),
+        }
+    }
 }
 
 pub trait SecretResolver {

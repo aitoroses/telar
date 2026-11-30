@@ -266,7 +266,26 @@
       }
     },
     "activeSeat": {"type": "object", "additionalProperties": false, "required": ["seat", "role"], "properties": {"seat": {"$ref": "#/$defs/id"}, "role": {"$ref": "#/$defs/id"}}},
-    "awaitedCheck": {"type": "object", "additionalProperties": false, "required": ["check", "args"], "properties": {"check": {"$ref": "#/$defs/id"}, "args": {"type": "object"}}},
+    "awaitedCheckError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message", "fix"],
+      "properties": {
+        "code": {"$ref": "#/$defs/id"},
+        "message": {"type": "string", "minLength": 1},
+        "fix": {"type": "string", "minLength": 1}
+      }
+    },
+    "awaitedCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["check", "args"],
+      "properties": {
+        "check": {"$ref": "#/$defs/id"},
+        "args": {"type": "object"},
+        "error": {"$ref": "#/$defs/awaitedCheckError"}
+      }
+    },
     "unreadSeat": {
       "type": "object",
       "additionalProperties": false,

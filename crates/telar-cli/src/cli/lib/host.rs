@@ -5,7 +5,7 @@ use super::draft::{
     open_trail_from, plugin_host_from, send_gate_for_spec,
 };
 use super::effect_adapters::{GrantedHttpExecutor, GrantedProcessExecutor};
-use super::home::{CliEnv, InstallationHome};
+use super::home::{CheckErrorRecord, CliEnv, InstallationHome, check_error_key};
 use super::host_actions::execute_pending_actions;
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
@@ -17,10 +17,10 @@ use super::refusal::render_refusal;
 use super::show::{ended_seat_ids, host_view_with_home, uncovered_debts};
 use super::{Streams, default_evaluators, default_validators};
 use core::time::Duration;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::rc::Rc;
-use telar_core::case::{CheckOutcome, Engine, OpenDebt};
+use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt};
 use telar_core::protocol::{
     CaseId, LabelKey, LabelValue, NonEmptyString, RoleName, data_map_to_value,
 };
@@ -185,7 +185,7 @@ fn prepare_pass_state(
     )?;
     advance_live_clock(&mut opened)?;
     open_initial_cases(&mut opened, &config.initial_cases)?;
-    observe_awaited_checks(&mut opened, config, home)?;
+    observe_awaited_checks(&mut opened, config, home, err)?;
     let _ = execute_pending_actions(&mut opened, config, home)?;
     bind_unseated_debts(&mut opened, config)?;
     let seats = collect_active_seat_info(&opened.engine, config);
@@ -217,10 +217,12 @@ fn observe_awaited_checks(
     opened: &mut OpenedTrail,
     config: &HostConfig,
     home: &InstallationHome,
+    err: &mut impl Write,
 ) -> Result<(), String> {
     let awaited = opened.engine.awaited_checks();
+    let mut errors = BTreeMap::new();
     if awaited.is_empty() {
-        return Ok(());
+        return home.write_check_errors(&errors);
     }
     let http =
         GrantedHttpExecutor::new(GrantIssuer::from_roster(config.spec.roster(), "telar.std"));
@@ -234,37 +236,62 @@ fn observe_awaited_checks(
         default_cwd: config.checkout_dir.to_str(),
     };
     for item in awaited {
-        let obs = opened
-            .engine
-            .cases_spec()
-            .checks()
-            .get(item.check())
-            .and_then(|decl| decl.observe.clone());
-        let ok = if let Some(observe) = obs {
-            run_observer(&observe, item.check().as_str(), item.args(), &ctx)
-                .map_err(|err| format!("{}: {err}", err.code()))?
-        } else if let Some(cmd) = config.check_command.as_deref() {
-            let args_val = data_map_to_value(item.args());
-            observe_check_command(cmd, item.check().as_str(), &args_val, &config.checkout_dir)?
-        } else {
-            None
-        };
-        let Some(ok) = ok else {
-            continue;
-        };
-        let outcome = if ok {
-            CheckOutcome::Passed
-        } else {
-            CheckOutcome::Failed
-        };
-        drop(
-            opened
-                .engine
-                .observe_check(item.check(), item.args(), outcome, None)
-                .map_err(|e| engine_err(&e))?,
-        );
+        match observe_single_check(opened, config, &ctx, &item) {
+            Ok(Some(ok)) => {
+                let outcome = if ok {
+                    CheckOutcome::Passed
+                } else {
+                    CheckOutcome::Failed
+                };
+                drop(
+                    opened
+                        .engine
+                        .observe_check(item.check(), item.args(), outcome, None)
+                        .map_err(|e| engine_err(&e))?,
+                );
+            }
+            Ok(None) => {}
+            Err(rec) => {
+                drop(writeln!(err, "{}: {} ({})", rec.code, rec.message, rec.fix));
+                errors.insert(check_error_key(item.check().as_str(), item.args()), rec);
+            }
+        }
     }
-    Ok(())
+    home.write_check_errors(&errors)
+}
+
+fn observe_single_check(
+    opened: &OpenedTrail,
+    config: &HostConfig,
+    ctx: &ObserverContext<'_>,
+    item: &AwaitedCheck,
+) -> Result<Option<bool>, CheckErrorRecord> {
+    let obs = opened
+        .engine
+        .cases_spec()
+        .checks()
+        .get(item.check())
+        .and_then(|decl| decl.observe.clone());
+    if let Some(observe) = obs {
+        return run_observer(&observe, item.check().as_str(), item.args(), ctx).map_err(|e| {
+            CheckErrorRecord {
+                code: e.code().to_owned(),
+                message: e.to_string(),
+                fix: e.fix(),
+            }
+        });
+    }
+    let Some(cmd) = config.check_command.as_deref() else {
+        return Ok(None);
+    };
+    let args_val = data_map_to_value(item.args());
+    observe_check_command(cmd, item.check().as_str(), &args_val, &config.checkout_dir).map_err(
+        |msg| CheckErrorRecord {
+            code: String::from("CHECK_ERROR"),
+            message: msg,
+            fix: String::from("Fix the configured checks.command observer and retry."),
+        },
+    )
 }
 
 fn bind_unseated_debts(opened: &mut OpenedTrail, config: &HostConfig) -> Result<(), String> {
