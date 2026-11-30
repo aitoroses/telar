@@ -861,6 +861,41 @@ export default {{
         assert_eq!(after["messages"][0]["read"], json!(true));
     }
 
+    fn unknown_seat_refusal(world: &FakeWorld, addr: &str, verb: &[&str]) -> Value {
+        let out = world
+            .seat_cmd(addr, &world.config_dir)
+            .args(verb)
+            .assert()
+            .code(1)
+            .get_output()
+            .stderr
+            .clone();
+        let refusal: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(refusal["code"], json!("UNKNOWN_SEAT"), "{refusal}");
+        assert!(refusal["fix"].as_str().unwrap().contains("TELAR_SEAT"));
+        refusal
+    }
+
+    #[test]
+    fn seat_verbs_refuse_an_unknown_seat_with_a_code_and_a_fix() {
+        let world = FakeWorld::new("host-unknown-seat");
+        for verb in [
+            &["show"][..],
+            &["read", "f-000001"],
+            &["answer", "c-000001"],
+        ] {
+            let refusal = unknown_seat_refusal(&world, "gated/s-000001", verb);
+            assert!(refusal["message"].as_str().unwrap().contains("no trail"));
+            assert!(refusal["fix"].as_str().unwrap().contains("telar host"));
+        }
+
+        let bb_bin = write_fake_bb(&world);
+        write_gated_setup(&world, &bb_bin, "approved", HookFill::Present);
+        drop(world.host_once());
+        let refusal = unknown_seat_refusal(&world, "gated/s-000099", &["show"]);
+        assert_eq!(refusal["message"], json!("the trail has no seat s-000099"));
+    }
+
     fn extract_backtick_commands(prompt: &str) -> Vec<String> {
         prompt
             .split('`')

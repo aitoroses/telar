@@ -4,6 +4,7 @@ use super::draft::{
 };
 use super::home::{CliEnv, InstallationHome};
 use super::plugins::{PluginArgParser, PluginSpec};
+use super::refusal::{cli_refusal, render_refusal};
 use super::{Streams, req_flag_val};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -112,7 +113,7 @@ pub(super) fn cmd_show<O: Write, E: Write>(
         resolved.seat.as_ref(),
         resolved.home.as_ref(),
     ) {
-        (None, Some(_), Some(home)) => open_seat_trail(home, mode),
+        (None, Some(seat), Some(home)) => open_seat_trail(home, seat.as_str(), mode),
         _ => open_trail(&resolved.trail, mode, &args.plugins),
     };
     let mut opened = match opened {
@@ -434,7 +435,13 @@ fn message_value(msg: &SeatMessage) -> Value {
 }
 
 fn seat_view(engine: &TrailEngine, seat_id: &SeatId) -> Result<Value, String> {
-    let unknown = || format!("UNKNOWN_SEAT: {seat_id}");
+    let unknown = || {
+        render_refusal(&cli_refusal(
+            "UNKNOWN_SEAT",
+            format!("the trail has no seat {seat_id}"),
+            "Use the TELAR_SEAT the host gave this seat.",
+        ))
+    };
     let seat = engine.seats().get(seat_id).ok_or_else(unknown)?;
     let view = engine.seat_view(seat_id).ok_or_else(unknown)?;
     let brief = engine.seat_brief(seat_id).ok_or_else(unknown)?;

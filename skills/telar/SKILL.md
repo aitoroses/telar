@@ -118,7 +118,7 @@ A refusal exits 1 and prints `<CODE>: <detail>` on stderr. Field problems are th
 | `INVALID_DRAFT` | The draft file is not a valid `telar.draft/1`. | Draft again and edit only `answer`. |
 | `INVALID_VARIANT` | `--variant` names a variant the debt does not allow. | Use one of the debt's `variants`. |
 | `INVALID_SEAT`, `INVALID_CASE`, `INVALID_MESSAGE` | An id is malformed. | Copy the id from `show`. |
-| `UNKNOWN_SEAT` | No seat has that id. | Check your seat id. |
+| `UNKNOWN_SEAT` | No seat has that id, or its installation has no trail on this machine. | Use the `TELAR_SEAT` the host gave you. |
 | `UNKNOWN_MESSAGE` | The message was never sent to your seat. | Read only messages your view lists. |
 | `MESSAGE_NOT_DELIVERED` | The message was withheld from your seat. | Nothing to read. Wait for a redelivery. |
 | `WRONG_ROLE`, `WRONG_SEAT_LABEL`, `SEAT_NOT_ELIGIBLE`, `SEAT_CLOSED` | This seat cannot answer here. | Stop and tell the host. |

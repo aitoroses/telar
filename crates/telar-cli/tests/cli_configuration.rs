@@ -236,8 +236,8 @@ export default cfg;
                 .as_str()
                 .unwrap();
             assert!(
-                Path::new(mapped).is_file(),
-                "missing cached SDK file {mapped}"
+                mapped.starts_with("./.telar/types/") && dir.join(mapped).is_file(),
+                "{mapped} is not a project-relative SDK file"
             );
         }
 

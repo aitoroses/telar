@@ -7,8 +7,8 @@ use super::js_transport::JsTransport;
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::GitHubRelease;
 use super::sdk::{
-    PathMapping, add_sdk_types, is_sdk_module_key, is_sdk_specifier, materialize_sdk_types,
-    sdk_js_modules,
+    PathMapping, TYPES_DIR, add_sdk_types, is_sdk_module_key, is_sdk_specifier,
+    materialize_sdk_types, sdk_js_modules,
 };
 use super::typescript::{TS_CONFIG, check_types, strip_types};
 use super::{
@@ -162,19 +162,19 @@ fn init(source: &str) -> Result<(), ConfigFailure> {
     let config = format!(
         "import {{ {name} as installation }} from {specifier};\n\nexport default installation.config({{ name: {name} }});\n"
     );
-    let mut path_mappings = materialize_sdk_types()?;
+    let mut path_mappings = materialize_sdk_types(&files)?;
     if let Some(release) = GitHubRelease::parse(source)? {
-        let (_, decl_path) = release.declarations()?;
+        let (types, _) = release.declarations()?;
+        let target = format!("{TYPES_DIR}/{}.d.mts", sha256_hex(source));
+        files
+            .write_string(&target, &types)
+            .map_err(|err| err.to_string())?;
         path_mappings.push(PathMapping {
             specifier: source.to_owned(),
-            target: decl_path.display().to_string(),
+            target: format!("./{target}"),
         });
     }
-    let ts_config = if path_mappings.is_empty() {
-        TS_CONFIG.to_owned()
-    } else {
-        add_types_paths(&path_mappings)?
-    };
+    let ts_config = add_types_paths(&path_mappings)?;
     write_if_same(&files, TS_CONFIG_PATH, &ts_config)?;
     write_if_same(&files, LOCK, &lock)?;
     Ok(write_if_same(&files, &path, &config)?)
