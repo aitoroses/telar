@@ -4,7 +4,7 @@ The trail is the append-only SQLite record of everything that ran in an installa
 
 ## Storage and tables
 
-`telar host` stores each installation's trail at `$XDG_DATA_HOME/telar/<name>/trail.sqlite` (default `~/.local/share/telar/<name>/trail.sqlite`). The database contains two `STRICT` append-only tables guarded by `BEFORE UPDATE` and `BEFORE DELETE` triggers.
+`telar host` stores each installation's trail at `$XDG_DATA_HOME/telar/<name>/trail.sqlite` (default `~/.local/share/telar/<name>/trail.sqlite`). The database contains two `STRICT` append-only tables guarded by `BEFORE UPDATE` and `BEFORE DELETE` triggers. A query also reads the engine's read model (`cases`, `debts`, `clock`), which is computed from the trail and not stored in it: see [Queries](queries.md#the-read-model).
 
 ### `spec_artifacts`
 
@@ -79,7 +79,7 @@ A `seat-bound` fact carries two optional maps of string keys to string values:
 | Field | Written by | Meaning |
 | --- | --- | --- |
 | `labels` | the binding | Authority. Each key and value must be one the role declares in `seatLabels`, and an answer need can require one ([ADR 0029](../adr/0029-a-seat-label-is-a-source-of-authority.md)). It never changes for a seat. |
-| `holder` | `telar host`, from each runner report's `holder` | Who holds the seat: `runner`, `model`, `effort`, `account`, `runtime`, `thread`, and any other key the runner reports. `telar-core` does not interpret it, and it grants no authority. |
+| `holder` | `telar host`, from each runner report's `holder` and `ref` | Who holds the seat: `runner`, `model`, `effort`, `account`, `runtime`, `thread`, and any other key the runner reports. `ref` is reserved: the host writes the report's `ref` there, and removes it when the runner ends the thread, so the trail is the one home of each seat's runner ref. A report whose `holder` carries `ref` is refused. `telar-core` does not interpret the holder, and it grants no authority. |
 
 The holder changes as the runner reports it. A change is a new `seat-bound` fact for the same `seat_id`, with the same `role`, `binding` and `labels` and a different `holder`. The host merges each report into the holder on the trail: a key the report omits keeps its last value, and a report that changes nothing writes nothing.
 

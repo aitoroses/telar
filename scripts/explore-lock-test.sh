@@ -3,9 +3,11 @@ set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+holders=()
+trap 'kill ${holders[@]+"${holders[@]}"} 2>/dev/null || true; rm -rf "$work"' EXIT
 lock="$work/telar-explore.lock"
-run() { TELAR_EXPLORE_LOCK="$lock" TELAR_EXPLORE_SLOTS=2 "$repo/scripts/explore-lock.sh" "$@"; }
+locked=(env TELAR_EXPLORE_LOCK="$lock" TELAR_EXPLORE_SLOTS=2 "$repo/scripts/explore-lock.sh")
+run() { "${locked[@]}" "$@"; }
 fail() { echo "explore-lock test failed: $1" >&2; [ ! -s "$work/err" ] || cat "$work/err" >&2; exit 1; }
 
 bash -c 'exit 0' &
@@ -20,18 +22,36 @@ out="$(run echo recovered)"
 [ "$out" = "recovered" ] || fail "stale slots: got '$out'"
 [ ! -e "$lock.1" ] && [ ! -e "$lock.2" ] || fail "stale slots: a lock remained"
 
-run sleep 3 &
-first=$!
-run sleep 3 &
-second=$!
-for _ in $(seq 1 30); do
-  [ -f "$lock.1/pid" ] && [ -f "$lock.2/pid" ] && break
+hold() {
+  "${locked[@]}" bash -c 'touch "$1" && until [ -e "$2" ] || [ ! -d "${2%/*}" ]; do sleep 0.1; done' \
+    _ "$work/ready.$1" "$work/go" 2>"$work/hold.$1" &
+  holders+=("$!")
+}
+until_ready() {
+  until [ -e "$work/ready.$1" ]; do
+    [ ! -s "$work/hold.$1" ] || fail "holder $1 waited: $(cat "$work/hold.$1")"
+    kill -0 "${holders[$1 - 1]}" 2>/dev/null || [ -e "$work/ready.$1" ] || fail "holder $1 exited before it held a slot"
+    sleep 0.1
+  done
+}
+hold 1
+hold 2
+until_ready 1
+until_ready 2
+[ -f "$lock.1/pid" ] && [ -f "$lock.2/pid" ] || fail "two holders did not hold both slots at once"
+
+"${locked[@]}" echo proceeded >"$work/out" 2>"$work/err" &
+third=$!
+holders+=("$third")
+wait_lines() { wc -l <"$work/err" | tr -d ' '; }
+until [ "$(wait_lines)" -ge 2 ]; do
+  [ ! -s "$work/out" ] || fail "third holder ran while both slots were held"
+  kill -0 "$third" 2>/dev/null || [ "$(wait_lines)" -ge 2 ] || fail "third holder exited with $(wait_lines) wait lines"
   sleep 0.1
 done
-[ -f "$lock.1/pid" ] && [ -f "$lock.2/pid" ] || { kill "$first" "$second" 2>/dev/null || true; fail "two holders did not hold both slots at once"; }
-
-run echo proceeded >"$work/out" 2>"$work/err"
-wait "$first" "$second"
+touch "$work/go"
+wait "${holders[@]}"
+holders=()
 
 [ "$(cat "$work/out")" = "proceeded" ] || fail "third holder: unexpected stdout"
 lines="$(wc -l <"$work/err" | tr -d ' ')"

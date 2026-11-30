@@ -1,3 +1,5 @@
 mod lib;
 
-pub use self::lib::{SelectError, SelectedRow, SqliteTrailStore};
+pub use self::lib::{
+    FillReadModel, ReadTable, SelectError, SelectedRow, SqliteTrailStore, TableRows, ViewFilter,
+};

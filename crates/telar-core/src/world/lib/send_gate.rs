@@ -1,3 +1,4 @@
+use crate::case::ReadScope;
 use crate::protocol::{
     CaseId, FactId, MessageKindName, NonEmptyString, ProtocolName, RoleName, SchemaName, StepName,
 };
@@ -231,5 +232,6 @@ impl SendVerdict {
 }
 
 pub trait SendGate {
-    fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError>;
+    fn decide(&mut self, input: &SendInput, read: &ReadScope<'_>)
+    -> Result<SendVerdict, GateError>;
 }
