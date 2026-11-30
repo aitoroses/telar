@@ -1,4 +1,4 @@
-import { resolveGuide, type Guide, type GuideInput } from "./guide.js";
+import type { Guide } from "./guide.js";
 import type { Audience, JsonValue, NonEmpty, SchemaAnnotations, TypeSchema } from "./types.js";
 
 declare const brandSymbol: unique symbol;
@@ -17,7 +17,7 @@ export interface AnnotationsInput {
   readonly description?: string | undefined;
   readonly examples?: readonly JsonValue[] | undefined;
   readonly audience?: Audience | undefined;
-  readonly guide?: GuideInput | undefined;
+  readonly guide?: Guide | undefined;
 }
 
 export interface StringOpts<B extends string = never> extends AnnotationsInput {
@@ -49,7 +49,7 @@ export interface StructOpts extends AnnotationsInput {
 }
 
 export interface StructGuideOpts<F extends FieldSchemaMap> extends Omit<StructOpts, "guide"> {
-  readonly guide?: GuideInput | ((fields: FieldHandlesOf<F>) => Guide) | undefined;
+  readonly guide?: Guide | ((fields: FieldHandlesOf<F>) => Guide) | undefined;
 }
 
 export interface TaggedOpts extends StructOpts {
@@ -61,7 +61,7 @@ export interface TaggedGuideOpts<
   TagKey extends string = "_tag",
 > extends Omit<TaggedOpts, "guide" | "tag"> {
   readonly tag?: TagKey | undefined;
-  readonly guide?: GuideInput | ((fields: FieldHandlesOf<F>) => Guide) | undefined;
+  readonly guide?: Guide | ((fields: FieldHandlesOf<F>) => Guide) | undefined;
 }
 
 export interface UnionOpts extends AnnotationsInput {
@@ -285,7 +285,7 @@ function pickAnnotations(opts?: AnnotationsInput): SchemaAnnotations {
     ...(opts.description !== undefined ? { description: opts.description } : {}),
     ...(opts.examples !== undefined ? { examples: opts.examples } : {}),
     ...(opts.audience !== undefined ? { audience: opts.audience } : {}),
-    ...(opts.guide !== undefined ? { guide: resolveGuide(opts.guide) } : {}),
+    ...(opts.guide !== undefined ? { guide: opts.guide.template } : {}),
   };
 }
 
@@ -312,19 +312,27 @@ function isAnyTypeDef(value: FieldSchemaMap | AnyTypeDef): value is AnyTypeDef {
   return "kind" in value && (value.kind === "type" || value.kind === "contract");
 }
 
+function makeStructTypeFromAnnotations<F extends FieldSchemaMap>(
+  fields: F,
+  annotations: SchemaAnnotations,
+  validator?: string,
+): StructType<F> {
+  const node: SchemaNode = {
+    tag: "struct",
+    fields,
+    ...(validator !== undefined ? { validator } : {}),
+    annotations,
+  };
+  return Object.freeze({ kind: "type", shapeKind: "struct", fields, node });
+}
+
 function makeStructType<F extends FieldSchemaMap>(
   fields: F,
   opts?: StructGuideOpts<F>,
 ): StructType<F> {
   const resolvedOpts = resolveStructOpts(fields, opts);
   const annotations = pickAnnotations(resolvedOpts);
-  const node: SchemaNode = {
-    tag: "struct",
-    fields,
-    ...(resolvedOpts?.validator !== undefined ? { validator: resolvedOpts.validator } : {}),
-    annotations,
-  };
-  return Object.freeze({ kind: "type", shapeKind: "struct", fields, node });
+  return makeStructTypeFromAnnotations(fields, annotations, resolvedOpts?.validator);
 }
 
 function makeFieldHandles<F extends FieldSchemaMap>(fields: F): FieldHandlesOf<F>;
@@ -399,10 +407,7 @@ function unwrapUnionMember(member: UnionMemberInput): {
     const node = target.node;
     const validator = node.tag === "tagged" ? node.validator : undefined;
     const annotations = node.tag === "tagged" ? node.annotations : {};
-    const stripped = makeStructType(target.fields, {
-      ...annotations,
-      ...(validator !== undefined ? { validator } : {}),
-    });
+    const stripped = makeStructTypeFromAnnotations(target.fields, annotations, validator);
     return { tagKey: target.tagKey, entries: [[target.tagValue, stripped]] };
   }
   return {

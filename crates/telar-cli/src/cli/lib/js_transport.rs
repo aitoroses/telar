@@ -1,3 +1,4 @@
+use super::sdk::sdk_js_modules;
 use std::sync::Mutex;
 use telar_js::plugin::{JsError, JsPlugin, Limits, VerifiedModule};
 use telar_powers::process::{CallDeadline, ProcessError};
@@ -21,8 +22,11 @@ impl JsTransport {
                 message,
             })
         };
-        let mut plugin = JsPlugin::load(module, Limits::standard(), move || deadline.is_expired())
-            .map_err(startup_error)?;
+        let sdk = sdk_js_modules().map_err(|message| PluginError::BadDeclare { message })?;
+        let mut plugin = JsPlugin::load_with_modules(module, sdk, Limits::standard(), move || {
+            deadline.is_expired()
+        })
+        .map_err(startup_error)?;
         let declaration = decode_wire_frame(&plugin.declare_line().map_err(startup_error)?)?;
         Ok(Self {
             plugin,

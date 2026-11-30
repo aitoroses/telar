@@ -13,6 +13,7 @@ mod lock_schema;
 mod plugins;
 mod refusal;
 mod release;
+mod sdk;
 mod show;
 mod typescript;
 

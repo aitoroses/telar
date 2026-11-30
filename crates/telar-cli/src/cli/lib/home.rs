@@ -2,6 +2,7 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::env;
 use std::path::{Path, PathBuf};
+use telar_core::protocol::{ExactJson, parse_exact_json};
 use telar_core::world::{GrantIssuer, PowerKind};
 use telar_powers::files::FilesPower;
 use telar_std::host::{NudgePhase, SeatAddress, TELAR_SEAT_ENV, ToldRecord};
@@ -115,6 +116,27 @@ impl InstallationHome {
         config_files
             .write_string("host.json", &text)
             .map_err(|e| format!("HOME_ERROR: {e}"))
+    }
+
+    pub(super) fn read_config_dir(&self) -> Result<Option<PathBuf>, String> {
+        let config_files = files_for_dir(&self.config_dir)?;
+        if !config_files
+            .exists("host.json")
+            .map_err(|e| format!("HOME_ERROR: {e}"))?
+        {
+            return Ok(None);
+        }
+        let raw = config_files
+            .read_to_string("host.json")
+            .map_err(|e| format!("HOME_ERROR: {e}"))?;
+        let parsed =
+            parse_exact_json(&raw).map_err(|e| format!("HOME_ERROR: invalid host.json: {e}"))?;
+        let dir = parsed
+            .get("configDir")
+            .and_then(ExactJson::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| String::from("HOME_ERROR: host.json missing configDir"))?;
+        Ok(Some(PathBuf::from(dir)))
     }
 
     pub(super) fn data_files(&self) -> Result<FilesPower, String> {
