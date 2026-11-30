@@ -4,6 +4,8 @@
 
 Accepted. 2026-11-30, the User's decision W68. Extends [ADR 0022](0022-authority-comes-from-the-seat-never-from-the-payload.md) and keeps [ADR 0033](0033-a-blind-view-admits-only-a-seat-bound-to-that-case.md).
 
+Built: keys and eligibility (#225). Next: `roster.bindings` and admission (PR 2), `scope` removed from cases (PR 3), adopt re-admission (PR 4).
+
 ## Context
 
 A seat was bound to one case, to every case, or to a `scope`. A `scope` is one string per case, set when the case opens or copied from a data field into a child. One string cannot serve two partitions. For example, a lead per project and an architect per area both need the same outcome case, but with different keys.

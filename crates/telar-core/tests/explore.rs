@@ -1392,31 +1392,41 @@ mod tests {
 
     fn keyed_mismatch(
         w: &World,
-        (seat_id, seat): (&SeatId, &SeatRecord),
+        (seat, shown): (&SeatRecord, &[OpenDebt]),
         case_id: &CaseId,
+        owed: &[OpenDebt],
     ) -> bool {
         let admits = key_admits(w, seat.binding(), case_id) && !blind_for(w, case_id, seat.role());
-        let shown = w.eng.seat_debts(seat_id);
-        let owed = w.eng.debts(case_id).into_iter();
-        let mut owed = owed.filter(|d| *d.subject() == State && d.role() == seat.role());
+        let mut owed = owed
+            .iter()
+            .filter(|d| *d.subject() == State && d.role() == seat.role());
         owed.any(|d| {
             let payable = admits && d.seat_label().is_none_or(|l| seat.holds(l));
-            shown.contains(&d) != payable
+            shown.contains(d) != payable
         })
     }
 
     fn check_keyed(w: &World, path: &[Op]) {
-        let keyed = w.eng.seats().iter().filter(|(_, seat)| {
-            let keyed = matches!(
-                seat.binding(),
-                SeatKey::Field { .. } | SeatKey::Ancestor { .. }
-            );
-            keyed && seat.as_active().is_some()
-        });
-        for seat in keyed {
-            let cases = w.eng.snapshots().into_keys();
-            if let Some(case_id) = cases.into_iter().find(|c| keyed_mismatch(w, seat, c)) {
-                let d = format!("{} owes against its key on {case_id}", seat.0);
+        let keyed: Vec<_> = w
+            .eng
+            .seats()
+            .iter()
+            .filter(|(_, seat)| {
+                let keyed = matches!(
+                    seat.binding(),
+                    SeatKey::Field { .. } | SeatKey::Ancestor { .. }
+                );
+                keyed && seat.as_active().is_some()
+            })
+            .map(|(id, seat)| (id, seat, w.eng.seat_debts(id)))
+            .collect();
+        for case_id in w.eng.snapshots().keys() {
+            let owed = w.eng.debts(case_id);
+            let wrong = keyed
+                .iter()
+                .find(|(_, seat, shown)| keyed_mismatch(w, (seat, shown), case_id, &owed));
+            if let Some((seat_id, _, _)) = wrong {
+                let d = format!("{seat_id} owes against its key on {case_id}");
                 violated("a keyed seat owes exactly under its key", &d, path);
             }
         }

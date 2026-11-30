@@ -6,7 +6,7 @@ description: Exhaustively checks telar-core's engine promises (live and replay a
 # telar-core formal checks
 
 Three checks run the real code, not a model of it:
-- `crates/telar-core/tests/explore.rs` is a bounded model check of `Engine`. telar-core is pure and synchronous (rule A2), so every interleaving is a sequence of calls. A breadth-first search runs every sequence of calls from a fixed set up to a depth, merges states that look the same, and checks every property after every call, so the first failure is a shortest counterexample. It runs three worlds: the base world of E1–E6 and E8, a smaller ack world for acks, deadlines and receipts (E9–E13, E17) that keeps its state space bounded, and a blind world for E14 and E18.
+- `crates/telar-core/tests/explore.rs` is a bounded model check of `Engine`. telar-core is pure and synchronous (rule A2), so every interleaving is a sequence of calls. A breadth-first search runs every sequence of calls from a fixed set up to a depth, merges states that look the same, and checks every property after every call, so the first failure is a shortest counterexample. It runs three worlds: the base world of E1–E6 and E8, a smaller ack world for acks, deadlines and receipts (E9–E13, E17) that keeps its state space bounded, and a blind world for E14 and E18. E20 runs in every world.
 - `crates/telar-core/tests/explore_decisions.rs` runs every input of two small computed-check specs live, forges each trail live writes (another open value, a flipped plugin answer, a dropped check, a swapped step) and replays every forgery.
 - `crates/telar-core/tests/number_rule.rs` is a proptest of the exact-JSON reader. It compares the reader against an oracle written independently from Rust's float parsing and formatting. The seed is fixed, so every run checks the same 4,096 cases per property.
 
@@ -43,8 +43,8 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 ## Run it
 
 - `just test` runs both explorer worlds to depth 3 and the number properties, in under 2 s.
-- `just formal` runs everything, with the explorer at depth 6 in release mode. The base world is 20,743 states, in about 14 s on 10 cores when run alone. The ack world, with `Send` and `Bind`, runs in about 5 s when run alone, plus two or three forged replays for each re-staged batch (E13). The blind world runs to depth 6 in about 7 s. E15's forged replays add about 2.5 s to each of the ack and blind worlds. All three run together in about 20 s.
-- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes over 10 minutes for 38 patches.
+- `just formal` runs everything, with the explorer at depth 6 in release mode. The base world is 20,743 states, in about 14 s on 10 cores when run alone, and in 120 to 170 s on the shared Mac under the explore lock with `TELAR_EXPLORE_WORKERS=4`. The ack world, with `Send` and `Bind`, runs in about 5 s when run alone, plus two or three forged replays for each re-staged batch (E13). The blind world runs to depth 6 in about 7 s. E15's forged replays add about 2.5 s to each of the ack and blind worlds. All three run together in about 20 s.
+- `just formal-mutants` applies each patch in `mutants/`, runs `just formal`'s tests, and reverts the patch. It exits non-zero if any seeded bug is missed. It takes over 10 minutes for 42 patches.
 
 Run `just formal` on every change to the covered files, and `just formal-mutants` after you change a check or when a patch stops applying.
 
