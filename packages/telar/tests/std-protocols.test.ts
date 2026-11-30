@@ -1,0 +1,330 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  ack,
+  compile,
+  contract,
+  defineClass,
+  fields,
+  guide,
+  installation,
+  message,
+  protocol,
+  protocolRef,
+  role,
+  step,
+  t,
+  type AnyTypeDef,
+  type FieldSchemaMap,
+  type JsonObject,
+  type NonEmpty,
+  type TypeSchema,
+} from "../src/spec.js";
+import {
+  HOUR_MS,
+  choiceKind,
+  compileJudgmentFragment,
+  customKind,
+  defaultMissPolicy,
+  judgmentOverrideProtocol,
+  judgmentProtocol,
+  ladder,
+  missedAckProtocol,
+  planProtocol,
+  readingProtocol,
+  stdBrief,
+  verdictContract,
+  withRungLabels,
+} from "../src/std.js";
+import { REPO_ROOT, admitWithTelar } from "./telar-bin.js";
+
+function canonicalize(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalize).join(",")}]`;
+  }
+  const entries = Object.entries(value)
+    .filter(([, v]) => v !== undefined)
+    .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalize(v)}`).join(",")}}`;
+}
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function fromWireSchema(wire: TypeSchema): AnyTypeDef {
+  switch (wire.kind) {
+    case "string":
+      return t.string({
+        nonEmpty: wire.nonEmpty,
+        maxLength: wire.maxLength,
+        brand: wire.brand,
+        validator: wire.validator,
+        description: wire.description,
+        examples: wire.examples,
+        audience: wire.audience,
+      });
+    case "number":
+      return t.number({
+        integer: wire.integer,
+        min: wire.min,
+        max: wire.max,
+        exclusiveMin: wire.exclusiveMin,
+        exclusiveMax: wire.exclusiveMax,
+        brand: wire.brand,
+        description: wire.description,
+        examples: wire.examples,
+        audience: wire.audience,
+      });
+    case "boolean":
+      return t.boolean({ brand: wire.brand });
+    case "literal":
+      return t.literal(wire.value);
+    case "enum":
+      return t.enum(wire.values);
+    case "array":
+      return t.array(fromWireSchema(wire.item), { nonEmpty: wire.nonEmpty });
+    case "struct": {
+      const f: Record<string, AnyTypeDef | ReturnType<typeof t.optional>> = {};
+      for (const [k, decl] of Object.entries(wire.fields)) {
+        const inner = fromWireSchema(decl.schema);
+        f[k] = decl.optional === true ? t.optional(inner) : inner;
+      }
+      return t.struct(f, { validator: wire.validator });
+    }
+    case "ref":
+      return t.ref(wire.schema);
+    case "union": {
+      const variants: Record<string, FieldSchemaMap> = {};
+      for (const [k, v] of Object.entries(wire.variants)) {
+        if (v.kind === "struct") {
+          const innerFields: Record<string, AnyTypeDef | ReturnType<typeof t.optional>> = {};
+          for (const [fk, fdecl] of Object.entries(v.fields)) {
+            const inner = fromWireSchema(fdecl.schema);
+            innerFields[fk] = fdecl.optional === true ? t.optional(inner) : inner;
+          }
+          variants[k] = innerFields;
+        }
+      }
+      return t.union(variants, { tag: wire.tag });
+    }
+    default: {
+      const neverWire: never = wire;
+      throw new Error(`Unsupported schema: ${String(neverWire)}`);
+    }
+  }
+}
+
+interface VectorFixture {
+  readonly name: string;
+  readonly runsInTelar: boolean;
+  readonly input: {
+    readonly question: string;
+    readonly input: TypeSchema;
+    readonly rationale: TypeSchema;
+    readonly kind:
+      | {
+          readonly choice: {
+            readonly options: NonEmpty<string>;
+            readonly evidenceRequired?: boolean;
+          };
+        }
+      | {
+          readonly custom: {
+            readonly fields: Readonly<
+              Record<string, { readonly schema: TypeSchema; readonly optional?: true }>
+            >;
+            readonly outcomes: NonEmpty<string>;
+            readonly record: readonly string[];
+          };
+        };
+    readonly policy: {
+      readonly evaluator: string;
+      readonly params: JsonObject;
+      readonly paramsSchema: TypeSchema;
+    };
+    readonly rungs: NonEmpty<{ readonly role: string; readonly label: string }>;
+  };
+  readonly protocolJcs: string;
+  readonly protocolHash: string;
+}
+
+describe("telar/std judgment vector parity", () => {
+  const raw: unknown = JSON.parse(
+    readFileSync(
+      join(REPO_ROOT, "docs", "design", "examples", "std-judgment-vectors.json"),
+      "utf8",
+    ),
+  );
+  const vectors: readonly VectorFixture[] =
+    typeof raw === "object" && raw !== null && "vectors" in raw && Array.isArray(raw.vectors)
+      ? (raw.vectors as readonly VectorFixture[])
+      : [];
+
+  it("matches every std-judgment-vectors.json fixture byte-for-byte and SHA-256 hash", () => {
+    expect(vectors.length).toBe(3);
+    for (const vec of vectors) {
+      const roleCache = new Map<string, ReturnType<typeof role>>();
+      const getRole = (name: string) => {
+        const existing = roleCache.get(name);
+        if (existing !== undefined) return existing;
+        const created = role(name, { view: "all" });
+        roleCache.set(name, created);
+        return created;
+      };
+
+      const [r0, ...rRest] = vec.input.rungs;
+      const rungs: NonEmpty<{ readonly role: ReturnType<typeof role>; readonly label: string }> = [
+        { role: getRole(r0.role), label: r0.label },
+        ...rRest.map((r) => ({ role: getRole(r.role), label: r.label })),
+      ];
+
+      const kind =
+        "choice" in vec.input.kind
+          ? choiceKind({
+              options: vec.input.kind.choice.options,
+              evidenceRequired: vec.input.kind.choice.evidenceRequired,
+            })
+          : customKind({
+              fields: Object.fromEntries(
+                Object.entries(vec.input.kind.custom.fields).map(([k, v]) => {
+                  const inner = fromWireSchema(v.schema);
+                  return [k, v.optional === true ? t.optional(inner) : inner];
+                }),
+              ),
+              outcomes: vec.input.kind.custom.outcomes,
+              record: vec.input.kind.custom.record,
+            });
+
+      const fragment = compileJudgmentFragment({
+        question: vec.input.question,
+        input: fromWireSchema(vec.input.input),
+        kind,
+        rungs,
+        policy: {
+          evaluator: vec.input.policy.evaluator,
+          params: vec.input.policy.params,
+          paramsSchema: fromWireSchema(vec.input.policy.paramsSchema),
+        },
+      });
+
+      const jcs = canonicalize(fragment);
+      expect(jcs, `JCS mismatch on ${vec.name}`).toBe(vec.protocolJcs);
+      expect(sha256Hex(jcs), `SHA-256 mismatch on ${vec.name}`).toBe(vec.protocolHash);
+    }
+  });
+});
+
+describe("telar/std protocols (judgment + override, brief, ack, reading, plan)", () => {
+  it("builds a complete installation using telar/std and admits it through the real telar binary", () => {
+    const user = role("user", { view: "all" });
+    const lead = role("lead", { view: "lineage" });
+    const reviewer = withRungLabels(role("reviewer", { view: "blind" }), ["cheap"]);
+    const architect = withRungLabels(role("architect", { view: "all" }), ["strong"]);
+    const verifier = role("verifier", { view: "blind" });
+    const gov = defineClass("gov", { authorized: [user] });
+
+    const clarityLadder = ladder([{ role: reviewer, label: "cheap", threshold: 0.9 }], {
+      role: architect,
+      label: "strong",
+    });
+
+    const clarity = judgmentProtocol({
+      question: "clarity",
+      input: stdBrief,
+      kind: choiceKind({ options: ["yes", "missing"], annotated: true }),
+      ...clarityLadder,
+    });
+
+    const clarityOverride = judgmentOverrideProtocol({
+      question: "clarity",
+      outcomes: clarity.outcomes,
+      rungs: clarityLadder.rungs,
+    });
+    expect(clarityOverride).toBeDefined();
+    if (clarityOverride === undefined) return;
+
+    const missedAck = missedAckProtocol({ responsible: lead });
+    const askBriefPayload = contract("ask-brief-payload", { brief: stdBrief });
+    const missRef = protocolRef("missed-ack");
+    const askBrief = message("ask-brief", {
+      payload: askBriefPayload,
+      template: (p) => guide`${p.brief}`,
+      ack: ack.read({ within: 4 * HOUR_MS, onMiss: defaultMissPolicy(missRef, lead) }),
+    });
+
+    const readingVerdict = verdictContract("reading-verdict", ["Ready", "Reopen"], {
+      summary: t.string({ nonEmpty: true }),
+    });
+    const readingData = fields({
+      reader: t.string({ nonEmpty: true }),
+      head: t.string({ nonEmpty: true }),
+      summary: t.optional(t.string({ nonEmpty: true })),
+    });
+    const reading = readingProtocol({
+      name: "reading",
+      data: readingData,
+      finalStates: ["ready", "reopen"],
+      readerField: readingData.reader,
+      readers: [
+        {
+          role: architect,
+          answerShape: readingVerdict,
+          recordFields: [readingData.summary],
+          verdictToState: { Ready: "ready", Reopen: "reopen" },
+        },
+        {
+          role: verifier,
+          answerShape: readingVerdict,
+          recordFields: [readingData.summary],
+          verdictToState: { Ready: "ready", Reopen: "reopen" },
+        },
+      ],
+    });
+
+    const ticketData = fields({ title: t.string({ nonEmpty: true }) });
+    const ticket = protocol("ticket", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      data: ticketData,
+      steps: [step("complete", { from: "open", to: "done" })],
+    });
+    const plan = planProtocol({
+      name: "plan",
+      planner: lead,
+      itemProtocol: ticket,
+    });
+
+    const spec = compile(
+      installation({
+        name: "std-suite",
+        governedBy: gov,
+        roles: [user, lead, reviewer, architect, verifier],
+        classes: [gov],
+        root: plan,
+        protocols: [plan, ticket, clarity.protocol, clarityOverride, missedAck, reading],
+        messages: [askBrief],
+        roster: { seating: {}, caps: {}, grants: {} },
+      }),
+    );
+
+    expect(spec.protocols["clarity"]?.final).toEqual(["settled-yes", "settled-missing"]);
+    expect(spec.protocols["clarity-override"]?.predecessorProtocol).toBe("clarity");
+    expect(spec.protocols["reading"]?.roleViews).toEqual({
+      architect: { view: "blind" },
+      verifier: { view: "blind" },
+    });
+    expect(spec.protocols["missed-ack"]?.states).toEqual(["open", "handling", "closed"]);
+    expect(spec.protocols["plan"]?.children).toEqual(["ticket"]);
+    expect(spec.messages["ask-brief"]?.template).toBe("{{brief}}");
+
+    const admitted = admitWithTelar(spec);
+    expect(JSON.parse(admitted.showJson)).toMatchObject({ format: "telar.show/1" });
+  });
+});

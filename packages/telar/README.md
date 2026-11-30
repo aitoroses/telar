@@ -260,18 +260,49 @@ const spec = compile(
 
 ## Porting from guild's old spec compiler
 
-| Old guild construct                                                 | Replacement in `telar/spec`                                      |
-| ------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| `Schema.*` + `lowerEffectSchema` + `refs` map                       | `t.*` + `contract(name, ...)` (auto-collected refs)              |
-| `ProtocolFieldTable` + `compileProtocolFieldTable`                  | `fields({ callerField: ..., managed: engine(...) })`             |
-| `B.stepDecl` / `stp(...)`                                           | `step(name, { from, to, needs, then, bound })`                   |
-| `B.protocolDecl`                                                    | `protocol(name, { states, start, final, data, steps })`          |
-| `B.answerNeed`                                                      | `answer(roleOrRoles, contract, variantsOrOpts)`                  |
-| `B.authNeed` / `B.authFromFieldNeed`                                | `authorize(cls)` / `authorize.fromField(fieldRef, classes)`      |
-| `B.childrenEndedNeed` / `B.childrenEndedInNeed`                     | `childrenEnded(...)` / `childrenEndedIn(proto, state, ...)`      |
-| `setAns` / `setVal` / `record-data`                                 | `set(fieldRef, value)` / `append(fieldRef, item)`                |
-| `openChild(...)` / `open-child`                                     | `openChild(proto, { for, seatScopeFrom?, data })`                |
-| `emit-message`                                                      | `emit(messageKind, { to, payload })`                             |
-| `B.boundRef` + `bounds: { ... }`                                    | `const b = bound("name", ...)` passed to `bound: b`              |
-| `defineMessageKind` + `B.messageDecl` + `B.lowerAckDecl`            | `message(name, { payload, template: (p) => guide\`...\`, ack })` |
-| `defineSpec` + `compileSpec` + `validateSpecAgainstPublishedSchema` | `compile(installation(...))` + `telar` admission                 |
+| Old guild construct                                                 | Replacement in `telar/spec`                                                                                         |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `Schema.*` + `lowerEffectSchema` + `refs` map                       | `t.*` + `contract(name, ...)` (auto-collected refs)                                                                 |
+| `ProtocolFieldTable` + `compileProtocolFieldTable`                  | `fields({ callerField: ..., managed: engine(...) })`                                                                |
+| `B.stepDecl` / `stp(...)`                                           | `step(name, { from, to, needs, then, bound })`                                                                      |
+| `B.protocolDecl`                                                    | `protocol(name, { states, start, final, data, steps })`                                                             |
+| `B.answerNeed`                                                      | `answer(roleOrRoles, contract, variantsOrOpts)`                                                                     |
+| `B.authNeed` / `B.authFromFieldNeed`                                | `authorize(cls)` / `authorize.fromField(fieldRef, classes)`                                                         |
+| `B.childrenEndedNeed` / `B.childrenEndedInNeed`                     | `childrenEnded(...)` / `childrenEndedIn(proto, state, ...)`                                                         |
+| `setAns` / `setVal` / `record-data`                                 | `set(fieldRef, value)` / `append(fieldRef, item)`                                                                   |
+| `openChild(...)` / `open-child`                                     | `openChild(proto, { for, seatScopeFrom?, data })`                                                                   |
+| `emit-message`                                                      | `emit(messageKind, { to, payload })`                                                                                |
+| `B.boundRef` + `bounds: { ... }`                                    | `const b = bound("name", ...)` passed to `bound: b`                                                                 |
+| `defineMessageKind` + `B.messageDecl` + `B.lowerAckDecl`            | `message(name, { payload, template: (p) => guide\`...\`, ack })`                                                    |
+| `defineSpec` + `compileSpec` + `validateSpecAgainstPublishedSchema` | `compile(installation(...))` + `telar` admission                                                                    |
+| `judgment.ts` + `question.ts` + `policy.ts` + `override.ts`         | `telar/std`: `judgmentProtocol`, `choiceKind`, `customKind`, `ladder`, `judgmentOverrideProtocol`, `withRungLabels` |
+| `brief.ts` + `refs.ts`                                              | `telar/std`: `stdBrief`, `typedRef`, `briefOption`, `briefRecommendation`, `personText`, `engineeringText`          |
+| `ack.ts` + `missed-ack.ts`                                          | `telar/std`: `HOUR_MS`, `defaultMissPolicy`, `missedAckAnswer`, `missedAckProtocol`                                 |
+| `compare.ts`                                                        | `telar/std`: `compareNumber`, `compareBool`, `compareString`, `stdCompareChecks`                                    |
+| `reading.ts`                                                        | `telar/std`: `verdictContract`, `readingProtocol`                                                                   |
+
+## `telar/std` (user-land std protocols and shapes)
+
+Built strictly on `telar/spec`'s public API (ADR 0012):
+
+```ts
+import {
+  HOUR_MS,
+  choiceKind,
+  defaultMissPolicy,
+  judgmentOverrideProtocol,
+  judgmentProtocol,
+  ladder,
+  missedAckProtocol,
+  planProtocol,
+  readingProtocol,
+  stdBrief,
+  verdictContract,
+  withRungLabels,
+} from "telar/std";
+```
+
+- **Judgment + override:** `const policy = ladder([{ role: reviewer, label: "cheap", threshold: 0.9 }], { role: architect, label: "strong" }); const j = judgmentProtocol({ question: "clarity", input: stdBrief, kind: choiceKind({ options: ["yes", "missing"] }), ...policy }); const ov = judgmentOverrideProtocol({ question: "clarity", outcomes: j.outcomes, rungs: policy.rungs });`
+- **Brief + ack:** `stdBrief`, `typedRef`, `defaultMissPolicy(missedAck, chiefOfStaff)`, `missedAckProtocol({ responsible: chiefOfStaff })`.
+- **Blind reading + verdict:** `const v = verdictContract("shape-reading", ["Ready", "Reopen"], { summary: nonEmpty }); readingProtocol({ name: "reading", data, finalStates: ["ready", "reopen"], readers: [...] })`.
+- **Plan:** `planProtocol({ name: "plan", planner: lead, itemProtocol: ticket })`.

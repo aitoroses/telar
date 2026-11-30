@@ -1,7 +1,10 @@
+use super::config::load_installation_name_from_cwd;
 use super::draft::{OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, open_trail};
+use super::home::{CliEnv, InstallationHome};
 use super::plugins::{PluginArgParser, PluginSpec};
 use super::{Streams, req_flag_val};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 use telar_core::case::{
     BriefCaseGuide, BriefCaseSummary, BriefCondition, BriefDebt, BriefFileRef, BriefGuideSet,
@@ -17,14 +20,14 @@ use telar_store::sqlite::SqliteTrailStore;
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
 
 pub(super) struct ShowArgs {
-    trail: String,
+    trail: Option<String>,
     request: Request,
     plugins: Vec<PluginSpec>,
 }
 
 enum Request {
     Show(Option<SeatId>),
-    Read(SeatId, FactId),
+    Read(Option<SeatId>, FactId),
 }
 
 #[derive(Clone, Copy)]
@@ -33,8 +36,9 @@ pub(super) enum Verb {
     Read,
 }
 
-const SHOW_USAGE: &str = "usage: telar show --trail <db> [--seat <id>] --json [--plugin ...]";
-const READ_USAGE: &str = "usage: telar read --trail <db> --seat <id> --message <id> [--plugin ...]";
+const SHOW_USAGE: &str = "usage: telar show [--trail <db> [--seat <id>] --json [--plugin ...]]";
+const READ_USAGE: &str =
+    "usage: telar read [<message> | --trail <db> --seat <id> --message <id> [--plugin ...]]";
 
 pub(super) fn parse_show_args(rest: &[String], verb: Verb) -> Result<ShowArgs, String> {
     let (mut trail, mut seat, mut message, mut json) = (None, None, None, false);
@@ -55,6 +59,9 @@ pub(super) fn parse_show_args(rest: &[String], verb: Verb) -> Result<ShowArgs, S
                 message = Some(FactId::new(raw).map_err(|e| format!("INVALID_MESSAGE: {e}"))?);
             }
             (Verb::Show, "--json") => json = true,
+            (Verb::Read, other) if !other.starts_with('-') && message.is_none() => {
+                message = Some(FactId::new(other).map_err(|e| format!("INVALID_MESSAGE: {e}"))?);
+            }
             (_, other) => return Err(format!("unknown argument {other}")),
         }
         if !matches!(arg.as_str(), "--plugin" | "--exec" | "--arg") {
@@ -62,16 +69,20 @@ pub(super) fn parse_show_args(rest: &[String], verb: Verb) -> Result<ShowArgs, S
         }
     }
     let plugins = parser.finish()?;
-    let request = match (verb, seat, message) {
-        (Verb::Show, seat, None) if json => Some(Request::Show(seat)),
-        (Verb::Read, Some(seat), Some(message)) => Some(Request::Read(seat, message)),
+    let request = match (verb, &trail, seat, message) {
+        (Verb::Show, Some(_), seat, None) if json => Some(Request::Show(seat)),
+        (Verb::Show, None, None, None) => Some(Request::Show(None)),
+        (Verb::Read, Some(_), Some(seat), Some(message)) => {
+            Some(Request::Read(Some(seat), message))
+        }
+        (Verb::Read, None, None, Some(message)) => Some(Request::Read(None, message)),
         _ => None,
     };
     let usage = match verb {
         Verb::Show => SHOW_USAGE,
         Verb::Read => READ_USAGE,
     };
-    let (Some(trail), Some(request)) = (trail, request) else {
+    let Some(request) = request else {
         return Err(usage.to_owned());
     };
     Ok(ShowArgs {
@@ -83,20 +94,30 @@ pub(super) fn parse_show_args(rest: &[String], verb: Verb) -> Result<ShowArgs, S
 
 pub(super) fn cmd_show<O: Write, E: Write>(
     args: &ShowArgs,
+    cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
+    let resolved = match resolve_show_context(args, cli_env) {
+        Ok(r) => r,
+        Err(msg) => return fail_err(streams.err, &msg),
+    };
     let mode = match args.request {
         Request::Show(_) => TrailMode::ReadOnly,
         Request::Read(..) => TrailMode::ReadWrite,
     };
-    let mut opened = match open_trail(&args.trail, mode, &args.plugins) {
+    let mut opened = match open_trail(&resolved.trail, mode, &args.plugins) {
         Ok(o) => o,
         Err(msg) => return fail_err(streams.err, &msg),
     };
-    let res = match &args.request {
-        Request::Show(Some(seat_id)) => seat_view(&opened.engine, seat_id).map(|v| v.to_string()),
-        Request::Show(None) => Ok(host_view(&opened.engine).to_string()),
-        Request::Read(seat_id, message) => record_read(&mut opened, seat_id, message),
+    let res = match (&args.request, resolved.seat) {
+        (Request::Show(_), Some(seat_id)) => {
+            seat_view(&opened.engine, &seat_id).map(|v| v.to_string())
+        }
+        (Request::Show(_), None) => {
+            host_view_with_home(&opened.engine, resolved.home.as_ref()).map(|v| v.to_string())
+        }
+        (Request::Read(_, message), Some(seat_id)) => record_read(&mut opened, &seat_id, message),
+        (Request::Read(_, _), None) => Err(String::from("INVALID_SEAT: TELAR_SEAT is not set")),
     };
     close_plugins(&opened.plugins, streams.err)?;
     match res {
@@ -106,6 +127,41 @@ pub(super) fn cmd_show<O: Write, E: Write>(
         }
         Err(msg) => fail_err(streams.err, &msg),
     }
+}
+
+struct ResolvedShow {
+    trail: String,
+    seat: Option<SeatId>,
+    home: Option<InstallationHome>,
+}
+
+fn resolve_show_context(args: &ShowArgs, cli_env: &CliEnv) -> Result<ResolvedShow, String> {
+    if let Some(trail) = &args.trail {
+        let seat = match &args.request {
+            Request::Show(seat) | Request::Read(seat, _) => seat.clone(),
+        };
+        return Ok(ResolvedShow {
+            trail: trail.clone(),
+            seat,
+            home: None,
+        });
+    }
+    if let Some(addr) = cli_env.seat_address()? {
+        let home = InstallationHome::resolve(&addr.installation, cli_env)?;
+        let seat = SeatId::new(&addr.seat).map_err(|e| format!("INVALID_SEAT: {e}"))?;
+        return Ok(ResolvedShow {
+            trail: home.trail_path_str()?,
+            seat: Some(seat),
+            home: Some(home),
+        });
+    }
+    let name = load_installation_name_from_cwd()?;
+    let home = InstallationHome::resolve(&name, cli_env)?;
+    Ok(ResolvedShow {
+        trail: home.trail_path_str()?,
+        seat: None,
+        home: Some(home),
+    })
 }
 
 fn record_read(
@@ -435,6 +491,17 @@ fn uncovered(debt: &OpenDebt, seated: &[OpenDebt]) -> Option<Value> {
     Some(value)
 }
 
+pub(super) fn uncovered_debts(engine: &TrailEngine) -> Vec<OpenDebt> {
+    let seated: Vec<OpenDebt> = active_seats(engine)
+        .flat_map(|sid| engine.seat_debts(sid))
+        .collect();
+    let cases = engine.snapshots().into_keys();
+    let debts = cases.flat_map(|cid| engine.debts(&cid));
+    debts
+        .filter(|debt| uncovered(debt, &seated).is_some())
+        .collect()
+}
+
 fn unseated_debts(engine: &TrailEngine) -> Vec<Value> {
     let seated: Vec<OpenDebt> = active_seats(engine)
         .flat_map(|sid| engine.seat_debts(sid))
@@ -455,19 +522,31 @@ fn unread_seats(engine: &TrailEngine) -> Vec<Value> {
     unread.collect()
 }
 
-fn ended_seats(engine: &TrailEngine) -> Vec<Value> {
+pub(super) fn ended_seat_ids(engine: &TrailEngine) -> Vec<SeatId> {
     let ended = |cid: &CaseId| {
         let phase = engine.snapshot(cid).map(CaseSnapshot::phase);
         matches!(phase, Some(CasePhase::Closed | CasePhase::Cancelled))
     };
-    let seats = active_seats(engine).filter(|sid| {
-        let cases = engine.seat_cases(sid);
-        !cases.is_empty() && cases.iter().all(ended)
-    });
-    seats.map(|sid| json!(sid.as_str())).collect()
+    active_seats(engine)
+        .filter(|sid| {
+            let cases = engine.seat_cases(sid);
+            !cases.is_empty() && cases.iter().all(ended)
+        })
+        .cloned()
+        .collect()
 }
 
-fn host_view(engine: &TrailEngine) -> Value {
+fn ended_seats(engine: &TrailEngine) -> Vec<Value> {
+    ended_seat_ids(engine)
+        .iter()
+        .map(|sid| json!(sid.as_str()))
+        .collect()
+}
+
+pub(super) fn host_view_with_home(
+    engine: &TrailEngine,
+    home: Option<&InstallationHome>,
+) -> Result<Value, String> {
     let checks: Vec<Value> = (engine.awaited_checks().iter())
         .map(|c| json!({"check": c.check().as_str(), "args": data_map_to_value(c.args())}))
         .collect();
@@ -488,7 +567,18 @@ fn host_view(engine: &TrailEngine) -> Value {
             })
         })
         .collect();
-    json!({
+    let active: BTreeSet<String> = active_seats(engine)
+        .map(|sid| sid.as_str().to_owned())
+        .collect();
+    let stuck: Vec<Value> = match home {
+        Some(h) => h
+            .read_stuck_seats(&active)?
+            .into_iter()
+            .map(|r| json!({"seat": r.seat, "thread": r.thread, "digest": r.digest}))
+            .collect(),
+        None => Vec::new(),
+    };
+    Ok(json!({
         "format": "telar.show/1",
         "view": "host",
         "awaitedChecks": checks,
@@ -497,5 +587,6 @@ fn host_view(engine: &TrailEngine) -> Value {
         "openReceipts": receipts,
         "nextDeadline": engine.next_deadline().map(TimestampMs::as_i64),
         "endedSeats": ended_seats(engine),
-    })
+        "stuckSeats": stuck,
+    }))
 }

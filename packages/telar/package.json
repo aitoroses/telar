@@ -12,6 +12,10 @@
     "./spec": {
       "types": "./dist/spec.d.ts",
       "import": "./dist/spec.js"
+    },
+    "./std": {
+      "types": "./dist/std.d.ts",
+      "import": "./dist/std.js"
     }
   },
   "scripts": {
