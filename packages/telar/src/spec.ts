@@ -9,6 +9,7 @@ export {
   type InstallationCallReply,
   type InstallationConfigBase,
   type InstallationTest,
+  type SeatingFor,
   type TrailProof,
 } from "./install.js";
 export {
@@ -22,10 +23,16 @@ export {
 export { guide, type Guide } from "./guide.js";
 export {
   mergeSeating,
+  type DefaultRunnerChoice,
+  type InstalledRunnerChoice,
   type RoleSeating,
+  type RoleSeatingBase,
+  type RunnerChoice,
+  type RunnerOptions,
   type SeatBindingChoice,
   type SeatRunner,
   type Seating,
+  type StdRunnerChoice,
 } from "./seating.js";
 export {
   CLAUDE_CODE_RUNNER_ID,
@@ -35,12 +42,17 @@ export {
   isValidRunnerId,
   validateRunnerOptions,
   type AnyRunner,
+  type ClaudeCodeRunnerId,
+  type ClaudeCodeRunnerOptions,
   type DefineRunnerInput,
   type Runner,
   type RunnerEndInput,
+  type RunnerId,
+  type RunnerIdOf,
   type RunnerLabels,
   type RunnerOptionIssue,
   type RunnerOptionValidation,
+  type RunnerOptionsOf,
   type RunnerPoint,
   type RunnerPollInput,
   type RunnerPowers,

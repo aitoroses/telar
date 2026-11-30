@@ -1,4 +1,14 @@
-export const CLAUDE_CODE_RUNNER_ID = "telar.std/runner/claude-code/1" as const;
+export type RunnerId = `${string}/runner/${string}/${number}`;
+
+export const CLAUDE_CODE_RUNNER_ID: RunnerId & "telar.std/runner/claude-code/1" =
+  "telar.std/runner/claude-code/1";
+
+export type ClaudeCodeRunnerId = typeof CLAUDE_CODE_RUNNER_ID;
+
+export interface ClaudeCodeRunnerOptions {
+  readonly model?: string | undefined;
+  readonly effort?: string | undefined;
+}
 
 export type StandardSchemaIssuePath = readonly (PropertyKey | { readonly key: PropertyKey })[];
 
@@ -98,8 +108,11 @@ export interface RunnerEndInput<Options = Readonly<Record<string, unknown>>> {
   readonly options: Options;
 }
 
-export interface DefineRunnerInput<Options = Readonly<Record<string, unknown>>> {
-  readonly id: string;
+export interface DefineRunnerInput<
+  Id extends RunnerId = RunnerId,
+  Options = Readonly<Record<string, unknown>>,
+> {
+  readonly id: Id;
   readonly options: StandardSchema<Options>;
   readonly wake: (input: RunnerWakeInput<Options>, powers: RunnerPowers) => RunnerReport;
   readonly poll: (input: RunnerPollInput<Options>, powers: RunnerPowers) => RunnerReport;
@@ -118,13 +131,23 @@ export type RunnerOptionValidation<Options> =
   | { readonly ok: false; readonly issues: readonly RunnerOptionIssue[] };
 
 export interface AnyRunner {
-  readonly id: string;
+  readonly id: RunnerId;
   readonly options: StandardSchema;
   readonly admitOptions: (raw: unknown) => RunnerOptionValidation<unknown>;
   readonly dispatch: (point: RunnerPoint, args: unknown, powers: RunnerPowers) => unknown;
 }
 
-export interface Runner<Options = Readonly<Record<string, unknown>>> extends AnyRunner {
+export type RunnerIdOf<R> = R extends { readonly id: infer Id extends RunnerId } ? Id : never;
+
+export type RunnerOptionsOf<R> = R extends { readonly options: StandardSchema<infer O> }
+  ? O
+  : never;
+
+export interface Runner<
+  Id extends RunnerId = RunnerId,
+  Options = Readonly<Record<string, unknown>>,
+> extends AnyRunner {
+  readonly id: Id;
   readonly options: StandardSchema<Options>;
   readonly wake: (input: RunnerWakeInput<Options>, powers: RunnerPowers) => RunnerReport;
   readonly poll: (input: RunnerPollInput<Options>, powers: RunnerPowers) => RunnerReport;
@@ -178,7 +201,7 @@ function readSeatRef(raw: unknown): RunnerSeatRef {
 }
 
 export function validateRunnerOptions<Options>(
-  runner: Pick<DefineRunnerInput<Options>, "id" | "options">,
+  runner: Pick<DefineRunnerInput<RunnerId, Options>, "id" | "options">,
   raw: unknown,
 ): RunnerOptionValidation<Options> {
   const input = raw === undefined ? {} : raw;
@@ -201,7 +224,9 @@ export function validateRunnerOptions<Options>(
   return { ok: true, value: result.value };
 }
 
-export function defineRunner<Options>(input: DefineRunnerInput<Options>): Runner<Options> {
+export function defineRunner<const Id extends RunnerId, Options>(
+  input: DefineRunnerInput<Id, Options>,
+): Runner<Id, Options> {
   if (!isValidRunnerId(input.id)) {
     throw new RunnerError(
       "INVALID_RUNNER",

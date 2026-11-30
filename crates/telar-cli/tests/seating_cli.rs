@@ -134,17 +134,22 @@ export default installation.config({{
 
     #[test]
     fn check_refuses_an_unknown_runner_before_host_runs() {
-        let team = Team::new(r#"roles: { worker: { runner: "codex" as unknown as "bb" } }"#);
+        let team = Team::new(r#"roles: { worker: { runner: "codex" } }"#);
         let out = team.telar().arg("check").assert().code(1);
         let refusal: serde_json::Value =
             serde_json::from_slice(&out.get_output().stderr).unwrap_or(serde_json::Value::Null);
-        assert_eq!(refusal["code"], "INVALID_SEATING", "{refusal}");
+        assert_eq!(refusal["code"], "UNKNOWN_RUNNER", "{refusal}");
         let message = refusal["message"].as_str().unwrap_or_default();
         assert!(
             message.starts_with("seating.roles.worker.runner"),
             "{message}"
         );
         assert!(message.contains("codex"), "{message}");
+        let fix = refusal["fix"].as_str().unwrap_or_default();
+        assert!(
+            fix.contains("telar.std/runner/claude-code/1"),
+            "fix should list known runner ids: {fix}"
+        );
         assert!(
             !team.log().exists(),
             "host never ran, so nothing was spawned"

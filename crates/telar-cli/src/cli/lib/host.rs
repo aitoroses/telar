@@ -9,8 +9,7 @@ use super::home::{CheckErrorRecord, CliEnv, InstallationHome, check_error_key};
 use super::host_actions::execute_pending_actions;
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
-    ActiveSeatInfo, archive_ended_bb_threads, build_seat_work, observe_check_command,
-    run_seat_nudge_pass,
+    ActiveSeatInfo, build_seat_work, end_closed_seats, observe_check_command, run_seat_nudge_pass,
 };
 use super::plugins::InstallationSource;
 use super::refusal::render_refusal;
@@ -161,7 +160,7 @@ fn execute_pass(
     let seats = prepare_pass_state(&trail, config, home, err)?;
     run_seat_nudge_pass(config, home, &seats)?;
     let ended = close_ended_seats(&trail, config, home, err)?;
-    archive_ended_bb_threads(config, &ended)?;
+    end_closed_seats(config, home, &ended)?;
     let opened = open_trail_from(
         &trail,
         TrailMode::ReadOnly,
