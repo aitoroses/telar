@@ -15,6 +15,8 @@ use telar_powers::process::ExitCode;
 const SCHEMA: &str = include_str!("../../../../../docs/design/telar.bundle.v1.schema.json");
 const USAGE: &str = "usage: telar build <module.mjs> <types.d.mts> [--out <dir>]";
 const SDK: &str = "telar/spec, telar/std and telar/scenario";
+const SDK_PACKAGE: &str = "@aitoroses/telar";
+const SDK_MANIFEST: &str = "node_modules/telar/package.json";
 
 pub(super) struct BuildArgs {
     module: String,
@@ -60,6 +62,7 @@ pub(super) fn cmd_build(
 }
 
 fn build(args: &BuildArgs) -> Result<String, Refusal> {
+    installed_sdk()?;
     let module = read_input(&args.module)?;
     let types = read_input(&args.types)?;
     only_sdk_imports(&args.module, &module)?;
@@ -77,6 +80,34 @@ fn build(args: &BuildArgs) -> Result<String, Refusal> {
         .and_then(|()| files.replace_string(&relative, &bundle))
         .map_err(|err| write_refusal(format!("{target}: {err}")))?;
     Ok(target.to_owned())
+}
+
+fn installed_sdk() -> Result<(), Refusal> {
+    let version = env!("CARGO_PKG_VERSION");
+    let refused = |message: String| {
+        cli_refusal(
+            "BUILD_SDK",
+            message,
+            format!("pnpm add -D telar@npm:{SDK_PACKAGE}@{version}"),
+        )
+    };
+    let text = grant_for_path(SDK_MANIFEST)
+        .and_then(|(files, relative)| {
+            files
+                .read_to_string(&relative)
+                .map_err(|err| err.to_string())
+        })
+        .map_err(|err| refused(format!("{SDK_MANIFEST}: {err}")))?;
+    let manifest: Value =
+        serde_json::from_str(&text).map_err(|err| refused(format!("{SDK_MANIFEST}: {err}")))?;
+    let field = |key: &str| manifest.get(key).and_then(Value::as_str).unwrap_or("");
+    let (name, found) = (field("name"), field("version"));
+    if name == SDK_PACKAGE && found == version {
+        return Ok(());
+    }
+    Err(refused(format!(
+        "node_modules/telar is {name}@{found}, but telar {version} builds with {SDK_PACKAGE}@{version}"
+    )))
 }
 
 fn read_input(path: &str) -> Result<String, Refusal> {
