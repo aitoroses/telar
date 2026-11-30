@@ -32,12 +32,16 @@ pub struct TypeAnnotations {
     pub description: Option<NonEmptyString>,
     pub examples: Vec<ExactJson>,
     pub audience: Option<Audience>,
+    pub guide: Option<NonEmptyString>,
 }
 
 impl TypeAnnotations {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.description.is_none() && self.examples.is_empty() && self.audience.is_none()
+        self.description.is_none()
+            && self.examples.is_empty()
+            && self.audience.is_none()
+            && self.guide.is_none()
     }
 }
 
@@ -101,6 +105,7 @@ impl TypeSchema {
                 description: None,
                 examples: Vec::new(),
                 audience: None,
+                guide: None,
             },
         }
     }
@@ -377,17 +382,32 @@ fn extract_annotations(obj: &BTreeMap<String, ExactJson>) -> Result<TypeAnnotati
             _ => Err(String::from("audience must be \"person\" or \"agent\"")),
         })
         .transpose()?;
+    let guide = obj
+        .get("guide")
+        .map(|v| {
+            let s = v
+                .as_str()
+                .ok_or_else(|| String::from("guide must be a string"))?;
+            NonEmptyString::new(s).map_err(|e| e.to_string())
+        })
+        .transpose()?;
     Ok(TypeAnnotations {
         description,
         examples,
         audience,
+        guide,
     })
 }
 
 fn strip_annotations(obj: &BTreeMap<String, ExactJson>) -> ExactJson {
     ExactJson::Object(
         obj.iter()
-            .filter(|(k, _)| !matches!(k.as_str(), "description" | "examples" | "audience"))
+            .filter(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "description" | "examples" | "audience" | "guide"
+                )
+            })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
     )

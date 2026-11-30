@@ -22,8 +22,8 @@ Feedback to agents has two layers, and seat procedure and judgment leave skills.
 ## Consequences
 
 - Seat feedback is versioned with the case and checked at spec admission rather than maintained in parallel prose.
-- Not built yet:
-  - `guide` fields on spec pieces (roles, steps, conditions, classes, contracts) and hole checks during spec admission
-  - `telar show` composing briefs from the closed set of pieces and rendering guides at the case's spec version
-  - refusals attaching the guide of the unmet condition
-- Until those land, existing skills stay as a temporary reference and are deleted once replaced ([ADR 0040](0040-a-change-deletes-what-it-replaces-and-a-second-way-is-a-defect.md)).
+- Built (`2026-11-30`):
+  - `guide` fields on spec pieces (roles, steps, conditions, bounds, checks, actions, classes, contracts) and hole checks during spec admission (`UNKNOWN_REFERENCE` with exact path)
+  - `brief` / `roleBriefs` from the closed set of pieces (`you`, `owes`, `guide`, `asked`, `parentOrder`, `file`, `summary`), composed by `seat_brief` and printed by `telar show` at each case's pinned spec version
+  - refusals returning `{code, message, fix, guide?}` with the guide of the unmet condition or contract
+- Remaining: deleting existing role skills once every installation moves its procedure and judgment into the spec ([ADR 0040](0040-a-change-deletes-what-it-replaces-and-a-second-way-is-a-defect.md)).

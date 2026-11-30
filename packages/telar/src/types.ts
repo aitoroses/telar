@@ -10,11 +10,13 @@ export type Audience = "person" | "agent";
 export type ViewKind = "lineage" | "blind" | "all";
 export type EffortLevel = "low" | "medium" | "high";
 export type RecordMode = "set" | "append";
+export type BriefPiece = "you" | "owes" | "guide" | "asked" | "parentOrder" | "file" | "summary";
 
 export interface SchemaAnnotations {
   readonly description?: string;
   readonly examples?: readonly JsonValue[];
   readonly audience?: Audience;
+  readonly guide?: string;
 }
 
 export interface StructFieldDecl {
@@ -81,6 +83,7 @@ export interface ClassDecl {
   readonly delegatedWhenAway?: readonly DelegationDecl[];
   readonly requires: readonly string[];
   readonly admitsImpossible: boolean;
+  readonly guide?: string;
 }
 
 export interface ViewPolicyDecl {
@@ -92,11 +95,14 @@ export type SeatLabelsDecl = Rec<NonEmpty<string>>;
 
 export interface RoleDecl extends ViewPolicyDecl {
   readonly seatLabels?: SeatLabelsDecl;
+  readonly guide?: string;
+  readonly brief?: readonly BriefPiece[];
 }
 
 export interface CheckDecl {
   readonly input: string;
   readonly evaluator?: string;
+  readonly guide?: string;
 }
 
 export interface ActionDecl {
@@ -106,6 +112,7 @@ export interface ActionDecl {
   readonly revert?: string;
   readonly release?: string;
   readonly reversible?: boolean;
+  readonly guide?: string;
 }
 
 export type MessageFieldName = "id" | "kind" | "toRole" | "case";
@@ -161,20 +168,31 @@ export interface SeatLabelNeedDecl {
 }
 
 export type NeedDecl =
-  | { readonly kind: "check"; readonly check: string; readonly args: Rec<ArgValue> }
-  | { readonly kind: "any"; readonly of: readonly [NeedDecl, NeedDecl, ...NeedDecl[]] }
+  | {
+      readonly kind: "check";
+      readonly check: string;
+      readonly args: Rec<ArgValue>;
+      readonly guide?: string;
+    }
+  | {
+      readonly kind: "any";
+      readonly of: readonly [NeedDecl, NeedDecl, ...NeedDecl[]];
+      readonly guide?: string;
+    }
   | {
       readonly kind: "answer";
       readonly roles: NonEmpty<string>;
       readonly shape: string;
       readonly variants?: NonEmpty<string>;
       readonly seatLabel?: SeatLabelNeedDecl;
+      readonly guide?: string;
     }
-  | { readonly kind: "authorization"; readonly class: string }
+  | { readonly kind: "authorization"; readonly class: string; readonly guide?: string }
   | {
       readonly kind: "authorization";
       readonly classFromCaseField: string;
       readonly allowedClasses: NonEmpty<string>;
+      readonly guide?: string;
     }
   | {
       readonly kind: "children";
@@ -182,6 +200,7 @@ export type NeedDecl =
       readonly condition: "ended";
       readonly where?: ChildFilterDecl;
       readonly allowEmpty: boolean;
+      readonly guide?: string;
     }
   | {
       readonly kind: "children";
@@ -190,13 +209,15 @@ export type NeedDecl =
       readonly state: string;
       readonly where?: ChildFilterDecl;
       readonly allowEmpty: boolean;
+      readonly guide?: string;
     }
   | {
       readonly kind: "message";
       readonly messageKind: string;
       readonly fromRoles: NonEmpty<string>;
+      readonly guide?: string;
     }
-  | { readonly kind: "bound-reached"; readonly step: string };
+  | { readonly kind: "bound-reached"; readonly step: string; readonly guide?: string };
 
 export type EffectDecl =
   | {
@@ -241,6 +262,7 @@ export interface BoundDecl {
   readonly max: number;
   readonly byField?: BoundByFieldDecl;
   readonly onLimit: string;
+  readonly guide?: string;
 }
 
 export interface BoundRefDecl {
@@ -257,6 +279,7 @@ export interface StepDecl {
   readonly then: readonly EffectDecl[];
   readonly bound?: StepBoundDecl;
   readonly optional?: boolean;
+  readonly guide?: string;
 }
 
 export interface FieldByFieldDecl {
@@ -284,6 +307,9 @@ export interface ProtocolDecl {
   readonly predecessorField?: string;
   readonly predecessorProtocol?: string;
   readonly roleViews?: Rec<ViewPolicyDecl>;
+  readonly brief?: readonly BriefPiece[];
+  readonly roleBriefs?: Rec<readonly BriefPiece[]>;
+  readonly guide?: string;
   readonly children: readonly string[];
   readonly bounds?: Rec<BoundDecl>;
   readonly acks?: Rec<SpecAckDecl>;

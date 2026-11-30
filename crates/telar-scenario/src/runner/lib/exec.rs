@@ -90,7 +90,7 @@ impl StepResult {
         } else {
             Vec::new()
         };
-        let fields = if let EngineError::InvalidAnswerShape { problems } = err {
+        let fields = if let EngineError::InvalidAnswerShape { problems, .. } = err {
             problems.iter().cloned().collect()
         } else {
             Vec::new()
