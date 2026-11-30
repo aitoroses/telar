@@ -941,7 +941,7 @@ pub(super) fn awaits_open_case(table: &CaseTable, rec: &CaseRecord, field: &Fiel
         })
 }
 
-pub(super) fn listed_unended_cases(
+pub(super) fn listed_cases(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
     rec: &CaseRecord,
@@ -955,21 +955,20 @@ pub(super) fn listed_unended_cases(
     for step in steps.iter().filter(|step| step.from == rec.snapshot.state) {
         collect_ended_fields(&step.needs, &mut fields);
     }
-    let unmet = fields
-        .into_iter()
-        .filter(|f| !cases_ended_met(table, rec, f));
-    let listed = unmet.filter_map(|field| match rec.snapshot.data.get(field.as_str()) {
-        Some(ExactJson::Array(refs)) => Some(refs.iter()),
-        _ => None,
-    });
+    let listed =
+        fields
+            .into_iter()
+            .filter_map(|field| match rec.snapshot.data.get(field.as_str()) {
+                Some(ExactJson::Array(refs)) => Some(refs.iter()),
+                _ => None,
+            });
     let mut out: Vec<AwaitedCase> = Vec::new();
     for item in listed.flatten() {
         let phase = referenced_case(table, item).map(|case| case.snapshot.phase);
-        let ended = matches!(phase, Some(CasePhase::Closed | CasePhase::Cancelled));
         let id = item
             .as_str()
             .filter(|id| !out.iter().any(|seen| seen.case == *id));
-        if let Some(id) = id.filter(|_| !ended) {
+        if let Some(id) = id {
             out.push(AwaitedCase {
                 case: id.to_owned(),
                 phase,

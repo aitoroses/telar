@@ -602,5 +602,7 @@ mod tests {
         let stalled = case_entry(&show(&home, Some("s-000001")), "c-000002");
         assert_eq!(stalled["state"], json!("queued"));
         assert_eq!(stalled["awaits"], json!([unknown]));
+        let blind = case_entry(&show(&home, Some("s-000002")), "c-000002");
+        assert_eq!(blind["awaits"], json!([hidden_a, unknown]));
     }
 }

@@ -1,5 +1,5 @@
 use super::queries::{compute_case_debts, compute_table_seat_view};
-use super::steps::listed_unended_cases;
+use super::steps::listed_cases;
 use super::{CasePhase, CaseRecord, CaseSnapshot, CaseTable, OpenDebt};
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ProtocolName, RoleName, StateName, ViewKind, ViewPolicy,
@@ -224,10 +224,19 @@ fn awaits_in_view(
     let seen = |listed: &str| CaseId::new(listed).is_ok_and(|id| visible.contains(&id));
     let entry = |id: &CaseId| {
         let rec = table.cases.get(id)?;
-        let listed = listed_unended_cases(artifacts, table, rec);
-        let awaited = listed.into_iter().map(|awaited| AwaitedCase {
-            phase: awaited.phase.filter(|_| seen(&awaited.case)),
-            ..awaited
+        let listed = listed_cases(artifacts, table, rec);
+        let awaited = listed.into_iter().filter_map(|awaited| {
+            let ended = matches!(
+                awaited.phase,
+                Some(CasePhase::Closed | CasePhase::Cancelled)
+            );
+            if !seen(&awaited.case) {
+                return Some(AwaitedCase {
+                    phase: None,
+                    ..awaited
+                });
+            }
+            (!ended).then_some(awaited)
         });
         let awaited: Vec<AwaitedCase> = awaited.collect();
         (!awaited.is_empty()).then(|| (id.clone(), awaited))

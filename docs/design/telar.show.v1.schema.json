@@ -71,7 +71,7 @@
       }
     },
     "awaitedCase": {
-      "description": "A case an open case waits on: listed in a casesEnded field of a step from its current state and not yet closed or cancelled. phase is null when no case with this id is in the reader's view, so an id that names no case shows here instead of holding the case silently.",
+      "description": "A case an open case waits on: listed in a casesEnded field of a step from its current state. A case the reader sees is listed until it closes or is cancelled. An id with no case in the reader's view has phase null and stays listed until the step is taken, so an out-of-view case never changes what the reader sees, and an id that names no case shows here instead of holding the case silently.",
       "type": "object",
       "additionalProperties": false,
       "required": ["case", "phase"],
