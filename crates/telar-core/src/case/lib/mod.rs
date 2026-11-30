@@ -552,10 +552,11 @@ pub(super) enum HookArgs {
 }
 
 impl CaseRecord {
-    pub(super) fn new_open(
+    pub(super) const fn new_open(
         snapshot: CaseSnapshot,
         effective_bounds: BTreeMap<BoundKey, BoundLimit>,
-        (rules, lineage): (OpenRules, Vec<(ProtocolName, CaseId)>),
+        rules: OpenRules,
+        lineage: Vec<(ProtocolName, CaseId)>,
     ) -> Self {
         Self {
             snapshot,

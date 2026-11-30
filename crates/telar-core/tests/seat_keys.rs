@@ -65,10 +65,7 @@ mod tests {
         let kinds: Vec<_> = written
             .iter()
             .filter(|e| e.kind == "seat-bound")
-            .map(|e| match &e.payload {
-                ExactJson::Object(p) => p["binding"].to_json_string(),
-                _ => String::new(),
-            })
+            .filter_map(|e| e.payload.get("binding").map(ExactJson::to_json_string))
             .collect();
         assert_eq!(
             kinds,

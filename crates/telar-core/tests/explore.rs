@@ -5,6 +5,7 @@ mod tests {
     use std::collections::hash_map::DefaultHasher;
     use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::hash::{Hash, Hasher};
+    use std::iter::successors;
     use std::num::NonZeroUsize;
     use std::rc::Rc;
     use std::sync::OnceLock;
@@ -415,25 +416,11 @@ mod tests {
             ("lead", field("project", "alpha")),
         ];
         let blind = (profile == Profile::Blind).then_some(("owner", reader));
-        let keyed = [
-            ("lead", field("project", "beta")),
-            (
-                "lead",
-                SeatKey::Ancestor {
-                    protocol: ProtocolName::new("conv").unwrap(),
-                    case_id: root,
-                },
-            ),
-        ];
-        let blind_keyed = (profile == Profile::Blind).then_some(("owner", field("area", "alpha")));
-        let bound = bindings
-            .into_iter()
-            .chain(blind)
-            .chain(keyed)
-            .chain(blind_keyed);
+        let keyed = keyed_seats(profile, root);
+        let bound = bindings.into_iter().chain(blind).chain(keyed);
         let seats = bound.map(|(r, b)| eng.bind_seat(role(r), b).unwrap().seat_id);
         let seats: Vec<SeatId> = seats.collect();
-        late.set(u64::try_from(seats.len()).unwrap() + 1);
+        late.set(late_seat(seats.len()));
         World {
             eng,
             seats,
@@ -499,7 +486,7 @@ mod tests {
     fn receipt_seat(w: &World, kind: Receipt) -> SeatId {
         match kind {
             Receipt::Stranger => w.seat(Who::Cos).clone(),
-            Receipt::Late => SeatId::from_counter(u64::try_from(w.seats.len()).unwrap() + 1),
+            Receipt::Late => SeatId::from_counter(late_seat(w.seats.len())),
             Receipt::Read | Receipt::Ack => w.seat(Who::Owner).clone(),
         }
     }
@@ -619,6 +606,22 @@ mod tests {
             drop(apply(&mut w, *op));
         }
         steps.join("\n  then ")
+    }
+
+    fn late_seat(starting: usize) -> u64 {
+        u64::try_from(starting).unwrap().checked_add(1).unwrap()
+    }
+
+    fn keyed_seats(profile: Profile, root: CaseId) -> Vec<(&'static str, SeatKey)> {
+        let area = SeatKey::Ancestor {
+            protocol: ProtocolName::new("conv").unwrap(),
+            case_id: root,
+        };
+        let mut keyed = vec![("lead", field("project", "beta")), ("lead", area)];
+        if profile == Profile::Blind {
+            keyed.push(("owner", field("area", "alpha")));
+        }
+        keyed
     }
 
     fn field(name: &str, value: &str) -> SeatKey {
@@ -1380,44 +1383,41 @@ mod tests {
                 protocol,
                 case_id: a,
             } => {
-                let mut cur = Some(snap);
-                while let Some(s) = cur {
-                    if s.protocol() == protocol {
-                        return s.id() == a;
-                    }
-                    cur = s.parent().and_then(|p| w.eng.snapshot(p));
-                }
-                false
+                let up = |s: &&CaseSnapshot| s.parent().and_then(|p| w.eng.snapshot(p));
+                let nearest = successors(Some(snap), up).find(|s| s.protocol() == protocol);
+                nearest.is_some_and(|s| s.id() == a)
             }
         }
     }
 
+    fn keyed_mismatch(
+        w: &World,
+        (seat_id, seat): (&SeatId, &SeatRecord),
+        case_id: &CaseId,
+    ) -> bool {
+        let admits = key_admits(w, seat.binding(), case_id) && !blind_for(w, case_id, seat.role());
+        let shown = w.eng.seat_debts(seat_id);
+        let owed = w.eng.debts(case_id).into_iter();
+        let mut owed = owed.filter(|d| *d.subject() == State && d.role() == seat.role());
+        owed.any(|d| {
+            let payable = admits && d.seat_label().is_none_or(|l| seat.holds(l));
+            shown.contains(&d) != payable
+        })
+    }
+
     fn check_keyed(w: &World, path: &[Op]) {
-        for (seat_id, seat) in w.eng.seats() {
-            if seat.as_active().is_none()
-                || !matches!(
-                    seat.binding(),
-                    SeatKey::Field { .. } | SeatKey::Ancestor { .. }
-                )
-            {
-                continue;
-            }
-            let shown = w.eng.seat_debts(seat_id);
-            for case_id in w.eng.snapshots().keys() {
-                let admits =
-                    key_admits(w, seat.binding(), case_id) && !blind_for(w, case_id, seat.role());
-                for d in w.eng.debts(case_id) {
-                    if *d.subject() != State || d.role() != seat.role() {
-                        continue;
-                    }
-                    let owes = shown.contains(&d);
-                    let payable = admits && d.seat_label().is_none_or(|l| seat.holds(l));
-                    if owes != payable {
-                        let d =
-                            format!("{seat_id} owes {owes} on {case_id}, its key admits {payable}");
-                        violated("a keyed seat owes exactly under its key", &d, path);
-                    }
-                }
+        let keyed = w.eng.seats().iter().filter(|(_, seat)| {
+            let keyed = matches!(
+                seat.binding(),
+                SeatKey::Field { .. } | SeatKey::Ancestor { .. }
+            );
+            keyed && seat.as_active().is_some()
+        });
+        for seat in keyed {
+            let cases = w.eng.snapshots().into_keys();
+            if let Some(case_id) = cases.into_iter().find(|c| keyed_mismatch(w, seat, c)) {
+                let d = format!("{} owes against its key on {case_id}", seat.0);
+                violated("a keyed seat owes exactly under its key", &d, path);
             }
         }
     }
