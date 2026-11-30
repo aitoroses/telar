@@ -1,4 +1,5 @@
 use super::config::HostConfig;
+use super::home::InstallationHome;
 use super::refusal::cli_refusal;
 use super::runner_impl::now_utc_ms;
 use core::time::Duration;
@@ -14,6 +15,8 @@ use telar_powers::network::{DEFAULT_NETWORK_TIMEOUT, HttpRequest, NetworkError, 
 use telar_std::host::format_utc_iso;
 
 const MAX_TIMEOUT_MS: u64 = 15_000;
+type HeaderList = Vec<(String, String)>;
+type GrantedNetwork = (String, AllowedOrigin, NetworkPower);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -25,6 +28,8 @@ struct JsNetworkReq {
     headers: BTreeMap<String, String>,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    bearer_secret: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
 }
@@ -40,14 +45,16 @@ struct ParsedTarget {
 pub(super) struct GrantedJsNetworkBridge {
     roster: RosterSpec,
     grantee: Mutex<Option<String>>,
+    home: InstallationHome,
     last_refusal: Mutex<Option<Refusal>>,
 }
 
 impl GrantedJsNetworkBridge {
-    pub(super) fn new(config: &HostConfig) -> Self {
+    pub(super) fn new(config: &HostConfig, home: InstallationHome) -> Self {
         Self {
             roster: config.spec.roster().clone(),
             grantee: Mutex::new(None),
+            home,
             last_refusal: Mutex::new(None),
         }
     }
@@ -71,11 +78,7 @@ impl GrantedJsNetworkBridge {
         reply
     }
 
-    fn issue_power(
-        &self,
-        target: &ParsedTarget,
-        prefix: &str,
-    ) -> Result<(String, NetworkPower), Refusal> {
+    fn issue_power(&self, target: &ParsedTarget, prefix: &str) -> Result<GrantedNetwork, Refusal> {
         let origin = AllowedOrigin::new(
             target.scheme,
             target.authority.clone(),
@@ -92,12 +95,45 @@ impl GrantedJsNetworkBridge {
         };
         let grant = GrantIssuer::from_roster(&self.roster, &grantee)
             .issue(PowerKind::Network {
-                allowed_origins: vec![origin],
+                allowed_origins: vec![origin.clone()],
             })
             .map_err(|_err| grant_refused(&grantee, target, prefix))?;
         let power = NetworkPower::from_grant(grant)
             .map_err(|_err| grant_refused(&grantee, target, prefix))?;
-        Ok((grantee, power))
+        Ok((grantee, origin, power))
+    }
+
+    fn resolve_headers(
+        &self,
+        grantee: &str,
+        origin: &AllowedOrigin,
+        target: &ParsedTarget,
+        req: &JsNetworkReq,
+    ) -> Result<HeaderList, Refusal> {
+        let mut headers: HeaderList = req
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let Some(secret_ref) = req.bearer_secret.as_deref() else {
+            return Ok(headers);
+        };
+        if !GrantIssuer::allows_network_secret(&self.roster, grantee, secret_ref, origin) {
+            let prefix = origin.path_prefixes().first().map_or("/", String::as_str);
+            return Err(secret_not_granted(grantee, secret_ref, target, prefix));
+        }
+        match self.home.read_secret(secret_ref) {
+            Ok(Some(val)) => {
+                headers.push((String::from("Authorization"), format!("Bearer {val}")));
+                Ok(headers)
+            }
+            Ok(None) => Err(secret_not_found(secret_ref)),
+            Err(detail) => Err(cli_refusal(
+                "SECRET_ERROR",
+                format!("secret resolution failed: {detail}"),
+                "Fix secrets.json in the installation config home so it maps string keys to string values.",
+            )),
+        }
     }
 
     fn execute(&self, req: &JsNetworkReq) -> Result<String, Refusal> {
@@ -107,12 +143,8 @@ impl GrantedJsNetworkBridge {
             .split_once('?')
             .map_or(target.path.as_str(), |(p, _)| p)
             .to_owned();
-        let (grantee, power) = self.issue_power(&target, &prefix)?;
-        let headers: Vec<(String, String)> = req
-            .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let (grantee, origin, power) = self.issue_power(&target, &prefix)?;
+        let headers = self.resolve_headers(&grantee, &origin, &target, req)?;
         let mut http_req = HttpRequest::new(
             target.scheme,
             &target.authority,
@@ -177,6 +209,44 @@ fn collapse_headers(raw: &[(String, String)]) -> BTreeMap<String, String> {
     out
 }
 
+fn is_loopback_authority(authority: &str) -> bool {
+    if let Some(rest) = authority.strip_prefix("[::1]") {
+        return rest.is_empty() || rest.starts_with(':');
+    }
+    let host = authority.split_once(':').map_or(authority, |(h, _)| h);
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+}
+
+fn validate_secret_request(
+    req: &JsNetworkReq,
+    scheme: NetworkScheme,
+    authority: &str,
+) -> Result<(), Refusal> {
+    let Some(secret_ref) = req.bearer_secret.as_deref() else {
+        return Ok(());
+    };
+    if secret_ref.trim().is_empty() || secret_ref.trim() != secret_ref {
+        return Err(invalid_req(
+            "bearerSecret must be a non-empty trimmed string",
+        ));
+    }
+    if req
+        .headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("authorization"))
+    {
+        return Err(invalid_req(
+            "do not pass both Authorization header and bearerSecret",
+        ));
+    }
+    if scheme != NetworkScheme::Https && !is_loopback_authority(authority) {
+        return Err(invalid_req(
+            "bearerSecret requires https:// (plain http:// is allowed only for loopback 127.0.0.1, [::1], or localhost)",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_target(req: &JsNetworkReq) -> Result<ParsedTarget, Refusal> {
     if req.url.contains('#') {
         return Err(invalid_req("URL must not contain a '#' fragment"));
@@ -209,6 +279,7 @@ fn parse_target(req: &JsNetworkReq) -> Result<ParsedTarget, Refusal> {
             )));
         }
     };
+    validate_secret_request(req, scheme, authority)?;
     Ok(ParsedTarget {
         scheme,
         authority: authority.to_owned(),
@@ -246,6 +317,29 @@ fn grant_refused(grantee: &str, t: &ParsedTarget, prefix: &str) -> Refusal {
             t.authority,
             t.method.as_str()
         ),
+    )
+}
+
+fn secret_not_granted(grantee: &str, secret_ref: &str, t: &ParsedTarget, prefix: &str) -> Refusal {
+    cli_refusal(
+        "SECRET_NOT_GRANTED",
+        format!(
+            "secret {secret_ref:?} is not granted for {} {}://{}{prefix}",
+            t.method, t.scheme, t.authority
+        ),
+        format!(
+            "Add secrets: [{secret_ref:?}] to the matching {}://{}{prefix} entry in roster.grants[{grantee:?}].network.",
+            t.scheme.as_str(),
+            t.authority
+        ),
+    )
+}
+
+fn secret_not_found(secret_ref: &str) -> Refusal {
+    cli_refusal(
+        "SECRET_NOT_FOUND",
+        format!("secret {secret_ref:?} not found"),
+        format!("Add secret {secret_ref:?} to secrets.json in the installation config home."),
     )
 }
 

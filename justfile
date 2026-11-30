@@ -83,6 +83,7 @@ hygiene:
     taplo check
     actionlint
     zizmor .github/workflows
+    scripts/ci-lint.sh
     awk -f scripts/adr-status.awk docs/adr/*.md
     scripts/just-recipes.sh "{{justfile()}}"
 
