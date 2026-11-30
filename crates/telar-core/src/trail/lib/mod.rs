@@ -21,7 +21,7 @@ use self::method::{parse_method, write_method};
 use crate::protocol::{
     AckDecl, BoundKey, BoundLimit, CaseId, CasesHash, CheckId, ClassName, DataMap, ExactJson,
     JsonInteger, JsonNumber, MessageKindName, NonEmptyString, ProtocolName, RecordMode, RoleName,
-    SchemaName, StateName, StepName, sha256_hex,
+    RosterHash, SchemaName, StateName, StepName, sha256_hex,
 };
 use crate::seat::{SeatBinding, SeatId, SeatLabels};
 use crate::world::{SendVerdict, TimestampMs};
@@ -484,6 +484,12 @@ impl AnswerShape {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fact {
+    SpecAdopted {
+        previous: CasesHash,
+        roster: RosterHash,
+        class: ClassName,
+        by_seat: SeatId,
+    },
     CaseOpened {
         case_id: CaseId,
         protocol: ProtocolName,
@@ -626,6 +632,7 @@ impl Fact {
     #[must_use]
     pub const fn kind_str(&self) -> &'static str {
         match self {
+            Self::SpecAdopted { .. } => "spec-adopted",
             Self::CaseOpened { .. } => "case-opened",
             Self::SeatBound { .. } => "seat-bound",
             Self::SeatClosed { .. } => "seat-closed",
@@ -677,7 +684,8 @@ impl Fact {
                 SeatBinding::Case { case_id } => Some(case_id),
                 SeatBinding::Scope { .. } | SeatBinding::All => None,
             },
-            Self::SeatClosed { .. }
+            Self::SpecAdopted { .. }
+            | Self::SeatClosed { .. }
             | Self::RoleAvailabilityChanged { .. }
             | Self::ExtensionObserved(_)
             | Self::ClockAdvanced { .. } => None,
@@ -719,7 +727,8 @@ impl Fact {
             | Self::MessageAcked { .. }
             | Self::AckMissed { .. }
             | Self::AckMissOpenRefused { .. } => write_ack_fields(self, map),
-            Self::SeatBound { .. }
+            Self::SpecAdopted { .. }
+            | Self::SeatBound { .. }
             | Self::SeatClosed { .. }
             | Self::RoleAvailabilityChanged { .. }
             | Self::AnswerRecorded { .. }
@@ -1052,6 +1061,7 @@ fn parse_fact(kind: &str, payload: &ExactJson) -> Result<Fact, TrailError> {
         .as_object()
         .ok_or_else(|| malformed(kind, "payload must be a JSON object"))?;
     match kind {
+        "spec-adopted" => parse_adoption(obj),
         "case-opened" => parse_case_opened(obj),
         "check-observed" => parse_check_observed(obj),
         "step-taken" => parse_step_taken(obj),
@@ -1060,6 +1070,21 @@ fn parse_fact(kind: &str, payload: &ExactJson) -> Result<Fact, TrailError> {
         "extension-observed" => parse_extension_observed(obj),
         other => parse_ack_fact(other, obj).unwrap_or_else(|| parse_t5a_fact(other, obj)),
     }
+}
+
+fn parse_adoption(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
+    const KIND: &str = "spec-adopted";
+    check_allowed_fields(obj, &["previous", "roster", "class", "by_seat"], KIND)?;
+    Ok(Fact::SpecAdopted {
+        previous: CasesHash::new(req_str(obj, "previous", KIND)?)
+            .map_err(|err| malformed(KIND, err.to_string()))?,
+        roster: RosterHash::new(req_str(obj, "roster", KIND)?)
+            .map_err(|err| malformed(KIND, err.to_string()))?,
+        class: ClassName::new(req_str(obj, "class", KIND)?)
+            .map_err(|err| malformed(KIND, err.to_string()))?,
+        by_seat: SeatId::new(req_str(obj, "by_seat", KIND)?)
+            .map_err(|err| malformed(KIND, err.to_string()))?,
+    })
 }
 
 fn flag_true_when_present(

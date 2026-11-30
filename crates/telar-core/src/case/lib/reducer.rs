@@ -319,7 +319,8 @@ pub(super) fn apply_t5a_fact(
         | Fact::MessageRead { .. }
         | Fact::MessageAcked { .. }
         | Fact::AckMissed { .. }
-        | Fact::AckMissOpenRefused { .. } => Ok(()),
+        | Fact::AckMissOpenRefused { .. }
+        | Fact::SpecAdopted { .. } => Ok(()),
     }
 }
 

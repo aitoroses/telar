@@ -780,7 +780,10 @@ fn stage_recorded_answer(
         let case = (recorded.case_id, &pending);
         return stage_bound_answer(writer, staged, case, (answer, &res));
     }
-    let spec = writer.cases;
+    let spec = writer
+        .artifacts
+        .get(rec.snapshot.spec_version())
+        .unwrap_or(writer.cases);
     let (proto, step) = admitted_step(spec, rec, (recorded.role, recorded.payload))?;
     let table = &staged.table;
     let evaluated = writer.with_selector(&mut staged.memo, |sel| {
@@ -876,7 +879,10 @@ pub(super) fn restage_batch(
     if !opens && due_misses(artifacts, table, first.at()).is_empty() {
         return Ok(None);
     }
-    let Some(spec) = artifacts.get(first.spec_version()) else {
+    let active_hash = reducer
+        .adopted()
+        .map_or_else(|| first.spec_version(), |adopted| &adopted.cases);
+    let Some(spec) = artifacts.get(active_hash) else {
         return Ok(None);
     };
     let mut gate = recorded_gate(spec, batch);

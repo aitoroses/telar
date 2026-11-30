@@ -504,10 +504,14 @@ mod tests {
         assert_ne!(v1.cases().cases_hash(), v2.cases().cases_hash());
 
         let mut eng = new_engine(v1, MemoryTrailStore::new(), 10);
+        let gov = eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .unwrap()
+            .seat_id;
         let c1 = open_work(&mut eng, None, "alpha", "main");
         let s1 = bind_case(&mut eng, "worker", &c1);
 
-        eng.adopt_spec(v2).unwrap();
+        eng.adopt_spec(v2, &gov, None).unwrap();
         let c2 = open_work(&mut eng, None, "beta", "dev");
         let s2 = bind_case(&mut eng, "worker", &c2);
 

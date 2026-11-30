@@ -318,19 +318,19 @@ mod tests {
         let verbs = parse_command_table_verbs(README);
         assert_eq!(
             verbs,
-            vec!["init", "check", "host", "show", "read", "answer"]
+            vec!["init", "check", "host", "adopt", "show", "read", "answer"]
         );
         check_verbs_against_binary(&verbs, "readme-verbs-live").unwrap();
 
         let with_unlanded = README.replace(
             "| Seat | `telar answer <case> [file]`",
-            "| Operator | `telar adopt` | Adopts a spec version |\n| Seat | `telar answer <case> [file]`",
+            "| Operator | `telar phantom` | Unlanded verb |\n| Seat | `telar answer <case> [file]`",
         );
         assert_ne!(with_unlanded, README);
         let bad_verbs = parse_command_table_verbs(&with_unlanded);
         let err = check_verbs_against_binary(&bad_verbs, "readme-verbs-drift")
             .err()
             .unwrap();
-        assert!(err.contains("telar adopt"));
+        assert!(err.contains("telar phantom"));
     }
 }

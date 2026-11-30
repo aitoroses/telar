@@ -1,3 +1,4 @@
+mod adopt;
 mod apply;
 mod config;
 mod config_imports;
@@ -17,6 +18,7 @@ mod sdk;
 mod show;
 mod typescript;
 
+use self::adopt::{cmd_adopt, parse_adopt_args};
 use self::apply::{ApplyArgs, cmd_apply, parse_apply_args};
 use self::configuration::{cmd_check_config, cmd_init};
 use self::draft::{
@@ -69,6 +71,7 @@ enum Command {
     Version,
     Init(String),
     CheckConfig,
+    Adopt,
     CheckScenario {
         paths: Vec<String>,
     },
@@ -120,6 +123,7 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
         }
         Ok(Command::Init(source)) => cmd_init(&source, &mut streams),
         Ok(Command::CheckConfig) => cmd_check_config(&mut streams),
+        Ok(Command::Adopt) => cmd_adopt(&cli_env, &mut streams),
         Ok(Command::CheckScenario { paths }) => cmd_check(&paths, &mut streams),
         Ok(Command::ScenarioRun {
             paths,
@@ -160,6 +164,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     match (first, second) {
         (Some("init"), Some(source)) if args.len() == 2 => Ok(Command::Init(source.to_owned())),
         (Some("init"), _) => Err(String::from("usage: telar init <installation>")),
+        (Some("adopt"), _) => {
+            parse_adopt_args(args.get(1..).unwrap_or_default()).map(|()| Command::Adopt)
+        }
         (Some("check"), None) => Ok(Command::CheckConfig),
         (Some("check"), Some("scenario")) => parse_check_args(args.get(2..).unwrap_or_default()),
         (Some("check"), _) => parse_draft_file_args(args.get(1..).unwrap_or_default(), "check")
@@ -186,7 +193,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             parse_explore_args(args.get(2..).unwrap_or_default()).map(Command::ScenarioExplore)
         }
         _ => Err(String::from(
-            "usage: telar <--version | init <installation> | host [--once] | apply ... | draft ... | check [file | scenario ...] | answer ... | show ... | read ... | scenario run ... | scenario replay <trail.sqlite> | scenario explore ...>",
+            "usage: telar <--version | init <installation> | adopt | host [--once] | apply ... | draft ... | check [file | scenario ...] | answer ... | show ... | read ... | scenario run ... | scenario replay <trail.sqlite> | scenario explore ...>",
         )),
     }
 }
