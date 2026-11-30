@@ -18,6 +18,7 @@ mod query;
 mod refusal;
 mod release;
 mod replay;
+mod runner_impl;
 mod sdk;
 mod show;
 mod suite;

@@ -297,14 +297,14 @@ export default {{
     }
 
     fn assert_incident_4_and_no_repeat(world: &FakeWorld) {
-        set_bb_thread(world, "active", 0);
-        drop(world.host_once());
-        assert_eq!(tell_lines(world).len(), 0);
-
         set_bb_thread(world, "idle", 0);
         fs::write(&world.check_file, "world.moved").unwrap();
         let moved_view = world.host_once();
         assert_eq!(moved_view["stuckSeats"], json!([]));
+        assert_eq!(tell_lines(world).len(), 0);
+
+        set_bb_thread(world, "active", 0);
+        drop(world.host_once());
         assert_eq!(tell_lines(world).len(), 0);
 
         set_bb_thread(world, "idle", 1);
@@ -418,67 +418,88 @@ export default {{
         assert_recurrence_and_close(&world, &seat_cwd);
     }
 
-    fn write_claude_setup(world: &FakeWorld) {
+    fn write_claude_setup(world: &FakeWorld) -> PathBuf {
         write_installation_module(world);
         let telar_bin = PathBuf::from(env!("CARGO_BIN_EXE_telar"));
-        let fake_claude = world.root.join("fake-claude");
+        let bin_dir = world.root.join("claude-bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_claude = bin_dir.join("claude");
         let script = format!(
             concat!(
                 "#!/bin/sh\n",
                 "set -eu\n",
                 "shown=\"$('{}' show)\"\n",
                 "printf 'CLAUDE seat=%s args=%s shown=%s\\n' \"${{TELAR_SEAT:-}}\" \"$(printf '%s' \"$*\" | tr '\\n' '|')\" \"$(printf '%s' \"$shown\" | tr '\\n' ' ')\" >> '{}'\n",
-                "printf '{{\"session_id\":\"sess_1\"}}\\n'\n"
+                "printf '{{\"session_id\":\"sess_1\",\"total_cost_usd\":0.15,\"usage\":{{\"input_tokens\":40,\"output_tokens\":10}}}}\\n'\n"
             ),
             telar_bin.display(),
             world.log_file.display()
         );
         write_executable(&fake_claude, &script);
-        let cfg = format!(
-            r#"import {{ workSpec }} from "./installation.js";
+        let cfg = r#"import { workSpec } from "./installation.js";
 
-export default {{
+const claudeSpec = {
+  ...workSpec,
+  roster: {
+    seating: {},
+    caps: {},
+    grants: { "telar.std": { process: [{ executable: "claude", argsPrefix: [] }] } },
+  },
+};
+
+export default {
   name: "beta",
-  spec: workSpec,
+  spec: claudeSpec,
   initialCases: [
-    {{ kind: "open", protocol: "work", data: {{ title: "Claude turn" }} }},
+    { kind: "open", protocol: "work", data: { title: "Claude turn" } },
   ],
-  seating: {{
-    runner: "claude-code",
-    claudeBin: {:?},
-    model: "sonnet",
-  }},
-}};
-"#,
-            fake_claude.to_str().unwrap()
-        );
+  seating: {
+    runner: "telar.std/runner/claude-code/1",
+    options: { model: "sonnet" },
+  },
+};
+"#;
         fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+        bin_dir
     }
 
     #[test]
     fn outside_host_once_with_claude_runner_sets_telar_seat_and_replays_incident_4() {
         let world = FakeWorld::new("host-claude-outside");
-        write_claude_setup(&world);
+        let bin_dir = write_claude_setup(&world);
+        let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+        let host_with_path = || {
+            let out = world
+                .telar()
+                .env("PATH", &path_env)
+                .args(["host", "--once"])
+                .assert()
+                .code(0)
+                .get_output()
+                .stdout
+                .clone();
+            parse_and_validate_show(&out)
+        };
 
-        let p1 = world.host_once();
+        let p1 = host_with_path();
         assert_eq!(p1["stuckSeats"], json!([]));
         assert_eq!(world.read_log().lines().count(), 1);
         assert!(world.read_log().contains("CLAUDE seat=beta/s-000001"));
         assert!(world.read_log().contains(r#""view":"seat""#));
 
-        let p2 = world.host_once();
+        let p2 = host_with_path();
         assert_eq!(p2["stuckSeats"], json!([]));
         let lines: Vec<String> = world.read_log().lines().map(ToOwned::to_owned).collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[1].contains("--resume sess_1"));
         assert!(lines[1].contains("your turn ended with this still owed"));
 
-        let p3 = world.host_once();
+        let p3 = host_with_path();
         assert_eq!(p3["stuckSeats"].as_array().unwrap().len(), 1);
         assert_eq!(p3["stuckSeats"][0]["seat"], json!("s-000001"));
         assert_eq!(world.read_log().lines().count(), 2);
 
-        let p4 = world.host_once();
+        let p4 = host_with_path();
         assert_eq!(p4["stuckSeats"], p3["stuckSeats"]);
         assert_eq!(world.read_log().lines().count(), 2);
     }
@@ -1486,16 +1507,37 @@ export default {{
         assert_eq!(lead_view["cases"][0]["state"], json!("closed"));
     }
 
-    fn write_missing_runner_config(world: &FakeWorld, seating_body: &str) {
+    #[derive(Clone, Copy)]
+    enum ClaudeGrant {
+        Granted,
+        None,
+    }
+
+    fn write_missing_runner_config(
+        world: &FakeWorld,
+        seating_body: &str,
+        claude_grant: ClaudeGrant,
+    ) {
         if !world.config_dir.join("installation.js").exists() {
             write_installation_module(world);
         }
+        let grants = match claude_grant {
+            ClaudeGrant::Granted => {
+                r#"{ "telar.std": { process: [{ executable: "claude", argsPrefix: [] }] } }"#
+            }
+            ClaudeGrant::None => "{}",
+        };
         let cfg = format!(
             r#"import {{ workSpec }} from "./installation.js";
 
+const grantedSpec = {{
+  ...workSpec,
+  roster: {{ seating: {{}}, caps: {{}}, grants: {grants} }},
+}};
+
 export default {{
   name: "acme",
-  spec: workSpec,
+  spec: grantedSpec,
   initialCases: [
     {{ kind: "open", protocol: "work", data: {{ title: "Ship host" }} }},
   ],
@@ -1525,12 +1567,12 @@ export default {{
 
     #[test]
     fn host_refuses_a_missing_runner_with_a_code_and_a_fix() {
-        let world = FakeWorld::new("host-missing-bb-default");
-        write_missing_runner_config(&world, "");
+        let world = FakeWorld::new("host-missing-claude-default");
+        write_missing_runner_config(&world, "", ClaudeGrant::Granted);
         let refusal = missing_runner_refusal(&world);
-        assert!(refusal["message"].as_str().unwrap().contains("\"bb\""));
+        assert!(refusal["message"].as_str().unwrap().contains("\"claude\""));
         let fix = refusal["fix"].as_str().unwrap();
-        assert!(fix.contains("bb") && fix.contains("seating.bbBin") && fix.contains("claude"));
+        assert!(fix.contains("claude") && fix.contains("PATH"));
 
         let missing_bin = world.root.join("no-such-bb");
         write_missing_runner_config(
@@ -1539,6 +1581,7 @@ export default {{
                 "runner: \"bb\", bbBin: {:?},",
                 missing_bin.to_str().unwrap()
             ),
+            ClaudeGrant::None,
         );
         let explicit = missing_runner_refusal(&world);
         assert!(
@@ -1547,18 +1590,5 @@ export default {{
                 .unwrap()
                 .contains(missing_bin.to_str().unwrap())
         );
-        assert!(explicit["fix"].as_str().unwrap().contains("seating.bbBin"));
-
-        let claude_world = FakeWorld::new("host-missing-claude");
-        write_missing_runner_config(&claude_world, "runner: \"claude\",");
-        let claude_refusal = missing_runner_refusal(&claude_world);
-        assert!(
-            claude_refusal["message"]
-                .as_str()
-                .unwrap()
-                .contains("\"claude\"")
-        );
-        let claude_fix = claude_refusal["fix"].as_str().unwrap();
-        assert!(claude_fix.contains("seating.claudeBin") && claude_fix.contains("bb"));
     }
 }

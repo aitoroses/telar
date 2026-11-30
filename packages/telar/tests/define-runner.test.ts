@@ -8,6 +8,7 @@ import {
   defineRunner,
   fields,
   installation,
+  mergeSeating,
   protocol,
   role,
   step,
@@ -61,6 +62,7 @@ describe("defineRunner", () => {
     expect(CLAUDE_CODE_RUNNER_ID).toBe("telar.std/runner/claude-code/1");
     expect(() =>
       defineRunner({
+        // @ts-expect-error bad-id does not match RunnerId template literal
         id: "bad-id",
         options: fakeOptsSchema,
         wake: () => ({ ref: "r1", state: "idle" }),
@@ -70,7 +72,7 @@ describe("defineRunner", () => {
     ).toThrow(RunnerError);
 
     const calls: string[] = [];
-    const fake = defineRunner<FakeOpts>({
+    const fake = defineRunner({
       id: "acme/runner/fake/1",
       options: fakeOptsSchema,
       wake({ seat, prompt, ref, options }) {
@@ -180,5 +182,68 @@ describe("defineRunner", () => {
       }),
     ).toEqual({ type: "answer", id: "6", value: {} });
     expect(calls).toEqual(["wake:s-000001:new:sonnet:go", "poll:r-1", "end:r-1"]);
+
+    const configured = acme.config({
+      name: "acme",
+      seating: {
+        runner: "acme/runner/fake/1",
+        options: { model: "sonnet" },
+        roles: {
+          worker: { runner: "telar.std/runner/claude-code/1", options: { effort: "high" } },
+        },
+      },
+    });
+    expect(configured.seating?.runner).toBe("acme/runner/fake/1");
+    expect(
+      mergeSeating<readonly [typeof fake]>(
+        {
+          runner: "acme/runner/fake/1",
+          options: { model: "sonnet" },
+          roles: {
+            worker: {
+              binding: "case",
+              runner: "telar.std/runner/claude-code/1",
+              options: { effort: "low" },
+            },
+          },
+        },
+        {
+          runner: "acme/runner/fake/1",
+          options: { model: "opus" },
+          roles: {
+            worker: { runner: "telar.std/runner/claude-code/1", options: { model: "haiku" } },
+          },
+        },
+      ),
+    ).toEqual({
+      runner: "acme/runner/fake/1",
+      options: { model: "opus" },
+      roles: {
+        worker: {
+          binding: "case",
+          runner: "telar.std/runner/claude-code/1",
+          options: { effort: "low", model: "haiku" },
+        },
+      },
+    });
+
+    const negativeCases = (): void => {
+      acme.config({
+        name: "acme",
+        // @ts-expect-error unknown runner id rejected at compile time
+        seating: { roles: { worker: { runner: "acme/runner/nope/1" } } },
+      });
+      acme.config({
+        name: "acme",
+        // @ts-expect-error wrong option key for acme/runner/fake/1 rejected at compile time
+        seating: { roles: { worker: { runner: "acme/runner/fake/1", options: { bogus: "x" } } } },
+      });
+      acme.config({
+        name: "acme",
+        // @ts-expect-error wrong option key for std claude-code runner rejected at compile time
+        seating: { runner: "telar.std/runner/claude-code/1", options: { bogus: "x" } },
+      });
+    };
+    expect(typeof negativeCases).toBe("function");
   });
 });

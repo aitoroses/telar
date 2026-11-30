@@ -1,43 +1,96 @@
-export type SeatRunner = "bb" | "claude" | "claude-code";
+import type {
+  AnyRunner,
+  ClaudeCodeRunnerId,
+  ClaudeCodeRunnerOptions,
+  RunnerIdOf,
+  RunnerOptionsOf,
+} from "./runner.js";
 
 export type SeatBindingChoice = "all" | "scope" | "case";
+export type RunnerOptions = Readonly<Record<string, unknown>>;
 
-/** How `telar host` seats one role. Unset fields fall back to the seating's own. */
-export interface RoleSeating {
-  readonly binding?: SeatBindingChoice;
-  readonly manual?: boolean;
-  readonly threadId?: string;
-  readonly runner?: SeatRunner;
-  readonly provider?: string;
-  readonly model?: string;
-  readonly effort?: string;
-  readonly options?: readonly string[];
+export type InstalledRunnerChoice<Runners extends readonly AnyRunner[]> =
+  Runners[number] extends infer R
+    ? R extends AnyRunner
+      ? { readonly runner: RunnerIdOf<R>; readonly options?: RunnerOptionsOf<R> | undefined }
+      : never
+    : never;
+
+export type RunnerChoice<Runners extends readonly AnyRunner[] = readonly []> =
+  | { readonly runner: ClaudeCodeRunnerId; readonly options?: ClaudeCodeRunnerOptions | undefined }
+  | InstalledRunnerChoice<Runners>
+  | { readonly runner?: undefined; readonly options?: ClaudeCodeRunnerOptions | undefined };
+
+export type SeatRunner<Runners extends readonly AnyRunner[] = readonly []> =
+  | ClaudeCodeRunnerId
+  | RunnerIdOf<Runners[number]>;
+
+export interface RoleSeatingBase {
+  readonly binding?: SeatBindingChoice | undefined;
+  readonly manual?: boolean | undefined;
 }
 
-/** Which runner, binary, provider, model and effort `telar host` spawns for each role. */
-export interface Seating {
-  readonly runner?: SeatRunner;
-  readonly bbBin?: string;
-  readonly claudeBin?: string;
-  readonly project?: string;
-  readonly parentThread?: string;
-  readonly environment?: string;
-  readonly provider?: string;
-  readonly model?: string;
-  readonly effort?: string;
-  readonly options?: readonly string[];
-  readonly roles?: Readonly<Record<string, RoleSeating>>;
+/** How `telar host` seats one role. Unset fields fall back to the seating's own. */
+export type RoleSeating<Runners extends readonly AnyRunner[] = readonly []> = RoleSeatingBase &
+  RunnerChoice<Runners>;
+
+/** Which runner and typed options `telar host` uses for each role. */
+export type Seating<Runners extends readonly AnyRunner[] = readonly []> = RunnerChoice<Runners> & {
+  readonly roles?: Readonly<Record<string, RoleSeating<Runners>>> | undefined;
+};
+
+interface RuntimeSeating {
+  readonly runner?: string | undefined;
+  readonly options?: unknown;
+  readonly roles?:
+    | Readonly<
+        Record<
+          string,
+          RoleSeatingBase & { readonly runner?: string | undefined; readonly options?: unknown }
+        >
+      >
+    | undefined;
+}
+
+function mergeOptions(defaults: unknown, team: unknown): unknown {
+  if (team === undefined || defaults === undefined) return team ?? defaults;
+  if (
+    typeof defaults === "object" &&
+    defaults !== null &&
+    !Array.isArray(defaults) &&
+    typeof team === "object" &&
+    team !== null &&
+    !Array.isArray(team)
+  ) {
+    return { ...defaults, ...team };
+  }
+  return team;
 }
 
 /** The installation's defaults under the team's seating, role by role. */
+export function mergeSeating<const Runners extends readonly AnyRunner[] = readonly []>(
+  defaults: Seating<Runners> | undefined,
+  team: Seating<Runners> | undefined,
+): Seating<Runners> | undefined;
 export function mergeSeating(
-  defaults: Seating | undefined,
-  team: Seating | undefined,
-): Seating | undefined {
+  defaults: RuntimeSeating | undefined,
+  team: RuntimeSeating | undefined,
+): RuntimeSeating | undefined;
+export function mergeSeating(
+  defaults: RuntimeSeating | undefined,
+  team: RuntimeSeating | undefined,
+): RuntimeSeating | undefined {
   if (team === undefined || defaults === undefined) return team ?? defaults;
-  const roles: Record<string, RoleSeating> = { ...defaults.roles };
+  const roles: Record<
+    string,
+    RoleSeatingBase & { readonly runner?: string | undefined; readonly options?: unknown }
+  > = {
+    ...defaults.roles,
+  };
   for (const [role, entry] of Object.entries(team.roles ?? {})) {
-    roles[role] = { ...roles[role], ...entry };
+    const options = mergeOptions(roles[role]?.options, entry.options);
+    roles[role] = { ...roles[role], ...entry, ...(options !== undefined ? { options } : {}) };
   }
-  return { ...defaults, ...team, roles };
+  const options = mergeOptions(defaults.options, team.options);
+  return { ...defaults, ...team, ...(options !== undefined ? { options } : {}), roles };
 }

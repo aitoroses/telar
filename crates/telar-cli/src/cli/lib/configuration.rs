@@ -1,4 +1,3 @@
-use super::config::parse_seating;
 use super::config_imports::{ImportRef, exports_declare, exports_value, parse_imports};
 use super::installation::{
     CONFIG, LOCK, LoadedImport, candidate_lock, plugin_factory, plugin_factory_with_transport,
@@ -7,6 +6,7 @@ use super::installation::{
 use super::js_transport::JsTransport;
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::{GitHubRelease, telar_cache};
+use super::runner_impl::validate_seating_config;
 use super::sdk::{
     PathMapping, TYPES_DIR, add_sdk_types, is_sdk_module_key, is_sdk_specifier,
     materialize_sdk_types, sdk_js_modules,
@@ -314,15 +314,7 @@ fn check_config() -> Result<CheckedInstallation, ConfigFailure> {
 }
 
 fn check_seating(config: &Value) -> Result<(), ConfigFailure> {
-    let exact = parse_exact_json(&config.to_string()).map_err(|err| err.to_string())?;
-    parse_seating(exact.get("seating")).map(drop).map_err(|message| {
-        let message = message.strip_prefix("INVALID_CONFIG: ").unwrap_or(&message);
-        ConfigFailure::Refused(cli_refusal(
-            "INVALID_SEATING",
-            message,
-            "Use runner \"bb\", \"claude\" or \"claude-code\" and binding \"all\", \"scope\" or \"case\".",
-        ))
-    })
+    validate_seating_config(config).map_err(ConfigFailure::Refused)
 }
 
 fn collect_modules(config: &str) -> Result<BTreeMap<String, CollectedModule>, String> {
