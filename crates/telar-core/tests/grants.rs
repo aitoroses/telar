@@ -266,4 +266,49 @@ mod tests {
         }
         assert!(origin.matches(s, a, m, "/api/hello%20world?ref=feat%2Fdemo"));
     }
+
+    #[test]
+    fn network_grant_secrets_admit_and_bind_to_matching_origin() {
+        let raw = spec_with_grants(
+            r#"{"g":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET"],"pathPrefixes":["/repos/org/"],"secrets":["gh_token"]},{"scheme":"https","authority":"hooks.example.com","methods":["POST"],"pathPrefixes":["/hook"]}]}}"#,
+        );
+        let spec = StoredInstallationSpec::from_json_str(&raw)
+            .unwrap()
+            .admit()
+            .unwrap();
+        let (s, r) = (NetworkScheme::Https, spec.roster());
+        let gh = AllowedOrigin::new(
+            s,
+            "api.github.com",
+            vec![HttpMethod::Get],
+            vec!["/repos/org/r".into()],
+        )
+        .unwrap();
+        let hook = AllowedOrigin::new(
+            s,
+            "hooks.example.com",
+            vec![HttpMethod::Post],
+            vec!["/hook".into()],
+        )
+        .unwrap();
+        assert!(GrantIssuer::allows_network_secret(r, "g", "gh_token", &gh));
+        assert!(!GrantIssuer::allows_network_secret(r, "g", "other", &gh));
+        assert!(!GrantIssuer::allows_network_secret(
+            r, "g", "gh_token", &hook
+        ));
+        assert!(!GrantIssuer::allows_network_secret(
+            r, "other", "gh_token", &gh
+        ));
+        for bad in [
+            r#"{"g":{"network":[{"authority":"api.github.com","secrets":[""]}]}}"#,
+            r#"{"g":{"network":[{"authority":"api.github.com","secrets":[" tok "]}]}}"#,
+        ] {
+            assert!(
+                StoredInstallationSpec::from_json_str(&spec_with_grants(bad))
+                    .unwrap()
+                    .admit()
+                    .is_err()
+            );
+        }
+    }
 }
