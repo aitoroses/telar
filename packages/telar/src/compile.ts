@@ -637,12 +637,7 @@ function lowerBoundSpec(
   if (!ctx.roleNames.has(spec.onLimit.name)) {
     fail(`${path}.onLimit`, `unknown role ${JSON.stringify(spec.onLimit.name)}`);
   }
-  const guideText =
-    spec.guide === undefined
-      ? undefined
-      : typeof spec.guide === "string"
-        ? spec.guide
-        : spec.guide.template;
+  const guideText = spec.guide?.template;
   if (guideText !== undefined) {
     validateTemplate(guideText, caseFields, `${path}.guide`);
   }

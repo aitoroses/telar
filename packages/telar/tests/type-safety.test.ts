@@ -33,11 +33,14 @@ import {
 const nonEmpty = t.string({ nonEmpty: true });
 const user = role("user", {
   view: "all",
-  guide: "Decide with the full view.",
+  guide: guide`Decide with the full view.`,
   brief: ["you", "owes", "guide"],
 });
 const reviewer = role("reviewer", { view: "blind", seatLabels: { rung: ["cheap", "strong"] } });
-const cls = defineClass("users-yes", { authorized: [user], guide: "Only user may approve." });
+const cls = defineClass("users-yes", {
+  authorized: [user],
+  guide: guide`Only user may approve.`,
+});
 
 const inputContract = contract(
   "check-in",
@@ -52,7 +55,7 @@ const decision = contract(
       Approve: t.struct({ note: nonEmpty }, { guide: (f) => guide`Explain ${f.note}` }),
       Reject: { reason: nonEmpty },
     },
-    { guide: "Approve or reject cleanly." },
+    { guide: guide`Approve or reject cleanly.` },
   ),
 );
 const alertPayload = contract("alert-payload", { summary: nonEmpty });
@@ -97,14 +100,14 @@ describe("tsrs compile-time type safety", () => {
           seatLabel: { key: "rung", values: ["cheap"] },
           guide: guide`Seat must hold rung=cheap for ${caseFields.repo}`,
         }),
-        authorize(cls, { guide: "Need users-yes class." }),
+        authorize(cls, { guide: guide`Need users-yes class.` }),
         ciGreen(
           { repo: caseFields.repo, head: caseFields.head },
           { guide: (i) => guide`Wait for CI on ${i.head}` },
         ),
         withGuide(
           anyOf(answer(user, decision, ["Approve"]), answer(user, decision, ["Reject"])),
-          "Pick Approve or Reject.",
+          guide`Pick Approve or Reject.`,
         ),
       ],
       then: [
@@ -261,6 +264,44 @@ describe("tsrs compile-time type safety", () => {
       role("bad-brief-role", { view: "all", brief: ["you", "bogus"] });
       // @ts-expect-error "bogus" is not in the closed BriefPiece set
       roleBrief(user, ["you", "bogus"]);
+
+      // 12. Raw string rejected for guide (must use guide`...` template)
+      // @ts-expect-error raw string is not a Guide template
+      role("raw-guide-role", { view: "all", guide: "raw" });
+      // @ts-expect-error raw string is not a Guide template
+      defineClass("raw-guide-class", { authorized: [user], guide: "raw" });
+      // @ts-expect-error raw string is not a Guide template
+      t.string({ nonEmpty: true, guide: "raw" });
+      // @ts-expect-error raw string is not a Guide template
+      contract("raw-guide-contract", { note: nonEmpty }, { guide: "raw" });
+      // @ts-expect-error raw string is not a Guide template
+      check("raw.guide", { input: inputContract, guide: "raw" });
+      // @ts-expect-error raw string is not a Guide template
+      action("raw.action", { input: inputContract, output: emptyContract, guide: "raw" });
+      // @ts-expect-error raw string is not a Guide template
+      bound({ max: 1, onLimit: user, guide: "raw" });
+      // @ts-expect-error raw string is not a Guide template
+      authorize(cls, { guide: "raw" });
+      // @ts-expect-error raw string is not a Guide template
+      answer(user, decision, { guide: "raw" });
+      // @ts-expect-error raw string is not a Guide template
+      withGuide(authorize(cls), "raw");
+      protocol("raw-guide-proto", {
+        states: ["open", "done"],
+        start: "open",
+        final: ["done"],
+        data: caseFields,
+        // @ts-expect-error raw string is not a Guide template
+        guide: "raw",
+        steps: [
+          step("s", {
+            from: "open",
+            to: "done",
+            // @ts-expect-error raw string is not a Guide template
+            guide: "raw",
+          }),
+        ],
+      });
     };
 
     expect(typeof negativeCases).toBe("function");
