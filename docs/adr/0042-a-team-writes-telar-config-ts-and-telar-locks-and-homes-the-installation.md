@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. User, 2026-11-29. Amends [ADR 0037](0037-telar-loads-and-runs-installations.md).
+Amended. User, 2026-11-29. Amends [ADR 0037](0037-telar-loads-and-runs-installations.md).
 
 ## Context
 
@@ -28,3 +28,7 @@ ADR 0037 had a team write `telar.json` and its configuration. Each part of `tela
 - Upgrading an installation is a change of the import's version, followed by `telar check`, which rewrites the lock.
 - `telar.json` and `telar.installation/1` are never introduced.
 - Seating is part of the configuration, typed by `Seating` in `telar/spec`: per role, the runner, binary, provider, model and effort `telar host` spawns. An installation gives per-role defaults in `defineInstallation({ seating })`, and the team's `seating` overrides them field by field (W21).
+
+## Amended
+
+[ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) amends §1, §2, §3, §5 and §6. The configuration lives in a person's Home Repo, not a team's repository. It imports a self-contained `<name>.telar.json` bundle; `telar init` and `telar update` write the lock, and `telar check` never rewrites it. The home splits into config, share (durable), state (regenerable) and cache; workspaces leave it and become roots granted to the installation, and the blobs go. A command finds its seat from `TELAR_SEAT`, then the runner's identity, then `telar.config.ts` walking up, then `telar use`.

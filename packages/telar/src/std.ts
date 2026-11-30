@@ -38,6 +38,18 @@ export {
   type StdCompareChecks,
 } from "./std/compare.js";
 export {
+  GIT_WORKSPACE_GRANT,
+  GIT_WORKSPACE_LOCK_REF,
+  GIT_WORKSPACE_LOCK_STALE_MS,
+  GitWorkspaceError,
+  gitWorkspace,
+  type GitRepo,
+  type GitWorkspace,
+  type GitWorkspaceErrorCode,
+  type GitWorkspaceRoots,
+  type PreparedWorkspace,
+} from "./std/git-workspace.js";
+export {
   LADDER_EVALUATOR_ID,
   choiceKind,
   compileJudgmentFragment,
@@ -63,6 +75,18 @@ export {
   type CommandEntry,
   type CommandParams,
 } from "./std/observe-command.js";
+export {
+  GITHUB_CHECKS_OBSERVER_ID,
+  githubChecksObserver,
+  type GithubChecksEntry,
+  type GithubChecksParams,
+} from "./std/observe-github-checks.js";
+export {
+  HTTP_STATUS_OBSERVER_ID,
+  httpStatusObserver,
+  type HttpStatusEntry,
+  type HttpStatusParams,
+} from "./std/observe-http-status.js";
 export { planProtocol } from "./std/plan.js";
 export { CaseStoryRow, CasesRow, caseStory, cases } from "./std/queries.js";
 export { readingProtocol, verdictContract, type BlindReaderSpec } from "./std/reading.js";
