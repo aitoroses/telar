@@ -75,5 +75,7 @@ reads them as three read-only tables beside `facts` and `spec_artifacts`:
 trail records. Telar fills them from a replay only when the query's SQL names
 one of them, which SQLite's authorizer reports when the statement is
 prepared, so queries that do not name them cost what they cost before.
-Every word a person reads is composed by the query, in TypeScript. See
+The tables hold every case, which is safe while a query runs only as the host;
+when `read.query` and seat queries land, they are built through the reader's
+`ReadScope`, so a case out of view stays absent (ADR 0050 D2). Every word a person reads is composed by the query, in TypeScript. See
 [Queries](../reference/queries.md#the-read-model).
