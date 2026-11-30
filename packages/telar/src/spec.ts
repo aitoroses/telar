@@ -255,6 +255,7 @@ export type {
   ProcessGrantDecl,
   ProtocolDecl,
   RecordMode,
+  RoleBindingDecl,
   RoleDecl,
   RosterDecl,
   SchemaAnnotations,

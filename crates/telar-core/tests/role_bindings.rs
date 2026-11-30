@@ -95,10 +95,11 @@ mod tests {
         side["protocols"]["side"]["children"] = json!([]);
         side["protocols"]["conv"]["children"] = json!(["outcome", "side"]);
         let problems = admit(&side).unwrap_err();
-        let route = problems
+        let message = &problems
             .iter()
-            .find(|p| p.kind.code() == "BINDING_ANCESTOR_NOT_ABOVE");
-        let message = route.map(|p| p.message.as_str()).unwrap_or_default();
+            .find(|p| p.kind.code() == "BINDING_ANCESTOR_NOT_ABOVE")
+            .unwrap()
+            .message;
         assert!(message.contains("conv -> side"), "{problems:?}");
         assert!(
             message.contains("fix: open side only under outcome"),

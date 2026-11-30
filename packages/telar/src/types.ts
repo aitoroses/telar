@@ -365,8 +365,15 @@ export interface GranteeGrantsDecl {
   readonly git?: GitGrantDecl | undefined;
 }
 
+export type RoleBindingDecl<Field extends string = string, Protocol extends string = string> =
+  | { readonly by: "case" }
+  | { readonly by: "all" }
+  | { readonly by: "field"; readonly field: Field }
+  | { readonly by: "ancestor"; readonly protocol: Protocol };
+
 export interface RosterDecl {
   readonly seating: Rec<SeatBindingDecl>;
+  readonly bindings?: Rec<RoleBindingDecl>;
   readonly caps: Rec<number>;
   readonly spendCapUsd?: number;
   readonly grants: Rec<GranteeGrantsDecl>;
