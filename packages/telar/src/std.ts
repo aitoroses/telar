@@ -75,7 +75,20 @@ export {
   type CommandEntry,
   type CommandParams,
 } from "./std/observe-command.js";
+export {
+  GITHUB_CHECKS_OBSERVER_ID,
+  githubChecksObserver,
+  type GithubChecksEntry,
+  type GithubChecksParams,
+} from "./std/observe-github-checks.js";
+export {
+  HTTP_STATUS_OBSERVER_ID,
+  httpStatusObserver,
+  type HttpStatusEntry,
+  type HttpStatusParams,
+} from "./std/observe-http-status.js";
 export { planProtocol } from "./std/plan.js";
+export { CaseStoryRow, CasesRow, caseStory, cases } from "./std/queries.js";
 export { readingProtocol, verdictContract, type BlindReaderSpec } from "./std/reading.js";
 export {
   SCHEDULE_SOURCE_ID,

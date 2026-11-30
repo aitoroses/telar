@@ -76,6 +76,7 @@ mod tests {
 
     const INST: &str = concat!(
         "import { answer, contract, defineClass, defineInstallation, defineSource, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { caseStory, cases } from \"telar/std\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
@@ -93,7 +94,7 @@ mod tests {
         "  } });\n",
         "const where = defineSource({ id: \"acme/source/where/1\", options: none, event: { title: text },\n",
         "  poll: ({ options }, powers) => once(powers.process({ executable: \"/bin/pwd\", args: [], cwd: String(Reflect.get(options, \"cwd\")) }).stdout.trim()) });\n",
-        "export const acme = defineInstallation({ name: \"acme\", sources: [ping, sneak, where], capabilities: [\"process\"],\n",
+        "export const acme = defineInstallation({ name: \"acme\", queries: [cases, caseStory], sources: [ping, sneak, where], capabilities: [\"process\"],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({\n",
         "    name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: __GRANTS__ },\n",

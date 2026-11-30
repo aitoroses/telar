@@ -64,6 +64,7 @@ mod tests {
 
     const INST: &str = concat!(
         "import { answer, contract, defineClass, defineInstallation, defineSource, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { caseStory, cases } from \"telar/std\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
@@ -75,7 +76,7 @@ mod tests {
         "} } };\n",
         "const always = defineSource({ id: \"acme/source/always/1\", options: opts, event: { title: text },\n",
         "  poll: ({ options }) => [{ key: \"first\", at: \"2026-01-01T00:00:00Z\", data: { title: options.title } }] });\n",
-        "export const acme = defineInstallation({ name: \"acme\", sources: [always],\n",
+        "export const acme = defineInstallation({ name: \"acme\", queries: [cases, caseStory], sources: [always],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({\n",
         "    name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: {} },\n",
@@ -132,7 +133,7 @@ mod tests {
 
     const SCHEDULE_INST: &str = concat!(
         "import { answer, contract, defineClass, defineInstallation, defineSource, fields, installation, protocol, role, step, t } from \"telar/spec\";\n",
-        "import { schedule } from \"telar/std\";\n",
+        "import { caseStory, cases, schedule } from \"telar/std\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
@@ -143,7 +144,7 @@ mod tests {
         "    ...nows.flatMap((now) => schedule.poll({ now, options }, powers)),\n",
         "    ...schedule.poll({ now: \"2026-03-29T02:00:00.000Z\", options: { at: \"02:30\", tz: \"Europe/Madrid\" } }, powers),\n",
         "  ] });\n",
-        "export const acme = defineInstallation({ name: \"acme\", sources: [replay],\n",
+        "export const acme = defineInstallation({ name: \"acme\", queries: [cases, caseStory], sources: [replay],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({\n",
         "    name, governedBy: ops, roles: [w], classes: [ops], root: round, protocols: [round],\n",
         "    roster: { seating: {}, caps: {}, grants: {} },\n",

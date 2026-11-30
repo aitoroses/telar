@@ -209,6 +209,27 @@ export function checkObserver(
       out.push({ rule: "pure", message: `${where}: two observations of the same world differ` });
     }
   }
+  const poweredCase = fixture.cases.find((c) => c.powers !== undefined);
+  if (poweredCase !== undefined) {
+    try {
+      observer.dispatch(
+        {
+          observer: observer.id,
+          check: poweredCase.check,
+          args: poweredCase.args,
+          params: fixture.params,
+        },
+        UNGRANTED_POWERS,
+      );
+      out.push({ rule: "grant", message: "observer succeeded with ungranted powers" });
+    } catch (err) {
+      const code: unknown =
+        typeof err === "object" && err !== null ? Reflect.get(err, "code") : undefined;
+      if (code !== "GRANT_REFUSED") {
+        out.push({ rule: "grant", message: `expected GRANT_REFUSED, got ${String(code ?? err)}` });
+      }
+    }
+  }
   return out;
 }
 
