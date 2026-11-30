@@ -76,6 +76,10 @@ An effect that changes the world, such as opening a draft PR. Each action has a 
 and says how it is reverted when its case is cancelled and released when its case ends (User, 2026-11-27, [ADR 0006](docs/adr/0006-the-core-has-few-words-and-an-answer-has-a-declared-shape.md)).
 _Avoid_: None recorded.
 
+**Source**:
+The part of the world that starts work: it turns events into cases, each event recorded as the `case-opened` fact it causes ([ADR 0047](docs/adr/0047-a-world-event-opens-a-case.md)).
+_Avoid_: trigger, cron.
+
 **Class**:
 Who must authorize an action, such as the User's yes. The installation names its classes;
 telar enforces them (User, 2026-11-27, [ADR 0006](docs/adr/0006-the-core-has-few-words-and-an-answer-has-a-declared-shape.md)).

@@ -343,6 +343,15 @@ pub enum OpenOrigin {
         message: FactId,
         attempt: Attempt,
     },
+    Source(SourceEvent),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceEvent {
+    pub instance: NonEmptyString,
+    pub source: NonEmptyString,
+    pub key: NonEmptyString,
+    pub at: NonEmptyString,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
