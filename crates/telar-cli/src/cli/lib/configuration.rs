@@ -5,6 +5,7 @@ use super::installation::{
     prepare_module, read_module, verify_source,
 };
 use super::js_transport::{JsTransport, installation_capabilities};
+use super::observers::validate_observers_with_installation;
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::{GitHubRelease, telar_cache};
 use super::runner_impl::validate_seating_with_installation;
@@ -250,7 +251,8 @@ fn admit_world(
 ) -> Result<(), Refusal> {
     admit_actions(spec)?;
     validate_seating_with_installation(transport, config)?;
-    validate_sources_with_installation(transport, config, spec)
+    validate_sources_with_installation(transport, config, spec)?;
+    validate_observers_with_installation(transport, spec)
 }
 
 fn admitted_config() -> Result<AdmittedConfig, ConfigFailure> {

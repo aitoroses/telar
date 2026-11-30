@@ -58,13 +58,13 @@ export const closedOf = defineQuery({
 
 ## 2. Register the query and prove it on a scenario trail
 
-Register the query in `defineInstallation({ queries })` and add a `TrailProof` in `test` that runs `closedByProtocol.sql` on the trail produced by a scenario:
+Register the query in `defineInstallation({ queries })` and add a `TrailProof` in `test` that runs it on the trail a scenario produces. A proof names the query and its `args`, and `rows` are the decoded rows it must return:
 
 ```ts
 export const demo = defineInstallation({
   name: "demo",
   spec: buildSpec,
-  queries: [closedByProtocol],
+  queries: [closedByProtocol, closedOf],
   test: (_cfg, spec) => [
     {
       scenario: scenario({
@@ -79,11 +79,8 @@ export const demo = defineInstallation({
         .answer({ case: "$r", seat: "$rev", payload: { approved: true, note: "Ready" } })
         .build(),
       proofs: [
-        {
-          name: closedByProtocol.name,
-          sql: closedByProtocol.sql,
-          rows: [{ protocol: "request", closed: 1 }],
-        },
+        { query: closedByProtocol, rows: [{ protocol: "request", closed: 1 }] },
+        { query: closedOf, args: { protocol: "request" }, rows: [{ closed: 1 }] },
       ],
     },
   ],
@@ -98,7 +95,7 @@ Verify the scenario and its SQL proof from the team's configuration directory:
 telar test
 ```
 
-`telar test` replays the scenario trail, runs each proof read-only on the resulting SQLite database, and fails if the returned rows differ.
+`telar test` replays the scenario trail, runs each proof's query read-only on the resulting SQLite database as `telar show` runs it (bind the args, select, decode with `row`), and fails if the decoded rows differ. A proof's query must be listed in `queries`.
 
 To prove that a check bites, return a mutant beside it: `{ scenario, failsWith: "<text>" }`. A test with `failsWith` takes no proofs. It holds only if the scenario fails and its failure output contains the text. Name the refusal code when the failure has one, for example `[UNBOUNDED_CYCLE]`. `telar explore` skips it.
 

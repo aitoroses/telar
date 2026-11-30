@@ -44,6 +44,12 @@ const request = protocol("request", {
   ],
 });
 
+const oneCase = defineQuery({
+  name: "one-case",
+  sql: "SELECT 1 AS n",
+  row: { "~standard": { version: 1, vendor: "test", validate: (value: unknown) => ({ value }) } },
+});
+
 describe("defineInstallation", () => {
   it("types a test that must fail apart from one with proofs", () => {
     const spec = installation({
@@ -68,6 +74,7 @@ describe("defineInstallation", () => {
     let specBuilds = 0;
     const demo = defineInstallation({
       name: "demo",
+      queries: [oneCase],
       config: (settings: { readonly name: string; readonly label?: string }) => ({
         name: settings.name,
         label: settings.label ?? "default",
@@ -106,7 +113,7 @@ describe("defineInstallation", () => {
           scenario: scenario({ id: "demo/test", title: "opens", spec })
             .open("$r", { protocol: request, data: { title: "Ship" } })
             .build(),
-          proofs: [{ name: "one-case", sql: "SELECT 1 AS n", rows: [{ n: 1 }] }],
+          proofs: [{ query: oneCase, rows: [{ n: 1 }] }],
         },
       ],
       fills: {
@@ -185,7 +192,7 @@ describe("defineInstallation", () => {
       value: [
         {
           scenario: { id: "demo/test", spec: cfg.spec },
-          proofs: [{ name: "one-case", sql: "SELECT 1 AS n", rows: [{ n: 1 }] }],
+          proofs: [{ query: "one-case", sql: "SELECT 1 AS n", params: {}, rows: [{ n: 1 }] }],
         },
       ],
     });
