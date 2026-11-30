@@ -78,7 +78,7 @@ telar implements no Git and no workspace. `contained_cwd` allows the `process` a
 
 ### 8. `telar/std` ships `gitWorkspace` in TypeScript
 
-`gitWorkspace` is a std helper an installation calls under its own process grant. It runs `git clone --bare` (never `--mirror`), `git fetch` under a per-repo lock, several repos per workspace. The engine and the host never call it. It is user land, as ADR 0012 requires of std.
+`gitWorkspace` is a std helper an installation calls under its own process grant. It keeps a bare repository per repo (never a mirror), runs `git fetch` under a per-repo lock, and serves several repos per workspace. The engine and the host never call it. It is user land, as ADR 0012 requires of std.
 
 ### 9. Live rules
 
@@ -96,5 +96,5 @@ The trail stores no files. A ref is a claim ("I left it here"), not a guarantee.
 
 - Each W71 order deletes what its part replaces, in the same PR: the workspace-path seat rule never lands; `installation.mjs` and `installation.d.mts` stop being committed in the installation's repository; `telar show <query>` becomes `telar query`; `workspaces/<case>/` leaves telar's home.
 - `seats/<seat>.json` holds each seat's runner ref only in state today. §2 requires the trail to hold it before state counts as regenerable.
-- telar-std's Rust Git and GitHub effects (`gitPush`, `githubChecks`, `githubMerge`, the `github-checks` observer) contradict §1. The architect decides their home before W67.4 ports `github-checks`.
+- Every Git and GitHub piece in std contradicts §1: the Rust effects (`gitPush`, `githubChecks`, `githubMerge`, the `github-checks` observer) and the TypeScript actions `gitFetch` and `gitGrepCount` (#250). The architect decides the home of all of them at once, before W67.4 ports `github-checks`.
 - ADR 0042's blobs (`data` holds `trail.sqlite` and the blobs) are gone. Nothing replaces them but refs.
