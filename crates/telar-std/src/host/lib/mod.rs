@@ -8,8 +8,8 @@ pub use self::nudge::{
     decide_pass, short_digest,
 };
 pub use self::runner::{
-    RunnerReport, RunnerState, SeatRef, SeatRunnerState, format_utc_iso, parse_runner_report,
-    record_report,
+    RunnerReport, RunnerState, SeatRef, SeatRunnerState, format_utc_iso, hold_ref,
+    parse_runner_report, record_report, recorded_ref,
 };
 pub use self::seat::{SeatAddress, SeatCli, TELAR_SEAT_ENV, nudge_prompt, start_prompt};
 pub use self::source::{SourceInstance, SourcePoll, SourceProblem, parse_sources, poll_source};

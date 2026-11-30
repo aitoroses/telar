@@ -12,7 +12,7 @@ use crate::loader::{
 use crate::matcher::{
     entry_to_match_value, matches_subset, substitute_aliases, substitute_exact_aliases,
 };
-use crate::plugin::{PluginHost, PluginSet, StdioSendGate};
+use crate::plugin::{PluginError, PluginHost, PluginSet, StdioSendGate};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -379,7 +379,13 @@ fn execute_steps(
             scenario_config: scenario.config.as_ref(),
         };
         let mut result = run_single_input(idx, &step.input, &mut ctx)?;
-        finish_step_effects((idx, step, scenario), &mut engine, &mut result, &mut state)?;
+        finish_step_effects(
+            (idx, step, scenario),
+            &mut engine,
+            &plugin_host,
+            &mut result,
+            &mut state,
+        )?;
         all_entries.extend(result.entries.iter().cloned());
         let view = RunView {
             engine: &engine,
@@ -416,6 +422,7 @@ struct StepState {
 fn finish_step_effects(
     (idx, step, scenario): (usize, &ScenarioStep, &LoadedScenario),
     engine: &mut Engine<SqliteTrailStore, ManualClock>,
+    plugins: &Rc<RefCell<PluginHost>>,
     result: &mut StepResult,
     state: &mut StepState,
 ) -> Result<(), ScenarioOutcome> {
@@ -441,8 +448,9 @@ fn finish_step_effects(
             .map_err(failed)?;
         result.entries.extend(drained);
         loop {
-            let observed = drain_world_network(idx, scenario, engine, &mut state.observed_failed)
-                .map_err(failed)?;
+            let observed =
+                drain_world_network(idx, scenario, engine, plugins, &mut state.observed_failed)
+                    .map_err(failed)?;
             let paid = drain_world_actions(idx, scenario, engine, &mut state.action_calls)
                 .map_err(failed)?;
             if observed.is_empty() && paid.is_empty() {
@@ -729,10 +737,13 @@ fn run_adopt_input(ctx: &mut StepCtx<'_>, spec: &InstallationSpec) -> StepResult
 fn run_source_poll(ctx: &mut StepCtx<'_>, instance: &SourceInstance) -> StepResult {
     let plugins = ctx.plugins;
     let poll = poll_source(ctx.engine, instance, |point, args| {
-        plugins
-            .borrow_mut()
-            .exchange_world(point, args)
-            .map_err(|e| format!("SOURCE_ERROR: {e}"))
+        plugins.borrow_mut().call_world(point, args).map_err(|e| {
+            if let PluginError::Reported { code, message } = &e {
+                format!("SOURCE_ERROR: {code}: {message}")
+            } else {
+                format!("SOURCE_ERROR: {point}: {e}")
+            }
+        })
     });
     let Some(problem) = poll.problems.first() else {
         return StepResult::ok(poll.entries);

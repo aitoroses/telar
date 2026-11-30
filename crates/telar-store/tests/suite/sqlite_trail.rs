@@ -1,8 +1,10 @@
 #[cfg(test)]
 mod tests {
-    use rusqlite::Connection;
+    use rusqlite::types::Value as SqlValue;
+    use rusqlite::{Connection, Row};
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
     use std::fs;
     use std::path::Path;
     use telar_core::case::{
@@ -25,7 +27,7 @@ mod tests {
     };
     use telar_powers::files::FilesPower;
     use telar_scratch::scratch;
-    use telar_store::sqlite::SqliteTrailStore;
+    use telar_store::sqlite::{SqliteTrailStore, ViewFilter};
 
     const GATED_SPEC_JSON: &str =
         include_str!("../../../../docs/design/examples/t2-gated-check.spec.json");
@@ -793,5 +795,119 @@ mod tests {
             matches!(replayed, Err(ReplayError::UnjustifiedTransition { .. })),
             "{replayed:?}"
         );
+    }
+
+    type RawFact = (
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        &'static str,
+    );
+
+    const VIEW_FACTS: [RawFact; 12] = [
+        ("f-1", "case-opened", Some("c1"), "{}"),
+        ("f-2", "message-recorded", Some("c1"), "{}"),
+        (
+            "f-3",
+            "message-delivered",
+            Some("c1"),
+            r#"{"message":"f-2","seat_id":"s-a"}"#,
+        ),
+        ("f-4", "message-recorded", Some("c1"), "{}"),
+        (
+            "f-5",
+            "message-delivered",
+            Some("c1"),
+            r#"{"message":"f-4","seat_id":"s-b"}"#,
+        ),
+        ("f-6", "ack-missed", Some("c1"), r#"{"message":"f-4"}"#),
+        (
+            "f-7",
+            "message-read",
+            Some("c1"),
+            r#"{"message":"f-2","seat_id":"s-a"}"#,
+        ),
+        (
+            "f-8",
+            "child-ended",
+            Some("c1"),
+            r#"{"child_case_id":"c2"}"#,
+        ),
+        (
+            "f-9",
+            "child-ended",
+            Some("c1"),
+            r#"{"child_case_id":"c3"}"#,
+        ),
+        ("f-10", "case-opened", Some("c2"), "{}"),
+        ("f-11", "seat-bound", None, r#"{"seat_id":"s-a"}"#),
+        ("f-12", "seat-bound", None, r#"{"seat_id":"s-z"}"#),
+    ];
+
+    fn view_ids(store: &SqliteTrailStore, seat: Option<&str>, upto: u64) -> Vec<String> {
+        let cases: BTreeSet<String> = ["c1", "c3"].map(String::from).into();
+        let seats: BTreeSet<String> = ["s-a"].map(String::from).into();
+        let filter = ViewFilter {
+            cases: &cases,
+            seats: &seats,
+            seat,
+            upto,
+        };
+        let view = store.view(&filter).unwrap();
+        view.handle()
+            .query_rows("SELECT id FROM facts ORDER BY seq", &[], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn cells(row: &Row<'_>) -> rusqlite::Result<Vec<String>> {
+        let count = row.as_ref().column_count();
+        (0..count)
+            .map(|i| row.get::<_, SqlValue>(i).map(|v| format!("{v:?}")))
+            .collect()
+    }
+
+    fn fact_row(store: &SqliteTrailStore, id: &str) -> Vec<Vec<String>> {
+        store
+            .handle()
+            .query_rows("SELECT * FROM facts WHERE id = ?1", &[&id], cells)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_view_copies_only_the_facts_its_reader_may_see_with_every_column() {
+        let store = SqliteTrailStore::open_in_memory().unwrap();
+        let db = store.handle();
+        db.execute_batch("INSERT INTO spec_artifacts VALUES ('h', '{}', 0)")
+            .unwrap();
+        for (id, kind, case, payload) in VIEW_FACTS {
+            db.execute(
+                "INSERT INTO facts (batch_id, id, at_ms, kind, case_id, spec_version, source, ref, method, payload) VALUES ('b', ?1, 7, ?2, ?3, 'h', 'src', 'r', 'm', ?4)",
+                &[&id, &kind, &case, &payload],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            view_ids(&store, Some("s-a"), 12),
+            ["f-1", "f-2", "f-3", "f-7", "f-9", "f-11"]
+        );
+        assert_eq!(view_ids(&store, Some("s-a"), 2), ["f-1"]);
+        assert_eq!(view_ids(&store, None, 4), ["f-1", "f-2", "f-3", "f-4"]);
+        assert_eq!(
+            view_ids(&store, None, 12),
+            [
+                "f-1", "f-2", "f-3", "f-4", "f-5", "f-6", "f-7", "f-9", "f-11"
+            ]
+        );
+        let cases: BTreeSet<String> = ["c1"].map(String::from).into();
+        let none = BTreeSet::new();
+        let view = store
+            .view(&ViewFilter {
+                cases: &cases,
+                seats: &none,
+                seat: None,
+                upto: 12,
+            })
+            .unwrap();
+        assert_eq!(fact_row(&view, "f-1"), fact_row(&store, "f-1"));
     }
 }
