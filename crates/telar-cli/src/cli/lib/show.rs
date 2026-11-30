@@ -39,7 +39,7 @@ pub(super) fn parse_show_args(rest: &[String], verb: Verb) -> Result<ShowArgs, S
         (Verb::Read, [message]) if !message.starts_with('-') => FactId::new(message)
             .map(ShowArgs::Read)
             .map_err(|e| format!("INVALID_MESSAGE: {e}")),
-        (Verb::Show, _) => Err(String::from("usage: telar show [<query>]")),
+        (Verb::Show, _) => Err(String::from("usage: telar show [<query> [<arg>...]]")),
         (Verb::Read, _) => Err(String::from("usage: telar read <message>")),
     }
 }

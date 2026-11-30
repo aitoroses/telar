@@ -20,6 +20,7 @@ mod release;
 mod replay;
 mod sdk;
 mod show;
+mod std_queries;
 mod suite;
 mod typescript;
 
@@ -64,7 +65,7 @@ const HELP: &str = "usage: telar <verb>
   adopt                 show the installation's version change and adopt it
   host [--once]         run the installation
   show                  the seat's debts, cases and messages, or the host view with no TELAR_SEAT
-  show <query>          run a query the installation declares
+  show <query> [args]   run a std query (cases, case-story <id>) or a query the installation declares
   read <message>        print a message and record the read
   answer <case> [file]  print the draft, or check and submit the file (--dry-run only checks)
   test                  run the installation's scenarios
@@ -83,7 +84,7 @@ enum Command {
     Explore(ExploreArgs),
     Answer(SeatAnswerArgs),
     Show(ShowArgs),
-    Query(String),
+    Query(String, Vec<String>),
     Host(HostMode),
 }
 
@@ -112,7 +113,9 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
         Ok(Command::Explore(explore_args)) => cmd_explore(&explore_args, &mut streams),
         Ok(Command::Answer(answer_cmd)) => cmd_answer(&answer_cmd, &cli_env, &mut streams),
         Ok(Command::Show(show_args)) => cmd_show(&show_args, &cli_env, &mut streams),
-        Ok(Command::Query(name)) => cmd_query(&name, &cli_env, &mut streams),
+        Ok(Command::Query(name, query_args)) => {
+            cmd_query(&name, &query_args, &cli_env, &mut streams)
+        }
         Ok(Command::Host(mode)) => cmd_host(mode, &cli_env, &mut streams),
         Err(msg) => {
             writeln!(streams.err, "error: {msg}")?;
@@ -149,8 +152,13 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         (Some("answer"), _) => {
             parse_answer_args(args.get(1..).unwrap_or_default()).map(Command::Answer)
         }
-        (Some("show"), Some(name)) if args.len() == 2 && !name.starts_with('-') => {
-            Ok(Command::Query(name.to_owned()))
+        (Some("show"), Some(name)) if !name.starts_with('-') => {
+            let query_args = args.get(2..).unwrap_or_default();
+            if query_args.iter().any(|arg| arg.starts_with('-')) {
+                Err(String::from("usage: telar show [<query> [<arg>...]]"))
+            } else {
+                Ok(Command::Query(name.to_owned(), query_args.to_vec()))
+            }
         }
         (Some("show"), _) => {
             parse_show_args(args.get(1..).unwrap_or_default(), Verb::Show).map(Command::Show)

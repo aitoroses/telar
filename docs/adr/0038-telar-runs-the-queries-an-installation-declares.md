@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. User, 2026-11-29 (Q8).
+Accepted. User, 2026-11-29 (Q8); amended 2026-11-30 ([telar#205](https://github.com/aitoroses/telar/issues/205)).
 
 ## Decision
 
@@ -25,6 +25,23 @@ or field requires a new version.
 An installation lists its queries in `defineInstallation({ queries })`, each made
 by `defineQuery({ name, sql, row })` from `telar/spec`. `row` is a Standard
 Schema; an Effect schema passes through `Schema.toStandardSchemaV1`. `telar/std`
-ships `judgmentAccuracy`. `telar show <query>` runs one
+ships `judgmentAccuracy`. `telar show <query> [<arg>...]` runs one
 ([ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md)).
 Built in [telar#131](https://github.com/aitoroses/telar/issues/131).
+
+### Built-in std queries (2026-11-30)
+
+Telar also ships built-in std queries that every installation gets on
+`telar show <query> [<arg>...]` without declaring them in
+`defineInstallation({ queries })`, because they depend only on `telar.trail/1`
+and the engine's replay model:
+
+- `cases`: lists each case with its `protocol`, `state`, `phase`, `parent`,
+  `enteredAt`, `timeInStateMs`, and `waitingOn` roles.
+- `case-story <id>`: lists one case's facts in append order as `seq`, `id`,
+  `when`, `kind`, `who`, `what`, and `why`.
+
+Built-in std queries obey the same rules as declared queries: they run read-only
+on the installation's trail, return `{"query","rows"}`, and are refused under
+`TELAR_SEAT` (`QUERY_NEEDS_HOST`). Their names (`cases`, `case-story`) are
+reserved in `defineQuery`. See [Queries](../reference/queries.md).

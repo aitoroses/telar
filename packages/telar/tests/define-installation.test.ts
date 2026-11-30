@@ -6,6 +6,7 @@ import {
   contract,
   defineClass,
   defineInstallation,
+  defineQuery,
   engine,
   fields,
   fromAnswer,
@@ -201,5 +202,20 @@ describe("defineInstallation", () => {
       code: "UNEXPECTED_FRAME",
       message: "Expected call frame, got ping",
     });
+  });
+
+  it("reserves built-in std query names in defineQuery", () => {
+    const anyRow = {
+      "~standard": {
+        version: 1 as const,
+        vendor: "test",
+        validate: (value: unknown) => ({ value }),
+      },
+    };
+    for (const reserved of ["cases", "case-story"]) {
+      expect(() => defineQuery({ name: reserved, sql: "SELECT 1", row: anyRow })).toThrow(
+        /reserved for a built-in telar std query/,
+      );
+    }
   });
 });

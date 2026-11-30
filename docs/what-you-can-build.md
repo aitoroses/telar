@@ -124,7 +124,8 @@ the checks and brings back evidence.
 ## Measures, queries and views
 
 Every fact is typed and stored in the append-only trail (see [Trail](reference/trail.md) for the
-`telar.trail/1` tables and fact kinds). Measures (cost, tokens,
+`telar.trail/1` tables and fact kinds, and [Queries](reference/queries.md) for built-in std queries
+and `defineQuery`). Measures (cost, tokens,
 durations, review findings, check results) are read by named queries over those facts, with fixed
 dimensions: case, project, role, seat, model, account and spec version. So questions like "which
 model's changes need the fewest review rounds?" or "does the new protocol version reach production

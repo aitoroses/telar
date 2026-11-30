@@ -175,7 +175,7 @@ Every verb reads its context from `telar.config.ts`, the installation's home, an
 | Operator | `telar host [--once]` | Creates the installation home and runs the host loop (or one pass) |
 | Operator | `telar adopt` | Adopts the current locked spec version onto an existing trail |
 | Operator, seat | `telar replay` | Replays the installation's trail from its home |
-| Seat, operator | `telar show` | Shows a seat's view (`TELAR_SEAT`) or the host view |
+| Seat, operator | `telar show [<query> [args]]` | Shows a seat's view (`TELAR_SEAT`), the host view, or runs a query (`cases`, `case-story <id>`, or declared) |
 | Seat | `telar read <message>` | Prints a message and records the read |
 | Seat | `telar answer <case> [file]` | Prints a draft (no file) or checks and submits an answer (`--dry-run` checks only) |
 
@@ -184,6 +184,7 @@ Every verb reads its context from `telar.config.ts`, the installation's home, an
 - [GLOSSARY.md](GLOSSARY.md) defines core concepts and vocabulary.
 - [docs/what-you-can-build.md](docs/what-you-can-build.md) explains patterns built on the three needs.
 - [docs/reference/actions.md](docs/reference/actions.md) describes action declarations, grants, and built-in std actions.
+- [docs/reference/queries.md](docs/reference/queries.md) describes built-in std queries and installation-declared queries.
 - [docs/reference/trail.md](docs/reference/trail.md) describes `telar.trail/1` tables and fact kinds.
 - [docs/structure.md](docs/structure.md) explains structural rules A1 to A7.
 - [docs/adr/](docs/adr/) holds architecture decision records.

@@ -218,7 +218,9 @@ fn advance_live_clock(opened: &mut OpenedTrail) -> Result<(), String> {
     let current = opened.engine.clock_mut().now_utc_ms();
     let next = TimestampMs::new(wall.as_i64().max(current.as_i64()));
     opened.engine.clock_mut().set(next);
-    drop(opened.engine.advance_clock().map_err(|e| engine_err(&e))?);
+    if opened.engine.next_deadline().is_some_and(|due| due < next) {
+        drop(opened.engine.advance_clock().map_err(|e| engine_err(&e))?);
+    }
     Ok(())
 }
 

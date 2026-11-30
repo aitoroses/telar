@@ -35,12 +35,19 @@ export class QueryError extends Error {
 }
 
 const QUERY_NAME = /^[a-z][a-z0-9-]*$/;
+const RESERVED_STD_QUERIES = new Set(["cases", "case-story"]);
 
 export function defineQuery<Row>(query: Query<Row>): Query<Row> {
   if (!QUERY_NAME.test(query.name)) {
     throw new QueryError(
       "INVALID_QUERY",
       `query name ${JSON.stringify(query.name)} must match ${String(QUERY_NAME)}`,
+    );
+  }
+  if (RESERVED_STD_QUERIES.has(query.name)) {
+    throw new QueryError(
+      "INVALID_QUERY",
+      `query name ${JSON.stringify(query.name)} is reserved for a built-in telar std query`,
     );
   }
   const sql = query.sql.trim();

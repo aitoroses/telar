@@ -54,8 +54,8 @@ mod tests {
             self.data.join("telar").join("acme").join("trail.sqlite")
         }
 
-        fn show(&self, query: &str) -> (i32, Value) {
-            let out = self.telar().args(["show", query]).output().unwrap();
+        fn show_args(&self, args: &[&str]) -> (i32, Value) {
+            let out = self.telar().arg("show").args(args).output().unwrap();
             let stream = if out.status.success() {
                 &out.stdout
             } else {
@@ -63,8 +63,12 @@ mod tests {
             };
             let text = String::from_utf8_lossy(stream);
             let parsed = serde_json::from_str(text.trim())
-                .unwrap_or_else(|err| panic!("show {query}: {err}: {text}"));
+                .unwrap_or_else(|err| panic!("show {args:?}: {err}: {text}"));
             (out.status.code().unwrap(), parsed)
+        }
+
+        fn show(&self, query: &str) -> (i32, Value) {
+            self.show_args(&[query])
         }
 
         fn refused(&self, query: &str) -> Value {
@@ -161,5 +165,159 @@ export const call = acme.call;
         let refusal: Value =
             serde_json::from_slice(&out.get_output().stderr).unwrap_or(Value::Null);
         assert_eq!(refusal["code"], "QUERY_NEEDS_HOST");
+    }
+
+    const SHOW_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
+
+    fn json_i64(val: &Value) -> i64 {
+        serde_json::from_value(val.clone()).unwrap_or_else(|e| panic!("expected i64: {val}: {e}"))
+    }
+
+    fn seeded_std_team(tag: &str) -> Team {
+        let root = scratch(tag).unwrap();
+        let (dir, data) = (root.join("team"), root.join("xdg-data"));
+        fs::create_dir_all(dir.join("home/.config/telar/acme")).unwrap();
+        let spec = fs::read_to_string(Path::new(SHOW_FIXTURES).join("show.spec.json")).unwrap();
+        fs::write(
+            dir.join("installation.js"),
+            format!("import {{ defineInstallation }} from \"telar/spec\";\nexport const acme = defineInstallation({{ name: \"acme\", spec: () => ({spec}) }});\nexport const declare = acme.declare;\nexport const call = acme.call;\n"),
+        )
+        .unwrap();
+        let team = Team {
+            _root: root,
+            dir,
+            data,
+        };
+        team.telar()
+            .args(["init", "./installation.js"])
+            .assert()
+            .code(0);
+        assert_eq!(team.show_args(&["cases"]).1["code"], "NO_TRAIL");
+        assert_eq!(
+            team.show_args(&["case-story", "c-000001"]).1["code"],
+            "NO_TRAIL"
+        );
+        fs::create_dir_all(team.trail().parent().unwrap()).unwrap();
+        write_trail(
+            &Path::new(SHOW_FIXTURES).join("base.scenario.json"),
+            &team.trail(),
+            &[],
+        )
+        .unwrap();
+        let verdict = team.dir.join("verdict.json");
+        fs::write(&verdict, "{}").unwrap();
+        team.telar()
+            .env("TELAR_SEAT", "acme/s-000002")
+            .args(["answer", "c-000002", verdict.to_str().unwrap()])
+            .assert()
+            .code(0);
+        team
+    }
+
+    type ExpectedCase<'a> = (&'a str, &'a str, &'a str, &'a str, Option<&'a str>);
+
+    fn assert_case_row(row: &Value, exp: ExpectedCase<'_>, waiting: &Value) {
+        assert_eq!(row["case"].as_str(), Some(exp.0));
+        assert_eq!(row["protocol"].as_str(), Some(exp.1));
+        assert_eq!(row["state"].as_str(), Some(exp.2));
+        assert_eq!(row["phase"].as_str(), Some(exp.3));
+        assert_eq!(row["parent"].as_str(), exp.4);
+        assert_eq!(&row["waitingOn"], waiting);
+        assert!(json_i64(&row["enteredAt"]) >= 0);
+        let dur = json_i64(&row["timeInStateMs"]);
+        assert!(if exp.3 == "open" { dur > 0 } else { dur == 0 }, "{row}");
+    }
+
+    #[test]
+    fn std_query_cases_lists_every_case_without_declaring_queries() {
+        let team = seeded_std_team("telar-std-cases");
+        let before = bytes(&team.trail());
+        let (code, out) = team.show_args(&["cases"]);
+        assert_eq!((code, out["query"].as_str()), (0, Some("cases")));
+        let rows = out["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{out}");
+        assert_case_row(
+            &rows[0],
+            ("c-000001", "outcome", "open", "open", None),
+            &json!([]),
+        );
+        assert_case_row(
+            &rows[1],
+            ("c-000002", "reading", "done", "closed", Some("c-000001")),
+            &json!([]),
+        );
+        assert_case_row(
+            &rows[2],
+            ("c-000003", "reading", "asked", "open", Some("c-000001")),
+            &json!(["reader"]),
+        );
+        assert_eq!(bytes(&team.trail()), before);
+    }
+
+    fn assert_std_refusals(team: &Team) {
+        for (args, expected) in [
+            (&["case-story"][..], "INVALID_QUERY_ARGS"),
+            (
+                &["case-story", "c-000001", "extra"][..],
+                "INVALID_QUERY_ARGS",
+            ),
+            (&["cases", "extra"][..], "INVALID_QUERY_ARGS"),
+            (&["case-story", ""][..], "INVALID_CASE"),
+        ] {
+            assert_eq!(team.show_args(args).1["code"], expected, "{args:?}");
+        }
+        for args in [
+            &["show", "cases"][..],
+            &["show", "case-story", "c-000001"][..],
+        ] {
+            let out = team
+                .telar()
+                .env("TELAR_SEAT", "acme/s-000001")
+                .args(args)
+                .assert()
+                .code(1);
+            let refusal: Value = serde_json::from_slice(&out.get_output().stderr).unwrap();
+            assert_eq!(refusal["code"], "QUERY_NEEDS_HOST", "{args:?}");
+        }
+    }
+
+    #[test]
+    fn std_query_case_story_lists_facts_and_refuses_bad_calls() {
+        let team = seeded_std_team("telar-std-story");
+        let before = bytes(&team.trail());
+        let (code, out) = team.show_args(&["case-story", "c-000002"]);
+        assert_eq!((code, out["query"].as_str()), (0, Some("case-story")));
+        let events = out["rows"].as_array().unwrap();
+        assert!(events.len() >= 6, "{out}");
+        let mut prev_seq = 0_i64;
+        for ev in events {
+            let seq = json_i64(&ev["seq"]);
+            assert!(seq > prev_seq && ev["id"].as_str().unwrap().starts_with("f-"));
+            prev_seq = seq;
+            let _ = json_i64(&ev["when"]);
+            for key in ["kind", "who", "what", "why"] {
+                assert_ne!(ev[key].as_str().unwrap(), "", "{key} empty in {ev}");
+            }
+        }
+        assert!(events.iter().any(|e| e["kind"] == "case-opened"
+            && e["what"].as_str().unwrap().contains("under c-000001")));
+        assert!(
+            events
+                .iter()
+                .any(|e| e["kind"] == "answer-recorded" && e["who"] == "reader (s-000002)")
+        );
+        assert!(events.iter().any(|e| e["kind"] == "case-closed"));
+        let p_rows = team.show_args(&["case-story", "c-000001"]).1["rows"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(p_rows.iter().any(|e| e["kind"] == "child-ended"));
+        assert!(!p_rows.iter().any(|e| e["kind"] == "answer-recorded"));
+        assert_eq!(
+            team.show_args(&["case-story", "c-999999"]).1["rows"],
+            json!([])
+        );
+        assert_std_refusals(&team);
+        assert_eq!(bytes(&team.trail()), before);
     }
 }
