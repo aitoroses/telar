@@ -317,7 +317,6 @@ branded_id!(
     "must match ^<namespace>/<name...>/<version>$"
 );
 
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PluginEvaluatorId {
     full: String,
@@ -361,6 +360,11 @@ impl fmt::Display for PluginEvaluatorId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.full)
     }
+}
+
+#[must_use]
+pub(super) fn is_evaluator_id(value: &str) -> bool {
+    evaluator_namespace(value).is_some()
 }
 
 fn evaluator_namespace(value: &str) -> Option<&str> {

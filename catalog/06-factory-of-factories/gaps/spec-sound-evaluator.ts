@@ -1,5 +1,5 @@
 // Gap: telar admits a spec carried in a case's data: telar admits telar.spec/1 only at its own boundary (telar check, telar adopt), and no evaluator computes that admission inside a run, so the world must be trusted to say a founded spec is sound.
-// expect: evaluator telar.spec-sound is not registered
+// expect: did not declare evaluator:admitting/evaluator/spec-sound/1
 import { scenario } from "telar/scenario";
 import {
   check,
@@ -19,7 +19,7 @@ const user = role("user", { view: "all" });
 const usersYes = defineClass("users-yes", { authorized: [user], admitsImpossible: true });
 const specSound = check("telar.spec-sound", {
   input: contract("spec-input", { spec: nonEmpty }),
-  evaluator: "telar.spec-sound",
+  evaluator: "admitting/evaluator/spec-sound/1",
 });
 const foundingData = fields({ spec: nonEmpty });
 const founding = protocol("founding", {

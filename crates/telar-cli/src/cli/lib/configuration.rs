@@ -1,4 +1,3 @@
-use super::action_admit::admit_actions;
 use super::config_imports::{ImportRef, exports_declare, exports_value, parse_imports};
 use super::installation::{
     CONFIG, LOCK, LoadedImport, candidate_lock, plugin_factory, plugin_factory_with_transport,
@@ -12,6 +11,7 @@ use super::sdk::{
     PathMapping, TYPES_DIR, add_sdk_types, is_sdk_module_key, is_sdk_specifier,
     materialize_sdk_types, sdk_js_modules,
 };
+use super::seam_ids::admit_seam_ids;
 use super::sources::validate_sources_with_installation;
 use super::typescript::{TS_CONFIG, TSRS_VERSION, check_types, strip_types};
 use super::{
@@ -248,7 +248,7 @@ fn admit_world(
     config: &Value,
     spec: &InstallationSpec,
 ) -> Result<(), Refusal> {
-    admit_actions(spec)?;
+    admit_seam_ids(spec)?;
     validate_seating_with_installation(transport, config)?;
     validate_sources_with_installation(transport, config, spec)
 }

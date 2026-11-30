@@ -105,7 +105,7 @@ mod tests {
     fn plugin_check_replays_without_plugin_and_rejects_changed_args() {
         let dir = scratch("t7a-plugin-check").unwrap();
         let (canary, files) = (dir.join("launches.log"), files_power(&dir));
-        let script = majority_script(&canary, "check:guild.majority", "true");
+        let script = majority_script(&canary, "evaluator:guild/evaluator/majority/1", "true");
         let out = run_with(&script, &gated_steps(), Some(&files));
         assert_eq!(out, ScenarioOutcome::Passed { steps_run: 5 });
         assert_eq!(fs::read_to_string(&canary).unwrap().lines().count(), 1);
@@ -132,7 +132,7 @@ mod tests {
         let dir = scratch("t7a-plugin-holds").unwrap();
         let script = majority_script(
             &dir.join("launches.log"),
-            "check:guild.majority",
+            "evaluator:guild/evaluator/majority/1",
             "\\\"yes\\\"",
         );
         let ScenarioOutcome::Failed { failures } = run_with(&script, &gated_steps(), None) else {
@@ -148,7 +148,7 @@ mod tests {
     fn an_undeclared_check_fails_and_an_unconfigured_one_is_unsupported() {
         let dir = scratch("t7a-plugin-fill").unwrap();
         let canary = dir.join("launches.log");
-        let script = majority_script(&canary, "check:guild.other", "true");
+        let script = majority_script(&canary, "evaluator:guild/evaluator/other/1", "true");
         let steps = json!([
             { "input": { "kind": "open", "protocol": "p", "data": { "tag": "ok" }, "as": "c" } },
             { "input": { "kind": "bind-seat", "binding": "all", "role": "lead", "as": "s" } },
@@ -194,8 +194,12 @@ mod tests {
             assert!(!valid(bad).is_empty(), "{bad}");
         }
         let dir = scratch("t7a-plugin-evidence").unwrap();
-        let script = majority_script(&dir.join("launches.log"), "check:guild.majority", "true")
-            .replace(r#"\"evidence\":\"seen\""#, r#"\"evidence\":\"\""#);
+        let script = majority_script(
+            &dir.join("launches.log"),
+            "evaluator:guild/evaluator/majority/1",
+            "true",
+        )
+        .replace(r#"\"evidence\":\"seen\""#, r#"\"evidence\":\"\""#);
         let held = json!([
             { "input": { "kind": "open", "protocol": "p", "data": { "tag": "ok" }, "as": "held" } },
             { "input": { "kind": "bind-seat", "binding": "all", "role": "lead", "as": "s" } },

@@ -113,6 +113,11 @@ impl Fill {
         if raw == "source:poll" {
             return Ok(Self::SourcePoll);
         }
+        if let Some(retired) = raw.strip_prefix("check:") {
+            return Err(PluginError::BadDeclare {
+                message: retired_check_fill(retired),
+            });
+        }
         raw.strip_prefix("evaluator:").map_or_else(
             || {
                 ExtensionPoint::parse(raw)
@@ -152,6 +157,16 @@ impl Fill {
             Self::Runner(_) | Self::SourcePoll => None,
         }
     }
+}
+
+fn retired_check_fill(name: &str) -> String {
+    let renamed = name.split_once('.').map_or_else(
+        || String::from("<namespace>/evaluator/<name>/1"),
+        |(ns, n)| format!("{ns}/evaluator/{n}/1"),
+    );
+    format!(
+        "EVALUATOR_ID_RENAMED: fill check:{name} is retired; declare the evaluator with defineEvaluator({{ id: {renamed:?} }}) and list it in defineInstallation({{ evaluators }})"
+    )
 }
 
 type CollectedFills = (

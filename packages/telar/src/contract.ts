@@ -1,3 +1,9 @@
+import {
+  decodeEvaluation,
+  isValidEvaluatorId,
+  type AnyEvaluator,
+  type EvaluatorArgs,
+} from "./evaluator.js";
 import { PowerError, hostWorldPowers, type WorldPowers } from "./powers.js";
 import {
   isValidRunnerId,
@@ -245,6 +251,51 @@ export function checkRunner<Options>(
       typeof err === "object" && err !== null ? Reflect.get(err, "code") : undefined;
     if (code !== "GRANT_REFUSED")
       add("grant", `expected GRANT_REFUSED, got ${String(code ?? err)}`);
+  }
+  return out;
+}
+
+export interface EvaluatorFixture {
+  readonly cases: readonly { readonly args: EvaluatorArgs; readonly holds: boolean }[];
+}
+
+/** Evaluator contract (W67.5): the host records one call's {holds, evidence?} and replay trusts it. */
+export function checkEvaluator(
+  evaluator: AnyEvaluator,
+  fixture: EvaluatorFixture,
+): ContractViolation[] {
+  const out: ContractViolation[] = [];
+  if (!isValidEvaluatorId(evaluator.id)) {
+    out.push({
+      rule: "id",
+      message: `${evaluator.id} does not match <installation>/evaluator/<name>/<v>`,
+    });
+  }
+  const outcomes = new Set<boolean>();
+  for (const { args, holds } of fixture.cases) {
+    const at = JSON.stringify(args);
+    try {
+      const result = decodeEvaluation(evaluator.id, evaluator.evaluate(args));
+      const again = decodeEvaluation(evaluator.id, evaluator.evaluate(args));
+      outcomes.add(result.holds);
+      if (JSON.stringify(again) !== JSON.stringify(result)) {
+        out.push({ rule: "pure", message: `two evaluations of ${at} differ` });
+      }
+      if (result.holds !== holds) {
+        out.push({
+          rule: "decides",
+          message: `${at} holds ${String(result.holds)}, expected ${String(holds)}`,
+        });
+      }
+    } catch (err) {
+      out.push({ rule: "shape", message: `${at}: ${String(err)}` });
+    }
+  }
+  if (outcomes.size < 2) {
+    out.push({
+      rule: "decides",
+      message: "the fixture must reach both a holding and a failing result",
+    });
   }
   return out;
 }

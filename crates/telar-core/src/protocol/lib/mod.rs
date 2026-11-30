@@ -26,8 +26,8 @@ pub use self::grants::{
 pub use self::ids::{
     ActionId, Attempt, BoundName, CaseId, CasesHash, CheckId, ClassName, FactId, FieldName,
     HashError, IdError, LabelKey, LabelValue, MessageKindName, Namespace, NamespacedName,
-    NonEmptyString, ObserverId, PluginEvaluatorId, ProtocolName, RoleName, RosterHash, SchemaName, Sha256Hex,
-    SpecHash, StateName, StepName, ValidatorId, is_action_id, is_identifier,
+    NonEmptyString, ObserverId, PluginEvaluatorId, ProtocolName, RoleName, RosterHash, SchemaName,
+    Sha256Hex, SpecHash, StateName, StepName, ValidatorId, is_action_id, is_identifier,
 };
 pub use self::instructions::{FieldInstruction, Instructions, Limits, build_instructions};
 pub use self::jcs::{
