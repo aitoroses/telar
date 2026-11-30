@@ -34,6 +34,7 @@ import {
   type TypeDef,
   type TypeSchema,
 } from "../spec.js";
+import { typedRef } from "./brief.js";
 import { compareNumber, type compareNumberArgs } from "./compare.js";
 
 type Rec<V> = Readonly<Record<string, V>>;
@@ -227,7 +228,8 @@ function resolveKind<O extends string>(kind: JudgmentKindDef<O>, q: string): Res
     }
     const nonEmpty = t.string({ nonEmpty: true });
     const refSchema: AnyTypeDef =
-      kind.typedRef ?? t.struct({ kind: nonEmpty, id: nonEmpty, title: nonEmpty });
+      kind.typedRef ??
+      (kind.annotated ? typedRef : t.struct({ kind: nonEmpty, id: nonEmpty, title: nonEmpty }));
     const evidenceArr = t.array(
       refSchema,
       kind.annotated
@@ -322,10 +324,24 @@ export function judgmentProtocol<const Q extends string, const O extends string>
   const rungLabels = collectRungLabels(def.rungs, q);
 
   const nonEmpty = t.string({ nonEmpty: true });
-  const rationale = def.rationale ?? nonEmpty;
+  const annotated = def.kind.kind === "choice" && def.kind.annotated;
+  const rationale =
+    def.rationale ??
+    (annotated
+      ? t.string({
+          nonEmpty: true,
+          description: "Why this option was chosen",
+          audience: "agent",
+        })
+      : nonEmpty);
   const outcomeSchema = t.enum(resolved.outcomes);
   const rungIndex = t.int({ min: 0 });
-  const costSchema = t.number({ min: 0 });
+  const costSchema = t.number({
+    min: 0,
+    ...(annotated
+      ? { description: "Estimated cost of this answer in USD", audience: "agent" }
+      : {}),
+  });
 
   const answerFields: Record<string, AnyFieldSchemaEntry> = {
     ...resolved.fields,
