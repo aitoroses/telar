@@ -77,8 +77,8 @@ mod tests {
             { "input": { "kind": "open", "protocol": "conversation", "data": { "kind": "subject", "title": "Ship", "doneWhen": "green", "area": "beta", "notes": [] }, "as": "c1" } },
             { "input": { "kind": "bind-seat", "binding": "all", "role": "user", "as": "u" } },
             { "input": { "kind": "bind-seat", "binding": "all", "role": "chief-of-staff", "as": "cos" } },
-            { "input": { "kind": "bind-seat", "binding": "scope", "role": "lead", "scope": "alpha", "as": "la" } },
-            { "input": { "kind": "bind-seat", "binding": "scope", "role": "lead", "scope": "beta", "as": "lb" } },
+            { "input": { "kind": "bind-seat", "binding": "field", "role": "lead", "field": "scope", "value": "alpha", "as": "la" } },
+            { "input": { "kind": "bind-seat", "binding": "field", "role": "lead", "field": "scope", "value": "beta", "as": "lb" } },
             { "input": { "kind": "answer", "case": "$c1", "seat": "$u", "payload": { "_tag": "DecideNonReserved", "operation": { "_tag": "AcceptScope", "project": "beta", "scopeId": "v2" }, "outcome": "approve", "rationale": "ok" } } },
             {
                 "input": { "kind": "answer", "case": "$c1", "seat": "$cos", "payload": { "_tag": "Order", "project": "beta", "title": "Ship v2", "doneWhen": "tests" } },
@@ -108,7 +108,7 @@ mod tests {
         let bad_brief = invalid_brief();
         let steps = json!([
             { "input": { "kind": "open", "protocol": "outcome", "scope": "alpha", "data": { "project": "alpha", "title": "Fix", "doneWhen": "ok" }, "as": "o1" } },
-            { "input": { "kind": "bind-seat", "binding": "scope", "role": "lead", "scope": "alpha", "as": "la" } },
+            { "input": { "kind": "bind-seat", "binding": "field", "role": "lead", "field": "scope", "value": "alpha", "as": "la" } },
             { "input": { "kind": "bind-seat", "binding": "all", "role": "user", "as": "u" } },
             {
                 "input": { "kind": "answer", "case": "$o1", "seat": "$la", "payload": { "_tag": "LeadEscalation", "title": "Drop v1?", "doneWhen": "decided", "area": "alpha", "question": "Should we drop v1?" } },

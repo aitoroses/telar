@@ -381,8 +381,19 @@ type SeatLabelsOpt = { readonly labels?: Readonly<Record<string, string>> | unde
 export type BindSeatInput<C extends StrRec = StrRec, R extends string = string> = SeatLabelsOpt &
   (
     | { readonly binding: "case"; readonly role: RoleInput<R>; readonly case: keyof C & string }
-    | { readonly binding: "scope"; readonly role: RoleInput<R>; readonly scope: string }
     | { readonly binding: "all"; readonly role: RoleInput<R> }
+    | {
+        readonly binding: "field";
+        readonly role: RoleInput<R>;
+        readonly field: string;
+        readonly value: string;
+      }
+    | {
+        readonly binding: "ancestor";
+        readonly role: RoleInput<R>;
+        readonly protocol: ProtocolInput;
+        readonly case: keyof C & string;
+      }
   );
 
 export interface RoleAvailabilityInput {

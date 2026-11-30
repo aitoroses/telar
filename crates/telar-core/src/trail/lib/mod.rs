@@ -736,7 +736,7 @@ impl Fact {
             Self::ChildEnded { parent_case_id, .. } => Some(parent_case_id),
             Self::SeatBound { binding, .. } => match binding {
                 SeatKey::Case { case_id } => Some(case_id),
-                SeatKey::Scope { .. } | SeatKey::All => None,
+                SeatKey::All | SeatKey::Field { .. } | SeatKey::Ancestor { .. } => None,
             },
             Self::SpecAdopted { .. }
             | Self::SeatClosed { .. }

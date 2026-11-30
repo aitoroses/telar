@@ -111,9 +111,9 @@ export const people = defineInstallation({
         scope: "carol",
         data: { owner: "carol" },
       })
-      .bindSeat("$alice", { binding: "scope", role: person, scope: "alice" })
-      .bindSeat("$bob", { binding: "scope", role: person, scope: "bob" })
-      .bindSeat("$carol", { binding: "scope", role: person, scope: "carol" })
+      .bindSeat("$alice", { binding: "field", role: person, field: "scope", value: "alice" })
+      .bindSeat("$bob", { binding: "field", role: person, field: "scope", value: "bob" })
+      .bindSeat("$carol", { binding: "field", role: person, field: "scope", value: "carol" })
       .answer(
         {
           case: "$aliceDesk",
@@ -201,8 +201,8 @@ export const people = defineInstallation({
         data: { owner: "alice" },
       })
       .open("$bobDesk", { protocol: desk, forRole: person, scope: "bob", data: { owner: "bob" } })
-      .bindSeat("$alice", { binding: "scope", role: person, scope: "alice" })
-      .bindSeat("$bob", { binding: "scope", role: person, scope: "bob" })
+      .bindSeat("$alice", { binding: "field", role: person, field: "scope", value: "alice" })
+      .bindSeat("$bob", { binding: "field", role: person, field: "scope", value: "bob" })
       .answer(
         {
           case: "$bobDesk",

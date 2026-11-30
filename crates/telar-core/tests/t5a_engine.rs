@@ -9,9 +9,9 @@ mod tests {
         SendMessageRequest, replay_from_store,
     };
     use telar_core::protocol::{
-        CaseId, DataMap, ExactJson, FieldProblem, InstallationSpec, JsonPointer, MessageKindName,
-        NonEmptyString, ProblemCode, ProtocolName, RoleName, StoredInstallationSpec, ValidatorId,
-        ValidatorRegistry, ValueValidator, parse_exact_json,
+        CaseId, DataMap, ExactJson, FieldName, FieldProblem, InstallationSpec, JsonPointer,
+        MessageKindName, NonEmptyString, ProblemCode, ProtocolName, RoleName,
+        StoredInstallationSpec, ValidatorId, ValidatorRegistry, ValueValidator, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey, SeatPhase};
     use telar_core::trail::AnswerShape;
@@ -150,8 +150,9 @@ mod tests {
         let s_lead = eng
             .bind_seat(
                 RoleName::new("lead").unwrap(),
-                SeatKey::Scope {
-                    scope: NonEmptyString::new("beta").unwrap(),
+                SeatKey::Field {
+                    field: FieldName::new("scope").unwrap(),
+                    value: NonEmptyString::new("beta").unwrap(),
                 },
             )
             .unwrap()
@@ -296,8 +297,9 @@ mod tests {
         role: &str,
         scope: &str,
     ) -> SeatId {
-        let binding = SeatKey::Scope {
-            scope: NonEmptyString::new(scope).unwrap(),
+        let binding = SeatKey::Field {
+            field: FieldName::new("scope").unwrap(),
+            value: NonEmptyString::new(scope).unwrap(),
         };
         seat(eng, role, binding)
     }

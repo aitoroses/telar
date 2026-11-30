@@ -43,7 +43,8 @@
     "binding": {
       "oneOf": [
         {"type": "object", "additionalProperties": false, "required": ["kind", "case"], "properties": {"kind": {"const": "case"}, "case": {"$ref": "#/$defs/id"}}},
-        {"type": "object", "additionalProperties": false, "required": ["kind", "scope"], "properties": {"kind": {"const": "scope"}, "scope": {"$ref": "#/$defs/id"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "field", "value"], "properties": {"kind": {"const": "field"}, "field": {"$ref": "#/$defs/id"}, "value": {"$ref": "#/$defs/id"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind", "protocol", "case"], "properties": {"kind": {"const": "ancestor"}, "protocol": {"$ref": "#/$defs/id"}, "case": {"$ref": "#/$defs/id"}}},
         {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "all"}}}
       ]
     },

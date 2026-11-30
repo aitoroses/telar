@@ -987,7 +987,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         }
         let seat_spec = match &binding {
             SeatKey::Case { case_id } => self.spec_for_case(case_id).unwrap_or(&self.cases),
-            SeatKey::All | SeatKey::Scope { .. } => &self.cases,
+            SeatKey::All | SeatKey::Field { .. } | SeatKey::Ancestor { .. } => &self.cases,
         };
         let validated =
             ValidatedSeatKey::new(&role, binding, labels, seat_spec).map_err(|e| match e {
@@ -1717,7 +1717,9 @@ impl<'a> Stager<'a> {
                     || self.cases.cases_hash().clone(),
                     |rec| rec.snapshot.spec_version().clone(),
                 ),
-                SeatKey::All | SeatKey::Scope { .. } => self.cases.cases_hash().clone(),
+                SeatKey::All | SeatKey::Field { .. } | SeatKey::Ancestor { .. } => {
+                    self.cases.cases_hash().clone()
+                }
             };
         }
         fact.case_id()

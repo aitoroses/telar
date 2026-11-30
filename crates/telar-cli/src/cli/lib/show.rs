@@ -164,8 +164,13 @@ fn debt_value(debt: &OpenDebt) -> Value {
 fn binding_value(binding: &SeatKey) -> Value {
     match binding {
         SeatKey::Case { case_id } => json!({"kind": "case", "case": case_id.as_str()}),
-        SeatKey::Scope { scope } => json!({"kind": "scope", "scope": scope.as_str()}),
         SeatKey::All => json!({"kind": "all"}),
+        SeatKey::Field { field, value } => {
+            json!({"kind": "field", "field": field.as_str(), "value": value.as_str()})
+        }
+        SeatKey::Ancestor { protocol, case_id } => {
+            json!({"kind": "ancestor", "protocol": protocol.as_str(), "case": case_id.as_str()})
+        }
     }
 }
 
