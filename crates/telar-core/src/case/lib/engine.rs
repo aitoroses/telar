@@ -566,16 +566,12 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         spec: &InstallationSpec,
         seat: &SeatId,
     ) -> Result<AdoptionPlan, EngineError> {
-        plan(
-            &self.reducer,
-            &self.cases,
-            (
-                spec.cases(),
-                spec.version().roster_hash(),
-                spec.rules().hash(),
-            ),
-            seat,
-        )
+        let next = (
+            spec.cases(),
+            spec.version().roster_hash(),
+            spec.rules().hash(),
+        );
+        plan(&self.reducer, &self.cases, next, seat)
     }
 
     #[must_use]

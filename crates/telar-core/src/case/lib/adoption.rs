@@ -39,17 +39,6 @@ impl RulesState {
         self.current = rules;
     }
 
-    fn adopt_stored(&mut self, hash: &RulesHash) -> Result<(), ReplayError> {
-        let rules = self
-            .artifacts
-            .get(hash)
-            .ok_or_else(|| ReplayError::MissingRulesArtifact {
-                rules_hash: hash.as_str().to_owned(),
-            })?;
-        self.current = rules.clone();
-        Ok(())
-    }
-
     pub(super) fn load(&mut self, store: &dyn TrailStore) -> Result<(), ReplayError> {
         for raw in store.read_rules_artifacts()? {
             let rules = raw.check()?;
@@ -151,42 +140,29 @@ pub(super) fn replay_adoption(
         reason: reason.to_owned(),
     };
     let (spec, rules) = match batch {
-        [one] if is_spec_adopted(one) => (Some(one), None),
-        [one] if is_rules_adopted(one) => (None, Some(one)),
-        [spec, rules] if is_spec_adopted(spec) && is_rules_adopted(rules) => {
+        [one] if is_spec(one) => (Some(one), None),
+        [one] if matches!(one.fact(), Fact::RulesAdopted { .. }) => (None, Some(one)),
+        [spec, rules] if is_spec(spec) && matches!(rules.fact(), Fact::RulesAdopted { .. }) => {
             (Some(spec), Some(rules))
         }
-        _ if batch.iter().any(is_spec_adopted) => {
+        _ if batch.iter().any(is_spec) => {
             return Err(invalid("adoption needs its own batch"));
         }
         _ => return Ok(false),
     };
-    let spec_seat = spec
+    let seat = spec
         .map(|entry| replay_spec_adopted(reducer, entry, legacy_active))
         .transpose()?;
     if let Some(entry) = rules {
-        let context = RulesContext {
-            legacy_active,
-            first,
-            spec_seat: spec_seat.as_ref(),
-        };
-        replay_rules_adopted(reducer, entry, &context)?;
+        replay_rules_adopted(reducer, entry, (legacy_active, first, seat.as_ref()))?;
     }
     Ok(true)
 }
 
-struct RulesContext<'a> {
-    legacy_active: Option<&'a CasesHash>,
-    first: bool,
-    spec_seat: Option<&'a SeatId>,
-}
+type RulesContext<'a> = (Option<&'a CasesHash>, bool, Option<&'a SeatId>);
 
-const fn is_spec_adopted(entry: &Entry) -> bool {
+const fn is_spec(entry: &Entry) -> bool {
     matches!(entry.fact(), Fact::SpecAdopted { .. })
-}
-
-const fn is_rules_adopted(entry: &Entry) -> bool {
-    matches!(entry.fact(), Fact::RulesAdopted { .. })
 }
 
 fn replay_spec_adopted(
@@ -238,55 +214,47 @@ fn replay_spec_adopted(
 fn replay_rules_adopted(
     reducer: &mut WorldReducer,
     entry: &Entry,
-    context: &RulesContext<'_>,
+    (legacy_active, first, spec_seat): RulesContext<'_>,
 ) -> Result<(), ReplayError> {
-    let invalid = |reason: String| ReplayError::InvalidAdoption { reason };
+    let invalid = |reason: &str| ReplayError::InvalidAdoption {
+        reason: reason.to_owned(),
+    };
     let Fact::RulesAdopted { rules, by_seat } = entry.fact() else {
-        return Err(invalid(String::from("expected rules-adopted")));
+        return Err(invalid("expected rules-adopted"));
     };
     if rules == reducer.rules.current().hash() {
-        return Err(invalid(format!(
-            "rules-adopted repeats the current rules {rules}"
-        )));
+        return Err(invalid("rules-adopted repeats the current rules"));
     }
-    let active = reducer
-        .adopted()
-        .map(|adopted| &adopted.cases)
-        .or(context.legacy_active)
-        .unwrap_or_else(|| entry.spec_version());
-    if active != entry.spec_version() {
-        return Err(invalid(format!(
-            "rules-adopted names version {}",
-            entry.spec_version()
-        )));
-    }
-    check_rules_seat(reducer, (by_seat.as_ref(), active), context)?;
-    reducer.rules.adopt_stored(rules)
-}
-
-fn check_rules_seat(
-    reducer: &WorldReducer,
-    (by_seat, active): (Option<&SeatId>, &CasesHash),
-    context: &RulesContext<'_>,
-) -> Result<(), ReplayError> {
-    let invalid = |reason: String| ReplayError::InvalidAdoption { reason };
-    let Some(seat) = by_seat else {
-        if context.first {
-            return Ok(());
+    match (by_seat, spec_seat) {
+        (None, _) if !first => return Err(invalid("a seatless rules-adopted is not first")),
+        (Some(seat), Some(spec_seat)) if seat != spec_seat => {
+            return Err(invalid("one adoption batch names one seat"));
         }
-        return Err(invalid(String::from(
-            "rules-adopted without a seat belongs only to the trail's first batch",
-        )));
+        (Some(seat), None) => {
+            let active = reducer.adopted().map(|adopted| &adopted.cases);
+            let active = active
+                .or(legacy_active)
+                .unwrap_or_else(|| entry.spec_version());
+            let spec = reducer
+                .artifacts()
+                .get(active)
+                .ok_or_else(|| invalid("no version"))?;
+            authorize_adoption(spec, reducer.table(), seat).map_err(|err| {
+                ReplayError::InvalidAdoption {
+                    reason: err.to_string(),
+                }
+            })?;
+        }
+        (None | Some(_), _) => {}
+    }
+    let missing = || ReplayError::MissingRulesArtifact {
+        rules_hash: rules.to_string(),
     };
-    if let Some(spec_seat) = context.spec_seat {
-        if spec_seat == seat {
-            return Ok(());
-        }
-        return Err(invalid(String::from("one adoption batch names one seat")));
-    }
-    let spec = reducer
-        .artifacts()
-        .get(active)
-        .ok_or_else(|| invalid(format!("missing version {active}")))?;
-    authorize_adoption(spec, reducer.table(), seat).map_err(|err| invalid(err.to_string()))
+    reducer.rules.current = reducer
+        .rules
+        .artifacts
+        .get(rules)
+        .ok_or_else(missing)?
+        .clone();
+    Ok(())
 }

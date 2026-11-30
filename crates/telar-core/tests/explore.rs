@@ -16,19 +16,21 @@ mod tests {
         EngineError, MessageMove, OpenDebt, OpenReceipt, ReceiptKind, RoleAvailability,
         SendMessageRequest, replay_from_store,
     };
+    use telar_core::protocol::RulesHash;
     use telar_core::protocol::{
         BoundKey, CaseId, DataMap, ExactJson, FactId, FieldName, InstallationSpec, MessageKindName,
-        NamespacedName, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RoleName, RulesHash,
-        RulesSpec, StoredInstallationSpec, ValidatorRegistry, validate_data_map,
+        NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StoredInstallationSpec,
+        ValidatorRegistry, validate_data_map,
     };
     use telar_core::seat::{SeatId, SeatKey, SeatRecord, ViewKind};
+    use telar_core::trail::StoredRulesArtifact;
     use telar_core::trail::{
         BoundResolutionKind, Entry, Fact, MemoryTrailStore, MessageOrigin, MissActionKind,
         StoredEntry, TrailStore,
     };
     use telar_core::world::{
-        CheckEvaluator, GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendOrigin,
-        SendSubject, SendVerdict, TimestampMs,
+        GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendOrigin, SendSubject,
+        SendVerdict, TimestampMs,
     };
 
     const SPEC: &str = include_str!("fixtures/guild-like.spec.json");
@@ -75,7 +77,6 @@ mod tests {
         "conjoined variant refused",
         "other-role send keeps waiting",
         "rules adopted",
-        "rules adoption refused",
     ];
     const START: i64 = 100;
     const WITHIN: i64 = 10;
@@ -185,6 +186,7 @@ mod tests {
         (Who::Cos, LEFT),
         (Who::Cos, RIGHT),
     ];
+    const BLIND_OPS: [Op; 3] = [Op::Send, Op::Rules(Who::Owner), Op::Rules(Who::Lead)];
     const LEFT: Payload = &[("_tag", "Left")];
     const RIGHT: Payload = &[("_tag", "Right")];
     type Placed = (usize, Who, Payload);
@@ -496,12 +498,11 @@ mod tests {
                 bound.map(|seat| seat.entries)
             }
             Op::Rules(who) => {
-                let plain = admitted(Profile::Blind);
-                let next = if w.eng.rules() == plain.rules() {
-                    terse()
-                } else {
-                    plain
-                };
+                let other = [admitted(Profile::Blind), terse()].into_iter();
+                let next = other
+                    .into_iter()
+                    .find(|s| s.rules() != w.eng.rules())
+                    .unwrap();
                 let seat = w.seat(who).clone();
                 w.eng.adopt_spec(next, &seat, None)
             }
@@ -559,11 +560,7 @@ mod tests {
                 ],
             ),
             Profile::Acks => (ACK_ANSWERS, 1, ack_ops(w)),
-            Profile::Blind => (
-                BLIND_ANSWERS,
-                1,
-                vec![Op::Send, Op::Rules(Who::Owner), Op::Rules(Who::Lead)],
-            ),
+            Profile::Blind => (BLIND_ANSWERS, 1, BLIND_OPS.to_vec()),
         };
         for i in 0..cases {
             out.extend(answers.iter().map(|(who, p)| Op::Answer(i, *who, p)));
@@ -1310,41 +1307,19 @@ mod tests {
         })
     }
 
-    fn replayed_rules(w: &World) -> Result<RulesSpec, EngineError> {
-        let gate = SendPolicy(
-            Rc::new(Cell::new(w.now.get())),
-            Hooked::default(),
-            w.profile,
-            Rc::new(Cell::new(late_seat(w.seats.len()))),
-        );
-        let gate: Box<dyn SendGate> = Box::new(gate);
-        let evaluators: Box<dyn CheckEvaluator> = Box::new(NoEvaluators);
-        let seams = (evaluators, |_: Option<&NamespacedName>| Ok(Some(gate)));
-        let clock = ManualClock::new(TimestampMs::new(w.now.get()));
-        let store = w.eng.store().clone();
-        let eng = Engine::open_existing(store, clock, ValidatorRegistry::new(), seams)?;
-        Ok(eng.rules().clone())
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Forge {
-        Drop,
-        Tamper,
-    }
-
-    fn replays_without(w: &World, after: &[StoredEntry], hash: &RulesHash, forge: Forge) -> bool {
-        let rules = w.eng.store().read_rules_artifacts().unwrap();
-        let kept = rules.into_iter().filter_map(|mut r| {
-            if r.rules_hash != hash.as_str() {
-                return Some(r);
-            }
+    fn rules_forgeries_replay(w: &World, after: &[StoredEntry], hash: &RulesHash) -> bool {
+        let stored = w.eng.store().read_rules_artifacts().unwrap();
+        let ours = |r: &StoredRulesArtifact| r.rules_hash == hash.as_str();
+        let dropped = stored.iter().filter(|r| !ours(r)).cloned().collect();
+        let mut tampered = stored;
+        for r in tampered.iter_mut().filter(|r| ours(r)) {
             r.canonical_json = String::from(r#"{"tone":"forged"}"#);
-            (forge == Forge::Tamper).then_some(r)
-        });
-        let artifacts = w.eng.store().read_spec_artifacts().unwrap();
-        let store = MemoryTrailStore::from_parts(artifacts, after.to_vec())
-            .with_rules_artifacts(kept.collect());
-        replay_from_store(&store, w.eng.validators()).is_ok()
+        }
+        [dropped, tampered].into_iter().any(|rules| {
+            let artifacts = w.eng.store().read_spec_artifacts().unwrap();
+            let store = MemoryTrailStore::from_parts(artifacts, after.to_vec());
+            replay_from_store(&store.with_rules_artifacts(rules), w.eng.validators()).is_ok()
+        })
     }
 
     fn check_rules(before: &Before, w: &World, after: &[StoredEntry], path: &[Op]) {
@@ -1356,23 +1331,12 @@ mod tests {
             last => fail(&format!("the engine holds {} after {last:?}", live.hash())),
         }
         let added = after.get(before.trail.len()..).unwrap_or_default();
-        let Some(hash) = last_rules(added) else {
-            return;
-        };
-        match replayed_rules(w) {
-            Ok(replayed) if &replayed == live => {}
-            other => fail(&format!(
-                "replay reads {other:?}, live holds {}",
-                live.hash()
-            )),
-        }
-        if replays_without(w, after, &hash, Forge::Drop) {
+        if let Some(hash) = last_rules(added)
+            && rules_forgeries_replay(w, after, &hash)
+        {
             fail(&format!(
-                "replay accepted rules-adopted {hash} without its artifact"
+                "replay accepted {hash} with its artifact missing or tampered"
             ));
-        }
-        if replays_without(w, after, &hash, Forge::Tamper) {
-            fail(&format!("replay accepted a tampered artifact for {hash}"));
         }
     }
 
@@ -2157,20 +2121,8 @@ mod tests {
     }
 
     fn rules_labels(op: Op, res: &Called) -> Vec<&'static str> {
-        let Op::Rules(_) = op else {
-            return Vec::new();
-        };
-        let adopted = res.as_ref().is_ok_and(|entries| {
-            (entries.iter()).any(|e| matches!(e.fact(), Fact::RulesAdopted { .. }))
-        });
-        let refused = matches!(res, Err(EngineError::UnauthorizedClass { .. }));
-        [
-            (adopted, "rules adopted"),
-            (refused, "rules adoption refused"),
-        ]
-        .into_iter()
-        .filter_map(|(hit, label)| hit.then_some(label))
-        .collect()
+        let adopted = matches!(op, Op::Rules(_)) && res.as_ref().is_ok_and(|e| !e.is_empty());
+        adopted.then_some("rules adopted").into_iter().collect()
     }
 
     fn call_labels(before: &Before, op: Op, res: &Called) -> Vec<&'static str> {

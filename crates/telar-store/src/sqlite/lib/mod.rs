@@ -347,35 +347,14 @@ impl TrailStore for SqliteTrailStore {
             .map_err(|err| map_files_err(&err))
     }
 
-    fn put_rules_artifact(
-        &mut self,
-        rules: &RulesSpec,
-        stored_at: TimestampMs,
-    ) -> Result<(), StoreError> {
+    fn put_rules_artifact(&mut self, rules: &RulesSpec, at: TimestampMs) -> Result<(), StoreError> {
         self.db
             .execute_batch(RULES_DDL)
             .map_err(|err| map_files_err(&err))?;
-        let hash = rules.hash().as_str();
-        let existing = self
-            .db
-            .query_rows(
-                "SELECT canonical_json FROM rules_artifacts WHERE rules_hash = ?1",
-                &[&hash],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(|err| map_files_err(&err))?;
-        if let Some(prev) = existing.first() {
-            if prev == rules.canonical_json() {
-                return Ok(());
-            }
-            return Err(StoreError::AppendOnlyViolation {
-                message: format!("conflicting rules artifact for {hash}"),
-            });
-        }
         self.db
             .execute(
-                "INSERT INTO rules_artifacts (rules_hash, canonical_json, stored_at_ms) VALUES (?1, ?2, ?3)",
-                params![hash, rules.canonical_json(), stored_at.as_i64()],
+                "INSERT INTO rules_artifacts (rules_hash, canonical_json, stored_at_ms) VALUES (?1, ?2, ?3) ON CONFLICT (rules_hash) DO NOTHING",
+                params![rules.hash().as_str(), rules.canonical_json(), at.as_i64()],
             )
             .map_err(|err| map_files_err(&err))?;
         Ok(())

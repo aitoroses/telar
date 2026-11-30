@@ -25,14 +25,8 @@
     },
     "rules_artifact": {
       "description": "One adopted set of live rules (ADR 0009). Every rules-adopted fact references a rules_hash here.",
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["rules_hash", "canonical_json", "stored_at_ms"],
-      "properties": {
-        "rules_hash": {"$ref": "#/$defs/sha256", "description": "SHA-256 of canonical_json."},
-        "canonical_json": {"type": "string", "minLength": 2, "description": "The rules object as JCS text."},
-        "stored_at_ms": {"type": "integer"}
-      }
+      "type": "object", "additionalProperties": false, "required": ["rules_hash", "canonical_json", "stored_at_ms"],
+      "properties": {"rules_hash": {"$ref": "#/$defs/sha256"}, "canonical_json": {"type": "string", "minLength": 2}, "stored_at_ms": {"type": "integer"}}
     },
     "fact": {
       "description": "One row of `facts`. case_id repeats the payload's case (child-ended: parent_case_id; seat-bound: the bound case) or is null.",

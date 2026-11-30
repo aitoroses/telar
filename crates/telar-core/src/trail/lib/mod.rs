@@ -1322,11 +1322,7 @@ pub trait TrailStore {
     ) -> Result<(), StoreError>;
 
     fn read_spec_artifacts(&self) -> Result<Vec<StoredSpecArtifact>, StoreError>;
-    fn put_rules_artifact(
-        &mut self,
-        rules: &RulesSpec,
-        stored_at: TimestampMs,
-    ) -> Result<(), StoreError>;
+    fn put_rules_artifact(&mut self, rules: &RulesSpec, at: TimestampMs) -> Result<(), StoreError>;
     fn read_rules_artifacts(&self) -> Result<Vec<StoredRulesArtifact>, StoreError>;
     fn append_batch(&mut self, entries: &[Entry]) -> Result<Vec<Seq>, StoreError>;
     fn read_all(&self) -> Result<Vec<StoredEntry>, StoreError>;

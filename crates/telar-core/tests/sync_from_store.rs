@@ -5,14 +5,16 @@ mod tests {
     use serde_json::{Value, json};
     use std::rc::Rc;
     use telar_core::case::{DebtSubject, Engine};
+    use telar_core::protocol::RulesSpec;
     use telar_core::protocol::{
-        CaseId, CasesHash, DataMap, InstallationSpec, ProtocolName, RoleName, RulesSpec,
+        CaseId, CasesHash, DataMap, InstallationSpec, ProtocolName, RoleName,
         StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
+    use telar_core::trail::StoredRulesArtifact;
     use telar_core::trail::{
         Entry, MemoryTrailStore, Seq, StoreError, StoredEntry, StoredProvenance,
-        StoredRulesArtifact, StoredSpecArtifact, TrailStore,
+        StoredSpecArtifact, TrailStore,
     };
     use telar_core::world::{ManualClock, NoEvaluators, TimestampMs};
 
@@ -48,9 +50,9 @@ mod tests {
         fn put_rules_artifact(
             &mut self,
             rules: &RulesSpec,
-            stored_at: TimestampMs,
+            at: TimestampMs,
         ) -> Result<(), StoreError> {
-            self.0.borrow_mut().put_rules_artifact(rules, stored_at)
+            self.0.borrow_mut().put_rules_artifact(rules, at)
         }
 
         fn read_rules_artifacts(&self) -> Result<Vec<StoredRulesArtifact>, StoreError> {

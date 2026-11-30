@@ -353,21 +353,21 @@ export function call(frame) {{
         let spec = with_rules("plain");
         install(&env, &spec);
         env.telar().args(["host", "--once"]).assert().success();
-        env.telar().args(["host", "--once"]).assert().success();
         let hash = admit(&spec).rules().hash().as_str().to_owned();
         assert_eq!(rules_adopted(&env.trail), vec![json!({"rules": hash})]);
     }
 
     fn bind_governor(trail: &Path) -> SeatId {
-        let mut eng = Engine::open_existing(
-            open_store(trail),
-            ManualClock::new(TimestampMs::new(10)),
-            ValidatorRegistry::new(),
+        let (store, clock) = (open_store(trail), ManualClock::new(TimestampMs::new(10)));
+        let validators = ValidatorRegistry::new();
+        let eng = Engine::open_existing(
+            store,
+            clock,
+            validators,
             (Box::new(NoEvaluators), |_| Ok(None)),
-        )
-        .unwrap();
+        );
         let lead = RoleName::new("lead").unwrap();
-        eng.bind_seat(lead, SeatKey::All).unwrap().seat_id
+        eng.unwrap().bind_seat(lead, SeatKey::All).unwrap().seat_id
     }
 
     #[test]

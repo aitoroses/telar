@@ -77,18 +77,14 @@ impl TrailStore for MemoryTrailStore {
         Ok(self.artifacts.values().cloned().collect())
     }
 
-    fn put_rules_artifact(
-        &mut self,
-        rules: &RulesSpec,
-        stored_at: TimestampMs,
-    ) -> Result<(), StoreError> {
+    fn put_rules_artifact(&mut self, rules: &RulesSpec, at: TimestampMs) -> Result<(), StoreError> {
         let hash = rules.hash().as_str().to_owned();
         self.rules
             .entry(hash.clone())
             .or_insert_with(|| StoredRulesArtifact {
                 rules_hash: hash,
                 canonical_json: rules.canonical_json().to_owned(),
-                stored_at_ms: stored_at.as_i64(),
+                stored_at_ms: at.as_i64(),
             });
         Ok(())
     }
