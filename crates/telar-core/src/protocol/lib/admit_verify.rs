@@ -66,9 +66,7 @@ pub(super) fn verify_semantics(
             verify_protocol(pname, proto, cases, problems),
         );
     }
-    for role in roster.seating.keys() {
-        check_role_exists(cases, role, &format!("roster.seating.{role}"), problems);
-    }
+    verify_roster(cases, roster, problems);
     super::admit_guides::verify_and_compile_guides(cases, problems);
     if problems.is_empty() {
         cases.set_parsed_templates(templates);
@@ -984,6 +982,16 @@ fn verify_protocol_graph(proto: &ProtocolSpec, ppath: &str, problems: &mut Vec<S
     }
 }
 
+fn verify_roster(cases: &CasesSpec, roster: &RosterSpec, problems: &mut Vec<SpecProblem>) {
+    for role in roster.seating.keys() {
+        check_role_exists(cases, role, &format!("roster.seating.{role}"), problems);
+    }
+    problems.extend(super::admit_bindings::verify_bindings(
+        cases,
+        &roster.bindings,
+    ));
+}
+
 fn check_role_exists(
     cases: &CasesSpec,
     role: &RoleName,
@@ -1394,8 +1402,9 @@ impl<'a, 'b> Verifier<'a, 'b> {
             self.err(
                 &format!("{np}.field"),
                 format!(
-                    "{}: field {field:?} is absent or not a CaseRef[] in this protocol's data (fix: declare {field:?} in the data schema as an array of strings branded {CASE_REF_BRAND:?}, or name a field that is)",
+                    "{}: field {name:?} is absent or not a CaseRef[] in this protocol's data (fix: declare {name:?} in the data schema as an array of strings branded {CASE_REF_BRAND:?}, or name a field that is)",
                     SpecProblemKind::CasesEndedFieldNotCaseRefs.code(),
+                    name = field.as_str(),
                 ),
                 SpecProblemKind::CasesEndedFieldNotCaseRefs,
             );

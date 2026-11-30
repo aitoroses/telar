@@ -92,10 +92,10 @@ const irreversible = defineClass("irreversible", {
 });
 ```
 
-### 4. World effects (`check`, `action`)
+### 4. World effects (`check`, `defineAction`)
 
 ```ts
-import { action, check } from "telar/spec";
+import { check, defineAction } from "telar/spec";
 
 const repoHead = contract("repo-head", { repo: nonEmpty, head: nonEmpty });
 const empty = contract("empty", {});
@@ -106,13 +106,17 @@ const ladderPolicy = check("clarity.policy", {
   evaluator: "telar.std/ladder/1",
 });
 
-const publish = action("train.publish", {
+const publish = defineAction({
+  id: "releases/action/publish/1",
   input: repoHead,
   output: empty,
   class: irreversible,
   reversible: false,
+  run: () => ({}),
 });
 ```
+
+An action is its step handle and its implementation: `run(input, powers)` returns the declared `output`, or throws `ActionError(code, message)`. List it in `defineInstallation({ actions })`, with any std action from `stdActions` (`telar/std`) a step calls. See [docs/reference/actions.md](../../docs/reference/actions.md).
 
 ### 5. Case fields (`fields`, `engine`, `field`) and value refs (`fromAnswer`, `seat`, `cause`, `literal`)
 
@@ -271,9 +275,11 @@ const spec = compile(
 | `install:admit` | `admit` | `telar check`, `telar test`  | `AdmissionProblem[]` (`{ path, message, fix }`); any problem refuses the configuration |
 | `install:spec`  | `spec`  | `telar check`, `telar adopt` | the compiled `telar.spec/1` for this configuration                                     |
 | `install:pack`  | `pack`  | `telar check`                | `telar.scenario/1[]` run on a fake world after admission                               |
-| `install:test`  | `test`  | `telar test`                 | `InstallationTest[]`: `{ scenario, proofs? }`, each proof `{ name, sql, rows }`        |
+| `install:test`  | `test`  | `telar test`                 | `InstallationTest[]`: `{ scenario, proofs? }`, each proof `{ query, args?, rows }`     |
 
-`pack` and `test` both hold scenarios. `install:pack` runs in `telar check` against the team's own configuration, so it proves that this configuration works. `install:test` holds the author's scenarios and trail proofs for `telar test`: each proof is a read-only SQL query on the scenario's trail, and its rows must equal `rows`. Other names in `fills` answer the scenario extension points the spec declares.
+`pack` and `test` both hold scenarios. `install:pack` runs in `telar check` against the team's own configuration, so it proves that this configuration works. `install:test` holds the author's scenarios and trail proofs for `telar test`: each proof runs a declared query with its `args` on the scenario's trail, and its decoded rows must equal `rows`. Other names in `fills` answer the scenario extension points the spec declares.
+
+A computed check that the installation decides names an evaluator declared with `defineEvaluator({ id: "<installation>/evaluator/<name>/<v>", evaluate })` and listed in `defineInstallation({ evaluators })`. A raw `check:` fill is refused. See [docs/reference/evaluators.md](../../docs/reference/evaluators.md).
 
 A send hook (`hooks.send`) fill reads its args with `decodeSendHookArgs` and returns a `SendVerdict` (`{ allow: true }` or `{ allow: false, reason }`). Both decoders throw `PluginCallError` naming the bad field, so `call` answers with an error frame:
 

@@ -15,23 +15,71 @@ type Readings = Record<string, number>
 ```
 
 - `{"$check": "<arg>"}` inside `params` resolves to the check's own input arg `<arg>`, verified against the check's `input` schema at spec admission.
-- `telar host` executes declared observers as grantee `telar.std` under the spec's `roster.grants["telar.std"]`.
+- `observe.observer` names a std observer or one the installation declares with `defineObserver`. `telar check` refuses any other id with `UNKNOWN_OBSERVER`.
+- An observer's powers are granted under its id's namespace: `telar.std/...` observers under `roster.grants["telar.std"]`, `acme/observe/<name>/<v>` under `roster.grants.acme`. The host sets the grantee from the observer it calls.
 - When an observer answers `ok: null`, no `check-observed` fact is written and the check stays awaited.
 - When an observer answers `ok: true | false`, `telar` writes `check-observed` with optional `evidence` (omitted when empty).
+- A scenario can stand in for any observer, including the `command` observer that scenarios do not run: a `world-event` check step may carry `evidence` in the same `Evidence` shape, and `telar test` writes it on the `check-observed` fact. The step takes `hint` or `evidence`, not both.
 - Observer failures are isolated per awaited check: the pass continues for other checks, and the failed check carries `{ code, message, fix }` in `awaitedChecks` of `telar.show/1`.
+
+## An installation's observers
+
+An installation fills the observer seam with `defineObserver` from `telar/spec` and lists it in `defineInstallation({ observers })`:
+
+```ts
+const flag = defineObserver({
+  id: "acme/observe/flag/1",                    // <namespace>/observe/<name>/<v>
+  params: flagParams,                           // Standard Schema, after $check resolution
+  observe: ({ check, args, params }, powers) => {
+    const out = powers.process({ executable: params.executable, args: [], stdin: JSON.stringify({ check, args }) });
+    return { ok: out.stdout.trim() === "on", evidence: { refs: [{ kind: "flag", id: check }] } };
+  },
+});
+```
+
+- `telar check` admits `observe.params` that hold no `$check` reference with the observer's schema, and refuses bad params with `INVALID_OBSERVER_PARAMS` at `checks.<id>.observe.params.<path>`. Params with a `$check` reference are checked per check at host time.
+- `telar host` resolves `$check`, calls the observer through the installation's QuickJS transport, and records its answer as for a std observer. An answer that breaks the shape below fails the check with `INVALID_OBSERVER_RESPONSE`.
+- A thrown `ObserverError(code, message)` fails the check with that code. A refused power fails it with `GRANT_REFUSED`.
+- Scenarios do not yet step an installation's observers.
+
+### The contract: `checkObserver`
+
+`checkObserver(observer, fixture)` from `telar/contract` returns the rules an observer breaks, or `[]`:
+
+```ts
+checkObserver(flag, {
+  params: { executable: "flags" },
+  invalidParams: [{ params: { executable: "" }, path: ["executable"] }],
+  cases: [
+    { check: "launch", args: { env: "prod" }, powers: world("on"), ok: true },
+    { check: "launch", args: { env: "prod" }, powers: world("pending"), ok: null },
+  ],
+});
+```
+
+| Rule | Holds when |
+|---|---|
+| `id` | the id is `<namespace>/observe/<name>/<v>`. |
+| `params` | `params` is admitted and each `invalidParams` entry is refused at its `path`. |
+| `answer` | each case answers its `ok`. |
+| `evidence` | `ok: null` carries no evidence; `refs[].kind` is non-empty, `status` an integer 100–599, `durationMs` a non-negative integer, `readings` finite numbers. |
+| `pure` | the same input and powers give the same answer. |
+| `grant` | when cases supply powers, running with ungranted powers throws `GRANT_REFUSED`. |
+
+All three standard observers (`commandObserver`, `httpStatusObserver`, `githubChecksObserver`) are TypeScript `defineObserver` pieces in `telar/std` and pass `checkObserver` (with `http-status/1` and `github-checks/1` proven against [`docs/design/observers/std-http.json`](../design/observers/std-http.json)).
 
 ## Standard observers
 
 ### `telar.std/observe/github-checks/1`
 
-Reads GitHub check runs (`/repos/{owner}/{name}/commits/{head}/check-runs`) and commit statuses (`/repos/{owner}/{name}/commits/{head}/status`) for a commit SHA.
+Exported as `githubChecksObserver` from `telar/std` ([packages/telar/src/std/observe-github-checks.ts](../../packages/telar/src/std/observe-github-checks.ts)). An installation lists it in `defineInstallation({ observers: [githubChecksObserver], capabilities: ["network"] })`. Reads GitHub check runs (`/repos/{owner}/{name}/commits/{head}/check-runs`) and commit statuses (`/repos/{owner}/{name}/commits/{head}/status`) for a commit SHA.
 
 - **Params:**
   - Direct: `{ owner, name, required: [string, ...], head?, secretRef?, apiScheme?, apiAuthority? }`
   - Table lookup: `{ repo: { "$check": "repo" }, head: { "$check": "head" }, byRepo: { "<repo>": { owner, name, required, secretRef?, apiScheme?, apiAuthority? } } }`
   - Defaults: `apiScheme = "https"`, `apiAuthority = "api.github.com"`.
-- **Grants:** `network` GET to `{apiScheme}://{apiAuthority}/repos/...` on `telar.std`.
-- **Secrets:** Optional `secretRef` resolved from `secrets.json` in the installation config home (`Authorization: Bearer <token>`).
+- **Grants:** `capabilities: ["network"]` and `network` GET to `{apiScheme}://{apiAuthority}/repos/...` on `roster.grants["telar.std"]` (with `secrets: ["<secretRef>"]` on the matching origin grant when `secretRef` is set).
+- **Secrets:** Optional `secretRef` resolved in Rust from `secrets.json` (`Authorization: Bearer <token>`, HTTPS or loopback HTTP only).
 - **Result:**
   - `ok: true` when every name in `required` succeeded (`success`, `neutral`, or `skipped`).
   - `ok: false` when any name in `required` failed.
@@ -42,13 +90,13 @@ Reads GitHub check runs (`/repos/{owner}/{name}/commits/{head}/check-runs`) and 
 
 ### `telar.std/observe/http-status/1`
 
-Performs an HTTP GET against a configured endpoint and optionally verifies a JSON body field against `head`.
+Exported as `httpStatusObserver` from `telar/std` ([packages/telar/src/std/observe-http-status.ts](../../packages/telar/src/std/observe-http-status.ts)). An installation lists it in `defineInstallation({ observers: [httpStatusObserver], capabilities: ["network"] })`. Performs an HTTP GET against a configured endpoint and optionally verifies a JSON body field against `head`.
 
 - **Params:**
   - Direct: `{ url, expectStatus, versionField?, head?, secretRef? }`
   - Table lookup: `{ project: { "$check": "project" }, head?: { "$check": "head" }, byProject: { ... } }` or `byRepo` with `repo`.
-- **Grants:** `network` GET to the endpoint URL's scheme, authority, and path prefix on `telar.std`.
-- **Secrets:** Optional `secretRef` sent as `Authorization: Bearer <token>`.
+- **Grants:** `capabilities: ["network"]` and `network` GET to the endpoint URL's scheme, authority, and path prefix on `roster.grants["telar.std"]` (with `secrets: ["<secretRef>"]` on the matching origin grant when `secretRef` is set).
+- **Secrets:** Optional `secretRef` sent as `Authorization: Bearer <token>` (HTTPS or loopback HTTP only).
 - **Result:**
   - `ok: false` when the HTTP status differs from `expectStatus`.
   - `ok: true` when the status matches and either `versionField` is unset or the dot-path string field in the JSON body equals `head`.
@@ -59,12 +107,13 @@ Performs an HTTP GET against a configured endpoint and optionally verifies a JSO
 
 ### `telar.std/observe/command/1`
 
-Runs a single granted executable with `{ "check": "<id>", "args": { ... } }` on stdin and parses `{ "ok": true | false | null, "evidence"?: ... }` from stdout.
+Written in TypeScript on `defineObserver`, as `commandObserver` in `telar/std` ([packages/telar/src/std/observe-command.ts](../../packages/telar/src/std/observe-command.ts)). An installation lists it: `defineInstallation({ observers: [commandObserver] })`. It runs one granted executable with `{ "check": "<id>", "args": { ... } }` on stdin, and parses `{ "ok": true | false | null, "evidence"?: ... }` from stdout.
 
 - **Params:**
   - Direct: `{ executable, args?: string[], cwd? }`
-  - Table lookup: `byRepo` (keyed by `repo`) or `byProject` (keyed by `project`).
-- **Grants:** `process` grant on `telar.std` matching `executable` and `args`.
+  - Table lookup: `byRepo` (keyed by `repo`) or `byProject` (keyed by `project`), each a table of direct entries. A top-level `cwd` applies to an entry that has none.
+  - `cwd` is relative to the checkout and must stay inside it (`CWD_OUTSIDE_CHECKOUT`). Without it, the command runs in the checkout.
+- **Grants:** `process` under `roster.grants["telar.std"]`, matching `executable` and `args`.
 - **Result:**
   - `ok`: parsed from stdout JSON (`true`, `false`, or `null`; empty stdout is `null`).
   - Non-zero exit code fails the check with `OBSERVER_COMMAND_FAILED`.
@@ -75,7 +124,9 @@ Runs a single granted executable with `{ "check": "<id>", "args": { ... } }` on 
 
 | Code | Meaning |
 |---|---|
-| `GRANT_REFUSED` | `telar.std` lacks the required `network` or `process` grant in `roster.grants`. |
+| `GRANT_REFUSED` | The observer's namespace lacks the required `network` or `process` grant in `roster.grants`. |
+| `UNKNOWN_OBSERVER` | `observe.observer` is not declared by the installation (at `telar check`). |
+| `SECRET_NOT_GRANTED` | Named `secretRef` is not listed in `secrets` on the matching origin grant in `roster.grants`. |
 | `SECRET_NOT_FOUND` | Named `secretRef` is missing from `secrets.json`. |
 | `SECRET_ERROR` | `secrets.json` could not be read or parsed. |
 | `INVALID_OBSERVER_PARAMS` | `observe.params` is missing a required field or lookup key. |

@@ -46,7 +46,7 @@ export const spec = {
   "checks": {
     "score.majority": {
       "input": "chk",
-      "evaluator": "score.majority"
+      "evaluator": "score/evaluator/majority/1"
     }
   },
   "actions": {},

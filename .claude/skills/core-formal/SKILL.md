@@ -6,9 +6,9 @@ description: Exhaustively checks telar-core's engine promises (live and replay a
 # telar-core formal checks
 
 Three checks run the real code, not a model of it:
-- `crates/telar-core/tests/explore.rs` is a bounded model check of `Engine`. telar-core is pure and synchronous (rule A2), so every interleaving is a sequence of calls. A breadth-first search runs every sequence of calls from a fixed set up to a depth, merges states that look the same, and checks every property after every call, so the first failure is a shortest counterexample. It runs four worlds: the base world of E1–E6 and E8, a smaller ack world for acks, deadlines and receipts (E9–E13, E17) that keeps its state space bounded, a blind world for E14 and E18, and a cases world for `casesEnded` (E12, E19). E20 runs in every world.
-- `crates/telar-core/tests/explore_decisions.rs` runs every input of two small computed-check specs live, forges each trail live writes (another open value, a flipped plugin answer, a dropped check, a swapped step) and replays every forgery.
-- `crates/telar-core/tests/number_rule.rs` is a proptest of the exact-JSON reader. It compares the reader against an oracle written independently from Rust's float parsing and formatting. The seed is fixed, so every run checks the same 4,096 cases per property.
+- `crates/telar-core/tests/formal/explore.rs` is a bounded model check of `Engine`. telar-core is pure and synchronous (rule A2), so every interleaving is a sequence of calls. A breadth-first search runs every sequence of calls from a fixed set up to a depth, merges states that look the same, and checks every property after every call, so the first failure is a shortest counterexample. It runs four worlds: the base world of E1–E6 and E8, a smaller ack world for acks, deadlines and receipts (E9–E13, E17) that keeps its state space bounded, a blind world for E14 and E18, and a cases world for `casesEnded` (E12, E19). E20 runs in every world.
+- `crates/telar-core/tests/formal/explore_decisions.rs` runs every input of two small computed-check specs live, forges each trail live writes (another open value, a flipped plugin answer, a dropped check, a swapped step) and replays every forgery.
+- `crates/telar-core/tests/formal/number_rule.rs` is a proptest of the exact-JSON reader. It compares the reader against an oracle written independently from Rust's float parsing and formatting. The seed is fixed, so every run checks the same 4,096 cases per property.
 
 ## Properties
 

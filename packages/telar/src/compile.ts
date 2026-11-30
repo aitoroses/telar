@@ -1,3 +1,4 @@
+import { isValidEvaluatorId } from "./evaluator.js";
 import type {
   AckDef,
   AnyAction,
@@ -9,7 +10,8 @@ import type {
   MissActionDef,
   MissArgInput,
 } from "./pieces.js";
-import type { AnyProtocol, Effect, Need, ProtocolDataInput } from "./protocol.js";
+import { isValidActionId } from "./pieces.js";
+import type { AnyProtocol, BindingFieldOf, Effect, Need, ProtocolDataInput } from "./protocol.js";
 import type {
   AnyContract,
   AnyFieldSchemaEntry,
@@ -43,6 +45,7 @@ import type {
   ProcessGrantDecl,
   ProtocolDecl,
   Rec,
+  RoleBindingDecl,
   RoleDecl,
   RosterDecl,
   SeatBindingDecl,
@@ -84,25 +87,33 @@ export class SpecCompileError extends Error {
   }
 }
 
-export interface RosterInput {
+export interface RosterInput<
+  Role extends string = string,
+  Field extends string = string,
+  Protocol extends string = string,
+> {
   readonly seating: Rec<SeatBindingDecl>;
+  readonly bindings?: { readonly [R in Role]?: RoleBindingDecl<Field, Protocol> } | undefined;
   readonly caps: Rec<number>;
   readonly spendCapUsd?: number | undefined;
   readonly grants?: Rec<GranteeGrantsDecl> | undefined;
 }
 
-export interface InstallationInput {
+export interface InstallationInput<
+  R extends AnyRole = AnyRole,
+  P extends AnyProtocol = AnyProtocol,
+> {
   readonly name: string;
   readonly profile?: "m1" | undefined;
   readonly governedBy: AnyAuthClass;
-  readonly roles: readonly AnyRole[];
+  readonly roles: readonly R[];
   readonly classes: readonly AnyAuthClass[];
   readonly root: AnyProtocol;
-  readonly protocols: readonly AnyProtocol[];
+  readonly protocols: readonly P[];
   readonly checks?: readonly AnyCheck[] | undefined;
   readonly actions?: readonly AnyAction[] | undefined;
   readonly messages?: readonly AnyMessageKind[] | undefined;
-  readonly roster: RosterInput;
+  readonly roster: NoInfer<RosterInput<R["name"], BindingFieldOf<P>, P["name"]>>;
   readonly hooks?: HooksDecl | undefined;
 }
 
@@ -122,7 +133,9 @@ export interface Installation {
   readonly hooks?: HooksDecl;
 }
 
-export function installation(def: InstallationInput): Installation {
+export function installation<R extends AnyRole, P extends AnyProtocol>(
+  def: InstallationInput<R, P>,
+): Installation {
   return Object.freeze({
     kind: "installation",
     name: def.name,
@@ -496,8 +509,11 @@ function registerCheck(ctx: CompileCtx, c: AnyCheck, path: string): string {
   checkNsOrId(c.id, `${path}.id`);
   const input = lowerContract(ctx, c.input, `${path}.input`);
   if (c.evaluator !== undefined) {
-    if (!VALIDATOR_RE.test(c.evaluator) && !NS_ID_RE.test(c.evaluator)) {
-      fail(`${path}.evaluator`, `invalid evaluator id ${JSON.stringify(c.evaluator)}`);
+    if (!VALIDATOR_RE.test(c.evaluator) && !isValidEvaluatorId(c.evaluator)) {
+      fail(
+        `${path}.evaluator`,
+        `evaluator id ${JSON.stringify(c.evaluator)} must be a std evaluator telar.std/<name>/<v> or <installation>/evaluator/<name>/<v>`,
+      );
     }
   }
   if (c.evaluator !== undefined && c.observe !== undefined) {
@@ -526,7 +542,12 @@ function registerCheck(ctx: CompileCtx, c: AnyCheck, path: string): string {
 }
 
 function registerAction(ctx: CompileCtx, a: AnyAction, path: string): string {
-  checkNsOrId(a.id, `${path}.id`);
+  if (!isValidActionId(a.id)) {
+    fail(
+      `${path}.id`,
+      `action id ${JSON.stringify(a.id)} must match <installation>/action/<name>/<version>; std actions are telar.std/action/<name>/1`,
+    );
+  }
   const input = lowerContract(ctx, a.input, `${path}.input`);
   const output = lowerContract(ctx, a.output, `${path}.output`);
   if (a.class !== undefined && !ctx.classNames.has(a.class.name)) {
@@ -1238,11 +1259,20 @@ function lowerNetworkGrant(g: NetworkGrantDecl, path: string): NetworkGrantDecl 
       }
     }
   }
+  if (g.secrets !== undefined) {
+    for (let i = 0; i < g.secrets.length; i += 1) {
+      const s = g.secrets[i];
+      if (s === undefined || s.length === 0 || s.trim() !== s) {
+        fail(`${path}.secrets[${i}]`, `invalid secret name ${JSON.stringify(s)}`);
+      }
+    }
+  }
   return {
     ...(g.scheme !== undefined ? { scheme: g.scheme } : {}),
     authority: g.authority,
     ...(g.methods !== undefined ? { methods: g.methods } : {}),
     ...(g.pathPrefixes !== undefined ? { pathPrefixes: g.pathPrefixes } : {}),
+    ...(g.secrets !== undefined ? { secrets: g.secrets } : {}),
   };
 }
 
@@ -1287,6 +1317,7 @@ function lowerGranteeGrants(g: GranteeGrantsDecl, path: string): GranteeGrantsDe
       ? { network: g.network.map((item, i) => lowerNetworkGrant(item, `${path}.network[${i}]`)) }
       : {}),
     ...(g.clock !== undefined ? { clock: g.clock } : {}),
+    ...(g.read !== undefined ? { read: g.read } : {}),
     ...(g.git !== undefined ? { git: lowerGitGrant(g.git, `${path}.git`) } : {}),
   };
 }
@@ -1299,6 +1330,10 @@ function lowerRoster(roster: RosterInput): RosterDecl {
       fail(`roster.seating.${k}`, "provider and model must be non-empty");
     }
     seating[k] = v;
+  }
+  const bindings: Record<string, RoleBindingDecl> = {};
+  for (const [k, v] of Object.entries(roster.bindings ?? {})) {
+    if (v !== undefined) bindings[checkId(k, `roster.bindings.${k}`)] = v;
   }
   const caps: Record<string, number> = {};
   for (const [k, v] of Object.entries(roster.caps)) {
@@ -1323,6 +1358,7 @@ function lowerRoster(roster: RosterInput): RosterDecl {
   }
   return {
     seating,
+    ...(roster.bindings !== undefined ? { bindings } : {}),
     caps,
     ...(roster.spendCapUsd !== undefined ? { spendCapUsd: roster.spendCapUsd } : {}),
     grants,

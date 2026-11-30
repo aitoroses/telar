@@ -1,6 +1,7 @@
 use super::config::HostConfig;
 use super::draft::{OpenedTrail, engine_err};
 use super::home::InstallationHome;
+use super::refusal::render_refusal;
 use super::runner_impl::RunnerRegistry;
 use core::slice;
 use serde_json::{Value, json};
@@ -9,7 +10,7 @@ use std::env;
 use std::path::Path;
 use telar_core::case::{DebtSubject, OpenDebt, SeatDelivery, SeatMessage};
 use telar_core::protocol::{ExactJson, parse_exact_json};
-use telar_core::seat::SeatId;
+use telar_core::seat::{SeatId, SeatKey};
 use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_std::host::{
@@ -22,6 +23,7 @@ use telar_std::host::{
 pub(super) struct ActiveSeatInfo {
     pub id: String,
     pub role: String,
+    pub binding: SeatKey,
     pub work: SeatWork,
     pub debt_lines: Vec<String>,
     pub unread_lines: Vec<String>,
@@ -32,7 +34,6 @@ pub(super) struct WakeRequest<'a> {
     pub prompt: String,
     pub runner_ref: Option<&'a str>,
     pub options: &'a BTreeMap<String, ExactJson>,
-    pub turn_seq: u64,
 }
 
 pub(super) struct PollRequest<'a> {
@@ -43,12 +44,6 @@ pub(super) struct PollRequest<'a> {
 pub(super) struct EndRequest<'a> {
     pub runner_ref: &'a str,
     pub options: &'a BTreeMap<String, ExactJson>,
-}
-
-pub(super) trait SeatRunner {
-    fn wake(&self, req: &WakeRequest<'_>) -> Result<RunnerReport, String>;
-    fn poll(&self, req: &PollRequest<'_>) -> Result<RunnerReport, String>;
-    fn end(&self, req: &EndRequest<'_>) -> Result<(), String>;
 }
 
 fn run_granted_command(
@@ -113,15 +108,20 @@ pub(super) fn run_seat_nudge_pass(
     trail: &mut OpenedTrail,
     seats: &[ActiveSeatInfo],
 ) -> Result<(), String> {
-    let registry = RunnerRegistry::new(config);
+    let registry = RunnerRegistry::new(config, home);
     for seat in seats {
+        let Some(runner_id) = config.seating.effective_runner(&seat.role) else {
+            return Err(render_refusal(
+                &registry.missing_runner(&format!("seating.roles.{}.runner", seat.role)),
+            ));
+        };
         let mut ctx = SeatPassCtx {
             config,
             home,
             trail: &mut *trail,
             registry: &registry,
             seat,
-            runner_id: config.seating.effective_runner(&seat.role),
+            runner_id,
             options: &config.seating.effective_options(&seat.role),
         };
         pass_seat(&mut ctx)?;
@@ -149,13 +149,17 @@ pub(super) fn end_closed_seats(
     if ended.is_empty() {
         return Ok(());
     }
-    let registry = RunnerRegistry::new(config);
+    let registry = RunnerRegistry::new(config, home);
     for (seat_id, role) in ended {
         let mut state = read_seat_state(home, seat_id)?;
         let Some(ref_id) = state.runner_ref.clone() else {
             continue;
         };
-        let runner_id = config.seating.effective_runner(role);
+        let Some(runner_id) = config.seating.effective_runner(role) else {
+            return Err(render_refusal(
+                &registry.missing_runner(&format!("seating.roles.{role}.runner")),
+            ));
+        };
         let options = config.seating.effective_options(role);
         registry.end(
             runner_id,
@@ -187,6 +191,7 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), String> {
         return wake_initial_seat(ctx, &mut state);
     };
     let (runner_id, options) = (ctx.runner_id, ctx.options);
+    ctx.registry.read_as(&ctx.trail.engine, &seat.id)?;
     let polled = ctx.registry.poll(
         runner_id,
         &PollRequest {
@@ -196,6 +201,7 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), String> {
     )?;
     record_on_trail(ctx, &polled)?;
     if state.apply_poll(&polled) {
+        ctx.registry.read_as(&ctx.trail.engine, &seat.id)?;
         ctx.registry.end(
             runner_id,
             &EndRequest {
@@ -247,12 +253,13 @@ fn apply_pass_outcome(
                     installation: ctx.config.name.clone(),
                     seat: ctx.seat.id.clone(),
                     role: ctx.seat.role.clone(),
+                    binding: ctx.seat.binding.clone(),
                 },
                 prompt,
                 runner_ref: Some(ref_id),
                 options: ctx.options,
-                turn_seq: state.completed_turns,
             };
+            ctx.registry.read_as(&ctx.trail.engine, &ctx.seat.id)?;
             let report = ctx.registry.wake(ctx.runner_id, &req)?;
             record_on_trail(ctx, &report)?;
             record.thread.clone_from(&report.runner_ref);
@@ -286,12 +293,13 @@ fn wake_initial_seat(ctx: &mut SeatPassCtx<'_>, state: &mut SeatRunnerState) -> 
             installation: ctx.config.name.clone(),
             seat: ctx.seat.id.clone(),
             role: ctx.seat.role.clone(),
+            binding: ctx.seat.binding.clone(),
         },
         prompt,
         runner_ref: None,
         options: ctx.options,
-        turn_seq: turn_before,
     };
+    ctx.registry.read_as(&ctx.trail.engine, &ctx.seat.id)?;
     let report = ctx.registry.wake(ctx.runner_id, &req)?;
     record_on_trail(ctx, &report)?;
     let ref_id = report.runner_ref.clone();

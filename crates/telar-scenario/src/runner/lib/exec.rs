@@ -17,14 +17,16 @@ use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use telar_core::case::{AwaitedCheck, CaseSnapshot, Engine, EngineError, ReplayedWorld};
+use telar_core::case::{
+    AwaitedCheck, CaseSnapshot, CheckOutcome, Engine, EngineError, ReplayedWorld,
+};
 use telar_core::protocol::{
-    CaseId, DataMap, FieldProblem, InstallationSpec, Namespace, NamespacedName, RoleName,
+    CaseId, CheckId, DataMap, FieldProblem, InstallationSpec, Namespace, NamespacedName, RoleName,
     ValidatorRegistry, canonicalize_json, data_map_to_value,
 };
 use telar_core::trail::{
-    Entry, ExtensionObservation, ExtensionOutcome, ExtensionPoint, Fact, MemoryTrailStore,
-    StepIndex, StoredEntry, TrailStore,
+    CheckEvidence, Entry, ExtensionObservation, ExtensionOutcome, ExtensionPoint, Fact,
+    MemoryTrailStore, StepIndex, StoredEntry, TrailStore,
 };
 use telar_core::world::{Clock, EvaluatorRegistry, ManualClock, SendGate, TimestampMs};
 use telar_powers::files::FilesPower;
@@ -376,7 +378,13 @@ fn execute_steps(
             scenario_config: scenario.config.as_ref(),
         };
         let mut result = run_single_input(idx, &step.input, &mut ctx)?;
-        finish_step_effects((idx, step, scenario), &mut engine, &mut result, &mut state)?;
+        finish_step_effects(
+            (idx, step, scenario),
+            &mut engine,
+            &plugin_host,
+            &mut result,
+            &mut state,
+        )?;
         all_entries.extend(result.entries.iter().cloned());
         let view = RunView {
             engine: &engine,
@@ -413,6 +421,7 @@ struct StepState {
 fn finish_step_effects(
     (idx, step, scenario): (usize, &ScenarioStep, &LoadedScenario),
     engine: &mut Engine<SqliteTrailStore, ManualClock>,
+    plugins: &Rc<RefCell<PluginHost>>,
     result: &mut StepResult,
     state: &mut StepState,
 ) -> Result<(), ScenarioOutcome> {
@@ -438,8 +447,9 @@ fn finish_step_effects(
             .map_err(failed)?;
         result.entries.extend(drained);
         loop {
-            let observed = drain_world_network(idx, scenario, engine, &mut state.observed_failed)
-                .map_err(failed)?;
+            let observed =
+                drain_world_network(idx, scenario, engine, plugins, &mut state.observed_failed)
+                    .map_err(failed)?;
             let paid = drain_world_actions(idx, scenario, engine, &mut state.action_calls)
                 .map_err(failed)?;
             if observed.is_empty() && paid.is_empty() {
@@ -482,6 +492,22 @@ fn apply_step_binds(
     Err(ScenarioOutcome::Failed { failures })
 }
 
+fn run_check_event(
+    ctx: &mut StepCtx<'_>,
+    (check, args, outcome): (&CheckId, &DataMap, CheckOutcome),
+    hint: Option<&str>,
+    evidence: Option<&CheckEvidence>,
+) -> StepResult {
+    let args = substitute_data_map(args, ctx.aliases);
+    let observed = match evidence {
+        Some(ev) => ctx
+            .engine
+            .observe_check_with_evidence(check, &args, outcome, Some(ev)),
+        None => ctx.engine.observe_check(check, &args, outcome, hint),
+    };
+    observed.map_or_else(|e| StepResult::err(&e), StepResult::ok)
+}
+
 fn run_single_input(
     idx: usize,
     input: &ScenarioInput,
@@ -496,15 +522,13 @@ fn run_single_input(
             args,
             outcome,
             hint,
-        } => Ok(ctx
-            .engine
-            .observe_check(
-                check,
-                &substitute_data_map(args, ctx.aliases),
-                *outcome,
-                hint.as_deref(),
-            )
-            .map_or_else(|e| StepResult::err(&e), StepResult::ok)),
+            evidence,
+        } => Ok(run_check_event(
+            ctx,
+            (check, args, *outcome),
+            hint.as_deref(),
+            evidence.as_ref(),
+        )),
         ScenarioInput::ClockAt(ts) => {
             ctx.engine.clock_mut().set(*ts);
             Ok(StepResult::from_res(ctx.engine.advance_clock()))

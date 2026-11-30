@@ -1,5 +1,6 @@
 mod admit;
 mod admit_acks;
+mod admit_bindings;
 mod admit_computed;
 mod admit_guides;
 mod admit_verify;
@@ -20,13 +21,13 @@ pub use self::computed::{
     CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel,
 };
 pub use self::grants::{
-    FilesGrantDecl, GitGrantDecl, GranteeGrants, NetworkGrantDecl, ProcessGrantDecl,
+    FilesGrantDecl, GitGrantDecl, GranteeGrants, NetworkGrantDecl, ProcessGrantDecl, ReadGrant,
 };
 pub use self::ids::{
     ActionId, Attempt, BoundName, CaseId, CasesHash, CheckId, ClassName, FactId, FieldName,
     HashError, IdError, LabelKey, LabelValue, MessageKindName, Namespace, NamespacedName,
-    NonEmptyString, ObserverId, ProtocolName, RoleName, RosterHash, SchemaName, Sha256Hex,
-    SpecHash, StateName, StepName, ValidatorId, is_identifier,
+    NonEmptyString, ObserverId, PluginEvaluatorId, ProtocolName, RoleName, RosterHash, SchemaName,
+    Sha256Hex, SpecHash, StateName, StepName, ValidatorId, is_action_id, is_identifier,
 };
 pub use self::instructions::{FieldInstruction, Instructions, Limits, build_instructions};
 pub use self::jcs::{
@@ -50,7 +51,7 @@ pub use self::spec::{
     EffectSpec, EffortLevel, EngineManagedFieldPolicy, FallbackSeatBinding, FinalStateName,
     HooksDecl, InstallationSpec, ManagedFieldSource, MessageDecl, MessageField, MissAction,
     MissArg, MissPolicy, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
-    RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, SpecVersion, StepBound, StepSpec,
-    StoredInstallationSpec, ViewKind, ViewPolicy,
+    RoleBinding, RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, SpecVersion, StepBound,
+    StepSpec, StoredInstallationSpec, ViewKind, ViewPolicy,
 };
 pub use self::template::{GuideTemplate, ParsedTemplate, render_guide_str};

@@ -307,8 +307,9 @@ pub(super) fn admit_spec_value(
         .admit()
         .map_err(|ps| {
             issues.extend(
-                ps.into_iter()
-                    .map(|p| ValidationIssue::new(&join(path, &p.path), p.message)),
+                ps.into_iter().map(|p| {
+                    ValidationIssue::coded(&join(path, &p.path), p.kind.code(), p.message)
+                }),
             );
         })
         .ok()

@@ -1,19 +1,18 @@
-mod command;
 mod github_checks;
 mod http_status;
 
-use crate::effects::{CommandExecutor, HttpExecutor};
+use crate::effects::HttpExecutor;
 use core::fmt;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use telar_core::case::CheckOutcome;
-use telar_core::protocol::{CheckObserveDecl, DataMap, ExactJson};
+use telar_core::protocol::{CheckObserveDecl, DataMap, ExactJson, parse_exact_json};
 use telar_core::trail::CheckEvidence;
 use telar_core::world::NetworkScheme;
 use thiserror::Error;
 
 pub const GITHUB_CHECKS_OBSERVER: &str = "telar.std/observe/github-checks/1";
 pub const HTTP_STATUS_OBSERVER: &str = "telar.std/observe/http-status/1";
-pub const COMMAND_OBSERVER: &str = "telar.std/observe/command/1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObserverAnswer {
@@ -39,6 +38,26 @@ impl ObserverAnswer {
     }
 }
 
+pub fn parse_observer_answer(reply: &Value) -> Result<ObserverAnswer, String> {
+    let exact = parse_exact_json(&reply.to_string()).map_err(|e| e.to_string())?;
+    let evidence = exact
+        .get("evidence")
+        .map(CheckEvidence::from_exact_json)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    match (exact.get("ok"), evidence) {
+        (Some(ExactJson::Bool(ok)), evidence) => Ok(ObserverAnswer {
+            ok: Some(*ok),
+            evidence: evidence.and_then(CheckEvidence::into_non_empty),
+        }),
+        (Some(ExactJson::Null), None) => Ok(ObserverAnswer::pending()),
+        (Some(ExactJson::Null), Some(_)) => Err(String::from(
+            "a pending answer (ok: null) carries no evidence",
+        )),
+        (Some(_) | None, _) => Err(String::from("ok must be true, false or null")),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ObserverError {
     #[error("unsupported observer {observer}")]
@@ -55,8 +74,6 @@ pub enum ObserverError {
     InvalidResponse { detail: String },
     #[error("{code}: {detail}")]
     Transport { code: &'static str, detail: String },
-    #[error("observer command exited {exit_code}: {stderr}")]
-    CommandFailed { exit_code: i32, stderr: String },
 }
 
 impl ObserverError {
@@ -70,7 +87,6 @@ impl ObserverError {
             Self::InvalidParams { .. } => "INVALID_OBSERVER_PARAMS",
             Self::InvalidResponse { .. } => "INVALID_OBSERVER_RESPONSE",
             Self::Transport { code, .. } => code,
-            Self::CommandFailed { .. } => "OBSERVER_COMMAND_FAILED",
         }
     }
 
@@ -93,14 +109,11 @@ impl ObserverError {
                 "Fix the check's observe.params in the installation spec and run telar check.",
             ),
             Self::InvalidResponse { .. } => String::from(
-                "Return valid JSON matching the observer contract from the configured endpoint or command.",
+                "Return valid JSON matching the observer contract from the configured endpoint.",
             ),
             Self::Transport { .. } => {
                 String::from("Check network or process availability and observer settings.")
             }
-            Self::CommandFailed { .. } => String::from(
-                "Fix the configured observer command so it exits 0 and writes {\"ok\": true|false|null}.",
-            ),
         }
     }
 }
@@ -111,25 +124,23 @@ pub trait SecretResolver {
 
 pub struct ObserverContext<'a> {
     pub http: Option<&'a dyn HttpExecutor>,
-    pub command: Option<&'a dyn CommandExecutor>,
     pub secrets: Option<&'a dyn SecretResolver>,
-    pub default_cwd: Option<&'a str>,
 }
 
 impl fmt::Debug for ObserverContext<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ObserverContext")
             .field("has_http", &self.http.is_some())
-            .field("has_command", &self.command.is_some())
             .field("has_secrets", &self.secrets.is_some())
-            .field("default_cwd", &self.default_cwd)
             .finish()
     }
 }
 
+pub const STD_OBSERVERS: [&str; 2] = [GITHUB_CHECKS_OBSERVER, HTTP_STATUS_OBSERVER];
+
 #[must_use]
-pub fn is_http_observer(observer: &str) -> bool {
-    matches!(observer, GITHUB_CHECKS_OBSERVER | HTTP_STATUS_OBSERVER)
+pub fn is_std_observer(observer: &str) -> bool {
+    STD_OBSERVERS.contains(&observer)
 }
 
 pub fn resolve_observe_params(
@@ -182,7 +193,6 @@ fn resolve_value(
 
 pub fn run_observer(
     observe: &CheckObserveDecl,
-    check_id: &str,
     check_args: &DataMap,
     ctx: &ObserverContext<'_>,
 ) -> Result<ObserverAnswer, ObserverError> {
@@ -190,7 +200,6 @@ pub fn run_observer(
     match observe.observer.as_str() {
         GITHUB_CHECKS_OBSERVER => github_checks::observe(&resolved, check_args, ctx),
         HTTP_STATUS_OBSERVER => http_status::observe(&resolved, check_args, ctx),
-        COMMAND_OBSERVER => command::observe(&resolved, check_id, check_args, ctx),
         other => Err(ObserverError::UnsupportedObserver {
             observer: other.to_owned(),
         }),

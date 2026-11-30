@@ -1,8 +1,15 @@
+mod view;
+
+pub use self::view::ViewFilter;
+use self::view::copy_view;
+
+use core::fmt;
 use core::str;
-use rusqlite::types::{Type, ValueRef};
-use rusqlite::{Error as RusqliteError, Row, params};
+use rusqlite::types::{Type, Value as SqlValue, ValueRef};
+use rusqlite::{Error as RusqliteError, Row, ToSql, params};
 use serde_json::{Map, Number, Value};
-use telar_core::protocol::{CasesHash, parse_exact_json, sha256_hex};
+use std::collections::BTreeSet;
+use telar_core::protocol::{CasesHash, JsonInteger, parse_exact_json, sha256_hex};
 use telar_core::trail::{
     Entry, Seq, StoreError, StoredEntry, StoredProvenance, StoredSpecArtifact, TrailStore,
 };
@@ -10,6 +17,31 @@ use telar_core::world::TimestampMs;
 use telar_powers::files::{FilesError, GrantedSqlite};
 
 pub type SelectedRow = Map<String, Value>;
+
+#[derive(Debug)]
+pub enum SelectError {
+    Params(String),
+    ReadModel(String),
+    Store(StoreError),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ReadTable {
+    pub name: &'static str,
+    pub columns: &'static [&'static str],
+}
+
+pub type TableRows = Vec<Vec<Value>>;
+pub type FillReadModel<'a> = dyn FnMut() -> Result<Vec<TableRows>, String> + 'a;
+
+impl fmt::Display for SelectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Params(message) | Self::ReadModel(message) => f.write_str(message),
+            Self::Store(err) => err.fmt(f),
+        }
+    }
+}
 
 const INIT_DDL: &str = r"
 PRAGMA foreign_keys = ON;
@@ -79,6 +111,10 @@ impl SqliteTrailStore {
         Self::open_granted(db)
     }
 
+    pub fn view(&self, filter: &ViewFilter<'_>) -> Result<Self, StoreError> {
+        copy_view(self, filter)
+    }
+
     pub fn open_granted(db: GrantedSqlite) -> Result<Self, StoreError> {
         db.execute_batch(INIT_DDL)
             .map_err(|err| map_files_err(&err))?;
@@ -110,18 +146,111 @@ impl SqliteTrailStore {
         &self.db
     }
 
-    pub fn select_rows(&self, sql: &str) -> Result<Vec<SelectedRow>, StoreError> {
+    pub fn select_rows(
+        &self,
+        sql: &str,
+        params: &Map<String, Value>,
+        tables: &[ReadTable],
+        fill: &mut FillReadModel<'_>,
+    ) -> Result<Vec<SelectedRow>, SelectError> {
+        let store_err = |err: &FilesError| SelectError::Store(map_files_err(err));
+        for table in tables {
+            self.db
+                .execute_batch(&format!(
+                    "DROP TABLE IF EXISTS temp.{0}; CREATE TEMP TABLE {0} ({1})",
+                    table.name,
+                    table.columns.join(", ")
+                ))
+                .map_err(|e| store_err(&e))?;
+        }
+        let read = self.db.tables_read(sql).map_err(|e| store_err(&e))?;
+        if tables.iter().any(|table| read.contains(table.name)) {
+            let rows = fill().map_err(SelectError::ReadModel)?;
+            for (table, rows) in tables.iter().zip(&rows) {
+                self.insert_rows(table, rows).map_err(|e| store_err(&e))?;
+            }
+        }
+        let names = self.db.parameter_names(sql).map_err(|e| store_err(&e))?;
+        let bound = bind_by_name(&names, params).map_err(SelectError::Params)?;
+        let refs: Vec<&dyn ToSql> = bound.iter().map(|value| -> &dyn ToSql { value }).collect();
         self.db
             .execute_batch("PRAGMA query_only = ON")
-            .map_err(|err| map_files_err(&err))?;
+            .map_err(|e| store_err(&e))?;
         let rows = self
             .db
-            .query_rows(sql, &[], row_object)
-            .map_err(|err| map_files_err(&err));
+            .query_rows(sql, &refs, row_object)
+            .map_err(|e| store_err(&e));
         self.db
             .execute_batch("PRAGMA query_only = OFF")
-            .map_err(|err| map_files_err(&err))?;
+            .map_err(|e| store_err(&e))?;
         rows
+    }
+
+    fn insert_rows(&self, table: &ReadTable, rows: &TableRows) -> Result<(), FilesError> {
+        let marks = vec!["?"; table.columns.len()].join(", ");
+        let sql = format!("INSERT INTO temp.{} VALUES ({marks})", table.name);
+        for row in rows {
+            let cells: Vec<SqlValue> = row.iter().map(cell).collect();
+            let refs: Vec<&dyn ToSql> = cells.iter().map(|value| -> &dyn ToSql { value }).collect();
+            self.db.execute(&sql, &refs)?;
+        }
+        Ok(())
+    }
+}
+
+fn cell(value: &Value) -> SqlValue {
+    match value {
+        Value::Bool(flag) => SqlValue::Integer(i64::from(*flag)),
+        Value::Array(_) | Value::Object(_) => SqlValue::Text(value.to_string()),
+        Value::Null | Value::String(_) | Value::Number(_) => {
+            sql_value("cell", value).unwrap_or(SqlValue::Null)
+        }
+    }
+}
+
+fn bind_by_name(
+    names: &[Option<String>],
+    params: &Map<String, Value>,
+) -> Result<Vec<SqlValue>, String> {
+    let mut used = BTreeSet::new();
+    let mut bound = Vec::with_capacity(names.len());
+    for name in names {
+        let Some(key) = name.as_deref().and_then(|n| n.strip_prefix(':')) else {
+            return Err(format!(
+                "the SQL has parameter {}; name each one :<argument>",
+                name.as_deref().unwrap_or("?")
+            ));
+        };
+        let value = params
+            .get(key)
+            .ok_or_else(|| format!("the SQL names :{key}, which is not a declared argument"))?;
+        bound.push(sql_value(key, value)?);
+        used.insert(key);
+    }
+    params
+        .keys()
+        .find(|key| !used.contains(key.as_str()))
+        .map_or(Ok(bound), |unused| {
+            Err(format!(
+                "argument {unused} is declared but the SQL never names :{unused}"
+            ))
+        })
+}
+
+fn sql_value(key: &str, value: &Value) -> Result<SqlValue, String> {
+    match value {
+        Value::Null => Ok(SqlValue::Null),
+        Value::String(text) => Ok(SqlValue::Text(text.clone())),
+        Value::Number(number) => parse_exact_json(&number.to_string())
+            .ok()
+            .as_ref()
+            .and_then(JsonInteger::from_exact)
+            .map(|int| SqlValue::Integer(int.as_i64()))
+            .or_else(|| number.as_f64().map(SqlValue::Real))
+            .ok_or_else(|| format!("argument {key} is not a number SQLite binds")),
+        Value::Bool(_) | Value::Array(_) | Value::Object(_) => {
+            Err(format!("argument {key} must be a string, a number or null"))
+        }
     }
 }
 

@@ -351,6 +351,7 @@ export interface NetworkGrantDecl {
   readonly authority: string;
   readonly methods?: NonEmpty<HttpMethod> | undefined;
   readonly pathPrefixes?: NonEmpty<string> | undefined;
+  readonly secrets?: readonly string[] | undefined;
 }
 
 export interface GitGrantDecl {
@@ -363,11 +364,19 @@ export interface GranteeGrantsDecl {
   readonly files?: readonly FilesGrantDecl[] | undefined;
   readonly network?: readonly NetworkGrantDecl[] | undefined;
   readonly clock?: boolean | undefined;
+  readonly read?: boolean | undefined;
   readonly git?: GitGrantDecl | undefined;
 }
 
+export type RoleBindingDecl<Field extends string = string, Protocol extends string = string> =
+  | { readonly by: "case" }
+  | { readonly by: "all" }
+  | { readonly by: "field"; readonly field: Field }
+  | { readonly by: "ancestor"; readonly protocol: Protocol };
+
 export interface RosterDecl {
   readonly seating: Rec<SeatBindingDecl>;
+  readonly bindings?: Rec<RoleBindingDecl>;
   readonly caps: Rec<number>;
   readonly spendCapUsd?: number;
   readonly grants: Rec<GranteeGrantsDecl>;

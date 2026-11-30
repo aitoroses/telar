@@ -1,6 +1,7 @@
 use super::{PluginError, PluginHost, StdioFrame};
 use core::cell::RefCell;
 use std::rc::Rc;
+use telar_core::case::ReadScope;
 use telar_core::protocol::NamespacedName;
 use telar_core::trail::ExtensionPoint;
 use telar_core::world::{GateError, SendGate, SendInput, SendVerdict};
@@ -69,7 +70,11 @@ impl StdioSendGate {
 }
 
 impl SendGate for StdioSendGate {
-    fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
+    fn decide(
+        &mut self,
+        input: &SendInput,
+        _read: &ReadScope<'_>,
+    ) -> Result<SendVerdict, GateError> {
         let (id, reply) = self
             .host
             .borrow_mut()

@@ -16,6 +16,10 @@ On 2026-11-27 the User (Aitor) chose, on a prototype, how telar is extended:
 
 Rule A3 holds the powers in `telar-powers` ([ADR 0002](0002-telar-is-a-new-repo-with-strict-rules-enforced-from-the-first-commit.md)).
 
+## Amended
+
+[ADR 0050](0050-extensions-read-the-engine-through-their-principals-view.md) adds one engine power, `read`, beside the four. It touches no world, and it is granted like them.
+
 ## Superseded
 
 The prototype ran async effects in a TypeScript core on Effect 4. The core is now Rust and synchronous ([ADR 0001](0001-the-core-is-rust-embedding-quickjs.md)). The prototype also made `telar check` refuse an action with a result on a step into a final state. The Rust design instead separates entering a final state from closing, so such a return still lands; no decision keeps the refusal.

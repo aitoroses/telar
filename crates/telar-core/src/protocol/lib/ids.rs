@@ -68,6 +68,10 @@ pub(super) fn is_validator_id(value: &str) -> bool {
     if parts.next().is_some() {
         return false;
     }
+    is_versioned_name(namespace, name, version)
+}
+
+fn is_versioned_name(namespace: &str, name: &str, version: &str) -> bool {
     let ns_ok = !namespace.is_empty() && namespace.split('.').all(is_identifier);
     let version_ok = version
         .bytes()
@@ -75,6 +79,20 @@ pub(super) fn is_validator_id(value: &str) -> bool {
         .is_some_and(|b| matches!(b, b'1'..=b'9'))
         && version.bytes().all(|b| b.is_ascii_digit());
     ns_ok && is_identifier(name) && version_ok
+}
+
+#[must_use]
+pub fn is_action_id(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('/').collect();
+    let [namespace, "action", name, version] = parts.as_slice() else {
+        return false;
+    };
+    is_versioned_name(namespace, name, version)
+}
+
+#[must_use]
+pub(super) fn is_action_or_retired_id(value: &str) -> bool {
+    is_action_id(value) || is_namespaced_or_id(value)
 }
 
 #[must_use]
@@ -258,8 +276,8 @@ branded_id!(
 );
 branded_id!(
     ActionId,
-    is_namespaced_or_id,
-    "must match ^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?$"
+    is_action_or_retired_id,
+    "must match <installation>/action/<name>/<version>"
 );
 branded_id!(
     MessageKindName,
@@ -298,6 +316,75 @@ branded_id!(
     is_observer_id,
     "must match ^<namespace>/<name...>/<version>$"
 );
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PluginEvaluatorId {
+    full: String,
+    namespace: Namespace,
+}
+
+impl PluginEvaluatorId {
+    pub fn new(value: impl Into<String>) -> Result<Self, IdError> {
+        let raw = value.into();
+        if let Some(namespace) = evaluator_namespace(&raw) {
+            let namespace = Namespace(namespace.to_owned());
+            return Ok(Self {
+                full: raw,
+                namespace,
+            });
+        }
+        let retired = NamespacedName::new(raw)?;
+        Ok(Self {
+            namespace: retired.namespace().clone(),
+            full: retired.full,
+        })
+    }
+
+    #[must_use]
+    pub const fn namespace(&self) -> &Namespace {
+        &self.namespace
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.full
+    }
+
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        evaluator_namespace(&self.full).is_none()
+    }
+
+    #[must_use]
+    pub fn current(&self) -> Self {
+        if !self.is_retired() {
+            return self.clone();
+        }
+        self.full
+            .split_once('.')
+            .and_then(|(namespace, name)| Self::new(format!("{namespace}/evaluator/{name}/1")).ok())
+            .unwrap_or_else(|| self.clone())
+    }
+}
+
+impl fmt::Display for PluginEvaluatorId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.full)
+    }
+}
+
+#[must_use]
+pub(super) fn is_evaluator_id(value: &str) -> bool {
+    evaluator_namespace(value).is_some()
+}
+
+fn evaluator_namespace(value: &str) -> Option<&str> {
+    let parts: Vec<&str> = value.split('/').collect();
+    let [namespace, "evaluator", name, version] = parts.as_slice() else {
+        return None;
+    };
+    (is_identifier(namespace) && is_versioned_name(namespace, name, version)).then_some(namespace)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NamespacedName {

@@ -1,5 +1,4 @@
 use super::{HostStdError, TellKind, short_digest};
-use telar_core::protocol::{ExactJson, parse_exact_json};
 
 pub const TELAR_SEAT_ENV: &str = "TELAR_SEAT";
 
@@ -105,63 +104,6 @@ pub fn nudge_prompt(
     lines.join("\n")
 }
 
-fn push_opt(args: &mut Vec<String>, flag: &str, value: Option<&str>) {
-    if let Some(v) = value {
-        args.push(flag.to_owned());
-        args.push(v.to_owned());
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaudeTurnSpec {
-    pub prompt: String,
-    pub session_id: Option<String>,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaudeTurnResult {
-    pub session_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ClaudeCodeRunner;
-
-impl ClaudeCodeRunner {
-    pub const DEFAULT_BIN: &'static str = "claude";
-
-    #[must_use]
-    pub fn turn_args(spec: &ClaudeTurnSpec) -> Vec<String> {
-        let mut args = vec![
-            String::from("-p"),
-            spec.prompt.clone(),
-            String::from("--output-format"),
-            String::from("json"),
-        ];
-        push_opt(&mut args, "--resume", spec.session_id.as_deref());
-        push_opt(&mut args, "--model", spec.model.as_deref());
-        push_opt(&mut args, "--effort", spec.effort.as_deref());
-        args
-    }
-
-    pub fn parse_turn_output(json: &str) -> Result<ClaudeTurnResult, HostStdError> {
-        let trimmed = json.trim();
-        if trimmed.is_empty() {
-            return Ok(ClaudeTurnResult { session_id: None });
-        }
-        let parsed =
-            parse_exact_json(trimmed).map_err(|err| HostStdError::InvalidRunnerOutput {
-                message: err.to_string(),
-            })?;
-        let session_id = parsed
-            .get("session_id")
-            .and_then(ExactJson::as_str)
-            .map(ToOwned::to_owned);
-        Ok(ClaudeTurnResult { session_id })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,33 +117,6 @@ mod tests {
         assert!(SeatAddress::parse_env("missing-slash").is_err());
         assert!(SeatAddress::parse_env("acme/a/b").is_err());
         assert!(SeatAddress::parse_env("../s-1").is_err());
-    }
-
-    #[test]
-    fn claude_runner_builds_args_and_parses_session_id() {
-        let args = ClaudeCodeRunner::turn_args(&ClaudeTurnSpec {
-            prompt: String::from("hello"),
-            session_id: Some(String::from("sess_9")),
-            model: Some(String::from("sonnet")),
-            effort: Some(String::from("high")),
-        });
-        assert_eq!(
-            args,
-            vec![
-                "-p",
-                "hello",
-                "--output-format",
-                "json",
-                "--resume",
-                "sess_9",
-                "--model",
-                "sonnet",
-                "--effort",
-                "high"
-            ]
-        );
-        let parsed = ClaudeCodeRunner::parse_turn_output(r#"{"session_id":"sess_9"}"#).unwrap();
-        assert_eq!(parsed.session_id.as_deref(), Some("sess_9"));
     }
 
     #[test]

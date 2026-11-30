@@ -25,7 +25,7 @@ packages/telar/
     schema.ts         t.* type language, contract(), Infer<S>, Brand<T, B>
     values.ts         field(), fields(), engine(), fromAnswer(), seat, cause, literal()
     guide.ts          guide`...` tagged template and {{field}} compiler
-    pieces.ts         role(), roleView(), defineClass(), check(), action(), message(), ack, bound()
+    pieces.ts         role(), roleView(), defineClass(), check(), defineAction(), message(), ack, bound()
     protocol.ts       step(), protocol(), protocolRef(), needs, effects
     compile.ts        installation(), compile(), SpecCompileError
   dist/               built ESM + .d.ts (packed into release tarball)
@@ -631,11 +631,13 @@ const decision = contract("release-decision", t.union({ Hold: {}, Publish: {} })
 const user = role("user", { view: "all" });
 const usersYes = defineClass("users-yes", { authorized: [user], admitsImpossible: true });
 const ciGreen = check("train.ci-green", { input: version });
-const publish = action("train.publish", {
+const publish = defineAction({
+  id: "releases/action/publish/1",
   input: version,
   output: contract("empty", {}),
   class: usersYes,
   reversible: false,
+  run: () => ({}),
 });
 
 const releaseData = fields({ version: t.string({ nonEmpty: true }) });

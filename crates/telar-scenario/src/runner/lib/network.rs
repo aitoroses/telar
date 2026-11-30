@@ -1,88 +1,32 @@
 use super::exec::ScenarioFailure;
-use crate::loader::{LoadedScenario, NetworkStub};
+use crate::loader::LoadedScenario;
+use crate::plugin::{PluginError, PluginHost};
+use serde_json::json;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use telar_core::case::{AwaitedCheck, CheckOutcome, Engine};
 use telar_core::protocol::{CheckId, DataMap, canonicalize_json, data_map_to_value};
 use telar_core::trail::Entry;
-use telar_core::world::{AllowedOrigin, GrantIssuer, ManualClock, PowerKind};
-use telar_std::effects::{EffectExecError, HttpExecutor, StdHttpRequest, StdHttpResponse};
-use telar_std::observe::{ObserverContext, is_http_observer, run_observer};
+use telar_core::world::ManualClock;
+use telar_std::observe::{parse_observer_answer, resolve_observe_params};
 use telar_store::sqlite::SqliteTrailStore;
 
 pub(super) type ObservedFailed = BTreeSet<(CheckId, String)>;
-
-struct StubHttpExecutor<'a> {
-    stubs: &'a [NetworkStub],
-    issuer: GrantIssuer,
-}
-
-impl HttpExecutor for StubHttpExecutor<'_> {
-    fn request(&self, req: &StdHttpRequest) -> Result<StdHttpResponse, EffectExecError> {
-        let path_prefix = req
-            .path
-            .split_once('?')
-            .map_or(req.path.as_str(), |(p, _)| p)
-            .to_owned();
-        let origin = AllowedOrigin::new(
-            req.scheme,
-            req.authority.clone(),
-            vec![req.method],
-            vec![path_prefix],
-        )
-        .map_err(|err| EffectExecError::Transport {
-            detail: err.to_string(),
-        })?;
-        let kind = PowerKind::Network {
-            allowed_origins: vec![origin],
-        };
-        if let Err(err) = self.issuer.issue(kind) {
-            return Err(EffectExecError::NotGranted {
-                detail: err.to_string(),
-            });
-        }
-        let matched = self.stubs.iter().find(|stub| {
-            stub.method == req.method
-                && stub.path == req.path
-                && stub.scheme.is_none_or(|s| s == req.scheme)
-                && stub
-                    .authority
-                    .as_deref()
-                    .is_none_or(|a| a.eq_ignore_ascii_case(&req.authority))
-        });
-        let Some(stub) = matched else {
-            return Err(EffectExecError::Transport {
-                detail: format!("world.network: no stub answers {} {}", req.method, req.path),
-            });
-        };
-        Ok(StdHttpResponse {
-            status: stub.status,
-            body: stub.body.clone(),
-        })
-    }
-}
 
 pub(super) fn drain_world_network(
     idx: usize,
     scenario: &LoadedScenario,
     engine: &mut Engine<SqliteTrailStore, ManualClock>,
+    plugins: &Rc<RefCell<PluginHost>>,
     observed_failed: &mut ObservedFailed,
 ) -> Result<Vec<Entry>, ScenarioFailure> {
     if scenario.world.network.is_empty() {
         return Ok(Vec::new());
     }
-    let http = StubHttpExecutor {
-        stubs: &scenario.world.network,
-        issuer: GrantIssuer::from_roster(scenario.spec.roster(), "telar.std"),
-    };
-    let ctx = ObserverContext {
-        http: Some(&http),
-        command: None,
-        secrets: None,
-        default_cwd: None,
-    };
     let mut emitted = Vec::new();
     for item in engine.awaited_checks() {
-        let entries = observe_one(idx, &item, engine, &ctx, observed_failed)?;
+        let entries = observe_one(idx, &item, engine, plugins, observed_failed)?;
         emitted.extend(entries);
     }
     Ok(emitted)
@@ -92,7 +36,7 @@ fn observe_one(
     idx: usize,
     item: &AwaitedCheck,
     engine: &mut Engine<SqliteTrailStore, ManualClock>,
-    ctx: &ObserverContext<'_>,
+    plugins: &Rc<RefCell<PluginHost>>,
     observed_failed: &mut ObservedFailed,
 ) -> Result<Vec<Entry>, ScenarioFailure> {
     let obs = engine
@@ -103,18 +47,33 @@ fn observe_one(
     let Some(observe) = obs else {
         return Ok(Vec::new());
     };
-    if !is_http_observer(observe.observer.as_str()) {
-        return Ok(Vec::new());
-    }
     let key = (item.check().clone(), canonical_args_key(item.args()));
     if observed_failed.contains(&key) {
         return Ok(Vec::new());
     }
-    let answer =
-        run_observer(&observe, item.check().as_str(), item.args(), ctx).map_err(|err| {
-            let path = format!("world.network.{}", item.check());
-            ScenarioFailure::new(idx, path, format!("{}: {err}", err.code()))
+    let path = format!("world.network.{}", item.check());
+    let params = resolve_observe_params(&observe.params, item.args())
+        .map_err(|err| ScenarioFailure::new(idx, &path, format!("{}: {err}", err.code())))?;
+    let request = json!({
+        "observer": observe.observer.as_str(),
+        "check": item.check().as_str(),
+        "args": data_map_to_value(item.args()),
+        "params": data_map_to_value(&params),
+    });
+    let reply = plugins
+        .borrow_mut()
+        .call_world("observer:observe", request)
+        .map_err(|err| {
+            let msg = if let PluginError::Reported { code, message } = err {
+                format!("{code}: {message}")
+            } else {
+                err.to_string()
+            };
+            ScenarioFailure::new(idx, &path, msg)
         })?;
+    let answer = parse_observer_answer(&reply).map_err(|detail| {
+        ScenarioFailure::new(idx, &path, format!("INVALID_OBSERVER_RESPONSE: {detail}"))
+    })?;
     let Some(ok) = answer.ok else {
         return Ok(Vec::new());
     };
@@ -128,10 +87,7 @@ fn observe_one(
     };
     engine
         .observe_check_with_evidence(item.check(), item.args(), outcome, answer.evidence.as_ref())
-        .map_err(|err| {
-            let path = format!("world.network.{}", item.check());
-            ScenarioFailure::new(idx, path, err.to_string())
-        })
+        .map_err(|err| ScenarioFailure::new(idx, &path, err.to_string()))
 }
 
 fn canonical_args_key(args: &DataMap) -> String {

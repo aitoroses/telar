@@ -61,7 +61,7 @@
     "actions": {
       "type": "object",
       "description": "Declared world actions keyed by action id. Decided action fields (class, revert, release) are admitted cleanly and reported UNSUPPORTED until the actions slice.",
-      "propertyNames": { "$ref": "#/$defs/namespacedOrId" },
+      "propertyNames": { "$ref": "#/$defs/actionId" },
       "additionalProperties": { "$ref": "#/$defs/actionDecl" }
     },
     "messages": {
@@ -94,6 +94,16 @@
       "type": "string",
       "minLength": 1,
       "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "evaluatorId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9-]*/evaluator/[a-z][a-z0-9-]*/[1-9][0-9]*$"
+    },
+    "actionId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^([a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?|[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*/action/[a-z][a-z0-9-]*/[1-9][0-9]*)$"
     },
     "namespacedOrId": {
       "type": "string",
@@ -387,9 +397,10 @@
       "properties": {
         "input": { "$ref": "#/$defs/identifier" },
         "evaluator": {
-          "description": "Present: the check is computed by this evaluator, a std id (namespace/name/version) or a plugin id (namespace.name). Absent: the check is observed from the world.",
+          "description": "Present: the check is computed by this evaluator, a std id (namespace/name/version), an installation evaluator (namespace/evaluator/name/version), or a retired plugin id (namespace.name) that admission refuses. Absent: the check is observed from the world.",
           "oneOf": [
             { "$ref": "#/$defs/validatorId" },
+            { "$ref": "#/$defs/evaluatorId" },
             { "$ref": "#/$defs/namespacedId" }
           ]
         },
@@ -412,11 +423,11 @@
           "description": "Optional authorization/risk class governing this action (admitted in m1; execution UNSUPPORTED until actions slice)."
         },
         "revert": {
-          "$ref": "#/$defs/namespacedOrId",
+          "$ref": "#/$defs/actionId",
           "description": "Optional compensating action id on rollback (admitted in m1; execution UNSUPPORTED until actions slice)."
         },
         "release": {
-          "$ref": "#/$defs/namespacedOrId",
+          "$ref": "#/$defs/actionId",
           "description": "Optional cleanup/release action id on cancel or close (admitted in m1; execution UNSUPPORTED until actions slice)."
         },
         "reversible": { "type": "boolean" },
@@ -824,7 +835,7 @@
           "required": ["kind", "action", "args"],
           "properties": {
             "kind": { "const": "call-action" },
-            "action": { "$ref": "#/$defs/namespacedOrId" },
+            "action": { "$ref": "#/$defs/actionId" },
             "args": {
               "type": "object",
               "additionalProperties": { "$ref": "#/$defs/argValue" }
@@ -1018,6 +1029,14 @@
         }
       }
     },
+    "roleBindingDecl": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["by"], "properties": { "by": { "const": "case" } } },
+        { "type": "object", "additionalProperties": false, "required": ["by"], "properties": { "by": { "const": "all" } } },
+        { "type": "object", "additionalProperties": false, "required": ["by", "field"], "properties": { "by": { "const": "field" }, "field": { "type": "string", "minLength": 1 } } },
+        { "type": "object", "additionalProperties": false, "required": ["by", "protocol"], "properties": { "by": { "const": "ancestor" }, "protocol": { "$ref": "#/$defs/identifier" } } }
+      ]
+    },
     "seatBindingDecl": {
       "type": "object",
       "additionalProperties": false,
@@ -1072,6 +1091,10 @@
           "type": "array",
           "minItems": 1,
           "items": { "type": "string", "minLength": 1 }
+        },
+        "secrets": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
         }
       }
     },
@@ -1091,6 +1114,7 @@
         "files": { "type": "array", "items": { "$ref": "#/$defs/filesGrantDecl" } },
         "network": { "type": "array", "items": { "$ref": "#/$defs/networkGrantDecl" } },
         "clock": { "type": "boolean" },
+        "read": { "type": "boolean" },
         "git": { "$ref": "#/$defs/gitGrantDecl" }
       }
     },
@@ -1103,6 +1127,12 @@
           "type": "object",
           "propertyNames": { "$ref": "#/$defs/identifier" },
           "additionalProperties": { "$ref": "#/$defs/seatBindingDecl" }
+        },
+        "bindings": {
+          "description": "Which cases share one seat of each role (W68, ADR 0049). A role with no entry binds one seat per case.",
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/identifier" },
+          "additionalProperties": { "$ref": "#/$defs/roleBindingDecl" }
         },
         "caps": {
           "type": "object",

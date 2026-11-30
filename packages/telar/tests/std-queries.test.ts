@@ -1,159 +1,200 @@
-import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import {
-  CaseStoryRow,
-  CasesRow,
-  answer,
-  compile,
-  contract,
-  decodeQueryRows,
-  defineClass,
-  installation,
-  protocol,
-  role,
-  step,
-  t,
-} from "../src/spec.js";
-import { telarBinary, withScratchDir } from "./telar-bin.js";
+import { checkQuery, type QueryFixture } from "../src/contract.js";
+import { caseStory, cases } from "../src/std.js";
 
-const reviewer = role("reviewer", { view: "all" });
-const ops = defineClass("ops", { authorized: [reviewer] });
-const decision = contract("decision", { ok: t.boolean() });
-const request = protocol("request", {
-  data: { title: t.string({ nonEmpty: true }) },
-  states: ["open", "done"],
-  start: "open",
-  final: ["done"],
-  steps: [step("decide", { from: "open", to: "done", needs: [answer(reviewer, decision)] })],
-});
+type Cell = string | number | null;
 
-const spec = compile(
-  installation({
-    name: "demo",
-    governedBy: ops,
-    roles: [reviewer],
-    classes: [ops],
-    root: request,
-    protocols: [request],
-    roster: { seating: {}, caps: {}, grants: {} },
-  }),
-);
-
-const INSTALL_MJS = `const spec = ${JSON.stringify(spec)};
-export const demo = { config: (settings) => settings };
-export const declare = { type: "declare", v: 1, name: "demo", capabilities: [], opens: [], fills: [], wraps: [] };
-export function call(frame) {
-  if (frame.point === "install:admit") return { type: "answer", id: frame.id, value: [] };
-  if (frame.point === "install:spec") return { type: "answer", id: frame.id, value: spec };
-  if (frame.point === "install:pack") return { type: "answer", id: frame.id, value: [] };
-  return { type: "error", id: frame.id, code: "UNKNOWN_POINT", message: frame.point };
+interface Fact {
+  readonly kind: string;
+  readonly case: string | null;
+  readonly at: number;
+  readonly source: string;
+  readonly method: string;
+  readonly payload: unknown;
 }
-`;
 
-function parseQueryOutput(raw: string): { readonly query: string; readonly rows: unknown } {
-  const parsed: unknown = JSON.parse(raw);
-  if (
-    typeof parsed !== "object" ||
-    parsed === null ||
-    !("query" in parsed) ||
-    !("rows" in parsed) ||
-    typeof parsed.query !== "string"
-  ) {
-    throw new Error(`unexpected query output: ${raw}`);
+const facts: readonly Fact[] = [
+  {
+    kind: "case-opened",
+    case: "c-000001",
+    at: 1000,
+    source: "cli",
+    method: "open",
+    payload: { case_id: "c-000001", protocol: "request", origin: { kind: "external" } },
+  },
+  {
+    kind: "seat-bound",
+    case: null,
+    at: 1000,
+    source: "cli",
+    method: "bind",
+    payload: { seat_id: "s-000001", role: "reviewer", binding: { kind: "all" } },
+  },
+  {
+    kind: "case-opened",
+    case: "c-000002",
+    at: 2000,
+    source: "engine",
+    method: "effect",
+    payload: {
+      case_id: "c-000002",
+      protocol: "review",
+      parent: "c-000001",
+      origin: { kind: "child-effect", parent_case_id: "c-000001", parent_step: "ask" },
+    },
+  },
+  {
+    kind: "message-delivered",
+    case: "c-000002",
+    at: 2500,
+    source: "engine",
+    method: "deliver",
+    payload: { case_id: "c-000002", message: "f-000003", seat_id: "s-000001", attempt: 1 },
+  },
+  {
+    kind: "answer-recorded",
+    case: "c-000002",
+    at: 3000,
+    source: "seat",
+    method: "answer",
+    payload: { case_id: "c-000002", seat_id: "s-000001", role: "reviewer", shape: "decision" },
+  },
+  {
+    kind: "step-taken",
+    case: "c-000002",
+    at: 3000,
+    source: "engine",
+    method: "step",
+    payload: { case_id: "c-000002", step: "decide", from: "asked", to: "done", visit: 1 },
+  },
+  {
+    kind: "case-closed",
+    case: "c-000002",
+    at: 3000,
+    source: "engine",
+    method: "close",
+    payload: { case_id: "c-000002", state: "done" },
+  },
+];
+
+const readModel: Readonly<Record<string, readonly (readonly Cell[])[]>> = {
+  cases: [
+    ["c-000001", "request", null, "open", "open", "{}"],
+    ["c-000002", "review", "c-000001", "done", "closed", "{}"],
+  ],
+  debts: [
+    ["c-000001", "reviewer", "decision", null, 1, null, null, null],
+    ["c-000001", "reviewer", "decision", null, 1, null, null, null],
+    ["c-000001", "lead", "approval", null, 0, null, null, null],
+  ],
+  clock: [[5000]],
+};
+
+function trail(): QueryFixture["select"] {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE facts (seq INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT NOT NULL,
+    id TEXT NOT NULL, at_ms INTEGER NOT NULL, kind TEXT NOT NULL, case_id TEXT,
+    spec_version TEXT NOT NULL, source TEXT NOT NULL, ref TEXT, method TEXT NOT NULL,
+    payload TEXT NOT NULL);
+    CREATE TABLE cases (id, protocol, parent, state, phase, data);
+    CREATE TABLE debts (case_id, role, shape, variants, waiting, seat_label, message, bound_reached);
+    CREATE TABLE clock (now_ms);`);
+  const insert = db.prepare(`INSERT INTO facts (batch_id, id, at_ms, kind, case_id, spec_version,
+    source, method, payload) VALUES ('b-000001', :id, :at, :kind, :case, 'v', :source, :method, :payload)`);
+  facts.forEach((fact, i) => {
+    const id = `f-${String(i + 1).padStart(6, "0")}`;
+    const { kind, at, source, method } = fact;
+    insert.run({
+      id,
+      at,
+      kind,
+      case: fact.case,
+      source,
+      method,
+      payload: JSON.stringify(fact.payload),
+    });
+  });
+  for (const [table, rows] of Object.entries(readModel)) {
+    for (const row of rows) {
+      db.prepare(`INSERT INTO ${table} VALUES (${row.map(() => "?").join(", ")})`).run(...row);
+    }
   }
-  return { query: parsed.query, rows: parsed.rows };
+  return (sql, params) => db.prepare(sql).all(params);
 }
 
-describe("std query row schemas", () => {
-  it("decodes telar show cases and telar show case-story output with CasesRow and CaseStoryRow", () => {
-    const bin = telarBinary();
-    withScratchDir("telar-std-query-rows-", (dir) => {
-      writeFileSync(join(dir, "installation.mjs"), INSTALL_MJS, "utf8");
-      const env = {
-        ...process.env,
-        XDG_CONFIG_HOME: join(dir, "xdg-config"),
-        XDG_DATA_HOME: join(dir, "xdg-data"),
-        XDG_STATE_HOME: join(dir, "xdg-state"),
-      };
-      execFileSync(bin, ["init", "./installation.mjs"], { cwd: dir, env, stdio: "pipe" });
-      writeFileSync(
-        join(dir, "telar.config.ts"),
-        `import { demo as installation } from "./installation.mjs";
-export default installation.config({
-  name: "demo",
-  initialCases: [{ kind: "open", protocol: "request", data: { title: "Ship v1" } }],
-  seating: { roles: { reviewer: { manual: true } } },
+const story = (
+  seq: number,
+  when: number,
+  kind: string,
+  who: string,
+  what: string,
+  why: string,
+) => ({
+  seq,
+  id: `f-${String(seq).padStart(6, "0")}`,
+  when,
+  kind,
+  who,
+  what,
+  why,
 });
-`,
-        "utf8",
-      );
-      execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });
 
-      const casesObj = parseQueryOutput(
-        execFileSync(bin, ["show", "cases"], { cwd: dir, env, encoding: "utf8" }),
-      );
-      expect(casesObj.query).toBe("cases");
-      const cases = decodeQueryRows(
-        { name: "cases", sql: "SELECT 1", row: CasesRow },
-        casesObj.rows,
-      );
-      expect(cases).toHaveLength(1);
-      expect(cases[0]).toMatchObject({
+describe("std queries", () => {
+  it("cases lists each case with its time in state and the roles it waits on", () => {
+    const rows = [
+      {
         case: "c-000001",
         protocol: "request",
         state: "open",
         phase: "open",
         parent: null,
+        enteredAt: 1000,
+        timeInStateMs: 4000,
         waitingOn: ["reviewer"],
-      });
-
-      const storyObj = parseQueryOutput(
-        execFileSync(bin, ["show", "case-story", "c-000001"], {
-          cwd: dir,
-          env,
-          encoding: "utf8",
-        }),
-      );
-      expect(storyObj.query).toBe("case-story");
-      const story = decodeQueryRows(
-        { name: "case-story", sql: "SELECT 1", row: CaseStoryRow },
-        storyObj.rows,
-      );
-      expect(story).toHaveLength(1);
-      expect(story[0]).toMatchObject({
-        seq: 1,
-        id: "f-000001",
-        kind: "case-opened",
-        who: "engine",
-      });
-    });
+      },
+      {
+        case: "c-000002",
+        protocol: "review",
+        state: "done",
+        phase: "closed",
+        parent: "c-000001",
+        enteredAt: 3000,
+        timeInStateMs: 0,
+        waitingOn: [],
+      },
+    ];
+    expect(checkQuery(cases, { select: trail(), args: {}, rows })).toEqual([]);
   });
 
-  it("rejects malformed CasesRow and CaseStoryRow values", () => {
-    const badCase = CasesRow["~standard"].validate({
-      case: "c-000001",
-      protocol: "request",
-      state: "open",
-      phase: "bogus",
-      parent: null,
-      enteredAt: 1,
-      timeInStateMs: -1,
-      waitingOn: [""],
-      extra: true,
-    });
-    expect("issues" in badCase && badCase.issues !== undefined).toBe(true);
-
-    const badStory = CaseStoryRow["~standard"].validate({
-      seq: 0,
-      id: "",
-      when: 1.5,
-      kind: "case-opened",
-      who: "engine",
-      what: "opened",
-      why: "open",
-    });
-    expect("issues" in badStory && badStory.issues !== undefined).toBe(true);
+  it("case-story tells one case's facts as who did what and why", () => {
+    const rows = [
+      story(
+        3,
+        2000,
+        "case-opened",
+        "engine",
+        "opened review c-000002 under c-000001",
+        "step ask on c-000001",
+      ),
+      story(
+        4,
+        2500,
+        "message-delivered",
+        "reviewer (s-000001)",
+        "delivered f-000003 (attempt 1)",
+        "deliver",
+      ),
+      story(5, 3000, "answer-recorded", "reviewer (s-000001)", "answered decision", "answer"),
+      story(6, 3000, "step-taken", "engine", "step decide: asked -> done (visit 1)", "step"),
+      story(7, 3000, "case-closed", "engine", "closed in state done", "close"),
+    ];
+    const fixture = {
+      select: trail(),
+      args: { case: "c-000002" },
+      rows,
+      invalidArgs: [{ args: { case: "c-2" }, path: ["case"] }],
+    };
+    expect(checkQuery(caseStory, fixture)).toEqual([]);
   });
 });

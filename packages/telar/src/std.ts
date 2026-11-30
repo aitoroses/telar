@@ -19,6 +19,12 @@ export {
   type StdTypedRef,
 } from "./std/brief.js";
 export {
+  CLAUDE_CODE_RUNNER_ID,
+  claudeCodeRunner,
+  type ClaudeCodeRunnerId,
+  type ClaudeCodeRunnerOptions,
+} from "./std/claude-code.js";
+export {
   COMPARE_EVALUATOR_ID,
   compareBool,
   compareBoolArgs,
@@ -31,6 +37,18 @@ export {
   type OrderCompareOp,
   type StdCompareChecks,
 } from "./std/compare.js";
+export {
+  GIT_WORKSPACE_GRANT,
+  GIT_WORKSPACE_LOCK_REF,
+  GIT_WORKSPACE_LOCK_STALE_MS,
+  GitWorkspaceError,
+  gitWorkspace,
+  type GitRepo,
+  type GitWorkspace,
+  type GitWorkspaceErrorCode,
+  type GitWorkspaceRoots,
+  type PreparedWorkspace,
+} from "./std/git-workspace.js";
 export {
   LADDER_EVALUATOR_ID,
   choiceKind,
@@ -51,7 +69,26 @@ export {
   type LadderPolicy,
   type LadderRung,
 } from "./std/judgment.js";
+export {
+  COMMAND_OBSERVER_ID,
+  commandObserver,
+  type CommandEntry,
+  type CommandParams,
+} from "./std/observe-command.js";
+export {
+  GITHUB_CHECKS_OBSERVER_ID,
+  githubChecksObserver,
+  type GithubChecksEntry,
+  type GithubChecksParams,
+} from "./std/observe-github-checks.js";
+export {
+  HTTP_STATUS_OBSERVER_ID,
+  httpStatusObserver,
+  type HttpStatusEntry,
+  type HttpStatusParams,
+} from "./std/observe-http-status.js";
 export { planProtocol } from "./std/plan.js";
+export { CaseStoryRow, CasesRow, caseStory, cases } from "./std/queries.js";
 export { readingProtocol, verdictContract, type BlindReaderSpec } from "./std/reading.js";
 export {
   SCHEDULE_SOURCE_ID,
@@ -59,3 +96,4 @@ export {
   type ScheduleDay,
   type ScheduleOptions,
 } from "./std/schedule.js";
+export { stdActions, type StdActions } from "./std/actions.js";

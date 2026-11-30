@@ -1,43 +1,14 @@
 import type { WorldPowers } from "./powers.js";
+import type { SeatKey } from "./seating.js";
+import type { StandardSchema, StandardSchemaIssue } from "./standard-schema.js";
 
 export type RunnerId = `${string}/runner/${string}/${number}`;
-
-export const CLAUDE_CODE_RUNNER_ID: RunnerId & "telar.std/runner/claude-code/1" =
-  "telar.std/runner/claude-code/1";
-
-export type ClaudeCodeRunnerId = typeof CLAUDE_CODE_RUNNER_ID;
-
-export interface ClaudeCodeRunnerOptions {
-  readonly model?: string | undefined;
-  readonly effort?: string | undefined;
-}
-
-export type StandardSchemaIssuePath = readonly (PropertyKey | { readonly key: PropertyKey })[];
-
-export interface StandardSchemaIssue {
-  readonly message: string;
-  readonly path?: StandardSchemaIssuePath | undefined;
-}
-
-export type StandardSchemaResult<Output> =
-  | { readonly value: Output; readonly issues?: undefined }
-  | { readonly issues: readonly StandardSchemaIssue[] };
-
-/** A Standard Schema (v1). An Effect schema becomes one through `Schema.toStandardSchemaV1`. */
-export interface StandardSchema<Output = unknown> {
-  readonly "~standard": {
-    readonly version: 1;
-    readonly vendor: string;
-    readonly validate: (
-      value: unknown,
-    ) => StandardSchemaResult<Output> | PromiseLike<StandardSchemaResult<Output>>;
-  };
-}
 
 export interface RunnerSeatRef {
   readonly installation: string;
   readonly seat: string;
   readonly role: string;
+  readonly binding: SeatKey;
 }
 
 export type RunnerState = "working" | "idle" | "ended";
@@ -169,6 +140,37 @@ function isRec(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function reqNonEmpty(obj: Readonly<Record<string, unknown>>, key: string): string {
+  const val = obj[key];
+  if (typeof val !== "string" || val.length === 0) {
+    throw new RunnerError(
+      "INVALID_INPUT",
+      `runner:wake seat.binding.${key} must be a non-empty string`,
+    );
+  }
+  return val;
+}
+
+function readSeatKey(raw: unknown): SeatKey {
+  if (!isRec(raw) || typeof raw["kind"] !== "string") {
+    throw new RunnerError("INVALID_INPUT", "runner:wake requires seat.binding SeatKey");
+  }
+  const kind = raw["kind"];
+  if (kind === "all") return { kind: "all" };
+  if (kind === "case") return { kind: "case", case_id: reqNonEmpty(raw, "case_id") };
+  if (kind === "field") {
+    return { kind: "field", field: reqNonEmpty(raw, "field"), value: reqNonEmpty(raw, "value") };
+  }
+  if (kind === "ancestor") {
+    return {
+      kind: "ancestor",
+      protocol: reqNonEmpty(raw, "protocol"),
+      case_id: reqNonEmpty(raw, "case_id"),
+    };
+  }
+  throw new RunnerError("INVALID_INPUT", `unknown seat.binding kind ${JSON.stringify(kind)}`);
+}
+
 function readSeatRef(raw: unknown): RunnerSeatRef {
   if (
     !isRec(raw) ||
@@ -176,12 +178,16 @@ function readSeatRef(raw: unknown): RunnerSeatRef {
     typeof raw["seat"] !== "string" ||
     typeof raw["role"] !== "string"
   ) {
-    throw new RunnerError("INVALID_INPUT", "runner:wake requires seat {installation, seat, role}");
+    throw new RunnerError(
+      "INVALID_INPUT",
+      "runner:wake requires seat {installation, seat, role, binding}",
+    );
   }
   return {
     installation: raw["installation"],
     seat: raw["seat"],
     role: raw["role"],
+    binding: readSeatKey(raw["binding"]),
   };
 }
 
