@@ -32,7 +32,6 @@ use self::explore::{ExploreArgs, cmd_explore, parse_explore_args};
 use self::home::CliEnv;
 use self::host::{HostMode, cmd_host, parse_host_args};
 use self::installation::verified_installation;
-use self::plugins::{PluginArgParser, PluginSpec, load_plugins};
 use self::refusal::render_refusal;
 use self::show::{ShowArgs, Verb, cmd_show, parse_show_args};
 use self::suite::cmd_test;
@@ -46,10 +45,7 @@ use telar_core::world::{EvaluatorRegistry, GrantIssuer, PowerKind};
 use telar_powers::files::FilesPower;
 use telar_powers::process::ExitCode;
 use telar_scenario::loader::{ValidationIssue, load_scenario};
-use telar_scenario::plugin::PluginSet;
-use telar_scenario::runner::{
-    RunOptions, ScenarioOutcome, admit_check_literals, run_loaded_scenario,
-};
+use telar_scenario::runner::{ScenarioOutcome, admit_check_literals};
 use telar_std::{register_evaluators, register_validators};
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -65,30 +61,14 @@ pub(super) fn default_evaluators() -> EvaluatorRegistry {
     registry
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum UnsupportedPolicy {
-    Fail,
-    Allow,
-}
-
 enum Command {
     Version,
     Init(String),
     CheckConfig,
     Adopt,
     Test,
-    CheckScenario {
-        paths: Vec<String>,
-    },
-    ScenarioRun {
-        paths: Vec<String>,
-        unsupported: UnsupportedPolicy,
-        trail: Option<String>,
-        plugins: Vec<PluginSpec>,
-    },
-    ScenarioReplay {
-        trail_path: String,
-    },
+    CheckScenario { paths: Vec<String> },
+    ScenarioReplay { trail_path: String },
     ScenarioExplore(ExploreArgs),
     Draft(DraftArgs),
     CheckDraft(DraftFileArgs),
@@ -131,18 +111,6 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
         Ok(Command::Adopt) => cmd_adopt(&cli_env, &mut streams),
         Ok(Command::Test) => cmd_test(&mut streams),
         Ok(Command::CheckScenario { paths }) => cmd_check(&paths, &mut streams),
-        Ok(Command::ScenarioRun {
-            paths,
-            unsupported,
-            trail,
-            plugins,
-        }) => cmd_run(
-            &paths,
-            unsupported,
-            trail.as_deref(),
-            &plugins,
-            &mut streams,
-        ),
         Ok(Command::ScenarioReplay { trail_path }) => cmd_replay(&trail_path, &mut streams),
         Ok(Command::ScenarioExplore(explore_args)) => cmd_explore(&explore_args, &mut streams),
         Ok(Command::Draft(draft_args)) => cmd_draft(&draft_args, &mut streams),
@@ -195,13 +163,12 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             parse_apply_args(args.get(1..).unwrap_or_default()).map(Command::Apply)
         }
         (Some("host"), _) => parse_host_args(args.get(1..).unwrap_or_default()).map(Command::Host),
-        (Some("scenario"), Some("run")) => parse_run_args(args.get(2..).unwrap_or_default()),
         (Some("scenario"), Some("replay")) => parse_replay_args(args.get(2..).unwrap_or_default()),
         (Some("scenario"), Some("explore")) => {
             parse_explore_args(args.get(2..).unwrap_or_default()).map(Command::ScenarioExplore)
         }
         _ => Err(String::from(
-            "usage: telar <--version | init <installation> | adopt | test | host [--once] | apply ... | draft ... | check [file | scenario ...] | answer ... | show ... | read ... | scenario run ... | scenario replay <trail.sqlite> | scenario explore ...>",
+            "usage: telar <--version | init <installation> | adopt | test | host [--once] | apply ... | draft ... | check [file | scenario ...] | answer ... | show ... | read ... | scenario replay <trail.sqlite> | scenario explore ...>",
         )),
     }
 }
@@ -236,51 +203,6 @@ fn parse_replay_args(rest: &[String]) -> Result<Command, String> {
         return Err(format!("unknown flag {trail_path}"));
     }
     Ok(Command::ScenarioReplay { trail_path })
-}
-
-fn parse_run_args(rest: &[String]) -> Result<Command, String> {
-    let mut paths = Vec::new();
-    let mut unsupported = UnsupportedPolicy::Fail;
-    let mut trail: Option<String> = None;
-    let mut parser = PluginArgParser::default();
-    let mut iter = rest.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--" => {
-                parser.finish_active()?;
-                paths.extend(iter.cloned());
-                break;
-            }
-            "--plugin" => parser.start_plugin(req_flag_val(&mut iter, "--plugin")?)?,
-            "--exec" => parser.set_exec(req_flag_val(&mut iter, "--exec")?)?,
-            "--arg" => parser.push_arg(req_flag_val(&mut iter, "--arg")?)?,
-            "--allow-unsupported" => {
-                parser.finish_active()?;
-                unsupported = UnsupportedPolicy::Allow;
-            }
-            "--trail" => {
-                parser.finish_active()?;
-                trail = Some(req_flag_val(&mut iter, "--trail")?.to_owned());
-            }
-            other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
-            _ => {
-                parser.finish_active()?;
-                paths.push(arg.clone());
-            }
-        }
-    }
-    let plugins = parser.finish()?;
-    if paths.is_empty() {
-        return Err(String::from(
-            "usage: telar scenario run [--plugin <ns> --exec <bin> [--arg <v>...]] [--allow-unsupported] [--trail <path>] [--] <paths...>",
-        ));
-    }
-    Ok(Command::ScenarioRun {
-        paths,
-        unsupported,
-        trail,
-        plugins,
-    })
 }
 
 pub(super) fn req_flag_val<'a>(
@@ -336,82 +258,10 @@ fn cmd_check<O: Write, E: Write>(
     })
 }
 
-fn cmd_run<O: Write, E: Write>(
-    paths: &[String],
-    policy: UnsupportedPolicy,
-    trail: Option<&str>,
-    plugin_specs: &[PluginSpec],
-    streams: &mut Streams<'_, O, E>,
-) -> io::Result<ExitCode> {
-    let expanded = match expand_cli_paths(paths) {
-        Ok(items) => items,
-        Err(msg) => {
-            writeln!(streams.err, "error: {msg}")?;
-            return Ok(ExitCode::from(1));
-        }
-    };
-    if trail.is_some() && expanded.len() > 1 {
-        writeln!(
-            streams.err,
-            "error: --trail supports one scenario path at a time"
-        )?;
-        return Ok(ExitCode::from(1));
-    }
-    let plugin_set = match load_plugins(plugin_specs) {
-        Ok(plugins) => plugins,
-        Err(refusal) => {
-            writeln!(streams.err, "{}", render_refusal(&refusal))?;
-            return Ok(ExitCode::from(1));
-        }
-    };
-    let mut exit_code: u8 = 0;
-    for item in &expanded {
-        let code = run_one_item(item, policy, trail, plugin_set.as_ref(), streams)?;
-        if code == 1 {
-            exit_code = 1;
-        } else if code == 2 && exit_code == 0 {
-            exit_code = 2;
-        }
-    }
-    Ok(ExitCode::from(exit_code))
-}
-
-fn run_one_item<O: Write, E: Write>(
-    item: &ExpandedScenario,
-    policy: UnsupportedPolicy,
-    trail: Option<&str>,
-    plugins: Option<&PluginSet>,
-    streams: &mut Streams<'_, O, E>,
-) -> io::Result<u8> {
-    let loaded = match load_scenario(&item.files, &item.rel) {
-        Ok(s) => s,
-        Err(issues) => {
-            write_issues(&item.display, &issues, streams.err)?;
-            return Ok(1);
-        }
-    };
-    let base_opts = RunOptions::in_memory(default_validators())
-        .with_evaluators(default_evaluators())
-        .with_plugins(plugins);
-    let outcome = if let Some(trail_path) = trail {
-        match grant_for_path(trail_path) {
-            Ok((files, rel)) => run_loaded_scenario(&loaded, base_opts.with_trail(&files, &rel)),
-            Err(msg) => {
-                writeln!(streams.err, "FAILED {}: {msg}", item.display)?;
-                return Ok(1);
-            }
-        }
-    } else {
-        run_loaded_scenario(&loaded, base_opts)
-    };
-    report_outcome(&item.display, &loaded.id, outcome, policy, streams)
-}
-
 pub(super) fn report_outcome<O: Write, E: Write>(
     raw_path: &str,
     id: &str,
     outcome: ScenarioOutcome,
-    policy: UnsupportedPolicy,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<u8> {
     match outcome {
@@ -431,11 +281,7 @@ pub(super) fn report_outcome<O: Write, E: Write>(
                     reason.path, reason.feature, reason.reason
                 )?;
             }
-            Ok(if policy == UnsupportedPolicy::Allow {
-                0
-            } else {
-                2
-            })
+            Ok(2)
         }
         ScenarioOutcome::Failed { failures } => {
             writeln!(streams.err, "FAILED {raw_path} ({id}):")?;

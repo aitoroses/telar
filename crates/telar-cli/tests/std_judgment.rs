@@ -7,6 +7,8 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use telar_core::protocol::{canonicalize_json, sha256_hex};
+    use telar_scenario::fixture::{installation, run, write_trail};
+    use telar_scenario::runner::ScenarioOutcome;
     use telar_scratch::scratch;
     use telar_std::judgment::JudgmentSpec;
 
@@ -73,18 +75,7 @@ mod tests {
             .assert()
             .code(0)
             .stdout(contains("VALID"));
-        telar()
-            .args([
-                "scenario",
-                "run",
-                "--trail",
-                trail.to_str().unwrap(),
-                file.to_str().unwrap(),
-            ])
-            .assert()
-            .code(0)
-            .stdout(contains("PASSED"))
-            .stdout(contains("replay ok"));
+        write_trail(&file, &trail, &[]).unwrap();
         telar()
             .args(["scenario", "replay", trail.to_str().unwrap()])
             .assert()
@@ -161,17 +152,26 @@ mod tests {
         let scenario = json!({ "format": "telar.scenario/1", "id": "std-judgment/score", "title": "score",
                                "spec": full_spec("kind-score-3"), "steps": [open("score-it", &json!("x"))] });
         fs::write(&file, scenario.to_string()).unwrap();
-        let file = file.to_str().unwrap();
-        let telar = || Command::cargo_bin("telar").unwrap();
+        let telar = || {
+            let mut cmd = Command::cargo_bin("telar").unwrap();
+            cmd.current_dir(&dir).env("PATH", "");
+            cmd
+        };
         telar()
-            .args(["check", "scenario", file])
+            .args(["check", "scenario", file.to_str().unwrap()])
             .assert()
             .code(0)
             .stdout(contains("VALID"));
+        fs::write(dir.join("installation.mjs"), installation(&[scenario])).unwrap();
         telar()
-            .args(["scenario", "run", file])
+            .args(["init", "./installation.mjs"])
+            .assert()
+            .success();
+        telar()
+            .arg("test")
             .assert()
             .code(2)
+            .stderr(contains("UNSUPPORTED test 0 (std-judgment/score):"))
             .stderr(contains("spec.checks.score-it.policy.evaluator"))
             .stderr(contains("check.computed"));
     }
@@ -199,11 +199,8 @@ mod tests {
         ));
         let file = write_scenario(&dir, "cut", &full_spec("choice-struct-3"), &steps);
         let trail = dir.join("t.sqlite");
+        write_trail(Path::new(&file), &trail, &[]).unwrap();
         let trail = trail.to_str().unwrap();
-        telar()
-            .args(["scenario", "run", "--trail", trail, &file])
-            .assert()
-            .code(0);
         let conn = Connection::open(trail).unwrap();
         let first_check: i64 = conn
             .query_row(
@@ -250,16 +247,23 @@ mod tests {
     fn a_ladder_with_string_or_extra_thresholds_is_invalid_before_play() {
         for (name, reason) in [("ladder-typed", "only numbers"), ("ladder-extra", "got 3")] {
             let file = format!("{REVIEW}/{name}.scenario.json");
-            for args in [vec!["check", "scenario"], vec!["scenario", "run"]] {
-                telar()
-                    .args(args)
-                    .arg(&file)
-                    .assert()
-                    .code(1)
-                    .stderr(contains("INVALID"))
-                    .stderr(contains(reason));
-            }
+            telar()
+                .args(["check", "scenario"])
+                .arg(&file)
+                .assert()
+                .code(1)
+                .stderr(contains("INVALID"))
+                .stderr(contains(reason));
+            assert_invalid_before_play(&file, reason);
         }
+    }
+
+    fn assert_invalid_before_play(file: &str, reason: &str) {
+        let outcome = run(Path::new(file), None, &[]).unwrap();
+        let ScenarioOutcome::Invalid { errors } = outcome else {
+            panic!("{file} played: {outcome:?}");
+        };
+        assert!(format!("{errors:?}").contains(reason), "{errors:?}");
     }
 
     fn strip_thresholds(value: &mut Value) {
@@ -287,15 +291,14 @@ mod tests {
             &json!({ "states": { "$c": "settled-yes" } }),
         ));
         let file = write_scenario(&dir, "short", &spec, &steps);
-        for args in [vec!["check", "scenario"], vec!["scenario", "run"]] {
-            telar()
-                .args(args)
-                .arg(&file)
-                .assert()
-                .code(1)
-                .stderr(contains("INVALID"))
-                .stderr(contains("needs 2 thresholds"));
-        }
+        telar()
+            .args(["check", "scenario"])
+            .arg(&file)
+            .assert()
+            .code(1)
+            .stderr(contains("INVALID"))
+            .stderr(contains("needs 2 thresholds"));
+        assert_invalid_before_play(&file, "needs 2 thresholds");
     }
 
     fn as_child(name: &str, outcomes: &Value, input: &Value) -> (Value, Value) {

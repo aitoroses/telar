@@ -6,6 +6,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Output;
+    use telar_scenario::fixture::write_trail;
     use telar_scratch::scratch;
 
     const SPEC: &str = include_str!("../../../docs/design/examples/t9a-ack.spec.json");
@@ -35,12 +36,7 @@ mod tests {
         let path = dir.join("seed.scenario.json");
         fs::write(&path, scenario.to_string()).unwrap();
         let trail = dir.join("trail.sqlite");
-        telar()
-            .args(["scenario", "run", "--trail"])
-            .arg(&trail)
-            .arg(&path)
-            .assert()
-            .success();
+        write_trail(&path, &trail, &[]).unwrap();
         trail
     }
 

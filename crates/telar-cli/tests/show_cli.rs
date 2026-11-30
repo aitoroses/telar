@@ -15,6 +15,7 @@ mod tests {
     use telar_core::seat::SeatBinding;
     use telar_core::world::{GrantIssuer, ManualClock, NoEvaluators, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
+    use telar_scenario::fixture::{Stdio, write_trail};
     use telar_scratch::scratch;
     use telar_store::sqlite::SqliteTrailStore;
 
@@ -41,13 +42,8 @@ mod tests {
 
     fn trail(dir: &Path, scenario: &str) -> PathBuf {
         let trail = dir.join(format!("{scenario}.sqlite"));
-        telar()
-            .args(["scenario", "run", "--trail"])
-            .arg(&trail)
-            .arg(format!("{FIXTURES}/{scenario}.scenario.json"))
-            .assert()
-            .code(0)
-            .stdout(contains("replay ok"));
+        let scenario = PathBuf::from(format!("{FIXTURES}/{scenario}.scenario.json"));
+        write_trail(&scenario, &trail, &[]).unwrap();
         trail
     }
 
@@ -293,15 +289,13 @@ mod tests {
     fn a_closed_seat_keeps_its_withheld_message_after_the_redelivery() {
         let dir = scratch("show-withheld").unwrap();
         let trail = dir.join("withheld.sqlite");
-        telar()
-            .args(["scenario", "run", "--trail"])
-            .arg(&trail)
-            .args([
-                "--plugin", "guild", "--exec", "/bin/sh", "--arg", "-c", "--arg", HOLD_M1,
-            ])
-            .arg(format!("{FIXTURES}/withheld.scenario.json"))
-            .assert()
-            .code(0);
+        let hold = Stdio {
+            namespace: "guild",
+            exec: "/bin/sh",
+            args: &["-c", HOLD_M1],
+        };
+        let scenario = PathBuf::from(format!("{FIXTURES}/withheld.scenario.json"));
+        write_trail(&scenario, &trail, &[hold]).unwrap();
         let out = hooked("show", &trail)
             .args(["--seat", READER_1, "--json"])
             .assert()

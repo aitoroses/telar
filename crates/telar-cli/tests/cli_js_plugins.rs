@@ -25,19 +25,27 @@ export const declare = {
     capabilities: [], opens: [], fills: ["input:guild.config-check"], wraps: []
 };
 export function call(frame) {
-    return { type: "answer", id: frame.id, value: { extensions: {
+    const answer = value => ({ type: "answer", id: frame.id, value });
+    if (frame.point === "install:admit" || frame.point === "install:pack") return answer([]);
+    if (frame.point === "install:spec") return answer(scenario.spec);
+    if (frame.point === "install:test") return answer([{ scenario }]);
+    return answer({ extensions: {
         "guild.config-errors": [], "guild.team": frame.args.scenarioConfig.team
-    } } };
+    } });
 }
 "#;
 
+    fn module() -> String {
+        let mut scenario: Value = serde_json::from_str(SCENARIO).unwrap();
+        scenario["spec"] = serde_json::from_str(SPEC).unwrap();
+        format!("const scenario = {scenario};{MODULE}")
+    }
+
     #[test]
-    fn config_pins_module_and_replay_needs_no_plugin() {
+    fn config_pins_the_module_that_telar_test_runs() {
         let dir = scratch("cli-js-plugin").unwrap();
         fs::write(dir.join("telar.config.ts"), CONFIG).unwrap();
-        fs::write(dir.join("installation.mjs"), MODULE).unwrap();
-        fs::write(dir.join("plugin.scenario.json"), SCENARIO).unwrap();
-        fs::write(dir.join("t2-gated-check.spec.json"), SPEC).unwrap();
+        fs::write(dir.join("installation.mjs"), module()).unwrap();
         let telar = || {
             let mut cmd = Command::cargo_bin("telar").unwrap();
             cmd.current_dir(&dir);
@@ -45,7 +53,7 @@ export function call(frame) {
         };
         let run = || {
             let mut cmd = telar();
-            cmd.args(["scenario", "run", "plugin.scenario.json"]);
+            cmd.arg("test");
             cmd
         };
         let missing = run().assert().failure();
@@ -59,20 +67,16 @@ export function call(frame) {
             .assert()
             .success();
         fs::write(dir.join("telar.config.ts"), CONFIG).unwrap();
-        assert_locked_execution(&dir, &telar, &run);
+        assert_locked_execution(&dir, &run);
     }
 
-    fn assert_locked_execution(
-        dir: &Path,
-        telar: &impl Fn() -> Command,
-        run: &impl Fn() -> Command,
-    ) {
-        let mut first_run = run();
-        first_run.args(["--trail", "out.sqlite"]);
-        first_run.assert().success().stdout(contains("PASSED"));
+    fn assert_locked_execution(dir: &Path, run: &impl Fn() -> Command) {
+        run().assert().success().stdout(contains(
+            "PASSED test 0 (verify/plugin-config-check, 2 steps, replay ok)",
+        ));
         let lock = dir.join("telar.lock");
         let locked = fs::read_to_string(&lock).unwrap();
-        let sha256 = sha256_bytes_hex(MODULE.as_bytes());
+        let sha256 = sha256_bytes_hex(module().as_bytes());
         assert_eq!(
             serde_json::from_str::<Value>(&locked).unwrap(),
             json!({"format": "telar.lock/1", "imports": [{"source": "./installation.mjs", "sha256": sha256}]})
@@ -87,7 +91,7 @@ export function call(frame) {
             "the installation changed since telar.lock was written; review it, then run telar check to lock it again"
         );
 
-        fs::write(dir.join("another.mjs"), MODULE).unwrap();
+        fs::write(dir.join("another.mjs"), module()).unwrap();
         fs::write(
             dir.join("telar.config.ts"),
             CONFIG.replace("installation.mjs", "another.mjs"),
@@ -95,11 +99,5 @@ export function call(frame) {
         .unwrap();
         run().assert().failure().stderr(contains("INVALID_LOCK"));
         assert_eq!(fs::read_to_string(&lock).unwrap(), locked);
-        fs::remove_file(dir.join("telar.config.ts")).unwrap();
-        telar()
-            .args(["scenario", "replay", "out.sqlite"])
-            .assert()
-            .success()
-            .stdout(contains("REPLAY_OK"));
     }
 }

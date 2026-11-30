@@ -5,6 +5,8 @@ mod tests {
     use rusqlite::Connection;
     use std::fs;
     use std::path::Path;
+    use telar_scenario::fixture::{run, write_trail};
+    use telar_scenario::runner::ScenarioOutcome;
     use telar_scratch::scratch;
 
     const NEAR: &str = "1.0000000000000002";
@@ -31,12 +33,25 @@ mod tests {
         let spath = write_text(dir, &format!("{name}.scenario.json"), body);
         let tpath = dir.join(format!("{name}.sqlite"));
         let tstr = tpath.to_str().unwrap().to_owned();
-        telar()
-            .args(["scenario", "run", &spath, "--trail", &tstr])
-            .assert()
-            .code(0)
-            .stdout(contains("PASSED"));
+        write_trail(Path::new(&spath), &tpath, &[]).unwrap();
         tstr
+    }
+
+    fn passes(path: &str) {
+        let outcome = run(Path::new(path), None, &[]).unwrap();
+        assert!(
+            matches!(outcome, ScenarioOutcome::Passed { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    fn refuses(path: &str, field: &str) {
+        let outcome = run(Path::new(path), None, &[]).unwrap();
+        assert!(
+            !matches!(outcome, ScenarioOutcome::Passed { .. })
+                && format!("{outcome:?}").contains(field),
+            "{outcome:?}"
+        );
     }
 
     fn tamper_fact_and_expect_replay_err(src_trail: &str, dst: &Path, kind: &str, from: &str) {
@@ -70,11 +85,7 @@ mod tests {
             "live.scenario.json",
             &scen_json("t5a/int-open-live", INT_SPEC, "{}", &live_steps),
         );
-        telar()
-            .args(["scenario", "run", &live_path])
-            .assert()
-            .code(0)
-            .stdout(contains("PASSED"));
+        passes(&live_path);
 
         let ok_steps = r#"[{"input":{"kind":"open","protocol":"w","data":{"area":"alpha","count":2.0},"as":"c"}}]"#;
         let trail = run_trail(
@@ -101,11 +112,7 @@ mod tests {
             "live.scenario.json",
             &scen_json("t5a/int-ans-live", INT_SPEC, "{}", &live_steps),
         );
-        telar()
-            .args(["scenario", "run", &live_path])
-            .assert()
-            .code(0)
-            .stdout(contains("PASSED"));
+        passes(&live_path);
 
         let ok_steps = r#"[{"input":{"kind":"open","protocol":"w","data":{"area":"beta","count":2},"as":"c"}},{"input":{"kind":"bind-seat","binding":"all","role":"actor","as":"s"}},{"input":{"kind":"answer","case":"$c","seat":"$s","payload":{"n":2.0}}}]"#;
         let trail = run_trail(
@@ -138,11 +145,7 @@ mod tests {
             "live.scenario.json",
             &scen_json("t5a/int-msg-live", INT_SPEC, "{}", &live_steps),
         );
-        telar()
-            .args(["scenario", "run", &live_path])
-            .assert()
-            .code(0)
-            .stdout(contains("PASSED"));
+        passes(&live_path);
 
         let ok_steps = r#"[{"input":{"kind":"open","protocol":"w","data":{"area":"beta","count":2},"as":"c"}},{"input":{"kind":"bind-seat","binding":"all","role":"actor","as":"s"}},{"input":{"kind":"message","case":"$c","seat":"$s","toRole":"actor","messageKind":"note","payload":{"n":2.0}}}]"#;
         let trail = run_trail(
@@ -170,12 +173,12 @@ mod tests {
             "bad.scenario.json",
             &scen_json("t5a/int-seats-bad", INT_SPEC, &bad_world, steps),
         );
-        telar()
-            .args(["scenario", "run", &bad_path])
-            .assert()
-            .code(1)
-            .stderr(contains("FAILED"))
-            .stderr(contains("INVALID_ANSWER_SHAPE"));
+        let outcome = run(Path::new(&bad_path), None, &[]).unwrap();
+        assert!(
+            matches!(outcome, ScenarioOutcome::Failed { .. })
+                && format!("{outcome:?}").contains("INVALID_ANSWER_SHAPE"),
+            "{outcome:?}"
+        );
 
         let ok_world =
             r#"{"seats":{"actor":[{"onCase":"$c","onShape":"ans","payload":{"n":2.0}}]}}"#;
@@ -357,11 +360,7 @@ mod tests {
             .assert()
             .code(1)
             .stderr(contains("steps[2].input.payload.n"));
-        telar()
-            .args(["scenario", "run", &p_a])
-            .assert()
-            .code(1)
-            .stderr(contains("steps[2].input.payload.n"));
+        refuses(&p_a, "steps[2].input.payload.n");
 
         let b_only = format!(
             r#"[{{"input":{{"kind":"open","protocol":"work","as":"c"}}}},{{"input":{{"kind":"bind-seat","role":"actor","binding":"all","as":"s"}}}},{{"input":{{"kind":"answer","case":"$c","seat":"$s","payload":{{"n":0.1}}}},"expect":{{"states":{{"$c":"wait"}}}}}},{{"input":{{"kind":"world-event","event":{{"kind":"check","check":"test.value","args":{{"n":{rev_b}}},"ok":true}}}},"expect":{{"states":{{"$c":"wait"}}}}}}]"#
@@ -420,11 +419,7 @@ mod tests {
                 &format!("bad-ans-{tag}.scenario.json"),
                 &scen_json(&format!("t5a/f2-bad-{tag}"), SPEND_SPEC, "{}", &steps),
             );
-            telar()
-                .args(["scenario", "run", &p])
-                .assert()
-                .code(1)
-                .stderr(contains("steps[2].input.payload.maxUsd"));
+            refuses(&p, "steps[2].input.payload.maxUsd");
         }
         let bad_open =
             r#"[{"input":{"kind":"open","protocol":"work","data":{"budget":1e-324},"as":"c"}}]"#;
@@ -433,11 +428,7 @@ mod tests {
             "bad-open.scenario.json",
             &scen_json("t5a/f2-bad-open", SPEND_SPEC, "{}", bad_open),
         );
-        telar()
-            .args(["scenario", "run", &p_open])
-            .assert()
-            .code(1)
-            .stderr(contains("steps[0].input.data.budget"));
+        refuses(&p_open, "steps[0].input.data.budget");
     }
 
     #[test]

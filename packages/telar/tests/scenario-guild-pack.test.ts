@@ -316,9 +316,7 @@ describe("telar/scenario guild judgments pack port + templates on real telar bin
     }
 
     for (const sc of pack) {
-      const { runStdout, replayStdout } = runScenarioWithTelar(sc);
-      expect(runStdout.toLowerCase()).toContain("replay");
-      expect(replayStdout.length).toBeGreaterThanOrEqual(0);
+      expect(runScenarioWithTelar(sc)).toContain("replay ok");
     }
   });
 

@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { PACKAGE_ROOT, telarBinary, withScratchDir } from "./telar-bin.js";
+import { PACKAGE_ROOT, testScenarioWithTelar, withScratchDir } from "./telar-bin.js";
 
 function collectDistJs(dir: string): string[] {
   const out: string[] = [];
@@ -30,8 +30,7 @@ describe("telar/scenario outside check (interim pnpm-pack tarball)", () => {
     }
   });
 
-  it("compiles a scenario in an isolated consumer, checks with tsrs, runs and replays on telar", () => {
-    const bin = telarBinary();
+  it("compiles a scenario in an isolated consumer, checks with tsrs, tests it on telar", () => {
     const tsrsBin = join(PACKAGE_ROOT, "node_modules", ".bin", "tsrs");
 
     withScratchDir("telar-scenario-outside-", (dir) => {
@@ -196,27 +195,9 @@ export const sc = scenario({
         },
       );
 
-      const scenarioFile = join(dir, "outside.scenario.json");
-      const trailFile = join(dir, "outside.sqlite");
-      writeFileSync(scenarioFile, scenarioJson, "utf8");
-
-      execFileSync(bin, ["check", "scenario", scenarioFile], {
-        cwd: dir,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      const runOut = execFileSync(bin, ["scenario", "run", "--trail", trailFile, scenarioFile], {
-        cwd: dir,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      expect(runOut.toLowerCase()).toContain("replay");
-
-      execFileSync(bin, ["scenario", "replay", trailFile], {
-        cwd: dir,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      const runDir = join(dir, "run");
+      mkdirSync(runDir);
+      expect(testScenarioWithTelar(runDir, scenarioJson)).toContain("replay ok");
     });
   });
 });

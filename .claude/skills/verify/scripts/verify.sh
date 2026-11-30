@@ -7,7 +7,7 @@ target="${CARGO_TARGET_DIR:-$root/target}"
 bin="$target/debug/telar"
 
 usage() {
-    echo "usage: verify.sh build | doctor | new <label> | run <run-dir> <name> [telar args...] | trail <run-dir> <trail.sqlite> | tamper <run-dir> <trail.sqlite> <copy.sqlite> <sql> | cleanup <run-dir>" >&2
+    echo "usage: verify.sh build | doctor | new <label> | run <run-dir> <name> [telar args...] | in <run-dir> <dir> <name> [telar args...] | installation <run-dir> <dir> <scenario.json...> | trail <run-dir> <trail.sqlite> | tamper <run-dir> <trail.sqlite> <copy.sqlite> <sql> | cleanup <run-dir>" >&2
     exit 64
 }
 
@@ -61,18 +61,56 @@ cmd_new() {
 }
 
 cmd_run() {
-    local run_dir="${1:?run-dir}" name="${2:?name}" scratch code
+    local run_dir="${1:?run-dir}" name="${2:?name}"
     shift 2
+    cmd_in "$run_dir" . "$name" "$@"
+}
+
+cmd_in() {
+    local run_dir="${1:?run-dir}" dir="${2:?dir}" name="${3:?name}" scratch code
+    shift 3
     scratch="$(scratch_of "$run_dir")"
     printf '%q ' telar "$@" >"$run_dir/$name.cmd"
     echo >>"$run_dir/$name.cmd"
     set +e
-    (cd "$scratch" && "$bin" "$@") >"$run_dir/$name.stdout" 2>"$run_dir/$name.stderr"
+    (cd "$scratch/$dir" && "$bin" "$@") >"$run_dir/$name.stdout" 2>"$run_dir/$name.stderr"
     code=$?
     set -e
     echo "$code" >"$run_dir/$name.exit"
     cat "$run_dir/$name.cmd" "$run_dir/$name.stdout" "$run_dir/$name.stderr"
     echo "exit=$code"
+}
+
+cmd_installation() {
+    local run_dir="${1:?run-dir}" dir="${2:?dir}" scratch tests f spec
+    shift 2
+    [ $# -gt 0 ] || usage
+    scratch="$(scratch_of "$run_dir")"
+    mkdir -p "$scratch/$dir"
+    tests="$(cd "$scratch" && for f in "$@"; do
+        spec="$(jq -r 'if (.spec | type) == "string" then .spec else empty end' "$f")"
+        if [ -n "$spec" ]; then
+            jq -c --slurpfile spec "$(dirname "$f")/$spec" '{scenario: (.spec = $spec[0])}' "$f"
+        else
+            jq -c '{scenario: .}' "$f"
+        fi
+    done | jq -cs .)"
+    cat >"$scratch/$dir/installation.mjs" <<MJS
+const tests = $tests;
+const spec = tests[0].scenario.spec;
+export const fixture = { config: (settings) => settings };
+export const declare = { type: "declare", v: 1, name: "fixture", capabilities: [], opens: [], fills: [], wraps: [] };
+export function call(frame) {
+  const answer = (value) => ({ type: "answer", id: frame.id, value });
+  if (frame.point === "install:admit") return answer([]);
+  if (frame.point === "install:spec") return answer(spec);
+  if (frame.point === "install:pack") return answer([]);
+  if (frame.point === "install:test") return answer(tests);
+  return { type: "error", id: frame.id, code: "UNKNOWN_POINT", message: frame.point };
+}
+MJS
+    cp "$scratch/$dir/installation.mjs" "$run_dir/$(echo "$dir" | tr / _).installation.mjs"
+    echo "wrote $dir/installation.mjs: $# scenarios"
 }
 
 cmd_trail() {
@@ -117,6 +155,8 @@ case "${1:-}" in
     doctor) cmd_doctor ;;
     new) shift; cmd_new "$@" ;;
     run) shift; cmd_run "$@" ;;
+    in) shift; cmd_in "$@" ;;
+    installation) shift; cmd_installation "$@" ;;
     trail) shift; cmd_trail "$@" ;;
     tamper) shift; cmd_tamper "$@" ;;
     cleanup) shift; cmd_cleanup "$@" ;;

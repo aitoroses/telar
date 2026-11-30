@@ -400,9 +400,9 @@ const sc = scenario({
 - **Templates:** `checkGateHappyPath(...)` and `refusalPreservesState(...)` produce ready-to-run `TelarScenarioV1` objects.
 - **Step lookup:** `stepIdOf(step)` and `stepById(sc, "open-work")` inspect `[id:...]` annotations; `withScope("review", ...)` prefixes local aliases (`$review_rev`) and step IDs (`review/...`).
 - **Additional inputs:** `.message(...)`, `.adopt({ spec: nextSpec, migration? })`, and `.extension({ kind: "ns.name", ... })`.
-- **Run and replay on the real `telar` binary:**
+- **Check and run on the real `telar` binary:**
   - `telar check scenario case.scenario.json` (validates schema, spec, and aliases)
-  - `telar scenario run --trail trail.sqlite case.scenario.json` (executes steps and unconditionally replays the persisted trail)
+  - `telar test` (runs the scenarios your installation returns from `test`, each with its replay)
   - `telar scenario replay trail.sqlite` (replays a persisted trail independently)
 
 ### Porting from guild's `modules/scenarios/lib`
