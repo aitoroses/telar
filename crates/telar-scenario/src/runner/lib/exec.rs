@@ -1,5 +1,6 @@
 use super::actions::{ActionCalls, drain_world_actions};
 use super::evaluators::RunEvaluators;
+use super::network::{ObservedFailed, drain_world_network};
 use super::preflight::{UnsupportedFeature, admit_check_literals, preflight};
 use super::t5a::{
     check_t5a_expects, drain_world_seats, resolve_step_binds, run_t5a_input, verify_t5a_replay,
@@ -364,6 +365,7 @@ fn execute_steps(
         aliases: BTreeMap::new(),
         consumed: BTreeMap::new(),
         action_calls: ActionCalls::new(),
+        observed_failed: ObservedFailed::new(),
     };
     let mut all_entries: Vec<Entry> = Vec::new();
     for (idx, step) in scenario.steps.iter().enumerate() {
@@ -405,6 +407,7 @@ struct StepState {
     aliases: BTreeMap<String, String>,
     consumed: BTreeMap<RoleName, Vec<bool>>,
     action_calls: ActionCalls,
+    observed_failed: ObservedFailed,
 }
 
 fn finish_step_effects(
@@ -435,11 +438,14 @@ fn finish_step_effects(
             .map_err(failed)?;
         result.entries.extend(drained);
         loop {
+            let observed = drain_world_network(idx, scenario, engine, &mut state.observed_failed)
+                .map_err(failed)?;
             let paid = drain_world_actions(idx, scenario, engine, &mut state.action_calls)
                 .map_err(failed)?;
-            if paid.is_empty() {
+            if observed.is_empty() && paid.is_empty() {
                 break;
             }
+            result.entries.extend(observed);
             result.entries.extend(paid);
             let replies =
                 drain_world_seats(idx, scenario, engine, &state.aliases, &mut state.consumed)

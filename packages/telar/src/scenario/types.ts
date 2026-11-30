@@ -200,6 +200,15 @@ export interface ActionStub {
   readonly byArgs?: readonly { readonly match: Rec; readonly returns: Rec }[] | undefined;
 }
 
+export interface NetworkStub {
+  readonly scheme?: "http" | "https" | undefined;
+  readonly authority?: string | undefined;
+  readonly method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD";
+  readonly path: string;
+  readonly status: number;
+  readonly body: unknown;
+}
+
 export interface ScriptedSeatReply {
   readonly onCase?: string | undefined;
   readonly onShape?: ShapeInput | undefined;
@@ -210,6 +219,7 @@ export interface WorldConfig {
   readonly clockStart?: string | undefined;
   readonly checks?: Rec<CheckStub> | undefined;
   readonly actions?: Rec<ActionStub> | undefined;
+  readonly network?: readonly NetworkStub[] | undefined;
   readonly seats?: Rec<readonly ScriptedSeatReply[]> | undefined;
   readonly extensions?: Rec | undefined;
 }

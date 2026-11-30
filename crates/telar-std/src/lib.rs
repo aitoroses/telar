@@ -2,6 +2,7 @@ pub mod brief;
 pub mod effects;
 pub mod host;
 pub mod judgment;
+pub mod observe;
 pub mod prose;
 
 pub use self::judgment::register_evaluators;

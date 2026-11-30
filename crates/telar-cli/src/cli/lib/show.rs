@@ -3,11 +3,11 @@ use super::config::load_installation_name_from_cwd;
 use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, open_seat_trail, open_trail_from,
 };
-use super::home::{CliEnv, InstallationHome};
+use super::home::{CheckErrorRecord, CliEnv, InstallationHome, check_error_key};
 use super::plugins::InstallationSource;
 use super::refusal::{cli_refusal, render_refusal};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use telar_core::case::{
     BriefCaseGuide, BriefCaseSummary, BriefCondition, BriefDebt, BriefFileRef, BriefGuideSet,
@@ -504,13 +504,39 @@ fn ended_seats(engine: &TrailEngine) -> Vec<Value> {
         .collect()
 }
 
+fn awaited_checks_view(
+    engine: &TrailEngine,
+    home: Option<&InstallationHome>,
+) -> Result<Vec<Value>, String> {
+    let check_errors: BTreeMap<String, CheckErrorRecord> = match home {
+        Some(h) => h.read_check_errors()?,
+        None => BTreeMap::new(),
+    };
+    Ok(engine
+        .awaited_checks()
+        .iter()
+        .map(|c| {
+            let key = check_error_key(c.check().as_str(), c.args());
+            let mut item =
+                json!({"check": c.check().as_str(), "args": data_map_to_value(c.args())});
+            if let Some(err) = check_errors.get(&key)
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert(
+                    String::from("error"),
+                    json!({"code": err.code, "message": err.message, "fix": err.fix}),
+                );
+            }
+            item
+        })
+        .collect())
+}
+
 pub(super) fn host_view_with_home(
     engine: &TrailEngine,
     home: Option<&InstallationHome>,
 ) -> Result<Value, String> {
-    let checks: Vec<Value> = (engine.awaited_checks().iter())
-        .map(|c| json!({"check": c.check().as_str(), "args": data_map_to_value(c.args())}))
-        .collect();
+    let checks = awaited_checks_view(engine, home)?;
     let receipts: Vec<Value> = (engine.open_receipts().iter())
         .map(|r| {
             let kind = match r.kind() {

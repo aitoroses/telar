@@ -1,11 +1,27 @@
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Path, PathBuf};
-use telar_core::protocol::{ExactJson, parse_exact_json};
+use telar_core::protocol::{
+    DataMap, ExactJson, canonicalize_json, data_map_to_value, parse_exact_json,
+};
 use telar_core::world::{GrantIssuer, PowerKind};
 use telar_powers::files::FilesPower;
 use telar_std::host::{NudgePhase, SeatAddress, TELAR_SEAT_ENV, ToldRecord};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct CheckErrorRecord {
+    pub code: String,
+    pub message: String,
+    pub fix: String,
+}
+
+pub(super) fn check_error_key(check: &str, args: &DataMap) -> String {
+    let val = data_map_to_value(args);
+    let canon = canonicalize_json(&val).unwrap_or_else(|_| val.to_string());
+    format!("{check}|{canon}")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct CliEnv {
@@ -235,6 +251,32 @@ impl InstallationHome {
         }
         stuck.sort_by(|a, b| a.seat.cmp(&b.seat));
         Ok(stuck)
+    }
+
+    pub(super) fn read_check_errors(&self) -> Result<BTreeMap<String, CheckErrorRecord>, String> {
+        let state = self.state_files()?;
+        if !state.exists("check-errors.json").unwrap_or(false) {
+            return Ok(BTreeMap::new());
+        }
+        let raw = state
+            .read_to_string("check-errors.json")
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("STATE_ERROR: invalid check-errors.json: {e}"))
+    }
+
+    pub(super) fn write_check_errors(
+        &self,
+        errors: &BTreeMap<String, CheckErrorRecord>,
+    ) -> Result<(), String> {
+        let state = self.state_files()?;
+        let text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(errors).map_err(|e| e.to_string())?
+        );
+        state
+            .write_string("check-errors.json", &text)
+            .map_err(|e| format!("STATE_ERROR: {e}"))
     }
 }
 
