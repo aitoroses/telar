@@ -492,9 +492,12 @@ pub(super) fn build_seat_work(
     debts: &[OpenDebt],
     messages: &[SeatMessage],
 ) -> BuiltSeatWork {
-    let mut debt_items = Vec::with_capacity(debts.len());
-    let mut debt_lines = Vec::with_capacity(debts.len());
+    let mut debt_items = Vec::new();
+    let mut debt_lines = Vec::new();
     for debt in debts {
+        if !debt.is_waiting() {
+            continue;
+        }
         debt_items.push(debt_exact_json(debt));
         debt_lines.push(describe_debt(debt));
     }
