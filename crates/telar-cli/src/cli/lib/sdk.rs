@@ -209,3 +209,57 @@ fn sdk_content_hash() -> String {
     }
     sha256_hex(&combined)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::SDK_FILES;
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
+
+    fn collect_ts_files(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .expect("read sdk source dir")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("list sdk source dir");
+        entries.sort_by_key(fs::DirEntry::path);
+        for entry in entries {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_ts_files(root, &path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("ts") {
+                let rel = path
+                    .strip_prefix(root)
+                    .expect("relative sdk path")
+                    .to_str()
+                    .expect("utf-8 sdk path")
+                    .replace('\\', "/");
+                assert!(out.insert(rel), "duplicate path collected");
+            }
+        }
+    }
+
+    #[test]
+    fn sdk_files_matches_packages_telar_src_tree() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("packages")
+            .join("telar")
+            .join("src");
+        let mut on_disk = BTreeSet::new();
+        collect_ts_files(&root, &root, &mut on_disk);
+
+        let embedded: BTreeSet<String> =
+            SDK_FILES.iter().map(|(rel, _)| (*rel).to_owned()).collect();
+        assert_eq!(
+            SDK_FILES.len(),
+            embedded.len(),
+            "SDK_FILES contains duplicate entries"
+        );
+        assert_eq!(
+            embedded, on_disk,
+            "SDK_FILES must match every .ts file under packages/telar/src"
+        );
+    }
+}
