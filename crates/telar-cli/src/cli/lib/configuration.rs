@@ -411,9 +411,11 @@ fn check_config_types(
     }
     check_types(files, ts_config)?;
     if let Some((cache, marker)) = &passed {
-        cache
-            .write_new_string(marker, "")
-            .map_err(|err| err.to_string())?;
+        drop(
+            cache
+                .ensure_root()
+                .and_then(|()| cache.write_new_string(marker, "")),
+        );
     }
     Ok(())
 }

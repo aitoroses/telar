@@ -269,11 +269,13 @@ export default cfg;
     #[test]
     fn host_refuses_a_config_that_check_refuses_with_the_same_refusal() {
         let dir = scratch("host-admits-like-check").unwrap();
+        let outside = scratch("host-admits-cache").unwrap();
+        let cache = outside.join("missing").join("cache");
         fs::write(dir.join("installation.ts"), EMBED_INSTALL_TS).unwrap();
         let run = |args: &[&str]| {
             let mut cmd = telar(&dir);
+            cmd.env("XDG_CACHE_HOME", &cache);
             for (key, sub) in [
-                ("XDG_CACHE_HOME", "cache"),
                 ("XDG_CONFIG_HOME", "config"),
                 ("XDG_DATA_HOME", "data"),
                 ("XDG_STATE_HOME", "state"),
@@ -282,7 +284,10 @@ export default cfg;
             }
             cmd.args(args).output().unwrap()
         };
+        assert!(!cache.exists());
         assert!(run(&["init", "./installation.ts"]).status.success());
+        let checked = run(&["check"]);
+        assert!(checked.status.success(), "{checked:?}");
         assert!(run(&["check"]).status.success());
         assert!(run(&["host", "--once"]).status.success());
 
