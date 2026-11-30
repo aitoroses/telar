@@ -228,7 +228,7 @@ fn play_test(
 
 fn prove(store: &SqliteTrailStore, proof: &TrailProof) -> Result<(), String> {
     let rows = store
-        .select_rows(&proof.sql)
+        .select_rows(&proof.sql, &Map::new())
         .map_err(|err| err.to_string())?;
     let expected = Value::from(
         proof

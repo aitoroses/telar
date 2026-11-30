@@ -4,7 +4,7 @@ A judgment is a closed question answered by a ladder of seats. The engine runs i
 
 [telar#124](https://github.com/aitoroses/telar/issues/124) tracks the std generator that will replace this contract for installations.
 
-telar owns the shape. An installation generates the protocol in its own builder and proves its generator equal to the vectors. `telar-std::judgment` ships the reference generator (`JudgmentSpec::generate`), which compiles against the public surface of `telar-core` only ([ADR 0012](../adr/0012-std-is-user-land-and-that-is-checked.md)).
+telar owns the shape. An installation generates the protocol in its own builder and proves its generator equal to the vectors. The reference generator is `judgmentProtocol` in [`packages/telar/src/std/judgment.ts`](../../packages/telar/src/std/judgment.ts), and `packages/telar/tests/std-protocols.test.ts` proves it equal to the vectors. `telar-std::judgment` keeps only the evaluators the protocol names (`telar.std/ladder/1`, `telar.std/compare/1`).
 
 ## What is generated and what is hashed
 
@@ -31,7 +31,7 @@ jq -j '.vectors[0].protocolJcs | fromjson' docs/design/examples/std-judgment-vec
 
 The first two lines print the same hash. The third re-sorts the parsed object with `jq` and prints it again, which proves the string is in canonical key order.
 
-An installation puts the object into its spec by taking the union of each section, with `roles[r].seatLabels.rung` merged by value. `JudgmentProtocol::install_into` does this and refuses a name that is already taken.
+An installation puts the object into its spec by taking the union of each section, with `roles[r].seatLabels.rung` merged by value. In the TS builder, `withRungLabels` merges a role's rung labels this way.
 
 ## Generator input
 

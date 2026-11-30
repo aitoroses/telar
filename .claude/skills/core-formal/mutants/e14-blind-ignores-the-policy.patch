@@ -1,11 +1,10 @@
 expect: blind case binds its seats violated
-bug: seat eligibility ignores the view policy, so a seat bound to all cases or to a scope answers and owes on a case that is blind for its role
+bug: seat eligibility ignores the view policy, so a seat bound to all cases or by a key answers and owes on a case that is blind for its role
 
 diff --git a/crates/telar-core/src/seat/lib/mod.rs b/crates/telar-core/src/seat/lib/mod.rs
-index f354f48..88687a8 100644
 --- a/crates/telar-core/src/seat/lib/mod.rs
 +++ b/crates/telar-core/src/seat/lib/mod.rs
-@@ -223,7 +223,7 @@ pub struct SeatingCase<'a> {
+@@ -265,7 +265,7 @@
  }
  
  fn binding_admits(seat: &SeatRecord, case: SeatingCase<'_>) -> bool {
@@ -13,4 +12,4 @@ index f354f48..88687a8 100644
 +    let case_bound = false;
      match seat.binding() {
          SeatKey::Case { case_id } => case_id == case.id,
-         SeatKey::Scope { scope } => !case_bound && case.scope == Some(scope.as_str()),
+         SeatKey::All => !case_bound,

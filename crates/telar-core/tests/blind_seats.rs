@@ -10,8 +10,8 @@ mod tests {
         replay_from_store,
     };
     use telar_core::protocol::{
-        CaseId, DataMap, ExactJson, MessageKindName, NonEmptyString, ProtocolName, RoleName,
-        StoredInstallationSpec, ValidatorRegistry, ViewPolicy,
+        CaseId, DataMap, ExactJson, FieldName, MessageKindName, NonEmptyString, ProtocolName,
+        RoleName, StoredInstallationSpec, ValidatorRegistry, ViewPolicy,
     };
     use telar_core::seat::{SeatId, SeatKey, ViewKind};
     use telar_core::world::{CheckEvaluator, ManualClock, NoEvaluators};
@@ -149,7 +149,14 @@ mod tests {
     fn scope_seat_is_not_eligible_on_blind_case() {
         let mut eng = engine();
         let alpha = NonEmptyString::new("alpha").unwrap();
-        let verifier = seat(&mut eng, "verifier", SeatKey::Scope { scope: alpha });
+        let verifier = seat(
+            &mut eng,
+            "verifier",
+            SeatKey::Field {
+                field: FieldName::new("scope").unwrap(),
+                value: alpha,
+            },
+        );
         let outcome = open(&mut eng, "outcome", None);
         let reading = open(&mut eng, "reading", Some(&outcome));
         not_eligible(answer(&mut eng, &reading, &verifier));

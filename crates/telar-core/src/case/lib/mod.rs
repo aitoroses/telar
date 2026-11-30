@@ -11,6 +11,7 @@ mod engine;
 mod engine_ops;
 mod inbox;
 mod queries;
+mod read;
 mod reducer;
 mod refusal;
 mod rule_version;
@@ -33,6 +34,7 @@ pub use self::inbox::{SeatDelivery, SeatMessage};
 pub use self::queries::{
     AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,
 };
+pub use self::read::{CaseDoc, ReadScope, SeatDoc, SeatFilter};
 pub use self::refusal::Refusal;
 
 use self::acks::{apply_ack_missed, apply_miss_open_refused, restage_batch};
@@ -515,6 +517,7 @@ pub(super) struct CaseRecord {
     pub rules: OpenRules,
     pub children: BTreeSet<CaseId>,
     pub messages: Vec<RecordedMessage>,
+    pub lineage: Vec<(ProtocolName, CaseId)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -557,6 +560,7 @@ impl CaseRecord {
         snapshot: CaseSnapshot,
         effective_bounds: BTreeMap<BoundKey, BoundLimit>,
         rules: OpenRules,
+        lineage: Vec<(ProtocolName, CaseId)>,
     ) -> Self {
         Self {
             snapshot,
@@ -569,13 +573,16 @@ impl CaseRecord {
             rules,
             children: BTreeSet::new(),
             messages: Vec::new(),
+            lineage,
         }
     }
 
     pub(super) fn seating(&self) -> SeatingCase<'_> {
         SeatingCase {
             id: &self.snapshot.id,
-            scope: self.snapshot.scope(),
+            data: &self.snapshot.data,
+            lineage: &self.lineage,
+            legacy_scope: self.snapshot.scope(),
             case_bound_roles: &self.rules.case_bound_roles,
         }
     }

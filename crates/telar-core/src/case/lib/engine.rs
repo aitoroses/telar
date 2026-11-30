@@ -18,7 +18,7 @@ use super::refusal::{Refusal, error_fix};
 use super::rule_version::{Marker, RuleVersion};
 use super::{
     ActionOutcome, AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome,
-    PendingAction, ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table,
+    PendingAction, ReadScope, ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table,
     apply_replay_batches, case_listens_for_check, check_and_verify_batches_since,
     load_replay_artifacts_with, replay_entries_with, replay_from_store_with,
     validate_check_observation,
@@ -29,7 +29,7 @@ use crate::protocol::{
     ProtocolSpec, RoleName, SchemaName, StateName, ValidatorRegistry,
 };
 use crate::seat::{
-    SeatError, SeatHolder, SeatId, SeatKey, SeatLabels, SeatPhase, SeatRecord, SeatView,
+    Principal, SeatError, SeatHolder, SeatId, SeatKey, SeatLabels, SeatPhase, SeatRecord, SeatView,
     ValidatedSeatKey,
 };
 use crate::trail::{
@@ -738,6 +738,11 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     #[must_use]
+    pub fn read_scope(&self, principal: &Principal) -> ReadScope<'_> {
+        ReadScope::new(self.reducer.table(), self.reducer.artifacts(), principal)
+    }
+
+    #[must_use]
     pub fn seat_brief(&self, seat_id: &SeatId) -> Option<SeatBrief> {
         compute_seat_brief(self.reducer.artifacts(), self.reducer.table(), seat_id)
     }
@@ -987,7 +992,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         }
         let seat_spec = match &binding {
             SeatKey::Case { case_id } => self.spec_for_case(case_id).unwrap_or(&self.cases),
-            SeatKey::All | SeatKey::Scope { .. } => &self.cases,
+            SeatKey::All | SeatKey::Field { .. } | SeatKey::Ancestor { .. } => &self.cases,
         };
         let validated =
             ValidatedSeatKey::new(&role, binding, labels, seat_spec).map_err(|e| match e {
@@ -1717,7 +1722,9 @@ impl<'a> Stager<'a> {
                     || self.cases.cases_hash().clone(),
                     |rec| rec.snapshot.spec_version().clone(),
                 ),
-                SeatKey::All | SeatKey::Scope { .. } => self.cases.cases_hash().clone(),
+                SeatKey::All | SeatKey::Field { .. } | SeatKey::Ancestor { .. } => {
+                    self.cases.cases_hash().clone()
+                }
             };
         }
         fact.case_id()

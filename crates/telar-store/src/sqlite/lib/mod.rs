@@ -1,8 +1,10 @@
+use core::fmt;
 use core::str;
-use rusqlite::types::{Type, ValueRef};
-use rusqlite::{Error as RusqliteError, Row, params};
+use rusqlite::types::{Type, Value as SqlValue, ValueRef};
+use rusqlite::{Error as RusqliteError, Row, ToSql, params};
 use serde_json::{Map, Number, Value};
-use telar_core::protocol::{CasesHash, parse_exact_json, sha256_hex};
+use std::collections::BTreeSet;
+use telar_core::protocol::{CasesHash, JsonInteger, parse_exact_json, sha256_hex};
 use telar_core::trail::{
     Entry, Seq, StoreError, StoredEntry, StoredProvenance, StoredSpecArtifact, TrailStore,
 };
@@ -10,6 +12,21 @@ use telar_core::world::TimestampMs;
 use telar_powers::files::{FilesError, GrantedSqlite};
 
 pub type SelectedRow = Map<String, Value>;
+
+#[derive(Debug)]
+pub enum SelectError {
+    Params(String),
+    Store(StoreError),
+}
+
+impl fmt::Display for SelectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Params(message) => f.write_str(message),
+            Self::Store(err) => err.fmt(f),
+        }
+    }
+}
 
 const INIT_DDL: &str = r"
 PRAGMA foreign_keys = ON;
@@ -110,18 +127,72 @@ impl SqliteTrailStore {
         &self.db
     }
 
-    pub fn select_rows(&self, sql: &str) -> Result<Vec<SelectedRow>, StoreError> {
+    pub fn select_rows(
+        &self,
+        sql: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Vec<SelectedRow>, SelectError> {
+        let store_err = |err: &FilesError| SelectError::Store(map_files_err(err));
+        let names = self.db.parameter_names(sql).map_err(|e| store_err(&e))?;
+        let bound = bind_by_name(&names, params).map_err(SelectError::Params)?;
+        let refs: Vec<&dyn ToSql> = bound.iter().map(|value| -> &dyn ToSql { value }).collect();
         self.db
             .execute_batch("PRAGMA query_only = ON")
-            .map_err(|err| map_files_err(&err))?;
+            .map_err(|e| store_err(&e))?;
         let rows = self
             .db
-            .query_rows(sql, &[], row_object)
-            .map_err(|err| map_files_err(&err));
+            .query_rows(sql, &refs, row_object)
+            .map_err(|e| store_err(&e));
         self.db
             .execute_batch("PRAGMA query_only = OFF")
-            .map_err(|err| map_files_err(&err))?;
+            .map_err(|e| store_err(&e))?;
         rows
+    }
+}
+
+fn bind_by_name(
+    names: &[Option<String>],
+    params: &Map<String, Value>,
+) -> Result<Vec<SqlValue>, String> {
+    let mut used = BTreeSet::new();
+    let mut bound = Vec::with_capacity(names.len());
+    for name in names {
+        let Some(key) = name.as_deref().and_then(|n| n.strip_prefix(':')) else {
+            return Err(format!(
+                "the SQL has parameter {}; name each one :<argument>",
+                name.as_deref().unwrap_or("?")
+            ));
+        };
+        let value = params
+            .get(key)
+            .ok_or_else(|| format!("the SQL names :{key}, which is not a declared argument"))?;
+        bound.push(sql_value(key, value)?);
+        used.insert(key);
+    }
+    params
+        .keys()
+        .find(|key| !used.contains(key.as_str()))
+        .map_or(Ok(bound), |unused| {
+            Err(format!(
+                "argument {unused} is declared but the SQL never names :{unused}"
+            ))
+        })
+}
+
+fn sql_value(key: &str, value: &Value) -> Result<SqlValue, String> {
+    match value {
+        Value::Null => Ok(SqlValue::Null),
+        Value::String(text) => Ok(SqlValue::Text(text.clone())),
+        Value::Number(number) => parse_exact_json(&number.to_string())
+            .ok()
+            .as_ref()
+            .and_then(JsonInteger::from_exact)
+            .map(|int| SqlValue::Integer(int.as_i64()))
+            .or_else(|| number.as_f64().map(SqlValue::Real))
+            .ok_or_else(|| format!("argument {key} is not a number SQLite binds")),
+        Value::Bool(_) | Value::Array(_) | Value::Object(_) => {
+            Err(format!("argument {key} must be a string, a number or null"))
+        }
     }
 }
 

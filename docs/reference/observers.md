@@ -18,6 +18,7 @@ type Readings = Record<string, number>
 - An observer's powers are granted under its id's namespace: `telar.std/...` observers under `roster.grants["telar.std"]`, `acme/observe/<name>/<v>` under `roster.grants.acme`. The host sets the grantee from the observer it calls.
 - When an observer answers `ok: null`, no `check-observed` fact is written and the check stays awaited.
 - When an observer answers `ok: true | false`, `telar` writes `check-observed` with optional `evidence` (omitted when empty).
+- A scenario can stand in for any observer, including the `command` observer that scenarios do not run: a `world-event` check step may carry `evidence` in the same `Evidence` shape, and `telar test` writes it on the `check-observed` fact. The step takes `hint` or `evidence`, not both.
 - Observer failures are isolated per awaited check: the pass continues for other checks, and the failed check carries `{ code, message, fix }` in `awaitedChecks` of `telar.show/1`.
 
 ## An installation's observers

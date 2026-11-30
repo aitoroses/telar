@@ -215,7 +215,12 @@ export interface RunnerFixture<Options = unknown> {
   readonly expectedWork?: number;
 }
 
-const DEFAULT_SEAT: RunnerSeatRef = { installation: "contract", seat: "s-000001", role: "worker" };
+const DEFAULT_SEAT: RunnerSeatRef = {
+  installation: "contract",
+  seat: "s-000001",
+  role: "worker",
+  binding: { kind: "case", case_id: "c-000001" },
+};
 const RUNNER_STATES: ReadonlySet<string> = new Set(["working", "idle", "ended"]);
 const REPORT_KEYS: ReadonlySet<string> = new Set(["ref", "state", "holder", "work"]);
 const WORK_KEYS: ReadonlySet<string> = new Set(["id", "startedAt", "endedAt", "readings"]);
