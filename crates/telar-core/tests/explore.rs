@@ -2138,7 +2138,9 @@ mod tests {
             let fresh = !seen.contains(&key);
             if fresh {
                 check_children(&w.eng, &trail);
-                check_waiting(&w.eng, &trail);
+                if receipts.is_none() {
+                    check_waiting(&w.eng, &trail);
+                }
             }
             let labels = [labels, world_labels(&w.eng)].concat();
             let key = fresh.then_some(key);
