@@ -130,8 +130,13 @@ mod tests {
     fn an_observers_process_is_granted_under_its_ids_namespace() {
         let w = World::new("js-observer-grantee", "telar.std", FLAG, PARAMS);
         let view = w.host_once();
-        assert_eq!(
-            view["awaitedChecks"][0]["error"]["code"], "GRANT_REFUSED",
+        let error = &view["awaitedChecks"][0]["error"];
+        assert_eq!(error["code"], "GRANT_REFUSED", "{view}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("grantee \"acme\""),
             "{view}"
         );
     }

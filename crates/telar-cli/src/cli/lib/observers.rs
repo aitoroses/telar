@@ -134,13 +134,23 @@ pub(super) fn observe_in_installation(
 }
 
 fn world_error(message: &str) -> CheckErrorRecord {
+    let refusal = serde_json::from_str::<Value>(message).ok();
+    let field = |key: &str| {
+        refusal
+            .as_ref()
+            .and_then(|r| r.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
     let (code, rest) = message
         .split_once(": ")
         .unwrap_or(("OBSERVER_ERROR", message));
     CheckErrorRecord {
-        code: code.to_owned(),
-        message: rest.to_owned(),
-        fix: String::from("Fix the installation's observer and run telar check."),
+        code: field("code").unwrap_or_else(|| code.to_owned()),
+        message: field("message").unwrap_or_else(|| rest.to_owned()),
+        fix: field("fix").unwrap_or_else(|| {
+            String::from("Fix the installation's observer and run telar check.")
+        }),
     }
 }
 
