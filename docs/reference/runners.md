@@ -35,31 +35,33 @@ Only `telar host` calls these, once per pass, for each active seat:
 
 ## Standard runner: `telar.std/runner/claude-code/1`
 
-Default runner when `seating.runner` is omitted. Synchronous: `wake` runs `claude -p <prompt> --output-format json` (adding `--resume <ref>` on follow-up wakes) and returns `state: "idle"` with parsed session id, holder, and cost/token readings. `poll` returns `"idle"`; `end` is a no-op.
+Exported as `claudeCodeRunner` from `telar/std` (`packages/telar/src/std/claude-code.ts`), written on `defineRunner` and `powers.process` like any installation runner. There is no implicit default runner: an installation opts into it by listing `runners: [claudeCodeRunner]` and `capabilities: ["process"]` on `defineInstallation`.
+
+Synchronous: `wake` runs `claude -p <prompt> --output-format json` (adding `--resume <ref>`, `--model`, and `--effort` when set, with `TELAR_SEAT=<installation>/<seat>`) and returns `state: "idle"` with parsed session id, holder, work (`startedAt` and `endedAt` from `WorldProcessResult`), and cost/token readings. `poll` returns `"idle"`; `end` is a no-op.
 
 - **Options:** `{ model?: string; effort?: string }` (non-empty strings; unknown keys refused).
 - **Grant:** `roster.grants["telar.std"].process` must allow `{ executable: "claude", argsPrefix: [] }`.
 
 ## Installation runners and typing chain
 
-Define an installation runner (`<installation>/runner/<name>/<v>`) with `defineRunner` and pass `runners: [...]` and `capabilities: ["process"]` to `defineInstallation` (which fills `runner:wake`, `runner:poll`, `runner:end`), granting binaries under `roster.grants[<installation>].process`. Mistakes fail in the editor first and at `telar check` second, never at `telar host`:
+Declare `runners: [...]` (any mix of `telar/std` runners such as `claudeCodeRunner` and installation runners `<installation>/runner/<name>/<v>` built with `defineRunner`) and `capabilities: ["process"]` on `defineInstallation` (which fills `runner:wake`, `runner:poll`, `runner:end`). Process grants are checked against the runner id's namespace (`"telar.std"` for `telar.std/runner/...`, `<installation>` for `<installation>/runner/...`). Mistakes fail in the editor first and at `telar check` second, never at `telar host`:
 
 | Link | Type |
 |---|---|
 | runner id | `RunnerId = \`${string}/runner/${string}/${number}\`` (compile-time and run-time check) |
 | runner | `defineRunner<const Id extends RunnerId, O>(...) -> Runner<Id, O>` |
 | installation | `defineInstallation({ runners: [...] })` keeps `runners` as a `const` tuple |
-| team config | `Seating<Runners>` / `SeatingFor<typeof installation>` is a discriminated union on `runner` over declared runners plus std `claude-code` |
+| team config | `Seating<Runners>` / `SeatingFor<typeof installation>` is a discriminated union on `runner` over the declared `runners` only |
 | report | `RunnerHolder` and `RunnerReadings` type the well-known keys over open records |
 
 ## Refusals
 
 | Code | When | Fix |
 |---|---|---|
-| `UNKNOWN_RUNNER` | `seating.runner` or `seating.roles.<role>.runner` is unknown | Lists every known std and installation runner id |
+| `UNKNOWN_RUNNER` | `seating.runner` / `seating.roles.<role>.runner` is unknown, or omitted on a non-manual role | Lists declared runner ids and shows `runners: [claudeCodeRunner]` from `telar/std` with the `process` grant |
 | `INVALID_SEATING` | An option fails the runner's schema or seating shape is invalid | Names the failing option path (e.g. `seating.roles.reviewer.options.model`) |
 | `RUNNER_NOT_FOUND` | The runner executable is missing from `PATH` | Install the executable on `PATH` or pick another runner |
-| `GRANT_REFUSED` | Binary not granted in `roster.grants` or `"process"` not declared | Add the binary to `roster.grants[<grantee>].process` and declare `"process"` |
+| `GRANT_REFUSED` | Binary not granted in `roster.grants[<runner-namespace>].process` or `"process"` not declared | Add the binary to `roster.grants[<grantee>].process` and declare `"process"` |
 
 ## Contract suite (`telar/contract`)
 
@@ -72,4 +74,4 @@ Define an installation runner (`<installation>/runner/<name>/<v>`) with `defineR
 - `ended` → `end`: reaching `ended` leads to `end({ ref, options })`.
 - `grant`: an ungranted `powers.process` call fails with `GRANT_REFUSED`.
 
-Run `checkRunner` against any runner built with `defineRunner`.
+Run `checkRunner` directly against `claudeCodeRunner` and against any installation runner built with `defineRunner`.

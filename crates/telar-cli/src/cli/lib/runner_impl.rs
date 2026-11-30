@@ -1,5 +1,5 @@
 use super::config::{HostConfig, SeatingConfig, SeatingMode, parse_seating};
-use super::host_runner::{EndRequest, PollRequest, SeatRunner, WakeRequest};
+use super::host_runner::{EndRequest, PollRequest, WakeRequest};
 use super::installation::verified_installation_in;
 use super::js_transport::{JsTransport, installation_capabilities};
 use super::refusal::{cli_refusal, render_refusal};
@@ -8,24 +8,16 @@ use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Display;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use telar_core::case::Refusal;
-use telar_core::protocol::{ExactJson, data_map_to_value, parse_exact_json};
+use telar_core::protocol::{ExactJson, RosterSpec, data_map_to_value, parse_exact_json};
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, PowerKind};
 use telar_js::JsProcessBridge;
 use telar_powers::clock::ClockPower;
-use telar_powers::process::{
-    CallDeadline, CommandOutput, CommandRequest, ProcessError, ProcessPower,
-};
+use telar_powers::process::{CallDeadline, CommandRequest, ProcessError, ProcessPower};
 use telar_scenario::plugin::{DeclaredPlugin, PluginTransport, StdioFrame};
-use telar_std::host::{
-    CLAUDE_CODE_RUNNER_ID, ClaudeCodeRunner, ClaudeTurnSpec, ClaudeTurnTiming, RunnerReport,
-    RunnerState, SeatAddress, TELAR_SEAT_ENV, format_utc_iso, parse_claude_options,
-    parse_claude_report, parse_runner_report,
-};
-
-const STD_RUNNER_IDS: &[&str] = &[CLAUDE_CODE_RUNNER_ID];
+use telar_std::host::{RunnerReport, format_utc_iso, parse_runner_report};
 
 pub(super) struct RunnerRegistry<'a> {
     config: &'a HostConfig,
@@ -40,34 +32,23 @@ impl<'a> RunnerRegistry<'a> {
         }
     }
 
-    fn builtin(&self, id: &str) -> Option<Box<dyn SeatRunner + 'a>> {
-        match id {
-            CLAUDE_CODE_RUNNER_ID => Some(Box::new(ClaudeStdRunner {
-                config: self.config,
-            })),
-            _ => None,
-        }
-    }
-
     pub(super) fn wake(&self, id: &str, req: &WakeRequest<'_>) -> Result<RunnerReport, String> {
-        if let Some(runner) = self.builtin(id) {
-            return runner.wake(req);
-        }
         self.with_js(|js| js.wake_id(id, req))
     }
 
     pub(super) fn poll(&self, id: &str, req: &PollRequest<'_>) -> Result<RunnerReport, String> {
-        if let Some(runner) = self.builtin(id) {
-            return runner.poll(req);
-        }
         self.with_js(|js| js.poll_id(id, req))
     }
 
     pub(super) fn end(&self, id: &str, req: &EndRequest<'_>) -> Result<(), String> {
-        if let Some(runner) = self.builtin(id) {
-            return runner.end(req);
-        }
         self.with_js(|js| js.end_id(id, req))
+    }
+
+    pub(super) fn missing_runner(&self, path: &str) -> Refusal {
+        let declared = self
+            .with_js(|js| Ok(js.declared_runners()))
+            .unwrap_or_default();
+        missing_runner_refusal(path, &declared)
     }
 
     fn with_js<T>(
@@ -95,6 +76,26 @@ fn invalid_seating(msg: impl Into<String>, fix: impl Into<String>) -> Refusal {
     cli_refusal("INVALID_SEATING", msg, fix)
 }
 
+fn runner_fix(known: &[String]) -> String {
+    let hint = "declare `runners: [claudeCodeRunner]` from `telar/std` with `capabilities: [\"process\"]` and a `process` grant in `roster.grants`";
+    if known.is_empty() {
+        return format!("No runners are declared; {hint}, then set `seating.runner`.");
+    }
+    let listed: Vec<String> = known.iter().map(|k| format!("{k:?}")).collect();
+    format!(
+        "Use one of the declared runners: {} (or {hint}).",
+        listed.join(", ")
+    )
+}
+
+fn missing_runner_refusal(path: &str, known: &[String]) -> Refusal {
+    cli_refusal(
+        "UNKNOWN_RUNNER",
+        format!("{path}: no runner configured"),
+        runner_fix(known),
+    )
+}
+
 pub(super) fn validate_seating_with_installation(
     transport: &mut JsTransport,
     config: &Value,
@@ -106,19 +107,21 @@ pub(super) fn validate_seating_with_installation(
         invalid_seating(clean, "Fix seating in telar.config.ts and run telar check.")
     })?;
     let declared = inspect_runners(transport)?;
-    let mut known: Vec<String> = STD_RUNNER_IDS.iter().map(|&s| s.to_owned()).collect();
-    known.extend(declared.ids.iter().cloned());
-    check_runner_id("seating.runner", &seating.runner, &declared, &known)?;
-    if seating.roles.is_empty() || !seating.options.is_empty() {
-        check_options_for(
-            transport,
-            &seating.runner,
-            "seating.options",
-            &seating.options,
-            &declared,
-        )?;
+    if let Some(runner) = seating.runner.as_deref() {
+        check_runner_id("seating.runner", runner, &declared)?;
+        if seating.roles.is_empty() || !seating.options.is_empty() {
+            check_options_for(
+                transport,
+                runner,
+                "seating.options",
+                &seating.options,
+                &declared,
+            )?;
+        }
+    } else if !seating.options.is_empty() {
+        return Err(missing_runner_refusal("seating.runner", &declared.ids));
     }
-    check_role_seating(transport, &seating, &declared, &known)
+    check_role_seating(transport, &seating, &declared)
 }
 
 fn inspect_runners(transport: &mut JsTransport) -> Result<DeclaredRunners, Refusal> {
@@ -127,13 +130,22 @@ fn inspect_runners(transport: &mut JsTransport) -> Result<DeclaredRunners, Refus
     let ns = DeclaredPlugin::installation_namespace(&decl).map_err(|e| bad(&e))?;
     let parsed = DeclaredPlugin::from_declare(&ns, &installation_capabilities(), decl)
         .map_err(|e| bad(&e))?;
+    let ids = query_runner_ids(transport);
+    Ok(DeclaredRunners {
+        namespace: ns.as_str().to_owned(),
+        raw_fills: ids.is_empty() && parsed.has_all_runner_fills(),
+        ids,
+    })
+}
+
+fn query_runner_ids(transport: &mut JsTransport) -> Vec<String> {
     let call = StdioFrame::Call {
         id: String::from("install:runners"),
         point: String::from("install:runners"),
         args: Some(json!({})),
         wrap: None,
     };
-    let ids = match transport.exchange(&call, CallDeadline::default_call()) {
+    match transport.exchange(&call, CallDeadline::default_call()) {
         Ok(StdioFrame::Answer {
             value: Value::Array(items),
             ..
@@ -143,32 +155,27 @@ fn inspect_runners(transport: &mut JsTransport) -> Result<DeclaredRunners, Refus
             .map(ToOwned::to_owned)
             .collect(),
         _ => Vec::new(),
-    };
-    Ok(DeclaredRunners {
-        namespace: ns.as_str().to_owned(),
-        raw_fills: ids.is_empty() && parsed.has_all_runner_fills(),
-        ids,
-    })
+    }
 }
 
 fn check_role_seating(
     transport: &mut JsTransport,
     seating: &SeatingConfig,
     declared: &DeclaredRunners,
-    known: &[String],
 ) -> Result<(), Refusal> {
     for (role, rc) in &seating.roles {
         if let Some(runner) = rc.runner.as_deref() {
-            check_runner_id(
-                &format!("seating.roles.{role}.runner"),
-                runner,
-                declared,
-                known,
-            )?;
+            check_runner_id(&format!("seating.roles.{role}.runner"), runner, declared)?;
         }
         if rc.mode == SeatingMode::Manual {
             continue;
         }
+        let Some(runner) = seating.effective_runner(role) else {
+            return Err(missing_runner_refusal(
+                &format!("seating.roles.{role}.runner"),
+                &declared.ids,
+            ));
+        };
         let prefix = if rc.options.is_empty() {
             String::from("seating.options")
         } else {
@@ -176,7 +183,7 @@ fn check_role_seating(
         };
         check_options_for(
             transport,
-            seating.effective_runner(role),
+            runner,
             &prefix,
             &seating.effective_options(role),
             declared,
@@ -185,12 +192,7 @@ fn check_role_seating(
     Ok(())
 }
 
-fn check_runner_id(
-    path: &str,
-    id: &str,
-    declared: &DeclaredRunners,
-    known: &[String],
-) -> Result<(), Refusal> {
+fn check_runner_id(path: &str, id: &str, declared: &DeclaredRunners) -> Result<(), Refusal> {
     let raw_ok = declared.raw_fills
         && id
             .strip_prefix(&format!("{}/runner/", declared.namespace))
@@ -198,14 +200,13 @@ fn check_runner_id(
             .is_some_and(|(n, v)| {
                 !n.is_empty() && !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())
             });
-    if raw_ok || known.iter().any(|k| k == id) {
+    if raw_ok || declared.ids.iter().any(|k| k == id) {
         return Ok(());
     }
-    let listed: Vec<String> = known.iter().map(|k| format!("{k:?}")).collect();
     Err(cli_refusal(
         "UNKNOWN_RUNNER",
         format!("{path}: unknown runner {id:?}"),
-        format!("Use one of the known runners: {}.", listed.join(", ")),
+        runner_fix(&declared.ids),
     ))
 }
 
@@ -216,9 +217,6 @@ fn check_options_for(
     options: &BTreeMap<String, ExactJson>,
     declared: &DeclaredRunners,
 ) -> Result<(), Refusal> {
-    if runner_id == CLAUDE_CODE_RUNNER_ID {
-        return check_claude_opts(prefix, options);
-    }
     if !declared.ids.iter().any(|id| id == runner_id) {
         return Ok(());
     }
@@ -277,91 +275,6 @@ fn admit_js_options(
     ))
 }
 
-fn check_claude_opts(prefix: &str, opts: &BTreeMap<String, ExactJson>) -> Result<(), Refusal> {
-    parse_claude_options(prefix, opts)
-        .map(drop)
-        .map_err(|(p, msg)| {
-            cli_refusal(
-                "INVALID_SEATING",
-                format!("{p}: {msg}"),
-                format!("Fix {p} in telar.config.ts for {CLAUDE_CODE_RUNNER_ID}."),
-            )
-        })
-}
-
-struct ClaudeStdRunner<'a> {
-    config: &'a HostConfig,
-}
-
-impl SeatRunner for ClaudeStdRunner<'_> {
-    fn wake(&self, req: &WakeRequest<'_>) -> Result<RunnerReport, String> {
-        let opts = parse_claude_options("seating.options", req.options).map_err(|(p, m)| {
-            render_refusal(&cli_refusal(
-                "INVALID_SEATING",
-                format!("{p}: {m}"),
-                format!("Fix {p} in telar.config.ts."),
-            ))
-        })?;
-        let args = ClaudeCodeRunner::turn_args(&ClaudeTurnSpec {
-            prompt: req.prompt.clone(),
-            session_id: req.runner_ref.map(ToOwned::to_owned),
-            model: opts.model.clone(),
-            effort: opts.effort.clone(),
-        });
-        let seat_env = SeatAddress {
-            installation: req.seat.installation.clone(),
-            seat: req.seat.seat.clone(),
-        }
-        .format_env();
-        let issuer = GrantIssuer::from_roster(self.config.spec.roster(), "telar.std");
-        let started = now_utc_ms()?;
-        let out = exec_cmd(
-            &issuer,
-            Some("telar.std"),
-            ClaudeCodeRunner::DEFAULT_BIN,
-            &args,
-            (
-                vec![(TELAR_SEAT_ENV.to_owned(), seat_env)],
-                &self.config.checkout_dir,
-                None,
-            ),
-        )?;
-        let ended = now_utc_ms()?;
-        if out.exit_code() != 0 {
-            return Err(format!(
-                "RUNNER_ERROR: claude turn failed (exit {}): {}",
-                out.exit_code(),
-                out.stderr().trim()
-            ));
-        }
-        let fallback = req
-            .runner_ref
-            .map_or_else(|| format!("claude:{}", req.seat.seat), ToOwned::to_owned);
-        let (s_iso, e_iso) = (format_utc_iso(started), format_utc_iso(ended));
-        let timing = ClaudeTurnTiming {
-            started_at: &s_iso,
-            ended_at: &e_iso,
-            turn_seq: req.turn_seq,
-        };
-        parse_claude_report(out.stdout(), &fallback, &opts, timing)
-            .map_err(|e| format!("RUNNER_ERROR: {e}"))
-    }
-
-    fn poll(&self, req: &PollRequest<'_>) -> Result<RunnerReport, String> {
-        check_claude_opts("seating.options", req.options).map_err(|r| render_refusal(&r))?;
-        Ok(RunnerReport {
-            runner_ref: req.runner_ref.to_owned(),
-            state: RunnerState::Idle,
-            holder: BTreeMap::new(),
-            work: Vec::new(),
-        })
-    }
-
-    fn end(&self, req: &EndRequest<'_>) -> Result<(), String> {
-        check_claude_opts("seating.options", req.options).map_err(|r| render_refusal(&r))
-    }
-}
-
 #[derive(Deserialize)]
 struct JsProcessReq {
     executable: String,
@@ -374,20 +287,33 @@ struct JsProcessReq {
 }
 
 struct GrantedJsProcessBridge {
-    issuer: GrantIssuer,
-    grantee: String,
+    roster: RosterSpec,
+    grantee: Mutex<String>,
     cwd: PathBuf,
     last_refusal: Mutex<Option<Refusal>>,
 }
 
 impl GrantedJsProcessBridge {
-    fn new(config: &HostConfig, grantee: String) -> Self {
+    fn new(config: &HostConfig, default_grantee: String) -> Self {
         Self {
-            issuer: GrantIssuer::from_roster(config.spec.roster(), &grantee),
-            grantee,
+            roster: config.spec.roster().clone(),
+            grantee: Mutex::new(default_grantee),
             cwd: config.checkout_dir.clone(),
             last_refusal: Mutex::new(None),
         }
+    }
+
+    fn set_grantee(&self, grantee: &str) {
+        if let Ok(mut guard) = self.grantee.lock() {
+            guard.clear();
+            guard.push_str(grantee);
+        }
+    }
+
+    fn current_grantee(&self) -> String {
+        self.grantee
+            .lock()
+            .map_or_else(|_| String::new(), |g| g.clone())
     }
 
     fn take_refusal(&self) -> Option<Refusal> {
@@ -415,13 +341,15 @@ impl JsProcessBridge for GrantedJsProcessBridge {
             Ok(c) => c,
             Err(e) => return js_err("RUNNER_ERROR", &e.to_string()),
         };
-        let Ok(grant) = self.issuer.issue(PowerKind::Process {
+        let grantee = self.current_grantee();
+        let issuer = GrantIssuer::from_roster(&self.roster, &grantee);
+        let Ok(grant) = issuer.issue(PowerKind::Process {
             allowed_execs: vec![allowed],
         }) else {
-            return self.record(grant_refused(&self.grantee, &req.executable));
+            return self.record(grant_refused(&grantee, &req.executable));
         };
         let Ok(power) = ProcessPower::from_grant(grant) else {
-            return self.record(grant_refused(&self.grantee, &req.executable));
+            return self.record(grant_refused(&grantee, &req.executable));
         };
         let mut cmd = CommandRequest::new(&req.executable, req.args)
             .with_cwd(self.cwd.clone())
@@ -429,10 +357,29 @@ impl JsProcessBridge for GrantedJsProcessBridge {
         if let Some(stdin) = req.stdin {
             cmd = cmd.with_stdin(stdin);
         }
-        match power.run_command(&cmd) {
-            Ok(o) => json!({ "ok": true, "exitCode": o.exit_code(), "stdout": o.stdout(), "stderr": o.stderr() }).to_string(),
+        let started = match now_utc_ms() {
+            Ok(ms) => ms,
+            Err(e) => return js_err("RUNNER_ERROR", &e),
+        };
+        let result = power.run_command(&cmd);
+        let ended = match now_utc_ms() {
+            Ok(ms) => ms,
+            Err(e) => return js_err("RUNNER_ERROR", &e),
+        };
+        match result {
+            Ok(o) => json!({
+                "ok": true,
+                "exitCode": o.exit_code(),
+                "stdout": o.stdout(),
+                "stderr": o.stderr(),
+                "startedAt": format_utc_iso(started),
+                "endedAt": format_utc_iso(ended),
+            })
+            .to_string(),
             Err(ProcessError::NotFound { executable }) => self.record(not_found(&executable)),
-            Err(ProcessError::CommandNotGranted { .. }) => self.record(grant_refused(&self.grantee, &req.executable)),
+            Err(ProcessError::CommandNotGranted { .. }) => {
+                self.record(grant_refused(&grantee, &req.executable))
+            }
             Err(err) => js_err("RUNNER_ERROR", &err.to_string()),
         }
     }
@@ -445,6 +392,7 @@ fn js_err(code: &str, message: &str) -> String {
 pub(super) struct InstallationWorld {
     transport: JsTransport,
     bridge: Arc<GrantedJsProcessBridge>,
+    installation_ns: String,
     call_seq: u64,
 }
 
@@ -460,9 +408,11 @@ impl InstallationWorld {
         let probe = JsTransport::open(&module, CallDeadline::default_call())
             .map_err(|e| format!("RUNNER_ERROR: {e}"))?;
         let ns = DeclaredPlugin::installation_namespace(probe.declaration())
-            .map_err(|e| format!("RUNNER_ERROR: {e}"))?;
+            .map_err(|e| format!("RUNNER_ERROR: {e}"))?
+            .as_str()
+            .to_owned();
         drop(probe);
-        let bridge = Arc::new(GrantedJsProcessBridge::new(config, ns.as_str().to_owned()));
+        let bridge = Arc::new(GrantedJsProcessBridge::new(config, ns.clone()));
         let cloned = Arc::clone(&bridge);
         let bridge_dyn: Arc<dyn JsProcessBridge> = cloned;
         let transport =
@@ -471,8 +421,13 @@ impl InstallationWorld {
         Ok(Self {
             transport,
             bridge,
+            installation_ns: ns,
             call_seq: 0,
         })
+    }
+
+    fn declared_runners(&mut self) -> Vec<String> {
+        query_runner_ids(&mut self.transport)
     }
 
     fn wake_id(&mut self, id: &str, req: &WakeRequest<'_>) -> Result<RunnerReport, String> {
@@ -502,6 +457,13 @@ impl InstallationWorld {
     }
 
     pub(super) fn exchange(&mut self, point: &str, args: Value) -> Result<Value, String> {
+        let grantee = args
+            .get("runner")
+            .or_else(|| args.get("source"))
+            .and_then(Value::as_str)
+            .and_then(|id| id.split_once('/').map(|(ns, _)| ns))
+            .unwrap_or(&self.installation_ns);
+        self.bridge.set_grantee(grantee);
         let code = if point.starts_with("source:") {
             "SOURCE_ERROR"
         } else {
@@ -551,47 +513,6 @@ fn map_js_err(code: &str, message: &str) -> String {
         )),
         _ => format!("{code}: {message}"),
     }
-}
-
-type CmdIo<'a> = (Vec<(String, String)>, &'a Path, Option<&'a str>);
-
-fn exec_cmd(
-    issuer: &GrantIssuer,
-    grantee: Option<&str>,
-    executable: &str,
-    args: &[String],
-    io: CmdIo<'_>,
-) -> Result<CommandOutput, String> {
-    let (env, cwd, stdin) = io;
-    let allowed = AllowedCommand::new(executable, args.to_vec())
-        .map_err(|e| format!("RUNNER_ERROR: invalid command {executable:?}: {e}"))?;
-    let refuse_grant = || {
-        grantee.map_or_else(
-            || format!("RUNNER_ERROR: command {executable:?} not granted"),
-            |g| render_refusal(&grant_refused(g, executable)),
-        )
-    };
-    let grant = issuer
-        .issue(PowerKind::Process {
-            allowed_execs: vec![allowed],
-        })
-        .map_err(|_e| refuse_grant())?;
-    let power = ProcessPower::from_grant(grant).map_err(|_e| refuse_grant())?;
-    let mut req = CommandRequest::new(executable, args.to_vec())
-        .with_env(env)
-        .with_cwd(cwd.to_path_buf());
-    if let Some(input) = stdin {
-        req = req.with_stdin(input);
-    }
-    power.run_command(&req).map_err(|err| match err {
-        ProcessError::NotFound { executable } => render_refusal(&not_found(&executable)),
-        ProcessError::CommandNotGranted { .. } => refuse_grant(),
-        ProcessError::InvalidLine { .. }
-        | ProcessError::Spawn { .. }
-        | ProcessError::TimedOut { .. }
-        | ProcessError::Crashed { .. }
-        | ProcessError::Io { .. } => format!("RUNNER_ERROR: {err}"),
-    })
 }
 
 fn now_utc_ms() -> Result<i64, String> {

@@ -7,14 +7,10 @@ pub use self::nudge::{
     decide_pass, short_digest,
 };
 pub use self::runner::{
-    CLAUDE_CODE_RUNNER_ID, ClaudeOptions, ClaudeTurnTiming, RunnerReport, RunnerState, RunnerWork,
-    SeatRef, SeatRunnerState, format_utc_iso, parse_claude_options, parse_claude_report,
+    RunnerReport, RunnerState, RunnerWork, SeatRef, SeatRunnerState, format_utc_iso,
     parse_runner_report, record_report,
 };
-pub use self::seat::{
-    ClaudeCodeRunner, ClaudeTurnResult, ClaudeTurnSpec, SeatAddress, SeatCli, TELAR_SEAT_ENV,
-    nudge_prompt, start_prompt,
-};
+pub use self::seat::{SeatAddress, SeatCli, TELAR_SEAT_ENV, nudge_prompt, start_prompt};
 
 use thiserror::Error;
 

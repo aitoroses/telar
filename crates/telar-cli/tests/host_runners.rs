@@ -73,6 +73,7 @@ mod tests {
 
     const INST: &str = concat!(
         "import { answer, contract, defineClass, defineInstallation, defineQuery, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { claudeCodeRunner } from \"telar/std\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
@@ -97,7 +98,7 @@ mod tests {
         "  end({ ref, options }, p) { p.process({ executable: options.bin ?? \"fake-agent\", args: [\"end\", ref] }); },\n});\n",
         "const rows: StandardSchema<Record<string, unknown>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: raw as Record<string, unknown> }) } };\n",
         "const seatDims = defineQuery({ name: \"seat-dims\", row: rows, sql: \"SELECT seat_id AS seat, model, account, runtime FROM (SELECT json_extract(payload, '$.seat_id') AS seat_id, json_extract(payload, '$.holder.model') AS model, json_extract(payload, '$.holder.account') AS account, json_extract(payload, '$.holder.runtime') AS runtime, ROW_NUMBER() OVER (PARTITION BY json_extract(payload, '$.seat_id') ORDER BY seq DESC) AS rn FROM facts WHERE kind = 'seat-bound') WHERE rn = 1\" });\n",
-        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake], queries: [seatDims],\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake, claudeCodeRunner], queries: [seatDims],\n",
         "  spec: ({ name, grants }: { readonly name: string; readonly grants?: Record<string, unknown> }) => installation({\n",
         "    name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: (grants ?? { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] }, \"telar.std\": { process: [{ executable: \"claude\", argsPrefix: [] }] } }) as never },\n",
@@ -276,7 +277,11 @@ mod tests {
         assert_eq!(r1["code"], json!("GRANT_REFUSED"));
         assert!(
             r1["message"].as_str().unwrap().contains("claude")
-                && r1["fix"].as_str().unwrap().contains("roster.grants")
+                && r1["message"].as_str().unwrap().contains("\"telar.std\"")
+                && r1["fix"]
+                    .as_str()
+                    .unwrap()
+                    .contains("roster.grants[\"telar.std\"]")
         );
 
         let w2 = World::new("host-runner-grant-js");
@@ -345,6 +350,17 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("seating.options.unknownFlag")
+        );
+
+        let omitted = check_err(r#"{ roles: { worker: { binding: "case" } } }"#, " as never");
+        assert_eq!(omitted["code"], json!("UNKNOWN_RUNNER"));
+        let omitted_fix = omitted["fix"].as_str().unwrap();
+        assert!(
+            omitted_fix.contains("acme/runner/fake/1")
+                && omitted_fix.contains("claudeCodeRunner")
+                && omitted_fix.contains("telar/std")
+                && omitted_fix.contains("process"),
+            "{omitted_fix}"
         );
 
         let ts_bad = check_err(

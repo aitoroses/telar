@@ -1,10 +1,4 @@
-import type {
-  AnyRunner,
-  ClaudeCodeRunnerId,
-  ClaudeCodeRunnerOptions,
-  RunnerIdOf,
-  RunnerOptionsOf,
-} from "./runner.js";
+import type { AnyRunner, RunnerIdOf, RunnerOptionsOf } from "./runner.js";
 
 export type SeatBindingChoice = "all" | "scope" | "case";
 export type RunnerOptions = Readonly<Record<string, unknown>>;
@@ -17,13 +11,15 @@ export type InstalledRunnerChoice<Runners extends readonly AnyRunner[]> =
     : never;
 
 export type RunnerChoice<Runners extends readonly AnyRunner[] = readonly []> =
-  | { readonly runner: ClaudeCodeRunnerId; readonly options?: ClaudeCodeRunnerOptions | undefined }
   | InstalledRunnerChoice<Runners>
-  | { readonly runner?: undefined; readonly options?: ClaudeCodeRunnerOptions | undefined };
+  | {
+      readonly runner?: undefined;
+      readonly options?: RunnerOptionsOf<Runners[number]> | undefined;
+    };
 
-export type SeatRunner<Runners extends readonly AnyRunner[] = readonly []> =
-  | ClaudeCodeRunnerId
-  | RunnerIdOf<Runners[number]>;
+export type SeatRunner<Runners extends readonly AnyRunner[] = readonly []> = RunnerIdOf<
+  Runners[number]
+>;
 
 export interface RoleSeatingBase {
   readonly binding?: SeatBindingChoice | undefined;
