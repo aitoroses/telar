@@ -63,7 +63,21 @@ pub(super) fn default_evaluators() -> EvaluatorRegistry {
     registry
 }
 
+const HELP: &str = "usage: telar <verb>
+
+  init <installation>   write telar.config.ts, telar.lock and tsconfig.json
+  check                 check telar.config.ts against its installation
+  adopt                 show the installation's version change and adopt it
+  host [--once]         run the installation
+  show                  the seat's debts, cases and messages, or the host view with no TELAR_SEAT
+  show <query>          run a query the installation declares
+  read <message>        print a message and record the read
+  answer <case> [file]  print the draft, or check and submit the file (--dry-run only checks)
+  test                  run the installation's scenarios
+  --version             print the version";
+
 enum Command {
+    Help,
     Version,
     Init(String),
     CheckConfig,
@@ -105,6 +119,10 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
         return Ok(ExitCode::from(1));
     }
     match command {
+        Ok(Command::Help) => {
+            writeln!(streams.out, "{HELP}")?;
+            Ok(ExitCode::SUCCESS)
+        }
         Ok(Command::Version) => {
             writeln!(streams.out, "telar {}", env!("CARGO_PKG_VERSION"))?;
             Ok(ExitCode::SUCCESS)
@@ -138,6 +156,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let second = args.get(1).map(String::as_str);
     if args.len() == 1 && first == Some("--version") {
         return Ok(Command::Version);
+    }
+    if args.len() == 1 && matches!(first, Some("--help" | "-h" | "help")) {
+        return Ok(Command::Help);
     }
     match (first, second) {
         (Some("init"), Some(source)) if args.len() == 2 => Ok(Command::Init(source.to_owned())),
@@ -174,9 +195,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         (Some("scenario"), Some("explore")) => {
             parse_explore_args(args.get(2..).unwrap_or_default()).map(Command::ScenarioExplore)
         }
-        _ => Err(String::from(
-            "usage: telar <--version | init <installation> | adopt | test | host [--once] | apply ... | draft ... | check [file | scenario ...] | answer ... | show [<query>] ... | read ... | scenario replay <trail.sqlite> | scenario explore ...>",
-        )),
+        _ => Err(String::from(HELP)),
     }
 }
 
