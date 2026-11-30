@@ -3,8 +3,8 @@ import { PowerError, hostWorldPowers } from "../src/powers.js";
 
 const g = globalThis as Record<string, unknown>;
 const setBridge = (fn?: (reqJson: string) => string): void => {
-  if (fn) g.__telar_network = fn;
-  else delete g.__telar_network;
+  if (fn) g["__telar_network"] = fn;
+  else delete g["__telar_network"];
 };
 
 function expectPowerCode(fn: () => unknown, code: string): PowerError {
