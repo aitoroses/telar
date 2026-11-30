@@ -4,7 +4,15 @@
 
 ## Quickstart
 
-Start in an empty directory with `telar` on your `PATH`.
+Install `telar` (macOS arm64, Linux x86_64 or arm64). The script downloads the release binary, checks its sha256 and puts it in `~/.local/bin`; set `TELAR_VERSION=vX.Y.Z` to pin a version or `TELAR_INSTALL_DIR` to choose the folder:
+
+```sh
+curl -fsSL https://github.com/aitoroses/telar/releases/latest/download/install.sh | sh
+```
+
+Every release asset has a build attestation: `gh attestation verify <file> --repo aitoroses/telar`.
+
+Then start in an empty directory with `telar` on your `PATH`.
 
 ### 1. Define a minimal installation
 
