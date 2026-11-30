@@ -1,11 +1,11 @@
 use super::draft::live_clock;
 use super::home::{InstallationHome, TRAIL_FILE, files_for_dir};
-use super::{default_evaluators, default_validators};
+use super::read_model::Viewed;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use telar_core::case::{CasePhase, CaseSnapshot, ReplayedWorld, replay_from_store_with};
+use telar_core::case::{CasePhase, CaseSnapshot, ReplayedWorld};
 use telar_core::protocol::{CaseId, RecordMode};
-use telar_core::seat::{SeatId, SeatKey, SeatRecord};
+use telar_core::seat::{Principal, SeatId, SeatKey, SeatRecord};
 use telar_core::trail::{
     BoundResolutionKind, CheckMethod, ChildEndOutcome, Entry, Fact, MessageOrigin, MissActionKind,
     OpenOrigin, Provenance, Seq,
@@ -24,10 +24,11 @@ pub(super) fn try_run_std_query(
     name: &str,
     args: &[String],
     home: &InstallationHome,
+    principal: &Principal,
 ) -> Option<Result<Value, QueryFailure>> {
     match name {
-        "cases" => Some(run_cases(args, home)),
-        "case-story" => Some(run_case_story(args, home)),
+        "cases" => Some(run_cases(args, home, principal)),
+        "case-story" => Some(run_case_story(args, home, principal)),
         _ => None,
     }
 }
@@ -56,10 +57,9 @@ pub(super) fn open_readonly_store(
     Ok((path, store))
 }
 
-fn replay_readonly(home: &InstallationHome) -> Result<ReplayedWorld, QueryFailure> {
+fn replay_readonly(home: &InstallationHome, principal: &Principal) -> Result<Viewed, QueryFailure> {
     let (path, store) = open_readonly_store(home)?;
-    replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
-        .map_err(|e| ("QUERY_FAILED", format!("{path}: {e}")))
+    Viewed::replay(&store, principal).map_err(|e| ("QUERY_FAILED", format!("{path}: {e}")))
 }
 
 fn collect_case_times(entries: &[Entry]) -> BTreeMap<CaseId, CaseSpan> {
@@ -112,29 +112,37 @@ fn case_row(
     })
 }
 
-fn run_cases(args: &[String], home: &InstallationHome) -> Result<Value, QueryFailure> {
+fn run_cases(
+    args: &[String],
+    home: &InstallationHome,
+    principal: &Principal,
+) -> Result<Value, QueryFailure> {
     if !args.is_empty() {
         return Err((
             "INVALID_QUERY_ARGS",
             String::from("query \"cases\" takes no arguments"),
         ));
     }
-    let world = replay_readonly(home)?;
+    let viewed = replay_readonly(home, principal)?;
+    let (world, scope) = (&viewed.world, viewed.snapshot.scope());
     let last_at = world.entries().last().map(|e| e.at().as_i64());
     let now_ms = live_clock(last_at)
         .map_err(|msg| ("QUERY_FAILED", msg))?
         .now_utc_ms()
         .as_i64();
     let times = collect_case_times(world.entries());
-    let rows = world
-        .cases()
-        .iter()
-        .map(|(cid, snap)| case_row(&world, cid, snap, times.get(cid).copied(), now_ms))
+    let rows = (world.cases().iter())
+        .filter(|(cid, _)| scope.visible().contains(*cid))
+        .map(|(cid, snap)| case_row(world, cid, snap, times.get(cid).copied(), now_ms))
         .collect();
     Ok(Value::Array(rows))
 }
 
-fn run_case_story(args: &[String], home: &InstallationHome) -> Result<Value, QueryFailure> {
+fn run_case_story(
+    args: &[String],
+    home: &InstallationHome,
+    principal: &Principal,
+) -> Result<Value, QueryFailure> {
     let [raw_id] = args else {
         return Err((
             "INVALID_QUERY_ARGS",
@@ -143,10 +151,12 @@ fn run_case_story(args: &[String], home: &InstallationHome) -> Result<Value, Que
     };
     let case_id = CaseId::new(raw_id)
         .map_err(|err| ("INVALID_CASE", format!("invalid case id {raw_id:?}: {err}")))?;
-    let world = replay_readonly(home)?;
-    let rows = world
-        .entries()
-        .iter()
+    let viewed = replay_readonly(home, principal)?;
+    if !viewed.snapshot.scope().visible().contains(&case_id) {
+        return Ok(Value::Array(Vec::new()));
+    }
+    let world = &viewed.world;
+    let rows = (world.entries().iter())
         .filter(|entry| entry.fact().case_id() == Some(&case_id))
         .map(|entry| story_row(entry, world.seats()))
         .collect();

@@ -275,20 +275,6 @@ export const call = acme.call;
         );
     }
 
-    #[test]
-    fn a_seat_cannot_run_a_query() {
-        let team = Team::new();
-        let out = team
-            .telar()
-            .env("TELAR_SEAT", "acme/s-000001")
-            .args(["show", "judgment-accuracy"])
-            .assert()
-            .code(1);
-        let refusal: Value =
-            serde_json::from_slice(&out.get_output().stderr).unwrap_or(Value::Null);
-        assert_eq!(refusal["code"], "QUERY_NEEDS_HOST");
-    }
-
     const SHOW_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
 
     fn json_i64(val: &Value) -> i64 {
@@ -301,6 +287,8 @@ const queries = [
   defineQuery({ name: "model-waiting", sql: "SELECT case_id AS \"case\", json_group_array(role) AS roles FROM (SELECT DISTINCT case_id, role FROM debts WHERE waiting ORDER BY case_id, role) GROUP BY case_id ORDER BY case_id", row: any }),
   defineQuery({ name: "model-count", sql: "SELECT COUNT(*) AS n FROM cases", row: any }),
   defineQuery({ name: "model-clock", sql: "SELECT now_ms > (SELECT MAX(at_ms) FROM facts) AS ahead FROM clock", row: any }),
+  defineQuery({ name: "fact-cases", sql: "SELECT DISTINCT case_id AS \"case\" FROM facts WHERE case_id IS NOT NULL ORDER BY case_id", row: any }),
+  defineQuery({ name: "fact-seats", sql: "SELECT json_extract(payload, '$.seat_id') AS seat FROM facts WHERE kind = 'seat-bound' ORDER BY seat", row: any }),
 ];"#;
 
     fn seeded_std_team(tag: &str) -> Team {
@@ -434,19 +422,90 @@ const queries = [
         ] {
             assert_eq!(team.show_args(args).1["code"], expected, "{args:?}");
         }
-        for args in [
-            &["show", "cases"][..],
-            &["show", "case-story", "c-000001"][..],
-        ] {
+    }
+
+    fn seat_rows(team: &Team, seat: &str, args: &[&str]) -> Value {
+        let out = team
+            .telar()
+            .env("TELAR_SEAT", format!("acme/{seat}"))
+            .arg("show")
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{seat} {args:?}: {text}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["rows"].clone()
+    }
+
+    fn column(rows: &Value, key: &str) -> Vec<Value> {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[key].clone())
+            .collect()
+    }
+
+    fn assert_query_cases_match_the_seat_view(team: &Team) {
+        for seat in ["s-000001", "s-000002", "s-000003"] {
             let out = team
                 .telar()
-                .env("TELAR_SEAT", "acme/s-000001")
-                .args(args)
-                .assert()
-                .code(1);
-            let refusal: Value = serde_json::from_slice(&out.get_output().stderr).unwrap();
-            assert_eq!(refusal["code"], "QUERY_NEEDS_HOST", "{args:?}");
+                .env("TELAR_SEAT", format!("acme/{seat}"))
+                .arg("show")
+                .output()
+                .unwrap();
+            let shown: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let rows = seat_rows(team, seat, &["model-cases"]);
+            assert_eq!(
+                column(&rows, "case"),
+                column(&shown["cases"], "id"),
+                "{seat}"
+            );
         }
+    }
+
+    #[test]
+    fn a_seat_query_reads_only_the_cases_and_facts_in_its_view() {
+        let team = seeded_std_team("telar-seat-view");
+        let before = bytes(&team.trail());
+        let reader = |args: &[&str]| seat_rows(&team, "s-000003", args);
+        let in_view = [json!("c-000001"), json!("c-000003")];
+        assert_eq!(column(&reader(&["model-cases"]), "case"), in_view);
+        assert_eq!(reader(&["model-count"]), json!([{ "n": 2 }]));
+        assert_eq!(
+            column(&reader(&["model-waiting"]), "case"),
+            [json!("c-000003")]
+        );
+        assert_eq!(column(&reader(&["cases"]), "case"), in_view);
+        assert_eq!(column(&reader(&["fact-cases"]), "case"), in_view);
+        assert_eq!(
+            column(&reader(&["fact-seats"]), "seat"),
+            [json!("s-000001"), json!("s-000003")]
+        );
+        assert_eq!(reader(&["case-story", "c-000002"]), json!([]));
+        assert_ne!(
+            column(&reader(&["case-story", "c-000003"]), "seq"),
+            Vec::<Value>::new()
+        );
+        assert_query_cases_match_the_seat_view(&team);
+        let unknown = team
+            .telar()
+            .env("TELAR_SEAT", "acme/s-000009")
+            .args(["show", "model-count"])
+            .assert()
+            .code(1);
+        let refusal: Value = serde_json::from_slice(&unknown.get_output().stderr).unwrap();
+        assert!(
+            refusal["message"]
+                .as_str()
+                .unwrap()
+                .contains("UNKNOWN_SEAT"),
+            "{refusal}"
+        );
+        assert_eq!(
+            bytes(&team.trail()),
+            before,
+            "a seat query changed the trail"
+        );
     }
 
     #[test]

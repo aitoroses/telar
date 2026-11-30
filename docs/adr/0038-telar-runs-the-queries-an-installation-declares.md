@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. User, 2026-11-29 (Q8); amended 2026-11-30 ([telar#205](https://github.com/aitoroses/telar/issues/205)); amended 2026-11-30 (W67 step 3, queries take arguments); amended 2026-11-30 (W67.1, the read model is readable as SQL).
+Accepted. User, 2026-11-29 (Q8); amended 2026-11-30 ([telar#205](https://github.com/aitoroses/telar/issues/205)); amended 2026-11-30 (W67 step 3, queries take arguments); amended 2026-11-30 (W67.1, the read model is readable as SQL); amended 2026-11-30 (ADR 0050 D4, a seat's query reads its view).
 
 ## Decision
 
@@ -42,8 +42,8 @@ and the engine's replay model:
   `when`, `kind`, `who`, `what`, and `why`.
 
 Built-in std queries obey the same rules as declared queries: they run read-only
-on the installation's trail, return `{"query","rows"}`, and are refused under
-`TELAR_SEAT` (`QUERY_NEEDS_HOST`). Their names (`cases`, `case-story`) are
+on the installation's trail and return `{"query","rows"}`. Under `TELAR_SEAT`
+they read only that seat's view (see the D4 amendment below). Their names (`cases`, `case-story`) are
 reserved in `defineQuery`, and their row schemas (`CasesRow`, `CaseStoryRow`)
 are exported from `telar/spec` as Standard Schemas. See
 [Queries](../reference/queries.md) and
@@ -75,7 +75,17 @@ reads them as three read-only tables beside `facts` and `spec_artifacts`:
 trail records. Telar fills them from a replay only when the query's SQL names
 one of them, which SQLite's authorizer reports when the statement is
 prepared, so queries that do not name them cost what they cost before.
-The tables hold every case, which is safe while a query runs only as the host;
-when `read.query` and seat queries land, they are built through the reader's
-`ReadScope`, so a case out of view stays absent (ADR 0050 D2). Every word a person reads is composed by the query, in TypeScript. See
+They are filled through the reader's `ReadScope`, so a case out of view stays
+absent (ADR 0050 D2). Every word a person reads is composed by the query, in TypeScript. See
 [Queries](../reference/queries.md#the-read-model).
+
+### A seat's query reads its view (ADR 0050 D4, 2026-11-30)
+
+`QUERY_NEEDS_HOST` is deleted. A query run under `TELAR_SEAT` reads that seat's
+view, with the same view rule as every other read
+([ADR 0050](0050-extensions-read-the-engine-through-their-principals-view.md)).
+Its SQL runs on an in-memory copy of the trail that holds every spec artifact,
+the facts of the cases in the view, and the case-less seat facts of the seats
+the view shows; the home trail is not attached. The read-model tables and the
+std queries hold only the cases in the view. A seat reads its area's decisions
+with the same rows an extension gets, and a host query is unchanged.
