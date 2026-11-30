@@ -48,6 +48,9 @@ const OK_POWERS: WorldPowers = {
     startedAt: "2026-11-30T10:00:00Z",
     endedAt: "2026-11-30T10:00:02Z",
   }),
+  network: () => {
+    throw new Error("unexpected network call");
+  },
 };
 
 function makeJsFakeRunner() {
@@ -176,6 +179,9 @@ describe("checkRunner (telar/contract)", () => {
           startedAt: "2026-11-30T10:00:00Z",
           endedAt: "2026-11-30T10:00:02Z",
         };
+      },
+      network: () => {
+        throw new Error("unexpected network call");
       },
     };
     expect(

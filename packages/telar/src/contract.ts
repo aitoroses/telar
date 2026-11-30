@@ -136,6 +136,9 @@ const UNGRANTED_POWERS: WorldPowers = {
   process: (req) => {
     throw new PowerError("GRANT_REFUSED", `process ${req.executable} is not granted`);
   },
+  network: (req) => {
+    throw new PowerError("GRANT_REFUSED", `network ${req.url} is not granted`);
+  },
 };
 
 const isRec = (v: unknown): v is Readonly<Record<string, unknown>> =>

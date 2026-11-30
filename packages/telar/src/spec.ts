@@ -68,6 +68,9 @@ export { formatIsoUtc, parseIsoUtc, zoneOffset } from "./iso.js";
 export {
   PowerError,
   hostWorldPowers,
+  type WorldHttpMethod,
+  type WorldNetworkRequest,
+  type WorldNetworkResponse,
   type WorldPowers,
   type WorldProcessRequest,
   type WorldProcessResult,

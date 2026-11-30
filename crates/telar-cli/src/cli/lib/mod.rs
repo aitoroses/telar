@@ -13,6 +13,7 @@ mod host_runner;
 mod installation;
 mod js_transport;
 mod lock_schema;
+mod network_bridge;
 mod plugins;
 mod query;
 mod refusal;

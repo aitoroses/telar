@@ -247,11 +247,17 @@ pub trait JsProcessBridge: Send + Sync {
     fn run_process(&self, request_json: &str) -> String;
 }
 
+pub trait JsNetworkBridge: Send + Sync {
+    fn run_network(&self, request_json: &str) -> String;
+}
+
 type SharedProcessBridge = Option<Arc<dyn JsProcessBridge>>;
+type SharedNetworkBridge = Option<Arc<dyn JsNetworkBridge>>;
 
 pub struct JsHostPowers {
     pub allowed_capabilities: BTreeSet<String>,
     pub process_bridge: SharedProcessBridge,
+    pub network_bridge: SharedNetworkBridge,
 }
 
 impl fmt::Debug for JsHostPowers {
@@ -259,6 +265,7 @@ impl fmt::Debug for JsHostPowers {
         f.debug_struct("JsHostPowers")
             .field("allowed_capabilities", &self.allowed_capabilities)
             .field("has_process_bridge", &self.process_bridge.is_some())
+            .field("has_network_bridge", &self.network_bridge.is_some())
             .finish()
     }
 }
@@ -270,7 +277,8 @@ pub struct JsPlugin {
     startup_expired: AssertUnwindSafe<StartupCheck>,
     allowed_capabilities: BTreeSet<String>,
     process_bridge: AssertUnwindSafe<SharedProcessBridge>,
-    process_installed: bool,
+    network_bridge: AssertUnwindSafe<SharedNetworkBridge>,
+    installed_caps: BTreeSet<&'static str>,
 }
 
 impl fmt::Debug for JsPlugin {
@@ -361,6 +369,7 @@ impl JsPlugin {
         let host = JsHostPowers {
             allowed_capabilities: BTreeSet::new(),
             process_bridge: None,
+            network_bridge: None,
         };
         Self::load_with_host(module, modules, host, limits, startup_expired)
     }
@@ -411,7 +420,8 @@ impl JsPlugin {
             startup_expired: AssertUnwindSafe(startup_expired),
             allowed_capabilities: host.allowed_capabilities,
             process_bridge: AssertUnwindSafe(host.process_bridge),
-            process_installed: false,
+            network_bridge: AssertUnwindSafe(host.network_bridge),
+            installed_caps: BTreeSet::new(),
         })
     }
 
@@ -429,12 +439,20 @@ impl JsPlugin {
         )?;
         let declared_caps = validate_declare_capabilities(&line, &self.allowed_capabilities)?;
         if declared_caps.contains("process")
-            && !self.process_installed
+            && !self.installed_caps.contains("process")
             && let Some(bridge) = self.process_bridge.0.as_ref().map(Arc::clone)
         {
             self.context
                 .with(|ctx| install_process_bridge(&ctx, bridge))?;
-            self.process_installed = true;
+            self.installed_caps.insert("process");
+        }
+        if declared_caps.contains("network")
+            && !self.installed_caps.contains("network")
+            && let Some(bridge) = self.network_bridge.0.as_ref().map(Arc::clone)
+        {
+            self.context
+                .with(|ctx| install_network_bridge(&ctx, bridge))?;
+            self.installed_caps.insert("network");
         }
         Ok(line)
     }
@@ -529,6 +547,18 @@ fn install_process_bridge(ctx: &Ctx<'_>, bridge: Arc<dyn JsProcessBridge>) -> Re
     .map_err(map_caught)?;
     ctx.globals()
         .set("__telar_process", func)
+        .catch(ctx)
+        .map_err(map_caught)
+}
+
+fn install_network_bridge(ctx: &Ctx<'_>, bridge: Arc<dyn JsNetworkBridge>) -> Result<(), JsError> {
+    let func = Function::new(ctx.clone(), move |payload: String| -> String {
+        bridge.run_network(&payload)
+    })
+    .catch(ctx)
+    .map_err(map_caught)?;
+    ctx.globals()
+        .set("__telar_network", func)
         .catch(ctx)
         .map_err(map_caught)
 }

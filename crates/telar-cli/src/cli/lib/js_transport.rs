@@ -1,7 +1,9 @@
 use super::sdk::sdk_js_modules;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
-use telar_js::plugin::{JsError, JsHostPowers, JsPlugin, JsProcessBridge, Limits, VerifiedModule};
+use telar_js::plugin::{
+    JsError, JsHostPowers, JsNetworkBridge, JsPlugin, JsProcessBridge, Limits, VerifiedModule,
+};
 use telar_powers::process::{CallDeadline, ProcessError};
 use telar_scenario::plugin::{
     PluginError, PluginTransport, StdioFrame, TransportFactory, decode_wire_frame,
@@ -9,7 +11,7 @@ use telar_scenario::plugin::{
 };
 
 pub(super) fn installation_capabilities() -> BTreeSet<String> {
-    BTreeSet::from([String::from("process")])
+    BTreeSet::from([String::from("process"), String::from("network")])
 }
 
 pub(super) struct JsTransport {
@@ -22,12 +24,13 @@ impl JsTransport {
         module: &VerifiedModule,
         deadline: CallDeadline,
     ) -> Result<Self, PluginError> {
-        Self::open_with_process(module, None, deadline)
+        Self::open_with_bridges(module, None, None, deadline)
     }
 
-    pub(super) fn open_with_process(
+    pub(super) fn open_with_bridges(
         module: &VerifiedModule,
         process_bridge: Option<Arc<dyn JsProcessBridge>>,
+        network_bridge: Option<Arc<dyn JsNetworkBridge>>,
         deadline: CallDeadline,
     ) -> Result<Self, PluginError> {
         let startup_error = |err| {
@@ -39,6 +42,7 @@ impl JsTransport {
         let host = JsHostPowers {
             allowed_capabilities: installation_capabilities(),
             process_bridge,
+            network_bridge,
         };
         let mut plugin =
             JsPlugin::load_with_host(module, sdk, host, Limits::standard(), move || {
