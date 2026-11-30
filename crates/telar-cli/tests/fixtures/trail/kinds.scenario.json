@@ -3,6 +3,15 @@
   "id": "trail/kinds",
   "title": "Reach the fact kinds the other fixtures do not write",
   "spec": "./kinds.spec.json",
+  "world": {
+    "actions": {
+      "work.notify": {
+        "returns": {
+          "text": "sent {{args.text}}"
+        }
+      }
+    }
+  },
   "steps": [
     {
       "input": {
@@ -186,7 +195,12 @@
             }
           },
           "checks": {},
-          "actions": {},
+          "actions": {
+            "work.notify": {
+              "input": "note",
+              "output": "note"
+            }
+          },
           "messages": {
             "late": {
               "payload": "note",
@@ -243,7 +257,17 @@
                       "class": "ops"
                     }
                   ],
-                  "then": []
+                  "then": [
+                    {
+                      "kind": "call-action",
+                      "action": "work.notify",
+                      "args": {
+                        "text": {
+                          "$literal": "approved"
+                        }
+                      }
+                    }
+                  ]
                 }
               ]
             },
@@ -315,6 +339,16 @@
           "contains": [
             {
               "kind": "authorization-recorded"
+            },
+            {
+              "kind": "action-requested",
+              "action": "work.notify"
+            },
+            {
+              "kind": "action-completed",
+              "output": {
+                "text": "sent approved"
+              }
             }
           ]
         }

@@ -14,32 +14,6 @@ mod tests {
     const SCHEMA: &str = include_str!("../../../docs/design/telar.trail.v1.schema.json");
     const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     const TABLES: [&str; 2] = ["facts", "spec_artifacts"];
-    const COVERED: &[&str] = &[
-        "ack-miss-open-refused",
-        "message-read",
-        "authorization-recorded",
-        "role-availability-changed",
-        "spec-adopted",
-        "ack-missed",
-        "answer-recorded",
-        "bound-limit-reached",
-        "bound-resolved",
-        "case-cancelled",
-        "case-closed",
-        "case-data-recorded",
-        "case-opened",
-        "check-observed",
-        "child-ended",
-        "clock-advanced",
-        "extension-observed",
-        "message-acked",
-        "message-delivered",
-        "message-recorded",
-        "message-withheld",
-        "seat-bound",
-        "seat-closed",
-        "step-taken",
-    ];
     const SCENARIOS: &[&str] = &[
         "crates/telar-cli/tests/fixtures/query/judgment-accuracy.scenario.json",
         "crates/telar-cli/tests/fixtures/show/base.scenario.json",
@@ -228,7 +202,7 @@ export function call(frame) {{
             let errors = validate(trail);
             assert!(errors.is_empty(), "{test} breaks telar.trail/1: {errors:?}");
         }
-        let missing: Vec<_> = COVERED
+        let missing: Vec<_> = Fact::KINDS
             .iter()
             .filter(|kind| !kinds.contains(*kind))
             .collect();
