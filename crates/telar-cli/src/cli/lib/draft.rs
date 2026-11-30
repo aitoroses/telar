@@ -1,5 +1,6 @@
 use super::home::{CliEnv, InstallationHome};
 use super::plugins::{PluginArgParser, PluginSpec, load_plugins};
+use super::refusal::render_refusal;
 use super::{Streams, default_evaluators, default_validators, grant_for_path, req_flag_val};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
@@ -222,7 +223,7 @@ pub(super) fn open_trail(
 }
 
 pub(super) fn plugin_host(plugin_specs: &[PluginSpec]) -> Result<Rc<RefCell<PluginHost>>, String> {
-    let set = load_plugins(plugin_specs).map_err(|err| err.to_string())?;
+    let set = load_plugins(plugin_specs).map_err(|err| render_refusal(&err))?;
     Ok(Rc::new(RefCell::new(PluginHost::new(set.as_ref()))))
 }
 
@@ -234,16 +235,8 @@ pub(super) fn close_plugins(plugins: &RefCell<PluginHost>, err: &mut impl Write)
 }
 
 pub(super) fn engine_err(err: &EngineError) -> String {
-    let refusal = err.to_refusal();
-    let mut obj = json!({
-        "code": refusal.code(),
-        "message": refusal.message(),
-        "fix": refusal.fix(),
-    });
-    if let (Some(map), Some(guide)) = (obj.as_object_mut(), refusal.guide()) {
-        map.insert(String::from("guide"), json!(guide));
-    }
-    format!("{}: {err}\n{obj}", err.code())
+    let rendered = render_refusal(&err.to_refusal());
+    format!("{}: {err}\n{rendered}", err.code())
 }
 
 fn find_open_debt(

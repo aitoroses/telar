@@ -27,6 +27,7 @@ use self::home::CliEnv;
 use self::host::{HostMode, cmd_host, parse_host_args};
 use self::installation::verified_installation;
 use self::plugins::{PluginArgParser, PluginSpec, load_plugins};
+use self::refusal::render_refusal;
 use self::show::{ShowArgs, Verb, cmd_show, parse_show_args};
 use core::slice;
 use std::env;
@@ -108,7 +109,7 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
         Ok(Command::CheckScenario { .. } | Command::ScenarioReplay { .. })
     ) && let Err(refusal) = verified_installation()
     {
-        writeln!(streams.err, "{refusal}")?;
+        writeln!(streams.err, "{}", render_refusal(&refusal))?;
         return Ok(ExitCode::from(1));
     }
     match command {
@@ -342,8 +343,8 @@ fn cmd_run<O: Write, E: Write>(
     }
     let plugin_set = match load_plugins(plugin_specs) {
         Ok(plugins) => plugins,
-        Err(msg) => {
-            writeln!(streams.err, "{msg}")?;
+        Err(refusal) => {
+            writeln!(streams.err, "{}", render_refusal(&refusal))?;
             return Ok(ExitCode::from(1));
         }
     };

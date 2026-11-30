@@ -3,7 +3,7 @@ use super::installation::{
     CONFIG, LOCK, candidate_lock, plugin_factory, prepare_module, read_module, verify_source,
 };
 use super::js_transport::JsTransport;
-use super::refusal::Refusal;
+use super::refusal::{cli_refusal, render_refusal};
 use super::release::GitHubRelease;
 use super::typescript::{TS_CONFIG, check_types, strip_types};
 use super::{Streams, default_evaluators, default_validators, grant_for_path, normalize_lexical};
@@ -89,7 +89,7 @@ pub(super) fn refuse(
     message: &str,
     fix: &'static str,
 ) -> io::Result<ExitCode> {
-    writeln!(err, "{}", Refusal::new(code, message, fix))?;
+    writeln!(err, "{}", render_refusal(&cli_refusal(code, message, fix)))?;
     Ok(ExitCode::from(1))
 }
 

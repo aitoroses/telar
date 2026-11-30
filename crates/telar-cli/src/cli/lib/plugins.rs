@@ -1,7 +1,8 @@
 use super::installation::load_installation;
-use super::refusal::Refusal;
+use super::refusal::cli_refusal;
 use core::mem;
 use std::collections::BTreeMap;
+use telar_core::case::Refusal;
 use telar_core::protocol::Namespace;
 use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
 use telar_powers::process::ProcessPower;
@@ -81,11 +82,11 @@ pub(super) fn load_plugins(specs: &[PluginSpec]) -> Result<Option<PluginSet>, Re
         PluginSet::empty()
     } else {
         stdio_plugins(specs)
-            .map_err(|err| Refusal::new("PLUGIN_SETUP", err, "Check the stdio plugin command."))?
+            .map_err(|err| cli_refusal("PLUGIN_SETUP", err, "Check the stdio plugin command."))?
     };
     if let Some((namespace, factory)) = load_installation()? {
         if plugins.contains_namespace(&namespace) {
-            return Err(Refusal::new(
+            return Err(cli_refusal(
                 "INSTALLATION_NAMESPACE",
                 format!("{namespace} is also configured by --plugin"),
                 "Use one plugin for the namespace.",

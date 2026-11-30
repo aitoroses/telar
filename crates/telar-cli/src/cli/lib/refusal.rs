@@ -1,29 +1,22 @@
-use core::fmt::{self, Display, Formatter};
 use serde_json::json;
+use telar_core::case::Refusal;
 
-#[derive(Debug)]
-pub(super) struct Refusal {
+pub(super) fn cli_refusal(
     code: &'static str,
-    message: String,
-    fix: &'static str,
+    message: impl Into<String>,
+    fix: impl Into<String>,
+) -> Refusal {
+    Refusal::new(code, message.into(), fix.into(), None)
 }
 
-impl Refusal {
-    pub(super) fn new(code: &'static str, message: impl Into<String>, fix: &'static str) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            fix,
-        }
+pub(super) fn render_refusal(refusal: &Refusal) -> String {
+    let mut obj = json!({
+        "code": refusal.code(),
+        "message": refusal.message(),
+        "fix": refusal.fix(),
+    });
+    if let (Some(map), Some(guide)) = (obj.as_object_mut(), refusal.guide()) {
+        map.insert(String::from("guide"), json!(guide));
     }
-}
-
-impl Display for Refusal {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}",
-            json!({ "code": self.code, "message": self.message, "fix": self.fix })
-        )
-    }
+    obj.to_string()
 }

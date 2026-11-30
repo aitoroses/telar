@@ -2,12 +2,13 @@ use super::config_imports::{exports_declare, parse_imports};
 use super::grant_for_path;
 use super::js_transport::{JsFactory, JsTransport};
 use super::lock_schema::validate_lock_document;
-use super::refusal::Refusal;
+use super::refusal::cli_refusal;
 use super::release::GitHubRelease;
 use super::typescript::strip_types;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
+use telar_core::case::Refusal;
 use telar_core::protocol::{Namespace, Sha256Hex, sha256_bytes_hex};
 use telar_js::{
     EvaluatedConfig, JsError, Limits, ModuleSource, VerifiedModule, eval_config_module,
@@ -85,7 +86,7 @@ pub(super) fn evaluate_locked_config() -> Result<EvaluatedConfig, Refusal> {
     let config = match files.read_to_string(&config_path) {
         Ok(config) => config,
         Err(FilesError::NotFound { .. }) => {
-            return Err(Refusal::new(
+            return Err(cli_refusal(
                 "CONFIG_NOT_FOUND",
                 format!("{CONFIG} is missing"),
                 "run telar init <installation>",
@@ -161,7 +162,7 @@ fn enqueue_runtime_imports(
 }
 
 fn installation_error(message: String) -> Refusal {
-    Refusal::new(
+    cli_refusal(
         "INSTALLATION_ERROR",
         message,
         "Check the installation and run telar check.",
@@ -171,7 +172,7 @@ fn installation_error(message: String) -> Refusal {
 fn js_refusal(source: &str, err: &JsError) -> Refusal {
     let message = format!("{source}: {err}");
     if matches!(err, JsError::HashMismatch { .. }) {
-        Refusal::new(
+        cli_refusal(
             "INSTALLATION_HASH_MISMATCH",
             message,
             "the installation changed since telar.lock was written; review it, then run telar check to lock it again",
@@ -197,7 +198,7 @@ fn read_lock(files: &FilesPower) -> Result<LockFile, Refusal> {
     let lock = match files.read_to_string(LOCK) {
         Ok(lock) => lock,
         Err(FilesError::NotFound { .. }) => {
-            return Err(Refusal::new(
+            return Err(cli_refusal(
                 "LOCK_MISSING",
                 format!("{LOCK} is missing"),
                 "run telar check",
@@ -219,7 +220,7 @@ fn locked_hash(lock: &LockFile, source: &str) -> Result<Sha256Hex, Refusal> {
 }
 
 fn invalid_lock(message: String) -> Refusal {
-    Refusal::new("INVALID_LOCK", message, "run telar check")
+    cli_refusal("INVALID_LOCK", message, "run telar check")
 }
 
 pub(super) fn read_module(source: &str) -> Result<Vec<u8>, String> {

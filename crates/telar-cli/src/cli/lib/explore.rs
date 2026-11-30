@@ -1,4 +1,5 @@
 use super::plugins::{PluginArgParser, PluginSpec, load_plugins};
+use super::refusal::render_refusal;
 use super::{
     Streams, default_evaluators, default_validators, grant_for_path, req_flag_val, write_issues,
 };
@@ -76,8 +77,8 @@ pub(super) fn cmd_explore<O: Write, E: Write>(
     };
     let plugins = match load_plugins(&args.plugins) {
         Ok(plugins) => plugins,
-        Err(msg) => {
-            writeln!(streams.err, "{msg}")?;
+        Err(refusal) => {
+            writeln!(streams.err, "{}", render_refusal(&refusal))?;
             return Ok(ExitCode::from(2));
         }
     };

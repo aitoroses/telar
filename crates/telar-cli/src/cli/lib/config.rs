@@ -1,4 +1,5 @@
 use super::installation::evaluate_locked_config;
+use super::refusal::render_refusal;
 use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
@@ -62,12 +63,12 @@ pub(super) struct HostConfig {
 
 pub(super) fn load_config_from_cwd() -> Result<HostConfig, String> {
     let cwd = env::current_dir().map_err(|e| format!("CONFIG_ERROR: cannot read cwd: {e}"))?;
-    let evaluated = evaluate_locked_config().map_err(|err| err.to_string())?;
+    let evaluated = evaluate_locked_config().map_err(|err| render_refusal(&err))?;
     parse_host_config(&evaluated.value, cwd)
 }
 
 pub(super) fn load_installation_name_from_cwd() -> Result<String, String> {
-    let evaluated = evaluate_locked_config().map_err(|err| err.to_string())?;
+    let evaluated = evaluate_locked_config().map_err(|err| render_refusal(&err))?;
     req_str(&evaluated.value, "name")
 }
 
