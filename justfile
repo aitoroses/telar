@@ -26,7 +26,7 @@ lint:
     pnpm --dir packages/telar typecheck
     pnpm --dir packages/telar lint
 
-# Explore uses TELAR_EXPLORE_WORKERS (default min(4, cores)) and one of TELAR_EXPLORE_SLOTS (default 2) locks ${TMPDIR:-/tmp}/telar-explore.lock.N.
+# Explore runs one formal test at a time (.config/nextest.toml), with TELAR_EXPLORE_WORKERS (default min(4, cores)), under one of TELAR_EXPLORE_SLOTS (default 2) locks ${TMPDIR:-/tmp}/telar-explore.lock.N, taken in arrival order.
 test:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -74,7 +74,7 @@ formal-mutants:
         expect="$(sed -n 's/^expect: //p' "$patch")" name="$(basename "$patch" .patch)"
         active_patch="$patch"
         git apply "$patch"
-        out="$(cargo test --release --locked -p telar-core --test formal -- --include-ignored 2>&1)" && status=0 || status=$?
+        out="$(cargo test --release --locked -p telar-core --test formal -- --include-ignored --test-threads 1 2>&1)" && status=0 || status=$?
         git apply -R "$patch"
         active_patch=""
         [ "$status" -ne 0 ] && grep -qF -- "$expect" <<<"$out" || { echo "missed $name: wanted \"$expect\" (exit $status)"; echo "$out"; exit 1; }

@@ -1,0 +1,6 @@
+[test-groups]
+explore = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "binary_id(telar-core::formal)"
+test-group = "explore"
