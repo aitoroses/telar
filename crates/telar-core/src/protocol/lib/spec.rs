@@ -103,6 +103,11 @@ pub enum SpecProblemKind {
     InvalidGraph,
     AmbiguousRoleDebtShape,
     UnpayableAuthorization,
+    BindingAllNeedsAllView,
+    BindingFieldNotRequiredString,
+    BindingFieldWritten,
+    BindingAncestorNotAbove,
+    BindingAncestorRoot,
 }
 
 impl SpecProblemKind {
@@ -116,6 +121,11 @@ impl SpecProblemKind {
             Self::InvalidGraph => "INVALID_GRAPH",
             Self::AmbiguousRoleDebtShape => "AMBIGUOUS_ROLE_DEBT_SHAPE",
             Self::UnpayableAuthorization => "UNPAYABLE_AUTHORIZATION",
+            Self::BindingAllNeedsAllView => "BINDING_ALL_NEEDS_ALL_VIEW",
+            Self::BindingFieldNotRequiredString => "BINDING_FIELD_NOT_REQUIRED_STRING",
+            Self::BindingFieldWritten => "BINDING_FIELD_WRITTEN",
+            Self::BindingAncestorNotAbove => "BINDING_ANCESTOR_NOT_ABOVE",
+            Self::BindingAncestorRoot => "BINDING_ANCESTOR_ROOT",
         }
     }
 }
@@ -885,9 +895,19 @@ pub struct SeatBinding {
     pub fallback: Option<FallbackSeatBinding>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "by", rename_all = "lowercase", deny_unknown_fields)]
+pub enum RoleBinding {
+    Case,
+    All,
+    Field { field: FieldName },
+    Ancestor { protocol: ProtocolName },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RosterSpec {
     pub seating: BTreeMap<RoleName, SeatBinding>,
+    pub bindings: BTreeMap<RoleName, RoleBinding>,
     pub caps: BTreeMap<String, f64>,
     pub spend_cap_usd: Option<f64>,
     pub grants: BTreeMap<String, GranteeGrants>,
