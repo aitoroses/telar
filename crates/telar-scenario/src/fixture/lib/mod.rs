@@ -10,7 +10,6 @@ use crate::loader::load_scenario;
 use crate::plugin::PluginSet;
 use crate::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
 
-/// A stdio plugin for one namespace: the executable and its arguments.
 #[derive(Debug)]
 pub struct Stdio<'a> {
     pub namespace: &'a str,
@@ -18,13 +17,6 @@ pub struct Stdio<'a> {
     pub args: &'a [&'a str],
 }
 
-/// Runs one scenario file with telar/std's validators and evaluators and the given stdio plugins.
-///
-/// With `trail`, the run persists to that SQLite file.
-///
-/// # Errors
-///
-/// Returns why a path or plugin could not be granted.
 pub fn run(
     scenario: &Path,
     trail: Option<&Path>,
@@ -51,11 +43,6 @@ pub fn run(
     })
 }
 
-/// Runs one scenario file into `trail` and requires it to pass, for tests that only need the trail.
-///
-/// # Errors
-///
-/// Returns the outcome when the scenario does not pass, or why it could not run.
 pub fn write_trail(scenario: &Path, trail: &Path, plugins: &[Stdio<'_>]) -> Result<(), String> {
     let outcome = run(scenario, Some(trail), plugins)?;
     if matches!(outcome, ScenarioOutcome::Passed { .. }) {
@@ -103,10 +90,6 @@ fn stdio_plugins(plugins: &[Stdio<'_>]) -> Result<Option<PluginSet>, String> {
     Ok(Some(PluginSet::new(&power, commands)))
 }
 
-/// The source of an installation module named `fixture` whose `install:test` returns `scenarios`.
-///
-/// Its spec is the first scenario's inline spec. Write it as `installation.mjs` and run
-/// `telar init ./installation.mjs`; `telar test` then runs the scenarios.
 #[must_use]
 pub fn installation(scenarios: &[Value]) -> String {
     let tests: Vec<Value> = scenarios
