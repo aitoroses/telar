@@ -43,6 +43,7 @@ describe("std's command observer", () => {
           { check: "health.ok", args, powers: world('{"ok":false}'), ok: false },
           { check: "health.ok", args, powers: world('{"ok":null}'), ok: null },
           { check: "health.ok", args, powers: world(""), ok: null },
+          { check: "health.ok", args, powers: world("[1]"), ok: null },
         ],
       }),
     ).toEqual([]);
@@ -72,9 +73,15 @@ describe("std's command observer", () => {
     ]);
   });
 
-  it("fails on a non-zero exit, a reply that is not JSON, and a missing table entry", () => {
+  it("fails on a non-zero exit, a reply that is not JSON, evidence that is not an object, and a missing table entry", () => {
     expect(() => observeByRepo(world("", 2))).toThrow(/observer command exited 2: boom/);
     expect(() => observeByRepo(world("not json"))).toThrow(/invalid observer JSON/);
+    expect(() => observeByRepo(world('{"ok":true,"evidence":"x"}'))).toThrow(
+      /"evidence" must be an object/,
+    );
+    expect(() => observeByRepo(world('{"ok":true,"evidence":[1]}'))).toThrow(
+      /"evidence" must be an object/,
+    );
     expect(() => observeByRepo(world(measured), "web")).toThrow(
       /no observer entry in byRepo for "web"/,
     );

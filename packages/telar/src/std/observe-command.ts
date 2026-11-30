@@ -140,6 +140,10 @@ function selectEntry(p: CommandParams, args: Readonly<Record<string, unknown>>):
   return p;
 }
 
+/**
+ * Reads `{ ok, evidence? }` from stdout. Empty stdout, `ok: null`, and a reply that is not an object
+ * (such as `[1]`) read as "not yet", as the Rust observer did. Evidence that is present must be an object.
+ */
 function parseReply(stdout: string): Observed {
   const text = stdout.trim();
   if (text.length === 0) return { ok: null };
@@ -158,7 +162,14 @@ function parseReply(stdout: string): Observed {
     );
   }
   const evidence = isRec(reply) ? reply["evidence"] : undefined;
-  return isRec(evidence) ? { ok, evidence } : { ok };
+  if (evidence === undefined || evidence === null) return { ok };
+  if (!isRec(evidence)) {
+    throw new ObserverError(
+      "INVALID_OBSERVER_RESPONSE",
+      'observer reply "evidence" must be an object',
+    );
+  }
+  return { ok, evidence };
 }
 
 /**
