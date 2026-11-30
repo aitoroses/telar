@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use std::io::{self, Write};
 use std::thread;
 use telar_core::case::Refusal;
+use telar_core::seat::Principal;
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_scenario::loader::load_scenario_from_str;
 use telar_scenario::runner::{RunOptions, run_loaded_scenario_then};
@@ -296,9 +297,15 @@ fn play_test(
 }
 
 fn select(store: &SqliteTrailStore, proof: &TrailProof) -> Selected {
-    select_with_read_model(store, &proof.sql, &proof.params, Now::LastFact)
-        .map(|rows| rows.into_iter().map(Value::Object).collect())
-        .map_err(|err| err.to_string())
+    select_with_read_model(
+        store,
+        &proof.sql,
+        &proof.params,
+        Now::LastFact,
+        &Principal::Installation,
+    )
+    .map(|rows| rows.into_iter().map(Value::Object).collect())
+    .map_err(|err| err.to_string())
 }
 
 fn prove(
