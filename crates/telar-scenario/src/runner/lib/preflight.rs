@@ -322,6 +322,7 @@ fn preflight_step(
         ScenarioInput::Open { .. }
         | ScenarioInput::BindSeat { .. }
         | ScenarioInput::CloseSeat { .. }
+        | ScenarioInput::RunnerReport { .. }
         | ScenarioInput::RoleAvailability { .. }
         | ScenarioInput::Answer { .. }
         | ScenarioInput::Read { .. }

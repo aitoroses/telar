@@ -129,7 +129,7 @@ pub(super) fn run_seat_nudge_pass(
 }
 
 fn record_on_trail(ctx: &mut SeatPassCtx<'_>, report: &RunnerReport) -> Result<(), String> {
-    if report.holder.is_empty() {
+    if report.holder.is_empty() && report.work.is_empty() {
         return Ok(());
     }
     let trail = &mut *ctx.trail;
@@ -219,7 +219,7 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), String> {
         },
         turn_marker: polled.work.last().map_or_else(
             || format!("turn:{}", state.completed_turns),
-            |w| w.id.clone(),
+            |w| w.id.as_str().to_owned(),
         ),
     };
     let prev = home.read_told(&seat.id)?;

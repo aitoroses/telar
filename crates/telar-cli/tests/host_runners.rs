@@ -58,6 +58,18 @@ mod tests {
             serde_json::from_slice(&out.get_output().stderr).unwrap()
         }
 
+        fn payloads(&self, kind: &str) -> Vec<Value> {
+            let db =
+                rusqlite::Connection::open(self.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
+            let mut stmt = db
+                .prepare("SELECT payload FROM facts WHERE kind = ?1 ORDER BY seq")
+                .unwrap();
+            stmt.query_map([kind], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(|p| serde_json::from_str(&p.unwrap()).unwrap())
+                .collect()
+        }
+
         fn seat_state(&self, seat: &str) -> Value {
             let p = self.xdg[2].join(format!("telar/acme/seats/{seat}.json"));
             serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
@@ -176,6 +188,12 @@ mod tests {
         assert_eq!(resumes(), 1);
         w.host_once();
         assert_eq!(resumes(), 1);
+        assert_eq!(
+            w.payloads("work-recorded"),
+            [
+                json!({"seat_id": "s-000001", "work_id": "w-1", "started_at": "2026-11-30T10:00:00Z", "ended_at": "2026-11-30T10:00:05Z", "readings": {"usd": 0.42}})
+            ]
+        );
 
         fs::write(&w.mode, "ended").unwrap();
         w.host_once();

@@ -2,9 +2,9 @@ use super::HostStdError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use telar_core::case::{Engine, EngineError};
-use telar_core::protocol::NonEmptyString;
+use telar_core::protocol::{JsonNumber, NonEmptyString};
 use telar_core::seat::SeatId;
-use telar_core::trail::{Entry, TrailStore};
+use telar_core::trail::{Entry, TrailStore, Work};
 use telar_core::world::Clock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -24,26 +24,51 @@ pub struct SeatRef {
     pub role: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RunnerWork {
-    pub id: String,
-    pub started_at: String,
-    pub ended_at: String,
+struct WireWork {
+    id: String,
+    started_at: String,
+    ended_at: String,
     #[serde(default)]
-    pub readings: BTreeMap<String, f64>,
+    readings: BTreeMap<String, serde_json::Number>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RunnerReport {
+struct WireReport {
     #[serde(rename = "ref")]
+    runner_ref: String,
+    state: RunnerState,
+    #[serde(default)]
+    holder: BTreeMap<String, String>,
+    #[serde(default)]
+    work: Vec<WireWork>,
+}
+
+impl WireWork {
+    fn into_work(self) -> Option<Work> {
+        let text = |v: &str| NonEmptyString::new(v).ok();
+        let readings = self
+            .readings
+            .iter()
+            .map(|(k, v)| Some((text(k)?, JsonNumber::parse(&v.to_string()).ok()?)))
+            .collect::<Option<_>>()?;
+        Some(Work {
+            id: text(&self.id)?,
+            started_at: text(&self.started_at)?,
+            ended_at: text(&self.ended_at)?,
+            readings,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerReport {
     pub runner_ref: String,
     pub state: RunnerState,
-    #[serde(default)]
     pub holder: BTreeMap<String, String>,
-    #[serde(default)]
-    pub work: Vec<RunnerWork>,
+    pub work: Vec<Work>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -90,6 +115,18 @@ pub fn record_report<S: TrailStore, C: Clock>(
     seat_id: &SeatId,
     report: &RunnerReport,
 ) -> Result<Vec<Entry>, EngineError> {
+    let mut entries = hold_reported(engine, seat_id, report)?;
+    for work in &report.work {
+        entries.extend(engine.record_work(seat_id, work.clone())?);
+    }
+    Ok(entries)
+}
+
+fn hold_reported<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    seat_id: &SeatId,
+    report: &RunnerReport,
+) -> Result<Vec<Entry>, EngineError> {
     if report.holder.is_empty() {
         return Ok(Vec::new());
     }
@@ -109,28 +146,29 @@ pub fn record_report<S: TrailStore, C: Clock>(
 }
 
 pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
-    let report: RunnerReport =
-        serde_json::from_str(json).map_err(|err| HostStdError::InvalidRunnerOutput {
-            message: err.to_string(),
+    let invalid = |message: String| HostStdError::InvalidRunnerOutput { message };
+    let wire: WireReport = serde_json::from_str(json).map_err(|err| invalid(err.to_string()))?;
+    if wire.runner_ref.is_empty() {
+        return Err(invalid(String::from(
+            "report.ref must be a non-empty string",
+        )));
+    }
+    let work = wire
+        .work
+        .into_iter()
+        .map(WireWork::into_work)
+        .collect::<Option<_>>()
+        .ok_or_else(|| {
+            invalid(String::from(
+                "report.work requires non-empty id, startedAt, endedAt and reading names",
+            ))
         })?;
-    if report.runner_ref.is_empty() {
-        return Err(HostStdError::InvalidRunnerOutput {
-            message: String::from("report.ref must be a non-empty string"),
-        });
-    }
-    for work in &report.work {
-        if work.id.is_empty() || work.started_at.is_empty() || work.ended_at.is_empty() {
-            return Err(HostStdError::InvalidRunnerOutput {
-                message: String::from("report.work requires non-empty id, startedAt, and endedAt"),
-            });
-        }
-        if work.readings.values().any(|v| !v.is_finite()) {
-            return Err(HostStdError::InvalidRunnerOutput {
-                message: String::from("report.work.readings values must be finite numbers"),
-            });
-        }
-    }
-    Ok(report)
+    Ok(RunnerReport {
+        runner_ref: wire.runner_ref,
+        state: wire.state,
+        holder: wire.holder,
+        work,
+    })
 }
 
 #[must_use]
@@ -190,11 +228,12 @@ mod tests {
             work: Vec::new(),
         });
         assert_eq!(state.completed_turns, 0);
-        let w = RunnerWork {
-            id: String::from("w-1"),
-            started_at: String::from("2026-11-30T10:00:00Z"),
-            ended_at: String::from("2026-11-30T10:00:05Z"),
-            readings: BTreeMap::from([(String::from("usd"), 0.25)]),
+        let text = |v: &str| NonEmptyString::new(v).unwrap();
+        let w = Work {
+            id: text("w-1"),
+            started_at: text("2026-11-30T10:00:00Z"),
+            ended_at: text("2026-11-30T10:00:05Z"),
+            readings: BTreeMap::new(),
         };
         assert!(!state.apply_poll(&RunnerReport {
             runner_ref: String::from("thread-1"),
