@@ -1,5 +1,7 @@
 mod apply;
 mod config;
+mod config_imports;
+mod configuration;
 mod draft;
 mod explore;
 mod home;
@@ -9,9 +11,13 @@ mod installation;
 mod js_transport;
 mod lock_schema;
 mod plugins;
+mod refusal;
+mod release;
 mod show;
+mod typescript;
 
 use self::apply::{ApplyArgs, cmd_apply, parse_apply_args};
+use self::configuration::{cmd_check_config, cmd_init};
 use self::draft::{
     AnswerCommand, DraftArgs, DraftFileArgs, cmd_answer, cmd_check_draft, cmd_draft,
     parse_answer_args, parse_draft_args, parse_draft_file_args,
@@ -19,7 +25,9 @@ use self::draft::{
 use self::explore::{ExploreArgs, cmd_explore, parse_explore_args};
 use self::home::CliEnv;
 use self::host::{HostMode, cmd_host, parse_host_args};
+use self::installation::verified_installation;
 use self::plugins::{PluginArgParser, PluginSpec, load_plugins};
+use self::refusal::render_refusal;
 use self::show::{ShowArgs, Verb, cmd_show, parse_show_args};
 use core::slice;
 use std::env;
@@ -58,6 +66,8 @@ enum UnsupportedPolicy {
 
 enum Command {
     Version,
+    Init(String),
+    CheckConfig,
     CheckScenario {
         paths: Vec<String>,
     },
@@ -93,11 +103,22 @@ struct ExpandedScenario {
 pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::Result<ExitCode> {
     let cli_env = CliEnv::from_process();
     let mut streams = Streams { out, err };
-    match parse_args(args) {
+    let command = parse_args(args);
+    if matches!(
+        &command,
+        Ok(Command::CheckScenario { .. } | Command::ScenarioReplay { .. })
+    ) && let Err(refusal) = verified_installation()
+    {
+        writeln!(streams.err, "{}", render_refusal(&refusal))?;
+        return Ok(ExitCode::from(1));
+    }
+    match command {
         Ok(Command::Version) => {
             writeln!(streams.out, "telar {}", env!("CARGO_PKG_VERSION"))?;
             Ok(ExitCode::SUCCESS)
         }
+        Ok(Command::Init(source)) => cmd_init(&source, &mut streams),
+        Ok(Command::CheckConfig) => cmd_check_config(&mut streams),
         Ok(Command::CheckScenario { paths }) => cmd_check(&paths, &mut streams),
         Ok(Command::ScenarioRun {
             paths,
@@ -136,6 +157,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         return Ok(Command::Version);
     }
     match (first, second) {
+        (Some("init"), Some(source)) if args.len() == 2 => Ok(Command::Init(source.to_owned())),
+        (Some("init"), _) => Err(String::from("usage: telar init <installation>")),
+        (Some("check"), None) => Ok(Command::CheckConfig),
         (Some("check"), Some("scenario")) => parse_check_args(args.get(2..).unwrap_or_default()),
         (Some("check"), _) => parse_draft_file_args(args.get(1..).unwrap_or_default(), "check")
             .map(Command::CheckDraft),
@@ -161,7 +185,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             parse_explore_args(args.get(2..).unwrap_or_default()).map(Command::ScenarioExplore)
         }
         _ => Err(String::from(
-            "usage: telar <--version | host [--once] | apply ... | draft ... | check <file | scenario ...> | answer ... | show ... | read ... | scenario run ... | scenario replay <trail.sqlite> | scenario explore ...>",
+            "usage: telar <--version | init <installation> | host [--once] | apply ... | draft ... | check [file | scenario ...] | answer ... | show ... | read ... | scenario run ... | scenario replay <trail.sqlite> | scenario explore ...>",
         )),
     }
 }
@@ -319,8 +343,8 @@ fn cmd_run<O: Write, E: Write>(
     }
     let plugin_set = match load_plugins(plugin_specs) {
         Ok(plugins) => plugins,
-        Err(msg) => {
-            writeln!(streams.err, "error: {msg}")?;
+        Err(refusal) => {
+            writeln!(streams.err, "{}", render_refusal(&refusal))?;
             return Ok(ExitCode::from(1));
         }
     };

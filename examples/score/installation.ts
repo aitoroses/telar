@@ -1,5 +1,6 @@
 import { runSync, sync } from "effect/Effect";
 import { isBoolean, isObject, isString } from "effect/Predicate";
+import { scenario, spec } from "./pack.ts";
 
 export const score = {
   config: (config: { readonly name: string }) => config,
@@ -19,6 +20,15 @@ export function call(frame: unknown) {
   return runSync(sync(() => {
     if (!isObject(frame) || !("id" in frame) || !isString(frame.id) || !("point" in frame)) {
       throw new Error("Invalid call frame");
+    }
+    if (frame.point === "install:admit") {
+      return { type: "answer", id: frame.id, value: [] };
+    }
+    if (frame.point === "install:spec") {
+      return { type: "answer", id: frame.id, value: spec };
+    }
+    if (frame.point === "install:pack") {
+      return { type: "answer", id: frame.id, value: [scenario] };
     }
     if (frame.point === "hook:score.send") {
       return { type: "answer", id: frame.id, value: { allow: true } };

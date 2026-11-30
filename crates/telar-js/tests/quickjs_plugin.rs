@@ -6,7 +6,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
     use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
-    use telar_js::{JsError, JsPlugin, Limits, VerifiedModule};
+    use telar_js::{JsError, JsPlugin, Limits, ModuleSource, VerifiedModule, eval_config_module};
 
     const SIMPLE_MODULE: &str = r#"export const declare = { type: "declare", v: 1, name: "simple", capabilities: [], opens: [], fills: ["input:p.go"], wraps: [] };
 export function call(frame) { return { type: "answer", id: frame.id, value: { ok: true } }; }"#;
@@ -426,5 +426,53 @@ export function call() { return undefined; }"#,
             .unwrap_err(),
             JsError::InvalidReply { .. }
         ));
+    }
+
+    #[test]
+    fn eval_config_module_records_loaded_imports_and_respects_deadlines() {
+        let modules = vec![
+            ModuleSource {
+                path: String::from("telar.config.ts"),
+                source: String::from(
+                    r#"import { inst } from "github:acme/inst@v1";
+import { name } from "./project.ts";
+export default inst.config({ name });"#,
+                ),
+            },
+            ModuleSource {
+                path: String::from("github:acme/inst@v1"),
+                source: String::from("export const inst = { config: (c) => c };"),
+            },
+            ModuleSource {
+                path: String::from("./project.ts"),
+                source: String::from("export const name = 'demo';"),
+            },
+        ];
+        let evaluated =
+            eval_config_module("telar.config.ts", &modules, Limits::standard(), || false).unwrap();
+        assert_eq!(
+            evaluated.value.get("name").and_then(|v| v.as_str()),
+            Some("demo")
+        );
+        assert_eq!(
+            evaluated.loaded_imports,
+            vec![
+                String::from("github:acme/inst@v1"),
+                String::from("./project.ts")
+            ]
+        );
+
+        let hanging = vec![ModuleSource {
+            path: String::from("telar.config.ts"),
+            source: String::from("for (;;) {} export default {};"),
+        }];
+        let mut ticks: u32 = 0;
+        let timed_out =
+            eval_config_module("telar.config.ts", &hanging, Limits::standard(), move || {
+                ticks = ticks.saturating_add(1);
+                ticks > 1
+            })
+            .unwrap_err();
+        assert_eq!(timed_out, JsError::TimedOut);
     }
 }

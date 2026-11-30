@@ -1,14 +1,12 @@
-use super::home::files_for_dir;
-use std::collections::{BTreeMap, BTreeSet};
+use super::installation::evaluate_locked_config;
+use super::refusal::render_refusal;
+use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
 use telar_core::protocol::{ExactJson, InstallationSpec, StoredInstallationSpec};
-use telar_js::{Limits, ModuleSource, eval_config_module};
-use telar_powers::files::FilesPower;
 use telar_scenario::loader::LiveInput;
 use telar_std::host::{BbProjection, ClaudeCodeRunner, SeatRunnerKind};
 
-pub(super) const CONFIG_FILE: &str = "telar.config.ts";
 const DEFAULT_POLL_MS: u64 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,83 +63,13 @@ pub(super) struct HostConfig {
 
 pub(super) fn load_config_from_cwd() -> Result<HostConfig, String> {
     let cwd = env::current_dir().map_err(|e| format!("CONFIG_ERROR: cannot read cwd: {e}"))?;
-    let files = files_for_dir(&cwd)?;
-    let modules = collect_config_modules(&files)?;
-    let raw = eval_config_module(CONFIG_FILE, &modules, Limits::standard())
-        .map_err(|e| format!("INVALID_CONFIG: {CONFIG_FILE}: {e}"))?;
-    parse_host_config(&raw, cwd)
+    let evaluated = evaluate_locked_config().map_err(|err| render_refusal(&err))?;
+    parse_host_config(&evaluated.value, cwd)
 }
 
 pub(super) fn load_installation_name_from_cwd() -> Result<String, String> {
-    let cwd = env::current_dir().map_err(|e| format!("CONFIG_ERROR: cannot read cwd: {e}"))?;
-    let files = files_for_dir(&cwd)?;
-    let modules = collect_config_modules(&files)?;
-    let raw = eval_config_module(CONFIG_FILE, &modules, Limits::standard())
-        .map_err(|e| format!("INVALID_CONFIG: {CONFIG_FILE}: {e}"))?;
-    req_str(&raw, "name")
-}
-
-fn collect_config_modules(files: &FilesPower) -> Result<Vec<ModuleSource>, String> {
-    let mut visited = BTreeSet::new();
-    let mut queue = vec![String::from(CONFIG_FILE)];
-    let mut out = Vec::new();
-    while let Some(rel) = queue.pop() {
-        if !visited.insert(rel.clone()) {
-            continue;
-        }
-        let source = files
-            .read_to_string(&rel)
-            .map_err(|e| format!("CONFIG_NOT_FOUND: {rel}: {e}"))?;
-        for spec in extract_relative_imports(&source) {
-            if let Some(target) = resolve_rel(&rel, &spec) {
-                queue.push(target);
-            }
-        }
-        out.push(ModuleSource { path: rel, source });
-    }
-    Ok(out)
-}
-
-fn extract_relative_imports(source: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with("import ") && !trimmed.starts_with("export ") {
-            continue;
-        }
-        if let Some((_, after)) = trimmed.split_once(" from ")
-            && let Some(spec) = extract_quoted(after.trim())
-            && (spec.starts_with("./") || spec.starts_with("../"))
-        {
-            found.push(spec);
-        }
-    }
-    found
-}
-
-fn extract_quoted(text: &str) -> Option<String> {
-    let quote = text.chars().next()?;
-    if quote != '"' && quote != '\'' {
-        return None;
-    }
-    let rest = text.get(1..)?;
-    let (inner, _) = rest.split_once(quote)?;
-    Some(inner.to_owned())
-}
-
-fn resolve_rel(base: &str, spec: &str) -> Option<String> {
-    let mut parts: Vec<&str> = base.split('/').collect();
-    parts.pop();
-    for seg in spec.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            other => parts.push(other),
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
+    let evaluated = evaluate_locked_config().map_err(|err| render_refusal(&err))?;
+    req_str(&evaluated.value, "name")
 }
 
 fn parse_host_config(raw: &ExactJson, checkout_dir: PathBuf) -> Result<HostConfig, String> {

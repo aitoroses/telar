@@ -170,8 +170,17 @@ export const workSpec = {
 };
 "#;
 
-    fn write_installation_module(dir: &Path) {
-        fs::write(dir.join("installation.js"), INSTALL_JS).unwrap();
+    fn write_locked_installation(world: &FakeWorld, body: &str) {
+        fs::write(world.config_dir.join("installation.js"), body).unwrap();
+        world
+            .telar()
+            .args(["init", "./installation.js"])
+            .assert()
+            .code(0);
+    }
+
+    fn write_installation_module(world: &FakeWorld) {
+        write_locked_installation(world, INSTALL_JS);
     }
 
     fn write_fake_bb(world: &FakeWorld) -> PathBuf {
@@ -238,7 +247,7 @@ export const workSpec = {
     }
 
     fn write_bb_config(world: &FakeWorld, bb_bin: &Path, check_bin: &Path) {
-        write_installation_module(&world.config_dir);
+        write_installation_module(world);
         let cfg = format!(
             r#"import {{ workSpec }} from "./installation.js";
 
@@ -392,7 +401,7 @@ export default {{
     }
 
     fn write_claude_setup(world: &FakeWorld) {
-        write_installation_module(&world.config_dir);
+        write_installation_module(world);
         let telar_bin = PathBuf::from(env!("CARGO_BIN_EXE_telar"));
         let fake_claude = world.root.join("fake-claude");
         let script = format!(
@@ -527,7 +536,7 @@ export const ackSpec = {
 "#;
 
     fn write_ack_setup(world: &FakeWorld, bb_bin: &Path) {
-        fs::write(world.config_dir.join("installation.js"), ACK_INSTALL_JS).unwrap();
+        write_locked_installation(world, ACK_INSTALL_JS);
         let cfg = format!(
             r#"import {{ ackSpec }} from "./installation.js";
 
@@ -720,7 +729,7 @@ export const gatedSpec = {
                 GATED_INSTALL_JS.replace(r#"fills: ["hook:gated.send"]"#, "fills: []")
             }
         };
-        fs::write(world.config_dir.join("installation.js"), js).unwrap();
+        write_locked_installation(world, &js);
         let cfg = format!(
             r#"import {{ gatedSpec }} from "./installation.js";
 

@@ -1,0 +1,456 @@
+use super::config_imports::{ImportRef, exports_declare, parse_imports};
+use super::installation::{
+    CONFIG, LOCK, candidate_lock, plugin_factory, prepare_module, read_module, verify_source,
+};
+use super::js_transport::JsTransport;
+use super::refusal::{cli_refusal, render_refusal};
+use super::release::GitHubRelease;
+use super::typescript::{TS_CONFIG, check_types, strip_types};
+use super::{Streams, default_evaluators, default_validators, grant_for_path, normalize_lexical};
+use core::str;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{self, Write};
+use std::path::Path;
+use telar_core::protocol::{
+    InstallationSpec, Namespace, StoredInstallationSpec, parse_exact_json, sha256_hex,
+};
+use telar_js::{Limits, ModuleSource, VerifiedModule, eval_config_module};
+use telar_powers::files::{FilesError, FilesPower};
+use telar_powers::process::{CallDeadline, ExitCode};
+use telar_scenario::loader::load_scenario_from_str;
+use telar_scenario::plugin::{PluginSet, PluginTransport, StdioFrame};
+use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
+
+const TS_CONFIG_PATH: &str = "tsconfig.json";
+
+pub(super) struct CheckedInstallation {
+    pub name: Namespace,
+    pub spec: InstallationSpec,
+    pub scenario_count: usize,
+}
+
+struct CollectedModule {
+    bytes: Vec<u8>,
+    text: String,
+    runtime: bool,
+}
+
+struct EvaluatedCheck {
+    config: Value,
+    loaded_imports: Vec<String>,
+}
+
+pub(super) fn cmd_init(
+    source: &str,
+    streams: &mut Streams<'_, impl Write, impl Write>,
+) -> io::Result<ExitCode> {
+    match init(source) {
+        Ok(()) => {
+            writeln!(streams.out, "INITIALIZED {CONFIG}")?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(error) => refuse(
+            streams.err,
+            "INIT_FAILED",
+            &error,
+            "Check the installation path and working directory.",
+        ),
+    }
+}
+
+pub(super) fn cmd_check_config(
+    streams: &mut Streams<'_, impl Write, impl Write>,
+) -> io::Result<ExitCode> {
+    match check_config() {
+        Ok(checked) => {
+            writeln!(
+                streams.out,
+                "CHECKED {} ({} scenarios, replay ok, cases {})",
+                checked.name,
+                checked.scenario_count,
+                checked.spec.version().cases_hash()
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(error) => refuse(
+            streams.err,
+            "CHECK_FAILED",
+            &error,
+            "Fix the configuration or the installation and run telar check.",
+        ),
+    }
+}
+
+pub(super) fn refuse(
+    err: &mut impl Write,
+    code: &'static str,
+    message: &str,
+    fix: &'static str,
+) -> io::Result<ExitCode> {
+    writeln!(err, "{}", render_refusal(&cli_refusal(code, message, fix)))?;
+    Ok(ExitCode::from(1))
+}
+
+fn init(source: &str) -> Result<(), String> {
+    let (files, path) = grant_for_path(CONFIG)?;
+    match files.read_to_string(&path) {
+        Err(FilesError::NotFound { .. }) => {}
+        Ok(_) => return Err(format!("{CONFIG} already exists")),
+        Err(err) => return Err(err.to_string()),
+    }
+    let bytes = read_module(source)?;
+    let module = prepare_module(source, verify_source(source, &bytes)?)?;
+    let lock = candidate_lock([(source, bytes.as_slice())])?;
+    let (namespace, _) = plugin_factory(source, module)?;
+    let exported = namespace.as_str();
+    let specifier = serde_json::to_string(source).map_err(|err| err.to_string())?;
+    let config = format!(
+        "import {{ {exported} as installation }} from {specifier};\n\nexport default installation.config({{ name: \"{exported}\" }});\n"
+    );
+    let ts_config = if let Some(release) = GitHubRelease::parse(source)? {
+        let (_, decl_path) = release.declarations()?;
+        add_types_paths(&[(source.to_owned(), decl_path.display().to_string())])?
+    } else {
+        TS_CONFIG.to_owned()
+    };
+    write_if_same(&files, TS_CONFIG_PATH, &ts_config)?;
+    write_if_same(&files, LOCK, &lock)?;
+    write_if_same(&files, &path, &config)
+}
+
+fn write_if_same(files: &FilesPower, path: &str, text: &str) -> Result<(), String> {
+    let created = files
+        .write_new_string(path, text)
+        .map_err(|err| err.to_string())?;
+    if created || files.read_to_string(path).map_err(|err| err.to_string())? == text {
+        Ok(())
+    } else {
+        Err(format!("{path} already exists with different contents"))
+    }
+}
+
+pub(super) fn check_config() -> Result<CheckedInstallation, String> {
+    let (files, path) = grant_for_path(CONFIG)?;
+    let text = files
+        .read_to_string(&path)
+        .map_err(|err| format!("{CONFIG}: {err}"))?;
+    let collected = collect_modules(&text)?;
+    check_config_types(&text, &collected)?;
+    let evaluated = evaluate_for_check(&text, &collected)?;
+    let mut lock_entries = Vec::with_capacity(evaluated.loaded_imports.len());
+    for source in &evaluated.loaded_imports {
+        let module = collected
+            .get(source)
+            .ok_or_else(|| format!("CONFIG_EVALUATION: unknown loaded module {source:?}"))?;
+        lock_entries.push((source.as_str(), module.bytes.as_slice()));
+    }
+    let lock = candidate_lock(lock_entries)?;
+    let (source, module) = select_installation(&evaluated.loaded_imports, &collected)?;
+    let checked = verify_installation(&source, module, &evaluated.config)?;
+    files
+        .replace_string(LOCK, &lock)
+        .map_err(|err| err.to_string())?;
+    Ok(checked)
+}
+
+fn collect_modules(config: &str) -> Result<BTreeMap<String, CollectedModule>, String> {
+    let mut modules: BTreeMap<String, CollectedModule> = BTreeMap::new();
+    let mut visited = BTreeSet::from([String::from(CONFIG)]);
+    let mut queue = VecDeque::new();
+    for item in parse_imports(CONFIG, config)? {
+        queue.push_back(item);
+    }
+    while let Some(item) = queue.pop_front() {
+        if let Some(existing) = modules.get_mut(&item.source) {
+            existing.runtime |= item.runtime;
+            continue;
+        }
+        if !visited.insert(item.source.clone()) {
+            continue;
+        }
+        let bytes = read_module(&item.source)?;
+        let text = str::from_utf8(&bytes)
+            .map_err(|err| format!("{}: {err}", item.source))?
+            .to_owned();
+        if !item.source.starts_with("github:") {
+            for child in parse_imports(&item.source, &text)? {
+                queue.push_back(ImportRef {
+                    source: child.source,
+                    runtime: item.runtime && child.runtime,
+                });
+            }
+        }
+        modules.insert(
+            item.source,
+            CollectedModule {
+                bytes,
+                text,
+                runtime: item.runtime,
+            },
+        );
+    }
+    Ok(modules)
+}
+
+fn evaluate_for_check(
+    text: &str,
+    collected: &BTreeMap<String, CollectedModule>,
+) -> Result<EvaluatedCheck, String> {
+    let compiled = strip_types(CONFIG, text)?;
+    let mut sources = vec![ModuleSource {
+        path: CONFIG.to_owned(),
+        source: compiled,
+    }];
+    for (source, module) in collected {
+        if !module.runtime {
+            continue;
+        }
+        let verified = verify_source(source, &module.bytes)?;
+        let prepared = prepare_module(source, verified)?;
+        sources.push(ModuleSource {
+            path: source.clone(),
+            source: prepared.source().to_owned(),
+        });
+    }
+    let deadline = CallDeadline::default_call();
+    let evaluated = eval_config_module(CONFIG, &sources, Limits::standard(), move || {
+        deadline.is_expired()
+    })
+    .map_err(|err| format!("CONFIG_EVALUATION: {err}"))?;
+    let config: Value =
+        serde_json::from_str(&evaluated.value.to_json_string()).map_err(|err| err.to_string())?;
+    Ok(EvaluatedCheck {
+        config,
+        loaded_imports: evaluated.loaded_imports,
+    })
+}
+
+fn select_installation(
+    loaded_imports: &[String],
+    collected: &BTreeMap<String, CollectedModule>,
+) -> Result<(String, VerifiedModule), String> {
+    let mut found = Vec::new();
+    for source in loaded_imports {
+        let Some(module) = collected.get(source) else {
+            continue;
+        };
+        if exports_declare(&module.text) {
+            let prepared = prepare_module(source, verify_source(source, &module.bytes)?)?;
+            found.push((source.clone(), prepared));
+        }
+    }
+    let mut iter = found.into_iter();
+    let Some(first) = iter.next() else {
+        return Err(String::from(
+            "import the installation and use its config function in the default export",
+        ));
+    };
+    if iter.next().is_some() {
+        return Err(String::from(
+            "configuration imports more than one installation",
+        ));
+    }
+    Ok(first)
+}
+
+fn verify_installation(
+    source: &str,
+    module: VerifiedModule,
+    config: &Value,
+) -> Result<CheckedInstallation, String> {
+    let name = config_name(config)?;
+    let mut transport =
+        JsTransport::open(&module, CallDeadline::default_call()).map_err(|err| err.to_string())?;
+    admit_configuration(&mut transport, config)?;
+    let raw_spec = installation_call(&mut transport, "install:spec", config)?;
+    let spec = admit_spec(&raw_spec)?;
+    let pack = installation_call(&mut transport, "install:pack", config)?;
+    let plugins = configured_plugins(source, module)?;
+    let scenario_count = run_pack(&raw_spec, config, pack, &plugins)?;
+    Ok(CheckedInstallation {
+        name,
+        spec,
+        scenario_count,
+    })
+}
+
+fn check_config_types(
+    text: &str,
+    collected: &BTreeMap<String, CollectedModule>,
+) -> Result<(), String> {
+    let mut files = vec![(String::from("/team/telar.config.ts"), text.to_owned())];
+    let mut path_mappings = Vec::new();
+    for (source, module) in collected {
+        if let Some(release) = GitHubRelease::parse(source)? {
+            let (types, _) = release.declarations()?;
+            let decl_path = format!("/team/.telar-types/{}.d.mts", sha256_hex(source));
+            files.push((decl_path.clone(), types));
+            path_mappings.push((source.clone(), decl_path));
+        } else {
+            add_local_types(&mut files, source, &module.text)?;
+        }
+    }
+    let ts_config = if path_mappings.is_empty() {
+        TS_CONFIG.to_owned()
+    } else {
+        add_types_paths(&path_mappings)?
+    };
+    check_types(files, ts_config)
+}
+
+fn virtual_path(path: &str) -> String {
+    normalize_lexical(&Path::new("/team").join(path))
+        .display()
+        .to_string()
+}
+
+fn add_types_paths(mappings: &[(String, String)]) -> Result<String, String> {
+    let mut options: Value = serde_json::from_str(TS_CONFIG).map_err(|err| err.to_string())?;
+    let compiler = options
+        .get_mut("compilerOptions")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| String::from("missing compiler options"))?;
+    let mut paths = Map::new();
+    for (source, target) in mappings {
+        paths.insert(source.clone(), json!([target]));
+    }
+    compiler.insert(String::from("paths"), Value::Object(paths));
+    serde_json::to_string_pretty(&options).map_err(|err| err.to_string())
+}
+
+fn add_local_types(
+    files: &mut Vec<(String, String)>,
+    source: &str,
+    module_text: &str,
+) -> Result<(), String> {
+    files.push((virtual_path(source), module_text.to_owned()));
+    if let Some((stem, extension @ ("mjs" | "js"))) = source.rsplit_once('.') {
+        let extension = if extension == "mjs" { "d.mts" } else { "d.ts" };
+        let declarations = format!("{stem}.{extension}");
+        let (power, relative) = grant_for_path(&declarations)?;
+        match power.read_to_string(&relative) {
+            Ok(text) => {
+                files.push((virtual_path(&declarations), text));
+            }
+            Err(FilesError::NotFound { .. }) => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn config_name(config: &Value) -> Result<Namespace, String> {
+    config
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| String::from("configuration must have a string name"))
+        .and_then(|name| {
+            Namespace::new(name).map_err(|err| format!("invalid configuration name: {err}"))
+        })
+}
+
+#[derive(Debug, Deserialize)]
+struct AdmissionProblem {
+    path: String,
+    message: String,
+    fix: String,
+}
+
+fn admit_configuration(transport: &mut JsTransport, config: &Value) -> Result<(), String> {
+    let value = installation_call(transport, "install:admit", config)?;
+    let problems: Vec<AdmissionProblem> =
+        serde_json::from_value(value).map_err(|err| format!("install:admit: {err}"))?;
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(problems
+        .into_iter()
+        .map(|problem| format!("{}: {} ({})", problem.path, problem.message, problem.fix))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+fn installation_call(
+    transport: &mut JsTransport,
+    point: &str,
+    config: &Value,
+) -> Result<Value, String> {
+    let call = StdioFrame::Call {
+        id: point.to_owned(),
+        point: point.to_owned(),
+        args: Some(json!({ "config": config })),
+        wrap: None,
+    };
+    match transport
+        .exchange(&call, CallDeadline::default_call())
+        .map_err(|err| format!("{point}: {err}"))?
+    {
+        StdioFrame::Answer { id, value } if id == point => Ok(value),
+        StdioFrame::Error { id, code, message } if id == point => {
+            Err(format!("{point}: {code}: {message}"))
+        }
+        StdioFrame::Answer { .. }
+        | StdioFrame::Error { .. }
+        | StdioFrame::Call { .. }
+        | StdioFrame::Declare { .. } => {
+            Err(format!("{point}: expected an answer with the call id"))
+        }
+    }
+}
+
+fn admit_spec(spec: &Value) -> Result<InstallationSpec, String> {
+    let spec = parse_exact_json(&spec.to_string()).map_err(|err| err.to_string())?;
+    StoredInstallationSpec::from_exact(spec)
+        .admit()
+        .map_err(|problems| {
+            problems
+                .into_iter()
+                .map(|p| format!("{}: {}", p.path, p.message))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+}
+
+fn configured_plugins(source: &str, module: VerifiedModule) -> Result<PluginSet, String> {
+    let (namespace, factory) = plugin_factory(source, module)?;
+    let mut plugins = PluginSet::empty();
+    plugins.insert_module(namespace, factory);
+    Ok(plugins)
+}
+
+fn run_pack(
+    spec: &Value,
+    config: &Value,
+    pack: Value,
+    plugins: &PluginSet,
+) -> Result<usize, String> {
+    let Value::Array(scenarios) = pack else {
+        return Err(String::from("install:pack: expected an array of scenarios"));
+    };
+    let count = scenarios.len();
+    for scenario in scenarios {
+        let Value::Object(mut scenario) = scenario else {
+            return Err(String::from("install:pack: expected a scenario object"));
+        };
+        scenario.insert(String::from("spec"), spec.clone());
+        scenario.insert(String::from("config"), config.clone());
+        let loaded = load_scenario_from_str(&Value::Object(scenario).to_string(), None, "")
+            .map_err(|issues| {
+                issues
+                    .into_iter()
+                    .map(|issue| format!("{}: {}", issue.path, issue.message))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })?;
+        let options = RunOptions::in_memory(default_validators())
+            .with_evaluators(default_evaluators())
+            .with_plugins(Some(plugins));
+        let outcome = run_loaded_scenario(&loaded, options);
+        if !matches!(outcome, ScenarioOutcome::Passed { .. }) {
+            return Err(format!("{}: {outcome:?}", loaded.id));
+        }
+    }
+    Ok(count)
+}
