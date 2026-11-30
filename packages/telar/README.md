@@ -260,7 +260,7 @@ const spec = compile(
 
 ### 10. Installation points (`defineInstallation`)
 
-`defineInstallation` builds the module that `telar.config.ts` imports. telar calls it at four points, each with `{ config }`, where `config` is the configuration after the installation's `config` function:
+`defineInstallation` builds the module that `telar.config.ts` imports. Export the installation under its own name, quoted when the name has a hyphen: `export { desk as "acme-desk" };`. telar calls it at four points, each with `{ config }`, where `config` is the configuration after the installation's `config` function:
 
 | Point           | Field   | Called by                    | Answers                                                                                |
 | --------------- | ------- | ---------------------------- | -------------------------------------------------------------------------------------- |

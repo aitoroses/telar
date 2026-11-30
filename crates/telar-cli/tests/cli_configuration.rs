@@ -300,4 +300,44 @@ export default cfg;
                 .stdout(contains(format!("CHECKED {name} (1 scenarios, replay ok")));
         }
     }
+
+    #[test]
+    fn init_and_check_refuse_a_module_without_an_export_under_its_declared_name() {
+        let dir = scratch("init-export-missing").unwrap();
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let module = EMBED_INSTALL_TS.replace(r#"name: "demo""#, r#"name: "acme-desk""#);
+        fs::write(dir.join("installation.ts"), module).unwrap();
+        let assert_refusal = |stderr: &[u8]| {
+            let refusal: Value = serde_json::from_slice(stderr).unwrap();
+            assert_eq!(refusal["code"], "INSTALLATION_EXPORT_MISSING");
+            assert_eq!(
+                refusal["message"],
+                r#"./installation.ts declares installation "acme-desk" but exports nothing under that name"#
+            );
+            assert_eq!(
+                refusal["fix"],
+                r#"Export the installation under its own name: export { installation as "acme-desk" };"#
+            );
+        };
+
+        let mut init_cmd = telar(&dir);
+        init_cmd.env("XDG_CACHE_HOME", &cache);
+        let init = init_cmd
+            .args(["init", "./installation.ts"])
+            .assert()
+            .failure();
+        assert_refusal(&init.get_output().stderr);
+        assert!(!dir.join("telar.config.ts").exists());
+
+        fs::write(
+            dir.join("telar.config.ts"),
+            "import { demo as installation } from \"./installation.ts\";\n\nexport default installation.config({ name: \"acme-desk\" });\n",
+        )
+        .unwrap();
+        let mut check_cmd = telar(&dir);
+        check_cmd.env("XDG_CACHE_HOME", &cache);
+        let check = check_cmd.arg("check").assert().failure();
+        assert_refusal(&check.get_output().stderr);
+    }
 }

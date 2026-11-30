@@ -32,6 +32,7 @@ test:
     cargo test --doc --workspace --locked
     pnpm --dir packages/telar test
     examples/score/check.sh
+    scripts/outside.sh
 
 formal:
     #!/usr/bin/env bash
