@@ -68,9 +68,12 @@ export {
   type StandardSchemaResult,
 } from "./runner.js";
 export {
+  CaseStoryRow,
+  CasesRow,
   QueryError,
   decodeQueryRows,
   defineQuery,
+  type CasePhase,
   type Query,
   type QueryRowIssue,
   type QueryRowIssuePath,

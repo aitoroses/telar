@@ -1591,4 +1591,79 @@ export default {{
                 .contains(missing_bin.to_str().unwrap())
         );
     }
+
+    fn trail_fact_kinds(trail: &Path) -> Vec<String> {
+        let conn = rusqlite::Connection::open(trail).unwrap();
+        let mut stmt = conn.prepare("SELECT kind FROM facts ORDER BY seq").unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn idle_host_pass_writes_no_clock_advanced_and_replays_exact() {
+        let world = FakeWorld::new("host-quiet-clock-idle");
+        let bb_bin = write_fake_bb(&world);
+        write_installation_module(&world);
+        write_manual_config(
+            &world,
+            &bb_bin,
+            r#"{ kind: "open", protocol: "work", data: { title: "Quiet" } }"#,
+        );
+        drop(world.host_once());
+        let trail = world.xdg_data.join("telar/manual/trail.sqlite");
+        let after_first = trail_fact_kinds(&trail);
+        assert!(
+            !after_first.iter().any(|k| k == "clock-advanced"),
+            "{after_first:?}"
+        );
+        drop(world.host_once());
+        drop(world.host_once());
+        assert_eq!(trail_fact_kinds(&trail), after_first);
+        let replay = world.telar().arg("replay").assert().code(0);
+        assert!(String::from_utf8_lossy(&replay.get_output().stdout).contains("REPLAY_OK"));
+    }
+
+    #[test]
+    fn host_pass_advances_clock_only_when_a_deadline_is_due_and_replays_exact() {
+        let world = FakeWorld::new("host-quiet-clock-due");
+        let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/show");
+        let spec_json = fs::read_to_string(fixture_dir.join("show.spec.json")).unwrap();
+        let install_js = format!(
+            "export const declare = {{ type: \"declare\", v: 1, name: \"show-views\", fills: [], capabilities: [] }};\nexport const showSpec = {spec_json};\nexport const installation = {{ config: (c) => c }};\nexport {{ installation as \"show-views\" }};\nexport function call(req) {{\n  if (req.point === \"install:admit\") return {{ type: \"answer\", id: req.id, value: [] }};\n  if (req.point === \"install:spec\") return {{ type: \"answer\", id: req.id, value: showSpec }};\n  return {{ type: \"error\", id: req.id, code: \"UNKNOWN_POINT\", message: \"none\" }};\n}}\n"
+        );
+        write_locked_installation(&world, &install_js);
+        fs::write(
+            world.config_dir.join("telar.config.ts"),
+            "import { showSpec } from \"./installation.js\";\nexport default { name: \"show-views\", spec: showSpec, seating: { roles: { lead: { manual: true }, owner: { manual: true }, reader: { manual: true } } } };\n",
+        )
+        .unwrap();
+        let trail = world.xdg_data.join("telar/show-views/trail.sqlite");
+        fs::create_dir_all(trail.parent().unwrap()).unwrap();
+        fixture::write_trail(&fixture_dir.join("base.scenario.json"), &trail, &[]).unwrap();
+        assert_eq!(
+            trail_fact_kinds(&trail)
+                .iter()
+                .filter(|k| *k == "clock-advanced")
+                .count(),
+            0
+        );
+        assert_eq!(world.host_once()["nextDeadline"], Value::Null);
+        let after_due = trail_fact_kinds(&trail);
+        assert_eq!(
+            after_due.iter().filter(|k| *k == "clock-advanced").count(),
+            1,
+            "{after_due:?}"
+        );
+        assert_eq!(
+            after_due.iter().filter(|k| *k == "ack-missed").count(),
+            2,
+            "{after_due:?}"
+        );
+        drop(world.host_once());
+        assert_eq!(trail_fact_kinds(&trail), after_due);
+        let replay = world.telar().arg("replay").assert().code(0);
+        assert!(String::from_utf8_lossy(&replay.get_output().stdout).contains("REPLAY_OK"));
+    }
 }

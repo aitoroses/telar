@@ -1,0 +1,90 @@
+# How to declare and test a query
+
+This guide walks through declaring a named read-only query over `telar.trail/1`, proving its SQL on a trail a scenario produces with `telar test`, and running it against a live trail with `telar show <query>`. See [Queries](../reference/queries.md) and [Trail](../reference/trail.md) for the full contract.
+
+## 1. Define the row schema and SQL
+
+Declare each query with `defineQuery({ name, sql, row })` from `telar/spec`. Pass an Effect schema through `Schema.toStandardSchemaV1` so `telar` validates every returned row synchronously:
+
+```ts
+import * as Schema from "effect/Schema";
+import { scenario } from "telar/scenario";
+import { defineInstallation, defineQuery } from "telar/spec";
+
+const ClosedByProtocolRow = Schema.Struct({
+  protocol: Schema.NonEmptyString,
+  closed: Schema.Number,
+});
+
+export const closedByProtocol = defineQuery({
+  name: "closed-by-protocol",
+  sql: `
+    SELECT json_extract(o.payload, '$.protocol') AS protocol,
+           COUNT(*) AS closed
+    FROM facts c
+    JOIN facts o ON o.case_id = c.case_id AND o.kind = 'case-opened'
+    WHERE c.kind = 'case-closed'
+    GROUP BY protocol
+    ORDER BY protocol
+  `,
+  row: Schema.toStandardSchemaV1(ClosedByProtocolRow),
+});
+```
+
+Names must match `^[a-z][a-z0-9-]*$` and cannot reuse built-in std query names (`cases`, `case-story`). Queries run under `PRAGMA query_only = ON`, so write statements and multi-statement SQL are refused.
+
+## 2. Register the query and prove it on a scenario trail
+
+Register the query in `defineInstallation({ queries })` and add a `TrailProof` in `test` that runs `closedByProtocol.sql` on the trail produced by a scenario:
+
+```ts
+export const demo = defineInstallation({
+  name: "demo",
+  spec: buildSpec,
+  queries: [closedByProtocol],
+  test: (_cfg, spec) => [
+    {
+      scenario: scenario({
+        id: "demo/request-closed",
+        title: "closes one request",
+        stories: ["story-1"],
+        spec,
+        world: { clockStart: "2026-01-01T00:00:00Z" },
+      })
+        .open("$r", { protocol: request, data: { title: "Ship v1" } })
+        .bindSeat("$rev", { binding: "case", role: reviewer, case: "$r" })
+        .answer({ case: "$r", seat: "$rev", payload: { approved: true, note: "Ready" } })
+        .build(),
+      proofs: [
+        {
+          name: closedByProtocol.name,
+          sql: closedByProtocol.sql,
+          rows: [{ protocol: "request", closed: 1 }],
+        },
+      ],
+    },
+  ],
+});
+```
+
+## 3. Run the proof and query a live trail
+
+Verify the scenario and its SQL proof from the team's configuration directory:
+
+```sh
+telar test
+```
+
+`telar test` replays the scenario trail, runs each proof read-only on the resulting SQLite database, and fails if the returned rows differ.
+
+Against a live trail created by `telar host`, run the declared query (or the built-in `cases` and `case-story <id>` queries) without `TELAR_SEAT`:
+
+```sh
+telar show closed-by-protocol
+```
+
+```json
+{"query":"closed-by-protocol","rows":[{"closed":1,"protocol":"request"}]}
+```
+
+If a trail schema change or SQL typo produces a column that violates `ClosedByProtocolRow`, `telar show` fails with `QUERY_FAILED` (`ROW_DECODE_ERROR`) naming the row index and field path.
