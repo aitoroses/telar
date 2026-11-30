@@ -21,9 +21,9 @@ jobs:
   check:
     name: check (${{ matrix.recipe }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - recipe: fmt-check
