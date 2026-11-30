@@ -72,6 +72,7 @@ export {
   type WorldProcessRequest,
   type WorldProcessResult,
 } from "./powers.js";
+export { fakeRead, type FakeReadSeat, type Read, type ReadSeatsFilter } from "./read.js";
 export {
   SourceError,
   defineSource,

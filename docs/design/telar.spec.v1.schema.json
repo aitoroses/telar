@@ -1094,6 +1094,7 @@
         "files": { "type": "array", "items": { "$ref": "#/$defs/filesGrantDecl" } },
         "network": { "type": "array", "items": { "$ref": "#/$defs/networkGrantDecl" } },
         "clock": { "type": "boolean" },
+        "read": { "type": "boolean" },
         "git": { "$ref": "#/$defs/gitGrantDecl" }
       }
     },

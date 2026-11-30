@@ -191,6 +191,7 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), String> {
         return wake_initial_seat(ctx, &mut state);
     };
     let (runner_id, options) = (ctx.runner_id, ctx.options);
+    ctx.registry.read_as(&ctx.trail.engine, &seat.id)?;
     let polled = ctx.registry.poll(
         runner_id,
         &PollRequest {
@@ -200,6 +201,7 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), String> {
     )?;
     record_on_trail(ctx, &polled)?;
     if state.apply_poll(&polled) {
+        ctx.registry.read_as(&ctx.trail.engine, &seat.id)?;
         ctx.registry.end(
             runner_id,
             &EndRequest {
@@ -257,6 +259,7 @@ fn apply_pass_outcome(
                 runner_ref: Some(ref_id),
                 options: ctx.options,
             };
+            ctx.registry.read_as(&ctx.trail.engine, &ctx.seat.id)?;
             let report = ctx.registry.wake(ctx.runner_id, &req)?;
             record_on_trail(ctx, &report)?;
             record.thread.clone_from(&report.runner_ref);
@@ -296,6 +299,7 @@ fn wake_initial_seat(ctx: &mut SeatPassCtx<'_>, state: &mut SeatRunnerState) -> 
         runner_ref: None,
         options: ctx.options,
     };
+    ctx.registry.read_as(&ctx.trail.engine, &ctx.seat.id)?;
     let report = ctx.registry.wake(ctx.runner_id, &req)?;
     record_on_trail(ctx, &report)?;
     let ref_id = report.runner_ref.clone();

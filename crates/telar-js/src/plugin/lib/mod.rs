@@ -249,9 +249,16 @@ pub trait JsProcessBridge: Send + Sync {
 
 type SharedProcessBridge = Option<Arc<dyn JsProcessBridge>>;
 
+pub trait JsReadBridge: Send + Sync {
+    fn read(&self, request_json: &str) -> String;
+}
+
+type SharedReadBridge = Option<Arc<dyn JsReadBridge>>;
+
 pub struct JsHostPowers {
     pub allowed_capabilities: BTreeSet<String>,
     pub process_bridge: SharedProcessBridge,
+    pub read_bridge: SharedReadBridge,
 }
 
 impl fmt::Debug for JsHostPowers {
@@ -259,6 +266,7 @@ impl fmt::Debug for JsHostPowers {
         f.debug_struct("JsHostPowers")
             .field("allowed_capabilities", &self.allowed_capabilities)
             .field("has_process_bridge", &self.process_bridge.is_some())
+            .field("has_read_bridge", &self.read_bridge.is_some())
             .finish()
     }
 }
@@ -270,7 +278,7 @@ pub struct JsPlugin {
     startup_expired: AssertUnwindSafe<StartupCheck>,
     allowed_capabilities: BTreeSet<String>,
     process_bridge: AssertUnwindSafe<SharedProcessBridge>,
-    process_installed: bool,
+    read_bridge: AssertUnwindSafe<SharedReadBridge>,
 }
 
 impl fmt::Debug for JsPlugin {
@@ -361,6 +369,7 @@ impl JsPlugin {
         let host = JsHostPowers {
             allowed_capabilities: BTreeSet::new(),
             process_bridge: None,
+            read_bridge: None,
         };
         Self::load_with_host(module, modules, host, limits, startup_expired)
     }
@@ -411,7 +420,7 @@ impl JsPlugin {
             startup_expired: AssertUnwindSafe(startup_expired),
             allowed_capabilities: host.allowed_capabilities,
             process_bridge: AssertUnwindSafe(host.process_bridge),
-            process_installed: false,
+            read_bridge: AssertUnwindSafe(host.read_bridge),
         })
     }
 
@@ -429,12 +438,15 @@ impl JsPlugin {
         )?;
         let declared_caps = validate_declare_capabilities(&line, &self.allowed_capabilities)?;
         if declared_caps.contains("process")
-            && !self.process_installed
-            && let Some(bridge) = self.process_bridge.0.as_ref().map(Arc::clone)
+            && let Some(bridge) = self.process_bridge.0.take()
         {
             self.context
                 .with(|ctx| install_process_bridge(&ctx, bridge))?;
-            self.process_installed = true;
+        }
+        if declared_caps.contains("read")
+            && let Some(bridge) = self.read_bridge.0.take()
+        {
+            self.context.with(|ctx| install_read_bridge(&ctx, bridge))?;
         }
         Ok(line)
     }
@@ -529,6 +541,18 @@ fn install_process_bridge(ctx: &Ctx<'_>, bridge: Arc<dyn JsProcessBridge>) -> Re
     .map_err(map_caught)?;
     ctx.globals()
         .set("__telar_process", func)
+        .catch(ctx)
+        .map_err(map_caught)
+}
+
+fn install_read_bridge(ctx: &Ctx<'_>, bridge: Arc<dyn JsReadBridge>) -> Result<(), JsError> {
+    let func = Function::new(ctx.clone(), move |payload: String| -> String {
+        bridge.read(&payload)
+    })
+    .catch(ctx)
+    .map_err(map_caught)?;
+    ctx.globals()
+        .set("__telar_read", func)
         .catch(ctx)
         .map_err(map_caught)
 }
