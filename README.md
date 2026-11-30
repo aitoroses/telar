@@ -183,6 +183,7 @@ Every verb reads its context from `telar.config.ts`, the installation's home, an
 
 - [GLOSSARY.md](GLOSSARY.md) — core concepts and vocabulary
 - [docs/what-you-can-build.md](docs/what-you-can-build.md) — patterns built on the three needs
+- [docs/reference/observers.md](docs/reference/observers.md) — standard observers, evidence shape, and readings vocabulary
 - [docs/structure.md](docs/structure.md) — structural rules (A1–A7)
 - [docs/adr/](docs/adr/) — architecture decision records
 - [packages/telar/README.md](packages/telar/README.md) — `telar/spec`, `telar/std` and `telar/scenario` authoring API
