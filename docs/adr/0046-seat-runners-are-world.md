@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. 2026-11-30, from the User's decisions on seat runners and readings storage, amending [ADR 0007](0007-the-core-fixes-each-interfaces-shape-and-the-installation-fills-it.md) and following [ADR 0013](0013-plugins-get-the-four-powers-only-through-grants.md).
+Amended. 2026-11-30, from the User's decisions on seat runners and readings storage, amending [ADR 0007](0007-the-core-fixes-each-interfaces-shape-and-the-installation-fills-it.md) and following [ADR 0013](0013-plugins-get-the-four-powers-only-through-grants.md).
 
 ## Context
 
@@ -61,3 +61,7 @@ Every seam where `telar` meets the world follows one pattern:
 - Teams configure runners by id and typed options in `telar.config.ts`, admitted before `telar host` runs.
 - `telar` stays tool-agnostic beyond its standard defaults; non-standard adapters live in installations under explicit process grants.
 - Every runner produces the same `Report` shape, so downstream trail recording of holder and readings is built once.
+
+## Amended
+
+[ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) adds `identity: { env, value }` to the runner's report, so a command inside a runner's thread finds its seat.
