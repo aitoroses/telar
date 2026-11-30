@@ -3,8 +3,10 @@ mod http;
 use core::time::Duration;
 use telar_core::world::{AllowedOrigin, Grant, GrantError, HttpMethod, NetworkScheme, PowerKind};
 use thiserror::Error;
+use ureq::http::Response as UreqResponse;
 
 pub const DEFAULT_NETWORK_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_HTTPS_BODY_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum NetworkError {
@@ -17,10 +19,6 @@ pub enum NetworkError {
     },
     #[error("invalid network request: {message}")]
     InvalidRequest { message: String },
-    #[error(
-        "HTTPS over direct TCP is not supported for {authority}; use an HTTP origin or gh transport"
-    )]
-    TlsUnsupported { authority: String },
     #[error("failed to resolve or connect to {authority}: {message}")]
     Connect { authority: String, message: String },
     #[error("network I/O error: {message}")]
@@ -193,6 +191,31 @@ impl NetworkPower {
         }
     }
 
+    pub fn get_text(&self, url: &str) -> Result<String, String> {
+        let (authority, path) = parse_https_url(url)?;
+        let permitted = self
+            .allowed_origins
+            .iter()
+            .any(|origin| origin.matches(NetworkScheme::Https, authority, HttpMethod::Get, path));
+        if !permitted {
+            return Err(format!("network access is not granted for {url}"));
+        }
+        let agent = ureq::Agent::config_builder()
+            .https_only(true)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build()
+            .new_agent();
+        agent
+            .get(url)
+            .call()
+            .map_err(|err| err.to_string())?
+            .body_mut()
+            .with_config()
+            .limit(16 * 1024 * 1024)
+            .read_to_string()
+            .map_err(|err| err.to_string())
+    }
+
     #[must_use]
     pub const fn grant(&self) -> &Grant {
         &self.grant
@@ -217,13 +240,111 @@ impl NetworkPower {
                 path: req.path.clone(),
             });
         }
-        if req.scheme == NetworkScheme::Https {
-            return Err(NetworkError::TlsUnsupported {
-                authority: req.authority.clone(),
-            });
+        match req.scheme {
+            NetworkScheme::Http => http::send_http(req),
+            NetworkScheme::Https => send_https(req),
         }
-        http::send_http(req)
     }
+}
+
+fn parse_https_url(url: &str) -> Result<(&str, &str), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("expected https URL, got {url:?}"))?;
+    let (authority, path) = rest.find('/').map_or((rest, "/"), |idx| rest.split_at(idx));
+    if authority.is_empty() {
+        return Err(format!("missing authority in URL {url:?}"));
+    }
+    Ok((authority, path))
+}
+
+fn send_https(req: &HttpRequest) -> Result<HttpResponse, NetworkError> {
+    let url = format!("https://{}{}", req.authority, req.path);
+    let agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .http_status_as_error(false)
+        .timeout_global(Some(req.timeout))
+        .build()
+        .new_agent();
+    let mut response = dispatch_ureq(&agent, req, &url)?;
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|val| (k.as_str().to_owned(), val.to_owned()))
+        })
+        .collect();
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_HTTPS_BODY_BYTES)
+        .read_to_string()
+        .map_err(|err| NetworkError::Io {
+            message: err.to_string(),
+        })?;
+    Ok(HttpResponse::new(status, headers, body))
+}
+
+fn dispatch_ureq(
+    agent: &ureq::Agent,
+    req: &HttpRequest,
+    url: &str,
+) -> Result<UreqResponse<ureq::Body>, NetworkError> {
+    let map_err = |err: ureq::Error| NetworkError::Connect {
+        authority: req.authority.clone(),
+        message: err.to_string(),
+    };
+    match req.method {
+        HttpMethod::Get => {
+            let mut builder = agent.get(url);
+            for (name, value) in &req.headers {
+                builder = builder.header(name.as_str(), value.as_str());
+            }
+            builder.call().map_err(map_err)
+        }
+        HttpMethod::Head => {
+            let mut builder = agent.head(url);
+            for (name, value) in &req.headers {
+                builder = builder.header(name.as_str(), value.as_str());
+            }
+            builder.call().map_err(map_err)
+        }
+        HttpMethod::Delete => {
+            let mut builder = agent.delete(url);
+            for (name, value) in &req.headers {
+                builder = builder.header(name.as_str(), value.as_str());
+            }
+            builder.call().map_err(map_err)
+        }
+        HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch => {
+            dispatch_ureq_with_body(agent, req, url)
+        }
+    }
+}
+
+fn dispatch_ureq_with_body(
+    agent: &ureq::Agent,
+    req: &HttpRequest,
+    url: &str,
+) -> Result<UreqResponse<ureq::Body>, NetworkError> {
+    let mut builder = match req.method {
+        HttpMethod::Put => agent.put(url),
+        HttpMethod::Patch => agent.patch(url),
+        HttpMethod::Post | HttpMethod::Get | HttpMethod::Head | HttpMethod::Delete => {
+            agent.post(url)
+        }
+    };
+    for (name, value) in &req.headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    let body = req.body.as_deref().unwrap_or("");
+    builder.send(body).map_err(|err| NetworkError::Connect {
+        authority: req.authority.clone(),
+        message: err.to_string(),
+    })
 }
 
 fn validate_request(req: &HttpRequest) -> Result<(), NetworkError> {

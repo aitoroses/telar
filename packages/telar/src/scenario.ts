@@ -78,4 +78,4 @@ export {
   type WorldEventInput,
   type WorldExpect,
 } from "./scenario/types.js";
-export { isIsoUtcTimestamp, stepById, stepIdOf, validateScenario } from "./scenario/validate.js";
+export { stepById, stepIdOf } from "./scenario/validate.js";

@@ -1,7 +1,9 @@
 use super::installation::{load_installation, load_installation_in};
+use super::refusal::cli_refusal;
 use core::mem;
 use std::collections::BTreeMap;
 use std::path::Path;
+use telar_core::case::Refusal;
 use telar_core::protocol::Namespace;
 use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
 use telar_powers::process::ProcessPower;
@@ -83,18 +85,19 @@ impl PluginArgParser {
     }
 }
 
-pub(super) fn load_plugins(specs: &[PluginSpec]) -> Result<Option<PluginSet>, String> {
+pub(super) fn load_plugins(specs: &[PluginSpec]) -> Result<Option<PluginSet>, Refusal> {
     load_plugins_from(specs, InstallationSource::Cwd)
 }
 
 pub(super) fn load_plugins_from(
     specs: &[PluginSpec],
     source: InstallationSource<'_>,
-) -> Result<Option<PluginSet>, String> {
+) -> Result<Option<PluginSet>, Refusal> {
     let mut plugins = if specs.is_empty() {
         PluginSet::empty()
     } else {
-        stdio_plugins(specs)?
+        stdio_plugins(specs)
+            .map_err(|err| cli_refusal("PLUGIN_SETUP", err, "Check the stdio plugin command."))?
     };
     let loaded = match source {
         InstallationSource::Cwd => load_installation()?,
@@ -103,8 +106,10 @@ pub(super) fn load_plugins_from(
     };
     if let Some((namespace, factory)) = loaded {
         if plugins.contains_namespace(&namespace) {
-            return Err(format!(
-                "INSTALLATION_NAMESPACE: {namespace} is also configured by --plugin"
+            return Err(cli_refusal(
+                "INSTALLATION_NAMESPACE",
+                format!("{namespace} is also configured by --plugin"),
+                "Use one plugin for the namespace.",
             ));
         }
         plugins.insert_module(namespace, factory);

@@ -106,7 +106,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_crlf_injection_and_reports_https_tls_unsupported() {
+    fn rejects_crlf_injection_and_ungranted_get_text_origin() {
         let power = make_power("127.0.0.1:9999", vec![HttpMethod::Get], vec!["/"]);
         let bad_header =
             HttpRequest::new(NetworkScheme::Http, "127.0.0.1:9999", HttpMethod::Get, "/")
@@ -120,7 +120,7 @@ mod tests {
             NetworkScheme::Https,
             "api.github.com",
             vec![HttpMethod::Get],
-            vec!["/repos/".into()],
+            vec!["/repos/org/".into()],
         )
         .unwrap();
         let kind = PowerKind::Network {
@@ -128,15 +128,7 @@ mod tests {
         };
         let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
         let https_power = NetworkPower::from_grant(grant).unwrap();
-        let https_req = HttpRequest::new(
-            NetworkScheme::Https,
-            "api.github.com",
-            HttpMethod::Get,
-            "/repos/a/b",
-        );
-        assert!(matches!(
-            https_power.request(&https_req),
-            Err(NetworkError::TlsUnsupported { .. })
-        ));
+        let denied = https_power.get_text("https://api.github.com/repos/other/x");
+        assert!(denied.is_err());
     }
 }

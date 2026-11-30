@@ -1,0 +1,185 @@
+# telar
+
+`telar` is a single binary that runs typed protocols over a trail of facts. Teams write a `telar.config.ts`, installations write their protocols on `telar/spec`, and `telar` type-checks, locks, tests and hosts them with no Node, package manager or telar source required.
+
+## Quickstart
+
+Start in an empty directory with `telar` on your `PATH`.
+
+### 1. Define a minimal installation
+
+Save `installation.ts` with one protocol on `telar/spec` and one scenario on `telar/scenario`:
+
+<!-- telar-walk:file installation.ts -->
+```ts
+import { scenario } from "telar/scenario";
+import {
+  answer,
+  contract,
+  defineClass,
+  defineInstallation,
+  engine,
+  fields,
+  fromAnswer,
+  installation,
+  protocol,
+  role,
+  set,
+  step,
+  t,
+} from "telar/spec";
+
+const reviewer = role("reviewer", { view: "all" });
+const ops = defineClass("ops", { authorized: [reviewer] });
+const decision = contract("decision", {
+  approved: t.boolean(),
+  note: t.string({ nonEmpty: true }),
+});
+const requestData = fields({
+  title: t.string({ nonEmpty: true }),
+  note: engine(t.optional(t.string({ nonEmpty: true }))),
+});
+const request = protocol("request", {
+  data: requestData,
+  states: ["open", "done"],
+  start: "open",
+  final: ["done"],
+  steps: [
+    step("decide", {
+      from: "open",
+      to: "done",
+      needs: [answer(reviewer, decision)],
+      then: [set(requestData.note, fromAnswer("note"))],
+    }),
+  ],
+});
+
+export const demo = defineInstallation({
+  name: "demo",
+  spec: ({ name }) =>
+    installation({
+      name,
+      governedBy: ops,
+      roles: [reviewer],
+      classes: [ops],
+      root: request,
+      protocols: [request],
+      roster: { seating: {}, caps: {}, grants: {} },
+    }),
+  pack: (_cfg, spec) => [
+    scenario({
+      id: "demo/request-decided",
+      title: "reviewer decides a request",
+      stories: ["story-1"],
+      spec,
+      world: { clockStart: "2026-01-01T00:00:00Z" },
+    })
+      .open("$r", { protocol: request, data: { title: "Ship v1" } })
+      .bindSeat("$rev", { binding: "case", role: reviewer, case: "$r" })
+      .answer(
+        { case: "$r", seat: "$rev", payload: { approved: true, note: "Ready" } },
+        {
+          expect: {
+            states: { $r: "done" },
+            phases: { $r: "closed" },
+            data: { $r: { note: "Ready" } },
+          },
+        },
+      )
+      .build(),
+  ],
+});
+
+export const { declare, call } = demo;
+```
+
+### 2. Initialize the configuration
+
+<!-- telar-walk:run -->
+```sh
+telar init ./installation.ts
+```
+
+This writes three files:
+
+- `telar.config.ts` — your team's configuration importing the installation;
+- `telar.lock` — the sha256 lock of each imported module;
+- `tsconfig.json` — editor type paths pointing at `telar/spec`, `telar/std` and `telar/scenario` in telar's cache.
+
+### 3. Configure your team
+
+Edit `telar.config.ts` to name your installation:
+
+<!-- telar-walk:file telar.config.ts -->
+```ts
+import { demo as installation } from "./installation.ts";
+
+export default installation.config({ name: "my-team" });
+```
+
+### 4. Check the configuration
+
+<!-- telar-walk:run -->
+```sh
+telar check
+```
+
+`telar check` locks your imports, checks types with `tsrs`, admits the compiled spec, runs the installation's scenario pack on a fake world, and replays the trail:
+
+```text
+CHECKED my-team (1 scenarios, replay ok, cases <sha256>)
+```
+
+### 5. Run one host pass
+
+<!-- telar-walk:run -->
+```sh
+telar host --once
+```
+
+On the first run, `telar host` creates the installation's home under XDG (`config`, `data/trail.sqlite`, `state`), runs one pass, and prints the `telar.show/1` host view:
+
+```json
+{"awaitedChecks":[],"endedSeats":[],"format":"telar.show/1","nextDeadline":null,"openReceipts":[],"stuckSeats":[],"unreadSeats":[],"unseatedDebts":[],"view":"host"}
+```
+
+To read the host view again without running a pass:
+
+<!-- telar-walk:run -->
+```sh
+telar show
+```
+
+Set `TELAR_SEAT=<name>/<seat>` to view a seat's debts, cases and messages with `telar show`, read messages with `telar read <message>`, and submit answers with `telar answer <case> [file]`.
+
+## Using a published installation
+
+To adopt a published installation instead of a local file, pass its GitHub Release tag to `telar init`:
+
+```sh
+telar init github:<owner>/<repo>@<tag>
+telar check
+telar host
+```
+
+## Commands
+
+Every verb reads its context from `telar.config.ts`, the installation's home, and `TELAR_SEAT` ([ADR 0043](docs/adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md)):
+
+| Who | Command | Purpose |
+|---|---|---|
+| Team | `telar init <installation>` | Writes starting `telar.config.ts`, `telar.lock` and `tsconfig.json` |
+| Team, CI | `telar check` | Locks imports, checks types, admits the spec, runs scenarios and replays |
+| Operator | `telar host [--once]` | Creates the installation home and runs the host loop (or one pass) |
+| Seat, operator | `telar show` | Shows a seat's view (`TELAR_SEAT`) or the host view |
+| Seat | `telar read <message>` | Prints a message and records the read |
+| Seat | `telar answer <case> [file]` | Prints a draft (no file) or checks and submits an answer (`--dry-run` checks only) |
+
+## Further reading
+
+- [GLOSSARY.md](GLOSSARY.md) — core concepts and vocabulary
+- [docs/what-you-can-build.md](docs/what-you-can-build.md) — patterns built on the three needs
+- [docs/structure.md](docs/structure.md) — structural rules (A1–A7)
+- [docs/adr/](docs/adr/) — architecture decision records
+- [packages/telar/README.md](packages/telar/README.md) — `telar/spec`, `telar/std` and `telar/scenario` authoring API
+- [examples/score/README.md](examples/score/README.md) — bundled installation example

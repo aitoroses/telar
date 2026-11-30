@@ -1,0 +1,179 @@
+import { describe, expect, it } from "vitest";
+import { scenario } from "../src/scenario.js";
+import {
+  PluginCallError,
+  answer,
+  contract,
+  defineClass,
+  defineInstallation,
+  engine,
+  fields,
+  fromAnswer,
+  installation,
+  protocol,
+  role,
+  set,
+  step,
+  t,
+} from "../src/spec.js";
+
+const reviewer = role("reviewer", { view: "all" });
+const ops = defineClass("ops", { authorized: [reviewer] });
+const decision = contract("decision", {
+  approved: t.boolean(),
+  note: t.string({ nonEmpty: true }),
+});
+const requestData = fields({
+  title: t.string({ nonEmpty: true }),
+  note: engine(t.optional(t.string({ nonEmpty: true }))),
+});
+const request = protocol("request", {
+  data: requestData,
+  states: ["open", "done"],
+  start: "open",
+  final: ["done"],
+  steps: [
+    step("decide", {
+      from: "open",
+      to: "done",
+      needs: [answer(reviewer, decision)],
+      then: [set(requestData.note, fromAnswer("note"))],
+    }),
+  ],
+});
+
+describe("defineInstallation", () => {
+  it("produces declare, config, and call without rebuilding spec twice", () => {
+    let specBuilds = 0;
+    const demo = defineInstallation({
+      name: "demo",
+      config: (settings: { readonly name: string; readonly label?: string }) => ({
+        name: settings.name,
+        label: settings.label ?? "default",
+      }),
+      admit: (cfg) =>
+        cfg.label === "forbidden"
+          ? [{ path: "label", message: "forbidden label", fix: "pick another label" }]
+          : [],
+      spec: ({ name }) => {
+        specBuilds += 1;
+        return installation({
+          name,
+          governedBy: ops,
+          roles: [reviewer],
+          classes: [ops],
+          root: request,
+          protocols: [request],
+          roster: { seating: {}, caps: {}, grants: {} },
+        });
+      },
+      pack: (_cfg, spec) => [
+        scenario({
+          id: "demo/ok",
+          title: "request decided",
+          stories: ["story-1"],
+          spec,
+          world: { clockStart: "2026-01-01T00:00:00Z" },
+        })
+          .open("$r", { protocol: request, data: { title: "Ship" } })
+          .bindSeat("$rev", { binding: "case", role: reviewer, case: "$r" })
+          .answer({ case: "$r", seat: "$rev", payload: { approved: true, note: "Go" } })
+          .build(),
+      ],
+      fills: {
+        "check:demo.ok": (args) => {
+          if (typeof args !== "object" || args === null || !("ok" in args)) {
+            throw new PluginCallError("INVALID_INPUT", "missing ok flag");
+          }
+          return { holds: args.ok === true };
+        },
+      },
+    });
+
+    expect(demo.declare).toEqual({
+      type: "declare",
+      v: 1,
+      name: "demo",
+      capabilities: [],
+      opens: [],
+      fills: ["check:demo.ok"],
+      wraps: [],
+    });
+
+    const cfg = demo.config({ name: "my-team" });
+    expect(cfg.name).toBe("my-team");
+    expect(cfg.label).toBe("default");
+    expect(cfg.spec.format).toBe("telar.spec/1");
+    expect(specBuilds).toBe(1);
+
+    expect(
+      demo.call({ type: "call", id: "1", point: "install:admit", args: { config: cfg } }),
+    ).toEqual({
+      type: "answer",
+      id: "1",
+      value: [],
+    });
+    expect(
+      demo.call({
+        type: "call",
+        id: "2",
+        point: "install:admit",
+        args: { config: { name: "my-team", label: "forbidden" } },
+      }),
+    ).toEqual({
+      type: "answer",
+      id: "2",
+      value: [{ path: "label", message: "forbidden label", fix: "pick another label" }],
+    });
+
+    const specReply = demo.call({
+      type: "call",
+      id: "3",
+      point: "install:spec",
+      args: { config: cfg },
+    });
+    expect(specReply).toEqual({ type: "answer", id: "3", value: cfg.spec });
+    expect(specBuilds).toBe(1);
+
+    const packReply = demo.call({
+      type: "call",
+      id: "4",
+      point: "install:pack",
+      args: { config: cfg },
+    });
+    expect(packReply.type).toBe("answer");
+    expect(specBuilds).toBe(1);
+
+    expect(
+      demo.call({ type: "call", id: "5", point: "check:demo.ok", args: { ok: true } }),
+    ).toEqual({
+      type: "answer",
+      id: "5",
+      value: { holds: true },
+    });
+    expect(demo.call({ type: "call", id: "6", point: "check:demo.ok", args: {} })).toEqual({
+      type: "error",
+      id: "6",
+      code: "INVALID_INPUT",
+      message: "missing ok flag",
+    });
+    expect(demo.call({ type: "call", id: "7", point: "check:demo.missing", args: {} })).toEqual({
+      type: "error",
+      id: "7",
+      code: "UNKNOWN_POINT",
+      message: "Unsupported extension point check:demo.missing",
+    });
+    expect(demo.call({ type: "call", id: "8", point: "check:demo.ok", wrap: true })).toEqual({
+      type: "error",
+      id: "8",
+      code: "UNSUPPORTED_WRAP",
+      message: "wrap calls are not supported",
+    });
+    expect(demo.call({ type: "ping", id: "9" })).toEqual({
+      type: "error",
+      id: "9",
+      code: "UNEXPECTED_FRAME",
+      message: "Expected call frame, got ping",
+    });
+  });
+});

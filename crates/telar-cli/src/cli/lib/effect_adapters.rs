@@ -111,7 +111,6 @@ impl HttpExecutor for GrantedHttpExecutor {
                 detail: err.to_string(),
             },
             NetworkError::InvalidRequest { .. }
-            | NetworkError::TlsUnsupported { .. }
             | NetworkError::Connect { .. }
             | NetworkError::Io { .. }
             | NetworkError::InvalidResponse { .. }

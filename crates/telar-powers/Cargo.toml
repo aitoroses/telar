@@ -11,6 +11,7 @@ rusqlite.workspace = true
 telar-core.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 telar-scratch.workspace = true

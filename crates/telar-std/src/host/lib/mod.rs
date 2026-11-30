@@ -7,7 +7,7 @@ pub use self::nudge::{
 };
 pub use self::seat::{
     BbProjection, BbSpawnSpec, ClaudeCodeRunner, ClaudeTurnResult, ClaudeTurnSpec, LocalSeatState,
-    SeatAddress, SeatRunnerKind, TELAR_SEAT_ENV, nudge_prompt, start_prompt,
+    SeatAddress, SeatCli, SeatRunnerKind, TELAR_SEAT_ENV, nudge_prompt, start_prompt,
 };
 
 use thiserror::Error;

@@ -2,6 +2,7 @@ use super::config::{HostConfig, RoleSeatingConfig};
 use super::home::InstallationHome;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::env;
 use std::path::Path;
 use telar_core::case::{DebtSubject, OpenDebt, SeatDelivery, SeatMessage};
 use telar_core::protocol::{ExactJson, parse_exact_json};
@@ -9,8 +10,8 @@ use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_std::host::{
     BbProjection, BbSpawnSpec, ClaudeCodeRunner, ClaudeTurnResult, ClaudeTurnSpec, LocalSeatState,
-    NudgePhase, PassOutcome, SeatAddress, SeatRunnerKind, SeatWork, TELAR_SEAT_ENV, TellKind,
-    ThreadSnapshot, ToldRecord, decide_pass, nudge_prompt, start_prompt,
+    NudgePhase, PassOutcome, SeatAddress, SeatCli, SeatRunnerKind, SeatWork, TELAR_SEAT_ENV,
+    TellKind, ThreadSnapshot, ToldRecord, decide_pass, nudge_prompt, start_prompt,
 };
 
 #[derive(Debug, Clone)]
@@ -205,6 +206,31 @@ fn find_bb_thread<'a>(
     threads.iter().find(|t| t.title.starts_with(&prefix))
 }
 
+fn current_telar_bin() -> Result<String, String> {
+    let exe = env::current_exe()
+        .map_err(|e| format!("HOST_ERROR: cannot resolve current telar binary: {e}"))?;
+    exe.to_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| String::from("HOST_ERROR: non-UTF-8 current telar binary path"))
+}
+
+fn write_start_prompt(
+    home: &InstallationHome,
+    seat: &ActiveSeatInfo,
+    cli: SeatCli<'_>,
+) -> Result<String, String> {
+    let state_files = home.state_files()?;
+    let rel_prompt = format!("seats/{}/start.md", seat.id);
+    state_files
+        .write_string(&rel_prompt, &format!("{}\n", start_prompt(cli)))
+        .map_err(|e| format!("STATE_ERROR: {e}"))?;
+    home.state_dir
+        .join(&rel_prompt)
+        .to_str()
+        .ok_or_else(|| String::from("non-UTF-8 prompt path"))
+        .map(ToOwned::to_owned)
+}
+
 fn spawn_bb_seat(
     config: &HostConfig,
     home: &InstallationHome,
@@ -217,17 +243,12 @@ fn spawn_bb_seat(
         installation: config.name.clone(),
         seat: seat.id.clone(),
     };
-    let state_files = home.state_files()?;
-    let rel_prompt = format!("seats/{}/start.md", seat.id);
-    state_files
-        .write_string(&rel_prompt, &format!("{}\n", start_prompt(&addr)))
-        .map_err(|e| format!("STATE_ERROR: {e}"))?;
-    let prompt_file = home
-        .state_dir
-        .join(&rel_prompt)
-        .to_str()
-        .ok_or_else(|| String::from("non-UTF-8 prompt path"))?
-        .to_owned();
+    let telar_bin = current_telar_bin()?;
+    let cli = SeatCli {
+        addr: &addr,
+        telar_bin: &telar_bin,
+    };
+    let prompt_file = write_start_prompt(home, seat, cli)?;
     let spec = build_bb_spawn_spec(config, seat, prompt_file);
     let args = BbProjection::spawn_args(&spec);
     let env = vec![(TELAR_SEAT_ENV.to_owned(), addr.format_env())];
@@ -306,7 +327,12 @@ fn tell_bb_seat(
         installation: config.name.clone(),
         seat: seat.id.clone(),
     };
-    let body = nudge_prompt(kind, digest, &seat.debt_lines, &seat.unread_lines);
+    let telar_bin = current_telar_bin()?;
+    let cli = SeatCli {
+        addr: &addr,
+        telar_bin: &telar_bin,
+    };
+    let body = nudge_prompt(cli, kind, digest, &seat.debt_lines, &seat.unread_lines);
     let args = BbProjection::tell_args(thread_id);
     let env = vec![(TELAR_SEAT_ENV.to_owned(), addr.format_env())];
     let out = run_granted_command(
@@ -372,14 +398,19 @@ fn invoke_claude_turn(
         installation: config.name.clone(),
         seat: seat.id.clone(),
     };
+    let telar_bin = current_telar_bin()?;
+    let cli = SeatCli {
+        addr: &addr,
+        telar_bin: &telar_bin,
+    };
     let prompt = if local.session_id.is_none() && kind == TellKind::Work {
         format!(
             "{}\n\n{}",
-            start_prompt(&addr),
-            nudge_prompt(kind, digest, &seat.debt_lines, &seat.unread_lines)
+            start_prompt(cli),
+            nudge_prompt(cli, kind, digest, &seat.debt_lines, &seat.unread_lines)
         )
     } else {
-        nudge_prompt(kind, digest, &seat.debt_lines, &seat.unread_lines)
+        nudge_prompt(cli, kind, digest, &seat.debt_lines, &seat.unread_lines)
     };
     let rc = role_cfg(config, &seat.role);
     let spec = ClaudeTurnSpec {
