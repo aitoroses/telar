@@ -255,8 +255,10 @@ fn parse_target(req: &JsNetworkReq) -> Result<ParsedTarget, Refusal> {
 
 fn split_authority_and_path(rest: &str) -> (&str, String) {
     let split = |sep, pfx| {
-        rest.split_once(sep)
-            .map_or((rest, String::from("/")), |(a, t)| (a, format!("{pfx}{t}")))
+        rest.split_once(sep).map_or_else(
+            || (rest, String::from("/")),
+            |(a, t)| (a, format!("{pfx}{t}")),
+        )
     };
     match (rest.find('/'), rest.find('?')) {
         (Some(s), Some(q)) if q < s => split('?', "/?"),
