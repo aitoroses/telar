@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
 use telar_core::protocol::{ExactJson, InstallationSpec, StoredInstallationSpec};
-use telar_scenario::loader::LiveInput;
+use telar_scenario::loader::{LiveInput, ScenarioInput};
 use telar_std::host::{BbProjection, ClaudeCodeRunner, SeatRunnerKind};
 
 const DEFAULT_POLL_MS: u64 = 5_000;
@@ -120,6 +120,11 @@ fn parse_initial_cases(raw: Option<&ExactJson>) -> Result<Vec<LiveInput>, String
                 .join("; ");
             format!("INVALID_CONFIG: {joined}")
         })?;
+        if !matches!(parsed.input(), ScenarioInput::Open { parent: None, .. }) {
+            return Err(format!(
+                "INVALID_CONFIG: initialCases[{idx}]: an initial case opens a root case; use kind \"open\" without parent"
+            ));
+        }
         out.push(parsed);
     }
     Ok(out)
