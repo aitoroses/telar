@@ -2,6 +2,9 @@
   "name": "telar",
   "version": "0.1.0",
   "description": "Typed authoring libraries compiling to telar.spec/1 and telar.scenario/1",
+  "bin": {
+    "telar-module": "./dist/node/telar-module.js"
+  },
   "files": [
     "dist",
     "README.md"
@@ -24,15 +27,22 @@
     "./contract": {
       "types": "./dist/contract.d.ts",
       "import": "./dist/contract.js"
+    },
+    "./build": {
+      "types": "./dist/node/build.d.ts",
+      "import": "./dist/node/build.js"
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && tsc -p tsconfig.node.json",
     "typecheck": "tsrs --noEmit -p tsconfig.build.json && tsrs --noEmit -p tsconfig.json",
     "lint": "oxlint --type-aware --deny-warnings",
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
     "test": "pnpm build && vitest run"
+  },
+  "dependencies": {
+    "rolldown": "1.3.4"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
