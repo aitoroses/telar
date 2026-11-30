@@ -102,12 +102,16 @@ enum Fill {
     Point(ExtensionPoint),
     Check(NamespacedName),
     Runner(RunnerOp),
+    SourcePoll,
 }
 
 impl Fill {
     fn parse(raw: &str) -> Result<Self, PluginError> {
         if let Some(op) = RunnerOp::parse(raw) {
             return Ok(Self::Runner(op));
+        }
+        if raw == "source:poll" {
+            return Ok(Self::SourcePoll);
         }
         raw.strip_prefix("check:").map_or_else(
             || {
@@ -143,7 +147,7 @@ impl Fill {
         match self {
             Self::Point(point) => Some(point.namespace()),
             Self::Check(name) => Some(name.namespace()),
-            Self::Runner(_) => None,
+            Self::Runner(_) | Self::SourcePoll => None,
         }
     }
 }
@@ -172,6 +176,7 @@ fn collect_fills(
             Fill::Runner(op) => {
                 runner_fills.insert(op);
             }
+            Fill::SourcePoll => {}
         }
     }
     Ok((parsed_fills, check_fills, runner_fills))
