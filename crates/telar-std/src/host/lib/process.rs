@@ -93,7 +93,7 @@ impl<E: ProcessExecutor> GrantedProcess<E> {
     #[must_use]
     pub fn granted_roots(&self, grantee: &str) -> BTreeMap<String, PathBuf> {
         let mut roots = BTreeMap::from([(String::from("config"), self.roots.config.clone())]);
-        let files = self.roster.grants_for(grantee).map(|g| g.files.as_slice());
+        let files = self.roster.grants_for(grantee).map(|g| g.roots.as_slice());
         for decl in files.unwrap_or_default() {
             roots.insert(decl.root.clone(), self.roots.state.join(&decl.root));
         }

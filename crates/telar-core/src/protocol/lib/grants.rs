@@ -11,7 +11,7 @@ pub struct ProcessGrantDecl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FilesGrantDecl {
+pub struct RootGrantDecl {
     pub root: String,
 }
 
@@ -32,7 +32,7 @@ pub struct GitGrantDecl {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GranteeGrants {
     pub process: Vec<ProcessGrantDecl>,
-    pub files: Vec<FilesGrantDecl>,
+    pub roots: Vec<RootGrantDecl>,
     pub network: Vec<NetworkGrantDecl>,
     pub clock: bool,
     pub git: Option<GitGrantDecl>,
@@ -50,7 +50,7 @@ pub(super) struct RawProcessGrant {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct RawFilesGrant {
+pub(super) struct RawRootGrant {
     root: String,
 }
 
@@ -81,7 +81,7 @@ pub(super) struct RawGranteeGrants {
     #[serde(default)]
     process: Vec<RawProcessGrant>,
     #[serde(default)]
-    files: Vec<RawFilesGrant>,
+    roots: Vec<RawRootGrant>,
     #[serde(default)]
     network: Vec<RawNetworkGrant>,
     #[serde(default)]
@@ -117,12 +117,12 @@ fn convert_grantee(
     problems: &mut Vec<SpecProblem>,
 ) -> GranteeGrants {
     let process = convert_process_grants(base, raw.process, problems);
-    let files = convert_files_grants(base, raw.files, problems);
+    let roots = convert_root_grants(base, raw.roots, problems);
     let network = convert_network_grants(base, raw.network, problems);
     let git = raw.git.map(|g| convert_git_grant(base, g, problems));
     GranteeGrants {
         process,
-        files,
+        roots,
         network,
         clock: raw.clock,
         git,
@@ -163,14 +163,14 @@ fn convert_process_grants(
     out
 }
 
-fn convert_files_grants(
+fn convert_root_grants(
     base: &str,
-    raw: Vec<RawFilesGrant>,
+    raw: Vec<RawRootGrant>,
     problems: &mut Vec<SpecProblem>,
-) -> Vec<FilesGrantDecl> {
+) -> Vec<RootGrantDecl> {
     let mut out = Vec::with_capacity(raw.len());
     for (idx, item) in raw.into_iter().enumerate() {
-        let path = format!("{base}.files[{idx}].root");
+        let path = format!("{base}.roots[{idx}].root");
         if !CaseId::is_valid_non_empty(&item.root)
             || has_parent_segment(&item.root)
             || item.root.starts_with('/')
@@ -178,10 +178,10 @@ fn convert_files_grants(
         {
             problems.push(schema_err(
                 &path,
-                "files grant root must be a relative path under the installation's state directory, without '..' segments, and not the reserved name 'config'",
+                "a granted root must be a relative path under the installation's state directory, without '..' segments, and not the reserved name 'config'",
             ));
         }
-        out.push(FilesGrantDecl { root: item.root });
+        out.push(RootGrantDecl { root: item.root });
     }
     out
 }

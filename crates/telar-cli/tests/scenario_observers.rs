@@ -23,7 +23,7 @@ const flag = defineObserver({ id: "acme/observe/flag/1", params,
     return state === "pending" ? { ok: null } : { ok: state === "on", evidence: { refs: [{ kind: "flag", id: check }] } };
   } });
 const data = fields({ repo: t.string({ nonEmpty: true }) });
-const grants = { "telar.std": { process: [{ executable: "health", args: [] }] }, acme: { process: [{ executable: "flags", args: [] }, { executable: "nope", args: [] }], files: [{ root: "work" }] } };
+const grants = { "telar.std": { process: [{ executable: "health", args: [] }] }, acme: { process: [{ executable: "flags", args: [] }, { executable: "nope", args: [] }], roots: [{ root: "work" }] } };
 const spec = (flagExe: string) => {
   const healthy = check("health.ok", { input: repoIn, observe: { observer: commandObserver.id, params: { executable: "health", args: [] } } });
   const flagged = check("flag.on", { input: repoIn, observe: { observer: flag.id, params: { executable: flagExe } } });

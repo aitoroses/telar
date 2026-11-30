@@ -20,9 +20,7 @@ pub use self::admit::spec_schema_value;
 pub use self::computed::{
     CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel,
 };
-pub use self::grants::{
-    FilesGrantDecl, GitGrantDecl, GranteeGrants, NetworkGrantDecl, ProcessGrantDecl,
-};
+pub use self::grants::{GitGrantDecl, GranteeGrants, NetworkGrantDecl, ProcessGrantDecl};
 pub use self::ids::{
     ActionId, Attempt, BoundName, CaseId, CasesHash, CheckId, ClassName, FactId, FieldName,
     HashError, IdError, LabelKey, LabelValue, MessageKindName, Namespace, NamespacedName,

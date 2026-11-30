@@ -151,8 +151,8 @@ mod tests {
     }
 
     const ROOTS: &str = r#"{
-        acme: { process: [{ executable: "/bin/pwd", args: [] }], files: [{ root: "workspaces" }] },
-        beta: { files: [{ root: "secrets" }] } }"#;
+        acme: { process: [{ executable: "/bin/pwd", args: [] }], roots: [{ root: "workspaces" }] },
+        beta: { roots: [{ root: "secrets" }] } }"#;
 
     fn where_at(name: &str, cwd: &str) -> String {
         format!(
@@ -214,10 +214,10 @@ mod tests {
     }
 
     #[test]
-    fn a_files_root_outside_the_state_directory_is_refused() {
+    fn a_root_outside_the_state_directory_is_refused() {
         for root in ["../up", "/abs", "config"] {
             let w = World::new("grants-bad-root", "{}", "{}");
-            let bad = format!(r"{{ acme: {{ files: [{{ root: {root:?} }}] }} }}");
+            let bad = format!(r"{{ acme: {{ roots: [{{ root: {root:?} }}] }} }}");
             fs::write(
                 w.dir.join("installation.ts"),
                 INST.replace("__GRANTS__", &bad),
@@ -226,7 +226,7 @@ mod tests {
             let out = w.telar().arg("check").assert().failure();
             let text = String::from_utf8_lossy(&out.get_output().stderr).into_owned()
                 + &String::from_utf8_lossy(&out.get_output().stdout);
-            assert!(text.contains("files[0].root"), "{root}: {text}");
+            assert!(text.contains("roots[0].root"), "{root}: {text}");
         }
     }
 }

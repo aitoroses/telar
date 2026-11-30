@@ -16,7 +16,7 @@ export interface WorldProcessResult {
 
 export interface WorldPowers {
   readonly process: (req: WorldProcessRequest) => WorldProcessResult;
-  /** Absolute path of `config` and of each root granted under `roster.grants[<namespace>].files`. */
+  /** Absolute path of `config` and of each root granted under `roster.grants[<namespace>].roots`. */
   readonly roots: Readonly<Record<string, string>>;
 }
 
