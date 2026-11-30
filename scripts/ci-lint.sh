@@ -28,11 +28,17 @@ check_triggers() {
   fi
 }
 
+every_pull_request() {
+  [ "$(yq '.on | (tag == "!!map" and has("pull_request") and ((.pull_request // {}) | (has("paths") or has("paths-ignore") or has("branches") or has("branches-ignore")) | not)) or (tag == "!!seq" and any_c(. == "pull_request")) or (tag == "!!str" and . == "pull_request")' "$1")" = true ]
+}
+
 check_jobs() {
   local file="$1" name="$2" job timeout
   while IFS=$'\t' read -r job timeout; do
-    if ! [[ "$timeout" =~ ^[0-9]+$ ]] || [ "$timeout" -gt 10 ]; then
-      fail "$name" "job $job: set timeout-minutes to at most 10 (now: $timeout)"
+    if ! [[ "$timeout" =~ ^[0-9]+$ ]]; then
+      fail "$name" "job $job: set timeout-minutes, so a hung job cannot run for hours (now: $timeout)"
+    elif every_pull_request "$file" && [ "$timeout" -gt 10 ]; then
+      fail "$name" "job $job: runs on every pull request, so set timeout-minutes to at most 10 (now: $timeout)"
     fi
   done < <(yq -r '.jobs | to_entries[] | [.key, (.value["timeout-minutes"] // "none")] | @tsv' "$file")
   while IFS=$'\t' read -r job; do
@@ -52,7 +58,9 @@ for file in "$dir"/*.yml "$dir"/*.yaml; do
   name="${file#"$repo_root"/}"
   check_triggers "$file" "$name"
   check_jobs "$file" "$name"
-  check_docs_skip "$file" "$name"
+  if every_pull_request "$file"; then
+    check_docs_skip "$file" "$name"
+  fi
 done
 
 if [ "$failed" -ne 0 ]; then
