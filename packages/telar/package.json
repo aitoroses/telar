@@ -1,7 +1,7 @@
 {
   "name": "telar",
   "version": "0.1.0",
-  "description": "Typed who-does-what authoring library compiling to telar.spec/1",
+  "description": "Typed authoring libraries compiling to telar.spec/1 and telar.scenario/1",
   "files": [
     "dist",
     "README.md"
@@ -16,6 +16,10 @@
     "./std": {
       "types": "./dist/std.d.ts",
       "import": "./dist/std.js"
+    },
+    "./scenario": {
+      "types": "./dist/scenario.d.ts",
+      "import": "./dist/scenario.js"
     }
   },
   "scripts": {
