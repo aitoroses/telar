@@ -45,7 +45,7 @@ pub(super) struct CheckedInstallation {
     pub scenario_count: usize,
 }
 
-enum ConfigFailure {
+pub(super) enum ConfigFailure {
     Failed(String),
     Refused(Refusal),
 }
@@ -149,7 +149,11 @@ fn refused(err: &mut impl Write, refusal: &Refusal) -> io::Result<ExitCode> {
     Ok(ExitCode::from(1))
 }
 
-fn require_named_export(source: &str, text: &str, name: &str) -> Result<(), ConfigFailure> {
+pub(super) fn require_named_export(
+    source: &str,
+    text: &str,
+    name: &str,
+) -> Result<(), ConfigFailure> {
     if exports_value(text, name) {
         return Ok(());
     }

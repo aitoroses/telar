@@ -288,6 +288,15 @@ fills: {
 },
 ```
 
+### 11. Building the installation module (`telar/build`, `telar-module`)
+
+telar loads one ES module that imports only `telar/spec`, `telar/std` and `telar/scenario`. `telar-module <entry> [--out <file>]` bundles your entry with rolldown (an optional peer dependency: install `rolldown` beside `telar` to use it) into that module, keeps the three SDK specifiers external, and drops code your exports never reach (Node imports included). `buildModule(entry)` from `telar/build` does the same and returns the module text. Then `telar build <module.mjs> <types.d.mts>` refuses any other import and packs the module and your declarations into `<name>.telar.json`:
+
+```sh
+telar-module installation.ts --out installation.mjs
+telar build installation.mjs installation.d.mts --out dist
+```
+
 ## Porting from guild's old spec compiler
 
 | Old guild construct                                                 | Replacement in `telar/spec`                                                                                         |
