@@ -2,20 +2,21 @@
 // Demands: the spec as data; an installation as another's world.
 // Roles: the user, who orders a founding; a founder, who writes the spec of an installation.
 // Work: a founding. The founder sends a spec as telar.spec/1 JSON, the world says whether it is sound, installs it and sees it run.
-// World: telar itself. `telar.spec-sound` admits the spec, `factories/action/install/1` installs it once and cannot be undone, `telar.ran` says the founded installation has run a case.
+// World: telar itself. `telar.spec-sound` admits the spec, `factories/action/install/1` records the installation the spec names, once and for good (no power lets one installation install another), `telar.ran` says the founded installation has run a case.
 // Trail: the factory's trail holds the founded spec as case data; the founded installation keeps a trail of its own.
 // Human interface: the user opens a founding and closes the factory; the founded installation has humans of its own.
 // Measures: spend per founding, and the founded installation's own measures.
 // Gaps: gaps/spec-sound-evaluator.ts (telar has no evaluator that admits a spec carried in a case's data).
 import { scenario } from "telar/scenario";
 import {
-  action,
+  ActionError,
   answer,
   authorize,
   check,
   childrenEnded,
   compile,
   contract,
+  defineAction,
   defineClass,
   defineInstallation,
   engine,
@@ -73,11 +74,19 @@ const specDraft = contract("spec-draft", { installation: nonEmpty, spec: nonEmpt
 const closeFactory = contract("close-factory", t.union({ Close: {} }));
 
 const specSound = check("telar.spec-sound", { input: contract("spec-input", { spec: nonEmpty }) });
-const install = action("factories/action/install/1", {
+const install = defineAction({
+  id: "factories/action/install/1",
   input: contract("install-input", { spec: nonEmpty }),
   output: contract("installed", { installation: nonEmpty }),
   class: usersYes,
   reversible: false,
+  run: ({ spec }) => {
+    const name: unknown = Reflect.get(JSON.parse(spec), "name");
+    if (typeof name !== "string" || name.length === 0) {
+      throw new ActionError("INVALID_SPEC", "the founded spec names no installation");
+    }
+    return { installation: name };
+  },
 });
 const ran = check("telar.ran", { input: contract("ran-input", { installation: nonEmpty }) });
 
@@ -133,6 +142,7 @@ const factory = protocol("factory", {
 
 export const factories = defineInstallation({
   name: "factories",
+  actions: [install],
   // The factory's own spec reaches telar as telar.spec/1 data, the same form a founder sends.
   spec: ({ name }) =>
     JSON.parse(

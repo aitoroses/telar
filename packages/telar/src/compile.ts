@@ -10,6 +10,7 @@ import type {
   MissActionDef,
   MissArgInput,
 } from "./pieces.js";
+import { isValidActionId } from "./pieces.js";
 import type { AnyProtocol, BindingFieldOf, Effect, Need, ProtocolDataInput } from "./protocol.js";
 import type {
   AnyContract,
@@ -68,8 +69,6 @@ const ID_RE = /^[a-z][a-z0-9-]*$/;
 const NS_ID_RE = /^[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*$/;
 const NS_OR_ID_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)?$/;
 const VALIDATOR_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*\/[a-z][a-z0-9-]*\/[1-9][0-9]*$/;
-const ACTION_ID_RE =
-  /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*\/action\/[a-z][a-z0-9-]*\/[1-9][0-9]*$/;
 const OBSERVER_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*\/(?:[a-z][a-z0-9-]*\/)+[1-9][0-9]*$/;
 const LOGIC_PREFIXES = new Set(["#", "/", "^", "!", ">", "&"]);
 const THEN = "then" as const;
@@ -543,7 +542,7 @@ function registerCheck(ctx: CompileCtx, c: AnyCheck, path: string): string {
 }
 
 function registerAction(ctx: CompileCtx, a: AnyAction, path: string): string {
-  if (!ACTION_ID_RE.test(a.id)) {
+  if (!isValidActionId(a.id)) {
     fail(
       `${path}.id`,
       `action id ${JSON.stringify(a.id)} must match <installation>/action/<name>/<version>; std actions are telar.std/action/<name>/1`,

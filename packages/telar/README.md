@@ -92,10 +92,10 @@ const irreversible = defineClass("irreversible", {
 });
 ```
 
-### 4. World effects (`check`, `action`)
+### 4. World effects (`check`, `defineAction`)
 
 ```ts
-import { action, check } from "telar/spec";
+import { check, defineAction } from "telar/spec";
 
 const repoHead = contract("repo-head", { repo: nonEmpty, head: nonEmpty });
 const empty = contract("empty", {});
@@ -106,13 +106,17 @@ const ladderPolicy = check("clarity.policy", {
   evaluator: "telar.std/ladder/1",
 });
 
-const publish = action("releases/action/publish/1", {
+const publish = defineAction({
+  id: "releases/action/publish/1",
   input: repoHead,
   output: empty,
   class: irreversible,
   reversible: false,
+  run: () => ({}),
 });
 ```
+
+An action is its step handle and its implementation: `run(input, powers)` returns the declared `output`, or throws `ActionError(code, message)`. List it in `defineInstallation({ actions })`, with any std action from `stdActions` (`telar/std`) a step calls. See [docs/reference/actions.md](../../docs/reference/actions.md).
 
 ### 5. Case fields (`fields`, `engine`, `field`) and value refs (`fromAnswer`, `seat`, `cause`, `literal`)
 

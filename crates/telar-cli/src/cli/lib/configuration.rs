@@ -12,7 +12,7 @@ use super::sdk::{
     PathMapping, TYPES_DIR, add_sdk_types, is_sdk_module_key, is_sdk_specifier,
     materialize_sdk_types, sdk_js_modules,
 };
-use super::seam_ids::admit_seam_ids;
+use super::seam_ids::{admit_installation_actions, admit_seam_ids};
 use super::sources::validate_sources_with_installation;
 use super::typescript::{TS_CONFIG, TSRS_VERSION, check_types, strip_types};
 use super::{
@@ -252,7 +252,8 @@ fn admit_world(
     admit_seam_ids(spec)?;
     validate_seating_with_installation(transport, config)?;
     validate_sources_with_installation(transport, config, spec)?;
-    validate_observers_with_installation(transport, spec)
+    validate_observers_with_installation(transport, spec)?;
+    admit_installation_actions(transport, spec)
 }
 
 fn admitted_config() -> Result<AdmittedConfig, ConfigFailure> {

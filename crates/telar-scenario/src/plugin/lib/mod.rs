@@ -110,7 +110,7 @@ impl Fill {
         if let Some(op) = RunnerOp::parse(raw) {
             return Ok(Self::Runner(op));
         }
-        if raw == "source:poll" || raw == "observer:observe" {
+        if raw == "source:poll" || raw == "observer:observe" || raw == "action:run" {
             return Ok(Self::WorldPoint);
         }
         if let Some(retired) = raw.strip_prefix("check:") {

@@ -502,6 +502,8 @@ impl InstallationWorld {
             "SOURCE_ERROR"
         } else if point.starts_with("observer:") {
             "OBSERVER_ERROR"
+        } else if point.starts_with("action:") {
+            "ACTION_ERROR"
         } else {
             "RUNNER_ERROR"
         };

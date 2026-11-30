@@ -139,10 +139,12 @@ export {
 } from "./query.js";
 export {
   ack,
-  action,
+  ActionError,
   bound,
   check,
+  defineAction,
   defineClass,
+  isValidActionId,
   message,
   msg,
   openOnMiss,
@@ -175,6 +177,7 @@ export {
   type NamedBound,
   type ProtocolTarget,
   type Role,
+  type RunnableAction,
   type RoleBriefOverride,
   type RoleViewOverride,
   type SeatLabelsDef,

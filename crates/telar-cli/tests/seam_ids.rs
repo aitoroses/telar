@@ -107,8 +107,8 @@ export const call = acme.call;
     }
 
     #[test]
-    fn check_admits_a_std_action_by_its_seam_id() {
-        Team::new("telar.std/action/process/1")
+    fn check_admits_a_host_std_action_by_its_seam_id() {
+        Team::new("telar.std/action/network/1")
             .telar()
             .arg("check")
             .assert()
@@ -118,7 +118,7 @@ export const call = acme.call;
     #[test]
     fn check_refuses_a_retired_plugin_evaluator_id_with_its_seam_id() {
         let refusal = Team::with(
-            "telar.std/action/process/1",
+            "telar.std/action/network/1",
             r#""acme.majority": { input: "run", evaluator: "acme.majority" }"#,
         )
         .check_refusal();

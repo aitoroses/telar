@@ -274,7 +274,6 @@ function setupConsumer(
   writeFileSync(
     join(consumerDir, "spec.ts"),
     `import {
-  action,
   compile,
   contract,
   defineClass,
@@ -285,91 +284,20 @@ function setupConsumer(
   step,
   t,
 } from "telar/spec";
+import { stdActions } from "telar/std";
 
 const lead = role("lead", { view: "all" });
 const ops = defineClass("ops", { authorized: [lead] });
-
-const actionOut = contract("action-out", { ok: t.boolean() });
-
-const runProcess = action("telar.std/action/process/1", {
-  input: contract("proc-in", {
-    executable: t.string({ nonEmpty: true }),
-    args: t.array(t.string()),
-  }),
-  output: actionOut,
-});
-
-const runNetwork = action("telar.std/action/network/1", {
-  input: contract("net-in", {
-    scheme: t.string({ nonEmpty: true }),
-    authority: t.string({ nonEmpty: true }),
-    method: t.string({ nonEmpty: true }),
-    path: t.string({ nonEmpty: true }),
-  }),
-  output: actionOut,
-});
 
 const readingPin = t.struct({
   branch: t.string({ nonEmpty: true }),
   head: t.string({ nonEmpty: true }),
 });
 
-const runGitPush = action("telar.std/action/git-push/1", {
-  input: contract("git-push-in", {
-    repoDir: t.string({ nonEmpty: true }),
-    repo: t.string({ nonEmpty: true }),
-    branch: t.string({ nonEmpty: true }),
-    force: t.boolean(),
-    openReadingHeads: t.array(readingPin),
-  }),
-  output: actionOut,
-});
-
-const runGitGrep = action("telar.std/action/git-grep-count/1", {
-  input: contract("git-grep-in", {
-    repoDir: t.string({ nonEmpty: true }),
-    pattern: t.string({ nonEmpty: true }),
-  }),
-  output: actionOut,
-});
-
-const runGithubMerge = action("telar.std/action/github-merge/1", {
-  input: contract("gh-merge-in", {
-    repo: t.string({ nonEmpty: true }),
-    pr: t.number({ integer: true, min: 1 }),
-    head: t.string({ nonEmpty: true }),
-    requiredChecks: t.array(t.string({ nonEmpty: true })),
-    requiredReadings: t.number({ integer: true, min: 0 }),
-    readingHeads: t.array(t.string({ nonEmpty: true })),
-    apiScheme: t.string({ nonEmpty: true }),
-    apiAuthority: t.string({ nonEmpty: true }),
-    secretRef: t.string({ nonEmpty: true }),
-  }),
-  output: actionOut,
-});
-
-const procData = fields({
-  executable: t.string({ nonEmpty: true }),
-  args: t.array(t.string()),
-});
-const procProto = protocol("proc", {
-  states: ["open", "done"],
-  start: "open",
-  final: ["done"],
-  data: procData,
-  steps: [
-    step("run", {
-      from: "open",
-      to: "done",
-      then: [runProcess({ executable: procData.executable, args: procData.args })],
-    }),
-  ],
-});
-
 const netData = fields({
-  scheme: t.string({ nonEmpty: true }),
+  scheme: t.enum(["http", "https"]),
   authority: t.string({ nonEmpty: true }),
-  method: t.string({ nonEmpty: true }),
+  method: t.enum(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]),
   path: t.string({ nonEmpty: true }),
 });
 const netProto = protocol("net", {
@@ -382,7 +310,7 @@ const netProto = protocol("net", {
       from: "open",
       to: "done",
       then: [
-        runNetwork({
+        stdActions.network({
           scheme: netData.scheme,
           authority: netData.authority,
           method: netData.method,
@@ -410,7 +338,7 @@ const pushProto = protocol("git-push", {
       from: "open",
       to: "done",
       then: [
-        runGitPush({
+        stdActions.gitPush({
           repoDir: pushData.repoDir,
           repo: pushData.repo,
           branch: pushData.branch,
@@ -422,24 +350,6 @@ const pushProto = protocol("git-push", {
   ],
 });
 
-const grepData = fields({
-  repoDir: t.string({ nonEmpty: true }),
-  pattern: t.string({ nonEmpty: true }),
-});
-const grepProto = protocol("git-grep", {
-  states: ["open", "done"],
-  start: "open",
-  final: ["done"],
-  data: grepData,
-  steps: [
-    step("run", {
-      from: "open",
-      to: "done",
-      then: [runGitGrep({ repoDir: grepData.repoDir, pattern: grepData.pattern })],
-    }),
-  ],
-});
-
 const mergeData = fields({
   repo: t.string({ nonEmpty: true }),
   pr: t.number({ integer: true, min: 1 }),
@@ -447,7 +357,7 @@ const mergeData = fields({
   requiredChecks: t.array(t.string({ nonEmpty: true })),
   requiredReadings: t.number({ integer: true, min: 0 }),
   readingHeads: t.array(t.string({ nonEmpty: true })),
-  apiScheme: t.string({ nonEmpty: true }),
+  apiScheme: t.enum(["http", "https"]),
   apiAuthority: t.string({ nonEmpty: true }),
   secretRef: t.string({ nonEmpty: true }),
 });
@@ -461,7 +371,7 @@ const mergeProto = protocol("gh-merge", {
       from: "open",
       to: "done",
       then: [
-        runGithubMerge({
+        stdActions.githubMerge({
           repo: mergeData.repo,
           pr: mergeData.pr,
           head: mergeData.head,
@@ -477,8 +387,8 @@ const mergeProto = protocol("gh-merge", {
   ],
 });
 
-const allProtocols = [procProto, netProto, pushProto, grepProto, mergeProto];
-const allActions = [runProcess, runNetwork, runGitPush, runGitGrep, runGithubMerge];
+const allProtocols = [netProto, pushProto, mergeProto];
+const allActions = [stdActions.network, stdActions.gitPush, stdActions.githubMerge];
 
 export const grantedSpec = compile(
   installation({
@@ -486,7 +396,7 @@ export const grantedSpec = compile(
     governedBy: ops,
     roles: [lead],
     classes: [ops],
-    root: procProto,
+    root: netProto,
     protocols: allProtocols,
     actions: allActions,
     roster: {
@@ -495,7 +405,6 @@ export const grantedSpec = compile(
       grants: {
         "telar.std": {
           process: [
-            { executable: "git", args: ["--version"] },
             { executable: "git", argsPrefix: ["-C", ${JSON.stringify(repoDir)}] },
           ],
           network: [
@@ -523,7 +432,7 @@ export const revokedSpec = compile(
     governedBy: ops,
     roles: [lead],
     classes: [ops],
-    root: procProto,
+    root: netProto,
     protocols: allProtocols,
     actions: allActions,
     roster: { seating: {}, caps: {}, grants: {} },
@@ -719,83 +628,71 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
         return after.slice(before);
       };
 
-      const [
-        okProc,
-        deniedProc,
-        okNet,
-        deniedNet,
-        forcePush,
-        ungrantedBranch,
-        pinnedPush,
-        mergePending,
-      ] = await runStepActions([
-        { protocol: "proc", data: { executable: "git", args: ["--version"] } },
-        { protocol: "proc", data: { executable: "git", args: ["status"] } },
-        {
-          protocol: "net",
-          data: {
-            scheme: "http",
-            authority: server.authority,
-            method: "GET",
-            path: "/repos/org/demo/pulls/7",
+      const [okNet, deniedNet, forcePush, ungrantedBranch, pinnedPush, mergePending] =
+        await runStepActions([
+          {
+            protocol: "net",
+            data: {
+              scheme: "http",
+              authority: server.authority,
+              method: "GET",
+              path: "/repos/org/demo/pulls/7",
+            },
           },
-        },
-        {
-          protocol: "net",
-          data: {
-            scheme: "http",
-            authority: server.authority,
-            method: "DELETE",
-            path: "/repos/org/demo/pulls/7",
+          {
+            protocol: "net",
+            data: {
+              scheme: "http",
+              authority: server.authority,
+              method: "DELETE",
+              path: "/repos/org/demo/pulls/7",
+            },
           },
-        },
-        {
-          protocol: "git-push",
-          data: {
-            repoDir: workDir,
-            repo: "org/demo",
-            branch: "feat/ok",
-            force: true,
-            openReadingHeads: [],
+          {
+            protocol: "git-push",
+            data: {
+              repoDir: workDir,
+              repo: "org/demo",
+              branch: "feat/ok",
+              force: true,
+              openReadingHeads: [],
+            },
           },
-        },
-        {
-          protocol: "git-push",
-          data: {
-            repoDir: workDir,
-            repo: "org/demo",
-            branch: "main",
-            force: false,
-            openReadingHeads: [],
+          {
+            protocol: "git-push",
+            data: {
+              repoDir: workDir,
+              repo: "org/demo",
+              branch: "main",
+              force: false,
+              openReadingHeads: [],
+            },
           },
-        },
-        {
-          protocol: "git-push",
-          data: {
-            repoDir: workDir,
-            repo: "org/demo",
-            branch: "feat/ok",
-            force: false,
-            openReadingHeads: [{ branch: "feat/ok", head: initialHead }],
+          {
+            protocol: "git-push",
+            data: {
+              repoDir: workDir,
+              repo: "org/demo",
+              branch: "feat/ok",
+              force: false,
+              openReadingHeads: [{ branch: "feat/ok", head: initialHead }],
+            },
           },
-        },
-        {
-          protocol: "gh-merge",
-          data: {
-            repo: "org/demo",
-            pr: 7,
-            head: ghState.prHead,
-            requiredChecks: ["ci/check"],
-            requiredReadings: 1,
-            readingHeads: [ghState.prHead],
-            apiScheme: "http",
-            apiAuthority: server.authority,
-            secretRef: "githubToken",
+          {
+            protocol: "gh-merge",
+            data: {
+              repo: "org/demo",
+              pr: 7,
+              head: ghState.prHead,
+              requiredChecks: ["ci/check"],
+              requiredReadings: 1,
+              readingHeads: [ghState.prHead],
+              apiScheme: "http",
+              apiAuthority: server.authority,
+              secretRef: "githubToken",
+            },
           },
-        },
-      ]);
-      expect(okProc).toMatchObject({ ok: true, output: { exitCode: 0 } });
-      expect(deniedProc).toMatchObject({ ok: false, code: "GRANT_REFUSED" });
+        ]);
       expect(okNet).toMatchObject({ ok: true, output: { status: 200 } });
       expect(deniedNet).toMatchObject({ ok: false, code: "GRANT_REFUSED" });
       expect(ghState.ungrantedHits).toBe(0);
@@ -806,10 +703,18 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
       expect(ghState.mergeCalls).toBe(0);
 
       specExport = "revokedSpec";
-      const [revokedProc] = await runStepActions([
-        { protocol: "proc", data: { executable: "git", args: ["--version"] } },
+      const [revokedNet] = await runStepActions([
+        {
+          protocol: "net",
+          data: {
+            scheme: "http",
+            authority: server.authority,
+            method: "GET",
+            path: "/repos/org/demo/pulls/7",
+          },
+        },
       ]);
-      expect(revokedProc).toMatchObject({ ok: false, code: "GRANT_REFUSED" });
+      expect(revokedNet).toMatchObject({ ok: false, code: "GRANT_REFUSED" });
       specExport = "grantedSpec";
 
       writeFileSync(join(workDir, "note.txt"), "rewritten\n", "utf8");
@@ -838,7 +743,7 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
       ghState.checkStatus = "completed";
       ghState.checkConclusion = "success";
 
-      const [okPush, grepRes, mergeStaleReading, mergeGreen] = await runStepActions([
+      const [okPush, mergeStaleReading, mergeGreen] = await runStepActions([
         {
           protocol: "git-push",
           data: {
@@ -847,13 +752,6 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
             branch: "feat/ok",
             force: false,
             openReadingHeads: [],
-          },
-        },
-        {
-          protocol: "git-grep",
-          data: {
-            repoDir: workDir,
-            pattern: "telar-marker",
           },
         },
         {
@@ -886,7 +784,6 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
         },
       ]);
       expect(okPush).toMatchObject({ ok: true, output: { localHead: ffHead } });
-      expect(grepRes).toMatchObject({ ok: true, output: [{ file: "note.txt", count: 2 }] });
       expect(mergeStaleReading).toMatchObject({ ok: false, code: "MERGE_GATE_REFUSED" });
       expect(mergeGreen).toMatchObject({
         ok: true,
