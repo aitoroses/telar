@@ -94,3 +94,20 @@ PATH="$PWD/bin:$PATH" telar host --once
 
 - `telar check` rejects unknown runner ids and invalid options in `tsrs` first and via `UNKNOWN_RUNNER` / `INVALID_SEATING` admission second.
 - Dropping `fake-agent` from `roster.grants.acme.process` fails `telar host --once` with `GRANT_REFUSED`; removing it from `PATH` fails with `RUNNER_NOT_FOUND`.
+
+## 4. Verify with the runner contract suite
+
+Run `checkRunner` from `telar/contract` in your unit tests to prove `wake`, resume, `poll` work deduplication, `ended` → `end`, and `GRANT_REFUSED`:
+
+```ts
+import { checkRunner } from "telar/contract";
+import { fakeRunner } from "./fake-runner.js";
+
+const violations = checkRunner(fakeRunner, {
+  options: { model: "sonnet" },
+  invalidOptions: [{ options: { bogus: "x" }, path: ["bogus"] }],
+  powers: fakePowers,
+  onPhase: (phase) => setFakePhase(phase),
+});
+// Expect violations to be [].
+```

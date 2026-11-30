@@ -1,3 +1,4 @@
+import type { RunnerReport } from "../runner.js";
 import type { Installation, JsonObject, NonEmpty, TelarSpecV1 } from "../spec.js";
 
 type Rec<V = unknown> = Readonly<Record<string, V>>;
@@ -427,6 +428,11 @@ export interface AnswerInput<
   readonly payload: Rec;
 }
 
+export interface RunnerReportInput<S extends StrRec = StrRec> {
+  readonly seat: keyof S & string;
+  readonly report: RunnerReport;
+}
+
 export interface MessageInput<C extends StrRec = StrRec, S extends StrRec = StrRec> {
   readonly case: keyof C & string;
   readonly seat: keyof S & string;
@@ -577,6 +583,11 @@ export interface ScenarioBuilder<
 
   closeSeat<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
     seat: keyof S & string,
+    options?: StepOptions<C, S, M, E>,
+  ): ScenarioBuilder<C, S, M>;
+
+  runnerReport<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
+    input: RunnerReportInput<S>,
     options?: StepOptions<C, S, M, E>,
   ): ScenarioBuilder<C, S, M>;
 

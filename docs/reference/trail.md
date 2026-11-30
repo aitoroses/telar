@@ -70,6 +70,7 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 | `ack-miss-open-refused` | case | `case_id`, `message` (fact id), `attempt`, `code`, `problems` |
 | `action-requested` | case | `case_id`, `step`, `action`, `args` |
 | `action-completed` | case | `case_id`, `request` (fact id), `action`, `ok`, `output`. Optional: `code` |
+| `work-recorded` | `NULL` | `seat_id`, `work_id`, `started_at`, `ended_at`, `readings` |
 
 ## Seat labels and holder
 
@@ -93,6 +94,26 @@ SELECT a.id, json_extract(a.payload, '$.seat_id') AS seat_id,
         ORDER BY s.seq DESC LIMIT 1) AS model
 FROM facts a WHERE a.kind = 'answer-recorded';
 ```
+
+## Work and its cost
+
+`telar host` writes one `work-recorded` fact for each entry of a runner report's `work` ([ADR 0048](../adr/0048-the-trail-records-who-worked-what-it-cost-and-only-what-changed.md)). `readings` holds the named numbers the runner reported, such as `usd` and `tokens.input`. An unknown value is absent, never `0`, and a runner with no usage reports no readings.
+
+`(seat_id, work_id)` appears at most once on a trail. The host checks the trail, not a list of its own, so the same work reported twice is recorded once, and replay refuses a second `work-recorded` for the same pair. Work belongs to its seat and goes to what the seat is bound to: a case, a field value, an ancestor, or the whole installation. Only a seat bound to a case gives usd per case. For example, the usd of each case and model, from case-bound seats:
+
+```sql
+SELECT json_extract(s.payload, '$.binding.case_id') AS "case",
+       json_extract(s.payload, '$.holder.model') AS model,
+       SUM(json_extract(w.payload, '$.readings.usd')) AS usd
+FROM facts w JOIN facts s ON s.seq = (
+  SELECT MAX(b.seq) FROM facts b
+  WHERE b.kind = 'seat-bound' AND b.seq <= w.seq
+    AND json_extract(b.payload, '$.seat_id') = json_extract(w.payload, '$.seat_id'))
+WHERE w.kind = 'work-recorded' AND json_extract(s.payload, '$.binding.kind') = 'case'
+GROUP BY 1, 2;
+```
+
+A scenario plays a fake runner with the `runner-report` input, `{ "kind": "runner-report", "seat": "$s", "report": { "ref", "state", "holder"?, "work"? } }`, which the scenario runner applies the same way the host does.
 
 ## Observer evidence and readings
 

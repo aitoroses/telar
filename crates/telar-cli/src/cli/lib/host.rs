@@ -14,6 +14,7 @@ use super::host_runner::{
 use super::installation::verify_locked_imports;
 use super::refusal::render_refusal;
 use super::show::{ended_seat_ids, host_view_with_home, uncovered_debts};
+use super::sources::{SourceReports, poll_sources};
 use super::{Streams, default_evaluators, default_validators};
 use core::slice;
 use core::time::Duration;
@@ -101,7 +102,12 @@ fn run_once<O: Write, E: Write>(
     home: &InstallationHome,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    match execute_pass(config, plugins, home, streams.err) {
+    match execute_pass(
+        config,
+        plugins,
+        home,
+        (&mut SourceReports::default(), streams.err),
+    ) {
         Ok(view_json) => {
             writeln!(streams.out, "{view_json}")?;
             Ok(ExitCode::SUCCESS)
@@ -121,8 +127,9 @@ fn run_loop<O: Write, E: Write>(
         Err(msg) => return fail_err(streams.err, &msg),
     };
     let interval = Duration::from_millis(config.poll_interval_ms);
+    let mut reports = SourceReports::default();
     loop {
-        if let Err(msg) = execute_pass(config, plugins, home, streams.err) {
+        if let Err(msg) = execute_pass(config, plugins, home, (&mut reports, streams.err)) {
             return fail_err(streams.err, &msg);
         }
         clock.wait_interval(interval);
@@ -177,7 +184,7 @@ fn execute_pass(
     config: &HostConfig,
     plugin_set: &PluginSet,
     home: &InstallationHome,
-    err: &mut impl Write,
+    (reports, err): (&mut SourceReports, &mut impl Write),
 ) -> Result<String, String> {
     let trail = home.trail_path_str()?;
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(plugin_set))));
@@ -187,7 +194,7 @@ fn execute_pass(
         plugins,
         slice::from_ref(config.spec.cases()),
     )?;
-    let seats = prepare_pass_state(&mut opened, config, home, err)?;
+    let seats = prepare_pass_state(&mut opened, config, home, (reports, err))?;
     run_seat_nudge_pass(config, home, &mut opened, &seats)?;
     let ended = close_ended_seats(&mut opened, config, home)?;
     end_closed_seats(config, home, &ended)?;
@@ -200,10 +207,11 @@ fn prepare_pass_state(
     opened: &mut OpenedTrail,
     config: &HostConfig,
     home: &InstallationHome,
-    err: &mut impl Write,
+    (reports, err): (&mut SourceReports, &mut impl Write),
 ) -> Result<Vec<ActiveSeatInfo>, String> {
     advance_live_clock(opened)?;
     open_initial_cases(opened, &config.initial_cases)?;
+    poll_sources(opened, config, reports, err)?;
     observe_awaited_checks(opened, config, home, err)?;
     let _ = execute_pending_actions(opened, config, home)?;
     bind_unseated_debts(opened, config)?;

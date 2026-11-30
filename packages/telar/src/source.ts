@@ -71,6 +71,42 @@ export interface Source<
   readonly poll: DefineSourceInput<Id, Options, Fields>["poll"];
 }
 
+export type SourceIdOf<S> = S extends { readonly id: infer Id extends SourceId } ? Id : never;
+
+export type SourceOptionsOf<S> = S extends { readonly options: StandardSchema<infer O> }
+  ? O
+  : never;
+
+export type SourceFieldsOf<S> = S extends { readonly event: infer F } ? keyof F & string : never;
+
+export interface AnySourceChoice {
+  readonly source: string;
+  readonly options?: unknown;
+  readonly opens: { readonly protocol: string; readonly data?: Readonly<Record<string, unknown>> };
+}
+
+export type SourceChoice<Sources extends readonly AnySource[]> = AnySource extends Sources[number]
+  ? AnySourceChoice
+  : Sources[number] extends infer S
+    ? S extends AnySource
+      ? {
+          readonly source: SourceIdOf<S>;
+          readonly options?: SourceOptionsOf<S> | undefined;
+          readonly opens: {
+            readonly protocol: string;
+            readonly data?:
+              | (Readonly<Record<string, unknown>> & { readonly [K in SourceFieldsOf<S>]?: never })
+              | undefined;
+          };
+        }
+      : never
+    : never;
+
+/** The team config's source instances, by name, each a choice among the installation's sources. */
+export type SourcesConfig<Sources extends readonly AnySource[] = readonly []> = Readonly<
+  Record<string, SourceChoice<Sources>>
+>;
+
 export class SourceError extends Error {
   override readonly name: string = "SourceError";
   readonly code: string;

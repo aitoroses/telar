@@ -2,6 +2,8 @@ use crate::config::ModuleSource;
 use core::error::Error as StdError;
 use core::fmt;
 use core::str;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use rquickjs::context::intrinsic;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
@@ -460,7 +462,26 @@ fn pure_context(runtime: &Runtime) -> Result<Context, JsError> {
     let context =
         Context::custom::<PureIntrinsics>(runtime).map_err(|error| runtime_error(&error))?;
     context.with(|ctx| strip_host_globals(&ctx))?;
+    context.with(|ctx| install_zone_offset(&ctx))?;
     Ok(context)
+}
+
+fn zone_offset_minutes(zone: &str, epoch_ms: i64) -> Option<i32> {
+    let tz = TimeZone::get(zone).ok()?;
+    let at = Timestamp::from_millisecond(epoch_ms).ok()?;
+    tz.to_offset(at).seconds().checked_div(60)
+}
+
+fn install_zone_offset(ctx: &Ctx<'_>) -> Result<(), JsError> {
+    let func = Function::new(ctx.clone(), |zone: String, epoch_ms: i64| {
+        zone_offset_minutes(&zone, epoch_ms)
+    })
+    .catch(ctx)
+    .map_err(map_caught)?;
+    ctx.globals()
+        .set("__telar_zone_offset", func)
+        .catch(ctx)
+        .map_err(map_caught)
 }
 
 fn runtime_error(error: &Error) -> JsError {

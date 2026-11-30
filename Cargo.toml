@@ -20,6 +20,7 @@ oxc = { version = "0.159.0", default-features = false, features = ["codegen", "s
 predicates = { version = "3.1.4", default-features = false }
 ra-ap-rustc_lexer = "0.185.0"
 relative-path = "2.0.4"
+jiff = { version = "1.0.3", default-features = false, features = ["std", "tzdb-bundle-always"] }
 rquickjs = { version = "0.15.0", features = ["loader", "parallel"] }
 rusqlite = { version = "0.43.0", features = ["bundled", "hooks"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -56,7 +57,7 @@ normal = ["rusqlite", "telar-core", "tempfile", "thiserror", "ureq"]
 dev = ["telar-scratch", "trybuild"]
 
 [workspace.metadata.dependencies.telar-js]
-normal = ["rquickjs", "telar-core"]
+normal = ["jiff", "rquickjs", "telar-core"]
 dev = ["telar-scratch"]
 
 [workspace.metadata.dependencies.telar-std]

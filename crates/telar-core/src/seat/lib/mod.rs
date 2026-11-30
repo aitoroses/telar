@@ -143,6 +143,7 @@ pub struct SeatRecord {
     binding: SeatKey,
     labels: SeatLabels,
     holder: SeatHolder,
+    work: BTreeSet<NonEmptyString>,
     phase: SeatPhase,
 }
 
@@ -156,6 +157,7 @@ impl SeatRecord {
             binding,
             labels,
             holder: SeatHolder::new(),
+            work: BTreeSet::new(),
             phase: SeatPhase::Active,
         }
     }
@@ -169,6 +171,13 @@ impl SeatRecord {
     }
     pub fn set_holder(&mut self, holder: SeatHolder) {
         self.holder = holder;
+    }
+    #[must_use]
+    pub fn has_work(&self, work_id: &NonEmptyString) -> bool {
+        self.work.contains(work_id)
+    }
+    pub fn record_work(&mut self, work_id: NonEmptyString) -> bool {
+        self.work.insert(work_id)
     }
     #[must_use]
     pub fn holds(&self, wanted: &SeatLabel) -> bool {

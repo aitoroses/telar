@@ -21,6 +21,7 @@ mod replay;
 mod runner_impl;
 mod sdk;
 mod show;
+mod sources;
 mod std_queries;
 mod suite;
 mod typescript;

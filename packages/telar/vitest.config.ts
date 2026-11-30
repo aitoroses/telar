@@ -4,6 +4,7 @@ const config: ViteUserConfig = defineConfig({
   test: {
     environment: "node",
     globalSetup: ["./tests/global-setup.ts"],
+    setupFiles: ["./tests/host-zone.ts"],
   },
 });
 
