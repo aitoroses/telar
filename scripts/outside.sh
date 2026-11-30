@@ -32,6 +32,10 @@ consume() {
   ) 2>&1
 }
 
+suite() {
+  (cd "$1/team" && env -i HOME="$1/home" PATH="$root/bin" telar test) 2>&1
+}
+
 for src in "$repo"/catalog/[0-9]*/ "$repo/examples/score/"; do
   name="$(basename "$src")"
   if [ -f "$src/installation.mjs" ]; then
@@ -46,20 +50,14 @@ for src in "$repo"/catalog/[0-9]*/ "$repo/examples/score/"; do
   else
     echo "$out" >&2
     fail "$name"
+    continue
   fi
-  for gap in "$src"gaps/*.ts; do
-    [ -e "$gap" ] || continue
-    expect="$(sed -n 's|^// expect: ||p' "$gap")"
-    [ -n "$expect" ] || { fail "$name/gaps/$(basename "$gap"): no // expect: line"; continue; }
-    work="$(team "$gap")"
-    if out="$(consume "$work" "$(basename "$gap")")"; then
-      fail "$name/gaps/$(basename "$gap") now passes: move it into $name/installation.ts"
-    elif grep -qF -- "$expect" <<<"$out"; then
-      echo "outside gap: $name/gaps/$(basename "$gap"): $expect"
-    else
-      echo "$out" >&2
-      fail "$name/gaps/$(basename "$gap") failed without \"$expect\""
-    fi
-  done
+  [ "$name" != score ] || continue
+  if out="$(suite "$work")"; then
+    echo "outside tested: $name: ${out##*$'\n'}"
+  elif ! grep -qF NO_TESTS <<<"$out"; then
+    echo "$out" >&2
+    fail "$name: telar test"
+  fi
 done
 exit "$failed"

@@ -7,6 +7,7 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::rc::Rc;
+    use telar_core::case::ReadScope;
     use telar_core::case::{
         DebtSubject::State, Engine, OpenCaseRequest, ReplayError, SendMessageRequest,
         replay_from_store,
@@ -41,7 +42,11 @@ mod tests {
     struct DenySecretGate;
 
     impl SendGate for DenySecretGate {
-        fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
+        fn decide(
+            &mut self,
+            input: &SendInput,
+            _read: &ReadScope<'_>,
+        ) -> Result<SendVerdict, GateError> {
             if input.rendered.contains("secret") {
                 let reason =
                     NonEmptyString::new("contains secret").map_err(|err| GateError::Failed {
@@ -86,7 +91,11 @@ mod tests {
     struct Recording(Rc<RefCell<Vec<SendInput>>>);
 
     impl SendGate for Recording {
-        fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
+        fn decide(
+            &mut self,
+            input: &SendInput,
+            _read: &ReadScope<'_>,
+        ) -> Result<SendVerdict, GateError> {
             self.0.borrow_mut().push(input.clone());
             Ok(SendVerdict::Allow)
         }
@@ -358,6 +367,7 @@ mod origin {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::rc::Rc;
+    use telar_core::case::ReadScope;
     use telar_core::case::{
         DebtSubject::State, Engine, SendMessageRequest, replay_from_store, replay_from_store_with,
     };
@@ -379,7 +389,11 @@ mod origin {
     struct BriefPolicy(Seen);
 
     impl SendGate for BriefPolicy {
-        fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
+        fn decide(
+            &mut self,
+            input: &SendInput,
+            _read: &ReadScope<'_>,
+        ) -> Result<SendVerdict, GateError> {
             self.0.borrow_mut().push(input.clone());
             let direct = matches!(
                 input.subject,

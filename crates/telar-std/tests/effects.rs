@@ -8,8 +8,7 @@ mod tests {
         CheckState, CommandExecutor, EffectExecError, GitEffectError, GitPushPolicy,
         GitPushRequest, GithubApiTarget, GithubEffectError, HttpExecutor, MergeGate, MergeMethod,
         MergeRequest, ProcessEffectError, ProcessEffectRequest, StdCommand, StdCommandOutput,
-        StdHttpRequest, StdHttpResponse, git_grep_count, git_push, github_merge_pr,
-        run_process_effect,
+        StdHttpRequest, StdHttpResponse, git_push, github_merge_pr, run_process_effect,
     };
 
     type CmdHandler = Box<dyn Fn(&StdCommand) -> Result<StdCommandOutput, EffectExecError>>;
@@ -186,15 +185,6 @@ mod tests {
         });
         let pushed = git_push(&ff, &req, &policy).unwrap();
         assert_eq!(pushed.local_head, "aaaa1111");
-    }
-
-    #[test]
-    fn git_grep_count_parses_counts_and_empty_result() {
-        let exec = StubCmd::new(|_| Ok(ok_cmd("src/a.ts:3\nsrc/b.ts:1\n")));
-        let rows = git_grep_count(&exec, "/repo", "node:fs", &[String::from("src")]).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].file, "src/a.ts");
-        assert_eq!(rows[0].count, 3);
     }
 
     fn mock_github_http(ci_conclusion: &'static str, head_sha: &'static str) -> StubHttp {

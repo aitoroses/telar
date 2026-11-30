@@ -190,4 +190,81 @@ const tests = [{ scenario: cost, proofs: [{ query: "usd-per-outcome", sql: usd, 
             .code(1)
             .stderr(contains("usage: telar test"));
     }
+
+    fn with_tests(name: &str, tests: &str) -> Scratch {
+        let (head, rest) = INSTALLATION.split_once("const tests = [").unwrap();
+        let (_, tail) = rest.split_once("export const demo").unwrap();
+        installed(
+            name,
+            &format!("{head}const tests = [{tests}];\nexport const demo{tail}"),
+        )
+    }
+
+    const STUCK: &str = r#"failsWith: "expected state start, got done""#;
+
+    #[test]
+    fn a_test_that_must_fail_holds_only_when_it_fails_with_its_text() {
+        let dir = with_tests(
+            "test-must-fail",
+            &format!(
+                r#"{{ scenario: scenario("demo/held", "start"), {STUCK} }},
+                   {{ scenario: scenario("demo/passes", "done"), {STUCK} }},
+                   {{ scenario: {{ ...scenario("demo/invalid", "start"), steps: [{{ input: {{ kind: "open", protocol: "nope", data: {{}}, as: "c" }} }}] }}, {STUCK} }}"#
+            ),
+        );
+        telar(&dir)
+            .arg("test")
+            .assert()
+            .code(1)
+            .stdout(contains(
+                r#"HELD test 0 (demo/held): fails with "expected state start, got done""#,
+            ))
+            .stderr(contains(
+                r#"FAILED test 1 (demo/passes): must fail with "expected state start, got done" and passed"#,
+            ))
+            .stderr(contains(
+                r#"FAILED test 2 (demo/invalid): must fail with "expected state start, got done" and failed otherwise:"#,
+            ))
+            .stderr(contains("INVALID test 2:"))
+            .stdout(contains("FAILED demo (3 scenarios, 0 trail proofs)"));
+    }
+
+    #[test]
+    fn a_held_mutant_alone_passes_the_run_and_explore_skips_it() {
+        let dir = with_tests(
+            "test-held-only",
+            &format!(
+                r#"{{ scenario: scenario("demo/go", "done") }}, {{ scenario: scenario("demo/held", "start"), {STUCK} }}"#
+            ),
+        );
+        telar(&dir)
+            .arg("test")
+            .assert()
+            .success()
+            .stdout(contains("HELD test 1 (demo/held)"))
+            .stdout(contains("TESTED demo (2 scenarios, 0 trail proofs)"));
+        telar(&dir)
+            .args(["explore", "--depth", "2"])
+            .assert()
+            .stdout(contains("SKIPPED test 1 (demo/held): must fail"));
+    }
+
+    #[test]
+    fn a_test_that_must_fail_refuses_proofs_and_an_empty_text() {
+        let dir = with_tests(
+            "test-must-fail-refusals",
+            r#"{ scenario: scenario("demo/empty", "start"), failsWith: "" },
+               { scenario: scenario("demo/proved", "start"), failsWith: "expected state", proofs: [{ query: "p", sql: "SELECT 1 AS one", params: {}, rows: [{ one: 1 }] }] }"#,
+        );
+        telar(&dir)
+            .arg("test")
+            .assert()
+            .code(1)
+            .stderr(contains(
+                "FAILED test 0 (demo/empty): failsWith must name the text the test fails with",
+            ))
+            .stderr(contains(
+                "FAILED test 1 (demo/proved): a test that must fail takes no proofs",
+            ));
+    }
 }

@@ -1,6 +1,6 @@
 mod lib;
 
 pub use self::lib::{
-    DEFAULT_MAX_STACK_BYTES, DEFAULT_MEMORY_BYTES, JsError, JsHostPowers, JsPlugin,
-    JsProcessBridge, Limits, VerifiedModule,
+    DEFAULT_MAX_STACK_BYTES, DEFAULT_MEMORY_BYTES, JsError, JsHostPowers, JsNetworkBridge,
+    JsPlugin, JsProcessBridge, JsReadBridge, Limits, VerifiedModule,
 };

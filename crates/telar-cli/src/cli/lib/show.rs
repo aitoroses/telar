@@ -174,7 +174,7 @@ fn binding_value(binding: &SeatKey) -> Value {
     }
 }
 
-fn seat_doc_value(seat: &SeatDoc) -> Value {
+pub(super) fn seat_doc_value(seat: &SeatDoc) -> Value {
     let labels: Map<String, Value> = seat
         .labels
         .iter()

@@ -1,5 +1,4 @@
 use super::Streams;
-use super::action_admit::admit_actions;
 use super::configuration::{admit_spec, installation_call};
 use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail_from};
 use super::home::{CliEnv, InstallationHome};
@@ -7,6 +6,7 @@ use super::installation::{evaluate_locked_config, verified_installation};
 use super::js_transport::JsTransport;
 use super::plugins::InstallationSource;
 use super::refusal::{cli_refusal, render_refusal};
+use super::seam_ids::admit_seam_ids;
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
 use std::rc::Rc;
@@ -48,7 +48,7 @@ fn run_adopt(cli_env: &CliEnv, err: &mut impl Write) -> Result<String, Refusal> 
     let evaluated = evaluate_locked_config()?;
     let name = config_name(&evaluated.value)?;
     let spec = load_candidate_spec(&evaluated.value)?;
-    admit_actions(&spec)?;
+    admit_seam_ids(&spec)?;
     let home = InstallationHome::resolve(&name, cli_env)
         .map_err(|msg| cli_refusal("HOME_ERROR", msg, "check XDG directories and configuration"))?;
     let data = home

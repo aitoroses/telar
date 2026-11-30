@@ -1,0 +1,129 @@
+#[cfg(test)]
+mod tests {
+    use assert_cmd::Command;
+    use serde_json::Value;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use telar_scratch::{Scratch, scratch};
+
+    struct World {
+        _root: Scratch,
+        dir: PathBuf,
+        bin: PathBuf,
+        xdg: [PathBuf; 3],
+        log: PathBuf,
+    }
+
+    impl World {
+        fn new(tag: &str, grants: &str) -> Self {
+            let root = scratch(tag).unwrap();
+            let (dir, bin) = (root.join("team"), root.join("bin"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::create_dir_all(&bin).unwrap();
+            let xdg = [root.join("cfg"), root.join("data"), root.join("state")];
+            let log = root.join("runner.log");
+            let w = Self {
+                _root: root,
+                dir,
+                bin,
+                xdg,
+                log,
+            };
+            let agent = format!(
+                "#!/bin/sh\nset -eu\ncase \"$1\" in\n  wake) cat >/dev/null; printf '%s\\n' \"$2\" >> '{}'; printf '{{\"ref\":\"th-%s\",\"state\":\"working\"}}\\n' \"$3\" ;;\n  poll) printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\nesac\n",
+                w.log.display()
+            );
+            let exec = w.bin.join("fake-agent");
+            fs::write(&exec, agent).unwrap();
+            let mut perms = fs::metadata(&exec).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&exec, perms).unwrap();
+            fs::write(
+                w.dir.join("installation.ts"),
+                INST.replace("GRANTS", grants),
+            )
+            .unwrap();
+            w.telar()
+                .args(["init", "./installation.ts"])
+                .assert()
+                .code(0);
+            fs::write(w.dir.join("telar.config.ts"), CONFIG).unwrap();
+            w
+        }
+
+        fn telar(&self) -> Command {
+            let mut c = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            c.current_dir(&self.dir)
+                .env_clear()
+                .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
+                .env("XDG_CONFIG_HOME", &self.xdg[0])
+                .env("XDG_DATA_HOME", &self.xdg[1])
+                .env("XDG_STATE_HOME", &self.xdg[2]);
+            c
+        }
+
+        fn reads(&self) -> Vec<Value> {
+            let text = fs::read_to_string(&self.log).unwrap_or_default();
+            text.lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        }
+    }
+
+    const INST: &str = concat!(
+        "import { answer, contract, defineClass, defineInstallation, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "const w = role(\"worker\", { view: \"lineage\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [w] });\n",
+        "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, contract(\"empty\", {}))] })] });\n",
+        "const none: StandardSchema<Record<string, never>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: () => ({ value: {} }) } };\n",
+        "const reader = defineRunner({ id: \"acme/runner/reader/1\", options: none,\n",
+        "  wake({ seat }, p) {\n",
+        "    const own = seat.binding.kind === \"case\" ? seat.binding.case_id : \"\";\n",
+        "    const other = own === \"c-000001\" ? \"c-000002\" : \"c-000001\";\n",
+        "    const seen = { seat: seat.seat, own: p.read.case(own)?.state ?? null, other: p.read.case(other) ?? null, lineage: p.read.lineage(own).map((c) => c.id), seats: p.read.seats({ eligibleFor: own, role: \"worker\" }).map((s) => s.id) };\n",
+        "    const out = p.process({ executable: \"fake-agent\", args: [\"wake\", JSON.stringify(seen), seat.seat] });\n",
+        "    return JSON.parse(out.stdout);\n  },\n",
+        "  poll({ ref }, p) { return JSON.parse(p.process({ executable: \"fake-agent\", args: [\"poll\", ref] }).stdout); },\n",
+        "  end() {},\n});\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\", \"read\"], runners: [reader],\n",
+        "  spec: ({ name }) => installation({ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
+        "    roster: { seating: {}, caps: {}, grants: { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }]GRANTS } } } }) });\n",
+        "export const { declare, call } = acme;\n",
+    );
+
+    const CONFIG: &str = concat!(
+        "import { acme as installation } from \"./installation.ts\";\n",
+        "export default installation.config({ name: \"acme\", initialCases: [{ kind: \"open\", protocol: \"work\", data: { title: \"A\" } }, { kind: \"open\", protocol: \"work\", data: { title: \"B\" } }],\n",
+        "  seating: { runner: \"acme/runner/reader/1\", roles: { worker: { binding: \"case\" } } } } as never);\n",
+    );
+
+    #[test]
+    fn a_runner_reads_its_seats_view_and_a_case_out_of_view_reads_as_absent() {
+        let w = World::new("read-power-runner", ", read: true");
+        w.telar().arg("check").assert().code(0);
+        w.telar().args(["host", "--once"]).assert().code(0);
+        let first = w
+            .reads()
+            .into_iter()
+            .find(|r| r["seat"] == "s-000001")
+            .unwrap();
+        assert_eq!(
+            first,
+            serde_json::json!({"seat": "s-000001", "own": "open", "other": null, "lineage": ["c-000001"], "seats": ["s-000001"]})
+        );
+    }
+
+    #[test]
+    fn a_runner_without_the_read_grant_is_refused_with_its_fix() {
+        let w = World::new("read-power-ungranted", "");
+        let out = w.telar().args(["host", "--once"]).assert().code(1);
+        let refusal: Value = serde_json::from_slice(&out.get_output().stderr).unwrap();
+        assert_eq!(refusal["code"], "GRANT_REFUSED");
+        assert!(
+            refusal["fix"].as_str().unwrap().contains(".read to true"),
+            "{refusal}"
+        );
+        assert_eq!(w.reads(), Vec::<Value>::new());
+    }
+}
