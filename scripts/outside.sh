@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+telar="${TELAR:?set TELAR to a built telar binary (just test does)}"
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-cargo build --quiet --locked -p telar-cli --manifest-path "$repo/Cargo.toml"
 root="$(mktemp -d)"
 trap 'rm -rf "$root"' EXIT
 mkdir "$root/bin"
-cp "$repo/target/debug/telar" "$root/bin/telar"
-echo "outside: built $("$root/bin/telar" --version)"
+cp "$telar" "$root/bin/telar"
+echo "outside: using $("$root/bin/telar" --version)"
 
 failed=0
 fail() {

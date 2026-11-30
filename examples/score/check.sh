@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
+telar="${TELAR:?set TELAR to a built telar binary (just test does)}"
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$repo"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-cargo build --quiet --locked -p telar-cli
 copy() {
   mkdir -p "$1"
   git ls-files -z examples/score | while IFS= read -r -d '' file; do
@@ -16,7 +16,7 @@ copy() {
 team="$work/team"
 copy "$team"
 mkdir "$team/new-team"
-cp target/debug/telar "$team/telar"
+cp "$telar" "$team/telar"
 cp "$team/telar" "$team"/installation.{mjs,d.mts} "$team/new-team/"
 (
   cd "$team"
