@@ -25,10 +25,7 @@ mod tests {
             let (hits, requests) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(vec![])));
             let (h, r) = (Arc::clone(&hits), Arc::clone(&requests));
             let handle = thread::spawn(move || {
-                for _ in 0..max {
-                    let Ok((mut s, _)) = listener.accept() else {
-                        break;
-                    };
+                for mut s in (0..max).filter_map(|_| listener.accept().ok().map(|(s, _)| s)) {
                     h.fetch_add(1, Ordering::SeqCst);
                     let mut buf = [0_u8; 4096];
                     let n = s.read(&mut buf).unwrap_or(0);
