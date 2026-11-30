@@ -87,7 +87,7 @@ Declare `runners: [...]` (any mix of `telar/std` runners such as `claudeCodeRunn
 - `report`, `holder`, and `work`: unknown report or work keys (such as legacy `labels`) are refused, `holder` maps non-empty strings to non-empty strings, and `work` items carry non-empty `id`/`startedAt`/`endedAt` and finite `readings`.
 - `wake` and `resume`: initial `wake` returns a non-empty `ref`; follow-up `wake` with that `ref` resumes it.
 - `poll` and `work`: `poll` returns a valid `RunnerReport` and repeated `work.id` values record once.
-- `ended` → `end`: reaching `ended` leads to `end({ seat, ref, options })`, with the same `seat` that `wake` received.
+- `ended` → `end`: reaching `ended` leads to `end({ seat, ref, options })`, with the same `seat` that `wake` received. `end` is idempotent: a second `end` on the same `ref` must not throw, because the host calls `end` again if it stops between a successful `end` and recording it.
 - `grant`: an ungranted `powers.process` call fails with `GRANT_REFUSED`.
 
 Run `checkRunner` directly against `claudeCodeRunner` and against any installation runner built with `defineRunner`.
