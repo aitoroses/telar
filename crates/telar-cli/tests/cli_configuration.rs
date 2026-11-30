@@ -215,6 +215,21 @@ export default cfg;
         assert_eq!(fs::read_to_string(dir.join("telar.lock")).unwrap(), lock);
     }
 
+    fn make_types_stale(dir: &Path) -> String {
+        let spec_types = dir.join(".telar/types/telar/spec.ts");
+        let fresh = fs::read_to_string(&spec_types).unwrap();
+        fs::write(&spec_types, "export type Stale = never;\n").unwrap();
+        fs::remove_file(dir.join(".telar/types/telar/std.ts")).unwrap();
+        fresh
+    }
+
+    fn assert_types_fresh(dir: &Path, fresh: &str) {
+        let spec = fs::read_to_string(dir.join(".telar/types/telar/spec.ts")).unwrap();
+        assert_eq!(spec, fresh, "check did not refresh spec.ts");
+        let std_types = dir.join(".telar/types/telar/std.ts");
+        assert!(std_types.is_file(), "check did not restore std.ts");
+    }
+
     #[test]
     fn embedded_telar_sdk_resolves_spec_std_and_scenario_without_node() {
         let dir = scratch("embed-sdk-outside").unwrap();
@@ -241,6 +256,8 @@ export default cfg;
             );
         }
 
+        let fresh = make_types_stale(&dir);
+
         let mut check_cmd = telar(&dir);
         check_cmd.env("XDG_CACHE_HOME", &cache);
         check_cmd
@@ -248,6 +265,7 @@ export default cfg;
             .assert()
             .success()
             .stdout(contains("CHECKED demo (1 scenarios, replay ok"));
+        assert_types_fresh(&dir, &fresh);
 
         let lock = fs::read_to_string(dir.join("telar.lock")).unwrap();
         let locked: Value = serde_json::from_str(&lock).unwrap();

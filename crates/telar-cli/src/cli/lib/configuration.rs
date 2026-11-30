@@ -10,7 +10,7 @@ use super::sdk::{
     PathMapping, TYPES_DIR, add_sdk_types, is_sdk_module_key, is_sdk_specifier,
     materialize_sdk_types, sdk_js_modules,
 };
-use super::typescript::{TS_CONFIG, check_types, strip_types};
+use super::typescript::{TS_CONFIG, TSRS_VERSION, check_types, strip_types};
 use super::{
     Streams, default_evaluators, default_validators, grant_for_path, normalize_lexical,
     outcome_lines,
@@ -162,8 +162,22 @@ fn init(source: &str) -> Result<(), ConfigFailure> {
     let config = format!(
         "import {{ {name} as installation }} from {specifier};\n\nexport default installation.config({{ name: {name} }});\n"
     );
-    let mut path_mappings = materialize_sdk_types(&files)?;
-    if let Some(release) = GitHubRelease::parse(source)? {
+    let path_mappings = write_editor_types(&files, [source])?;
+    let ts_config = add_types_paths(&path_mappings)?;
+    write_if_same(&files, TS_CONFIG_PATH, &ts_config)?;
+    write_if_same(&files, LOCK, &lock)?;
+    Ok(write_if_same(&files, &path, &config)?)
+}
+
+fn write_editor_types<'a>(
+    files: &FilesPower,
+    sources: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<PathMapping>, String> {
+    let mut path_mappings = materialize_sdk_types(files)?;
+    for source in sources {
+        let Some(release) = GitHubRelease::parse(source)? else {
+            continue;
+        };
         let (types, _) = release.declarations()?;
         let target = format!("{TYPES_DIR}/{}.d.mts", sha256_hex(source));
         files
@@ -174,10 +188,7 @@ fn init(source: &str) -> Result<(), ConfigFailure> {
             target: format!("./{target}"),
         });
     }
-    let ts_config = add_types_paths(&path_mappings)?;
-    write_if_same(&files, TS_CONFIG_PATH, &ts_config)?;
-    write_if_same(&files, LOCK, &lock)?;
-    Ok(write_if_same(&files, &path, &config)?)
+    Ok(path_mappings)
 }
 
 fn write_if_same(files: &FilesPower, path: &str, text: &str) -> Result<(), String> {
@@ -200,6 +211,7 @@ struct AdmittedConfig {
     raw_spec: Value,
     spec: InstallationSpec,
     lock: String,
+    imports: Vec<String>,
 }
 
 fn admitted_config() -> Result<AdmittedConfig, ConfigFailure> {
@@ -242,6 +254,7 @@ fn admitted_config() -> Result<AdmittedConfig, ConfigFailure> {
         raw_spec,
         spec,
         lock,
+        imports: collected.into_keys().collect(),
     })
 }
 
@@ -254,6 +267,9 @@ fn check_config() -> Result<CheckedInstallation, ConfigFailure> {
     files
         .replace_string(LOCK, &admitted.lock)
         .map_err(|err| err.to_string())?;
+    if files.exists(TYPES_DIR).map_err(|err| err.to_string())? {
+        write_editor_types(&files, admitted.imports.iter().map(String::as_str))?;
+    }
     Ok(CheckedInstallation {
         name: admitted.name,
         spec: admitted.spec,
@@ -421,7 +437,7 @@ fn check_config_types(
 }
 
 fn types_key(files: &[(String, String)], ts_config: &str) -> String {
-    let mut inputs = String::from(env!("CARGO_PKG_VERSION"));
+    let mut inputs = format!("{}\0{TSRS_VERSION}", env!("CARGO_PKG_VERSION"));
     for (path, text) in files {
         inputs.extend(["\0", path, "\0", text]);
     }
