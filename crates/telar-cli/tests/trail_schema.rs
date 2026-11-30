@@ -72,6 +72,7 @@ export function call(frame) {{
   if (frame.point === "install:spec") return answer(spec);
   if (frame.point === "install:pack") return answer([]);
   if (frame.point === "install:test") return answer(tests);
+  if (frame.point === "install:query-rows") return answer(frame.args.rows);
   if (frame.point === "hook:guild.send") return answer(JSON.stringify(frame).includes("m-1") ? {{ allow: false, reason: "held" }} : {{ allow: true }});
   return {{ type: "error", id: frame.id, code: "UNKNOWN_POINT", message: frame.point }};
 }}
@@ -152,7 +153,7 @@ export function call(frame) {{
         let proofs: Vec<Value> = TABLES
             .iter()
             .map(
-                |table| json!({"name": table, "sql": format!("SELECT * FROM {table}"), "rows": []}),
+                |table| json!({"query": table, "sql": format!("SELECT * FROM {table}"), "params": {}, "rows": []}),
             )
             .collect();
         let tests: Vec<Value> = SCENARIOS
