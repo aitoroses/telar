@@ -30,6 +30,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/pieces.ts"),
     ),
     (
+        "query.ts",
+        include_str!("../../../../../packages/telar/src/query.ts"),
+    ),
+    (
         "protocol.ts",
         include_str!("../../../../../packages/telar/src/protocol.ts"),
     ),
@@ -68,6 +72,10 @@ const SDK_FILES: &[(&str, &str)] = &[
     (
         "std.ts",
         include_str!("../../../../../packages/telar/src/std.ts"),
+    ),
+    (
+        "std/accuracy.ts",
+        include_str!("../../../../../packages/telar/src/std/accuracy.ts"),
     ),
     (
         "std/ack.ts",

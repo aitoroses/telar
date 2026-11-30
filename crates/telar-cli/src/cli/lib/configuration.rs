@@ -441,10 +441,18 @@ pub(super) fn installation_call(
     point: &str,
     config: &Value,
 ) -> Result<Value, String> {
+    installation_call_with(transport, point, json!({ "config": config }))
+}
+
+pub(super) fn installation_call_with(
+    transport: &mut JsTransport,
+    point: &str,
+    args: Value,
+) -> Result<Value, String> {
     let call = StdioFrame::Call {
         id: point.to_owned(),
         point: point.to_owned(),
-        args: Some(json!({ "config": config })),
+        args: Some(args),
         wrap: None,
     };
     match transport

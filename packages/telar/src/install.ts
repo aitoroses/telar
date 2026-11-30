@@ -1,4 +1,5 @@
 import { compile, type Installation } from "./compile.js";
+import { QueryError, decodeQueryRows, type Query } from "./query.js";
 import type { TelarScenarioV1 } from "./scenario/types.js";
 import type { TelarSpecV1 } from "./types.js";
 
@@ -66,6 +67,7 @@ export interface DefineInstallationInput<
   readonly test?: (config: OutputConfig, spec: TelarSpecV1) => readonly InstallationTest[];
   readonly admit?: (config: OutputConfig) => readonly AdmissionProblem[];
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
+  readonly queries?: readonly Query[];
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
   readonly wraps?: readonly string[];
@@ -129,9 +131,30 @@ interface RuntimeInstallInput {
   test?(config: InstallationConfigBase, spec: TelarSpecV1): readonly InstallationTest[];
   admit?(config: InstallationConfigBase): readonly AdmissionProblem[];
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
+  readonly queries?: readonly Query[];
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
   readonly wraps?: readonly string[];
+}
+
+function queryTable(queries: readonly Query[]): ReadonlyMap<string, Query> {
+  const table = new Map<string, Query>();
+  for (const query of queries) {
+    if (table.has(query.name)) {
+      throw new QueryError("INVALID_QUERY", `query ${query.name} is declared twice`);
+    }
+    table.set(query.name, query);
+  }
+  return table;
+}
+
+function queryRows(queries: ReadonlyMap<string, Query>, args: unknown): readonly unknown[] {
+  const name = isRec(args) ? args["name"] : undefined;
+  const query = typeof name === "string" ? queries.get(name) : undefined;
+  if (query === undefined) {
+    throw new QueryError("UNKNOWN_QUERY", `no declared query named ${JSON.stringify(name)}`);
+  }
+  return decodeQueryRows(query, isRec(args) ? args["rows"] : undefined);
 }
 
 export function defineInstallation<
@@ -153,6 +176,7 @@ export function defineInstallation(
   input: RuntimeInstallInput,
 ): DefinedInstallation<string, InstallationConfigBase, InstallationConfigBase> {
   const fills = input.fills ?? {};
+  const queries = queryTable(input.queries ?? []);
   const declare: DeclareFrame = Object.freeze({
     type: "declare",
     v: 1,
@@ -213,13 +237,20 @@ export function defineInstallation(
         const tests = input.test !== undefined ? [...input.test(cfg, compiled)] : [];
         return { type: "answer", id, value: tests };
       }
+      if (point === "install:queries") {
+        const declared = [...queries.values()].map(({ name, sql }) => ({ name, sql }));
+        return { type: "answer", id, value: declared };
+      }
+      if (point === "install:query-rows") {
+        return { type: "answer", id, value: queryRows(queries, args) };
+      }
       const handler = fills[point];
       if (handler !== undefined) {
         return { type: "answer", id, value: handler(args) };
       }
       return errorReply(id, "UNKNOWN_POINT", `Unsupported extension point ${point}`);
     } catch (err) {
-      if (err instanceof PluginCallError) {
+      if (err instanceof PluginCallError || err instanceof QueryError) {
         return errorReply(id, err.code, err.message);
       }
       const message = err instanceof Error ? err.message : String(err);

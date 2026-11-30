@@ -21,6 +21,16 @@ export {
 } from "./compile.js";
 export { guide, type Guide } from "./guide.js";
 export {
+  QueryError,
+  decodeQueryRows,
+  defineQuery,
+  type Query,
+  type QueryRowIssue,
+  type QueryRowIssuePath,
+  type QueryRowResult,
+  type QueryRowSchema,
+} from "./query.js";
+export {
   ack,
   action,
   bound,

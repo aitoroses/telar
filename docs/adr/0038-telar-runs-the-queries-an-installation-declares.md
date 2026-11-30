@@ -21,4 +21,9 @@ write SQL against that contract. As with `telar.show/1` in
 additions keep the current version. Removing or renaming a published table
 or field requires a new version.
 
-Implementation is tracked in [telar#131](https://github.com/aitoroses/telar/issues/131).
+An installation lists its queries in `defineInstallation({ queries })`, each made
+by `defineQuery({ name, sql, row })` from `telar/spec`. `row` is a Standard
+Schema; an Effect schema passes through `Schema.toStandardSchemaV1`. `telar/std`
+ships `judgmentAccuracy`. `telar show <query>` runs one
+([ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md)).
+Built in [telar#131](https://github.com/aitoroses/telar/issues/131).

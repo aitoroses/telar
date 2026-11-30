@@ -14,6 +14,7 @@ mod installation;
 mod js_transport;
 mod lock_schema;
 mod plugins;
+mod query;
 mod refusal;
 mod release;
 mod sdk;
@@ -32,6 +33,7 @@ use self::explore::{ExploreArgs, cmd_explore, parse_explore_args};
 use self::home::CliEnv;
 use self::host::{HostMode, cmd_host, parse_host_args};
 use self::installation::verified_installation;
+use self::query::cmd_query;
 use self::refusal::render_refusal;
 use self::show::{ShowArgs, Verb, cmd_show, parse_show_args};
 use self::suite::cmd_test;
@@ -74,6 +76,7 @@ enum Command {
     CheckDraft(DraftFileArgs),
     Answer(AnswerCommand),
     Show(ShowArgs),
+    Query(String),
     Apply(ApplyArgs),
     Host(HostMode),
 }
@@ -117,6 +120,7 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
         Ok(Command::CheckDraft(file_args)) => cmd_check_draft(&file_args, &mut streams),
         Ok(Command::Answer(answer_cmd)) => cmd_answer(&answer_cmd, &cli_env, &mut streams),
         Ok(Command::Show(show_args)) => cmd_show(&show_args, &cli_env, &mut streams),
+        Ok(Command::Query(name)) => cmd_query(&name, &cli_env, &mut streams),
         Ok(Command::Apply(apply_args)) => cmd_apply(&apply_args, &mut streams),
         Ok(Command::Host(mode)) => cmd_host(mode, &cli_env, &mut streams),
         Err(msg) => {
@@ -153,6 +157,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         (Some("answer"), _) => {
             parse_answer_args(args.get(1..).unwrap_or_default()).map(Command::Answer)
         }
+        (Some("show"), Some(name)) if args.len() == 2 && !name.starts_with('-') => {
+            Ok(Command::Query(name.to_owned()))
+        }
         (Some("show"), _) => {
             parse_show_args(args.get(1..).unwrap_or_default(), Verb::Show).map(Command::Show)
         }
@@ -168,7 +175,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             parse_explore_args(args.get(2..).unwrap_or_default()).map(Command::ScenarioExplore)
         }
         _ => Err(String::from(
-            "usage: telar <--version | init <installation> | adopt | test | host [--once] | apply ... | draft ... | check [file | scenario ...] | answer ... | show ... | read ... | scenario replay <trail.sqlite> | scenario explore ...>",
+            "usage: telar <--version | init <installation> | adopt | test | host [--once] | apply ... | draft ... | check [file | scenario ...] | answer ... | show [<query>] ... | read ... | scenario replay <trail.sqlite> | scenario explore ...>",
         )),
     }
 }
