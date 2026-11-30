@@ -61,7 +61,7 @@
     "actions": {
       "type": "object",
       "description": "Declared world actions keyed by action id. Decided action fields (class, revert, release) are admitted cleanly and reported UNSUPPORTED until the actions slice.",
-      "propertyNames": { "$ref": "#/$defs/namespacedOrId" },
+      "propertyNames": { "$ref": "#/$defs/actionId" },
       "additionalProperties": { "$ref": "#/$defs/actionDecl" }
     },
     "messages": {
@@ -94,6 +94,11 @@
       "type": "string",
       "minLength": 1,
       "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "actionId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^([a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?|[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*/action/[a-z][a-z0-9-]*/[1-9][0-9]*)$"
     },
     "namespacedOrId": {
       "type": "string",
@@ -412,11 +417,11 @@
           "description": "Optional authorization/risk class governing this action (admitted in m1; execution UNSUPPORTED until actions slice)."
         },
         "revert": {
-          "$ref": "#/$defs/namespacedOrId",
+          "$ref": "#/$defs/actionId",
           "description": "Optional compensating action id on rollback (admitted in m1; execution UNSUPPORTED until actions slice)."
         },
         "release": {
-          "$ref": "#/$defs/namespacedOrId",
+          "$ref": "#/$defs/actionId",
           "description": "Optional cleanup/release action id on cancel or close (admitted in m1; execution UNSUPPORTED until actions slice)."
         },
         "reversible": { "type": "boolean" },
@@ -814,7 +819,7 @@
           "required": ["kind", "action", "args"],
           "properties": {
             "kind": { "const": "call-action" },
-            "action": { "$ref": "#/$defs/namespacedOrId" },
+            "action": { "$ref": "#/$defs/actionId" },
             "args": {
               "type": "object",
               "additionalProperties": { "$ref": "#/$defs/argValue" }

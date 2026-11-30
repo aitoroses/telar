@@ -627,7 +627,7 @@ const decision = contract("release-decision", t.union({ Hold: {}, Publish: {} })
 const user = role("user", { view: "all" });
 const usersYes = defineClass("users-yes", { authorized: [user], admitsImpossible: true });
 const ciGreen = check("train.ci-green", { input: version });
-const publish = action("train.publish", {
+const publish = action("releases/action/publish/1", {
   input: version,
   output: contract("empty", {}),
   class: usersYes,
