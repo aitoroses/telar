@@ -17,6 +17,7 @@ import {
   type QueryParam,
 } from "./query.js";
 import { ObserverError, type AnyObserver } from "./observer.js";
+import { ActionError, type RunnableAction } from "./pieces.js";
 import { PowerError, hostWorldPowers } from "./powers.js";
 import { RunnerError, type AnyRunner, type RunnerPoint } from "./runner.js";
 import { SourceError, type AnySource, type SourcesConfig } from "./source.js";
@@ -41,7 +42,7 @@ export interface InstallationConfigBase<
   readonly sources?: SourcesConfig<Sources> | undefined;
 }
 
-/** Runs a declared query on the scenario's trail, as `telar show` runs it, and expects its decoded rows. */
+/** Runs a declared query on the scenario's trail, as `telar query` runs it, and expects its decoded rows. */
 export interface TrailProof<Row = unknown, A extends QueryArgs = QueryArgs> {
   readonly query: Query<Row, A>;
   readonly args?: QueryArgInput<A>;
@@ -113,6 +114,7 @@ export interface DefineInstallationInput<
   readonly sources?: Sources;
   readonly evaluators?: readonly AnyEvaluator[];
   readonly observers?: readonly AnyObserver[];
+  readonly actions?: readonly RunnableAction[];
   readonly seating?: Seating<Runners>;
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
@@ -211,6 +213,7 @@ interface RuntimeInstallInput {
   readonly sources?: readonly AnySource[];
   readonly evaluators?: readonly AnyEvaluator[];
   readonly observers?: readonly AnyObserver[];
+  readonly actions?: readonly RunnableAction[];
   readonly seating?: Seating<readonly AnyRunner[]>;
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
@@ -249,10 +252,7 @@ function resolveQuery(queries: ReadonlyMap<string, Query>, args: unknown): Query
       ok: false,
       code: "UNKNOWN_QUERY",
       message: `the installation declares no query ${JSON.stringify(name)}`,
-      fix:
-        known.length > 0
-          ? `Run one of: ${known.join(", ")}.`
-          : "Declare it in defineInstallation({ queries }).",
+      fix: `${known.length > 0 ? `Run one of: ${known.join(", ")}. ` : ""}Declare a query in defineInstallation({ queries }); telar/std ships cases and caseStory.`,
     };
   }
   const usage = `Run ${queryUsage(query)}.`;
@@ -406,6 +406,40 @@ function callEvaluator(
   return decodeEvaluation(id, evaluator.evaluate(args));
 }
 
+function actionTable(
+  installationName: string,
+  actions: readonly RunnableAction[],
+): ReadonlyMap<string, RunnableAction> {
+  const table = new Map<string, RunnableAction>();
+  for (const action of actions) {
+    const ns = action.id.slice(0, action.id.indexOf("/action/"));
+    if (ns !== installationName && ns !== "telar.std") {
+      throw new ActionError(
+        "INVALID_ACTION",
+        `action id ${JSON.stringify(action.id)} must belong to installation ${JSON.stringify(installationName)} or be a std action`,
+      );
+    }
+    if (table.has(action.id)) {
+      throw new ActionError("INVALID_ACTION", `action ${action.id} is declared twice`);
+    }
+    table.set(action.id, action);
+  }
+  return table;
+}
+
+function runAction(actions: ReadonlyMap<string, RunnableAction>, args: unknown): unknown {
+  const id = isRec(args) ? args["action"] : undefined;
+  const action = typeof id === "string" ? actions.get(id) : undefined;
+  if (action === undefined) {
+    throw new ActionError("UNKNOWN_ACTION", `no declared action named ${JSON.stringify(id)}`);
+  }
+  const input = isRec(args) ? args["input"] : undefined;
+  if (!isRec(input)) {
+    throw new ActionError("INVALID_INPUT", `action ${action.id} input must be an object`);
+  }
+  return action.run(input, hostWorldPowers());
+}
+
 function observerTable(observers: readonly AnyObserver[]): ReadonlyMap<string, AnyObserver> {
   const table = new Map<string, AnyObserver>();
   for (const observer of observers) {
@@ -485,12 +519,14 @@ export function defineInstallation(
   const sources = sourceTable(sourceList);
   const evaluators = evaluatorTable(input.name, input.evaluators ?? [], fills);
   const observers = observerTable(input.observers ?? []);
+  const actions = actionTable(input.name, input.actions ?? []);
   const fillKeys = [
     ...Object.keys(fills),
     ...(runners.size > 0 ? RUNNER_FILL_POINTS : []),
     ...(sources.size > 0 ? ["source:poll"] : []),
     ...[...evaluators.keys()].map((id) => `${EVALUATOR_POINT}${id}`),
     ...(observers.size > 0 ? ["observer:observe"] : []),
+    ...(actions.size > 0 ? ["action:run"] : []),
   ];
   const declare: DeclareFrame = Object.freeze({
     type: "declare",
@@ -606,6 +642,12 @@ export function defineInstallation(
           value: checked.ok ? { ok: true } : { ok: false, issues: checked.issues },
         };
       }
+      if (point === "install:actions") {
+        return { type: "answer", id, value: [...actions.keys()] };
+      }
+      if (actions.size > 0 && point === "action:run") {
+        return { type: "answer", id, value: runAction(actions, args) };
+      }
       if (observers.size > 0 && point === "observer:observe") {
         const value = resolveObserver(observers, args).dispatch(args, hostWorldPowers());
         return { type: "answer", id, value };
@@ -631,6 +673,7 @@ export function defineInstallation(
     } catch (err) {
       if (
         err instanceof PluginCallError ||
+        err instanceof ActionError ||
         err instanceof EvaluatorError ||
         err instanceof QueryError ||
         err instanceof RunnerError ||

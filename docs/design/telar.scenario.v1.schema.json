@@ -83,11 +83,6 @@
           "description": "Declarative HTTP response stubs matched by method and path for world observers.",
           "items": { "$ref": "#/$defs/networkStub" }
         },
-        "process": {
-          "type": "array",
-          "description": "Process stubs for the installation's pieces (ADR 0045 point 6). When present, awaited checks run the installation's observers after each step, and powers.process answers from the first stub matching executable (and args and stdin when the stub gives them), under the roster grants of the calling piece's namespace.",
-          "items": { "$ref": "#/$defs/processStub" }
-        },
         "seats": {
           "type": "object",
           "description": "Optional scripted seat responses keyed by role name.",
@@ -150,19 +145,6 @@
             }
           }
         }
-      }
-    },
-    "processStub": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["executable", "stdout"],
-      "properties": {
-        "executable": { "type": "string", "minLength": 1 },
-        "args": { "type": "array", "items": { "type": "string" } },
-        "stdin": { "type": "string" },
-        "exitCode": { "type": "integer", "minimum": 0, "maximum": 255, "default": 0 },
-        "stdout": { "type": "string" },
-        "stderr": { "type": "string" }
       }
     },
     "networkStub": {

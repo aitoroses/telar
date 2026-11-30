@@ -3,10 +3,10 @@ mod types;
 
 pub use self::types::{
     ActionStub, AwaitedCheckExpect, CountExpect, DebtExpect, FieldProblemExpect,
-    InstructionFieldExpect, InstructionsExpect, LoadedScenario, NetworkStub, ProcessStub,
-    ResultExpect, RoleDebts, ScenarioInput, ScenarioSeatBinding, ScenarioStep, ScenarioWorld,
-    ScriptedSeatReply, SeatDebtExpect, StepBind, StepExpect, TrailExpect, TrailScope,
-    UnsupportedNotice, ValidationIssue, ViewExpect, WorldExpect,
+    InstructionFieldExpect, InstructionsExpect, LoadedScenario, NetworkStub, ResultExpect,
+    RoleDebts, ScenarioInput, ScenarioSeatBinding, ScenarioStep, ScenarioWorld, ScriptedSeatReply,
+    SeatDebtExpect, StepBind, StepExpect, TrailExpect, TrailScope, UnsupportedNotice,
+    ValidationIssue, ViewExpect, WorldExpect,
 };
 
 use self::steps::{extract_data_map, join, parse_live_input, parse_steps};
@@ -360,7 +360,6 @@ fn parse_world(
             seats: BTreeMap::new(),
             actions: BTreeMap::new(),
             network: Vec::new(),
-            process: None,
             unsupported_fields: Vec::new(),
         };
     };
@@ -387,16 +386,11 @@ fn parse_world(
         .get("network")
         .and_then(ExactJson::as_array)
         .map_or_default(|items| parse_world_network(items, issues));
-    let process = map
-        .get("process")
-        .and_then(ExactJson::as_array)
-        .map(|items| items.iter().filter_map(parse_process_stub).collect());
     ScenarioWorld {
         clock_start,
         seats,
         actions,
         network,
-        process,
         unsupported_fields: world_notices(map),
     }
 }
@@ -422,33 +416,6 @@ fn world_notices(map: &BTreeMap<String, ExactJson>) -> Vec<UnsupportedNotice> {
         }
     }
     unsup
-}
-
-fn parse_process_stub(item: &ExactJson) -> Option<ProcessStub> {
-    let obj = item.as_object()?;
-    let text = |key: &str| {
-        obj.get(key)
-            .and_then(ExactJson::as_str)
-            .map(ToOwned::to_owned)
-    };
-    let args = obj.get("args").and_then(ExactJson::as_array).map(|list| {
-        list.iter()
-            .filter_map(ExactJson::as_str)
-            .map(ToOwned::to_owned)
-            .collect()
-    });
-    let exit_code = obj
-        .get("exitCode")
-        .and_then(JsonInteger::from_exact)
-        .map_or(Some(0), |n| i32::try_from(n.as_i64()).ok())?;
-    Some(ProcessStub {
-        executable: text("executable")?,
-        args,
-        stdin: text("stdin"),
-        exit_code,
-        stdout: text("stdout")?,
-        stderr: text("stderr").unwrap_or_default(),
-    })
 }
 
 fn parse_world_network(items: &[ExactJson], issues: &mut Vec<ValidationIssue>) -> Vec<NetworkStub> {

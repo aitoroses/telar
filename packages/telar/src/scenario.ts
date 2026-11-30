@@ -51,7 +51,6 @@ export {
   type NamespacedInput,
   type NetworkStub,
   type OpenInput,
-  type ProcessStub,
   type ProtocolInput,
   type ReadInput,
   type ResultExpect,

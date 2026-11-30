@@ -76,18 +76,7 @@ pub struct ScenarioWorld {
     pub seats: BTreeMap<RoleName, Vec<ScriptedSeatReply>>,
     pub actions: BTreeMap<ActionId, ActionStub>,
     pub network: Vec<NetworkStub>,
-    pub process: Option<Vec<ProcessStub>>,
     pub unsupported_fields: Vec<UnsupportedNotice>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProcessStub {
-    pub executable: String,
-    pub args: Option<Vec<String>>,
-    pub stdin: Option<String>,
-    pub exit_code: i32,
-    pub stdout: String,
-    pub stderr: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

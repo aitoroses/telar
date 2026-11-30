@@ -57,13 +57,15 @@ export {
   type RunnerState,
   type RunnerWakeInput,
   type RunnerWork,
-  type StandardSchema,
-  type StandardSchemaIssue,
-  type StandardSchemaIssuePath,
-  type StandardSchemaResult,
   type StandardValidation,
   validateStandard,
 } from "./runner.js";
+export type {
+  StandardSchema,
+  StandardSchemaIssue,
+  StandardSchemaIssuePath,
+  StandardSchemaResult,
+} from "./standard-schema.js";
 export { formatIsoUtc, parseIsoUtc, zoneOffset } from "./iso.js";
 export {
   ObserverError,
@@ -81,10 +83,14 @@ export {
 export {
   PowerError,
   hostWorldPowers,
+  type WorldHttpMethod,
+  type WorldNetworkRequest,
+  type WorldNetworkResponse,
   type WorldPowers,
   type WorldProcessRequest,
   type WorldProcessResult,
 } from "./powers.js";
+export { fakeRead, type FakeReadSeat, type Read, type ReadSeatsFilter } from "./read.js";
 export {
   SourceError,
   defineSource,
@@ -118,13 +124,10 @@ export {
   type StdEvaluatorId,
 } from "./evaluator.js";
 export {
-  CaseStoryRow,
-  CasesRow,
   QueryError,
   bindQuery,
   decodeQueryRows,
   defineQuery,
-  type CasePhase,
   type NoQueryArgs,
   type Query,
   type QueryArg,
@@ -139,10 +142,12 @@ export {
 } from "./query.js";
 export {
   ack,
-  action,
+  ActionError,
   bound,
   check,
+  defineAction,
   defineClass,
+  isValidActionId,
   message,
   msg,
   openOnMiss,
@@ -175,6 +180,7 @@ export {
   type NamedBound,
   type ProtocolTarget,
   type Role,
+  type RunnableAction,
   type RoleBriefOverride,
   type RoleViewOverride,
   type SeatLabelsDef,
