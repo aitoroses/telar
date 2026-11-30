@@ -17,8 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use telar_core::case::{AwaitedCheck, CaseSnapshot, Engine, EngineError, ReplayedWorld};
 use telar_core::protocol::{
-    CaseId, DataMap, FieldProblem, Namespace, NamespacedName, RoleName, ValidatorRegistry,
-    canonicalize_json, data_map_to_value,
+    CaseId, DataMap, FieldProblem, InstallationSpec, Namespace, NamespacedName, RoleName,
+    ValidatorRegistry, canonicalize_json, data_map_to_value,
 };
 use telar_core::trail::{
     Entry, ExtensionObservation, ExtensionOutcome, ExtensionPoint, Fact, MemoryTrailStore,
@@ -318,7 +318,7 @@ struct ExecOutput {
 struct StepCtx<'a> {
     engine: &'a mut Engine<SqliteTrailStore, ManualClock>,
     aliases: &'a mut BTreeMap<String, String>,
-    plugins: &'a RefCell<PluginHost>,
+    plugins: &'a Rc<RefCell<PluginHost>>,
     scenario_config: Option<&'a Value>,
 }
 
@@ -494,6 +494,7 @@ fn run_single_input(
         ScenarioInput::Cancel { case_alias, reason } => {
             Ok(run_cancel_input(ctx, case_alias, reason))
         }
+        ScenarioInput::Adopt { spec } => Ok(run_adopt_input(ctx, spec)),
         ScenarioInput::Open { .. }
         | ScenarioInput::BindSeat { .. }
         | ScenarioInput::CloseSeat { .. }
@@ -533,7 +534,7 @@ pub struct LiveApplied {
 pub fn apply_live_input(
     engine: &mut Engine<SqliteTrailStore, ManualClock>,
     input: &LiveInput,
-    plugins: &RefCell<PluginHost>,
+    plugins: &Rc<RefCell<PluginHost>>,
 ) -> LiveApplied {
     let stored = match engine.store().read_all() {
         Ok(stored) => stored,
@@ -655,6 +656,32 @@ fn run_extension_input(
         Err(err) => Err(ScenarioOutcome::Failed {
             failures: vec![ScenarioFailure::new(idx, "plugin", err.to_string())],
         }),
+    }
+}
+
+fn run_adopt_input(ctx: &mut StepCtx<'_>, spec: &InstallationSpec) -> StepResult {
+    let seats = ctx.engine.adopting_seats(spec);
+    let [seat] = seats.as_slice() else {
+        return StepResult::custom_err(
+            "ADOPTION_REFUSED",
+            format!(
+                "adopt needs exactly one active governing-class seat, found {}",
+                seats.len()
+            ),
+        );
+    };
+    let mut gate: Option<Box<dyn SendGate>> = None;
+    if let Some(hook) = &spec.cases().hooks().send
+        && spec.cases().hooks().send != ctx.engine.cases_spec().hooks().send
+    {
+        match StdioSendGate::from_host(hook.clone(), Rc::clone(ctx.plugins)) {
+            Ok(stdio) => gate = Some(Box::new(stdio)),
+            Err(err) => return StepResult::custom_err("PLUGIN_REQUIRED", err.to_string()),
+        }
+    }
+    match ctx.engine.adopt_spec(spec.clone(), seat, gate) {
+        Ok(entry) => StepResult::ok(entry.into_iter().collect()),
+        Err(err) => StepResult::err(&err),
     }
 }
 

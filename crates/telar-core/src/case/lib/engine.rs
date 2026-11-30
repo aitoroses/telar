@@ -467,6 +467,15 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         )
     }
 
+    #[must_use]
+    pub fn adopting_seats(&self, spec: &InstallationSpec) -> Vec<SeatId> {
+        self.seats()
+            .keys()
+            .filter(|seat| self.plan_adoption(spec, seat).is_ok())
+            .cloned()
+            .collect()
+    }
+
     pub fn adopt_spec(
         &mut self,
         spec: InstallationSpec,

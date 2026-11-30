@@ -499,6 +499,14 @@
         "caseData": {
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/jsonObject" }
+        },
+        "guides": {
+          "type": "object",
+          "description": "Step guides the seat's brief shows for each case, read at the case's spec version.",
+          "additionalProperties": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          }
         }
       }
     },

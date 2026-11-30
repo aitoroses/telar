@@ -82,6 +82,7 @@ pub(super) fn run_t5a_input(
         | ScenarioInput::ClockAt(_)
         | ScenarioInput::ClockAdvanceMs(_)
         | ScenarioInput::Cancel { .. }
+        | ScenarioInput::Adopt { .. }
         | ScenarioInput::Extension { .. }
         | ScenarioInput::Unsupported { .. } => None,
     }
@@ -614,6 +615,9 @@ fn check_debts_expect(
             continue;
         };
         let scope = engine.snapshot(&cid).and_then(|s| s.scope());
+        let spec = engine
+            .spec_for_case(&cid)
+            .unwrap_or_else(|| engine.cases_spec());
         let actual = engine.debts(&cid);
         let want_count: usize = want_roles.values().map(Vec::len).sum();
         if actual.len() != want_count {
@@ -633,7 +637,7 @@ fn check_debts_expect(
             let found = actual.iter().any(|a| {
                 a.role() == role
                     && Some(a.subject()) == subject.as_ref()
-                    && debt_matches(engine.cases_spec(), a, scope, want)
+                    && debt_matches(spec, a, scope, want)
             });
             if !found {
                 let msg = format!("expected {want:?} on {subject:?}, got {actual:?}");
@@ -761,12 +765,20 @@ fn check_views_expect(
     failures: &mut Vec<ScenarioFailure>,
 ) {
     for (alias, want) in expected {
-        let Some(view) = resolve_seat_alias(alias, aliases).and_then(|sid| engine.seat_view(&sid))
+        let Some((sid, view)) = resolve_seat_alias(alias, aliases)
+            .and_then(|sid| engine.seat_view(&sid).map(|view| (sid, view)))
         else {
             push_fail(failures, idx, format!("views.{alias}"), "view not found");
             continue;
         };
         check_one_view((idx, alias), want, (&view, engine), aliases, failures);
+        check_view_guides(
+            (idx, alias),
+            &want.guides,
+            (&sid, engine),
+            aliases,
+            failures,
+        );
     }
 }
 
@@ -806,6 +818,30 @@ fn check_one_view(
                 format!("{} != {resolved}", data_map_value(s.data())),
             ),
             None => fail(&format!("caseData.{c}"), String::from("not visible")),
+        }
+    }
+}
+
+fn check_view_guides(
+    (idx, alias): (usize, &str),
+    want: &BTreeMap<String, Vec<String>>,
+    (sid, engine): (&SeatId, &LiveEngine),
+    aliases: &Aliases,
+    failures: &mut Vec<ScenarioFailure>,
+) {
+    let guides = engine.seat_brief(sid).and_then(|b| b.guide);
+    for (c, wanted) in want {
+        let shown: Vec<&str> = resolve_case_alias(c, aliases)
+            .and_then(|id| guides.as_ref()?.cases.iter().find(|g| g.case_id == id))
+            .map_or_else(Vec::new, |g| {
+                g.steps.iter().map(|s| s.guide.as_str()).collect()
+            });
+        for guide in wanted {
+            if !shown.contains(&guide.as_str()) {
+                let check = format!("views.{alias}.guides.{c}");
+                let msg = format!("{guide:?} not shown, shown {shown:?}");
+                failures.push(ScenarioFailure::new(idx, check, msg));
+            }
         }
     }
 }

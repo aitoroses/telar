@@ -6,19 +6,20 @@
 // Trail: one trail across versions, and every fact carries its time, so time per task is read from the trail.
 // Human interface: the user's debt on a tried improvement, paid with `telar answer`; `telar adopt` then adopts the locked version.
 // Measures: spend per task and per version, from the try; time per task, from the facts' `atMs`.
-// Gaps: gaps/adopt-in-scenario.ts (a scenario cannot adopt a version, so a case ending on the version it opened on is never proven in a pack).
 import { scenario } from "telar/scenario";
 import {
   answer,
   authorize,
   check,
   childrenEnded,
+  compile,
   contract,
   defineClass,
   defineInstallation,
   engine,
   fields,
   fromAnswer,
+  guide,
   installation,
   protocol,
   role,
@@ -36,14 +37,35 @@ const usersYes = defineClass("users-yes", { authorized: [user], admitsImpossible
 
 const draft = contract("draft", { text: nonEmpty });
 const confirm = contract("confirm", t.union({ Confirm: {} }));
+const taskData = fields({ what: nonEmpty });
 const task = protocol("task", {
   states: ["asked", "drafted", "done"],
   start: "asked",
   final: ["done"],
-  data: fields({ what: nonEmpty }),
+  data: taskData,
   steps: [
     step("draft", { from: "asked", to: "drafted", needs: [answer(worker, draft)] }),
-    step("confirm", { from: "drafted", to: "done", needs: [answer(worker, confirm)] }),
+    step("confirm", {
+      from: "drafted",
+      to: "done",
+      needs: [answer(worker, confirm)],
+      guide: guide`Confirm the total you drafted.`,
+    }),
+  ],
+});
+// Version 2, the maintainer's proposal: a task takes one turn.
+const taskV2 = protocol("task", {
+  states: ["asked", "done"],
+  start: "asked",
+  final: ["done"],
+  data: taskData,
+  steps: [
+    step("draft", {
+      from: "asked",
+      to: "done",
+      needs: [answer(worker, draft)],
+      guide: guide`Draft the total; it closes the task.`,
+    }),
   ],
 });
 
@@ -93,12 +115,13 @@ const improvement = protocol("improvement", {
 });
 
 const closeWork = contract("close-work", t.union({ Close: {} }));
-const work = protocol("work", {
+const workOf = (child: typeof task | typeof taskV2) =>
+  protocol("work", {
   states: ["open", "closed"],
   start: "open",
   final: ["closed"],
   data: fields({ name: nonEmpty }),
-  children: [task, improvement],
+  children: [child, improvement],
   steps: [
     step("close", {
       from: "open",
@@ -108,23 +131,26 @@ const work = protocol("work", {
     }),
   ],
 });
+const work = workOf(task);
 
 const start = 1_767_225_600_000; // 2026-01-01T00:00:00Z, the clock start
 const hour = 60 * 60 * 1000;
 
+const version = (name: string, child: typeof task | typeof taskV2) =>
+  installation({
+    name,
+    governedBy: usersYes,
+    roles: [user, maintainer, worker],
+    classes: [usersYes],
+    root: workOf(child),
+    protocols: [workOf(child), child, improvement],
+    roster: { seating: {}, caps: {}, grants: {} },
+  });
+
 export const improving = defineInstallation({
   name: "improving",
-  spec: ({ name }) =>
-    installation({
-      name,
-      governedBy: usersYes,
-      roles: [user, maintainer, worker],
-      classes: [usersYes],
-      root: work,
-      protocols: [work, task, improvement],
-      roster: { seating: {}, caps: {}, grants: {} },
-    }),
-  pack: (_cfg, spec) => [
+  spec: ({ name }) => version(name, task),
+  pack: (cfg, spec) => [
     scenario({
       id: "improving/tried-compared-adopted-on-yes",
       title:
@@ -177,6 +203,44 @@ export const improving = defineInstallation({
       .answer(
         { case: "$task", seat: "$worker", payload: { _tag: "Confirm" } },
         { expect: { states: { $task: "done" }, phases: { $task: "closed" } } },
+      )
+      .build(),
+    scenario({
+      id: "improving/open-case-ends-on-its-version",
+      title:
+        "after the user adopts version 2, a task opened on version 1 shows and ends on version 1, and a new task runs on version 2",
+      stories: ["catalog-07"],
+      spec,
+      world: { clockStart: "2026-01-01T00:00:00Z" },
+    })
+      .open("$work", { protocol: work, data: { name: "main" } })
+      .open("$old", { protocol: task, parent: "$work", data: { what: "Sum the invoices." } })
+      .bindSeat("$user", { binding: "all", role: user })
+      .bindSeat("$worker", { binding: "all", role: worker })
+      .answer(
+        { case: "$old", seat: "$worker", payload: { text: "1,204 EUR" } },
+        { expect: { states: { $old: "drafted" } } },
+      )
+      .adopt(
+        { spec: compile(version(cfg.name, taskV2)) },
+        {
+          expect: {
+            trail: { scope: "step", contains: [{ kind: "spec-adopted" }] },
+            debts: { $old: { worker: [{ shape: "confirm" }] } },
+            views: { $worker: { guides: { $old: ["Confirm the total you drafted."] } } },
+          },
+        },
+      )
+      .answer(
+        { case: "$old", seat: "$worker", payload: { _tag: "Confirm" } },
+        { expect: { states: { $old: "done" }, phases: { $old: "closed" } } },
+      )
+      .open("$new", { protocol: taskV2, parent: "$work", data: { what: "Sum the refunds." } }, {
+        expect: { views: { $worker: { guides: { $new: ["Draft the total; it closes the task."] } } } },
+      })
+      .answer(
+        { case: "$new", seat: "$worker", payload: { text: "88 EUR" } },
+        { expect: { states: { $new: "done" }, phases: { $new: "closed" } } },
       )
       .build(),
     scenario({

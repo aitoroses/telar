@@ -261,6 +261,7 @@ export interface ViewExpect<C extends string = string> {
   readonly visibleCases?: readonly C[] | undefined;
   readonly hiddenCases?: readonly C[] | undefined;
   readonly caseData?: PRec<C, Rec> | undefined;
+  readonly guides?: PRec<C, readonly string[]> | undefined;
 }
 
 export interface TrailMatcher<C extends string = string, S extends string = string> {

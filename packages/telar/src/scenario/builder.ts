@@ -242,6 +242,7 @@ function normExpect<C extends StrRec, S extends StrRec, M extends StrRec>(
         visibleCases: v.visibleCases?.map(refAlias),
         hiddenCases: v.hiddenCases?.map(refAlias),
         caseData: mapAliasKeys(v.caseData),
+        guides: mapAliasKeys(v.guides),
       }),
     ),
     trail: ex.trail,

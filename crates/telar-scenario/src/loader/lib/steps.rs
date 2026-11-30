@@ -1,3 +1,4 @@
+use super::admit_spec_value;
 use super::types::{
     AwaitedCheckExpect, CountExpect, DebtExpect, FieldProblemExpect, InstructionFieldExpect,
     InstructionsExpect, ResultExpect, RoleDebts, ScenarioInput, ScenarioSeatBinding, ScenarioStep,
@@ -15,8 +16,10 @@ use telar_core::protocol::{
 };
 use telar_core::seat::SeatLabels;
 use telar_core::world::TimestampMs;
+use telar_powers::files::FilesPower;
 
 type Obj = BTreeMap<String, ExactJson>;
+type SpecSource<'a> = (Option<&'a FilesPower>, &'a str);
 
 enum Alias {
     Case(ProtocolName),
@@ -26,6 +29,8 @@ enum Alias {
 
 struct StepCtx<'a> {
     spec: Option<&'a InstallationSpec>,
+    adopted: Vec<InstallationSpec>,
+    source: SpecSource<'a>,
     aliases: BTreeMap<String, Alias>,
     issues: &'a mut Vec<ValidationIssue>,
     live: bool,
@@ -34,6 +39,10 @@ struct StepCtx<'a> {
 impl StepCtx<'_> {
     fn issue(&mut self, path: &str, msg: impl Into<String>) {
         self.issues.push(ValidationIssue::new(path, msg));
+    }
+
+    fn unknown(&self, has: impl Fn(&InstallationSpec) -> bool) -> bool {
+        self.spec.is_some() && !self.spec.into_iter().chain(&self.adopted).any(has)
     }
 
     fn bind(&mut self, alias: &str, kind: Alias, path: &str) {
@@ -100,14 +109,14 @@ impl StepCtx<'_> {
         (obj, key): (&'b Obj, &str),
         path: &str,
         parse: impl FnOnce(&'b str) -> Result<T, E>,
-        has: impl FnOnce(&InstallationSpec, &T) -> bool,
+        has: impl Fn(&InstallationSpec, &T) -> bool,
     ) -> Option<T> {
         let fpath = join(path, key);
         let Ok(id) = parse(str_opt(obj, key).unwrap_or("")) else {
             self.issue(&fpath, "invalid identifier");
             return None;
         };
-        if self.spec.is_some_and(|s| !has(s, &id)) {
+        if self.unknown(|s| has(s, &id)) {
             self.issue(&fpath, format!("unknown identifier {id}"));
             return None;
         }
@@ -289,6 +298,7 @@ impl StepCtx<'_> {
             "message" => self.parse_message_input(obj, path),
             "world-event" => self.parse_world_event_input(obj, path),
             "clock" => self.parse_clock_input(obj, path),
+            "adopt" => self.parse_adopt_input(obj, path),
             "cancel" => Some(ScenarioInput::Cancel {
                 case_alias: self.check_case_alias(obj.get("case")?, &join(path, "case"))?,
                 reason: str_opt(obj, "reason")?.to_owned(),
@@ -384,6 +394,20 @@ impl StepCtx<'_> {
             role,
             available,
             reason,
+        })
+    }
+
+    fn parse_adopt_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {
+        if obj.contains_key("migration") {
+            return Some(ScenarioInput::Unsupported {
+                kind: String::from("adopt(migration)"),
+            });
+        }
+        let raw = (obj.get("spec")?, join(path, "spec"));
+        let spec = admit_spec_value((raw.0, &raw.1), self.source, self.issues)?;
+        self.adopted.push(spec.clone());
+        Some(ScenarioInput::Adopt {
+            spec: Box::new(spec),
         })
     }
 
@@ -507,10 +531,7 @@ impl StepCtx<'_> {
                 self.issue(&rpath, "invalid role identifier");
                 continue;
             };
-            if self
-                .spec
-                .is_some_and(|s| !s.cases().roles().contains_key(&role))
-            {
+            if self.unknown(|s| s.cases().roles().contains_key(&role)) {
                 self.issue(&rpath, format!("unknown role {role}"));
                 continue;
             }
@@ -622,10 +643,24 @@ impl StepCtx<'_> {
             ctx.check_embedded_aliases(v, p);
             Some(v.to_value())
         });
+        let guides = self.map_case_expect(vobj, "guides", path, |ctx, _, v, p| {
+            let Some(items) = v.as_array() else {
+                ctx.issue(p, "expected an array of step guides");
+                return None;
+            };
+            Some(
+                items
+                    .iter()
+                    .filter_map(ExactJson::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect(),
+            )
+        });
         ViewExpect {
             visible_cases,
             hidden_cases,
             case_data,
+            guides,
         }
     }
 
@@ -661,11 +696,14 @@ impl StepCtx<'_> {
             self.issue(apath, "invalid state identifier");
             return None;
         };
-        if self
-            .spec
-            .and_then(|s| s.cases().protocols().get(proto))
-            .is_some_and(|p| !p.states.contains(&st))
-        {
+        let declared = |s: &InstallationSpec| s.cases().protocols().contains_key(proto);
+        let has_state = |s: &InstallationSpec| {
+            s.cases()
+                .protocols()
+                .get(proto)
+                .is_some_and(|p| p.states.contains(&st))
+        };
+        if !self.unknown(declared) && self.unknown(has_state) {
             self.issue(apath, format!("unknown state {st} for protocol {proto}"));
             return None;
         }
@@ -921,7 +959,7 @@ pub(super) fn join(base: &str, seg: &str) -> String {
 
 pub(super) fn parse_steps(
     raw: &ExactJson,
-    spec: Option<&InstallationSpec>,
+    (spec, source): (Option<&InstallationSpec>, SpecSource<'_>),
     issues: &mut Vec<ValidationIssue>,
 ) -> (Vec<ScenarioStep>, BTreeSet<String>) {
     let Some(arr) = raw.as_array() else {
@@ -929,6 +967,8 @@ pub(super) fn parse_steps(
     };
     let mut ctx = StepCtx {
         spec,
+        adopted: Vec::new(),
+        source,
         aliases: BTreeMap::new(),
         issues,
         live: false,
@@ -958,6 +998,8 @@ pub(super) fn parse_live_input(
     let mut issues = Vec::new();
     let mut ctx = StepCtx {
         spec: None,
+        adopted: Vec::new(),
+        source: (None, ""),
         aliases: BTreeMap::new(),
         issues: &mut issues,
         live: true,
@@ -966,6 +1008,7 @@ pub(super) fn parse_live_input(
     let not_live = match &parsed {
         Some(ScenarioInput::Extension { kind, .. }) => Some(format!("{kind} is not a live input")),
         Some(ScenarioInput::Unsupported { kind }) => Some(format!("unsupported input {kind}")),
+        Some(ScenarioInput::Adopt { .. }) => Some(String::from("adopt is not a live input")),
         Some(_) | None => None,
     };
     if let Some(message) = not_live {
