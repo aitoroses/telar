@@ -40,7 +40,7 @@ formal:
     set -euo pipefail
     meta="$(mktemp -d)"
     trap 'rm -rf "$meta"' EXIT
-    scripts/explore-lock.sh cargo nextest run --locked --cargo-profile release -p telar-core --run-ignored all --test explore --test explore_decisions --test number_rule
+    scripts/explore-lock.sh cargo nextest run --locked --cargo-profile release -p telar-core --run-ignored all --test formal
     pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/pass" -config formal/host-nudge/HostNudge.cfg formal/host-nudge/HostNudge.tla
     pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/two-mover" -config formal/host-nudge/HostNudgeTwoMover.cfg formal/host-nudge/HostNudge.tla
     check_violation() {
@@ -67,7 +67,7 @@ formal-mutants:
         expect="$(sed -n 's/^expect: //p' "$patch")" name="$(basename "$patch" .patch)"
         active_patch="$patch"
         git apply "$patch"
-        out="$(cargo test --release --locked -p telar-core --test explore --test explore_decisions --test number_rule -- --include-ignored 2>&1)" && status=0 || status=$?
+        out="$(cargo test --release --locked -p telar-core --test formal -- --include-ignored 2>&1)" && status=0 || status=$?
         git apply -R "$patch"
         active_patch=""
         [ "$status" -ne 0 ] && grep -qF -- "$expect" <<<"$out" || { echo "missed $name: wanted \"$expect\" (exit $status)"; echo "$out"; exit 1; }
