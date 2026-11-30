@@ -1,3 +1,4 @@
+use super::config::parse_seating;
 use super::config_imports::{ImportRef, exports_declare, exports_value, parse_imports};
 use super::installation::{
     CONFIG, LOCK, candidate_lock, plugin_factory, prepare_module, read_module, verify_source,
@@ -197,10 +198,23 @@ fn check_config() -> Result<CheckedInstallation, ConfigFailure> {
         .get(&source)
         .map_or("", |collected_module| collected_module.text.as_str());
     let checked = verify_installation(&source, text, module, &evaluated.config)?;
+    check_seating(&evaluated.config)?;
     files
         .replace_string(LOCK, &lock)
         .map_err(|err| err.to_string())?;
     Ok(checked)
+}
+
+fn check_seating(config: &Value) -> Result<(), ConfigFailure> {
+    let exact = parse_exact_json(&config.to_string()).map_err(|err| err.to_string())?;
+    parse_seating(exact.get("seating")).map(drop).map_err(|message| {
+        let message = message.strip_prefix("INVALID_CONFIG: ").unwrap_or(&message);
+        ConfigFailure::Refused(cli_refusal(
+            "INVALID_SEATING",
+            message,
+            "Use runner \"bb\", \"claude\" or \"claude-code\" and binding \"all\", \"scope\" or \"case\".",
+        ))
+    })
 }
 
 fn collect_modules(config: &str) -> Result<BTreeMap<String, CollectedModule>, String> {

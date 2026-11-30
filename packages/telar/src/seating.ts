@@ -29,21 +29,6 @@ export interface Seating {
   readonly roles?: Readonly<Record<string, RoleSeating>>;
 }
 
-export interface SeatingProblem {
-  readonly path: string;
-  readonly message: string;
-  readonly fix: string;
-}
-
-type Rec = Readonly<Record<string, unknown>>;
-
-const RUNNERS: ReadonlySet<unknown> = new Set(["bb", "claude", "claude-code"]);
-const BINDINGS: ReadonlySet<unknown> = new Set(["all", "scope", "case"]);
-
-function isRec(value: unknown): value is Rec {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /** The installation's defaults under the team's seating, role by role. */
 export function mergeSeating(
   defaults: Seating | undefined,
@@ -55,39 +40,4 @@ export function mergeSeating(
     roles[role] = { ...roles[role], ...entry };
   }
   return { ...defaults, ...team, roles };
-}
-
-function runnerProblem(path: string, runner: unknown): SeatingProblem[] {
-  if (runner === undefined || RUNNERS.has(runner)) return [];
-  return [
-    {
-      path,
-      message: `unknown runner ${JSON.stringify(runner)}`,
-      fix: 'Use "bb", "claude", or "claude-code".',
-    },
-  ];
-}
-
-export function seatingProblems(seating: unknown): readonly SeatingProblem[] {
-  if (seating === undefined) return [];
-  if (!isRec(seating)) {
-    return [
-      { path: "seating", message: "seating must be an object", fix: "Set seating to an object." },
-    ];
-  }
-  const problems = runnerProblem("seating.runner", seating["runner"]);
-  const roles = isRec(seating["roles"]) ? seating["roles"] : {};
-  for (const [role, entry] of Object.entries(roles)) {
-    if (!isRec(entry)) continue;
-    problems.push(...runnerProblem(`seating.roles.${role}.runner`, entry["runner"]));
-    const binding = entry["binding"];
-    if (binding !== undefined && !BINDINGS.has(binding)) {
-      problems.push({
-        path: `seating.roles.${role}.binding`,
-        message: `unknown binding ${JSON.stringify(binding)}`,
-        fix: 'Use "all", "scope", or "case".',
-      });
-    }
-  }
-  return problems;
 }

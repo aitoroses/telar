@@ -75,7 +75,7 @@ export default installation.config({{
   name: "acme",
   initialCases: [{{ kind: "open", protocol: "work", data: {{ title: "Seat one worker" }} }}],
   seating: {{ bbBin: {bb:?}, {team_seating} }},
-}});
+}} as Parameters<typeof installation.config>[0]);
 "#
             );
             fs::write(team.dir.join("telar.config.ts"), config).unwrap();
@@ -133,10 +133,21 @@ export default installation.config({{
     }
 
     #[test]
-    fn check_types_the_seating_and_refuses_an_unknown_runner() {
-        let team = Team::new(r#"roles: { worker: { runner: "codex" } }"#);
+    fn check_refuses_an_unknown_runner_before_host_runs() {
+        let team = Team::new(r#"roles: { worker: { runner: "codex" as unknown as "bb" } }"#);
         let out = team.telar().arg("check").assert().code(1);
-        let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-        assert!(stderr.contains("SeatRunner"), "{stderr}");
+        let refusal: serde_json::Value =
+            serde_json::from_slice(&out.get_output().stderr).unwrap_or(serde_json::Value::Null);
+        assert_eq!(refusal["code"], "INVALID_SEATING", "{refusal}");
+        let message = refusal["message"].as_str().unwrap_or_default();
+        assert!(
+            message.starts_with("seating.roles.worker.runner"),
+            "{message}"
+        );
+        assert!(message.contains("codex"), "{message}");
+        assert!(
+            !team.log().exists(),
+            "host never ran, so nothing was spawned"
+        );
     }
 }

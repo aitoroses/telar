@@ -1,7 +1,7 @@
 import { compile, type Installation } from "./compile.js";
 import { QueryError, decodeQueryRows, type Query } from "./query.js";
 import type { TelarScenarioV1 } from "./scenario/types.js";
-import { mergeSeating, seatingProblems, type Seating } from "./seating.js";
+import { mergeSeating, type Seating } from "./seating.js";
 import type { TelarSpecV1 } from "./types.js";
 
 type Rec = Readonly<Record<string, unknown>>;
@@ -223,10 +223,7 @@ export function defineInstallation(
     try {
       if (point === "install:admit") {
         const cfg = readConfigArg(args, input);
-        const problems = [
-          ...seatingProblems(cfg.seating),
-          ...(input.admit !== undefined ? input.admit(cfg) : []),
-        ];
+        const problems = input.admit !== undefined ? [...input.admit(cfg)] : [];
         return { type: "answer", id, value: problems };
       }
       if (point === "install:spec") {
