@@ -245,6 +245,64 @@ mod tests {
         assert!(err.contains("telar check-typo"));
     }
 
+    fn parse_command_table_verbs(markdown: &str) -> Vec<String> {
+        let mut verbs = Vec::new();
+        let mut in_commands = false;
+        for line in markdown.lines() {
+            let trimmed = line.trim();
+            if trimmed == "## Commands" {
+                in_commands = true;
+                continue;
+            }
+            if in_commands && trimmed.starts_with("## ") {
+                break;
+            }
+            if !in_commands || !trimmed.starts_with('|') || trimmed.contains("(coming: ADR 0043)") {
+                continue;
+            }
+            let Some(command_col) = trimmed.split('|').nth(2) else {
+                continue;
+            };
+            collect_telar_verbs(command_col, &mut verbs);
+        }
+        verbs
+    }
+
+    fn collect_telar_verbs(cell: &str, out: &mut Vec<String>) {
+        let mut rest = cell;
+        while let Some((_, after_open)) = rest.split_once('`') {
+            let Some((code, after_close)) = after_open.split_once('`') else {
+                break;
+            };
+            if let Some(after_telar) = code.trim().strip_prefix("telar ")
+                && let Some(verb) = after_telar.split_whitespace().next()
+            {
+                out.push(verb.to_owned());
+            }
+            rest = after_close;
+        }
+    }
+
+    fn check_verbs_against_binary(verbs: &[String], tag: &str) -> Result<(), String> {
+        let env = WalkEnv::new(tag);
+        let telar_bin = env.bin_dir.join("telar");
+        for verb in verbs {
+            let out = Command::new(&telar_bin)
+                .arg(verb)
+                .current_dir(&env.work_dir)
+                .env_clear()
+                .env("HOME", &env.home_dir)
+                .env("PATH", &env.bin_dir)
+                .output()
+                .map_err(|err| err.to_string())?;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("usage: telar <--version") {
+                return Err(format!("binary rejected README verb `telar {verb}`"));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn readme_uses_only_adr_0043_verbs() {
         for forbidden in LEGACY_TOKENS {
@@ -253,5 +311,26 @@ mod tests {
                 "README.md mentions legacy CLI token `{forbidden}`"
             );
         }
+    }
+
+    #[test]
+    fn readme_commands_table_only_lists_live_verbs() {
+        let verbs = parse_command_table_verbs(README);
+        assert_eq!(
+            verbs,
+            vec!["init", "check", "host", "show", "read", "answer"]
+        );
+        check_verbs_against_binary(&verbs, "readme-verbs-live").unwrap();
+
+        let with_unlanded = README.replace(
+            "| Seat | `telar answer <case> [file]`",
+            "| Operator | `telar adopt` | Adopts a spec version |\n| Seat | `telar answer <case> [file]`",
+        );
+        assert_ne!(with_unlanded, README);
+        let bad_verbs = parse_command_table_verbs(&with_unlanded);
+        let err = check_verbs_against_binary(&bad_verbs, "readme-verbs-drift")
+            .err()
+            .unwrap();
+        assert!(err.contains("telar adopt"));
     }
 }
