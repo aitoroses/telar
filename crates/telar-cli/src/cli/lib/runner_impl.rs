@@ -1,4 +1,5 @@
 use super::config::{HostConfig, SeatingConfig, SeatingMode, parse_seating};
+use super::home::InstallationHome;
 use super::host_runner::{EndRequest, PollRequest, WakeRequest};
 use super::installation::verified_installation_in;
 use super::js_transport::{HostBridges, JsTransport, installation_capabilities};
@@ -25,13 +26,15 @@ use telar_std::host::{RunnerReport, format_utc_iso, parse_runner_report};
 
 pub(super) struct RunnerRegistry<'a> {
     config: &'a HostConfig,
+    home: &'a InstallationHome,
     js: RefCell<Option<InstallationWorld>>,
 }
 
 impl<'a> RunnerRegistry<'a> {
-    pub(super) const fn new(config: &'a HostConfig) -> Self {
+    pub(super) const fn new(config: &'a HostConfig, home: &'a InstallationHome) -> Self {
         Self {
             config,
+            home,
             js: RefCell::new(None),
         }
     }
@@ -72,7 +75,7 @@ impl<'a> RunnerRegistry<'a> {
     ) -> Result<T, String> {
         let mut slot = self.js.borrow_mut();
         if slot.is_none() {
-            *slot = Some(InstallationWorld::open(self.config)?);
+            *slot = Some(InstallationWorld::open(self.config, self.home)?);
         }
         let Some(runner) = slot.as_mut() else {
             return Err(String::from("RUNNER_ERROR: failed to initialize JS runner"));
@@ -481,7 +484,7 @@ pub(super) struct InstallationWorld {
 }
 
 impl InstallationWorld {
-    pub(super) fn open(config: &HostConfig) -> Result<Self, String> {
+    pub(super) fn open(config: &HostConfig, home: &InstallationHome) -> Result<Self, String> {
         let Some((_source, module)) =
             verified_installation_in(&config.checkout_dir).map_err(|r| render_refusal(&r))?
         else {
@@ -490,7 +493,7 @@ impl InstallationWorld {
             ));
         };
         let bridge = Arc::new(GrantedJsProcessBridge::new(config));
-        let network_bridge = Arc::new(GrantedJsNetworkBridge::new(config));
+        let network_bridge = Arc::new(GrantedJsNetworkBridge::new(config, home.clone()));
         let reader = Arc::new(GrantedReadBridge::new(config.spec.roster().clone()));
         let bridges = HostBridges {
             process: Some(dyn_process(Arc::clone(&bridge))),

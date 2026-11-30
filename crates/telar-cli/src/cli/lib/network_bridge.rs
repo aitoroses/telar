@@ -1,5 +1,5 @@
 use super::config::HostConfig;
-use super::home::{CliEnv, InstallationHome};
+use super::home::InstallationHome;
 use super::refusal::cli_refusal;
 use super::runner_impl::now_utc_ms;
 use core::time::Duration;
@@ -45,16 +45,16 @@ struct ParsedTarget {
 pub(super) struct GrantedJsNetworkBridge {
     roster: RosterSpec,
     grantee: Mutex<Option<String>>,
-    home: Option<InstallationHome>,
+    home: InstallationHome,
     last_refusal: Mutex<Option<Refusal>>,
 }
 
 impl GrantedJsNetworkBridge {
-    pub(super) fn new(config: &HostConfig) -> Self {
+    pub(super) fn new(config: &HostConfig, home: InstallationHome) -> Self {
         Self {
             roster: config.spec.roster().clone(),
             grantee: Mutex::new(None),
-            home: InstallationHome::resolve(&config.name, &CliEnv::from_process()).ok(),
+            home,
             last_refusal: Mutex::new(None),
         }
     }
@@ -122,10 +122,7 @@ impl GrantedJsNetworkBridge {
             let prefix = origin.path_prefixes().first().map_or("/", String::as_str);
             return Err(secret_not_granted(grantee, secret_ref, target, prefix));
         }
-        let Some(home) = &self.home else {
-            return Err(secret_not_found(secret_ref));
-        };
-        match home.read_secret(secret_ref) {
+        match self.home.read_secret(secret_ref) {
             Ok(Some(val)) => {
                 headers.push((String::from("Authorization"), format!("Bearer {val}")));
                 Ok(headers)
