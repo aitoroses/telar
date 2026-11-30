@@ -1,10 +1,5 @@
-import {
-  RunnerError,
-  defineRunner,
-  type Runner,
-  type RunnerReadings,
-  type StandardSchema,
-} from "../runner.js";
+import { RunnerError, defineRunner, type Runner, type RunnerReadings } from "../runner.js";
+import type { StandardSchema } from "../standard-schema.js";
 
 export const CLAUDE_CODE_RUNNER_ID = "telar.std/runner/claude-code/1";
 export type ClaudeCodeRunnerId = typeof CLAUDE_CODE_RUNNER_ID;
