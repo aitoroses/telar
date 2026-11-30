@@ -1,8 +1,11 @@
 use super::config::{HostConfig, SeatingConfig, SeatingMode, parse_seating};
+use super::home::InstallationHome;
 use super::host_runner::{EndRequest, PollRequest, WakeRequest};
 use super::installation::verified_installation_in;
-use super::js_transport::{HostBridges, JsTransport, installation_capabilities};
-use super::read_bridge::GrantedReadBridge;
+use super::js_transport::{HostBridges, JsTransport, installation_capabilities, piece_namespace};
+use super::network_bridge::GrantedJsNetworkBridge;
+use super::read_bridge::{GrantedReadBridge, View};
+use super::read_model::Viewed;
 use super::refusal::{cli_refusal, render_refusal};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -16,7 +19,7 @@ use telar_core::protocol::{ExactJson, RosterSpec, data_map_to_value, parse_exact
 use telar_core::seat::{Principal, SeatId};
 use telar_core::trail::TrailStore;
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, PowerKind};
-use telar_js::{JsProcessBridge, JsReadBridge};
+use telar_js::{JsNetworkBridge, JsProcessBridge, JsReadBridge};
 use telar_powers::clock::ClockPower;
 use telar_powers::process::{CallDeadline, CommandRequest, ProcessError, ProcessPower};
 use telar_scenario::plugin::{DeclaredPlugin, PluginTransport, StdioFrame};
@@ -24,13 +27,15 @@ use telar_std::host::{RunnerReport, format_utc_iso, parse_runner_report};
 
 pub(super) struct RunnerRegistry<'a> {
     config: &'a HostConfig,
+    home: &'a InstallationHome,
     js: RefCell<Option<InstallationWorld>>,
 }
 
 impl<'a> RunnerRegistry<'a> {
-    pub(super) const fn new(config: &'a HostConfig) -> Self {
+    pub(super) const fn new(config: &'a HostConfig, home: &'a InstallationHome) -> Self {
         Self {
             config,
+            home,
             js: RefCell::new(None),
         }
     }
@@ -71,7 +76,7 @@ impl<'a> RunnerRegistry<'a> {
     ) -> Result<T, String> {
         let mut slot = self.js.borrow_mut();
         if slot.is_none() {
-            *slot = Some(InstallationWorld::open(self.config)?);
+            *slot = Some(InstallationWorld::open(self.config, self.home)?);
         }
         let Some(runner) = slot.as_mut() else {
             return Err(String::from("RUNNER_ERROR: failed to initialize JS runner"));
@@ -441,14 +446,11 @@ fn contained_cwd(root: &Path, dir: Option<&str>) -> Result<PathBuf, Refusal> {
     Ok(out)
 }
 
-fn piece_namespace(point: &str, args: &Value) -> Option<String> {
-    let (seam, _) = point.split_once(':')?;
-    let id = args.get(seam)?.as_str()?;
-    let (namespace, _) = id.split_once('/')?;
-    Some(namespace.to_owned())
+fn dyn_process(bridge: Arc<GrantedJsProcessBridge>) -> Arc<dyn JsProcessBridge> {
+    bridge
 }
 
-fn dyn_process(bridge: Arc<GrantedJsProcessBridge>) -> Arc<dyn JsProcessBridge> {
+fn dyn_network(bridge: Arc<GrantedJsNetworkBridge>) -> Arc<dyn JsNetworkBridge> {
     bridge
 }
 
@@ -470,12 +472,13 @@ fn js_err(code: &str, message: &str) -> String {
 pub(super) struct InstallationWorld {
     transport: JsTransport,
     bridge: Arc<GrantedJsProcessBridge>,
+    network_bridge: Arc<GrantedJsNetworkBridge>,
     reader: Option<Arc<GrantedReadBridge>>,
     call_seq: u64,
 }
 
 impl InstallationWorld {
-    pub(super) fn open(config: &HostConfig) -> Result<Self, String> {
+    pub(super) fn open(config: &HostConfig, home: &InstallationHome) -> Result<Self, String> {
         let Some((_source, module)) =
             verified_installation_in(&config.checkout_dir).map_err(|r| render_refusal(&r))?
         else {
@@ -484,9 +487,14 @@ impl InstallationWorld {
             ));
         };
         let bridge = Arc::new(GrantedJsProcessBridge::new(config));
-        let reader = Arc::new(GrantedReadBridge::new(config.spec.roster().clone()));
+        let network_bridge = Arc::new(GrantedJsNetworkBridge::new(config, home.clone()));
+        let reader = Arc::new(GrantedReadBridge::new(
+            config.spec.roster().clone(),
+            home.clone(),
+        ));
         let bridges = HostBridges {
             process: Some(dyn_process(Arc::clone(&bridge))),
+            network: Some(dyn_network(Arc::clone(&network_bridge))),
             read: Some(dyn_read(Arc::clone(&reader))),
         };
         let transport =
@@ -496,6 +504,7 @@ impl InstallationWorld {
         Ok(Self {
             transport,
             bridge,
+            network_bridge,
             reader,
             call_seq: 0,
         })
@@ -505,10 +514,15 @@ impl InstallationWorld {
         let Some(reader) = &self.reader else {
             return;
         };
-        let snapshot = SeatId::new(seat)
-            .ok()
-            .map(|id| engine.read_snapshot(&Principal::Seat(id)));
-        reader.set_view(snapshot);
+        let view = SeatId::new(seat).ok().map(|id| {
+            let principal = Principal::Seat(id);
+            let viewed = Viewed {
+                snapshot: engine.read_snapshot(&principal),
+                last_at: Some(engine.clock().now_utc_ms().as_i64()),
+            };
+            View { viewed, principal }
+        });
+        reader.set_view(view);
     }
 
     fn declared_runners(&mut self) -> Vec<String> {
@@ -541,6 +555,21 @@ impl InstallationWorld {
         Ok(())
     }
 
+    fn clear_bridges(&self) -> [Option<Refusal>; 3] {
+        self.bridge.call_as(None);
+        self.network_bridge.call_as(None);
+        let read = self.reader.as_ref().and_then(|r| {
+            r.call_as(None);
+            r.set_view(None);
+            r.take_refusal()
+        });
+        [
+            self.bridge.take_refusal(),
+            self.network_bridge.take_refusal(),
+            read,
+        ]
+    }
+
     pub(super) fn exchange(&mut self, point: &str, args: Value) -> Result<Value, String> {
         let grantee = piece_namespace(point, &args);
         let code = if point.starts_with("source:") {
@@ -563,27 +592,27 @@ impl InstallationWorld {
         if let Some(reader) = &self.reader {
             reader.call_as(grantee.clone());
         }
+        self.network_bridge.call_as(grantee.clone());
         self.bridge.call_as(grantee);
         let reply = self
             .transport
             .exchange(&frame, CallDeadline::default_call());
-        self.bridge.call_as(None);
-        let read_refusal = self.reader.as_ref().and_then(|r| {
-            r.call_as(None);
-            r.set_view(None);
-            r.take_refusal()
-        });
+        let refusals = self.clear_bridges();
         let reply = reply.map_err(|e| format!("{code}: {point}: {e}"))?;
-        if let Some(refusal) = self.bridge.take_refusal().or(read_refusal) {
-            return Err(render_refusal(&refusal));
-        }
         match reply {
             StdioFrame::Answer { id: rid, value } if rid == id => Ok(value),
             StdioFrame::Error {
                 id: rid,
                 code,
                 message,
-            } if rid == id => Err(map_js_err(&code, &message)),
+            } if rid == id => {
+                let matched = refusals
+                    .iter()
+                    .flatten()
+                    .find(|r| r.code() == code && r.message() == message)
+                    .or_else(|| refusals.iter().flatten().find(|r| r.code() == code));
+                Err(matched.map_or_else(|| map_js_err(&code, &message), render_refusal))
+            }
             StdioFrame::Answer { .. }
             | StdioFrame::Error { .. }
             | StdioFrame::Call { .. }
@@ -597,7 +626,31 @@ fn map_js_err(code: &str, message: &str) -> String {
         "GRANT_REFUSED" => render_refusal(&cli_refusal(
             "GRANT_REFUSED",
             message,
-            "Declare capabilities: [\"process\"] on defineInstallation and grant the executable in roster.grants.",
+            "Declare the required capability on defineInstallation and grant access in roster.grants.",
+        )),
+        "SECRET_NOT_GRANTED" => render_refusal(&cli_refusal(
+            "SECRET_NOT_GRANTED",
+            message,
+            "Add the secret name to secrets on the matching origin in roster.grants.",
+        )),
+        "SECRET_NOT_FOUND" | "SECRET_ERROR" => render_refusal(&cli_refusal(
+            if code == "SECRET_NOT_FOUND" {
+                "SECRET_NOT_FOUND"
+            } else {
+                "SECRET_ERROR"
+            },
+            message,
+            "Check secrets.json in the installation config home.",
+        )),
+        "INVALID_NETWORK_REQUEST" => render_refusal(&cli_refusal(
+            "INVALID_NETWORK_REQUEST",
+            message,
+            "Fix the URL, method, headers, or timeoutMs passed to powers.network.",
+        )),
+        "NETWORK_ERROR" => render_refusal(&cli_refusal(
+            "NETWORK_ERROR",
+            message,
+            "Check endpoint availability, TLS configuration, and timeoutMs.",
         )),
         "RUNNER_NOT_FOUND" => render_refusal(&cli_refusal(
             "RUNNER_NOT_FOUND",
@@ -608,7 +661,7 @@ fn map_js_err(code: &str, message: &str) -> String {
     }
 }
 
-fn now_utc_ms() -> Result<i64, String> {
+pub(super) fn now_utc_ms() -> Result<i64, String> {
     let grant = GrantIssuer::new(vec![PowerKind::Clock])
         .issue(PowerKind::Clock)
         .map_err(|e| e.to_string())?;

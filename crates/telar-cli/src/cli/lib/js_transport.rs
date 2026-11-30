@@ -1,28 +1,47 @@
+use super::network_bridge::GrantedJsNetworkBridge;
 use super::sdk::sdk_js_modules;
+use serde_json::Value;
 use std::collections::BTreeSet;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
+use telar_core::protocol::RosterSpec;
 use telar_js::plugin::{
-    JsError, JsHostPowers, JsPlugin, JsProcessBridge, JsReadBridge, Limits, VerifiedModule,
+    JsError, JsHostPowers, JsNetworkBridge, JsPlugin, JsProcessBridge, JsReadBridge, Limits,
+    VerifiedModule,
 };
 use telar_powers::process::{CallDeadline, ProcessError};
+use telar_scenario::loader::NetworkStub;
 use telar_scenario::plugin::{
     PluginError, PluginTransport, StdioFrame, TransportFactory, decode_wire_frame,
     encode_wire_frame,
 };
 
+pub(super) fn piece_namespace(point: &str, args: &Value) -> Option<String> {
+    let (seam, _) = point.split_once(':')?;
+    let id = args.get(seam)?.as_str()?;
+    let (namespace, _) = id.split_once('/')?;
+    Some(namespace.to_owned())
+}
+
 pub(super) fn installation_capabilities() -> BTreeSet<String> {
-    BTreeSet::from([String::from("process"), String::from("read")])
+    BTreeSet::from([
+        String::from("process"),
+        String::from("network"),
+        String::from("read"),
+    ])
 }
 
 #[derive(Default)]
 pub(super) struct HostBridges {
     pub(super) process: Option<Arc<dyn JsProcessBridge>>,
+    pub(super) network: Option<Arc<dyn JsNetworkBridge>>,
     pub(super) read: Option<Arc<dyn JsReadBridge>>,
 }
 
 pub(super) struct JsTransport {
     plugin: JsPlugin,
     declaration: StdioFrame,
+    network_bridge: AssertUnwindSafe<Option<Arc<GrantedJsNetworkBridge>>>,
 }
 
 impl JsTransport {
@@ -31,6 +50,22 @@ impl JsTransport {
         deadline: CallDeadline,
     ) -> Result<Self, PluginError> {
         Self::open_with_powers(module, HostBridges::default(), deadline)
+    }
+
+    pub(super) fn open_with_stub_network(
+        module: &VerifiedModule,
+        bridge: Arc<GrantedJsNetworkBridge>,
+        deadline: CallDeadline,
+    ) -> Result<Self, PluginError> {
+        let cloned = Arc::clone(&bridge);
+        let dyn_bridge: Arc<dyn JsNetworkBridge> = cloned;
+        let bridges = HostBridges {
+            network: Some(dyn_bridge),
+            ..HostBridges::default()
+        };
+        let mut transport = Self::open_with_powers(module, bridges, deadline)?;
+        transport.network_bridge = AssertUnwindSafe(Some(bridge));
+        Ok(transport)
     }
 
     pub(super) fn open_with_powers(
@@ -47,6 +82,7 @@ impl JsTransport {
         let host = JsHostPowers {
             allowed_capabilities: installation_capabilities(),
             process_bridge: bridges.process,
+            network_bridge: bridges.network,
             read_bridge: bridges.read,
         };
         let mut plugin =
@@ -58,6 +94,7 @@ impl JsTransport {
         Ok(Self {
             plugin,
             declaration,
+            network_bridge: AssertUnwindSafe(None),
         })
     }
 
@@ -79,15 +116,41 @@ impl PluginTransport for JsTransport {
         call: &StdioFrame,
         deadline: CallDeadline,
     ) -> Result<StdioFrame, PluginError> {
-        let reply = self
-            .plugin
-            .call_line(&encode_wire_frame(call)?, move || deadline.is_expired())
-            .map_err(|err| {
-                js_error(&err, deadline, |message| PluginError::InvalidAnswer {
-                    message,
+        if let Some(bridge) = &self.network_bridge.0 {
+            let grantee = match call {
+                StdioFrame::Call {
+                    point,
+                    args: Some(args),
+                    ..
+                } => piece_namespace(point, args),
+                StdioFrame::Call { .. }
+                | StdioFrame::Declare { .. }
+                | StdioFrame::Answer { .. }
+                | StdioFrame::Error { .. } => None,
+            };
+            bridge.call_as(grantee);
+        }
+        let encoded = encode_wire_frame(call);
+        let reply = encoded.and_then(|line| {
+            self.plugin
+                .call_line(&line, move || deadline.is_expired())
+                .map_err(|err| {
+                    js_error(&err, deadline, |message| PluginError::InvalidAnswer {
+                        message,
+                    })
                 })
-            })?;
-        decode_wire_frame(&reply)
+        });
+        let refusal = self.network_bridge.0.as_ref().and_then(|bridge| {
+            bridge.call_as(None);
+            bridge.take_refusal()
+        });
+        let mut decoded = decode_wire_frame(&reply?)?;
+        if let (Some(refusal), StdioFrame::Error { code, message, .. }) = (&refusal, &mut decoded)
+            && refusal.code() == code
+        {
+            refusal.message().clone_into(message);
+        }
+        Ok(decoded)
     }
 
     fn shutdown(self: Box<Self>) -> Result<(), PluginError> {
@@ -114,9 +177,15 @@ fn timeout(deadline: CallDeadline) -> PluginError {
     })
 }
 
+struct StubNetwork {
+    roster: RosterSpec,
+    stubs: Vec<NetworkStub>,
+}
+
 pub(super) struct JsFactory {
     module: VerifiedModule,
     first: Mutex<Option<JsTransport>>,
+    stub_network: Option<StubNetwork>,
 }
 
 impl JsFactory {
@@ -124,6 +193,19 @@ impl JsFactory {
         Self {
             module,
             first: Mutex::new(Some(first)),
+            stub_network: None,
+        }
+    }
+
+    pub(super) const fn with_network_stub(
+        module: VerifiedModule,
+        roster: RosterSpec,
+        stubs: Vec<NetworkStub>,
+    ) -> Self {
+        Self {
+            module,
+            first: Mutex::new(None),
+            stub_network: Some(StubNetwork { roster, stubs }),
         }
     }
 }
@@ -137,9 +219,16 @@ impl TransportFactory for JsFactory {
                 message: err.to_string(),
             })?
             .take();
-        let transport = match first {
-            Some(transport) => transport,
-            None => JsTransport::open(&self.module, deadline)?,
+        let transport = match (first, &self.stub_network) {
+            (Some(transport), _) => transport,
+            (None, Some(stub)) => {
+                let bridge = Arc::new(GrantedJsNetworkBridge::new_stub(
+                    stub.roster.clone(),
+                    stub.stubs.clone(),
+                ));
+                JsTransport::open_with_stub_network(&self.module, bridge, deadline)?
+            }
+            (None, None) => JsTransport::open(&self.module, deadline)?,
         };
         Ok(Box::new(transport))
     }

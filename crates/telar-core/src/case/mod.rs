@@ -10,4 +10,5 @@ pub use self::lib::{
     ReceiptKind, Refusal, ReplayError, ReplayedWorld, RoleAvailability, SeatBrief, SeatDelivery,
     SeatDoc, SeatFilter, SeatMessage, SendMessageRequest, answer_instructions,
     answer_instructions_for_variant, replay_from_store, replay_from_store_with,
+    replay_view_from_store_with,
 };

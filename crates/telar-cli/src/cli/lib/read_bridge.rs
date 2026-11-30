@@ -1,11 +1,16 @@
+use super::home::InstallationHome;
+use super::query::open_readonly_store;
+use super::read_model::{Now, Viewed, select_in_view};
 use super::refusal::cli_refusal;
 use super::show::{case_doc_value, seat_doc_value};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::sync::Mutex;
-use telar_core::case::{ReadSnapshot, Refusal, SeatDoc, SeatFilter};
+use telar_core::case::{Refusal, SeatDoc, SeatFilter};
 use telar_core::protocol::{CaseId, RoleName, RosterSpec};
+use telar_core::seat::Principal;
 use telar_js::JsReadBridge;
+use telar_store::sqlite::SelectError;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
@@ -23,21 +28,33 @@ enum ReadRequest {
         #[serde(default)]
         eligible_for: Option<String>,
     },
+    Query {
+        sql: String,
+        #[serde(default)]
+        params: Map<String, Value>,
+    },
+}
+
+pub(super) struct View {
+    pub(super) viewed: Viewed,
+    pub(super) principal: Principal,
 }
 
 pub(super) struct GrantedReadBridge {
     roster: RosterSpec,
+    home: InstallationHome,
     grantee: Mutex<Option<String>>,
-    snapshot: Mutex<Option<ReadSnapshot>>,
+    view: Mutex<Option<View>>,
     last_refusal: Mutex<Option<Refusal>>,
 }
 
 impl GrantedReadBridge {
-    pub(super) const fn new(roster: RosterSpec) -> Self {
+    pub(super) const fn new(roster: RosterSpec, home: InstallationHome) -> Self {
         Self {
             roster,
+            home,
             grantee: Mutex::new(None),
-            snapshot: Mutex::new(None),
+            view: Mutex::new(None),
             last_refusal: Mutex::new(None),
         }
     }
@@ -48,9 +65,9 @@ impl GrantedReadBridge {
         }
     }
 
-    pub(super) fn set_view(&self, snapshot: Option<ReadSnapshot>) {
-        if let Ok(mut guard) = self.snapshot.lock() {
-            *guard = snapshot;
+    pub(super) fn set_view(&self, view: Option<View>) {
+        if let Ok(mut guard) = self.view.lock() {
+            *guard = view;
         }
     }
 
@@ -98,19 +115,42 @@ impl JsReadBridge for GrantedReadBridge {
             Ok(r) => r,
             Err(e) => return refusal_reply("READ_ERROR", &format!("invalid read request: {e}")),
         };
-        let Ok(guard) = self.snapshot.lock() else {
+        let Ok(guard) = self.view.lock() else {
             return refusal_reply("READ_ERROR", "read view is unavailable");
         };
-        let Some(snapshot) = guard.as_ref() else {
+        let Some(view) = guard.as_ref() else {
             return refusal_reply("READ_NO_VIEW", "this call has no read view");
         };
-        json!({ "ok": true, "value": answer(snapshot, req) }).to_string()
+        match answer(&self.home, view, req) {
+            Ok(value) => json!({ "ok": true, "value": value }).to_string(),
+            Err((code, message)) => refusal_reply(code, &message),
+        }
     }
 }
 
-fn answer(snapshot: &ReadSnapshot, req: ReadRequest) -> Value {
-    let scope = snapshot.scope();
-    match req {
+fn query_rows(
+    home: &InstallationHome,
+    view: &View,
+    sql: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, (&'static str, String)> {
+    let store = open_readonly_store(home)?;
+    let held = (&view.principal, &view.viewed);
+    let rows = select_in_view(&store, (sql, params), Now::Live, held).map_err(|err| match err {
+        SelectError::Params(message) => ("INVALID_QUERY", message),
+        SelectError::ReadModel(message) => ("QUERY_FAILED", message),
+        SelectError::Store(err) => ("QUERY_FAILED", err.to_string()),
+    })?;
+    Ok(Value::Array(rows.into_iter().map(Value::Object).collect()))
+}
+
+fn answer(
+    home: &InstallationHome,
+    view: &View,
+    req: ReadRequest,
+) -> Result<Value, (&'static str, String)> {
+    let scope = view.viewed.snapshot.scope();
+    Ok(match req {
         ReadRequest::Case { id } => case_id(&id)
             .and_then(|id| scope.case(&id))
             .map_or(Value::Null, |doc| case_doc_value(&doc)),
@@ -125,7 +165,8 @@ fn answer(snapshot: &ReadSnapshot, req: ReadRequest) -> Value {
             };
             Value::Array(scope.seats(&filter).iter().map(read_seat_value).collect())
         }
-    }
+        ReadRequest::Query { sql, params } => query_rows(home, view, &sql, &params)?,
+    })
 }
 
 fn case_id(raw: &str) -> Option<CaseId> {

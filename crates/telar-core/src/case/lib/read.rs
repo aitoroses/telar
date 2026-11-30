@@ -1,5 +1,5 @@
-use super::queries::compute_table_seat_view;
-use super::{CasePhase, CaseRecord, CaseSnapshot, CaseTable};
+use super::queries::{compute_case_debts, compute_table_seat_view};
+use super::{CasePhase, CaseRecord, CaseSnapshot, CaseTable, OpenDebt};
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ProtocolName, RoleName, StateName, ViewKind, ViewPolicy,
 };
@@ -67,6 +67,8 @@ pub struct SeatFilter {
 pub struct ReadSnapshot {
     table: CaseTable,
     visible: BTreeSet<CaseId>,
+    debts: BTreeMap<CaseId, Vec<OpenDebt>>,
+    upto: u64,
 }
 
 impl ReadSnapshot {
@@ -76,6 +78,16 @@ impl ReadSnapshot {
             table: &self.table,
             visible: self.visible.clone(),
         }
+    }
+
+    #[must_use]
+    pub fn debts(&self, case_id: &CaseId) -> &[OpenDebt] {
+        self.debts.get(case_id).map_or(&[], Vec::as_slice)
+    }
+
+    #[must_use]
+    pub const fn upto(&self) -> u64 {
+        self.upto
     }
 }
 
@@ -100,10 +112,25 @@ impl<'a> ReadScope<'a> {
         Self { table, visible }
     }
 
-    pub(super) fn snapshot(&self) -> ReadSnapshot {
+    pub(super) fn snapshot(
+        &self,
+        artifacts: &BTreeMap<CasesHash, CasesSpec>,
+        upto: u64,
+    ) -> ReadSnapshot {
+        let debts = (self.visible.iter())
+            .map(|id| {
+                (
+                    id.clone(),
+                    compute_case_debts(artifacts, self.table, (id, None)),
+                )
+            })
+            .filter(|(_, debts)| !debts.is_empty())
+            .collect();
         ReadSnapshot {
             table: self.table.clone(),
             visible: self.visible.clone(),
+            debts,
+            upto,
         }
     }
 
