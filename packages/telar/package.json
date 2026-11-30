@@ -2,6 +2,11 @@
   "name": "telar",
   "version": "0.1.0",
   "description": "Typed authoring libraries compiling to telar.spec/1 and telar.scenario/1",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aitoroses/telar.git",
+    "directory": "packages/telar"
+  },
   "bin": {
     "telar-module": "./dist/node/telar-module.js"
   },
@@ -59,10 +64,5 @@
       "optional": true
     }
   },
-  "packageManager": "pnpm@12.21.0",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/aitoroses/telar.git",
-    "directory": "packages/telar"
-  }
+  "packageManager": "pnpm@12.21.0"
 }
