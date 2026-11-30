@@ -1,0 +1,12 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "release-type": "rust",
+  "bootstrap-sha": "bf7a7fbc8d81cc835cc20111ef70d5a3b6b52bc8",
+  "include-component-in-tag": false,
+  "packages": {
+    ".": {
+      "package-name": "telar",
+      "extra-files": [{ "type": "json", "path": "packages/telar/package.json", "jsonpath": "$.version" }]
+    }
+  }
+}
