@@ -83,6 +83,12 @@ impl InstallationHome {
         self.data_dir.join(TRAIL_FILE)
     }
 
+    pub(super) fn has_trail(&self) -> bool {
+        self.data_files()
+            .and_then(|files| files.exists(TRAIL_FILE).map_err(|e| e.to_string()))
+            .unwrap_or(false)
+    }
+
     pub(super) fn trail_path_str(&self) -> Result<String, String> {
         self.trail_path()
             .to_str()
