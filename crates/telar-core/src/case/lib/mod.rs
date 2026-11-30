@@ -48,9 +48,9 @@ use self::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
 use self::rule_version::{OpenRules, batch_version};
 use self::steps::apply_step_taken_t5a;
 use crate::protocol::{
-    ArgValue, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, ClassName,
-    DataMap, FactId, JsonInteger, MessageKindName, NeedSpec, NonEmptyString, ProtocolName,
-    ProtocolSpec, RoleName, StateName, StepName, ValidatorRegistry, cmp_data_map,
+    ActionId, ArgValue, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind,
+    ClassName, DataMap, ExactJson, FactId, JsonInteger, MessageKindName, NeedSpec, NonEmptyString,
+    ProtocolName, ProtocolSpec, RoleName, StateName, StepName, ValidatorRegistry, cmp_data_map,
     validate_data_map,
 };
 use crate::seat::{SeatId, SeatLabels, SeatRecord, SeatView, SeatingCase};
@@ -171,6 +171,70 @@ impl CaseSnapshot {
     #[must_use]
     pub fn cancel_reason(&self) -> Option<&str> {
         self.cancel_reason.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionOutcome {
+    Succeeded {
+        output: ExactJson,
+    },
+    Failed {
+        code: NonEmptyString,
+        output: ExactJson,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAction {
+    case_id: CaseId,
+    request: FactId,
+    step: StepName,
+    action: ActionId,
+    args: DataMap,
+}
+
+impl PendingAction {
+    #[must_use]
+    pub const fn new(
+        case_id: CaseId,
+        request: FactId,
+        step: StepName,
+        action: ActionId,
+        args: DataMap,
+    ) -> Self {
+        Self {
+            case_id,
+            request,
+            step,
+            action,
+            args,
+        }
+    }
+
+    #[must_use]
+    pub const fn case_id(&self) -> &CaseId {
+        &self.case_id
+    }
+
+    #[must_use]
+    pub const fn request(&self) -> &FactId {
+        &self.request
+    }
+
+    #[must_use]
+    pub const fn step(&self) -> &StepName {
+        &self.step
+    }
+
+    #[must_use]
+    pub const fn action(&self) -> &ActionId {
+        &self.action
+    }
+
+    #[must_use]
+    pub const fn args(&self) -> &DataMap {
+        &self.args
     }
 }
 
@@ -524,6 +588,7 @@ pub(super) struct CaseTable {
     pub batch_authorizations: BTreeMap<CaseId, BatchAuthorization>,
     pub batch_messages: BTreeMap<CaseId, BatchMessage>,
     pub pending_effects: VecDeque<PendingEffect>,
+    pub pending_actions: BTreeMap<FactId, PendingAction>,
     pub pending_aborts: BTreeMap<CaseId, NonEmptyString>,
     pub pending_child_ended: BTreeMap<CaseId, PendingChildEnd>,
     pub pending_deliveries: VecDeque<PendingDelivery>,
@@ -886,7 +951,9 @@ fn touched_cases(table: &CaseTable, fact: &Fact) -> Vec<CaseId> {
         | Fact::SeatBound { .. }
         | Fact::SeatClosed { .. }
         | Fact::RoleAvailabilityChanged { .. }
-        | Fact::ExtensionObserved(_) => Vec::new(),
+        | Fact::ExtensionObserved(_)
+        | Fact::ActionRequested { .. }
+        | Fact::ActionCompleted { .. } => Vec::new(),
     }
 }
 
@@ -915,21 +982,7 @@ fn apply_fact_to_table(
             method,
             ..
         } => apply_check_observed(table, spec, (fact, (id, check, args, *ok)), method, seams),
-        Fact::StepTaken {
-            case_id,
-            step,
-            from,
-            to,
-            visit,
-        } => {
-            let mv = StepMove {
-                step,
-                from,
-                to,
-                visit: *visit,
-            };
-            apply_step_taken_t5a(table, spec, case_id, &mv, seams)
-        }
+        Fact::StepTaken { .. } => apply_step_fact(table, spec, fact, seams),
         Fact::CaseClosed { case_id, state } => apply_case_closed(table, spec, case_id, state),
         Fact::CaseCancelled { case_id, reason } => {
             apply_case_cancelled(table, spec, case_id, reason.as_str())
@@ -952,8 +1005,37 @@ fn apply_fact_to_table(
         | Fact::CaseDataRecorded { .. }
         | Fact::BoundLimitReached { .. }
         | Fact::BoundResolved { .. }
-        | Fact::ChildEnded { .. } => apply_t5a_fact(table, (spec, at), (fact, fact_id), seams.0),
+        | Fact::ChildEnded { .. }
+        | Fact::ActionRequested { .. }
+        | Fact::ActionCompleted { .. } => {
+            apply_t5a_fact(table, (spec, at), (fact, fact_id), seams.0)
+        }
     }
+}
+
+fn apply_step_fact(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    fact: &Fact,
+    seams: Seams<'_>,
+) -> Result<(), ReplayError> {
+    let Fact::StepTaken {
+        case_id,
+        step,
+        from,
+        to,
+        visit,
+    } = fact
+    else {
+        return Ok(());
+    };
+    let mv = StepMove {
+        step,
+        from,
+        to,
+        visit: *visit,
+    };
+    apply_step_taken_t5a(table, spec, case_id, &mv, seams)
 }
 
 pub(super) fn join_display<T: Display>(items: Vec<T>) -> String {
@@ -1256,6 +1338,7 @@ pub struct ReplayedWorld {
     extension_observations: BTreeMap<StepIndex, ExtensionObservation>,
     entries: Vec<Entry>,
     awaited_checks: Vec<AwaitedCheck>,
+    pending_actions: Vec<PendingAction>,
 }
 
 impl ReplayedWorld {
@@ -1298,6 +1381,10 @@ impl ReplayedWorld {
     #[must_use]
     pub fn awaited_checks(&self) -> &[AwaitedCheck] {
         &self.awaited_checks
+    }
+    #[must_use]
+    pub fn pending_actions(&self) -> &[PendingAction] {
+        &self.pending_actions
     }
 }
 
@@ -1411,6 +1498,7 @@ fn build_replayed_world(reducer: &WorldReducer, entries: Vec<Entry>) -> Replayed
         seat_views,
         seat_briefs,
         awaited_checks: reducer.awaited_checks(),
+        pending_actions: reducer.table.pending_actions.values().cloned().collect(),
         extension_observations: reducer.extension_observations.clone(),
         entries,
     }

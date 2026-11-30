@@ -1,4 +1,5 @@
 use super::computed::{CauseField, RoleSeatLabels, SeatField, SeatLabel};
+use super::grants::{RawGranteeGrants, convert_roster_grants};
 use super::ids::{
     ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, LabelKey, LabelValue,
     MessageKindName, ProtocolName, RoleName, RosterHash, SchemaName, StateName, StepName,
@@ -16,7 +17,6 @@ use super::spec::{
 use super::template::{GuideTemplate, ParsedTemplate};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn map_views(raw: BTreeMap<RoleName, RawViewPolicy>) -> BTreeMap<RoleName, ViewPolicy> {
@@ -308,7 +308,7 @@ struct RawRoster {
     seating: BTreeMap<RoleName, SeatBinding>,
     caps: BTreeMap<String, f64>,
     spend_cap_usd: Option<f64>,
-    grants: BTreeMap<String, Value>,
+    grants: BTreeMap<String, RawGranteeGrants>,
 }
 
 fn wire_err(path: &str, msg: impl Into<String>) -> SpecProblem {
@@ -359,11 +359,12 @@ pub(super) fn convert_raw_spec(
         canonical_cases_json,
         cases_hash,
     });
+    let grants = convert_roster_grants(raw.roster.grants)?;
     let roster = RosterSpec {
         seating: raw.roster.seating,
         caps: raw.roster.caps,
         spend_cap_usd: raw.roster.spend_cap_usd,
-        grants: raw.roster.grants,
+        grants,
         canonical_roster_json,
         roster_hash,
     };

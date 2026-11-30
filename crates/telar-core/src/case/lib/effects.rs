@@ -1,7 +1,7 @@
 use super::digest::fill_digests;
 use super::{BatchAnswer, BatchMessage, CasePhase, CaseRecord, CaseTable, join_display};
 use crate::protocol::{
-    ArgValue, Attempt, BoundKey, BoundLimit, BoundSpec, CaseId, CasesSpec, CauseField,
+    ActionId, ArgValue, Attempt, BoundKey, BoundLimit, BoundSpec, CaseId, CasesSpec, CauseField,
     ClassAuthority, ClassName, DataMap, EffectSpec, ExactJson, FactId, ManagedFieldSource,
     MessageKindName, NonEmptyString, ProtocolName, ProtocolSpec, RecordDataSource, RecordMode,
     RoleName, SeatField, StepBound, StepName, StepSpec, ValidatorRegistry, validate_data_map,
@@ -322,6 +322,12 @@ pub(in crate::case) enum PendingEffect {
         code: NonEmptyString,
         problems: Vec<NonEmptyString>,
     },
+    CallAction {
+        case_id: CaseId,
+        step: StepName,
+        action: ActionId,
+        args: DataMap,
+    },
 }
 
 impl PendingEffect {
@@ -330,7 +336,8 @@ impl PendingEffect {
             Self::RecordData { case_id, .. }
             | Self::EmitMessage { case_id, .. }
             | Self::OpenForMiss { case_id, .. }
-            | Self::MissOpenRefused { case_id, .. } => case_id,
+            | Self::MissOpenRefused { case_id, .. }
+            | Self::CallAction { case_id, .. } => case_id,
             Self::OpenChild { parent_case_id, .. } => parent_case_id,
         }
     }
@@ -348,55 +355,69 @@ pub(super) fn recompute_step_effects(
     step: &StepSpec,
     ctx: &EffectContext<'_>,
     cases: &BTreeMap<CaseId, CaseRecord>,
-    (spec, validators): (&CasesSpec, &ValidatorRegistry),
+    seams: (&CasesSpec, &ValidatorRegistry),
 ) -> Result<Vec<PendingEffect>, EffectProblem> {
-    let ans = ctx.batch_answer;
     step.then
         .iter()
-        .map(|effect| match effect {
-            EffectSpec::RecordData {
-                mode,
-                target_field,
-                source,
-            } => Ok(PendingEffect::RecordData {
-                case_id: ctx.case_id.clone(),
-                field: target_field.clone(),
-                mode: *mode,
-                value: eval_record_source(source, ctx.case_data, ans)?,
-            }),
-            EffectSpec::OpenChild {
+        .map(|effect| recompute_one_effect(step, ctx, effect, cases, seams))
+        .collect()
+}
+
+fn recompute_one_effect(
+    step: &StepSpec,
+    ctx: &EffectContext<'_>,
+    effect: &EffectSpec,
+    cases: &BTreeMap<CaseId, CaseRecord>,
+    (spec, validators): (&CasesSpec, &ValidatorRegistry),
+) -> Result<PendingEffect, EffectProblem> {
+    let ans = ctx.batch_answer;
+    match effect {
+        EffectSpec::RecordData {
+            mode,
+            target_field,
+            source,
+        } => Ok(PendingEffect::RecordData {
+            case_id: ctx.case_id.clone(),
+            field: target_field.clone(),
+            mode: *mode,
+            value: eval_record_source(source, ctx.case_data, ans)?,
+        }),
+        EffectSpec::OpenChild {
+            protocol,
+            for_role,
+            seat_scope_from_field,
+            data_map,
+        } => build_open_child(
+            (ctx.case_id, &step.name),
+            (
                 protocol,
                 for_role,
-                seat_scope_from_field,
+                seat_scope_from_field.as_deref(),
                 data_map,
-            } => build_open_child(
-                (ctx.case_id, &step.name),
-                (
-                    protocol,
-                    for_role,
-                    seat_scope_from_field.as_deref(),
-                    data_map,
-                ),
-                (ctx.case_data, ans),
-                cases,
-                (spec, validators),
             ),
-            EffectSpec::EmitMessage {
-                message_kind,
-                to_role,
-                payload_map,
-            } => Ok(build_emit_message(
-                step,
-                ctx,
-                (message_kind, to_role, payload_map),
-                spec,
-                validators,
-            )?),
-            EffectSpec::CallAction { action, .. } => Err(EffectProblem::Unjustified(format!(
-                "unsupported action effect {action}"
-            ))),
-        })
-        .collect()
+            (ctx.case_data, ans),
+            cases,
+            (spec, validators),
+        ),
+        EffectSpec::EmitMessage {
+            message_kind,
+            to_role,
+            payload_map,
+        } => Ok(build_emit_message(
+            step,
+            ctx,
+            (message_kind, to_role, payload_map),
+            spec,
+            validators,
+        )?),
+        EffectSpec::CallAction { action, args } => Ok(build_call_action(
+            step,
+            ctx,
+            (action, args),
+            spec,
+            validators,
+        )?),
+    }
 }
 
 fn eval_arg(
@@ -526,5 +547,29 @@ fn build_emit_message(
             validators,
         )?,
         payload,
+    })
+}
+
+fn build_call_action(
+    step: &StepSpec,
+    ctx: &EffectContext<'_>,
+    (action, args): (&ActionId, &BTreeMap<String, ArgValue>),
+    spec: &CasesSpec,
+    validators: &ValidatorRegistry,
+) -> Result<PendingEffect, String> {
+    let decl = spec
+        .actions()
+        .get(action)
+        .ok_or_else(|| format!("unknown action {action}"))?;
+    let evaluated = eval_arg_map(args, ctx.case_data, ctx.batch_answer)?;
+    let errs = validate_data_map(&decl.input_schema, &evaluated, spec.schemas(), validators);
+    if !errs.is_empty() {
+        return Err(join_display(errs));
+    }
+    Ok(PendingEffect::CallAction {
+        case_id: ctx.case_id.clone(),
+        step: step.name.clone(),
+        action: action.clone(),
+        args: evaluated,
     })
 }

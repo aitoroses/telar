@@ -326,11 +326,44 @@ export interface SeatBindingDecl extends FallbackSeatBindingDecl {
   readonly fallback?: FallbackSeatBindingDecl;
 }
 
+export type NetworkScheme = "http" | "https";
+export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD";
+
+export interface ProcessGrantDecl {
+  readonly executable: string;
+  readonly args?: readonly string[] | undefined;
+  readonly argsPrefix?: readonly string[] | undefined;
+}
+
+export interface FilesGrantDecl {
+  readonly root: string;
+}
+
+export interface NetworkGrantDecl {
+  readonly scheme?: NetworkScheme | undefined;
+  readonly authority: string;
+  readonly methods?: NonEmpty<HttpMethod> | undefined;
+  readonly pathPrefixes?: NonEmpty<string> | undefined;
+}
+
+export interface GitGrantDecl {
+  readonly repos?: readonly string[] | undefined;
+  readonly pushBranches?: readonly string[] | undefined;
+}
+
+export interface GranteeGrantsDecl {
+  readonly process?: readonly ProcessGrantDecl[] | undefined;
+  readonly files?: readonly FilesGrantDecl[] | undefined;
+  readonly network?: readonly NetworkGrantDecl[] | undefined;
+  readonly clock?: boolean | undefined;
+  readonly git?: GitGrantDecl | undefined;
+}
+
 export interface RosterDecl {
   readonly seating: Rec<SeatBindingDecl>;
   readonly caps: Rec<number>;
   readonly spendCapUsd?: number;
-  readonly grants: Rec<JsonValue>;
+  readonly grants: Rec<GranteeGrantsDecl>;
 }
 
 export interface HooksDecl {

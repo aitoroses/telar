@@ -26,13 +26,18 @@ import type {
   ClassDecl,
   EffectDecl,
   EngineManagedFieldPolicy,
+  FilesGrantDecl,
+  GitGrantDecl,
+  GranteeGrantsDecl,
   HooksDecl,
-  JsonValue,
+  HttpMethod,
   MessageDecl,
   MissActionDecl,
   MissArgDecl,
   NeedDecl,
+  NetworkGrantDecl,
   NonEmpty,
+  ProcessGrantDecl,
   ProtocolDecl,
   Rec,
   RoleDecl,
@@ -79,7 +84,7 @@ export interface RosterInput {
   readonly seating: Rec<SeatBindingDecl>;
   readonly caps: Rec<number>;
   readonly spendCapUsd?: number | undefined;
-  readonly grants?: Rec<JsonValue> | undefined;
+  readonly grants?: Rec<GranteeGrantsDecl> | undefined;
 }
 
 export interface InstallationInput {
@@ -1110,6 +1115,116 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
   };
 }
 
+function lowerProcessGrant(g: ProcessGrantDecl, path: string): ProcessGrantDecl {
+  if (g.executable.length === 0 || g.executable.trim() !== g.executable) {
+    fail(`${path}.executable`, "executable must be non-empty trimmed text");
+  }
+  if (g.args !== undefined && g.argsPrefix !== undefined) {
+    fail(path, "process grant cannot specify both args and argsPrefix");
+  }
+  return {
+    executable: g.executable,
+    ...(g.args !== undefined ? { args: [...g.args] } : {}),
+    ...(g.argsPrefix !== undefined ? { argsPrefix: [...g.argsPrefix] } : {}),
+  };
+}
+
+function lowerFilesGrant(g: FilesGrantDecl, path: string): FilesGrantDecl {
+  if (g.root.length === 0 || g.root.trim() !== g.root || g.root.split("/").includes("..")) {
+    fail(`${path}.root`, "files grant root must be non-empty trimmed text without '..'");
+  }
+  return { root: g.root };
+}
+
+const HTTP_METHODS: ReadonlySet<string> = new Set<HttpMethod>([
+  "GET",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "HEAD",
+]);
+
+function lowerNetworkGrant(g: NetworkGrantDecl, path: string): NetworkGrantDecl {
+  if (g.scheme !== undefined && g.scheme !== "http" && g.scheme !== "https") {
+    fail(`${path}.scheme`, `unsupported network scheme ${JSON.stringify(g.scheme)}`);
+  }
+  if (
+    g.authority.length === 0 ||
+    g.authority.trim() !== g.authority ||
+    /[/?#@\\\s]/.test(g.authority)
+  ) {
+    fail(`${path}.authority`, `invalid network authority ${JSON.stringify(g.authority)}`);
+  }
+  if (g.methods !== undefined) {
+    for (let i = 0; i < g.methods.length; i += 1) {
+      const m = g.methods[i];
+      if (m === undefined || !HTTP_METHODS.has(m)) {
+        fail(`${path}.methods[${i}]`, `unsupported HTTP method ${JSON.stringify(m)}`);
+      }
+    }
+  }
+  if (g.pathPrefixes !== undefined) {
+    for (let i = 0; i < g.pathPrefixes.length; i += 1) {
+      const p = g.pathPrefixes[i];
+      if (p === undefined || !p.startsWith("/") || p.split("/").includes("..")) {
+        fail(`${path}.pathPrefixes[${i}]`, `invalid path prefix ${JSON.stringify(p)}`);
+      }
+    }
+  }
+  return {
+    ...(g.scheme !== undefined ? { scheme: g.scheme } : {}),
+    authority: g.authority,
+    ...(g.methods !== undefined ? { methods: g.methods } : {}),
+    ...(g.pathPrefixes !== undefined ? { pathPrefixes: g.pathPrefixes } : {}),
+  };
+}
+
+function lowerGitGrant(g: GitGrantDecl, path: string): GitGrantDecl {
+  if (g.repos !== undefined) {
+    for (let i = 0; i < g.repos.length; i += 1) {
+      const r = g.repos[i];
+      if (r === undefined || r.length === 0 || /\s/.test(r)) {
+        fail(`${path}.repos[${i}]`, `invalid git repo ${JSON.stringify(r)}`);
+      }
+    }
+  }
+  if (g.pushBranches !== undefined) {
+    for (let i = 0; i < g.pushBranches.length; i += 1) {
+      const b = g.pushBranches[i];
+      if (
+        b === undefined ||
+        b.length === 0 ||
+        b.startsWith("-") ||
+        b.startsWith("+") ||
+        /\s/.test(b)
+      ) {
+        fail(`${path}.pushBranches[${i}]`, `invalid git branch ${JSON.stringify(b)}`);
+      }
+    }
+  }
+  return {
+    ...(g.repos !== undefined ? { repos: [...g.repos] } : {}),
+    ...(g.pushBranches !== undefined ? { pushBranches: [...g.pushBranches] } : {}),
+  };
+}
+
+function lowerGranteeGrants(g: GranteeGrantsDecl, path: string): GranteeGrantsDecl {
+  return {
+    ...(g.process !== undefined
+      ? { process: g.process.map((item, i) => lowerProcessGrant(item, `${path}.process[${i}]`)) }
+      : {}),
+    ...(g.files !== undefined
+      ? { files: g.files.map((item, i) => lowerFilesGrant(item, `${path}.files[${i}]`)) }
+      : {}),
+    ...(g.network !== undefined
+      ? { network: g.network.map((item, i) => lowerNetworkGrant(item, `${path}.network[${i}]`)) }
+      : {}),
+    ...(g.clock !== undefined ? { clock: g.clock } : {}),
+    ...(g.git !== undefined ? { git: lowerGitGrant(g.git, `${path}.git`) } : {}),
+  };
+}
+
 function lowerRoster(roster: RosterInput): RosterDecl {
   const seating: Record<string, SeatBindingDecl> = {};
   for (const [k, v] of Object.entries(roster.seating)) {
@@ -1131,10 +1246,13 @@ function lowerRoster(roster: RosterInput): RosterDecl {
       fail("roster.spendCapUsd", `spendCapUsd must be > 0, got ${String(roster.spendCapUsd)}`);
     }
   }
-  const grants: Record<string, JsonValue> = {};
+  const grants: Record<string, GranteeGrantsDecl> = {};
   if (roster.grants !== undefined) {
     for (const [k, v] of Object.entries(roster.grants)) {
-      grants[k] = assertJsonValue(v, `roster.grants.${k}`);
+      if (!NS_OR_ID_RE.test(k)) {
+        fail(`roster.grants.${k}`, `invalid grantee id ${JSON.stringify(k)}`);
+      }
+      grants[k] = lowerGranteeGrants(v, `roster.grants.${k}`);
     }
   }
   return {

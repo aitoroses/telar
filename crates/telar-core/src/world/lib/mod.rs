@@ -1,14 +1,18 @@
 mod evaluator;
+mod grants;
 mod send_gate;
 
 pub use self::evaluator::{
     CheckEvaluator, Evaluation, EvaluatorError, EvaluatorRegistry, NoEvaluators,
 };
+pub use self::grants::{
+    AllowedCommand, AllowedOrigin, CommandError, CommandMatch, Grant, GrantError, GrantIssuer,
+    HttpMethod, NetworkScheme, OriginError, PowerKind,
+};
 pub use self::send_gate::{
     CaseSummary, GateError, SeatSummary, SendGate, SendInput, SendOrigin, SendSubject, SendVerdict,
 };
 
-use crate::protocol::CaseId;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -75,96 +79,6 @@ impl ManualClock {
 impl Clock for ManualClock {
     fn now_utc_ms(&self) -> TimestampMs {
         self.now
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum CommandError {
-    #[error(
-        "invalid command executable {value:?}: must be non-empty trimmed text without control characters"
-    )]
-    InvalidExecutable { value: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AllowedCommand {
-    executable: String,
-    args: Vec<String>,
-}
-
-impl AllowedCommand {
-    pub fn new(executable: impl Into<String>, args: Vec<String>) -> Result<Self, CommandError> {
-        let executable = executable.into();
-        if !CaseId::is_valid_non_empty(&executable) {
-            return Err(CommandError::InvalidExecutable { value: executable });
-        }
-        Ok(Self { executable, args })
-    }
-
-    #[must_use]
-    pub fn executable(&self) -> &str {
-        &self.executable
-    }
-
-    #[must_use]
-    pub fn args(&self) -> &[String] {
-        &self.args
-    }
-
-    #[must_use]
-    pub fn matches(&self, executable: &str, args: &[String]) -> bool {
-        self.executable == executable && self.args.as_slice() == args
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PowerKind {
-    Process { allowed_execs: Vec<AllowedCommand> },
-    Files { root: String },
-    Network,
-    Clock,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum GrantError {
-    #[error("power {kind:?} is not granted")]
-    NotGranted { kind: PowerKind },
-    #[error("grant for {actual:?} does not allow {expected:?}")]
-    WrongPower {
-        expected: PowerKind,
-        actual: PowerKind,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Grant {
-    kind: PowerKind,
-}
-
-impl Grant {
-    #[must_use]
-    pub const fn kind(&self) -> &PowerKind {
-        &self.kind
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GrantIssuer {
-    allowed: Vec<PowerKind>,
-}
-
-impl GrantIssuer {
-    #[must_use]
-    pub const fn new(allowed: Vec<PowerKind>) -> Self {
-        Self { allowed }
-    }
-
-    pub fn issue(&self, kind: PowerKind) -> Result<Grant, GrantError> {
-        if self.allowed.contains(&kind) {
-            Ok(Grant { kind })
-        } else {
-            Err(GrantError::NotGranted { kind })
-        }
     }
 }
 

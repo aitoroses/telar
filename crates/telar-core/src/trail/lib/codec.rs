@@ -638,6 +638,8 @@ fn write_delivery_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
         | Fact::CaseClosed { .. }
         | Fact::CaseCancelled { .. }
         | Fact::ChildEnded { .. }
-        | Fact::ExtensionObserved(_) => {}
+        | Fact::ExtensionObserved(_)
+        | Fact::ActionRequested { .. }
+        | Fact::ActionCompleted { .. } => {}
     }
 }

@@ -93,31 +93,12 @@ mod tests {
         .unwrap();
         let kids: Vec<CaseId> = entries
             .iter()
-            .filter_map(|e| match e.fact() {
-                Fact::CaseOpened { case_id, .. } => Some(case_id.clone()),
-                Fact::SeatBound { .. }
-                | Fact::SeatClosed { .. }
-                | Fact::RoleAvailabilityChanged { .. }
-                | Fact::AnswerRecorded { .. }
-                | Fact::AuthorizationRecorded { .. }
-                | Fact::MessageRecorded { .. }
-                | Fact::CaseDataRecorded { .. }
-                | Fact::BoundLimitReached { .. }
-                | Fact::BoundResolved { .. }
-                | Fact::CheckObserved { .. }
-                | Fact::StepTaken { .. }
-                | Fact::CaseClosed { .. }
-                | Fact::CaseCancelled { .. }
-                | Fact::ChildEnded { .. }
-                | Fact::ExtensionObserved(_)
-                | Fact::MessageDelivered(_)
-                | Fact::MessageWithheld { .. }
-                | Fact::ClockAdvanced { .. }
-                | Fact::MessageRead { .. }
-                | Fact::MessageAcked { .. }
-                | Fact::AckMissed { .. }
-                | Fact::AckMissOpenRefused { .. }
-                | Fact::SpecAdopted { .. } => None,
+            .filter_map(|e| {
+                if let Fact::CaseOpened { case_id, .. } = e.fact() {
+                    Some(case_id.clone())
+                } else {
+                    None
+                }
             })
             .collect();
         assert_eq!(kids.len(), 2);

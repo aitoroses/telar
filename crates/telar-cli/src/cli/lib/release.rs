@@ -2,7 +2,7 @@ use super::grant_for_path;
 use std::env;
 use std::path::{Path, PathBuf};
 use telar_core::protocol::sha256_hex;
-use telar_core::world::{GrantIssuer, PowerKind};
+use telar_core::world::{AllowedOrigin, GrantIssuer, HttpMethod, NetworkScheme, PowerKind};
 use telar_powers::files::{FilesError, FilesPower};
 use telar_powers::network::NetworkPower;
 
@@ -52,11 +52,21 @@ impl<'a> GitHubRelease<'a> {
             Err(FilesError::NotFound { .. }) => {}
             Err(error) => return Err(error.to_string()),
         }
-        let url = format!(
-            "https://github.com/{}/{}/releases/download/{}/{asset}",
+        let prefix = format!(
+            "/{}/{}/releases/download/{}/",
             self.owner, self.repo, self.tag
         );
-        let kind = PowerKind::Network;
+        let url = format!("https://github.com{prefix}{asset}");
+        let origin = AllowedOrigin::new(
+            NetworkScheme::Https,
+            "github.com",
+            vec![HttpMethod::Get],
+            vec![prefix],
+        )
+        .map_err(|err| err.to_string())?;
+        let kind = PowerKind::Network {
+            allowed_origins: vec![origin],
+        };
         let grant = GrantIssuer::new(vec![kind.clone()])
             .issue(kind)
             .map_err(|err| err.to_string())?;

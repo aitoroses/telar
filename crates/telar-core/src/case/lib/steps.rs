@@ -6,15 +6,15 @@ use super::reducer::has_open_children;
 use super::reducer::map_open_data_problem;
 use super::{
     AnswerEvidence, BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase,
-    CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, PendingBound, ReplayError, Seams,
-    StepMove, UNDECIDED_CHECKS, impossible_step, join_display, proto_for, require_pinned_case,
-    resolve_args,
+    CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, PendingAction, PendingBound, ReplayError,
+    Seams, StepMove, UNDECIDED_CHECKS, impossible_step, join_display, proto_for,
+    require_pinned_case, resolve_args,
 };
 use crate::protocol::{
     AdmittedRoleAnswerShape, AuthorizationTarget, BoundKey, BoundLimit, CaseId, CasesSpec,
-    ChildFilter, ChildrenCondition, DataMap, ExactJson, JsonInteger, NeedSpec, NonEmptyString,
-    ProtocolName, ProtocolSpec, RecordMode, RoleName, SchemaName, SeatLabel, StateName, StepName,
-    StepSpec, ValidatorRegistry, cmp_exact_json, validate_data_map,
+    ChildFilter, ChildrenCondition, DataMap, ExactJson, FactId, JsonInteger, NeedSpec,
+    NonEmptyString, ProtocolName, ProtocolSpec, RecordMode, RoleName, SchemaName, SeatLabel,
+    StateName, StepName, StepSpec, ValidatorRegistry, cmp_exact_json, validate_data_map,
 };
 use crate::trail::{
     BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageOrigin, OpenOrigin,
@@ -132,6 +132,73 @@ pub(super) fn verify_step_effect_message(
     };
     if table.pending_effects.pop_front().as_ref() != Some(&expected) {
         return Err(unj_eff(case_id, "message does not match pending effect"));
+    }
+    Ok(())
+}
+
+pub(super) fn apply_action_requested(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    (fact, fact_id): (&Fact, &FactId),
+) -> Result<(), ReplayError> {
+    let Fact::ActionRequested {
+        case_id,
+        step,
+        action,
+        args,
+    } = fact
+    else {
+        return Ok(());
+    };
+    let _ = require_pinned_case(table, case_id, spec.cases_hash())?;
+    let expected = PendingEffect::CallAction {
+        case_id: case_id.clone(),
+        step: step.clone(),
+        action: action.clone(),
+        args: args.clone(),
+    };
+    if table.pending_effects.pop_front().as_ref() != Some(&expected) {
+        return Err(unj_eff(case_id, "action does not match pending effect"));
+    }
+    table.pending_actions.insert(
+        fact_id.clone(),
+        PendingAction::new(
+            case_id.clone(),
+            fact_id.clone(),
+            step.clone(),
+            action.clone(),
+            args.clone(),
+        ),
+    );
+    Ok(())
+}
+
+pub(super) fn apply_action_completed(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    fact: &Fact,
+) -> Result<(), ReplayError> {
+    let Fact::ActionCompleted {
+        case_id,
+        request,
+        action,
+        ..
+    } = fact
+    else {
+        return Ok(());
+    };
+    let _ = require_pinned_case(table, case_id, spec.cases_hash())?;
+    let Some(pending) = table.pending_actions.remove(request) else {
+        return Err(unj_eff(
+            case_id,
+            "action-completed does not match a pending action",
+        ));
+    };
+    if pending.case_id() != case_id || pending.action() != action {
+        return Err(unj_eff(
+            case_id,
+            "action-completed disagrees with pending action",
+        ));
     }
     Ok(())
 }

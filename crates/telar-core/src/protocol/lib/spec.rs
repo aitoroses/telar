@@ -1,6 +1,7 @@
 use super::admit::{Admit, admit_cases_json, admit_installation_exact};
 use super::admit_computed::deciding_states;
 use super::computed::{CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel};
+use super::grants::GranteeGrants;
 use super::ids::{
     ActionId, Attempt, BoundName, CasesHash, CheckId, ClassName, FieldName, MessageKindName,
     NamespacedName, ProtocolName, RoleName, RosterHash, SchemaName, SpecHash, StateName, StepName,
@@ -900,9 +901,16 @@ pub struct RosterSpec {
     pub seating: BTreeMap<RoleName, SeatBinding>,
     pub caps: BTreeMap<String, f64>,
     pub spend_cap_usd: Option<f64>,
-    pub grants: BTreeMap<String, Value>,
+    pub grants: BTreeMap<String, GranteeGrants>,
     pub canonical_roster_json: String,
     pub roster_hash: RosterHash,
+}
+
+impl RosterSpec {
+    #[must_use]
+    pub fn grants_for(&self, grantee: &str) -> Option<&GranteeGrants> {
+        self.grants.get(grantee)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
