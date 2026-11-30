@@ -5,6 +5,8 @@ mod tests {
     use serde_json::{Value, json};
     use std::fs;
     use std::path::Path;
+    use telar_scenario::fixture::{self, Stdio};
+    use telar_scenario::runner::ScenarioOutcome;
     use telar_scratch::scratch;
 
     const GATED_SPEC: &str = include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
@@ -59,31 +61,31 @@ mod tests {
         let cases: &[FlagCase<'_>] = &[
             (
                 &[
-                    "scenario", "run", "--plugin", "Guild", "--exec", "node", "s.json",
+                    "scenario", "explore", "--plugin", "Guild", "--exec", "node", "s.json",
                 ],
                 "invalid --plugin namespace",
             ),
             (
-                &["scenario", "run", "--plugin", "guild", "s.json"],
+                &["scenario", "explore", "--plugin", "guild", "s.json"],
                 "requires --exec",
             ),
             (
-                &["scenario", "run", "--exec", "node", "s.json"],
+                &["scenario", "explore", "--exec", "node", "s.json"],
                 "--exec requires a preceding --plugin",
             ),
             (
-                &["scenario", "run", "--arg", "x", "s.json"],
+                &["scenario", "explore", "--arg", "x", "s.json"],
                 "--arg requires a preceding --plugin",
             ),
             (
                 &[
-                    "scenario", "run", "--plugin", "guild", "--exec", "", "s.json",
+                    "scenario", "explore", "--plugin", "guild", "--exec", "", "s.json",
                 ],
                 "invalid --exec",
             ),
             (
                 &[
-                    "scenario", "run", "--plugin", "guild", "--exec", "a", "--plugin", "guild",
+                    "scenario", "explore", "--plugin", "guild", "--exec", "a", "--plugin", "guild",
                     "--exec", "b", "s.json",
                 ],
                 "duplicate --plugin namespace",
@@ -93,13 +95,13 @@ mod tests {
             telar_cmd()
                 .args(*args)
                 .assert()
-                .code(1)
+                .code(2)
                 .stderr(contains(*expected));
         }
     }
 
     #[test]
-    fn cli_canary_plugin_run_standalone_replay_and_missing_plugin_exit_two() {
+    fn canary_plugin_runs_once_replay_needs_none_and_missing_plugin_is_unsupported() {
         let dir = scratch("cli-plugin-e2e").unwrap();
         let canary = dir.join("launches.log");
         let trail = dir.join("out.sqlite");
@@ -114,35 +116,21 @@ mod tests {
             ),
         );
 
-        telar_cmd()
-            .args(["scenario", "run", &scen_path])
-            .assert()
-            .code(2)
-            .stderr(contains("UNSUPPORTED"))
-            .stderr(contains("input.guild.config-check"));
+        let scenario = Path::new(&scen_path);
+        let outcome = fixture::run(scenario, None, &[]).unwrap();
+        let ScenarioOutcome::Unsupported { reasons } = outcome else {
+            panic!("expected unsupported without the plugin, got {outcome:?}");
+        };
+        let reasons = format!("{reasons:?}");
+        assert!(reasons.contains("input.guild.config-check"), "{reasons}");
 
         let script = canary_script(&canary);
-        telar_cmd()
-            .args([
-                "scenario",
-                "run",
-                "--plugin",
-                "guild",
-                "--exec",
-                "/bin/sh",
-                "--arg",
-                "-c",
-                "--arg",
-                &script,
-                "--trail",
-                trail.to_str().unwrap(),
-                "--",
-                &scen_path,
-            ])
-            .assert()
-            .code(0)
-            .stdout(contains("PASSED"))
-            .stdout(contains("replay ok"));
+        let guild = Stdio {
+            namespace: "guild",
+            exec: "/bin/sh",
+            args: &["-c", &script],
+        };
+        fixture::write_trail(scenario, &trail, &[guild]).unwrap();
         assert_eq!(fs::read_to_string(&canary).unwrap().lines().count(), 1);
 
         telar_cmd()
@@ -157,7 +145,6 @@ mod tests {
     #[test]
     fn cli_expands_scenario_directories_sorted_through_files_power() {
         let dir = scratch("cli-dir-expand").unwrap();
-        let canary = dir.join("dir-launches.log");
         let cfg = json!({ "team": "alpha" });
         write_json(
             &dir,
@@ -183,31 +170,6 @@ mod tests {
         let pos_a = check_text.find("t4a/dir-a").unwrap();
         let pos_b = check_text.find("t4a/dir-b").unwrap();
         assert!(pos_a < pos_b, "expected sorted order, got:\n{check_text}");
-
-        let script = canary_script(&canary);
-        let run_out = telar_cmd()
-            .current_dir(&dir)
-            .args([
-                "scenario",
-                "run",
-                "--plugin",
-                "guild",
-                "--exec",
-                "/bin/sh",
-                "--arg",
-                "-c",
-                "--arg",
-                &script,
-                "--",
-                "scenarios",
-            ])
-            .assert()
-            .code(0)
-            .get_output()
-            .stdout
-            .clone();
-        let run_text = String::from_utf8(run_out).unwrap();
-        assert!(run_text.find("t4a/dir-a").unwrap() < run_text.find("t4a/dir-b").unwrap());
     }
 
     #[cfg(unix)]

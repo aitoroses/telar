@@ -27,4 +27,4 @@ Preconditions: baseline.
 
 - A directory path, `.` or absolute, reports each file as `<directory name>/<file>`, for example `VALID telar-verify.AbC123/plugin.scenario.json: ...`. Match on the file name and id, not the full display path.
 - A file without the `.scenario.json` suffix is ignored by directory expansion but checked when named directly.
-- `check` does not run steps. A scenario can be `VALID` and still fail or be `UNSUPPORTED` under `scenario run`.
+- `check` does not run steps. A scenario can be `VALID` and still fail or be `UNSUPPORTED` under `telar test` or as a `scenario explore` seed.

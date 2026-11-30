@@ -10,13 +10,14 @@
 
 ## How to get to it (user POV)
 
-- Run `telar scenario replay <trail.sqlite>` after `telar scenario run --trail <trail.sqlite> <scenario>`.
+- Run `telar scenario replay <trail.sqlite>` on a trail that `telar apply --trail <trail.sqlite>` wrote.
 
 ## Driving it with verify.sh
 
-Preconditions: baseline, plus a trail from [Run scenarios](./scenario-run.md) `run-trail` at `SCRATCH/run.sqlite`.
+Preconditions: baseline.
 
-- **Replay.** Run `$S run "$RUN" replay scenario replay run.sqlite`. Stdout is `REPLAY_OK run.sqlite: 2 cases, 8 entries` and `exit=0`.
+- **Trail.** Run `$S run "$RUN" run-trail apply --trail run.sqlite --spec apply.spec.json apply-open.json`: three JSON lines, `exit=0`.
+- **Replay.** Run `$S run "$RUN" replay scenario replay run.sqlite`. Stdout is `REPLAY_OK run.sqlite: 2 cases, 3 entries` and `exit=0`.
 - **Missing trail.** Run `$S run "$RUN" replay-missing scenario replay none.sqlite`. Stderr starts with `REPLAY_ERROR none.sqlite: file not found` and `exit=1`.
 - **No plugin launch.** See `plugin-replay` in [Stdio plugins](./stdio-plugins.md).
 

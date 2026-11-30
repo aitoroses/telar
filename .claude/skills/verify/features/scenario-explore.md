@@ -8,7 +8,7 @@
 - `explore-stranded` reports `STRANDED` for an open case that nothing can move, with the path that reaches it, and exits 1.
 - `explore-seat` seats a blind reader that has no bound seat, so its reading is not stranded.
 - `explore-clock` advances to a receipt's deadline. The seed world is live, and the world after the miss is stranded.
-- `explore-plugin` takes the same plugin flags as `scenario run`. A brief the send hook withholds strands nothing.
+- `explore-plugin` takes the same plugin flags as `apply` and `draft`. A brief the send hook withholds strands nothing.
 - `explore-usage` exits 2 when `--depth` is missing or the seed does not pass.
 
 ## How to get to it (user POV)

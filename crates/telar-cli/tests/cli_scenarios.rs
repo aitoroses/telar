@@ -1,12 +1,15 @@
 #[cfg(test)]
 mod tests {
     use assert_cmd::Command;
+    use assert_cmd::assert::Assert;
+    use core::slice;
     use predicates::prelude::PredicateBooleanExt;
     use predicates::str::contains;
     use rusqlite::Connection;
     use serde_json::{Value, json};
     use std::fs;
     use std::path::Path;
+    use telar_scenario::fixture;
     use telar_scratch::scratch;
 
     const GATED_SPEC: &str = include_str!("../../../docs/design/examples/t2-gated-check.spec.json");
@@ -29,6 +32,22 @@ mod tests {
         }
         fs::write(&path, serde_json::to_string_pretty(value).unwrap()).unwrap();
         path.to_str().unwrap().to_owned()
+    }
+
+    fn telar_test(name: &str, scenario: &Value) -> Assert {
+        let dir = scratch(name).unwrap();
+        let module = fixture::installation(slice::from_ref(scenario));
+        fs::write(dir.join("installation.mjs"), module).unwrap();
+        let telar = || {
+            let mut cmd = telar_cmd();
+            cmd.current_dir(&dir).env("PATH", "");
+            cmd
+        };
+        telar()
+            .args(["init", "./installation.mjs"])
+            .assert()
+            .success();
+        telar().arg("test").assert()
     }
 
     fn inlined_gated() -> Value {
@@ -67,18 +86,7 @@ mod tests {
             .stdout(contains("VALID"))
             .stdout(contains("t2/check-gated-release"));
 
-        telar_cmd()
-            .args([
-                "scenario",
-                "run",
-                GATED_SCENARIO,
-                "--trail",
-                trail.to_str().unwrap(),
-            ])
-            .assert()
-            .code(0)
-            .stdout(contains("PASSED"))
-            .stdout(contains("replay ok"));
+        fixture::write_trail(Path::new(GATED_SCENARIO), &trail, &[]).unwrap();
 
         telar_cmd()
             .args(["scenario", "replay", trail.to_str().unwrap()])
@@ -105,11 +113,9 @@ mod tests {
             .assert()
             .code(0)
             .stdout(contains("VALID"));
-        telar_cmd()
-            .args(["scenario", "run", &path])
-            .assert()
+        telar_test("cli-f1-test", &scen)
             .code(2)
-            .stderr(contains("UNSUPPORTED"))
+            .stderr(contains("UNSUPPORTED test 0"))
             .stderr(contains(
                 "spec.protocols.release.steps[0].needs[0].of[1].args.version",
             ))
@@ -127,11 +133,9 @@ mod tests {
             .assert()
             .code(0)
             .stdout(contains("VALID"));
-        telar_cmd()
-            .args(["scenario", "run", &path])
-            .assert()
+        telar_test("cli-computed-test", &scen)
             .code(2)
-            .stderr(contains("UNSUPPORTED"))
+            .stderr(contains("UNSUPPORTED test 0"))
             .stderr(contains("spec.checks.release.ci-green.evaluator"))
             .stderr(contains("check.computed"));
     }
@@ -182,12 +186,7 @@ mod tests {
         let dir = scratch("cli-compare").unwrap();
         let path = write_json(&dir, "compare.scenario.json", &compare_gated());
         let trail = dir.join("compare.sqlite");
-        telar_cmd()
-            .args(["scenario", "run", "--trail", trail.to_str().unwrap(), &path])
-            .assert()
-            .code(0)
-            .stdout(contains("PASSED"))
-            .stdout(contains("replay ok"));
+        fixture::write_trail(Path::new(&path), &trail, &[]).unwrap();
         telar_cmd()
             .args(["scenario", "replay", trail.to_str().unwrap()])
             .assert()
@@ -243,16 +242,7 @@ mod tests {
     fn f3_and_f4_replay_rejects_truncated_close_and_duplicate_payload_key() {
         let dir = scratch("cli-f3-f4").unwrap();
         let base_trail = dir.join("base.sqlite");
-        telar_cmd()
-            .args([
-                "scenario",
-                "run",
-                GATED_SCENARIO,
-                "--trail",
-                base_trail.to_str().unwrap(),
-            ])
-            .assert()
-            .code(0);
+        fixture::write_trail(Path::new(GATED_SCENARIO), &base_trail, &[]).unwrap();
 
         let f3_trail = dir.join("f3.sqlite");
         fs::copy(&base_trail, &f3_trail).unwrap();
@@ -329,12 +319,6 @@ mod tests {
             .assert()
             .code(0)
             .stdout(contains("VALID"));
-        telar_cmd()
-            .current_dir(&dir)
-            .args(["scenario", "run", "sub/s.scenario.json"])
-            .assert()
-            .code(0)
-            .stdout(contains("PASSED"));
     }
 
     #[test]
@@ -355,11 +339,9 @@ mod tests {
             .args(["check", "scenario", &bounded_path])
             .assert()
             .code(0);
-        telar_cmd()
-            .args(["scenario", "run", &bounded_path])
-            .assert()
+        telar_test("cli-bn2-test", &bounded)
             .code(0)
-            .stdout(contains("PASSED"));
+            .stdout(contains("PASSED test 0 (t2/bounded-cycle"));
     }
 
     #[test]
@@ -383,10 +365,9 @@ mod tests {
             .args(["check", "scenario", &future_path])
             .assert()
             .code(0);
-        telar_cmd()
-            .args(["scenario", "run", &future_path])
-            .assert()
+        telar_test("cli-unsupported-test", &future)
             .code(2)
+            .stderr(contains("UNSUPPORTED test 0"))
             .stderr(contains("spec.actions"))
             .stderr(contains("input.guild.config-check"));
     }
@@ -548,11 +529,10 @@ mod tests {
             .assert()
             .code(0)
             .stdout(contains("VALID"));
-        telar_cmd()
-            .args(["scenario", "run", &ok_p])
-            .assert()
+        let ok: Value = serde_json::from_str(&fs::read_to_string(&ok_p).unwrap()).unwrap();
+        telar_test("cli-f14-test", &ok)
             .code(0)
-            .stdout(contains("PASSED"));
+            .stdout(contains("PASSED test 0"));
     }
 
     fn write_bind_step(dir: &Path, name: &str, bind: &Value) -> String {
@@ -585,17 +565,17 @@ mod tests {
                 "b": { "kind": "case", "protocol": "release", "parent": "$a" }
             }),
         );
-        for args in [
-            ["check", "scenario", &mutual_p],
-            ["scenario", "run", &mutual_p],
-        ] {
-            telar_cmd()
-                .args(args)
-                .assert()
-                .code(1)
-                .stderr(contains("steps[0].bind.a.parent"))
-                .stderr(contains("steps[0].bind.b.parent"));
-        }
+        telar_cmd()
+            .args(["check", "scenario", &mutual_p])
+            .assert()
+            .code(1)
+            .stderr(contains("steps[0].bind.a.parent"))
+            .stderr(contains("steps[0].bind.b.parent"));
+        let mutual: Value = serde_json::from_str(&fs::read_to_string(&mutual_p).unwrap()).unwrap();
+        telar_test("cli-f15-test", &mutual)
+            .code(1)
+            .stderr(contains("steps[0].bind.a.parent"))
+            .stderr(contains("steps[0].bind.b.parent"));
         let fwd_p = write_bind_step(
             &dir,
             "fwd.json",
@@ -649,24 +629,16 @@ mod tests {
         let trail = dir.join("t5a.sqlite");
         let mut scen = brief_seats_scenario();
         let path = write_json(&dir, "t5a.scenario.json", &scen);
-        telar_cmd()
-            .args(["scenario", "run", &path, "--trail", trail.to_str().unwrap()])
-            .assert()
-            .code(0)
-            .stdout(contains("PASSED"))
-            .stdout(contains("replay ok"));
+        fixture::write_trail(Path::new(&path), &trail, &[]).unwrap();
         telar_cmd()
             .args(["scenario", "replay", trail.to_str().unwrap()])
             .assert()
             .code(0)
             .stdout(contains("REPLAY_OK"));
         scen["spec"]["schemas"]["std-brief"]["validator"] = json!("custom.unknown/check/1");
-        let u_path = write_json(&dir, "unreg.scenario.json", &scen);
-        telar_cmd()
-            .args(["scenario", "run", &u_path])
-            .assert()
+        telar_test("cli-t5a-unreg-test", &scen)
             .code(2)
-            .stderr(contains("UNSUPPORTED"))
+            .stderr(contains("UNSUPPORTED test 0"))
             .stderr(contains("validator:custom.unknown/check/1"));
     }
 }

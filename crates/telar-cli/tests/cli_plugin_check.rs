@@ -4,6 +4,8 @@ mod tests {
     use predicates::str::contains;
     use serde_json::{Value, json};
     use std::fs;
+    use telar_scenario::fixture::{self, Stdio};
+    use telar_scenario::runner::ScenarioOutcome;
     use telar_scratch::scratch;
 
     const SPEC: &str = include_str!("../../../docs/design/examples/t7a-plugin-check.spec.json");
@@ -48,21 +50,19 @@ mod tests {
         let (canary, trail) = (dir.join("launches.log"), dir.join("out.sqlite"));
         let scen = dir.join("s.scenario.json");
         fs::write(&scen, scenario().to_string()).unwrap();
-        let scen = scen.to_str().unwrap();
-        telar()
-            .args(["scenario", "run", scen])
-            .assert()
-            .code(2)
-            .stderr(contains("check.computed"));
+        let outcome = fixture::run(&scen, None, &[]).unwrap();
+        let ScenarioOutcome::Unsupported { reasons } = outcome else {
+            panic!("expected unsupported without the plugin, got {outcome:?}");
+        };
+        let reasons = format!("{reasons:?}");
+        assert!(reasons.contains("check.computed"), "{reasons}");
         let plugin = script(canary.to_str().unwrap());
-        telar()
-            .args(["scenario", "run", "--plugin", "guild", "--exec", "/bin/sh"])
-            .args(["--arg", "-c", "--arg", &plugin])
-            .args(["--trail", trail.to_str().unwrap(), "--", scen])
-            .assert()
-            .code(0)
-            .stdout(contains("PASSED"))
-            .stdout(contains("replay ok"));
+        let guild = Stdio {
+            namespace: "guild",
+            exec: "/bin/sh",
+            args: &["-c", &plugin],
+        };
+        fixture::write_trail(&scen, &trail, &[guild]).unwrap();
         assert_eq!(fs::read_to_string(&canary).unwrap().lines().count(), 1);
         telar()
             .args(["scenario", "replay", trail.to_str().unwrap()])

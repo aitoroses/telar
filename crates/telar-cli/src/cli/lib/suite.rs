@@ -4,10 +4,7 @@ use super::configuration::{
 use super::installation::{evaluate_locked_config, verified_installation};
 use super::js_transport::JsTransport;
 use super::refusal::{cli_refusal, render_refusal};
-use super::{
-    Streams, UnsupportedPolicy, default_evaluators, default_validators, report_outcome,
-    write_issues,
-};
+use super::{Streams, default_evaluators, default_validators, report_outcome, write_issues};
 use core::num::NonZero;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use serde::Deserialize;
@@ -210,13 +207,7 @@ fn play_test(
             .map(|proof| (proof.name.as_str(), prove(store, proof)))
             .collect::<Vec<_>>()
     });
-    let mut code = report_outcome(
-        display,
-        &loaded.id,
-        outcome,
-        UnsupportedPolicy::Fail,
-        &mut streams,
-    )?;
+    let mut code = report_outcome(display, &loaded.id, outcome, &mut streams)?;
     for (name, result) in proved.unwrap_or_default() {
         match result {
             Ok(()) => writeln!(streams.out, "PROVED {display} ({}): {name}", loaded.id)?,

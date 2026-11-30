@@ -1,10 +1,12 @@
 #[cfg(test)]
 mod tests {
     use assert_cmd::Command;
+    use predicates::str::contains;
     use serde_json::{Value, json};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Output;
+    use telar_scenario::fixture::{Stdio, installation, write_trail};
     use telar_scratch::scratch;
 
     fn telar_bin() -> Command {
@@ -66,14 +68,17 @@ mod tests {
         let scen = dir.join("seed.scenario.json");
         let trail = dir.join("trail.sqlite");
         fs::write(&scen, scenario.to_string()).unwrap();
-        let mut cmd = telar_bin();
-        cmd.args(["scenario", "run", "--trail"]).arg(&trail);
-        if let Some(script) = plugin_script {
-            cmd.args([
-                "--plugin", "guild", "--exec", "/bin/sh", "--arg", "-c", "--arg", script,
-            ]);
-        }
-        cmd.arg(&scen).assert().success();
+        let args = plugin_script.map(|script| ["-c", script]);
+        let plugins: Vec<Stdio<'_>> = args
+            .as_ref()
+            .map(|args| Stdio {
+                namespace: "guild",
+                exec: "/bin/sh",
+                args,
+            })
+            .into_iter()
+            .collect();
+        write_trail(&scen, &trail, &plugins).unwrap();
         trail
     }
 
@@ -262,13 +267,22 @@ mod tests {
             "input": { "kind": "answer", "case": "$c", "seat": "$l", "payload": payload },
             "expect": { "result": { "ok": false, "code": "INVALID_ANSWER_SHAPE", "fields": fields } }
         }));
-        let scen = dir.join("conformance.scenario.json");
-        fs::write(&scen, scenario.to_string()).unwrap();
+        let team = dir.join("conformance");
+        fs::create_dir(&team).unwrap();
+        fs::write(team.join("installation.mjs"), installation(&[scenario])).unwrap();
         telar_bin()
-            .args(["scenario", "run"])
-            .arg(&scen)
+            .current_dir(&team)
+            .env("PATH", "")
+            .args(["init", "./installation.mjs"])
             .assert()
             .success();
+        telar_bin()
+            .current_dir(&team)
+            .env("PATH", "")
+            .arg("test")
+            .assert()
+            .success()
+            .stdout(contains("PASSED test 0 (t6a/cli-draft"));
     }
 
     #[test]

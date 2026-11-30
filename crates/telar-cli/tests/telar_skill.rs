@@ -3,6 +3,7 @@ mod tests {
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
+    use telar_scenario::fixture::write_trail;
     use telar_scratch::{Scratch, scratch};
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
@@ -23,12 +24,8 @@ mod tests {
     fn base_trail() -> (Scratch, PathBuf) {
         let dir = scratch("telar-skill").unwrap();
         let trail = dir.join("base.sqlite");
-        telar()
-            .args(["scenario", "run", "--trail"])
-            .arg(&trail)
-            .arg(format!("{FIXTURES}/base.scenario.json"))
-            .assert()
-            .code(0);
+        let scenario = PathBuf::from(format!("{FIXTURES}/base.scenario.json"));
+        write_trail(&scenario, &trail, &[]).unwrap();
         (dir, trail)
     }
 

@@ -4,6 +4,7 @@ mod tests {
     use predicates::str::contains;
     use rusqlite::Connection;
     use std::path::{Path, PathBuf};
+    use telar_scenario::fixture::{Stdio, write_trail};
     use telar_scratch::scratch;
 
     const EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/design/examples");
@@ -23,17 +24,13 @@ mod tests {
 
     fn run_then_replay(dir: &Path, name: &str) -> PathBuf {
         let trail = dir.join("trail.sqlite");
-        let scenario = format!("{EXAMPLES}/t9a-ack-{name}.scenario.json");
-        telar()
-            .args(["scenario", "run", "--trail"])
-            .arg(&trail)
-            .args(["--plugin", "guild", "--exec", "/bin/sh", "--arg", "-c"])
-            .args(["--arg", DENY_SECRET_SCRIPT])
-            .arg(&scenario)
-            .assert()
-            .code(0)
-            .stdout(contains("PASSED"))
-            .stdout(contains("replay ok"));
+        let scenario = PathBuf::from(format!("{EXAMPLES}/t9a-ack-{name}.scenario.json"));
+        let deny = Stdio {
+            namespace: "guild",
+            exec: "/bin/sh",
+            args: &["-c", DENY_SECRET_SCRIPT],
+        };
+        write_trail(&scenario, &trail, &[deny]).unwrap();
         telar()
             .args(["scenario", "replay"])
             .arg(&trail)

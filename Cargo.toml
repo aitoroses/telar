@@ -68,7 +68,7 @@ normal = ["rusqlite", "serde_json", "telar-core", "telar-powers"]
 dev = ["rusqlite", "serde_json", "telar-scratch"]
 
 [workspace.metadata.dependencies.telar-scenario]
-normal = ["serde_json", "telar-core", "telar-powers", "telar-store"]
+normal = ["serde_json", "telar-core", "telar-powers", "telar-std", "telar-store"]
 dev = ["serde_json", "telar-scratch", "telar-std"]
 
 [workspace.metadata.dependencies.telar-cli]
@@ -87,7 +87,7 @@ normal = [
   "tsrs_core",
   "tsrs_vfs",
 ]
-dev = ["assert_cmd", "predicates", "rusqlite", "serde_json", "telar-scratch"]
+dev = ["assert_cmd", "predicates", "rusqlite", "serde_json", "telar-scenario", "telar-scratch"]
 
 [workspace.metadata.dependencies.telar-scratch]
 normal = ["tempfile"]
