@@ -361,7 +361,7 @@ fn add_local_types(
     Ok(())
 }
 
-fn config_name(config: &Value) -> Result<Namespace, String> {
+pub(super) fn config_name(config: &Value) -> Result<Namespace, String> {
     config
         .get("name")
         .and_then(Value::as_str)
@@ -378,7 +378,10 @@ struct AdmissionProblem {
     fix: String,
 }
 
-fn admit_configuration(transport: &mut JsTransport, config: &Value) -> Result<(), String> {
+pub(super) fn admit_configuration(
+    transport: &mut JsTransport,
+    config: &Value,
+) -> Result<(), String> {
     let value = installation_call(transport, "install:admit", config)?;
     let problems: Vec<AdmissionProblem> =
         serde_json::from_value(value).map_err(|err| format!("install:admit: {err}"))?;
@@ -433,7 +436,10 @@ pub(super) fn admit_spec(spec: &Value) -> Result<InstallationSpec, String> {
         })
 }
 
-fn configured_plugins(source: &str, module: VerifiedModule) -> Result<PluginSet, String> {
+pub(super) fn configured_plugins(
+    source: &str,
+    module: VerifiedModule,
+) -> Result<PluginSet, String> {
     let (namespace, factory) = plugin_factory(source, module)?;
     let mut plugins = PluginSet::empty();
     plugins.insert_module(namespace, factory);

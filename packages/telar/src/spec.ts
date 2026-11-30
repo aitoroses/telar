@@ -8,6 +8,8 @@ export {
   type DefinedInstallation,
   type InstallationCallReply,
   type InstallationConfigBase,
+  type InstallationTest,
+  type TrailProof,
 } from "./install.js";
 export {
   SpecCompileError,
