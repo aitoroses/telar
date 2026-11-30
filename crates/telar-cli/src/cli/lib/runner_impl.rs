@@ -2,7 +2,7 @@ use super::config::{HostConfig, SeatingConfig, SeatingMode, parse_seating};
 use super::home::InstallationHome;
 use super::host_runner::{EndRequest, PollRequest, WakeRequest};
 use super::installation::verified_installation_in;
-use super::js_transport::{HostBridges, JsTransport, installation_capabilities};
+use super::js_transport::{HostBridges, JsTransport, installation_capabilities, piece_namespace};
 use super::network_bridge::GrantedJsNetworkBridge;
 use super::read_bridge::GrantedReadBridge;
 use super::refusal::{cli_refusal, render_refusal};
@@ -443,13 +443,6 @@ fn contained_cwd(root: &Path, dir: Option<&str>) -> Result<PathBuf, Refusal> {
         }
     }
     Ok(out)
-}
-
-fn piece_namespace(point: &str, args: &Value) -> Option<String> {
-    let (seam, _) = point.split_once(':')?;
-    let id = args.get(seam)?.as_str()?;
-    let (namespace, _) = id.split_once('/')?;
-    Some(namespace.to_owned())
 }
 
 fn dyn_process(bridge: Arc<GrantedJsProcessBridge>) -> Arc<dyn JsProcessBridge> {

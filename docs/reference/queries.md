@@ -6,7 +6,11 @@ Queries read an installation's trail (`telar.trail/1`) without mutating it ([ADR
 telar show <query> [<arg>...]
 ```
 
-Every query prints `{"query":"<name>","rows":[...]}` on stdout. Queries are refused when `TELAR_SEAT` is set (`QUERY_NEEDS_HOST`), because a query reads the whole trail rather than one seat's view.
+Every query prints `{"query":"<name>","rows":[...]}` on stdout. Without `TELAR_SEAT`, a query reads the whole trail as the host. With `TELAR_SEAT` set, it reads only that seat's view ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2, D4):
+
+- The SQL runs on an in-memory copy of the trail; the home trail is not attached. The copy holds every `spec_artifacts` row and the facts of the cases in the seat's view, except a `child-ended` fact whose child is out of view and the message facts of messages not delivered or withheld to this seat (the messages `telar show` gives it). It also holds the case-less `seat-bound` and `seat-closed` facts of the seat and of the seats eligible for a case in its view.
+- The read-model tables hold only the cases in the view, and `facts` only their facts, so the std `cases` and `case-story` queries do too. A case out of view reads the same as a case that does not exist.
+- The installation module is loaded from the configuration directory the home records, so a seat can run a query from its own directory.
 
 ## Std queries
 
@@ -111,7 +115,7 @@ expect(checkQuery(factsOf, {
 
 ## The read model
 
-A query reads the engine's read model as three read-only tables beside the trail's `facts` and `spec_artifacts`. They are not stored facts: telar fills them from a replay of the trail when the query's SQL names one of them, so a query that does not name them pays nothing for them. They hold every case of the installation, which is safe only because a query runs as the host (`QUERY_NEEDS_HOST`). A query run for a seat or an extension must build them through that principal's view, so a case out of view stays absent ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2). `cases` and `debts` mirror the `case` and `debt` shapes of `telar.show/1` ([schema](../design/telar.show.v1.schema.json)).
+A query reads the engine's read model as three read-only tables beside the trail's `facts` and `spec_artifacts`. They are not stored facts: telar fills them from a replay of the trail when the query's SQL names one of them, so a query that does not name them pays nothing for them. telar fills them through the reader's `ReadScope`: every case for the host, and only the cases in the seat's view under `TELAR_SEAT`, so a case out of view stays absent ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2). `cases` and `debts` mirror the `case` and `debt` shapes of `telar.show/1` ([schema](../design/telar.show.v1.schema.json)).
 
 | Table | Column | Meaning |
 | --- | --- | --- |
@@ -141,7 +145,6 @@ GROUP BY c.id
 
 | Code | When |
 | --- | --- |
-| `QUERY_NEEDS_HOST` | `TELAR_SEAT` is set |
 | `NO_TRAIL` | `trail.sqlite` does not exist yet |
 | `UNKNOWN_QUERY` | The installation does not list the query. `fix` lists the queries it lists, with their arguments |
 | `INVALID_QUERY_ARGS` | Wrong number of arguments, or an argument its schema refuses. `fix` gives the query's call shape |

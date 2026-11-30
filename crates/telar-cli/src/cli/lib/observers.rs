@@ -7,10 +7,11 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use telar_core::case::Refusal;
 use telar_core::protocol::{
-    CheckObserveDecl, DataMap, ExactJson, InstallationSpec, data_map_to_value, parse_exact_json,
+    CheckObserveDecl, DataMap, ExactJson, InstallationSpec, data_map_to_value,
 };
-use telar_core::trail::CheckEvidence;
-use telar_std::observe::{ObserverAnswer, STD_OBSERVERS, is_std_observer, resolve_observe_params};
+use telar_std::observe::{
+    ObserverAnswer, STD_OBSERVERS, is_std_observer, parse_observer_answer, resolve_observe_params,
+};
 
 pub(super) fn validate_observers_with_installation(
     transport: &mut JsTransport,
@@ -113,7 +114,7 @@ pub(super) fn observe_in_installation(
     let reply = world
         .exchange("observer:observe", request)
         .map_err(|m| world_error(&m))?;
-    parse_answer(&reply).map_err(|detail| CheckErrorRecord {
+    parse_observer_answer(&reply).map_err(|detail| CheckErrorRecord {
         code: String::from("INVALID_OBSERVER_RESPONSE"),
         message: format!("{}: {detail}", observe.observer.as_str()),
         fix: String::from("Return { ok: true | false | null, evidence? } from observe."),
@@ -138,25 +139,5 @@ fn world_error(message: &str) -> CheckErrorRecord {
         fix: field("fix").unwrap_or_else(|| {
             String::from("Fix the installation's observer and run telar check.")
         }),
-    }
-}
-
-fn parse_answer(reply: &Value) -> Result<ObserverAnswer, String> {
-    let exact = parse_exact_json(&reply.to_string()).map_err(|e| e.to_string())?;
-    let evidence = exact
-        .get("evidence")
-        .map(CheckEvidence::from_exact_json)
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    match (exact.get("ok"), evidence) {
-        (Some(ExactJson::Bool(ok)), evidence) => Ok(ObserverAnswer {
-            ok: Some(*ok),
-            evidence: evidence.and_then(CheckEvidence::into_non_empty),
-        }),
-        (Some(ExactJson::Null), None) => Ok(ObserverAnswer::pending()),
-        (Some(ExactJson::Null), Some(_)) => Err(String::from(
-            "a pending answer (ok: null) carries no evidence",
-        )),
-        (Some(_) | None, _) => Err(String::from("ok must be true, false or null")),
     }
 }
