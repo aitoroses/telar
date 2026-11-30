@@ -1,6 +1,6 @@
 # telar
 
-`telar` is a single binary that runs typed protocols over a trail of facts. Teams write a `telar.config.ts`, installations write their protocols on `telar/spec`, and `telar` type-checks, locks, tests and hosts them with no Node, package manager or telar source required.
+`telar` is a single binary that runs typed protocols over a trail of facts. Installations write their protocols on `telar/spec` and ship as one `<name>.telar.json` bundle. Teams write a `telar.config.ts` that imports a bundle, and `telar` type-checks, locks, tests and hosts it with no Node, package manager or telar source required.
 
 ## Quickstart
 
@@ -101,31 +101,61 @@ export const demo = defineInstallation({
 export const { declare, call } = demo;
 ```
 
-### 2. Initialize the configuration
+### 2. Build the bundle
+
+telar loads an installation only from a bundle. An author makes one with the npm package `@aitoroses/telar`, at the version that `telar --version` prints, installed under the name `telar` so that `telar/spec` resolves:
+
+<!-- telar-walk:module installation.ts installation.mjs -->
+```sh
+pnpm add -D telar@npm:@aitoroses/telar@<version>
+pnpm exec telar-module installation.ts --out installation.mjs
+```
+
+`telar-module` bundles the installation into one ES module, keeps `telar/*` external, and stamps the SDK version it came from. Write the types a team sees in `installation.d.mts`:
+
+<!-- telar-walk:file installation.d.mts -->
+```ts
+export declare const demo: {
+  config(settings: { readonly name: string }): { readonly name: string };
+};
+```
+
+Then pack both into `demo.telar.json`. `telar build` checks that the module loads, exports the installation under its name, imports only `telar/*` and came from this telar's SDK, and that the types type-check:
 
 <!-- telar-walk:run -->
 ```sh
-telar init ./installation.ts
+telar build installation.mjs installation.d.mts
+```
+
+### 3. Initialize the configuration
+
+From here on a team needs only `telar` and the bundle:
+
+<!-- telar-walk:run -->
+```sh
+telar init ./demo.telar.json
 ```
 
 This writes three files:
 
-- `telar.config.ts` — your team's configuration importing the installation;
+- `telar.config.ts` — your team's configuration importing the bundle;
 - `telar.lock` — the sha256 lock of each imported installation ([The lock](docs/reference/lock.md));
 - `tsconfig.json` — editor type paths pointing at `telar/spec`, `telar/std` and `telar/scenario` in `.telar/types/`, which init writes beside it and every `telar update` rewrites from the binary. Every path is relative, so the team commits both.
 
-### 3. Configure your team
+It also writes the bundle's types to `demo.telar.d.json.ts`, where the editor and `telar check` find them for `import … from "./demo.telar.json"`.
+
+### 4. Configure your team
 
 Edit `telar.config.ts` to name your installation:
 
 <!-- telar-walk:file telar.config.ts -->
 ```ts
-import { demo as installation } from "./installation.ts";
+import { demo as installation } from "./demo.telar.json";
 
 export default installation.config({ name: "my-team" });
 ```
 
-### 4. Check the configuration
+### 5. Check the configuration
 
 <!-- telar-walk:run -->
 ```sh
@@ -138,7 +168,7 @@ telar check
 CHECKED my-team (1 scenarios, replay ok, cases <sha256>)
 ```
 
-### 5. Run one host pass
+### 6. Run one host pass
 
 <!-- telar-walk:run -->
 ```sh
@@ -162,7 +192,7 @@ Set `TELAR_SEAT=<name>/<seat>` to view a seat's debts, cases and messages with `
 
 ## Using a published installation
 
-To adopt a published installation instead of a local file, pass its GitHub Release tag to `telar init`:
+To adopt a published installation instead of a local bundle, pass its GitHub Release tag to `telar init`. The release must carry exactly one `*.telar.json` asset, the bundle that `telar build` wrote; telar downloads it, pins its sha256 in `telar.lock`, and keeps it in `~/.cache/telar/installations/` by that hash:
 
 ```sh
 telar init github:<owner>/<repo>@<tag>

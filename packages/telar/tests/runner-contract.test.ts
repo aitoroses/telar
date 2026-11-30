@@ -11,7 +11,7 @@ import {
   type WorldPowers,
 } from "../src/spec.js";
 import { CLAUDE_CODE_RUNNER_ID, claudeCodeRunner } from "../src/std.js";
-import { telarBinary, withScratchDir } from "./telar-bin.js";
+import { telarBinary, withScratchDir, writeBundle } from "./telar-bin.js";
 
 const fakeOptions: StandardSchema<{ readonly model?: string }> = {
   "~standard": {
@@ -227,17 +227,17 @@ describe("checkRunner (telar/contract)", () => {
         `#!/bin/sh\n{ printf '%s' "\${TELAR_SEAT:-}"; for a in "$@"; do printf '\\t%s' "$(printf '%s' "$a" | tr '\\n' '|')"; done; printf '\\n'; } >> ${JSON.stringify(logPath)}\nprintf '{"session_id":"sess-42","uuid":"w-1","model":"sonnet","total_cost_usd":0.12,"usage":{"input_tokens":50}}\\n'\n`,
       );
       chmodSync(join(binDir, "claude"), 0o755);
-      writeFileSync(join(dir, "installation.mjs"), CLAUDE_INSTALL);
+      const source = writeBundle(dir, "acme", CLAUDE_INSTALL);
       const env = {
         PATH: `${binDir}:/usr/bin:/bin`,
         XDG_CONFIG_HOME: join(root, "c"),
         XDG_DATA_HOME: join(root, "d"),
         XDG_STATE_HOME: join(root, "s"),
       };
-      execFileSync(bin, ["init", "./installation.mjs"], { cwd: dir, env, stdio: "pipe" });
+      execFileSync(bin, ["init", source], { cwd: dir, env, stdio: "pipe" });
       writeFileSync(
         join(dir, "telar.config.ts"),
-        `import { acme as i } from "./installation.mjs";\nexport default { ...i.config({ name: "acme", seating: { runner: ${JSON.stringify(CLAUDE_CODE_RUNNER_ID)}, options: { model: "sonnet", effort: "high" }, roles: { worker: { binding: "case" } } } }), initialCases: [{ kind: "open", protocol: "work", data: { title: "C" } }] };\n`,
+        `import { acme as i } from "${source}";\nexport default { ...i.config({ name: "acme", seating: { runner: ${JSON.stringify(CLAUDE_CODE_RUNNER_ID)}, options: { model: "sonnet", effort: "high" }, roles: { worker: { binding: "case" } } } }), initialCases: [{ kind: "open", protocol: "work", data: { title: "C" } }] };\n`,
       );
       execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });
       execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });

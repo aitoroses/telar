@@ -1,10 +1,10 @@
+use super::bundle::{is_bundle_source, parse_bundle, read_bundle_in};
 use super::config_imports::{exports_declare, parse_imports};
 use super::grant_for_path;
 use super::home::files_for_dir;
 use super::js_transport::{JsFactory, JsTransport, installation_capabilities};
 use super::lock_schema::validate_lock_document;
 use super::refusal::cli_refusal;
-use super::release::GitHubRelease;
 use super::sdk::{is_sdk_module_key, is_sdk_specifier, sdk_js_modules};
 use super::typescript::strip_types;
 use serde::{Deserialize, Serialize};
@@ -139,28 +139,45 @@ fn load_locked_modules(
     enqueue_runtime_imports(CONFIG, config, &mut seen, &mut queue)?;
     let mut modules = Vec::new();
     while let Some(source) = queue.pop_front() {
-        let bytes = read_module_in(dir, &source).map_err(installation_error)?;
-        let verified = pinned_module(lock, &source, &bytes)?;
-        let prepared = prepare_module(&source, verified.clone()).map_err(installation_error)?;
-        if !source.starts_with("github:") {
+        let module = if is_bundle_source(&source) {
+            locked_bundle(dir, lock, &source)?
+        } else {
+            let bytes = read_module_in(dir, &source).map_err(installation_error)?;
+            let text = String::from_utf8_lossy(&bytes);
+            refuse_unbundled(&source, &text)?;
+            let verified = verify_source(&source, &bytes).map_err(installation_error)?;
             enqueue_runtime_imports(&source, verified.source(), &mut seen, &mut queue)?;
-        }
+            verified
+        };
+        let prepared = prepare_module(&source, module.clone()).map_err(installation_error)?;
         modules.push(LockedModule {
             source,
-            verified,
+            verified: module,
             prepared,
         });
     }
     Ok(modules)
 }
 
-fn pinned_module(lock: &LockFile, source: &str, bytes: &[u8]) -> Result<VerifiedModule, Refusal> {
-    let pinned = lock.imports.iter().any(|entry| entry.source == source);
-    if pinned || exports_declare(&String::from_utf8_lossy(bytes)) {
-        let hash = locked_hash(lock, source)?;
-        return VerifiedModule::from_bytes(bytes, &hash).map_err(|err| js_refusal(source, &err));
+fn locked_bundle(dir: &Path, lock: &LockFile, source: &str) -> Result<VerifiedModule, Refusal> {
+    let hash = locked_hash(lock, source)?;
+    let bytes = read_bundle_in(dir, source, Some(&hash))?;
+    drop(VerifiedModule::from_bytes(&bytes, &hash).map_err(|err| js_refusal(source, &err))?);
+    let bundle = parse_bundle(source, &bytes)?;
+    verify_source(source, bundle.module.as_bytes()).map_err(installation_error)
+}
+
+pub(super) fn refuse_unbundled(source: &str, text: &str) -> Result<(), Refusal> {
+    if !exports_declare(text) {
+        return Ok(());
     }
-    verify_source(source, bytes).map_err(installation_error)
+    Err(cli_refusal(
+        "INSTALLATION_NOT_BUNDLED",
+        format!(
+            "{source} declares an installation, and telar loads an installation only from a bundle"
+        ),
+        "Run telar build <module.mjs> <types.d.mts> to write <name>.telar.json, and import that file instead.",
+    ))
 }
 
 fn enqueue_runtime_imports(
@@ -296,9 +313,6 @@ fn invalid_lock(message: String) -> Refusal {
 }
 
 pub(super) fn read_module_in(dir: &Path, source: &str) -> Result<Vec<u8>, String> {
-    if let Some(release) = GitHubRelease::parse(source)? {
-        return release.module();
-    }
     if !source.starts_with("./") && !source.starts_with("../") {
         return Err(String::from(
             "INVALID_INSTALLATION: use a relative module path",

@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::bundled;
     use assert_cmd::Command;
     use serde_json::{Map, Value, json};
     use std::collections::BTreeSet;
@@ -161,20 +162,13 @@ export function call(frame) {{
             .map(|rel| json!({"scenario": scenario(rel), "proofs": proofs}))
             .collect();
         let dir = scratch("trail-schema").unwrap();
-        fs::write(
-            dir.join("installation.mjs"),
-            installation(&Value::from(tests)),
-        )
-        .unwrap();
+        let source = bundled(&dir, &installation(&Value::from(tests)));
         let telar = || {
             let mut cmd = Command::cargo_bin("telar").unwrap();
             cmd.current_dir(&*dir).env("PATH", "");
             cmd
         };
-        telar()
-            .args(["init", "./installation.mjs"])
-            .assert()
-            .success();
+        telar().args(["init", &source]).assert().success();
         let out = telar().arg("test").output().unwrap();
         let stderr = String::from_utf8(out.stderr).unwrap();
         let trails = trails_from(&stderr);

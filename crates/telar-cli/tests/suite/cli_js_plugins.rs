@@ -6,6 +6,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use telar_core::protocol::sha256_bytes_hex;
+    use telar_scenario::fixture::bundle;
     use telar_scratch::scratch;
 
     const SCENARIO: &str =
@@ -14,12 +15,13 @@ mod tests {
     const CONFIG: &str = r#"
 import type { Team } from './types.ts';
 import {
-    guild as installation,
-} from "./installation.mjs";
+    "guild-config" as installation,
+} from "./guild-config.telar.json";
 export default installation.config({ name: "alpha" } satisfies Team);
 "#;
     const MODULE: &str = r#"
 export const guild = { config: settings => settings };
+export { guild as "guild-config" };
 export const declare = {
     type: "declare", v: 1, name: "guild-config",
     capabilities: [], opens: [], fills: ["input:guild.config-check"], wraps: []
@@ -41,11 +43,15 @@ export function call(frame) {
         format!("const scenario = {scenario};{MODULE}")
     }
 
+    fn bundled() -> String {
+        bundle("guild-config", &module())
+    }
+
     #[test]
     fn config_pins_the_module_that_telar_test_runs() {
         let dir = scratch("cli-js-plugin").unwrap();
         fs::write(dir.join("telar.config.ts"), CONFIG).unwrap();
-        fs::write(dir.join("installation.mjs"), module()).unwrap();
+        fs::write(dir.join("guild-config.telar.json"), bundled()).unwrap();
         let telar = || {
             let mut cmd = Command::cargo_bin("telar").unwrap();
             cmd.current_dir(&dir);
@@ -63,7 +69,7 @@ export function call(frame) {
         assert!(!dir.join("telar.lock").exists());
         fs::remove_file(dir.join("telar.config.ts")).unwrap();
         telar()
-            .args(["init", "./installation.mjs"])
+            .args(["init", "./guild-config.telar.json"])
             .assert()
             .success();
         fs::write(dir.join("telar.config.ts"), CONFIG).unwrap();
@@ -76,13 +82,17 @@ export function call(frame) {
         ));
         let lock = dir.join("telar.lock");
         let locked = fs::read_to_string(&lock).unwrap();
-        let sha256 = sha256_bytes_hex(module().as_bytes());
+        let sha256 = sha256_bytes_hex(bundled().as_bytes());
         assert_eq!(
             serde_json::from_str::<Value>(&locked).unwrap(),
-            json!({"format": "telar.lock/1", "imports": [{"source": "./installation.mjs", "sha256": sha256}]})
+            json!({"format": "telar.lock/1", "imports": [{"source": "./guild-config.telar.json", "sha256": sha256}]})
         );
         run().assert().success().stdout(contains("PASSED"));
-        fs::write(dir.join("installation.mjs"), "throw new Error('changed');").unwrap();
+        fs::write(
+            dir.join("guild-config.telar.json"),
+            "throw new Error('changed');",
+        )
+        .unwrap();
         let mismatch = run().assert().failure();
         let error: Value = serde_json::from_slice(&mismatch.get_output().stderr).unwrap();
         assert_eq!(error["code"], "INSTALLATION_HASH_MISMATCH");
@@ -91,10 +101,10 @@ export function call(frame) {
             "the installation changed since telar.lock was written; review it, then run telar update to lock it again"
         );
 
-        fs::write(dir.join("another.mjs"), module()).unwrap();
+        fs::write(dir.join("another.telar.json"), bundled()).unwrap();
         fs::write(
             dir.join("telar.config.ts"),
-            CONFIG.replace("installation.mjs", "another.mjs"),
+            CONFIG.replace("guild-config.telar.json", "another.telar.json"),
         )
         .unwrap();
         run().assert().failure().stderr(contains("INVALID_LOCK"));

@@ -1,14 +1,15 @@
+use super::bundle::{is_bundle_source, parse_bundle, read_bundle_in};
 use super::config_imports::{ImportRef, exports_declare, exports_value, parse_imports};
 use super::home::files_for_dir;
 use super::installation::{
     CONFIG, LOCK, LoadedImport, candidate_lock, locked_hashes, plugin_factory,
-    plugin_factory_with_transport, prepare_module, read_module_in, require_current_lock,
-    verify_source,
+    plugin_factory_with_transport, prepare_module, read_module_in, refuse_unbundled,
+    require_current_lock, verify_source,
 };
 use super::js_transport::{JsFactory, JsTransport, WorldStubs, installation_capabilities};
 use super::observers::validate_observers_with_installation;
 use super::refusal::{cli_refusal, render_refusal};
-use super::release::{GitHubRelease, telar_cache};
+use super::release::telar_cache;
 use super::runner_impl::validate_seating_with_installation;
 use super::sdk::{
     PathMapping, TYPES_DIR, add_sdk_types, is_sdk_module_key, is_sdk_specifier,
@@ -30,8 +31,8 @@ use std::path::Path;
 use std::sync::Arc;
 use telar_core::case::Refusal;
 use telar_core::protocol::{
-    InstallationSpec, Namespace, StoredInstallationSpec, parse_exact_json, sha256_bytes_hex,
-    sha256_hex,
+    InstallationSpec, Namespace, Sha256Hex, StoredInstallationSpec, parse_exact_json,
+    sha256_bytes_hex, sha256_hex,
 };
 use telar_js::{Limits, ModuleSource, VerifiedModule, eval_config_module};
 use telar_powers::files::{FilesError, FilesPower};
@@ -62,6 +63,7 @@ impl From<String> for ConfigFailure {
 struct CollectedModule {
     bytes: Vec<u8>,
     text: String,
+    types: Option<String>,
     runtime: bool,
 }
 
@@ -180,55 +182,77 @@ fn init(source: &str, cwd: &Path) -> Result<(), ConfigFailure> {
         Ok(_) => return Err(format!("{CONFIG} already exists").into()),
         Err(err) => return Err(err.to_string().into()),
     }
-    let bytes = read_module_in(cwd, source).map_err(|err| unreadable_installation(source, err))?;
-    let module = prepare_module(source, verify_source(source, &bytes)?)?;
-    let lock = candidate_lock([(source, bytes.as_slice())])?;
+    let bundle = init_bundle(source, cwd)?;
+    let module = verify_source(source, bundle.module.as_bytes())?;
+    let lock = candidate_lock([(source, bundle.bytes.as_slice())])?;
     let (namespace, _) = plugin_factory(source, module)?;
-    let text = str::from_utf8(&bytes).map_err(|err| format!("{source}: {err}"))?;
-    require_named_export(source, text, namespace.as_str())?;
+    require_named_export(source, &bundle.module, namespace.as_str())?;
     let name = serde_json::to_string(namespace.as_str()).map_err(|err| err.to_string())?;
     let specifier = serde_json::to_string(source).map_err(|err| err.to_string())?;
     let config = format!(
         "import {{ {name} as installation }} from {specifier};\n\nexport default installation.config({{ name: {name} }});\n"
     );
-    let path_mappings = write_editor_types(&files, [source])?;
+    let path_mappings = write_editor_types(cwd, &files, [(source, bundle.types.as_str())])?;
     let ts_config = add_types_paths(&path_mappings)?;
     write_if_same(&files, TS_CONFIG_PATH, &ts_config)?;
     write_if_same(&files, LOCK, &lock)?;
     Ok(write_if_same(&files, path, &config)?)
 }
 
+struct InitBundle {
+    bytes: Vec<u8>,
+    module: String,
+    types: String,
+}
+
+fn init_bundle(source: &str, cwd: &Path) -> Result<InitBundle, ConfigFailure> {
+    if !is_bundle_source(source) {
+        return Err(ConfigFailure::Refused(cli_refusal(
+            "INSTALLATION_NOT_BUNDLED",
+            format!("{source} is not a bundle, and telar loads an installation only from a bundle"),
+            "Run telar build <module.mjs> <types.d.mts> to write <name>.telar.json, then telar init ./<name>.telar.json, or init from github:<owner>/<repo>@<tag>.",
+        )));
+    }
+    let bytes = read_bundle_in(cwd, source, None).map_err(ConfigFailure::Refused)?;
+    let bundle = parse_bundle(source, &bytes).map_err(ConfigFailure::Refused)?;
+    Ok(InitBundle {
+        bytes,
+        module: bundle.module,
+        types: bundle.types,
+    })
+}
+
 fn write_editor_types<'a>(
+    dir: &Path,
     files: &FilesPower,
-    sources: impl IntoIterator<Item = &'a str>,
+    bundles: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Result<Vec<PathMapping>, String> {
     let mut path_mappings = materialize_sdk_types(files)?;
-    for source in sources {
-        let Some(release) = GitHubRelease::parse(source)? else {
-            continue;
-        };
-        let (types, _) = release.declarations()?;
-        let target = format!("{TYPES_DIR}/{}.d.mts", sha256_hex(source));
-        files
-            .write_string(&target, &types)
-            .map_err(|err| err.to_string())?;
-        path_mappings.push(PathMapping {
-            specifier: source.to_owned(),
-            target: format!("./{target}"),
-        });
+    for (source, types) in bundles {
+        if source.starts_with("github:") {
+            let target = format!("{TYPES_DIR}/{}.d.mts", sha256_hex(source));
+            files
+                .write_string(&target, types)
+                .map_err(|err| err.to_string())?;
+            path_mappings.push(PathMapping {
+                specifier: source.to_owned(),
+                target: format!("./{target}"),
+            });
+        } else {
+            let beside = normalize_lexical(&dir.join(bundle_declarations(source)));
+            let (power, relative) =
+                grant_for_path(beside.to_str().ok_or("non-UTF-8 declarations path")?)?;
+            power
+                .replace_string(&relative, types)
+                .map_err(|err| err.to_string())?;
+        }
     }
     Ok(path_mappings)
 }
 
-fn unreadable_installation(source: &str, error: String) -> ConfigFailure {
-    match GitHubRelease::parse(source) {
-        Ok(Some(release)) => ConfigFailure::Refused(cli_refusal(
-            "INSTALLATION_RELEASE",
-            error,
-            release.missing_fix(),
-        )),
-        _ => ConfigFailure::Failed(error),
-    }
+fn bundle_declarations(source: &str) -> String {
+    let stem = source.strip_suffix(".json").unwrap_or(source);
+    format!("{stem}.d.json.ts")
 }
 
 fn write_if_same(files: &FilesPower, path: &str, text: &str) -> Result<(), String> {
@@ -271,7 +295,7 @@ fn admitted_config(dir: &Path) -> Result<AdmittedConfig, ConfigFailure> {
     let text = files
         .read_to_string(CONFIG)
         .map_err(|err| format!("{CONFIG}: {err}"))?;
-    let collected = collect_modules(dir, &text)?;
+    let collected = collect_modules(dir, &text, &locked_hashes(dir))?;
     check_config_types(dir, &text, &collected)?;
     let evaluated = evaluate_for_check(&text, &collected)?;
     for source in &evaluated.loaded_imports {
@@ -352,7 +376,7 @@ fn update(dir: &Path) -> Result<Vec<String>, ConfigFailure> {
         }
         Err(err) => return Err(format!("{CONFIG}: {err}").into()),
     };
-    let collected = collect_modules(dir, &text)?;
+    let collected = collect_modules(dir, &text, &BTreeMap::new())?;
     let runtime: Vec<String> = collected
         .iter()
         .filter(|(_, module)| module.runtime)
@@ -376,7 +400,13 @@ fn update(dir: &Path) -> Result<Vec<String>, ConfigFailure> {
         .replace_string(LOCK, &lock)
         .map_err(|err| err.to_string())?;
     if files.exists(TYPES_DIR).map_err(|err| err.to_string())? {
-        write_editor_types(&files, collected.keys().map(String::as_str))?;
+        let bundles = collected.iter().filter_map(|(source, module)| {
+            module
+                .types
+                .as_deref()
+                .map(|types| (source.as_str(), types))
+        });
+        write_editor_types(dir, &files, bundles)?;
     }
     Ok(lines)
 }
@@ -389,7 +419,7 @@ fn pinned_imports(
         .iter()
         .filter_map(|source| {
             let module = collected.get(source)?;
-            exports_declare(&module.text).then(|| LoadedImport {
+            module.types.is_some().then(|| LoadedImport {
                 source: source.clone(),
                 bytes: module.bytes.clone(),
             })
@@ -405,7 +435,29 @@ fn lock_for(pinned: &[LoadedImport]) -> Result<String, String> {
     )
 }
 
-fn collect_modules(dir: &Path, config: &str) -> Result<BTreeMap<String, CollectedModule>, String> {
+fn collect_bundle(
+    dir: &Path,
+    item: &ImportRef,
+    locked: &BTreeMap<String, String>,
+) -> Result<CollectedModule, Refusal> {
+    let hash = locked
+        .get(&item.source)
+        .and_then(|hash| Sha256Hex::new(hash.clone()).ok());
+    let bytes = read_bundle_in(dir, &item.source, hash.as_ref())?;
+    let bundle = parse_bundle(&item.source, &bytes)?;
+    Ok(CollectedModule {
+        bytes,
+        text: bundle.module,
+        types: Some(bundle.types),
+        runtime: item.runtime,
+    })
+}
+
+fn collect_modules(
+    dir: &Path,
+    config: &str,
+    locked: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, CollectedModule>, ConfigFailure> {
     let mut modules: BTreeMap<String, CollectedModule> = BTreeMap::new();
     let mut visited = BTreeSet::from([String::from(CONFIG)]);
     let mut queue = VecDeque::new();
@@ -423,23 +475,28 @@ fn collect_modules(dir: &Path, config: &str) -> Result<BTreeMap<String, Collecte
         if !visited.insert(item.source.clone()) {
             continue;
         }
+        if is_bundle_source(&item.source) {
+            let module = collect_bundle(dir, &item, locked).map_err(ConfigFailure::Refused)?;
+            modules.insert(item.source, module);
+            continue;
+        }
         let bytes = read_module_in(dir, &item.source)?;
         let text = str::from_utf8(&bytes)
             .map_err(|err| format!("{}: {err}", item.source))?
             .to_owned();
-        if !item.source.starts_with("github:") {
-            for child in parse_imports(&item.source, &text)? {
-                queue.push_back(ImportRef {
-                    source: child.source,
-                    runtime: item.runtime && child.runtime,
-                });
-            }
+        refuse_unbundled(&item.source, &text).map_err(ConfigFailure::Refused)?;
+        for child in parse_imports(&item.source, &text)? {
+            queue.push_back(ImportRef {
+                source: child.source,
+                runtime: item.runtime && child.runtime,
+            });
         }
         modules.insert(
             item.source,
             CollectedModule {
                 bytes,
                 text,
+                types: None,
                 runtime: item.runtime,
             },
         );
@@ -461,7 +518,7 @@ fn evaluate_for_check(
         if !module.runtime {
             continue;
         }
-        let verified = verify_source(source, &module.bytes)?;
+        let verified = verify_source(source, module.text.as_bytes())?;
         let prepared = prepare_module(source, verified)?;
         sources.push(ModuleSource {
             path: source.clone(),
@@ -495,8 +552,8 @@ fn select_installation(
         let Some(module) = collected.get(source) else {
             continue;
         };
-        if exports_declare(&module.text) {
-            let prepared = prepare_module(source, verify_source(source, &module.bytes)?)?;
+        if module.types.is_some() && exports_declare(&module.text) {
+            let prepared = verify_source(source, module.text.as_bytes())?;
             found.push((source.clone(), prepared));
         }
     }
@@ -523,16 +580,17 @@ fn check_config_types(
     let mut path_mappings = Vec::new();
     add_sdk_types(&mut files, &mut path_mappings);
     for (source, module) in collected {
-        if let Some(release) = GitHubRelease::parse(source)? {
-            let (types, _) = release.declarations()?;
-            let decl_path = format!("/team/.telar-types/{}.d.mts", sha256_hex(source));
-            files.push((decl_path.clone(), types));
-            path_mappings.push(PathMapping {
-                specifier: source.clone(),
-                target: decl_path,
-            });
-        } else {
-            add_local_types(dir, &mut files, source, &module.text)?;
+        match &module.types {
+            Some(types) if source.starts_with("github:") => {
+                let decl_path = format!("/team/.telar-types/{}.d.mts", sha256_hex(source));
+                files.push((decl_path.clone(), types.clone()));
+                path_mappings.push(PathMapping {
+                    specifier: source.clone(),
+                    target: decl_path,
+                });
+            }
+            Some(types) => files.push((virtual_path(&bundle_declarations(source)), types.clone())),
+            None => add_local_types(dir, &mut files, source, &module.text)?,
         }
     }
     let ts_config = add_types_paths(&path_mappings)?;

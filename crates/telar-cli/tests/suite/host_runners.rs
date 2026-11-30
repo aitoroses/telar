@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::bundled_typed;
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -90,17 +91,16 @@ mod tests {
     }
 
     const INST: &str = concat!(
-        "import { answer, contract, defineClass, defineInstallation, defineQuery, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { answer, contract, defineClass, defineInstallation, defineQuery, defineRunner, fields, installation, protocol, role, step, t } from \"telar/spec\";\n",
         "import { caseStory, cases, claudeCodeRunner } from \"telar/std\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
         "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, empty)] })] });\n",
-        "interface Opts { readonly model?: string; readonly bin?: string; }\n",
-        "const schema: StandardSchema<Opts> = { \"~standard\": { version: 1, vendor: \"acme\", validate(raw) {\n",
+        "const schema = { \"~standard\": { version: 1, vendor: \"acme\", validate(raw) {\n",
         "  if (raw === undefined) return { value: {} };\n",
         "  if (typeof raw !== \"object\" || raw === null || Array.isArray(raw)) return { issues: [{ message: \"must be object\" }] };\n",
-        "  const out: { model?: string; bin?: string } = {};\n",
+        "  const out = {};\n",
         "  for (const [k, v] of Object.entries(raw)) {\n",
         "    if (k !== \"model\" && k !== \"bin\") return { issues: [{ path: [k], message: `unknown ${k}` }] };\n",
         "    if (typeof v !== \"string\" || !v) return { issues: [{ path: [k], message: `empty ${k}` }] };\n",
@@ -114,24 +114,28 @@ mod tests {
         "    return { ref: j.ref, state: j.state, holder: { runner: \"fake\", ...(options.model ? { model: options.model } : {}), thread: j.ref } };\n  },\n",
         "  poll({ ref, options }, p) { return JSON.parse(p.process({ executable: options.bin ?? \"fake-agent\", args: [\"poll\", ref] }).stdout); },\n",
         "  end({ ref, options }, p) { p.process({ executable: options.bin ?? \"fake-agent\", args: [\"end\", ref] }); },\n});\n",
-        "const rows: StandardSchema<Record<string, unknown>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: raw as Record<string, unknown> }) } };\n",
+        "const rows = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: raw }) } };\n",
         "const seatDims = defineQuery({ name: \"seat-dims\", row: rows, sql: \"SELECT seat_id AS seat, model, account, runtime FROM (SELECT json_extract(payload, '$.seat_id') AS seat_id, json_extract(payload, '$.holder.model') AS model, json_extract(payload, '$.holder.account') AS account, json_extract(payload, '$.holder.runtime') AS runtime, ROW_NUMBER() OVER (PARTITION BY json_extract(payload, '$.seat_id') ORDER BY seq DESC) AS rn FROM facts WHERE kind = 'seat-bound') WHERE rn = 1\" });\n",
         "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake, claudeCodeRunner], queries: [cases, caseStory, seatDims],\n",
-        "  spec: ({ name, grants }: { readonly name: string; readonly grants?: Record<string, unknown> }) => installation({\n",
+        "  spec: ({ name, grants }) => installation({\n",
         "    name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
-        "    roster: { seating: {}, caps: {}, grants: (grants ?? { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] }, \"telar.std\": { process: [{ executable: \"claude\", argsPrefix: [] }] } }) as never },\n",
+        "    roster: { seating: {}, caps: {}, grants: (grants ?? { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] }, \"telar.std\": { process: [{ executable: \"claude\", argsPrefix: [] }] } }) },\n",
         "  }) });\nexport const { declare, call } = acme;\n",
     );
 
+    const TYPES: &str = concat!(
+        "import type { DefinedInstallation, InstallationConfigBase, Runner } from \"telar/spec\";\n",
+        "import type { claudeCodeRunner } from \"telar/std\";\n",
+        "type Runners = readonly [Runner<\"acme/runner/fake/1\", { readonly model?: string; readonly bin?: string }>, typeof claudeCodeRunner];\n",
+        "type Config = InstallationConfigBase<Runners>;\n",
+        "export declare const acme: DefinedInstallation<\"acme\", Config, Config, Runners>;\n",
+    );
+
     fn init(world: &World, body: &str, cast: &str) {
-        fs::write(world.dir.join("installation.ts"), INST).unwrap();
-        world
-            .telar()
-            .args(["init", "./installation.ts"])
-            .assert()
-            .code(0);
+        let source = bundled_typed(&world.dir, INST, TYPES);
+        world.telar().args(["init", &source]).assert().code(0);
         let cfg = format!(
-            "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{{body}}}{cast});\n"
+            "import {{ acme as installation }} from \"./acme.telar.json\";\nexport default installation.config({{{body}}}{cast});\n"
         );
         fs::write(world.dir.join("telar.config.ts"), cfg).unwrap();
     }
@@ -377,7 +381,7 @@ mod tests {
         init(&w, r#"name:"acme""#, "");
         let check_err = |seating: &str, cast: &str| -> Value {
             let cfg = format!(
-                "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{ name: \"acme\", seating: {seating} }}{cast});\n"
+                "import {{ acme as installation }} from \"./acme.telar.json\";\nexport default installation.config({{ name: \"acme\", seating: {seating} }}{cast});\n"
             );
             fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
             serde_json::from_slice(&w.telar().arg("check").assert().code(1).get_output().stderr)

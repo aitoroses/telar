@@ -11,6 +11,7 @@ mod tests {
     const SHOW_SCHEMA: &str = include_str!("../../../../docs/design/telar.show.v1.schema.json");
     const FILE_MARKER_PREFIX: &str = "<!-- telar-walk:file ";
     const RUN_MARKER: &str = "<!-- telar-walk:run -->";
+    const MODULE_MARKER_PREFIX: &str = "<!-- telar-walk:module ";
     const LEGACY_TOKENS: [&str; 10] = [
         "--plugin",
         "--exec",
@@ -26,6 +27,7 @@ mod tests {
 
     enum WalkStep {
         WriteFile { path: String, content: String },
+        Module { from: String, to: String },
         Run { command: String },
     }
 
@@ -94,6 +96,16 @@ mod tests {
                     .to_owned();
                 let content = read_fenced_block(&mut lines)?;
                 steps.push(WalkStep::WriteFile { path, content });
+            } else if let Some(rest) = trimmed.strip_prefix(MODULE_MARKER_PREFIX) {
+                let (from, to) = rest
+                    .strip_suffix(" -->")
+                    .and_then(|paths| paths.trim().split_once(' '))
+                    .ok_or_else(|| format!("malformed module marker: {trimmed}"))?;
+                read_fenced_block(&mut lines)?;
+                steps.push(WalkStep::Module {
+                    from: from.to_owned(),
+                    to: to.to_owned(),
+                });
             } else if trimmed == RUN_MARKER {
                 let command = read_fenced_block(&mut lines)?.trim().to_owned();
                 steps.push(WalkStep::Run { command });
@@ -154,6 +166,13 @@ mod tests {
                 WalkStep::WriteFile { path, content } => {
                     write_walk_file(&env.work_dir, &path, &content)?;
                 }
+                WalkStep::Module { from, to } => {
+                    let source = fs::read_to_string(env.work_dir.join(&from))
+                        .map_err(|err| format!("{from}: {err}"))?;
+                    let stamp =
+                        concat!("// telar-sdk @aitoroses/telar@", env!("CARGO_PKG_VERSION"));
+                    write_walk_file(&env.work_dir, &to, &format!("{stamp}\n{source}"))?;
+                }
                 WalkStep::Run { command } => {
                     let stdout = run_walk_command(&env, &command)?;
                     runs.push((command, stdout));
@@ -199,20 +218,22 @@ mod tests {
         assert_eq!(
             commands,
             vec![
-                "telar init ./installation.ts",
+                "telar build installation.mjs installation.d.mts",
+                "telar init ./demo.telar.json",
                 "telar check",
                 "telar host --once",
                 "telar status",
             ]
         );
-        assert!(output.runs[0].1.contains("INITIALIZED telar.config.ts"));
+        assert!(output.env.work_dir.join("demo.telar.json").is_file());
+        assert!(output.runs[1].1.contains("INITIALIZED telar.config.ts"));
         assert!(
-            output.runs[1]
+            output.runs[2]
                 .1
                 .contains("CHECKED my-team (1 scenarios, replay ok, cases ")
         );
-        assert_eq!(output.runs[2].1, "");
-        assert_host_view(&output.runs[3].1);
+        assert_eq!(output.runs[3].1, "");
+        assert_host_view(&output.runs[4].1);
         assert_relative_sdk_paths(&output.env.work_dir, &output.env.home_dir);
         assert!(
             output
@@ -239,20 +260,31 @@ mod tests {
                 "export const { declare, call } = demo;",
                 "export { demo as \"acme-desk\" };\nexport const { declare, call } = demo;",
             )
+            .replace(
+                "export declare const demo: {",
+                "export { demo as \"acme-desk\" };\ndeclare const demo: {",
+            )
+            .replace("demo.telar.json", "acme-desk.telar.json")
             .replace("<!-- telar-walk:file telar.config.ts -->", "");
-        assert_eq!(hyphenated.matches("acme-desk").count(), 2);
+        assert_eq!(
+            hyphenated
+                .matches("export { demo as \"acme-desk\" };")
+                .count(),
+            2
+        );
+        assert_eq!(hyphenated.matches("./acme-desk.telar.json").count(), 3);
         let output = run_walk(&hyphenated, "readme-walk-hyphen").unwrap();
         assert_eq!(
             fs::read_to_string(output.env.work_dir.join("telar.config.ts")).unwrap(),
-            "import { \"acme-desk\" as installation } from \"./installation.ts\";\n\nexport default installation.config({ name: \"acme-desk\" });\n"
+            "import { \"acme-desk\" as installation } from \"./acme-desk.telar.json\";\n\nexport default installation.config({ name: \"acme-desk\" });\n"
         );
         assert!(
-            output.runs[1]
+            output.runs[2]
                 .1
                 .contains("CHECKED acme-desk (1 scenarios, replay ok, cases ")
         );
-        assert_eq!(output.runs[2].1, "");
-        assert_host_view(&output.runs[3].1);
+        assert_eq!(output.runs[3].1, "");
+        assert_host_view(&output.runs[4].1);
         assert!(
             output
                 .env

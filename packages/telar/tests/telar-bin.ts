@@ -1,5 +1,5 @@
 import { type SpawnSyncReturns, execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,6 +15,32 @@ export function telarBinary(): string {
   return inject("telarBin");
 }
 
+/** Writes `<name>.telar.json`, the bundle telar loads, around a module that declares and exports `name` (and `exports`, typed `any`); returns its import path. */
+export function writeBundle(
+  dir: string,
+  name: string,
+  module: string,
+  exports: readonly string[] = [],
+): string {
+  const pkg: unknown = JSON.parse(readFileSync(join(PACKAGE_ROOT, "package.json"), "utf8"));
+  const telarVersion =
+    typeof pkg === "object" && pkg !== null && "version" in pkg ? String(pkg.version) : "";
+  const bundle = {
+    format: "telar.bundle/1",
+    name,
+    telarVersion,
+    module,
+    types: [
+      "declare const installation: any;",
+      `export { installation as ${JSON.stringify(name)} };`,
+      ...exports.map((exported) => `export declare const ${exported}: any;`),
+      "",
+    ].join("\n"),
+  };
+  writeFileSync(join(dir, `${name}.telar.json`), `${JSON.stringify(bundle)}\n`, "utf8");
+  return `./${name}.telar.json`;
+}
+
 export function withScratchDir<T>(prefix: string, fn: (dir: string) => T): T {
   const dir = mkdtempSync(join(SCRATCH_ROOT, prefix));
   try {
@@ -28,14 +54,14 @@ export function withScratchDir<T>(prefix: string, fn: (dir: string) => T): T {
 export function admitWithTelar(spec: unknown): { readonly showJson: string } {
   const bin = telarBinary();
   return withScratchDir("telar-spec-admit-", (dir) => {
-    writeFileSync(join(dir, "installation.mjs"), installationModule(spec, []), "utf8");
+    const source = writeBundle(dir, "fixture", installationModule(spec, []));
     const env = {
       ...process.env,
       XDG_CONFIG_HOME: join(dir, "xdg-config"),
       XDG_DATA_HOME: join(dir, "xdg-data"),
       XDG_STATE_HOME: join(dir, "xdg-state"),
     };
-    execFileSync(bin, ["init", "./installation.mjs"], { cwd: dir, env, stdio: "pipe" });
+    execFileSync(bin, ["init", source], { cwd: dir, env, stdio: "pipe" });
     execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });
     const showJson = execFileSync(bin, ["status"], {
       cwd: dir,
@@ -74,12 +100,8 @@ function specOf(scenario: unknown): unknown {
 export function spawnTelarTest(dir: string, scenarioJson: string): SpawnSyncReturns<string> {
   const bin = telarBinary();
   const scenario: unknown = JSON.parse(scenarioJson);
-  writeFileSync(
-    join(dir, "installation.mjs"),
-    installationModule(specOf(scenario), [scenario]),
-    "utf8",
-  );
-  execFileSync(bin, ["init", "./installation.mjs"], {
+  const source = writeBundle(dir, "fixture", installationModule(specOf(scenario), [scenario]));
+  execFileSync(bin, ["init", source], {
     cwd: dir,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],

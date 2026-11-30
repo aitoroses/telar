@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::bundled;
     use assert_cmd::Command;
     use predicates::str::contains;
     use serde_json::{Value, json};
@@ -241,14 +242,10 @@ export function call(frame) {{
         let v2 = admit(&v2_val);
         let (gov, worker, c1) = seed_v1_trail(&env.trail, v1.clone());
 
-        fs::write(
-            env.team.join("installation.mjs"),
-            installation_module(&v2_val),
-        )
-        .unwrap();
+        bundled(&env.team, &installation_module(&v2_val));
         fs::write(
             env.team.join("telar.config.ts"),
-            "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"adopt-cli-demo\" });\n",
+            "import { \"adopt-cli-demo\" as demo } from \"./adopt-cli-demo.telar.json\";\nexport default demo.config({ name: \"adopt-cli-demo\" });\n",
         )
         .unwrap();
         env.telar().arg("update").assert().success();
@@ -292,17 +289,17 @@ export function call(frame) {{
     fn telar_adopt_refuses_a_retired_action_id_locked_by_an_older_telar() {
         let env = AdoptEnv::new("adopt-cli-action");
         let (gov, _, _) = seed_v1_trail(&env.trail, admit(&spec_json(1, "finish-v1")));
-        let config = "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"adopt-cli-demo\" });\n";
+        let config = "import { \"adopt-cli-demo\" as demo } from \"./adopt-cli-demo.telar.json\";\nexport default demo.config({ name: \"adopt-cli-demo\" });\n";
         fs::write(env.team.join("telar.config.ts"), config).unwrap();
-        let admitted = installation_module(&spec_json(2, "finish-v2"));
-        fs::write(env.team.join("installation.mjs"), &admitted).unwrap();
+        let source = bundled(&env.team, &installation_module(&spec_json(2, "finish-v2")));
+        let admitted = fs::read_to_string(env.team.join(&source)).unwrap();
         env.telar().arg("update").assert().success();
         env.telar().arg("check").assert().success();
 
         let mut retired = spec_json(2, "finish-v2");
         retired["actions"] = json!({"telar.process": {"input": "empty", "output": "empty"}});
-        let module = installation_module(&retired);
-        fs::write(env.team.join("installation.mjs"), &module).unwrap();
+        bundled(&env.team, &installation_module(&retired));
+        let module = fs::read_to_string(env.team.join(&source)).unwrap();
         let lock = fs::read_to_string(env.team.join("telar.lock"))
             .unwrap()
             .replace(

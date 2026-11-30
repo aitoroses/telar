@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -14,7 +14,13 @@ import {
   stepIdOf,
   type TelarScenarioV1,
 } from "../src/scenario.js";
-import { spawnTelarTest, telarBinary, testScenarioWithTelar, withScratchDir } from "./telar-bin.js";
+import {
+  spawnTelarTest,
+  telarBinary,
+  testScenarioWithTelar,
+  withScratchDir,
+  writeBundle,
+} from "./telar-bin.js";
 import {
   ack,
   answer,
@@ -384,8 +390,7 @@ describe("telar/scenario type safety and runtime validation", () => {
         `}`,
         "",
       ].join("\n");
-      writeFileSync(join(dir, "installation.mjs"), installSrc, "utf8");
-      const initRes = spawnSync(bin, ["init", "./installation.mjs"], {
+      const initRes = spawnSync(bin, ["init", writeBundle(dir, "demo", installSrc)], {
         cwd: dir,
         encoding: "utf8",
       });

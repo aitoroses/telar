@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::bundled;
     use assert_cmd::Command;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -119,15 +120,12 @@ export const call = guild.call;
             fs::create_dir_all(root.join("home")).unwrap();
             fs::create_dir_all(&dir).unwrap();
             fs::create_dir_all(&bin_dir).unwrap();
-            fs::write(dir.join("installation.js"), install_js).unwrap();
+            let source = bundled(&dir, install_js);
             let team = Self { root, dir, bin_dir };
             team.write_fake_claude();
-            team.telar()
-                .args(["init", "./installation.js"])
-                .assert()
-                .code(0);
+            team.telar().args(["init", &source]).assert().code(0);
             let config = format!(
-                r#"import {{ {export_name} as installation }} from "./installation.js";
+                r#"import {{ {export_name} as installation }} from "./{export_name}.telar.json";
 
 export default installation.config({{
   name: "{export_name}",

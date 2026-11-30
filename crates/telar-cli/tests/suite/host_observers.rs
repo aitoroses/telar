@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::bundled;
     use assert_cmd::Command;
     use rusqlite::Connection;
     use serde_json::{Value, json};
@@ -77,13 +78,13 @@ mod tests {
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const item = contract(\"item\", { repo: t.string({ nonEmpty: true }) });\n",
         "const data = fields({ repo: t.string({ nonEmpty: true }) });\n",
-        "const observed = (id: string, executable: string) => check(id, { input: item, observe: { observer: \"telar.std/observe/command/1\", params: { executable, args: [] } } });\n",
-        "const work = (name: string, c: ReturnType<typeof observed>) => protocol(name, { data, states: [\"open\", \"done\"], start: \"open\", final: [\"done\"],\n",
+        "const observed = (id, executable) => check(id, { input: item, observe: { observer: \"telar.std/observe/command/1\", params: { executable, args: [] } } });\n",
+        "const work = (name, c) => protocol(name, { data, states: [\"open\", \"done\"], start: \"open\", final: [\"done\"],\n",
         "  steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [c({ repo: data.repo })] })] });\n",
         "const granted = work(\"granted-work\", observed(\"health.granted\", \"__GRANTED__\"));\n",
         "const denied = work(\"denied-work\", observed(\"health.denied\", \"__DENIED__\"));\n",
         "export const acme = defineInstallation({ name: \"acme\", observers: [commandObserver], capabilities: [\"process\"],\n",
-        "  spec: ({ name }: { readonly name: string }) => installation({\n",
+        "  spec: ({ name }) => installation({\n",
         "    name, governedBy: ops, roles: [w], classes: [ops], root: granted, protocols: [granted, denied],\n",
         "    roster: { seating: {}, caps: {}, grants: { \"telar.std\": { process: [{ executable: \"__GRANTED__\", args: [] }] } } },\n",
         "  }) });\nexport const { declare, call } = acme;\n",
@@ -111,14 +112,11 @@ mod tests {
         let inst = INST
             .replace("__GRANTED__", &granted.display().to_string())
             .replace("__DENIED__", &denied.display().to_string());
-        fs::write(h.config_dir.join("installation.ts"), inst).unwrap();
-        h.telar()
-            .args(["init", "./installation.ts"])
-            .assert()
-            .code(0);
+        let source = bundled(&h.config_dir, &inst);
+        h.telar().args(["init", &source]).assert().code(0);
         let config_ts = format!(
             concat!(
-                "import {{ acme }} from \"./installation.ts\";\n",
+                "import {{ acme }} from \"./acme.telar.json\";\n",
                 "export default acme.config({{\n",
                 "  name: \"obs-host\",\n",
                 "  seating: {{ roles: {{ worker: {{ manual: true }} }} }},\n",
@@ -241,7 +239,7 @@ mod tests {
                 "const data = fields({{ head: t.string({{ nonEmpty: true }}) }});\n",
                 "const seen = check(\"prod.seen\", {{ input: headIn, observe: {{ observer: \"telar.std/observe/http-status/1\", params: {{ url: \"http://{authority}/health\", expectStatus: 200, versionField: \"sha\", head: {{ $check: \"head\" }}, secretRef: \"api_tok\" }} }} }});\n",
                 "const ship = protocol(\"ship\", {{ data, states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", {{ from: \"open\", to: \"done\", needs: [seen({{ head: data.head }})] }})] }});\n",
-                "export const acme = defineInstallation({{ name: \"acme\", observers: {obs}, capabilities: [\"network\"], spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, governedBy: ops, roles: [w], classes: [ops], root: ship, protocols: [ship], roster: {{ seating: {{}}, caps: {{}}, grants: {{ \"telar.std\": {{ network: [{{ scheme: \"http\", authority: \"{authority}\", methods: [\"GET\"], pathPrefixes: [\"/health\"], secrets: [\"api_tok\"] }}] }} }} }} }}) }});\n",
+                "export const acme = defineInstallation({{ name: \"acme\", observers: {obs}, capabilities: [\"network\"], spec: ({{ name }}) => installation({{ name, governedBy: ops, roles: [w], classes: [ops], root: ship, protocols: [ship], roster: {{ seating: {{}}, caps: {{}}, grants: {{ \"telar.std\": {{ network: [{{ scheme: \"http\", authority: \"{authority}\", methods: [\"GET\"], pathPrefixes: [\"/health\"], secrets: [\"api_tok\"] }}] }} }} }} }}) }});\n",
                 "export const {{ declare, call }} = acme;\n",
             ),
             imp = imp,
@@ -269,16 +267,9 @@ mod tests {
         let h = HostHarness::new("host-obs-ts-http");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let authority = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
-        fs::write(
-            h.config_dir.join("installation.ts"),
-            http_inst(&authority, "", "[]"),
-        )
-        .unwrap();
-        h.telar()
-            .args(["init", "./installation.ts"])
-            .assert()
-            .code(0);
-        let cfg = "import { acme } from \"./installation.ts\";\nexport default acme.config({ name: \"obs-http\", seating: { roles: { worker: { manual: true } } }, initialCases: [{ kind: \"open\", protocol: \"ship\", data: { head: \"abc1234\" } }] } as never);\n";
+        let source = bundled(&h.config_dir, &http_inst(&authority, "", "[]"));
+        h.telar().args(["init", &source]).assert().code(0);
+        let cfg = "import { acme } from \"./acme.telar.json\";\nexport default acme.config({ name: \"obs-http\", seating: { roles: { worker: { manual: true } } }, initialCases: [{ kind: \"open\", protocol: \"ship\", data: { head: \"abc1234\" } }] } as never);\n";
         fs::write(h.config_dir.join("telar.config.ts"), cfg).unwrap();
         let refused: Value =
             serde_json::from_slice(&h.telar().arg("check").assert().code(1).get_output().stderr)
@@ -286,11 +277,10 @@ mod tests {
         assert_eq!(refused["code"], "UNKNOWN_OBSERVER", "{refused}");
 
         let imp = "import { httpStatusObserver } from \"telar/std\";\n";
-        fs::write(
-            h.config_dir.join("installation.ts"),
-            http_inst(&authority, imp, "[httpStatusObserver]"),
-        )
-        .unwrap();
+        bundled(
+            &h.config_dir,
+            &http_inst(&authority, imp, "[httpStatusObserver]"),
+        );
         h.telar().arg("update").assert().code(0);
         h.telar().arg("check").assert().code(0);
         fs::create_dir_all(h.xdg_config.join("telar/obs-http")).unwrap();

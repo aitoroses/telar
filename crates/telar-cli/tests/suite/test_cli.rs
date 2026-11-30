@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::bundled;
     use assert_cmd::Command;
     use predicates::str::contains;
-    use std::fs;
     use std::path::Path;
     use telar_scratch::{Scratch, scratch};
 
@@ -67,11 +67,8 @@ export function call(frame) {
 
     fn installed(name: &str, module: &str) -> Scratch {
         let dir = scratch(name).unwrap();
-        fs::write(dir.join("installation.mjs"), module).unwrap();
-        telar(&dir)
-            .args(["init", "./installation.mjs"])
-            .assert()
-            .success();
+        let source = bundled(&dir, module);
+        telar(&dir).args(["init", &source]).assert().success();
         dir
     }
 

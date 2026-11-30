@@ -23,7 +23,8 @@ pub(super) const TS_CONFIG: &str = r#"{
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "allowJs": true,
-    "allowImportingTsExtensions": true
+    "allowImportingTsExtensions": true,
+    "allowArbitraryExtensions": true
   },
   "files": ["telar.config.ts"]
 }

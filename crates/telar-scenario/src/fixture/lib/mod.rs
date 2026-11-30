@@ -256,3 +256,15 @@ export function call(frame) {{
         tests = Value::from(tests)
     )
 }
+
+#[must_use]
+pub fn bundle(name: &str, module: &str) -> String {
+    let bundle = json!({
+        "format": "telar.bundle/1",
+        "name": name,
+        "telarVersion": env!("CARGO_PKG_VERSION"),
+        "module": module,
+        "types": format!("declare const installation: any;\nexport {{ installation as {} }};\n", Value::from(name)),
+    });
+    format!("{bundle}\n")
+}

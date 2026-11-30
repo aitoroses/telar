@@ -290,10 +290,12 @@ export const demo = defineInstallation({
 export const { declare, call } = demo;
 ```
 
-Initialize the config directory and add one initial case in `telar.config.ts`:
+Build it into a bundle as the [Quickstart](../../README.md#2-build-the-bundle) shows, then initialize the config directory from the bundle and add one initial case in `telar.config.ts`:
 
 ```sh
-telar init ./installation.ts
+pnpm exec telar-module installation.ts --out installation.mjs
+telar build installation.mjs installation.d.mts
+telar init ./demo.telar.json
 ```
 
 ```text
@@ -301,7 +303,7 @@ INITIALIZED telar.config.ts
 ```
 
 ```ts
-import { demo as installation } from "./installation.ts";
+import { demo as installation } from "./demo.telar.json";
 
 export default {
   ...installation.config({ name: "action-demo" }),
