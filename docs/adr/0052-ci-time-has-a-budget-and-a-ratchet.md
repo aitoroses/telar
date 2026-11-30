@@ -18,6 +18,10 @@ A typical PR's CI ran in 50 s on 2026-11-28 and in 258 s two days later. Nothing
 6. **Waste that is visible without measuring fails `hygiene`.** `scripts/ci-lint.sh` checks every workflow: `push` only on main; concurrency that cancels branch runs keys main by commit, so every main commit keeps its run; every job has `timeout-minutes` of at most 10; every `jdx/mise-action` step installs only its job's tools (`install_args`); in a workflow with a `budget` job, every other job that builds Rust has a docs-only skip (`affected`, `docs only`), and every other job that restores a cache has a `cold cache` step.
 7. **`budget-ci` is the one recipe outside `just check`.** It reads a run that already ended, so it cannot be a step of a recipe the run itself executes. `scripts/just-recipes.sh` lets exactly that name join the allowed list.
 
+## Tradeoffs
+
+- The rerun class is a way around the gate. Re-running any one non-budget job of an over-budget run turns it into a rerun, which passes. merge-on-green's re-run of a flaky job does this by accident. What still catches a regression it hides is the numbers main's push runs print, and the ratchet's medians of warm runs, which a rerun never enters.
+
 ## Consequences
 
 - Every speed change lowers `budget` in its own PR, and the gate holds what it gained.
