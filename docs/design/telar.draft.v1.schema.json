@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://telar.dev/schemas/telar.draft.v1.schema.json",
   "title": "telar.draft/1",
-  "description": "Draft file written by telar draft and admitted by telar check and telar answer.",
+  "description": "Draft printed by telar answer with no file, and admitted by telar answer with the file.",
   "type": "object",
   "additionalProperties": false,
   "required": ["format", "debt", "instructions", "answer"],

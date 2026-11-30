@@ -4,7 +4,7 @@ pub use self::run::{CommandOutput, CommandRequest};
 
 use core::fmt;
 use core::time::Duration;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 pub use std::process::ExitCode;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -28,6 +28,8 @@ pub enum ProcessError {
     },
     #[error("invalid stdio frame line: {message}")]
     InvalidLine { message: String },
+    #[error("executable not found: {executable}")]
+    NotFound { executable: String },
     #[error("failed to spawn {executable}: {message}")]
     Spawn { executable: String, message: String },
     #[error(
@@ -453,6 +455,19 @@ impl GrantedStdioProcess {
     }
 }
 
+pub(super) fn spawn_error(executable: &str, err: &io::Error) -> ProcessError {
+    if err.kind() == ErrorKind::NotFound {
+        ProcessError::NotFound {
+            executable: executable.to_owned(),
+        }
+    } else {
+        ProcessError::Spawn {
+            executable: executable.to_owned(),
+            message: err.to_string(),
+        }
+    }
+}
+
 fn spawn_verified(executable: &str, args: &[String]) -> Result<GrantedStdioProcess, ProcessError> {
     #[expect(
         clippy::disallowed_methods,
@@ -465,10 +480,7 @@ fn spawn_verified(executable: &str, args: &[String]) -> Result<GrantedStdioProce
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| ProcessError::Spawn {
-            executable: executable.to_owned(),
-            message: err.to_string(),
-        })?;
+        .map_err(|err| spawn_error(executable, &err))?;
     let stdin_tx = child.stdin.take().map(|pipe| {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || write_stdin_loop(pipe, &rx));

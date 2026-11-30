@@ -43,7 +43,7 @@ impl StdioSendGate {
         host: Rc<RefCell<PluginHost>>,
     ) -> Result<Self, GateError> {
         let prefix = format!(
-            "hooks.send ({hook}) requires --plugin {}",
+            "hooks.send ({hook}) requires the {} plugin",
             hook.namespace().as_str()
         );
         let required = |detail: String| GateError::PluginRequired {

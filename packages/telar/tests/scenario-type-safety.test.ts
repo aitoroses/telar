@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -14,7 +14,7 @@ import {
   stepIdOf,
   type TelarScenarioV1,
 } from "../src/scenario.js";
-import { telarBinary, withScratchDir } from "./telar-bin.js";
+import { spawnTelarTest, telarBinary, withScratchDir } from "./telar-bin.js";
 import {
   ack,
   answer,
@@ -271,12 +271,9 @@ describe("telar/scenario type safety and runtime validation", () => {
 
     withScratchDir("telar-scenario-w11-", (dir) => {
       for (const item of cases) {
-        const file = join(dir, `${item.name}.scenario.json`);
-        writeFileSync(file, JSON.stringify(item.sc), "utf8");
-        const res = spawnSync(bin, ["check", "scenario", file], {
-          cwd: dir,
-          encoding: "utf8",
-        });
+        const caseDir = join(dir, item.name);
+        mkdirSync(caseDir);
+        const res = spawnTelarTest(caseDir, JSON.stringify(item.sc));
         expect(res.status, item.name).not.toBe(0);
         const combined = `${res.stdout}\n${res.stderr}`;
         expect(combined, item.name).toContain(item.expectErr);
