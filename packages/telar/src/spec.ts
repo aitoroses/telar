@@ -306,3 +306,4 @@ export {
   type SendOrigin,
   type SendVerdict,
 } from "./send-hook.js";
+export type { ShowCase, ShowSeat, ShowSeatBinding } from "./show.js";
