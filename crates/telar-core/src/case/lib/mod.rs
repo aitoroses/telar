@@ -55,7 +55,7 @@ use crate::protocol::{
     ProtocolName, ProtocolSpec, RoleName, StateName, StepName, ValidatorRegistry, cmp_data_map,
     validate_data_map,
 };
-use crate::seat::{SeatId, SeatLabels, SeatRecord, SeatView, SeatingCase};
+use crate::seat::{Principal, SeatId, SeatLabels, SeatRecord, SeatView, SeatingCase};
 use crate::trail::{
     AnswerShape, BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation,
     ExtensionPoint, Fact, StepIndex, StoreError, StoredEntry, TrailError, TrailStore,
@@ -1413,6 +1413,17 @@ pub fn replay_from_store_with(
 ) -> Result<ReplayedWorld, ReplayError> {
     let (reducer, entries) = replay_entries(store, validators, evaluators)?;
     Ok(build_replayed_world(&reducer, entries))
+}
+
+pub fn replay_view_from_store_with(
+    store: &dyn TrailStore,
+    validators: &ValidatorRegistry,
+    evaluators: &mut dyn CheckEvaluator,
+    principal: &Principal,
+) -> Result<(ReplayedWorld, ReadSnapshot), ReplayError> {
+    let (reducer, entries) = replay_entries(store, validators, evaluators)?;
+    let snapshot = ReadScope::new(reducer.table(), reducer.artifacts(), principal).snapshot();
+    Ok((build_replayed_world(&reducer, entries), snapshot))
 }
 
 pub(super) type ReplayedTrail = (WorldReducer, Vec<Entry>);

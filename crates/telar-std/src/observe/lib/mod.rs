@@ -3,9 +3,10 @@ mod http_status;
 
 use crate::effects::HttpExecutor;
 use core::fmt;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use telar_core::case::CheckOutcome;
-use telar_core::protocol::{CheckObserveDecl, DataMap, ExactJson};
+use telar_core::protocol::{CheckObserveDecl, DataMap, ExactJson, parse_exact_json};
 use telar_core::trail::CheckEvidence;
 use telar_core::world::NetworkScheme;
 use thiserror::Error;
@@ -34,6 +35,26 @@ impl ObserverAnswer {
             ok: Some(outcome.is_ok()),
             evidence: evidence.into_non_empty(),
         }
+    }
+}
+
+pub fn parse_observer_answer(reply: &Value) -> Result<ObserverAnswer, String> {
+    let exact = parse_exact_json(&reply.to_string()).map_err(|e| e.to_string())?;
+    let evidence = exact
+        .get("evidence")
+        .map(CheckEvidence::from_exact_json)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    match (exact.get("ok"), evidence) {
+        (Some(ExactJson::Bool(ok)), evidence) => Ok(ObserverAnswer {
+            ok: Some(*ok),
+            evidence: evidence.and_then(CheckEvidence::into_non_empty),
+        }),
+        (Some(ExactJson::Null), None) => Ok(ObserverAnswer::pending()),
+        (Some(ExactJson::Null), Some(_)) => Err(String::from(
+            "a pending answer (ok: null) carries no evidence",
+        )),
+        (Some(_) | None, _) => Err(String::from("ok must be true, false or null")),
     }
 }
 

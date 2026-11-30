@@ -102,7 +102,7 @@ enum Fill {
     Point(ExtensionPoint),
     Evaluator(PluginEvaluatorId),
     Runner(RunnerOp),
-    WorldPoint,
+    WorldPoint(String),
 }
 
 impl Fill {
@@ -111,7 +111,7 @@ impl Fill {
             return Ok(Self::Runner(op));
         }
         if raw == "source:poll" || raw == "observer:observe" || raw == "action:run" {
-            return Ok(Self::WorldPoint);
+            return Ok(Self::WorldPoint(raw.to_owned()));
         }
         if let Some(retired) = raw.strip_prefix("check:") {
             return Err(PluginError::BadDeclare {
@@ -154,7 +154,7 @@ impl Fill {
         match self {
             Self::Point(point) => Some(point.namespace()),
             Self::Evaluator(id) => Some(id.namespace()),
-            Self::Runner(_) | Self::WorldPoint => None,
+            Self::Runner(_) | Self::WorldPoint(_) => None,
         }
     }
 }
@@ -169,11 +169,12 @@ fn retired_check_fill(name: &str) -> String {
     )
 }
 
-type CollectedFills = (
-    BTreeSet<ExtensionPoint>,
-    BTreeSet<PluginEvaluatorId>,
-    BTreeSet<RunnerOp>,
-);
+struct CollectedFills {
+    fills: BTreeSet<ExtensionPoint>,
+    evaluator_fills: BTreeSet<PluginEvaluatorId>,
+    runner_fills: BTreeSet<RunnerOp>,
+    world_fills: BTreeSet<String>,
+}
 
 fn collect_fills(
     fills: &[String],
@@ -182,6 +183,7 @@ fn collect_fills(
     let mut parsed_fills = BTreeSet::new();
     let mut evaluator_fills = BTreeSet::new();
     let mut runner_fills = BTreeSet::new();
+    let mut world_fills = BTreeSet::new();
     for raw_point in fills {
         match Fill::parse_in(raw_point, expected_namespace)? {
             Fill::Point(point) => {
@@ -193,10 +195,17 @@ fn collect_fills(
             Fill::Runner(op) => {
                 runner_fills.insert(op);
             }
-            Fill::WorldPoint => {}
+            Fill::WorldPoint(point) => {
+                world_fills.insert(point);
+            }
         }
     }
-    Ok((parsed_fills, evaluator_fills, runner_fills))
+    Ok(CollectedFills {
+        fills: parsed_fills,
+        evaluator_fills,
+        runner_fills,
+        world_fills,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +215,7 @@ pub struct DeclaredPlugin {
     fills: BTreeSet<ExtensionPoint>,
     evaluator_fills: BTreeSet<PluginEvaluatorId>,
     runner_fills: BTreeSet<RunnerOp>,
+    world_fills: BTreeSet<String>,
 }
 
 impl DeclaredPlugin {
@@ -262,13 +272,19 @@ impl DeclaredPlugin {
                 });
             }
         }
-        let (fills, evaluator_fills, runner_fills) = collect_fills(&fills, expected_namespace)?;
+        let CollectedFills {
+            fills,
+            evaluator_fills,
+            runner_fills,
+            world_fills,
+        } = collect_fills(&fills, expected_namespace)?;
         Ok(Self {
             namespace: expected_namespace.clone(),
             name,
             fills,
             evaluator_fills,
             runner_fills,
+            world_fills,
         })
     }
 
@@ -302,6 +318,11 @@ impl DeclaredPlugin {
         self.runner_fills.contains(&RunnerOp::Wake)
             && self.runner_fills.contains(&RunnerOp::Poll)
             && self.runner_fills.contains(&RunnerOp::End)
+    }
+
+    #[must_use]
+    pub fn fills_world_point(&self, point: &str) -> bool {
+        self.world_fills.contains(point)
     }
 
     pub fn begin_call(&self, id: String, point: ExtensionPoint) -> Result<ActiveCall, PluginError> {
@@ -597,6 +618,74 @@ impl PluginHost {
         let deadline = CallDeadline::start(call_timeout);
         let reply = plugin.transport.exchange(&call, deadline)?;
         Ok((active.id().to_owned(), reply))
+    }
+
+    pub fn call_world(&mut self, point: &str, args: Value) -> Result<Value, PluginError> {
+        let ns = self.find_world_filler(point)?;
+        let call_timeout = self.call_timeout;
+        let plugin = self
+            .live
+            .get_mut(&ns)
+            .ok_or_else(|| PluginError::NotConfigured {
+                namespace: ns.as_str().to_owned(),
+            })?;
+        let id = format!("w-{}", plugin.next_call_id);
+        plugin.next_call_id = plugin.next_call_id.saturating_add(1);
+        let call = StdioFrame::Call {
+            id: id.clone(),
+            point: point.to_owned(),
+            args: Some(args),
+            wrap: None,
+        };
+        let deadline = CallDeadline::start(call_timeout);
+        let reply = plugin.transport.exchange(&call, deadline)?;
+        match reply {
+            StdioFrame::Answer { id: rid, value } if rid == id => Ok(value),
+            StdioFrame::Error {
+                id: rid,
+                code,
+                message,
+            } if rid == id => Err(PluginError::Reported { code, message }),
+            StdioFrame::Answer { id: actual, .. } | StdioFrame::Error { id: actual, .. } => {
+                Err(PluginError::CallIdMismatch {
+                    expected: id,
+                    actual,
+                })
+            }
+            StdioFrame::Declare { .. } | StdioFrame::Call { .. } => {
+                Err(PluginError::InvalidAnswer {
+                    message: String::from("expected answer or error reply"),
+                })
+            }
+        }
+    }
+
+    fn find_world_filler(&mut self, point: &str) -> Result<Namespace, PluginError> {
+        if let Some((ns, _)) = self
+            .live
+            .iter()
+            .find(|(_, live)| live.declared.fills_world_point(point))
+        {
+            return Ok(ns.clone());
+        }
+        let namespaces: Vec<Namespace> = self
+            .set
+            .as_ref()
+            .map_or_else(Vec::new, |set| set.sources.keys().cloned().collect());
+        for ns in namespaces {
+            self.ensure_started(&ns)?;
+            if self
+                .live
+                .get(&ns)
+                .is_some_and(|live| live.declared.fills_world_point(point))
+            {
+                return Ok(ns);
+            }
+        }
+        Err(PluginError::UnregisteredPoint {
+            point: point.to_owned(),
+            plugin: String::from("installation"),
+        })
     }
 
     pub fn shutdown(&mut self) -> Result<(), PluginError> {
