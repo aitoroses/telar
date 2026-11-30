@@ -41,6 +41,7 @@ export interface RunnerHolder {
   readonly account?: string | undefined;
   readonly runtime?: string | undefined;
   readonly thread?: string | undefined;
+  readonly ref?: never;
   readonly [key: string]: string | undefined;
 }
 

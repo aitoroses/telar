@@ -9,7 +9,8 @@ use super::home::{CheckErrorRecord, CliEnv, InstallationHome, check_error_key};
 use super::host_actions::execute_pending_actions;
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
-    ActiveSeatInfo, build_seat_work, end_closed_seats, observe_check_command, run_seat_nudge_pass,
+    ActiveSeatInfo, ClosedSeat, build_seat_work, end_closed_seats, observe_check_command,
+    run_seat_nudge_pass,
 };
 use super::installation::verify_locked_imports;
 use super::observers::observe_in_installation;
@@ -35,13 +36,13 @@ use telar_powers::clock::ClockPower;
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::RunEvaluators;
+use telar_std::host::recorded_ref;
 use telar_std::observe::{
     ObserverAnswer, ObserverContext, SecretResolver, is_std_observer, run_observer,
 };
 use telar_store::sqlite::SqliteTrailStore;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
-type ClosedSeat = (String, String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HostMode {
@@ -152,7 +153,7 @@ fn ensure_trail_initialized(
     plugin_set: &PluginSet,
     home: &InstallationHome,
 ) -> Result<(), String> {
-    let data = home.data_files()?;
+    let data = home.share_files()?;
     if data
         .exists("trail.sqlite")
         .map_err(|e| format!("TRAIL_ERROR: {e}"))?
@@ -201,7 +202,7 @@ fn execute_pass(
     let seats = prepare_pass_state(&mut opened, config, home, (reports, err))?;
     run_seat_nudge_pass(config, home, &mut opened, &seats)?;
     let ended = close_ended_seats(&mut opened, config, home)?;
-    end_closed_seats(config, home, &ended)?;
+    end_closed_seats(config, &ended)?;
     let view = host_view_with_home(&opened.engine, Some(home))?;
     drop(close_plugins(&opened.plugins, err));
     Ok(view.to_string())
@@ -503,8 +504,9 @@ fn close_ended_seats(
             .seats()
             .get(&sid)
             .map_or_default(|r| r.role().as_str().to_owned());
+        let runner_ref = recorded_ref(&opened.engine, &sid);
         drop(opened.engine.close_seat(&sid).map_err(|e| engine_err(&e))?);
-        closed.push((sid.as_str().to_owned(), role));
+        closed.push(ClosedSeat { role, runner_ref });
     }
     opened.commit()?;
     Ok(closed)
