@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use telar_core::trail::StoreError;
 use telar_powers::files::{FilesError, GrantedTx};
 
-const FACTS_IN_VIEW: &str = "WHERE (case_id IN (SELECT value FROM json_each(?1)) \
+const FACTS_IN_VIEW: &str = "WHERE seq <= ?4 AND ((case_id IN (SELECT value FROM json_each(?1)) \
     AND NOT (kind = 'child-ended' \
         AND json_extract(payload, '$.child_case_id') NOT IN (SELECT value FROM json_each(?1))) \
     AND (?3 IS NULL \
@@ -18,16 +18,17 @@ const FACTS_IN_VIEW: &str = "WHERE (case_id IN (SELECT value FROM json_each(?1))
                 WHEN 'ack-missed' THEN json_extract(payload, '$.message') \
                 WHEN 'ack-miss-open-refused' THEN json_extract(payload, '$.message') END) \
             IN (SELECT json_extract(payload, '$.message') FROM facts \
-                WHERE kind IN ('message-delivered', 'message-withheld') \
+                WHERE seq <= ?4 AND kind IN ('message-delivered', 'message-withheld') \
                 AND json_extract(payload, '$.seat_id') = ?3))) \
     OR (case_id IS NULL AND kind IN ('seat-bound', 'seat-closed') \
-        AND json_extract(payload, '$.seat_id') IN (SELECT value FROM json_each(?2)))";
+        AND json_extract(payload, '$.seat_id') IN (SELECT value FROM json_each(?2))))";
 
 #[derive(Debug, Clone, Copy)]
 pub struct ViewFilter<'a> {
     pub cases: &'a BTreeSet<String>,
     pub seats: &'a BTreeSet<String>,
     pub seat: Option<&'a str>,
+    pub upto: u64,
 }
 
 struct Copied {
@@ -45,11 +46,12 @@ pub(super) fn copy_view(
         json!(filter.cases).to_string(),
         json!(filter.seats).to_string(),
     );
+    let upto = i64::try_from(filter.upto).unwrap_or(i64::MAX);
     let facts = copied(
         store,
         "facts",
         FACTS_IN_VIEW,
-        &[&cases, &seats, &filter.seat],
+        &[&cases, &seats, &filter.seat, &upto],
     )?;
     let mut view = SqliteTrailStore::open_in_memory()?;
     view.db
