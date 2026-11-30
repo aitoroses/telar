@@ -175,10 +175,11 @@ fn convert_root_grants(
             || has_parent_segment(&item.root)
             || item.root.starts_with('/')
             || item.root == "config"
+            || item.root == "artifacts"
         {
             problems.push(schema_err(
                 &path,
-                "a granted root must be a relative path under the installation's state directory, without '..' segments, and not the reserved name 'config'",
+                "a granted root must be a relative path under the installation's state directory, without '..' segments, and not the reserved names 'config' or 'artifacts'",
             ));
         }
         out.push(RootGrantDecl { root: item.root });

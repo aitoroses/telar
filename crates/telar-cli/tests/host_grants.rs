@@ -95,7 +95,13 @@ mod tests {
         "  poll: ({ options }, powers) => once(powers.process({ executable: \"/bin/pwd\", args: [], cwd: String(Reflect.get(options, \"cwd\")) }).stdout.trim()) });\n",
         "const roots = defineSource({ id: \"acme/source/roots/1\", options: none, event: { title: text },\n",
         "  poll: (_input, powers) => once(JSON.stringify(powers.roots)) });\n",
-        "export const acme = defineInstallation({ name: \"acme\", sources: [ping, sneak, where, roots], capabilities: [\"process\"],\n",
+        "const art = defineSource({ id: \"acme/source/art/1\", options: none, event: { title: text },\n",
+        "  poll: (_input, powers) => {\n",
+        "    const artifacts = powers.roots[\"artifacts\"];\n",
+        "    if (artifacts === undefined) { throw new Error(\"NO_ARTIFACTS_ROOT\"); }\n",
+        "    return once(powers.process({ executable: \"/bin/pwd\", args: [], cwd: artifacts }).stdout.trim());\n",
+        "  } });\n",
+        "export const acme = defineInstallation({ name: \"acme\", sources: [ping, sneak, where, roots, art], capabilities: [\"process\"],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({\n",
         "    name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: __GRANTS__ },\n",
@@ -151,7 +157,7 @@ mod tests {
     }
 
     const ROOTS: &str = r#"{
-        acme: { process: [{ executable: "/bin/pwd", args: [] }], roots: [{ root: "workspaces" }, { root: "artifacts" }] },
+        acme: { process: [{ executable: "/bin/pwd", args: [] }], roots: [{ root: "workspaces" }] },
         beta: { roots: [{ root: "secrets" }] } }"#;
 
     fn where_at(name: &str, cwd: &str) -> String {
@@ -173,6 +179,7 @@ mod tests {
             where_at("escape", &at(state.join("workspaces/../secrets"))),
             where_at("dotdot", "sub/../.."),
             where_at("share", &at(share)),
+            String::from(r#"art: { source: "acme/source/art/1", opens: { protocol: "work" } }"#),
         ];
         fs::write(
             w.dir.join("telar.config.ts"),
@@ -181,7 +188,7 @@ mod tests {
         .unwrap();
         fs::create_dir_all(state.join("workspaces/s-1")).unwrap();
         let stderr = w.host_once();
-        for refused in ["ungranted", "escape", "dotdot", "share"] {
+        for refused in ["ungranted", "escape", "dotdot", "share", "art"] {
             assert!(
                 line(&stderr, refused).contains("CWD_OUTSIDE_ROOTS"),
                 "{refused}: {stderr}"
@@ -217,7 +224,7 @@ mod tests {
 
     #[test]
     fn a_root_outside_the_state_directory_is_refused() {
-        for root in ["../up", "/abs", "config"] {
+        for root in ["../up", "/abs", "config", "artifacts"] {
             let w = World::new("grants-bad-root", "{}", "{}");
             let bad = format!(r"{{ acme: {{ roots: [{{ root: {root:?} }}] }} }}");
             fs::write(

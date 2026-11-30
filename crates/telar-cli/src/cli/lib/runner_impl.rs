@@ -323,7 +323,7 @@ impl ProcessExecutor for HostProcess {
 
 fn create_granted_roots(config: &HostConfig, state_dir: &Path) -> Result<(), String> {
     for grants in config.spec.roster().grants.values() {
-        for decl in grants.roots.iter().filter(|d| d.root != ARTIFACTS_ROOT) {
+        for decl in &grants.roots {
             files_for_dir(&state_dir.join(&decl.root))
                 .and_then(|root| root.ensure_root().map_err(|e| e.to_string()))
                 .map_err(|e| {

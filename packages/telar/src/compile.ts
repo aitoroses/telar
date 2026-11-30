@@ -1221,11 +1221,12 @@ function lowerRootGrant(g: RootGrantDecl, path: string): RootGrantDecl {
     g.root.trim() !== g.root ||
     g.root.split("/").includes("..") ||
     g.root.startsWith("/") ||
-    g.root === "config"
+    g.root === "config" ||
+    g.root === "artifacts"
   ) {
     fail(
       `${path}.root`,
-      "a granted root must be a relative path under the installation's state directory, without '..' segments, and not the reserved name 'config'",
+      "a granted root must be a relative path under the installation's state directory, without '..' segments, and not the reserved names 'config' or 'artifacts'",
     );
   }
   return { root: g.root };
