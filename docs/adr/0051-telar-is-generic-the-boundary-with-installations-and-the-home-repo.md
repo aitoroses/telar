@@ -65,7 +65,7 @@ In this order (N1 drops the workspace-path rule, because runner identity already
 - `telar.config.ts` imports it with a normal import: `"./path"`, `"https://…"` or `"github:owner/repo@vX"`.
 - `telar init` and `telar update` download it, write `telar.lock` and unpack its `types` into `.telar/` for the editor.
 - `telar check` verifies the types, `telarVersion` and the lock. It never rewrites the lock.
-- `telar build` writes and verifies the bundle from the module and types the author's toolchain produced. This settles W48.
+- telar builds the bundle, in two steps (the architect, 2026-11-30; W48 settled). The npm package `telar`, which installation authors already use, ships the step that makes `module.mjs` and `types.d.mts`: rolldown and the `.d.ts` bundling, in Node, as one command every author calls. `telar build` then packs and verifies them into the bundle: the module declares the bundle's name and imports only the telar SDK, and the types type-check against the SDK. The binary embeds no bundler, so an end user needs no Node. Embedding the bundler in the binary may come later behind the same format.
 - telar and its installations are public, released with release-please and GitHub artifact attestations. Cutting a release is the User's call (W39).
 
 ### 6. A runner declares its identity
@@ -74,7 +74,7 @@ In this order (N1 drops the workspace-path rule, because runner identity already
 
 ### 7. Roots granted to the installation
 
-telar implements no Git and no workspace. `contained_cwd` allows the `process` and `files` powers inside the roots granted under `state/<inst>/` and inside `configDir`. The `read` power stays as [ADR 0050](0050-extensions-read-the-engine-through-their-principals-view.md) defines it. A workspace belongs to a seat and is owned by the installation. It is no longer `workspaces/<case>/` held by telar (decision 77, amended).
+telar implements no Git and no workspace. `contained_cwd` allows the `process` and `files` powers inside the roots granted under `state/<inst>/` and inside `configDir`. The `read` power stays as [ADR 0050](0050-extensions-read-the-engine-through-their-principals-view.md) defines it. A workspace belongs to a seat and is owned by the installation. It is no longer `workspaces/<case>/` held by telar (decision 77, amended). For durable deliverables, the `files` power, and not the process working directory, may also be granted under `share/<inst>/artifacts/`. A process still runs only inside the state roots and `configDir` (the architect, 2026-11-30).
 
 ### 8. `telar/std` ships `gitWorkspace` in TypeScript
 
@@ -96,5 +96,5 @@ The trail stores no files. A ref is a claim ("I left it here"), not a guarantee.
 
 - Each W71 order deletes what its part replaces, in the same PR: the workspace-path seat rule never lands; `installation.mjs` and `installation.d.mts` stop being committed in the installation's repository; `telar show <query>` becomes `telar query`; `workspaces/<case>/` leaves telar's home.
 - `seats/<seat>.json` holds each seat's runner ref only in state today. §2 requires the trail to hold it before state counts as regenerable.
-- Every Git and GitHub piece in std contradicts §1: the Rust effects (`gitPush`, `githubChecks`, `githubMerge`, the `github-checks` observer) and the TypeScript actions `gitFetch` and `gitGrepCount` (#250). The architect decides the home of all of them at once, before W67.4 ports `github-checks`.
+- Every Git and GitHub piece in std moves to TypeScript std on the `process` and `network` powers (the architect, 2026-11-30). That is the Rust effects (`gitPush`, `githubChecks`, `githubMerge`, the `github-checks` observer), and the TypeScript actions `gitFetch` and `gitGrepCount` (#250) stay where they are. Nothing Git stays in Rust, and nothing goes to guild. Like `gitWorkspace` (§8), they are user land: the engine and the host never call Git.
 - ADR 0042's blobs (`data` holds `trail.sqlite` and the blobs) are gone. Nothing replaces them but refs.
