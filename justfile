@@ -27,10 +27,16 @@ lint:
     pnpm --dir packages/telar lint
 
 test:
+    #!/usr/bin/env bash
+    set -euo pipefail
     cargo nextest run --locked -p telar-core
     cargo nextest run --workspace --exclude telar-core --locked
     cargo test --doc --workspace --locked
     pnpm --dir packages/telar test
+    # The telar binary nextest just built for the CLI tests: same packages, so cargo compiles nothing.
+    TELAR="$(cargo test --no-run --locked --workspace --exclude telar-core --message-format json \
+        | jq -r 'select(.reason == "compiler-artifact" and .target.name == "telar" and .target.kind == ["bin"] and (.profile.test | not)) | .executable')"
+    export TELAR
     examples/score/check.sh
     scripts/outside.sh
 
