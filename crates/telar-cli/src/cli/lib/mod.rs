@@ -18,6 +18,7 @@ mod plugins;
 mod query;
 mod refusal;
 mod release;
+mod replay;
 mod sdk;
 mod show;
 mod suite;
@@ -30,12 +31,16 @@ use self::draft::{
     AnswerCommand, DraftArgs, DraftFileArgs, cmd_answer, cmd_check_draft, cmd_draft,
     parse_answer_args, parse_draft_args, parse_draft_file_args,
 };
-use self::explore::{ExploreArgs, cmd_explore, parse_explore_args};
+use self::explore::{
+    ExploreArgs, ExploreBounds, cmd_explore, cmd_explore_installation, parse_explore_args,
+    parse_explore_bounds,
+};
 use self::home::CliEnv;
 use self::host::{HostMode, cmd_host, parse_host_args};
 use self::installation::verified_installation;
 use self::query::cmd_query;
 use self::refusal::render_refusal;
+use self::replay::cmd_replay as cmd_replay_home;
 use self::show::{ShowArgs, Verb, cmd_show, parse_show_args};
 use self::suite::cmd_test;
 use core::slice;
@@ -75,6 +80,8 @@ const HELP: &str = "usage: telar <verb>
   read <message>        print a message and record the read
   answer <case> [file]  print the draft, or check and submit the file (--dry-run only checks)
   test                  run the installation's scenarios
+  replay                replay the installation's trail
+  explore --depth <n>   explore every world the installation's scenarios reach ([--max-states <m>])
   --version             print the version";
 
 enum Command {
@@ -84,6 +91,8 @@ enum Command {
     CheckConfig,
     Adopt,
     Test,
+    Replay,
+    Explore(ExploreBounds),
     CheckScenario { paths: Vec<String> },
     ScenarioReplay { trail_path: String },
     ScenarioExplore(ExploreArgs),
@@ -132,6 +141,8 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
         Ok(Command::CheckConfig) => cmd_check_config(&mut streams),
         Ok(Command::Adopt) => cmd_adopt(&cli_env, &mut streams),
         Ok(Command::Test) => cmd_test(&mut streams),
+        Ok(Command::Replay) => cmd_replay_home(&cli_env, &mut streams),
+        Ok(Command::Explore(bounds)) => cmd_explore_installation(&bounds, &mut streams),
         Ok(Command::CheckScenario { paths }) => cmd_check(&paths, &mut streams),
         Ok(Command::ScenarioReplay { trail_path }) => cmd_replay(&trail_path, &mut streams),
         Ok(Command::ScenarioExplore(explore_args)) => cmd_explore(&explore_args, &mut streams),
@@ -144,9 +155,10 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
         Ok(Command::Host(mode)) => cmd_host(mode, &cli_env, &mut streams),
         Err(msg) => {
             writeln!(streams.err, "error: {msg}")?;
-            let explore = args
-                .get(..2)
-                .is_some_and(|head| head == ["scenario", "explore"]);
+            let explore = args.first().is_some_and(|verb| verb == "explore")
+                || args
+                    .get(..2)
+                    .is_some_and(|head| head == ["scenario", "explore"]);
             Ok(ExitCode::from(if explore { 2 } else { 1 }))
         }
     }
@@ -170,6 +182,11 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         (Some("check"), None) => Ok(Command::CheckConfig),
         (Some("test"), None) => Ok(Command::Test),
         (Some("test"), _) => Err(String::from("usage: telar test")),
+        (Some("replay"), None) => Ok(Command::Replay),
+        (Some("replay"), _) => Err(String::from("usage: telar replay")),
+        (Some("explore"), _) => {
+            parse_explore_bounds(args.get(1..).unwrap_or_default()).map(Command::Explore)
+        }
         (Some("check"), Some("scenario")) => parse_check_args(args.get(2..).unwrap_or_default()),
         (Some("check"), _) => parse_draft_file_args(args.get(1..).unwrap_or_default(), "check")
             .map(Command::CheckDraft),

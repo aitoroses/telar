@@ -20,8 +20,8 @@ use telar_store::sqlite::SqliteTrailStore;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InstallationTest {
-    scenario: Value,
+pub(super) struct InstallationTest {
+    pub(super) scenario: Value,
     #[serde(default)]
     proofs: Vec<TrailProof>,
 }
@@ -34,10 +34,10 @@ struct TrailProof {
     rows: Vec<Map<String, Value>>,
 }
 
-struct LoadedTests {
-    name: String,
-    tests: Vec<InstallationTest>,
-    plugins: PluginSet,
+pub(super) struct LoadedTests {
+    pub(super) name: String,
+    pub(super) tests: Vec<InstallationTest>,
+    pub(super) plugins: PluginSet,
 }
 
 #[derive(Default)]
@@ -79,7 +79,7 @@ pub(super) fn cmd_test<O: Write, E: Write>(
     Ok(ExitCode::from(code))
 }
 
-fn load_tests() -> Result<LoadedTests, Refusal> {
+pub(super) fn load_tests() -> Result<LoadedTests, Refusal> {
     let evaluated = evaluate_locked_config()?;
     let config: Value = serde_json::from_str(&evaluated.value.to_json_string())
         .map_err(|err| test_refusal(err.to_string()))?;

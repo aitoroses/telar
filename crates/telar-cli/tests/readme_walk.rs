@@ -371,6 +371,8 @@ mod tests {
                 "read",
                 "answer",
                 "test",
+                "replay",
+                "explore",
                 "--version"
             ]
         );

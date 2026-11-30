@@ -107,6 +107,8 @@ telar scenario replay "$TRAIL"
 
 It prints `REPLAY_OK <trail>: <n> cases, <n> entries`, or `REPLAY_ERROR` with the reason.
 
+Where `telar.config.ts` is, or with `TELAR_SEAT` set, `telar replay` replays the installation's own trail and prints `REPLAY_OK <installation> (<trail>): <n> cases, <n> entries`. `telar explore --depth <n> [--max-states <m>]` explores every world the installation's scenarios reach and prints one `telar.explore.v1` report per scenario, one per line. It exits 1 on a violation and 2 on bad usage or a scenario that does not pass.
+
 ## Refusals
 
 A refusal exits 1 and prints `<CODE>: <detail>` on stderr. Field problems are the exception: `check` and `answer` print `{"ok":false,"fields":[...]}` on stdout, each with `path`, `code`, `message` and `fix`. Fix each field and check again.
