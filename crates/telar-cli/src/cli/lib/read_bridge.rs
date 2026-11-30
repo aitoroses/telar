@@ -1,12 +1,12 @@
 use super::home::InstallationHome;
 use super::query::open_readonly_store;
-use super::read_model::{Now, select_with_read_model};
+use super::read_model::{Now, Viewed, select_in_view};
 use super::refusal::cli_refusal;
 use super::show::{case_doc_value, seat_doc_value};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::sync::Mutex;
-use telar_core::case::{ReadSnapshot, Refusal, SeatDoc, SeatFilter};
+use telar_core::case::{Refusal, SeatDoc, SeatFilter};
 use telar_core::protocol::{CaseId, RoleName, RosterSpec};
 use telar_core::seat::Principal;
 use telar_js::JsReadBridge;
@@ -36,7 +36,7 @@ enum ReadRequest {
 }
 
 pub(super) struct View {
-    pub(super) snapshot: ReadSnapshot,
+    pub(super) viewed: Viewed,
     pub(super) principal: Principal,
 }
 
@@ -135,14 +135,12 @@ fn query_rows(
     params: &Map<String, Value>,
 ) -> Result<Value, (&'static str, String)> {
     let store = open_readonly_store(home)?;
-    let rows =
-        select_with_read_model(&store, sql, params, Now::Live, &view.principal).map_err(|err| {
-            match err {
-                SelectError::Params(message) => ("INVALID_QUERY", message),
-                SelectError::ReadModel(message) => ("QUERY_FAILED", message),
-                SelectError::Store(err) => ("QUERY_FAILED", err.to_string()),
-            }
-        })?;
+    let held = (&view.principal, &view.viewed);
+    let rows = select_in_view(&store, (sql, params), Now::Live, held).map_err(|err| match err {
+        SelectError::Params(message) => ("INVALID_QUERY", message),
+        SelectError::ReadModel(message) => ("QUERY_FAILED", message),
+        SelectError::Store(err) => ("QUERY_FAILED", err.to_string()),
+    })?;
     Ok(Value::Array(rows.into_iter().map(Value::Object).collect()))
 }
 
@@ -151,7 +149,7 @@ fn answer(
     view: &View,
     req: ReadRequest,
 ) -> Result<Value, (&'static str, String)> {
-    let scope = view.snapshot.scope();
+    let scope = view.viewed.snapshot.scope();
     Ok(match req {
         ReadRequest::Case { id } => case_id(&id)
             .and_then(|id| scope.case(&id))

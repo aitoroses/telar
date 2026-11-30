@@ -5,6 +5,7 @@ use super::installation::verified_installation_in;
 use super::js_transport::{HostBridges, JsTransport, installation_capabilities, piece_namespace};
 use super::network_bridge::GrantedJsNetworkBridge;
 use super::read_bridge::{GrantedReadBridge, View};
+use super::read_model::Viewed;
 use super::refusal::{cli_refusal, render_refusal};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -515,10 +516,11 @@ impl InstallationWorld {
         };
         let view = SeatId::new(seat).ok().map(|id| {
             let principal = Principal::Seat(id);
-            View {
+            let viewed = Viewed {
                 snapshot: engine.read_snapshot(&principal),
-                principal,
-            }
+                last_at: Some(engine.clock().now_utc_ms().as_i64()),
+            };
+            View { viewed, principal }
         });
         reader.set_view(view);
     }
