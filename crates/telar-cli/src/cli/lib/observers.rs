@@ -9,9 +9,7 @@ use telar_core::case::Refusal;
 use telar_core::protocol::{
     CheckObserveDecl, DataMap, ExactJson, InstallationSpec, data_map_to_value,
 };
-use telar_std::observe::{
-    ObserverAnswer, STD_OBSERVERS, is_std_observer, parse_observer_answer, resolve_observe_params,
-};
+use telar_std::observe::{ObserverAnswer, parse_observer_answer, resolve_observe_params};
 
 pub(super) fn validate_observers_with_installation(
     transport: &mut JsTransport,
@@ -22,7 +20,6 @@ pub(super) fn validate_observers_with_installation(
         .checks()
         .iter()
         .filter_map(|(id, decl)| decl.observe.as_ref().map(|o| (id.as_str().to_owned(), o)))
-        .filter(|(_, o)| !is_std_observer(o.observer.as_str()))
         .collect();
     if named.is_empty() {
         return Ok(());
@@ -31,18 +28,21 @@ pub(super) fn validate_observers_with_installation(
     for (check, observe) in named {
         let path = format!("checks.{check}.observe");
         if !declared.contains(observe.observer.as_str()) {
-            let ids: Vec<&str> = STD_OBSERVERS
-                .iter()
-                .copied()
-                .chain(declared.iter().map(String::as_str))
-                .collect();
-            return Err(cli_refusal(
-                "UNKNOWN_OBSERVER",
-                format!("{path}.observer: no observer {}", observe.observer.as_str()),
+            let ids: Vec<&str> = declared.iter().map(String::as_str).collect();
+            let fix = if ids.is_empty() {
+                String::from(
+                    "Add the observer (such as commandObserver, httpStatusObserver, or githubChecksObserver from telar/std) to defineInstallation({ observers }).",
+                )
+            } else {
                 format!(
                     "Use one of [{}], or add the observer to defineInstallation({{ observers }}).",
                     ids.join(", ")
-                ),
+                )
+            };
+            return Err(cli_refusal(
+                "UNKNOWN_OBSERVER",
+                format!("{path}.observer: no observer {}", observe.observer.as_str()),
+                fix,
             ));
         }
         if !observe.params.values().any(names_check_arg) {
