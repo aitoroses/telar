@@ -363,7 +363,7 @@ mod origin {
     };
     use telar_core::protocol::{
         CaseId, DataMap, ExactJson, InstallationSpec, MessageKindName, NamespacedName,
-        NonEmptyString, ProtocolName, RoleName, ValidatorRegistry, parse_exact_json,
+        NonEmptyString, ProtocolName, RoleBinding, RoleName, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{
@@ -572,7 +572,9 @@ mod origin {
         replay_from_store(&fixture_store(raw), &ValidatorRegistry::new()).unwrap();
         let seen = Seen::default();
         let mut w = World {
-            eng: reopen(fixture_store(raw), &seen).unwrap(),
+            eng: reopen(fixture_store(raw), &seen)
+                .unwrap()
+                .with_role_bindings(BTreeMap::from([(role("user"), RoleBinding::All)])),
             seen,
             case: CaseId::new("c-000001").unwrap(),
             sender: SeatId::new("s-000001").unwrap(),
