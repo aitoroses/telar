@@ -17,6 +17,10 @@ A typical PR's CI ran in 50 s on 2026-11-28 and in 258 s two days later. Nothing
 5. **The budget only goes down on its own.** A daily workflow lowers `budget` to `ceil(median × 1.1)` of the last 10 warm green PR runs when the median is under `budget × 0.85`. `target` moves only with the User.
 6. **`budget-ci` is the one recipe outside `just check`.** It reads a run that already ended, so it cannot be a step of a recipe the run itself executes. `scripts/just-recipes.sh` lets exactly that name join the allowed list.
 
+## Tradeoffs
+
+- The rerun class is a way around the gate. Re-running any one non-budget job of an over-budget run turns it into a rerun, which passes. merge-on-green's re-run of a flaky job does this by accident. What still catches a regression it hides is the numbers main's push runs print, and the ratchet's medians of warm runs, which a rerun never enters.
+
 ## Consequences
 
 - Every speed change lowers `budget` in its own PR, and the gate holds what it gained.
