@@ -48,8 +48,8 @@ check_budgeted() {
     fail "$name" "job budget: needs every other job and runs with if: always()"
   fi
   while IFS= read -r job; do
-    fail "$name" "job $job: add a step id: affected and a step named 'docs only', so a docs-only change skips it"
-  done < <(yq -r '.jobs | to_entries[] | select(.key != "budget") | select(([.value.steps[]? | select(.id == "affected")] | length == 0) or ([.value.steps[]? | select(.name == "docs only")] | length == 0)) | .key' "$file")
+    fail "$name" "job $job: builds Rust, so add a step id: affected and a step named 'docs only', so a docs-only change skips it"
+  done < <(yq -r '.jobs | to_entries[] | select(.key != "budget") | select([.value.steps[]? | select(((.uses // "") | test("^dtolnay/rust-toolchain@")) or ((.run // "") | test("\\b(cargo|rustup)\\b")))] | length > 0) | select(([.value.steps[]? | select(.id == "affected")] | length == 0) or ([.value.steps[]? | select(.name == "docs only")] | length == 0)) | .key' "$file")
   while IFS= read -r job; do
     fail "$name" "job $job: restores a cache, so add a step named 'cold cache' that runs when a cache-hit output is not 'true'"
   done < <(yq -r '.jobs | to_entries[] | select(.key != "budget") | select([.value.steps[]? | select((.uses // "") | test("^(actions/cache|Swatinem/rust-cache|jdx/mise-action)@"))] | length > 0) | select([.value.steps[]? | select(.name == "cold cache")] | length == 0) | .key' "$file")
