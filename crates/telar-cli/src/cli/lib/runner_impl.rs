@@ -1,4 +1,5 @@
 use super::config::{HostConfig, SeatingConfig, SeatingMode, parse_seating};
+use super::home::files_for_dir;
 use super::host_runner::{EndRequest, PollRequest, WakeRequest};
 use super::installation::verified_installation_in;
 use super::js_transport::{JsTransport, installation_capabilities};
@@ -7,7 +8,6 @@ use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Display;
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use telar_core::case::Refusal;
@@ -324,12 +324,14 @@ impl ProcessExecutor for HostProcess {
 fn create_granted_roots(config: &HostConfig, state_dir: &Path) -> Result<(), String> {
     for grants in config.spec.roster().grants.values() {
         for decl in &grants.files {
-            fs::create_dir_all(state_dir.join(&decl.root)).map_err(|e| {
-                format!(
-                    "HOME_ERROR: cannot create granted root {:?}: {e}",
-                    decl.root
-                )
-            })?;
+            files_for_dir(&state_dir.join(&decl.root))
+                .and_then(|root| root.ensure_root().map_err(|e| e.to_string()))
+                .map_err(|e| {
+                    format!(
+                        "HOME_ERROR: cannot create granted root {:?}: {e}",
+                        decl.root
+                    )
+                })?;
         }
     }
     Ok(())
