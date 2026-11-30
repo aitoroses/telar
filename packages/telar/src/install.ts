@@ -1,0 +1,216 @@
+import { compile, type Installation } from "./compile.js";
+import type { TelarSpecV1 } from "./types.js";
+
+type Rec = Readonly<Record<string, unknown>>;
+
+export interface AdmissionProblem {
+  readonly path: string;
+  readonly message: string;
+  readonly fix: string;
+}
+
+export interface InstallationConfigBase {
+  readonly name: string;
+}
+
+export interface DeclareFrame<Name extends string = string> {
+  readonly type: "declare";
+  readonly v: 1;
+  readonly name: Name;
+  readonly capabilities: readonly string[];
+  readonly opens: readonly string[];
+  readonly fills: readonly string[];
+  readonly wraps: readonly string[];
+}
+
+export type InstallationCallReply =
+  | { readonly type: "answer"; readonly id: string; readonly value: unknown }
+  | {
+      readonly type: "error";
+      readonly id: string;
+      readonly code: string;
+      readonly message: string;
+    };
+
+export class PluginCallError extends Error {
+  override readonly name: string = "PluginCallError";
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export interface DefineInstallationInput<
+  Name extends string = string,
+  InputConfig extends InstallationConfigBase = InstallationConfigBase,
+  OutputConfig extends InstallationConfigBase = InputConfig,
+> {
+  readonly name: Name;
+  readonly config?: (settings: InputConfig) => OutputConfig;
+  readonly spec: (config: OutputConfig) => Installation | TelarSpecV1;
+  readonly pack?: (config: OutputConfig, spec: TelarSpecV1) => readonly unknown[];
+  readonly admit?: (config: OutputConfig) => readonly AdmissionProblem[];
+  readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
+  readonly capabilities?: readonly string[];
+  readonly opens?: readonly string[];
+  readonly wraps?: readonly string[];
+}
+
+export type ConfiguredInstallation<OutputConfig extends InstallationConfigBase> = OutputConfig & {
+  readonly spec: TelarSpecV1;
+};
+
+export interface DefinedInstallation<
+  Name extends string = string,
+  InputConfig extends InstallationConfigBase = InstallationConfigBase,
+  OutputConfig extends InstallationConfigBase = InputConfig,
+> {
+  readonly name: Name;
+  readonly declare: DeclareFrame<Name>;
+  readonly config: (settings: InputConfig) => ConfiguredInstallation<OutputConfig>;
+  readonly call: (frame: unknown) => InstallationCallReply;
+}
+
+function isRec(value: unknown): value is Rec {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isConfigBase(value: unknown): value is InstallationConfigBase {
+  return isRec(value) && typeof value["name"] === "string";
+}
+
+function isCompiledSpec(value: unknown): value is TelarSpecV1 {
+  return isRec(value) && value["format"] === "telar.spec/1";
+}
+
+function existingCompiledSpec(value: object): TelarSpecV1 | undefined {
+  if (!("spec" in value)) return undefined;
+  return isCompiledSpec(value.spec) ? value.spec : undefined;
+}
+
+function compileSpecValue(value: Installation | TelarSpecV1): TelarSpecV1 {
+  return "kind" in value ? compile(value) : value;
+}
+
+function errorReply(id: string, code: string, message: string): InstallationCallReply {
+  const clean = message.trim();
+  return { type: "error", id, code, message: clean.length > 0 ? clean : code };
+}
+
+function readConfigArg(args: unknown, input: RuntimeInstallInput): InstallationConfigBase {
+  const raw: InstallationConfigBase =
+    isRec(args) && isConfigBase(args["config"]) ? args["config"] : { name: input.name };
+  if (input.config !== undefined && existingCompiledSpec(raw) === undefined) {
+    return input.config(raw);
+  }
+  return raw;
+}
+
+interface RuntimeInstallInput {
+  readonly name: string;
+  config?(settings: InstallationConfigBase): InstallationConfigBase;
+  spec(config: InstallationConfigBase): Installation | TelarSpecV1;
+  pack?(config: InstallationConfigBase, spec: TelarSpecV1): readonly unknown[];
+  admit?(config: InstallationConfigBase): readonly AdmissionProblem[];
+  readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
+  readonly capabilities?: readonly string[];
+  readonly opens?: readonly string[];
+  readonly wraps?: readonly string[];
+}
+
+export function defineInstallation<
+  const Name extends string,
+  InputConfig extends InstallationConfigBase,
+  OutputConfig extends InstallationConfigBase = InputConfig,
+>(
+  input: DefineInstallationInput<Name, InputConfig, OutputConfig> & {
+    readonly config: (settings: InputConfig) => OutputConfig;
+  },
+): DefinedInstallation<Name, InputConfig, OutputConfig>;
+export function defineInstallation<const Name extends string>(
+  input: Omit<
+    DefineInstallationInput<Name, InstallationConfigBase, InstallationConfigBase>,
+    "config"
+  >,
+): DefinedInstallation<Name, InstallationConfigBase, InstallationConfigBase>;
+export function defineInstallation(
+  input: RuntimeInstallInput,
+): DefinedInstallation<string, InstallationConfigBase, InstallationConfigBase> {
+  const fills = input.fills ?? {};
+  const declare: DeclareFrame = Object.freeze({
+    type: "declare",
+    v: 1,
+    name: input.name,
+    capabilities: Object.freeze([...(input.capabilities ?? [])]),
+    opens: Object.freeze([...(input.opens ?? [])]),
+    fills: Object.freeze(Object.keys(fills)),
+    wraps: Object.freeze([...(input.wraps ?? [])]),
+  });
+
+  const resolveCompiledSpec = (cfg: InstallationConfigBase): TelarSpecV1 => {
+    const existing = existingCompiledSpec(cfg);
+    if (existing !== undefined) return existing;
+    return compileSpecValue(input.spec(cfg));
+  };
+
+  const config = (
+    settings: InstallationConfigBase,
+  ): ConfiguredInstallation<InstallationConfigBase> => {
+    const normalized = input.config !== undefined ? input.config(settings) : settings;
+    const compiled = resolveCompiledSpec(normalized);
+    return { ...normalized, spec: compiled };
+  };
+
+  const call = (frame: unknown): InstallationCallReply => {
+    const id = isRec(frame) && typeof frame["id"] === "string" ? frame["id"] : "unknown";
+    if (!isRec(frame) || frame["type"] !== "call") {
+      const got = isRec(frame) ? frame["type"] : typeof frame;
+      return errorReply(id, "UNEXPECTED_FRAME", `Expected call frame, got ${String(got)}`);
+    }
+    if (frame["wrap"] === true) {
+      return errorReply(id, "UNSUPPORTED_WRAP", "wrap calls are not supported");
+    }
+    const point = frame["point"];
+    const args = frame["args"];
+    if (typeof point !== "string") {
+      return errorReply(id, "UNKNOWN_POINT", `Unsupported extension point ${String(point)}`);
+    }
+    try {
+      if (point === "install:admit") {
+        const cfg = readConfigArg(args, input);
+        const problems = input.admit !== undefined ? [...input.admit(cfg)] : [];
+        return { type: "answer", id, value: problems };
+      }
+      if (point === "install:spec") {
+        const cfg = readConfigArg(args, input);
+        return { type: "answer", id, value: resolveCompiledSpec(cfg) };
+      }
+      if (point === "install:pack") {
+        const cfg = readConfigArg(args, input);
+        const compiled = resolveCompiledSpec(cfg);
+        const scenarios = input.pack !== undefined ? [...input.pack(cfg, compiled)] : [];
+        return { type: "answer", id, value: scenarios };
+      }
+      const handler = fills[point];
+      if (handler !== undefined) {
+        return { type: "answer", id, value: handler(args) };
+      }
+      return errorReply(id, "UNKNOWN_POINT", `Unsupported extension point ${point}`);
+    } catch (err) {
+      if (err instanceof PluginCallError) {
+        return errorReply(id, err.code, err.message);
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      return errorReply(id, "HANDLER_ERROR", message);
+    }
+  };
+
+  return Object.freeze({
+    name: input.name,
+    declare,
+    config,
+    call,
+  });
+}

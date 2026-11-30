@@ -1,4 +1,15 @@
 export {
+  PluginCallError,
+  defineInstallation,
+  type AdmissionProblem,
+  type ConfiguredInstallation,
+  type DeclareFrame,
+  type DefineInstallationInput,
+  type DefinedInstallation,
+  type InstallationCallReply,
+  type InstallationConfigBase,
+} from "./install.js";
+export {
   SpecCompileError,
   compile,
   installation,

@@ -1,8 +1,8 @@
 use super::sdk::is_sdk_specifier;
 use oxc::allocator::Allocator;
 use oxc::ast::ast::{
-    Declaration, ImportDeclaration, ImportDeclarationSpecifier, ModuleExportName, Statement,
-    StringLiteral,
+    BindingPattern, Declaration, ImportDeclaration, ImportDeclarationSpecifier, ModuleExportName,
+    Statement, StringLiteral,
 };
 use oxc::parser::Parser;
 use oxc::span::SourceType;
@@ -146,7 +146,7 @@ fn declaration_binds_declare(decl: &Declaration<'_>) -> bool {
         Declaration::VariableDeclaration(vars) => vars
             .declarations
             .iter()
-            .any(|d| d.id.get_identifier_name().is_some_and(|n| n == "declare")),
+            .any(|d| binding_pattern_binds_declare(&d.id)),
         Declaration::FunctionDeclaration(func) => {
             func.id.as_ref().is_some_and(|id| id.name == "declare")
         }
@@ -160,5 +160,31 @@ fn declaration_binds_declare(decl: &Declaration<'_>) -> bool {
         | Declaration::TSNamespaceDeclaration(_)
         | Declaration::TSGlobalDeclaration(_)
         | Declaration::TSImportEqualsDeclaration(_) => false,
+    }
+}
+
+fn binding_pattern_binds_declare(pattern: &BindingPattern<'_>) -> bool {
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => id.name == "declare",
+        BindingPattern::ObjectPattern(obj) => {
+            obj.properties
+                .iter()
+                .any(|prop| binding_pattern_binds_declare(&prop.value))
+                || obj
+                    .rest
+                    .as_ref()
+                    .is_some_and(|rest| binding_pattern_binds_declare(&rest.argument))
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            arr.elements
+                .iter()
+                .flatten()
+                .any(binding_pattern_binds_declare)
+                || arr
+                    .rest
+                    .as_ref()
+                    .is_some_and(|rest| binding_pattern_binds_declare(&rest.argument))
+        }
+        BindingPattern::AssignmentPattern(assign) => binding_pattern_binds_declare(&assign.left),
     }
 }

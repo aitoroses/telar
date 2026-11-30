@@ -15,9 +15,9 @@ Save `installation.ts` with one protocol on `telar/spec` and one scenario on `te
 import { scenario } from "telar/scenario";
 import {
   answer,
-  compile,
   contract,
   defineClass,
+  defineInstallation,
   engine,
   fields,
   fromAnswer,
@@ -28,16 +28,6 @@ import {
   step,
   t,
 } from "telar/spec";
-
-interface DemoConfig {
-  readonly name: string;
-}
-
-interface CallFrame {
-  readonly id: string;
-  readonly point: string;
-  readonly args?: { readonly config?: DemoConfig };
-}
 
 const reviewer = role("reviewer", { view: "all" });
 const ops = defineClass("ops", { authorized: [reviewer] });
@@ -64,49 +54,24 @@ const request = protocol("request", {
   ],
 });
 
-function build(name: string) {
-  return installation({
-    name,
-    governedBy: ops,
-    roles: [reviewer],
-    classes: [ops],
-    root: request,
-    protocols: [request],
-    roster: { seating: {}, caps: {}, grants: {} },
-  });
-}
-
-export const demo = {
-  config(settings: DemoConfig) {
-    return { name: settings.name, spec: compile(build(settings.name)) };
-  },
-};
-
-export const declare = {
-  type: "declare",
-  v: 1,
+export const demo = defineInstallation({
   name: "demo",
-  capabilities: [],
-  opens: [],
-  fills: [],
-  wraps: [],
-};
-
-export function call(frame: CallFrame) {
-  const name = frame.args?.config?.name ?? "demo";
-  if (frame.point === "install:admit") {
-    return { type: "answer", id: frame.id, value: [] };
-  }
-  const inst = build(name);
-  if (frame.point === "install:spec") {
-    return { type: "answer", id: frame.id, value: compile(inst) };
-  }
-  if (frame.point === "install:pack") {
-    const ok = scenario({
+  spec: ({ name }) =>
+    installation({
+      name,
+      governedBy: ops,
+      roles: [reviewer],
+      classes: [ops],
+      root: request,
+      protocols: [request],
+      roster: { seating: {}, caps: {}, grants: {} },
+    }),
+  pack: (_cfg, spec) => [
+    scenario({
       id: "demo/request-decided",
       title: "reviewer decides a request",
       stories: ["story-1"],
-      spec: inst,
+      spec,
       world: { clockStart: "2026-01-01T00:00:00Z" },
     })
       .open("$r", { protocol: request, data: { title: "Ship v1" } })
@@ -121,11 +86,11 @@ export function call(frame: CallFrame) {
           },
         },
       )
-      .build();
-    return { type: "answer", id: frame.id, value: [ok] };
-  }
-  return { type: "error", id: frame.id, code: "UNKNOWN_POINT", message: frame.point };
-}
+      .build(),
+  ],
+});
+
+export const { declare, call } = demo;
 ```
 
 ### 2. Initialize the configuration
