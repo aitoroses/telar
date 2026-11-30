@@ -47,6 +47,15 @@ describe("telar/build", () => {
       ].join("\n"),
     );
     const code = await buildModule(path);
+    const manifest: unknown = JSON.parse(
+      await readFile(join(dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8"),
+    );
+    expect(manifest).toHaveProperty("name", "@aitoroses/telar");
+    const version =
+      typeof manifest === "object" && manifest !== null && "version" in manifest
+        ? String(manifest.version)
+        : "";
+    expect(code.split("\n")[0]).toBe(`// telar-sdk @aitoroses/telar@${version}`);
     expect(code).toMatch(/from\s*"telar\/spec"/);
     expect(code).toMatch(/from\s*"telar\/std"/);
     expect(code).not.toContain("helper");
