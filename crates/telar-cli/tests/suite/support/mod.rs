@@ -11,6 +11,11 @@ use std::path::{Path, PathBuf};
 use telar_scenario::fixture::{Applied, Stdio, apply, installation, write_trail};
 use telar_scratch::{Scratch, scratch};
 
+const EXPLORE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../telar-scenario/tests/fixtures/explore"
+);
+
 pub(super) struct Home {
     pub(super) root: Scratch,
     pub(super) config: PathBuf,
@@ -46,6 +51,19 @@ impl Home {
 
     pub(super) fn fixture(tag: &str) -> Self {
         Self::installed(tag, "fixture", &installation(&[]))
+    }
+
+    pub(super) fn checkable(tag: &str) -> Self {
+        let read = |file: &str| -> Value {
+            serde_json::from_str(&fs::read_to_string(format!("{EXPLORE}/{file}")).unwrap()).unwrap()
+        };
+        let mut scenario = read("clean.scenario.json");
+        scenario["spec"] = read("clean.spec.json");
+        Self::installed(tag, "fixture", &installation(&[scenario]))
+    }
+
+    pub(super) fn state_dir(&self) -> PathBuf {
+        self.root.join("xdg-state/telar").join(&self.name)
     }
 
     pub(super) fn share_dir(&self) -> PathBuf {

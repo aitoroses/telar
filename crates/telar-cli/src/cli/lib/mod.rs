@@ -3,6 +3,7 @@ mod build;
 mod config;
 mod config_imports;
 mod configuration;
+mod context;
 mod draft;
 mod effect_adapters;
 mod explore;
@@ -34,11 +35,13 @@ mod typescript;
 use self::adopt::{cmd_adopt, parse_adopt_args};
 use self::build::{BuildArgs, cmd_build, parse_build_args};
 use self::configuration::{cmd_check_config, cmd_init};
+use self::context::{Context, describe, use_instance};
 use self::draft::{SeatAnswerArgs, cmd_answer, parse_answer_args};
 use self::explore::{ExploreArgs, cmd_explore, parse_explore_args};
 use self::home::CliEnv;
 use self::host::{HostMode, cmd_host, parse_host_args};
 use self::query::cmd_query;
+use self::refusal::render_refusal;
 use self::replay::cmd_replay;
 use self::show::{ShowArgs, Verb, cmd_show, parse_show_args};
 use self::suite::cmd_test;
@@ -46,6 +49,7 @@ use core::slice;
 use std::env;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use telar_core::case::Refusal;
 use telar_core::protocol::ValidatorRegistry;
 use telar_core::world::{EvaluatorRegistry, GrantIssuer, PowerKind};
 use telar_powers::files::FilesPower;
@@ -66,14 +70,19 @@ pub(super) fn default_evaluators() -> EvaluatorRegistry {
     registry
 }
 
+const QUERY_USAGE: &str = "usage: telar query <name> [<arg>...]";
+
 const HELP: &str = "usage: telar <verb>
 
   init <installation>   write telar.config.ts, telar.lock and tsconfig.json
+  use <instance>        make an instance the active one
+  context               print the instance and seat this directory resolves to, and by which rule
   check                 check telar.config.ts against its installation
   adopt                 show the installation's version change and adopt it
   host [--once]         run the installation
-  show                  the seat's debts, cases and messages, or the host view with no TELAR_SEAT
-  show <query> [args]   run a query the installation declares (std ships cases, case-story <id>)
+  status                the host view: awaited checks, seats and unseated debts
+  query <name> [args]   run a query the installation declares (std ships cases, case-story <id>)
+  show                  the seat's debts, cases and messages
   read <message>        print a message and record the read
   answer <case> [file]  print the draft, or check and submit the file (--dry-run only checks)
   build <mod> <types>   pack and verify the installation into <name>.telar.json ([--out <dir>])
@@ -86,14 +95,20 @@ enum Command {
     Help,
     Version,
     Init(String),
-    CheckConfig,
-    Adopt,
+    Use(String),
     Build(BuildArgs),
-    Test,
+    Context,
     Replay,
-    Explore(ExploreArgs),
     Answer(SeatAnswerArgs),
     Show(ShowArgs),
+    InConfig(ConfigVerb),
+}
+
+enum ConfigVerb {
+    Check,
+    Adopt,
+    Test,
+    Explore(ExploreArgs),
     Query(String, Vec<String>),
     Host(HostMode),
 }
@@ -115,24 +130,90 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
             writeln!(streams.out, "telar {}", env!("CARGO_PKG_VERSION"))?;
             Ok(ExitCode::SUCCESS)
         }
-        Ok(Command::Init(source)) => cmd_init(&source, &mut streams),
-        Ok(Command::CheckConfig) => cmd_check_config(&mut streams),
-        Ok(Command::Adopt) => cmd_adopt(&cli_env, &mut streams),
+        Ok(Command::Init(source)) => {
+            let Some(cwd) = cli_env.cwd.as_deref() else {
+                writeln!(streams.err, "error: cannot read the working directory")?;
+                return Ok(ExitCode::from(1));
+            };
+            cmd_init(&source, cwd, &mut streams)
+        }
         Ok(Command::Build(build_args)) => cmd_build(&build_args, &mut streams),
-        Ok(Command::Test) => cmd_test(&mut streams),
-        Ok(Command::Replay) => cmd_replay(&cli_env, &mut streams),
-        Ok(Command::Explore(explore_args)) => cmd_explore(&explore_args, &mut streams),
+        Ok(Command::Use(instance)) => print_line(use_instance(&instance, &cli_env), &mut streams),
+        Ok(Command::Context) => print_line(describe(&cli_env), &mut streams),
         Ok(Command::Answer(answer_cmd)) => cmd_answer(&answer_cmd, &cli_env, &mut streams),
         Ok(Command::Show(show_args)) => cmd_show(&show_args, &cli_env, &mut streams),
-        Ok(Command::Query(name, query_args)) => {
-            cmd_query(&name, &query_args, &cli_env, &mut streams)
-        }
-        Ok(Command::Host(mode)) => cmd_host(mode, &cli_env, &mut streams),
+        Ok(Command::Replay) => cmd_replay(&cli_env, &mut streams),
+        Ok(Command::InConfig(verb)) => in_config_dir(verb, &cli_env, &mut streams),
         Err(msg) => {
             writeln!(streams.err, "error: {msg}")?;
             let explore = args.first().is_some_and(|verb| verb == "explore");
             Ok(ExitCode::from(if explore { 2 } else { 1 }))
         }
+    }
+}
+
+fn in_config_dir<O: Write, E: Write>(
+    verb: ConfigVerb,
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let resolved = Context::resolve(cli_env).and_then(|context| {
+        context
+            .require_config_dir(cli_env)
+            .map(|dir| (context, dir))
+    });
+    let (context, dir) = match resolved {
+        Ok(resolved) => resolved,
+        Err(refusal) => return print_line(Err(refusal), streams),
+    };
+    match verb {
+        ConfigVerb::Check => cmd_check_config(&dir, streams),
+        ConfigVerb::Adopt => cmd_adopt(&context, &dir, cli_env, streams),
+        ConfigVerb::Test => cmd_test(&dir, streams),
+        ConfigVerb::Explore(explore_args) => cmd_explore(&dir, &explore_args, streams),
+        ConfigVerb::Query(name, query_args) => {
+            cmd_query(&name, &query_args, (&context, &dir), cli_env, streams)
+        }
+        ConfigVerb::Host(mode) => cmd_host(mode, &dir, cli_env, streams),
+    }
+}
+
+fn print_line<O: Write, E: Write>(
+    result: Result<String, Refusal>,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    match result {
+        Ok(line) => {
+            writeln!(streams.out, "{line}")?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(refusal) => {
+            writeln!(streams.err, "{}", render_refusal(&refusal))?;
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
+fn parse_context_args(args: &[String]) -> Result<Command, String> {
+    match args {
+        [verb, instance] if verb == "use" => Ok(Command::Use(instance.clone())),
+        [verb] if verb == "context" => Ok(Command::Context),
+        [verb, ..] if verb == "context" => Err(String::from("usage: telar context")),
+        _ => Err(String::from("usage: telar use <instance>")),
+    }
+}
+
+fn parse_query_args(rest: &[String]) -> Result<Command, String> {
+    match rest {
+        [name, query_args @ ..]
+            if !name.starts_with('-') && !query_args.iter().any(|arg| arg.starts_with('-')) =>
+        {
+            Ok(Command::InConfig(ConfigVerb::Query(
+                name.to_owned(),
+                query_args.to_vec(),
+            )))
+        }
+        _ => Err(String::from(QUERY_USAGE)),
     }
 }
 
@@ -148,39 +229,35 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     match (first, second) {
         (Some("init"), Some(source)) if args.len() == 2 => Ok(Command::Init(source.to_owned())),
         (Some("init"), _) => Err(String::from("usage: telar init <installation>")),
-        (Some("adopt"), _) => {
-            parse_adopt_args(args.get(1..).unwrap_or_default()).map(|()| Command::Adopt)
-        }
-        (Some("check"), None) => Ok(Command::CheckConfig),
+        (Some("use" | "context"), _) => parse_context_args(args),
         (Some("build"), _) => {
             parse_build_args(args.get(1..).unwrap_or_default()).map(Command::Build)
         }
-        (Some("test"), None) => Ok(Command::Test),
+        (Some("adopt"), _) => parse_adopt_args(args.get(1..).unwrap_or_default())
+            .map(|()| Command::InConfig(ConfigVerb::Adopt)),
+        (Some("check"), None) => Ok(Command::InConfig(ConfigVerb::Check)),
+        (Some("test"), None) => Ok(Command::InConfig(ConfigVerb::Test)),
         (Some("test"), _) => Err(String::from("usage: telar test")),
         (Some("check"), _) => Err(String::from("usage: telar check")),
         (Some("replay"), None) => Ok(Command::Replay),
         (Some("replay"), _) => Err(String::from("usage: telar replay")),
-        (Some("explore"), _) => {
-            parse_explore_args(args.get(1..).unwrap_or_default()).map(Command::Explore)
-        }
+        (Some("explore"), _) => parse_explore_args(args.get(1..).unwrap_or_default())
+            .map(|explore| Command::InConfig(ConfigVerb::Explore(explore))),
         (Some("answer"), _) => {
             parse_answer_args(args.get(1..).unwrap_or_default()).map(Command::Answer)
         }
-        (Some("show"), Some(name)) if !name.starts_with('-') => {
-            let query_args = args.get(2..).unwrap_or_default();
-            if query_args.iter().any(|arg| arg.starts_with('-')) {
-                Err(String::from("usage: telar show [<query> [<arg>...]]"))
-            } else {
-                Ok(Command::Query(name.to_owned(), query_args.to_vec()))
-            }
-        }
+        (Some("query"), _) => parse_query_args(args.get(1..).unwrap_or_default()),
         (Some("show"), _) => {
             parse_show_args(args.get(1..).unwrap_or_default(), Verb::Show).map(Command::Show)
+        }
+        (Some("status"), _) => {
+            parse_show_args(args.get(1..).unwrap_or_default(), Verb::Status).map(Command::Show)
         }
         (Some("read"), _) => {
             parse_show_args(args.get(1..).unwrap_or_default(), Verb::Read).map(Command::Show)
         }
-        (Some("host"), _) => parse_host_args(args.get(1..).unwrap_or_default()).map(Command::Host),
+        (Some("host"), _) => parse_host_args(args.get(1..).unwrap_or_default())
+            .map(|mode| Command::InConfig(ConfigVerb::Host(mode))),
         _ => Err(String::from(HELP)),
     }
 }
