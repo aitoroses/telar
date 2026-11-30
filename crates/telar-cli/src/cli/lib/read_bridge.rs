@@ -10,6 +10,7 @@ use telar_core::case::{Refusal, SeatDoc, SeatFilter};
 use telar_core::protocol::{CaseId, RoleName, RosterSpec};
 use telar_core::seat::Principal;
 use telar_js::JsReadBridge;
+use telar_std::host::GrantedBridge;
 use telar_store::sqlite::SelectError;
 
 #[derive(Deserialize)]
@@ -48,6 +49,18 @@ pub(super) struct GrantedReadBridge {
     last_refusal: Mutex<Option<Refusal>>,
 }
 
+impl GrantedBridge for GrantedReadBridge {
+    fn call_as(&self, grantee: Option<String>) {
+        if let Ok(mut guard) = self.grantee.lock() {
+            *guard = grantee;
+        }
+    }
+
+    fn take_refusal(&self) -> Option<Refusal> {
+        self.last_refusal.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
 impl GrantedReadBridge {
     pub(super) const fn new(roster: RosterSpec, home: InstallationHome) -> Self {
         Self {
@@ -59,20 +72,10 @@ impl GrantedReadBridge {
         }
     }
 
-    pub(super) fn call_as(&self, grantee: Option<String>) {
-        if let Ok(mut guard) = self.grantee.lock() {
-            *guard = grantee;
-        }
-    }
-
     pub(super) fn set_view(&self, view: Option<View>) {
         if let Ok(mut guard) = self.view.lock() {
             *guard = view;
         }
-    }
-
-    pub(super) fn take_refusal(&self) -> Option<Refusal> {
-        self.last_refusal.lock().ok().and_then(|mut g| g.take())
     }
 
     fn granted(&self) -> Result<(), String> {
