@@ -102,7 +102,11 @@ pub(super) fn verified_installation_in(
 pub(super) fn evaluate_locked_config() -> Result<EvaluatedConfig, Refusal> {
     let cwd = env::current_dir()
         .map_err(|err| installation_error(format!("failed to resolve working directory: {err}")))?;
-    let files = files_for_dir(&cwd).map_err(installation_error)?;
+    evaluate_locked_config_in(&cwd)
+}
+
+pub(super) fn evaluate_locked_config_in(dir: &Path) -> Result<EvaluatedConfig, Refusal> {
+    let files = files_for_dir(dir).map_err(installation_error)?;
     let config = match files.read_to_string(CONFIG) {
         Ok(config) => config,
         Err(FilesError::NotFound { .. }) => {
@@ -115,7 +119,7 @@ pub(super) fn evaluate_locked_config() -> Result<EvaluatedConfig, Refusal> {
         Err(err) => return Err(installation_error(format!("{CONFIG}: {err}"))),
     };
     let lock = read_lock(&files)?;
-    let loaded = load_locked_modules(&cwd, &config, &lock)?;
+    let loaded = load_locked_modules(dir, &config, &lock)?;
     let compiled = strip_types(CONFIG, &config).map_err(installation_error)?;
     let mut sources = vec![ModuleSource {
         path: CONFIG.to_owned(),

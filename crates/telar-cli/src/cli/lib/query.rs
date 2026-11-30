@@ -1,6 +1,6 @@
 use super::Streams;
-use super::config::load_installation_name_from_cwd;
 use super::configuration::{installation_call_with, refuse};
+use super::context::Context;
 use super::home::{CliEnv, InstallationHome};
 use super::installation::verified_installation;
 use super::js_transport::JsTransport;
@@ -32,10 +32,11 @@ enum Resolved {
 pub(super) fn cmd_query<O: Write, E: Write>(
     name: &str,
     args: &[String],
+    context: &Context,
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    if cli_env.telar_seat.is_some() {
+    if context.seat().is_some() {
         return refuse(
             streams.err,
             "QUERY_NEEDS_HOST",
@@ -43,7 +44,7 @@ pub(super) fn cmd_query<O: Write, E: Write>(
             "Run telar show <query> without TELAR_SEAT.",
         );
     }
-    match run_query(name, args, cli_env) {
+    match run_query(name, args, context, cli_env) {
         Ok(rows) => {
             writeln!(streams.out, "{}", json!({ "query": name, "rows": rows }))?;
             Ok(ExitCode::SUCCESS)
@@ -70,10 +71,13 @@ fn failure((code, message): QueryFailure) -> Refusal {
     cli_refusal(code, message, fix_for(code))
 }
 
-fn run_query(name: &str, args: &[String], cli_env: &CliEnv) -> Result<Value, Refusal> {
-    let failed = |message: String| failure(("QUERY_FAILED", message));
-    let installation = load_installation_name_from_cwd().map_err(failed)?;
-    let home = InstallationHome::resolve(&installation, cli_env).map_err(failed)?;
+fn run_query(
+    name: &str,
+    args: &[String],
+    context: &Context,
+    cli_env: &CliEnv,
+) -> Result<Value, Refusal> {
+    let home = context.home(cli_env)?;
     if let Some(result) = try_run_std_query(name, args, &home) {
         return result.map_err(failure);
     }

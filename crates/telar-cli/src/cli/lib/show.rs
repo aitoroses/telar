@@ -1,5 +1,5 @@
 use super::Streams;
-use super::config::load_installation_name_from_cwd;
+use super::context::Context;
 use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, open_seat_trail, open_trail_from,
 };
@@ -12,7 +12,8 @@ use std::io::{self, Write};
 use telar_core::case::{
     BriefCaseGuide, BriefCaseSummary, BriefCondition, BriefDebt, BriefFileRef, BriefGuideSet,
     BriefParentOrder, BriefStep, BriefYou, CaseDoc, CasePhase, CaseSnapshot, DebtReason,
-    DebtSubject, Engine, OpenDebt, ReceiptKind, SeatBrief, SeatDelivery, SeatDoc, SeatMessage,
+    DebtSubject, Engine, OpenDebt, ReceiptKind, Refusal, SeatBrief, SeatDelivery, SeatDoc,
+    SeatMessage,
 };
 use telar_core::protocol::{BriefPiece, CaseId, FactId, LabelValue, data_map_to_value};
 use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase};
@@ -92,20 +93,18 @@ struct ResolvedShow {
 }
 
 fn resolve_show_context(cli_env: &CliEnv) -> Result<ResolvedShow, String> {
-    if let Some(addr) = cli_env.seat_address()? {
-        let home = InstallationHome::resolve(&addr.installation, cli_env)?;
-        let seat = SeatId::new(&addr.seat).map_err(|e| format!("INVALID_SEAT: {e}"))?;
-        return Ok(ResolvedShow {
-            trail: home.trail_path_str()?,
-            seat: Some(seat),
-            home,
-        });
-    }
-    let name = load_installation_name_from_cwd()?;
-    let home = InstallationHome::resolve(&name, cli_env)?;
+    let rendered = |refusal: Refusal| render_refusal(&refusal);
+    let context = Context::resolve(cli_env).map_err(rendered)?;
+    let home = context.home(cli_env).map_err(rendered)?;
+    let seat = if let Some(address) = context.seat() {
+        Some(SeatId::new(&address.seat).map_err(|e| format!("INVALID_SEAT: {e}"))?)
+    } else {
+        context.enter_config_dir(cli_env).map_err(rendered)?;
+        None
+    };
     Ok(ResolvedShow {
         trail: home.trail_path_str()?,
-        seat: None,
+        seat,
         home,
     })
 }

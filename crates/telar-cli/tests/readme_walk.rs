@@ -385,6 +385,8 @@ mod tests {
             verbs,
             vec![
                 "init",
+                "use",
+                "context",
                 "check",
                 "adopt",
                 "host",
