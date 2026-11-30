@@ -128,7 +128,7 @@ impl ProcessPower {
                     allowed_execs,
                 })
             }
-            PowerKind::Files { .. } | PowerKind::Network | PowerKind::Clock => {
+            PowerKind::Files { .. } | PowerKind::Network { .. } | PowerKind::Clock => {
                 Err(GrantError::WrongPower {
                     expected: PowerKind::Process {
                         allowed_execs: Vec::new(),

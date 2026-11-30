@@ -1006,6 +1006,62 @@
         }
       }
     },
+    "processGrantDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["executable"],
+      "properties": {
+        "executable": { "type": "string", "minLength": 1 },
+        "args": { "type": "array", "items": { "type": "string" } },
+        "argsPrefix": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "filesGrantDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["root"],
+      "properties": {
+        "root": { "type": "string", "minLength": 1 }
+      }
+    },
+    "networkGrantDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["authority"],
+      "properties": {
+        "scheme": { "enum": ["http", "https"] },
+        "authority": { "type": "string", "minLength": 1 },
+        "methods": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"] }
+        },
+        "pathPrefixes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "gitGrantDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repos": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "pushBranches": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+      }
+    },
+    "granteeGrantsDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "process": { "type": "array", "items": { "$ref": "#/$defs/processGrantDecl" } },
+        "files": { "type": "array", "items": { "$ref": "#/$defs/filesGrantDecl" } },
+        "network": { "type": "array", "items": { "$ref": "#/$defs/networkGrantDecl" } },
+        "clock": { "type": "boolean" },
+        "git": { "$ref": "#/$defs/gitGrantDecl" }
+      }
+    },
     "rosterDecl": {
       "type": "object",
       "additionalProperties": false,
@@ -1030,7 +1086,8 @@
         },
         "grants": {
           "type": "object",
-          "additionalProperties": true
+          "propertyNames": { "$ref": "#/$defs/namespacedOrId" },
+          "additionalProperties": { "$ref": "#/$defs/granteeGrantsDecl" }
         }
       }
     }

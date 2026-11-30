@@ -1,0 +1,348 @@
+use super::ids::CaseId;
+use super::spec::{SpecProblem, SpecProblemKind};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessGrantDecl {
+    pub executable: String,
+    pub args: Vec<String>,
+    pub prefix: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesGrantDecl {
+    pub root: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkGrantDecl {
+    pub scheme: String,
+    pub authority: String,
+    pub methods: Vec<String>,
+    pub path_prefixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GitGrantDecl {
+    pub repos: Vec<String>,
+    pub push_branches: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GranteeGrants {
+    pub process: Vec<ProcessGrantDecl>,
+    pub files: Vec<FilesGrantDecl>,
+    pub network: Vec<NetworkGrantDecl>,
+    pub clock: bool,
+    pub git: Option<GitGrantDecl>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct RawProcessGrant {
+    executable: String,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    args_prefix: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct RawFilesGrant {
+    root: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct RawNetworkGrant {
+    #[serde(default)]
+    scheme: Option<String>,
+    authority: String,
+    #[serde(default)]
+    methods: Option<Vec<String>>,
+    #[serde(default)]
+    path_prefixes: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct RawGitGrant {
+    #[serde(default)]
+    repos: Vec<String>,
+    #[serde(default)]
+    push_branches: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct RawGranteeGrants {
+    #[serde(default)]
+    process: Vec<RawProcessGrant>,
+    #[serde(default)]
+    files: Vec<RawFilesGrant>,
+    #[serde(default)]
+    network: Vec<RawNetworkGrant>,
+    #[serde(default)]
+    clock: bool,
+    #[serde(default)]
+    git: Option<RawGitGrant>,
+}
+
+pub(super) type AdmittedGrants = Result<BTreeMap<String, GranteeGrants>, Vec<SpecProblem>>;
+
+pub(super) fn convert_roster_grants(raw: BTreeMap<String, RawGranteeGrants>) -> AdmittedGrants {
+    let mut out = BTreeMap::new();
+    let mut problems = Vec::new();
+    for (grantee, decl) in raw {
+        let base = format!("roster.grants.{grantee}");
+        if !is_grantee_id(&grantee) {
+            problems.push(schema_err(&base, format!("invalid grantee id {grantee:?}")));
+            continue;
+        }
+        let converted = convert_grantee(&base, decl, &mut problems);
+        out.insert(grantee, converted);
+    }
+    if problems.is_empty() {
+        Ok(out)
+    } else {
+        Err(problems)
+    }
+}
+
+fn convert_grantee(
+    base: &str,
+    raw: RawGranteeGrants,
+    problems: &mut Vec<SpecProblem>,
+) -> GranteeGrants {
+    let process = convert_process_grants(base, raw.process, problems);
+    let files = convert_files_grants(base, raw.files, problems);
+    let network = convert_network_grants(base, raw.network, problems);
+    let git = raw.git.map(|g| convert_git_grant(base, g, problems));
+    GranteeGrants {
+        process,
+        files,
+        network,
+        clock: raw.clock,
+        git,
+    }
+}
+
+fn convert_process_grants(
+    base: &str,
+    raw: Vec<RawProcessGrant>,
+    problems: &mut Vec<SpecProblem>,
+) -> Vec<ProcessGrantDecl> {
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, item) in raw.into_iter().enumerate() {
+        let path = format!("{base}.process[{idx}]");
+        if !CaseId::is_valid_non_empty(&item.executable) {
+            problems.push(schema_err(
+                &format!("{path}.executable"),
+                "executable must be non-empty trimmed text without control characters",
+            ));
+        }
+        if item.args.is_some() && item.args_prefix.is_some() {
+            problems.push(schema_err(
+                &path,
+                "process grant cannot specify both args and argsPrefix",
+            ));
+        }
+        let (args, prefix) = match (item.args, item.args_prefix) {
+            (_, Some(pfx)) => (pfx, true),
+            (Some(exact), None) => (exact, false),
+            (None, None) => (Vec::new(), false),
+        };
+        out.push(ProcessGrantDecl {
+            executable: item.executable,
+            args,
+            prefix,
+        });
+    }
+    out
+}
+
+fn convert_files_grants(
+    base: &str,
+    raw: Vec<RawFilesGrant>,
+    problems: &mut Vec<SpecProblem>,
+) -> Vec<FilesGrantDecl> {
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, item) in raw.into_iter().enumerate() {
+        let path = format!("{base}.files[{idx}].root");
+        if !CaseId::is_valid_non_empty(&item.root) || has_parent_segment(&item.root) {
+            problems.push(schema_err(
+                &path,
+                "files grant root must be non-empty trimmed text without '..' segments",
+            ));
+        }
+        out.push(FilesGrantDecl { root: item.root });
+    }
+    out
+}
+
+fn convert_network_grants(
+    base: &str,
+    raw: Vec<RawNetworkGrant>,
+    problems: &mut Vec<SpecProblem>,
+) -> Vec<NetworkGrantDecl> {
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, item) in raw.into_iter().enumerate() {
+        let path = format!("{base}.network[{idx}]");
+        let scheme = item.scheme.unwrap_or_else(|| String::from("https"));
+        if !matches!(scheme.as_str(), "http" | "https") {
+            problems.push(schema_err(
+                &format!("{path}.scheme"),
+                format!("unsupported network scheme {scheme:?}"),
+            ));
+        }
+        if !is_valid_authority(&item.authority) {
+            problems.push(schema_err(
+                &format!("{path}.authority"),
+                format!("invalid network authority {:?}", item.authority),
+            ));
+        }
+        let methods = item.methods.unwrap_or_else(|| vec![String::from("GET")]);
+        validate_methods(&path, &methods, problems);
+        let prefixes = item
+            .path_prefixes
+            .unwrap_or_else(|| vec![String::from("/")]);
+        validate_prefixes(&path, &prefixes, problems);
+        out.push(NetworkGrantDecl {
+            scheme,
+            authority: item.authority.to_ascii_lowercase(),
+            methods,
+            path_prefixes: prefixes,
+        });
+    }
+    out
+}
+
+fn validate_methods(path: &str, methods: &[String], problems: &mut Vec<SpecProblem>) {
+    if methods.is_empty() {
+        problems.push(schema_err(
+            &format!("{path}.methods"),
+            "network grant requires at least one HTTP method",
+        ));
+        return;
+    }
+    for (i, m) in methods.iter().enumerate() {
+        if !matches!(
+            m.as_str(),
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"
+        ) {
+            problems.push(schema_err(
+                &format!("{path}.methods[{i}]"),
+                format!("unsupported HTTP method {m:?}"),
+            ));
+        }
+    }
+}
+
+fn validate_prefixes(path: &str, prefixes: &[String], problems: &mut Vec<SpecProblem>) {
+    if prefixes.is_empty() {
+        problems.push(schema_err(
+            &format!("{path}.pathPrefixes"),
+            "network grant requires at least one path prefix",
+        ));
+        return;
+    }
+    for (i, p) in prefixes.iter().enumerate() {
+        if !is_valid_path_prefix(p) {
+            problems.push(schema_err(
+                &format!("{path}.pathPrefixes[{i}]"),
+                format!("invalid path prefix {p:?}"),
+            ));
+        }
+    }
+}
+
+fn convert_git_grant(
+    base: &str,
+    raw: RawGitGrant,
+    problems: &mut Vec<SpecProblem>,
+) -> GitGrantDecl {
+    for (i, repo) in raw.repos.iter().enumerate() {
+        if !is_clean_token(repo) {
+            problems.push(schema_err(
+                &format!("{base}.git.repos[{i}]"),
+                format!("invalid git repo {repo:?}"),
+            ));
+        }
+    }
+    for (i, branch) in raw.push_branches.iter().enumerate() {
+        if !is_clean_token(branch) || branch.starts_with('-') || branch.starts_with('+') {
+            problems.push(schema_err(
+                &format!("{base}.git.pushBranches[{i}]"),
+                format!("invalid git branch {branch:?}"),
+            ));
+        }
+    }
+    GitGrantDecl {
+        repos: raw.repos,
+        push_branches: raw.push_branches,
+    }
+}
+
+fn is_grantee_id(raw: &str) -> bool {
+    let Some(first) = raw.as_bytes().first() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && raw.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
+}
+
+fn is_clean_token(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn has_parent_segment(path: &str) -> bool {
+    path.split('/').any(|seg| seg == "..")
+}
+
+fn is_valid_authority(raw: &str) -> bool {
+    if raw.is_empty() || raw.trim() != raw {
+        return false;
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
+    {
+        return false;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty() {
+            return false;
+        }
+        return after.is_empty() || after.strip_prefix(':').is_some_and(is_valid_port);
+    }
+    if let Some((name, port)) = raw.rsplit_once(':') {
+        !name.is_empty() && !name.contains(':') && is_valid_port(port)
+    } else {
+        true
+    }
+}
+
+fn is_valid_port(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.bytes().all(|b| b.is_ascii_digit())
+        && raw.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_valid_path_prefix(raw: &str) -> bool {
+    raw.starts_with('/')
+        && !raw.contains('?')
+        && !raw.contains('#')
+        && raw.bytes().all(|b| b.is_ascii_graphic())
+        && !raw.split('/').any(|seg| seg == ".." || seg == ".")
+}
+
+fn schema_err(path: &str, msg: impl Into<String>) -> SpecProblem {
+    SpecProblem::new(path, msg, SpecProblemKind::SchemaViolation)
+}

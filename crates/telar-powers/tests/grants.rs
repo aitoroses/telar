@@ -19,15 +19,18 @@ mod tests {
         let process_kind = PowerKind::Process {
             allowed_execs: Vec::new(),
         };
+        let network_kind = PowerKind::Network {
+            allowed_origins: Vec::new(),
+        };
         let issuer = GrantIssuer::new(vec![
             PowerKind::Clock,
             files_kind.clone(),
-            PowerKind::Network,
+            network_kind.clone(),
             process_kind.clone(),
         ]);
         let clock = issuer.issue(PowerKind::Clock).unwrap();
         let files = issuer.issue(files_kind).unwrap();
-        let network = issuer.issue(PowerKind::Network).unwrap();
+        let network = issuer.issue(network_kind).unwrap();
         let process = issuer.issue(process_kind.clone()).unwrap();
 
         assert_eq!(
@@ -71,13 +74,17 @@ mod tests {
                 expected: PowerKind::Files {
                     root: String::new(),
                 },
-                actual: PowerKind::Network,
+                actual: PowerKind::Network {
+                    allowed_origins: Vec::new(),
+                },
             }
         );
         assert_eq!(
             NetworkPower::from_grant(clock).unwrap_err(),
             GrantError::WrongPower {
-                expected: PowerKind::Network,
+                expected: PowerKind::Network {
+                    allowed_origins: Vec::new(),
+                },
                 actual: PowerKind::Clock,
             }
         );

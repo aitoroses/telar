@@ -5,6 +5,7 @@ mod admit_guides;
 mod admit_verify;
 mod admit_wire;
 mod computed;
+mod grants;
 mod ids;
 mod instructions;
 mod jcs;
@@ -17,6 +18,9 @@ mod template;
 pub use self::admit::spec_schema_value;
 pub use self::computed::{
     CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel,
+};
+pub use self::grants::{
+    FilesGrantDecl, GitGrantDecl, GranteeGrants, NetworkGrantDecl, ProcessGrantDecl,
 };
 pub use self::ids::{
     ActionId, Attempt, BoundName, CaseId, CasesHash, CheckId, ClassName, FactId, FieldName,
