@@ -65,6 +65,24 @@ fn dependencies(root: &Path, names: &[String], out: &mut impl Write) -> io::Resu
     Ok(breaks.len())
 }
 
+fn cycles(root: &Path, names: &[String], out: &mut impl Write) -> io::Result<usize> {
+    let mut sources = Vec::new();
+    for name in names.iter().filter(|name| {
+        name.starts_with("crates/")
+            && Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+    }) {
+        sources.push((name.clone(), fs::read_to_string(root.join(name))?));
+    }
+    let members = telar_source_check::import_cycles(&sources);
+    for line in &members {
+        writeln!(out, "{line}")?;
+    }
+    writeln!(out, "import cycles: {}", members.len())?;
+    Ok(members.len())
+}
+
 fn check(root: &Path, out: &mut impl Write) -> io::Result<usize> {
     let names = tracked(root)?;
     let files: Vec<PathBuf> = names
@@ -106,6 +124,7 @@ fn check(root: &Path, out: &mut impl Write) -> io::Result<usize> {
     writeln!(out, "temp dirs: {strays}")?;
     Ok(total
         .saturating_add(strays)
+        .saturating_add(cycles(root, &names, out)?)
         .saturating_add(dependencies(root, &names, out)?))
 }
 

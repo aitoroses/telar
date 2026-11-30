@@ -1,6 +1,10 @@
 use ra_ap_rustc_lexer::{FrontmatterAllowed, TokenKind, strip_shebang, tokenize};
 use serde_json::Value;
 
+mod cycles;
+
+pub use cycles::{A4, import_cycles};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Comment {
     pub line: usize,
