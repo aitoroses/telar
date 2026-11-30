@@ -1,0 +1,239 @@
+// Catalog 06. A factory of factories (ADR 0005).
+// Demands: the spec as data; an installation as another's world.
+// Roles: the user, who orders a founding; a founder, who writes the spec of an installation.
+// Work: a founding. The founder sends a spec as telar.spec/1 JSON, the world says whether it is sound, installs it and sees it run.
+// World: telar itself. `telar.spec-sound` admits the spec, `telar.ran` says the founded installation has run a case.
+// Trail: the factory's trail holds the founded spec as case data; the founded installation keeps a trail of its own.
+// Human interface: the user opens a founding and closes the factory; the founded installation has humans of its own.
+// Measures: spend per founding, and the founded installation's own measures.
+// Gaps: gaps/install-action.ts (a scenario cannot run the action that installs the spec), gaps/spec-sound-evaluator.ts (telar has no evaluator that admits a spec carried in a case's data).
+import { scenario } from "telar/scenario";
+import {
+  answer,
+  authorize,
+  check,
+  childrenEnded,
+  compile,
+  contract,
+  defineClass,
+  defineInstallation,
+  engine,
+  fields,
+  fromAnswer,
+  installation,
+  protocol,
+  role,
+  set,
+  step,
+  t,
+  type TelarSpecV1,
+} from "telar/spec";
+
+const nonEmpty = t.string({ nonEmpty: true });
+
+// The installation a founder writes: a release gated on its user's yes, the smallest of catalog 04.
+const releaseSpec = (): TelarSpecV1 => {
+  const owner = role("user", { view: "all" });
+  const ownersYes = defineClass("users-yes", { authorized: [owner], admitsImpossible: true });
+  const release = protocol("release", {
+    states: ["green", "published"],
+    start: "green",
+    final: ["published"],
+    data: fields({ version: nonEmpty }),
+    steps: [
+      step("publish", {
+        from: "green",
+        to: "published",
+        needs: [answer(owner, contract("publish", t.union({ Publish: {} }))), authorize(ownersYes)],
+      }),
+    ],
+  });
+  return compile(
+    installation({
+      name: "releases",
+      governedBy: ownersYes,
+      roles: [owner],
+      classes: [ownersYes],
+      root: release,
+      protocols: [release],
+      roster: { seating: {}, caps: {}, grants: {} },
+    }),
+  );
+};
+
+// What a seat sends is JSON: the spec arrives as text, never as code.
+const founded = JSON.stringify(releaseSpec());
+
+const user = role("user", { view: "all" });
+const founder = role("founder", { view: "all" });
+const usersYes = defineClass("users-yes", { authorized: [user], admitsImpossible: true });
+
+const specDraft = contract("spec-draft", { installation: nonEmpty, spec: nonEmpty });
+const closeFactory = contract("close-factory", t.union({ Close: {} }));
+
+const specSound = check("telar.spec-sound", { input: contract("spec-input", { spec: nonEmpty }) });
+const ran = check("telar.ran", { input: contract("ran-input", { installation: nonEmpty }) });
+
+const foundingData = fields({
+  what: nonEmpty,
+  installation: engine(t.optional(nonEmpty)),
+  spec: engine(t.optional(nonEmpty)),
+});
+const founding = protocol("founding", {
+  states: ["asked", "drafted", "installed", "running"],
+  start: "asked",
+  final: ["running"],
+  data: foundingData,
+  steps: [
+    step("draft", {
+      from: "asked",
+      to: "drafted",
+      needs: [answer(founder, specDraft)],
+      then: [
+        set(foundingData.installation, fromAnswer("installation")),
+        set(foundingData.spec, fromAnswer("spec")),
+      ],
+    }),
+    step("install", {
+      from: "drafted",
+      to: "installed",
+      needs: [specSound({ spec: foundingData.spec })],
+    }),
+    step("see-it-run", {
+      from: "installed",
+      to: "running",
+      needs: [ran({ installation: foundingData.installation })],
+    }),
+  ],
+});
+
+const factory = protocol("factory", {
+  states: ["open", "closed"],
+  start: "open",
+  final: ["closed"],
+  data: fields({ name: nonEmpty }),
+  children: [founding],
+  steps: [
+    step("close", {
+      from: "open",
+      to: "closed",
+      needs: [answer(user, closeFactory, ["Close"]), childrenEnded({ allowEmpty: true })],
+      optional: true,
+    }),
+  ],
+});
+
+export const factories = defineInstallation({
+  name: "factories",
+  // The factory's own spec reaches telar as telar.spec/1 data, the same form a founder sends.
+  spec: ({ name }) =>
+    JSON.parse(
+      JSON.stringify(
+        compile(
+          installation({
+            name,
+            governedBy: usersYes,
+            roles: [user, founder],
+            classes: [usersYes],
+            root: factory,
+            protocols: [factory, founding],
+            roster: { seating: {}, caps: {}, grants: {} },
+          }),
+        ),
+      ),
+    ) as TelarSpecV1,
+  pack: (_cfg, spec) => [
+    scenario({
+      id: "factories/founded-spec-runs",
+      title:
+        "a founder's spec, sent as data, is checked, installed and runs as an installation of its own",
+      stories: ["catalog-06"],
+      spec,
+      world: { clockStart: "2026-01-01T00:00:00Z" },
+    })
+      .open("$factory", { protocol: factory, data: { name: "main" } })
+      .open("$f", {
+        protocol: founding,
+        parent: "$factory",
+        data: { what: "A release train gated on the user's yes." },
+      })
+      .bindSeat("$user", { binding: "all", role: user })
+      .bindSeat("$founder", { binding: "case", role: founder, case: "$f" })
+      .answer(
+        { case: "$f", seat: "$founder", payload: { installation: "releases", spec: founded } },
+        {
+          expect: {
+            states: { $f: "drafted" },
+            data: { $f: { installation: "releases", spec: founded } },
+          },
+        },
+      )
+      .worldEvent(
+        { kind: "check", check: specSound, args: { spec: founded }, ok: true },
+        { expect: { states: { $f: "installed" }, phases: { $f: "open" } } },
+      )
+      .worldEvent(
+        { kind: "check", check: ran, args: { installation: "releases" }, ok: true },
+        { expect: { states: { $f: "running" }, phases: { $f: "closed" } } },
+      )
+      .answer(
+        { case: "$factory", seat: "$user", payload: { _tag: "Close" } },
+        {
+          expect: {
+            states: { $factory: "closed" },
+            trail: {
+              scope: "all",
+              contains: [
+                { kind: "check-observed", case: "$f", check: "telar.spec-sound", ok: true },
+                { kind: "child-ended", parent_case_id: "$factory", child_case_id: "$f" },
+              ],
+            },
+          },
+        },
+      )
+      .build(),
+    scenario({
+      id: "factories/unsound-spec-never-installs",
+      title:
+        "a spec the world finds unsound is never installed, and the founder cannot skip the check",
+      stories: ["catalog-06"],
+      spec,
+      world: { clockStart: "2026-01-01T00:00:00Z" },
+    })
+      .open("$factory", { protocol: factory, data: { name: "main" } })
+      .open("$f", {
+        protocol: founding,
+        parent: "$factory",
+        data: { what: "Half an installation." },
+      })
+      .bindSeat("$founder", { binding: "case", role: founder, case: "$f" })
+      .answer(
+        { case: "$f", seat: "$founder", payload: { installation: "half" } },
+        {
+          expect: {
+            result: { ok: false, code: "INVALID_ANSWER_SHAPE" },
+            states: { $f: "asked" },
+          },
+        },
+      )
+      .answer(
+        {
+          case: "$f",
+          seat: "$founder",
+          payload: { installation: "half", spec: '{"name":"half"}' },
+        },
+        { expect: { states: { $f: "drafted" } } },
+      )
+      .worldEvent(
+        { kind: "check", check: specSound, args: { spec: '{"name":"half"}' }, ok: false },
+        { expect: { states: { $f: "drafted" }, phases: { $f: "open" } } },
+      )
+      .worldEvent(
+        { kind: "check", check: ran, args: { installation: "half" }, ok: true },
+        { expect: { states: { $f: "drafted" }, phases: { $f: "open" } } },
+      )
+      .build(),
+  ],
+});
+
+export const { declare, call } = factories;

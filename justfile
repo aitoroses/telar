@@ -31,6 +31,7 @@ test:
     cargo nextest run --workspace --exclude telar-core --locked
     cargo test --doc --workspace --locked
     pnpm --dir packages/telar test
+    scripts/outside.sh
 
 formal:
     #!/usr/bin/env bash
