@@ -1,4 +1,4 @@
-import { compile, type NonEmpty, type TelarSpecV1 } from "../spec.js";
+import { compile, type TelarSpecV1 } from "../spec.js";
 import {
   ScenarioCompileError,
   type AdoptInput,
@@ -35,7 +35,7 @@ import {
   type WorldConfig,
   type WorldEventInput,
 } from "./types.js";
-import { STEP_ID_RE, STEP_NOTE_RE, isIsoUtcTimestamp, validateScenario } from "./validate.js";
+import { STEP_ID_RE, STEP_NOTE_RE } from "./validate.js";
 
 type Rec = Readonly<Record<string, unknown>>;
 type StrRec = Record<string, string>;
@@ -528,31 +528,12 @@ function worldEventWire(event: WorldEventInput): Rec {
   };
 }
 
-function clockWire(input: ClockInput, stepIndex: number): Rec {
-  const hasAt = "at" in input && input.at !== undefined;
-  const hasAdvance = "advanceMs" in input && input.advanceMs !== undefined;
-  if (hasAt === hasAdvance) {
-    throw new ScenarioCompileError(
-      `steps[${String(stepIndex)}].input`,
-      "clock input requires exactly one of at or advanceMs",
-    );
-  }
-  if (hasAt) {
-    if (!isIsoUtcTimestamp(input.at)) {
-      throw new ScenarioCompileError(
-        `steps[${String(stepIndex)}].input.at`,
-        "clock.at must be a UTC ISO-8601 timestamp",
-      );
-    }
-    return { kind: "clock", at: input.at };
-  }
-  if (!Number.isSafeInteger(input.advanceMs) || input.advanceMs < 0) {
-    throw new ScenarioCompileError(
-      `steps[${String(stepIndex)}].input.advanceMs`,
-      "clock.advanceMs must be a non-negative safe integer",
-    );
-  }
-  return { kind: "clock", advanceMs: input.advanceMs };
+function clockWire(input: ClockInput): Rec {
+  return omitUndef({
+    kind: "clock",
+    at: "at" in input ? input.at : undefined,
+    advanceMs: "advanceMs" in input ? input.advanceMs : undefined,
+  });
 }
 
 function createBuilder<
@@ -692,9 +673,6 @@ function createBuilder(state: BuilderState): ScenarioBuilder<StrRec, StrRec, Str
       return createBuilder({ ...state, world: normWorldConfig(world) });
     },
     config(config: ConfigInput) {
-      if (typeof config === "string" && config.length === 0) {
-        throw new ScenarioCompileError("config", "config path must be non-empty");
-      }
       return createBuilder({ ...state, config });
     },
     open(alias: string, input: OpenInput, options?: RawStepOptions) {
@@ -759,7 +737,7 @@ function createBuilder(state: BuilderState): ScenarioBuilder<StrRec, StrRec, Str
       return pushStep(worldEventWire(event), options);
     },
     clock(input: ClockInput, options?: RawStepOptions) {
-      return pushStep(clockWire(input, state.steps.length), options);
+      return pushStep(clockWire(input), options);
     },
     cancel(input: CancelInput, options?: RawStepOptions) {
       return pushStep(
@@ -782,16 +760,8 @@ function createBuilder(state: BuilderState): ScenarioBuilder<StrRec, StrRec, Str
     },
     withScope: withScopeImpl,
     build(): TelarScenarioV1 {
-      const [first, ...rest] = state.steps;
-      if (first === undefined) {
-        throw new ScenarioCompileError(
-          "steps",
-          `scenario ${state.id} must declare at least one step`,
-        );
-      }
-      const stepsTuple: NonEmpty<ScenarioStepV1> = [first, ...rest];
-      Object.freeze(stepsTuple);
-      const built: TelarScenarioV1 = Object.freeze({
+      const steps: readonly ScenarioStepV1[] = Object.freeze([...state.steps]);
+      return Object.freeze({
         format: "telar.scenario/1",
         id: state.id,
         title: state.title,
@@ -799,10 +769,8 @@ function createBuilder(state: BuilderState): ScenarioBuilder<StrRec, StrRec, Str
         spec: state.spec,
         ...(state.config !== undefined ? { config: state.config } : {}),
         ...(state.world !== undefined ? { world: state.world } : {}),
-        steps: stepsTuple,
+        steps,
       });
-      validateScenario(built);
-      return built;
     },
   };
 
