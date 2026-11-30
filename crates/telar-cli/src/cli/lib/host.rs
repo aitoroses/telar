@@ -1,13 +1,14 @@
 use super::config::{BindingChoice, HostConfig, SeatingMode, load_config_from_cwd};
 use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, live_clock, lock_for_write,
-    open_trail, plugin_host,
+    open_trail_from, plugin_host_from, send_gate_for_spec,
 };
 use super::home::{CliEnv, InstallationHome};
 use super::host_runner::{
     ActiveSeatInfo, archive_ended_bb_threads, build_seat_work, observe_check_command,
     run_seat_nudge_pass,
 };
+use super::plugins::InstallationSource;
 use super::show::{ended_seat_ids, host_view_with_home, uncovered_debts};
 use super::{Streams, default_evaluators, default_validators};
 use core::time::Duration;
@@ -116,19 +117,20 @@ fn ensure_trail_initialized(config: &HostConfig, home: &InstallationHome) -> Res
     {
         return Ok(());
     }
+    let plugins = plugin_host_from(&[], InstallationSource::Dir(&config.checkout_dir))?;
+    let gate = send_gate_for_spec(&config.spec, &plugins)?;
     let db = data
         .open_sqlite("trail.sqlite")
         .map_err(|e| format!("TRAIL_ERROR: {e}"))?;
     lock_for_write(&db)?;
     let store = SqliteTrailStore::open_granted(db).map_err(|e| format!("TRAIL_ERROR: {e}"))?;
-    let plugins = plugin_host(&[])?;
     let evaluators = RunEvaluators::new(default_evaluators(), Rc::clone(&plugins));
     let mut engine = Engine::new(
         config.spec.clone(),
         store,
         live_clock(None)?,
         default_validators(),
-        (Box::new(evaluators), None),
+        (Box::new(evaluators), gate),
     )
     .map_err(|e| engine_err(&e))?;
     for input in &config.initial_cases {
@@ -137,11 +139,13 @@ fn ensure_trail_initialized(config: &HostConfig, home: &InstallationHome) -> Res
             return Err(format!("{}: {}", refused.code, refused.reason));
         }
     }
-    engine
+    let commit = engine
         .store()
         .handle()
         .commit_write()
-        .map_err(|e| format!("TRAIL_ERROR: {e}"))
+        .map_err(|e| format!("TRAIL_ERROR: {e}"));
+    drop(plugins.borrow_mut().shutdown());
+    commit
 }
 
 fn execute_pass(
@@ -152,9 +156,14 @@ fn execute_pass(
     let trail = home.trail_path_str()?;
     let seats = prepare_pass_state(&trail, config, err)?;
     run_seat_nudge_pass(config, home, &seats)?;
-    let ended = close_ended_seats(&trail, err)?;
+    let ended = close_ended_seats(&trail, config, err)?;
     archive_ended_bb_threads(config, &ended)?;
-    let opened = open_trail(&trail, TrailMode::ReadOnly, &[])?;
+    let opened = open_trail_from(
+        &trail,
+        TrailMode::ReadOnly,
+        &[],
+        InstallationSource::Dir(&config.checkout_dir),
+    )?;
     let view = host_view_with_home(&opened.engine, Some(home))?;
     drop(close_plugins(&opened.plugins, err));
     Ok(view.to_string())
@@ -165,7 +174,12 @@ fn prepare_pass_state(
     config: &HostConfig,
     err: &mut impl Write,
 ) -> Result<Vec<ActiveSeatInfo>, String> {
-    let mut opened = open_trail(trail, TrailMode::ReadWrite, &[])?;
+    let mut opened = open_trail_from(
+        trail,
+        TrailMode::ReadWrite,
+        &[],
+        InstallationSource::Dir(&config.checkout_dir),
+    )?;
     advance_live_clock(&mut opened)?;
     observe_awaited_checks(&mut opened, config)?;
     bind_unseated_debts(&mut opened, config)?;
@@ -332,8 +346,17 @@ fn collect_active_seat_info(engine: &TrailEngine) -> Vec<ActiveSeatInfo> {
     out
 }
 
-fn close_ended_seats(trail: &str, err: &mut impl Write) -> Result<Vec<ClosedSeat>, String> {
-    let mut opened = open_trail(trail, TrailMode::ReadWrite, &[])?;
+fn close_ended_seats(
+    trail: &str,
+    config: &HostConfig,
+    err: &mut impl Write,
+) -> Result<Vec<ClosedSeat>, String> {
+    let mut opened = open_trail_from(
+        trail,
+        TrailMode::ReadWrite,
+        &[],
+        InstallationSource::Dir(&config.checkout_dir),
+    )?;
     let ended: Vec<SeatId> = ended_seat_ids(&opened.engine);
     let mut closed = Vec::with_capacity(ended.len());
     for sid in ended {
