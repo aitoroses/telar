@@ -57,16 +57,21 @@ mod tests {
         step
     }
 
-    fn world() -> Vec<Value> {
+    fn outcomes() -> Vec<Value> {
         vec![
             open("area", None, &json!({"name": "A"}), "A"),
             open("area", None, &json!({"name": "B"}), "B"),
             open("outcome", Some("$A"), &json!({"project": "a"}), "oa"),
             open("outcome", Some("$A"), &json!({"project": "b"}), "ob"),
             open("outcome", Some("$B"), &json!({"project": "b"}), "obb"),
-            open("conv", Some("$oa"), &json!({}), "ca"),
-            open("conv", Some("$obb"), &json!({}), "cb"),
         ]
+    }
+
+    fn world() -> Vec<Value> {
+        let mut steps = outcomes();
+        steps.push(open("conv", Some("$oa"), &json!({}), "ca"));
+        steps.push(open("conv", Some("$obb"), &json!({}), "cb"));
+        steps
     }
 
     fn passes(id: &str, steps: &[Value]) {
@@ -87,7 +92,7 @@ mod tests {
             "$la": [{"case": "$oa", "shape": "ans"}],
             "$lb": [{"case": "$ob", "shape": "ans"}, {"case": "$obb", "shape": "ans"}]
         }}});
-        let mut steps = world();
+        let mut steps = outcomes();
         steps.extend([bind("a", "la"), bind("b", "lb")]);
         steps.last_mut().unwrap()["expect"] = owes["expect"].clone();
         steps.extend([
