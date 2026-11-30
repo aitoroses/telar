@@ -5,7 +5,7 @@ use super::installation::{
     plugin_factory_with_transport, prepare_module, read_module_in, require_current_lock,
     verify_source,
 };
-use super::js_transport::{JsFactory, JsTransport, installation_capabilities};
+use super::js_transport::{JsFactory, JsTransport, WorldStubs, installation_capabilities};
 use super::observers::validate_observers_with_installation;
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::{GitHubRelease, telar_cache};
@@ -719,13 +719,16 @@ impl ScenarioPlugins {
     }
 
     pub(super) fn for_scenario(&self, scenario: &LoadedScenario) -> Option<PluginSet> {
-        if scenario.world.network.is_empty() {
+        if scenario.world.network.is_empty() && scenario.world.process.is_none() {
             return None;
         }
-        let factory = Arc::new(JsFactory::with_network_stub(
+        let factory = Arc::new(JsFactory::with_world_stubs(
             self.module.clone(),
             scenario.spec.roster().clone(),
-            scenario.world.network.clone(),
+            WorldStubs {
+                network: scenario.world.network.clone(),
+                process: scenario.world.process.clone(),
+            },
         ));
         Some(plugin_set(self.namespace.clone(), factory))
     }

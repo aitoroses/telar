@@ -18,6 +18,7 @@ mod lock_schema;
 mod network_bridge;
 mod observers;
 mod plugins;
+mod process_stub;
 mod query;
 mod read_bridge;
 mod read_model;

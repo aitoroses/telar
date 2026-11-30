@@ -74,10 +74,6 @@ impl<E: ProcessExecutor> GrantedProcess<E> {
         }
     }
 
-    pub const fn executor(&self) -> &E {
-        &self.executor
-    }
-
     fn granted(&self, request: ProcessRequest) -> Result<GrantedRequest, String> {
         let allowed = AllowedCommand::new(&request.executable, request.args.clone())
             .map_err(|e| process_error(&e.to_string()))?;
