@@ -53,15 +53,15 @@ describe("telar/build", () => {
     expect(code).not.toContain("\n\n");
   });
 
-  it.each([
-    ["node:fs", 'import { readFileSync } from "node:fs";\nexport const read = readFileSync;\n'],
-    ["telar/contract", 'export { contract } from "telar/contract";\n'],
-    ["effect", 'export const load = () => import("effect");\n'],
-  ])("refuses a module that still imports %s", async (specifier, text) => {
-    const path = await entry(text);
-    await expect(buildModule(path)).rejects.toThrow(
-      `imports ${specifier}; an installation module may import only telar/spec, telar/std, telar/scenario`,
+  it("drops a Node import that only an unused export needs", async () => {
+    await writeFile(
+      join(dir, "tools.ts"),
+      'import { readFileSync } from "node:fs";\nexport const read = readFileSync;\nexport const triple = (n: number): number => n * 3;\n',
     );
+    const path = await entry(
+      'import { triple } from "./tools.ts";\nexport const six = triple(2);\n',
+    );
+    expect(await buildModule(path)).not.toContain("node:fs");
   });
 
   it("telar-module writes the same module to --out", async () => {
