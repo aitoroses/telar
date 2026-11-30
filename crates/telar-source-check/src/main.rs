@@ -82,6 +82,17 @@ fn cycles(root: &Path, out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
+fn binaries(root: &Path, names: &[String], out: &mut impl Write) -> io::Result<usize> {
+    let strays = telar_source_check::stray_test_binaries(names, |name| {
+        fs::read_to_string(root.join(name)).unwrap_or_default()
+    });
+    for line in &strays {
+        writeln!(out, "{line}")?;
+    }
+    writeln!(out, "stray test binaries: {}", strays.len())?;
+    Ok(strays.len())
+}
+
 fn check(root: &Path, out: &mut impl Write) -> io::Result<usize> {
     let names = tracked(root)?;
     let files: Vec<PathBuf> = names
@@ -123,6 +134,7 @@ fn check(root: &Path, out: &mut impl Write) -> io::Result<usize> {
     writeln!(out, "temp dirs: {strays}")?;
     Ok(total
         .saturating_add(strays)
+        .saturating_add(binaries(root, &names, out)?)
         .saturating_add(dependencies(root, &names, out)?))
 }
 

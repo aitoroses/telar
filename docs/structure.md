@@ -35,7 +35,7 @@ The four powers live in one place, and a plugin gets each one only through a gra
 
 - **Pressure:** Crates outside `telar-powers` invoke OS process, files, network, or clock primitives directly, or a plugin constructs a power without holding a `Grant` issued for that power.
 - **Question:** Which power in `telar-powers` and which `Grant` in `telar_core::world` should mediate this access?
-- **Ideal:** Process, files, network, and clock are reached only in `telar-powers` (`rules/a3.yml`, `a3-powers-boundary`), and every power is constructed only from a matching `Grant` whose fields are private (`crates/telar-powers/tests/grants.rs`).
+- **Ideal:** Process, files, network, and clock are reached only in `telar-powers` (`rules/a3.yml`, `a3-powers-boundary`), and every power is constructed only from a matching `Grant` whose fields are private (`crates/telar-powers/tests/suite/grants.rs`).
 
 ## A4
 
@@ -53,7 +53,7 @@ One public surface per module.
 
 - **Pressure:** Callers reach into another module's internal files or module roots accumulate implementation details alongside exports.
 - **Question:** What is the smallest public surface in `<module>/mod.rs` that lets internals stay private under `mod lib;`?
-- **Ideal:** Every module exposes one public surface in `<module>/mod.rs` with private `mod lib;` and `pub use` re-exports (`unreachable_pub = "deny"`, `self_named_module_files = "deny"`, `rules/a5.yml`, `crates/telar-core/tests/compile_fail.rs`). `telar-core` modules match `GLOSSARY.md`: `case`, `protocol`, `seat`, `trail`, `world`.
+- **Ideal:** Every module exposes one public surface in `<module>/mod.rs` with private `mod lib;` and `pub use` re-exports (`unreachable_pub = "deny"`, `self_named_module_files = "deny"`, `rules/a5.yml`, `crates/telar-core/tests/suite/compile_fail.rs`). `telar-core` modules match `GLOSSARY.md`: `case`, `protocol`, `seat`, `trail`, `world`.
 
 ## A6
 
@@ -69,4 +69,4 @@ Values from the trail are trusted only through checked constructors.
 
 - **Pressure:** Deserialized fields from the trail enter live state unchecked, letting stale, moved, or corrupted records pass as valid domain values.
 - **Question:** Which `Stored*` raw type should own `Deserialize` and convert into the trusted live type through a checked constructor?
-- **Ideal:** Live trail types never derive `Deserialize` (`rules/a7.yml`, `a7-trail-deserialize`), keep their fields private, and are constructed only through checked constructors on `Stored*` types (`crates/telar-core/tests/compile_fail.rs`).
+- **Ideal:** Live trail types never derive `Deserialize` (`rules/a7.yml`, `a7-trail-deserialize`), keep their fields private, and are constructed only through checked constructors on `Stored*` types (`crates/telar-core/tests/suite/compile_fail.rs`).
