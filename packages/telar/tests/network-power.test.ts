@@ -40,6 +40,7 @@ describe("hostWorldPowers().network", () => {
       method: "POST" as const,
       headers: { Accept: "application/json" },
       body: '{"name":"x"}',
+      bearerSecret: "api_token",
       timeoutMs: 2500,
     };
     const resp = hostWorldPowers().network(req);
@@ -53,10 +54,13 @@ describe("hostWorldPowers().network", () => {
       endedAt: ok.endedAt,
     });
 
-    setBridge(() => JSON.stringify({ ok: false, code: "NETWORK_ERROR", message: "refused" }));
+    setBridge(() =>
+      JSON.stringify({ ok: false, code: "SECRET_NOT_GRANTED", message: "not granted" }),
+    );
     expectPowerCode(
-      () => hostWorldPowers().network({ url: "https://api.example.test/x" }),
-      "NETWORK_ERROR",
+      () =>
+        hostWorldPowers().network({ url: "https://api.example.test/x", bearerSecret: "gh_token" }),
+      "SECRET_NOT_GRANTED",
     );
     for (const bad of [
       { ...ok, startedAt: "" },
