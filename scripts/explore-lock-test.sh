@@ -30,6 +30,7 @@ hold() {
 until_ready() {
   until [ -e "$work/ready.$1" ]; do
     [ ! -s "$work/hold.$1" ] || fail "holder $1 waited: $(cat "$work/hold.$1")"
+    kill -0 "${holders[$1 - 1]}" 2>/dev/null || [ -e "$work/ready.$1" ] || fail "holder $1 exited before it held a slot"
     sleep 0.1
   done
 }
@@ -40,9 +41,12 @@ until_ready 2
 [ -f "$lock.1/pid" ] && [ -f "$lock.2/pid" ] || fail "two holders did not hold both slots at once"
 
 "${locked[@]}" echo proceeded >"$work/out" 2>"$work/err" &
-holders+=("$!")
-until [ "$(wc -l <"$work/err" | tr -d ' ')" -ge 2 ]; do
+third=$!
+holders+=("$third")
+wait_lines() { wc -l <"$work/err" | tr -d ' '; }
+until [ "$(wait_lines)" -ge 2 ]; do
   [ ! -s "$work/out" ] || fail "third holder ran while both slots were held"
+  kill -0 "$third" 2>/dev/null || [ "$(wait_lines)" -ge 2 ] || fail "third holder exited with $(wait_lines) wait lines"
   sleep 0.1
 done
 touch "$work/go"
