@@ -266,6 +266,9 @@ describe("telar/scenario type safety and runtime validation", () => {
     scenario({ id: "demo/evidence-hint", title: "both", spec: demoInstall })
       // @ts-expect-error a check event takes a hint or evidence, not both
       .worldEvent({ ...event, hint: "h", evidence });
+    scenario({ id: "demo/evidence-shape", title: "bad shape", spec: demoInstall })
+      // @ts-expect-error readings are numbers
+      .worldEvent({ ...event, evidence: { readings: { "lint-warnings": "five" } } });
   });
 
   it("defers wire validation to Rust so invalid scenarios are refused once with the Rust message", () => {
