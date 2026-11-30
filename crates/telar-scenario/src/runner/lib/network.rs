@@ -76,9 +76,7 @@ pub(super) fn drain_world_network(
     };
     let ctx = ObserverContext {
         http: Some(&http),
-        command: None,
         secrets: None,
-        default_cwd: None,
     };
     let mut emitted = Vec::new();
     for item in engine.awaited_checks() {
@@ -110,11 +108,10 @@ fn observe_one(
     if observed_failed.contains(&key) {
         return Ok(Vec::new());
     }
-    let answer =
-        run_observer(&observe, item.check().as_str(), item.args(), ctx).map_err(|err| {
-            let path = format!("world.network.{}", item.check());
-            ScenarioFailure::new(idx, path, format!("{}: {err}", err.code()))
-        })?;
+    let answer = run_observer(&observe, item.args(), ctx).map_err(|err| {
+        let path = format!("world.network.{}", item.check());
+        ScenarioFailure::new(idx, path, format!("{}: {err}", err.code()))
+    })?;
     let Some(ok) = answer.ok else {
         return Ok(Vec::new());
     };

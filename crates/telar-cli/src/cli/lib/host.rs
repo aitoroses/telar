@@ -4,7 +4,7 @@ use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, live_clock, lock_for_write,
     open_trail_with, send_gate_for_spec,
 };
-use super::effect_adapters::{GrantedHttpExecutor, GrantedProcessExecutor};
+use super::effect_adapters::GrantedHttpExecutor;
 use super::home::{CheckErrorRecord, CliEnv, InstallationHome, check_error_key};
 use super::host_actions::execute_pending_actions;
 use super::host_openings::open_initial_cases;
@@ -256,16 +256,12 @@ fn observe_awaited_checks(
     }
     let http =
         GrantedHttpExecutor::new(GrantIssuer::from_roster(config.spec.roster(), "telar.std"));
-    let cmd_exec =
-        GrantedProcessExecutor::new(GrantIssuer::from_roster(config.spec.roster(), "telar.std"));
     let secrets = HomeSecretResolver { home };
     let mut observers = CheckObservers {
         config,
         ctx: ObserverContext {
             http: Some(&http),
-            command: Some(&cmd_exec),
             secrets: Some(&secrets),
-            default_cwd: config.checkout_dir.to_str(),
         },
         world: None,
     };
@@ -337,13 +333,11 @@ impl CheckObservers<'_> {
                     item.args(),
                 );
             }
-            return run_observer(&observe, item.check().as_str(), item.args(), &self.ctx).map_err(
-                |e| CheckErrorRecord {
-                    code: e.code().to_owned(),
-                    message: e.to_string(),
-                    fix: e.fix(),
-                },
-            );
+            return run_observer(&observe, item.args(), &self.ctx).map_err(|e| CheckErrorRecord {
+                code: e.code().to_owned(),
+                message: e.to_string(),
+                fix: e.fix(),
+            });
         }
         let Some(cmd) = self.config.check_command.as_deref() else {
             return Ok(ObserverAnswer::pending());

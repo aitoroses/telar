@@ -106,12 +106,13 @@ Performs an HTTP GET against a configured endpoint and optionally verifies a JSO
 
 ### `telar.std/observe/command/1`
 
-Runs a single granted executable with `{ "check": "<id>", "args": { ... } }` on stdin and parses `{ "ok": true | false | null, "evidence"?: ... }` from stdout.
+Written in TypeScript on `defineObserver`, as `commandObserver` in `telar/std` ([packages/telar/src/std/observe-command.ts](../../packages/telar/src/std/observe-command.ts)). An installation lists it: `defineInstallation({ observers: [commandObserver] })`. It runs one granted executable with `{ "check": "<id>", "args": { ... } }` on stdin, and parses `{ "ok": true | false | null, "evidence"?: ... }` from stdout.
 
 - **Params:**
   - Direct: `{ executable, args?: string[], cwd? }`
-  - Table lookup: `byRepo` (keyed by `repo`) or `byProject` (keyed by `project`).
-- **Grants:** `process` grant on `telar.std` matching `executable` and `args`.
+  - Table lookup: `byRepo` (keyed by `repo`) or `byProject` (keyed by `project`), each a table of direct entries. A top-level `cwd` applies to an entry that has none.
+  - `cwd` is relative to the checkout and must stay inside it (`CWD_OUTSIDE_CHECKOUT`). Without it, the command runs in the checkout.
+- **Grants:** `process` under `roster.grants["telar.std"]`, matching `executable` and `args`.
 - **Result:**
   - `ok`: parsed from stdout JSON (`true`, `false`, or `null`; empty stdout is `null`).
   - Non-zero exit code fails the check with `OBSERVER_COMMAND_FAILED`.

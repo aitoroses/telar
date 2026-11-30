@@ -11,15 +11,10 @@ use telar_core::protocol::{
 };
 use telar_core::trail::CheckEvidence;
 use telar_std::observe::{
-    COMMAND_OBSERVER, GITHUB_CHECKS_OBSERVER, HTTP_STATUS_OBSERVER, ObserverAnswer,
-    resolve_observe_params,
+    GITHUB_CHECKS_OBSERVER, HTTP_STATUS_OBSERVER, ObserverAnswer, resolve_observe_params,
 };
 
-const RUST_OBSERVERS: [&str; 3] = [
-    COMMAND_OBSERVER,
-    GITHUB_CHECKS_OBSERVER,
-    HTTP_STATUS_OBSERVER,
-];
+const RUST_OBSERVERS: [&str; 2] = [GITHUB_CHECKS_OBSERVER, HTTP_STATUS_OBSERVER];
 
 pub(super) fn is_rust_observer(id: &str) -> bool {
     RUST_OBSERVERS.contains(&id)
