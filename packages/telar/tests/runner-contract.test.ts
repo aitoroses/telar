@@ -146,6 +146,19 @@ describe("checkRunner (telar/contract)", () => {
     expect(rulesOf(brokenWith({ ref: "r-1", state: "idle", holder: { "": "claude" } }))).toContain(
       "holder",
     );
+    const typedSteal: RunnerReport = {
+      ref: "r-1",
+      state: "idle",
+      // @ts-expect-error telar reserves holder.ref for the report's ref
+      holder: { ref: "other" },
+    };
+    const stealsRef = checkRunner(brokenWith(typedSteal), {
+      options: {},
+      powers: OK_POWERS,
+    }).map((v) => v.message);
+    expect(stealsRef).toEqual(
+      expect.arrayContaining([expect.stringContaining("holder.ref is reserved")]),
+    );
     const badWorkItem = {
       id: "w-1",
       startedAt: "",

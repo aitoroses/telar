@@ -1,0 +1,202 @@
+#[cfg(test)]
+mod tests {
+    use assert_cmd::Command;
+    use predicates::str::contains;
+    use std::fs;
+    use std::path::Path;
+    use telar_scratch::scratch;
+
+    const INSTALLATION: &str = r#"
+import { defineInstallation } from "telar/spec";
+import { githubChecksObserver, httpStatusObserver } from "telar/std";
+
+const ghGrant = (secrets?: readonly string[]) => ({
+  "telar.std": { network: [{ scheme: "https", authority: "api.github.com", methods: ["GET"], pathPrefixes: ["/repos/"], ...(secrets ? { secrets } : {}) }] },
+});
+const httpGrant = { "telar.std": { network: [{ scheme: "https", authority: "api.acme.example", methods: ["GET"], pathPrefixes: ["/health"] }] } };
+
+const makeSpec = (checkDecl: Record<string, unknown>, grants: Record<string, unknown>) => ({
+  format: "telar.spec/1", name: "ci-demo", governedBy: "ops",
+  schemas: {
+    empty: { kind: "struct", fields: {} },
+    change: { kind: "struct", fields: { repo: { schema: { kind: "string", nonEmpty: true } }, head: { schema: { kind: "string", nonEmpty: true } } } },
+  },
+  classes: { ops: { authorizedRoles: ["lead"], requires: [], admitsImpossible: false } },
+  roles: { lead: { view: "all" } },
+  checks: { "ci.green": checkDecl }, actions: {}, messages: {}, root: "ship",
+  protocols: { ship: {
+    states: ["open", "done"], start: "open", final: ["done"], data: "change", children: [],
+    steps: [{ name: "merge", from: "open", to: "done", then: [], needs: [
+      { kind: "answer", roles: ["lead"], shape: "empty" },
+      { kind: "check", check: "ci.green", args: { repo: { $field: "repo" }, head: { $field: "head" } } },
+    ] }],
+  } },
+  roster: { seating: {}, caps: {}, grants, bindings: { lead: { by: "all" } } },
+});
+
+const ghCheck = (secretRef?: string) => ({
+  input: "change", guide: "Wait for CI on {{repo}}@{{head}}",
+  observe: { observer: "telar.std/observe/github-checks/1", params: {
+    repo: { $check: "repo" }, head: { $check: "head" }, ...(secretRef ? { secretRef } : {}),
+    byRepo: { api: { owner: "acme", name: "api", required: ["build", "test"] } },
+  } },
+});
+const httpCheck = {
+  input: "change",
+  observe: { observer: "telar.std/observe/http-status/1", params: { url: "https://api.acme.example/health", expectStatus: 200, versionField: "sha", head: { $check: "head" } } },
+};
+const ghNet = (runs: unknown[]) => [
+  { method: "GET", path: "/repos/acme/api/commits/abc1234/check-runs", status: 200, body: { check_runs: runs } },
+  { method: "GET", path: "/repos/acme/api/commits/abc1234/status", status: 200, body: { statuses: [] } },
+];
+const greenRuns = [
+  { id: 101, name: "build", status: "completed", conclusion: "success", html_url: "https://github.com/acme/api/runs/101", started_at: "2026-11-30T10:00:00Z", completed_at: "2026-11-30T10:00:40Z" },
+  { id: 102, name: "test", status: "completed", conclusion: "success", html_url: "https://github.com/acme/api/runs/102", started_at: "2026-11-30T10:00:05Z", completed_at: "2026-11-30T10:01:30Z" },
+];
+const bindLead = { input: { kind: "bind-seat", binding: "all", role: "lead", as: "lead" } };
+const openCase = { kind: "open", protocol: "ship", data: { repo: "api", head: "abc1234" }, as: "c" };
+const scen = (id: string, spec: unknown, network: unknown[], steps: unknown[]) => ({ format: "telar.scenario/1", id, title: id, spec, world: { network }, steps });
+
+const greenScenario = scen("network/github-green", makeSpec(ghCheck(), ghGrant()), ghNet(greenRuns), [
+  bindLead,
+  { input: openCase, expect: { trail: { scope: "step", contains: [{ kind: "check-observed", check: "ci.green", ok: true, evidence: {
+    durationMs: 90000,
+    refs: [
+      { kind: "check-run", id: "101", url: "https://github.com/acme/api/runs/101" },
+      { kind: "check-run", id: "102", url: "https://github.com/acme/api/runs/102" },
+    ],
+  } }] } } },
+  { input: { kind: "answer", case: "$c", seat: "$lead", payload: {} }, expect: { states: { $c: "done" } } },
+]);
+
+const httpScenario = scen("network/http-seen", makeSpec(httpCheck, httpGrant), [
+  { scheme: "https", authority: "api.acme.example", method: "GET", path: "/health", status: 200, body: { sha: "abc1234" } },
+], [{ input: openCase, expect: { trail: { scope: "step", contains: [{ kind: "check-observed", check: "ci.green", ok: true, evidence: {
+  status: 200, refs: [{ kind: "http", url: "https://api.acme.example/health" }],
+} }] } } }]);
+
+const failScenario = scen("network/github-fail", makeSpec(ghCheck(), ghGrant()), ghNet([
+  { name: "build", status: "completed", conclusion: "success" },
+  { name: "test", status: "completed", conclusion: "failure" },
+]), [
+  bindLead,
+  { input: openCase, expect: { trail: { scope: "step", contains: [{ kind: "check-observed", check: "ci.green", ok: false }] } } },
+  { input: { kind: "answer", case: "$c", seat: "$lead", payload: {} }, expect: { result: { ok: false }, states: { $c: "open" } } },
+]);
+
+const pendingScenario = scen("network/github-pending", makeSpec(ghCheck(), ghGrant()), ghNet([
+  { name: "build", status: "completed", conclusion: "success" },
+  { name: "test", status: "in_progress", conclusion: null },
+]), [{ input: openCase, expect: { states: { $c: "open" }, trail: { scope: "step", absent: [{ kind: "check-observed" }] } } }]);
+
+const noGrant = scen("network/no-grant", makeSpec(ghCheck(), {}), ghNet(greenRuns), [{ input: openCase }]);
+const noSecret = scen("network/no-secret-grant", makeSpec(ghCheck("gh_token"), ghGrant()), ghNet(greenRuns), [{ input: openCase }]);
+const withSecret = scen("network/secret-granted", makeSpec(ghCheck("gh_token"), ghGrant(["gh_token"])), ghNet(greenRuns), [
+  { input: openCase, expect: { trail: { scope: "step", contains: [{ kind: "check-observed", check: "ci.green", ok: true }] } } },
+]);
+
+export const demo = defineInstallation({
+  name: "demo",
+  capabilities: ["network"],
+  observers: [githubChecksObserver, httpStatusObserver],
+  admit: () => [],
+  spec: () => makeSpec(ghCheck(), ghGrant()) as never,
+  pack: () => [greenScenario] as never,
+  test: () => [
+    { scenario: greenScenario },
+    { scenario: httpScenario },
+    { scenario: failScenario },
+    { scenario: pendingScenario },
+    { scenario: noGrant, failsWith: "GRANT_REFUSED" },
+    { scenario: noSecret, failsWith: "SECRET_NOT_GRANTED" },
+    { scenario: withSecret },
+  ] as never,
+});
+
+export const { declare, call } = demo;
+"#;
+
+    fn telar(dir: &Path) -> Command {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+        cmd.current_dir(dir).env("PATH", "/usr/bin:/bin");
+        cmd
+    }
+
+    #[test]
+    fn world_network_runs_ts_std_observers_in_check_test_and_explore() {
+        let dir = scratch("scenario-world-network").unwrap();
+        fs::write(dir.join("installation.ts"), INSTALLATION).unwrap();
+        telar(&dir)
+            .args(["init", "./installation.ts"])
+            .assert()
+            .success();
+        telar(&dir)
+            .arg("check")
+            .assert()
+            .success()
+            .stdout(contains("CHECKED demo (1 scenarios, replay ok"));
+        telar(&dir)
+            .arg("test")
+            .assert()
+            .success()
+            .stdout(contains("PASSED test 0 (network/github-green"))
+            .stdout(contains("PASSED test 1 (network/http-seen"))
+            .stdout(contains("PASSED test 2 (network/github-fail"))
+            .stdout(contains("PASSED test 3 (network/github-pending"))
+            .stdout(contains(
+                "HELD test 4 (network/no-grant): fails with \"GRANT_REFUSED\"",
+            ))
+            .stdout(contains(
+                "HELD test 5 (network/no-secret-grant): fails with \"SECRET_NOT_GRANTED\"",
+            ))
+            .stdout(contains("PASSED test 6 (network/secret-granted"))
+            .stdout(contains("TESTED demo (7 scenarios, 0 trail proofs)"));
+        telar(&dir)
+            .args(["explore", "--depth", "1"])
+            .assert()
+            .success();
+    }
+
+    #[test]
+    fn world_network_refuses_ungranted_origin_and_ungranted_secret() {
+        let dir = scratch("scenario-world-network-grants").unwrap();
+        let raw_failures = INSTALLATION
+            .replace(
+                r#"{ scenario: noGrant, failsWith: "GRANT_REFUSED" },"#,
+                "{ scenario: noGrant },",
+            )
+            .replace(
+                r#"{ scenario: noSecret, failsWith: "SECRET_NOT_GRANTED" },"#,
+                "{ scenario: noSecret },",
+            );
+        fs::write(dir.join("installation.ts"), raw_failures).unwrap();
+        telar(&dir)
+            .args(["init", "./installation.ts"])
+            .assert()
+            .success();
+        telar(&dir)
+            .arg("test")
+            .assert()
+            .code(1)
+            .stderr(contains("FAILED test 4 (network/no-grant):"))
+            .stderr(contains("world.network.ci.green: GRANT_REFUSED"))
+            .stderr(contains("FAILED test 5 (network/no-secret-grant):"))
+            .stderr(contains("world.network.ci.green: SECRET_NOT_GRANTED"));
+    }
+
+    #[test]
+    fn world_network_refuses_when_network_capability_is_omitted() {
+        let dir = scratch("scenario-world-network-no-cap").unwrap();
+        let no_cap = INSTALLATION.replace(r#"capabilities: ["network"],"#, "capabilities: [],");
+        fs::write(dir.join("installation.ts"), no_cap).unwrap();
+        telar(&dir)
+            .args(["init", "./installation.ts"])
+            .assert()
+            .success();
+        telar(&dir)
+            .arg("check")
+            .assert()
+            .code(1)
+            .stderr(contains("GRANT_REFUSED"));
+    }
+}

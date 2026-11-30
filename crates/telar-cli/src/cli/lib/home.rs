@@ -72,7 +72,7 @@ pub(super) const TRAIL_FILE: &str = "trail.sqlite";
 pub(super) struct InstallationHome {
     pub name: String,
     pub config_dir: PathBuf,
-    pub data_dir: PathBuf,
+    pub share_dir: PathBuf,
     pub state_dir: PathBuf,
 }
 
@@ -84,7 +84,7 @@ impl InstallationHome {
             cli_env.home.as_deref(),
             ".config",
         )?;
-        let data_root = resolve_xdg(
+        let share_root = resolve_xdg(
             cli_env.xdg_data_home.as_deref(),
             cli_env.home.as_deref(),
             ".local/share",
@@ -97,17 +97,17 @@ impl InstallationHome {
         Ok(Self {
             name: name.to_owned(),
             config_dir: config_root.join("telar").join(name),
-            data_dir: data_root.join("telar").join(name),
+            share_dir: share_root.join("telar").join(name),
             state_dir: state_root.join("telar").join(name),
         })
     }
 
     pub(super) fn trail_path(&self) -> PathBuf {
-        self.data_dir.join(TRAIL_FILE)
+        self.share_dir.join(TRAIL_FILE)
     }
 
     pub(super) fn has_trail(&self) -> bool {
-        self.data_files()
+        self.share_files()
             .and_then(|files| files.exists(TRAIL_FILE).map_err(|e| e.to_string()))
             .unwrap_or(false)
     }
@@ -121,12 +121,12 @@ impl InstallationHome {
 
     pub(super) fn ensure_created(&self, config_checkout: &Path) -> Result<(), String> {
         let config_files = files_for_dir(&self.config_dir)?;
-        let data_files = files_for_dir(&self.data_dir)?;
+        let share_files = files_for_dir(&self.share_dir)?;
         let state_files = files_for_dir(&self.state_dir)?;
         config_files
             .ensure_root()
             .map_err(|e| format!("HOME_ERROR: {e}"))?;
-        data_files
+        share_files
             .ensure_root()
             .map_err(|e| format!("HOME_ERROR: {e}"))?;
         state_files
@@ -190,8 +190,8 @@ impl InstallationHome {
             .map(ToOwned::to_owned))
     }
 
-    pub(super) fn data_files(&self) -> Result<FilesPower, String> {
-        files_for_dir(&self.data_dir)
+    pub(super) fn share_files(&self) -> Result<FilesPower, String> {
+        files_for_dir(&self.share_dir)
     }
 
     pub(super) fn state_files(&self) -> Result<FilesPower, String> {

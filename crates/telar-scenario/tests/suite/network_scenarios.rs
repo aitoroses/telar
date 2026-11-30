@@ -1,9 +1,96 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use telar_core::protocol::ValidatorRegistry;
+    use std::panic::AssertUnwindSafe;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use telar_core::protocol::{Namespace, ValidatorRegistry};
+    use telar_powers::process::CallDeadline;
     use telar_scenario::loader::load_scenario_from_str;
+    use telar_scenario::plugin::{
+        PluginError, PluginSet, PluginTransport, StdioFrame, TransportFactory, decode_wire_frame,
+    };
     use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
+
+    type Reply = Result<Value, (String, String)>;
+    type Seen = Arc<Mutex<Vec<Value>>>;
+
+    struct FakeObserver {
+        reply: AssertUnwindSafe<Arc<Reply>>,
+        calls: AssertUnwindSafe<Arc<AtomicUsize>>,
+        seen: AssertUnwindSafe<Seen>,
+    }
+
+    impl PluginTransport for FakeObserver {
+        fn declare(&mut self, _: CallDeadline) -> Result<StdioFrame, PluginError> {
+            decode_wire_frame(
+                r#"{"type":"declare","v":1,"name":"demo","capabilities":[],"opens":[],"fills":["observer:observe"],"wraps":[]}"#,
+            )
+        }
+
+        fn exchange(
+            &mut self,
+            call: &StdioFrame,
+            _: CallDeadline,
+        ) -> Result<StdioFrame, PluginError> {
+            let StdioFrame::Call { id, args, .. } = call else {
+                return Err(PluginError::InvalidAnswer {
+                    message: String::from("expected call frame"),
+                });
+            };
+            self.calls.0.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut guard) = self.seen.0.lock() {
+                guard.push(args.clone().unwrap_or(Value::Null));
+            }
+            match self.reply.0.as_ref() {
+                Ok(value) => Ok(StdioFrame::Answer {
+                    id: id.clone(),
+                    value: value.clone(),
+                }),
+                Err((code, message)) => Ok(StdioFrame::Error {
+                    id: id.clone(),
+                    code: code.clone(),
+                    message: message.clone(),
+                }),
+            }
+        }
+
+        fn shutdown(self: Box<Self>) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+
+    impl TransportFactory for FakeObserver {
+        fn open(&self, _: CallDeadline) -> Result<Box<dyn PluginTransport>, PluginError> {
+            Ok(Box::new(Self {
+                reply: AssertUnwindSafe(Arc::clone(&self.reply.0)),
+                calls: AssertUnwindSafe(Arc::clone(&self.calls.0)),
+                seen: AssertUnwindSafe(Arc::clone(&self.seen.0)),
+            }))
+        }
+    }
+
+    struct FakeHandle {
+        plugins: PluginSet,
+        calls: Arc<AtomicUsize>,
+        seen: Seen,
+    }
+
+    fn fake_observer(reply: Reply) -> FakeHandle {
+        let (calls, seen) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(vec![])));
+        let factory = Arc::new(FakeObserver {
+            reply: AssertUnwindSafe(Arc::new(reply)),
+            calls: AssertUnwindSafe(Arc::clone(&calls)),
+            seen: AssertUnwindSafe(Arc::clone(&seen)),
+        });
+        let mut plugins = PluginSet::empty();
+        plugins.insert_module(Namespace::new("demo").unwrap(), factory);
+        FakeHandle {
+            plugins,
+            calls,
+            seen,
+        }
+    }
 
     #[derive(Clone, Copy)]
     enum GrantMode {
@@ -92,9 +179,10 @@ mod tests {
         })
     }
 
-    fn run_raw(raw: &str) -> ScenarioOutcome {
+    fn run_with(raw: &str, plugins: Option<&PluginSet>) -> ScenarioOutcome {
         let loaded = load_scenario_from_str(raw, None, "").unwrap();
-        run_loaded_scenario(&loaded, RunOptions::in_memory(ValidatorRegistry::new()))
+        let options = RunOptions::in_memory(ValidatorRegistry::new()).with_plugins(plugins);
+        run_loaded_scenario(&loaded, options)
     }
 
     fn github_network(runs: &Value) -> Value {
@@ -169,11 +257,26 @@ mod tests {
             ]
         })
         .to_string();
-        let outcome = run_raw(&raw);
+        let fake = fake_observer(Ok(json!({
+            "ok": true,
+            "evidence": {
+                "durationMs": 90_000,
+                "refs": [
+                    { "kind": "check-run", "id": "101", "url": "https://github.com/acme/api/runs/101" },
+                    { "kind": "check-run", "id": "102", "url": "https://github.com/acme/api/runs/102" }
+                ]
+            }
+        })));
+        let outcome = run_with(&raw, Some(&fake.plugins));
         assert!(
             matches!(outcome, ScenarioOutcome::Passed { .. }),
             "{outcome:?}"
         );
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+        let req = &fake.seen.lock().unwrap()[0];
+        assert_eq!(req["observer"], "telar.std/observe/github-checks/1");
+        assert_eq!(req["params"]["repo"], "api");
+        assert_eq!(req["params"]["head"], "abc1234");
     }
 
     fn http_seen_spec() -> Value {
@@ -231,7 +334,11 @@ mod tests {
             }]
         })
         .to_string();
-        let outcome = run_raw(&raw);
+        let fake = fake_observer(Ok(json!({
+            "ok": true,
+            "evidence": { "status": 200, "refs": [{ "kind": "http", "url": "https://api.acme.example/health" }] }
+        })));
+        let outcome = run_with(&raw, Some(&fake.plugins));
         assert!(
             matches!(outcome, ScenarioOutcome::Passed { .. }),
             "{outcome:?}"
@@ -264,11 +371,13 @@ mod tests {
             ]
         })
         .to_string();
-        let outcome = run_raw(&raw);
+        let fake = fake_observer(Ok(json!({ "ok": false })));
+        let outcome = run_with(&raw, Some(&fake.plugins));
         assert!(
             matches!(outcome, ScenarioOutcome::Passed { .. }),
             "{outcome:?}"
         );
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -293,7 +402,8 @@ mod tests {
             }]
         })
         .to_string();
-        let outcome = run_raw(&raw);
+        let fake = fake_observer(Ok(json!({ "ok": null })));
+        let outcome = run_with(&raw, Some(&fake.plugins));
         assert!(
             matches!(outcome, ScenarioOutcome::Passed { .. }),
             "{outcome:?}"
@@ -318,12 +428,23 @@ mod tests {
             }]
         })
         .to_string();
-        let outcome = run_raw(&raw);
+        let fake = fake_observer(Err((
+            String::from("GRANT_REFUSED"),
+            String::from("not granted"),
+        )));
+        let outcome = run_with(&raw, Some(&fake.plugins));
         let ScenarioOutcome::Failed { failures } = outcome else {
             panic!("expected grant failure, got {outcome:?}");
         };
         assert!(
             failures[0].message.contains("GRANT_REFUSED"),
+            "{failures:?}"
+        );
+        let ScenarioOutcome::Failed { failures } = run_with(&raw, None) else {
+            panic!("expected missing plugin failure");
+        };
+        assert!(
+            failures[0].message.contains("observer:observe"),
             "{failures:?}"
         );
     }
