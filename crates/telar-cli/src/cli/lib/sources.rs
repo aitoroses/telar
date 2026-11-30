@@ -12,7 +12,7 @@ use telar_core::protocol::{
     DataMap, ExactJson, InstallationSpec, NonEmptyString, ProtocolName, data_map_to_value,
     parse_exact_json,
 };
-use telar_core::trail::{Fact, OpenOrigin, SourceEvent, TrailStore};
+use telar_core::trail::SourceEvent;
 use telar_core::world::Clock;
 use telar_powers::process::CallDeadline;
 use telar_scenario::plugin::{PluginTransport, StdioFrame};
@@ -270,33 +270,6 @@ impl SourceReports {
     }
 }
 
-#[derive(Default)]
-struct Recorded {
-    keys: BTreeSet<String>,
-    last: Option<(String, String)>,
-}
-
-fn recorded_events(opened: &OpenedTrail) -> Result<BTreeMap<String, Recorded>, String> {
-    let stored = opened
-        .engine
-        .store()
-        .read_all()
-        .map_err(|e| format!("TRAIL_ERROR: {e}"))?;
-    let mut out: BTreeMap<String, Recorded> = BTreeMap::new();
-    for entry in stored.into_iter().filter_map(|row| row.check().ok()) {
-        if let Fact::CaseOpened {
-            origin: OpenOrigin::Source(event),
-            ..
-        } = entry.fact()
-        {
-            let rec = out.entry(event.instance.as_str().to_owned()).or_default();
-            rec.keys.insert(event.key.as_str().to_owned());
-            rec.last = Some((event.key.as_str().to_owned(), event.at.as_str().to_owned()));
-        }
-    }
-    Ok(out)
-}
-
 pub(super) fn poll_sources(
     opened: &mut OpenedTrail,
     config: &HostConfig,
@@ -306,24 +279,28 @@ pub(super) fn poll_sources(
     if config.sources.is_empty() {
         return Ok(());
     }
-    let mut recorded = recorded_events(opened)?;
     let now = format_utc_iso(opened.engine.clock_mut().now_utc_ms().as_i64());
     let mut world = match InstallationWorld::open(config) {
         Ok(world) => world,
         Err(message) => return reports.report(err, "*", "", message),
     };
     for inst in &config.sources {
-        let rec = recorded.entry(inst.name.clone()).or_default();
         let mut args = json!({
             "source": inst.source,
             "now": now,
             "options": data_map_to_value(&inst.options),
         });
-        if let (Some((key, at)), Some(obj)) = (&rec.last, args.as_object_mut()) {
-            obj.insert(String::from("last"), json!({ "key": key, "at": at }));
+        let last = NonEmptyString::new(inst.name.as_str())
+            .ok()
+            .and_then(|name| opened.engine.source_last(&name));
+        if let (Some(last), Some(obj)) = (last, args.as_object_mut()) {
+            obj.insert(
+                String::from("last"),
+                json!({ "key": last.key.as_str(), "at": last.at.as_str() }),
+            );
         }
         match world.exchange("source:poll", args) {
-            Ok(reply) => open_events(opened, inst, &reply, rec, (reports, err))?,
+            Ok(reply) => open_events(opened, inst, &reply, (reports, err))?,
             Err(message) => reports.report(err, &inst.name, "", message)?,
         }
     }
@@ -334,7 +311,6 @@ fn open_events(
     opened: &mut OpenedTrail,
     inst: &SourceInstance,
     reply: &Value,
-    rec: &mut Recorded,
     (reports, err): (&mut SourceReports, &mut impl Write),
 ) -> Result<(), String> {
     let list = |field: &str| {
@@ -350,16 +326,9 @@ fn open_events(
         reports.report(err, &inst.name, key, format!("SOURCE_EVENT_INVALID: {msg}"))?;
     }
     for event in list("events") {
-        let key = event.get("key").and_then(Value::as_str).unwrap_or("");
-        if rec.keys.contains(key) {
-            continue;
-        }
-        match open_event(opened, inst, &event) {
-            Ok(at) => {
-                rec.keys.insert(key.to_owned());
-                rec.last = Some((key.to_owned(), at));
-            }
-            Err(message) => reports.report(err, &inst.name, key, message)?,
+        if let Err(message) = open_event(opened, inst, &event) {
+            let key = event.get("key").and_then(Value::as_str).unwrap_or("");
+            reports.report(err, &inst.name, key, message)?;
         }
     }
     Ok(())
@@ -369,7 +338,7 @@ fn open_event(
     opened: &mut OpenedTrail,
     inst: &SourceInstance,
     event: &Value,
-) -> Result<String, String> {
+) -> Result<(), String> {
     let text = |field: &str| {
         event
             .get(field)
@@ -390,7 +359,7 @@ fn open_event(
         instance: named(&inst.name)?,
         source: named(&inst.source)?,
         key,
-        at: at.clone(),
+        at,
     };
     let request = OpenCaseRequest {
         protocol,
@@ -403,5 +372,5 @@ fn open_event(
         .engine
         .open_case_from_source(request, origin)
         .map_err(|e| format!("SOURCE_OPEN_REFUSED: {}: {e}", e.code()))?;
-    Ok(at.as_str().to_owned())
+    Ok(())
 }
