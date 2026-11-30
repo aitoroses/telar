@@ -1,7 +1,7 @@
 use super::configuration::{
     ScenarioPlugins, admit_configuration, config_name, installation_call, installation_call_with,
 };
-use super::installation::{evaluate_locked_config, verified_installation};
+use super::installation::{evaluate_locked_config_in, verified_installation_in};
 use super::js_transport::JsTransport;
 use super::read_model::{Now, select_with_read_model};
 use super::refusal::{cli_refusal, render_refusal};
@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
+use std::path::Path;
 use std::thread;
 use telar_core::case::Refusal;
 use telar_core::seat::Principal;
@@ -66,9 +67,10 @@ struct TestReport {
 }
 
 pub(super) fn cmd_test<O: Write, E: Write>(
+    dir: &Path,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let mut loaded = match load_tests() {
+    let mut loaded = match load_tests(dir) {
         Ok(loaded) => loaded,
         Err(refusal) => {
             writeln!(streams.err, "{}", render_refusal(&refusal))?;
@@ -119,12 +121,12 @@ fn prove_all<O: Write, E: Write>(
     Ok(code)
 }
 
-pub(super) fn load_tests() -> Result<LoadedTests, Refusal> {
-    let evaluated = evaluate_locked_config()?;
+pub(super) fn load_tests(dir: &Path) -> Result<LoadedTests, Refusal> {
+    let evaluated = evaluate_locked_config_in(dir)?;
     let config: Value = serde_json::from_str(&evaluated.value.to_json_string())
         .map_err(|err| test_refusal(err.to_string()))?;
     let name = config_name(&config).map_err(test_refusal)?.to_string();
-    let Some((source, module)) = verified_installation()? else {
+    let Some((source, module)) = verified_installation_in(dir)? else {
         return Err(cli_refusal(
             "NO_INSTALLATION",
             "telar.config.ts imports no installation",
