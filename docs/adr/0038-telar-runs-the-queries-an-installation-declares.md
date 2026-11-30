@@ -55,8 +55,9 @@ are exported from `telar/spec` as Standard Schemas. See
 is `{ schema, description? }`: the schema decodes the string a caller gives
 into a value SQLite binds (a string, a finite number or `null`). One function,
 `bindQuery` in `telar/spec`, decodes them for every caller: `telar show <query>
-<arg>...` and the read power's `read.query(query, args)`, which takes the
-query value and one string per argument. The SQL names each argument as `:<name>`, and telar binds them by
+<arg>...` and the read power's `read.query(query, args)`
+([ADR 0050](0050-extensions-read-the-engine-through-their-principals-view.md)),
+which takes the query value and one string per argument. The SQL names each argument as `:<name>`, and telar binds them by
 name where the SQL runs, refusing `INVALID_QUERY` when the SQL's parameters and
 the declared arguments differ. A refused call prints the query's call shape
 built from the argument names and descriptions.

@@ -4,7 +4,7 @@ use rusqlite::types::{Type, Value as SqlValue, ValueRef};
 use rusqlite::{Error as RusqliteError, Row, ToSql, params};
 use serde_json::{Map, Number, Value};
 use std::collections::BTreeSet;
-use telar_core::protocol::{CasesHash, parse_exact_json, sha256_hex};
+use telar_core::protocol::{CasesHash, JsonInteger, parse_exact_json, sha256_hex};
 use telar_core::trail::{
     Entry, Seq, StoreError, StoredEntry, StoredProvenance, StoredSpecArtifact, TrailStore,
 };
@@ -183,11 +183,11 @@ fn sql_value(key: &str, value: &Value) -> Result<SqlValue, String> {
     match value {
         Value::Null => Ok(SqlValue::Null),
         Value::String(text) => Ok(SqlValue::Text(text.clone())),
-        Value::Number(number) => number
-            .to_string()
-            .parse::<i64>()
+        Value::Number(number) => parse_exact_json(&number.to_string())
             .ok()
-            .map(SqlValue::Integer)
+            .as_ref()
+            .and_then(JsonInteger::from_exact)
+            .map(|int| SqlValue::Integer(int.as_i64()))
             .or_else(|| number.as_f64().map(SqlValue::Real))
             .ok_or_else(|| format!("argument {key} is not a number SQLite binds")),
         Value::Bool(_) | Value::Array(_) | Value::Object(_) => {
