@@ -116,7 +116,8 @@ mod tests {
                 | Fact::MessageRead { .. }
                 | Fact::MessageAcked { .. }
                 | Fact::AckMissed { .. }
-                | Fact::AckMissOpenRefused { .. } => None,
+                | Fact::AckMissOpenRefused { .. }
+                | Fact::SpecAdopted { .. } => None,
             })
             .collect();
         assert_eq!(kids.len(), 2);

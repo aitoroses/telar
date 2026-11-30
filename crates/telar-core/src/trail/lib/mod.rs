@@ -704,23 +704,6 @@ impl Fact {
 
     fn write_payload_fields(&self, map: &mut BTreeMap<String, ExactJson>) {
         match self {
-            Self::SpecAdopted {
-                previous,
-                roster,
-                class,
-                by_seat,
-            } => {
-                write_pair(
-                    map,
-                    ("previous", previous.as_str()),
-                    ("roster", roster.as_str()),
-                );
-                write_pair(
-                    map,
-                    ("class", class.as_str()),
-                    ("by_seat", by_seat.as_str()),
-                );
-            }
             Self::CaseOpened { .. } => write_case_opened(self, map),
             Self::CheckObserved {
                 case_id,
@@ -744,7 +727,8 @@ impl Fact {
             | Self::MessageAcked { .. }
             | Self::AckMissed { .. }
             | Self::AckMissOpenRefused { .. } => write_ack_fields(self, map),
-            Self::SeatBound { .. }
+            Self::SpecAdopted { .. }
+            | Self::SeatBound { .. }
             | Self::SeatClosed { .. }
             | Self::RoleAvailabilityChanged { .. }
             | Self::AnswerRecorded { .. }

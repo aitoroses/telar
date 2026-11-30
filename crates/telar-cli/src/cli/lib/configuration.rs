@@ -372,7 +372,7 @@ fn admit_configuration(transport: &mut JsTransport, config: &Value) -> Result<()
         .join("\n"))
 }
 
-fn installation_call(
+pub(super) fn installation_call(
     transport: &mut JsTransport,
     point: &str,
     config: &Value,
@@ -400,7 +400,7 @@ fn installation_call(
     }
 }
 
-fn admit_spec(spec: &Value) -> Result<InstallationSpec, String> {
+pub(super) fn admit_spec(spec: &Value) -> Result<InstallationSpec, String> {
     let spec = parse_exact_json(&spec.to_string()).map_err(|err| err.to_string())?;
     StoredInstallationSpec::from_exact(spec)
         .admit()

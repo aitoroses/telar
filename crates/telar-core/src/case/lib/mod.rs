@@ -594,11 +594,11 @@ impl WorldReducer {
         &self.extension_observations
     }
 
-    pub(super) const fn adopted(&self) -> Option<&adoption::AdoptedVersion> {
+    const fn adopted(&self) -> Option<&adoption::AdoptedVersion> {
         self.adoption.as_ref()
     }
 
-    pub(super) fn record_adoption(&mut self, version: adoption::AdoptedVersion) {
+    fn record_adoption(&mut self, version: adoption::AdoptedVersion) {
         self.adoption = Some(version);
     }
 
@@ -922,12 +922,11 @@ fn apply_fact_to_table(
             to,
             visit,
         } => {
-            let visit = *visit;
             let mv = StepMove {
                 step,
                 from,
                 to,
-                visit,
+                visit: *visit,
             };
             apply_step_taken_t5a(table, spec, case_id, &mv, seams)
         }

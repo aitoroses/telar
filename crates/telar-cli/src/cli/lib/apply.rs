@@ -199,7 +199,7 @@ fn install_trail(
         .map_err(|err| format!("TRAIL_ERROR: {err}"))?;
     if !installed.is_empty() {
         return Err(format!(
-            "TRAIL_EXISTS: {trail_path} already holds a spec; drop --spec to apply to it"
+            "TRAIL_EXISTS: {trail_path} already holds a spec; use telar adopt to adopt a new spec or drop --spec to apply to it"
         ));
     }
     let plugins = plugin_host(plugin_specs)?;

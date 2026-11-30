@@ -1,6 +1,6 @@
 use super::{CasePhase, CaseTable, EngineError, ReplayError, WorldReducer};
 use crate::protocol::{CasesHash, CasesSpec, ClassName, RosterHash};
-use crate::seat::{SeatBinding, SeatId};
+use crate::seat::{SeatBinding, SeatId, SeatRecord};
 use crate::trail::{Entry, Fact};
 use std::collections::BTreeMap;
 
@@ -28,7 +28,7 @@ pub(super) fn authorize_adoption(
     let active = table
         .seats
         .get(seat)
-        .and_then(crate::seat::SeatRecord::as_active)
+        .and_then(SeatRecord::as_active)
         .ok_or_else(|| EngineError::AdoptionRefused {
             reason: format!("seat {seat} is absent or closed"),
         })?;
@@ -43,6 +43,7 @@ pub(super) fn authorize_adoption(
         return Err(EngineError::UnauthorizedClass {
             class: class.as_str().to_owned(),
             role: active.role().as_str().to_owned(),
+            guide: None,
         });
     };
     if !decl.requires.is_empty() {

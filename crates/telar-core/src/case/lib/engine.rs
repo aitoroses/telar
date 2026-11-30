@@ -17,9 +17,9 @@ use super::reducer::has_open_children;
 use super::refusal::{Refusal, error_fix};
 use super::rule_version::{Marker, RuleVersion};
 use super::{
-    AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome,
-    ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table, case_listens_for_check,
-    replay_entries, replay_from_store_with, validate_check_observation,
+    AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome, ReplayError,
+    ReplayedWorld, WorldReducer, apply_entry_to_table, case_listens_for_check, replay_entries,
+    replay_from_store_with, validate_check_observation,
 };
 use crate::protocol::{
     BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FactId, FieldProblems,
@@ -276,7 +276,8 @@ impl EngineError {
             | Self::UnauthorizedClass { guide, .. }
             | Self::OpenChildrenRemain { guide, .. }
             | Self::UnsatisfiedNeed { guide, .. } => guide.as_deref(),
-            Self::Store(_)
+            Self::AdoptionRefused { .. }
+            | Self::Store(_)
             | Self::Replay(_)
             | Self::UnknownProtocol { .. }
             | Self::ForbiddenInitialField { .. }
@@ -477,26 +478,9 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         } else {
             Some(pair_send_gate(spec.cases(), gate)?)
         };
-        let provenance =
-            Provenance::new("engine", None, "adopt").map_err(ReplayError::InvalidTrailEntry)?;
         let cases = spec.into_cases();
         let at = self.clock.now_utc_ms();
-        let fact = Fact::SpecAdopted {
-            previous: plan.previous,
-            roster: plan.roster.clone(),
-            class: plan.class,
-            by_seat: seat.clone(),
-        };
-        let entry = Entry::from_engine(
-            (
-                BatchId::from_counter(self.next_batch),
-                FactId::from_counter(self.next_fact),
-            ),
-            at,
-            plan.next.clone(),
-            provenance,
-            fact,
-        );
+        let entry = self.build_adoption_entry(&plan, seat, at)?;
         self.store
             .put_spec_artifact(cases.cases_hash(), cases.canonical_cases_json(), at)?;
         let seq = self
@@ -519,6 +503,32 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.next_batch = self.next_batch.saturating_add(1);
         self.next_fact = self.next_fact.saturating_add(1);
         Ok(Some(entry.with_seq(seq)))
+    }
+
+    fn build_adoption_entry(
+        &self,
+        plan: &AdoptionPlan,
+        seat: &SeatId,
+        at: TimestampMs,
+    ) -> Result<Entry, EngineError> {
+        let provenance =
+            Provenance::new("engine", None, "adopt").map_err(ReplayError::InvalidTrailEntry)?;
+        let fact = Fact::SpecAdopted {
+            previous: plan.previous.clone(),
+            roster: plan.roster.clone(),
+            class: plan.class.clone(),
+            by_seat: seat.clone(),
+        };
+        Ok(Entry::from_engine(
+            (
+                BatchId::from_counter(self.next_batch),
+                FactId::from_counter(self.next_fact),
+            ),
+            at,
+            plan.next.clone(),
+            provenance,
+            fact,
+        ))
     }
 
     pub fn replay_store(&self, store: &dyn TrailStore) -> Result<ReplayedWorld, ReplayError> {
@@ -763,8 +773,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                     case_id: pid.as_str().to_owned(),
                 });
             }
-            let allowed = self
-                .cases
+            let parent_spec = self.spec_for_case(pid).unwrap_or(&self.cases);
+            let allowed = parent_spec
                 .protocols()
                 .get(&prec.snapshot.protocol)
                 .is_some_and(|pp| pp.children.contains(&req.protocol));
@@ -808,8 +818,12 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                 case_id: case_id.as_str().to_owned(),
             });
         }
-        let validated = ValidatedSeatBinding::new(&role, binding, labels, &self.cases).map_err(
-            |e| match e {
+        let seat_spec = match &binding {
+            SeatBinding::Case { case_id } => self.spec_for_case(case_id).unwrap_or(&self.cases),
+            SeatBinding::All | SeatBinding::Scope { .. } => &self.cases,
+        };
+        let validated =
+            ValidatedSeatBinding::new(&role, binding, labels, seat_spec).map_err(|e| match e {
                 SeatError::UnknownRole { role } => EngineError::UnknownRole { role },
                 SeatError::AllBindingRequiresAllView { .. }
                 | SeatError::InvalidId { .. }
@@ -817,8 +831,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                 | SeatError::LabelValueNotAdmitted { .. } => EngineError::InvalidSeatBinding {
                     reason: e.to_string(),
                 },
-            },
-        )?;
+            })?;
         let seat_id = SeatId::from_counter(self.next_seat);
         let mut staged = self.begin_batch()?;
         let (binding, labels) = validated.into_parts();
@@ -1111,18 +1124,21 @@ pub(super) struct WorldCheck<'a> {
     pub(super) hint: Option<&'a str>,
 }
 
-pub(super) fn check_recipients(
-    (cases, validators): (&CasesSpec, &ValidatorRegistry),
-    (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
-    (check, args): (&CheckId, &DataMap),
-) -> Result<Vec<CaseId>, EngineError> {
-    let declared = cases.checks().get(check).map(|decl| &decl.kind);
-    if matches!(declared, Some(CheckKind::Computed(_))) {
+fn validate_observed_check(
+    spec: &CasesSpec,
+    check: &CheckId,
+    args: &DataMap,
+    validators: &ValidatorRegistry,
+) -> Result<(), EngineError> {
+    if matches!(
+        spec.checks().get(check).map(|decl| &decl.kind),
+        Some(CheckKind::Computed(_))
+    ) {
         return Err(EngineError::ComputedCheckNotObservable {
             check: check.as_str().to_owned(),
         });
     }
-    validate_check_observation(cases, check, args, validators).map_err(|err| match err {
+    validate_check_observation(spec, check, args, validators).map_err(|err| match err {
         CheckArgProblem::UnknownCheck => EngineError::UnknownCheck {
             check: check.as_str().to_owned(),
         },
@@ -1130,15 +1146,43 @@ pub(super) fn check_recipients(
             check: check.as_str().to_owned(),
             message,
         },
-    })?;
-    let listens = |rec: &&CaseRecord| {
-        rec.snapshot.phase() == CasePhase::Open
-            && (artifacts.get(rec.snapshot.spec_version()))
-                .and_then(|spec| spec.protocols().get(rec.snapshot.protocol()))
-                .is_some_and(|proto| case_listens_for_check(proto, rec, check, args))
-    };
-    let open = table.cases.iter().filter(|(_, rec)| listens(rec));
-    Ok(open.map(|(id, _)| id.clone()).collect())
+    })
+}
+
+pub(super) fn check_recipients(
+    (cases, validators): (&CasesSpec, &ValidatorRegistry),
+    (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
+    (check, args): (&CheckId, &DataMap),
+) -> Result<Vec<CaseId>, EngineError> {
+    let mut found_any = false;
+    if cases.checks().contains_key(check) {
+        found_any = true;
+        validate_observed_check(cases, check, args, validators)?;
+    }
+    let mut recipients = Vec::new();
+    for (id, rec) in &table.cases {
+        if rec.snapshot.phase() != CasePhase::Open {
+            continue;
+        }
+        let Some(spec) = artifacts.get(rec.snapshot.spec_version()) else {
+            continue;
+        };
+        if spec
+            .protocols()
+            .get(rec.snapshot.protocol())
+            .is_some_and(|proto| case_listens_for_check(proto, rec, check, args))
+        {
+            found_any = true;
+            validate_observed_check(spec, check, args, validators)?;
+            recipients.push(id.clone());
+        }
+    }
+    if !found_any {
+        return Err(EngineError::UnknownCheck {
+            check: check.as_str().to_owned(),
+        });
+    }
+    Ok(recipients)
 }
 
 pub(super) struct Stager<'a> {
@@ -1192,7 +1236,13 @@ impl<'a> Stager<'a> {
         staged: &mut StagedBatch,
     ) -> Result<(), EngineError> {
         while let Some(effect) = staged.table.pending_effects.front().cloned() {
-            let (method, fact) = pending_effect_to_fact(effect, staged, self.cases);
+            let effect_cases = staged
+                .table
+                .cases
+                .get(effect.owner_case_id())
+                .and_then(|rec| self.artifacts.get(rec.snapshot.spec_version()))
+                .unwrap_or(self.cases);
+            let (method, fact) = pending_effect_to_fact(effect, staged, effect_cases);
             self.stage(staged, method, fact)?;
         }
         Ok(())
@@ -1404,6 +1454,44 @@ impl<'a> Stager<'a> {
         })
     }
 
+    fn entry_spec_version(&self, staged: &StagedBatch, fact: &Fact) -> CasesHash {
+        if let Fact::CaseOpened { origin, .. } = fact {
+            return match origin {
+                OpenOrigin::External => self.cases.cases_hash().clone(),
+                OpenOrigin::ChildEffect { parent_case_id, .. } => {
+                    staged.table.cases.get(parent_case_id).map_or_else(
+                        || self.cases.cases_hash().clone(),
+                        |rec| rec.snapshot.spec_version().clone(),
+                    )
+                }
+                OpenOrigin::AckMissed { message, .. } => staged
+                    .table
+                    .cases
+                    .values()
+                    .find(|rec| rec.messages.iter().any(|m| &m.fact_id == message))
+                    .map_or_else(
+                        || self.cases.cases_hash().clone(),
+                        |rec| rec.snapshot.spec_version().clone(),
+                    ),
+            };
+        }
+        if let Fact::SeatBound { binding, .. } = fact {
+            return match binding {
+                SeatBinding::Case { case_id } => staged.table.cases.get(case_id).map_or_else(
+                    || self.cases.cases_hash().clone(),
+                    |rec| rec.snapshot.spec_version().clone(),
+                ),
+                SeatBinding::All | SeatBinding::Scope { .. } => self.cases.cases_hash().clone(),
+            };
+        }
+        fact.case_id()
+            .and_then(|cid| staged.table.cases.get(cid))
+            .map_or_else(
+                || self.cases.cases_hash().clone(),
+                |rec| rec.snapshot.spec_version().clone(),
+            )
+    }
+
     pub(super) fn entry_for(
         &self,
         staged: &mut StagedBatch,
@@ -1412,16 +1500,7 @@ impl<'a> Stager<'a> {
     ) -> Entry {
         let id = FactId::from_counter(staged.next_fact);
         staged.next_fact = staged.next_fact.saturating_add(1);
-        let spec_version = if matches!(fact, Fact::CaseOpened { .. } | Fact::SeatBound { .. }) {
-            self.cases.cases_hash().clone()
-        } else {
-            fact.case_id()
-                .and_then(|cid| staged.table.cases.get(cid))
-                .map_or_else(
-                    || self.cases.cases_hash().clone(),
-                    |rec| rec.snapshot.spec_version().clone(),
-                )
-        };
+        let spec_version = self.entry_spec_version(staged, &fact);
         Entry::from_engine(
             (staged.batch_id.clone(), id),
             staged.at,
