@@ -184,7 +184,7 @@ Every verb reads its context from `telar.config.ts`, the installation's home, an
 - [GLOSSARY.md](GLOSSARY.md) defines core concepts and vocabulary.
 - [docs/what-you-can-build.md](docs/what-you-can-build.md) explains patterns built on the three needs.
 - [docs/reference/actions.md](docs/reference/actions.md) describes action declarations, grants, and built-in std actions.
-- [docs/reference/trail.md](docs/reference/trail.md) describes `telar.trail/1` tables, fact kinds, and the labels and readings vocabularies.
+- [docs/reference/trail.md](docs/reference/trail.md) describes `telar.trail/1` tables and fact kinds.
 - [docs/structure.md](docs/structure.md) explains structural rules A1 to A7.
 - [docs/adr/](docs/adr/) holds architecture decision records.
 - [packages/telar/README.md](packages/telar/README.md) documents the `telar/spec`, `telar/std`, and `telar/scenario` authoring API.

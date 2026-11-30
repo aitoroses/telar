@@ -40,7 +40,7 @@ Read-only queries run under `PRAGMA query_only = ON` and read payload fields wit
 
 ## Fact kinds
 
-`telar.trail/1` defines 26 fact kinds in `Fact::KINDS`.
+Each row in `facts` uses one of the `Fact::KINDS` values below.
 
 | Kind | `case_id` column | Payload fields |
 | --- | --- | --- |
@@ -71,21 +71,9 @@ Read-only queries run under `PRAGMA query_only = ON` and read payload fields wit
 | `action-requested` | case | `case_id`, `step`, `action`, `args` |
 | `action-completed` | case | `case_id`, `request` (fact id), `action`, `ok`, `output`. Optional: `code` |
 
-## Labels and readings vocabularies
+## Seat labels
 
-Two vocabularies stay opaque to `telar-core` and are fixed by std so queries across installations read the same keys.
-
-| Vocabulary | Keys | Value type | Written on | Source |
-| --- | --- | --- | --- | --- |
-| `labels` | `runner`, `model`, `effort`, `account`, `runtime`, `thread` | string | `seat-bound` (a label change appends a new `seat-bound` fact) | Runner `Report.labels` |
-| `readings` (work) | `tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs` | number | `work-recorded` (`{ seat, work_id, started_at, ended_at, readings }`) | Runner `Report.work` |
-| `readings` (observer) | `tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs` | number | `check-observed` evidence | Observer `Evidence.readings` |
-
-An unknown value is absent, never `0`.
-
-The trail stores every value a measure reads: seat labels, work readings, and observer evidence. Detail that no measure reads, such as transcripts or tool calls, stays in the runner's own store and is joined on demand by the `thread` label or `Report.ref`.
-
-`work-recorded` and observer evidence fields on `check-observed` are additive `telar.trail/1` additions scheduled in separate slices.
+A `seat-bound` fact may carry an opaque `labels` map of string keys and string values. `telar-core` stores and validates the map without interpreting its keys.
 
 ## Versioning
 
