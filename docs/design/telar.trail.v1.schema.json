@@ -113,7 +113,8 @@
         "origin": {"oneOf": [
           {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "external"}}},
           {"type": "object", "additionalProperties": false, "required": ["kind", "parent_case_id", "parent_step"], "properties": {"kind": {"const": "child-effect"}, "parent_case_id": {"$ref": "#/$defs/case_id"}, "parent_step": {"$ref": "#/$defs/name"}}},
-          {"type": "object", "additionalProperties": false, "required": ["kind", "message", "attempt"], "properties": {"kind": {"const": "ack-missed"}, "message": {"$ref": "#/$defs/fact_id"}, "attempt": {"$ref": "#/$defs/attempt"}}}
+          {"type": "object", "additionalProperties": false, "required": ["kind", "message", "attempt"], "properties": {"kind": {"const": "ack-missed"}, "message": {"$ref": "#/$defs/fact_id"}, "attempt": {"$ref": "#/$defs/attempt"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "instance", "source", "key", "at"], "properties": {"kind": {"const": "source"}, "instance": {"$ref": "#/$defs/text"}, "source": {"$ref": "#/$defs/text"}, "key": {"$ref": "#/$defs/text"}, "at": {"$ref": "#/$defs/text"}}}
         ]},
         "data": {"$ref": "#/$defs/data"},
         "links_bounds": {"const": true},

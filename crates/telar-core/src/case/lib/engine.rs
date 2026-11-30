@@ -35,7 +35,7 @@ use crate::seat::{
 use crate::trail::{
     BatchId, CheckEvidence, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation,
     ExtensionPoint, Fact, InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, Seq,
-    StepIndex, StoreError, TrailStore,
+    SourceEvent, StepIndex, StoreError, TrailStore,
 };
 use crate::world::{
     CheckEvaluator, Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs,
@@ -870,6 +870,22 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     pub fn open_case_with(&mut self, req: OpenCaseRequest) -> Result<OpenedCase, EngineError> {
+        self.open_external(req, OpenOrigin::External)
+    }
+
+    pub fn open_case_from_source(
+        &mut self,
+        req: OpenCaseRequest,
+        event: SourceEvent,
+    ) -> Result<OpenedCase, EngineError> {
+        self.open_external(req, OpenOrigin::Source(event))
+    }
+
+    fn open_external(
+        &mut self,
+        req: OpenCaseRequest,
+        origin: OpenOrigin,
+    ) -> Result<OpenedCase, EngineError> {
         let proto = self.validate_open_request(&req)?;
         let admitted = admit_external_open_data(
             proto,
@@ -900,7 +916,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         .into_inner();
         let mut staged = self.begin_batch()?;
         let case_id = CaseId::from_counter(staged.next_case);
-        let open = (req.protocol, req.for_role, OpenOrigin::External, admitted);
+        let open = (req.protocol, req.for_role, origin, admitted);
         let fact = opened_fact(&mut staged, &self.cases, open, (req.parent, req.scope));
         self.stage(&mut staged, "open", fact)?;
         let entries = self.commit_batch(staged)?;
@@ -1626,7 +1642,7 @@ impl<'a> Stager<'a> {
     fn entry_spec_version(&self, staged: &StagedBatch, fact: &Fact) -> CasesHash {
         if let Fact::CaseOpened { origin, .. } = fact {
             return match origin {
-                OpenOrigin::External => self.cases.cases_hash().clone(),
+                OpenOrigin::External | OpenOrigin::Source(_) => self.cases.cases_hash().clone(),
                 OpenOrigin::ChildEffect { parent_case_id, .. } => {
                     staged.table.cases.get(parent_case_id).map_or_else(
                         || self.cases.cases_hash().clone(),
