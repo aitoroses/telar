@@ -79,6 +79,31 @@ export const demo = defineInstallation({ name: "demo", spec, queries: [factsOf] 
 
 In TypeScript, `bindQuery(query, { kind: "case-opened" })` decodes the arguments the same way and returns the SQL and its named parameters, or the issues, each with the argument's path.
 
+## The contract
+
+`checkQuery(query, fixture)` from `telar/contract` returns the violations of the query contract, empty when it holds. std runs it on `judgmentAccuracy`. Run it in your installation's tests against each query you declare. `select` runs one statement on a trail you build, so the suite needs no runtime of its own. Back it with `node:sqlite`, which refuses a named parameter the SQL does not name.
+
+```ts
+import { DatabaseSync } from "node:sqlite";
+import { checkQuery } from "telar/contract";
+
+const db = new DatabaseSync(":memory:"); // create facts and insert the rows the query reads
+expect(checkQuery(factsOf, {
+  select: (sql, params) => db.prepare(sql).all(params),
+  args: { kind: "case-opened" },
+  rows: [{ n: 1 }],
+  invalidArgs: [{ args: { kind: "" }, path: ["kind"] }],
+})).toEqual([]);
+```
+
+| Rule | Holds when |
+|---|---|
+| `name` | the name matches `^[a-z][a-z0-9-]*$` |
+| `args` | the fixture's args bind; each `invalidArgs` entry, a missing argument and an extra one are refused at their path |
+| `params` | the SQL names exactly the declared arguments as `:<name>` |
+| `rows` | the rows decode with `row` and equal `fixture.rows`, which is not empty |
+| `pure` | two runs with the same args return the same rows |
+
 ## Refusal codes
 
 | Code | When |
