@@ -1,6 +1,6 @@
 # Observers
 
-An observed check in `telar.spec/1` may declare how `telar host` (and `world.network` in scenarios) reads the world for it. See [ADR 0045](../adr/0045-an-observed-check-names-a-std-observer-and-the-host-reads-the-world-under-grants.md) and [telar.trail/1](../design/telar.trail.v1.schema.json).
+An observed check in `telar.spec/1` may declare how `telar host` (and `world.network` or `world.process` in scenarios) reads the world for it. See [ADR 0045](../adr/0045-an-observed-check-names-a-std-observer-and-the-host-reads-the-world-under-grants.md) and [telar.trail/1](../design/telar.trail.v1.schema.json).
 
 ## Contract
 
@@ -19,7 +19,7 @@ type Readings = Record<string, number>
 - An observer's powers are granted under its id's namespace: `telar.std/...` observers under `roster.grants["telar.std"]`, `acme/observe/<name>/<v>` under `roster.grants.acme`. The host sets the grantee from the observer it calls.
 - When an observer answers `ok: null`, no `check-observed` fact is written and the check stays awaited.
 - When an observer answers `ok: true | false`, `telar` writes `check-observed` with optional `evidence` (omitted when empty).
-- A scenario can stand in for any observer, including the `command` observer that scenarios do not run: a `world-event` check step may carry `evidence` in the same `Evidence` shape, and `telar test` writes it on the `check-observed` fact. The step takes `hint` or `evidence`, not both.
+- A scenario can also stand in for any observer: a `world-event` check step may carry `evidence` in the same `Evidence` shape, and `telar test` writes it on the `check-observed` fact. The step takes `hint` or `evidence`, not both.
 - Observer failures are isolated per awaited check: the pass continues for other checks, and the failed check carries `{ code, message, fix }` in `awaitedChecks` of `telar.show/1`.
 
 ## An installation's observers
@@ -40,7 +40,14 @@ const flag = defineObserver({
 - `telar check` admits `observe.params` that hold no `$check` reference with the observer's schema, and refuses bad params with `INVALID_OBSERVER_PARAMS` at `checks.<id>.observe.params.<path>`. Params with a `$check` reference are checked per check at host time.
 - `telar host` resolves `$check`, calls the observer through the installation's QuickJS transport, and records its answer as for a std observer. An answer that breaks the shape below fails the check with `INVALID_OBSERVER_RESPONSE`.
 - A thrown `ObserverError(code, message)` fails the check with that code. A refused power fails it with `GRANT_REFUSED`.
-- Scenarios do not yet step an installation's observers.
+- A scenario runs the installation's observers when its world has `network` stubs or `process`, a list of process stubs (an empty list counts). After each step, every awaited check is observed as the host does. `powers.process` answers from the first stub matching `executable` (and `args` and `stdin` when the stub gives them), with `startedAt` and `endedAt` fixed at `1970-01-01T00:00:00Z`, as network stubs are. The grant rule is the host's own, shared code: the grantee is the namespace of the observer called, and an ungranted call is `GRANT_REFUSED`. An unmatched call is `PROCESS_UNSTUBBED`, and a `cwd` that leaves the checkout is `CWD_OUTSIDE_CHECKOUT`. A failure names the world key of the stubs that refused (`world.process.<check>` or `world.network.<check>`), or `world.<check>` when the observer failed by itself. Without either, checks wait for `world-event` steps.
+
+```ts
+scenario({ id, title, spec, world: { process: [
+  { executable: "health", stdout: '{"ok":true}' },   // commandObserver, granted under telar.std
+  { executable: "flags", stdout: "on" },              // acme/observe/flag/1, granted under acme
+] } })
+```
 
 ### The contract: `checkObserver`
 

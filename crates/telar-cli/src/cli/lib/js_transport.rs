@@ -1,7 +1,9 @@
 use super::network_bridge::GrantedJsNetworkBridge;
+use super::process_stub::StubProcess;
 use super::sdk::sdk_js_modules;
 use std::collections::BTreeSet;
 use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use telar_core::protocol::RosterSpec;
 use telar_js::plugin::{
@@ -9,12 +11,12 @@ use telar_js::plugin::{
     VerifiedModule,
 };
 use telar_powers::process::{CallDeadline, ProcessError};
-use telar_scenario::loader::NetworkStub;
+use telar_scenario::loader::{NetworkStub, ProcessStub};
 use telar_scenario::plugin::{
     PluginError, PluginTransport, StdioFrame, TransportFactory, decode_wire_frame,
     encode_wire_frame,
 };
-use telar_std::host::{GrantedBridge, WorldProcess, exchange_granted};
+use telar_std::host::{GrantedProcess, NamedBridge, WorldProcess, exchange_granted};
 
 struct JsWorld(Arc<dyn WorldProcess>);
 
@@ -43,10 +45,62 @@ pub(super) struct HostBridges {
     pub(super) read: Option<Arc<dyn JsReadBridge>>,
 }
 
+#[derive(Clone, Default)]
+struct WorldBridges {
+    process: Option<Arc<GrantedProcess<StubProcess>>>,
+    network: Option<Arc<GrantedJsNetworkBridge>>,
+}
+
+impl WorldBridges {
+    fn open(roster: &RosterSpec, stubs: &WorldStubs) -> Self {
+        Self {
+            process: stubs.process.as_ref().map(|process| {
+                Arc::new(GrantedProcess::new(
+                    roster.clone(),
+                    PathBuf::new(),
+                    StubProcess(process.clone()),
+                ))
+            }),
+            network: (!stubs.network.is_empty()).then(|| {
+                Arc::new(GrantedJsNetworkBridge::new_stub(
+                    roster.clone(),
+                    stubs.network.clone(),
+                ))
+            }),
+        }
+    }
+
+    fn named(&self) -> Vec<NamedBridge<'_>> {
+        let mut named: Vec<NamedBridge<'_>> = Vec::new();
+        if let Some(process) = &self.process {
+            named.push(("world.process", process.as_ref()));
+        }
+        if let Some(network) = &self.network {
+            named.push(("world.network", network.as_ref()));
+        }
+        named
+    }
+
+    fn host_bridges(&self) -> HostBridges {
+        HostBridges {
+            process: self.process.clone().map(|process| {
+                let world: Arc<dyn WorldProcess> = process;
+                js_process(world)
+            }),
+            network: self.network.clone().map(|network| {
+                let bridge: Arc<dyn JsNetworkBridge> = network;
+                bridge
+            }),
+            read: None,
+        }
+    }
+}
+
 pub(super) struct JsTransport {
     plugin: JsPlugin,
     declaration: StdioFrame,
-    network_bridge: AssertUnwindSafe<Option<Arc<GrantedJsNetworkBridge>>>,
+    world: AssertUnwindSafe<WorldBridges>,
+    refused_by: Option<&'static str>,
 }
 
 impl JsTransport {
@@ -57,19 +111,13 @@ impl JsTransport {
         Self::open_with_powers(module, HostBridges::default(), deadline)
     }
 
-    pub(super) fn open_with_stub_network(
+    fn open_with_world_stubs(
         module: &VerifiedModule,
-        bridge: Arc<GrantedJsNetworkBridge>,
+        world: WorldBridges,
         deadline: CallDeadline,
     ) -> Result<Self, PluginError> {
-        let cloned = Arc::clone(&bridge);
-        let dyn_bridge: Arc<dyn JsNetworkBridge> = cloned;
-        let bridges = HostBridges {
-            network: Some(dyn_bridge),
-            ..HostBridges::default()
-        };
-        let mut transport = Self::open_with_powers(module, bridges, deadline)?;
-        transport.network_bridge = AssertUnwindSafe(Some(bridge));
+        let mut transport = Self::open_with_powers(module, world.host_bridges(), deadline)?;
+        transport.world = AssertUnwindSafe(world);
         Ok(transport)
     }
 
@@ -99,7 +147,8 @@ impl JsTransport {
         Ok(Self {
             plugin,
             declaration,
-            network_bridge: AssertUnwindSafe(None),
+            world: AssertUnwindSafe(WorldBridges::default()),
+            refused_by: None,
         })
     }
 
@@ -138,37 +187,43 @@ impl PluginTransport for JsTransport {
         call: &StdioFrame,
         deadline: CallDeadline,
     ) -> Result<StdioFrame, PluginError> {
+        self.refused_by = None;
+        let world = self.world.0.clone();
+        let named = world.named();
         let (
             StdioFrame::Call {
                 point,
                 args: Some(args),
                 ..
             },
-            Some(bridge),
-        ) = (call, self.network_bridge.0.as_ref())
+            false,
+        ) = (call, named.is_empty())
         else {
             return self.exchange_line(call, deadline);
         };
-        let bridge = Arc::clone(bridge);
-        let bridges: [&dyn GrantedBridge; 1] = [bridge.as_ref()];
-        let granted = exchange_granted(&bridges, point, args.clone(), |_| {
+        let granted = exchange_granted(&named, point, args.clone(), |_| {
             self.exchange_line(call, deadline)
         });
         let refused = match &granted.reply {
             Ok(StdioFrame::Error { code, message, .. }) => granted
                 .refusal_for(code, message)
-                .map(|refusal| refusal.message().to_owned()),
+                .map(|(by, refusal)| (by, refusal.message().to_owned())),
             Ok(_) | Err(_) => None,
         };
         let mut decoded = granted.reply?;
-        if let (Some(refused), StdioFrame::Error { message, .. }) = (refused, &mut decoded) {
+        if let (Some((by, refused)), StdioFrame::Error { message, .. }) = (refused, &mut decoded) {
             *message = refused;
+            self.refused_by = Some(by);
         }
         Ok(decoded)
     }
 
     fn shutdown(self: Box<Self>) -> Result<(), PluginError> {
         Ok(())
+    }
+
+    fn refused_by(&self) -> Option<&'static str> {
+        self.refused_by
     }
 }
 
@@ -191,15 +246,20 @@ fn timeout(deadline: CallDeadline) -> PluginError {
     })
 }
 
-struct StubNetwork {
+pub(super) struct WorldStubs {
+    pub(super) network: Vec<NetworkStub>,
+    pub(super) process: Option<Vec<ProcessStub>>,
+}
+
+struct StubWorld {
     roster: RosterSpec,
-    stubs: Vec<NetworkStub>,
+    stubs: WorldStubs,
 }
 
 pub(super) struct JsFactory {
     module: VerifiedModule,
     first: Mutex<Option<JsTransport>>,
-    stub_network: Option<StubNetwork>,
+    stub_world: Option<StubWorld>,
 }
 
 impl JsFactory {
@@ -207,19 +267,19 @@ impl JsFactory {
         Self {
             module,
             first: Mutex::new(Some(first)),
-            stub_network: None,
+            stub_world: None,
         }
     }
 
-    pub(super) const fn with_network_stub(
+    pub(super) const fn with_world_stubs(
         module: VerifiedModule,
         roster: RosterSpec,
-        stubs: Vec<NetworkStub>,
+        stubs: WorldStubs,
     ) -> Self {
         Self {
             module,
             first: Mutex::new(None),
-            stub_network: Some(StubNetwork { roster, stubs }),
+            stub_world: Some(StubWorld { roster, stubs }),
         }
     }
 }
@@ -233,14 +293,11 @@ impl TransportFactory for JsFactory {
                 message: err.to_string(),
             })?
             .take();
-        let transport = match (first, &self.stub_network) {
+        let transport = match (first, &self.stub_world) {
             (Some(transport), _) => transport,
             (None, Some(stub)) => {
-                let bridge = Arc::new(GrantedJsNetworkBridge::new_stub(
-                    stub.roster.clone(),
-                    stub.stubs.clone(),
-                ));
-                JsTransport::open_with_stub_network(&self.module, bridge, deadline)?
+                let world = WorldBridges::open(&stub.roster, &stub.stubs);
+                JsTransport::open_with_world_stubs(&self.module, world, deadline)?
             }
             (None, None) => JsTransport::open(&self.module, deadline)?,
         };

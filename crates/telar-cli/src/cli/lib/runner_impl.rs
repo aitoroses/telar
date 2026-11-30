@@ -22,7 +22,7 @@ use telar_powers::clock::ClockPower;
 use telar_powers::process::{CallDeadline, CommandRequest, ProcessError, ProcessPower};
 use telar_scenario::plugin::{DeclaredPlugin, PluginTransport, StdioFrame};
 use telar_std::host::{
-    GrantedBridge, GrantedProcess, GrantedRequest, ProcessExecutor, ProcessFailure, ProcessRun,
+    GrantedProcess, GrantedRequest, NamedBridge, ProcessExecutor, ProcessFailure, ProcessRun,
     RunnerReport, WorldProcess, exchange_granted, format_utc_iso, grant_refused,
     parse_runner_report,
 };
@@ -451,10 +451,12 @@ impl InstallationWorld {
         let code = error_code(point);
         self.call_seq = self.call_seq.saturating_add(1);
         let id = format!("r-{}", self.call_seq);
-        let mut bridges: Vec<&dyn GrantedBridge> =
-            vec![self.bridge.as_ref(), self.network_bridge.as_ref()];
+        let mut bridges: Vec<NamedBridge<'_>> = vec![
+            ("process", self.bridge.as_ref()),
+            ("network", self.network_bridge.as_ref()),
+        ];
         if let Some(reader) = &self.reader {
-            bridges.push(reader.as_ref());
+            bridges.push(("read", reader.as_ref()));
         }
         let transport = &mut self.transport;
         let granted = exchange_granted(&bridges, point, args, |args| {
@@ -481,7 +483,7 @@ impl InstallationWorld {
                 message,
             } if *rid == id => Err(granted
                 .refusal_for(code, message)
-                .map_or_else(|| map_js_err(code, message), render_refusal)),
+                .map_or_else(|| map_js_err(code, message), |(_, r)| render_refusal(r))),
             StdioFrame::Answer { .. }
             | StdioFrame::Error { .. }
             | StdioFrame::Call { .. }
