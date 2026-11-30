@@ -6,6 +6,8 @@ import {
   issueText,
   queryUsage,
   type Query,
+  type QueryArgInput,
+  type QueryArgs,
   type QueryParam,
 } from "./query.js";
 import { PowerError, hostWorldPowers } from "./powers.js";
@@ -32,10 +34,11 @@ export interface InstallationConfigBase<
   readonly sources?: SourcesConfig<Sources> | undefined;
 }
 
-export interface TrailProof {
-  readonly name: string;
-  readonly sql: string;
-  readonly rows: readonly Readonly<Record<string, unknown>>[];
+/** Runs a declared query on the scenario's trail, as `telar show` runs it, and expects its decoded rows. */
+export interface TrailProof<Row = unknown, A extends QueryArgs = QueryArgs> {
+  readonly query: Query<Row, A>;
+  readonly args?: QueryArgInput<A>;
+  readonly rows: readonly Row[];
 }
 
 export interface InstallationTest {
@@ -243,6 +246,22 @@ function resolveQuery(queries: ReadonlyMap<string, Query>, args: unknown): Query
   return bound;
 }
 
+function proofWire(queries: ReadonlyMap<string, Query>, proof: TrailProof): unknown {
+  const { query } = proof;
+  if (queries.get(query.name) !== query) {
+    throw new QueryError(
+      "UNKNOWN_QUERY",
+      `proof query ${query.name} is not declared; list it in defineInstallation({ queries })`,
+    );
+  }
+  const bound = bindQuery(query, proof.args ?? {});
+  if (!bound.ok) {
+    const detail = bound.issues.map(issueText).join("; ");
+    throw new QueryError("INVALID_QUERY_ARGS", `proof of ${query.name}: ${detail}`);
+  }
+  return { query: query.name, sql: bound.sql, params: bound.params, rows: proof.rows };
+}
+
 function queryRows(queries: ReadonlyMap<string, Query>, args: unknown): readonly unknown[] {
   const name = isRec(args) ? args["name"] : undefined;
   const query = typeof name === "string" ? queries.get(name) : undefined;
@@ -434,7 +453,11 @@ export function defineInstallation(
       if (point === "install:test") {
         const cfg = readConfigArg(args, input);
         const compiled = resolveCompiledSpec(cfg);
-        const tests = input.test !== undefined ? [...input.test(cfg, compiled)] : [];
+        const tests = (input.test !== undefined ? [...input.test(cfg, compiled)] : []).map((test) =>
+          test.proofs === undefined
+            ? test
+            : { ...test, proofs: test.proofs.map((proof) => proofWire(queries, proof)) },
+        );
         return { type: "answer", id, value: tests };
       }
       if (point === "install:query") {
