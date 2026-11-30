@@ -180,7 +180,7 @@ describe("checkRunner (telar/contract)", () => {
       execFileSync(bin, ["init", "./installation.mjs"], { cwd: dir, env, stdio: "pipe" });
       writeFileSync(
         join(dir, "telar.config.ts"),
-        `import { acme as i } from "./installation.mjs";\nexport default { ...i.config({ name: "acme", seating: { runner: ${JSON.stringify(CLAUDE_CODE_RUNNER_ID)}, options: { model: "sonnet", effort: "high" }, roles: { worker: { binding: "case" } } } }), initialCases: [{ kind: "open", protocol: "work", data: { title: "C" } }] };\n`,
+        `import { acme as i } from "./installation.mjs";\nexport default { ...i.config({ name: "acme", seating: { runner: ${JSON.stringify(CLAUDE_CODE_RUNNER_ID)}, options: { model: "sonnet", effort: "high" }, roles: { worker: { manual: false } } } }), initialCases: [{ kind: "open", protocol: "work", data: { title: "C" } }] };\n`,
       );
       execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });
       execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });

@@ -1,4 +1,4 @@
-use super::config::{BindingChoice, HostConfig, SeatingMode, parse_host_config_from_value};
+use super::config::{HostConfig, SeatingMode, parse_host_config_from_value};
 use super::configuration::admit_config_for_host;
 use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, live_clock, lock_for_write,
@@ -24,10 +24,8 @@ use std::env;
 use std::io::{self, Write};
 use std::rc::Rc;
 use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt};
-use telar_core::protocol::{
-    CaseId, FieldName, LabelKey, LabelValue, NonEmptyString, RoleName, data_map_to_value,
-};
-use telar_core::seat::{LEGACY_SCOPE_FIELD, SeatId, SeatKey, SeatLabels};
+use telar_core::protocol::{LabelKey, LabelValue, RoleName, data_map_to_value};
+use telar_core::seat::{SeatId, SeatKey, SeatLabels};
 use telar_core::world::{Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
 use telar_powers::process::ExitCode;
@@ -188,12 +186,7 @@ fn execute_pass(
 ) -> Result<String, String> {
     let trail = home.trail_path_str()?;
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(plugin_set))));
-    let mut opened = open_trail_with(
-        &trail,
-        TrailMode::ReadWrite,
-        plugins,
-        slice::from_ref(config.spec.cases()),
-    )?;
+    let mut opened = open_trail_with(&trail, TrailMode::ReadWrite, plugins, Some(&config.spec))?;
     let seats = prepare_pass_state(&mut opened, config, home, (reports, err))?;
     run_seat_nudge_pass(config, home, &mut opened, &seats)?;
     let ended = close_ended_seats(&mut opened, config, home)?;
@@ -341,7 +334,9 @@ fn bind_unseated_debts(opened: &mut OpenedTrail, config: &HostConfig) -> Result<
         if !debt.is_waiting() || is_manual_role(config, debt.role().as_str()) {
             continue;
         }
-        let binding = resolve_binding(&opened.engine, config, debt);
+        let Some(binding) = opened.engine.seat_key_for(debt.role(), debt.case_id()) else {
+            continue;
+        };
         let labels = required_labels(debt);
         let key = seat_dedup_key(debt.role(), &binding, &labels);
         if existing.insert(key) {
@@ -365,42 +360,6 @@ fn is_manual_role(config: &HostConfig, role: &str) -> bool {
         .roles
         .get(role)
         .is_some_and(|r| r.mode == SeatingMode::Manual)
-}
-
-fn resolve_binding(engine: &TrailEngine, config: &HostConfig, debt: &OpenDebt) -> SeatKey {
-    let configured = config
-        .seating
-        .roles
-        .get(debt.role().as_str())
-        .and_then(|r| r.binding);
-    match configured {
-        Some(BindingChoice::All) => SeatKey::All,
-        Some(BindingChoice::Case) | None => SeatKey::Case {
-            case_id: debt.case_id().clone(),
-        },
-        Some(BindingChoice::Scope) => scope_for_case(engine, debt.case_id())
-            .zip(FieldName::new(LEGACY_SCOPE_FIELD).ok())
-            .map_or(SeatKey::All, |(value, field)| SeatKey::Field {
-                field,
-                value,
-            }),
-    }
-}
-
-fn scope_for_case(engine: &TrailEngine, case_id: &CaseId) -> Option<NonEmptyString> {
-    let mut current = Some(case_id.clone());
-    let mut seen = BTreeSet::new();
-    while let Some(cid) = current {
-        if !seen.insert(cid.clone()) {
-            return None;
-        }
-        let snap = engine.snapshot(&cid)?;
-        if let Some(scope) = snap.scope() {
-            return NonEmptyString::new(scope).ok();
-        }
-        current = snap.parent().cloned();
-    }
-    None
 }
 
 fn required_labels(debt: &OpenDebt) -> SeatLabels {

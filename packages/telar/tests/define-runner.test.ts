@@ -201,7 +201,7 @@ describe("defineRunner", () => {
           options: { model: "sonnet" },
           roles: {
             worker: {
-              binding: "case",
+              manual: false,
               runner: "telar.std/runner/claude-code/1",
               options: { effort: "low" },
             },
@@ -220,7 +220,7 @@ describe("defineRunner", () => {
       options: { model: "opus" },
       roles: {
         worker: {
-          binding: "case",
+          manual: false,
           runner: "telar.std/runner/claude-code/1",
           options: { effort: "low", model: "haiku" },
         },

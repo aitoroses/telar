@@ -67,6 +67,9 @@ pub(super) fn error_fix(err: &EngineError) -> String {
     if let EngineError::UnauthorizedClass { class, .. } = err {
         return format!("submit from a seat authorized for class {class}");
     }
+    if let EngineError::BindingKindMismatch { role, binding } = err {
+        return format!("bind {role} by {binding}");
+    }
     if let EngineError::AdoptionRefused { .. } = err {
         return String::from(
             "use an active governing-class seat and keep open cases' send hook compatible",
@@ -90,7 +93,8 @@ const fn static_error_fix(err: &EngineError) -> &'static str {
         }
         EngineError::UnknownSeat { .. }
         | EngineError::SeatClosed { .. }
-        | EngineError::SeatNotEligible { .. } => "use an active seat eligible for this case",
+        | EngineError::SeatNotEligible { .. }
+        | EngineError::BindingKindMismatch { .. } => "use an active seat eligible for this case",
         EngineError::DebtNotOpen { .. } => "check current open debts before acting",
         EngineError::MessageNotDelivered { .. } => {
             "read or answer only messages delivered to this seat"

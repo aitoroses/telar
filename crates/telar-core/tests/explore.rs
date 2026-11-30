@@ -374,10 +374,15 @@ mod tests {
                 ack_spec(&mut spec);
                 follow_spec(&mut spec);
             }
-            if profile == Profile::Blind {
+            let owner = if profile == Profile::Blind {
                 spec["protocols"]["conv"]["roleViews"] = json!({"owner": {"view": "blind"}});
                 moves_spec(&mut spec);
-            }
+                json!({"by": "ancestor", "protocol": "conv"})
+            } else {
+                json!({"by": "all"})
+            };
+            spec["roster"]["bindings"] = json!({"cos": {"by": "all"}, "owner": owner,
+                "lead": {"by": "field", "field": "project"}});
             let stored = StoredInstallationSpec::from_json_str(&spec.to_string());
             stored.unwrap().admit().unwrap()
         })
@@ -407,17 +412,26 @@ mod tests {
         let area = payload(&[("area", "alpha")]);
         let root = eng.open_case(&ProtocolName::new("conv").unwrap(), area);
         let root = root.unwrap().case_id;
-        let reader = SeatKey::Case {
-            case_id: root.clone(),
+        let blind = profile == Profile::Blind;
+        let owner = if blind {
+            eng.seat_key_for(&role("owner"), &root).unwrap()
+        } else {
+            SeatKey::All
+        };
+        let area = SeatKey::Ancestor {
+            protocol: ProtocolName::new("conv").unwrap(),
+            case_id: root,
         };
         let bindings = [
             ("cos", SeatKey::All),
-            ("owner", SeatKey::All),
+            ("owner", if blind { area } else { owner.clone() }),
             ("lead", field("project", "alpha")),
         ];
-        let blind = (profile == Profile::Blind).then_some(("owner", reader));
-        let keyed = keyed_seats(profile, root);
-        let bound = bindings.into_iter().chain(blind).chain(keyed);
+        let reader = blind.then_some(("owner", owner));
+        let bound = bindings
+            .into_iter()
+            .chain(reader)
+            .chain([("lead", field("project", "beta"))]);
         let seats = bound.map(|(r, b)| eng.bind_seat(role(r), b).unwrap().seat_id);
         let seats: Vec<SeatId> = seats.collect();
         late.set(late_seat(seats.len()));
@@ -610,18 +624,6 @@ mod tests {
 
     fn late_seat(starting: usize) -> u64 {
         u64::try_from(starting).unwrap().checked_add(1).unwrap()
-    }
-
-    fn keyed_seats(profile: Profile, root: CaseId) -> Vec<(&'static str, SeatKey)> {
-        let area = SeatKey::Ancestor {
-            protocol: ProtocolName::new("conv").unwrap(),
-            case_id: root,
-        };
-        let mut keyed = vec![("lead", field("project", "beta")), ("lead", area)];
-        if profile == Profile::Blind {
-            keyed.push(("owner", field("area", "alpha")));
-        }
-        keyed
     }
 
     fn field(name: &str, value: &str) -> SeatKey {
