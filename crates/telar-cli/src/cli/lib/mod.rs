@@ -19,6 +19,7 @@ mod observers;
 mod plugins;
 mod query;
 mod read_bridge;
+mod read_model;
 mod refusal;
 mod release;
 mod replay;

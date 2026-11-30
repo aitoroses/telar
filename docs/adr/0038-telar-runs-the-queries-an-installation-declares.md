@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. User, 2026-11-29 (Q8); amended 2026-11-30 ([telar#205](https://github.com/aitoroses/telar/issues/205)); amended 2026-11-30 (W67 step 3, queries take arguments).
+Accepted. User, 2026-11-29 (Q8); amended 2026-11-30 ([telar#205](https://github.com/aitoroses/telar/issues/205)); amended 2026-11-30 (W67 step 3, queries take arguments); amended 2026-11-30 (W67.1, the read model is readable as SQL).
 
 ## Decision
 
@@ -64,3 +64,18 @@ built from the argument names and descriptions.
 A trail proof in `telar test` names a declared query and its args
 (`{ query, args, rows }`) and runs it the same way, so its `rows` are the
 decoded rows. It no longer copies the query's SQL.
+
+### The read model is readable as SQL (W67.1, 2026-11-30)
+
+Some answers are the engine's, not the trail's: a case's phase and the debts
+that keep it waiting come from replaying the trail against its spec. A query
+reads them as three read-only tables beside `facts` and `spec_artifacts`:
+`cases` and `debts`, which mirror `telar.show/1`'s `case` and `debt`, and
+`clock` (`now_ms`). They are not part of `telar.trail/1`, which is what the
+trail records. Telar fills them from a replay only when the query's SQL names
+one of them, which SQLite's authorizer reports when the statement is
+prepared, so queries that do not name them cost what they cost before.
+The tables hold every case, which is safe while a query runs only as the host;
+when `read.query` and seat queries land, they are built through the reader's
+`ReadScope`, so a case out of view stays absent (ADR 0050 D2). Every word a person reads is composed by the query, in TypeScript. See
+[Queries](../reference/queries.md#the-read-model).
