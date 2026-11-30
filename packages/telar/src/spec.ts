@@ -47,7 +47,7 @@ export {
   type RunnerEndInput,
   type RunnerId,
   type RunnerIdOf,
-  type RunnerLabels,
+  type RunnerHolder,
   type RunnerOptionIssue,
   type RunnerOptionValidation,
   type RunnerOptionsOf,
