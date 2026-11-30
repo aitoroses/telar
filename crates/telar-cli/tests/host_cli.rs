@@ -117,7 +117,7 @@ mod tests {
   type: "declare",
   v: 1,
   name: "acme",
-  fills: ["check:acme.ok"],
+  fills: ["evaluator:acme/evaluator/ok/1"],
   capabilities: [],
 };
 export const installation = { config: (c) => c };
@@ -227,10 +227,10 @@ function handleFakeRunner(req) {
 
     fn with_fake_runner_fills(base_js: &str) -> String {
         let with_caps = base_js.replace("capabilities: [],", r#"capabilities: ["process"],"#);
-        let with_fills = if with_caps.contains(r#"fills: ["check:acme.ok"],"#) {
+        let with_fills = if with_caps.contains(r#"fills: ["evaluator:acme/evaluator/ok/1"],"#) {
             with_caps.replace(
-                r#"fills: ["check:acme.ok"],"#,
-                r#"fills: ["check:acme.ok", "runner:wake", "runner:poll", "runner:end"],"#,
+                r#"fills: ["evaluator:acme/evaluator/ok/1"],"#,
+                r#"fills: ["evaluator:acme/evaluator/ok/1", "runner:wake", "runner:poll", "runner:end"],"#,
             )
         } else if with_caps.contains(r#"fills: ["hook:gated.send"],"#) {
             with_caps.replace(

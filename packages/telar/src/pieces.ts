@@ -1,3 +1,4 @@
+import type { EvaluatorId, StdEvaluatorId } from "./evaluator.js";
 import type { Guide } from "./guide.js";
 import type {
   AnyContract,
@@ -277,7 +278,7 @@ export function check<const Id extends string, InName extends string, F extends 
   id: Id,
   def: {
     readonly input: StructContract<InName, F>;
-    readonly evaluator?: string | undefined;
+    readonly evaluator?: EvaluatorId | StdEvaluatorId | undefined;
     readonly observe?: CheckObserveDecl | undefined;
     readonly guide?: Guide | ((input: FieldHandlesOf<F>) => Guide) | undefined;
   },

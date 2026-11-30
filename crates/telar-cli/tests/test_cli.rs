@@ -43,7 +43,7 @@ const scenario = (id, end) => ({
   ],
 });
 const tests = [
-  { scenario: scenario("demo/go", "done"), proofs: [{ name: "opened", sql: "SELECT kind, case_id FROM facts WHERE kind = 'case-opened'", rows: [{ kind: "case-opened", case_id: "c-000001" }] }, { name: "real-is-a-number", sql: "SELECT 1.0 AS whole, 0.5 AS half", rows: [{ whole: 1, half: 0.5 }] }] },
+  { scenario: scenario("demo/go", "done"), proofs: [{ query: "opened", sql: "SELECT kind, case_id FROM facts WHERE kind = 'case-opened'", params: {}, rows: [{ kind: "case-opened", case_id: "c-000001" }] }, { query: "real-is-a-number", sql: "SELECT 1.0 AS whole, 0.5 AS half", params: {}, rows: [{ whole: 1, half: 0.5 }] }] },
   { scenario: scenario("demo/again", "done") },
 ];
 export const demo = { config: (settings) => settings };
@@ -54,6 +54,7 @@ export function call(frame) {
   if (frame.point === "install:spec") return answer(spec);
   if (frame.point === "install:pack") return answer([]);
   if (frame.point === "install:test") return answer(tests);
+  if (frame.point === "install:query-rows") return answer(frame.args.rows);
   return { type: "error", id: frame.id, code: "UNKNOWN_POINT", message: frame.point };
 }
 "#;
@@ -108,7 +109,7 @@ const cost = {
   ],
 };
 const usd = "SELECT json_extract(s.payload, '$.binding.case_id') AS outcome, json_extract(s.payload, '$.holder.model') AS model, SUM(json_extract(w.payload, '$.readings.usd')) AS usd, COUNT(*) AS works FROM facts w JOIN facts s ON s.seq = (SELECT MAX(b.seq) FROM facts b WHERE b.kind = 'seat-bound' AND b.seq <= w.seq AND json_extract(b.payload, '$.seat_id') = json_extract(w.payload, '$.seat_id')) WHERE w.kind = 'work-recorded' GROUP BY 1, 2 ORDER BY 1, 2";
-const tests = [{ scenario: cost, proofs: [{ name: "usd-per-outcome", sql: usd, rows: [
+const tests = [{ scenario: cost, proofs: [{ query: "usd-per-outcome", sql: usd, params: {}, rows: [
   { outcome: "c-000001", model: "opus", usd: 1.5, works: 1 },
   { outcome: "c-000001", model: "sonnet", usd: 0.25, works: 1 },
   { outcome: "c-000002", model: "sonnet", usd: 0.5, works: 2 },
@@ -188,5 +189,82 @@ const tests = [{ scenario: cost, proofs: [{ name: "usd-per-outcome", sql: usd, r
             .assert()
             .code(1)
             .stderr(contains("usage: telar test"));
+    }
+
+    fn with_tests(name: &str, tests: &str) -> Scratch {
+        let (head, rest) = INSTALLATION.split_once("const tests = [").unwrap();
+        let (_, tail) = rest.split_once("export const demo").unwrap();
+        installed(
+            name,
+            &format!("{head}const tests = [{tests}];\nexport const demo{tail}"),
+        )
+    }
+
+    const STUCK: &str = r#"failsWith: "expected state start, got done""#;
+
+    #[test]
+    fn a_test_that_must_fail_holds_only_when_it_fails_with_its_text() {
+        let dir = with_tests(
+            "test-must-fail",
+            &format!(
+                r#"{{ scenario: scenario("demo/held", "start"), {STUCK} }},
+                   {{ scenario: scenario("demo/passes", "done"), {STUCK} }},
+                   {{ scenario: {{ ...scenario("demo/invalid", "start"), steps: [{{ input: {{ kind: "open", protocol: "nope", data: {{}}, as: "c" }} }}] }}, {STUCK} }}"#
+            ),
+        );
+        telar(&dir)
+            .arg("test")
+            .assert()
+            .code(1)
+            .stdout(contains(
+                r#"HELD test 0 (demo/held): fails with "expected state start, got done""#,
+            ))
+            .stderr(contains(
+                r#"FAILED test 1 (demo/passes): must fail with "expected state start, got done" and passed"#,
+            ))
+            .stderr(contains(
+                r#"FAILED test 2 (demo/invalid): must fail with "expected state start, got done" and failed otherwise:"#,
+            ))
+            .stderr(contains("INVALID test 2:"))
+            .stdout(contains("FAILED demo (3 scenarios, 0 trail proofs)"));
+    }
+
+    #[test]
+    fn a_held_mutant_alone_passes_the_run_and_explore_skips_it() {
+        let dir = with_tests(
+            "test-held-only",
+            &format!(
+                r#"{{ scenario: scenario("demo/go", "done") }}, {{ scenario: scenario("demo/held", "start"), {STUCK} }}"#
+            ),
+        );
+        telar(&dir)
+            .arg("test")
+            .assert()
+            .success()
+            .stdout(contains("HELD test 1 (demo/held)"))
+            .stdout(contains("TESTED demo (2 scenarios, 0 trail proofs)"));
+        telar(&dir)
+            .args(["explore", "--depth", "2"])
+            .assert()
+            .stdout(contains("SKIPPED test 1 (demo/held): must fail"));
+    }
+
+    #[test]
+    fn a_test_that_must_fail_refuses_proofs_and_an_empty_text() {
+        let dir = with_tests(
+            "test-must-fail-refusals",
+            r#"{ scenario: scenario("demo/empty", "start"), failsWith: "" },
+               { scenario: scenario("demo/proved", "start"), failsWith: "expected state", proofs: [{ query: "p", sql: "SELECT 1 AS one", params: {}, rows: [{ one: 1 }] }] }"#,
+        );
+        telar(&dir)
+            .arg("test")
+            .assert()
+            .code(1)
+            .stderr(contains(
+                "FAILED test 0 (demo/empty): failsWith must name the text the test fails with",
+            ))
+            .stderr(contains(
+                "FAILED test 1 (demo/proved): a test that must fail takes no proofs",
+            ));
     }
 }
