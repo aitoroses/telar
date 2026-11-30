@@ -10,7 +10,7 @@ use std::env;
 use std::path::Path;
 use telar_core::case::{DebtSubject, OpenDebt, SeatDelivery, SeatMessage};
 use telar_core::protocol::{ExactJson, parse_exact_json};
-use telar_core::seat::SeatId;
+use telar_core::seat::{SeatId, SeatKey};
 use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_std::host::{
@@ -23,6 +23,7 @@ use telar_std::host::{
 pub(super) struct ActiveSeatInfo {
     pub id: String,
     pub role: String,
+    pub binding: SeatKey,
     pub work: SeatWork,
     pub debt_lines: Vec<String>,
     pub unread_lines: Vec<String>,
@@ -250,6 +251,7 @@ fn apply_pass_outcome(
                     installation: ctx.config.name.clone(),
                     seat: ctx.seat.id.clone(),
                     role: ctx.seat.role.clone(),
+                    binding: ctx.seat.binding.clone(),
                 },
                 prompt,
                 runner_ref: Some(ref_id),
@@ -288,6 +290,7 @@ fn wake_initial_seat(ctx: &mut SeatPassCtx<'_>, state: &mut SeatRunnerState) -> 
             installation: ctx.config.name.clone(),
             seat: ctx.seat.id.clone(),
             role: ctx.seat.role.clone(),
+            binding: ctx.seat.binding.clone(),
         },
         prompt,
         runner_ref: None,
