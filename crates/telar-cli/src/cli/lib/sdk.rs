@@ -87,6 +87,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/seating.ts"),
     ),
     (
+        "show.ts",
+        include_str!("../../../../../packages/telar/src/show.ts"),
+    ),
+    (
         "source.ts",
         include_str!("../../../../../packages/telar/src/source.ts"),
     ),
@@ -111,6 +115,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/std/brief.ts"),
     ),
     (
+        "std/claude-code.ts",
+        include_str!("../../../../../packages/telar/src/std/claude-code.ts"),
+    ),
+    (
         "std/compare.ts",
         include_str!("../../../../../packages/telar/src/std/compare.ts"),
     ),
@@ -125,6 +133,10 @@ const SDK_FILES: &[(&str, &str)] = &[
     (
         "std/reading.ts",
         include_str!("../../../../../packages/telar/src/std/reading.ts"),
+    ),
+    (
+        "std/schedule.ts",
+        include_str!("../../../../../packages/telar/src/std/schedule.ts"),
     ),
     (
         "types.ts",

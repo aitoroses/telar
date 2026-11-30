@@ -58,6 +58,18 @@ mod tests {
             serde_json::from_slice(&out.get_output().stderr).unwrap()
         }
 
+        fn payloads(&self, kind: &str) -> Vec<Value> {
+            let db =
+                rusqlite::Connection::open(self.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
+            let mut stmt = db
+                .prepare("SELECT payload FROM facts WHERE kind = ?1 ORDER BY seq")
+                .unwrap();
+            stmt.query_map([kind], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(|p| serde_json::from_str(&p.unwrap()).unwrap())
+                .collect()
+        }
+
         fn seat_state(&self, seat: &str) -> Value {
             let p = self.xdg[2].join(format!("telar/acme/seats/{seat}.json"));
             serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
@@ -73,6 +85,7 @@ mod tests {
 
     const INST: &str = concat!(
         "import { answer, contract, defineClass, defineInstallation, defineQuery, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { claudeCodeRunner } from \"telar/std\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
@@ -89,7 +102,7 @@ mod tests {
         "  }\n  return { value: out };\n} } };\n",
         "const fake = defineRunner({ id: \"acme/runner/fake/1\", options: schema,\n",
         "  wake({ seat, prompt, ref, options }, p) {\n",
-        "    const args = ref ? [\"wake-resume\", ref] : [\"wake-new\", seat.seat];\n",
+        "    const args = ref ? [\"wake-resume\", ref, JSON.stringify(seat.binding)] : [\"wake-new\", seat.seat, JSON.stringify(seat.binding)];\n",
         "    const out = p.process({ executable: options.bin ?? \"fake-agent\", args, stdin: prompt, env: { TELAR_SEAT: `${seat.installation}/${seat.seat}` } });\n",
         "    const j = JSON.parse(out.stdout);\n",
         "    return { ref: j.ref, state: j.state, holder: { runner: \"fake\", ...(options.model ? { model: options.model } : {}), thread: j.ref } };\n  },\n",
@@ -97,7 +110,7 @@ mod tests {
         "  end({ ref, options }, p) { p.process({ executable: options.bin ?? \"fake-agent\", args: [\"end\", ref] }); },\n});\n",
         "const rows: StandardSchema<Record<string, unknown>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: raw as Record<string, unknown> }) } };\n",
         "const seatDims = defineQuery({ name: \"seat-dims\", row: rows, sql: \"SELECT seat_id AS seat, model, account, runtime FROM (SELECT json_extract(payload, '$.seat_id') AS seat_id, json_extract(payload, '$.holder.model') AS model, json_extract(payload, '$.holder.account') AS account, json_extract(payload, '$.holder.runtime') AS runtime, ROW_NUMBER() OVER (PARTITION BY json_extract(payload, '$.seat_id') ORDER BY seq DESC) AS rn FROM facts WHERE kind = 'seat-bound') WHERE rn = 1\" });\n",
-        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake], queries: [seatDims],\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake, claudeCodeRunner], queries: [seatDims],\n",
         "  spec: ({ name, grants }: { readonly name: string; readonly grants?: Record<string, unknown> }) => installation({\n",
         "    name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: (grants ?? { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] }, \"telar.std\": { process: [{ executable: \"claude\", argsPrefix: [] }] } }) as never },\n",
@@ -121,8 +134,8 @@ mod tests {
         let agent = format!(
             concat!(
                 "#!/bin/sh\nset -eu\nLOG='{}'\nMODE='{}'\ncase \"$1\" in\n",
-                "  wake-new) cat >/dev/null; printf 'WAKE_NEW seat=%s env=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" >> \"$LOG\"; printf '{{\"ref\":\"thread-1\",\"state\":\"working\"}}\\n' ;;\n",
-                "  wake-resume) cat >/dev/null; printf 'WAKE_RESUME ref=%s env=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" >> \"$LOG\"; printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
+                "  wake-new) cat >/dev/null; printf 'WAKE_NEW seat=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"thread-1\",\"state\":\"working\"}}\\n' ;;\n",
+                "  wake-resume) cat >/dev/null; printf 'WAKE_RESUME ref=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
                 "  poll) m=\"$(cat \"$MODE\")\"; printf 'POLL ref=%s mode=%s\\n' \"$2\" \"$m\" >> \"$LOG\"\n",
                 "    case \"$m\" in\n",
                 "      working) printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
@@ -151,7 +164,9 @@ mod tests {
         w.host_once();
         assert!(
             w.log_text()
-                .contains("WAKE_NEW seat=s-000001 env=acme/s-000001")
+                .contains("WAKE_NEW seat=s-000001 env=acme/s-000001 binding={\"kind\":\"case\",\"case_id\":\"c-000001\"}"),
+            "{}",
+            w.log_text()
         );
         let s1 = w.seat_state("s-000001");
         assert_eq!(
@@ -175,6 +190,12 @@ mod tests {
         assert_eq!(resumes(), 1);
         w.host_once();
         assert_eq!(resumes(), 1);
+        assert_eq!(
+            w.payloads("work-recorded"),
+            [
+                json!({"seat_id": "s-000001", "work_id": "w-1", "started_at": "2026-11-30T10:00:00Z", "ended_at": "2026-11-30T10:00:05Z", "readings": {"usd": 0.42}})
+            ]
+        );
 
         fs::write(&w.mode, "ended").unwrap();
         w.host_once();
@@ -276,7 +297,11 @@ mod tests {
         assert_eq!(r1["code"], json!("GRANT_REFUSED"));
         assert!(
             r1["message"].as_str().unwrap().contains("claude")
-                && r1["fix"].as_str().unwrap().contains("roster.grants")
+                && r1["message"].as_str().unwrap().contains("\"telar.std\"")
+                && r1["fix"]
+                    .as_str()
+                    .unwrap()
+                    .contains("roster.grants[\"telar.std\"]")
         );
 
         let w2 = World::new("host-runner-grant-js");
@@ -302,6 +327,9 @@ mod tests {
 
     #[test]
     fn check_refuses_unknown_runner_and_invalid_options_at_typecheck_and_admission() {
+        fn msg(v: &Value) -> &str {
+            v["message"].as_str().unwrap()
+        }
         let w = World::new("host-runner-check-refusals");
         init(&w, r#"name:"acme""#, "");
         let check_err = |seating: &str, cast: &str| -> Value {
@@ -328,32 +356,25 @@ mod tests {
             " as never",
         );
         assert_eq!(bad_js["code"], json!("INVALID_SEATING"));
-        assert!(
-            bad_js["message"]
-                .as_str()
-                .unwrap()
-                .contains("seating.roles.worker.options.bogus")
-        );
+        assert!(msg(&bad_js).contains("seating.roles.worker.options.bogus"));
 
         let bad_std = check_err(
             r#"{ runner: "telar.std/runner/claude-code/1", options: { unknownFlag: true } }"#,
             " as never",
         );
         assert_eq!(bad_std["code"], json!("INVALID_SEATING"));
-        assert!(
-            bad_std["message"]
-                .as_str()
-                .unwrap()
-                .contains("seating.options.unknownFlag")
-        );
+        assert!(msg(&bad_std).contains("seating.options.unknownFlag"));
+
+        let omitted = check_err(r#"{ roles: { worker: { binding: "case" } } }"#, " as never");
+        assert_eq!(omitted["code"], json!("UNKNOWN_RUNNER"));
+        let ofix = omitted["fix"].as_str().unwrap();
+        assert!(ofix.contains("acme/runner/fake/1") && ofix.contains("claudeCodeRunner"));
+        assert!(ofix.contains("telar/std") && ofix.contains("process"));
 
         let ts_bad = check_err(
             r#"{ roles: { worker: { runner: "acme/runner/fake/1", options: { bogus: "x" } } } }"#,
             "",
         );
-        assert!(
-            ts_bad["message"].as_str().unwrap().contains("CONFIG_TYPES"),
-            "{ts_bad}"
-        );
+        assert!(msg(&ts_bad).contains("CONFIG_TYPES"));
     }
 }

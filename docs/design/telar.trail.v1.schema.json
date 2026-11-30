@@ -38,7 +38,7 @@
           "message-withheld", "case-data-recorded", "bound-limit-reached", "bound-resolved",
           "check-observed", "step-taken", "case-closed", "case-cancelled", "child-ended",
           "extension-observed", "clock-advanced", "message-read", "message-acked", "ack-missed",
-          "ack-miss-open-refused", "action-requested", "action-completed"
+          "ack-miss-open-refused", "action-requested", "action-completed", "work-recorded"
         ]},
         "case_id": {"oneOf": [{"$ref": "#/$defs/case_id"}, {"type": "null"}]},
         "spec_version": {"$ref": "#/$defs/sha256", "description": "The spec_artifacts.cases_hash in force when the fact was written."},
@@ -73,12 +73,14 @@
         {"properties": {"kind": {"const": "ack-missed"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/ack-missed"}}},
         {"properties": {"kind": {"const": "ack-miss-open-refused"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/ack-miss-open-refused"}}},
         {"properties": {"kind": {"const": "action-requested"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/action-requested"}}},
-        {"properties": {"kind": {"const": "action-completed"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/action-completed"}}}
+        {"properties": {"kind": {"const": "action-completed"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/action-completed"}}},
+        {"properties": {"kind": {"const": "work-recorded"}, "case_id": {"type": "null"}, "payload": {"$ref": "#/$defs/work-recorded"}}}
       ]
     },
 
     "text": {"type": "string", "minLength": 1},
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"},
+    "action_id": {"type": "string", "pattern": "^([a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?|[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*/action/[a-z][a-z0-9-]*/[1-9][0-9]*)$"},
     "namespaced_or_name": {"type": "string", "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?$"},
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "case_id": {"type": "string", "pattern": "^c-[0-9]{6,}$"},
@@ -131,7 +133,9 @@
         "role": {"$ref": "#/$defs/name"},
         "binding": {"oneOf": [
           {"type": "object", "additionalProperties": false, "required": ["kind", "case_id"], "properties": {"kind": {"const": "case"}, "case_id": {"$ref": "#/$defs/case_id"}}},
-          {"type": "object", "additionalProperties": false, "required": ["kind", "scope"], "properties": {"kind": {"const": "scope"}, "scope": {"$ref": "#/$defs/text"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "field", "value"], "properties": {"kind": {"const": "field"}, "field": {"$ref": "#/$defs/text"}, "value": {"$ref": "#/$defs/text"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "protocol", "case_id"], "properties": {"kind": {"const": "ancestor"}, "protocol": {"$ref": "#/$defs/text"}, "case_id": {"$ref": "#/$defs/text"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "scope"], "description": "Written before W68 only. Read as {kind: field, field: scope, value: scope}.", "properties": {"kind": {"const": "scope"}, "scope": {"$ref": "#/$defs/text"}}},
           {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "all"}}}
         ]},
         "labels": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/name"}, "additionalProperties": {"$ref": "#/$defs/name"}},
@@ -411,7 +415,7 @@
       "properties": {
         "case_id": {"$ref": "#/$defs/case_id"},
         "step": {"$ref": "#/$defs/name"},
-        "action": {"$ref": "#/$defs/namespaced_or_name"},
+        "action": {"$ref": "#/$defs/action_id"},
         "args": {"$ref": "#/$defs/data"}
       }
     },
@@ -421,10 +425,25 @@
       "properties": {
         "case_id": {"$ref": "#/$defs/case_id"},
         "request": {"$ref": "#/$defs/fact_id", "description": "The action-requested fact's id."},
-        "action": {"$ref": "#/$defs/namespaced_or_name"},
+        "action": {"$ref": "#/$defs/action_id"},
         "ok": {"type": "boolean"},
         "code": {"$ref": "#/$defs/text"},
         "output": {"description": "Any JSON value."}
+      }
+    },
+    "work-recorded": {
+      "description": "One piece of work a seat's runner reported. (seat_id, work_id) appears at most once on a trail.",
+      "type": "object", "additionalProperties": false,
+      "required": ["seat_id", "work_id", "started_at", "ended_at", "readings"],
+      "properties": {
+        "seat_id": {"$ref": "#/$defs/seat_id"},
+        "work_id": {"$ref": "#/$defs/text"},
+        "started_at": {"$ref": "#/$defs/text"},
+        "ended_at": {"$ref": "#/$defs/text"},
+        "readings": {
+          "description": "Named numbers the runner reported. Unknown values are absent, never 0.",
+          "type": "object", "propertyNames": {"$ref": "#/$defs/text"}, "additionalProperties": {"type": "number"}
+        }
       }
     }
   }

@@ -206,7 +206,7 @@ mod tests {
                 { "input": { "kind": "open", "protocol": "outcome", "scope": "alpha", "data": {}, "as": "o" } },
                 { "input": { "kind": "open", "protocol": "reading", "parent": "$o", "scope": "alpha", "data": {}, "as": "r" } },
                 { "input": { "kind": "bind-seat", "role": "architect", "binding": "all", "as": "all" } },
-                { "input": { "kind": "bind-seat", "role": "verifier", "binding": "scope", "scope": "alpha", "as": "scoped" } },
+                { "input": { "kind": "bind-seat", "role": "verifier", "binding": "field", "field": "scope", "value": "alpha", "as": "scoped" } },
                 { "input": { "kind": "bind-seat", "role": "architect", "binding": "case", "case": "$r", "as": "reader" } }
             ]
         });

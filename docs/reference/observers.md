@@ -16,9 +16,10 @@ type Readings = Record<string, number>
 
 - `{"$check": "<arg>"}` inside `params` resolves to the check's own input arg `<arg>`, verified against the check's `input` schema at spec admission.
 - `observe.observer` names a std observer or one the installation declares with `defineObserver`. `telar check` refuses any other id with `UNKNOWN_OBSERVER`.
-- An observer's powers are granted under its id's namespace: `telar.std/...` observers under `roster.grants["telar.std"]`, `acme/observe/<name>/<v>` under `roster.grants.acme`.
+- An observer's powers are granted under its id's namespace: `telar.std/...` observers under `roster.grants["telar.std"]`, `acme/observe/<name>/<v>` under `roster.grants.acme`. The host sets the grantee from the observer it calls.
 - When an observer answers `ok: null`, no `check-observed` fact is written and the check stays awaited.
 - When an observer answers `ok: true | false`, `telar` writes `check-observed` with optional `evidence` (omitted when empty).
+- A scenario can stand in for any observer, including the `command` observer that scenarios do not run: a `world-event` check step may carry `evidence` in the same `Evidence` shape, and `telar test` writes it on the `check-observed` fact. The step takes `hint` or `evidence`, not both.
 - Observer failures are isolated per awaited check: the pass continues for other checks, and the failed check carries `{ code, message, fix }` in `awaitedChecks` of `telar.show/1`.
 
 ## An installation's observers
@@ -64,7 +65,7 @@ checkObserver(flag, {
 | `evidence` | `ok: null` carries no evidence; `refs[].kind` is non-empty, `status` an integer 100–599, `durationMs` a non-negative integer, `readings` finite numbers. |
 | `pure` | the same input and powers give the same answer. |
 
-The Rust `http-status/1` and `github-checks/1` run the same kind of cases, with network stubs in place of powers, from [`docs/design/observers/std-http.json`](../design/observers/std-http.json).
+The Rust `http-status/1` and `github-checks/1` run their cases from [`docs/design/observers/std-http.json`](../design/observers/std-http.json), in the same fixture shape as `checkObserver`, with network stubs in place of powers.
 
 ## Standard observers
 

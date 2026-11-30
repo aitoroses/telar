@@ -18,7 +18,7 @@ use super::refusal::{Refusal, error_fix};
 use super::rule_version::{Marker, RuleVersion};
 use super::{
     ActionOutcome, AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome,
-    PendingAction, ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table,
+    PendingAction, ReadScope, ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table,
     apply_replay_batches, case_listens_for_check, check_and_verify_batches_since,
     load_replay_artifacts_with, replay_entries_with, replay_from_store_with,
     validate_check_observation,
@@ -29,13 +29,13 @@ use crate::protocol::{
     ProtocolSpec, RoleName, SchemaName, StateName, ValidatorRegistry,
 };
 use crate::seat::{
-    SeatError, SeatHolder, SeatId, SeatKey, SeatLabels, SeatPhase, SeatRecord, SeatView,
+    Principal, SeatError, SeatHolder, SeatId, SeatKey, SeatLabels, SeatPhase, SeatRecord, SeatView,
     ValidatedSeatKey,
 };
 use crate::trail::{
     BatchId, CheckEvidence, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation,
     ExtensionPoint, Fact, InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, Seq,
-    SourceEvent, StepIndex, StoreError, TrailStore,
+    SourceEvent, StepIndex, StoreError, TrailStore, Work,
 };
 use crate::world::{
     CheckEvaluator, Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs,
@@ -738,6 +738,11 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     #[must_use]
+    pub fn read_scope(&self, principal: &Principal) -> ReadScope<'_> {
+        ReadScope::new(self.reducer.table(), self.reducer.artifacts(), principal)
+    }
+
+    #[must_use]
     pub fn seat_brief(&self, seat_id: &SeatId) -> Option<SeatBrief> {
         compute_seat_brief(self.reducer.artifacts(), self.reducer.table(), seat_id)
     }
@@ -987,7 +992,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         }
         let seat_spec = match &binding {
             SeatKey::Case { case_id } => self.spec_for_case(case_id).unwrap_or(&self.cases),
-            SeatKey::All | SeatKey::Scope { .. } => &self.cases,
+            SeatKey::All | SeatKey::Field { .. } | SeatKey::Ancestor { .. } => &self.cases,
         };
         let validated =
             ValidatedSeatKey::new(&role, binding, labels, seat_spec).map_err(|e| match e {
@@ -1013,6 +1018,25 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         let entries = self.commit_batch(staged)?;
         self.next_seat = self.next_seat.saturating_add(1);
         Ok(BoundSeat { seat_id, entries })
+    }
+
+    pub fn record_work(&mut self, seat_id: &SeatId, work: Work) -> Result<Vec<Entry>, EngineError> {
+        match self.reducer.table().seats.get(seat_id) {
+            None => {
+                return Err(EngineError::UnknownSeat {
+                    seat_id: seat_id.as_str().to_owned(),
+                });
+            }
+            Some(seat) if seat.has_work(&work.id) => return Ok(Vec::new()),
+            Some(_) => {}
+        }
+        let fact = Fact::WorkRecorded {
+            seat_id: seat_id.clone(),
+            work,
+        };
+        let mut staged = self.begin_batch()?;
+        self.stage(&mut staged, "record-work", fact)?;
+        self.commit_batch(staged)
     }
 
     pub fn hold_seat(
@@ -1698,7 +1722,9 @@ impl<'a> Stager<'a> {
                     || self.cases.cases_hash().clone(),
                     |rec| rec.snapshot.spec_version().clone(),
                 ),
-                SeatKey::All | SeatKey::Scope { .. } => self.cases.cases_hash().clone(),
+                SeatKey::All | SeatKey::Field { .. } | SeatKey::Ancestor { .. } => {
+                    self.cases.cases_hash().clone()
+                }
             };
         }
         fact.case_id()

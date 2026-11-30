@@ -38,6 +38,98 @@
       }
     },
     {
+      "note": "a fake runner reports who holds the seat and the work it finished",
+      "input": {
+        "kind": "runner-report",
+        "seat": "$w",
+        "report": {
+          "ref": "t-1",
+          "state": "idle",
+          "holder": {
+            "runner": "fake",
+            "model": "sonnet",
+            "account": "acct-1",
+            "thread": "t-1"
+          },
+          "work": [
+            {
+              "id": "w-1",
+              "startedAt": "2026-11-30T10:00:00Z",
+              "endedAt": "2026-11-30T10:00:05Z",
+              "readings": {
+                "usd": 0.42,
+                "tokens.input": 1200
+              }
+            }
+          ]
+        }
+      },
+      "expect": {
+        "trail": {
+          "scope": "step",
+          "contains": [
+            {
+              "kind": "seat-bound",
+              "seat_id": "$w",
+              "holder": {
+                "model": "sonnet",
+                "account": "acct-1"
+              }
+            },
+            {
+              "kind": "work-recorded",
+              "seat_id": "$w",
+              "work_id": "w-1",
+              "readings": {
+                "usd": 0.42
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "note": "the same report again changes nothing",
+      "input": {
+        "kind": "runner-report",
+        "seat": "$w",
+        "report": {
+          "ref": "t-1",
+          "state": "idle",
+          "holder": {
+            "runner": "fake",
+            "model": "sonnet",
+            "account": "acct-1",
+            "thread": "t-1"
+          },
+          "work": [
+            {
+              "id": "w-1",
+              "startedAt": "2026-11-30T10:00:00Z",
+              "endedAt": "2026-11-30T10:00:05Z",
+              "readings": {
+                "usd": 0.42,
+                "tokens.input": 1200
+              }
+            }
+          ]
+        }
+      },
+      "expect": {
+        "trail": {
+          "scope": "step",
+          "absent": [
+            {
+              "kind": "seat-bound"
+            },
+            {
+              "kind": "work-recorded"
+            }
+          ]
+        }
+      }
+    },
+    {
       "input": {
         "kind": "message",
         "case": "$c",

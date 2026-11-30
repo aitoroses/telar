@@ -10,6 +10,8 @@ export interface WorldProcessResult {
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
+  readonly startedAt: string;
+  readonly endedAt: string;
 }
 
 export interface WorldPowers {
@@ -30,12 +32,8 @@ function isRec(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** The namespace of a piece's id: its powers are granted under `roster.grants[<namespace>]`. */
-export function idNamespace(id: string): string {
-  return id.split("/")[0] ?? id;
-}
-
-export function hostWorldPowers(grantee: string): WorldPowers {
+/** The host grants each call under `roster.grants[<namespace>]` of the piece it is calling. */
+export function hostWorldPowers(): WorldPowers {
   return Object.freeze({
     process(req: WorldProcessRequest): WorldProcessResult {
       const bridge: unknown = Reflect.get(globalThis, "__telar_process");
@@ -45,9 +43,7 @@ export function hostWorldPowers(grantee: string): WorldPowers {
           `process power for ${JSON.stringify(req.executable)} is not granted; declare capabilities: ["process"] and grant the executable in roster.grants`,
         );
       }
-      const rawReply: unknown = Reflect.apply(bridge, undefined, [
-        JSON.stringify({ ...req, grantee }),
-      ]);
+      const rawReply: unknown = Reflect.apply(bridge, undefined, [JSON.stringify(req)]);
       if (typeof rawReply !== "string") {
         throw new PowerError("POWER_ERROR", "host process bridge returned a non-string reply");
       }
@@ -64,7 +60,12 @@ export function hostWorldPowers(grantee: string): WorldPowers {
       const exitCode = typeof parsed["exitCode"] === "number" ? parsed["exitCode"] : 1;
       const stdout = typeof parsed["stdout"] === "string" ? parsed["stdout"] : "";
       const stderr = typeof parsed["stderr"] === "string" ? parsed["stderr"] : "";
-      return { exitCode, stdout, stderr };
+      const startedAt = parsed["startedAt"];
+      const endedAt = parsed["endedAt"];
+      if (typeof startedAt !== "string" || !startedAt || typeof endedAt !== "string" || !endedAt) {
+        throw new PowerError("POWER_ERROR", "process reply requires non-empty startedAt/endedAt");
+      }
+      return { exitCode, stdout, stderr, startedAt, endedAt };
     },
   });
 }

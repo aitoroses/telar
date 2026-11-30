@@ -19,6 +19,12 @@ export {
   type StdTypedRef,
 } from "./std/brief.js";
 export {
+  CLAUDE_CODE_RUNNER_ID,
+  claudeCodeRunner,
+  type ClaudeCodeRunnerId,
+  type ClaudeCodeRunnerOptions,
+} from "./std/claude-code.js";
+export {
   COMPARE_EVALUATOR_ID,
   compareBool,
   compareBoolArgs,
@@ -53,3 +59,9 @@ export {
 } from "./std/judgment.js";
 export { planProtocol } from "./std/plan.js";
 export { readingProtocol, verdictContract, type BlindReaderSpec } from "./std/reading.js";
+export {
+  SCHEDULE_SOURCE_ID,
+  schedule,
+  type ScheduleDay,
+  type ScheduleOptions,
+} from "./std/schedule.js";

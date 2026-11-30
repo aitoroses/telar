@@ -1,3 +1,4 @@
+mod action_admit;
 mod adopt;
 mod config;
 mod config_imports;

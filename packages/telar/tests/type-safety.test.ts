@@ -28,6 +28,7 @@ import {
   t,
   withGuide,
   type Infer,
+  type InstallationInput,
 } from "../src/spec.js";
 
 const nonEmpty = t.string({ nonEmpty: true });
@@ -68,7 +69,7 @@ const ciGreen = check("ci.green", {
   input: inputContract,
   guide: (i) => guide`CI must pass on ${i.head}`,
 });
-const publish = action("repo.publish", {
+const publish = action("repo/action/publish/1", {
   input: inputContract,
   output: emptyContract,
   class: cls,
@@ -84,6 +85,30 @@ const caseFields = fields({
   notes: t.array(nonEmpty),
   count: engine(t.int({ min: 0 }), { default: 0 }),
 });
+
+const deskProto = protocol("desk", {
+  states: ["open", "done"],
+  start: "open",
+  final: ["done"],
+  data: {
+    team: nonEmpty,
+    owner: t.string({ brand: "Owner" }),
+    note: t.optional(nonEmpty),
+    count: t.int(),
+  },
+  steps: [step("close", { from: "open", to: "done" })],
+});
+type DeskRoster = InstallationInput<typeof user | typeof reviewer, typeof deskProto>["roster"];
+const bindingInstallation = (roster: DeskRoster) =>
+  installation({
+    name: "bindings",
+    governedBy: cls,
+    roles: [user, reviewer],
+    classes: [cls],
+    root: deskProto,
+    protocols: [deskProto],
+    roster,
+  });
 
 describe("tsrs compile-time type safety", () => {
   it("infers static types from contracts and rejects invalid authoring at compile time", () => {
@@ -145,7 +170,7 @@ describe("tsrs compile-time type safety", () => {
     expect(compiled.roles["user"]?.brief).toEqual(["you", "owes", "guide"]);
     expect(compiled.classes["users-yes"]?.guide).toBe("Only user may approve.");
     expect(compiled.checks["ci.green"]?.guide).toBe("CI must pass on {{head}}");
-    expect(compiled.actions["repo.publish"]?.guide).toBe("Publish {{repo}}");
+    expect(compiled.actions["repo/action/publish/1"]?.guide).toBe("Publish {{repo}}");
     expect(compiled.schemas["check-in"]?.guide).toBe("Check {{repo}} at {{head}}");
     expect(compiled.schemas["decision"]?.guide).toBe("Approve or reject cleanly.");
     const work = compiled.protocols["work"];
@@ -156,6 +181,43 @@ describe("tsrs compile-time type safety", () => {
     expect(work?.steps[0]?.needs[0]?.guide).toBe("Seat must hold rung=cheap for {{repo}}");
     expect(work?.steps[0]?.needs[2]?.guide).toBe("Wait for CI on {{head}}");
     expect(work?.steps[0]?.needs[3]?.guide).toBe("Pick Approve or Reject.");
+  });
+
+  it("lowers a role's seat binding into the roster, and omits the key when none is declared", () => {
+    const withBindings = compile(
+      installation({
+        name: "bindings",
+        governedBy: cls,
+        roles: [user, reviewer],
+        classes: [cls],
+        root: deskProto,
+        protocols: [deskProto],
+        roster: {
+          seating: {},
+          bindings: {
+            user: { by: "field", field: "owner" },
+            reviewer: { by: "ancestor", protocol: "desk" },
+          },
+          caps: {},
+        },
+      }),
+    );
+    expect(withBindings.roster.bindings).toEqual({
+      user: { by: "field", field: "owner" },
+      reviewer: { by: "ancestor", protocol: "desk" },
+    });
+    const withoutBindings = compile(
+      installation({
+        name: "bindings",
+        governedBy: cls,
+        roles: [user, reviewer],
+        classes: [cls],
+        root: deskProto,
+        protocols: [deskProto],
+        roster: { seating: {}, caps: {} },
+      }),
+    );
+    expect(withoutBindings.roster).not.toHaveProperty("bindings");
   });
 
   it("holds negative compile-time checks (verified by tsrs --noEmit)", () => {
@@ -277,7 +339,7 @@ describe("tsrs compile-time type safety", () => {
       // @ts-expect-error raw string is not a Guide template
       check("raw.guide", { input: inputContract, guide: "raw" });
       // @ts-expect-error raw string is not a Guide template
-      action("raw.action", { input: inputContract, output: emptyContract, guide: "raw" });
+      action("raw/action/raw/1", { input: inputContract, output: emptyContract, guide: "raw" });
       // @ts-expect-error raw string is not a Guide template
       bound({ max: 1, onLimit: user, guide: "raw" });
       // @ts-expect-error raw string is not a Guide template
@@ -301,6 +363,66 @@ describe("tsrs compile-time type safety", () => {
             guide: "raw",
           }),
         ],
+      });
+
+      // 13. A role's seat binding names a declared role, protocol and required string field
+      installation({
+        name: "bad-bindings",
+        governedBy: cls,
+        roles: [user, reviewer],
+        classes: [cls],
+        root: deskProto,
+        protocols: [deskProto],
+        roster: {
+          seating: {},
+          caps: {},
+          bindings: {
+            // @ts-expect-error "ghost" is not a declared role
+            ghost: { by: "case" },
+          },
+        },
+      });
+      // @ts-expect-error "team-of" is not a binding kind
+      bindingInstallation({ seating: {}, caps: {}, bindings: { user: { by: "team-of" } } });
+      // @ts-expect-error by "field" needs a field
+      bindingInstallation({ seating: {}, caps: {}, bindings: { user: { by: "field" } } });
+      installation({
+        name: "bad-field",
+        governedBy: cls,
+        roles: [user, reviewer],
+        classes: [cls],
+        root: deskProto,
+        protocols: [deskProto],
+        roster: {
+          seating: {},
+          caps: {},
+          // @ts-expect-error "repo" is not a field of any declared protocol
+          bindings: { user: { by: "field", field: "repo" } },
+        },
+      });
+      bindingInstallation({
+        seating: {},
+        caps: {},
+        // @ts-expect-error "note" is optional
+        bindings: { user: { by: "field", field: "note" } },
+      });
+      bindingInstallation({
+        seating: {},
+        caps: {},
+        // @ts-expect-error "count" is not a string
+        bindings: { user: { by: "field", field: "count" } },
+      });
+      bindingInstallation({
+        seating: {},
+        caps: {},
+        // @ts-expect-error "work" is not a declared protocol
+        bindings: { user: { by: "ancestor", protocol: "work" } },
+      });
+      bindingInstallation({
+        seating: {},
+        caps: {},
+        // @ts-expect-error an ancestor binding takes no field
+        bindings: { user: { by: "ancestor", protocol: "desk", field: "team" } },
       });
     };
 

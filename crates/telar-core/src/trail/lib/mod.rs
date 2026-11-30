@@ -5,6 +5,7 @@ mod evidence;
 mod extension;
 mod memory;
 mod method;
+mod work;
 
 pub use self::acks::MissActionKind;
 pub use self::evidence::{CheckEvidence, EvidenceRef};
@@ -23,6 +24,8 @@ use self::extension::{parse_extension_observed, write_extension_observed};
 pub use self::memory::MemoryTrailStore;
 pub use self::method::CheckMethod;
 use self::method::{parse_method, write_method};
+pub use self::work::Work;
+use self::work::{parse_work_recorded, write_work_recorded};
 use crate::protocol::{
     AckDecl, ActionId, BoundKey, BoundLimit, CaseId, CasesHash, CheckId, ClassName, DataMap,
     ExactJson, JsonInteger, JsonNumber, MessageKindName, NonEmptyString, ProtocolName, RecordMode,
@@ -656,6 +659,10 @@ pub enum Fact {
         code: Option<NonEmptyString>,
         output: ExactJson,
     },
+    WorkRecorded {
+        seat_id: SeatId,
+        work: Work,
+    },
 }
 
 macro_rules! fact_kinds {
@@ -700,6 +707,7 @@ fact_kinds! {
     AckMissOpenRefused => "ack-miss-open-refused",
     ActionRequested => "action-requested",
     ActionCompleted => "action-completed",
+    WorkRecorded => "work-recorded",
 }
 
 impl Fact {
@@ -728,13 +736,14 @@ impl Fact {
             Self::ChildEnded { parent_case_id, .. } => Some(parent_case_id),
             Self::SeatBound { binding, .. } => match binding {
                 SeatKey::Case { case_id } => Some(case_id),
-                SeatKey::Scope { .. } | SeatKey::All => None,
+                SeatKey::All | SeatKey::Field { .. } | SeatKey::Ancestor { .. } => None,
             },
             Self::SpecAdopted { .. }
             | Self::SeatClosed { .. }
             | Self::RoleAvailabilityChanged { .. }
             | Self::ExtensionObserved(_)
-            | Self::ClockAdvanced { .. } => None,
+            | Self::ClockAdvanced { .. }
+            | Self::WorkRecorded { .. } => None,
         }
     }
 
@@ -780,6 +789,7 @@ impl Fact {
             Self::ActionRequested { .. } | Self::ActionCompleted { .. } => {
                 write_action_fields(self, map);
             }
+            Self::WorkRecorded { seat_id, work } => write_work_recorded(seat_id, work, map),
             Self::SpecAdopted { .. }
             | Self::SeatBound { .. }
             | Self::SeatClosed { .. }
@@ -1121,6 +1131,7 @@ fn parse_fact(kind: &str, payload: &ExactJson) -> Result<Fact, TrailError> {
         "case-closed" => parse_case_closed(obj),
         "case-cancelled" => parse_case_cancelled(obj),
         "extension-observed" => parse_extension_observed(obj),
+        "work-recorded" => parse_work_recorded(obj),
         other => parse_action_fact(other, obj)
             .or_else(|| parse_ack_fact(other, obj))
             .unwrap_or_else(|| parse_t5a_fact(other, obj)),

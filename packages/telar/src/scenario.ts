@@ -57,6 +57,7 @@ export {
   type RoleAvailabilityInput,
   type RoleDebtExpect,
   type RoleInput,
+  type RunnerReportInput,
   type ScenarioBuilder,
   type ScenarioInit,
   type ScenarioIssue,
@@ -77,6 +78,7 @@ export {
   type ViewExpect,
   type WorldConfig,
   type WorldEventInput,
+  type CheckEvidenceInput,
   type WorldExpect,
 } from "./scenario/types.js";
 export { stepById, stepIdOf } from "./scenario/validate.js";

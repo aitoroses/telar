@@ -1,7 +1,15 @@
 import { compile, type Installation } from "./compile.js";
-import { QueryError, decodeQueryRows, type Query } from "./query.js";
+import {
+  QueryError,
+  bindQuery,
+  decodeQueryRows,
+  issueText,
+  queryUsage,
+  type Query,
+  type QueryParam,
+} from "./query.js";
 import { ObserverError, type AnyObserver } from "./observer.js";
-import { PowerError, hostWorldPowers, idNamespace } from "./powers.js";
+import { PowerError, hostWorldPowers } from "./powers.js";
 import { RunnerError, type AnyRunner, type RunnerPoint } from "./runner.js";
 import { SourceError, type AnySource, type SourcesConfig } from "./source.js";
 import type { TelarScenarioV1 } from "./scenario/types.js";
@@ -197,6 +205,47 @@ function queryTable(queries: readonly Query[]): ReadonlyMap<string, Query> {
   return table;
 }
 
+type QueryResolution =
+  | {
+      readonly ok: true;
+      readonly sql: string;
+      readonly params: Readonly<Record<string, QueryParam>>;
+    }
+  | { readonly ok: false; readonly code: string; readonly message: string; readonly fix: string };
+
+function resolveQuery(queries: ReadonlyMap<string, Query>, args: unknown): QueryResolution {
+  const name = isRec(args) ? args["name"] : undefined;
+  const raw: unknown = isRec(args) ? args["args"] : undefined;
+  const given = Array.isArray(raw)
+    ? raw.filter((arg): arg is string => typeof arg === "string")
+    : [];
+  const query = typeof name === "string" ? queries.get(name) : undefined;
+  if (query === undefined) {
+    const known = [...queries.values()].map(queryUsage);
+    return {
+      ok: false,
+      code: "UNKNOWN_QUERY",
+      message: `the installation declares no query ${JSON.stringify(name)}`,
+      fix:
+        known.length > 0
+          ? `Run one of: ${known.join(", ")}.`
+          : "Declare it in defineInstallation({ queries }).",
+    };
+  }
+  const usage = `Run ${queryUsage(query)}.`;
+  const names = Object.keys(query.args);
+  if (given.length !== names.length) {
+    const message = `query ${query.name} takes ${String(names.length)} argument(s), got ${String(given.length)}`;
+    return { ok: false, code: "INVALID_QUERY_ARGS", message, fix: usage };
+  }
+  const bound = bindQuery(query, Object.fromEntries(names.map((arg, i) => [arg, given[i] ?? ""])));
+  if (!bound.ok) {
+    const message = `query ${query.name}: ${bound.issues.map(issueText).join("; ")}`;
+    return { ok: false, code: "INVALID_QUERY_ARGS", message, fix: usage };
+  }
+  return bound;
+}
+
 function queryRows(queries: ReadonlyMap<string, Query>, args: unknown): readonly unknown[] {
   const name = isRec(args) ? args["name"] : undefined;
   const query = typeof name === "string" ? queries.get(name) : undefined;
@@ -216,10 +265,10 @@ function runnerTable(
   const table = new Map<string, AnyRunner>();
   const prefix = `${installationName}/runner/`;
   for (const runner of runners) {
-    if (!runner.id.startsWith(prefix)) {
+    if (!runner.id.startsWith(prefix) && !runner.id.startsWith("telar.std/runner/")) {
       throw new RunnerError(
         "INVALID_RUNNER",
-        `runner id ${JSON.stringify(runner.id)} must belong to installation ${JSON.stringify(installationName)}`,
+        `runner id ${JSON.stringify(runner.id)} must belong to installation ${JSON.stringify(installationName)} or telar.std`,
       );
     }
     if (table.has(runner.id)) {
@@ -254,8 +303,7 @@ function callRunnerPoint(
   point: RunnerPoint,
   args: unknown,
 ): unknown {
-  const runner = resolveRunner(runners, args);
-  return runner.dispatch(point, args, hostWorldPowers(idNamespace(runner.id)));
+  return resolveRunner(runners, args).dispatch(point, args, hostWorldPowers());
 }
 
 function sourceTable(sources: readonly AnySource[]): ReadonlyMap<string, AnySource> {
@@ -414,9 +462,8 @@ export function defineInstallation(
         const tests = input.test !== undefined ? [...input.test(cfg, compiled)] : [];
         return { type: "answer", id, value: tests };
       }
-      if (point === "install:queries") {
-        const declared = [...queries.values()].map(({ name, sql }) => ({ name, sql }));
-        return { type: "answer", id, value: declared };
+      if (point === "install:query") {
+        return { type: "answer", id, value: resolveQuery(queries, args) };
       }
       if (point === "install:query-rows") {
         return { type: "answer", id, value: queryRows(queries, args) };
@@ -465,13 +512,11 @@ export function defineInstallation(
         };
       }
       if (observers.size > 0 && point === "observer:observe") {
-        const observer = resolveObserver(observers, args);
-        const value = observer.dispatch(args, hostWorldPowers(idNamespace(observer.id)));
+        const value = resolveObserver(observers, args).dispatch(args, hostWorldPowers());
         return { type: "answer", id, value };
       }
       if (sources.size > 0 && point === "source:poll") {
-        const source = resolveSource(sources, args);
-        const value = source.dispatch(args, hostWorldPowers(idNamespace(source.id)));
+        const value = resolveSource(sources, args).dispatch(args, hostWorldPowers());
         return { type: "answer", id, value };
       }
       if (

@@ -14,11 +14,13 @@ use telar_core::case::{
     SendMessageRequest, answer_instructions,
 };
 use telar_core::protocol::{
-    CaseId, CasesSpec, DataMap, FactId, FieldInstruction, MessageKindName, NonEmptyString, RoleName,
+    CaseId, CasesSpec, DataMap, FactId, FieldInstruction, FieldName, MessageKindName,
+    NonEmptyString, RoleName,
 };
-use telar_core::seat::{SeatId, SeatKey, SeatPhase, SeatView};
+use telar_core::seat::{LEGACY_SCOPE_FIELD, SeatId, SeatKey, SeatPhase, SeatView};
 use telar_core::trail::{Entry, Fact, TrailStore};
 use telar_core::world::ManualClock;
+use telar_std::host::record_report;
 use telar_store::sqlite::SqliteTrailStore;
 
 type LiveEngine = Engine<SqliteTrailStore, ManualClock>;
@@ -50,6 +52,12 @@ pub(super) fn run_t5a_input(
             Some(resolve_seat_alias(seat_alias, aliases).map_or_else(
                 || StepResult::custom_err("UNKNOWN_SEAT", format!("unbound seat {seat_alias}")),
                 |sid| StepResult::from_res(engine.close_seat(&sid)),
+            ))
+        }
+        ScenarioInput::RunnerReport { seat_alias, report } => {
+            Some(resolve_seat_alias(seat_alias, aliases).map_or_else(
+                || StepResult::custom_err("UNKNOWN_SEAT", format!("unbound seat {seat_alias}")),
+                |sid| StepResult::from_res(record_report(engine, &sid, report)),
             ))
         }
         ScenarioInput::RoleAvailability {
@@ -150,10 +158,28 @@ fn run_bind_seat(
             };
             SeatKey::Case { case_id }
         }
-        ScenarioSeatBinding::Scope { scope } => SeatKey::Scope {
-            scope: scope.clone(),
-        },
         ScenarioSeatBinding::All => SeatKey::All,
+        ScenarioSeatBinding::Field { field, value } => {
+            let Ok(field) = FieldName::new(field.as_str()) else {
+                return StepResult::custom_err("INVALID_FIELD", format!("bad field {field}"));
+            };
+            SeatKey::Field {
+                field,
+                value: value.clone(),
+            }
+        }
+        ScenarioSeatBinding::Ancestor {
+            protocol,
+            case_alias,
+        } => {
+            let Some(case_id) = resolve_case_alias(case_alias, aliases) else {
+                return StepResult::custom_err("UNKNOWN_CASE", format!("unbound {case_alias}"));
+            };
+            SeatKey::Ancestor {
+                protocol: protocol.clone(),
+                case_id,
+            }
+        }
     };
     match engine.bind_seat_with_labels(role.clone(), resolved, labels.clone()) {
         Ok(bound) => {
@@ -452,7 +478,7 @@ fn match_seat_bind(
             };
             let scope_ok = scope
                 .as_ref()
-                .is_none_or(|ws| matches!(binding, SeatKey::Scope { scope } if scope == ws));
+                .is_none_or(|ws| matches!(binding, SeatKey::Field { field, value } if field.as_str() == LEGACY_SCOPE_FIELD && value == ws));
             (fr == role && case_ok && scope_ok).then(|| seat_id.as_str().to_owned())
         })
         .collect();

@@ -15,8 +15,10 @@ use telar_core::protocol::{
     MessageKindName, NamespacedName, NonEmptyString, ProtocolName, RoleName, StateName,
 };
 use telar_core::seat::SeatLabels;
+use telar_core::trail::CheckEvidence;
 use telar_core::world::TimestampMs;
 use telar_powers::files::FilesPower;
+use telar_std::host::parse_runner_report;
 
 type Obj = BTreeMap<String, ExactJson>;
 type SpecSource<'a> = (Option<&'a FilesPower>, &'a str);
@@ -285,6 +287,7 @@ impl StepCtx<'_> {
             "close-seat" => Some(ScenarioInput::CloseSeat {
                 seat_alias: self.check_seat_alias(obj, "seat", path)?,
             }),
+            "runner-report" => self.parse_runner_report_input(obj, path),
             "role-availability" => self.parse_role_avail_input(obj, path),
             "answer" => self.parse_answer_input(obj, path),
             "read" => {
@@ -339,16 +342,47 @@ impl StepCtx<'_> {
         })
     }
 
+    fn parse_runner_report_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {
+        let seat_alias = self.check_seat_alias(obj, "seat", path);
+        let raw = obj.get("report").map(|r| r.to_value().to_string());
+        let report = match raw.as_deref().map(parse_runner_report) {
+            Some(Ok(report)) => Some(report),
+            Some(Err(err)) => {
+                self.issue(&join(path, "report"), err.to_string());
+                None
+            }
+            None => None,
+        };
+        Some(ScenarioInput::RunnerReport {
+            seat_alias: seat_alias?,
+            report: report?,
+        })
+    }
+
     fn parse_bind_seat_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {
         let role = self.check_role(obj, "role", path);
         let binding = match str_opt(obj, "binding")? {
             "case" => self
                 .opt_case(obj, "case", path)
                 .map(|case_alias| ScenarioSeatBinding::Case { case_alias }),
-            "scope" => self
-                .opt_non_empty(obj, "scope", path)
-                .map(|scope| ScenarioSeatBinding::Scope { scope }),
             "all" => Some(ScenarioSeatBinding::All),
+            "field" => {
+                let field = self.opt_non_empty(obj, "field", path);
+                let value = self.opt_non_empty(obj, "value", path);
+                field
+                    .zip(value)
+                    .map(|(field, value)| ScenarioSeatBinding::Field { field, value })
+            }
+            "ancestor" => {
+                let protocol = self.check_proto(obj, path);
+                let case_alias = self.opt_case(obj, "case", path);
+                protocol.zip(case_alias).map(|(protocol, case_alias)| {
+                    ScenarioSeatBinding::Ancestor {
+                        protocol,
+                        case_alias,
+                    }
+                })
+            }
             _ => None,
         };
         let alias = str_opt(obj, "as").unwrap_or_default().to_owned();
@@ -459,12 +493,27 @@ impl StepCtx<'_> {
         } else {
             CheckOutcome::Failed
         };
+        let evidence = self.check_evidence(ev, &join(path, "event")).ok()?;
         Some(ScenarioInput::CheckEvent {
             check,
             args: extract_data_map(ev.get("args")),
             outcome,
             hint: str_opt(ev, "hint").map(ToOwned::to_owned),
+            evidence,
         })
+    }
+
+    fn check_evidence(&mut self, ev: &Obj, path: &str) -> Result<Option<CheckEvidence>, ()> {
+        let Some(raw) = ev.get("evidence") else {
+            return Ok(None);
+        };
+        if ev.contains_key("hint") {
+            self.issue(path, "a check event takes a hint or evidence, not both");
+            return Err(());
+        }
+        CheckEvidence::from_exact_json(raw)
+            .map(Some)
+            .map_err(|err| self.issue(&join(path, "evidence"), err.to_string()))
     }
 
     fn parse_clock_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {

@@ -26,7 +26,15 @@ const flagParams: StandardSchema<FlagParams> = {
 };
 
 function world(stdout: string): WorldPowers {
-  return { process: () => ({ exitCode: 0, stdout, stderr: "" }) };
+  return {
+    process: () => ({
+      exitCode: 0,
+      stdout,
+      stderr: "",
+      startedAt: "2026-01-01T00:00:00Z",
+      endedAt: "2026-01-01T00:00:01Z",
+    }),
+  };
 }
 
 const flag = defineObserver({

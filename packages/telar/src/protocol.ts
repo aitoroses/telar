@@ -18,9 +18,13 @@ import type {
 import type {
   AnyContract,
   AnyStructContract,
+  Brand,
   FieldHandlesOf,
   FieldSchemaMap,
+  Infer,
+  OptionalType,
   StructContract,
+  StructFieldsOfContract,
   VariantsOf,
 } from "./schema.js";
 import type { BriefPiece, NonEmpty, Rec, RecordMode } from "./types.js";
@@ -152,17 +156,53 @@ export type FieldHandlesOfProtocolData<D extends ProtocolDataInput> =
         ? FieldHandlesOf<D>
         : Readonly<Record<string, never>>;
 
+type IsBindingValue<T> = unknown extends T
+  ? true
+  : [T] extends [string]
+    ? string extends T
+      ? true
+      : [T] extends [Brand<string, string>]
+        ? true
+        : false
+    : false;
+
+type RequiredStringFields<F extends FieldSchemaMap> = {
+  readonly [K in keyof F & string]-?: F[K] extends OptionalType
+    ? never
+    : IsBindingValue<Infer<F[K]>> extends true
+      ? K
+      : never;
+}[keyof F & string];
+
+type BindingFieldOfStruct<F> = [F] extends [never]
+  ? string
+  : F extends FieldSchemaMap
+    ? RequiredStringFields<F>
+    : string;
+
+type BindingFieldOfData<D> =
+  D extends FieldTable<infer _M>
+    ? string
+    : D extends AnyContract
+      ? BindingFieldOfStruct<StructFieldsOfContract<D>>
+      : D extends FieldSchemaMap
+        ? RequiredStringFields<D>
+        : string;
+
+export type BindingFieldOf<P extends AnyProtocol> = BindingFieldOfData<P["data"]>;
+
 export interface Protocol<
   Name extends string = string,
   S extends string = string,
   F extends string = S,
+  D extends ProtocolDataInput = ProtocolDataInput,
 > {
   readonly kind: "protocol";
   readonly name: Name;
   readonly states: readonly [S, S, ...S[]];
   readonly start: S;
   readonly final: NonEmpty<F>;
-  readonly data: ProtocolDataInput;
+  readonly data: D;
   readonly dataName?: string;
   readonly openDataName?: string;
   readonly predecessor?: {
@@ -511,7 +551,7 @@ export function protocol<
     readonly acks?: readonly ProtocolAckOverride[] | undefined;
     readonly steps: NonEmpty<Step<string, NoInfer<S>, NoInfer<S>>>;
   },
-): Protocol<Name, S, F> {
+): Protocol<Name, S, F, D> {
   const [s0, s1, ...sRest] = def.states;
   const states: readonly [S, S, ...S[]] = Object.freeze([s0, s1, ...sRest]);
   const resolvedGuide =

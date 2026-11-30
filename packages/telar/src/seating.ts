@@ -1,12 +1,13 @@
-import type {
-  AnyRunner,
-  ClaudeCodeRunnerId,
-  ClaudeCodeRunnerOptions,
-  RunnerIdOf,
-  RunnerOptionsOf,
-} from "./runner.js";
+import type { AnyRunner, RunnerIdOf, RunnerOptionsOf } from "./runner.js";
 
 export type SeatBindingChoice = "all" | "scope" | "case";
+
+/** The key a seat is bound by, as `seat-bound.binding` records it in `telar.trail/1`. */
+export type SeatKey =
+  | { readonly kind: "case"; readonly case_id: string }
+  | { readonly kind: "all" }
+  | { readonly kind: "field"; readonly field: string; readonly value: string }
+  | { readonly kind: "ancestor"; readonly protocol: string; readonly case_id: string };
 export type RunnerOptions = Readonly<Record<string, unknown>>;
 
 export type InstalledRunnerChoice<Runners extends readonly AnyRunner[]> =
@@ -17,13 +18,15 @@ export type InstalledRunnerChoice<Runners extends readonly AnyRunner[]> =
     : never;
 
 export type RunnerChoice<Runners extends readonly AnyRunner[] = readonly []> =
-  | { readonly runner: ClaudeCodeRunnerId; readonly options?: ClaudeCodeRunnerOptions | undefined }
   | InstalledRunnerChoice<Runners>
-  | { readonly runner?: undefined; readonly options?: ClaudeCodeRunnerOptions | undefined };
+  | {
+      readonly runner?: undefined;
+      readonly options?: RunnerOptionsOf<Runners[number]> | undefined;
+    };
 
-export type SeatRunner<Runners extends readonly AnyRunner[] = readonly []> =
-  | ClaudeCodeRunnerId
-  | RunnerIdOf<Runners[number]>;
+export type SeatRunner<Runners extends readonly AnyRunner[] = readonly []> = RunnerIdOf<
+  Runners[number]
+>;
 
 export interface RoleSeatingBase {
   readonly binding?: SeatBindingChoice | undefined;

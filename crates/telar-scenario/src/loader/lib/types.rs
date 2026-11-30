@@ -6,7 +6,9 @@ use telar_core::protocol::{
     NamespacedName, NonEmptyString, ProtocolName, RoleName, StateName,
 };
 use telar_core::seat::SeatLabels;
+use telar_core::trail::CheckEvidence;
 use telar_core::world::{HttpMethod, NetworkScheme, TimestampMs};
+use telar_std::host::RunnerReport;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationIssue {
@@ -107,9 +109,18 @@ pub struct ScenarioStep {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScenarioSeatBinding {
-    Case { case_alias: String },
-    Scope { scope: NonEmptyString },
+    Case {
+        case_alias: String,
+    },
     All,
+    Field {
+        field: NonEmptyString,
+        value: NonEmptyString,
+    },
+    Ancestor {
+        protocol: ProtocolName,
+        case_alias: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -130,6 +141,10 @@ pub enum ScenarioInput {
     },
     CloseSeat {
         seat_alias: String,
+    },
+    RunnerReport {
+        seat_alias: String,
+        report: RunnerReport,
     },
     RoleAvailability {
         role: RoleName,
@@ -158,6 +173,7 @@ pub enum ScenarioInput {
         args: DataMap,
         outcome: CheckOutcome,
         hint: Option<String>,
+        evidence: Option<CheckEvidence>,
     },
     ClockAt(TimestampMs),
     ClockAdvanceMs(u64),
