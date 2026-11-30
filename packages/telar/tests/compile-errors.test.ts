@@ -1,0 +1,126 @@
+import { describe, expect, it } from "vitest";
+import {
+  SpecCompileError,
+  ack,
+  answer,
+  bound,
+  compile,
+  contract,
+  defineClass,
+  field,
+  fields,
+  guide,
+  installation,
+  message,
+  protocol,
+  redeliver,
+  role,
+  step,
+  t,
+} from "../src/spec.js";
+
+const nonEmpty = t.string({ nonEmpty: true });
+const user = role("user", { view: "all" });
+const cls = defineClass("gov", { authorized: [user] });
+const baseData = fields({ title: nonEmpty });
+
+function minimalInst(overrides?: Partial<Parameters<typeof installation>[0]>) {
+  const p = protocol("root", {
+    states: ["open", "done"],
+    start: "open",
+    final: ["done"],
+    data: baseData,
+    steps: [step("close", { from: "open", to: "done" })],
+  });
+  return installation({
+    name: "demo",
+    governedBy: cls,
+    roles: [user],
+    classes: [cls],
+    root: p,
+    protocols: [p],
+    roster: { seating: {}, caps: {}, grants: {} },
+    ...overrides,
+  });
+}
+
+describe("compile() structural validation", () => {
+  it("rejects invalid installation names", () => {
+    expect(() => compile(minimalInst({ name: "Bad_Name" }))).toThrow(SpecCompileError);
+  });
+
+  it("rejects undeclared governing class or root protocol", () => {
+    const otherCls = defineClass("other", { authorized: [user] });
+    expect(() => compile(minimalInst({ governedBy: otherCls }))).toThrow(/unknown governing class/);
+
+    const otherProto = protocol("other", {
+      states: ["a", "b"],
+      start: "a",
+      final: ["b"],
+      data: baseData,
+      steps: [step("go", { from: "a", to: "b" })],
+    });
+    expect(() => compile(minimalInst({ root: otherProto }))).toThrow(/unknown root protocol/);
+  });
+
+  it("rejects conflicting schemas with the same name", () => {
+    const s1 = contract("dup", { a: nonEmpty });
+    const s2 = contract("dup", { b: nonEmpty });
+    const p = protocol("root", {
+      states: ["open", "mid", "done"],
+      start: "open",
+      final: ["done"],
+      data: baseData,
+      steps: [
+        step("one", { from: "open", to: "mid", needs: [answer(user, s1)] }),
+        step("two", { from: "mid", to: "done", needs: [answer(user, s2)] }),
+      ],
+    });
+    expect(() => compile(minimalInst({ root: p, protocols: [p] }))).toThrow(/conflicting schema/);
+  });
+
+  it("rejects a message template referencing an unknown payload field", () => {
+    const payload = contract("p", { ok: nonEmpty });
+    const bad = field<string>("nope");
+    const m = message("bad-msg", {
+      payload,
+      template: guide`Hi ${bad}`,
+      ack: ack.none(),
+    });
+    expect(() => compile(minimalInst({ messages: [m] }))).toThrow(/unknown template placeholder/);
+  });
+
+  it("rejects out-of-range caps, spendCapUsd, ack deadlines, and bounds", () => {
+    expect(() =>
+      compile(minimalInst({ roster: { seating: {}, caps: { a: 1.5 }, grants: {} } })),
+    ).toThrow(/cap must be/);
+    expect(() =>
+      compile(minimalInst({ roster: { seating: {}, caps: {}, spendCapUsd: 0, grants: {} } })),
+    ).toThrow(/spendCapUsd/);
+
+    const payload = contract("p", { ok: nonEmpty });
+    const badAck = message("m", {
+      payload,
+      template: (f) => guide`${f.ok}`,
+      ack: ack.read({ within: 0, onMiss: [redeliver()] }),
+    });
+    expect(() => compile(minimalInst({ messages: [badAck] }))).toThrow(/positive safe integer/);
+
+    const p = protocol("root", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      data: baseData,
+      steps: [
+        step("close", {
+          from: "open",
+          to: "done",
+          bound: bound({ max: 0, onLimit: user }),
+        }),
+      ],
+    });
+    expect(() => compile(minimalInst({ root: p, protocols: [p] }))).toThrow(
+      /positive safe integer/,
+    );
+  });
+});

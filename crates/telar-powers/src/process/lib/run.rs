@@ -1,0 +1,238 @@
+use super::{
+    DEFAULT_CALL_TIMEOUT, ProcessError, WAIT_POLL_STEP, read_bounded_stderr, remaining_until,
+    timeout_ms,
+};
+use core::time::Duration;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
+
+const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+type PipeCapture = (Arc<Mutex<Vec<u8>>>, Receiver<()>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRequest {
+    executable: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    cwd: Option<PathBuf>,
+    stdin: Option<String>,
+    timeout: Duration,
+}
+
+impl CommandRequest {
+    #[must_use]
+    pub fn new(executable: impl Into<String>, args: Vec<String>) -> Self {
+        Self {
+            executable: executable.into(),
+            args,
+            env: Vec::new(),
+            cwd: None,
+            stdin: None,
+            timeout: DEFAULT_CALL_TIMEOUT,
+        }
+    }
+
+    #[must_use]
+    pub fn with_env(mut self, env: Vec<(String, String)>) -> Self {
+        self.env = env;
+        self
+    }
+
+    #[must_use]
+    pub fn with_cwd(mut self, cwd: PathBuf) -> Self {
+        self.cwd = Some(cwd);
+        self
+    }
+
+    #[must_use]
+    pub fn with_stdin(mut self, stdin: impl Into<String>) -> Self {
+        self.stdin = Some(stdin.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn executable(&self) -> &str {
+        &self.executable
+    }
+
+    #[must_use]
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    exit_code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl CommandOutput {
+    #[must_use]
+    pub const fn exit_code(&self) -> i32 {
+        self.exit_code
+    }
+
+    #[must_use]
+    pub fn stdout(&self) -> &str {
+        &self.stdout
+    }
+
+    #[must_use]
+    pub fn stderr(&self) -> &str {
+        &self.stderr
+    }
+}
+
+pub(super) fn run_verified(req: &CommandRequest) -> Result<CommandOutput, ProcessError> {
+    let mut child = spawn_one_shot(req)?;
+    let deadline = Instant::now().checked_add(req.timeout);
+    if let Some(input) = req.stdin.as_deref()
+        && let Some(mut pipe) = child.stdin.take()
+    {
+        let bytes = input.as_bytes().to_vec();
+        thread::spawn(move || {
+            drop(pipe.write_all(&bytes));
+        });
+    } else {
+        drop(child.stdin.take());
+    }
+    let (stdout_buf, stdout_done) = start_reader(child.stdout.take(), MAX_STDOUT_BYTES);
+    let (stderr_buf, stderr_done) = start_stderr_reader(child.stderr.take());
+    let Some(exit_code) = wait_exit(&mut child, deadline) else {
+        drop(child.kill());
+        drop(child.wait());
+        let stderr = take_utf8(&stderr_buf);
+        return Err(ProcessError::TimedOut {
+            timeout_ms: timeout_ms(req.timeout),
+            stderr,
+        });
+    };
+    drain_done(&stdout_done, deadline);
+    drain_done(&stderr_done, deadline);
+    Ok(CommandOutput {
+        exit_code,
+        stdout: take_utf8(&stdout_buf),
+        stderr: take_utf8(&stderr_buf),
+    })
+}
+
+fn spawn_one_shot(req: &CommandRequest) -> Result<Child, ProcessError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ProcessPower is the sole A3 process execution boundary"
+    )]
+    let mut cmd = Command::new(&req.executable);
+    cmd.args(&req.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in &req.env {
+        cmd.env(k, v);
+    }
+    if let Some(cwd) = &req.cwd {
+        cmd.current_dir(cwd);
+    }
+    cmd.spawn().map_err(|err| ProcessError::Spawn {
+        executable: req.executable.clone(),
+        message: err.to_string(),
+    })
+}
+
+fn start_reader<R: Read + Send + 'static>(pipe: Option<R>, limit: usize) -> PipeCapture {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = mpsc::channel();
+    if let Some(mut reader) = pipe {
+        let shared = Arc::clone(&buf);
+        thread::spawn(move || {
+            read_bounded(&mut reader, &shared, limit);
+            match tx.send(()) {
+                Ok(()) | Err(_) => {}
+            }
+        });
+    } else {
+        match tx.send(()) {
+            Ok(()) | Err(_) => {}
+        }
+    }
+    (buf, rx)
+}
+
+fn start_stderr_reader<R: Read + Send + 'static>(pipe: Option<R>) -> PipeCapture {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = mpsc::channel();
+    if let Some(reader) = pipe {
+        let shared = Arc::clone(&buf);
+        thread::spawn(move || {
+            read_bounded_stderr(reader, &shared);
+            match tx.send(()) {
+                Ok(()) | Err(_) => {}
+            }
+        });
+    } else {
+        match tx.send(()) {
+            Ok(()) | Err(_) => {}
+        }
+    }
+    (buf, rx)
+}
+
+fn read_bounded(pipe: &mut impl Read, shared: &Mutex<Vec<u8>>, limit: usize) {
+    let mut chunk = [0_u8; 4096];
+    while let Ok(n) = pipe.read(&mut chunk) {
+        if n == 0 {
+            return;
+        }
+        let Ok(mut guard) = shared.lock() else {
+            return;
+        };
+        let rem = limit.saturating_sub(guard.len());
+        if let Some(slice) = chunk.get(..n.min(rem)) {
+            guard.extend_from_slice(slice);
+        }
+    }
+}
+
+fn wait_exit(child: &mut Child, deadline: Option<Instant>) -> Option<i32> {
+    let (_tx, rx) = mpsc::channel::<()>();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status.code().unwrap_or(1)),
+            Ok(None) => {}
+            Err(_) => return Some(1),
+        }
+        let rem = remaining_until(deadline);
+        if rem.is_zero() {
+            return None;
+        }
+        match rx.recv_timeout(rem.min(WAIT_POLL_STEP)) {
+            Ok(()) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+        }
+    }
+}
+
+fn drain_done(rx: &Receiver<()>, deadline: Option<Instant>) {
+    let rem = remaining_until(deadline).max(Duration::from_millis(50));
+    match rx.recv_timeout(rem) {
+        Ok(()) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+    }
+}
+
+fn take_utf8(shared: &Mutex<Vec<u8>>) -> String {
+    shared.lock().map_or_else(
+        |_| String::new(),
+        |g| String::from_utf8_lossy(&g).into_owned(),
+    )
+}
