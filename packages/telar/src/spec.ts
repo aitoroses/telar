@@ -6,7 +6,7 @@ export {
   type InstallationInput,
   type RosterInput,
 } from "./compile.js";
-export { guide, type Guide, type GuideInput } from "./guide.js";
+export { guide, type Guide } from "./guide.js";
 export {
   ack,
   action,
