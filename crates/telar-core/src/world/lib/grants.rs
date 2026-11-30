@@ -319,7 +319,7 @@ fn is_valid_path_prefix(raw: &str) -> bool {
         && !raw.contains('?')
         && !raw.contains('#')
         && raw.bytes().all(|b| b.is_ascii_graphic())
-        && !has_dot_segments(raw)
+        && !has_unsafe_url_segments(raw)
 }
 
 fn is_clean_request_path(raw: &str) -> bool {
@@ -327,11 +327,48 @@ fn is_clean_request_path(raw: &str) -> bool {
     path_only.starts_with('/')
         && !raw.contains('#')
         && raw.bytes().all(|b| !b.is_ascii_control() && b != b' ')
-        && !has_dot_segments(path_only)
+        && !has_unsafe_url_segments(path_only)
 }
 
 fn has_dot_segments(path: &str) -> bool {
     path.split('/').any(|seg| seg == ".." || seg == ".")
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn has_unsafe_url_segments(path: &str) -> bool {
+    if path.contains('\\') {
+        return true;
+    }
+    path.split('/').any(|seg| {
+        let bytes = seg.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'%'
+                && let (Some(&h1), Some(&h2)) = (bytes.get(i + 1), bytes.get(i + 2))
+                && let (Some(v1), Some(v2)) = (hex_val(h1), hex_val(h2))
+            {
+                let ch = (v1 << 4) | v2;
+                if ch == b'/' || ch == b'\\' {
+                    return true;
+                }
+                decoded.push(ch);
+                i += 3;
+                continue;
+            }
+            decoded.push(b);
+            i += 1;
+        }
+        decoded == b"." || decoded == b".."
+    })
 }
 
 fn path_prefix_matches(prefix: &str, target: &str) -> bool {

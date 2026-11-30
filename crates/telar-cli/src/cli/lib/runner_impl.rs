@@ -497,9 +497,7 @@ impl InstallationWorld {
                 let matched = [&proc_refusal, &net_refusal]
                     .into_iter()
                     .flatten()
-                    .find(|r| r.code() == code)
-                    .or(net_refusal.as_ref())
-                    .or(proc_refusal.as_ref());
+                    .find(|r| r.code() == code);
                 Err(matched.map_or_else(|| map_js_err(&code, &message), render_refusal))
             }
             StdioFrame::Answer { .. }
@@ -516,16 +514,6 @@ fn map_js_err(code: &str, message: &str) -> String {
             "GRANT_REFUSED",
             message,
             "Declare the required capability on defineInstallation and grant access in roster.grants.",
-        )),
-        "SECRET_NOT_FOUND" => render_refusal(&cli_refusal(
-            "SECRET_NOT_FOUND",
-            message,
-            "Check secrets.json in the installation config home.",
-        )),
-        "SECRET_ERROR" => render_refusal(&cli_refusal(
-            "SECRET_ERROR",
-            message,
-            "Check secrets.json in the installation config home.",
         )),
         "INVALID_NETWORK_REQUEST" => render_refusal(&cli_refusal(
             "INVALID_NETWORK_REQUEST",

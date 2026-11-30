@@ -20,12 +20,12 @@ export interface WorldNetworkRequest {
   readonly method?: WorldHttpMethod;
   readonly headers?: Readonly<Record<string, string>>;
   readonly body?: string;
-  readonly bearerSecret?: string;
   readonly timeoutMs?: number;
 }
 
 export interface WorldNetworkResponse {
   readonly status: number;
+  /** Lowercased header names; repeated headers (except set-cookie) are joined with ", ". */
   readonly headers: Readonly<Record<string, string>>;
   readonly body: string;
   readonly startedAt: string;

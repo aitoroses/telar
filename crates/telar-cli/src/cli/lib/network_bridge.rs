@@ -1,5 +1,4 @@
 use super::config::HostConfig;
-use super::home::{CliEnv, InstallationHome};
 use super::refusal::cli_refusal;
 use super::runner_impl::now_utc_ms;
 use core::time::Duration;
@@ -15,7 +14,6 @@ use telar_powers::network::{DEFAULT_NETWORK_TIMEOUT, HttpRequest, NetworkError, 
 use telar_std::host::format_utc_iso;
 
 const MAX_TIMEOUT_MS: u64 = 15_000;
-type HeaderList = Vec<(String, String)>;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -27,8 +25,6 @@ struct JsNetworkReq {
     headers: BTreeMap<String, String>,
     #[serde(default)]
     body: Option<String>,
-    #[serde(default)]
-    bearer_secret: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
 }
@@ -44,7 +40,6 @@ struct ParsedTarget {
 pub(super) struct GrantedJsNetworkBridge {
     roster: RosterSpec,
     grantee: Mutex<String>,
-    home: Option<InstallationHome>,
     last_refusal: Mutex<Option<Refusal>>,
 }
 
@@ -53,7 +48,6 @@ impl GrantedJsNetworkBridge {
         Self {
             roster: config.spec.roster().clone(),
             grantee: Mutex::new(default_grantee),
-            home: InstallationHome::resolve(&config.name, &CliEnv::from_process()).ok(),
             last_refusal: Mutex::new(None),
         }
     }
@@ -75,32 +69,6 @@ impl GrantedJsNetworkBridge {
             *guard = Some(refusal);
         }
         reply
-    }
-
-    fn resolve_headers(&self, req: &JsNetworkReq) -> Result<HeaderList, Refusal> {
-        let mut headers: HeaderList = req
-            .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let Some(secret_ref) = req.bearer_secret.as_deref() else {
-            return Ok(headers);
-        };
-        let Some(home) = &self.home else {
-            return Err(secret_not_found(secret_ref));
-        };
-        match home.read_secret(secret_ref) {
-            Ok(Some(val)) => {
-                headers.push((String::from("Authorization"), format!("Bearer {val}")));
-                Ok(headers)
-            }
-            Ok(None) => Err(secret_not_found(secret_ref)),
-            Err(detail) => Err(cli_refusal(
-                "SECRET_ERROR",
-                format!("secret resolution failed: {detail}"),
-                "Fix secrets.json in the installation config home so it maps string keys to string values.",
-            )),
-        }
     }
 
     fn issue_power(
@@ -137,7 +105,11 @@ impl GrantedJsNetworkBridge {
             .map_or(target.path.as_str(), |(p, _)| p)
             .to_owned();
         let (grantee, power) = self.issue_power(&target, &prefix)?;
-        let headers = self.resolve_headers(req)?;
+        let headers: Vec<(String, String)> = req
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         let mut http_req = HttpRequest::new(
             target.scheme,
             &target.authority,
@@ -162,11 +134,7 @@ impl GrantedJsNetworkBridge {
             | NetworkError::InvalidResponse { .. }
             | NetworkError::ResponseTooLarge { .. } => net_err(&err.to_string()),
         })?;
-        let resp_headers: BTreeMap<String, String> = resp
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-            .collect();
+        let resp_headers = collapse_headers(resp.headers());
         Ok(json!({
             "ok": true,
             "status": resp.status(),
@@ -192,23 +160,18 @@ impl JsNetworkBridge for GrantedJsNetworkBridge {
     }
 }
 
-fn validate_secret_headers(req: &JsNetworkReq) -> Result<(), Refusal> {
-    let Some(secret_ref) = req.bearer_secret.as_deref() else {
-        return Ok(());
-    };
-    if secret_ref.trim().is_empty() {
-        return Err(invalid_req("bearerSecret must be a non-empty string"));
+fn collapse_headers(raw: &[(String, String)]) -> BTreeMap<String, String> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in raw {
+        let key = k.to_ascii_lowercase();
+        if key == "set-cookie" || !out.contains_key(&key) {
+            out.insert(key, v.clone());
+        } else if let Some(prev) = out.get_mut(&key) {
+            prev.push_str(", ");
+            prev.push_str(v);
+        }
     }
-    if req
-        .headers
-        .keys()
-        .any(|k| k.eq_ignore_ascii_case("authorization"))
-    {
-        return Err(invalid_req(
-            "do not pass both Authorization header and bearerSecret",
-        ));
-    }
-    Ok(())
+    out
 }
 
 fn parse_target(req: &JsNetworkReq) -> Result<ParsedTarget, Refusal> {
@@ -243,7 +206,6 @@ fn parse_target(req: &JsNetworkReq) -> Result<ParsedTarget, Refusal> {
             )));
         }
     };
-    validate_secret_headers(req)?;
     Ok(ParsedTarget {
         scheme,
         authority: authority.to_owned(),
@@ -281,14 +243,6 @@ fn grant_refused(grantee: &str, t: &ParsedTarget, prefix: &str) -> Refusal {
             t.authority,
             t.method.as_str()
         ),
-    )
-}
-
-fn secret_not_found(secret_ref: &str) -> Refusal {
-    cli_refusal(
-        "SECRET_NOT_FOUND",
-        format!("secret {secret_ref:?} not found"),
-        format!("Add secret {secret_ref:?} to secrets.json in the installation config home."),
     )
 }
 

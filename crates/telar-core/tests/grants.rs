@@ -245,4 +245,25 @@ mod tests {
                 .any(|e| matches!(e.fact(), Fact::ActionCompleted { ok: true, .. }))
         );
     }
+
+    #[test]
+    fn network_origin_refuses_percent_encoded_dot_segments_and_slashes() {
+        let (s, a, m) = (NetworkScheme::Https, "api.example.com", HttpMethod::Get);
+        let origin = AllowedOrigin::new(s, a, vec![m], vec!["/api/".into()]).unwrap();
+        for bad in [
+            "/api/%2e%2e/admin",
+            "/api/%2E%2E/admin",
+            "/api/.%2e/admin",
+            "/api/%2e/admin",
+            "/api/a%2fb",
+            "/api/a%2Fb",
+            "/api/a%5cb",
+            "/api/a%5Cb",
+            "/api/a\\b",
+        ] {
+            assert!(!origin.matches(s, a, m, bad), "expected refusal for {bad}");
+            assert!(AllowedOrigin::new(s, a, vec![m], vec![bad.into()]).is_err());
+        }
+        assert!(origin.matches(s, a, m, "/api/hello%20world?ref=feat%2Fdemo"));
+    }
 }
