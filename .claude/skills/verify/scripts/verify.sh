@@ -121,9 +121,13 @@ cmd_installation() {
         fi
         cat <<MJS
 export const $name = { config: (settings) => settings };
-export const declare = { type: "declare", v: 1, name: NAME, capabilities: [], opens: [], fills: FILLS, wraps: [] };
+const RUNNER = ["runner:wake", "runner:poll", "runner:end"];
+export const declare = { type: "declare", v: 1, name: NAME, capabilities: [], opens: [], fills: [...FILLS, ...RUNNER], wraps: [] };
 export function call(frame) {
   const answer = (value) => ({ type: "answer", id: frame.id, value });
+  if (frame.point === "runner:wake") return answer({ ref: "ref-" + frame.args.seat.seat, state: "idle" });
+  if (frame.point === "runner:poll") return answer({ ref: frame.args.ref, state: "idle" });
+  if (frame.point === "runner:end") return answer(null);
   if (frame.point === "install:admit") return answer([]);
   if (frame.point === "install:spec") return answer(spec);
   if (frame.point === "install:pack") return answer([]);

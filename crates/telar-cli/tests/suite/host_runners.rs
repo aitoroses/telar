@@ -74,6 +74,12 @@ mod tests {
             let p = self.xdg[2].join(format!("telar/acme/seats/{seat}.json"));
             serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
         }
+
+        fn trail_ref(&self) -> Value {
+            self.payloads("seat-bound")
+                .last()
+                .map_or(Value::Null, |p| p["holder"]["ref"].clone())
+        }
     }
 
     fn write_exec(path: &Path, body: &str) {
@@ -142,6 +148,7 @@ mod tests {
                 "      acct-*) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"holder\":{{\"account\":\"%s\",\"runtime\":\"fake-rt\"}}}}\\n' \"$2\" \"$m\" ;;\n",
                 "      work) printf '{{\"ref\":\"%s\",\"state\":\"idle\",\"work\":[{{\"id\":\"w-1\",\"startedAt\":\"2026-11-30T10:00:00Z\",\"endedAt\":\"2026-11-30T10:00:05Z\",\"readings\":{{\"usd\":0.42}}}}]}}\\n' \"$2\" ;;\n",
                 "      ended) printf '{{\"ref\":\"%s\",\"state\":\"ended\"}}\\n' \"$2\" ;;\n",
+                "      steal) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"holder\":{{\"ref\":\"other\"}}}}\\n' \"$2\" ;;\n",
                 "    esac ;;\n",
                 "  end) printf 'END ref=%s\\n' \"$2\" >> \"$LOG\" ;;\nesac\n"
             ),
@@ -170,10 +177,10 @@ mod tests {
         );
         let s1 = w.seat_state("s-000001");
         assert_eq!(
-            (&s1["runnerRef"], &s1["lastState"]),
+            (&w.trail_ref(), &s1["lastState"]),
             (&json!("thread-1"), &json!("working"))
         );
-        assert!(s1.get("holder").is_none() && s1.get("work").is_none());
+        assert!(s1.get("runnerRef").is_none() && s1.get("holder").is_none());
 
         fs::write(&w.mode, "working").unwrap();
         w.host_once();
@@ -202,9 +209,45 @@ mod tests {
         assert!(w.log_text().contains("END ref=thread-1"));
         let s4 = w.seat_state("s-000001");
         assert_eq!(
-            (&s4["runnerRef"], &s4["lastState"]),
+            (&w.trail_ref(), &s4["lastState"]),
             (&Value::Null, &json!("ended"))
         );
+    }
+
+    #[test]
+    fn deleting_the_state_folder_keeps_each_seat_on_its_thread() {
+        let w = World::new("host-state-regenerates");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Keep"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{binding:"case"}}}"#,
+            " as never",
+        );
+        fs::write(&w.mode, "working").unwrap();
+        w.host_once();
+        fs::remove_dir_all(w.xdg[2].join("telar/acme")).unwrap();
+        w.host_once();
+        let log = w.log_text();
+        assert_eq!(log.matches("WAKE_NEW").count(), 1, "{log}");
+        assert!(log.contains("POLL ref=thread-1"), "{log}");
+        assert!(!log.contains("END "), "{log}");
+    }
+
+    #[test]
+    fn a_runner_cannot_report_the_ref_holder_key() {
+        let w = World::new("host-runner-ref-reserved");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Steal"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{binding:"case"}}}"#,
+            " as never",
+        );
+        w.host_once();
+        fs::write(&w.mode, "steal").unwrap();
+        let out = w.telar().args(["host", "--once"]).assert().failure();
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+        assert!(stderr.contains("report.holder.ref is reserved"), "{stderr}");
+        assert_eq!(w.trail_ref(), json!("thread-1"));
     }
 
     #[test]
@@ -217,13 +260,13 @@ mod tests {
             " as never",
         );
         let dims = || {
-            let out = w.telar().args(["show", "seat-dims"]).assert().code(0);
+            let out = w.telar().args(["query", "seat-dims"]).assert().code(0);
             serde_json::from_slice::<Value>(&out.get_output().stdout).unwrap()["rows"].clone()
         };
         let bound = || {
             let out = w
                 .telar()
-                .args(["show", "case-story", "c-000001"])
+                .args(["query", "case-story", "c-000001"])
                 .assert()
                 .code(0);
             let story: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
@@ -250,9 +293,9 @@ mod tests {
             bound(),
             [
                 "bound seat s-000001 as worker (case c-000001)",
-                "seat s-000001 held by model=opus, runner=fake, thread=thread-1",
-                "seat s-000001 held by account=acct-a, model=opus, runner=fake, runtime=fake-rt, thread=thread-1",
-                "seat s-000001 held by account=acct-b, model=opus, runner=fake, runtime=fake-rt, thread=thread-1",
+                "seat s-000001 held by model=opus, ref=thread-1, runner=fake, thread=thread-1",
+                "seat s-000001 held by account=acct-a, model=opus, ref=thread-1, runner=fake, runtime=fake-rt, thread=thread-1",
+                "seat s-000001 held by account=acct-b, model=opus, ref=thread-1, runner=fake, runtime=fake-rt, thread=thread-1",
             ]
         );
         w.telar().arg("replay").assert().code(0);

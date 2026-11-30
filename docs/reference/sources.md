@@ -18,7 +18,7 @@ interface SourceEvent { readonly key: string; readonly at: string; readonly data
 - **`key`**: unique per instance, forever. The host opens at most one case per key.
 - **`at`**: an ISO-UTC instant no later than `now`. The host stores it in canonical form (`toISOString()`).
 - **`data`**: exactly the declared fields, each decoded by its schema. An event that does not decode is reported as `SOURCE_EVENT_INVALID` and opens nothing.
-- **`now`**: the engine clock of the pass. **`last`**: the newest event this instance opened, read from the trail.
+- **`now`**: the engine clock of the pass. **`last`**: the newest event this instance opened, as the engine's table knows it from the trail.
 
 Fill the seam with `defineSource` from `telar/spec` and list the source in `defineInstallation({ sources: [...] })`. std's sources are listed the same way.
 
@@ -42,11 +42,26 @@ Each event opens a root case of `opens.protocol`. Its data is `opens.data` plus 
 
 On every pass, after `initialCases` and before observing checks, for each instance in `sources`:
 
-1. Read the keys this instance has opened, and the newest as `last`.
+1. Ask the engine for the newest event this instance opened, as `last`.
 2. Call `poll` with `now`, `last` and the instance's options.
 3. Open each returned event whose key is new, in order, with origin `{ kind: "source", instance, source, key, at }`.
 
 A failure belongs to its instance and never fails the pass. The host writes each to stderr once per instance, key and message per process.
+
+## In a scenario
+
+A scenario polls an instance with a step, `{ kind: "world-event", event: { kind: "source", instance } }`, or `.worldEvent({ kind: "source", instance })` in `telar/scenario`. The step runs the same pass as the host, for that instance only, at the scenario clock. The builder types `instance` against an inline `config.sources`. A ritual reads:
+
+```ts
+scenario({ id, title, spec, config: { sources: { standup: { source: schedule.id, options: { at: "09:00", tz: "Europe/Madrid" }, opens: { protocol: "standup" } } } },
+           world: { clockStart: "2026-03-28T08:00:00Z" } })
+  .worldEvent({ kind: "source", instance: "standup" }, { bind: { $first: { kind: "case", protocol: standup } } }) // opens the 28th
+  .worldEvent({ kind: "source", instance: "standup" })                    // nothing: the trail is the cursor
+  .clock({ at: "2026-03-29T07:00:00Z" })                                  // 09:00 in Madrid after the spring change
+  .worldEvent({ kind: "source", instance: "standup" })                    // opens the 29th
+```
+
+An instance that `config.sources` does not name is refused when the scenario loads (`UNKNOWN_SOURCE`). A failure fails the step with its code, so a scenario that means to show one expects `result: { ok: false, code }`.
 
 ## Refusals
 

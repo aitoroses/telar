@@ -335,7 +335,8 @@ fn preflight_step(
         | ScenarioInput::ClockAt(_)
         | ScenarioInput::ClockAdvanceMs(_)
         | ScenarioInput::Cancel { .. }
-        | ScenarioInput::Adopt { .. } => {}
+        | ScenarioInput::Adopt { .. }
+        | ScenarioInput::SourcePoll { .. } => {}
     }
     if let Some(expect) = &step.expect {
         preflight_step_expect(&base, expect, plugin_namespaces, out);
