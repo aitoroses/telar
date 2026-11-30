@@ -5,5 +5,5 @@ pub use self::lib::{
     CheckMethod, ChildEndOutcome, Entry, EvidenceRef, ExtensionObservation, ExtensionOutcome,
     ExtensionOutput, ExtensionPoint, Fact, FactId, InputDigest, MemoryTrailStore, MessageDelivery,
     MessageOrigin, MissActionKind, OpenOrigin, Provenance, Seq, SpecArtifact, StepIndex,
-    StoreError, StoredEntry, StoredProvenance, StoredSpecArtifact, TrailError, TrailStore,
+    StoreError, StoredEntry, StoredProvenance, StoredSpecArtifact, TrailError, TrailStore, Work,
 };

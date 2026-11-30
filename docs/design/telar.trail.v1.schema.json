@@ -38,7 +38,7 @@
           "message-withheld", "case-data-recorded", "bound-limit-reached", "bound-resolved",
           "check-observed", "step-taken", "case-closed", "case-cancelled", "child-ended",
           "extension-observed", "clock-advanced", "message-read", "message-acked", "ack-missed",
-          "ack-miss-open-refused", "action-requested", "action-completed"
+          "ack-miss-open-refused", "action-requested", "action-completed", "work-recorded"
         ]},
         "case_id": {"oneOf": [{"$ref": "#/$defs/case_id"}, {"type": "null"}]},
         "spec_version": {"$ref": "#/$defs/sha256", "description": "The spec_artifacts.cases_hash in force when the fact was written."},
@@ -73,7 +73,8 @@
         {"properties": {"kind": {"const": "ack-missed"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/ack-missed"}}},
         {"properties": {"kind": {"const": "ack-miss-open-refused"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/ack-miss-open-refused"}}},
         {"properties": {"kind": {"const": "action-requested"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/action-requested"}}},
-        {"properties": {"kind": {"const": "action-completed"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/action-completed"}}}
+        {"properties": {"kind": {"const": "action-completed"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/action-completed"}}},
+        {"properties": {"kind": {"const": "work-recorded"}, "case_id": {"type": "null"}, "payload": {"$ref": "#/$defs/work-recorded"}}}
       ]
     },
 
@@ -424,6 +425,21 @@
         "ok": {"type": "boolean"},
         "code": {"$ref": "#/$defs/text"},
         "output": {"description": "Any JSON value."}
+      }
+    },
+    "work-recorded": {
+      "description": "One piece of work a seat's runner reported. (seat_id, work_id) appears at most once on a trail.",
+      "type": "object", "additionalProperties": false,
+      "required": ["seat_id", "work_id", "started_at", "ended_at", "readings"],
+      "properties": {
+        "seat_id": {"$ref": "#/$defs/seat_id"},
+        "work_id": {"$ref": "#/$defs/text"},
+        "started_at": {"$ref": "#/$defs/text"},
+        "ended_at": {"$ref": "#/$defs/text"},
+        "readings": {
+          "description": "Named numbers the runner reported. Unknown values are absent, never 0.",
+          "type": "object", "propertyNames": {"$ref": "#/$defs/text"}, "additionalProperties": {"type": "number"}
+        }
       }
     }
   }

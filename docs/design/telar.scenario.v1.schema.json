@@ -291,6 +291,40 @@
         {
           "type": "object",
           "additionalProperties": false,
+          "required": ["kind", "seat", "report"],
+          "description": "A runner's Report for a seat, as telar host applies it: labels merge into the seat's holder and each work entry not yet on the trail becomes work-recorded.",
+          "properties": {
+            "kind": { "const": "runner-report" },
+            "seat": { "type": "string", "minLength": 1 },
+            "report": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["ref", "state"],
+              "properties": {
+                "ref": { "type": "string", "minLength": 1 },
+                "state": { "enum": ["working", "idle", "ended"] },
+                "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+                "work": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "startedAt", "endedAt"],
+                    "properties": {
+                      "id": { "type": "string", "minLength": 1 },
+                      "startedAt": { "type": "string", "minLength": 1 },
+                      "endedAt": { "type": "string", "minLength": 1 },
+                      "readings": { "type": "object", "additionalProperties": { "type": "number" } }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
           "required": ["kind", "role", "available"],
           "properties": {
             "kind": { "const": "role-availability" },

@@ -35,7 +35,7 @@ use crate::seat::{
 use crate::trail::{
     BatchId, CheckEvidence, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation,
     ExtensionPoint, Fact, InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, Seq,
-    StepIndex, StoreError, TrailStore,
+    StepIndex, StoreError, TrailStore, Work,
 };
 use crate::world::{
     CheckEvaluator, Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs,
@@ -997,6 +997,25 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         let entries = self.commit_batch(staged)?;
         self.next_seat = self.next_seat.saturating_add(1);
         Ok(BoundSeat { seat_id, entries })
+    }
+
+    pub fn record_work(&mut self, seat_id: &SeatId, work: Work) -> Result<Vec<Entry>, EngineError> {
+        match self.reducer.table().seats.get(seat_id) {
+            None => {
+                return Err(EngineError::UnknownSeat {
+                    seat_id: seat_id.as_str().to_owned(),
+                });
+            }
+            Some(seat) if seat.has_work(&work.id) => return Ok(Vec::new()),
+            Some(_) => {}
+        }
+        let fact = Fact::WorkRecorded {
+            seat_id: seat_id.clone(),
+            work,
+        };
+        let mut staged = self.begin_batch()?;
+        self.stage(&mut staged, "record-work", fact)?;
+        self.commit_batch(staged)
     }
 
     pub fn hold_seat(

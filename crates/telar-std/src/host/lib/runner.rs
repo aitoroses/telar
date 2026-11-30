@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use telar_core::case::{Engine, EngineError};
 use telar_core::protocol::{ExactJson, JsonNumber, NonEmptyString, parse_exact_json};
 use telar_core::seat::SeatId;
-use telar_core::trail::{Entry, TrailStore};
+use telar_core::trail::{Entry, TrailStore, Work};
 use telar_core::world::Clock;
 
 pub const CLAUDE_CODE_RUNNER_ID: &str = "telar.std/runner/claude-code/1";
@@ -34,6 +34,27 @@ pub struct RunnerWork {
     pub ended_at: String,
     #[serde(default)]
     pub readings: BTreeMap<String, f64>,
+}
+
+impl RunnerWork {
+    #[must_use]
+    pub fn to_work(&self) -> Option<Work> {
+        let text = |v: &str| NonEmptyString::new(v).ok();
+        let readings = self
+            .readings
+            .iter()
+            .map(|(k, v)| {
+                let number = serde_json::Number::from_f64(*v)?;
+                Some((text(k)?, JsonNumber::parse(&number.to_string()).ok()?))
+            })
+            .collect::<Option<_>>()?;
+        Some(Work {
+            id: text(&self.id)?,
+            started_at: text(&self.started_at)?,
+            ended_at: text(&self.ended_at)?,
+            readings,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -92,6 +113,18 @@ pub fn record_report<S: TrailStore, C: Clock>(
     seat_id: &SeatId,
     report: &RunnerReport,
 ) -> Result<Vec<Entry>, EngineError> {
+    let mut entries = hold_reported(engine, seat_id, report)?;
+    for work in report.work.iter().filter_map(RunnerWork::to_work) {
+        entries.extend(engine.record_work(seat_id, work)?);
+    }
+    Ok(entries)
+}
+
+fn hold_reported<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    seat_id: &SeatId,
+    report: &RunnerReport,
+) -> Result<Vec<Entry>, EngineError> {
     if report.labels.is_empty() {
         return Ok(Vec::new());
     }
@@ -126,9 +159,11 @@ pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
                 message: String::from("report.work requires non-empty id, startedAt, and endedAt"),
             });
         }
-        if work.readings.values().any(|v| !v.is_finite()) {
+        if work.to_work().is_none() {
             return Err(HostStdError::InvalidRunnerOutput {
-                message: String::from("report.work.readings values must be finite numbers"),
+                message: String::from(
+                    "report.work.readings must have non-empty keys and finite numbers",
+                ),
             });
         }
     }

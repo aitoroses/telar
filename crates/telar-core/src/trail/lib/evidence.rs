@@ -49,7 +49,7 @@ pub struct CheckEvidence {
     pub refs: Vec<EvidenceRef>,
     pub status: Option<u16>,
     pub duration_ms: Option<JsonInteger>,
-    pub readings: BTreeMap<NonEmptyString, JsonNumber>,
+    pub readings: Readings,
 }
 
 impl CheckEvidence {
@@ -88,12 +88,7 @@ impl CheckEvidence {
             );
         }
         if !self.readings.is_empty() {
-            let readings = self
-                .readings
-                .iter()
-                .map(|(k, v)| (k.as_str().to_owned(), v.to_exact_json()))
-                .collect();
-            map.insert(String::from("readings"), ExactJson::Object(readings));
+            map.insert(String::from("readings"), readings_json(&self.readings));
         }
         ExactJson::Object(map)
     }
@@ -106,7 +101,7 @@ impl CheckEvidence {
         let refs = parse_refs(obj)?;
         let status = parse_status(obj)?;
         let duration_ms = parse_duration_ms(obj)?;
-        let readings = parse_readings(obj)?;
+        let readings = parse_readings(obj, (KIND, "evidence."))?;
         Ok(Self {
             refs,
             status,
@@ -201,26 +196,38 @@ fn parse_duration_ms(obj: &BTreeMap<String, ExactJson>) -> Result<Option<JsonInt
     Ok(Some(int))
 }
 
-fn parse_readings(
+pub(super) type Readings = BTreeMap<NonEmptyString, JsonNumber>;
+
+pub(super) fn parse_readings(
     obj: &BTreeMap<String, ExactJson>,
-) -> Result<BTreeMap<NonEmptyString, JsonNumber>, TrailError> {
+    (kind, at): (&str, &str),
+) -> Result<Readings, TrailError> {
     let Some(raw) = obj.get("readings") else {
         return Ok(BTreeMap::new());
     };
     let map = raw
         .as_object()
-        .ok_or_else(|| malformed(KIND, "evidence.readings must be an object"))?;
+        .ok_or_else(|| malformed(kind, format!("{at}readings must be an object")))?;
     let mut out = BTreeMap::new();
     for (k, v) in map {
         let key =
-            NonEmptyString::new(k.as_str()).map_err(|err| malformed(KIND, err.to_string()))?;
+            NonEmptyString::new(k.as_str()).map_err(|err| malformed(kind, err.to_string()))?;
         let ExactJson::Number(num) = v else {
             return Err(malformed(
-                KIND,
-                format!("evidence.readings.{k} must be a number"),
+                kind,
+                format!("{at}readings.{k} must be a number"),
             ));
         };
         out.insert(key, num.clone());
     }
     Ok(out)
+}
+
+pub(super) fn readings_json(readings: &Readings) -> ExactJson {
+    ExactJson::Object(
+        readings
+            .iter()
+            .map(|(k, v)| (k.as_str().to_owned(), v.to_exact_json()))
+            .collect(),
+    )
 }

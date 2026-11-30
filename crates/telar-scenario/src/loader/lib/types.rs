@@ -7,6 +7,7 @@ use telar_core::protocol::{
 };
 use telar_core::seat::SeatLabels;
 use telar_core::world::{HttpMethod, NetworkScheme, TimestampMs};
+use telar_std::host::RunnerReport;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationIssue {
@@ -130,6 +131,10 @@ pub enum ScenarioInput {
     },
     CloseSeat {
         seat_alias: String,
+    },
+    RunnerReport {
+        seat_alias: String,
+        report: RunnerReport,
     },
     RoleAvailability {
         role: RoleName,
