@@ -6,6 +6,7 @@ mod tests {
     include!("common/fixture.rs");
 
     use serde_json::json;
+    use telar_core::case::ReadScope;
     use telar_core::case::{Engine, EngineError, OpenCaseRequest, ReplayError, replay_from_store};
     use telar_core::protocol::{
         CaseId, DataMap, ExactJson, NamespacedName, ProtocolName, StoredInstallationSpec,
@@ -35,7 +36,11 @@ mod tests {
     struct AllowAll;
 
     impl SendGate for AllowAll {
-        fn decide(&mut self, _: &SendInput) -> Result<SendVerdict, GateError> {
+        fn decide(
+            &mut self,
+            _: &SendInput,
+            _read: &ReadScope<'_>,
+        ) -> Result<SendVerdict, GateError> {
             Ok(SendVerdict::Allow)
         }
     }

@@ -8,6 +8,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::{BTreeMap, VecDeque};
     use std::rc::Rc;
+    use telar_core::case::ReadScope;
     use telar_core::case::{
         AdmittedAnswer, CheckOutcome, DebtSubject, DebtSubject::State, Engine, EngineError,
         OpenDebt, ReplayError, ReplayedWorld, RoleAvailability, SendMessageRequest,
@@ -136,7 +137,11 @@ mod tests {
     struct Gate(Rc<RefCell<VecDeque<bool>>>);
 
     impl SendGate for Gate {
-        fn decide(&mut self, _: &SendInput) -> Result<SendVerdict, GateError> {
+        fn decide(
+            &mut self,
+            _: &SendInput,
+            _read: &ReadScope<'_>,
+        ) -> Result<SendVerdict, GateError> {
             let reason = NonEmptyString::new("held").map_err(|err| GateError::Failed {
                 message: err.to_string(),
             })?;
