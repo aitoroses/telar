@@ -5,7 +5,7 @@ use super::installation::{
 };
 use super::js_transport::JsTransport;
 use super::refusal::{cli_refusal, render_refusal};
-use super::release::GitHubRelease;
+use super::release::{GitHubRelease, telar_cache};
 use super::sdk::{
     PathMapping, TYPES_DIR, add_sdk_types, is_sdk_module_key, is_sdk_specifier,
     materialize_sdk_types, sdk_js_modules,
@@ -95,14 +95,25 @@ pub(super) fn cmd_check_config(
             )?;
             Ok(ExitCode::SUCCESS)
         }
-        Err(ConfigFailure::Refused(refusal)) => refused(streams.err, &refusal),
-        Err(ConfigFailure::Failed(error)) => refuse(
-            streams.err,
+        Err(failure) => refused(streams.err, &check_refusal(failure)),
+    }
+}
+
+fn check_refusal(failure: ConfigFailure) -> Refusal {
+    match failure {
+        ConfigFailure::Refused(refusal) => refusal,
+        ConfigFailure::Failed(error) => cli_refusal(
             "CHECK_FAILED",
-            &error,
+            error,
             "Fix the configuration or the installation and run telar check.",
         ),
     }
+}
+
+pub(super) fn admit_config() -> Result<InstallationSpec, Refusal> {
+    admitted_config()
+        .map(|admitted| admitted.spec)
+        .map_err(check_refusal)
 }
 
 pub(super) fn refuse(
@@ -180,7 +191,18 @@ fn write_if_same(files: &FilesPower, path: &str, text: &str) -> Result<(), Strin
     }
 }
 
-fn check_config() -> Result<CheckedInstallation, ConfigFailure> {
+struct AdmittedConfig {
+    name: Namespace,
+    config: Value,
+    source: String,
+    module: VerifiedModule,
+    transport: JsTransport,
+    raw_spec: Value,
+    spec: InstallationSpec,
+    lock: String,
+}
+
+fn admitted_config() -> Result<AdmittedConfig, ConfigFailure> {
     let (files, path) = grant_for_path(CONFIG)?;
     let text = files
         .read_to_string(&path)
@@ -200,12 +222,43 @@ fn check_config() -> Result<CheckedInstallation, ConfigFailure> {
     let text = collected
         .get(&source)
         .map_or("", |collected_module| collected_module.text.as_str());
-    let checked = verify_installation(&source, text, module, &evaluated.config)?;
-    check_seating(&evaluated.config)?;
+    let config = evaluated.config;
+    let name = config_name(&config)?;
+    let mut transport =
+        JsTransport::open(&module, CallDeadline::default_call()).map_err(|err| err.to_string())?;
+    let declared = DeclaredPlugin::installation_namespace(transport.declaration())
+        .map_err(|err| format!("INSTALLATION_PLUGIN: {source}: {err}"))?;
+    require_named_export(&source, text, declared.as_str())?;
+    admit_configuration(&mut transport, &config)?;
+    let raw_spec = installation_call(&mut transport, "install:spec", &config)?;
+    let spec = admit_spec(&raw_spec)?;
+    check_seating(&config)?;
+    Ok(AdmittedConfig {
+        name,
+        config,
+        source,
+        module,
+        transport,
+        raw_spec,
+        spec,
+        lock,
+    })
+}
+
+fn check_config() -> Result<CheckedInstallation, ConfigFailure> {
+    let mut admitted = admitted_config()?;
+    let pack = installation_call(&mut admitted.transport, "install:pack", &admitted.config)?;
+    let plugins = configured_plugins(&admitted.source, admitted.module)?;
+    let scenario_count = run_pack(&admitted.raw_spec, &admitted.config, pack, &plugins)?;
+    let (files, _) = grant_for_path(CONFIG)?;
     files
-        .replace_string(LOCK, &lock)
+        .replace_string(LOCK, &admitted.lock)
         .map_err(|err| err.to_string())?;
-    Ok(checked)
+    Ok(CheckedInstallation {
+        name: admitted.name,
+        spec: admitted.spec,
+        scenario_count,
+    })
 }
 
 fn check_seating(config: &Value) -> Result<(), ConfigFailure> {
@@ -329,31 +382,6 @@ fn select_installation(
     Ok(first)
 }
 
-fn verify_installation(
-    source: &str,
-    text: &str,
-    module: VerifiedModule,
-    config: &Value,
-) -> Result<CheckedInstallation, ConfigFailure> {
-    let name = config_name(config)?;
-    let mut transport =
-        JsTransport::open(&module, CallDeadline::default_call()).map_err(|err| err.to_string())?;
-    let declared = DeclaredPlugin::installation_namespace(transport.declaration())
-        .map_err(|err| format!("INSTALLATION_PLUGIN: {source}: {err}"))?;
-    require_named_export(source, text, declared.as_str())?;
-    admit_configuration(&mut transport, config)?;
-    let raw_spec = installation_call(&mut transport, "install:spec", config)?;
-    let spec = admit_spec(&raw_spec)?;
-    let pack = installation_call(&mut transport, "install:pack", config)?;
-    let plugins = configured_plugins(source, module)?;
-    let scenario_count = run_pack(&raw_spec, config, pack, &plugins)?;
-    Ok(CheckedInstallation {
-        name,
-        spec,
-        scenario_count,
-    })
-}
-
 fn check_config_types(
     text: &str,
     collected: &BTreeMap<String, CollectedModule>,
@@ -375,7 +403,30 @@ fn check_config_types(
         }
     }
     let ts_config = add_types_paths(&path_mappings)?;
-    check_types(files, ts_config)
+    let passed = telar_cache(&["types-passed", &types_key(&files, &ts_config)]).ok();
+    if let Some((cache, marker)) = &passed
+        && cache.exists(marker).unwrap_or(false)
+    {
+        return Ok(());
+    }
+    check_types(files, ts_config)?;
+    if let Some((cache, marker)) = &passed {
+        drop(
+            cache
+                .ensure_root()
+                .and_then(|()| cache.write_new_string(marker, "")),
+        );
+    }
+    Ok(())
+}
+
+fn types_key(files: &[(String, String)], ts_config: &str) -> String {
+    let mut inputs = String::from(env!("CARGO_PKG_VERSION"));
+    for (path, text) in files {
+        inputs.extend(["\0", path, "\0", text]);
+    }
+    inputs.extend(["\0", ts_config]);
+    sha256_hex(&inputs)
 }
 
 fn virtual_path(path: &str) -> String {
