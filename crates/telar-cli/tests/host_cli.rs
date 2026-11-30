@@ -134,7 +134,7 @@ export const workSpec = {
   governedBy: "ops",
   schemas: {
     empty: { kind: "struct", fields: {} },
-    open: { kind: "struct", fields: { title: { schema: { kind: "string", nonEmpty: true } } } },
+    open: { kind: "struct", fields: { title: { schema: { kind: "string", nonEmpty: true } }, note: { optional: true, schema: { kind: "string" } } } },
   },
   classes: { ops: { authorizedRoles: ["worker"], requires: [], admitsImpossible: false } },
   roles: { worker: { view: "all" } },
@@ -1100,6 +1100,7 @@ export default {{
 
         let v1 = world.host_once();
         assert_eq!(v1["stuckSeats"], json!([]));
+        assert_eq!(v1["seats"], json!([{"seat": "s-000001", "role": "reader"}]));
         assert!(world.read_log().contains("telar wait s-000001 · reader"));
         assert!(!world.read_log().contains("· lead"));
         assert_eq!(v1["unseatedDebts"].as_array().unwrap().len(), 1);
@@ -1196,6 +1197,93 @@ export default {{
         let after_bind = world.host_once();
         assert_eq!(after_bind["stuckSeats"], json!([]));
         assert_eq!(world.read_log(), "");
+    }
+
+    fn write_manual_config(world: &FakeWorld, bb_bin: &Path, initial_cases: &str) {
+        let cfg = format!(
+            r#"import {{ workSpec }} from "./installation.js";
+
+export default {{
+  name: "manual",
+  spec: workSpec,
+  initialCases: [{initial_cases}],
+  seating: {{
+    runner: "bb",
+    bbBin: {:?},
+    roles: {{ worker: {{ manual: true }} }},
+  }},
+}};
+"#,
+            bb_bin.to_str().unwrap()
+        );
+        fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    fn unseated_cases(view: &Value) -> Vec<Value> {
+        view["unseatedDebts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|debt| debt["case"].clone())
+            .collect()
+    }
+
+    #[test]
+    fn host_opens_each_initial_case_once_and_a_later_one_on_the_next_run() {
+        let world = FakeWorld::new("host-initial-once");
+        let bb_bin = write_fake_bb(&world);
+        write_installation_module(&world);
+        let first = r#"{ kind: "open", protocol: "work", data: { title: "First" } }"#;
+        write_manual_config(&world, &bb_bin, first);
+
+        assert_eq!(unseated_cases(&world.host_once()), vec![json!("c-000001")]);
+        assert_eq!(unseated_cases(&world.host_once()), vec![json!("c-000001")]);
+
+        let second = r#"{ kind: "open", protocol: "work", data: { title: "Second" } }"#;
+        write_manual_config(&world, &bb_bin, &format!("{first}, {second}"));
+        assert_eq!(
+            unseated_cases(&world.host_once()),
+            vec![json!("c-000001"), json!("c-000002")]
+        );
+        assert_eq!(
+            unseated_cases(&world.host_once()),
+            vec![json!("c-000001"), json!("c-000002")]
+        );
+    }
+
+    #[test]
+    fn host_opens_an_initial_case_whose_data_another_case_contains() {
+        let world = FakeWorld::new("host-initial-exact");
+        let bb_bin = write_fake_bb(&world);
+        write_installation_module(&world);
+        let longer =
+            r#"{ kind: "open", protocol: "work", data: { title: "Kickoff", note: "first" } }"#;
+        write_manual_config(&world, &bb_bin, longer);
+        assert_eq!(unseated_cases(&world.host_once()), vec![json!("c-000001")]);
+
+        let shorter = r#"{ kind: "open", protocol: "work", data: { title: "Kickoff" } }"#;
+        write_manual_config(&world, &bb_bin, &format!("{longer}, {shorter}"));
+        assert_eq!(
+            unseated_cases(&world.host_once()),
+            vec![json!("c-000001"), json!("c-000002")]
+        );
+    }
+
+    #[test]
+    fn host_refuses_an_initial_case_that_is_not_a_root_open() {
+        let world = FakeWorld::new("host-initial-not-open");
+        let bb_bin = write_fake_bb(&world);
+        write_installation_module(&world);
+        let bind = r#"{ kind: "bind-seat", role: "worker", binding: "all" }"#;
+        write_manual_config(&world, &bb_bin, bind);
+
+        let out = world.telar().args(["host", "--once"]).assert().failure();
+        let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+        assert!(stderr.contains("initialCases[0]"), "{stderr}");
+        assert!(
+            stderr.contains("an initial case opens a root case"),
+            "{stderr}"
+        );
     }
 
     const TWO_MOVER_CLOSING_INSTALL_JS: &str = r#"export const declare = {

@@ -9,6 +9,7 @@ mod explore;
 mod home;
 mod host;
 mod host_actions;
+mod host_openings;
 mod host_runner;
 mod installation;
 mod js_transport;

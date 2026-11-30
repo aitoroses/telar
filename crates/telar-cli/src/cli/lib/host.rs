@@ -6,6 +6,7 @@ use super::draft::{
 };
 use super::home::{CliEnv, InstallationHome};
 use super::host_actions::execute_pending_actions;
+use super::host_openings::open_initial_cases;
 use super::host_runner::{
     ActiveSeatInfo, archive_ended_bb_threads, build_seat_work, observe_check_command,
     run_seat_nudge_pass,
@@ -26,7 +27,7 @@ use telar_core::seat::{SeatBinding, SeatId, SeatLabels};
 use telar_core::world::{Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
 use telar_powers::process::ExitCode;
-use telar_scenario::runner::{LiveOutcome, RunEvaluators, apply_live_input};
+use telar_scenario::runner::RunEvaluators;
 use telar_store::sqlite::SqliteTrailStore;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
@@ -132,7 +133,7 @@ fn ensure_trail_initialized(config: &HostConfig, home: &InstallationHome) -> Res
     lock_for_write(&db)?;
     let store = SqliteTrailStore::open_granted(db).map_err(|e| format!("TRAIL_ERROR: {e}"))?;
     let evaluators = RunEvaluators::new(default_evaluators(), Rc::clone(&plugins));
-    let mut engine = Engine::new(
+    let engine = Engine::new(
         config.spec.clone(),
         store,
         live_clock(None)?,
@@ -140,12 +141,6 @@ fn ensure_trail_initialized(config: &HostConfig, home: &InstallationHome) -> Res
         (Box::new(evaluators), gate),
     )
     .map_err(|e| engine_err(&e))?;
-    for input in &config.initial_cases {
-        let applied = apply_live_input(&mut engine, input, &plugins);
-        if let LiveOutcome::Refused(refused) = applied.outcome {
-            return Err(format!("{}: {}", refused.code, refused.reason));
-        }
-    }
     let commit = engine
         .store()
         .handle()
@@ -189,6 +184,7 @@ fn prepare_pass_state(
         InstallationSource::Dir(&config.checkout_dir),
     )?;
     advance_live_clock(&mut opened)?;
+    open_initial_cases(&mut opened, &config.initial_cases)?;
     observe_awaited_checks(&mut opened, config)?;
     let _ = execute_pending_actions(&mut opened, config, home)?;
     bind_unseated_debts(&mut opened, config)?;
