@@ -1,6 +1,6 @@
 [package]
 name = "telar-store"
-version = "0.1.0"
+version.workspace = true
 description = "Append-only SQLite trail store implementing telar-core's TrailStore port."
 edition.workspace = true
 rust-version.workspace = true
