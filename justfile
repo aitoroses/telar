@@ -26,14 +26,12 @@ lint:
     pnpm --dir packages/telar typecheck
     pnpm --dir packages/telar lint
 
+# Explore uses TELAR_EXPLORE_WORKERS (default min(4, cores)) and ${TMPDIR:-/tmp}/telar-explore.lock.
 test:
     #!/usr/bin/env bash
     set -euo pipefail
-    lock="${TMPDIR:-/tmp}/telar-explore.lock"
-    while ! mkdir "$lock" 2>/dev/null; do sleep 1; done
-    trap 'rmdir "$lock" 2>/dev/null || true' EXIT
-    cargo nextest run --locked -p telar-core
-    rmdir "$lock" 2>/dev/null || true
+    scripts/explore-lock-test.sh
+    scripts/explore-lock.sh cargo nextest run --locked -p telar-core
     cargo nextest run --workspace --exclude telar-core --locked
     cargo test --doc --workspace --locked
     pnpm --dir packages/telar test
@@ -43,15 +41,13 @@ test:
     examples/score/check.sh
     scripts/outside.sh
 
+# Deep explore uses TELAR_EXPLORE_WORKERS and ${TMPDIR:-/tmp}/telar-explore.lock.
 formal:
     #!/usr/bin/env bash
     set -euo pipefail
-    lock="${TMPDIR:-/tmp}/telar-explore.lock"
-    while ! mkdir "$lock" 2>/dev/null; do sleep 1; done
     meta="$(mktemp -d)"
-    trap 'rmdir "$lock" 2>/dev/null || true; rm -rf "$meta"' EXIT
-    cargo nextest run --locked --cargo-profile release -p telar-core --run-ignored all --test explore --test explore_decisions --test number_rule
-    rmdir "$lock" 2>/dev/null || true
+    trap 'rm -rf "$meta"' EXIT
+    scripts/explore-lock.sh cargo nextest run --locked --cargo-profile release -p telar-core --run-ignored all --test explore --test explore_decisions --test number_rule
     pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/pass" -config formal/host-nudge/HostNudge.cfg formal/host-nudge/HostNudge.tla
     pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/two-mover" -config formal/host-nudge/HostNudgeTwoMover.cfg formal/host-nudge/HostNudge.tla
     check_violation() {
@@ -67,13 +63,13 @@ formal:
     check_violation formal/host-nudge/HostNudgeWithNonWaiting.cfg "Error: Invariant NoWakeWithoutWork is violated."
     check_violation formal/host-nudge/HostNudgeSkipTwoMover.cfg "Error: Invariant ActedWithinOnePass is violated."
 
+# Mutant runs use TELAR_EXPLORE_WORKERS and hold ${TMPDIR:-/tmp}/telar-explore.lock.
 formal-mutants:
     #!/usr/bin/env bash
     set -euo pipefail
-    lock="${TMPDIR:-/tmp}/telar-explore.lock"
-    while ! mkdir "$lock" 2>/dev/null; do sleep 1; done
+    scripts/explore-lock.sh bash -euo pipefail -s <<'EOF'
     active_patch=""
-    trap '[ -n "$active_patch" ] && git apply -R "$active_patch" || true; rmdir "$lock" 2>/dev/null || true' EXIT
+    trap '[ -n "$active_patch" ] && git apply -R "$active_patch" || true' EXIT
     for patch in .claude/skills/core-formal/mutants/*.patch; do
         expect="$(sed -n 's/^expect: //p' "$patch")" name="$(basename "$patch" .patch)"
         active_patch="$patch"
@@ -81,9 +77,10 @@ formal-mutants:
         out="$(cargo test --release --locked -p telar-core --test explore --test explore_decisions --test number_rule -- --include-ignored 2>&1)" && status=0 || status=$?
         git apply -R "$patch"
         active_patch=""
-        [ "$status" -ne 0 ] && grep -qF -- "$expect" <<<"$out" || { echo "missed $name: wanted \"$expect\" (exit $status)"; exit 1; }
+        [ "$status" -ne 0 ] && grep -qF -- "$expect" <<<"$out" || { echo "missed $name: wanted \"$expect\" (exit $status)"; echo "$out"; exit 1; }
         echo "caught $name: $expect"
     done
+    EOF
 
 watch:
     bacon test
