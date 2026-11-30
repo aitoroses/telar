@@ -7,6 +7,7 @@ mod tests {
     use telar_scratch::{Scratch, scratch};
 
     const INSTALLATION: &str = r#"import { defineInstallation } from "telar/spec";
+import { claudeCodeRunner } from "telar/std";
 
 const spec = {
   format: "telar.spec/1",
@@ -43,6 +44,8 @@ const spec = {
 
 export const acme = defineInstallation({
   name: "acme",
+  capabilities: ["process"],
+  runners: [claudeCodeRunner],
   spec: () => spec,
   seating: {
     runner: "telar.std/runner/claude-code/1",

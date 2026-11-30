@@ -491,8 +491,37 @@ export default {{
         assert_recurrence_and_close(&world, &seat_cwd);
     }
 
+    fn write_std_claude_install(world: &FakeWorld, name: &str) {
+        let work_spec = INSTALL_JS.split_once("export const workSpec").unwrap().1;
+        let fake_def = concat!(
+            "const fakeRunner = defineRunner({ id: \"acme/runner/fake/1\", ",
+            "options: { \"~standard\": { version: 1, vendor: \"t\", validate: (v) => ({ value: v ?? {} }) } }, ",
+            "wake: ({ options }, p) => { p.process({ executable: options.bin ?? \"fake-agent\", args: [\"spawn\"] }); return { ref: \"t-1\", state: \"idle\" }; }, ",
+            "poll: ({ ref }) => ({ ref, state: \"idle\" }), end: () => {} });\n",
+        );
+        let runners = if name == "acme" {
+            "[claudeCodeRunner, fakeRunner]"
+        } else {
+            "[claudeCodeRunner]"
+        };
+        let install = format!(
+            r#"import {{ defineInstallation, defineRunner }} from "telar/spec";
+import {{ claudeCodeRunner }} from "telar/std";
+export const workSpec{work_spec}
+{fake_def}export const {name} = defineInstallation({{ name: {name:?}, capabilities: ["process"], runners: {runners}, spec: (c) => c.spec ?? workSpec }});
+export const {{ declare, call }} = {name};
+"#
+        );
+        fs::write(world.config_dir.join("installation.js"), install).unwrap();
+        world
+            .telar()
+            .args(["init", "./installation.js"])
+            .assert()
+            .code(0);
+    }
+
     fn write_claude_setup(world: &FakeWorld) -> PathBuf {
-        write_installation_module(world);
+        write_std_claude_install(world, "beta");
         let telar_bin = PathBuf::from(env!("CARGO_BIN_EXE_telar"));
         let bin_dir = world.root.join("claude-bin");
         fs::create_dir_all(&bin_dir).unwrap();
@@ -1588,7 +1617,7 @@ export default {{
 
     fn write_missing_runner_config(world: &FakeWorld, seating_body: &str, grants: &str) {
         if !world.config_dir.join("installation.js").exists() {
-            write_installation_module(world);
+            write_std_claude_install(world, "acme");
         }
         let cfg = format!(
             r#"import {{ workSpec }} from "./installation.js";
@@ -1630,10 +1659,10 @@ export default {{
 
     #[test]
     fn host_refuses_a_missing_runner_with_a_code_and_a_fix() {
-        let world = FakeWorld::new("host-missing-claude-default");
+        let world = FakeWorld::new("host-missing-claude-runner");
         write_missing_runner_config(
             &world,
-            "",
+            r#"runner: "telar.std/runner/claude-code/1","#,
             r#"{ "telar.std": { process: [{ executable: "claude", argsPrefix: [] }] } }"#,
         );
         let refusal = missing_runner_refusal(&world);

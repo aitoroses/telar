@@ -35,14 +35,11 @@ export {
   type Seating,
 } from "./seating.js";
 export {
-  CLAUDE_CODE_RUNNER_ID,
   RunnerError,
   defineRunner,
   isValidRunnerId,
   validateRunnerOptions,
   type AnyRunner,
-  type ClaudeCodeRunnerId,
-  type ClaudeCodeRunnerOptions,
   type DefineRunnerInput,
   type Runner,
   type RunnerEndInput,
