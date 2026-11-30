@@ -105,7 +105,7 @@ mod tests {
     fn plugin_check_replays_without_plugin_and_rejects_changed_args() {
         let dir = scratch("t7a-plugin-check").unwrap();
         let (canary, files) = (dir.join("launches.log"), files_power(&dir));
-        let script = majority_script(&canary, "check:guild.majority", "true");
+        let script = majority_script(&canary, "evaluator:guild/evaluator/majority/1", "true");
         let out = run_with(&script, &gated_steps(), Some(&files));
         assert_eq!(out, ScenarioOutcome::Passed { steps_run: 5 });
         assert_eq!(fs::read_to_string(&canary).unwrap().lines().count(), 1);
@@ -132,7 +132,7 @@ mod tests {
         let dir = scratch("t7a-plugin-holds").unwrap();
         let script = majority_script(
             &dir.join("launches.log"),
-            "check:guild.majority",
+            "evaluator:guild/evaluator/majority/1",
             "\\\"yes\\\"",
         );
         let ScenarioOutcome::Failed { failures } = run_with(&script, &gated_steps(), None) else {
@@ -148,7 +148,7 @@ mod tests {
     fn an_undeclared_check_fails_and_an_unconfigured_one_is_unsupported() {
         let dir = scratch("t7a-plugin-fill").unwrap();
         let canary = dir.join("launches.log");
-        let script = majority_script(&canary, "check:guild.other", "true");
+        let script = majority_script(&canary, "evaluator:guild/evaluator/other/1", "true");
         let steps = json!([
             { "input": { "kind": "open", "protocol": "p", "data": { "tag": "ok" }, "as": "c" } },
             { "input": { "kind": "bind-seat", "binding": "all", "role": "lead", "as": "s" } },
@@ -194,8 +194,12 @@ mod tests {
             assert!(!valid(bad).is_empty(), "{bad}");
         }
         let dir = scratch("t7a-plugin-evidence").unwrap();
-        let script = majority_script(&dir.join("launches.log"), "check:guild.majority", "true")
-            .replace(r#"\"evidence\":\"seen\""#, r#"\"evidence\":\"\""#);
+        let script = majority_script(
+            &dir.join("launches.log"),
+            "evaluator:guild/evaluator/majority/1",
+            "true",
+        )
+        .replace(r#"\"evidence\":\"seen\""#, r#"\"evidence\":\"\""#);
         let held = json!([
             { "input": { "kind": "open", "protocol": "p", "data": { "tag": "ok" }, "as": "held" } },
             { "input": { "kind": "bind-seat", "binding": "all", "role": "lead", "as": "s" } },
@@ -208,5 +212,48 @@ mod tests {
             .iter()
             .any(|f| f.message.contains("checkAnswerValue"));
         assert!(found, "{failures:?}");
+    }
+
+    #[test]
+    fn a_case_pinned_to_a_retired_evaluator_id_resolves_through_its_seam_id_after_adopt() {
+        let dir = scratch("t7a-plugin-pinned").unwrap();
+        let (canary, files) = (dir.join("launches.log"), files_power(&dir));
+        let current: Value = serde_json::from_str(SPEC).unwrap();
+        let mut retired = current.clone();
+        retired["checks"]["guild.majority"]["evaluator"] = json!("guild.majority");
+        let steps = json!([
+            { "input": { "kind": "open", "protocol": "p", "data": { "tag": "ok" }, "as": "held" } },
+            { "input": { "kind": "bind-seat", "binding": "all", "role": "lead", "as": "s" } },
+            { "input": { "kind": "adopt", "spec": current } },
+            { "input": { "kind": "answer", "case": "$held", "seat": "$s", "payload": { "text": "x" } },
+              "expect": { "states": { "$held": "done" } } }
+        ]);
+        let scen = json!({
+            "format": "telar.scenario/1",
+            "id": "t7a/plugin-check-pinned",
+            "title": "an old case keeps its retired evaluator id",
+            "spec": retired,
+            "steps": steps
+        })
+        .to_string();
+        let loaded = load_scenario_from_str(&scen, None, "").unwrap();
+        let script = majority_script(&canary, "evaluator:guild/evaluator/majority/1", "true");
+        let (power, cmds) = sh_plugin(&script);
+        let plugins = PluginSet::new(&power, cmds);
+        let options = RunOptions::in_memory(ValidatorRegistry::new())
+            .with_plugins(Some(&plugins))
+            .with_trail(&files, "live.sqlite");
+        let out = run_loaded_scenario(&loaded, options);
+        assert_eq!(out, ScenarioOutcome::Passed { steps_run: 4 });
+        let rows = open_trail(&files, "live.sqlite")
+            .select_rows(
+                "SELECT json_extract(payload, '$.method.evaluator') AS evaluator FROM facts WHERE kind = 'check-observed'",
+                &serde_json::Map::new(),
+                &[],
+                &mut || Ok(Vec::new()),
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["evaluator"], json!("guild.majority"));
     }
 }

@@ -111,7 +111,7 @@ expect(checkQuery(factsOf, {
 
 ## The read model
 
-A query reads the engine's read model as three read-only tables beside the trail's `facts` and `spec_artifacts`. They are not stored facts: telar fills them from a replay of the trail when the query's SQL names one of them, so a query that does not name them pays nothing for them. `cases` and `debts` mirror the `case` and `debt` shapes of `telar.show/1` ([schema](../design/telar.show.v1.schema.json)).
+A query reads the engine's read model as three read-only tables beside the trail's `facts` and `spec_artifacts`. They are not stored facts: telar fills them from a replay of the trail when the query's SQL names one of them, so a query that does not name them pays nothing for them. They hold every case of the installation, which is safe only because a query runs as the host (`QUERY_NEEDS_HOST`). A query run for a seat or an extension must build them through that principal's view, so a case out of view stays absent ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2). `cases` and `debts` mirror the `case` and `debt` shapes of `telar.show/1` ([schema](../design/telar.show.v1.schema.json)).
 
 | Table | Column | Meaning |
 | --- | --- | --- |

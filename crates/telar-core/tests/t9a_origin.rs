@@ -9,6 +9,7 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::rc::Rc;
+    use telar_core::case::ReadScope;
     use telar_core::case::{Engine, SendMessageRequest, replay_from_store_with};
     use telar_core::protocol::{
         CaseId, ExactJson, MessageKindName, NamespacedName, RoleName, ValidatorRegistry,
@@ -24,7 +25,11 @@ mod tests {
     struct Capture(Seen);
 
     impl SendGate for Capture {
-        fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
+        fn decide(
+            &mut self,
+            input: &SendInput,
+            _read: &ReadScope<'_>,
+        ) -> Result<SendVerdict, GateError> {
             let subject = input.to_hook_args()["subject"].clone();
             self.0.borrow_mut().push(subject);
             Ok(SendVerdict::Allow)
@@ -119,6 +124,7 @@ mod withheld {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::slice;
+    use telar_core::case::ReadScope;
     use telar_core::case::{
         DebtSubject, Engine, EngineError, OpenDebt, SendMessageRequest, replay_from_store_with,
     };
@@ -140,7 +146,11 @@ mod withheld {
     const FIRST: &str = "s-000001";
 
     impl SendGate for DenySeat {
-        fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
+        fn decide(
+            &mut self,
+            input: &SendInput,
+            _read: &ReadScope<'_>,
+        ) -> Result<SendVerdict, GateError> {
             if input.seat.id.as_str() != self.0 {
                 return Ok(SendVerdict::Allow);
             }

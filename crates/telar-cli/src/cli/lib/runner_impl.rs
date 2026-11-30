@@ -1,7 +1,9 @@
 use super::config::{HostConfig, SeatingConfig, SeatingMode, parse_seating};
 use super::host_runner::{EndRequest, PollRequest, WakeRequest};
 use super::installation::verified_installation_in;
-use super::js_transport::{JsTransport, installation_capabilities};
+use super::js_transport::{HostBridges, JsTransport, installation_capabilities};
+use super::network_bridge::GrantedJsNetworkBridge;
+use super::read_bridge::GrantedReadBridge;
 use super::refusal::{cli_refusal, render_refusal};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -10,10 +12,12 @@ use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use telar_core::case::Refusal;
+use telar_core::case::{Engine, Refusal};
 use telar_core::protocol::{ExactJson, RosterSpec, data_map_to_value, parse_exact_json};
+use telar_core::seat::{Principal, SeatId};
+use telar_core::trail::TrailStore;
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, PowerKind};
-use telar_js::JsProcessBridge;
+use telar_js::{JsNetworkBridge, JsProcessBridge, JsReadBridge};
 use telar_powers::clock::ClockPower;
 use telar_powers::process::{CallDeadline, CommandRequest, ProcessError, ProcessPower};
 use telar_scenario::plugin::{DeclaredPlugin, PluginTransport, StdioFrame};
@@ -42,6 +46,17 @@ impl<'a> RunnerRegistry<'a> {
 
     pub(super) fn end(&self, id: &str, req: &EndRequest<'_>) -> Result<(), String> {
         self.with_js(|js| js.end_id(id, req))
+    }
+
+    pub(super) fn read_as<S: TrailStore, C: Clock>(
+        &self,
+        engine: &Engine<S, C>,
+        seat: &str,
+    ) -> Result<(), String> {
+        self.with_js(|js| {
+            js.read_as(engine, seat);
+            Ok(())
+        })
     }
 
     pub(super) fn missing_runner(&self, path: &str) -> Refusal {
@@ -434,6 +449,25 @@ fn piece_namespace(point: &str, args: &Value) -> Option<String> {
     Some(namespace.to_owned())
 }
 
+fn dyn_process(bridge: Arc<GrantedJsProcessBridge>) -> Arc<dyn JsProcessBridge> {
+    bridge
+}
+
+fn dyn_network(bridge: Arc<GrantedJsNetworkBridge>) -> Arc<dyn JsNetworkBridge> {
+    bridge
+}
+
+fn dyn_read(bridge: Arc<GrantedReadBridge>) -> Arc<dyn JsReadBridge> {
+    bridge
+}
+
+fn declares_read(declaration: &StdioFrame) -> bool {
+    match declaration {
+        StdioFrame::Declare { capabilities, .. } => capabilities.iter().any(|c| c == "read"),
+        StdioFrame::Call { .. } | StdioFrame::Answer { .. } | StdioFrame::Error { .. } => false,
+    }
+}
+
 fn js_err(code: &str, message: &str) -> String {
     json!({ "ok": false, "code": code, "message": message }).to_string()
 }
@@ -441,6 +475,8 @@ fn js_err(code: &str, message: &str) -> String {
 pub(super) struct InstallationWorld {
     transport: JsTransport,
     bridge: Arc<GrantedJsProcessBridge>,
+    network_bridge: Arc<GrantedJsNetworkBridge>,
+    reader: Option<Arc<GrantedReadBridge>>,
     call_seq: u64,
 }
 
@@ -454,16 +490,34 @@ impl InstallationWorld {
             ));
         };
         let bridge = Arc::new(GrantedJsProcessBridge::new(config));
-        let cloned = Arc::clone(&bridge);
-        let bridge_dyn: Arc<dyn JsProcessBridge> = cloned;
+        let network_bridge = Arc::new(GrantedJsNetworkBridge::new(config));
+        let reader = Arc::new(GrantedReadBridge::new(config.spec.roster().clone()));
+        let bridges = HostBridges {
+            process: Some(dyn_process(Arc::clone(&bridge))),
+            network: Some(dyn_network(Arc::clone(&network_bridge))),
+            read: Some(dyn_read(Arc::clone(&reader))),
+        };
         let transport =
-            JsTransport::open_with_process(&module, Some(bridge_dyn), CallDeadline::default_call())
+            JsTransport::open_with_powers(&module, bridges, CallDeadline::default_call())
                 .map_err(|e| format!("RUNNER_ERROR: {e}"))?;
+        let reader = declares_read(transport.declaration()).then_some(reader);
         Ok(Self {
             transport,
             bridge,
+            network_bridge,
+            reader,
             call_seq: 0,
         })
+    }
+
+    fn read_as<S: TrailStore, C: Clock>(&self, engine: &Engine<S, C>, seat: &str) {
+        let Some(reader) = &self.reader else {
+            return;
+        };
+        let snapshot = SeatId::new(seat)
+            .ok()
+            .map(|id| engine.read_snapshot(&Principal::Seat(id)));
+        reader.set_view(snapshot);
     }
 
     fn declared_runners(&mut self) -> Vec<String> {
@@ -496,12 +550,29 @@ impl InstallationWorld {
         Ok(())
     }
 
+    fn clear_bridges(&self) -> [Option<Refusal>; 3] {
+        self.bridge.call_as(None);
+        self.network_bridge.call_as(None);
+        let read = self.reader.as_ref().and_then(|r| {
+            r.call_as(None);
+            r.set_view(None);
+            r.take_refusal()
+        });
+        [
+            self.bridge.take_refusal(),
+            self.network_bridge.take_refusal(),
+            read,
+        ]
+    }
+
     pub(super) fn exchange(&mut self, point: &str, args: Value) -> Result<Value, String> {
         let grantee = piece_namespace(point, &args);
         let code = if point.starts_with("source:") {
             "SOURCE_ERROR"
         } else if point.starts_with("observer:") {
             "OBSERVER_ERROR"
+        } else if point.starts_with("action:") {
+            "ACTION_ERROR"
         } else {
             "RUNNER_ERROR"
         };
@@ -513,22 +584,26 @@ impl InstallationWorld {
             args: Some(args),
             wrap: None,
         };
+        if let Some(reader) = &self.reader {
+            reader.call_as(grantee.clone());
+        }
+        self.network_bridge.call_as(grantee.clone());
         self.bridge.call_as(grantee);
         let reply = self
             .transport
             .exchange(&frame, CallDeadline::default_call());
-        self.bridge.call_as(None);
+        let refusals = self.clear_bridges();
         let reply = reply.map_err(|e| format!("{code}: {point}: {e}"))?;
-        if let Some(refusal) = self.bridge.take_refusal() {
-            return Err(render_refusal(&refusal));
-        }
         match reply {
             StdioFrame::Answer { id: rid, value } if rid == id => Ok(value),
             StdioFrame::Error {
                 id: rid,
                 code,
                 message,
-            } if rid == id => Err(map_js_err(&code, &message)),
+            } if rid == id => {
+                let matched = refusals.iter().flatten().find(|r| r.code() == code);
+                Err(matched.map_or_else(|| map_js_err(&code, &message), render_refusal))
+            }
             StdioFrame::Answer { .. }
             | StdioFrame::Error { .. }
             | StdioFrame::Call { .. }
@@ -542,7 +617,17 @@ fn map_js_err(code: &str, message: &str) -> String {
         "GRANT_REFUSED" => render_refusal(&cli_refusal(
             "GRANT_REFUSED",
             message,
-            "Declare capabilities: [\"process\"] on defineInstallation and grant the executable in roster.grants.",
+            "Declare the required capability on defineInstallation and grant access in roster.grants.",
+        )),
+        "INVALID_NETWORK_REQUEST" => render_refusal(&cli_refusal(
+            "INVALID_NETWORK_REQUEST",
+            message,
+            "Fix the URL, method, headers, or timeoutMs passed to powers.network.",
+        )),
+        "NETWORK_ERROR" => render_refusal(&cli_refusal(
+            "NETWORK_ERROR",
+            message,
+            "Check endpoint availability, TLS configuration, and timeoutMs.",
         )),
         "RUNNER_NOT_FOUND" => render_refusal(&cli_refusal(
             "RUNNER_NOT_FOUND",
@@ -553,7 +638,7 @@ fn map_js_err(code: &str, message: &str) -> String {
     }
 }
 
-fn now_utc_ms() -> Result<i64, String> {
+pub(super) fn now_utc_ms() -> Result<i64, String> {
     let grant = GrantIssuer::new(vec![PowerKind::Clock])
         .issue(PowerKind::Clock)
         .map_err(|e| e.to_string())?;

@@ -107,7 +107,7 @@ fn invalid_source(message: impl Into<String>, fix: impl Into<String>) -> Refusal
     cli_refusal("INVALID_SOURCE", message, fix)
 }
 
-fn ask(transport: &mut JsTransport, point: &str, args: Value) -> Result<Value, String> {
+pub(super) fn ask(transport: &mut JsTransport, point: &str, args: Value) -> Result<Value, String> {
     let call = StdioFrame::Call {
         id: point.to_owned(),
         point: point.to_owned(),
@@ -219,8 +219,14 @@ fn admit_options(
     let fix = format!("Fix {path}.options in telar.config.ts.");
     let value = ask(transport, "install:source-admit", args)
         .map_err(|m| invalid_source(format!("{path}.options: {m}"), fix.clone()))?;
+    admit_issue(&value, "options").map_or(Ok(()), |issue| {
+        Err(invalid_source(format!("{path}.{issue}"), fix))
+    })
+}
+
+pub(super) fn admit_issue(value: &Value, root: &str) -> Option<String> {
     if value.get("ok").and_then(Value::as_bool) == Some(true) {
-        return Ok(());
+        return None;
     }
     let first = value
         .get("issues")
@@ -230,15 +236,12 @@ fn admit_options(
         .and_then(|i| i.get("path"))
         .and_then(Value::as_array)
         .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).collect());
-    let at = iter::once("options")
-        .chain(segs)
-        .collect::<Vec<_>>()
-        .join(".");
+    let at = iter::once(root).chain(segs).collect::<Vec<_>>().join(".");
     let msg = first
         .and_then(|i| i.get("message"))
         .and_then(Value::as_str)
-        .unwrap_or("invalid option");
-    Err(invalid_source(format!("{path}.{at}: {msg}"), fix))
+        .unwrap_or("invalid");
+    Some(format!("{at}: {msg}"))
 }
 
 #[derive(Default)]

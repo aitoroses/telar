@@ -97,6 +97,8 @@ telar test
 
 `telar test` replays the scenario trail, runs each proof's query read-only on the resulting SQLite database as `telar show` runs it (bind the args, select, decode with `row`), and fails if the decoded rows differ. A proof's query must be listed in `queries`.
 
+To prove that a check bites, return a mutant beside it: `{ scenario, failsWith: "<text>" }`. A test with `failsWith` takes no proofs. It holds only if the scenario fails and its failure output contains the text. Name the refusal code when the failure has one, for example `[UNBOUNDED_CYCLE]`. `telar explore` skips it.
+
 Against a live trail created by `telar host`, run the declared query without `TELAR_SEAT`. To list cases or follow one case, list the std queries `cases` and `caseStory` from `telar/std` in `queries` as well.
 
 ```sh
