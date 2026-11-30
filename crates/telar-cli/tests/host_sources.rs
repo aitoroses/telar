@@ -14,6 +14,10 @@ mod tests {
 
     impl World {
         fn new(tag: &str, config: &str) -> Self {
+            Self::with(tag, INST, config)
+        }
+
+        fn with(tag: &str, inst: &str, config: &str) -> Self {
             let root = scratch(tag).unwrap();
             let dir = root.join("team");
             fs::create_dir_all(&dir).unwrap();
@@ -23,7 +27,7 @@ mod tests {
                 dir,
                 xdg,
             };
-            fs::write(world.dir.join("installation.ts"), INST).unwrap();
+            fs::write(world.dir.join("installation.ts"), inst).unwrap();
             world
                 .telar()
                 .args(["init", "./installation.ts"])
@@ -123,6 +127,52 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .starts_with("sources.nightly.opens.data.title:")
+        );
+    }
+
+    const SCHEDULE_INST: &str = concat!(
+        "import { answer, contract, defineClass, defineInstallation, defineSource, fields, installation, protocol, role, step, t } from \"telar/spec\";\n",
+        "import { schedule } from \"telar/std\";\n",
+        "const w = role(\"worker\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [w] });\n",
+        "const empty = contract(\"empty\", {});\n",
+        "const round = protocol(\"round\", { data: fields({ slot: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, empty)] })] });\n",
+        "const nows = [\"2026-03-23T08:00:00.000Z\", \"2026-03-30T07:00:00.000Z\"];\n",
+        "const replay = defineSource({ id: \"acme/source/replay/1\", options: schedule.options, event: schedule.event,\n",
+        "  poll: ({ options }, powers) => [\n",
+        "    ...nows.flatMap((now) => schedule.poll({ now, options }, powers)),\n",
+        "    ...schedule.poll({ now: \"2026-03-29T02:00:00.000Z\", options: { at: \"02:30\", tz: \"Europe/Madrid\" } }, powers),\n",
+        "  ] });\n",
+        "export const acme = defineInstallation({ name: \"acme\", sources: [replay],\n",
+        "  spec: ({ name }: { readonly name: string }) => installation({\n",
+        "    name, governedBy: ops, roles: [w], classes: [ops], root: round, protocols: [round],\n",
+        "    roster: { seating: {}, caps: {}, grants: {} },\n",
+        "  }) });\nexport const { declare, call } = acme;\n",
+    );
+
+    #[test]
+    fn std_schedule_keeps_madrid_wall_time_across_dst_on_the_real_binary() {
+        let config = r#"sources:{round:{source:"acme/source/replay/1",options:{at:"09:00",tz:"Europe/Madrid",on:["mon"]},opens:{protocol:"round"}}}"#;
+        let w = World::with("host-schedule-dst", SCHEDULE_INST, config);
+        w.telar().arg("check").assert().code(0);
+        w.telar().args(["host", "--once"]).assert().code(0);
+        let rows = w.show(&["cases"])["rows"].clone();
+        let stories: Vec<String> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let case = row["case"].as_str().unwrap();
+                w.show(&["case-story", case])["rows"][0]["why"].to_string()
+            })
+            .collect();
+        assert_eq!(
+            stories,
+            [
+                "\"source round key 2026-03-23T08:00:00.000Z\"",
+                "\"source round key 2026-03-30T07:00:00.000Z\"",
+                "\"source round key 2026-03-29T01:30:00.000Z\"",
+            ]
         );
     }
 }

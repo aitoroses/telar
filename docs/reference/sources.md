@@ -81,3 +81,29 @@ expect(checkSource(feed, {
 | `once` | no key repeats across the walk, with each poll's newest event fed back as `last` |
 | `pure` | two polls with the same input give the same events |
 | `fires` | the walk yields exactly `events` distinct events |
+
+## std source: `telar.std/source/schedule/1`
+
+Written in TypeScript on the public SDK, like any installation's source. List it with `defineInstallation({ sources: [schedule] })` (`import { schedule } from "telar/std"`).
+
+| Options | Fires at |
+|---|---|
+| `{ every: "<n>m" \| "<n>h" }` | every slot `k · every` since the epoch: a polling cadence |
+| `{ at: "HH:MM", tz: "<IANA zone>", on?: ["mon", …] }` | the wall time `at` in `tz`, on the days in `on` (every day when absent): a ritual |
+
+- **Event:** `{ slot }`, the slot's ISO-UTC instant, which is also its key. "Monday 09:00 Europe/Madrid" fires at `2026-03-23T08:00:00.000Z` before the spring change and `2026-03-30T07:00:00.000Z` after it.
+- **Missed slots** collapse to the latest one: a host down for three days opens one case, not three.
+- **Wall times that do not exist or repeat** follow the "compatible" disambiguation of Temporal and RFC 5545: a time in the spring gap maps to the later side (02:30 becomes 03:30), and a time in the autumn fold to the earlier one.
+- **Refusals** at `telar check`: `every` other than minutes or hours (use the calendar form for daily and weekly rituals), `at` not `HH:MM`, `tz` not an IANA zone, `on` empty or with an unknown day, or a key from the other form.
+
+## Time helpers
+
+QuickJS in telar has no `Date` and no `Intl`. `telar/spec` exports what std's sources use, so an installation's own source gets the same answers:
+
+| Function | Returns |
+|---|---|
+| `parseIsoUtc(text)` | milliseconds since the epoch of an ISO-UTC instant, or `undefined` |
+| `formatIsoUtc(ms)` | the canonical ISO-UTC form, with milliseconds |
+| `zoneOffset(zone, ms)` | the UTC offset of an IANA zone at an instant, in minutes, or `undefined` for an unknown zone |
+
+`zoneOffset` is answered by the host from the tzdb bundled in the telar release, so a host and its CI agree. A telar release can carry a newer tzdb. That changes only slots polled after the upgrade, never replay, because the trail keeps every opened key.

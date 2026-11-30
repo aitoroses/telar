@@ -123,6 +123,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/std/reading.ts"),
     ),
     (
+        "std/schedule.ts",
+        include_str!("../../../../../packages/telar/src/std/schedule.ts"),
+    ),
+    (
         "types.ts",
         include_str!("../../../../../packages/telar/src/types.ts"),
     ),
