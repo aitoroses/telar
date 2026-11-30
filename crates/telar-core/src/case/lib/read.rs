@@ -1,0 +1,164 @@
+use super::queries::compute_table_seat_view;
+use super::{CasePhase, CaseRecord, CaseSnapshot, CaseTable};
+use crate::protocol::{
+    CaseId, CasesHash, CasesSpec, DataMap, ProtocolName, RoleName, StateName, ViewKind, ViewPolicy,
+};
+use crate::seat::{
+    ActiveSeat, Principal, SeatHolder, SeatId, SeatKey, SeatLabels, SeatPhase, SeatRecord,
+    ViewCaseNode, compute_case_view, seat_eligible_for_case,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseDoc {
+    pub id: CaseId,
+    pub protocol: ProtocolName,
+    pub parent: Option<CaseId>,
+    pub scope: Option<String>,
+    pub state: StateName,
+    pub phase: CasePhase,
+    pub data: DataMap,
+}
+
+impl From<&CaseSnapshot> for CaseDoc {
+    fn from(snap: &CaseSnapshot) -> Self {
+        Self {
+            id: snap.id().clone(),
+            protocol: snap.protocol().clone(),
+            parent: snap.parent().cloned(),
+            scope: snap.scope().map(str::to_owned),
+            state: snap.state().clone(),
+            phase: snap.phase(),
+            data: snap.data().clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatDoc {
+    pub id: SeatId,
+    pub role: RoleName,
+    pub binding: SeatKey,
+    pub labels: SeatLabels,
+    pub phase: SeatPhase,
+    pub holder: SeatHolder,
+}
+
+impl From<&SeatRecord> for SeatDoc {
+    fn from(seat: &SeatRecord) -> Self {
+        Self {
+            id: seat.id().clone(),
+            role: seat.role().clone(),
+            binding: seat.binding().clone(),
+            labels: seat.labels().clone(),
+            phase: seat.phase(),
+            holder: seat.holder().clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeatFilter {
+    pub role: Option<RoleName>,
+    pub eligible_for: Option<CaseId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReadScope<'a> {
+    table: &'a CaseTable,
+    visible: BTreeSet<CaseId>,
+}
+
+impl<'a> ReadScope<'a> {
+    pub(super) fn new(
+        table: &'a CaseTable,
+        artifacts: &BTreeMap<CasesHash, CasesSpec>,
+        principal: &Principal,
+    ) -> Self {
+        let visible = match principal {
+            Principal::Seat(seat_id) => compute_table_seat_view(artifacts, table, seat_id)
+                .map_or_default(|view| view.visible_cases().clone()),
+            Principal::Case(case_id) => case_view(table, case_id),
+            Principal::Installation => table.cases.keys().cloned().collect(),
+        };
+        Self { table, visible }
+    }
+
+    #[must_use]
+    pub const fn visible(&self) -> &BTreeSet<CaseId> {
+        &self.visible
+    }
+
+    #[must_use]
+    pub fn case(&self, id: &CaseId) -> Option<CaseDoc> {
+        let rec = self.record(id)?;
+        Some(CaseDoc::from(&rec.snapshot))
+    }
+
+    #[must_use]
+    pub fn lineage(&self, id: &CaseId) -> Vec<CaseDoc> {
+        let mut chain = Vec::new();
+        let mut next = Some(id.clone());
+        while let Some(doc) = next.as_ref().and_then(|cid| self.case(cid)) {
+            next.clone_from(&doc.parent);
+            chain.push(doc);
+        }
+        chain
+    }
+
+    #[must_use]
+    pub fn seats(&self, filter: &SeatFilter) -> Vec<SeatDoc> {
+        let cases = self.candidates(filter.eligible_for.as_ref());
+        let eligible = |seat: ActiveSeat<'_>| {
+            let wanted = filter.role.as_ref().is_none_or(|role| role == seat.role());
+            wanted
+                && cases
+                    .iter()
+                    .any(|rec| seat_eligible_for_case(seat, rec.seating()).is_some())
+        };
+        let active = self.table.seats.values().filter_map(SeatRecord::as_active);
+        active
+            .filter(|seat| eligible(*seat))
+            .map(|seat| SeatDoc::from(seat.record()))
+            .collect()
+    }
+
+    fn candidates(&self, eligible_for: Option<&CaseId>) -> Vec<&'a CaseRecord> {
+        eligible_for.map_or_else(
+            || {
+                self.visible
+                    .iter()
+                    .filter_map(|id| self.record(id))
+                    .collect()
+            },
+            |id| self.record(id).into_iter().collect(),
+        )
+    }
+
+    fn record(&self, id: &CaseId) -> Option<&'a CaseRecord> {
+        self.visible
+            .contains(id)
+            .then(|| self.table.cases.get(id))
+            .flatten()
+    }
+}
+
+fn case_view(table: &CaseTable, anchor: &CaseId) -> BTreeSet<CaseId> {
+    let policy = ViewPolicy::new(ViewKind::Lineage);
+    let nodes = table
+        .cases
+        .iter()
+        .map(|(id, rec)| {
+            let node = ViewCaseNode {
+                seating: rec.seating(),
+                protocol: &rec.snapshot.protocol,
+                parent: rec.snapshot.parent.as_ref(),
+                is_closed: rec.snapshot.phase == CasePhase::Closed,
+                predecessor: None,
+                policy,
+            };
+            (id.clone(), node)
+        })
+        .collect();
+    compute_case_view(anchor, &nodes)
+}

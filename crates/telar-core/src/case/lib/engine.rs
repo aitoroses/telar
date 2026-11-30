@@ -18,7 +18,7 @@ use super::refusal::{Refusal, error_fix};
 use super::rule_version::{Marker, RuleVersion};
 use super::{
     ActionOutcome, AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome,
-    PendingAction, ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table,
+    PendingAction, ReadScope, ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table,
     apply_replay_batches, case_listens_for_check, check_and_verify_batches_since,
     load_replay_artifacts_with, replay_entries_with, replay_from_store_with,
     validate_check_observation,
@@ -29,7 +29,7 @@ use crate::protocol::{
     ProtocolSpec, RoleName, SchemaName, StateName, ValidatorRegistry,
 };
 use crate::seat::{
-    SeatError, SeatHolder, SeatId, SeatKey, SeatLabels, SeatPhase, SeatRecord, SeatView,
+    Principal, SeatError, SeatHolder, SeatId, SeatKey, SeatLabels, SeatPhase, SeatRecord, SeatView,
     ValidatedSeatKey,
 };
 use crate::trail::{
@@ -735,6 +735,11 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     #[must_use]
     pub fn seat_view(&self, seat_id: &SeatId) -> Option<SeatView> {
         compute_table_seat_view(self.reducer.artifacts(), self.reducer.table(), seat_id)
+    }
+
+    #[must_use]
+    pub fn read_scope(&self, principal: &Principal) -> ReadScope<'_> {
+        ReadScope::new(self.reducer.table(), self.reducer.artifacts(), principal)
     }
 
     #[must_use]
