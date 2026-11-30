@@ -192,11 +192,11 @@ jobs:
       - name: Verify the npm package and its provenance
         run: |
           for attempt in 1 2 3 4 5 6 7 8 9 10; do
-            if npm view "telar@${TAG#v}" version >/dev/null 2>&1; then
+            if npm view "@aitoroses/telar@${TAG#v}" version >/dev/null 2>&1; then
               break
             fi
-            echo "telar@${TAG#v} not on npm yet (attempt $attempt)"
+            echo "@aitoroses/telar@${TAG#v} not on npm yet (attempt $attempt)"
             sleep 15
           done
-          test "$(npm view "telar@${TAG#v}" version)" = "${TAG#v}"
-          test "$(npm view "telar@${TAG#v}" dist.attestations.provenance.predicateType)" = "https://slsa.dev/provenance/v1"
+          test "$(npm view "@aitoroses/telar@${TAG#v}" version)" = "${TAG#v}"
+          test "$(npm view "@aitoroses/telar@${TAG#v}" dist.attestations.provenance.predicateType)" = "https://slsa.dev/provenance/v1"
