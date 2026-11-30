@@ -124,6 +124,12 @@ pub enum EngineError {
     SeatNotEligible { seat_id: String, case_id: String },
     #[error("role {role} binds by {binding}, not by this key")]
     BindingKindMismatch { role: String, binding: String },
+    #[error("role {role} binds by {binding}, and case {case_id} has no such key")]
+    SeatKeyUnresolved {
+        role: String,
+        case_id: String,
+        binding: RoleBinding,
+    },
     #[error("unknown role: {role}")]
     UnknownRole { role: String },
     #[error("invalid answer shape: {problems}")]
@@ -250,6 +256,7 @@ impl EngineError {
             Self::InvalidSeatBinding { .. } => "INVALID_SEAT_BINDING",
             Self::SeatNotEligible { .. } => "SEAT_NOT_ELIGIBLE",
             Self::BindingKindMismatch { .. } => "BINDING_KIND_MISMATCH",
+            Self::SeatKeyUnresolved { .. } => "SEAT_KEY_UNRESOLVED",
             Self::UnknownRole { .. } => "UNKNOWN_ROLE",
             Self::InvalidAnswerShape { .. } => "INVALID_ANSWER_SHAPE",
             Self::WrongRole { .. } => "WRONG_ROLE",
@@ -302,6 +309,7 @@ impl EngineError {
             | Self::InvalidSeatBinding { .. }
             | Self::SeatNotEligible { .. }
             | Self::BindingKindMismatch { .. }
+            | Self::SeatKeyUnresolved { .. }
             | Self::UnknownRole { .. }
             | Self::InvalidMessage { .. }
             | Self::InvalidCancel { .. }
@@ -990,10 +998,24 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.bindings.get(role).unwrap_or(BY_CASE)
     }
 
-    #[must_use]
-    pub fn seat_key_for(&self, role: &RoleName, case_id: &CaseId) -> Option<SeatKey> {
-        let record = self.reducer.table().cases.get(case_id)?;
-        record.seating().key_for(role, self.role_binding(role))
+    pub fn seat_key_for(&self, role: &RoleName, case_id: &CaseId) -> Result<SeatKey, EngineError> {
+        let record =
+            self.reducer
+                .table()
+                .cases
+                .get(case_id)
+                .ok_or_else(|| EngineError::UnknownCase {
+                    case_id: case_id.as_str().to_owned(),
+                })?;
+        let binding = self.role_binding(role);
+        record
+            .seating()
+            .key_for(role, binding)
+            .ok_or_else(|| EngineError::SeatKeyUnresolved {
+                role: role.as_str().to_owned(),
+                case_id: case_id.as_str().to_owned(),
+                binding: binding.clone(),
+            })
     }
 
     fn check_key_kind(&self, role: &RoleName, key: &SeatKey) -> Result<(), EngineError> {

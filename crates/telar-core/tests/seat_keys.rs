@@ -130,10 +130,12 @@ mod tests {
             protocol: ProtocolName::new("conv").unwrap(),
             case_id: conv.clone(),
         };
-        assert_eq!(key("lead", &outcome), Some(beta));
-        assert_eq!(key("lead", &conv), None);
-        assert_eq!(key("owner", &outcome), Some(under.clone()));
-        assert_eq!(key("owner", &conv), Some(under));
-        assert_eq!(key("cos", &conv), Some(SeatKey::All));
+        assert_eq!(key("lead", &outcome), Ok(beta));
+        let unresolved = key("lead", &conv).unwrap_err().to_refusal();
+        assert_eq!(unresolved.code(), "SEAT_KEY_UNRESOLVED");
+        assert_eq!(unresolved.fix(), "the case needs field project");
+        assert_eq!(key("owner", &outcome), Ok(under.clone()));
+        assert_eq!(key("owner", &conv), Ok(under));
+        assert_eq!(key("cos", &conv), Ok(SeatKey::All));
     }
 }

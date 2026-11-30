@@ -11,10 +11,17 @@ use telar_powers::files::FilesPower;
 use telar_std::host::{NudgePhase, SeatAddress, TELAR_SEAT_ENV, ToldRecord};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct CheckErrorRecord {
+pub(super) struct ErrorRecord {
     pub code: String,
     pub message: String,
     pub fix: String,
+}
+
+pub(super) const CHECK_ERRORS: &str = "check-errors.json";
+pub(super) const SEAT_KEY_ERRORS: &str = "seat-key-errors.json";
+
+pub(super) fn seat_key_error_key(role: &str, case_id: &str) -> String {
+    format!("{role}|{case_id}")
 }
 
 pub(super) fn check_error_key(check: &str, args: &DataMap) -> String {
@@ -253,21 +260,21 @@ impl InstallationHome {
         Ok(stuck)
     }
 
-    pub(super) fn read_check_errors(&self) -> Result<BTreeMap<String, CheckErrorRecord>, String> {
+    pub(super) fn read_errors(&self, file: &str) -> Result<BTreeMap<String, ErrorRecord>, String> {
         let state = self.state_files()?;
-        if !state.exists("check-errors.json").unwrap_or(false) {
+        if !state.exists(file).unwrap_or(false) {
             return Ok(BTreeMap::new());
         }
         let raw = state
-            .read_to_string("check-errors.json")
+            .read_to_string(file)
             .map_err(|e| format!("STATE_ERROR: {e}"))?;
-        serde_json::from_str(&raw)
-            .map_err(|e| format!("STATE_ERROR: invalid check-errors.json: {e}"))
+        serde_json::from_str(&raw).map_err(|e| format!("STATE_ERROR: invalid {file}: {e}"))
     }
 
-    pub(super) fn write_check_errors(
+    pub(super) fn write_errors(
         &self,
-        errors: &BTreeMap<String, CheckErrorRecord>,
+        file: &str,
+        errors: &BTreeMap<String, ErrorRecord>,
     ) -> Result<(), String> {
         let state = self.state_files()?;
         let text = format!(
@@ -275,7 +282,7 @@ impl InstallationHome {
             serde_json::to_string_pretty(errors).map_err(|e| e.to_string())?
         );
         state
-            .write_string("check-errors.json", &text)
+            .write_string(file, &text)
             .map_err(|e| format!("STATE_ERROR: {e}"))
     }
 }

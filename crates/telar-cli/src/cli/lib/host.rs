@@ -5,7 +5,10 @@ use super::draft::{
     open_trail_with, send_gate_for_spec,
 };
 use super::effect_adapters::{GrantedHttpExecutor, GrantedProcessExecutor};
-use super::home::{CheckErrorRecord, CliEnv, InstallationHome, check_error_key};
+use super::home::{
+    CHECK_ERRORS, CliEnv, ErrorRecord, InstallationHome, SEAT_KEY_ERRORS, check_error_key,
+    seat_key_error_key,
+};
 use super::host_actions::execute_pending_actions;
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
@@ -207,7 +210,7 @@ fn prepare_pass_state(
     poll_sources(opened, config, reports, err)?;
     observe_awaited_checks(opened, config, home, err)?;
     let _ = execute_pending_actions(opened, config, home)?;
-    bind_unseated_debts(opened, config)?;
+    bind_unseated_debts(opened, config, home, err)?;
     let seats = collect_active_seat_info(&opened.engine, config);
     opened.commit()?;
     Ok(seats)
@@ -243,7 +246,7 @@ fn observe_awaited_checks(
     let awaited = opened.engine.awaited_checks();
     let mut errors = BTreeMap::new();
     if awaited.is_empty() {
-        return home.write_check_errors(&errors);
+        return home.write_errors(CHECK_ERRORS, &errors);
     }
     let http =
         GrantedHttpExecutor::new(GrantIssuer::from_roster(config.spec.roster(), "telar.std"));
@@ -286,7 +289,7 @@ fn observe_awaited_checks(
             }
         }
     }
-    home.write_check_errors(&errors)
+    home.write_errors(CHECK_ERRORS, &errors)
 }
 
 fn observe_single_check(
@@ -294,7 +297,7 @@ fn observe_single_check(
     config: &HostConfig,
     ctx: &ObserverContext<'_>,
     item: &AwaitedCheck,
-) -> Result<ObserverAnswer, CheckErrorRecord> {
+) -> Result<ObserverAnswer, ErrorRecord> {
     let obs = opened
         .engine
         .cases_spec()
@@ -303,7 +306,7 @@ fn observe_single_check(
         .and_then(|decl| decl.observe.clone());
     if let Some(observe) = obs {
         return run_observer(&observe, item.check().as_str(), item.args(), ctx).map_err(|e| {
-            CheckErrorRecord {
+            ErrorRecord {
                 code: e.code().to_owned(),
                 message: e.to_string(),
                 fix: e.fix(),
@@ -315,7 +318,7 @@ fn observe_single_check(
     };
     let args_val = data_map_to_value(item.args());
     let ok = observe_check_command(cmd, item.check().as_str(), &args_val, &config.checkout_dir)
-        .map_err(|msg| CheckErrorRecord {
+        .map_err(|msg| ErrorRecord {
             code: String::from("CHECK_ERROR"),
             message: msg,
             fix: String::from("Fix the configured checks.command observer and retry."),
@@ -323,26 +326,19 @@ fn observe_single_check(
     Ok(ObserverAnswer { ok, evidence: None })
 }
 
-fn bind_unseated_debts(opened: &mut OpenedTrail, config: &HostConfig) -> Result<(), String> {
-    let unseated = uncovered_debts(&opened.engine);
-    if unseated.is_empty() {
-        return Ok(());
+type SeatRequests = Vec<(RoleName, SeatKey, SeatLabels)>;
+
+fn bind_unseated_debts(
+    opened: &mut OpenedTrail,
+    config: &HostConfig,
+    home: &InstallationHome,
+    err: &mut impl Write,
+) -> Result<(), String> {
+    let (to_bind, errors) = resolve_seat_keys(&opened.engine, config);
+    for rec in errors.values() {
+        drop(writeln!(err, "{}: {} ({})", rec.code, rec.message, rec.fix));
     }
-    let mut existing = existing_seat_keys(&opened.engine);
-    let mut to_bind: Vec<(RoleName, SeatKey, SeatLabels)> = Vec::new();
-    for debt in &unseated {
-        if !debt.is_waiting() || is_manual_role(config, debt.role().as_str()) {
-            continue;
-        }
-        let Some(binding) = opened.engine.seat_key_for(debt.role(), debt.case_id()) else {
-            continue;
-        };
-        let labels = required_labels(debt);
-        let key = seat_dedup_key(debt.role(), &binding, &labels);
-        if existing.insert(key) {
-            to_bind.push((debt.role().clone(), binding, labels));
-        }
-    }
+    home.write_errors(SEAT_KEY_ERRORS, &errors)?;
     for (role, binding, labels) in to_bind {
         drop(
             opened
@@ -352,6 +348,38 @@ fn bind_unseated_debts(opened: &mut OpenedTrail, config: &HostConfig) -> Result<
         );
     }
     Ok(())
+}
+
+fn resolve_seat_keys(
+    engine: &TrailEngine,
+    config: &HostConfig,
+) -> (SeatRequests, BTreeMap<String, ErrorRecord>) {
+    let mut existing = existing_seat_keys(engine);
+    let mut to_bind = SeatRequests::new();
+    let mut errors = BTreeMap::new();
+    for debt in uncovered_debts(engine) {
+        if !debt.is_waiting() || is_manual_role(config, debt.role().as_str()) {
+            continue;
+        }
+        let binding = match engine.seat_key_for(debt.role(), debt.case_id()) {
+            Ok(key) => key,
+            Err(e) => {
+                let key = seat_key_error_key(debt.role().as_str(), debt.case_id().as_str());
+                let rec = ErrorRecord {
+                    code: e.code().to_owned(),
+                    message: e.to_string(),
+                    fix: e.fix(),
+                };
+                errors.insert(key, rec);
+                continue;
+            }
+        };
+        let labels = required_labels(&debt);
+        if existing.insert(seat_dedup_key(debt.role(), &binding, &labels)) {
+            to_bind.push((debt.role().clone(), binding, labels));
+        }
+    }
+    (to_bind, errors)
 }
 
 fn is_manual_role(config: &HostConfig, role: &str) -> bool {

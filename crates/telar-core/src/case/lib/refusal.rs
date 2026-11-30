@@ -4,8 +4,8 @@ use super::queries::OpenDebt;
 use super::steps::{NeedInputs, UsedNeeds, children_need_met, eval_need};
 use super::{CaseRecord, CaseTable, resolve_args};
 use crate::protocol::{
-    ArgValue, CasesSpec, ClassName, DataMap, ExactJson, NeedSpec, ProtocolSpec, RoleName,
-    SchemaName, StepSpec, TypeSchema, TypeSchemaKind, render_guide_str,
+    ArgValue, CasesSpec, ClassName, DataMap, ExactJson, NeedSpec, ProtocolSpec, RoleBinding,
+    RoleName, SchemaName, StepSpec, TypeSchema, TypeSchemaKind, render_guide_str,
 };
 use std::collections::BTreeMap;
 
@@ -70,12 +70,23 @@ pub(super) fn error_fix(err: &EngineError) -> String {
     if let EngineError::BindingKindMismatch { role, binding } = err {
         return format!("bind {role} by {binding}");
     }
+    if let EngineError::SeatKeyUnresolved { role, binding, .. } = err {
+        return unresolved_key_fix(role, binding);
+    }
     if let EngineError::AdoptionRefused { .. } = err {
         return String::from(
             "use an active governing-class seat and keep open cases' send hook compatible",
         );
     }
     static_error_fix(err).to_owned()
+}
+
+fn unresolved_key_fix(role: &str, binding: &RoleBinding) -> String {
+    match binding {
+        RoleBinding::Field { field } => format!("the case needs field {field}"),
+        RoleBinding::Ancestor { protocol } => format!("open the case under a {protocol} case"),
+        RoleBinding::Case | RoleBinding::All => format!("bind {role} by {binding}"),
+    }
 }
 
 const ONLY_DELIVERED: &str = "read or answer only messages delivered to this seat";
@@ -96,7 +107,8 @@ const fn static_error_fix(err: &EngineError) -> &'static str {
         EngineError::UnknownSeat { .. }
         | EngineError::SeatClosed { .. }
         | EngineError::SeatNotEligible { .. }
-        | EngineError::BindingKindMismatch { .. } => "use an active seat eligible for this case",
+        | EngineError::BindingKindMismatch { .. }
+        | EngineError::SeatKeyUnresolved { .. } => "use an active seat eligible for this case",
         EngineError::DebtNotOpen { .. } => "check current open debts before acting",
         EngineError::MessageNotDelivered { .. } => ONLY_DELIVERED,
         EngineError::InvalidMessage { .. } => "check the message kind and payload schema",

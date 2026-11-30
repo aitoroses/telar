@@ -1315,6 +1315,50 @@ export default {
         assert_eq!(world.read_log(), "");
     }
 
+    #[test]
+    fn host_names_a_debt_whose_seat_key_cannot_resolve() {
+        let world = FakeWorld::new("host-key-unresolved");
+        write_installation_module(&world);
+        let runner = write_fake_runner(&world);
+        let bin = runner.to_str().unwrap();
+        let cfg = format!(
+            r#"import {{ workSpec }} from "./installation.js";
+
+const spec = {{
+  ...workSpec,
+  schemas: {{ ...workSpec.schemas, open: {{ kind: "struct", fields: {{ title: {{ schema: {{ kind: "string" }} }} }} }} }},
+  roster: {{ seating: {{}}, caps: {{}}, grants: {{ acme: {{ process: [{{ executable: {bin:?}, argsPrefix: [] }}] }} }},
+    bindings: {{ worker: {{ by: "field", field: "title" }} }} }},
+}};
+
+export default {{
+  name: "acme",
+  spec,
+  initialCases: [{{ kind: "open", protocol: "work", data: {{ title: "" }} }}],
+  seating: {{ runner: "acme/runner/fake/1", options: {{ bin: {bin:?} }} }},
+}};
+"#
+        );
+        fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+
+        let out = world.telar().args(["host", "--once"]).assert().code(0);
+        let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+        assert!(stderr.contains("SEAT_KEY_UNRESOLVED"), "{stderr}");
+        let view = world.host_once();
+        assert_eq!(view["seats"], json!([]));
+        let unseated = view["unseatedDebts"].as_array().unwrap();
+        assert_eq!(unseated.len(), 1);
+        assert_eq!(
+            unseated[0]["error"],
+            json!({
+                "code": "SEAT_KEY_UNRESOLVED",
+                "message": "role worker binds by field title, and case c-000001 has no such key",
+                "fix": "the case needs field title",
+            })
+        );
+        assert_eq!(world.host_show()["unseatedDebts"], view["unseatedDebts"]);
+    }
+
     fn write_manual_config(world: &FakeWorld, initial_cases: &str) {
         let cfg = format!(
             r#"import {{ workSpec }} from "./installation.js";
