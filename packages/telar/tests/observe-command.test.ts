@@ -6,6 +6,9 @@ import { commandObserver } from "../src/std.js";
 function world(stdout: string, exitCode = 0, seen: WorldProcessRequest[] = []): WorldPowers {
   return {
     read: fakeRead(),
+    network: () => {
+      throw new Error("unexpected network call");
+    },
     process: (req) => {
       seen.push(req);
       return {

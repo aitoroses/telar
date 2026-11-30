@@ -81,6 +81,9 @@ export {
 export {
   PowerError,
   hostWorldPowers,
+  type WorldHttpMethod,
+  type WorldNetworkRequest,
+  type WorldNetworkResponse,
   type WorldPowers,
   type WorldProcessRequest,
   type WorldProcessResult,
