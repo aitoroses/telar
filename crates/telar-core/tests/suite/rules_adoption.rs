@@ -1,12 +1,12 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use telar_core::case::{Engine, EngineError, ReplayError, replay_from_store};
+    use telar_core::case::{Engine, EngineError, ReplayError, RoleAvailability, replay_from_store};
     use telar_core::protocol::{
-        InstallationSpec, RoleName, StoredInstallationSpec, ValidatorRegistry,
+        InstallationSpec, RoleName, StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
-    use telar_core::trail::{Entry, Fact, MemoryTrailStore, TrailStore};
+    use telar_core::trail::{Entry, Fact, MemoryTrailStore, StoredEntry, TrailStore};
     use telar_core::world::{CheckEvaluator, ManualClock, NoEvaluators, TimestampMs};
 
     type Eng = Engine<MemoryTrailStore, ManualClock>;
@@ -93,5 +93,111 @@ mod tests {
         let tampered = rebuilt(artifacts);
         assert!(replay_from_store(&tampered, &validators).is_err());
         assert!(reopened(tampered).is_err());
+    }
+
+    fn honest() -> (MemoryTrailStore, SeatId) {
+        let (mut eng, owner, cos) = started();
+        let lead = RoleName::new("lead").unwrap();
+        eng.set_role_availability(lead, RoleAvailability::Away, None)
+            .unwrap();
+        eng.adopt_spec(spec("terse"), &owner, None).unwrap();
+        (eng.store().clone(), cos)
+    }
+
+    fn with_payload(entry: &mut StoredEntry, edit: impl FnOnce(&mut Value)) {
+        let mut payload = entry.payload.to_value();
+        edit(&mut payload);
+        entry.payload = parse_exact_json(&payload.to_string()).unwrap();
+    }
+
+    fn swap_content(entries: &mut [StoredEntry], a: usize, b: usize) {
+        let (x, y) = (entries[a].clone(), entries[b].clone());
+        for (at, from) in [(a, y), (b, x)] {
+            let to = &mut entries[at];
+            (to.kind, to.payload, to.case_id) = (from.kind, from.payload, from.case_id);
+            to.provenance = from.provenance;
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Forgery {
+        Repeat,
+        Seatless,
+        OtherFactBefore,
+        OtherFactAfter,
+        SeatOutsideTheClass,
+        RulesBeforeSpec,
+    }
+
+    const FORGERIES: [(Forgery, &str); 6] = [
+        (Forgery::Repeat, "repeats the current rules"),
+        (Forgery::Seatless, "seatless rules-adopted is not first"),
+        (
+            Forgery::OtherFactBefore,
+            "shares its batch with other facts",
+        ),
+        (Forgery::OtherFactAfter, "shares its batch with other facts"),
+        (Forgery::SeatOutsideTheClass, "not authorized"),
+        (Forgery::RulesBeforeSpec, "adoption needs its own batch"),
+    ];
+
+    fn forge(forgery: Forgery, e: &mut Vec<StoredEntry>, cos: &SeatId) {
+        let n = e.len();
+        let at = |back: usize| n.checked_sub(back).unwrap();
+        let (spec_at, other_at, rules_at) = (at(3), at(2), at(1));
+        match forgery {
+            Forgery::Repeat => {
+                let mut again = e[rules_at].clone();
+                again.seq = again.seq.map(|seq| seq.checked_add(1).unwrap());
+                again.id = format!("f-{:06}", n.checked_add(1).unwrap());
+                again.batch_id = String::from("b-999999");
+                e.push(again);
+            }
+            Forgery::Seatless => with_payload(&mut e[rules_at], |p| {
+                drop(p.as_object_mut().unwrap().remove("by_seat"));
+            }),
+            Forgery::OtherFactBefore => e[rules_at].batch_id = e[other_at].batch_id.clone(),
+            Forgery::OtherFactAfter => {
+                swap_content(e, other_at, rules_at);
+                e[rules_at].batch_id = e[other_at].batch_id.clone();
+            }
+            Forgery::SeatOutsideTheClass => {
+                with_payload(&mut e[rules_at], |p| p["by_seat"] = json!(cos.as_str()));
+            }
+            Forgery::RulesBeforeSpec => {
+                swap_content(e, spec_at, rules_at);
+                swap_content(e, other_at, rules_at);
+                e[other_at].batch_id = e[spec_at].batch_id.clone();
+            }
+        }
+    }
+
+    #[test]
+    fn replay_refuses_each_misplaced_rules_adopted() {
+        let (store, cos) = honest();
+        let honest_entries = store.read_all().unwrap();
+        let n = honest_entries.len();
+        let kinds: Vec<&str> = honest_entries[n.checked_sub(3).unwrap()..]
+            .iter()
+            .map(|e| e.kind.as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["spec-adopted", "role-availability-changed", "rules-adopted"]
+        );
+        let validators = ValidatorRegistry::new();
+        for (forgery, reason) in FORGERIES {
+            let mut entries = honest_entries.clone();
+            forge(forgery, &mut entries, &cos);
+            let forged =
+                MemoryTrailStore::from_parts(store.read_spec_artifacts().unwrap(), entries)
+                    .with_rules_artifacts(store.read_rules_artifacts().unwrap());
+            match replay_from_store(&forged, &validators).map(|_| ()) {
+                Err(ReplayError::InvalidAdoption { reason: got }) => {
+                    assert!(got.contains(reason), "{forgery:?}: {got}");
+                }
+                other => panic!("{forgery:?}: expected InvalidAdoption, got {other:?}"),
+            }
+        }
     }
 }
