@@ -3,10 +3,10 @@ use super::installation::{
     CONFIG, LOCK, LoadedImport, candidate_lock, plugin_factory, plugin_factory_with_transport,
     prepare_module, read_module, verify_source,
 };
-use super::js_transport::JsTransport;
+use super::js_transport::{JsTransport, installation_capabilities};
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::{GitHubRelease, telar_cache};
-use super::runner_impl::validate_seating_config;
+use super::runner_impl::validate_seating_with_installation;
 use super::sdk::{
     PathMapping, TYPES_DIR, add_sdk_types, is_sdk_module_key, is_sdk_specifier,
     materialize_sdk_types, sdk_js_modules,
@@ -278,7 +278,7 @@ fn admitted_config() -> Result<AdmittedConfig, ConfigFailure> {
     admit_configuration(&mut transport, &config)?;
     let raw_spec = installation_call(&mut transport, "install:spec", &config)?;
     let spec = admit_spec(&raw_spec)?;
-    check_seating(&config)?;
+    validate_seating_with_installation(&mut transport, &config).map_err(ConfigFailure::Refused)?;
     Ok(AdmittedConfig {
         name,
         config,
@@ -311,10 +311,6 @@ fn check_config() -> Result<CheckedInstallation, ConfigFailure> {
         spec: admitted.spec,
         scenario_count,
     })
-}
-
-fn check_seating(config: &Value) -> Result<(), ConfigFailure> {
-    validate_seating_config(config).map_err(ConfigFailure::Refused)
 }
 
 fn collect_modules(config: &str) -> Result<BTreeMap<String, CollectedModule>, String> {
@@ -603,7 +599,7 @@ pub(super) fn configured_plugins(
 ) -> Result<PluginSet, String> {
     let (namespace, factory) = plugin_factory(source, module)?;
     let mut plugins = PluginSet::empty();
-    plugins.insert_module(namespace, factory);
+    plugins.insert_module_with_capabilities(namespace, factory, installation_capabilities());
     Ok(plugins)
 }
 
@@ -614,7 +610,7 @@ fn configured_plugins_with_transport(
 ) -> Result<PluginSet, String> {
     let (namespace, factory) = plugin_factory_with_transport(source, module, transport)?;
     let mut plugins = PluginSet::empty();
-    plugins.insert_module(namespace, factory);
+    plugins.insert_module_with_capabilities(namespace, factory, installation_capabilities());
     Ok(plugins)
 }
 
