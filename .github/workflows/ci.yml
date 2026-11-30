@@ -24,28 +24,60 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        recipe: [fmt-check, lint, test, hygiene]
+        include:
+          - recipe: fmt-check
+            tools: just node pnpm
+          - recipe: lint
+            tools: just node pnpm ast-grep cargo:ast-bro jq
+          - recipe: test
+            tools: just node pnpm cargo-nextest jq
+          - recipe: hygiene
+            tools: just typos taplo actionlint zizmor jq yq
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false
+      - id: affected
+        env:
+          EVENT: ${{ github.event_name }}
+          RECIPE: ${{ matrix.recipe }}
+        run: |
+          code=true
+          changed="$(git diff --no-renames --name-only HEAD^1 HEAD)"
+          if [ "$EVENT" = pull_request ] && [ "$RECIPE" != hygiene ] && [ -n "$changed" ]; then
+            code=false
+            while IFS= read -r file; do
+              case "$file" in
+                *.md) git grep -qF -e "$file" -- crates packages examples scripts && code=true ;;
+                *) code=true ;;
+              esac
+            done <<<"$changed"
+          fi
+          echo "code=$code" >>"$GITHUB_OUTPUT"
+      - name: docs only
+        if: steps.affected.outputs.code != 'true'
+        run: echo "only Markdown that no code reads changed; this recipe has nothing to check"
       - id: rustup
-        if: matrix.recipe != 'hygiene'
+        if: steps.affected.outputs.code == 'true' && matrix.recipe != 'hygiene'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu
           key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
-      - if: matrix.recipe != 'hygiene' && steps.rustup.outputs.cache-hit != 'true'
+      - if: steps.affected.outputs.code == 'true' && matrix.recipe != 'hygiene' && steps.rustup.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.100.0"
           components: clippy, rustfmt
-      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
-      - if: matrix.recipe != 'hygiene'
+      - if: steps.affected.outputs.code == 'true'
+        uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          install_args: ${{ matrix.tools }}
+      - if: steps.affected.outputs.code == 'true' && matrix.recipe != 'hygiene'
         run: pnpm --dir packages/telar install --frozen-lockfile
-      - if: matrix.recipe == 'lint' || matrix.recipe == 'test'
+      - if: steps.affected.outputs.code == 'true' && (matrix.recipe == 'lint' || matrix.recipe == 'test')
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.recipe }}
-      - run: TELAR_EXPLORE_WORKERS="$(nproc)" just ${{ matrix.recipe }}
+      - if: steps.affected.outputs.code == 'true'
+        run: TELAR_EXPLORE_WORKERS="$(nproc)" just ${{ matrix.recipe }}
