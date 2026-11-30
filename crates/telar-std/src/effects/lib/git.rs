@@ -93,13 +93,6 @@ pub struct GitPushOutput {
     pub stderr: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GitGrepCount {
-    pub file: String,
-    pub count: usize,
-}
-
 pub fn git_push(
     exec: &dyn CommandExecutor,
     req: &GitPushRequest,
@@ -143,32 +136,6 @@ pub fn git_push(
     })
 }
 
-pub fn git_fetch(
-    exec: &dyn CommandExecutor,
-    repo_dir: &str,
-    remote: &str,
-    rev: &str,
-) -> Result<String, GitEffectError> {
-    validate_clean_ref(remote, "remote")?;
-    validate_clean_ref(rev, "rev")?;
-    let out = run_git(
-        exec,
-        repo_dir,
-        vec![
-            String::from("fetch"),
-            String::from("-q"),
-            remote.to_owned(),
-            rev.to_owned(),
-        ],
-    )?;
-    if out.exit_code != 0 {
-        return Err(GitEffectError::CommandFailed {
-            detail: out.stderr.trim().to_owned(),
-        });
-    }
-    Ok(out.stdout)
-}
-
 pub fn git_rev_parse(
     exec: &dyn CommandExecutor,
     repo_dir: &str,
@@ -192,37 +159,6 @@ pub fn git_rev_parse(
         });
     }
     Ok(sha.to_owned())
-}
-
-pub fn git_grep_count(
-    exec: &dyn CommandExecutor,
-    repo_dir: &str,
-    pattern: &str,
-    paths: &[String],
-) -> Result<Vec<GitGrepCount>, GitEffectError> {
-    if pattern.is_empty() {
-        return Err(GitEffectError::InvalidInput {
-            detail: String::from("git grep pattern must be non-empty"),
-        });
-    }
-    let mut args = vec![
-        String::from("grep"),
-        String::from("-c"),
-        String::from("-F"),
-        String::from("--"),
-        pattern.to_owned(),
-    ];
-    args.extend(paths.iter().cloned());
-    let out = run_git(exec, repo_dir, args)?;
-    if out.exit_code == 1 && out.stderr.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    if out.exit_code != 0 {
-        return Err(GitEffectError::CommandFailed {
-            detail: out.stderr.trim().to_owned(),
-        });
-    }
-    parse_grep_counts(&out.stdout)
 }
 
 fn reject_history_rewrite(req: &GitPushRequest) -> Result<(), GitEffectError> {
@@ -348,29 +284,4 @@ fn validate_clean_ref(value: &str, label: &str) -> Result<(), GitEffectError> {
         });
     }
     Ok(())
-}
-
-fn parse_grep_counts(stdout: &str) -> Result<Vec<GitGrepCount>, GitEffectError> {
-    let mut rows = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some((file, count_str)) = trimmed.rsplit_once(':') else {
-            return Err(GitEffectError::CommandFailed {
-                detail: format!("unexpected git grep line {trimmed:?}"),
-            });
-        };
-        let count = count_str
-            .parse::<usize>()
-            .map_err(|_parse| GitEffectError::CommandFailed {
-                detail: format!("invalid git grep count {count_str:?}"),
-            })?;
-        rows.push(GitGrepCount {
-            file: file.to_owned(),
-            count,
-        });
-    }
-    Ok(rows)
 }

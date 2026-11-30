@@ -9,7 +9,8 @@ mod tests {
     use telar_core::world::{AllowedOrigin, GrantIssuer, HttpMethod, NetworkScheme, PowerKind};
     use telar_powers::network::{HttpRequest, NetworkError, NetworkPower};
 
-    fn spawn_single_response_server(response: &'static str) -> (String, Arc<AtomicUsize>) {
+    fn spawn_single_response_server(response: impl Into<String>) -> (String, Arc<AtomicUsize>) {
+        let response = response.into();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
@@ -130,5 +131,28 @@ mod tests {
         let https_power = NetworkPower::from_grant(grant).unwrap();
         let denied = https_power.get_text("https://api.github.com/repos/other/x");
         assert!(denied.is_err());
+    }
+
+    #[test]
+    fn does_not_follow_redirects_and_returns_3xx_location() {
+        let (target_authority, target_hits) =
+            spawn_single_response_server("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret");
+        let target_url = format!("http://{target_authority}/secret");
+        let (first_authority, first_hits) = spawn_single_response_server(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\n\r\n"
+        ));
+        let power = make_power(&first_authority, vec![HttpMethod::Get], vec!["/"]);
+        let req = HttpRequest::new(
+            NetworkScheme::Http,
+            &first_authority,
+            HttpMethod::Get,
+            "/bounce",
+        )
+        .with_timeout(Duration::from_secs(5));
+        let resp = power.request(&req).unwrap();
+        assert_eq!(resp.status(), 302);
+        assert_eq!(resp.header("location"), Some(target_url.as_str()));
+        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
     }
 }
