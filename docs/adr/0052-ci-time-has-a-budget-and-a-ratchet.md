@@ -15,7 +15,8 @@ A typical PR's CI ran in 50 s on 2026-11-28 and in 258 s two days later. Nothing
 3. **A PR cannot make CI slower.** The last job of [`ci.yml`](../../.github/workflows/ci.yml), `budget`, runs `just budget-ci <run-id>` after every other job. On a warm `pull_request` run it fails when either number is over `budget × (1 + tolerance)`, and names the slowest job and its slowest step. Push runs on main only print, so runner noise never blocks a merge.
 4. **A raise needs a reason.** A PR that raises `budget` above its base fails unless its body has a line starting `CI budget:` under `## Tradeoffs`. Review judges the reason.
 5. **The budget only goes down on its own.** A daily workflow lowers `budget` to `ceil(median × 1.1)` of the last 10 warm green PR runs when the median is under `budget × 0.85`. `target` moves only with the User.
-6. **`budget-ci` is the one recipe outside `just check`.** It reads a run that already ended, so it cannot be a step of a recipe the run itself executes. `scripts/just-recipes.sh` lets exactly that name join the allowed list.
+6. **Waste that is visible without measuring fails `hygiene`.** `scripts/ci-lint.sh` checks every workflow: `push` only on main; concurrency that cancels branch runs keys main by commit, so every main commit keeps its run; every job has `timeout-minutes` of at most 10; every `jdx/mise-action` step installs only its job's tools (`install_args`); in a workflow with a `budget` job, every other job has a docs-only skip (`affected`, `docs only`) and, when it restores a cache, a `cold cache` step.
+7. **`budget-ci` is the one recipe outside `just check`.** It reads a run that already ended, so it cannot be a step of a recipe the run itself executes. `scripts/just-recipes.sh` lets exactly that name join the allowed list.
 
 ## Consequences
 
