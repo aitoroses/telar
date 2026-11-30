@@ -60,7 +60,12 @@ mod tests {
         }
 
         fn host_once(&self) -> Value {
-            let out = self.telar().args(["host", "--once"]).assert().code(0);
+            self.telar()
+                .args(["host", "--once"])
+                .assert()
+                .code(0)
+                .stdout("");
+            let out = self.telar().arg("status").assert().code(0);
             serde_json::from_slice(&out.get_output().stdout).unwrap()
         }
 

@@ -56,7 +56,7 @@ The protocol `health-round` must accept `slot` and `area` in its data. Then:
 ```sh
 telar check          # admits the instance, or refuses it with a code, a path and a fix
 telar host --once    # opens the latest due round, once
-telar show cases
+telar query cases
 ```
 
 ## 3. Write your own
