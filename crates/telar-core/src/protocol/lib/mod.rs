@@ -1,5 +1,6 @@
 mod admit;
 mod admit_acks;
+mod admit_bindings;
 mod admit_computed;
 mod admit_guides;
 mod admit_verify;
@@ -50,7 +51,7 @@ pub use self::spec::{
     EffectSpec, EffortLevel, EngineManagedFieldPolicy, FallbackSeatBinding, FinalStateName,
     HooksDecl, InstallationSpec, ManagedFieldSource, MessageDecl, MessageField, MissAction,
     MissArg, MissPolicy, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
-    RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, SpecVersion, StepBound, StepSpec,
-    StoredInstallationSpec, ViewKind, ViewPolicy,
+    RoleBinding, RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, SpecVersion, StepBound,
+    StepSpec, StoredInstallationSpec, ViewKind, ViewPolicy,
 };
 pub use self::template::{GuideTemplate, ParsedTemplate, render_guide_str};
