@@ -229,6 +229,37 @@ mod tests {
     }
 
     #[test]
+    fn readme_walk_passes_with_a_hyphenated_installation_name_and_the_init_config() {
+        let hyphenated = README
+            .replace(r#"name: "demo","#, r#"name: "acme-desk","#)
+            .replace("export const demo = ", "const demo = ")
+            .replace(
+                "export const { declare, call } = demo;",
+                "export { demo as \"acme-desk\" };\nexport const { declare, call } = demo;",
+            )
+            .replace("<!-- telar-walk:file telar.config.ts -->", "");
+        assert_eq!(hyphenated.matches("acme-desk").count(), 2);
+        let output = run_walk(&hyphenated, "readme-walk-hyphen").unwrap();
+        assert_eq!(
+            fs::read_to_string(output.env.work_dir.join("telar.config.ts")).unwrap(),
+            "import { \"acme-desk\" as installation } from \"./installation.ts\";\n\nexport default installation.config({ name: \"acme-desk\" });\n"
+        );
+        assert!(
+            output.runs[1]
+                .1
+                .contains("CHECKED acme-desk (1 scenarios, replay ok, cases ")
+        );
+        assert_host_view(&output.runs[2].1);
+        assert!(
+            output
+                .env
+                .home_dir
+                .join(".local/share/telar/acme-desk/trail.sqlite")
+                .is_file()
+        );
+    }
+
+    #[test]
     fn readme_walk_goes_red_when_readme_drifts() {
         let broken_spec = README.replace("start: \"open\"", "start: \"missing\"");
         assert_ne!(broken_spec, README);

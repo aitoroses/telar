@@ -265,4 +265,39 @@ export default cfg;
             .stderr(contains("CONFIG_TYPES"));
         assert_eq!(fs::read_to_string(dir.join("telar.lock")).unwrap(), lock);
     }
+
+    #[test]
+    fn init_writes_a_config_that_checks_for_hyphenated_names() {
+        for name in ["acme-desk", "telar-guild-config"] {
+            let dir = scratch(&format!("init-{name}")).unwrap();
+            let cache = dir.join("cache");
+            fs::create_dir_all(&cache).unwrap();
+            let module = EMBED_INSTALL_TS
+                .replace("export const demo = {", "const demo = {")
+                .replace(r#"name: "demo""#, &format!(r#"name: "{name}""#))
+                + &format!("\nexport {{ demo as \"{name}\" }};\n");
+            fs::write(dir.join("installation.ts"), module).unwrap();
+
+            let mut init_cmd = telar(&dir);
+            init_cmd.env("XDG_CACHE_HOME", &cache);
+            init_cmd
+                .args(["init", "./installation.ts"])
+                .assert()
+                .success();
+            assert_eq!(
+                fs::read_to_string(dir.join("telar.config.ts")).unwrap(),
+                format!(
+                    "import {{ \"{name}\" as installation }} from \"./installation.ts\";\n\nexport default installation.config({{ name: \"{name}\" }});\n"
+                )
+            );
+
+            let mut check_cmd = telar(&dir);
+            check_cmd.env("XDG_CACHE_HOME", &cache);
+            check_cmd
+                .arg("check")
+                .assert()
+                .success()
+                .stdout(contains(format!("CHECKED {name} (1 scenarios, replay ok")));
+        }
+    }
 }
