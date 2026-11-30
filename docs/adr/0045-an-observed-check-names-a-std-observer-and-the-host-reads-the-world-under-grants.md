@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. 2026-11-30, from [telar-proto#29](https://github.com/aitoroses/telar-proto/issues/29) decisions 2 and 23, [ADR 0010](0010-the-spec-is-data-with-no-expression-language.md), and [ADR 0013](0013-plugins-get-the-four-powers-only-through-grants.md).
+Accepted. 2026-11-30, from [telar-proto#29](https://github.com/aitoroses/telar-proto/issues/29) decisions 2 and 23, [ADR 0010](0010-the-spec-is-data-with-no-expression-language.md), and [ADR 0013](0013-plugins-get-the-four-powers-only-through-grants.md). Amended 2026-11-30 for F3 observer evidence ([telar#205](https://github.com/aitoroses/telar/issues/205)).
 
 ## Context
 
@@ -23,3 +23,14 @@ An observed check ([ADR 0028](0028-a-check-is-observed-from-the-world-or-compute
 - Installations compile team configuration directly into `observe` declarations and `telar.std` grants so teams configure world checks instead of writing programs.
 - Existing specs without `observe` keep identical canonical JSON and spec hashes.
 - Once live installations migrate off `checks.command`, `checks.command` and `observe_check_command` are deleted so only one observation path remains ([ADR 0040](0040-a-change-deletes-what-it-replaces-and-a-second-way-is-a-defect.md)).
+
+## Amendment (2026-11-30, F3 observer evidence)
+
+Std observers answer `{ ok, evidence }` rather than a bare boolean, and `check-observed` in `telar.trail/1` carries an optional additive `evidence` object:
+
+- `refs`: external references `{ kind, id?, url? }` (such as GitHub check-run IDs and URLs or checked HTTP URLs).
+- `status`: integer HTTP status code (`100..=599`) for HTTP observations.
+- `durationMs`: non-negative integer duration in milliseconds (for `github-checks/1`, the span from earliest required check-run `started_at` to latest `completed_at`).
+- `readings`: map of named exact JSON numbers for measure observations (reported by `command/1`).
+
+When an observer answers `ok: null`, no `check-observed` fact is written. Because `evidence` is optional and omitted when empty, `telar.trail/1` keeps its version and existing trails without `evidence` replay identically.

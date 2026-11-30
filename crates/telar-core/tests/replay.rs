@@ -200,4 +200,37 @@ mod tests {
         );
         assert!(matches!(split, Err(ReplayError::SplitBatch { .. })));
     }
+
+    #[test]
+    fn f3_check_observed_evidence_is_additive_and_old_trails_replay_identically() {
+        let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
+        let old_replay = run(
+            &spec,
+            &[
+                r#"b-1|case-opened|{"case_id":"c-1","protocol":"release","data":{"version":"1.0.0"}}"#,
+                r#"b-2|check-observed|{"case_id":"c-1","check":"release.ci-green","args":{"version":"1.0.0"},"ok":true}"#,
+                r#"b-2|step-taken|{"case_id":"c-1","step":"verify-ci","from":"boarded","to":"verified","visit":1}"#,
+            ],
+        );
+        assert!(
+            old_replay.is_ok(),
+            "old trail without evidence must replay: {old_replay:?}"
+        );
+
+        let with_evidence = run(
+            &spec,
+            &[
+                r#"b-1|case-opened|{"case_id":"c-1","protocol":"release","data":{"version":"1.0.0"}}"#,
+                r#"b-2|check-observed|{"case_id":"c-1","check":"release.ci-green","args":{"version":"1.0.0"},"ok":true,"evidence":{"refs":[{"kind":"check-run","id":"101","url":"https://github.com/acme/api/runs/101"}],"durationMs":90000}}"#,
+                r#"b-2|step-taken|{"case_id":"c-1","step":"verify-ci","from":"boarded","to":"verified","visit":1}"#,
+                r#"b-3|check-observed|{"case_id":"c-1","check":"release.health-ok","args":{"version":"1.0.0"},"ok":true,"evidence":{"refs":[{"kind":"http","id":"https://api.example.com/health","url":"https://api.example.com/health"}],"status":200,"readings":{"latency-ms":42.5}}}"#,
+                r#"b-3|step-taken|{"case_id":"c-1","step":"verify-health","from":"verified","to":"released","visit":2}"#,
+                r#"b-3|case-closed|{"case_id":"c-1","state":"released"}"#,
+            ],
+        );
+        assert!(
+            with_evidence.is_ok(),
+            "trail with evidence must replay: {with_evidence:?}"
+        );
+    }
 }

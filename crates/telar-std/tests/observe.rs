@@ -2,14 +2,16 @@
 mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
-    use telar_core::protocol::{CheckObserveDecl, DataMap, ObserverId, parse_exact_json};
+    use telar_core::protocol::{
+        CheckObserveDecl, DataMap, JsonInteger, NonEmptyString, ObserverId, parse_exact_json,
+    };
     use telar_std::effects::{
         CommandExecutor, EffectExecError, HttpExecutor, StdCommand, StdCommandOutput,
         StdHttpRequest, StdHttpResponse,
     };
     use telar_std::observe::{
-        COMMAND_OBSERVER, GITHUB_CHECKS_OBSERVER, HTTP_STATUS_OBSERVER, ObserverContext,
-        ObserverError, SecretResolver, run_observer,
+        COMMAND_OBSERVER, GITHUB_CHECKS_OBSERVER, HTTP_STATUS_OBSERVER, ObserverAnswer,
+        ObserverContext, ObserverError, SecretResolver, run_observer,
     };
 
     struct StubReply {
@@ -161,17 +163,37 @@ mod tests {
         ])
     }
 
+    fn timed_green_runs() -> Value {
+        json!([
+            {
+                "id": 101,
+                "name": "build",
+                "status": "completed",
+                "conclusion": "success",
+                "html_url": "https://github.com/acme/api/runs/101",
+                "started_at": "2026-11-30T10:00:00Z",
+                "completed_at": "2026-11-30T10:00:40Z"
+            },
+            {
+                "id": 102,
+                "name": "test",
+                "status": "completed",
+                "conclusion": "success",
+                "html_url": "https://github.com/acme/api/runs/102",
+                "started_at": "2026-11-30T10:00:05Z",
+                "completed_at": "2026-11-30T10:01:30Z"
+            }
+        ])
+    }
+
     #[test]
     fn github_checks_true_false_and_null() {
         let args = data_map(&json!({ "repo": "api", "head": "abc1234" }));
         let obs = observe_decl(GITHUB_CHECKS_OBSERVER, &github_params(None));
-        let ok_http = github_stub(&json!([
-            { "name": "build", "status": "completed", "conclusion": "success" },
-            { "name": "test", "status": "completed", "conclusion": "success" }
-        ]));
+        let ok_http = github_stub(&timed_green_runs());
         let fail_http = github_stub(&json!([
-            { "name": "build", "status": "completed", "conclusion": "success" },
-            { "name": "test", "status": "completed", "conclusion": "failure" }
+            { "id": 201, "name": "build", "status": "completed", "conclusion": "success" },
+            { "id": 202, "name": "test", "status": "completed", "conclusion": "failure" }
         ]));
         let pending_http = github_stub(&json!([
             { "name": "build", "status": "completed", "conclusion": "success" },
@@ -186,9 +208,25 @@ mod tests {
             };
             run_observer(&obs, "ci.green", &args, &ctx)
         };
-        assert_eq!(run(&ok_http), Ok(Some(true)));
-        assert_eq!(run(&fail_http), Ok(Some(false)));
-        assert_eq!(run(&pending_http), Ok(None));
+        let ok_ans = run(&ok_http).unwrap();
+        assert_eq!(ok_ans.ok, Some(true));
+        let ev = ok_ans.evidence.expect("github-checks evidence");
+        assert_eq!(ev.duration_ms.map(JsonInteger::as_i64), Some(90_000));
+        assert_eq!(ev.refs.len(), 2);
+        assert_eq!(
+            ev.refs[0].id.as_ref().map(NonEmptyString::as_str),
+            Some("101")
+        );
+        assert_eq!(
+            ev.refs[0].url.as_ref().map(NonEmptyString::as_str),
+            Some("https://github.com/acme/api/runs/101")
+        );
+        let fail_ans = run(&fail_http).unwrap();
+        assert_eq!(fail_ans.ok, Some(false));
+        assert_eq!(fail_ans.evidence.unwrap().refs.len(), 2);
+        let pend_ans = run(&pending_http).unwrap();
+        assert_eq!(pend_ans.ok, None);
+        assert_eq!(pend_ans.evidence, None);
     }
 
     #[test]
@@ -210,8 +248,8 @@ mod tests {
             default_cwd: None,
         };
         assert_eq!(
-            run_observer(&obs, "ci.green", &args, &ctx_ok),
-            Ok(Some(true))
+            run_observer(&obs, "ci.green", &args, &ctx_ok).unwrap().ok,
+            Some(true)
         );
 
         let empty = StubSecrets {
@@ -245,10 +283,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn http_status_true_false_null_and_grant() {
-        let args = data_map(&json!({ "project": "web", "head": "abc1234" }));
-        let obs = observe_decl(
+    fn http_status_obs() -> CheckObserveDecl {
+        observe_decl(
             HTTP_STATUS_OBSERVER,
             &json!({
                 "project": { "$check": "project" },
@@ -261,7 +297,13 @@ mod tests {
                     }
                 }
             }),
-        );
+        )
+    }
+
+    #[test]
+    fn http_status_true_false_null_and_grant() {
+        let args = data_map(&json!({ "project": "web", "head": "abc1234" }));
+        let obs = http_status_obs();
         let run_http = |http: &StubHttp| {
             let ctx = ObserverContext {
                 http: Some(http),
@@ -287,9 +329,18 @@ mod tests {
             body: json!({ "version": "abc1234" }),
         }]);
         let denied = StubHttp::denied();
-        assert_eq!(run_http(&ok), Ok(Some(true)));
-        assert_eq!(run_http(&old), Ok(None));
-        assert_eq!(run_http(&bad), Ok(Some(false)));
+        let ok_ans = run_http(&ok).unwrap();
+        assert_eq!(ok_ans.ok, Some(true));
+        let ok_ev = ok_ans.evidence.expect("http-status ok evidence");
+        assert_eq!(ok_ev.status, Some(200));
+        assert_eq!(
+            ok_ev.refs[0].url.as_ref().map(NonEmptyString::as_str),
+            Some("https://web.example.com/health")
+        );
+        assert_eq!(run_http(&old).unwrap().ok, None);
+        let bad_ans = run_http(&bad).unwrap();
+        assert_eq!(bad_ans.ok, Some(false));
+        assert_eq!(bad_ans.evidence.unwrap().status, Some(503));
         assert_eq!(run_http(&denied).unwrap_err().code(), "GRANT_REFUSED");
     }
 
@@ -326,36 +377,78 @@ mod tests {
         );
     }
 
-    #[test]
-    fn command_observer_true_false_null_and_refused_grant() {
-        let args = data_map(&json!({ "repo": "api", "head": "abc1234" }));
-        let obs = observe_decl(
+    fn run_command_stdout(
+        obs: &CheckObserveDecl,
+        args: &DataMap,
+        stdout: &str,
+    ) -> Result<ObserverAnswer, ObserverError> {
+        let cmd = StubCmd {
+            reply: Ok(StdCommandOutput {
+                exit_code: 0,
+                stdout: stdout.to_owned(),
+                stderr: String::new(),
+            }),
+        };
+        let ctx = ObserverContext {
+            http: None,
+            command: Some(&cmd),
+            secrets: None,
+            default_cwd: None,
+        };
+        run_observer(obs, "health.no-regression", args, &ctx)
+    }
+
+    fn command_obs() -> CheckObserveDecl {
+        observe_decl(
             COMMAND_OBSERVER,
             &json!({
                 "repo": { "$check": "repo" },
                 "byRepo": { "api": { "executable": "just", "args": ["measure"] } }
             }),
-        );
-        let run_out = |stdout: &str| {
-            let cmd = StubCmd {
-                reply: Ok(StdCommandOutput {
-                    exit_code: 0,
-                    stdout: stdout.to_owned(),
-                    stderr: String::new(),
-                }),
-            };
-            let ctx = ObserverContext {
-                http: None,
-                command: Some(&cmd),
-                secrets: None,
-                default_cwd: None,
-            };
-            run_observer(&obs, "health.no-regression", &args, &ctx)
-        };
-        assert_eq!(run_out("{\"ok\":true}\n"), Ok(Some(true)));
-        assert_eq!(run_out("{\"ok\":false}\n"), Ok(Some(false)));
-        assert_eq!(run_out("{\"ok\":null}\n"), Ok(None));
+        )
+    }
 
+    #[test]
+    fn command_observer_true_false_null_and_evidence() {
+        let args = data_map(&json!({ "repo": "api", "head": "abc1234" }));
+        let obs = command_obs();
+        let plain_ok = run_command_stdout(&obs, &args, "{\"ok\":true}\n").unwrap();
+        assert_eq!(plain_ok.ok, Some(true));
+        assert_eq!(plain_ok.evidence, None);
+        let with_ev = run_command_stdout(
+            &obs,
+            &args,
+            "{\"ok\":true,\"evidence\":{\"durationMs\":250,\"readings\":{\"lint-warnings\":0,\"build-ms\":1840.5}}}\n",
+        )
+        .unwrap();
+        assert_eq!(with_ev.ok, Some(true));
+        let cmd_ev = with_ev.evidence.expect("command evidence");
+        assert_eq!(cmd_ev.duration_ms.map(JsonInteger::as_i64), Some(250));
+        assert_eq!(cmd_ev.readings.len(), 2);
+        assert_eq!(
+            run_command_stdout(&obs, &args, "{\"ok\":false}\n")
+                .unwrap()
+                .ok,
+            Some(false)
+        );
+        assert_eq!(
+            run_command_stdout(&obs, &args, "{\"ok\":null}\n")
+                .unwrap()
+                .ok,
+            None
+        );
+        assert_eq!(
+            run_command_stdout(&obs, &args, "{\"ok\":true,\"evidence\":{\"status\":999}}\n")
+                .unwrap_err()
+                .code(),
+            "INVALID_OBSERVER_RESPONSE"
+        );
+    }
+
+    #[test]
+    fn command_observer_refused_grant() {
+        let args = data_map(&json!({ "repo": "api", "head": "abc1234" }));
+        let obs = command_obs();
         let cmd_denied = StubCmd {
             reply: Err(EffectExecError::NotGranted {
                 detail: String::from("command not granted"),

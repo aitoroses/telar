@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use assert_cmd::Command;
+    use rusqlite::Connection;
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -128,7 +129,7 @@ mod tests {
         let granted = h.config_dir.join("granted-check.sh");
         write_exec(
             &granted,
-            "#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":true}\\n'\n",
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":true,\"evidence\":{\"durationMs\":120,\"readings\":{\"lint-warnings\":0,\"test-duration\":1420}}}\\n'\n",
         );
         let denied = h.config_dir.join("denied-check.sh");
         write_exec(
@@ -197,6 +198,21 @@ mod tests {
         assert!(
             !h.fallback_marker.exists(),
             "check with observe must never be sent to checks.command"
+        );
+        h.telar().arg("replay").assert().code(0);
+        let conn = Connection::open(h.xdg_data.join("telar/obs-host/trail.sqlite")).unwrap();
+        let payload_raw: String = conn
+            .query_row(
+                "SELECT payload FROM facts WHERE kind = 'check-observed' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let payload: Value = serde_json::from_str(&payload_raw).unwrap();
+        assert_eq!(payload["evidence"]["durationMs"], json!(120));
+        assert_eq!(
+            payload["evidence"]["readings"]["test-duration"],
+            json!(1420)
         );
     }
 

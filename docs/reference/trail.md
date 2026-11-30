@@ -57,7 +57,7 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 | `case-data-recorded` | case | `case_id`, `field`, `mode` (`set` or `append`), `value` |
 | `bound-limit-reached` | case | `case_id`, `bound` (`inline` or `shared`), `step`, `limit`, `owner_role` |
 | `bound-resolved` | case | `case_id`, `bound`, `step`, `resolution` (`hold` or `abort`), `note` |
-| `check-observed` | case | `case_id`, `check`, `args`, `ok`. Optional: `hint`, `method` (`{ kind: "computed", evaluator }`) |
+| `check-observed` | case | `case_id`, `check`, `args`, `ok`. Optional: `hint`, `evidence` (`{ refs?, status?, durationMs?, readings? }`), `method` (`{ kind: "computed", evaluator }`) |
 | `step-taken` | case | `case_id`, `step`, `from`, `to`, `visit` |
 | `case-closed` | case | `case_id`, `state` |
 | `case-cancelled` | case | `case_id`, `reason` |
@@ -74,6 +74,19 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 ## Seat labels
 
 A `seat-bound` fact may carry an opaque `labels` map of string keys and string values. `telar-core` stores and validates the map without interpreting its keys.
+
+## Observer evidence and readings
+
+A `check-observed` fact may carry an optional `evidence` object recorded by a declared observer (see [Observers](observers.md)):
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `refs` | `Array<{ kind, id?, url? }>` | External references backing the observation (such as GitHub check-run `id` and `url`, or checked `http` `url`) |
+| `status` | integer (`100..=599`) | Observed HTTP status code |
+| `durationMs` | integer (`>= 0`) | Observed duration in milliseconds (for example CI wall-clock duration) |
+| `readings` | `Record<string, number>` | Named exact JSON numbers; unknown values are absent, never `0` |
+
+The shared readings vocabulary across `check-observed` evidence and runner work records uses `tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`, and installation-defined measure names. `telar-core` validates that reading keys are non-empty strings and values are exact JSON numbers without interpreting key names.
 
 ## Versioning
 

@@ -1,11 +1,13 @@
 mod acks;
 mod actions;
 mod codec;
+mod evidence;
 mod extension;
 mod memory;
 mod method;
 
 pub use self::acks::MissActionKind;
+pub use self::evidence::{CheckEvidence, EvidenceRef};
 pub use self::extension::{
     ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, InputDigest, StepIndex,
 };
@@ -16,6 +18,7 @@ use self::actions::{parse_action_fact, write_action_fields};
 use self::codec::{
     encode_open_origin, parse_bound_resolution, parse_open_origin, parse_t5a_fact, write_t5a_fields,
 };
+use self::evidence::{parse_evidence_field, write_evidence};
 use self::extension::{parse_extension_observed, write_extension_observed};
 pub use self::memory::MemoryTrailStore;
 pub use self::method::CheckMethod;
@@ -576,6 +579,7 @@ pub enum Fact {
         args: DataMap,
         ok: bool,
         hint: Option<String>,
+        evidence: Option<CheckEvidence>,
         method: CheckMethod,
     },
     StepTaken {
@@ -728,7 +732,11 @@ impl Fact {
     pub fn to_payload_exact(&self) -> ExactJson {
         let mut map = BTreeMap::new();
         self.write_payload_fields(&mut map);
-        if let Self::CheckObserved { method, .. } = self {
+        if let Self::CheckObserved {
+            method, evidence, ..
+        } = self
+        {
+            write_evidence(&mut map, evidence.as_ref());
             write_method(&mut map, method);
         }
         ExactJson::Object(map)
@@ -1193,7 +1201,9 @@ fn parse_check_observed(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, Trail
     const KIND: &str = "check-observed";
     check_allowed_fields(
         obj,
-        &["case_id", "check", "args", "ok", "hint", "method"],
+        &[
+            "case_id", "check", "args", "ok", "hint", "evidence", "method",
+        ],
         KIND,
     )?;
     let case_id = CaseId::new(req_str(obj, "case_id", KIND)?)
@@ -1210,12 +1220,14 @@ fn parse_check_observed(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, Trail
         Some(ExactJson::String(s)) => Some(s.clone()),
         Some(_) => return Err(malformed(KIND, "hint must be string or null")),
     };
+    let evidence = parse_evidence_field(obj)?;
     Ok(Fact::CheckObserved {
         case_id,
         check,
         args,
         ok,
         hint,
+        evidence,
         method: parse_method(obj)?,
     })
 }

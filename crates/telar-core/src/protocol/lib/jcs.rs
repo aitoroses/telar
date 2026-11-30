@@ -158,6 +158,11 @@ impl JsonNumber {
     }
 
     #[must_use]
+    pub fn to_exact_json(&self) -> ExactJson {
+        ExactJson::Number(self.clone())
+    }
+
+    #[must_use]
     pub fn to_serde_number(&self) -> Number {
         if let Ok(u) = self.raw.parse::<u64>() {
             return Number::from(u);

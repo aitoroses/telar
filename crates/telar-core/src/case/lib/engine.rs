@@ -33,9 +33,9 @@ use crate::seat::{
     ValidatedSeatBinding,
 };
 use crate::trail::{
-    BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint, Fact,
-    InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, Seq, StepIndex,
-    StoreError, TrailStore,
+    BatchId, CheckEvidence, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation,
+    ExtensionPoint, Fact, InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, Seq,
+    StepIndex, StoreError, TrailStore,
 };
 use crate::world::{
     CheckEvaluator, Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs,
@@ -1051,6 +1051,25 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         outcome: CheckOutcome,
         hint: Option<&str>,
     ) -> Result<Vec<Entry>, EngineError> {
+        self.observe_check_inner((check, args), outcome, (hint, None))
+    }
+
+    pub fn observe_check_with_evidence(
+        &mut self,
+        check: &CheckId,
+        args: &DataMap,
+        outcome: CheckOutcome,
+        evidence: Option<&CheckEvidence>,
+    ) -> Result<Vec<Entry>, EngineError> {
+        self.observe_check_inner((check, args), outcome, (None, evidence))
+    }
+
+    fn observe_check_inner(
+        &mut self,
+        (check, args): (&CheckId, &DataMap),
+        outcome: CheckOutcome,
+        (hint, evidence): (Option<&str>, Option<&CheckEvidence>),
+    ) -> Result<Vec<Entry>, EngineError> {
         let seams = (&self.cases, &self.validators);
         let world = (self.reducer.artifacts(), self.reducer.table());
         let recipients = check_recipients(seams, world, (check, args))?;
@@ -1063,6 +1082,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             args,
             ok: outcome.is_ok(),
             hint,
+            evidence: evidence.filter(|ev| !ev.is_empty()),
         };
         self.stager()
             .stage_world_check(&mut staged, recipients, &observed)?;
@@ -1277,6 +1297,7 @@ pub(super) struct WorldCheck<'a> {
     pub(super) args: &'a DataMap,
     pub(super) ok: bool,
     pub(super) hint: Option<&'a str>,
+    pub(super) evidence: Option<&'a CheckEvidence>,
 }
 
 fn validate_observed_check(
@@ -1595,6 +1616,7 @@ impl<'a> Stager<'a> {
                 args: observed.args.clone(),
                 ok: observed.ok,
                 hint: observed.hint.map(ToOwned::to_owned),
+                evidence: observed.evidence.cloned(),
                 method: CheckMethod::Observed,
             };
             self.stage(staged, "world-event:check", fact)

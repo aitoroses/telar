@@ -1,16 +1,23 @@
 use super::{
-    ObserverContext, ObserverError, opt_str, parse_scheme, req_str, resolve_optional_secret,
-    select_table_entry,
+    ObserverAnswer, ObserverContext, ObserverError, opt_str, parse_scheme, req_str,
+    resolve_optional_secret, select_table_entry,
 };
-use crate::effects::{CheckState, GithubApiTarget, GithubEffectError, github_check_runs};
-use std::collections::BTreeMap;
-use telar_core::protocol::{DataMap, ExactJson};
+use crate::effects::{
+    CheckState, GithubApiTarget, GithubCheckRunDetail, GithubEffectError,
+    github_check_runs_detailed,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use telar_core::case::CheckOutcome;
+use telar_core::protocol::{DataMap, ExactJson, JsonInteger, NonEmptyString};
+use telar_core::trail::{CheckEvidence, EvidenceRef};
+
+type SeenRefKey = (Option<String>, Option<String>);
 
 pub(super) fn observe(
     params: &DataMap,
     check_args: &DataMap,
     ctx: &ObserverContext<'_>,
-) -> Result<Option<bool>, ObserverError> {
+) -> Result<ObserverAnswer, ObserverError> {
     let http = ctx.http.ok_or_else(|| ObserverError::Transport {
         code: "NETWORK_UNAVAILABLE",
         detail: String::from("github-checks observer requires an HTTP executor"),
@@ -39,8 +46,62 @@ pub(super) fn observe(
         token: resolve_optional_secret(entry, params, ctx.secrets)?,
     };
     let repo_slug = format!("{owner}/{name}");
-    let checks = github_check_runs(http, &target, &repo_slug, head).map_err(map_github_err)?;
-    Ok(evaluate_required(&required, &checks))
+    let report =
+        github_check_runs_detailed(http, &target, &repo_slug, head).map_err(map_github_err)?;
+    let Some(ok) = evaluate_required(&required, &report.states) else {
+        return Ok(ObserverAnswer::pending());
+    };
+    let outcome = if ok {
+        CheckOutcome::Passed
+    } else {
+        CheckOutcome::Failed
+    };
+    let evidence = build_evidence(&required, &report.runs);
+    Ok(ObserverAnswer::decided(outcome, evidence))
+}
+
+fn build_evidence(required: &[String], runs: &[GithubCheckRunDetail]) -> CheckEvidence {
+    let wanted: BTreeSet<&str> = required.iter().map(String::as_str).collect();
+    let mut evidence = CheckEvidence::default();
+    let mut seen_refs = BTreeSet::new();
+    let mut min_start: Option<i64> = None;
+    let mut max_end: Option<i64> = None;
+    for run in runs.iter().filter(|r| wanted.contains(r.name.as_str())) {
+        push_run_ref(&mut evidence.refs, &mut seen_refs, run);
+        if let (Some(start), Some(end)) = (run.started_at_ms, run.completed_at_ms)
+            && end >= start
+        {
+            min_start = Some(min_start.map_or(start, |cur| cur.min(start)));
+            max_end = Some(max_end.map_or(end, |cur| cur.max(end)));
+        }
+    }
+    if let (Some(start), Some(end)) = (min_start, max_end)
+        && let Some(span) = end.checked_sub(start)
+        && let Ok(u) = u64::try_from(span)
+    {
+        evidence.duration_ms = JsonInteger::from_u64(u);
+    }
+    evidence
+}
+
+fn push_run_ref(
+    out: &mut Vec<EvidenceRef>,
+    seen: &mut BTreeSet<SeenRefKey>,
+    run: &GithubCheckRunDetail,
+) {
+    let Ok(kind) = NonEmptyString::new("check-run") else {
+        return;
+    };
+    let id_raw = run.run_id.as_deref().unwrap_or(&run.name);
+    let id = NonEmptyString::new(id_raw).ok();
+    let url = run.url.as_deref().and_then(|u| NonEmptyString::new(u).ok());
+    let key = (
+        id.as_ref().map(|s| s.as_str().to_owned()),
+        url.as_ref().map(|u| u.as_str().to_owned()),
+    );
+    if seen.insert(key) {
+        out.push(EvidenceRef::new(kind, id, url));
+    }
 }
 
 fn parse_required(entry: &DataMap) -> Result<Vec<String>, ObserverError> {
