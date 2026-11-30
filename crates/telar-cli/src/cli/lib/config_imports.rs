@@ -1,3 +1,4 @@
+use super::sdk::is_sdk_specifier;
 use oxc::allocator::Allocator;
 use oxc::ast::ast::{
     Declaration, ImportDeclaration, ImportDeclarationSpecifier, ModuleExportName, Statement,
@@ -93,7 +94,7 @@ fn source_str(literal: &StringLiteral<'_>) -> Result<String, String> {
 }
 
 fn resolve_specifier(base: &str, specifier: &str) -> Result<String, String> {
-    if specifier.starts_with("github:") {
+    if specifier.starts_with("github:") || is_sdk_specifier(specifier) {
         return Ok(specifier.to_owned());
     }
     if !specifier.starts_with("./") && !specifier.starts_with("../") {

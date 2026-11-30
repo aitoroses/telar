@@ -5,6 +5,10 @@ use super::installation::{
 use super::js_transport::JsTransport;
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::GitHubRelease;
+use super::sdk::{
+    PathMapping, add_sdk_types, is_sdk_module_key, is_sdk_specifier, materialize_sdk_types,
+    sdk_js_modules,
+};
 use super::typescript::{TS_CONFIG, check_types, strip_types};
 use super::{Streams, default_evaluators, default_validators, grant_for_path, normalize_lexical};
 use core::str;
@@ -109,11 +113,18 @@ fn init(source: &str) -> Result<(), String> {
     let config = format!(
         "import {{ {exported} as installation }} from {specifier};\n\nexport default installation.config({{ name: \"{exported}\" }});\n"
     );
-    let ts_config = if let Some(release) = GitHubRelease::parse(source)? {
+    let mut path_mappings = materialize_sdk_types()?;
+    if let Some(release) = GitHubRelease::parse(source)? {
         let (_, decl_path) = release.declarations()?;
-        add_types_paths(&[(source.to_owned(), decl_path.display().to_string())])?
-    } else {
+        path_mappings.push(PathMapping {
+            specifier: source.to_owned(),
+            target: decl_path.display().to_string(),
+        });
+    }
+    let ts_config = if path_mappings.is_empty() {
         TS_CONFIG.to_owned()
+    } else {
+        add_types_paths(&path_mappings)?
     };
     write_if_same(&files, TS_CONFIG_PATH, &ts_config)?;
     write_if_same(&files, LOCK, &lock)?;
@@ -163,6 +174,9 @@ fn collect_modules(config: &str) -> Result<BTreeMap<String, CollectedModule>, St
         queue.push_back(item);
     }
     while let Some(item) = queue.pop_front() {
+        if is_sdk_specifier(&item.source) {
+            continue;
+        }
         if let Some(existing) = modules.get_mut(&item.source) {
             existing.runtime |= item.runtime;
             continue;
@@ -203,6 +217,7 @@ fn evaluate_for_check(
         path: CONFIG.to_owned(),
         source: compiled,
     }];
+    sources.extend_from_slice(sdk_js_modules()?);
     for (source, module) in collected {
         if !module.runtime {
             continue;
@@ -221,9 +236,14 @@ fn evaluate_for_check(
     .map_err(|err| format!("CONFIG_EVALUATION: {err}"))?;
     let config: Value =
         serde_json::from_str(&evaluated.value.to_json_string()).map_err(|err| err.to_string())?;
+    let loaded_imports = evaluated
+        .loaded_imports
+        .into_iter()
+        .filter(|source| !is_sdk_module_key(source))
+        .collect();
     Ok(EvaluatedCheck {
         config,
-        loaded_imports: evaluated.loaded_imports,
+        loaded_imports,
     })
 }
 
@@ -282,21 +302,21 @@ fn check_config_types(
 ) -> Result<(), String> {
     let mut files = vec![(String::from("/team/telar.config.ts"), text.to_owned())];
     let mut path_mappings = Vec::new();
+    add_sdk_types(&mut files, &mut path_mappings);
     for (source, module) in collected {
         if let Some(release) = GitHubRelease::parse(source)? {
             let (types, _) = release.declarations()?;
             let decl_path = format!("/team/.telar-types/{}.d.mts", sha256_hex(source));
             files.push((decl_path.clone(), types));
-            path_mappings.push((source.clone(), decl_path));
+            path_mappings.push(PathMapping {
+                specifier: source.clone(),
+                target: decl_path,
+            });
         } else {
             add_local_types(&mut files, source, &module.text)?;
         }
     }
-    let ts_config = if path_mappings.is_empty() {
-        TS_CONFIG.to_owned()
-    } else {
-        add_types_paths(&path_mappings)?
-    };
+    let ts_config = add_types_paths(&path_mappings)?;
     check_types(files, ts_config)
 }
 
@@ -306,15 +326,15 @@ fn virtual_path(path: &str) -> String {
         .to_string()
 }
 
-fn add_types_paths(mappings: &[(String, String)]) -> Result<String, String> {
+fn add_types_paths(mappings: &[PathMapping]) -> Result<String, String> {
     let mut options: Value = serde_json::from_str(TS_CONFIG).map_err(|err| err.to_string())?;
     let compiler = options
         .get_mut("compilerOptions")
         .and_then(Value::as_object_mut)
         .ok_or_else(|| String::from("missing compiler options"))?;
     let mut paths = Map::new();
-    for (source, target) in mappings {
-        paths.insert(source.clone(), json!([target]));
+    for mapping in mappings {
+        paths.insert(mapping.specifier.clone(), json!([mapping.target]));
     }
     compiler.insert(String::from("paths"), Value::Object(paths));
     serde_json::to_string_pretty(&options).map_err(|err| err.to_string())

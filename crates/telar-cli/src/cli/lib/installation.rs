@@ -4,6 +4,7 @@ use super::js_transport::{JsFactory, JsTransport};
 use super::lock_schema::validate_lock_document;
 use super::refusal::cli_refusal;
 use super::release::GitHubRelease;
+use super::sdk::{is_sdk_module_key, is_sdk_specifier, sdk_js_modules};
 use super::typescript::strip_types;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
@@ -101,6 +102,7 @@ pub(super) fn evaluate_locked_config() -> Result<EvaluatedConfig, Refusal> {
         path: CONFIG.to_owned(),
         source: compiled,
     }];
+    sources.extend_from_slice(sdk_js_modules().map_err(installation_error)?);
     let locked_keys: BTreeSet<String> = loaded.iter().map(|m| m.source.clone()).collect();
     for module in loaded {
         sources.push(ModuleSource {
@@ -114,7 +116,7 @@ pub(super) fn evaluate_locked_config() -> Result<EvaluatedConfig, Refusal> {
     })
     .map_err(|err| installation_error(format!("INVALID_CONFIG: {CONFIG}: {err}")))?;
     for imported in &evaluated.loaded_imports {
-        if !locked_keys.contains(imported) {
+        if !is_sdk_module_key(imported) && !locked_keys.contains(imported) {
             return Err(invalid_lock(format!(
                 "{LOCK} must pin {imported:?} exactly once"
             )));
@@ -154,7 +156,7 @@ fn enqueue_runtime_imports(
 ) -> Result<(), Refusal> {
     let imports = parse_imports(path, text).map_err(installation_error)?;
     for item in imports {
-        if item.runtime && seen.insert(item.source.clone()) {
+        if item.runtime && !is_sdk_specifier(&item.source) && seen.insert(item.source.clone()) {
             queue.push_back(item.source);
         }
     }
