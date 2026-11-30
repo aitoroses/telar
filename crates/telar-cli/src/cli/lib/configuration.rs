@@ -1,4 +1,4 @@
-use super::config_imports::{ImportRef, exports_declare, parse_imports};
+use super::config_imports::{ImportRef, exports_declare, exports_value, parse_imports};
 use super::installation::{
     CONFIG, LOCK, candidate_lock, plugin_factory, prepare_module, read_module, verify_source,
 };
@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
 use std::path::Path;
+use telar_core::case::Refusal;
 use telar_core::protocol::{
     InstallationSpec, Namespace, StoredInstallationSpec, parse_exact_json, sha256_hex,
 };
@@ -24,7 +25,7 @@ use telar_js::{Limits, ModuleSource, VerifiedModule, eval_config_module};
 use telar_powers::files::{FilesError, FilesPower};
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_scenario::loader::load_scenario_from_str;
-use telar_scenario::plugin::{PluginSet, PluginTransport, StdioFrame};
+use telar_scenario::plugin::{DeclaredPlugin, PluginSet, PluginTransport, StdioFrame};
 use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
 
 const TS_CONFIG_PATH: &str = "tsconfig.json";
@@ -33,6 +34,17 @@ pub(super) struct CheckedInstallation {
     pub name: Namespace,
     pub spec: InstallationSpec,
     pub scenario_count: usize,
+}
+
+enum ConfigFailure {
+    Failed(String),
+    Refused(Refusal),
+}
+
+impl From<String> for ConfigFailure {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
 }
 
 struct CollectedModule {
@@ -55,7 +67,8 @@ pub(super) fn cmd_init(
             writeln!(streams.out, "INITIALIZED {CONFIG}")?;
             Ok(ExitCode::SUCCESS)
         }
-        Err(error) => refuse(
+        Err(ConfigFailure::Refused(refusal)) => refused(streams.err, &refusal),
+        Err(ConfigFailure::Failed(error)) => refuse(
             streams.err,
             "INIT_FAILED",
             &error,
@@ -78,7 +91,8 @@ pub(super) fn cmd_check_config(
             )?;
             Ok(ExitCode::SUCCESS)
         }
-        Err(error) => refuse(
+        Err(ConfigFailure::Refused(refusal)) => refused(streams.err, &refusal),
+        Err(ConfigFailure::Failed(error)) => refuse(
             streams.err,
             "CHECK_FAILED",
             &error,
@@ -93,21 +107,41 @@ pub(super) fn refuse(
     message: &str,
     fix: &'static str,
 ) -> io::Result<ExitCode> {
-    writeln!(err, "{}", render_refusal(&cli_refusal(code, message, fix)))?;
+    refused(err, &cli_refusal(code, message, fix))
+}
+
+fn refused(err: &mut impl Write, refusal: &Refusal) -> io::Result<ExitCode> {
+    writeln!(err, "{}", render_refusal(refusal))?;
     Ok(ExitCode::from(1))
 }
 
-fn init(source: &str) -> Result<(), String> {
+fn require_named_export(source: &str, text: &str, name: &str) -> Result<(), ConfigFailure> {
+    if exports_value(text, name) {
+        return Ok(());
+    }
+    let quoted = serde_json::to_string(name).map_err(|err| err.to_string())?;
+    Err(ConfigFailure::Refused(cli_refusal(
+        "INSTALLATION_EXPORT_MISSING",
+        format!("{source} declares installation {quoted} but exports nothing under that name"),
+        format!(
+            "Export the installation under its own name: export {{ installation as {quoted} }};"
+        ),
+    )))
+}
+
+fn init(source: &str) -> Result<(), ConfigFailure> {
     let (files, path) = grant_for_path(CONFIG)?;
     match files.read_to_string(&path) {
         Err(FilesError::NotFound { .. }) => {}
-        Ok(_) => return Err(format!("{CONFIG} already exists")),
-        Err(err) => return Err(err.to_string()),
+        Ok(_) => return Err(format!("{CONFIG} already exists").into()),
+        Err(err) => return Err(err.to_string().into()),
     }
     let bytes = read_module(source)?;
     let module = prepare_module(source, verify_source(source, &bytes)?)?;
     let lock = candidate_lock([(source, bytes.as_slice())])?;
     let (namespace, _) = plugin_factory(source, module)?;
+    let text = str::from_utf8(&bytes).map_err(|err| format!("{source}: {err}"))?;
+    require_named_export(source, text, namespace.as_str())?;
     let name = serde_json::to_string(namespace.as_str()).map_err(|err| err.to_string())?;
     let specifier = serde_json::to_string(source).map_err(|err| err.to_string())?;
     let config = format!(
@@ -128,7 +162,7 @@ fn init(source: &str) -> Result<(), String> {
     };
     write_if_same(&files, TS_CONFIG_PATH, &ts_config)?;
     write_if_same(&files, LOCK, &lock)?;
-    write_if_same(&files, &path, &config)
+    Ok(write_if_same(&files, &path, &config)?)
 }
 
 fn write_if_same(files: &FilesPower, path: &str, text: &str) -> Result<(), String> {
@@ -142,7 +176,7 @@ fn write_if_same(files: &FilesPower, path: &str, text: &str) -> Result<(), Strin
     }
 }
 
-pub(super) fn check_config() -> Result<CheckedInstallation, String> {
+fn check_config() -> Result<CheckedInstallation, ConfigFailure> {
     let (files, path) = grant_for_path(CONFIG)?;
     let text = files
         .read_to_string(&path)
@@ -159,7 +193,10 @@ pub(super) fn check_config() -> Result<CheckedInstallation, String> {
     }
     let lock = candidate_lock(lock_entries)?;
     let (source, module) = select_installation(&evaluated.loaded_imports, &collected)?;
-    let checked = verify_installation(&source, module, &evaluated.config)?;
+    let text = collected
+        .get(&source)
+        .map_or("", |collected_module| collected_module.text.as_str());
+    let checked = verify_installation(&source, text, module, &evaluated.config)?;
     files
         .replace_string(LOCK, &lock)
         .map_err(|err| err.to_string())?;
@@ -277,12 +314,16 @@ fn select_installation(
 
 fn verify_installation(
     source: &str,
+    text: &str,
     module: VerifiedModule,
     config: &Value,
-) -> Result<CheckedInstallation, String> {
+) -> Result<CheckedInstallation, ConfigFailure> {
     let name = config_name(config)?;
     let mut transport =
         JsTransport::open(&module, CallDeadline::default_call()).map_err(|err| err.to_string())?;
+    let declared = DeclaredPlugin::installation_namespace(transport.declaration())
+        .map_err(|err| format!("INSTALLATION_PLUGIN: {source}: {err}"))?;
+    require_named_export(source, text, declared.as_str())?;
     admit_configuration(&mut transport, config)?;
     let raw_spec = installation_call(&mut transport, "install:spec", config)?;
     let spec = admit_spec(&raw_spec)?;

@@ -39,12 +39,20 @@ pub(super) fn parse_imports(path: &str, text: &str) -> Result<Vec<ImportRef>, St
 }
 
 pub(super) fn exports_declare(text: &str) -> bool {
+    exports_value(text, "declare")
+}
+
+pub(super) fn exports_value(text: &str, name: &str) -> bool {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, text, SourceType::ts().with_module(true)).parse();
     if !parsed.diagnostics.is_empty() {
         return false;
     }
-    parsed.program.body.iter().any(statement_exports_declare)
+    parsed
+        .program
+        .body
+        .iter()
+        .any(|statement| statement_exports(statement, name))
 }
 
 fn statement_import(statement: &Statement<'_>) -> Result<Option<RawImport>, String> {
@@ -114,20 +122,20 @@ fn resolve_specifier(base: &str, specifier: &str) -> Result<String, String> {
     }
 }
 
-fn statement_exports_declare(statement: &Statement<'_>) -> bool {
+fn statement_exports(statement: &Statement<'_>, name: &str) -> bool {
     if let Statement::ExportDeclaration(export) = statement {
-        return !export.export_kind().is_type() && declaration_binds_declare(&export.declaration);
+        return !export.export_kind().is_type() && declaration_binds(&export.declaration, name);
     }
     if let Statement::ExportNamedDeclaration(export) = statement {
         return !export.export_kind.is_type()
             && export.specifiers.iter().any(|spec| {
-                !spec.export_kind.is_type() && export_name(&spec.exported) == Some("declare")
+                !spec.export_kind.is_type() && export_name(&spec.exported) == Some(name)
             });
     }
     if let Statement::ExportFromDeclaration(export) = statement {
         return !export.export_kind.is_type()
             && export.specifiers.iter().any(|spec| {
-                !spec.export_kind.is_type() && export_name(&spec.exported) == Some("declare")
+                !spec.export_kind.is_type() && export_name(&spec.exported) == Some(name)
             });
     }
     false
@@ -141,18 +149,16 @@ fn export_name<'a>(name: &'a ModuleExportName<'a>) -> Option<&'a str> {
     }
 }
 
-fn declaration_binds_declare(decl: &Declaration<'_>) -> bool {
+fn declaration_binds(decl: &Declaration<'_>, name: &str) -> bool {
     match decl {
         Declaration::VariableDeclaration(vars) => vars
             .declarations
             .iter()
-            .any(|d| binding_pattern_binds_declare(&d.id)),
+            .any(|d| binding_pattern_binds(&d.id, name)),
         Declaration::FunctionDeclaration(func) => {
-            func.id.as_ref().is_some_and(|id| id.name == "declare")
+            func.id.as_ref().is_some_and(|id| id.name == name)
         }
-        Declaration::ClassDeclaration(class) => {
-            class.id.as_ref().is_some_and(|id| id.name == "declare")
-        }
+        Declaration::ClassDeclaration(class) => class.id.as_ref().is_some_and(|id| id.name == name),
         Declaration::TSTypeAliasDeclaration(_)
         | Declaration::TSInterfaceDeclaration(_)
         | Declaration::TSEnumDeclaration(_)
@@ -163,28 +169,28 @@ fn declaration_binds_declare(decl: &Declaration<'_>) -> bool {
     }
 }
 
-fn binding_pattern_binds_declare(pattern: &BindingPattern<'_>) -> bool {
+fn binding_pattern_binds(pattern: &BindingPattern<'_>, name: &str) -> bool {
     match pattern {
-        BindingPattern::BindingIdentifier(id) => id.name == "declare",
+        BindingPattern::BindingIdentifier(id) => id.name == name,
         BindingPattern::ObjectPattern(obj) => {
             obj.properties
                 .iter()
-                .any(|prop| binding_pattern_binds_declare(&prop.value))
+                .any(|prop| binding_pattern_binds(&prop.value, name))
                 || obj
                     .rest
                     .as_ref()
-                    .is_some_and(|rest| binding_pattern_binds_declare(&rest.argument))
+                    .is_some_and(|rest| binding_pattern_binds(&rest.argument, name))
         }
         BindingPattern::ArrayPattern(arr) => {
             arr.elements
                 .iter()
                 .flatten()
-                .any(binding_pattern_binds_declare)
+                .any(|element| binding_pattern_binds(element, name))
                 || arr
                     .rest
                     .as_ref()
-                    .is_some_and(|rest| binding_pattern_binds_declare(&rest.argument))
+                    .is_some_and(|rest| binding_pattern_binds(&rest.argument, name))
         }
-        BindingPattern::AssignmentPattern(assign) => binding_pattern_binds_declare(&assign.left),
+        BindingPattern::AssignmentPattern(assign) => binding_pattern_binds(&assign.left, name),
     }
 }
