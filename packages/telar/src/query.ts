@@ -9,7 +9,7 @@ export type QueryRowResult<Row> =
   | { readonly value: Row; readonly issues?: undefined }
   | { readonly issues: readonly QueryRowIssue[] };
 
-/** A Standard Schema (v1) for one row. An Effect schema becomes one through `Schema.toStandardSchemaV1`. */
+/** A Standard Schema (v1) for one row or one argument. An Effect schema becomes one through `Schema.toStandardSchemaV1`. */
 export interface QueryRowSchema<Row> {
   readonly "~standard": {
     readonly version: 1;
@@ -18,11 +18,36 @@ export interface QueryRowSchema<Row> {
   };
 }
 
-export interface Query<Row = unknown> {
+/** A value SQLite binds to a named parameter. */
+export type QueryParam = string | number | null;
+
+/** One argument: its schema decodes the string a caller gives into the value the SQL binds as `:<name>`. */
+export interface QueryArg<Out extends QueryParam = QueryParam> {
+  readonly schema: QueryRowSchema<Out>;
+  readonly description?: string;
+}
+
+export type QueryArgs = Readonly<Record<string, QueryArg>>;
+
+export type NoQueryArgs = Readonly<Record<string, never>>;
+
+/** What a caller passes: one string per declared argument. */
+export type QueryArgInput<A extends QueryArgs> = { readonly [K in keyof A]: string };
+
+export interface Query<Row = unknown, A extends QueryArgs = QueryArgs> {
   readonly name: string;
+  readonly args: A;
   readonly sql: string;
   readonly row: QueryRowSchema<Row>;
 }
+
+export type QueryBinding =
+  | {
+      readonly ok: true;
+      readonly sql: string;
+      readonly params: Readonly<Record<string, QueryParam>>;
+    }
+  | { readonly ok: false; readonly issues: readonly QueryRowIssue[] };
 
 export class QueryError extends Error {
   override readonly name: string = "QueryError";
@@ -35,9 +60,22 @@ export class QueryError extends Error {
 }
 
 const QUERY_NAME = /^[a-z][a-z0-9-]*$/;
+const ARG_NAME = /^[a-z][a-zA-Z0-9]*$/;
 const RESERVED_STD_QUERIES = new Set(["cases", "case-story"]);
 
-export function defineQuery<Row>(query: Query<Row>): Query<Row> {
+interface QueryDeclaration<Row> {
+  readonly name: string;
+  readonly sql: string;
+  readonly row: QueryRowSchema<Row>;
+}
+
+export function defineQuery<Row>(query: QueryDeclaration<Row>): Query<Row, NoQueryArgs>;
+export function defineQuery<Row, A extends QueryArgs>(
+  query: QueryDeclaration<Row> & { readonly args: A },
+): Query<Row, A>;
+export function defineQuery(
+  query: QueryDeclaration<unknown> & { readonly args?: QueryArgs },
+): Query {
   if (!QUERY_NAME.test(query.name)) {
     throw new QueryError(
       "INVALID_QUERY",
@@ -50,14 +88,82 @@ export function defineQuery<Row>(query: Query<Row>): Query<Row> {
       `query name ${JSON.stringify(query.name)} is reserved for a built-in telar std query`,
     );
   }
+  const args = query.args ?? {};
+  for (const arg of Object.keys(args)) {
+    if (!ARG_NAME.test(arg)) {
+      throw new QueryError(
+        "INVALID_QUERY",
+        `query ${query.name} argument ${JSON.stringify(arg)} must match ${String(ARG_NAME)}`,
+      );
+    }
+  }
   const sql = query.sql.trim();
   if (sql.length === 0) {
     throw new QueryError("INVALID_QUERY", `query ${query.name} has empty SQL`);
   }
-  return Object.freeze({ name: query.name, sql, row: query.row });
+  return Object.freeze({ name: query.name, args, sql, row: query.row });
 }
 
-function issueText(issue: QueryRowIssue): string {
+function isQueryParam(value: unknown): value is QueryParam {
+  return (
+    value === null ||
+    typeof value === "string" ||
+    (typeof value === "number" && Number.isFinite(value))
+  );
+}
+
+type ArgResult =
+  | { readonly ok: true; readonly value: QueryParam }
+  | { readonly ok: false; readonly issues: readonly QueryRowIssue[] };
+
+function decodeArg(name: string, arg: QueryArg, raw: unknown): ArgResult {
+  const refuse = (message: string): ArgResult => ({
+    ok: false,
+    issues: [{ message, path: [name] }],
+  });
+  if (typeof raw !== "string") return refuse("is missing");
+  const result = arg.schema["~standard"].validate(raw);
+  if (isPromiseLike(result)) return refuse("must decode synchronously");
+  if (result.issues !== undefined) {
+    const issues = result.issues.map((issue) => ({
+      message: issue.message,
+      path: [name, ...(issue.path ?? [])],
+    }));
+    return { ok: false, issues };
+  }
+  if (!isQueryParam(result.value))
+    return refuse("must decode to a string, a finite number or null");
+  return { ok: true, value: result.value };
+}
+
+/** Decodes a caller's arguments with the query's schemas into the named parameters its SQL binds. */
+export function bindQuery<A extends QueryArgs>(
+  query: Query<unknown, A>,
+  input: QueryArgInput<A>,
+): QueryBinding {
+  const issues: QueryRowIssue[] = Object.keys(input)
+    .filter((key) => !Object.hasOwn(query.args, key))
+    .map((key) => ({ message: `is not an argument of ${query.name}`, path: [key] }));
+  const params: Record<string, QueryParam> = {};
+  for (const [name, arg] of Object.entries(query.args)) {
+    const decoded = decodeArg(name, arg, Reflect.get(input, name));
+    if (decoded.ok) params[name] = decoded.value;
+    else issues.push(...decoded.issues);
+  }
+  return issues.length > 0 ? { ok: false, issues } : { ok: true, sql: query.sql, params };
+}
+
+/** How to call the query from the CLI, with each argument's description. */
+export function queryUsage(query: Query): string {
+  const names = Object.keys(query.args);
+  const call = ["telar show", query.name, ...names.map((name) => `<${name}>`)].join(" ");
+  const described = Object.entries(query.args)
+    .filter(([, arg]) => arg.description !== undefined)
+    .map(([name, arg]) => `<${name}>: ${arg.description ?? ""}`);
+  return described.length > 0 ? `${call} (${described.join("; ")})` : call;
+}
+
+export function issueText(issue: QueryRowIssue): string {
   const path = (issue.path ?? [])
     .map((part) => String(typeof part === "object" ? part.key : part))
     .join(".");

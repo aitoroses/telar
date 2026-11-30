@@ -334,6 +334,13 @@ impl GrantedSqlite {
             .map_err(|err| sqlite_err(&err))
     }
 
+    pub fn parameter_names(&self, sql: &str) -> Result<Vec<Option<String>>, FilesError> {
+        let stmt = self.conn.prepare(sql).map_err(|err| sqlite_err(&err))?;
+        Ok((1..=stmt.parameter_count())
+            .map(|index| stmt.parameter_name(index).map(str::to_owned))
+            .collect())
+    }
+
     pub fn query_rows<T>(
         &self,
         sql: &str,

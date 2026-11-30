@@ -14,7 +14,6 @@ use telar_core::world::Clock;
 use telar_powers::files::FilesError;
 use telar_store::sqlite::SqliteTrailStore;
 
-pub(super) const STD_QUERY_NAMES: [&str; 2] = ["cases", "case-story"];
 pub(super) type QueryFailure = (&'static str, String);
 
 type CaseSpan = (i64, Option<i64>);
