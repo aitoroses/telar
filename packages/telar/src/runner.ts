@@ -1,3 +1,5 @@
+import type { WorldPowers } from "./powers.js";
+
 export type RunnerId = `${string}/runner/${string}/${number}`;
 
 export const CLAUDE_CODE_RUNNER_ID: RunnerId & "telar.std/runner/claude-code/1" =
@@ -74,23 +76,6 @@ export interface RunnerReport {
   readonly work?: readonly RunnerWork[];
 }
 
-export interface RunnerProcessRequest {
-  readonly executable: string;
-  readonly args?: readonly string[];
-  readonly stdin?: string;
-  readonly env?: Readonly<Record<string, string>>;
-}
-
-export interface RunnerProcessResult {
-  readonly exitCode: number;
-  readonly stdout: string;
-  readonly stderr: string;
-}
-
-export interface RunnerPowers {
-  readonly process: (req: RunnerProcessRequest) => RunnerProcessResult;
-}
-
 export interface RunnerWakeInput<Options = Readonly<Record<string, unknown>>> {
   readonly seat: RunnerSeatRef;
   readonly prompt: string;
@@ -114,9 +99,9 @@ export interface DefineRunnerInput<
 > {
   readonly id: Id;
   readonly options: StandardSchema<Options>;
-  readonly wake: (input: RunnerWakeInput<Options>, powers: RunnerPowers) => RunnerReport;
-  readonly poll: (input: RunnerPollInput<Options>, powers: RunnerPowers) => RunnerReport;
-  readonly end: (input: RunnerEndInput<Options>, powers: RunnerPowers) => void;
+  readonly wake: (input: RunnerWakeInput<Options>, powers: WorldPowers) => RunnerReport;
+  readonly poll: (input: RunnerPollInput<Options>, powers: WorldPowers) => RunnerReport;
+  readonly end: (input: RunnerEndInput<Options>, powers: WorldPowers) => void;
 }
 
 export type RunnerPoint = "runner:wake" | "runner:poll" | "runner:end";
@@ -134,7 +119,7 @@ export interface AnyRunner {
   readonly id: RunnerId;
   readonly options: StandardSchema;
   readonly admitOptions: (raw: unknown) => RunnerOptionValidation<unknown>;
-  readonly dispatch: (point: RunnerPoint, args: unknown, powers: RunnerPowers) => unknown;
+  readonly dispatch: (point: RunnerPoint, args: unknown, powers: WorldPowers) => unknown;
 }
 
 export type RunnerIdOf<R> = R extends { readonly id: infer Id extends RunnerId } ? Id : never;
@@ -149,9 +134,9 @@ export interface Runner<
 > extends AnyRunner {
   readonly id: Id;
   readonly options: StandardSchema<Options>;
-  readonly wake: (input: RunnerWakeInput<Options>, powers: RunnerPowers) => RunnerReport;
-  readonly poll: (input: RunnerPollInput<Options>, powers: RunnerPowers) => RunnerReport;
-  readonly end: (input: RunnerEndInput<Options>, powers: RunnerPowers) => void;
+  readonly wake: (input: RunnerWakeInput<Options>, powers: WorldPowers) => RunnerReport;
+  readonly poll: (input: RunnerPollInput<Options>, powers: WorldPowers) => RunnerReport;
+  readonly end: (input: RunnerEndInput<Options>, powers: WorldPowers) => void;
 }
 
 export class RunnerError extends Error {
@@ -200,17 +185,18 @@ function readSeatRef(raw: unknown): RunnerSeatRef {
   };
 }
 
-export function validateRunnerOptions<Options>(
-  runner: Pick<DefineRunnerInput<RunnerId, Options>, "id" | "options">,
+export type StandardValidation<Output> =
+  | { readonly ok: true; readonly value: Output }
+  | { readonly ok: false; readonly issues: readonly RunnerOptionIssue[] }
+  | { readonly ok: "async" };
+
+export function validateStandard<Output>(
+  schema: StandardSchema<Output>,
   raw: unknown,
-): RunnerOptionValidation<Options> {
-  const input = raw === undefined ? {} : raw;
-  const result = runner.options["~standard"].validate(input);
+): StandardValidation<Output> {
+  const result = schema["~standard"].validate(raw);
   if (isPromiseLike(result)) {
-    throw new RunnerError(
-      "INVALID_RUNNER",
-      `runner ${runner.id} options schema must validate synchronously`,
-    );
+    return { ok: "async" };
   }
   if (result.issues !== undefined) {
     return {
@@ -222,6 +208,20 @@ export function validateRunnerOptions<Options>(
     };
   }
   return { ok: true, value: result.value };
+}
+
+export function validateRunnerOptions<Options>(
+  runner: Pick<DefineRunnerInput<RunnerId, Options>, "id" | "options">,
+  raw: unknown,
+): RunnerOptionValidation<Options> {
+  const checked = validateStandard(runner.options, raw === undefined ? {} : raw);
+  if (checked.ok === "async") {
+    throw new RunnerError(
+      "INVALID_RUNNER",
+      `runner ${runner.id} options schema must validate synchronously`,
+    );
+  }
+  return checked;
 }
 
 export function defineRunner<const Id extends RunnerId, Options>(
@@ -243,7 +243,7 @@ export function defineRunner<const Id extends RunnerId, Options>(
   const admitOptions = (raw: unknown): RunnerOptionValidation<Options> =>
     validateRunnerOptions(input, raw);
 
-  const dispatch = (point: RunnerPoint, args: unknown, powers: RunnerPowers): unknown => {
+  const dispatch = (point: RunnerPoint, args: unknown, powers: WorldPowers): unknown => {
     const rawOptions = isRec(args) ? args["options"] : undefined;
     const validated = admitOptions(rawOptions);
     if (!validated.ok) {
@@ -284,37 +284,5 @@ export function defineRunner<const Id extends RunnerId, Options>(
     end: input.end,
     admitOptions,
     dispatch,
-  });
-}
-
-export function hostRunnerPowers(): RunnerPowers {
-  return Object.freeze({
-    process(req: RunnerProcessRequest): RunnerProcessResult {
-      const bridge: unknown = Reflect.get(globalThis, "__telar_process");
-      if (typeof bridge !== "function") {
-        throw new RunnerError(
-          "GRANT_REFUSED",
-          `process power for ${JSON.stringify(req.executable)} is not granted; declare capabilities: ["process"] and grant the executable in roster.grants`,
-        );
-      }
-      const rawReply: unknown = Reflect.apply(bridge, undefined, [JSON.stringify(req)]);
-      if (typeof rawReply !== "string") {
-        throw new RunnerError("RUNNER_ERROR", "host process bridge returned a non-string reply");
-      }
-      const parsed: unknown = JSON.parse(rawReply);
-      if (!isRec(parsed)) {
-        throw new RunnerError("RUNNER_ERROR", "host process bridge returned invalid JSON");
-      }
-      if (parsed["ok"] !== true) {
-        const code = typeof parsed["code"] === "string" ? parsed["code"] : "RUNNER_ERROR";
-        const message =
-          typeof parsed["message"] === "string" ? parsed["message"] : "process call failed";
-        throw new RunnerError(code, message);
-      }
-      const exitCode = typeof parsed["exitCode"] === "number" ? parsed["exitCode"] : 1;
-      const stdout = typeof parsed["stdout"] === "string" ? parsed["stdout"] : "";
-      const stderr = typeof parsed["stderr"] === "string" ? parsed["stderr"] : "";
-      return { exitCode, stdout, stderr };
-    },
   });
 }
