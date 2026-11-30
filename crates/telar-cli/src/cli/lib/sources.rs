@@ -8,101 +8,13 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::iter;
-use telar_core::case::{OpenCaseRequest, Refusal};
-use telar_core::protocol::{
-    DataMap, ExactJson, InstallationSpec, NonEmptyString, ProtocolName, data_map_to_value,
-    parse_exact_json,
-};
-use telar_core::trail::SourceEvent;
-use telar_core::world::Clock;
+use telar_core::case::Refusal;
+use telar_core::protocol::{InstallationSpec, ProtocolName, data_map_to_value, parse_exact_json};
 use telar_powers::process::CallDeadline;
 use telar_scenario::plugin::{PluginTransport, StdioFrame};
-use telar_std::host::format_utc_iso;
-
-const RESERVED_OPENS: [&str; 2] = ["parent", "predecessor"];
+use telar_std::host::{SourceInstance, parse_sources, poll_source};
 
 type DeclaredSources = BTreeMap<String, Vec<String>>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SourceInstance {
-    pub name: String,
-    pub source: String,
-    pub options: DataMap,
-    pub protocol: String,
-    pub data: DataMap,
-}
-
-pub(super) fn parse_sources(raw: Option<&ExactJson>) -> Result<Vec<SourceInstance>, String> {
-    let Some(val) = raw else {
-        return Ok(Vec::new());
-    };
-    let map = val
-        .as_object()
-        .ok_or_else(|| String::from("sources must be an object of named instances"))?;
-    map.iter()
-        .map(|(name, item)| parse_instance(name, item))
-        .collect()
-}
-
-fn object<'a>(
-    val: &'a ExactJson,
-    path: &str,
-    allowed: &[&str],
-) -> Result<&'a BTreeMap<String, ExactJson>, String> {
-    let map = val
-        .as_object()
-        .ok_or_else(|| format!("{path} must be an object"))?;
-    if let Some(key) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
-        let why = if RESERVED_OPENS.contains(&key.as_str()) {
-            "is reserved and not built yet"
-        } else {
-            "is not a known field"
-        };
-        return Err(format!("{path}.{key} {why}"));
-    }
-    Ok(map)
-}
-
-fn parse_instance(name: &str, item: &ExactJson) -> Result<SourceInstance, String> {
-    let path = format!("sources.{name}");
-    let map = object(item, &path, &["source", "options", "opens"])?;
-    let source = map
-        .get("source")
-        .and_then(ExactJson::as_str)
-        .ok_or_else(|| format!("{path}.source must be a source id"))?;
-    let options = match map.get("options") {
-        Some(o) => o
-            .as_object()
-            .ok_or_else(|| format!("{path}.options must be an object"))?
-            .clone(),
-        None => DataMap::new(),
-    };
-    let opens_path = format!("{path}.opens");
-    let opens = object(
-        map.get("opens")
-            .ok_or_else(|| format!("{opens_path} is required"))?,
-        &opens_path,
-        &["protocol", "data"],
-    )?;
-    let protocol = opens
-        .get("protocol")
-        .and_then(ExactJson::as_str)
-        .ok_or_else(|| format!("{opens_path}.protocol must be a protocol name"))?;
-    let data = match opens.get("data") {
-        Some(d) => d
-            .as_object()
-            .ok_or_else(|| format!("{opens_path}.data must be an object"))?
-            .clone(),
-        None => DataMap::new(),
-    };
-    Ok(SourceInstance {
-        name: name.to_owned(),
-        source: source.to_owned(),
-        options,
-        protocol: protocol.to_owned(),
-        data,
-    })
-}
 
 fn invalid_source(message: impl Into<String>, fix: impl Into<String>) -> Refusal {
     cli_refusal("INVALID_SOURCE", message, fix)
@@ -281,98 +193,17 @@ pub(super) fn poll_sources(
     if config.sources.is_empty() {
         return Ok(());
     }
-    let now = format_utc_iso(opened.engine.clock_mut().now_utc_ms().as_i64());
     let mut world = match InstallationWorld::open(config, home) {
         Ok(world) => world,
         Err(message) => return reports.report(err, "*", "", message),
     };
     for inst in &config.sources {
-        let mut args = json!({
-            "source": inst.source,
-            "now": now,
-            "options": data_map_to_value(&inst.options),
+        let poll = poll_source(&mut opened.engine, inst, |point, args| {
+            world.exchange(point, args)
         });
-        let last = NonEmptyString::new(inst.name.as_str())
-            .ok()
-            .and_then(|name| opened.engine.source_last(&name));
-        if let (Some(last), Some(obj)) = (last, args.as_object_mut()) {
-            obj.insert(
-                String::from("last"),
-                json!({ "key": last.key.as_str(), "at": last.at.as_str() }),
-            );
-        }
-        match world.exchange("source:poll", args) {
-            Ok(reply) => open_events(opened, inst, &reply, (reports, err))?,
-            Err(message) => reports.report(err, &inst.name, "", message)?,
+        for problem in poll.problems {
+            reports.report(err, &inst.name, &problem.key, problem.message)?;
         }
     }
-    Ok(())
-}
-
-fn open_events(
-    opened: &mut OpenedTrail,
-    inst: &SourceInstance,
-    reply: &Value,
-    (reports, err): (&mut SourceReports, &mut impl Write),
-) -> Result<(), String> {
-    let list = |field: &str| {
-        reply
-            .get(field)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-    };
-    for issue in list("invalid") {
-        let key = issue.get("key").and_then(Value::as_str).unwrap_or("");
-        let msg = issue.get("message").and_then(Value::as_str).unwrap_or("");
-        reports.report(err, &inst.name, key, format!("SOURCE_EVENT_INVALID: {msg}"))?;
-    }
-    for event in list("events") {
-        if let Err(message) = open_event(opened, inst, &event) {
-            let key = event.get("key").and_then(Value::as_str).unwrap_or("");
-            reports.report(err, &inst.name, key, message)?;
-        }
-    }
-    Ok(())
-}
-
-fn open_event(
-    opened: &mut OpenedTrail,
-    inst: &SourceInstance,
-    event: &Value,
-) -> Result<(), String> {
-    let text = |field: &str| {
-        event
-            .get(field)
-            .and_then(Value::as_str)
-            .and_then(|s| NonEmptyString::new(s).ok())
-            .ok_or_else(|| format!("SOURCE_EVENT_INVALID: {field} must be a non-empty string"))
-    };
-    let (key, at) = (text("key")?, text("at")?);
-    let event_data = event.get("data").cloned().unwrap_or_else(|| json!({}));
-    let parsed = parse_exact_json(&event_data.to_string())
-        .map_err(|e| format!("SOURCE_EVENT_INVALID: {e}"))?;
-    let mut data = inst.data.clone();
-    data.extend(parsed.as_object().cloned().unwrap_or_default());
-    let protocol = ProtocolName::new(inst.protocol.as_str())
-        .map_err(|e| format!("SOURCE_OPEN_REFUSED: {e}"))?;
-    let named = |s: &str| NonEmptyString::new(s).map_err(|e| format!("SOURCE_OPEN_REFUSED: {e}"));
-    let origin = SourceEvent {
-        instance: named(&inst.name)?,
-        source: named(&inst.source)?,
-        key,
-        at,
-    };
-    let request = OpenCaseRequest {
-        protocol,
-        parent: None,
-        for_role: None,
-        scope: None,
-        data,
-    };
-    opened
-        .engine
-        .open_case_from_source(request, origin)
-        .map_err(|e| format!("SOURCE_OPEN_REFUSED: {}: {e}", e.code()))?;
     Ok(())
 }
