@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://telar.dev/schemas/telar.show.v1.schema.json",
   "title": "telar.show/1",
-  "description": "View printed by telar show --json: the seat view with --seat, the host view without. Every field comes from an engine query.",
+  "description": "View printed by telar show (the seat view, under TELAR_SEAT) and telar status (the host view). Every field comes from an engine query.",
   "oneOf": [{"$ref": "#/$defs/seatView"}, {"$ref": "#/$defs/hostView"}],
   "$defs": {
     "id": {"type": "string", "minLength": 1},

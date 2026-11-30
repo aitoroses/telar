@@ -25,6 +25,7 @@ mod scenario_sources;
 mod seam_ids;
 mod seating_cli;
 mod show_cli;
+mod status_cli;
 mod support;
 mod t5a_exact_int;
 mod t6a_draft_cli;
