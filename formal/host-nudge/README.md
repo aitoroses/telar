@@ -8,7 +8,7 @@ A seat thread is either `idle` or `busy`. `Pass(s)` runs only when the thread is
 
 On each idle pass for a seat thread:
 
-1. Read the seat's work: `(debts, unread)` only.
+1. Read the seat's work: `(waiting debts, unread)` only; debts with `waiting: false` are ignored.
 2. Compute its digest and compare it with the single last digest written for that thread.
 3. Write the new digest on every idle pass, including when the seat has no work (which clears attempts and stuck status).
 4. If the seat has work and the digest differs from the previous digest, send an initial wake (`attempts = 1`, recording the thread's current turn marker, clearing stuck status).
@@ -22,7 +22,7 @@ On each idle pass for a seat thread:
 | Property | Formula | Meaning |
 |---|---|---|
 | Liveness | `Liveness`, `ActedWithinOnePass` | `(thread = "idle" /\ HasWork) ~> (thread = "busy" \/ ~HasWork \/ reported)`, and every idle pass with work leaves the seat woken or `reported`. |
-| No repeat | `NoRepeat`, `NoWakeWithoutWork` | No second wake for the same `(debts, unread)` work while the turn the last wake started has not ended, even when visible case states change; never wakes without work. |
+| No repeat | `NoRepeat`, `NoWakeWithoutWork`, `NoStuckWithoutWork` | No second wake for the same `(waiting debts, unread)` work while the turn the last wake started has not ended, even when visible case states or non-waiting debts change; never wakes or marks stuck without waiting debts or unread messages. |
 | Bounded re-wake and stuck | `StuckBounded`, `NeverReported` (violated) | Unchanged work gets at most one re-wake after a turn ends unchanged, then reaches `reported` with zero further tells. |
 | Recurrence | `RecurrenceWakes` | A `(debts, unread)` state that recurs identical after an idle pass observed any different state (including no work) wakes the seat again. |
 
@@ -33,6 +33,7 @@ On each idle pass for a seat thread:
 - `HostNudgeToldOnce.cfg` (`Mode = "told_once"`): stores one last digest written on every idle pass without re-wake or stuck reporting (the rule merged in `telar-guild#95`). Violates `Liveness` when a turn ends with the work unchanged.
 - `HostNudgeToldSet.cfg` (`Mode = "told_set"`): stores a set of every digest ever told. Violates `RecurrenceWakes` once previously told work clears, an idle pass runs, and the same work returns.
 - `HostNudgeWithCaseState.cfg` (`Mode = "with_case_state"`): includes visible `caseState` in the digest. Violates `NoRepeat` when `caseState` changes while `debts` and `unread` are unchanged and the turn started by the last wake has not ended.
+- `HostNudgeWithNonWaiting.cfg` (`Mode = "with_non_waiting"`): includes `waiting: false` debts in the wake condition and digest (the S4 incident-1 bug). Violates `NoWakeWithoutWork` (and can mark a seat stuck without waiting work).
 
 ## Boundary
 
@@ -40,4 +41,4 @@ A pass loop that digests only the current `(debts, unread)` snapshot while the t
 
 ## Run it
 
-`just formal` runs `HostNudge.tla` through `pnpm dlx tla-ts` against all five configurations and verifies that `HostNudge.cfg` passes, `HostNudgeReachesReported.cfg` reaches `reported`, and each of the three incomplete/failed designs (`told_once`, `told_set`, `with_case_state`) violates its expected property.
+`just formal` runs `HostNudge.tla` through `pnpm dlx tla-ts` against all six configurations and verifies that `HostNudge.cfg` passes, `HostNudgeReachesReported.cfg` reaches `reported`, and each of the four incomplete/failed designs (`told_once`, `told_set`, `with_case_state`, `with_non_waiting`) violates its expected property.

@@ -186,7 +186,7 @@ fn prepare_pass_state(
     observe_awaited_checks(&mut opened, config)?;
     let _ = execute_pending_actions(&mut opened, config, home)?;
     bind_unseated_debts(&mut opened, config)?;
-    let seats = collect_active_seat_info(&opened.engine);
+    let seats = collect_active_seat_info(&opened.engine, config);
     opened.commit()?;
     drop(close_plugins(&opened.plugins, err));
     Ok(seats)
@@ -236,7 +236,7 @@ fn bind_unseated_debts(opened: &mut OpenedTrail, config: &HostConfig) -> Result<
     let mut existing = existing_seat_keys(&opened.engine);
     let mut to_bind: Vec<(RoleName, SeatBinding, SeatLabels)> = Vec::new();
     for debt in &unseated {
-        if is_manual_role(config, debt.role().as_str()) {
+        if !debt.is_waiting() || is_manual_role(config, debt.role().as_str()) {
             continue;
         }
         let binding = resolve_binding(&opened.engine, config, debt);
@@ -329,10 +329,10 @@ fn seat_dedup_key(role: &RoleName, binding: &SeatBinding, labels: &SeatLabels) -
     format!("{role}|{bind}|{}", lbls.join(","))
 }
 
-fn collect_active_seat_info(engine: &TrailEngine) -> Vec<ActiveSeatInfo> {
+fn collect_active_seat_info(engine: &TrailEngine, config: &HostConfig) -> Vec<ActiveSeatInfo> {
     let mut out = Vec::new();
     for (seat_id, record) in engine.seats() {
-        if record.as_active().is_none() {
+        if record.as_active().is_none() || is_manual_role(config, record.role().as_str()) {
             continue;
         }
         let debts = engine.seat_debts(seat_id);

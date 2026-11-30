@@ -923,4 +923,227 @@ export default {{
         assert_eq!(after["debts"], json!([]));
         assert_eq!(after["messages"][0]["read"], json!(true));
     }
+
+    const WAITING_INSTALL_JS: &str = r#"export const declare = {
+  type: "declare",
+  v: 1,
+  name: "wait",
+  fills: [],
+  capabilities: [],
+};
+
+export function call(req) {
+  return { type: "error", id: req.id, code: "UNKNOWN_POINT", message: "none" };
+}
+
+export const waitingSpec = {
+  format: "telar.spec/1",
+  name: "waiting-test",
+  governedBy: "ops",
+  schemas: {
+    empty: { kind: "struct", fields: {} },
+    "lead-ans": {
+      kind: "union",
+      tag: "_tag",
+      variants: {
+        Escalate: { kind: "struct", fields: {} },
+        Approve: { kind: "struct", fields: {} },
+      },
+    },
+  },
+  classes: { ops: { authorizedRoles: ["lead"], requires: [], admitsImpossible: false } },
+  roles: { lead: { view: "all" }, reader: { view: "all" } },
+  checks: {},
+  actions: {},
+  messages: {},
+  root: "reviewable",
+  protocols: {
+    reading: {
+      states: ["open", "closed"],
+      start: "open",
+      final: ["closed"],
+      data: "empty",
+      children: [],
+      steps: [
+        { name: "finish", from: "open", to: "closed", needs: [{ kind: "answer", roles: ["reader"], shape: "empty" }], then: [] },
+      ],
+    },
+    reviewable: {
+      states: ["start", "reviewing", "done"],
+      start: "start",
+      final: ["done"],
+      data: "empty",
+      children: ["reading"],
+      steps: [
+        {
+          name: "begin",
+          from: "start",
+          to: "reviewing",
+          needs: [],
+          then: [{ kind: "open-child", protocol: "reading", forRole: "reader", dataMap: {} }],
+        },
+        {
+          name: "escalate",
+          from: "reviewing",
+          to: "reviewing",
+          needs: [{ kind: "answer", roles: ["lead"], shape: "lead-ans", variants: ["Escalate"] }],
+          then: [],
+          bound: { max: 3, onLimit: "lead" },
+        },
+        {
+          name: "approve",
+          from: "reviewing",
+          to: "done",
+          needs: [
+            { kind: "answer", roles: ["lead"], shape: "lead-ans", variants: ["Approve"] },
+            { kind: "children", condition: "ended", protocol: "reading", allowEmpty: false },
+          ],
+          then: [],
+        },
+      ],
+    },
+  },
+  roster: { seating: {}, caps: {}, grants: {} },
+};
+"#;
+
+    fn write_waiting_setup(world: &FakeWorld, bb_bin: &Path) {
+        write_locked_installation(world, WAITING_INSTALL_JS);
+        let cfg = format!(
+            r#"import {{ waitingSpec }} from "./installation.js";
+
+export default {{
+  name: "wait",
+  spec: waitingSpec,
+  initialCases: [
+    {{ kind: "open", protocol: "reviewable", data: {{}} }},
+  ],
+  seating: {{
+    runner: "bb",
+    bbBin: {:?},
+    roles: {{
+      lead: {{ binding: "all" }},
+      reader: {{ binding: "case" }},
+    }},
+  }},
+}};
+"#,
+            bb_bin.to_str().unwrap()
+        );
+        fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    fn set_wait_threads(world: &FakeWorld, lead_turns: u64) {
+        let threads = json!([
+            {"id": "thread-1", "title": "telar wait s-000001 · reader", "status": "idle", "completedTurns": 0},
+            {"id": "thread-2", "title": "telar wait s-000002 · lead", "status": "idle", "completedTurns": lead_turns},
+        ]);
+        fs::write(&world.state_file, format!("{threads}\n")).unwrap();
+    }
+
+    #[test]
+    fn host_skips_non_waiting_debts_and_never_marks_non_waiting_seat_stuck() {
+        let world = FakeWorld::new("host-waiting-only");
+        let bb_bin = write_fake_bb(&world);
+        write_waiting_setup(&world, &bb_bin);
+
+        let v1 = world.host_once();
+        assert_eq!(v1["stuckSeats"], json!([]));
+        assert!(world.read_log().contains("telar wait s-000001 · reader"));
+        assert!(!world.read_log().contains("· lead"));
+        assert_eq!(v1["unseatedDebts"].as_array().unwrap().len(), 1);
+        assert_eq!(v1["unseatedDebts"][0]["role"], json!("lead"));
+        assert_eq!(v1["unseatedDebts"][0]["waiting"], json!(false));
+
+        let bind_lead = world.root.join("bind-lead.json");
+        fs::write(
+            &bind_lead,
+            r#"[{"kind":"bind-seat","role":"lead","binding":"all"}]"#,
+        )
+        .unwrap();
+        let trail = world.xdg_data.join("telar/wait/trail.sqlite");
+        world
+            .telar()
+            .args(["apply", "--trail", trail.to_str().unwrap()])
+            .arg(&bind_lead)
+            .assert()
+            .code(0);
+
+        assert_eq!(world.host_once()["stuckSeats"], json!([]));
+        assert!(!world.read_log().contains("· lead"));
+
+        for turns in [1, 2] {
+            set_wait_threads(&world, turns);
+            assert_eq!(world.host_once()["stuckSeats"], json!([]));
+            assert_eq!(tell_lines(&world).len(), 0);
+        }
+
+        let empty = world.root.join("empty.json");
+        fs::write(&empty, "{}\n").unwrap();
+        world
+            .seat_cmd("wait/s-000001", &world.root)
+            .args(["answer", "c-000002", empty.to_str().unwrap()])
+            .assert()
+            .code(0);
+
+        let v3 = world.host_once();
+        assert_eq!(v3["stuckSeats"], json!([]));
+        let tells = tell_lines(&world);
+        assert_eq!(tells.len(), 1);
+        assert!(tells[0].contains("thread=thread-2"));
+        assert!(tells[0].contains("seat=wait/s-000002"));
+    }
+
+    #[test]
+    fn host_keeps_manual_role_debts_in_unseated_debts() {
+        let world = FakeWorld::new("host-manual-unseated");
+        let bb_bin = write_fake_bb(&world);
+        write_installation_module(&world);
+        let cfg = format!(
+            r#"import {{ workSpec }} from "./installation.js";
+
+export default {{
+  name: "manual",
+  spec: workSpec,
+  initialCases: [
+    {{ kind: "open", protocol: "work", data: {{ title: "Manual work" }} }},
+  ],
+  seating: {{
+    runner: "bb",
+    bbBin: {:?},
+    roles: {{ worker: {{ manual: true }} }},
+  }},
+}};
+"#,
+            bb_bin.to_str().unwrap()
+        );
+        fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+
+        let view = world.host_once();
+        assert_eq!(view["stuckSeats"], json!([]));
+        assert_eq!(world.read_log(), "");
+        let unseated = view["unseatedDebts"].as_array().unwrap();
+        assert_eq!(unseated.len(), 1);
+        assert_eq!(unseated[0]["case"], json!("c-000001"));
+        assert_eq!(unseated[0]["role"], json!("worker"));
+        assert_eq!(unseated[0]["waiting"], json!(true));
+
+        let bind_worker = world.root.join("bind-worker.json");
+        fs::write(
+            &bind_worker,
+            r#"[{"kind":"bind-seat","role":"worker","binding":"all"}]"#,
+        )
+        .unwrap();
+        let trail = world.xdg_data.join("telar/manual/trail.sqlite");
+        world
+            .telar()
+            .args(["apply", "--trail", trail.to_str().unwrap()])
+            .arg(&bind_worker)
+            .assert()
+            .code(0);
+
+        let after_bind = world.host_once();
+        assert_eq!(after_bind["stuckSeats"], json!([]));
+        assert_eq!(world.read_log(), "");
+    }
 }
