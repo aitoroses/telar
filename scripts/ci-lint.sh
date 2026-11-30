@@ -66,4 +66,4 @@ done
 if [ "$failed" -ne 0 ]; then
   exit 1
 fi
-echo "ci-lint: $(find "$dir" -maxdepth 1 -name '*.y*ml' | wc -l | tr -d ' ') workflows hold the CI shape (ADR 0052)"
+echo "ci-lint: $(find "$dir" -maxdepth 1 -name '*.y*ml' | wc -l | tr -d ' ') workflows hold the CI shape"
