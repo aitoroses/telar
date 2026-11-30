@@ -68,6 +68,10 @@ pub(super) fn is_validator_id(value: &str) -> bool {
     if parts.next().is_some() {
         return false;
     }
+    is_versioned_name(namespace, name, version)
+}
+
+fn is_versioned_name(namespace: &str, name: &str, version: &str) -> bool {
     let ns_ok = !namespace.is_empty() && namespace.split('.').all(is_identifier);
     let version_ok = version
         .bytes()
@@ -75,6 +79,20 @@ pub(super) fn is_validator_id(value: &str) -> bool {
         .is_some_and(|b| matches!(b, b'1'..=b'9'))
         && version.bytes().all(|b| b.is_ascii_digit());
     ns_ok && is_identifier(name) && version_ok
+}
+
+#[must_use]
+pub fn is_action_id(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('/').collect();
+    let [namespace, "action", name, version] = parts.as_slice() else {
+        return false;
+    };
+    is_versioned_name(namespace, name, version)
+}
+
+#[must_use]
+pub(super) fn is_action_or_retired_id(value: &str) -> bool {
+    is_action_id(value) || is_namespaced_or_id(value)
 }
 
 #[must_use]
@@ -258,8 +276,8 @@ branded_id!(
 );
 branded_id!(
     ActionId,
-    is_namespaced_or_id,
-    "must match ^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?$"
+    is_action_or_retired_id,
+    "must match <installation>/action/<name>/<version>"
 );
 branded_id!(
     MessageKindName,

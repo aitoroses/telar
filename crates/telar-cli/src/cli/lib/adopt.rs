@@ -1,4 +1,5 @@
 use super::Streams;
+use super::action_admit::admit_actions;
 use super::configuration::{admit_spec, installation_call};
 use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail_from};
 use super::home::{CliEnv, InstallationHome};
@@ -47,6 +48,7 @@ fn run_adopt(cli_env: &CliEnv, err: &mut impl Write) -> Result<String, Refusal> 
     let evaluated = evaluate_locked_config()?;
     let name = config_name(&evaluated.value)?;
     let spec = load_candidate_spec(&evaluated.value)?;
+    admit_actions(&spec)?;
     let home = InstallationHome::resolve(&name, cli_env)
         .map_err(|msg| cli_refusal("HOME_ERROR", msg, "check XDG directories and configuration"))?;
     let data = home

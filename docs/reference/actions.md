@@ -6,6 +6,13 @@ An action is a declared world effect that a protocol step calls after its needs 
 
 Declare an action with `action(id, def)` from `telar/spec`. `telar` compiles each declaration into an `actionDecl` object inside `telar.spec/1`.
 
+An action id has the form `<installation>/action/<name>/<version>`, the same form as runner and source ids. std actions are `telar.std/action/<name>/1`. `telar check` and `telar host` refuse any other id:
+
+| Code | When | Fix |
+| --- | --- | --- |
+| `ACTION_ID_RENAMED` | The id is a retired std id, such as `telar.process` | Rename it to the id the refusal names, such as `telar.std/action/process/1` |
+| `INVALID_ACTION_ID` | The id does not have the form `<installation>/action/<name>/<version>` | Rename the action to that form |
+
 | Field | Type | Required | Purpose |
 | --- | --- | --- | --- |
 | `input` | struct contract | Yes | Validates arguments passed when a step calls the action |
@@ -30,7 +37,7 @@ In scenarios (`telar check` and `telar test`), `world.actions` supplies stub ret
 | `files` | `{ root }[]` | Clean root path without `..` segments. |
 | `network` | `{ scheme?, authority, methods?, pathPrefixes? }[]` | Defaults `scheme` to `"https"`, `methods` to `["GET"]`, and `pathPrefixes` to `["/"]`. Allowed methods are `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and `HEAD`. |
 | `clock` | boolean | Grants access to the wall clock. |
-| `git` | `{ repos, pushBranches }` | Allows `telar.git-push` only for listed `owner/name` repos and branches. |
+| `git` | `{ repos, pushBranches }` | Allows `telar.std/action/git-push/1` only for listed `owner/name` repos and branches. |
 
 Actions that accept `secretRef` read the named key from `$XDG_CONFIG_HOME/telar/<name>/secrets.json` (default `~/.config/telar/<name>/secrets.json`). A missing secret records `SECRET_NOT_FOUND`.
 
@@ -38,7 +45,7 @@ Actions that accept `secretRef` read the named key from `$XDG_CONFIG_HOME/telar/
 
 `telar host` dispatches seven built-in std actions.
 
-### `telar.process`
+### `telar.std/action/process/1`
 
 Runs an OS command under a `process` grant.
 
@@ -51,7 +58,7 @@ Runs an OS command under a `process` grant.
 
 Returns `{ exitCode: number, stdout: string, stderr: string }`.
 
-### `telar.network`
+### `telar.std/action/network/1`
 
 Sends an HTTP or HTTPS request under a `network` grant.
 
@@ -67,7 +74,7 @@ Sends an HTTP or HTTPS request under a `network` grant.
 
 Returns `{ status: number, body: string }`.
 
-### `telar.git-push`
+### `telar.std/action/git-push/1`
 
 Pushes `HEAD` of a local repository to a granted remote branch under `process` (`git`) and `git` grants. It refuses force pushes, refspecs starting with `+` or `:`, branches pinned in `openReadingHeads`, and non-fast-forward updates.
 
@@ -84,7 +91,7 @@ Pushes `HEAD` of a local repository to a granted remote branch under `process` (
 
 Returns `{ repo: string, remote: string, branch: string, localHead: string, stdout: string, stderr: string }`.
 
-### `telar.git-fetch`
+### `telar.std/action/git-fetch/1`
 
 Runs `git -C <repoDir> fetch -q <remote> <rev>` under a `process` grant.
 
@@ -97,7 +104,7 @@ Runs `git -C <repoDir> fetch -q <remote> <rev>` under a `process` grant.
 
 Returns `{ fetched: string, stdout: string }`.
 
-### `telar.git-grep-count`
+### `telar.std/action/git-grep-count/1`
 
 Runs `git -C <repoDir> grep -c -F -- <pattern> [paths...]` under a `process` grant.
 
@@ -110,7 +117,7 @@ Runs `git -C <repoDir> grep -c -F -- <pattern> [paths...]` under a `process` gra
 
 Returns an array of `{ file: string, count: number }`.
 
-### `telar.github-checks`
+### `telar.std/action/github-checks/1`
 
 Reads GitHub check runs and commit statuses for a commit under a `network` grant.
 
@@ -125,7 +132,7 @@ Reads GitHub check runs and commit statuses for a commit under a `network` grant
 
 Returns an object mapping each check name to `"green"`, `"pending"`, or `"failed"`.
 
-### `telar.github-merge`
+### `telar.std/action/github-merge/1`
 
 Verifies the merge gate and merges a GitHub pull request under a `network` grant. The merge gate checks that the pull request is open, its head SHA equals `head`, every name in `requiredChecks` is `"green"`, and `readingHeads` contains at least `requiredReadings` entries that all match `head`.
 
@@ -159,7 +166,7 @@ When an action fails or is refused, `telar host` records `action-completed` with
 | `SECRET_ERROR` | `secrets.json` could not be read or parsed |
 | `PROCESS_EFFECT_FAILED` | OS process failed to spawn or complete |
 | `NETWORK_ERROR` | HTTP transport failed |
-| `HISTORY_REWRITE_REFUSED` | `telar.git-push` refused `force: true` or a rewriting refspec |
+| `HISTORY_REWRITE_REFUSED` | `telar.std/action/git-push/1` refused `force: true` or a rewriting refspec |
 | `PUSH_NOT_GRANTED` | Repo or branch is absent from the `git` grant |
 | `HEAD_PINNED_BY_READINGS` | Target branch is listed in `openReadingHeads` |
 | `NON_FAST_FORWARD_REFUSED` | Remote branch head is not an ancestor of local `HEAD` |
@@ -170,7 +177,7 @@ When an action fails or is refused, `telar host` records `action-completed` with
 
 ## Example
 
-Save an installation that declares `telar.process` and grants `echo hello` to `telar.std`:
+Save an installation that declares `telar.std/action/process/1` and grants `echo hello` to `telar.std`:
 
 ```ts
 import { scenario } from "telar/scenario";
@@ -189,7 +196,7 @@ import {
 
 const lead = role("lead", { view: "all" });
 const ops = defineClass("ops", { authorized: [lead] });
-const runCmd = action("telar.process", {
+const runCmd = action("telar.std/action/process/1", {
   input: contract("proc-in", {
     executable: t.string({ nonEmpty: true }),
     args: t.array(t.string()),
@@ -246,7 +253,7 @@ export const demo = defineInstallation({
       world: {
         clockStart: "2026-01-01T00:00:00Z",
         actions: {
-          "telar.process": {
+          "telar.std/action/process/1": {
             returns: { exitCode: 0, stdout: "hello\n", stderr: "" },
           },
         },
@@ -298,7 +305,7 @@ telar check
 ```
 
 ```text
-CHECKED action-demo (1 scenarios, replay ok, cases 2301cae8db374f65207a82a4ccf0c7f4d57fcb59bb85cd954c33753760e2cb46)
+CHECKED action-demo (1 scenarios, replay ok, cases 9eeb9610408c31b186a603a157b3e03552492b15629aab1235be528d1a4d5074)
 ```
 
 ```sh
@@ -317,6 +324,6 @@ sqlite3 -readonly -list "$HOME/.local/share/telar/action-demo/trail.sqlite" \
 ```
 
 ```text
-4|f-000004|action-requested|{"action":"telar.process","args":{"args":["hello"],"executable":"echo"},"case_id":"c-000001","step":"run"}
-6|f-000006|action-completed|{"action":"telar.process","case_id":"c-000001","ok":true,"output":{"exitCode":0,"stderr":"","stdout":"hello\n"},"request":"f-000004"}
+3|f-000003|action-requested|{"action":"telar.std/action/process/1","args":{"args":["hello"],"executable":"echo"},"case_id":"c-000001","step":"run"}
+5|f-000005|action-completed|{"action":"telar.std/action/process/1","case_id":"c-000001","ok":true,"output":{"exitCode":0,"stderr":"","stdout":"hello\n"},"request":"f-000003"}
 ```

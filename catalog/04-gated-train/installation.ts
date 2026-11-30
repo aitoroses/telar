@@ -33,7 +33,7 @@ const releaseDecision = contract("release-decision", t.union({ Publish: {}, Hold
 const stopTrain = contract("stop-train", t.union({ Stop: {} }));
 
 const ciGreen = check("train.ci-green", { input: versionInput });
-const publish = action("train.publish", {
+const publish = action("releases/action/publish/1", {
   input: versionInput,
   output: contract("empty-output", {}),
   class: usersYes,
@@ -97,7 +97,7 @@ export const releases = defineInstallation({
         "a green release waits however long the user is silent, and only their yes publishes it, once",
       stories: ["catalog-04"],
       spec,
-      world: { clockStart: "2026-01-01T00:00:00Z", actions: { "train.publish": { returns: {} } } },
+      world: { clockStart: "2026-01-01T00:00:00Z", actions: { "releases/action/publish/1": { returns: {} } } },
     })
       .open("$train", { protocol: train, data: { name: "main" } })
       .open("$green", { protocol: release, parent: "$train", data: { version: "1.2.0" } })
@@ -121,7 +121,7 @@ export const releases = defineInstallation({
             trail: {
               scope: "all",
               counts: [
-                { match: { kind: "action-completed", action: "train.publish" }, equals: 1 },
+                { match: { kind: "action-completed", action: "releases/action/publish/1" }, equals: 1 },
               ],
             },
           },
