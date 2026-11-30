@@ -145,8 +145,8 @@ describe("checkRunner (telar/contract)", () => {
     );
     const identity = (env: string, value: string) =>
       rulesOf(brokenWith({ ref: "r-1", state: "idle", identity: { env, value } }));
-    expect(identity("BB_THREAD_ID", "thr-1")).not.toContain("identity");
-    expect(identity("BB-THREAD", "thr-1")).toContain("identity");
+    expect(identity("BB_THREAD_ID", "t-1")).not.toContain("identity");
+    expect(identity("BB-THREAD", "t-1")).toContain("identity");
     expect(identity("BB_THREAD_ID", "")).toContain("identity");
     const badWorkItem = {
       id: "w-1",
