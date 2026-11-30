@@ -12,7 +12,7 @@ use super::host_runner::{
     ActiveSeatInfo, build_seat_work, end_closed_seats, observe_check_command, run_seat_nudge_pass,
 };
 use super::installation::verify_locked_imports;
-use super::observers::observe_in_installation;
+use super::observers::observe_with_world;
 use super::refusal::render_refusal;
 use super::runner_impl::InstallationWorld;
 use super::show::{ended_seat_ids, host_view_with_home, uncovered_debts};
@@ -328,12 +328,7 @@ impl CheckObservers<'_> {
                     .world
                     .get_or_insert_with(|| InstallationWorld::open(config));
                 let world = world.as_mut().map_err(|e| e.as_str());
-                return observe_in_installation(
-                    world,
-                    &observe,
-                    item.check().as_str(),
-                    item.args(),
-                );
+                return observe_with_world(world, &observe, item.check().as_str(), item.args());
             }
             return run_observer(&observe, item.args(), &self.ctx).map_err(|e| CheckErrorRecord {
                 code: e.code().to_owned(),

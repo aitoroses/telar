@@ -1,5 +1,8 @@
 mod github_checks;
 mod http_status;
+mod installation;
+
+pub use self::installation::{ObserveFailure, observe_in_installation, world_failure};
 
 use crate::effects::HttpExecutor;
 use core::fmt;

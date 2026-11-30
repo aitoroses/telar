@@ -7,9 +7,18 @@ use telar_scenario::plugin::{
     PluginError, PluginTransport, StdioFrame, TransportFactory, decode_wire_frame,
     encode_wire_frame,
 };
+use telar_std::host::WorldProcess;
 
 pub(super) fn installation_capabilities() -> BTreeSet<String> {
     BTreeSet::from([String::from("process")])
+}
+
+struct JsWorld(Arc<dyn WorldProcess>);
+
+impl JsProcessBridge for JsWorld {
+    fn run_process(&self, request_json: &str) -> String {
+        self.0.run_process(request_json)
+    }
 }
 
 pub(super) struct JsTransport {
@@ -27,7 +36,7 @@ impl JsTransport {
 
     pub(super) fn open_with_process(
         module: &VerifiedModule,
-        process_bridge: Option<Arc<dyn JsProcessBridge>>,
+        process: Option<Arc<dyn WorldProcess>>,
         deadline: CallDeadline,
     ) -> Result<Self, PluginError> {
         let startup_error = |err| {
@@ -38,7 +47,10 @@ impl JsTransport {
         let sdk = sdk_js_modules().map_err(|message| PluginError::BadDeclare { message })?;
         let host = JsHostPowers {
             allowed_capabilities: installation_capabilities(),
-            process_bridge,
+            process_bridge: process.map(|world| {
+                let bridge: Arc<dyn JsProcessBridge> = Arc::new(JsWorld(world));
+                bridge
+            }),
         };
         let mut plugin =
             JsPlugin::load_with_host(module, sdk, host, Limits::standard(), move || {
