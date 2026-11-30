@@ -16,6 +16,17 @@ export const STEP_NOTE_RE: RegExp = /^\[id:([a-z0-9][a-z0-9/_.-]*)\](?: ([\s\S]*
 
 const ISO_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
 
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) {
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    return leap ? 29 : 28;
+  }
+  if (month === 4 || month === 6 || month === 9 || month === 11) {
+    return 30;
+  }
+  return 31;
+}
+
 export function isIsoUtcTimestamp(value: string): boolean {
   const match = ISO_UTC_RE.exec(value);
   if (match === null) return false;
@@ -27,10 +38,7 @@ export function isIsoUtcTimestamp(value: string): boolean {
   const second = Number(match[6]);
   if (month < 1 || month > 12 || day < 1 || day > 31) return false;
   if (hour > 23 || minute > 59 || second > 59) return false;
-  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
-  return (
-    date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
-  );
+  return day <= daysInMonth(year, month);
 }
 
 function isRec(value: unknown): value is Rec {

@@ -10,6 +10,151 @@ mod tests {
 
     const BUNDLE: &str = include_str!("../../../examples/score/installation.mjs");
     const TYPES: &str = include_str!("../../../examples/score/installation.d.mts");
+    const EMBED_INSTALL_TS: &str = r#"import {
+  answer,
+  compile,
+  contract,
+  defineClass,
+  engine,
+  fields,
+  fromAnswer,
+  installation,
+  protocol,
+  role,
+  set,
+  step,
+  t,
+} from "telar/spec";
+import { choiceKind, judgmentProtocol, ladder, withRungLabels } from "telar/std";
+import { scenario } from "telar/scenario";
+
+interface DemoConfig {
+  readonly name: string;
+}
+
+const reviewerBase = role("reviewer", { view: "blind" });
+const userBase = role("user", { view: "all" });
+const policy = ladder([{ role: reviewerBase, label: "cheap", threshold: 0.9 }], {
+  role: userBase,
+  label: "user",
+});
+const shipIt = judgmentProtocol({
+  question: "ship-it",
+  questionVersion: "1",
+  input: t.struct({ title: t.string({ nonEmpty: true }) }),
+  kind: choiceKind({ options: ["yes", "no"] }),
+  rungs: policy.rungs,
+  policy: policy.policy,
+});
+const reviewer = withRungLabels(reviewerBase, ["cheap"]);
+const user = withRungLabels(userBase, ["user"]);
+const ops = defineClass("ops", { authorized: [user] });
+const noteAnswer = contract("note-answer", { text: t.string({ nonEmpty: true }) });
+const noteData = fields({
+  topic: t.string({ nonEmpty: true }),
+  summary: engine(t.optional(t.string({ nonEmpty: true }))),
+});
+const noteProto = protocol("note", {
+  states: ["open", "done"],
+  start: "open",
+  final: ["done"],
+  data: noteData,
+  steps: [
+    step("finish", {
+      from: "open",
+      to: "done",
+      needs: [answer(user, noteAnswer)],
+      then: [set(noteData.summary, fromAnswer("text"))],
+    }),
+  ],
+});
+
+function buildInst(config: DemoConfig) {
+  return installation({
+    name: config.name,
+    governedBy: ops,
+    roles: [reviewer, user],
+    classes: [ops],
+    root: shipIt.protocol,
+    protocols: [shipIt.protocol, noteProto],
+    roster: { seating: {}, caps: {}, grants: {} },
+  });
+}
+
+export const demo = {
+  config(settings: DemoConfig): DemoConfig {
+    return settings;
+  },
+};
+
+export const declare = {
+  type: "declare",
+  v: 1,
+  name: "demo",
+  capabilities: [],
+  opens: [],
+  fills: [],
+  wraps: [],
+};
+
+interface CallFrame {
+  readonly id: string;
+  readonly point: string;
+  readonly args?: { readonly config?: DemoConfig };
+}
+
+export function call(frame: CallFrame) {
+  const cfg = frame.args?.config ?? { name: "demo" };
+  if (frame.point === "install:admit") {
+    return { type: "answer", id: frame.id, value: [] };
+  }
+  const inst = buildInst(cfg);
+  if (frame.point === "install:spec") {
+    return { type: "answer", id: frame.id, value: compile(inst) };
+  }
+  if (frame.point === "install:pack") {
+    const sc = scenario({
+      id: "embed/ship-it-settles",
+      title: "embedded SDK compiles and runs a judgment scenario",
+      stories: ["story-33"],
+      spec: inst,
+      world: { clockStart: "2026-01-01T00:00:00Z" },
+    })
+      .open("$j", {
+        protocol: shipIt.protocol,
+        data: {
+          question: "ship-it",
+          questionVersion: "1",
+          outcomes: ["yes", "no"],
+          input: { title: "outside-embed" },
+        },
+      })
+      .bindSeat("$cheap", {
+        binding: "case",
+        role: reviewer,
+        case: "$j",
+        labels: { rung: "cheap" },
+      })
+      .answer(
+        {
+          case: "$j",
+          seat: "$cheap",
+          payload: { option: "yes", probability: 0.95, cost: 0.001, rationale: "Looks good" },
+        },
+        {
+          expect: {
+            states: { $j: "settled-yes" },
+            phases: { $j: "closed" },
+            data: { $j: { settled: "yes", settledRungIndex: 0 } },
+          },
+        },
+      )
+      .build();
+    return { type: "answer", id: frame.id, value: [sc] };
+  }
+  return { type: "error", id: frame.id, code: "UNKNOWN_POINT", message: frame.point };
+}
+"#;
 
     fn telar(path: &Path) -> Command {
         let mut cmd = Command::cargo_bin("telar").unwrap();
@@ -67,6 +212,57 @@ export default cfg;
             .assert()
             .failure()
             .stderr(contains("Type 'number' is not assignable to type 'string'"));
+        assert_eq!(fs::read_to_string(dir.join("telar.lock")).unwrap(), lock);
+    }
+
+    #[test]
+    fn embedded_telar_sdk_resolves_spec_std_and_scenario_without_node() {
+        let dir = scratch("embed-sdk-outside").unwrap();
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(dir.join("installation.ts"), EMBED_INSTALL_TS).unwrap();
+
+        let mut init_cmd = telar(&dir);
+        init_cmd.env("XDG_CACHE_HOME", &cache);
+        init_cmd
+            .args(["init", "./installation.ts"])
+            .assert()
+            .success();
+
+        let tsconfig: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("tsconfig.json")).unwrap()).unwrap();
+        for specifier in ["telar/spec", "telar/std", "telar/scenario"] {
+            let mapped = tsconfig["compilerOptions"]["paths"][specifier][0]
+                .as_str()
+                .unwrap();
+            assert!(
+                Path::new(mapped).is_file(),
+                "missing cached SDK file {mapped}"
+            );
+        }
+
+        let mut check_cmd = telar(&dir);
+        check_cmd.env("XDG_CACHE_HOME", &cache);
+        check_cmd
+            .arg("check")
+            .assert()
+            .success()
+            .stdout(contains("CHECKED demo (1 scenarios, replay ok"));
+
+        let lock = fs::read_to_string(dir.join("telar.lock")).unwrap();
+        let locked: Value = serde_json::from_str(&lock).unwrap();
+        assert_eq!(locked["imports"].as_array().unwrap().len(), 1);
+        assert_eq!(locked["imports"][0]["source"], "./installation.ts");
+
+        let broken = EMBED_INSTALL_TS.replace(r#"from: "open""#, r#"from: "missing""#);
+        fs::write(dir.join("installation.ts"), broken).unwrap();
+        let mut bad_cmd = telar(&dir);
+        bad_cmd.env("XDG_CACHE_HOME", &cache);
+        bad_cmd
+            .arg("check")
+            .assert()
+            .failure()
+            .stderr(contains("CONFIG_TYPES"));
         assert_eq!(fs::read_to_string(dir.join("telar.lock")).unwrap(), lock);
     }
 }

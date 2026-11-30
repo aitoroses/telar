@@ -1,11 +1,15 @@
+use crate::config::ModuleSource;
 use core::error::Error as StdError;
 use core::fmt;
 use core::str;
 use rquickjs::context::intrinsic;
+use rquickjs::loader::{ImportAttributes, Loader, Resolver};
+use rquickjs::module::Declared;
 use rquickjs::promise::PromiseState;
 use rquickjs::{
     CatchResultExt, CaughtError, Context, Ctx, Error, Module, Object, Persistent, Runtime, Value,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -249,13 +253,94 @@ impl fmt::Debug for JsPlugin {
     }
 }
 
+struct PluginResolver {
+    known: BTreeSet<String>,
+}
+
+impl Resolver for PluginResolver {
+    fn resolve<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        resolve_plugin_module(base, name, &self.known)
+            .ok_or_else(|| Error::new_resolving(base, name))
+    }
+}
+
+struct PluginLoader {
+    modules: BTreeMap<String, String>,
+}
+
+impl Loader for PluginLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js, Declared>> {
+        let Some(source) = self.modules.get(name) else {
+            return Err(Error::new_loading(name));
+        };
+        Module::declare(ctx.clone(), name, source.as_bytes())
+    }
+}
+
+fn resolve_plugin_module(base: &str, name: &str, known: &BTreeSet<String>) -> Option<String> {
+    if known.contains(name) {
+        return Some(name.to_owned());
+    }
+    if !name.starts_with("./") && !name.starts_with("../") {
+        return None;
+    }
+    let mut parts: Vec<&str> = base.strip_prefix("./").unwrap_or(base).split('/').collect();
+    parts.pop();
+    for seg in name.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => match parts.last().copied() {
+                Some("..") | None => parts.push(".."),
+                Some(_) => {
+                    parts.pop();
+                }
+            },
+            other => parts.push(other),
+        }
+    }
+    let normalized = (!parts.is_empty()).then(|| parts.join("/"))?;
+    if known.contains(&normalized) {
+        return Some(normalized);
+    }
+    let dotted = format!("./{normalized}");
+    known.contains(&dotted).then_some(dotted)
+}
+
 impl JsPlugin {
     pub fn load(
         module: &VerifiedModule,
         limits: Limits,
         startup_expired: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Self, JsError> {
+        Self::load_with_modules(module, &[], limits, startup_expired)
+    }
+
+    pub fn load_with_modules(
+        module: &VerifiedModule,
+        modules: &[ModuleSource],
+        limits: Limits,
+        startup_expired: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self, JsError> {
         let runtime = new_runtime(limits)?;
+        if !modules.is_empty() {
+            let map: BTreeMap<String, String> = modules
+                .iter()
+                .map(|item| (item.path.clone(), item.source.clone()))
+                .collect();
+            let known: BTreeSet<String> = map.keys().cloned().collect();
+            runtime.set_loader(PluginResolver { known }, PluginLoader { modules: map });
+        }
         let host_context =
             Context::custom::<()>(&runtime).map_err(|error| runtime_error(&error))?;
         let context = pure_context(&runtime)?;
