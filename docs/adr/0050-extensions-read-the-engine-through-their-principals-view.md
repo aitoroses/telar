@@ -31,5 +31,5 @@ When telar calls an installation's code (a runner, an observer, an action, the s
 ## Consequences
 
 - A seat bound to a field or to all reads what it needs, and `telar show` and `read` cannot drift, because both render `CaseDoc` and `SeatDoc`.
-- `SeatContext` and `CaseContext` are not built. guild's `parentThread` option is derived from the trail with `read.lineage` and `read.seats`.
-- A condition that needs case-less facts other than seat facts is host-only. From a seat principal it reads empty rows, and PR 4 lists any measure that does so.
+- `SeatContext` and `CaseContext` are not built. guild's bb runner derives each thread's parent from the trail with `read.lineage` and `read.seats`, and its `parentThread` option is deleted.
+- A condition that needs case-less facts other than seat facts is installation-only. From a seat principal it reads empty rows, and PR 4 lists any measure that does so.
