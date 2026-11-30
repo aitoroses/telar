@@ -92,6 +92,8 @@ jobs:
           ref: ${{ needs.release-please.outputs.tag_name || github.sha }}
           persist-credentials: false
       - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          install_args: node pnpm
       - name: Pack the SDK
         run: |
           pnpm --dir packages/telar install --frozen-lockfile
