@@ -230,7 +230,7 @@ fn primary_spec<'a>(
         .map(OpenDebt::case_id)
         .or_else(|| match seat.binding() {
             SeatKey::Case { case_id } => Some(case_id),
-            SeatKey::Scope { .. } | SeatKey::All => None,
+            SeatKey::All | SeatKey::Field { .. } | SeatKey::Ancestor { .. } => None,
         })
         .or_else(|| focus.first());
     if let Some(id) = cid

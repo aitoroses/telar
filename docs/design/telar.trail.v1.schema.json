@@ -80,6 +80,7 @@
 
     "text": {"type": "string", "minLength": 1},
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"},
+    "action_id": {"type": "string", "pattern": "^([a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?|[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*/action/[a-z][a-z0-9-]*/[1-9][0-9]*)$"},
     "namespaced_or_name": {"type": "string", "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?$"},
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "case_id": {"type": "string", "pattern": "^c-[0-9]{6,}$"},
@@ -132,7 +133,9 @@
         "role": {"$ref": "#/$defs/name"},
         "binding": {"oneOf": [
           {"type": "object", "additionalProperties": false, "required": ["kind", "case_id"], "properties": {"kind": {"const": "case"}, "case_id": {"$ref": "#/$defs/case_id"}}},
-          {"type": "object", "additionalProperties": false, "required": ["kind", "scope"], "properties": {"kind": {"const": "scope"}, "scope": {"$ref": "#/$defs/text"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "field", "value"], "properties": {"kind": {"const": "field"}, "field": {"$ref": "#/$defs/text"}, "value": {"$ref": "#/$defs/text"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "protocol", "case_id"], "properties": {"kind": {"const": "ancestor"}, "protocol": {"$ref": "#/$defs/text"}, "case_id": {"$ref": "#/$defs/text"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "scope"], "description": "Written before W68 only. Read as {kind: field, field: scope, value: scope}.", "properties": {"kind": {"const": "scope"}, "scope": {"$ref": "#/$defs/text"}}},
           {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "all"}}}
         ]},
         "labels": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/name"}, "additionalProperties": {"$ref": "#/$defs/name"}},
@@ -412,7 +415,7 @@
       "properties": {
         "case_id": {"$ref": "#/$defs/case_id"},
         "step": {"$ref": "#/$defs/name"},
-        "action": {"$ref": "#/$defs/namespaced_or_name"},
+        "action": {"$ref": "#/$defs/action_id"},
         "args": {"$ref": "#/$defs/data"}
       }
     },
@@ -422,7 +425,7 @@
       "properties": {
         "case_id": {"$ref": "#/$defs/case_id"},
         "request": {"$ref": "#/$defs/fact_id", "description": "The action-requested fact's id."},
-        "action": {"$ref": "#/$defs/namespaced_or_name"},
+        "action": {"$ref": "#/$defs/action_id"},
         "ok": {"type": "boolean"},
         "code": {"$ref": "#/$defs/text"},
         "output": {"description": "Any JSON value."}

@@ -9,7 +9,7 @@ import type {
   MissActionDef,
   MissArgInput,
 } from "./pieces.js";
-import type { AnyProtocol, Effect, Need, ProtocolDataInput } from "./protocol.js";
+import type { AnyProtocol, BindingFieldOf, Effect, Need, ProtocolDataInput } from "./protocol.js";
 import type {
   AnyContract,
   AnyFieldSchemaEntry,
@@ -43,6 +43,7 @@ import type {
   ProcessGrantDecl,
   ProtocolDecl,
   Rec,
+  RoleBindingDecl,
   RoleDecl,
   RosterDecl,
   SeatBindingDecl,
@@ -66,6 +67,8 @@ const ID_RE = /^[a-z][a-z0-9-]*$/;
 const NS_ID_RE = /^[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*$/;
 const NS_OR_ID_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)?$/;
 const VALIDATOR_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*\/[a-z][a-z0-9-]*\/[1-9][0-9]*$/;
+const ACTION_ID_RE =
+  /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*\/action\/[a-z][a-z0-9-]*\/[1-9][0-9]*$/;
 const OBSERVER_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*\/(?:[a-z][a-z0-9-]*\/)+[1-9][0-9]*$/;
 const LOGIC_PREFIXES = new Set(["#", "/", "^", "!", ">", "&"]);
 const THEN = "then" as const;
@@ -84,25 +87,33 @@ export class SpecCompileError extends Error {
   }
 }
 
-export interface RosterInput {
+export interface RosterInput<
+  Role extends string = string,
+  Field extends string = string,
+  Protocol extends string = string,
+> {
   readonly seating: Rec<SeatBindingDecl>;
+  readonly bindings?: { readonly [R in Role]?: RoleBindingDecl<Field, Protocol> } | undefined;
   readonly caps: Rec<number>;
   readonly spendCapUsd?: number | undefined;
   readonly grants?: Rec<GranteeGrantsDecl> | undefined;
 }
 
-export interface InstallationInput {
+export interface InstallationInput<
+  R extends AnyRole = AnyRole,
+  P extends AnyProtocol = AnyProtocol,
+> {
   readonly name: string;
   readonly profile?: "m1" | undefined;
   readonly governedBy: AnyAuthClass;
-  readonly roles: readonly AnyRole[];
+  readonly roles: readonly R[];
   readonly classes: readonly AnyAuthClass[];
   readonly root: AnyProtocol;
-  readonly protocols: readonly AnyProtocol[];
+  readonly protocols: readonly P[];
   readonly checks?: readonly AnyCheck[] | undefined;
   readonly actions?: readonly AnyAction[] | undefined;
   readonly messages?: readonly AnyMessageKind[] | undefined;
-  readonly roster: RosterInput;
+  readonly roster: NoInfer<RosterInput<R["name"], BindingFieldOf<P>, P["name"]>>;
   readonly hooks?: HooksDecl | undefined;
 }
 
@@ -122,7 +133,9 @@ export interface Installation {
   readonly hooks?: HooksDecl;
 }
 
-export function installation(def: InstallationInput): Installation {
+export function installation<R extends AnyRole, P extends AnyProtocol>(
+  def: InstallationInput<R, P>,
+): Installation {
   return Object.freeze({
     kind: "installation",
     name: def.name,
@@ -526,7 +539,12 @@ function registerCheck(ctx: CompileCtx, c: AnyCheck, path: string): string {
 }
 
 function registerAction(ctx: CompileCtx, a: AnyAction, path: string): string {
-  checkNsOrId(a.id, `${path}.id`);
+  if (!ACTION_ID_RE.test(a.id)) {
+    fail(
+      `${path}.id`,
+      `action id ${JSON.stringify(a.id)} must match <installation>/action/<name>/<version>; std actions are telar.std/action/<name>/1`,
+    );
+  }
   const input = lowerContract(ctx, a.input, `${path}.input`);
   const output = lowerContract(ctx, a.output, `${path}.output`);
   if (a.class !== undefined && !ctx.classNames.has(a.class.name)) {
@@ -1298,6 +1316,10 @@ function lowerRoster(roster: RosterInput): RosterDecl {
     }
     seating[k] = v;
   }
+  const bindings: Record<string, RoleBindingDecl> = {};
+  for (const [k, v] of Object.entries(roster.bindings ?? {})) {
+    if (v !== undefined) bindings[checkId(k, `roster.bindings.${k}`)] = v;
+  }
   const caps: Record<string, number> = {};
   for (const [k, v] of Object.entries(roster.caps)) {
     if (!Number.isFinite(v) || v <= 0 || v > 1) {
@@ -1321,6 +1343,7 @@ function lowerRoster(roster: RosterInput): RosterDecl {
   }
   return {
     seating,
+    ...(roster.bindings !== undefined ? { bindings } : {}),
     caps,
     ...(roster.spendCapUsd !== undefined ? { spendCapUsd: roster.spendCapUsd } : {}),
     grants,

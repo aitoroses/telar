@@ -1,0 +1,15 @@
+expect: a keyed seat owes exactly under its key violated
+bug: a field key admits any case that has the field, so a seat for one project owes on every project
+
+diff --git a/crates/telar-core/src/seat/lib/mod.rs b/crates/telar-core/src/seat/lib/mod.rs
+--- a/crates/telar-core/src/seat/lib/mod.rs
++++ b/crates/telar-core/src/seat/lib/mod.rs
+@@ -269,7 +269,7 @@
+     match seat.binding() {
+         SeatKey::Case { case_id } => case_id == case.id,
+         SeatKey::All => !case_bound,
+-        SeatKey::Field { field, value } => !case_bound && case.field(field) == Some(value.as_str()),
++        SeatKey::Field { field, .. } => !case_bound && case.field(field).is_some(),
+         SeatKey::Ancestor { protocol, case_id } => {
+             !case_bound && case.nearest(protocol) == Some(case_id)
+         }

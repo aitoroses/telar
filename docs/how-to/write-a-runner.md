@@ -1,10 +1,30 @@
-# How to write an installation runner
+# How to use and write a seat runner
 
-Build a minimal installation runner with `defineRunner`, grant its executable in the roster, and run it against a fake binary on `PATH`.
+Every installation lists the runners its teams may pick — there is no implicit default. Start by listing `claudeCodeRunner` from `telar/std` with the `process` grant, then follow its implementation (`packages/telar/src/std/claude-code.ts`) to write your own runner with `defineRunner`.
 
-## 1. Define the runner
+## 0. Use `claudeCodeRunner` from `telar/std`
 
-Pick a `RunnerId` (`<installation>/runner/<name>/<v>`), supply a Standard Schema v1 `options` validator (or `Schema.toStandardSchemaV1(...)` with Effect Schema), and implement `wake`, `poll`, and `end`:
+```ts
+import { defineInstallation } from "telar/spec";
+import { claudeCodeRunner } from "telar/std";
+
+export const acme = defineInstallation({
+  name: "acme",
+  capabilities: ["process"],
+  runners: [claudeCodeRunner],
+  spec: ({ name }) => ({
+    /* ...protocols, roles, classes... */
+    roster: { seating: {}, caps: {}, grants: { "telar.std": { process: [{ executable: "claude", argsPrefix: [] }] } } },
+  }),
+});
+export const { declare, call } = acme;
+```
+
+In `telar.config.ts`: `seating: { runner: "telar.std/runner/claude-code/1", options: { model: "sonnet", effort: "high" } }`.
+
+## 1. Define a custom runner (following `claudeCodeRunner`)
+
+`claudeCodeRunner` is built on `defineRunner` and `powers.process`. For any other tool, pick a `RunnerId` (`<installation>/runner/<name>/<v>`), supply a Standard Schema v1 `options` validator (or `Schema.toStandardSchemaV1(...)` with Effect Schema), and implement `wake`, `poll`, and `end`:
 
 ```ts
 import { defineInstallation, defineRunner, type StandardSchema } from "telar/spec";
@@ -61,13 +81,13 @@ export const fakeRunner = defineRunner({
 
 ## 2. Register the runner, capability, and grant
 
-Pass `runners: [fakeRunner]` and `capabilities: ["process"]` to `defineInstallation`, and grant `fake-agent` to `"acme"` in `roster.grants`:
+Pass `runners: [claudeCodeRunner, fakeRunner]` and `capabilities: ["process"]` to `defineInstallation`, and grant each runner's binary under its id's namespace in `roster.grants`:
 
 ```ts
 export const acme = defineInstallation({
   name: "acme",
   capabilities: ["process"],
-  runners: [fakeRunner],
+  runners: [claudeCodeRunner, fakeRunner],
   spec: ({ name }) => ({
     /* ...protocols, roles, classes... */
     roster: { seating: {}, caps: {}, grants: { acme: { process: [{ executable: "fake-agent", argsPrefix: [] }] } } },
@@ -92,12 +112,12 @@ telar check
 PATH="$PWD/bin:$PATH" telar host --once
 ```
 
-- `telar check` rejects unknown runner ids and invalid options in `tsrs` first and via `UNKNOWN_RUNNER` / `INVALID_SEATING` admission second.
-- Dropping `fake-agent` from `roster.grants.acme.process` fails `telar host --once` with `GRANT_REFUSED`; removing it from `PATH` fails with `RUNNER_NOT_FOUND`.
+- `telar check` rejects unknown or omitted runners and invalid options in `tsrs` first and via `UNKNOWN_RUNNER` / `INVALID_SEATING` admission second.
+- Dropping a binary from `roster.grants[<runner-namespace>].process` fails `telar host --once` with `GRANT_REFUSED`; removing it from `PATH` fails with `RUNNER_NOT_FOUND`.
 
 ## 4. Verify with the runner contract suite
 
-Run `checkRunner` from `telar/contract` in your unit tests to prove `wake`, resume, `poll` work deduplication, `ended` → `end`, and `GRANT_REFUSED`:
+Run `checkRunner` from `telar/contract` in your unit tests (the same suite `claudeCodeRunner` passes) to prove `wake`, resume, `poll` work deduplication, `ended` → `end`, and `GRANT_REFUSED`:
 
 ```ts
 import { checkRunner } from "telar/contract";

@@ -96,7 +96,7 @@ export default installation.config({
       );
       expect(casesObj.query).toBe("cases");
       const cases = decodeQueryRows(
-        { name: "cases", sql: "SELECT 1", row: CasesRow },
+        { name: "cases", args: {}, sql: "SELECT 1", row: CasesRow },
         casesObj.rows,
       );
       expect(cases).toHaveLength(1);
@@ -118,7 +118,7 @@ export default installation.config({
       );
       expect(storyObj.query).toBe("case-story");
       const story = decodeQueryRows(
-        { name: "case-story", sql: "SELECT 1", row: CaseStoryRow },
+        { name: "case-story", args: {}, sql: "SELECT 1", row: CaseStoryRow },
         storyObj.rows,
       );
       expect(story).toHaveLength(1);

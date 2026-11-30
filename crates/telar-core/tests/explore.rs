@@ -5,6 +5,7 @@ mod tests {
     use std::collections::hash_map::DefaultHasher;
     use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::hash::{Hash, Hasher};
+    use std::iter::successors;
     use std::num::NonZeroUsize;
     use std::rc::Rc;
     use std::sync::OnceLock;
@@ -15,8 +16,8 @@ mod tests {
         SendMessageRequest, replay_from_store,
     };
     use telar_core::protocol::{
-        BoundKey, CaseId, DataMap, ExactJson, FactId, InstallationSpec, MessageKindName, NeedSpec,
-        NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StoredInstallationSpec,
+        BoundKey, CaseId, DataMap, ExactJson, FactId, FieldName, InstallationSpec, MessageKindName,
+        NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StoredInstallationSpec,
         ValidatorRegistry, validate_data_map,
     };
     use telar_core::seat::{SeatId, SeatKey, SeatRecord, ViewKind};
@@ -76,7 +77,6 @@ mod tests {
     const START: i64 = 100;
     const WITHIN: i64 = 10;
     const LATE: i64 = 110;
-    const LATE_SEAT: &str = "s-000004";
     const MISSES: usize = 2;
 
     type Eng = Engine<MemoryTrailStore, ManualClock>;
@@ -255,7 +255,7 @@ mod tests {
         }
     }
 
-    struct SendPolicy(Rc<Cell<i64>>, Hooked, Profile);
+    struct SendPolicy(Rc<Cell<i64>>, Hooked, Profile, Rc<Cell<u64>>);
 
     impl SendGate for SendPolicy {
         fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
@@ -267,7 +267,10 @@ mod tests {
             };
             self.1.borrow_mut().push((message.clone(), origin.clone()));
             let odd = message.as_str().ends_with(['1', '3', '5', '7', '9']);
-            let (early, late) = (self.0.get() <= LATE, input.seat.id.as_str() == LATE_SEAT);
+            let (early, late) = (
+                self.0.get() <= LATE,
+                input.seat.id == SeatId::from_counter(self.3.get()),
+            );
             let held = if matches!(origin, Some(SendOrigin::Seat { .. })) {
                 early || !late
             } else {
@@ -386,7 +389,13 @@ mod tests {
         let now = Rc::new(Cell::new(START));
         let clock = ManualClock::new(TimestampMs::new(START));
         let hooked = Hooked::default();
-        let gate = SendPolicy(Rc::clone(&now), Rc::clone(&hooked), profile);
+        let late = Rc::new(Cell::new(0));
+        let gate = SendPolicy(
+            Rc::clone(&now),
+            Rc::clone(&hooked),
+            profile,
+            Rc::clone(&late),
+        );
         let mut eng = Engine::new(
             spec,
             MemoryTrailStore::new(),
@@ -397,21 +406,21 @@ mod tests {
         .unwrap();
         let area = payload(&[("area", "alpha")]);
         let root = eng.open_case(&ProtocolName::new("conv").unwrap(), area);
+        let root = root.unwrap().case_id;
         let reader = SeatKey::Case {
-            case_id: root.unwrap().case_id,
-        };
-        let scope = SeatKey::Scope {
-            scope: NonEmptyString::new("alpha").unwrap(),
+            case_id: root.clone(),
         };
         let bindings = [
             ("cos", SeatKey::All),
             ("owner", SeatKey::All),
-            ("lead", scope),
+            ("lead", field("project", "alpha")),
         ];
         let blind = (profile == Profile::Blind).then_some(("owner", reader));
-        let bound = bindings.into_iter().chain(blind);
+        let keyed = keyed_seats(profile, root);
+        let bound = bindings.into_iter().chain(blind).chain(keyed);
         let seats = bound.map(|(r, b)| eng.bind_seat(role(r), b).unwrap().seat_id);
-        let seats = seats.collect();
+        let seats: Vec<SeatId> = seats.collect();
+        late.set(late_seat(seats.len()));
         World {
             eng,
             seats,
@@ -477,7 +486,7 @@ mod tests {
     fn receipt_seat(w: &World, kind: Receipt) -> SeatId {
         match kind {
             Receipt::Stranger => w.seat(Who::Cos).clone(),
-            Receipt::Late => SeatId::from_counter(4),
+            Receipt::Late => SeatId::from_counter(late_seat(w.seats.len())),
             Receipt::Read | Receipt::Ack => w.seat(Who::Owner).clone(),
         }
     }
@@ -584,19 +593,42 @@ mod tests {
 
     fn story(path: &[Op]) -> String {
         let mut w = build(&path[..1]);
-        let reader = if matches!(path[0], Op::Start(Profile::Blind)) {
-            ", owner@c-000001"
+        let (reader, keyed) = if matches!(path[0], Op::Start(Profile::Blind)) {
+            (", owner@c-000001", ", owner@area=alpha")
         } else {
-            ""
+            ("", "")
         };
         let mut steps = vec![format!(
-            "open conv area=alpha; seat cos, owner, lead@alpha{reader}"
+            "open conv area=alpha; seat cos, owner, lead@project=alpha{reader}, lead@project=beta, lead@conv:c-000001{keyed}"
         )];
         for op in &path[1..] {
             steps.push(describe(&w, *op));
             drop(apply(&mut w, *op));
         }
         steps.join("\n  then ")
+    }
+
+    fn late_seat(starting: usize) -> u64 {
+        u64::try_from(starting).unwrap().checked_add(1).unwrap()
+    }
+
+    fn keyed_seats(profile: Profile, root: CaseId) -> Vec<(&'static str, SeatKey)> {
+        let area = SeatKey::Ancestor {
+            protocol: ProtocolName::new("conv").unwrap(),
+            case_id: root,
+        };
+        let mut keyed = vec![("lead", field("project", "beta")), ("lead", area)];
+        if profile == Profile::Blind {
+            keyed.push(("owner", field("area", "alpha")));
+        }
+        keyed
+    }
+
+    fn field(name: &str, value: &str) -> SeatKey {
+        SeatKey::Field {
+            field: FieldName::new(name).unwrap(),
+            value: NonEmptyString::new(value).unwrap(),
+        }
     }
 
     fn violated(property: &str, detail: &str, path: &[Op]) -> ! {
@@ -1337,6 +1369,69 @@ mod tests {
         }
     }
 
+    fn key_admits(w: &World, key: &SeatKey, case_id: &CaseId) -> bool {
+        let Some(snap) = w.eng.snapshot(case_id) else {
+            return false;
+        };
+        match key {
+            SeatKey::Case { case_id: c } => c == case_id,
+            SeatKey::All => true,
+            SeatKey::Field { field, value } => {
+                snap.data().get(field.as_str()).and_then(ExactJson::as_str) == Some(value.as_str())
+            }
+            SeatKey::Ancestor {
+                protocol,
+                case_id: a,
+            } => {
+                let up = |s: &&CaseSnapshot| s.parent().and_then(|p| w.eng.snapshot(p));
+                let nearest = successors(Some(snap), up).find(|s| s.protocol() == protocol);
+                nearest.is_some_and(|s| s.id() == a)
+            }
+        }
+    }
+
+    fn keyed_mismatch(
+        w: &World,
+        (seat, shown): (&SeatRecord, &[OpenDebt]),
+        case_id: &CaseId,
+        owed: &[OpenDebt],
+    ) -> bool {
+        let admits = key_admits(w, seat.binding(), case_id) && !blind_for(w, case_id, seat.role());
+        let mut owed = owed
+            .iter()
+            .filter(|d| *d.subject() == State && d.role() == seat.role());
+        owed.any(|d| {
+            let payable = admits && d.seat_label().is_none_or(|l| seat.holds(l));
+            shown.contains(d) != payable
+        })
+    }
+
+    fn check_keyed(w: &World, path: &[Op]) {
+        let keyed: Vec<_> = w
+            .eng
+            .seats()
+            .iter()
+            .filter(|(_, seat)| {
+                let keyed = matches!(
+                    seat.binding(),
+                    SeatKey::Field { .. } | SeatKey::Ancestor { .. }
+                );
+                keyed && seat.as_active().is_some()
+            })
+            .map(|(id, seat)| (id, seat, w.eng.seat_debts(id)))
+            .collect();
+        for case_id in w.eng.snapshots().keys() {
+            let owed = w.eng.debts(case_id);
+            let wrong = keyed
+                .iter()
+                .find(|(_, seat, shown)| keyed_mismatch(w, (seat, shown), case_id, &owed));
+            if let Some((seat_id, _, _)) = wrong {
+                let d = format!("{seat_id} owes against its key on {case_id}");
+                violated("a keyed seat owes exactly under its key", &d, path);
+            }
+        }
+    }
+
     const MARKERS: [&str; 4] = [
         "links_bounds",
         "tracks_delivery",
@@ -1854,6 +1949,7 @@ mod tests {
             check_open_markers(before, w, &after, path);
         }
         check_blind(before, w, &after, path);
+        check_keyed(w, path);
         check_hook_origins(w, &after, path);
         check_batch(before, &after, res, path);
         check_bound(before, w, op, res, path);

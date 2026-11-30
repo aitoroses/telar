@@ -14,9 +14,10 @@ mod tests {
         answer_instructions, replay_from_store_with,
     };
     use telar_core::protocol::{
-        CaseId, CheckId, DataMap, EvaluatorId, ExactJson, FactId, FieldProblem, InstallationSpec,
-        JsonInteger, JsonPointer, MessageKindName, NamespacedName, NonEmptyString, ProblemCode,
-        ProtocolName, RoleName, ValidatorId, ValidatorRegistry, ValueValidator, parse_exact_json,
+        CaseId, CheckId, DataMap, EvaluatorId, ExactJson, FactId, FieldName, FieldProblem,
+        InstallationSpec, JsonInteger, JsonPointer, MessageKindName, NamespacedName,
+        NonEmptyString, ProblemCode, ProtocolName, RoleName, ValidatorId, ValidatorRegistry,
+        ValueValidator, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{
@@ -1784,7 +1785,10 @@ mod tests {
             RoleName::new("lead").unwrap(),
             NonEmptyString::new("x").unwrap(),
         );
-        let outsider = SeatKey::Scope { scope };
+        let outsider = SeatKey::Field {
+            field: FieldName::new("scope").unwrap(),
+            value: scope,
+        };
         let outsider = w.eng.bind_seat(role.clone(), outsider).unwrap().seat_id;
         let (no_case, no_seat) = (CaseId::new("c-999999").unwrap(), SeatId::from_counter(99));
         let no_message = FactId::new("f-999999").unwrap();

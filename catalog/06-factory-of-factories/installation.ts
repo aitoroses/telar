@@ -2,7 +2,7 @@
 // Demands: the spec as data; an installation as another's world.
 // Roles: the user, who orders a founding; a founder, who writes the spec of an installation.
 // Work: a founding. The founder sends a spec as telar.spec/1 JSON, the world says whether it is sound, installs it and sees it run.
-// World: telar itself. `telar.spec-sound` admits the spec, `telar.install` installs it once and cannot be undone, `telar.ran` says the founded installation has run a case.
+// World: telar itself. `telar.spec-sound` admits the spec, `factories/action/install/1` installs it once and cannot be undone, `telar.ran` says the founded installation has run a case.
 // Trail: the factory's trail holds the founded spec as case data; the founded installation keeps a trail of its own.
 // Human interface: the user opens a founding and closes the factory; the founded installation has humans of its own.
 // Measures: spend per founding, and the founded installation's own measures.
@@ -73,7 +73,7 @@ const specDraft = contract("spec-draft", { installation: nonEmpty, spec: nonEmpt
 const closeFactory = contract("close-factory", t.union({ Close: {} }));
 
 const specSound = check("telar.spec-sound", { input: contract("spec-input", { spec: nonEmpty }) });
-const install = action("telar.install", {
+const install = action("factories/action/install/1", {
   input: contract("install-input", { spec: nonEmpty }),
   output: contract("installed", { installation: nonEmpty }),
   class: usersYes,
@@ -159,7 +159,7 @@ export const factories = defineInstallation({
       spec,
       world: {
         clockStart: "2026-01-01T00:00:00Z",
-        actions: { "telar.install": { returns: { installation: "releases" } } },
+        actions: { "factories/action/install/1": { returns: { installation: "releases" } } },
       },
     })
       .open("$factory", { protocol: factory, data: { name: "main" } })
@@ -189,7 +189,7 @@ export const factories = defineInstallation({
               scope: "step",
               counts: [
                 {
-                  match: { kind: "action-completed", action: "telar.install", ok: true },
+                  match: { kind: "action-completed", action: "factories/action/install/1", ok: true },
                   equals: 1,
                 },
               ],

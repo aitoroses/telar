@@ -501,8 +501,11 @@ function bindSeatWire(input: BindSeatInput, alias: string): Rec {
   if (input.binding === "case") {
     return { ...base, case: refAlias(input.case) };
   }
-  if (input.binding === "scope") {
-    return { ...base, scope: input.scope };
+  if (input.binding === "field") {
+    return { ...base, field: input.field, value: input.value };
+  }
+  if (input.binding === "ancestor") {
+    return { ...base, protocol: resolveProtocol(input.protocol), case: refAlias(input.case) };
   }
   return base;
 }
@@ -517,6 +520,7 @@ function worldEventWire(event: WorldEventInput): Rec {
         args: event.args,
         ok: event.ok,
         hint: event.hint,
+        evidence: event.evidence,
       }),
     };
   }

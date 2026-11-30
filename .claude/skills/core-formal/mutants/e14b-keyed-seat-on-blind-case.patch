@@ -1,0 +1,15 @@
+expect: blind case binds its seats violated
+bug: a field key ignores the view policy, so a keyed seat answers and owes on a case that is blind for its role
+
+diff --git a/crates/telar-core/src/seat/lib/mod.rs b/crates/telar-core/src/seat/lib/mod.rs
+--- a/crates/telar-core/src/seat/lib/mod.rs
++++ b/crates/telar-core/src/seat/lib/mod.rs
+@@ -269,7 +269,7 @@
+     match seat.binding() {
+         SeatKey::Case { case_id } => case_id == case.id,
+         SeatKey::All => !case_bound,
+-        SeatKey::Field { field, value } => !case_bound && case.field(field) == Some(value.as_str()),
++        SeatKey::Field { field, value } => case.field(field) == Some(value.as_str()),
+         SeatKey::Ancestor { protocol, case_id } => {
+             !case_bound && case.nearest(protocol) == Some(case_id)
+         }

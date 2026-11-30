@@ -26,6 +26,7 @@ use crate::seat::{
 };
 use crate::trail::{AnswerShape, BoundResolution, Fact, MessageOrigin, OpenOrigin, SourceEvent};
 use crate::world::{SendOrigin, TimestampMs};
+use core::iter::once;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn inv_ans(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
@@ -100,11 +101,32 @@ pub(super) fn apply_open_t5a(
         data: data.clone(),
         cancel_reason: None,
     };
-    table.cases.insert(
-        case_id.clone(),
-        CaseRecord::new_open(snapshot, resolve_effective_bounds(proto, data), rules),
-    );
+    insert_open(table, snapshot, proto, rules);
     Ok(())
+}
+
+fn insert_open(
+    table: &mut CaseTable,
+    snapshot: CaseSnapshot,
+    proto: &ProtocolSpec,
+    rules: OpenRules,
+) {
+    let bounds = resolve_effective_bounds(proto, &snapshot.data);
+    let inherited = snapshot
+        .parent
+        .as_ref()
+        .and_then(|pid| table.cases.get(pid));
+    let lineage = once((snapshot.protocol.clone(), snapshot.id.clone()))
+        .chain(
+            inherited
+                .into_iter()
+                .flat_map(|p| p.lineage.iter().cloned()),
+        )
+        .collect();
+    let id = snapshot.id.clone();
+    table
+        .cases
+        .insert(id, CaseRecord::new_open(snapshot, bounds, rules, lineage));
 }
 
 fn open_rules(

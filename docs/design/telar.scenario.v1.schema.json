@@ -238,12 +238,27 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "binding", "role", "scope", "as"],
+          "required": ["kind", "binding", "role", "field", "value", "as"],
           "properties": {
             "kind": { "const": "bind-seat" },
-            "binding": { "const": "scope" },
+            "binding": { "const": "field" },
             "role": { "type": "string", "minLength": 1 },
-            "scope": { "type": "string", "minLength": 1 },
+            "field": { "type": "string", "minLength": 1 },
+            "value": { "type": "string", "minLength": 1 },
+            "as": { "type": "string", "minLength": 1 },
+            "labels": { "$ref": "#/$defs/seatLabels" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "binding", "role", "protocol", "case", "as"],
+          "properties": {
+            "kind": { "const": "bind-seat" },
+            "binding": { "const": "ancestor" },
+            "role": { "type": "string", "minLength": 1 },
+            "protocol": { "type": "string", "minLength": 1 },
+            "case": { "type": "string", "minLength": 1 },
             "as": { "type": "string", "minLength": 1 },
             "labels": { "$ref": "#/$defs/seatLabels" }
           }
@@ -350,7 +365,30 @@
                     "check": { "type": "string", "minLength": 1 },
                     "args": { "$ref": "#/$defs/jsonObject" },
                     "ok": { "type": "boolean" },
-                    "hint": { "type": "string" }
+                    "hint": { "type": "string" },
+                    "evidence": {
+                      "description": "Observer evidence written on the check-observed fact, as telar.trail/1 check-observed.evidence. Not together with hint.",
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "refs": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["kind"],
+                            "properties": {
+                              "kind": { "type": "string", "minLength": 1 },
+                              "id": { "type": "string", "minLength": 1 },
+                              "url": { "type": "string", "minLength": 1 }
+                            }
+                          }
+                        },
+                        "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+                        "durationMs": { "type": "integer", "minimum": 0 },
+                        "readings": { "type": "object", "additionalProperties": { "type": "number" } }
+                      }
+                    }
                   }
                 },
                 {
