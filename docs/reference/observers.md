@@ -15,10 +15,50 @@ type Readings = Record<string, number>
 ```
 
 - `{"$check": "<arg>"}` inside `params` resolves to the check's own input arg `<arg>`, verified against the check's `input` schema at spec admission.
-- `telar host` executes declared observers as grantee `telar.std` under the spec's `roster.grants["telar.std"]`.
+- An observer's powers are granted under its id's namespace: `telar.std/...` observers under `roster.grants["telar.std"]`, `acme/observe/<name>/<v>` under `roster.grants.acme`.
 - When an observer answers `ok: null`, no `check-observed` fact is written and the check stays awaited.
 - When an observer answers `ok: true | false`, `telar` writes `check-observed` with optional `evidence` (omitted when empty).
 - Observer failures are isolated per awaited check: the pass continues for other checks, and the failed check carries `{ code, message, fix }` in `awaitedChecks` of `telar.show/1`.
+
+## An installation's observers
+
+An installation fills the observer seam with `defineObserver` from `telar/spec` and lists it in `defineInstallation({ observers })`:
+
+```ts
+const flag = defineObserver({
+  id: "acme/observe/flag/1",                    // <namespace>/observe/<name>/<v>
+  params: flagParams,                           // Standard Schema, after $check resolution
+  observe: ({ check, args, params }, powers) => {
+    const out = powers.process({ executable: params.executable, args: [], stdin: JSON.stringify({ check, args }) });
+    return { ok: out.stdout.trim() === "on", evidence: { refs: [{ kind: "flag", id: check }] } };
+  },
+});
+```
+
+### The contract: `checkObserver`
+
+`checkObserver(observer, fixture)` from `telar/contract` returns the rules an observer breaks, or `[]`:
+
+```ts
+checkObserver(flag, {
+  params: { executable: "flags" },
+  invalidParams: [{ params: { executable: "" }, path: ["executable"] }],
+  cases: [
+    { check: "launch", args: { env: "prod" }, powers: world("on"), ok: true },
+    { check: "launch", args: { env: "prod" }, powers: world("pending"), ok: null },
+  ],
+});
+```
+
+| Rule | Holds when |
+|---|---|
+| `id` | the id is `<namespace>/observe/<name>/<v>`. |
+| `params` | `params` is admitted and each `invalidParams` entry is refused at its `path`. |
+| `answer` | each case answers its `ok`. |
+| `evidence` | `ok: null` carries no evidence; `refs[].kind` is non-empty, `status` an integer 100–599, `durationMs` a non-negative integer, `readings` finite numbers. |
+| `pure` | the same input and powers give the same answer. |
+
+The Rust `http-status/1` and `github-checks/1` run the same kind of cases, with network stubs in place of powers, from [`docs/design/observers/std-http.json`](../design/observers/std-http.json).
 
 ## Standard observers
 
@@ -75,7 +115,7 @@ Runs a single granted executable with `{ "check": "<id>", "args": { ... } }` on 
 
 | Code | Meaning |
 |---|---|
-| `GRANT_REFUSED` | `telar.std` lacks the required `network` or `process` grant in `roster.grants`. |
+| `GRANT_REFUSED` | The observer's namespace lacks the required `network` or `process` grant in `roster.grants`. |
 | `SECRET_NOT_FOUND` | Named `secretRef` is missing from `secrets.json`. |
 | `SECRET_ERROR` | `secrets.json` could not be read or parsed. |
 | `INVALID_OBSERVER_PARAMS` | `observe.params` is missing a required field or lookup key. |

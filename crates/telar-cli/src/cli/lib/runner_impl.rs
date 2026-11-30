@@ -11,7 +11,7 @@ use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use telar_core::case::Refusal;
-use telar_core::protocol::{ExactJson, data_map_to_value, parse_exact_json};
+use telar_core::protocol::{ExactJson, RosterSpec, data_map_to_value, parse_exact_json};
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, PowerKind};
 use telar_js::JsProcessBridge;
 use telar_powers::clock::ClockPower;
@@ -371,20 +371,24 @@ struct JsProcessReq {
     stdin: Option<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    grantee: Option<String>,
 }
 
 struct GrantedJsProcessBridge {
-    issuer: GrantIssuer,
-    grantee: String,
+    roster: RosterSpec,
+    installation: String,
     cwd: PathBuf,
     last_refusal: Mutex<Option<Refusal>>,
 }
 
 impl GrantedJsProcessBridge {
-    fn new(config: &HostConfig, grantee: String) -> Self {
+    fn new(config: &HostConfig, installation: String) -> Self {
         Self {
-            issuer: GrantIssuer::from_roster(config.spec.roster(), &grantee),
-            grantee,
+            roster: config.spec.roster().clone(),
+            installation,
             cwd: config.checkout_dir.clone(),
             last_refusal: Mutex::new(None),
         }
@@ -415,16 +419,21 @@ impl JsProcessBridge for GrantedJsProcessBridge {
             Ok(c) => c,
             Err(e) => return js_err("RUNNER_ERROR", &e.to_string()),
         };
-        let Ok(grant) = self.issuer.issue(PowerKind::Process {
+        let grantee = req.grantee.unwrap_or_else(|| self.installation.clone());
+        let issuer = GrantIssuer::from_roster(&self.roster, &grantee);
+        let Ok(grant) = issuer.issue(PowerKind::Process {
             allowed_execs: vec![allowed],
         }) else {
-            return self.record(grant_refused(&self.grantee, &req.executable));
+            return self.record(grant_refused(&grantee, &req.executable));
         };
         let Ok(power) = ProcessPower::from_grant(grant) else {
-            return self.record(grant_refused(&self.grantee, &req.executable));
+            return self.record(grant_refused(&grantee, &req.executable));
         };
+        let cwd = req
+            .cwd
+            .map_or_else(|| self.cwd.clone(), |dir| self.cwd.join(dir));
         let mut cmd = CommandRequest::new(&req.executable, req.args)
-            .with_cwd(self.cwd.clone())
+            .with_cwd(cwd)
             .with_env(req.env.into_iter().collect());
         if let Some(stdin) = req.stdin {
             cmd = cmd.with_stdin(stdin);
@@ -432,7 +441,7 @@ impl JsProcessBridge for GrantedJsProcessBridge {
         match power.run_command(&cmd) {
             Ok(o) => json!({ "ok": true, "exitCode": o.exit_code(), "stdout": o.stdout(), "stderr": o.stderr() }).to_string(),
             Err(ProcessError::NotFound { executable }) => self.record(not_found(&executable)),
-            Err(ProcessError::CommandNotGranted { .. }) => self.record(grant_refused(&self.grantee, &req.executable)),
+            Err(ProcessError::CommandNotGranted { .. }) => self.record(grant_refused(&grantee, &req.executable)),
             Err(err) => js_err("RUNNER_ERROR", &err.to_string()),
         }
     }
@@ -504,6 +513,8 @@ impl InstallationWorld {
     pub(super) fn exchange(&mut self, point: &str, args: Value) -> Result<Value, String> {
         let code = if point.starts_with("source:") {
             "SOURCE_ERROR"
+        } else if point.starts_with("observer:") {
+            "OBSERVER_ERROR"
         } else {
             "RUNNER_ERROR"
         };

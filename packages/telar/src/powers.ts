@@ -3,6 +3,7 @@ export interface WorldProcessRequest {
   readonly args?: readonly string[];
   readonly stdin?: string;
   readonly env?: Readonly<Record<string, string>>;
+  readonly cwd?: string;
 }
 
 export interface WorldProcessResult {
@@ -29,7 +30,12 @@ function isRec(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function hostWorldPowers(): WorldPowers {
+/** The namespace of a piece's id: its powers are granted under `roster.grants[<namespace>]`. */
+export function idNamespace(id: string): string {
+  return id.split("/")[0] ?? id;
+}
+
+export function hostWorldPowers(grantee: string): WorldPowers {
   return Object.freeze({
     process(req: WorldProcessRequest): WorldProcessResult {
       const bridge: unknown = Reflect.get(globalThis, "__telar_process");
@@ -39,7 +45,9 @@ export function hostWorldPowers(): WorldPowers {
           `process power for ${JSON.stringify(req.executable)} is not granted; declare capabilities: ["process"] and grant the executable in roster.grants`,
         );
       }
-      const rawReply: unknown = Reflect.apply(bridge, undefined, [JSON.stringify(req)]);
+      const rawReply: unknown = Reflect.apply(bridge, undefined, [
+        JSON.stringify({ ...req, grantee }),
+      ]);
       if (typeof rawReply !== "string") {
         throw new PowerError("POWER_ERROR", "host process bridge returned a non-string reply");
       }

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. 2026-11-30, from [telar-proto#29](https://github.com/aitoroses/telar-proto/issues/29) decisions 2 and 23, [ADR 0010](0010-the-spec-is-data-with-no-expression-language.md), and [ADR 0013](0013-plugins-get-the-four-powers-only-through-grants.md). Amended 2026-11-30 for F3 observer evidence ([telar#205](https://github.com/aitoroses/telar/issues/205)).
+Accepted. 2026-11-30, from [telar-proto#29](https://github.com/aitoroses/telar-proto/issues/29) decisions 2 and 23, [ADR 0010](0010-the-spec-is-data-with-no-expression-language.md), and [ADR 0013](0013-plugins-get-the-four-powers-only-through-grants.md). Amended 2026-11-30 for F3 observer evidence ([telar#205](https://github.com/aitoroses/telar/issues/205)), and 2026-11-30 for W67 (an installation fills the observer seam).
 
 ## Context
 
@@ -34,3 +34,11 @@ Std observers answer `{ ok, evidence }` rather than a bare boolean, and `check-o
 - `readings`: map of named exact JSON numbers for measure observations (reported by `command/1`).
 
 When an observer answers `ok: null`, no `check-observed` fact is written. Because `evidence` is optional and omitted when empty, `telar.trail/1` keeps its version and existing trails without `evidence` replay identically.
+
+## Amendment (2026-11-30, W67: an installation fills the observer seam)
+
+std is an example, not a privilege (W67). An installation fills the observer seam through the public API, as it fills runners ([ADR 0046](0046-seat-runners-are-world.md)) and sources ([ADR 0047](0047-a-world-event-opens-a-case.md)):
+
+1. **An installation declares observers with `defineObserver`.** `defineObserver({ id, params, observe })` in `telar/spec` declares `<namespace>/observe/<name>/<v>`. `params` is a Standard Schema for the params after `$check` resolution. `observe({ check, args, params }, powers)` answers `{ ok: true | false | null, evidence? }`. `defineInstallation({ observers })` lists them.
+2. **A piece's powers are granted under its id's namespace**, for runners, sources and observers. Decision 3 becomes "under the grants of the observer's namespace": `acme/observe/flag/1` runs under `roster.grants.acme`, and `telar.std/...` observers stay under `roster.grants["telar.std"]` whichever installation lists them.
+3. **One contract for both languages.** `checkObserver(observer, fixture)` in `telar/contract` checks the id, the refusal of invalid params at their path, each case's answer, that `ok: null` carries no evidence, that evidence is well formed, and that an observation is a function of its input and powers. The Rust `http-status` and `github-checks` run the same kind of cases from `docs/design/observers/std-http.json`.
