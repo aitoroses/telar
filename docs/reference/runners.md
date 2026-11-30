@@ -20,7 +20,7 @@ interface RunnerReport {
 }
 ```
 
-- **`holder` / `readings`**: well-known holder keys (`runner`, `model`, `effort`, `account`, `runtime`, `thread`) and reading keys (`tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`). Unknown values are absent, never `0`. `work.id` is unique per `ref`. The host merges each report's `holder` into the seat's holder on the trail ([Trail](trail.md#seat-labels-and-holder)). Each `work` entry not yet on the trail becomes one `work-recorded` fact ([Trail](trail.md#work-and-its-cost)).
+- **`holder` / `readings`**: well-known holder keys (`runner`, `model`, `effort`, `account`, `runtime`, `thread`) and reading keys (`tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`). Unknown values are absent, never `0`. `work.id` is unique per `ref`. The host merges each report's `holder` into the seat's holder on the trail, with the report's `ref` under the reserved key `ref` ([Trail](trail.md#seat-labels-and-holder)). A runner may not report `holder.ref`. Each `work` entry not yet on the trail becomes one `work-recorded` fact ([Trail](trail.md#work-and-its-cost)).
 
 ## When the host calls `wake`, `poll`, and `end`
 
@@ -33,7 +33,7 @@ Only `telar host` calls these, once per pass, for each active seat:
 | Seat is `working` (or has an active `ref`) | `poll` | Reports `state` (`working` / `idle` / `ended`) and completed `work` |
 | Seat is closed (case ended) or `poll` returns `ended` | `end` | Archives or tears down the thread and whatever it set up for `seat`, and clears `ref` |
 
-**One seat's failure stays with that seat.** When `wake`, `poll` or `end` throws (including `GRANT_REFUSED` and `RUNNER_NOT_FOUND`), the host writes `seat <id> (tried again on the next pass): <error>` to stderr and goes on with the other seats, and `telar host --once` still exits 0. Nothing is saved for the failed call, so the next pass makes it again: a failed `wake` wakes the seat again, and a closed seat whose `end` failed keeps its `ref` until `end` succeeds. A runner that cannot work yet, such as one waiting for a lock, throws and is called again on the next pass.
+**One seat's failure stays with that seat.** When `wake`, `poll` or `end` throws (including `GRANT_REFUSED` and `RUNNER_NOT_FOUND`), the host writes `seat <id> (tried again on the next pass): <error>` to stderr and goes on with the other seats, and `telar host --once` still exits 0. Nothing is saved for the failed call, so the next pass makes it again: a failed `wake` wakes the seat again. A seat whose cases have all ended is ended before it closes: `end` runs first, and only then are its `ref` removed and the seat closed, in one write. If `end` fails, the seat stays open with its `ref`, `end` runs again on the next pass, and new work that reaches the seat meanwhile wakes it on the same `ref`. A runner that cannot work yet, such as one waiting for a lock, throws and is called again on the next pass.
 
 ## Reading the trail: `powers.read`
 

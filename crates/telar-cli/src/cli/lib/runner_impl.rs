@@ -1,7 +1,8 @@
 use super::config::{HostConfig, SeatingConfig, SeatingMode, parse_seating};
+use super::home::InstallationHome;
 use super::host_runner::{EndRequest, PollRequest, WakeRequest};
 use super::installation::verified_installation_in;
-use super::js_transport::{HostBridges, JsTransport, installation_capabilities};
+use super::js_transport::{HostBridges, JsTransport, installation_capabilities, piece_namespace};
 use super::network_bridge::GrantedJsNetworkBridge;
 use super::read_bridge::GrantedReadBridge;
 use super::refusal::{cli_refusal, render_refusal};
@@ -25,13 +26,15 @@ use telar_std::host::{RunnerReport, format_utc_iso, parse_runner_report};
 
 pub(super) struct RunnerRegistry<'a> {
     config: &'a HostConfig,
+    home: &'a InstallationHome,
     js: RefCell<Option<InstallationWorld>>,
 }
 
 impl<'a> RunnerRegistry<'a> {
-    pub(super) const fn new(config: &'a HostConfig) -> Self {
+    pub(super) const fn new(config: &'a HostConfig, home: &'a InstallationHome) -> Self {
         Self {
             config,
+            home,
             js: RefCell::new(None),
         }
     }
@@ -72,7 +75,7 @@ impl<'a> RunnerRegistry<'a> {
     ) -> Result<T, String> {
         let mut slot = self.js.borrow_mut();
         if slot.is_none() {
-            *slot = Some(InstallationWorld::open(self.config)?);
+            *slot = Some(InstallationWorld::open(self.config, self.home)?);
         }
         let Some(runner) = slot.as_mut() else {
             return Err(String::from("RUNNER_ERROR: failed to initialize JS runner"));
@@ -442,13 +445,6 @@ fn contained_cwd(root: &Path, dir: Option<&str>) -> Result<PathBuf, Refusal> {
     Ok(out)
 }
 
-fn piece_namespace(point: &str, args: &Value) -> Option<String> {
-    let (seam, _) = point.split_once(':')?;
-    let id = args.get(seam)?.as_str()?;
-    let (namespace, _) = id.split_once('/')?;
-    Some(namespace.to_owned())
-}
-
 fn dyn_process(bridge: Arc<GrantedJsProcessBridge>) -> Arc<dyn JsProcessBridge> {
     bridge
 }
@@ -481,7 +477,7 @@ pub(super) struct InstallationWorld {
 }
 
 impl InstallationWorld {
-    pub(super) fn open(config: &HostConfig) -> Result<Self, String> {
+    pub(super) fn open(config: &HostConfig, home: &InstallationHome) -> Result<Self, String> {
         let Some((_source, module)) =
             verified_installation_in(&config.checkout_dir).map_err(|r| render_refusal(&r))?
         else {
@@ -490,7 +486,7 @@ impl InstallationWorld {
             ));
         };
         let bridge = Arc::new(GrantedJsProcessBridge::new(config));
-        let network_bridge = Arc::new(GrantedJsNetworkBridge::new(config));
+        let network_bridge = Arc::new(GrantedJsNetworkBridge::new(config, home.clone()));
         let reader = Arc::new(GrantedReadBridge::new(config.spec.roster().clone()));
         let bridges = HostBridges {
             process: Some(dyn_process(Arc::clone(&bridge))),
@@ -601,7 +597,11 @@ impl InstallationWorld {
                 code,
                 message,
             } if rid == id => {
-                let matched = refusals.iter().flatten().find(|r| r.code() == code);
+                let matched = refusals
+                    .iter()
+                    .flatten()
+                    .find(|r| r.code() == code && r.message() == message)
+                    .or_else(|| refusals.iter().flatten().find(|r| r.code() == code));
                 Err(matched.map_or_else(|| map_js_err(&code, &message), render_refusal))
             }
             StdioFrame::Answer { .. }
@@ -618,6 +618,20 @@ fn map_js_err(code: &str, message: &str) -> String {
             "GRANT_REFUSED",
             message,
             "Declare the required capability on defineInstallation and grant access in roster.grants.",
+        )),
+        "SECRET_NOT_GRANTED" => render_refusal(&cli_refusal(
+            "SECRET_NOT_GRANTED",
+            message,
+            "Add the secret name to secrets on the matching origin in roster.grants.",
+        )),
+        "SECRET_NOT_FOUND" | "SECRET_ERROR" => render_refusal(&cli_refusal(
+            if code == "SECRET_NOT_FOUND" {
+                "SECRET_NOT_FOUND"
+            } else {
+                "SECRET_ERROR"
+            },
+            message,
+            "Check secrets.json in the installation config home.",
         )),
         "INVALID_NETWORK_REQUEST" => render_refusal(&cli_refusal(
             "INVALID_NETWORK_REQUEST",

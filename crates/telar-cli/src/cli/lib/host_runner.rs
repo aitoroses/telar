@@ -17,7 +17,7 @@ use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_std::host::{
     NudgePhase, PassOutcome, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
     SeatRunnerState, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord, decide_pass,
-    nudge_prompt, record_report, start_prompt,
+    hold_ref, nudge_prompt, record_report, recorded_ref, start_prompt,
 };
 
 #[derive(Debug, Clone)]
@@ -125,7 +125,7 @@ pub(super) fn run_seat_nudge_pass(
     (trail, err): (&mut OpenedTrail, &mut impl Write),
     seats: &[ActiveSeatInfo],
 ) -> Result<(), String> {
-    let registry = RunnerRegistry::new(config);
+    let registry = RunnerRegistry::new(config, home);
     for seat in seats {
         let Some(runner_id) = config.seating.effective_runner(&seat.role) else {
             return Err(render_refusal(
@@ -151,55 +151,110 @@ pub(super) fn run_seat_nudge_pass(
 }
 
 fn record_on_trail(ctx: &mut SeatPassCtx<'_>, report: &RunnerReport) -> Result<(), String> {
-    if report.holder.is_empty() && report.work.is_empty() {
+    let seat_id = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    if report.holder.is_empty()
+        && report.work.is_empty()
+        && recorded_ref(&ctx.trail.engine, &seat_id).as_deref() == Some(report.runner_ref.as_str())
+    {
         return Ok(());
     }
     let trail = &mut *ctx.trail;
     trail.begin_write()?;
     trail.sync_from_store(slice::from_ref(ctx.config.spec.cases()))?;
-    let seat_id = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
     drop(record_report(&mut trail.engine, &seat_id, report).map_err(|e| engine_err(&e))?);
     trail.commit()
 }
 
-pub(super) fn end_closed_seats(
+fn hold_ref_on_trail(ctx: &mut SeatPassCtx<'_>, runner_ref: Option<&str>) -> Result<(), String> {
+    let seat_id = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    let trail = &mut *ctx.trail;
+    trail.begin_write()?;
+    trail.sync_from_store(slice::from_ref(ctx.config.spec.cases()))?;
+    drop(hold_ref(&mut trail.engine, &seat_id, runner_ref).map_err(|e| engine_err(&e))?);
+    trail.commit()
+}
+
+fn seat_ref(
+    ctx: &mut SeatPassCtx<'_>,
+    state: &mut SeatRunnerState,
+) -> Result<Option<String>, String> {
+    let seat_id = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    if let Some(found) = recorded_ref(&ctx.trail.engine, &seat_id) {
+        return Ok(Some(found));
+    }
+    let Some(legacy) = state.legacy_ref.take() else {
+        return Ok(None);
+    };
+    hold_ref_on_trail(ctx, Some(&legacy))?;
+    Ok(Some(legacy))
+}
+
+pub(super) struct EndedSeat {
+    pub id: SeatId,
+    pub runner_ref: Option<String>,
+}
+
+pub(super) fn end_ended_seats(
     config: &HostConfig,
     home: &InstallationHome,
-    trail: &OpenedTrail,
-    err: &mut impl Write,
-) -> Result<(), String> {
-    let registry = RunnerRegistry::new(config);
-    for (seat_id, record) in trail.engine.seats() {
-        if record.as_active().is_some() {
-            continue;
-        }
-        let mut state = read_seat_state(home, seat_id.as_str())?;
-        let Some(ref_id) = state.runner_ref.clone() else {
+    (trail, err): (&mut OpenedTrail, &mut impl Write),
+    ended: &[SeatId],
+) -> Result<Vec<EndedSeat>, String> {
+    let registry = RunnerRegistry::new(config, home);
+    let mut closable = Vec::with_capacity(ended.len());
+    for sid in ended {
+        let Some(record) = trail.engine.seats().get(sid) else {
             continue;
         };
-        let role = record.role().as_str();
-        let Some(runner_id) = config.seating.effective_runner(role) else {
-            return Err(render_refusal(
-                &registry.missing_runner(&format!("seating.roles.{role}.runner")),
-            ));
+        let runner_ref = match recorded_ref(&trail.engine, sid) {
+            Some(found) => Some(found),
+            None => legacy_seat_ref(home, sid.as_str())?,
         };
-        let req = EndRequest {
-            seat: SeatRef {
-                installation: config.name.clone(),
-                seat: seat_id.as_str().to_owned(),
-                role: role.to_owned(),
-                binding: record.binding().clone(),
-            },
-            runner_ref: &ref_id,
-            options: &config.seating.effective_options(role),
-        };
-        match registry.end(runner_id, &req) {
-            Ok(()) => {
-                state.mark_ended();
-                write_seat_state(home, seat_id.as_str(), &state)?;
+        if let Some(ref_id) = runner_ref.as_deref() {
+            let role = record.role().as_str();
+            let Some(runner_id) = config.seating.effective_runner(role) else {
+                return Err(render_refusal(
+                    &registry.missing_runner(&format!("seating.roles.{role}.runner")),
+                ));
+            };
+            let req = EndRequest {
+                seat: SeatRef {
+                    installation: config.name.clone(),
+                    seat: sid.as_str().to_owned(),
+                    role: role.to_owned(),
+                    binding: record.binding().clone(),
+                },
+                runner_ref: ref_id,
+                options: &config.seating.effective_options(role),
+            };
+            if let Err(e) = registry.end(runner_id, &req) {
+                report_seat_failure(err, sid.as_str(), &e)?;
+                continue;
             }
-            Err(e) => report_seat_failure(err, seat_id.as_str(), &e)?,
         }
+        closable.push(EndedSeat {
+            id: sid.clone(),
+            runner_ref,
+        });
+    }
+    Ok(closable)
+}
+
+pub(super) fn settle_ended_seat(
+    trail: &mut OpenedTrail,
+    seat: &EndedSeat,
+    still_ended: &[SeatId],
+) -> Result<(), String> {
+    if seat.runner_ref.is_some() {
+        drop(hold_ref(&mut trail.engine, &seat.id, None).map_err(|e| engine_err(&e))?);
+    }
+    if still_ended.contains(&seat.id) {
+        drop(
+            trail
+                .engine
+                .close_seat(&seat.id)
+                .map_err(|e| engine_err(&e))?,
+        );
     }
     Ok(())
 }
@@ -214,7 +269,7 @@ struct SeatPassCtx<'a> {
     options: &'a BTreeMap<String, ExactJson>,
 }
 
-fn seat_ref(ctx: &SeatPassCtx<'_>) -> SeatRef {
+fn seat_context(ctx: &SeatPassCtx<'_>) -> SeatRef {
     SeatRef {
         installation: ctx.config.name.clone(),
         seat: ctx.seat.id.clone(),
@@ -226,7 +281,7 @@ fn seat_ref(ctx: &SeatPassCtx<'_>) -> SeatRef {
 fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let (config, home, seat) = (ctx.config, ctx.home, ctx.seat);
     let mut state = read_seat_state(home, &seat.id)?;
-    let Some(ref_id) = state.runner_ref.clone() else {
+    let Some(ref_id) = seat_ref(ctx, &mut state)? else {
         return wake_initial_seat(ctx, &mut state);
     };
     let (runner_id, options) = (ctx.runner_id, ctx.options);
@@ -245,13 +300,14 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     if state.apply_poll(&polled) {
         ctx.registry.read_as(&ctx.trail.engine, &seat.id)?;
         let req = EndRequest {
-            seat: seat_ref(ctx),
+            seat: seat_context(ctx),
             runner_ref: &ref_id,
             options,
         };
         ctx.registry
             .end(runner_id, &req)
             .map_err(SeatPassError::Runner)?;
+        hold_ref_on_trail(ctx, None)?;
         state.mark_ended();
         return Ok(write_seat_state(home, &seat.id, &state)?);
     }
@@ -292,7 +348,7 @@ fn apply_pass_outcome(
         } => {
             let prompt = build_followup_prompt(ctx.config, ctx.seat, kind, &digest)?;
             let req = WakeRequest {
-                seat: seat_ref(ctx),
+                seat: seat_context(ctx),
                 prompt,
                 runner_ref: Some(ref_id),
                 options: ctx.options,
@@ -333,7 +389,7 @@ fn wake_initial_seat(
     let prompt = build_initial_prompt(ctx.config, ctx.seat, &digest)?;
     let turn_before = state.completed_turns;
     let req = WakeRequest {
-        seat: seat_ref(ctx),
+        seat: seat_context(ctx),
         prompt,
         runner_ref: None,
         options: ctx.options,
@@ -413,6 +469,10 @@ fn current_telar_bin() -> Result<String, String> {
     exe.to_str()
         .map(ToOwned::to_owned)
         .ok_or_else(|| String::from("HOST_ERROR: non-UTF-8 current telar binary path"))
+}
+
+fn legacy_seat_ref(home: &InstallationHome, seat: &str) -> Result<Option<String>, String> {
+    Ok(read_seat_state(home, seat)?.legacy_ref)
 }
 
 fn read_seat_state(home: &InstallationHome, seat: &str) -> Result<SeatRunnerState, String> {
