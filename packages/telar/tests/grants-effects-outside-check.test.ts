@@ -1,11 +1,10 @@
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { PACKAGE_ROOT, telarBinary } from "./telar-bin.js";
+import { PACKAGE_ROOT, SCRATCH_ROOT, telarBinary } from "./telar-bin.js";
 
 const TSRS_BIN = join(PACKAGE_ROOT, "node_modules", ".bin", "tsrs");
 const EXPECTED_TOKEN = "secret-tok-123";
@@ -663,7 +662,7 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
       authorizedRequests: 0,
     };
     const server = await startMockGithubServer(ghState);
-    const dir = mkdtempSync(join(tmpdir(), "telar-grants-outside-"));
+    const dir = mkdtempSync(join(SCRATCH_ROOT, "telar-grants-outside-"));
     try {
       const { workDir, initialHead } = setupGitRepos(dir);
       const { consumerDir, grantedSpec, revokedSpec } = setupConsumer(
@@ -704,90 +703,130 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
       expect(initHost.status, initHost.stderr).toBe(0);
       const trailPath = join(xdgData, "telar", "grants-demo", "trail.sqlite");
 
-      const runStepAction = async (
-        protocol: string,
-        data: Record<string, unknown>,
-      ): Promise<ActionCompletedFact> => {
+      const runStepActions = async (
+        opens: readonly { readonly protocol: string; readonly data: Record<string, unknown> }[],
+      ): Promise<ActionCompletedFact[]> => {
         const before = readCompletedActions(trailPath).length;
-        const scope = `step-${initialCases.length}`;
-        initialCases.push({ kind: "open", protocol, scope, data });
+        for (const { protocol, data } of opens) {
+          const scope = `step-${initialCases.length}`;
+          initialCases.push({ kind: "open", protocol, scope, data });
+        }
         selectHostConfig(consumerDir, specExport, initialCases);
         const hostPass = await runTelar(bin, ["host", "--once"], consumerDir, env);
         expect(hostPass.status, hostPass.stderr).toBe(0);
         const after = readCompletedActions(trailPath);
-        expect(after.length).toBe(before + 1);
-        const last = after.at(-1);
-        if (last === undefined) {
-          throw new Error("missing action-completed fact");
-        }
-        return last;
+        expect(after.length).toBe(before + opens.length);
+        return after.slice(before);
       };
 
-      const okProc = await runStepAction("proc", { executable: "git", args: ["--version"] });
+      const [
+        okProc,
+        deniedProc,
+        okNet,
+        deniedNet,
+        forcePush,
+        ungrantedBranch,
+        pinnedPush,
+        mergePending,
+      ] = await runStepActions([
+        { protocol: "proc", data: { executable: "git", args: ["--version"] } },
+        { protocol: "proc", data: { executable: "git", args: ["status"] } },
+        {
+          protocol: "net",
+          data: {
+            scheme: "http",
+            authority: server.authority,
+            method: "GET",
+            path: "/repos/org/demo/pulls/7",
+          },
+        },
+        {
+          protocol: "net",
+          data: {
+            scheme: "http",
+            authority: server.authority,
+            method: "DELETE",
+            path: "/repos/org/demo/pulls/7",
+          },
+        },
+        {
+          protocol: "git-push",
+          data: {
+            repoDir: workDir,
+            repo: "org/demo",
+            branch: "feat/ok",
+            force: true,
+            openReadingHeads: [],
+          },
+        },
+        {
+          protocol: "git-push",
+          data: {
+            repoDir: workDir,
+            repo: "org/demo",
+            branch: "main",
+            force: false,
+            openReadingHeads: [],
+          },
+        },
+        {
+          protocol: "git-push",
+          data: {
+            repoDir: workDir,
+            repo: "org/demo",
+            branch: "feat/ok",
+            force: false,
+            openReadingHeads: [{ branch: "feat/ok", head: initialHead }],
+          },
+        },
+        {
+          protocol: "gh-merge",
+          data: {
+            repo: "org/demo",
+            pr: 7,
+            head: ghState.prHead,
+            requiredChecks: ["ci/check"],
+            requiredReadings: 1,
+            readingHeads: [ghState.prHead],
+            apiScheme: "http",
+            apiAuthority: server.authority,
+            secretRef: "githubToken",
+          },
+        },
+      ]);
       expect(okProc).toMatchObject({ ok: true, output: { exitCode: 0 } });
-
-      const deniedProc = await runStepAction("proc", { executable: "git", args: ["status"] });
       expect(deniedProc).toMatchObject({ ok: false, code: "GRANT_REFUSED" });
-
-      specExport = "revokedSpec";
-      const revokedProc = await runStepAction("proc", { executable: "git", args: ["--version"] });
-      expect(revokedProc).toMatchObject({ ok: false, code: "GRANT_REFUSED" });
-      specExport = "grantedSpec";
-
-      const okNet = await runStepAction("net", {
-        scheme: "http",
-        authority: server.authority,
-        method: "GET",
-        path: "/repos/org/demo/pulls/7",
-      });
       expect(okNet).toMatchObject({ ok: true, output: { status: 200 } });
-
-      const deniedNet = await runStepAction("net", {
-        scheme: "http",
-        authority: server.authority,
-        method: "DELETE",
-        path: "/repos/org/demo/pulls/7",
-      });
       expect(deniedNet).toMatchObject({ ok: false, code: "GRANT_REFUSED" });
       expect(ghState.ungrantedHits).toBe(0);
-
-      const forcePush = await runStepAction("git-push", {
-        repoDir: workDir,
-        repo: "org/demo",
-        branch: "feat/ok",
-        force: true,
-        openReadingHeads: [],
-      });
       expect(forcePush).toMatchObject({ ok: false, code: "HISTORY_REWRITE_REFUSED" });
-
-      const ungrantedBranch = await runStepAction("git-push", {
-        repoDir: workDir,
-        repo: "org/demo",
-        branch: "main",
-        force: false,
-        openReadingHeads: [],
-      });
       expect(ungrantedBranch).toMatchObject({ ok: false, code: "PUSH_NOT_GRANTED" });
-
-      const pinnedPush = await runStepAction("git-push", {
-        repoDir: workDir,
-        repo: "org/demo",
-        branch: "feat/ok",
-        force: false,
-        openReadingHeads: [{ branch: "feat/ok", head: initialHead }],
-      });
       expect(pinnedPush).toMatchObject({ ok: false, code: "HEAD_PINNED_BY_READINGS" });
+      expect(mergePending).toMatchObject({ ok: false, code: "MERGE_GATE_REFUSED" });
+      expect(ghState.mergeCalls).toBe(0);
+
+      specExport = "revokedSpec";
+      const [revokedProc] = await runStepActions([
+        { protocol: "proc", data: { executable: "git", args: ["--version"] } },
+      ]);
+      expect(revokedProc).toMatchObject({ ok: false, code: "GRANT_REFUSED" });
+      specExport = "grantedSpec";
 
       writeFileSync(join(workDir, "note.txt"), "rewritten\n", "utf8");
       runGit(workDir, ["add", "note.txt"]);
       runGit(workDir, ["commit", "--amend", "-m", "amended"]);
-      const nonFfPush = await runStepAction("git-push", {
-        repoDir: workDir,
-        repo: "org/demo",
-        branch: "feat/ok",
-        force: false,
-        openReadingHeads: [],
-      });
+      const [nonFfPush] = await runStepActions([
+        {
+          protocol: "git-push",
+          data: {
+            repoDir: workDir,
+            repo: "org/demo",
+            branch: "feat/ok",
+            force: false,
+            openReadingHeads: [],
+          },
+        },
+      ]);
       expect(nonFfPush).toMatchObject({ ok: false, code: "NON_FAST_FORWARD_REFUSED" });
 
       runGit(workDir, ["reset", "--hard", initialHead]);
@@ -796,63 +835,59 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
       runGit(workDir, ["commit", "-m", "ff"]);
       const ffHead = runGit(workDir, ["rev-parse", "HEAD"]);
 
-      const okPush = await runStepAction("git-push", {
-        repoDir: workDir,
-        repo: "org/demo",
-        branch: "feat/ok",
-        force: false,
-        openReadingHeads: [],
-      });
-      expect(okPush).toMatchObject({ ok: true, output: { localHead: ffHead } });
-
-      const grepRes = await runStepAction("git-grep", {
-        repoDir: workDir,
-        pattern: "telar-marker",
-      });
-      expect(grepRes).toMatchObject({ ok: true, output: [{ file: "note.txt", count: 2 }] });
-
-      const mergePending = await runStepAction("gh-merge", {
-        repo: "org/demo",
-        pr: 7,
-        head: ghState.prHead,
-        requiredChecks: ["ci/check"],
-        requiredReadings: 1,
-        readingHeads: [ghState.prHead],
-        apiScheme: "http",
-        apiAuthority: server.authority,
-        secretRef: "githubToken",
-      });
-      expect(mergePending).toMatchObject({ ok: false, code: "MERGE_GATE_REFUSED" });
-      expect(ghState.mergeCalls).toBe(0);
-
       ghState.checkStatus = "completed";
       ghState.checkConclusion = "success";
 
-      const mergeStaleReading = await runStepAction("gh-merge", {
-        repo: "org/demo",
-        pr: 7,
-        head: ghState.prHead,
-        requiredChecks: ["ci/check"],
-        requiredReadings: 1,
-        readingHeads: ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
-        apiScheme: "http",
-        apiAuthority: server.authority,
-        secretRef: "githubToken",
-      });
+      const [okPush, grepRes, mergeStaleReading, mergeGreen] = await runStepActions([
+        {
+          protocol: "git-push",
+          data: {
+            repoDir: workDir,
+            repo: "org/demo",
+            branch: "feat/ok",
+            force: false,
+            openReadingHeads: [],
+          },
+        },
+        {
+          protocol: "git-grep",
+          data: {
+            repoDir: workDir,
+            pattern: "telar-marker",
+          },
+        },
+        {
+          protocol: "gh-merge",
+          data: {
+            repo: "org/demo",
+            pr: 7,
+            head: ghState.prHead,
+            requiredChecks: ["ci/check"],
+            requiredReadings: 1,
+            readingHeads: ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+            apiScheme: "http",
+            apiAuthority: server.authority,
+            secretRef: "githubToken",
+          },
+        },
+        {
+          protocol: "gh-merge",
+          data: {
+            repo: "org/demo",
+            pr: 7,
+            head: ghState.prHead,
+            requiredChecks: ["ci/check"],
+            requiredReadings: 1,
+            readingHeads: [ghState.prHead],
+            apiScheme: "http",
+            apiAuthority: server.authority,
+            secretRef: "githubToken",
+          },
+        },
+      ]);
+      expect(okPush).toMatchObject({ ok: true, output: { localHead: ffHead } });
+      expect(grepRes).toMatchObject({ ok: true, output: [{ file: "note.txt", count: 2 }] });
       expect(mergeStaleReading).toMatchObject({ ok: false, code: "MERGE_GATE_REFUSED" });
-      expect(ghState.mergeCalls).toBe(0);
-
-      const mergeGreen = await runStepAction("gh-merge", {
-        repo: "org/demo",
-        pr: 7,
-        head: ghState.prHead,
-        requiredChecks: ["ci/check"],
-        requiredReadings: 1,
-        readingHeads: [ghState.prHead],
-        apiScheme: "http",
-        apiAuthority: server.authority,
-        secretRef: "githubToken",
-      });
       expect(mergeGreen).toMatchObject({
         ok: true,
         output: { merged: true, sha: ghState.prHead },
