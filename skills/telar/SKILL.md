@@ -16,11 +16,11 @@ These are [GLOSSARY.md](https://github.com/aitoroses/telar/blob/main/GLOSSARY.md
 - **Debt**: what a role owes now on a case, and the shape of the answer.
 - **Delivery**: the fact that a message reached a seat, or was withheld from it by the send hook.
 
-Every verb finds the trail from its context, replays it, does one thing and exits. With `TELAR_SEAT=<installation>/<seat>` set, a verb acts as that seat. Without it, a verb run where `telar.config.ts` is acts as the installation's host. No verb takes a trail, spec or plugin flag. The engine decides every step. Read state only through `telar show`, and change it only through the verbs below. Never open the trail file in any other way.
+Every verb finds the trail from its context, replays it, does one thing and exits. A verb finds its instance from any directory, by the first of: `TELAR_SEAT=<installation>/<seat>`, then `telar.config.ts` found by walking up from the working directory, then the instance chosen with `telar use <installation>`. `telar context` prints which one it found and by which rule. With `TELAR_SEAT` set, a verb acts as that seat. Without it, a verb acts as the installation's host. No verb takes a trail, spec or plugin flag. The engine decides every step. Read state only through `telar show`, and change it only through the verbs below. Never open the trail file in any other way.
 
 ## Host verbs
 
-Run these where `telar.config.ts` is, with no `TELAR_SEAT`.
+Run these with no `TELAR_SEAT`, from under the directory of `telar.config.ts` or after `telar use <installation>`.
 
 `telar host [--once]` runs the installation: it creates the home and the trail on the first run, opens the configured initial cases, binds seats, observes awaited checks and wakes seats that owe. `--once` runs one pass and prints the host view.
 
@@ -109,6 +109,7 @@ A refusal exits 1 and prints `<CODE>: <detail>` on stderr. Field problems are th
 | `BOUND_REACHED` | The step's bound is at its limit. On `answer`, the first refusal records `bound-limit-reached` on the trail (`--dry-run` writes nothing). | If `--dry-run` returned it, submit the draft to record the limit. Then show again: `show` drops the exhausted step and lists the step the bound opens (or `Hold`/`Abort` for the `onLimit` role). |
 | `CASE_NOT_OPEN`, `UNSATISFIED_NEED`, `OPEN_CHILDREN_REMAIN`, `UNAUTHORIZED_CLASS` | The step cannot be taken now. | Show again. The debt is no longer listed. |
 | `NO_TRAIL` | The installation has no trail on this machine yet. | Run `telar host` first. |
+| `NO_INSTANCE`, `NO_CONFIG`, `UNKNOWN_INSTANCE`, `INVALID_CONTEXT` | No instance, or no configuration directory, resolves from here, or `telar use` names an instance with no home on this machine. | Set `TELAR_SEAT`, run from under `telar.config.ts`, or run `telar use <installation>`. |
 | `READ_ERROR`, `TRAIL_ERROR`, `REPLAY_ERROR`, `REPLAY_FAILED`, `INTERNAL` | A file or the trail cannot be read or written. | Stop and report the full line. |
 
 Any other code comes from the engine and names a wrong host input or spec. Report the full line.

@@ -8,7 +8,8 @@ use super::home::{CheckErrorRecord, CliEnv, InstallationHome, check_error_key};
 use super::host_actions::execute_pending_actions;
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
-    ActiveSeatInfo, build_seat_work, end_closed_seats, observe_check_command, run_seat_nudge_pass,
+    ActiveSeatInfo, ClosedSeat, build_seat_work, end_closed_seats, legacy_seat_ref,
+    observe_check_command, run_seat_nudge_pass,
 };
 use super::installation::verify_locked_imports;
 use super::observers::observe_in_installation;
@@ -21,8 +22,8 @@ use core::slice;
 use core::time::Duration;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::io::{self, Write};
+use std::path::Path;
 use std::rc::Rc;
 use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt};
 use telar_core::protocol::{
@@ -34,11 +35,11 @@ use telar_powers::clock::ClockPower;
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::RunEvaluators;
+use telar_std::host::recorded_ref;
 use telar_std::observe::ObserverAnswer;
 use telar_store::sqlite::SqliteTrailStore;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
-type ClosedSeat = (String, String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HostMode {
@@ -58,29 +59,22 @@ pub(super) fn parse_host_args(rest: &[String]) -> Result<HostMode, String> {
 
 pub(super) fn cmd_host<O: Write, E: Write>(
     mode: HostMode,
+    dir: &Path,
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let admitted = match admit_config_for_host() {
+    let admitted = match admit_config_for_host(dir) {
         Ok(admitted) => admitted,
         Err(refusal) => return fail_err(streams.err, &render_refusal(&refusal)),
     };
-    let cwd = match env::current_dir() {
-        Ok(dir) => dir,
-        Err(err) => {
-            return fail_err(
-                streams.err,
-                &format!("CONFIG_ERROR: cannot read cwd: {err}"),
-            );
-        }
-    };
-    if let Err(refusal) = verify_locked_imports(&cwd, &admitted.loaded_imports) {
+    if let Err(refusal) = verify_locked_imports(dir, &admitted.loaded_imports) {
         return fail_err(streams.err, &render_refusal(&refusal));
     }
-    let config = match parse_host_config_from_value(&admitted.config, admitted.spec, cwd) {
-        Ok(cfg) => cfg,
-        Err(msg) => return fail_err(streams.err, &msg),
-    };
+    let config =
+        match parse_host_config_from_value(&admitted.config, admitted.spec, dir.to_path_buf()) {
+            Ok(cfg) => cfg,
+            Err(msg) => return fail_err(streams.err, &msg),
+        };
     let home = match InstallationHome::resolve(&config.name, cli_env) {
         Ok(h) => h,
         Err(msg) => return fail_err(streams.err, &msg),
@@ -149,7 +143,7 @@ fn ensure_trail_initialized(
     plugin_set: &PluginSet,
     home: &InstallationHome,
 ) -> Result<(), String> {
-    let data = home.data_files()?;
+    let data = home.share_files()?;
     if data
         .exists("trail.sqlite")
         .map_err(|e| format!("TRAIL_ERROR: {e}"))?
@@ -472,8 +466,12 @@ fn close_ended_seats(
             .seats()
             .get(&sid)
             .map_or_default(|r| r.role().as_str().to_owned());
+        let runner_ref = match recorded_ref(&opened.engine, &sid) {
+            Some(found) => Some(found),
+            None => legacy_seat_ref(home, sid.as_str())?,
+        };
         drop(opened.engine.close_seat(&sid).map_err(|e| engine_err(&e))?);
-        closed.push((sid.as_str().to_owned(), role));
+        closed.push(ClosedSeat { role, runner_ref });
     }
     opened.commit()?;
     Ok(closed)
