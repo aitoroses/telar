@@ -74,10 +74,15 @@ pub(super) fn select_with_read_model(
         Principal::Seat(_) | Principal::Case(_) => {
             let viewed = Viewed::replay(store, principal).map_err(SelectError::ReadModel)?;
             let (cases, seats) = viewed.ids(principal);
+            let seat = match principal {
+                Principal::Seat(seat) => Some(seat.as_str()),
+                Principal::Case(_) | Principal::Installation => None,
+            };
             let view = store
                 .view(&ViewFilter {
                     cases: &cases,
                     seats: &seats,
+                    seat,
                 })
                 .map_err(SelectError::Store)?;
             view.select_rows(sql, params, &READ_MODEL, &mut || read_model(&viewed, now))

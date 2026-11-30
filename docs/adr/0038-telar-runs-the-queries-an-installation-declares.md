@@ -76,8 +76,19 @@ installation. A malformed case id is now refused by the argument's schema as
 `QUERY_NEEDS_HOST` is deleted. A query run under `TELAR_SEAT` reads that seat's
 view, with the same view rule as every other read
 ([ADR 0050](0050-extensions-read-the-engine-through-their-principals-view.md)).
-Its SQL runs on an in-memory copy of the trail that holds every spec artifact,
-the facts of the cases in the view, and the case-less seat facts of the seats
-the view shows; the home trail is not attached. The read-model tables hold only
+Its SQL runs on an in-memory copy of the trail; the home trail is not
+attached. The copy holds:
+
+- every spec artifact;
+- the facts of the cases in the view, except a `child-ended` fact whose child
+  is out of view (it is stored under the parent and names the child);
+- of the message facts, only those of messages delivered or withheld to this
+  seat, which are the messages `telar show` gives it (`read.case` gives none);
+- the case-less `seat-bound` and `seat-closed` facts of the seat and of the
+  seats eligible for a case in its view.
+
+Every other fact of a visible case (answers, steps, data, checks, actions) is
+copied, as a seat sees the case's progress. The columns are read from the
+source table, so a column added to the trail reaches seat queries. The read-model tables hold only
 the cases in the view, so the std `cases` and `caseStory` queries do too. A seat reads its area's decisions
 with the same rows an extension gets, and a host query is unchanged.

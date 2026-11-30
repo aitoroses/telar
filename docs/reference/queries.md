@@ -8,7 +8,7 @@ telar show <query> [<arg>...]
 
 Every query prints `{"query":"<name>","rows":[...]}` on stdout. Without `TELAR_SEAT`, a query reads the whole trail as the host. With `TELAR_SEAT` set, it reads only that seat's view ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2, D4):
 
-- The SQL runs on an in-memory copy of the trail. The copy holds every `spec_artifacts` row, the facts of the cases in the seat's view, and the case-less `seat-bound` and `seat-closed` facts of the seat and of the seats eligible for a case in its view. The home trail is not attached.
+- The SQL runs on an in-memory copy of the trail; the home trail is not attached. The copy holds every `spec_artifacts` row and the facts of the cases in the seat's view, except a `child-ended` fact whose child is out of view and the message facts of messages not delivered or withheld to this seat (the messages `telar show` gives it). It also holds the case-less `seat-bound` and `seat-closed` facts of the seat and of the seats eligible for a case in its view.
 - The read-model tables hold only the cases in the view, and `facts` only their facts, so the std `cases` and `case-story` queries do too. A case out of view reads the same as a case that does not exist.
 - The installation module is loaded from the configuration directory the home records, so a seat can run a query from its own directory.
 

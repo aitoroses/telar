@@ -294,6 +294,7 @@ const queries = [
   defineQuery({ name: "model-count", sql: "SELECT COUNT(*) AS n FROM cases", row: any }),
   defineQuery({ name: "model-clock", sql: "SELECT now_ms > (SELECT MAX(at_ms) FROM facts) AS ahead FROM clock", row: any }),
   defineQuery({ name: "fact-cases", sql: "SELECT DISTINCT case_id AS \"case\" FROM facts WHERE case_id IS NOT NULL ORDER BY case_id", row: any }),
+  defineQuery({ name: "all-facts", sql: "SELECT * FROM facts ORDER BY seq", row: any }),
   defineQuery({ name: "fact-seats", sql: "SELECT json_extract(payload, '$.seat_id') AS seat FROM facts WHERE kind = 'seat-bound' ORDER BY seat", row: any }),
 ];"#;
 
@@ -451,6 +452,26 @@ const queries = [
             .collect()
     }
 
+    fn assert_no_trace_of_the_other_reader(team: &Team) {
+        let host = team.show_args(&["all-facts"]).1["rows"].to_string();
+        assert!(
+            host.contains("child-ended") && host.contains("c-000002"),
+            "{host}"
+        );
+        for (seat, other_case, other_seat) in [
+            ("s-000003", "c-000002", "s-000002"),
+            ("s-000002", "c-000003", "s-000003"),
+        ] {
+            for row in seat_rows(team, seat, &["all-facts"]).as_array().unwrap() {
+                let text = row.to_string();
+                assert!(
+                    !text.contains(other_case) && !text.contains(other_seat),
+                    "{seat}: {text}"
+                );
+            }
+        }
+    }
+
     fn assert_query_cases_match_the_seat_view(team: &Team) {
         for seat in ["s-000001", "s-000002", "s-000003"] {
             let out = team
@@ -473,6 +494,7 @@ const queries = [
     fn a_seat_query_reads_only_the_cases_and_facts_in_its_view() {
         let team = seeded_std_team("telar-seat-view");
         let before = bytes(&team.trail());
+        assert_no_trace_of_the_other_reader(&team);
         let reader = |args: &[&str]| seat_rows(&team, "s-000003", args);
         let in_view = [json!("c-000001"), json!("c-000003")];
         assert_eq!(column(&reader(&["model-cases"]), "case"), in_view);
