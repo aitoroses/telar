@@ -1,11 +1,11 @@
 use super::installation::evaluate_locked_config;
 use super::refusal::render_refusal;
-use super::sources::{SourceInstance, parse_sources};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use telar_core::protocol::{ExactJson, InstallationSpec, parse_exact_json};
 use telar_scenario::loader::{LiveInput, ScenarioInput};
+use telar_std::host::{SourceInstance, parse_sources};
 
 const DEFAULT_POLL_MS: u64 = 5_000;
 

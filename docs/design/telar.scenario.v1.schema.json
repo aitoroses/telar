@@ -394,12 +394,11 @@
                 {
                   "type": "object",
                   "additionalProperties": false,
-                  "required": ["kind", "source", "name", "payload"],
+                  "description": "Polls one instance of config.sources once at the scenario clock and opens a case for each event whose key the trail has not seen (ADR 0047 decision 8).",
+                  "required": ["kind", "instance"],
                   "properties": {
                     "kind": { "const": "source" },
-                    "source": { "type": "string", "minLength": 1 },
-                    "name": { "type": "string", "minLength": 1 },
-                    "payload": { "$ref": "#/$defs/jsonObject" }
+                    "instance": { "type": "string", "minLength": 1 }
                   }
                 }
               ]

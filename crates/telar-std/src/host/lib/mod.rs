@@ -1,6 +1,7 @@
 mod nudge;
 mod runner;
 mod seat;
+mod source;
 
 pub use self::nudge::{
     NudgePhase, PassOutcome, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord,
@@ -11,6 +12,7 @@ pub use self::runner::{
     record_report,
 };
 pub use self::seat::{SeatAddress, SeatCli, TELAR_SEAT_ENV, nudge_prompt, start_prompt};
+pub use self::source::{SourceInstance, SourcePoll, SourceProblem, parse_sources, poll_source};
 
 use thiserror::Error;
 

@@ -599,6 +599,52 @@ impl PluginHost {
         Ok((active.id().to_owned(), reply))
     }
 
+    pub fn exchange_world(&mut self, point: &str, args: Value) -> Result<Value, String> {
+        let ns = self
+            .set
+            .as_ref()
+            .and_then(|set| {
+                set.sources
+                    .iter()
+                    .find(|(_, source)| matches!(source, PluginSource::Module(_)))
+            })
+            .map(|(ns, _)| ns.clone())
+            .ok_or_else(|| {
+                format!("NO_INSTALLATION: {point} needs the installation; run the scenario with telar test")
+            })?;
+        self.ensure_started(&ns)
+            .map_err(|e| format!("{point}: {e}"))?;
+        let call_timeout = self.call_timeout;
+        let plugin = self
+            .live
+            .get_mut(&ns)
+            .ok_or_else(|| format!("NO_INSTALLATION: {point}: {ns} is not started"))?;
+        let id = format!("w-{}", plugin.next_call_id);
+        plugin.next_call_id = plugin.next_call_id.saturating_add(1);
+        let call = StdioFrame::Call {
+            id: id.clone(),
+            point: point.to_owned(),
+            args: Some(args),
+            wrap: None,
+        };
+        let reply = plugin
+            .transport
+            .exchange(&call, CallDeadline::start(call_timeout))
+            .map_err(|e| format!("{point}: {e}"))?;
+        match reply {
+            StdioFrame::Answer { id: rid, value } if rid == id => Ok(value),
+            StdioFrame::Error {
+                id: rid,
+                code,
+                message,
+            } if rid == id => Err(format!("{code}: {message}")),
+            StdioFrame::Answer { .. }
+            | StdioFrame::Error { .. }
+            | StdioFrame::Call { .. }
+            | StdioFrame::Declare { .. } => Err(format!("{point}: unexpected reply frame")),
+        }
+    }
+
     pub fn shutdown(&mut self) -> Result<(), PluginError> {
         let mut first_err: Option<PluginError> = None;
         for (_, live) in mem::take(&mut self.live) {
