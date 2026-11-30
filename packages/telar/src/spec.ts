@@ -23,7 +23,6 @@ export { guide, type Guide } from "./guide.js";
 export {
   mergeSeating,
   type RoleSeating,
-  type RunnerOptions,
   type SeatBindingChoice,
   type SeatRunner,
   type Seating,

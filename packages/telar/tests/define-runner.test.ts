@@ -8,7 +8,6 @@ import {
   defineRunner,
   fields,
   installation,
-  mergeSeating,
   protocol,
   role,
   step,
@@ -181,20 +180,5 @@ describe("defineRunner", () => {
       }),
     ).toEqual({ type: "answer", id: "6", value: {} });
     expect(calls).toEqual(["wake:s-000001:new:sonnet:go", "poll:r-1", "end:r-1"]);
-
-    expect(
-      mergeSeating(
-        {
-          runner: "acme/runner/fake/1",
-          options: { a: 1 },
-          roles: { worker: { options: { b: 2 } } },
-        },
-        { options: { c: 3 }, roles: { worker: { options: { b: 9, d: 4 } } } },
-      ),
-    ).toEqual({
-      runner: "acme/runner/fake/1",
-      options: { a: 1, c: 3 },
-      roles: { worker: { options: { b: 9, d: 4 } } },
-    });
   });
 });
