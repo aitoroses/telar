@@ -24,7 +24,7 @@ export function withScratchDir<T>(prefix: string, fn: (dir: string) => T): T {
   }
 }
 
-/** Installs the spec as a fresh installation's spec and returns `telar host --once`'s host view. */
+/** Installs the spec as a fresh installation's spec, runs one host pass and returns `telar status`. */
 export function admitWithTelar(spec: unknown): { readonly showJson: string } {
   const bin = telarBinary();
   return withScratchDir("telar-spec-admit-", (dir) => {
@@ -36,7 +36,8 @@ export function admitWithTelar(spec: unknown): { readonly showJson: string } {
       XDG_STATE_HOME: join(dir, "xdg-state"),
     };
     execFileSync(bin, ["init", "./installation.mjs"], { cwd: dir, env, stdio: "pipe" });
-    const showJson = execFileSync(bin, ["host", "--once"], {
+    execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });
+    const showJson = execFileSync(bin, ["status"], {
       cwd: dir,
       env,
       encoding: "utf8",

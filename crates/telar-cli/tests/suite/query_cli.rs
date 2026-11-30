@@ -62,7 +62,7 @@ mod tests {
         }
 
         fn show_args(&self, args: &[&str]) -> (i32, Value) {
-            let out = self.telar().arg("show").args(args).output().unwrap();
+            let out = self.telar().arg("query").args(args).output().unwrap();
             let stream = if out.status.success() {
                 &out.stdout
             } else {
@@ -181,8 +181,8 @@ export const call = acme.call;
         let unknown = team.refused("no-such-query");
         assert_eq!(unknown["code"], "UNKNOWN_QUERY");
         let fix = unknown["fix"].as_str().unwrap();
-        assert!(fix.contains("telar show judgment-accuracy"), "{fix}");
-        assert!(fix.contains("telar show facts-of <kind>"), "{fix}");
+        assert!(fix.contains("telar query judgment-accuracy"), "{fix}");
+        assert!(fix.contains("telar query facts-of <kind>"), "{fix}");
 
         let (code, count) = team.show("fact-count");
         assert_eq!(code, 0, "{count}");
@@ -204,7 +204,7 @@ export const call = acme.call;
         let (_, none) = team.show_args(&["facts-of", "no-such-kind"]);
         assert_eq!(none["rows"], json!([{ "n": 0 }]));
 
-        let usage = "telar show facts-of <kind> (<kind>: a fact kind, such as case-opened)";
+        let usage = "telar query facts-of <kind> (<kind>: a fact kind, such as case-opened)";
         for args in [
             &["facts-of"][..],
             &["facts-of", "a", "b"][..],
@@ -435,7 +435,7 @@ const queries = [
         let out = team
             .telar()
             .env("TELAR_SEAT", format!("acme/{seat}"))
-            .arg("show")
+            .arg("query")
             .args(args)
             .output()
             .unwrap();
@@ -518,7 +518,7 @@ const queries = [
         let unknown = team
             .telar()
             .env("TELAR_SEAT", "acme/s-000009")
-            .args(["show", "model-count"])
+            .args(["query", "model-count"])
             .assert()
             .code(1);
         let refusal: Value = serde_json::from_slice(&unknown.get_output().stderr).unwrap();

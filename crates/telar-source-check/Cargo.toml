@@ -1,6 +1,7 @@
 [package]
 name = "telar-source-check"
 version.workspace = true
+license.workspace = true
 description = "Fails when a source file holds a comment, a stray temp dir, or a crate depends on what the workspace policy does not allow."
 edition.workspace = true
 rust-version.workspace = true

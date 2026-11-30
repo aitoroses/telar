@@ -148,7 +148,7 @@ export function bindQuery<A extends QueryArgs>(
 
 export function queryUsage(query: Query): string {
   const names = Object.keys(query.args);
-  const call = ["telar show", query.name, ...names.map((name) => `<${name}>`)].join(" ");
+  const call = ["telar query", query.name, ...names.map((name) => `<${name}>`)].join(" ");
   const described = Object.entries(query.args)
     .filter(([, arg]) => arg.description !== undefined)
     .map(([name, arg]) => `<${name}>: ${arg.description ?? ""}`);

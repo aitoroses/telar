@@ -1,6 +1,6 @@
 ---
 name: telar
-description: Drive a live telar installation with the telar CLI. `telar show` prints a seat's debts, cases and messages, or the host's awaited checks and unseated debts, `telar read` marks a message read, `telar answer` prints a debt's draft, checks it and pays it, and `telar replay` checks the trail. Use when you hold a `TELAR_SEAT` and must find and pay your debts, when you run the host of an installation, or when you inspect its trail.
+description: Drive a live telar installation with the telar CLI. `telar show` prints a seat's debts, cases and messages, `telar status` prints the host's awaited checks and unseated debts, `telar read` marks a message read, `telar answer` prints a debt's draft, checks it and pays it, and `telar replay` checks the trail. Use when you hold a `TELAR_SEAT` and must find and pay your debts, when you run the host of an installation, or when you inspect its trail.
 ---
 
 # Drive a live telar trail
@@ -22,12 +22,12 @@ Every verb finds the trail from its context, replays it, does one thing and exit
 
 Run these with no `TELAR_SEAT`, from under the directory of `telar.config.ts` or after `telar use <installation>`.
 
-`telar host [--once]` runs the installation: it creates the home and the trail on the first run, opens the configured initial cases, binds seats, observes awaited checks and wakes seats that owe. `--once` runs one pass and prints the host view.
+`telar host [--once]` runs the installation: it creates the home and the trail on the first run, opens the configured initial cases, binds seats, observes awaited checks and wakes seats that owe. `--once` runs one pass and prints nothing. It holds `host.lock`, so a second host is refused with `HOST_RUNNING`.
 
 1. Show the host view, a `telar.show/1` JSON document ([schema](https://github.com/aitoroses/telar/blob/main/docs/design/telar.show.v1.schema.json)).
 
    ```sh
-   telar show
+   telar status
    ```
 
    - `seats`: the active seats and their roles. Read one with `TELAR_SEAT=<installation>/<seat> telar show`.
@@ -109,6 +109,9 @@ A refusal exits 1 and prints `<CODE>: <detail>` on stderr. Field problems are th
 | `BOUND_REACHED` | The step's bound is at its limit. On `answer`, the first refusal records `bound-limit-reached` on the trail (`--dry-run` writes nothing). | If `--dry-run` returned it, submit the draft to record the limit. Then show again: `show` drops the exhausted step and lists the step the bound opens (or `Hold`/`Abort` for the `onLimit` role). |
 | `CASE_NOT_OPEN`, `UNSATISFIED_NEED`, `OPEN_CHILDREN_REMAIN`, `UNAUTHORIZED_CLASS` | The step cannot be taken now. | Show again. The debt is no longer listed. |
 | `NO_TRAIL` | The installation has no trail on this machine yet. | Run `telar host` first. |
+| `NO_SEAT` | `show` or `read` ran with no seat. | Set the `TELAR_SEAT` the host gave you. For the host view, run `telar status`. |
+| `STATUS_NEEDS_HOST` | A seat asked for the host view, which reads every case. | Use `telar show` for your own view. |
+| `HOST_RUNNING` | Another `telar host` holds this installation's `host.lock`. | Read it with `telar status`. Stop that host before starting another. |
 | `NO_INSTANCE`, `NO_CONFIG`, `UNKNOWN_INSTANCE`, `INVALID_CONTEXT` | No instance, or no configuration directory, resolves from here, or `telar use` names an instance with no home on this machine. | Set `TELAR_SEAT`, run from under `telar.config.ts`, or run `telar use <installation>`. |
 | `READ_ERROR`, `TRAIL_ERROR`, `REPLAY_ERROR`, `REPLAY_FAILED`, `INTERNAL` | A file or the trail cannot be read or written. | Stop and report the full line. |
 

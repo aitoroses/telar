@@ -16,7 +16,7 @@ use telar_powers::files::FilesError;
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_store::sqlite::{SelectError, SqliteTrailStore};
 
-const FIX: &str = "Run telar show <query> [<arg>...] from the configuration directory with a query the installation declares.";
+const FIX: &str = "Run telar query <name> [<arg>...] with a query the installation declares.";
 
 pub(super) type QueryFailure = (&'static str, String);
 
