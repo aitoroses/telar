@@ -1,4 +1,4 @@
-import { resolveGuide, type Guide, type GuideInput } from "./guide.js";
+import type { Guide } from "./guide.js";
 import type {
   AnyContract,
   AnyStructContract,
@@ -88,7 +88,7 @@ export interface Check<
     args: ArgsForContract<In>,
     opts?: {
       readonly guide?:
-        | GuideInput
+        | Guide
         | ((input: FieldHandlesOf<StructFieldsOfContract<In>>) => Guide)
         | undefined;
     },
@@ -175,7 +175,7 @@ export interface BoundSpecInput {
   readonly max: number;
   readonly byField?: BoundByFieldInput | undefined;
   readonly onLimit: AnyRole;
-  readonly guide?: GuideInput | undefined;
+  readonly guide?: Guide | undefined;
 }
 
 export interface InlineBound {
@@ -198,7 +198,7 @@ export function role<const Name extends string, const Labels extends SeatLabelsD
     readonly view: ViewKind;
     readonly includePredecessor?: boolean | undefined;
     readonly seatLabels?: Labels | undefined;
-    readonly guide?: GuideInput | undefined;
+    readonly guide?: Guide | undefined;
     readonly brief?: readonly BriefPiece[] | undefined;
   },
 ): Role<Name, Labels> {
@@ -208,7 +208,7 @@ export function role<const Name extends string, const Labels extends SeatLabelsD
     view: def.view,
     ...(def.includePredecessor !== undefined ? { includePredecessor: def.includePredecessor } : {}),
     ...(def.seatLabels !== undefined ? { seatLabels: def.seatLabels } : {}),
-    ...(def.guide !== undefined ? { guide: resolveGuide(def.guide) } : {}),
+    ...(def.guide !== undefined ? { guide: def.guide.template } : {}),
     ...(def.brief !== undefined ? { brief: Object.freeze([...def.brief]) } : {}),
   });
 }
@@ -248,7 +248,7 @@ export function defineClass<const Name extends string>(
     readonly delegatedWhenAway?: readonly DelegationInput[] | undefined;
     readonly requires?: readonly AnyCheck[] | undefined;
     readonly admitsImpossible?: boolean | undefined;
-    readonly guide?: GuideInput | undefined;
+    readonly guide?: Guide | undefined;
   },
 ): AuthClass<Name> {
   return Object.freeze({
@@ -260,7 +260,7 @@ export function defineClass<const Name extends string>(
       : {}),
     requires: Object.freeze([...(def.requires ?? [])]),
     admitsImpossible: def.admitsImpossible ?? false,
-    ...(def.guide !== undefined ? { guide: resolveGuide(def.guide) } : {}),
+    ...(def.guide !== undefined ? { guide: def.guide.template } : {}),
   });
 }
 
@@ -269,22 +269,22 @@ export function check<const Id extends string, InName extends string, F extends 
   def: {
     readonly input: StructContract<InName, F>;
     readonly evaluator?: string | undefined;
-    readonly guide?: GuideInput | ((input: FieldHandlesOf<F>) => Guide) | undefined;
+    readonly guide?: Guide | ((input: FieldHandlesOf<F>) => Guide) | undefined;
   },
 ): Check<Id, StructContract<InName, F>> {
   const resolveCheckGuide = (
-    raw: GuideInput | ((input: FieldHandlesOf<F>) => Guide) | undefined,
+    raw: Guide | ((input: FieldHandlesOf<F>) => Guide) | undefined,
   ): string | undefined => {
     if (raw === undefined) return undefined;
     if (typeof raw === "function") {
       return raw(def.input.fields).template;
     }
-    return resolveGuide(raw);
+    return raw.template;
   };
   const fn = (
     args: ArgsForContract<StructContract<InName, F>>,
     opts?: {
-      readonly guide?: GuideInput | ((input: FieldHandlesOf<F>) => Guide) | undefined;
+      readonly guide?: Guide | ((input: FieldHandlesOf<F>) => Guide) | undefined;
     },
   ): CheckNeedNode => {
     const g = resolveCheckGuide(opts?.guide);
@@ -322,7 +322,7 @@ export function action<
     readonly revert?: AnyAction | undefined;
     readonly release?: AnyAction | undefined;
     readonly reversible?: boolean | undefined;
-    readonly guide?: GuideInput | ((input: FieldHandlesOf<F>) => Guide) | undefined;
+    readonly guide?: Guide | ((input: FieldHandlesOf<F>) => Guide) | undefined;
   },
 ): Action<Id, StructContract<InName, F>, Out> {
   const declGuide =
@@ -330,7 +330,7 @@ export function action<
       ? undefined
       : typeof def.guide === "function"
         ? def.guide(def.input.fields).template
-        : resolveGuide(def.guide);
+        : def.guide.template;
   const fn = (args: ArgsForContract<StructContract<InName, F>>): CallActionEffectNode =>
     Object.freeze({ kind: "call-action-effect", action: callable, args });
   const callable: Action<Id, StructContract<InName, F>, Out> = Object.freeze(

@@ -1,4 +1,4 @@
-import { resolveGuide, type Guide, type GuideInput } from "./guide.js";
+import type { Guide } from "./guide.js";
 import type {
   AckDef,
   AnyAuthClass,
@@ -199,7 +199,7 @@ function normalizeRoles(roles: AnyRole | NonEmpty<AnyRole>): NonEmpty<AnyRole> {
 export interface AnswerNeedOpts<V extends string, L extends SeatLabelsDef> {
   readonly variants?: NonEmpty<V> | undefined;
   readonly seatLabel?: SeatLabelReq<L> | undefined;
-  readonly guide?: GuideInput | undefined;
+  readonly guide?: Guide | undefined;
 }
 
 function isVariantList<V extends string, L extends SeatLabelsDef>(
@@ -240,37 +240,37 @@ export function answer<R extends AnyRole | NonEmpty<AnyRole>, C extends AnyContr
           }),
         }
       : {}),
-    ...(variantsOrOpts.guide !== undefined ? { guide: resolveGuide(variantsOrOpts.guide) } : {}),
+    ...(variantsOrOpts.guide !== undefined ? { guide: variantsOrOpts.guide.template } : {}),
   });
 }
 
-function makeAuthNeed(cls: AnyAuthClass, opts?: { readonly guide?: GuideInput | undefined }): Need {
+function makeAuthNeed(cls: AnyAuthClass, opts?: { readonly guide?: Guide | undefined }): Need {
   return Object.freeze({
     kind: "auth-need",
     cls,
-    ...(opts?.guide !== undefined ? { guide: resolveGuide(opts.guide) } : {}),
+    ...(opts?.guide !== undefined ? { guide: opts.guide.template } : {}),
   });
 }
 
 export const authorize: {
-  (cls: AnyAuthClass, opts?: { readonly guide?: GuideInput | undefined }): Need;
+  (cls: AnyAuthClass, opts?: { readonly guide?: Guide | undefined }): Need;
   readonly fromField: (
     fieldRef: FieldRef<string, string | undefined>,
     allowed: NonEmpty<AnyAuthClass>,
-    opts?: { readonly guide?: GuideInput | undefined },
+    opts?: { readonly guide?: Guide | undefined },
   ) => Need;
 } = Object.freeze(
   Object.assign(makeAuthNeed, {
     fromField(
       fieldRef: FieldRef<string, string | undefined>,
       allowed: NonEmpty<AnyAuthClass>,
-      opts?: { readonly guide?: GuideInput | undefined },
+      opts?: { readonly guide?: Guide | undefined },
     ): Need {
       return Object.freeze({
         kind: "auth-from-field-need",
         field: fieldRef.name,
         allowed: freezeNonEmpty(allowed),
-        ...(opts?.guide !== undefined ? { guide: resolveGuide(opts.guide) } : {}),
+        ...(opts?.guide !== undefined ? { guide: opts.guide.template } : {}),
       });
     },
   }),
@@ -280,7 +280,7 @@ export function childrenEnded(opts: {
   readonly protocol?: ProtocolTarget | undefined;
   readonly where?: ChildFilterInput | undefined;
   readonly allowEmpty: boolean;
-  readonly guide?: GuideInput | undefined;
+  readonly guide?: Guide | undefined;
 }): Need {
   return Object.freeze({
     kind: "children-need",
@@ -288,7 +288,7 @@ export function childrenEnded(opts: {
     allowEmpty: opts.allowEmpty,
     ...(opts.protocol !== undefined ? { protocol: opts.protocol } : {}),
     ...(opts.where !== undefined ? { where: opts.where } : {}),
-    ...(opts.guide !== undefined ? { guide: resolveGuide(opts.guide) } : {}),
+    ...(opts.guide !== undefined ? { guide: opts.guide.template } : {}),
   });
 }
 
@@ -298,7 +298,7 @@ export function childrenIn<S extends string>(
   opts: {
     readonly where?: ChildFilterInput | undefined;
     readonly allowEmpty: boolean;
-    readonly guide?: GuideInput | undefined;
+    readonly guide?: Guide | undefined;
   },
 ): Need {
   return Object.freeze({
@@ -308,7 +308,7 @@ export function childrenIn<S extends string>(
     state,
     allowEmpty: opts.allowEmpty,
     ...(opts.where !== undefined ? { where: opts.where } : {}),
-    ...(opts.guide !== undefined ? { guide: resolveGuide(opts.guide) } : {}),
+    ...(opts.guide !== undefined ? { guide: opts.guide.template } : {}),
   });
 }
 
@@ -318,7 +318,7 @@ export function childrenEndedIn<F extends string>(
   opts: {
     readonly where?: ChildFilterInput | undefined;
     readonly allowEmpty: boolean;
-    readonly guide?: GuideInput | undefined;
+    readonly guide?: Guide | undefined;
   },
 ): Need {
   return Object.freeze({
@@ -328,30 +328,30 @@ export function childrenEndedIn<F extends string>(
     state,
     allowEmpty: opts.allowEmpty,
     ...(opts.where !== undefined ? { where: opts.where } : {}),
-    ...(opts.guide !== undefined ? { guide: resolveGuide(opts.guide) } : {}),
+    ...(opts.guide !== undefined ? { guide: opts.guide.template } : {}),
   });
 }
 
 export function received(
   msgKind: AnyMessageKind,
-  opts: { readonly from: AnyRole | NonEmpty<AnyRole>; readonly guide?: GuideInput | undefined },
+  opts: { readonly from: AnyRole | NonEmpty<AnyRole>; readonly guide?: Guide | undefined },
 ): Need {
   return Object.freeze({
     kind: "message-need",
     message: msgKind,
     from: normalizeRoles(opts.from),
-    ...(opts.guide !== undefined ? { guide: resolveGuide(opts.guide) } : {}),
+    ...(opts.guide !== undefined ? { guide: opts.guide.template } : {}),
   });
 }
 
 export function boundReached(
   stepName: string,
-  opts?: { readonly guide?: GuideInput | undefined },
+  opts?: { readonly guide?: Guide | undefined },
 ): Need {
   return Object.freeze({
     kind: "bound-reached-need",
     step: stepName,
-    ...(opts?.guide !== undefined ? { guide: resolveGuide(opts.guide) } : {}),
+    ...(opts?.guide !== undefined ? { guide: opts.guide.template } : {}),
   });
 }
 
@@ -360,8 +360,8 @@ export function anyOf(first: Need, second: Need, ...rest: readonly Need[]): Need
   return Object.freeze({ kind: "any-need", of });
 }
 
-export function withGuide(need: Need, g: GuideInput): Need {
-  return Object.freeze({ ...need, guide: resolveGuide(g) });
+export function withGuide(need: Need, g: Guide): Need {
+  return Object.freeze({ ...need, guide: g.template });
 }
 
 export function set<T>(target: FieldRef<string, T>, value: RecordInput<T>): Effect {
@@ -426,7 +426,7 @@ export function step<const Name extends string, const From extends string, const
     readonly then?: readonly Effect[] | undefined;
     readonly bound?: StepBoundInput | undefined;
     readonly optional?: true | undefined;
-    readonly guide?: GuideInput | undefined;
+    readonly guide?: Guide | undefined;
   },
 ): Step<Name, From, To> {
   return Object.freeze({
@@ -438,7 +438,7 @@ export function step<const Name extends string, const From extends string, const
     [THEN]: Object.freeze([...(def.then ?? [])]),
     ...(def.bound !== undefined ? { bound: def.bound } : {}),
     ...(def.optional !== undefined ? { optional: def.optional } : {}),
-    ...(def.guide !== undefined ? { guide: resolveGuide(def.guide) } : {}),
+    ...(def.guide !== undefined ? { guide: def.guide.template } : {}),
   });
 }
 
@@ -506,7 +506,7 @@ export function protocol<
     readonly roleViews?: readonly RoleViewOverride[] | undefined;
     readonly brief?: readonly BriefPiece[] | undefined;
     readonly roleBriefs?: readonly RoleBriefOverride[] | undefined;
-    readonly guide?: GuideInput | ((data: FieldHandlesOfProtocolData<D>) => Guide) | undefined;
+    readonly guide?: Guide | ((data: FieldHandlesOfProtocolData<D>) => Guide) | undefined;
     readonly children?: readonly ProtocolTarget[] | undefined;
     readonly acks?: readonly ProtocolAckOverride[] | undefined;
     readonly steps: NonEmpty<Step<string, NoInfer<S>, NoInfer<S>>>;
@@ -519,7 +519,7 @@ export function protocol<
       ? undefined
       : typeof def.guide === "function"
         ? def.guide(protocolFieldHandles(def.data)).template
-        : resolveGuide(def.guide);
+        : def.guide.template;
   return Object.freeze({
     kind: "protocol",
     name,

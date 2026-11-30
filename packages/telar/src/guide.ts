@@ -7,12 +7,6 @@ export interface Guide {
   readonly template: string;
 }
 
-export type GuideInput = string | Guide;
-
-export function resolveGuide(input: GuideInput): string {
-  return typeof input === "string" ? input : input.template;
-}
-
 export function guide(text: TemplateStringsArray, ...holes: readonly FieldRef[]): Guide {
   const parts: string[] = [];
   for (let i = 0; i < text.length; i += 1) {
