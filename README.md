@@ -176,7 +176,7 @@ Every verb reads its context from `telar.config.ts`, the installation's home, an
 | Operator | `telar host [--once]` | Creates the installation home and runs the host loop (or one pass) |
 | Operator | `telar adopt` | Adopts the current locked spec version onto an existing trail |
 | Operator, seat | `telar replay` | Replays the installation's trail from its home |
-| Seat, operator | `telar show [<query> [args]]` | Shows a seat's view (`TELAR_SEAT`), the host view, or runs a query (`cases`, `case-story <id>`, or declared) |
+| Seat, operator | `telar show [<query> [args]]` | Shows a seat's view (`TELAR_SEAT`), the host view, or runs a query the installation lists (std ships `cases` and `case-story <id>`) |
 | Seat | `telar read <message>` | Prints a message and records the read |
 | Seat | `telar answer <case> [file]` | Prints a draft (no file) or checks and submits an answer (`--dry-run` checks only) |
 
@@ -190,7 +190,7 @@ Every verb reads its context from `telar.config.ts`, the installation's home, an
 - [docs/how-to/write-an-action.md](docs/how-to/write-an-action.md) walks through writing, proving and wiring an installation action.
 - [docs/reference/evaluators.md](docs/reference/evaluators.md) describes installation evaluators, the evaluator contract, and why std evaluators and validators are core vocabulary.
 - [docs/how-to/write-an-evaluator.md](docs/how-to/write-an-evaluator.md) walks through writing, proving and wiring an installation evaluator.
-- [docs/reference/queries.md](docs/reference/queries.md) describes built-in std queries and installation-declared queries.
+- [docs/reference/queries.md](docs/reference/queries.md) describes declared queries and the std queries an installation can list.
 - [docs/how-to/declare-a-query.md](docs/how-to/declare-a-query.md) walks through declaring and testing a query on a scenario trail.
 - [docs/reference/trail.md](docs/reference/trail.md) describes `telar.trail/1` tables and fact kinds.
 - [docs/how-to/write-a-runner.md](docs/how-to/write-a-runner.md) walks through writing and testing an installation runner against a fake binary.

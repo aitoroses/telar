@@ -350,6 +350,7 @@ export interface NetworkGrantDecl {
   readonly authority: string;
   readonly methods?: NonEmpty<HttpMethod> | undefined;
   readonly pathPrefixes?: NonEmpty<string> | undefined;
+  readonly secrets?: readonly string[] | undefined;
 }
 
 export interface GitGrantDecl {
