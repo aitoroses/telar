@@ -127,6 +127,7 @@ mod tests {
         format!(
             concat!(
                 "import {{ PowerError, answer, contract, defineClass, defineInstallation, defineRunner, defineSource, fields, installation, protocol, role, step, t, type StandardSchema }} from \"telar/spec\";\n",
+                "import {{ caseStory, cases }} from \"telar/std\";\n",
                 "const w = role(\"worker\", {{ view: \"all\" }});\n",
                 "const ops = defineClass(\"ops\", {{ authorized: [w] }});\n",
                 "const work = protocol(\"work\", {{ data: fields({{ title: t.string({{ nonEmpty: true }}) }}), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", {{ from: \"open\", to: \"done\", needs: [answer(w, contract(\"empty\", {{}}))] }})] }});\n",
@@ -142,7 +143,7 @@ mod tests {
                 "  }}, poll: ({{ ref }}) => ({{ ref, state: \"idle\" }}), end: () => {{}} }});\n",
                 "const netSource = defineSource({{ id: \"acme/source/net/1\", options: anyS, event: {{ title: txt }},\n",
                 "  poll({{ options }}, p) {{ return (JSON.parse(p.network({{ url: String(options.url) }}).body) as {{ id: string; title: string }}[]).map((it) => ({{ key: it.id, at: \"2026-11-30T10:00:00Z\", data: {{ title: it.title }} }})); }} }});\n",
-                "export const acme = defineInstallation({{ name: \"acme\", capabilities: {caps}, runners: [netRunner], sources: [netSource],\n",
+                "export const acme = defineInstallation({{ name: \"acme\", capabilities: {caps}, queries: [cases, caseStory], runners: [netRunner], sources: [netSource],\n",
                 "  spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work], roster: {{ seating: {{}}, caps: {{}}, grants: {grants} as never }} }}) }});\n",
                 "export const {{ declare, call }} = acme;\n",
             ),
