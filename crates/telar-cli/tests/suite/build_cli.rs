@@ -11,7 +11,28 @@ mod tests {
     const TYPES: &str = include_str!("../../../../examples/score/installation.d.mts");
     const SCHEMA: &str = include_str!("../../../../docs/design/telar.bundle.v1.schema.json");
 
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+    fn install_sdk(dir: &Path, name: &str, version: &str) {
+        let package = dir.join("node_modules/telar");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("package.json"),
+            format!(r#"{{"name":"{name}","version":"{version}"}}"#),
+        )
+        .unwrap();
+    }
+
     fn build(dir: &Path, module: &str, types: &str) -> (Option<i32>, String, String) {
+        install_sdk(dir, "@aitoroses/telar", VERSION);
+        build_with_sdk_as_is(dir, module, types)
+    }
+
+    fn build_with_sdk_as_is(
+        dir: &Path,
+        module: &str,
+        types: &str,
+    ) -> (Option<i32>, String, String) {
         fs::write(dir.join("installation.mjs"), module).unwrap();
         fs::write(dir.join("installation.d.mts"), types).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_telar"))
@@ -30,6 +51,26 @@ mod tests {
             String::from_utf8(out.stdout).unwrap(),
             String::from_utf8(out.stderr).unwrap(),
         )
+    }
+
+    #[test]
+    fn build_refuses_an_sdk_that_is_not_aitoroses_telar_at_its_own_version() {
+        let fix = format!("pnpm add -D telar@npm:@aitoroses/telar@{VERSION}");
+        for (name, version) in [
+            (None, None),
+            (Some("telar"), Some(VERSION)),
+            (Some("@aitoroses/telar"), Some("0.0.0")),
+        ] {
+            let dir = scratch("build-sdk").unwrap();
+            if let (Some(name), Some(version)) = (name, version) {
+                install_sdk(&dir, name, version);
+            }
+            let (code, _, stderr) = build_with_sdk_as_is(&dir, MODULE, TYPES);
+            assert_eq!(code, Some(1), "{name:?} {version:?}: {stderr}");
+            assert!(stderr.contains("BUILD_SDK"), "{stderr}");
+            assert!(stderr.contains(&fix), "{stderr}");
+            assert!(!dir.join("dist").exists());
+        }
     }
 
     #[test]
