@@ -76,7 +76,9 @@ describe("defineRunner", () => {
       id: "acme/runner/fake/1",
       options: fakeOptsSchema,
       wake({ seat, prompt, ref, options }) {
-        calls.push(`wake:${seat.seat}:${ref ?? "new"}:${options.model ?? ""}:${prompt}`);
+        calls.push(
+          `wake:${seat.seat}:${JSON.stringify(seat.binding)}:${ref ?? "new"}:${options.model ?? ""}:${prompt}`,
+        );
         return {
           ref: ref ?? "r-1",
           state: "working",
@@ -161,7 +163,12 @@ describe("defineRunner", () => {
       point: "runner:wake",
       args: {
         runner: "acme/runner/fake/1",
-        seat: { installation: "acme", seat: "s-000001", role: "worker" },
+        seat: {
+          installation: "acme",
+          seat: "s-000001",
+          role: "worker",
+          binding: { kind: "case", case_id: "c-000001" },
+        },
         prompt: "go",
         options: { model: "sonnet" },
       },
@@ -171,6 +178,38 @@ describe("defineRunner", () => {
       id: "4",
       value: { ref: "r-1", state: "working", holder: { runner: "fake", model: "sonnet" } },
     });
+    for (const binding of [
+      { kind: "all" },
+      { kind: "field", field: "scope", value: "api" },
+      { kind: "ancestor", protocol: "sprint", case_id: "c-000001" },
+    ]) {
+      expect(
+        acme.call({
+          type: "call",
+          id: "4b",
+          point: "runner:wake",
+          args: {
+            runner: "acme/runner/fake/1",
+            seat: { installation: "acme", seat: "s-000001", role: "worker", binding },
+            prompt: "go",
+            options: {},
+          },
+        }),
+      ).toMatchObject({ type: "answer", id: "4b" });
+    }
+    expect(
+      acme.call({
+        type: "call",
+        id: "4c",
+        point: "runner:wake",
+        args: {
+          runner: "acme/runner/fake/1",
+          seat: { installation: "acme", seat: "s-000001", role: "worker" },
+          prompt: "go",
+          options: {},
+        },
+      }),
+    ).toMatchObject({ type: "error", id: "4c", code: "INVALID_INPUT" });
     expect(
       acme.call({
         type: "call",
@@ -187,7 +226,14 @@ describe("defineRunner", () => {
         args: { runner: "acme/runner/fake/1", ref: "r-1", options: {} },
       }),
     ).toEqual({ type: "answer", id: "6", value: {} });
-    expect(calls).toEqual(["wake:s-000001:new:sonnet:go", "poll:r-1", "end:r-1"]);
+    expect(calls).toEqual([
+      'wake:s-000001:{"kind":"case","case_id":"c-000001"}:new:sonnet:go',
+      'wake:s-000001:{"kind":"all"}:new::go',
+      'wake:s-000001:{"kind":"field","field":"scope","value":"api"}:new::go',
+      'wake:s-000001:{"kind":"ancestor","protocol":"sprint","case_id":"c-000001"}:new::go',
+      "poll:r-1",
+      "end:r-1",
+    ]);
 
     const configured = acme.config({
       name: "acme",

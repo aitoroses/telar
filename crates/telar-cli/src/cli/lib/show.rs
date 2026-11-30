@@ -11,11 +11,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use telar_core::case::{
     BriefCaseGuide, BriefCaseSummary, BriefCondition, BriefDebt, BriefFileRef, BriefGuideSet,
-    BriefParentOrder, BriefStep, BriefYou, CasePhase, CaseSnapshot, DebtReason, DebtSubject,
-    Engine, OpenDebt, ReceiptKind, SeatBrief, SeatDelivery, SeatMessage,
+    BriefParentOrder, BriefStep, BriefYou, CaseDoc, CasePhase, CaseSnapshot, DebtReason,
+    DebtSubject, Engine, OpenDebt, ReceiptKind, SeatBrief, SeatDelivery, SeatDoc, SeatMessage,
 };
 use telar_core::protocol::{BriefPiece, CaseId, FactId, LabelValue, data_map_to_value};
-use telar_core::seat::{SeatId, SeatKey, SeatPhase, SeatRecord};
+use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase};
 use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_store::sqlite::SqliteTrailStore;
@@ -174,22 +174,34 @@ fn binding_value(binding: &SeatKey) -> Value {
     }
 }
 
-fn seat_value(seat: &SeatRecord) -> Value {
+fn seat_doc_value(seat: &SeatDoc) -> Value {
     let labels: Map<String, Value> = seat
-        .labels()
+        .labels
         .iter()
         .map(|(k, v)| (k.as_str().to_owned(), json!(v.as_str())))
         .collect();
-    let phase = match seat.phase() {
+    let phase = match seat.phase {
         SeatPhase::Active => "active",
         SeatPhase::Closed => "closed",
     };
     json!({
-        "id": seat.id().as_str(),
-        "role": seat.role().as_str(),
-        "binding": binding_value(seat.binding()),
+        "id": seat.id.as_str(),
+        "role": seat.role.as_str(),
+        "binding": binding_value(&seat.binding),
         "labels": labels,
         "phase": phase,
+    })
+}
+
+fn case_doc_value(case: &CaseDoc) -> Value {
+    json!({
+        "id": case.id.as_str(),
+        "protocol": case.protocol.as_str(),
+        "parent": case.parent.as_ref().map(CaseId::as_str),
+        "scope": case.scope,
+        "state": case.state.as_str(),
+        "phase": case.phase.as_str(),
+        "data": data_map_to_value(&case.data),
     })
 }
 
@@ -383,23 +395,11 @@ fn seat_view(engine: &TrailEngine, seat_id: &SeatId) -> Result<Value, String> {
         ))
     };
     let seat = engine.seats().get(seat_id).ok_or_else(unknown)?;
-    let view = engine.seat_view(seat_id).ok_or_else(unknown)?;
     let brief = engine.seat_brief(seat_id).ok_or_else(unknown)?;
-    let cases: Vec<Value> = view
-        .case_data()
-        .iter()
-        .filter_map(|(cid, data)| {
-            let snap = engine.snapshot(cid)?;
-            Some(json!({
-                "id": cid.as_str(),
-                "protocol": snap.protocol().as_str(),
-                "parent": snap.parent().map(CaseId::as_str),
-                "scope": snap.scope(),
-                "state": snap.state().as_str(),
-                "phase": snap.phase().as_str(),
-                "data": data_map_to_value(data),
-            }))
-        })
+    let scope = engine.read_scope(&Principal::Seat(seat_id.clone()));
+    let cases: Vec<Value> = (scope.visible().iter())
+        .filter_map(|id| scope.case(id))
+        .map(|case| case_doc_value(&case))
         .collect();
     let debts: Vec<Value> = engine.seat_debts(seat_id).iter().map(debt_value).collect();
     let messages: Vec<Value> = (engine.seat_messages(seat_id).iter())
@@ -408,7 +408,7 @@ fn seat_view(engine: &TrailEngine, seat_id: &SeatId) -> Result<Value, String> {
     Ok(json!({
         "format": "telar.show/1",
         "view": "seat",
-        "seat": seat_value(seat),
+        "seat": seat_doc_value(&SeatDoc::from(seat)),
         "debts": debts,
         "cases": cases,
         "messages": messages,
