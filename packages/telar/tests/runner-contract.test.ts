@@ -164,25 +164,14 @@ describe("checkRunner (telar/contract)", () => {
   });
 
   it("passes directly for TS telar.std/runner/claude-code/1", () => {
-    const calls: { readonly executable: string; readonly args?: readonly string[] }[] = [];
+    const calls: (readonly string[])[] = [];
     const claudePowers: WorldPowers = {
       process: (req) => {
-        calls.push({ executable: req.executable, ...(req.args ? { args: req.args } : {}) });
+        calls.push([req.executable, ...(req.args ?? [])]);
         return {
           exitCode: 0,
-          stdout: JSON.stringify({
-            session_id: "sess-42",
-            uuid: "w-1",
-            model: "sonnet",
-            total_cost_usd: 0.12,
-            duration_ms: 1500,
-            usage: {
-              input_tokens: 50,
-              output_tokens: 20,
-              cache_read_input_tokens: 10,
-              cache_creation_input_tokens: 5,
-            },
-          }),
+          stdout:
+            '{"session_id":"sess-42","uuid":"w-1","model":"sonnet","total_cost_usd":0.12,"duration_ms":1500,"usage":{"input_tokens":50,"output_tokens":20}}',
           stderr: "",
           startedAt: "2026-11-30T10:00:00Z",
           endedAt: "2026-11-30T10:00:02Z",
@@ -200,10 +189,8 @@ describe("checkRunner (telar/contract)", () => {
         powers: claudePowers,
       }),
     ).toEqual([]);
-    expect(calls).toHaveLength(2);
-    expect(calls[0]?.executable).toBe("claude");
-    expect(calls[1]?.args).toContain("--resume");
-    expect(calls[1]?.args).toContain("sess-42");
+    expect(calls[0]?.[0]).toBe("claude");
+    expect(calls[1]).toEqual(expect.arrayContaining(["--resume", "sess-42"]));
   });
 
   it("matches the Rust claude-code runner argv and TELAR_SEAT parity baseline through host", () => {

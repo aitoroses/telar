@@ -121,21 +121,11 @@ describe("defineRunner", () => {
           roster: { seating: {}, caps: {}, grants: {} },
         }),
     });
-
     const fakeOnly = defineInstallation({
       name: "acme",
       capabilities: ["process"],
       runners: [fake],
-      spec: ({ name }) =>
-        installation({
-          name,
-          governedBy: ops,
-          roles: [worker],
-          classes: [ops],
-          root: work,
-          protocols: [work],
-          roster: { seating: {}, caps: {}, grants: {} },
-        }),
+      spec: () => acme.config({ name: "acme" }).spec,
     });
 
     expect(acme.declare.fills).toEqual(["runner:wake", "runner:poll", "runner:end"]);

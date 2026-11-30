@@ -60,16 +60,8 @@ export function hostWorldPowers(): WorldPowers {
       const stderr = typeof parsed["stderr"] === "string" ? parsed["stderr"] : "";
       const startedAt = parsed["startedAt"];
       const endedAt = parsed["endedAt"];
-      if (
-        typeof startedAt !== "string" ||
-        startedAt.length === 0 ||
-        typeof endedAt !== "string" ||
-        endedAt.length === 0
-      ) {
-        throw new PowerError(
-          "POWER_ERROR",
-          "host process bridge reply requires non-empty startedAt and endedAt",
-        );
+      if (typeof startedAt !== "string" || !startedAt || typeof endedAt !== "string" || !endedAt) {
+        throw new PowerError("POWER_ERROR", "process reply requires non-empty startedAt/endedAt");
       }
       return { exitCode, stdout, stderr, startedAt, endedAt };
     },

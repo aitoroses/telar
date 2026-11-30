@@ -346,48 +346,31 @@ mod tests {
             fix.contains("telar.std/runner/claude-code/1") && fix.contains("acme/runner/fake/1")
         );
 
+        let msg = |v: &Value| v["message"].as_str().unwrap();
         let bad_js = check_err(
             r#"{ roles: { worker: { runner: "acme/runner/fake/1", options: { bogus: "x" } } } }"#,
             " as never",
         );
         assert_eq!(bad_js["code"], json!("INVALID_SEATING"));
-        assert!(
-            bad_js["message"]
-                .as_str()
-                .unwrap()
-                .contains("seating.roles.worker.options.bogus")
-        );
+        assert!(msg(&bad_js).contains("seating.roles.worker.options.bogus"));
 
         let bad_std = check_err(
             r#"{ runner: "telar.std/runner/claude-code/1", options: { unknownFlag: true } }"#,
             " as never",
         );
         assert_eq!(bad_std["code"], json!("INVALID_SEATING"));
-        assert!(
-            bad_std["message"]
-                .as_str()
-                .unwrap()
-                .contains("seating.options.unknownFlag")
-        );
+        assert!(msg(&bad_std).contains("seating.options.unknownFlag"));
 
         let omitted = check_err(r#"{ roles: { worker: { binding: "case" } } }"#, " as never");
         assert_eq!(omitted["code"], json!("UNKNOWN_RUNNER"));
-        let omitted_fix = omitted["fix"].as_str().unwrap();
-        assert!(
-            omitted_fix.contains("acme/runner/fake/1")
-                && omitted_fix.contains("claudeCodeRunner")
-                && omitted_fix.contains("telar/std")
-                && omitted_fix.contains("process"),
-            "{omitted_fix}"
-        );
+        let ofix = omitted["fix"].as_str().unwrap();
+        assert!(ofix.contains("acme/runner/fake/1") && ofix.contains("claudeCodeRunner"));
+        assert!(ofix.contains("telar/std") && ofix.contains("process"));
 
         let ts_bad = check_err(
             r#"{ roles: { worker: { runner: "acme/runner/fake/1", options: { bogus: "x" } } } }"#,
             "",
         );
-        assert!(
-            ts_bad["message"].as_str().unwrap().contains("CONFIG_TYPES"),
-            "{ts_bad}"
-        );
+        assert!(msg(&ts_bad).contains("CONFIG_TYPES"));
     }
 }

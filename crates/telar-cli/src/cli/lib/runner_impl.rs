@@ -305,15 +305,8 @@ impl GrantedJsProcessBridge {
 
     fn set_grantee(&self, grantee: &str) {
         if let Ok(mut guard) = self.grantee.lock() {
-            guard.clear();
-            guard.push_str(grantee);
+            grantee.clone_into(&mut guard);
         }
-    }
-
-    fn current_grantee(&self) -> String {
-        self.grantee
-            .lock()
-            .map_or_else(|_| String::new(), |g| g.clone())
     }
 
     fn take_refusal(&self) -> Option<Refusal> {
@@ -341,7 +334,10 @@ impl JsProcessBridge for GrantedJsProcessBridge {
             Ok(c) => c,
             Err(e) => return js_err("RUNNER_ERROR", &e.to_string()),
         };
-        let grantee = self.current_grantee();
+        let grantee = self
+            .grantee
+            .lock()
+            .map_or_else(|_| String::new(), |g| g.clone());
         let issuer = GrantIssuer::from_roster(&self.roster, &grantee);
         let Ok(grant) = issuer.issue(PowerKind::Process {
             allowed_execs: vec![allowed],
@@ -357,14 +353,10 @@ impl JsProcessBridge for GrantedJsProcessBridge {
         if let Some(stdin) = req.stdin {
             cmd = cmd.with_stdin(stdin);
         }
-        let started = match now_utc_ms() {
-            Ok(ms) => ms,
-            Err(e) => return js_err("RUNNER_ERROR", &e),
-        };
-        let result = power.run_command(&cmd);
-        let ended = match now_utc_ms() {
-            Ok(ms) => ms,
-            Err(e) => return js_err("RUNNER_ERROR", &e),
+        let (Ok(started), result, Ok(ended)) =
+            (now_utc_ms(), power.run_command(&cmd), now_utc_ms())
+        else {
+            return js_err("RUNNER_ERROR", "failed to read clock");
         };
         match result {
             Ok(o) => json!({
