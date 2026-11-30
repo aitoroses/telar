@@ -16,13 +16,23 @@ pub type SelectedRow = Map<String, Value>;
 #[derive(Debug)]
 pub enum SelectError {
     Params(String),
+    ReadModel(String),
     Store(StoreError),
 }
+
+#[derive(Debug, Clone, Copy)]
+pub struct ReadTable {
+    pub name: &'static str,
+    pub columns: &'static [&'static str],
+}
+
+pub type TableRows = Vec<Vec<Value>>;
+pub type FillReadModel<'a> = dyn FnMut() -> Result<Vec<TableRows>, String> + 'a;
 
 impl fmt::Display for SelectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Params(message) => f.write_str(message),
+            Self::Params(message) | Self::ReadModel(message) => f.write_str(message),
             Self::Store(err) => err.fmt(f),
         }
     }
@@ -131,8 +141,26 @@ impl SqliteTrailStore {
         &self,
         sql: &str,
         params: &Map<String, Value>,
+        tables: &[ReadTable],
+        fill: &mut FillReadModel<'_>,
     ) -> Result<Vec<SelectedRow>, SelectError> {
         let store_err = |err: &FilesError| SelectError::Store(map_files_err(err));
+        for table in tables {
+            self.db
+                .execute_batch(&format!(
+                    "DROP TABLE IF EXISTS temp.{0}; CREATE TEMP TABLE {0} ({1})",
+                    table.name,
+                    table.columns.join(", ")
+                ))
+                .map_err(|e| store_err(&e))?;
+        }
+        let read = self.db.tables_read(sql).map_err(|e| store_err(&e))?;
+        if tables.iter().any(|table| read.contains(table.name)) {
+            let rows = fill().map_err(SelectError::ReadModel)?;
+            for (table, rows) in tables.iter().zip(&rows) {
+                self.insert_rows(table, rows).map_err(|e| store_err(&e))?;
+            }
+        }
         let names = self.db.parameter_names(sql).map_err(|e| store_err(&e))?;
         let bound = bind_by_name(&names, params).map_err(SelectError::Params)?;
         let refs: Vec<&dyn ToSql> = bound.iter().map(|value| -> &dyn ToSql { value }).collect();
@@ -147,6 +175,27 @@ impl SqliteTrailStore {
             .execute_batch("PRAGMA query_only = OFF")
             .map_err(|e| store_err(&e))?;
         rows
+    }
+
+    fn insert_rows(&self, table: &ReadTable, rows: &TableRows) -> Result<(), FilesError> {
+        let marks = vec!["?"; table.columns.len()].join(", ");
+        let sql = format!("INSERT INTO temp.{} VALUES ({marks})", table.name);
+        for row in rows {
+            let cells: Vec<SqlValue> = row.iter().map(cell).collect();
+            let refs: Vec<&dyn ToSql> = cells.iter().map(|value| -> &dyn ToSql { value }).collect();
+            self.db.execute(&sql, &refs)?;
+        }
+        Ok(())
+    }
+}
+
+fn cell(value: &Value) -> SqlValue {
+    match value {
+        Value::Bool(flag) => SqlValue::Integer(i64::from(*flag)),
+        Value::Array(_) | Value::Object(_) => SqlValue::Text(value.to_string()),
+        Value::Null | Value::String(_) | Value::Number(_) => {
+            sql_value("cell", value).unwrap_or(SqlValue::Null)
+        }
     }
 }
 
