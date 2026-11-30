@@ -8,7 +8,7 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::rc::Rc;
     use std::sync::OnceLock;
-    use std::{panic, thread};
+    use std::{env, panic, thread};
     use telar_core::case::{
         Admission, Candidate, CasePhase, CaseSnapshot, DebtSubject, DebtSubject::State, Engine,
         EngineError, MessageMove, OpenDebt, OpenReceipt, ReceiptKind, RoleAvailability,
@@ -2157,8 +2157,25 @@ mod tests {
         part.iter().flat_map(|p| expand(p, seen)).collect()
     }
 
+    fn explore_workers() -> usize {
+        const DEFAULT_MAX_WORKERS: usize = 4;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "explore reads its worker cap from TELAR_EXPLORE_WORKERS"
+        )]
+        if let Ok(raw) = env::var("TELAR_EXPLORE_WORKERS")
+            && let Ok(parsed) = raw.parse::<usize>()
+            && parsed > 0
+        {
+            return parsed;
+        }
+        thread::available_parallelism()
+            .map_or(1, NonZeroUsize::get)
+            .min(DEFAULT_MAX_WORKERS)
+    }
+
     fn expand_level(frontier: &[Vec<Op>], seen: &HashSet<u64>) -> Vec<Found> {
-        let workers = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let workers = explore_workers();
         let chunk = frontier.len().div_ceil(workers).max(1);
         thread::scope(|scope| {
             let mut handles = Vec::new();

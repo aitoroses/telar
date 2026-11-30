@@ -29,7 +29,11 @@ lint:
 test:
     #!/usr/bin/env bash
     set -euo pipefail
+    lock="${TMPDIR:-/tmp}/telar-explore.lock"
+    while ! mkdir "$lock" 2>/dev/null; do sleep 1; done
+    trap 'rmdir "$lock" 2>/dev/null || true' EXIT
     cargo nextest run --locked -p telar-core
+    rmdir "$lock" 2>/dev/null || true
     cargo nextest run --workspace --exclude telar-core --locked
     cargo test --doc --workspace --locked
     pnpm --dir packages/telar test
@@ -42,9 +46,12 @@ test:
 formal:
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo nextest run --locked --cargo-profile release -p telar-core --run-ignored all --test explore --test explore_decisions --test number_rule
+    lock="${TMPDIR:-/tmp}/telar-explore.lock"
+    while ! mkdir "$lock" 2>/dev/null; do sleep 1; done
     meta="$(mktemp -d)"
-    trap 'rm -rf "$meta"' EXIT
+    trap 'rmdir "$lock" 2>/dev/null || true; rm -rf "$meta"' EXIT
+    cargo nextest run --locked --cargo-profile release -p telar-core --run-ignored all --test explore --test explore_decisions --test number_rule
+    rmdir "$lock" 2>/dev/null || true
     pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/pass" -config formal/host-nudge/HostNudge.cfg formal/host-nudge/HostNudge.tla
     pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/two-mover" -config formal/host-nudge/HostNudgeTwoMover.cfg formal/host-nudge/HostNudge.tla
     check_violation() {
@@ -63,13 +70,17 @@ formal:
 formal-mutants:
     #!/usr/bin/env bash
     set -euo pipefail
+    lock="${TMPDIR:-/tmp}/telar-explore.lock"
+    while ! mkdir "$lock" 2>/dev/null; do sleep 1; done
+    active_patch=""
+    trap '[ -n "$active_patch" ] && git apply -R "$active_patch" || true; rmdir "$lock" 2>/dev/null || true' EXIT
     for patch in .claude/skills/core-formal/mutants/*.patch; do
         expect="$(sed -n 's/^expect: //p' "$patch")" name="$(basename "$patch" .patch)"
+        active_patch="$patch"
         git apply "$patch"
-        trap 'git apply -R "$patch"' EXIT
         out="$(cargo test --release --locked -p telar-core --test explore --test explore_decisions --test number_rule -- --include-ignored 2>&1)" && status=0 || status=$?
         git apply -R "$patch"
-        trap - EXIT
+        active_patch=""
         [ "$status" -ne 0 ] && grep -qF -- "$expect" <<<"$out" || { echo "missed $name: wanted \"$expect\" (exit $status)"; exit 1; }
         echo "caught $name: $expect"
     done
