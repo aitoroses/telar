@@ -377,7 +377,7 @@ mod tests {
             let owner = if profile == Profile::Blind {
                 spec["protocols"]["conv"]["roleViews"] = json!({"owner": {"view": "blind"}});
                 moves_spec(&mut spec);
-                json!({"by": "ancestor", "protocol": "conv"})
+                json!({"by": "field", "field": "area"})
             } else {
                 json!({"by": "all"})
             };
@@ -412,7 +412,7 @@ mod tests {
         let area = payload(&[("area", "alpha")]);
         let root = eng.open_case(&ProtocolName::new("conv").unwrap(), area);
         let root = root.unwrap().case_id;
-        let keys = seat_keys(&eng, profile, root);
+        let keys = seat_keys(&eng, profile, &root);
         let seats = keys.into_iter();
         let seats = seats.map(|(r, b)| eng.bind_seat(role(r), b).unwrap().seat_id);
         let seats: Vec<SeatId> = seats.collect();
@@ -608,20 +608,21 @@ mod tests {
         u64::try_from(starting).unwrap().checked_add(1).unwrap()
     }
 
-    fn seat_keys(eng: &Eng, profile: Profile, root: CaseId) -> Vec<(&'static str, SeatKey)> {
+    fn seat_keys(eng: &Eng, profile: Profile, root: &CaseId) -> Vec<(&'static str, SeatKey)> {
         let blind = profile == Profile::Blind;
         let owner = if blind {
-            eng.seat_key_for(&role("owner"), &root).unwrap()
+            eng.seat_key_for(&role("owner"), root).unwrap()
         } else {
             SeatKey::All
         };
-        let area = SeatKey::Ancestor {
-            protocol: ProtocolName::new("conv").unwrap(),
-            case_id: root,
+        let keyed = if blind {
+            field("area", "alpha")
+        } else {
+            owner.clone()
         };
         let mut keys = vec![
             ("cos", SeatKey::All),
-            ("owner", if blind { area } else { owner.clone() }),
+            ("owner", keyed),
             ("lead", field("project", "alpha")),
         ];
         keys.extend(blind.then_some(("owner", owner)));
