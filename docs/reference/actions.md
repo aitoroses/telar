@@ -68,6 +68,8 @@ Actions that accept `secretRef` read the named key from `$XDG_CONFIG_HOME/telar/
 
 `stdActions` from `telar/std` holds the seven std actions. Three run in the installation, so list them in `defineInstallation({ actions })` when a step calls them: `process`, `gitFetch` and `gitGrepCount`. The other four run in the host and need no listing: `network`, `gitPush`, `githubChecks` and `githubMerge`. They move to the installation when the network power and the `git` grant reach it.
 
+`gitFetch` and `gitGrepCount` run `git` in `repoDir`, which the checkout contains, so their `process` grant pins the subcommand, not the directory: `{ executable: "git", argsPrefix: ["fetch"] }` or `["grep"]`, no longer `["-C", <dir>]`.
+
 ### `telar.std/action/process/1`
 
 `stdActions.process`, run in the installation. Runs an OS command under a `process` grant.
