@@ -17,6 +17,7 @@ use telar_core::protocol::{
 use telar_core::seat::SeatLabels;
 use telar_core::world::TimestampMs;
 use telar_powers::files::FilesPower;
+use telar_std::host::parse_runner_report;
 
 type Obj = BTreeMap<String, ExactJson>;
 type SpecSource<'a> = (Option<&'a FilesPower>, &'a str);
@@ -285,6 +286,7 @@ impl StepCtx<'_> {
             "close-seat" => Some(ScenarioInput::CloseSeat {
                 seat_alias: self.check_seat_alias(obj, "seat", path)?,
             }),
+            "runner-report" => self.parse_runner_report_input(obj, path),
             "role-availability" => self.parse_role_avail_input(obj, path),
             "answer" => self.parse_answer_input(obj, path),
             "read" => {
@@ -336,6 +338,23 @@ impl StepCtx<'_> {
             scope,
             data: extract_data_map(obj.get("data")),
             alias,
+        })
+    }
+
+    fn parse_runner_report_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {
+        let seat_alias = self.check_seat_alias(obj, "seat", path);
+        let raw = obj.get("report").map(|r| r.to_value().to_string());
+        let report = match raw.as_deref().map(parse_runner_report) {
+            Some(Ok(report)) => Some(report),
+            Some(Err(err)) => {
+                self.issue(&join(path, "report"), err.to_string());
+                None
+            }
+            None => None,
+        };
+        Some(ScenarioInput::RunnerReport {
+            seat_alias: seat_alias?,
+            report: report?,
         })
     }
 

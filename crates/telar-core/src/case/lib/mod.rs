@@ -379,6 +379,8 @@ pub enum ReplayError {
     DuplicateSeat { seat_id: String },
     #[error("invalid seat {seat_id}: {reason}")]
     InvalidSeat { seat_id: String, reason: String },
+    #[error("work {work_id} of seat {seat_id} is already recorded")]
+    DuplicateWork { seat_id: String, work_id: String },
     #[error("unknown role {role}")]
     UnknownRole { role: String },
     #[error("invalid answer on {case_id}: {reason}")]
@@ -955,7 +957,8 @@ fn touched_cases(table: &CaseTable, fact: &Fact) -> Vec<CaseId> {
         | Fact::RoleAvailabilityChanged { .. }
         | Fact::ExtensionObserved(_)
         | Fact::ActionRequested { .. }
-        | Fact::ActionCompleted { .. } => Vec::new(),
+        | Fact::ActionCompleted { .. }
+        | Fact::WorkRecorded { .. } => Vec::new(),
     }
 }
 
@@ -1009,9 +1012,8 @@ fn apply_fact_to_table(
         | Fact::BoundResolved { .. }
         | Fact::ChildEnded { .. }
         | Fact::ActionRequested { .. }
-        | Fact::ActionCompleted { .. } => {
-            apply_t5a_fact(table, (spec, at), (fact, fact_id), seams.0)
-        }
+        | Fact::ActionCompleted { .. }
+        | Fact::WorkRecorded { .. } => apply_t5a_fact(table, (spec, at), (fact, fact_id), seams.0),
     }
 }
 
