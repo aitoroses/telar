@@ -28,3 +28,5 @@ configuration code in
 ## Amended
 
 [ADR 0042](0042-a-team-writes-telar-config-ts-and-telar-locks-and-homes-the-installation.md) replaces `telar.json`: a team writes only `telar.config.ts`, telar locks the installation in `telar.lock` and keeps its data in its XDG home.
+
+[ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) names the installation telar loads: one self-contained `<name>.telar.json` (`{format, name, telarVersion, module, types}`), written by `telar build`.

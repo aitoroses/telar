@@ -2,7 +2,8 @@ use super::sdk::sdk_js_modules;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use telar_js::plugin::{
-    JsError, JsHostPowers, JsPlugin, JsProcessBridge, JsReadBridge, Limits, VerifiedModule,
+    JsError, JsHostPowers, JsNetworkBridge, JsPlugin, JsProcessBridge, JsReadBridge, Limits,
+    VerifiedModule,
 };
 use telar_powers::process::{CallDeadline, ProcessError};
 use telar_scenario::plugin::{
@@ -11,12 +12,17 @@ use telar_scenario::plugin::{
 };
 
 pub(super) fn installation_capabilities() -> BTreeSet<String> {
-    BTreeSet::from([String::from("process"), String::from("read")])
+    BTreeSet::from([
+        String::from("process"),
+        String::from("network"),
+        String::from("read"),
+    ])
 }
 
 #[derive(Default)]
 pub(super) struct HostBridges {
     pub(super) process: Option<Arc<dyn JsProcessBridge>>,
+    pub(super) network: Option<Arc<dyn JsNetworkBridge>>,
     pub(super) read: Option<Arc<dyn JsReadBridge>>,
 }
 
@@ -47,6 +53,7 @@ impl JsTransport {
         let host = JsHostPowers {
             allowed_capabilities: installation_capabilities(),
             process_bridge: bridges.process,
+            network_bridge: bridges.network,
             read_bridge: bridges.read,
         };
         let mut plugin =

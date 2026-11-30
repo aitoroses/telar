@@ -215,7 +215,7 @@ fn prepare_pass_state(
 ) -> Result<Vec<ActiveSeatInfo>, String> {
     advance_live_clock(opened)?;
     open_initial_cases(opened, &config.initial_cases)?;
-    poll_sources(opened, config, reports, err)?;
+    poll_sources(opened, config, home, reports, err)?;
     observe_awaited_checks(opened, config, home, err)?;
     let _ = execute_pending_actions(opened, config, home)?;
     bind_unseated_debts(opened, config)?;
@@ -261,6 +261,7 @@ fn observe_awaited_checks(
     let secrets = HomeSecretResolver { home };
     let mut observers = CheckObservers {
         config,
+        home,
         ctx: ObserverContext {
             http: Some(&http),
             secrets: Some(&secrets),
@@ -305,6 +306,7 @@ fn write_observed(
 
 struct CheckObservers<'a> {
     config: &'a HostConfig,
+    home: &'a InstallationHome,
     ctx: ObserverContext<'a>,
     world: Option<Result<InstallationWorld, String>>,
 }
@@ -323,10 +325,10 @@ impl CheckObservers<'_> {
             .and_then(|decl| decl.observe.clone());
         if let Some(observe) = obs {
             if !is_std_observer(observe.observer.as_str()) {
-                let config = self.config;
+                let (config, home) = (self.config, self.home);
                 let world = self
                     .world
-                    .get_or_insert_with(|| InstallationWorld::open(config));
+                    .get_or_insert_with(|| InstallationWorld::open(config, home));
                 let world = world.as_mut().map_err(|e| e.as_str());
                 return observe_in_installation(
                     world,
