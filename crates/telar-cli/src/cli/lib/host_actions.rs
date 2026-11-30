@@ -9,6 +9,7 @@ use telar_core::protocol::{
     DataMap, ExactJson, GranteeGrants, JsonInteger, NonEmptyString, parse_exact_json,
 };
 use telar_core::world::{GrantIssuer, HttpMethod, NetworkScheme};
+use telar_std::action::StdAction;
 use telar_std::effects::{
     EffectExecError, GitPushPolicy, GitPushRequest, GithubApiTarget, HttpExecutor, MergeGate,
     MergeMethod, MergeRequest, ProcessEffectRequest, StdHttpRequest, git_fetch, git_grep_count,
@@ -82,18 +83,21 @@ fn dispatch_action(
     home: &InstallationHome,
 ) -> Result<Value, ActionFailure> {
     let args = item.args();
-    match item.action().as_str() {
-        "telar.process" => exec_process(args, issuer),
-        "telar.network" => exec_network(args, issuer, home),
-        "telar.git-push" => exec_git_push(args, issuer, grants),
-        "telar.git-fetch" => exec_git_fetch(args, issuer),
-        "telar.git-grep-count" => exec_git_grep_count(args, issuer),
-        "telar.github-checks" => exec_github_checks(args, issuer, home),
-        "telar.github-merge" => exec_github_merge(args, issuer, home),
-        other => Err(ActionFailure::new(
+    let id = item.action().as_str();
+    let Some(action) = StdAction::from_id(id) else {
+        return Err(ActionFailure::new(
             "UNSUPPORTED_ACTION",
-            format!("unsupported action {other}"),
-        )),
+            format!("unsupported action {id}"),
+        ));
+    };
+    match action {
+        StdAction::Process => exec_process(args, issuer),
+        StdAction::Network => exec_network(args, issuer, home),
+        StdAction::GitPush => exec_git_push(args, issuer, grants),
+        StdAction::GitFetch => exec_git_fetch(args, issuer),
+        StdAction::GitGrepCount => exec_git_grep_count(args, issuer),
+        StdAction::GithubChecks => exec_github_checks(args, issuer, home),
+        StdAction::GithubMerge => exec_github_merge(args, issuer, home),
     }
 }
 
