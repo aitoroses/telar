@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -177,6 +177,20 @@ protocol("bad", {
       // 3. Admit the emitted spec as an installation's spec and read the host view
       const shown = admitWithTelar(JSON.parse(specJson)).showJson;
       expect(JSON.parse(shown)).toMatchObject({ format: "telar.show/1" });
+
+      // 4. The consumer has no rolldown, so telar-module refuses with the install fix
+      const manifest: unknown = JSON.parse(
+        readFileSync(join(PACKAGE_ROOT, "package.json"), "utf8"),
+      );
+      expect(manifest).toHaveProperty("peerDependencies.rolldown", "^1.3.4");
+      const bin = join(consumerDir, "node_modules", "telar", "dist", "node", "telar-module.js");
+      const refused = spawnSync("node", [bin, join(consumerDir, "spec.ts")], {
+        cwd: consumerDir,
+        encoding: "utf8",
+      });
+      expect(refused.status).toBe(1);
+      expect(refused.stderr).toContain("TELAR_MODULE_NO_ROLLDOWN");
+      expect(refused.stderr).toContain("pnpm add -D rolldown@^1.3.4");
     });
   });
 });
