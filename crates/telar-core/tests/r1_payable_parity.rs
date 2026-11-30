@@ -12,7 +12,7 @@ mod tests {
         CaseId, CheckId, DataMap, ExactJson, InstallationSpec, ProtocolName, RoleName,
         ValidatorRegistry,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatId, SeatKey};
     use telar_core::world::{CheckEvaluator, ManualClock, NoEvaluators};
 
     type Eng = Engine<MemoryTrailStore, ManualClock>;
@@ -80,7 +80,7 @@ mod tests {
         let job = ProtocolName::new("job").unwrap();
         let job = eng.open_case(&job, text(&[("project", "alpha")]));
         let role = RoleName::new("lead").unwrap();
-        let lead = eng.bind_seat(role, SeatBinding::All).unwrap().seat_id;
+        let lead = eng.bind_seat(role, SeatKey::All).unwrap().seat_id;
         World {
             eng,
             job: job.unwrap().case_id,

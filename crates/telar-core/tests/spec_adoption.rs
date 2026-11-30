@@ -10,7 +10,7 @@ mod tests {
         CaseId, CasesHash, CheckId, DataMap, InstallationSpec, MessageKindName, ProtocolName,
         RoleName, StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{Entry, Fact, MemoryTrailStore, StoredEntry};
     use telar_core::world::{ManualClock, NoEvaluators, TimestampMs};
 
@@ -159,7 +159,7 @@ mod tests {
         let case_lead = eng
             .bind_seat(
                 RoleName::new("lead").unwrap(),
-                SeatBinding::Case {
+                SeatKey::Case {
                     case_id: c1.clone(),
                 },
             )
@@ -211,11 +211,11 @@ mod tests {
 
         let mut eng = new_engine(v1, MemoryTrailStore::new());
         let gov = eng
-            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         let worker = eng
-            .bind_seat(RoleName::new("worker").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         let c1 = eng
@@ -437,11 +437,11 @@ mod tests {
 
         let mut eng = new_engine(v1, MemoryTrailStore::new());
         let gov = eng
-            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         let worker = eng
-            .bind_seat(RoleName::new("worker").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         let work = ProtocolName::new("work").unwrap();

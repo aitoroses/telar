@@ -9,7 +9,7 @@ mod tests {
         ProtocolName, RoleName, SpecProblem, SpecProblemKind, StoredInstallationSpec,
         ValidatorRegistry, parse_exact_json,
     };
-    use telar_core::seat::{SeatBinding, SeatId, SeatLabels};
+    use telar_core::seat::{SeatId, SeatKey, SeatLabels};
     use telar_core::trail::MemoryTrailStore;
     use telar_core::world::{ManualClock, NoEvaluators, TimestampMs};
 
@@ -121,7 +121,7 @@ mod tests {
     fn bind_case(eng: &mut MemEngine, role: &str, case_id: &CaseId) -> SeatId {
         eng.bind_seat(
             RoleName::new(role).unwrap(),
-            SeatBinding::Case {
+            SeatKey::Case {
                 case_id: case_id.clone(),
             },
         )
@@ -300,7 +300,7 @@ mod tests {
         let mut eng = new_engine(spec, MemoryTrailStore::new(), 100);
         let c1 = open_work(&mut eng, None, "first", "b1");
         let seat = eng
-            .bind_seat(RoleName::new("worker").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         eng.observe_check(
@@ -369,7 +369,7 @@ mod tests {
     fn bind_tier(eng: &mut MemEngine, case_id: &CaseId, tier: &str) -> SeatId {
         eng.bind_seat_with_labels(
             RoleName::new("worker").unwrap(),
-            SeatBinding::Case {
+            SeatKey::Case {
                 case_id: case_id.clone(),
             },
             SeatLabels::from([(
@@ -505,7 +505,7 @@ mod tests {
 
         let mut eng = new_engine(v1, MemoryTrailStore::new(), 10);
         let gov = eng
-            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         let c1 = open_work(&mut eng, None, "alpha", "main");

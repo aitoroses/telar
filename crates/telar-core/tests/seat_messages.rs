@@ -5,7 +5,7 @@ mod tests {
     use telar_core::protocol::{
         DataMap, NamespacedName, ProtocolName, RoleName, StoredInstallationSpec, ValidatorRegistry,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::MemoryTrailStore;
     use telar_core::world::{
         CheckEvaluator, GateError, ManualClock, NoEvaluators, SendGate, TimestampMs,
@@ -44,7 +44,7 @@ mod tests {
 
     fn seat(eng: &mut Eng) -> SeatId {
         let owner = RoleName::new("owner").unwrap();
-        eng.bind_seat(owner, SeatBinding::All).unwrap().seat_id
+        eng.bind_seat(owner, SeatKey::All).unwrap().seat_id
     }
 
     fn reads(eng: &Eng, seats: [&SeatId; 2]) -> [Vec<SeatMessage>; 2] {

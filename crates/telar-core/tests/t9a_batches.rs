@@ -16,7 +16,7 @@ mod tests {
         CaseId, CheckId, DataMap, EvaluatorId, InstallationSpec, NamespacedName, ProtocolName,
         RoleName, ValidatorRegistry, parse_exact_json,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{ExtensionObservation, ExtensionPoint, InputDigest, StepIndex};
     use telar_core::world::{CheckEvaluator, Evaluation, EvaluatorError, ManualClock};
 
@@ -133,7 +133,7 @@ mod tests {
         let reader = eng
             .bind_seat(
                 RoleName::new("reader").unwrap(),
-                SeatBinding::Case {
+                SeatKey::Case {
                     case_id: child.clone(),
                 },
             )

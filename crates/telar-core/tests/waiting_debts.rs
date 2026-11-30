@@ -9,7 +9,7 @@ mod tests {
         CaseId, CheckId, DataMap, ExactJson, InstallationSpec, ProtocolName, RoleName,
         ValidatorRegistry,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatId, SeatKey};
     use telar_core::world::{CheckEvaluator, ManualClock, NoEvaluators, TimestampMs};
 
     type Eng = Engine<MemoryTrailStore, ManualClock>;
@@ -158,7 +158,7 @@ mod tests {
     }
 
     fn seat(eng: &mut Eng, role: &str) -> SeatId {
-        eng.bind_seat(RoleName::new(role).unwrap(), SeatBinding::All)
+        eng.bind_seat(RoleName::new(role).unwrap(), SeatKey::All)
             .unwrap()
             .seat_id
     }
