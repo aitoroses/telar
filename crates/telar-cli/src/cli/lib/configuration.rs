@@ -5,7 +5,7 @@ use super::installation::{
 };
 use super::js_transport::JsTransport;
 use super::refusal::{cli_refusal, render_refusal};
-use super::release::GitHubRelease;
+use super::release::{GitHubRelease, telar_cache};
 use super::sdk::{
     PathMapping, TYPES_DIR, add_sdk_types, is_sdk_module_key, is_sdk_specifier,
     materialize_sdk_types, sdk_js_modules,
@@ -403,7 +403,28 @@ fn check_config_types(
         }
     }
     let ts_config = add_types_paths(&path_mappings)?;
-    check_types(files, ts_config)
+    let passed = telar_cache(&["types-passed", &types_key(&files, &ts_config)]).ok();
+    if let Some((cache, marker)) = &passed
+        && cache.exists(marker).unwrap_or(false)
+    {
+        return Ok(());
+    }
+    check_types(files, ts_config)?;
+    if let Some((cache, marker)) = &passed {
+        cache
+            .write_new_string(marker, "")
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+fn types_key(files: &[(String, String)], ts_config: &str) -> String {
+    let mut inputs = String::from(env!("CARGO_PKG_VERSION"));
+    for (path, text) in files {
+        inputs.extend(["\0", path, "\0", text]);
+    }
+    inputs.extend(["\0", ts_config]);
+    sha256_hex(&inputs)
 }
 
 fn virtual_path(path: &str) -> String {
