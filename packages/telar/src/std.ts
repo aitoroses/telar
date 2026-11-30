@@ -53,3 +53,9 @@ export {
 } from "./std/judgment.js";
 export { planProtocol } from "./std/plan.js";
 export { readingProtocol, verdictContract, type BlindReaderSpec } from "./std/reading.js";
+export {
+  SCHEDULE_SOURCE_ID,
+  schedule,
+  type ScheduleDay,
+  type ScheduleOptions,
+} from "./std/schedule.js";

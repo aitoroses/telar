@@ -62,3 +62,14 @@ export function formatIsoUtc(ms: number): string {
   const time = `${pad(Math.floor(rest / 3_600_000))}:${pad(Math.floor(rest / 60_000) % 60)}:${pad(Math.floor(rest / 1000) % 60)}.${pad(rest % 1000, 3)}`;
   return `${pad(year, 4)}-${pad(month)}-${pad(day)}T${time}Z`;
 }
+
+/**
+ * The UTC offset of an IANA zone at an instant, in minutes, or undefined for an unknown zone.
+ * telar's host answers it from the tzdb bundled with the telar release.
+ */
+export function zoneOffset(zone: string, epochMs: number): number | undefined {
+  const host: unknown = Reflect.get(globalThis, "__telar_zone_offset");
+  if (typeof host !== "function") return undefined;
+  const minutes: unknown = Reflect.apply(host, undefined, [zone, Math.trunc(epochMs)]);
+  return typeof minutes === "number" && Number.isFinite(minutes) ? minutes : undefined;
+}

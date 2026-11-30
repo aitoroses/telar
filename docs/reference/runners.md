@@ -60,3 +60,16 @@ Define an installation runner (`<installation>/runner/<name>/<v>`) with `defineR
 | `INVALID_SEATING` | An option fails the runner's schema or seating shape is invalid | Names the failing option path (e.g. `seating.roles.reviewer.options.model`) |
 | `RUNNER_NOT_FOUND` | The runner executable is missing from `PATH` | Install the executable on `PATH` or pick another runner |
 | `GRANT_REFUSED` | Binary not granted in `roster.grants` or `"process"` not declared | Add the binary to `roster.grants[<grantee>].process` and declare `"process"` |
+
+## Contract suite (`telar/contract`)
+
+`checkRunner(runner, fixture)` verifies every rule of the runner contract and returns `ContractViolation[]` (`[]` on pass):
+
+- `id` and `options`: runner id matches `<installation>/runner/<name>/<v>`, valid options are admitted, and each `invalidOptions` case fails at its path.
+- `report`, `holder`, and `work`: unknown report or work keys (such as legacy `labels`) are refused, `holder` maps non-empty strings to non-empty strings, and `work` items carry non-empty `id`/`startedAt`/`endedAt` and finite `readings`.
+- `wake` and `resume`: initial `wake` returns a non-empty `ref`; follow-up `wake` with that `ref` resumes it.
+- `poll` and `work`: `poll` returns a valid `RunnerReport` and repeated `work.id` values record once.
+- `ended` → `end`: reaching `ended` leads to `end({ ref, options })`.
+- `grant`: an ungranted `powers.process` call fails with `GRANT_REFUSED`.
+
+Run `checkRunner` against any runner built with `defineRunner`.
