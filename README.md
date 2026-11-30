@@ -206,6 +206,7 @@ Every verb reads its context from `telar.config.ts`, the installation's home, an
 | Team | `telar init <installation>` | Writes starting `telar.config.ts`, `telar.lock` and `tsconfig.json` |
 | Team, CI | `telar check` | Locks imports, checks types, admits the spec, runs scenarios and replays |
 | Operator | `telar host [--once]` | Creates the installation home and runs the host loop (or one pass) |
+| Operator | `telar adopt` | Adopts the current locked spec version onto an existing trail |
 | Seat, operator | `telar show` | Shows a seat's view (`TELAR_SEAT`) or the host view |
 | Seat | `telar read <message>` | Prints a message and records the read |
 | Seat | `telar answer <case> [file]` | Prints a draft (no file) or checks and submits an answer (`--dry-run` checks only) |
