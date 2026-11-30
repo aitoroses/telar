@@ -151,7 +151,7 @@ fn init(source: &str) -> Result<(), ConfigFailure> {
         Ok(_) => return Err(format!("{CONFIG} already exists").into()),
         Err(err) => return Err(err.to_string().into()),
     }
-    let bytes = read_module(source)?;
+    let bytes = read_module(source).map_err(|err| unreadable_installation(source, err))?;
     let module = prepare_module(source, verify_source(source, &bytes)?)?;
     let lock = candidate_lock([(source, bytes.as_slice())])?;
     let (namespace, _) = plugin_factory(source, module)?;
@@ -189,6 +189,17 @@ fn write_editor_types<'a>(
         });
     }
     Ok(path_mappings)
+}
+
+fn unreadable_installation(source: &str, error: String) -> ConfigFailure {
+    match GitHubRelease::parse(source) {
+        Ok(Some(release)) => ConfigFailure::Refused(cli_refusal(
+            "INSTALLATION_RELEASE",
+            error,
+            release.missing_fix(),
+        )),
+        _ => ConfigFailure::Failed(error),
+    }
 }
 
 fn write_if_same(files: &FilesPower, path: &str, text: &str) -> Result<(), String> {

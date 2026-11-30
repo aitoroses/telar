@@ -36,6 +36,15 @@ impl<'a> GitHubRelease<'a> {
         }))
     }
 
+    pub(super) fn missing_fix(&self) -> String {
+        format!(
+            "{owner}/{repo} has no downloadable release {tag} with {MODULE}. Name a published release tag (github:{owner}/{repo}@<tag>), or init from a local copy of {MODULE}.",
+            owner = self.owner,
+            repo = self.repo,
+            tag = self.tag
+        )
+    }
+
     pub(super) fn module(&self) -> Result<Vec<u8>, String> {
         self.asset(MODULE).map(|(text, _)| text.into_bytes())
     }
@@ -121,4 +130,21 @@ fn valid_segment(segment: &str) -> bool {
         && segment
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GitHubRelease;
+
+    #[test]
+    fn missing_fix_names_the_repo_and_tag_and_asks_for_a_published_tag() {
+        let release = GitHubRelease::parse("github:aitoroses/telar-guild@main")
+            .unwrap()
+            .unwrap();
+        let fix = release.missing_fix();
+        assert!(fix.contains("aitoroses/telar-guild"), "{fix}");
+        assert!(fix.contains("release main"), "{fix}");
+        assert!(fix.contains("Name a published release tag"), "{fix}");
+        assert!(!fix.contains("path and working directory"), "{fix}");
+    }
 }
