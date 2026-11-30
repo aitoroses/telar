@@ -1991,10 +1991,6 @@ fn miss_effect_to_fact(
         };
         return ("effect:miss-open-refused", refused);
     }
-    let as_child = staged.rule_version.opens_miss_as_child();
-    if let Some(refusal) = effect.tree_ended_refusal().filter(|_| as_child) {
-        return miss_effect_to_fact(refusal, staged, cases);
-    }
     if let PendingEffect::OpenForMiss {
         message,
         attempt,
@@ -2007,7 +2003,7 @@ fn miss_effect_to_fact(
     {
         let origin = OpenOrigin::AckMissed { message, attempt };
         let open = (protocol, Some(for_role), origin, data);
-        let parent = parent.filter(|_| as_child);
+        let parent = staged.rule_version.opens_miss_as_child().then_some(parent);
         let fact = opened_fact(staged, cases, open, (parent, None));
         return ("effect:open-for-miss", fact);
     }

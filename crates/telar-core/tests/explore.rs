@@ -55,6 +55,7 @@ mod tests {
         "message withheld",
         "miss redelivered",
         "miss opened a case",
+        "miss case under an ended case",
         "withheld then delivered",
         "receipt on a closed case",
         "receipt refused undelivered",
@@ -1052,6 +1053,22 @@ mod tests {
     }
 
     fn check_children(eng: &Eng, path: &[Op]) {
+        let mut at: BTreeMap<(&str, CaseId), usize> = BTreeMap::new();
+        let trail = facts(&eng.store().read_all().unwrap());
+        for (i, fact) in trail.iter().enumerate() {
+            let kind = if matches!(fact, Fact::CaseOpened { .. }) {
+                "opened"
+            } else if matches!(fact, Fact::CaseClosed { .. } | Fact::CaseCancelled { .. }) {
+                "ended"
+            } else {
+                continue;
+            };
+            at.entry((kind, fact.case_id().unwrap().clone()))
+                .or_insert(i);
+        }
+        let opened_before_end = |c: &CaseSnapshot, end: &CaseId| {
+            at[&("opened", c.id().clone())] < at[&("ended", end.clone())]
+        };
         for snap in eng.snapshots().values() {
             if snap.phase() == CasePhase::FinalPendingEffects {
                 let d = format!("{} rests with effects pending", snap.id());
@@ -1062,7 +1079,7 @@ mod tests {
             }
             if let Some(open) = descendants(eng, snap.id())
                 .iter()
-                .find(|c| !ended(c.phase()))
+                .find(|c| !ended(c.phase()) && opened_before_end(c, snap.id()))
             {
                 let d = format!("{} ended while {} is open", snap.id(), open.id());
                 violated("children end first", &d, path);
@@ -2099,6 +2116,10 @@ mod tests {
                 "cancelled parent of a child",
             ),
             (parent_is(CasePhase::Closed), "closed parent of a child"),
+            (
+                snap.protocol().as_str() == "missed" && parent.is_some_and(|p| ended(p.phase())),
+                "miss case under an ended case",
+            ),
         ]
         .into_iter()
         .filter_map(|(hit, label)| hit.then_some(label))

@@ -160,15 +160,15 @@ fn miss_open_effect(
     ))
 }
 
-fn nearest_open(table: &CaseTable, from: &CaseId) -> Option<CaseId> {
+fn nearest_open(table: &CaseTable, from: &CaseId) -> CaseId {
     let mut at = table.cases.get(from);
     while let Some(rec) = at {
         if rec.snapshot.phase == CasePhase::Open {
-            return Some(rec.snapshot.id.clone());
+            return rec.snapshot.id.clone();
         }
         at = (rec.snapshot.parent.as_ref()).and_then(|pid| table.cases.get(pid));
     }
-    None
+    from.clone()
 }
 
 struct MissPlan {
@@ -456,7 +456,7 @@ pub(super) fn verify_miss_open(
     };
     let same = (&owed_message, owed_attempt, &owed_protocol, &owed_data)
         == (message, *attempt, protocol, data);
-    let shape = (parent.is_none() || *parent == owed_parent)
+    let shape = parent.as_ref().is_none_or(|p| *p == owed_parent)
         && scope.is_none()
         && *tracks_delivery
         && *links_bounds == proto.links_bounds()
@@ -485,9 +485,7 @@ pub(super) fn apply_miss_open_refused(
         code: code.clone(),
         problems: problems.clone(),
     };
-    let front = table.pending_effects.front();
-    let ended = front.and_then(PendingEffect::tree_ended_refusal);
-    if front != Some(&owed) && ended.as_ref() != Some(&owed) {
+    if table.pending_effects.front() != Some(&owed) {
         return Err(unjustified(
             fact,
             "does not match the pending miss open refusal",

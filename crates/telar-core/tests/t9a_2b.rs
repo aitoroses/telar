@@ -7,6 +7,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::cell::{Cell, RefCell};
     use std::collections::{BTreeMap, VecDeque};
+    use std::mem::take;
     use std::rc::Rc;
     use telar_core::case::{
         AdmittedAnswer, CheckOutcome, DebtSubject, DebtSubject::State, Engine, EngineError,
@@ -1093,7 +1094,7 @@ mod tests {
     fn a_root_miss_case_replays_and_the_next_miss_opens_under_its_message_case() {
         let raw = include_str!("fixtures/pre-miss-child-root-miss-trail.json");
         let mut w = world(&[], 2);
-        let spare = std::mem::take(&mut w.spare);
+        let spare = take(&mut w.spare);
         w.eng = w.reopen(&fixture_store(raw)).unwrap();
         w.spare = spare;
         let parent = |w: &World, id: &str| {
@@ -1659,12 +1660,11 @@ mod tests {
         let late = recorded(&w.answer("Late").unwrap());
         assert_eq!(w.eng.snapshot(&w.case).unwrap().phase().as_str(), "closed");
         let miss = w.tick(1101);
-        let refused = ["clock-advanced", "ack-missed", "ack-miss-open-refused"];
-        assert_eq!(kinds(&miss), refused);
+        assert_eq!(kinds(&miss), OPENED);
         assert!(matches!(
             miss[2].fact(),
-            Fact::AckMissOpenRefused { message, code, .. }
-                if message == &late && code.as_str() == "CASE_TREE_ENDED"
+            Fact::CaseOpened { parent, origin: OpenOrigin::AckMissed { message, .. }, .. }
+                if message == &late && parent.as_ref() == Some(&w.case)
         ));
         let lead = RoleName::new("lead").unwrap();
         let bound = w.eng.bind_seat(lead, SeatKey::All).unwrap();

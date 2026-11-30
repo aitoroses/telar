@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Accepted. The bullet "A miss case is a child" was added on 2026-11-30 for W66 D2, in which an area seat owns missed acks.
 
 2026-11-28 · [telar#55](https://github.com/aitoroses/telar/issues/55) (T9a); extends [ADR 0022](0022-authority-comes-from-the-seat-never-from-the-payload.md), [ADR 0024](0024-replay-and-live-share-one-evidence-reducer.md) and [ADR 0030](0030-message-delivery-is-a-fact-gated-by-a-send-hook.md).
 
@@ -14,6 +14,7 @@ On 2026-11-28 the maintainer, running the T9a build on the User's (Aitor) handov
 - **A receipt outlives its case.** Message debts are listed on closed and cancelled cases too, and a message answer is not refused with `CASE_NOT_OPEN`. Its guard checks the case, the seat and the seat's eligibility, never the phase. A closed case still refuses a state answer, a new message and a cancel. A seat bound after the close is delivered the open ack, so a seat handoff can pay it.
 - **The refusals keep ADR 0022's order.** Case, seat, closed seat, eligible seat, then debt open, then shape, then role, then `MESSAGE_NOT_DELIVERED`. The delivery check comes last and runs after any due redelivery in the same batch, because a miss can deliver the message to the seat just before it answers.
 - **A deadline is judged at the start of every batch.** Before a batch's own input applies, the engine records `ack-missed` for each unmet ack whose deadline is strictly before the batch's time, then runs that miss's action. A receipt at the deadline still meets the ack. A miss is a fact in the trail, so replay re-stages the batch at its recorded time and needs no timer. A trail that leaves out a due miss fails.
+- **A miss case is a child.** An `open` miss opens its case under the nearest open case on the path from the message's case to the root, the message's case included. When every case on that path has ended, the miss case opens under the message's case. This is the only way a case gets a child after it ends. A close still waits for every open child ([ADR 0027](0027-a-case-closes-only-when-its-children-have-ended.md)). telar adds each protocol that an `open` miss names to the `children` of every protocol, because a message can be sent on a case of any protocol, so a spec does not list it. An ancestor-bound seat ([ADR 0049](0049-a-seat-binding-is-a-key-the-role-chooses.md)) can therefore owe on a miss case. A trail written before this rule holds root miss cases. Replay reads the rule from the fact: an `ack-missed` open with no parent was written under the earlier rule, and replay re-stages its batch under that rule.
 - **The role comes from the seat.** The `message-acked` fact carries the role of the seat that answered. Replay refuses a fact whose role is not the seat's and the message's `to_role`.
 
 An ack never moves a case. A protocol that waits on a message keeps using the `message` need.

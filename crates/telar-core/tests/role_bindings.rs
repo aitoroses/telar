@@ -3,7 +3,8 @@
 mod tests {
     use serde_json::{Value, json};
     use telar_core::protocol::{
-        FieldName, InstallationSpec, ProtocolName, RoleBinding, RoleName, SpecProblem, StoredInstallationSpec,
+        FieldName, InstallationSpec, ProtocolName, RoleBinding, RoleName, SpecProblem,
+        StoredInstallationSpec,
     };
 
     const SPEC: &str = include_str!("fixtures/guild-like.spec.json");
@@ -89,9 +90,11 @@ mod tests {
         let admitted = admit(&missed).unwrap();
         let protocols = admitted.cases().protocols();
         let listed = |p: &str| protocols[&ProtocolName::new(p).unwrap()].children.clone();
-        assert!(["conv", "outcome", "missed"]
-            .iter()
-            .all(|p| listed(p).contains(&ProtocolName::new("missed").unwrap())));
+        assert!(
+            ["conv", "outcome", "missed"]
+                .iter()
+                .all(|p| listed(p).contains(&ProtocolName::new("missed").unwrap()))
+        );
     }
 
     #[test]
