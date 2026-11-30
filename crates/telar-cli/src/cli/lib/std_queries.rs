@@ -15,9 +15,9 @@ use telar_powers::files::FilesError;
 use telar_store::sqlite::SqliteTrailStore;
 
 pub(super) const STD_QUERY_NAMES: [&str; 2] = ["cases", "case-story"];
-
 pub(super) type QueryFailure = (&'static str, String);
 
+type CaseSpan = (i64, Option<i64>);
 type StoryParts = (String, String, String);
 type Ctx<'a> = (&'a str, &'a str);
 
@@ -62,8 +62,6 @@ fn replay_readonly(home: &InstallationHome) -> Result<ReplayedWorld, QueryFailur
     replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
         .map_err(|e| ("QUERY_FAILED", format!("{path}: {e}")))
 }
-
-type CaseSpan = (i64, Option<i64>);
 
 fn collect_case_times(entries: &[Entry]) -> BTreeMap<CaseId, CaseSpan> {
     let mut times: BTreeMap<CaseId, CaseSpan> = BTreeMap::new();
@@ -188,34 +186,6 @@ fn binding_desc(b: &SeatBinding) -> String {
     }
 }
 
-const fn end_word(o: ChildEndOutcome) -> &'static str {
-    match o {
-        ChildEndOutcome::Closed => "closed",
-        ChildEndOutcome::Cancelled => "cancelled",
-    }
-}
-
-const fn mode_word(m: RecordMode) -> &'static str {
-    match m {
-        RecordMode::Set => "set",
-        RecordMode::Append => "appended",
-    }
-}
-
-const fn res_word(r: BoundResolutionKind) -> &'static str {
-    match r {
-        BoundResolutionKind::Hold => "hold",
-        BoundResolutionKind::Abort => "abort",
-    }
-}
-
-const fn miss_word(a: MissActionKind) -> &'static str {
-    match a {
-        MissActionKind::Redeliver => "redeliver",
-        MissActionKind::Open => "open",
-    }
-}
-
 fn open_origin_why(origin: &OpenOrigin, method: &str) -> String {
     match origin {
         OpenOrigin::External => format!("external ({method})"),
@@ -237,16 +207,36 @@ fn describe_fact(
     seats: &BTreeMap<SeatId, SeatRecord>,
 ) -> StoryParts {
     let ctx = (prov.source(), prov.method());
-    story_case(fact, ctx)
-        .or_else(|| story_case_end(fact, ctx))
-        .or_else(|| story_seat(fact, ctx))
-        .or_else(|| story_bound(fact, ctx))
-        .or_else(|| story_message(fact, ctx, seats))
-        .or_else(|| story_world(fact, ctx))
-        .unwrap_or_else(|| sp(ctx.0, fact.kind_str(), ctx.1))
+    match fact {
+        Fact::CaseOpened { .. }
+        | Fact::StepTaken { .. }
+        | Fact::CaseClosed { .. }
+        | Fact::CaseCancelled { .. }
+        | Fact::ChildEnded { .. }
+        | Fact::CaseDataRecorded { .. } => describe_case_part(fact, ctx),
+        Fact::SeatBound { .. }
+        | Fact::AnswerRecorded { .. }
+        | Fact::AuthorizationRecorded { .. } => describe_seat(fact, ctx),
+        Fact::BoundLimitReached { .. } | Fact::BoundResolved { .. } => describe_bound(fact, ctx),
+        Fact::MessageRecorded { .. }
+        | Fact::MessageDelivered(_)
+        | Fact::MessageWithheld { .. }
+        | Fact::MessageRead { .. }
+        | Fact::MessageAcked { .. }
+        | Fact::AckMissed { .. }
+        | Fact::AckMissOpenRefused { .. } => describe_msg(fact, ctx, seats),
+        Fact::CheckObserved { .. }
+        | Fact::ActionRequested { .. }
+        | Fact::ActionCompleted { .. } => describe_world(fact, ctx),
+        Fact::SpecAdopted { .. }
+        | Fact::SeatClosed { .. }
+        | Fact::RoleAvailabilityChanged { .. }
+        | Fact::ExtensionObserved(_)
+        | Fact::ClockAdvanced { .. } => sp(ctx.0, fact.kind_str(), ctx.1),
+    }
 }
 
-fn story_case(fact: &Fact, (src, meth): Ctx<'_>) -> Option<StoryParts> {
+fn describe_case_part(fact: &Fact, (src, meth): Ctx<'_>) -> StoryParts {
     if let Fact::CaseOpened {
         case_id: c,
         protocol: p,
@@ -259,7 +249,7 @@ fn story_case(fact: &Fact, (src, meth): Ctx<'_>) -> Option<StoryParts> {
             || format!("opened {p} {c}"),
             |par| format!("opened {p} {c} under {par}"),
         );
-        return Some(sp(src, what, open_origin_why(origin, meth)));
+        return sp(src, what, open_origin_why(origin, meth));
     }
     if let Fact::StepTaken {
         step,
@@ -269,21 +259,21 @@ fn story_case(fact: &Fact, (src, meth): Ctx<'_>) -> Option<StoryParts> {
         ..
     } = fact
     {
-        return Some(sp(
+        return sp(
             src,
             format!("step {step}: {from} -> {to} (visit {})", visit.as_i64()),
             meth,
-        ));
+        );
     }
-    None
+    describe_case_end(fact, (src, meth))
 }
 
-fn story_case_end(fact: &Fact, (src, meth): Ctx<'_>) -> Option<StoryParts> {
+fn describe_case_end(fact: &Fact, (src, meth): Ctx<'_>) -> StoryParts {
     if let Fact::CaseClosed { state, .. } = fact {
-        return Some(sp(src, format!("closed in state {state}"), meth));
+        return sp(src, format!("closed in state {state}"), meth);
     }
     if let Fact::CaseCancelled { reason, .. } = fact {
-        return Some(sp(src, "cancelled case", reason.as_str()));
+        return sp(src, "cancelled case", reason.as_str());
     }
     if let Fact::ChildEnded {
         child_case_id: c,
@@ -292,23 +282,23 @@ fn story_case_end(fact: &Fact, (src, meth): Ctx<'_>) -> Option<StoryParts> {
         ..
     } = fact
     {
-        return Some(sp(
-            src,
-            format!("child {c} ({p}) {}", end_word(*outcome)),
-            meth,
-        ));
+        let end = match outcome {
+            ChildEndOutcome::Closed => "closed",
+            ChildEndOutcome::Cancelled => "cancelled",
+        };
+        return sp(src, format!("child {c} ({p}) {end}"), meth);
     }
     if let Fact::CaseDataRecorded { field, mode, .. } = fact {
-        return Some(sp(
-            src,
-            format!("{} data field {field}", mode_word(*mode)),
-            meth,
-        ));
+        let v = match mode {
+            RecordMode::Set => "set",
+            RecordMode::Append => "appended",
+        };
+        return sp(src, format!("{v} data field {field}"), meth);
     }
-    None
+    sp(src, fact.kind_str(), meth)
 }
 
-fn story_seat(fact: &Fact, (_src, meth): Ctx<'_>) -> Option<StoryParts> {
+fn describe_seat(fact: &Fact, (src, meth): Ctx<'_>) -> StoryParts {
     if let Fact::SeatBound {
         seat_id: s,
         role: r,
@@ -316,11 +306,11 @@ fn story_seat(fact: &Fact, (_src, meth): Ctx<'_>) -> Option<StoryParts> {
         ..
     } = fact
     {
-        return Some(sp(
+        return sp(
             format!("{r} ({s})"),
             format!("bound seat {s} as {r} ({})", binding_desc(b)),
             meth,
-        ));
+        );
     }
     if let Fact::AnswerRecorded {
         seat_id: s,
@@ -329,11 +319,11 @@ fn story_seat(fact: &Fact, (_src, meth): Ctx<'_>) -> Option<StoryParts> {
         ..
     } = fact
     {
-        return Some(sp(
+        return sp(
             format!("{r} ({s})"),
             format!("answered {}", shape.as_str()),
             meth,
-        ));
+        );
     }
     if let Fact::AuthorizationRecorded {
         class,
@@ -347,12 +337,12 @@ fn story_seat(fact: &Fact, (_src, meth): Ctx<'_>) -> Option<StoryParts> {
             || format!("authorized {class}"),
             |x| format!("authorized {class} on behalf of {x}"),
         );
-        return Some(sp(format!("{r} ({s})"), what, meth));
+        return sp(format!("{r} ({s})"), what, meth);
     }
-    None
+    sp(src, fact.kind_str(), meth)
 }
 
-fn story_bound(fact: &Fact, (src, meth): Ctx<'_>) -> Option<StoryParts> {
+fn describe_bound(fact: &Fact, (src, meth): Ctx<'_>) -> StoryParts {
     if let Fact::BoundLimitReached {
         step,
         limit,
@@ -360,11 +350,11 @@ fn story_bound(fact: &Fact, (src, meth): Ctx<'_>) -> Option<StoryParts> {
         ..
     } = fact
     {
-        return Some(sp(
+        return sp(
             r.as_str(),
             format!("bound limit {} reached on step {step}", limit.get()),
             meth,
-        ));
+        );
     }
     if let Fact::BoundResolved {
         step,
@@ -373,20 +363,24 @@ fn story_bound(fact: &Fact, (src, meth): Ctx<'_>) -> Option<StoryParts> {
         ..
     } = fact
     {
-        return Some(sp(
+        let kind = match resolution {
+            BoundResolutionKind::Hold => "hold",
+            BoundResolutionKind::Abort => "abort",
+        };
+        return sp(
             src,
-            format!("resolved bound on step {step}: {}", res_word(*resolution)),
+            format!("resolved bound on step {step}: {kind}"),
             note.as_str(),
-        ));
+        );
     }
-    None
+    sp(src, fact.kind_str(), meth)
 }
 
-fn story_message(
+fn describe_msg(
     fact: &Fact,
     (src, meth): Ctx<'_>,
     seats: &BTreeMap<SeatId, SeatRecord>,
-) -> Option<StoryParts> {
+) -> StoryParts {
     if let Fact::MessageRecorded {
         origin,
         from_role,
@@ -408,14 +402,14 @@ fn story_message(
             MessageOrigin::DirectSeat { .. } => format!("direct message ({meth})"),
             MessageOrigin::StepEffect { step } => format!("effect of step {step}"),
         };
-        return Some(sp(who, format!("sent {message_kind} to {to_role}"), why));
+        return sp(who, format!("sent {message_kind} to {to_role}"), why);
     }
     if let Fact::MessageDelivered(d) = fact {
-        return Some(sp(
+        return sp(
             seat_who(seats, d.seat_id()),
             format!("delivered {} (attempt {})", d.message(), d.attempt().get()),
             meth,
-        ));
+        );
     }
     if let Fact::MessageWithheld {
         message: m,
@@ -425,27 +419,27 @@ fn story_message(
         ..
     } = fact
     {
-        return Some(sp(
+        return sp(
             seat_who(seats, s),
             format!("withheld {m} (attempt {})", a.get()),
             reason.as_str(),
-        ));
+        );
     }
-    story_ack(fact, (src, meth), seats)
+    describe_ack(fact, (src, meth), seats)
 }
 
-fn story_ack(
+fn describe_ack(
     fact: &Fact,
     (src, meth): Ctx<'_>,
     seats: &BTreeMap<SeatId, SeatRecord>,
-) -> Option<StoryParts> {
+) -> StoryParts {
     if let Fact::MessageRead {
         message: m,
         seat_id: s,
         ..
     } = fact
     {
-        return Some(sp(seat_who(seats, s), format!("read {m}"), meth));
+        return sp(seat_who(seats, s), format!("read {m}"), meth);
     }
     if let Fact::MessageAcked {
         message: m,
@@ -454,7 +448,7 @@ fn story_ack(
         ..
     } = fact
     {
-        return Some(sp(format!("{r} ({s})"), format!("acked {m}"), meth));
+        return sp(format!("{r} ({s})"), format!("acked {m}"), meth);
     }
     if let Fact::AckMissed {
         message: m,
@@ -463,15 +457,15 @@ fn story_ack(
         ..
     } = fact
     {
-        return Some(sp(
+        let act = match action {
+            MissActionKind::Redeliver => "redeliver",
+            MissActionKind::Open => "open",
+        };
+        return sp(
             src,
-            format!(
-                "ack missed on {m} (attempt {}): {}",
-                a.get(),
-                miss_word(*action)
-            ),
+            format!("ack missed on {m} (attempt {}): {act}", a.get()),
             meth,
-        ));
+        );
     }
     if let Fact::AckMissOpenRefused {
         message: m,
@@ -480,16 +474,16 @@ fn story_ack(
         ..
     } = fact
     {
-        return Some(sp(
+        return sp(
             src,
             format!("ack-miss open refused on {m} (attempt {})", a.get()),
             code.as_str(),
-        ));
+        );
     }
-    None
+    sp(src, fact.kind_str(), meth)
 }
 
-fn story_world(fact: &Fact, (src, meth): Ctx<'_>) -> Option<StoryParts> {
+fn describe_world(fact: &Fact, (src, meth): Ctx<'_>) -> StoryParts {
     if let Fact::CheckObserved {
         check,
         ok,
@@ -503,18 +497,18 @@ fn story_world(fact: &Fact, (src, meth): Ctx<'_>) -> Option<StoryParts> {
             CheckMethod::Computed { evaluator } => evaluator.as_str(),
         };
         let verdict = if *ok { "passed" } else { "failed" };
-        return Some(sp(
+        return sp(
             who,
             format!("check {check} {verdict}"),
             hint.as_deref().unwrap_or(meth),
-        ));
+        );
     }
     if let Fact::ActionRequested { step, action, .. } = fact {
-        return Some(sp(
+        return sp(
             src,
             format!("requested action {action}"),
             format!("effect of step {step}"),
-        ));
+        );
     }
     if let Fact::ActionCompleted {
         request: req,
@@ -526,11 +520,11 @@ fn story_world(fact: &Fact, (src, meth): Ctx<'_>) -> Option<StoryParts> {
     {
         let verdict = if *ok { "succeeded" } else { "failed" };
         let why = code.as_ref().map_or(meth, |c| c.as_str());
-        return Some(sp(
+        return sp(
             src,
             format!("action {action} {verdict} (request {req})"),
             why,
-        ));
+        );
     }
-    None
+    sp(src, fact.kind_str(), meth)
 }

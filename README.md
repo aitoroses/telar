@@ -185,6 +185,7 @@ Every verb reads its context from `telar.config.ts`, the installation's home, an
 - [docs/what-you-can-build.md](docs/what-you-can-build.md) explains patterns built on the three needs.
 - [docs/reference/actions.md](docs/reference/actions.md) describes action declarations, grants, and built-in std actions.
 - [docs/reference/queries.md](docs/reference/queries.md) describes built-in std queries and installation-declared queries.
+- [docs/how-to/declare-a-query.md](docs/how-to/declare-a-query.md) walks through declaring and testing a query on a scenario trail.
 - [docs/reference/trail.md](docs/reference/trail.md) describes `telar.trail/1` tables and fact kinds.
 - [docs/structure.md](docs/structure.md) explains structural rules A1 to A7.
 - [docs/adr/](docs/adr/) holds architecture decision records.

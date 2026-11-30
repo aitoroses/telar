@@ -10,7 +10,7 @@ Every query prints `{"query":"<name>","rows":[...]}` on stdout. Queries are refu
 
 ## Built-in std queries
 
-Every installation gets two built-in std queries automatically, without declaring them in `defineInstallation({ queries })`. Both open the installation's trail read-only and replay it through the engine.
+Every installation gets two built-in std queries automatically, without declaring them in `defineInstallation({ queries })`. Both open the installation's trail read-only and replay it through the engine. Their row schemas (`CasesRow` and `CaseStoryRow`) are exported from `telar/spec` as Standard Schema v1 validators alongside `defineQuery`.
 
 ### `cases`
 

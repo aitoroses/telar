@@ -44,4 +44,7 @@ and the engine's replay model:
 Built-in std queries obey the same rules as declared queries: they run read-only
 on the installation's trail, return `{"query","rows"}`, and are refused under
 `TELAR_SEAT` (`QUERY_NEEDS_HOST`). Their names (`cases`, `case-story`) are
-reserved in `defineQuery`. See [Queries](../reference/queries.md).
+reserved in `defineQuery`, and their row schemas (`CasesRow`, `CaseStoryRow`)
+are exported from `telar/spec` as Standard Schemas. See
+[Queries](../reference/queries.md) and
+[How to declare a query](../how-to/declare-a-query.md).
