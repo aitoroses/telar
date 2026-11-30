@@ -868,6 +868,8 @@ function lowerNeed(
     }
     case "bound-reached-need":
       return { kind: "bound-reached", step: checkId(need.step, `${path}.step`), ...guideProp() };
+    case "cases-ended-need":
+      return { kind: "cases-ended", field: need.field, ...guideProp() };
     default:
       return exhaustive(need);
   }

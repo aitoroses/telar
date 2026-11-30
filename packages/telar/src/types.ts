@@ -223,7 +223,8 @@ export type NeedDecl =
       readonly fromRoles: NonEmpty<string>;
       readonly guide?: string;
     }
-  | { readonly kind: "bound-reached"; readonly step: string; readonly guide?: string };
+  | { readonly kind: "bound-reached"; readonly step: string; readonly guide?: string }
+  | { readonly kind: "cases-ended"; readonly field: string; readonly guide?: string };
 
 export type EffectDecl =
   | {

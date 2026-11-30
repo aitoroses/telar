@@ -7,6 +7,8 @@ import {
   append,
   authorize,
   bound,
+  caseRef,
+  casesEnded,
   check,
   childrenEndedIn,
   compile,
@@ -302,9 +304,60 @@ describe("tsrs compile-time type safety", () => {
           }),
         ],
       });
+
+      // 13. casesEnded names a CaseRef[] data field
+      // @ts-expect-error caseFields.repo is a string, not a CaseRef[]
+      casesEnded({ field: caseFields.repo });
+      // @ts-expect-error caseFields.notes is a string[], not a CaseRef[]
+      casesEnded({ field: caseFields.notes });
+      // @ts-expect-error a field name is a string, not a typed field
+      casesEnded({ field: "after" });
     };
 
     expect(typeof negativeCases).toBe("function");
     expect(childProto.name).toBe("child");
+  });
+
+  it("lowers casesEnded on a CaseRef[] field to a cases-ended need", () => {
+    const queued = fields({
+      title: nonEmpty,
+      after: t.optional(t.array(caseRef)),
+      required: engine(t.array(caseRef), { default: [] }),
+    });
+    const p = protocol("queued", {
+      states: ["queued", "ready"],
+      start: "queued",
+      final: ["ready"],
+      data: queued,
+      steps: [
+        step("release", {
+          from: "queued",
+          to: "ready",
+          needs: [casesEnded({ field: queued.after })],
+        }),
+        step("release-all", {
+          from: "queued",
+          to: "ready",
+          needs: [casesEnded({ field: queued.required, guide: guide`Wait for ${queued.title}` })],
+        }),
+      ],
+    });
+    const compiled = compile(
+      installation({
+        name: "cases-ended",
+        governedBy: cls,
+        roles: [user],
+        classes: [cls],
+        root: p,
+        protocols: [p],
+        roster: { seating: {}, caps: {}, grants: {} },
+      }),
+    );
+    const steps = compiled.protocols["queued"]?.steps;
+    expect(steps?.[0]?.needs).toEqual([{ kind: "cases-ended", field: "after" }]);
+    expect(steps?.[1]?.needs).toEqual([
+      { kind: "cases-ended", field: "required", guide: "Wait for {{title}}" },
+    ]);
+    expect(compiled.schemas).toBeDefined();
   });
 });

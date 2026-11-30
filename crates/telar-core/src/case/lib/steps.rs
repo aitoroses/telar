@@ -11,17 +11,17 @@ use super::{
     require_pinned_case, resolve_args,
 };
 use crate::protocol::{
-    AdmittedRoleAnswerShape, AuthorizationTarget, BoundKey, BoundLimit, CaseId, CasesSpec,
-    ChildFilter, ChildrenCondition, DataMap, ExactJson, FactId, JsonInteger, NeedSpec,
-    NonEmptyString, ProtocolName, ProtocolSpec, RecordMode, RoleName, SchemaName, SeatLabel,
-    StateName, StepName, StepSpec, ValidatorRegistry, cmp_exact_json, validate_data_map,
+    AdmittedRoleAnswerShape, AuthorizationTarget, BoundKey, BoundLimit, CaseId, CasesHash,
+    CasesSpec, ChildFilter, ChildrenCondition, DataMap, ExactJson, FactId, FieldName, JsonInteger,
+    NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RecordMode, RoleName, SchemaName,
+    SeatLabel, StateName, StepName, StepSpec, ValidatorRegistry, cmp_exact_json, validate_data_map,
 };
 use crate::trail::{
     BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageOrigin, OpenOrigin,
     TrailError,
 };
 use core::cmp::Ordering;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 pub(super) const USED_ANS: u8 = 1;
 pub(super) const USED_AUTH: u8 = 2;
@@ -765,6 +765,7 @@ pub(super) fn eval_need(
             Ok(ok)
         }
         NeedSpec::BoundReached { step } => Ok(bound_reached_met(proto, rec, step)),
+        NeedSpec::CasesEnded { field } => Ok(cases_ended_met(table, rec, field)),
     }
 }
 
@@ -908,6 +909,82 @@ pub(super) fn children_need_met(
         }
     }
     matched > 0 || allow_empty
+}
+
+pub(super) fn cases_ended_met(table: &CaseTable, rec: &CaseRecord, field: &FieldName) -> bool {
+    let Some(ExactJson::Array(refs)) = rec.snapshot.data.get(field.as_str()) else {
+        return false;
+    };
+    refs.iter().all(|listed| {
+        referenced_case(table, listed).is_some_and(|case| {
+            matches!(
+                case.snapshot.phase,
+                CasePhase::Closed | CasePhase::Cancelled
+            )
+        })
+    })
+}
+
+pub(super) fn awaits_open_case(table: &CaseTable, rec: &CaseRecord, field: &FieldName) -> bool {
+    let Some(ExactJson::Array(refs)) = rec.snapshot.data.get(field.as_str()) else {
+        return false;
+    };
+    !cases_ended_met(table, rec, field)
+        && refs.iter().any(|listed| {
+            referenced_case(table, listed).is_some_and(|case| {
+                matches!(
+                    case.snapshot.phase,
+                    CasePhase::Open | CasePhase::FinalPendingEffects
+                )
+            })
+        })
+}
+
+pub(super) fn cases_awaiting(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    fact: &Fact,
+) -> Vec<CaseId> {
+    let (Fact::CaseClosed { case_id, .. } | Fact::CaseCancelled { case_id, .. }) = fact else {
+        return Vec::new();
+    };
+    let waits = |rec: &CaseRecord| {
+        rec.snapshot.phase == CasePhase::Open
+            && artifacts
+                .get(rec.snapshot.spec_version())
+                .and_then(|spec| spec.protocols().get(rec.snapshot.protocol()))
+                .is_some_and(|proto| {
+                    (proto.steps.iter())
+                        .filter(|step| step.from == rec.snapshot.state)
+                        .any(|step| names_case(&step.needs, rec, case_id))
+                })
+    };
+    let waiting = table.cases.values().filter(|rec| waits(rec));
+    waiting.map(|rec| rec.snapshot.id.clone()).collect()
+}
+
+fn names_case(needs: &[NeedSpec], rec: &CaseRecord, ended: &CaseId) -> bool {
+    needs.iter().any(|need| match need {
+        NeedSpec::CasesEnded { field } => matches!(
+            rec.snapshot.data.get(field.as_str()),
+            Some(ExactJson::Array(refs)) if refs.iter().any(|r| r.as_str() == Some(ended.as_str()))
+        ),
+        NeedSpec::Any { of } => names_case(of, rec, ended),
+        NeedSpec::Check { .. }
+        | NeedSpec::Answer { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Children { .. }
+        | NeedSpec::Message { .. }
+        | NeedSpec::BoundReached { .. } => false,
+    })
+}
+
+pub(super) fn referenced_case<'a>(
+    table: &'a CaseTable,
+    listed: &ExactJson,
+) -> Option<&'a CaseRecord> {
+    let id = CaseId::new(listed.as_str()?).ok()?;
+    table.cases.get(&id)
 }
 
 fn child_matches_filter(parent: &CaseRecord, child: &CaseRecord, filter: &ChildFilter) -> bool {

@@ -1,0 +1,177 @@
+{
+  "format": "telar.spec/1",
+  "name": "cases-ended",
+  "governedBy": "ops",
+  "schemas": {
+    "str": {
+      "kind": "string",
+      "nonEmpty": true
+    },
+    "case-ref": {
+      "kind": "string",
+      "nonEmpty": true,
+      "brand": "CaseRef"
+    },
+    "outcome-data": {
+      "kind": "struct",
+      "fields": {
+        "title": {
+          "schema": {
+            "kind": "ref",
+            "schema": "str"
+          }
+        },
+        "after": {
+          "schema": {
+            "kind": "array",
+            "item": {
+              "kind": "ref",
+              "schema": "case-ref"
+            }
+          },
+          "optional": true
+        }
+      }
+    },
+    "outcome-open": {
+      "kind": "struct",
+      "fields": {
+        "title": {
+          "schema": {
+            "kind": "ref",
+            "schema": "str"
+          }
+        }
+      }
+    },
+    "queue-ans": {
+      "kind": "union",
+      "tag": "_tag",
+      "variants": {
+        "Start": {
+          "kind": "struct",
+          "fields": {
+            "after": {
+              "schema": {
+                "kind": "array",
+                "item": {
+                  "kind": "ref",
+                  "schema": "case-ref"
+                }
+              }
+            }
+          }
+        },
+        "Finish": {
+          "kind": "struct",
+          "fields": {}
+        }
+      }
+    }
+  },
+  "classes": {
+    "ops": {
+      "authorizedRoles": [
+        "architect"
+      ],
+      "requires": [],
+      "admitsImpossible": false
+    }
+  },
+  "roles": {
+    "architect": {
+      "view": "all"
+    }
+  },
+  "checks": {},
+  "actions": {},
+  "messages": {},
+  "root": "outcome",
+  "protocols": {
+    "outcome": {
+      "states": [
+        "queued",
+        "building",
+        "closed"
+      ],
+      "start": "queued",
+      "final": [
+        "closed"
+      ],
+      "data": "outcome-data",
+      "openData": "outcome-open",
+      "children": [],
+      "engineManagedFields": {
+        "after": {
+          "allowFromParentEffect": false
+        }
+      },
+      "steps": [
+        {
+          "name": "start",
+          "from": "queued",
+          "to": "queued",
+          "needs": [
+            {
+              "kind": "answer",
+              "roles": [
+                "architect"
+              ],
+              "shape": "queue-ans",
+              "variants": [
+                "Start"
+              ]
+            }
+          ],
+          "then": [
+            {
+              "kind": "record-data",
+              "mode": "set",
+              "targetField": "after",
+              "fromAnswerField": "after"
+            }
+          ],
+          "bound": {
+            "max": 2,
+            "onLimit": "architect"
+          }
+        },
+        {
+          "name": "release",
+          "from": "queued",
+          "to": "building",
+          "needs": [
+            {
+              "kind": "cases-ended",
+              "field": "after"
+            }
+          ],
+          "then": []
+        },
+        {
+          "name": "finish",
+          "from": "building",
+          "to": "closed",
+          "needs": [
+            {
+              "kind": "answer",
+              "roles": [
+                "architect"
+              ],
+              "shape": "queue-ans",
+              "variants": [
+                "Finish"
+              ]
+            }
+          ],
+          "then": []
+        }
+      ]
+    }
+  },
+  "roster": {
+    "seating": {},
+    "caps": {},
+    "grants": {}
+  }
+}

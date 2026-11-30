@@ -103,6 +103,7 @@ pub enum SpecProblemKind {
     InvalidGraph,
     AmbiguousRoleDebtShape,
     UnpayableAuthorization,
+    CasesEndedFieldNotCaseRefs,
 }
 
 impl SpecProblemKind {
@@ -116,6 +117,7 @@ impl SpecProblemKind {
             Self::InvalidGraph => "INVALID_GRAPH",
             Self::AmbiguousRoleDebtShape => "AMBIGUOUS_ROLE_DEBT_SHAPE",
             Self::UnpayableAuthorization => "UNPAYABLE_AUTHORIZATION",
+            Self::CasesEndedFieldNotCaseRefs => "CASES_ENDED_FIELD_NOT_CASE_REFS",
         }
     }
 }
@@ -512,6 +514,9 @@ pub enum NeedSpec {
     BoundReached {
         step: StepName,
     },
+    CasesEnded {
+        field: FieldName,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -637,6 +642,7 @@ impl StepSpec {
             | NeedSpec::Any { .. }
             | NeedSpec::Answer { .. }
             | NeedSpec::Children { .. }
+            | NeedSpec::CasesEnded { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => None,
         })
@@ -672,6 +678,7 @@ fn collect_message_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<MessageNeedRef
             NeedSpec::Check { .. }
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }
+            | NeedSpec::CasesEnded { .. }
             | NeedSpec::Answer { .. }
             | NeedSpec::BoundReached { .. } => {}
         }
@@ -691,6 +698,7 @@ fn collect_answer_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<AnswerNeedRef<'
             NeedSpec::Check { .. }
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }
+            | NeedSpec::CasesEnded { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }

@@ -46,7 +46,7 @@ use self::engine::NextCounters;
 use self::queries::{compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use self::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
 use self::rule_version::{OpenRules, batch_version};
-use self::steps::apply_step_taken_t5a;
+use self::steps::{apply_step_taken_t5a, cases_awaiting};
 use crate::protocol::{
     ActionId, ArgValue, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind,
     ClassName, DataMap, ExactJson, FactId, JsonInteger, MessageKindName, NeedSpec, NonEmptyString,
@@ -917,6 +917,8 @@ pub(super) fn apply_entry_to_table(
     }
     let touched = touched_cases(table, entry.fact());
     table.batch_touched.extend(touched);
+    let waiters = cases_awaiting(artifacts, table, entry.fact());
+    table.batch_touched.extend(waiters);
     Ok(())
 }
 
@@ -1318,6 +1320,7 @@ pub(super) fn collect_resolved_checks(
             NeedSpec::Answer { .. }
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }
+            | NeedSpec::CasesEnded { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }
