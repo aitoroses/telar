@@ -129,7 +129,13 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
             writeln!(streams.out, "telar {}", env!("CARGO_PKG_VERSION"))?;
             Ok(ExitCode::SUCCESS)
         }
-        Ok(Command::Init(source)) => cmd_init(&source, &mut streams),
+        Ok(Command::Init(source)) => {
+            let Some(cwd) = cli_env.cwd.as_deref() else {
+                writeln!(streams.err, "error: cannot read the working directory")?;
+                return Ok(ExitCode::from(1));
+            };
+            cmd_init(&source, cwd, &mut streams)
+        }
         Ok(Command::Use(instance)) => print_line(use_instance(&instance, &cli_env), &mut streams),
         Ok(Command::Context) => print_line(describe(&cli_env), &mut streams),
         Ok(Command::Answer(answer_cmd)) => cmd_answer(&answer_cmd, &cli_env, &mut streams),
@@ -149,22 +155,25 @@ fn in_config_dir<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let context = match Context::resolve(cli_env)
-        .and_then(|context| context.enter_config_dir(cli_env).map(|_| context))
-    {
-        Ok(context) => context,
+    let resolved = Context::resolve(cli_env).and_then(|context| {
+        context
+            .require_config_dir(cli_env)
+            .map(|dir| (context, dir))
+    });
+    let (context, dir) = match resolved {
+        Ok(resolved) => resolved,
         Err(refusal) => return print_line(Err(refusal), streams),
     };
     match verb {
-        ConfigVerb::Update => cmd_update(streams),
-        ConfigVerb::Check => cmd_check_config(streams),
-        ConfigVerb::Adopt => cmd_adopt(cli_env, streams),
-        ConfigVerb::Test => cmd_test(streams),
-        ConfigVerb::Explore(explore_args) => cmd_explore(&explore_args, streams),
+        ConfigVerb::Update => cmd_update(&dir, streams),
+        ConfigVerb::Check => cmd_check_config(&dir, streams),
+        ConfigVerb::Adopt => cmd_adopt(&context, &dir, cli_env, streams),
+        ConfigVerb::Test => cmd_test(&dir, streams),
+        ConfigVerb::Explore(explore_args) => cmd_explore(&dir, &explore_args, streams),
         ConfigVerb::Query(name, query_args) => {
-            cmd_query(&name, &query_args, &context, cli_env, streams)
+            cmd_query(&name, &query_args, (&context, &dir), cli_env, streams)
         }
-        ConfigVerb::Host(mode) => cmd_host(mode, cli_env, streams),
+        ConfigVerb::Host(mode) => cmd_host(mode, &dir, cli_env, streams),
     }
 }
 

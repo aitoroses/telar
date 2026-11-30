@@ -89,11 +89,11 @@ fn host_status(
 ) -> Result<String, String> {
     let rendered = |refusal: Refusal| render_refusal(&refusal);
     let home = context.home(cli_env).map_err(rendered)?;
-    context.enter_config_dir(cli_env).map_err(rendered)?;
+    let dir = context.require_config_dir(cli_env).map_err(rendered)?;
     let opened = open_trail_from(
         &home.trail_path_str()?,
         TrailMode::ReadOnly,
-        InstallationSource::Cwd,
+        InstallationSource::Dir(&dir),
     )?;
     let view = host_view_with_home(&opened.engine, Some(&home)).map(|v| v.to_string());
     close_plugins(&opened.plugins, err).map_err(|e| e.to_string())?;
