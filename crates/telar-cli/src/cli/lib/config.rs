@@ -125,7 +125,7 @@ fn parse_initial_cases(raw: Option<&ExactJson>) -> Result<Vec<LiveInput>, String
     Ok(out)
 }
 
-fn parse_seating(raw: Option<&ExactJson>) -> Result<SeatingConfig, String> {
+pub(super) fn parse_seating(raw: Option<&ExactJson>) -> Result<SeatingConfig, String> {
     let mut cfg = SeatingConfig {
         runner: SeatRunnerKind::Bb,
         bb_bin: BbProjection::DEFAULT_BIN.to_owned(),
@@ -143,7 +143,7 @@ fn parse_seating(raw: Option<&ExactJson>) -> Result<SeatingConfig, String> {
         return Ok(cfg);
     };
     if let Some(runner) = opt_str(val, "runner") {
-        cfg.runner = parse_runner_kind(&runner)?;
+        cfg.runner = parse_runner_kind("seating.runner", &runner)?;
     }
     if let Some(bin) = opt_str(val, "bbBin") {
         cfg.bb_bin = bin;
@@ -160,26 +160,31 @@ fn parse_seating(raw: Option<&ExactJson>) -> Result<SeatingConfig, String> {
     cfg.options = opt_str_list(val.get("options"))?;
     if let Some(roles_obj) = val.get("roles").and_then(ExactJson::as_object) {
         for (role, entry) in roles_obj {
-            cfg.roles.insert(role.clone(), parse_role_seating(entry)?);
+            cfg.roles
+                .insert(role.clone(), parse_role_seating(role, entry)?);
         }
     }
     Ok(cfg)
 }
 
-fn parse_role_seating(val: &ExactJson) -> Result<RoleSeatingConfig, String> {
+fn parse_role_seating(role: &str, val: &ExactJson) -> Result<RoleSeatingConfig, String> {
     let binding = match opt_str(val, "binding").as_deref() {
         None => None,
         Some("all") => Some(BindingChoice::All),
         Some("scope") => Some(BindingChoice::Scope),
         Some("case") => Some(BindingChoice::Case),
-        Some(other) => return Err(format!("INVALID_CONFIG: unknown binding {other:?}")),
+        Some(other) => {
+            return Err(format!(
+                "INVALID_CONFIG: seating.roles.{role}.binding: unknown binding {other:?}"
+            ));
+        }
     };
     let manual = val
         .get("manual")
         .and_then(ExactJson::as_bool)
         .unwrap_or(false);
     let runner = opt_str(val, "runner")
-        .map(|s| parse_runner_kind(&s))
+        .map(|s| parse_runner_kind(&format!("seating.roles.{role}.runner"), &s))
         .transpose()?;
     Ok(RoleSeatingConfig {
         binding,
@@ -197,11 +202,11 @@ fn parse_role_seating(val: &ExactJson) -> Result<RoleSeatingConfig, String> {
     })
 }
 
-fn parse_runner_kind(raw: &str) -> Result<SeatRunnerKind, String> {
+fn parse_runner_kind(path: &str, raw: &str) -> Result<SeatRunnerKind, String> {
     match raw {
         "bb" => Ok(SeatRunnerKind::Bb),
         "claude" | "claude-code" => Ok(SeatRunnerKind::ClaudeCode),
-        other => Err(format!("INVALID_CONFIG: unknown runner {other:?}")),
+        other => Err(format!("INVALID_CONFIG: {path}: unknown runner {other:?}")),
     }
 }
 

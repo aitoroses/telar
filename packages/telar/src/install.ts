@@ -1,6 +1,7 @@
 import { compile, type Installation } from "./compile.js";
 import { QueryError, decodeQueryRows, type Query } from "./query.js";
 import type { TelarScenarioV1 } from "./scenario/types.js";
+import { mergeSeating, type Seating } from "./seating.js";
 import type { TelarSpecV1 } from "./types.js";
 
 type Rec = Readonly<Record<string, unknown>>;
@@ -13,6 +14,7 @@ export interface AdmissionProblem {
 
 export interface InstallationConfigBase {
   readonly name: string;
+  readonly seating?: Seating;
 }
 
 export interface TrailProof {
@@ -68,6 +70,7 @@ export interface DefineInstallationInput<
   readonly admit?: (config: OutputConfig) => readonly AdmissionProblem[];
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
   readonly queries?: readonly Query[];
+  readonly seating?: Seating;
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
   readonly wraps?: readonly string[];
@@ -132,6 +135,7 @@ interface RuntimeInstallInput {
   admit?(config: InstallationConfigBase): readonly AdmissionProblem[];
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
   readonly queries?: readonly Query[];
+  readonly seating?: Seating;
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
   readonly wraps?: readonly string[];
@@ -198,7 +202,8 @@ export function defineInstallation(
   ): ConfiguredInstallation<InstallationConfigBase> => {
     const normalized = input.config !== undefined ? input.config(settings) : settings;
     const compiled = resolveCompiledSpec(normalized);
-    return { ...normalized, spec: compiled };
+    const seating = mergeSeating(input.seating, normalized.seating);
+    return { ...normalized, ...(seating !== undefined ? { seating } : {}), spec: compiled };
   };
 
   const call = (frame: unknown): InstallationCallReply => {

@@ -21,6 +21,13 @@ export {
 } from "./compile.js";
 export { guide, type Guide } from "./guide.js";
 export {
+  mergeSeating,
+  type RoleSeating,
+  type SeatBindingChoice,
+  type SeatRunner,
+  type Seating,
+} from "./seating.js";
+export {
   QueryError,
   decodeQueryRows,
   defineQuery,
