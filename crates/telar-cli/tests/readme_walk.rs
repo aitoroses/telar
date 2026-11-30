@@ -173,20 +173,22 @@ mod tests {
         assert_eq!(parsed["format"], "telar.show/1");
     }
 
-    fn assert_cached_sdk_paths(work_dir: &Path, home_dir: &Path) {
+    fn assert_relative_sdk_paths(work_dir: &Path, home_dir: &Path) {
         let text = fs::read_to_string(work_dir.join("tsconfig.json")).unwrap();
+        assert!(
+            !text.contains(home_dir.to_str().unwrap()),
+            "tsconfig.json names the home: {text}"
+        );
         let tsconfig: Value = serde_json::from_str(&text).unwrap();
         for specifier in ["telar/spec", "telar/std", "telar/scenario"] {
             let mapped = tsconfig["compilerOptions"]["paths"][specifier][0]
                 .as_str()
                 .unwrap();
-            let path = Path::new(mapped);
-            assert!(path.is_file(), "missing cached SDK file {mapped}");
             assert!(
-                path.starts_with(home_dir),
-                "{mapped} is outside empty home {}",
-                home_dir.display()
+                mapped.starts_with("./.telar/types/"),
+                "{mapped} is not relative"
             );
+            assert!(work_dir.join(mapped).is_file(), "missing SDK file {mapped}");
         }
     }
 
@@ -211,7 +213,7 @@ mod tests {
         );
         assert_host_view(&output.runs[2].1);
         assert_host_view(&output.runs[3].1);
-        assert_cached_sdk_paths(&output.env.work_dir, &output.env.home_dir);
+        assert_relative_sdk_paths(&output.env.work_dir, &output.env.home_dir);
         assert!(
             output
                 .env
