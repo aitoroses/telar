@@ -202,7 +202,7 @@ fn execute_pass(
     let seats = prepare_pass_state(&mut opened, config, home, (reports, err))?;
     run_seat_nudge_pass(config, home, &mut opened, &seats)?;
     let ended = close_ended_seats(&mut opened, config, home)?;
-    end_closed_seats(config, &ended)?;
+    end_closed_seats(config, home, &ended)?;
     let view = host_view_with_home(&opened.engine, Some(home))?;
     drop(close_plugins(&opened.plugins, err));
     Ok(view.to_string())
@@ -216,7 +216,7 @@ fn prepare_pass_state(
 ) -> Result<Vec<ActiveSeatInfo>, String> {
     advance_live_clock(opened)?;
     open_initial_cases(opened, &config.initial_cases)?;
-    poll_sources(opened, config, reports, err)?;
+    poll_sources(opened, config, home, reports, err)?;
     observe_awaited_checks(opened, config, home, err)?;
     let _ = execute_pending_actions(opened, config, home)?;
     bind_unseated_debts(opened, config)?;
@@ -262,6 +262,7 @@ fn observe_awaited_checks(
     let secrets = HomeSecretResolver { home };
     let mut observers = CheckObservers {
         config,
+        home,
         ctx: ObserverContext {
             http: Some(&http),
             secrets: Some(&secrets),
@@ -306,6 +307,7 @@ fn write_observed(
 
 struct CheckObservers<'a> {
     config: &'a HostConfig,
+    home: &'a InstallationHome,
     ctx: ObserverContext<'a>,
     world: Option<Result<InstallationWorld, String>>,
 }
@@ -324,10 +326,10 @@ impl CheckObservers<'_> {
             .and_then(|decl| decl.observe.clone());
         if let Some(observe) = obs {
             if !is_std_observer(observe.observer.as_str()) {
-                let config = self.config;
+                let (config, home) = (self.config, self.home);
                 let world = self
                     .world
-                    .get_or_insert_with(|| InstallationWorld::open(config));
+                    .get_or_insert_with(|| InstallationWorld::open(config, home));
                 let world = world.as_mut().map_err(|e| e.as_str());
                 return observe_in_installation(
                     world,

@@ -18,7 +18,7 @@ telar owns the shape. An installation declares it in its spec and proves its bui
 
 Any other payload is refused with `INVALID_ANSWER_SHAPE`: an empty or missing `reason`, a `reason` that is not a string, an extra field, an unknown tag. All three variants meet the ack. What `Cannot` returns to the sender is an open question in telar-guild T9, so for now nothing returns.
 
-The fixture lists the valid and invalid payloads. An implementation passes when it accepts each `valid` payload and refuses each `invalid` one. The Rust test is `std_ack_parity_runs_through_check_answer_on_the_built_in_schema` in `crates/telar-core/tests/t9a_std_ack.rs`.
+The fixture lists the valid and invalid payloads. An implementation passes when it accepts each `valid` payload and refuses each `invalid` one. The Rust test is `std_ack_parity_runs_through_check_answer_on_the_built_in_schema` in `crates/telar-core/tests/suite/t9a_std_ack.rs`.
 
 ## The default miss policy
 
@@ -70,7 +70,7 @@ WHERE r.kind IN ('message-read', 'message-acked');
 
 ## Check it
 
-The scenarios use the spec [`examples/t9a-ack.spec.json`](../design/examples/t9a-ack.spec.json), which declares std's default policy with a protocol `missed-ack` and a responsible role `chief`. They need the send hook plugin that the spec names, as [`crates/telar-cli/tests/t9a_acks_cli.rs`](../../crates/telar-cli/tests/t9a_acks_cli.rs) shows.
+The scenarios use the spec [`examples/t9a-ack.spec.json`](../design/examples/t9a-ack.spec.json), which declares std's default policy with a protocol `missed-ack` and a responsible role `chief`. They need the send hook plugin that the spec names, as [`crates/telar-cli/tests/suite/t9a_acks_cli.rs`](../../crates/telar-cli/tests/suite/t9a_acks_cli.rs) shows.
 
 | Scenario | Proves |
 |---|---|

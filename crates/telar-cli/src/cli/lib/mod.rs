@@ -13,10 +13,12 @@ mod host_runner;
 mod installation;
 mod js_transport;
 mod lock_schema;
+mod network_bridge;
 mod observers;
 mod plugins;
 mod query;
 mod read_bridge;
+mod read_model;
 mod refusal;
 mod release;
 mod replay;
@@ -25,7 +27,6 @@ mod sdk;
 mod seam_ids;
 mod show;
 mod sources;
-mod std_queries;
 mod suite;
 mod typescript;
 
@@ -70,7 +71,7 @@ const HELP: &str = "usage: telar <verb>
   adopt                 show the installation's version change and adopt it
   host [--once]         run the installation
   show                  the seat's debts, cases and messages, or the host view with no TELAR_SEAT
-  show <query> [args]   run a std query (cases, case-story <id>) or a query the installation declares
+  show <query> [args]   run a query the installation declares (std ships cases, case-story <id>)
   read <message>        print a message and record the read
   answer <case> [file]  print the draft, or check and submit the file (--dry-run only checks)
   test                  run the installation's scenarios

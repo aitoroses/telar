@@ -19,6 +19,9 @@ function world(
   return {
     calls,
     read: fakeRead(),
+    network: () => {
+      throw new Error("unexpected network call");
+    },
     process: (req) => {
       calls.push(req);
       const out = reply(req);

@@ -63,7 +63,7 @@ pub(super) fn execute_pending_actions(
     let mut world: Option<Result<InstallationWorld, String>> = None;
     for item in pending {
         let outcome = StdAction::from_id(item.action().as_str()).map_or_else(
-            || run_in_installation(&mut world, config, &item),
+            || run_in_installation(&mut world, config, home, &item),
             |action| run_std(action, item.args(), config, home),
         );
         let outcome = outcome.and_then(|output| checked_output(opened, &item, &output));
@@ -75,10 +75,11 @@ pub(super) fn execute_pending_actions(
 fn run_in_installation(
     world: &mut Option<Result<InstallationWorld, String>>,
     config: &HostConfig,
+    home: &InstallationHome,
     item: &PendingAction,
 ) -> Result<Value, ActionFailure> {
     let world = world
-        .get_or_insert_with(|| InstallationWorld::open(config))
+        .get_or_insert_with(|| InstallationWorld::open(config, home))
         .as_mut()
         .map_err(|e| ActionFailure::from_world(e))?;
     let request = json!({

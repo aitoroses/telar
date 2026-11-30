@@ -4,7 +4,7 @@ The trail is the append-only SQLite record of everything that ran in an installa
 
 ## Storage and tables
 
-`telar host` stores each installation's trail at `$XDG_DATA_HOME/telar/<name>/trail.sqlite` (default `~/.local/share/telar/<name>/trail.sqlite`). The database contains two `STRICT` append-only tables guarded by `BEFORE UPDATE` and `BEFORE DELETE` triggers.
+`telar host` stores each installation's trail at `$XDG_DATA_HOME/telar/<name>/trail.sqlite` (default `~/.local/share/telar/<name>/trail.sqlite`). The database contains two `STRICT` append-only tables guarded by `BEFORE UPDATE` and `BEFORE DELETE` triggers. A query also reads the engine's read model (`cases`, `debts`, `clock`), which is computed from the trail and not stored in it: see [Queries](queries.md#the-read-model).
 
 ### `spec_artifacts`
 

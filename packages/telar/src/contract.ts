@@ -209,6 +209,27 @@ export function checkObserver(
       out.push({ rule: "pure", message: `${where}: two observations of the same world differ` });
     }
   }
+  const poweredCase = fixture.cases.find((c) => c.powers !== undefined);
+  if (poweredCase !== undefined) {
+    try {
+      observer.dispatch(
+        {
+          observer: observer.id,
+          check: poweredCase.check,
+          args: poweredCase.args,
+          params: fixture.params,
+        },
+        UNGRANTED_POWERS,
+      );
+      out.push({ rule: "grant", message: "observer succeeded with ungranted powers" });
+    } catch (err) {
+      const code: unknown =
+        typeof err === "object" && err !== null ? Reflect.get(err, "code") : undefined;
+      if (code !== "GRANT_REFUSED") {
+        out.push({ rule: "grant", message: `expected GRANT_REFUSED, got ${String(code ?? err)}` });
+      }
+    }
+  }
   return out;
 }
 
@@ -247,6 +268,9 @@ const refuseRead = (): never => {
 const UNGRANTED_POWERS: WorldPowers = {
   process: (req) => {
     throw new PowerError("GRANT_REFUSED", `process ${req.executable} is not granted`);
+  },
+  network: (req) => {
+    throw new PowerError("GRANT_REFUSED", `network ${req.url} is not granted`);
   },
   read: { case: refuseRead, lineage: refuseRead, seats: refuseRead },
 };
@@ -574,6 +598,10 @@ function ungrantedPowers(): { readonly powers: WorldPowers; readonly touched: ()
     process: (): never => {
       touched = true;
       throw new PowerError("GRANT_REFUSED", "the contract grants no process power");
+    },
+    network: (): never => {
+      touched = true;
+      throw new PowerError("GRANT_REFUSED", "the contract grants no network power");
     },
     read: fakeRead(),
   });
