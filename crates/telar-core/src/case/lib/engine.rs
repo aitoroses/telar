@@ -1154,11 +1154,6 @@ pub(super) fn check_recipients(
     (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
     (check, args): (&CheckId, &DataMap),
 ) -> Result<Vec<CaseId>, EngineError> {
-    let mut found_any = false;
-    if cases.checks().contains_key(check) {
-        found_any = true;
-        validate_observed_check(cases, check, args, validators)?;
-    }
     let mut recipients = Vec::new();
     for (id, rec) in &table.cases {
         if rec.snapshot.phase() != CasePhase::Open {
@@ -1172,15 +1167,12 @@ pub(super) fn check_recipients(
             .get(rec.snapshot.protocol())
             .is_some_and(|proto| case_listens_for_check(proto, rec, check, args))
         {
-            found_any = true;
             validate_observed_check(spec, check, args, validators)?;
             recipients.push(id.clone());
         }
     }
-    if !found_any {
-        return Err(EngineError::UnknownCheck {
-            check: check.as_str().to_owned(),
-        });
+    if recipients.is_empty() {
+        validate_observed_check(cases, check, args, validators)?;
     }
     Ok(recipients)
 }

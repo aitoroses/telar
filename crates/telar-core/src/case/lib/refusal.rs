@@ -133,6 +133,13 @@ pub(super) fn role_guide(spec: &CasesSpec, role: &RoleName) -> Option<String> {
         .map(|g| g.render_lenient(&DataMap::new()))
 }
 
+pub(super) fn class_guide(spec: &CasesSpec, class: &ClassName) -> Option<String> {
+    spec.classes()
+        .get(class)
+        .and_then(|decl| decl.guide.as_ref())
+        .map(|g| g.render_lenient(&DataMap::new()))
+}
+
 pub(super) fn step_guide(step: &StepSpec, data: &DataMap) -> Option<String> {
     step.guide.as_ref().map(|g| g.render_lenient(data))
 }

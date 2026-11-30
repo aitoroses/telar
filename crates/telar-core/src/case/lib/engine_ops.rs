@@ -829,7 +829,11 @@ pub(super) fn stage_direct_message(
     };
     let case_id = case_id.clone();
     let step = staged.table.cases.get(&case_id).and_then(|rec| {
-        let proto = writer.cases.protocols().get(rec.snapshot.protocol())?;
+        let spec = writer
+            .artifacts
+            .get(rec.snapshot.spec_version())
+            .unwrap_or(writer.cases);
+        let proto = spec.protocols().get(rec.snapshot.protocol())?;
         let step = direct_message_step(
             &staged.table,
             proto,

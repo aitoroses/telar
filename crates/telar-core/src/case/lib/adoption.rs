@@ -1,3 +1,4 @@
+use super::refusal::class_guide;
 use super::{CasePhase, CaseTable, EngineError, ReplayError, WorldReducer};
 use crate::protocol::{CasesHash, CasesSpec, ClassName, RosterHash};
 use crate::seat::{SeatBinding, SeatId, SeatRecord};
@@ -43,7 +44,7 @@ pub(super) fn authorize_adoption(
         return Err(EngineError::UnauthorizedClass {
             class: class.as_str().to_owned(),
             role: active.role().as_str().to_owned(),
-            guide: None,
+            guide: class_guide(cases, class),
         });
     };
     if !decl.requires.is_empty() {

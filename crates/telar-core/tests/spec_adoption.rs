@@ -2,13 +2,16 @@
 mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
-    use telar_core::case::{CasePhase, DebtSubject, Engine, EngineError, replay_from_store};
+    use telar_core::case::{
+        CasePhase, CheckOutcome, DebtSubject, Engine, EngineError, SendMessageRequest,
+        replay_from_store,
+    };
     use telar_core::protocol::{
-        CaseId, CasesHash, DataMap, InstallationSpec, ProtocolName, RoleName,
-        StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
+        CaseId, CasesHash, CheckId, DataMap, InstallationSpec, MessageKindName, ProtocolName,
+        RoleName, StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::{SeatBinding, SeatId};
-    use telar_core::trail::{Fact, MemoryTrailStore, StoredEntry};
+    use telar_core::trail::{Entry, Fact, MemoryTrailStore, StoredEntry};
     use telar_core::world::{ManualClock, NoEvaluators, TimestampMs};
 
     fn json_obj(val: &Value) -> DataMap {
@@ -255,5 +258,217 @@ mod tests {
             (&gov, &worker),
             (&v1_hash, &v2_hash),
         );
+    }
+
+    fn pin_steps(tag: &str, check_field: &str) -> Value {
+        json!([
+            {
+                "name": format!("check-{tag}"),
+                "from": "open",
+                "to": "checked",
+                "needs": [{
+                    "kind": "check",
+                    "check": "world.gate",
+                    "args": {check_field: {"$field": check_field}}
+                }],
+                "then": []
+            },
+            {
+                "name": format!("msg-{tag}"),
+                "from": "checked",
+                "to": "messaged",
+                "needs": [{"kind": "message", "messageKind": "ping", "fromRoles": ["worker"]}],
+                "then": []
+            },
+            {
+                "name": format!("finish-{tag}"),
+                "from": "messaged",
+                "to": "done",
+                "needs": [{"kind": "answer", "roles": ["worker"], "shape": "choice", "variants": ["Done"]}],
+                "then": []
+            }
+        ])
+    }
+
+    fn pinned_messages() -> Value {
+        json!({
+            "note": {
+                "payload": "msg",
+                "template": "{{text}}",
+                "ack": {
+                    "kind": "read",
+                    "within": 10,
+                    "onMiss": [
+                        {"kind": "redeliver"},
+                        {"kind": "redeliver"},
+                        {"kind": "redeliver"},
+                        {"kind": "redeliver"}
+                    ]
+                }
+            },
+            "ping": {"payload": "msg", "template": "{{text}}", "ack": {"kind": "none"}}
+        })
+    }
+
+    fn pinned_spec(tag: &str, gate_schema: &Value, check_field: &str) -> InstallationSpec {
+        let raw = json!({
+            "format": "telar.spec/1",
+            "name": "adopt-pin-test",
+            "governedBy": "ops",
+            "schemas": {
+                "str": {"kind": "string", "nonEmpty": true},
+                "msg": {"kind": "struct", "fields": {"text": {"schema": {"kind": "ref", "schema": "str"}}}},
+                "gate-args": gate_schema,
+                "choice": {
+                    "kind": "union",
+                    "tag": "_tag",
+                    "variants": {"Done": {"kind": "struct", "fields": {}}}
+                }
+            },
+            "classes": {
+                "ops": {
+                    "authorizedRoles": ["lead"],
+                    "requires": [],
+                    "admitsImpossible": false,
+                    "guide": "Only lead may govern adoption"
+                }
+            },
+            "roles": {"lead": {"view": "all"}, "worker": {"view": "all"}},
+            "checks": {"world.gate": {"input": "gate-args"}},
+            "actions": {},
+            "messages": pinned_messages(),
+            "root": "work",
+            "protocols": {
+                "work": {
+                    "states": ["open", "checked", "messaged", "done"],
+                    "start": "open",
+                    "final": ["done"],
+                    "data": "gate-args",
+                    "children": [],
+                    "steps": pin_steps(tag, check_field)
+                }
+            },
+            "roster": {"seating": {}, "caps": {}, "grants": {}}
+        });
+        let exact = parse_exact_json(&raw.to_string()).unwrap();
+        StoredInstallationSpec::from_exact(exact).admit().unwrap()
+    }
+
+    fn send_text(
+        eng: &mut Engine<MemoryTrailStore, ManualClock>,
+        (case_id, seat_id): (&CaseId, &SeatId),
+        kind: &str,
+        text: &str,
+    ) -> Vec<Entry> {
+        eng.send_message(SendMessageRequest {
+            case_id: case_id.clone(),
+            seat_id: seat_id.clone(),
+            to_role: RoleName::new("lead").unwrap(),
+            message_kind: MessageKindName::new(kind).unwrap(),
+            payload: json_obj(&json!({"text": text})),
+        })
+        .unwrap()
+    }
+
+    fn assert_miss_batch_spec(batch: &[Entry], expected: &CasesHash) {
+        assert!(matches!(batch[0].fact(), Fact::AckMissed { .. }));
+        assert!(batch.iter().all(|entry| entry.spec_version() == expected));
+    }
+
+    fn exercise_v1_pinned_batches(
+        eng: &mut Engine<MemoryTrailStore, ManualClock>,
+        (c1, worker): (&CaseId, &SeatId),
+        (v1_hash, v2_hash): (&CasesHash, &CasesHash),
+    ) -> CaseId {
+        let work = ProtocolName::new("work").unwrap();
+        eng.clock_mut().advance_ms(20).unwrap();
+        let check_batch = eng
+            .observe_check(
+                &CheckId::new("world.gate").unwrap(),
+                &json_obj(&json!({"legacy": "abc"})),
+                CheckOutcome::Passed,
+                None,
+            )
+            .unwrap();
+        assert_miss_batch_spec(&check_batch, v1_hash);
+
+        eng.clock_mut().advance_ms(20).unwrap();
+        let msg_batch = send_text(eng, (c1, worker), "ping", "advance");
+        assert_miss_batch_spec(&msg_batch, v1_hash);
+
+        eng.clock_mut().advance_ms(20).unwrap();
+        let opened_c2 = eng
+            .open_case(&work, json_obj(&json!({"modern": 7})))
+            .unwrap();
+        assert!(matches!(
+            opened_c2.entries[0].fact(),
+            Fact::AckMissed { .. }
+        ));
+        assert_eq!(opened_c2.entries[0].spec_version(), v1_hash);
+        let c2_open = opened_c2
+            .entries
+            .iter()
+            .find(|entry| matches!(entry.fact(), Fact::CaseOpened { .. }))
+            .unwrap();
+        assert_eq!(c2_open.spec_version(), v2_hash);
+
+        eng.clock_mut().advance_ms(20).unwrap();
+        let admitted = eng
+            .admit_answer(
+                c1,
+                worker,
+                DebtSubject::State,
+                &json_obj(&json!({"_tag": "Done"})),
+            )
+            .unwrap();
+        let ans_batch = eng.submit_answer(worker, admitted).unwrap();
+        assert_miss_batch_spec(&ans_batch, v1_hash);
+        opened_c2.case_id
+    }
+
+    #[test]
+    fn v1_case_answer_message_check_and_ack_miss_batch_replay_after_v2_adoption() {
+        let v1_gate = json!({"kind": "struct", "fields": {"legacy": {"schema": {"kind": "ref", "schema": "str"}}}});
+        let v2_gate = json!({"kind": "struct", "fields": {"modern": {"schema": {"kind": "number", "integer": true}}}});
+        let v1 = pinned_spec("v1", &v1_gate, "legacy");
+        let v2 = pinned_spec("v2", &v2_gate, "modern");
+        let v1_hash = v1.cases().cases_hash().clone();
+        let v2_hash = v2.cases().cases_hash().clone();
+
+        let mut eng = new_engine(v1, MemoryTrailStore::new());
+        let gov = eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .unwrap()
+            .seat_id;
+        let worker = eng
+            .bind_seat(RoleName::new("worker").unwrap(), SeatBinding::All)
+            .unwrap()
+            .seat_id;
+        let work = ProtocolName::new("work").unwrap();
+        let c1 = eng
+            .open_case(&work, json_obj(&json!({"legacy": "abc"})))
+            .unwrap()
+            .case_id;
+
+        let err = eng.adopt_spec(v2.clone(), &worker, None).unwrap_err();
+        assert_eq!(err.guide(), Some("Only lead may govern adoption"));
+        assert!(matches!(err, EngineError::UnauthorizedClass { .. }));
+
+        eng.adopt_spec(v2, &gov, None).unwrap().unwrap();
+        send_text(&mut eng, (&c1, &worker), "note", "arm acks");
+        let c2 = exercise_v1_pinned_batches(&mut eng, (&c1, &worker), (&v1_hash, &v2_hash));
+
+        assert_eq!(
+            steps_for_case(eng.store().entries(), &c1),
+            vec!["check-v1", "msg-v1", "finish-v1"]
+        );
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(
+            replayed.cases().get(&c1).unwrap().phase(),
+            CasePhase::Closed
+        );
+        assert_eq!(replayed.cases().get(&c1).unwrap().spec_version(), &v1_hash);
+        assert_eq!(replayed.cases().get(&c2).unwrap().phase(), CasePhase::Open);
+        assert_eq!(replayed.cases().get(&c2).unwrap().spec_version(), &v2_hash);
     }
 }
