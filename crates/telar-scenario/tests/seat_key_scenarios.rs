@@ -14,7 +14,9 @@ mod tests {
                 "children": children, "steps": steps})
         };
         let note = json!([{"name": "note", "from": "open", "to": "open", "needs": [answer("architect")],
-            "bound": {"max": 5, "onLimit": "architect"}, "then": []}]);
+            "bound": {"max": 5, "onLimit": "architect"}, "then": []},
+            {"name": "close", "from": "open", "to": "done", "then": [], "needs": [{"kind": "children",
+                "condition": "ended", "protocol": "outcome", "allowEmpty": false}]}]);
         json!({
             "format": "telar.spec/1", "name": "seat-keys", "governedBy": "ops",
             "schemas": {
