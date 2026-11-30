@@ -1,0 +1,28 @@
+id: effect-subpath-bare-import
+language: typescript
+severity: warning
+message: a bare "effect" import; import Effect by subpath, e.g. effect/Effect (ADR 0003)
+note: |
+  Pressure: the bare "effect" entry pulls the whole library into a plugin bundle.
+  Question: which module does this code use?
+  Ideal: import it by subpath, e.g. `import { runSync } from "effect/Effect"` (docs/adr/0003-js-plugins-require-effect-and-stdio-stays-free.md).
+rule:
+  any:
+    - kind: import_statement
+      has:
+        field: source
+        regex: ^["']effect["']$
+    - kind: export_statement
+      has:
+        field: source
+        regex: ^["']effect["']$
+    - kind: call_expression
+      all:
+        - has:
+            field: function
+            kind: import
+        - has:
+            field: arguments
+            has:
+              kind: string
+              regex: ^["']effect["']$
