@@ -266,6 +266,7 @@ const refuseRead = (): never => {
   throw new PowerError("GRANT_REFUSED", "read is not granted");
 };
 const UNGRANTED_POWERS: WorldPowers = {
+  roots: {},
   process: (req) => {
     throw new PowerError("GRANT_REFUSED", `process ${req.executable} is not granted`);
   },
@@ -595,6 +596,7 @@ function outcomeText(outcome: ActionOutcome): string {
 function ungrantedPowers(): { readonly powers: WorldPowers; readonly touched: () => boolean } {
   let touched = false;
   const powers: WorldPowers = Object.freeze({
+    roots: {},
     process: (): never => {
       touched = true;
       throw new PowerError("GRANT_REFUSED", "the contract grants no process power");

@@ -51,12 +51,23 @@ pub trait ProcessExecutor: Send + Sync {
 
 pub trait WorldProcess: Send + Sync {
     fn run_process(&self, request_json: &str) -> String;
+    fn roots(&self) -> String;
+}
+
+pub const ARTIFACTS_ROOT: &str = "artifacts";
+pub const GRANTED_ROOTS_DIR: &str = "roots";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldRoots {
+    pub config: PathBuf,
+    pub granted: PathBuf,
+    pub artifacts: PathBuf,
 }
 
 #[derive(Debug)]
 pub struct GrantedProcess<E> {
     roster: RosterSpec,
-    root: PathBuf,
+    roots: WorldRoots,
     grantee: Mutex<Option<String>>,
     last_refusal: Mutex<Option<Refusal>>,
     executor: E,
@@ -64,20 +75,37 @@ pub struct GrantedProcess<E> {
 
 impl<E: ProcessExecutor> GrantedProcess<E> {
     #[must_use]
-    pub const fn new(roster: RosterSpec, root: PathBuf, executor: E) -> Self {
+    pub const fn new(roster: RosterSpec, roots: WorldRoots, executor: E) -> Self {
         Self {
             roster,
-            root,
+            roots,
             grantee: Mutex::new(None),
             last_refusal: Mutex::new(None),
             executor,
         }
     }
 
+    #[must_use]
+    pub fn granted_roots(&self, grantee: &str) -> BTreeMap<String, PathBuf> {
+        let mut roots = BTreeMap::from([
+            (String::from("config"), self.roots.config.clone()),
+            (String::from(ARTIFACTS_ROOT), self.roots.artifacts.clone()),
+        ]);
+        let files = self.roster.grants_for(grantee).map(|g| g.roots.as_slice());
+        for decl in files.unwrap_or_default() {
+            roots.insert(decl.root.clone(), self.roots.granted.join(&decl.root));
+        }
+        roots
+    }
+
+    fn grantee(&self) -> Option<String> {
+        self.grantee.lock().ok().and_then(|g| g.clone())
+    }
+
     fn granted(&self, request: ProcessRequest) -> Result<GrantedRequest, String> {
         let allowed = AllowedCommand::new(&request.executable, request.args.clone())
             .map_err(|e| process_error(&e.to_string()))?;
-        let Some(grantee) = self.grantee.lock().ok().and_then(|g| g.clone()) else {
+        let Some(grantee) = self.grantee() else {
             return Err(self.record(Refusal::new(
                 "GRANT_REFUSED",
                 String::from(
@@ -87,7 +115,10 @@ impl<E: ProcessExecutor> GrantedProcess<E> {
                 None,
             )));
         };
-        let cwd = contained_cwd(&self.root, request.cwd.as_deref()).map_err(|r| self.record(r))?;
+        let mut roots = self.granted_roots(&grantee);
+        roots.remove(ARTIFACTS_ROOT);
+        let cwd = contained_cwd(&self.roots.config, &roots, request.cwd.as_deref())
+            .map_err(|r| self.record(r))?;
         let issued = GrantIssuer::from_roster(&self.roster, &grantee).issue(PowerKind::Process {
             allowed_execs: vec![allowed],
         });
@@ -149,6 +180,17 @@ impl<E: ProcessExecutor> WorldProcess for GrantedProcess<E> {
             Err(ProcessFailure::Failed(message)) => process_error(&message),
         }
     }
+
+    fn roots(&self) -> String {
+        let roots = self
+            .grantee()
+            .map_or_else(BTreeMap::new, |grantee| self.granted_roots(&grantee));
+        let map: serde_json::Map<String, Value> = roots
+            .into_iter()
+            .map(|(name, path)| (name, Value::String(path.to_string_lossy().into_owned())))
+            .collect();
+        Value::Object(map).to_string()
+    }
 }
 
 fn process_error(message: &str) -> String {
@@ -167,35 +209,51 @@ pub fn grant_refused(grantee: &str, executable: &str) -> Refusal {
     )
 }
 
-fn contained_cwd(root: &Path, dir: Option<&str>) -> Result<PathBuf, Refusal> {
+fn contained_cwd(
+    config: &Path,
+    roots: &BTreeMap<String, PathBuf>,
+    dir: Option<&str>,
+) -> Result<PathBuf, Refusal> {
     let Some(dir) = dir else {
-        return Ok(root.to_path_buf());
+        return Ok(config.to_path_buf());
     };
-    let refused = || {
-        Refusal::new(
-            "CWD_OUTSIDE_CHECKOUT",
-            format!("cwd {dir:?} leaves the checkout"),
-            String::from("Give cwd as a relative path inside the checkout."),
-            None,
-        )
+    let path = Path::new(dir);
+    let resolved = if path.is_absolute() {
+        lexical(PathBuf::new(), path)
+    } else {
+        lexical(config.to_path_buf(), path).filter(|p| p.starts_with(config))
     };
-    let mut out = root.to_path_buf();
-    let mut depth: usize = 0;
-    for part in Path::new(dir).components() {
+    resolved
+        .filter(|p| roots.values().any(|root| p.starts_with(root)))
+        .ok_or_else(|| {
+            let names: Vec<&str> = roots.keys().map(String::as_str).collect();
+            Refusal::new(
+                "CWD_OUTSIDE_ROOTS",
+                format!("cwd {dir:?} is outside the roots granted to this piece"),
+                format!(
+                    "Give cwd relative to the configuration's directory, or as an absolute path inside powers.roots ({}).",
+                    names.join(", ")
+                ),
+                None,
+            )
+        })
+}
+
+fn lexical(mut out: PathBuf, path: &Path) -> Option<PathBuf> {
+    for part in path.components() {
         match part {
-            Component::Normal(name) => {
-                out.push(name);
-                depth = depth.saturating_add(1);
-            }
+            Component::Normal(name) => out.push(name),
+            Component::RootDir => out.push(Component::RootDir),
             Component::CurDir => {}
             Component::ParentDir => {
-                depth = depth.checked_sub(1).ok_or_else(refused)?;
-                out.pop();
+                if !out.pop() {
+                    return None;
+                }
             }
-            Component::RootDir | Component::Prefix(_) => return Err(refused()),
+            Component::Prefix(_) => return None,
         }
     }
-    Ok(out)
+    Some(out)
 }
 
 pub(super) fn piece_namespace(point: &str, args: &Value) -> Option<String> {
