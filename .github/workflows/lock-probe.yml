@@ -8,30 +8,32 @@ concurrency:
   cancel-in-progress: true
 jobs:
   loop:
-    name: ${{ matrix.test }} ${{ matrix.load }} ${{ matrix.part }}
+    name: ${{ matrix.test }} ${{ matrix.load }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        test: [old, new]
+        test: ["286", fixed]
         load: [idle, busy]
-        part: [a, b]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          install_args: just node pnpm
       - name: loop
         env:
           TEST: ${{ matrix.test }}
           LOAD: ${{ matrix.load }}
         run: |
           if [ "$LOAD" = busy ]; then for _ in $(seq "$(nproc)"); do yes >/dev/null & done; fi
-          fails=0
           for p in 1 2 3; do
-            ( f=0; for i in $(seq 1 100); do out=$(timeout 60 "scripts/probe-$TEST-lock-test.sh" 2>&1) || { f=$((f+1)); echo "FAIL loop $p run $i:"; echo "$out"; }; done; echo "loop $p fails=$f" ) > "loop.$p.log" 2>&1 &
+            ( f=0; for i in $(seq 1 100); do out=$(timeout 60 "scripts/probe-$TEST-lock-test.sh" 2>&1) || { f=$((f+1)); echo "FAIL loop $p run $i: $out"; }; grep STRAY <<<"$out" | sed "s/^/loop $p run $i /" || true; done; echo "loop $p fails=$f" ) > "loop.$p.log" 2>&1 &
           done
           wait
           cat loop.*.log
           fails=$(grep -ho 'fails=[0-9]*' loop.*.log | cut -d= -f2 | paste -sd+ | bc)
           echo "TOTAL $TEST $LOAD: 300 runs, $fails failures, nproc=$(nproc)"
+          [ "$fails" -eq 0 ]
