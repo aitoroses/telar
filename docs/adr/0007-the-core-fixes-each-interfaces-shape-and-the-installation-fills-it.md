@@ -21,3 +21,5 @@ The installation also brings the types of what it works with: each protocol's ca
 ## Amended
 
 [ADR 0046](0046-seat-runners-are-world.md) amends the Seat and Measures lines and states the four-home separation and seam rule: seat runners are world (`telar.std/runner/claude-code/1` is the std default; `bb` moves to guild), and readings live in the trail as facts queried by named measures.
+
+[ADR 0047](0047-a-world-event-opens-a-case.md) adds the fourth seam, sources: a world event opens a case.

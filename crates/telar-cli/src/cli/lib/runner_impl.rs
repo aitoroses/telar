@@ -352,7 +352,7 @@ impl SeatRunner for ClaudeStdRunner<'_> {
         Ok(RunnerReport {
             runner_ref: req.runner_ref.to_owned(),
             state: RunnerState::Idle,
-            labels: BTreeMap::new(),
+            holder: BTreeMap::new(),
             work: Vec::new(),
         })
     }
