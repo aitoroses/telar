@@ -21,6 +21,7 @@ pub struct NetworkGrantDecl {
     pub authority: String,
     pub methods: Vec<String>,
     pub path_prefixes: Vec<String>,
+    pub secrets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -68,6 +69,8 @@ pub(super) struct RawNetworkGrant {
     methods: Option<Vec<String>>,
     #[serde(default)]
     path_prefixes: Option<Vec<String>>,
+    #[serde(default)]
+    secrets: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -216,11 +219,13 @@ fn convert_network_grants(
             .path_prefixes
             .unwrap_or_else(|| vec![String::from("/")]);
         validate_prefixes(&path, &prefixes, problems);
+        validate_secrets(&path, &item.secrets, problems);
         out.push(NetworkGrantDecl {
             scheme,
             authority: item.authority.to_ascii_lowercase(),
             methods,
             path_prefixes: prefixes,
+            secrets: item.secrets,
         });
     }
     out
@@ -260,6 +265,17 @@ fn validate_prefixes(path: &str, prefixes: &[String], problems: &mut Vec<SpecPro
             problems.push(schema_err(
                 &format!("{path}.pathPrefixes[{i}]"),
                 format!("invalid path prefix {p:?}"),
+            ));
+        }
+    }
+}
+
+fn validate_secrets(path: &str, secrets: &[String], problems: &mut Vec<SpecProblem>) {
+    for (i, s) in secrets.iter().enumerate() {
+        if s.is_empty() || s.trim() != s || s.bytes().any(|b| b.is_ascii_control()) {
+            problems.push(schema_err(
+                &format!("{path}.secrets[{i}]"),
+                format!("invalid secret name {s:?}"),
             ));
         }
     }

@@ -1,0 +1,273 @@
+import { parseIsoUtc } from "../iso.js";
+import type { WorldPowers, WorldProcessResult } from "../powers.js";
+import type { ProcessGrantDecl } from "../types.js";
+
+export type GitWorkspaceErrorCode =
+  | "INVALID_SEGMENT"
+  | "INVALID_REF"
+  | "WORKSPACE_BUSY"
+  | "GIT_COMMAND_FAILED";
+
+export class GitWorkspaceError extends Error {
+  override readonly name: string = "GitWorkspaceError";
+  readonly code: GitWorkspaceErrorCode;
+
+  constructor(code: GitWorkspaceErrorCode, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/** A repo a seat works in: `base` is the remote branch a new worktree starts from. */
+export interface GitRepo {
+  readonly id: string;
+  readonly url: string;
+  readonly base: string;
+}
+
+/** Absolute directories inside roots the host granted to the piece. */
+export interface GitWorkspaceRoots {
+  readonly repos: string;
+  readonly workspaces: string;
+}
+
+export interface PreparedWorkspace {
+  readonly dir: string;
+  readonly repos: readonly { readonly id: string; readonly dir: string; readonly branch: string }[];
+}
+
+export interface GitWorkspace {
+  prepare(input: {
+    readonly seat: string;
+    readonly branch: string;
+    readonly repos: readonly GitRepo[];
+  }): PreparedWorkspace;
+  remove(input: { readonly seat: string; readonly repos: readonly string[] }): void;
+}
+
+const SUBCOMMANDS = [
+  "init",
+  "config",
+  "fetch",
+  "hash-object",
+  "update-ref",
+  "cat-file",
+  "worktree",
+  "rev-parse",
+  "check-ref-format",
+] as const;
+type Subcommand = (typeof SUBCOMMANDS)[number];
+
+/** The process grants `gitWorkspace` needs, one `git` subcommand each. */
+export const GIT_WORKSPACE_GRANT: readonly ProcessGrantDecl[] = SUBCOMMANDS.map((sub) => ({
+  executable: "git",
+  argsPrefix: [sub],
+}));
+
+export const GIT_WORKSPACE_LOCK_REF = "refs/telar-workspace/lock";
+export const GIT_WORKSPACE_LOCK_STALE_MS: number = 10 * 60 * 1000;
+const REMOTE_REFSPEC = "+refs/heads/*:refs/remotes/origin/*";
+
+type Segment = string & { readonly __segment: true };
+type Branch = string & { readonly __branch: true };
+
+const isSegment = (value: string): value is Segment =>
+  /^[A-Za-z0-9._-]+$/.test(value) && value !== "." && value !== ".." && !value.startsWith("-");
+
+function segment(what: string, value: string): Segment {
+  if (!isSegment(value)) {
+    throw new GitWorkspaceError(
+      "INVALID_SEGMENT",
+      `${what} ${JSON.stringify(value)} must match [A-Za-z0-9._-]+, not start with "-", and not be "." or ".."`,
+    );
+  }
+  return value;
+}
+
+function noOption(what: string, value: string): string {
+  if (value.length === 0 || value.startsWith("-")) {
+    throw new GitWorkspaceError(
+      "INVALID_REF",
+      `${what} ${JSON.stringify(value)} must be non-empty and not start with "-"`,
+    );
+  }
+  return value;
+}
+
+interface Lock {
+  readonly seat: string;
+  readonly at: string;
+}
+
+function parseLock(text: string): Lock | undefined {
+  try {
+    const v: unknown = JSON.parse(text);
+    if (typeof v !== "object" || v === null) return undefined;
+    const seat: unknown = Reflect.get(v, "seat");
+    const at: unknown = Reflect.get(v, "at");
+    return typeof seat === "string" && typeof at === "string" ? { seat, at } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isStale(lock: Lock | undefined, now: string): boolean {
+  const held = lock === undefined ? undefined : parseIsoUtc(lock.at);
+  const at = parseIsoUtc(now);
+  return held === undefined || at === undefined || at - held > GIT_WORKSPACE_LOCK_STALE_MS;
+}
+
+interface WorktreeEntry {
+  readonly path: string;
+  readonly branch: string | undefined;
+}
+
+function parseWorktrees(porcelain: string): readonly WorktreeEntry[] {
+  return porcelain
+    .split("\n\n")
+    .map((block) => block.split("\n"))
+    .flatMap((lines) => {
+      const path = lines.find((l) => l.startsWith("worktree "))?.slice("worktree ".length);
+      const branch = lines.find((l) => l.startsWith("branch "))?.slice("branch ".length);
+      return path === undefined ? [] : [{ path, branch }];
+    });
+}
+
+/** Gives each seat its own worktree of one or more repos, under `roots`, through `powers.process` and `git` only. */
+export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): GitWorkspace {
+  let lastAt = "";
+
+  const run = (cwd: string, sub: Subcommand, args: readonly string[], stdin?: string) => {
+    const out: WorldProcessResult = powers.process({
+      executable: "git",
+      args: [sub, ...args],
+      cwd,
+      ...(stdin !== undefined ? { stdin } : {}),
+    });
+    lastAt = out.startedAt;
+    return out;
+  };
+  const git = (cwd: string, sub: Subcommand, args: readonly string[], stdin?: string): string => {
+    const out = run(cwd, sub, args, stdin);
+    if (out.exitCode !== 0) {
+      throw new GitWorkspaceError(
+        "GIT_COMMAND_FAILED",
+        `git ${sub} failed (exit ${String(out.exitCode)}): ${out.stderr.trim()}`,
+      );
+    }
+    return out.stdout.trim();
+  };
+
+  const isBranch = (value: string): value is Branch => {
+    const out = run(roots.repos, "check-ref-format", ["--branch", value]);
+    return out.exitCode === 0 && out.stdout.trim() === value;
+  };
+  const branchName = (what: string, value: string): Branch => {
+    const candidate = noOption(what, value);
+    if (!isBranch(candidate)) {
+      throw new GitWorkspaceError(
+        "INVALID_REF",
+        `${what} ${JSON.stringify(value)} is not a branch name`,
+      );
+    }
+    return candidate;
+  };
+
+  const repoDir = (id: Segment) => `${roots.repos}/${id}.git`;
+  const worktreeDir = (seat: Segment, id: Segment) => `${roots.workspaces}/${seat}/${id}`;
+
+  const ensureRepo = (id: Segment, url: string) => {
+    git(roots.repos, "init", ["--quiet", "--bare", "--", `${id}.git`]);
+    git(repoDir(id), "config", ["--", "remote.origin.url", url]);
+    git(repoDir(id), "config", ["--", "remote.origin.fetch", REMOTE_REFSPEC]);
+  };
+
+  const acquire = (dir: string, seat: Segment): string => {
+    let failure = "";
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const blob = git(dir, "hash-object", ["-w", "--stdin"], JSON.stringify({ seat, at: lastAt }));
+      const created = run(dir, "update-ref", [GIT_WORKSPACE_LOCK_REF, blob, ""]);
+      if (created.exitCode === 0) return blob;
+      failure = created.stderr.trim();
+      const held = run(dir, "rev-parse", ["--verify", "--quiet", GIT_WORKSPACE_LOCK_REF]);
+      if (held.exitCode !== 0) continue;
+      const holder = held.stdout.trim();
+      const lock = parseLock(git(dir, "cat-file", ["blob", holder]));
+      if (!isStale(lock, lastAt)) {
+        throw new GitWorkspaceError(
+          "WORKSPACE_BUSY",
+          `${dir} is fetching for seat ${lock?.seat ?? "?"} since ${lock?.at ?? "?"}; call again on the next pass`,
+        );
+      }
+      run(dir, "update-ref", ["-d", GIT_WORKSPACE_LOCK_REF, holder]);
+    }
+    throw new GitWorkspaceError("GIT_COMMAND_FAILED", `git update-ref failed: ${failure}`);
+  };
+
+  const fetch = (id: Segment, seat: Segment) => {
+    const dir = repoDir(id);
+    const blob = acquire(dir, seat);
+    try {
+      git(dir, "fetch", ["--quiet", "--prune", "origin"]);
+    } finally {
+      run(dir, "update-ref", ["-d", GIT_WORKSPACE_LOCK_REF, blob]);
+    }
+  };
+
+  const worktreeOf = (id: Segment, seat: Segment, branch?: Branch): WorktreeEntry | undefined => {
+    const suffix = `/${seat}/${id}`;
+    return parseWorktrees(git(repoDir(id), "worktree", ["list", "--porcelain"])).find(
+      (w) =>
+        w.path.endsWith(suffix) && (branch === undefined || w.branch === `refs/heads/${branch}`),
+    );
+  };
+
+  const ensureWorktree = (id: Segment, seat: Segment, branch: Branch, base: Branch) => {
+    const dir = repoDir(id);
+    git(dir, "worktree", ["prune"]);
+    if (worktreeOf(id, seat, branch) !== undefined) return;
+    const path = worktreeDir(seat, id);
+    const exists =
+      run(dir, "rev-parse", ["--verify", "--quiet", `refs/heads/${branch}`]).exitCode === 0;
+    git(
+      dir,
+      "worktree",
+      exists
+        ? ["add", "--quiet", "--", path, branch]
+        : ["add", "--quiet", "-b", branch, "--", path, `origin/${base}`],
+    );
+  };
+
+  const isRepo = (id: Segment) =>
+    run(roots.repos, "rev-parse", ["--resolve-git-dir", `${id}.git`]).exitCode === 0;
+
+  return {
+    prepare({ seat, branch, repos }) {
+      const s = segment("seat", seat);
+      const parsed = repos.map((r) => ({
+        id: segment("repo id", r.id),
+        url: noOption("url", r.url),
+        base: noOption("base", r.base),
+      }));
+      const b = branchName("branch", branch);
+      const checked = parsed.map((r) => ({ ...r, base: branchName("base", r.base) }));
+      const prepared = checked.map((r) => {
+        ensureRepo(r.id, r.url);
+        fetch(r.id, s);
+        ensureWorktree(r.id, s, b, r.base);
+        return { id: r.id, dir: worktreeDir(s, r.id), branch: b };
+      });
+      return { dir: `${roots.workspaces}/${s}`, repos: prepared };
+    },
+    remove({ seat, repos }) {
+      const s = segment("seat", seat);
+      for (const id of repos.map((r) => segment("repo id", r))) {
+        if (!isRepo(id)) continue;
+        git(repoDir(id), "worktree", ["prune"]);
+        const entry = worktreeOf(id, s);
+        if (entry !== undefined)
+          git(repoDir(id), "worktree", ["remove", "--force", "--", entry.path]);
+      }
+    },
+  };
+}

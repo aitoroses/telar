@@ -110,7 +110,7 @@ A refusal exits 1 and prints `<CODE>: <detail>` on stderr. Field problems are th
 | `CASE_NOT_OPEN`, `UNSATISFIED_NEED`, `OPEN_CHILDREN_REMAIN`, `UNAUTHORIZED_CLASS` | The step cannot be taken now. | Show again. The debt is no longer listed. |
 | `NO_TRAIL` | The installation has no trail on this machine yet. | Run `telar host` first. |
 | `NO_SEAT` | `show` or `read` ran with no seat. | Set the `TELAR_SEAT` the host gave you. For the host view, run `telar status`. |
-| `STATUS_NEEDS_HOST`, `QUERY_NEEDS_HOST` | A seat asked for the host view or a query, which read every case. | Use `telar show` for your own view. |
+| `STATUS_NEEDS_HOST` | A seat asked for the host view, which reads every case. | Use `telar show` for your own view. |
 | `HOST_RUNNING` | Another `telar host` holds this installation's `host.lock`. | Read it with `telar status`. Stop that host before starting another. |
 | `NO_INSTANCE`, `NO_CONFIG`, `UNKNOWN_INSTANCE`, `INVALID_CONTEXT` | No instance, or no configuration directory, resolves from here, or `telar use` names an instance with no home on this machine. | Set `TELAR_SEAT`, run from under `telar.config.ts`, or run `telar use <installation>`. |
 | `READ_ERROR`, `TRAIL_ERROR`, `REPLAY_ERROR`, `REPLAY_FAILED`, `INTERNAL` | A file or the trail cannot be read or written. | Stop and report the full line. |
