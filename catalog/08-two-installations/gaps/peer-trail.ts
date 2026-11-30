@@ -1,5 +1,5 @@
 // Gap: another installation's trail as a source: a fact from the team's trail cannot enter guild's as a world source event, so a host relays every reply between the two trails by hand.
-// expect: input.world-event(source)
+// expect: input kind world-event(source) is outside T5a
 import { scenario } from "telar/scenario";
 import {
   answer,

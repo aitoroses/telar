@@ -185,7 +185,7 @@ export const factories = defineInstallation({
               scope: "all",
               contains: [
                 { kind: "check-observed", case: "$f", check: "telar.spec-sound", ok: true },
-                { kind: "child-ended", parent_case_id: "$factory", child_case_id: "$f" },
+                { kind: "child-ended", parent: "$factory", child: "$f" },
               ],
             },
           },

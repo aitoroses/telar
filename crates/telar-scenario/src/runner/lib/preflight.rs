@@ -329,7 +329,7 @@ fn preflight_step(
                 out.push(UnsupportedFeature::new(
                     format!("{base}.input.kind"),
                     format!("input.{kind}"),
-                    format!("input kind {kind:?} requires --plugin {}", kind.namespace()),
+                    format!("input kind {kind} requires --plugin {}", kind.namespace()),
                 ));
             }
         }
@@ -337,7 +337,7 @@ fn preflight_step(
             out.push(UnsupportedFeature::new(
                 format!("{base}.input.kind"),
                 format!("input.{kind}"),
-                format!("input kind {kind:?} is outside T5a"),
+                format!("input kind {kind} is outside T5a"),
             ));
         }
         ScenarioInput::Open { .. }
@@ -377,7 +377,7 @@ fn preflight_step_expect(
                 format!("{base}.expect.extensions.{key}"),
                 format!("expect.extensions.{key}"),
                 format!(
-                    "extension expectation {key:?} requires --plugin {}",
+                    "extension expectation {key} requires --plugin {}",
                     key.namespace()
                 ),
             ));

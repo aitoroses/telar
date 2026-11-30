@@ -1,7 +1,7 @@
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use telar_core::protocol::ExactJson;
-use telar_core::trail::{Entry, Seq};
+use telar_core::trail::{Entry, Fact, Seq};
 
 #[must_use]
 pub fn substitute_exact_aliases(
@@ -155,5 +155,18 @@ pub fn entry_to_match_value(entry: &Entry) -> Value {
     if let Some(seq) = entry.seq() {
         map.insert(String::from("seq"), Value::Number(Seq::as_u64(seq).into()));
     }
+    insert_lineage(entry.fact(), &mut map);
     Value::Object(map)
+}
+
+fn insert_lineage(fact: &Fact, map: &mut Map<String, Value>) {
+    if let Fact::ChildEnded {
+        parent_case_id,
+        child_case_id,
+        ..
+    } = fact
+    {
+        map.insert(String::from("parent"), Value::from(parent_case_id.as_str()));
+        map.insert(String::from("child"), Value::from(child_case_id.as_str()));
+    }
 }
