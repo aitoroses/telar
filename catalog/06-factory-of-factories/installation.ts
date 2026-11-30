@@ -141,7 +141,7 @@ const factory = protocol("factory", {
 function specSoundEvaluator(): InstallationTest {
   const soundCheck = check("telar.spec-sound", {
     input: contract("spec-input", { spec: nonEmpty }),
-    evaluator: "telar.spec-sound",
+    evaluator: "admitting/evaluator/spec-sound/1",
   });
   const draftData = fields({ spec: nonEmpty });
   const drafting = protocol("founding", {
@@ -181,7 +181,7 @@ function specSoundEvaluator(): InstallationTest {
       )
       .build(),
     failsWith:
-      "[check.computed]: computed check telar.spec-sound: evaluator telar.spec-sound is not registered",
+      "[check.computed]: computed check telar.spec-sound: evaluator admitting/evaluator/spec-sound/1 is not registered",
   };
 }
 

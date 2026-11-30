@@ -186,6 +186,8 @@ Every verb reads its context from `telar.config.ts`, the installation's home, an
 - [docs/reference/runners.md](docs/reference/runners.md) describes the runner shape, `telar.std/runner/claude-code/1`, typing chain, and refusals.
 - [docs/reference/observers.md](docs/reference/observers.md) describes standard observers, evidence shape, and readings vocabulary.
 - [docs/reference/actions.md](docs/reference/actions.md) describes action declarations, grants, and built-in std actions.
+- [docs/reference/evaluators.md](docs/reference/evaluators.md) describes installation evaluators, the evaluator contract, and why std evaluators and validators are core vocabulary.
+- [docs/how-to/write-an-evaluator.md](docs/how-to/write-an-evaluator.md) walks through writing, proving and wiring an installation evaluator.
 - [docs/reference/queries.md](docs/reference/queries.md) describes built-in std queries and installation-declared queries.
 - [docs/how-to/declare-a-query.md](docs/how-to/declare-a-query.md) walks through declaring and testing a query on a scenario trail.
 - [docs/reference/trail.md](docs/reference/trail.md) describes `telar.trail/1` tables and fact kinds.

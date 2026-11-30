@@ -2,10 +2,11 @@ import { describe, expect, it } from "vitest";
 import { scenario } from "../src/scenario.js";
 import {
   type InstallationTest,
-  PluginCallError,
+  EvaluatorError,
   answer,
   contract,
   defineClass,
+  defineEvaluator,
   defineInstallation,
   defineQuery,
   engine,
@@ -116,14 +117,15 @@ describe("defineInstallation", () => {
           proofs: [{ query: oneCase, rows: [{ n: 1 }] }],
         },
       ],
-      fills: {
-        "check:demo.ok": (args) => {
-          if (typeof args !== "object" || args === null || !("ok" in args)) {
-            throw new PluginCallError("INVALID_INPUT", "missing ok flag");
-          }
-          return { holds: args.ok === true };
-        },
-      },
+      evaluators: [
+        defineEvaluator({
+          id: "demo/evaluator/ok/1",
+          evaluate: (args) => {
+            if (!("ok" in args)) throw new EvaluatorError("INVALID_INPUT", "missing ok flag");
+            return { holds: args["ok"] === true };
+          },
+        }),
+      ],
     });
 
     expect(demo.declare).toEqual({
@@ -132,7 +134,7 @@ describe("defineInstallation", () => {
       name: "demo",
       capabilities: [],
       opens: [],
-      fills: ["check:demo.ok"],
+      fills: ["evaluator:demo/evaluator/ok/1"],
       wraps: [],
     });
 
@@ -199,25 +201,36 @@ describe("defineInstallation", () => {
     expect(specBuilds).toBe(1);
 
     expect(
-      demo.call({ type: "call", id: "5", point: "check:demo.ok", args: { ok: true } }),
+      demo.call({
+        type: "call",
+        id: "5",
+        point: "evaluator:demo/evaluator/ok/1",
+        args: { ok: true },
+      }),
     ).toEqual({
       type: "answer",
       id: "5",
       value: { holds: true },
     });
-    expect(demo.call({ type: "call", id: "6", point: "check:demo.ok", args: {} })).toEqual({
+    expect(
+      demo.call({ type: "call", id: "6", point: "evaluator:demo/evaluator/ok/1", args: {} }),
+    ).toEqual({
       type: "error",
       id: "6",
       code: "INVALID_INPUT",
       message: "missing ok flag",
     });
-    expect(demo.call({ type: "call", id: "7", point: "check:demo.missing", args: {} })).toEqual({
+    expect(
+      demo.call({ type: "call", id: "7", point: "evaluator:demo/evaluator/missing/1", args: {} }),
+    ).toEqual({
       type: "error",
       id: "7",
-      code: "UNKNOWN_POINT",
-      message: "Unsupported extension point check:demo.missing",
+      code: "UNKNOWN_EVALUATOR",
+      message: 'no declared evaluator named "demo/evaluator/missing/1"',
     });
-    expect(demo.call({ type: "call", id: "8", point: "check:demo.ok", wrap: true })).toEqual({
+    expect(
+      demo.call({ type: "call", id: "8", point: "evaluator:demo/evaluator/ok/1", wrap: true }),
+    ).toEqual({
       type: "error",
       id: "8",
       code: "UNSUPPORTED_WRAP",

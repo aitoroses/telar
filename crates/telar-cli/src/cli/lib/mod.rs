@@ -1,4 +1,3 @@
-mod action_admit;
 mod adopt;
 mod config;
 mod config_imports;
@@ -22,6 +21,7 @@ mod release;
 mod replay;
 mod runner_impl;
 mod sdk;
+mod seam_ids;
 mod show;
 mod sources;
 mod std_queries;
