@@ -10,7 +10,7 @@ cleanup() {
     if [ -p "$go" ]; then printf 'go\n' 1<>"$go"; fi
   done
   {
-    kill ${holders[@]+"${holders[@]}"} || true
+    kill $(cat "$work"/pid.* 2>/dev/null) ${holders[@]+"${holders[@]}"} || true
     wait ${holders[@]+"${holders[@]}"} || true
   } 2>/dev/null
   rm -rf "$work"
@@ -39,7 +39,9 @@ exec 3<>"$work/held" 6<>"$work/wait.3" 8<>"$work/dead.err"
 hold() {
   {
     "${locked[@]}" bash -c 'exec 4<>"$3" && : >"$4" && printf "held %s %s\n" "$2" "$PPID" >"$1" && read -r _ <&4' \
-      _ "$work/held" "$1" "$work/go.$1" "$work/out.$1" 2>"$2" || true
+      _ "$work/held" "$1" "$work/go.$1" "$work/out.$1" 2>"$2" &
+    printf '%s\n' "$!" >"$work/pid.$1"
+    wait "$!" || true
     printf 'exited %s\n' "$1" >"$work/held"
   } >/dev/null 2>&1 &
   holders+=("$!")
@@ -57,9 +59,17 @@ await_held() {
     esac
   done
 }
+wait_line() {
+  while read -t 60 -r line <&"$1"; do
+    case "$line" in
+      waiting*) return 0 ;;
+    esac
+  done
+  fail "$2"
+}
 
-hold 1 "$work/held"
-hold 2 "$work/held"
+hold 1 "$work/err.1"
+hold 2 "$work/err.2"
 next_held "no holder reported holding a slot in 60 s"
 first="$line"
 next_held "only one holder reported holding a slot in 60 s"
@@ -70,25 +80,28 @@ for line in "$first" "$second"; do
     *) fail "a holder reported '$line' before it held a slot" ;;
   esac
 done
-held="$(cat "$lock.1/pid" "$lock.2/pid" | sort | tr '\n' ' ')"
+! grep -h '^waiting' "$work/err.1" "$work/err.2" || fail "a holder waited for a slot while one was free"
+held="$({ cat "$lock.1/pid" "$lock.2/pid" 2>/dev/null || true; } | sort | tr '\n' ' ')"
 [ "$held" = "$(printf '%s\n' "${first##* }" "${second##* }" | sort | tr '\n' ' ')" ] ||
   fail "two holders did not hold both slots at once: slots hold '$held', holders report '$first' and '$second'"
 
 hold 3 "$work/wait.3"
-read -t 60 -r wait_a <&6 || fail "third holder printed no wait line in 60 s; did it run?"
-read -t 60 -r wait_b <&6 || fail "third holder printed one wait line, not one per slot, in 60 s"
+wait_line 6 "third holder printed no wait line in 60 s; did it run?"
+wait_a="$line"
+wait_line 6 "third holder printed one wait line, not one per slot, in 60 s"
+wait_b="$line"
 [ ! -e "$work/out.3" ] || fail "third holder ran while both slots were held"
 for slot in 1 2; do
   pid="$(cat "$lock.$slot/pid")"
   printf '%s\n%s\n' "$wait_a" "$wait_b" |
     grep -Eq "^waiting for $lock\.$slot held by pid $pid \(.+\)$" ||
-    fail "third holder: no wait line for slot $slot held by pid $pid"
+    fail "third holder: no wait line for slot $slot held by pid $pid; its wait lines were '$wait_a' and '$wait_b'"
 done
 
 "${locked[@]}" true >/dev/null 2>"$work/dead.err" &
 dead=$!
 holders+=("$dead")
-read -t 60 -r _ <&8 || fail "the waiter to be killed printed no wait line in 60 s"
+wait_line 8 "the waiter to be killed printed no wait line in 60 s"
 {
   kill -9 "$dead"
   wait "$dead" || true
