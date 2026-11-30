@@ -461,7 +461,7 @@ mod tests {
     }
 
     fn seed_p3_trail(home: &Home) -> (String, String) {
-        let root = home.data_dir().to_str().unwrap().to_owned();
+        let root = home.share_dir().to_str().unwrap().to_owned();
         let kind = PowerKind::Files { root };
         let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
         let db = FilesPower::from_grant(grant)
