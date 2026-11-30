@@ -30,6 +30,12 @@ pub type SeatLabels = BTreeMap<LabelKey, LabelValue>;
 pub type SeatHolder = BTreeMap<NonEmptyString, NonEmptyString>;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SeatIdentity {
+    pub env: NonEmptyString,
+    pub value: NonEmptyString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SeatId(String);
 
 impl SeatId {
@@ -150,6 +156,7 @@ pub struct SeatRecord {
     binding: SeatKey,
     labels: SeatLabels,
     holder: SeatHolder,
+    identity: Option<SeatIdentity>,
     work: BTreeSet<NonEmptyString>,
     phase: SeatPhase,
 }
@@ -164,6 +171,7 @@ impl SeatRecord {
             binding,
             labels,
             holder: SeatHolder::new(),
+            identity: None,
             work: BTreeSet::new(),
             phase: SeatPhase::Active,
         }
@@ -178,6 +186,13 @@ impl SeatRecord {
     }
     pub fn set_holder(&mut self, holder: SeatHolder) {
         self.holder = holder;
+    }
+    #[must_use]
+    pub const fn identity(&self) -> Option<&SeatIdentity> {
+        self.identity.as_ref()
+    }
+    pub fn set_identity(&mut self, identity: Option<SeatIdentity>) {
+        self.identity = identity;
     }
     #[must_use]
     pub fn has_work(&self, work_id: &NonEmptyString) -> bool {

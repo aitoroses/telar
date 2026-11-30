@@ -16,10 +16,12 @@ interface Runner<Id extends RunnerId, Options> {
 interface RunnerReport {
   readonly ref: string; readonly state: "working" | "idle" | "ended";
   readonly holder?: RunnerHolder;
+  readonly identity?: { readonly env: string; readonly value: string };
   readonly work?: readonly { id: string; startedAt: string; endedAt: string; readings: RunnerReadings }[];
 }
 ```
 
+- **`identity`**: how a command in the runner's thread finds its seat without `TELAR_SEAT` ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) §6). `env` is an environment variable name that the thread's commands can read, and `value` is its value for this seat, for example `{ env: "BB_THREAD_ID", value: <thread id> }`. The host records it on the seat's `seat-bound` fact. A report without `identity` keeps the last one. When `TELAR_SEAT` is unset, `telar show`, `read` and `answer` act as the one active seat whose declared variable matches their environment. If several match, they refuse with `AMBIGUOUS_SEAT`. `TELAR_SEAT` still wins.
 - **`holder` / `readings`**: well-known holder keys (`runner`, `model`, `effort`, `account`, `runtime`, `thread`) and reading keys (`tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`). Unknown values are absent, never `0`. `work.id` is unique per `ref`. The host merges each report's `holder` into the seat's holder on the trail ([Trail](trail.md#seat-labels-and-holder)). Each `work` entry not yet on the trail becomes one `work-recorded` fact ([Trail](trail.md#work-and-its-cost)).
 
 ## When the host calls `wake`, `poll`, and `end`

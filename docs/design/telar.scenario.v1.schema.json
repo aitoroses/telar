@@ -319,6 +319,15 @@
                 "ref": { "type": "string", "minLength": 1 },
                 "state": { "enum": ["working", "idle", "ended"] },
                 "holder": { "type": "object", "additionalProperties": { "type": "string" } },
+                "identity": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["env", "value"],
+                  "properties": {
+                    "env": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+                    "value": { "type": "string", "minLength": 1 }
+                  }
+                },
                 "work": {
                   "type": "array",
                   "items": {

@@ -1,6 +1,7 @@
 use super::home::{CliEnv, InstallationHome};
 use super::plugins::{InstallationSource, load_plugins_from};
 use super::refusal::{cli_refusal, render_refusal};
+use super::seat_identity::resolve_seat_address;
 use super::{Streams, default_evaluators, default_validators, grant_for_path};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
@@ -339,9 +340,14 @@ pub(super) fn cmd_answer<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let addr = match cli_env.seat_address() {
+    let addr = match resolve_seat_address(cli_env) {
         Ok(Some(a)) => a,
-        Ok(None) => return fail_err(streams.err, "INVALID_SEAT: TELAR_SEAT is not set"),
+        Ok(None) => {
+            return fail_err(
+                streams.err,
+                "INVALID_SEAT: TELAR_SEAT is not set and no seat declared this environment's identity",
+            );
+        }
         Err(msg) => return fail_err(streams.err, &msg),
     };
     let home = match InstallationHome::resolve(&addr.installation, cli_env) {

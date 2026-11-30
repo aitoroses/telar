@@ -61,10 +61,19 @@ export interface RunnerWork {
   readonly readings: RunnerReadings;
 }
 
+/** How a command in the runner's thread finds this seat without TELAR_SEAT (ADR 0051 §6). */
+export interface RunnerIdentity {
+  /** An environment variable name the thread's commands can read, such as `BB_THREAD_ID`. */
+  readonly env: string;
+  /** Its value for this seat. */
+  readonly value: string;
+}
+
 export interface RunnerReport {
   readonly ref: string;
   readonly state: RunnerState;
   readonly holder?: RunnerHolder;
+  readonly identity?: RunnerIdentity;
   readonly work?: readonly RunnerWork[];
 }
 

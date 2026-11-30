@@ -6,6 +6,7 @@ use super::draft::{
 use super::home::{CheckErrorRecord, CliEnv, InstallationHome, check_error_key};
 use super::plugins::InstallationSource;
 use super::refusal::{cli_refusal, render_refusal};
+use super::seat_identity::resolve_seat_address;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
@@ -92,7 +93,7 @@ struct ResolvedShow {
 }
 
 fn resolve_show_context(cli_env: &CliEnv) -> Result<ResolvedShow, String> {
-    if let Some(addr) = cli_env.seat_address()? {
+    if let Some(addr) = resolve_seat_address(cli_env)? {
         let home = InstallationHome::resolve(&addr.installation, cli_env)?;
         let seat = SeatId::new(&addr.seat).map_err(|e| format!("INVALID_SEAT: {e}"))?;
         return Ok(ResolvedShow {

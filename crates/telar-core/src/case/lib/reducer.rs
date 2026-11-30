@@ -21,8 +21,8 @@ use crate::protocol::{
     NonEmptyString, ProtocolName, ProtocolSpec, RoleName, ValidatorRegistry, validate_data_map,
 };
 use crate::seat::{
-    EligibleSeat, SeatHolder, SeatId, SeatKey, SeatLabels, SeatPhase, SeatRecord, ValidatedSeatKey,
-    ViewKind, seat_eligible_for_case,
+    EligibleSeat, SeatId, SeatKey, SeatPhase, SeatRecord, ValidatedSeatKey, ViewKind,
+    seat_eligible_for_case,
 };
 use crate::trail::{AnswerShape, BoundResolution, Fact, MessageOrigin, OpenOrigin};
 use crate::world::{SendOrigin, TimestampMs};
@@ -301,13 +301,7 @@ pub(super) fn apply_t5a_fact(
     validators: &ValidatorRegistry,
 ) -> Result<(), ReplayError> {
     match fact {
-        Fact::SeatBound {
-            seat_id,
-            role,
-            binding,
-            labels,
-            holder,
-        } => apply_seat_bound(table, spec, (seat_id, role), (binding, labels, holder)),
+        Fact::SeatBound { .. } => apply_seat_bound(table, spec, fact),
         Fact::SeatClosed { seat_id } => apply_seat_closed(table, seat_id),
         Fact::RoleAvailabilityChanged {
             role, available, ..
@@ -354,20 +348,32 @@ pub(super) fn apply_t5a_fact(
 fn apply_seat_bound(
     table: &mut CaseTable,
     spec: &CasesSpec,
-    (seat_id, role): (&SeatId, &RoleName),
-    (binding, labels, holder): (&SeatKey, &SeatLabels, &SeatHolder),
+    fact: &Fact,
 ) -> Result<(), ReplayError> {
+    let Fact::SeatBound {
+        seat_id,
+        role,
+        binding,
+        labels,
+        holder,
+        identity,
+    } = fact
+    else {
+        return Ok(());
+    };
+    let identity = identity.as_ref();
     if let Some(seat) = table.seats.get_mut(seat_id) {
         let same_seat = seat.phase() == SeatPhase::Active
             && seat.role() == role
             && seat.binding() == binding
             && seat.labels() == labels;
-        if !same_seat || seat.holder() == holder {
+        if !same_seat || (seat.holder() == holder && seat.identity() == identity) {
             return Err(ReplayError::DuplicateSeat {
                 seat_id: seat_id.as_str().to_owned(),
             });
         }
         seat.set_holder(holder.clone());
+        seat.set_identity(identity.cloned());
         return Ok(());
     }
     if let SeatKey::Case { case_id } = binding
@@ -386,6 +392,7 @@ fn apply_seat_bound(
         })?;
     let mut record = SeatRecord::new(seat_id.clone(), role.clone(), validated);
     record.set_holder(holder.clone());
+    record.set_identity(identity.cloned());
     table.seats.insert(seat_id.clone(), record);
     queue_seat_bound_deliveries(table, seat_id);
     Ok(())

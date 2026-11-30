@@ -124,7 +124,7 @@ describe("checkRunner (telar/contract)", () => {
     expect(fake.endedRefs).toEqual(["thread-1"]);
   });
 
-  it("refuses empty ref, missing grant, unknown report keys, invalid holder, and invalid work", () => {
+  it("refuses empty ref, missing grant, unknown report keys, invalid holder or identity, and invalid work", () => {
     const rulesOf = (r: ReturnType<typeof brokenWith>) =>
       checkRunner(r, { options: {}, powers: OK_POWERS }).map((v) => v.rule);
     const noRef = defineRunner({
@@ -143,6 +143,11 @@ describe("checkRunner (telar/contract)", () => {
     expect(rulesOf(brokenWith({ ref: "r-1", state: "idle", holder: { "": "claude" } }))).toContain(
       "holder",
     );
+    const identity = (env: string, value: string) =>
+      rulesOf(brokenWith({ ref: "r-1", state: "idle", identity: { env, value } }));
+    expect(identity("BB_THREAD_ID", "thr-1")).not.toContain("identity");
+    expect(identity("BB-THREAD", "thr-1")).toContain("identity");
+    expect(identity("BB_THREAD_ID", "")).toContain("identity");
     const badWorkItem = {
       id: "w-1",
       startedAt: "",

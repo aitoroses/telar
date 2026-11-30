@@ -142,6 +142,7 @@ mod tests {
                 "      acct-*) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"holder\":{{\"account\":\"%s\",\"runtime\":\"fake-rt\"}}}}\\n' \"$2\" \"$m\" ;;\n",
                 "      work) printf '{{\"ref\":\"%s\",\"state\":\"idle\",\"work\":[{{\"id\":\"w-1\",\"startedAt\":\"2026-11-30T10:00:00Z\",\"endedAt\":\"2026-11-30T10:00:05Z\",\"readings\":{{\"usd\":0.42}}}}]}}\\n' \"$2\" ;;\n",
                 "      ended) printf '{{\"ref\":\"%s\",\"state\":\"ended\"}}\\n' \"$2\" ;;\n",
+                "      ident) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"identity\":{{\"env\":\"FAKE_THREAD\",\"value\":\"%s\"}}}}\\n' \"$2\" \"$2\" ;;\n",
                 "    esac ;;\n",
                 "  end) printf 'END ref=%s\\n' \"$2\" >> \"$LOG\" ;;\nesac\n"
             ),
@@ -204,6 +205,73 @@ mod tests {
         assert_eq!(
             (&s4["runnerRef"], &s4["lastState"]),
             (&Value::Null, &json!("ended"))
+        );
+    }
+
+    fn identity_world(tag: &str, cases: usize) -> World {
+        let w = World::new(tag);
+        write_agent(&w);
+        let open = r#"{kind:"open",protocol:"work",data:{title:"Who"}}"#;
+        let initial = vec![open; cases].join(",");
+        init(
+            &w,
+            &format!(
+                r#"name:"acme",initialCases:[{initial}],seating:{{runner:"acme/runner/fake/1",roles:{{worker:{{binding:"case"}}}}}}"#
+            ),
+            " as never",
+        );
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+        fs::write(&w.mode, "ident").unwrap();
+        w.host_once();
+        w
+    }
+
+    #[test]
+    fn a_declared_identity_resolves_a_command_to_its_seat_without_telar_seat() {
+        let w = identity_world("host-runner-identity", 1);
+        assert_eq!(
+            w.payloads("seat-bound").last().unwrap()["identity"],
+            json!({"env": "FAKE_THREAD", "value": "thread-1"})
+        );
+        let show = |env: Option<(&str, &str)>| {
+            let mut cmd = w.telar();
+            if let Some((k, v)) = env {
+                cmd.env(k, v);
+            }
+            let out = cmd.arg("show").assert().code(0);
+            serde_json::from_slice::<Value>(&out.get_output().stdout).unwrap()
+        };
+        let seat = show(Some(("FAKE_THREAD", "thread-1")));
+        assert_eq!(
+            (&seat["view"], &seat["seat"]["id"]),
+            (&json!("seat"), &json!("s-000001"))
+        );
+        assert_eq!(show(Some(("FAKE_THREAD", "thread-2")))["view"], "host");
+        assert_eq!(show(None)["view"], "host");
+        let wins = w
+            .telar()
+            .env("FAKE_THREAD", "thread-1")
+            .env("TELAR_SEAT", "acme/s-000002")
+            .arg("show")
+            .assert()
+            .code(1);
+        assert!(String::from_utf8_lossy(&wins.get_output().stderr).contains("UNKNOWN_SEAT"));
+    }
+
+    #[test]
+    fn two_active_seats_with_one_identity_are_ambiguous() {
+        let w = identity_world("host-runner-identity-twice", 2);
+        let out = w
+            .telar()
+            .env("FAKE_THREAD", "thread-1")
+            .args(["answer", "c-000001"])
+            .assert()
+            .code(1);
+        let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+        assert!(
+            err.contains("AMBIGUOUS_SEAT") && err.contains("s-000001, s-000002"),
+            "{err}"
         );
     }
 

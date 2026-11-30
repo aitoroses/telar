@@ -89,7 +89,7 @@ mod tests {
             NonEmptyString::new("thread").unwrap(),
             NonEmptyString::new("th-lead").unwrap(),
         )]);
-        eng.hold_seat(&lead, held).unwrap();
+        eng.hold_seat(&lead, held, None).unwrap();
         World {
             eng,
             c1,

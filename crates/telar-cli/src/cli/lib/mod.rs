@@ -23,6 +23,7 @@ mod replay;
 mod runner_impl;
 mod sdk;
 mod seam_ids;
+mod seat_identity;
 mod show;
 mod sources;
 mod std_queries;
