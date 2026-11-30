@@ -19,7 +19,7 @@ mod tests {
         NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StoredInstallationSpec,
         ValidatorRegistry, validate_data_map,
     };
-    use telar_core::seat::{SeatBinding, SeatId, SeatRecord, ViewKind};
+    use telar_core::seat::{SeatId, SeatKey, SeatRecord, ViewKind};
     use telar_core::trail::{
         BoundResolutionKind, Entry, Fact, MemoryTrailStore, MessageOrigin, MissActionKind,
         StoredEntry, TrailStore,
@@ -397,15 +397,15 @@ mod tests {
         .unwrap();
         let area = payload(&[("area", "alpha")]);
         let root = eng.open_case(&ProtocolName::new("conv").unwrap(), area);
-        let reader = SeatBinding::Case {
+        let reader = SeatKey::Case {
             case_id: root.unwrap().case_id,
         };
-        let scope = SeatBinding::Scope {
+        let scope = SeatKey::Scope {
             scope: NonEmptyString::new("alpha").unwrap(),
         };
         let bindings = [
-            ("cos", SeatBinding::All),
-            ("owner", SeatBinding::All),
+            ("cos", SeatKey::All),
+            ("owner", SeatKey::All),
             ("lead", scope),
         ];
         let blind = (profile == Profile::Blind).then_some(("owner", reader));
@@ -459,7 +459,7 @@ mod tests {
                 payload: payload(&[("msg", "direct")]),
             }),
             Op::Bind => {
-                let bound = w.eng.bind_seat(role("owner"), SeatBinding::All);
+                let bound = w.eng.bind_seat(role("owner"), SeatKey::All);
                 bound.map(|seat| seat.entries)
             }
         }
@@ -1329,7 +1329,7 @@ mod tests {
         }
         for (case_id, seat_id) in acts {
             let seat = &seats[&seat_id];
-            let bound = matches!(seat.binding(), SeatBinding::Case { case_id: c } if *c == case_id);
+            let bound = matches!(seat.binding(), SeatKey::Case { case_id: c } if *c == case_id);
             if blind_for(w, &case_id, seat.role()) && !bound {
                 let d = format!("{seat_id} answers or owes on {case_id} without a case binding");
                 violated("blind case binds its seats", &d, path);

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{CasePhase, CaseSnapshot, ReplayedWorld, replay_from_store_with};
 use telar_core::protocol::{CaseId, RecordMode};
-use telar_core::seat::{SeatBinding, SeatId, SeatRecord};
+use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_core::trail::{
     BoundResolutionKind, CheckMethod, ChildEndOutcome, Entry, Fact, MessageOrigin, MissActionKind,
     OpenOrigin, Provenance, Seq,
@@ -178,11 +178,11 @@ fn seat_who(seats: &BTreeMap<SeatId, SeatRecord>, id: &SeatId) -> String {
     )
 }
 
-fn binding_desc(b: &SeatBinding) -> String {
+fn binding_desc(b: &SeatKey) -> String {
     match b {
-        SeatBinding::Case { case_id } => format!("case {case_id}"),
-        SeatBinding::Scope { scope } => format!("scope {scope}"),
-        SeatBinding::All => String::from("all"),
+        SeatKey::Case { case_id } => format!("case {case_id}"),
+        SeatKey::Scope { scope } => format!("scope {scope}"),
+        SeatKey::All => String::from("all"),
     }
 }
 

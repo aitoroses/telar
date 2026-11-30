@@ -28,7 +28,7 @@ use crate::protocol::{
     ExactJson, JsonInteger, JsonNumber, MessageKindName, NonEmptyString, ProtocolName, RecordMode,
     RoleName, RosterHash, SchemaName, StateName, StepName, sha256_hex,
 };
-use crate::seat::{SeatBinding, SeatHolder, SeatId, SeatLabels};
+use crate::seat::{SeatHolder, SeatId, SeatKey, SeatLabels};
 use crate::world::{SendVerdict, TimestampMs};
 use core::fmt;
 use serde::{Deserialize, Serialize};
@@ -511,7 +511,7 @@ pub enum Fact {
     SeatBound {
         seat_id: SeatId,
         role: RoleName,
-        binding: SeatBinding,
+        binding: SeatKey,
         labels: SeatLabels,
         holder: SeatHolder,
     },
@@ -718,8 +718,8 @@ impl Fact {
             Self::MessageDelivered(delivery) => Some(delivery.case_id()),
             Self::ChildEnded { parent_case_id, .. } => Some(parent_case_id),
             Self::SeatBound { binding, .. } => match binding {
-                SeatBinding::Case { case_id } => Some(case_id),
-                SeatBinding::Scope { .. } | SeatBinding::All => None,
+                SeatKey::Case { case_id } => Some(case_id),
+                SeatKey::Scope { .. } | SeatKey::All => None,
             },
             Self::SpecAdopted { .. }
             | Self::SeatClosed { .. }

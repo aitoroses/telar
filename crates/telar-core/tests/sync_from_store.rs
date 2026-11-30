@@ -9,7 +9,7 @@ mod tests {
         CaseId, CasesHash, DataMap, InstallationSpec, ProtocolName, RoleName,
         StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{
         Entry, MemoryTrailStore, Seq, StoreError, StoredEntry, StoredProvenance,
         StoredSpecArtifact, TrailStore,
@@ -135,11 +135,11 @@ mod tests {
             .open_case(&ProtocolName::new("work").unwrap(), DataMap::new())
             .unwrap();
         let lead = init
-            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         let worker = init
-            .bind_seat(RoleName::new("worker").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         (shared, opened.case_id, lead, worker)
@@ -218,10 +218,10 @@ mod tests {
         assert_eq!(opened_a.entries, opened_b.entries);
 
         let bound_a = eng_a
-            .bind_seat(RoleName::new("worker").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
             .unwrap();
         let bound_b = eng_b
-            .bind_seat(RoleName::new("worker").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
             .unwrap();
         assert_eq!(bound_a.seat_id, bound_b.seat_id);
         assert_eq!(bound_a.entries, bound_b.entries);
@@ -242,7 +242,7 @@ mod tests {
         let mut writer = open_shared(shared.clone(), 200);
         drop(submit_choice(&mut writer, &case_id, &worker, "Retry"));
         let extra_worker = writer
-            .bind_seat(RoleName::new("worker").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         assert!(

@@ -9,7 +9,7 @@ mod tests {
         ProtocolName, RoleName, SpecProblem, StoredInstallationSpec, ValidatorRegistry,
         canonicalize_json, parse_exact_json, sha256_hex,
     };
-    use telar_core::seat::{SeatBinding, SeatHolder, SeatId, SeatLabels};
+    use telar_core::seat::{SeatHolder, SeatId, SeatKey, SeatLabels};
     use telar_core::trail::{StoredEntry, TrailStore};
     use telar_core::world::TimestampMs;
     use telar_core::world::{ManualClock, NoEvaluators};
@@ -63,7 +63,7 @@ mod tests {
         role: &str,
         labels: SeatLabels,
     ) -> Result<SeatId, EngineError> {
-        eng.bind_seat_with_labels(role_name(role), SeatBinding::All, labels)
+        eng.bind_seat_with_labels(role_name(role), SeatKey::All, labels)
             .map(|bound| bound.seat_id)
     }
 

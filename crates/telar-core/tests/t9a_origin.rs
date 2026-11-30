@@ -126,7 +126,7 @@ mod withheld {
         CaseId, DataMap, ExactJson, FactId, InstallationSpec, MessageKindName, NamespacedName,
         NonEmptyString, ProtocolName, RoleName, ValidatorRegistry,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{Entry, Fact, StoredEntry, StoredSpecArtifact, TrailStore};
     use telar_core::world::TimestampMs;
     use telar_core::world::{
@@ -182,7 +182,7 @@ mod withheld {
         let work = ProtocolName::new("work").unwrap();
         eng.open_case(&work, DataMap::new()).unwrap();
         for name in roles {
-            eng.bind_seat(role(name), SeatBinding::All).unwrap();
+            eng.bind_seat(role(name), SeatKey::All).unwrap();
         }
         let text = ExactJson::String(String::from("plan"));
         eng.send_message(SendMessageRequest {
@@ -232,7 +232,7 @@ mod withheld {
     fn withheld_message_opens_its_receipt_on_a_later_allowed_seat() {
         let mut eng = sent_late(&["lead", "writer"]);
         eng.clock_mut().set(TimestampMs::new(600));
-        let late = eng.bind_seat(role("lead"), SeatBinding::All).unwrap();
+        let late = eng.bind_seat(role("lead"), SeatKey::All).unwrap();
         assert!(matches!(
             late.entries.last().unwrap().fact(),
             Fact::MessageDelivered(_)
@@ -285,7 +285,7 @@ mod withheld {
         let ok = BTreeMap::from([(String::from("ok"), ExactJson::Bool(true))]);
         let refused = eng.admit_answer(&case, &first, owed.clone(), &ok);
         assert!(matches!(refused, Err(EngineError::DebtNotOpen { .. })));
-        eng.bind_seat(role("lead"), SeatBinding::All).unwrap();
+        eng.bind_seat(role("lead"), SeatKey::All).unwrap();
         assert_eq!(message_debts(&eng.debts(&case)), slice::from_ref(&owed));
         assert_eq!(
             message_debts(&eng.seat_debts(&late)),

@@ -11,7 +11,7 @@ mod tests {
         CaseId, InstallationSpec, ProtocolName, RoleName, StoredInstallationSpec,
         ValidatorRegistry, parse_exact_json,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatId, SeatKey};
     use telar_core::world::{GrantIssuer, ManualClock, NoEvaluators, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
     use telar_scratch::{Scratch, scratch};
@@ -163,11 +163,11 @@ export function call(frame) {{
         )
         .unwrap();
         let gov = eng
-            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         let worker = eng
-            .bind_seat(RoleName::new("worker").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         let c1 = eng
