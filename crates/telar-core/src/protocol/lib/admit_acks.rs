@@ -52,9 +52,11 @@ pub(super) fn add_miss_children(cases: &mut CasesSpec) {
         .cloned()
         .collect();
     for proto in cases.protocols_mut().values_mut() {
-        let missing = opened.iter().filter(|p| !proto.children.contains(p));
-        let missing: Vec<ProtocolName> = missing.cloned().collect();
-        proto.children.extend(missing);
+        for child in &opened {
+            if !proto.children.contains(child) {
+                proto.children.push(child.clone());
+            }
+        }
     }
 }
 

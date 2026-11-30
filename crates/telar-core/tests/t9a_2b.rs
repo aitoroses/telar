@@ -11,8 +11,8 @@ mod tests {
     use std::rc::Rc;
     use telar_core::case::{
         AdmittedAnswer, CheckOutcome, DebtSubject, DebtSubject::State, Engine, EngineError,
-        OpenDebt, ReplayError, ReplayedWorld, RoleAvailability, SendMessageRequest,
-        answer_instructions, replay_from_store_with,
+        OpenCaseRequest, OpenDebt, ReplayError, ReplayedWorld, RoleAvailability,
+        SendMessageRequest, answer_instructions, replay_from_store_with,
     };
     use telar_core::protocol::{
         CaseId, CheckId, DataMap, EvaluatorId, ExactJson, FactId, FieldName, FieldProblem,
@@ -1675,6 +1675,35 @@ mod tests {
         paid.eng.clock_mut().set(TimestampMs::new(1099));
         assert_eq!(kinds(&paid.read(&late).unwrap()), ["message-read"]);
         silent_after(paid.replays());
+    }
+
+    #[test]
+    fn a_miss_on_an_ended_case_opens_under_its_nearest_open_ancestor() {
+        let nested = spec_with(|raw| raw["protocols"]["listen"]["children"] = json!(["work"]));
+        let mut w = world_with(&[], 2, nested);
+        let listen = ProtocolName::new("listen").unwrap();
+        let root = w.eng.open_case(&listen, data("head", "l")).unwrap().case_id;
+        let req = OpenCaseRequest {
+            protocol: ProtocolName::new("work").unwrap(),
+            parent: Some(root.clone()),
+            for_role: None,
+            scope: None,
+            data: data("head", "k"),
+        };
+        w.case = w.eng.open_case_with(req).unwrap().case_id;
+        w.answer("Late").unwrap();
+        let miss = w.tick(1101);
+        let Fact::CaseOpened {
+            case_id, parent, ..
+        } = miss[2].fact()
+        else {
+            panic!("the miss opens a case");
+        };
+        assert_eq!(parent.as_ref(), Some(&root));
+        w.eng.cancel_case(&root, String::from("done")).unwrap();
+        let phase = w.eng.snapshot(case_id).unwrap().phase();
+        assert_eq!(phase.as_str(), "cancelled");
+        w.replays();
     }
 
     #[test]
