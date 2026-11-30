@@ -68,7 +68,12 @@
     }
   },
   "checks": {},
-  "actions": {},
+  "actions": {
+    "work.notify": {
+      "input": "note",
+      "output": "note"
+    }
+  },
   "messages": {
     "late": {
       "payload": "note",
@@ -125,7 +130,17 @@
               "class": "ops"
             }
           ],
-          "then": []
+          "then": [
+            {
+              "kind": "call-action",
+              "action": "work.notify",
+              "args": {
+                "text": {
+                  "$literal": "approved"
+                }
+              }
+            }
+          ]
         }
       ]
     },
