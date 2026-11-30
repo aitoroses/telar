@@ -81,6 +81,9 @@ export {
 export {
   PowerError,
   hostWorldPowers,
+  type WorldHttpMethod,
+  type WorldNetworkRequest,
+  type WorldNetworkResponse,
   type WorldPowers,
   type WorldProcessRequest,
   type WorldProcessResult,
@@ -119,13 +122,10 @@ export {
   type StdEvaluatorId,
 } from "./evaluator.js";
 export {
-  CaseStoryRow,
-  CasesRow,
   QueryError,
   bindQuery,
   decodeQueryRows,
   defineQuery,
-  type CasePhase,
   type NoQueryArgs,
   type Query,
   type QueryArg,
