@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { TelarScenarioV1 } from "../src/scenario.js";
 import type { TelarSpecV1 } from "../src/spec.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -53,5 +54,33 @@ export function admitWithTelar(spec: TelarSpecV1): { readonly showJson: string }
       stdio: ["ignore", "pipe", "pipe"],
     });
     return { showJson };
+  });
+}
+
+export function runScenarioWithTelar(sc: TelarScenarioV1): {
+  readonly runStdout: string;
+  readonly replayStdout: string;
+} {
+  const bin = telarBinary();
+  return withScratchDir("telar-scenario-run-", (dir) => {
+    const scenarioFile = join(dir, "case.scenario.json");
+    const trailFile = join(dir, "trail.sqlite");
+    writeFileSync(scenarioFile, JSON.stringify(sc, null, 2), "utf8");
+    execFileSync(bin, ["check", "scenario", scenarioFile], {
+      cwd: dir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const runStdout = execFileSync(bin, ["scenario", "run", "--trail", trailFile, scenarioFile], {
+      cwd: dir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const replayStdout = execFileSync(bin, ["scenario", "replay", trailFile], {
+      cwd: dir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return { runStdout, replayStdout };
   });
 }

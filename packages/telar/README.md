@@ -306,3 +306,104 @@ import {
 - **Brief + ack:** `stdBrief`, `typedRef`, `defaultMissPolicy(missedAck, chiefOfStaff)`, `missedAckProtocol({ responsible: chiefOfStaff })`.
 - **Blind reading + verdict:** `const v = verdictContract("shape-reading", ["Ready", "Reopen"], { summary: nonEmpty }); readingProtocol({ name: "reading", data, finalStates: ["ready", "reopen"], readers: [...] })`.
 - **Plan:** `planProtocol({ name: "plan", planner: lead, itemProtocol: ticket })`.
+
+## `telar/scenario` (executable scenarios on `telar/spec`, ADR 0016)
+
+One typed builder compiling to `telar.scenario/1` JSON (zero runtime deps, zero `node:*` imports). Accepts `telar/spec` handles (`Installation`, `Protocol`, `Role`, `MessageKind`, `Check`, `Contract`) or raw wire strings, checks symbolic `$alias` declarations and references at compile time (`tsrs`) and at `.build()`, and runs with unconditional trail replay through the `telar` binary.
+
+### One example per construct
+
+```ts
+import {
+  absent,
+  bindCase,
+  bindMessage,
+  bindSeatRef,
+  checkGateHappyPath,
+  contains,
+  refusalPreservesState,
+  scenario,
+  stepById,
+  stepIdOf,
+} from "telar/scenario";
+
+const sc = scenario({
+  id: "demo/release-flow",
+  title: "typed scenario with inputs, bindings, expected trail, and scoped sub-flows",
+  stories: ["story-1"],
+  spec: inst, // Installation, compiled TelarSpecV1, or relative path string
+  world: { clockStart: "2026-01-01T00:00:00Z" },
+})
+  .openUnbound(
+    { protocol: work, data: { title: 123 } },
+    { expect: { result: { ok: false, code: "INVALID_CASE_DATA" } } },
+  )
+  .open(
+    "$c1",
+    { protocol: work, data: { title: "ship" } },
+    {
+      id: "open-work",
+      note: "root case opens cleanly",
+      expect: {
+        states: { $c1: "open" },
+        phases: { $c1: "open" },
+        data: { $c1: { title: contains("shi"), error: absent } },
+      },
+    },
+  )
+  .bindSeat("$lead", { binding: "case", role: lead, case: "$c1" })
+  .roleAvailability({ role: user, available: false, reason: "offline" })
+  .answer(
+    { case: "$c1", seat: "$lead", payload: { _tag: "Ask" } },
+    {
+      bind: {
+        $child: bindCase(clarity, { parent: "$c1", index: -1 }),
+        $m1: bindMessage(askBrief, { case: "$c1" }),
+      },
+      expect: {
+        trail: {
+          scope: "step",
+          contains: [{ kind: "message-recorded", case: "$c1", message: "$m1" }],
+        },
+      },
+    },
+  )
+  .read({ seat: "$lead", message: "$m1" })
+  .clock({ advanceMs: 5000 })
+  .worldEvent({ kind: "check", check: ciGreen, args: { title: "ship" }, ok: true })
+  .withScope("review", { cases: { $c: "$child" }, seats: {} }, (sub) =>
+    sub.bindSeat("$rev", {
+      binding: "case",
+      role: reviewer,
+      case: "$c",
+      labels: { rung: "cheap" },
+    }),
+  )
+  .closeSeat("$lead")
+  .cancel({ case: "$c1", reason: "done" })
+  .build();
+```
+
+- **Templates:** `checkGateHappyPath(...)` and `refusalPreservesState(...)` produce ready-to-run `TelarScenarioV1` objects.
+- **Step lookup:** `stepIdOf(step)` and `stepById(sc, "open-work")` inspect `[id:...]` annotations; `withScope("review", ...)` prefixes local aliases (`$review_rev`) and step IDs (`review/...`).
+- **Additional inputs:** `.message(...)`, `.adopt({ spec: nextSpec, migration? })`, and `.extension({ kind: "ns.name", ... })`.
+- **Run and replay on the real `telar` binary:**
+  - `telar check scenario case.scenario.json` (validates schema, spec, and aliases)
+  - `telar scenario run --trail trail.sqlite case.scenario.json` (executes steps and unconditionally replays the persisted trail)
+  - `telar scenario replay trail.sqlite` (replays a persisted trail independently)
+
+### Porting from guild's `modules/scenarios/lib`
+
+| Old guild construct (`modules/scenarios/lib`)                   | Replacement in `telar/scenario`                                                      |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `scenario(...)` / `storyScenario({ stories, origin })`          | `scenario({ id, title, spec, stories?, config?, world? })` (one entry point)         |
+| `scenarioId("x")` / `storyId("story-1")` / `nonNegativeInt(n)`  | plain `"x"`, `"story-1"`, `n` (validated at `.build()`)                              |
+| `.open("$c1", input, expect, meta)`                             | `.open("$c1", input, { id?, note?, bind?, expect? })` (one uniform options shape)    |
+| `.clock({ advanceMs }, expect, meta)` / `.clock(..., { bind })` | `.clock({ advanceMs }, { id?, note?, bind?, expect? })`                              |
+| `bindChild("clarity", "reviewer")` / raw bind objects           | `bindCase(clarity, { parent: "$c1", forRole: reviewer, index: -1 })`                 |
+| `{ kind: "message", messageKind: "ask", case: "$c1" }`          | `bindMessage(ask, { case: "$c1" })`                                                  |
+| `{ kind: "seat", role: "lead", scope: "core" }`                 | `bindSeatRef(lead, { scope: "core" })`                                               |
+| `{ $absent: true }` / `{ $contains: "sub" }`                    | `absent` / `contains("sub")`                                                         |
+| `validateScenarioAgainstPublishedSchema` + alias validator      | `validateScenario(sc)` (called automatically by `.build()`) + `telar check scenario` |
+| `checkGateHappyPath` / `refusalPreservesState` (`templates.ts`) | `checkGateHappyPath` / `refusalPreservesState` from `telar/scenario`                 |
+| `stepIdOf` / `stepById` / `.withScope(...)`                     | `stepIdOf` / `stepById` / `.withScope(...)` from `telar/scenario`                    |
