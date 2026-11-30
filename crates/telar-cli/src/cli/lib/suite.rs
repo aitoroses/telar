@@ -1,5 +1,5 @@
 use super::configuration::{
-    admit_configuration, config_name, configured_plugins, installation_call, installation_call_with,
+    ScenarioPlugins, admit_configuration, config_name, installation_call, installation_call_with,
 };
 use super::installation::{evaluate_locked_config_in, verified_installation_in};
 use super::js_transport::JsTransport;
@@ -14,9 +14,9 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::thread;
 use telar_core::case::Refusal;
+use telar_core::seat::Principal;
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_scenario::loader::load_scenario_from_str;
-use telar_scenario::plugin::PluginSet;
 use telar_scenario::runner::{RunOptions, run_loaded_scenario_then};
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -51,7 +51,7 @@ struct TrailProof {
 pub(super) struct LoadedTests {
     pub(super) name: String,
     pub(super) tests: Vec<InstallationTest>,
-    pub(super) plugins: PluginSet,
+    pub(super) plugins: ScenarioPlugins,
     transport: JsTransport,
 }
 
@@ -146,7 +146,7 @@ pub(super) fn load_tests(dir: &Path) -> Result<LoadedTests, Refusal> {
             "return the installation's scenarios from defineInstallation's test",
         ));
     }
-    let plugins = configured_plugins(&source, module).map_err(test_refusal)?;
+    let plugins = ScenarioPlugins::from_module(&source, module).map_err(test_refusal)?;
     Ok(LoadedTests {
         name,
         tests,
@@ -163,7 +163,7 @@ fn test_refusal(message: String) -> Refusal {
     )
 }
 
-fn run_all(tests: &[InstallationTest], plugins: &PluginSet) -> Vec<TestReport> {
+fn run_all(tests: &[InstallationTest], plugins: &ScenarioPlugins) -> Vec<TestReport> {
     let workers = thread::available_parallelism()
         .map_or(1, NonZero::get)
         .clamp(1, tests.len().max(1));
@@ -199,7 +199,7 @@ fn run_all(tests: &[InstallationTest], plugins: &PluginSet) -> Vec<TestReport> {
 fn work(
     next: &AtomicUsize,
     tests: &[InstallationTest],
-    plugins: &PluginSet,
+    plugins: &ScenarioPlugins,
 ) -> Vec<(usize, TestReport)> {
     let mut done = Vec::new();
     loop {
@@ -211,7 +211,7 @@ fn work(
     }
 }
 
-fn run_test(index: usize, test: &InstallationTest, plugins: &PluginSet) -> TestReport {
+fn run_test(index: usize, test: &InstallationTest, plugins: &ScenarioPlugins) -> TestReport {
     let mut report = TestReport::default();
     let display = format!("test {index}");
     if let Err(error) = play_test(&display, test, plugins, &mut report) {
@@ -266,7 +266,7 @@ fn must_fail(
 fn play_test(
     display: &str,
     test: &InstallationTest,
-    plugins: &PluginSet,
+    plugins: &ScenarioPlugins,
     report: &mut TestReport,
 ) -> io::Result<()> {
     let mut streams = Streams {
@@ -281,9 +281,11 @@ fn play_test(
             return Ok(());
         }
     };
+    let scoped = plugins.for_scenario(&loaded);
+    let active = scoped.as_ref().unwrap_or(&plugins.default);
     let options = RunOptions::in_memory(default_validators())
         .with_evaluators(default_evaluators())
-        .with_plugins(Some(plugins));
+        .with_plugins(Some(active));
     let (outcome, selected) = run_loaded_scenario_then(&loaded, options, |store| {
         test.proofs
             .iter()
@@ -297,9 +299,15 @@ fn play_test(
 }
 
 fn select(store: &SqliteTrailStore, proof: &TrailProof) -> Selected {
-    select_with_read_model(store, &proof.sql, &proof.params, Now::LastFact)
-        .map(|rows| rows.into_iter().map(Value::Object).collect())
-        .map_err(|err| err.to_string())
+    select_with_read_model(
+        store,
+        &proof.sql,
+        &proof.params,
+        Now::LastFact,
+        &Principal::Installation,
+    )
+    .map(|rows| rows.into_iter().map(Value::Object).collect())
+    .map_err(|err| err.to_string())
 }
 
 fn prove(

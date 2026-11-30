@@ -1,4 +1,4 @@
-import type { StandardSchema } from "./runner.js";
+import type { StandardSchema } from "./standard-schema.js";
 
 export type QueryRowIssuePath = readonly (PropertyKey | { readonly key: PropertyKey })[];
 
@@ -61,7 +61,6 @@ export class QueryError extends Error {
 
 const QUERY_NAME = /^[a-z][a-z0-9-]*$/;
 const ARG_NAME = /^[a-z][a-zA-Z0-9]*$/;
-const RESERVED_STD_QUERIES = new Set(["cases", "case-story"]);
 
 interface QueryDeclaration<Row> {
   readonly name: string;
@@ -80,12 +79,6 @@ export function defineQuery(
     throw new QueryError(
       "INVALID_QUERY",
       `query name ${JSON.stringify(query.name)} must match ${String(QUERY_NAME)}`,
-    );
-  }
-  if (RESERVED_STD_QUERIES.has(query.name)) {
-    throw new QueryError(
-      "INVALID_QUERY",
-      `query name ${JSON.stringify(query.name)} is reserved for a built-in telar std query`,
     );
   }
   const args = query.args ?? {};
@@ -199,155 +192,3 @@ export function decodeQueryRows<Row>(query: Query<Row>, rows: unknown): readonly
     return result.value;
   });
 }
-
-export type CasePhase = "open" | "final-pending-effects" | "closed" | "cancelled";
-
-export interface CasesRow {
-  readonly case: string;
-  readonly protocol: string;
-  readonly state: string;
-  readonly phase: CasePhase;
-  readonly parent: string | null;
-  readonly enteredAt: number;
-  readonly timeInStateMs: number;
-  readonly waitingOn: readonly string[];
-}
-
-export interface CaseStoryRow {
-  readonly seq: number;
-  readonly id: string;
-  readonly when: number;
-  readonly kind: string;
-  readonly who: string;
-  readonly what: string;
-  readonly why: string;
-}
-
-type Rec = Readonly<Record<string, unknown>>;
-
-const CASES_COLUMNS = new Set([
-  "case",
-  "protocol",
-  "state",
-  "phase",
-  "parent",
-  "enteredAt",
-  "timeInStateMs",
-  "waitingOn",
-]);
-const STORY_COLUMNS = new Set(["seq", "id", "when", "kind", "who", "what", "why"]);
-
-function isRec(value: unknown): value is Rec {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function reqNonEmpty(row: Rec, key: string, issues: QueryRowIssue[]): string {
-  const value = row[key];
-  if (typeof value === "string" && value.length > 0) return value;
-  issues.push({ message: "expected a non-empty string", path: [key] });
-  return "";
-}
-
-function reqInt(row: Rec, key: string, min: number | undefined, issues: QueryRowIssue[]): number {
-  const value = row[key];
-  if (
-    typeof value === "number" &&
-    Number.isSafeInteger(value) &&
-    (min === undefined || value >= min)
-  ) {
-    return value;
-  }
-  const msg = min === undefined ? "expected an integer" : `expected an integer >= ${String(min)}`;
-  issues.push({ message: msg, path: [key] });
-  return 0;
-}
-
-function reqPhase(row: Rec, issues: QueryRowIssue[]): CasePhase {
-  switch (row["phase"]) {
-    case "open":
-    case "final-pending-effects":
-    case "closed":
-    case "cancelled":
-      return row["phase"];
-    default:
-      issues.push({ message: "expected a valid case phase", path: ["phase"] });
-      return "open";
-  }
-}
-
-function reqNullableNonEmpty(row: Rec, key: string, issues: QueryRowIssue[]): string | null {
-  const value = row[key];
-  if (value === null) return null;
-  if (typeof value === "string" && value.length > 0) return value;
-  issues.push({ message: "expected null or a non-empty string", path: [key] });
-  return null;
-}
-
-function reqRoleList(row: Rec, issues: QueryRowIssue[]): readonly string[] {
-  const value = row["waitingOn"];
-  if (!Array.isArray(value)) {
-    issues.push({ message: "expected an array of role names", path: ["waitingOn"] });
-    return [];
-  }
-  const out: string[] = [];
-  for (let i = 0; i < value.length; i += 1) {
-    const item: unknown = value[i];
-    if (typeof item === "string" && item.length > 0) {
-      out.push(item);
-    } else {
-      issues.push({ message: "expected a non-empty role name", path: ["waitingOn", i] });
-    }
-  }
-  return out;
-}
-
-function unknownColumnIssues(value: Rec, allowed: ReadonlySet<string>): QueryRowIssue[] {
-  return Object.keys(value)
-    .filter((key) => !allowed.has(key))
-    .map((key) => ({ message: "unexpected column", path: [key] }));
-}
-
-/** Standard Schema v1 for one row returned by `telar query cases`. */
-export const CasesRow: QueryRowSchema<CasesRow> = {
-  "~standard": {
-    version: 1,
-    vendor: "telar.std",
-    validate: (value) => {
-      if (!isRec(value)) return { issues: [{ message: "expected an object" }] };
-      const issues = unknownColumnIssues(value, CASES_COLUMNS);
-      const row: CasesRow = {
-        case: reqNonEmpty(value, "case", issues),
-        protocol: reqNonEmpty(value, "protocol", issues),
-        state: reqNonEmpty(value, "state", issues),
-        phase: reqPhase(value, issues),
-        parent: reqNullableNonEmpty(value, "parent", issues),
-        enteredAt: reqInt(value, "enteredAt", undefined, issues),
-        timeInStateMs: reqInt(value, "timeInStateMs", 0, issues),
-        waitingOn: reqRoleList(value, issues),
-      };
-      return issues.length > 0 ? { issues } : { value: row };
-    },
-  },
-};
-
-/** Standard Schema v1 for one row returned by `telar query case-story <id>`. */
-export const CaseStoryRow: QueryRowSchema<CaseStoryRow> = {
-  "~standard": {
-    version: 1,
-    vendor: "telar.std",
-    validate: (value) => {
-      if (!isRec(value)) return { issues: [{ message: "expected an object" }] };
-      const issues = unknownColumnIssues(value, STORY_COLUMNS);
-      const row: CaseStoryRow = {
-        seq: reqInt(value, "seq", 1, issues),
-        id: reqNonEmpty(value, "id", issues),
-        when: reqInt(value, "when", undefined, issues),
-        kind: reqNonEmpty(value, "kind", issues),
-        who: reqNonEmpty(value, "who", issues),
-        what: reqNonEmpty(value, "what", issues),
-        why: reqNonEmpty(value, "why", issues),
-      };
-      return issues.length > 0 ? { issues } : { value: row };
-    },
-  },
-};

@@ -1257,11 +1257,20 @@ function lowerNetworkGrant(g: NetworkGrantDecl, path: string): NetworkGrantDecl 
       }
     }
   }
+  if (g.secrets !== undefined) {
+    for (let i = 0; i < g.secrets.length; i += 1) {
+      const s = g.secrets[i];
+      if (s === undefined || s.length === 0 || s.trim() !== s) {
+        fail(`${path}.secrets[${i}]`, `invalid secret name ${JSON.stringify(s)}`);
+      }
+    }
+  }
   return {
     ...(g.scheme !== undefined ? { scheme: g.scheme } : {}),
     authority: g.authority,
     ...(g.methods !== undefined ? { methods: g.methods } : {}),
     ...(g.pathPrefixes !== undefined ? { pathPrefixes: g.pathPrefixes } : {}),
+    ...(g.secrets !== undefined ? { secrets: g.secrets } : {}),
   };
 }
 

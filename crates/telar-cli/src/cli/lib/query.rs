@@ -1,21 +1,24 @@
 use super::Streams;
-use super::configuration::{installation_call_with, refuse};
+use super::configuration::installation_call_with;
 use super::context::Context;
-use super::home::{CliEnv, InstallationHome};
+use super::home::{CliEnv, InstallationHome, TRAIL_FILE, files_for_dir};
 use super::installation::verified_installation_in;
 use super::js_transport::JsTransport;
 use super::read_model::{Now, select_with_read_model};
 use super::refusal::{cli_refusal, render_refusal};
-use super::std_queries::{QueryFailure, open_readonly_store, try_run_std_query};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
 use std::path::Path;
 use telar_core::case::Refusal;
+use telar_core::seat::{Principal, SeatId};
+use telar_powers::files::FilesError;
 use telar_powers::process::{CallDeadline, ExitCode};
-use telar_store::sqlite::SelectError;
+use telar_store::sqlite::{SelectError, SqliteTrailStore};
 
-const FIX: &str = "Run telar query <name> [<arg>...] with a std query (cases, case-story <id>) or a query the installation declares.";
+const FIX: &str = "Run telar query <name> [<arg>...] with a query the installation declares.";
+
+type QueryFailure = (&'static str, String);
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -38,14 +41,6 @@ pub(super) fn cmd_query<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    if context.seat().is_some() {
-        return refuse(
-            streams.err,
-            "QUERY_NEEDS_HOST",
-            "a query reads every case on the trail, and a seat sees only its own view",
-            "Run telar query <name> without TELAR_SEAT.",
-        );
-    }
     match run_query(name, args, (context, dir), cli_env) {
         Ok(rows) => {
             writeln!(streams.out, "{}", json!({ "query": name, "rows": rows }))?;
@@ -58,43 +53,47 @@ pub(super) fn cmd_query<O: Write, E: Write>(
     }
 }
 
-fn fix_for(code: &str) -> &'static str {
-    match code {
-        "NO_TRAIL" => "Run telar host first to create the installation trail.",
-        "INVALID_CASE" => "Pass a case id such as c-000001: telar query case-story <case-id>.",
-        "INVALID_QUERY_ARGS" => {
-            "Check the query's arguments: telar query cases or telar query case-story <case-id>."
-        }
-        _ => FIX,
-    }
+fn failure((code, message): QueryFailure) -> Refusal {
+    let fix = if code == "NO_TRAIL" {
+        "Run telar host first to create the installation trail."
+    } else {
+        FIX
+    };
+    cli_refusal(code, message, fix)
 }
 
-fn failure((code, message): QueryFailure) -> Refusal {
-    cli_refusal(code, message, fix_for(code))
+struct QueryContext {
+    home: InstallationHome,
+    principal: Principal,
+}
+
+fn query_context(context: &Context, cli_env: &CliEnv) -> Result<QueryContext, Refusal> {
+    let principal = match context.seat() {
+        None => Principal::Installation,
+        Some(address) => Principal::Seat(SeatId::new(&address.seat).map_err(|err| {
+            cli_refusal(
+                "INVALID_SEAT",
+                err.to_string(),
+                "Use the TELAR_SEAT the host gave this seat.",
+            )
+        })?),
+    };
+    Ok(QueryContext {
+        home: context.home(cli_env)?,
+        principal,
+    })
 }
 
 fn run_query(
     name: &str,
     args: &[String],
-    (context, dir): (&Context, &Path),
+    (resolved, dir): (&Context, &Path),
     cli_env: &CliEnv,
 ) -> Result<Value, Refusal> {
-    let home = context.home(cli_env)?;
-    if let Some(result) = try_run_std_query(name, args, &home) {
-        return result.map_err(failure);
-    }
-    run_declared_query(name, args, (&home, dir))
-}
-
-fn run_declared_query(
-    name: &str,
-    args: &[String],
-    (home, dir): (&InstallationHome, &Path),
-) -> Result<Value, Refusal> {
+    let context = query_context(resolved, cli_env)?;
     let failed = |message: String| failure(("QUERY_FAILED", message));
-    let Some((_, module)) =
-        verified_installation_in(dir).map_err(|r| failed(render_refusal(&r)))?
-    else {
+    let verified = verified_installation_in(dir);
+    let Some((_, module)) = verified.map_err(|r| failed(render_refusal(&r)))? else {
         return Err(failed(String::from(
             "telar.config.ts imports no installation",
         )));
@@ -114,7 +113,7 @@ fn run_declared_query(
             return Err(cli_refusal(refusal_code(&code), message, fix));
         }
     };
-    let rows = select(home, &sql, &params)?;
+    let rows = select(&context, &sql, &params)?;
     installation_call_with(
         &mut transport,
         "install:query-rows",
@@ -132,12 +131,13 @@ fn refusal_code(code: &str) -> &'static str {
 }
 
 fn select(
-    home: &InstallationHome,
+    context: &QueryContext,
     sql: &str,
     params: &Map<String, Value>,
 ) -> Result<Vec<Value>, Refusal> {
-    let (_, store) = open_readonly_store(home).map_err(failure)?;
-    let rows = select_with_read_model(&store, sql, params, Now::Live).map_err(|err| match err {
+    let store = open_readonly_store(&context.home).map_err(failure)?;
+    let rows = select_with_read_model(&store, sql, params, Now::Live, &context.principal);
+    let rows = rows.map_err(|err| match err {
         SelectError::Params(message) => cli_refusal(
             "INVALID_QUERY",
             message,
@@ -147,4 +147,25 @@ fn select(
         SelectError::Store(err) => failure(("QUERY_FAILED", err.to_string())),
     })?;
     Ok(rows.into_iter().map(Value::Object).collect())
+}
+
+fn open_readonly_store(home: &InstallationHome) -> Result<SqliteTrailStore, QueryFailure> {
+    let failed = |message: String| ("QUERY_FAILED", message);
+    let path = home.trail_path_str().map_err(failed)?;
+    let no_trail = || {
+        (
+            "NO_TRAIL",
+            format!("{path} does not exist; run telar host first"),
+        )
+    };
+    if !home.has_trail() {
+        return Err(no_trail());
+    }
+    let files = files_for_dir(&home.data_dir).map_err(failed)?;
+    let db = match files.open_existing_sqlite(TRAIL_FILE) {
+        Ok(db) => db,
+        Err(FilesError::NotFound { .. } | FilesError::InvalidRoot { .. }) => return Err(no_trail()),
+        Err(err) => return Err(failed(format!("{path}: {err}"))),
+    };
+    SqliteTrailStore::open_existing_granted(db).map_err(|e| failed(e.to_string()))
 }

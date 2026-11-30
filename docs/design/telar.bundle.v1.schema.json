@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://telar.dev/schemas/telar.bundle.v1.schema.json",
+  "title": "telar.bundle/1",
+  "description": "One installation, packed and verified by telar build: its ES module and its type declarations.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "name", "telarVersion", "module", "types"],
+  "properties": {
+    "format": {"const": "telar.bundle/1"},
+    "name": {"type": "string", "minLength": 1},
+    "telarVersion": {"type": "string", "minLength": 1},
+    "module": {"type": "string", "minLength": 1},
+    "types": {"type": "string", "minLength": 1}
+  }
+}
