@@ -51,6 +51,9 @@ function box(dir: string): Box {
   };
   const powers: WorldPowers = {
     read: fakeRead(),
+    network: () => {
+      throw new Error("unexpected network call");
+    },
     process: (req) => {
       calls.push(req);
       const cwd = req.cwd ?? "";
