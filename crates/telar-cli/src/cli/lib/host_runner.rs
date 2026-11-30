@@ -403,6 +403,13 @@ fn current_telar_bin() -> Result<String, String> {
         .ok_or_else(|| String::from("HOST_ERROR: non-UTF-8 current telar binary path"))
 }
 
+pub(super) fn legacy_seat_ref(
+    home: &InstallationHome,
+    seat: &str,
+) -> Result<Option<String>, String> {
+    Ok(read_seat_state(home, seat)?.legacy_ref)
+}
+
 fn read_seat_state(home: &InstallationHome, seat: &str) -> Result<SeatRunnerState, String> {
     let state = home.state_files()?;
     let rel = format!("seats/{seat}.json");

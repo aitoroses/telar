@@ -9,8 +9,8 @@ use super::home::{CheckErrorRecord, CliEnv, InstallationHome, check_error_key};
 use super::host_actions::execute_pending_actions;
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
-    ActiveSeatInfo, ClosedSeat, build_seat_work, end_closed_seats, observe_check_command,
-    run_seat_nudge_pass,
+    ActiveSeatInfo, ClosedSeat, build_seat_work, end_closed_seats, legacy_seat_ref,
+    observe_check_command, run_seat_nudge_pass,
 };
 use super::installation::verify_locked_imports;
 use super::observers::observe_in_installation;
@@ -506,7 +506,10 @@ fn close_ended_seats(
             .seats()
             .get(&sid)
             .map_or_default(|r| r.role().as_str().to_owned());
-        let runner_ref = recorded_ref(&opened.engine, &sid);
+        let runner_ref = match recorded_ref(&opened.engine, &sid) {
+            Some(found) => Some(found),
+            None => legacy_seat_ref(home, sid.as_str())?,
+        };
         drop(opened.engine.close_seat(&sid).map_err(|e| engine_err(&e))?);
         closed.push(ClosedSeat { role, runner_ref });
     }
