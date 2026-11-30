@@ -36,7 +36,7 @@
         "capabilities": { "type": "array", "items": { "$ref": "#/$defs/nonEmptyString" } },
         "opens": { "type": "array", "items": { "$ref": "#/$defs/openDecl" } },
         "fills": {
-          "description": "Points this plugin fills: input:<ns>.<name> for scenario inputs, hook:<ns>.<name> for the send hook and check:<ns>.<name> for computed checks.",
+          "description": "Points this plugin fills: input:<ns>.<name> for scenario inputs, hook:<ns>.<name> for the send hook, check:<ns>.<name> for computed checks, and runner:wake, runner:poll, runner:end for seat runners.",
           "type": "array",
           "items": { "$ref": "#/$defs/nonEmptyString" }
         },
