@@ -3,5 +3,6 @@ pub mod plugin;
 
 pub use self::config::{EvaluatedConfig, ModuleSource, eval_config_module};
 pub use self::plugin::{
-    DEFAULT_MAX_STACK_BYTES, DEFAULT_MEMORY_BYTES, JsError, JsPlugin, Limits, VerifiedModule,
+    DEFAULT_MAX_STACK_BYTES, DEFAULT_MEMORY_BYTES, JsError, JsHostPowers, JsPlugin,
+    JsProcessBridge, Limits, VerifiedModule,
 };

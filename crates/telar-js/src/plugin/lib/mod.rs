@@ -7,7 +7,8 @@ use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::promise::PromiseState;
 use rquickjs::{
-    CatchResultExt, CaughtError, Context, Ctx, Error, Module, Object, Persistent, Runtime, Value,
+    CatchResultExt, CaughtError, Context, Ctx, Error, Function, Module, Object, Persistent,
+    Runtime, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe};
@@ -240,11 +241,34 @@ fn load_namespace(ctx: &Ctx<'_>) -> Result<Persistent<Object<'static>>, JsError>
     Ok(Persistent::save(ctx, ns))
 }
 
+pub trait JsProcessBridge: Send + Sync {
+    fn run_process(&self, request_json: &str) -> String;
+}
+
+type SharedProcessBridge = Option<Arc<dyn JsProcessBridge>>;
+
+pub struct JsHostPowers {
+    pub allowed_capabilities: BTreeSet<String>,
+    pub process_bridge: SharedProcessBridge,
+}
+
+impl fmt::Debug for JsHostPowers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsHostPowers")
+            .field("allowed_capabilities", &self.allowed_capabilities)
+            .field("has_process_bridge", &self.process_bridge.is_some())
+            .finish()
+    }
+}
+
 pub struct JsPlugin {
     host_context: Context,
     context: Context,
     runtime: InterruptSlot,
     startup_expired: AssertUnwindSafe<StartupCheck>,
+    allowed_capabilities: BTreeSet<String>,
+    process_bridge: AssertUnwindSafe<SharedProcessBridge>,
+    process_installed: bool,
 }
 
 impl fmt::Debug for JsPlugin {
@@ -332,6 +356,20 @@ impl JsPlugin {
         limits: Limits,
         startup_expired: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Self, JsError> {
+        let host = JsHostPowers {
+            allowed_capabilities: BTreeSet::new(),
+            process_bridge: None,
+        };
+        Self::load_with_host(module, modules, host, limits, startup_expired)
+    }
+
+    pub fn load_with_host(
+        module: &VerifiedModule,
+        modules: &[ModuleSource],
+        host: JsHostPowers,
+        limits: Limits,
+        startup_expired: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self, JsError> {
         let runtime = new_runtime(limits)?;
         if !modules.is_empty() {
             let map: BTreeMap<String, String> = modules
@@ -369,19 +407,34 @@ impl JsPlugin {
             context,
             runtime: slot,
             startup_expired: AssertUnwindSafe(startup_expired),
+            allowed_capabilities: host.allowed_capabilities,
+            process_bridge: AssertUnwindSafe(host.process_bridge),
+            process_installed: false,
         })
     }
 
     pub fn declare_line(&mut self) -> Result<String, JsError> {
         let check = Arc::clone(&self.startup_expired.0);
-        with_interrupt(
+        let allowed = self.allowed_capabilities.clone();
+        let line = with_interrupt(
             &mut self.runtime,
             move || check(),
             |_| {
                 let saved = self.host_context.with(|ctx| load_namespace(&ctx))?;
-                self.context.with(|ctx| read_declare(&ctx, &saved))
+                self.context
+                    .with(|ctx| read_declare(&ctx, &saved, &allowed))
             },
-        )
+        )?;
+        let declared_caps = validate_declare_capabilities(&line, &self.allowed_capabilities)?;
+        if declared_caps.contains("process")
+            && !self.process_installed
+            && let Some(bridge) = self.process_bridge.0.as_ref().map(Arc::clone)
+        {
+            self.context
+                .with(|ctx| install_process_bridge(&ctx, bridge))?;
+            self.process_installed = true;
+        }
+        Ok(line)
     }
 
     pub fn call_line(
@@ -447,7 +500,22 @@ fn evaluate_module(
     Ok(Persistent::save(ctx, ns))
 }
 
-fn validate_declare_capabilities(json: &str) -> Result<(), JsError> {
+fn install_process_bridge(ctx: &Ctx<'_>, bridge: Arc<dyn JsProcessBridge>) -> Result<(), JsError> {
+    let func = Function::new(ctx.clone(), move |payload: String| -> String {
+        bridge.run_process(&payload)
+    })
+    .catch(ctx)
+    .map_err(map_caught)?;
+    ctx.globals()
+        .set("__telar_process", func)
+        .catch(ctx)
+        .map_err(map_caught)
+}
+
+fn validate_declare_capabilities(
+    json: &str,
+    allowed: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, JsError> {
     let parsed = parse_exact_json(json).map_err(|err| JsError::InvalidDeclare {
         message: err.to_string(),
     })?;
@@ -457,30 +525,42 @@ fn validate_declare_capabilities(json: &str) -> Result<(), JsError> {
         });
     };
     let Some(capabilities) = obj.get("capabilities") else {
-        return Ok(());
+        return Ok(BTreeSet::new());
     };
     let Some(items) = capabilities.as_array() else {
         return Err(JsError::InvalidDeclare {
-            message: String::from("declare.capabilities must be an empty array"),
+            message: String::from("declare.capabilities must be an array of strings"),
         });
     };
-    if items.is_empty() {
-        Ok(())
-    } else {
-        Err(JsError::InvalidDeclare {
-            message: String::from("declare.capabilities must be empty"),
-        })
+    let mut declared = BTreeSet::new();
+    for item in items {
+        let Some(cap) = item.as_str() else {
+            return Err(JsError::InvalidDeclare {
+                message: String::from("declare.capabilities entries must be strings"),
+            });
+        };
+        if !allowed.contains(cap) {
+            return Err(JsError::InvalidDeclare {
+                message: format!("declare.capabilities entry {cap:?} is not granted"),
+            });
+        }
+        declared.insert(cap.to_owned());
     }
+    Ok(declared)
 }
 
-fn read_declare(ctx: &Ctx<'_>, saved: &Persistent<Object<'static>>) -> Result<String, JsError> {
+fn read_declare(
+    ctx: &Ctx<'_>,
+    saved: &Persistent<Object<'static>>,
+    allowed: &BTreeSet<String>,
+) -> Result<String, JsError> {
     let ns = saved.clone().restore(ctx).catch(ctx).map_err(map_caught)?;
     let value: Value<'_> = ns.get("declare").catch(ctx).map_err(map_caught)?;
     if value.is_undefined() {
         return Err(JsError::MissingExport { name: "declare" });
     }
     let line = stringify_value(ctx, value)?;
-    validate_declare_capabilities(&line)?;
+    drop(validate_declare_capabilities(&line, allowed)?);
     Ok(line)
 }
 
