@@ -4,7 +4,7 @@ mod tests {
     use serde_json::Value;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use telar_scratch::{Scratch, scratch};
 
     struct World {
@@ -87,7 +87,7 @@ mod tests {
         }
     }
 
-    fn root_file(dir: &std::path::Path, name: &str, text: &str) -> PathBuf {
+    fn root_file(dir: &Path, name: &str, text: &str) -> PathBuf {
         let path = dir.join(name);
         fs::write(&path, text).unwrap();
         path
