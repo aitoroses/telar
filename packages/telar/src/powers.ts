@@ -11,7 +11,6 @@ export interface WorldProcessResult {
   readonly stderr: string;
 }
 
-/** The powers telar's host lends a runner or a source, under the installation's capabilities and roster grants. */
 export interface WorldPowers {
   readonly process: (req: WorldProcessRequest) => WorldProcessResult;
 }

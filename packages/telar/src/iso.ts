@@ -55,7 +55,6 @@ function pad(n: number, width = 2): string {
   return String(n).padStart(width, "0");
 }
 
-/** The canonical ISO-UTC form, with milliseconds. */
 export function formatIsoUtc(ms: number): string {
   const days = Math.floor(ms / DAY_MS);
   const [year, month, day] = civilFromDays(days);

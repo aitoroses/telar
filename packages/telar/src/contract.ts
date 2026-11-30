@@ -12,14 +12,12 @@ export interface ContractViolation {
 }
 
 export interface SourceFixture {
-  /** Options the source admits. */
   readonly options: unknown;
   /** Options the source refuses, each with the path its first issue names. */
   readonly invalidOptions?: readonly {
     readonly options: unknown;
     readonly path: readonly string[];
   }[];
-  /** The instants the host polls at, in order. */
   readonly clock: readonly string[];
   /** How many events the walk must yield, so a source that never fires cannot pass. */
   readonly events: number;

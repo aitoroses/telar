@@ -48,7 +48,6 @@ export interface SourceEventIssue {
   readonly message: string;
 }
 
-/** What `source:poll` answers: the events that decode, and one issue per event that does not. */
 export interface SourcePollReply {
   readonly events: readonly SourceEvent<Readonly<Record<string, unknown>>>[];
   readonly invalid: readonly SourceEventIssue[];

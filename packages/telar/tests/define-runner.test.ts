@@ -80,7 +80,7 @@ describe("defineRunner", () => {
         return {
           ref: ref ?? "r-1",
           state: "working",
-          labels: {
+          holder: {
             runner: "fake",
             ...(options.model !== undefined ? { model: options.model } : {}),
           },
@@ -163,7 +163,7 @@ describe("defineRunner", () => {
     expect(woke).toEqual({
       type: "answer",
       id: "4",
-      value: { ref: "r-1", state: "working", labels: { runner: "fake", model: "sonnet" } },
+      value: { ref: "r-1", state: "working", holder: { runner: "fake", model: "sonnet" } },
     });
     expect(
       acme.call({

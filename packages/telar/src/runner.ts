@@ -42,7 +42,7 @@ export interface RunnerSeatRef {
 
 export type RunnerState = "working" | "idle" | "ended";
 
-export interface RunnerLabels {
+export interface RunnerHolder {
   readonly runner?: string | undefined;
   readonly model?: string | undefined;
   readonly effort?: string | undefined;
@@ -72,7 +72,7 @@ export interface RunnerWork {
 export interface RunnerReport {
   readonly ref: string;
   readonly state: RunnerState;
-  readonly labels?: RunnerLabels;
+  readonly holder?: RunnerHolder;
   readonly work?: readonly RunnerWork[];
 }
 
