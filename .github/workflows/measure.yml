@@ -1,0 +1,145 @@
+name: measure
+on:
+  push:
+    branches: [measure/ci-split]
+permissions:
+  contents: read
+env:
+  CARGO_HOME: /home/runner/.cargo
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+jobs:
+  part:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: a-formal
+            cache: test-check
+            run: TELAR_EXPLORE_WORKERS="$(nproc)" scripts/explore-lock.sh cargo nextest run --locked -p telar-core --test formal
+          - name: a-rest-1of1
+            cache: test-check
+            run: cargo nextest run --workspace --locked -E 'not binary(formal)'
+          - name: a-rest-1of2
+            cache: test-check
+            run: cargo nextest run --workspace --locked -E 'not binary(formal)' --partition hash:1/2
+          - name: a-rest-2of2
+            cache: test-check
+            run: cargo nextest run --workspace --locked -E 'not binary(formal)' --partition hash:2/2
+          - name: a-rest-1of3
+            cache: test-check
+            run: cargo nextest run --workspace --locked -E 'not binary(formal)' --partition hash:1/3
+          - name: a-rest-2of3
+            cache: test-check
+            run: cargo nextest run --workspace --locked -E 'not binary(formal)' --partition hash:2/3
+          - name: a-rest-3of3
+            cache: test-check
+            run: cargo nextest run --workspace --locked -E 'not binary(formal)' --partition hash:3/3
+          - name: ts
+            cache: test-check
+            run: |
+              cargo build --locked -p telar-cli --bin telar
+              cargo test --doc --workspace --locked
+              pnpm --dir packages/telar test
+              TELAR="$PWD/target/debug/telar" examples/score/check.sh
+              TELAR="$PWD/target/debug/telar" scripts/outside.sh
+          - name: lint
+            cache: lint-check
+            run: just lint
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: rustup
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu
+          key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
+      - if: steps.rustup.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+          components: clippy, rustfmt
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          install_args: just node pnpm cargo-nextest ast-grep
+      - run: pnpm --dir packages/telar install --frozen-lockfile
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ matrix.cache }}
+          save-if: false
+      - name: work
+        run: ${{ matrix.run }}
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - id: rustup
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu
+          key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
+      - if: steps.rustup.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          install_args: cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-check
+          save-if: false
+      - run: cargo nextest archive --workspace --locked --archive-file tests.tar.zst && ls -la tests.tar.zst
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests
+          path: tests.tar.zst
+          compression-level: 0
+          retention-days: 1
+  b-run:
+    name: b-run-${{ matrix.k }}of${{ matrix.n }}
+    needs: archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { k: 1, n: 2 }
+          - { k: 2, n: 2 }
+          - { k: 1, n: 3 }
+          - { k: 2, n: 3 }
+          - { k: 3, n: 3 }
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - id: rustup
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu
+          key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
+      - if: steps.rustup.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+          components: clippy, rustfmt
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          install_args: just node pnpm cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-check
+          save-if: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tests
+      - run: TELAR_EXPLORE_WORKERS="$(nproc)" cargo nextest run --archive-file tests.tar.zst --workspace-remap . --partition "hash:${{ matrix.k }}/${{ matrix.n }}"
