@@ -202,7 +202,7 @@ mod tests {
                 "telar init ./installation.ts",
                 "telar check",
                 "telar host --once",
-                "telar show",
+                "telar status",
             ]
         );
         assert!(output.runs[0].1.contains("INITIALIZED telar.config.ts"));
@@ -211,7 +211,7 @@ mod tests {
                 .1
                 .contains("CHECKED my-team (1 scenarios, replay ok, cases ")
         );
-        assert_host_view(&output.runs[2].1);
+        assert_eq!(output.runs[2].1, "");
         assert_host_view(&output.runs[3].1);
         assert_relative_sdk_paths(&output.env.work_dir, &output.env.home_dir);
         assert!(
@@ -251,7 +251,8 @@ mod tests {
                 .1
                 .contains("CHECKED acme-desk (1 scenarios, replay ok, cases ")
         );
-        assert_host_view(&output.runs[2].1);
+        assert_eq!(output.runs[2].1, "");
+        assert_host_view(&output.runs[3].1);
         assert!(
             output
                 .env
@@ -390,7 +391,8 @@ mod tests {
                 "check",
                 "adopt",
                 "host",
-                "show",
+                "status",
+                "query",
                 "show",
                 "read",
                 "answer",
@@ -409,7 +411,7 @@ mod tests {
             verbs,
             vec![
                 "init", "use", "context", "check", "test", "explore", "host", "adopt", "replay",
-                "show", "read", "answer"
+                "status", "query", "show", "read", "answer"
             ]
         );
         check_verbs_against_binary(&verbs, "readme-verbs-live").unwrap();

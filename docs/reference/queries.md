@@ -3,7 +3,7 @@
 Queries read an installation's trail (`telar.trail/1`) without mutating it ([ADR 0038](../adr/0038-telar-runs-the-queries-an-installation-declares.md), [ADR 0043](../adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md)). Run any query from the team's configuration directory:
 
 ```sh
-telar show <query> [<arg>...]
+telar query <name> [<arg>...]
 ```
 
 Every query prints `{"query":"<name>","rows":[...]}` on stdout. Queries are refused when `TELAR_SEAT` is set (`QUERY_NEEDS_HOST`), because a query reads the whole trail rather than one seat's view.
@@ -14,7 +14,7 @@ Every installation gets two built-in std queries automatically, without declarin
 
 ### `cases`
 
-`telar show cases` lists every case on the trail in case-id order.
+`telar query cases` lists every case on the trail in case-id order.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -29,7 +29,7 @@ Every installation gets two built-in std queries automatically, without declarin
 
 ### `case-story <case-id>`
 
-`telar show case-story <case-id>` lists every fact recorded for one case (`facts.case_id = <case-id>`) in append order, or an empty `rows` array when the case has no facts.
+`telar query case-story <case-id>` lists every fact recorded for one case (`facts.case_id = <case-id>`) in append order, or an empty `rows` array when the case has no facts.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -75,7 +75,7 @@ const factsOf = defineQuery({
 export const demo = defineInstallation({ name: "demo", spec, queries: [factsOf] });
 ```
 
-`telar show facts-of case-opened` runs it. A wrong call is refused with the query's call shape in `fix`, `telar show facts-of <kind> (<kind>: a fact kind, such as case-opened)`, and `telar show <unknown>` lists every declared query that way.
+`telar query facts-of case-opened` runs it. A wrong call is refused with the query's call shape in `fix`, `telar query facts-of <kind> (<kind>: a fact kind, such as case-opened)`, and `telar query <unknown>` lists every declared query that way.
 
 In TypeScript, `bindQuery(query, { kind: "case-opened" })` decodes the arguments the same way and returns the SQL and its named parameters, or the issues, each with the argument's path.
 

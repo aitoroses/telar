@@ -61,14 +61,14 @@ mod tests {
         fn show_story(&self, case: &str) -> String {
             let out = self
                 .telar()
-                .args(["show", "case-story", case])
+                .args(["query", "case-story", case])
                 .assert()
                 .code(0);
             String::from_utf8(out.get_output().stdout.clone()).unwrap()
         }
 
         fn cases(&self) -> Vec<Value> {
-            let out = self.telar().args(["show", "cases"]).assert().code(0);
+            let out = self.telar().args(["query", "cases"]).assert().code(0);
             let view: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
             view["rows"].as_array().cloned().unwrap_or_default()
         }

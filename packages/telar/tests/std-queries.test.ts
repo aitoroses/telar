@@ -67,7 +67,7 @@ function parseQueryOutput(raw: string): { readonly query: string; readonly rows:
 }
 
 describe("std query row schemas", () => {
-  it("decodes telar show cases and telar show case-story output with CasesRow and CaseStoryRow", () => {
+  it("decodes telar query cases and telar query case-story output with CasesRow and CaseStoryRow", () => {
     const bin = telarBinary();
     withScratchDir("telar-std-query-rows-", (dir) => {
       writeFileSync(join(dir, "installation.mjs"), INSTALL_MJS, "utf8");
@@ -92,7 +92,7 @@ export default installation.config({
       execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });
 
       const casesObj = parseQueryOutput(
-        execFileSync(bin, ["show", "cases"], { cwd: dir, env, encoding: "utf8" }),
+        execFileSync(bin, ["query", "cases"], { cwd: dir, env, encoding: "utf8" }),
       );
       expect(casesObj.query).toBe("cases");
       const cases = decodeQueryRows(
@@ -110,7 +110,7 @@ export default installation.config({
       });
 
       const storyObj = parseQueryOutput(
-        execFileSync(bin, ["show", "case-story", "c-000001"], {
+        execFileSync(bin, ["query", "case-story", "c-000001"], {
           cwd: dir,
           env,
           encoding: "utf8",

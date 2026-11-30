@@ -217,13 +217,13 @@ mod tests {
             " as never",
         );
         let dims = || {
-            let out = w.telar().args(["show", "seat-dims"]).assert().code(0);
+            let out = w.telar().args(["query", "seat-dims"]).assert().code(0);
             serde_json::from_slice::<Value>(&out.get_output().stdout).unwrap()["rows"].clone()
         };
         let bound = || {
             let out = w
                 .telar()
-                .args(["show", "case-story", "c-000001"])
+                .args(["query", "case-story", "c-000001"])
                 .assert()
                 .code(0);
             let story: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();

@@ -1,6 +1,6 @@
 # How to declare and test a query
 
-This guide walks through declaring a named read-only query over `telar.trail/1`, proving its SQL on a trail a scenario produces with `telar test`, and running it against a live trail with `telar show <query>`. See [Queries](../reference/queries.md) and [Trail](../reference/trail.md) for the full contract.
+This guide walks through declaring a named read-only query over `telar.trail/1`, proving its SQL on a trail a scenario produces with `telar test`, and running it against a live trail with `telar query <name>`. See [Queries](../reference/queries.md) and [Trail](../reference/trail.md) for the full contract.
 
 ## 1. Define the row schema and SQL
 
@@ -54,7 +54,7 @@ export const closedOf = defineQuery({
 });
 ```
 
-`telar show closed-of request` runs it. `telar show closed-of` is refused with `INVALID_QUERY_ARGS` and the fix `Run telar show closed-of <protocol> (<protocol>: a protocol name, such as request).`
+`telar query closed-of request` runs it. `telar query closed-of` is refused with `INVALID_QUERY_ARGS` and the fix `Run telar query closed-of <protocol> (<protocol>: a protocol name, such as request).`
 
 ## 2. Register the query and prove it on a scenario trail
 
@@ -95,18 +95,18 @@ Verify the scenario and its SQL proof from the team's configuration directory:
 telar test
 ```
 
-`telar test` replays the scenario trail, runs each proof's query read-only on the resulting SQLite database as `telar show` runs it (bind the args, select, decode with `row`), and fails if the decoded rows differ. A proof's query must be listed in `queries`.
+`telar test` replays the scenario trail, runs each proof's query read-only on the resulting SQLite database as `telar query` runs it (bind the args, select, decode with `row`), and fails if the decoded rows differ. A proof's query must be listed in `queries`.
 
 To prove that a check bites, return a mutant beside it: `{ scenario, failsWith: "<text>" }`. A test with `failsWith` takes no proofs. It holds only if the scenario fails and its failure output contains the text. Name the refusal code when the failure has one, for example `[UNBOUNDED_CYCLE]`. `telar explore` skips it.
 
 Against a live trail created by `telar host`, run the declared query (or the built-in `cases` and `case-story <id>` queries) without `TELAR_SEAT`:
 
 ```sh
-telar show closed-by-protocol
+telar query closed-by-protocol
 ```
 
 ```json
 {"query":"closed-by-protocol","rows":[{"closed":1,"protocol":"request"}]}
 ```
 
-If a trail schema change or SQL typo produces a column that violates `ClosedByProtocolRow`, `telar show` fails with `QUERY_FAILED` (`ROW_DECODE_ERROR`) naming the row index and field path.
+If a trail schema change or SQL typo produces a column that violates `ClosedByProtocolRow`, `telar query` fails with `QUERY_FAILED` (`ROW_DECODE_ERROR`) naming the row index and field path.

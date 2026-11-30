@@ -137,9 +137,14 @@ mod tests {
             &h,
             &json!([{ "kind": "open", "protocol": "granted-work", "data": { "repo": "api" } }]),
         );
+        h.telar()
+            .args(["host", "--once"])
+            .assert()
+            .code(0)
+            .stdout("");
         let out = h
             .telar()
-            .args(["host", "--once"])
+            .arg("status")
             .assert()
             .code(0)
             .get_output()
@@ -190,7 +195,9 @@ mod tests {
             stderr.contains("GRANT_REFUSED"),
             "unexpected stderr: {stderr}"
         );
-        let view = parse_show(&output.stdout);
+        assert_eq!(output.stdout, b"");
+        let status = h.telar().arg("status").assert().code(0);
+        let view = parse_show(&status.get_output().stdout);
         let awaited = view["awaitedChecks"].as_array().unwrap();
         assert_eq!(
             awaited.len(),
@@ -203,7 +210,7 @@ mod tests {
 
         let show_out = h
             .telar()
-            .arg("show")
+            .arg("status")
             .assert()
             .code(0)
             .get_output()

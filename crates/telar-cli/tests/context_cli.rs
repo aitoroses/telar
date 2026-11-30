@@ -7,21 +7,6 @@ mod tests {
     use serde_json::{Value, json};
     use std::fs;
     use std::path::{Path, PathBuf};
-    use telar_scenario::fixture::installation;
-
-    const EXPLORE: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../telar-scenario/tests/fixtures/explore"
-    );
-
-    fn checkable(tag: &str) -> Home {
-        let read = |file: &str| -> Value {
-            serde_json::from_str(&fs::read_to_string(format!("{EXPLORE}/{file}")).unwrap()).unwrap()
-        };
-        let mut scenario = read("clean.scenario.json");
-        scenario["spec"] = read("clean.spec.json");
-        Home::installed(tag, "fixture", &installation(&[scenario]))
-    }
 
     fn context(cmd: &mut Command) -> Value {
         let output = cmd.arg("context").assert().success().get_output().clone();
@@ -48,7 +33,7 @@ mod tests {
 
     #[test]
     fn a_subdirectory_of_the_configuration_resolves_by_walking_up() {
-        let home = checkable("context-walk");
+        let home = Home::checkable("context-walk");
         let nested = home.config.join("src/deep");
         fs::create_dir_all(&nested).unwrap();
         let found = context(&mut in_dir(&home, &nested));
@@ -85,7 +70,7 @@ mod tests {
 
     #[test]
     fn the_active_instance_resolves_from_any_directory() {
-        let home = checkable("context-active");
+        let home = Home::checkable("context-active");
         let dir = elsewhere(&home);
         in_dir(&home, &dir)
             .args(["use", "fixture"])

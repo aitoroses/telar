@@ -155,7 +155,7 @@ export function bindQuery<A extends QueryArgs>(
 
 export function queryUsage(query: Query): string {
   const names = Object.keys(query.args);
-  const call = ["telar show", query.name, ...names.map((name) => `<${name}>`)].join(" ");
+  const call = ["telar query", query.name, ...names.map((name) => `<${name}>`)].join(" ");
   const described = Object.entries(query.args)
     .filter(([, arg]) => arg.description !== undefined)
     .map(([name, arg]) => `<${name}>: ${arg.description ?? ""}`);
@@ -307,7 +307,7 @@ function unknownColumnIssues(value: Rec, allowed: ReadonlySet<string>): QueryRow
     .map((key) => ({ message: "unexpected column", path: [key] }));
 }
 
-/** Standard Schema v1 for one row returned by `telar show cases`. */
+/** Standard Schema v1 for one row returned by `telar query cases`. */
 export const CasesRow: QueryRowSchema<CasesRow> = {
   "~standard": {
     version: 1,
@@ -330,7 +330,7 @@ export const CasesRow: QueryRowSchema<CasesRow> = {
   },
 };
 
-/** Standard Schema v1 for one row returned by `telar show case-story <id>`. */
+/** Standard Schema v1 for one row returned by `telar query case-story <id>`. */
 export const CaseStoryRow: QueryRowSchema<CaseStoryRow> = {
   "~standard": {
     version: 1,

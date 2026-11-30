@@ -42,7 +42,7 @@ export interface InstallationConfigBase<
   readonly sources?: SourcesConfig<Sources> | undefined;
 }
 
-/** Runs a declared query on the scenario's trail, as `telar show` runs it, and expects its decoded rows. */
+/** Runs a declared query on the scenario's trail, as `telar query` runs it, and expects its decoded rows. */
 export interface TrailProof<Row = unknown, A extends QueryArgs = QueryArgs> {
   readonly query: Query<Row, A>;
   readonly args?: QueryArgInput<A>;

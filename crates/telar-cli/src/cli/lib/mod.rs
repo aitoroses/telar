@@ -68,6 +68,8 @@ pub(super) fn default_evaluators() -> EvaluatorRegistry {
     registry
 }
 
+const QUERY_USAGE: &str = "usage: telar query <name> [<arg>...]";
+
 const HELP: &str = "usage: telar <verb>
 
   init <installation>   write telar.config.ts, telar.lock and tsconfig.json
@@ -76,8 +78,9 @@ const HELP: &str = "usage: telar <verb>
   check                 check telar.config.ts against its installation
   adopt                 show the installation's version change and adopt it
   host [--once]         run the installation
-  show                  the seat's debts, cases and messages, or the host view with no TELAR_SEAT
-  show <query> [args]   run a std query (cases, case-story <id>) or a query the installation declares
+  status                the host view: awaited checks, seats and unseated debts
+  query <name> [args]   run a std query (cases, case-story <id>) or a query the installation declares
+  show                  the seat's debts, cases and messages
   read <message>        print a message and record the read
   answer <case> [file]  print the draft, or check and submit the file (--dry-run only checks)
   test                  run the installation's scenarios
@@ -212,10 +215,10 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         (Some("answer"), _) => {
             parse_answer_args(args.get(1..).unwrap_or_default()).map(Command::Answer)
         }
-        (Some("show"), Some(name)) if !name.starts_with('-') => {
+        (Some("query"), Some(name)) if !name.starts_with('-') => {
             let query_args = args.get(2..).unwrap_or_default();
             if query_args.iter().any(|arg| arg.starts_with('-')) {
-                Err(String::from("usage: telar show [<query> [<arg>...]]"))
+                Err(String::from(QUERY_USAGE))
             } else {
                 Ok(Command::InConfig(ConfigVerb::Query(
                     name.to_owned(),
@@ -223,8 +226,12 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 )))
             }
         }
+        (Some("query"), _) => Err(String::from(QUERY_USAGE)),
         (Some("show"), _) => {
             parse_show_args(args.get(1..).unwrap_or_default(), Verb::Show).map(Command::Show)
+        }
+        (Some("status"), _) => {
+            parse_show_args(args.get(1..).unwrap_or_default(), Verb::Status).map(Command::Show)
         }
         (Some("read"), _) => {
             parse_show_args(args.get(1..).unwrap_or_default(), Verb::Read).map(Command::Show)

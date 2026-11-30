@@ -13,7 +13,7 @@ use telar_core::case::Refusal;
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_store::sqlite::SelectError;
 
-const FIX: &str = "Run telar show <query> [<arg>...] from the configuration directory with a std query (cases, case-story <id>) or a query the installation declares.";
+const FIX: &str = "Run telar query <name> [<arg>...] with a std query (cases, case-story <id>) or a query the installation declares.";
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -41,7 +41,7 @@ pub(super) fn cmd_query<O: Write, E: Write>(
             streams.err,
             "QUERY_NEEDS_HOST",
             "a query reads every case on the trail, and a seat sees only its own view",
-            "Run telar show <query> without TELAR_SEAT.",
+            "Run telar query <name> without TELAR_SEAT.",
         );
     }
     match run_query(name, args, context, cli_env) {
@@ -59,9 +59,9 @@ pub(super) fn cmd_query<O: Write, E: Write>(
 fn fix_for(code: &str) -> &'static str {
     match code {
         "NO_TRAIL" => "Run telar host first to create the installation trail.",
-        "INVALID_CASE" => "Pass a case id such as c-000001: telar show case-story <case-id>.",
+        "INVALID_CASE" => "Pass a case id such as c-000001: telar query case-story <case-id>.",
         "INVALID_QUERY_ARGS" => {
-            "Check the query's arguments: telar show cases or telar show case-story <case-id>."
+            "Check the query's arguments: telar query cases or telar query case-story <case-id>."
         }
         _ => FIX,
     }

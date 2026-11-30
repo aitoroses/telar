@@ -25,7 +25,7 @@ mod tests {
     }
 
     fn host_show(home: &Home) -> Value {
-        let out = home.telar().arg("show").assert().code(0);
+        let out = home.telar().arg("status").assert().code(0);
         serde_json::from_slice(&out.get_output().stdout).unwrap()
     }
 
