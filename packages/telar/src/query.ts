@@ -18,7 +18,6 @@ export interface QueryRowSchema<Row> {
   };
 }
 
-/** A value SQLite binds to a named parameter. */
 export type QueryParam = string | number | null;
 
 /** One argument: its schema decodes the string a caller gives into the value the SQL binds as `:<name>`. */
@@ -31,7 +30,6 @@ export type QueryArgs = Readonly<Record<string, QueryArg>>;
 
 export type NoQueryArgs = Readonly<Record<string, never>>;
 
-/** What a caller passes: one string per declared argument. */
 export type QueryArgInput<A extends QueryArgs> = { readonly [K in keyof A]: string };
 
 export interface Query<Row = unknown, A extends QueryArgs = QueryArgs> {
@@ -153,7 +151,6 @@ export function bindQuery<A extends QueryArgs>(
   return issues.length > 0 ? { ok: false, issues } : { ok: true, sql: query.sql, params };
 }
 
-/** How to call the query from the CLI, with each argument's description. */
 export function queryUsage(query: Query): string {
   const names = Object.keys(query.args);
   const call = ["telar show", query.name, ...names.map((name) => `<${name}>`)].join(" ");
