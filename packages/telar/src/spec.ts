@@ -66,6 +66,7 @@ export {
   type StandardValidation,
   validateStandard,
 } from "./runner.js";
+export { formatIsoUtc, parseIsoUtc, zoneOffset } from "./iso.js";
 export {
   PowerError,
   hostWorldPowers,
