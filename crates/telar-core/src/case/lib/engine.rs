@@ -16,9 +16,9 @@ use super::reducer::has_open_children;
 use super::refusal::{Refusal, error_fix};
 use super::rule_version::{Marker, RuleVersion};
 use super::{
-    AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome,
-    ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table, case_listens_for_check,
-    replay_entries, replay_from_store_with, validate_check_observation,
+    ActionOutcome, AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem,
+    CheckOutcome, PendingAction, ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table,
+    case_listens_for_check, replay_entries, replay_from_store_with, validate_check_observation,
 };
 use crate::protocol::{
     BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FactId, FieldProblems,
@@ -181,6 +181,8 @@ pub enum EngineError {
     DebtNotOpen { message: String },
     #[error("seat {seat_id} has no recorded delivery of message {message}")]
     MessageNotDelivered { seat_id: String, message: String },
+    #[error("action request {request} on case {case_id} is unknown or already completed")]
+    UnknownPendingAction { case_id: String, request: String },
 }
 
 impl EngineError {
@@ -259,6 +261,7 @@ impl EngineError {
             Self::NoDecision { .. } => "NO_DECISION",
             Self::DebtNotOpen { .. } => "DEBT_NOT_OPEN",
             Self::MessageNotDelivered { .. } => "MESSAGE_NOT_DELIVERED",
+            Self::UnknownPendingAction { .. } => "UNKNOWN_PENDING_ACTION",
         }
     }
 
@@ -301,7 +304,8 @@ impl EngineError {
             | Self::AmbiguousStep { .. }
             | Self::NoDecision { .. }
             | Self::DebtNotOpen { .. }
-            | Self::MessageNotDelivered { .. } => None,
+            | Self::MessageNotDelivered { .. }
+            | Self::UnknownPendingAction { .. } => None,
         }
     }
 
@@ -586,6 +590,52 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     #[must_use]
     pub fn case_awaited_checks(&self, case_id: &CaseId) -> Vec<AwaitedCheck> {
         self.reducer.case_awaited_checks(case_id)
+    }
+
+    #[must_use]
+    pub fn pending_actions(&self) -> Vec<PendingAction> {
+        self.reducer
+            .table()
+            .pending_actions
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn record_action_result(
+        &mut self,
+        case_id: &CaseId,
+        request: &FactId,
+        outcome: ActionOutcome,
+    ) -> Result<Vec<Entry>, EngineError> {
+        let Some(pending) = self.reducer.table().pending_actions.get(request) else {
+            return Err(EngineError::UnknownPendingAction {
+                case_id: case_id.as_str().to_owned(),
+                request: request.as_str().to_owned(),
+            });
+        };
+        if pending.case_id() != case_id {
+            return Err(EngineError::UnknownPendingAction {
+                case_id: case_id.as_str().to_owned(),
+                request: request.as_str().to_owned(),
+            });
+        }
+        let action = pending.action().clone();
+        let (ok, code, output) = match outcome {
+            ActionOutcome::Succeeded { output } => (true, None, output),
+            ActionOutcome::Failed { code, output } => (false, Some(code), output),
+        };
+        let mut staged = self.begin_batch()?;
+        let fact = Fact::ActionCompleted {
+            case_id: case_id.clone(),
+            request: request.clone(),
+            action,
+            ok,
+            code,
+            output,
+        };
+        self.stage(&mut staged, "action-completed", fact)?;
+        self.commit_batch(staged)
     }
 
     #[must_use]
@@ -1509,15 +1559,45 @@ fn pending_effect_to_fact(
         PendingEffect::OpenForMiss { .. } | PendingEffect::MissOpenRefused { .. } => {
             miss_effect_to_fact(effect, staged, cases)
         }
-        PendingEffect::EmitMessage {
-            case_id,
-            step,
-            from_role,
-            to_role,
-            message_kind,
-            payload,
-            rendered,
-        } => (
+        PendingEffect::EmitMessage { .. } | PendingEffect::CallAction { .. } => {
+            message_or_action_effect_to_fact(effect, staged, cases)
+        }
+    }
+}
+
+fn message_or_action_effect_to_fact(
+    effect: PendingEffect,
+    staged: &mut StagedBatch,
+    cases: &CasesSpec,
+) -> (&'static str, Fact) {
+    if let PendingEffect::CallAction {
+        case_id,
+        step,
+        action,
+        args,
+    } = effect
+    {
+        return (
+            "effect:call-action",
+            Fact::ActionRequested {
+                case_id,
+                step,
+                action,
+                args,
+            },
+        );
+    }
+    if let PendingEffect::EmitMessage {
+        case_id,
+        step,
+        from_role,
+        to_role,
+        message_kind,
+        payload,
+        rendered,
+    } = effect
+    {
+        return (
             "effect:emit-message",
             Fact::MessageRecorded {
                 case_id,
@@ -1528,8 +1608,9 @@ fn pending_effect_to_fact(
                 payload,
                 rendered,
             },
-        ),
+        );
     }
+    pending_effect_to_fact(effect, staged, cases)
 }
 
 fn open_child_effect_to_fact(

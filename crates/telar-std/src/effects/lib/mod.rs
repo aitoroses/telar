@@ -8,8 +8,8 @@ pub use self::git::{
 };
 pub use self::github::{
     CheckState, GithubApiTarget, GithubEffectError, MergeEvidence, MergeGate, MergeMethod,
-    MergeOutcome, MergeRequest, PullRequestInfo, github_check_runs, github_check_runs_via_gh,
-    github_get_pull, github_merge_pr, github_merge_pr_via_gh, verify_merge_gate,
+    MergeOutcome, MergeRequest, PullRequestInfo, github_check_runs, github_get_pull,
+    github_merge_pr, verify_merge_gate,
 };
 pub use self::process::{
     ProcessEffectError, ProcessEffectOutput, ProcessEffectRequest, run_process_effect,

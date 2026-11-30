@@ -1,9 +1,15 @@
 #[cfg(test)]
 mod tests {
-    use telar_core::protocol::{SpecProblemKind, StoredInstallationSpec};
+    use std::collections::BTreeMap;
+    use telar_core::case::{ActionOutcome, CasePhase, Engine, EngineError, replay_from_store};
+    use telar_core::protocol::{
+        CaseId, ExactJson, NonEmptyString, ProtocolName, SpecProblemKind, StoredInstallationSpec,
+        ValidatorRegistry,
+    };
+    use telar_core::trail::{Fact, MemoryTrailStore};
     use telar_core::world::{
-        AllowedCommand, AllowedOrigin, GrantError, GrantIssuer, HttpMethod, NetworkScheme,
-        PowerKind,
+        AllowedCommand, AllowedOrigin, GrantError, GrantIssuer, HttpMethod, ManualClock,
+        NetworkScheme, NoEvaluators, PowerKind, TimestampMs,
     };
 
     fn spec_with_grants(grants_json: &str) -> String {
@@ -169,6 +175,74 @@ mod tests {
                 .unwrap()
                 .admit()
                 .is_err()
+        );
+    }
+
+    fn open_action_engine() -> (Engine<MemoryTrailStore, ManualClock>, CaseId) {
+        let raw = r#"{"format":"telar.spec/1","name":"act","governedBy":"ops","schemas":{"d":{"kind":"struct","fields":{"branch":{"schema":{"kind":"string","nonEmpty":true}}}},"in":{"kind":"struct","fields":{"branch":{"schema":{"kind":"string","nonEmpty":true}}}},"out":{"kind":"struct","fields":{"ok":{"schema":{"kind":"boolean"}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{},"actions":{"telar.git-push":{"input":"in","output":"out"}},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"push","from":"open","to":"done","needs":[],"then":[{"kind":"call-action","action":"telar.git-push","args":{"branch":{"$field":"branch"}}}]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+        let spec = StoredInstallationSpec::from_json_str(raw)
+            .unwrap()
+            .admit()
+            .unwrap();
+        let mut engine = Engine::new(
+            spec,
+            MemoryTrailStore::new(),
+            ManualClock::new(TimestampMs::new(1000)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
+        let data = BTreeMap::from([("branch".into(), ExactJson::String("feat/a".into()))]);
+        let opened = engine
+            .open_case(&ProtocolName::new("p").unwrap(), data)
+            .unwrap();
+        (engine, opened.case_id)
+    }
+
+    #[test]
+    fn step_call_action_records_request_and_completion_on_trail() {
+        let (mut engine, case_id) = open_action_engine();
+        assert_eq!(
+            engine.snapshot(&case_id).unwrap().phase(),
+            CasePhase::Closed
+        );
+        let pending = engine.pending_actions();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].action().as_str(), "telar.git-push");
+        let req_id = pending[0].request().clone();
+        let out = ExactJson::Object(BTreeMap::from([("ok".into(), ExactJson::Bool(true))]));
+        engine
+            .record_action_result(
+                &case_id,
+                &req_id,
+                ActionOutcome::Succeeded {
+                    output: out.clone(),
+                },
+            )
+            .unwrap();
+        assert_eq!(engine.pending_actions().len(), 0);
+        let dup = engine.record_action_result(
+            &case_id,
+            &req_id,
+            ActionOutcome::Failed {
+                code: NonEmptyString::new("DUP").unwrap(),
+                output: out,
+            },
+        );
+        assert!(matches!(dup, Err(EngineError::UnknownPendingAction { .. })));
+        let replayed = replay_from_store(engine.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.pending_actions().len(), 0);
+        assert!(
+            replayed
+                .entries()
+                .iter()
+                .any(|e| matches!(e.fact(), Fact::ActionRequested { .. }))
+        );
+        assert!(
+            replayed
+                .entries()
+                .iter()
+                .any(|e| matches!(e.fact(), Fact::ActionCompleted { ok: true, .. }))
         );
     }
 }

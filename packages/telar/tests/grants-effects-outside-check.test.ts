@@ -3,12 +3,14 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { PACKAGE_ROOT, telarBinary } from "./telar-bin.js";
 
 const TSRS_BIN = join(PACKAGE_ROOT, "node_modules", ".bin", "tsrs");
+const EXPECTED_TOKEN = "secret-tok-123";
 
-interface EffectResult {
+interface CmdResult {
   readonly status: number | null;
   readonly stdout: string;
   readonly stderr: string;
@@ -18,10 +20,11 @@ function runTelar(
   bin: string,
   args: readonly string[],
   cwd: string,
+  env: NodeJS.ProcessEnv,
   input?: string,
-): Promise<EffectResult> {
+): Promise<CmdResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, [...args], { cwd });
+    const child = spawn(bin, [...args], { cwd, env });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk: Buffer) => {
@@ -55,12 +58,68 @@ function runGit(cwd: string, args: readonly string[]): string {
   }).trim();
 }
 
+interface ActionCompletedFact {
+  readonly case_id: string;
+  readonly request: string;
+  readonly action: string;
+  readonly ok: boolean;
+  readonly code?: string;
+  readonly output: unknown;
+}
+
+function parseCompletedFact(raw: unknown): ActionCompletedFact {
+  if (
+    typeof raw !== "object" ||
+    raw === null ||
+    !("case_id" in raw) ||
+    !("request" in raw) ||
+    !("action" in raw) ||
+    !("ok" in raw) ||
+    !("output" in raw) ||
+    typeof raw.case_id !== "string" ||
+    typeof raw.request !== "string" ||
+    typeof raw.action !== "string" ||
+    typeof raw.ok !== "boolean"
+  ) {
+    throw new Error("malformed action-completed payload");
+  }
+  const code = "code" in raw && typeof raw.code === "string" ? raw.code : undefined;
+  return {
+    case_id: raw.case_id,
+    request: raw.request,
+    action: raw.action,
+    ok: raw.ok,
+    ...(code !== undefined ? { code } : {}),
+    output: raw.output,
+  };
+}
+
+function readCompletedActions(trailPath: string): ActionCompletedFact[] {
+  const db = new DatabaseSync(trailPath, { readOnly: true });
+  try {
+    const rows = db
+      .prepare("SELECT payload FROM facts WHERE kind = 'action-completed' ORDER BY seq ASC")
+      .all();
+    return rows.map((row) => {
+      const payload = row["payload"];
+      if (typeof payload !== "string") {
+        throw new Error("expected string payload column");
+      }
+      const parsed: unknown = JSON.parse(payload);
+      return parseCompletedFact(parsed);
+    });
+  } finally {
+    db.close();
+  }
+}
+
 interface MockGithubState {
   checkStatus: "in_progress" | "completed";
   checkConclusion: "success" | "failure";
   prHead: string;
   mergeCalls: number;
   ungrantedHits: number;
+  authorizedRequests: number;
 }
 
 async function startMockGithubServer(state: MockGithubState): Promise<{
@@ -70,6 +129,9 @@ async function startMockGithubServer(state: MockGithubState): Promise<{
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const method = req.method ?? "GET";
     const url = req.url ?? "/";
+    if (req.headers.authorization === `Bearer ${EXPECTED_TOKEN}`) {
+      state.authorizedRequests += 1;
+    }
     let body = "";
     req.on("data", (chunk: Buffer) => {
       body += chunk.toString("utf8");
@@ -107,6 +169,11 @@ async function startMockGithubServer(state: MockGithubState): Promise<{
         return;
       }
       if (url === "/repos/org/demo/pulls/7/merge" && method === "PUT") {
+        if (req.headers.authorization !== `Bearer ${EXPECTED_TOKEN}`) {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ message: "missing bearer token" }));
+          return;
+        }
         state.mergeCalls += 1;
         const parsed: unknown = JSON.parse(body);
         const sha =
@@ -149,8 +216,8 @@ function setupConsumer(
   repoDir: string,
 ): {
   readonly consumerDir: string;
-  readonly specFile: string;
-  readonly revokedSpecFile: string;
+  readonly grantedSpec: unknown;
+  readonly revokedSpec: unknown;
 } {
   execFileSync("pnpm", ["pack", "--pack-destination", dir], {
     cwd: PACKAGE_ROOT,
@@ -207,17 +274,212 @@ function setupConsumer(
 
   writeFileSync(
     join(consumerDir, "spec.ts"),
-    `import { compile, defineClass, fields, installation, protocol, role, step, t } from "telar/spec";
+    `import {
+  action,
+  compile,
+  contract,
+  defineClass,
+  fields,
+  installation,
+  protocol,
+  role,
+  step,
+  t,
+} from "telar/spec";
 
 const lead = role("lead", { view: "all" });
 const ops = defineClass("ops", { authorized: [lead] });
-const root = protocol("work", {
+
+const actionOut = contract("action-out", { ok: t.boolean() });
+
+const runProcess = action("telar.process", {
+  input: contract("proc-in", {
+    executable: t.string({ nonEmpty: true }),
+    args: t.array(t.string()),
+  }),
+  output: actionOut,
+});
+
+const runNetwork = action("telar.network", {
+  input: contract("net-in", {
+    scheme: t.string({ nonEmpty: true }),
+    authority: t.string({ nonEmpty: true }),
+    method: t.string({ nonEmpty: true }),
+    path: t.string({ nonEmpty: true }),
+  }),
+  output: actionOut,
+});
+
+const readingPin = t.struct({
+  branch: t.string({ nonEmpty: true }),
+  head: t.string({ nonEmpty: true }),
+});
+
+const runGitPush = action("telar.git-push", {
+  input: contract("git-push-in", {
+    repoDir: t.string({ nonEmpty: true }),
+    repo: t.string({ nonEmpty: true }),
+    branch: t.string({ nonEmpty: true }),
+    force: t.boolean(),
+    openReadingHeads: t.array(readingPin),
+  }),
+  output: actionOut,
+});
+
+const runGitGrep = action("telar.git-grep-count", {
+  input: contract("git-grep-in", {
+    repoDir: t.string({ nonEmpty: true }),
+    pattern: t.string({ nonEmpty: true }),
+  }),
+  output: actionOut,
+});
+
+const runGithubMerge = action("telar.github-merge", {
+  input: contract("gh-merge-in", {
+    repo: t.string({ nonEmpty: true }),
+    pr: t.number({ integer: true, min: 1 }),
+    head: t.string({ nonEmpty: true }),
+    requiredChecks: t.array(t.string({ nonEmpty: true })),
+    requiredReadings: t.number({ integer: true, min: 0 }),
+    readingHeads: t.array(t.string({ nonEmpty: true })),
+    apiScheme: t.string({ nonEmpty: true }),
+    apiAuthority: t.string({ nonEmpty: true }),
+    secretRef: t.string({ nonEmpty: true }),
+  }),
+  output: actionOut,
+});
+
+const procData = fields({
+  executable: t.string({ nonEmpty: true }),
+  args: t.array(t.string()),
+});
+const procProto = protocol("proc", {
   states: ["open", "done"],
   start: "open",
   final: ["done"],
-  data: fields({ title: t.string({ nonEmpty: true }) }),
-  steps: [step("finish", { from: "open", to: "done" })],
+  data: procData,
+  steps: [
+    step("run", {
+      from: "open",
+      to: "done",
+      then: [runProcess({ executable: procData.executable, args: procData.args })],
+    }),
+  ],
 });
+
+const netData = fields({
+  scheme: t.string({ nonEmpty: true }),
+  authority: t.string({ nonEmpty: true }),
+  method: t.string({ nonEmpty: true }),
+  path: t.string({ nonEmpty: true }),
+});
+const netProto = protocol("net", {
+  states: ["open", "done"],
+  start: "open",
+  final: ["done"],
+  data: netData,
+  steps: [
+    step("run", {
+      from: "open",
+      to: "done",
+      then: [
+        runNetwork({
+          scheme: netData.scheme,
+          authority: netData.authority,
+          method: netData.method,
+          path: netData.path,
+        }),
+      ],
+    }),
+  ],
+});
+
+const pushData = fields({
+  repoDir: t.string({ nonEmpty: true }),
+  repo: t.string({ nonEmpty: true }),
+  branch: t.string({ nonEmpty: true }),
+  force: t.boolean(),
+  openReadingHeads: t.array(readingPin),
+});
+const pushProto = protocol("git-push", {
+  states: ["open", "done"],
+  start: "open",
+  final: ["done"],
+  data: pushData,
+  steps: [
+    step("run", {
+      from: "open",
+      to: "done",
+      then: [
+        runGitPush({
+          repoDir: pushData.repoDir,
+          repo: pushData.repo,
+          branch: pushData.branch,
+          force: pushData.force,
+          openReadingHeads: pushData.openReadingHeads,
+        }),
+      ],
+    }),
+  ],
+});
+
+const grepData = fields({
+  repoDir: t.string({ nonEmpty: true }),
+  pattern: t.string({ nonEmpty: true }),
+});
+const grepProto = protocol("git-grep", {
+  states: ["open", "done"],
+  start: "open",
+  final: ["done"],
+  data: grepData,
+  steps: [
+    step("run", {
+      from: "open",
+      to: "done",
+      then: [runGitGrep({ repoDir: grepData.repoDir, pattern: grepData.pattern })],
+    }),
+  ],
+});
+
+const mergeData = fields({
+  repo: t.string({ nonEmpty: true }),
+  pr: t.number({ integer: true, min: 1 }),
+  head: t.string({ nonEmpty: true }),
+  requiredChecks: t.array(t.string({ nonEmpty: true })),
+  requiredReadings: t.number({ integer: true, min: 0 }),
+  readingHeads: t.array(t.string({ nonEmpty: true })),
+  apiScheme: t.string({ nonEmpty: true }),
+  apiAuthority: t.string({ nonEmpty: true }),
+  secretRef: t.string({ nonEmpty: true }),
+});
+const mergeProto = protocol("gh-merge", {
+  states: ["open", "done"],
+  start: "open",
+  final: ["done"],
+  data: mergeData,
+  steps: [
+    step("run", {
+      from: "open",
+      to: "done",
+      then: [
+        runGithubMerge({
+          repo: mergeData.repo,
+          pr: mergeData.pr,
+          head: mergeData.head,
+          requiredChecks: mergeData.requiredChecks,
+          requiredReadings: mergeData.requiredReadings,
+          readingHeads: mergeData.readingHeads,
+          apiScheme: mergeData.apiScheme,
+          apiAuthority: mergeData.apiAuthority,
+          secretRef: mergeData.secretRef,
+        }),
+      ],
+    }),
+  ],
+});
+
+const allProtocols = [procProto, netProto, pushProto, grepProto, mergeProto];
+const allActions = [runProcess, runNetwork, runGitPush, runGitGrep, runGithubMerge];
 
 export const grantedSpec = compile(
   installation({
@@ -225,8 +487,9 @@ export const grantedSpec = compile(
     governedBy: ops,
     roles: [lead],
     classes: [ops],
-    root,
-    protocols: [root],
+    root: procProto,
+    protocols: allProtocols,
+    actions: allActions,
     roster: {
       seating: {},
       caps: {},
@@ -261,8 +524,9 @@ export const revokedSpec = compile(
     governedBy: ops,
     roles: [lead],
     classes: [ops],
-    root,
-    protocols: [root],
+    root: procProto,
+    protocols: allProtocols,
+    actions: allActions,
     roster: { seating: {}, caps: {}, grants: {} },
   }),
 );
@@ -296,10 +560,18 @@ export const badGit: GranteeGrantsDecl = {
     "utf8",
   );
 
-  execFileSync(TSRS_BIN, ["--noEmit", "-p", join(consumerDir, "tsconfig.json")], {
-    cwd: consumerDir,
-    stdio: "pipe",
-  });
+  try {
+    execFileSync(TSRS_BIN, ["--noEmit", "-p", join(consumerDir, "tsconfig.json")], {
+      cwd: consumerDir,
+      encoding: "utf8",
+      stdio: "pipe",
+    });
+  } catch (err: unknown) {
+    const out =
+      typeof err === "object" && err !== null && "stdout" in err ? String(err.stdout) : "";
+    const se = typeof err === "object" && err !== null && "stderr" in err ? String(err.stderr) : "";
+    throw new Error(`tsrs failed:\n${out}\n${se}`, { cause: err });
+  }
 
   const emitted = execFileSync(
     "node",
@@ -319,11 +591,27 @@ export const badGit: GranteeGrantsDecl = {
   ) {
     throw new Error("failed to emit specs");
   }
-  const specFile = join(consumerDir, "granted.spec.json");
-  const revokedSpecFile = join(consumerDir, "revoked.spec.json");
-  writeFileSync(specFile, JSON.stringify(parsed.grantedSpec, null, 2), "utf8");
-  writeFileSync(revokedSpecFile, JSON.stringify(parsed.revokedSpec, null, 2), "utf8");
-  return { consumerDir, specFile, revokedSpecFile };
+  return { consumerDir, grantedSpec: parsed.grantedSpec, revokedSpec: parsed.revokedSpec };
+}
+
+function writeInstallationModule(
+  consumerDir: string,
+  grantedSpec: unknown,
+  revokedSpec: unknown,
+): void {
+  writeFileSync(
+    join(consumerDir, "installation.js"),
+    `export const declare = { type: "declare", v: 1, name: "grants-demo", fills: [], capabilities: [] };\nexport function call(req) { return { type: "answer", id: req.id, value: { ok: true } }; }\nexport const grantedSpec = ${JSON.stringify(grantedSpec)};\nexport const revokedSpec = ${JSON.stringify(revokedSpec)};\n`,
+    "utf8",
+  );
+}
+
+function selectHostConfig(consumerDir: string, specExport: "grantedSpec" | "revokedSpec"): void {
+  writeFileSync(
+    join(consumerDir, "telar.config.ts"),
+    `import { ${specExport} as spec } from "./installation.js";\n\nexport default { name: "grants-demo", spec };\n`,
+    "utf8",
+  );
 }
 
 function setupGitRepos(dir: string): { readonly workDir: string; readonly initialHead: string } {
@@ -342,8 +630,8 @@ function setupGitRepos(dir: string): { readonly workDir: string; readonly initia
   return { workDir, initialHead };
 }
 
-describe("outside check (telar#125): scoped grants, network power, and git/GitHub/process effects", () => {
-  it("enforces grants, network scope, git ADR 0054 rules, and GitHub merge gate from a consumer without telar source", async () => {
+describe("outside check (telar#125): scoped grants, network power, and git/GitHub/process effects via host", () => {
+  it("runs step actions through telar host under roster grants, records facts on trail, and replays cleanly", async () => {
     const bin = telarBinary();
     const ghState: MockGithubState = {
       checkStatus: "in_progress",
@@ -351,222 +639,136 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
       prHead: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       mergeCalls: 0,
       ungrantedHits: 0,
+      authorizedRequests: 0,
     };
     const server = await startMockGithubServer(ghState);
     const dir = mkdtempSync(join(tmpdir(), "telar-grants-outside-"));
     try {
       const { workDir, initialHead } = setupGitRepos(dir);
-      const { consumerDir, specFile, revokedSpecFile } = setupConsumer(
+      const { consumerDir, grantedSpec, revokedSpec } = setupConsumer(
         dir,
         server.authority,
         workDir,
       );
 
-      const trailFile = join(consumerDir, "trail.sqlite");
-      const applied = await runTelar(
-        bin,
-        ["apply", "--trail", trailFile, "--spec", specFile, "-"],
-        consumerDir,
-        "[]",
-      );
-      expect(applied.status).toBe(0);
+      const xdgConfig = join(dir, "xdg-config");
+      const xdgData = join(dir, "xdg-data");
+      const xdgState = join(dir, "xdg-state");
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        XDG_CONFIG_HOME: xdgConfig,
+        XDG_DATA_HOME: xdgData,
+        XDG_STATE_HOME: xdgState,
+      };
 
-      const okProc = await runTelar(
-        bin,
-        [
-          "effect",
-          "process",
-          "--spec",
-          specFile,
-          "--grantee",
-          "telar.std",
-          "--",
-          "git",
-          "--version",
-        ],
-        consumerDir,
-      );
-      expect(okProc.status).toBe(0);
-      expect(JSON.parse(okProc.stdout)).toMatchObject({ ok: true, result: { exitCode: 0 } });
+      const effectVerb = await runTelar(bin, ["effect"], consumerDir, env);
+      expect(effectVerb.status).toBe(1);
+      expect(effectVerb.stderr).toContain("usage: telar");
 
-      const deniedProc = await runTelar(
-        bin,
-        ["effect", "process", "--spec", specFile, "--grantee", "telar.std", "--", "git", "status"],
-        consumerDir,
+      const configHome = join(xdgConfig, "telar", "grants-demo");
+      mkdirSync(configHome, { recursive: true });
+      writeFileSync(
+        join(configHome, "secrets.json"),
+        JSON.stringify({ githubToken: EXPECTED_TOKEN }),
+        "utf8",
       );
-      expect(deniedProc.status).toBe(1);
-      expect(JSON.parse(deniedProc.stderr)).toMatchObject({ ok: false, code: "GRANT_REFUSED" });
 
-      const revokedProc = await runTelar(
-        bin,
-        [
-          "effect",
-          "process",
-          "--spec",
-          revokedSpecFile,
-          "--grantee",
-          "telar.std",
-          "--",
-          "git",
-          "--version",
-        ],
-        consumerDir,
-      );
-      expect(revokedProc.status).toBe(1);
-      expect(JSON.parse(revokedProc.stderr)).toMatchObject({ ok: false, code: "GRANT_REFUSED" });
+      writeInstallationModule(consumerDir, grantedSpec, revokedSpec);
+      selectHostConfig(consumerDir, "grantedSpec");
+      const initHost = await runTelar(bin, ["host", "--once"], consumerDir, env);
+      expect(initHost.status, initHost.stderr).toBe(0);
+      const trailPath = join(xdgData, "telar", "grants-demo", "trail.sqlite");
 
-      const okNet = await runTelar(
-        bin,
-        [
-          "effect",
-          "network",
-          "--spec",
-          specFile,
-          "--grantee",
-          "telar.std",
-          "--scheme",
-          "http",
-          "--authority",
-          server.authority,
-          "--method",
-          "GET",
-          "--path",
-          "/repos/org/demo/pulls/7",
-        ],
-        consumerDir,
-      );
-      expect(okNet.status).toBe(0);
-      expect(JSON.parse(okNet.stdout)).toMatchObject({ ok: true, result: { status: 200 } });
+      const runStepAction = async (
+        protocol: string,
+        data: Record<string, unknown>,
+      ): Promise<ActionCompletedFact> => {
+        const before = readCompletedActions(trailPath).length;
+        const applied = await runTelar(
+          bin,
+          ["apply", "--trail", trailPath, "-"],
+          consumerDir,
+          env,
+          JSON.stringify([{ kind: "open", protocol, data }]),
+        );
+        expect(applied.status, applied.stderr).toBe(0);
+        const hostPass = await runTelar(bin, ["host", "--once"], consumerDir, env);
+        expect(hostPass.status, hostPass.stderr).toBe(0);
+        const after = readCompletedActions(trailPath);
+        expect(after.length).toBe(before + 1);
+        const last = after.at(-1);
+        if (last === undefined) {
+          throw new Error("missing action-completed fact");
+        }
+        return last;
+      };
 
-      const deniedNet = await runTelar(
-        bin,
-        [
-          "effect",
-          "network",
-          "--spec",
-          specFile,
-          "--grantee",
-          "telar.std",
-          "--scheme",
-          "http",
-          "--authority",
-          server.authority,
-          "--method",
-          "DELETE",
-          "--path",
-          "/repos/org/demo/pulls/7",
-        ],
-        consumerDir,
-      );
-      expect(deniedNet.status).toBe(1);
-      expect(JSON.parse(deniedNet.stderr)).toMatchObject({ ok: false, code: "GRANT_REFUSED" });
+      const okProc = await runStepAction("proc", { executable: "git", args: ["--version"] });
+      expect(okProc).toMatchObject({ ok: true, output: { exitCode: 0 } });
+
+      const deniedProc = await runStepAction("proc", { executable: "git", args: ["status"] });
+      expect(deniedProc).toMatchObject({ ok: false, code: "GRANT_REFUSED" });
+
+      selectHostConfig(consumerDir, "revokedSpec");
+      const revokedProc = await runStepAction("proc", { executable: "git", args: ["--version"] });
+      expect(revokedProc).toMatchObject({ ok: false, code: "GRANT_REFUSED" });
+      selectHostConfig(consumerDir, "grantedSpec");
+
+      const okNet = await runStepAction("net", {
+        scheme: "http",
+        authority: server.authority,
+        method: "GET",
+        path: "/repos/org/demo/pulls/7",
+      });
+      expect(okNet).toMatchObject({ ok: true, output: { status: 200 } });
+
+      const deniedNet = await runStepAction("net", {
+        scheme: "http",
+        authority: server.authority,
+        method: "DELETE",
+        path: "/repos/org/demo/pulls/7",
+      });
+      expect(deniedNet).toMatchObject({ ok: false, code: "GRANT_REFUSED" });
       expect(ghState.ungrantedHits).toBe(0);
 
-      const forcePush = await runTelar(
-        bin,
-        [
-          "effect",
-          "git",
-          "push",
-          "--spec",
-          specFile,
-          "--grantee",
-          "telar.std",
-          "--repo-dir",
-          workDir,
-          "--repo",
-          "org/demo",
-          "--branch",
-          "feat/ok",
-          "--force",
-        ],
-        consumerDir,
-      );
-      expect(forcePush.status).toBe(1);
-      expect(JSON.parse(forcePush.stderr)).toMatchObject({
-        ok: false,
-        code: "HISTORY_REWRITE_REFUSED",
+      const forcePush = await runStepAction("git-push", {
+        repoDir: workDir,
+        repo: "org/demo",
+        branch: "feat/ok",
+        force: true,
+        openReadingHeads: [],
       });
+      expect(forcePush).toMatchObject({ ok: false, code: "HISTORY_REWRITE_REFUSED" });
 
-      const ungrantedBranch = await runTelar(
-        bin,
-        [
-          "effect",
-          "git",
-          "push",
-          "--spec",
-          specFile,
-          "--grantee",
-          "telar.std",
-          "--repo-dir",
-          workDir,
-          "--repo",
-          "org/demo",
-          "--branch",
-          "main",
-        ],
-        consumerDir,
-      );
-      expect(ungrantedBranch.status).toBe(1);
-      expect(JSON.parse(ungrantedBranch.stderr)).toMatchObject({
-        ok: false,
-        code: "PUSH_NOT_GRANTED",
+      const ungrantedBranch = await runStepAction("git-push", {
+        repoDir: workDir,
+        repo: "org/demo",
+        branch: "main",
+        force: false,
+        openReadingHeads: [],
       });
+      expect(ungrantedBranch).toMatchObject({ ok: false, code: "PUSH_NOT_GRANTED" });
 
-      const pinnedPush = await runTelar(
-        bin,
-        [
-          "effect",
-          "git",
-          "push",
-          "--spec",
-          specFile,
-          "--grantee",
-          "telar.std",
-          "--repo-dir",
-          workDir,
-          "--repo",
-          "org/demo",
-          "--branch",
-          "feat/ok",
-          "--open-reading-head",
-          `feat/ok=${initialHead}`,
-        ],
-        consumerDir,
-      );
-      expect(pinnedPush.status).toBe(1);
-      expect(JSON.parse(pinnedPush.stderr)).toMatchObject({
-        ok: false,
-        code: "HEAD_PINNED_BY_READINGS",
+      const pinnedPush = await runStepAction("git-push", {
+        repoDir: workDir,
+        repo: "org/demo",
+        branch: "feat/ok",
+        force: false,
+        openReadingHeads: [{ branch: "feat/ok", head: initialHead }],
       });
+      expect(pinnedPush).toMatchObject({ ok: false, code: "HEAD_PINNED_BY_READINGS" });
 
       writeFileSync(join(workDir, "note.txt"), "rewritten\n", "utf8");
       runGit(workDir, ["add", "note.txt"]);
       runGit(workDir, ["commit", "--amend", "-m", "amended"]);
-      const nonFfPush = await runTelar(
-        bin,
-        [
-          "effect",
-          "git",
-          "push",
-          "--spec",
-          specFile,
-          "--grantee",
-          "telar.std",
-          "--repo-dir",
-          workDir,
-          "--repo",
-          "org/demo",
-          "--branch",
-          "feat/ok",
-        ],
-        consumerDir,
-      );
-      expect(nonFfPush.status).toBe(1);
-      expect(JSON.parse(nonFfPush.stderr)).toMatchObject({
-        ok: false,
-        code: "NON_FAST_FORWARD_REFUSED",
+      const nonFfPush = await runStepAction("git-push", {
+        repoDir: workDir,
+        repo: "org/demo",
+        branch: "feat/ok",
+        force: false,
+        openReadingHeads: [],
       });
+      expect(nonFfPush).toMatchObject({ ok: false, code: "NON_FAST_FORWARD_REFUSED" });
 
       runGit(workDir, ["reset", "--hard", initialHead]);
       writeFileSync(join(workDir, "note.txt"), "hello telar-marker\nline2 telar-marker\n", "utf8");
@@ -574,161 +776,73 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
       runGit(workDir, ["commit", "-m", "ff"]);
       const ffHead = runGit(workDir, ["rev-parse", "HEAD"]);
 
-      const okPush = await runTelar(
-        bin,
-        [
-          "effect",
-          "git",
-          "push",
-          "--spec",
-          specFile,
-          "--grantee",
-          "telar.std",
-          "--repo-dir",
-          workDir,
-          "--repo",
-          "org/demo",
-          "--branch",
-          "feat/ok",
-        ],
-        consumerDir,
-      );
-      expect(okPush.status).toBe(0);
-      expect(JSON.parse(okPush.stdout)).toMatchObject({ ok: true, result: { localHead: ffHead } });
-
-      const grepRes = await runTelar(
-        bin,
-        [
-          "effect",
-          "git",
-          "grep-count",
-          "--spec",
-          specFile,
-          "--grantee",
-          "telar.std",
-          "--repo-dir",
-          workDir,
-          "--pattern",
-          "telar-marker",
-        ],
-        consumerDir,
-      );
-      expect(grepRes.status).toBe(0);
-      expect(JSON.parse(grepRes.stdout)).toMatchObject({
-        ok: true,
-        result: [{ file: "note.txt", count: 2 }],
+      const okPush = await runStepAction("git-push", {
+        repoDir: workDir,
+        repo: "org/demo",
+        branch: "feat/ok",
+        force: false,
+        openReadingHeads: [],
       });
+      expect(okPush).toMatchObject({ ok: true, output: { localHead: ffHead } });
 
-      const mergePending = await runTelar(
-        bin,
-        [
-          "effect",
-          "github",
-          "merge",
-          "--spec",
-          specFile,
-          "--grantee",
-          "telar.std",
-          "--repo",
-          "org/demo",
-          "--pr",
-          "7",
-          "--head",
-          ghState.prHead,
-          "--required-check",
-          "ci/check",
-          "--required-readings",
-          "1",
-          "--reading-head",
-          ghState.prHead,
-          "--api-scheme",
-          "http",
-          "--api-authority",
-          server.authority,
-        ],
-        consumerDir,
-      );
-      expect(mergePending.status).toBe(1);
-      expect(JSON.parse(mergePending.stderr)).toMatchObject({
-        ok: false,
-        code: "MERGE_GATE_REFUSED",
+      const grepRes = await runStepAction("git-grep", {
+        repoDir: workDir,
+        pattern: "telar-marker",
       });
+      expect(grepRes).toMatchObject({ ok: true, output: [{ file: "note.txt", count: 2 }] });
+
+      const mergePending = await runStepAction("gh-merge", {
+        repo: "org/demo",
+        pr: 7,
+        head: ghState.prHead,
+        requiredChecks: ["ci/check"],
+        requiredReadings: 1,
+        readingHeads: [ghState.prHead],
+        apiScheme: "http",
+        apiAuthority: server.authority,
+        secretRef: "githubToken",
+      });
+      expect(mergePending).toMatchObject({ ok: false, code: "MERGE_GATE_REFUSED" });
       expect(ghState.mergeCalls).toBe(0);
 
       ghState.checkStatus = "completed";
       ghState.checkConclusion = "success";
 
-      const mergeStaleReading = await runTelar(
-        bin,
-        [
-          "effect",
-          "github",
-          "merge",
-          "--spec",
-          specFile,
-          "--grantee",
-          "telar.std",
-          "--repo",
-          "org/demo",
-          "--pr",
-          "7",
-          "--head",
-          ghState.prHead,
-          "--required-check",
-          "ci/check",
-          "--required-readings",
-          "1",
-          "--reading-head",
-          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "--api-scheme",
-          "http",
-          "--api-authority",
-          server.authority,
-        ],
-        consumerDir,
-      );
-      expect(mergeStaleReading.status).toBe(1);
-      expect(JSON.parse(mergeStaleReading.stderr)).toMatchObject({
-        ok: false,
-        code: "MERGE_GATE_REFUSED",
+      const mergeStaleReading = await runStepAction("gh-merge", {
+        repo: "org/demo",
+        pr: 7,
+        head: ghState.prHead,
+        requiredChecks: ["ci/check"],
+        requiredReadings: 1,
+        readingHeads: ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+        apiScheme: "http",
+        apiAuthority: server.authority,
+        secretRef: "githubToken",
       });
+      expect(mergeStaleReading).toMatchObject({ ok: false, code: "MERGE_GATE_REFUSED" });
       expect(ghState.mergeCalls).toBe(0);
 
-      const mergeGreen = await runTelar(
-        bin,
-        [
-          "effect",
-          "github",
-          "merge",
-          "--spec",
-          specFile,
-          "--grantee",
-          "telar.std",
-          "--repo",
-          "org/demo",
-          "--pr",
-          "7",
-          "--head",
-          ghState.prHead,
-          "--required-check",
-          "ci/check",
-          "--required-readings",
-          "1",
-          "--reading-head",
-          ghState.prHead,
-          "--api-scheme",
-          "http",
-          "--api-authority",
-          server.authority,
-        ],
-        consumerDir,
-      );
-      expect(mergeGreen.status).toBe(0);
-      expect(JSON.parse(mergeGreen.stdout)).toMatchObject({
+      const mergeGreen = await runStepAction("gh-merge", {
+        repo: "org/demo",
+        pr: 7,
+        head: ghState.prHead,
+        requiredChecks: ["ci/check"],
+        requiredReadings: 1,
+        readingHeads: [ghState.prHead],
+        apiScheme: "http",
+        apiAuthority: server.authority,
+        secretRef: "githubToken",
+      });
+      expect(mergeGreen).toMatchObject({
         ok: true,
-        result: { merged: true, sha: ghState.prHead },
+        output: { merged: true, sha: ghState.prHead },
       });
       expect(ghState.mergeCalls).toBe(1);
+      expect(ghState.authorizedRequests).toBeGreaterThanOrEqual(4);
+
+      const replayed = await runTelar(bin, ["scenario", "replay", trailPath], consumerDir, env);
+      expect(replayed.status, replayed.stderr).toBe(0);
+      expect(replayed.stdout).toContain("REPLAY_OK");
     } finally {
       rmSync(dir, { recursive: true, force: true });
       await server.close();

@@ -9,7 +9,7 @@ mod tests {
         GitPushRequest, GithubApiTarget, GithubEffectError, HttpExecutor, MergeGate, MergeMethod,
         MergeRequest, ProcessEffectError, ProcessEffectRequest, StdCommand, StdCommandOutput,
         StdHttpRequest, StdHttpResponse, git_grep_count, git_push, github_merge_pr,
-        github_merge_pr_via_gh, run_process_effect,
+        run_process_effect,
     };
 
     type CmdHandler = Box<dyn Fn(&StdCommand) -> Result<StdCommandOutput, EffectExecError>>;
@@ -264,34 +264,6 @@ mod tests {
         assert!(merged.merged);
         assert_eq!(merged.sha, "abc123");
         assert!(has_put(&ok_http));
-    }
-
-    #[test]
-    fn github_merge_via_gh_holds_gate_and_merges_when_green() {
-        let gate = MergeGate {
-            required_checks: vec![String::from("ci/check")],
-            required_readings: 1,
-        };
-        let req = MergeRequest {
-            repo: String::from("org/repo"),
-            pr_number: 42,
-            expected_head: String::from("abc123"),
-            method: MergeMethod::Merge,
-            reading_heads: vec![String::from("abc123")],
-        };
-        let gh_exec = StubCmd::new(|cmd| match cmd.args.get(1).map(String::as_str) {
-            Some("repos/org/repo/pulls/42") => Ok(ok_cmd(
-                r#"{"number":42,"state":"open","head":{"sha":"abc123","ref":"feat/a"}}"#,
-            )),
-            Some("repos/org/repo/commits/abc123/check-runs") => Ok(ok_cmd(
-                r#"{"check_runs":[{"name":"ci/check","status":"completed","conclusion":"success"}]}"#,
-            )),
-            Some("repos/org/repo/commits/abc123/status") => Ok(ok_cmd(r#"{"statuses":[]}"#)),
-            Some("merge") => Ok(ok_cmd("Merged pull request #42\n")),
-            _ => panic!("unexpected gh command: {cmd:?}"),
-        });
-        let gh_merged = github_merge_pr_via_gh(&gh_exec, &req, &gate).unwrap();
-        assert!(gh_merged.merged);
         assert_eq!(CheckState::Green.as_str(), "green");
     }
 }

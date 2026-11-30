@@ -1,6 +1,4 @@
-use super::{
-    CommandExecutor, EffectExecError, HttpExecutor, StdCommand, StdHttpRequest, StdHttpResponse,
-};
+use super::{EffectExecError, HttpExecutor, StdHttpRequest, StdHttpResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -262,65 +260,6 @@ pub fn github_merge_pr(
     parse_merge_outcome(&resp.body)
 }
 
-pub fn github_check_runs_via_gh(
-    exec: &dyn CommandExecutor,
-    repo: &str,
-    head_sha: &str,
-) -> Result<BTreeMap<String, CheckState>, GithubEffectError> {
-    validate_repo(repo)?;
-    validate_sha(head_sha)?;
-    let runs_out = run_gh_api(exec, &format!("repos/{repo}/commits/{head_sha}/check-runs"))?;
-    let mut checks = parse_check_runs(&runs_out)?;
-    let status_out = run_gh_api(exec, &format!("repos/{repo}/commits/{head_sha}/status"))?;
-    merge_commit_statuses(&status_out, &mut checks)?;
-    Ok(checks)
-}
-
-pub fn github_merge_pr_via_gh(
-    exec: &dyn CommandExecutor,
-    req: &MergeRequest,
-    gate: &MergeGate,
-) -> Result<MergeOutcome, GithubEffectError> {
-    validate_repo(&req.repo)?;
-    validate_sha(&req.expected_head)?;
-    let pr_raw = run_gh_api(exec, &format!("repos/{}/pulls/{}", req.repo, req.pr_number))?;
-    let pr = parse_pull_info(req.pr_number, &pr_raw)?;
-    let checks = github_check_runs_via_gh(exec, &req.repo, &req.expected_head)?;
-    let evidence = MergeEvidence {
-        repo: req.repo.clone(),
-        pr_number: req.pr_number,
-        expected_head: req.expected_head.clone(),
-        pr_head: pr.head_sha,
-        pr_state: pr.state,
-        checks,
-        reading_heads: req.reading_heads.clone(),
-    };
-    verify_merge_gate(gate, &evidence)?;
-    let method_flag = match req.method {
-        MergeMethod::Merge => "--merge",
-        MergeMethod::Squash => "--squash",
-        MergeMethod::Rebase => "--rebase",
-    };
-    let out = run_gh_cmd(
-        exec,
-        vec![
-            String::from("pr"),
-            String::from("merge"),
-            req.pr_number.to_string(),
-            String::from("--repo"),
-            req.repo.clone(),
-            String::from("--match-head-commit"),
-            req.expected_head.clone(),
-            String::from(method_flag),
-        ],
-    )?;
-    Ok(MergeOutcome {
-        merged: true,
-        sha: req.expected_head.clone(),
-        message: out.trim().to_owned(),
-    })
-}
-
 fn send_api(
     http: &dyn HttpExecutor,
     target: &GithubApiTarget,
@@ -363,30 +302,6 @@ fn send_api(
         });
     }
     Ok(resp)
-}
-
-fn run_gh_api(exec: &dyn CommandExecutor, endpoint: &str) -> Result<String, GithubEffectError> {
-    run_gh_cmd(exec, vec![String::from("api"), endpoint.to_owned()])
-}
-
-fn run_gh_cmd(exec: &dyn CommandExecutor, args: Vec<String>) -> Result<String, GithubEffectError> {
-    let cmd = StdCommand {
-        executable: String::from("gh"),
-        args,
-        cwd: None,
-        stdin: None,
-    };
-    let out = exec.run(&cmd).map_err(|err| match err {
-        EffectExecError::NotGranted { detail } => GithubEffectError::GrantRefused { detail },
-        EffectExecError::Transport { detail } => GithubEffectError::ApiError { status: 0, detail },
-    })?;
-    if out.exit_code != 0 {
-        return Err(GithubEffectError::ApiError {
-            status: 0,
-            detail: out.stderr.trim().to_owned(),
-        });
-    }
-    Ok(out.stdout)
 }
 
 #[derive(Deserialize)]

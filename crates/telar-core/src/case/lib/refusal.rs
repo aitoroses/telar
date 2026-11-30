@@ -115,7 +115,8 @@ const fn static_error_fix(err: &EngineError) -> &'static str {
         | EngineError::NoDecision { .. }
         | EngineError::InvalidAnswerShape { .. }
         | EngineError::WrongSeatLabel { .. }
-        | EngineError::UnauthorizedClass { .. } => {
+        | EngineError::UnauthorizedClass { .. }
+        | EngineError::UnknownPendingAction { .. } => {
             "inspect the error details and retry once resolved"
         }
     }

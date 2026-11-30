@@ -1,4 +1,5 @@
 mod acks;
+mod actions;
 mod codec;
 mod extension;
 mod memory;
@@ -11,6 +12,7 @@ pub use self::extension::{
 pub use crate::protocol::{Attempt, FactId};
 
 use self::acks::{parse_ack_fact, write_ack_fields};
+use self::actions::{parse_action_fact, write_action_fields};
 use self::codec::{
     encode_open_origin, parse_bound_resolution, parse_open_origin, parse_t5a_fact, write_t5a_fields,
 };
@@ -19,9 +21,9 @@ pub use self::memory::MemoryTrailStore;
 pub use self::method::CheckMethod;
 use self::method::{parse_method, write_method};
 use crate::protocol::{
-    AckDecl, BoundKey, BoundLimit, CaseId, CasesHash, CheckId, ClassName, DataMap, ExactJson,
-    JsonInteger, JsonNumber, MessageKindName, NonEmptyString, ProtocolName, RecordMode, RoleName,
-    SchemaName, StateName, StepName, sha256_hex,
+    AckDecl, ActionId, BoundKey, BoundLimit, CaseId, CasesHash, CheckId, ClassName, DataMap,
+    ExactJson, JsonInteger, JsonNumber, MessageKindName, NonEmptyString, ProtocolName, RecordMode,
+    RoleName, SchemaName, StateName, StepName, sha256_hex,
 };
 use crate::seat::{SeatBinding, SeatId, SeatLabels};
 use crate::world::{SendVerdict, TimestampMs};
@@ -620,6 +622,20 @@ pub enum Fact {
         code: NonEmptyString,
         problems: Vec<NonEmptyString>,
     },
+    ActionRequested {
+        case_id: CaseId,
+        step: StepName,
+        action: ActionId,
+        args: DataMap,
+    },
+    ActionCompleted {
+        case_id: CaseId,
+        request: FactId,
+        action: ActionId,
+        ok: bool,
+        code: Option<NonEmptyString>,
+        output: ExactJson,
+    },
 }
 
 impl Fact {
@@ -649,6 +665,8 @@ impl Fact {
             Self::MessageAcked { .. } => "message-acked",
             Self::AckMissed { .. } => "ack-missed",
             Self::AckMissOpenRefused { .. } => "ack-miss-open-refused",
+            Self::ActionRequested { .. } => "action-requested",
+            Self::ActionCompleted { .. } => "action-completed",
         }
     }
 
@@ -670,7 +688,9 @@ impl Fact {
             | Self::MessageRead { case_id, .. }
             | Self::MessageAcked { case_id, .. }
             | Self::AckMissed { case_id, .. }
-            | Self::AckMissOpenRefused { case_id, .. } => Some(case_id),
+            | Self::AckMissOpenRefused { case_id, .. }
+            | Self::ActionRequested { case_id, .. }
+            | Self::ActionCompleted { case_id, .. } => Some(case_id),
             Self::MessageDelivered(delivery) => Some(delivery.case_id()),
             Self::ChildEnded { parent_case_id, .. } => Some(parent_case_id),
             Self::SeatBound { binding, .. } => match binding {
@@ -719,6 +739,9 @@ impl Fact {
             | Self::MessageAcked { .. }
             | Self::AckMissed { .. }
             | Self::AckMissOpenRefused { .. } => write_ack_fields(self, map),
+            Self::ActionRequested { .. } | Self::ActionCompleted { .. } => {
+                write_action_fields(self, map);
+            }
             Self::SeatBound { .. }
             | Self::SeatClosed { .. }
             | Self::RoleAvailabilityChanged { .. }
@@ -1058,7 +1081,9 @@ fn parse_fact(kind: &str, payload: &ExactJson) -> Result<Fact, TrailError> {
         "case-closed" => parse_case_closed(obj),
         "case-cancelled" => parse_case_cancelled(obj),
         "extension-observed" => parse_extension_observed(obj),
-        other => parse_ack_fact(other, obj).unwrap_or_else(|| parse_t5a_fact(other, obj)),
+        other => parse_action_fact(other, obj)
+            .or_else(|| parse_ack_fact(other, obj))
+            .unwrap_or_else(|| parse_t5a_fact(other, obj)),
     }
 }
 

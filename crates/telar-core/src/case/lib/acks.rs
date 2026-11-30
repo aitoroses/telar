@@ -586,6 +586,10 @@ fn single_fact_input_method(fact: &Fact) -> Option<&'static str> {
             matches!(fact, Fact::BoundLimitReached { .. }),
             "bound-limit",
         ),
+        (
+            matches!(fact, Fact::ActionCompleted { .. }),
+            "action-completed",
+        ),
     ];
     methods
         .into_iter()

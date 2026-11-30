@@ -1,12 +1,11 @@
 mod apply;
 mod config;
 mod draft;
-mod effect;
 mod effect_adapters;
-mod effect_parse;
 mod explore;
 mod home;
 mod host;
+mod host_actions;
 mod host_runner;
 mod installation;
 mod js_transport;
@@ -19,8 +18,6 @@ use self::draft::{
     AnswerCommand, DraftArgs, DraftFileArgs, cmd_answer, cmd_check_draft, cmd_draft,
     parse_answer_args, parse_draft_args, parse_draft_file_args,
 };
-use self::effect::cmd_effect;
-use self::effect_parse::{EffectArgs, parse_effect_args};
 use self::explore::{ExploreArgs, cmd_explore, parse_explore_args};
 use self::home::CliEnv;
 use self::host::{HostMode, cmd_host, parse_host_args};
@@ -81,7 +78,6 @@ enum Command {
     Answer(AnswerCommand),
     Show(ShowArgs),
     Apply(ApplyArgs),
-    Effect(EffectArgs),
     Host(HostMode),
 }
 
@@ -124,7 +120,6 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
         Ok(Command::Answer(answer_cmd)) => cmd_answer(&answer_cmd, &cli_env, &mut streams),
         Ok(Command::Show(show_args)) => cmd_show(&show_args, &cli_env, &mut streams),
         Ok(Command::Apply(apply_args)) => cmd_apply(&apply_args, &mut streams),
-        Ok(Command::Effect(effect_args)) => cmd_effect(&effect_args, &mut streams),
         Ok(Command::Host(mode)) => cmd_host(mode, &cli_env, &mut streams),
         Err(msg) => {
             writeln!(streams.err, "error: {msg}")?;
@@ -161,9 +156,6 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         (Some("apply"), _) => {
             parse_apply_args(args.get(1..).unwrap_or_default()).map(Command::Apply)
         }
-        (Some("effect"), _) => {
-            parse_effect_args(args.get(1..).unwrap_or_default()).map(Command::Effect)
-        }
         (Some("host"), _) => parse_host_args(args.get(1..).unwrap_or_default()).map(Command::Host),
         (Some("scenario"), Some("run")) => parse_run_args(args.get(2..).unwrap_or_default()),
         (Some("scenario"), Some("replay")) => parse_replay_args(args.get(2..).unwrap_or_default()),
@@ -171,7 +163,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             parse_explore_args(args.get(2..).unwrap_or_default()).map(Command::ScenarioExplore)
         }
         _ => Err(String::from(
-            "usage: telar <--version | host [--once] | apply ... | effect ... | draft ... | check <file | scenario ...> | answer ... | show ... | read ... | scenario run ... | scenario replay <trail.sqlite> | scenario explore ...>",
+            "usage: telar <--version | host [--once] | apply ... | draft ... | check <file | scenario ...> | answer ... | show ... | read ... | scenario run ... | scenario replay <trail.sqlite> | scenario explore ...>",
         )),
     }
 }

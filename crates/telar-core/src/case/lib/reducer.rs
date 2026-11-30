@@ -7,8 +7,9 @@ use super::effects::{
 };
 use super::rule_version::{OpenRules, RuleVersion, recorded_open};
 use super::steps::{
-    NeedInputs, apply_bound_limit, apply_bound_resolved, apply_child_ended, apply_data_recorded,
-    select_message_step, step_bound_blocked, verify_child_effect_open, verify_step_effect_message,
+    NeedInputs, apply_action_completed, apply_action_requested, apply_bound_limit,
+    apply_bound_resolved, apply_child_ended, apply_data_recorded, select_message_step,
+    step_bound_blocked, verify_child_effect_open, verify_step_effect_message,
 };
 use super::{
     AnswerEvidence, BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord,
@@ -307,6 +308,8 @@ pub(super) fn apply_t5a_fact(
         Fact::BoundResolved { .. } => apply_bound_resolved(table, spec, fact),
         Fact::ChildEnded { .. } => apply_child_ended(table, spec, fact),
         Fact::CaseDataRecorded { .. } => apply_data_recorded(table, spec, fact, validators),
+        Fact::ActionRequested { .. } => apply_action_requested(table, spec, (fact, fact_id)),
+        Fact::ActionCompleted { .. } => apply_action_completed(table, spec, fact),
         Fact::CaseOpened { .. }
         | Fact::CheckObserved { .. }
         | Fact::StepTaken { .. }

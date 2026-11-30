@@ -4,6 +4,7 @@ use super::draft::{
     open_trail_from, plugin_host_from, send_gate_for_spec,
 };
 use super::home::{CliEnv, InstallationHome};
+use super::host_actions::execute_pending_actions;
 use super::host_runner::{
     ActiveSeatInfo, archive_ended_bb_threads, build_seat_work, observe_check_command,
     run_seat_nudge_pass,
@@ -154,9 +155,9 @@ fn execute_pass(
     err: &mut impl Write,
 ) -> Result<String, String> {
     let trail = home.trail_path_str()?;
-    let seats = prepare_pass_state(&trail, config, err)?;
+    let seats = prepare_pass_state(&trail, config, home, err)?;
     run_seat_nudge_pass(config, home, &seats)?;
-    let ended = close_ended_seats(&trail, config, err)?;
+    let ended = close_ended_seats(&trail, config, home, err)?;
     archive_ended_bb_threads(config, &ended)?;
     let opened = open_trail_from(
         &trail,
@@ -172,6 +173,7 @@ fn execute_pass(
 fn prepare_pass_state(
     trail: &str,
     config: &HostConfig,
+    home: &InstallationHome,
     err: &mut impl Write,
 ) -> Result<Vec<ActiveSeatInfo>, String> {
     let mut opened = open_trail_from(
@@ -182,6 +184,7 @@ fn prepare_pass_state(
     )?;
     advance_live_clock(&mut opened)?;
     observe_awaited_checks(&mut opened, config)?;
+    let _ = execute_pending_actions(&mut opened, config, home)?;
     bind_unseated_debts(&mut opened, config)?;
     let seats = collect_active_seat_info(&opened.engine);
     opened.commit()?;
@@ -349,6 +352,7 @@ fn collect_active_seat_info(engine: &TrailEngine) -> Vec<ActiveSeatInfo> {
 fn close_ended_seats(
     trail: &str,
     config: &HostConfig,
+    home: &InstallationHome,
     err: &mut impl Write,
 ) -> Result<Vec<ClosedSeat>, String> {
     let mut opened = open_trail_from(
@@ -357,6 +361,7 @@ fn close_ended_seats(
         &[],
         InstallationSource::Dir(&config.checkout_dir),
     )?;
+    let ran_actions = execute_pending_actions(&mut opened, config, home)?;
     let ended: Vec<SeatId> = ended_seat_ids(&opened.engine);
     let mut closed = Vec::with_capacity(ended.len());
     for sid in ended {
@@ -368,7 +373,7 @@ fn close_ended_seats(
         drop(opened.engine.close_seat(&sid).map_err(|e| engine_err(&e))?);
         closed.push((sid.as_str().to_owned(), role));
     }
-    if !closed.is_empty() {
+    if ran_actions || !closed.is_empty() {
         opened.commit()?;
     }
     drop(close_plugins(&opened.plugins, err));
