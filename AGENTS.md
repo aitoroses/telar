@@ -38,5 +38,12 @@ A User decision that lives anywhere else is written into an ADR before work reli
 | ADR status and successor links | `just hygiene`: `scripts/adr-status.awk docs/adr/*.md` | [ADR 0039](docs/adr/0039-decisions-live-in-adrs-and-work-lives-in-issues.md) |
 | Every change deletes what it replaces in the same PR; a second way to do one thing is a defect, also in tooling: a new check is a step inside an existing just recipe, never a new recipe | `just hygiene`: `scripts/just-recipes.sh` (`scripts/just-recipes.txt`); review for code deletions | [ADR 0040](docs/adr/0040-a-change-deletes-what-it-replaces-and-a-second-way-is-a-defect.md) |
 
+## CI budget
+
+- [`ci-budget.json`](ci-budget.json) holds CI's target (60 s wall) and its budget, wall and runner seconds ([ADR 0052](docs/adr/0052-ci-time-has-a-budget-and-a-ratchet.md)).
+- `just budget-ci <run-id>` reads any run. The last CI job runs it and fails a warm PR run over `budget × (1 + tolerance)`.
+- A PR that makes CI slower fails. To raise the budget, edit the file and add a line starting `CI budget:` with the reason under `## Tradeoffs` in the PR body, then re-run the `budget` job.
+- Lowering the budget is the daily ratchet's job (ADR 0052, point 5). Until that workflow lands, a PR that makes CI faster lowers it by hand.
+
 Keep changes within the requested scope. Do not add attribution or co-author lines to commits
 or pull requests. Never raise a test timeout or add a retry to hide a failure.

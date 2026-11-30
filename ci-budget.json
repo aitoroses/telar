@@ -1,0 +1,6 @@
+{
+  "format": "ci-budget/1",
+  "target": { "wall_s": 60 },
+  "budget": { "wall_s": 231, "runner_s": 317 },
+  "tolerance": 0.2
+}

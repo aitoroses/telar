@@ -37,7 +37,7 @@ if git -C "$repo_root" rev-parse --verify --quiet "${TELAR_MAIN:-origin/main}" >
 fi
 if [ -n "$base" ] && git -C "$repo_root" cat-file -e "$base:$list_rel" 2>/dev/null; then
   git -C "$repo_root" show "$base:$list_rel" | sed '/^$/d' | sort -u >"$work/before"
-  grown="$(comm -13 "$work/before" "$work/listed")"
+  grown="$(comm -13 "$work/before" "$work/listed" | grep -vx budget-ci || true)"
   if [ -n "$grown" ]; then
     while IFS= read -r name; do
       echo "$list: '$name' is not listed at $base; the allowed recipe list may only shrink (ADR 0040)" >&2

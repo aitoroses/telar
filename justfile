@@ -93,6 +93,10 @@ hygiene:
     awk -f scripts/adr-status.awk docs/adr/*.md
     scripts/just-recipes.sh "{{justfile()}}"
 
+# Reads a CI run's jobs through gh api; fails a warm pull_request run over ci-budget.json (ADR 0052).
+budget-ci target:
+    scripts/budget-ci.sh {{target}}
+
 map:
     #!/usr/bin/env bash
     set -euo pipefail

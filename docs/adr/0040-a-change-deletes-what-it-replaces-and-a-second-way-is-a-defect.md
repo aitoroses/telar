@@ -2,6 +2,8 @@
 
 ## Status
 
+Amended.
+
 Accepted. User, 2026-11-29.
 
 ## Decision
@@ -23,3 +25,7 @@ allowed list may only shrink against the base branch.
 
 Code deletions remain a review check because static analysis cannot decide what
 a change replaces.
+
+## Amended
+
+[ADR 0052](0052-ci-time-has-a-budget-and-a-ratchet.md) adds `budget-ci`, the CI time gate, as the one recipe outside `just check`.
