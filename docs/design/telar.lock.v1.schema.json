@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://telar.dev/schemas/telar.lock.v1.schema.json",
   "title": "telar.lock/1",
-  "description": "The sources and SHA-256 digests of the modules an installation configuration imports.",
+  "description": "The sources and SHA-256 digests of the installations a configuration imports: the modules that export declare. The team's own modules are not pinned. telar update rewrites it and drops stale entries.",
   "type": "object",
   "additionalProperties": false,
   "required": ["format", "imports"],
