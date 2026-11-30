@@ -4,7 +4,7 @@ use super::host_runner::{EndRequest, PollRequest, WakeRequest};
 use super::installation::verified_installation_in;
 use super::js_transport::{HostBridges, JsTransport, installation_capabilities, piece_namespace};
 use super::network_bridge::GrantedJsNetworkBridge;
-use super::read_bridge::GrantedReadBridge;
+use super::read_bridge::{GrantedReadBridge, View};
 use super::refusal::{cli_refusal, render_refusal};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -487,7 +487,10 @@ impl InstallationWorld {
         };
         let bridge = Arc::new(GrantedJsProcessBridge::new(config));
         let network_bridge = Arc::new(GrantedJsNetworkBridge::new(config, home.clone()));
-        let reader = Arc::new(GrantedReadBridge::new(config.spec.roster().clone()));
+        let reader = Arc::new(GrantedReadBridge::new(
+            config.spec.roster().clone(),
+            home.clone(),
+        ));
         let bridges = HostBridges {
             process: Some(dyn_process(Arc::clone(&bridge))),
             network: Some(dyn_network(Arc::clone(&network_bridge))),
@@ -510,10 +513,14 @@ impl InstallationWorld {
         let Some(reader) = &self.reader else {
             return;
         };
-        let snapshot = SeatId::new(seat)
-            .ok()
-            .map(|id| engine.read_snapshot(&Principal::Seat(id)));
-        reader.set_view(snapshot);
+        let view = SeatId::new(seat).ok().map(|id| {
+            let principal = Principal::Seat(id);
+            View {
+                snapshot: engine.read_snapshot(&principal),
+                principal,
+            }
+        });
+        reader.set_view(view);
     }
 
     fn declared_runners(&mut self) -> Vec<String> {

@@ -72,16 +72,19 @@ mod tests {
     }
 
     const INST: &str = concat!(
-        "import { answer, contract, defineClass, defineInstallation, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { answer, contract, defineClass, defineInstallation, defineQuery, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
         "const w = role(\"worker\", { view: \"lineage\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, contract(\"empty\", {}))] })] });\n",
         "const none: StandardSchema<Record<string, never>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: () => ({ value: {} }) } };\n",
+        "const row: StandardSchema<unknown> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (value) => ({ value }) } };\n",
+        "const modelCases = defineQuery({ name: \"model-cases\", sql: \"SELECT id FROM cases ORDER BY id\", row });\n",
+        "const factCases = defineQuery({ name: \"fact-cases\", sql: \"SELECT DISTINCT case_id AS id FROM facts WHERE case_id IS NOT NULL ORDER BY id\", row });\n",
         "const reader = defineRunner({ id: \"acme/runner/reader/1\", options: none,\n",
         "  wake({ seat }, p) {\n",
         "    const own = seat.binding.kind === \"case\" ? seat.binding.case_id : \"\";\n",
         "    const other = own === \"c-000001\" ? \"c-000002\" : \"c-000001\";\n",
-        "    const seen = { seat: seat.seat, own: p.read.case(own)?.state ?? null, other: p.read.case(other) ?? null, lineage: p.read.lineage(own).map((c) => c.id), seats: p.read.seats({ eligibleFor: own, role: \"worker\" }).map((s) => s.id) };\n",
+        "    const seen = { seat: seat.seat, own: p.read.case(own)?.state ?? null, other: p.read.case(other) ?? null, lineage: p.read.lineage(own).map((c) => c.id), seats: p.read.seats({ eligibleFor: own, role: \"worker\" }).map((s) => s.id), model: p.read.query(modelCases, {}), facts: p.read.query(factCases, {}) };\n",
         "    const out = p.process({ executable: \"fake-agent\", args: [\"wake\", JSON.stringify(seen), seat.seat] });\n",
         "    return JSON.parse(out.stdout);\n  },\n",
         "  poll({ ref }, p) { return JSON.parse(p.process({ executable: \"fake-agent\", args: [\"poll\", ref] }).stdout); },\n",
@@ -110,7 +113,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             first,
-            serde_json::json!({"seat": "s-000001", "own": "open", "other": null, "lineage": ["c-000001"], "seats": ["s-000001"]})
+            serde_json::json!({"seat": "s-000001", "own": "open", "other": null, "lineage": ["c-000001"], "seats": ["s-000001"], "model": [{"id": "c-000001"}], "facts": [{"id": "c-000001"}]})
         );
     }
 
