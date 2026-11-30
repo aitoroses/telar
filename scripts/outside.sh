@@ -7,6 +7,7 @@ root="$(mktemp -d)"
 trap 'rm -rf "$root"' EXIT
 mkdir "$root/bin"
 cp "$repo/target/debug/telar" "$root/bin/telar"
+echo "outside: built $("$root/bin/telar" --version)"
 
 failed=0
 fail() {
