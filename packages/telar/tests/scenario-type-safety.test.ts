@@ -297,7 +297,7 @@ describe("telar/scenario type safety and runtime validation", () => {
           .bindSeat("$o", { binding: "all", role: owner })
           .runnerReport({ seat: "$o", report: { ref: "", state: "idle" } })
           .build(),
-        expectErr: "report.ref must be a non-empty string",
+        expectErr: "steps[1].input.report.ref",
       },
       {
         name: "neg-clock",
