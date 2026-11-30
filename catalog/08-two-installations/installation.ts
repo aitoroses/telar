@@ -91,8 +91,8 @@ const desk = protocol("desk", {
 });
 
 /**
- * Gap: another installation's trail as a source. A fact from the team's trail cannot enter guild's as
- * a world source event, so a host relays every reply between the two trails by hand. When telar
+ * Gap: another installation's trail as a source. No source reads a fact from the team's trail into
+ * guild's, so a host relays every reply between the two trails by hand. When telar
  * closes the gap, this test fails as "passed": move it into the team.
  */
 function peerTrail(): InstallationTest {
@@ -137,11 +137,11 @@ function peerTrail(): InstallationTest {
     })
       .open("$req", { protocol: request, data: { topic: "proxy" } })
       .worldEvent(
-        { kind: "source", source: "team", name: "reply", payload: { topic: "proxy", text: "8443" } },
+        { kind: "source", instance: "team" },
         { expect: { states: { $req: "answered" }, phases: { $req: "closed" } } },
       )
       .build(),
-    failsWith: "[input.world-event(source)]: input kind world-event(source) is outside T5a",
+    failsWith: '[UNKNOWN_SOURCE]: config.sources names no instance "team"',
   };
 }
 

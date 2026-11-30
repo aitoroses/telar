@@ -1,5 +1,5 @@
 use super::Streams;
-use super::config::load_installation_name_from_cwd;
+use super::context::Context;
 use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, open_seat_trail, open_trail_from,
 };
@@ -15,12 +15,14 @@ use std::io::{self, Write};
 use telar_core::case::{
     BriefCaseGuide, BriefCaseSummary, BriefCondition, BriefDebt, BriefFileRef, BriefGuideSet,
     BriefParentOrder, BriefStep, BriefYou, CaseDoc, CasePhase, CaseSnapshot, DebtReason,
-    DebtSubject, Engine, OpenDebt, ReceiptKind, SeatBrief, SeatDelivery, SeatDoc, SeatMessage,
+    DebtSubject, Engine, OpenDebt, ReceiptKind, Refusal, SeatBrief, SeatDelivery, SeatDoc,
+    SeatMessage,
 };
 use telar_core::protocol::{BriefPiece, CaseId, FactId, LabelValue, data_map_to_value};
 use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase};
 use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
+use telar_std::host::SeatAddress;
 use telar_store::sqlite::SqliteTrailStore;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
@@ -28,21 +30,25 @@ type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
 pub(super) enum ShowArgs {
     Show,
     Read(FactId),
+    Status,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Verb {
     Show,
     Read,
+    Status,
 }
 
 pub(super) fn parse_show_args(rest: &[String], verb: Verb) -> Result<ShowArgs, String> {
     match (verb, rest) {
         (Verb::Show, []) => Ok(ShowArgs::Show),
+        (Verb::Status, []) => Ok(ShowArgs::Status),
         (Verb::Read, [message]) if !message.starts_with('-') => FactId::new(message)
             .map(ShowArgs::Read)
             .map_err(|e| format!("INVALID_MESSAGE: {e}")),
-        (Verb::Show, _) => Err(String::from("usage: telar show [<query> [<arg>...]]")),
+        (Verb::Show, _) => Err(String::from("usage: telar show")),
+        (Verb::Status, _) => Err(String::from("usage: telar status")),
         (Verb::Read, _) => Err(String::from("usage: telar read <message>")),
     }
 }
@@ -52,33 +58,24 @@ pub(super) fn cmd_show<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let resolved = match resolve_show_context(cli_env) {
-        Ok(r) => r,
-        Err(msg) => return fail_err(streams.err, &msg),
-    };
-    let mode = match args {
-        ShowArgs::Show => TrailMode::ReadOnly,
-        ShowArgs::Read(_) => TrailMode::ReadWrite,
-    };
-    let opened = match resolved.seat.as_ref() {
-        Some(seat) => open_seat_trail(&resolved.home, seat.as_str(), mode),
-        None => open_trail_from(&resolved.trail, mode, InstallationSource::Cwd),
-    };
-    let mut opened = match opened {
-        Ok(o) => o,
-        Err(msg) => return fail_err(streams.err, &msg),
-    };
-    let res = match (args, resolved.seat) {
-        (ShowArgs::Show, Some(seat_id)) => {
-            seat_view(&opened.engine, &seat_id).map(|v| v.to_string())
-        }
-        (ShowArgs::Show, None) => {
-            host_view_with_home(&opened.engine, Some(&resolved.home)).map(|v| v.to_string())
-        }
-        (ShowArgs::Read(message), Some(seat_id)) => record_read(&mut opened, &seat_id, message),
-        (ShowArgs::Read(_), None) => Err(String::from("INVALID_SEAT: TELAR_SEAT is not set")),
-    };
-    close_plugins(&opened.plugins, streams.err)?;
+    let res = Context::resolve(cli_env)
+        .map_err(|refusal| render_refusal(&refusal))
+        .and_then(|context| match (args, context.seat()) {
+            (ShowArgs::Status, None) => host_status(&context, cli_env, streams.err),
+            (ShowArgs::Status, Some(_)) => Err(render_refusal(&cli_refusal(
+                "STATUS_NEEDS_HOST",
+                "the host view shows every case, and a seat sees only its own view",
+                "Run telar show for this seat's view, or telar status without TELAR_SEAT.",
+            ))),
+            (ShowArgs::Show | ShowArgs::Read(_), None) => Err(render_refusal(&cli_refusal(
+                "NO_SEAT",
+                "no seat resolves from this context",
+                "Set TELAR_SEAT=<instance>/<seat>. For the host view, run telar status.",
+            ))),
+            (ShowArgs::Show | ShowArgs::Read(_), Some(address)) => {
+                seat_command(args, &context, address, cli_env, streams.err)
+            }
+        });
     match res {
         Ok(line) => {
             writeln!(streams.out, "{line}")?;
@@ -88,29 +85,46 @@ pub(super) fn cmd_show<O: Write, E: Write>(
     }
 }
 
-struct ResolvedShow {
-    trail: String,
-    seat: Option<SeatId>,
-    home: InstallationHome,
+fn host_status(
+    context: &Context,
+    cli_env: &CliEnv,
+    err: &mut impl Write,
+) -> Result<String, String> {
+    let rendered = |refusal: Refusal| render_refusal(&refusal);
+    let home = context.home(cli_env).map_err(rendered)?;
+    let dir = context.require_config_dir(cli_env).map_err(rendered)?;
+    let opened = open_trail_from(
+        &home.trail_path_str()?,
+        TrailMode::ReadOnly,
+        InstallationSource::Dir(&dir),
+    )?;
+    let view = host_view_with_home(&opened.engine, Some(&home)).map(|v| v.to_string());
+    close_plugins(&opened.plugins, err).map_err(|e| e.to_string())?;
+    view
 }
 
-fn resolve_show_context(cli_env: &CliEnv) -> Result<ResolvedShow, String> {
-    if let Some(addr) = cli_env.seat_address()? {
-        let home = InstallationHome::resolve(&addr.installation, cli_env)?;
-        let seat = SeatId::new(&addr.seat).map_err(|e| format!("INVALID_SEAT: {e}"))?;
-        return Ok(ResolvedShow {
-            trail: home.trail_path_str()?,
-            seat: Some(seat),
-            home,
-        });
-    }
-    let name = load_installation_name_from_cwd()?;
-    let home = InstallationHome::resolve(&name, cli_env)?;
-    Ok(ResolvedShow {
-        trail: home.trail_path_str()?,
-        seat: None,
-        home,
-    })
+fn seat_command(
+    args: &ShowArgs,
+    context: &Context,
+    address: &SeatAddress,
+    cli_env: &CliEnv,
+    err: &mut impl Write,
+) -> Result<String, String> {
+    let home = context.home(cli_env).map_err(|r| render_refusal(&r))?;
+    let seat_id = SeatId::new(&address.seat).map_err(|e| format!("INVALID_SEAT: {e}"))?;
+    let mode = match args {
+        ShowArgs::Read(_) => TrailMode::ReadWrite,
+        ShowArgs::Show | ShowArgs::Status => TrailMode::ReadOnly,
+    };
+    let mut opened = open_seat_trail(&home, seat_id.as_str(), mode)?;
+    let res = match args {
+        ShowArgs::Read(message) => record_read(&mut opened, &seat_id, message),
+        ShowArgs::Show | ShowArgs::Status => {
+            seat_view(&opened.engine, &seat_id).map(|v| v.to_string())
+        }
+    };
+    close_plugins(&opened.plugins, err).map_err(|e| e.to_string())?;
+    res
 }
 
 fn record_read(
@@ -556,7 +570,7 @@ fn awaited_checks_view(
         .collect())
 }
 
-pub(super) fn host_view_with_home(
+fn host_view_with_home(
     engine: &TrailEngine,
     home: Option<&InstallationHome>,
 ) -> Result<Value, String> {

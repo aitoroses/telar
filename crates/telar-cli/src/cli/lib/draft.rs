@@ -1,3 +1,4 @@
+use super::context::Context;
 use super::home::{CliEnv, InstallationHome};
 use super::plugins::{InstallationSource, load_plugins_from};
 use super::refusal::{cli_refusal, render_refusal};
@@ -22,6 +23,7 @@ use telar_powers::files::GrantedSqlite;
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginHost, StdioSendGate};
 use telar_scenario::runner::RunEvaluators;
+use telar_std::host::SeatAddress;
 use telar_store::sqlite::SqliteTrailStore;
 
 #[derive(Clone, Copy)]
@@ -341,13 +343,8 @@ pub(super) fn cmd_answer<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let addr = match cli_env.seat_address() {
-        Ok(Some(a)) => a,
-        Ok(None) => return fail_err(streams.err, "INVALID_SEAT: TELAR_SEAT is not set"),
-        Err(msg) => return fail_err(streams.err, &msg),
-    };
-    let home = match InstallationHome::resolve(&addr.installation, cli_env) {
-        Ok(h) => h,
+    let (addr, home) = match seat_home(cli_env) {
+        Ok(found) => found,
         Err(msg) => return fail_err(streams.err, &msg),
     };
     let mode = match args.mode {
@@ -380,6 +377,17 @@ pub(super) fn cmd_answer<O: Write, E: Write>(
         }
         Err(msg) => fail_err(streams.err, &msg),
     }
+}
+
+fn seat_home(cli_env: &CliEnv) -> Result<(SeatAddress, InstallationHome), String> {
+    let context = Context::resolve(cli_env).map_err(|refusal| render_refusal(&refusal))?;
+    let Some(address) = context.seat() else {
+        return Err(String::from("INVALID_SEAT: TELAR_SEAT is not set"));
+    };
+    let home = context
+        .home(cli_env)
+        .map_err(|refusal| render_refusal(&refusal))?;
+    Ok((address.clone(), home))
 }
 
 fn resolve_seat_answer_target(

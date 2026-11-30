@@ -57,9 +57,14 @@ mod tests {
         }
 
         fn host_once(&self) -> Value {
+            self.telar()
+                .args(["host", "--once"])
+                .assert()
+                .code(0)
+                .stdout("");
             let out = self
                 .telar()
-                .args(["host", "--once"])
+                .arg("status")
                 .assert()
                 .code(0)
                 .get_output()
@@ -71,7 +76,7 @@ mod tests {
         fn host_show(&self) -> Value {
             let out = self
                 .telar()
-                .arg("show")
+                .arg("status")
                 .assert()
                 .code(0)
                 .get_output()
@@ -570,10 +575,17 @@ export default {
         let bin_dir = write_claude_setup(&world);
         let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
         let host_with_path = || {
-            let out = world
+            world
                 .telar()
                 .env("PATH", &path_env)
                 .args(["host", "--once"])
+                .assert()
+                .code(0)
+                .stdout("");
+            let out = world
+                .telar()
+                .env("PATH", &path_env)
+                .arg("status")
                 .assert()
                 .code(0)
                 .get_output()
@@ -1056,18 +1068,17 @@ export default {{
 
         let fake_home = world.root.join("home");
         fs::create_dir_all(&fake_home).unwrap();
-        let host_out = assert_cmd::cargo::cargo_bin_cmd!("telar")
-            .current_dir(&world.config_dir)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &fake_home)
-            .args(["host", "--once"])
-            .assert()
-            .code(0)
-            .get_output()
-            .stdout
-            .clone();
-        let view = parse_and_validate_show(&host_out);
+        let with_home = |args: &[&str]| {
+            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            cmd.current_dir(&world.config_dir)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &fake_home)
+                .args(args);
+            cmd.assert().code(0).get_output().stdout.clone()
+        };
+        assert_eq!(with_home(&["host", "--once"]), b"");
+        let view = parse_and_validate_show(&with_home(&["status"]));
         assert_eq!(view["unseatedDebts"], json!([]));
 
         let kickoff = world.read_log();

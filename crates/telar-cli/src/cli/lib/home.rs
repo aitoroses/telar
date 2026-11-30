@@ -37,6 +37,7 @@ pub(super) struct CliEnv {
     pub xdg_state_home: Option<String>,
     pub home: Option<String>,
     pub telar_seat: Option<String>,
+    pub cwd: Option<PathBuf>,
 }
 
 impl CliEnv {
@@ -47,7 +48,17 @@ impl CliEnv {
             xdg_state_home: read_env("XDG_STATE_HOME"),
             home: read_env("HOME"),
             telar_seat: read_env(TELAR_SEAT_ENV),
+            cwd: env::current_dir().ok(),
         }
+    }
+
+    pub(super) fn telar_config_root(&self) -> Result<PathBuf, String> {
+        resolve_xdg(
+            self.xdg_config_home.as_deref(),
+            self.home.as_deref(),
+            ".config",
+        )
+        .map(|root| root.join("telar"))
     }
 
     pub(super) fn seat_address(&self) -> Result<Option<SeatAddress>, String> {
@@ -79,11 +90,6 @@ pub(super) struct InstallationHome {
 impl InstallationHome {
     pub(super) fn resolve(name: &str, cli_env: &CliEnv) -> Result<Self, String> {
         validate_installation_name(name)?;
-        let config_root = resolve_xdg(
-            cli_env.xdg_config_home.as_deref(),
-            cli_env.home.as_deref(),
-            ".config",
-        )?;
         let share_root = resolve_xdg(
             cli_env.xdg_data_home.as_deref(),
             cli_env.home.as_deref(),
@@ -96,7 +102,7 @@ impl InstallationHome {
         )?;
         Ok(Self {
             name: name.to_owned(),
-            config_dir: config_root.join("telar").join(name),
+            config_dir: cli_env.telar_config_root()?.join(name),
             share_dir: share_root.join("telar").join(name),
             state_dir: state_root.join("telar").join(name),
         })
@@ -151,10 +157,7 @@ impl InstallationHome {
 
     pub(super) fn read_config_dir(&self) -> Result<Option<PathBuf>, String> {
         let config_files = files_for_dir(&self.config_dir)?;
-        if !config_files
-            .exists("host.json")
-            .map_err(|e| format!("HOME_ERROR: {e}"))?
-        {
+        if !config_files.exists("host.json").unwrap_or(false) {
             return Ok(None);
         }
         let raw = config_files
