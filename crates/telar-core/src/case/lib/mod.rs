@@ -513,6 +513,7 @@ pub(super) struct CaseRecord {
     pub rules: OpenRules,
     pub children: BTreeSet<CaseId>,
     pub messages: Vec<RecordedMessage>,
+    pub lineage: Vec<(ProtocolName, CaseId)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -551,10 +552,10 @@ pub(super) enum HookArgs {
 }
 
 impl CaseRecord {
-    pub(super) const fn new_open(
+    pub(super) fn new_open(
         snapshot: CaseSnapshot,
         effective_bounds: BTreeMap<BoundKey, BoundLimit>,
-        rules: OpenRules,
+        (rules, lineage): (OpenRules, Vec<(ProtocolName, CaseId)>),
     ) -> Self {
         Self {
             snapshot,
@@ -567,13 +568,16 @@ impl CaseRecord {
             rules,
             children: BTreeSet::new(),
             messages: Vec::new(),
+            lineage,
         }
     }
 
     pub(super) fn seating(&self) -> SeatingCase<'_> {
         SeatingCase {
             id: &self.snapshot.id,
-            scope: self.snapshot.scope(),
+            data: &self.snapshot.data,
+            lineage: &self.lineage,
+            legacy_scope: self.snapshot.scope(),
             case_bound_roles: &self.rules.case_bound_roles,
         }
     }

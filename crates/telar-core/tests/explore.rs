@@ -15,11 +15,11 @@ mod tests {
         SendMessageRequest, replay_from_store,
     };
     use telar_core::protocol::{
-        BoundKey, CaseId, DataMap, ExactJson, FactId, InstallationSpec, MessageKindName, NeedSpec,
-        NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StoredInstallationSpec,
+        BoundKey, CaseId, DataMap, ExactJson, FactId, FieldName, InstallationSpec, MessageKindName,
+        NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StoredInstallationSpec,
         ValidatorRegistry, validate_data_map,
     };
-    use telar_core::seat::{SeatBinding, SeatId, SeatRecord, ViewKind};
+    use telar_core::seat::{SeatId, SeatKey, SeatRecord, ViewKind};
     use telar_core::trail::{
         BoundResolutionKind, Entry, Fact, MemoryTrailStore, MessageOrigin, MissActionKind,
         StoredEntry, TrailStore,
@@ -397,19 +397,32 @@ mod tests {
         .unwrap();
         let area = payload(&[("area", "alpha")]);
         let root = eng.open_case(&ProtocolName::new("conv").unwrap(), area);
-        let reader = SeatBinding::Case {
-            case_id: root.unwrap().case_id,
-        };
-        let scope = SeatBinding::Scope {
-            scope: NonEmptyString::new("alpha").unwrap(),
+        let root = root.unwrap().case_id;
+        let reader = SeatKey::Case {
+            case_id: root.clone(),
         };
         let bindings = [
-            ("cos", SeatBinding::All),
-            ("owner", SeatBinding::All),
-            ("lead", scope),
+            ("cos", SeatKey::All),
+            ("owner", SeatKey::All),
+            ("lead", field("project", "alpha")),
         ];
         let blind = (profile == Profile::Blind).then_some(("owner", reader));
-        let bound = bindings.into_iter().chain(blind);
+        let keyed = [
+            ("lead", field("project", "beta")),
+            (
+                "lead",
+                SeatKey::Ancestor {
+                    protocol: ProtocolName::new("conv").unwrap(),
+                    case_id: root,
+                },
+            ),
+        ];
+        let blind_keyed = (profile == Profile::Blind).then_some(("owner", field("area", "alpha")));
+        let bound = bindings
+            .into_iter()
+            .chain(blind)
+            .chain(keyed)
+            .chain(blind_keyed);
         let seats = bound.map(|(r, b)| eng.bind_seat(role(r), b).unwrap().seat_id);
         let seats = seats.collect();
         World {
@@ -459,7 +472,7 @@ mod tests {
                 payload: payload(&[("msg", "direct")]),
             }),
             Op::Bind => {
-                let bound = w.eng.bind_seat(role("owner"), SeatBinding::All);
+                let bound = w.eng.bind_seat(role("owner"), SeatKey::All);
                 bound.map(|seat| seat.entries)
             }
         }
@@ -584,19 +597,26 @@ mod tests {
 
     fn story(path: &[Op]) -> String {
         let mut w = build(&path[..1]);
-        let reader = if matches!(path[0], Op::Start(Profile::Blind)) {
-            ", owner@c-000001"
+        let (reader, keyed) = if matches!(path[0], Op::Start(Profile::Blind)) {
+            (", owner@c-000001", ", owner@area=alpha")
         } else {
-            ""
+            ("", "")
         };
         let mut steps = vec![format!(
-            "open conv area=alpha; seat cos, owner, lead@alpha{reader}"
+            "open conv area=alpha; seat cos, owner, lead@project=alpha{reader}, lead@project=beta, lead@conv:c-000001{keyed}"
         )];
         for op in &path[1..] {
             steps.push(describe(&w, *op));
             drop(apply(&mut w, *op));
         }
         steps.join("\n  then ")
+    }
+
+    fn field(name: &str, value: &str) -> SeatKey {
+        SeatKey::Field {
+            field: FieldName::new(name).unwrap(),
+            value: NonEmptyString::new(value).unwrap(),
+        }
     }
 
     fn violated(property: &str, detail: &str, path: &[Op]) -> ! {
@@ -1329,10 +1349,66 @@ mod tests {
         }
         for (case_id, seat_id) in acts {
             let seat = &seats[&seat_id];
-            let bound = matches!(seat.binding(), SeatBinding::Case { case_id: c } if *c == case_id);
+            let bound = matches!(seat.binding(), SeatKey::Case { case_id: c } if *c == case_id);
             if blind_for(w, &case_id, seat.role()) && !bound {
                 let d = format!("{seat_id} answers or owes on {case_id} without a case binding");
                 violated("blind case binds its seats", &d, path);
+            }
+        }
+    }
+
+    fn key_admits(w: &World, key: &SeatKey, case_id: &CaseId) -> bool {
+        let Some(snap) = w.eng.snapshot(case_id) else {
+            return false;
+        };
+        match key {
+            SeatKey::Case { case_id: c } => c == case_id,
+            SeatKey::All => true,
+            SeatKey::Field { field, value } => {
+                snap.data().get(field.as_str()).and_then(ExactJson::as_str) == Some(value.as_str())
+            }
+            SeatKey::Ancestor {
+                protocol,
+                case_id: a,
+            } => {
+                let mut cur = Some(snap);
+                while let Some(s) = cur {
+                    if s.protocol() == protocol {
+                        return s.id() == a;
+                    }
+                    cur = s.parent().and_then(|p| w.eng.snapshot(p));
+                }
+                false
+            }
+        }
+    }
+
+    fn check_keyed(w: &World, path: &[Op]) {
+        for (seat_id, seat) in w.eng.seats() {
+            if seat.as_active().is_none()
+                || !matches!(
+                    seat.binding(),
+                    SeatKey::Field { .. } | SeatKey::Ancestor { .. }
+                )
+            {
+                continue;
+            }
+            let shown = w.eng.seat_debts(seat_id);
+            for case_id in w.eng.snapshots().keys() {
+                let admits =
+                    key_admits(w, seat.binding(), case_id) && !blind_for(w, case_id, seat.role());
+                for d in w.eng.debts(case_id) {
+                    if *d.subject() != State || d.role() != seat.role() {
+                        continue;
+                    }
+                    let owes = shown.contains(&d);
+                    let payable = admits && d.seat_label().is_none_or(|l| seat.holds(l));
+                    if owes != payable {
+                        let d =
+                            format!("{seat_id} owes {owes} on {case_id}, its key admits {payable}");
+                        violated("a keyed seat owes exactly under its key", &d, path);
+                    }
+                }
             }
         }
     }
@@ -1854,6 +1930,7 @@ mod tests {
             check_open_markers(before, w, &after, path);
         }
         check_blind(before, w, &after, path);
+        check_keyed(w, path);
         check_hook_origins(w, &after, path);
         check_batch(before, &after, res, path);
         check_bound(before, w, op, res, path);

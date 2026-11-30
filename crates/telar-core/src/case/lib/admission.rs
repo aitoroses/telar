@@ -11,8 +11,7 @@ use crate::protocol::{
     CaseId, CasesSpec, DataMap, ExactJson, MessageKindName, RoleName, SeatLabel, StepName, StepSpec,
 };
 use crate::seat::{
-    EligibleSeat, SeatBinding, SeatId, SeatLabels, SeatRecord, ValidatedSeatBinding,
-    seat_eligible_for_case,
+    EligibleSeat, SeatId, SeatKey, SeatLabels, SeatRecord, ValidatedSeatKey, seat_eligible_for_case,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,10 +57,10 @@ pub(super) fn admit_unseated(
             case_id: case_id.as_str().to_owned(),
         });
     }
-    let binding = SeatBinding::Case {
+    let binding = SeatKey::Case {
         case_id: case_id.clone(),
     };
-    let validated = ValidatedSeatBinding::new(role, binding, labels, spec).map_err(|e| {
+    let validated = ValidatedSeatKey::new(role, binding, labels, spec).map_err(|e| {
         EngineError::InvalidSeatBinding {
             reason: e.to_string(),
         }

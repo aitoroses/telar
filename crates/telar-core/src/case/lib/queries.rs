@@ -8,8 +8,7 @@ use super::steps::{bound_reached_met, children_need_met, step_bound_blocked};
 use super::{CasePhase, CaseRecord, CaseTable, ExactCheckArgs, collect_resolved_checks};
 use crate::protocol::{
     AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, CheckKind, ExactJson, FactId,
-    MessageKindName, NeedSpec, NonEmptyString, ProtocolSpec, RoleName, SeatLabel, StepName,
-    StepSpec,
+    MessageKindName, NeedSpec, ProtocolSpec, RoleName, SeatLabel, StepName, StepSpec,
 };
 use crate::seat::{
     EligibleSeat, SeatId, SeatLabels, SeatRecord, SeatView, ViewCaseNode, compute_seat_view,
@@ -659,15 +658,12 @@ pub(super) fn compute_table_seat_view(
         nodes.insert(
             cid.clone(),
             ViewCaseNode {
-                id: &rec.snapshot.id,
+                seating: rec.seating(),
                 protocol: &rec.snapshot.protocol,
                 parent: rec.snapshot.parent.as_ref(),
-                scope: rec.snapshot.scope.as_ref().map(NonEmptyString::as_str),
                 is_closed: rec.snapshot.phase == CasePhase::Closed,
                 predecessor: preds.get(cid),
-                data: &rec.snapshot.data,
                 policy,
-                case_bound_roles: &rec.rules.case_bound_roles,
             },
         );
     }

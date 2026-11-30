@@ -345,10 +345,24 @@ impl StepCtx<'_> {
             "case" => self
                 .opt_case(obj, "case", path)
                 .map(|case_alias| ScenarioSeatBinding::Case { case_alias }),
-            "scope" => self
-                .opt_non_empty(obj, "scope", path)
-                .map(|scope| ScenarioSeatBinding::Scope { scope }),
             "all" => Some(ScenarioSeatBinding::All),
+            "field" => {
+                let field = self.opt_non_empty(obj, "field", path);
+                let value = self.opt_non_empty(obj, "value", path);
+                field
+                    .zip(value)
+                    .map(|(field, value)| ScenarioSeatBinding::Field { field, value })
+            }
+            "ancestor" => {
+                let protocol = self.check_proto(obj, path);
+                let case_alias = self.opt_case(obj, "case", path);
+                protocol.zip(case_alias).map(|(protocol, case_alias)| {
+                    ScenarioSeatBinding::Ancestor {
+                        protocol,
+                        case_alias,
+                    }
+                })
+            }
             _ => None,
         };
         let alias = str_opt(obj, "as").unwrap_or_default().to_owned();

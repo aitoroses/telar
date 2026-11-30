@@ -130,7 +130,9 @@
         "role": {"$ref": "#/$defs/name"},
         "binding": {"oneOf": [
           {"type": "object", "additionalProperties": false, "required": ["kind", "case_id"], "properties": {"kind": {"const": "case"}, "case_id": {"$ref": "#/$defs/case_id"}}},
-          {"type": "object", "additionalProperties": false, "required": ["kind", "scope"], "properties": {"kind": {"const": "scope"}, "scope": {"$ref": "#/$defs/text"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "field", "value"], "properties": {"kind": {"const": "field"}, "field": {"$ref": "#/$defs/text"}, "value": {"$ref": "#/$defs/text"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "protocol", "case_id"], "properties": {"kind": {"const": "ancestor"}, "protocol": {"$ref": "#/$defs/text"}, "case_id": {"$ref": "#/$defs/text"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "scope"], "description": "Written before W68 only. Read as {kind: field, field: scope, value: scope}.", "properties": {"kind": {"const": "scope"}, "scope": {"$ref": "#/$defs/text"}}},
           {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "all"}}}
         ]},
         "labels": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/name"}, "additionalProperties": {"$ref": "#/$defs/name"}},

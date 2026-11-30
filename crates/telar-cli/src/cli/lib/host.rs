@@ -24,9 +24,9 @@ use std::io::{self, Write};
 use std::rc::Rc;
 use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt};
 use telar_core::protocol::{
-    CaseId, LabelKey, LabelValue, NonEmptyString, RoleName, data_map_to_value,
+    CaseId, FieldName, LabelKey, LabelValue, NonEmptyString, RoleName, data_map_to_value,
 };
-use telar_core::seat::{SeatBinding, SeatId, SeatLabels};
+use telar_core::seat::{LEGACY_SCOPE_FIELD, SeatId, SeatKey, SeatLabels};
 use telar_core::world::{Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
 use telar_powers::process::ExitCode;
@@ -328,7 +328,7 @@ fn bind_unseated_debts(opened: &mut OpenedTrail, config: &HostConfig) -> Result<
         return Ok(());
     }
     let mut existing = existing_seat_keys(&opened.engine);
-    let mut to_bind: Vec<(RoleName, SeatBinding, SeatLabels)> = Vec::new();
+    let mut to_bind: Vec<(RoleName, SeatKey, SeatLabels)> = Vec::new();
     for debt in &unseated {
         if !debt.is_waiting() || is_manual_role(config, debt.role().as_str()) {
             continue;
@@ -359,19 +359,23 @@ fn is_manual_role(config: &HostConfig, role: &str) -> bool {
         .is_some_and(|r| r.mode == SeatingMode::Manual)
 }
 
-fn resolve_binding(engine: &TrailEngine, config: &HostConfig, debt: &OpenDebt) -> SeatBinding {
+fn resolve_binding(engine: &TrailEngine, config: &HostConfig, debt: &OpenDebt) -> SeatKey {
     let configured = config
         .seating
         .roles
         .get(debt.role().as_str())
         .and_then(|r| r.binding);
     match configured {
-        Some(BindingChoice::All) => SeatBinding::All,
-        Some(BindingChoice::Case) | None => SeatBinding::Case {
+        Some(BindingChoice::All) => SeatKey::All,
+        Some(BindingChoice::Case) | None => SeatKey::Case {
             case_id: debt.case_id().clone(),
         },
         Some(BindingChoice::Scope) => scope_for_case(engine, debt.case_id())
-            .map_or(SeatBinding::All, |scope| SeatBinding::Scope { scope }),
+            .zip(FieldName::new(LEGACY_SCOPE_FIELD).ok())
+            .map_or(SeatKey::All, |(value, field)| SeatKey::Field {
+                field,
+                value,
+            }),
     }
 }
 
@@ -410,11 +414,12 @@ fn existing_seat_keys(engine: &TrailEngine) -> BTreeSet<String> {
         .collect()
 }
 
-fn seat_dedup_key(role: &RoleName, binding: &SeatBinding, labels: &SeatLabels) -> String {
+fn seat_dedup_key(role: &RoleName, binding: &SeatKey, labels: &SeatLabels) -> String {
     let bind = match binding {
-        SeatBinding::All => String::from("all"),
-        SeatBinding::Scope { scope } => format!("scope:{scope}"),
-        SeatBinding::Case { case_id } => format!("case:{case_id}"),
+        SeatKey::All => String::from("all"),
+        SeatKey::Case { case_id } => format!("case:{case_id}"),
+        SeatKey::Field { field, value } => format!("field:{field}={value}"),
+        SeatKey::Ancestor { protocol, case_id } => format!("ancestor:{protocol}:{case_id}"),
     };
     let lbls: Vec<String> = labels
         .iter()

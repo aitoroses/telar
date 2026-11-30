@@ -6,7 +6,7 @@ mod tests {
         CaseId, DataMap, LabelKey, LabelValue, MessageKindName, ProtocolName, RoleName,
         StoredInstallationSpec, ValidatorRegistry,
     };
-    use telar_core::seat::{SeatBinding, SeatId, SeatLabels};
+    use telar_core::seat::{SeatId, SeatKey, SeatLabels};
     use telar_core::trail::MemoryTrailStore;
     use telar_core::world::{CheckEvaluator, ManualClock, NoEvaluators, SendGate, TimestampMs};
 
@@ -68,7 +68,7 @@ mod tests {
 
     fn seat(eng: &mut Eng, role: &str) -> SeatId {
         let role = RoleName::new(role).unwrap();
-        eng.bind_seat(role, SeatBinding::All).unwrap().seat_id
+        eng.bind_seat(role, SeatKey::All).unwrap().seat_id
     }
 
     #[test]
@@ -84,7 +84,7 @@ mod tests {
         let labels: SeatLabels = [(LabelKey::new("rung").unwrap(), strong)].into();
         assert_eq!(need.labels(), &labels);
         let writer = RoleName::new("writer").unwrap();
-        let binding = SeatBinding::Case {
+        let binding = SeatKey::Case {
             case_id: case.clone(),
         };
         eng.bind_seat_with_labels(writer, binding, labels).unwrap();

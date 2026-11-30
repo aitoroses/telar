@@ -238,12 +238,27 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "binding", "role", "scope", "as"],
+          "required": ["kind", "binding", "role", "field", "value", "as"],
           "properties": {
             "kind": { "const": "bind-seat" },
-            "binding": { "const": "scope" },
+            "binding": { "const": "field" },
             "role": { "type": "string", "minLength": 1 },
-            "scope": { "type": "string", "minLength": 1 },
+            "field": { "type": "string", "minLength": 1 },
+            "value": { "type": "string", "minLength": 1 },
+            "as": { "type": "string", "minLength": 1 },
+            "labels": { "$ref": "#/$defs/seatLabels" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "binding", "role", "protocol", "case", "as"],
+          "properties": {
+            "kind": { "const": "bind-seat" },
+            "binding": { "const": "ancestor" },
+            "role": { "type": "string", "minLength": 1 },
+            "protocol": { "type": "string", "minLength": 1 },
+            "case": { "type": "string", "minLength": 1 },
             "as": { "type": "string", "minLength": 1 },
             "labels": { "$ref": "#/$defs/seatLabels" }
           }

@@ -29,6 +29,7 @@ export {
   type RunnerChoice,
   type RunnerOptions,
   type SeatBindingChoice,
+  type SeatKey,
   type SeatRunner,
   type Seating,
 } from "./seating.js";

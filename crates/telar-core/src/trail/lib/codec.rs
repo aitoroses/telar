@@ -4,11 +4,11 @@ use super::{
     opt_str, req_data_map, req_str,
 };
 use crate::protocol::{
-    BoundKey, BoundLimit, BoundName, CaseId, ClassName, DataMap, ExactJson, JsonInteger,
+    BoundKey, BoundLimit, BoundName, CaseId, ClassName, DataMap, ExactJson, FieldName, JsonInteger,
     JsonNumber, LabelKey, LabelValue, MessageKindName, NonEmptyString, ProtocolName, RecordMode,
     RoleName, StepName,
 };
-use crate::seat::{SeatBinding, SeatHolder, SeatId, SeatLabels};
+use crate::seat::{LEGACY_SCOPE_FIELD, SeatHolder, SeatId, SeatKey, SeatLabels};
 use core::fmt::Display;
 use std::collections::BTreeMap;
 
@@ -210,13 +210,28 @@ fn parse_seat_bound(o: Obj<'_>) -> Result<Fact, TrailError> {
     o.allow(&["seat_id", "role", "binding", "labels", "holder"])?;
     let b = o.obj("binding")?;
     let binding = match b.str("kind")? {
-        "case" => SeatBinding::Case {
+        "case" => SeatKey::Case {
             case_id: b.kind_id("case_id", CaseId::new)?,
         },
-        "scope" => SeatBinding::Scope {
-            scope: b.kind_id("scope", NonEmptyString::new)?,
+        "all" => b.allow(&["kind"]).map(|()| SeatKey::All)?,
+        "field" => {
+            b.allow(&["kind", "field", "value"])?;
+            SeatKey::Field {
+                field: b.id("field", FieldName::new)?,
+                value: b.id("value", NonEmptyString::new)?,
+            }
+        }
+        "ancestor" => {
+            b.allow(&["kind", "protocol", "case_id"])?;
+            SeatKey::Ancestor {
+                protocol: b.id("protocol", ProtocolName::new)?,
+                case_id: b.id("case_id", CaseId::new)?,
+            }
+        }
+        "scope" => SeatKey::Field {
+            field: FieldName::new(LEGACY_SCOPE_FIELD).map_err(|e| malformed(o.1, e.to_string()))?,
+            value: b.kind_id("scope", NonEmptyString::new)?,
         },
-        "all" => b.allow(&["kind"]).map(|()| SeatBinding::All)?,
         other => return Err(malformed(o.1, format!("unknown binding kind {other:?}"))),
     };
     Ok(Fact::SeatBound {
@@ -426,11 +441,18 @@ fn enc_bound(bound: &BoundKey) -> ExactJson {
     }
 }
 
-fn enc_binding(binding: &SeatBinding) -> ExactJson {
+fn enc_binding(binding: &SeatKey) -> ExactJson {
     match binding {
-        SeatBinding::Case { case_id } => payload_pair("kind", "case", "case_id", case_id.as_str()),
-        SeatBinding::Scope { scope } => payload_pair("kind", "scope", "scope", scope.as_str()),
-        SeatBinding::All => ex!("kind" => s("all")),
+        SeatKey::Case { case_id } => payload_pair("kind", "case", "case_id", case_id.as_str()),
+        SeatKey::All => ex!("kind" => s("all")),
+        SeatKey::Field { field, value } => {
+            ex!("kind" => s("field"), "field" => s(field.as_str()), "value" => s(value.as_str()))
+        }
+        SeatKey::Ancestor { protocol, case_id } => ex!(
+            "kind" => s("ancestor"),
+            "protocol" => s(protocol.as_str()),
+            "case_id" => s(case_id.as_str())
+        ),
     }
 }
 

@@ -107,9 +107,18 @@ pub struct ScenarioStep {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScenarioSeatBinding {
-    Case { case_alias: String },
-    Scope { scope: NonEmptyString },
+    Case {
+        case_alias: String,
+    },
     All,
+    Field {
+        field: NonEmptyString,
+        value: NonEmptyString,
+    },
+    Ancestor {
+        protocol: ProtocolName,
+        case_alias: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

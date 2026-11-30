@@ -9,11 +9,11 @@ mod tests {
         SendMessageRequest, replay_from_store,
     };
     use telar_core::protocol::{
-        CaseId, DataMap, ExactJson, FieldProblem, InstallationSpec, JsonPointer, MessageKindName,
-        NonEmptyString, ProblemCode, ProtocolName, RoleName, StoredInstallationSpec, ValidatorId,
-        ValidatorRegistry, ValueValidator, parse_exact_json,
+        CaseId, DataMap, ExactJson, FieldName, FieldProblem, InstallationSpec, JsonPointer,
+        MessageKindName, NonEmptyString, ProblemCode, ProtocolName, RoleName,
+        StoredInstallationSpec, ValidatorId, ValidatorRegistry, ValueValidator, parse_exact_json,
     };
-    use telar_core::seat::{SeatBinding, SeatId, SeatPhase};
+    use telar_core::seat::{SeatId, SeatKey, SeatPhase};
     use telar_core::trail::AnswerShape;
     use telar_core::world::{ManualClock, NoEvaluators};
 
@@ -94,7 +94,7 @@ mod tests {
             .unwrap()
             .case_id;
         assert_eq!(
-            eng.bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            eng.bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
                 .unwrap_err()
                 .code(),
             "INVALID_SEAT_BINDING"
@@ -102,7 +102,7 @@ mod tests {
         assert_eq!(
             eng.bind_seat(
                 RoleName::new("lead").unwrap(),
-                SeatBinding::Case {
+                SeatKey::Case {
                     case_id: CaseId::new("c-999").unwrap(),
                 },
             )
@@ -111,7 +111,7 @@ mod tests {
             "UNKNOWN_CASE"
         );
         let s_cos = eng
-            .bind_seat(RoleName::new("cos").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("cos").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         assert!(eng.seat_view(&s_cos).is_some());
@@ -150,8 +150,9 @@ mod tests {
         let s_lead = eng
             .bind_seat(
                 RoleName::new("lead").unwrap(),
-                SeatBinding::Scope {
-                    scope: NonEmptyString::new("beta").unwrap(),
+                SeatKey::Field {
+                    field: FieldName::new("scope").unwrap(),
+                    value: NonEmptyString::new("beta").unwrap(),
                 },
             )
             .unwrap()
@@ -207,7 +208,7 @@ mod tests {
     fn seat(
         eng: &mut Engine<MemoryTrailStore, ManualClock>,
         role: &str,
-        binding: SeatBinding,
+        binding: SeatKey,
     ) -> SeatId {
         eng.bind_seat(RoleName::new(role).unwrap(), binding)
             .unwrap()
@@ -227,16 +228,16 @@ mod tests {
     fn refusal_precedence_matrix_for_case_seat_shape_and_role() {
         let mut eng = make_engine();
         let c1 = open_conv(&mut eng, "beta");
-        let s_cos = seat(&mut eng, "cos", SeatBinding::All);
+        let s_cos = seat(&mut eng, "cos", SeatKey::All);
         let s_lead_c1 = seat(
             &mut eng,
             "lead",
-            SeatBinding::Case {
+            SeatKey::Case {
                 case_id: c1.clone(),
             },
         );
         let s_lead_a = scope_seat(&mut eng, "lead", "alpha");
-        let s_closed = seat(&mut eng, "cos", SeatBinding::All);
+        let s_closed = seat(&mut eng, "cos", SeatKey::All);
         eng.close_seat(&s_closed).unwrap();
         let (bad_c, bad_s) = (CaseId::new("c-999").unwrap(), SeatId::new("s-999").unwrap());
         let (note, bad) = ([("_tag", "Note"), ("text", "x")], [("_tag", "Bad")]);
@@ -260,8 +261,8 @@ mod tests {
         let mut eng = make_engine();
         let c1 = open_conv(&mut eng, "beta");
         let (s_cos, s_own) = (
-            seat(&mut eng, "cos", SeatBinding::All),
-            seat(&mut eng, "owner", SeatBinding::All),
+            seat(&mut eng, "cos", SeatKey::All),
+            seat(&mut eng, "owner", SeatKey::All),
         );
         let owner = RoleName::new("owner").unwrap();
         eng.set_role_availability(owner, RoleAvailability::Away, None)
@@ -296,8 +297,9 @@ mod tests {
         role: &str,
         scope: &str,
     ) -> SeatId {
-        let binding = SeatBinding::Scope {
-            scope: NonEmptyString::new(scope).unwrap(),
+        let binding = SeatKey::Field {
+            field: FieldName::new("scope").unwrap(),
+            value: NonEmptyString::new(scope).unwrap(),
         };
         seat(eng, role, binding)
     }
@@ -307,8 +309,8 @@ mod tests {
         let mut eng = make_engine();
         let c1 = open_conv(&mut eng, "alpha");
         let (s_cos, s_own) = (
-            seat(&mut eng, "cos", SeatBinding::All),
-            seat(&mut eng, "owner", SeatBinding::All),
+            seat(&mut eng, "cos", SeatKey::All),
+            seat(&mut eng, "owner", SeatKey::All),
         );
         let (s_beta, s_alpha) = (
             scope_seat(&mut eng, "lead", "beta"),
@@ -358,7 +360,7 @@ mod tests {
     fn talking_hold_non_abort_and_direct_message() {
         let mut eng = make_engine();
         let c1 = open_conv(&mut eng, "alpha");
-        let s_cos = seat(&mut eng, "cos", SeatBinding::All);
+        let s_cos = seat(&mut eng, "cos", SeatKey::All);
         let owner = RoleName::new("owner").unwrap();
         let n1 = [("_tag", "Note"), ("text", "n1")];
         let ask = [("_tag", "AskOps"), ("msg", "q")];
@@ -389,7 +391,7 @@ mod tests {
     fn bound_abort_cascades_cancel_to_open_children() {
         let mut eng = make_engine();
         let c1 = open_conv(&mut eng, "alpha");
-        let s_cos = seat(&mut eng, "cos", SeatBinding::All);
+        let s_cos = seat(&mut eng, "cos", SeatKey::All);
         let ord = [("_tag", "Order"), ("project", "alpha")];
         let n2 = [("_tag", "Note"), ("text", "n2")];
         let n3 = [("_tag", "Note"), ("text", "n3")];
@@ -448,7 +450,7 @@ mod tests {
     ) -> (CaseId, SeatId) {
         let p = ProtocolName::new(proto).unwrap();
         let c = eng.open_case(&p, dm(&[])).unwrap().case_id;
-        (c, seat(eng, "actor", SeatBinding::All))
+        (c, seat(eng, "actor", SeatKey::All))
     }
 
     fn send_ping(
