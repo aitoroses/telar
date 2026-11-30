@@ -100,8 +100,13 @@ mod tests {
         }
 
         fn host_refusal(&self) -> Value {
-            let out = self.telar().args(["host", "--once"]).assert().code(1);
-            serde_json::from_slice(&out.get_output().stderr).unwrap()
+            let out = self.telar().args(["host", "--once"]).assert().code(0);
+            let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+            let line = stderr
+                .lines()
+                .find_map(|l| l.strip_prefix("seat s-000001 (tried again on the next pass): "))
+                .unwrap_or_else(|| panic!("no seat failure in {stderr}"));
+            serde_json::from_str(line).unwrap()
         }
 
         fn last_holder(&self) -> Value {
@@ -277,7 +282,7 @@ mod tests {
             .telar()
             .args(["host", "--once"])
             .assert()
-            .code(1);
+            .code(0);
         let stderr = String::from_utf8_lossy(&out.get_output().stderr);
         assert!(
             stderr.contains("unrelated boom") && !stderr.contains("GRANT_REFUSED"),

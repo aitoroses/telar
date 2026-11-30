@@ -81,6 +81,7 @@ export interface RunnerPollInput<Options = Readonly<Record<string, unknown>>> {
 }
 
 export interface RunnerEndInput<Options = Readonly<Record<string, unknown>>> {
+  readonly seat: RunnerSeatRef;
   readonly ref: string;
   readonly options: Options;
 }
@@ -201,7 +202,7 @@ function readSeatRef(raw: unknown): RunnerSeatRef {
   ) {
     throw new RunnerError(
       "INVALID_INPUT",
-      "runner:wake requires seat {installation, seat, role, binding}",
+      "runner:wake and runner:end require seat {installation, seat, role, binding}",
     );
   }
   return {
@@ -299,7 +300,10 @@ export function defineRunner<const Id extends RunnerId, Options>(
     if (point === "runner:poll") {
       return input.poll({ ref: args["ref"], options: validated.value }, powers);
     }
-    input.end({ ref: args["ref"], options: validated.value }, powers);
+    input.end(
+      { seat: readSeatRef(args["seat"]), ref: args["ref"], options: validated.value },
+      powers,
+    );
     return {};
   };
 

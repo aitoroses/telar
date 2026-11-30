@@ -117,8 +117,13 @@ mod tests {
     #[test]
     fn a_runner_without_the_read_grant_is_refused_with_its_fix() {
         let w = World::new("read-power-ungranted", "");
-        let out = w.telar().args(["host", "--once"]).assert().code(1);
-        let refusal: Value = serde_json::from_slice(&out.get_output().stderr).unwrap();
+        let out = w.telar().args(["host", "--once"]).assert().code(0);
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+        let line = stderr
+            .lines()
+            .find_map(|l| l.strip_prefix("seat s-000001 (tried again on the next pass): "))
+            .unwrap_or_else(|| panic!("no seat failure in {stderr}"));
+        let refusal: Value = serde_json::from_str(line).unwrap();
         assert_eq!(refusal["code"], "GRANT_REFUSED");
         assert!(
             refusal["fix"].as_str().unwrap().contains(".read to true"),

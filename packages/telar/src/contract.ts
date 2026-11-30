@@ -348,7 +348,7 @@ export function checkRunner<Options>(
     if (fixture.onPhase !== undefined && ending.state !== "ended")
       add("end", `expected ended, got ${ending.state}`);
     try {
-      runner.end({ ref, options: fixture.options }, powers);
+      runner.end({ seat, ref, options: fixture.options }, powers);
     } catch (err) {
       add("end", `end threw: ${String(err)}`);
     }

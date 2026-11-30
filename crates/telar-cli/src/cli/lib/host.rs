@@ -29,7 +29,7 @@ use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt};
 use telar_core::protocol::{
     CaseId, FieldName, LabelKey, LabelValue, NonEmptyString, RoleName, data_map_to_value,
 };
-use telar_core::seat::{LEGACY_SCOPE_FIELD, SeatId, SeatKey, SeatLabels};
+use telar_core::seat::{LEGACY_SCOPE_FIELD, SeatKey, SeatLabels};
 use telar_core::world::{Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
 use telar_powers::process::ExitCode;
@@ -41,8 +41,6 @@ use telar_std::observe::{
 use telar_store::sqlite::SqliteTrailStore;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
-type ClosedSeat = (String, String);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HostMode {
     Once,
@@ -199,9 +197,9 @@ fn execute_pass(
         slice::from_ref(config.spec.cases()),
     )?;
     let seats = prepare_pass_state(&mut opened, config, home, (reports, err))?;
-    run_seat_nudge_pass(config, home, &mut opened, &seats)?;
-    let ended = close_ended_seats(&mut opened, config, home)?;
-    end_closed_seats(config, home, &ended)?;
+    run_seat_nudge_pass(config, home, (&mut opened, &mut *err), &seats)?;
+    close_ended_seats(&mut opened, config, home)?;
+    end_closed_seats(config, home, &opened, &mut *err)?;
     let view = host_view_with_home(&opened.engine, Some(home))?;
     drop(close_plugins(&opened.plugins, err));
     Ok(view.to_string())
@@ -491,21 +489,12 @@ fn close_ended_seats(
     opened: &mut OpenedTrail,
     config: &HostConfig,
     home: &InstallationHome,
-) -> Result<Vec<ClosedSeat>, String> {
+) -> Result<(), String> {
     opened.begin_write()?;
     opened.sync_from_store(slice::from_ref(config.spec.cases()))?;
     let _ = execute_pending_actions(opened, config, home)?;
-    let ended: Vec<SeatId> = ended_seat_ids(&opened.engine);
-    let mut closed = Vec::with_capacity(ended.len());
-    for sid in ended {
-        let role = opened
-            .engine
-            .seats()
-            .get(&sid)
-            .map_or_default(|r| r.role().as_str().to_owned());
+    for sid in ended_seat_ids(&opened.engine) {
         drop(opened.engine.close_seat(&sid).map_err(|e| engine_err(&e))?);
-        closed.push((sid.as_str().to_owned(), role));
     }
-    opened.commit()?;
-    Ok(closed)
+    opened.commit()
 }

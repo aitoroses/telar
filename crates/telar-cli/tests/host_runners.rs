@@ -14,6 +14,7 @@ mod tests {
         xdg: [PathBuf; 3],
         log: PathBuf,
         mode: PathBuf,
+        fail: PathBuf,
     }
 
     impl World {
@@ -24,6 +25,7 @@ mod tests {
             fs::create_dir_all(&bin).unwrap();
             let xdg = [root.join("cfg"), root.join("data"), root.join("state")];
             let (log, mode) = (root.join("runner.log"), root.join("poll-mode.txt"));
+            let fail = root.join("fail.txt");
             Self {
                 _root: root,
                 dir,
@@ -31,6 +33,7 @@ mod tests {
                 xdg,
                 log,
                 mode,
+                fail,
             }
         }
 
@@ -53,9 +56,33 @@ mod tests {
             self.telar().args(["host", "--once"]).assert().code(0);
         }
 
-        fn host_refusal(&self) -> Value {
-            let out = self.telar().args(["host", "--once"]).assert().code(1);
-            serde_json::from_slice(&out.get_output().stderr).unwrap()
+        fn host_once_stderr(&self) -> String {
+            let out = self.telar().args(["host", "--once"]).assert().code(0);
+            String::from_utf8(out.get_output().stderr.clone()).unwrap()
+        }
+
+        fn seat_failure(&self, seat: &str) -> String {
+            let stderr = self.host_once_stderr();
+            let prefix = format!("seat {seat} (tried again on the next pass): ");
+            let line = stderr
+                .lines()
+                .find_map(|l| l.strip_prefix(prefix.as_str()))
+                .unwrap_or_else(|| panic!("no failure for {seat} in {stderr}"));
+            line.to_owned()
+        }
+
+        fn seat_refusal(&self, seat: &str) -> Value {
+            serde_json::from_str(&self.seat_failure(seat)).unwrap()
+        }
+
+        fn finish(&self, seat: &str, case: &str) {
+            let payload = self.dir.join("empty.json");
+            fs::write(&payload, "{}").unwrap();
+            self.telar()
+                .env("TELAR_SEAT", format!("acme/{seat}"))
+                .args(["answer", case, payload.to_str().unwrap()])
+                .assert()
+                .code(0);
         }
 
         fn payloads(&self, kind: &str) -> Vec<Value> {
@@ -107,7 +134,7 @@ mod tests {
         "    const j = JSON.parse(out.stdout);\n",
         "    return { ref: j.ref, state: j.state, holder: { runner: \"fake\", ...(options.model ? { model: options.model } : {}), thread: j.ref } };\n  },\n",
         "  poll({ ref, options }, p) { return JSON.parse(p.process({ executable: options.bin ?? \"fake-agent\", args: [\"poll\", ref] }).stdout); },\n",
-        "  end({ ref, options }, p) { p.process({ executable: options.bin ?? \"fake-agent\", args: [\"end\", ref] }); },\n});\n",
+        "  end({ seat, ref, options }, p) { if (p.process({ executable: options.bin ?? \"fake-agent\", args: [\"end\", ref, seat.seat] }).exitCode !== 0) throw new Error(`end ${ref} failed`); },\n});\n",
         "const rows: StandardSchema<Record<string, unknown>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: raw as Record<string, unknown> }) } };\n",
         "const seatDims = defineQuery({ name: \"seat-dims\", row: rows, sql: \"SELECT seat_id AS seat, model, account, runtime FROM (SELECT json_extract(payload, '$.seat_id') AS seat_id, json_extract(payload, '$.holder.model') AS model, json_extract(payload, '$.holder.account') AS account, json_extract(payload, '$.holder.runtime') AS runtime, ROW_NUMBER() OVER (PARTITION BY json_extract(payload, '$.seat_id') ORDER BY seq DESC) AS rn FROM facts WHERE kind = 'seat-bound') WHERE rn = 1\" });\n",
         "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake, claudeCodeRunner], queries: [seatDims],\n",
@@ -133,8 +160,9 @@ mod tests {
     fn write_agent(w: &World) {
         let agent = format!(
             concat!(
-                "#!/bin/sh\nset -eu\nLOG='{}'\nMODE='{}'\ncase \"$1\" in\n",
-                "  wake-new) cat >/dev/null; printf 'WAKE_NEW seat=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"thread-1\",\"state\":\"working\"}}\\n' ;;\n",
+                "#!/bin/sh\nset -eu\nLOG='{}'\nMODE='{}'\nFAIL='{}'\n",
+                "if grep -qx \"$1:$2\" \"$FAIL\" 2>/dev/null; then exit 1; fi\ncase \"$1\" in\n",
+                "  wake-new) cat >/dev/null; printf 'WAKE_NEW seat=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"thread-%s\",\"state\":\"working\"}}\\n' \"${{2#s-00000}}\" ;;\n",
                 "  wake-resume) cat >/dev/null; printf 'WAKE_RESUME ref=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
                 "  poll) m=\"$(cat \"$MODE\")\"; printf 'POLL ref=%s mode=%s\\n' \"$2\" \"$m\" >> \"$LOG\"\n",
                 "    case \"$m\" in\n",
@@ -143,10 +171,11 @@ mod tests {
                 "      work) printf '{{\"ref\":\"%s\",\"state\":\"idle\",\"work\":[{{\"id\":\"w-1\",\"startedAt\":\"2026-11-30T10:00:00Z\",\"endedAt\":\"2026-11-30T10:00:05Z\",\"readings\":{{\"usd\":0.42}}}}]}}\\n' \"$2\" ;;\n",
                 "      ended) printf '{{\"ref\":\"%s\",\"state\":\"ended\"}}\\n' \"$2\" ;;\n",
                 "    esac ;;\n",
-                "  end) printf 'END ref=%s\\n' \"$2\" >> \"$LOG\" ;;\nesac\n"
+                "  end) printf 'END ref=%s seat=%s\\n' \"$2\" \"$3\" >> \"$LOG\" ;;\nesac\n"
             ),
             w.log.display(),
-            w.mode.display()
+            w.mode.display(),
+            w.fail.display()
         );
         write_exec(&w.bin.join("fake-agent"), &agent);
     }
@@ -199,12 +228,63 @@ mod tests {
 
         fs::write(&w.mode, "ended").unwrap();
         w.host_once();
-        assert!(w.log_text().contains("END ref=thread-1"));
+        assert!(w.log_text().contains("END ref=thread-1 seat=s-000001"));
         let s4 = w.seat_state("s-000001");
         assert_eq!(
             (&s4["runnerRef"], &s4["lastState"]),
             (&Value::Null, &json!("ended"))
         );
+    }
+
+    const TWO_CASES: &str = r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"A"}},{kind:"open",protocol:"work",data:{title:"B"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{binding:"case"}}}"#;
+
+    #[test]
+    fn one_seats_failed_wake_does_not_stop_the_pass_and_is_retried() {
+        let w = World::new("host-runner-wake-isolation");
+        write_agent(&w);
+        init(&w, TWO_CASES, " as never");
+        fs::write(&w.fail, "wake-new:s-000001\n").unwrap();
+        w.seat_failure("s-000001");
+        assert!(w.log_text().contains("WAKE_NEW seat=s-000002"));
+        assert!(!w.log_text().contains("WAKE_NEW seat=s-000001"));
+        assert_eq!(w.seat_state("s-000002")["runnerRef"], json!("thread-2"));
+
+        fs::remove_file(&w.fail).unwrap();
+        fs::write(&w.mode, "working").unwrap();
+        w.host_once();
+        assert!(w.log_text().contains("WAKE_NEW seat=s-000001"));
+        assert_eq!(w.seat_state("s-000001")["runnerRef"], json!("thread-1"));
+    }
+
+    #[test]
+    fn end_gets_the_seat_and_one_failed_end_is_retried_without_skipping_others() {
+        let w = World::new("host-runner-end-isolation");
+        write_agent(&w);
+        init(&w, TWO_CASES, " as never");
+        fs::write(&w.mode, "working").unwrap();
+        w.host_once();
+        w.finish("s-000001", "c-000001");
+        w.finish("s-000002", "c-000002");
+        fs::write(&w.fail, "end:thread-1\n").unwrap();
+        w.seat_failure("s-000001");
+        let ends = |line: &str| w.log_text().lines().filter(|l| *l == line).count();
+        assert_eq!(
+            ends("END ref=thread-2 seat=s-000002"),
+            1,
+            "{}",
+            w.log_text()
+        );
+        assert_eq!(ends("END ref=thread-1 seat=s-000001"), 0);
+        assert_eq!(w.seat_state("s-000001")["runnerRef"], json!("thread-1"));
+        assert_eq!(w.seat_state("s-000002")["lastState"], json!("ended"));
+
+        fs::remove_file(&w.fail).unwrap();
+        w.host_once();
+        assert_eq!(ends("END ref=thread-1 seat=s-000001"), 1);
+        assert_eq!(ends("END ref=thread-2 seat=s-000002"), 1);
+        assert_eq!(w.seat_state("s-000001")["lastState"], json!("ended"));
+        w.host_once();
+        assert_eq!(ends("END ref=thread-1 seat=s-000001"), 1);
     }
 
     #[test]
@@ -293,7 +373,7 @@ mod tests {
             r#"name:"acme",grants:{},initialCases:[{kind:"open",protocol:"work",data:{title:"B"}}],seating:{runner:"telar.std/runner/claude-code/1",roles:{worker:{binding:"case"}}}"#,
             " as never",
         );
-        let r1 = w1.host_refusal();
+        let r1 = w1.seat_refusal("s-000001");
         assert_eq!(r1["code"], json!("GRANT_REFUSED"));
         assert!(
             r1["message"].as_str().unwrap().contains("claude")
@@ -310,7 +390,7 @@ mod tests {
             r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"B"}}],seating:{runner:"acme/runner/fake/1",options:{bin:"ungranted-bin"},roles:{worker:{binding:"case"}}}"#,
             " as never",
         );
-        let r2 = w2.host_refusal();
+        let r2 = w2.seat_refusal("s-000001");
         assert_eq!(r2["code"], json!("GRANT_REFUSED"));
         assert!(r2["message"].as_str().unwrap().contains("ungranted-bin"));
 
@@ -320,7 +400,7 @@ mod tests {
             r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"M"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{binding:"case"}}}"#,
             " as never",
         );
-        let r3 = w3.host_refusal();
+        let r3 = w3.seat_refusal("s-000001");
         assert_eq!(r3["code"], json!("RUNNER_NOT_FOUND"));
         assert!(r3["message"].as_str().unwrap().contains("fake-agent"));
     }

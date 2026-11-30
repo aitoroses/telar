@@ -81,9 +81,9 @@ function makeJsFakeRunner() {
           ? { ref, state: "idle", work: WORK }
           : { ref, state: "working" };
     },
-    end({ ref }, p) {
+    end({ seat, ref }, p) {
       p.process({ executable: "fake-agent", args: ["end", ref] });
-      endedRefs.push(ref);
+      endedRefs.push(`${ref}:${seat.seat}`);
     },
   });
   return { runner, endedRefs, setPhase: (p: "working" | "work" | "ended") => (phase = p) };
@@ -124,7 +124,7 @@ describe("checkRunner (telar/contract)", () => {
         onPhase: (p) => fake.setPhase(p),
       }),
     ).toEqual([]);
-    expect(fake.endedRefs).toEqual(["thread-1"]);
+    expect(fake.endedRefs).toEqual(["thread-1:s-000001"]);
   });
 
   it("refuses empty ref, missing grant, unknown report keys, invalid holder, and invalid work", () => {
