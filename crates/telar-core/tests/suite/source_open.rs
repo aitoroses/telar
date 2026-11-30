@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use telar_core::case::{Engine, OpenCaseRequest, replay_from_store};
+    use telar_core::case::{Engine, OpenCaseRequest, ReplayError, replay_from_store};
     use telar_core::protocol::{
         ExactJson, InstallationSpec, NonEmptyString, ProtocolName, ValidatorRegistry,
         parse_exact_json,
@@ -17,38 +17,97 @@ mod tests {
         NonEmptyString::new(v).unwrap()
     }
 
-    #[test]
-    fn a_case_opened_from_a_source_records_its_event_and_replays() {
+    fn engine() -> Engine<MemoryTrailStore, ManualClock> {
         let spec = InstallationSpec::from_json(GATED_SPEC_JSON).unwrap();
-        let mut engine = Engine::new(
+        Engine::new(
             spec,
             MemoryTrailStore::new(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), None),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn event(key: &str) -> SourceEvent {
+        SourceEvent {
+            instance: text("nightly"),
+            source: text("telar.std/source/schedule/1"),
+            key: text(key),
+            at: text(key),
+        }
+    }
+
+    fn request() -> OpenCaseRequest {
+        let data = [(
+            String::from("version"),
+            parse_exact_json(&json!("1.0.0").to_string()).unwrap(),
+        )];
+        OpenCaseRequest {
+            protocol: ProtocolName::new("release").unwrap(),
+            parent: None,
+            for_role: None,
+            scope: None,
+            data: data.into_iter().collect(),
+        }
+    }
+
+    #[test]
+    fn a_source_key_opens_once_and_replay_refuses_a_second() {
+        let mut engine = engine();
+        let (first, second) = (event("2026-12-01T00:00:00Z"), event("2026-12-02T00:00:00Z"));
+        assert!(
+            engine
+                .open_case_from_source(request(), first.clone())
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            engine
+                .open_case_from_source(request(), first.clone())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            engine
+                .open_case_from_source(request(), second.clone())
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(engine.source_last(&text("nightly")), Some(&second));
+        assert_eq!(engine.source_last(&text("weekly")), None);
+        replay_from_store(engine.store(), &ValidatorRegistry::new()).unwrap();
+
+        let mut entries = engine.store().read_all().unwrap();
+        for entry in &mut entries {
+            if let ExactJson::Object(payload) = &mut entry.payload
+                && let Some(ExactJson::Object(origin)) = payload.get_mut("origin")
+                && origin.get("key").and_then(ExactJson::as_str) == Some("2026-12-02T00:00:00Z")
+            {
+                let key = ExactJson::String(first.key.as_str().to_owned());
+                origin.insert(String::from("key"), key);
+            }
+        }
+        let artifacts = engine.store().read_spec_artifacts().unwrap();
+        let forged = MemoryTrailStore::from_parts(artifacts, entries);
+        let err = replay_from_store(&forged, &ValidatorRegistry::new()).unwrap_err();
+        assert!(
+            matches!(err, ReplayError::DuplicateSourceEvent { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_case_opened_from_a_source_records_its_event_and_replays() {
+        let mut engine = engine();
         let event = SourceEvent {
             instance: text("nightly"),
             source: text("telar.std/source/schedule/1"),
             key: text("2026-12-01T00:00:00.000Z"),
             at: text("2026-12-01T00:00:00.000Z"),
         };
-        let data = [(
-            String::from("version"),
-            parse_exact_json(&json!("1.0.0").to_string()).unwrap(),
-        )];
         engine
-            .open_case_from_source(
-                OpenCaseRequest {
-                    protocol: ProtocolName::new("release").unwrap(),
-                    parent: None,
-                    for_role: None,
-                    scope: None,
-                    data: data.into_iter().collect(),
-                },
-                event.clone(),
-            )
+            .open_case_from_source(request(), event.clone())
             .unwrap();
 
         let stored = engine.store().read_all().unwrap();

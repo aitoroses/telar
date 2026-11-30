@@ -271,6 +271,33 @@ describe("telar/scenario type safety and runtime validation", () => {
       .worldEvent({ ...event, evidence: { readings: { "lint-warnings": "five" } } });
   });
 
+  it("types a source step's instance against an inline config's sources", () => {
+    const source = { source: "telar.std/source/schedule/1", opens: { protocol: "work" } };
+    const sc = scenario({
+      id: "demo/source",
+      title: "source",
+      spec: demoInstall,
+      config: { sources: { standup: source } },
+    })
+      .worldEvent({ kind: "source", instance: "standup" })
+      .build();
+    expect(sc.steps[0]?.input).toEqual({
+      kind: "world-event",
+      event: { kind: "source", instance: "standup" },
+    });
+    scenario({ id: "demo/source-unknown", title: "unknown", spec: demoInstall })
+      .config({ sources: { standup: source } })
+      // @ts-expect-error nightly is not under config.sources
+      .worldEvent({ kind: "source", instance: "nightly" });
+    scenario({ id: "demo/source-none", title: "none", spec: demoInstall, config: {} })
+      // @ts-expect-error a config without sources names no instance
+      .worldEvent({ kind: "source", instance: "standup" });
+    scenario({ id: "demo/source-later", title: "later", spec: demoInstall }).worldEvent({
+      kind: "source",
+      instance: "any-name-checked-at-load",
+    });
+  });
+
   it("defers wire validation to Rust so invalid scenarios are refused once with the Rust message", () => {
     const bin = telarBinary();
     const cases: readonly {
