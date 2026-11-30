@@ -1,3 +1,4 @@
+import { decodeQueryRows, type Query, type QueryArgInput, type QueryArgs } from "./query.js";
 import type { ShowCase, ShowSeat } from "./show.js";
 
 /** Which seats `read.seats` returns: by role, and eligible for one case. */
@@ -16,6 +17,14 @@ export interface Read {
   readonly lineage: (id: string) => readonly ShowCase[];
   /** Active seats eligible for a visible case, with their `holder`. */
   readonly seats: (filter?: ReadSeatsFilter) => readonly ShowSeat[];
+  /**
+   * A declared query's rows, run on this principal's view of the trail: the read-model tables and
+   * `facts` hold only what the view shows (ADR 0050 D2). The rows are decoded with the query's `row`.
+   */
+  readonly query: <Row, A extends QueryArgs>(
+    query: Query<Row, A>,
+    args: QueryArgInput<A>,
+  ) => readonly Row[];
 }
 
 /** A seat for `fakeRead`, with the cases it is eligible for. */
@@ -28,7 +37,12 @@ export interface FakeReadSeat extends ShowSeat {
  * it returns what the test gives. telar's contract tests hold the view.
  */
 export function fakeRead(
-  input: { readonly cases?: readonly ShowCase[]; readonly seats?: readonly FakeReadSeat[] } = {},
+  input: {
+    readonly cases?: readonly ShowCase[];
+    readonly seats?: readonly FakeReadSeat[];
+    /** Raw rows per query name; `read.query` decodes them with the query's `row`. */
+    readonly rows?: Readonly<Record<string, readonly unknown[]>>;
+  } = {},
 ): Read {
   const cases = new Map((input.cases ?? []).map((c) => [c.id, c]));
   const seats = input.seats ?? [];
@@ -51,5 +65,7 @@ export function fakeRead(
           (s) => filter.eligibleFor === undefined || s.eligibleFor.includes(filter.eligibleFor),
         )
         .map(({ eligibleFor: _eligibleFor, ...seat }) => seat),
+    query: <Row, A extends QueryArgs>(query: Query<Row, A>, _args: QueryArgInput<A>) =>
+      decodeQueryRows(query, input.rows?.[query.name] ?? []),
   });
 }

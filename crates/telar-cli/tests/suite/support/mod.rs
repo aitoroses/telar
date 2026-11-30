@@ -66,7 +66,7 @@ impl Home {
         self.root.join("xdg-state/telar").join(&self.name)
     }
 
-    pub(super) fn data_dir(&self) -> PathBuf {
+    pub(super) fn share_dir(&self) -> PathBuf {
         let data = self.root.join("xdg-data/telar").join(&self.name);
         fs::create_dir_all(&data).unwrap();
         data

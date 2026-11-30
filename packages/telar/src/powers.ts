@@ -1,3 +1,11 @@
+import {
+  bindQuery,
+  decodeQueryRows,
+  issueText,
+  type Query,
+  type QueryArgInput,
+  type QueryArgs,
+} from "./query.js";
 import type { Read, ReadSeatsFilter } from "./read.js";
 import type { ShowCase, ShowSeat } from "./show.js";
 
@@ -143,6 +151,13 @@ const HOST_READ: Read = Object.freeze({
       }),
       isShowSeat,
     ),
+  query: <Row, A extends QueryArgs>(query: Query<Row, A>, args: QueryArgInput<A>) => {
+    const bound = bindQuery(query, args);
+    if (!bound.ok) {
+      throw new PowerError("INVALID_QUERY_ARGS", bound.issues.map(issueText).join("; "));
+    }
+    return decodeQueryRows(query, hostRead({ op: "query", sql: bound.sql, params: bound.params }));
+  },
 });
 
 /** The host grants each call under `roster.grants[<namespace>]` of the piece it is calling. */
