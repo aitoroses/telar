@@ -160,9 +160,9 @@ impl Fill {
 }
 
 fn retired_check_fill(name: &str) -> String {
-    let renamed = name.split_once('.').map_or_else(
-        || String::from("<namespace>/evaluator/<name>/1"),
-        |(ns, n)| format!("{ns}/evaluator/{n}/1"),
+    let renamed = PluginEvaluatorId::new(name).map_or_else(
+        |_| String::from("<namespace>/evaluator/<name>/1"),
+        |id| id.current().to_string(),
     );
     format!(
         "EVALUATOR_ID_RENAMED: fill check:{name} is retired; declare the evaluator with defineEvaluator({{ id: {renamed:?} }}) and list it in defineInstallation({{ evaluators }})"
@@ -526,9 +526,10 @@ impl PluginHost {
 
     pub fn check(
         &mut self,
-        name: &PluginEvaluatorId,
+        pinned: &PluginEvaluatorId,
         args: &Value,
     ) -> Result<CheckAnswer, PluginError> {
+        let name = &pinned.current();
         let ns = name.namespace().clone();
         self.ensure_started(&ns)?;
         let call_timeout = self.call_timeout;

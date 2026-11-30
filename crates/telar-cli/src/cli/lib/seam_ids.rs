@@ -1,6 +1,8 @@
 use super::refusal::cli_refusal;
 use telar_core::case::Refusal;
-use telar_core::protocol::{CheckKind, EvaluatorId, InstallationSpec, is_action_id};
+use telar_core::protocol::{
+    CheckKind, EvaluatorId, InstallationSpec, PluginEvaluatorId, is_action_id,
+};
 use telar_std::action::StdAction;
 
 pub(super) fn admit_seam_ids(spec: &InstallationSpec) -> Result<(), Refusal> {
@@ -14,7 +16,7 @@ pub(super) fn admit_seam_ids(spec: &InstallationSpec) -> Result<(), Refusal> {
         .iter()
         .try_for_each(|(check, decl)| match &decl.kind {
             CheckKind::Computed(EvaluatorId::Plugin(id)) if id.is_retired() => {
-                Err(retired_evaluator(check.as_str(), id.as_str()))
+                Err(retired_evaluator(check.as_str(), id))
             }
             CheckKind::Computed(_) | CheckKind::Observed => Ok(()),
         })
@@ -39,11 +41,8 @@ fn admit_action_id(id: &str) -> Result<(), Refusal> {
     ))
 }
 
-fn retired_evaluator(check: &str, id: &str) -> Refusal {
-    let renamed = id.split_once('.').map_or_else(
-        || String::from("<namespace>/evaluator/<name>/1"),
-        |(ns, name)| format!("{ns}/evaluator/{name}/1"),
-    );
+fn retired_evaluator(check: &str, id: &PluginEvaluatorId) -> Refusal {
+    let (id, renamed) = (id.as_str(), id.current().to_string());
     cli_refusal(
         "EVALUATOR_ID_RENAMED",
         format!("spec.checks[{check:?}].evaluator: the evaluator id {id:?} is retired"),

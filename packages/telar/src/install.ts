@@ -366,7 +366,10 @@ function callEvaluator(
       `no declared evaluator named ${JSON.stringify(id)}`,
     );
   }
-  return decodeEvaluation(id, evaluator.evaluate(isRec(args) ? args : {}));
+  if (!isRec(args)) {
+    throw new EvaluatorError("INVALID_INPUT", `evaluator ${id} args must be an object`);
+  }
+  return decodeEvaluation(id, evaluator.evaluate(args));
 }
 
 function resolveSource(sources: ReadonlyMap<string, AnySource>, args: unknown): AnySource {

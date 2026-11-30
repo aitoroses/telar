@@ -354,6 +354,17 @@ impl PluginEvaluatorId {
     pub fn is_retired(&self) -> bool {
         evaluator_namespace(&self.full).is_none()
     }
+
+    #[must_use]
+    pub fn current(&self) -> Self {
+        if !self.is_retired() {
+            return self.clone();
+        }
+        self.full
+            .split_once('.')
+            .and_then(|(namespace, name)| Self::new(format!("{namespace}/evaluator/{name}/1")).ok())
+            .unwrap_or_else(|| self.clone())
+    }
 }
 
 impl fmt::Display for PluginEvaluatorId {
