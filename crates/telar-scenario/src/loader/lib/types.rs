@@ -78,7 +78,7 @@ pub enum StepBind {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ScenarioStep {
     pub note: Option<String>,
     pub input: ScenarioInput,
@@ -93,7 +93,7 @@ pub enum ScenarioSeatBinding {
     All,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ScenarioInput {
     Open {
         protocol: ProtocolName,
@@ -145,6 +145,9 @@ pub enum ScenarioInput {
     Cancel {
         case_alias: String,
         reason: String,
+    },
+    Adopt {
+        spec: Box<InstallationSpec>,
     },
     Extension {
         kind: NamespacedName,
@@ -241,6 +244,7 @@ pub struct ViewExpect {
     pub visible_cases: Option<Vec<String>>,
     pub hidden_cases: Option<Vec<String>>,
     pub case_data: BTreeMap<String, Value>,
+    pub guides: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

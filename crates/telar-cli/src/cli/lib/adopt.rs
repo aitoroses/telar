@@ -138,13 +138,7 @@ fn resolve_governing_seat(
         return SeatId::new(&addr.seat)
             .map_err(|e| cli_refusal("INVALID_SEAT", e.to_string(), "set a valid seat id"));
     }
-    let mut eligible: Vec<SeatId> = opened
-        .engine
-        .seats()
-        .keys()
-        .filter(|seat| opened.engine.plan_adoption(spec, seat).is_ok())
-        .cloned()
-        .collect();
+    let mut eligible = opened.engine.adopting_seats(spec);
     match eligible.len() {
         1 => eligible.pop().ok_or_else(|| {
             cli_refusal(

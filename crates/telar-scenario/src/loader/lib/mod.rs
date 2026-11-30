@@ -50,7 +50,7 @@ fn notice(feature: String, reason: impl Into<String>) -> UnsupportedNotice {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LiveInput(ScenarioInput);
 
 impl LiveInput {
@@ -104,7 +104,7 @@ pub fn load_scenario_from_str(
     let config = load_config_field(obj, files, base_dir, &mut issues);
     let (steps, case_aliases) = obj.get("steps").map_or_else(
         || (Vec::new(), BTreeSet::new()),
-        |s| parse_steps(s, spec.as_ref(), &mut issues),
+        |s| parse_steps(s, (spec.as_ref(), (files, base_dir)), &mut issues),
     );
     let world = parse_world(obj, spec.as_ref(), &case_aliases, &mut issues);
     if !issues.is_empty() {
@@ -266,7 +266,15 @@ fn load_spec_field(
     base_dir: &str,
     issues: &mut Vec<ValidationIssue>,
 ) -> Option<InstallationSpec> {
-    let spec_exact = match obj.get("spec")? {
+    admit_spec_value((obj.get("spec")?, "spec"), (files, base_dir), issues)
+}
+
+pub(super) fn admit_spec_value(
+    (raw, path): (&ExactJson, &str),
+    (files, base_dir): (Option<&FilesPower>, &str),
+    issues: &mut Vec<ValidationIssue>,
+) -> Option<InstallationSpec> {
+    let spec_exact = match raw {
         ExactJson::String(rel) => {
             let loaded = match (files, join_relative_path(base_dir, rel)) {
                 (None, _) => Err((
@@ -285,7 +293,7 @@ fn load_spec_field(
             };
             loaded
                 .map_err(|(sub, m)| {
-                    issues.push(ValidationIssue::new(&join_prefix("spec", &sub), m));
+                    issues.push(ValidationIssue::new(&join_prefix(path, &sub), m));
                 })
                 .ok()?
         }
@@ -299,7 +307,7 @@ fn load_spec_field(
         .map_err(|ps| {
             issues.extend(
                 ps.into_iter()
-                    .map(|p| ValidationIssue::new(&join("spec", &p.path), p.message)),
+                    .map(|p| ValidationIssue::new(&join(path, &p.path), p.message)),
             );
         })
         .ok()
