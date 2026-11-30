@@ -20,6 +20,10 @@
     "./scenario": {
       "types": "./dist/scenario.d.ts",
       "import": "./dist/scenario.js"
+    },
+    "./contract": {
+      "types": "./dist/contract.d.ts",
+      "import": "./dist/contract.js"
     }
   },
   "scripts": {

@@ -198,6 +198,7 @@ fn open_origin_why(origin: &OpenOrigin, method: &str) -> String {
         OpenOrigin::AckMissed { message, attempt } => {
             format!("ack missed on {message} (attempt {})", attempt.get())
         }
+        OpenOrigin::Source(event) => format!("source {} key {}", event.instance, event.key),
     }
 }
 

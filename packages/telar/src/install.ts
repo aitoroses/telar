@@ -1,6 +1,8 @@
 import { compile, type Installation } from "./compile.js";
 import { QueryError, decodeQueryRows, type Query } from "./query.js";
-import { RunnerError, hostRunnerPowers, type AnyRunner, type RunnerPoint } from "./runner.js";
+import { PowerError, hostWorldPowers } from "./powers.js";
+import { RunnerError, type AnyRunner, type RunnerPoint } from "./runner.js";
+import { SourceError, type AnySource, type SourceId } from "./source.js";
 import type { TelarScenarioV1 } from "./scenario/types.js";
 import { mergeSeating, type Seating } from "./seating.js";
 import type { TelarSpecV1 } from "./types.js";
@@ -16,6 +18,16 @@ export interface AdmissionProblem {
 export interface InstallationConfigBase<Runners extends readonly AnyRunner[] = readonly []> {
   readonly name: string;
   readonly seating?: Seating<Runners> | undefined;
+  readonly sources?: Readonly<Record<string, SourceInstance>> | undefined;
+}
+
+export interface SourceInstance {
+  readonly source: SourceId;
+  readonly options?: Readonly<Record<string, unknown>>;
+  readonly opens: {
+    readonly protocol: string;
+    readonly data?: Readonly<Record<string, unknown>>;
+  };
 }
 
 export interface TrailProof {
@@ -73,6 +85,7 @@ export interface DefineInstallationInput<
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
   readonly queries?: readonly Query[];
   readonly runners?: Runners;
+  readonly sources?: readonly AnySource[];
   readonly seating?: Seating<Runners>;
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
@@ -156,6 +169,7 @@ interface RuntimeInstallInput {
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
   readonly queries?: readonly Query[];
   readonly runners?: readonly AnyRunner[];
+  readonly sources?: readonly AnySource[];
   readonly seating?: Seating<readonly AnyRunner[]>;
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
@@ -230,7 +244,27 @@ function callRunnerPoint(
   point: RunnerPoint,
   args: unknown,
 ): unknown {
-  return resolveRunner(runners, args).dispatch(point, args, hostRunnerPowers());
+  return resolveRunner(runners, args).dispatch(point, args, hostWorldPowers());
+}
+
+function sourceTable(sources: readonly AnySource[]): ReadonlyMap<string, AnySource> {
+  const table = new Map<string, AnySource>();
+  for (const source of sources) {
+    if (table.has(source.id)) {
+      throw new SourceError("INVALID_SOURCE", `source ${source.id} is declared twice`);
+    }
+    table.set(source.id, source);
+  }
+  return table;
+}
+
+function resolveSource(sources: ReadonlyMap<string, AnySource>, args: unknown): AnySource {
+  const id = isRec(args) ? args["source"] : undefined;
+  const source = typeof id === "string" ? sources.get(id) : undefined;
+  if (source === undefined) {
+    throw new SourceError("UNKNOWN_SOURCE", `no declared source named ${JSON.stringify(id)}`);
+  }
+  return source;
 }
 
 export function defineInstallation<
@@ -269,7 +303,12 @@ export function defineInstallation(
   const queries = queryTable(input.queries ?? []);
   const runnerList = Object.freeze([...(input.runners ?? [])]);
   const runners = runnerTable(input.name, runnerList, fills);
-  const fillKeys = [...Object.keys(fills), ...(runners.size > 0 ? RUNNER_FILL_POINTS : [])];
+  const sources = sourceTable(input.sources ?? []);
+  const fillKeys = [
+    ...Object.keys(fills),
+    ...(runners.size > 0 ? RUNNER_FILL_POINTS : []),
+    ...(sources.size > 0 ? ["source:poll"] : []),
+  ];
   const declare: DeclareFrame = Object.freeze({
     type: "declare",
     v: 1,
@@ -351,6 +390,27 @@ export function defineInstallation(
           value: checked.ok ? { ok: true } : { ok: false, issues: checked.issues },
         };
       }
+      if (point === "install:sources") {
+        const declared = [...sources.values()].map((s) => ({
+          id: s.id,
+          eventFields: s.eventFields,
+        }));
+        return { type: "answer", id, value: declared };
+      }
+      if (point === "install:source-admit") {
+        const checked = resolveSource(sources, args).admitOptions(
+          isRec(args) ? args["options"] : undefined,
+        );
+        return {
+          type: "answer",
+          id,
+          value: checked.ok ? { ok: true } : { ok: false, issues: checked.issues },
+        };
+      }
+      if (sources.size > 0 && point === "source:poll") {
+        const value = resolveSource(sources, args).dispatch(args, hostWorldPowers());
+        return { type: "answer", id, value };
+      }
       if (
         runners.size > 0 &&
         (point === "runner:wake" || point === "runner:poll" || point === "runner:end")
@@ -366,7 +426,9 @@ export function defineInstallation(
       if (
         err instanceof PluginCallError ||
         err instanceof QueryError ||
-        err instanceof RunnerError
+        err instanceof RunnerError ||
+        err instanceof SourceError ||
+        err instanceof PowerError
       ) {
         return errorReply(id, err.code, err.message);
       }

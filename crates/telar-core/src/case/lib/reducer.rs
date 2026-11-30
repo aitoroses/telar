@@ -157,7 +157,7 @@ fn verify_and_link_parent(
             reason: format!("unknown parent {pid}"),
         })?;
     let phase_ok = match origin {
-        OpenOrigin::External => prec.snapshot.phase == CasePhase::Open,
+        OpenOrigin::External | OpenOrigin::Source(_) => prec.snapshot.phase == CasePhase::Open,
         OpenOrigin::ChildEffect { .. } => matches!(
             prec.snapshot.phase,
             CasePhase::Open | CasePhase::FinalPendingEffects
@@ -202,7 +202,7 @@ fn verify_open_origin(
         return Ok(());
     };
     match origin {
-        OpenOrigin::External => {
+        OpenOrigin::External | OpenOrigin::Source(_) => {
             let mut caller_data = data.clone();
             for field in proto.engine_managed_fields.keys() {
                 caller_data.remove(field);
