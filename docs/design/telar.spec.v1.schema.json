@@ -136,6 +136,24 @@
       "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*/[a-z][a-z0-9-]*/[1-9][0-9]*$",
       "description": "Opaque named value validator resolved at the runner boundary (for example, 'telar.std/brief/1'). Core never hardcodes validator names."
     },
+    "observerId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*/([a-z][a-z0-9-]*/)+[1-9][0-9]*$",
+      "description": "Opaque versioned world observer id resolved by the host (for example, 'telar.std/observe/github-checks/1')."
+    },
+    "checkObserveDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["observer", "params"],
+      "properties": {
+        "observer": { "$ref": "#/$defs/observerId" },
+        "params": {
+          "type": "object",
+          "description": "Observer configuration data; values may hold {\"$check\": \"<arg>\"} references to the check's own input fields."
+        }
+      }
+    },
     "typeSchema": {
       "oneOf": [
         {
@@ -374,6 +392,10 @@
             { "$ref": "#/$defs/validatorId" },
             { "$ref": "#/$defs/namespacedId" }
           ]
+        },
+        "observe": {
+          "$ref": "#/$defs/checkObserveDecl",
+          "description": "Optional observer for an observed check. Mutually exclusive with evaluator."
         },
         "guide": { "$ref": "#/$defs/guideText" }
       }

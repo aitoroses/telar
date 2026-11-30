@@ -1,17 +1,18 @@
-use super::computed::{CauseField, RoleSeatLabels, SeatField, SeatLabel};
+use super::computed::{CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel};
 use super::grants::{RawGranteeGrants, convert_roster_grants};
 use super::ids::{
     ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, LabelKey, LabelValue,
-    MessageKindName, ProtocolName, RoleName, RosterHash, SchemaName, StateName, StepName,
+    MessageKindName, ObserverId, ProtocolName, RoleName, RosterHash, SchemaName, StateName,
+    StepName,
 };
 use super::jcs::{ExactJson, JsonInteger};
 use super::schema::{TypeSchema, decode_type_schema};
 use super::spec::{
     AckDecl, ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec,
-    BriefPiece, CasesSpec, CasesSpecParts, CheckDecl, ChildFilter, ChildrenCondition, ClassDecl,
-    DurationMs, EffectSpec, EngineManagedFieldPolicy, FinalStateName, HooksDecl,
-    ManagedFieldSource, MessageDecl, MessageField, MissAction, MissArg, MissPolicy, NeedSpec,
-    ProtocolSpec, RecordDataSource, RecordMode, RosterSpec, SeatBinding, SpecProblem,
+    BriefPiece, CasesSpec, CasesSpecParts, CheckDecl, CheckObserveDecl, ChildFilter,
+    ChildrenCondition, ClassDecl, DurationMs, EffectSpec, EngineManagedFieldPolicy, FinalStateName,
+    HooksDecl, ManagedFieldSource, MessageDecl, MessageField, MissAction, MissArg, MissPolicy,
+    NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RosterSpec, SeatBinding, SpecProblem,
     SpecProblemKind, StepBound, StepSpec, ViewKind, ViewPolicy,
 };
 use super::template::{GuideTemplate, ParsedTemplate};
@@ -90,7 +91,7 @@ pub(super) struct RawSpec {
     _schemas: IgnoredAny,
     classes: BTreeMap<ClassName, ClassDecl>,
     roles: BTreeMap<RoleName, RawRoleDecl>,
-    checks: BTreeMap<CheckId, CheckDecl>,
+    checks: BTreeMap<CheckId, RawCheckDecl>,
     actions: BTreeMap<ActionId, ActionDecl>,
     messages: BTreeMap<MessageKindName, RawMessage>,
     root: ProtocolName,
@@ -98,6 +99,16 @@ pub(super) struct RawSpec {
     #[serde(default)]
     hooks: HooksDecl,
     roster: RawRoster,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCheckDecl {
+    input: SchemaName,
+    evaluator: Option<EvaluatorId>,
+    #[serde(rename = "observe")]
+    _observe: Option<IgnoredAny>,
+    guide: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -329,6 +340,10 @@ pub(super) fn convert_raw_spec(
     let protocols = try_map(raw.protocols, |k, v| {
         convert_protocol(k, v, exact_protos.and_then(|p| p.get(k.as_str())))
     })?;
+    let exact_checks = exact.get("checks");
+    let checks = try_map(raw.checks, |k, v| {
+        convert_check(k, v, exact_checks.and_then(|c| c.get(k.as_str())))
+    })?;
     let exact_msgs = exact.get("messages");
     let messages = try_map(raw.messages, |k, v| {
         let path = format!("messages.{k}.ack");
@@ -350,7 +365,7 @@ pub(super) fn convert_raw_spec(
         role_guides,
         role_briefs,
         classes: raw.classes,
-        checks: raw.checks,
+        checks,
         actions: raw.actions,
         messages,
         root: raw.root,
@@ -369,6 +384,83 @@ pub(super) fn convert_raw_spec(
         roster_hash,
     };
     Ok((cases, roster))
+}
+
+fn convert_check(
+    cid: &CheckId,
+    raw: RawCheckDecl,
+    exact_check: Option<&ExactJson>,
+) -> Result<CheckDecl, SpecProblem> {
+    let exact_obs = exact_check.and_then(|c| c.get("observe"));
+    if raw.evaluator.is_some() && exact_obs.is_some() {
+        return Err(wire_err(
+            &format!("checks.{cid}.observe"),
+            "check cannot declare both evaluator and observe",
+        ));
+    }
+    let observe = exact_obs
+        .map(|obs| convert_check_observe(obs, &format!("checks.{cid}.observe")))
+        .transpose()?;
+    Ok(CheckDecl {
+        input_schema: raw.input,
+        kind: CheckKind::from_evaluator(raw.evaluator),
+        observe,
+        guide: raw.guide.map(GuideTemplate::unparsed),
+    })
+}
+
+fn convert_check_observe(exact: &ExactJson, path: &str) -> Result<CheckObserveDecl, SpecProblem> {
+    let obj = exact
+        .as_object()
+        .ok_or_else(|| wire_err(path, "observe must be an object"))?;
+    let obs_raw = obj
+        .get("observer")
+        .and_then(ExactJson::as_str)
+        .ok_or_else(|| wire_err(&format!("{path}.observer"), "missing observer"))?;
+    let observer = ObserverId::new(obs_raw)
+        .map_err(|err| wire_err(&format!("{path}.observer"), err.to_string()))?;
+    let params = obj
+        .get("params")
+        .and_then(ExactJson::as_object)
+        .ok_or_else(|| wire_err(&format!("{path}.params"), "params must be an object"))?
+        .clone();
+    validate_observe_refs(
+        &ExactJson::Object(params.clone()),
+        &format!("{path}.params"),
+    )?;
+    Ok(CheckObserveDecl { observer, params })
+}
+
+fn validate_observe_refs(value: &ExactJson, path: &str) -> Result<(), SpecProblem> {
+    match value {
+        ExactJson::Object(map) => {
+            if let Some(target) = map.get("$check") {
+                if map.len() != 1 {
+                    return Err(wire_err(
+                        path,
+                        "$check reference must be a single-key object",
+                    ));
+                }
+                if target.as_str().is_none_or(str::is_empty) {
+                    return Err(wire_err(
+                        &format!("{path}.$check"),
+                        "$check reference must name a non-empty check input field",
+                    ));
+                }
+                return Ok(());
+            }
+            for (key, val) in map {
+                validate_observe_refs(val, &format!("{path}.{key}"))?;
+            }
+        }
+        ExactJson::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                validate_observe_refs(item, &format!("{path}[{idx}]"))?;
+            }
+        }
+        ExactJson::Null | ExactJson::Bool(_) | ExactJson::Number(_) | ExactJson::String(_) => {}
+    }
+    Ok(())
 }
 
 const fn convert_view_policy(raw: &RawViewPolicy) -> ViewPolicy {

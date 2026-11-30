@@ -99,9 +99,15 @@ export interface RoleDecl extends ViewPolicyDecl {
   readonly brief?: readonly BriefPiece[];
 }
 
+export interface CheckObserveDecl {
+  readonly observer: string;
+  readonly params: JsonObject;
+}
+
 export interface CheckDecl {
   readonly input: string;
   readonly evaluator?: string;
+  readonly observe?: CheckObserveDecl;
   readonly guide?: string;
 }
 

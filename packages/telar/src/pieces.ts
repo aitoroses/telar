@@ -9,7 +9,15 @@ import type {
   StructContract,
   StructFieldsOfContract,
 } from "./schema.js";
-import type { BriefPiece, JsonValue, MessageFieldName, NonEmpty, Rec, ViewKind } from "./types.js";
+import type {
+  BriefPiece,
+  CheckObserveDecl,
+  JsonValue,
+  MessageFieldName,
+  NonEmpty,
+  Rec,
+  ViewKind,
+} from "./types.js";
 import type { ArgInput, FieldRef, LiteralRef } from "./values.js";
 
 export type SeatLabelsDef = Readonly<Record<string, NonEmpty<string>>>;
@@ -83,6 +91,7 @@ export interface Check<
   readonly id: Id;
   readonly input: In;
   readonly evaluator?: string;
+  readonly observe?: CheckObserveDecl;
   readonly guide?: string;
   (
     args: ArgsForContract<In>,
@@ -269,6 +278,7 @@ export function check<const Id extends string, InName extends string, F extends 
   def: {
     readonly input: StructContract<InName, F>;
     readonly evaluator?: string | undefined;
+    readonly observe?: CheckObserveDecl | undefined;
     readonly guide?: Guide | ((input: FieldHandlesOf<F>) => Guide) | undefined;
   },
 ): Check<Id, StructContract<InName, F>> {
@@ -302,6 +312,7 @@ export function check<const Id extends string, InName extends string, F extends 
       id,
       input: def.input,
       ...(def.evaluator !== undefined ? { evaluator: def.evaluator } : {}),
+      ...(def.observe !== undefined ? { observe: def.observe } : {}),
       ...(declGuide !== undefined ? { guide: declGuide } : {}),
     }),
   );

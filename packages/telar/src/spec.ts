@@ -156,6 +156,7 @@ export type {
   BoundRefDecl,
   BriefPiece,
   CheckDecl,
+  CheckObserveDecl,
   ChildFilterDecl,
   ClassDecl,
   DelegationDecl,

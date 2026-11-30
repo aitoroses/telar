@@ -335,6 +335,86 @@ fn verify_classes_and_checks(cases: &CasesSpec, problems: &mut Vec<SpecProblem>)
             &format!("checks.{cid}.input"),
             problems,
         );
+        if let Some(obs) = &chk.observe {
+            verify_check_observe_params(
+                cases,
+                &chk.input_schema,
+                &obs.params,
+                &format!("checks.{cid}.observe.params"),
+                problems,
+            );
+        }
+    }
+}
+
+fn verify_check_observe_params(
+    cases: &CasesSpec,
+    input_schema: &SchemaName,
+    params: &BTreeMap<String, ExactJson>,
+    path: &str,
+    problems: &mut Vec<SpecProblem>,
+) {
+    let fields = resolve_struct_fields(cases.schemas(), input_schema);
+    for (key, val) in params {
+        verify_observe_value(val, fields.as_ref(), &format!("{path}.{key}"), problems);
+    }
+}
+
+fn resolve_struct_fields(
+    schemas: &BTreeMap<SchemaName, TypeSchema>,
+    name: &SchemaName,
+) -> Option<BTreeSet<String>> {
+    let mut cur = schemas.get(name)?;
+    let mut seen = BTreeSet::new();
+    while let TypeSchemaKind::Ref(next) = &cur.kind {
+        if !seen.insert(next) {
+            return None;
+        }
+        cur = schemas.get(next)?;
+    }
+    match &cur.kind {
+        TypeSchemaKind::Struct { fields, .. } => Some(fields.keys().cloned().collect()),
+        TypeSchemaKind::String { .. }
+        | TypeSchemaKind::Number { .. }
+        | TypeSchemaKind::Boolean { .. }
+        | TypeSchemaKind::Literal(_)
+        | TypeSchemaKind::Enum { .. }
+        | TypeSchemaKind::Array { .. }
+        | TypeSchemaKind::Union { .. }
+        | TypeSchemaKind::Ref(_) => None,
+    }
+}
+
+fn verify_observe_value(
+    value: &ExactJson,
+    fields: Option<&BTreeSet<String>>,
+    path: &str,
+    problems: &mut Vec<SpecProblem>,
+) {
+    match value {
+        ExactJson::Object(map) => {
+            if let Some(target) = map.get("$check").and_then(ExactJson::as_str) {
+                if let Some(allowed) = fields
+                    && !allowed.contains(target)
+                {
+                    problems.push(SpecProblem::new(
+                        &format!("{path}.$check"),
+                        format!("unknown check input field {target}"),
+                        SpecProblemKind::UnknownReference,
+                    ));
+                }
+                return;
+            }
+            for (key, val) in map {
+                verify_observe_value(val, fields, &format!("{path}.{key}"), problems);
+            }
+        }
+        ExactJson::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                verify_observe_value(item, fields, &format!("{path}[{idx}]"), problems);
+            }
+        }
+        ExactJson::Null | ExactJson::Bool(_) | ExactJson::Number(_) | ExactJson::String(_) => {}
     }
 }
 
