@@ -1,6 +1,6 @@
 use super::home::{CliEnv, InstallationHome};
 use super::plugins::{InstallationSource, PluginArgParser, PluginSpec, load_plugins_from};
-use super::refusal::render_refusal;
+use super::refusal::{cli_refusal, render_refusal};
 use super::{Streams, default_evaluators, default_validators, grant_for_path, req_flag_val};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
@@ -205,8 +205,20 @@ pub(super) fn open_trail(
 
 pub(super) fn open_seat_trail(
     home: &InstallationHome,
+    seat: &str,
     mode: TrailMode,
 ) -> Result<OpenedTrail, String> {
+    if !home.has_trail() {
+        return Err(render_refusal(&cli_refusal(
+            "UNKNOWN_SEAT",
+            format!(
+                "TELAR_SEAT names seat {seat} of installation {}, which has no trail at {}",
+                home.name,
+                home.trail_path().display()
+            ),
+            "Use the TELAR_SEAT the host gave this seat, or run `telar host` once in the configuration's directory to create the installation's home.",
+        )));
+    }
     let trail = home.trail_path_str()?;
     let config_dir = home.read_config_dir()?;
     let source = config_dir
@@ -671,7 +683,7 @@ fn run_seat_answer<O: Write, E: Write>(
         SeatAnswerMode::Submit => TrailMode::ReadWrite,
         SeatAnswerMode::PrintDraft | SeatAnswerMode::DryRun => TrailMode::ReadOnly,
     };
-    let mut opened = match open_seat_trail(&home, mode) {
+    let mut opened = match open_seat_trail(&home, &addr.seat, mode) {
         Ok(o) => o,
         Err(msg) => return fail_err(streams.err, &msg),
     };

@@ -1,10 +1,7 @@
-use super::grant_for_path;
 use super::typescript::strip_types;
-use std::env;
-use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use telar_core::protocol::sha256_hex;
 use telar_js::ModuleSource;
+use telar_powers::files::FilesPower;
 
 const SDK_ENTRYPOINTS: &[(&str, &str)] = &[
     ("telar/spec", "spec.ts"),
@@ -175,59 +172,21 @@ pub(super) fn add_sdk_types(
     }
 }
 
-pub(super) fn materialize_sdk_types() -> Result<Vec<PathMapping>, String> {
-    let Some(cache_root) = resolve_cache_dir() else {
-        return Ok(Vec::new());
-    };
-    let cache_str = cache_root
-        .to_str()
-        .ok_or_else(|| String::from("non-UTF-8 cache path"))?;
-    let (files, root_rel) = grant_for_path(cache_str)?;
-    let sdk_dir = Path::new(&root_rel)
-        .join("telar")
-        .join("sdk")
-        .join(sdk_content_hash());
+pub(super) const TYPES_DIR: &str = ".telar/types";
+
+pub(super) fn materialize_sdk_types(files: &FilesPower) -> Result<Vec<PathMapping>, String> {
     for (rel, source) in SDK_FILES {
-        let file_rel = sdk_dir
-            .join(rel)
-            .to_str()
-            .ok_or_else(|| String::from("non-UTF-8 cache path"))?
-            .to_owned();
-        let _ = files
-            .write_new_string(&file_rel, source)
+        files
+            .write_string(&format!("{TYPES_DIR}/telar/{rel}"), source)
             .map_err(|err| err.to_string())?;
     }
-    let abs_dir = files.root().join(&sdk_dir);
     Ok(SDK_ENTRYPOINTS
         .iter()
         .map(|(specifier, entry)| PathMapping {
             specifier: (*specifier).to_owned(),
-            target: abs_dir.join(entry).display().to_string(),
+            target: format!("./{TYPES_DIR}/telar/{entry}"),
         })
         .collect())
-}
-
-fn resolve_cache_dir() -> Option<PathBuf> {
-    env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|home| home.join(".cache"))
-        })
-}
-
-fn sdk_content_hash() -> String {
-    let mut combined = String::new();
-    for (rel, source) in SDK_FILES {
-        combined.push_str(rel);
-        combined.push('\0');
-        combined.push_str(source);
-        combined.push('\0');
-    }
-    sha256_hex(&combined)
 }
 
 #[cfg(test)]
