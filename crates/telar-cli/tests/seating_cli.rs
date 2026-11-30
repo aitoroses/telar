@@ -34,47 +34,102 @@ const spec = {
       ],
     },
   },
-  roster: { seating: {}, caps: {}, grants: {} },
+  roster: {
+    seating: {},
+    caps: {},
+    grants: { "telar.std": { process: [{ executable: "claude", argsPrefix: [] }] } },
+  },
 };
 
 export const acme = defineInstallation({
   name: "acme",
   spec: () => spec,
   seating: {
-    runner: "bb",
-    provider: "provider-base",
-    roles: { worker: { binding: "case", provider: "provider-worker", model: "model-default", effort: "low" } },
+    runner: "telar.std/runner/claude-code/1",
+    options: { effort: "low" },
+    roles: { worker: { binding: "case", options: { model: "model-default" } } },
   },
 });
 export const declare = acme.declare;
 export const call = acme.call;
 "#;
 
+    const GUILD_LIKE_INSTALLATION: &str = r#"import { defineInstallation, defineRunner } from "telar/spec";
+
+const spec = {
+  format: "telar.spec/1",
+  name: "guild",
+  governedBy: "ops",
+  schemas: {
+    empty: { kind: "struct", fields: {} },
+    open: { kind: "struct", fields: { title: { schema: { kind: "string", nonEmpty: true } } } },
+  },
+  classes: { ops: { authorizedRoles: ["worker"], requires: [], admitsImpossible: false } },
+  roles: { worker: { view: "all" } },
+  checks: {},
+  actions: {},
+  messages: {},
+  root: "work",
+  protocols: {
+    work: {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      data: "open",
+      children: [],
+      steps: [
+        { name: "finish", from: "open", to: "done", needs: [{ kind: "answer", roles: ["worker"], shape: "empty" }], then: [] },
+      ],
+    },
+  },
+  roster: { seating: {}, caps: {}, grants: {} },
+};
+
+const bbRunner = defineRunner({
+  id: "guild/runner/bb/1",
+  options: { "~standard": { version: 1, vendor: "test", validate: (v) => ({ value: v ?? {} }) } },
+  wake: () => ({ ref: "t-1", state: "working" }),
+  poll: ({ ref }) => ({ ref, state: "idle" }),
+  end: () => {},
+});
+
+export const guild = defineInstallation({
+  name: "guild",
+  runners: [bbRunner],
+  spec: () => spec,
+});
+export const declare = guild.declare;
+export const call = guild.call;
+"#;
+
     struct Team {
         root: Scratch,
         dir: PathBuf,
+        bin_dir: PathBuf,
     }
 
     impl Team {
-        fn new(team_seating: &str) -> Self {
+        fn new_with(install_js: &str, export_name: &str, team_seating: &str) -> Self {
             let root = scratch("telar-seating").unwrap();
             let dir = root.join("team");
+            let bin_dir = root.join("bin");
             fs::create_dir_all(root.join("home")).unwrap();
             fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("installation.js"), INSTALLATION).unwrap();
-            let team = Self { root, dir };
+            fs::create_dir_all(&bin_dir).unwrap();
+            fs::write(dir.join("installation.js"), install_js).unwrap();
+            let team = Self { root, dir, bin_dir };
+            team.write_fake_claude();
             team.telar()
                 .args(["init", "./installation.js"])
                 .assert()
                 .code(0);
-            let bb = team.fake_bb();
             let config = format!(
-                r#"import {{ acme as installation }} from "./installation.js";
+                r#"import {{ {export_name} as installation }} from "./installation.js";
 
 export default installation.config({{
-  name: "acme",
+  name: "{export_name}",
   initialCases: [{{ kind: "open", protocol: "work", data: {{ title: "Seat one worker" }} }}],
-  seating: {{ bbBin: {bb:?}, {team_seating} }},
+  seating: {{ {team_seating} }},
 }} as unknown as Parameters<typeof installation.config>[0]);
 "#
             );
@@ -82,11 +137,15 @@ export default installation.config({{
             team
         }
 
+        fn new(team_seating: &str) -> Self {
+            Self::new_with(INSTALLATION, "acme", team_seating)
+        }
+
         fn telar(&self) -> Command {
             let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
             cmd.current_dir(&self.dir)
                 .env_clear()
-                .env("PATH", "/usr/bin:/bin")
+                .env("PATH", format!("{}:/usr/bin:/bin", self.bin_dir.display()))
                 .env("HOME", self.root.join("home"))
                 .env("XDG_CONFIG_HOME", self.root.join("xdg-config"))
                 .env("XDG_DATA_HOME", self.root.join("xdg-data"))
@@ -95,40 +154,32 @@ export default installation.config({{
         }
 
         fn log(&self) -> PathBuf {
-            self.root.join("bb.log")
+            self.root.join("runner.log")
         }
 
-        fn fake_bb(&self) -> String {
-            let bin = self.root.join("fake-bb");
+        fn write_fake_claude(&self) {
+            let bin = self.bin_dir.join("claude");
             let script = format!(
                 concat!(
                     "#!/bin/sh\n",
-                    "case \"$2\" in\n",
-                    "  list) printf '[]\\n' ;;\n",
-                    "  spawn) printf 'SPAWN %s\\n' \"$*\" >> '{log}'\n",
-                    "    printf '{{\"id\":\"thread-1\",\"title\":\"t\",\"status\":\"idle\",\"completedTurns\":0}}\\n' ;;\n",
-                    "esac\n"
+                    "printf 'TURN %s\\n' \"$(printf '%s' \"$*\" | tr '\\n' ' ')\" >> '{log}'\n",
+                    "printf '{{\"session_id\":\"sess-1\",\"total_cost_usd\":0.01,\"duration_ms\":5}}\\n'\n",
                 ),
                 log = self.log().display()
             );
             fs::write(&bin, script).unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-            bin.to_str().unwrap().to_owned()
         }
     }
 
     #[test]
-    fn a_roles_provider_and_model_reach_the_spawn() {
-        let team = Team::new(r#"roles: { worker: { model: "model-team" } }"#);
+    fn a_roles_model_and_effort_reach_the_runner() {
+        let team = Team::new(r#"roles: { worker: { options: { model: "model-team" } } }"#);
         team.telar().args(["host", "--once"]).assert().code(0);
         let log = fs::read_to_string(team.log()).unwrap();
-        let spawn = log.lines().find(|l| l.starts_with("SPAWN")).unwrap();
-        for expected in [
-            "--provider provider-worker",
-            "--model model-team",
-            "--reasoning-level low",
-        ] {
-            assert!(spawn.contains(expected), "{expected} missing: {spawn}");
+        let turn = log.lines().find(|l| l.starts_with("TURN")).unwrap();
+        for expected in ["--model model-team", "--effort low"] {
+            assert!(turn.contains(expected), "{expected} missing: {turn}");
         }
     }
 
@@ -153,6 +204,23 @@ export default installation.config({{
         assert!(
             !team.log().exists(),
             "host never ran, so nothing was spawned"
+        );
+    }
+
+    #[test]
+    fn check_refuses_legacy_bb_runner_with_fix_pointing_to_guild_runner() {
+        let team = Team::new_with(GUILD_LIKE_INSTALLATION, "guild", r#"runner: "bb""#);
+        let out = team.telar().arg("check").assert().code(1);
+        let refusal: serde_json::Value =
+            serde_json::from_slice(&out.get_output().stderr).unwrap_or(serde_json::Value::Null);
+        assert_eq!(refusal["code"], "UNKNOWN_RUNNER", "{refusal}");
+        let message = refusal["message"].as_str().unwrap_or_default();
+        assert!(message.starts_with("seating.runner"), "{message}");
+        assert!(message.contains("bb"), "{message}");
+        let fix = refusal["fix"].as_str().unwrap_or_default();
+        assert!(
+            fix.contains("guild/runner/bb/1"),
+            "fix should point to guild's runner: {fix}"
         );
     }
 }

@@ -31,7 +31,7 @@ mod tests {
             let xdg_state = root.join("xdg-state");
             fs::create_dir_all(&config_dir).unwrap();
             let log_file = root.join("calls.log");
-            let state_file = root.join("bb-state.json");
+            let state_file = root.join("runner-state.json");
             let check_file = root.join("check-verdict.json");
             Self {
                 root,
@@ -175,6 +175,81 @@ export const workSpec = {
 };
 "#;
 
+    const FAKE_RUNNER_HELPER: &str = r#"
+function handleFakeRunner(req) {
+  if (!req.point.startsWith("runner:")) return null;
+  const { options = {}, seat, prompt, ref } = req.args || {};
+  const bin = options.bin;
+  const run = (args, stdin, env) => {
+    const res = JSON.parse(globalThis.__telar_process(JSON.stringify({ executable: bin, args, stdin, env })));
+    if (res.ok !== true) return { err: { type: "error", id: req.id, code: res.code || "RUNNER_ERROR", message: res.message || "process failed" } };
+    if (res.exitCode !== 0) return { err: { type: "error", id: req.id, code: "RUNNER_ERROR", message: res.stderr || "runner failed" } };
+    return { stdout: res.stdout };
+  };
+  if (req.point === "runner:wake") {
+    const env = { TELAR_SEAT: `${seat.installation}/${seat.seat}` };
+    if (ref) {
+      const r = run(["tell", ref], prompt, env);
+      return r.err || { type: "answer", id: req.id, value: { ref, state: "idle" } };
+    }
+    const prefix = `telar ${seat.installation} ${seat.seat} ·`;
+    const listed = run(["list"]);
+    if (listed.err) return listed.err;
+    const threads = JSON.parse(listed.stdout || "[]");
+    const existing = threads.find((t) => typeof t.title === "string" && t.title.startsWith(prefix));
+    if (existing) {
+      const r = run(["tell", existing.id], prompt, env);
+      return r.err || { type: "answer", id: req.id, value: { ref: existing.id, state: "idle" } };
+    }
+    const title = `${prefix} ${seat.role}`;
+    const first = String(prompt).split("\n\n")[0] || "";
+    const spawned = run(["spawn", title], first, env);
+    return spawned.err || { type: "answer", id: req.id, value: { ref: spawned.stdout.trim(), state: "idle" } };
+  }
+  if (req.point === "runner:poll") {
+    const listed = run(["list"]);
+    if (listed.err) return listed.err;
+    const threads = JSON.parse(listed.stdout || "[]");
+    const row = threads.find((t) => t.id === ref);
+    if (!row) return { type: "answer", id: req.id, value: { ref, state: "ended" } };
+    const work = row.completedTurns > 0
+      ? [{ id: `completedTurns:${row.completedTurns}`, startedAt: "2026-01-01T00:00:00Z", endedAt: "2026-01-01T00:00:01Z", readings: {} }]
+      : [];
+    return { type: "answer", id: req.id, value: { ref: row.id, state: row.status === "idle" ? "idle" : "working", work } };
+  }
+  if (req.point === "runner:end") {
+    const ended = run(["archive", ref]);
+    return ended.err || { type: "answer", id: req.id, value: {} };
+  }
+  return null;
+}
+"#;
+
+    fn with_fake_runner_fills(base_js: &str) -> String {
+        let with_caps = base_js.replace("capabilities: [],", r#"capabilities: ["process"],"#);
+        let with_fills = if with_caps.contains(r#"fills: ["check:acme.ok"],"#) {
+            with_caps.replace(
+                r#"fills: ["check:acme.ok"],"#,
+                r#"fills: ["check:acme.ok", "runner:wake", "runner:poll", "runner:end"],"#,
+            )
+        } else if with_caps.contains(r#"fills: ["hook:gated.send"],"#) {
+            with_caps.replace(
+                r#"fills: ["hook:gated.send"],"#,
+                r#"fills: ["hook:gated.send", "runner:wake", "runner:poll", "runner:end"],"#,
+            )
+        } else {
+            with_caps.replace(
+                "fills: [],",
+                r#"fills: ["runner:wake", "runner:poll", "runner:end"],"#,
+            )
+        };
+        let with_call = with_fills.replace(
+            "export function call(req) {",
+            "export function call(req) {\n  const runnerReply = handleFakeRunner(req);\n  if (runnerReply) return runnerReply;",
+        );
+        format!("{FAKE_RUNNER_HELPER}\n{with_call}")
+    }
+
     fn write_locked_installation(world: &FakeWorld, body: &str) {
         fs::write(world.config_dir.join("installation.js"), body).unwrap();
         world
@@ -185,41 +260,34 @@ export const workSpec = {
     }
 
     fn write_installation_module(world: &FakeWorld) {
-        write_locked_installation(world, INSTALL_JS);
+        write_locked_installation(world, &with_fake_runner_fills(INSTALL_JS));
     }
 
-    fn write_fake_bb(world: &FakeWorld) -> PathBuf {
-        let bin = world.root.join("fake-bb");
+    fn write_fake_runner(world: &FakeWorld) -> PathBuf {
+        let bin = world.root.join("fake-runner");
         let script = format!(
             concat!(
                 "#!/bin/sh\n",
                 "set -eu\n",
                 "STATE='{}'\n",
                 "LOG='{}'\n",
-                "sub=\"$2\"\n",
+                "sub=\"$1\"\n",
                 "case \"$sub\" in\n",
                 "  list)\n",
                 "    if [ -f \"$STATE\" ]; then cat \"$STATE\"; else printf '[]\\n'; fi\n",
                 "    ;;\n",
                 "  spawn)\n",
-                "    title=\"\"; prompt=\"\"\n",
-                "    while [ $# -gt 0 ]; do\n",
-                "      case \"$1\" in\n",
-                "        --title) title=\"$2\"; shift 2 ;;\n",
-                "        --prompt-file) prompt=\"$(cat \"$2\")\"; shift 2 ;;\n",
-                "        *) shift ;;\n",
-                "      esac\n",
-                "    done\n",
+                "    title=\"$2\"; prompt=\"$(cat)\"\n",
                 "    printf 'SPAWN seat=%s title=%s prompt=%s\\n' \"${{TELAR_SEAT:-}}\" \"$title\" \"$prompt\" >> \"$LOG\"\n",
                 "    printf '[{{\"id\":\"thread-1\",\"title\":\"%s\",\"status\":\"idle\",\"completedTurns\":0}}]\\n' \"$title\" > \"$STATE\"\n",
-                "    printf '{{\"id\":\"thread-1\",\"title\":\"%s\",\"status\":\"idle\",\"completedTurns\":0}}\\n' \"$title\"\n",
+                "    printf 'thread-1\\n'\n",
                 "    ;;\n",
                 "  tell)\n",
-                "    tid=\"$3\"; body=\"$(cat)\"\n",
+                "    tid=\"$2\"; body=\"$(cat)\"\n",
                 "    printf 'TELL thread=%s seat=%s body=%s\\n' \"$tid\" \"${{TELAR_SEAT:-}}\" \"$(printf '%s' \"$body\" | tr '\\n' '|')\" >> \"$LOG\"\n",
                 "    ;;\n",
                 "  archive)\n",
-                "    printf 'ARCHIVE thread=%s\\n' \"$3\" >> \"$LOG\"\n",
+                "    printf 'ARCHIVE thread=%s\\n' \"$2\" >> \"$LOG\"\n",
                 "    ;;\n",
                 "esac\n"
             ),
@@ -251,33 +319,38 @@ export const workSpec = {
         bin
     }
 
-    fn write_bb_config(world: &FakeWorld, bb_bin: &Path, check_bin: &Path) {
+    fn write_runner_config(world: &FakeWorld, runner_bin: &Path, check_bin: &Path) {
         write_installation_module(world);
+        let bin = runner_bin.to_str().unwrap();
         let cfg = format!(
             r#"import {{ workSpec }} from "./installation.js";
 
+const spec = {{
+  ...workSpec,
+  roster: {{ seating: {{}}, caps: {{}}, grants: {{ acme: {{ process: [{{ executable: {bin:?}, argsPrefix: [] }}] }} }} }},
+}};
+
 export default {{
   name: "acme",
-  spec: workSpec,
+  spec,
   initialCases: [
     {{ kind: "open", protocol: "work", data: {{ title: "Ship host" }} }},
     {{ kind: "open", protocol: "watcher", data: {{ title: "Other case" }} }},
   ],
   seating: {{
-    runner: "bb",
-    bbBin: {:?},
+    runner: "acme/runner/fake/1",
+    options: {{ bin: {bin:?} }},
     roles: {{ worker: {{ binding: "case" }} }},
   }},
   checks: {{ command: [{:?}] }},
 }};
 "#,
-            bb_bin.to_str().unwrap(),
             check_bin.to_str().unwrap()
         );
         fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
     }
 
-    fn set_bb_thread(world: &FakeWorld, status: &str, turns: u64) {
+    fn set_fake_thread(world: &FakeWorld, status: &str, turns: u64) {
         let json = json!([{
             "id": "thread-1",
             "title": "telar acme s-000001 · worker",
@@ -297,17 +370,17 @@ export default {{
     }
 
     fn assert_incident_4_and_no_repeat(world: &FakeWorld) {
-        set_bb_thread(world, "idle", 0);
+        set_fake_thread(world, "idle", 0);
         fs::write(&world.check_file, "world.moved").unwrap();
         let moved_view = world.host_once();
         assert_eq!(moved_view["stuckSeats"], json!([]));
         assert_eq!(tell_lines(world).len(), 0);
 
-        set_bb_thread(world, "active", 0);
+        set_fake_thread(world, "active", 0);
         drop(world.host_once());
         assert_eq!(tell_lines(world).len(), 0);
 
-        set_bb_thread(world, "idle", 1);
+        set_fake_thread(world, "idle", 1);
         drop(world.host_once());
         let tells = tell_lines(world);
         assert_eq!(tells.len(), 1);
@@ -320,7 +393,7 @@ export default {{
         drop(world.host_once());
         assert_eq!(tell_lines(world).len(), 1);
 
-        set_bb_thread(world, "idle", 2);
+        set_fake_thread(world, "idle", 2);
         let stuck_view = world.host_once();
         assert_eq!(tell_lines(world).len(), 1);
         assert_eq!(stuck_view["stuckSeats"].as_array().unwrap().len(), 1);
@@ -328,7 +401,7 @@ export default {{
         assert_eq!(stuck_view["stuckSeats"][0]["thread"], json!("thread-1"));
         assert_eq!(world.host_show()["stuckSeats"], stuck_view["stuckSeats"]);
 
-        set_bb_thread(world, "idle", 3);
+        set_fake_thread(world, "idle", 3);
         drop(world.host_once());
         assert_eq!(tell_lines(world).len(), 1);
     }
@@ -367,11 +440,11 @@ export default {{
     }
 
     #[test]
-    fn outside_host_once_proves_h1_h2_h3_and_replays_incident_4_on_bb_world() {
-        let world = FakeWorld::new("host-bb-outside");
-        let bb_bin = write_fake_bb(&world);
+    fn outside_host_once_proves_h1_h2_h3_and_replays_incident_4_on_runner_world() {
+        let world = FakeWorld::new("host-runner-outside");
+        let runner_bin = write_fake_runner(&world);
         let check_bin = write_fake_checker(&world);
-        write_bb_config(&world, &bb_bin, &check_bin);
+        write_runner_config(&world, &runner_bin, &check_bin);
 
         let initial = world.host_once();
         assert_eq!(initial["unseatedDebts"], json!([]));
@@ -578,25 +651,30 @@ export const ackSpec = {
 };
 "#;
 
-    fn write_ack_setup(world: &FakeWorld, bb_bin: &Path) {
-        write_locked_installation(world, ACK_INSTALL_JS);
+    fn write_ack_setup(world: &FakeWorld, runner_bin: &Path) {
+        write_locked_installation(world, &with_fake_runner_fills(ACK_INSTALL_JS));
+        let bin = runner_bin.to_str().unwrap();
         let cfg = format!(
             r#"import {{ ackSpec }} from "./installation.js";
 
+const spec = {{
+  ...ackSpec,
+  roster: {{ seating: {{}}, caps: {{}}, grants: {{ "ack-app": {{ process: [{{ executable: {bin:?}, argsPrefix: [] }}] }} }} }},
+}};
+
 export default {{
   name: "ack-app",
-  spec: ackSpec,
+  spec,
   initialCases: [
     {{ kind: "open", protocol: "work", data: {{}} }},
   ],
   seating: {{
-    runner: "bb",
-    bbBin: {:?},
+    runner: "ack-app/runner/fake/1",
+    options: {{ bin: {bin:?} }},
     roles: {{ worker: {{ binding: "case" }} }},
   }},
 }};
-"#,
-            bb_bin.to_str().unwrap()
+"#
         );
         fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
     }
@@ -650,8 +728,8 @@ export default {{
     #[test]
     fn seat_answer_distinguishes_case_and_message_ids_and_refuses_message_flag() {
         let world = FakeWorld::new("seat-answer-ids");
-        let bb_bin = write_fake_bb(&world);
-        write_ack_setup(&world, &bb_bin);
+        let runner_bin = write_fake_runner(&world);
+        write_ack_setup(&world, &runner_bin);
         drop(world.host_once());
 
         for bad in [
@@ -769,32 +847,36 @@ export const gatedSpec = {
         Missing,
     }
 
-    fn write_gated_setup(world: &FakeWorld, bb_bin: &Path, text: &str, hook: HookFill) {
-        let js = match hook {
+    fn write_gated_setup(world: &FakeWorld, runner_bin: &Path, text: &str, hook: HookFill) {
+        let base = match hook {
             HookFill::Present => GATED_INSTALL_JS.to_owned(),
             HookFill::Missing => {
                 GATED_INSTALL_JS.replace(r#"fills: ["hook:gated.send"]"#, "fills: []")
             }
         };
-        write_locked_installation(world, &js);
+        write_locked_installation(world, &with_fake_runner_fills(&base));
+        let bin = runner_bin.to_str().unwrap();
         let cfg = format!(
             r#"import {{ gatedSpec }} from "./installation.js";
 
+const spec = {{
+  ...gatedSpec,
+  roster: {{ seating: {{}}, caps: {{}}, grants: {{ gated: {{ process: [{{ executable: {bin:?}, argsPrefix: [] }}] }} }} }},
+}};
+
 export default {{
   name: "gated",
-  spec: gatedSpec,
+  spec,
   initialCases: [
-    {{ kind: "open", protocol: "work", data: {{ text: {:?} }} }},
+    {{ kind: "open", protocol: "work", data: {{ text: {text:?} }} }},
   ],
   seating: {{
-    runner: "bb",
-    bbBin: {:?},
+    runner: "gated/runner/fake/1",
+    options: {{ bin: {bin:?} }},
     roles: {{ worker: {{ binding: "case" }} }},
   }},
 }};
-"#,
-            text,
-            bb_bin.to_str().unwrap()
+"#
         );
         fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
     }
@@ -802,8 +884,8 @@ export default {{
     #[test]
     fn host_once_wires_send_gate_from_empty_home_for_installation_with_send_hook() {
         let missing = FakeWorld::new("host-send-gate-missing");
-        let missing_bb = write_fake_bb(&missing);
-        write_gated_setup(&missing, &missing_bb, "approved", HookFill::Missing);
+        let missing_bin = write_fake_runner(&missing);
+        write_gated_setup(&missing, &missing_bin, "approved", HookFill::Missing);
         let err = missing
             .telar()
             .args(["host", "--once"])
@@ -816,8 +898,8 @@ export default {{
         assert!(!missing.xdg_data.join("telar/gated/trail.sqlite").exists());
 
         let world = FakeWorld::new("host-send-gate-empty-home");
-        let bb_bin = write_fake_bb(&world);
-        write_gated_setup(&world, &bb_bin, "blocked", HookFill::Present);
+        let runner_bin = write_fake_runner(&world);
+        write_gated_setup(&world, &runner_bin, "blocked", HookFill::Present);
         let view = world.host_once();
         assert_eq!(view["view"], json!("host"));
         assert_eq!(view["unseatedDebts"], json!([]));
@@ -829,8 +911,8 @@ export default {{
     #[test]
     fn seat_commands_load_installation_from_host_json_config_dir_not_cwd() {
         let world = FakeWorld::new("host-seat-config-dir");
-        let bb_bin = write_fake_bb(&world);
-        write_gated_setup(&world, &bb_bin, "approved", HookFill::Present);
+        let runner_bin = write_fake_runner(&world);
+        write_gated_setup(&world, &runner_bin, "approved", HookFill::Present);
         let view = world.host_once();
         assert_eq!(view["unseatedDebts"], json!([]));
 
@@ -911,8 +993,8 @@ export default {{
             assert!(refusal["fix"].as_str().unwrap().contains("telar host"));
         }
 
-        let bb_bin = write_fake_bb(&world);
-        write_gated_setup(&world, &bb_bin, "approved", HookFill::Present);
+        let runner_bin = write_fake_runner(&world);
+        write_gated_setup(&world, &runner_bin, "approved", HookFill::Present);
         drop(world.host_once());
         let refusal = unknown_seat_refusal(&world, "gated/s-000099", &["show"]);
         assert_eq!(refusal["message"], json!("the trail has no seat s-000099"));
@@ -943,8 +1025,8 @@ export default {{
     #[test]
     fn spawned_seat_runs_kickoff_commands_with_empty_env_and_path() {
         let world = FakeWorld::new("host-seat-kickoff-empty-env");
-        let bb_bin = write_fake_bb(&world);
-        write_gated_setup(&world, &bb_bin, "approved", HookFill::Present);
+        let runner_bin = write_fake_runner(&world);
+        write_gated_setup(&world, &runner_bin, "approved", HookFill::Present);
 
         let fake_home = world.root.join("home");
         fs::create_dir_all(&fake_home).unwrap();
@@ -962,8 +1044,7 @@ export default {{
         let view = parse_and_validate_show(&host_out);
         assert_eq!(view["unseatedDebts"], json!([]));
 
-        let kickoff_path = fake_home.join(".local/state/telar/gated/seats/s-000001/start.md");
-        let kickoff = fs::read_to_string(&kickoff_path).unwrap();
+        let kickoff = world.read_log();
         let cmds = extract_backtick_commands(&kickoff);
         assert_eq!(cmds.len(), 3, "expected show, read, answer in: {kickoff}");
         let (show_cmd, read_tpl, answer_tpl) = (&cmds[0], &cmds[1], &cmds[2]);
@@ -1080,28 +1161,33 @@ export const waitingSpec = {
 };
 "#;
 
-    fn write_waiting_setup(world: &FakeWorld, bb_bin: &Path) {
-        write_locked_installation(world, WAITING_INSTALL_JS);
+    fn write_waiting_setup(world: &FakeWorld, runner_bin: &Path) {
+        write_locked_installation(world, &with_fake_runner_fills(WAITING_INSTALL_JS));
+        let bin = runner_bin.to_str().unwrap();
         let cfg = format!(
             r#"import {{ waitingSpec }} from "./installation.js";
 
+const spec = {{
+  ...waitingSpec,
+  roster: {{ seating: {{}}, caps: {{}}, grants: {{ wait: {{ process: [{{ executable: {bin:?}, argsPrefix: [] }}] }} }} }},
+}};
+
 export default {{
   name: "wait",
-  spec: waitingSpec,
+  spec,
   initialCases: [
     {{ kind: "open", protocol: "reviewable", data: {{}} }},
   ],
   seating: {{
-    runner: "bb",
-    bbBin: {:?},
+    runner: "wait/runner/fake/1",
+    options: {{ bin: {bin:?} }},
     roles: {{
       lead: {{ binding: "all" }},
       reader: {{ binding: "case" }},
     }},
   }},
 }};
-"#,
-            bb_bin.to_str().unwrap()
+"#
         );
         fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
     }
@@ -1123,8 +1209,8 @@ export default {{
     #[test]
     fn host_skips_non_waiting_debts_and_never_marks_non_waiting_seat_stuck() {
         let world = FakeWorld::new("host-waiting-only");
-        let bb_bin = write_fake_bb(&world);
-        write_waiting_setup(&world, &bb_bin);
+        let runner_bin = write_fake_runner(&world);
+        write_waiting_setup(&world, &runner_bin);
 
         let v1 = world.host_once();
         assert_eq!(v1["stuckSeats"], json!([]));
@@ -1168,26 +1254,20 @@ export default {{
     #[test]
     fn host_keeps_manual_role_debts_in_unseated_debts() {
         let world = FakeWorld::new("host-manual-unseated");
-        let bb_bin = write_fake_bb(&world);
         write_installation_module(&world);
-        let cfg = format!(
-            r#"import {{ workSpec }} from "./installation.js";
+        let cfg = r#"import { workSpec } from "./installation.js";
 
-export default {{
+export default {
   name: "manual",
   spec: workSpec,
   initialCases: [
-    {{ kind: "open", protocol: "work", data: {{ title: "Manual work" }} }},
+    { kind: "open", protocol: "work", data: { title: "Manual work" } },
   ],
-  seating: {{
-    runner: "bb",
-    bbBin: {:?},
-    roles: {{ worker: {{ manual: true }} }},
-  }},
-}};
-"#,
-            bb_bin.to_str().unwrap()
-        );
+  seating: {
+    roles: { worker: { manual: true } },
+  },
+};
+"#;
         fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
 
         let view = world.host_once();
@@ -1209,7 +1289,7 @@ export default {{
         assert_eq!(world.read_log(), "");
     }
 
-    fn write_manual_config(world: &FakeWorld, bb_bin: &Path, initial_cases: &str) {
+    fn write_manual_config(world: &FakeWorld, initial_cases: &str) {
         let cfg = format!(
             r#"import {{ workSpec }} from "./installation.js";
 
@@ -1218,13 +1298,10 @@ export default {{
   spec: workSpec,
   initialCases: [{initial_cases}],
   seating: {{
-    runner: "bb",
-    bbBin: {:?},
     roles: {{ worker: {{ manual: true }} }},
   }},
 }};
-"#,
-            bb_bin.to_str().unwrap()
+"#
         );
         fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
     }
@@ -1241,16 +1318,15 @@ export default {{
     #[test]
     fn host_opens_each_initial_case_once_and_a_later_one_on_the_next_run() {
         let world = FakeWorld::new("host-initial-once");
-        let bb_bin = write_fake_bb(&world);
         write_installation_module(&world);
         let first = r#"{ kind: "open", protocol: "work", data: { title: "First" } }"#;
-        write_manual_config(&world, &bb_bin, first);
+        write_manual_config(&world, first);
 
         assert_eq!(unseated_cases(&world.host_once()), vec![json!("c-000001")]);
         assert_eq!(unseated_cases(&world.host_once()), vec![json!("c-000001")]);
 
         let second = r#"{ kind: "open", protocol: "work", data: { title: "Second" } }"#;
-        write_manual_config(&world, &bb_bin, &format!("{first}, {second}"));
+        write_manual_config(&world, &format!("{first}, {second}"));
         assert_eq!(
             unseated_cases(&world.host_once()),
             vec![json!("c-000001"), json!("c-000002")]
@@ -1264,15 +1340,14 @@ export default {{
     #[test]
     fn host_opens_an_initial_case_whose_data_another_case_contains() {
         let world = FakeWorld::new("host-initial-exact");
-        let bb_bin = write_fake_bb(&world);
         write_installation_module(&world);
         let longer =
             r#"{ kind: "open", protocol: "work", data: { title: "Kickoff", note: "first" } }"#;
-        write_manual_config(&world, &bb_bin, longer);
+        write_manual_config(&world, longer);
         assert_eq!(unseated_cases(&world.host_once()), vec![json!("c-000001")]);
 
         let shorter = r#"{ kind: "open", protocol: "work", data: { title: "Kickoff" } }"#;
-        write_manual_config(&world, &bb_bin, &format!("{longer}, {shorter}"));
+        write_manual_config(&world, &format!("{longer}, {shorter}"));
         assert_eq!(
             unseated_cases(&world.host_once()),
             vec![json!("c-000001"), json!("c-000002")]
@@ -1282,10 +1357,9 @@ export default {{
     #[test]
     fn host_refuses_an_initial_case_that_is_not_a_root_open() {
         let world = FakeWorld::new("host-initial-not-open");
-        let bb_bin = write_fake_bb(&world);
         write_installation_module(&world);
         let bind = r#"{ kind: "bind-seat", role: "worker", binding: "all" }"#;
-        write_manual_config(&world, &bb_bin, bind);
+        write_manual_config(&world, bind);
 
         let out = world.telar().args(["host", "--once"]).assert().failure();
         let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
@@ -1398,20 +1472,26 @@ export const closingSpec = {
 };
 "#;
 
-    fn write_closing_setup(world: &FakeWorld, bb_bin: &Path) {
-        write_locked_installation(world, TWO_MOVER_CLOSING_INSTALL_JS);
+    fn write_closing_setup(world: &FakeWorld, runner_bin: &Path) {
+        write_locked_installation(world, &with_fake_runner_fills(TWO_MOVER_CLOSING_INSTALL_JS));
+        let bin = runner_bin.to_str().unwrap();
         let cfg = format!(
             r#"import {{ closingSpec }} from "./installation.js";
 
+const spec = {{
+  ...closingSpec,
+  roster: {{ seating: {{}}, caps: {{}}, grants: {{ closewait: {{ process: [{{ executable: {bin:?}, argsPrefix: [] }}] }} }} }},
+}};
+
 export default {{
   name: "closewait",
-  spec: closingSpec,
+  spec,
   initialCases: [
     {{ kind: "open", protocol: "outcome", data: {{}} }},
   ],
   seating: {{
-    runner: "bb",
-    bbBin: {:?},
+    runner: "closewait/runner/fake/1",
+    options: {{ bin: {bin:?} }},
     roles: {{
       lead: {{ binding: "all" }},
       reader: {{ binding: "case" }},
@@ -1419,8 +1499,7 @@ export default {{
     }},
   }},
 }};
-"#,
-            bb_bin.to_str().unwrap()
+"#
         );
         fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
     }
@@ -1450,8 +1529,8 @@ export default {{
     #[test]
     fn host_wakes_seated_mover_on_two_mover_closing_state() {
         let world = FakeWorld::new("host-two-mover-closing");
-        let bb_bin = write_fake_bb(&world);
-        write_closing_setup(&world, &bb_bin);
+        let runner_bin = write_fake_runner(&world);
+        write_closing_setup(&world, &runner_bin);
 
         let v1 = world.host_once();
         assert_eq!(v1["stuckSeats"], json!([]));
@@ -1507,26 +1586,10 @@ export default {{
         assert_eq!(lead_view["cases"][0]["state"], json!("closed"));
     }
 
-    #[derive(Clone, Copy)]
-    enum ClaudeGrant {
-        Granted,
-        None,
-    }
-
-    fn write_missing_runner_config(
-        world: &FakeWorld,
-        seating_body: &str,
-        claude_grant: ClaudeGrant,
-    ) {
+    fn write_missing_runner_config(world: &FakeWorld, seating_body: &str, grants: &str) {
         if !world.config_dir.join("installation.js").exists() {
             write_installation_module(world);
         }
-        let grants = match claude_grant {
-            ClaudeGrant::Granted => {
-                r#"{ "telar.std": { process: [{ executable: "claude", argsPrefix: [] }] } }"#
-            }
-            ClaudeGrant::None => "{}",
-        };
         let cfg = format!(
             r#"import {{ workSpec }} from "./installation.js";
 
@@ -1568,28 +1631,27 @@ export default {{
     #[test]
     fn host_refuses_a_missing_runner_with_a_code_and_a_fix() {
         let world = FakeWorld::new("host-missing-claude-default");
-        write_missing_runner_config(&world, "", ClaudeGrant::Granted);
+        write_missing_runner_config(
+            &world,
+            "",
+            r#"{ "telar.std": { process: [{ executable: "claude", argsPrefix: [] }] } }"#,
+        );
         let refusal = missing_runner_refusal(&world);
         assert!(refusal["message"].as_str().unwrap().contains("\"claude\""));
         let fix = refusal["fix"].as_str().unwrap();
         assert!(fix.contains("claude") && fix.contains("PATH"));
 
-        let missing_bin = world.root.join("no-such-bb");
+        let missing_bin = world.root.join("no-such-runner");
+        let missing_str = missing_bin.to_str().unwrap();
         write_missing_runner_config(
             &world,
+            &format!(r#"runner: "acme/runner/fake/1", options: {{ bin: {missing_str:?} }},"#),
             &format!(
-                "runner: \"bb\", bbBin: {:?},",
-                missing_bin.to_str().unwrap()
+                "{{ acme: {{ process: [{{ executable: {missing_str:?}, argsPrefix: [] }}] }} }}"
             ),
-            ClaudeGrant::None,
         );
         let explicit = missing_runner_refusal(&world);
-        assert!(
-            explicit["message"]
-                .as_str()
-                .unwrap()
-                .contains(missing_bin.to_str().unwrap())
-        );
+        assert!(explicit["message"].as_str().unwrap().contains(missing_str));
     }
 
     fn trail_fact_kinds(trail: &Path) -> Vec<String> {
@@ -1604,11 +1666,9 @@ export default {{
     #[test]
     fn idle_host_pass_writes_no_clock_advanced_and_replays_exact() {
         let world = FakeWorld::new("host-quiet-clock-idle");
-        let bb_bin = write_fake_bb(&world);
         write_installation_module(&world);
         write_manual_config(
             &world,
-            &bb_bin,
             r#"{ kind: "open", protocol: "work", data: { title: "Quiet" } }"#,
         );
         drop(world.host_once());

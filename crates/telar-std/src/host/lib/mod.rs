@@ -12,8 +12,8 @@ pub use self::runner::{
     parse_runner_report,
 };
 pub use self::seat::{
-    BbProjection, BbSpawnSpec, ClaudeCodeRunner, ClaudeTurnResult, ClaudeTurnSpec, LocalSeatState,
-    SeatAddress, SeatCli, SeatRunnerKind, TELAR_SEAT_ENV, nudge_prompt, start_prompt,
+    ClaudeCodeRunner, ClaudeTurnResult, ClaudeTurnSpec, SeatAddress, SeatCli, TELAR_SEAT_ENV,
+    nudge_prompt, start_prompt,
 };
 
 use thiserror::Error;
