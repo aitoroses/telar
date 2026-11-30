@@ -80,13 +80,35 @@ impl From<ProcessError> for PluginError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RunnerOp {
+    Wake,
+    Poll,
+    End,
+}
+
+impl RunnerOp {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "runner:wake" => Some(Self::Wake),
+            "runner:poll" => Some(Self::Poll),
+            "runner:end" => Some(Self::End),
+            _ => None,
+        }
+    }
+}
+
 enum Fill {
     Point(ExtensionPoint),
     Check(NamespacedName),
+    Runner(RunnerOp),
 }
 
 impl Fill {
     fn parse(raw: &str) -> Result<Self, PluginError> {
+        if let Some(op) = RunnerOp::parse(raw) {
+            return Ok(Self::Runner(op));
+        }
         raw.strip_prefix("check:").map_or_else(
             || {
                 ExtensionPoint::parse(raw)
@@ -107,7 +129,9 @@ impl Fill {
 
     fn parse_in(raw: &str, namespace: &Namespace) -> Result<Self, PluginError> {
         let fill = Self::parse(raw)?;
-        if fill.namespace() != namespace {
+        if let Some(ns) = fill.namespace()
+            && ns != namespace
+        {
             return Err(PluginError::BadDeclare {
                 message: format!("fill {raw} outside granted namespace {namespace}"),
             });
@@ -115,12 +139,42 @@ impl Fill {
         Ok(fill)
     }
 
-    const fn namespace(&self) -> &Namespace {
+    const fn namespace(&self) -> Option<&Namespace> {
         match self {
-            Self::Point(point) => point.namespace(),
-            Self::Check(name) => name.namespace(),
+            Self::Point(point) => Some(point.namespace()),
+            Self::Check(name) => Some(name.namespace()),
+            Self::Runner(_) => None,
         }
     }
+}
+
+type CollectedFills = (
+    BTreeSet<ExtensionPoint>,
+    BTreeSet<NamespacedName>,
+    BTreeSet<RunnerOp>,
+);
+
+fn collect_fills(
+    fills: &[String],
+    expected_namespace: &Namespace,
+) -> Result<CollectedFills, PluginError> {
+    let mut parsed_fills = BTreeSet::new();
+    let mut check_fills = BTreeSet::new();
+    let mut runner_fills = BTreeSet::new();
+    for raw_point in fills {
+        match Fill::parse_in(raw_point, expected_namespace)? {
+            Fill::Point(point) => {
+                parsed_fills.insert(point);
+            }
+            Fill::Check(name) => {
+                check_fills.insert(name);
+            }
+            Fill::Runner(op) => {
+                runner_fills.insert(op);
+            }
+        }
+    }
+    Ok((parsed_fills, check_fills, runner_fills))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +183,7 @@ pub struct DeclaredPlugin {
     name: String,
     fills: BTreeSet<ExtensionPoint>,
     check_fills: BTreeSet<NamespacedName>,
+    runner_fills: BTreeSet<RunnerOp>,
 }
 
 impl DeclaredPlugin {
@@ -138,12 +193,14 @@ impl DeclaredPlugin {
                 message: String::from("first plugin frame must be declare"),
             });
         };
-        let Some(raw_point) = fills.first() else {
-            return Namespace::new(name.clone()).map_err(|err| PluginError::BadDeclare {
-                message: err.to_string(),
-            });
-        };
-        Ok(Fill::parse(raw_point)?.namespace().clone())
+        for raw_point in fills {
+            if let Some(ns) = Fill::parse(raw_point)?.namespace() {
+                return Ok(ns.clone());
+            }
+        }
+        Namespace::new(name.clone()).map_err(|err| PluginError::BadDeclare {
+            message: err.to_string(),
+        })
     }
 
     pub fn from_declare(
@@ -183,19 +240,13 @@ impl DeclaredPlugin {
                 });
             }
         }
-        let mut parsed_fills = BTreeSet::new();
-        let mut check_fills = BTreeSet::new();
-        for raw_point in &fills {
-            match Fill::parse_in(raw_point, expected_namespace)? {
-                Fill::Point(point) => parsed_fills.insert(point),
-                Fill::Check(name) => check_fills.insert(name),
-            };
-        }
+        let (fills, check_fills, runner_fills) = collect_fills(&fills, expected_namespace)?;
         Ok(Self {
             namespace: expected_namespace.clone(),
             name,
-            fills: parsed_fills,
+            fills,
             check_fills,
+            runner_fills,
         })
     }
 
@@ -217,6 +268,18 @@ impl DeclaredPlugin {
     #[must_use]
     pub const fn check_fills(&self) -> &BTreeSet<NamespacedName> {
         &self.check_fills
+    }
+
+    #[must_use]
+    pub const fn runner_fills(&self) -> &BTreeSet<RunnerOp> {
+        &self.runner_fills
+    }
+
+    #[must_use]
+    pub fn has_all_runner_fills(&self) -> bool {
+        self.runner_fills.contains(&RunnerOp::Wake)
+            && self.runner_fills.contains(&RunnerOp::Poll)
+            && self.runner_fills.contains(&RunnerOp::End)
     }
 
     pub fn begin_call(&self, id: String, point: ExtensionPoint) -> Result<ActiveCall, PluginError> {
@@ -311,6 +374,7 @@ fn decode_extensions_object(value: &Value) -> Result<BTreeMap<NamespacedName, Va
 pub struct PluginSet {
     process: Option<ProcessPower>,
     sources: BTreeMap<Namespace, PluginSource>,
+    granted_capabilities: BTreeMap<Namespace, BTreeSet<String>>,
 }
 
 impl PluginSet {
@@ -323,6 +387,7 @@ impl PluginSet {
         Self {
             process: Some(process.clone()),
             sources,
+            granted_capabilities: BTreeMap::new(),
         }
     }
 
@@ -331,10 +396,23 @@ impl PluginSet {
         Self {
             process: None,
             sources: BTreeMap::new(),
+            granted_capabilities: BTreeMap::new(),
         }
     }
 
     pub fn insert_module(&mut self, namespace: Namespace, factory: Arc<dyn TransportFactory>) {
+        self.sources
+            .insert(namespace, PluginSource::Module(factory));
+    }
+
+    pub fn insert_module_with_capabilities(
+        &mut self,
+        namespace: Namespace,
+        factory: Arc<dyn TransportFactory>,
+        capabilities: BTreeSet<String>,
+    ) {
+        self.granted_capabilities
+            .insert(namespace.clone(), capabilities);
         self.sources
             .insert(namespace, PluginSource::Module(factory));
     }
@@ -540,7 +618,9 @@ impl PluginHost {
             PluginSource::Module(factory) => factory.open(startup)?,
         };
         let frame = transport.declare(startup)?;
-        let declared = DeclaredPlugin::from_declare(ns, &BTreeSet::new(), frame)?;
+        let empty = BTreeSet::new();
+        let granted = set.granted_capabilities.get(ns).unwrap_or(&empty);
+        let declared = DeclaredPlugin::from_declare(ns, granted, frame)?;
         self.live.insert(
             ns.clone(),
             LivePlugin {

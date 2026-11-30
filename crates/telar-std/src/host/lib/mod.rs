@@ -1,9 +1,15 @@
 mod nudge;
+mod runner;
 mod seat;
 
 pub use self::nudge::{
     NudgePhase, PassOutcome, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord,
     decide_pass, short_digest,
+};
+pub use self::runner::{
+    CLAUDE_CODE_RUNNER_ID, ClaudeOptions, ClaudeTurnTiming, RunnerReport, RunnerState, RunnerWork,
+    SeatRef, SeatRunnerState, format_utc_iso, parse_claude_options, parse_claude_report,
+    parse_runner_report,
 };
 pub use self::seat::{
     BbProjection, BbSpawnSpec, ClaudeCodeRunner, ClaudeTurnResult, ClaudeTurnSpec, LocalSeatState,
