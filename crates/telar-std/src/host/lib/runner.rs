@@ -1,9 +1,9 @@
 use super::HostStdError;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::BTreeMap;
 use telar_core::case::{Engine, EngineError};
 use telar_core::protocol::{ExactJson, JsonNumber, NonEmptyString, parse_exact_json};
-use telar_core::seat::SeatId;
+use telar_core::seat::{SeatId, SeatKey};
 use telar_core::trail::{Entry, TrailStore, Work};
 use telar_core::world::Clock;
 
@@ -18,12 +18,41 @@ pub enum RunnerState {
     Ended,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum WireSeatKey<'a> {
+    Case { case_id: &'a str },
+    All,
+    Field { field: &'a str, value: &'a str },
+    Ancestor { protocol: &'a str, case_id: &'a str },
+}
+
+fn serialize_seat_key<S: Serializer>(key: &SeatKey, serializer: S) -> Result<S::Ok, S::Error> {
+    let wire = match key {
+        SeatKey::Case { case_id } => WireSeatKey::Case {
+            case_id: case_id.as_str(),
+        },
+        SeatKey::All => WireSeatKey::All,
+        SeatKey::Field { field, value } => WireSeatKey::Field {
+            field: field.as_str(),
+            value: value.as_str(),
+        },
+        SeatKey::Ancestor { protocol, case_id } => WireSeatKey::Ancestor {
+            protocol: protocol.as_str(),
+            case_id: case_id.as_str(),
+        },
+    };
+    wire.serialize(serializer)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeatRef {
     pub installation: String,
     pub seat: String,
     pub role: String,
+    #[serde(serialize_with = "serialize_seat_key")]
+    pub binding: SeatKey,
 }
 
 #[derive(Deserialize)]
@@ -410,6 +439,42 @@ mod tests {
         assert_eq!(
             format_utc_iso(1_767_225_600_250),
             "2026-01-01T00:00:00.250Z"
+        );
+    }
+
+    #[test]
+    fn seat_ref_serializes_seat_key_in_trail_snake_case() {
+        use telar_core::protocol::{CaseId, FieldName, ProtocolName};
+        let render = |binding: SeatKey| {
+            serde_json::to_value(&SeatRef {
+                installation: String::from("acme"),
+                seat: String::from("s-000001"),
+                role: String::from("worker"),
+                binding,
+            })
+            .unwrap()["binding"]
+                .clone()
+        };
+        assert_eq!(
+            render(SeatKey::Case {
+                case_id: CaseId::new("c-000001").unwrap(),
+            }),
+            serde_json::json!({"kind": "case", "case_id": "c-000001"})
+        );
+        assert_eq!(render(SeatKey::All), serde_json::json!({"kind": "all"}));
+        assert_eq!(
+            render(SeatKey::Field {
+                field: FieldName::new("scope").unwrap(),
+                value: NonEmptyString::new("api").unwrap(),
+            }),
+            serde_json::json!({"kind": "field", "field": "scope", "value": "api"})
+        );
+        assert_eq!(
+            render(SeatKey::Ancestor {
+                protocol: ProtocolName::new("sprint").unwrap(),
+                case_id: CaseId::new("c-000001").unwrap(),
+            }),
+            serde_json::json!({"kind": "ancestor", "protocol": "sprint", "case_id": "c-000001"})
         );
     }
 }

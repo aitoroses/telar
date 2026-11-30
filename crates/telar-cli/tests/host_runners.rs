@@ -101,7 +101,7 @@ mod tests {
         "  }\n  return { value: out };\n} } };\n",
         "const fake = defineRunner({ id: \"acme/runner/fake/1\", options: schema,\n",
         "  wake({ seat, prompt, ref, options }, p) {\n",
-        "    const args = ref ? [\"wake-resume\", ref] : [\"wake-new\", seat.seat];\n",
+        "    const args = ref ? [\"wake-resume\", ref, JSON.stringify(seat.binding)] : [\"wake-new\", seat.seat, JSON.stringify(seat.binding)];\n",
         "    const out = p.process({ executable: options.bin ?? \"fake-agent\", args, stdin: prompt, env: { TELAR_SEAT: `${seat.installation}/${seat.seat}` } });\n",
         "    const j = JSON.parse(out.stdout);\n",
         "    return { ref: j.ref, state: j.state, holder: { runner: \"fake\", ...(options.model ? { model: options.model } : {}), thread: j.ref } };\n  },\n",
@@ -133,8 +133,8 @@ mod tests {
         let agent = format!(
             concat!(
                 "#!/bin/sh\nset -eu\nLOG='{}'\nMODE='{}'\ncase \"$1\" in\n",
-                "  wake-new) cat >/dev/null; printf 'WAKE_NEW seat=%s env=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" >> \"$LOG\"; printf '{{\"ref\":\"thread-1\",\"state\":\"working\"}}\\n' ;;\n",
-                "  wake-resume) cat >/dev/null; printf 'WAKE_RESUME ref=%s env=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" >> \"$LOG\"; printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
+                "  wake-new) cat >/dev/null; printf 'WAKE_NEW seat=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"thread-1\",\"state\":\"working\"}}\\n' ;;\n",
+                "  wake-resume) cat >/dev/null; printf 'WAKE_RESUME ref=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
                 "  poll) m=\"$(cat \"$MODE\")\"; printf 'POLL ref=%s mode=%s\\n' \"$2\" \"$m\" >> \"$LOG\"\n",
                 "    case \"$m\" in\n",
                 "      working) printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
@@ -163,7 +163,9 @@ mod tests {
         w.host_once();
         assert!(
             w.log_text()
-                .contains("WAKE_NEW seat=s-000001 env=acme/s-000001")
+                .contains("WAKE_NEW seat=s-000001 env=acme/s-000001 binding={\"kind\":\"case\",\"case_id\":\"c-000001\"}"),
+            "{}",
+            w.log_text()
         );
         let s1 = w.seat_state("s-000001");
         assert_eq!(
