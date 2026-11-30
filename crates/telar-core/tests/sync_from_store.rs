@@ -115,7 +115,7 @@ mod tests {
                     "steps": work_steps(reopen_max, finish_step_name)
                 }
             },
-            "roster": {"seating": {}, "caps": {}, "grants": {}}
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "worker": {"by": "all"}}, "caps": {}, "grants": {}}
         });
         let exact = parse_exact_json(&raw.to_string()).unwrap();
         StoredInstallationSpec::from_exact(exact).admit().unwrap()

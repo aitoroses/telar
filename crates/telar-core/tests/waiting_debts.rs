@@ -64,7 +64,7 @@ mod tests {
                 "msg-case": msg_case_protocol(),
                 "ack-case": ack_case_protocol()
             },
-            "roster": {"seating": {}, "caps": {}, "grants": {}}
+            "roster": {"seating": {}, "bindings": {"user": {"by": "all"}, "cos": {"by": "all"}, "lead": {"by": "all"}}, "caps": {}, "grants": {}}
         });
         InstallationSpec::from_json(&raw.to_string()).unwrap()
     }

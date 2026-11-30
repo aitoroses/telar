@@ -412,27 +412,9 @@ mod tests {
         let area = payload(&[("area", "alpha")]);
         let root = eng.open_case(&ProtocolName::new("conv").unwrap(), area);
         let root = root.unwrap().case_id;
-        let blind = profile == Profile::Blind;
-        let owner = if blind {
-            eng.seat_key_for(&role("owner"), &root).unwrap()
-        } else {
-            SeatKey::All
-        };
-        let area = SeatKey::Ancestor {
-            protocol: ProtocolName::new("conv").unwrap(),
-            case_id: root,
-        };
-        let bindings = [
-            ("cos", SeatKey::All),
-            ("owner", if blind { area } else { owner.clone() }),
-            ("lead", field("project", "alpha")),
-        ];
-        let reader = blind.then_some(("owner", owner));
-        let bound = bindings
-            .into_iter()
-            .chain(reader)
-            .chain([("lead", field("project", "beta"))]);
-        let seats = bound.map(|(r, b)| eng.bind_seat(role(r), b).unwrap().seat_id);
+        let keys = seat_keys(&eng, profile, root);
+        let seats = keys.into_iter();
+        let seats = seats.map(|(r, b)| eng.bind_seat(role(r), b).unwrap().seat_id);
         let seats: Vec<SeatId> = seats.collect();
         late.set(late_seat(seats.len()));
         World {
@@ -624,6 +606,27 @@ mod tests {
 
     fn late_seat(starting: usize) -> u64 {
         u64::try_from(starting).unwrap().checked_add(1).unwrap()
+    }
+
+    fn seat_keys(eng: &Eng, profile: Profile, root: CaseId) -> Vec<(&'static str, SeatKey)> {
+        let blind = profile == Profile::Blind;
+        let owner = if blind {
+            eng.seat_key_for(&role("owner"), &root).unwrap()
+        } else {
+            SeatKey::All
+        };
+        let area = SeatKey::Ancestor {
+            protocol: ProtocolName::new("conv").unwrap(),
+            case_id: root,
+        };
+        let mut keys = vec![
+            ("cos", SeatKey::All),
+            ("owner", if blind { area } else { owner.clone() }),
+            ("lead", field("project", "alpha")),
+        ];
+        keys.extend(blind.then_some(("owner", owner)));
+        keys.push(("lead", field("project", "beta")));
+        keys
     }
 
     fn field(name: &str, value: &str) -> SeatKey {

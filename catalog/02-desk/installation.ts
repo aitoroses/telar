@@ -67,7 +67,7 @@ export const desk = defineInstallation({
       root: topic,
       protocols: [topic],
       messages: [say],
-      roster: { seating: {}, caps: {}, grants: {} },
+      roster: { seating: {}, bindings: { user: { by: "all" } }, caps: {}, grants: {} },
     }),
   pack: (_cfg, spec) => {
     const opened = (id: string, title: string) =>

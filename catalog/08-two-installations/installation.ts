@@ -99,7 +99,7 @@ export const team = defineInstallation({
       root: desk,
       protocols: [desk, help],
       messages: [question, reply],
-      roster: { seating: {}, caps: {}, grants: {} },
+      roster: { seating: {}, bindings: { teammate: { by: "all" } }, caps: {}, grants: {} },
     }),
   pack: (_cfg, spec) => {
     const asked = (id: string, title: string) =>

@@ -47,7 +47,7 @@ mod tests {
                 "task": {
                     "states": ["open", "done"], "start": "open", "final": ["done"], "data": "data", "children": [],
                     "steps": [{"name": "finish", "from": "open", "to": "done", "needs": [answer("Done")], "then": []}]}},
-            "roster": {"seating": {}, "caps": {}, "grants": {}}
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
         });
         InstallationSpec::from_json(&raw.to_string()).unwrap()
     }

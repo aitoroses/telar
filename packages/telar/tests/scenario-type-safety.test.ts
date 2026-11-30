@@ -237,7 +237,8 @@ describe("telar/scenario type safety and runtime validation", () => {
       ],
     } as const;
     const sc = scenario({ id: "demo/runner-report", title: "runner report", spec: demoInstall })
-      .bindSeat("$o", { binding: "all", role: owner })
+      .open("$c", { protocol: work, data: { title: "x" } })
+      .bindSeat("$o", { binding: "case", role: owner, case: "$c" })
       .runnerReport(
         { seat: "$o", report },
         { expect: { trail: { contains: [{ kind: "work-recorded", work_id: "w-1" }] } } },
@@ -247,7 +248,7 @@ describe("telar/scenario type safety and runtime validation", () => {
         { expect: { trail: { absent: [{ kind: "work-recorded" }] } } },
       )
       .build();
-    expect(sc.steps[1]?.input).toEqual({ kind: "runner-report", seat: "$o", report });
+    expect(sc.steps[2]?.input).toEqual({ kind: "runner-report", seat: "$o", report });
     withScratchDir("telar-runner-report-", (dir) => {
       expect(testScenarioWithTelar(dir, JSON.stringify(sc))).toContain("replay ok");
     });

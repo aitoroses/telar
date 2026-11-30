@@ -78,6 +78,8 @@ pub(super) fn error_fix(err: &EngineError) -> String {
     static_error_fix(err).to_owned()
 }
 
+const ONLY_DELIVERED: &str = "read or answer only messages delivered to this seat";
+
 const fn static_error_fix(err: &EngineError) -> &'static str {
     match err {
         EngineError::WrongRole { .. } => "submit from a seat bound to the role that owes this debt",
@@ -96,9 +98,7 @@ const fn static_error_fix(err: &EngineError) -> &'static str {
         | EngineError::SeatNotEligible { .. }
         | EngineError::BindingKindMismatch { .. } => "use an active seat eligible for this case",
         EngineError::DebtNotOpen { .. } => "check current open debts before acting",
-        EngineError::MessageNotDelivered { .. } => {
-            "read or answer only messages delivered to this seat"
-        }
+        EngineError::MessageNotDelivered { .. } => ONLY_DELIVERED,
         EngineError::InvalidMessage { .. } => "check the message kind and payload schema",
         EngineError::UnknownProtocol { .. }
         | EngineError::UnknownRole { .. }

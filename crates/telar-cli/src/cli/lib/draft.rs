@@ -167,17 +167,13 @@ pub(super) fn open_trail_with(
         store,
         clock,
         default_validators(),
-        live.map(|spec| slice::from_ref(spec.cases()))
-            .unwrap_or_default(),
+        live.map_or_default(|spec| slice::from_ref(spec.cases())),
         (Box::new(evaluators), |hook: Option<&NamespacedName>| {
             build_send_gate(hook, &plugins)
         }),
     )
     .map_err(|err| open_engine_err(&err))?
-    .with_role_bindings(
-        live.map(|spec| spec.roster().bindings.clone())
-            .unwrap_or_default(),
-    );
+    .with_role_bindings(live.map_or_default(|spec| spec.roster().bindings.clone()));
     Ok(OpenedTrail { engine, plugins })
 }
 

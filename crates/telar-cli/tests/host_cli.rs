@@ -340,7 +340,6 @@ export default {{
   seating: {{
     runner: "acme/runner/fake/1",
     options: {{ bin: {bin:?} }},
-    roles: {{ worker: {{ binding: "case" }} }},
   }},
   checks: {{ command: [{:?}] }},
 }};
@@ -671,7 +670,6 @@ export default {{
   seating: {{
     runner: "ack-app/runner/fake/1",
     options: {{ bin: {bin:?} }},
-    roles: {{ worker: {{ binding: "case" }} }},
   }},
 }};
 "#
@@ -873,7 +871,6 @@ export default {{
   seating: {{
     runner: "gated/runner/fake/1",
     options: {{ bin: {bin:?} }},
-    roles: {{ worker: {{ binding: "case" }} }},
   }},
 }};
 "#
@@ -1181,15 +1178,15 @@ export default {{
   seating: {{
     runner: "wait/runner/fake/1",
     options: {{ bin: {bin:?} }},
-    roles: {{
-      lead: {{ binding: "all" }},
-      reader: {{ binding: "case" }},
-    }},
   }},
 }};
 "#
         );
         fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    fn bind_case(role: &str, case: &Value) -> String {
+        json!([{"kind": "bind-seat", "role": role, "binding": "case", "case": case}]).to_string()
     }
 
     fn apply_inputs(trail: &Path, inputs: &str) {
@@ -1223,7 +1220,7 @@ export default {{
 
         apply_inputs(
             &world.xdg_data.join("telar/wait/trail.sqlite"),
-            r#"[{"kind":"bind-seat","role":"lead","binding":"all"}]"#,
+            &bind_case("lead", &v1["unseatedDebts"][0]["case"]),
         );
 
         assert_eq!(world.host_once()["stuckSeats"], json!([]));
@@ -1281,7 +1278,7 @@ export default {
 
         apply_inputs(
             &world.xdg_data.join("telar/manual/trail.sqlite"),
-            r#"[{"kind":"bind-seat","role":"worker","binding":"all"}]"#,
+            &bind_case("worker", &unseated[0]["case"]),
         );
 
         let after_bind = world.host_once();
@@ -1493,8 +1490,6 @@ export default {{
     runner: "closewait/runner/fake/1",
     options: {{ bin: {bin:?} }},
     roles: {{
-      lead: {{ binding: "all" }},
-      reader: {{ binding: "case" }},
       user: {{ manual: true }},
     }},
   }},
@@ -1504,10 +1499,10 @@ export default {{
         fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
     }
 
-    fn bind_closewait_lead(world: &FakeWorld) {
+    fn bind_closewait_lead(world: &FakeWorld, case: &Value) {
         apply_inputs(
             &world.xdg_data.join("telar/closewait/trail.sqlite"),
-            r#"[{"kind":"bind-seat","role":"lead","binding":"all"}]"#,
+            &bind_case("lead", case),
         );
         let threads = json!([
             {"id": "thread-1", "title": "telar closewait s-000001 · reader", "status": "idle", "completedTurns": 0},
@@ -1544,7 +1539,7 @@ export default {{
         assert_eq!(v1["unseatedDebts"][0]["role"], json!("lead"));
         assert_eq!(v1["unseatedDebts"][0]["waiting"], json!(false));
 
-        bind_closewait_lead(&world);
+        bind_closewait_lead(&world, &v1["unseatedDebts"][0]["case"]);
         assert_eq!(world.host_once()["stuckSeats"], json!([]));
         assert_eq!(tell_lines(&world).len(), 0);
 
@@ -1606,7 +1601,6 @@ export default {{
   ],
   seating: {{
     {seating_body}
-    roles: {{ worker: {{ binding: "case" }} }},
   }},
 }};
 "#

@@ -88,7 +88,7 @@ mod tests {
                     }]
                 }
             },
-            "roster": { "seating": {}, "caps": {}, "grants": github_grants(mode) }
+            "roster": { "seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": github_grants(mode) }
         })
     }
 

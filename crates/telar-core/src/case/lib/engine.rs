@@ -589,6 +589,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         } else {
             Some(pair_send_gate(spec.cases(), gate)?)
         };
+        let bindings = spec.roster().bindings.clone();
         let cases = spec.into_cases();
         let at = self.clock.now_utc_ms();
         let entry = self.build_adoption_entry(&plan, seat, at)?;
@@ -608,6 +609,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             roster: plan.roster,
         });
         self.cases = cases;
+        self.bindings = bindings;
         if let Some(updated_gate) = next_gate {
             self.send_gate = updated_gate;
         }

@@ -55,7 +55,7 @@ mod tests {
                     {"name": "close-despite-regression", "from": "reviewing", "to": "closed", "needs": [answer(&["user", "chief-of-staff", "lead"], "CloseDespiteRegression"), authorization], "then": []},
                     {"name": "release", "from": "reviewing", "to": "released", "needs": [answer(&["lead"], "Release")], "then": []},
                     {"name": "end-at-released", "from": "released", "to": "closed", "needs": [answer(&["lead"], "EndAtReleased"), deployed], "then": []}]}},
-            "roster": {"seating": {}, "caps": {}, "grants": {}}
+            "roster": {"seating": {}, "bindings": {"user": {"by": "all"}, "chief-of-staff": {"by": "all"}, "lead": {"by": "all"}}, "caps": {}, "grants": {}}
         });
         InstallationSpec::from_json(&raw.to_string()).unwrap()
     }

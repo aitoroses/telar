@@ -88,7 +88,7 @@ export const releases = defineInstallation({
       classes: [usersYes],
       root: train,
       protocols: [train, release],
-      roster: { seating: {}, caps: {}, grants: {} },
+      roster: { seating: {}, bindings: { user: { by: "all" } }, caps: {}, grants: {} },
     }),
   pack: (_cfg, spec) => [
     scenario({

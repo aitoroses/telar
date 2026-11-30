@@ -69,7 +69,7 @@ mod tests {
                     "steps": work_steps(reopen_max, finish_step)
                 }
             },
-            "roster": {"seating": {}, "caps": {}, "grants": {}}
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "worker": {"by": "all"}}, "caps": {}, "grants": {}}
         })
     }
 

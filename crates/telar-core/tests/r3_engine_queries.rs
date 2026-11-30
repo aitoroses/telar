@@ -55,7 +55,7 @@ mod tests {
                 {"name": "ask", "from": "open", "to": "asked", "needs": [], "then": [ask]},
                 {"name": "verify", "from": "asked", "to": "done", "needs": [ci], "then": []},
                 {"name": "end", "from": "asked", "to": "done", "needs": [cos], "then": []}]}},
-            "roster": {"seating": {}, "caps": {}, "grants": {}}})
+            "roster": {"seating": {}, "bindings": {"cos": {"by": "all"}, "owner": {"by": "all"}}, "caps": {}, "grants": {}}})
     }
 
     fn engine(gate: Gate) -> Eng {
