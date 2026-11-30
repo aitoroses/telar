@@ -67,6 +67,11 @@ pub(super) fn error_fix(err: &EngineError) -> String {
     if let EngineError::UnauthorizedClass { class, .. } = err {
         return format!("submit from a seat authorized for class {class}");
     }
+    if let EngineError::AdoptionRefused { .. } = err {
+        return String::from(
+            "use an active governing-class seat and keep open cases' send hook compatible",
+        );
+    }
     static_error_fix(err).to_owned()
 }
 
@@ -113,6 +118,7 @@ const fn static_error_fix(err: &EngineError) -> &'static str {
         | EngineError::EvaluatorFailed { .. }
         | EngineError::AmbiguousStep { .. }
         | EngineError::NoDecision { .. }
+        | EngineError::AdoptionRefused { .. }
         | EngineError::InvalidAnswerShape { .. }
         | EngineError::WrongSeatLabel { .. }
         | EngineError::UnauthorizedClass { .. }
@@ -125,6 +131,13 @@ const fn static_error_fix(err: &EngineError) -> &'static str {
 pub(super) fn role_guide(spec: &CasesSpec, role: &RoleName) -> Option<String> {
     spec.role_guides()
         .get(role)
+        .map(|g| g.render_lenient(&DataMap::new()))
+}
+
+pub(super) fn class_guide(spec: &CasesSpec, class: &ClassName) -> Option<String> {
+    spec.classes()
+        .get(class)
+        .and_then(|decl| decl.guide.as_ref())
         .map(|g| g.render_lenient(&DataMap::new()))
 }
 

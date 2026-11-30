@@ -525,8 +525,10 @@ mod tests {
             root: dir.to_str().unwrap().to_owned(),
         };
         let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
-        let files = FilesPower::from_grant(grant).unwrap();
-        let db = files.open_sqlite("p3.sqlite").unwrap();
+        let db = FilesPower::from_grant(grant)
+            .unwrap()
+            .open_sqlite("p3.sqlite")
+            .unwrap();
         let store = SqliteTrailStore::open_granted(db).unwrap();
         let v1 = InstallationSpec::from_json(&guided_spec_json("v1").to_string()).unwrap();
         let v2 = InstallationSpec::from_json(&guided_spec_json("v2").to_string()).unwrap();
@@ -538,33 +540,33 @@ mod tests {
             (Box::new(NoEvaluators), None),
         )
         .unwrap();
+        let work = ProtocolName::new("work").unwrap();
+        let worker = RoleName::new("worker").unwrap();
         let c1 = eng
             .open_case(
-                &ProtocolName::new("work").unwrap(),
+                &work,
                 json_obj(&json!({"item": "alpha", "branch": "main", "file": "v1.rs"})),
             )
             .unwrap()
             .case_id;
         let s1 = eng
-            .bind_seat(
-                RoleName::new("worker").unwrap(),
-                SeatBinding::Case { case_id: c1 },
-            )
+            .bind_seat(worker.clone(), SeatBinding::Case { case_id: c1 })
             .unwrap()
             .seat_id;
-        eng.adopt_spec(v2).unwrap();
+        let gov = eng
+            .bind_seat(worker.clone(), SeatBinding::All)
+            .unwrap()
+            .seat_id;
+        eng.adopt_spec(v2, &gov, None).unwrap();
         let c2 = eng
             .open_case(
-                &ProtocolName::new("work").unwrap(),
+                &work,
                 json_obj(&json!({"item": "beta", "branch": "dev", "file": "v2.rs"})),
             )
             .unwrap()
             .case_id;
         let s2 = eng
-            .bind_seat(
-                RoleName::new("worker").unwrap(),
-                SeatBinding::Case { case_id: c2 },
-            )
+            .bind_seat(worker, SeatBinding::Case { case_id: c2 })
             .unwrap()
             .seat_id;
         (trail, s1.as_str().to_owned(), s2.as_str().to_owned())
