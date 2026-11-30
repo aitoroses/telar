@@ -1,6 +1,5 @@
 #[cfg(test)]
 mod tests {
-    include!("common/mod.rs");
     use std::time::{Duration, Instant};
     use telar_core::case::{DebtSubject::State, Engine, replay_from_store};
     use telar_core::protocol::{
@@ -8,7 +7,7 @@ mod tests {
         StoredInstallationSpec, ValidatorRegistry,
     };
     use telar_core::seat::SeatKey;
-    use telar_core::trail::TrailStore;
+    use telar_core::trail::{MemoryTrailStore, TrailStore};
     use telar_core::world::{ManualClock, NoEvaluators, TimestampMs};
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"replay-growth","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"d":{"kind":"struct","fields":{"area":{"schema":{"kind":"ref","schema":"str"}}}},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"ref","schema":"str"}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"},"reader":{"view":"lineage"}},"checks":{},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"finish","from":"open","to":"done","needs":[{"kind":"answer","roles":["lead"],"shape":"ans"}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
