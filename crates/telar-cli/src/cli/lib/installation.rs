@@ -9,7 +9,6 @@ use super::sdk::{is_sdk_module_key, is_sdk_specifier, sdk_js_modules};
 use super::typescript::strip_types;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
-use std::env;
 use std::path::Path;
 use std::sync::Arc;
 use telar_core::case::Refusal;
@@ -53,12 +52,6 @@ struct LockedModule {
 type InstallationPlugin = (Namespace, Arc<JsFactory>);
 type VerifiedInstallation = (String, VerifiedModule);
 
-pub(super) fn load_installation() -> Result<Option<InstallationPlugin>, Refusal> {
-    let cwd = env::current_dir()
-        .map_err(|err| installation_error(format!("failed to resolve working directory: {err}")))?;
-    load_installation_in(&cwd)
-}
-
 pub(super) fn load_installation_in(dir: &Path) -> Result<Option<InstallationPlugin>, Refusal> {
     let Some((source, module)) = verified_installation_in(dir)? else {
         return Ok(None);
@@ -66,12 +59,6 @@ pub(super) fn load_installation_in(dir: &Path) -> Result<Option<InstallationPlug
     plugin_factory(&source, module)
         .map(Some)
         .map_err(installation_error)
-}
-
-pub(super) fn verified_installation() -> Result<Option<VerifiedInstallation>, Refusal> {
-    let cwd = env::current_dir()
-        .map_err(|err| installation_error(format!("failed to resolve working directory: {err}")))?;
-    verified_installation_in(&cwd)
 }
 
 pub(super) fn verified_installation_in(
@@ -97,12 +84,6 @@ pub(super) fn verified_installation_in(
         )));
     }
     Ok(Some((first.source, first.prepared)))
-}
-
-pub(super) fn evaluate_locked_config() -> Result<EvaluatedConfig, Refusal> {
-    let cwd = env::current_dir()
-        .map_err(|err| installation_error(format!("failed to resolve working directory: {err}")))?;
-    evaluate_locked_config_in(&cwd)
 }
 
 pub(super) fn evaluate_locked_config_in(dir: &Path) -> Result<EvaluatedConfig, Refusal> {
@@ -280,13 +261,7 @@ fn invalid_lock(message: String) -> Refusal {
     cli_refusal("INVALID_LOCK", message, "run telar check")
 }
 
-pub(super) fn read_module(source: &str) -> Result<Vec<u8>, String> {
-    let cwd =
-        env::current_dir().map_err(|err| format!("failed to resolve working directory: {err}"))?;
-    read_module_in(&cwd, source)
-}
-
-fn read_module_in(dir: &Path, source: &str) -> Result<Vec<u8>, String> {
+pub(super) fn read_module_in(dir: &Path, source: &str) -> Result<Vec<u8>, String> {
     if let Some(release) = GitHubRelease::parse(source)? {
         return release.module();
     }

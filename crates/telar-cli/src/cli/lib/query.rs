@@ -2,7 +2,7 @@ use super::Streams;
 use super::configuration::{installation_call_with, refuse};
 use super::context::Context;
 use super::home::{CliEnv, InstallationHome};
-use super::installation::verified_installation;
+use super::installation::verified_installation_in;
 use super::js_transport::JsTransport;
 use super::read_model::{Now, select_with_read_model};
 use super::refusal::{cli_refusal, render_refusal};
@@ -10,6 +10,7 @@ use super::std_queries::{QueryFailure, open_readonly_store, try_run_std_query};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
+use std::path::Path;
 use telar_core::case::Refusal;
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_store::sqlite::SelectError;
@@ -33,7 +34,7 @@ enum Resolved {
 pub(super) fn cmd_query<O: Write, E: Write>(
     name: &str,
     args: &[String],
-    context: &Context,
+    (context, dir): (&Context, &Path),
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
@@ -45,7 +46,7 @@ pub(super) fn cmd_query<O: Write, E: Write>(
             "Run telar show <query> without TELAR_SEAT.",
         );
     }
-    match run_query(name, args, context, cli_env) {
+    match run_query(name, args, (context, dir), cli_env) {
         Ok(rows) => {
             writeln!(streams.out, "{}", json!({ "query": name, "rows": rows }))?;
             Ok(ExitCode::SUCCESS)
@@ -75,23 +76,25 @@ fn failure((code, message): QueryFailure) -> Refusal {
 fn run_query(
     name: &str,
     args: &[String],
-    context: &Context,
+    (context, dir): (&Context, &Path),
     cli_env: &CliEnv,
 ) -> Result<Value, Refusal> {
     let home = context.home(cli_env)?;
     if let Some(result) = try_run_std_query(name, args, &home) {
         return result.map_err(failure);
     }
-    run_declared_query(name, args, &home)
+    run_declared_query(name, args, (&home, dir))
 }
 
 fn run_declared_query(
     name: &str,
     args: &[String],
-    home: &InstallationHome,
+    (home, dir): (&InstallationHome, &Path),
 ) -> Result<Value, Refusal> {
     let failed = |message: String| failure(("QUERY_FAILED", message));
-    let Some((_, module)) = verified_installation().map_err(|r| failed(render_refusal(&r)))? else {
+    let Some((_, module)) =
+        verified_installation_in(dir).map_err(|r| failed(render_refusal(&r)))?
+    else {
         return Err(failed(String::from(
             "telar.config.ts imports no installation",
         )));

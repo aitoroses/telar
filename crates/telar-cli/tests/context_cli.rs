@@ -70,6 +70,21 @@ mod tests {
     }
 
     #[test]
+    fn a_seat_of_another_instance_is_refused_inside_this_configuration() {
+        let home = checkable("context-mismatch");
+        let mut cmd = home.telar();
+        cmd.env("TELAR_SEAT", "other/s-000001").arg("check");
+        let output = cmd.assert().failure().get_output().clone();
+        let refusal: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(refusal["code"], json!("CONFIG_MISMATCH"));
+        let message = refusal["message"].as_str().unwrap();
+        assert!(
+            message.contains("other") && message.contains("fixture"),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn with_no_rule_a_verb_is_refused_with_the_order() {
         let home = Home::fixture("context-none");
         let dir = elsewhere(&home);

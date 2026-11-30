@@ -50,28 +50,23 @@ pub(super) fn cmd_show<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let resolved = match resolve_show_context(cli_env) {
-        Ok(r) => r,
-        Err(msg) => return fail_err(streams.err, &msg),
-    };
     let mode = match args {
         ShowArgs::Show => TrailMode::ReadOnly,
         ShowArgs::Read(_) => TrailMode::ReadWrite,
     };
-    let opened = match resolved.seat.as_ref() {
-        Some(seat) => open_seat_trail(&resolved.home, seat.as_str(), mode),
-        None => open_trail_from(&resolved.trail, mode, InstallationSource::Cwd),
+    let opened = Context::resolve(cli_env)
+        .and_then(|context| open_for(&context, cli_env, mode))
+        .map_err(|refusal| render_refusal(&refusal));
+    let (mut opened, home, seat) = match opened {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(msg)) | Err(msg) => return fail_err(streams.err, &msg),
     };
-    let mut opened = match opened {
-        Ok(o) => o,
-        Err(msg) => return fail_err(streams.err, &msg),
-    };
-    let res = match (args, resolved.seat) {
+    let res = match (args, seat) {
         (ShowArgs::Show, Some(seat_id)) => {
             seat_view(&opened.engine, &seat_id).map(|v| v.to_string())
         }
         (ShowArgs::Show, None) => {
-            host_view_with_home(&opened.engine, Some(&resolved.home)).map(|v| v.to_string())
+            host_view_with_home(&opened.engine, Some(&home)).map(|v| v.to_string())
         }
         (ShowArgs::Read(message), Some(seat_id)) => record_read(&mut opened, &seat_id, message),
         (ShowArgs::Read(_), None) => Err(String::from("INVALID_SEAT: TELAR_SEAT is not set")),
@@ -86,27 +81,26 @@ pub(super) fn cmd_show<O: Write, E: Write>(
     }
 }
 
-struct ResolvedShow {
-    trail: String,
-    seat: Option<SeatId>,
-    home: InstallationHome,
-}
+type Opened = (OpenedTrail, InstallationHome, Option<SeatId>);
 
-fn resolve_show_context(cli_env: &CliEnv) -> Result<ResolvedShow, String> {
-    let rendered = |refusal: Refusal| render_refusal(&refusal);
-    let context = Context::resolve(cli_env).map_err(rendered)?;
-    let home = context.home(cli_env).map_err(rendered)?;
-    let seat = if let Some(address) = context.seat() {
-        Some(SeatId::new(&address.seat).map_err(|e| format!("INVALID_SEAT: {e}"))?)
-    } else {
-        context.enter_config_dir(cli_env).map_err(rendered)?;
-        None
+fn open_for(
+    context: &Context,
+    cli_env: &CliEnv,
+    mode: TrailMode,
+) -> Result<Result<Opened, String>, Refusal> {
+    let home = context.home(cli_env)?;
+    let Some(address) = context.seat() else {
+        let dir = context.require_config_dir(cli_env)?;
+        return Ok(home.trail_path_str().and_then(|trail| {
+            open_trail_from(&trail, mode, InstallationSource::Dir(&dir))
+                .map(|opened| (opened, home, None))
+        }));
     };
-    Ok(ResolvedShow {
-        trail: home.trail_path_str()?,
-        seat,
-        home,
-    })
+    Ok(SeatId::new(&address.seat)
+        .map_err(|e| format!("INVALID_SEAT: {e}"))
+        .and_then(|seat| {
+            open_seat_trail(&home, seat.as_str(), mode).map(|opened| (opened, home, Some(seat)))
+        }))
 }
 
 fn record_read(
