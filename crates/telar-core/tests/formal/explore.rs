@@ -386,8 +386,13 @@ mod tests {
             } else {
                 json!({"by": "all"})
             };
-            spec["roster"]["bindings"] = json!({"cos": {"by": "all"}, "owner": owner,
-                "lead": {"by": "field", "field": "project"}});
+            let lead = if profile == Profile::Acks {
+                json!({"by": "ancestor", "protocol": "conv"})
+            } else {
+                json!({"by": "field", "field": "project"})
+            };
+            spec["roster"]["bindings"] =
+                json!({"cos": {"by": "all"}, "owner": owner, "lead": lead});
             let stored = StoredInstallationSpec::from_json_str(&spec.to_string());
             stored.unwrap().admit().unwrap()
         })
@@ -594,14 +599,14 @@ mod tests {
 
     fn story(path: &[Op]) -> String {
         let mut w = build(&path[..1]);
-        let (reader, keyed) = if matches!(path[0], Op::Start(Profile::Blind)) {
-            (", owner@c-000001", ", owner@area=alpha")
-        } else {
-            ("", "")
+        let seats = match w.profile {
+            Profile::Acks => "owner, lead@conv:c-000001",
+            Profile::Blind => {
+                "owner@area=alpha, lead@project=alpha, owner@c-000001, lead@project=beta"
+            }
+            Profile::Base => "owner, lead@project=alpha, lead@project=beta",
         };
-        let mut steps = vec![format!(
-            "open conv area=alpha; seat cos, owner, lead@project=alpha{reader}, lead@project=beta, lead@conv:c-000001{keyed}"
-        )];
+        let mut steps = vec![format!("open conv area=alpha; seat cos, {seats}")];
         for op in &path[1..] {
             steps.push(describe(&w, *op));
             drop(apply(&mut w, *op));
@@ -625,11 +630,19 @@ mod tests {
         } else {
             owner.clone()
         };
-        let mut keys = vec![
-            ("cos", SeatKey::All),
-            ("owner", keyed),
-            ("lead", field("project", "alpha")),
-        ];
+        let mut keys = vec![("cos", SeatKey::All), ("owner", keyed)];
+        if profile == Profile::Acks {
+            let conv = ProtocolName::new("conv").unwrap();
+            keys.push((
+                "lead",
+                SeatKey::Ancestor {
+                    protocol: conv,
+                    case_id: root.clone(),
+                },
+            ));
+            return keys;
+        }
+        keys.push(("lead", field("project", "alpha")));
         keys.extend(blind.then_some(("owner", owner)));
         keys.push(("lead", field("project", "beta")));
         keys
