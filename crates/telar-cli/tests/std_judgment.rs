@@ -1,6 +1,9 @@
+mod support;
+
 #[cfg(test)]
 mod tests {
-    use assert_cmd::Command;
+    use super::support::Home;
+    use assert_cmd::assert::Assert;
     use predicates::str::contains;
     use rusqlite::Connection;
     use serde_json::{Value, json};
@@ -63,24 +66,44 @@ mod tests {
                 "option": pick.0, "probability": pick.1 })
     }
 
+    fn replay(trail: impl AsRef<Path>) -> (Assert, String) {
+        let home = Home::new("judgment-replay", "judgment");
+        let dst = home.trail();
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::copy(trail, &dst).unwrap();
+        let assert = home.seat("s-000001").arg("replay").assert();
+        (assert, dst.display().to_string())
+    }
+
+    fn replay_fails(trail: impl AsRef<Path>, reason: &str) {
+        let (assert, path) = replay(trail);
+        assert
+            .code(1)
+            .stderr(contains(r#""code":"REPLAY_FAILED""#))
+            .stderr(contains(format!("{path}: ")))
+            .stderr(contains(reason));
+    }
+
+    fn valid(file: &Path) {
+        let outcome = run(file, None, &[]).unwrap();
+        assert!(
+            !matches!(outcome, ScenarioOutcome::Invalid { .. }),
+            "{}: {outcome:?}",
+            file.display()
+        );
+    }
+
     fn drive(name: &str, spec: &Value, steps: &[Value]) {
         let dir = scratch(name).unwrap();
         let (file, trail) = (dir.join("s.scenario.json"), dir.join("t.sqlite"));
         let scenario = json!({ "format": "telar.scenario/1", "id": format!("std-judgment/{name}"),
                                "title": name, "spec": spec, "steps": steps });
         fs::write(&file, scenario.to_string()).unwrap();
-        let telar = || Command::cargo_bin("telar").unwrap();
-        telar()
-            .args(["check", "scenario", file.to_str().unwrap()])
-            .assert()
-            .code(0)
-            .stdout(contains("VALID"));
         write_trail(&file, &trail, &[]).unwrap();
-        telar()
-            .args(["scenario", "replay", trail.to_str().unwrap()])
-            .assert()
+        let (assert, path) = replay(&trail);
+        assert
             .code(0)
-            .stdout(contains("REPLAY_OK"));
+            .stdout(contains(format!("REPLAY_OK judgment ({path})")));
     }
 
     fn ship_it_input() -> Value {
@@ -152,32 +175,15 @@ mod tests {
         let scenario = json!({ "format": "telar.scenario/1", "id": "std-judgment/score", "title": "score",
                                "spec": full_spec("kind-score-3"), "steps": [open("score-it", &json!("x"))] });
         fs::write(&file, scenario.to_string()).unwrap();
-        let telar = || {
-            let mut cmd = Command::cargo_bin("telar").unwrap();
-            cmd.current_dir(&dir).env("PATH", "");
-            cmd
-        };
-        telar()
-            .args(["check", "scenario", file.to_str().unwrap()])
-            .assert()
-            .code(0)
-            .stdout(contains("VALID"));
-        fs::write(dir.join("installation.mjs"), installation(&[scenario])).unwrap();
-        telar()
-            .args(["init", "./installation.mjs"])
-            .assert()
-            .success();
-        telar()
+        valid(&file);
+        let home = Home::installed("score-home", "fixture", &installation(&[scenario]));
+        home.telar()
             .arg("test")
             .assert()
             .code(2)
             .stderr(contains("UNSUPPORTED test 0 (std-judgment/score):"))
             .stderr(contains("spec.checks.score-it.policy.evaluator"))
             .stderr(contains("check.computed"));
-    }
-
-    fn telar() -> Command {
-        Command::cargo_bin("telar").unwrap()
     }
 
     fn write_scenario(dir: &Path, name: &str, spec: &Value, steps: &[Value]) -> String {
@@ -200,8 +206,7 @@ mod tests {
         let file = write_scenario(&dir, "cut", &full_spec("choice-struct-3"), &steps);
         let trail = dir.join("t.sqlite");
         write_trail(Path::new(&file), &trail, &[]).unwrap();
-        let trail = trail.to_str().unwrap();
-        let conn = Connection::open(trail).unwrap();
+        let conn = Connection::open(&trail).unwrap();
         let first_check: i64 = conn
             .query_row(
                 "SELECT MIN(seq) FROM facts WHERE kind = 'check-observed'",
@@ -214,32 +219,19 @@ mod tests {
         ))
         .unwrap();
         drop(conn);
-        telar()
-            .args(["scenario", "replay", trail])
-            .assert()
-            .code(1)
-            .stderr(contains("REPLAY_ERROR"))
-            .stderr(contains("not taken"));
+        replay_fails(&trail, "not taken");
     }
 
     const REVIEW: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/review2");
 
     #[test]
     fn a_trail_live_could_never_write_fails_replay() {
-        let dir = scratch("never-written").unwrap();
         for (name, reason) in [
             ("exclusive-altered", "hold together"),
             ("blocked-true-altered", "no exit of deciding state"),
             ("memo-any-conflict", "answered differently"),
         ] {
-            let trail = dir.join(format!("{name}.sqlite"));
-            fs::copy(format!("{REVIEW}/{name}.sqlite"), &trail).unwrap();
-            telar()
-                .args(["scenario", "replay", trail.to_str().unwrap()])
-                .assert()
-                .code(1)
-                .stderr(contains("REPLAY_ERROR"))
-                .stderr(contains(reason));
+            replay_fails(format!("{REVIEW}/{name}.sqlite"), reason);
         }
     }
 
@@ -247,13 +239,6 @@ mod tests {
     fn a_ladder_with_string_or_extra_thresholds_is_invalid_before_play() {
         for (name, reason) in [("ladder-typed", "only numbers"), ("ladder-extra", "got 3")] {
             let file = format!("{REVIEW}/{name}.scenario.json");
-            telar()
-                .args(["check", "scenario"])
-                .arg(&file)
-                .assert()
-                .code(1)
-                .stderr(contains("INVALID"))
-                .stderr(contains(reason));
             assert_invalid_before_play(&file, reason);
         }
     }
@@ -291,13 +276,6 @@ mod tests {
             &json!({ "states": { "$c": "settled-yes" } }),
         ));
         let file = write_scenario(&dir, "short", &spec, &steps);
-        telar()
-            .args(["check", "scenario"])
-            .arg(&file)
-            .assert()
-            .code(1)
-            .stderr(contains("INVALID"))
-            .stderr(contains("needs 2 thresholds"));
         assert_invalid_before_play(&file, "needs 2 thresholds");
     }
 
@@ -339,10 +317,6 @@ mod tests {
         let dir = scratch("child-score-3").unwrap();
         let (spec, open) = as_child("kind-score-3", &json!(["agreed", "decided"]), &json!("x"));
         let file = write_scenario(&dir, "score", &spec, &[open]);
-        telar()
-            .args(["check", "scenario", &file])
-            .assert()
-            .code(0)
-            .stdout(contains("VALID"));
+        valid(Path::new(&file));
     }
 }

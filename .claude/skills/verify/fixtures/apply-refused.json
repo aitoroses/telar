@@ -1,5 +1,0 @@
-[
-  { "kind": "cancel", "case": "c-000002", "reason": "superseded" },
-  { "kind": "cancel", "case": "c-000009", "reason": "no such case" },
-  { "kind": "open", "protocol": "p", "data": { "project": "never" } }
-]

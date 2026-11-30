@@ -1,11 +1,10 @@
-import { execFileSync } from "node:child_process";
+import { type SpawnSyncReturns, execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inject } from "vitest";
 import type { TelarScenarioV1 } from "../src/scenario.js";
-import type { TelarSpecV1 } from "../src/spec.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT: string = resolve(here, "..", "..", "..");
@@ -25,20 +24,21 @@ export function withScratchDir<T>(prefix: string, fn: (dir: string) => T): T {
   }
 }
 
-export function admitWithTelar(spec: TelarSpecV1): { readonly showJson: string } {
+/** Installs the spec as a fresh installation's spec and returns `telar host --once`'s host view. */
+export function admitWithTelar(spec: unknown): { readonly showJson: string } {
   const bin = telarBinary();
   return withScratchDir("telar-spec-admit-", (dir) => {
-    const specFile = join(dir, "spec.json");
-    const trailFile = join(dir, "trail.sqlite");
-    writeFileSync(specFile, JSON.stringify(spec, null, 2), "utf8");
-    execFileSync(bin, ["apply", "--trail", trailFile, "--spec", specFile, "-"], {
+    writeFileSync(join(dir, "installation.mjs"), installationModule(spec, []), "utf8");
+    const env = {
+      ...process.env,
+      XDG_CONFIG_HOME: join(dir, "xdg-config"),
+      XDG_DATA_HOME: join(dir, "xdg-data"),
+      XDG_STATE_HOME: join(dir, "xdg-state"),
+    };
+    execFileSync(bin, ["init", "./installation.mjs"], { cwd: dir, env, stdio: "pipe" });
+    const showJson = execFileSync(bin, ["host", "--once"], {
       cwd: dir,
-      input: "[]",
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const showJson = execFileSync(bin, ["show", "--trail", trailFile, "--json"], {
-      cwd: dir,
+      env,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -46,11 +46,10 @@ export function admitWithTelar(spec: TelarSpecV1): { readonly showJson: string }
   });
 }
 
-/** An installation module named `fixture` whose `install:test` returns the one scenario. */
-function installationOf(scenarioJson: string): string {
-  return `const scenario = ${scenarioJson};
-const spec = scenario.spec;
-const tests = [{ scenario }];
+/** An installation module named `fixture` with this spec, whose `install:test` returns the scenarios. */
+function installationModule(spec: unknown, scenarios: readonly unknown[]): string {
+  return `const spec = ${JSON.stringify(spec)};
+const tests = ${JSON.stringify(scenarios.map((scenario) => ({ scenario })))};
 export const fixture = { config: (settings) => settings };
 export const declare = { type: "declare", v: 1, name: "fixture", capabilities: [], opens: [], fills: [], wraps: [] };
 export function call(frame) {
@@ -64,27 +63,36 @@ export function call(frame) {
 `;
 }
 
-/** Checks the scenario with `telar check scenario`, then runs it with `telar test` in a fresh installation. */
-export function testScenarioWithTelar(dir: string, scenarioJson: string): string {
+function specOf(scenario: unknown): unknown {
+  return typeof scenario === "object" && scenario !== null && "spec" in scenario
+    ? scenario.spec
+    : undefined;
+}
+
+/** Runs the scenario with `telar test` in a fresh installation whose `install:test` returns it. */
+export function spawnTelarTest(dir: string, scenarioJson: string): SpawnSyncReturns<string> {
   const bin = telarBinary();
-  const scenarioFile = join(dir, "case.scenario.json");
-  writeFileSync(scenarioFile, scenarioJson, "utf8");
-  execFileSync(bin, ["check", "scenario", scenarioFile], {
-    cwd: dir,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  writeFileSync(join(dir, "installation.mjs"), installationOf(scenarioJson), "utf8");
+  const scenario: unknown = JSON.parse(scenarioJson);
+  writeFileSync(
+    join(dir, "installation.mjs"),
+    installationModule(specOf(scenario), [scenario]),
+    "utf8",
+  );
   execFileSync(bin, ["init", "./installation.mjs"], {
     cwd: dir,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
-  return execFileSync(bin, ["test"], {
-    cwd: dir,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  return spawnSync(bin, ["test"], { cwd: dir, encoding: "utf8" });
+}
+
+/** Runs the scenario with `telar test` in a fresh installation and returns its stdout; throws if it fails. */
+export function testScenarioWithTelar(dir: string, scenarioJson: string): string {
+  const res = spawnTelarTest(dir, scenarioJson);
+  if (res.status !== 0) {
+    throw new Error(`telar test failed (${res.status}): ${res.stdout}\n${res.stderr}`);
+  }
+  return res.stdout;
 }
 
 export function runScenarioWithTelar(sc: TelarScenarioV1): string {

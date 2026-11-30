@@ -1,6 +1,0 @@
-[
-  { "kind": "open", "protocol": "work", "data": {} },
-  { "kind": "bind-seat", "binding": "all", "role": "writer" },
-  { "kind": "bind-seat", "binding": "all", "role": "lead" },
-  { "kind": "message", "case": "c-000001", "seat": "s-000001", "toRole": "lead", "messageKind": "brief", "payload": { "text": "secret plan" } }
-]

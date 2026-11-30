@@ -1,11 +1,11 @@
+use super::Streams;
 use super::config::load_installation_name_from_cwd;
 use super::draft::{
-    OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, open_seat_trail, open_trail,
+    OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, open_seat_trail, open_trail_from,
 };
 use super::home::{CliEnv, InstallationHome};
-use super::plugins::{PluginArgParser, PluginSpec};
+use super::plugins::InstallationSource;
 use super::refusal::{cli_refusal, render_refusal};
-use super::{Streams, req_flag_val};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::io::{self, Write};
@@ -22,15 +22,9 @@ use telar_store::sqlite::SqliteTrailStore;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
 
-pub(super) struct ShowArgs {
-    trail: Option<String>,
-    request: Request,
-    plugins: Vec<PluginSpec>,
-}
-
-enum Request {
-    Show(Option<SeatId>),
-    Read(Option<SeatId>, FactId),
+pub(super) enum ShowArgs {
+    Show,
+    Read(FactId),
 }
 
 #[derive(Clone, Copy)]
@@ -39,60 +33,15 @@ pub(super) enum Verb {
     Read,
 }
 
-const SHOW_USAGE: &str = "usage: telar show [--trail <db> [--seat <id>] --json [--plugin ...]]";
-const READ_USAGE: &str =
-    "usage: telar read [<message> | --trail <db> --seat <id> --message <id> [--plugin ...]]";
-
 pub(super) fn parse_show_args(rest: &[String], verb: Verb) -> Result<ShowArgs, String> {
-    let (mut trail, mut seat, mut message, mut json) = (None, None, None, false);
-    let mut parser = PluginArgParser::default();
-    let mut iter = rest.iter();
-    while let Some(arg) = iter.next() {
-        match (verb, arg.as_str()) {
-            (_, "--plugin") => parser.start_plugin(req_flag_val(&mut iter, "--plugin")?)?,
-            (_, "--exec") => parser.set_exec(req_flag_val(&mut iter, "--exec")?)?,
-            (_, "--arg") => parser.push_arg(req_flag_val(&mut iter, "--arg")?)?,
-            (_, "--trail") => trail = Some(req_flag_val(&mut iter, "--trail")?.to_owned()),
-            (_, "--seat") => {
-                let raw = req_flag_val(&mut iter, "--seat")?;
-                seat = Some(SeatId::new(raw).map_err(|e| format!("INVALID_SEAT: {e}"))?);
-            }
-            (Verb::Read, "--message") => {
-                let raw = req_flag_val(&mut iter, "--message")?;
-                message = Some(FactId::new(raw).map_err(|e| format!("INVALID_MESSAGE: {e}"))?);
-            }
-            (Verb::Show, "--json") => json = true,
-            (Verb::Read, other) if !other.starts_with('-') && message.is_none() => {
-                message = Some(FactId::new(other).map_err(|e| format!("INVALID_MESSAGE: {e}"))?);
-            }
-            (_, other) => return Err(format!("unknown argument {other}")),
-        }
-        if !matches!(arg.as_str(), "--plugin" | "--exec" | "--arg") {
-            parser.finish_active()?;
-        }
+    match (verb, rest) {
+        (Verb::Show, []) => Ok(ShowArgs::Show),
+        (Verb::Read, [message]) if !message.starts_with('-') => FactId::new(message)
+            .map(ShowArgs::Read)
+            .map_err(|e| format!("INVALID_MESSAGE: {e}")),
+        (Verb::Show, _) => Err(String::from("usage: telar show [<query>]")),
+        (Verb::Read, _) => Err(String::from("usage: telar read <message>")),
     }
-    let plugins = parser.finish()?;
-    let request = match (verb, &trail, seat, message) {
-        (Verb::Show, Some(_), seat, None) if json => Some(Request::Show(seat)),
-        (Verb::Show, None, None, None) => Some(Request::Show(None)),
-        (Verb::Read, Some(_), Some(seat), Some(message)) => {
-            Some(Request::Read(Some(seat), message))
-        }
-        (Verb::Read, None, None, Some(message)) => Some(Request::Read(None, message)),
-        _ => None,
-    };
-    let usage = match verb {
-        Verb::Show => SHOW_USAGE,
-        Verb::Read => READ_USAGE,
-    };
-    let Some(request) = request else {
-        return Err(usage.to_owned());
-    };
-    Ok(ShowArgs {
-        trail,
-        request,
-        plugins,
-    })
 }
 
 pub(super) fn cmd_show<O: Write, E: Write>(
@@ -100,35 +49,31 @@ pub(super) fn cmd_show<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let resolved = match resolve_show_context(args, cli_env) {
+    let resolved = match resolve_show_context(cli_env) {
         Ok(r) => r,
         Err(msg) => return fail_err(streams.err, &msg),
     };
-    let mode = match args.request {
-        Request::Show(_) => TrailMode::ReadOnly,
-        Request::Read(..) => TrailMode::ReadWrite,
+    let mode = match args {
+        ShowArgs::Show => TrailMode::ReadOnly,
+        ShowArgs::Read(_) => TrailMode::ReadWrite,
     };
-    let opened = match (
-        args.trail.as_ref(),
-        resolved.seat.as_ref(),
-        resolved.home.as_ref(),
-    ) {
-        (None, Some(seat), Some(home)) => open_seat_trail(home, seat.as_str(), mode),
-        _ => open_trail(&resolved.trail, mode, &args.plugins),
+    let opened = match resolved.seat.as_ref() {
+        Some(seat) => open_seat_trail(&resolved.home, seat.as_str(), mode),
+        None => open_trail_from(&resolved.trail, mode, InstallationSource::Cwd),
     };
     let mut opened = match opened {
         Ok(o) => o,
         Err(msg) => return fail_err(streams.err, &msg),
     };
-    let res = match (&args.request, resolved.seat) {
-        (Request::Show(_), Some(seat_id)) => {
+    let res = match (args, resolved.seat) {
+        (ShowArgs::Show, Some(seat_id)) => {
             seat_view(&opened.engine, &seat_id).map(|v| v.to_string())
         }
-        (Request::Show(_), None) => {
-            host_view_with_home(&opened.engine, resolved.home.as_ref()).map(|v| v.to_string())
+        (ShowArgs::Show, None) => {
+            host_view_with_home(&opened.engine, Some(&resolved.home)).map(|v| v.to_string())
         }
-        (Request::Read(_, message), Some(seat_id)) => record_read(&mut opened, &seat_id, message),
-        (Request::Read(_, _), None) => Err(String::from("INVALID_SEAT: TELAR_SEAT is not set")),
+        (ShowArgs::Read(message), Some(seat_id)) => record_read(&mut opened, &seat_id, message),
+        (ShowArgs::Read(_), None) => Err(String::from("INVALID_SEAT: TELAR_SEAT is not set")),
     };
     close_plugins(&opened.plugins, streams.err)?;
     match res {
@@ -143,27 +88,17 @@ pub(super) fn cmd_show<O: Write, E: Write>(
 struct ResolvedShow {
     trail: String,
     seat: Option<SeatId>,
-    home: Option<InstallationHome>,
+    home: InstallationHome,
 }
 
-fn resolve_show_context(args: &ShowArgs, cli_env: &CliEnv) -> Result<ResolvedShow, String> {
-    if let Some(trail) = &args.trail {
-        let seat = match &args.request {
-            Request::Show(seat) | Request::Read(seat, _) => seat.clone(),
-        };
-        return Ok(ResolvedShow {
-            trail: trail.clone(),
-            seat,
-            home: None,
-        });
-    }
+fn resolve_show_context(cli_env: &CliEnv) -> Result<ResolvedShow, String> {
     if let Some(addr) = cli_env.seat_address()? {
         let home = InstallationHome::resolve(&addr.installation, cli_env)?;
         let seat = SeatId::new(&addr.seat).map_err(|e| format!("INVALID_SEAT: {e}"))?;
         return Ok(ResolvedShow {
             trail: home.trail_path_str()?,
             seat: Some(seat),
-            home: Some(home),
+            home,
         });
     }
     let name = load_installation_name_from_cwd()?;
@@ -171,7 +106,7 @@ fn resolve_show_context(args: &ShowArgs, cli_env: &CliEnv) -> Result<ResolvedSho
     Ok(ResolvedShow {
         trail: home.trail_path_str()?,
         seat: None,
-        home: Some(home),
+        home,
     })
 }
 

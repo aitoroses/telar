@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { PACKAGE_ROOT, telarBinary, withScratchDir } from "./telar-bin.js";
+import { PACKAGE_ROOT, admitWithTelar, withScratchDir } from "./telar-bin.js";
 
 const TSRS_BIN = join(PACKAGE_ROOT, "node_modules", ".bin", "tsrs");
 
@@ -19,7 +19,6 @@ describe("outside check (telar#123): consumer with no telar source checkout", ()
   });
 
   it("packs telar tarball, passes tsrs (positive + negative) and real telar admission outside the repo", () => {
-    const bin = telarBinary();
     withScratchDir("telar-outside-check-", (dir) => {
       const packOut = execFileSync("pnpm", ["pack", "--pack-destination", dir], {
         cwd: PACKAGE_ROOT,
@@ -175,20 +174,8 @@ protocol("bad", {
         ],
         { cwd: consumerDir, encoding: "utf8" },
       );
-      const specFile = join(consumerDir, "out.spec.json");
-      const trailFile = join(consumerDir, "trail.sqlite");
-      writeFileSync(specFile, specJson, "utf8");
-
-      // 3. Admit emitted spec with the real telar binary and inspect via telar show
-      execFileSync(bin, ["apply", "--trail", trailFile, "--spec", specFile, "-"], {
-        cwd: consumerDir,
-        input: "[]",
-        encoding: "utf8",
-      });
-      const shown = execFileSync(bin, ["show", "--trail", trailFile, "--json"], {
-        cwd: consumerDir,
-        encoding: "utf8",
-      });
+      // 3. Admit the emitted spec as an installation's spec and read the host view
+      const shown = admitWithTelar(JSON.parse(specJson)).showJson;
       expect(JSON.parse(shown)).toMatchObject({ format: "telar.show/1" });
     });
   });

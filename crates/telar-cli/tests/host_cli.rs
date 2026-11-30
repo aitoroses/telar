@@ -6,6 +6,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use telar_core::protocol::{parse_exact_json, validate_json_schema};
+    use telar_scenario::fixture;
     use telar_scratch::{Scratch, scratch};
 
     const SHOW_SCHEMA: &str = include_str!("../../../docs/design/telar.show.v1.schema.json");
@@ -1084,6 +1085,12 @@ export default {{
         fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
     }
 
+    fn apply_inputs(trail: &Path, inputs: &str) {
+        let inputs: Vec<Value> = serde_json::from_str(inputs).unwrap();
+        let applied = fixture::apply(trail, None, &inputs, &[]).unwrap();
+        assert_eq!(applied.refusal, None, "{applied:?}");
+    }
+
     fn set_wait_threads(world: &FakeWorld, lead_turns: u64) {
         let threads = json!([
             {"id": "thread-1", "title": "telar wait s-000001 · reader", "status": "idle", "completedTurns": 0},
@@ -1107,19 +1114,10 @@ export default {{
         assert_eq!(v1["unseatedDebts"][0]["role"], json!("lead"));
         assert_eq!(v1["unseatedDebts"][0]["waiting"], json!(false));
 
-        let bind_lead = world.root.join("bind-lead.json");
-        fs::write(
-            &bind_lead,
+        apply_inputs(
+            &world.xdg_data.join("telar/wait/trail.sqlite"),
             r#"[{"kind":"bind-seat","role":"lead","binding":"all"}]"#,
-        )
-        .unwrap();
-        let trail = world.xdg_data.join("telar/wait/trail.sqlite");
-        world
-            .telar()
-            .args(["apply", "--trail", trail.to_str().unwrap()])
-            .arg(&bind_lead)
-            .assert()
-            .code(0);
+        );
 
         assert_eq!(world.host_once()["stuckSeats"], json!([]));
         assert!(!world.read_log().contains("· lead"));
@@ -1180,19 +1178,10 @@ export default {{
         assert_eq!(unseated[0]["role"], json!("worker"));
         assert_eq!(unseated[0]["waiting"], json!(true));
 
-        let bind_worker = world.root.join("bind-worker.json");
-        fs::write(
-            &bind_worker,
+        apply_inputs(
+            &world.xdg_data.join("telar/manual/trail.sqlite"),
             r#"[{"kind":"bind-seat","role":"worker","binding":"all"}]"#,
-        )
-        .unwrap();
-        let trail = world.xdg_data.join("telar/manual/trail.sqlite");
-        world
-            .telar()
-            .args(["apply", "--trail", trail.to_str().unwrap()])
-            .arg(&bind_worker)
-            .assert()
-            .code(0);
+        );
 
         let after_bind = world.host_once();
         assert_eq!(after_bind["stuckSeats"], json!([]));
@@ -1416,19 +1405,10 @@ export default {{
     }
 
     fn bind_closewait_lead(world: &FakeWorld) {
-        let bind_lead = world.root.join("bind-lead.json");
-        fs::write(
-            &bind_lead,
+        apply_inputs(
+            &world.xdg_data.join("telar/closewait/trail.sqlite"),
             r#"[{"kind":"bind-seat","role":"lead","binding":"all"}]"#,
-        )
-        .unwrap();
-        let trail = world.xdg_data.join("telar/closewait/trail.sqlite");
-        world
-            .telar()
-            .args(["apply", "--trail", trail.to_str().unwrap()])
-            .arg(&bind_lead)
-            .assert()
-            .code(0);
+        );
         let threads = json!([
             {"id": "thread-1", "title": "telar closewait s-000001 · reader", "status": "idle", "completedTurns": 0},
             {"id": "thread-2", "title": "telar closewait s-000002 · lead", "status": "idle", "completedTurns": 0},

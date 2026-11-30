@@ -1,27 +1,94 @@
 #[cfg(test)]
 mod tests {
+    use assert_cmd::Command;
+    use assert_cmd::assert::Assert;
+    use core::slice;
     use predicates::str::contains;
     use serde_json::{Value, json};
+    use std::fs;
+    use telar_scenario::fixture;
+    use telar_scratch::{Scratch, scratch};
 
     const FIXTURES: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../telar-scenario/tests/fixtures/explore"
     );
 
-    fn explore(name: &str, extra: &[&str]) -> (i32, Value) {
-        let output = assert_cmd::cargo::cargo_bin_cmd!("telar")
-            .current_dir(FIXTURES)
-            .args(["scenario", "explore", &format!("{name}.scenario.json")])
-            .args(if extra.contains(&"--depth") {
-                &[][..]
-            } else {
-                &["--depth", "4"][..]
-            })
-            .args(extra)
-            .output()
-            .unwrap();
-        let report = serde_json::from_slice(&output.stdout).unwrap();
-        (output.status.code().unwrap(), report)
+    fn deny_secret_installation(scenario: &Value) -> String {
+        format!(
+            r#"const spec = {spec};
+const tests = [{{ scenario: {scenario} }}];
+export const guild = {{ config: (settings) => settings }};
+export const declare = {{ type: "declare", v: 1, name: "guild", capabilities: [], opens: [], fills: ["hook:guild.send"], wraps: [] }};
+export function call(frame) {{
+  const answer = (value) => ({{ type: "answer", id: frame.id, value }});
+  if (frame.point === "install:admit" || frame.point === "install:pack") return answer([]);
+  if (frame.point === "install:spec") return answer(spec);
+  if (frame.point === "install:test") return answer(tests);
+  if (frame.point === "hook:guild.send") {{
+    return answer(JSON.stringify(frame).includes("secret") ? {{ allow: false, reason: "held" }} : {{ allow: true }});
+  }}
+  return {{ type: "error", id: frame.id, code: "UNKNOWN_POINT", message: frame.point }};
+}}
+"#,
+            spec = scenario["spec"],
+        )
+    }
+
+    fn installed(tag: &str, module: &str) -> Scratch {
+        let dir = scratch(tag).unwrap();
+        fs::write(dir.join("installation.mjs"), module).unwrap();
+        telar(&dir)
+            .args(["init", "./installation.mjs"])
+            .assert()
+            .success();
+        dir
+    }
+
+    fn telar(dir: &Scratch) -> Command {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+        cmd.current_dir(dir)
+            .env_clear()
+            .env("PATH", "")
+            .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
+            .env("XDG_DATA_HOME", dir.join("xdg-data"))
+            .env("XDG_STATE_HOME", dir.join("xdg-state"));
+        cmd
+    }
+
+    fn inline(name: &str) -> Value {
+        let read = |file: &str| -> Value {
+            serde_json::from_str(&fs::read_to_string(format!("{FIXTURES}/{file}")).unwrap())
+                .unwrap()
+        };
+        let mut scenario = read(&format!("{name}.scenario.json"));
+        if let Some(file) = scenario["spec"].as_str().map(ToOwned::to_owned) {
+            scenario["spec"] = read(&file);
+        }
+        scenario
+    }
+
+    fn explore_with(module: &str, tag: &str, args: &[&str]) -> (i32, Value) {
+        let dir = installed(tag, module);
+        let output = telar(&dir).arg("explore").args(args).output().unwrap();
+        let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+        let [line] = stdout.lines().collect::<Vec<_>>()[..] else {
+            panic!("one report expected: {stdout:?} {output:?}");
+        };
+        (
+            output.status.code().unwrap(),
+            serde_json::from_str(line).unwrap(),
+        )
+    }
+
+    fn explore_to(name: &str, depth: &str, extra: &[&str]) -> (i32, Value) {
+        let module = fixture::installation(slice::from_ref(&inline(name)));
+        let args = [&["--depth", depth][..], extra].concat();
+        explore_with(&module, &format!("explore-{name}"), &args)
+    }
+
+    fn explore(name: &str) -> (i32, Value) {
+        explore_to(name, "4", &[])
     }
 
     fn inputs(violation: &Value) -> Vec<&Value> {
@@ -31,7 +98,7 @@ mod tests {
 
     #[test]
     fn a_clean_installation_exits_zero_with_every_world_counted() {
-        let (code, report) = explore("clean", &[]);
+        let (code, report) = explore("clean");
         assert_eq!(code, 0, "{report:#}");
         assert_eq!(report["format"], "telar.explore.v1");
         assert_eq!(report["violations"], Value::Array(Vec::new()));
@@ -43,7 +110,7 @@ mod tests {
 
     #[test]
     fn a_banked_split_into_no_parts_strands_its_job_in_waiting_parts() {
-        let (code, report) = explore("zero-part-split", &[]);
+        let (code, report) = explore("zero-part-split");
         assert_eq!(code, 1, "{report:#}");
         let violations = report["violations"].as_array().unwrap();
         let [stranded] = violations.as_slice() else {
@@ -65,23 +132,15 @@ mod tests {
 
     #[test]
     fn a_blind_child_with_no_bound_seat_is_seated_and_finishes() {
-        let (code, report) = explore("blind-child", &[]);
+        let (code, report) = explore("blind-child");
         assert_eq!(code, 0, "{report:#}");
         assert_eq!(report["gaps"], Value::Array(Vec::new()));
         assert_eq!(report["deepest"], 1);
     }
 
-    const DENY_SECRET_GATE: &str = concat!(
-        r#"printf '%s\n' '{"type":"declare","v":1,"name":"guild-send","fills":["hook:guild.send"]}';"#,
-        r#"while IFS= read -r line; do "#,
-        r#"id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p');"#,
-        r#"case "$line" in *secret*) printf '{"type":"answer","id":"%s","value":{"allow":false,"reason":"held"}}\n' "$id";;"#,
-        r#"*) printf '{"type":"answer","id":"%s","value":{"allow":true}}\n' "$id";; esac; done"#
-    );
-
     #[test]
     fn a_receipt_whose_reader_left_keeps_the_case_live_until_its_miss() {
-        let (code, report) = explore("clock-receipt", &[]);
+        let (code, report) = explore("clock-receipt");
         assert_eq!(code, 1, "{report:#}");
         let violations = report["violations"].as_array().unwrap();
         let [stranded] = violations.as_slice() else {
@@ -102,39 +161,29 @@ mod tests {
 
     #[test]
     fn a_brief_withheld_from_the_user_strands_nothing() {
-        let gate = [
-            "--plugin",
-            "guild",
-            "--exec",
-            "/bin/sh",
-            "--arg",
-            "-c",
-            "--arg",
-            DENY_SECRET_GATE,
-        ];
-        let (code, report) = explore("withheld-brief", &gate);
+        let scenario = inline("withheld-brief");
+        let module = deny_secret_installation(&scenario);
+        let (code, report) = explore_with(&module, "explore-withheld", &["--depth", "4"]);
         assert_eq!(code, 0, "{report:#}");
         assert_eq!(
             (&report["worlds"], &report["deepest"]),
             (&Value::from(2), &Value::from(1))
         );
-        assert_cmd::cargo::cargo_bin_cmd!("telar")
-            .current_dir(FIXTURES)
-            .args([
-                "scenario",
-                "explore",
-                "withheld-brief.scenario.json",
-                "--depth",
-                "1",
-            ])
+        let ungated = installed(
+            "explore-withheld-ungated",
+            &fixture::installation(slice::from_ref(&scenario)),
+        );
+        telar(&ungated)
+            .args(["explore", "--depth", "1"])
             .assert()
             .code(2)
-            .stderr(contains("does not pass"));
+            .stderr(contains("UNSUPPORTED test 0 (explore/withheld-brief)"))
+            .stderr(contains("requires the guild plugin"));
     }
 
     #[test]
     fn a_missed_ack_for_lead_that_only_chief_answers_is_live_once_chief_is_seated() {
-        let (code, report) = explore("missed-ack-for-lead", &[]);
+        let (code, report) = explore("missed-ack-for-lead");
         assert_eq!(code, 0, "{report:#}");
         assert_eq!(report["deepest"], 2, "two misses reach the missed-ack case");
         let gap = json!({"protocol": "missed-ack", "state": "open", "role": "chief", "shape": "empty", "variant": null, "count": 1});
@@ -144,33 +193,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bad_usage_and_an_unreadable_seed_exit_two() {
-        let cases = [
-            (vec!["clean.scenario.json"], "usage: telar scenario explore"),
-            (
-                vec!["clean.scenario.json", "--depth", "x"],
-                "--depth takes a whole number",
-            ),
-            (
-                vec!["missing.scenario.json", "--depth", "1"],
-                "INVALID missing.scenario.json",
-            ),
-        ];
-        for (args, said) in cases {
-            assert_cmd::cargo::cargo_bin_cmd!("telar")
-                .current_dir(FIXTURES)
-                .args(["scenario", "explore"])
-                .args(args)
-                .assert()
-                .code(2)
-                .stderr(contains(said));
-        }
+    fn explore_args(dir: &Scratch, args: &[&str]) -> Assert {
+        telar(dir).arg("explore").args(args).assert()
     }
 
-    fn explore_to(name: &str, depth: &str, extra: &[&str]) -> (i32, Value) {
-        let args = [&["--depth", depth][..], extra].concat();
-        explore(name, &args)
+    #[test]
+    fn bad_usage_and_an_unreadable_seed_exit_two() {
+        let dir = installed("explore-usage", &fixture::installation(&[inline("clean")]));
+        explore_args(&dir, &["--depth", "x"])
+            .code(2)
+            .stderr(contains("--depth takes a whole number"));
+        let unreadable = json!({"format": "telar.scenario/1", "id": "explore/unreadable"});
+        let dir = installed("explore-unreadable", &fixture::installation(&[unreadable]));
+        explore_args(&dir, &["--depth", "1"])
+            .code(2)
+            .stderr(contains("INVALID test 0"));
     }
 
     fn only(report: &Value) -> &Value {
