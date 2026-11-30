@@ -1,9 +1,0 @@
-[
-  { "kind": "open", "protocol": "work", "data": {} },
-  { "kind": "bind-seat", "binding": "all", "role": "writer" },
-  { "kind": "bind-seat", "binding": "all", "role": "lead" },
-  { "kind": "answer", "case": "c-000001", "seat": "s-000001", "payload": {} },
-  { "kind": "clock", "advanceMs": 1001 },
-  { "kind": "clock", "advanceMs": 1001 },
-  { "kind": "clock", "advanceMs": 60000 }
-]

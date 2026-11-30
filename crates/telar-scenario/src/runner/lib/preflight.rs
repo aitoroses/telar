@@ -132,7 +132,7 @@ fn preflight_spec(
             "spec.hooks.send",
             format!("hook:{send_hook}"),
             format!(
-                "hooks.send ({send_hook}) requires --plugin {}",
+                "hooks.send ({send_hook}) requires the {} plugin",
                 send_hook.namespace()
             ),
         ));
@@ -308,7 +308,7 @@ fn preflight_step(
                 out.push(UnsupportedFeature::new(
                     format!("{base}.input.kind"),
                     format!("input.{kind}"),
-                    format!("input kind {kind} requires --plugin {}", kind.namespace()),
+                    format!("input kind {kind} requires the {} plugin", kind.namespace()),
                 ));
             }
         }
@@ -356,7 +356,7 @@ fn preflight_step_expect(
                 format!("{base}.expect.extensions.{key}"),
                 format!("expect.extensions.{key}"),
                 format!(
-                    "extension expectation {key} requires --plugin {}",
+                    "extension expectation {key} requires the {} plugin",
                     key.namespace()
                 ),
             ));

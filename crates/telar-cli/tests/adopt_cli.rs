@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use assert_cmd::Command;
+    use predicates::str::contains;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::fs;
@@ -225,33 +226,14 @@ export function call(frame) {{
         drop(reopened);
 
         env.telar()
-            .args(["scenario", "replay"])
-            .arg(&env.trail)
+            .arg("replay")
             .assert()
-            .success();
-    }
-
-    fn assert_apply_refuses_spec_change(env: &AdoptEnv, v2_val: &Value) {
-        let v2_spec_file = env.team.join("v2.spec.json");
-        let inputs_file = env.team.join("inputs.json");
-        fs::write(&v2_spec_file, v2_val.to_string()).unwrap();
-        fs::write(&inputs_file, "[]\n").unwrap();
-        let apply_out = env
-            .telar()
-            .args(["apply", "--trail"])
-            .arg(&env.trail)
-            .arg("--spec")
-            .arg(&v2_spec_file)
-            .arg(&inputs_file)
-            .assert()
-            .failure();
-        let apply_err = String::from_utf8(apply_out.get_output().stderr.clone()).unwrap();
-        assert!(apply_err.contains("TRAIL_EXISTS"));
-        assert!(apply_err.contains("telar adopt"));
+            .success()
+            .stdout(contains("REPLAY_OK adopt-cli-demo"));
     }
 
     #[test]
-    fn telar_adopt_updates_version_pins_open_cases_replays_and_apply_refuses_spec_change() {
+    fn telar_adopt_updates_version_pins_open_cases_and_replays() {
         let env = AdoptEnv::new("adopt-cli");
         let v1_val = spec_json(1, "finish-v1");
         let v2_val = spec_json(2, "finish-v2");
@@ -302,7 +284,6 @@ export function call(frame) {{
         );
         assert_eq!(adopted["class"], json!("ops"));
 
-        assert_apply_refuses_spec_change(&env, &v2_val);
         assert_version_isolation_and_replay(&env, (&v1, &v2), (&c1, &worker));
     }
 }

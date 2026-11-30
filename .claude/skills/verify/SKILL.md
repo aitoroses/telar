@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Drive the real `telar` CLI binary the way a user does and capture proof. Covers `telar --version`, `apply` on a live trail (with `--spec`, stdin and concurrent writers), `check scenario`, `telar test` on an installation (after `telar init`), `scenario replay`, `scenario explore` (the `telar.explore.v1` report and stranded cases), stdio plugins through `--plugin/--exec/--arg`, and message acks (read, `answer --message`, `draft --message`, ack debts, corrupted-trail replay on both paths). Use to prove a change to telar-cli, telar-scenario, telar-store or the stdio protocol works end to end, not just in unit tests.
+description: Drive the real `telar` CLI binary the way a user does and capture proof. Covers `telar --version`, `telar test` on an installation (after `telar init`), `telar host --once` with initial cases, seating and checks, the seat verbs `show`, `read` and `answer` under `TELAR_SEAT` (draft, `--dry-run`, submit, send-hook denials), `telar replay` on the home trail (and tampered trails), `telar explore` (the `telar.explore.v1` report and stranded cases), installation plugins (input, check and send-hook fills), and message acks. Use to prove a change to telar-cli, telar-scenario, telar-store or the plugin protocol works end to end, not just in unit tests.
 ---
 
 # Verify telar
@@ -17,7 +17,7 @@ $S build                 # cargo build --locked -p telar-cli, then prints "telar
 $S new <label>           # prints "run dir: ..." and "scratch: ..."
 ```
 
-`new` runs the doctor, records `HEAD`, creates a fresh scratch directory under `$TMPDIR/telar-verify.XXXXXX` and copies into it the shipped examples `t2-gated-check.*.json` and `t9a-ack*.json`, and the fixtures from [`fixtures/`](fixtures/). Ready means `new` printed `doctor: ok`. When the doctor fails, `new` prints its problems, exits 1 and creates nothing. Keep the two printed paths as `RUN` and `SCRATCH` for the rest of the run.
+`new` runs the doctor, records `HEAD`, creates a fresh scratch directory under `$TMPDIR/telar-verify.XXXXXX` and copies into it the shipped examples `t2-gated-check.*.json` and `t9a-ack*.json`, the explore fixtures under `explore/`, and the fixtures from [`fixtures/`](fixtures/). Ready means `new` printed `doctor: ok`. When the doctor fails, `new` prints its problems, exits 1 and creates nothing. Keep the two printed paths as `RUN` and `SCRATCH` for the rest of the run.
 
 Two runs never share state. Each `new` makes its own scratch and evidence directory, and trails are written inside the scratch.
 
@@ -38,43 +38,48 @@ Read only. It checks its tools first, so a missing tool is reported before anyth
 
 ```sh
 $S run "$RUN" <name> <telar args...>
+$S in "$RUN" <dir> <name> <telar args...>
 ```
 
-`run` executes the built binary with the scratch directory as its working directory, so relative paths name files in `SCRATCH`. It saves `<name>.cmd`, `<name>.stdout`, `<name>.stderr` and `<name>.exit` in `RUN`, prints them, and ends with `exit=<code>`. Use a new `<name>` for every command.
+`run` executes the built binary in `SCRATCH`, and `in` in `SCRATCH/<dir>`, an installation's configuration directory. Both set `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME` under `SCRATCH`, so the installation's home (and its trail at `SCRATCH/xdg-data/telar/<installation>/trail.sqlite`) belongs to this run. With `VERIFY_SEAT=<installation>/<seat>`, `in` runs the verb as that seat (`TELAR_SEAT`). Each saves `<name>.cmd`, `<name>.stdout`, `<name>.stderr` and `<name>.exit` in `RUN`, prints them, and ends with `exit=<code>`. Use a new `<name>` for every command.
 
-Use absolute `SCRATCH` paths for `--exec` and `--arg` values. Pass plugin flags as their own groups: a path between `--plugin` and `--exec` ends the group.
+An installation drive has three setup steps: write the installation, lock it, then add host settings when the host runs.
 
 ```sh
-$S run "$RUN" check   check scenario t2-gated-check.scenario.json
-$S run "$RUN" live    apply --trail live.sqlite --spec apply.spec.json apply-open.json
-$S run "$RUN" replay  scenario replay live.sqlite
-$S trail "$RUN" live.sqlite
-$S installation "$RUN" t t2-gated-check.scenario.json   # SCRATCH/t/installation.mjs
-$S in "$RUN" t init   init ./installation.mjs
-$S in "$RUN" t test   test
+$S installation "$RUN" h host.scenario.json         # SCRATCH/h/installation.mjs, named fixture
+$S in "$RUN" h init  init ./installation.mjs
+$S configure "$RUN" h host.settings.js              # initialCases, seating, checks
+$S in "$RUN" h host  host --once
+VERIFY_SEAT=fixture/s-000001 $S in "$RUN" h seat show
+$S in "$RUN" h replay replay
+$S trail "$RUN" fixture
 ```
 
 The output contract a drive asserts on:
 
-| Command | Success line (stdout, exit 0) | Failure (stderr) |
+| Command | Success (stdout, exit 0) | Failure |
 |---|---|---|
 | `--version` | `telar <version>` | none |
-| `check scenario <paths>` | `VALID <path>: <id> (<n> steps)` | `INVALID <path>:` then `  <json-path>: <message>`, exit 1 |
-| `test` | `PASSED test <i> (<id>, <n> steps, replay ok)` per scenario, `PROVED test <i> (<id>): <proof>`, then `TESTED <name> (<n> scenarios, <p> trail proofs)` | `FAILED test <i>` or `INVALID test <i>` or `REPLAY_MISMATCH`, exit 1. `UNSUPPORTED test <i>`, exit 2. A JSON refusal (`CONFIG_NOT_FOUND`, `NO_TESTS`), exit 1 |
-| `apply --trail <t> [--spec <s>] <inputs>` | one JSON line per written entry | `<CODE>: inputs[<i>]: <reason>`, exit 1 |
-| `scenario replay <trail>` | `REPLAY_OK <trail>: <c> cases, <e> entries` | `REPLAY_ERROR <trail>: <reason>`, exit 1 |
-| `scenario explore <scenario> --depth <n>` | the `telar.explore.v1` JSON report with `"violations": []` | the same report with violations on stdout, exit 1. `error: ...` on stderr for bad usage or a seed that does not pass, exit 2 |
-| bad arguments | none | `error: <message>` or `error: usage: ...`, exit 1 |
+| `test` | `PASSED test <i> (<id>, <n> steps, replay ok)` per scenario, `PROVED test <i> (<id>): <proof>`, then `TESTED <name> (<n> scenarios, <p> trail proofs)` | `FAILED test <i>`, `INVALID test <i>` or `REPLAY_MISMATCH` on stderr, exit 1. `UNSUPPORTED test <i>`, exit 2. A JSON refusal, exit 1 |
+| `host --once` | the host view, one `telar.show/1` document | a JSON refusal on stderr, exit 1 |
+| `show` | the seat view under `TELAR_SEAT`, else the host view | `<CODE>: <detail>` on stderr, exit 1 |
+| `read <message>` | `READ_RECORDED <case> <seat> <message> (<n> entries)` | `<CODE>: <detail>`, exit 1 |
+| `answer <case\|message>` | the `telar.draft/1` draft | `<CODE>: <detail>` (`SEND_DENIED`, `DEBT_NOT_OPEN`), exit 1 |
+| `answer <target> <file> --dry-run` | `{"ok":true,"fields":[]}` | field problems JSON on stdout, or `<CODE>: <detail>` on stderr, exit 1 |
+| `answer <target> <file>` | `ANSWER_RECORDED <case> <seat> (<n> entries)` | as `--dry-run` |
+| `replay` | `REPLAY_OK <installation> (<trail>): <c> cases, <e> entries` | `{"code":"NO_TRAIL"\|"REPLAY_FAILED",...}` on stderr, exit 1 |
+| `explore --depth <n>` | one `telar.explore.v1` report per scenario per line, `"violations": []` | the same reports with violations, exit 1. Bad usage or a seed that does not pass, exit 2 |
+| bad arguments | none | `error: <message>` or `error: usage: ...`, exit 1 (explore: 2) |
 
 ## Evidence
 
 Evidence lives in `RUN`, which is `<cargo target dir>/verify/<UTC stamp>-<label>/`, normally `target/verify/...` in the checkout. It is git-ignored and survives cleanup. `cargo clean` deletes it.
 
 - Every drive leaves `<name>.cmd`, `.stdout`, `.stderr` and `.exit`. A proof quotes the success or failure line and the exit code from these files, not from memory.
-- An `apply` with `--trail` has a side effect: the SQLite trail. Run `$S trail "$RUN" <trail.sqlite>` to copy it into `RUN` and dump its `facts` table to `<trail>.facts.tsv`. Prove the side effect from this dump, then prove the trail is usable with a separate `scenario replay` process.
-- A stdio plugin proof includes the plugin's own record. The stub writes each call frame it receives to the file given as its first argument and one line per launch to `<that file>.launches`. Copy both into `RUN` before cleanup.
-- `PASSED ... replay ok` from `test` is the runner replaying its own in-memory trail. It does not prove that a stored trail replays. Only a trail written by `apply` and a separate `scenario replay` process prove that.
-- `test`, `check scenario` and `scenario explore` write no trail. Confirm it with `ls "$SCRATCH"` before and after when a change touches the store.
+- `host`, `read` and a submitting `answer` write to the installation's trail. Run `$S trail "$RUN" <installation>` to copy it into `RUN` and dump its `facts` table to `<installation>.facts.tsv`. Prove the side effect from this dump, then prove the trail is usable with a separate `replay`.
+- A plugin proof names the installation's fill and quotes its answer: a `SEND_DENIED: <reason>` line, a `PASSED` scenario that needed the fill, or `UNSUPPORTED ... requires the <ns> plugin` without it.
+- `PASSED ... replay ok` from `test` is the runner replaying its own in-memory trail. Only a home trail and a separate `replay` prove a stored trail replays.
+- `test` and `explore` write no trail. Confirm it with `ls "$SCRATCH/xdg-data"` before and after when a change touches the store.
 - `doctor.txt` and `head` in `RUN` record which binary and commit the evidence is for.
 
 ## Cleanup
@@ -87,9 +92,13 @@ It stops any process whose command line contains the scratch path (only plugin c
 
 ## Helpers
 
-- [`scripts/verify.sh`](scripts/verify.sh): `build | doctor | new <label> | run <run-dir> <name> [telar args...] | in <run-dir> <dir> <name> [telar args...] | installation <run-dir> <dir> <scenario.json...> | trail <run-dir> <trail.sqlite> | tamper <run-dir> <trail.sqlite> <copy.sqlite> <sql> | cleanup <run-dir>`. `installation` writes `SCRATCH/<dir>/installation.mjs`, an installation named `fixture` whose `install:test` returns the scenarios with their spec files inlined. `tamper` copies a scratch trail, drops the copy's append-only triggers, applies the SQL, and saves the SQL and a `facts` dump of the copy in `RUN`.
-- [`fixtures/gate.sh`](fixtures/gate.sh): the `hook:guild.send` stub the `t9a-ack` spec needs. Invoke it as `--plugin guild --exec "$SCRATCH/gate.sh" --arg "$SCRATCH/<dir>"`. It allows each call, or answers the next line of `<dir>/verdicts` (`allow` or `deny`), and records calls and launches in `<dir>`.
-- [`fixtures/ack-owed.json`](fixtures/ack-owed.json), [`fixtures/ack-two-misses.json`](fixtures/ack-two-misses.json), [`fixtures/ack-withheld.json`](fixtures/ack-withheld.json): `apply` inputs for the `t9a-ack` spec. The first closes a case owing an `ask` ack, for `draft --message`. The second misses that ack twice. The third sends a brief the send hook can withhold.
-- [`fixtures/plugin.sh`](fixtures/plugin.sh): a stdio plugin that fills `input:guild.config-check`. Invoke it as `--plugin guild --exec "$SCRATCH/plugin.sh" --arg "$SCRATCH/calls.log"`. It answers with `guild.team` from the scenario config's `team`, or sends an error frame `BAD_CFG` when the config has no `team`.
-- [`fixtures/plugin.scenario.json`](fixtures/plugin.scenario.json): two steps that each need the `guild` plugin and expect `guild.team` = `alpha`.
-- [`fixtures/invalid.scenario.json`](fixtures/invalid.scenario.json): a scenario that `check scenario` refuses.
+- [`scripts/verify.sh`](scripts/verify.sh): `build | doctor | new <label> | run <run-dir> <name> [telar args...] | in <run-dir> <dir> <name> [telar args...] | installation <run-dir> <dir> [--fills <fills.js>] <scenario.json...> | configure <run-dir> <dir> <settings.js> | trail <run-dir> <installation> | tamper <run-dir> <installation> <name> [sql] | cleanup <run-dir>`.
+  - `installation` writes `SCRATCH/<dir>/installation.mjs`, whose `install:spec` is the first scenario's spec and whose `install:test` returns the scenarios with their spec files inlined. It is named `fixture`, or, with `--fills`, the `NAME` the fills file declares, answering its `FILLS` points with its `fill(frame)`.
+  - `configure` merges a settings file (`@SCRATCH@` becomes the scratch path) into `telar.config.ts` after `init`.
+  - `tamper` keeps a clean copy of the installation's trail on its first call, restores it, drops the append-only triggers and applies the SQL. Without SQL it only restores the clean copy. The clean copy is taken at the first `tamper`, so take it after the trail holds what you want to corrupt.
+- [`fixtures/gate.fills.js`](fixtures/gate.fills.js): the `guild` installation's `hook:guild.send`. It denies any frame that mentions `secret` with `verify-deny`.
+- [`fixtures/config.fills.js`](fixtures/config.fills.js): the `guild` installation's `input:guild.config-check`. It answers `guild.team` from the scenario config's `team`, or fails with `BAD_CFG`.
+- [`fixtures/host.spec.json`](fixtures/host.spec.json), [`fixtures/host.scenario.json`](fixtures/host.scenario.json), [`fixtures/host.settings.js`](fixtures/host.settings.js): a project protocol the lead answers and a `ci.green` check finishes, with two initial cases, `bb` seating and the check command.
+- [`fixtures/ack.spec.json`](fixtures/ack.spec.json), [`fixtures/ack.scenario.json`](fixtures/ack.scenario.json), [`fixtures/ack.settings.js`](fixtures/ack.settings.js): a work protocol whose writer's answer sends a `brief` (read ack) and an `ask` (answer ack) to the lead, with the `guild.send` hook.
+- [`fixtures/bb.sh`](fixtures/bb.sh), [`fixtures/check.sh`](fixtures/check.sh): stand-ins for `bb` and the check command. `check.sh` logs requests to `SCRATCH/checks.log` and answers ok once `SCRATCH/checks.green` exists.
+- [`fixtures/plugin.scenario.json`](fixtures/plugin.scenario.json): two steps that need `input:guild.config-check` and expect `guild.team` = `alpha`.

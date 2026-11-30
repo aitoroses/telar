@@ -1,9 +1,10 @@
 use super::Streams;
 use super::configuration::{admit_spec, installation_call};
-use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail};
+use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail_from};
 use super::home::{CliEnv, InstallationHome};
 use super::installation::{evaluate_locked_config, verified_installation};
 use super::js_transport::JsTransport;
+use super::plugins::InstallationSource;
 use super::refusal::{cli_refusal, render_refusal};
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
@@ -64,7 +65,7 @@ fn run_adopt(cli_env: &CliEnv, err: &mut impl Write) -> Result<String, Refusal> 
     let trail = home
         .trail_path_str()
         .map_err(|msg| cli_refusal("TRAIL_ERROR", msg, "check installation home path"))?;
-    let mut opened = open_trail(&trail, TrailMode::ReadWrite, &[])
+    let mut opened = open_trail_from(&trail, TrailMode::ReadWrite, InstallationSource::Cwd)
         .map_err(|msg| cli_refusal("TRAIL_ERROR", msg, "check trail.sqlite and telar.lock"))?;
     let result = adopt_on_trail(&mut opened, &name, spec, cli_env);
     drop(close_plugins(&opened.plugins, err));

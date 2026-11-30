@@ -411,23 +411,23 @@ const sc = scenario({
 - **Templates:** `checkGateHappyPath(...)` and `refusalPreservesState(...)` produce ready-to-run `TelarScenarioV1` objects.
 - **Step lookup:** `stepIdOf(step)` and `stepById(sc, "open-work")` inspect `[id:...]` annotations; `withScope("review", ...)` prefixes local aliases (`$review_rev`) and step IDs (`review/...`).
 - **Additional inputs:** `.message(...)`, `.adopt({ spec: nextSpec, migration? })`, and `.extension({ kind: "ns.name", ... })`.
-- **Check and run on the real `telar` binary:**
-  - `telar check scenario case.scenario.json` (validates schema, spec, and aliases)
-  - `telar test` (runs the scenarios your installation returns from `test`, each with its replay)
-  - `telar scenario replay trail.sqlite` (replays a persisted trail independently)
+- **Run on the real `telar` binary:**
+  - `telar test` (validates and runs the scenarios your installation returns from `test`, each with its replay)
+  - `telar explore --depth <n>` (explores every world those scenarios reach)
+  - `telar replay` (replays the installation's own trail)
 
 ### Porting from guild's `modules/scenarios/lib`
 
-| Old guild construct (`modules/scenarios/lib`)                   | Replacement in `telar/scenario`                                                                     |
-| --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `scenario(...)` / `storyScenario({ stories, origin })`          | `scenario({ id, title, spec, stories?, config?, world? })` (one entry point)                        |
-| `scenarioId("x")` / `storyId("story-1")` / `nonNegativeInt(n)`  | plain `"x"`, `"story-1"`, `n` (validated by `telar check`)                                          |
-| `.open("$c1", input, expect, meta)`                             | `.open("$c1", input, { id?, note?, bind?, expect? })` (one uniform options shape)                   |
-| `.clock({ advanceMs }, expect, meta)` / `.clock(..., { bind })` | `.clock({ advanceMs }, { id?, note?, bind?, expect? })`                                             |
-| `bindChild("clarity", "reviewer")` / raw bind objects           | `bindCase(clarity, { parent: "$c1", forRole: reviewer, index: -1 })`                                |
-| `{ kind: "message", messageKind: "ask", case: "$c1" }`          | `bindMessage(ask, { case: "$c1" })`                                                                 |
-| `{ kind: "seat", role: "lead", scope: "core" }`                 | `bindSeatRef(lead, { scope: "core" })`                                                              |
-| `{ $absent: true }` / `{ $contains: "sub" }`                    | `absent` / `contains("sub")`                                                                        |
-| `validateScenarioAgainstPublishedSchema` + alias validator      | Compile-time alias/handle types + `telar check` / `telar check scenario` in Rust (single validator) |
-| `checkGateHappyPath` / `refusalPreservesState` (`templates.ts`) | `checkGateHappyPath` / `refusalPreservesState` from `telar/scenario`                                |
-| `stepIdOf` / `stepById` / `.withScope(...)`                     | `stepIdOf` / `stepById` / `.withScope(...)` from `telar/scenario`                                   |
+| Old guild construct (`modules/scenarios/lib`)                   | Replacement in `telar/scenario`                                                           |
+| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `scenario(...)` / `storyScenario({ stories, origin })`          | `scenario({ id, title, spec, stories?, config?, world? })` (one entry point)              |
+| `scenarioId("x")` / `storyId("story-1")` / `nonNegativeInt(n)`  | plain `"x"`, `"story-1"`, `n` (validated by `telar check`)                                |
+| `.open("$c1", input, expect, meta)`                             | `.open("$c1", input, { id?, note?, bind?, expect? })` (one uniform options shape)         |
+| `.clock({ advanceMs }, expect, meta)` / `.clock(..., { bind })` | `.clock({ advanceMs }, { id?, note?, bind?, expect? })`                                   |
+| `bindChild("clarity", "reviewer")` / raw bind objects           | `bindCase(clarity, { parent: "$c1", forRole: reviewer, index: -1 })`                      |
+| `{ kind: "message", messageKind: "ask", case: "$c1" }`          | `bindMessage(ask, { case: "$c1" })`                                                       |
+| `{ kind: "seat", role: "lead", scope: "core" }`                 | `bindSeatRef(lead, { scope: "core" })`                                                    |
+| `{ $absent: true }` / `{ $contains: "sub" }`                    | `absent` / `contains("sub")`                                                              |
+| `validateScenarioAgainstPublishedSchema` + alias validator      | Compile-time alias/handle types + `telar check` / `telar test` in Rust (single validator) |
+| `checkGateHappyPath` / `refusalPreservesState` (`templates.ts`) | `checkGateHappyPath` / `refusalPreservesState` from `telar/scenario`                      |
+| `stepIdOf` / `stepById` / `.withScope(...)`                     | `stepIdOf` / `stepById` / `.withScope(...)` from `telar/scenario`                         |

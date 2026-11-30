@@ -1,6 +1,8 @@
+mod support;
+
 #[cfg(test)]
 mod tests {
-    use assert_cmd::Command;
+    use super::support::Home;
     use predicates::str::contains;
     use serde_json::{Value, json};
     use std::fs;
@@ -40,14 +42,10 @@ mod tests {
         })
     }
 
-    fn telar() -> Command {
-        Command::cargo_bin("telar").unwrap()
-    }
-
     #[test]
     fn cli_plugin_filled_check_gates_a_step_and_replays_without_the_plugin() {
         let dir = scratch("cli-plugin-check").unwrap();
-        let (canary, trail) = (dir.join("launches.log"), dir.join("out.sqlite"));
+        let canary = dir.join("launches.log");
         let scen = dir.join("s.scenario.json");
         fs::write(&scen, scenario().to_string()).unwrap();
         let outcome = fixture::run(&scen, None, &[]).unwrap();
@@ -62,13 +60,17 @@ mod tests {
             exec: "/bin/sh",
             args: &["-c", &plugin],
         };
-        fixture::write_trail(&scen, &trail, &[guild]).unwrap();
+        let home = Home::new("cli-plugin-check-home", "plugin-check");
+        let trail = home.place(&scen, &[guild]);
         assert_eq!(fs::read_to_string(&canary).unwrap().lines().count(), 1);
-        telar()
-            .args(["scenario", "replay", trail.to_str().unwrap()])
+        home.seat("s-000001")
+            .arg("replay")
             .assert()
             .code(0)
-            .stdout(contains("REPLAY_OK"));
+            .stdout(contains(format!(
+                "REPLAY_OK plugin-check ({}): 2 cases,",
+                trail.display()
+            )));
         assert_eq!(fs::read_to_string(&canary).unwrap().lines().count(), 1);
     }
 }

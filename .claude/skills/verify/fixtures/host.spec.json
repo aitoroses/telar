@@ -1,6 +1,6 @@
 {
   "format": "telar.spec/1",
-  "name": "apply-live",
+  "name": "host-live",
   "governedBy": "ops",
   "schemas": {
     "d": { "kind": "struct", "fields": { "project": { "schema": { "kind": "string", "nonEmpty": true } } } },
