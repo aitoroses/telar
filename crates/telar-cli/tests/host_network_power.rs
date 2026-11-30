@@ -18,24 +18,32 @@ mod tests {
         handle: Option<JoinHandle<()>>,
     }
 
+    fn serve_requests(
+        listener: &TcpListener,
+        max: usize,
+        hits: &AtomicUsize,
+        reqs: &Mutex<Vec<String>>,
+        respond: &(impl Fn(&str) -> String + Send),
+    ) {
+        for mut s in (0..max).filter_map(|_| listener.accept().ok().map(|(s, _)| s)) {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0_u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = respond(&raw);
+            reqs.lock().unwrap().push(raw);
+            drop(s.write_all(resp.as_bytes()));
+            drop(s.flush());
+        }
+    }
+
     impl FakeServer {
         fn spawn(max: usize, respond: impl Fn(&str) -> String + Send + 'static) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let authority = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
             let (hits, requests) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(vec![])));
             let (h, r) = (Arc::clone(&hits), Arc::clone(&requests));
-            let handle = thread::spawn(move || {
-                for mut s in (0..max).filter_map(|_| listener.accept().ok().map(|(s, _)| s)) {
-                    h.fetch_add(1, Ordering::SeqCst);
-                    let mut buf = [0_u8; 4096];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    let resp = respond(&raw);
-                    r.lock().unwrap().push(raw);
-                    drop(s.write_all(resp.as_bytes()));
-                    drop(s.flush());
-                }
-            });
+            let handle = thread::spawn(move || serve_requests(&listener, max, &h, &r, &respond));
             Self {
                 authority,
                 hits,
