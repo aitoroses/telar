@@ -1,0 +1,14 @@
+expect: waiting debt means no non-seat move can advance the case
+bug: waiting clears whenever another role can also answer on the case, stranding a two-mover state with every role waiting: false
+
+diff --git a/crates/telar-core/src/case/lib/queries.rs b/crates/telar-core/src/case/lib/queries.rs
+--- a/crates/telar-core/src/case/lib/queries.rs
++++ b/crates/telar-core/src/case/lib/queries.rs
+@@ -367,4 +367,7 @@ fn case_waits_on(spec: &CasesSpec, table: &CaseTable, rec: &CaseRecord, role: &R
+     !check_can_move(spec, proto, rec)
+         && !child_can_move(table, proto, rec)
+         && !clock_can_move(spec, rec, role)
++        && !answer_debts(spec, rec, &rec.snapshot.id)
++            .iter()
++            .any(|d| d.role() != role)
+ }

@@ -282,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn another_roles_answer_or_message_move_means_not_waiting() {
+    fn two_mover_closing_and_message_states_wait_on_each_role_that_can_move_them() {
         let mut eng = engine();
         let lead = seat(&mut eng, "lead");
         let outcome = eng
@@ -302,14 +302,15 @@ mod tests {
         .unwrap();
         pay(&mut eng, &outcome, &lead, "Merge");
         assert_eq!(eng.snapshot(&outcome).unwrap().state().as_str(), "closing");
-        assert!(!state_debt(&eng.seat_debts(&lead), &outcome, "lead").is_waiting());
-        assert!(!state_debt(&eng.debts(&outcome), &outcome, "user").is_waiting());
+        assert!(state_debt(&eng.seat_debts(&lead), &outcome, "lead").is_waiting());
+        assert!(state_debt(&eng.debts(&outcome), &outcome, "user").is_waiting());
+        assert!(state_debt(&eng.debts(&outcome), &outcome, "cos").is_waiting());
 
         let msg_case = eng
             .open_case(&ProtocolName::new("msg-case").unwrap(), DataMap::new())
             .unwrap()
             .case_id;
-        assert!(!state_debt(&eng.seat_debts(&lead), &msg_case, "lead").is_waiting());
+        assert!(state_debt(&eng.seat_debts(&lead), &msg_case, "lead").is_waiting());
         replays(&eng, &[&lead]);
     }
 
