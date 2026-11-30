@@ -181,8 +181,9 @@ fn seat_who(seats: &BTreeMap<SeatId, SeatRecord>, id: &SeatId) -> String {
 fn binding_desc(b: &SeatKey) -> String {
     match b {
         SeatKey::Case { case_id } => format!("case {case_id}"),
-        SeatKey::Scope { scope } => format!("scope {scope}"),
         SeatKey::All => String::from("all"),
+        SeatKey::Field { field, value } => format!("{field}={value}"),
+        SeatKey::Ancestor { protocol, case_id } => format!("under {protocol} {case_id}"),
     }
 }
 
