@@ -1,4 +1,4 @@
-# ADR 0047: The trail records who worked, what it cost, and only what changed
+# ADR 0048: The trail records who worked, what it cost, and only what changed
 
 ## Status
 
@@ -25,7 +25,7 @@ The trail recorded what the engine did: cases, steps, answers, messages and chec
 - One new fact kind, `work-recorded {seat_id, work_id, started_at, ended_at, readings}`, written from each `Report.work` entry.
 - `readings` are named exact numbers the runner reported (`tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`). Unknown means absent, never `0`. A runner with no usage, such as `bb` today, reports work with no readings or no work at all.
 - **The trail is the check.** The engine writes `work-recorded` only when `(seat_id, work_id)` is not already on the trail, and replay refuses a second one. The host keeps no list of recorded work, so a crash between the runner's answer and the write, or a runner that reports the same work on every poll, still records each piece of work once.
-- `case_id` is `NULL`. Work belongs to a seat, and a query attributes it to cases through the seat's `seat-bound` binding.
+- `case_id` is `NULL`. Work belongs to a seat, and goes to what that seat is bound to: a case, a field value, an ancestor, or the whole installation. Only work of a seat bound to a case is work on that case, so a lead's or a chief of staff's work is not usd per outcome.
 - A scenario feeds a runner report with the `runner-report` input, so an installation proves its cost measures with `telar test` and a fake runner. The host and the scenario runner apply a report through the same function in `telar-std`.
 
 ### 3. F4: an idle pass writes nothing

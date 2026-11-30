@@ -57,6 +57,7 @@ export {
   type RoleAvailabilityInput,
   type RoleDebtExpect,
   type RoleInput,
+  type RunnerReportInput,
   type ScenarioBuilder,
   type ScenarioInit,
   type ScenarioIssue,

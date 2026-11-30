@@ -14,7 +14,7 @@ import {
   stepIdOf,
   type TelarScenarioV1,
 } from "../src/scenario.js";
-import { spawnTelarTest, telarBinary, withScratchDir } from "./telar-bin.js";
+import { spawnTelarTest, telarBinary, testScenarioWithTelar, withScratchDir } from "./telar-bin.js";
 import {
   ack,
   answer,
@@ -222,6 +222,37 @@ describe("telar/scenario type safety and runtime validation", () => {
     });
   });
 
+  it("plays a fake runner with runnerReport and records repeated work once", () => {
+    const report = {
+      ref: "t-1",
+      state: "idle",
+      holder: { runner: "fake", model: "sonnet" },
+      work: [
+        {
+          id: "w-1",
+          startedAt: "2026-11-30T10:00:00Z",
+          endedAt: "2026-11-30T10:00:05Z",
+          readings: { usd: 0.42 },
+        },
+      ],
+    } as const;
+    const sc = scenario({ id: "demo/runner-report", title: "runner report", spec: demoInstall })
+      .bindSeat("$o", { binding: "all", role: owner })
+      .runnerReport(
+        { seat: "$o", report },
+        { expect: { trail: { contains: [{ kind: "work-recorded", work_id: "w-1" }] } } },
+      )
+      .runnerReport(
+        { seat: "$o", report },
+        { expect: { trail: { absent: [{ kind: "work-recorded" }] } } },
+      )
+      .build();
+    expect(sc.steps[1]?.input).toEqual({ kind: "runner-report", seat: "$o", report });
+    withScratchDir("telar-runner-report-", (dir) => {
+      expect(testScenarioWithTelar(dir, JSON.stringify(sc))).toContain("replay ok");
+    });
+  });
+
   it("defers wire validation to Rust so invalid scenarios are refused once with the Rust message", () => {
     const bin = telarBinary();
     const cases: readonly {
@@ -259,6 +290,14 @@ describe("telar/scenario type safety and runtime validation", () => {
           .clock({ at: "2026-02-30T00:00:00Z" })
           .build(),
         expectErr: "invalid UTC ISO-8601 timestamp",
+      },
+      {
+        name: "empty-runner-ref",
+        sc: scenario({ id: "demo/empty-ref", title: "empty ref", spec: demoInstall })
+          .bindSeat("$o", { binding: "all", role: owner })
+          .runnerReport({ seat: "$o", report: { ref: "", state: "idle" } })
+          .build(),
+        expectErr: "report.ref must be a non-empty string",
       },
       {
         name: "neg-clock",

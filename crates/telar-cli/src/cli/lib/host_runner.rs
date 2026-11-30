@@ -216,7 +216,7 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), String> {
         },
         turn_marker: polled.work.last().map_or_else(
             || format!("turn:{}", state.completed_turns),
-            |w| w.id.clone(),
+            |w| w.id.as_str().to_owned(),
         ),
     };
     let prev = home.read_told(&seat.id)?;

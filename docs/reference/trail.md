@@ -97,9 +97,9 @@ FROM facts a WHERE a.kind = 'answer-recorded';
 
 ## Work and its cost
 
-`telar host` writes one `work-recorded` fact for each entry of a runner report's `work` ([ADR 0047](../adr/0047-the-trail-records-who-worked-what-it-cost-and-only-what-changed.md)). `readings` holds the named numbers the runner reported, such as `usd` and `tokens.input`. An unknown value is absent, never `0`, and a runner with no usage reports no readings.
+`telar host` writes one `work-recorded` fact for each entry of a runner report's `work` ([ADR 0048](../adr/0048-the-trail-records-who-worked-what-it-cost-and-only-what-changed.md)). `readings` holds the named numbers the runner reported, such as `usd` and `tokens.input`. An unknown value is absent, never `0`, and a runner with no usage reports no readings.
 
-`(seat_id, work_id)` appears at most once on a trail. The host checks the trail, not a list of its own, so the same work reported twice is recorded once, and replay refuses a second `work-recorded` for the same pair. Work belongs to its seat: a query reaches the case through the seat's `seat-bound` binding. For example, the usd of each case and model:
+`(seat_id, work_id)` appears at most once on a trail. The host checks the trail, not a list of its own, so the same work reported twice is recorded once, and replay refuses a second `work-recorded` for the same pair. Work belongs to its seat and goes to what the seat is bound to: a case, a field value, an ancestor, or the whole installation. Only a seat bound to a case gives usd per case. For example, the usd of each case and model, from case-bound seats:
 
 ```sql
 SELECT json_extract(s.payload, '$.binding.case_id') AS "case",
@@ -109,7 +109,7 @@ FROM facts w JOIN facts s ON s.seq = (
   SELECT MAX(b.seq) FROM facts b
   WHERE b.kind = 'seat-bound' AND b.seq <= w.seq
     AND json_extract(b.payload, '$.seat_id') = json_extract(w.payload, '$.seat_id'))
-WHERE w.kind = 'work-recorded'
+WHERE w.kind = 'work-recorded' AND json_extract(s.payload, '$.binding.kind') = 'case'
 GROUP BY 1, 2;
 ```
 
