@@ -44,7 +44,7 @@ pub struct RunnerReport {
     pub work: Vec<RunnerWork>,
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SeatRunnerState {
     #[serde(default)]
@@ -53,35 +53,24 @@ pub struct SeatRunnerState {
     pub completed_turns: u64,
     #[serde(default)]
     pub last_state: RunnerState,
-    #[serde(default)]
-    pub seen_work_ids: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub labels: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub work: Vec<RunnerWork>,
 }
 
 impl SeatRunnerState {
-    pub fn apply_wake(&mut self, report: RunnerReport) {
-        self.runner_ref = Some(report.runner_ref);
-        self.labels.extend(report.labels);
-        let has_work = self.record_work(report.work);
-        if report.state == RunnerState::Idle && has_work {
+    pub fn apply_wake(&mut self, report: &RunnerReport) {
+        self.runner_ref = Some(report.runner_ref.clone());
+        if report.state == RunnerState::Idle && !report.work.is_empty() {
             self.completed_turns = self.completed_turns.saturating_add(1);
         }
         self.last_state = report.state;
     }
 
-    pub fn apply_poll(&mut self, report: RunnerReport) -> bool {
-        self.runner_ref = Some(report.runner_ref);
-        self.labels.extend(report.labels);
-        let has_new_work = self.record_work(report.work);
+    pub fn apply_poll(&mut self, report: &RunnerReport) -> bool {
+        self.runner_ref = Some(report.runner_ref.clone());
         if report.state == RunnerState::Ended {
             self.last_state = RunnerState::Ended;
             return true;
         }
-        let finished = self.last_state == RunnerState::Working && report.state == RunnerState::Idle;
-        if finished || has_new_work {
+        if self.last_state == RunnerState::Working && report.state == RunnerState::Idle {
             self.completed_turns = self.completed_turns.saturating_add(1);
         }
         self.last_state = report.state;
@@ -91,18 +80,6 @@ impl SeatRunnerState {
     pub fn mark_ended(&mut self) {
         self.runner_ref = None;
         self.last_state = RunnerState::Ended;
-    }
-
-    fn record_work(&mut self, items: Vec<RunnerWork>) -> bool {
-        let mut added = false;
-        for item in items {
-            if !self.seen_work_ids.iter().any(|seen| seen == &item.id) {
-                self.seen_work_ids.push(item.id.clone());
-                self.work.push(item);
-                added = true;
-            }
-        }
-        added
     }
 }
 
@@ -305,9 +282,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seat_runner_state_deduplicates_work_and_parses_claude_report() {
+    fn seat_runner_state_tracks_resume_fields_only() {
         let mut state = SeatRunnerState::default();
-        state.apply_wake(RunnerReport {
+        state.apply_wake(&RunnerReport {
             runner_ref: String::from("thread-1"),
             state: RunnerState::Working,
             labels: BTreeMap::from([(String::from("runner"), String::from("fake"))]),
@@ -320,20 +297,25 @@ mod tests {
             ended_at: String::from("2026-11-30T10:00:05Z"),
             readings: BTreeMap::from([(String::from("usd"), 0.25)]),
         };
-        assert!(!state.apply_poll(RunnerReport {
+        assert!(!state.apply_poll(&RunnerReport {
             runner_ref: String::from("thread-1"),
             state: RunnerState::Idle,
             labels: BTreeMap::new(),
             work: vec![w.clone()],
         }));
-        assert!(!state.apply_poll(RunnerReport {
+        assert!(!state.apply_poll(&RunnerReport {
             runner_ref: String::from("thread-1"),
             state: RunnerState::Idle,
             labels: BTreeMap::new(),
             work: vec![w],
         }));
-        assert_eq!((state.completed_turns, state.work.len()), (1, 1));
+        assert_eq!(state.completed_turns, 1);
+        let stored = serde_json::to_string(&state).unwrap();
+        assert!(!stored.contains("labels") && !stored.contains("work"));
+    }
 
+    #[test]
+    fn parse_claude_report_maps_readings_and_formats_iso() {
         let raw = r#"{"session_id":"sess_7","uuid":"u1","model":"sonnet","total_cost_usd":0.42,"usage":{"input_tokens":100,"output_tokens":50}}"#;
         let timing = ClaudeTurnTiming {
             started_at: "2026-11-30T10:00:00Z",
