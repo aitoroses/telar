@@ -307,6 +307,10 @@ export default {{
         let tells = tell_lines(world);
         assert_eq!(tells.len(), 1);
         assert!(tells[0].contains("your turn ended with this still owed"));
+        assert!(tells[0].contains("TELAR_SEAT=acme/s-000001 "));
+        assert!(tells[0].contains(" show`"));
+        assert!(tells[0].contains(" read <message>`"));
+        assert!(tells[0].contains(" answer <case-or-message> <file>`"));
 
         drop(world.host_once());
         assert_eq!(tell_lines(world).len(), 1);
@@ -377,9 +381,18 @@ export default {{
                 .exists()
         );
         let log = world.read_log();
+        let telar_exe = fs::canonicalize(env!("CARGO_BIN_EXE_telar"))
+            .unwrap_or_else(|_| PathBuf::from(env!("CARGO_BIN_EXE_telar")));
+        let expected_show = format!("TELAR_SEAT=acme/s-000001 {} show", telar_exe.display());
         assert!(log.contains("SPAWN seat=acme/s-000001"));
         assert!(
-            log.contains("You are seat acme/s-000001 of a telar installation. Run `telar show`.")
+            log.contains("You are seat acme/s-000001 of a telar installation.")
+                && (log.contains(&expected_show)
+                    || log.contains(&format!(
+                        "TELAR_SEAT=acme/s-000001 {} show",
+                        env!("CARGO_BIN_EXE_telar")
+                    ))),
+            "unexpected spawn log: {log}"
         );
 
         let seat_cwd = world.root.join("unrelated-repo");
@@ -832,6 +845,81 @@ export default {{
             .stdout
             .clone();
         let after = parse_and_validate_show(&after_out);
+        assert_eq!(after["debts"], json!([]));
+        assert_eq!(after["messages"][0]["read"], json!(true));
+    }
+
+    fn extract_backtick_commands(prompt: &str) -> Vec<String> {
+        prompt
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
+    fn run_seat_shell(cmd: &str, cwd: &Path, home: &Path) -> Vec<u8> {
+        Command::new("/bin/sh")
+            .current_dir(cwd)
+            .env_clear()
+            .env("HOME", home)
+            .args(["-c", cmd])
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone()
+    }
+
+    #[test]
+    fn spawned_seat_runs_kickoff_commands_with_empty_env_and_path() {
+        let world = FakeWorld::new("host-seat-kickoff-empty-env");
+        let bb_bin = write_fake_bb(&world);
+        write_gated_setup(&world, &bb_bin, "approved", HookFill::Present);
+
+        let fake_home = world.root.join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+        let host_out = assert_cmd::cargo::cargo_bin_cmd!("telar")
+            .current_dir(&world.config_dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &fake_home)
+            .args(["host", "--once"])
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        let view = parse_and_validate_show(&host_out);
+        assert_eq!(view["unseatedDebts"], json!([]));
+
+        let kickoff_path = fake_home.join(".local/state/telar/gated/seats/s-000001/start.md");
+        let kickoff = fs::read_to_string(&kickoff_path).unwrap();
+        let cmds = extract_backtick_commands(&kickoff);
+        assert_eq!(cmds.len(), 3, "expected show, read, answer in: {kickoff}");
+        let (show_cmd, read_tpl, answer_tpl) = (&cmds[0], &cmds[1], &cmds[2]);
+        assert!(show_cmd.starts_with("TELAR_SEAT=gated/s-000001 "));
+        assert!(show_cmd.ends_with(" show"));
+
+        let unrelated = world.root.join("unrelated-seat-cwd");
+        fs::create_dir_all(&unrelated).unwrap();
+        let shown = parse_and_validate_show(&run_seat_shell(show_cmd, &unrelated, &fake_home));
+        assert_eq!(shown["view"], json!("seat"));
+        assert_eq!(shown["seat"]["id"], json!("s-000001"));
+        assert_eq!(shown["debts"].as_array().unwrap().len(), 1);
+        let msg_id = shown["messages"][0]["message"].as_str().unwrap().to_owned();
+
+        let read_cmd = read_tpl.replace("<message>", &msg_id);
+        drop(run_seat_shell(&read_cmd, &unrelated, &fake_home));
+
+        let empty_file = world.root.join("empty.json");
+        fs::write(&empty_file, "{}\n").unwrap();
+        let answer_cmd = answer_tpl
+            .replace("<case-or-message>", "c-000001")
+            .replace("<file>", empty_file.to_str().unwrap());
+        drop(run_seat_shell(&answer_cmd, &unrelated, &fake_home));
+
+        let after = parse_and_validate_show(&run_seat_shell(show_cmd, &unrelated, &fake_home));
         assert_eq!(after["debts"], json!([]));
         assert_eq!(after["messages"][0]["read"], json!(true));
     }
