@@ -67,6 +67,19 @@ export {
   validateStandard,
 } from "./runner.js";
 export {
+  ObserverError,
+  defineObserver,
+  isValidObserverId,
+  type AnyObserver,
+  type DefineObserverInput,
+  type Evidence,
+  type EvidenceRef,
+  type ObserveInput,
+  type Observed,
+  type Observer,
+  type ObserverId,
+} from "./observer.js";
+export {
   PowerError,
   hostWorldPowers,
   type WorldPowers,
