@@ -1,0 +1,129 @@
+# Trail
+
+The trail is the append-only SQLite record of everything that ran in an installation (`telar.trail/1`, [ADR 0007](../adr/0007-the-core-fixes-each-interfaces-shape-and-the-installation-fills-it.md), [ADR 0017](../adr/0017-the-trail-store-is-its-own-crate-reached-through-the-files-power.md), [ADR 0038](../adr/0038-telar-runs-the-queries-an-installation-declares.md)). Its JSON Schema lives in [telar.trail.v1.schema.json](../design/telar.trail.v1.schema.json). Tests hold `Fact::KINDS` in `telar-core` to that schema in both directions.
+
+## Storage and tables
+
+`telar host` stores each installation's trail at `$XDG_DATA_HOME/telar/<name>/trail.sqlite` (default `~/.local/share/telar/<name>/trail.sqlite`). The database contains two `STRICT` append-only tables guarded by `BEFORE UPDATE` and `BEFORE DELETE` triggers.
+
+### `spec_artifacts`
+
+Stores each adopted installation spec as canonical JCS JSON.
+
+| Column | SQLite type | Constraints | Meaning |
+| --- | --- | --- | --- |
+| `cases_hash` | `TEXT` | `PRIMARY KEY NOT NULL` | 64-hex SHA-256 of `canonical_json` |
+| `canonical_json` | `TEXT` | `NOT NULL` | Canonical JCS text of the spec's cases part |
+| `stored_at_ms` | `INTEGER` | `NOT NULL` | Engine clock timestamp in Unix milliseconds |
+
+### `facts`
+
+Stores every engine fact in strict append order.
+
+| Column | SQLite type | Constraints | Meaning |
+| --- | --- | --- | --- |
+| `seq` | `INTEGER` | `PRIMARY KEY AUTOINCREMENT` | Strictly increasing append order starting at `1` |
+| `batch_id` | `TEXT` | `NOT NULL` | Shared by all facts written in one engine call (`b-000001`) |
+| `id` | `TEXT` | `NOT NULL UNIQUE` | Fact identifier (`f-000001`) |
+| `at_ms` | `INTEGER` | `NOT NULL` | Engine clock timestamp in Unix milliseconds |
+| `kind` | `TEXT` | `NOT NULL` | One of the fact kinds listed below |
+| `case_id` | `TEXT` | nullable | Case identifier (`c-000001`) or `NULL` |
+| `spec_version` | `TEXT` | `NOT NULL` FK to `spec_artifacts(cases_hash)` | Spec version in force when the fact was written |
+| `source` | `TEXT` | `NOT NULL` | Who supplied the input |
+| `ref` | `TEXT` | nullable | Input reference at its source |
+| `method` | `TEXT` | `NOT NULL` | How the input reached `telar` |
+| `payload` | `TEXT` | `NOT NULL` | JSON object whose shape depends on `kind` |
+
+Three indexes exist on `facts`: `idx_facts_case_seq (case_id, seq)`, `idx_facts_batch_seq (batch_id, seq)`, and `idx_facts_kind_seq (kind, seq)`.
+
+Read-only queries run under `PRAGMA query_only = ON` and read payload fields with `json_extract(payload, '$.field')`.
+
+## Fact kinds
+
+`telar.trail/1` defines 26 fact kinds in `Fact::KINDS`.
+
+| Kind | `case_id` column | Payload fields |
+| --- | --- | --- |
+| `spec-adopted` | `NULL` | `previous`, `roster`, `class`, `by_seat` |
+| `case-opened` | opened case | `case_id`, `protocol`, `origin` (`external`, `child-effect`, or `ack-missed`), `data`. Optional: `parent`, `for_role`, `scope`, `links_bounds`, `tracks_delivery`, `send_origin`, `blind_case_bound` |
+| `seat-bound` | bound case for `case` binding, else `NULL` | `seat_id`, `role`, `binding` (`case`, `scope`, or `all`). Optional: `labels` |
+| `seat-closed` | `NULL` | `seat_id` |
+| `role-availability-changed` | `NULL` | `role`, `available`. Optional: `reason` |
+| `answer-recorded` | case | `case_id`, `seat_id`, `role`, `shape` (schema name, `bound-resolution`, or `ack`), `payload` |
+| `authorization-recorded` | case | `case_id`, `class`, `by_seat`, `by_role`. Optional: `on_behalf_of` |
+| `message-recorded` | case | `case_id`, `origin` (`direct-seat` or `step-effect`), `to_role`, `message_kind`, `payload`, `rendered`. Optional: `from_role` |
+| `message-delivered` | case | `case_id`, `message` (fact id), `seat_id`, `attempt` |
+| `message-withheld` | case | `case_id`, `message` (fact id), `seat_id`, `attempt`, `reason` |
+| `case-data-recorded` | case | `case_id`, `field`, `mode` (`set` or `append`), `value` |
+| `bound-limit-reached` | case | `case_id`, `bound` (`inline` or `shared`), `step`, `limit`, `owner_role` |
+| `bound-resolved` | case | `case_id`, `bound`, `step`, `resolution` (`hold` or `abort`), `note` |
+| `check-observed` | case | `case_id`, `check`, `args`, `ok`. Optional: `hint`, `method` (`{ kind: "computed", evaluator }`) |
+| `step-taken` | case | `case_id`, `step`, `from`, `to`, `visit` |
+| `case-closed` | case | `case_id`, `state` |
+| `case-cancelled` | case | `case_id`, `reason` |
+| `child-ended` | `parent_case_id` | `parent_case_id`, `child_case_id`, `protocol`, `outcome` (`closed` or `cancelled`) |
+| `extension-observed` | `NULL` | `step_index`, `point` (`input:` or `hook:`), `input_digest`, and either `extensions` or `error` (`{ code, message }`) |
+| `clock-advanced` | `NULL` | `at_ms` |
+| `message-read` | case | `case_id`, `message` (fact id), `seat_id` |
+| `message-acked` | case | `case_id`, `message` (fact id), `seat_id`, `role`, `payload` |
+| `ack-missed` | case | `case_id`, `message` (fact id), `attempt`, `action` (`redeliver` or `open`) |
+| `ack-miss-open-refused` | case | `case_id`, `message` (fact id), `attempt`, `code`, `problems` |
+| `action-requested` | case | `case_id`, `step`, `action`, `args` |
+| `action-completed` | case | `case_id`, `request` (fact id), `action`, `ok`, `output`. Optional: `code` |
+
+## Labels and readings vocabularies
+
+Two vocabularies stay opaque to `telar-core` and are fixed by std so queries across installations read the same keys.
+
+| Vocabulary | Keys | Value type | Written on | Source |
+| --- | --- | --- | --- | --- |
+| `labels` | `runner`, `model`, `effort`, `account`, `runtime`, `thread` | string | `seat-bound` (a label change appends a new `seat-bound` fact) | Runner `Report.labels` |
+| `readings` (work) | `tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs` | number | `work-recorded` (`{ seat, work_id, started_at, ended_at, readings }`) | Runner `Report.work` |
+| `readings` (observer) | `tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs` | number | `check-observed` evidence | Observer `Evidence.readings` |
+
+An unknown value is absent, never `0`.
+
+The trail stores every value a measure reads: seat labels, work readings, and observer evidence. Detail that no measure reads, such as transcripts or tool calls, stays in the runner's own store and is joined on demand by the `thread` label or `Report.ref`.
+
+`work-recorded` and observer evidence fields on `check-observed` are additive `telar.trail/1` additions scheduled in separate slices.
+
+## Versioning
+
+Adding a fact kind or an optional payload field keeps `telar.trail/1`. Removing or renaming a table, column, fact kind, or payload field requires `telar.trail/2`.
+
+## Example
+
+After running the installation in [Actions](actions.md) with `telar host --once`, replay the trail to verify every fact:
+
+```sh
+telar replay
+```
+
+```text
+REPLAY_OK action-demo (/Users/.../.local/share/telar/action-demo/trail.sqlite): 1 cases, 6 entries
+```
+
+Inspect the stored facts and spec artifact with `sqlite3`:
+
+```sh
+sqlite3 -readonly -list "$HOME/.local/share/telar/action-demo/trail.sqlite" \
+  "SELECT seq, id, kind, COALESCE(case_id, 'null'), source, method FROM facts ORDER BY seq;"
+```
+
+```text
+1|f-000001|clock-advanced|null|engine|clock
+2|f-000002|case-opened|c-000001|engine|open
+3|f-000003|step-taken|c-000001|engine|step
+4|f-000004|action-requested|c-000001|engine|effect:call-action
+5|f-000005|case-closed|c-000001|engine|close
+6|f-000006|action-completed|c-000001|engine|action-completed
+```
+
+```sh
+sqlite3 -readonly -list "$HOME/.local/share/telar/action-demo/trail.sqlite" \
+  "SELECT cases_hash, length(canonical_json) FROM spec_artifacts;"
+```
+
+```text
+2301cae8db374f65207a82a4ccf0c7f4d57fcb59bb85cd954c33753760e2cb46|1031
+```

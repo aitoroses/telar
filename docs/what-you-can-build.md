@@ -112,7 +112,8 @@ one case for the role that owns it. While that case is open, the alert does not 
 
 An action's authorization is a class, and a class names who may pay it: an owner, a program, or a
 person pressing "approve" in a user interface. Moving an approval from a person to a program, or
-back, is a configuration change, not a code change.
+back, is a configuration change, not a code change. See [Actions](reference/actions.md) for action
+declarations, grants, and built-in std actions.
 
 ## Seen in production
 
@@ -122,11 +123,13 @@ the checks and brings back evidence.
 
 ## Measures, queries and views
 
-Every fact is typed. Measures (cost, tokens, durations, review findings, check results) are stored
-one per row, with fixed dimensions: case, project, role, seat, model, account and spec version. So
-questions like "which model's changes need the fewest review rounds?" or "does the new protocol
-version reach production sooner?" are one query each. A view is a query plus a chart kind, and any
-user interface can render it.
+Every fact is typed and stored in the append-only trail (see [Trail](reference/trail.md) for the
+`telar.trail/1` tables, fact kinds, and labels and readings vocabularies). Measures (cost, tokens,
+durations, review findings, check results) are read by named queries over those facts, with fixed
+dimensions: case, project, role, seat, model, account and spec version. So questions like "which
+model's changes need the fewest review rounds?" or "does the new protocol version reach production
+sooner?" are one query each. A view is a query plus a chart kind, and any user interface can render
+it.
 
 ## Changing a running installation
 
