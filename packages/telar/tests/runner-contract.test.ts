@@ -4,12 +4,12 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { checkRunner } from "../src/contract.js";
 import {
-  CLAUDE_CODE_RUNNER_ID,
   defineRunner,
   type RunnerReport,
   type StandardSchema,
   type WorldPowers,
 } from "../src/spec.js";
+import { CLAUDE_CODE_RUNNER_ID, claudeCodeRunner } from "../src/std.js";
 import { telarBinary, withScratchDir } from "./telar-bin.js";
 
 const fakeOptions: StandardSchema<{ readonly model?: string }> = {
@@ -45,6 +45,8 @@ const OK_POWERS: WorldPowers = {
     exitCode: 0,
     stdout: req.args?.[0] === "spawn" ? "thread-1" : "{}",
     stderr: "",
+    startedAt: "2026-11-30T10:00:00Z",
+    endedAt: "2026-11-30T10:00:02Z",
   }),
 };
 
@@ -95,10 +97,11 @@ const brokenWith = (report: RunnerReport) =>
   });
 
 const CLAUDE_INSTALL = `import { answer, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from "telar/spec";
+import { claudeCodeRunner } from "telar/std";
 const w = role("worker", { view: "all" });
 const ops = defineClass("ops", { authorized: [w] });
 const work = protocol("work", { data: fields({ title: t.string({ nonEmpty: true }) }), states: ["open", "done"], start: "open", final: ["done"], steps: [step("finish", { from: "open", to: "done", needs: [answer(w, contract("empty", {}))] })] });
-export const acme = defineInstallation({ name: "acme", spec: ({ name }) => installation({ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work], roster: { seating: {}, caps: {}, grants: { "telar.std": { process: [{ executable: "claude", argsPrefix: [] }] } } } }) });
+export const acme = defineInstallation({ name: "acme", capabilities: ["process"], runners: [claudeCodeRunner], spec: ({ name }) => installation({ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work], roster: { seating: {}, caps: {}, grants: { "telar.std": { process: [{ executable: "claude", argsPrefix: [] }] } } } }) });
 export const { declare, call } = acme;
 `;
 
@@ -160,7 +163,37 @@ describe("checkRunner (telar/contract)", () => {
     );
   });
 
-  it("records the Rust claude-code runner argv and TELAR_SEAT parity baseline", () => {
+  it("passes directly for TS telar.std/runner/claude-code/1", () => {
+    const calls: (readonly string[])[] = [];
+    const claudePowers: WorldPowers = {
+      process: (req) => {
+        calls.push([req.executable, ...(req.args ?? [])]);
+        return {
+          exitCode: 0,
+          stdout:
+            '{"session_id":"sess-42","uuid":"w-1","model":"sonnet","total_cost_usd":0.12,"duration_ms":1500,"usage":{"input_tokens":50,"output_tokens":20}}',
+          stderr: "",
+          startedAt: "2026-11-30T10:00:00Z",
+          endedAt: "2026-11-30T10:00:02Z",
+        };
+      },
+    };
+    expect(
+      checkRunner(claudeCodeRunner, {
+        options: { model: "sonnet", effort: "high" },
+        invalidOptions: [
+          { options: { bogus: "x" }, path: ["bogus"] },
+          { options: { model: "" }, path: ["model"] },
+          { options: { effort: "" }, path: ["effort"] },
+        ],
+        powers: claudePowers,
+      }),
+    ).toEqual([]);
+    expect(calls[0]?.[0]).toBe("claude");
+    expect(calls[1]).toEqual(expect.arrayContaining(["--resume", "sess-42"]));
+  });
+
+  it("matches the Rust claude-code runner argv and TELAR_SEAT parity baseline through host", () => {
     withScratchDir("telar-claude-parity-", (root) => {
       const bin = telarBinary();
       const [dir, binDir, logPath] = [join(root, "t"), join(root, "b"), join(root, "c.log")];

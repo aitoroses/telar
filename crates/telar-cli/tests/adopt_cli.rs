@@ -9,7 +9,7 @@ mod tests {
     use telar_core::case::{DebtSubject, Engine};
     use telar_core::protocol::{
         CaseId, InstallationSpec, ProtocolName, RoleName, StoredInstallationSpec,
-        ValidatorRegistry, parse_exact_json,
+        ValidatorRegistry, parse_exact_json, sha256_bytes_hex,
     };
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::world::{GrantIssuer, ManualClock, NoEvaluators, PowerKind, TimestampMs};
@@ -285,5 +285,44 @@ export function call(frame) {{
         assert_eq!(adopted["class"], json!("ops"));
 
         assert_version_isolation_and_replay(&env, (&v1, &v2), (&c1, &worker));
+    }
+
+    #[test]
+    fn telar_adopt_refuses_a_retired_action_id_locked_by_an_older_telar() {
+        let env = AdoptEnv::new("adopt-cli-action");
+        let (gov, _, _) = seed_v1_trail(&env.trail, admit(&spec_json(1, "finish-v1")));
+        let config = "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"adopt-cli-demo\" });\n";
+        fs::write(env.team.join("telar.config.ts"), config).unwrap();
+        let admitted = installation_module(&spec_json(2, "finish-v2"));
+        fs::write(env.team.join("installation.mjs"), &admitted).unwrap();
+        env.telar().arg("check").assert().success();
+
+        let mut retired = spec_json(2, "finish-v2");
+        retired["actions"] = json!({"telar.process": {"input": "empty", "output": "empty"}});
+        let module = installation_module(&retired);
+        fs::write(env.team.join("installation.mjs"), &module).unwrap();
+        let lock = fs::read_to_string(env.team.join("telar.lock"))
+            .unwrap()
+            .replace(
+                &sha256_bytes_hex(admitted.as_bytes()),
+                &sha256_bytes_hex(module.as_bytes()),
+            );
+        fs::write(env.team.join("telar.lock"), lock).unwrap();
+
+        let out = env
+            .telar()
+            .env("TELAR_SEAT", format!("adopt-cli-demo/{gov}"))
+            .arg("adopt")
+            .assert()
+            .failure();
+        let refusal: Value = serde_json::from_slice(&out.get_output().stderr).unwrap();
+        assert_eq!(refusal["code"], "ACTION_ID_RENAMED", "{refusal}");
+        assert!(
+            refusal["fix"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("telar.std/action/process/1"),
+            "{refusal}"
+        );
     }
 }

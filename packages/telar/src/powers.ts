@@ -3,12 +3,15 @@ export interface WorldProcessRequest {
   readonly args?: readonly string[];
   readonly stdin?: string;
   readonly env?: Readonly<Record<string, string>>;
+  readonly cwd?: string;
 }
 
 export interface WorldProcessResult {
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
+  readonly startedAt: string;
+  readonly endedAt: string;
 }
 
 export interface WorldPowers {
@@ -29,6 +32,7 @@ function isRec(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** The host grants each call under `roster.grants[<namespace>]` of the piece it is calling. */
 export function hostWorldPowers(): WorldPowers {
   return Object.freeze({
     process(req: WorldProcessRequest): WorldProcessResult {
@@ -56,7 +60,12 @@ export function hostWorldPowers(): WorldPowers {
       const exitCode = typeof parsed["exitCode"] === "number" ? parsed["exitCode"] : 1;
       const stdout = typeof parsed["stdout"] === "string" ? parsed["stdout"] : "";
       const stderr = typeof parsed["stderr"] === "string" ? parsed["stderr"] : "";
-      return { exitCode, stdout, stderr };
+      const startedAt = parsed["startedAt"];
+      const endedAt = parsed["endedAt"];
+      if (typeof startedAt !== "string" || !startedAt || typeof endedAt !== "string" || !endedAt) {
+        throw new PowerError("POWER_ERROR", "process reply requires non-empty startedAt/endedAt");
+      }
+      return { exitCode, stdout, stderr, startedAt, endedAt };
     },
   });
 }

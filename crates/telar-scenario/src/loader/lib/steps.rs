@@ -15,6 +15,7 @@ use telar_core::protocol::{
     MessageKindName, NamespacedName, NonEmptyString, ProtocolName, RoleName, StateName,
 };
 use telar_core::seat::SeatLabels;
+use telar_core::trail::CheckEvidence;
 use telar_core::world::TimestampMs;
 use telar_powers::files::FilesPower;
 use telar_std::host::parse_runner_report;
@@ -492,12 +493,27 @@ impl StepCtx<'_> {
         } else {
             CheckOutcome::Failed
         };
+        let evidence = self.check_evidence(ev, &join(path, "event")).ok()?;
         Some(ScenarioInput::CheckEvent {
             check,
             args: extract_data_map(ev.get("args")),
             outcome,
             hint: str_opt(ev, "hint").map(ToOwned::to_owned),
+            evidence,
         })
+    }
+
+    fn check_evidence(&mut self, ev: &Obj, path: &str) -> Result<Option<CheckEvidence>, ()> {
+        let Some(raw) = ev.get("evidence") else {
+            return Ok(None);
+        };
+        if ev.contains_key("hint") {
+            self.issue(path, "a check event takes a hint or evidence, not both");
+            return Err(());
+        }
+        CheckEvidence::from_exact_json(raw)
+            .map(Some)
+            .map_err(|err| self.issue(&join(path, "evidence"), err.to_string()))
     }
 
     fn parse_clock_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {

@@ -20,13 +20,20 @@ mod tests {
 
     impl Team {
         fn new() -> Self {
+            Self::proving("[]")
+        }
+
+        fn proving(proofs: &str) -> Self {
             let root = scratch("telar-query").unwrap();
             let dir = root.join("team");
             let data = root.join("xdg-data");
             fs::create_dir_all(dir.join("home")).unwrap();
             let scenario: Value =
                 serde_json::from_str(&fs::read_to_string(SCENARIO).unwrap()).unwrap();
-            let module = INSTALLATION.replace("__SPEC__", &scenario["spec"].to_string());
+            let module = INSTALLATION
+                .replace("__SPEC__", &scenario["spec"].to_string())
+                .replace("__SCENARIO__", &scenario.to_string())
+                .replace("__PROOFS__", proofs);
             fs::write(dir.join("installation.js"), module).unwrap();
             let team = Self {
                 dir,
@@ -82,6 +89,16 @@ mod tests {
 import { judgmentAccuracy } from "telar/std";
 
 const any = { "~standard": { version: 1, vendor: "test", validate: (value) => ({ value }) } };
+const kind = {
+  "~standard": {
+    version: 1,
+    vendor: "test",
+    validate: (value) =>
+      typeof value === "string" && value.length > 0
+        ? { value }
+        : { issues: [{ message: "expected a fact kind" }] },
+  },
+};
 const never = {
   "~standard": {
     version: 1,
@@ -90,15 +107,27 @@ const never = {
   },
 };
 
+const factsOf = defineQuery({
+  name: "facts-of",
+  args: { kind: { schema: kind, description: "a fact kind, such as case-opened" } },
+  sql: "SELECT COUNT(*) AS n FROM facts WHERE kind = :kind AND :kind <> ''",
+  row: any,
+});
+const undeclared = defineQuery({ name: "undeclared", sql: "SELECT 1 AS n", row: any });
+
 export const acme = defineInstallation({
   name: "acme",
   spec: () => (__SPEC__),
+  test: () => [{ scenario: __SCENARIO__, proofs: __PROOFS__ }],
   queries: [
     judgmentAccuracy,
     defineQuery({ name: "renamed", sql: "SELECT 1 AS n", row: never }),
     defineQuery({ name: "deletes", sql: "DELETE FROM facts", row: any }),
     defineQuery({ name: "two-statements", sql: "SELECT 1; DELETE FROM facts", row: any }),
     defineQuery({ name: "fact-count", sql: "SELECT COUNT(*) AS n FROM facts", row: any }),
+    factsOf,
+    defineQuery({ name: "undeclared-param", sql: "SELECT :x AS n", row: any }),
+    defineQuery({ name: "unused-arg", args: { kind: { schema: kind } }, sql: "SELECT 1 AS n", row: any }),
   ],
 });
 export const declare = acme.declare;
@@ -139,18 +168,101 @@ export const call = acme.call;
         }
         let unknown = team.refused("no-such-query");
         assert_eq!(unknown["code"], "UNKNOWN_QUERY");
-        assert!(
-            unknown["message"]
-                .as_str()
-                .unwrap()
-                .contains("judgment-accuracy")
-        );
+        let fix = unknown["fix"].as_str().unwrap();
+        assert!(fix.contains("telar show judgment-accuracy"), "{fix}");
+        assert!(fix.contains("telar show facts-of <kind>"), "{fix}");
 
         let (code, count) = team.show("fact-count");
         assert_eq!(code, 0, "{count}");
         let n = &count["rows"][0]["n"];
         assert!(n.is_number() && *n != json!(0), "{count}");
         assert_eq!(bytes(&team.trail()), before, "a query changed the trail");
+    }
+
+    #[test]
+    fn show_binds_typed_arguments_and_names_the_call_when_they_are_wrong() {
+        let team = Team::new();
+        fs::create_dir_all(team.trail().parent().unwrap()).unwrap();
+        write_trail(Path::new(SCENARIO), &team.trail(), &[]).unwrap();
+
+        let (code, opened) = team.show_args(&["facts-of", "case-opened"]);
+        assert_eq!(code, 0, "{opened}");
+        assert_eq!(opened["query"], "facts-of");
+        assert_ne!(opened["rows"][0]["n"], json!(0), "{opened}");
+        let (_, none) = team.show_args(&["facts-of", "no-such-kind"]);
+        assert_eq!(none["rows"], json!([{ "n": 0 }]));
+
+        let usage = "telar show facts-of <kind> (<kind>: a fact kind, such as case-opened)";
+        for args in [
+            &["facts-of"][..],
+            &["facts-of", "a", "b"][..],
+            &["facts-of", ""][..],
+        ] {
+            let (code, refusal) = team.show_args(args);
+            assert_eq!(code, 1, "{args:?}: {refusal}");
+            assert_eq!(refusal["code"], "INVALID_QUERY_ARGS", "{args:?}");
+            assert!(
+                refusal["fix"].as_str().unwrap().contains(usage),
+                "{refusal}"
+            );
+        }
+        let (_, empty) = team.show_args(&["facts-of", ""]);
+        let message = empty["message"].as_str().unwrap();
+        assert!(message.contains("kind: expected a fact kind"), "{message}");
+        assert_eq!(
+            team.show_args(&["fact-count", "extra"]).1["code"],
+            "INVALID_QUERY_ARGS"
+        );
+
+        let undeclared = team.refused("undeclared-param");
+        assert_eq!(undeclared["code"], "INVALID_QUERY", "{undeclared}");
+        assert!(undeclared["message"].as_str().unwrap().contains(":x"));
+        let (_, unused) = team.show_args(&["unused-arg", "case-opened"]);
+        assert_eq!(unused["code"], "INVALID_QUERY", "{unused}");
+    }
+
+    fn telar_test(team: &Team) -> (i32, String, String) {
+        let out = team.telar().arg("test").output().unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (
+            out.status.code().unwrap(),
+            text(&out.stdout),
+            text(&out.stderr),
+        )
+    }
+
+    #[test]
+    fn a_trail_proof_runs_its_declared_query_with_args_and_compares_decoded_rows() {
+        let proved = Team::proving(
+            r#"[{ query: factsOf, args: { kind: "case-opened" }, rows: [{ n: 7 }] }]"#,
+        );
+        let (code, out, err) = telar_test(&proved);
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(out.contains("PROVED test 0 ("), "{out}");
+        assert!(out.contains("): facts-of"), "{out}");
+
+        let wrong = Team::proving(
+            r#"[{ query: factsOf, args: { kind: "case-opened" }, rows: [{ n: 6 }] }]"#,
+        );
+        let (code, _, err) = telar_test(&wrong);
+        assert_eq!(code, 1);
+        assert!(err.contains("proof facts-of: rows differ"), "{err}");
+
+        let unbound = Team::proving(r#"[{ query: factsOf, args: { kind: "" }, rows: [] }]"#);
+        let (code, _, err) = telar_test(&unbound);
+        assert_eq!(code, 1);
+        assert!(
+            err.contains("INVALID_QUERY_ARGS") && err.contains("kind: expected a fact kind"),
+            "{err}"
+        );
+
+        let not_listed = Team::proving("[{ query: undeclared, rows: [{ n: 1 }] }]");
+        let (code, _, err) = telar_test(&not_listed);
+        assert_eq!(code, 1);
+        assert!(
+            err.contains("proof query undeclared is not declared"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use super::ids::{
-    is_identifier, is_namespaced, is_namespaced_or_id, is_observer_id, is_validator_id,
+    is_action_or_retired_id, is_identifier, is_namespaced, is_namespaced_or_id, is_observer_id,
+    is_validator_id,
 };
 use super::jcs::{ExactJson, JsonInteger, JsonNumber, ParsedInt, parse_exact_int};
 use core::cmp::Ordering;
@@ -283,6 +284,9 @@ fn matches_known_pattern(ctx: SchemaCtx<'_>, pattern: &str, value: &str) -> bool
         "^[a-z][a-z0-9-]*$" => is_identifier(value),
         "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?$" => is_namespaced_or_id(value),
         "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$" => is_namespaced(value),
+        "^([a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?|[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*/action/[a-z][a-z0-9-]*/[1-9][0-9]*)$" => {
+            is_action_or_retired_id(value)
+        }
         "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*/[a-z][a-z0-9-]*/[1-9][0-9]*$" => {
             is_validator_id(value)
         }

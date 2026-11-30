@@ -407,6 +407,7 @@ fn collect_active_seat_info(engine: &TrailEngine, config: &HostConfig) -> Vec<Ac
         out.push(ActiveSeatInfo {
             id: seat_id.as_str().to_owned(),
             role: record.role().as_str().to_owned(),
+            binding: record.binding().clone(),
             work,
             debt_lines,
             unread_lines,

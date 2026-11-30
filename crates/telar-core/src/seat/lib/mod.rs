@@ -86,6 +86,13 @@ impl SeatKey {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Principal {
+    Seat(SeatId),
+    Case(CaseId),
+    Installation,
+}
+
 pub const LEGACY_SCOPE_FIELD: &str = "scope";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,6 +392,18 @@ pub fn compute_seat_view(
         visible_cases: visible,
         case_data,
     }
+}
+
+#[must_use]
+pub fn compute_case_view(
+    anchor: &CaseId,
+    nodes: &BTreeMap<CaseId, ViewCaseNode<'_>>,
+) -> BTreeSet<CaseId> {
+    let mut visible = BTreeSet::new();
+    if let Some(node) = nodes.get(anchor) {
+        collect_lineage(node, nodes, &mut visible);
+    }
+    visible
 }
 
 fn collect_lineage(

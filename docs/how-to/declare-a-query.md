@@ -33,15 +33,38 @@ export const closedByProtocol = defineQuery({
 
 Names must match `^[a-z][a-z0-9-]*$` and cannot reuse built-in std query names (`cases`, `case-story`). Queries run under `PRAGMA query_only = ON`, so write statements and multi-statement SQL are refused.
 
+To take an argument, declare it in `args` and name it in the SQL as `:<name>`. Each argument's schema decodes the string the caller gives:
+
+```ts
+export const closedOf = defineQuery({
+  name: "closed-of",
+  args: {
+    protocol: {
+      schema: Schema.toStandardSchemaV1(Schema.NonEmptyString),
+      description: "a protocol name, such as request",
+    },
+  },
+  sql: `
+    SELECT COUNT(*) AS closed
+    FROM facts c
+    JOIN facts o ON o.case_id = c.case_id AND o.kind = 'case-opened'
+    WHERE c.kind = 'case-closed' AND json_extract(o.payload, '$.protocol') = :protocol
+  `,
+  row: Schema.toStandardSchemaV1(Schema.Struct({ closed: Schema.Number })),
+});
+```
+
+`telar show closed-of request` runs it. `telar show closed-of` is refused with `INVALID_QUERY_ARGS` and the fix `Run telar show closed-of <protocol> (<protocol>: a protocol name, such as request).`
+
 ## 2. Register the query and prove it on a scenario trail
 
-Register the query in `defineInstallation({ queries })` and add a `TrailProof` in `test` that runs `closedByProtocol.sql` on the trail produced by a scenario:
+Register the query in `defineInstallation({ queries })` and add a `TrailProof` in `test` that runs it on the trail a scenario produces. A proof names the query and its `args`, and `rows` are the decoded rows it must return:
 
 ```ts
 export const demo = defineInstallation({
   name: "demo",
   spec: buildSpec,
-  queries: [closedByProtocol],
+  queries: [closedByProtocol, closedOf],
   test: (_cfg, spec) => [
     {
       scenario: scenario({
@@ -56,11 +79,8 @@ export const demo = defineInstallation({
         .answer({ case: "$r", seat: "$rev", payload: { approved: true, note: "Ready" } })
         .build(),
       proofs: [
-        {
-          name: closedByProtocol.name,
-          sql: closedByProtocol.sql,
-          rows: [{ protocol: "request", closed: 1 }],
-        },
+        { query: closedByProtocol, rows: [{ protocol: "request", closed: 1 }] },
+        { query: closedOf, args: { protocol: "request" }, rows: [{ closed: 1 }] },
       ],
     },
   ],
@@ -75,7 +95,7 @@ Verify the scenario and its SQL proof from the team's configuration directory:
 telar test
 ```
 
-`telar test` replays the scenario trail, runs each proof read-only on the resulting SQLite database, and fails if the returned rows differ.
+`telar test` replays the scenario trail, runs each proof's query read-only on the resulting SQLite database as `telar show` runs it (bind the args, select, decode with `row`), and fails if the decoded rows differ. A proof's query must be listed in `queries`.
 
 Against a live trail created by `telar host`, run the declared query (or the built-in `cases` and `case-story <id>` queries) without `TELAR_SEAT`:
 

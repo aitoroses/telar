@@ -291,7 +291,7 @@ const ops = defineClass("ops", { authorized: [lead] });
 
 const actionOut = contract("action-out", { ok: t.boolean() });
 
-const runProcess = action("telar.process", {
+const runProcess = action("telar.std/action/process/1", {
   input: contract("proc-in", {
     executable: t.string({ nonEmpty: true }),
     args: t.array(t.string()),
@@ -299,7 +299,7 @@ const runProcess = action("telar.process", {
   output: actionOut,
 });
 
-const runNetwork = action("telar.network", {
+const runNetwork = action("telar.std/action/network/1", {
   input: contract("net-in", {
     scheme: t.string({ nonEmpty: true }),
     authority: t.string({ nonEmpty: true }),
@@ -314,7 +314,7 @@ const readingPin = t.struct({
   head: t.string({ nonEmpty: true }),
 });
 
-const runGitPush = action("telar.git-push", {
+const runGitPush = action("telar.std/action/git-push/1", {
   input: contract("git-push-in", {
     repoDir: t.string({ nonEmpty: true }),
     repo: t.string({ nonEmpty: true }),
@@ -325,7 +325,7 @@ const runGitPush = action("telar.git-push", {
   output: actionOut,
 });
 
-const runGitGrep = action("telar.git-grep-count", {
+const runGitGrep = action("telar.std/action/git-grep-count/1", {
   input: contract("git-grep-in", {
     repoDir: t.string({ nonEmpty: true }),
     pattern: t.string({ nonEmpty: true }),
@@ -333,7 +333,7 @@ const runGitGrep = action("telar.git-grep-count", {
   output: actionOut,
 });
 
-const runGithubMerge = action("telar.github-merge", {
+const runGithubMerge = action("telar.std/action/github-merge/1", {
   input: contract("gh-merge-in", {
     repo: t.string({ nonEmpty: true }),
     pr: t.number({ integer: true, min: 1 }),

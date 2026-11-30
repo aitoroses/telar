@@ -34,14 +34,11 @@ export {
   type Seating,
 } from "./seating.js";
 export {
-  CLAUDE_CODE_RUNNER_ID,
   RunnerError,
   defineRunner,
   isValidRunnerId,
   validateRunnerOptions,
   type AnyRunner,
-  type ClaudeCodeRunnerId,
-  type ClaudeCodeRunnerOptions,
   type DefineRunnerInput,
   type Runner,
   type RunnerEndInput,
@@ -67,6 +64,19 @@ export {
   validateStandard,
 } from "./runner.js";
 export { formatIsoUtc, parseIsoUtc, zoneOffset } from "./iso.js";
+export {
+  ObserverError,
+  defineObserver,
+  isValidObserverId,
+  type AnyObserver,
+  type DefineObserverInput,
+  type Evidence,
+  type EvidenceRef,
+  type ObserveInput,
+  type Observed,
+  type Observer,
+  type ObserverId,
+} from "./observer.js";
 export {
   PowerError,
   hostWorldPowers,
@@ -99,10 +109,17 @@ export {
   CaseStoryRow,
   CasesRow,
   QueryError,
+  bindQuery,
   decodeQueryRows,
   defineQuery,
   type CasePhase,
+  type NoQueryArgs,
   type Query,
+  type QueryArg,
+  type QueryArgInput,
+  type QueryArgs,
+  type QueryBinding,
+  type QueryParam,
   type QueryRowIssue,
   type QueryRowIssuePath,
   type QueryRowResult,
@@ -123,6 +140,7 @@ export {
   roleView,
   type AckDef,
   type Action,
+  type ActionId,
   type AnyAction,
   type AnyAuthClass,
   type AnyCheck,
@@ -306,3 +324,4 @@ export {
   type SendOrigin,
   type SendVerdict,
 } from "./send-hook.js";
+export type { ShowCase, ShowSeat, ShowSeatBinding } from "./show.js";

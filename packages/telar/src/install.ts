@@ -1,5 +1,16 @@
 import { compile, type Installation } from "./compile.js";
-import { QueryError, decodeQueryRows, type Query } from "./query.js";
+import {
+  QueryError,
+  bindQuery,
+  decodeQueryRows,
+  issueText,
+  queryUsage,
+  type Query,
+  type QueryArgInput,
+  type QueryArgs,
+  type QueryParam,
+} from "./query.js";
+import { ObserverError, type AnyObserver } from "./observer.js";
 import { PowerError, hostWorldPowers } from "./powers.js";
 import { RunnerError, type AnyRunner, type RunnerPoint } from "./runner.js";
 import { SourceError, type AnySource, type SourcesConfig } from "./source.js";
@@ -24,10 +35,11 @@ export interface InstallationConfigBase<
   readonly sources?: SourcesConfig<Sources> | undefined;
 }
 
-export interface TrailProof {
-  readonly name: string;
-  readonly sql: string;
-  readonly rows: readonly Readonly<Record<string, unknown>>[];
+/** Runs a declared query on the scenario's trail, as `telar show` runs it, and expects its decoded rows. */
+export interface TrailProof<Row = unknown, A extends QueryArgs = QueryArgs> {
+  readonly query: Query<Row, A>;
+  readonly args?: QueryArgInput<A>;
+  readonly rows: readonly Row[];
 }
 
 export interface InstallationTest {
@@ -81,6 +93,7 @@ export interface DefineInstallationInput<
   readonly queries?: readonly Query[];
   readonly runners?: Runners;
   readonly sources?: Sources;
+  readonly observers?: readonly AnyObserver[];
   readonly seating?: Seating<Runners>;
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
@@ -177,6 +190,7 @@ interface RuntimeInstallInput {
   readonly queries?: readonly Query[];
   readonly runners?: readonly AnyRunner[];
   readonly sources?: readonly AnySource[];
+  readonly observers?: readonly AnyObserver[];
   readonly seating?: Seating<readonly AnyRunner[]>;
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
@@ -192,6 +206,63 @@ function queryTable(queries: readonly Query[]): ReadonlyMap<string, Query> {
     table.set(query.name, query);
   }
   return table;
+}
+
+type QueryResolution =
+  | {
+      readonly ok: true;
+      readonly sql: string;
+      readonly params: Readonly<Record<string, QueryParam>>;
+    }
+  | { readonly ok: false; readonly code: string; readonly message: string; readonly fix: string };
+
+function resolveQuery(queries: ReadonlyMap<string, Query>, args: unknown): QueryResolution {
+  const name = isRec(args) ? args["name"] : undefined;
+  const raw: unknown = isRec(args) ? args["args"] : undefined;
+  const given = Array.isArray(raw)
+    ? raw.filter((arg): arg is string => typeof arg === "string")
+    : [];
+  const query = typeof name === "string" ? queries.get(name) : undefined;
+  if (query === undefined) {
+    const known = [...queries.values()].map(queryUsage);
+    return {
+      ok: false,
+      code: "UNKNOWN_QUERY",
+      message: `the installation declares no query ${JSON.stringify(name)}`,
+      fix:
+        known.length > 0
+          ? `Run one of: ${known.join(", ")}.`
+          : "Declare it in defineInstallation({ queries }).",
+    };
+  }
+  const usage = `Run ${queryUsage(query)}.`;
+  const names = Object.keys(query.args);
+  if (given.length !== names.length) {
+    const message = `query ${query.name} takes ${String(names.length)} argument(s), got ${String(given.length)}`;
+    return { ok: false, code: "INVALID_QUERY_ARGS", message, fix: usage };
+  }
+  const bound = bindQuery(query, Object.fromEntries(names.map((arg, i) => [arg, given[i] ?? ""])));
+  if (!bound.ok) {
+    const message = `query ${query.name}: ${bound.issues.map(issueText).join("; ")}`;
+    return { ok: false, code: "INVALID_QUERY_ARGS", message, fix: usage };
+  }
+  return bound;
+}
+
+function proofWire(queries: ReadonlyMap<string, Query>, proof: TrailProof): unknown {
+  const { query } = proof;
+  if (queries.get(query.name) !== query) {
+    throw new QueryError(
+      "UNKNOWN_QUERY",
+      `proof query ${query.name} is not declared; list it in defineInstallation({ queries })`,
+    );
+  }
+  const bound = bindQuery(query, proof.args ?? {});
+  if (!bound.ok) {
+    const detail = bound.issues.map(issueText).join("; ");
+    throw new QueryError("INVALID_QUERY_ARGS", `proof of ${query.name}: ${detail}`);
+  }
+  return { query: query.name, sql: bound.sql, params: bound.params, rows: proof.rows };
 }
 
 function queryRows(queries: ReadonlyMap<string, Query>, args: unknown): readonly unknown[] {
@@ -213,10 +284,10 @@ function runnerTable(
   const table = new Map<string, AnyRunner>();
   const prefix = `${installationName}/runner/`;
   for (const runner of runners) {
-    if (!runner.id.startsWith(prefix)) {
+    if (!runner.id.startsWith(prefix) && !runner.id.startsWith("telar.std/runner/")) {
       throw new RunnerError(
         "INVALID_RUNNER",
-        `runner id ${JSON.stringify(runner.id)} must belong to installation ${JSON.stringify(installationName)}`,
+        `runner id ${JSON.stringify(runner.id)} must belong to installation ${JSON.stringify(installationName)} or telar.std`,
       );
     }
     if (table.has(runner.id)) {
@@ -263,6 +334,26 @@ function sourceTable(sources: readonly AnySource[]): ReadonlyMap<string, AnySour
     table.set(source.id, source);
   }
   return table;
+}
+
+function observerTable(observers: readonly AnyObserver[]): ReadonlyMap<string, AnyObserver> {
+  const table = new Map<string, AnyObserver>();
+  for (const observer of observers) {
+    if (table.has(observer.id)) {
+      throw new ObserverError("INVALID_OBSERVER", `observer ${observer.id} is declared twice`);
+    }
+    table.set(observer.id, observer);
+  }
+  return table;
+}
+
+function resolveObserver(observers: ReadonlyMap<string, AnyObserver>, args: unknown): AnyObserver {
+  const id = isRec(args) ? args["observer"] : undefined;
+  const observer = typeof id === "string" ? observers.get(id) : undefined;
+  if (observer === undefined) {
+    throw new ObserverError("UNKNOWN_OBSERVER", `no declared observer named ${JSON.stringify(id)}`);
+  }
+  return observer;
 }
 
 function resolveSource(sources: ReadonlyMap<string, AnySource>, args: unknown): AnySource {
@@ -322,10 +413,12 @@ export function defineInstallation(
   const runners = runnerTable(input.name, runnerList, fills);
   const sourceList = Object.freeze([...(input.sources ?? [])]);
   const sources = sourceTable(sourceList);
+  const observers = observerTable(input.observers ?? []);
   const fillKeys = [
     ...Object.keys(fills),
     ...(runners.size > 0 ? RUNNER_FILL_POINTS : []),
     ...(sources.size > 0 ? ["source:poll"] : []),
+    ...(observers.size > 0 ? ["observer:observe"] : []),
   ];
   const declare: DeclareFrame = Object.freeze({
     type: "declare",
@@ -385,12 +478,15 @@ export function defineInstallation(
       if (point === "install:test") {
         const cfg = readConfigArg(args, input);
         const compiled = resolveCompiledSpec(cfg);
-        const tests = input.test !== undefined ? [...input.test(cfg, compiled)] : [];
+        const tests = (input.test !== undefined ? [...input.test(cfg, compiled)] : []).map((test) =>
+          test.proofs === undefined
+            ? test
+            : { ...test, proofs: test.proofs.map((proof) => proofWire(queries, proof)) },
+        );
         return { type: "answer", id, value: tests };
       }
-      if (point === "install:queries") {
-        const declared = [...queries.values()].map(({ name, sql }) => ({ name, sql }));
-        return { type: "answer", id, value: declared };
+      if (point === "install:query") {
+        return { type: "answer", id, value: resolveQuery(queries, args) };
       }
       if (point === "install:query-rows") {
         return { type: "answer", id, value: queryRows(queries, args) };
@@ -425,6 +521,23 @@ export function defineInstallation(
           value: checked.ok ? { ok: true } : { ok: false, issues: checked.issues },
         };
       }
+      if (point === "install:observers") {
+        return { type: "answer", id, value: [...observers.keys()] };
+      }
+      if (point === "install:observer-admit") {
+        const checked = resolveObserver(observers, args).admitParams(
+          isRec(args) ? args["params"] : undefined,
+        );
+        return {
+          type: "answer",
+          id,
+          value: checked.ok ? { ok: true } : { ok: false, issues: checked.issues },
+        };
+      }
+      if (observers.size > 0 && point === "observer:observe") {
+        const value = resolveObserver(observers, args).dispatch(args, hostWorldPowers());
+        return { type: "answer", id, value };
+      }
       if (sources.size > 0 && point === "source:poll") {
         const value = resolveSource(sources, args).dispatch(args, hostWorldPowers());
         return { type: "answer", id, value };
@@ -446,6 +559,7 @@ export function defineInstallation(
         err instanceof QueryError ||
         err instanceof RunnerError ||
         err instanceof SourceError ||
+        err instanceof ObserverError ||
         err instanceof PowerError
       ) {
         return errorReply(id, err.code, err.message);

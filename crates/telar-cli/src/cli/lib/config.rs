@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use telar_core::protocol::{ExactJson, InstallationSpec, parse_exact_json};
 use telar_scenario::loader::{LiveInput, ScenarioInput};
-use telar_std::host::CLAUDE_CODE_RUNNER_ID;
 
 const DEFAULT_POLL_MS: u64 = 5_000;
 
@@ -24,19 +23,19 @@ pub(super) struct RoleSeatingConfig {
     pub options: BTreeMap<String, ExactJson>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct SeatingConfig {
-    pub runner: String,
+    pub runner: Option<String>,
     pub options: BTreeMap<String, ExactJson>,
     pub roles: BTreeMap<String, RoleSeatingConfig>,
 }
 
 impl SeatingConfig {
-    pub(super) fn effective_runner(&self, role: &str) -> &str {
+    pub(super) fn effective_runner(&self, role: &str) -> Option<&str> {
         self.roles
             .get(role)
             .and_then(|r| r.runner.as_deref())
-            .unwrap_or(self.runner.as_str())
+            .or(self.runner.as_deref())
     }
 
     pub(super) fn effective_options(&self, role: &str) -> BTreeMap<String, ExactJson> {
@@ -128,17 +127,11 @@ fn parse_initial_cases(raw: Option<&ExactJson>) -> Result<Vec<LiveInput>, String
 }
 
 pub(super) fn parse_seating(raw: Option<&ExactJson>) -> Result<SeatingConfig, String> {
-    let mut cfg = SeatingConfig {
-        runner: CLAUDE_CODE_RUNNER_ID.to_owned(),
-        options: BTreeMap::new(),
-        roles: BTreeMap::new(),
-    };
+    let mut cfg = SeatingConfig::default();
     let Some(val) = raw else {
         return Ok(cfg);
     };
-    if let Some(runner) = opt_str(val, "runner") {
-        cfg.runner = runner;
-    }
+    cfg.runner = opt_str(val, "runner");
     cfg.options = parse_options_map("seating.options", val.get("options"))?;
     if let Some(roles_obj) = val.get("roles").and_then(ExactJson::as_object) {
         for (role, entry) in roles_obj {

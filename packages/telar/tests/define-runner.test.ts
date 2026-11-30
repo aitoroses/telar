@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  CLAUDE_CODE_RUNNER_ID,
   RunnerError,
   contract,
   defineClass,
@@ -16,6 +15,7 @@ import {
   answer,
   type StandardSchema,
 } from "../src/spec.js";
+import { CLAUDE_CODE_RUNNER_ID, claudeCodeRunner } from "../src/std.js";
 
 const worker = role("worker", { view: "all" });
 const ops = defineClass("ops", { authorized: [worker] });
@@ -76,7 +76,9 @@ describe("defineRunner", () => {
       id: "acme/runner/fake/1",
       options: fakeOptsSchema,
       wake({ seat, prompt, ref, options }) {
-        calls.push(`wake:${seat.seat}:${ref ?? "new"}:${options.model ?? ""}:${prompt}`);
+        calls.push(
+          `wake:${seat.seat}:${JSON.stringify(seat.binding)}:${ref ?? "new"}:${options.model ?? ""}:${prompt}`,
+        );
         return {
           ref: ref ?? "r-1",
           state: "working",
@@ -109,7 +111,7 @@ describe("defineRunner", () => {
     const acme = defineInstallation({
       name: "acme",
       capabilities: ["process"],
-      runners: [fake],
+      runners: [fake, claudeCodeRunner],
       spec: ({ name }) =>
         installation({
           name,
@@ -121,12 +123,18 @@ describe("defineRunner", () => {
           roster: { seating: {}, caps: {}, grants: {} },
         }),
     });
+    const fakeOnly = defineInstallation({
+      name: "acme",
+      capabilities: ["process"],
+      runners: [fake],
+      spec: () => acme.config({ name: "acme" }).spec,
+    });
 
     expect(acme.declare.fills).toEqual(["runner:wake", "runner:poll", "runner:end"]);
     expect(acme.call({ type: "call", id: "1", point: "install:runners", args: {} })).toEqual({
       type: "answer",
       id: "1",
-      value: ["acme/runner/fake/1"],
+      value: ["acme/runner/fake/1", "telar.std/runner/claude-code/1"],
     });
     expect(
       acme.call({
@@ -155,7 +163,12 @@ describe("defineRunner", () => {
       point: "runner:wake",
       args: {
         runner: "acme/runner/fake/1",
-        seat: { installation: "acme", seat: "s-000001", role: "worker" },
+        seat: {
+          installation: "acme",
+          seat: "s-000001",
+          role: "worker",
+          binding: { kind: "case", case_id: "c-000001" },
+        },
         prompt: "go",
         options: { model: "sonnet" },
       },
@@ -165,6 +178,38 @@ describe("defineRunner", () => {
       id: "4",
       value: { ref: "r-1", state: "working", holder: { runner: "fake", model: "sonnet" } },
     });
+    for (const binding of [
+      { kind: "all" },
+      { kind: "field", field: "scope", value: "api" },
+      { kind: "ancestor", protocol: "sprint", case_id: "c-000001" },
+    ]) {
+      expect(
+        acme.call({
+          type: "call",
+          id: "4b",
+          point: "runner:wake",
+          args: {
+            runner: "acme/runner/fake/1",
+            seat: { installation: "acme", seat: "s-000001", role: "worker", binding },
+            prompt: "go",
+            options: {},
+          },
+        }),
+      ).toMatchObject({ type: "answer", id: "4b" });
+    }
+    expect(
+      acme.call({
+        type: "call",
+        id: "4c",
+        point: "runner:wake",
+        args: {
+          runner: "acme/runner/fake/1",
+          seat: { installation: "acme", seat: "s-000001", role: "worker" },
+          prompt: "go",
+          options: {},
+        },
+      }),
+    ).toMatchObject({ type: "error", id: "4c", code: "INVALID_INPUT" });
     expect(
       acme.call({
         type: "call",
@@ -181,7 +226,14 @@ describe("defineRunner", () => {
         args: { runner: "acme/runner/fake/1", ref: "r-1", options: {} },
       }),
     ).toEqual({ type: "answer", id: "6", value: {} });
-    expect(calls).toEqual(["wake:s-000001:new:sonnet:go", "poll:r-1", "end:r-1"]);
+    expect(calls).toEqual([
+      'wake:s-000001:{"kind":"case","case_id":"c-000001"}:new:sonnet:go',
+      'wake:s-000001:{"kind":"all"}:new::go',
+      'wake:s-000001:{"kind":"field","field":"scope","value":"api"}:new::go',
+      'wake:s-000001:{"kind":"ancestor","protocol":"sprint","case_id":"c-000001"}:new::go',
+      "poll:r-1",
+      "end:r-1",
+    ]);
 
     const configured = acme.config({
       name: "acme",
@@ -195,7 +247,7 @@ describe("defineRunner", () => {
     });
     expect(configured.seating?.runner).toBe("acme/runner/fake/1");
     expect(
-      mergeSeating<readonly [typeof fake]>(
+      mergeSeating<readonly [typeof fake, typeof claudeCodeRunner]>(
         {
           runner: "acme/runner/fake/1",
           options: { model: "sonnet" },
@@ -242,6 +294,11 @@ describe("defineRunner", () => {
         name: "acme",
         // @ts-expect-error wrong option key for std claude-code runner rejected at compile time
         seating: { runner: "telar.std/runner/claude-code/1", options: { bogus: "x" } },
+      });
+      fakeOnly.config({
+        name: "acme",
+        // @ts-expect-error undeclared std runner rejected when not listed in runners
+        seating: { runner: "telar.std/runner/claude-code/1" },
       });
     };
     expect(typeof negativeCases).toBe("function");

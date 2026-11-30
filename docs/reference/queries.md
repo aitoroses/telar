@@ -49,24 +49,60 @@ Every installation gets two built-in std queries automatically, without declarin
 
 ## Declaring installation queries
 
-Declare custom queries with `defineQuery({ name, sql, row })` from `telar/spec` and list them in `defineInstallation({ queries })`:
+Declare custom queries with `defineQuery({ name, args, sql, row })` from `telar/spec` and list them in `defineInstallation({ queries })`:
 
 - `name`: matches `^[a-z][a-z0-9-]*$`, unique, and must not reuse reserved built-in names (`cases`, `case-story`).
-- `sql`: single read-only `SELECT` statement over [Trail](trail.md) (`PRAGMA query_only = ON`).
+- `args` (optional): one entry per argument, in the order the CLI takes them. Each name matches `^[a-z][a-zA-Z0-9]*$`. Each entry is `{ schema, description? }`: `schema` is a Standard Schema v1 that decodes the string a caller gives into a string, a finite number or `null`, and `description` is shown when a call is refused.
+- `sql`: single read-only `SELECT` statement over [Trail](trail.md) (`PRAGMA query_only = ON`). It names each argument as `:<name>`. Telar refuses the query (`INVALID_QUERY`) when the SQL names a parameter that is not a declared argument, or a declared argument that the SQL never names.
 - `row`: Standard Schema v1 decoding each row synchronously (pass an Effect schema through `Schema.toStandardSchemaV1`).
 
 ```ts
 import * as Schema from "effect/Schema";
 import { defineInstallation, defineQuery } from "telar/spec";
 
-const factCount = defineQuery({
-  name: "fact-count",
-  sql: "SELECT COUNT(*) AS n FROM facts",
+const factsOf = defineQuery({
+  name: "facts-of",
+  args: {
+    kind: {
+      schema: Schema.toStandardSchemaV1(Schema.NonEmptyString),
+      description: "a fact kind, such as case-opened",
+    },
+  },
+  sql: "SELECT COUNT(*) AS n FROM facts WHERE kind = :kind",
   row: Schema.toStandardSchemaV1(Schema.Struct({ n: Schema.Number })),
 });
 
-export const demo = defineInstallation({ name: "demo", spec, queries: [factCount] });
+export const demo = defineInstallation({ name: "demo", spec, queries: [factsOf] });
 ```
+
+`telar show facts-of case-opened` runs it. A wrong call is refused with the query's call shape in `fix`, `telar show facts-of <kind> (<kind>: a fact kind, such as case-opened)`, and `telar show <unknown>` lists every declared query that way.
+
+In TypeScript, `bindQuery(query, { kind: "case-opened" })` decodes the arguments the same way and returns the SQL and its named parameters, or the issues, each with the argument's path.
+
+## The contract
+
+`checkQuery(query, fixture)` from `telar/contract` returns the violations of the query contract, empty when it holds. std runs it on `judgmentAccuracy`. Run it in your installation's tests against each query you declare. `select` runs one statement on a trail you build, so the suite needs no runtime of its own. Back it with `node:sqlite`, which refuses a named parameter the SQL does not name.
+
+```ts
+import { DatabaseSync } from "node:sqlite";
+import { checkQuery } from "telar/contract";
+
+const db = new DatabaseSync(":memory:"); // create facts and insert the rows the query reads
+expect(checkQuery(factsOf, {
+  select: (sql, params) => db.prepare(sql).all(params),
+  args: { kind: "case-opened" },
+  rows: [{ n: 1 }],
+  invalidArgs: [{ args: { kind: "" }, path: ["kind"] }],
+})).toEqual([]);
+```
+
+| Rule | Holds when |
+|---|---|
+| `name` | the name matches `^[a-z][a-z0-9-]*$` |
+| `args` | the fixture's args bind; each `invalidArgs` entry, a missing argument and an extra one are refused at their path |
+| `params` | the SQL names exactly the declared arguments as `:<name>` |
+| `rows` | the rows decode with `row` and equal `fixture.rows`, which is not empty |
+| `pure` | two runs with the same args return the same rows |
 
 ## Refusal codes
 
@@ -74,7 +110,8 @@ export const demo = defineInstallation({ name: "demo", spec, queries: [factCount
 | --- | --- |
 | `QUERY_NEEDS_HOST` | `TELAR_SEAT` is set |
 | `NO_TRAIL` | `trail.sqlite` does not exist yet |
-| `UNKNOWN_QUERY` | Query is neither built-in nor declared by the installation |
-| `INVALID_QUERY_ARGS` | Wrong number of arguments for the query |
+| `UNKNOWN_QUERY` | Query is neither built-in nor declared by the installation. `fix` lists the declared queries with their arguments |
+| `INVALID_QUERY_ARGS` | Wrong number of arguments, or an argument its schema refuses. `fix` gives the query's call shape |
+| `INVALID_QUERY` | The SQL's `:<name>` parameters differ from the declared arguments |
 | `INVALID_CASE` | Argument to `case-story` is not a valid case identifier |
 | `QUERY_FAILED` | SQL error, write attempt, replay error, or row decode error |

@@ -69,7 +69,7 @@ const ciGreen = check("ci.green", {
   input: inputContract,
   guide: (i) => guide`CI must pass on ${i.head}`,
 });
-const publish = action("repo.publish", {
+const publish = action("repo/action/publish/1", {
   input: inputContract,
   output: emptyContract,
   class: cls,
@@ -170,7 +170,7 @@ describe("tsrs compile-time type safety", () => {
     expect(compiled.roles["user"]?.brief).toEqual(["you", "owes", "guide"]);
     expect(compiled.classes["users-yes"]?.guide).toBe("Only user may approve.");
     expect(compiled.checks["ci.green"]?.guide).toBe("CI must pass on {{head}}");
-    expect(compiled.actions["repo.publish"]?.guide).toBe("Publish {{repo}}");
+    expect(compiled.actions["repo/action/publish/1"]?.guide).toBe("Publish {{repo}}");
     expect(compiled.schemas["check-in"]?.guide).toBe("Check {{repo}} at {{head}}");
     expect(compiled.schemas["decision"]?.guide).toBe("Approve or reject cleanly.");
     const work = compiled.protocols["work"];
@@ -339,7 +339,7 @@ describe("tsrs compile-time type safety", () => {
       // @ts-expect-error raw string is not a Guide template
       check("raw.guide", { input: inputContract, guide: "raw" });
       // @ts-expect-error raw string is not a Guide template
-      action("raw.action", { input: inputContract, output: emptyContract, guide: "raw" });
+      action("raw/action/raw/1", { input: inputContract, output: emptyContract, guide: "raw" });
       // @ts-expect-error raw string is not a Guide template
       bound({ max: 1, onLimit: user, guide: "raw" });
       // @ts-expect-error raw string is not a Guide template

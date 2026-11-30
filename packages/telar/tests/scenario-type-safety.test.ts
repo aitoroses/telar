@@ -254,6 +254,24 @@ describe("telar/scenario type safety and runtime validation", () => {
     });
   });
 
+  it("passes check evidence through worldEvent and types it apart from hint", () => {
+    const evidence = { readings: { "lint-warnings": 5 }, durationMs: 1200 } as const;
+    const event = { kind: "check", check: ciGreen, args: { title: "x" }, ok: true } as const;
+    const sc = scenario({ id: "demo/evidence", title: "evidence", spec: demoInstall })
+      .worldEvent({ ...event, evidence })
+      .build();
+    expect(sc.steps[0]?.input).toEqual({
+      kind: "world-event",
+      event: { kind: "check", check: "ci.green", args: { title: "x" }, ok: true, evidence },
+    });
+    scenario({ id: "demo/evidence-hint", title: "both", spec: demoInstall })
+      // @ts-expect-error a check event takes a hint or evidence, not both
+      .worldEvent({ ...event, hint: "h", evidence });
+    scenario({ id: "demo/evidence-shape", title: "bad shape", spec: demoInstall })
+      // @ts-expect-error readings are numbers
+      .worldEvent({ ...event, evidence: { readings: { "lint-warnings": "five" } } });
+  });
+
   it("defers wire validation to Rust so invalid scenarios are refused once with the Rust message", () => {
     const bin = telarBinary();
     const cases: readonly {

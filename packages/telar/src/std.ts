@@ -19,6 +19,12 @@ export {
   type StdTypedRef,
 } from "./std/brief.js";
 export {
+  CLAUDE_CODE_RUNNER_ID,
+  claudeCodeRunner,
+  type ClaudeCodeRunnerId,
+  type ClaudeCodeRunnerOptions,
+} from "./std/claude-code.js";
+export {
   COMPARE_EVALUATOR_ID,
   compareBool,
   compareBoolArgs,

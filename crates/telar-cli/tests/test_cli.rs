@@ -43,7 +43,7 @@ const scenario = (id, end) => ({
   ],
 });
 const tests = [
-  { scenario: scenario("demo/go", "done"), proofs: [{ name: "opened", sql: "SELECT kind, case_id FROM facts WHERE kind = 'case-opened'", rows: [{ kind: "case-opened", case_id: "c-000001" }] }, { name: "real-is-a-number", sql: "SELECT 1.0 AS whole, 0.5 AS half", rows: [{ whole: 1, half: 0.5 }] }] },
+  { scenario: scenario("demo/go", "done"), proofs: [{ query: "opened", sql: "SELECT kind, case_id FROM facts WHERE kind = 'case-opened'", params: {}, rows: [{ kind: "case-opened", case_id: "c-000001" }] }, { query: "real-is-a-number", sql: "SELECT 1.0 AS whole, 0.5 AS half", params: {}, rows: [{ whole: 1, half: 0.5 }] }] },
   { scenario: scenario("demo/again", "done") },
 ];
 export const demo = { config: (settings) => settings };
@@ -54,6 +54,7 @@ export function call(frame) {
   if (frame.point === "install:spec") return answer(spec);
   if (frame.point === "install:pack") return answer([]);
   if (frame.point === "install:test") return answer(tests);
+  if (frame.point === "install:query-rows") return answer(frame.args.rows);
   return { type: "error", id: frame.id, code: "UNKNOWN_POINT", message: frame.point };
 }
 "#;
@@ -108,7 +109,7 @@ const cost = {
   ],
 };
 const usd = "SELECT json_extract(s.payload, '$.binding.case_id') AS outcome, json_extract(s.payload, '$.holder.model') AS model, SUM(json_extract(w.payload, '$.readings.usd')) AS usd, COUNT(*) AS works FROM facts w JOIN facts s ON s.seq = (SELECT MAX(b.seq) FROM facts b WHERE b.kind = 'seat-bound' AND b.seq <= w.seq AND json_extract(b.payload, '$.seat_id') = json_extract(w.payload, '$.seat_id')) WHERE w.kind = 'work-recorded' GROUP BY 1, 2 ORDER BY 1, 2";
-const tests = [{ scenario: cost, proofs: [{ name: "usd-per-outcome", sql: usd, rows: [
+const tests = [{ scenario: cost, proofs: [{ query: "usd-per-outcome", sql: usd, params: {}, rows: [
   { outcome: "c-000001", model: "opus", usd: 1.5, works: 1 },
   { outcome: "c-000001", model: "sonnet", usd: 0.25, works: 1 },
   { outcome: "c-000002", model: "sonnet", usd: 0.5, works: 2 },

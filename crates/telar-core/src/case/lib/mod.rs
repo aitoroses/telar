@@ -11,6 +11,7 @@ mod engine;
 mod engine_ops;
 mod inbox;
 mod queries;
+mod read;
 mod reducer;
 mod refusal;
 mod rule_version;
@@ -33,6 +34,7 @@ pub use self::inbox::{SeatDelivery, SeatMessage};
 pub use self::queries::{
     AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,
 };
+pub use self::read::{CaseDoc, ReadScope, SeatDoc, SeatFilter};
 pub use self::refusal::Refusal;
 
 use self::acks::{apply_ack_missed, apply_miss_open_refused, restage_batch};
