@@ -3,6 +3,7 @@ export interface WorldProcessRequest {
   readonly args?: readonly string[];
   readonly stdin?: string;
   readonly env?: Readonly<Record<string, string>>;
+  readonly cwd?: string;
 }
 
 export interface WorldProcessResult {
@@ -31,6 +32,7 @@ function isRec(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** The host grants each call under `roster.grants[<namespace>]` of the piece it is calling. */
 export function hostWorldPowers(): WorldPowers {
   return Object.freeze({
     process(req: WorldProcessRequest): WorldProcessResult {

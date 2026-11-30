@@ -6,8 +6,11 @@ import {
   issueText,
   queryUsage,
   type Query,
+  type QueryArgInput,
+  type QueryArgs,
   type QueryParam,
 } from "./query.js";
+import { ObserverError, type AnyObserver } from "./observer.js";
 import { PowerError, hostWorldPowers } from "./powers.js";
 import { RunnerError, type AnyRunner, type RunnerPoint } from "./runner.js";
 import { SourceError, type AnySource, type SourcesConfig } from "./source.js";
@@ -32,10 +35,11 @@ export interface InstallationConfigBase<
   readonly sources?: SourcesConfig<Sources> | undefined;
 }
 
-export interface TrailProof {
-  readonly name: string;
-  readonly sql: string;
-  readonly rows: readonly Readonly<Record<string, unknown>>[];
+/** Runs a declared query on the scenario's trail, as `telar show` runs it, and expects its decoded rows. */
+export interface TrailProof<Row = unknown, A extends QueryArgs = QueryArgs> {
+  readonly query: Query<Row, A>;
+  readonly args?: QueryArgInput<A>;
+  readonly rows: readonly Row[];
 }
 
 export interface InstallationTest {
@@ -89,6 +93,7 @@ export interface DefineInstallationInput<
   readonly queries?: readonly Query[];
   readonly runners?: Runners;
   readonly sources?: Sources;
+  readonly observers?: readonly AnyObserver[];
   readonly seating?: Seating<Runners>;
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
@@ -185,6 +190,7 @@ interface RuntimeInstallInput {
   readonly queries?: readonly Query[];
   readonly runners?: readonly AnyRunner[];
   readonly sources?: readonly AnySource[];
+  readonly observers?: readonly AnyObserver[];
   readonly seating?: Seating<readonly AnyRunner[]>;
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
@@ -241,6 +247,22 @@ function resolveQuery(queries: ReadonlyMap<string, Query>, args: unknown): Query
     return { ok: false, code: "INVALID_QUERY_ARGS", message, fix: usage };
   }
   return bound;
+}
+
+function proofWire(queries: ReadonlyMap<string, Query>, proof: TrailProof): unknown {
+  const { query } = proof;
+  if (queries.get(query.name) !== query) {
+    throw new QueryError(
+      "UNKNOWN_QUERY",
+      `proof query ${query.name} is not declared; list it in defineInstallation({ queries })`,
+    );
+  }
+  const bound = bindQuery(query, proof.args ?? {});
+  if (!bound.ok) {
+    const detail = bound.issues.map(issueText).join("; ");
+    throw new QueryError("INVALID_QUERY_ARGS", `proof of ${query.name}: ${detail}`);
+  }
+  return { query: query.name, sql: bound.sql, params: bound.params, rows: proof.rows };
 }
 
 function queryRows(queries: ReadonlyMap<string, Query>, args: unknown): readonly unknown[] {
@@ -314,6 +336,26 @@ function sourceTable(sources: readonly AnySource[]): ReadonlyMap<string, AnySour
   return table;
 }
 
+function observerTable(observers: readonly AnyObserver[]): ReadonlyMap<string, AnyObserver> {
+  const table = new Map<string, AnyObserver>();
+  for (const observer of observers) {
+    if (table.has(observer.id)) {
+      throw new ObserverError("INVALID_OBSERVER", `observer ${observer.id} is declared twice`);
+    }
+    table.set(observer.id, observer);
+  }
+  return table;
+}
+
+function resolveObserver(observers: ReadonlyMap<string, AnyObserver>, args: unknown): AnyObserver {
+  const id = isRec(args) ? args["observer"] : undefined;
+  const observer = typeof id === "string" ? observers.get(id) : undefined;
+  if (observer === undefined) {
+    throw new ObserverError("UNKNOWN_OBSERVER", `no declared observer named ${JSON.stringify(id)}`);
+  }
+  return observer;
+}
+
 function resolveSource(sources: ReadonlyMap<string, AnySource>, args: unknown): AnySource {
   const id = isRec(args) ? args["source"] : undefined;
   const source = typeof id === "string" ? sources.get(id) : undefined;
@@ -371,10 +413,12 @@ export function defineInstallation(
   const runners = runnerTable(input.name, runnerList, fills);
   const sourceList = Object.freeze([...(input.sources ?? [])]);
   const sources = sourceTable(sourceList);
+  const observers = observerTable(input.observers ?? []);
   const fillKeys = [
     ...Object.keys(fills),
     ...(runners.size > 0 ? RUNNER_FILL_POINTS : []),
     ...(sources.size > 0 ? ["source:poll"] : []),
+    ...(observers.size > 0 ? ["observer:observe"] : []),
   ];
   const declare: DeclareFrame = Object.freeze({
     type: "declare",
@@ -434,7 +478,11 @@ export function defineInstallation(
       if (point === "install:test") {
         const cfg = readConfigArg(args, input);
         const compiled = resolveCompiledSpec(cfg);
-        const tests = input.test !== undefined ? [...input.test(cfg, compiled)] : [];
+        const tests = (input.test !== undefined ? [...input.test(cfg, compiled)] : []).map((test) =>
+          test.proofs === undefined
+            ? test
+            : { ...test, proofs: test.proofs.map((proof) => proofWire(queries, proof)) },
+        );
         return { type: "answer", id, value: tests };
       }
       if (point === "install:query") {
@@ -473,6 +521,23 @@ export function defineInstallation(
           value: checked.ok ? { ok: true } : { ok: false, issues: checked.issues },
         };
       }
+      if (point === "install:observers") {
+        return { type: "answer", id, value: [...observers.keys()] };
+      }
+      if (point === "install:observer-admit") {
+        const checked = resolveObserver(observers, args).admitParams(
+          isRec(args) ? args["params"] : undefined,
+        );
+        return {
+          type: "answer",
+          id,
+          value: checked.ok ? { ok: true } : { ok: false, issues: checked.issues },
+        };
+      }
+      if (observers.size > 0 && point === "observer:observe") {
+        const value = resolveObserver(observers, args).dispatch(args, hostWorldPowers());
+        return { type: "answer", id, value };
+      }
       if (sources.size > 0 && point === "source:poll") {
         const value = resolveSource(sources, args).dispatch(args, hostWorldPowers());
         return { type: "answer", id, value };
@@ -494,6 +559,7 @@ export function defineInstallation(
         err instanceof QueryError ||
         err instanceof RunnerError ||
         err instanceof SourceError ||
+        err instanceof ObserverError ||
         err instanceof PowerError
       ) {
         return errorReply(id, err.code, err.message);
