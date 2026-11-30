@@ -19,7 +19,9 @@ use super::rule_version::{Marker, RuleVersion};
 use super::{
     ActionOutcome, AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome,
     PendingAction, ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table,
-    case_listens_for_check, replay_entries, replay_from_store_with, validate_check_observation,
+    apply_replay_batches, case_listens_for_check, check_and_verify_batches,
+    load_replay_artifacts_with, replay_entries_with, replay_from_store_with,
+    validate_check_observation,
 };
 use crate::protocol::{
     BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FactId, FieldProblems,
@@ -32,8 +34,8 @@ use crate::seat::{
 };
 use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint, Fact,
-    InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, StepIndex, StoreError,
-    TrailStore,
+    InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, Seq, StepIndex,
+    StoreError, TrailStore,
 };
 use crate::world::{
     CheckEvaluator, Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs,
@@ -368,6 +370,7 @@ pub struct Engine<S: TrailStore, C: Clock> {
     next_batch: u64,
     next_fact: u64,
     next_hook_step: u64,
+    last_seq: u64,
     rehearsing: bool,
 }
 
@@ -417,6 +420,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             next_batch: 1,
             next_fact: 1,
             next_hook_step: 0,
+            last_seq: 0,
             rehearsing: false,
         })
     }
@@ -425,18 +429,36 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         store: S,
         clock: C,
         validators: ValidatorRegistry,
+        seams: (
+            Box<dyn CheckEvaluator>,
+            impl FnOnce(Option<&NamespacedName>) -> Result<Option<Box<dyn SendGate>>, GateError>,
+        ),
+    ) -> Result<Self, EngineError> {
+        Self::open_existing_with_specs(store, clock, validators, &[], seams)
+    }
+
+    pub fn open_existing_with_specs(
+        store: S,
+        clock: C,
+        validators: ValidatorRegistry,
+        known_specs: &[CasesSpec],
         (evaluators, send_gate): (
             Box<dyn CheckEvaluator>,
             impl FnOnce(Option<&NamespacedName>) -> Result<Option<Box<dyn SendGate>>, GateError>,
         ),
     ) -> Result<Self, EngineError> {
         let evaluators = RefCell::new(evaluators);
-        let (reducer, entries) =
-            replay_entries(&store, &validators, &mut **evaluators.borrow_mut())?;
+        let (reducer, entries) = replay_entries_with(
+            &store,
+            &validators,
+            &mut **evaluators.borrow_mut(),
+            known_specs,
+        )?;
         let cases = active_cases_spec(&reducer, &entries)?;
         let gate = send_gate(cases.hooks().send.as_ref()).map_err(EngineError::Gate)?;
         let send_gate = pair_send_gate(&cases, gate)?;
         let counters = compute_next_counters(&entries);
+        let last_seq = entries.last().and_then(Entry::seq).map_or(0, Seq::as_u64);
         Ok(Self {
             cases,
             store,
@@ -450,8 +472,60 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             next_batch: counters.batch,
             next_fact: counters.fact,
             next_hook_step: counters.hook_step,
+            last_seq,
             rehearsing: false,
         })
+    }
+
+    pub fn sync_from_store(
+        &mut self,
+        known_specs: &[CasesSpec],
+        send_gate: impl FnOnce(Option<&NamespacedName>) -> Result<Option<Box<dyn SendGate>>, GateError>,
+    ) -> Result<Option<TimestampMs>, EngineError> {
+        let after =
+            Seq::new(self.last_seq).ok_or(EngineError::Replay(ReplayError::InvalidSequence))?;
+        let stored = self.store.read_since(after)?;
+        if stored.is_empty() {
+            return Ok(None);
+        }
+        load_replay_artifacts_with(&self.store, &mut self.reducer, known_specs)?;
+        let entries = check_and_verify_batches(stored)?;
+        if entries
+            .first()
+            .and_then(Entry::seq)
+            .is_none_or(|seq| seq.as_u64() <= self.last_seq)
+        {
+            return Err(EngineError::Replay(ReplayError::InvalidSequence));
+        }
+        let mut counters = NextCounters {
+            case: self.next_case,
+            seat: self.next_seat,
+            batch: self.next_batch,
+            fact: self.next_fact,
+            hook_step: self.next_hook_step,
+        };
+        apply_replay_batches(
+            &mut self.reducer,
+            &mut counters,
+            &entries,
+            (&self.validators, &mut **self.evaluators.borrow_mut()),
+            Some(self.cases.cases_hash().clone()),
+        )?;
+        let next_cases = active_cases_spec(&self.reducer, &entries)?;
+        if next_cases.hooks().send != self.cases.hooks().send {
+            let gate = send_gate(next_cases.hooks().send.as_ref()).map_err(EngineError::Gate)?;
+            self.send_gate = pair_send_gate(&next_cases, gate)?;
+        }
+        self.cases = next_cases;
+        self.next_case = counters.case;
+        self.next_seat = counters.seat;
+        self.next_batch = counters.batch;
+        self.next_fact = counters.fact;
+        self.next_hook_step = counters.hook_step;
+        if let Some(last) = entries.last().and_then(Entry::seq) {
+            self.last_seq = self.last_seq.max(last.as_u64());
+        }
+        Ok(entries.last().map(Entry::at))
     }
 
     pub fn plan_adoption(
@@ -515,6 +589,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         }
         self.next_batch = self.next_batch.saturating_add(1);
         self.next_fact = self.next_fact.saturating_add(1);
+        self.last_seq = self.last_seq.max(seq.as_u64());
         Ok(Some(entry.with_seq(seq)))
     }
 
@@ -1161,6 +1236,9 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             return Ok(staged.entries);
         }
         let seqs = self.store.append_batch(&staged.entries)?;
+        if let Some(last) = seqs.last() {
+            self.last_seq = self.last_seq.max(last.as_u64());
+        }
         let committed = staged
             .entries
             .into_iter()

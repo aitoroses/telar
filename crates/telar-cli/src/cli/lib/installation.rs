@@ -211,10 +211,37 @@ pub(super) fn plugin_factory(
 ) -> Result<InstallationPlugin, String> {
     let failed = |err| format!("INSTALLATION_PLUGIN: {source}: {err}");
     let transport = JsTransport::open(&module, CallDeadline::default_call()).map_err(failed)?;
+    plugin_factory_with_transport(source, module, transport)
+}
+
+pub(super) fn plugin_factory_with_transport(
+    source: &str,
+    module: VerifiedModule,
+    transport: JsTransport,
+) -> Result<InstallationPlugin, String> {
+    let failed = |err| format!("INSTALLATION_PLUGIN: {source}: {err}");
     let declared = transport.declaration();
     let namespace = DeclaredPlugin::installation_namespace(declared).map_err(failed)?;
     DeclaredPlugin::from_declare(&namespace, &BTreeSet::new(), declared.clone()).map_err(failed)?;
     Ok((namespace, Arc::new(JsFactory::new(module, transport))))
+}
+
+pub(super) struct LoadedImport {
+    pub source: String,
+    pub bytes: Vec<u8>,
+}
+
+pub(super) fn verify_locked_imports(dir: &Path, imports: &[LoadedImport]) -> Result<(), Refusal> {
+    let files = files_for_dir(dir).map_err(installation_error)?;
+    let lock = read_lock(&files)?;
+    for item in imports {
+        let hash = locked_hash(&lock, &item.source)?;
+        drop(
+            VerifiedModule::from_bytes(&item.bytes, &hash)
+                .map_err(|err| js_refusal(&item.source, &err))?,
+        );
+    }
+    Ok(())
 }
 
 fn read_lock(files: &FilesPower) -> Result<LockFile, Refusal> {
