@@ -41,7 +41,7 @@ sha="$(node -e 'process.stdout.write(require("node:crypto").createHash("sha256")
 locked="$(jq -r '.imports[] | select(.source == "./installation.mjs") | .sha256' examples/score/telar.lock)"
 if [ "$sha" != "$locked" ]; then
   echo "examples/score: installation.ts builds to sha256 $sha, but telar.lock pins $locked." >&2
-  echo "Run pnpm bundle in examples/score, then telar check to lock the new bundle." >&2
+  echo "Run pnpm bundle in examples/score, then telar update to lock the new bundle." >&2
   exit 1
 fi
 echo "examples/score: team runs standalone; bundle is the build of installation.ts ($sha)"

@@ -370,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn help_exits_zero_and_lists_only_adr_0043_verbs() {
+    fn help_exits_zero_and_lists_only_the_adr_verbs() {
         let out = Command::new(env!("CARGO_BIN_EXE_telar"))
             .arg("--help")
             .output()
@@ -388,6 +388,7 @@ mod tests {
                 "init",
                 "use",
                 "context",
+                "update",
                 "check",
                 "adopt",
                 "host",
@@ -410,8 +411,8 @@ mod tests {
         assert_eq!(
             verbs,
             vec![
-                "init", "use", "context", "check", "test", "explore", "host", "adopt", "replay",
-                "status", "query", "show", "read", "answer"
+                "init", "use", "context", "update", "check", "test", "explore", "host", "adopt",
+                "replay", "status", "query", "show", "read", "answer"
             ]
         );
         check_verbs_against_binary(&verbs, "readme-verbs-live").unwrap();

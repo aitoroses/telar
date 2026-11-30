@@ -33,7 +33,7 @@ mod suite;
 mod typescript;
 
 use self::adopt::{cmd_adopt, parse_adopt_args};
-use self::configuration::{cmd_check_config, cmd_init};
+use self::configuration::{cmd_check_config, cmd_init, cmd_update};
 use self::context::{Context, describe, use_instance};
 use self::draft::{SeatAnswerArgs, cmd_answer, parse_answer_args};
 use self::explore::{ExploreArgs, cmd_explore, parse_explore_args};
@@ -76,7 +76,8 @@ const HELP: &str = "usage: telar <verb>
   init <installation>   write telar.config.ts, telar.lock and tsconfig.json
   use <instance>        make an instance the active one
   context               print the instance and seat this directory resolves to, and by which rule
-  check                 check telar.config.ts against its installation
+  update                pin the installation imports again in telar.lock and refresh their types
+  check                 check telar.config.ts against its installation and telar.lock
   adopt                 show the installation's version change and adopt it
   host [--once]         run the installation
   status                the host view: awaited checks, seats and unseated debts
@@ -102,6 +103,7 @@ enum Command {
 }
 
 enum ConfigVerb {
+    Update,
     Check,
     Adopt,
     Test,
@@ -154,6 +156,7 @@ fn in_config_dir<O: Write, E: Write>(
         Err(refusal) => return print_line(Err(refusal), streams),
     };
     match verb {
+        ConfigVerb::Update => cmd_update(streams),
         ConfigVerb::Check => cmd_check_config(streams),
         ConfigVerb::Adopt => cmd_adopt(cli_env, streams),
         ConfigVerb::Test => cmd_test(streams),
@@ -190,6 +193,15 @@ fn parse_context_args(args: &[String]) -> Result<Command, String> {
     }
 }
 
+fn bare_verb(verb: &str) -> Command {
+    match verb {
+        "update" => Command::InConfig(ConfigVerb::Update),
+        "check" => Command::InConfig(ConfigVerb::Check),
+        "test" => Command::InConfig(ConfigVerb::Test),
+        _ => Command::Replay,
+    }
+}
+
 fn parse_args(args: &[String]) -> Result<Command, String> {
     let first = args.first().map(String::as_str);
     let second = args.get(1).map(String::as_str);
@@ -205,12 +217,10 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         (Some("use" | "context"), _) => parse_context_args(args),
         (Some("adopt"), _) => parse_adopt_args(args.get(1..).unwrap_or_default())
             .map(|()| Command::InConfig(ConfigVerb::Adopt)),
-        (Some("check"), None) => Ok(Command::InConfig(ConfigVerb::Check)),
-        (Some("test"), None) => Ok(Command::InConfig(ConfigVerb::Test)),
-        (Some("test"), _) => Err(String::from("usage: telar test")),
-        (Some("check"), _) => Err(String::from("usage: telar check")),
-        (Some("replay"), None) => Ok(Command::Replay),
-        (Some("replay"), _) => Err(String::from("usage: telar replay")),
+        (Some(verb @ ("update" | "check" | "test" | "replay")), None) => Ok(bare_verb(verb)),
+        (Some(verb @ ("update" | "check" | "test" | "replay")), _) => {
+            Err(format!("usage: telar {verb}"))
+        }
         (Some("explore"), _) => parse_explore_args(args.get(1..).unwrap_or_default())
             .map(|explore| Command::InConfig(ConfigVerb::Explore(explore))),
         (Some("answer"), _) => {
