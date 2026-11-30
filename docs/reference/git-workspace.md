@@ -1,6 +1,6 @@
 # Git workspaces
 
-`gitWorkspace` from `telar/std` gives each seat its own Git worktree of one or more repos. telar's engine and CLI know no Git: an installation calls this helper from its own pieces, usually a runner, inside directories the host granted. It is written on `powers.process` like any installation code ([packages/telar/src/std/git-workspace.ts](../../packages/telar/src/std/git-workspace.ts)).
+`gitWorkspace` from `telar/std` gives each seat its own Git worktree of one or more repos. telar's engine and CLI know no Git: an installation calls this helper from its own pieces, usually a runner, inside directories the host granted. It is written on `powers.process` like any installation code ([packages/telar/src/std/git-workspace.ts](../../packages/telar/src/std/git-workspace.ts)). A workspace belongs to a seat and its installation, not to telar ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) §7–8).
 
 ## Shape
 
