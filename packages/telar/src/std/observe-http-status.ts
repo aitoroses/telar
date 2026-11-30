@@ -5,7 +5,7 @@ import {
   type Observed,
   type Observer,
 } from "../observer.js";
-import type { StandardSchema, StandardSchemaIssue } from "../runner.js";
+import type { StandardSchema, StandardSchemaIssue } from "../standard-schema.js";
 
 /** One HTTP endpoint check: URL, expected status, optional JSON version field and bearer secret. */
 export interface HttpStatusEntry {

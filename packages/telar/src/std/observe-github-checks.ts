@@ -8,7 +8,7 @@ import {
   type Observer,
 } from "../observer.js";
 import type { WorldPowers } from "../powers.js";
-import type { StandardSchema, StandardSchemaIssue } from "../runner.js";
+import type { StandardSchema, StandardSchemaIssue } from "../standard-schema.js";
 
 /** One GitHub repo check-runs configuration. */
 export interface GithubChecksEntry {
