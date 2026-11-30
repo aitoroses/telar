@@ -2,8 +2,8 @@ use crate::loader::{LoadedScenario, ScenarioInput, ScenarioStep, StepExpect, Val
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::protocol::DataMap;
 use telar_core::protocol::{
-    ArgValue, CasesSpec, CheckDecl, CheckId, CheckKind, EffectSpec, EvaluatorId, Namespace,
-    NeedSpec, ProtocolName, ProtocolSpec, TypeSchema, TypeSchemaKind, ValidatorRegistry,
+    ArgValue, CasesSpec, CheckDecl, CheckId, CheckKind, EvaluatorId, Namespace, NeedSpec,
+    ProtocolName, ProtocolSpec, TypeSchema, TypeSchemaKind, ValidatorRegistry,
 };
 use telar_core::world::{CheckEvaluator, EvaluatorRegistry};
 
@@ -149,13 +149,6 @@ fn preflight_spec(
             ));
         }
     }
-    for action_id in cases.actions().keys() {
-        out.push(UnsupportedFeature::new(
-            format!("spec.actions.{action_id}"),
-            "spec.actions",
-            "action execution, class, revert, and release are outside T5a",
-        ));
-    }
     for (pname, proto) in cases.protocols() {
         preflight_protocol(pname, proto, cases.checks(), out);
     }
@@ -210,7 +203,6 @@ fn preflight_protocol(
             ));
         }
         preflight_needs(&step.needs, &format!("{base}.needs"), out);
-        preflight_effects(&step.then, &format!("{base}.then"), out);
     }
 }
 
@@ -240,19 +232,6 @@ fn preflight_check_args(
                 format!("{npath}.args.{arg_name}"),
                 "need.check.answer-arg",
                 "answer-derived check arguments ($answer) are not yet supported",
-            ));
-        }
-    }
-}
-
-fn preflight_effects(effects: &[EffectSpec], base: &str, out: &mut Vec<UnsupportedFeature>) {
-    for (idx, effect) in effects.iter().enumerate() {
-        let epath = format!("{base}[{idx}]");
-        if matches!(effect, EffectSpec::CallAction { .. }) {
-            out.push(UnsupportedFeature::new(
-                epath,
-                "effect.call-action",
-                "effect.call-action is outside T5a",
             ));
         }
     }

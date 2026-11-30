@@ -1,3 +1,4 @@
+use super::actions::{ActionCalls, drain_world_actions};
 use super::evaluators::RunEvaluators;
 use super::preflight::{UnsupportedFeature, admit_check_literals, preflight};
 use super::t5a::{
@@ -362,6 +363,7 @@ fn execute_steps(
     let mut state = StepState {
         aliases: BTreeMap::new(),
         consumed: BTreeMap::new(),
+        action_calls: ActionCalls::new(),
     };
     let mut all_entries: Vec<Entry> = Vec::new();
     for (idx, step) in scenario.steps.iter().enumerate() {
@@ -402,6 +404,7 @@ fn execute_steps(
 struct StepState {
     aliases: BTreeMap<String, String>,
     consumed: BTreeMap<RoleName, Vec<bool>>,
+    action_calls: ActionCalls,
 }
 
 fn finish_step_effects(
@@ -427,9 +430,22 @@ fn finish_step_effects(
         .and_then(|r| r.ok)
         == Some(false);
     if !expects_err {
+        let failed = |f| ScenarioOutcome::Failed { failures: vec![f] };
         let drained = drain_world_seats(idx, scenario, engine, &state.aliases, &mut state.consumed)
-            .map_err(|f| ScenarioOutcome::Failed { failures: vec![f] })?;
+            .map_err(failed)?;
         result.entries.extend(drained);
+        loop {
+            let paid = drain_world_actions(idx, scenario, engine, &mut state.action_calls)
+                .map_err(failed)?;
+            if paid.is_empty() {
+                break;
+            }
+            result.entries.extend(paid);
+            let replies =
+                drain_world_seats(idx, scenario, engine, &state.aliases, &mut state.consumed)
+                    .map_err(failed)?;
+            result.entries.extend(replies);
+        }
     }
     if !step.binds.is_empty() {
         apply_step_binds(idx, &step.binds, &result.entries, &mut state.aliases)?;

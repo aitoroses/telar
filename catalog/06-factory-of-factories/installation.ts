@@ -2,13 +2,14 @@
 // Demands: the spec as data; an installation as another's world.
 // Roles: the user, who orders a founding; a founder, who writes the spec of an installation.
 // Work: a founding. The founder sends a spec as telar.spec/1 JSON, the world says whether it is sound, installs it and sees it run.
-// World: telar itself. `telar.spec-sound` admits the spec, `telar.ran` says the founded installation has run a case.
+// World: telar itself. `telar.spec-sound` admits the spec, `telar.install` installs it once and cannot be undone, `telar.ran` says the founded installation has run a case.
 // Trail: the factory's trail holds the founded spec as case data; the founded installation keeps a trail of its own.
 // Human interface: the user opens a founding and closes the factory; the founded installation has humans of its own.
 // Measures: spend per founding, and the founded installation's own measures.
-// Gaps: gaps/install-action.ts (a scenario cannot run the action that installs the spec), gaps/spec-sound-evaluator.ts (telar has no evaluator that admits a spec carried in a case's data).
+// Gaps: gaps/spec-sound-evaluator.ts (telar has no evaluator that admits a spec carried in a case's data).
 import { scenario } from "telar/scenario";
 import {
+  action,
   answer,
   authorize,
   check,
@@ -72,6 +73,12 @@ const specDraft = contract("spec-draft", { installation: nonEmpty, spec: nonEmpt
 const closeFactory = contract("close-factory", t.union({ Close: {} }));
 
 const specSound = check("telar.spec-sound", { input: contract("spec-input", { spec: nonEmpty }) });
+const install = action("telar.install", {
+  input: contract("install-input", { spec: nonEmpty }),
+  output: contract("installed", { installation: nonEmpty }),
+  class: usersYes,
+  reversible: false,
+});
 const ran = check("telar.ran", { input: contract("ran-input", { installation: nonEmpty }) });
 
 const foundingData = fields({
@@ -98,6 +105,7 @@ const founding = protocol("founding", {
       from: "drafted",
       to: "installed",
       needs: [specSound({ spec: foundingData.spec })],
+      then: [install({ spec: foundingData.spec })],
     }),
     step("see-it-run", {
       from: "installed",
@@ -146,10 +154,13 @@ export const factories = defineInstallation({
     scenario({
       id: "factories/founded-spec-runs",
       title:
-        "a founder's spec, sent as data, is checked, installed and runs as an installation of its own",
+        "a founder's spec, sent as data, is checked, installed once and runs as an installation of its own",
       stories: ["catalog-06"],
       spec,
-      world: { clockStart: "2026-01-01T00:00:00Z" },
+      world: {
+        clockStart: "2026-01-01T00:00:00Z",
+        actions: { "telar.install": { returns: { installation: "releases" } } },
+      },
     })
       .open("$factory", { protocol: factory, data: { name: "main" } })
       .open("$f", {
@@ -170,7 +181,21 @@ export const factories = defineInstallation({
       )
       .worldEvent(
         { kind: "check", check: specSound, args: { spec: founded }, ok: true },
-        { expect: { states: { $f: "installed" }, phases: { $f: "open" } } },
+        {
+          expect: {
+            states: { $f: "installed" },
+            phases: { $f: "open" },
+            trail: {
+              scope: "step",
+              counts: [
+                {
+                  match: { kind: "action-completed", action: "telar.install", ok: true },
+                  equals: 1,
+                },
+              ],
+            },
+          },
+        },
       )
       .worldEvent(
         { kind: "check", check: ran, args: { installation: "releases" }, ok: true },
@@ -226,7 +251,13 @@ export const factories = defineInstallation({
       )
       .worldEvent(
         { kind: "check", check: specSound, args: { spec: '{"name":"half"}' }, ok: false },
-        { expect: { states: { $f: "drafted" }, phases: { $f: "open" } } },
+        {
+          expect: {
+            states: { $f: "drafted" },
+            phases: { $f: "open" },
+            trail: { scope: "all", absent: [{ kind: "action-requested" }] },
+          },
+        },
       )
       .worldEvent(
         { kind: "check", check: ran, args: { installation: "half" }, ok: true },

@@ -368,7 +368,6 @@ mod tests {
         telar_test("cli-unsupported-test", &future)
             .code(2)
             .stderr(contains("UNSUPPORTED test 0"))
-            .stderr(contains("spec.actions"))
             .stderr(contains("input.guild.config-check"));
     }
 

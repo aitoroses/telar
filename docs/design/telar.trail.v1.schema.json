@@ -1,0 +1,404 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://telar.dev/schemas/telar.trail.v1.schema.json",
+  "title": "telar.trail/1",
+  "description": "The queryable trail (ADR 0038): the rows of the two SQLite tables an installation's queries read, `facts` and `spec_artifacts`, each table as an array of rows ordered by its key. Both tables are append-only. `facts.payload` is stored as JSON text; this schema describes it decoded, so SQL reads its fields with json_extract(payload, '$.field'). Additions keep telar.trail/1; removing or renaming a table, column, fact kind or payload field needs telar.trail/2.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["facts", "spec_artifacts"],
+  "properties": {
+    "facts": {"type": "array", "items": {"$ref": "#/$defs/fact"}},
+    "spec_artifacts": {"type": "array", "items": {"$ref": "#/$defs/spec_artifact"}}
+  },
+  "$defs": {
+    "spec_artifact": {
+      "description": "One adopted installation spec. Every facts.spec_version references a cases_hash here.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cases_hash", "canonical_json", "stored_at_ms"],
+      "properties": {
+        "cases_hash": {"$ref": "#/$defs/sha256", "description": "SHA-256 of canonical_json."},
+        "canonical_json": {"type": "string", "minLength": 1, "description": "The spec as JCS text."},
+        "stored_at_ms": {"type": "integer"}
+      }
+    },
+    "fact": {
+      "description": "One row of `facts`. case_id repeats the payload's case (child-ended: parent_case_id; seat-bound: the bound case) or is null.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "batch_id", "id", "at_ms", "kind", "case_id", "spec_version", "source", "ref", "method", "payload"],
+      "properties": {
+        "seq": {"type": "integer", "minimum": 1, "description": "Append order, strictly increasing."},
+        "batch_id": {"type": "string", "pattern": "^b-[0-9]{6,}$", "description": "The facts one engine call wrote together share it."},
+        "id": {"$ref": "#/$defs/fact_id"},
+        "at_ms": {"type": "integer", "description": "Engine clock time, Unix milliseconds."},
+        "kind": {"enum": [
+          "spec-adopted", "case-opened", "seat-bound", "seat-closed", "role-availability-changed",
+          "answer-recorded", "authorization-recorded", "message-recorded", "message-delivered",
+          "message-withheld", "case-data-recorded", "bound-limit-reached", "bound-resolved",
+          "check-observed", "step-taken", "case-closed", "case-cancelled", "child-ended",
+          "extension-observed", "clock-advanced", "message-read", "message-acked", "ack-missed",
+          "ack-miss-open-refused", "action-requested", "action-completed"
+        ]},
+        "case_id": {"oneOf": [{"$ref": "#/$defs/case_id"}, {"type": "null"}]},
+        "spec_version": {"$ref": "#/$defs/sha256", "description": "The spec_artifacts.cases_hash in force when the fact was written."},
+        "source": {"$ref": "#/$defs/text", "description": "Provenance: who supplied the input."},
+        "ref": {"oneOf": [{"$ref": "#/$defs/text"}, {"type": "null"}], "description": "Provenance: the input's reference at its source."},
+        "method": {"$ref": "#/$defs/text", "description": "Provenance: how the input reached telar."},
+        "payload": {"type": "object"}
+      },
+      "oneOf": [
+        {"properties": {"kind": {"const": "spec-adopted"}, "case_id": {"type": "null"}, "payload": {"$ref": "#/$defs/spec-adopted"}}},
+        {"properties": {"kind": {"const": "case-opened"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/case-opened"}}},
+        {"properties": {"kind": {"const": "seat-bound"}, "payload": {"$ref": "#/$defs/seat-bound"}}},
+        {"properties": {"kind": {"const": "seat-closed"}, "case_id": {"type": "null"}, "payload": {"$ref": "#/$defs/seat-closed"}}},
+        {"properties": {"kind": {"const": "role-availability-changed"}, "case_id": {"type": "null"}, "payload": {"$ref": "#/$defs/role-availability-changed"}}},
+        {"properties": {"kind": {"const": "answer-recorded"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/answer-recorded"}}},
+        {"properties": {"kind": {"const": "authorization-recorded"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/authorization-recorded"}}},
+        {"properties": {"kind": {"const": "message-recorded"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/message-recorded"}}},
+        {"properties": {"kind": {"const": "message-delivered"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/message-delivered"}}},
+        {"properties": {"kind": {"const": "message-withheld"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/message-withheld"}}},
+        {"properties": {"kind": {"const": "case-data-recorded"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/case-data-recorded"}}},
+        {"properties": {"kind": {"const": "bound-limit-reached"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/bound-limit-reached"}}},
+        {"properties": {"kind": {"const": "bound-resolved"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/bound-resolved"}}},
+        {"properties": {"kind": {"const": "check-observed"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/check-observed"}}},
+        {"properties": {"kind": {"const": "step-taken"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/step-taken"}}},
+        {"properties": {"kind": {"const": "case-closed"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/case-closed"}}},
+        {"properties": {"kind": {"const": "case-cancelled"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/case-cancelled"}}},
+        {"properties": {"kind": {"const": "child-ended"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/child-ended"}}},
+        {"properties": {"kind": {"const": "extension-observed"}, "case_id": {"type": "null"}, "payload": {"$ref": "#/$defs/extension-observed"}}},
+        {"properties": {"kind": {"const": "clock-advanced"}, "case_id": {"type": "null"}, "payload": {"$ref": "#/$defs/clock-advanced"}}},
+        {"properties": {"kind": {"const": "message-read"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/message-read"}}},
+        {"properties": {"kind": {"const": "message-acked"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/message-acked"}}},
+        {"properties": {"kind": {"const": "ack-missed"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/ack-missed"}}},
+        {"properties": {"kind": {"const": "ack-miss-open-refused"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/ack-miss-open-refused"}}},
+        {"properties": {"kind": {"const": "action-requested"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/action-requested"}}},
+        {"properties": {"kind": {"const": "action-completed"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/action-completed"}}}
+      ]
+    },
+
+    "text": {"type": "string", "minLength": 1},
+    "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"},
+    "namespaced_or_name": {"type": "string", "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)?$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "case_id": {"type": "string", "pattern": "^c-[0-9]{6,}$"},
+    "seat_id": {"type": "string", "pattern": "^s-[0-9]{6,}$"},
+    "fact_id": {"type": "string", "pattern": "^f-[0-9]{6,}$"},
+    "attempt": {"type": "integer", "minimum": 1},
+    "data": {"type": "object", "description": "A JSON object shaped by a schema the installation's spec declares."},
+    "bound": {"oneOf": [
+      {"type": "object", "additionalProperties": false, "required": ["kind", "step"], "properties": {"kind": {"const": "inline"}, "step": {"$ref": "#/$defs/name"}}},
+      {"type": "object", "additionalProperties": false, "required": ["kind", "name"], "properties": {"kind": {"const": "shared"}, "name": {"$ref": "#/$defs/name"}}}
+    ]},
+
+    "spec-adopted": {
+      "type": "object", "additionalProperties": false,
+      "required": ["previous", "roster", "class", "by_seat"],
+      "properties": {
+        "previous": {"$ref": "#/$defs/sha256"},
+        "roster": {"$ref": "#/$defs/sha256"},
+        "class": {"$ref": "#/$defs/name"},
+        "by_seat": {"$ref": "#/$defs/seat_id"}
+      }
+    },
+    "case-opened": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "protocol", "origin", "data"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "protocol": {"$ref": "#/$defs/name"},
+        "parent": {"$ref": "#/$defs/case_id"},
+        "for_role": {"$ref": "#/$defs/name"},
+        "scope": {"$ref": "#/$defs/text"},
+        "origin": {"oneOf": [
+          {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "external"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "parent_case_id", "parent_step"], "properties": {"kind": {"const": "child-effect"}, "parent_case_id": {"$ref": "#/$defs/case_id"}, "parent_step": {"$ref": "#/$defs/name"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "message", "attempt"], "properties": {"kind": {"const": "ack-missed"}, "message": {"$ref": "#/$defs/fact_id"}, "attempt": {"$ref": "#/$defs/attempt"}}}
+        ]},
+        "data": {"$ref": "#/$defs/data"},
+        "links_bounds": {"const": true},
+        "tracks_delivery": {"const": true},
+        "send_origin": {"const": true},
+        "blind_case_bound": {"const": true}
+      }
+    },
+    "seat-bound": {
+      "type": "object", "additionalProperties": false,
+      "required": ["seat_id", "role", "binding"],
+      "properties": {
+        "seat_id": {"$ref": "#/$defs/seat_id"},
+        "role": {"$ref": "#/$defs/name"},
+        "binding": {"oneOf": [
+          {"type": "object", "additionalProperties": false, "required": ["kind", "case_id"], "properties": {"kind": {"const": "case"}, "case_id": {"$ref": "#/$defs/case_id"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "scope"], "properties": {"kind": {"const": "scope"}, "scope": {"$ref": "#/$defs/text"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "all"}}}
+        ]},
+        "labels": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/name"}, "additionalProperties": {"$ref": "#/$defs/name"}}
+      }
+    },
+    "seat-closed": {
+      "type": "object", "additionalProperties": false,
+      "required": ["seat_id"],
+      "properties": {"seat_id": {"$ref": "#/$defs/seat_id"}}
+    },
+    "role-availability-changed": {
+      "type": "object", "additionalProperties": false,
+      "required": ["role", "available"],
+      "properties": {
+        "role": {"$ref": "#/$defs/name"},
+        "available": {"type": "boolean"},
+        "reason": {"$ref": "#/$defs/text"}
+      }
+    },
+    "answer-recorded": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "seat_id", "role", "shape", "payload"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "seat_id": {"$ref": "#/$defs/seat_id"},
+        "role": {"$ref": "#/$defs/name"},
+        "shape": {"$ref": "#/$defs/name", "description": "A spec schema name, or the built-in shapes `bound-resolution` and `ack`."},
+        "payload": {"$ref": "#/$defs/data"}
+      }
+    },
+    "authorization-recorded": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "class", "by_seat", "by_role"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "class": {"$ref": "#/$defs/name"},
+        "by_seat": {"$ref": "#/$defs/seat_id"},
+        "by_role": {"$ref": "#/$defs/name"},
+        "on_behalf_of": {"$ref": "#/$defs/name"}
+      }
+    },
+    "message-recorded": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "origin", "to_role", "message_kind", "payload", "rendered"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "origin": {"oneOf": [
+          {"type": "object", "additionalProperties": false, "required": ["kind", "from_seat"], "properties": {"kind": {"const": "direct-seat"}, "from_seat": {"$ref": "#/$defs/seat_id"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "step"], "properties": {"kind": {"const": "step-effect"}, "step": {"$ref": "#/$defs/name"}}}
+        ]},
+        "from_role": {"$ref": "#/$defs/name"},
+        "to_role": {"$ref": "#/$defs/name"},
+        "message_kind": {"$ref": "#/$defs/name"},
+        "payload": {"$ref": "#/$defs/data"},
+        "rendered": {"type": "string"}
+      }
+    },
+    "message-delivered": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "message", "seat_id", "attempt"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "message": {"$ref": "#/$defs/fact_id"},
+        "seat_id": {"$ref": "#/$defs/seat_id"},
+        "attempt": {"$ref": "#/$defs/attempt"}
+      }
+    },
+    "message-withheld": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "message", "seat_id", "attempt", "reason"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "message": {"$ref": "#/$defs/fact_id"},
+        "seat_id": {"$ref": "#/$defs/seat_id"},
+        "attempt": {"$ref": "#/$defs/attempt"},
+        "reason": {"$ref": "#/$defs/text"}
+      }
+    },
+    "case-data-recorded": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "field", "mode", "value"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "field": {"$ref": "#/$defs/text"},
+        "mode": {"enum": ["set", "append"]},
+        "value": {"description": "Any JSON value."}
+      }
+    },
+    "bound-limit-reached": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "bound", "step", "limit", "owner_role"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "bound": {"$ref": "#/$defs/bound"},
+        "step": {"$ref": "#/$defs/name"},
+        "limit": {"type": "integer", "minimum": 1},
+        "owner_role": {"$ref": "#/$defs/name"}
+      }
+    },
+    "bound-resolved": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "bound", "step", "resolution", "note"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "bound": {"$ref": "#/$defs/bound"},
+        "step": {"$ref": "#/$defs/name"},
+        "resolution": {"enum": ["hold", "abort"]},
+        "note": {"$ref": "#/$defs/text", "description": "The hold's rationale or the abort's reason."}
+      }
+    },
+    "check-observed": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "check", "args", "ok"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "check": {"$ref": "#/$defs/namespaced_or_name"},
+        "args": {"$ref": "#/$defs/data"},
+        "ok": {"type": "boolean"},
+        "hint": {"type": "string"},
+        "method": {
+          "description": "Present when an evaluator computed the check. Absent means the host observed it.",
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "evaluator"],
+          "properties": {
+            "kind": {"const": "computed"},
+            "evaluator": {"oneOf": [
+              {"type": "string", "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*/[a-z][a-z0-9-]*/[1-9][0-9]*$"},
+              {"type": "string", "pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"}
+            ]}
+          }
+        }
+      }
+    },
+    "step-taken": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "step", "from", "to", "visit"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "step": {"$ref": "#/$defs/name"},
+        "from": {"$ref": "#/$defs/name"},
+        "to": {"$ref": "#/$defs/name"},
+        "visit": {"type": "integer", "minimum": 1}
+      }
+    },
+    "case-closed": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "state"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "state": {"$ref": "#/$defs/name"}
+      }
+    },
+    "case-cancelled": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "reason"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "reason": {"$ref": "#/$defs/text"}
+      }
+    },
+    "child-ended": {
+      "type": "object", "additionalProperties": false,
+      "required": ["parent_case_id", "child_case_id", "protocol", "outcome"],
+      "properties": {
+        "parent_case_id": {"$ref": "#/$defs/case_id"},
+        "child_case_id": {"$ref": "#/$defs/case_id"},
+        "protocol": {"$ref": "#/$defs/name"},
+        "outcome": {"enum": ["closed", "cancelled"]}
+      }
+    },
+    "extension-observed": {
+      "description": "A plugin's answer at an extension point. Exactly one of extensions or error.",
+      "type": "object",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "required": ["step_index", "point", "input_digest", "extensions"],
+          "properties": {
+            "step_index": {"type": "integer", "minimum": 0},
+            "point": {"$ref": "#/$defs/extension_point"},
+            "input_digest": {"$ref": "#/$defs/sha256"},
+            "extensions": {"type": "object", "propertyNames": {"type": "string", "pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"}}
+          }
+        },
+        {
+          "additionalProperties": false,
+          "required": ["step_index", "point", "input_digest", "error"],
+          "properties": {
+            "step_index": {"type": "integer", "minimum": 0},
+            "point": {"$ref": "#/$defs/extension_point"},
+            "input_digest": {"$ref": "#/$defs/sha256"},
+            "error": {
+              "type": "object", "additionalProperties": false,
+              "required": ["code", "message"],
+              "properties": {"code": {"type": "string"}, "message": {"type": "string"}}
+            }
+          }
+        }
+      ]
+    },
+    "extension_point": {"type": "string", "pattern": "^(input|hook):.+$"},
+    "clock-advanced": {
+      "type": "object", "additionalProperties": false,
+      "required": ["at_ms"],
+      "properties": {"at_ms": {"type": "integer"}}
+    },
+    "message-read": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "message", "seat_id"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "message": {"$ref": "#/$defs/fact_id"},
+        "seat_id": {"$ref": "#/$defs/seat_id"}
+      }
+    },
+    "message-acked": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "message", "seat_id", "role", "payload"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "message": {"$ref": "#/$defs/fact_id"},
+        "seat_id": {"$ref": "#/$defs/seat_id"},
+        "role": {"$ref": "#/$defs/name"},
+        "payload": {"$ref": "#/$defs/data"}
+      }
+    },
+    "ack-missed": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "message", "attempt", "action"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "message": {"$ref": "#/$defs/fact_id"},
+        "attempt": {"$ref": "#/$defs/attempt"},
+        "action": {"enum": ["redeliver", "open"]}
+      }
+    },
+    "ack-miss-open-refused": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "message", "attempt", "code", "problems"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "message": {"$ref": "#/$defs/fact_id"},
+        "attempt": {"$ref": "#/$defs/attempt"},
+        "code": {"$ref": "#/$defs/text"},
+        "problems": {"type": "array", "items": {"$ref": "#/$defs/text"}}
+      }
+    },
+    "action-requested": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "step", "action", "args"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "step": {"$ref": "#/$defs/name"},
+        "action": {"$ref": "#/$defs/namespaced_or_name"},
+        "args": {"$ref": "#/$defs/data"}
+      }
+    },
+    "action-completed": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "request", "action", "ok", "output"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "request": {"$ref": "#/$defs/fact_id", "description": "The action-requested fact's id."},
+        "action": {"$ref": "#/$defs/namespaced_or_name"},
+        "ok": {"type": "boolean"},
+        "code": {"$ref": "#/$defs/text"},
+        "output": {"description": "Any JSON value."}
+      }
+    }
+  }
+}
