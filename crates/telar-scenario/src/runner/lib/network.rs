@@ -6,7 +6,7 @@ use telar_core::protocol::{CheckId, DataMap, canonicalize_json, data_map_to_valu
 use telar_core::trail::Entry;
 use telar_core::world::{AllowedOrigin, GrantIssuer, ManualClock, PowerKind};
 use telar_std::effects::{EffectExecError, HttpExecutor, StdHttpRequest, StdHttpResponse};
-use telar_std::observe::{ObserverContext, is_http_observer, run_observer};
+use telar_std::observe::{ObserverContext, is_std_observer, run_observer};
 use telar_store::sqlite::SqliteTrailStore;
 
 pub(super) type ObservedFailed = BTreeSet<(CheckId, String)>;
@@ -76,9 +76,7 @@ pub(super) fn drain_world_network(
     };
     let ctx = ObserverContext {
         http: Some(&http),
-        command: None,
         secrets: None,
-        default_cwd: None,
     };
     let mut emitted = Vec::new();
     for item in engine.awaited_checks() {
@@ -103,18 +101,17 @@ fn observe_one(
     let Some(observe) = obs else {
         return Ok(Vec::new());
     };
-    if !is_http_observer(observe.observer.as_str()) {
+    if !is_std_observer(observe.observer.as_str()) {
         return Ok(Vec::new());
     }
     let key = (item.check().clone(), canonical_args_key(item.args()));
     if observed_failed.contains(&key) {
         return Ok(Vec::new());
     }
-    let answer =
-        run_observer(&observe, item.check().as_str(), item.args(), ctx).map_err(|err| {
-            let path = format!("world.network.{}", item.check());
-            ScenarioFailure::new(idx, path, format!("{}: {err}", err.code()))
-        })?;
+    let answer = run_observer(&observe, item.args(), ctx).map_err(|err| {
+        let path = format!("world.network.{}", item.check());
+        ScenarioFailure::new(idx, path, format!("{}: {err}", err.code()))
+    })?;
     let Some(ok) = answer.ok else {
         return Ok(Vec::new());
     };

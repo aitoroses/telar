@@ -5,6 +5,7 @@ import {
   contract,
   defineAction,
   defineInstallation,
+  fakeRead,
   t,
   type WorldPowers,
   type WorldProcessRequest,
@@ -17,6 +18,7 @@ function world(
   const calls: WorldProcessRequest[] = [];
   return {
     calls,
+    read: fakeRead(),
     process: (req) => {
       calls.push(req);
       const out = reply(req);

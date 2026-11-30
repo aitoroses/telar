@@ -649,7 +649,7 @@ fn run_pack(
             .map_err(|issues| {
                 issues
                     .into_iter()
-                    .map(|issue| format!("{}: {}", issue.path, issue.message))
+                    .map(|issue| issue.to_string())
                     .collect::<Vec<_>>()
                     .join("\n")
             })?;

@@ -16,6 +16,7 @@ mod lock_schema;
 mod observers;
 mod plugins;
 mod query;
+mod read_bridge;
 mod refusal;
 mod release;
 mod replay;
@@ -236,13 +237,9 @@ pub(super) fn outcome_lines(outcome: &ScenarioOutcome) -> (&'static str, Vec<Str
             "REPLAY_MISMATCH",
             diffs.iter().map(|d| d.detail.clone()).collect(),
         ),
-        ScenarioOutcome::Invalid { errors } => (
-            "INVALID",
-            errors
-                .iter()
-                .map(|i| format!("{}: {}", i.path, i.message))
-                .collect(),
-        ),
+        ScenarioOutcome::Invalid { errors } => {
+            ("INVALID", errors.iter().map(ToString::to_string).collect())
+        }
     }
 }
 
@@ -253,7 +250,7 @@ pub(super) fn write_issues(
 ) -> io::Result<()> {
     writeln!(err, "INVALID {raw_path}:")?;
     for issue in issues {
-        writeln!(err, "  {}: {}", issue.path, issue.message)?;
+        writeln!(err, "  {issue}")?;
     }
     Ok(())
 }

@@ -34,11 +34,13 @@ Run the contract in your tests. Give each case the world it runs in, and name th
 
 ```ts
 import { checkAction } from "telar/contract";
+import { fakeRead } from "telar/spec";
 import { expect, it } from "vitest";
 import { tag } from "./tag.ts";
 
 const git = (exitCode: number) => ({
   process: () => ({ exitCode, stdout: "", stderr: exitCode === 0 ? "" : "fatal: tag exists", startedAt: "2026-01-01T00:00:00Z", endedAt: "2026-01-01T00:00:01Z" }),
+  read: fakeRead(),
 });
 
 it("passes the action contract", () => {

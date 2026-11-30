@@ -170,7 +170,7 @@ Every verb reads its context from `telar.config.ts`, the installation's home, an
 |---|---|---|
 | Team | `telar init <installation>` | Writes starting `telar.config.ts`, `telar.lock` and `tsconfig.json` |
 | Team, CI | `telar check` | Locks imports, checks types, admits the spec, runs scenarios and replays |
-| Author, CI | `telar test` | Runs every scenario the installation's `test` returns, concurrently, and checks each trail proof's SQL rows against the trail |
+| Author, CI | `telar test` | Runs every scenario the installation's `test` returns, concurrently, and checks each trail proof's SQL rows against the trail. A test with `failsWith` must fail, and its failure must contain that text: it prints `HELD`, and it fails the run if it passes or fails another way |
 | Author, debug | `telar explore --depth <n>` | Explores every world the installation's scenarios reach and prints one `telar.explore.v1` report per scenario |
 | Operator | `telar host [--once]` | Creates the installation home and runs the host loop (or one pass) |
 | Operator | `telar adopt` | Adopts the current locked spec version onto an existing trail |

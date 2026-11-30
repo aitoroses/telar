@@ -57,6 +57,12 @@ export {
   type LadderPolicy,
   type LadderRung,
 } from "./std/judgment.js";
+export {
+  COMMAND_OBSERVER_ID,
+  commandObserver,
+  type CommandEntry,
+  type CommandParams,
+} from "./std/observe-command.js";
 export { planProtocol } from "./std/plan.js";
 export { readingProtocol, verdictContract, type BlindReaderSpec } from "./std/reading.js";
 export {

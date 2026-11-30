@@ -29,12 +29,16 @@ pub struct GitGrantDecl {
     pub push_branches: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadGrant;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GranteeGrants {
     pub process: Vec<ProcessGrantDecl>,
     pub files: Vec<FilesGrantDecl>,
     pub network: Vec<NetworkGrantDecl>,
     pub clock: bool,
+    pub read: Option<ReadGrant>,
     pub git: Option<GitGrantDecl>,
 }
 
@@ -87,6 +91,8 @@ pub(super) struct RawGranteeGrants {
     #[serde(default)]
     clock: bool,
     #[serde(default)]
+    read: Option<bool>,
+    #[serde(default)]
     git: Option<RawGitGrant>,
 }
 
@@ -125,6 +131,7 @@ fn convert_grantee(
         files,
         network,
         clock: raw.clock,
+        read: raw.read.unwrap_or_default().then_some(ReadGrant),
         git,
     }
 }

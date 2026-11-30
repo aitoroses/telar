@@ -1306,6 +1306,7 @@ function lowerGranteeGrants(g: GranteeGrantsDecl, path: string): GranteeGrantsDe
       ? { network: g.network.map((item, i) => lowerNetworkGrant(item, `${path}.network[${i}]`)) }
       : {}),
     ...(g.clock !== undefined ? { clock: g.clock } : {}),
+    ...(g.read !== undefined ? { read: g.read } : {}),
     ...(g.git !== undefined ? { git: lowerGitGrant(g.git, `${path}.git`) } : {}),
   };
 }

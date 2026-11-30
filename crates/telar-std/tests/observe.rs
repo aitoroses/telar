@@ -2,16 +2,11 @@
 mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
-    use telar_core::protocol::{
-        CheckObserveDecl, DataMap, JsonInteger, ObserverId, parse_exact_json,
-    };
-    use telar_std::effects::{
-        CommandExecutor, EffectExecError, HttpExecutor, StdCommand, StdCommandOutput,
-        StdHttpRequest, StdHttpResponse,
-    };
+    use telar_core::protocol::{CheckObserveDecl, DataMap, ObserverId, parse_exact_json};
+    use telar_std::effects::{EffectExecError, HttpExecutor, StdHttpRequest, StdHttpResponse};
     use telar_std::observe::{
-        COMMAND_OBSERVER, GITHUB_CHECKS_OBSERVER, HTTP_STATUS_OBSERVER, ObserverAnswer,
-        ObserverContext, ObserverError, SecretResolver, run_observer,
+        GITHUB_CHECKS_OBSERVER, HTTP_STATUS_OBSERVER, ObserverAnswer, ObserverContext,
+        SecretResolver, run_observer,
     };
 
     const STD_HTTP: &str = include_str!("../../../docs/design/observers/std-http.json");
@@ -99,16 +94,6 @@ mod tests {
         }
     }
 
-    struct StubCmd {
-        reply: Result<StdCommandOutput, EffectExecError>,
-    }
-
-    impl CommandExecutor for StubCmd {
-        fn run(&self, _cmd: &StdCommand) -> Result<StdCommandOutput, EffectExecError> {
-            self.reply.clone()
-        }
-    }
-
     struct StubSecrets {
         map: BTreeMap<String, String>,
     }
@@ -192,14 +177,11 @@ mod tests {
                 let http = stub_network(case);
                 let ctx = ObserverContext {
                     http: Some(&http),
-                    command: None,
                     secrets: None,
-                    default_cwd: None,
                 };
                 let args = data_map(&case["args"]);
-                let check = case["check"].as_str().unwrap();
-                let answer = run_observer(&obs, check, &args, &ctx).unwrap();
-                let again = run_observer(&obs, check, &args, &ctx).unwrap();
+                let answer = run_observer(&obs, &args, &ctx).unwrap();
+                let again = run_observer(&obs, &args, &ctx).unwrap();
                 assert_eq!(answer, again, "pure: {case}");
                 assert_eq!(answer.ok, case["ok"].as_bool(), "answer: {case}");
                 assert_eq!(
@@ -225,42 +207,29 @@ mod tests {
         };
         let ctx_ok = ObserverContext {
             http: Some(&http_ok),
-            command: None,
             secrets: Some(&secrets),
-            default_cwd: None,
         };
-        assert_eq!(
-            run_observer(&obs, "ci.green", &args, &ctx_ok).unwrap().ok,
-            Some(true)
-        );
+        assert_eq!(run_observer(&obs, &args, &ctx_ok).unwrap().ok, Some(true));
 
         let empty = StubSecrets {
             map: BTreeMap::new(),
         };
         let ctx_missing = ObserverContext {
             http: Some(&http_ok),
-            command: None,
             secrets: Some(&empty),
-            default_cwd: None,
         };
         assert_eq!(
-            run_observer(&obs, "ci.green", &args, &ctx_missing)
-                .unwrap_err()
-                .code(),
+            run_observer(&obs, &args, &ctx_missing).unwrap_err().code(),
             "SECRET_NOT_FOUND"
         );
 
         let denied = StubHttp::denied();
         let ctx_denied = ObserverContext {
             http: Some(&denied),
-            command: None,
             secrets: Some(&secrets),
-            default_cwd: None,
         };
         assert_eq!(
-            run_observer(&obs, "ci.green", &args, &ctx_denied)
-                .unwrap_err()
-                .code(),
+            run_observer(&obs, &args, &ctx_denied).unwrap_err().code(),
             "GRANT_REFUSED"
         );
     }
@@ -303,12 +272,10 @@ mod tests {
         };
         let ctx_missing = ObserverContext {
             http: Some(&ok),
-            command: None,
             secrets: Some(&empty),
-            default_cwd: None,
         };
         assert_eq!(
-            run_observer(&obs_secret, "production.seen", &args, &ctx_missing)
+            run_observer(&obs_secret, &args, &ctx_missing)
                 .unwrap_err()
                 .code(),
             "SECRET_NOT_FOUND"
@@ -316,103 +283,13 @@ mod tests {
         let denied = StubHttp::denied();
         let ctx_denied = ObserverContext {
             http: Some(&denied),
-            command: None,
             secrets: None,
-            default_cwd: None,
         };
         assert_eq!(
-            run_observer(&http_status_obs(), "production.seen", &args, &ctx_denied)
+            run_observer(&http_status_obs(), &args, &ctx_denied)
                 .unwrap_err()
                 .code(),
             "GRANT_REFUSED"
         );
-    }
-
-    fn run_command_stdout(
-        obs: &CheckObserveDecl,
-        args: &DataMap,
-        stdout: &str,
-    ) -> Result<ObserverAnswer, ObserverError> {
-        let cmd = StubCmd {
-            reply: Ok(StdCommandOutput {
-                exit_code: 0,
-                stdout: stdout.to_owned(),
-                stderr: String::new(),
-            }),
-        };
-        let ctx = ObserverContext {
-            http: None,
-            command: Some(&cmd),
-            secrets: None,
-            default_cwd: None,
-        };
-        run_observer(obs, "health.no-regression", args, &ctx)
-    }
-
-    fn command_obs() -> CheckObserveDecl {
-        observe_decl(
-            COMMAND_OBSERVER,
-            &json!({
-                "repo": { "$check": "repo" },
-                "byRepo": { "api": { "executable": "just", "args": ["measure"] } }
-            }),
-        )
-    }
-
-    #[test]
-    fn command_observer_true_false_null_and_evidence() {
-        let args = data_map(&json!({ "repo": "api", "head": "abc1234" }));
-        let obs = command_obs();
-        let plain_ok = run_command_stdout(&obs, &args, "{\"ok\":true}\n").unwrap();
-        assert_eq!(plain_ok.ok, Some(true));
-        assert_eq!(plain_ok.evidence, None);
-        let with_ev = run_command_stdout(
-            &obs,
-            &args,
-            "{\"ok\":true,\"evidence\":{\"durationMs\":250,\"readings\":{\"lint-warnings\":0,\"build-ms\":1840.5}}}\n",
-        )
-        .unwrap();
-        assert_eq!(with_ev.ok, Some(true));
-        let cmd_ev = with_ev.evidence.expect("command evidence");
-        assert_eq!(cmd_ev.duration_ms.map(JsonInteger::as_i64), Some(250));
-        assert_eq!(cmd_ev.readings.len(), 2);
-        assert_eq!(
-            run_command_stdout(&obs, &args, "{\"ok\":false}\n")
-                .unwrap()
-                .ok,
-            Some(false)
-        );
-        assert_eq!(
-            run_command_stdout(&obs, &args, "{\"ok\":null}\n")
-                .unwrap()
-                .ok,
-            None
-        );
-        assert_eq!(
-            run_command_stdout(&obs, &args, "{\"ok\":true,\"evidence\":{\"status\":999}}\n")
-                .unwrap_err()
-                .code(),
-            "INVALID_OBSERVER_RESPONSE"
-        );
-    }
-
-    #[test]
-    fn command_observer_refused_grant() {
-        let args = data_map(&json!({ "repo": "api", "head": "abc1234" }));
-        let obs = command_obs();
-        let cmd_denied = StubCmd {
-            reply: Err(EffectExecError::NotGranted {
-                detail: String::from("command not granted"),
-            }),
-        };
-        let ctx_denied = ObserverContext {
-            http: None,
-            command: Some(&cmd_denied),
-            secrets: None,
-            default_cwd: None,
-        };
-        let err = run_observer(&obs, "health.no-regression", &args, &ctx_denied).unwrap_err();
-        assert_eq!(err.code(), "GRANT_REFUSED");
-        assert!(matches!(err, ObserverError::GrantRefused { .. }));
     }
 }
