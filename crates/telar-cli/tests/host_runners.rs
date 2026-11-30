@@ -72,7 +72,7 @@ mod tests {
     }
 
     const INST: &str = concat!(
-        "import { answer, contract, defineClass, defineInstallation, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { answer, contract, defineClass, defineInstallation, defineQuery, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
@@ -95,7 +95,9 @@ mod tests {
         "    return { ref: j.ref, state: j.state, labels: { runner: \"fake\", ...(options.model ? { model: options.model } : {}), thread: j.ref } };\n  },\n",
         "  poll({ ref, options }, p) { return JSON.parse(p.process({ executable: options.bin ?? \"fake-agent\", args: [\"poll\", ref] }).stdout); },\n",
         "  end({ ref, options }, p) { p.process({ executable: options.bin ?? \"fake-agent\", args: [\"end\", ref] }); },\n});\n",
-        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake],\n",
+        "const rows: StandardSchema<Record<string, unknown>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: raw as Record<string, unknown> }) } };\n",
+        "const seatDims = defineQuery({ name: \"seat-dims\", row: rows, sql: \"SELECT seat_id AS seat, model, account, runtime FROM (SELECT json_extract(payload, '$.seat_id') AS seat_id, json_extract(payload, '$.holder.model') AS model, json_extract(payload, '$.holder.account') AS account, json_extract(payload, '$.holder.runtime') AS runtime, ROW_NUMBER() OVER (PARTITION BY json_extract(payload, '$.seat_id') ORDER BY seq DESC) AS rn FROM facts WHERE kind = 'seat-bound') WHERE rn = 1\" });\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake], queries: [seatDims],\n",
         "  spec: ({ name, grants }: { readonly name: string; readonly grants?: Record<string, unknown> }) => installation({\n",
         "    name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: (grants ?? { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] }, \"telar.std\": { process: [{ executable: \"claude\", argsPrefix: [] }] } }) as never },\n",
@@ -124,6 +126,7 @@ mod tests {
                 "  poll) m=\"$(cat \"$MODE\")\"; printf 'POLL ref=%s mode=%s\\n' \"$2\" \"$m\" >> \"$LOG\"\n",
                 "    case \"$m\" in\n",
                 "      working) printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
+                "      acct-*) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"labels\":{{\"account\":\"%s\",\"runtime\":\"fake-rt\"}}}}\\n' \"$2\" \"$m\" ;;\n",
                 "      work) printf '{{\"ref\":\"%s\",\"state\":\"idle\",\"work\":[{{\"id\":\"w-1\",\"startedAt\":\"2026-11-30T10:00:00Z\",\"endedAt\":\"2026-11-30T10:00:05Z\",\"readings\":{{\"usd\":0.42}}}}]}}\\n' \"$2\" ;;\n",
                 "      ended) printf '{{\"ref\":\"%s\",\"state\":\"ended\"}}\\n' \"$2\" ;;\n",
                 "    esac ;;\n",
@@ -181,6 +184,57 @@ mod tests {
             (&s4["runnerRef"], &s4["lastState"]),
             (&Value::Null, &json!("ended"))
         );
+    }
+
+    #[test]
+    fn reported_labels_become_the_seat_holder_and_only_a_change_is_recorded() {
+        let w = World::new("host-runner-holder");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Who"}}],seating:{runner:"acme/runner/fake/1",options:{model:"opus"},roles:{worker:{binding:"case"}}}"#,
+            " as never",
+        );
+        let dims = || {
+            let out = w.telar().args(["show", "seat-dims"]).assert().code(0);
+            serde_json::from_slice::<Value>(&out.get_output().stdout).unwrap()["rows"].clone()
+        };
+        let bound = || {
+            let out = w
+                .telar()
+                .args(["show", "case-story", "c-000001"])
+                .assert()
+                .code(0);
+            let story: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+            story["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["kind"] == "seat-bound")
+                .map(|r| r["what"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        w.host_once();
+        fs::write(&w.mode, "acct-a").unwrap();
+        w.host_once();
+        w.host_once();
+        assert_eq!(
+            dims(),
+            json!([{"seat": "s-000001", "model": "opus", "account": "acct-a", "runtime": "fake-rt"}])
+        );
+        fs::write(&w.mode, "acct-b").unwrap();
+        w.host_once();
+        assert_eq!(dims()[0]["account"], json!("acct-b"));
+        assert_eq!(
+            bound(),
+            [
+                "bound seat s-000001 as worker (case c-000001)",
+                "seat s-000001 held by model=opus, runner=fake, thread=thread-1",
+                "seat s-000001 held by account=acct-a, model=opus, runner=fake, runtime=fake-rt, thread=thread-1",
+                "seat s-000001 held by account=acct-b, model=opus, runner=fake, runtime=fake-rt, thread=thread-1",
+            ]
+        );
+        w.telar().arg("replay").assert().code(0);
     }
 
     #[test]

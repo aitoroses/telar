@@ -133,7 +133,8 @@
           {"type": "object", "additionalProperties": false, "required": ["kind", "scope"], "properties": {"kind": {"const": "scope"}, "scope": {"$ref": "#/$defs/text"}}},
           {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "all"}}}
         ]},
-        "labels": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/name"}, "additionalProperties": {"$ref": "#/$defs/name"}}
+        "labels": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/name"}, "additionalProperties": {"$ref": "#/$defs/name"}},
+        "holder": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/text"}, "additionalProperties": {"$ref": "#/$defs/text"}, "description": "Who holds the seat, as its runner reported (runner, model, effort, account, runtime, thread). A later seat-bound for the same seat changes only this."}
       }
     },
     "seat-closed": {

@@ -46,7 +46,7 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 | --- | --- | --- |
 | `spec-adopted` | `NULL` | `previous`, `roster`, `class`, `by_seat` |
 | `case-opened` | opened case | `case_id`, `protocol`, `origin` (`external`, `child-effect`, or `ack-missed`), `data`. Optional: `parent`, `for_role`, `scope`, `links_bounds`, `tracks_delivery`, `send_origin`, `blind_case_bound` |
-| `seat-bound` | bound case for `case` binding, else `NULL` | `seat_id`, `role`, `binding` (`case`, `scope`, or `all`). Optional: `labels` |
+| `seat-bound` | bound case for `case` binding, else `NULL` | `seat_id`, `role`, `binding` (`case`, `scope`, or `all`). Optional: `labels`, `holder` |
 | `seat-closed` | `NULL` | `seat_id` |
 | `role-availability-changed` | `NULL` | `role`, `available`. Optional: `reason` |
 | `answer-recorded` | case | `case_id`, `seat_id`, `role`, `shape` (schema name, `bound-resolution`, or `ack`), `payload` |
@@ -71,9 +71,27 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 | `action-requested` | case | `case_id`, `step`, `action`, `args` |
 | `action-completed` | case | `case_id`, `request` (fact id), `action`, `ok`, `output`. Optional: `code` |
 
-## Seat labels
+## Seat labels and holder
 
-A `seat-bound` fact may carry an opaque `labels` map of string keys and string values. `telar-core` stores and validates the map without interpreting its keys.
+A `seat-bound` fact carries two optional maps of string keys to string values:
+
+| Field | Written by | Meaning |
+| --- | --- | --- |
+| `labels` | the binding | Authority. Each key and value must be one the role declares in `seatLabels`, and an answer need can require one ([ADR 0029](../adr/0029-a-seat-label-is-a-source-of-authority.md)). It never changes for a seat. |
+| `holder` | `telar host`, from each runner report's `labels` | Who holds the seat: `runner`, `model`, `effort`, `account`, `runtime`, `thread`, and any other key the runner reports. `telar-core` does not interpret it, and it grants no authority. |
+
+The holder changes as the runner reports it. A change is a new `seat-bound` fact for the same `seat_id`, with the same `role`, `binding` and `labels` and a different `holder`. The host merges each report into the holder on the trail: a key the report omits keeps its last value, and a report that changes nothing writes nothing. A seat's current holder is its latest `seat-bound`:
+
+```sql
+SELECT seat_id, model, account, runtime FROM (
+  SELECT json_extract(payload, '$.seat_id') AS seat_id,
+         json_extract(payload, '$.holder.model') AS model,
+         json_extract(payload, '$.holder.account') AS account,
+         json_extract(payload, '$.holder.runtime') AS runtime,
+         ROW_NUMBER() OVER (PARTITION BY json_extract(payload, '$.seat_id') ORDER BY seq DESC) AS rn
+  FROM facts WHERE kind = 'seat-bound'
+) WHERE rn = 1;
+```
 
 ## Observer evidence and readings
 

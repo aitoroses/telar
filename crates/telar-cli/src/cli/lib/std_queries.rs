@@ -303,14 +303,17 @@ fn describe_seat(fact: &Fact, (src, meth): Ctx<'_>) -> StoryParts {
         seat_id: s,
         role: r,
         binding: b,
+        holder,
         ..
     } = fact
     {
-        return sp(
-            format!("{r} ({s})"),
-            format!("bound seat {s} as {r} ({})", binding_desc(b)),
-            meth,
-        );
+        let what = if holder.is_empty() {
+            format!("bound seat {s} as {r} ({})", binding_desc(b))
+        } else {
+            let held: Vec<String> = holder.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            format!("seat {s} held by {}", held.join(", "))
+        };
+        return sp(format!("{r} ({s})"), what, meth);
     }
     if let Fact::AnswerRecorded {
         seat_id: s,

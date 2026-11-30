@@ -8,7 +8,7 @@ use crate::protocol::{
     JsonNumber, LabelKey, LabelValue, MessageKindName, NonEmptyString, ProtocolName, RecordMode,
     RoleName, StepName,
 };
-use crate::seat::{SeatBinding, SeatId, SeatLabels};
+use crate::seat::{SeatBinding, SeatHolder, SeatId, SeatLabels};
 use core::fmt::Display;
 use std::collections::BTreeMap;
 
@@ -207,7 +207,7 @@ fn parse_role_availability(o: Obj<'_>) -> Result<Fact, TrailError> {
 }
 
 fn parse_seat_bound(o: Obj<'_>) -> Result<Fact, TrailError> {
-    o.allow(&["seat_id", "role", "binding", "labels"])?;
+    o.allow(&["seat_id", "role", "binding", "labels", "holder"])?;
     let b = o.obj("binding")?;
     let binding = match b.str("kind")? {
         "case" => SeatBinding::Case {
@@ -224,7 +224,28 @@ fn parse_seat_bound(o: Obj<'_>) -> Result<Fact, TrailError> {
         role: o.id("role", RoleName::new)?,
         binding,
         labels: parse_seat_labels(o)?,
+        holder: parse_seat_holder(o)?,
     })
+}
+
+fn parse_seat_holder(o: Obj<'_>) -> Result<SeatHolder, TrailError> {
+    if !o.0.contains_key("holder") {
+        return Ok(SeatHolder::new());
+    }
+    let holder = o.obj("holder")?;
+    if holder.0.is_empty() {
+        return Err(malformed(o.1, "holder must not be empty when present"));
+    }
+    holder
+        .0
+        .keys()
+        .map(|key| {
+            Ok((
+                NonEmptyString::new(key.as_str()).map_err(|e| malformed(o.1, e.to_string()))?,
+                holder.id(key, NonEmptyString::new)?,
+            ))
+        })
+        .collect()
 }
 
 fn parse_seat_labels(o: Obj<'_>) -> Result<SeatLabels, TrailError> {
@@ -413,24 +434,33 @@ fn enc_binding(binding: &SeatBinding) -> ExactJson {
     }
 }
 
+fn insert_strings<'a>(
+    map: &mut BTreeMap<String, ExactJson>,
+    key: &str,
+    pairs: impl Iterator<Item = (&'a str, &'a str)>,
+) {
+    let body: BTreeMap<String, ExactJson> = pairs.map(|(k, v)| (k.to_owned(), s(v))).collect();
+    if !body.is_empty() {
+        map.insert(key.to_owned(), ExactJson::Object(body));
+    }
+}
+
 pub(super) fn write_t5a_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
     if let Fact::SeatBound {
         seat_id: sid,
         role: r,
         binding,
         labels,
+        holder,
     } = fact
     {
         map.insert("seat_id".to_owned(), s(sid.as_str()));
         map.insert("role".to_owned(), s(r.as_str()));
         map.insert("binding".to_owned(), enc_binding(binding));
-        if !labels.is_empty() {
-            let body = labels
-                .iter()
-                .map(|(k, v)| (k.as_str().to_owned(), s(v.as_str())))
-                .collect();
-            map.insert("labels".to_owned(), ExactJson::Object(body));
-        }
+        let labels = labels.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        insert_strings(map, "labels", labels);
+        let holder = holder.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        insert_strings(map, "holder", holder);
         return;
     }
     if let Fact::SeatClosed { seat_id: sid } = fact {

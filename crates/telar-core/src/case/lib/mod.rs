@@ -373,7 +373,9 @@ pub enum ReplayError {
     },
     #[error("unjustified child open on {case_id}: {reason}")]
     UnjustifiedChildOpen { case_id: String, reason: String },
-    #[error("duplicate seat {seat_id}")]
+    #[error(
+        "seat {seat_id} is already bound; a later seat-bound may only change an active seat's holder"
+    )]
     DuplicateSeat { seat_id: String },
     #[error("invalid seat {seat_id}: {reason}")]
     InvalidSeat { seat_id: String, reason: String },
