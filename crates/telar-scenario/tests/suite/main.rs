@@ -1,0 +1,17 @@
+mod action_scenarios;
+mod adopt_scenarios;
+mod check_evidence;
+mod loader;
+mod network_scenarios;
+mod plugin_codec;
+mod preflight_matcher;
+mod runner_exec;
+mod stdio_plugin;
+mod t5a_scenarios;
+mod t6a_scenarios;
+mod t6a_send_hook;
+mod t7a_plugin_check;
+mod t7a_preflight;
+mod t7a_seat_labels;
+mod t8a_scenarios;
+mod t9a_scenarios;
