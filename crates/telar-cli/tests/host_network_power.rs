@@ -14,7 +14,7 @@ mod tests {
     struct FakeServer {
         authority: String,
         hits: Arc<AtomicUsize>,
-        handle: Option<JoinHandle<()>>,
+        handle: JoinHandle<()>,
     }
 
     fn serve_requests(
@@ -27,8 +27,7 @@ mod tests {
             hits.fetch_add(1, Ordering::SeqCst);
             let mut buf = [0_u8; 4096];
             let n = s.read(&mut buf).unwrap_or(0);
-            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let resp = respond(&raw);
+            let resp = respond(&String::from_utf8_lossy(&buf[..n]));
             drop(s.write_all(resp.as_bytes()));
             drop(s.flush());
         }
@@ -44,7 +43,7 @@ mod tests {
             Self {
                 authority,
                 hits,
-                handle: Some(handle),
+                handle,
             }
         }
 
@@ -52,11 +51,9 @@ mod tests {
             self.hits.load(Ordering::SeqCst)
         }
 
-        fn finish(mut self) -> usize {
-            if let Some(h) = self.handle.take() {
-                h.join().unwrap();
-            }
-            self.hits()
+        fn finish(self) -> usize {
+            self.handle.join().unwrap();
+            self.hits.load(Ordering::SeqCst)
         }
     }
 
@@ -69,25 +66,26 @@ mod tests {
     impl World {
         fn new(tag: &str, inst: &str, config: &str) -> Self {
             let root = scratch(tag).unwrap();
-            let dir = root.join("team");
+            let (dir, xdg) = (
+                root.join("team"),
+                [root.join("c"), root.join("d"), root.join("s")],
+            );
             fs::create_dir_all(&dir).unwrap();
-            let xdg = [root.join("cfg"), root.join("data"), root.join("state")];
-            let world = Self {
+            let w = Self {
                 _root: root,
                 dir,
                 xdg,
             };
-            fs::write(world.dir.join("installation.ts"), inst).unwrap();
-            world
-                .telar()
+            fs::write(w.dir.join("installation.ts"), inst).unwrap();
+            w.telar()
                 .args(["init", "./installation.ts"])
                 .assert()
                 .code(0);
             let cfg = format!(
                 "import {{ acme as i }} from \"./installation.ts\";\nexport default i.config({{{config}}} as never);\n"
             );
-            fs::write(world.dir.join("telar.config.ts"), cfg).unwrap();
-            world
+            fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
+            w
         }
 
         fn telar(&self) -> Command {
@@ -102,26 +100,38 @@ mod tests {
         }
 
         fn host_refusal(&self) -> Value {
-            let out = self.telar().args(["host", "--once"]).assert().code(1);
-            serde_json::from_slice(&out.get_output().stderr).unwrap()
+            serde_json::from_slice(
+                &self
+                    .telar()
+                    .args(["host", "--once"])
+                    .assert()
+                    .code(1)
+                    .get_output()
+                    .stderr,
+            )
+            .unwrap()
         }
 
         fn last_holder(&self) -> Value {
             let db =
                 rusqlite::Connection::open(self.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
-            let raw: String = db
-                .query_row(
-                    "SELECT payload FROM facts WHERE kind = 'seat-bound' ORDER BY seq DESC LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
+            let q = "SELECT payload FROM facts WHERE kind = 'seat-bound' ORDER BY seq DESC LIMIT 1";
+            let raw: String = db.query_row(q, [], |r| r.get(0)).unwrap();
             serde_json::from_str::<Value>(&raw).unwrap()["holder"].clone()
         }
 
         fn show(&self, args: &[&str]) -> Value {
-            let out = self.telar().arg("show").args(args).assert().code(0);
-            serde_json::from_slice(&out.get_output().stdout).unwrap()
+            serde_json::from_slice(
+                &self
+                    .telar()
+                    .arg("show")
+                    .args(args)
+                    .assert()
+                    .code(0)
+                    .get_output()
+                    .stdout,
+            )
+            .unwrap()
         }
     }
 
