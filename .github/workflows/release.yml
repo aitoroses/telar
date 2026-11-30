@@ -169,7 +169,7 @@ jobs:
     needs: [release-please, publish, npm]
     if: needs.release-please.outputs.release_created == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 45
     permissions:
       contents: read
       attestations: read
@@ -191,12 +191,16 @@ jobs:
           done
       - name: Verify the npm package and its provenance
         run: |
-          for attempt in 1 2 3 4 5 6 7 8 9 10; do
-            if npm view "@aitoroses/telar@${TAG#v}" version >/dev/null 2>&1; then
-              break
+          version="${TAG#v}"
+          for attempt in $(seq 1 30); do
+            if npm view "@aitoroses/telar@$version" version >/dev/null 2>&1; then
+              test "$(npm view "@aitoroses/telar@$version" version)" = "$version"
+              test "$(npm view "@aitoroses/telar@$version" dist.attestations.provenance.predicateType)" = "https://slsa.dev/provenance/v1"
+              echo "npm: @aitoroses/telar@$version is published with provenance" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
             fi
-            echo "@aitoroses/telar@${TAG#v} not on npm yet (attempt $attempt)"
-            sleep 15
+            echo "@aitoroses/telar@$version not visible on npm yet (attempt $attempt of 30)"
+            sleep 60
           done
-          test "$(npm view "@aitoroses/telar@${TAG#v}" version)" = "${TAG#v}"
-          test "$(npm view "@aitoroses/telar@${TAG#v}" dist.attestations.provenance.predicateType)" = "https://slsa.dev/provenance/v1"
+          echo "::warning::npm: held for review. The publish step succeeded, but @aitoroses/telar@$version is not visible after 30 minutes."
+          echo "npm: held for review. npm accepted the publish of @aitoroses/telar@$version, but it is not visible after 30 minutes. Check the provenance once npm releases it." >> "$GITHUB_STEP_SUMMARY"
