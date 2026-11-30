@@ -42,7 +42,7 @@ Default runner when `seating.runner` is omitted. Synchronous: `wake` runs `claud
 
 ## Installation runners and typing chain
 
-Define an installation runner (`<installation>/runner/<name>/<v>`) with `defineRunner` and pass `runners: [...]` and `capabilities: ["process"]` to `defineInstallation` (which fills `runner:wake`, `runner:poll`, `runner:end`), granting binaries under `roster.grants[<installation>].process`. Mistakes fail in the editor first and at `telar check` second, never at `telar host`:
+Define an installation runner (`<installation>/runner/<name>/<v>`) with `defineRunner` and pass `runners: [...]` and `capabilities: ["process"]` to `defineInstallation` (which fills `runner:wake`, `runner:poll`, `runner:end`), granting binaries under `roster.grants[<namespace>].process`, where `<namespace>` is the runner id's first segment (the host sets it from the runner it calls). Mistakes fail in the editor first and at `telar check` second, never at `telar host`:
 
 | Link | Type |
 |---|---|

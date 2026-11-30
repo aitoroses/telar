@@ -8,7 +8,7 @@ function walk(options: unknown, clock: readonly string[]): string[] {
   let last: SourceLast | undefined;
   for (const now of clock) {
     const args = { source: schedule.id, now, options, ...(last ? { last } : {}) };
-    for (const event of schedule.dispatch(args, hostWorldPowers("telar.std")).events) {
+    for (const event of schedule.dispatch(args, hostWorldPowers()).events) {
       keys.push(event.key);
       last = { key: event.key, at: event.at };
     }

@@ -1,7 +1,7 @@
 import { compile, type Installation } from "./compile.js";
 import { QueryError, decodeQueryRows, type Query } from "./query.js";
 import { ObserverError, type AnyObserver } from "./observer.js";
-import { PowerError, hostWorldPowers, idNamespace } from "./powers.js";
+import { PowerError, hostWorldPowers } from "./powers.js";
 import { RunnerError, type AnyRunner, type RunnerPoint } from "./runner.js";
 import { SourceError, type AnySource, type SourcesConfig } from "./source.js";
 import type { TelarScenarioV1 } from "./scenario/types.js";
@@ -254,8 +254,7 @@ function callRunnerPoint(
   point: RunnerPoint,
   args: unknown,
 ): unknown {
-  const runner = resolveRunner(runners, args);
-  return runner.dispatch(point, args, hostWorldPowers(idNamespace(runner.id)));
+  return resolveRunner(runners, args).dispatch(point, args, hostWorldPowers());
 }
 
 function sourceTable(sources: readonly AnySource[]): ReadonlyMap<string, AnySource> {
@@ -465,13 +464,11 @@ export function defineInstallation(
         };
       }
       if (observers.size > 0 && point === "observer:observe") {
-        const observer = resolveObserver(observers, args);
-        const value = observer.dispatch(args, hostWorldPowers(idNamespace(observer.id)));
+        const value = resolveObserver(observers, args).dispatch(args, hostWorldPowers());
         return { type: "answer", id, value };
       }
       if (sources.size > 0 && point === "source:poll") {
-        const source = resolveSource(sources, args);
-        const value = source.dispatch(args, hostWorldPowers(idNamespace(source.id)));
+        const value = resolveSource(sources, args).dispatch(args, hostWorldPowers());
         return { type: "answer", id, value };
       }
       if (

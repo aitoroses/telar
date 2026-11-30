@@ -30,12 +30,8 @@ function isRec(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** The namespace of a piece's id: its powers are granted under `roster.grants[<namespace>]`. */
-export function idNamespace(id: string): string {
-  return id.split("/")[0] ?? id;
-}
-
-export function hostWorldPowers(grantee: string): WorldPowers {
+/** The host grants each call under `roster.grants[<namespace>]` of the piece it is calling. */
+export function hostWorldPowers(): WorldPowers {
   return Object.freeze({
     process(req: WorldProcessRequest): WorldProcessResult {
       const bridge: unknown = Reflect.get(globalThis, "__telar_process");
@@ -46,7 +42,7 @@ export function hostWorldPowers(grantee: string): WorldPowers {
         );
       }
       const rawReply: unknown = Reflect.apply(bridge, undefined, [
-        JSON.stringify({ ...req, grantee }),
+        JSON.stringify(req),
       ]);
       if (typeof rawReply !== "string") {
         throw new PowerError("POWER_ERROR", "host process bridge returned a non-string reply");

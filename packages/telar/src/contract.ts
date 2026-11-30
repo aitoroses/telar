@@ -1,5 +1,5 @@
 import { isValidObserverId, type AnyObserver, type Evidence, type Observed } from "./observer.js";
-import { PowerError, hostWorldPowers, idNamespace, type WorldPowers } from "./powers.js";
+import { PowerError, hostWorldPowers, type WorldPowers } from "./powers.js";
 import {
   isValidRunnerId,
   type RunnerEndInput,
@@ -41,7 +41,7 @@ function poll(
   last: SourceLast | undefined,
 ): SourcePollReply {
   const args = { source: source.id, now, options: fixture.options, ...(last ? { last } : {}) };
-  return source.dispatch(args, fixture.powers ?? hostWorldPowers(idNamespace(source.id)));
+  return source.dispatch(args, fixture.powers ?? hostWorldPowers());
 }
 
 function checkOptions(source: AnySource, fixture: SourceFixture): ContractViolation[] {
@@ -168,7 +168,7 @@ export function checkObserver(
     }
   }
   for (const c of fixture.cases) {
-    const powers = c.powers ?? hostWorldPowers(idNamespace(observer.id));
+    const powers = c.powers ?? hostWorldPowers();
     const call = (): Observed =>
       observer.dispatch(
         { observer: observer.id, check: c.check, args: c.args, params: fixture.params },
@@ -299,7 +299,7 @@ export function checkRunner<Options>(
     if (res.ok || got !== want) add("options", `expected ${want || "<root>"}, got ${got}`);
   }
   const seat = fixture.seat ?? DEFAULT_SEAT;
-  const powers = fixture.powers ?? hostWorldPowers(idNamespace(runner.id));
+  const powers = fixture.powers ?? hostWorldPowers();
   const seen = new Set<string>();
   const woke = runner.wake({ seat, prompt: "first", options: fixture.options }, powers);
   checkRunnerReport("wake", woke, seen, out);

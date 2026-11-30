@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Display;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use telar_core::case::Refusal;
 use telar_core::protocol::{ExactJson, RosterSpec, data_map_to_value, parse_exact_json};
@@ -363,6 +363,7 @@ impl SeatRunner for ClaudeStdRunner<'_> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JsProcessReq {
     executable: String,
     #[serde(default)]
@@ -373,25 +374,33 @@ struct JsProcessReq {
     env: BTreeMap<String, String>,
     #[serde(default)]
     cwd: Option<String>,
-    #[serde(default)]
-    grantee: Option<String>,
 }
 
 struct GrantedJsProcessBridge {
     roster: RosterSpec,
-    installation: String,
     cwd: PathBuf,
+    grantee: Mutex<Option<String>>,
     last_refusal: Mutex<Option<Refusal>>,
 }
 
 impl GrantedJsProcessBridge {
-    fn new(config: &HostConfig, installation: String) -> Self {
+    fn new(config: &HostConfig) -> Self {
         Self {
             roster: config.spec.roster().clone(),
-            installation,
             cwd: config.checkout_dir.clone(),
+            grantee: Mutex::new(None),
             last_refusal: Mutex::new(None),
         }
+    }
+
+    fn call_as(&self, grantee: Option<String>) {
+        if let Ok(mut guard) = self.grantee.lock() {
+            *guard = grantee;
+        }
+    }
+
+    fn current_grantee(&self) -> Option<String> {
+        self.grantee.lock().ok().and_then(|g| g.clone())
     }
 
     fn take_refusal(&self) -> Option<Refusal> {
@@ -419,7 +428,17 @@ impl JsProcessBridge for GrantedJsProcessBridge {
             Ok(c) => c,
             Err(e) => return js_err("RUNNER_ERROR", &e.to_string()),
         };
-        let grantee = req.grantee.unwrap_or_else(|| self.installation.clone());
+        let Some(grantee) = self.current_grantee() else {
+            return self.record(cli_refusal(
+                "GRANT_REFUSED",
+                "a process call outside a runner, source or observer call is not granted",
+                "Call powers.process only from a piece's operation.",
+            ));
+        };
+        let cwd = match contained_cwd(&self.cwd, req.cwd.as_deref()) {
+            Ok(cwd) => cwd,
+            Err(refusal) => return self.record(refusal),
+        };
         let issuer = GrantIssuer::from_roster(&self.roster, &grantee);
         let Ok(grant) = issuer.issue(PowerKind::Process {
             allowed_execs: vec![allowed],
@@ -429,9 +448,6 @@ impl JsProcessBridge for GrantedJsProcessBridge {
         let Ok(power) = ProcessPower::from_grant(grant) else {
             return self.record(grant_refused(&grantee, &req.executable));
         };
-        let cwd = req
-            .cwd
-            .map_or_else(|| self.cwd.clone(), |dir| self.cwd.join(dir));
         let mut cmd = CommandRequest::new(&req.executable, req.args)
             .with_cwd(cwd)
             .with_env(req.env.into_iter().collect());
@@ -445,6 +461,43 @@ impl JsProcessBridge for GrantedJsProcessBridge {
             Err(err) => js_err("RUNNER_ERROR", &err.to_string()),
         }
     }
+}
+
+fn contained_cwd(root: &Path, dir: Option<&str>) -> Result<PathBuf, Refusal> {
+    let Some(dir) = dir else {
+        return Ok(root.to_path_buf());
+    };
+    let refused = || {
+        cli_refusal(
+            "CWD_OUTSIDE_CHECKOUT",
+            format!("cwd {dir:?} leaves the checkout"),
+            "Give cwd as a relative path inside the checkout.",
+        )
+    };
+    let mut out = root.to_path_buf();
+    let mut depth: usize = 0;
+    for part in Path::new(dir).components() {
+        match part {
+            Component::Normal(name) => {
+                out.push(name);
+                depth = depth.saturating_add(1);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth = depth.checked_sub(1).ok_or_else(refused)?;
+                out.pop();
+            }
+            Component::RootDir | Component::Prefix(_) => return Err(refused()),
+        }
+    }
+    Ok(out)
+}
+
+fn piece_namespace(point: &str, args: &Value) -> Option<String> {
+    let (seam, _) = point.split_once(':')?;
+    let id = args.get(seam)?.as_str()?;
+    let (namespace, _) = id.split_once('/')?;
+    Some(namespace.to_owned())
 }
 
 fn js_err(code: &str, message: &str) -> String {
@@ -466,12 +519,7 @@ impl InstallationWorld {
                 "RUNNER_ERROR: no installation module found to fill runner points",
             ));
         };
-        let probe = JsTransport::open(&module, CallDeadline::default_call())
-            .map_err(|e| format!("RUNNER_ERROR: {e}"))?;
-        let ns = DeclaredPlugin::installation_namespace(probe.declaration())
-            .map_err(|e| format!("RUNNER_ERROR: {e}"))?;
-        drop(probe);
-        let bridge = Arc::new(GrantedJsProcessBridge::new(config, ns.as_str().to_owned()));
+        let bridge = Arc::new(GrantedJsProcessBridge::new(config));
         let cloned = Arc::clone(&bridge);
         let bridge_dyn: Arc<dyn JsProcessBridge> = cloned;
         let transport =
@@ -520,16 +568,19 @@ impl InstallationWorld {
         };
         self.call_seq = self.call_seq.saturating_add(1);
         let id = format!("r-{}", self.call_seq);
+        let grantee = piece_namespace(point, &args);
         let frame = StdioFrame::Call {
             id: id.clone(),
             point: point.to_owned(),
             args: Some(args),
             wrap: None,
         };
+        self.bridge.call_as(grantee);
         let reply = self
             .transport
-            .exchange(&frame, CallDeadline::default_call())
-            .map_err(|e| format!("{code}: {point}: {e}"))?;
+            .exchange(&frame, CallDeadline::default_call());
+        self.bridge.call_as(None);
+        let reply = reply.map_err(|e| format!("{code}: {point}: {e}"))?;
         if let Some(refusal) = self.bridge.take_refusal() {
             return Err(render_refusal(&refusal));
         }
