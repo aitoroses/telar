@@ -13,6 +13,8 @@ use tsrs_compiler::{
 use tsrs_core::tspath::{ComparePathsOptions, Path as TsPath};
 use tsrs_vfs::{bundled, vfstest};
 
+pub(super) const TSRS_VERSION: &str = "7.1.0-beta.tsrs6";
+
 pub(super) const TS_CONFIG: &str = r#"{
   "compilerOptions": {
     "strict": true,
@@ -88,4 +90,18 @@ pub(super) fn strip_types(path: &str, text: &str) -> Result<String, String> {
         return Err(format!("{path}: {error}"));
     }
     Ok(Codegen::new().build(&parsed.program).code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TSRS_VERSION;
+
+    #[test]
+    fn tsrs_version_matches_the_workspace_pin() {
+        let manifest = include_str!("../../../../../Cargo.toml");
+        for krate in ["tsrs_compiler", "tsrs_core", "tsrs_vfs"] {
+            let pin = format!("{krate} = \"={TSRS_VERSION}\"");
+            assert!(manifest.contains(&pin), "Cargo.toml lacks {pin}");
+        }
+    }
 }

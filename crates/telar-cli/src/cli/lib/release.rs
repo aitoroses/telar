@@ -87,32 +87,33 @@ impl<'a> GitHubRelease<'a> {
     }
 
     fn cache_path(&self, asset: &str) -> Result<(FilesPower, String), String> {
-        let cache = env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute());
-        let cache = match cache {
-            Some(path) => path,
-            None => env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|home| home.join(".cache"))
-                .ok_or_else(|| String::from("set XDG_CACHE_HOME or HOME to an absolute path"))?,
-        };
-        let cache = cache
-            .to_str()
-            .ok_or_else(|| String::from("non-UTF-8 cache path"))?;
-        let (files, root) = grant_for_path(cache)?;
-        let root = Path::new(&root)
-            .join("telar")
-            .join("releases")
-            .join(sha256_hex(self.source));
-        let relative = root
-            .join(asset)
-            .to_str()
-            .ok_or_else(|| String::from("non-UTF-8 cache path"))?
-            .to_owned();
-        Ok((files, relative))
+        telar_cache(&["releases", &sha256_hex(self.source), asset])
     }
+}
+
+pub(super) fn telar_cache(parts: &[&str]) -> Result<(FilesPower, String), String> {
+    let cache = env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    let cache = match cache {
+        Some(path) => path,
+        None => env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .map(|home| home.join(".cache"))
+            .ok_or_else(|| String::from("set XDG_CACHE_HOME or HOME to an absolute path"))?,
+    };
+    let cache = cache
+        .to_str()
+        .ok_or_else(|| String::from("non-UTF-8 cache path"))?;
+    let (files, root) = grant_for_path(cache)?;
+    let relative = parts
+        .iter()
+        .fold(Path::new(&root).join("telar"), |path, part| path.join(part))
+        .to_str()
+        .ok_or_else(|| String::from("non-UTF-8 cache path"))?
+        .to_owned();
+    Ok((files, relative))
 }
 
 fn valid_segment(segment: &str) -> bool {

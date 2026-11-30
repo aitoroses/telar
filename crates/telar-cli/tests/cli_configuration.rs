@@ -285,6 +285,46 @@ export default cfg;
     }
 
     #[test]
+    fn host_refuses_a_config_that_check_refuses_with_the_same_refusal() {
+        let dir = scratch("host-admits-like-check").unwrap();
+        let outside = scratch("host-admits-cache").unwrap();
+        let cache = outside.join("missing").join("cache");
+        fs::write(dir.join("installation.ts"), EMBED_INSTALL_TS).unwrap();
+        let run = |args: &[&str]| {
+            let mut cmd = telar(&dir);
+            cmd.env("XDG_CACHE_HOME", &cache);
+            for (key, sub) in [
+                ("XDG_CONFIG_HOME", "config"),
+                ("XDG_DATA_HOME", "data"),
+                ("XDG_STATE_HOME", "state"),
+            ] {
+                cmd.env(key, dir.join(sub));
+            }
+            cmd.args(args).output().unwrap()
+        };
+        assert!(!cache.exists());
+        assert!(run(&["init", "./installation.ts"]).status.success());
+        let checked = run(&["check"]);
+        assert!(checked.status.success(), "{checked:?}");
+        assert!(run(&["check"]).status.success());
+        assert!(run(&["host", "--once"]).status.success());
+
+        fs::write(
+            dir.join("telar.config.ts"),
+            "import { demo as installation } from \"./installation.ts\";\n\nexport default installation.config({ name: \"demo\", areas: [] });\n",
+        )
+        .unwrap();
+        let check = run(&["check"]);
+        let host = run(&["host", "--once"]);
+        assert_eq!(check.status.code(), Some(1));
+        assert_eq!(host.status.code(), Some(1));
+        assert_eq!(host.stdout, b"");
+        let refusal = String::from_utf8(host.stderr).unwrap();
+        assert!(refusal.contains("TS2353"), "{refusal}");
+        assert_eq!(refusal, String::from_utf8(check.stderr).unwrap());
+    }
+
+    #[test]
     fn init_writes_a_config_that_checks_for_hyphenated_names() {
         for name in ["acme-desk", "telar-guild-config"] {
             let dir = scratch(&format!("init-{name}")).unwrap();

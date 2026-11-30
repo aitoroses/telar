@@ -123,6 +123,8 @@ export const installation = { config: (c) => c };
 export { installation as "acme" };
 
 export function call(req) {
+  if (req.point === "install:admit") return { type: "answer", id: req.id, value: [] };
+  if (req.point === "install:spec") return { type: "answer", id: req.id, value: req.args.config.spec };
   return { type: "answer", id: req.id, value: { ok: true } };
 }
 
@@ -499,6 +501,8 @@ export const installation = { config: (c) => c };
 export { installation as "ack-app" };
 
 export function call(req) {
+  if (req.point === "install:admit") return { type: "answer", id: req.id, value: [] };
+  if (req.point === "install:spec") return { type: "answer", id: req.id, value: req.args.config.spec };
   return { type: "answer", id: req.id, value: { ok: true } };
 }
 
@@ -676,6 +680,8 @@ export const installation = { config: (c) => c };
 export { installation as "gated" };
 
 export function call(req) {
+  if (req.point === "install:admit") return { type: "answer", id: req.id, value: [] };
+  if (req.point === "install:spec") return { type: "answer", id: req.id, value: req.args.config.spec };
   if (req.point === "hook:gated.send") {
     if (req.args && req.args.rendered === "blocked") {
       return { type: "answer", id: req.id, value: { allow: false, reason: "blocked by hook" } };
@@ -976,6 +982,8 @@ export const installation = { config: (c) => c };
 export { installation as "wait" };
 
 export function call(req) {
+  if (req.point === "install:admit") return { type: "answer", id: req.id, value: [] };
+  if (req.point === "install:spec") return { type: "answer", id: req.id, value: req.args.config.spec };
   return { type: "error", id: req.id, code: "UNKNOWN_POINT", message: "none" };
 }
 
@@ -1201,6 +1209,8 @@ export const installation = { config: (c) => c };
 export { installation as "closewait" };
 
 export function call(req) {
+  if (req.point === "install:admit") return { type: "answer", id: req.id, value: [] };
+  if (req.point === "install:spec") return { type: "answer", id: req.id, value: req.args.config.spec };
   return { type: "error", id: req.id, code: "UNKNOWN_POINT", message: "none" };
 }
 
