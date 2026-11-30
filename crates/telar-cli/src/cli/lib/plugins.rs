@@ -1,10 +1,18 @@
-use super::installation::load_installation;
+use super::installation::{load_installation, load_installation_in};
 use core::mem;
 use std::collections::BTreeMap;
+use std::path::Path;
 use telar_core::protocol::Namespace;
 use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
 use telar_powers::process::ProcessPower;
 use telar_scenario::plugin::PluginSet;
+
+#[derive(Clone, Copy)]
+pub(super) enum InstallationSource<'a> {
+    Cwd,
+    Dir(&'a Path),
+    None,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PluginSpec {
@@ -76,12 +84,24 @@ impl PluginArgParser {
 }
 
 pub(super) fn load_plugins(specs: &[PluginSpec]) -> Result<Option<PluginSet>, String> {
+    load_plugins_from(specs, InstallationSource::Cwd)
+}
+
+pub(super) fn load_plugins_from(
+    specs: &[PluginSpec],
+    source: InstallationSource<'_>,
+) -> Result<Option<PluginSet>, String> {
     let mut plugins = if specs.is_empty() {
         PluginSet::empty()
     } else {
         stdio_plugins(specs)?
     };
-    if let Some((namespace, factory)) = load_installation()? {
+    let loaded = match source {
+        InstallationSource::Cwd => load_installation()?,
+        InstallationSource::Dir(dir) => load_installation_in(dir)?,
+        InstallationSource::None => None,
+    };
+    if let Some((namespace, factory)) = loaded {
         if plugins.contains_namespace(&namespace) {
             return Err(format!(
                 "INSTALLATION_NAMESPACE: {namespace} is also configured by --plugin"

@@ -1,4 +1,5 @@
 use super::grant_for_path;
+use super::home::files_for_dir;
 use super::js_transport::{JsFactory, JsTransport};
 use super::lock_schema::validate_lock_document;
 use oxc::allocator::Allocator;
@@ -8,6 +9,8 @@ use oxc::span::SourceType;
 use oxc::str::JSStr;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::env;
+use std::path::Path;
 use std::sync::Arc;
 use telar_core::protocol::{Namespace, Sha256Hex, sha256_bytes_hex};
 use telar_js::plugin::{JsError, VerifiedModule};
@@ -41,15 +44,25 @@ struct LockedImport {
 type InstallationPlugin = (Namespace, Arc<JsFactory>);
 
 pub(super) fn load_installation() -> Result<Option<InstallationPlugin>, String> {
-    let (files, config_path) = grant_for_path(CONFIG)?;
-    let config = match files.read_to_string(&config_path) {
+    let cwd =
+        env::current_dir().map_err(|err| format!("failed to resolve working directory: {err}"))?;
+    load_installation_in(&cwd)
+}
+
+pub(super) fn load_installation_in(dir: &Path) -> Result<Option<InstallationPlugin>, String> {
+    let files = files_for_dir(dir)?;
+    let config = match files.read_to_string(CONFIG) {
         Ok(config) => config,
         Err(FilesError::NotFound { .. }) => return Ok(None),
         Err(err) => return Err(format!("INVALID_CONFIG: {CONFIG}: {err}")),
     };
     let source =
         installation_source(&config).map_err(|err| format!("INVALID_CONFIG: {CONFIG}: {err}"))?;
-    let (module_files, module_path) = grant_for_path(&source)?;
+    let module_abs = dir.join(&source);
+    let module_str = module_abs
+        .to_str()
+        .ok_or_else(|| format!("INSTALLATION_NOT_FOUND: {source}: non-UTF-8 path"))?;
+    let (module_files, module_path) = grant_for_path(module_str)?;
     let bytes = module_files
         .read_bytes(&module_path)
         .map_err(|err| format!("INSTALLATION_NOT_FOUND: {source}: {err}"))?;

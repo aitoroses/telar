@@ -636,4 +636,194 @@ export default {{
             .code(0);
         assert_eq!(seat_json(&world, &["show"])["debts"], json!([]));
     }
+
+    const GATED_INSTALL_JS: &str = r#"export const declare = {
+  type: "declare",
+  v: 1,
+  name: "gated",
+  capabilities: [],
+  opens: [],
+  fills: ["hook:gated.send"],
+  wraps: [],
+};
+
+export function call(req) {
+  if (req.point === "hook:gated.send") {
+    if (req.args && req.args.rendered === "blocked") {
+      return { type: "answer", id: req.id, value: { allow: false, reason: "blocked by hook" } };
+    }
+    return { type: "answer", id: req.id, value: { allow: true } };
+  }
+  return { type: "error", id: req.id, code: "UNKNOWN_POINT", message: String(req.point) };
+}
+
+export const gatedSpec = {
+  format: "telar.spec/1",
+  name: "gated-acceptance",
+  governedBy: "ops",
+  schemas: {
+    empty: { kind: "struct", fields: {} },
+    note: { kind: "struct", fields: { text: { schema: { kind: "string", nonEmpty: true } } } },
+  },
+  classes: { ops: { authorizedRoles: ["worker"], requires: [], admitsImpossible: false } },
+  roles: { worker: { view: "all" } },
+  checks: {},
+  actions: {},
+  messages: {
+    notice: {
+      payload: "note",
+      template: "{{text}}",
+      ack: { kind: "read", within: 60000, onMiss: [{ kind: "redeliver" }] },
+    },
+  },
+  hooks: { send: "gated.send" },
+  root: "work",
+  protocols: {
+    work: {
+      states: ["open", "asked", "done"],
+      start: "open",
+      final: ["done"],
+      data: "note",
+      children: [],
+      steps: [
+        {
+          name: "notify",
+          from: "open",
+          to: "asked",
+          needs: [],
+          then: [{ kind: "emit-message", messageKind: "notice", toRole: "worker", payloadMap: { text: { $field: "text" } } }],
+        },
+        {
+          name: "finish",
+          from: "asked",
+          to: "done",
+          needs: [{ kind: "answer", roles: ["worker"], shape: "empty" }],
+          then: [],
+        },
+      ],
+    },
+  },
+  roster: { seating: {}, caps: {}, grants: {} },
+};
+"#;
+
+    #[derive(Clone, Copy)]
+    enum HookFill {
+        Present,
+        Missing,
+    }
+
+    fn write_gated_setup(world: &FakeWorld, bb_bin: &Path, text: &str, hook: HookFill) {
+        let js = match hook {
+            HookFill::Present => GATED_INSTALL_JS.to_owned(),
+            HookFill::Missing => {
+                GATED_INSTALL_JS.replace(r#"fills: ["hook:gated.send"]"#, "fills: []")
+            }
+        };
+        fs::write(world.config_dir.join("installation.js"), js).unwrap();
+        let cfg = format!(
+            r#"import {{ gatedSpec }} from "./installation.js";
+
+export default {{
+  name: "gated",
+  spec: gatedSpec,
+  initialCases: [
+    {{ kind: "open", protocol: "work", data: {{ text: {:?} }} }},
+  ],
+  seating: {{
+    runner: "bb",
+    bbBin: {:?},
+    roles: {{ worker: {{ binding: "case" }} }},
+  }},
+}};
+"#,
+            text,
+            bb_bin.to_str().unwrap()
+        );
+        fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    #[test]
+    fn host_once_wires_send_gate_from_empty_home_for_installation_with_send_hook() {
+        let missing = FakeWorld::new("host-send-gate-missing");
+        let missing_bb = write_fake_bb(&missing);
+        write_gated_setup(&missing, &missing_bb, "approved", HookFill::Missing);
+        let err = missing
+            .telar()
+            .args(["host", "--once"])
+            .assert()
+            .code(1)
+            .get_output()
+            .stderr
+            .clone();
+        assert!(String::from_utf8(err).unwrap().contains("PLUGIN_REQUIRED"));
+        assert!(!missing.xdg_data.join("telar/gated/trail.sqlite").exists());
+
+        let world = FakeWorld::new("host-send-gate-empty-home");
+        let bb_bin = write_fake_bb(&world);
+        write_gated_setup(&world, &bb_bin, "blocked", HookFill::Present);
+        let view = world.host_once();
+        assert_eq!(view["view"], json!("host"));
+        assert_eq!(view["unseatedDebts"], json!([]));
+        assert!(world.config_dir.join("telar.lock").exists());
+        assert!(world.xdg_data.join("telar/gated/trail.sqlite").exists());
+        assert_eq!(view["unreadSeats"], json!([]));
+    }
+
+    #[test]
+    fn seat_commands_load_installation_from_host_json_config_dir_not_cwd() {
+        let world = FakeWorld::new("host-seat-config-dir");
+        let bb_bin = write_fake_bb(&world);
+        write_gated_setup(&world, &bb_bin, "approved", HookFill::Present);
+        let view = world.host_once();
+        assert_eq!(view["unseatedDebts"], json!([]));
+
+        let unrelated = world.root.join("unrelated-repo");
+        fs::create_dir_all(&unrelated).unwrap();
+        fs::write(
+            unrelated.join("telar.config.ts"),
+            "import { broken } from \"./does-not-exist.js\";\nexport default broken;\n",
+        )
+        .unwrap();
+
+        let show_out = world
+            .seat_cmd("gated/s-000001", &unrelated)
+            .arg("show")
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        let shown = parse_and_validate_show(&show_out);
+        assert_eq!(shown["view"], json!("seat"));
+        assert_eq!(shown["messages"][0]["delivery"], json!("delivered"));
+        assert_eq!(shown["messages"][0]["read"], json!(false));
+        let msg_id = shown["messages"][0]["message"].as_str().unwrap().to_owned();
+
+        world
+            .seat_cmd("gated/s-000001", &unrelated)
+            .args(["read", &msg_id])
+            .assert()
+            .code(0);
+
+        let empty_file = world.root.join("empty.json");
+        fs::write(&empty_file, "{}\n").unwrap();
+        world
+            .seat_cmd("gated/s-000001", &unrelated)
+            .args(["answer", "c-000001", empty_file.to_str().unwrap()])
+            .assert()
+            .code(0);
+
+        let after_out = world
+            .seat_cmd("gated/s-000001", &unrelated)
+            .arg("show")
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        let after = parse_and_validate_show(&after_out);
+        assert_eq!(after["debts"], json!([]));
+        assert_eq!(after["messages"][0]["read"], json!(true));
+    }
 }
