@@ -255,7 +255,7 @@ const UNGRANTED_POWERS: WorldPowers = {
   network: (req) => {
     throw new PowerError("GRANT_REFUSED", `network ${req.url} is not granted`);
   },
-  read: { case: refuseRead, lineage: refuseRead, seats: refuseRead },
+  read: { case: refuseRead, lineage: refuseRead, seats: refuseRead, query: refuseRead },
 };
 
 const isRec = (v: unknown): v is Readonly<Record<string, unknown>> =>
@@ -304,7 +304,9 @@ function checkRunnerReport(
     out.push({ rule: "holder", message: `${rule} holder must be an object` });
   else if (r.holder !== undefined) {
     for (const [k, v] of Object.entries(r.holder)) {
-      if (!k || typeof v !== "string" || !v)
+      if (k === "ref")
+        out.push({ rule: "holder", message: `${rule} holder.ref is reserved for telar` });
+      else if (!k || typeof v !== "string" || !v)
         out.push({ rule: "holder", message: `${rule} holder[${JSON.stringify(k)}] empty` });
     }
   }

@@ -410,15 +410,23 @@ interface CheckEventBase {
   readonly ok: boolean;
 }
 
-export type WorldEventInput =
+export type WorldEventInput<Src extends string = string> =
   | (CheckEventBase & { readonly hint?: string | undefined; readonly evidence?: undefined })
   | (CheckEventBase & { readonly evidence: Evidence; readonly hint?: undefined })
   | {
+      /** Polls one `config.sources` instance at the scenario clock (ADR 0047 decision 8). */
       readonly kind: "source";
-      readonly source: string;
-      readonly name: string;
-      readonly payload: Rec;
+      readonly instance: Src;
     };
+
+/** The instance names of an inline config's `sources`; any name when the config is a path or set later. */
+export type SourceNames<Cfg> = Cfg extends string
+  ? string
+  : Cfg extends { readonly sources: infer X }
+    ? keyof X & string
+    : Cfg extends object
+      ? never
+      : string;
 
 export interface AnswerInput<
   C extends StrRec = StrRec,
@@ -541,9 +549,10 @@ export interface ScenarioBuilder<
   C extends StrRec = EmptyBindings,
   S extends StrRec = EmptyBindings,
   M extends StrRec = EmptyBindings,
+  Src extends string = string,
 > {
-  world(world: WorldConfig): ScenarioBuilder<C, S, M>;
-  config(config: ConfigInput): ScenarioBuilder<C, S, M>;
+  world(world: WorldConfig): ScenarioBuilder<C, S, M, Src>;
+  config<const Cfg extends ConfigInput>(config: Cfg): ScenarioBuilder<C, S, M, SourceNames<Cfg>>;
 
   open<
     const A extends string,
@@ -553,7 +562,7 @@ export interface ScenarioBuilder<
     alias: LiteralAlias<A, AllAliases<C, S, M>>,
     input: OpenInput<C, P>,
     options?: StepOptions<AC<C, A, P>, S, M, E>,
-  ): ScenarioBuilder<AC<C, A, P>, S, M>;
+  ): ScenarioBuilder<AC<C, A, P>, S, M, Src>;
   open<
     const A extends string,
     const P extends string,
@@ -567,12 +576,12 @@ export interface ScenarioBuilder<
     alias: LiteralAlias<A, AllAliases<C, S, M>>,
     input: OpenInput<C, P>,
     options: BindStepOptions<AC<C, A, P>, S, M, B, E>,
-  ): ScenarioBuilder<BC<AC<C, A, P>, B>, BS<S, B>, BM<M, B>>;
+  ): ScenarioBuilder<BC<AC<C, A, P>, B>, BS<S, B>, BM<M, B>, Src>;
 
   openUnbound<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
     input: OpenInput<C>,
     options?: StepOptions<C, S, M, E>,
-  ): ScenarioBuilder<C, S, M>;
+  ): ScenarioBuilder<C, S, M, Src>;
 
   bindSeat<
     const A extends string,
@@ -582,27 +591,27 @@ export interface ScenarioBuilder<
     alias: LiteralAlias<A, AllAliases<C, S, M>>,
     input: BindSeatInput<C, R>,
     options?: StepOptions<C, AS<S, A, R>, M, E>,
-  ): ScenarioBuilder<C, AS<S, A, R>, M>;
+  ): ScenarioBuilder<C, AS<S, A, R>, M, Src>;
 
   closeSeat<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
     seat: keyof S & string,
     options?: StepOptions<C, S, M, E>,
-  ): ScenarioBuilder<C, S, M>;
+  ): ScenarioBuilder<C, S, M, Src>;
 
   runnerReport<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
     input: RunnerReportInput<S>,
     options?: StepOptions<C, S, M, E>,
-  ): ScenarioBuilder<C, S, M>;
+  ): ScenarioBuilder<C, S, M, Src>;
 
   roleAvailability<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
     input: RoleAvailabilityInput,
     options?: StepOptions<C, S, M, E>,
-  ): ScenarioBuilder<C, S, M>;
+  ): ScenarioBuilder<C, S, M, Src>;
 
   answer<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
     input: AnswerInput<C, S, M>,
     options?: StepOptions<C, S, M, E>,
-  ): ScenarioBuilder<C, S, M>;
+  ): ScenarioBuilder<C, S, M, Src>;
   answer<
     const B extends StepBindMap<C>,
     const E extends StepExpect<BC<C, B>, BS<S, B>, BM<M, B>> = StepExpect<
@@ -613,12 +622,12 @@ export interface ScenarioBuilder<
   >(
     input: AnswerInput<C, S, M>,
     options: BindStepOptions<C, S, M, B, E>,
-  ): ScenarioBuilder<BC<C, B>, BS<S, B>, BM<M, B>>;
+  ): ScenarioBuilder<BC<C, B>, BS<S, B>, BM<M, B>, Src>;
 
   message<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
     input: MessageInput<C, S>,
     options?: StepOptions<C, S, M, E>,
-  ): ScenarioBuilder<C, S, M>;
+  ): ScenarioBuilder<C, S, M, Src>;
   message<
     const B extends StepBindMap<C>,
     const E extends StepExpect<BC<C, B>, BS<S, B>, BM<M, B>> = StepExpect<
@@ -629,12 +638,12 @@ export interface ScenarioBuilder<
   >(
     input: MessageInput<C, S>,
     options: BindStepOptions<C, S, M, B, E>,
-  ): ScenarioBuilder<BC<C, B>, BS<S, B>, BM<M, B>>;
+  ): ScenarioBuilder<BC<C, B>, BS<S, B>, BM<M, B>, Src>;
 
   read<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
     input: ReadInput<S, M>,
     options?: StepOptions<C, S, M, E>,
-  ): ScenarioBuilder<C, S, M>;
+  ): ScenarioBuilder<C, S, M, Src>;
   read<
     const B extends StepBindMap<C>,
     const E extends StepExpect<BC<C, B>, BS<S, B>, BM<M, B>> = StepExpect<
@@ -645,12 +654,12 @@ export interface ScenarioBuilder<
   >(
     input: ReadInput<S, M>,
     options: BindStepOptions<C, S, M, B, E>,
-  ): ScenarioBuilder<BC<C, B>, BS<S, B>, BM<M, B>>;
+  ): ScenarioBuilder<BC<C, B>, BS<S, B>, BM<M, B>, Src>;
 
   worldEvent<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
-    event: WorldEventInput,
+    event: WorldEventInput<Src>,
     options?: StepOptions<C, S, M, E>,
-  ): ScenarioBuilder<C, S, M>;
+  ): ScenarioBuilder<C, S, M, Src>;
   worldEvent<
     const B extends StepBindMap<C>,
     const E extends StepExpect<BC<C, B>, BS<S, B>, BM<M, B>> = StepExpect<
@@ -659,14 +668,14 @@ export interface ScenarioBuilder<
       BM<M, B>
     >,
   >(
-    event: WorldEventInput,
+    event: WorldEventInput<Src>,
     options: BindStepOptions<C, S, M, B, E>,
-  ): ScenarioBuilder<BC<C, B>, BS<S, B>, BM<M, B>>;
+  ): ScenarioBuilder<BC<C, B>, BS<S, B>, BM<M, B>, Src>;
 
   clock<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
     input: ClockInput,
     options?: StepOptions<C, S, M, E>,
-  ): ScenarioBuilder<C, S, M>;
+  ): ScenarioBuilder<C, S, M, Src>;
   clock<
     const B extends StepBindMap<C>,
     const E extends StepExpect<BC<C, B>, BS<S, B>, BM<M, B>> = StepExpect<
@@ -677,22 +686,22 @@ export interface ScenarioBuilder<
   >(
     input: ClockInput,
     options: BindStepOptions<C, S, M, B, E>,
-  ): ScenarioBuilder<BC<C, B>, BS<S, B>, BM<M, B>>;
+  ): ScenarioBuilder<BC<C, B>, BS<S, B>, BM<M, B>, Src>;
 
   cancel<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
     input: CancelInput<C>,
     options?: StepOptions<C, S, M, E>,
-  ): ScenarioBuilder<C, S, M>;
+  ): ScenarioBuilder<C, S, M, Src>;
 
   adopt<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
     input: AdoptInput,
     options?: StepOptions<C, S, M, E>,
-  ): ScenarioBuilder<C, S, M>;
+  ): ScenarioBuilder<C, S, M, Src>;
 
   extension<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
     input: NamespacedInput,
     options?: StepOptions<C, S, M, E>,
-  ): ScenarioBuilder<C, S, M>;
+  ): ScenarioBuilder<C, S, M, Src>;
   extension<
     const B extends StepBindMap<C>,
     const E extends StepExpect<BC<C, B>, BS<S, B>, BM<M, B>> = StepExpect<
@@ -703,7 +712,7 @@ export interface ScenarioBuilder<
   >(
     input: NamespacedInput,
     options: BindStepOptions<C, S, M, B, E>,
-  ): ScenarioBuilder<BC<C, B>, BS<S, B>, BM<M, B>>;
+  ): ScenarioBuilder<BC<C, B>, BS<S, B>, BM<M, B>, Src>;
 
   withScope<
     const CM extends Readonly<Record<string, keyof C & string>>,
@@ -716,9 +725,9 @@ export interface ScenarioBuilder<
     prefix: string,
     map: { readonly cases: CM; readonly seats: SM; readonly messages?: MM },
     fn: (
-      sub: ScenarioBuilder<ScopeAliasMap<C, CM>, ScopeAliasMap<S, SM>, ScopeAliasMap<M, MM>>,
-    ) => ScenarioBuilder<NC, NS, NM>,
-  ): ScenarioBuilder<C, S, M>;
+      sub: ScenarioBuilder<ScopeAliasMap<C, CM>, ScopeAliasMap<S, SM>, ScopeAliasMap<M, MM>, Src>,
+    ) => ScenarioBuilder<NC, NS, NM, Src>,
+  ): ScenarioBuilder<C, S, M, Src>;
 
   build(): TelarScenarioV1;
 }

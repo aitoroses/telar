@@ -103,8 +103,8 @@ telar init ./installation.ts
 This writes three files:
 
 - `telar.config.ts` — your team's configuration importing the installation;
-- `telar.lock` — the sha256 lock of each imported module;
-- `tsconfig.json` — editor type paths pointing at `telar/spec`, `telar/std` and `telar/scenario` in `.telar/types/`, which init writes beside it and every `telar check` rewrites from the binary. Every path is relative, so the team commits both.
+- `telar.lock` — the sha256 lock of each imported installation ([The lock](docs/reference/lock.md));
+- `tsconfig.json` — editor type paths pointing at `telar/spec`, `telar/std` and `telar/scenario` in `.telar/types/`, which init writes beside it and every `telar update` rewrites from the binary. Every path is relative, so the team commits both.
 
 ### 3. Configure your team
 
@@ -124,7 +124,7 @@ export default installation.config({ name: "my-team" });
 telar check
 ```
 
-`telar check` locks your imports, checks types with `tsrs`, admits the compiled spec, runs the installation's scenario pack on a fake world, and replays the trail:
+`telar check` verifies `telar.lock`, checks types with `tsrs`, admits the compiled spec, runs the installation's scenario pack on a fake world, and replays the trail. It never writes the lock: after you change an installation import, `telar update` pins it again and prints each old and new hash:
 
 ```text
 CHECKED my-team (1 scenarios, replay ok, cases <sha256>)
@@ -137,17 +137,17 @@ CHECKED my-team (1 scenarios, replay ok, cases <sha256>)
 telar host --once
 ```
 
-On the first run, `telar host` creates the installation's home under XDG (`config`, `data/trail.sqlite`, `state`), runs one pass, and prints the `telar.show/1` host view:
+On the first run, `telar host` creates the installation's home under XDG (`config`, `data/trail.sqlite`, `state`) and runs one pass. It holds `host.lock` in the state directory while it runs, so a second host on the same installation is refused with `HOST_RUNNING`.
 
-```json
-{"awaitedChecks":[],"endedSeats":[],"format":"telar.show/1","nextDeadline":null,"openReceipts":[],"seats":[],"stuckSeats":[],"unreadSeats":[],"unseatedDebts":[],"view":"host"}
-```
-
-To read the host view again without running a pass:
+Read the host view, read-only on the trail:
 
 <!-- telar-walk:run -->
 ```sh
-telar show
+telar status
+```
+
+```json
+{"awaitedChecks":[],"endedSeats":[],"format":"telar.show/1","nextDeadline":null,"openReceipts":[],"seats":[],"stuckSeats":[],"unreadSeats":[],"unseatedDebts":[],"view":"host"}
 ```
 
 Set `TELAR_SEAT=<name>/<seat>` to view a seat's debts, cases and messages with `telar show`, read messages with `telar read <message>`, and submit answers with `telar answer <case> [file]`.
@@ -164,19 +164,24 @@ telar host
 
 ## Commands
 
-Every verb reads its context from `telar.config.ts`, the installation's home, and `TELAR_SEAT` ([ADR 0043](docs/adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md)):
+Every verb runs from any directory. It finds its instance from `TELAR_SEAT`, then `telar.config.ts` found by walking up from the working directory, then the instance chosen with `telar use` ([ADR 0043](docs/adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md), [ADR 0051](docs/adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)):
 
 | Who | Command | Purpose |
 |---|---|---|
 | Team | `telar init <installation>` | Writes starting `telar.config.ts`, `telar.lock` and `tsconfig.json` |
-| Team, CI | `telar check` | Locks imports, checks types, admits the spec, runs scenarios and replays |
+| Anyone | `telar use <instance>` | Makes an instance the active one, for commands run outside its configuration directory |
+| Anyone | `telar context` | Prints the instance and seat a command resolves to here, and by which rule |
+| Team | `telar update` | Pins the installation imports again in `telar.lock` and refreshes their editor types |
+| Team, CI | `telar check` | Verifies the lock, checks types, admits the spec, runs scenarios and replays. It never writes the lock |
 | Author, CI | `telar build <module.mjs> <types.d.mts> [--out <dir>]` | Packs the installation's module and types into `<name>.telar.json` (`telar.bundle/1`, canonical JSON). It checks that the module loads and exports the installation under its declared name, that both import only `telar/spec`, `telar/std` and `telar/scenario`, and that the types type-check. `telar-module` from the npm package `telar` makes the module |
 | Author, CI | `telar test` | Runs every scenario the installation's `test` returns, concurrently, and checks each trail proof's SQL rows against the trail. A test with `failsWith` must fail, and its failure must contain that text: it prints `HELD`, and it fails the run if it passes or fails another way |
 | Author, debug | `telar explore --depth <n>` | Explores every world the installation's scenarios reach and prints one `telar.explore.v1` report per scenario |
-| Operator | `telar host [--once]` | Creates the installation home and runs the host loop (or one pass) |
+| Operator | `telar host [--once]` | Creates the installation home and runs the host loop (or one pass) under `host.lock` |
 | Operator | `telar adopt` | Adopts the current locked spec version onto an existing trail |
 | Operator, seat | `telar replay` | Replays the installation's trail from its home |
-| Seat, operator | `telar show [<query> [args]]` | Shows a seat's view (`TELAR_SEAT`), the host view, or runs a query the installation lists (std ships `cases` and `case-story <id>`) |
+| Operator | `telar status` | Shows the host view, read-only on the trail |
+| Operator | `telar query <name> [args]` | Runs a query the installation lists (std ships `cases` and `case-story <id>`) read-only on the trail, as the seat's view under `TELAR_SEAT` |
+| Seat | `telar show` | Shows the seat's debts, cases and messages |
 | Seat | `telar read <message>` | Prints a message and records the read |
 | Seat | `telar answer <case> [file]` | Prints a draft (no file) or checks and submits an answer (`--dry-run` checks only) |
 
@@ -184,6 +189,7 @@ Every verb reads its context from `telar.config.ts`, the installation's home, an
 
 - [GLOSSARY.md](GLOSSARY.md) defines core concepts and vocabulary.
 - [docs/what-you-can-build.md](docs/what-you-can-build.md) explains patterns built on the three needs.
+- [docs/reference/lock.md](docs/reference/lock.md) describes `telar.lock/1`, what it pins, and which verb writes it.
 - [docs/reference/runners.md](docs/reference/runners.md) describes the runner shape, `telar.std/runner/claude-code/1`, typing chain, and refusals.
 - [docs/reference/observers.md](docs/reference/observers.md) describes standard observers, evidence shape, and readings vocabulary.
 - [docs/reference/actions.md](docs/reference/actions.md) describes `defineAction`, admission, grants, and the std actions.

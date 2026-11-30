@@ -844,13 +844,14 @@ mod tests {
         ("f-12", "seat-bound", None, r#"{"seat_id":"s-z"}"#),
     ];
 
-    fn view_ids(store: &SqliteTrailStore, seat: Option<&str>) -> Vec<String> {
+    fn view_ids(store: &SqliteTrailStore, seat: Option<&str>, upto: u64) -> Vec<String> {
         let cases: BTreeSet<String> = ["c1", "c3"].map(String::from).into();
         let seats: BTreeSet<String> = ["s-a"].map(String::from).into();
         let filter = ViewFilter {
             cases: &cases,
             seats: &seats,
             seat,
+            upto,
         };
         let view = store.view(&filter).unwrap();
         view.handle()
@@ -886,11 +887,13 @@ mod tests {
             .unwrap();
         }
         assert_eq!(
-            view_ids(&store, Some("s-a")),
+            view_ids(&store, Some("s-a"), 12),
             ["f-1", "f-2", "f-3", "f-7", "f-9", "f-11"]
         );
+        assert_eq!(view_ids(&store, Some("s-a"), 2), ["f-1"]);
+        assert_eq!(view_ids(&store, None, 4), ["f-1", "f-2", "f-3", "f-4"]);
         assert_eq!(
-            view_ids(&store, None),
+            view_ids(&store, None, 12),
             [
                 "f-1", "f-2", "f-3", "f-4", "f-5", "f-6", "f-7", "f-9", "f-11"
             ]
@@ -902,6 +905,7 @@ mod tests {
                 cases: &cases,
                 seats: &none,
                 seat: None,
+                upto: 12,
             })
             .unwrap();
         assert_eq!(fact_row(&view, "f-1"), fact_row(&store, "f-1"));

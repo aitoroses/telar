@@ -7,7 +7,7 @@ mod tests {
     use telar_scratch::scratch;
 
     const INSTALLATION: &str = r#"
-import { defineInstallation } from "telar/spec";
+import { defineInstallation, defineObserver, type StandardSchema } from "telar/spec";
 import { githubChecksObserver, httpStatusObserver } from "telar/std";
 
 const ghGrant = (secrets?: readonly string[]) => ({
@@ -95,10 +95,23 @@ const withSecret = scen("network/secret-granted", makeSpec(ghCheck("gh_token"), 
   { input: openCase, expect: { trail: { scope: "step", contains: [{ kind: "check-observed", check: "ci.green", ok: true }] } } },
 ]);
 
+const anyParams: StandardSchema<Record<string, unknown>> = { "~standard": { version: 1, vendor: "acme", validate: (raw) => ({ value: (raw ?? {}) as Record<string, unknown> }) } };
+const caught = (id: `${string}/observe/${string}/${number}`, after: () => { ok: boolean }) => defineObserver({ id, params: anyParams, observe: (_req, powers) => {
+  try { powers.network({ url: "https://api.github.com/repos/acme/api/commits/abc1234/status" }); } catch { return after(); }
+  return { ok: false };
+} });
+const caughtAnswer = caught("acme/observe/caught-answer/1", () => ({ ok: true }));
+const caughtThrow = caught("acme/observe/caught-throw/1", () => { throw new Error("unrelated boom"); });
+const caughtCheck = (observer: string) => ({ input: "change", observe: { observer, params: {} } });
+const caughtAnswerScenario = scen("network/caught-answer", makeSpec(caughtCheck("acme/observe/caught-answer/1"), ghGrant()), ghNet(greenRuns), [
+  { input: openCase, expect: { trail: { scope: "step", contains: [{ kind: "check-observed", check: "ci.green", ok: true }] } } },
+]);
+const caughtThrowScenario = scen("network/caught-throw", makeSpec(caughtCheck("acme/observe/caught-throw/1"), ghGrant()), ghNet(greenRuns), [{ input: openCase }]);
+
 export const demo = defineInstallation({
   name: "demo",
   capabilities: ["network"],
-  observers: [githubChecksObserver, httpStatusObserver],
+  observers: [githubChecksObserver, httpStatusObserver, caughtAnswer, caughtThrow],
   admit: () => [],
   spec: () => makeSpec(ghCheck(), ghGrant()) as never,
   pack: () => [greenScenario] as never,
@@ -110,6 +123,8 @@ export const demo = defineInstallation({
     { scenario: noGrant, failsWith: "GRANT_REFUSED" },
     { scenario: noSecret, failsWith: "SECRET_NOT_GRANTED" },
     { scenario: withSecret },
+    { scenario: caughtAnswerScenario },
+    { scenario: caughtThrowScenario, failsWith: "unrelated boom" },
   ] as never,
 });
 
@@ -150,7 +165,11 @@ export const { declare, call } = demo;
                 "HELD test 5 (network/no-secret-grant): fails with \"SECRET_NOT_GRANTED\"",
             ))
             .stdout(contains("PASSED test 6 (network/secret-granted"))
-            .stdout(contains("TESTED demo (7 scenarios, 0 trail proofs)"));
+            .stdout(contains("PASSED test 7 (network/caught-answer"))
+            .stdout(contains(
+                "HELD test 8 (network/caught-throw): fails with \"unrelated boom\"",
+            ))
+            .stdout(contains("TESTED demo (9 scenarios, 0 trail proofs)"));
         telar(&dir)
             .args(["explore", "--depth", "1"])
             .assert()
@@ -168,17 +187,27 @@ export const { declare, call } = demo;
             .replace(
                 r#"{ scenario: noSecret, failsWith: "SECRET_NOT_GRANTED" },"#,
                 "{ scenario: noSecret },",
+            )
+            .replace(
+                r#"{ scenario: caughtThrowScenario, failsWith: "unrelated boom" },"#,
+                "{ scenario: caughtThrowScenario },",
             );
         fs::write(dir.join("installation.ts"), raw_failures).unwrap();
         telar(&dir)
             .args(["init", "./installation.ts"])
             .assert()
             .success();
-        telar(&dir)
-            .arg("test")
-            .assert()
-            .code(1)
-            .stderr(contains("FAILED test 4 (network/no-grant):"))
+        let out = telar(&dir).arg("test").assert().code(1);
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+        let (_, caught) = stderr
+            .split_once("FAILED test 8 (network/caught-throw):")
+            .unwrap();
+        assert!(
+            caught.contains("world.network.ci.green: HANDLER_ERROR: unrelated boom")
+                && !caught.contains("GRANT_REFUSED"),
+            "{stderr}"
+        );
+        out.stderr(contains("FAILED test 4 (network/no-grant):"))
             .stderr(contains("world.network.ci.green: GRANT_REFUSED"))
             .stderr(contains("FAILED test 5 (network/no-secret-grant):"))
             .stderr(contains("world.network.ci.green: SECRET_NOT_GRANTED"));

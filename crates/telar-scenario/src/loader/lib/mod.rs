@@ -105,7 +105,13 @@ pub fn load_scenario_from_str(
     let config = load_config_field(obj, files, base_dir, &mut issues);
     let (steps, case_aliases) = obj.get("steps").map_or_else(
         || (Vec::new(), BTreeSet::new()),
-        |s| parse_steps(s, (spec.as_ref(), (files, base_dir)), &mut issues),
+        |s| {
+            parse_steps(
+                s,
+                (spec.as_ref(), (files, base_dir), config.as_ref()),
+                &mut issues,
+            )
+        },
     );
     let world = parse_world(obj, spec.as_ref(), &case_aliases, &mut issues);
     if !issues.is_empty() {

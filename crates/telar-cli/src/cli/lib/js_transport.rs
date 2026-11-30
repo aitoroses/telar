@@ -1,6 +1,5 @@
 use super::network_bridge::GrantedJsNetworkBridge;
 use super::sdk::sdk_js_modules;
-use serde_json::Value;
 use std::collections::BTreeSet;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
@@ -15,12 +14,18 @@ use telar_scenario::plugin::{
     PluginError, PluginTransport, StdioFrame, TransportFactory, decode_wire_frame,
     encode_wire_frame,
 };
+use telar_std::host::{GrantedBridge, WorldProcess, exchange_granted};
 
-pub(super) fn piece_namespace(point: &str, args: &Value) -> Option<String> {
-    let (seam, _) = point.split_once(':')?;
-    let id = args.get(seam)?.as_str()?;
-    let (namespace, _) = id.split_once('/')?;
-    Some(namespace.to_owned())
+struct JsWorld(Arc<dyn WorldProcess>);
+
+impl JsProcessBridge for JsWorld {
+    fn run_process(&self, request_json: &str) -> String {
+        self.0.run_process(request_json)
+    }
+}
+
+pub(super) fn js_process(world: Arc<dyn WorldProcess>) -> Arc<dyn JsProcessBridge> {
+    Arc::new(JsWorld(world))
 }
 
 pub(super) fn installation_capabilities() -> BTreeSet<String> {
@@ -101,6 +106,23 @@ impl JsTransport {
     pub(super) const fn declaration(&self) -> &StdioFrame {
         &self.declaration
     }
+
+    fn exchange_line(
+        &mut self,
+        call: &StdioFrame,
+        deadline: CallDeadline,
+    ) -> Result<StdioFrame, PluginError> {
+        let line = encode_wire_frame(call)?;
+        let reply = self
+            .plugin
+            .call_line(&line, move || deadline.is_expired())
+            .map_err(|err| {
+                js_error(&err, deadline, |message| PluginError::InvalidAnswer {
+                    message,
+                })
+            })?;
+        decode_wire_frame(&reply)
+    }
 }
 
 impl PluginTransport for JsTransport {
@@ -116,39 +138,31 @@ impl PluginTransport for JsTransport {
         call: &StdioFrame,
         deadline: CallDeadline,
     ) -> Result<StdioFrame, PluginError> {
-        if let Some(bridge) = &self.network_bridge.0 {
-            let grantee = match call {
-                StdioFrame::Call {
-                    point,
-                    args: Some(args),
-                    ..
-                } => piece_namespace(point, args),
-                StdioFrame::Call { .. }
-                | StdioFrame::Declare { .. }
-                | StdioFrame::Answer { .. }
-                | StdioFrame::Error { .. } => None,
-            };
-            bridge.call_as(grantee);
-        }
-        let encoded = encode_wire_frame(call);
-        let reply = encoded.and_then(|line| {
-            self.plugin
-                .call_line(&line, move || deadline.is_expired())
-                .map_err(|err| {
-                    js_error(&err, deadline, |message| PluginError::InvalidAnswer {
-                        message,
-                    })
-                })
+        let (
+            StdioFrame::Call {
+                point,
+                args: Some(args),
+                ..
+            },
+            Some(bridge),
+        ) = (call, self.network_bridge.0.as_ref())
+        else {
+            return self.exchange_line(call, deadline);
+        };
+        let bridge = Arc::clone(bridge);
+        let bridges: [&dyn GrantedBridge; 1] = [bridge.as_ref()];
+        let granted = exchange_granted(&bridges, point, args.clone(), |_| {
+            self.exchange_line(call, deadline)
         });
-        let refusal = self.network_bridge.0.as_ref().and_then(|bridge| {
-            bridge.call_as(None);
-            bridge.take_refusal()
-        });
-        let mut decoded = decode_wire_frame(&reply?)?;
-        if let (Some(refusal), StdioFrame::Error { code, message, .. }) = (&refusal, &mut decoded)
-            && refusal.code() == code
-        {
-            refusal.message().clone_into(message);
+        let refused = match &granted.reply {
+            Ok(StdioFrame::Error { code, message, .. }) => granted
+                .refusal_for(code, message)
+                .map(|refusal| refusal.message().to_owned()),
+            Ok(_) | Err(_) => None,
+        };
+        let mut decoded = granted.reply?;
+        if let (Some(refused), StdioFrame::Error { message, .. }) = (refused, &mut decoded) {
+            *message = refused;
         }
         Ok(decoded)
     }

@@ -9,7 +9,7 @@ use telar_core::protocol::{
 use telar_core::seat::SeatLabels;
 use telar_core::trail::Evidence;
 use telar_core::world::{HttpMethod, NetworkScheme, TimestampMs};
-use telar_std::host::RunnerReport;
+use telar_std::host::{RunnerReport, SourceInstance};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationIssue {
@@ -203,6 +203,9 @@ pub enum ScenarioInput {
     },
     Adopt {
         spec: Box<InstallationSpec>,
+    },
+    SourcePoll {
+        instance: Box<SourceInstance>,
     },
     Extension {
         kind: NamespacedName,

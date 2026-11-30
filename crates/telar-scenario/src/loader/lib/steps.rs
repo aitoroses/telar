@@ -13,15 +13,21 @@ use telar_core::case::{CasePhase, CheckOutcome, RoleAvailability};
 use telar_core::protocol::{
     Audience, CheckId, DataMap, ExactJson, InstallationSpec, JsonInteger, LabelKey, LabelValue,
     MessageKindName, NamespacedName, NonEmptyString, ProtocolName, RoleName, StateName,
+    parse_exact_json,
 };
 use telar_core::seat::SeatLabels;
 use telar_core::trail::Evidence;
 use telar_core::world::TimestampMs;
 use telar_powers::files::FilesPower;
-use telar_std::host::parse_runner_report;
+use telar_std::host::{SourceInstance, parse_runner_report, parse_sources};
 
 type Obj = BTreeMap<String, ExactJson>;
 type SpecSource<'a> = (Option<&'a FilesPower>, &'a str);
+type StepsFrom<'a> = (
+    Option<&'a InstallationSpec>,
+    SpecSource<'a>,
+    Option<&'a Value>,
+);
 
 enum Alias {
     Case(ProtocolName),
@@ -36,6 +42,7 @@ struct StepCtx<'a> {
     aliases: BTreeMap<String, Alias>,
     issues: &'a mut Vec<ValidationIssue>,
     live: bool,
+    sources: Result<Vec<SourceInstance>, String>,
 }
 
 impl StepCtx<'_> {
@@ -471,12 +478,39 @@ impl StepCtx<'_> {
         })
     }
 
+    fn parse_source_poll(&mut self, ev: &Obj, path: &str) -> Option<ScenarioInput> {
+        let at = join(path, "instance");
+        let name = str_opt(ev, "instance")?;
+        let found = match &self.sources {
+            Ok(list) => list
+                .iter()
+                .find(|inst| inst.name == name)
+                .cloned()
+                .ok_or_else(|| {
+                    let known: Vec<&str> = list.iter().map(|inst| inst.name.as_str()).collect();
+                    format!(
+                        "config.sources names no instance {name:?}; configured: [{}]",
+                        known.join(", ")
+                    )
+                }),
+            Err(message) => Err(format!("config.sources: {message}")),
+        };
+        match found {
+            Ok(instance) => Some(ScenarioInput::SourcePoll {
+                instance: Box::new(instance),
+            }),
+            Err(message) => {
+                self.issues
+                    .push(ValidationIssue::coded(&at, "UNKNOWN_SOURCE", message));
+                None
+            }
+        }
+    }
+
     fn parse_world_event_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {
         let ev = obj_opt(obj, "event")?;
         if str_opt(ev, "kind") == Some("source") {
-            return Some(ScenarioInput::Unsupported {
-                kind: String::from("world-event(source)"),
-            });
+            return self.parse_source_poll(ev, &join(path, "event"));
         }
         if str_opt(ev, "kind") != Some("check") {
             return None;
@@ -1006,9 +1040,17 @@ pub(super) fn join(base: &str, seg: &str) -> String {
     }
 }
 
+fn config_sources(config: Option<&Value>) -> Result<Vec<SourceInstance>, String> {
+    let Some(config) = config else {
+        return Ok(Vec::new());
+    };
+    let exact = parse_exact_json(&config.to_string()).map_err(|e| e.to_string())?;
+    parse_sources(exact.get("sources"))
+}
+
 pub(super) fn parse_steps(
     raw: &ExactJson,
-    (spec, source): (Option<&InstallationSpec>, SpecSource<'_>),
+    (spec, source, config): StepsFrom<'_>,
     issues: &mut Vec<ValidationIssue>,
 ) -> (Vec<ScenarioStep>, BTreeSet<String>) {
     let Some(arr) = raw.as_array() else {
@@ -1021,6 +1063,7 @@ pub(super) fn parse_steps(
         aliases: BTreeMap::new(),
         issues,
         live: false,
+        sources: config_sources(config),
     };
     let mut out = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
@@ -1052,12 +1095,16 @@ pub(super) fn parse_live_input(
         aliases: BTreeMap::new(),
         issues: &mut issues,
         live: true,
+        sources: Ok(Vec::new()),
     };
     let parsed = ctx.parse_input(raw, path);
     let not_live = match &parsed {
         Some(ScenarioInput::Extension { kind, .. }) => Some(format!("{kind} is not a live input")),
         Some(ScenarioInput::Unsupported { kind }) => Some(format!("unsupported input {kind}")),
         Some(ScenarioInput::Adopt { .. }) => Some(String::from("adopt is not a live input")),
+        Some(ScenarioInput::SourcePoll { .. }) => {
+            Some(String::from("a source poll is not a live input"))
+        }
         Some(_) | None => None,
     };
     if let Some(message) = not_live {

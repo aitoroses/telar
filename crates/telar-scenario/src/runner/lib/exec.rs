@@ -12,7 +12,7 @@ use crate::loader::{
 use crate::matcher::{
     entry_to_match_value, matches_subset, substitute_aliases, substitute_exact_aliases,
 };
-use crate::plugin::{PluginHost, PluginSet, StdioSendGate};
+use crate::plugin::{PluginError, PluginHost, PluginSet, StdioSendGate};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +30,7 @@ use telar_core::trail::{
 };
 use telar_core::world::{Clock, EvaluatorRegistry, ManualClock, SendGate, TimestampMs};
 use telar_powers::files::FilesPower;
+use telar_std::host::{SourceInstance, poll_source};
 use telar_store::sqlite::SqliteTrailStore;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -541,6 +542,7 @@ fn run_single_input(
             Ok(run_cancel_input(ctx, case_alias, reason))
         }
         ScenarioInput::Adopt { spec } => Ok(run_adopt_input(ctx, spec)),
+        ScenarioInput::SourcePoll { instance } => Ok(run_source_poll(ctx, instance)),
         ScenarioInput::Open { .. }
         | ScenarioInput::BindSeat { .. }
         | ScenarioInput::CloseSeat { .. }
@@ -729,6 +731,39 @@ fn run_adopt_input(ctx: &mut StepCtx<'_>, spec: &InstallationSpec) -> StepResult
     match ctx.engine.adopt_spec(spec.clone(), seat, gate) {
         Ok(entry) => StepResult::ok(entry.into_iter().collect()),
         Err(err) => StepResult::err(&err),
+    }
+}
+
+fn run_source_poll(ctx: &mut StepCtx<'_>, instance: &SourceInstance) -> StepResult {
+    let plugins = ctx.plugins;
+    let poll = poll_source(ctx.engine, instance, |point, args| {
+        plugins.borrow_mut().call_world(point, args).map_err(|e| {
+            if let PluginError::Reported { code, message } = &e {
+                format!("SOURCE_ERROR: {code}: {message}")
+            } else {
+                format!("SOURCE_ERROR: {point}: {e}")
+            }
+        })
+    });
+    let Some(problem) = poll.problems.first() else {
+        return StepResult::ok(poll.entries);
+    };
+    let (code, reason) = problem
+        .message
+        .split_once(": ")
+        .unwrap_or(("SOURCE_ERROR", problem.message.as_str()));
+    let at = if problem.key.is_empty() {
+        format!("sources.{}", instance.name)
+    } else {
+        format!("sources.{}: key {}", instance.name, problem.key)
+    };
+    StepResult {
+        ok: false,
+        code: Some(code.to_owned()),
+        reason: Some(format!("{at}: {reason}")),
+        fields: Vec::new(),
+        entries: poll.entries,
+        extensions: BTreeMap::new(),
     }
 }
 
