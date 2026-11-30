@@ -45,12 +45,21 @@ impl OpenedRoot {
         else {
             return false;
         };
-        *protocol == self.protocol
-            && *scope == self.scope
-            && data
-                .iter()
-                .all(|(key, value)| self.data.get(key) == Some(value))
+        *protocol == self.protocol && *scope == self.scope && *data == self.data
     }
+}
+
+fn opening_data(opened: &OpenedTrail, protocol: &ProtocolName, data: &DataMap) -> DataMap {
+    let managed = opened
+        .engine
+        .cases_spec()
+        .protocols()
+        .get(protocol)
+        .map(|spec| &spec.engine_managed_fields);
+    data.iter()
+        .filter(|(key, _)| managed.is_none_or(|fields| !fields.contains_key(key.as_str())))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 fn opened_roots(opened: &OpenedTrail) -> Result<Vec<OpenedRoot>, String> {
@@ -76,7 +85,7 @@ fn opened_roots(opened: &OpenedTrail) -> Result<Vec<OpenedRoot>, String> {
             Some(OpenedRoot {
                 protocol: protocol.clone(),
                 scope: scope.clone(),
-                data: data.clone(),
+                data: opening_data(opened, protocol, data),
             })
         })
         .collect())

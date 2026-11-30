@@ -132,7 +132,7 @@ export const workSpec = {
   governedBy: "ops",
   schemas: {
     empty: { kind: "struct", fields: {} },
-    open: { kind: "struct", fields: { title: { schema: { kind: "string", nonEmpty: true } } } },
+    open: { kind: "struct", fields: { title: { schema: { kind: "string", nonEmpty: true } }, note: { optional: true, schema: { kind: "string" } } } },
   },
   classes: { ops: { authorizedRoles: ["worker"], requires: [], admitsImpossible: false } },
   roles: { worker: { view: "all" } },
@@ -1237,6 +1237,24 @@ export default {{
             unseated_cases(&world.host_once()),
             vec![json!("c-000001"), json!("c-000002")]
         );
+        assert_eq!(
+            unseated_cases(&world.host_once()),
+            vec![json!("c-000001"), json!("c-000002")]
+        );
+    }
+
+    #[test]
+    fn host_opens_an_initial_case_whose_data_another_case_contains() {
+        let world = FakeWorld::new("host-initial-exact");
+        let bb_bin = write_fake_bb(&world);
+        write_installation_module(&world);
+        let longer =
+            r#"{ kind: "open", protocol: "work", data: { title: "Kickoff", note: "first" } }"#;
+        write_manual_config(&world, &bb_bin, longer);
+        assert_eq!(unseated_cases(&world.host_once()), vec![json!("c-000001")]);
+
+        let shorter = r#"{ kind: "open", protocol: "work", data: { title: "Kickoff" } }"#;
+        write_manual_config(&world, &bb_bin, &format!("{longer}, {shorter}"));
         assert_eq!(
             unseated_cases(&world.host_once()),
             vec![json!("c-000001"), json!("c-000002")]
