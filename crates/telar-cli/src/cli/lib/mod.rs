@@ -16,6 +16,7 @@ mod lock_schema;
 mod observers;
 mod plugins;
 mod query;
+mod read_bridge;
 mod refusal;
 mod release;
 mod replay;
