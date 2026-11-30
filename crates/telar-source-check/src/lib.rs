@@ -1,5 +1,6 @@
 use ra_ap_rustc_lexer::{FrontmatterAllowed, TokenKind, strip_shebang, tokenize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Comment {
@@ -225,6 +226,72 @@ pub fn dependency_breaks(metadata: &Value) -> (usize, Vec<String>) {
         }
     }
     (workspace.len(), found)
+}
+
+const SUITE: &str = "suite";
+const OTHER_BINARIES: [&str; 1] = ["crates/telar-core/tests/formal/main.rs"];
+
+fn crate_tests<'a>(name: &'a str, tracked: &BTreeSet<&str>) -> Option<(&'a str, &'a str)> {
+    name.match_indices("tests/").find_map(|(at, _)| {
+        let krate = name.get(..at)?;
+        let rest = name.get(at.saturating_add("tests/".len())..)?;
+        let manifest = format!("{krate}Cargo.toml");
+        (krate.is_empty() || krate.ends_with('/'))
+            .then_some(())
+            .filter(|()| tracked.contains(manifest.as_str()))
+            .map(|()| (krate, rest))
+    })
+}
+
+fn declares(main: &str, module: &str) -> bool {
+    main.lines()
+        .filter_map(|line| line.trim().strip_prefix("mod "))
+        .any(|declared| declared.strip_suffix(';') == Some(module))
+}
+
+fn stray_binary(name: &str, krate: &str, parts: &[&str]) -> Option<String> {
+    let suite = format!("{krate}tests/{SUITE}");
+    match parts {
+        [file] => file.strip_suffix(".rs").map(|module| format!(
+            "{name}: a test file is its own binary; move it to {suite}/{file} and declare `mod {module};` in {suite}/main.rs"
+        )),
+        [dir, "main.rs"] if *dir != SUITE && !OTHER_BINARIES.contains(&name) => Some(format!(
+            "{name}: a test directory is its own binary; move its modules to {suite}/ and declare them in {suite}/main.rs"
+        )),
+        _ => None,
+    }
+}
+
+fn undeclared(
+    name: &str,
+    krate: &str,
+    parts: &[&str],
+    tracked: &BTreeSet<&str>,
+    main_of: &impl Fn(&str) -> String,
+) -> Option<String> {
+    let (dir, module) = match parts {
+        [dir, file] if *file != "main.rs" => (*dir, file.strip_suffix(".rs")?),
+        [dir, module, "mod.rs"] => (*dir, *module),
+        _ => return None,
+    };
+    let main = format!("{krate}tests/{dir}/main.rs");
+    (tracked.contains(main.as_str()) && !declares(&main_of(&main), module)).then(|| {
+        format!("{name}: {main} does not declare `mod {module};`, so its tests never run; add it")
+    })
+}
+
+#[must_use]
+pub fn stray_test_binaries(names: &[String], main_of: impl Fn(&str) -> String) -> Vec<String> {
+    let tracked: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    names
+        .iter()
+        .filter_map(|name| {
+            let (krate, rest) = crate_tests(name, &tracked)?;
+            let parts: Vec<&str> = rest.split('/').collect();
+            stray_binary(name, krate, &parts)
+                .or_else(|| undeclared(name, krate, &parts, &tracked, &main_of))
+        })
+        .collect()
 }
 
 #[cfg(test)]

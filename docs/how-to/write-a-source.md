@@ -31,9 +31,9 @@ List it in your installation:
 
 ```ts
 import { defineInstallation } from "telar/spec";
-import { schedule } from "telar/std";
+import { cases, schedule } from "telar/std";
 
-export const acme = defineInstallation({ name: "acme", sources: [schedule], spec: … });
+export const acme = defineInstallation({ name: "acme", sources: [schedule], queries: [cases], spec: … });
 ```
 
 Configure an instance in `telar.config.ts`. `sources` is typed from the installation (`SourcesFor<typeof acme>`), so a wrong id, a wrong option or a clashing `opens.data` key fails in the editor:
@@ -56,7 +56,7 @@ The protocol `health-round` must accept `slot` and `area` in its data. Then:
 ```sh
 telar check          # admits the instance, or refuses it with a code, a path and a fix
 telar host --once    # opens the latest due round, once
-telar show cases
+telar query cases
 ```
 
 ## 3. Write your own

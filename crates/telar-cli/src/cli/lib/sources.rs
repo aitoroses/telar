@@ -187,7 +187,8 @@ pub(super) fn poll_sources(
     opened: &mut OpenedTrail,
     config: &HostConfig,
     home: &InstallationHome,
-    (reports, err): (&mut SourceReports, &mut impl Write),
+    reports: &mut SourceReports,
+    err: &mut impl Write,
 ) -> Result<(), String> {
     if config.sources.is_empty() {
         return Ok(());

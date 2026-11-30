@@ -401,29 +401,6 @@ fn parse_world(
     }
 }
 
-fn world_notices(map: &BTreeMap<String, ExactJson>) -> Vec<UnsupportedNotice> {
-    let mut unsup = Vec::new();
-    if map
-        .get("checks")
-        .and_then(ExactJson::as_object)
-        .is_some_and(|m| !m.is_empty())
-    {
-        unsup.push(notice(
-            String::from("world.checks"),
-            "declarative world.checks stubs are not implemented yet",
-        ));
-    }
-    if let Some(ext) = map.get("extensions").and_then(ExactJson::as_object) {
-        for key in ext.keys() {
-            unsup.push(notice(
-                format!("world.extensions.{key}"),
-                "world extensions require a plugin",
-            ));
-        }
-    }
-    unsup
-}
-
 fn parse_process_stub(item: &ExactJson) -> Option<ProcessStub> {
     let obj = item.as_object()?;
     let text = |key: &str| {
@@ -449,6 +426,29 @@ fn parse_process_stub(item: &ExactJson) -> Option<ProcessStub> {
         stdout: text("stdout")?,
         stderr: text("stderr").unwrap_or_default(),
     })
+}
+
+fn world_notices(map: &BTreeMap<String, ExactJson>) -> Vec<UnsupportedNotice> {
+    let mut unsup = Vec::new();
+    if map
+        .get("checks")
+        .and_then(ExactJson::as_object)
+        .is_some_and(|m| !m.is_empty())
+    {
+        unsup.push(notice(
+            String::from("world.checks"),
+            "declarative world.checks stubs are not implemented yet",
+        ));
+    }
+    if let Some(ext) = map.get("extensions").and_then(ExactJson::as_object) {
+        for key in ext.keys() {
+            unsup.push(notice(
+                format!("world.extensions.{key}"),
+                "world extensions require a plugin",
+            ));
+        }
+    }
+    unsup
 }
 
 fn parse_world_network(items: &[ExactJson], issues: &mut Vec<ValidationIssue>) -> Vec<NetworkStub> {

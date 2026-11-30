@@ -1,5 +1,5 @@
-use super::config::load_installation_name_from_cwd;
-use super::home::{CliEnv, InstallationHome, TRAIL_FILE};
+use super::context::Context;
+use super::home::{CliEnv, TRAIL_FILE};
 use super::refusal::{cli_refusal, render_refusal};
 use super::{Streams, default_evaluators, default_validators};
 use std::io::{self, Write};
@@ -8,7 +8,7 @@ use telar_powers::files::FilesError;
 use telar_powers::process::ExitCode;
 use telar_store::sqlite::SqliteTrailStore;
 
-const FIX: &str = "Run telar replay where telar.config.ts is, or with TELAR_SEAT set.";
+const FIX: &str = "Check the trail and run telar replay again.";
 
 pub(super) fn cmd_replay<O: Write, E: Write>(
     cli_env: &CliEnv,
@@ -28,13 +28,10 @@ pub(super) fn cmd_replay<O: Write, E: Write>(
 
 fn replay_home(cli_env: &CliEnv) -> Result<String, Refusal> {
     let failed = |message: String| cli_refusal("REPLAY_FAILED", message, FIX);
-    let installation = match cli_env.seat_address().map_err(failed)? {
-        Some(addr) => addr.installation,
-        None => load_installation_name_from_cwd().map_err(failed)?,
-    };
-    let home = InstallationHome::resolve(&installation, cli_env).map_err(failed)?;
+    let home = Context::resolve(cli_env)?.home(cli_env)?;
+    let installation = &home.name;
     let path = home.trail_path_str().map_err(failed)?;
-    let files = home.data_files().map_err(failed)?;
+    let files = home.share_files().map_err(failed)?;
     let db = match files.open_existing_sqlite(TRAIL_FILE) {
         Ok(db) => db,
         Err(FilesError::NotFound { .. } | FilesError::InvalidRoot { .. }) => {

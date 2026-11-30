@@ -9,10 +9,7 @@ use telar_core::case::Refusal;
 use telar_core::protocol::{
     CheckObserveDecl, DataMap, ExactJson, InstallationSpec, data_map_to_value,
 };
-use telar_std::observe::{
-    ObserveFailure, ObserverAnswer, STD_OBSERVERS, is_std_observer, observe_in_installation,
-    world_failure,
-};
+use telar_std::observe::{ObserverAnswer, observe_request, parse_observer_answer};
 
 pub(super) fn validate_observers_with_installation(
     transport: &mut JsTransport,
@@ -23,7 +20,6 @@ pub(super) fn validate_observers_with_installation(
         .checks()
         .iter()
         .filter_map(|(id, decl)| decl.observe.as_ref().map(|o| (id.as_str().to_owned(), o)))
-        .filter(|(_, o)| !is_std_observer(o.observer.as_str()))
         .collect();
     if named.is_empty() {
         return Ok(());
@@ -32,18 +28,21 @@ pub(super) fn validate_observers_with_installation(
     for (check, observe) in named {
         let path = format!("checks.{check}.observe");
         if !declared.contains(observe.observer.as_str()) {
-            let ids: Vec<&str> = STD_OBSERVERS
-                .iter()
-                .copied()
-                .chain(declared.iter().map(String::as_str))
-                .collect();
-            return Err(cli_refusal(
-                "UNKNOWN_OBSERVER",
-                format!("{path}.observer: no observer {}", observe.observer.as_str()),
+            let ids: Vec<&str> = declared.iter().map(String::as_str).collect();
+            let fix = if ids.is_empty() {
+                String::from(
+                    "Add the observer (such as commandObserver, httpStatusObserver, or githubChecksObserver from telar/std) to defineInstallation({ observers }).",
+                )
+            } else {
                 format!(
                     "Use one of [{}], or add the observer to defineInstallation({{ observers }}).",
                     ids.join(", ")
-                ),
+                )
+            };
+            return Err(cli_refusal(
+                "UNKNOWN_OBSERVER",
+                format!("{path}.observer: no observer {}", observe.observer.as_str()),
+                fix,
             ));
         }
         if !observe.params.values().any(names_check_arg) {
@@ -94,20 +93,45 @@ fn admit_params(
     admit_issue(&value, "params").map_or(Ok(()), |issue| Err(refuse(format!("{path}.{issue}"))))
 }
 
-pub(super) fn observe_with_world(
+pub(super) fn observe_in_installation(
     world: Result<&mut InstallationWorld, &str>,
     observe: &CheckObserveDecl,
     check: &str,
     args: &DataMap,
 ) -> Result<ObserverAnswer, CheckErrorRecord> {
-    let failed = |f: ObserveFailure| CheckErrorRecord {
-        code: f.code,
-        message: f.message,
-        fix: f.fix,
-    };
-    let world = world.map_err(|m| failed(world_failure(m)))?;
-    observe_in_installation(observe, check, args, |point, request| {
-        world.exchange(point, request)
+    let world = world.map_err(world_error)?;
+    let request = observe_request(observe, check, args).map_err(|e| CheckErrorRecord {
+        code: e.code().to_owned(),
+        message: e.to_string(),
+        fix: e.fix(),
+    })?;
+    let reply = world
+        .exchange("observer:observe", request)
+        .map_err(|m| world_error(&m))?;
+    parse_observer_answer(&reply).map_err(|detail| CheckErrorRecord {
+        code: String::from("INVALID_OBSERVER_RESPONSE"),
+        message: format!("{}: {detail}", observe.observer.as_str()),
+        fix: String::from("Return { ok: true | false | null, evidence? } from observe."),
     })
-    .map_err(failed)
+}
+
+fn world_error(message: &str) -> CheckErrorRecord {
+    let refusal = serde_json::from_str::<Value>(message).ok();
+    let field = |key: &str| {
+        refusal
+            .as_ref()
+            .and_then(|r| r.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let (code, rest) = message
+        .split_once(": ")
+        .unwrap_or(("OBSERVER_ERROR", message));
+    CheckErrorRecord {
+        code: field("code").unwrap_or_else(|| code.to_owned()),
+        message: field("message").unwrap_or_else(|| rest.to_owned()),
+        fix: field("fix").unwrap_or_else(|| {
+            String::from("Fix the installation's observer and run telar check.")
+        }),
+    }
 }

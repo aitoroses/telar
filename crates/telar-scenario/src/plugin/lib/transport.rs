@@ -6,7 +6,6 @@ use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::Arc;
 use telar_core::world::AllowedCommand;
 use telar_powers::process::{CallDeadline, GrantedStdioProcess, ProcessPower};
-use telar_std::host::WorldProcess;
 
 pub trait PluginTransport: Send + UnwindSafe + RefUnwindSafe {
     fn declare(&mut self, deadline: CallDeadline) -> Result<StdioFrame, PluginError>;
@@ -16,14 +15,13 @@ pub trait PluginTransport: Send + UnwindSafe + RefUnwindSafe {
         deadline: CallDeadline,
     ) -> Result<StdioFrame, PluginError>;
     fn shutdown(self: Box<Self>) -> Result<(), PluginError>;
+    fn refused_by(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 pub trait TransportFactory: Send + Sync + UnwindSafe + RefUnwindSafe {
-    fn open(
-        &self,
-        deadline: CallDeadline,
-        process: Option<Arc<dyn WorldProcess>>,
-    ) -> Result<Box<dyn PluginTransport>, PluginError>;
+    fn open(&self, deadline: CallDeadline) -> Result<Box<dyn PluginTransport>, PluginError>;
 }
 
 #[derive(Clone)]

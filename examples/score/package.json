@@ -3,10 +3,11 @@
   "type": "module",
   "packageManager": "pnpm@12.21.0",
   "scripts": {
-    "bundle": "rolldown installation.ts --format esm --platform neutral --minify --external telar/spec --file installation.mjs"
+    "bundle": "telar-module installation.ts --out installation.mjs"
   },
   "dependencies": {
     "effect": "4.1.7",
-    "rolldown": "1.3.4"
+    "rolldown": "1.3.4",
+    "telar": "link:../../packages/telar"
   }
 }

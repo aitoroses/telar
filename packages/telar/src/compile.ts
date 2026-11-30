@@ -10,6 +10,7 @@ import type {
   MissActionDef,
   MissArgInput,
 } from "./pieces.js";
+import { isValidActionId } from "./pieces.js";
 import type { AnyProtocol, BindingFieldOf, Effect, Need, ProtocolDataInput } from "./protocol.js";
 import type {
   AnyContract,
@@ -28,6 +29,7 @@ import type {
   ClassDecl,
   EffectDecl,
   EngineManagedFieldPolicy,
+  FilesGrantDecl,
   GitGrantDecl,
   GranteeGrantsDecl,
   HooksDecl,
@@ -42,7 +44,6 @@ import type {
   NonEmpty,
   ProcessGrantDecl,
   ProtocolDecl,
-  RootGrantDecl,
   Rec,
   RoleBindingDecl,
   RoleDecl,
@@ -68,8 +69,6 @@ const ID_RE = /^[a-z][a-z0-9-]*$/;
 const NS_ID_RE = /^[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*$/;
 const NS_OR_ID_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)?$/;
 const VALIDATOR_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*\/[a-z][a-z0-9-]*\/[1-9][0-9]*$/;
-const ACTION_ID_RE =
-  /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*\/action\/[a-z][a-z0-9-]*\/[1-9][0-9]*$/;
 const OBSERVER_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*\/(?:[a-z][a-z0-9-]*\/)+[1-9][0-9]*$/;
 const LOGIC_PREFIXES = new Set(["#", "/", "^", "!", ">", "&"]);
 const THEN = "then" as const;
@@ -543,7 +542,7 @@ function registerCheck(ctx: CompileCtx, c: AnyCheck, path: string): string {
 }
 
 function registerAction(ctx: CompileCtx, a: AnyAction, path: string): string {
-  if (!ACTION_ID_RE.test(a.id)) {
+  if (!isValidActionId(a.id)) {
     fail(
       `${path}.id`,
       `action id ${JSON.stringify(a.id)} must match <installation>/action/<name>/<version>; std actions are telar.std/action/<name>/1`,
@@ -1215,19 +1214,9 @@ function lowerProcessGrant(g: ProcessGrantDecl, path: string): ProcessGrantDecl 
   };
 }
 
-function lowerRootGrant(g: RootGrantDecl, path: string): RootGrantDecl {
-  if (
-    g.root.length === 0 ||
-    g.root.trim() !== g.root ||
-    g.root.split("/").includes("..") ||
-    g.root.startsWith("/") ||
-    g.root === "config" ||
-    g.root === "artifacts"
-  ) {
-    fail(
-      `${path}.root`,
-      "a granted root must be a relative path under the installation's state directory, without '..' segments, and not the reserved names 'config' or 'artifacts'",
-    );
+function lowerFilesGrant(g: FilesGrantDecl, path: string): FilesGrantDecl {
+  if (g.root.length === 0 || g.root.trim() !== g.root || g.root.split("/").includes("..")) {
+    fail(`${path}.root`, "files grant root must be non-empty trimmed text without '..'");
   }
   return { root: g.root };
 }
@@ -1268,11 +1257,20 @@ function lowerNetworkGrant(g: NetworkGrantDecl, path: string): NetworkGrantDecl 
       }
     }
   }
+  if (g.secrets !== undefined) {
+    for (let i = 0; i < g.secrets.length; i += 1) {
+      const s = g.secrets[i];
+      if (s === undefined || s.length === 0 || s.trim() !== s) {
+        fail(`${path}.secrets[${i}]`, `invalid secret name ${JSON.stringify(s)}`);
+      }
+    }
+  }
   return {
     ...(g.scheme !== undefined ? { scheme: g.scheme } : {}),
     authority: g.authority,
     ...(g.methods !== undefined ? { methods: g.methods } : {}),
     ...(g.pathPrefixes !== undefined ? { pathPrefixes: g.pathPrefixes } : {}),
+    ...(g.secrets !== undefined ? { secrets: g.secrets } : {}),
   };
 }
 
@@ -1310,13 +1308,14 @@ function lowerGranteeGrants(g: GranteeGrantsDecl, path: string): GranteeGrantsDe
     ...(g.process !== undefined
       ? { process: g.process.map((item, i) => lowerProcessGrant(item, `${path}.process[${i}]`)) }
       : {}),
-    ...(g.roots !== undefined
-      ? { roots: g.roots.map((item, i) => lowerRootGrant(item, `${path}.roots[${i}]`)) }
+    ...(g.files !== undefined
+      ? { files: g.files.map((item, i) => lowerFilesGrant(item, `${path}.files[${i}]`)) }
       : {}),
     ...(g.network !== undefined
       ? { network: g.network.map((item, i) => lowerNetworkGrant(item, `${path}.network[${i}]`)) }
       : {}),
     ...(g.clock !== undefined ? { clock: g.clock } : {}),
+    ...(g.read !== undefined ? { read: g.read } : {}),
     ...(g.git !== undefined ? { git: lowerGitGrant(g.git, `${path}.git`) } : {}),
   };
 }

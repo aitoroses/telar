@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { checkObserver } from "../src/contract.js";
-import type { WorldPowers, WorldProcessRequest } from "../src/spec.js";
+import { fakeRead, type WorldPowers, type WorldProcessRequest } from "../src/spec.js";
 import { commandObserver } from "../src/std.js";
 
 function world(stdout: string, exitCode = 0, seen: WorldProcessRequest[] = []): WorldPowers {
   return {
-    roots: {},
+    read: fakeRead(),
+    network: () => {
+      throw new Error("unexpected network call");
+    },
     process: (req) => {
       seen.push(req);
       return {

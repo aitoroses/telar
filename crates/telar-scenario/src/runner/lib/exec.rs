@@ -1,6 +1,6 @@
 use super::actions::{ActionCalls, drain_world_actions};
 use super::evaluators::RunEvaluators;
-use super::network::{ObservedFailed, drain_world_network, drain_world_observers};
+use super::observers::{ObservedFailed, drain_world_observers};
 use super::preflight::{UnsupportedFeature, admit_check_literals, preflight};
 use super::t5a::{
     check_t5a_expects, drain_world_seats, resolve_step_binds, run_t5a_input, verify_t5a_replay,
@@ -12,7 +12,7 @@ use crate::loader::{
 use crate::matcher::{
     entry_to_match_value, matches_subset, substitute_aliases, substitute_exact_aliases,
 };
-use crate::plugin::{PluginHost, PluginSet, StdioSendGate};
+use crate::plugin::{PluginError, PluginHost, PluginSet, StdioSendGate};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,7 +30,7 @@ use telar_core::trail::{
 };
 use telar_core::world::{Clock, EvaluatorRegistry, ManualClock, SendGate, TimestampMs};
 use telar_powers::files::FilesPower;
-use telar_std::host::{SourceInstance, format_utc_iso, poll_source};
+use telar_std::host::{SourceInstance, poll_source};
 use telar_store::sqlite::SqliteTrailStore;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -356,26 +356,13 @@ fn start_engine(
     .map_err(|err| fail("engine.init", err.to_string()))
 }
 
-fn scenario_plugin_host(scenario: &LoadedScenario, plugins: Option<&PluginSet>) -> PluginHost {
-    let host = PluginHost::new(plugins);
-    match &scenario.world.process {
-        Some(stubs) => host.with_world_process(scenario.spec.roster().clone(), stubs.clone()),
-        None => host,
-    }
-}
-
-type StepWorld<'a> = (
-    &'a mut Engine<SqliteTrailStore, ManualClock>,
-    &'a RefCell<PluginHost>,
-);
-
 fn execute_steps(
     scenario: &LoadedScenario,
     store: SqliteTrailStore,
     (validators, evaluators): (ValidatorRegistry, EvaluatorRegistry),
     plugins: Option<&PluginSet>,
 ) -> Result<ExecOutput, ScenarioOutcome> {
-    let plugin_host = Rc::new(RefCell::new(scenario_plugin_host(scenario, plugins)));
+    let plugin_host = Rc::new(RefCell::new(PluginHost::new(plugins)));
     let mut engine = start_engine(scenario, store, (validators, evaluators), &plugin_host)?;
     let mut state = StepState {
         aliases: BTreeMap::new(),
@@ -394,7 +381,8 @@ fn execute_steps(
         let mut result = run_single_input(idx, &step.input, &mut ctx)?;
         finish_step_effects(
             (idx, step, scenario),
-            (&mut engine, &plugin_host),
+            &mut engine,
+            &plugin_host,
             &mut result,
             &mut state,
         )?;
@@ -433,7 +421,8 @@ struct StepState {
 
 fn finish_step_effects(
     (idx, step, scenario): (usize, &ScenarioStep, &LoadedScenario),
-    (engine, plugins): StepWorld<'_>,
+    engine: &mut Engine<SqliteTrailStore, ManualClock>,
+    plugins: &Rc<RefCell<PluginHost>>,
     result: &mut StepResult,
     state: &mut StepState,
 ) -> Result<(), ScenarioOutcome> {
@@ -459,13 +448,9 @@ fn finish_step_effects(
             .map_err(failed)?;
         result.entries.extend(drained);
         loop {
-            let mut observed =
-                drain_world_network(idx, scenario, engine, &mut state.observed_failed)
-                    .map_err(failed)?;
-            observed.extend(
+            let observed =
                 drain_world_observers(idx, scenario, engine, plugins, &mut state.observed_failed)
-                    .map_err(failed)?,
-            );
+                    .map_err(failed)?;
             let paid = drain_world_actions(idx, scenario, engine, &mut state.action_calls)
                 .map_err(failed)?;
             if observed.is_empty() && paid.is_empty() {
@@ -751,13 +736,16 @@ fn run_adopt_input(ctx: &mut StepCtx<'_>, spec: &InstallationSpec) -> StepResult
 
 fn run_source_poll(ctx: &mut StepCtx<'_>, instance: &SourceInstance) -> StepResult {
     let plugins = ctx.plugins;
-    let now = format_utc_iso(ctx.engine.clock_mut().now_utc_ms().as_i64());
-    plugins.borrow().set_world_now(now);
     let poll = poll_source(ctx.engine, instance, |point, args| {
-        plugins
-            .borrow_mut()
-            .exchange_world(point, args)
-            .map_err(|e| format!("SOURCE_ERROR: {e}"))
+        plugins.borrow_mut().call_world(point, args).map_err(|e| {
+            if let PluginError::Reported { code, message }
+            | PluginError::Refused { code, message, .. } = &e
+            {
+                format!("SOURCE_ERROR: {code}: {message}")
+            } else {
+                format!("SOURCE_ERROR: {point}: {e}")
+            }
+        })
     });
     let Some(problem) = poll.problems.first() else {
         return StepResult::ok(poll.entries);

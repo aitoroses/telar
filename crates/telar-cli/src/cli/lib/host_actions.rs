@@ -2,31 +2,52 @@ use super::config::HostConfig;
 use super::draft::{OpenedTrail, engine_err};
 use super::effect_adapters::{GrantedHttpExecutor, GrantedProcessExecutor};
 use super::home::InstallationHome;
+use super::runner_impl::InstallationWorld;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use telar_core::case::{ActionOutcome, PendingAction};
 use telar_core::protocol::{
-    DataMap, ExactJson, GranteeGrants, JsonInteger, NonEmptyString, parse_exact_json,
+    DataMap, ExactJson, GranteeGrants, JsonInteger, NonEmptyString, TypeSchema, TypeSchemaKind,
+    data_map_to_value, parse_exact_json, validate_value,
 };
 use telar_core::world::{GrantIssuer, HttpMethod, NetworkScheme};
 use telar_std::action::StdAction;
 use telar_std::effects::{
     EffectExecError, GitPushPolicy, GitPushRequest, GithubApiTarget, HttpExecutor, MergeGate,
-    MergeMethod, MergeRequest, ProcessEffectRequest, StdHttpRequest, git_fetch, git_grep_count,
-    git_push, github_check_runs, github_merge_pr, run_process_effect,
+    MergeMethod, MergeRequest, StdHttpRequest, git_push, github_check_runs, github_merge_pr,
 };
 
+const STD_GRANTEE: &str = "telar.std";
+
 struct ActionFailure {
-    code: &'static str,
+    code: String,
     message: String,
 }
 
 impl ActionFailure {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
-            code,
+            code: code.into(),
             message: message.into(),
         }
+    }
+
+    fn from_world(message: &str) -> Self {
+        let refusal = serde_json::from_str::<Value>(message).ok();
+        let field = |key: &str| {
+            refusal
+                .as_ref()
+                .and_then(|r| r.get(key))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let (code, rest) = message
+            .split_once(": ")
+            .unwrap_or(("ACTION_ERROR", message));
+        Self::new(
+            field("code").unwrap_or_else(|| code.to_owned()),
+            field("message").unwrap_or_else(|| rest.to_owned()),
+        )
     }
 }
 
@@ -39,26 +60,70 @@ pub(super) fn execute_pending_actions(
     if pending.is_empty() {
         return Ok(false);
     }
+    let mut world: Option<Result<InstallationWorld, String>> = None;
     for item in pending {
-        let grantee = opt_str(item.args(), "grantee").unwrap_or("telar.std");
-        let issuer = GrantIssuer::from_roster(config.spec.roster(), grantee);
-        let grants = config.spec.roster().grants_for(grantee);
-        let outcome = dispatch_action(&item, issuer, grants, home);
+        let outcome = StdAction::from_id(item.action().as_str()).map_or_else(
+            || run_in_installation(&mut world, config, home, &item),
+            |action| run_std(action, item.args(), config, home),
+        );
+        let outcome = outcome.and_then(|output| checked_output(opened, &item, &output));
         record_outcome(opened, &item, outcome)?;
     }
     Ok(true)
 }
 
+fn run_in_installation(
+    world: &mut Option<Result<InstallationWorld, String>>,
+    config: &HostConfig,
+    home: &InstallationHome,
+    item: &PendingAction,
+) -> Result<Value, ActionFailure> {
+    let world = world
+        .get_or_insert_with(|| InstallationWorld::open(config, home))
+        .as_mut()
+        .map_err(|e| ActionFailure::from_world(e))?;
+    let request = json!({
+        "action": item.action().as_str(),
+        "input": data_map_to_value(item.args()),
+    });
+    world
+        .exchange("action:run", request)
+        .map_err(|e| ActionFailure::from_world(&e))
+}
+
+fn checked_output(
+    opened: &OpenedTrail,
+    item: &PendingAction,
+    output: &Value,
+) -> Result<ExactJson, ActionFailure> {
+    let invalid = |message: String| ActionFailure::new("INVALID_OUTPUT", message);
+    let exact = parse_exact_json(&output.to_string()).map_err(|e| invalid(e.to_string()))?;
+    let id = item.action();
+    let spec = opened.engine.spec_for_case(item.case_id());
+    let Some((spec, decl)) = spec.and_then(|s| s.actions().get(id).map(|d| (s, d))) else {
+        return Err(invalid(format!("no declared output for {}", id.as_str())));
+    };
+    let schema = TypeSchema::new(TypeSchemaKind::Ref(decl.output_schema.clone()));
+    let errors = validate_value(&schema, &exact, spec.schemas(), opened.engine.validators());
+    if errors.is_empty() {
+        return Ok(exact);
+    }
+    let detail: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    Err(invalid(format!(
+        "{} returned output that does not match {}: {}",
+        id.as_str(),
+        decl.output_schema.as_str(),
+        detail.join("; ")
+    )))
+}
+
 fn record_outcome(
     opened: &mut OpenedTrail,
     item: &PendingAction,
-    outcome: Result<Value, ActionFailure>,
+    outcome: Result<ExactJson, ActionFailure>,
 ) -> Result<(), String> {
     let recorded = match outcome {
-        Ok(val) => ActionOutcome::Succeeded {
-            output: parse_exact_json(&val.to_string())
-                .map_err(|e| format!("ACTION_OUTPUT_ERROR: {e}"))?,
-        },
+        Ok(output) => ActionOutcome::Succeeded { output },
         Err(fail) => ActionOutcome::Failed {
             code: NonEmptyString::new(fail.code).map_err(|e| format!("ACTION_CODE_ERROR: {e}"))?,
             output: ExactJson::Object(BTreeMap::from([(
@@ -76,42 +141,20 @@ fn record_outcome(
     Ok(())
 }
 
-fn dispatch_action(
-    item: &PendingAction,
-    issuer: GrantIssuer,
-    grants: Option<&GranteeGrants>,
+fn run_std(
+    action: StdAction,
+    args: &DataMap,
+    config: &HostConfig,
     home: &InstallationHome,
 ) -> Result<Value, ActionFailure> {
-    let args = item.args();
-    let id = item.action().as_str();
-    let Some(action) = StdAction::from_id(id) else {
-        return Err(ActionFailure::new(
-            "UNSUPPORTED_ACTION",
-            format!("unsupported action {id}"),
-        ));
-    };
+    let issuer = GrantIssuer::from_roster(config.spec.roster(), STD_GRANTEE);
+    let grants = config.spec.roster().grants_for(STD_GRANTEE);
     match action {
-        StdAction::Process => exec_process(args, issuer),
         StdAction::Network => exec_network(args, issuer, home),
         StdAction::GitPush => exec_git_push(args, issuer, grants),
-        StdAction::GitFetch => exec_git_fetch(args, issuer),
-        StdAction::GitGrepCount => exec_git_grep_count(args, issuer),
         StdAction::GithubChecks => exec_github_checks(args, issuer, home),
         StdAction::GithubMerge => exec_github_merge(args, issuer, home),
     }
-}
-
-fn exec_process(args: &DataMap, issuer: GrantIssuer) -> Result<Value, ActionFailure> {
-    let req = ProcessEffectRequest {
-        executable: req_str(args, "executable")?.to_owned(),
-        args: opt_str_list(args, "args")?,
-        cwd: opt_str(args, "cwd").map(str::to_owned),
-        stdin: None,
-    };
-    let exec = GrantedProcessExecutor::new(issuer);
-    let out = run_process_effect(&exec, &req)
-        .map_err(|err| ActionFailure::new(err.code(), err.to_string()))?;
-    to_json(out)
 }
 
 fn exec_network(
@@ -166,26 +209,6 @@ fn exec_git_push(
     to_json(out)
 }
 
-fn exec_git_fetch(args: &DataMap, issuer: GrantIssuer) -> Result<Value, ActionFailure> {
-    let repo_dir = req_str(args, "repoDir")?;
-    let remote = opt_str(args, "remote").unwrap_or("origin");
-    let rev = req_str(args, "rev")?;
-    let exec = GrantedProcessExecutor::new(issuer);
-    let stdout = git_fetch(&exec, repo_dir, remote, rev)
-        .map_err(|err| ActionFailure::new(err.code(), err.to_string()))?;
-    Ok(json!({ "fetched": rev, "stdout": stdout }))
-}
-
-fn exec_git_grep_count(args: &DataMap, issuer: GrantIssuer) -> Result<Value, ActionFailure> {
-    let repo_dir = req_str(args, "repoDir")?;
-    let pattern = req_str(args, "pattern")?;
-    let paths = opt_str_list(args, "paths")?;
-    let exec = GrantedProcessExecutor::new(issuer);
-    let counts = git_grep_count(&exec, repo_dir, pattern, &paths)
-        .map_err(|err| ActionFailure::new(err.code(), err.to_string()))?;
-    to_json(counts)
-}
-
 fn exec_github_checks(
     args: &DataMap,
     issuer: GrantIssuer,
@@ -197,7 +220,10 @@ fn exec_github_checks(
     let http = GrantedHttpExecutor::new(issuer);
     let checks = github_check_runs(&http, &target, repo, head)
         .map_err(|err| ActionFailure::new(err.code(), err.to_string()))?;
-    to_json(checks)
+    Ok(checks
+        .into_iter()
+        .map(|(name, state)| json!({ "name": name, "state": state.as_str() }))
+        .collect())
 }
 
 fn exec_github_merge(

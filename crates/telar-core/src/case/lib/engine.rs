@@ -18,10 +18,10 @@ use super::refusal::{Refusal, error_fix};
 use super::rule_version::{Marker, RuleVersion};
 use super::{
     ActionOutcome, AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome,
-    PendingAction, ReadScope, ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table,
-    apply_replay_batches, case_listens_for_check, check_and_verify_batches_since,
-    load_replay_artifacts_with, replay_entries_with, replay_from_store_with,
-    validate_check_observation,
+    PendingAction, ReadScope, ReadSnapshot, ReplayError, ReplayedWorld, WorldReducer,
+    apply_entry_to_table, apply_replay_batches, case_listens_for_check,
+    check_and_verify_batches_since, load_replay_artifacts_with, replay_entries_with,
+    replay_from_store_with, validate_check_observation,
 };
 use crate::protocol::{
     BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FactId, FieldProblems,
@@ -669,6 +669,11 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     #[must_use]
+    pub const fn clock(&self) -> &C {
+        &self.clock
+    }
+
+    #[must_use]
     pub const fn clock_mut(&mut self) -> &mut C {
         &mut self.clock
     }
@@ -740,6 +745,11 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     #[must_use]
     pub fn read_scope(&self, principal: &Principal) -> ReadScope<'_> {
         ReadScope::new(self.reducer.table(), self.reducer.artifacts(), principal)
+    }
+
+    #[must_use]
+    pub fn read_snapshot(&self, principal: &Principal) -> ReadSnapshot {
+        (self.read_scope(principal)).snapshot(self.reducer.artifacts(), self.last_seq)
     }
 
     #[must_use]
@@ -1260,7 +1270,12 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     pub fn decide_draft(&mut self, input: &SendInput) -> Result<SendVerdict, EngineError> {
         match self.send_gate.as_mut() {
-            Some(HookGate { gate, .. }) => gate.decide(input).map_err(EngineError::Gate),
+            Some(HookGate { gate, .. }) => {
+                let principal = Principal::Seat(input.seat.id.clone());
+                let read =
+                    ReadScope::new(self.reducer.table(), self.reducer.artifacts(), &principal);
+                gate.decide(input, &read).map_err(EngineError::Gate)
+            }
             None => Ok(SendVerdict::Allow),
         }
     }
@@ -1796,7 +1811,9 @@ impl<'a> Stager<'a> {
             return Ok(SendVerdict::Allow);
         };
         let send_hook = hook.clone();
-        let verdict = gate.decide(input).map_err(EngineError::Gate)?;
+        let principal = Principal::Seat(input.seat.id.clone());
+        let read = ReadScope::new(&staged.table, self.artifacts, &principal);
+        let verdict = gate.decide(input, &read).map_err(EngineError::Gate)?;
         let digest = InputDigest::from_hook_args(&input.to_hook_args()).map_err(|err| {
             EngineError::SendGate {
                 message: err.to_string(),

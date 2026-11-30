@@ -1,7 +1,6 @@
 mod codec;
 mod send_hook;
 mod transport;
-mod world;
 
 use self::codec::decode_check_answer;
 pub use self::codec::{
@@ -10,38 +9,61 @@ pub use self::codec::{
 pub use self::send_hook::StdioSendGate;
 pub use self::transport::{PluginSource, PluginTransport, StdioTransport, TransportFactory};
 
-use self::world::StubProcess;
-use crate::loader::ProcessStub;
 use core::fmt;
 use core::time::Duration;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::panic::{RefUnwindSafe, UnwindSafe};
-use std::path::PathBuf;
 use std::sync::Arc;
-use telar_core::protocol::RosterSpec;
 use telar_core::protocol::{Namespace, NamespacedName, NonEmptyString, PluginEvaluatorId};
 use telar_core::trail::{ExtensionObservation, ExtensionPoint, InputDigest, StepIndex};
 use telar_core::world::AllowedCommand;
 use telar_powers::process::{CallDeadline, DEFAULT_CALL_TIMEOUT, ProcessError, ProcessPower};
-use telar_std::host::{GrantedProcess, WorldProcess, WorldRoots};
 
 const MAX_CALLBACKS_PER_CALL: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginError {
-    WireSchema { message: String },
-    BadDeclare { message: String },
-    UnregisteredPoint { point: String, plugin: String },
-    CallIdMismatch { expected: String, actual: String },
-    InvalidAnswer { message: String },
+    WireSchema {
+        message: String,
+    },
+    BadDeclare {
+        message: String,
+    },
+    UnregisteredPoint {
+        point: String,
+        plugin: String,
+    },
+    CallIdMismatch {
+        expected: String,
+        actual: String,
+    },
+    InvalidAnswer {
+        message: String,
+    },
     Process(ProcessError),
-    PrematureEof { stderr: String },
-    CallbackLimit { point: String },
-    NotConfigured { namespace: String },
-    Canonical { message: String },
-    Reported { code: String, message: String },
+    PrematureEof {
+        stderr: String,
+    },
+    CallbackLimit {
+        point: String,
+    },
+    NotConfigured {
+        namespace: String,
+    },
+    Canonical {
+        message: String,
+    },
+    Reported {
+        code: String,
+        message: String,
+    },
+    Refused {
+        by: &'static str,
+        code: String,
+        message: String,
+    },
 }
 
 impl fmt::Display for PluginError {
@@ -75,7 +97,9 @@ impl fmt::Display for PluginError {
                 write!(f, "no plugin configured for namespace {namespace}")
             }
             Self::Canonical { message } => write!(f, "canonical_error: {message}"),
-            Self::Reported { code, message } => write!(f, "plugin_error: {code}: {message}"),
+            Self::Reported { code, message } | Self::Refused { code, message, .. } => {
+                write!(f, "plugin_error: {code}: {message}")
+            }
         }
     }
 }
@@ -108,7 +132,7 @@ enum Fill {
     Point(ExtensionPoint),
     Evaluator(PluginEvaluatorId),
     Runner(RunnerOp),
-    WorldPoint,
+    WorldPoint(String),
 }
 
 impl Fill {
@@ -116,8 +140,8 @@ impl Fill {
         if let Some(op) = RunnerOp::parse(raw) {
             return Ok(Self::Runner(op));
         }
-        if raw == "source:poll" || raw == "observer:observe" {
-            return Ok(Self::WorldPoint);
+        if raw == "source:poll" || raw == "observer:observe" || raw == "action:run" {
+            return Ok(Self::WorldPoint(raw.to_owned()));
         }
         if let Some(retired) = raw.strip_prefix("check:") {
             return Err(PluginError::BadDeclare {
@@ -160,7 +184,7 @@ impl Fill {
         match self {
             Self::Point(point) => Some(point.namespace()),
             Self::Evaluator(id) => Some(id.namespace()),
-            Self::Runner(_) | Self::WorldPoint => None,
+            Self::Runner(_) | Self::WorldPoint(_) => None,
         }
     }
 }
@@ -175,11 +199,12 @@ fn retired_check_fill(name: &str) -> String {
     )
 }
 
-type CollectedFills = (
-    BTreeSet<ExtensionPoint>,
-    BTreeSet<PluginEvaluatorId>,
-    BTreeSet<RunnerOp>,
-);
+struct CollectedFills {
+    fills: BTreeSet<ExtensionPoint>,
+    evaluator_fills: BTreeSet<PluginEvaluatorId>,
+    runner_fills: BTreeSet<RunnerOp>,
+    world_fills: BTreeSet<String>,
+}
 
 fn collect_fills(
     fills: &[String],
@@ -188,6 +213,7 @@ fn collect_fills(
     let mut parsed_fills = BTreeSet::new();
     let mut evaluator_fills = BTreeSet::new();
     let mut runner_fills = BTreeSet::new();
+    let mut world_fills = BTreeSet::new();
     for raw_point in fills {
         match Fill::parse_in(raw_point, expected_namespace)? {
             Fill::Point(point) => {
@@ -199,10 +225,17 @@ fn collect_fills(
             Fill::Runner(op) => {
                 runner_fills.insert(op);
             }
-            Fill::WorldPoint => {}
+            Fill::WorldPoint(point) => {
+                world_fills.insert(point);
+            }
         }
     }
-    Ok((parsed_fills, evaluator_fills, runner_fills))
+    Ok(CollectedFills {
+        fills: parsed_fills,
+        evaluator_fills,
+        runner_fills,
+        world_fills,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,6 +245,7 @@ pub struct DeclaredPlugin {
     fills: BTreeSet<ExtensionPoint>,
     evaluator_fills: BTreeSet<PluginEvaluatorId>,
     runner_fills: BTreeSet<RunnerOp>,
+    world_fills: BTreeSet<String>,
 }
 
 impl DeclaredPlugin {
@@ -268,13 +302,19 @@ impl DeclaredPlugin {
                 });
             }
         }
-        let (fills, evaluator_fills, runner_fills) = collect_fills(&fills, expected_namespace)?;
+        let CollectedFills {
+            fills,
+            evaluator_fills,
+            runner_fills,
+            world_fills,
+        } = collect_fills(&fills, expected_namespace)?;
         Ok(Self {
             namespace: expected_namespace.clone(),
             name,
             fills,
             evaluator_fills,
             runner_fills,
+            world_fills,
         })
     }
 
@@ -308,6 +348,11 @@ impl DeclaredPlugin {
         self.runner_fills.contains(&RunnerOp::Wake)
             && self.runner_fills.contains(&RunnerOp::Poll)
             && self.runner_fills.contains(&RunnerOp::End)
+    }
+
+    #[must_use]
+    pub fn fills_world_point(&self, point: &str) -> bool {
+        self.world_fills.contains(point)
     }
 
     pub fn begin_call(&self, id: String, point: ExtensionPoint) -> Result<ActiveCall, PluginError> {
@@ -472,7 +517,6 @@ pub struct PluginHost {
     set: Option<PluginSet>,
     live: BTreeMap<Namespace, LivePlugin>,
     call_timeout: Duration,
-    world: Option<Arc<GrantedProcess<StubProcess>>>,
 }
 
 impl fmt::Debug for LivePlugin {
@@ -483,10 +527,6 @@ impl fmt::Debug for LivePlugin {
     }
 }
 
-const SCENARIO_CONFIG_DIR: &str = "/scenario/config";
-const SCENARIO_ROOTS_DIR: &str = "/scenario/state/roots";
-const SCENARIO_ARTIFACTS_DIR: &str = "/scenario/share/artifacts";
-
 impl PluginHost {
     #[must_use]
     pub fn new(set: Option<&PluginSet>) -> Self {
@@ -494,28 +534,6 @@ impl PluginHost {
             set: set.cloned(),
             live: BTreeMap::new(),
             call_timeout: DEFAULT_CALL_TIMEOUT,
-            world: None,
-        }
-    }
-
-    #[must_use]
-    pub fn with_world_process(mut self, roster: RosterSpec, stubs: Vec<ProcessStub>) -> Self {
-        let roots = WorldRoots {
-            config: PathBuf::from(SCENARIO_CONFIG_DIR),
-            granted: PathBuf::from(SCENARIO_ROOTS_DIR),
-            artifacts: PathBuf::from(SCENARIO_ARTIFACTS_DIR),
-        };
-        self.world = Some(Arc::new(GrantedProcess::new(
-            roster,
-            roots,
-            StubProcess::new(stubs),
-        )));
-        self
-    }
-
-    pub fn set_world_now(&self, at: String) {
-        if let Some(world) = &self.world {
-            world.executor().set_now(at);
         }
     }
 
@@ -632,49 +650,75 @@ impl PluginHost {
         Ok((active.id().to_owned(), reply))
     }
 
-    pub fn exchange_world(&mut self, point: &str, args: Value) -> Result<Value, String> {
-        let ns = self.installation_namespace(point)?;
-        self.ensure_started(&ns)
-            .map_err(|e| format!("{point}: {e}"))?;
+    pub fn call_world(&mut self, point: &str, args: Value) -> Result<Value, PluginError> {
+        let ns = self.find_world_filler(point)?;
         let call_timeout = self.call_timeout;
         let plugin = self
             .live
             .get_mut(&ns)
-            .ok_or_else(|| format!("NO_INSTALLATION: {point}: {ns} is not started"))?;
+            .ok_or_else(|| PluginError::NotConfigured {
+                namespace: ns.as_str().to_owned(),
+            })?;
         let id = format!("w-{}", plugin.next_call_id);
         plugin.next_call_id = plugin.next_call_id.saturating_add(1);
+        let call = StdioFrame::Call {
+            id: id.clone(),
+            point: point.to_owned(),
+            args: Some(args),
+            wrap: None,
+        };
         let deadline = CallDeadline::start(call_timeout);
-        let transport = &mut plugin.transport;
-        let mut exchange = |args| {
-            let call = StdioFrame::Call {
-                id: id.clone(),
-                point: point.to_owned(),
-                args: Some(args),
-                wrap: None,
-            };
-            transport.exchange(&call, deadline)
-        };
-        let reply = match &self.world {
-            Some(world) => world
-                .exchange_granted(point, args, exchange)
-                .map_err(|refusal| format!("{}: {}", refusal.code(), refusal.message()))?,
-            None => exchange(args),
-        };
-        world_reply(&id, point, reply.map_err(|e| format!("{point}: {e}"))?)
+        let reply = plugin.transport.exchange(&call, deadline)?;
+        match reply {
+            StdioFrame::Answer { id: rid, value } if rid == id => Ok(value),
+            StdioFrame::Error {
+                id: rid,
+                code,
+                message,
+            } if rid == id => Err(match plugin.transport.refused_by() {
+                Some(by) => PluginError::Refused { by, code, message },
+                None => PluginError::Reported { code, message },
+            }),
+            StdioFrame::Answer { id: actual, .. } | StdioFrame::Error { id: actual, .. } => {
+                Err(PluginError::CallIdMismatch {
+                    expected: id,
+                    actual,
+                })
+            }
+            StdioFrame::Declare { .. } | StdioFrame::Call { .. } => {
+                Err(PluginError::InvalidAnswer {
+                    message: String::from("expected answer or error reply"),
+                })
+            }
+        }
     }
 
-    fn installation_namespace(&self, point: &str) -> Result<Namespace, String> {
-        self.set
+    fn find_world_filler(&mut self, point: &str) -> Result<Namespace, PluginError> {
+        if let Some((ns, _)) = self
+            .live
+            .iter()
+            .find(|(_, live)| live.declared.fills_world_point(point))
+        {
+            return Ok(ns.clone());
+        }
+        let namespaces: Vec<Namespace> = self
+            .set
             .as_ref()
-            .and_then(|set| {
-                set.sources
-                    .iter()
-                    .find(|(_, source)| matches!(source, PluginSource::Module(_)))
-            })
-            .map(|(ns, _)| ns.clone())
-            .ok_or_else(|| {
-                format!("NO_INSTALLATION: {point} needs the installation; run the scenario with telar test")
-            })
+            .map_or_else(Vec::new, |set| set.sources.keys().cloned().collect());
+        for ns in namespaces {
+            self.ensure_started(&ns)?;
+            if self
+                .live
+                .get(&ns)
+                .is_some_and(|live| live.declared.fills_world_point(point))
+            {
+                return Ok(ns);
+            }
+        }
+        Err(PluginError::UnregisteredPoint {
+            point: point.to_owned(),
+            plugin: String::from("installation"),
+        })
     }
 
     pub fn shutdown(&mut self) -> Result<(), PluginError> {
@@ -716,14 +760,7 @@ impl PluginHost {
                     })?;
                 Box::new(StdioTransport::spawn(process, cmd)?)
             }
-            PluginSource::Module(factory) => {
-                let process = self.world.as_ref().map(|world| {
-                    let shared = Arc::clone(world);
-                    let process: Arc<dyn WorldProcess> = shared;
-                    process
-                });
-                factory.open(startup, process)?
-            }
+            PluginSource::Module(factory) => factory.open(startup)?,
         };
         let frame = transport.declare(startup)?;
         let empty = BTreeSet::new();
@@ -738,21 +775,6 @@ impl PluginHost {
             },
         );
         Ok(())
-    }
-}
-
-fn world_reply(id: &str, point: &str, reply: StdioFrame) -> Result<Value, String> {
-    match reply {
-        StdioFrame::Answer { id: rid, value } if rid == id => Ok(value),
-        StdioFrame::Error {
-            id: rid,
-            code,
-            message,
-        } if rid == id => Err(format!("{code}: {message}")),
-        StdioFrame::Answer { .. }
-        | StdioFrame::Error { .. }
-        | StdioFrame::Call { .. }
-        | StdioFrame::Declare { .. } => Err(format!("{point}: unexpected reply frame")),
     }
 }
 

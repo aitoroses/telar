@@ -1,66 +1,90 @@
 # Actions
 
-An action is a declared world effect that a protocol step calls after its needs hold ([ADR 0007](../adr/0007-the-core-fixes-each-interfaces-shape-and-the-installation-fills-it.md), [ADR 0013](../adr/0013-plugins-get-the-four-powers-only-through-grants.md)). The core defines the action declaration shape and records every request and outcome on the trail. `telar host` executes built-in std actions under the roster's grants.
+An action is a declared world effect that a protocol step calls after its needs hold ([ADR 0007](../adr/0007-the-core-fixes-each-interfaces-shape-and-the-installation-fills-it.md), [ADR 0013](../adr/0013-plugins-get-the-four-powers-only-through-grants.md)). The core defines the action declaration shape and records every request and outcome on the trail. `telar host` runs each requested action: an installation's own actions in its QuickJS, through the `action:run` fill point, and four std actions in Rust.
 
-## Action declaration shape
+## Declare an action
 
-Declare an action with `action(id, def)` from `telar/spec`. `telar` compiles each declaration into an `actionDecl` object inside `telar.spec/1`.
+Declare an action with `defineAction` from `telar/spec`. The piece is both the handle a step calls and the implementation the host runs, so a declared action always has something that runs it. List it in `defineInstallation({ actions })`:
 
-An action id has the form `<installation>/action/<name>/<version>`, the same form as runner and source ids. std actions are `telar.std/action/<name>/1`. `telar check` and `telar host` refuse any other id:
+```ts
+const deploy = defineAction({
+  id: "acme/action/deploy/1",
+  input: contract("deploy-in", { service: t.string({ nonEmpty: true }) }),
+  output: contract("deployed", { stdout: t.string() }),
+  run: ({ service }, powers) => {
+    const out = powers.process({ executable: "/usr/local/bin/deploy", args: [service] });
+    if (out.exitCode !== 0) throw new ActionError("DEPLOY_FAILED", out.stderr.trim());
+    return { stdout: out.stdout };
+  },
+});
 
-| Code | When | Fix |
-| --- | --- | --- |
-| `ACTION_ID_RENAMED` | The id is a retired std id, such as `telar.process` | Rename it to the id the refusal names, such as `telar.std/action/process/1` |
-| `INVALID_ACTION_ID` | The id does not have the form `<installation>/action/<name>/<version>` | Rename the action to that form |
+export const acme = defineInstallation({ name: "acme", actions: [deploy], capabilities: ["process"], spec: … });
+```
+
+`telar` compiles each action into an `actionDecl` object inside `telar.spec/1`. `run` stays in the installation.
 
 | Field | Type | Required | Purpose |
 | --- | --- | --- | --- |
+| `id` | `<installation>/action/<name>/<version>` | Yes | The namespace is the installation's name. std actions are `telar.std/action/<name>/1` |
 | `input` | struct contract | Yes | Validates arguments passed when a step calls the action |
-| `output` | contract | Yes | Declares the action's result shape |
+| `output` | contract | Yes | The shape `run` returns. The host checks it before recording |
+| `run` | `(input, powers) => output` | Yes | Does the effect. Refuse with `throw new ActionError(code, message)` |
 | `class` | authorization class | No | Names the risk or authorization class governing the action |
 | `revert` | action | No | Names the compensating action for rollback |
 | `release` | action | No | Names the cleanup action on cancel or close |
 | `reversible` | boolean | No | Marks whether the action can be reverted (defaults to `false`) |
 | `guide` | guide template | No | Renders context text for the action |
 
-A protocol step invokes an action inside `then` by calling the handle (`runCmd({ ... })`). When the step runs, the engine validates the evaluated arguments against `input` and appends an `action-requested` fact. `telar host` executes each pending action and appends an `action-completed` fact. See [Trail](trail.md) for both fact payloads.
+A protocol step invokes an action inside `then` by calling the handle (`deploy({ ... })`). When the step runs, the engine validates the evaluated arguments against `input` and appends an `action-requested` fact. `telar host` runs each pending action and appends an `action-completed` fact. See [Trail](trail.md) for both fact payloads. A host that stops between the effect and the record runs the action again, so `run` must give the same kind of outcome for the same input. `checkAction` from `telar/contract` tests that, and the rest of what the host relies on. See [Write an action](../how-to/write-an-action.md).
 
-In scenarios (`telar check` and `telar test`), `world.actions` supplies stub return values for called actions instead of running host commands.
+In scenarios (`telar check` and `telar test`), `world.actions` supplies stub return values for called actions instead of running them.
+
+## Admission
+
+`telar check` and `telar host` refuse a spec whose actions cannot run. `telar adopt` refuses the id forms.
+
+| Code | When | Fix |
+| --- | --- | --- |
+| `ACTION_ID_RENAMED` | The id is a retired std id, such as `telar.process` | Rename it to the id the refusal names, such as `telar.std/action/process/1` |
+| `INVALID_ACTION_ID` | The id does not have the form `<installation>/action/<name>/<version>` | Rename the action to that form |
+| `UNKNOWN_ACTION` | Neither the host nor the installation's `actions` runs the id | Declare it with `defineAction` and list it in `defineInstallation({ actions })`. A std action that runs in the installation, such as `stdActions.gitFetch`, is listed the same way |
+| `INVALID_ACTION` | `defineAction` gets a malformed id, or `defineInstallation` gets an action outside its namespace or the same id twice | Use an id in the installation's namespace, once |
 
 ## Grants and secrets
 
-`telar host` issues grants from `roster.grants[grantee]`. Every built-in std action accepts an optional string argument `grantee` that defaults to `"telar.std"`. Missing or narrow grants record `action-completed` with `ok: false` and code `GRANT_REFUSED`.
+`telar host` grants each action's powers from `roster.grants[<namespace>]`, where the namespace is the part of the action id before `/action/`. `acme/action/deploy/1` runs under `roster.grants.acme`, and every std action runs under `roster.grants["telar.std"]`. Missing or narrow grants record `action-completed` with `ok: false` and code `GRANT_REFUSED`. A process call whose `cwd` leaves the checkout records `CWD_OUTSIDE_CHECKOUT`.
 
 | Grant key | Shape | Matching rule |
 | --- | --- | --- |
 | `process` | `{ executable, args? \| argsPrefix? }[]` | Exact argv match with `args`, prefix match with `argsPrefix`, or empty argv when both are omitted. Setting both fails admission. |
-| `roots` | `{ root }[]` | A relative path under the installation's `state/<installation>/roots/` directory, without `..` segments; `config` and `artifacts` are reserved. The grantee's pieces see it in `powers.roots` ([Seat runners](runners.md#powers)). |
+| `files` | `{ root }[]` | Clean root path without `..` segments. |
 | `network` | `{ scheme?, authority, methods?, pathPrefixes? }[]` | Defaults `scheme` to `"https"`, `methods` to `["GET"]`, and `pathPrefixes` to `["/"]`. Allowed methods are `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and `HEAD`. |
 | `clock` | boolean | Grants access to the wall clock. |
 | `git` | `{ repos, pushBranches }` | Allows `telar.std/action/git-push/1` only for listed `owner/name` repos and branches. |
 
 Actions that accept `secretRef` read the named key from `$XDG_CONFIG_HOME/telar/<name>/secrets.json` (default `~/.config/telar/<name>/secrets.json`). A missing secret records `SECRET_NOT_FOUND`.
 
-## Built-in std actions
+## std actions
 
-`telar host` dispatches seven built-in std actions.
+`stdActions` from `telar/std` holds the seven std actions. Three run in the installation, so list them in `defineInstallation({ actions })` when a step calls them: `process`, `gitFetch` and `gitGrepCount`. The other four run in the host and need no listing: `network`, `gitPush`, `githubChecks` and `githubMerge`. They move to the installation when the network power and the `git` grant reach it.
+
+`gitFetch` and `gitGrepCount` run `git` in `repoDir`, which the checkout contains, so their `process` grant pins the subcommand, not the directory: `{ executable: "git", argsPrefix: ["fetch"] }` or `["grep"]`, no longer `["-C", <dir>]`.
 
 ### `telar.std/action/process/1`
 
-Runs an OS command under a `process` grant.
+`stdActions.process`, run in the installation. Runs an OS command under a `process` grant.
 
 | Argument | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
 | `executable` | string | Yes | none | Command name or path |
 | `args` | string[] | No | `[]` | Command arguments |
-| `cwd` | string | No | none | Working directory |
-| `grantee` | string | No | `"telar.std"` | Roster grant key |
+| `cwd` | string | No | the checkout | Working directory, relative to the checkout |
 
 Returns `{ exitCode: number, stdout: string, stderr: string }`.
 
 ### `telar.std/action/network/1`
 
-Sends an HTTP or HTTPS request under a `network` grant.
+`stdActions.network`, run in the host. Sends an HTTP or HTTPS request under a `network` grant.
 
 | Argument | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
@@ -70,13 +94,12 @@ Sends an HTTP or HTTPS request under a `network` grant.
 | `method` | HTTP method | No | `"GET"` | `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, or `DELETE` |
 | `body` | string | No | none | Request body |
 | `secretRef` | string | No | none | Secret sent as `Authorization: Bearer <token>` |
-| `grantee` | string | No | `"telar.std"` | Roster grant key |
 
 Returns `{ status: number, body: string }`.
 
 ### `telar.std/action/git-push/1`
 
-Pushes `HEAD` of a local repository to a granted remote branch under `process` (`git`) and `git` grants. It refuses force pushes, refspecs starting with `+` or `:`, branches pinned in `openReadingHeads`, and non-fast-forward updates.
+`stdActions.gitPush`, run in the host. Pushes `HEAD` of a local repository to a granted remote branch under `process` (`git`) and `git` grants. It refuses force pushes, refspecs starting with `+` or `:`, branches pinned in `openReadingHeads`, and non-fast-forward updates.
 
 | Argument | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
@@ -86,40 +109,37 @@ Pushes `HEAD` of a local repository to a granted remote branch under `process` (
 | `remote` | string | No | `"origin"` | Git remote name |
 | `refspec` | string | No | none | Checked for history-rewriting prefixes |
 | `force` | boolean | No | `false` | `true` is always refused |
-| `openReadingHeads` | `{ branch, head }[] \| Record<string, string>` | No | `{}` | Pins listed branches against pushes |
-| `grantee` | string | No | `"telar.std"` | Roster grant key |
+| `openReadingHeads` | `{ branch, head }[]` | No | `[]` | Pins listed branches against pushes |
 
 Returns `{ repo: string, remote: string, branch: string, localHead: string, stdout: string, stderr: string }`.
 
 ### `telar.std/action/git-fetch/1`
 
-Runs `git -C <repoDir> fetch -q <remote> <rev>` under a `process` grant.
+`stdActions.gitFetch`, run in the installation. Runs `git fetch -q <remote> <rev>` in `repoDir` under a `process` grant for `git`. It refuses a `remote` or `rev` that is empty, starts with `-` or `+`, or holds a space or control character, with `INVALID_INPUT`.
 
 | Argument | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
-| `repoDir` | string | Yes | none | Local git repository path |
+| `repoDir` | string | Yes | none | Repository directory, relative to the checkout |
 | `rev` | string | Yes | none | Revision or ref to fetch |
 | `remote` | string | No | `"origin"` | Git remote name |
-| `grantee` | string | No | `"telar.std"` | Roster grant key |
 
 Returns `{ fetched: string, stdout: string }`.
 
 ### `telar.std/action/git-grep-count/1`
 
-Runs `git -C <repoDir> grep -c -F -- <pattern> [paths...]` under a `process` grant.
+`stdActions.gitGrepCount`, run in the installation. Runs `git grep -c -F -- <pattern> [paths...]` in `repoDir` under a `process` grant for `git`. No match returns `[]`.
 
 | Argument | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
-| `repoDir` | string | Yes | none | Local git repository path |
+| `repoDir` | string | Yes | none | Repository directory, relative to the checkout |
 | `pattern` | string | Yes | none | Fixed-string search pattern |
 | `paths` | string[] | No | `[]` | Optional path filters |
-| `grantee` | string | No | `"telar.std"` | Roster grant key |
 
 Returns an array of `{ file: string, count: number }`.
 
 ### `telar.std/action/github-checks/1`
 
-Reads GitHub check runs and commit statuses for a commit under a `network` grant.
+`stdActions.githubChecks`, run in the host. Reads GitHub check runs and commit statuses for a commit under a `network` grant.
 
 | Argument | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
@@ -128,13 +148,12 @@ Reads GitHub check runs and commit statuses for a commit under a `network` grant
 | `apiScheme` | `"http" \| "https"` | No | `"https"` | GitHub API scheme |
 | `apiAuthority` | string | No | `"api.github.com"` | GitHub API host or `host:port` |
 | `secretRef` | string | No | none | Secret sent as a Bearer token |
-| `grantee` | string | No | `"telar.std"` | Roster grant key |
 
-Returns an object mapping each check name to `"green"`, `"pending"`, or `"failed"`.
+Returns an array of `{ name: string, state: "green" | "pending" | "failed" }`, sorted by name.
 
 ### `telar.std/action/github-merge/1`
 
-Verifies the merge gate and merges a GitHub pull request under a `network` grant. The merge gate checks that the pull request is open, its head SHA equals `head`, every name in `requiredChecks` is `"green"`, and `readingHeads` contains at least `requiredReadings` entries that all match `head`.
+`stdActions.githubMerge`, run in the host. Verifies the merge gate and merges a GitHub pull request under a `network` grant. The merge gate checks that the pull request is open, its head SHA equals `head`, every name in `requiredChecks` is `"green"`, and `readingHeads` contains at least `requiredReadings` entries that all match `head`.
 
 | Argument | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
@@ -148,23 +167,25 @@ Verifies the merge gate and merges a GitHub pull request under a `network` grant
 | `apiScheme` | `"http" \| "https"` | No | `"https"` | GitHub API scheme |
 | `apiAuthority` | string | No | `"api.github.com"` | GitHub API host or `host:port` |
 | `secretRef` | string | No | none | Secret sent as a Bearer token |
-| `grantee` | string | No | `"telar.std"` | Roster grant key |
 
 Returns `{ merged: boolean, sha: string, message: string }`.
 
 ## Error codes
 
-When an action fails or is refused, `telar host` records `action-completed` with `ok: false`, a `code`, and `{ message }` in `output`.
+When an action fails or is refused, `telar host` records `action-completed` with `ok: false`, a `code`, and `{ message }` in `output`. The code an installation action throws with `ActionError` is recorded as it is.
 
 | Code | Meaning |
 | --- | --- |
-| `UNSUPPORTED_ACTION` | Action id has no host handler |
-| `INVALID_ARGS` | Missing or wrong-typed argument in `action-requested` |
+| `UNKNOWN_ACTION` | The installation runs no action with this id |
+| `INVALID_OUTPUT` | The action returned output that does not match its declared `output` |
+| `ACTION_ERROR` | The installation did not answer the `action:run` call |
+| `HANDLER_ERROR` | `run` threw an error without a code; throw `ActionError(code, message)` instead |
+| `CWD_OUTSIDE_CHECKOUT` | A process call's `cwd` leaves the checkout |
+| `INVALID_ARGS` | Missing or wrong-typed argument to a std action that runs in the host |
 | `INVALID_INPUT` | Action argument failed domain validation (such as an invalid repo slug or SHA) |
 | `GRANT_REFUSED` | Roster lacks a matching grant for the requested power |
 | `SECRET_NOT_FOUND` | `secretRef` is missing from `secrets.json` |
 | `SECRET_ERROR` | `secrets.json` could not be read or parsed |
-| `PROCESS_EFFECT_FAILED` | OS process failed to spawn or complete |
 | `NETWORK_ERROR` | HTTP transport failed |
 | `HISTORY_REWRITE_REFUSED` | `telar.std/action/git-push/1` refused `force: true` or a rewriting refspec |
 | `PUSH_NOT_GRANTED` | Repo or branch is absent from the `git` grant |
@@ -177,13 +198,11 @@ When an action fails or is refused, `telar host` records `action-completed` with
 
 ## Example
 
-Save an installation that declares `telar.std/action/process/1` and grants `echo hello` to `telar.std`:
+Save an installation that lists `stdActions.process` and grants `echo hello` to `telar.std`:
 
 ```ts
 import { scenario } from "telar/scenario";
 import {
-  action,
-  contract,
   defineClass,
   defineInstallation,
   fields,
@@ -193,20 +212,10 @@ import {
   step,
   t,
 } from "telar/spec";
+import { stdActions } from "telar/std";
 
 const lead = role("lead", { view: "all" });
 const ops = defineClass("ops", { authorized: [lead] });
-const runCmd = action("telar.std/action/process/1", {
-  input: contract("proc-in", {
-    executable: t.string({ nonEmpty: true }),
-    args: t.array(t.string()),
-  }),
-  output: contract("proc-out", {
-    exitCode: t.int(),
-    stdout: t.string(),
-    stderr: t.string(),
-  }),
-});
 const taskData = fields({
   message: t.string({ nonEmpty: true }),
 });
@@ -219,13 +228,15 @@ const task = protocol("task", {
     step("run", {
       from: "open",
       to: "done",
-      then: [runCmd({ executable: "echo", args: ["hello"] })],
+      then: [stdActions.process({ executable: "echo", args: ["hello"] })],
     }),
   ],
 });
 
 export const demo = defineInstallation({
   name: "demo",
+  actions: [stdActions.process],
+  capabilities: ["process"],
   spec: ({ name }) =>
     installation({
       name,
@@ -305,7 +316,7 @@ telar check
 ```
 
 ```text
-CHECKED action-demo (1 scenarios, replay ok, cases 9eeb9610408c31b186a603a157b3e03552492b15629aab1235be528d1a4d5074)
+CHECKED action-demo (1 scenarios, replay ok, cases 5289bdcdc9d7bc2554022c85e653726c0e6e732c7e98e32f7755434cf60faa8b)
 ```
 
 ```sh

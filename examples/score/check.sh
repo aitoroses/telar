@@ -29,12 +29,20 @@ cp "$team/telar" "$team"/installation.{mjs,d.mts} "$team/new-team/"
   lock="$(<telar.lock)"
   ./telar check
   test "$lock" = "$(<telar.lock)"
+  ./telar build installation.mjs installation.d.mts --out "$work/bundle" >/dev/null
 )
+name="$(jq -r .name "$work/bundle/score.telar.json")"
+if [ "$name" != score ]; then
+  echo "examples/score: telar build wrote a bundle named $name, not score." >&2
+  exit 1
+fi
 
-pnpm --dir examples/score install --frozen-lockfile --silent
-build="$work/build"
+pnpm --dir packages/telar install --frozen-lockfile --silent
+pnpm --dir packages/telar --silent build
+build="$work/repo/examples/score"
 copy "$build"
-ln -s "$repo/examples/score/node_modules" "$build/node_modules"
+ln -s "$repo/packages" "$work/repo/packages"
+pnpm --dir "$build" install --frozen-lockfile --silent
 pnpm --dir "$build" --silent bundle >/dev/null
 rebuilt="$build/installation.mjs"
 sha="$(node -e 'process.stdout.write(require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex"))' "$rebuilt")"
@@ -44,4 +52,4 @@ if [ "$sha" != "$locked" ]; then
   echo "Run pnpm bundle in examples/score, then telar check to lock the new bundle." >&2
   exit 1
 fi
-echo "examples/score: team runs standalone; bundle is the build of installation.ts ($sha)"
+echo "examples/score: team runs standalone; bundle is the build of installation.ts ($sha) and telar build packs it"

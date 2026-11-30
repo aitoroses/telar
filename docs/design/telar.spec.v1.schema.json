@@ -1057,7 +1057,7 @@
         "argsPrefix": { "type": "array", "items": { "type": "string" } }
       }
     },
-    "rootGrantDecl": {
+    "filesGrantDecl": {
       "type": "object",
       "additionalProperties": false,
       "required": ["root"],
@@ -1081,6 +1081,10 @@
           "type": "array",
           "minItems": 1,
           "items": { "type": "string", "minLength": 1 }
+        },
+        "secrets": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
         }
       }
     },
@@ -1097,9 +1101,10 @@
       "additionalProperties": false,
       "properties": {
         "process": { "type": "array", "items": { "$ref": "#/$defs/processGrantDecl" } },
-        "roots": { "type": "array", "items": { "$ref": "#/$defs/rootGrantDecl" } },
+        "files": { "type": "array", "items": { "$ref": "#/$defs/filesGrantDecl" } },
         "network": { "type": "array", "items": { "$ref": "#/$defs/networkGrantDecl" } },
         "clock": { "type": "boolean" },
+        "read": { "type": "boolean" },
         "git": { "$ref": "#/$defs/gitGrantDecl" }
       }
     },
