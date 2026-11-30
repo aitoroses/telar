@@ -1,7 +1,8 @@
 use super::config_imports::{ImportRef, exports_declare, exports_value, parse_imports};
+use super::home::files_for_dir;
 use super::installation::{
     CONFIG, LOCK, LoadedImport, candidate_lock, plugin_factory, plugin_factory_with_transport,
-    prepare_module, read_module, verify_source,
+    prepare_module, read_module_in, verify_source,
 };
 use super::js_transport::{JsTransport, installation_capabilities};
 use super::observers::validate_observers_with_installation;
@@ -68,9 +69,10 @@ struct EvaluatedCheck {
 
 pub(super) fn cmd_init(
     source: &str,
+    cwd: &Path,
     streams: &mut Streams<'_, impl Write, impl Write>,
 ) -> io::Result<ExitCode> {
-    match init(source) {
+    match init(source, cwd) {
         Ok(()) => {
             writeln!(streams.out, "INITIALIZED {CONFIG}")?;
             Ok(ExitCode::SUCCESS)
@@ -86,9 +88,10 @@ pub(super) fn cmd_init(
 }
 
 pub(super) fn cmd_check_config(
+    dir: &Path,
     streams: &mut Streams<'_, impl Write, impl Write>,
 ) -> io::Result<ExitCode> {
-    match check_config() {
+    match check_config(dir) {
         Ok(checked) => {
             writeln!(
                 streams.out,
@@ -121,8 +124,8 @@ pub(super) struct HostAdmitted {
     pub loaded_imports: Vec<LoadedImport>,
 }
 
-pub(super) fn admit_config_for_host() -> Result<HostAdmitted, Refusal> {
-    let admitted = admitted_config().map_err(check_refusal)?;
+pub(super) fn admit_config_for_host(dir: &Path) -> Result<HostAdmitted, Refusal> {
+    let admitted = admitted_config(dir).map_err(check_refusal)?;
     let plugins =
         configured_plugins_with_transport(&admitted.source, admitted.module, admitted.transport)
             .map_err(|err| check_refusal(ConfigFailure::Failed(err)))?;
@@ -162,14 +165,15 @@ fn require_named_export(source: &str, text: &str, name: &str) -> Result<(), Conf
     )))
 }
 
-fn init(source: &str) -> Result<(), ConfigFailure> {
-    let (files, path) = grant_for_path(CONFIG)?;
-    match files.read_to_string(&path) {
+fn init(source: &str, cwd: &Path) -> Result<(), ConfigFailure> {
+    let files = files_for_dir(cwd)?;
+    let path = CONFIG;
+    match files.read_to_string(path) {
         Err(FilesError::NotFound { .. }) => {}
         Ok(_) => return Err(format!("{CONFIG} already exists").into()),
         Err(err) => return Err(err.to_string().into()),
     }
-    let bytes = read_module(source).map_err(|err| unreadable_installation(source, err))?;
+    let bytes = read_module_in(cwd, source).map_err(|err| unreadable_installation(source, err))?;
     let module = prepare_module(source, verify_source(source, &bytes)?)?;
     let lock = candidate_lock([(source, bytes.as_slice())])?;
     let (namespace, _) = plugin_factory(source, module)?;
@@ -184,7 +188,7 @@ fn init(source: &str) -> Result<(), ConfigFailure> {
     let ts_config = add_types_paths(&path_mappings)?;
     write_if_same(&files, TS_CONFIG_PATH, &ts_config)?;
     write_if_same(&files, LOCK, &lock)?;
-    Ok(write_if_same(&files, &path, &config)?)
+    Ok(write_if_same(&files, path, &config)?)
 }
 
 fn write_editor_types<'a>(
@@ -256,13 +260,13 @@ fn admit_world(
     admit_installation_actions(transport, spec)
 }
 
-fn admitted_config() -> Result<AdmittedConfig, ConfigFailure> {
-    let (files, path) = grant_for_path(CONFIG)?;
+fn admitted_config(dir: &Path) -> Result<AdmittedConfig, ConfigFailure> {
+    let files = files_for_dir(dir)?;
     let text = files
-        .read_to_string(&path)
+        .read_to_string(CONFIG)
         .map_err(|err| format!("{CONFIG}: {err}"))?;
-    let collected = collect_modules(&text)?;
-    check_config_types(&text, &collected)?;
+    let collected = collect_modules(dir, &text)?;
+    check_config_types(dir, &text, &collected)?;
     let evaluated = evaluate_for_check(&text, &collected)?;
     let mut loaded_imports = Vec::with_capacity(evaluated.loaded_imports.len());
     for source in &evaluated.loaded_imports {
@@ -308,13 +312,13 @@ fn admitted_config() -> Result<AdmittedConfig, ConfigFailure> {
     })
 }
 
-fn check_config() -> Result<CheckedInstallation, ConfigFailure> {
-    let mut admitted = admitted_config()?;
+fn check_config(dir: &Path) -> Result<CheckedInstallation, ConfigFailure> {
+    let mut admitted = admitted_config(dir)?;
     let pack = installation_call(&mut admitted.transport, "install:pack", &admitted.config)?;
     let plugins =
         configured_plugins_with_transport(&admitted.source, admitted.module, admitted.transport)?;
     let scenario_count = run_pack(&admitted.raw_spec, &admitted.config, pack, &plugins)?;
-    let (files, _) = grant_for_path(CONFIG)?;
+    let files = files_for_dir(dir)?;
     files
         .replace_string(LOCK, &admitted.lock)
         .map_err(|err| err.to_string())?;
@@ -328,7 +332,7 @@ fn check_config() -> Result<CheckedInstallation, ConfigFailure> {
     })
 }
 
-fn collect_modules(config: &str) -> Result<BTreeMap<String, CollectedModule>, String> {
+fn collect_modules(dir: &Path, config: &str) -> Result<BTreeMap<String, CollectedModule>, String> {
     let mut modules: BTreeMap<String, CollectedModule> = BTreeMap::new();
     let mut visited = BTreeSet::from([String::from(CONFIG)]);
     let mut queue = VecDeque::new();
@@ -346,7 +350,7 @@ fn collect_modules(config: &str) -> Result<BTreeMap<String, CollectedModule>, St
         if !visited.insert(item.source.clone()) {
             continue;
         }
-        let bytes = read_module(&item.source)?;
+        let bytes = read_module_in(dir, &item.source)?;
         let text = str::from_utf8(&bytes)
             .map_err(|err| format!("{}: {err}", item.source))?
             .to_owned();
@@ -438,6 +442,7 @@ fn select_installation(
 }
 
 fn check_config_types(
+    dir: &Path,
     text: &str,
     collected: &BTreeMap<String, CollectedModule>,
 ) -> Result<(), String> {
@@ -454,7 +459,7 @@ fn check_config_types(
                 target: decl_path,
             });
         } else {
-            add_local_types(&mut files, source, &module.text)?;
+            add_local_types(dir, &mut files, source, &module.text)?;
         }
     }
     let ts_config = add_types_paths(&path_mappings)?;
@@ -505,6 +510,7 @@ fn add_types_paths(mappings: &[PathMapping]) -> Result<String, String> {
 }
 
 fn add_local_types(
+    dir: &Path,
     files: &mut Vec<(String, String)>,
     source: &str,
     module_text: &str,
@@ -513,7 +519,9 @@ fn add_local_types(
     if let Some((stem, extension @ ("mjs" | "js"))) = source.rsplit_once('.') {
         let extension = if extension == "mjs" { "d.mts" } else { "d.ts" };
         let declarations = format!("{stem}.{extension}");
-        let (power, relative) = grant_for_path(&declarations)?;
+        let absolute = dir.join(&declarations);
+        let (power, relative) =
+            grant_for_path(absolute.to_str().ok_or("non-UTF-8 declarations path")?)?;
         match power.read_to_string(&relative) {
             Ok(text) => {
                 files.push((virtual_path(&declarations), text));

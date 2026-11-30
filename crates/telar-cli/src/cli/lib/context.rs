@@ -3,7 +3,6 @@ use super::home::{CliEnv, InstallationHome, files_for_dir};
 use super::installation::CONFIG;
 use super::refusal::cli_refusal;
 use serde_json::{Map, Value, json};
-use std::env;
 use std::path::{Path, PathBuf};
 use telar_core::case::Refusal;
 use telar_core::protocol::{ExactJson, parse_exact_json};
@@ -71,17 +70,18 @@ impl Context {
     }
 
     pub(super) fn config_dir(&self, cli_env: &CliEnv) -> Result<Option<PathBuf>, Refusal> {
-        if let Self::Config(dir) = self {
-            return Ok(Some(dir.clone()));
+        match self {
+            Self::Config(dir) => Ok(Some(dir.clone())),
+            Self::Seat(address) => match cli_env.cwd.as_deref().and_then(find_config) {
+                Some(dir) => same_instance(&address.installation, dir).map(Some),
+                None => self.home(cli_env)?.read_config_dir().map_err(home_error),
+            },
+            Self::Active(_) => self.home(cli_env)?.read_config_dir().map_err(home_error),
         }
-        if let Some(dir) = cli_env.cwd.as_deref().and_then(find_config) {
-            return Ok(Some(dir));
-        }
-        self.home(cli_env)?.read_config_dir().map_err(home_error)
     }
 
-    pub(super) fn enter_config_dir(&self, cli_env: &CliEnv) -> Result<PathBuf, Refusal> {
-        let dir = self.config_dir(cli_env)?.ok_or_else(|| {
+    pub(super) fn require_config_dir(&self, cli_env: &CliEnv) -> Result<PathBuf, Refusal> {
+        self.config_dir(cli_env)?.ok_or_else(|| {
             cli_refusal(
                 "NO_CONFIG",
                 format!(
@@ -90,16 +90,31 @@ impl Context {
                 ),
                 "Run telar where its telar.config.ts is, or run telar host there once.",
             )
-        })?;
-        env::set_current_dir(&dir).map_err(|err| {
-            cli_refusal(
-                "NO_CONFIG",
-                format!("{}: {err}", dir.display()),
-                "Run telar where its telar.config.ts is.",
-            )
-        })?;
-        Ok(dir)
+        })
     }
+}
+
+fn same_instance(instance: &str, dir: PathBuf) -> Result<PathBuf, Refusal> {
+    let found = config_instance_name(&dir).map_err(|msg| {
+        cli_refusal(
+            "INVALID_CONFIG",
+            msg,
+            "Fix telar.config.ts and run telar check.",
+        )
+    })?;
+    if found == instance {
+        return Ok(dir);
+    }
+    Err(cli_refusal(
+        "CONFIG_MISMATCH",
+        format!(
+            "TELAR_SEAT names instance {instance}, but the telar.config.ts found at {} is instance {found}",
+            dir.display()
+        ),
+        format!(
+            "Run telar outside instance {found}'s configuration, or unset TELAR_SEAT to act on {found}."
+        ),
+    ))
 }
 
 pub(super) fn seat_address(cli_env: &CliEnv) -> Result<Option<SeatAddress>, Refusal> {
