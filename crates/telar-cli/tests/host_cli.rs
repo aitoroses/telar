@@ -1092,6 +1092,7 @@ export default {{
 
         let v1 = world.host_once();
         assert_eq!(v1["stuckSeats"], json!([]));
+        assert_eq!(v1["seats"], json!([{"seat": "s-000001", "role": "reader"}]));
         assert!(world.read_log().contains("telar wait s-000001 · reader"));
         assert!(!world.read_log().contains("· lead"));
         assert_eq!(v1["unseatedDebts"].as_array().unwrap().len(), 1);

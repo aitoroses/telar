@@ -140,7 +140,7 @@ telar host --once
 On the first run, `telar host` creates the installation's home under XDG (`config`, `data/trail.sqlite`, `state`), runs one pass, and prints the `telar.show/1` host view:
 
 ```json
-{"awaitedChecks":[],"endedSeats":[],"format":"telar.show/1","nextDeadline":null,"openReceipts":[],"stuckSeats":[],"unreadSeats":[],"unseatedDebts":[],"view":"host"}
+{"awaitedChecks":[],"endedSeats":[],"format":"telar.show/1","nextDeadline":null,"openReceipts":[],"seats":[],"stuckSeats":[],"unreadSeats":[],"unseatedDebts":[],"view":"host"}
 ```
 
 To read the host view again without running a pass:

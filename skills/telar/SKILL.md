@@ -48,6 +48,7 @@ Every verb opens the trail, replays it, does one thing and exits. The engine dec
    telar show --trail "$TRAIL" --json
    ```
 
+   - `seats`: the active seats and their roles. Read one with `TELAR_SEAT=<installation>/<seat> telar show`.
    - `awaitedChecks`: checks an open case waits on, with the `args` an observation must match.
    - `unseatedDebts`: debts no active seat owes. When the step requires a seat label, the debt carries `seatLabel: {"key", "values"}`. Bind a seat for the role (with `labels: {<key>: <one of values>}` when `seatLabel` is set), or escalate.
    - `unreadSeats`: seats with delivered messages they have not read.

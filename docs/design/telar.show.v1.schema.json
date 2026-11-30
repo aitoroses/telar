@@ -265,6 +265,7 @@
         "brief": {"$ref": "#/$defs/brief"}
       }
     },
+    "activeSeat": {"type": "object", "additionalProperties": false, "required": ["seat", "role"], "properties": {"seat": {"$ref": "#/$defs/id"}, "role": {"$ref": "#/$defs/id"}}},
     "awaitedCheck": {"type": "object", "additionalProperties": false, "required": ["check", "args"], "properties": {"check": {"$ref": "#/$defs/id"}, "args": {"type": "object"}}},
     "unreadSeat": {
       "type": "object",
@@ -303,13 +304,14 @@
       }
     },
     "hostView": {
-      "description": "unseatedDebts are debts no active seat owes. unreadSeats are active seats with delivered messages they have not read. endedSeats are active seats whose admitted cases have all closed or been cancelled. stuckSeats are active seats marked stuck after a re-wake ended with unchanged work.",
+      "description": "seats are the active seats and their roles; a person reads one with TELAR_SEAT=<installation>/<seat> telar show. unseatedDebts are debts no active seat owes. unreadSeats are active seats with delivered messages they have not read. endedSeats are active seats whose admitted cases have all closed or been cancelled. stuckSeats are active seats marked stuck after a re-wake ended with unchanged work.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["format", "view", "awaitedChecks", "unseatedDebts", "unreadSeats", "openReceipts", "nextDeadline", "endedSeats", "stuckSeats"],
+      "required": ["format", "view", "seats", "awaitedChecks", "unseatedDebts", "unreadSeats", "openReceipts", "nextDeadline", "endedSeats", "stuckSeats"],
       "properties": {
         "format": {"const": "telar.show/1"},
         "view": {"const": "host"},
+        "seats": {"type": "array", "items": {"$ref": "#/$defs/activeSeat"}},
         "awaitedChecks": {"type": "array", "items": {"$ref": "#/$defs/awaitedCheck"}},
         "unseatedDebts": {"type": "array", "items": {"$ref": "#/$defs/debt"}},
         "unreadSeats": {"type": "array", "items": {"$ref": "#/$defs/unreadSeat"}},

@@ -529,6 +529,14 @@ fn unseated_debts(engine: &TrailEngine) -> Vec<Value> {
     debts.filter_map(|debt| uncovered(&debt, &seated)).collect()
 }
 
+fn seated(engine: &TrailEngine) -> Vec<Value> {
+    let seats = engine.seats().iter();
+    seats
+        .filter(|(_, s)| s.as_active().is_some())
+        .map(|(id, s)| json!({"seat": id.as_str(), "role": s.role().as_str()}))
+        .collect()
+}
+
 fn unread_seats(engine: &TrailEngine) -> Vec<Value> {
     let unread = active_seats(engine).filter_map(|sid| {
         let messages: Vec<Value> = (engine.seat_messages(sid).iter())
@@ -600,6 +608,7 @@ pub(super) fn host_view_with_home(
         "format": "telar.show/1",
         "view": "host",
         "awaitedChecks": checks,
+        "seats": seated(engine),
         "unseatedDebts": unseated_debts(engine),
         "unreadSeats": unread_seats(engine),
         "openReceipts": receipts,
