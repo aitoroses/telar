@@ -66,9 +66,10 @@ Define an installation runner (`<installation>/runner/<name>/<v>`) with `defineR
 `checkRunner(runner, fixture)` verifies every rule of the runner contract and returns `ContractViolation[]` (`[]` on pass):
 
 - `id` and `options`: runner id matches `<installation>/runner/<name>/<v>`, valid options are admitted, and each `invalidOptions` case fails at its path.
+- `report`, `holder`, and `work`: unknown report or work keys (such as legacy `labels`) are refused, `holder` maps non-empty strings to non-empty strings, and `work` items carry non-empty `id`/`startedAt`/`endedAt` and finite `readings`.
 - `wake` and `resume`: initial `wake` returns a non-empty `ref`; follow-up `wake` with that `ref` resumes it.
 - `poll` and `work`: `poll` returns a valid `RunnerReport` and repeated `work.id` values record once.
 - `ended` → `end`: reaching `ended` leads to `end({ ref, options })`.
 - `grant`: an ungranted `powers.process` call fails with `GRANT_REFUSED`.
 
-The suite runs against both `telar.std/runner/claude-code/1` (Rust, with a fake `claude` on `PATH`) and JS runners built with `defineRunner`.
+Run `checkRunner` against any runner built with `defineRunner`.

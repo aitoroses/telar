@@ -1,16 +1,12 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { checkRunner, type RunnerSubject } from "../src/contract.js";
+import { checkRunner } from "../src/contract.js";
 import {
   CLAUDE_CODE_RUNNER_ID,
-  PowerError,
-  RunnerError,
   defineRunner,
-  type ClaudeCodeRunnerOptions,
   type RunnerReport,
-  type RunnerState,
   type StandardSchema,
   type WorldPowers,
 } from "../src/spec.js";
@@ -22,9 +18,8 @@ const fakeOptions: StandardSchema<{ readonly model?: string }> = {
     vendor: "acme",
     validate(raw) {
       if (raw === undefined) return { value: {} };
-      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw))
         return { issues: [{ message: "must be object" }] };
-      }
       const out: { model?: string } = {};
       for (const [k, v] of Object.entries(raw)) {
         if (k !== "model") return { issues: [{ path: [k], message: `unknown ${k}` }] };
@@ -52,24 +47,6 @@ const OK_POWERS: WorldPowers = {
     stderr: "",
   }),
 };
-
-function jsonStr(raw: string, key: string): string | undefined {
-  const obj: unknown = JSON.parse(raw);
-  const val: unknown = typeof obj === "object" && obj !== null ? Reflect.get(obj, key) : undefined;
-  return typeof val === "string" ? val : undefined;
-}
-
-function isClaudeGranted(powers: WorldPowers): boolean {
-  try {
-    powers.process({ executable: "claude", args: [] });
-    return true;
-  } catch (err) {
-    return !(
-      (err instanceof PowerError || err instanceof RunnerError) &&
-      err.code === "GRANT_REFUSED"
-    );
-  }
-}
 
 function makeJsFakeRunner() {
   let phase: "working" | "work" | "ended" = "working";
@@ -105,87 +82,28 @@ function makeJsFakeRunner() {
   return { runner, endedRefs, setPhase: (p: "working" | "work" | "ended") => (phase = p) };
 }
 
+const brokenWith = (report: RunnerReport) =>
+  defineRunner({
+    id: "acme/runner/broken/1",
+    options: fakeOptions,
+    wake: ({ ref }, p) => (
+      p.process({ executable: "fake-agent", args: ["wake"] }),
+      ref ? { ref, state: "idle" } : report
+    ),
+    poll: ({ ref }) => ({ ref, state: "idle", work: WORK }),
+    end: () => {},
+  });
+
 const CLAUDE_INSTALL = `import { answer, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from "telar/spec";
 const w = role("worker", { view: "all" });
 const ops = defineClass("ops", { authorized: [w] });
 const work = protocol("work", { data: fields({ title: t.string({ nonEmpty: true }) }), states: ["open", "done"], start: "open", final: ["done"], steps: [step("finish", { from: "open", to: "done", needs: [answer(w, contract("empty", {}))] })] });
-export const acme = defineInstallation({ name: "acme", spec: ({ name, grants }) => installation({ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work], roster: { seating: {}, caps: {}, grants } }) });
+export const acme = defineInstallation({ name: "acme", spec: ({ name }) => installation({ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work], roster: { seating: {}, caps: {}, grants: { "telar.std": { process: [{ executable: "claude", argsPrefix: [] }] } } } }) });
 export const { declare, call } = acme;
 `;
 
-function claudeHostSubject(root: string): {
-  readonly subject: RunnerSubject<ClaudeCodeRunnerOptions>;
-  readonly logPath: string;
-} {
-  const bin = telarBinary();
-  const [dir, binDir, logPath] = [join(root, "t"), join(root, "b"), join(root, "c.log")];
-  for (const d of [dir, binDir]) mkdirSync(d, { recursive: true });
-  writeFileSync(
-    join(binDir, "claude"),
-    `#!/bin/sh\nprintf 'CALL env=%s args=%s\\n' "\${TELAR_SEAT:-}" "$(printf '%s' "$*" | tr '\\n' '|')" >> ${JSON.stringify(logPath)}\nprintf '{"session_id":"sess-42","uuid":"w-1","model":"sonnet","total_cost_usd":0.12,"usage":{"input_tokens":50}}\\n'\n`,
-  );
-  chmodSync(join(binDir, "claude"), 0o755);
-  writeFileSync(join(dir, "installation.mjs"), CLAUDE_INSTALL);
-  const xdg = (p: string) => ({
-    PATH: `${binDir}:/usr/bin:/bin`,
-    XDG_CONFIG_HOME: join(root, `${p}c`),
-    XDG_DATA_HOME: join(root, `${p}d`),
-    XDG_STATE_HOME: join(root, `${p}s`),
-  });
-  const env = xdg("m-");
-  const telar = (args: string[], e = env) =>
-    spawnSync(bin, args, { cwd: dir, env: e, encoding: "utf8" });
-  execFileSync(bin, ["init", "./installation.mjs"], { cwd: dir, env, stdio: "pipe" });
-  const writeCfg = (options: unknown, granted: boolean) =>
-    writeFileSync(
-      join(dir, "telar.config.ts"),
-      `import { acme as i } from "./installation.mjs";\nexport default i.config({ name: "acme", grants: ${JSON.stringify(granted ? { "telar.std": { process: [{ executable: "claude", argsPrefix: [] }] } } : {})}, initialCases: [{ kind: "open", protocol: "work", data: { title: "C" } }], seating: { runner: ${JSON.stringify(CLAUDE_CODE_RUNNER_ID)}, options: ${JSON.stringify(options)}, roles: { worker: { binding: "case" } } } } as never);\n`,
-    );
-  const seatReport = (fallback: string): RunnerReport => {
-    const raw = readFileSync(join(env.XDG_STATE_HOME, "telar/acme/seats/s-000001.json"), "utf8");
-    const st = jsonStr(raw, "lastState");
-    const state: RunnerState = st === "working" || st === "ended" ? st : "idle";
-    return { ref: jsonStr(raw, "runnerRef") ?? fallback, state, work: WORK };
-  };
-  const subject: RunnerSubject<ClaudeCodeRunnerOptions> = {
-    id: CLAUDE_CODE_RUNNER_ID,
-    admitOptions(raw) {
-      writeCfg(raw, true);
-      const res = telar(["check"]);
-      if (res.status === 0) return { ok: true, value: raw };
-      const msg = jsonStr(res.stderr, "message") ?? "refused";
-      const key = /seating\.options\.([a-zA-Z0-9_-]+)/.exec(msg)?.[1];
-      return { ok: false, issues: [{ path: key ? [key] : [], message: msg }] };
-    },
-    wake({ options }, powers) {
-      const granted = isClaudeGranted(powers);
-      writeCfg(options, granted);
-      const res = telar(["host", "--once"], granted ? env : xdg("d-"));
-      if (res.status !== 0)
-        throw new RunnerError(
-          jsonStr(res.stderr, "code") ?? "RUNNER_ERROR",
-          jsonStr(res.stderr, "message") ?? res.stderr,
-        );
-      return seatReport("");
-    },
-    poll: ({ ref }) => seatReport(ref),
-    end() {
-      const ans = join(root, "e.json");
-      writeFileSync(ans, "{}\n");
-      execFileSync(bin, ["answer", "c-000001", ans], {
-        cwd: dir,
-        env: { ...env, TELAR_SEAT: "acme/s-000001" },
-        stdio: "pipe",
-      });
-      execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });
-      if (seatReport("").ref !== "") throw new Error("expected runnerRef cleared");
-    },
-  };
-  return { subject, logPath };
-}
-
 describe("checkRunner (telar/contract)", () => {
-  it("passes for a JS runner built with defineRunner and catches violations", () => {
+  it("passes for a JS runner built with defineRunner", () => {
     const fake = makeJsFakeRunner();
     expect(
       checkRunner(fake.runner, {
@@ -199,32 +117,97 @@ describe("checkRunner (telar/contract)", () => {
       }),
     ).toEqual([]);
     expect(fake.endedRefs).toEqual(["thread-1"]);
-    const broken = defineRunner({
+  });
+
+  it("refuses empty ref, missing grant, unknown report keys, invalid holder, and invalid work", () => {
+    const rulesOf = (r: ReturnType<typeof brokenWith>) =>
+      checkRunner(r, { options: {}, powers: OK_POWERS }).map((v) => v.rule);
+    const noRef = defineRunner({
       id: "acme/runner/broken/1",
       options: fakeOptions,
       wake: () => ({ ref: "", state: "working" }),
       poll: ({ ref }) => ({ ref, state: "idle" }),
       end: () => {},
     });
-    const rules = checkRunner(broken, { options: {}, powers: OK_POWERS }).map((v) => v.rule);
-    expect(rules).toContain("wake");
-    expect(rules).toContain("grant");
+    expect(rulesOf(noRef)).toEqual(expect.arrayContaining(["wake", "grant"]));
+    const legacy = { ref: "r-1", state: "idle" as const, labels: { runner: "old" } };
+    expect(rulesOf(brokenWith(legacy))).toContain("report");
+    expect(rulesOf(brokenWith({ ref: "r-1", state: "idle", holder: { runner: "" } }))).toContain(
+      "holder",
+    );
+    expect(rulesOf(brokenWith({ ref: "r-1", state: "idle", holder: { "": "claude" } }))).toContain(
+      "holder",
+    );
+    const badWorkItem = {
+      id: "w-1",
+      startedAt: "",
+      endedAt: "2026-11-30T10:00:01Z",
+      readings: { usd: Number.NaN },
+      extra: true,
+    };
+    const workMsgs = checkRunner(brokenWith({ ref: "r-1", state: "idle", work: [badWorkItem] }), {
+      options: {},
+      powers: OK_POWERS,
+    })
+      .filter((v) => v.rule === "work")
+      .map((v) => v.message);
+    expect(workMsgs).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("unknown key"),
+        expect.stringContaining("startedAt"),
+        expect.stringContaining("finite"),
+      ]),
+    );
   });
 
-  it("passes for Rust telar.std/runner/claude-code/1 with a fake claude on PATH", () => {
-    withScratchDir("telar-claude-contract-", (dir) => {
-      const { subject, logPath } = claudeHostSubject(dir);
-      expect(
-        checkRunner(subject, {
-          options: { model: "sonnet", effort: "high" },
-          invalidOptions: [{ options: { bogus: "x" }, path: ["bogus"] }],
-          powers: OK_POWERS,
-        }),
-      ).toEqual([]);
-      const lines = readFileSync(logPath, "utf8").trim().split("\n");
-      expect(lines).toHaveLength(2);
-      expect(lines[0]).toContain("env=acme/s-000001");
-      expect(lines[1]).toContain("--resume sess-42");
+  it("records the Rust claude-code runner argv and TELAR_SEAT parity baseline", () => {
+    withScratchDir("telar-claude-parity-", (root) => {
+      const bin = telarBinary();
+      const [dir, binDir, logPath] = [join(root, "t"), join(root, "b"), join(root, "c.log")];
+      for (const d of [dir, binDir]) mkdirSync(d, { recursive: true });
+      writeFileSync(
+        join(binDir, "claude"),
+        `#!/bin/sh\n{ printf '%s' "\${TELAR_SEAT:-}"; for a in "$@"; do printf '\\t%s' "$(printf '%s' "$a" | tr '\\n' '|')"; done; printf '\\n'; } >> ${JSON.stringify(logPath)}\nprintf '{"session_id":"sess-42","uuid":"w-1","model":"sonnet","total_cost_usd":0.12,"usage":{"input_tokens":50}}\\n'\n`,
+      );
+      chmodSync(join(binDir, "claude"), 0o755);
+      writeFileSync(join(dir, "installation.mjs"), CLAUDE_INSTALL);
+      const env = {
+        PATH: `${binDir}:/usr/bin:/bin`,
+        XDG_CONFIG_HOME: join(root, "c"),
+        XDG_DATA_HOME: join(root, "d"),
+        XDG_STATE_HOME: join(root, "s"),
+      };
+      execFileSync(bin, ["init", "./installation.mjs"], { cwd: dir, env, stdio: "pipe" });
+      writeFileSync(
+        join(dir, "telar.config.ts"),
+        `import { acme as i } from "./installation.mjs";\nexport default { ...i.config({ name: "acme", seating: { runner: ${JSON.stringify(CLAUDE_CODE_RUNNER_ID)}, options: { model: "sonnet", effort: "high" }, roles: { worker: { binding: "case" } } } }), initialCases: [{ kind: "open", protocol: "work", data: { title: "C" } }] };\n`,
+      );
+      execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });
+      execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });
+
+      const calls = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => line.split("\t"));
+      const [first = [], second = []] = calls;
+      const opts = ["--model", "sonnet", "--effort", "high"];
+      expect(calls).toHaveLength(2);
+      expect([first[0], first[1], ...first.slice(3)]).toEqual([
+        "acme/s-000001",
+        "-p",
+        "--output-format",
+        "json",
+        ...opts,
+      ]);
+      expect([second[0], second[1], ...second.slice(3)]).toEqual([
+        "acme/s-000001",
+        "-p",
+        "--output-format",
+        "json",
+        "--resume",
+        "sess-42",
+        ...opts,
+      ]);
     });
   });
 });

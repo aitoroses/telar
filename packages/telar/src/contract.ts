@@ -125,11 +125,46 @@ export interface RunnerFixture<Options = unknown> {
 
 const DEFAULT_SEAT: RunnerSeatRef = { installation: "contract", seat: "s-000001", role: "worker" };
 const RUNNER_STATES: ReadonlySet<string> = new Set(["working", "idle", "ended"]);
+const REPORT_KEYS: ReadonlySet<string> = new Set(["ref", "state", "holder", "work"]);
+const WORK_KEYS: ReadonlySet<string> = new Set(["id", "startedAt", "endedAt", "readings"]);
 const UNGRANTED_POWERS: WorldPowers = {
-  process(req) {
+  process: (req) => {
     throw new PowerError("GRANT_REFUSED", `process ${req.executable} is not granted`);
   },
 };
+
+const isRec = (v: unknown): v is Readonly<Record<string, unknown>> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+function checkKeys(
+  obj: Readonly<Record<string, unknown>>,
+  allowed: ReadonlySet<string>,
+  rule: string,
+  out: ContractViolation[],
+): void {
+  for (const k of Object.keys(obj)) {
+    if (!allowed.has(k)) out.push({ rule, message: `unknown key ${JSON.stringify(k)}` });
+  }
+}
+
+function checkWorkItem(item: unknown, seen: Set<string>, out: ContractViolation[]): void {
+  if (!isRec(item)) return void out.push({ rule: "work", message: "work item must be an object" });
+  checkKeys(item, WORK_KEYS, "work", out);
+  const { id, startedAt, endedAt, readings } = item;
+  if (typeof id !== "string" || !id)
+    return void out.push({ rule: "work", message: "work item requires non-empty id" });
+  if (typeof startedAt !== "string" || !startedAt || typeof endedAt !== "string" || !endedAt)
+    out.push({ rule: "work", message: `${id} requires non-empty startedAt and endedAt` });
+  if (readings !== undefined && !isRec(readings))
+    out.push({ rule: "work", message: `${id} readings must be an object` });
+  else if (readings !== undefined) {
+    for (const [k, v] of Object.entries(readings)) {
+      if (!k || typeof v !== "number" || !Number.isFinite(v))
+        out.push({ rule: "work", message: `${id} reading ${JSON.stringify(k)} must be finite` });
+    }
+  }
+  seen.add(id);
+}
 
 function checkRunnerReport(
   rule: string,
@@ -137,42 +172,23 @@ function checkRunnerReport(
   seen: Set<string>,
   out: ContractViolation[],
 ): void {
-  if (typeof r.ref !== "string" || !r.ref)
-    out.push({ rule, message: `${rule} returned empty ref` });
-  if (!RUNNER_STATES.has(r.state)) out.push({ rule, message: `${rule} invalid state ${r.state}` });
-  for (const w of r.work ?? []) {
-    if (typeof w.id !== "string" || !w.id) {
-      out.push({ rule: "work", message: "work item requires non-empty id" });
-      continue;
-    }
-    if (!w.startedAt || !w.endedAt) out.push({ rule: "work", message: `${w.id} missing times` });
-    for (const [k, v] of Object.entries(w.readings)) {
-      if (v !== undefined && (typeof v !== "number" || !Number.isFinite(v))) {
-        out.push({ rule: "work", message: `${w.id} reading ${k} must be finite` });
-      }
-    }
-    seen.add(w.id);
-  }
-}
-
-function checkRunnerOptions<O>(
-  runner: RunnerSubject<O>,
-  fixture: RunnerFixture<O>,
-): ContractViolation[] {
-  const out: ContractViolation[] = [];
-  if (!isValidRunnerId(runner.id)) out.push({ rule: "id", message: `invalid id ${runner.id}` });
-  if (!runner.admitOptions(fixture.options).ok) {
-    out.push({ rule: "options", message: "fixture options refused" });
-  }
-  for (const bad of fixture.invalidOptions ?? []) {
-    const res = runner.admitOptions(bad.options);
-    const got = res.ok ? "admitted" : (res.issues[0]?.path.join(".") ?? "");
-    const want = bad.path.join(".");
-    if (res.ok || got !== want) {
-      out.push({ rule: "options", message: `expected refusal at ${want || "<root>"}, got ${got}` });
+  if (!isRec(r)) return void out.push({ rule, message: `${rule} report must be an object` });
+  checkKeys(r, REPORT_KEYS, "report", out);
+  if (typeof r.ref !== "string" || !r.ref) out.push({ rule, message: `${rule} empty ref` });
+  const state: unknown = r.state;
+  if (typeof state !== "string" || !RUNNER_STATES.has(state))
+    out.push({ rule, message: `${rule} invalid state ${String(state)}` });
+  if (r.holder !== undefined && !isRec(r.holder))
+    out.push({ rule: "holder", message: `${rule} holder must be an object` });
+  else if (r.holder !== undefined) {
+    for (const [k, v] of Object.entries(r.holder)) {
+      if (!k || typeof v !== "string" || !v)
+        out.push({ rule: "holder", message: `${rule} holder[${JSON.stringify(k)}] empty` });
     }
   }
-  return out;
+  if (r.work !== undefined && !Array.isArray(r.work))
+    out.push({ rule: "work", message: `${rule} work must be an array` });
+  else for (const item of r.work ?? []) checkWorkItem(item, seen, out);
 }
 
 /** Runner contract (interfaces.md §4.1): wake/ref, resume, poll work once by id, ended -> end, GRANT_REFUSED. */
@@ -180,8 +196,16 @@ export function checkRunner<Options>(
   runner: RunnerSubject<Options>,
   fixture: RunnerFixture<Options>,
 ): ContractViolation[] {
-  const out = checkRunnerOptions(runner, fixture);
+  const out: ContractViolation[] = [];
   const add = (rule: string, message: string) => out.push({ rule, message });
+  if (!isValidRunnerId(runner.id)) add("id", `invalid id ${runner.id}`);
+  if (!runner.admitOptions(fixture.options).ok) add("options", "fixture options refused");
+  for (const bad of fixture.invalidOptions ?? []) {
+    const res = runner.admitOptions(bad.options);
+    const got = res.ok ? "admitted" : (res.issues[0]?.path.join(".") ?? "");
+    const want = bad.path.join(".");
+    if (res.ok || got !== want) add("options", `expected ${want || "<root>"}, got ${got}`);
+  }
   const seat = fixture.seat ?? DEFAULT_SEAT;
   const powers = fixture.powers ?? hostWorldPowers();
   const seen = new Set<string>();
@@ -192,19 +216,16 @@ export function checkRunner<Options>(
     fixture.onPhase?.("work");
     checkRunnerReport("poll", runner.poll({ ref, options: fixture.options }, powers), seen, out);
     checkRunnerReport("poll", runner.poll({ ref, options: fixture.options }, powers), seen, out);
-    const want = fixture.expectedWork ?? 1;
-    if (seen.size !== want) {
-      add("work", `observed ${String(seen.size)} work ids, expected ${String(want)}`);
-    }
+    if (seen.size !== (fixture.expectedWork ?? 1))
+      add("work", `observed ${String(seen.size)} work ids`);
     const resumed = runner.wake({ seat, prompt: "resume", ref, options: fixture.options }, powers);
     checkRunnerReport("resume", resumed, seen, out);
     if (resumed.ref !== ref) add("resume", `resume changed ref to ${resumed.ref}`);
     fixture.onPhase?.("ended");
     const ending = runner.poll({ ref, options: fixture.options }, powers);
     checkRunnerReport("end", ending, seen, out);
-    if (fixture.onPhase !== undefined && ending.state !== "ended") {
-      add("end", `expected poll state "ended", got ${ending.state}`);
-    }
+    if (fixture.onPhase !== undefined && ending.state !== "ended")
+      add("end", `expected ended, got ${ending.state}`);
     try {
       runner.end({ ref, options: fixture.options }, powers);
     } catch (err) {
@@ -213,13 +234,12 @@ export function checkRunner<Options>(
   }
   try {
     runner.wake({ seat, prompt: "ungranted", options: fixture.options }, UNGRANTED_POWERS);
-    add("grant", "ungranted wake succeeded instead of GRANT_REFUSED");
+    add("grant", "ungranted wake succeeded");
   } catch (err) {
     const code: unknown =
       typeof err === "object" && err !== null ? Reflect.get(err, "code") : undefined;
-    if (code !== "GRANT_REFUSED") {
+    if (code !== "GRANT_REFUSED")
       add("grant", `expected GRANT_REFUSED, got ${String(code ?? err)}`);
-    }
   }
   return out;
 }
