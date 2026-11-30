@@ -1,4 +1,4 @@
-# ADR 0047: A seat binding is a key the role chooses
+# ADR 0049: A seat binding is a key the role chooses
 
 ## Status
 

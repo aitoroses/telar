@@ -46,7 +46,7 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 | --- | --- | --- |
 | `spec-adopted` | `NULL` | `previous`, `roster`, `class`, `by_seat` |
 | `case-opened` | opened case | `case_id`, `protocol`, `origin` (`external`, `child-effect`, or `ack-missed`), `data`. Optional: `parent`, `for_role`, `scope`, `links_bounds`, `tracks_delivery`, `send_origin`, `blind_case_bound` |
-| `seat-bound` | bound case for `case` binding, else `NULL` | `seat_id`, `role`, `binding`: the seat's resolved key, `{kind: "case", case_id}`, `{kind: "all"}`, `{kind: "field", field, value}` or `{kind: "ancestor", protocol, case_id}`. A trail written before W68 may hold `{kind: "scope", scope}`, read as `{kind: "field", field: "scope", value: scope}`. Optional: `labels`, `holder` |
+| `seat-bound` | bound case for `case` binding, else `NULL` | `seat_id`, `role`, `binding`: the seat's key, the value its role's binding resolved to: `{kind: "case", case_id}`, `{kind: "all"}`, `{kind: "field", field, value}` or `{kind: "ancestor", protocol, case_id}`. A trail written before W68 may hold `{kind: "scope", scope}`, read as `{kind: "field", field: "scope", value: scope}`. Optional: `labels`, `holder` |
 | `seat-closed` | `NULL` | `seat_id` |
 | `role-availability-changed` | `NULL` | `role`, `available`. Optional: `reason` |
 | `answer-recorded` | case | `case_id`, `seat_id`, `role`, `shape` (schema name, `bound-resolution`, or `ack`), `payload` |
