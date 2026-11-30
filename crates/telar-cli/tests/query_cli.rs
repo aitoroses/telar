@@ -172,6 +172,12 @@ export const call = acme.call;
         for writer in ["deletes", "two-statements"] {
             assert_eq!(team.refused(writer)["code"], "QUERY_FAILED", "{writer}");
         }
+        let unlisted = team.refused("cases");
+        assert_eq!(unlisted["code"], "UNKNOWN_QUERY");
+        assert!(
+            unlisted["fix"].as_str().unwrap().contains("telar/std"),
+            "{unlisted}"
+        );
         let unknown = team.refused("no-such-query");
         assert_eq!(unknown["code"], "UNKNOWN_QUERY");
         let fix = unknown["fix"].as_str().unwrap();
@@ -298,7 +304,7 @@ const queries = [
         let spec = fs::read_to_string(Path::new(SHOW_FIXTURES).join("show.spec.json")).unwrap();
         fs::write(
             dir.join("installation.js"),
-            format!("import {{ defineInstallation, defineQuery }} from \"telar/spec\";\n{READ_MODEL_QUERIES}\nexport const acme = defineInstallation({{ name: \"acme\", spec: () => ({spec}), queries }});\nexport const declare = acme.declare;\nexport const call = acme.call;\n"),
+            format!("import {{ defineInstallation, defineQuery }} from \"telar/spec\";\nimport {{ caseStory, cases }} from \"telar/std\";\n{READ_MODEL_QUERIES}\nexport const acme = defineInstallation({{ name: \"acme\", spec: () => ({spec}), queries: [cases, caseStory, ...queries] }});\nexport const declare = acme.declare;\nexport const call = acme.call;\n"),
         )
         .unwrap();
         let team = Team {
@@ -347,7 +353,7 @@ const queries = [
     }
 
     #[test]
-    fn std_query_cases_lists_every_case_without_declaring_queries() {
+    fn std_query_cases_lists_every_case_when_the_installation_lists_it() {
         let team = seeded_std_team("telar-std-cases");
         let before = bytes(&team.trail());
         let (code, out) = team.show_args(&["cases"]);
@@ -418,7 +424,7 @@ const queries = [
                 "INVALID_QUERY_ARGS",
             ),
             (&["cases", "extra"][..], "INVALID_QUERY_ARGS"),
-            (&["case-story", ""][..], "INVALID_CASE"),
+            (&["case-story", ""][..], "INVALID_QUERY_ARGS"),
         ] {
             assert_eq!(team.show_args(args).1["code"], expected, "{args:?}");
         }

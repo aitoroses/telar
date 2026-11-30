@@ -29,26 +29,6 @@ ships `judgmentAccuracy`. `telar show <query> [<arg>...]` runs one
 ([ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md)).
 Built in [telar#131](https://github.com/aitoroses/telar/issues/131).
 
-### Built-in std queries (2026-11-30)
-
-Telar also ships built-in std queries that every installation gets on
-`telar show <query> [<arg>...]` without declaring them in
-`defineInstallation({ queries })`, because they depend only on `telar.trail/1`
-and the engine's replay model:
-
-- `cases`: lists each case with its `protocol`, `state`, `phase`, `parent`,
-  `enteredAt`, `timeInStateMs`, and `waitingOn` roles.
-- `case-story <id>`: lists one case's facts in append order as `seq`, `id`,
-  `when`, `kind`, `who`, `what`, and `why`.
-
-Built-in std queries obey the same rules as declared queries: they run read-only
-on the installation's trail and return `{"query","rows"}`. Under `TELAR_SEAT`
-they read only that seat's view (see the D4 amendment below). Their names (`cases`, `case-story`) are
-reserved in `defineQuery`, and their row schemas (`CasesRow`, `CaseStoryRow`)
-are exported from `telar/spec` as Standard Schemas. See
-[Queries](../reference/queries.md) and
-[How to declare a query](../how-to/declare-a-query.md).
-
 ### Queries take typed arguments (W67 step 3, 2026-11-30)
 
 `defineQuery({ name, args, sql, row })` declares its arguments in order. Each
@@ -79,6 +59,18 @@ They are filled through the reader's `ReadScope`, so a case out of view stays
 absent (ADR 0050 D2). Every word a person reads is composed by the query, in TypeScript. See
 [Queries](../reference/queries.md#the-read-model).
 
+### Std queries are queries an installation lists (W67.1, 2026-11-30)
+
+`cases` and `case-story <case>` are TypeScript queries in `telar/std`
+(`cases`, `caseStory`), declared with `defineQuery` on the read model and
+`facts`. An installation that wants them lists them in
+`defineInstallation({ queries })`, like `judgmentAccuracy`. Telar reserves no
+query name and runs no query an installation does not list, so std is an
+example of a declared query, not a privilege. This replaces the built-in std
+queries added earlier the same day, which telar ran in Rust for every
+installation. A malformed case id is now refused by the argument's schema as
+`INVALID_QUERY_ARGS`, not `INVALID_CASE`.
+
 ### A seat's query reads its view (ADR 0050 D4, 2026-11-30)
 
 `QUERY_NEEDS_HOST` is deleted. A query run under `TELAR_SEAT` reads that seat's
@@ -86,6 +78,6 @@ view, with the same view rule as every other read
 ([ADR 0050](0050-extensions-read-the-engine-through-their-principals-view.md)).
 Its SQL runs on an in-memory copy of the trail that holds every spec artifact,
 the facts of the cases in the view, and the case-less seat facts of the seats
-the view shows; the home trail is not attached. The read-model tables and the
-std queries hold only the cases in the view. A seat reads its area's decisions
+the view shows; the home trail is not attached. The read-model tables hold only
+the cases in the view, so the std `cases` and `caseStory` queries do too. A seat reads its area's decisions
 with the same rows an extension gets, and a host query is unchanged.

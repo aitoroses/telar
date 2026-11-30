@@ -1,5 +1,5 @@
 import { defineObserver, ObserverError, type Observed, type Observer } from "../observer.js";
-import type { StandardSchema, StandardSchemaIssue } from "../runner.js";
+import type { StandardSchema, StandardSchemaIssue } from "../standard-schema.js";
 
 /** One command: a granted executable, its arguments, and a working directory inside the checkout. */
 export interface CommandEntry {
