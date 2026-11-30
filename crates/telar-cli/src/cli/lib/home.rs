@@ -43,6 +43,8 @@ fn read_env(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.is_empty())
 }
 
+pub(super) const TRAIL_FILE: &str = "trail.sqlite";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct InstallationHome {
     pub name: String,
@@ -78,7 +80,7 @@ impl InstallationHome {
     }
 
     pub(super) fn trail_path(&self) -> PathBuf {
-        self.data_dir.join("trail.sqlite")
+        self.data_dir.join(TRAIL_FILE)
     }
 
     pub(super) fn trail_path_str(&self) -> Result<String, String> {
