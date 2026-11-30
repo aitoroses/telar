@@ -601,7 +601,19 @@ function writeInstallationModule(
 ): void {
   writeFileSync(
     join(consumerDir, "installation.js"),
-    `export const declare = { type: "declare", v: 1, name: "grants-demo", fills: [], capabilities: [] };\nexport function call(req) { return { type: "answer", id: req.id, value: { ok: true } }; }\nexport const grantedSpec = ${JSON.stringify(grantedSpec)};\nexport const revokedSpec = ${JSON.stringify(revokedSpec)};\n`,
+    `export const declare = { type: "declare", v: 1, name: "grants-demo", fills: [], capabilities: [] };
+export function call(req) {
+  if (req.point === "install:admit" || req.point === "install:pack") {
+    return { type: "answer", id: req.id, value: [] };
+  }
+  if (req.point === "install:spec") {
+    return { type: "answer", id: req.id, value: req.args.config.spec };
+  }
+  return { type: "answer", id: req.id, value: { ok: true } };
+}
+export const grantedSpec = ${JSON.stringify(grantedSpec)};
+export const revokedSpec = ${JSON.stringify(revokedSpec)};
+`,
     "utf8",
   );
 }
@@ -675,6 +687,8 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
 
       writeInstallationModule(consumerDir, grantedSpec, revokedSpec);
       selectHostConfig(consumerDir, "grantedSpec");
+      const checked = await runTelar(bin, ["check"], consumerDir, env);
+      expect(checked.status, checked.stderr).toBe(0);
       const initHost = await runTelar(bin, ["host", "--once"], consumerDir, env);
       expect(initHost.status, initHost.stderr).toBe(0);
       const trailPath = join(xdgData, "telar", "grants-demo", "trail.sqlite");
