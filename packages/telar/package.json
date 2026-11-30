@@ -59,5 +59,10 @@
       "optional": true
     }
   },
-  "packageManager": "pnpm@12.21.0"
+  "packageManager": "pnpm@12.21.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aitoroses/telar.git",
+    "directory": "packages/telar"
+  }
 }
