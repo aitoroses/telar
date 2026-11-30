@@ -319,8 +319,10 @@ export function check<const Id extends string, InName extends string, F extends 
   return callable;
 }
 
+export type ActionId = `${string}/action/${string}/${number}`;
+
 export function action<
-  const Id extends string,
+  const Id extends ActionId,
   InName extends string,
   F extends FieldSchemaMap,
   Out extends AnyContract,

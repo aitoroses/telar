@@ -1,3 +1,4 @@
+use super::action_admit::admit_actions;
 use super::config_imports::{ImportRef, exports_declare, exports_value, parse_imports};
 use super::installation::{
     CONFIG, LOCK, LoadedImport, candidate_lock, plugin_factory, plugin_factory_with_transport,
@@ -247,6 +248,7 @@ fn admit_world(
     config: &Value,
     spec: &InstallationSpec,
 ) -> Result<(), Refusal> {
+    admit_actions(spec)?;
     validate_seating_with_installation(transport, config)?;
     validate_sources_with_installation(transport, config, spec)
 }

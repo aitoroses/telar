@@ -106,7 +106,7 @@ const ladderPolicy = check("clarity.policy", {
   evaluator: "telar.std/ladder/1",
 });
 
-const publish = action("train.publish", {
+const publish = action("releases/action/publish/1", {
   input: repoHead,
   output: empty,
   class: irreversible,

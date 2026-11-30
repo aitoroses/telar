@@ -124,6 +124,7 @@ export {
   roleView,
   type AckDef,
   type Action,
+  type ActionId,
   type AnyAction,
   type AnyAuthClass,
   type AnyCheck,
@@ -307,3 +308,4 @@ export {
   type SendOrigin,
   type SendVerdict,
 } from "./send-hook.js";
+export type { ShowCase, ShowSeat, ShowSeatBinding } from "./show.js";
