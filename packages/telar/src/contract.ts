@@ -6,6 +6,15 @@ import {
 } from "./evaluator.js";
 import { PowerError, hostWorldPowers, type WorldPowers } from "./powers.js";
 import {
+  bindQuery,
+  decodeQueryRows,
+  issueText,
+  type Query,
+  type QueryArgInput,
+  type QueryArgs,
+  type QueryParam,
+} from "./query.js";
+import {
   isValidRunnerId,
   type RunnerEndInput,
   type RunnerOptionValidation,
@@ -298,4 +307,122 @@ export function checkEvaluator(
     });
   }
   return out;
+}
+
+type QueryParams = Readonly<Record<string, QueryParam>>;
+type ArgStrings = Readonly<Record<string, string>>;
+
+export interface QueryFixture<A extends QueryArgs = QueryArgs> {
+  /** Runs one statement on a trail, refusing a named parameter the SQL does not name, as `node:sqlite` does. */
+  readonly select: (sql: string, params: QueryParams) => readonly unknown[];
+  readonly args: QueryArgInput<A>;
+  /** The decoded rows the query must return. At least one, so a query that returns nothing cannot pass. */
+  readonly rows: readonly unknown[];
+  readonly invalidArgs?: readonly { readonly args: ArgStrings; readonly path: readonly string[] }[];
+}
+
+const QUERY_NAME = /^[a-z][a-z0-9-]*$/;
+const EXTRA_ARG = "notAnArgument";
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (isRec(value)) {
+    const keys = Object.keys(value).toSorted();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "undefined";
+}
+
+function refusedAt(query: Query, args: ArgStrings): string | undefined {
+  const bound = bindQuery(query, args);
+  return bound.ok ? undefined : (bound.issues[0]?.path ?? []).map(String).join(".");
+}
+
+function argCases(query: Query, fixture: QueryFixture): { args: ArgStrings; path: string[] }[] {
+  const omit = (name: string) =>
+    Object.fromEntries(Object.entries(fixture.args).filter(([k]) => k !== name));
+  return [
+    ...(fixture.invalidArgs ?? []).map((bad) => ({ args: bad.args, path: [...bad.path] })),
+    { args: { ...fixture.args, [EXTRA_ARG]: "x" }, path: [EXTRA_ARG] },
+    ...Object.keys(query.args).map((name) => ({ args: omit(name), path: [name] })),
+  ];
+}
+
+function sqlParamCount(fixture: QueryFixture, sql: string, params: QueryParams): number {
+  return fixture
+    .select(`EXPLAIN ${sql}`, params)
+    .filter((op) => isRec(op) && op["opcode"] === "Variable")
+    .reduce<number>((most, op) => Math.max(most, isRec(op) ? Number(op["p1"]) : 0), 0);
+}
+
+function runRows(query: Query, fixture: QueryFixture, sql: string, params: QueryParams): string {
+  return canonical(decodeQueryRows(query, fixture.select(sql, params)));
+}
+
+function checkRun(
+  query: Query,
+  fixture: QueryFixture,
+  sql: string,
+  params: QueryParams,
+): ContractViolation[] {
+  const declared = Object.keys(params).length;
+  let named: number;
+  try {
+    named = sqlParamCount(fixture, sql, params);
+  } catch (err) {
+    return [{ rule: "params", message: err instanceof Error ? err.message : String(err) }];
+  }
+  if (named !== declared) {
+    const message = `the SQL names ${String(named)} parameter(s), and ${String(declared)} argument(s) are declared`;
+    return [{ rule: "params", message }];
+  }
+  const out: ContractViolation[] = [];
+  const first = runRows(query, fixture, sql, params);
+  if (first !== canonical(fixture.rows)) {
+    out.push({ rule: "rows", message: `got ${first}, expected ${canonical(fixture.rows)}` });
+  }
+  if (runRows(query, fixture, sql, params) !== first) {
+    out.push({ rule: "pure", message: "two runs with the same args return different rows" });
+  }
+  return out;
+}
+
+/**
+ * The query contract: the behaviour telar relies on from every declared query, std or not.
+ * `select` runs the SQL, so the suite needs no runtime of its own.
+ */
+export function checkQuery<Row, A extends QueryArgs>(
+  typed: Query<Row, A>,
+  typedFixture: QueryFixture<A>,
+): ContractViolation[] {
+  const query: Query = typed;
+  const fixture: QueryFixture = typedFixture;
+  const out: ContractViolation[] = [];
+  if (!QUERY_NAME.test(query.name)) {
+    out.push({ rule: "name", message: `${query.name} does not match ${String(QUERY_NAME)}` });
+  }
+  if (fixture.rows.length === 0) {
+    out.push({
+      rule: "rows",
+      message: "the fixture expects no rows, so an empty query would pass",
+    });
+  }
+  for (const bad of argCases(query, fixture)) {
+    const got = refusedAt(query, bad.args);
+    const want = bad.path.join(".");
+    if (got !== want) {
+      const message = `${JSON.stringify(bad.args)} must be refused at ${want || "<root>"}, got ${got ?? "bound"}`;
+      out.push({ rule: "args", message });
+    }
+  }
+  const bound = bindQuery(query, fixture.args);
+  if (!bound.ok) {
+    const message = `the fixture's args are refused: ${bound.issues.map(issueText).join("; ")}`;
+    return [...out, { rule: "args", message }];
+  }
+  try {
+    return [...out, ...checkRun(query, fixture, bound.sql, bound.params)];
+  } catch (err) {
+    return [...out, { rule: "rows", message: err instanceof Error ? err.message : String(err) }];
+  }
 }

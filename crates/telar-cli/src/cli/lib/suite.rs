@@ -1,5 +1,5 @@
 use super::configuration::{
-    admit_configuration, config_name, configured_plugins, installation_call,
+    admit_configuration, config_name, configured_plugins, installation_call, installation_call_with,
 };
 use super::installation::{evaluate_locked_config, verified_installation};
 use super::js_transport::JsTransport;
@@ -8,7 +8,7 @@ use super::{Streams, default_evaluators, default_validators, report_outcome, wri
 use core::num::NonZero;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::io::{self, Write};
 use std::thread;
 use telar_core::case::Refusal;
@@ -29,29 +29,34 @@ pub(super) struct InstallationTest {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrailProof {
-    name: String,
+    query: String,
     sql: String,
-    rows: Vec<Map<String, Value>>,
+    params: Map<String, Value>,
+    rows: Vec<Value>,
 }
 
 pub(super) struct LoadedTests {
     pub(super) name: String,
     pub(super) tests: Vec<InstallationTest>,
     pub(super) plugins: PluginSet,
+    transport: JsTransport,
 }
+
+type Selected = Result<Vec<Value>, String>;
 
 #[derive(Default)]
 struct TestReport {
     out: Vec<u8>,
     err: Vec<u8>,
     code: u8,
-    proofs: usize,
+    label: String,
+    selected: Vec<Selected>,
 }
 
 pub(super) fn cmd_test<O: Write, E: Write>(
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let loaded = match load_tests() {
+    let mut loaded = match load_tests() {
         Ok(loaded) => loaded,
         Err(refusal) => {
             writeln!(streams.err, "{}", render_refusal(&refusal))?;
@@ -61,12 +66,14 @@ pub(super) fn cmd_test<O: Write, E: Write>(
     let reports = run_all(&loaded.tests, &loaded.plugins);
     let mut code = 0;
     let mut proofs = 0usize;
-    for report in &reports {
+    for (report, test) in reports.iter().zip(&loaded.tests) {
         streams.out.write_all(&report.out)?;
         streams.err.write_all(&report.err)?;
-        proofs = proofs.saturating_add(report.proofs);
-        if report.code == 1 || code == 0 {
-            code = code.max(report.code);
+        let proved = prove_all(&mut loaded.transport, report, test, streams)?;
+        proofs = proofs.saturating_add(test.proofs.len());
+        let report_code = report.code.max(proved);
+        if report_code == 1 || code == 0 {
+            code = code.max(report_code);
         }
     }
     let verdict = if code == 0 { "TESTED" } else { "FAILED" };
@@ -77,6 +84,27 @@ pub(super) fn cmd_test<O: Write, E: Write>(
         reports.len()
     )?;
     Ok(ExitCode::from(code))
+}
+
+fn prove_all<O: Write, E: Write>(
+    transport: &mut JsTransport,
+    report: &TestReport,
+    test: &InstallationTest,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<u8> {
+    let mut code = 0;
+    for (proof, selected) in test.proofs.iter().zip(&report.selected) {
+        let label = &report.label;
+        let name = &proof.query;
+        match prove(transport, proof, selected) {
+            Ok(()) => writeln!(streams.out, "PROVED {label}: {name}")?,
+            Err(detail) => {
+                code = 1;
+                writeln!(streams.err, "FAILED {label}: proof {name}: {detail}")?;
+            }
+        }
+    }
+    Ok(code)
 }
 
 pub(super) fn load_tests() -> Result<LoadedTests, Refusal> {
@@ -109,6 +137,7 @@ pub(super) fn load_tests() -> Result<LoadedTests, Refusal> {
         name,
         tests,
         plugins,
+        transport,
     })
 }
 
@@ -201,44 +230,37 @@ fn play_test(
     let options = RunOptions::in_memory(default_validators())
         .with_evaluators(default_evaluators())
         .with_plugins(Some(plugins));
-    let (outcome, proved) = run_loaded_scenario_then(&loaded, options, |store| {
+    let (outcome, selected) = run_loaded_scenario_then(&loaded, options, |store| {
         test.proofs
             .iter()
-            .map(|proof| (proof.name.as_str(), prove(store, proof)))
+            .map(|proof| select(store, proof))
             .collect::<Vec<_>>()
     });
-    let mut code = report_outcome(display, &loaded.id, outcome, &mut streams)?;
-    for (name, result) in proved.unwrap_or_default() {
-        match result {
-            Ok(()) => writeln!(streams.out, "PROVED {display} ({}): {name}", loaded.id)?,
-            Err(detail) => {
-                code = 1;
-                writeln!(
-                    streams.err,
-                    "FAILED {display} ({}): proof {name}: {detail}",
-                    loaded.id
-                )?;
-            }
-        }
-    }
-    report.proofs = test.proofs.len();
-    report.code = code;
+    report.code = report_outcome(display, &loaded.id, outcome, &mut streams)?;
+    report.label = format!("{display} ({})", loaded.id);
+    report.selected = selected.unwrap_or_default();
     Ok(())
 }
 
-fn prove(store: &SqliteTrailStore, proof: &TrailProof) -> Result<(), String> {
-    let rows = store
-        .select_rows(&proof.sql, &Map::new())
-        .map_err(|err| err.to_string())?;
-    let expected = Value::from(
-        proof
-            .rows
-            .iter()
-            .cloned()
-            .map(Value::Object)
-            .collect::<Vec<_>>(),
-    );
-    let actual = Value::from(rows.into_iter().map(Value::Object).collect::<Vec<_>>());
+fn select(store: &SqliteTrailStore, proof: &TrailProof) -> Selected {
+    store
+        .select_rows(&proof.sql, &proof.params)
+        .map(|rows| rows.into_iter().map(Value::Object).collect())
+        .map_err(|err| err.to_string())
+}
+
+fn prove(
+    transport: &mut JsTransport,
+    proof: &TrailProof,
+    selected: &Selected,
+) -> Result<(), String> {
+    let rows = selected.clone()?;
+    let actual = installation_call_with(
+        transport,
+        "install:query-rows",
+        json!({ "name": proof.query, "rows": rows }),
+    )?;
+    let expected = Value::from(proof.rows.clone());
     if same_value(&expected, &actual) {
         return Ok(());
     }
