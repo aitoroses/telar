@@ -1,5 +1,5 @@
 use super::config::{HostConfig, SeatingConfig, SeatingMode, parse_seating};
-use super::home::InstallationHome;
+use super::home::{InstallationHome, files_for_dir};
 use super::host_runner::{EndRequest, PollRequest, WakeRequest};
 use super::installation::verified_installation_in;
 use super::js_transport::{HostBridges, JsTransport, installation_capabilities, js_process};
@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Display;
+use std::path::Path;
 use std::sync::Arc;
 use telar_core::case::{Engine, Refusal};
 use telar_core::protocol::{ExactJson, data_map_to_value, parse_exact_json};
@@ -22,9 +23,9 @@ use telar_powers::clock::ClockPower;
 use telar_powers::process::{CallDeadline, CommandRequest, ProcessError, ProcessPower};
 use telar_scenario::plugin::{DeclaredPlugin, PluginTransport, StdioFrame};
 use telar_std::host::{
-    GrantedProcess, GrantedRequest, NamedBridge, ProcessExecutor, ProcessFailure, ProcessRun,
-    RunnerReport, WorldProcess, exchange_granted, format_utc_iso, grant_refused,
-    parse_runner_report,
+    ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, GrantedProcess, GrantedRequest, NamedBridge,
+    ProcessExecutor, ProcessFailure, ProcessRun, RunnerReport, WorldProcess, WorldRoots,
+    exchange_granted, format_utc_iso, grant_refused, parse_runner_report,
 };
 
 pub(super) struct RunnerRegistry<'a> {
@@ -357,6 +358,22 @@ fn declares_read(declaration: &StdioFrame) -> bool {
     }
 }
 
+fn create_granted_roots(config: &HostConfig, granted: &Path) -> Result<(), String> {
+    for grants in config.spec.roster().grants.values() {
+        for decl in &grants.roots {
+            files_for_dir(&granted.join(&decl.root))
+                .and_then(|root| root.ensure_root().map_err(|e| e.to_string()))
+                .map_err(|e| {
+                    format!(
+                        "HOME_ERROR: cannot create granted root {:?}: {e}",
+                        decl.root
+                    )
+                })?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct InstallationWorld {
     transport: JsTransport,
     bridge: Arc<GrantedProcess<HostProcess>>,
@@ -374,9 +391,16 @@ impl InstallationWorld {
                 "RUNNER_ERROR: no installation module found to fill runner points",
             ));
         };
+        let granted = home.state_dir.join(GRANTED_ROOTS_DIR);
+        create_granted_roots(config, &granted)?;
+        let roots = WorldRoots {
+            config: config.checkout_dir.clone(),
+            granted,
+            artifacts: home.share_dir.join(ARTIFACTS_ROOT),
+        };
         let bridge = Arc::new(GrantedProcess::new(
             config.spec.roster().clone(),
-            config.checkout_dir.clone(),
+            roots,
             HostProcess,
         ));
         let network_bridge = Arc::new(GrantedJsNetworkBridge::new(config, home.clone()));

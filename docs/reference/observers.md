@@ -40,7 +40,7 @@ const flag = defineObserver({
 - `telar check` admits `observe.params` that hold no `$check` reference with the observer's schema, and refuses bad params with `INVALID_OBSERVER_PARAMS` at `checks.<id>.observe.params.<path>`. Params with a `$check` reference are checked per check at host time.
 - `telar host` resolves `$check`, calls the observer through the installation's QuickJS transport, and records its answer as for a std observer. An answer that breaks the shape below fails the check with `INVALID_OBSERVER_RESPONSE`.
 - A thrown `ObserverError(code, message)` fails the check with that code. A refused power fails it with `GRANT_REFUSED`.
-- A scenario runs the installation's observers when its world has `network` stubs or `process`, a list of process stubs (an empty list counts). After each step, every awaited check is observed as the host does. `powers.process` answers from the first stub matching `executable` (and `args` and `stdin` when the stub gives them), with `startedAt` and `endedAt` fixed at `1970-01-01T00:00:00Z`, as network stubs are. The grant rule is the host's own, shared code: the grantee is the namespace of the observer called, and an ungranted call is `GRANT_REFUSED`. An unmatched call is `PROCESS_UNSTUBBED`, and a `cwd` that leaves the checkout is `CWD_OUTSIDE_CHECKOUT`. A failure names the world key of the stubs that refused (`world.process.<check>` or `world.network.<check>`), or `world.<check>` when the observer failed by itself. Without either, checks wait for `world-event` steps.
+- A scenario runs the installation's observers when its world has `network` stubs or `process`, a list of process stubs (an empty list counts). After each step, every awaited check is observed as the host does. `powers.process` answers from the first stub matching `executable` (and `args` and `stdin` when the stub gives them), with `startedAt` and `endedAt` fixed at `1970-01-01T00:00:00Z`, as network stubs are. The grant rule is the host's own, shared code: the grantee is the namespace of the observer called, and an ungranted call is `GRANT_REFUSED`. An unmatched call is `PROCESS_UNSTUBBED`, and a `cwd` outside the roots is `CWD_OUTSIDE_ROOTS` ([Seat runners](runners.md#powers)), with the fixed scenario roots. A failure names the world key of the stubs that refused (`world.process.<check>` or `world.network.<check>`), or `world.<check>` when the observer failed by itself. Without either, checks wait for `world-event` steps.
 
 ```ts
 scenario({ id, title, spec, world: { process: [
@@ -119,7 +119,7 @@ Written in TypeScript on `defineObserver`, as `commandObserver` in `telar/std` (
 - **Params:**
   - Direct: `{ executable, args?: string[], cwd? }`
   - Table lookup: `byRepo` (keyed by `repo`) or `byProject` (keyed by `project`), each a table of direct entries. A top-level `cwd` applies to an entry that has none.
-  - `cwd` is relative to the checkout and must stay inside it (`CWD_OUTSIDE_CHECKOUT`). Without it, the command runs in the checkout.
+  - A relative `cwd` is relative to the configuration's directory and must stay inside it. An absolute `cwd` must be inside a root granted to `telar.std` ([Seat runners](runners.md#powers)). Anything else is `CWD_OUTSIDE_ROOTS`. Without `cwd`, the command runs in the configuration's directory.
 - **Grants:** `process` under `roster.grants["telar.std"]`, matching `executable` and `args`.
 - **Result:**
   - `ok`: parsed from stdout JSON (`true`, `false`, or `null`; empty stdout is `null`).

@@ -17,8 +17,9 @@ const params: StandardSchema<{ readonly executable: string }> = { "~standard": {
 } } };
 const flag = defineObserver({ id: "acme/observe/flag/1", params,
   observe: ({ check, params: p }, powers) => {
-    const out = powers.process({ executable: p.executable, args: [] });
-    const state = out.stdout.trim();
+    const root = powers.roots["work"] ?? "";
+    const out = powers.process({ executable: p.executable, args: [], cwd: `${root}/s-1` });
+    const state = root === "/scenario/state/roots/work" ? out.stdout.trim() : "wrong root";
     return state === "pending" ? { ok: null } : { ok: state === "on", evidence: { refs: [{ kind: "flag", id: check }] } };
   } });
 const caught = defineObserver({ id: "acme/observe/caught/1", params,
@@ -27,7 +28,7 @@ const caught = defineObserver({ id: "acme/observe/caught/1", params,
     return { ok: false };
   } });
 const data = fields({ repo: t.string({ nonEmpty: true }) });
-const grants = { "telar.std": { process: [{ executable: "health", args: [] }] }, acme: { process: [{ executable: "flags", args: [] }, { executable: "nope", args: [] }] } };
+const grants = { "telar.std": { process: [{ executable: "health", args: [] }] }, acme: { process: [{ executable: "flags", args: [] }, { executable: "nope", args: [] }], roots: [{ root: "work" }] } };
 const spec = (flagExe: string, observer: string = flag.id) => {
   const healthy = check("health.ok", { input: repoIn, observe: { observer: commandObserver.id, params: { executable: "health", args: [] } } });
   const flagged = check("flag.on", { input: repoIn, observe: { observer, params: { executable: flagExe } } });

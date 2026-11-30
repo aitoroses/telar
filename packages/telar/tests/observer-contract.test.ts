@@ -32,6 +32,7 @@ function world(stdout: string): WorldPowers {
     network: () => {
       throw new Error("unexpected network call");
     },
+    roots: {},
     process: () => ({
       exitCode: 0,
       stdout,

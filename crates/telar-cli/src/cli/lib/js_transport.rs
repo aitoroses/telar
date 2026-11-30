@@ -16,13 +16,17 @@ use telar_scenario::plugin::{
     PluginError, PluginTransport, StdioFrame, TransportFactory, decode_wire_frame,
     encode_wire_frame,
 };
-use telar_std::host::{GrantedProcess, NamedBridge, WorldProcess, exchange_granted};
+use telar_std::host::{GrantedProcess, NamedBridge, WorldProcess, WorldRoots, exchange_granted};
 
 struct JsWorld(Arc<dyn WorldProcess>);
 
 impl JsProcessBridge for JsWorld {
     fn run_process(&self, request_json: &str) -> String {
         self.0.run_process(request_json)
+    }
+
+    fn roots(&self) -> String {
+        self.0.roots()
     }
 }
 
@@ -45,6 +49,10 @@ pub(super) struct HostBridges {
     pub(super) read: Option<Arc<dyn JsReadBridge>>,
 }
 
+const SCENARIO_CONFIG_DIR: &str = "/scenario/config";
+const SCENARIO_ROOTS_DIR: &str = "/scenario/state/roots";
+const SCENARIO_ARTIFACTS_DIR: &str = "/scenario/share/artifacts";
+
 #[derive(Clone, Default)]
 struct WorldBridges {
     process: Option<Arc<GrantedProcess<StubProcess>>>,
@@ -55,9 +63,14 @@ impl WorldBridges {
     fn open(roster: &RosterSpec, stubs: &WorldStubs) -> Self {
         Self {
             process: stubs.process.as_ref().map(|process| {
+                let roots = WorldRoots {
+                    config: PathBuf::from(SCENARIO_CONFIG_DIR),
+                    granted: PathBuf::from(SCENARIO_ROOTS_DIR),
+                    artifacts: PathBuf::from(SCENARIO_ARTIFACTS_DIR),
+                };
                 Arc::new(GrantedProcess::new(
                     roster.clone(),
-                    PathBuf::new(),
+                    roots,
                     StubProcess(process.clone()),
                 ))
             }),
