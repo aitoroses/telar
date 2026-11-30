@@ -1,0 +1,16 @@
+id: effect-subpath-bare-import
+valid:
+  - "import { runSync } from \"effect/Effect\";"
+  - "import * as P from 'effect/Predicate';"
+  - "export { Schema } from \"effect/Schema\";"
+  - "export const m = () => import(\"effect/Schema\");"
+  - "export const s = \"effect\";"
+invalid:
+  - "import { Effect } from \"effect\";"
+  - "import { Effect } from 'effect';"
+  - "export { Effect } from \"effect\";"
+  - "export * from \"effect\";"
+  - "import {\n  Effect,\n  Layer,\n} from \"effect\";"
+  - "export const m = await import(\"effect\");"
+  - "import type { Effect } from \"effect\";"
+  - "import \"effect\";"

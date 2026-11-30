@@ -80,6 +80,14 @@ describe("defineInstallation", () => {
           .answer({ case: "$r", seat: "$rev", payload: { approved: true, note: "Go" } })
           .build(),
       ],
+      test: (_cfg, spec) => [
+        {
+          scenario: scenario({ id: "demo/test", title: "opens", spec })
+            .open("$r", { protocol: request, data: { title: "Ship" } })
+            .build(),
+          proofs: [{ name: "one-case", sql: "SELECT 1 AS n", rows: [{ n: 1 }] }],
+        },
+      ],
       fills: {
         "check:demo.ok": (args) => {
           if (typeof args !== "object" || args === null || !("ok" in args)) {
@@ -142,6 +150,24 @@ describe("defineInstallation", () => {
       args: { config: cfg },
     });
     expect(packReply.type).toBe("answer");
+    expect(specBuilds).toBe(1);
+
+    const testReply = demo.call({
+      type: "call",
+      id: "4t",
+      point: "install:test",
+      args: { config: cfg },
+    });
+    expect(testReply).toMatchObject({
+      type: "answer",
+      id: "4t",
+      value: [
+        {
+          scenario: { id: "demo/test", spec: cfg.spec },
+          proofs: [{ name: "one-case", sql: "SELECT 1 AS n", rows: [{ n: 1 }] }],
+        },
+      ],
+    });
     expect(specBuilds).toBe(1);
 
     expect(

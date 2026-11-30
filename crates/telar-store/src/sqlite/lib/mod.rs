@@ -1,10 +1,15 @@
+use core::str;
+use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Error as RusqliteError, Row, params};
+use serde_json::{Map, Number, Value};
 use telar_core::protocol::{CasesHash, parse_exact_json, sha256_hex};
 use telar_core::trail::{
     Entry, Seq, StoreError, StoredEntry, StoredProvenance, StoredSpecArtifact, TrailStore,
 };
 use telar_core::world::TimestampMs;
 use telar_powers::files::{FilesError, GrantedSqlite};
+
+pub type SelectedRow = Map<String, Value>;
 
 const INIT_DDL: &str = r"
 PRAGMA foreign_keys = ON;
@@ -104,6 +109,48 @@ impl SqliteTrailStore {
     pub const fn handle(&self) -> &GrantedSqlite {
         &self.db
     }
+
+    pub fn select_rows(&self, sql: &str) -> Result<Vec<SelectedRow>, StoreError> {
+        self.db
+            .execute_batch("PRAGMA query_only = ON")
+            .map_err(|err| map_files_err(&err))?;
+        let rows = self
+            .db
+            .query_rows(sql, &[], row_object)
+            .map_err(|err| map_files_err(&err));
+        self.db
+            .execute_batch("PRAGMA query_only = OFF")
+            .map_err(|err| map_files_err(&err))?;
+        rows
+    }
+}
+
+fn row_object(row: &Row<'_>) -> Result<SelectedRow, RusqliteError> {
+    let statement = row.as_ref();
+    let mut object = Map::new();
+    for index in 0..statement.column_count() {
+        let name = statement.column_name(index)?.to_owned();
+        let value = match row.get_ref(index)? {
+            ValueRef::Null => Value::Null,
+            ValueRef::Integer(int) => Value::from(int),
+            ValueRef::Real(real) => Number::from_f64(real)
+                .map(Value::Number)
+                .ok_or_else(|| RusqliteError::InvalidColumnType(index, name.clone(), Type::Real))?,
+            ValueRef::Text(text) => Value::String(
+                str::from_utf8(text)
+                    .map_err(|err| RusqliteError::Utf8Error(index, err))?
+                    .to_owned(),
+            ),
+            ValueRef::Blob(_) => {
+                return Err(RusqliteError::InvalidColumnType(index, name, Type::Blob));
+            }
+        };
+        if object.contains_key(&name) {
+            return Err(RusqliteError::InvalidColumnName(name));
+        }
+        object.insert(name, value);
+    }
+    Ok(object)
 }
 
 impl TrailStore for SqliteTrailStore {

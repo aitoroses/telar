@@ -217,29 +217,31 @@ fn play(scenario: &LoadedScenario, options: RunOptions<'_>) -> Result<ExecOutput
 
 #[must_use]
 pub fn run_loaded_scenario(scenario: &LoadedScenario, options: RunOptions<'_>) -> ScenarioOutcome {
+    run_loaded_scenario_then(scenario, options, |_| ()).0
+}
+
+pub fn run_loaded_scenario_then<T>(
+    scenario: &LoadedScenario,
+    options: RunOptions<'_>,
+    after: impl FnOnce(&SqliteTrailStore) -> T,
+) -> (ScenarioOutcome, Option<T>) {
     let trail = options.trail;
     let live = match play(scenario, options) {
         Ok(res) => res,
-        Err(outcome) => return outcome,
+        Err(outcome) => return (outcome, None),
     };
-    if let Some((files, rel)) = trail {
-        let reopened = match open_existing_granted_store(files, rel) {
-            Ok(s) => s,
-            Err(detail) => {
-                return ScenarioOutcome::ReplayMismatch {
-                    diffs: vec![ReplayDiff { detail }],
-                };
-            }
-        };
-        verify_replay(&reopened, &live.engine, &live.baseline, live.steps_run)
-    } else {
-        verify_replay(
-            live.engine.store(),
-            &live.engine,
-            &live.baseline,
-            live.steps_run,
-        )
-    }
+    let reopened = match trail.map(|(files, rel)| open_existing_granted_store(files, rel)) {
+        Some(Ok(store)) => Some(store),
+        Some(Err(detail)) => {
+            let diffs = vec![ReplayDiff { detail }];
+            return (ScenarioOutcome::ReplayMismatch { diffs }, None);
+        }
+        None => None,
+    };
+    let store = reopened.as_ref().unwrap_or_else(|| live.engine.store());
+    let outcome = verify_replay(store, &live.engine, &live.baseline, live.steps_run);
+    let inspected = matches!(outcome, ScenarioOutcome::Passed { .. }).then(|| after(store));
+    (outcome, inspected)
 }
 
 #[derive(Debug, Clone)]
