@@ -17,8 +17,28 @@ export interface WorldProcessResult {
   readonly endedAt: string;
 }
 
+export type WorldHttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD";
+
+export interface WorldNetworkRequest {
+  readonly url: string;
+  readonly method?: WorldHttpMethod;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body?: string;
+  readonly timeoutMs?: number;
+}
+
+export interface WorldNetworkResponse {
+  readonly status: number;
+  /** Lowercased header names; repeated headers (except set-cookie) are joined with ", ". */
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: string;
+  readonly startedAt: string;
+  readonly endedAt: string;
+}
+
 export interface WorldPowers {
   readonly process: (req: WorldProcessRequest) => WorldProcessResult;
+  readonly network: (req: WorldNetworkRequest) => WorldNetworkResponse;
   readonly read: Read;
 }
 
@@ -36,29 +56,59 @@ function isRec(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function hostRead(request: Readonly<Record<string, unknown>>): unknown {
-  const bridge: unknown = Reflect.get(globalThis, "__telar_read");
+function callBridge(
+  globalName: string,
+  missingMessage: string,
+  req: unknown,
+): Readonly<Record<string, unknown>> {
+  const bridge: unknown = Reflect.get(globalThis, globalName);
   if (typeof bridge !== "function") {
-    throw new PowerError(
-      "GRANT_REFUSED",
-      'read is not granted; declare capabilities: ["read"] and set roster.grants[<namespace>].read to true',
-    );
+    throw new PowerError("GRANT_REFUSED", missingMessage);
   }
-  const rawReply: unknown = Reflect.apply(bridge, undefined, [JSON.stringify(request)]);
+  const rawReply: unknown = Reflect.apply(bridge, undefined, [JSON.stringify(req)]);
   if (typeof rawReply !== "string") {
-    throw new PowerError("POWER_ERROR", "host read bridge returned a non-string reply");
+    throw new PowerError("POWER_ERROR", `host ${globalName} bridge returned a non-string reply`);
   }
   const parsed: unknown = JSON.parse(rawReply);
   if (!isRec(parsed)) {
-    throw new PowerError("POWER_ERROR", "host read bridge returned invalid JSON");
+    throw new PowerError("POWER_ERROR", `host ${globalName} bridge returned invalid JSON`);
   }
   if (parsed["ok"] !== true) {
     const code = typeof parsed["code"] === "string" ? parsed["code"] : "POWER_ERROR";
-    const message = typeof parsed["message"] === "string" ? parsed["message"] : "read failed";
+    const message =
+      typeof parsed["message"] === "string" ? parsed["message"] : `${globalName} call failed`;
     throw new PowerError(code, message);
   }
-  return parsed["value"];
+  return parsed;
 }
+
+function readTiming(parsed: Readonly<Record<string, unknown>>): {
+  readonly startedAt: string;
+  readonly endedAt: string;
+} {
+  const startedAt = parsed["startedAt"];
+  const endedAt = parsed["endedAt"];
+  if (typeof startedAt !== "string" || !startedAt || typeof endedAt !== "string" || !endedAt) {
+    throw new PowerError("POWER_ERROR", "host power reply requires non-empty startedAt/endedAt");
+  }
+  return { startedAt, endedAt };
+}
+
+function readHeaders(raw: unknown): Readonly<Record<string, string>> {
+  if (!isRec(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === "string") out[k.toLowerCase()] = v;
+  }
+  return out;
+}
+
+const hostRead = (request: Readonly<Record<string, unknown>>): unknown =>
+  callBridge(
+    "__telar_read",
+    'read is not granted; declare capabilities: ["read"] and set roster.grants[<namespace>].read to true',
+    request,
+  )["value"];
 
 const hasStrings = (v: Readonly<Record<string, unknown>>, keys: readonly string[]): boolean =>
   keys.every((k) => typeof v[k] === "string");
@@ -98,36 +148,28 @@ export function hostWorldPowers(): WorldPowers {
   return Object.freeze({
     read: HOST_READ,
     process(req: WorldProcessRequest): WorldProcessResult {
-      const bridge: unknown = Reflect.get(globalThis, "__telar_process");
-      if (typeof bridge !== "function") {
-        throw new PowerError(
-          "GRANT_REFUSED",
-          `process power for ${JSON.stringify(req.executable)} is not granted; declare capabilities: ["process"] and grant the executable in roster.grants`,
-        );
-      }
-      const rawReply: unknown = Reflect.apply(bridge, undefined, [JSON.stringify(req)]);
-      if (typeof rawReply !== "string") {
-        throw new PowerError("POWER_ERROR", "host process bridge returned a non-string reply");
-      }
-      const parsed: unknown = JSON.parse(rawReply);
-      if (!isRec(parsed)) {
-        throw new PowerError("POWER_ERROR", "host process bridge returned invalid JSON");
-      }
-      if (parsed["ok"] !== true) {
-        const code = typeof parsed["code"] === "string" ? parsed["code"] : "POWER_ERROR";
-        const message =
-          typeof parsed["message"] === "string" ? parsed["message"] : "process call failed";
-        throw new PowerError(code, message);
-      }
+      const parsed = callBridge(
+        "__telar_process",
+        `process power for ${JSON.stringify(req.executable)} is not granted; declare capabilities: ["process"] and grant the executable in roster.grants`,
+        req,
+      );
       const exitCode = typeof parsed["exitCode"] === "number" ? parsed["exitCode"] : 1;
       const stdout = typeof parsed["stdout"] === "string" ? parsed["stdout"] : "";
       const stderr = typeof parsed["stderr"] === "string" ? parsed["stderr"] : "";
-      const startedAt = parsed["startedAt"];
-      const endedAt = parsed["endedAt"];
-      if (typeof startedAt !== "string" || !startedAt || typeof endedAt !== "string" || !endedAt) {
-        throw new PowerError("POWER_ERROR", "process reply requires non-empty startedAt/endedAt");
+      return { exitCode, stdout, stderr, ...readTiming(parsed) };
+    },
+    network(req: WorldNetworkRequest): WorldNetworkResponse {
+      const parsed = callBridge(
+        "__telar_network",
+        `network power for ${JSON.stringify(req.url)} is not granted; declare capabilities: ["network"] and grant the origin in roster.grants`,
+        req,
+      );
+      const status = parsed["status"];
+      if (typeof status !== "number" || !Number.isInteger(status) || status < 100 || status > 599) {
+        throw new PowerError("POWER_ERROR", "network reply requires an HTTP status 100..=599");
       }
-      return { exitCode, stdout, stderr, startedAt, endedAt };
+      const body = typeof parsed["body"] === "string" ? parsed["body"] : "";
+      return { status, headers: readHeaders(parsed["headers"]), body, ...readTiming(parsed) };
     },
   });
 }

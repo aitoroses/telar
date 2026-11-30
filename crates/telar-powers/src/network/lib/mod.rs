@@ -263,6 +263,8 @@ fn send_https(req: &HttpRequest) -> Result<HttpResponse, NetworkError> {
     let agent = ureq::Agent::config_builder()
         .https_only(true)
         .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
         .timeout_global(Some(req.timeout))
         .build()
         .new_agent();

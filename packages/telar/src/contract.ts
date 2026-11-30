@@ -248,6 +248,9 @@ const UNGRANTED_POWERS: WorldPowers = {
   process: (req) => {
     throw new PowerError("GRANT_REFUSED", `process ${req.executable} is not granted`);
   },
+  network: (req) => {
+    throw new PowerError("GRANT_REFUSED", `network ${req.url} is not granted`);
+  },
   read: { case: refuseRead, lineage: refuseRead, seats: refuseRead },
 };
 
@@ -572,6 +575,10 @@ function ungrantedPowers(): { readonly powers: WorldPowers; readonly touched: ()
     process: (): never => {
       touched = true;
       throw new PowerError("GRANT_REFUSED", "the contract grants no process power");
+    },
+    network: (): never => {
+      touched = true;
+      throw new PowerError("GRANT_REFUSED", "the contract grants no network power");
     },
     read: fakeRead(),
   });
