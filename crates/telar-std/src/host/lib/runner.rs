@@ -1,5 +1,6 @@
 use super::HostStdError;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use telar_core::protocol::{ExactJson, JsonNumber, parse_exact_json};
 
@@ -15,11 +16,43 @@ pub enum RunnerState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum SeatContextBinding {
+    All,
+    Scope { scope: String },
+    Case { case: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SeatRef {
+pub struct CaseSeatRef {
+    pub seat: String,
+    pub role: String,
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub runner_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaseContext {
+    pub id: String,
+    pub protocol: String,
+    pub state: String,
+    pub data: Value,
+    pub seats: Vec<CaseSeatRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeatContext {
     pub installation: String,
     pub seat: String,
     pub role: String,
+    pub binding: SeatContextBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case: Option<CaseContext>,
+    #[serde(default)]
+    pub lineage: Vec<CaseContext>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -10,22 +10,23 @@ use telar_core::protocol::{ExactJson, parse_exact_json};
 use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_std::host::{
-    NudgePhase, PassOutcome, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
-    SeatRunnerState, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord, decide_pass,
-    nudge_prompt, start_prompt,
+    CaseContext, NudgePhase, PassOutcome, RunnerReport, RunnerState, SeatAddress, SeatCli,
+    SeatContext, SeatRunnerState, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord,
+    decide_pass, nudge_prompt, start_prompt,
 };
 
 #[derive(Debug, Clone)]
 pub(super) struct ActiveSeatInfo {
     pub id: String,
     pub role: String,
+    pub context: SeatContext,
     pub work: SeatWork,
     pub debt_lines: Vec<String>,
     pub unread_lines: Vec<String>,
 }
 
 pub(super) struct WakeRequest<'a> {
-    pub seat: SeatRef,
+    pub seat: SeatContext,
     pub prompt: String,
     pub runner_ref: Option<&'a str>,
     pub options: &'a BTreeMap<String, ExactJson>,
@@ -229,11 +230,7 @@ fn apply_pass_outcome(
         } => {
             let prompt = build_followup_prompt(ctx.config, ctx.seat, kind, &digest)?;
             let req = WakeRequest {
-                seat: SeatRef {
-                    installation: ctx.config.name.clone(),
-                    seat: ctx.seat.id.clone(),
-                    role: ctx.seat.role.clone(),
-                },
+                seat: hydrate_seat_context(ctx.home, &ctx.seat.context)?,
                 prompt,
                 runner_ref: Some(ref_id),
                 options: ctx.options,
@@ -267,11 +264,7 @@ fn wake_initial_seat(ctx: &SeatPassCtx<'_>, state: &mut SeatRunnerState) -> Resu
     let prompt = build_initial_prompt(ctx.config, ctx.seat, &digest)?;
     let turn_before = state.completed_turns;
     let req = WakeRequest {
-        seat: SeatRef {
-            installation: ctx.config.name.clone(),
-            seat: ctx.seat.id.clone(),
-            role: ctx.seat.role.clone(),
-        },
+        seat: hydrate_seat_context(ctx.home, &ctx.seat.context)?,
         prompt,
         runner_ref: None,
         options: ctx.options,
@@ -288,6 +281,27 @@ fn wake_initial_seat(ctx: &SeatPassCtx<'_>, state: &mut SeatRunnerState) -> Resu
         told_turn: format!("turn:{turn_before}"),
         phase: NudgePhase::WokenOnce,
     })
+}
+
+fn hydrate_seat_context(
+    home: &InstallationHome,
+    base: &SeatContext,
+) -> Result<SeatContext, String> {
+    let mut ctx = base.clone();
+    if let Some(ref mut c) = ctx.case {
+        hydrate_case_refs(home, c)?;
+    }
+    for ancestor in &mut ctx.lineage {
+        hydrate_case_refs(home, ancestor)?;
+    }
+    Ok(ctx)
+}
+
+fn hydrate_case_refs(home: &InstallationHome, case: &mut CaseContext) -> Result<(), String> {
+    for seat in &mut case.seats {
+        seat.runner_ref = read_seat_state(home, &seat.seat)?.runner_ref;
+    }
+    Ok(())
 }
 
 fn build_initial_prompt(

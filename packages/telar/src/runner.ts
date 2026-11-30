@@ -32,11 +32,35 @@ export interface StandardSchema<Output = unknown> {
   };
 }
 
-export interface RunnerSeatRef {
+export type SeatContextBinding =
+  | { readonly kind: "all" }
+  | { readonly kind: "scope"; readonly scope: string }
+  | { readonly kind: "case"; readonly case: string };
+
+export interface CaseSeatRef {
+  readonly seat: string;
+  readonly role: string;
+  readonly ref?: string | undefined;
+}
+
+export interface CaseContext {
+  readonly id: string;
+  readonly protocol: string;
+  readonly state: string;
+  readonly data: Readonly<Record<string, unknown>>;
+  readonly seats: readonly CaseSeatRef[];
+}
+
+export interface SeatContext {
   readonly installation: string;
   readonly seat: string;
   readonly role: string;
+  readonly binding: SeatContextBinding;
+  readonly case?: CaseContext | undefined;
+  readonly lineage: readonly CaseContext[];
 }
+
+export type RunnerSeatRef = SeatContext;
 
 export type RunnerState = "working" | "idle" | "ended";
 
@@ -184,19 +208,69 @@ function isRec(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function readSeatRef(raw: unknown): RunnerSeatRef {
+function readBinding(raw: unknown): SeatContextBinding {
+  if (!isRec(raw) || typeof raw["kind"] !== "string") {
+    throw new RunnerError("INVALID_INPUT", "seat.binding must be {kind: all|scope|case}");
+  }
+  if (raw["kind"] === "all") return { kind: "all" };
+  if (raw["kind"] === "scope" && typeof raw["scope"] === "string") {
+    return { kind: "scope", scope: raw["scope"] };
+  }
+  if (raw["kind"] === "case" && typeof raw["case"] === "string") {
+    return { kind: "case", case: raw["case"] };
+  }
+  throw new RunnerError("INVALID_INPUT", "seat.binding has invalid fields");
+}
+
+function readCaseContext(raw: unknown): CaseContext {
+  if (
+    !isRec(raw) ||
+    typeof raw["id"] !== "string" ||
+    typeof raw["protocol"] !== "string" ||
+    typeof raw["state"] !== "string" ||
+    !isRec(raw["data"]) ||
+    !Array.isArray(raw["seats"])
+  ) {
+    throw new RunnerError(
+      "INVALID_INPUT",
+      "case context requires id, protocol, state, data, seats",
+    );
+  }
+  const seats: CaseSeatRef[] = raw["seats"].map((entry) => {
+    if (!isRec(entry) || typeof entry["seat"] !== "string" || typeof entry["role"] !== "string") {
+      throw new RunnerError("INVALID_INPUT", "case.seats entries require seat and role");
+    }
+    const ref = typeof entry["ref"] === "string" ? entry["ref"] : undefined;
+    return { seat: entry["seat"], role: entry["role"], ...(ref !== undefined ? { ref } : {}) };
+  });
+  return {
+    id: raw["id"],
+    protocol: raw["protocol"],
+    state: raw["state"],
+    data: raw["data"],
+    seats,
+  };
+}
+
+function readSeatRef(raw: unknown): SeatContext {
   if (
     !isRec(raw) ||
     typeof raw["installation"] !== "string" ||
     typeof raw["seat"] !== "string" ||
     typeof raw["role"] !== "string"
   ) {
-    throw new RunnerError("INVALID_INPUT", "runner:wake requires seat {installation, seat, role}");
+    throw new RunnerError("INVALID_INPUT", "runner:wake requires seat context");
   }
+  const binding = readBinding(raw["binding"]);
+  const boundCase = raw["case"] !== undefined ? readCaseContext(raw["case"]) : undefined;
+  const lineage = Array.isArray(raw["lineage"]) ? raw["lineage"].map(readCaseContext) : [];
   return {
     installation: raw["installation"],
     seat: raw["seat"],
     role: raw["role"],
+    binding,
+    ...(boundCase !== undefined ? { case: boundCase } : {}),
+    lineage,
   };
 }
 

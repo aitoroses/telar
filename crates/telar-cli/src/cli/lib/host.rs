@@ -32,6 +32,7 @@ use telar_powers::clock::ClockPower;
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::RunEvaluators;
+use telar_std::host::{CaseContext, CaseSeatRef, SeatContext, SeatContextBinding};
 use telar_std::observe::{ObserverContext, SecretResolver, run_observer};
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -422,13 +423,92 @@ fn collect_active_seat_info(engine: &TrailEngine, config: &HostConfig) -> Vec<Ac
         let debts = engine.seat_debts(seat_id);
         let messages = engine.seat_messages(seat_id);
         let (work, debt_lines, unread_lines) = build_seat_work(seat_id.as_str(), &debts, &messages);
+        let context = build_seat_context(engine, config, seat_id, record.role(), record.binding());
         out.push(ActiveSeatInfo {
             id: seat_id.as_str().to_owned(),
             role: record.role().as_str().to_owned(),
+            context,
             work,
             debt_lines,
             unread_lines,
         });
+    }
+    out
+}
+
+fn build_seat_context(
+    engine: &TrailEngine,
+    config: &HostConfig,
+    seat_id: &SeatId,
+    role: &RoleName,
+    binding: &SeatBinding,
+) -> SeatContext {
+    let (ctx_binding, bound_case, lineage) = match binding {
+        SeatBinding::All => (SeatContextBinding::All, None, Vec::new()),
+        SeatBinding::Scope { scope } => (
+            SeatContextBinding::Scope {
+                scope: scope.as_str().to_owned(),
+            },
+            None,
+            Vec::new(),
+        ),
+        SeatBinding::Case { case_id } => {
+            let bound = build_case_context(engine, case_id);
+            let ancestors = collect_lineage(engine, case_id);
+            (
+                SeatContextBinding::Case {
+                    case: case_id.as_str().to_owned(),
+                },
+                bound,
+                ancestors,
+            )
+        }
+    };
+    SeatContext {
+        installation: config.name.clone(),
+        seat: seat_id.as_str().to_owned(),
+        role: role.as_str().to_owned(),
+        binding: ctx_binding,
+        case: bound_case,
+        lineage,
+    }
+}
+
+fn build_case_context(engine: &TrailEngine, case_id: &CaseId) -> Option<CaseContext> {
+    let snap = engine.snapshot(case_id)?;
+    let seats = engine
+        .seats()
+        .iter()
+        .filter(
+            |(_, r)| matches!(r.binding(), SeatBinding::Case { case_id: cid } if cid == case_id),
+        )
+        .map(|(sid, r)| CaseSeatRef {
+            seat: sid.as_str().to_owned(),
+            role: r.role().as_str().to_owned(),
+            runner_ref: None,
+        })
+        .collect();
+    Some(CaseContext {
+        id: snap.id().as_str().to_owned(),
+        protocol: snap.protocol().as_str().to_owned(),
+        state: snap.state().as_str().to_owned(),
+        data: data_map_to_value(snap.data()),
+        seats,
+    })
+}
+
+fn collect_lineage(engine: &TrailEngine, start: &CaseId) -> Vec<CaseContext> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::from([start.clone()]);
+    let mut cursor = engine.snapshot(start).and_then(|s| s.parent().cloned());
+    while let Some(cid) = cursor {
+        if !seen.insert(cid.clone()) {
+            break;
+        }
+        if let Some(ctx) = build_case_context(engine, &cid) {
+            out.push(ctx);
+        }
+        cursor = engine.snapshot(&cid).and_then(|s| s.parent().cloned());
     }
     out
 }

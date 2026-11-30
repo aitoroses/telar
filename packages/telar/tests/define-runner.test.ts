@@ -155,7 +155,20 @@ describe("defineRunner", () => {
       point: "runner:wake",
       args: {
         runner: "acme/runner/fake/1",
-        seat: { installation: "acme", seat: "s-000001", role: "worker" },
+        seat: {
+          installation: "acme",
+          seat: "s-000001",
+          role: "worker",
+          binding: { kind: "case", case: "c-000001" },
+          case: {
+            id: "c-000001",
+            protocol: "work",
+            state: "open",
+            data: { title: "Task" },
+            seats: [{ seat: "s-000001", role: "worker" }],
+          },
+          lineage: [],
+        },
         prompt: "go",
         options: { model: "sonnet" },
       },
