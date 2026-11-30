@@ -2,6 +2,7 @@ use super::computed::{Selector, evaluate_step_computed, select_step};
 use super::digest::digest_effects;
 use super::effects::{EffectContext, EffectProblem, PendingEffect, recompute_step_effects};
 use super::queries::bound_opens_owner_step;
+use super::read::AwaitedCase;
 use super::reducer::has_open_children;
 use super::reducer::map_open_data_problem;
 use super::{
@@ -938,6 +939,60 @@ pub(super) fn awaits_open_case(table: &CaseTable, rec: &CaseRecord, field: &Fiel
                 )
             })
         })
+}
+
+pub(super) fn listed_unended_cases(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    rec: &CaseRecord,
+) -> Vec<AwaitedCase> {
+    let proto = (rec.snapshot.phase == CasePhase::Open)
+        .then(|| artifacts.get(rec.snapshot.spec_version()))
+        .flatten()
+        .and_then(|spec| spec.protocols().get(rec.snapshot.protocol()));
+    let mut fields = Vec::new();
+    let steps = proto.map_or(&[][..], |proto| proto.steps.as_slice());
+    for step in steps.iter().filter(|step| step.from == rec.snapshot.state) {
+        collect_ended_fields(&step.needs, &mut fields);
+    }
+    let unmet = fields
+        .into_iter()
+        .filter(|f| !cases_ended_met(table, rec, f));
+    let listed = unmet.filter_map(|field| match rec.snapshot.data.get(field.as_str()) {
+        Some(ExactJson::Array(refs)) => Some(refs.iter()),
+        _ => None,
+    });
+    let mut out: Vec<AwaitedCase> = Vec::new();
+    for item in listed.flatten() {
+        let phase = referenced_case(table, item).map(|case| case.snapshot.phase);
+        let ended = matches!(phase, Some(CasePhase::Closed | CasePhase::Cancelled));
+        let id = item
+            .as_str()
+            .filter(|id| !out.iter().any(|seen| seen.case == *id));
+        if let Some(id) = id.filter(|_| !ended) {
+            out.push(AwaitedCase {
+                case: id.to_owned(),
+                phase,
+            });
+        }
+    }
+    out
+}
+
+fn collect_ended_fields<'a>(needs: &'a [NeedSpec], out: &mut Vec<&'a FieldName>) {
+    for need in needs {
+        match need {
+            NeedSpec::CasesEnded { field } if !out.contains(&field) => out.push(field),
+            NeedSpec::Any { of } => collect_ended_fields(of, out),
+            NeedSpec::CasesEnded { .. }
+            | NeedSpec::Check { .. }
+            | NeedSpec::Answer { .. }
+            | NeedSpec::Authorization(_)
+            | NeedSpec::Children { .. }
+            | NeedSpec::Message { .. }
+            | NeedSpec::BoundReached { .. } => {}
+        }
+    }
 }
 
 pub(super) fn cases_awaiting(

@@ -1,4 +1,5 @@
 use super::queries::compute_table_seat_view;
+use super::steps::listed_unended_cases;
 use super::{CasePhase, CaseRecord, CaseSnapshot, CaseTable};
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ProtocolName, RoleName, StateName, ViewKind, ViewPolicy,
@@ -57,6 +58,14 @@ impl From<&SeatRecord> for SeatDoc {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AwaitedCase {
+    pub case: String,
+    pub phase: Option<CasePhase>,
+}
+
+type Awaits = BTreeMap<CaseId, Vec<AwaitedCase>>;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SeatFilter {
     pub role: Option<RoleName>,
@@ -67,6 +76,7 @@ pub struct SeatFilter {
 pub struct ReadSnapshot {
     table: CaseTable,
     visible: BTreeSet<CaseId>,
+    awaits: Awaits,
 }
 
 impl ReadSnapshot {
@@ -75,6 +85,7 @@ impl ReadSnapshot {
         ReadScope {
             table: &self.table,
             visible: self.visible.clone(),
+            awaits: self.awaits.clone(),
         }
     }
 }
@@ -83,6 +94,7 @@ impl ReadSnapshot {
 pub struct ReadScope<'a> {
     table: &'a CaseTable,
     visible: BTreeSet<CaseId>,
+    awaits: Awaits,
 }
 
 impl<'a> ReadScope<'a> {
@@ -97,13 +109,19 @@ impl<'a> ReadScope<'a> {
             Principal::Case(case_id) => case_view(table, case_id),
             Principal::Installation => table.cases.keys().cloned().collect(),
         };
-        Self { table, visible }
+        let awaits = awaits_in_view(artifacts, table, &visible);
+        Self {
+            table,
+            visible,
+            awaits,
+        }
     }
 
     pub(super) fn snapshot(&self) -> ReadSnapshot {
         ReadSnapshot {
             table: self.table.clone(),
             visible: self.visible.clone(),
+            awaits: self.awaits.clone(),
         }
     }
 
@@ -116,6 +134,11 @@ impl<'a> ReadScope<'a> {
     pub fn case(&self, id: &CaseId) -> Option<CaseDoc> {
         let rec = self.record(id)?;
         Some(CaseDoc::from(&rec.snapshot))
+    }
+
+    #[must_use]
+    pub fn awaits(&self, id: &CaseId) -> &[AwaitedCase] {
+        self.awaits.get(id).map_or(&[], Vec::as_slice)
     }
 
     #[must_use]
@@ -164,6 +187,25 @@ impl<'a> ReadScope<'a> {
             .then(|| self.table.cases.get(id))
             .flatten()
     }
+}
+
+fn awaits_in_view(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    visible: &BTreeSet<CaseId>,
+) -> Awaits {
+    let seen = |listed: &str| CaseId::new(listed).is_ok_and(|id| visible.contains(&id));
+    let entry = |id: &CaseId| {
+        let rec = table.cases.get(id)?;
+        let listed = listed_unended_cases(artifacts, table, rec);
+        let awaited = listed.into_iter().map(|awaited| AwaitedCase {
+            phase: awaited.phase.filter(|_| seen(&awaited.case)),
+            ..awaited
+        });
+        let awaited: Vec<AwaitedCase> = awaited.collect();
+        (!awaited.is_empty()).then(|| (id.clone(), awaited))
+    };
+    visible.iter().filter_map(entry).collect()
 }
 
 fn case_view(table: &CaseTable, anchor: &CaseId) -> BTreeSet<CaseId> {
