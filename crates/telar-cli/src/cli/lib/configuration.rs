@@ -1,6 +1,7 @@
 use super::config_imports::{ImportRef, exports_declare, exports_value, parse_imports};
 use super::installation::{
-    CONFIG, LOCK, candidate_lock, plugin_factory, prepare_module, read_module, verify_source,
+    CONFIG, LOCK, LoadedImport, candidate_lock, plugin_factory, plugin_factory_with_transport,
+    prepare_module, read_module, verify_source,
 };
 use super::js_transport::JsTransport;
 use super::refusal::{cli_refusal, render_refusal};
@@ -110,10 +111,24 @@ fn check_refusal(failure: ConfigFailure) -> Refusal {
     }
 }
 
-pub(super) fn admit_config() -> Result<InstallationSpec, Refusal> {
-    admitted_config()
-        .map(|admitted| admitted.spec)
-        .map_err(check_refusal)
+pub(super) struct HostAdmitted {
+    pub config: Value,
+    pub spec: InstallationSpec,
+    pub plugins: PluginSet,
+    pub loaded_imports: Vec<LoadedImport>,
+}
+
+pub(super) fn admit_config_for_host() -> Result<HostAdmitted, Refusal> {
+    let admitted = admitted_config().map_err(check_refusal)?;
+    let plugins =
+        configured_plugins_with_transport(&admitted.source, admitted.module, admitted.transport)
+            .map_err(|err| check_refusal(ConfigFailure::Failed(err)))?;
+    Ok(HostAdmitted {
+        config: admitted.config,
+        spec: admitted.spec,
+        plugins,
+        loaded_imports: admitted.loaded_imports,
+    })
 }
 
 pub(super) fn refuse(
@@ -223,6 +238,7 @@ struct AdmittedConfig {
     spec: InstallationSpec,
     lock: String,
     imports: Vec<String>,
+    loaded_imports: Vec<LoadedImport>,
 }
 
 fn admitted_config() -> Result<AdmittedConfig, ConfigFailure> {
@@ -233,14 +249,21 @@ fn admitted_config() -> Result<AdmittedConfig, ConfigFailure> {
     let collected = collect_modules(&text)?;
     check_config_types(&text, &collected)?;
     let evaluated = evaluate_for_check(&text, &collected)?;
-    let mut lock_entries = Vec::with_capacity(evaluated.loaded_imports.len());
+    let mut loaded_imports = Vec::with_capacity(evaluated.loaded_imports.len());
     for source in &evaluated.loaded_imports {
         let module = collected
             .get(source)
             .ok_or_else(|| format!("CONFIG_EVALUATION: unknown loaded module {source:?}"))?;
-        lock_entries.push((source.as_str(), module.bytes.as_slice()));
+        loaded_imports.push(LoadedImport {
+            source: source.clone(),
+            bytes: module.bytes.clone(),
+        });
     }
-    let lock = candidate_lock(lock_entries)?;
+    let lock = candidate_lock(
+        loaded_imports
+            .iter()
+            .map(|item| (item.source.as_str(), item.bytes.as_slice())),
+    )?;
     let (source, module) = select_installation(&evaluated.loaded_imports, &collected)?;
     let text = collected
         .get(&source)
@@ -266,13 +289,15 @@ fn admitted_config() -> Result<AdmittedConfig, ConfigFailure> {
         spec,
         lock,
         imports: collected.into_keys().collect(),
+        loaded_imports,
     })
 }
 
 fn check_config() -> Result<CheckedInstallation, ConfigFailure> {
     let mut admitted = admitted_config()?;
     let pack = installation_call(&mut admitted.transport, "install:pack", &admitted.config)?;
-    let plugins = configured_plugins(&admitted.source, admitted.module)?;
+    let plugins =
+        configured_plugins_with_transport(&admitted.source, admitted.module, admitted.transport)?;
     let scenario_count = run_pack(&admitted.raw_spec, &admitted.config, pack, &plugins)?;
     let (files, _) = grant_for_path(CONFIG)?;
     files
@@ -577,6 +602,17 @@ pub(super) fn configured_plugins(
     module: VerifiedModule,
 ) -> Result<PluginSet, String> {
     let (namespace, factory) = plugin_factory(source, module)?;
+    let mut plugins = PluginSet::empty();
+    plugins.insert_module(namespace, factory);
+    Ok(plugins)
+}
+
+fn configured_plugins_with_transport(
+    source: &str,
+    module: VerifiedModule,
+    transport: JsTransport,
+) -> Result<PluginSet, String> {
+    let (namespace, factory) = plugin_factory_with_transport(source, module, transport)?;
     let mut plugins = PluginSet::empty();
     plugins.insert_module(namespace, factory);
     Ok(plugins)

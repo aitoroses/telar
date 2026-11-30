@@ -1,8 +1,8 @@
-use super::config::{BindingChoice, HostConfig, SeatingMode, load_config_from_cwd};
-use super::configuration::admit_config;
+use super::config::{BindingChoice, HostConfig, SeatingMode, parse_host_config_from_value};
+use super::configuration::admit_config_for_host;
 use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, live_clock, lock_for_write,
-    open_trail_from, plugin_host_from, send_gate_for_spec,
+    open_trail_with, send_gate_for_spec,
 };
 use super::effect_adapters::{GrantedHttpExecutor, GrantedProcessExecutor};
 use super::home::{CheckErrorRecord, CliEnv, InstallationHome, check_error_key};
@@ -11,12 +11,15 @@ use super::host_openings::open_initial_cases;
 use super::host_runner::{
     ActiveSeatInfo, build_seat_work, end_closed_seats, observe_check_command, run_seat_nudge_pass,
 };
-use super::plugins::InstallationSource;
+use super::installation::verify_locked_imports;
 use super::refusal::render_refusal;
 use super::show::{ended_seat_ids, host_view_with_home, uncovered_debts};
 use super::{Streams, default_evaluators, default_validators};
+use core::slice;
 use core::time::Duration;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::io::{self, Write};
 use std::rc::Rc;
 use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt};
@@ -27,6 +30,7 @@ use telar_core::seat::{SeatBinding, SeatId, SeatLabels};
 use telar_core::world::{Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
 use telar_powers::process::ExitCode;
+use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::RunEvaluators;
 use telar_std::observe::{ObserverContext, SecretResolver, run_observer};
 use telar_store::sqlite::SqliteTrailStore;
@@ -55,11 +59,23 @@ pub(super) fn cmd_host<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let spec = match admit_config() {
-        Ok(spec) => spec,
+    let admitted = match admit_config_for_host() {
+        Ok(admitted) => admitted,
         Err(refusal) => return fail_err(streams.err, &render_refusal(&refusal)),
     };
-    let config = match load_config_from_cwd(spec) {
+    let cwd = match env::current_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            return fail_err(
+                streams.err,
+                &format!("CONFIG_ERROR: cannot read cwd: {err}"),
+            );
+        }
+    };
+    if let Err(refusal) = verify_locked_imports(&cwd, &admitted.loaded_imports) {
+        return fail_err(streams.err, &render_refusal(&refusal));
+    }
+    let config = match parse_host_config_from_value(&admitted.config, admitted.spec, cwd) {
         Ok(cfg) => cfg,
         Err(msg) => return fail_err(streams.err, &msg),
     };
@@ -70,21 +86,22 @@ pub(super) fn cmd_host<O: Write, E: Write>(
     if let Err(msg) = home.ensure_created(&config.checkout_dir) {
         return fail_err(streams.err, &msg);
     }
-    if let Err(msg) = ensure_trail_initialized(&config, &home) {
+    if let Err(msg) = ensure_trail_initialized(&config, &admitted.plugins, &home) {
         return fail_err(streams.err, &msg);
     }
     match mode {
-        HostMode::Once => run_once(&config, &home, streams),
-        HostMode::Loop => run_loop(&config, &home, streams),
+        HostMode::Once => run_once(&config, &admitted.plugins, &home, streams),
+        HostMode::Loop => run_loop(&config, &admitted.plugins, &home, streams),
     }
 }
 
 fn run_once<O: Write, E: Write>(
     config: &HostConfig,
+    plugins: &PluginSet,
     home: &InstallationHome,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    match execute_pass(config, home, streams.err) {
+    match execute_pass(config, plugins, home, streams.err) {
         Ok(view_json) => {
             writeln!(streams.out, "{view_json}")?;
             Ok(ExitCode::SUCCESS)
@@ -95,6 +112,7 @@ fn run_once<O: Write, E: Write>(
 
 fn run_loop<O: Write, E: Write>(
     config: &HostConfig,
+    plugins: &PluginSet,
     home: &InstallationHome,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
@@ -104,7 +122,7 @@ fn run_loop<O: Write, E: Write>(
     };
     let interval = Duration::from_millis(config.poll_interval_ms);
     loop {
-        if let Err(msg) = execute_pass(config, home, streams.err) {
+        if let Err(msg) = execute_pass(config, plugins, home, streams.err) {
             return fail_err(streams.err, &msg);
         }
         clock.wait_interval(interval);
@@ -118,7 +136,11 @@ fn mint_clock_power() -> Result<ClockPower, String> {
     ClockPower::from_grant(grant).map_err(|e| e.to_string())
 }
 
-fn ensure_trail_initialized(config: &HostConfig, home: &InstallationHome) -> Result<(), String> {
+fn ensure_trail_initialized(
+    config: &HostConfig,
+    plugin_set: &PluginSet,
+    home: &InstallationHome,
+) -> Result<(), String> {
     let data = home.data_files()?;
     if data
         .exists("trail.sqlite")
@@ -126,7 +148,7 @@ fn ensure_trail_initialized(config: &HostConfig, home: &InstallationHome) -> Res
     {
         return Ok(());
     }
-    let plugins = plugin_host_from(InstallationSource::Dir(&config.checkout_dir))?;
+    let plugins = Rc::new(RefCell::new(PluginHost::new(Some(plugin_set))));
     let gate = send_gate_for_spec(&config.spec, &plugins)?;
     let db = data
         .open_sqlite("trail.sqlite")
@@ -153,43 +175,40 @@ fn ensure_trail_initialized(config: &HostConfig, home: &InstallationHome) -> Res
 
 fn execute_pass(
     config: &HostConfig,
+    plugin_set: &PluginSet,
     home: &InstallationHome,
     err: &mut impl Write,
 ) -> Result<String, String> {
     let trail = home.trail_path_str()?;
-    let seats = prepare_pass_state(&trail, config, home, err)?;
-    run_seat_nudge_pass(config, home, &seats)?;
-    let ended = close_ended_seats(&trail, config, home, err)?;
-    end_closed_seats(config, home, &ended)?;
-    let opened = open_trail_from(
+    let plugins = Rc::new(RefCell::new(PluginHost::new(Some(plugin_set))));
+    let mut opened = open_trail_with(
         &trail,
-        TrailMode::ReadOnly,
-        InstallationSource::Dir(&config.checkout_dir),
+        TrailMode::ReadWrite,
+        plugins,
+        slice::from_ref(config.spec.cases()),
     )?;
+    let seats = prepare_pass_state(&mut opened, config, home, err)?;
+    run_seat_nudge_pass(config, home, &seats)?;
+    let ended = close_ended_seats(&mut opened, config, home)?;
+    end_closed_seats(config, home, &ended)?;
     let view = host_view_with_home(&opened.engine, Some(home))?;
     drop(close_plugins(&opened.plugins, err));
     Ok(view.to_string())
 }
 
 fn prepare_pass_state(
-    trail: &str,
+    opened: &mut OpenedTrail,
     config: &HostConfig,
     home: &InstallationHome,
     err: &mut impl Write,
 ) -> Result<Vec<ActiveSeatInfo>, String> {
-    let mut opened = open_trail_from(
-        trail,
-        TrailMode::ReadWrite,
-        InstallationSource::Dir(&config.checkout_dir),
-    )?;
-    advance_live_clock(&mut opened)?;
-    open_initial_cases(&mut opened, &config.initial_cases)?;
-    observe_awaited_checks(&mut opened, config, home, err)?;
-    let _ = execute_pending_actions(&mut opened, config, home)?;
-    bind_unseated_debts(&mut opened, config)?;
+    advance_live_clock(opened)?;
+    open_initial_cases(opened, &config.initial_cases)?;
+    observe_awaited_checks(opened, config, home, err)?;
+    let _ = execute_pending_actions(opened, config, home)?;
+    bind_unseated_debts(opened, config)?;
     let seats = collect_active_seat_info(&opened.engine, config);
     opened.commit()?;
-    drop(close_plugins(&opened.plugins, err));
     Ok(seats)
 }
 
@@ -415,17 +434,13 @@ fn collect_active_seat_info(engine: &TrailEngine, config: &HostConfig) -> Vec<Ac
 }
 
 fn close_ended_seats(
-    trail: &str,
+    opened: &mut OpenedTrail,
     config: &HostConfig,
     home: &InstallationHome,
-    err: &mut impl Write,
 ) -> Result<Vec<ClosedSeat>, String> {
-    let mut opened = open_trail_from(
-        trail,
-        TrailMode::ReadWrite,
-        InstallationSource::Dir(&config.checkout_dir),
-    )?;
-    let ran_actions = execute_pending_actions(&mut opened, config, home)?;
+    opened.begin_write()?;
+    opened.sync_from_store(slice::from_ref(config.spec.cases()))?;
+    let _ = execute_pending_actions(opened, config, home)?;
     let ended: Vec<SeatId> = ended_seat_ids(&opened.engine);
     let mut closed = Vec::with_capacity(ended.len());
     for sid in ended {
@@ -437,9 +452,6 @@ fn close_ended_seats(
         drop(opened.engine.close_seat(&sid).map_err(|e| engine_err(&e))?);
         closed.push((sid.as_str().to_owned(), role));
     }
-    if ran_actions || !closed.is_empty() {
-        opened.commit()?;
-    }
-    drop(close_plugins(&opened.plugins, err));
+    opened.commit()?;
     Ok(closed)
 }

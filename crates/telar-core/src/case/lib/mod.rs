@@ -604,7 +604,7 @@ impl CaseTable {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct WorldReducer {
     artifacts: BTreeMap<CasesHash, CasesSpec>,
     table: CaseTable,
@@ -1411,24 +1411,52 @@ pub(super) fn replay_entries(
     validators: &ValidatorRegistry,
     evaluators: &mut dyn CheckEvaluator,
 ) -> Result<ReplayedTrail, ReplayError> {
+    replay_entries_with(store, validators, evaluators, &[])
+}
+
+pub(super) fn replay_entries_with(
+    store: &dyn TrailStore,
+    validators: &ValidatorRegistry,
+    evaluators: &mut dyn CheckEvaluator,
+    known_specs: &[CasesSpec],
+) -> Result<ReplayedTrail, ReplayError> {
     let mut reducer = WorldReducer::new();
-    load_replay_artifacts(store, &mut reducer)?;
+    load_replay_artifacts_with(store, &mut reducer, known_specs)?;
     let entries = check_and_verify_batches(store.read_all()?)?;
-    let mut plugins = RecordedPlugins(evaluators);
     let mut counters = NextCounters::FIRST;
-    let mut legacy_active = None;
+    apply_replay_batches(
+        &mut reducer,
+        &mut counters,
+        &entries,
+        (validators, evaluators),
+        None,
+    )?;
+    Ok((reducer, entries))
+}
+
+fn apply_replay_batches(
+    reducer: &mut WorldReducer,
+    counters: &mut NextCounters,
+    entries: &[Entry],
+    (validators, evaluators): (&ValidatorRegistry, &mut dyn CheckEvaluator),
+    mut legacy_active: Option<CasesHash>,
+) -> Result<(), ReplayError> {
+    let mut plugins = RecordedPlugins(evaluators);
     for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
-        if adoption::replay_adoption(&mut reducer, batch, legacy_active)? {
+        if adoption::replay_adoption(reducer, batch, legacy_active.as_ref())? {
             for entry in batch {
                 counters.observe(entry);
             }
             continue;
         }
-        legacy_active = batch.last().map(Entry::spec_version).or(legacy_active);
+        legacy_active = batch
+            .last()
+            .map(|entry| entry.spec_version().clone())
+            .or(legacy_active);
         verify_batch_timestamp(batch)?;
         let version = batch_version(reducer.artifacts(), batch)?;
         let restaged = restage_batch(
-            (&reducer, &counters, version),
+            (reducer, counters, version),
             batch,
             (validators, &mut plugins),
         )?;
@@ -1449,7 +1477,7 @@ pub(super) fn replay_entries(
             reducer.verify_batch_complete(last.batch_id(), (validators, &mut answers))?;
         }
     }
-    Ok((reducer, entries))
+    Ok(())
 }
 
 fn verify_batch_timestamp(batch: &[Entry]) -> Result<(), ReplayError> {
@@ -1527,9 +1555,10 @@ fn collect_seat_briefs(reducer: &WorldReducer) -> BTreeMap<SeatId, SeatBrief> {
         .collect()
 }
 
-pub(super) fn load_replay_artifacts(
+fn load_replay_artifacts_with(
     store: &dyn TrailStore,
     reducer: &mut WorldReducer,
+    known_specs: &[CasesSpec],
 ) -> Result<(), ReplayError> {
     for raw_artifact in store.read_spec_artifacts()? {
         let checked = raw_artifact.check().map_err(|err| {
@@ -1539,6 +1568,20 @@ pub(super) fn load_replay_artifacts(
                 ReplayError::InvalidTrailEntry(err)
             }
         })?;
+        let canonical = checked.canonical_json();
+        if reducer
+            .artifacts()
+            .get(checked.cases_hash())
+            .is_some_and(|existing| existing.canonical_cases_json() == canonical)
+        {
+            continue;
+        }
+        if let Some(known) = known_specs.iter().find(|spec| {
+            spec.cases_hash() == checked.cases_hash() && spec.canonical_cases_json() == canonical
+        }) {
+            reducer.register_artifact(known.clone());
+            continue;
+        }
         let hash = checked.cases_hash().as_str().to_owned();
         let cases_spec = CasesSpec::from_canonical_json(checked.canonical_json()).map_err(|e| {
             ReplayError::InvalidSpecArtifact {
@@ -1560,8 +1603,17 @@ pub(super) fn load_replay_artifacts(
 pub(super) fn check_and_verify_batches(
     stored: Vec<StoredEntry>,
 ) -> Result<Vec<Entry>, ReplayError> {
+    check_and_verify_batches_since(stored, None, &BTreeSet::new())
+}
+
+pub(super) fn check_and_verify_batches_since(
+    stored: Vec<StoredEntry>,
+    mut last_seq: Option<u64>,
+    prior_batches: &BTreeSet<BatchId>,
+) -> Result<Vec<Entry>, ReplayError> {
     let mut entries = Vec::with_capacity(stored.len());
-    let (mut last_seq, mut closed_batches, mut current) = (None, BTreeSet::new(), None);
+    let mut closed_batches = prior_batches.clone();
+    let mut current = None;
     for raw in stored {
         let entry = raw.check()?;
         let seq = entry.seq().ok_or(ReplayError::InvalidSequence)?.as_u64();

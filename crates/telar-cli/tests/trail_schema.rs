@@ -12,6 +12,7 @@ mod tests {
     use telar_scratch::scratch;
 
     const SCHEMA: &str = include_str!("../../../docs/design/telar.trail.v1.schema.json");
+    const TRAIL_DOC: &str = include_str!("../../../docs/reference/trail.md");
     const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     const TABLES: [&str; 2] = ["facts", "spec_artifacts"];
     const SCENARIOS: &[&str] = &[
@@ -246,5 +247,59 @@ export function call(frame) {{
             .filter(|kind| schema["$defs"].get(**kind).is_none())
             .collect();
         assert!(undefined.is_empty(), "no $defs payload for {undefined:?}");
+    }
+
+    fn parse_trail_doc_fact_kinds(markdown: &str) -> Vec<String> {
+        let mut kinds = Vec::new();
+        let mut in_section = false;
+        for line in markdown.lines() {
+            let trimmed = line.trim();
+            if trimmed == "## Fact kinds" {
+                in_section = true;
+                continue;
+            }
+            if in_section && trimmed.starts_with("## ") {
+                break;
+            }
+            if !in_section || !trimmed.starts_with('|') {
+                continue;
+            }
+            let Some(cell) = trimmed.split('|').nth(1).map(str::trim) else {
+                continue;
+            };
+            if let Some(kind) = cell.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+                kinds.push(kind.to_owned());
+            }
+        }
+        kinds
+    }
+
+    #[test]
+    fn trail_doc_fact_kind_table_matches_fact_kinds() {
+        let codec: BTreeSet<&str> = Fact::KINDS.iter().copied().collect();
+        let documented = parse_trail_doc_fact_kinds(TRAIL_DOC);
+        let documented_set: BTreeSet<&str> = documented.iter().map(String::as_str).collect();
+        assert_eq!(
+            documented.len(),
+            documented_set.len(),
+            "docs/reference/trail.md lists duplicate fact kinds"
+        );
+        assert_eq!(
+            documented_set, codec,
+            "docs/reference/trail.md Fact kinds table drifted from Fact::KINDS"
+        );
+
+        let drifted = TRAIL_DOC.replacen("| `action-completed` |", "| `removed-row` |", 1);
+        assert_ne!(drifted, TRAIL_DOC);
+        let drifted_set: BTreeSet<String> =
+            parse_trail_doc_fact_kinds(&drifted).into_iter().collect();
+        assert_ne!(
+            drifted_set
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            codec,
+            "parser failed to detect a drifted fact kind row"
+        );
     }
 }
