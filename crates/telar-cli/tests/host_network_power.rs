@@ -100,16 +100,8 @@ mod tests {
         }
 
         fn host_refusal(&self) -> Value {
-            serde_json::from_slice(
-                &self
-                    .telar()
-                    .args(["host", "--once"])
-                    .assert()
-                    .code(1)
-                    .get_output()
-                    .stderr,
-            )
-            .unwrap()
+            let out = self.telar().args(["host", "--once"]).assert().code(1);
+            serde_json::from_slice(&out.get_output().stderr).unwrap()
         }
 
         fn last_holder(&self) -> Value {
@@ -121,17 +113,8 @@ mod tests {
         }
 
         fn show(&self, args: &[&str]) -> Value {
-            serde_json::from_slice(
-                &self
-                    .telar()
-                    .arg("show")
-                    .args(args)
-                    .assert()
-                    .code(0)
-                    .get_output()
-                    .stdout,
-            )
-            .unwrap()
+            let out = self.telar().arg("show").args(args).assert().code(0);
+            serde_json::from_slice(&out.get_output().stdout).unwrap()
         }
     }
 

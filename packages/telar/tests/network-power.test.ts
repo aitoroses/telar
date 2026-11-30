@@ -20,26 +20,21 @@ function expectPowerCode(fn: () => unknown, code: string): void {
 afterEach(() => setBridge());
 
 describe("hostWorldPowers().network", () => {
-  it("refuses with GRANT_REFUSED when __telar_network is absent", () => {
+  it("refuses absent bridge, forwards request without grantee, and lowercases headers", () => {
     expectPowerCode(
       () => hostWorldPowers().network({ url: "https://example.test/health" }),
       "GRANT_REFUSED",
     );
-  });
-
-  it("forwards requests without a grantee field and lowercases response headers", () => {
     let seen: unknown;
-    setBridge((raw) => {
-      seen = JSON.parse(raw);
-      return JSON.stringify({
-        ok: true,
-        status: 201,
-        headers: { "Content-Type": "application/json", "X-Trace": "t-1" },
-        body: '{"ok":true}',
-        startedAt: "2026-11-30T10:00:00Z",
-        endedAt: "2026-11-30T10:00:01Z",
-      });
-    });
+    const ok = {
+      ok: true,
+      status: 201,
+      headers: { "Content-Type": "application/json", "X-Trace": "t-1" },
+      body: '{"ok":true}',
+      startedAt: "2026-11-30T10:00:00Z",
+      endedAt: "2026-11-30T10:00:01Z",
+    };
+    setBridge((raw) => ((seen = JSON.parse(raw)), JSON.stringify(ok)));
     const req = {
       url: "https://api.example.test/items",
       method: "POST" as const,
@@ -54,25 +49,15 @@ describe("hostWorldPowers().network", () => {
       status: 201,
       headers: { "content-type": "application/json", "x-trace": "t-1" },
       body: '{"ok":true}',
-      startedAt: "2026-11-30T10:00:00Z",
-      endedAt: "2026-11-30T10:00:01Z",
+      startedAt: ok.startedAt,
+      endedAt: ok.endedAt,
     });
-  });
 
-  it("maps error replies and refuses invalid status or missing timestamps", () => {
     setBridge(() => JSON.stringify({ ok: false, code: "NETWORK_ERROR", message: "refused" }));
     expectPowerCode(
       () => hostWorldPowers().network({ url: "https://api.example.test/x" }),
       "NETWORK_ERROR",
     );
-    const ok = {
-      ok: true,
-      status: 200,
-      headers: {},
-      body: "",
-      startedAt: "2026-11-30T10:00:00Z",
-      endedAt: "2026-11-30T10:00:01Z",
-    };
     for (const bad of [
       { ...ok, startedAt: "" },
       { ...ok, endedAt: undefined },
