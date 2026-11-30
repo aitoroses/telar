@@ -327,7 +327,7 @@ mod tests {
                 .output()
                 .map_err(|err| err.to_string())?;
             let stderr = String::from_utf8_lossy(&out.stderr);
-            if stderr.contains("usage: telar <--version") {
+            if stderr.contains("usage: telar <verb>") {
                 return Err(format!("binary rejected README verb `telar {verb}`"));
             }
         }
@@ -342,6 +342,36 @@ mod tests {
                 "README.md mentions legacy CLI token `{forbidden}`"
             );
         }
+    }
+
+    #[test]
+    fn help_exits_zero_and_lists_only_adr_0043_verbs() {
+        let out = Command::new(env!("CARGO_BIN_EXE_telar"))
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let help = String::from_utf8(out.stdout).unwrap();
+        let verbs: Vec<&str> = help
+            .lines()
+            .filter_map(|line| line.strip_prefix("  "))
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert_eq!(
+            verbs,
+            vec![
+                "init",
+                "check",
+                "adopt",
+                "host",
+                "show",
+                "show",
+                "read",
+                "answer",
+                "test",
+                "--version"
+            ]
+        );
     }
 
     #[test]

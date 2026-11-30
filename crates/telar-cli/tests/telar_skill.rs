@@ -55,7 +55,7 @@ mod tests {
 
     fn has_apply() -> bool {
         let out = telar().arg("apply").output().unwrap();
-        !String::from_utf8_lossy(&out.stderr).contains("usage: telar <--version")
+        !String::from_utf8_lossy(&out.stderr).contains("usage: telar <verb>")
     }
 
     #[test]
