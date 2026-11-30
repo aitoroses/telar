@@ -6,6 +6,7 @@ use super::{
 };
 use serde_json::Value;
 use std::io::{self, Write};
+use std::path::Path;
 use telar_powers::process::ExitCode;
 use telar_scenario::explore::{ExploreOptions, explore};
 use telar_scenario::loader::load_scenario_from_str;
@@ -42,10 +43,11 @@ pub(super) fn parse_explore_args(rest: &[String]) -> Result<ExploreArgs, String>
 }
 
 pub(super) fn cmd_explore<O: Write, E: Write>(
+    dir: &Path,
     bounds: &ExploreArgs,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let loaded = match load_tests() {
+    let loaded = match load_tests(dir) {
         Ok(loaded) => loaded,
         Err(refusal) => {
             writeln!(streams.err, "{}", render_refusal(&refusal))?;
