@@ -39,22 +39,22 @@ struct ParsedTarget {
 
 pub(super) struct GrantedJsNetworkBridge {
     roster: RosterSpec,
-    grantee: Mutex<String>,
+    grantee: Mutex<Option<String>>,
     last_refusal: Mutex<Option<Refusal>>,
 }
 
 impl GrantedJsNetworkBridge {
-    pub(super) fn new(config: &HostConfig, default_grantee: String) -> Self {
+    pub(super) fn new(config: &HostConfig) -> Self {
         Self {
             roster: config.spec.roster().clone(),
-            grantee: Mutex::new(default_grantee),
+            grantee: Mutex::new(None),
             last_refusal: Mutex::new(None),
         }
     }
 
-    pub(super) fn set_grantee(&self, grantee: &str) {
+    pub(super) fn call_as(&self, grantee: Option<String>) {
         if let Ok(mut guard) = self.grantee.lock() {
-            grantee.clone_into(&mut guard);
+            *guard = grantee;
         }
     }
 
@@ -83,10 +83,13 @@ impl GrantedJsNetworkBridge {
             vec![prefix.to_owned()],
         )
         .map_err(|e| invalid_req(&e.to_string()))?;
-        let grantee = self
-            .grantee
-            .lock()
-            .map_or_else(|_| String::new(), |g| g.clone());
+        let Some(grantee) = self.grantee.lock().ok().and_then(|g| g.clone()) else {
+            return Err(cli_refusal(
+                "GRANT_REFUSED",
+                "a network call outside a piece operation is not granted",
+                "Call powers.network only from a piece's operation.",
+            ));
+        };
         let grant = GrantIssuer::from_roster(&self.roster, &grantee)
             .issue(PowerKind::Network {
                 allowed_origins: vec![origin],

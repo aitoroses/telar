@@ -170,7 +170,7 @@ Every verb reads its context from `telar.config.ts`, the installation's home, an
 |---|---|---|
 | Team | `telar init <installation>` | Writes starting `telar.config.ts`, `telar.lock` and `tsconfig.json` |
 | Team, CI | `telar check` | Locks imports, checks types, admits the spec, runs scenarios and replays |
-| Author, CI | `telar test` | Runs every scenario the installation's `test` returns, concurrently, and checks each trail proof's SQL rows against the trail |
+| Author, CI | `telar test` | Runs every scenario the installation's `test` returns, concurrently, and checks each trail proof's SQL rows against the trail. A test with `failsWith` must fail, and its failure must contain that text: it prints `HELD`, and it fails the run if it passes or fails another way |
 | Author, debug | `telar explore --depth <n>` | Explores every world the installation's scenarios reach and prints one `telar.explore.v1` report per scenario |
 | Operator | `telar host [--once]` | Creates the installation home and runs the host loop (or one pass) |
 | Operator | `telar adopt` | Adopts the current locked spec version onto an existing trail |
@@ -185,7 +185,10 @@ Every verb reads its context from `telar.config.ts`, the installation's home, an
 - [docs/what-you-can-build.md](docs/what-you-can-build.md) explains patterns built on the three needs.
 - [docs/reference/runners.md](docs/reference/runners.md) describes the runner shape, `telar.std/runner/claude-code/1`, typing chain, and refusals.
 - [docs/reference/observers.md](docs/reference/observers.md) describes standard observers, evidence shape, and readings vocabulary.
-- [docs/reference/actions.md](docs/reference/actions.md) describes action declarations, grants, and built-in std actions.
+- [docs/reference/actions.md](docs/reference/actions.md) describes `defineAction`, admission, grants, and the std actions.
+- [docs/how-to/write-an-action.md](docs/how-to/write-an-action.md) walks through writing, proving and wiring an installation action.
+- [docs/reference/evaluators.md](docs/reference/evaluators.md) describes installation evaluators, the evaluator contract, and why std evaluators and validators are core vocabulary.
+- [docs/how-to/write-an-evaluator.md](docs/how-to/write-an-evaluator.md) walks through writing, proving and wiring an installation evaluator.
 - [docs/reference/queries.md](docs/reference/queries.md) describes built-in std queries and installation-declared queries.
 - [docs/how-to/declare-a-query.md](docs/how-to/declare-a-query.md) walks through declaring and testing a query on a scenario trail.
 - [docs/reference/trail.md](docs/reference/trail.md) describes `telar.trail/1` tables and fact kinds.

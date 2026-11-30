@@ -1,8 +1,12 @@
+import type { Read, ReadSeatsFilter } from "./read.js";
+import type { ShowCase, ShowSeat } from "./show.js";
+
 export interface WorldProcessRequest {
   readonly executable: string;
   readonly args?: readonly string[];
   readonly stdin?: string;
   readonly env?: Readonly<Record<string, string>>;
+  readonly cwd?: string;
 }
 
 export interface WorldProcessResult {
@@ -35,6 +39,7 @@ export interface WorldNetworkResponse {
 export interface WorldPowers {
   readonly process: (req: WorldProcessRequest) => WorldProcessResult;
   readonly network: (req: WorldNetworkRequest) => WorldNetworkResponse;
+  readonly read: Read;
 }
 
 export class PowerError extends Error {
@@ -98,8 +103,50 @@ function readHeaders(raw: unknown): Readonly<Record<string, string>> {
   return out;
 }
 
+const hostRead = (request: Readonly<Record<string, unknown>>): unknown =>
+  callBridge(
+    "__telar_read",
+    'read is not granted; declare capabilities: ["read"] and set roster.grants[<namespace>].read to true',
+    request,
+  )["value"];
+
+const hasStrings = (v: Readonly<Record<string, unknown>>, keys: readonly string[]): boolean =>
+  keys.every((k) => typeof v[k] === "string");
+
+function isShowCase(v: unknown): v is ShowCase {
+  return isRec(v) && hasStrings(v, ["id", "protocol", "state", "phase"]) && isRec(v["data"]);
+}
+
+function isShowSeat(v: unknown): v is ShowSeat {
+  return isRec(v) && hasStrings(v, ["id", "role", "phase"]) && isRec(v["binding"]);
+}
+
+function readReply<T>(value: unknown, guard: (v: unknown) => v is T): readonly T[] {
+  if (Array.isArray(value) && value.every(guard)) return value;
+  throw new PowerError("POWER_ERROR", "host read bridge returned an unexpected value");
+}
+
+const HOST_READ: Read = Object.freeze({
+  case: (id: string): ShowCase | undefined => {
+    const value = hostRead({ op: "case", id });
+    return value === null ? undefined : readReply([value], isShowCase)[0];
+  },
+  lineage: (id: string) => readReply(hostRead({ op: "lineage", id }), isShowCase),
+  seats: (filter: ReadSeatsFilter = {}) =>
+    readReply(
+      hostRead({
+        op: "seats",
+        ...(filter.role !== undefined ? { role: filter.role } : {}),
+        ...(filter.eligibleFor !== undefined ? { eligibleFor: filter.eligibleFor } : {}),
+      }),
+      isShowSeat,
+    ),
+});
+
+/** The host grants each call under `roster.grants[<namespace>]` of the piece it is calling. */
 export function hostWorldPowers(): WorldPowers {
   return Object.freeze({
+    read: HOST_READ,
     process(req: WorldProcessRequest): WorldProcessResult {
       const parsed = callBridge(
         "__telar_process",

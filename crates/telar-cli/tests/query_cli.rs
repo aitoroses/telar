@@ -20,13 +20,20 @@ mod tests {
 
     impl Team {
         fn new() -> Self {
+            Self::proving("[]")
+        }
+
+        fn proving(proofs: &str) -> Self {
             let root = scratch("telar-query").unwrap();
             let dir = root.join("team");
             let data = root.join("xdg-data");
             fs::create_dir_all(dir.join("home")).unwrap();
             let scenario: Value =
                 serde_json::from_str(&fs::read_to_string(SCENARIO).unwrap()).unwrap();
-            let module = INSTALLATION.replace("__SPEC__", &scenario["spec"].to_string());
+            let module = INSTALLATION
+                .replace("__SPEC__", &scenario["spec"].to_string())
+                .replace("__SCENARIO__", &scenario.to_string())
+                .replace("__PROOFS__", proofs);
             fs::write(dir.join("installation.js"), module).unwrap();
             let team = Self {
                 dir,
@@ -100,21 +107,25 @@ const never = {
   },
 };
 
+const factsOf = defineQuery({
+  name: "facts-of",
+  args: { kind: { schema: kind, description: "a fact kind, such as case-opened" } },
+  sql: "SELECT COUNT(*) AS n FROM facts WHERE kind = :kind AND :kind <> ''",
+  row: any,
+});
+const undeclared = defineQuery({ name: "undeclared", sql: "SELECT 1 AS n", row: any });
+
 export const acme = defineInstallation({
   name: "acme",
   spec: () => (__SPEC__),
+  test: () => [{ scenario: __SCENARIO__, proofs: __PROOFS__ }],
   queries: [
     judgmentAccuracy,
     defineQuery({ name: "renamed", sql: "SELECT 1 AS n", row: never }),
     defineQuery({ name: "deletes", sql: "DELETE FROM facts", row: any }),
     defineQuery({ name: "two-statements", sql: "SELECT 1; DELETE FROM facts", row: any }),
     defineQuery({ name: "fact-count", sql: "SELECT COUNT(*) AS n FROM facts", row: any }),
-    defineQuery({
-      name: "facts-of",
-      args: { kind: { schema: kind, description: "a fact kind, such as case-opened" } },
-      sql: "SELECT COUNT(*) AS n FROM facts WHERE kind = :kind AND :kind <> ''",
-      row: any,
-    }),
+    factsOf,
     defineQuery({ name: "undeclared-param", sql: "SELECT :x AS n", row: any }),
     defineQuery({ name: "unused-arg", args: { kind: { schema: kind } }, sql: "SELECT 1 AS n", row: any }),
   ],
@@ -208,6 +219,50 @@ export const call = acme.call;
         assert!(undeclared["message"].as_str().unwrap().contains(":x"));
         let (_, unused) = team.show_args(&["unused-arg", "case-opened"]);
         assert_eq!(unused["code"], "INVALID_QUERY", "{unused}");
+    }
+
+    fn telar_test(team: &Team) -> (i32, String, String) {
+        let out = team.telar().arg("test").output().unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (
+            out.status.code().unwrap(),
+            text(&out.stdout),
+            text(&out.stderr),
+        )
+    }
+
+    #[test]
+    fn a_trail_proof_runs_its_declared_query_with_args_and_compares_decoded_rows() {
+        let proved = Team::proving(
+            r#"[{ query: factsOf, args: { kind: "case-opened" }, rows: [{ n: 7 }] }]"#,
+        );
+        let (code, out, err) = telar_test(&proved);
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(out.contains("PROVED test 0 ("), "{out}");
+        assert!(out.contains("): facts-of"), "{out}");
+
+        let wrong = Team::proving(
+            r#"[{ query: factsOf, args: { kind: "case-opened" }, rows: [{ n: 6 }] }]"#,
+        );
+        let (code, _, err) = telar_test(&wrong);
+        assert_eq!(code, 1);
+        assert!(err.contains("proof facts-of: rows differ"), "{err}");
+
+        let unbound = Team::proving(r#"[{ query: factsOf, args: { kind: "" }, rows: [] }]"#);
+        let (code, _, err) = telar_test(&unbound);
+        assert_eq!(code, 1);
+        assert!(
+            err.contains("INVALID_QUERY_ARGS") && err.contains("kind: expected a fact kind"),
+            "{err}"
+        );
+
+        let not_listed = Team::proving("[{ query: undeclared, rows: [{ n: 1 }] }]");
+        let (code, _, err) = telar_test(&not_listed);
+        assert_eq!(code, 1);
+        assert!(
+            err.contains("proof query undeclared is not declared"),
+            "{err}"
+        );
     }
 
     #[test]

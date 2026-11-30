@@ -10,6 +10,7 @@ mod tests {
     use std::rc::Rc;
     use std::sync::OnceLock;
     use std::{env, panic, thread};
+    use telar_core::case::ReadScope;
     use telar_core::case::{
         Admission, Candidate, CasePhase, CaseSnapshot, DebtSubject, DebtSubject::State, Engine,
         EngineError, MessageMove, OpenDebt, OpenReceipt, ReceiptKind, RoleAvailability,
@@ -258,7 +259,11 @@ mod tests {
     struct SendPolicy(Rc<Cell<i64>>, Hooked, Profile, Rc<Cell<u64>>);
 
     impl SendGate for SendPolicy {
-        fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
+        fn decide(
+            &mut self,
+            input: &SendInput,
+            _read: &ReadScope<'_>,
+        ) -> Result<SendVerdict, GateError> {
             let SendSubject::Message {
                 message, origin, ..
             } = &input.subject

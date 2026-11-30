@@ -61,6 +61,10 @@ pub(super) fn cmd_explore<O: Write, E: Write>(
     let mut code = 0u8;
     for (index, test) in loaded.tests.iter().enumerate() {
         let display = format!("test {index}");
+        if test.fails_with.is_some() {
+            writeln!(streams.out, "SKIPPED {display} ({}): must fail", test.id())?;
+            continue;
+        }
         let found = explore_test(&display, &test.scenario, &options, streams)?;
         code = code.max(found);
     }

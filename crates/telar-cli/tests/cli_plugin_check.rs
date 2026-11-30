@@ -16,7 +16,7 @@ mod tests {
         format!(
             concat!(
                 "echo x >> '{}';",
-                r#"echo '{{"type":"declare","v":1,"name":"maj","fills":["check:guild.majority"]}}';"#,
+                r#"echo '{{"type":"declare","v":1,"name":"maj","fills":["evaluator:guild/evaluator/majority/1"]}}';"#,
                 r#"while IFS= read -r line; do id=${{line#*'"id":"'}}; id=${{id%%'"'*}}; "#,
                 r#"case "$line" in *'"tag":"ok"'*) h=true;; *) h=false;; esac; "#,
                 r#"echo "{{\"type\":\"answer\",\"id\":\"$id\",\"value\":{{\"holds\":$h}}}}"; done"#

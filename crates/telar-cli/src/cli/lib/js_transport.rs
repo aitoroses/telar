@@ -2,7 +2,8 @@ use super::sdk::sdk_js_modules;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use telar_js::plugin::{
-    JsError, JsHostPowers, JsNetworkBridge, JsPlugin, JsProcessBridge, Limits, VerifiedModule,
+    JsError, JsHostPowers, JsNetworkBridge, JsPlugin, JsProcessBridge, JsReadBridge, Limits,
+    VerifiedModule,
 };
 use telar_powers::process::{CallDeadline, ProcessError};
 use telar_scenario::plugin::{
@@ -11,7 +12,18 @@ use telar_scenario::plugin::{
 };
 
 pub(super) fn installation_capabilities() -> BTreeSet<String> {
-    BTreeSet::from([String::from("process"), String::from("network")])
+    BTreeSet::from([
+        String::from("process"),
+        String::from("network"),
+        String::from("read"),
+    ])
+}
+
+#[derive(Default)]
+pub(super) struct HostBridges {
+    pub(super) process: Option<Arc<dyn JsProcessBridge>>,
+    pub(super) network: Option<Arc<dyn JsNetworkBridge>>,
+    pub(super) read: Option<Arc<dyn JsReadBridge>>,
 }
 
 pub(super) struct JsTransport {
@@ -24,13 +36,12 @@ impl JsTransport {
         module: &VerifiedModule,
         deadline: CallDeadline,
     ) -> Result<Self, PluginError> {
-        Self::open_with_bridges(module, None, None, deadline)
+        Self::open_with_powers(module, HostBridges::default(), deadline)
     }
 
-    pub(super) fn open_with_bridges(
+    pub(super) fn open_with_powers(
         module: &VerifiedModule,
-        process_bridge: Option<Arc<dyn JsProcessBridge>>,
-        network_bridge: Option<Arc<dyn JsNetworkBridge>>,
+        bridges: HostBridges,
         deadline: CallDeadline,
     ) -> Result<Self, PluginError> {
         let startup_error = |err| {
@@ -41,8 +52,9 @@ impl JsTransport {
         let sdk = sdk_js_modules().map_err(|message| PluginError::BadDeclare { message })?;
         let host = JsHostPowers {
             allowed_capabilities: installation_capabilities(),
-            process_bridge,
-            network_bridge,
+            process_bridge: bridges.process,
+            network_bridge: bridges.network,
+            read_bridge: bridges.read,
         };
         let mut plugin =
             JsPlugin::load_with_host(module, sdk, host, Limits::standard(), move || {

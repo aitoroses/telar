@@ -43,7 +43,7 @@
   "checks": {
     "guild.majority": {
       "input": "chk",
-      "evaluator": "guild.majority"
+      "evaluator": "guild/evaluator/majority/1"
     }
   },
   "actions": {},

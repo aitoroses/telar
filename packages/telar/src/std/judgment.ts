@@ -34,6 +34,7 @@ import {
   type TypeDef,
   type TypeSchema,
 } from "../spec.js";
+import type { EvaluatorId, StdEvaluatorId } from "../evaluator.js";
 import { typedRef } from "./brief.js";
 import { compareNumber, type compareNumberArgs } from "./compare.js";
 
@@ -79,7 +80,7 @@ export interface LadderRung extends JudgmentRung {
 }
 
 export interface JudgmentPolicyDef {
-  readonly evaluator: string;
+  readonly evaluator: EvaluatorId | StdEvaluatorId;
   readonly params: JsonObject;
   readonly paramsSchema: AnyTypeDef;
 }

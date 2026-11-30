@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { scenario } from "../src/scenario.js";
 import {
-  PluginCallError,
+  type InstallationTest,
+  EvaluatorError,
   answer,
   contract,
   defineClass,
+  defineEvaluator,
   defineInstallation,
   defineQuery,
   engine,
@@ -43,11 +45,37 @@ const request = protocol("request", {
   ],
 });
 
+const oneCase = defineQuery({
+  name: "one-case",
+  sql: "SELECT 1 AS n",
+  row: { "~standard": { version: 1, vendor: "test", validate: (value: unknown) => ({ value }) } },
+});
+
 describe("defineInstallation", () => {
+  it("types a test that must fail apart from one with proofs", () => {
+    const spec = installation({
+      name: "demo",
+      governedBy: ops,
+      roles: [reviewer],
+      classes: [ops],
+      root: request,
+      protocols: [request],
+      roster: { seating: {}, caps: {}, grants: {} },
+    });
+    const stuck = scenario({ id: "demo/stuck", title: "never decided", spec })
+      .open("$r", { protocol: request, data: { title: "Ship" } })
+      .build();
+    const mutant: InstallationTest = { scenario: stuck, failsWith: "expected state done" };
+    // @ts-expect-error a test that must fail takes no proofs
+    const both: InstallationTest = { scenario: stuck, failsWith: "x", proofs: [] };
+    expect([mutant.failsWith, both.scenario.id]).toEqual(["expected state done", "demo/stuck"]);
+  });
+
   it("produces declare, config, and call without rebuilding spec twice", () => {
     let specBuilds = 0;
     const demo = defineInstallation({
       name: "demo",
+      queries: [oneCase],
       config: (settings: { readonly name: string; readonly label?: string }) => ({
         name: settings.name,
         label: settings.label ?? "default",
@@ -86,17 +114,18 @@ describe("defineInstallation", () => {
           scenario: scenario({ id: "demo/test", title: "opens", spec })
             .open("$r", { protocol: request, data: { title: "Ship" } })
             .build(),
-          proofs: [{ name: "one-case", sql: "SELECT 1 AS n", rows: [{ n: 1 }] }],
+          proofs: [{ query: oneCase, rows: [{ n: 1 }] }],
         },
       ],
-      fills: {
-        "check:demo.ok": (args) => {
-          if (typeof args !== "object" || args === null || !("ok" in args)) {
-            throw new PluginCallError("INVALID_INPUT", "missing ok flag");
-          }
-          return { holds: args.ok === true };
-        },
-      },
+      evaluators: [
+        defineEvaluator({
+          id: "demo/evaluator/ok/1",
+          evaluate: (args) => {
+            if (!("ok" in args)) throw new EvaluatorError("INVALID_INPUT", "missing ok flag");
+            return { holds: args["ok"] === true };
+          },
+        }),
+      ],
     });
 
     expect(demo.declare).toEqual({
@@ -105,7 +134,7 @@ describe("defineInstallation", () => {
       name: "demo",
       capabilities: [],
       opens: [],
-      fills: ["check:demo.ok"],
+      fills: ["evaluator:demo/evaluator/ok/1"],
       wraps: [],
     });
 
@@ -165,32 +194,43 @@ describe("defineInstallation", () => {
       value: [
         {
           scenario: { id: "demo/test", spec: cfg.spec },
-          proofs: [{ name: "one-case", sql: "SELECT 1 AS n", rows: [{ n: 1 }] }],
+          proofs: [{ query: "one-case", sql: "SELECT 1 AS n", params: {}, rows: [{ n: 1 }] }],
         },
       ],
     });
     expect(specBuilds).toBe(1);
 
     expect(
-      demo.call({ type: "call", id: "5", point: "check:demo.ok", args: { ok: true } }),
+      demo.call({
+        type: "call",
+        id: "5",
+        point: "evaluator:demo/evaluator/ok/1",
+        args: { ok: true },
+      }),
     ).toEqual({
       type: "answer",
       id: "5",
       value: { holds: true },
     });
-    expect(demo.call({ type: "call", id: "6", point: "check:demo.ok", args: {} })).toEqual({
+    expect(
+      demo.call({ type: "call", id: "6", point: "evaluator:demo/evaluator/ok/1", args: {} }),
+    ).toEqual({
       type: "error",
       id: "6",
       code: "INVALID_INPUT",
       message: "missing ok flag",
     });
-    expect(demo.call({ type: "call", id: "7", point: "check:demo.missing", args: {} })).toEqual({
+    expect(
+      demo.call({ type: "call", id: "7", point: "evaluator:demo/evaluator/missing/1", args: {} }),
+    ).toEqual({
       type: "error",
       id: "7",
-      code: "UNKNOWN_POINT",
-      message: "Unsupported extension point check:demo.missing",
+      code: "UNKNOWN_EVALUATOR",
+      message: 'no declared evaluator named "demo/evaluator/missing/1"',
     });
-    expect(demo.call({ type: "call", id: "8", point: "check:demo.ok", wrap: true })).toEqual({
+    expect(
+      demo.call({ type: "call", id: "8", point: "evaluator:demo/evaluator/ok/1", wrap: true }),
+    ).toEqual({
       type: "error",
       id: "8",
       code: "UNSUPPORTED_WRAP",

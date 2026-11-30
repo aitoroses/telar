@@ -61,3 +61,6 @@ which takes the query value and one string per argument. The SQL names each argu
 name where the SQL runs, refusing `INVALID_QUERY` when the SQL's parameters and
 the declared arguments differ. A refused call prints the query's call shape
 built from the argument names and descriptions.
+A trail proof in `telar test` names a declared query and its args
+(`{ query, args, rows }`) and runs it the same way, so its `rows` are the
+decoded rows. It no longer copies the query's SQL.
