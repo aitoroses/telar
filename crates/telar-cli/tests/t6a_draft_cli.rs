@@ -104,6 +104,13 @@ mod tests {
         cmd.output().unwrap()
     }
 
+    fn fact_count(trail: &Path) -> i64 {
+        rusqlite::Connection::open(trail)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM facts", [], |row| row.get(0))
+            .unwrap()
+    }
+
     fn run_file_cmd(sub: &str, trail: &Path, file: &Path, extra: &[&str]) -> Output {
         telar_bin()
             .args([sub, "--trail"])
@@ -132,6 +139,7 @@ mod tests {
     fn draft_check_answer_round_trip_on_scenario_trail() {
         let dir = scratch("t6a-cli-roundtrip").unwrap();
         let trail = seed_trail(&dir, &scenario_json(""), None);
+        let facts = fact_count(&trail);
         let draft_path = dir.join("merge.draft.json");
         assert!(run_draft(&trail, &draft_path, None).status.success());
 
@@ -162,12 +170,19 @@ mod tests {
                 .status
                 .success()
         );
+        assert!(
+            !run_file_cmd("answer", &trail, &extra_path, &[])
+                .status
+                .success()
+        );
+        assert_eq!(fact_count(&trail), facts);
 
         assert!(
             run_file_cmd("answer", &trail, &draft_path, &[])
                 .status
                 .success()
         );
+        assert!(fact_count(&trail) > facts);
         telar_bin()
             .args(["scenario", "replay"])
             .arg(&trail)
@@ -177,6 +192,58 @@ mod tests {
         let closed = run_file_cmd("check", &trail, &draft_path, &[]);
         assert!(!closed.status.success());
         assert!(String::from_utf8_lossy(&closed.stderr).contains("DEBT_NOT_OPEN"));
+    }
+
+    const BLIND_SPEC: &str = r#"{"format":"telar.spec/1","name":"blind-draft","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"ref","schema":"str"}}}},"d":{"kind":"struct","fields":{}}},"classes":{"ops":{"authorizedRoles":["architect"],"requires":[],"admitsImpossible":false}},"roles":{"architect":{"view":"all"},"verifier":{"view":"blind"}},"checks":{},"actions":{},"messages":{},"root":"outcome","protocols":{"outcome":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":["reading"],"steps":[{"name":"end","from":"open","to":"done","needs":[{"kind":"answer","roles":["architect"],"shape":"ans"}],"then":[]}]},"reading":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"roleViews":{"architect":{"view":"blind"}},"steps":[{"name":"judge","from":"open","to":"done","needs":[{"kind":"answer","roles":["architect","verifier"],"shape":"ans"}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+
+    fn draft_as(trail: &Path, case: &str, seat: &str, out: &Path) -> Output {
+        telar_bin()
+            .args(["draft", "--trail"])
+            .arg(trail)
+            .args(["--case", case, "--seat", seat, "--out"])
+            .arg(out)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn on_a_blind_case_only_the_case_bound_seat_drafts_and_answers() {
+        let dir = scratch("t6a-cli-blind").unwrap();
+        let spec: Value = serde_json::from_str(BLIND_SPEC).unwrap();
+        let scenario = json!({
+            "format": "telar.scenario/1",
+            "id": "t6a/blind-draft",
+            "title": "Blind reading with All, Scope and Case seats",
+            "spec": spec,
+            "steps": [
+                { "input": { "kind": "open", "protocol": "outcome", "scope": "alpha", "data": {}, "as": "o" } },
+                { "input": { "kind": "open", "protocol": "reading", "parent": "$o", "scope": "alpha", "data": {}, "as": "r" } },
+                { "input": { "kind": "bind-seat", "role": "architect", "binding": "all", "as": "all" } },
+                { "input": { "kind": "bind-seat", "role": "verifier", "binding": "scope", "scope": "alpha", "as": "scoped" } },
+                { "input": { "kind": "bind-seat", "role": "architect", "binding": "case", "case": "$r", "as": "reader" } }
+            ]
+        });
+        let trail = seed_trail(&dir, &scenario, None);
+        let facts = fact_count(&trail);
+        for seat in ["s-000001", "s-000002"] {
+            let out = dir.join(format!("{seat}.draft.json"));
+            let refused = draft_as(&trail, "c-000002", seat, &out);
+            assert!(!refused.status.success());
+            assert!(String::from_utf8_lossy(&refused.stderr).contains("DEBT_NOT_OPEN"));
+            assert!(!out.exists());
+        }
+        assert_eq!(fact_count(&trail), facts);
+
+        let draft_path = dir.join("reader.draft.json");
+        let drafted = draft_as(&trail, "c-000002", "s-000003", &draft_path);
+        assert!(drafted.status.success(), "{drafted:?}");
+        let mut doc: Value =
+            serde_json::from_str(&fs::read_to_string(&draft_path).unwrap()).unwrap();
+        doc["answer"]["text"] = json!("Read blind and ready.");
+        fs::write(&draft_path, doc.to_string()).unwrap();
+        let answered = run_file_cmd("answer", &trail, &draft_path, &[]);
+        assert!(answered.status.success(), "{answered:?}");
+        assert!(fact_count(&trail) > facts);
     }
 
     const ALLOW_SCRIPT: &str = concat!(
