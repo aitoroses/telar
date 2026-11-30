@@ -26,7 +26,7 @@ dead_pid=$!
 wait "$dead_pid"
 
 for slot in 1 2; do
-  printf '%s\n' "$dead_pid" >"$lock.$slot"
+  (set -C && printf '%s\n' "$dead_pid" >"$lock.$slot")
 done
 out="$(run echo recovered)"
 [ "$out" = "recovered" ] || fail "stale slots: got '$out'"
@@ -85,17 +85,27 @@ held="$({ cat "$lock.1" "$lock.2" 2>/dev/null || true; } | sort | tr '\n' ' ')"
   fail "two holders did not hold both slots at once: slots hold '$held', holders report '$first' and '$second'"
 
 hold 3 "$work/wait.3"
-wait_line 6 "third holder printed no wait line in 60 s; did it run?"
-wait_a="$line"
-wait_line 6 "third holder printed one wait line, not one per slot, in 60 s"
-wait_b="$line"
-[ ! -e "$work/out.3" ] || fail "third holder ran while both slots were held"
-for slot in 1 2; do
-  pid="$(cat "$lock.$slot")"
-  printf '%s\n%s\n' "$wait_a" "$wait_b" |
-    grep -Eq "^waiting for $lock\.$slot held by pid $pid \(.+\)$" ||
-    fail "third holder: no wait line for slot $slot held by pid $pid; its wait lines were '$wait_a' and '$wait_b'"
+pid_1="$(cat "$lock.1")"
+pid_2="$(cat "$lock.2")"
+seen_1=""
+seen_2=""
+waits=""
+deadline=$((SECONDS + 60))
+while [ -z "$seen_1" ] || [ -z "$seen_2" ]; do
+  left=$((deadline - SECONDS))
+  if [ "$left" -le 0 ] || ! read -t "$left" -r line <&6; then
+    [ -n "$waits" ] || fail "third holder printed no wait line in 60 s; did it run?"
+    fail "third holder: no wait line for each slot in 60 s; slots are held by $pid_1 and $pid_2, its wait lines were:$waits"
+  fi
+  case "$line" in
+    "waiting for $lock.1 held by pid $pid_1 ("*")") seen_1=1 ;;
+    "waiting for $lock.2 held by pid $pid_2 ("*")") seen_2=1 ;;
+  esac
+  case "$line" in
+    waiting*) waits="$waits '$line'" ;;
+  esac
 done
+[ ! -e "$work/out.3" ] || fail "third holder ran while both slots were held"
 
 "${locked[@]}" true >/dev/null 2>"$work/dead.err" &
 dead=$!
