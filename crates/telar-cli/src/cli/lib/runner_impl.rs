@@ -16,7 +16,7 @@ use telar_std::host::{
     ThreadSnapshot, ThreadStatus, format_utc_iso, parse_claude_options, parse_claude_report,
 };
 
-const LEGACY_BB_RUNNER: &str = "bb";
+const LEGACY_BB: &str = "bb";
 
 pub(super) struct RunnerRegistry<'a> {
     config: &'a HostConfig,
@@ -28,66 +28,29 @@ impl<'a> RunnerRegistry<'a> {
         Self { config, home }
     }
 
-    pub(super) fn wake(
-        &self,
-        runner_id: &str,
-        req: &WakeRequest<'_>,
-    ) -> Result<RunnerReport, String> {
-        match runner_id {
-            CLAUDE_CODE_RUNNER_ID => ClaudeStdRunner {
+    fn resolve(&self, id: &str) -> Result<Box<dyn SeatRunner + 'a>, String> {
+        match id {
+            CLAUDE_CODE_RUNNER_ID => Ok(Box::new(ClaudeStdRunner {
                 config: self.config,
-            }
-            .wake(req),
-            LEGACY_BB_RUNNER => LegacyBbRunner {
+            })),
+            LEGACY_BB => Ok(Box::new(LegacyBbRunner {
                 config: self.config,
                 home: self.home,
-            }
-            .wake(req),
-            _ => Err(render_refusal(&unknown_runner_refusal(
-                "seating.runner",
-                runner_id,
-            ))),
+            })),
+            _ => Err(render_refusal(&unknown_runner("seating.runner", id))),
         }
     }
 
-    pub(super) fn poll(
-        &self,
-        runner_id: &str,
-        req: &PollRequest<'_>,
-    ) -> Result<RunnerReport, String> {
-        match runner_id {
-            CLAUDE_CODE_RUNNER_ID => ClaudeStdRunner {
-                config: self.config,
-            }
-            .poll(req),
-            LEGACY_BB_RUNNER => LegacyBbRunner {
-                config: self.config,
-                home: self.home,
-            }
-            .poll(req),
-            _ => Err(render_refusal(&unknown_runner_refusal(
-                "seating.runner",
-                runner_id,
-            ))),
-        }
+    pub(super) fn wake(&self, id: &str, req: &WakeRequest<'_>) -> Result<RunnerReport, String> {
+        self.resolve(id)?.wake(req)
     }
 
-    pub(super) fn end(&self, runner_id: &str, req: &EndRequest<'_>) -> Result<(), String> {
-        match runner_id {
-            CLAUDE_CODE_RUNNER_ID => ClaudeStdRunner {
-                config: self.config,
-            }
-            .end(req),
-            LEGACY_BB_RUNNER => LegacyBbRunner {
-                config: self.config,
-                home: self.home,
-            }
-            .end(req),
-            _ => Err(render_refusal(&unknown_runner_refusal(
-                "seating.runner",
-                runner_id,
-            ))),
-        }
+    pub(super) fn poll(&self, id: &str, req: &PollRequest<'_>) -> Result<RunnerReport, String> {
+        self.resolve(id)?.poll(req)
+    }
+
+    pub(super) fn end(&self, id: &str, req: &EndRequest<'_>) -> Result<(), String> {
+        self.resolve(id)?.end(req)
     }
 }
 
@@ -119,26 +82,26 @@ pub(super) fn validate_seating_config(config: &Value) -> Result<(), Refusal> {
         }
         if rc.mode != SeatingMode::Manual && seating.effective_runner(role) == CLAUDE_CODE_RUNNER_ID
         {
-            let prefix = if rc.options.is_empty() {
+            let p = if rc.options.is_empty() {
                 String::from("seating.options")
             } else {
                 format!("seating.roles.{role}.options")
             };
-            check_claude_opts(&prefix, &seating.effective_options(role))?;
+            check_claude_opts(&p, &seating.effective_options(role))?;
         }
     }
     Ok(())
 }
 
 fn check_known_id(path: &str, id: &str) -> Result<(), Refusal> {
-    if id == CLAUDE_CODE_RUNNER_ID || id == LEGACY_BB_RUNNER {
+    if id == CLAUDE_CODE_RUNNER_ID || id == LEGACY_BB {
         Ok(())
     } else {
-        Err(unknown_runner_refusal(path, id))
+        Err(unknown_runner(path, id))
     }
 }
 
-fn unknown_runner_refusal(path: &str, id: &str) -> Refusal {
+fn unknown_runner(path: &str, id: &str) -> Refusal {
     cli_refusal(
         "UNKNOWN_RUNNER",
         format!("{path}: unknown runner {id:?}"),
@@ -149,11 +112,11 @@ fn unknown_runner_refusal(path: &str, id: &str) -> Refusal {
 fn check_claude_opts(prefix: &str, opts: &BTreeMap<String, ExactJson>) -> Result<(), Refusal> {
     parse_claude_options(prefix, opts)
         .map(drop)
-        .map_err(|(opt_path, msg)| {
+        .map_err(|(p, msg)| {
             cli_refusal(
                 "INVALID_SEATING",
-                format!("{opt_path}: {msg}"),
-                format!("Fix {opt_path} in telar.config.ts for {CLAUDE_CODE_RUNNER_ID}."),
+                format!("{p}: {msg}"),
+                format!("Fix {p} in telar.config.ts for {CLAUDE_CODE_RUNNER_ID}."),
             )
         })
 }
@@ -177,10 +140,11 @@ impl SeatRunner for ClaudeStdRunner<'_> {
             model: opts.model.clone(),
             effort: opts.effort.clone(),
         });
-        let addr = SeatAddress {
+        let seat_env = SeatAddress {
             installation: req.seat.installation.clone(),
             seat: req.seat.seat.clone(),
-        };
+        }
+        .format_env();
         let issuer = GrantIssuer::from_roster(self.config.spec.roster(), "telar.std");
         let started = now_utc_ms()?;
         let out = exec_cmd(
@@ -189,7 +153,7 @@ impl SeatRunner for ClaudeStdRunner<'_> {
             ClaudeCodeRunner::DEFAULT_BIN,
             &args,
             (
-                vec![(TELAR_SEAT_ENV.to_owned(), addr.format_env())],
+                vec![(TELAR_SEAT_ENV.to_owned(), seat_env)],
                 &self.config.checkout_dir,
                 None,
             ),
@@ -202,16 +166,16 @@ impl SeatRunner for ClaudeStdRunner<'_> {
                 out.stderr().trim()
             ));
         }
-        let fallback_ref = req
+        let fallback = req
             .runner_ref
             .map_or_else(|| format!("claude:{}", req.seat.seat), ToOwned::to_owned);
-        let (started_iso, ended_iso) = (format_utc_iso(started), format_utc_iso(ended));
+        let (s_iso, e_iso) = (format_utc_iso(started), format_utc_iso(ended));
         let timing = ClaudeTurnTiming {
-            started_at: &started_iso,
-            ended_at: &ended_iso,
+            started_at: &s_iso,
+            ended_at: &e_iso,
             turn_seq: req.turn_seq,
         };
-        parse_claude_report(out.stdout(), &fallback_ref, &opts, timing)
+        parse_claude_report(out.stdout(), &fallback, &opts, timing)
             .map_err(|e| format!("RUNNER_ERROR: {e}"))
     }
 
@@ -226,8 +190,7 @@ impl SeatRunner for ClaudeStdRunner<'_> {
     }
 
     fn end(&self, req: &EndRequest<'_>) -> Result<(), String> {
-        check_claude_opts("seating.options", req.options).map_err(|r| render_refusal(&r))?;
-        Ok(())
+        check_claude_opts("seating.options", req.options).map_err(|r| render_refusal(&r))
     }
 }
 
@@ -242,9 +205,15 @@ impl SeatRunner for LegacyBbRunner<'_> {
             return self.tell(req, tid);
         }
         let threads = list_bb_threads(self.config)?;
-        if let Some(existing) =
-            find_bb_thread(self.config, &req.seat.seat, &req.seat.role, &threads)
-        {
+        let rc = self.config.seating.roles.get(&req.seat.role);
+        let found = rc
+            .and_then(|r| r.thread_id.as_deref())
+            .and_then(|id| threads.iter().find(|t| t.id == id))
+            .or_else(|| {
+                let p = BbProjection::thread_prefix(&self.config.name, &req.seat.seat);
+                threads.iter().find(|t| t.title.starts_with(&p))
+            });
+        if let Some(existing) = found {
             return self.tell(req, &existing.id);
         }
         self.spawn(req)
@@ -264,7 +233,7 @@ impl SeatRunner for LegacyBbRunner<'_> {
             ThreadStatus::Busy => RunnerState::Working,
             ThreadStatus::Idle => RunnerState::Idle,
         };
-        let work = if snap.turn_marker == "completedTurns:0" || snap.turn_marker == "turn:0" {
+        let work = if matches!(snap.turn_marker.as_str(), "completedTurns:0" | "turn:0") {
             Vec::new()
         } else {
             vec![RunnerWork {
@@ -277,27 +246,20 @@ impl SeatRunner for LegacyBbRunner<'_> {
         Ok(RunnerReport {
             runner_ref: snap.id.clone(),
             state,
-            labels: BTreeMap::from([
-                (String::from("runner"), String::from("bb")),
-                (String::from("thread"), snap.id.clone()),
-            ]),
+            labels: BTreeMap::new(),
             work,
         })
     }
 
     fn end(&self, req: &EndRequest<'_>) -> Result<(), String> {
-        let out = run_bb_cmd(
+        let out = run_bb(
             self.config,
             &BbProjection::archive_args(req.runner_ref),
             Vec::new(),
             None,
         )?;
         if out.exit_code() != 0 {
-            return Err(format!(
-                "RUNNER_ERROR: bb thread archive {} failed: {}",
-                req.runner_ref,
-                out.stderr().trim()
-            ));
+            return Err(format!("RUNNER_ERROR: bb archive: {}", out.stderr().trim()));
         }
         Ok(())
     }
@@ -306,10 +268,10 @@ impl SeatRunner for LegacyBbRunner<'_> {
 impl LegacyBbRunner<'_> {
     fn spawn(&self, req: &WakeRequest<'_>) -> Result<RunnerReport, String> {
         let rel = format!("seats/{}/start.md", req.seat.seat);
-        let start_only = req.prompt.split("\n\n").next().unwrap_or(&req.prompt);
+        let first = req.prompt.split("\n\n").next().unwrap_or(&req.prompt);
         self.home
             .state_files()?
-            .write_string(&rel, &format!("{start_only}\n"))
+            .write_string(&rel, &format!("{first}\n"))
             .map_err(|e| format!("STATE_ERROR: {e}"))?;
         let prompt_file = self
             .home
@@ -318,59 +280,50 @@ impl LegacyBbRunner<'_> {
             .to_str()
             .ok_or_else(|| String::from("non-UTF-8 prompt path"))?
             .to_owned();
-        let spec = bb_spawn_spec(self.config, &req.seat.seat, &req.seat.role, prompt_file);
-        let addr = SeatAddress {
-            installation: req.seat.installation.clone(),
-            seat: req.seat.seat.clone(),
+        let rc = self.config.seating.roles.get(&req.seat.role);
+        let s = &self.config.seating;
+        let pick = |a: Option<&String>, b: Option<&String>| a.or(b).cloned();
+        let spec = BbSpawnSpec {
+            title: BbProjection::thread_title(&self.config.name, &req.seat.seat, &req.seat.role),
+            prompt_file,
+            project: s.project.clone(),
+            parent_thread: s.parent_thread.clone(),
+            environment: s.environment.clone(),
+            provider: pick(rc.and_then(|r| r.provider.as_ref()), s.provider.as_ref()),
+            model: pick(rc.and_then(|r| r.model.as_ref()), s.model.as_ref()),
+            effort: pick(rc.and_then(|r| r.effort.as_ref()), s.effort.as_ref()),
+            options: Vec::new(),
         };
-        let out = run_bb_cmd(
-            self.config,
-            &BbProjection::spawn_args(&spec),
-            vec![(TELAR_SEAT_ENV.to_owned(), addr.format_env())],
-            None,
-        )?;
+        let env = seat_env_vec(req);
+        let out = run_bb(self.config, &BbProjection::spawn_args(&spec), env, None)?;
         if out.exit_code() != 0 {
-            return Err(format!(
-                "RUNNER_ERROR: bb thread spawn failed: {}",
-                out.stderr().trim()
-            ));
+            return Err(format!("RUNNER_ERROR: bb spawn: {}", out.stderr().trim()));
         }
-        let spawned =
+        let sp =
             BbProjection::parse_spawn(out.stdout()).map_err(|e| format!("RUNNER_ERROR: {e}"))?;
-        let state = match spawned.status {
-            ThreadStatus::Busy => RunnerState::Working,
-            ThreadStatus::Idle => RunnerState::Idle,
-        };
         Ok(RunnerReport {
-            runner_ref: spawned.id.clone(),
-            state,
-            labels: BTreeMap::from([
-                (String::from("runner"), String::from("bb")),
-                (String::from("thread"), spawned.id),
-            ]),
+            runner_ref: sp.id,
+            state: match sp.status {
+                ThreadStatus::Busy => RunnerState::Working,
+                ThreadStatus::Idle => RunnerState::Idle,
+            },
+            labels: BTreeMap::new(),
             work: Vec::new(),
         })
     }
 
-    fn tell(&self, req: &WakeRequest<'_>, thread_id: &str) -> Result<RunnerReport, String> {
-        let addr = SeatAddress {
-            installation: req.seat.installation.clone(),
-            seat: req.seat.seat.clone(),
-        };
-        let out = run_bb_cmd(
+    fn tell(&self, req: &WakeRequest<'_>, tid: &str) -> Result<RunnerReport, String> {
+        let out = run_bb(
             self.config,
-            &BbProjection::tell_args(thread_id),
-            vec![(TELAR_SEAT_ENV.to_owned(), addr.format_env())],
+            &BbProjection::tell_args(tid),
+            seat_env_vec(req),
             Some(&req.prompt),
         )?;
         if out.exit_code() != 0 {
-            return Err(format!(
-                "RUNNER_ERROR: bb thread tell {thread_id} failed: {}",
-                out.stderr().trim()
-            ));
+            return Err(format!("RUNNER_ERROR: bb tell: {}", out.stderr().trim()));
         }
         Ok(RunnerReport {
-            runner_ref: thread_id.to_owned(),
+            runner_ref: tid.to_owned(),
             state: RunnerState::Idle,
             labels: BTreeMap::new(),
             work: Vec::new(),
@@ -378,76 +331,31 @@ impl LegacyBbRunner<'_> {
     }
 }
 
-fn bb_spawn_spec(config: &HostConfig, seat: &str, role: &str, prompt_file: String) -> BbSpawnSpec {
-    let rc = config.seating.roles.get(role);
-    BbSpawnSpec {
-        title: BbProjection::thread_title(&config.name, seat, role),
-        prompt_file,
-        project: config.seating.project.clone(),
-        parent_thread: config.seating.parent_thread.clone(),
-        environment: config.seating.environment.clone(),
-        provider: rc
-            .and_then(|r| r.provider.as_ref())
-            .or(config.seating.provider.as_ref())
-            .cloned(),
-        model: rc
-            .and_then(|r| r.model.as_ref())
-            .or(config.seating.model.as_ref())
-            .cloned(),
-        effort: rc
-            .and_then(|r| r.effort.as_ref())
-            .or(config.seating.effort.as_ref())
-            .cloned(),
-        options: Vec::new(),
-    }
+fn seat_env_vec(req: &WakeRequest<'_>) -> Vec<(String, String)> {
+    let addr = SeatAddress {
+        installation: req.seat.installation.clone(),
+        seat: req.seat.seat.clone(),
+    };
+    vec![(TELAR_SEAT_ENV.to_owned(), addr.format_env())]
 }
 
 fn list_bb_threads(config: &HostConfig) -> Result<Vec<ThreadSnapshot>, String> {
-    let out = run_bb_cmd(
-        config,
-        &BbProjection::list_args(config.seating.parent_thread.as_deref()),
-        Vec::new(),
-        None,
-    )?;
+    let args = BbProjection::list_args(config.seating.parent_thread.as_deref());
+    let out = run_bb(config, &args, Vec::new(), None)?;
     if out.exit_code() != 0 {
-        return Err(format!(
-            "RUNNER_ERROR: bb thread list failed: {}",
-            out.stderr().trim()
-        ));
+        return Err(format!("RUNNER_ERROR: bb list: {}", out.stderr().trim()));
     }
     BbProjection::parse_thread_list(out.stdout()).map_err(|e| format!("RUNNER_ERROR: {e}"))
 }
 
-fn find_bb_thread<'a>(
-    config: &HostConfig,
-    seat: &str,
-    role: &str,
-    threads: &'a [ThreadSnapshot],
-) -> Option<&'a ThreadSnapshot> {
-    if let Some(fixed_id) = config
-        .seating
-        .roles
-        .get(role)
-        .and_then(|r| r.thread_id.as_deref())
-    {
-        return threads.iter().find(|t| t.id == fixed_id);
-    }
-    let prefix = BbProjection::thread_prefix(&config.name, seat);
-    threads.iter().find(|t| t.title.starts_with(&prefix))
-}
-
-fn run_bb_cmd(
+fn run_bb(
     config: &HostConfig,
     args: &[String],
     env: Vec<(String, String)>,
     stdin: Option<&str>,
 ) -> Result<CommandOutput, String> {
-    let allowed = AllowedCommand::new(&config.seating.bb_bin, args.to_vec()).map_err(|e| {
-        format!(
-            "RUNNER_ERROR: invalid command {:?}: {e}",
-            config.seating.bb_bin
-        )
-    })?;
+    let allowed = AllowedCommand::new(&config.seating.bb_bin, args.to_vec())
+        .map_err(|e| format!("RUNNER_ERROR: invalid command: {e}"))?;
     let issuer = GrantIssuer::new(vec![PowerKind::Process {
         allowed_execs: vec![allowed],
     }]);
@@ -472,17 +380,18 @@ fn exec_cmd(
     let (env, cwd, stdin) = io;
     let allowed = AllowedCommand::new(executable, args.to_vec())
         .map_err(|e| format!("RUNNER_ERROR: invalid command {executable:?}: {e}"))?;
-    let kind = PowerKind::Process {
-        allowed_execs: vec![allowed],
-    };
     let refuse_grant = || {
         grantee.map_or_else(
             || format!("RUNNER_ERROR: command {executable:?} not granted"),
-            |g| render_refusal(&grant_refused_refusal(g, executable)),
+            |g| render_refusal(&grant_refused(g, executable)),
         )
     };
-    let grant = issuer.issue(kind).map_err(|_grant_err| refuse_grant())?;
-    let power = ProcessPower::from_grant(grant).map_err(|_grant_err| refuse_grant())?;
+    let grant = issuer
+        .issue(PowerKind::Process {
+            allowed_execs: vec![allowed],
+        })
+        .map_err(|_e| refuse_grant())?;
+    let power = ProcessPower::from_grant(grant).map_err(|_e| refuse_grant())?;
     let mut req = CommandRequest::new(executable, args.to_vec())
         .with_env(env)
         .with_cwd(cwd.to_path_buf());
@@ -490,15 +399,13 @@ fn exec_cmd(
         req = req.with_stdin(input);
     }
     power.run_command(&req).map_err(|err| match err {
-        ProcessError::NotFound { executable } => render_refusal(&not_found_refusal(&executable)),
+        ProcessError::NotFound { executable } => render_refusal(&not_found(&executable)),
         ProcessError::CommandNotGranted { .. } => refuse_grant(),
         ProcessError::InvalidLine { .. }
         | ProcessError::Spawn { .. }
         | ProcessError::TimedOut { .. }
         | ProcessError::Crashed { .. }
-        | ProcessError::Io { .. } => {
-            format!("RUNNER_ERROR: {err}")
-        }
+        | ProcessError::Io { .. } => format!("RUNNER_ERROR: {err}"),
     })
 }
 
@@ -512,7 +419,7 @@ fn now_utc_ms() -> Result<i64, String> {
         .as_i64())
 }
 
-fn grant_refused_refusal(grantee: &str, executable: &str) -> Refusal {
+fn grant_refused(grantee: &str, executable: &str) -> Refusal {
     cli_refusal(
         "GRANT_REFUSED",
         format!("grantee {grantee:?} is not granted process execution for {executable:?}"),
@@ -522,7 +429,7 @@ fn grant_refused_refusal(grantee: &str, executable: &str) -> Refusal {
     )
 }
 
-fn not_found_refusal(executable: &str) -> Refusal {
+fn not_found(executable: &str) -> Refusal {
     cli_refusal(
         "RUNNER_NOT_FOUND",
         format!("runner executable {executable:?} was not found"),

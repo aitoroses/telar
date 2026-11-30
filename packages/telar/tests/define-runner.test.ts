@@ -194,7 +194,6 @@ describe("defineRunner", () => {
       },
     });
     expect(configured.seating?.runner).toBe("acme/runner/fake/1");
-
     expect(
       mergeSeating<readonly [typeof fake]>(
         {
@@ -231,29 +230,18 @@ describe("defineRunner", () => {
     const negativeCases = (): void => {
       acme.config({
         name: "acme",
-        seating: {
-          roles: {
-            // @ts-expect-error unknown runner id rejected at compile time
-            worker: { runner: "acme/runner/nope/1" },
-          },
-        },
+        // @ts-expect-error unknown runner id rejected at compile time
+        seating: { roles: { worker: { runner: "acme/runner/nope/1" } } },
       });
       acme.config({
         name: "acme",
-        seating: {
-          roles: {
-            // @ts-expect-error wrong option key for acme/runner/fake/1 rejected at compile time
-            worker: { runner: "acme/runner/fake/1", options: { bogus: "x" } },
-          },
-        },
+        // @ts-expect-error wrong option key for acme/runner/fake/1 rejected at compile time
+        seating: { roles: { worker: { runner: "acme/runner/fake/1", options: { bogus: "x" } } } },
       });
       acme.config({
         name: "acme",
-        seating: {
-          runner: "telar.std/runner/claude-code/1",
-          // @ts-expect-error wrong option key for std claude-code runner rejected at compile time
-          options: { bogus: "x" },
-        },
+        // @ts-expect-error wrong option key for std claude-code runner rejected at compile time
+        seating: { runner: "telar.std/runner/claude-code/1", options: { bogus: "x" } },
       });
     };
     expect(typeof negativeCases).toBe("function");

@@ -200,10 +200,10 @@ fn pass_seat(
             RunnerState::Working => ThreadStatus::Busy,
             RunnerState::Idle | RunnerState::Ended => ThreadStatus::Idle,
         },
-        turn_marker: polled
-            .work
-            .last()
-            .map_or_else(|| format!("turn:{}", state.completed_turns), |w| w.id.clone()),
+        turn_marker: polled.work.last().map_or_else(
+            || format!("turn:{}", state.completed_turns),
+            |w| w.id.clone(),
+        ),
     };
     let prev = home.read_told(&seat.id)?;
     let outcome = decide_pass(prev.as_ref(), &seat.work, &snapshot)

@@ -75,7 +75,7 @@ export default installation.config({{
   name: "acme",
   initialCases: [{{ kind: "open", protocol: "work", data: {{ title: "Seat one worker" }} }}],
   seating: {{ bbBin: {bb:?}, {team_seating} }},
-}} as Parameters<typeof installation.config>[0]);
+}} as unknown as Parameters<typeof installation.config>[0]);
 "#
             );
             fs::write(team.dir.join("telar.config.ts"), config).unwrap();

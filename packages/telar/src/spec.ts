@@ -23,7 +23,6 @@ export {
 export { guide, type Guide } from "./guide.js";
 export {
   mergeSeating,
-  type DefaultRunnerChoice,
   type InstalledRunnerChoice,
   type RoleSeating,
   type RoleSeatingBase,
@@ -32,7 +31,6 @@ export {
   type SeatBindingChoice,
   type SeatRunner,
   type Seating,
-  type StdRunnerChoice,
 } from "./seating.js";
 export {
   CLAUDE_CODE_RUNNER_ID,
