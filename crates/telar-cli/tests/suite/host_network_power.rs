@@ -123,7 +123,7 @@ mod tests {
         }
 
         fn show(&self, args: &[&str]) -> Value {
-            let out = self.telar().arg("show").args(args).assert().code(0);
+            let out = self.telar().arg("query").args(args).assert().code(0);
             serde_json::from_slice(&out.get_output().stdout).unwrap()
         }
     }

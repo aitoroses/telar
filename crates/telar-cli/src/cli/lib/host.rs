@@ -13,25 +13,26 @@ use super::host_runner::{
 };
 use super::installation::verify_locked_imports;
 use super::observers::observe_in_installation;
-use super::refusal::render_refusal;
+use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::InstallationWorld;
-use super::show::{ended_seat_ids, host_view_with_home, uncovered_debts};
+use super::show::{ended_seat_ids, uncovered_debts};
 use super::sources::{SourceReports, poll_sources};
 use super::{Streams, default_evaluators, default_validators};
 use core::slice;
 use core::time::Duration;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::io::{self, Write};
+use std::path::Path;
 use std::rc::Rc;
-use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt};
+use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt, Refusal};
 use telar_core::protocol::{
     CaseId, FieldName, LabelKey, LabelValue, NonEmptyString, RoleName, data_map_to_value,
 };
 use telar_core::seat::{LEGACY_SCOPE_FIELD, SeatKey, SeatLabels};
 use telar_core::world::{Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
+use telar_powers::files::HeldLock;
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::RunEvaluators;
@@ -47,6 +48,7 @@ pub(super) enum HostMode {
 }
 
 const HOST_USAGE: &str = "usage: telar host [--once]";
+const HOST_LOCK: &str = "host.lock";
 
 pub(super) fn parse_host_args(rest: &[String]) -> Result<HostMode, String> {
     match rest {
@@ -58,29 +60,22 @@ pub(super) fn parse_host_args(rest: &[String]) -> Result<HostMode, String> {
 
 pub(super) fn cmd_host<O: Write, E: Write>(
     mode: HostMode,
+    dir: &Path,
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let admitted = match admit_config_for_host() {
+    let admitted = match admit_config_for_host(dir) {
         Ok(admitted) => admitted,
         Err(refusal) => return fail_err(streams.err, &render_refusal(&refusal)),
     };
-    let cwd = match env::current_dir() {
-        Ok(dir) => dir,
-        Err(err) => {
-            return fail_err(
-                streams.err,
-                &format!("CONFIG_ERROR: cannot read cwd: {err}"),
-            );
-        }
-    };
-    if let Err(refusal) = verify_locked_imports(&cwd, &admitted.loaded_imports) {
+    if let Err(refusal) = verify_locked_imports(dir, &admitted.loaded_imports) {
         return fail_err(streams.err, &render_refusal(&refusal));
     }
-    let config = match parse_host_config_from_value(&admitted.config, admitted.spec, cwd) {
-        Ok(cfg) => cfg,
-        Err(msg) => return fail_err(streams.err, &msg),
-    };
+    let config =
+        match parse_host_config_from_value(&admitted.config, admitted.spec, dir.to_path_buf()) {
+            Ok(cfg) => cfg,
+            Err(msg) => return fail_err(streams.err, &msg),
+        };
     let home = match InstallationHome::resolve(&config.name, cli_env) {
         Ok(h) => h,
         Err(msg) => return fail_err(streams.err, &msg),
@@ -88,6 +83,10 @@ pub(super) fn cmd_host<O: Write, E: Write>(
     if let Err(msg) = home.ensure_created(&config.checkout_dir) {
         return fail_err(streams.err, &msg);
     }
+    let _held = match hold_host_lock(&home) {
+        Ok(held) => held,
+        Err(refusal) => return fail_err(streams.err, &render_refusal(&refusal)),
+    };
     if let Err(msg) = ensure_trail_initialized(&config, &admitted.plugins, &home) {
         return fail_err(streams.err, &msg);
     }
@@ -109,10 +108,7 @@ fn run_once<O: Write, E: Write>(
         home,
         (&mut SourceReports::default(), streams.err),
     ) {
-        Ok(view_json) => {
-            writeln!(streams.out, "{view_json}")?;
-            Ok(ExitCode::SUCCESS)
-        }
+        Ok(()) => Ok(ExitCode::SUCCESS),
         Err(msg) => fail_err(streams.err, &msg),
     }
 }
@@ -186,7 +182,7 @@ fn execute_pass(
     plugin_set: &PluginSet,
     home: &InstallationHome,
     (reports, err): (&mut SourceReports, &mut impl Write),
-) -> Result<String, String> {
+) -> Result<(), String> {
     let trail = home.trail_path_str()?;
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(plugin_set))));
     let mut opened = open_trail_with(
@@ -198,9 +194,28 @@ fn execute_pass(
     let seats = prepare_pass_state(&mut opened, config, home, (reports, err))?;
     run_seat_nudge_pass(config, home, (&mut opened, &mut *err), &seats)?;
     close_ended_seats(&mut opened, config, home, &mut *err)?;
-    let view = host_view_with_home(&opened.engine, Some(home))?;
     drop(close_plugins(&opened.plugins, err));
-    Ok(view.to_string())
+    Ok(())
+}
+
+fn hold_host_lock(home: &InstallationHome) -> Result<HeldLock, Refusal> {
+    let state = home
+        .state_files()
+        .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check the XDG state directory."))?;
+    let held = state.try_lock(HOST_LOCK).map_err(|err| {
+        cli_refusal(
+            "HOME_ERROR",
+            err.to_string(),
+            "Check the XDG state directory.",
+        )
+    })?;
+    held.ok_or_else(|| {
+        cli_refusal(
+            "HOST_RUNNING",
+            format!("another telar host holds {HOST_LOCK} for {}", home.name),
+            "Stop the running host first, or read it with telar status.",
+        )
+    })
 }
 
 fn prepare_pass_state(

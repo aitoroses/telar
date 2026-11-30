@@ -34,6 +34,7 @@ import {
   type StepExpect,
   type TelarScenarioV1,
   type WorldConfig,
+  type SourceNames,
   type WorldEventInput,
 } from "./types.js";
 import { STEP_ID_RE, STEP_NOTE_RE } from "./validate.js";
@@ -524,15 +525,7 @@ function worldEventWire(event: WorldEventInput): Rec {
       }),
     };
   }
-  return {
-    kind: "world-event",
-    event: {
-      kind: "source",
-      source: event.source,
-      name: event.name,
-      payload: event.payload,
-    },
-  };
+  return { kind: "world-event", event: { kind: "source", instance: event.instance } };
 }
 
 function clockWire(input: ClockInput): Rec {
@@ -790,6 +783,9 @@ function createBuilder(state: BuilderState): ScenarioBuilder<StrRec, StrRec, Str
   return builder;
 }
 
+export function scenario<const Cfg extends ConfigInput | undefined = undefined>(
+  init: ScenarioInit & { readonly config?: Cfg },
+): ScenarioBuilder<EmptyBindings, EmptyBindings, EmptyBindings, SourceNames<Cfg>>;
 export function scenario(init: ScenarioInit): ScenarioBuilder {
   return createBuilder({
     id: init.id,

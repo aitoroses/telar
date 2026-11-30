@@ -4,7 +4,7 @@ mod tests {
     use serde_json::Value;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use telar_scratch::{Scratch, scratch};
 
     struct World {
@@ -30,8 +30,18 @@ mod tests {
                 xdg,
                 log,
             };
+            let empty = root_file(&w.dir, "empty.json", "{}\n");
+            let commit = format!(
+                "cd '{}' && XDG_CONFIG_HOME='{}' XDG_DATA_HOME='{}' XDG_STATE_HOME='{}' TELAR_SEAT=\"acme/$2\" '{}' answer \"$3\" '{}' >/dev/null",
+                w.dir.display(),
+                w.xdg[0].display(),
+                w.xdg[1].display(),
+                w.xdg[2].display(),
+                assert_cmd::cargo::cargo_bin!("telar").display(),
+                empty.display()
+            );
             let agent = format!(
-                "#!/bin/sh\nset -eu\ncase \"$1\" in\n  wake) cat >/dev/null; printf '%s\\n' \"$2\" >> '{}'; printf '{{\"ref\":\"th-%s\",\"state\":\"working\"}}\\n' \"$3\" ;;\n  poll) printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\nesac\n",
+                "#!/bin/sh\nset -eu\ncase \"$1\" in\n  wake) cat >/dev/null; printf '%s\\n' \"$2\" >> '{}'; printf '{{\"ref\":\"th-%s\",\"state\":\"working\"}}\\n' \"$3\" ;;\n  poll) printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n  commit) {commit}; printf '{{}}\\n' ;;\nesac\n",
                 w.log.display()
             );
             let exec = w.bin.join("fake-agent");
@@ -50,6 +60,12 @@ mod tests {
                 .code(0);
             fs::write(w.dir.join("telar.config.ts"), CONFIG).unwrap();
             w
+        }
+
+        fn seat_show(&self, seat: &str) -> Value {
+            let mut cmd = self.telar();
+            let out = cmd.env("TELAR_SEAT", format!("acme/{seat}")).arg("show");
+            serde_json::from_slice(&out.assert().code(0).get_output().stdout).unwrap()
         }
 
         fn telar(&self) -> Command {
@@ -71,17 +87,30 @@ mod tests {
         }
     }
 
+    fn root_file(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        path
+    }
+
     const INST: &str = concat!(
-        "import { answer, contract, defineClass, defineInstallation, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { answer, contract, defineClass, defineInstallation, defineQuery, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
         "const w = role(\"worker\", { view: \"lineage\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, contract(\"empty\", {}))] })] });\n",
         "const none: StandardSchema<Record<string, never>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: () => ({ value: {} }) } };\n",
+        "const row: StandardSchema<unknown> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (value) => ({ value }) } };\n",
+        "const modelCases = defineQuery({ name: \"model-cases\", sql: \"SELECT id FROM cases ORDER BY id\", row });\n",
+        "const factCases = defineQuery({ name: \"fact-cases\", sql: \"SELECT DISTINCT case_id AS id FROM facts WHERE case_id IS NOT NULL ORDER BY id\", row });\n",
+        "const held = defineQuery({ name: \"held\", sql: \"SELECT (SELECT state FROM cases WHERE id = c.case_id) AS state, count(*) AS facts FROM facts c WHERE c.case_id IS NOT NULL\", row });\n",
         "const reader = defineRunner({ id: \"acme/runner/reader/1\", options: none,\n",
         "  wake({ seat }, p) {\n",
         "    const own = seat.binding.kind === \"case\" ? seat.binding.case_id : \"\";\n",
         "    const other = own === \"c-000001\" ? \"c-000002\" : \"c-000001\";\n",
-        "    const seen = { seat: seat.seat, own: p.read.case(own)?.state ?? null, other: p.read.case(other) ?? null, lineage: p.read.lineage(own).map((c) => c.id), seats: p.read.seats({ eligibleFor: own, role: \"worker\" }).map((s) => s.id) };\n",
+        "    const before = p.read.query(held, {});\n",
+        "    p.process({ executable: \"fake-agent\", args: [\"commit\", seat.seat, own] });\n",
+        "    const after = p.read.query(held, {});\n",
+        "    const seen = { seat: seat.seat, own: p.read.case(own)?.state ?? null, other: p.read.case(other) ?? null, lineage: p.read.lineage(own).map((c) => c.id), seats: p.read.seats({ eligibleFor: own, role: \"worker\" }).map((s) => s.id), model: p.read.query(modelCases, {}), facts: p.read.query(factCases, {}), held: { before, after } };\n",
         "    const out = p.process({ executable: \"fake-agent\", args: [\"wake\", JSON.stringify(seen), seat.seat] });\n",
         "    return JSON.parse(out.stdout);\n  },\n",
         "  poll({ ref }, p) { return JSON.parse(p.process({ executable: \"fake-agent\", args: [\"poll\", ref] }).stdout); },\n",
@@ -108,10 +137,13 @@ mod tests {
             .into_iter()
             .find(|r| r["seat"] == "s-000001")
             .unwrap();
+        let held = serde_json::json!([{"state": "open", "facts": 2}]);
         assert_eq!(
             first,
-            serde_json::json!({"seat": "s-000001", "own": "open", "other": null, "lineage": ["c-000001"], "seats": ["s-000001"]})
+            serde_json::json!({"seat": "s-000001", "own": "open", "other": null, "lineage": ["c-000001"], "seats": ["s-000001"], "model": [{"id": "c-000001"}], "facts": [{"id": "c-000001"}], "held": {"before": held, "after": held}})
         );
+        let committed = w.seat_show("s-000001");
+        assert_eq!(committed["cases"][0]["phase"], "closed");
     }
 
     #[test]

@@ -1,24 +1,24 @@
 use super::Streams;
-use super::config::load_installation_name_from_cwd;
 use super::configuration::installation_call_with;
+use super::context::Context;
 use super::home::{CliEnv, InstallationHome, TRAIL_FILE, files_for_dir};
-use super::installation::{verified_installation, verified_installation_in};
+use super::installation::verified_installation_in;
 use super::js_transport::JsTransport;
 use super::read_model::{Now, select_with_read_model};
 use super::refusal::{cli_refusal, render_refusal};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::Path;
 use telar_core::case::Refusal;
 use telar_core::seat::{Principal, SeatId};
 use telar_powers::files::FilesError;
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_store::sqlite::{SelectError, SqliteTrailStore};
 
-const FIX: &str = "Run telar show <query> [<arg>...] from the configuration directory with a query the installation declares.";
+const FIX: &str = "Run telar query <name> [<arg>...] with a query the installation declares.";
 
-type QueryFailure = (&'static str, String);
+pub(super) type QueryFailure = (&'static str, String);
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -37,10 +37,11 @@ enum Resolved {
 pub(super) fn cmd_query<O: Write, E: Write>(
     name: &str,
     args: &[String],
+    (context, dir): (&Context, &Path),
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    match run_query(name, args, cli_env) {
+    match run_query(name, args, (context, dir), cli_env) {
         Ok(rows) => {
             writeln!(streams.out, "{}", json!({ "query": name, "rows": rows }))?;
             Ok(ExitCode::SUCCESS)
@@ -64,39 +65,34 @@ fn failure((code, message): QueryFailure) -> Refusal {
 struct QueryContext {
     home: InstallationHome,
     principal: Principal,
-    config_dir: Option<PathBuf>,
 }
 
-fn query_context(cli_env: &CliEnv) -> Result<QueryContext, Refusal> {
-    let failed = |message: String| failure(("QUERY_FAILED", message));
-    let Some(addr) = cli_env.seat_address().map_err(failed)? else {
-        let installation = load_installation_name_from_cwd().map_err(failed)?;
-        return Ok(QueryContext {
-            home: InstallationHome::resolve(&installation, cli_env).map_err(failed)?,
-            principal: Principal::Installation,
-            config_dir: None,
-        });
+fn query_context(context: &Context, cli_env: &CliEnv) -> Result<QueryContext, Refusal> {
+    let principal = match context.seat() {
+        None => Principal::Installation,
+        Some(address) => Principal::Seat(SeatId::new(&address.seat).map_err(|err| {
+            cli_refusal(
+                "INVALID_SEAT",
+                err.to_string(),
+                "Use the TELAR_SEAT the host gave this seat.",
+            )
+        })?),
     };
-    let home = InstallationHome::resolve(&addr.installation, cli_env).map_err(failed)?;
-    let seat = SeatId::new(&addr.seat).map_err(|err| {
-        cli_refusal(
-            "INVALID_SEAT",
-            err.to_string(),
-            "Use the TELAR_SEAT the host gave this seat.",
-        )
-    })?;
     Ok(QueryContext {
-        config_dir: home.read_config_dir().map_err(failed)?,
-        home,
-        principal: Principal::Seat(seat),
+        home: context.home(cli_env)?,
+        principal,
     })
 }
 
-fn run_query(name: &str, args: &[String], cli_env: &CliEnv) -> Result<Value, Refusal> {
-    let context = query_context(cli_env)?;
+fn run_query(
+    name: &str,
+    args: &[String],
+    (resolved, dir): (&Context, &Path),
+    cli_env: &CliEnv,
+) -> Result<Value, Refusal> {
+    let context = query_context(resolved, cli_env)?;
     let failed = |message: String| failure(("QUERY_FAILED", message));
-    let verified = (context.config_dir.as_deref())
-        .map_or_else(verified_installation, verified_installation_in);
+    let verified = verified_installation_in(dir);
     let Some((_, module)) = verified.map_err(|r| failed(render_refusal(&r)))? else {
         return Err(failed(String::from(
             "telar.config.ts imports no installation",
@@ -153,7 +149,9 @@ fn select(
     Ok(rows.into_iter().map(Value::Object).collect())
 }
 
-fn open_readonly_store(home: &InstallationHome) -> Result<SqliteTrailStore, QueryFailure> {
+pub(super) fn open_readonly_store(
+    home: &InstallationHome,
+) -> Result<SqliteTrailStore, QueryFailure> {
     let failed = |message: String| ("QUERY_FAILED", message);
     let path = home.trail_path_str().map_err(failed)?;
     let no_trail = || {
