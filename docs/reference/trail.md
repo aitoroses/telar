@@ -80,17 +80,18 @@ A `seat-bound` fact carries two optional maps of string keys to string values:
 | `labels` | the binding | Authority. Each key and value must be one the role declares in `seatLabels`, and an answer need can require one ([ADR 0029](../adr/0029-a-seat-label-is-a-source-of-authority.md)). It never changes for a seat. |
 | `holder` | `telar host`, from each runner report's `labels` | Who holds the seat: `runner`, `model`, `effort`, `account`, `runtime`, `thread`, and any other key the runner reports. `telar-core` does not interpret it, and it grants no authority. |
 
-The holder changes as the runner reports it. A change is a new `seat-bound` fact for the same `seat_id`, with the same `role`, `binding` and `labels` and a different `holder`. The host merges each report into the holder on the trail: a key the report omits keeps its last value, and a report that changes nothing writes nothing. A seat's current holder is its latest `seat-bound`:
+The holder changes as the runner reports it. A change is a new `seat-bound` fact for the same `seat_id`, with the same `role`, `binding` and `labels` and a different `holder`. The host merges each report into the holder on the trail: a key the report omits keeps its last value, and a report that changes nothing writes nothing.
+
+`seat-bound` may repeat for one seat when its holder changes. A reader attributes a fact to the holder as of that fact (the newest `seat-bound` for the seat with `seq` ≤ the fact's `seq`), never to every `seat-bound` and never to the latest. For example, the model of each answer:
 
 ```sql
-SELECT seat_id, model, account, runtime FROM (
-  SELECT json_extract(payload, '$.seat_id') AS seat_id,
-         json_extract(payload, '$.holder.model') AS model,
-         json_extract(payload, '$.holder.account') AS account,
-         json_extract(payload, '$.holder.runtime') AS runtime,
-         ROW_NUMBER() OVER (PARTITION BY json_extract(payload, '$.seat_id') ORDER BY seq DESC) AS rn
-  FROM facts WHERE kind = 'seat-bound'
-) WHERE rn = 1;
+SELECT a.id, json_extract(a.payload, '$.seat_id') AS seat_id,
+       (SELECT json_extract(s.payload, '$.holder.model') FROM facts s
+        WHERE s.kind = 'seat-bound'
+          AND json_extract(s.payload, '$.seat_id') = json_extract(a.payload, '$.seat_id')
+          AND s.seq <= a.seq
+        ORDER BY s.seq DESC LIMIT 1) AS model
+FROM facts a WHERE a.kind = 'answer-recorded';
 ```
 
 ## Observer evidence and readings

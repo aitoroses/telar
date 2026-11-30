@@ -134,7 +134,7 @@
           {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "all"}}}
         ]},
         "labels": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/name"}, "additionalProperties": {"$ref": "#/$defs/name"}},
-        "holder": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/text"}, "additionalProperties": {"$ref": "#/$defs/text"}, "description": "Who holds the seat, as its runner reported (runner, model, effort, account, runtime, thread). A later seat-bound for the same seat changes only this."}
+        "holder": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/text"}, "additionalProperties": {"$ref": "#/$defs/text"}, "description": "Who holds the seat, as its runner reported (runner, model, effort, account, runtime, thread). A later seat-bound for the same seat changes only this. seat-bound may repeat for one seat when its holder changes. A reader attributes a fact to the holder as of that fact (the newest seat-bound for the seat with seq ≤ the fact's seq), never to every seat-bound and never to the latest."}
       }
     },
     "seat-closed": {
