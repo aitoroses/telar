@@ -59,7 +59,7 @@ export function call(frame) {
         let missing = run().assert().failure();
         let error: Value = serde_json::from_slice(&missing.get_output().stderr).unwrap();
         assert_eq!(error["code"], "LOCK_MISSING");
-        assert_eq!(error["fix"], "run telar check");
+        assert_eq!(error["fix"], "run telar update");
         assert!(!dir.join("telar.lock").exists());
         fs::remove_file(dir.join("telar.config.ts")).unwrap();
         telar()
@@ -88,7 +88,7 @@ export function call(frame) {
         assert_eq!(error["code"], "INSTALLATION_HASH_MISMATCH");
         assert_eq!(
             error["fix"],
-            "the installation changed since telar.lock was written; review it, then run telar check to lock it again"
+            "the installation changed since telar.lock was written; review it, then run telar update to lock it again"
         );
 
         fs::write(dir.join("another.mjs"), module()).unwrap();
