@@ -205,7 +205,8 @@ mod tests {
             { "input": { "kind": "clock", "advanceMs": 1000 }, "expect": { "trail": { "scope": "step", "contains": [{ "kind": "bound-resolved", "resolution": "hold" }] } } },
             { "input": { "kind": "answer", "case": "$c1", "seat": "$cos", "payload": { "_tag": "CloseRequest", "reason": "finish" } }, "expect": { "phases": { "$c1": "closed" } } }
         ]);
-        let spec: Value = serde_json::from_str(GUILD_SPEC).unwrap();
+        let mut spec: Value = serde_json::from_str(GUILD_SPEC).unwrap();
+        spec["roster"]["bindings"] = json!({"chief-of-staff": {"by": "all"}});
         let scen = json!({ "format": "telar.scenario/1", "id": "guild/world-seats", "title": "seats", "spec": spec, "world": world_ok, "steps": steps_ok });
         let loaded = load_scenario_from_str(&scen.to_string(), None, "").unwrap();
         let dir = scratch("t5a_world_seats").unwrap();
