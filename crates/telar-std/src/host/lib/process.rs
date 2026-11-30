@@ -77,13 +77,25 @@ impl<E: ProcessExecutor> GrantedProcess<E> {
         &self.executor
     }
 
-    pub fn call_as(&self, grantee: Option<String>) {
+    fn call_as(&self, grantee: Option<String>) {
         if let Ok(mut guard) = self.grantee.lock() {
             *guard = grantee;
         }
     }
 
-    pub fn take_refusal(&self) -> Option<Refusal> {
+    pub fn exchange_granted<T>(
+        &self,
+        point: &str,
+        args: Value,
+        exchange: impl FnOnce(Value) -> T,
+    ) -> Result<T, Refusal> {
+        self.call_as(piece_namespace(point, &args));
+        let reply = exchange(args);
+        self.call_as(None);
+        self.take_refusal().map_or(Ok(reply), Err)
+    }
+
+    fn take_refusal(&self) -> Option<Refusal> {
         self.last_refusal.lock().ok().and_then(|mut g| g.take())
     }
 
@@ -168,7 +180,7 @@ pub fn grant_refused(grantee: &str, executable: &str) -> Refusal {
     )
 }
 
-pub fn contained_cwd(root: &Path, dir: Option<&str>) -> Result<PathBuf, Refusal> {
+fn contained_cwd(root: &Path, dir: Option<&str>) -> Result<PathBuf, Refusal> {
     let Some(dir) = dir else {
         return Ok(root.to_path_buf());
     };
@@ -199,8 +211,7 @@ pub fn contained_cwd(root: &Path, dir: Option<&str>) -> Result<PathBuf, Refusal>
     Ok(out)
 }
 
-#[must_use]
-pub fn piece_namespace(point: &str, args: &Value) -> Option<String> {
+fn piece_namespace(point: &str, args: &Value) -> Option<String> {
     let (seam, _) = point.split_once(':')?;
     let id = args.get(seam)?.as_str()?;
     let (namespace, _) = id.split_once('/')?;

@@ -16,7 +16,7 @@ use telar_powers::process::{CallDeadline, CommandRequest, ProcessError, ProcessP
 use telar_scenario::plugin::{DeclaredPlugin, PluginTransport, StdioFrame};
 use telar_std::host::{
     GrantedProcess, GrantedRequest, ProcessExecutor, ProcessFailure, ProcessRun, RunnerReport,
-    WorldProcess, format_utc_iso, grant_refused, parse_runner_report, piece_namespace,
+    WorldProcess, format_utc_iso, grant_refused, parse_runner_report,
 };
 
 pub(super) struct RunnerRegistry<'a> {
@@ -380,7 +380,6 @@ impl InstallationWorld {
     }
 
     pub(super) fn exchange(&mut self, point: &str, args: Value) -> Result<Value, String> {
-        let grantee = piece_namespace(point, &args);
         let code = if point.starts_with("source:") {
             "SOURCE_ERROR"
         } else if point.starts_with("observer:") {
@@ -390,21 +389,20 @@ impl InstallationWorld {
         };
         self.call_seq = self.call_seq.saturating_add(1);
         let id = format!("r-{}", self.call_seq);
-        let frame = StdioFrame::Call {
-            id: id.clone(),
-            point: point.to_owned(),
-            args: Some(args),
-            wrap: None,
-        };
-        self.bridge.call_as(grantee);
+        let transport = &mut self.transport;
         let reply = self
-            .transport
-            .exchange(&frame, CallDeadline::default_call());
-        self.bridge.call_as(None);
-        let reply = reply.map_err(|e| format!("{code}: {point}: {e}"))?;
-        if let Some(refusal) = self.bridge.take_refusal() {
-            return Err(render_refusal(&refusal));
-        }
+            .bridge
+            .exchange_granted(point, args, |args| {
+                let frame = StdioFrame::Call {
+                    id: id.clone(),
+                    point: point.to_owned(),
+                    args: Some(args),
+                    wrap: None,
+                };
+                transport.exchange(&frame, CallDeadline::default_call())
+            })
+            .map_err(|refusal| render_refusal(&refusal))?
+            .map_err(|e| format!("{code}: {point}: {e}"))?;
         match reply {
             StdioFrame::Answer { id: rid, value } if rid == id => Ok(value),
             StdioFrame::Error {

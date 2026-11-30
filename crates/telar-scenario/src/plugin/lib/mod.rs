@@ -25,7 +25,7 @@ use telar_core::protocol::{Namespace, NamespacedName, NonEmptyString, PluginEval
 use telar_core::trail::{ExtensionObservation, ExtensionPoint, InputDigest, StepIndex};
 use telar_core::world::AllowedCommand;
 use telar_powers::process::{CallDeadline, DEFAULT_CALL_TIMEOUT, ProcessError, ProcessPower};
-use telar_std::host::{GrantedProcess, WorldProcess, piece_namespace};
+use telar_std::host::{GrantedProcess, WorldProcess};
 
 const MAX_CALLBACKS_PER_CALL: usize = 64;
 
@@ -634,30 +634,23 @@ impl PluginHost {
             .ok_or_else(|| format!("NO_INSTALLATION: {point}: {ns} is not started"))?;
         let id = format!("w-{}", plugin.next_call_id);
         plugin.next_call_id = plugin.next_call_id.saturating_add(1);
-        let call = StdioFrame::Call {
-            id: id.clone(),
-            point: point.to_owned(),
-            args: Some(args),
-            wrap: None,
+        let deadline = CallDeadline::start(call_timeout);
+        let transport = &mut plugin.transport;
+        let mut exchange = |args| {
+            let call = StdioFrame::Call {
+                id: id.clone(),
+                point: point.to_owned(),
+                args: Some(args),
+                wrap: None,
+            };
+            transport.exchange(&call, deadline)
         };
-        let world = self.world.as_ref().map(|world| {
-            if let StdioFrame::Call {
-                args: Some(args), ..
-            } = &call
-            {
-                world.call_as(piece_namespace(point, args));
-            }
-            Arc::clone(world)
-        });
-        let reply = plugin
-            .transport
-            .exchange(&call, CallDeadline::start(call_timeout));
-        if let Some(refusal) = world.and_then(|world| {
-            world.call_as(None);
-            world.take_refusal()
-        }) {
-            return Err(format!("{}: {}", refusal.code(), refusal.message()));
-        }
+        let reply = match &self.world {
+            Some(world) => world
+                .exchange_granted(point, args, exchange)
+                .map_err(|refusal| format!("{}: {}", refusal.code(), refusal.message()))?,
+            None => exchange(args),
+        };
         world_reply(&id, point, reply.map_err(|e| format!("{point}: {e}"))?)
     }
 
