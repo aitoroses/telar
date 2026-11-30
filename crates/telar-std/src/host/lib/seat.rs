@@ -47,16 +47,54 @@ pub enum SeatRunnerKind {
     ClaudeCode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeatCli<'a> {
+    pub addr: &'a SeatAddress,
+    pub telar_bin: &'a str,
+}
+
+impl SeatCli<'_> {
+    #[must_use]
+    pub fn command(&self, args: &str) -> String {
+        format!(
+            "{TELAR_SEAT_ENV}={} {} {args}",
+            shell_word(&self.addr.format_env()),
+            shell_word(self.telar_bin),
+        )
+    }
+}
+
+fn shell_word(text: &str) -> String {
+    let safe = !text.is_empty()
+        && text.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'@' | b'+' | b'-')
+        });
+    if safe {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+fn command_sentence(cli: SeatCli<'_>) -> String {
+    let show = cli.command("show");
+    let read = cli.command("read <message>");
+    let answer = cli.command("answer <case-or-message> <file>");
+    format!("Run `{show}`. Mark a message read with `{read}` and answer with `{answer}`.")
+}
+
 #[must_use]
-pub fn start_prompt(addr: &SeatAddress) -> String {
+pub fn start_prompt(cli: SeatCli<'_>) -> String {
     format!(
-        "You are seat {} of a telar installation. Run `telar show`.",
-        addr.format_env()
+        "You are seat {} of a telar installation. {}",
+        cli.addr.format_env(),
+        command_sentence(cli),
     )
 }
 
 #[must_use]
 pub fn nudge_prompt(
+    cli: SeatCli<'_>,
     kind: TellKind,
     digest: &str,
     debt_lines: &[String],
@@ -72,7 +110,7 @@ pub fn nudge_prompt(
     let mut lines = vec![head];
     lines.extend(debt_lines.iter().cloned());
     lines.extend(unread_lines.iter().cloned());
-    lines.push(String::from("Run `telar show`."));
+    lines.push(command_sentence(cli));
     lines.join("\n")
 }
 
@@ -380,5 +418,45 @@ mod tests {
         );
         let parsed = ClaudeCodeRunner::parse_turn_output(r#"{"session_id":"sess_9"}"#).unwrap();
         assert_eq!(parsed.session_id.as_deref(), Some("sess_9"));
+    }
+
+    #[test]
+    fn prompts_embed_seat_env_and_binary_for_show_read_and_answer() {
+        let addr = SeatAddress {
+            installation: String::from("acme"),
+            seat: String::from("s-000001"),
+        };
+        let cli = SeatCli {
+            addr: &addr,
+            telar_bin: "/opt/telar/bin/telar",
+        };
+        let start = start_prompt(cli);
+        assert!(start.contains("`TELAR_SEAT=acme/s-000001 /opt/telar/bin/telar show`"));
+        assert!(start.contains("`TELAR_SEAT=acme/s-000001 /opt/telar/bin/telar read <message>`"));
+        assert!(start.contains(
+            "`TELAR_SEAT=acme/s-000001 /opt/telar/bin/telar answer <case-or-message> <file>`"
+        ));
+
+        let nudge = nudge_prompt(
+            cli,
+            TellKind::Work,
+            "abcdef0123456789",
+            &[String::from("- worker owes `empty` on case c-000001")],
+            &[],
+        );
+        assert!(nudge.contains("`TELAR_SEAT=acme/s-000001 /opt/telar/bin/telar show`"));
+        assert!(nudge.contains("`TELAR_SEAT=acme/s-000001 /opt/telar/bin/telar read <message>`"));
+        assert!(nudge.contains(
+            "`TELAR_SEAT=acme/s-000001 /opt/telar/bin/telar answer <case-or-message> <file>`"
+        ));
+
+        let spaced = SeatCli {
+            addr: &addr,
+            telar_bin: "/tmp/my bin/telar",
+        };
+        assert_eq!(
+            spaced.command("show"),
+            "TELAR_SEAT=acme/s-000001 '/tmp/my bin/telar' show"
+        );
     }
 }
