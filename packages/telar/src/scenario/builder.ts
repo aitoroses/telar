@@ -520,6 +520,7 @@ function worldEventWire(event: WorldEventInput): Rec {
         args: event.args,
         ok: event.ok,
         hint: event.hint,
+        evidence: event.evidence,
       }),
     };
   }

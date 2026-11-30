@@ -402,14 +402,29 @@ export interface RoleAvailabilityInput {
   readonly reason?: string | undefined;
 }
 
+export interface CheckEvidenceInput {
+  readonly refs?:
+    | readonly {
+        readonly kind: string;
+        readonly id?: string | undefined;
+        readonly url?: string | undefined;
+      }[]
+    | undefined;
+  readonly status?: number | undefined;
+  readonly durationMs?: number | undefined;
+  readonly readings?: Readonly<Record<string, number>> | undefined;
+}
+
+interface CheckEventBase {
+  readonly kind: "check";
+  readonly check: CheckInput;
+  readonly args: Rec;
+  readonly ok: boolean;
+}
+
 export type WorldEventInput =
-  | {
-      readonly kind: "check";
-      readonly check: CheckInput;
-      readonly args: Rec;
-      readonly ok: boolean;
-      readonly hint?: string | undefined;
-    }
+  | (CheckEventBase & { readonly hint?: string | undefined; readonly evidence?: undefined })
+  | (CheckEventBase & { readonly evidence: CheckEvidenceInput; readonly hint?: undefined })
   | {
       readonly kind: "source";
       readonly source: string;
