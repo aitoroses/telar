@@ -131,6 +131,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/std/compare.ts"),
     ),
     (
+        "std/git-workspace.ts",
+        include_str!("../../../../../packages/telar/src/std/git-workspace.ts"),
+    ),
+    (
         "std/judgment.ts",
         include_str!("../../../../../packages/telar/src/std/judgment.ts"),
     ),
