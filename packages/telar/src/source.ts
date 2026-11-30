@@ -1,3 +1,4 @@
+import { formatIsoUtc, parseIsoUtc } from "./iso.js";
 import type { WorldPowers } from "./powers.js";
 import {
   validateStandard,
@@ -82,14 +83,9 @@ export class SourceError extends Error {
 }
 
 const SOURCE_ID_RE = /^[a-z][a-z0-9.-]*\/source\/[a-z][a-z0-9-]*\/[1-9][0-9]*$/;
-const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/;
 
 export function isValidSourceId(id: string): boolean {
   return SOURCE_ID_RE.test(id);
-}
-
-export function isIsoUtc(value: string): boolean {
-  return ISO_UTC_RE.test(value) && !Number.isNaN(Date.parse(value));
 }
 
 function isRec(value: unknown): value is Readonly<Record<string, unknown>> {
@@ -138,6 +134,7 @@ function decodeEvents(
   now: string,
   events: readonly SourceEvent<unknown>[],
 ): SourcePollReply {
+  const nowMs = parseIsoUtc(now) ?? Number.NEGATIVE_INFINITY;
   const valid: SourceEvent<Readonly<Record<string, unknown>>>[] = [];
   const invalid: SourceEventIssue[] = [];
   for (const event of events) {
@@ -146,17 +143,14 @@ function decodeEvents(
       invalid.push({ key: "", message: "an event needs a non-empty key" });
       continue;
     }
-    if (
-      typeof event.at !== "string" ||
-      !isIsoUtc(event.at) ||
-      Date.parse(event.at) > Date.parse(now)
-    ) {
+    const at = typeof event.at === "string" ? parseIsoUtc(event.at) : undefined;
+    if (at === undefined || at > nowMs) {
       invalid.push({ key, message: `at must be an ISO-UTC instant no later than ${now}` });
       continue;
     }
     const data = decodeData(id, fields, event.data);
     if (typeof data === "string") invalid.push({ key, message: data });
-    else valid.push({ key, at: new Date(event.at).toISOString(), data });
+    else valid.push({ key, at: formatIsoUtc(at), data });
   }
   return { events: valid, invalid };
 }
@@ -184,7 +178,7 @@ export function defineSource<
   };
   const dispatch = (args: unknown, powers: WorldPowers): SourcePollReply => {
     const now = isRec(args) ? args["now"] : undefined;
-    if (typeof now !== "string" || !isIsoUtc(now)) {
+    if (typeof now !== "string" || parseIsoUtc(now) === undefined) {
       throw new SourceError("INVALID_INPUT", "source:poll requires now as an ISO-UTC instant");
     }
     const options = admitOptions(isRec(args) ? args["options"] : undefined);

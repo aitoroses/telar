@@ -82,7 +82,7 @@ export function checkSource(source: AnySource, fixture: SourceFixture): Contract
         out.push({ rule: "once", message: `event ${JSON.stringify(event.key)} repeats at ${now}` });
       }
       seen.add(event.key);
-      if (last === undefined || Date.parse(event.at) >= Date.parse(last.at)) {
+      if (last === undefined || event.at >= last.at) {
         last = { key: event.key, at: event.at };
       }
     }

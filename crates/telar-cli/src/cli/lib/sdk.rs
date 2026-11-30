@@ -27,6 +27,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/install.ts"),
     ),
     (
+        "iso.ts",
+        include_str!("../../../../../packages/telar/src/iso.ts"),
+    ),
+    (
         "pieces.ts",
         include_str!("../../../../../packages/telar/src/pieces.ts"),
     ),
