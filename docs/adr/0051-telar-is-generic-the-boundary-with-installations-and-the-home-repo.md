@@ -14,7 +14,7 @@ telar still carries words and duties that belong to one installation or one pers
 
 ### 1. telar is generic
 
-telar knows no Git, bb, project, repo or kind of role, and it never writes or requires an `AGENTS.md`. A seat learns that it is a seat, and what it owes, from its wake and its brief, never from a file.
+telar's core, which is Rust, knows no Git, bb, project, repo or kind of role. telar never writes or requires an `AGENTS.md`. Git helpers live in TypeScript std as user land (§8). A seat learns that it is a seat, and what it owes, from its wake and its brief, never from a file.
 
 - **telar** is one binary per user: the CLI, the SDK (`telar` and `telar/std` in TypeScript), QuickJS and `telar build`. An end user needs no Node. The npm package serves installation authors only.
 - **Rust keeps** replay, the engine, the trail, the std validators and evaluators, the declarative ref schemas, and the host powers with their grants. Everything else is TypeScript.
@@ -74,7 +74,7 @@ In this order (N1 drops the workspace-path rule, because runner identity already
 
 ### 7. Roots granted to the installation
 
-telar implements no Git and no workspace. `contained_cwd` allows the `process` and `files` powers inside the roots granted under `state/<inst>/` and inside `configDir`. The `read` power stays as [ADR 0050](0050-extensions-read-the-engine-through-their-principals-view.md) defines it. A workspace belongs to a seat and is owned by the installation. It is no longer `workspaces/<case>/` held by telar (decision 77, amended). For durable deliverables, the `files` power, and not the process working directory, may also be granted under `share/<inst>/artifacts/`. A process still runs only inside the state roots and `configDir` (the architect, 2026-11-30).
+telar implements no Git and no workspace. `contained_cwd` allows the `process` and `files` powers inside the roots granted under `state/<inst>/` and inside `configDir`. The `read` power stays as [ADR 0050](0050-extensions-read-the-engine-through-their-principals-view.md) defines it. A workspace belongs to a seat and is owned by the installation. It is no longer `workspaces/<case>/` held by telar (decision 77, amended). Under `share/<inst>/artifacts/`, telar may grant the `files` power for durable deliverables, but never the process working directory, which stays in the state roots and `configDir` (N5). That grant is deferred until a piece needs it (the W30 rule). Until then, a runner passes the artifacts path as data (`powers.roots`).
 
 ### 8. `telar/std` ships `gitWorkspace` in TypeScript
 
@@ -94,7 +94,7 @@ The trail stores no files. A ref is a claim ("I left it here"), not a guarantee.
 
 ## Consequences
 
-- Each W71 order deletes what its part replaces, in the same PR: the workspace-path seat rule never lands; `installation.mjs` and `installation.d.mts` stop being committed in the installation's repository; `telar show <query>` becomes `telar query`; `workspaces/<case>/` leaves telar's home.
+- Each W71 order deletes what its part replaces, in the same PR: the workspace-path seat rule never lands; `installation.mjs` and `installation.d.mts` stop being committed in the installation's repository, and so do the installation's own build scripts (in guild: `build-installation.{sh,ts}` and `render-declarations.ts`); `telar show <query>` becomes `telar query`; `workspaces/<case>/` leaves telar's home.
 - `seats/<seat>.json` holds each seat's runner ref only in state today. §2 requires the trail to hold it before state counts as regenerable.
-- Every Git and GitHub piece in std moves to TypeScript std on the `process` and `network` powers (the architect, 2026-11-30). That is the Rust effects (`gitPush`, `githubChecks`, `githubMerge`, the `github-checks` observer), and the TypeScript actions `gitFetch` and `gitGrepCount` (#250) stay where they are. Nothing Git stays in Rust, and nothing goes to guild. Like `gitWorkspace` (§8), they are user land: the engine and the host never call Git.
+- Every Git and GitHub piece in std is TypeScript std on the `process` and `network` powers, beside `gitWorkspace` (the architect, 2026-11-30, N6). `gitPush`, `githubChecks`, `githubMerge` and the `github-checks` observer move from Rust, and `gitFetch` and `gitGrepCount` (#250) stay in TypeScript. None goes to guild. The git push grant becomes a process grant with `argsPrefix`. Each piece is deleted from Rust in the PR that ports it.
 - ADR 0042's blobs (`data` holds `trail.sqlite` and the blobs) are gone. Nothing replaces them but refs.
