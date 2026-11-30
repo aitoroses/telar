@@ -604,7 +604,7 @@ impl CaseTable {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct WorldReducer {
     artifacts: BTreeMap<CasesHash, CasesSpec>,
     table: CaseTable,
@@ -1603,8 +1603,17 @@ fn load_replay_artifacts_with(
 pub(super) fn check_and_verify_batches(
     stored: Vec<StoredEntry>,
 ) -> Result<Vec<Entry>, ReplayError> {
+    check_and_verify_batches_since(stored, None, &BTreeSet::new())
+}
+
+pub(super) fn check_and_verify_batches_since(
+    stored: Vec<StoredEntry>,
+    mut last_seq: Option<u64>,
+    prior_batches: &BTreeSet<BatchId>,
+) -> Result<Vec<Entry>, ReplayError> {
     let mut entries = Vec::with_capacity(stored.len());
-    let (mut last_seq, mut closed_batches, mut current) = (None, BTreeSet::new(), None);
+    let mut closed_batches = prior_batches.clone();
+    let mut current = None;
     for raw in stored {
         let entry = raw.check()?;
         let seq = entry.seq().ok_or(ReplayError::InvalidSequence)?.as_u64();

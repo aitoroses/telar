@@ -19,7 +19,7 @@ use super::rule_version::{Marker, RuleVersion};
 use super::{
     ActionOutcome, AwaitedCheck, CasePhase, CaseSnapshot, CaseTable, CheckArgProblem, CheckOutcome,
     PendingAction, ReplayError, ReplayedWorld, WorldReducer, apply_entry_to_table,
-    apply_replay_batches, case_listens_for_check, check_and_verify_batches,
+    apply_replay_batches, case_listens_for_check, check_and_verify_batches_since,
     load_replay_artifacts_with, replay_entries_with, replay_from_store_with,
     validate_check_observation,
 };
@@ -371,6 +371,7 @@ pub struct Engine<S: TrailStore, C: Clock> {
     next_fact: u64,
     next_hook_step: u64,
     last_seq: u64,
+    seen_batches: BTreeSet<BatchId>,
     rehearsing: bool,
 }
 
@@ -421,6 +422,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             next_fact: 1,
             next_hook_step: 0,
             last_seq: 0,
+            seen_batches: BTreeSet::new(),
             rehearsing: false,
         })
     }
@@ -459,6 +461,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         let send_gate = pair_send_gate(&cases, gate)?;
         let counters = compute_next_counters(&entries);
         let last_seq = entries.last().and_then(Entry::seq).map_or(0, Seq::as_u64);
+        let seen_batches = entries.iter().map(|e| e.batch_id().clone()).collect();
         Ok(Self {
             cases,
             store,
@@ -473,6 +476,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             next_fact: counters.fact,
             next_hook_step: counters.hook_step,
             last_seq,
+            seen_batches,
             rehearsing: false,
         })
     }
@@ -488,15 +492,13 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         if stored.is_empty() {
             return Ok(None);
         }
-        load_replay_artifacts_with(&self.store, &mut self.reducer, known_specs)?;
-        let entries = check_and_verify_batches(stored)?;
-        if entries
-            .first()
-            .and_then(Entry::seq)
-            .is_none_or(|seq| seq.as_u64() <= self.last_seq)
-        {
-            return Err(EngineError::Replay(ReplayError::InvalidSequence));
-        }
+        let entries = check_and_verify_batches_since(
+            stored,
+            (self.last_seq > 0).then_some(self.last_seq),
+            &self.seen_batches,
+        )?;
+        let mut next_reducer = self.reducer.clone();
+        load_replay_artifacts_with(&self.store, &mut next_reducer, known_specs)?;
         let mut counters = NextCounters {
             case: self.next_case,
             seat: self.next_seat,
@@ -505,27 +507,41 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             hook_step: self.next_hook_step,
         };
         apply_replay_batches(
-            &mut self.reducer,
+            &mut next_reducer,
             &mut counters,
             &entries,
             (&self.validators, &mut **self.evaluators.borrow_mut()),
             Some(self.cases.cases_hash().clone()),
         )?;
-        let next_cases = active_cases_spec(&self.reducer, &entries)?;
+        let next_cases = active_cases_spec(&next_reducer, &entries)?;
         if next_cases.hooks().send != self.cases.hooks().send {
             let gate = send_gate(next_cases.hooks().send.as_ref()).map_err(EngineError::Gate)?;
             self.send_gate = pair_send_gate(&next_cases, gate)?;
         }
-        self.cases = next_cases;
+        self.apply_synced_state(next_reducer, next_cases, &counters, &entries);
+        Ok(entries.last().map(Entry::at))
+    }
+
+    fn apply_synced_state(
+        &mut self,
+        reducer: WorldReducer,
+        cases: CasesSpec,
+        counters: &NextCounters,
+        entries: &[Entry],
+    ) {
+        self.reducer = reducer;
+        self.cases = cases;
         self.next_case = counters.case;
         self.next_seat = counters.seat;
         self.next_batch = counters.batch;
         self.next_fact = counters.fact;
         self.next_hook_step = counters.hook_step;
+        for entry in entries {
+            self.seen_batches.insert(entry.batch_id().clone());
+        }
         if let Some(last) = entries.last().and_then(Entry::seq) {
             self.last_seq = self.last_seq.max(last.as_u64());
         }
-        Ok(entries.last().map(Entry::at))
     }
 
     pub fn plan_adoption(
@@ -590,6 +606,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.next_batch = self.next_batch.saturating_add(1);
         self.next_fact = self.next_fact.saturating_add(1);
         self.last_seq = self.last_seq.max(seq.as_u64());
+        self.seen_batches.insert(entry.batch_id().clone());
         Ok(Some(entry.with_seq(seq)))
     }
 
@@ -1239,6 +1256,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         if let Some(last) = seqs.last() {
             self.last_seq = self.last_seq.max(last.as_u64());
         }
+        self.seen_batches.insert(staged.batch_id);
         let committed = staged
             .entries
             .into_iter()
