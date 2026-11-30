@@ -103,7 +103,7 @@ telar init ./installation.ts
 This writes three files:
 
 - `telar.config.ts` — your team's configuration importing the installation;
-- `telar.lock` — the sha256 lock of each imported installation;
+- `telar.lock` — the sha256 lock of each imported installation ([The lock](docs/reference/lock.md));
 - `tsconfig.json` — editor type paths pointing at `telar/spec`, `telar/std` and `telar/scenario` in `.telar/types/`, which init writes beside it and every `telar update` rewrites from the binary. Every path is relative, so the team commits both.
 
 ### 3. Configure your team
@@ -188,6 +188,7 @@ Every verb runs from any directory. It finds its instance from `TELAR_SEAT`, the
 
 - [GLOSSARY.md](GLOSSARY.md) defines core concepts and vocabulary.
 - [docs/what-you-can-build.md](docs/what-you-can-build.md) explains patterns built on the three needs.
+- [docs/reference/lock.md](docs/reference/lock.md) describes `telar.lock/1`, what it pins, and which verb writes it.
 - [docs/reference/runners.md](docs/reference/runners.md) describes the runner shape, `telar.std/runner/claude-code/1`, typing chain, and refusals.
 - [docs/reference/observers.md](docs/reference/observers.md) describes standard observers, evidence shape, and readings vocabulary.
 - [docs/reference/actions.md](docs/reference/actions.md) describes `defineAction`, admission, grants, and the std actions.
