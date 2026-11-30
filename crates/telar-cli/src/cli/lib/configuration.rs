@@ -151,8 +151,22 @@ fn init(source: &str) -> Result<(), ConfigFailure> {
     let config = format!(
         "import {{ {name} as installation }} from {specifier};\n\nexport default installation.config({{ name: {name} }});\n"
     );
-    let mut path_mappings = materialize_sdk_types(&files)?;
-    if let Some(release) = GitHubRelease::parse(source)? {
+    let path_mappings = write_editor_types(&files, [source])?;
+    let ts_config = add_types_paths(&path_mappings)?;
+    write_if_same(&files, TS_CONFIG_PATH, &ts_config)?;
+    write_if_same(&files, LOCK, &lock)?;
+    Ok(write_if_same(&files, &path, &config)?)
+}
+
+fn write_editor_types<'a>(
+    files: &FilesPower,
+    sources: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<PathMapping>, String> {
+    let mut path_mappings = materialize_sdk_types(files)?;
+    for source in sources {
+        let Some(release) = GitHubRelease::parse(source)? else {
+            continue;
+        };
         let (types, _) = release.declarations()?;
         let target = format!("{TYPES_DIR}/{}.d.mts", sha256_hex(source));
         files
@@ -163,10 +177,7 @@ fn init(source: &str) -> Result<(), ConfigFailure> {
             target: format!("./{target}"),
         });
     }
-    let ts_config = add_types_paths(&path_mappings)?;
-    write_if_same(&files, TS_CONFIG_PATH, &ts_config)?;
-    write_if_same(&files, LOCK, &lock)?;
-    Ok(write_if_same(&files, &path, &config)?)
+    Ok(path_mappings)
 }
 
 fn write_if_same(files: &FilesPower, path: &str, text: &str) -> Result<(), String> {
@@ -205,6 +216,9 @@ fn check_config() -> Result<CheckedInstallation, ConfigFailure> {
     files
         .replace_string(LOCK, &lock)
         .map_err(|err| err.to_string())?;
+    if files.exists(TYPES_DIR).map_err(|err| err.to_string())? {
+        write_editor_types(&files, collected.keys().map(String::as_str))?;
+    }
     Ok(checked)
 }
 
