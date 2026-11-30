@@ -1,12 +1,5 @@
 #!/usr/bin/env bash
-# Runs each catalog installation and examples/score the way a consumer does (ADR 0005, 0012,
-# telar#128): a copy in a fresh directory outside the repo, an empty home, and only the telar
-# binary on PATH. Each one runs `telar init` on its entry module and `telar check`, which runs
-# its scenario pack on a fake world and replays the trail.
 #
-# A catalog gap (catalog/*/gaps/*.ts) is a power the core lacks. Its `telar check` must fail
-# with the text on its `// expect:` line. When the core gains the power the gap passes, this
-# script fails, and the gap moves into its installation.
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -22,7 +15,6 @@ fail() {
   failed=1
 }
 
-# A fresh team directory holding only the given modules, with its own empty home.
 team() {
   local work
   work="$(mktemp -d "$root/team.XXXXXX")"
@@ -31,7 +23,6 @@ team() {
   echo "$work"
 }
 
-# Runs telar init on the entry module, then telar check, as a consumer of the binary alone.
 consume() {
   local work="$1" entry="$2"
   (
