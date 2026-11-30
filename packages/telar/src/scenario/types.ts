@@ -488,7 +488,7 @@ export interface TelarScenarioV1 {
   readonly spec: string | TelarSpecV1;
   readonly config?: ConfigInput;
   readonly world?: WorldConfig;
-  readonly steps: NonEmpty<ScenarioStepV1>;
+  readonly steps: readonly ScenarioStepV1[];
 }
 
 export interface ScenarioInit {

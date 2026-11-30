@@ -394,16 +394,16 @@ const sc = scenario({
 
 ### Porting from guild's `modules/scenarios/lib`
 
-| Old guild construct (`modules/scenarios/lib`)                   | Replacement in `telar/scenario`                                                      |
-| --------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `scenario(...)` / `storyScenario({ stories, origin })`          | `scenario({ id, title, spec, stories?, config?, world? })` (one entry point)         |
-| `scenarioId("x")` / `storyId("story-1")` / `nonNegativeInt(n)`  | plain `"x"`, `"story-1"`, `n` (validated at `.build()`)                              |
-| `.open("$c1", input, expect, meta)`                             | `.open("$c1", input, { id?, note?, bind?, expect? })` (one uniform options shape)    |
-| `.clock({ advanceMs }, expect, meta)` / `.clock(..., { bind })` | `.clock({ advanceMs }, { id?, note?, bind?, expect? })`                              |
-| `bindChild("clarity", "reviewer")` / raw bind objects           | `bindCase(clarity, { parent: "$c1", forRole: reviewer, index: -1 })`                 |
-| `{ kind: "message", messageKind: "ask", case: "$c1" }`          | `bindMessage(ask, { case: "$c1" })`                                                  |
-| `{ kind: "seat", role: "lead", scope: "core" }`                 | `bindSeatRef(lead, { scope: "core" })`                                               |
-| `{ $absent: true }` / `{ $contains: "sub" }`                    | `absent` / `contains("sub")`                                                         |
-| `validateScenarioAgainstPublishedSchema` + alias validator      | `validateScenario(sc)` (called automatically by `.build()`) + `telar check scenario` |
-| `checkGateHappyPath` / `refusalPreservesState` (`templates.ts`) | `checkGateHappyPath` / `refusalPreservesState` from `telar/scenario`                 |
-| `stepIdOf` / `stepById` / `.withScope(...)`                     | `stepIdOf` / `stepById` / `.withScope(...)` from `telar/scenario`                    |
+| Old guild construct (`modules/scenarios/lib`)                   | Replacement in `telar/scenario`                                                                     |
+| --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `scenario(...)` / `storyScenario({ stories, origin })`          | `scenario({ id, title, spec, stories?, config?, world? })` (one entry point)                        |
+| `scenarioId("x")` / `storyId("story-1")` / `nonNegativeInt(n)`  | plain `"x"`, `"story-1"`, `n` (validated by `telar check`)                                          |
+| `.open("$c1", input, expect, meta)`                             | `.open("$c1", input, { id?, note?, bind?, expect? })` (one uniform options shape)                   |
+| `.clock({ advanceMs }, expect, meta)` / `.clock(..., { bind })` | `.clock({ advanceMs }, { id?, note?, bind?, expect? })`                                             |
+| `bindChild("clarity", "reviewer")` / raw bind objects           | `bindCase(clarity, { parent: "$c1", forRole: reviewer, index: -1 })`                                |
+| `{ kind: "message", messageKind: "ask", case: "$c1" }`          | `bindMessage(ask, { case: "$c1" })`                                                                 |
+| `{ kind: "seat", role: "lead", scope: "core" }`                 | `bindSeatRef(lead, { scope: "core" })`                                                              |
+| `{ $absent: true }` / `{ $contains: "sub" }`                    | `absent` / `contains("sub")`                                                                        |
+| `validateScenarioAgainstPublishedSchema` + alias validator      | Compile-time alias/handle types + `telar check` / `telar check scenario` in Rust (single validator) |
+| `checkGateHappyPath` / `refusalPreservesState` (`templates.ts`) | `checkGateHappyPath` / `refusalPreservesState` from `telar/scenario`                                |
+| `stepIdOf` / `stepById` / `.withScope(...)`                     | `stepIdOf` / `stepById` / `.withScope(...)` from `telar/scenario`                                   |

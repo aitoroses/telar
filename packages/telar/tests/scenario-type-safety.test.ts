@@ -1,3 +1,6 @@
+import { spawnSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   ScenarioCompileError,
@@ -9,13 +12,14 @@ import {
   scenario,
   stepById,
   stepIdOf,
-  validateScenario,
   type TelarScenarioV1,
 } from "../src/scenario.js";
+import { telarBinary, withScratchDir } from "./telar-bin.js";
 import {
   ack,
   answer,
   check,
+  compile,
   contract,
   defineClass,
   fields,
@@ -189,40 +193,7 @@ describe("telar/scenario type safety and runtime validation", () => {
     expect(typeof compileTimeNegatives).toBe("function");
   });
 
-  it("reports runtime ScenarioCompileError on malformed scenarios", () => {
-    expect(() => scenario({ id: "demo/empty", title: "empty", spec: demoInstall }).build()).toThrow(
-      ScenarioCompileError,
-    );
-
-    expect(() =>
-      scenario({ id: "BAD ID", title: "bad", spec: demoInstall })
-        .open("$c1", { protocol: work, data: { title: "x" } })
-        .build(),
-    ).toThrow(ScenarioCompileError);
-
-    expect(() =>
-      scenario({
-        id: "demo/dup-story",
-        title: "dup story",
-        stories: ["story-1", "story-1"],
-        spec: demoInstall,
-      })
-        .open("$c1", { protocol: work, data: { title: "x" } })
-        .build(),
-    ).toThrow(ScenarioCompileError);
-
-    expect(() =>
-      scenario({ id: "demo/bad-clock", title: "bad clock", spec: demoInstall })
-        .clock({ at: "not-a-timestamp" })
-        .build(),
-    ).toThrow(ScenarioCompileError);
-
-    expect(() =>
-      scenario({ id: "demo/neg-clock", title: "neg clock", spec: demoInstall })
-        .clock({ advanceMs: -1 })
-        .build(),
-    ).toThrow(ScenarioCompileError);
-
+  it("keeps TypeScript-only builder checks that Rust cannot see", () => {
     expect(() =>
       scenario({ id: "demo/dup-step-id", title: "dup step", spec: demoInstall })
         .open("$c1", { protocol: work, data: { title: "x" } }, { id: "same" })
@@ -230,30 +201,125 @@ describe("telar/scenario type safety and runtime validation", () => {
         .build(),
     ).toThrow(ScenarioCompileError);
 
-    const cyclicRaw: TelarScenarioV1 = {
-      format: "telar.scenario/1",
-      id: "demo/cyclic",
-      title: "cyclic bind",
-      spec: "./demo.spec.json",
-      steps: [
-        {
-          input: { kind: "clock", advanceMs: 1 },
-          bind: {
-            a: { kind: "case", protocol: "work", parent: "$b" },
-            b: { kind: "case", protocol: "work", parent: "$a" },
-          },
-        },
-      ],
-    };
-    expect(() => {
-      validateScenario(cyclicRaw);
-    }).toThrow(ScenarioCompileError);
+    expect(() =>
+      scenario({ id: "demo/bad-scope-prefix", title: "bad prefix", spec: demoInstall })
+        .open("$c1", { protocol: work, data: { title: "x" } })
+        .bindSeat("$s1", { binding: "all", role: owner })
+        .withScope("BAD PREFIX", { cases: { $c: "$c1" }, seats: { $s: "$s1" } }, (sub) => sub),
+    ).toThrow(ScenarioCompileError);
+
+    const valid = scenario({ id: "demo/step-lookup", title: "step lookup", spec: demoInstall })
+      .open("$c1", { protocol: work, data: { title: "x" } }, { id: "open-it" })
+      .build();
+    expect(() => stepById(valid, "BAD ID")).toThrow(ScenarioCompileError);
+    expect(() => stepById(valid, "missing")).toThrow(ScenarioCompileError);
 
     expect(bindCase(work, { index: -1 })).toEqual({ kind: "case", protocol: work, index: -1 });
     expect(bindSeatRef(owner, { scope: "core" })).toEqual({
       kind: "seat",
       role: owner,
       scope: "core",
+    });
+  });
+
+  it("defers wire validation to Rust so invalid scenarios are refused once with the Rust message", () => {
+    const bin = telarBinary();
+    const cases: readonly {
+      readonly name: string;
+      readonly sc: TelarScenarioV1;
+      readonly expectErr: string;
+    }[] = [
+      {
+        name: "empty-steps",
+        sc: scenario({ id: "demo/empty", title: "empty", spec: demoInstall }).build(),
+        expectErr: "steps",
+      },
+      {
+        name: "bad-id",
+        sc: scenario({ id: "BAD ID", title: "bad", spec: demoInstall })
+          .open("$c1", { protocol: work, data: { title: "x" } })
+          .build(),
+        expectErr: "id",
+      },
+      {
+        name: "dup-story",
+        sc: scenario({
+          id: "demo/dup-story",
+          title: "dup story",
+          stories: ["story-1", "story-1"],
+          spec: demoInstall,
+        })
+          .open("$c1", { protocol: work, data: { title: "x" } })
+          .build(),
+        expectErr: "stories",
+      },
+      {
+        name: "bad-clock-at",
+        sc: scenario({ id: "demo/bad-clock", title: "bad clock", spec: demoInstall })
+          .clock({ at: "2026-02-30T00:00:00Z" })
+          .build(),
+        expectErr: "invalid UTC ISO-8601 timestamp",
+      },
+      {
+        name: "neg-clock",
+        sc: scenario({ id: "demo/neg-clock", title: "neg clock", spec: demoInstall })
+          .clock({ advanceMs: -1 })
+          .build(),
+        expectErr: "advanceMs",
+      },
+    ];
+
+    withScratchDir("telar-scenario-w11-", (dir) => {
+      for (const item of cases) {
+        const file = join(dir, `${item.name}.scenario.json`);
+        writeFileSync(file, JSON.stringify(item.sc), "utf8");
+        const res = spawnSync(bin, ["check", "scenario", file], {
+          cwd: dir,
+          encoding: "utf8",
+        });
+        expect(res.status, item.name).not.toBe(0);
+        const combined = `${res.stdout}\n${res.stderr}`;
+        expect(combined, item.name).toContain(item.expectErr);
+      }
+
+      const badPackScenario = scenario({
+        id: "demo/bad-clock-pack",
+        title: "bad clock refused by telar check",
+        spec: demoInstall,
+      })
+        .clock({ at: "2026-02-30T00:00:00Z" })
+        .build();
+      const compiledSpec = compile(demoInstall);
+      const installSrc = [
+        `const SPEC = ${JSON.stringify(compiledSpec)};`,
+        `const PACK = [${JSON.stringify(badPackScenario)}];`,
+        `export const demo = { config(cfg) { return cfg; } };`,
+        `export const declare = { type: "declare", v: 1, name: "demo", capabilities: [], opens: [], fills: [], wraps: [] };`,
+        `export function call(frame) {`,
+        `  if (frame.point === "install:admit") return { type: "answer", id: frame.id, value: [] };`,
+        `  if (frame.point === "install:spec") return { type: "answer", id: frame.id, value: SPEC };`,
+        `  if (frame.point === "install:pack") return { type: "answer", id: frame.id, value: PACK };`,
+        `  return { type: "error", id: frame.id, code: "UNKNOWN", message: frame.point };`,
+        `}`,
+        "",
+      ].join("\n");
+      writeFileSync(join(dir, "installation.mjs"), installSrc, "utf8");
+      const initRes = spawnSync(bin, ["init", "./installation.mjs"], {
+        cwd: dir,
+        encoding: "utf8",
+      });
+      expect(initRes.status).toBe(0);
+      const checkRes = spawnSync(bin, ["check"], {
+        cwd: dir,
+        encoding: "utf8",
+      });
+      expect(checkRes.status).toBe(1);
+      const refusal: unknown = JSON.parse(checkRes.stderr.trim());
+      expect(refusal).toMatchObject({
+        code: "CHECK_FAILED",
+      });
+      expect(checkRes.stderr).toContain("steps[0].input.at: invalid UTC ISO-8601 timestamp");
+      expect(checkRes.stderr).not.toContain("ScenarioCompileError");
     });
   });
 });
