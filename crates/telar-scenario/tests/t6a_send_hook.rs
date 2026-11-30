@@ -192,7 +192,8 @@ mod tests {
             "contains": [{ "kind": "message-delivered", "seat_id": "$l", "attempt": 1 }]
         });
         let mut scen = hook_scenario("guild.send", "hello", &delivered);
-        scen["spec"]["checks"] = json!({ "vote": { "input": "d", "evaluator": "guild.majority" } });
+        scen["spec"]["checks"] =
+            json!({ "vote": { "input": "d", "evaluator": "guild/evaluator/majority/1" } });
         let need = json!({ "kind": "check", "check": "vote", "args": {} });
         scen["spec"]["protocols"]["p"]["steps"][0]["needs"]
             .as_array_mut()
@@ -205,7 +206,7 @@ mod tests {
         let script = format!(
             concat!(
                 "echo x >> '{}';",
-                r#"echo '{{"type":"declare","v":1,"name":"both","fills":["hook:guild.send","check:guild.majority"]}}';"#,
+                r#"echo '{{"type":"declare","v":1,"name":"both","fills":["hook:guild.send","evaluator:guild/evaluator/majority/1"]}}';"#,
                 r#"while IFS= read -r line; do id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'); "#,
                 r#"case "$line" in *hook:guild.send*) v='{{"allow":true}}';; *) v='{{"holds":true,"evidence":"seen"}}';; esac; "#,
                 r#"echo "{{\"type\":\"answer\",\"id\":\"$id\",\"value\":$v}}"; done"#

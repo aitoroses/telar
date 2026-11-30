@@ -1,4 +1,3 @@
-mod action_admit;
 mod adopt;
 mod config;
 mod config_imports;
@@ -14,13 +13,18 @@ mod host_runner;
 mod installation;
 mod js_transport;
 mod lock_schema;
+mod network_bridge;
+mod observers;
 mod plugins;
 mod query;
+mod read_bridge;
+mod read_model;
 mod refusal;
 mod release;
 mod replay;
 mod runner_impl;
 mod sdk;
+mod seam_ids;
 mod show;
 mod sources;
 mod std_queries;
@@ -235,13 +239,9 @@ pub(super) fn outcome_lines(outcome: &ScenarioOutcome) -> (&'static str, Vec<Str
             "REPLAY_MISMATCH",
             diffs.iter().map(|d| d.detail.clone()).collect(),
         ),
-        ScenarioOutcome::Invalid { errors } => (
-            "INVALID",
-            errors
-                .iter()
-                .map(|i| format!("{}: {}", i.path, i.message))
-                .collect(),
-        ),
+        ScenarioOutcome::Invalid { errors } => {
+            ("INVALID", errors.iter().map(ToString::to_string).collect())
+        }
     }
 }
 
@@ -252,7 +252,7 @@ pub(super) fn write_issues(
 ) -> io::Result<()> {
     writeln!(err, "INVALID {raw_path}:")?;
     for issue in issues {
-        writeln!(err, "  {}: {}", issue.path, issue.message)?;
+        writeln!(err, "  {issue}")?;
     }
     Ok(())
 }

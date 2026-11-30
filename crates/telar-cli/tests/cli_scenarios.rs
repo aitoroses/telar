@@ -136,7 +136,8 @@ mod tests {
     #[test]
     fn a_plugin_evaluator_validates_but_exits_two_unsupported() {
         let mut scen = inlined_gated();
-        scen["spec"]["checks"]["release.ci-green"]["evaluator"] = json!("guild.majority");
+        scen["spec"]["checks"]["release.ci-green"]["evaluator"] =
+            json!("guild/evaluator/majority/1");
         telar_test("cli-computed-test", &scen)
             .code(2)
             .stderr(contains("INVALID").not())

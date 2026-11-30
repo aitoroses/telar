@@ -4,6 +4,7 @@ use super::configuration::{installation_call_with, refuse};
 use super::home::{CliEnv, InstallationHome};
 use super::installation::verified_installation;
 use super::js_transport::JsTransport;
+use super::read_model::{Now, select_with_read_model};
 use super::refusal::{cli_refusal, render_refusal};
 use super::std_queries::{QueryFailure, open_readonly_store, try_run_std_query};
 use serde::Deserialize;
@@ -129,12 +130,13 @@ fn select(
     params: &Map<String, Value>,
 ) -> Result<Vec<Value>, Refusal> {
     let (_, store) = open_readonly_store(home).map_err(failure)?;
-    let rows = store.select_rows(sql, params).map_err(|err| match err {
+    let rows = select_with_read_model(&store, sql, params, Now::Live).map_err(|err| match err {
         SelectError::Params(message) => cli_refusal(
             "INVALID_QUERY",
             message,
             "Name each declared argument in the SQL as :<argument>, and declare each :<name> the SQL uses.",
         ),
+        SelectError::ReadModel(message) => failure(("QUERY_FAILED", message)),
         SelectError::Store(err) => failure(("QUERY_FAILED", err.to_string())),
     })?;
     Ok(rows.into_iter().map(Value::Object).collect())

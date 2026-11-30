@@ -3,6 +3,7 @@ use super::configuration::{
 };
 use super::installation::{evaluate_locked_config, verified_installation};
 use super::js_transport::JsTransport;
+use super::read_model::{Now, select_with_read_model};
 use super::refusal::{cli_refusal, render_refusal};
 use super::{Streams, default_evaluators, default_validators, report_outcome, write_issues};
 use core::num::NonZero;
@@ -24,6 +25,17 @@ pub(super) struct InstallationTest {
     pub(super) scenario: Value,
     #[serde(default)]
     proofs: Vec<TrailProof>,
+    #[serde(default, rename = "failsWith")]
+    pub(super) fails_with: Option<String>,
+}
+
+impl InstallationTest {
+    pub(super) fn id(&self) -> &str {
+        self.scenario
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,6 +218,46 @@ fn run_test(index: usize, test: &InstallationTest, plugins: &PluginSet) -> TestR
             .err
             .extend_from_slice(format!("FAILED {display}: {error}\n").as_bytes());
     }
+    match &test.fails_with {
+        Some(expected) => must_fail(&display, test, expected, &report),
+        None => report,
+    }
+}
+
+fn must_fail(
+    display: &str,
+    test: &InstallationTest,
+    expected: &str,
+    played: &TestReport,
+) -> TestReport {
+    let id = test.id();
+    let failed = |line: String| TestReport {
+        err: format!("FAILED {display} ({id}): {line}\n").into_bytes(),
+        code: 1,
+        ..TestReport::default()
+    };
+    if expected.is_empty() {
+        return failed(String::from(
+            "failsWith must name the text the test fails with",
+        ));
+    }
+    if !test.proofs.is_empty() {
+        return failed(String::from("a test that must fail takes no proofs"));
+    }
+    if played.code == 0 {
+        return failed(format!("must fail with \"{expected}\" and passed"));
+    }
+    let output = String::from_utf8_lossy(&played.err);
+    if output.contains(expected) {
+        return TestReport {
+            out: format!("HELD {display} ({id}): fails with \"{expected}\"\n").into_bytes(),
+            ..TestReport::default()
+        };
+    }
+    let mut report = failed(format!(
+        "must fail with \"{expected}\" and failed otherwise:"
+    ));
+    report.err.extend_from_slice(output.as_bytes());
     report
 }
 
@@ -243,8 +295,7 @@ fn play_test(
 }
 
 fn select(store: &SqliteTrailStore, proof: &TrailProof) -> Selected {
-    store
-        .select_rows(&proof.sql, &proof.params)
+    select_with_read_model(store, &proof.sql, &proof.params, Now::LastFact)
         .map(|rows| rows.into_iter().map(Value::Object).collect())
         .map_err(|err| err.to_string())
 }

@@ -8,12 +8,12 @@
 // Measures: no spend, because no turn runs. Time from boarding to the user's yes.
 import { scenario } from "telar/scenario";
 import {
-  action,
   answer,
   authorize,
   check,
   childrenEnded,
   contract,
+  defineAction,
   defineClass,
   defineInstallation,
   fields,
@@ -33,11 +33,13 @@ const releaseDecision = contract("release-decision", t.union({ Publish: {}, Hold
 const stopTrain = contract("stop-train", t.union({ Stop: {} }));
 
 const ciGreen = check("train.ci-green", { input: versionInput });
-const publish = action("releases/action/publish/1", {
+const publish = defineAction({
+  id: "releases/action/publish/1",
   input: versionInput,
   output: contract("empty-output", {}),
   class: usersYes,
   reversible: false,
+  run: () => ({}),
 });
 
 const releaseData = fields({ version: nonEmpty });
@@ -80,6 +82,7 @@ const train = protocol("train", {
 
 export const releases = defineInstallation({
   name: "releases",
+  actions: [publish],
   spec: ({ name }) =>
     installation({
       name,

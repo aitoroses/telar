@@ -4,7 +4,7 @@ mod tests {
     use std::fs;
     use telar_scratch::{Scratch, scratch};
 
-    fn installation(action_id: &str) -> String {
+    fn installation(action_id: &str, checks: &str) -> String {
         format!(
             r#"import {{ defineInstallation }} from "telar/spec";
 
@@ -19,7 +19,7 @@ const spec = {{
   }},
   classes: {{ ops: {{ authorizedRoles: ["worker"], requires: [], admitsImpossible: false }} }},
   roles: {{ worker: {{ view: "all" }} }},
-  checks: {{}},
+  checks: {{ {checks} }},
   actions: {{ "{action_id}": {{ input: "run", output: "ran" }} }},
   messages: {{}},
   root: "work",
@@ -53,13 +53,17 @@ export const call = acme.call;
 
     impl Team {
         fn new(action_id: &str) -> Self {
+            Self::with(action_id, "")
+        }
+
+        fn with(action_id: &str, checks: &str) -> Self {
             let team = Self {
-                root: scratch("telar-action-ids").unwrap(),
+                root: scratch("telar-seam-ids").unwrap(),
             };
             fs::create_dir_all(team.root.join("team")).unwrap();
             fs::write(
                 team.root.join("team/installation.js"),
-                installation(action_id),
+                installation(action_id, checks),
             )
             .unwrap();
             team.telar()
@@ -103,11 +107,23 @@ export const call = acme.call;
     }
 
     #[test]
-    fn check_admits_a_std_action_by_its_seam_id() {
-        Team::new("telar.std/action/process/1")
+    fn check_admits_a_host_std_action_by_its_seam_id() {
+        Team::new("telar.std/action/network/1")
             .telar()
             .arg("check")
             .assert()
             .code(0);
+    }
+
+    #[test]
+    fn check_refuses_a_retired_plugin_evaluator_id_with_its_seam_id() {
+        let refusal = Team::with(
+            "telar.std/action/network/1",
+            r#""acme.majority": { input: "run", evaluator: "acme.majority" }"#,
+        )
+        .check_refusal();
+        assert_eq!(refusal["code"], "EVALUATOR_ID_RENAMED", "{refusal}");
+        let fix = refusal["fix"].as_str().unwrap_or_default();
+        assert!(fix.contains("acme/evaluator/majority/1"), "{fix}");
     }
 }
