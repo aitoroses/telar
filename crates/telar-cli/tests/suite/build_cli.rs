@@ -13,26 +13,7 @@ mod tests {
 
     const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-    fn install_sdk(dir: &Path, name: &str, version: &str) {
-        let package = dir.join("node_modules/telar");
-        fs::create_dir_all(&package).unwrap();
-        fs::write(
-            package.join("package.json"),
-            format!(r#"{{"name":"{name}","version":"{version}"}}"#),
-        )
-        .unwrap();
-    }
-
     fn build(dir: &Path, module: &str, types: &str) -> (Option<i32>, String, String) {
-        install_sdk(dir, "@aitoroses/telar", VERSION);
-        build_with_sdk_as_is(dir, module, types)
-    }
-
-    fn build_with_sdk_as_is(
-        dir: &Path,
-        module: &str,
-        types: &str,
-    ) -> (Option<i32>, String, String) {
         fs::write(dir.join("installation.mjs"), module).unwrap();
         fs::write(dir.join("installation.d.mts"), types).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_telar"))
@@ -53,22 +34,33 @@ mod tests {
         )
     }
 
+    fn stamped(body: &str) -> String {
+        format!("// telar-sdk @aitoroses/telar@{VERSION}\n{body}")
+    }
+
     #[test]
-    fn build_refuses_an_sdk_that_is_not_aitoroses_telar_at_its_own_version() {
-        let fix = format!("pnpm add -D telar@npm:@aitoroses/telar@{VERSION}");
-        for (name, version) in [
-            (None, None),
-            (Some("telar"), Some(VERSION)),
-            (Some("@aitoroses/telar"), Some("0.0.0")),
+    fn build_refuses_a_module_without_the_stamp_of_the_sdk_at_its_own_version() {
+        let body = MODULE.split_once('\n').unwrap().1;
+        assert_eq!(stamped(body), MODULE);
+        for (module, detail) in [
+            (body.to_owned(), "has no telar-sdk stamp"),
+            (
+                format!("// telar-sdk @aitoroses/telar@0.0.0\n{body}"),
+                "was made with @aitoroses/telar@0.0.0",
+            ),
         ] {
             let dir = scratch("build-sdk").unwrap();
-            if let (Some(name), Some(version)) = (name, version) {
-                install_sdk(&dir, name, version);
-            }
-            let (code, _, stderr) = build_with_sdk_as_is(&dir, MODULE, TYPES);
-            assert_eq!(code, Some(1), "{name:?} {version:?}: {stderr}");
-            assert!(stderr.contains("BUILD_SDK"), "{stderr}");
-            assert!(stderr.contains(&fix), "{stderr}");
+            let (code, _, stderr) = build(&dir, &module, TYPES);
+            assert_eq!(code, Some(1), "{detail}: {stderr}");
+            let refusal: Value = serde_json::from_str(stderr.trim()).unwrap();
+            assert_eq!(refusal["code"], "BUILD_SDK", "{stderr}");
+            assert!(stderr.contains(detail), "{stderr}");
+            assert_eq!(
+                refusal["fix"],
+                format!(
+                    "pnpm add -D telar@npm:@aitoroses/telar@{VERSION}, then rebuild the module with telar-module"
+                )
+            );
             assert!(!dir.join("dist").exists());
         }
     }
@@ -107,7 +99,10 @@ mod tests {
         let unexported = MODULE.replace(",mn as score}", "}");
         let cases = [
             (
-                format!("import \"effect\";\n{MODULE}"),
+                stamped(&format!(
+                    "import \"effect\";\n{}",
+                    MODULE.split_once('\n').unwrap().1
+                )),
                 TYPES.to_owned(),
                 "BUILD_IMPORT",
                 "\\\"effect\\\"",
@@ -125,7 +120,7 @@ mod tests {
                 "Cannot find name 'Missing'",
             ),
             (
-                String::from("export const score = 1;\n"),
+                stamped("export const score = 1;\n"),
                 TYPES.to_owned(),
                 "BUILD_MODULE",
                 "declare",

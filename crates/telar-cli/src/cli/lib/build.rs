@@ -16,7 +16,7 @@ const SCHEMA: &str = include_str!("../../../../../docs/design/telar.bundle.v1.sc
 const USAGE: &str = "usage: telar build <module.mjs> <types.d.mts> [--out <dir>]";
 const SDK: &str = "telar/spec, telar/std and telar/scenario";
 const SDK_PACKAGE: &str = "@aitoroses/telar";
-const SDK_MANIFEST: &str = "node_modules/telar/package.json";
+const SDK_STAMP: &str = "// telar-sdk ";
 
 pub(super) struct BuildArgs {
     module: String,
@@ -62,8 +62,8 @@ pub(super) fn cmd_build(
 }
 
 fn build(args: &BuildArgs) -> Result<String, Refusal> {
-    installed_sdk()?;
     let module = read_input(&args.module)?;
+    sdk_stamp(&args.module, &module)?;
     let types = read_input(&args.types)?;
     only_sdk_imports(&args.module, &module)?;
     only_sdk_imports(&args.types, &types)?;
@@ -82,32 +82,25 @@ fn build(args: &BuildArgs) -> Result<String, Refusal> {
     Ok(target.to_owned())
 }
 
-fn installed_sdk() -> Result<(), Refusal> {
+fn sdk_stamp(path: &str, module: &str) -> Result<(), Refusal> {
     let version = env!("CARGO_PKG_VERSION");
-    let refused = |message: String| {
-        cli_refusal(
-            "BUILD_SDK",
-            message,
-            format!("pnpm add -D telar@npm:{SDK_PACKAGE}@{version}"),
-        )
-    };
-    let text = grant_for_path(SDK_MANIFEST)
-        .and_then(|(files, relative)| {
-            files
-                .read_to_string(&relative)
-                .map_err(|err| err.to_string())
-        })
-        .map_err(|err| refused(format!("{SDK_MANIFEST}: {err}")))?;
-    let manifest: Value =
-        serde_json::from_str(&text).map_err(|err| refused(format!("{SDK_MANIFEST}: {err}")))?;
-    let field = |key: &str| manifest.get(key).and_then(Value::as_str).unwrap_or("");
-    let (name, found) = (field("name"), field("version"));
-    if name == SDK_PACKAGE && found == version {
+    let expected = format!("{SDK_PACKAGE}@{version}");
+    let found = module
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix(SDK_STAMP));
+    if found == Some(expected.as_str()) {
         return Ok(());
     }
-    Err(refused(format!(
-        "node_modules/telar is {name}@{found}, but telar {version} builds with {SDK_PACKAGE}@{version}"
-    )))
+    let message = found.map_or_else(
+        || format!("{path} has no telar-sdk stamp, so telar-module did not make it"),
+        |found| format!("{path} was made with {found}, but telar {version} builds with {expected}"),
+    );
+    Err(cli_refusal(
+        "BUILD_SDK",
+        message,
+        format!("pnpm add -D telar@npm:{expected}, then rebuild the module with telar-module"),
+    ))
 }
 
 fn read_input(path: &str) -> Result<String, Refusal> {
