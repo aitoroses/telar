@@ -1,0 +1,353 @@
+use super::config::{BindingChoice, HostConfig, SeatingMode, load_config_from_cwd};
+use super::draft::{
+    OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, live_clock, lock_for_write,
+    open_trail, plugin_host,
+};
+use super::home::{CliEnv, InstallationHome};
+use super::host_runner::{
+    ActiveSeatInfo, archive_ended_bb_threads, build_seat_work, observe_check_command,
+    run_seat_nudge_pass,
+};
+use super::show::{ended_seat_ids, host_view_with_home, uncovered_debts};
+use super::{Streams, default_evaluators, default_validators};
+use core::time::Duration;
+use std::collections::BTreeSet;
+use std::io::{self, Write};
+use std::rc::Rc;
+use telar_core::case::{CheckOutcome, Engine, OpenDebt};
+use telar_core::protocol::{
+    CaseId, LabelKey, LabelValue, NonEmptyString, RoleName, data_map_to_value,
+};
+use telar_core::seat::{SeatBinding, SeatId, SeatLabels};
+use telar_core::world::{Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
+use telar_powers::clock::ClockPower;
+use telar_powers::process::ExitCode;
+use telar_scenario::runner::{LiveOutcome, RunEvaluators, apply_live_input};
+use telar_store::sqlite::SqliteTrailStore;
+
+type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
+type ClosedSeat = (String, String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HostMode {
+    Once,
+    Loop,
+}
+
+const HOST_USAGE: &str = "usage: telar host [--once]";
+
+pub(super) fn parse_host_args(rest: &[String]) -> Result<HostMode, String> {
+    match rest {
+        [] => Ok(HostMode::Loop),
+        [flag] if flag == "--once" => Ok(HostMode::Once),
+        [other, ..] => Err(format!("unknown argument {other}; {HOST_USAGE}")),
+    }
+}
+
+pub(super) fn cmd_host<O: Write, E: Write>(
+    mode: HostMode,
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let config = match load_config_from_cwd() {
+        Ok(cfg) => cfg,
+        Err(msg) => return fail_err(streams.err, &msg),
+    };
+    let home = match InstallationHome::resolve(&config.name, cli_env) {
+        Ok(h) => h,
+        Err(msg) => return fail_err(streams.err, &msg),
+    };
+    if let Err(msg) = home.ensure_created(&config.checkout_dir) {
+        return fail_err(streams.err, &msg);
+    }
+    if let Err(msg) = ensure_trail_initialized(&config, &home) {
+        return fail_err(streams.err, &msg);
+    }
+    match mode {
+        HostMode::Once => run_once(&config, &home, streams),
+        HostMode::Loop => run_loop(&config, &home, streams),
+    }
+}
+
+fn run_once<O: Write, E: Write>(
+    config: &HostConfig,
+    home: &InstallationHome,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    match execute_pass(config, home, streams.err) {
+        Ok(view_json) => {
+            writeln!(streams.out, "{view_json}")?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(msg) => fail_err(streams.err, &msg),
+    }
+}
+
+fn run_loop<O: Write, E: Write>(
+    config: &HostConfig,
+    home: &InstallationHome,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let clock = match mint_clock_power() {
+        Ok(c) => c,
+        Err(msg) => return fail_err(streams.err, &msg),
+    };
+    let interval = Duration::from_millis(config.poll_interval_ms);
+    loop {
+        if let Err(msg) = execute_pass(config, home, streams.err) {
+            return fail_err(streams.err, &msg);
+        }
+        clock.wait_interval(interval);
+    }
+}
+
+fn mint_clock_power() -> Result<ClockPower, String> {
+    let grant = GrantIssuer::new(vec![PowerKind::Clock])
+        .issue(PowerKind::Clock)
+        .map_err(|e| e.to_string())?;
+    ClockPower::from_grant(grant).map_err(|e| e.to_string())
+}
+
+fn ensure_trail_initialized(config: &HostConfig, home: &InstallationHome) -> Result<(), String> {
+    let data = home.data_files()?;
+    if data
+        .exists("trail.sqlite")
+        .map_err(|e| format!("TRAIL_ERROR: {e}"))?
+    {
+        return Ok(());
+    }
+    let db = data
+        .open_sqlite("trail.sqlite")
+        .map_err(|e| format!("TRAIL_ERROR: {e}"))?;
+    lock_for_write(&db)?;
+    let store = SqliteTrailStore::open_granted(db).map_err(|e| format!("TRAIL_ERROR: {e}"))?;
+    let plugins = plugin_host(&[])?;
+    let evaluators = RunEvaluators::new(default_evaluators(), Rc::clone(&plugins));
+    let mut engine = Engine::new(
+        config.spec.clone(),
+        store,
+        live_clock(None)?,
+        default_validators(),
+        (Box::new(evaluators), None),
+    )
+    .map_err(|e| engine_err(&e))?;
+    for input in &config.initial_cases {
+        let applied = apply_live_input(&mut engine, input, &plugins);
+        if let LiveOutcome::Refused(refused) = applied.outcome {
+            return Err(format!("{}: {}", refused.code, refused.reason));
+        }
+    }
+    engine
+        .store()
+        .handle()
+        .commit_write()
+        .map_err(|e| format!("TRAIL_ERROR: {e}"))
+}
+
+fn execute_pass(
+    config: &HostConfig,
+    home: &InstallationHome,
+    err: &mut impl Write,
+) -> Result<String, String> {
+    let trail = home.trail_path_str()?;
+    let seats = prepare_pass_state(&trail, config, err)?;
+    run_seat_nudge_pass(config, home, &seats)?;
+    let ended = close_ended_seats(&trail, err)?;
+    archive_ended_bb_threads(config, &ended)?;
+    let opened = open_trail(&trail, TrailMode::ReadOnly, &[])?;
+    let view = host_view_with_home(&opened.engine, Some(home))?;
+    drop(close_plugins(&opened.plugins, err));
+    Ok(view.to_string())
+}
+
+fn prepare_pass_state(
+    trail: &str,
+    config: &HostConfig,
+    err: &mut impl Write,
+) -> Result<Vec<ActiveSeatInfo>, String> {
+    let mut opened = open_trail(trail, TrailMode::ReadWrite, &[])?;
+    advance_live_clock(&mut opened)?;
+    observe_awaited_checks(&mut opened, config)?;
+    bind_unseated_debts(&mut opened, config)?;
+    let seats = collect_active_seat_info(&opened.engine);
+    opened.commit()?;
+    drop(close_plugins(&opened.plugins, err));
+    Ok(seats)
+}
+
+fn advance_live_clock(opened: &mut OpenedTrail) -> Result<(), String> {
+    let wall = mint_clock_power()?.now_utc_ms();
+    let current = opened.engine.clock_mut().now_utc_ms();
+    let next = TimestampMs::new(wall.as_i64().max(current.as_i64()));
+    opened.engine.clock_mut().set(next);
+    drop(opened.engine.advance_clock().map_err(|e| engine_err(&e))?);
+    Ok(())
+}
+
+fn observe_awaited_checks(opened: &mut OpenedTrail, config: &HostConfig) -> Result<(), String> {
+    let Some(cmd) = config.check_command.as_deref() else {
+        return Ok(());
+    };
+    let awaited = opened.engine.awaited_checks();
+    for item in awaited {
+        let args_val = data_map_to_value(item.args());
+        let Some(ok) =
+            observe_check_command(cmd, item.check().as_str(), &args_val, &config.checkout_dir)?
+        else {
+            continue;
+        };
+        let outcome = if ok {
+            CheckOutcome::Passed
+        } else {
+            CheckOutcome::Failed
+        };
+        drop(
+            opened
+                .engine
+                .observe_check(item.check(), item.args(), outcome, None)
+                .map_err(|e| engine_err(&e))?,
+        );
+    }
+    Ok(())
+}
+
+fn bind_unseated_debts(opened: &mut OpenedTrail, config: &HostConfig) -> Result<(), String> {
+    let unseated = uncovered_debts(&opened.engine);
+    if unseated.is_empty() {
+        return Ok(());
+    }
+    let mut existing = existing_seat_keys(&opened.engine);
+    let mut to_bind: Vec<(RoleName, SeatBinding, SeatLabels)> = Vec::new();
+    for debt in &unseated {
+        if is_manual_role(config, debt.role().as_str()) {
+            continue;
+        }
+        let binding = resolve_binding(&opened.engine, config, debt);
+        let labels = required_labels(debt);
+        let key = seat_dedup_key(debt.role(), &binding, &labels);
+        if existing.insert(key) {
+            to_bind.push((debt.role().clone(), binding, labels));
+        }
+    }
+    for (role, binding, labels) in to_bind {
+        drop(
+            opened
+                .engine
+                .bind_seat_with_labels(role, binding, labels)
+                .map_err(|e| engine_err(&e))?,
+        );
+    }
+    Ok(())
+}
+
+fn is_manual_role(config: &HostConfig, role: &str) -> bool {
+    config
+        .seating
+        .roles
+        .get(role)
+        .is_some_and(|r| r.mode == SeatingMode::Manual)
+}
+
+fn resolve_binding(engine: &TrailEngine, config: &HostConfig, debt: &OpenDebt) -> SeatBinding {
+    let configured = config
+        .seating
+        .roles
+        .get(debt.role().as_str())
+        .and_then(|r| r.binding);
+    match configured {
+        Some(BindingChoice::All) => SeatBinding::All,
+        Some(BindingChoice::Case) | None => SeatBinding::Case {
+            case_id: debt.case_id().clone(),
+        },
+        Some(BindingChoice::Scope) => scope_for_case(engine, debt.case_id())
+            .map_or(SeatBinding::All, |scope| SeatBinding::Scope { scope }),
+    }
+}
+
+fn scope_for_case(engine: &TrailEngine, case_id: &CaseId) -> Option<NonEmptyString> {
+    let mut current = Some(case_id.clone());
+    let mut seen = BTreeSet::new();
+    while let Some(cid) = current {
+        if !seen.insert(cid.clone()) {
+            return None;
+        }
+        let snap = engine.snapshot(&cid)?;
+        if let Some(scope) = snap.scope() {
+            return NonEmptyString::new(scope).ok();
+        }
+        current = snap.parent().cloned();
+    }
+    None
+}
+
+fn required_labels(debt: &OpenDebt) -> SeatLabels {
+    let mut labels = SeatLabels::new();
+    if let Some(req) = debt.seat_label()
+        && let Some(first) = req.values().first()
+    {
+        labels.insert(req.key().clone(), first.clone());
+    }
+    labels
+}
+
+fn existing_seat_keys(engine: &TrailEngine) -> BTreeSet<String> {
+    engine
+        .seats()
+        .values()
+        .filter(|s| s.as_active().is_some())
+        .map(|s| seat_dedup_key(s.role(), s.binding(), s.labels()))
+        .collect()
+}
+
+fn seat_dedup_key(role: &RoleName, binding: &SeatBinding, labels: &SeatLabels) -> String {
+    let bind = match binding {
+        SeatBinding::All => String::from("all"),
+        SeatBinding::Scope { scope } => format!("scope:{scope}"),
+        SeatBinding::Case { case_id } => format!("case:{case_id}"),
+    };
+    let lbls: Vec<String> = labels
+        .iter()
+        .map(|(k, v): (&LabelKey, &LabelValue)| format!("{k}={v}"))
+        .collect();
+    format!("{role}|{bind}|{}", lbls.join(","))
+}
+
+fn collect_active_seat_info(engine: &TrailEngine) -> Vec<ActiveSeatInfo> {
+    let mut out = Vec::new();
+    for (seat_id, record) in engine.seats() {
+        if record.as_active().is_none() {
+            continue;
+        }
+        let debts = engine.seat_debts(seat_id);
+        let messages = engine.seat_messages(seat_id);
+        let (work, debt_lines, unread_lines) = build_seat_work(seat_id.as_str(), &debts, &messages);
+        out.push(ActiveSeatInfo {
+            id: seat_id.as_str().to_owned(),
+            role: record.role().as_str().to_owned(),
+            work,
+            debt_lines,
+            unread_lines,
+        });
+    }
+    out
+}
+
+fn close_ended_seats(trail: &str, err: &mut impl Write) -> Result<Vec<ClosedSeat>, String> {
+    let mut opened = open_trail(trail, TrailMode::ReadWrite, &[])?;
+    let ended: Vec<SeatId> = ended_seat_ids(&opened.engine);
+    let mut closed = Vec::with_capacity(ended.len());
+    for sid in ended {
+        let role = opened
+            .engine
+            .seats()
+            .get(&sid)
+            .map_or_default(|r| r.role().as_str().to_owned());
+        drop(opened.engine.close_seat(&sid).map_err(|e| engine_err(&e))?);
+        closed.push((sid.as_str().to_owned(), role));
+    }
+    if !closed.is_empty() {
+        opened.commit()?;
+    }
+    drop(close_plugins(&opened.plugins, err));
+    Ok(closed)
+}

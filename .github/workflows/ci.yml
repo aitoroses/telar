@@ -49,3 +49,34 @@ jobs:
         with:
           key: ${{ matrix.recipe }}
       - run: just ${{ matrix.recipe }}
+
+  score:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: score
+      - run: cargo build --locked -p telar-cli
+      - name: Run the score team outside the checkout
+        run: |
+          team="$(mktemp -d)"
+          cp target/debug/telar "$team/telar"
+          cp -R examples/score/. "$team/"
+          cd "$team"
+          export PATH=""
+          test -s telar.lock
+          status=0
+          ./telar apply --trail apply.sqlite --spec score.spec.json inputs.json || status=1
+          ./telar scenario run --trail score.sqlite majority.scenario.json || status=1
+          if [ "$status" -eq 0 ]; then
+            ./telar scenario replay score.sqlite
+          else
+            exit "$status"
+          fi

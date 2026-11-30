@@ -1,3 +1,7 @@
+mod run;
+
+pub use self::run::{CommandOutput, CommandRequest};
+
 use core::fmt;
 use core::time::Duration;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -161,6 +165,20 @@ impl ProcessPower {
             });
         }
         spawn_verified(executable, args)
+    }
+
+    pub fn run_command(&self, req: &CommandRequest) -> Result<CommandOutput, ProcessError> {
+        if !self
+            .allowed_execs
+            .iter()
+            .any(|cmd| cmd.matches(req.executable(), req.args()))
+        {
+            return Err(ProcessError::CommandNotGranted {
+                executable: req.executable().to_owned(),
+                args: req.args().to_vec(),
+            });
+        }
+        run::run_verified(req)
     }
 }
 

@@ -1,5 +1,6 @@
 use super::grant_for_path;
 use super::js_transport::{JsFactory, JsTransport};
+use super::lock_schema::validate_lock_document;
 use oxc::allocator::Allocator;
 use oxc::ast::ast::{ImportDeclarationSpecifier, Statement};
 use oxc::parser::Parser;
@@ -120,6 +121,7 @@ fn lock_module(files: &FilesPower, source: &str, bytes: &[u8]) -> Result<Verifie
         }
         Err(err) => return Err(invalid_lock(err)),
     };
+    validate_lock_document(&lock).map_err(|err| format!("INVALID_LOCK: {LOCK}: {err}"))?;
     let LockFile {
         imports: [entry], ..
     } = serde_json::from_str(&lock).map_err(|err| format!("INVALID_LOCK: {LOCK}: {err}"))?;
