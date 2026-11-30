@@ -85,11 +85,17 @@ mod tests {
         "    const out = powers.process({ executable: params.executable, args: [], stdin: JSON.stringify({ check, args }) });\n",
         "    return { ok: out.stdout.trim() === \"on\", evidence: { refs: [{ kind: \"flag\", id: check }] } };\n",
         "  } });\n",
+        "const caught = (id: `${string}/observe/${string}/${number}`, after: () => { ok: boolean }) => defineObserver({ id, params, observe: ({ params }, powers) => {\n",
+        "  try { powers.process({ executable: params.executable, args: [], stdin: \"\" }); } catch { return after(); }\n",
+        "  return { ok: false };\n",
+        "} });\n",
+        "const caughtAnswer = caught(\"acme/observe/caught-answer/1\", () => ({ ok: true }));\n",
+        "const caughtThrow = caught(\"acme/observe/caught-throw/1\", () => { throw new Error(\"unrelated boom\"); });\n",
         "const healthy = check(\"health.ok\", { input: repoIn, observe: { observer: \"__OBSERVER__\", params: __PARAMS__ } });\n",
         "const data = fields({ repo: t.string({ nonEmpty: true }) });\n",
         "const work = protocol(\"work\", { data, states: [\"open\", \"done\"], start: \"open\", final: [\"done\"],\n",
         "  steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, empty), healthy({ repo: data.repo })] })] });\n",
-        "export const acme = defineInstallation({ name: \"acme\", observers: [flag], capabilities: [\"process\"],\n",
+        "export const acme = defineInstallation({ name: \"acme\", observers: [flag, caughtAnswer, caughtThrow], capabilities: [\"process\"],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({\n",
         "    name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: { \"__GRANTEE__\": { process: [{ executable: \"__FLAGS__\", args: [] }] } } },\n",
@@ -137,6 +143,38 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .starts_with("grantee \"acme\""),
+            "{view}"
+        );
+    }
+
+    #[test]
+    fn an_observer_that_catches_a_refusal_and_answers_closes_its_check() {
+        let w = World::new(
+            "js-observer-caught-answer",
+            "telar.std",
+            "acme/observe/caught-answer/1",
+            PARAMS,
+        );
+        let view = w.host_once();
+        assert_eq!(view["awaitedChecks"], serde_json::json!([]), "{view}");
+    }
+
+    #[test]
+    fn an_unrelated_error_after_a_refusal_keeps_its_own_code_and_message() {
+        let w = World::new(
+            "js-observer-caught-throw",
+            "telar.std",
+            "acme/observe/caught-throw/1",
+            PARAMS,
+        );
+        let view = w.host_once();
+        let error = &view["awaitedChecks"][0]["error"];
+        assert_ne!(error["code"], "GRANT_REFUSED", "{view}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("unrelated boom"),
             "{view}"
         );
     }
