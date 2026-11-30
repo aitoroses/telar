@@ -5,13 +5,39 @@ mod http_status;
 use crate::effects::{CommandExecutor, HttpExecutor};
 use core::fmt;
 use std::collections::BTreeMap;
+use telar_core::case::CheckOutcome;
 use telar_core::protocol::{CheckObserveDecl, DataMap, ExactJson};
+use telar_core::trail::CheckEvidence;
 use telar_core::world::NetworkScheme;
 use thiserror::Error;
 
 pub const GITHUB_CHECKS_OBSERVER: &str = "telar.std/observe/github-checks/1";
 pub const HTTP_STATUS_OBSERVER: &str = "telar.std/observe/http-status/1";
 pub const COMMAND_OBSERVER: &str = "telar.std/observe/command/1";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObserverAnswer {
+    pub ok: Option<bool>,
+    pub evidence: Option<CheckEvidence>,
+}
+
+impl ObserverAnswer {
+    #[must_use]
+    pub const fn pending() -> Self {
+        Self {
+            ok: None,
+            evidence: None,
+        }
+    }
+
+    #[must_use]
+    pub fn decided(outcome: CheckOutcome, evidence: CheckEvidence) -> Self {
+        Self {
+            ok: Some(outcome.is_ok()),
+            evidence: evidence.into_non_empty(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ObserverError {
@@ -159,7 +185,7 @@ pub fn run_observer(
     check_id: &str,
     check_args: &DataMap,
     ctx: &ObserverContext<'_>,
-) -> Result<Option<bool>, ObserverError> {
+) -> Result<ObserverAnswer, ObserverError> {
     let resolved = resolve_observe_params(&observe.params, check_args)?;
     match observe.observer.as_str() {
         GITHUB_CHECKS_OBSERVER => github_checks::observe(&resolved, check_args, ctx),

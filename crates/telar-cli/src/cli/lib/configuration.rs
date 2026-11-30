@@ -1,12 +1,12 @@
-use super::config::parse_seating;
 use super::config_imports::{ImportRef, exports_declare, exports_value, parse_imports};
 use super::installation::{
     CONFIG, LOCK, LoadedImport, candidate_lock, plugin_factory, plugin_factory_with_transport,
     prepare_module, read_module, verify_source,
 };
-use super::js_transport::JsTransport;
+use super::js_transport::{JsTransport, installation_capabilities};
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::{GitHubRelease, telar_cache};
+use super::runner_impl::validate_seating_with_installation;
 use super::sdk::{
     PathMapping, TYPES_DIR, add_sdk_types, is_sdk_module_key, is_sdk_specifier,
     materialize_sdk_types, sdk_js_modules,
@@ -278,7 +278,7 @@ fn admitted_config() -> Result<AdmittedConfig, ConfigFailure> {
     admit_configuration(&mut transport, &config)?;
     let raw_spec = installation_call(&mut transport, "install:spec", &config)?;
     let spec = admit_spec(&raw_spec)?;
-    check_seating(&config)?;
+    validate_seating_with_installation(&mut transport, &config).map_err(ConfigFailure::Refused)?;
     Ok(AdmittedConfig {
         name,
         config,
@@ -310,18 +310,6 @@ fn check_config() -> Result<CheckedInstallation, ConfigFailure> {
         name: admitted.name,
         spec: admitted.spec,
         scenario_count,
-    })
-}
-
-fn check_seating(config: &Value) -> Result<(), ConfigFailure> {
-    let exact = parse_exact_json(&config.to_string()).map_err(|err| err.to_string())?;
-    parse_seating(exact.get("seating")).map(drop).map_err(|message| {
-        let message = message.strip_prefix("INVALID_CONFIG: ").unwrap_or(&message);
-        ConfigFailure::Refused(cli_refusal(
-            "INVALID_SEATING",
-            message,
-            "Use runner \"bb\", \"claude\" or \"claude-code\" and binding \"all\", \"scope\" or \"case\".",
-        ))
     })
 }
 
@@ -611,7 +599,7 @@ pub(super) fn configured_plugins(
 ) -> Result<PluginSet, String> {
     let (namespace, factory) = plugin_factory(source, module)?;
     let mut plugins = PluginSet::empty();
-    plugins.insert_module(namespace, factory);
+    plugins.insert_module_with_capabilities(namespace, factory, installation_capabilities());
     Ok(plugins)
 }
 
@@ -622,7 +610,7 @@ fn configured_plugins_with_transport(
 ) -> Result<PluginSet, String> {
     let (namespace, factory) = plugin_factory_with_transport(source, module, transport)?;
     let mut plugins = PluginSet::empty();
-    plugins.insert_module(namespace, factory);
+    plugins.insert_module_with_capabilities(namespace, factory, installation_capabilities());
     Ok(plugins)
 }
 

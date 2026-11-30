@@ -13,9 +13,9 @@ export interface AdmissionProblem {
   readonly fix: string;
 }
 
-export interface InstallationConfigBase {
+export interface InstallationConfigBase<Runners extends readonly AnyRunner[] = readonly []> {
   readonly name: string;
-  readonly seating?: Seating;
+  readonly seating?: Seating<Runners> | undefined;
 }
 
 export interface TrailProof {
@@ -60,8 +60,9 @@ export class PluginCallError extends Error {
 
 export interface DefineInstallationInput<
   Name extends string = string,
-  InputConfig extends InstallationConfigBase = InstallationConfigBase,
-  OutputConfig extends InstallationConfigBase = InputConfig,
+  InputConfig extends InstallationConfigBase<Runners> = InstallationConfigBase,
+  OutputConfig extends InstallationConfigBase<Runners> = InputConfig,
+  Runners extends readonly AnyRunner[] = readonly [],
 > {
   readonly name: Name;
   readonly config?: (settings: InputConfig) => OutputConfig;
@@ -71,33 +72,50 @@ export interface DefineInstallationInput<
   readonly admit?: (config: OutputConfig) => readonly AdmissionProblem[];
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
   readonly queries?: readonly Query[];
-  readonly runners?: readonly AnyRunner[];
-  readonly seating?: Seating;
+  readonly runners?: Runners;
+  readonly seating?: Seating<Runners>;
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
   readonly wraps?: readonly string[];
 }
 
-export type ConfiguredInstallation<OutputConfig extends InstallationConfigBase> = OutputConfig & {
+export type ConfiguredInstallation<
+  OutputConfig extends InstallationConfigBase<Runners>,
+  Runners extends readonly AnyRunner[] = readonly [],
+> = OutputConfig & {
   readonly spec: TelarSpecV1;
 };
 
 export interface DefinedInstallation<
   Name extends string = string,
-  InputConfig extends InstallationConfigBase = InstallationConfigBase,
-  OutputConfig extends InstallationConfigBase = InputConfig,
+  InputConfig extends InstallationConfigBase<Runners> = InstallationConfigBase,
+  OutputConfig extends InstallationConfigBase<Runners> = InputConfig,
+  Runners extends readonly AnyRunner[] = readonly [],
 > {
   readonly name: Name;
+  readonly runners: Runners;
   readonly declare: DeclareFrame<Name>;
-  readonly config: (settings: InputConfig) => ConfiguredInstallation<OutputConfig>;
+  readonly config: (settings: InputConfig) => ConfiguredInstallation<OutputConfig, Runners>;
   readonly call: (frame: unknown) => InstallationCallReply;
 }
+
+export type SeatingFor<I> =
+  I extends DefinedInstallation<string, never, never, infer Runners>
+    ? Seating<Runners>
+    : I extends { readonly runners: infer Runners extends readonly AnyRunner[] }
+      ? Seating<Runners>
+      : never;
 
 function isRec(value: unknown): value is Rec {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isConfigBase(value: unknown): value is InstallationConfigBase {
+interface RuntimeConfigBase {
+  readonly name: string;
+  readonly seating?: Seating<readonly AnyRunner[]> | undefined;
+}
+
+function isConfigBase(value: unknown): value is RuntimeConfigBase {
   return isRec(value) && typeof value["name"] === "string";
 }
 
@@ -119,8 +137,8 @@ function errorReply(id: string, code: string, message: string): InstallationCall
   return { type: "error", id, code, message: clean.length > 0 ? clean : code };
 }
 
-function readConfigArg(args: unknown, input: RuntimeInstallInput): InstallationConfigBase {
-  const raw: InstallationConfigBase =
+function readConfigArg(args: unknown, input: RuntimeInstallInput): RuntimeConfigBase {
+  const raw: RuntimeConfigBase =
     isRec(args) && isConfigBase(args["config"]) ? args["config"] : { name: input.name };
   if (input.config !== undefined && existingCompiledSpec(raw) === undefined) {
     return input.config(raw);
@@ -130,15 +148,15 @@ function readConfigArg(args: unknown, input: RuntimeInstallInput): InstallationC
 
 interface RuntimeInstallInput {
   readonly name: string;
-  config?(settings: InstallationConfigBase): InstallationConfigBase;
-  spec(config: InstallationConfigBase): Installation | TelarSpecV1;
-  pack?(config: InstallationConfigBase, spec: TelarSpecV1): readonly unknown[];
-  test?(config: InstallationConfigBase, spec: TelarSpecV1): readonly InstallationTest[];
-  admit?(config: InstallationConfigBase): readonly AdmissionProblem[];
+  config?(settings: RuntimeConfigBase): RuntimeConfigBase;
+  spec(config: RuntimeConfigBase): Installation | TelarSpecV1;
+  pack?(config: RuntimeConfigBase, spec: TelarSpecV1): readonly unknown[];
+  test?(config: RuntimeConfigBase, spec: TelarSpecV1): readonly InstallationTest[];
+  admit?(config: RuntimeConfigBase): readonly AdmissionProblem[];
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
   readonly queries?: readonly Query[];
   readonly runners?: readonly AnyRunner[];
-  readonly seating?: Seating;
+  readonly seating?: Seating<readonly AnyRunner[]>;
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
   readonly wraps?: readonly string[];
@@ -217,25 +235,40 @@ function callRunnerPoint(
 
 export function defineInstallation<
   const Name extends string,
-  InputConfig extends InstallationConfigBase,
-  OutputConfig extends InstallationConfigBase = InputConfig,
+  InputConfig extends InstallationConfigBase<Runners>,
+  OutputConfig extends InstallationConfigBase<Runners> = InputConfig,
+  const Runners extends readonly AnyRunner[] = readonly [],
 >(
-  input: DefineInstallationInput<Name, InputConfig, OutputConfig> & {
+  input: DefineInstallationInput<Name, InputConfig, OutputConfig, Runners> & {
     readonly config: (settings: InputConfig) => OutputConfig;
   },
-): DefinedInstallation<Name, InputConfig, OutputConfig>;
-export function defineInstallation<const Name extends string>(
+): DefinedInstallation<Name, InputConfig, OutputConfig, Runners>;
+export function defineInstallation<
+  const Name extends string,
+  const Runners extends readonly AnyRunner[] = readonly [],
+>(
   input: Omit<
-    DefineInstallationInput<Name, InstallationConfigBase, InstallationConfigBase>,
+    DefineInstallationInput<
+      Name,
+      InstallationConfigBase<Runners>,
+      InstallationConfigBase<Runners>,
+      Runners
+    >,
     "config"
   >,
-): DefinedInstallation<Name, InstallationConfigBase, InstallationConfigBase>;
+): DefinedInstallation<
+  Name,
+  InstallationConfigBase<Runners>,
+  InstallationConfigBase<Runners>,
+  Runners
+>;
 export function defineInstallation(
   input: RuntimeInstallInput,
-): DefinedInstallation<string, InstallationConfigBase, InstallationConfigBase> {
+): DefinedInstallation<string, RuntimeConfigBase, RuntimeConfigBase, readonly AnyRunner[]> {
   const fills = input.fills ?? {};
   const queries = queryTable(input.queries ?? []);
-  const runners = runnerTable(input.name, input.runners ?? [], fills);
+  const runnerList = Object.freeze([...(input.runners ?? [])]);
+  const runners = runnerTable(input.name, runnerList, fills);
   const fillKeys = [...Object.keys(fills), ...(runners.size > 0 ? RUNNER_FILL_POINTS : [])];
   const declare: DeclareFrame = Object.freeze({
     type: "declare",
@@ -247,15 +280,15 @@ export function defineInstallation(
     wraps: Object.freeze([...(input.wraps ?? [])]),
   });
 
-  const resolveCompiledSpec = (cfg: InstallationConfigBase): TelarSpecV1 => {
+  const resolveCompiledSpec = (cfg: RuntimeConfigBase): TelarSpecV1 => {
     const existing = existingCompiledSpec(cfg);
     if (existing !== undefined) return existing;
     return compileSpecValue(input.spec(cfg));
   };
 
   const config = (
-    settings: InstallationConfigBase,
-  ): ConfiguredInstallation<InstallationConfigBase> => {
+    settings: RuntimeConfigBase,
+  ): ConfiguredInstallation<RuntimeConfigBase, readonly AnyRunner[]> => {
     const normalized = input.config !== undefined ? input.config(settings) : settings;
     const compiled = resolveCompiledSpec(normalized);
     const seating = mergeSeating(input.seating, normalized.seating);
@@ -344,6 +377,7 @@ export function defineInstallation(
 
   return Object.freeze({
     name: input.name,
+    runners: runnerList,
     declare,
     config,
     call,

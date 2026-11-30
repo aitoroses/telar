@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use telar_core::protocol::{ExactJson, InstallationSpec, parse_exact_json};
 use telar_scenario::loader::{LiveInput, ScenarioInput};
-use telar_std::host::{BbProjection, ClaudeCodeRunner, SeatRunnerKind};
+use telar_std::host::{BbProjection, CLAUDE_CODE_RUNNER_ID};
 
 const DEFAULT_POLL_MS: u64 = 5_000;
 
@@ -27,27 +27,45 @@ pub(super) enum SeatingMode {
 pub(super) struct RoleSeatingConfig {
     pub binding: Option<BindingChoice>,
     pub mode: SeatingMode,
+    pub runner: Option<String>,
+    pub options: BTreeMap<String, ExactJson>,
     pub thread_id: Option<String>,
-    pub runner: Option<SeatRunnerKind>,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
-    pub options: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SeatingConfig {
-    pub runner: SeatRunnerKind,
+    pub runner: String,
+    pub options: BTreeMap<String, ExactJson>,
     pub bb_bin: String,
-    pub claude_bin: String,
     pub project: Option<String>,
     pub parent_thread: Option<String>,
     pub environment: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
-    pub options: Vec<String>,
     pub roles: BTreeMap<String, RoleSeatingConfig>,
+}
+
+impl SeatingConfig {
+    pub(super) fn effective_runner(&self, role: &str) -> &str {
+        self.roles
+            .get(role)
+            .and_then(|r| r.runner.as_deref())
+            .unwrap_or(self.runner.as_str())
+    }
+
+    pub(super) fn effective_options(&self, role: &str) -> BTreeMap<String, ExactJson> {
+        let mut merged = self.options.clone();
+        if let Some(rc) = self.roles.get(role) {
+            for (k, v) in &rc.options {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        merged
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -126,29 +144,26 @@ fn parse_initial_cases(raw: Option<&ExactJson>) -> Result<Vec<LiveInput>, String
 
 pub(super) fn parse_seating(raw: Option<&ExactJson>) -> Result<SeatingConfig, String> {
     let mut cfg = SeatingConfig {
-        runner: SeatRunnerKind::Bb,
+        runner: CLAUDE_CODE_RUNNER_ID.to_owned(),
+        options: BTreeMap::new(),
         bb_bin: BbProjection::DEFAULT_BIN.to_owned(),
-        claude_bin: ClaudeCodeRunner::DEFAULT_BIN.to_owned(),
         project: None,
         parent_thread: None,
         environment: None,
         provider: None,
         model: None,
         effort: None,
-        options: Vec::new(),
         roles: BTreeMap::new(),
     };
     let Some(val) = raw else {
         return Ok(cfg);
     };
     if let Some(runner) = opt_str(val, "runner") {
-        cfg.runner = parse_runner_kind("seating.runner", &runner)?;
+        cfg.runner = runner;
     }
+    cfg.options = parse_options_map("seating.options", val.get("options"))?;
     if let Some(bin) = opt_str(val, "bbBin") {
         cfg.bb_bin = bin;
-    }
-    if let Some(bin) = opt_str(val, "claudeBin") {
-        cfg.claude_bin = bin;
     }
     cfg.project = opt_str(val, "project");
     cfg.parent_thread = opt_str(val, "parentThread");
@@ -156,7 +171,6 @@ pub(super) fn parse_seating(raw: Option<&ExactJson>) -> Result<SeatingConfig, St
     cfg.provider = opt_str(val, "provider");
     cfg.model = opt_str(val, "model");
     cfg.effort = opt_str(val, "effort");
-    cfg.options = opt_str_list(val.get("options"))?;
     if let Some(roles_obj) = val.get("roles").and_then(ExactJson::as_object) {
         for (role, entry) in roles_obj {
             cfg.roles
@@ -182,9 +196,7 @@ fn parse_role_seating(role: &str, val: &ExactJson) -> Result<RoleSeatingConfig, 
         .get("manual")
         .and_then(ExactJson::as_bool)
         .unwrap_or(false);
-    let runner = opt_str(val, "runner")
-        .map(|s| parse_runner_kind(&format!("seating.roles.{role}.runner"), &s))
-        .transpose()?;
+    let options = parse_options_map(&format!("seating.roles.{role}.options"), val.get("options"))?;
     Ok(RoleSeatingConfig {
         binding,
         mode: if manual {
@@ -192,21 +204,28 @@ fn parse_role_seating(role: &str, val: &ExactJson) -> Result<RoleSeatingConfig, 
         } else {
             SeatingMode::Auto
         },
+        runner: opt_str(val, "runner"),
+        options,
         thread_id: opt_str(val, "threadId"),
-        runner,
         provider: opt_str(val, "provider"),
         model: opt_str(val, "model"),
         effort: opt_str(val, "effort"),
-        options: opt_str_list(val.get("options"))?,
     })
 }
 
-fn parse_runner_kind(path: &str, raw: &str) -> Result<SeatRunnerKind, String> {
-    match raw {
-        "bb" => Ok(SeatRunnerKind::Bb),
-        "claude" | "claude-code" => Ok(SeatRunnerKind::ClaudeCode),
-        other => Err(format!("INVALID_CONFIG: {path}: unknown runner {other:?}")),
+fn parse_options_map(
+    path: &str,
+    raw: Option<&ExactJson>,
+) -> Result<BTreeMap<String, ExactJson>, String> {
+    let Some(val) = raw else {
+        return Ok(BTreeMap::new());
+    };
+    if matches!(val, ExactJson::Null) {
+        return Ok(BTreeMap::new());
     }
+    val.as_object()
+        .cloned()
+        .ok_or_else(|| format!("INVALID_CONFIG: {path}: options must be an object"))
 }
 
 fn parse_check_command(raw: Option<&ExactJson>) -> Result<Option<Vec<String>>, String> {

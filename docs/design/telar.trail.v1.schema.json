@@ -250,6 +250,31 @@
         "args": {"$ref": "#/$defs/data"},
         "ok": {"type": "boolean"},
         "hint": {"type": "string"},
+        "evidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "refs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind"],
+                "properties": {
+                  "kind": {"$ref": "#/$defs/text"},
+                  "id": {"$ref": "#/$defs/text"},
+                  "url": {"$ref": "#/$defs/text"}
+                }
+              }
+            },
+            "status": {"type": "integer", "minimum": 100, "maximum": 599},
+            "durationMs": {"type": "integer", "minimum": 0},
+            "readings": {
+              "type": "object",
+              "additionalProperties": {"type": "number"}
+            }
+          }
+        },
         "method": {
           "description": "Present when an evaluator computed the check. Absent means the host observed it.",
           "type": "object", "additionalProperties": false,

@@ -110,12 +110,12 @@ fn observe_one(
     if observed_failed.contains(&key) {
         return Ok(Vec::new());
     }
-    let observed =
+    let answer =
         run_observer(&observe, item.check().as_str(), item.args(), ctx).map_err(|err| {
             let path = format!("world.network.{}", item.check());
             ScenarioFailure::new(idx, path, format!("{}: {err}", err.code()))
         })?;
-    let Some(ok) = observed else {
+    let Some(ok) = answer.ok else {
         return Ok(Vec::new());
     };
     if !ok {
@@ -127,7 +127,7 @@ fn observe_one(
         CheckOutcome::Failed
     };
     engine
-        .observe_check(item.check(), item.args(), outcome, None)
+        .observe_check_with_evidence(item.check(), item.args(), outcome, answer.evidence.as_ref())
         .map_err(|err| {
             let path = format!("world.network.{}", item.check());
             ScenarioFailure::new(idx, path, err.to_string())

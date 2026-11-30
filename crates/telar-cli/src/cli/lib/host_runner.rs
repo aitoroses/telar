@@ -1,6 +1,6 @@
-use super::config::{HostConfig, RoleSeatingConfig};
+use super::config::HostConfig;
 use super::home::InstallationHome;
-use super::refusal::{cli_refusal, render_refusal};
+use super::runner_impl::RunnerRegistry;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::env;
@@ -8,11 +8,11 @@ use std::path::Path;
 use telar_core::case::{DebtSubject, OpenDebt, SeatDelivery, SeatMessage};
 use telar_core::protocol::{ExactJson, parse_exact_json};
 use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
-use telar_powers::process::{CommandOutput, CommandRequest, ProcessError, ProcessPower};
+use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_std::host::{
-    BbProjection, BbSpawnSpec, ClaudeCodeRunner, ClaudeTurnResult, ClaudeTurnSpec, LocalSeatState,
-    NudgePhase, PassOutcome, SeatAddress, SeatCli, SeatRunnerKind, SeatWork, TELAR_SEAT_ENV,
-    TellKind, ThreadSnapshot, ToldRecord, decide_pass, nudge_prompt, start_prompt,
+    NudgePhase, PassOutcome, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
+    SeatRunnerState, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord, decide_pass,
+    nudge_prompt, start_prompt,
 };
 
 #[derive(Debug, Clone)]
@@ -24,92 +24,51 @@ pub(super) struct ActiveSeatInfo {
     pub unread_lines: Vec<String>,
 }
 
-enum ExecError {
-    Setup(String),
-    Process(ProcessError),
+pub(super) struct WakeRequest<'a> {
+    pub seat: SeatRef,
+    pub prompt: String,
+    pub runner_ref: Option<&'a str>,
+    pub options: &'a BTreeMap<String, ExactJson>,
+    pub turn_seq: u64,
 }
 
-fn exec_granted_command(
-    executable: &str,
-    args: &[String],
-    env: Vec<(String, String)>,
-    cwd: Option<&Path>,
-    stdin: Option<&str>,
-) -> Result<CommandOutput, ExecError> {
-    let allowed = AllowedCommand::new(executable, args.to_vec()).map_err(|e| {
-        ExecError::Setup(format!("RUNNER_ERROR: invalid command {executable:?}: {e}"))
-    })?;
-    let kind = PowerKind::Process {
-        allowed_execs: vec![allowed],
-    };
-    let grant = GrantIssuer::new(vec![kind.clone()])
-        .issue(kind)
-        .map_err(|e| ExecError::Setup(e.to_string()))?;
-    let power = ProcessPower::from_grant(grant).map_err(|e| ExecError::Setup(e.to_string()))?;
-    let mut req = CommandRequest::new(executable, args.to_vec()).with_env(env);
-    if let Some(dir) = cwd {
-        req = req.with_cwd(dir.to_path_buf());
-    }
-    if let Some(input) = stdin {
-        req = req.with_stdin(input);
-    }
-    power.run_command(&req).map_err(ExecError::Process)
+pub(super) struct PollRequest<'a> {
+    pub runner_ref: &'a str,
+    pub options: &'a BTreeMap<String, ExactJson>,
+}
+
+pub(super) struct EndRequest<'a> {
+    pub runner_ref: &'a str,
+    pub options: &'a BTreeMap<String, ExactJson>,
+}
+
+pub(super) trait SeatRunner {
+    fn wake(&self, req: &WakeRequest<'_>) -> Result<RunnerReport, String>;
+    fn poll(&self, req: &PollRequest<'_>) -> Result<RunnerReport, String>;
+    fn end(&self, req: &EndRequest<'_>) -> Result<(), String>;
 }
 
 fn run_granted_command(
     executable: &str,
     args: &[String],
-    env: Vec<(String, String)>,
-    cwd: Option<&Path>,
-    stdin: Option<&str>,
+    cwd: &Path,
+    stdin: &str,
 ) -> Result<CommandOutput, String> {
-    exec_granted_command(executable, args, env, cwd, stdin).map_err(|err| match err {
-        ExecError::Setup(msg) => msg,
-        ExecError::Process(e) => format!("RUNNER_ERROR: {e}"),
-    })
-}
-
-fn run_runner_command(
-    config: &HostConfig,
-    runner: SeatRunnerKind,
-    args: &[String],
-    env: Vec<(String, String)>,
-    stdin: Option<&str>,
-) -> Result<CommandOutput, String> {
-    let executable = match runner {
-        SeatRunnerKind::Bb => config.seating.bb_bin.as_str(),
-        SeatRunnerKind::ClaudeCode => config.seating.claude_bin.as_str(),
+    let allowed = AllowedCommand::new(executable, args.to_vec())
+        .map_err(|e| format!("CHECK_ERROR: invalid command {executable:?}: {e}"))?;
+    let kind = PowerKind::Process {
+        allowed_execs: vec![allowed],
     };
-    exec_granted_command(executable, args, env, Some(&config.checkout_dir), stdin).map_err(|err| {
-        match err {
-            ExecError::Setup(msg) => msg,
-            ExecError::Process(e) => format_runner_process_error(runner, e),
-        }
-    })
-}
-
-fn format_runner_process_error(runner: SeatRunnerKind, err: ProcessError) -> String {
-    match err {
-        ProcessError::NotFound { executable } => missing_runner_refusal(runner, &executable),
-        ProcessError::CommandNotGranted { .. }
-        | ProcessError::InvalidLine { .. }
-        | ProcessError::Spawn { .. }
-        | ProcessError::TimedOut { .. }
-        | ProcessError::Crashed { .. }
-        | ProcessError::Io { .. } => format!("RUNNER_ERROR: {err}"),
-    }
-}
-
-fn missing_runner_refusal(runner: SeatRunnerKind, executable: &str) -> String {
-    let (name, bin_key, other) = match runner {
-        SeatRunnerKind::Bb => ("bb", "seating.bbBin", "claude"),
-        SeatRunnerKind::ClaudeCode => ("claude", "seating.claudeBin", "bb"),
-    };
-    let message = format!("{name} runner {executable:?} was not found");
-    let fix = format!(
-        "Install {name} on PATH, set {bin_key} in telar.config.ts, or configure seating.runner: {other:?} (or manual: true on each role)."
-    );
-    render_refusal(&cli_refusal("RUNNER_NOT_FOUND", message, fix))
+    let grant = GrantIssuer::new(vec![kind.clone()])
+        .issue(kind)
+        .map_err(|e| format!("CHECK_ERROR: {e}"))?;
+    let power = ProcessPower::from_grant(grant).map_err(|e| format!("CHECK_ERROR: {e}"))?;
+    let req = CommandRequest::new(executable, args.to_vec())
+        .with_cwd(cwd.to_path_buf())
+        .with_stdin(stdin);
+    power
+        .run_command(&req)
+        .map_err(|e| format!("CHECK_ERROR: {e}"))
 }
 
 pub(super) fn observe_check_command(
@@ -122,7 +81,7 @@ pub(super) fn observe_check_command(
         return Ok(None);
     };
     let payload = json!({"check": check, "args": args}).to_string();
-    let out = run_granted_command(exe, rest, Vec::new(), Some(cwd), Some(&payload))?;
+    let out = run_granted_command(exe, rest, cwd, &payload)?;
     if out.exit_code() != 0 {
         return Err(format!(
             "CHECK_ERROR: {check} observer exited {}: {}",
@@ -150,109 +109,236 @@ pub(super) fn run_seat_nudge_pass(
     home: &InstallationHome,
     seats: &[ActiveSeatInfo],
 ) -> Result<(), String> {
-    let needs_bb = seats
-        .iter()
-        .any(|s| runner_for_role(config, &s.role) == SeatRunnerKind::Bb);
-    let bb_threads = if needs_bb {
-        list_bb_threads(config)?
-    } else {
-        Vec::new()
-    };
+    let registry = RunnerRegistry::new(config, home);
     for seat in seats {
-        match runner_for_role(config, &seat.role) {
-            SeatRunnerKind::Bb => pass_bb_seat(config, home, seat, &bb_threads)?,
-            SeatRunnerKind::ClaudeCode => pass_claude_seat(config, home, seat)?,
-        }
+        pass_seat(config, home, &registry, seat)?;
     }
     Ok(())
 }
 
-pub(super) fn archive_ended_bb_threads(
-    config: &HostConfig,
-    ended: &[(String, String)],
-) -> Result<(), String> {
-    let bb_ended: Vec<&(String, String)> = ended
-        .iter()
-        .filter(|(_, role)| runner_for_role(config, role) == SeatRunnerKind::Bb)
-        .collect();
-    if bb_ended.is_empty() {
-        return Ok(());
-    }
-    let threads = list_bb_threads(config)?;
-    for (seat_id, role) in bb_ended {
-        if role_cfg(config, role)
-            .and_then(|r| r.thread_id.as_ref())
-            .is_some()
-        {
-            continue;
-        }
-        let prefix = BbProjection::thread_prefix(&config.name, seat_id);
-        if let Some(thread) = threads.iter().find(|t| t.title.starts_with(&prefix)) {
-            let args = BbProjection::archive_args(&thread.id);
-            let out = run_runner_command(config, SeatRunnerKind::Bb, &args, Vec::new(), None)?;
-            if out.exit_code() != 0 {
-                return Err(format!(
-                    "RUNNER_ERROR: bb thread archive {} failed: {}",
-                    thread.id,
-                    out.stderr().trim()
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn list_bb_threads(config: &HostConfig) -> Result<Vec<ThreadSnapshot>, String> {
-    let args = BbProjection::list_args(config.seating.parent_thread.as_deref());
-    let out = run_runner_command(config, SeatRunnerKind::Bb, &args, Vec::new(), None)?;
-    if out.exit_code() != 0 {
-        return Err(format!(
-            "RUNNER_ERROR: bb thread list failed: {}",
-            out.stderr().trim()
-        ));
-    }
-    BbProjection::parse_thread_list(out.stdout()).map_err(|e| format!("RUNNER_ERROR: {e}"))
-}
-
-fn pass_bb_seat(
+pub(super) fn end_closed_seats(
     config: &HostConfig,
     home: &InstallationHome,
-    seat: &ActiveSeatInfo,
-    threads: &[ThreadSnapshot],
+    ended: &[(String, String)],
 ) -> Result<(), String> {
-    let thread = find_bb_thread(config, seat, threads);
-    let Some(snapshot) = thread else {
-        return spawn_bb_seat(config, home, seat);
+    if ended.is_empty() {
+        return Ok(());
+    }
+    let registry = RunnerRegistry::new(config, home);
+    for (seat_id, role) in ended {
+        let mut state = read_seat_state(home, seat_id)?;
+        let Some(ref_id) = state.runner_ref.clone() else {
+            continue;
+        };
+        let runner_id = config.seating.effective_runner(role);
+        let options = config.seating.effective_options(role);
+        registry.end(
+            runner_id,
+            &EndRequest {
+                runner_ref: &ref_id,
+                options: &options,
+            },
+        )?;
+        state.mark_ended();
+        write_seat_state(home, seat_id, &state)?;
+    }
+    Ok(())
+}
+
+struct SeatPassCtx<'a> {
+    config: &'a HostConfig,
+    home: &'a InstallationHome,
+    registry: &'a RunnerRegistry<'a>,
+    seat: &'a ActiveSeatInfo,
+    runner_id: &'a str,
+    options: &'a BTreeMap<String, ExactJson>,
+}
+
+fn pass_seat(
+    config: &HostConfig,
+    home: &InstallationHome,
+    registry: &RunnerRegistry<'_>,
+    seat: &ActiveSeatInfo,
+) -> Result<(), String> {
+    let runner_id = config.seating.effective_runner(&seat.role);
+    let options = config.seating.effective_options(&seat.role);
+    let ctx = SeatPassCtx {
+        config,
+        home,
+        registry,
+        seat,
+        runner_id,
+        options: &options,
+    };
+    let mut state = read_seat_state(home, &seat.id)?;
+    let Some(ref_id) = state.runner_ref.clone() else {
+        return wake_initial_seat(&ctx, &mut state);
+    };
+    let polled = registry.poll(
+        runner_id,
+        &PollRequest {
+            runner_ref: &ref_id,
+            options: &options,
+        },
+    )?;
+    if state.apply_poll(&polled) {
+        registry.end(
+            runner_id,
+            &EndRequest {
+                runner_ref: &ref_id,
+                options: &options,
+            },
+        )?;
+        state.mark_ended();
+        return write_seat_state(home, &seat.id, &state);
+    }
+    write_seat_state(home, &seat.id, &state)?;
+    let snapshot = ThreadSnapshot {
+        id: ref_id.clone(),
+        title: format!("telar {} {} · {}", config.name, seat.id, seat.role),
+        status: match state.last_state {
+            RunnerState::Working => ThreadStatus::Busy,
+            RunnerState::Idle | RunnerState::Ended => ThreadStatus::Idle,
+        },
+        turn_marker: polled.work.last().map_or_else(
+            || format!("turn:{}", state.completed_turns),
+            |w| w.id.clone(),
+        ),
     };
     let prev = home.read_told(&seat.id)?;
-    let outcome =
-        decide_pass(prev.as_ref(), &seat.work, snapshot).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    let outcome = decide_pass(prev.as_ref(), &seat.work, &snapshot)
+        .map_err(|e| format!("HOST_ERROR: {e}"))?;
+    apply_pass_outcome(&ctx, &ref_id, &mut state, outcome)
+}
+
+fn apply_pass_outcome(
+    ctx: &SeatPassCtx<'_>,
+    ref_id: &str,
+    state: &mut SeatRunnerState,
+    outcome: PassOutcome,
+) -> Result<(), String> {
     match outcome {
         PassOutcome::SkipBusy | PassOutcome::NoOp => Ok(()),
         PassOutcome::RecordOnly { record } | PassOutcome::MarkStuck { record } => {
-            home.write_told(&record)
+            ctx.home.write_told(&record)
         }
         PassOutcome::Tell {
             kind,
             digest,
-            record,
+            mut record,
         } => {
-            tell_bb_seat(config, seat, &snapshot.id, kind, &digest)?;
-            home.write_told(&record)
+            let prompt = build_followup_prompt(ctx.config, ctx.seat, kind, &digest)?;
+            let req = WakeRequest {
+                seat: SeatRef {
+                    installation: ctx.config.name.clone(),
+                    seat: ctx.seat.id.clone(),
+                    role: ctx.seat.role.clone(),
+                },
+                prompt,
+                runner_ref: Some(ref_id),
+                options: ctx.options,
+                turn_seq: state.completed_turns,
+            };
+            let report = ctx.registry.wake(ctx.runner_id, &req)?;
+            record.thread.clone_from(&report.runner_ref);
+            state.apply_wake(&report);
+            write_seat_state(ctx.home, &ctx.seat.id, state)?;
+            ctx.home.write_told(&record)
         }
     }
 }
 
-fn find_bb_thread<'a>(
+fn wake_initial_seat(ctx: &SeatPassCtx<'_>, state: &mut SeatRunnerState) -> Result<(), String> {
+    if !ctx.seat.work.has_work() {
+        return Ok(());
+    }
+    let digest = ctx
+        .seat
+        .work
+        .digest()
+        .map_err(|e| format!("HOST_ERROR: {e}"))?;
+    let prev = ctx.home.read_told(&ctx.seat.id)?;
+    if prev
+        .as_ref()
+        .is_some_and(|p| p.phase == NudgePhase::Stuck && p.digest == digest)
+    {
+        return Ok(());
+    }
+    let prompt = build_initial_prompt(ctx.config, ctx.seat, &digest)?;
+    let turn_before = state.completed_turns;
+    let req = WakeRequest {
+        seat: SeatRef {
+            installation: ctx.config.name.clone(),
+            seat: ctx.seat.id.clone(),
+            role: ctx.seat.role.clone(),
+        },
+        prompt,
+        runner_ref: None,
+        options: ctx.options,
+        turn_seq: turn_before,
+    };
+    let report = ctx.registry.wake(ctx.runner_id, &req)?;
+    let ref_id = report.runner_ref.clone();
+    state.apply_wake(&report);
+    write_seat_state(ctx.home, &ctx.seat.id, state)?;
+    ctx.home.write_told(&ToldRecord {
+        seat: ctx.seat.id.clone(),
+        thread: ref_id,
+        digest,
+        told_turn: format!("turn:{turn_before}"),
+        phase: NudgePhase::WokenOnce,
+    })
+}
+
+fn build_initial_prompt(
     config: &HostConfig,
     seat: &ActiveSeatInfo,
-    threads: &'a [ThreadSnapshot],
-) -> Option<&'a ThreadSnapshot> {
-    if let Some(fixed_id) = role_cfg(config, &seat.role).and_then(|r| r.thread_id.as_deref()) {
-        return threads.iter().find(|t| t.id == fixed_id);
-    }
-    let prefix = BbProjection::thread_prefix(&config.name, &seat.id);
-    threads.iter().find(|t| t.title.starts_with(&prefix))
+    digest: &str,
+) -> Result<String, String> {
+    let addr = SeatAddress {
+        installation: config.name.clone(),
+        seat: seat.id.clone(),
+    };
+    let telar_bin = current_telar_bin()?;
+    let cli = SeatCli {
+        addr: &addr,
+        telar_bin: &telar_bin,
+    };
+    Ok(format!(
+        "{}\n\n{}",
+        start_prompt(cli),
+        nudge_prompt(
+            cli,
+            TellKind::Work,
+            digest,
+            &seat.debt_lines,
+            &seat.unread_lines
+        )
+    ))
+}
+
+fn build_followup_prompt(
+    config: &HostConfig,
+    seat: &ActiveSeatInfo,
+    kind: TellKind,
+    digest: &str,
+) -> Result<String, String> {
+    let addr = SeatAddress {
+        installation: config.name.clone(),
+        seat: seat.id.clone(),
+    };
+    let telar_bin = current_telar_bin()?;
+    let cli = SeatCli {
+        addr: &addr,
+        telar_bin: &telar_bin,
+    };
+    Ok(nudge_prompt(
+        cli,
+        kind,
+        digest,
+        &seat.debt_lines,
+        &seat.unread_lines,
+    ))
 }
 
 fn current_telar_bin() -> Result<String, String> {
@@ -263,226 +349,14 @@ fn current_telar_bin() -> Result<String, String> {
         .ok_or_else(|| String::from("HOST_ERROR: non-UTF-8 current telar binary path"))
 }
 
-fn write_start_prompt(
-    home: &InstallationHome,
-    seat: &ActiveSeatInfo,
-    cli: SeatCli<'_>,
-) -> Result<String, String> {
-    let state_files = home.state_files()?;
-    let rel_prompt = format!("seats/{}/start.md", seat.id);
-    state_files
-        .write_string(&rel_prompt, &format!("{}\n", start_prompt(cli)))
-        .map_err(|e| format!("STATE_ERROR: {e}"))?;
-    home.state_dir
-        .join(&rel_prompt)
-        .to_str()
-        .ok_or_else(|| String::from("non-UTF-8 prompt path"))
-        .map(ToOwned::to_owned)
-}
-
-fn spawn_bb_seat(
-    config: &HostConfig,
-    home: &InstallationHome,
-    seat: &ActiveSeatInfo,
-) -> Result<(), String> {
-    if !seat.work.has_work() {
-        return Ok(());
-    }
-    let addr = SeatAddress {
-        installation: config.name.clone(),
-        seat: seat.id.clone(),
-    };
-    let telar_bin = current_telar_bin()?;
-    let cli = SeatCli {
-        addr: &addr,
-        telar_bin: &telar_bin,
-    };
-    let prompt_file = write_start_prompt(home, seat, cli)?;
-    let spec = build_bb_spawn_spec(config, seat, prompt_file);
-    let args = BbProjection::spawn_args(&spec);
-    let env = vec![(TELAR_SEAT_ENV.to_owned(), addr.format_env())];
-    let out = run_runner_command(config, SeatRunnerKind::Bb, &args, env, None)?;
-    if out.exit_code() != 0 {
-        return Err(format!(
-            "RUNNER_ERROR: bb thread spawn failed: {}",
-            out.stderr().trim()
-        ));
-    }
-    let spawned =
-        BbProjection::parse_spawn(out.stdout()).map_err(|e| format!("RUNNER_ERROR: {e}"))?;
-    let digest = seat.work.digest().map_err(|e| format!("HOST_ERROR: {e}"))?;
-    home.write_told(&ToldRecord {
-        seat: seat.id.clone(),
-        thread: spawned.id,
-        digest,
-        told_turn: spawned.turn_marker,
-        phase: NudgePhase::WokenOnce,
-    })
-}
-
-fn build_bb_spawn_spec(
-    config: &HostConfig,
-    seat: &ActiveSeatInfo,
-    prompt_file: String,
-) -> BbSpawnSpec {
-    let rc = role_cfg(config, &seat.role);
-    let pick = |role_val: Option<&String>, def_val: Option<&String>| role_val.or(def_val).cloned();
-    let options = rc.map_or_else(
-        || config.seating.options.clone(),
-        |r| {
-            if r.options.is_empty() {
-                config.seating.options.clone()
-            } else {
-                r.options.clone()
-            }
-        },
-    );
-    BbSpawnSpec {
-        title: BbProjection::thread_title(&config.name, &seat.id, &seat.role),
-        prompt_file,
-        project: config.seating.project.clone(),
-        parent_thread: config.seating.parent_thread.clone(),
-        environment: config.seating.environment.clone(),
-        provider: pick(
-            rc.and_then(|r| r.provider.as_ref()),
-            config.seating.provider.as_ref(),
-        ),
-        model: pick(
-            rc.and_then(|r| r.model.as_ref()),
-            config.seating.model.as_ref(),
-        ),
-        effort: pick(
-            rc.and_then(|r| r.effort.as_ref()),
-            config.seating.effort.as_ref(),
-        ),
-        options,
-    }
-}
-
-fn tell_bb_seat(
-    config: &HostConfig,
-    seat: &ActiveSeatInfo,
-    thread_id: &str,
-    kind: TellKind,
-    digest: &str,
-) -> Result<(), String> {
-    let addr = SeatAddress {
-        installation: config.name.clone(),
-        seat: seat.id.clone(),
-    };
-    let telar_bin = current_telar_bin()?;
-    let cli = SeatCli {
-        addr: &addr,
-        telar_bin: &telar_bin,
-    };
-    let body = nudge_prompt(cli, kind, digest, &seat.debt_lines, &seat.unread_lines);
-    let args = BbProjection::tell_args(thread_id);
-    let env = vec![(TELAR_SEAT_ENV.to_owned(), addr.format_env())];
-    let out = run_runner_command(config, SeatRunnerKind::Bb, &args, env, Some(&body))?;
-    if out.exit_code() != 0 {
-        return Err(format!(
-            "RUNNER_ERROR: bb thread tell {thread_id} failed: {}",
-            out.stderr().trim()
-        ));
-    }
-    Ok(())
-}
-
-fn pass_claude_seat(
-    config: &HostConfig,
-    home: &InstallationHome,
-    seat: &ActiveSeatInfo,
-) -> Result<(), String> {
-    let mut local = read_local_seat_state(home, &seat.id)?;
-    let snapshot = ThreadSnapshot {
-        id: format!("claude:{}", seat.id),
-        title: format!("telar {} {} · {}", config.name, seat.id, seat.role),
-        status: local.status,
-        turn_marker: format!("completedTurns:{}", local.completed_turns),
-    };
-    let prev = home.read_told(&seat.id)?;
-    let outcome = decide_pass(prev.as_ref(), &seat.work, &snapshot)
-        .map_err(|e| format!("HOST_ERROR: {e}"))?;
-    match outcome {
-        PassOutcome::SkipBusy | PassOutcome::NoOp => Ok(()),
-        PassOutcome::RecordOnly { record } | PassOutcome::MarkStuck { record } => {
-            home.write_told(&record)
-        }
-        PassOutcome::Tell {
-            kind,
-            digest,
-            record,
-        } => {
-            let result = invoke_claude_turn(config, seat, &local, kind, &digest)?;
-            local.completed_turns = local.completed_turns.saturating_add(1);
-            if let Some(sid) = result.session_id {
-                local.session_id = Some(sid);
-            }
-            write_local_seat_state(home, &seat.id, &local)?;
-            home.write_told(&record)
-        }
-    }
-}
-
-fn invoke_claude_turn(
-    config: &HostConfig,
-    seat: &ActiveSeatInfo,
-    local: &LocalSeatState,
-    kind: TellKind,
-    digest: &str,
-) -> Result<ClaudeTurnResult, String> {
-    let addr = SeatAddress {
-        installation: config.name.clone(),
-        seat: seat.id.clone(),
-    };
-    let telar_bin = current_telar_bin()?;
-    let cli = SeatCli {
-        addr: &addr,
-        telar_bin: &telar_bin,
-    };
-    let prompt = if local.session_id.is_none() && kind == TellKind::Work {
-        format!(
-            "{}\n\n{}",
-            start_prompt(cli),
-            nudge_prompt(cli, kind, digest, &seat.debt_lines, &seat.unread_lines)
-        )
-    } else {
-        nudge_prompt(cli, kind, digest, &seat.debt_lines, &seat.unread_lines)
-    };
-    let rc = role_cfg(config, &seat.role);
-    let spec = ClaudeTurnSpec {
-        prompt,
-        session_id: local.session_id.clone(),
-        model: rc
-            .and_then(|r| r.model.as_ref())
-            .or(config.seating.model.as_ref())
-            .cloned(),
-        effort: rc
-            .and_then(|r| r.effort.as_ref())
-            .or(config.seating.effort.as_ref())
-            .cloned(),
-    };
-    let args = ClaudeCodeRunner::turn_args(&spec);
-    let env = vec![(TELAR_SEAT_ENV.to_owned(), addr.format_env())];
-    let out = run_runner_command(config, SeatRunnerKind::ClaudeCode, &args, env, None)?;
-    if out.exit_code() != 0 {
-        return Err(format!(
-            "RUNNER_ERROR: claude turn failed (exit {}): {}",
-            out.exit_code(),
-            out.stderr().trim()
-        ));
-    }
-    ClaudeCodeRunner::parse_turn_output(out.stdout()).map_err(|e| format!("RUNNER_ERROR: {e}"))
-}
-
-fn read_local_seat_state(home: &InstallationHome, seat: &str) -> Result<LocalSeatState, String> {
+fn read_seat_state(home: &InstallationHome, seat: &str) -> Result<SeatRunnerState, String> {
     let state = home.state_files()?;
     let rel = format!("seats/{seat}.json");
     if !state
         .exists(&rel)
         .map_err(|e| format!("STATE_ERROR: {e}"))?
     {
-        return Ok(LocalSeatState::default());
+        return Ok(SeatRunnerState::default());
     }
     let raw = state
         .read_to_string(&rel)
@@ -490,10 +364,10 @@ fn read_local_seat_state(home: &InstallationHome, seat: &str) -> Result<LocalSea
     serde_json::from_str(&raw).map_err(|e| format!("STATE_ERROR: invalid seat state {rel}: {e}"))
 }
 
-fn write_local_seat_state(
+fn write_seat_state(
     home: &InstallationHome,
     seat: &str,
-    local: &LocalSeatState,
+    local: &SeatRunnerState,
 ) -> Result<(), String> {
     let state = home.state_files()?;
     let rel = format!("seats/{seat}.json");
@@ -504,16 +378,6 @@ fn write_local_seat_state(
     state
         .write_string(&rel, &text)
         .map_err(|e| format!("STATE_ERROR: {e}"))
-}
-
-fn role_cfg<'a>(config: &'a HostConfig, role: &str) -> Option<&'a RoleSeatingConfig> {
-    config.seating.roles.get(role)
-}
-
-fn runner_for_role(config: &HostConfig, role: &str) -> SeatRunnerKind {
-    role_cfg(config, role)
-        .and_then(|r| r.runner)
-        .unwrap_or(config.seating.runner)
 }
 
 pub(super) type BuiltSeatWork = (SeatWork, Vec<String>, Vec<String>);

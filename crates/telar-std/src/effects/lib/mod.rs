@@ -7,9 +7,10 @@ pub use self::git::{
     git_grep_count, git_push, git_rev_parse,
 };
 pub use self::github::{
-    CheckState, GithubApiTarget, GithubEffectError, MergeEvidence, MergeGate, MergeMethod,
-    MergeOutcome, MergeRequest, PullRequestInfo, github_check_runs, github_get_pull,
-    github_merge_pr, verify_merge_gate,
+    CheckState, GithubApiTarget, GithubCheckRunDetail, GithubCheckRunsReport, GithubEffectError,
+    MergeEvidence, MergeGate, MergeMethod, MergeOutcome, MergeRequest, PullRequestInfo,
+    github_check_runs, github_check_runs_detailed, github_get_pull, github_merge_pr,
+    verify_merge_gate,
 };
 pub use self::process::{
     ProcessEffectError, ProcessEffectOutput, ProcessEffectRequest, run_process_effect,

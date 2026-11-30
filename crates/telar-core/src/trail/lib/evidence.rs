@@ -1,0 +1,226 @@
+use super::{TrailError, check_allowed_fields, malformed, req_str};
+use crate::protocol::{ExactJson, JsonInteger, JsonNumber, NonEmptyString};
+use std::collections::BTreeMap;
+
+const KIND: &str = "check-observed";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceRef {
+    pub kind: NonEmptyString,
+    pub id: Option<NonEmptyString>,
+    pub url: Option<NonEmptyString>,
+}
+
+impl EvidenceRef {
+    #[must_use]
+    pub const fn new(
+        kind: NonEmptyString,
+        id: Option<NonEmptyString>,
+        url: Option<NonEmptyString>,
+    ) -> Self {
+        Self { kind, id, url }
+    }
+
+    #[must_use]
+    pub fn to_exact_json(&self) -> ExactJson {
+        let mut map = BTreeMap::new();
+        map.insert(
+            String::from("kind"),
+            ExactJson::String(self.kind.as_str().to_owned()),
+        );
+        if let Some(id) = &self.id {
+            map.insert(
+                String::from("id"),
+                ExactJson::String(id.as_str().to_owned()),
+            );
+        }
+        if let Some(url) = &self.url {
+            map.insert(
+                String::from("url"),
+                ExactJson::String(url.as_str().to_owned()),
+            );
+        }
+        ExactJson::Object(map)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CheckEvidence {
+    pub refs: Vec<EvidenceRef>,
+    pub status: Option<u16>,
+    pub duration_ms: Option<JsonInteger>,
+    pub readings: BTreeMap<NonEmptyString, JsonNumber>,
+}
+
+impl CheckEvidence {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.refs.is_empty()
+            && self.status.is_none()
+            && self.duration_ms.is_none()
+            && self.readings.is_empty()
+    }
+
+    #[must_use]
+    pub fn into_non_empty(self) -> Option<Self> {
+        (!self.is_empty()).then_some(self)
+    }
+
+    #[must_use]
+    pub fn to_exact_json(&self) -> ExactJson {
+        let mut map = BTreeMap::new();
+        if !self.refs.is_empty() {
+            let items = self.refs.iter().map(EvidenceRef::to_exact_json).collect();
+            map.insert(String::from("refs"), ExactJson::Array(items));
+        }
+        if let Some(status) = self.status
+            && let Some(int) = JsonInteger::from_u64(u64::from(status))
+        {
+            map.insert(
+                String::from("status"),
+                ExactJson::Number(JsonNumber::from_json_integer(int)),
+            );
+        }
+        if let Some(duration_ms) = self.duration_ms {
+            map.insert(
+                String::from("durationMs"),
+                ExactJson::Number(JsonNumber::from_json_integer(duration_ms)),
+            );
+        }
+        if !self.readings.is_empty() {
+            let readings = self
+                .readings
+                .iter()
+                .map(|(k, v)| (k.as_str().to_owned(), v.to_exact_json()))
+                .collect();
+            map.insert(String::from("readings"), ExactJson::Object(readings));
+        }
+        ExactJson::Object(map)
+    }
+
+    pub fn from_exact_json(raw: &ExactJson) -> Result<Self, TrailError> {
+        let obj = raw
+            .as_object()
+            .ok_or_else(|| malformed(KIND, "evidence must be an object"))?;
+        check_allowed_fields(obj, &["refs", "status", "durationMs", "readings"], KIND)?;
+        let refs = parse_refs(obj)?;
+        let status = parse_status(obj)?;
+        let duration_ms = parse_duration_ms(obj)?;
+        let readings = parse_readings(obj)?;
+        Ok(Self {
+            refs,
+            status,
+            duration_ms,
+            readings,
+        })
+    }
+}
+
+pub(super) fn write_evidence(
+    map: &mut BTreeMap<String, ExactJson>,
+    evidence: Option<&CheckEvidence>,
+) {
+    if let Some(ev) = evidence
+        && !ev.is_empty()
+    {
+        map.insert(String::from("evidence"), ev.to_exact_json());
+    }
+}
+
+pub(super) fn parse_evidence_field(
+    obj: &BTreeMap<String, ExactJson>,
+) -> Result<Option<CheckEvidence>, TrailError> {
+    match obj.get("evidence") {
+        None | Some(ExactJson::Null) => Ok(None),
+        Some(raw) => Ok(CheckEvidence::from_exact_json(raw)?.into_non_empty()),
+    }
+}
+
+fn parse_refs(obj: &BTreeMap<String, ExactJson>) -> Result<Vec<EvidenceRef>, TrailError> {
+    let Some(raw) = obj.get("refs") else {
+        return Ok(Vec::new());
+    };
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| malformed(KIND, "evidence.refs must be an array"))?;
+    arr.iter().map(parse_one_ref).collect()
+}
+
+fn parse_one_ref(raw: &ExactJson) -> Result<EvidenceRef, TrailError> {
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| malformed(KIND, "evidence.refs item must be an object"))?;
+    check_allowed_fields(obj, &["kind", "id", "url"], KIND)?;
+    let kind = NonEmptyString::new(req_str(obj, "kind", KIND)?)
+        .map_err(|err| malformed(KIND, err.to_string()))?;
+    let id = parse_opt_non_empty(obj, "id", "evidence.refs[].id")?;
+    let url = parse_opt_non_empty(obj, "url", "evidence.refs[].url")?;
+    Ok(EvidenceRef { kind, id, url })
+}
+
+fn parse_opt_non_empty(
+    obj: &BTreeMap<String, ExactJson>,
+    key: &str,
+    label: &str,
+) -> Result<Option<NonEmptyString>, TrailError> {
+    match obj.get(key) {
+        None | Some(ExactJson::Null) => Ok(None),
+        Some(ExactJson::String(s)) => NonEmptyString::new(s.as_str())
+            .map(Some)
+            .map_err(|err| malformed(KIND, err.to_string())),
+        Some(_) => Err(malformed(KIND, format!("{label} must be a string"))),
+    }
+}
+
+fn parse_status(obj: &BTreeMap<String, ExactJson>) -> Result<Option<u16>, TrailError> {
+    let Some(raw) = obj.get("status") else {
+        return Ok(None);
+    };
+    let int = JsonInteger::from_exact(raw)
+        .ok_or_else(|| malformed(KIND, "evidence.status must be an integer"))?;
+    let code = u16::try_from(int.as_i64())
+        .map_err(|_err| malformed(KIND, "evidence.status out of range"))?;
+    if !(100..=599).contains(&code) {
+        return Err(malformed(
+            KIND,
+            "evidence.status must be between 100 and 599",
+        ));
+    }
+    Ok(Some(code))
+}
+
+fn parse_duration_ms(obj: &BTreeMap<String, ExactJson>) -> Result<Option<JsonInteger>, TrailError> {
+    let Some(raw) = obj.get("durationMs") else {
+        return Ok(None);
+    };
+    let int = JsonInteger::from_exact(raw)
+        .ok_or_else(|| malformed(KIND, "evidence.durationMs must be an integer"))?;
+    if int.as_i64() < 0 {
+        return Err(malformed(KIND, "evidence.durationMs must be non-negative"));
+    }
+    Ok(Some(int))
+}
+
+fn parse_readings(
+    obj: &BTreeMap<String, ExactJson>,
+) -> Result<BTreeMap<NonEmptyString, JsonNumber>, TrailError> {
+    let Some(raw) = obj.get("readings") else {
+        return Ok(BTreeMap::new());
+    };
+    let map = raw
+        .as_object()
+        .ok_or_else(|| malformed(KIND, "evidence.readings must be an object"))?;
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        let key =
+            NonEmptyString::new(k.as_str()).map_err(|err| malformed(KIND, err.to_string()))?;
+        let ExactJson::Number(num) = v else {
+            return Err(malformed(
+                KIND,
+                format!("evidence.readings.{k} must be a number"),
+            ));
+        };
+        out.insert(key, num.clone());
+    }
+    Ok(out)
+}
