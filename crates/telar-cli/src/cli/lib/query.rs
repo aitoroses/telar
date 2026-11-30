@@ -167,7 +167,7 @@ pub(super) fn open_readonly_store(
     if !home.has_trail() {
         return Err(no_trail());
     }
-    let files = files_for_dir(&home.data_dir).map_err(failed)?;
+    let files = files_for_dir(&home.share_dir).map_err(failed)?;
     let db = match files.open_existing_sqlite(TRAIL_FILE) {
         Ok(db) => db,
         Err(FilesError::NotFound { .. } | FilesError::InvalidRoot { .. }) => return Err(no_trail()),
