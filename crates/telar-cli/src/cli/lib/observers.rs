@@ -7,10 +7,12 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use telar_core::case::Refusal;
 use telar_core::protocol::{
-    CheckObserveDecl, DataMap, ExactJson, InstallationSpec, data_map_to_value, parse_exact_json,
+    CheckObserveDecl, DataMap, ExactJson, InstallationSpec, data_map_to_value,
 };
-use telar_core::trail::CheckEvidence;
-use telar_std::observe::{ObserverAnswer, STD_OBSERVERS, is_std_observer, resolve_observe_params};
+use telar_std::observe::{
+    ObserveFailure, ObserverAnswer, STD_OBSERVERS, is_std_observer, observe_in_installation,
+    world_failure,
+};
 
 pub(super) fn validate_observers_with_installation(
     transport: &mut JsTransport,
@@ -92,71 +94,20 @@ fn admit_params(
     admit_issue(&value, "params").map_or(Ok(()), |issue| Err(refuse(format!("{path}.{issue}"))))
 }
 
-pub(super) fn observe_in_installation(
+pub(super) fn observe_with_world(
     world: Result<&mut InstallationWorld, &str>,
     observe: &CheckObserveDecl,
     check: &str,
     args: &DataMap,
 ) -> Result<ObserverAnswer, CheckErrorRecord> {
-    let world = world.map_err(world_error)?;
-    let params = resolve_observe_params(&observe.params, args).map_err(|e| CheckErrorRecord {
-        code: e.code().to_owned(),
-        message: e.to_string(),
-        fix: e.fix(),
-    })?;
-    let request = json!({
-        "observer": observe.observer.as_str(),
-        "check": check,
-        "args": data_map_to_value(args),
-        "params": data_map_to_value(&params),
-    });
-    let reply = world
-        .exchange("observer:observe", request)
-        .map_err(|m| world_error(&m))?;
-    parse_answer(&reply).map_err(|detail| CheckErrorRecord {
-        code: String::from("INVALID_OBSERVER_RESPONSE"),
-        message: format!("{}: {detail}", observe.observer.as_str()),
-        fix: String::from("Return { ok: true | false | null, evidence? } from observe."),
-    })
-}
-
-fn world_error(message: &str) -> CheckErrorRecord {
-    let refusal = serde_json::from_str::<Value>(message).ok();
-    let field = |key: &str| {
-        refusal
-            .as_ref()
-            .and_then(|r| r.get(key))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+    let failed = |f: ObserveFailure| CheckErrorRecord {
+        code: f.code,
+        message: f.message,
+        fix: f.fix,
     };
-    let (code, rest) = message
-        .split_once(": ")
-        .unwrap_or(("OBSERVER_ERROR", message));
-    CheckErrorRecord {
-        code: field("code").unwrap_or_else(|| code.to_owned()),
-        message: field("message").unwrap_or_else(|| rest.to_owned()),
-        fix: field("fix").unwrap_or_else(|| {
-            String::from("Fix the installation's observer and run telar check.")
-        }),
-    }
-}
-
-fn parse_answer(reply: &Value) -> Result<ObserverAnswer, String> {
-    let exact = parse_exact_json(&reply.to_string()).map_err(|e| e.to_string())?;
-    let evidence = exact
-        .get("evidence")
-        .map(CheckEvidence::from_exact_json)
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    match (exact.get("ok"), evidence) {
-        (Some(ExactJson::Bool(ok)), evidence) => Ok(ObserverAnswer {
-            ok: Some(*ok),
-            evidence: evidence.and_then(CheckEvidence::into_non_empty),
-        }),
-        (Some(ExactJson::Null), None) => Ok(ObserverAnswer::pending()),
-        (Some(ExactJson::Null), Some(_)) => Err(String::from(
-            "a pending answer (ok: null) carries no evidence",
-        )),
-        (Some(_) | None, _) => Err(String::from("ok must be true, false or null")),
-    }
+    let world = world.map_err(|m| failed(world_failure(m)))?;
+    observe_in_installation(observe, check, args, |point, request| {
+        world.exchange(point, request)
+    })
+    .map_err(failed)
 }

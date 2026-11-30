@@ -1,6 +1,7 @@
 mod codec;
 mod send_hook;
 mod transport;
+mod world;
 
 use self::codec::decode_check_answer;
 pub use self::codec::{
@@ -9,17 +10,22 @@ pub use self::codec::{
 pub use self::send_hook::StdioSendGate;
 pub use self::transport::{PluginSource, PluginTransport, StdioTransport, TransportFactory};
 
+use self::world::StubProcess;
+use crate::loader::ProcessStub;
 use core::fmt;
 use core::time::Duration;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::panic::{RefUnwindSafe, UnwindSafe};
+use std::path::PathBuf;
 use std::sync::Arc;
+use telar_core::protocol::RosterSpec;
 use telar_core::protocol::{Namespace, NamespacedName, NonEmptyString, PluginEvaluatorId};
 use telar_core::trail::{ExtensionObservation, ExtensionPoint, InputDigest, StepIndex};
 use telar_core::world::AllowedCommand;
 use telar_powers::process::{CallDeadline, DEFAULT_CALL_TIMEOUT, ProcessError, ProcessPower};
+use telar_std::host::{GrantedProcess, WorldProcess, piece_namespace};
 
 const MAX_CALLBACKS_PER_CALL: usize = 64;
 
@@ -466,6 +472,7 @@ pub struct PluginHost {
     set: Option<PluginSet>,
     live: BTreeMap<Namespace, LivePlugin>,
     call_timeout: Duration,
+    world: Option<Arc<GrantedProcess<StubProcess>>>,
 }
 
 impl fmt::Debug for LivePlugin {
@@ -483,6 +490,23 @@ impl PluginHost {
             set: set.cloned(),
             live: BTreeMap::new(),
             call_timeout: DEFAULT_CALL_TIMEOUT,
+            world: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_world_process(mut self, roster: RosterSpec, stubs: Vec<ProcessStub>) -> Self {
+        self.world = Some(Arc::new(GrantedProcess::new(
+            roster,
+            PathBuf::new(),
+            StubProcess::new(stubs),
+        )));
+        self
+    }
+
+    pub fn set_world_now(&self, at: String) {
+        if let Some(world) = &self.world {
+            world.executor().set_now(at);
         }
     }
 
@@ -600,18 +624,7 @@ impl PluginHost {
     }
 
     pub fn exchange_world(&mut self, point: &str, args: Value) -> Result<Value, String> {
-        let ns = self
-            .set
-            .as_ref()
-            .and_then(|set| {
-                set.sources
-                    .iter()
-                    .find(|(_, source)| matches!(source, PluginSource::Module(_)))
-            })
-            .map(|(ns, _)| ns.clone())
-            .ok_or_else(|| {
-                format!("NO_INSTALLATION: {point} needs the installation; run the scenario with telar test")
-            })?;
+        let ns = self.installation_namespace(point)?;
         self.ensure_started(&ns)
             .map_err(|e| format!("{point}: {e}"))?;
         let call_timeout = self.call_timeout;
@@ -627,22 +640,39 @@ impl PluginHost {
             args: Some(args),
             wrap: None,
         };
+        let world = self.world.as_ref().map(|world| {
+            if let StdioFrame::Call {
+                args: Some(args), ..
+            } = &call
+            {
+                world.call_as(piece_namespace(point, args));
+            }
+            Arc::clone(world)
+        });
         let reply = plugin
             .transport
-            .exchange(&call, CallDeadline::start(call_timeout))
-            .map_err(|e| format!("{point}: {e}"))?;
-        match reply {
-            StdioFrame::Answer { id: rid, value } if rid == id => Ok(value),
-            StdioFrame::Error {
-                id: rid,
-                code,
-                message,
-            } if rid == id => Err(format!("{code}: {message}")),
-            StdioFrame::Answer { .. }
-            | StdioFrame::Error { .. }
-            | StdioFrame::Call { .. }
-            | StdioFrame::Declare { .. } => Err(format!("{point}: unexpected reply frame")),
+            .exchange(&call, CallDeadline::start(call_timeout));
+        if let Some(refusal) = world.and_then(|world| {
+            world.call_as(None);
+            world.take_refusal()
+        }) {
+            return Err(format!("{}: {}", refusal.code(), refusal.message()));
         }
+        world_reply(&id, point, reply.map_err(|e| format!("{point}: {e}"))?)
+    }
+
+    fn installation_namespace(&self, point: &str) -> Result<Namespace, String> {
+        self.set
+            .as_ref()
+            .and_then(|set| {
+                set.sources
+                    .iter()
+                    .find(|(_, source)| matches!(source, PluginSource::Module(_)))
+            })
+            .map(|(ns, _)| ns.clone())
+            .ok_or_else(|| {
+                format!("NO_INSTALLATION: {point} needs the installation; run the scenario with telar test")
+            })
     }
 
     pub fn shutdown(&mut self) -> Result<(), PluginError> {
@@ -684,7 +714,14 @@ impl PluginHost {
                     })?;
                 Box::new(StdioTransport::spawn(process, cmd)?)
             }
-            PluginSource::Module(factory) => factory.open(startup)?,
+            PluginSource::Module(factory) => {
+                let process = self.world.as_ref().map(|world| {
+                    let shared = Arc::clone(world);
+                    let process: Arc<dyn WorldProcess> = shared;
+                    process
+                });
+                factory.open(startup, process)?
+            }
         };
         let frame = transport.declare(startup)?;
         let empty = BTreeSet::new();
@@ -699,6 +736,21 @@ impl PluginHost {
             },
         );
         Ok(())
+    }
+}
+
+fn world_reply(id: &str, point: &str, reply: StdioFrame) -> Result<Value, String> {
+    match reply {
+        StdioFrame::Answer { id: rid, value } if rid == id => Ok(value),
+        StdioFrame::Error {
+            id: rid,
+            code,
+            message,
+        } if rid == id => Err(format!("{code}: {message}")),
+        StdioFrame::Answer { .. }
+        | StdioFrame::Error { .. }
+        | StdioFrame::Call { .. }
+        | StdioFrame::Declare { .. } => Err(format!("{point}: unexpected reply frame")),
     }
 }
 

@@ -91,3 +91,10 @@ expect(
 ```
 
 It checks the id, that bad params are refused at their path, each answer, that "not yet" carries no evidence, that evidence is well formed, and that the same input and powers give the same answer. std's `command` passes the same suite ([packages/telar/tests/observe-command.test.ts](../../packages/telar/tests/observe-command.test.ts)).
+
+To prove what the host does with the answers, run the observer from a scenario. Give the scenario's world `process` stubs, and every awaited check is observed after each step, under the roster's grants ([Observers](../reference/observers.md#an-installations-observers)):
+
+```ts
+scenario({ id: "acme/launch", title: "the flag closes the launch", spec, world: { process: [{ executable: "flags", stdout: "on" }] } })
+  .open("$l", { protocol: "launch", data: { env: "prod" } }, { expect: { states: { $l: "live" } } })
+```
