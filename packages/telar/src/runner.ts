@@ -30,9 +30,25 @@ export interface RunnerSeatRef {
 
 export type RunnerState = "working" | "idle" | "ended";
 
-export type RunnerLabels = Readonly<Partial<Record<string, string>>>;
+export interface RunnerLabels {
+  readonly runner?: string | undefined;
+  readonly model?: string | undefined;
+  readonly effort?: string | undefined;
+  readonly account?: string | undefined;
+  readonly runtime?: string | undefined;
+  readonly thread?: string | undefined;
+  readonly [key: string]: string | undefined;
+}
 
-export type RunnerReadings = Readonly<Partial<Record<string, number>>>;
+export interface RunnerReadings {
+  readonly "tokens.input"?: number | undefined;
+  readonly "tokens.output"?: number | undefined;
+  readonly "tokens.cacheRead"?: number | undefined;
+  readonly "tokens.cacheWrite"?: number | undefined;
+  readonly usd?: number | undefined;
+  readonly durationMs?: number | undefined;
+  readonly [key: string]: number | undefined;
+}
 
 export interface RunnerWork {
   readonly id: string;
