@@ -21,3 +21,4 @@ A typical PR's CI ran in 50 s on 2026-11-28 and in 258 s two days later. Nothing
 
 - Every speed change lowers `budget` in its own PR, and the gate holds what it gained.
 - Anyone can read any run with `just budget-ci <run-id>`, with the same result CI prints.
+
