@@ -29,7 +29,7 @@ const STD_RUNNER_IDS: &[&str] = &[CLAUDE_CODE_RUNNER_ID];
 
 pub(super) struct RunnerRegistry<'a> {
     config: &'a HostConfig,
-    js: RefCell<Option<JsInstallationRunner>>,
+    js: RefCell<Option<InstallationWorld>>,
 }
 
 impl<'a> RunnerRegistry<'a> {
@@ -72,11 +72,11 @@ impl<'a> RunnerRegistry<'a> {
 
     fn with_js<T>(
         &self,
-        f: impl FnOnce(&mut JsInstallationRunner) -> Result<T, String>,
+        f: impl FnOnce(&mut InstallationWorld) -> Result<T, String>,
     ) -> Result<T, String> {
         let mut slot = self.js.borrow_mut();
         if slot.is_none() {
-            *slot = Some(JsInstallationRunner::open(self.config)?);
+            *slot = Some(InstallationWorld::open(self.config)?);
         }
         let Some(runner) = slot.as_mut() else {
             return Err(String::from("RUNNER_ERROR: failed to initialize JS runner"));
@@ -442,14 +442,14 @@ fn js_err(code: &str, message: &str) -> String {
     json!({ "ok": false, "code": code, "message": message }).to_string()
 }
 
-struct JsInstallationRunner {
+pub(super) struct InstallationWorld {
     transport: JsTransport,
     bridge: Arc<GrantedJsProcessBridge>,
     call_seq: u64,
 }
 
-impl JsInstallationRunner {
-    fn open(config: &HostConfig) -> Result<Self, String> {
+impl InstallationWorld {
+    pub(super) fn open(config: &HostConfig) -> Result<Self, String> {
         let Some((_source, module)) =
             verified_installation_in(&config.checkout_dir).map_err(|r| render_refusal(&r))?
         else {
@@ -501,7 +501,12 @@ impl JsInstallationRunner {
         Ok(())
     }
 
-    fn exchange(&mut self, point: &str, args: Value) -> Result<Value, String> {
+    pub(super) fn exchange(&mut self, point: &str, args: Value) -> Result<Value, String> {
+        let code = if point.starts_with("source:") {
+            "SOURCE_ERROR"
+        } else {
+            "RUNNER_ERROR"
+        };
         self.call_seq = self.call_seq.saturating_add(1);
         let id = format!("r-{}", self.call_seq);
         let frame = StdioFrame::Call {
@@ -513,7 +518,7 @@ impl JsInstallationRunner {
         let reply = self
             .transport
             .exchange(&frame, CallDeadline::default_call())
-            .map_err(|e| format!("RUNNER_ERROR: {point}: {e}"))?;
+            .map_err(|e| format!("{code}: {point}: {e}"))?;
         if let Some(refusal) = self.bridge.take_refusal() {
             return Err(render_refusal(&refusal));
         }
@@ -527,9 +532,7 @@ impl JsInstallationRunner {
             StdioFrame::Answer { .. }
             | StdioFrame::Error { .. }
             | StdioFrame::Call { .. }
-            | StdioFrame::Declare { .. } => {
-                Err(format!("RUNNER_ERROR: {point}: unexpected reply frame"))
-            }
+            | StdioFrame::Declare { .. } => Err(format!("{code}: {point}: unexpected reply frame")),
         }
     }
 }

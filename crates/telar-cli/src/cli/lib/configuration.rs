@@ -11,6 +11,7 @@ use super::sdk::{
     PathMapping, TYPES_DIR, add_sdk_types, is_sdk_module_key, is_sdk_specifier,
     materialize_sdk_types, sdk_js_modules,
 };
+use super::sources::validate_sources_with_installation;
 use super::typescript::{TS_CONFIG, TSRS_VERSION, check_types, strip_types};
 use super::{
     Streams, default_evaluators, default_validators, grant_for_path, normalize_lexical,
@@ -241,6 +242,15 @@ struct AdmittedConfig {
     loaded_imports: Vec<LoadedImport>,
 }
 
+fn admit_world(
+    transport: &mut JsTransport,
+    config: &Value,
+    spec: &InstallationSpec,
+) -> Result<(), Refusal> {
+    validate_seating_with_installation(transport, config)?;
+    validate_sources_with_installation(transport, config, spec)
+}
+
 fn admitted_config() -> Result<AdmittedConfig, ConfigFailure> {
     let (files, path) = grant_for_path(CONFIG)?;
     let text = files
@@ -278,7 +288,7 @@ fn admitted_config() -> Result<AdmittedConfig, ConfigFailure> {
     admit_configuration(&mut transport, &config)?;
     let raw_spec = installation_call(&mut transport, "install:spec", &config)?;
     let spec = admit_spec(&raw_spec)?;
-    validate_seating_with_installation(&mut transport, &config).map_err(ConfigFailure::Refused)?;
+    admit_world(&mut transport, &config, &spec).map_err(ConfigFailure::Refused)?;
     Ok(AdmittedConfig {
         name,
         config,

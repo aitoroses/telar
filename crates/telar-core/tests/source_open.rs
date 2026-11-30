@@ -7,7 +7,7 @@ mod tests {
         ExactJson, InstallationSpec, NonEmptyString, ProtocolName, ValidatorRegistry,
         parse_exact_json,
     };
-    use telar_core::trail::{Fact, SourceEvent, TrailStore};
+    use telar_core::trail::{Fact, OpenOrigin, SourceEvent, TrailStore};
     use telar_core::world::{ManualClock, NoEvaluators, TimestampMs};
 
     const GATED_SPEC_JSON: &str =
@@ -67,7 +67,7 @@ mod tests {
         let entry = opened.clone().check().unwrap();
         assert!(matches!(
             entry.fact(),
-            Fact::CaseOpened { origin: telar_core::trail::OpenOrigin::Source(e), .. } if *e == event
+            Fact::CaseOpened { origin: OpenOrigin::Source(e), .. } if *e == event
         ));
         replay_from_store(engine.store(), &ValidatorRegistry::new()).unwrap();
     }
