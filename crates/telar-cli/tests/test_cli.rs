@@ -89,7 +89,7 @@ export function call(frame) {
     }
 
     const COST: &str = r#"
-const report = (model, work) => ({ ref: "t-1", state: "idle", labels: { runner: "fake", model }, work });
+const report = (model, work) => ({ ref: "t-1", state: "idle", holder: { runner: "fake", model }, work });
 const done = (id, usd) => ({ id, startedAt: "2026-11-30T10:00:00Z", endedAt: "2026-11-30T10:00:05Z", readings: usd === undefined ? {} : { usd } });
 const cost = {
   format: "telar.scenario/1",

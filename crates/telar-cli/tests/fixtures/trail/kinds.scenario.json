@@ -45,7 +45,7 @@
         "report": {
           "ref": "t-1",
           "state": "idle",
-          "labels": {
+          "holder": {
             "runner": "fake",
             "model": "sonnet",
             "account": "acct-1",
@@ -96,7 +96,7 @@
         "report": {
           "ref": "t-1",
           "state": "idle",
-          "labels": {
+          "holder": {
             "runner": "fake",
             "model": "sonnet",
             "account": "acct-1",

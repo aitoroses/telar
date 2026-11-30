@@ -104,7 +104,7 @@ mod tests {
         "    const args = ref ? [\"wake-resume\", ref] : [\"wake-new\", seat.seat];\n",
         "    const out = p.process({ executable: options.bin ?? \"fake-agent\", args, stdin: prompt, env: { TELAR_SEAT: `${seat.installation}/${seat.seat}` } });\n",
         "    const j = JSON.parse(out.stdout);\n",
-        "    return { ref: j.ref, state: j.state, labels: { runner: \"fake\", ...(options.model ? { model: options.model } : {}), thread: j.ref } };\n  },\n",
+        "    return { ref: j.ref, state: j.state, holder: { runner: \"fake\", ...(options.model ? { model: options.model } : {}), thread: j.ref } };\n  },\n",
         "  poll({ ref, options }, p) { return JSON.parse(p.process({ executable: options.bin ?? \"fake-agent\", args: [\"poll\", ref] }).stdout); },\n",
         "  end({ ref, options }, p) { p.process({ executable: options.bin ?? \"fake-agent\", args: [\"end\", ref] }); },\n});\n",
         "const rows: StandardSchema<Record<string, unknown>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: raw as Record<string, unknown> }) } };\n",
@@ -138,7 +138,7 @@ mod tests {
                 "  poll) m=\"$(cat \"$MODE\")\"; printf 'POLL ref=%s mode=%s\\n' \"$2\" \"$m\" >> \"$LOG\"\n",
                 "    case \"$m\" in\n",
                 "      working) printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
-                "      acct-*) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"labels\":{{\"account\":\"%s\",\"runtime\":\"fake-rt\"}}}}\\n' \"$2\" \"$m\" ;;\n",
+                "      acct-*) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"holder\":{{\"account\":\"%s\",\"runtime\":\"fake-rt\"}}}}\\n' \"$2\" \"$m\" ;;\n",
                 "      work) printf '{{\"ref\":\"%s\",\"state\":\"idle\",\"work\":[{{\"id\":\"w-1\",\"startedAt\":\"2026-11-30T10:00:00Z\",\"endedAt\":\"2026-11-30T10:00:05Z\",\"readings\":{{\"usd\":0.42}}}}]}}\\n' \"$2\" ;;\n",
                 "      ended) printf '{{\"ref\":\"%s\",\"state\":\"ended\"}}\\n' \"$2\" ;;\n",
                 "    esac ;;\n",
@@ -170,7 +170,7 @@ mod tests {
             (&s1["runnerRef"], &s1["lastState"]),
             (&json!("thread-1"), &json!("working"))
         );
-        assert!(s1.get("labels").is_none() && s1.get("work").is_none());
+        assert!(s1.get("holder").is_none() && s1.get("work").is_none());
 
         fs::write(&w.mode, "working").unwrap();
         w.host_once();
@@ -205,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_labels_become_the_seat_holder_and_only_a_change_is_recorded() {
+    fn a_reported_holder_is_merged_into_the_seat_and_only_a_change_is_recorded() {
         let w = World::new("host-runner-holder");
         write_agent(&w);
         init(

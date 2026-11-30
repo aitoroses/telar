@@ -8,7 +8,7 @@ Accepted. 2026-11-30, from the User's approval of the observability design ([tel
 
 The trail recorded what the engine did: cases, steps, answers, messages and checks. It did not record the other half, which an installation needs to read its own vital signs: who held each seat (runner, model, account), what each piece of work cost, and nothing on a pass where nothing happened. Before this, model, account and runtime were `null` in every measure row, cost lived only in Claude Code's and `bb`'s own stores, and idle `clock-advanced` facts were 73% of a live trail.
 
-[ADR 0046](0046-seat-runners-are-world.md) made every runner return one `Report {ref, state, labels?, work?}` and put readings in the trail. This ADR fixes where the host writes them.
+[ADR 0046](0046-seat-runners-are-world.md) made every runner return one `Report {ref, state, labels?, work?}` (its `labels` now named `holder`, [telar#218](https://github.com/aitoroses/telar/pull/218)) and put readings in the trail. This ADR fixes where the host writes them.
 
 ## Decision
 
@@ -16,7 +16,7 @@ The trail recorded what the engine did: cases, steps, answers, messages and chec
 
 - `seat-bound` gains an optional `holder`: a map of non-empty string keys to non-empty string values. The well-known keys are `runner`, `model`, `effort`, `account`, `runtime` and `thread`. `telar-core` stores it and never reads it.
 - `holder` is not `labels`. `labels` are authority: the role declares them and an answer need can require one ([ADR 0029](0029-a-seat-label-is-a-source-of-authority.md)). A runner's report must not grant authority, and a thread id or model name is not a label value (`^[a-z][a-z0-9-]*$`).
-- After each `wake` and `poll`, the host merges the report's `labels` into the seat's holder on the trail. A key the report omits keeps its last value, because absent means unknown, not removed.
+- After each `wake` and `poll`, the host merges the report's `holder` into the seat's holder on the trail. A key the report omits keeps its last value, because absent means unknown, not removed.
 - A change is a new `seat-bound` for the same `seat_id`, with the same `role`, `binding` and `labels`. The engine writes it only when the holder changed. Replay refuses a later `seat-bound` that changes anything but the holder, changes nothing, or names a closed seat.
 - `seat-bound` may repeat for one seat when its holder changes. A reader attributes a fact to the holder as of that fact (the newest `seat-bound` for the seat with `seq` ≤ the fact's `seq`), never to every `seat-bound` and never to the latest. A lease that moves a seat to another account must not move its earlier acts with it.
 

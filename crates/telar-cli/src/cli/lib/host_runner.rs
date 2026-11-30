@@ -130,7 +130,7 @@ pub(super) fn run_seat_nudge_pass(
 }
 
 fn record_on_trail(ctx: &mut SeatPassCtx<'_>, report: &RunnerReport) -> Result<(), String> {
-    if report.labels.is_empty() && report.work.is_empty() {
+    if report.holder.is_empty() && report.work.is_empty() {
         return Ok(());
     }
     let trail = &mut *ctx.trail;

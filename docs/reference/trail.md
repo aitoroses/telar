@@ -79,7 +79,7 @@ A `seat-bound` fact carries two optional maps of string keys to string values:
 | Field | Written by | Meaning |
 | --- | --- | --- |
 | `labels` | the binding | Authority. Each key and value must be one the role declares in `seatLabels`, and an answer need can require one ([ADR 0029](../adr/0029-a-seat-label-is-a-source-of-authority.md)). It never changes for a seat. |
-| `holder` | `telar host`, from each runner report's `labels` | Who holds the seat: `runner`, `model`, `effort`, `account`, `runtime`, `thread`, and any other key the runner reports. `telar-core` does not interpret it, and it grants no authority. |
+| `holder` | `telar host`, from each runner report's `holder` | Who holds the seat: `runner`, `model`, `effort`, `account`, `runtime`, `thread`, and any other key the runner reports. `telar-core` does not interpret it, and it grants no authority. |
 
 The holder changes as the runner reports it. A change is a new `seat-bound` fact for the same `seat_id`, with the same `role`, `binding` and `labels` and a different `holder`. The host merges each report into the holder on the trail: a key the report omits keeps its last value, and a report that changes nothing writes nothing.
 
@@ -113,7 +113,7 @@ WHERE w.kind = 'work-recorded'
 GROUP BY 1, 2;
 ```
 
-A scenario plays a fake runner with the `runner-report` input, `{ "kind": "runner-report", "seat": "$s", "report": { "ref", "state", "labels"?, "work"? } }`, which the scenario runner applies the same way the host does.
+A scenario plays a fake runner with the `runner-report` input, `{ "kind": "runner-report", "seat": "$s", "report": { "ref", "state", "holder"?, "work"? } }`, which the scenario runner applies the same way the host does.
 
 ## Observer evidence and readings
 

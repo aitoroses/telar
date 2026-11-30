@@ -64,7 +64,7 @@ pub struct RunnerReport {
     pub runner_ref: String,
     pub state: RunnerState,
     #[serde(default)]
-    pub labels: BTreeMap<String, String>,
+    pub holder: BTreeMap<String, String>,
     #[serde(default)]
     pub work: Vec<RunnerWork>,
 }
@@ -125,14 +125,14 @@ fn hold_reported<S: TrailStore, C: Clock>(
     seat_id: &SeatId,
     report: &RunnerReport,
 ) -> Result<Vec<Entry>, EngineError> {
-    if report.labels.is_empty() {
+    if report.holder.is_empty() {
         return Ok(Vec::new());
     }
     let mut holder = engine
         .seats()
         .get(seat_id)
         .map_or_default(|seat| seat.holder().clone());
-    for (key, value) in &report.labels {
+    for (key, value) in &report.holder {
         if let (Ok(k), Ok(v)) = (
             NonEmptyString::new(key.as_str()),
             NonEmptyString::new(value.as_str()),
@@ -233,15 +233,15 @@ pub fn parse_claude_report(
     let runner_ref = opt_non_empty(&parsed, "session_id")
         .unwrap_or(fallback_ref)
         .to_owned();
-    let mut labels = BTreeMap::from([
+    let mut holder = BTreeMap::from([
         (String::from("runner"), String::from("claude-code")),
         (String::from("runtime"), String::from("claude-code")),
     ]);
     if let Some(m) = opt_non_empty(&parsed, "model").or(options.model.as_deref()) {
-        labels.insert(String::from("model"), m.to_owned());
+        holder.insert(String::from("model"), m.to_owned());
     }
     if let Some(e) = &options.effort {
-        labels.insert(String::from("effort"), e.clone());
+        holder.insert(String::from("effort"), e.clone());
     }
     let work_id = opt_non_empty(&parsed, "uuid").map_or_else(
         || format!("{runner_ref}:turn:{}", timing.turn_seq),
@@ -256,7 +256,7 @@ pub fn parse_claude_report(
     Ok(RunnerReport {
         runner_ref,
         state: RunnerState::Idle,
-        labels,
+        holder,
         work,
     })
 }
@@ -349,7 +349,7 @@ mod tests {
         state.apply_wake(&RunnerReport {
             runner_ref: String::from("thread-1"),
             state: RunnerState::Working,
-            labels: BTreeMap::from([(String::from("runner"), String::from("fake"))]),
+            holder: BTreeMap::from([(String::from("runner"), String::from("fake"))]),
             work: Vec::new(),
         });
         assert_eq!(state.completed_turns, 0);
@@ -362,18 +362,18 @@ mod tests {
         assert!(!state.apply_poll(&RunnerReport {
             runner_ref: String::from("thread-1"),
             state: RunnerState::Idle,
-            labels: BTreeMap::new(),
+            holder: BTreeMap::new(),
             work: vec![w.clone()],
         }));
         assert!(!state.apply_poll(&RunnerReport {
             runner_ref: String::from("thread-1"),
             state: RunnerState::Idle,
-            labels: BTreeMap::new(),
+            holder: BTreeMap::new(),
             work: vec![w],
         }));
         assert_eq!(state.completed_turns, 1);
         let stored = serde_json::to_string(&state).unwrap();
-        assert!(!stored.contains("labels") && !stored.contains("work"));
+        assert!(!stored.contains("holder") && !stored.contains("work"));
     }
 
     #[test]

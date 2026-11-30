@@ -292,7 +292,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["kind", "seat", "report"],
-          "description": "A runner's Report for a seat, as telar host applies it: labels merge into the seat's holder and each work entry not yet on the trail becomes work-recorded.",
+          "description": "A runner's Report for a seat, as telar host applies it: holder merges into the seat's holder and each work entry not yet on the trail becomes work-recorded.",
           "properties": {
             "kind": { "const": "runner-report" },
             "seat": { "type": "string", "minLength": 1 },
@@ -303,7 +303,7 @@
               "properties": {
                 "ref": { "type": "string", "minLength": 1 },
                 "state": { "enum": ["working", "idle", "ended"] },
-                "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+                "holder": { "type": "object", "additionalProperties": { "type": "string" } },
                 "work": {
                   "type": "array",
                   "items": {
