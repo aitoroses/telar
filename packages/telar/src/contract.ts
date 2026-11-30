@@ -239,10 +239,14 @@ const DEFAULT_SEAT: RunnerSeatRef = {
 const RUNNER_STATES: ReadonlySet<string> = new Set(["working", "idle", "ended"]);
 const REPORT_KEYS: ReadonlySet<string> = new Set(["ref", "state", "holder", "work"]);
 const WORK_KEYS: ReadonlySet<string> = new Set(["id", "startedAt", "endedAt", "readings"]);
+const refuseRead = (): never => {
+  throw new PowerError("GRANT_REFUSED", "read is not granted");
+};
 const UNGRANTED_POWERS: WorldPowers = {
   process: (req) => {
     throw new PowerError("GRANT_REFUSED", `process ${req.executable} is not granted`);
   },
+  read: { case: refuseRead, lineage: refuseRead, seats: refuseRead },
 };
 
 const isRec = (v: unknown): v is Readonly<Record<string, unknown>> =>
