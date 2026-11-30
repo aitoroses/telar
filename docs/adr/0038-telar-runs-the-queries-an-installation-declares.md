@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. User, 2026-11-29 (Q8); amended 2026-11-30 ([telar#205](https://github.com/aitoroses/telar/issues/205)).
+Accepted. User, 2026-11-29 (Q8); amended 2026-11-30 ([telar#205](https://github.com/aitoroses/telar/issues/205)); amended 2026-11-30 (W67 step 3, queries take arguments).
 
 ## Decision
 
@@ -48,3 +48,16 @@ reserved in `defineQuery`, and their row schemas (`CasesRow`, `CaseStoryRow`)
 are exported from `telar/spec` as Standard Schemas. See
 [Queries](../reference/queries.md) and
 [How to declare a query](../how-to/declare-a-query.md).
+
+### Queries take typed arguments (W67 step 3, 2026-11-30)
+
+`defineQuery({ name, args, sql, row })` declares its arguments in order. Each
+is `{ schema, description? }`: the schema decodes the string a caller gives
+into a value SQLite binds (a string, a finite number or `null`). One function,
+`bindQuery` in `telar/spec`, decodes them for every caller: `telar show <query>
+<arg>...` and the read power's `read.query(query, args)`
+([ADR 0050](0050-extensions-read-the-engine-through-their-principals-view.md)),
+which takes the query value and one string per argument. The SQL names each argument as `:<name>`, and telar binds them by
+name where the SQL runs, refusing `INVALID_QUERY` when the SQL's parameters and
+the declared arguments differ. A refused call prints the query's call shape
+built from the argument names and descriptions.

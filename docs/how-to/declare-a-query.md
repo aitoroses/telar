@@ -33,6 +33,29 @@ export const closedByProtocol = defineQuery({
 
 Names must match `^[a-z][a-z0-9-]*$` and cannot reuse built-in std query names (`cases`, `case-story`). Queries run under `PRAGMA query_only = ON`, so write statements and multi-statement SQL are refused.
 
+To take an argument, declare it in `args` and name it in the SQL as `:<name>`. Each argument's schema decodes the string the caller gives:
+
+```ts
+export const closedOf = defineQuery({
+  name: "closed-of",
+  args: {
+    protocol: {
+      schema: Schema.toStandardSchemaV1(Schema.NonEmptyString),
+      description: "a protocol name, such as request",
+    },
+  },
+  sql: `
+    SELECT COUNT(*) AS closed
+    FROM facts c
+    JOIN facts o ON o.case_id = c.case_id AND o.kind = 'case-opened'
+    WHERE c.kind = 'case-closed' AND json_extract(o.payload, '$.protocol') = :protocol
+  `,
+  row: Schema.toStandardSchemaV1(Schema.Struct({ closed: Schema.Number })),
+});
+```
+
+`telar show closed-of request` runs it. `telar show closed-of` is refused with `INVALID_QUERY_ARGS` and the fix `Run telar show closed-of <protocol> (<protocol>: a protocol name, such as request).`
+
 ## 2. Register the query and prove it on a scenario trail
 
 Register the query in `defineInstallation({ queries })` and add a `TrailProof` in `test` that runs `closedByProtocol.sql` on the trail produced by a scenario:
