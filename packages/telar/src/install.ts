@@ -48,10 +48,22 @@ export interface TrailProof<Row = unknown, A extends QueryArgs = QueryArgs> {
   readonly rows: readonly Row[];
 }
 
-export interface InstallationTest {
-  readonly scenario: TelarScenarioV1;
-  readonly proofs?: readonly TrailProof[];
-}
+/**
+ * One scenario `telar test` runs. With `failsWith` it is a mutant: it must fail, and its failure
+ * output must contain that text (name the refusal code where the failure has one). A test that
+ * must fail takes no proofs.
+ */
+export type InstallationTest =
+  | {
+      readonly scenario: TelarScenarioV1;
+      readonly proofs?: readonly TrailProof[];
+      readonly failsWith?: undefined;
+    }
+  | {
+      readonly scenario: TelarScenarioV1;
+      readonly failsWith: string;
+      readonly proofs?: undefined;
+    };
 
 export interface DeclareFrame<Name extends string = string> {
   readonly type: "declare";

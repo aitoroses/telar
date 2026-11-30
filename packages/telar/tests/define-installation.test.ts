@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { scenario } from "../src/scenario.js";
 import {
+  type InstallationTest,
   EvaluatorError,
   answer,
   contract,
@@ -51,6 +52,25 @@ const oneCase = defineQuery({
 });
 
 describe("defineInstallation", () => {
+  it("types a test that must fail apart from one with proofs", () => {
+    const spec = installation({
+      name: "demo",
+      governedBy: ops,
+      roles: [reviewer],
+      classes: [ops],
+      root: request,
+      protocols: [request],
+      roster: { seating: {}, caps: {}, grants: {} },
+    });
+    const stuck = scenario({ id: "demo/stuck", title: "never decided", spec })
+      .open("$r", { protocol: request, data: { title: "Ship" } })
+      .build();
+    const mutant: InstallationTest = { scenario: stuck, failsWith: "expected state done" };
+    // @ts-expect-error a test that must fail takes no proofs
+    const both: InstallationTest = { scenario: stuck, failsWith: "x", proofs: [] };
+    expect([mutant.failsWith, both.scenario.id]).toEqual(["expected state done", "demo/stuck"]);
+  });
+
   it("produces declare, config, and call without rebuilding spec twice", () => {
     let specBuilds = 0;
     const demo = defineInstallation({
