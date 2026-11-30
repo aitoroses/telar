@@ -327,4 +327,86 @@ describe("telar/std protocols (judgment + override, brief, ack, reading, plan)",
     const admitted = admitWithTelar(spec);
     expect(JSON.parse(admitted.showJson)).toMatchObject({ format: "telar.show/1" });
   });
+
+  it("annotates every leaf field of an annotated choice judgment answer and leaves unannotated cost unchanged", () => {
+    const reviewer = withRungLabels(role("reviewer", { view: "blind" }), ["cheap"]);
+    const user = withRungLabels(role("user", { view: "all" }), ["user"]);
+    const gov = defineClass("gov", { authorized: [user] });
+    const pol = ladder([{ role: reviewer, label: "cheap", threshold: 0.9 }], {
+      role: user,
+      label: "user",
+    });
+
+    const annotated = judgmentProtocol({
+      question: "annotated-q",
+      input: t.string({ nonEmpty: true }),
+      kind: choiceKind({ options: ["yes", "no"], annotated: true }),
+      ...pol,
+    });
+    const plain = judgmentProtocol({
+      question: "plain-q",
+      input: t.string({ nonEmpty: true }),
+      kind: choiceKind({ options: ["yes", "no"] }),
+      ...pol,
+    });
+
+    const spec = compile(
+      installation({
+        name: "annotated-check",
+        governedBy: gov,
+        roles: [reviewer, user],
+        classes: [gov],
+        root: annotated.protocol,
+        protocols: [annotated.protocol, plain.protocol],
+        roster: { seating: {}, caps: {}, grants: {} },
+      }),
+    );
+
+    const missing: string[] = [];
+    const seen = new Set<string>();
+    const walk = (node: TypeSchema, at: string): void => {
+      if (
+        node.kind === "string" ||
+        node.kind === "number" ||
+        node.kind === "boolean" ||
+        node.kind === "enum"
+      ) {
+        if (!node.description || !node.audience) missing.push(at);
+      } else if (node.kind === "array") {
+        walk(node.item, `${at}[]`);
+      } else if (node.kind === "struct") {
+        for (const [k, f] of Object.entries(node.fields)) {
+          if (k === "_tag") continue;
+          walk(f.schema, `${at}.${k}`);
+        }
+      } else if (node.kind === "union") {
+        for (const [k, v] of Object.entries(node.variants)) walk(v, `${at}<${k}>`);
+      } else if (node.kind === "ref" && !seen.has(node.schema)) {
+        seen.add(node.schema);
+        const target = spec.schemas[node.schema];
+        if (target !== undefined) walk(target, `${at}->${node.schema}`);
+      }
+    };
+
+    const annotatedAnswer = spec.schemas["annotated-q-answer"];
+    expect(annotatedAnswer).toBeDefined();
+    if (annotatedAnswer !== undefined) walk(annotatedAnswer, "annotated-q-answer");
+    expect(missing).toEqual([]);
+
+    expect(spec.schemas["plain-q-answer"]).toMatchObject({
+      kind: "struct",
+      fields: {
+        cost: { schema: { kind: "number", min: 0 } },
+      },
+    });
+    const plainAnswer = spec.schemas["plain-q-answer"];
+    if (plainAnswer?.kind === "struct") {
+      const costField = plainAnswer.fields["cost"]?.schema;
+      expect(costField?.kind).toBe("number");
+      if (costField?.kind === "number") {
+        expect(costField.description).toBeUndefined();
+        expect(costField.audience).toBeUndefined();
+      }
+    }
+  });
 });
