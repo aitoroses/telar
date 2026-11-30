@@ -1,10 +1,12 @@
-use core::fmt;
+use core::{fmt, mem};
 use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, Error as RusqliteError, OpenFlags, Row, ToSql, TransactionBehavior};
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use telar_core::world::{Grant, GrantError, PowerKind};
 use thiserror::Error;
@@ -272,14 +274,12 @@ impl FilesPower {
         let rel = parse_relative_path(relative_path)?;
         let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
         check_sqlite_and_sidecars(&target)?;
-        let conn = open_guarded_rw_connection(&target)?;
-        Ok(GrantedSqlite { conn })
+        GrantedSqlite::hardened(open_guarded_rw_connection(&target)?)
     }
 
     pub fn open_existing_sqlite(&self, relative_path: &str) -> Result<GrantedSqlite, FilesError> {
         let candidate = self.validate_existing_sqlite_target(relative_path)?;
-        let conn = open_guarded_ro_connection(&candidate)?;
-        Ok(GrantedSqlite { conn })
+        GrantedSqlite::hardened(open_guarded_ro_connection(&candidate)?)
     }
 
     pub fn open_existing_sqlite_rw(
@@ -287,8 +287,7 @@ impl FilesPower {
         relative_path: &str,
     ) -> Result<GrantedSqlite, FilesError> {
         let candidate = self.validate_existing_sqlite_target(relative_path)?;
-        let conn = open_guarded_existing_rw_connection(&candidate)?;
-        Ok(GrantedSqlite { conn })
+        GrantedSqlite::hardened(open_guarded_existing_rw_connection(&candidate)?)
     }
 
     fn validate_existing_sqlite_target(&self, relative_path: &str) -> Result<PathBuf, FilesError> {
@@ -331,8 +330,11 @@ pub struct HeldLock {
     _file: File,
 }
 
+type Reads = Arc<Mutex<BTreeSet<String>>>;
+
 pub struct GrantedSqlite {
     conn: Connection,
+    reads: Reads,
 }
 
 impl fmt::Debug for GrantedSqlite {
@@ -343,11 +345,15 @@ impl fmt::Debug for GrantedSqlite {
 
 impl GrantedSqlite {
     pub fn open_in_memory() -> Result<Self, FilesError> {
-        let mut conn = Connection::open_in_memory().map_err(|err| sqlite_err(&err))?;
-        harden_connection(&mut conn)?;
+        let conn = Connection::open_in_memory().map_err(|err| sqlite_err(&err))?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;")
             .map_err(|err| sqlite_err(&err))?;
-        Ok(Self { conn })
+        Self::hardened(conn)
+    }
+
+    fn hardened(mut conn: Connection) -> Result<Self, FilesError> {
+        let reads = harden_connection(&mut conn)?;
+        Ok(Self { conn, reads })
     }
 
     pub fn execute_batch(&self, sql: &str) -> Result<(), FilesError> {
@@ -358,6 +364,21 @@ impl GrantedSqlite {
         self.conn
             .execute(sql, params)
             .map_err(|err| sqlite_err(&err))
+    }
+
+    pub fn tables_read(&self, sql: &str) -> Result<BTreeSet<String>, FilesError> {
+        drop(self.take_reads());
+        self.conn
+            .prepare(sql)
+            .map(drop)
+            .map_err(|err| sqlite_err(&err))?;
+        Ok(self.take_reads())
+    }
+
+    fn take_reads(&self) -> BTreeSet<String> {
+        self.reads
+            .lock()
+            .map_or_default(|mut tables| mem::take(&mut *tables))
     }
 
     pub fn parameter_names(&self, sql: &str) -> Result<Vec<Option<String>>, FilesError> {
@@ -547,8 +568,7 @@ fn open_guarded_rw_connection(target: &Path) -> Result<Connection, FilesError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let mut conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
-    harden_connection(&mut conn)?;
+    let conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = FULL;
@@ -561,15 +581,13 @@ fn open_guarded_rw_connection(target: &Path) -> Result<Connection, FilesError> {
 
 fn open_guarded_ro_connection(target: &Path) -> Result<Connection, FilesError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let mut conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
-    harden_connection(&mut conn)?;
+    let conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
     Ok(conn)
 }
 
 fn open_guarded_existing_rw_connection(target: &Path) -> Result<Connection, FilesError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let mut conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
-    harden_connection(&mut conn)?;
+    let conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = FULL;
@@ -580,14 +598,21 @@ fn open_guarded_existing_rw_connection(target: &Path) -> Result<Connection, File
     Ok(conn)
 }
 
-fn harden_connection(conn: &mut Connection) -> Result<(), FilesError> {
+fn harden_connection(conn: &mut Connection) -> Result<Reads, FilesError> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE, false)
         .map_err(|err| sqlite_err(&err))?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE, false)
         .map_err(|err| sqlite_err(&err))?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
         .map_err(|err| sqlite_err(&err))?;
-    conn.authorizer(Some(|ctx: AuthContext<'_>| {
+    let reads = Reads::default();
+    let sink = Arc::clone(&reads);
+    conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+        if let AuthAction::Read { table_name, .. } = ctx.action
+            && let Ok(mut tables) = sink.lock()
+        {
+            tables.insert(table_name.to_owned());
+        }
         if matches!(
             ctx.action,
             AuthAction::Attach { .. } | AuthAction::Detach { .. }
@@ -598,7 +623,7 @@ fn harden_connection(conn: &mut Connection) -> Result<(), FilesError> {
         }
     }))
     .map_err(|err| sqlite_err(&err))?;
-    Ok(())
+    Ok(reads)
 }
 
 fn sqlite_err(err: &RusqliteError) -> FilesError {

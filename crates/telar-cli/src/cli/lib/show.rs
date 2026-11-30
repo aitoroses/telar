@@ -142,7 +142,7 @@ fn record_read(
     ))
 }
 
-fn debt_value(debt: &OpenDebt) -> Value {
+pub(super) fn debt_value(debt: &OpenDebt) -> Value {
     let mut value = json!({
         "case": debt.case_id().as_str(),
         "role": debt.role().as_str(),
