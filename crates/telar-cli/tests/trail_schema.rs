@@ -8,12 +8,18 @@ mod tests {
     use telar_core::protocol::{
         PatternMatcher, Sha256Hex, parse_exact_json, validate_json_schema_with_patterns,
     };
+    use telar_core::trail::Fact;
     use telar_scratch::scratch;
 
     const SCHEMA: &str = include_str!("../../../docs/design/telar.trail.v1.schema.json");
     const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     const TABLES: [&str; 2] = ["facts", "spec_artifacts"];
     const COVERED: &[&str] = &[
+        "ack-miss-open-refused",
+        "message-read",
+        "authorization-recorded",
+        "role-availability-changed",
+        "spec-adopted",
         "ack-missed",
         "answer-recorded",
         "bound-limit-reached",
@@ -61,6 +67,7 @@ mod tests {
         "crates/telar-scenario/tests/fixtures/t8a-gated-same-state-hold.scenario.json",
         "crates/telar-scenario/tests/fixtures/t8a-gated-same-state-remedy.scenario.json",
         "crates/telar-scenario/tests/fixtures/t8a-wrong-state-hold.scenario.json",
+        "crates/telar-cli/tests/fixtures/trail/kinds.scenario.json",
         "docs/design/examples/t2-gated-check.scenario.json",
         "docs/design/examples/t9a-ack-two-misses.scenario.json",
     ];
@@ -239,5 +246,31 @@ export function call(frame) {{
             !validate(&renamed).is_empty(),
             "{test}: a renamed payload field must break telar.trail/1"
         );
+    }
+
+    #[test]
+    fn the_schema_names_exactly_the_fact_kinds_the_codec_writes() {
+        let schema: Value = serde_json::from_str(SCHEMA).unwrap();
+        let codec: BTreeSet<&str> = Fact::KINDS.iter().copied().collect();
+        let fact = &schema["$defs"]["fact"];
+        let listed: BTreeSet<&str> = fact["properties"]["kind"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|kind| kind.as_str().unwrap())
+            .collect();
+        let branched: BTreeSet<&str> = fact["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|branch| branch["properties"]["kind"]["const"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, codec, "fact.kind enum vs Fact::KINDS");
+        assert_eq!(branched, codec, "fact.oneOf kinds vs Fact::KINDS");
+        let undefined: Vec<_> = codec
+            .iter()
+            .filter(|kind| schema["$defs"].get(**kind).is_none())
+            .collect();
+        assert!(undefined.is_empty(), "no $defs payload for {undefined:?}");
     }
 }

@@ -644,39 +644,51 @@ pub enum Fact {
     },
 }
 
-impl Fact {
-    #[must_use]
-    pub const fn kind_str(&self) -> &'static str {
-        match self {
-            Self::SpecAdopted { .. } => "spec-adopted",
-            Self::CaseOpened { .. } => "case-opened",
-            Self::SeatBound { .. } => "seat-bound",
-            Self::SeatClosed { .. } => "seat-closed",
-            Self::RoleAvailabilityChanged { .. } => "role-availability-changed",
-            Self::AnswerRecorded { .. } => "answer-recorded",
-            Self::AuthorizationRecorded { .. } => "authorization-recorded",
-            Self::MessageRecorded { .. } => "message-recorded",
-            Self::MessageDelivered(_) => "message-delivered",
-            Self::MessageWithheld { .. } => "message-withheld",
-            Self::CaseDataRecorded { .. } => "case-data-recorded",
-            Self::BoundLimitReached { .. } => "bound-limit-reached",
-            Self::BoundResolved { .. } => "bound-resolved",
-            Self::CheckObserved { .. } => "check-observed",
-            Self::StepTaken { .. } => "step-taken",
-            Self::CaseClosed { .. } => "case-closed",
-            Self::CaseCancelled { .. } => "case-cancelled",
-            Self::ChildEnded { .. } => "child-ended",
-            Self::ExtensionObserved(_) => "extension-observed",
-            Self::ClockAdvanced { .. } => "clock-advanced",
-            Self::MessageRead { .. } => "message-read",
-            Self::MessageAcked { .. } => "message-acked",
-            Self::AckMissed { .. } => "ack-missed",
-            Self::AckMissOpenRefused { .. } => "ack-miss-open-refused",
-            Self::ActionRequested { .. } => "action-requested",
-            Self::ActionCompleted { .. } => "action-completed",
-        }
-    }
+macro_rules! fact_kinds {
+    ($($variant:ident => $kind:literal),* $(,)?) => {
+        impl Fact {
+            pub const KINDS: &'static [&'static str] = &[$($kind),*];
 
+            #[must_use]
+            pub const fn kind_str(&self) -> &'static str {
+                match self {
+                    $(Self::$variant { .. } => $kind,)*
+                }
+            }
+        }
+    };
+}
+
+fact_kinds! {
+    SpecAdopted => "spec-adopted",
+    CaseOpened => "case-opened",
+    SeatBound => "seat-bound",
+    SeatClosed => "seat-closed",
+    RoleAvailabilityChanged => "role-availability-changed",
+    AnswerRecorded => "answer-recorded",
+    AuthorizationRecorded => "authorization-recorded",
+    MessageRecorded => "message-recorded",
+    MessageDelivered => "message-delivered",
+    MessageWithheld => "message-withheld",
+    CaseDataRecorded => "case-data-recorded",
+    BoundLimitReached => "bound-limit-reached",
+    BoundResolved => "bound-resolved",
+    CheckObserved => "check-observed",
+    StepTaken => "step-taken",
+    CaseClosed => "case-closed",
+    CaseCancelled => "case-cancelled",
+    ChildEnded => "child-ended",
+    ExtensionObserved => "extension-observed",
+    ClockAdvanced => "clock-advanced",
+    MessageRead => "message-read",
+    MessageAcked => "message-acked",
+    AckMissed => "ack-missed",
+    AckMissOpenRefused => "ack-miss-open-refused",
+    ActionRequested => "action-requested",
+    ActionCompleted => "action-completed",
+}
+
+impl Fact {
     #[must_use]
     pub const fn case_id(&self) -> Option<&CaseId> {
         match self {
