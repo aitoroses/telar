@@ -102,7 +102,7 @@ enum Fill {
     Point(ExtensionPoint),
     Evaluator(PluginEvaluatorId),
     Runner(RunnerOp),
-    SourcePoll,
+    WorldPoint,
 }
 
 impl Fill {
@@ -110,8 +110,8 @@ impl Fill {
         if let Some(op) = RunnerOp::parse(raw) {
             return Ok(Self::Runner(op));
         }
-        if raw == "source:poll" {
-            return Ok(Self::SourcePoll);
+        if raw == "source:poll" || raw == "observer:observe" {
+            return Ok(Self::WorldPoint);
         }
         if let Some(retired) = raw.strip_prefix("check:") {
             return Err(PluginError::BadDeclare {
@@ -154,7 +154,7 @@ impl Fill {
         match self {
             Self::Point(point) => Some(point.namespace()),
             Self::Evaluator(id) => Some(id.namespace()),
-            Self::Runner(_) | Self::SourcePoll => None,
+            Self::Runner(_) | Self::WorldPoint => None,
         }
     }
 }
@@ -193,7 +193,7 @@ fn collect_fills(
             Fill::Runner(op) => {
                 runner_fills.insert(op);
             }
-            Fill::SourcePoll => {}
+            Fill::WorldPoint => {}
         }
     }
     Ok((parsed_fills, evaluator_fills, runner_fills))

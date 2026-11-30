@@ -1,0 +1,104 @@
+[
+  {
+    "observer": "telar.std/observe/github-checks/1",
+    "params": {
+      "repo": { "$check": "repo" },
+      "head": { "$check": "head" },
+      "byRepo": { "api": { "owner": "acme", "name": "api", "required": ["build", "test"] } }
+    },
+    "cases": [
+      {
+        "check": "ci.green",
+        "args": { "repo": "api", "head": "abc1234" },
+        "network": [
+          {
+            "path": "/repos/acme/api/commits/abc1234/check-runs",
+            "status": 200,
+            "body": {
+              "check_runs": [
+                { "id": 101, "name": "build", "status": "completed", "conclusion": "success", "html_url": "https://github.com/acme/api/runs/101", "started_at": "2026-11-30T10:00:00Z", "completed_at": "2026-11-30T10:00:40Z" },
+                { "id": 102, "name": "test", "status": "completed", "conclusion": "success", "html_url": "https://github.com/acme/api/runs/102", "started_at": "2026-11-30T10:00:05Z", "completed_at": "2026-11-30T10:01:30Z" }
+              ]
+            }
+          },
+          { "path": "/repos/acme/api/commits/abc1234/status", "status": 200, "body": { "statuses": [] } }
+        ],
+        "ok": true,
+        "evidence": {
+          "refs": [
+            { "kind": "check-run", "id": "101", "url": "https://github.com/acme/api/runs/101" },
+            { "kind": "check-run", "id": "102", "url": "https://github.com/acme/api/runs/102" }
+          ],
+          "durationMs": 90000
+        }
+      },
+      {
+        "check": "ci.green",
+        "args": { "repo": "api", "head": "abc1234" },
+        "network": [
+          {
+            "path": "/repos/acme/api/commits/abc1234/check-runs",
+            "status": 200,
+            "body": {
+              "check_runs": [
+                { "id": 201, "name": "build", "status": "completed", "conclusion": "success" },
+                { "id": 202, "name": "test", "status": "completed", "conclusion": "failure" }
+              ]
+            }
+          },
+          { "path": "/repos/acme/api/commits/abc1234/status", "status": 200, "body": { "statuses": [] } }
+        ],
+        "ok": false,
+        "evidence": { "refs": [{ "kind": "check-run", "id": "201" }, { "kind": "check-run", "id": "202" }] }
+      },
+      {
+        "check": "ci.green",
+        "args": { "repo": "api", "head": "abc1234" },
+        "network": [
+          {
+            "path": "/repos/acme/api/commits/abc1234/check-runs",
+            "status": 200,
+            "body": {
+              "check_runs": [
+                { "name": "build", "status": "completed", "conclusion": "success" },
+                { "name": "test", "status": "in_progress", "conclusion": null }
+              ]
+            }
+          },
+          { "path": "/repos/acme/api/commits/abc1234/status", "status": 200, "body": { "statuses": [] } }
+        ],
+        "ok": null
+      }
+    ]
+  },
+  {
+    "observer": "telar.std/observe/http-status/1",
+    "params": {
+      "project": { "$check": "project" },
+      "head": { "$check": "head" },
+      "byProject": { "web": { "url": "https://web.example.com/health", "expectStatus": 200, "versionField": "version" } }
+    },
+    "cases": [
+      {
+        "check": "production.seen",
+        "args": { "project": "web", "head": "abc1234" },
+        "network": [{ "path": "/health", "status": 200, "body": { "version": "abc1234" } }],
+        "ok": true,
+        "evidence": { "refs": [{ "kind": "http", "url": "https://web.example.com/health" }], "status": 200 }
+      },
+      {
+        "check": "production.seen",
+        "args": { "project": "web", "head": "abc1234" },
+        "network": [{ "path": "/health", "status": 200, "body": { "version": "old0000" } }],
+        "ok": null
+      },
+      {
+        "check": "production.seen",
+        "args": { "project": "web", "head": "abc1234" },
+        "network": [{ "path": "/health", "status": 503, "body": { "version": "abc1234" } }],
+        "ok": false,
+        "evidence": { "refs": [{ "kind": "http", "url": "https://web.example.com/health" }], "status": 503 }
+      }
+    ]
+  }
+]
