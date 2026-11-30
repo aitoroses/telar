@@ -7,6 +7,29 @@ concurrency:
   group: lock-probe-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  mkdir-race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          install_args: just node pnpm
+      - name: race
+        run: |
+          grep PRETTY /etc/os-release
+          for c in mkdir mv rmdir cat; do echo "$c: $(readlink -f "$(command -v "$c")")"; done
+          mkdir --version | head -1
+          bash --version | head -1
+          d="$(mktemp -d)"
+          both=0
+          for i in $(seq 1 500); do
+            mkdir "$d/r.$i" 2>/dev/null & a=$!
+            mkdir "$d/r.$i" 2>/dev/null & b=$!
+            ra=0; rb=0; wait "$a" || ra=$?; wait "$b" || rb=$?
+            if [ "$ra" -eq 0 ] && [ "$rb" -eq 0 ]; then both=$((both + 1)); fi
+          done
+          echo "mkdir race: both succeeded in $both of 500"
+          mkdir "$d/x" && { mkdir "$d/x" && echo "mkdir on an existing dir SUCCEEDED" || echo "mkdir on an existing dir fails (rc=$?)"; }
   loop:
     name: ${{ matrix.test }} ${{ matrix.load }}
     runs-on: ubuntu-latest
