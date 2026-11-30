@@ -29,9 +29,9 @@ jobs:
           - recipe: fmt-check
             tools: just node pnpm
           - recipe: lint
-            tools: just node pnpm ast-grep cargo:ast-bro
+            tools: just node pnpm ast-grep cargo:ast-bro mold
           - recipe: test
-            tools: just node pnpm cargo-nextest cargo:ast-bro
+            tools: just node pnpm cargo-nextest cargo:ast-bro mold
           - recipe: hygiene
             tools: just typos taplo actionlint zizmor yq
     steps:
