@@ -4,7 +4,15 @@
 
 ## Quickstart
 
-Start in an empty directory with `telar` on your `PATH`.
+Install `telar` (macOS arm64, Linux x86_64 or arm64). The script downloads the release binary, checks its sha256 and puts it in `~/.local/bin`; set `TELAR_VERSION=vX.Y.Z` to pin a version or `TELAR_INSTALL_DIR` to choose the folder:
+
+```sh
+curl -fsSL https://github.com/aitoroses/telar/releases/latest/download/install.sh | sh
+```
+
+Every release asset has a build attestation: `gh attestation verify <file> --repo aitoroses/telar`.
+
+Then start in an empty directory with `telar` on your `PATH`.
 
 ### 1. Define a minimal installation
 
@@ -173,7 +181,7 @@ Every verb runs from any directory. It finds its instance from `TELAR_SEAT`, the
 | Anyone | `telar context` | Prints the instance and seat a command resolves to here, and by which rule |
 | Team | `telar update` | Pins the installation imports again in `telar.lock` and refreshes their editor types |
 | Team, CI | `telar check` | Verifies the lock, checks types, admits the spec, runs scenarios and replays. It never writes the lock |
-| Author, CI | `telar build <module.mjs> <types.d.mts> [--out <dir>]` | Packs the installation's module and types into `<name>.telar.json` (`telar.bundle/1`, canonical JSON). It checks that the module loads and exports the installation under its declared name, that both import only `telar/spec`, `telar/std` and `telar/scenario`, and that the types type-check. `telar-module` from the npm package `telar` makes the module |
+| Author, CI | `telar build <module.mjs> <types.d.mts> [--out <dir>]` | Packs the installation's module and types into `<name>.telar.json` (`telar.bundle/1`, canonical JSON). It checks that the module loads and exports the installation under its declared name, that both import only `telar/spec`, `telar/std` and `telar/scenario`, and that the types type-check. `telar-module` from the npm package `@aitoroses/telar`, installed as `telar` with `pnpm add -D telar@npm:@aitoroses/telar@<version>`, makes the module |
 | Author, CI | `telar test` | Runs every scenario the installation's `test` returns, concurrently, and checks each trail proof's SQL rows against the trail. A test with `failsWith` must fail, and its failure must contain that text: it prints `HELD`, and it fails the run if it passes or fails another way |
 | Author, debug | `telar explore --depth <n>` | Explores every world the installation's scenarios reach and prints one `telar.explore.v1` report per scenario |
 | Operator | `telar host [--once]` | Creates the installation home and runs the host loop (or one pass) under `host.lock` |
