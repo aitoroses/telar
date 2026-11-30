@@ -5,7 +5,7 @@ import {
   type QueryRowIssue,
   type QueryRowSchema,
 } from "../query.js";
-import type { StandardSchema } from "../runner.js";
+import type { StandardSchema } from "../standard-schema.js";
 import type { CasePhase } from "../scenario/types.js";
 
 export interface CasesRow {

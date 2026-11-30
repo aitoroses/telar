@@ -1,4 +1,4 @@
-import type { StandardSchema } from "./runner.js";
+import type { StandardSchema } from "./standard-schema.js";
 
 export type QueryRowIssuePath = readonly (PropertyKey | { readonly key: PropertyKey })[];
 

@@ -57,13 +57,15 @@ export {
   type RunnerState,
   type RunnerWakeInput,
   type RunnerWork,
-  type StandardSchema,
-  type StandardSchemaIssue,
-  type StandardSchemaIssuePath,
-  type StandardSchemaResult,
   type StandardValidation,
   validateStandard,
 } from "./runner.js";
+export type {
+  StandardSchema,
+  StandardSchemaIssue,
+  StandardSchemaIssuePath,
+  StandardSchemaResult,
+} from "./standard-schema.js";
 export { formatIsoUtc, parseIsoUtc, zoneOffset } from "./iso.js";
 export {
   ObserverError,
