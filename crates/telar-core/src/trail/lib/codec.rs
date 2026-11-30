@@ -8,7 +8,7 @@ use crate::protocol::{
     JsonNumber, LabelKey, LabelValue, MessageKindName, NonEmptyString, ProtocolName, RecordMode,
     RoleName, StepName,
 };
-use crate::seat::{SeatBinding, SeatHolder, SeatId, SeatLabels};
+use crate::seat::{SeatHolder, SeatId, SeatKey, SeatLabels};
 use core::fmt::Display;
 use std::collections::BTreeMap;
 
@@ -219,13 +219,13 @@ fn parse_seat_bound(o: Obj<'_>) -> Result<Fact, TrailError> {
     o.allow(&["seat_id", "role", "binding", "labels", "holder"])?;
     let b = o.obj("binding")?;
     let binding = match b.str("kind")? {
-        "case" => SeatBinding::Case {
+        "case" => SeatKey::Case {
             case_id: b.kind_id("case_id", CaseId::new)?,
         },
-        "scope" => SeatBinding::Scope {
+        "scope" => SeatKey::Scope {
             scope: b.kind_id("scope", NonEmptyString::new)?,
         },
-        "all" => b.allow(&["kind"]).map(|()| SeatBinding::All)?,
+        "all" => b.allow(&["kind"]).map(|()| SeatKey::All)?,
         other => return Err(malformed(o.1, format!("unknown binding kind {other:?}"))),
     };
     Ok(Fact::SeatBound {
@@ -438,11 +438,11 @@ fn enc_bound(bound: &BoundKey) -> ExactJson {
     }
 }
 
-fn enc_binding(binding: &SeatBinding) -> ExactJson {
+fn enc_binding(binding: &SeatKey) -> ExactJson {
     match binding {
-        SeatBinding::Case { case_id } => payload_pair("kind", "case", "case_id", case_id.as_str()),
-        SeatBinding::Scope { scope } => payload_pair("kind", "scope", "scope", scope.as_str()),
-        SeatBinding::All => ex!("kind" => s("all")),
+        SeatKey::Case { case_id } => payload_pair("kind", "case", "case_id", case_id.as_str()),
+        SeatKey::Scope { scope } => payload_pair("kind", "scope", "scope", scope.as_str()),
+        SeatKey::All => ex!("kind" => s("all")),
     }
 }
 

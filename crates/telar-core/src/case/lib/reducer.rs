@@ -21,8 +21,8 @@ use crate::protocol::{
     ProtocolName, ProtocolSpec, RoleName, ValidatorRegistry, validate_data_map,
 };
 use crate::seat::{
-    EligibleSeat, SeatBinding, SeatHolder, SeatId, SeatLabels, SeatPhase, SeatRecord,
-    ValidatedSeatBinding, ViewKind, seat_eligible_for_case,
+    EligibleSeat, SeatHolder, SeatId, SeatKey, SeatLabels, SeatPhase, SeatRecord, ValidatedSeatKey,
+    ViewKind, seat_eligible_for_case,
 };
 use crate::trail::{AnswerShape, BoundResolution, Fact, MessageOrigin, OpenOrigin};
 use crate::world::{SendOrigin, TimestampMs};
@@ -332,7 +332,7 @@ fn apply_seat_bound(
     table: &mut CaseTable,
     spec: &CasesSpec,
     (seat_id, role): (&SeatId, &RoleName),
-    (binding, labels, holder): (&SeatBinding, &SeatLabels, &SeatHolder),
+    (binding, labels, holder): (&SeatKey, &SeatLabels, &SeatHolder),
 ) -> Result<(), ReplayError> {
     if let Some(seat) = table.seats.get_mut(seat_id) {
         let same_seat = seat.phase() == SeatPhase::Active
@@ -347,17 +347,19 @@ fn apply_seat_bound(
         seat.set_holder(holder.clone());
         return Ok(());
     }
-    if let SeatBinding::Case { case_id } = binding
+    if let SeatKey::Case { case_id } = binding
         && !table.cases.contains_key(case_id)
     {
         return Err(ReplayError::UnknownCase {
             case_id: case_id.as_str().to_owned(),
         });
     }
-    let validated = ValidatedSeatBinding::new(role, binding.clone(), labels.clone(), spec)
-        .map_err(|err| ReplayError::InvalidSeat {
-            seat_id: seat_id.as_str().to_owned(),
-            reason: err.to_string(),
+    let validated =
+        ValidatedSeatKey::new(role, binding.clone(), labels.clone(), spec).map_err(|err| {
+            ReplayError::InvalidSeat {
+                seat_id: seat_id.as_str().to_owned(),
+                reason: err.to_string(),
+            }
         })?;
     let mut record = SeatRecord::new(seat_id.clone(), role.clone(), validated);
     record.set_holder(holder.clone());

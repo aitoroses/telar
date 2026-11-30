@@ -9,7 +9,7 @@ mod tests {
         CaseId, DataMap, ExactJson, MessageKindName, ProtocolName, RoleName,
         StoredInstallationSpec, ValidatorRegistry,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{Entry, Fact, MemoryTrailStore};
     use telar_core::world::{CheckEvaluator, ManualClock, NoEvaluators, SendGate, TimestampMs};
 
@@ -169,7 +169,7 @@ mod tests {
     }
 
     fn seat(eng: &mut Eng, name: &str) -> SeatId {
-        eng.bind_seat(role(name), SeatBinding::All).unwrap().seat_id
+        eng.bind_seat(role(name), SeatKey::All).unwrap().seat_id
     }
 
     #[test]
