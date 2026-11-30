@@ -1162,6 +1162,8 @@ export default {{
   fills: [],
   capabilities: [],
 };
+export const installation = { config: (c) => c };
+export { installation as "closewait" };
 
 export function call(req) {
   return { type: "error", id: req.id, code: "UNKNOWN_POINT", message: "none" };
