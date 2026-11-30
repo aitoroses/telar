@@ -6,14 +6,15 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::path::PathBuf;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use telar_scratch::{Scratch, scratch};
 
     struct FakeServer {
         authority: String,
         hits: Arc<AtomicUsize>,
+        requests: Arc<Mutex<Vec<String>>>,
         handle: JoinHandle<()>,
     }
 
@@ -21,13 +22,16 @@ mod tests {
         listener: &TcpListener,
         max: usize,
         hits: &AtomicUsize,
+        reqs: &Mutex<Vec<String>>,
         respond: &(impl Fn(&str) -> String + Send),
     ) {
         for mut s in (0..max).filter_map(|_| listener.accept().ok().map(|(s, _)| s)) {
             hits.fetch_add(1, Ordering::SeqCst);
             let mut buf = [0_u8; 4096];
             let n = s.read(&mut buf).unwrap_or(0);
-            let resp = respond(&String::from_utf8_lossy(&buf[..n]));
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = respond(&raw);
+            reqs.lock().unwrap().push(raw);
             drop(s.write_all(resp.as_bytes()));
             drop(s.flush());
         }
@@ -37,12 +41,13 @@ mod tests {
         fn spawn(max: usize, respond: impl Fn(&str) -> String + Send + 'static) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let authority = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
-            let hits = Arc::new(AtomicUsize::new(0));
-            let h = Arc::clone(&hits);
-            let handle = thread::spawn(move || serve_requests(&listener, max, &h, &respond));
+            let (hits, requests) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(vec![])));
+            let (h, r) = (Arc::clone(&hits), Arc::clone(&requests));
+            let handle = thread::spawn(move || serve_requests(&listener, max, &h, &r, &respond));
             Self {
                 authority,
                 hits,
+                requests,
                 handle,
             }
         }
@@ -132,7 +137,7 @@ mod tests {
                 "  wake({{ options }}, p) {{\n",
                 "    if (options.catchAndThrow) {{ try {{ p.network({{ url: String(options.url) }}); }} catch {{ throw new Error(\"unrelated boom\"); }} }}\n",
                 "    if (typeof options.rawJson === \"string\") {{ const b = Reflect.get(globalThis, \"__telar_network\") as (s: string) => string; const r = JSON.parse(b(options.rawJson)) as {{ ok: boolean; code?: string; message?: string }}; if (!r.ok) throw new PowerError(r.code ?? \"POWER_ERROR\", r.message ?? \"err\"); return {{ ref: \"raw\", state: \"idle\" }}; }}\n",
-                "    const res = p.network({{ url: String(options.url), ...(options.method ? {{ method: options.method as \"GET\" | \"POST\" }} : {{}}) }});\n",
+                "    const res = p.network({{ url: String(options.url), ...(options.method ? {{ method: options.method as \"GET\" | \"POST\" }} : {{}}), ...(options.authHeader ? {{ headers: {{ Authorization: String(options.authHeader) }} }} : {{}}), ...(options.bearerSecret ? {{ bearerSecret: String(options.bearerSecret) }} : {{}}) }});\n",
                 "    const ex = options.redirUrl ? p.network({{ url: String(options.redirUrl) }}) : undefined;\n",
                 "    return {{ ref: \"r-1\", state: \"idle\", holder: {{ status: String(res.status), body: res.body, hdr: res.headers[\"x-tag\"] ?? \"none\", timed: res.startedAt && res.endedAt ? \"yes\" : \"no\", ...(ex ? {{ redirStatus: String(ex.status), redirLoc: ex.headers.location ?? \"\" }} : {{}}) }} }};\n",
                 "  }}, poll: ({{ ref }}) => ({{ ref, state: \"idle\" }}), end: () => {{}} }});\n",
@@ -302,5 +307,109 @@ mod tests {
         assert_eq!(w.show(&["cases"])["rows"][0]["protocol"], "work");
         let story = w.show(&["case-story", "c-000001"]).to_string();
         assert!(story.contains("source feed key item-1"), "{story}");
+    }
+
+    #[test]
+    fn bearer_secret_is_injected_and_bound_to_matching_origin() {
+        let srv_a = FakeServer::spawn(1, |_| ok_resp("done"));
+        let srv_b = FakeServer::spawn(1, |_| ok_resp("leak"));
+        let grants = format!(
+            "{{acme:{{network:[{{scheme:\"http\",authority:\"{}\",methods:[\"GET\"],pathPrefixes:[\"/api\"],secrets:[\"gh_token\"]}},{{scheme:\"http\",authority:\"{}\",methods:[\"GET\"],pathPrefixes:[\"/hook\"]}}]}}}}",
+            srv_a.authority, srv_b.authority
+        );
+        let inst = net_inst(NET, &grants);
+        let url_a = format!("http://{}/api", srv_a.authority);
+        let url_b = format!("http://{}/hook", srv_b.authority);
+
+        let w = World::new(
+            "net-sec-ok",
+            &inst,
+            &cfg_for(&json!({"url": url_a, "bearerSecret": "gh_token"})),
+        );
+        fs::create_dir_all(w.xdg[0].join("telar/acme")).unwrap();
+        fs::write(
+            w.xdg[0].join("telar/acme/secrets.json"),
+            r#"{"gh_token":"sec-xyz"}"#,
+        )
+        .unwrap();
+        w.telar().args(["host", "--once"]).assert().code(0);
+        let seen = srv_a.requests.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(seen.contains("authorization: bearer sec-xyz"), "{seen}");
+        assert!(!w.last_holder().to_string().contains("sec-xyz"));
+        assert_eq!(srv_a.finish(), 1);
+
+        let cross = run_refusal(
+            "net-sec-cross",
+            &inst,
+            &json!({"url": url_b, "bearerSecret": "gh_token"}),
+        );
+        assert_eq!(cross["code"], "SECRET_NOT_GRANTED");
+        let fix = cross["fix"].as_str().unwrap();
+        assert!(
+            fix.contains("roster.grants[\"acme\"].network") && fix.contains("gh_token"),
+            "{fix}"
+        );
+        assert_eq!(srv_b.hits(), 0);
+        assert_eq!(
+            run_refusal(
+                "net-sec-other",
+                &inst,
+                &json!({"url": url_a, "bearerSecret": "other"})
+            )["code"],
+            "SECRET_NOT_GRANTED"
+        );
+    }
+
+    #[test]
+    fn bearer_secret_refuses_missing_corrupt_and_ungranted_without_oracle() {
+        let grants = r#"{acme:{network:[{scheme:"http",authority:"127.0.0.1:1",methods:["GET"],pathPrefixes:["/api"],secrets:["gh_token","missing"]}]}}"#;
+        let inst = net_inst(NET, grants);
+        let u = "http://127.0.0.1:1/api";
+        let miss = run_refusal(
+            "net-sec-miss",
+            &inst,
+            &json!({"url": u, "bearerSecret": "missing"}),
+        );
+        assert_eq!(miss["code"], "SECRET_NOT_FOUND");
+        assert!(miss["fix"].as_str().unwrap().contains("secrets.json"));
+
+        let w_bad = World::new(
+            "net-sec-bad",
+            &inst,
+            &cfg_for(&json!({"url": u, "bearerSecret": "gh_token"})),
+        );
+        fs::create_dir_all(w_bad.xdg[0].join("telar/acme")).unwrap();
+        fs::write(w_bad.xdg[0].join("telar/acme/secrets.json"), "{bad").unwrap();
+        assert_eq!(w_bad.host_refusal()["code"], "SECRET_ERROR");
+
+        let oracle = run_refusal(
+            "net-sec-oracle",
+            &net_inst(NET, "{}"),
+            &json!({"url": u, "bearerSecret": "missing"}),
+        );
+        assert_eq!(oracle["code"], "GRANT_REFUSED");
+    }
+
+    #[test]
+    fn bearer_secret_refuses_non_loopback_http_and_auth_header_conflict() {
+        let grants = r#"{acme:{network:[{scheme:"http",authority:"example.com",methods:["GET"],pathPrefixes:["/api"],secrets:["gh_token"]},{scheme:"http",authority:"127.0.0.1.evil.test",methods:["GET"],pathPrefixes:["/api"],secrets:["gh_token"]},{scheme:"http",authority:"127.0.0.1:1",methods:["GET"],pathPrefixes:["/api"],secrets:["gh_token"]}]}}"#;
+        let inst = net_inst(NET, grants);
+        for (tag, opts) in [
+            (
+                "net-sec-http",
+                json!({"url": "http://example.com/api", "bearerSecret": "gh_token"}),
+            ),
+            (
+                "net-sec-spoof",
+                json!({"url": "http://127.0.0.1.evil.test/api", "bearerSecret": "gh_token"}),
+            ),
+            (
+                "net-sec-both",
+                json!({"url": "http://127.0.0.1:1/api", "bearerSecret": "gh_token", "authHeader": "Bearer x"}),
+            ),
+        ] {
+            let r = run_refusal(tag, &inst, &opts);
+            assert_eq!(r["code"], "INVALID_NETWORK_REQUEST", "{tag}: {r}");
+        }
     }
 }

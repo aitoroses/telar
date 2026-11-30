@@ -1,5 +1,6 @@
 use super::config::HostConfig;
 use super::draft::OpenedTrail;
+use super::home::InstallationHome;
 use super::js_transport::JsTransport;
 use super::refusal::cli_refusal;
 use super::runner_impl::InstallationWorld;
@@ -300,6 +301,7 @@ fn recorded_events(opened: &OpenedTrail) -> Result<BTreeMap<String, Recorded>, S
 pub(super) fn poll_sources(
     opened: &mut OpenedTrail,
     config: &HostConfig,
+    home: &InstallationHome,
     reports: &mut SourceReports,
     err: &mut impl Write,
 ) -> Result<(), String> {
@@ -308,7 +310,7 @@ pub(super) fn poll_sources(
     }
     let mut recorded = recorded_events(opened)?;
     let now = format_utc_iso(opened.engine.clock_mut().now_utc_ms().as_i64());
-    let mut world = match InstallationWorld::open(config) {
+    let mut world = match InstallationWorld::open(config, home) {
         Ok(world) => world,
         Err(message) => return reports.report(err, "*", "", message),
     };
