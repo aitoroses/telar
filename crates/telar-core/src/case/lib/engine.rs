@@ -29,7 +29,7 @@ use crate::protocol::{
     ProtocolSpec, RoleName, SchemaName, StateName, ValidatorRegistry,
 };
 use crate::seat::{
-    SeatBinding, SeatError, SeatId, SeatLabels, SeatPhase, SeatRecord, SeatView,
+    SeatBinding, SeatError, SeatHolder, SeatId, SeatLabels, SeatPhase, SeatRecord, SeatView,
     ValidatedSeatBinding,
 };
 use crate::trail::{
@@ -991,11 +991,43 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             role,
             binding,
             labels,
+            holder: SeatHolder::new(),
         };
         self.stage(&mut staged, "bind-seat", fact)?;
         let entries = self.commit_batch(staged)?;
         self.next_seat = self.next_seat.saturating_add(1);
         Ok(BoundSeat { seat_id, entries })
+    }
+
+    pub fn hold_seat(
+        &mut self,
+        seat_id: &SeatId,
+        holder: SeatHolder,
+    ) -> Result<Vec<Entry>, EngineError> {
+        let seat = match self.reducer.table().seats.get(seat_id) {
+            None => {
+                return Err(EngineError::UnknownSeat {
+                    seat_id: seat_id.as_str().to_owned(),
+                });
+            }
+            Some(s) if s.phase() != SeatPhase::Active => {
+                return Err(EngineError::SeatClosed {
+                    seat_id: seat_id.as_str().to_owned(),
+                });
+            }
+            Some(s) if s.holder() == &holder => return Ok(Vec::new()),
+            Some(s) => s,
+        };
+        let fact = Fact::SeatBound {
+            seat_id: seat_id.clone(),
+            role: seat.role().clone(),
+            binding: seat.binding().clone(),
+            labels: seat.labels().clone(),
+            holder,
+        };
+        let mut staged = self.begin_batch()?;
+        self.stage(&mut staged, "bind-seat", fact)?;
+        self.commit_batch(staged)
     }
 
     pub fn close_seat(&mut self, seat_id: &SeatId) -> Result<Vec<Entry>, EngineError> {
