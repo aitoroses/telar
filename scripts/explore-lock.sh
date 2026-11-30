@@ -24,11 +24,11 @@ release() {
     ticket=""
   fi
   if [ -n "$lock" ]; then
-    local held_lock="$lock"
+    local held_lock="$lock" pid=""
     lock=""
-    if [ ! -e "$held_lock/pid" ] || [ "$(cat "$held_lock/pid" 2>/dev/null || true)" = "$$" ]; then
-      rm -f "$held_lock/pid" "$held_lock/pid.$$"
-      rmdir "$held_lock" 2>/dev/null || true
+    read -r pid 2>/dev/null <"$held_lock" || true
+    if [ "$pid" = "$$" ]; then
+      rm -f "$held_lock"
     fi
   fi
 }
@@ -37,24 +37,27 @@ trap release EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+claim() {
+  (set -C && printf '%s\n' "$$" >"$1") 2>/dev/null
+}
+
 clear_slot() {
-  rm -f "$1/pid"
-  rmdir "$1" 2>/dev/null || true
+  rm -f "$1" 2>/dev/null || true
 }
 
 missing=()
 live_pid=""
 cleared=0
 check_slot() {
-  local i="$1" slot="$base.$1" pid
+  local i="$1" slot="$base.$1" pid="" again=""
   live_pid=""
-  [ -d "$slot" ] || return 0
-  pid="$(cat "$slot/pid" 2>/dev/null || true)"
+  [ -e "$slot" ] || return 0
+  read -r pid 2>/dev/null <"$slot" || true
   if [[ "$pid" =~ ^[0-9]+$ ]]; then
     missing[i]=0
     if kill -0 "$pid" 2>/dev/null; then
       live_pid="$pid"
-    elif [ "$(cat "$slot/pid" 2>/dev/null || true)" = "$pid" ]; then
+    elif read -r again 2>/dev/null <"$slot" && [ "$again" = "$pid" ]; then
       clear_slot "$slot"
       cleared=1
     fi
@@ -75,13 +78,11 @@ tickets() {
 take_ticket() {
   local n
   mkdir -p "$queue"
-  printf '%s\n' "$$" >"$queue/pid.$$"
   n="$(tickets | tail -n 1)"
   n=$((${n:-0} + 1))
-  until ln "$queue/pid.$$" "$queue/$n" 2>/dev/null; do
+  until claim "$queue/$n"; do
     n=$((n + 1))
   done
-  rm -f "$queue/pid.$$"
   ticket="$queue/$n"
 }
 
@@ -91,7 +92,8 @@ count_ahead() {
   ahead=0
   for t in $(tickets); do
     [ "$queue/$t" != "$ticket" ] || return 0
-    pid="$(cat "$queue/$t" 2>/dev/null || true)"
+    pid=""
+    read -r pid 2>/dev/null <"$queue/$t" || true
     [ -n "$pid" ] || continue
     if kill -0 "$pid" 2>/dev/null; then
       ahead=$((ahead + 1))
@@ -115,14 +117,14 @@ while [ -z "$lock" ]; do
       cmd="$(ps -o comm= -p "$live_pid" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
       holders="$holders $i:$live_pid"
       waiting="${waiting}waiting for $base.$i held by pid $live_pid (${cmd:-unknown})"$'\n'
-    elif [ ! -d "$base.$i" ]; then
+    elif [ ! -e "$base.$i" ]; then
       free=$((free + 1))
     fi
   done
   count_ahead
   if [ "$ahead" -lt "$free" ]; then
     for i in $(seq 1 "$slots"); do
-      if mkdir "$base.$i" 2>/dev/null; then
+      if claim "$base.$i"; then
         lock="$base.$i"
         break
       fi
@@ -137,8 +139,5 @@ while [ -z "$lock" ]; do
 done
 rm -f "$ticket"
 ticket=""
-
-printf '%s\n' "$$" >"$lock/pid.$$"
-mv -f "$lock/pid.$$" "$lock/pid"
 
 "$@"
