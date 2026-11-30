@@ -79,7 +79,11 @@ if [ -n "$packages" ]; then
   filter=(-E "$expr")
 fi
 
-scripts/explore-lock.sh cargo nextest run --workspace --locked ${filter[@]+"${filter[@]}"}
+lock=()
+if [ -z "$packages" ] || [[ " $packages " == *" telar-core "* ]]; then
+  lock=(scripts/explore-lock.sh)
+fi
+${lock[@]+"${lock[@]}"} cargo nextest run --workspace --locked ${filter[@]+"${filter[@]}"}
 cargo test --doc --workspace --locked
 
 if [ -z "$packages" ] || [[ " $packages " == *" telar-cli "* ]]; then
