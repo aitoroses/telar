@@ -1,6 +1,6 @@
 use super::{
     DEFAULT_CALL_TIMEOUT, ProcessError, WAIT_POLL_STEP, read_bounded_stderr, remaining_until,
-    timeout_ms,
+    spawn_error, timeout_ms,
 };
 use core::time::Duration;
 use std::io::{Read, Write};
@@ -145,10 +145,8 @@ fn spawn_one_shot(req: &CommandRequest) -> Result<Child, ProcessError> {
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);
     }
-    cmd.spawn().map_err(|err| ProcessError::Spawn {
-        executable: req.executable.clone(),
-        message: err.to_string(),
-    })
+    cmd.spawn()
+        .map_err(|err| spawn_error(&req.executable, &err))
 }
 
 fn start_reader<R: Read + Send + 'static>(pipe: Option<R>, limit: usize) -> PipeCapture {

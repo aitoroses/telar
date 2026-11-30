@@ -48,6 +48,7 @@ impl CommandExecutor for GrantedProcessExecutor {
                 detail: err.to_string(),
             },
             ProcessError::InvalidLine { .. }
+            | ProcessError::NotFound { .. }
             | ProcessError::Spawn { .. }
             | ProcessError::TimedOut { .. }
             | ProcessError::Crashed { .. }

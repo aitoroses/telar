@@ -1505,4 +1505,80 @@ export default {{
         assert_eq!(lead_view["debts"], json!([]));
         assert_eq!(lead_view["cases"][0]["state"], json!("closed"));
     }
+
+    fn write_missing_runner_config(world: &FakeWorld, seating_body: &str) {
+        if !world.config_dir.join("installation.js").exists() {
+            write_installation_module(world);
+        }
+        let cfg = format!(
+            r#"import {{ workSpec }} from "./installation.js";
+
+export default {{
+  name: "acme",
+  spec: workSpec,
+  initialCases: [
+    {{ kind: "open", protocol: "work", data: {{ title: "Ship host" }} }},
+  ],
+  seating: {{
+    {seating_body}
+    roles: {{ worker: {{ binding: "case" }} }},
+  }},
+}};
+"#
+        );
+        fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    fn missing_runner_refusal(world: &FakeWorld) -> Value {
+        let out = world
+            .telar()
+            .args(["host", "--once"])
+            .assert()
+            .code(1)
+            .get_output()
+            .stderr
+            .clone();
+        let refusal: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(refusal["code"], json!("RUNNER_NOT_FOUND"), "{refusal}");
+        refusal
+    }
+
+    #[test]
+    fn host_refuses_a_missing_runner_with_a_code_and_a_fix() {
+        let world = FakeWorld::new("host-missing-bb-default");
+        write_missing_runner_config(&world, "");
+        let refusal = missing_runner_refusal(&world);
+        assert!(refusal["message"].as_str().unwrap().contains("\"bb\""));
+        let fix = refusal["fix"].as_str().unwrap();
+        assert!(fix.contains("bb") && fix.contains("seating.bbBin") && fix.contains("claude"));
+
+        let missing_bin = world.root.join("no-such-bb");
+        write_missing_runner_config(
+            &world,
+            &format!(
+                "runner: \"bb\", bbBin: {:?},",
+                missing_bin.to_str().unwrap()
+            ),
+        );
+        let explicit = missing_runner_refusal(&world);
+        assert!(
+            explicit["message"]
+                .as_str()
+                .unwrap()
+                .contains(missing_bin.to_str().unwrap())
+        );
+        assert!(explicit["fix"].as_str().unwrap().contains("seating.bbBin"));
+
+        let claude_world = FakeWorld::new("host-missing-claude");
+        write_missing_runner_config(&claude_world, "runner: \"claude\",");
+        let claude_refusal = missing_runner_refusal(&claude_world);
+        assert!(
+            claude_refusal["message"]
+                .as_str()
+                .unwrap()
+                .contains("\"claude\"")
+        );
+        let claude_fix = claude_refusal["fix"].as_str().unwrap();
+        assert!(claude_fix.contains("seating.claudeBin") && claude_fix.contains("bb"));
+    }
 }

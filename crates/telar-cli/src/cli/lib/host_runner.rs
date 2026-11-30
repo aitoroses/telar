@@ -1,5 +1,6 @@
 use super::config::{HostConfig, RoleSeatingConfig};
 use super::home::InstallationHome;
+use super::refusal::{cli_refusal, render_refusal};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::env;
@@ -7,7 +8,7 @@ use std::path::Path;
 use telar_core::case::{DebtSubject, OpenDebt, SeatDelivery, SeatMessage};
 use telar_core::protocol::{ExactJson, parse_exact_json};
 use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
-use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
+use telar_powers::process::{CommandOutput, CommandRequest, ProcessError, ProcessPower};
 use telar_std::host::{
     BbProjection, BbSpawnSpec, ClaudeCodeRunner, ClaudeTurnResult, ClaudeTurnSpec, LocalSeatState,
     NudgePhase, PassOutcome, SeatAddress, SeatCli, SeatRunnerKind, SeatWork, TELAR_SEAT_ENV,
@@ -23,22 +24,28 @@ pub(super) struct ActiveSeatInfo {
     pub unread_lines: Vec<String>,
 }
 
-pub(super) fn run_granted_command(
+enum ExecError {
+    Setup(String),
+    Process(ProcessError),
+}
+
+fn exec_granted_command(
     executable: &str,
     args: &[String],
     env: Vec<(String, String)>,
     cwd: Option<&Path>,
     stdin: Option<&str>,
-) -> Result<CommandOutput, String> {
-    let allowed = AllowedCommand::new(executable, args.to_vec())
-        .map_err(|e| format!("RUNNER_ERROR: invalid command {executable:?}: {e}"))?;
+) -> Result<CommandOutput, ExecError> {
+    let allowed = AllowedCommand::new(executable, args.to_vec()).map_err(|e| {
+        ExecError::Setup(format!("RUNNER_ERROR: invalid command {executable:?}: {e}"))
+    })?;
     let kind = PowerKind::Process {
         allowed_execs: vec![allowed],
     };
     let grant = GrantIssuer::new(vec![kind.clone()])
         .issue(kind)
-        .map_err(|e| e.to_string())?;
-    let power = ProcessPower::from_grant(grant).map_err(|e| e.to_string())?;
+        .map_err(|e| ExecError::Setup(e.to_string()))?;
+    let power = ProcessPower::from_grant(grant).map_err(|e| ExecError::Setup(e.to_string()))?;
     let mut req = CommandRequest::new(executable, args.to_vec()).with_env(env);
     if let Some(dir) = cwd {
         req = req.with_cwd(dir.to_path_buf());
@@ -46,9 +53,63 @@ pub(super) fn run_granted_command(
     if let Some(input) = stdin {
         req = req.with_stdin(input);
     }
-    power
-        .run_command(&req)
-        .map_err(|e| format!("RUNNER_ERROR: {e}"))
+    power.run_command(&req).map_err(ExecError::Process)
+}
+
+fn run_granted_command(
+    executable: &str,
+    args: &[String],
+    env: Vec<(String, String)>,
+    cwd: Option<&Path>,
+    stdin: Option<&str>,
+) -> Result<CommandOutput, String> {
+    exec_granted_command(executable, args, env, cwd, stdin).map_err(|err| match err {
+        ExecError::Setup(msg) => msg,
+        ExecError::Process(e) => format!("RUNNER_ERROR: {e}"),
+    })
+}
+
+fn run_runner_command(
+    config: &HostConfig,
+    runner: SeatRunnerKind,
+    args: &[String],
+    env: Vec<(String, String)>,
+    stdin: Option<&str>,
+) -> Result<CommandOutput, String> {
+    let executable = match runner {
+        SeatRunnerKind::Bb => config.seating.bb_bin.as_str(),
+        SeatRunnerKind::ClaudeCode => config.seating.claude_bin.as_str(),
+    };
+    exec_granted_command(executable, args, env, Some(&config.checkout_dir), stdin).map_err(|err| {
+        match err {
+            ExecError::Setup(msg) => msg,
+            ExecError::Process(e) => format_runner_process_error(runner, e),
+        }
+    })
+}
+
+fn format_runner_process_error(runner: SeatRunnerKind, err: ProcessError) -> String {
+    match err {
+        ProcessError::NotFound { executable } => missing_runner_refusal(runner, &executable),
+        ProcessError::CommandNotGranted { .. }
+        | ProcessError::InvalidLine { .. }
+        | ProcessError::Spawn { .. }
+        | ProcessError::TimedOut { .. }
+        | ProcessError::Crashed { .. }
+        | ProcessError::Io { .. } => format!("RUNNER_ERROR: {err}"),
+    }
+}
+
+fn missing_runner_refusal(runner: SeatRunnerKind, executable: &str) -> String {
+    let (name, bin_key, other) = match runner {
+        SeatRunnerKind::Bb => ("bb", "seating.bbBin", "claude"),
+        SeatRunnerKind::ClaudeCode => ("claude", "seating.claudeBin", "bb"),
+    };
+    let message = format!("{name} runner {executable:?} was not found");
+    let fix = format!(
+        "Install {name} on PATH, set {bin_key} in telar.config.ts, or configure seating.runner: {other:?} (or manual: true on each role)."
+    );
+    render_refusal(&cli_refusal("RUNNER_NOT_FOUND", message, fix))
 }
 
 pub(super) fn observe_check_command(
@@ -128,13 +189,7 @@ pub(super) fn archive_ended_bb_threads(
         let prefix = BbProjection::thread_prefix(&config.name, seat_id);
         if let Some(thread) = threads.iter().find(|t| t.title.starts_with(&prefix)) {
             let args = BbProjection::archive_args(&thread.id);
-            let out = run_granted_command(
-                &config.seating.bb_bin,
-                &args,
-                Vec::new(),
-                Some(&config.checkout_dir),
-                None,
-            )?;
+            let out = run_runner_command(config, SeatRunnerKind::Bb, &args, Vec::new(), None)?;
             if out.exit_code() != 0 {
                 return Err(format!(
                     "RUNNER_ERROR: bb thread archive {} failed: {}",
@@ -149,13 +204,7 @@ pub(super) fn archive_ended_bb_threads(
 
 fn list_bb_threads(config: &HostConfig) -> Result<Vec<ThreadSnapshot>, String> {
     let args = BbProjection::list_args(config.seating.parent_thread.as_deref());
-    let out = run_granted_command(
-        &config.seating.bb_bin,
-        &args,
-        Vec::new(),
-        Some(&config.checkout_dir),
-        None,
-    )?;
+    let out = run_runner_command(config, SeatRunnerKind::Bb, &args, Vec::new(), None)?;
     if out.exit_code() != 0 {
         return Err(format!(
             "RUNNER_ERROR: bb thread list failed: {}",
@@ -252,13 +301,7 @@ fn spawn_bb_seat(
     let spec = build_bb_spawn_spec(config, seat, prompt_file);
     let args = BbProjection::spawn_args(&spec);
     let env = vec![(TELAR_SEAT_ENV.to_owned(), addr.format_env())];
-    let out = run_granted_command(
-        &config.seating.bb_bin,
-        &args,
-        env,
-        Some(&config.checkout_dir),
-        None,
-    )?;
+    let out = run_runner_command(config, SeatRunnerKind::Bb, &args, env, None)?;
     if out.exit_code() != 0 {
         return Err(format!(
             "RUNNER_ERROR: bb thread spawn failed: {}",
@@ -335,13 +378,7 @@ fn tell_bb_seat(
     let body = nudge_prompt(cli, kind, digest, &seat.debt_lines, &seat.unread_lines);
     let args = BbProjection::tell_args(thread_id);
     let env = vec![(TELAR_SEAT_ENV.to_owned(), addr.format_env())];
-    let out = run_granted_command(
-        &config.seating.bb_bin,
-        &args,
-        env,
-        Some(&config.checkout_dir),
-        Some(&body),
-    )?;
+    let out = run_runner_command(config, SeatRunnerKind::Bb, &args, env, Some(&body))?;
     if out.exit_code() != 0 {
         return Err(format!(
             "RUNNER_ERROR: bb thread tell {thread_id} failed: {}",
@@ -427,13 +464,7 @@ fn invoke_claude_turn(
     };
     let args = ClaudeCodeRunner::turn_args(&spec);
     let env = vec![(TELAR_SEAT_ENV.to_owned(), addr.format_env())];
-    let out = run_granted_command(
-        &config.seating.claude_bin,
-        &args,
-        env,
-        Some(&config.checkout_dir),
-        None,
-    )?;
+    let out = run_runner_command(config, SeatRunnerKind::ClaudeCode, &args, env, None)?;
     if out.exit_code() != 0 {
         return Err(format!(
             "RUNNER_ERROR: claude turn failed (exit {}): {}",
