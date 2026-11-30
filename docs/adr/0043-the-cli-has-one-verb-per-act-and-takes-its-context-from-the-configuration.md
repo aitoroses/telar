@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. User, 2026-11-29. Built verb by verb; until each lands, `telar --help` and skills/telar describe the verbs the binary has.
+Amended. User, 2026-11-29. Built verb by verb; until each lands, `telar --help` and skills/telar describe the verbs the binary has.
 
 ## Decision
 
@@ -26,3 +26,7 @@ A terminal gets a rendered view, and a pipe gets JSON. A refusal is `{"code","me
 
 - Deleted as each verb lands: `--plugin`, `--exec`, `--arg`, `--trail`, `--spec`, `--installation` and `--json`; the `draft` and `check` verbs; the `scenario` namespace; and `apply` as a user verb.
 - [ADR 0036](0036-a-trail-shows-each-seat-and-its-host-only-what-the-engine-queries-return.md) §7 is deleted when `--plugin` leaves.
+
+## Amended
+
+[ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) amends the verbs: `telar show` is always the seat view and `telar status` is the host view, and both read the trail directly. `telar use` and `telar context` set and print the active instance, `telar update` rewrites the lock, `telar query <name> [args]` replaces `telar show <query>`, and `telar build` writes the bundle. The context comes from `TELAR_SEAT`, the runner's identity, `telar.config.ts` walking up, or `telar use`, and a person without a seat may pass `--seat`.

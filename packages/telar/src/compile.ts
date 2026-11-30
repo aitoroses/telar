@@ -1,3 +1,4 @@
+import { isValidEvaluatorId } from "./evaluator.js";
 import type {
   AckDef,
   AnyAction,
@@ -9,6 +10,7 @@ import type {
   MissActionDef,
   MissArgInput,
 } from "./pieces.js";
+import { isValidActionId } from "./pieces.js";
 import type { AnyProtocol, BindingFieldOf, Effect, Need, ProtocolDataInput } from "./protocol.js";
 import type {
   AnyContract,
@@ -67,8 +69,6 @@ const ID_RE = /^[a-z][a-z0-9-]*$/;
 const NS_ID_RE = /^[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*$/;
 const NS_OR_ID_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)?$/;
 const VALIDATOR_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*\/[a-z][a-z0-9-]*\/[1-9][0-9]*$/;
-const ACTION_ID_RE =
-  /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*\/action\/[a-z][a-z0-9-]*\/[1-9][0-9]*$/;
 const OBSERVER_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*\/(?:[a-z][a-z0-9-]*\/)+[1-9][0-9]*$/;
 const LOGIC_PREFIXES = new Set(["#", "/", "^", "!", ">", "&"]);
 const THEN = "then" as const;
@@ -509,8 +509,11 @@ function registerCheck(ctx: CompileCtx, c: AnyCheck, path: string): string {
   checkNsOrId(c.id, `${path}.id`);
   const input = lowerContract(ctx, c.input, `${path}.input`);
   if (c.evaluator !== undefined) {
-    if (!VALIDATOR_RE.test(c.evaluator) && !NS_ID_RE.test(c.evaluator)) {
-      fail(`${path}.evaluator`, `invalid evaluator id ${JSON.stringify(c.evaluator)}`);
+    if (!VALIDATOR_RE.test(c.evaluator) && !isValidEvaluatorId(c.evaluator)) {
+      fail(
+        `${path}.evaluator`,
+        `evaluator id ${JSON.stringify(c.evaluator)} must be a std evaluator telar.std/<name>/<v> or <installation>/evaluator/<name>/<v>`,
+      );
     }
   }
   if (c.evaluator !== undefined && c.observe !== undefined) {
@@ -539,7 +542,7 @@ function registerCheck(ctx: CompileCtx, c: AnyCheck, path: string): string {
 }
 
 function registerAction(ctx: CompileCtx, a: AnyAction, path: string): string {
-  if (!ACTION_ID_RE.test(a.id)) {
+  if (!isValidActionId(a.id)) {
     fail(
       `${path}.id`,
       `action id ${JSON.stringify(a.id)} must match <installation>/action/<name>/<version>; std actions are telar.std/action/<name>/1`,
@@ -1254,11 +1257,20 @@ function lowerNetworkGrant(g: NetworkGrantDecl, path: string): NetworkGrantDecl 
       }
     }
   }
+  if (g.secrets !== undefined) {
+    for (let i = 0; i < g.secrets.length; i += 1) {
+      const s = g.secrets[i];
+      if (s === undefined || s.length === 0 || s.trim() !== s) {
+        fail(`${path}.secrets[${i}]`, `invalid secret name ${JSON.stringify(s)}`);
+      }
+    }
+  }
   return {
     ...(g.scheme !== undefined ? { scheme: g.scheme } : {}),
     authority: g.authority,
     ...(g.methods !== undefined ? { methods: g.methods } : {}),
     ...(g.pathPrefixes !== undefined ? { pathPrefixes: g.pathPrefixes } : {}),
+    ...(g.secrets !== undefined ? { secrets: g.secrets } : {}),
   };
 }
 
@@ -1303,6 +1315,7 @@ function lowerGranteeGrants(g: GranteeGrantsDecl, path: string): GranteeGrantsDe
       ? { network: g.network.map((item, i) => lowerNetworkGrant(item, `${path}.network[${i}]`)) }
       : {}),
     ...(g.clock !== undefined ? { clock: g.clock } : {}),
+    ...(g.read !== undefined ? { read: g.read } : {}),
     ...(g.git !== undefined ? { git: lowerGitGrant(g.git, `${path}.git`) } : {}),
   };
 }

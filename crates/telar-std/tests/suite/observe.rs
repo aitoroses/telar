@@ -1,0 +1,295 @@
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use telar_core::protocol::{CheckObserveDecl, DataMap, ObserverId, parse_exact_json};
+    use telar_std::effects::{EffectExecError, HttpExecutor, StdHttpRequest, StdHttpResponse};
+    use telar_std::observe::{
+        GITHUB_CHECKS_OBSERVER, HTTP_STATUS_OBSERVER, ObserverAnswer, ObserverContext,
+        SecretResolver, run_observer,
+    };
+
+    const STD_HTTP: &str = include_str!("../../../../docs/design/observers/std-http.json");
+
+    struct StubReply {
+        path: String,
+        status: u16,
+        body: Value,
+    }
+
+    struct StubHttp {
+        responses: BTreeMap<String, Result<StdHttpResponse, EffectExecError>>,
+        require_bearer: Option<String>,
+    }
+
+    impl StubHttp {
+        fn ok(entries: Vec<StubReply>) -> Self {
+            let mut responses = BTreeMap::new();
+            for entry in entries {
+                let text = match entry.body {
+                    Value::String(s) => s,
+                    Value::Null
+                    | Value::Bool(_)
+                    | Value::Number(_)
+                    | Value::Array(_)
+                    | Value::Object(_) => entry.body.to_string(),
+                };
+                responses.insert(
+                    entry.path,
+                    Ok(StdHttpResponse {
+                        status: entry.status,
+                        body: text,
+                    }),
+                );
+            }
+            Self {
+                responses,
+                require_bearer: None,
+            }
+        }
+
+        fn denied() -> Self {
+            let mut responses = BTreeMap::new();
+            responses.insert(
+                String::from("*"),
+                Err(EffectExecError::NotGranted {
+                    detail: String::from("network origin not granted"),
+                }),
+            );
+            Self {
+                responses,
+                require_bearer: None,
+            }
+        }
+        fn check_bearer(&self, req: &StdHttpRequest) -> Result<(), EffectExecError> {
+            let Some(expected) = &self.require_bearer else {
+                return Ok(());
+            };
+            let expected_hdr = format!("Bearer {expected}");
+            let matched = req
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == &expected_hdr);
+            if matched {
+                return Ok(());
+            }
+            Err(EffectExecError::Transport {
+                detail: format!("missing expected bearer header in {:?}", req.headers),
+            })
+        }
+    }
+
+    impl HttpExecutor for StubHttp {
+        fn request(&self, req: &StdHttpRequest) -> Result<StdHttpResponse, EffectExecError> {
+            self.check_bearer(req)?;
+            if let Some(res) = self.responses.get(&req.path) {
+                return res.clone();
+            }
+            if let Some(res) = self.responses.get("*") {
+                return res.clone();
+            }
+            Err(EffectExecError::Transport {
+                detail: format!("unmatched path {}", req.path),
+            })
+        }
+    }
+
+    struct StubSecrets {
+        map: BTreeMap<String, String>,
+    }
+
+    impl SecretResolver for StubSecrets {
+        fn resolve(&self, secret_ref: &str) -> Result<Option<String>, String> {
+            Ok(self.map.get(secret_ref).cloned())
+        }
+    }
+
+    fn data_map(val: &Value) -> DataMap {
+        parse_exact_json(&val.to_string())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone()
+    }
+
+    fn observe_decl(observer: &str, params: &Value) -> CheckObserveDecl {
+        CheckObserveDecl {
+            observer: ObserverId::new(observer).unwrap(),
+            params: data_map(params),
+        }
+    }
+
+    fn github_params(secret_ref: Option<&str>) -> Value {
+        let mut base = json!({
+            "repo": { "$check": "repo" },
+            "head": { "$check": "head" },
+            "byRepo": {
+                "api": { "owner": "acme", "name": "api", "required": ["build", "test"] }
+            }
+        });
+        if let Some(sref) = secret_ref
+            && let Some(obj) = base.as_object_mut()
+        {
+            obj.insert(String::from("secretRef"), json!(sref));
+        }
+        base
+    }
+
+    fn github_stub(runs: &Value) -> StubHttp {
+        StubHttp::ok(vec![
+            StubReply {
+                path: String::from("/repos/acme/api/commits/abc1234/check-runs"),
+                status: 200,
+                body: json!({ "check_runs": runs }),
+            },
+            StubReply {
+                path: String::from("/repos/acme/api/commits/abc1234/status"),
+                status: 200,
+                body: json!({ "statuses": [] }),
+            },
+        ])
+    }
+
+    fn stub_network(case: &Value) -> StubHttp {
+        let replies = case["network"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| StubReply {
+                path: r["path"].as_str().unwrap().to_owned(),
+                status: serde_json::from_value(r["status"].clone()).unwrap(),
+                body: r["body"].clone(),
+            });
+        StubHttp::ok(replies.collect())
+    }
+
+    fn evidence_json(answer: &ObserverAnswer) -> Option<Value> {
+        let evidence = answer.evidence.as_ref()?;
+        Some(serde_json::from_str(&evidence.to_exact_json().to_json_string()).unwrap())
+    }
+
+    #[test]
+    fn std_http_observers_keep_the_observer_contract() {
+        let suites: Value = serde_json::from_str(STD_HTTP).unwrap();
+        for suite in suites.as_array().unwrap() {
+            let obs = observe_decl(suite["observer"].as_str().unwrap(), &suite["params"]);
+            for case in suite["cases"].as_array().unwrap() {
+                let http = stub_network(case);
+                let ctx = ObserverContext {
+                    http: Some(&http),
+                    secrets: None,
+                };
+                let args = data_map(&case["args"]);
+                let answer = run_observer(&obs, &args, &ctx).unwrap();
+                let again = run_observer(&obs, &args, &ctx).unwrap();
+                assert_eq!(answer, again, "pure: {case}");
+                assert_eq!(answer.ok, case["ok"].as_bool(), "answer: {case}");
+                assert_eq!(
+                    evidence_json(&answer).as_ref(),
+                    case.get("evidence"),
+                    "evidence: {case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn github_checks_token_missing_token_and_refused_grant() {
+        let args = data_map(&json!({ "repo": "api", "head": "abc1234" }));
+        let obs = observe_decl(GITHUB_CHECKS_OBSERVER, &github_params(Some("github")));
+        let mut http_ok = github_stub(&json!([
+            { "name": "build", "status": "completed", "conclusion": "success" },
+            { "name": "test", "status": "completed", "conclusion": "success" }
+        ]));
+        http_ok.require_bearer = Some(String::from("ghp_test"));
+        let secrets = StubSecrets {
+            map: BTreeMap::from([(String::from("github"), String::from("ghp_test"))]),
+        };
+        let ctx_ok = ObserverContext {
+            http: Some(&http_ok),
+            secrets: Some(&secrets),
+        };
+        assert_eq!(run_observer(&obs, &args, &ctx_ok).unwrap().ok, Some(true));
+
+        let empty = StubSecrets {
+            map: BTreeMap::new(),
+        };
+        let ctx_missing = ObserverContext {
+            http: Some(&http_ok),
+            secrets: Some(&empty),
+        };
+        assert_eq!(
+            run_observer(&obs, &args, &ctx_missing).unwrap_err().code(),
+            "SECRET_NOT_FOUND"
+        );
+
+        let denied = StubHttp::denied();
+        let ctx_denied = ObserverContext {
+            http: Some(&denied),
+            secrets: Some(&secrets),
+        };
+        assert_eq!(
+            run_observer(&obs, &args, &ctx_denied).unwrap_err().code(),
+            "GRANT_REFUSED"
+        );
+    }
+
+    fn http_status_obs() -> CheckObserveDecl {
+        observe_decl(
+            HTTP_STATUS_OBSERVER,
+            &json!({
+                "project": { "$check": "project" },
+                "head": { "$check": "head" },
+                "byProject": {
+                    "web": {
+                        "url": "https://web.example.com/health",
+                        "expectStatus": 200,
+                        "versionField": "version"
+                    }
+                }
+            }),
+        )
+    }
+
+    #[test]
+    fn http_status_missing_token_and_refused_grant() {
+        let args = data_map(&json!({ "project": "web", "head": "abc1234" }));
+        let ok = StubHttp::ok(vec![StubReply {
+            path: String::from("/health"),
+            status: 200,
+            body: json!({ "version": "abc1234" }),
+        }]);
+        let obs_secret = observe_decl(
+            HTTP_STATUS_OBSERVER,
+            &json!({
+                "url": "https://web.example.com/health",
+                "expectStatus": 200,
+                "secretRef": "prodToken"
+            }),
+        );
+        let empty = StubSecrets {
+            map: BTreeMap::new(),
+        };
+        let ctx_missing = ObserverContext {
+            http: Some(&ok),
+            secrets: Some(&empty),
+        };
+        assert_eq!(
+            run_observer(&obs_secret, &args, &ctx_missing)
+                .unwrap_err()
+                .code(),
+            "SECRET_NOT_FOUND"
+        );
+        let denied = StubHttp::denied();
+        let ctx_denied = ObserverContext {
+            http: Some(&denied),
+            secrets: None,
+        };
+        assert_eq!(
+            run_observer(&http_status_obs(), &args, &ctx_denied)
+                .unwrap_err()
+                .code(),
+            "GRANT_REFUSED"
+        );
+    }
+}

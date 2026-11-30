@@ -31,7 +31,9 @@ export const closedByProtocol = defineQuery({
 });
 ```
 
-Names must match `^[a-z][a-z0-9-]*$` and cannot reuse built-in std query names (`cases`, `case-story`). Queries run under `PRAGMA query_only = ON`, so write statements and multi-statement SQL are refused.
+Besides `facts`, a query can read the engine's read model: the `cases`, `debts` and `clock` tables, which telar fills from a replay only when the SQL names them ([The read model](../reference/queries.md#the-read-model)). The std `cases` query in `telar/std` is written that way.
+
+Names must match `^[a-z][a-z0-9-]*$` and be unique within the installation. Queries run under `PRAGMA query_only = ON`, so write statements and multi-statement SQL are refused.
 
 To take an argument, declare it in `args` and name it in the SQL as `:<name>`. Each argument's schema decodes the string the caller gives:
 
@@ -58,13 +60,13 @@ export const closedOf = defineQuery({
 
 ## 2. Register the query and prove it on a scenario trail
 
-Register the query in `defineInstallation({ queries })` and add a `TrailProof` in `test` that runs `closedByProtocol.sql` on the trail produced by a scenario:
+Register the query in `defineInstallation({ queries })` and add a `TrailProof` in `test` that runs it on the trail a scenario produces. A proof names the query and its `args`, and `rows` are the decoded rows it must return:
 
 ```ts
 export const demo = defineInstallation({
   name: "demo",
   spec: buildSpec,
-  queries: [closedByProtocol],
+  queries: [closedByProtocol, closedOf],
   test: (_cfg, spec) => [
     {
       scenario: scenario({
@@ -79,18 +81,40 @@ export const demo = defineInstallation({
         .answer({ case: "$r", seat: "$rev", payload: { approved: true, note: "Ready" } })
         .build(),
       proofs: [
-        {
-          name: closedByProtocol.name,
-          sql: closedByProtocol.sql,
-          rows: [{ protocol: "request", closed: 1 }],
-        },
+        { query: closedByProtocol, rows: [{ protocol: "request", closed: 1 }] },
+        { query: closedOf, args: { protocol: "request" }, rows: [{ closed: 1 }] },
       ],
     },
   ],
 });
 ```
 
-## 3. Run the proof and query a live trail
+## 3. Check the query's contract in a unit test
+
+`checkQuery` from `telar/contract` checks what a proof does not: that a missing, extra or refused argument is refused at its path, that the SQL names exactly the declared arguments, and that two runs return the same rows. Run it against a small trail in `node:sqlite`, which needs no telar runtime:
+
+```ts
+import { DatabaseSync } from "node:sqlite";
+import { checkQuery } from "telar/contract";
+
+const db = new DatabaseSync(":memory:");
+db.exec(`
+  CREATE TABLE facts (case_id TEXT, kind TEXT, payload TEXT);
+  INSERT INTO facts VALUES ('c-000001', 'case-opened', '{"protocol":"request"}'),
+                           ('c-000001', 'case-closed', '{}');
+`);
+
+expect(checkQuery(closedOf, {
+  select: (sql, params) => db.prepare(sql).all(params),
+  args: { protocol: "request" },
+  rows: [{ closed: 1 }],
+  invalidArgs: [{ args: { protocol: "" }, path: ["protocol"] }],
+})).toEqual([]);
+```
+
+An empty array means the contract holds. Otherwise each violation names its rule (`name`, `args`, `params`, `rows` or `pure`); see [The contract](../reference/queries.md#the-contract).
+
+## 4. Run the proof and query a live trail
 
 Verify the scenario and its SQL proof from the team's configuration directory:
 
@@ -98,9 +122,11 @@ Verify the scenario and its SQL proof from the team's configuration directory:
 telar test
 ```
 
-`telar test` replays the scenario trail, runs each proof read-only on the resulting SQLite database, and fails if the returned rows differ.
+`telar test` replays the scenario trail, runs each proof's query read-only on the resulting SQLite database as `telar show` runs it (bind the args, select, decode with `row`), and fails if the decoded rows differ. A proof's query must be listed in `queries`.
 
-Against a live trail created by `telar host`, run the declared query (or the built-in `cases` and `case-story <id>` queries) without `TELAR_SEAT`:
+To prove that a check bites, return a mutant beside it: `{ scenario, failsWith: "<text>" }`. A test with `failsWith` takes no proofs. It holds only if the scenario fails and its failure output contains the text. Name the refusal code when the failure has one, for example `[UNBOUNDED_CYCLE]`. `telar explore` skips it.
+
+Against a live trail created by `telar host`, run the declared query without `TELAR_SEAT`. To list cases or follow one case, list the std queries `cases` and `caseStory` from `telar/std` in `queries` as well.
 
 ```sh
 telar show closed-by-protocol

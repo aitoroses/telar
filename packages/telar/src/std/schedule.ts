@@ -1,5 +1,5 @@
 import { formatIsoUtc, parseIsoUtc, zoneOffset } from "../iso.js";
-import type { StandardSchema, StandardSchemaIssue } from "../runner.js";
+import type { StandardSchema, StandardSchemaIssue } from "../standard-schema.js";
 import { defineSource, type Source } from "../source.js";
 
 export type ScheduleDay = "sun" | "mon" | "tue" | "wed" | "thu" | "fri" | "sat";
