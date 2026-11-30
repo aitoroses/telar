@@ -29,13 +29,13 @@ use crate::protocol::{
     ProtocolSpec, RoleName, SchemaName, StateName, ValidatorRegistry,
 };
 use crate::seat::{
-    SeatBinding, SeatError, SeatHolder, SeatId, SeatLabels, SeatPhase, SeatRecord, SeatView,
-    ValidatedSeatBinding,
+    SeatError, SeatHolder, SeatId, SeatKey, SeatLabels, SeatPhase, SeatRecord, SeatView,
+    ValidatedSeatKey,
 };
 use crate::trail::{
     BatchId, CheckEvidence, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation,
     ExtensionPoint, Fact, InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, Seq,
-    StepIndex, StoreError, TrailStore, Work,
+    SourceEvent, StepIndex, StoreError, TrailStore, Work,
 };
 use crate::world::{
     CheckEvaluator, Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs,
@@ -870,6 +870,22 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     pub fn open_case_with(&mut self, req: OpenCaseRequest) -> Result<OpenedCase, EngineError> {
+        self.open_external(req, OpenOrigin::External)
+    }
+
+    pub fn open_case_from_source(
+        &mut self,
+        req: OpenCaseRequest,
+        event: SourceEvent,
+    ) -> Result<OpenedCase, EngineError> {
+        self.open_external(req, OpenOrigin::Source(event))
+    }
+
+    fn open_external(
+        &mut self,
+        req: OpenCaseRequest,
+        origin: OpenOrigin,
+    ) -> Result<OpenedCase, EngineError> {
         let proto = self.validate_open_request(&req)?;
         let admitted = admit_external_open_data(
             proto,
@@ -900,7 +916,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         .into_inner();
         let mut staged = self.begin_batch()?;
         let case_id = CaseId::from_counter(staged.next_case);
-        let open = (req.protocol, req.for_role, OpenOrigin::External, admitted);
+        let open = (req.protocol, req.for_role, origin, admitted);
         let fact = opened_fact(&mut staged, &self.cases, open, (req.parent, req.scope));
         self.stage(&mut staged, "open", fact)?;
         let entries = self.commit_batch(staged)?;
@@ -951,7 +967,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     pub fn bind_seat(
         &mut self,
         role: RoleName,
-        binding: SeatBinding,
+        binding: SeatKey,
     ) -> Result<BoundSeat, EngineError> {
         self.bind_seat_with_labels(role, binding, SeatLabels::new())
     }
@@ -959,10 +975,10 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     pub fn bind_seat_with_labels(
         &mut self,
         role: RoleName,
-        binding: SeatBinding,
+        binding: SeatKey,
         labels: SeatLabels,
     ) -> Result<BoundSeat, EngineError> {
-        if let SeatBinding::Case { case_id } = &binding
+        if let SeatKey::Case { case_id } = &binding
             && !self.reducer.table().cases.contains_key(case_id)
         {
             return Err(EngineError::UnknownCase {
@@ -970,11 +986,11 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             });
         }
         let seat_spec = match &binding {
-            SeatBinding::Case { case_id } => self.spec_for_case(case_id).unwrap_or(&self.cases),
-            SeatBinding::All | SeatBinding::Scope { .. } => &self.cases,
+            SeatKey::Case { case_id } => self.spec_for_case(case_id).unwrap_or(&self.cases),
+            SeatKey::All | SeatKey::Scope { .. } => &self.cases,
         };
         let validated =
-            ValidatedSeatBinding::new(&role, binding, labels, seat_spec).map_err(|e| match e {
+            ValidatedSeatKey::new(&role, binding, labels, seat_spec).map_err(|e| match e {
                 SeatError::UnknownRole { role } => EngineError::UnknownRole { role },
                 SeatError::AllBindingRequiresAllView { .. }
                 | SeatError::InvalidId { .. }
@@ -1677,7 +1693,7 @@ impl<'a> Stager<'a> {
     fn entry_spec_version(&self, staged: &StagedBatch, fact: &Fact) -> CasesHash {
         if let Fact::CaseOpened { origin, .. } = fact {
             return match origin {
-                OpenOrigin::External => self.cases.cases_hash().clone(),
+                OpenOrigin::External | OpenOrigin::Source(_) => self.cases.cases_hash().clone(),
                 OpenOrigin::ChildEffect { parent_case_id, .. } => {
                     staged.table.cases.get(parent_case_id).map_or_else(
                         || self.cases.cases_hash().clone(),
@@ -1697,11 +1713,11 @@ impl<'a> Stager<'a> {
         }
         if let Fact::SeatBound { binding, .. } = fact {
             return match binding {
-                SeatBinding::Case { case_id } => staged.table.cases.get(case_id).map_or_else(
+                SeatKey::Case { case_id } => staged.table.cases.get(case_id).map_or_else(
                     || self.cases.cases_hash().clone(),
                     |rec| rec.snapshot.spec_version().clone(),
                 ),
-                SeatBinding::All | SeatBinding::Scope { .. } => self.cases.cases_hash().clone(),
+                SeatKey::All | SeatKey::Scope { .. } => self.cases.cases_hash().clone(),
             };
         }
         fact.case_id()

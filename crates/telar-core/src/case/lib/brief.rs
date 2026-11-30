@@ -13,7 +13,7 @@ use crate::protocol::{
     LabelKey, LabelValue, NeedSpec, ProtocolName, ProtocolSpec, RoleName, SchemaName, StateName,
     StepName, StepSpec, TypeSchema, TypeSchemaKind,
 };
-use crate::seat::{SeatBinding, SeatId, SeatRecord, SeatView};
+use crate::seat::{SeatId, SeatKey, SeatRecord, SeatView};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +32,7 @@ pub struct SeatBrief {
 pub struct BriefYou {
     pub seat_id: SeatId,
     pub role: RoleName,
-    pub binding: SeatBinding,
+    pub binding: SeatKey,
     pub labels: BTreeMap<LabelKey, LabelValue>,
     pub guide: Option<String>,
 }
@@ -180,7 +180,7 @@ fn focus_cases(
     view: &SeatView,
     table: &CaseTable,
 ) -> Vec<CaseId> {
-    let lasting = !matches!(seat.binding(), SeatBinding::Case { .. });
+    let lasting = !matches!(seat.binding(), SeatKey::Case { .. });
     if lasting && !debts.is_empty() {
         let mut ids: BTreeSet<CaseId> = BTreeSet::new();
         for d in debts {
@@ -229,8 +229,8 @@ fn primary_spec<'a>(
         .first()
         .map(OpenDebt::case_id)
         .or_else(|| match seat.binding() {
-            SeatBinding::Case { case_id } => Some(case_id),
-            SeatBinding::Scope { .. } | SeatBinding::All => None,
+            SeatKey::Case { case_id } => Some(case_id),
+            SeatKey::Scope { .. } | SeatKey::All => None,
         })
         .or_else(|| focus.first());
     if let Some(id) = cid

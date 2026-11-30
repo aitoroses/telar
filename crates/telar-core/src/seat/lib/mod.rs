@@ -57,22 +57,22 @@ impl fmt::Display for SeatId {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SeatBinding {
+pub enum SeatKey {
     Case { case_id: CaseId },
     Scope { scope: NonEmptyString },
     All,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidatedSeatBinding {
-    binding: SeatBinding,
+pub struct ValidatedSeatKey {
+    binding: SeatKey,
     labels: SeatLabels,
 }
 
-impl ValidatedSeatBinding {
+impl ValidatedSeatKey {
     pub fn new(
         role: &RoleName,
-        binding: SeatBinding,
+        binding: SeatKey,
         labels: SeatLabels,
         spec: &CasesSpec,
     ) -> Result<Self, SeatError> {
@@ -81,7 +81,7 @@ impl ValidatedSeatBinding {
                 role: role.as_str().to_owned(),
             });
         };
-        if matches!(binding, SeatBinding::All) && policy.kind() != ViewKind::All {
+        if matches!(binding, SeatKey::All) && policy.kind() != ViewKind::All {
             return Err(SeatError::AllBindingRequiresAllView {
                 role: role.as_str().to_owned(),
             });
@@ -106,7 +106,7 @@ impl ValidatedSeatBinding {
         Ok(Self { binding, labels })
     }
     #[must_use]
-    pub const fn as_binding(&self) -> &SeatBinding {
+    pub const fn as_binding(&self) -> &SeatKey {
         &self.binding
     }
     #[must_use]
@@ -114,7 +114,7 @@ impl ValidatedSeatBinding {
         &self.labels
     }
     #[must_use]
-    pub fn into_parts(self) -> (SeatBinding, SeatLabels) {
+    pub fn into_parts(self) -> (SeatKey, SeatLabels) {
         (self.binding, self.labels)
     }
 }
@@ -129,7 +129,7 @@ pub enum SeatPhase {
 pub struct SeatRecord {
     id: SeatId,
     role: RoleName,
-    binding: SeatBinding,
+    binding: SeatKey,
     labels: SeatLabels,
     holder: SeatHolder,
     work: BTreeSet<NonEmptyString>,
@@ -138,7 +138,7 @@ pub struct SeatRecord {
 
 impl SeatRecord {
     #[must_use]
-    pub fn new(id: SeatId, role: RoleName, binding: ValidatedSeatBinding) -> Self {
+    pub fn new(id: SeatId, role: RoleName, binding: ValidatedSeatKey) -> Self {
         let (binding, labels) = binding.into_parts();
         Self {
             id,
@@ -184,7 +184,7 @@ impl SeatRecord {
         &self.role
     }
     #[must_use]
-    pub const fn binding(&self) -> &SeatBinding {
+    pub const fn binding(&self) -> &SeatKey {
         &self.binding
     }
     #[must_use]
@@ -244,9 +244,9 @@ pub struct SeatingCase<'a> {
 fn binding_admits(seat: &SeatRecord, case: SeatingCase<'_>) -> bool {
     let case_bound = case.case_bound_roles.contains(seat.role());
     match seat.binding() {
-        SeatBinding::Case { case_id } => case_id == case.id,
-        SeatBinding::Scope { scope } => !case_bound && case.scope == Some(scope.as_str()),
-        SeatBinding::All => !case_bound,
+        SeatKey::Case { case_id } => case_id == case.id,
+        SeatKey::Scope { scope } => !case_bound && case.scope == Some(scope.as_str()),
+        SeatKey::All => !case_bound,
     }
 }
 
@@ -366,7 +366,7 @@ fn collect_lineage(
 #[cfg(test)]
 mod tests {
     use super::{
-        SeatBinding, SeatError, SeatId, SeatLabels, SeatRecord, SeatingCase, ValidatedSeatBinding,
+        SeatError, SeatId, SeatKey, SeatLabels, SeatRecord, SeatingCase, ValidatedSeatKey,
         ViewCaseNode, ViewKind, ViewPolicy, compute_seat_view, seat_eligible_for_case,
     };
     use crate::protocol::{
@@ -395,13 +395,12 @@ mod tests {
         let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
         let owner = RoleName::new("owner").unwrap();
         let all_b =
-            ValidatedSeatBinding::new(&owner, SeatBinding::All, SeatLabels::new(), spec.cases())
-                .unwrap();
+            ValidatedSeatKey::new(&owner, SeatKey::All, SeatLabels::new(), spec.cases()).unwrap();
         let (c1, c2) = (CaseId::new("c-1").unwrap(), CaseId::new("c-2").unwrap());
         let alpha = NonEmptyString::new("alpha").unwrap();
-        let scope_b = ValidatedSeatBinding::new(
+        let scope_b = ValidatedSeatKey::new(
             &owner,
-            SeatBinding::Scope { scope: alpha },
+            SeatKey::Scope { scope: alpha },
             SeatLabels::new(),
             spec.cases(),
         )
@@ -412,9 +411,9 @@ mod tests {
         s_scope.close();
         assert!(!is_seat_eligible(&s_scope, &c1, Some("alpha")));
         assert!(matches!(
-            ValidatedSeatBinding::new(
+            ValidatedSeatKey::new(
                 &RoleName::new("missing").unwrap(),
-                SeatBinding::All,
+                SeatKey::All,
                 SeatLabels::new(),
                 spec.cases(),
             ),
@@ -464,12 +463,11 @@ mod tests {
             (c2.clone(), mk_node(&c2, &p, None, Some(&c1), &empty)),
             (c3.clone(), mk_node(&c3, &p, Some(&c2), None, &empty)),
         ]);
-        let bind =
-            |b| ValidatedSeatBinding::new(&owner, b, SeatLabels::new(), spec.cases()).unwrap();
+        let bind = |b| ValidatedSeatKey::new(&owner, b, SeatLabels::new(), spec.cases()).unwrap();
         let s_case = SeatRecord::new(
             SeatId::from_counter(2),
             owner.clone(),
-            bind(SeatBinding::Case {
+            bind(SeatKey::Case {
                 case_id: c2.clone(),
             }),
         );
@@ -478,18 +476,14 @@ mod tests {
         let s_blind = SeatRecord::new(
             SeatId::from_counter(3),
             owner.clone(),
-            bind(SeatBinding::Case {
+            bind(SeatKey::Case {
                 case_id: c3.clone(),
             }),
         );
         let bview = compute_seat_view(&s_blind, &nodes);
         assert!(bview.visible_cases().contains(&c3) && bview.visible_cases().contains(&c2));
         assert!(!bview.visible_cases().contains(&c1));
-        let s_all = SeatRecord::new(
-            SeatId::from_counter(4),
-            owner.clone(),
-            bind(SeatBinding::All),
-        );
+        let s_all = SeatRecord::new(SeatId::from_counter(4), owner.clone(), bind(SeatKey::All));
         assert_eq!(compute_seat_view(&s_all, &nodes).visible_cases().len(), 3);
     }
 }

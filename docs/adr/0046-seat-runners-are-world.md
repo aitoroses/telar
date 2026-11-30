@@ -41,7 +41,7 @@ Every seam where `telar` meets the world follows one pattern:
   - `wake({ seat, prompt, ref?, options }) -> Report`
   - `poll({ ref, options }) -> Report`
   - `end({ ref, options }) -> void`
-  - `Report` carries `{ ref, state: "working" | "idle" | "ended", labels?, work? }`, where each `Work` entry is `{ id, startedAt, endedAt, readings }` and `id` is unique per `ref` so reporting the same work twice is a no-op.
+  - `Report` carries `{ ref, state: "working" | "idle" | "ended", holder?, work? }`, where each `Work` entry is `{ id, startedAt, endedAt, readings }` and `id` is unique per `ref` so reporting the same work twice is a no-op.
 - Synchronous runners (Claude Code) return their `work` from `wake`. Asynchronous runners (such as `bb`) return `state: "working"` from `wake` and report their `work` on a later `poll`.
 - The host owns the waking policy (`decide_pass`, prompts, `TELAR_SEAT`) and calls only the runner shape.
 - `telar/std` ships `telar.std/runner/claude-code/1` as the default runner, with options `{ model?, effort? }`, running `claude` under the `telar.std` process grant.
@@ -60,4 +60,4 @@ Every seam where `telar` meets the world follows one pattern:
 
 - Teams configure runners by id and typed options in `telar.config.ts`, admitted before `telar host` runs.
 - `telar` stays tool-agnostic beyond its standard defaults; non-standard adapters live in installations under explicit process grants.
-- Every runner produces the same `Report` shape, so downstream trail recording of labels and readings is built once.
+- Every runner produces the same `Report` shape, so downstream trail recording of holder and readings is built once.

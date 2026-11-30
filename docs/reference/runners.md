@@ -9,9 +9,9 @@ type RunnerId = `${string}/runner/${string}/${number}`;
 interface Runner<Id extends RunnerId, Options> {
   readonly id: Id;
   readonly options: StandardSchema<Options>;
-  wake(input: { seat: { installation: string; seat: string; role: string }; prompt: string; ref?: string; options: Options }, powers: RunnerPowers): RunnerReport;
-  poll(input: { ref: string; options: Options }, powers: RunnerPowers): RunnerReport;
-  end(input: { ref: string; options: Options }, powers: RunnerPowers): void;
+  wake(input: { seat: { installation: string; seat: string; role: string }; prompt: string; ref?: string; options: Options }, powers: WorldPowers): RunnerReport;
+  poll(input: { ref: string; options: Options }, powers: WorldPowers): RunnerReport;
+  end(input: { ref: string; options: Options }, powers: WorldPowers): void;
 }
 interface RunnerReport {
   readonly ref: string; readonly state: "working" | "idle" | "ended";

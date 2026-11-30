@@ -10,6 +10,7 @@ export {
   type InstallationConfigBase,
   type InstallationTest,
   type SeatingFor,
+  type SourceInstance,
   type TrailProof,
 } from "./install.js";
 export {
@@ -36,7 +37,6 @@ export {
   CLAUDE_CODE_RUNNER_ID,
   RunnerError,
   defineRunner,
-  hostRunnerPowers,
   isValidRunnerId,
   validateRunnerOptions,
   type AnyRunner,
@@ -53,9 +53,6 @@ export {
   type RunnerOptionsOf,
   type RunnerPoint,
   type RunnerPollInput,
-  type RunnerPowers,
-  type RunnerProcessRequest,
-  type RunnerProcessResult,
   type RunnerReadings,
   type RunnerReport,
   type RunnerSeatRef,
@@ -66,7 +63,32 @@ export {
   type StandardSchemaIssue,
   type StandardSchemaIssuePath,
   type StandardSchemaResult,
+  type StandardValidation,
+  validateStandard,
 } from "./runner.js";
+export {
+  PowerError,
+  hostWorldPowers,
+  type WorldPowers,
+  type WorldProcessRequest,
+  type WorldProcessResult,
+} from "./powers.js";
+export {
+  SourceError,
+  defineSource,
+  isValidSourceId,
+  type AnySource,
+  type DefineSourceInput,
+  type Source,
+  type SourceEvent,
+  type SourceEventData,
+  type SourceEventFields,
+  type SourceEventIssue,
+  type SourceId,
+  type SourceLast,
+  type SourcePollInput,
+  type SourcePollReply,
+} from "./source.js";
 export {
   CaseStoryRow,
   CasesRow,

@@ -1,14 +1,14 @@
 use super::{
     AnswerShape, Attempt, BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, FactId,
-    MessageDelivery, MessageOrigin, OpenOrigin, TrailError, check_allowed_fields, malformed,
-    opt_str, req_data_map, req_str,
+    MessageDelivery, MessageOrigin, OpenOrigin, SourceEvent, TrailError, check_allowed_fields,
+    malformed, opt_str, req_data_map, req_str,
 };
 use crate::protocol::{
     BoundKey, BoundLimit, BoundName, CaseId, ClassName, DataMap, ExactJson, JsonInteger,
     JsonNumber, LabelKey, LabelValue, MessageKindName, NonEmptyString, ProtocolName, RecordMode,
     RoleName, StepName,
 };
-use crate::seat::{SeatBinding, SeatHolder, SeatId, SeatLabels};
+use crate::seat::{SeatHolder, SeatId, SeatKey, SeatLabels};
 use core::fmt::Display;
 use std::collections::BTreeMap;
 
@@ -142,6 +142,15 @@ pub(super) fn parse_open_origin(
                 parent_step: o.id("parent_step", StepName::new)?,
             })
         }
+        "source" => {
+            o.allow(&["kind", "instance", "source", "key", "at"])?;
+            Ok(OpenOrigin::Source(SourceEvent {
+                instance: o.id("instance", NonEmptyString::new)?,
+                source: o.id("source", NonEmptyString::new)?,
+                key: o.id("key", NonEmptyString::new)?,
+                at: o.id("at", NonEmptyString::new)?,
+            }))
+        }
         other => Err(malformed(o.1, format!("unknown origin kind {other:?}"))),
     }
 }
@@ -210,13 +219,13 @@ fn parse_seat_bound(o: Obj<'_>) -> Result<Fact, TrailError> {
     o.allow(&["seat_id", "role", "binding", "labels", "holder"])?;
     let b = o.obj("binding")?;
     let binding = match b.str("kind")? {
-        "case" => SeatBinding::Case {
+        "case" => SeatKey::Case {
             case_id: b.kind_id("case_id", CaseId::new)?,
         },
-        "scope" => SeatBinding::Scope {
+        "scope" => SeatKey::Scope {
             scope: b.kind_id("scope", NonEmptyString::new)?,
         },
-        "all" => b.allow(&["kind"]).map(|()| SeatBinding::All)?,
+        "all" => b.allow(&["kind"]).map(|()| SeatKey::All)?,
         other => return Err(malformed(o.1, format!("unknown binding kind {other:?}"))),
     };
     Ok(Fact::SeatBound {
@@ -410,6 +419,9 @@ pub(super) fn encode_open_origin(origin: &OpenOrigin) -> ExactJson {
         OpenOrigin::AckMissed { message, attempt } => {
             ex!("kind" => s("ack-missed"), "message" => s(message.as_str()), "attempt" => encode_attempt(*attempt))
         }
+        OpenOrigin::Source(event) => {
+            ex!("kind" => s("source"), "instance" => s(event.instance.as_str()), "source" => s(event.source.as_str()), "key" => s(event.key.as_str()), "at" => s(event.at.as_str()))
+        }
     }
 }
 
@@ -426,11 +438,11 @@ fn enc_bound(bound: &BoundKey) -> ExactJson {
     }
 }
 
-fn enc_binding(binding: &SeatBinding) -> ExactJson {
+fn enc_binding(binding: &SeatKey) -> ExactJson {
     match binding {
-        SeatBinding::Case { case_id } => payload_pair("kind", "case", "case_id", case_id.as_str()),
-        SeatBinding::Scope { scope } => payload_pair("kind", "scope", "scope", scope.as_str()),
-        SeatBinding::All => ex!("kind" => s("all")),
+        SeatKey::Case { case_id } => payload_pair("kind", "case", "case_id", case_id.as_str()),
+        SeatKey::Scope { scope } => payload_pair("kind", "scope", "scope", scope.as_str()),
+        SeatKey::All => ex!("kind" => s("all")),
     }
 }
 

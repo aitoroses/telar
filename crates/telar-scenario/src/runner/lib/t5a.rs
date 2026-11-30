@@ -16,7 +16,7 @@ use telar_core::case::{
 use telar_core::protocol::{
     CaseId, CasesSpec, DataMap, FactId, FieldInstruction, MessageKindName, NonEmptyString, RoleName,
 };
-use telar_core::seat::{SeatBinding, SeatId, SeatPhase, SeatView};
+use telar_core::seat::{SeatId, SeatKey, SeatPhase, SeatView};
 use telar_core::trail::{Entry, Fact, TrailStore};
 use telar_core::world::ManualClock;
 use telar_std::host::record_report;
@@ -155,12 +155,12 @@ fn run_bind_seat(
             let Some(case_id) = resolve_case_alias(case_alias, aliases) else {
                 return StepResult::custom_err("UNKNOWN_CASE", format!("unbound {case_alias}"));
             };
-            SeatBinding::Case { case_id }
+            SeatKey::Case { case_id }
         }
-        ScenarioSeatBinding::Scope { scope } => SeatBinding::Scope {
+        ScenarioSeatBinding::Scope { scope } => SeatKey::Scope {
             scope: scope.clone(),
         },
-        ScenarioSeatBinding::All => SeatBinding::All,
+        ScenarioSeatBinding::All => SeatKey::All,
     };
     match engine.bind_seat_with_labels(role.clone(), resolved, labels.clone()) {
         Ok(bound) => {
@@ -454,12 +454,12 @@ fn match_seat_bind(
             let case_ok = match &want_case {
                 CaseFilter::Any => true,
                 CaseFilter::Match(w) => {
-                    matches!(binding, SeatBinding::Case { case_id } if case_id == w)
+                    matches!(binding, SeatKey::Case { case_id } if case_id == w)
                 }
             };
             let scope_ok = scope
                 .as_ref()
-                .is_none_or(|ws| matches!(binding, SeatBinding::Scope { scope } if scope == ws));
+                .is_none_or(|ws| matches!(binding, SeatKey::Scope { scope } if scope == ws));
             (fr == role && case_ok && scope_ok).then(|| seat_id.as_str().to_owned())
         })
         .collect();

@@ -12,7 +12,7 @@ mod tests {
         CaseId, CheckId, DataMap, ExactJson, InstallationSpec, ProtocolName, RoleName,
         ValidatorRegistry,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::Fact;
     use telar_core::world::{CheckEvaluator, ManualClock, NoEvaluators};
 
@@ -93,7 +93,7 @@ mod tests {
         let case = case.unwrap().case_id;
         let mut seat = |role: &str| {
             let role = RoleName::new(role).unwrap();
-            eng.bind_seat(role, SeatBinding::All).unwrap().seat_id
+            eng.bind_seat(role, SeatKey::All).unwrap().seat_id
         };
         let (user, cos, lead) = (seat("user"), seat("chief-of-staff"), seat("lead"));
         let classify = text(&[("_tag", class)]);
