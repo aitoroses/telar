@@ -318,7 +318,9 @@ mod tests {
         let verbs = parse_command_table_verbs(README);
         assert_eq!(
             verbs,
-            vec!["init", "check", "host", "adopt", "show", "read", "answer"]
+            vec![
+                "init", "check", "test", "host", "adopt", "show", "read", "answer"
+            ]
         );
         check_verbs_against_binary(&verbs, "readme-verbs-live").unwrap();
 

@@ -18,6 +18,7 @@ mod refusal;
 mod release;
 mod sdk;
 mod show;
+mod suite;
 mod typescript;
 
 use self::adopt::{cmd_adopt, parse_adopt_args};
@@ -34,6 +35,7 @@ use self::installation::verified_installation;
 use self::plugins::{PluginArgParser, PluginSpec, load_plugins};
 use self::refusal::render_refusal;
 use self::show::{ShowArgs, Verb, cmd_show, parse_show_args};
+use self::suite::cmd_test;
 use core::slice;
 use std::env;
 use std::io::{self, Write};
@@ -64,7 +66,7 @@ pub(super) fn default_evaluators() -> EvaluatorRegistry {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum UnsupportedPolicy {
+pub(super) enum UnsupportedPolicy {
     Fail,
     Allow,
 }
@@ -74,6 +76,7 @@ enum Command {
     Init(String),
     CheckConfig,
     Adopt,
+    Test,
     CheckScenario {
         paths: Vec<String>,
     },
@@ -126,6 +129,7 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
         Ok(Command::Init(source)) => cmd_init(&source, &mut streams),
         Ok(Command::CheckConfig) => cmd_check_config(&mut streams),
         Ok(Command::Adopt) => cmd_adopt(&cli_env, &mut streams),
+        Ok(Command::Test) => cmd_test(&mut streams),
         Ok(Command::CheckScenario { paths }) => cmd_check(&paths, &mut streams),
         Ok(Command::ScenarioRun {
             paths,
@@ -170,6 +174,8 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             parse_adopt_args(args.get(1..).unwrap_or_default()).map(|()| Command::Adopt)
         }
         (Some("check"), None) => Ok(Command::CheckConfig),
+        (Some("test"), None) => Ok(Command::Test),
+        (Some("test"), _) => Err(String::from("usage: telar test")),
         (Some("check"), Some("scenario")) => parse_check_args(args.get(2..).unwrap_or_default()),
         (Some("check"), _) => parse_draft_file_args(args.get(1..).unwrap_or_default(), "check")
             .map(Command::CheckDraft),
@@ -195,7 +201,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             parse_explore_args(args.get(2..).unwrap_or_default()).map(Command::ScenarioExplore)
         }
         _ => Err(String::from(
-            "usage: telar <--version | init <installation> | adopt | host [--once] | apply ... | draft ... | check [file | scenario ...] | answer ... | show ... | read ... | scenario run ... | scenario replay <trail.sqlite> | scenario explore ...>",
+            "usage: telar <--version | init <installation> | adopt | test | host [--once] | apply ... | draft ... | check [file | scenario ...] | answer ... | show ... | read ... | scenario run ... | scenario replay <trail.sqlite> | scenario explore ...>",
         )),
     }
 }
@@ -401,7 +407,7 @@ fn run_one_item<O: Write, E: Write>(
     report_outcome(&item.display, &loaded.id, outcome, policy, streams)
 }
 
-fn report_outcome<O: Write, E: Write>(
+pub(super) fn report_outcome<O: Write, E: Write>(
     raw_path: &str,
     id: &str,
     outcome: ScenarioOutcome,

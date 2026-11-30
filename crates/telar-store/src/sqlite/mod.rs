@@ -1,3 +1,3 @@
 mod lib;
 
-pub use self::lib::SqliteTrailStore;
+pub use self::lib::{SelectedRow, SqliteTrailStore};

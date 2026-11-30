@@ -1,4 +1,5 @@
 import { compile, type Installation } from "./compile.js";
+import type { TelarScenarioV1 } from "./scenario/types.js";
 import type { TelarSpecV1 } from "./types.js";
 
 type Rec = Readonly<Record<string, unknown>>;
@@ -11,6 +12,17 @@ export interface AdmissionProblem {
 
 export interface InstallationConfigBase {
   readonly name: string;
+}
+
+export interface TrailProof {
+  readonly name: string;
+  readonly sql: string;
+  readonly rows: readonly Readonly<Record<string, unknown>>[];
+}
+
+export interface InstallationTest {
+  readonly scenario: TelarScenarioV1;
+  readonly proofs?: readonly TrailProof[];
 }
 
 export interface DeclareFrame<Name extends string = string> {
@@ -51,6 +63,7 @@ export interface DefineInstallationInput<
   readonly config?: (settings: InputConfig) => OutputConfig;
   readonly spec: (config: OutputConfig) => Installation | TelarSpecV1;
   readonly pack?: (config: OutputConfig, spec: TelarSpecV1) => readonly unknown[];
+  readonly test?: (config: OutputConfig, spec: TelarSpecV1) => readonly InstallationTest[];
   readonly admit?: (config: OutputConfig) => readonly AdmissionProblem[];
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
   readonly capabilities?: readonly string[];
@@ -113,6 +126,7 @@ interface RuntimeInstallInput {
   config?(settings: InstallationConfigBase): InstallationConfigBase;
   spec(config: InstallationConfigBase): Installation | TelarSpecV1;
   pack?(config: InstallationConfigBase, spec: TelarSpecV1): readonly unknown[];
+  test?(config: InstallationConfigBase, spec: TelarSpecV1): readonly InstallationTest[];
   admit?(config: InstallationConfigBase): readonly AdmissionProblem[];
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
   readonly capabilities?: readonly string[];
@@ -192,6 +206,12 @@ export function defineInstallation(
         const compiled = resolveCompiledSpec(cfg);
         const scenarios = input.pack !== undefined ? [...input.pack(cfg, compiled)] : [];
         return { type: "answer", id, value: scenarios };
+      }
+      if (point === "install:test") {
+        const cfg = readConfigArg(args, input);
+        const compiled = resolveCompiledSpec(cfg);
+        const tests = input.test !== undefined ? [...input.test(cfg, compiled)] : [];
+        return { type: "answer", id, value: tests };
       }
       const handler = fills[point];
       if (handler !== undefined) {
