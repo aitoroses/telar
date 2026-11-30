@@ -18,7 +18,7 @@ use telar_store::sqlite::{SelectError, SqliteTrailStore};
 
 const FIX: &str = "Run telar show <query> [<arg>...] from the configuration directory with a query the installation declares.";
 
-type QueryFailure = (&'static str, String);
+pub(super) type QueryFailure = (&'static str, String);
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -153,7 +153,9 @@ fn select(
     Ok(rows.into_iter().map(Value::Object).collect())
 }
 
-fn open_readonly_store(home: &InstallationHome) -> Result<SqliteTrailStore, QueryFailure> {
+pub(super) fn open_readonly_store(
+    home: &InstallationHome,
+) -> Result<SqliteTrailStore, QueryFailure> {
     let failed = |message: String| ("QUERY_FAILED", message);
     let path = home.trail_path_str().map_err(failed)?;
     let no_trail = || {
@@ -165,7 +167,7 @@ fn open_readonly_store(home: &InstallationHome) -> Result<SqliteTrailStore, Quer
     if !home.has_trail() {
         return Err(no_trail());
     }
-    let files = files_for_dir(&home.data_dir).map_err(failed)?;
+    let files = files_for_dir(&home.share_dir).map_err(failed)?;
     let db = match files.open_existing_sqlite(TRAIL_FILE) {
         Ok(db) => db,
         Err(FilesError::NotFound { .. } | FilesError::InvalidRoot { .. }) => return Err(no_trail()),

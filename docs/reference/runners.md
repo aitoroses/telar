@@ -20,7 +20,7 @@ interface RunnerReport {
 }
 ```
 
-- **`holder` / `readings`**: well-known holder keys (`runner`, `model`, `effort`, `account`, `runtime`, `thread`) and reading keys (`tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`). Unknown values are absent, never `0`. `work.id` is unique per `ref`. The host merges each report's `holder` into the seat's holder on the trail ([Trail](trail.md#seat-labels-and-holder)). Each `work` entry not yet on the trail becomes one `work-recorded` fact ([Trail](trail.md#work-and-its-cost)).
+- **`holder` / `readings`**: well-known holder keys (`runner`, `model`, `effort`, `account`, `runtime`, `thread`) and reading keys (`tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`). Unknown values are absent, never `0`. `work.id` is unique per `ref`. The host merges each report's `holder` into the seat's holder on the trail, with the report's `ref` under the reserved key `ref` ([Trail](trail.md#seat-labels-and-holder)). A runner may not report `holder.ref`. Each `work` entry not yet on the trail becomes one `work-recorded` fact ([Trail](trail.md#work-and-its-cost)).
 
 ## When the host calls `wake`, `poll`, and `end`
 
@@ -41,11 +41,13 @@ A runner reads what it needs through `powers.read`, limited to the view of the s
 powers.read.case(id): ShowCase | undefined;
 powers.read.lineage(id): readonly ShowCase[];            // the case, then its parent, up to the first case out of view
 powers.read.seats({ role?, eligibleFor? }): readonly ShowSeat[];   // active seats eligible for a visible case, with `holder`
+powers.read.query(query, args): readonly Row[];          // a declared query's rows on the seat's view, decoded by its `row`
 ```
 
 - **Declare and grant:** add `capabilities: ["read"]` on `defineInstallation` and set `roster.grants[<runner-namespace>].read: true`. Without them, a call fails with `GRANT_REFUSED`.
 - **No view:** `end` for a seat the host has already closed has no view, and a call fails with `READ_NO_VIEW`.
-- **Tests:** `fakeRead({ cases, seats })` from `telar/spec` gives an installation's unit tests a fixed `Read`. It enforces no view.
+- **Queries:** `read.query` takes the value `defineQuery` returns and one string per argument. It binds them as `telar show <query>` does (`INVALID_QUERY_ARGS` when an argument is refused), and runs the SQL on the trail as the seat sees it: the same view a seat's `telar show <query>` gets ([Queries](queries.md)). It reads the trail as the call's snapshot holds it: a fact committed during the call appears in neither `read.query` nor `read.case`, and the query replays nothing.
+- **Tests:** `fakeRead({ cases, seats, rows })` from `telar/spec` gives an installation's unit tests a fixed `Read`; `rows` maps a query's name to its raw rows. It enforces no view.
 
 ## Standard runner: `telar.std/runner/claude-code/1`
 
