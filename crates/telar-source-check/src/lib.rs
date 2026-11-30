@@ -3,7 +3,7 @@ use serde_json::Value;
 
 mod cycles;
 
-pub use cycles::{A4, import_cycles};
+pub use cycles::{Cycle, import_cycles};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Comment {

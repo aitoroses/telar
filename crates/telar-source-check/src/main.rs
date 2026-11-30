@@ -65,22 +65,21 @@ fn dependencies(root: &Path, names: &[String], out: &mut impl Write) -> io::Resu
     Ok(breaks.len())
 }
 
-fn cycles(root: &Path, names: &[String], out: &mut impl Write) -> io::Result<usize> {
+fn cycles(root: &Path, out: &mut impl Write) -> io::Result<()> {
     let mut sources = Vec::new();
-    for name in names.iter().filter(|name| {
+    for name in tracked(root)?.into_iter().filter(|name| {
         name.starts_with("crates/")
             && Path::new(name)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
     }) {
-        sources.push((name.clone(), fs::read_to_string(root.join(name))?));
+        let source = fs::read_to_string(root.join(&name))?;
+        sources.push((name, source));
     }
-    let members = telar_source_check::import_cycles(&sources);
-    for line in &members {
-        writeln!(out, "{line}")?;
+    for cycle in telar_source_check::import_cycles(&sources) {
+        writeln!(out, "{}\t{cycle}", cycle.file)?;
     }
-    writeln!(out, "import cycles: {}", members.len())?;
-    Ok(members.len())
+    Ok(())
 }
 
 fn check(root: &Path, out: &mut impl Write) -> io::Result<usize> {
@@ -124,16 +123,22 @@ fn check(root: &Path, out: &mut impl Write) -> io::Result<usize> {
     writeln!(out, "temp dirs: {strays}")?;
     Ok(total
         .saturating_add(strays)
-        .saturating_add(cycles(root, &names, out)?)
         .saturating_add(dependencies(root, &names, out)?))
 }
 
 fn main() -> ExitCode {
-    let root = env::args_os()
-        .nth(1)
+    let mut args = env::args_os().skip(1).peekable();
+    let only_cycles = args.next_if(|arg| arg == "--cycles").is_some();
+    let root = args
+        .next()
         .map_or_else(|| PathBuf::from("."), PathBuf::from);
     let mut out = io::stdout().lock();
-    match check(&root, &mut out) {
+    let found = if only_cycles {
+        cycles(&root, &mut out).map(|()| 0)
+    } else {
+        check(&root, &mut out)
+    };
+    match found {
         Ok(0) => ExitCode::SUCCESS,
         Ok(_) => ExitCode::from(1),
         Err(error) => match writeln!(out, "error: {error}") {
