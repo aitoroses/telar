@@ -104,7 +104,7 @@ This writes three files:
 
 - `telar.config.ts` — your team's configuration importing the installation;
 - `telar.lock` — the sha256 lock of each imported module;
-- `tsconfig.json` — editor type paths pointing at `telar/spec`, `telar/std` and `telar/scenario` in telar's cache.
+- `tsconfig.json` — editor type paths pointing at `telar/spec`, `telar/std` and `telar/scenario` in `.telar/types/`, which init writes beside it. Every path is relative, so the team commits both.
 
 ### 3. Configure your team
 
