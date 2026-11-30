@@ -53,10 +53,13 @@ pub trait WorldProcess: Send + Sync {
     fn roots(&self) -> String;
 }
 
+pub const ARTIFACTS_ROOT: &str = "artifacts";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorldRoots {
     pub config: PathBuf,
     pub state: PathBuf,
+    pub artifacts: PathBuf,
 }
 
 #[derive(Debug)]
@@ -95,7 +98,12 @@ impl<E: ProcessExecutor> GrantedProcess<E> {
         let mut roots = BTreeMap::from([(String::from("config"), self.roots.config.clone())]);
         let files = self.roster.grants_for(grantee).map(|g| g.roots.as_slice());
         for decl in files.unwrap_or_default() {
-            roots.insert(decl.root.clone(), self.roots.state.join(&decl.root));
+            let path = if decl.root == ARTIFACTS_ROOT {
+                self.roots.artifacts.clone()
+            } else {
+                self.roots.state.join(&decl.root)
+            };
+            roots.insert(decl.root.clone(), path);
         }
         roots
     }
@@ -133,7 +141,8 @@ impl<E: ProcessExecutor> GrantedProcess<E> {
                 None,
             )));
         };
-        let roots = self.granted_roots(&grantee);
+        let mut roots = self.granted_roots(&grantee);
+        roots.remove(ARTIFACTS_ROOT);
         let cwd = contained_cwd(&self.roots.config, &roots, request.cwd.as_deref())
             .map_err(|r| self.record(r))?;
         let issued = GrantIssuer::from_roster(&self.roster, &grantee).issue(PowerKind::Process {

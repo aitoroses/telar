@@ -485,6 +485,7 @@ impl fmt::Debug for LivePlugin {
 
 const SCENARIO_CONFIG_DIR: &str = "/scenario/config";
 const SCENARIO_STATE_DIR: &str = "/scenario/state";
+const SCENARIO_ARTIFACTS_DIR: &str = "/scenario/share/artifacts";
 
 impl PluginHost {
     #[must_use]
@@ -502,6 +503,7 @@ impl PluginHost {
         let roots = WorldRoots {
             config: PathBuf::from(SCENARIO_CONFIG_DIR),
             state: PathBuf::from(SCENARIO_STATE_DIR),
+            artifacts: PathBuf::from(SCENARIO_ARTIFACTS_DIR),
         };
         self.world = Some(Arc::new(GrantedProcess::new(
             roster,

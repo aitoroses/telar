@@ -28,7 +28,8 @@ Runners, sources and observers get the same `WorldPowers`. Each call is granted 
 
 - `powers.process(req)` runs a granted executable. A relative `cwd` is relative to the configuration's directory. An absolute `cwd` must be inside one of `powers.roots`. Anything else is `CWD_OUTSIDE_ROOTS`.
 - `powers.roots` maps `config` to the configuration's directory, and each root granted in `roster.grants[<namespace>].roots` (for example `{ root: "workspaces" }`) to its absolute path, `$XDG_STATE_HOME/telar/<installation>/<root>`. The host creates these directories. A piece passes `powers.roots.workspaces + "/s-1"` as an argument or as `cwd`. Outside a piece's call, `powers.roots` is `{}`.
-- In a scenario, the roots are fixed: `config` is `/scenario/config` and a granted root is `/scenario/state/<root>`.
+- `artifacts` is a reserved root, granted as `roots: [{ root: "artifacts" }]`. It is `$XDG_DATA_HOME/telar/<installation>/artifacts`, under `share/`, not `state/`, for durable deliverables, and telar never reads or deletes it. A runner passes its path to its agent as data. It is not a process root: a `cwd` inside it is `CWD_OUTSIDE_ROOTS`.
+- In a scenario, the roots are fixed: `config` is `/scenario/config`, a granted root is `/scenario/state/<root>`, and `artifacts` is `/scenario/share/artifacts`.
 
 ## When the host calls `wake`, `poll`, and `end`
 

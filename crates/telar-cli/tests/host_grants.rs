@@ -151,7 +151,7 @@ mod tests {
     }
 
     const ROOTS: &str = r#"{
-        acme: { process: [{ executable: "/bin/pwd", args: [] }], roots: [{ root: "workspaces" }] },
+        acme: { process: [{ executable: "/bin/pwd", args: [] }], roots: [{ root: "workspaces" }, { root: "artifacts" }] },
         beta: { roots: [{ root: "secrets" }] } }"#;
 
     fn where_at(name: &str, cwd: &str) -> String {
@@ -211,6 +211,8 @@ mod tests {
         );
         assert!(workspaces.is_dir());
         assert!(!story.contains("secrets"), "{story}");
+        let artifacts = w.xdg[1].join("telar/acme/artifacts");
+        assert!(story.contains(&*artifacts.to_string_lossy()), "{story}");
     }
 
     #[test]

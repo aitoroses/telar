@@ -1,5 +1,5 @@
 use super::config::{HostConfig, SeatingConfig, SeatingMode, parse_seating};
-use super::home::files_for_dir;
+use super::home::{InstallationHome, files_for_dir};
 use super::host_runner::{EndRequest, PollRequest, WakeRequest};
 use super::installation::verified_installation_in;
 use super::js_transport::{JsTransport, installation_capabilities};
@@ -17,21 +17,21 @@ use telar_powers::clock::ClockPower;
 use telar_powers::process::{CallDeadline, CommandRequest, ProcessError, ProcessPower};
 use telar_scenario::plugin::{DeclaredPlugin, PluginTransport, StdioFrame};
 use telar_std::host::{
-    GrantedProcess, GrantedRequest, ProcessExecutor, ProcessFailure, ProcessRun, RunnerReport,
-    WorldProcess, WorldRoots, format_utc_iso, grant_refused, parse_runner_report,
+    ARTIFACTS_ROOT, GrantedProcess, GrantedRequest, ProcessExecutor, ProcessFailure, ProcessRun,
+    RunnerReport, WorldProcess, WorldRoots, format_utc_iso, grant_refused, parse_runner_report,
 };
 
 pub(super) struct RunnerRegistry<'a> {
     config: &'a HostConfig,
-    state_dir: &'a Path,
+    home: &'a InstallationHome,
     js: RefCell<Option<InstallationWorld>>,
 }
 
 impl<'a> RunnerRegistry<'a> {
-    pub(super) const fn new(config: &'a HostConfig, state_dir: &'a Path) -> Self {
+    pub(super) const fn new(config: &'a HostConfig, home: &'a InstallationHome) -> Self {
         Self {
             config,
-            state_dir,
+            home,
             js: RefCell::new(None),
         }
     }
@@ -61,7 +61,7 @@ impl<'a> RunnerRegistry<'a> {
     ) -> Result<T, String> {
         let mut slot = self.js.borrow_mut();
         if slot.is_none() {
-            *slot = Some(InstallationWorld::open(self.config, self.state_dir)?);
+            *slot = Some(InstallationWorld::open(self.config, self.home)?);
         }
         let Some(runner) = slot.as_mut() else {
             return Err(String::from("RUNNER_ERROR: failed to initialize JS runner"));
@@ -323,7 +323,7 @@ impl ProcessExecutor for HostProcess {
 
 fn create_granted_roots(config: &HostConfig, state_dir: &Path) -> Result<(), String> {
     for grants in config.spec.roster().grants.values() {
-        for decl in &grants.roots {
+        for decl in grants.roots.iter().filter(|d| d.root != ARTIFACTS_ROOT) {
             files_for_dir(&state_dir.join(&decl.root))
                 .and_then(|root| root.ensure_root().map_err(|e| e.to_string()))
                 .map_err(|e| {
@@ -344,7 +344,7 @@ pub(super) struct InstallationWorld {
 }
 
 impl InstallationWorld {
-    pub(super) fn open(config: &HostConfig, state_dir: &Path) -> Result<Self, String> {
+    pub(super) fn open(config: &HostConfig, home: &InstallationHome) -> Result<Self, String> {
         let Some((_source, module)) =
             verified_installation_in(&config.checkout_dir).map_err(|r| render_refusal(&r))?
         else {
@@ -352,10 +352,11 @@ impl InstallationWorld {
                 "RUNNER_ERROR: no installation module found to fill runner points",
             ));
         };
-        create_granted_roots(config, state_dir)?;
+        create_granted_roots(config, &home.state_dir)?;
         let roots = WorldRoots {
             config: config.checkout_dir.clone(),
-            state: state_dir.to_path_buf(),
+            state: home.state_dir.clone(),
+            artifacts: home.data_dir.join(ARTIFACTS_ROOT),
         };
         let bridge = Arc::new(GrantedProcess::new(
             config.spec.roster().clone(),

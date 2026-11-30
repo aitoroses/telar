@@ -192,7 +192,7 @@ pub(super) fn poll_sources(
     if config.sources.is_empty() {
         return Ok(());
     }
-    let mut world = match InstallationWorld::open(config, &home.state_dir) {
+    let mut world = match InstallationWorld::open(config, home) {
         Ok(world) => world,
         Err(message) => return reports.report(err, "*", "", message),
     };
