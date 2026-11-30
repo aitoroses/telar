@@ -27,3 +27,4 @@ ADR 0037 had a team write `telar.json` and its configuration. Each part of `tela
 - The team needs no Node, no package manager, no build step, and neither telar's nor the installation's source.
 - Upgrading an installation is a change of the import's version, followed by `telar check`, which rewrites the lock.
 - `telar.json` and `telar.installation/1` are never introduced.
+- Seating is part of the configuration, typed by `Seating` in `telar/spec`: per role, the runner, binary, provider, model and effort `telar host` spawns. An installation gives per-role defaults in `defineInstallation({ seating })`, and the team's `seating` overrides them field by field (W21).
