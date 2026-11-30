@@ -1,7 +1,6 @@
 use super::exec::ScenarioFailure;
 use crate::loader::LoadedScenario;
 use crate::plugin::{PluginError, PluginHost};
-use serde_json::json;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -9,7 +8,7 @@ use telar_core::case::{AwaitedCheck, CheckOutcome, Engine};
 use telar_core::protocol::{CheckId, DataMap, canonicalize_json, data_map_to_value};
 use telar_core::trail::Entry;
 use telar_core::world::ManualClock;
-use telar_std::observe::{parse_observer_answer, resolve_observe_params};
+use telar_std::observe::{observe_request, parse_observer_answer};
 use telar_store::sqlite::SqliteTrailStore;
 
 pub(super) type ObservedFailed = BTreeSet<(CheckId, String)>;
@@ -52,14 +51,8 @@ fn observe_one(
         return Ok(Vec::new());
     }
     let path = format!("world.network.{}", item.check());
-    let params = resolve_observe_params(&observe.params, item.args())
+    let request = observe_request(&observe, item.check().as_str(), item.args())
         .map_err(|err| ScenarioFailure::new(idx, &path, format!("{}: {err}", err.code())))?;
-    let request = json!({
-        "observer": observe.observer.as_str(),
-        "check": item.check().as_str(),
-        "args": data_map_to_value(item.args()),
-        "params": data_map_to_value(&params),
-    });
     let reply = plugins
         .borrow_mut()
         .call_world("observer:observe", request)
