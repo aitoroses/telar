@@ -7,14 +7,13 @@ const setBridge = (fn?: (reqJson: string) => string): void => {
   else delete g["__telar_network"];
 };
 
-function expectPowerCode(fn: () => unknown, code: string): PowerError {
+function expectPowerCode(fn: () => unknown, code: string): void {
   try {
     fn();
     expect.unreachable(`expected PowerError(${code})`);
   } catch (err) {
-    expect(err).toBeInstanceOf(PowerError);
-    expect((err as PowerError).code).toBe(code);
-    return err as PowerError;
+    if (!(err instanceof PowerError)) expect.unreachable(`expected PowerError, got ${String(err)}`);
+    expect(err.code).toBe(code);
   }
 }
 
@@ -29,9 +28,9 @@ describe("hostWorldPowers().network", () => {
   });
 
   it("forwards requests without a grantee field and lowercases response headers", () => {
-    let seen: Record<string, unknown> = {};
+    let seen: unknown;
     setBridge((raw) => {
-      seen = JSON.parse(raw) as Record<string, unknown>;
+      seen = JSON.parse(raw);
       return JSON.stringify({
         ok: true,
         status: 201,
