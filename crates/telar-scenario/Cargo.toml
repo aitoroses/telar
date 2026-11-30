@@ -10,11 +10,11 @@ publish.workspace = true
 serde_json.workspace = true
 telar-core.workspace = true
 telar-powers.workspace = true
+telar-std.workspace = true
 telar-store.workspace = true
-telar-std = { workspace = true, optional = true }
 
 [features]
-fixture = ["dep:telar-std"]
+fixture = []
 
 [dev-dependencies]
 serde_json.workspace = true
