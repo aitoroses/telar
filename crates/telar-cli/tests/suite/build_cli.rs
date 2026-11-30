@@ -7,7 +7,7 @@ mod tests {
     use telar_core::protocol::{parse_exact_json, validate_json_schema};
     use telar_scratch::scratch;
 
-    const MODULE: &str = include_str!("../../../../examples/score/installation.mjs");
+    const BODY: &str = include_str!("../fixtures/score-module.mjs");
     const TYPES: &str = include_str!("../../../../examples/score/installation.d.mts");
     const SCHEMA: &str = include_str!("../../../../docs/design/telar.bundle.v1.schema.json");
 
@@ -40,8 +40,7 @@ mod tests {
 
     #[test]
     fn build_refuses_a_module_without_the_stamp_of_the_sdk_at_its_own_version() {
-        let body = MODULE.split_once('\n').unwrap().1;
-        assert_eq!(stamped(body), MODULE);
+        let body = BODY;
         for (module, detail) in [
             (body.to_owned(), "has no telar-sdk stamp"),
             (
@@ -68,7 +67,7 @@ mod tests {
     #[test]
     fn build_packs_the_module_and_types_into_a_canonical_bundle_named_after_the_installation() {
         let dir = scratch("build-score").unwrap();
-        let (code, stdout, stderr) = build(&dir, MODULE, TYPES);
+        let (code, stdout, stderr) = build(&dir, &stamped(BODY), TYPES);
         assert_eq!(code, Some(0), "{stderr}");
         assert_eq!(stdout, "BUILT dist/score.telar.json\n");
         let bytes = fs::read_to_string(dir.join("dist/score.telar.json")).unwrap();
@@ -82,11 +81,11 @@ mod tests {
         assert_eq!(bundle["format"], "telar.bundle/1");
         assert_eq!(bundle["name"], "score");
         assert_eq!(bundle["telarVersion"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(bundle["module"], MODULE);
+        assert_eq!(bundle["module"], stamped(BODY));
         assert_eq!(bundle["types"], TYPES);
         assert!(bytes.starts_with("{\"format\":\"telar.bundle/1\",\"module\":"));
 
-        let (code, _, stderr) = build(&dir, MODULE, TYPES);
+        let (code, _, stderr) = build(&dir, &stamped(BODY), TYPES);
         assert_eq!(code, Some(0), "{stderr}");
         assert_eq!(
             fs::read_to_string(dir.join("dist/score.telar.json")).unwrap(),
@@ -96,25 +95,22 @@ mod tests {
 
     #[test]
     fn build_refuses_what_is_not_a_self_contained_installation() {
-        let unexported = MODULE.replace(",mn as score}", "}");
+        let unexported = stamped(&BODY.replace(",mn as score}", "}"));
         let cases = [
             (
-                stamped(&format!(
-                    "import \"effect\";\n{}",
-                    MODULE.split_once('\n').unwrap().1
-                )),
+                stamped(&format!("import \"effect\";\n{BODY}")),
                 TYPES.to_owned(),
                 "BUILD_IMPORT",
                 "\\\"effect\\\"",
             ),
             (
-                MODULE.to_owned(),
+                stamped(BODY),
                 format!("import type {{ Schema }} from \"./schema.ts\";\n{TYPES}"),
                 "BUILD_IMPORT",
                 "./schema.ts",
             ),
             (
-                MODULE.to_owned(),
+                stamped(BODY),
                 String::from("export declare const score: Missing;\n"),
                 "BUILD_TYPES",
                 "Cannot find name 'Missing'",

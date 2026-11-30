@@ -8,7 +8,7 @@ mod tests {
     use std::path::Path;
     use telar_scratch::scratch;
 
-    const BUNDLE: &str = include_str!("../../../../examples/score/installation.mjs");
+    const BUNDLE: &str = include_str!("../fixtures/score-module.mjs");
     const TYPES: &str = include_str!("../../../../examples/score/installation.d.mts");
     const EMBED_INSTALL_TS: &str = r#"import {
   answer,
