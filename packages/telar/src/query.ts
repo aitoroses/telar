@@ -1,3 +1,5 @@
+import type { StandardSchema } from "./runner.js";
+
 export type QueryRowIssuePath = readonly (PropertyKey | { readonly key: PropertyKey })[];
 
 export interface QueryRowIssue {
@@ -9,7 +11,7 @@ export type QueryRowResult<Row> =
   | { readonly value: Row; readonly issues?: undefined }
   | { readonly issues: readonly QueryRowIssue[] };
 
-/** A Standard Schema (v1) for one row or one argument. An Effect schema becomes one through `Schema.toStandardSchemaV1`. */
+/** A Standard Schema (v1) for one row. An Effect schema becomes one through `Schema.toStandardSchemaV1`. */
 export interface QueryRowSchema<Row> {
   readonly "~standard": {
     readonly version: 1;
@@ -22,7 +24,7 @@ export type QueryParam = string | number | null;
 
 /** One argument: its schema decodes the string a caller gives into the value the SQL binds as `:<name>`. */
 export interface QueryArg<Out extends QueryParam = QueryParam> {
-  readonly schema: QueryRowSchema<Out>;
+  readonly schema: StandardSchema<Out>;
   readonly description?: string;
 }
 
