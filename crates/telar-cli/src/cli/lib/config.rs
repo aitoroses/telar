@@ -3,7 +3,7 @@ use super::refusal::render_refusal;
 use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
-use telar_core::protocol::{ExactJson, InstallationSpec, StoredInstallationSpec};
+use telar_core::protocol::{ExactJson, InstallationSpec};
 use telar_scenario::loader::{LiveInput, ScenarioInput};
 use telar_std::host::{BbProjection, ClaudeCodeRunner, SeatRunnerKind};
 
@@ -61,10 +61,10 @@ pub(super) struct HostConfig {
     pub poll_interval_ms: u64,
 }
 
-pub(super) fn load_config_from_cwd() -> Result<HostConfig, String> {
+pub(super) fn load_config_from_cwd(spec: InstallationSpec) -> Result<HostConfig, String> {
     let cwd = env::current_dir().map_err(|e| format!("CONFIG_ERROR: cannot read cwd: {e}"))?;
     let evaluated = evaluate_locked_config().map_err(|err| render_refusal(&err))?;
-    parse_host_config(&evaluated.value, cwd)
+    parse_host_config(&evaluated.value, spec, cwd)
 }
 
 pub(super) fn load_installation_name_from_cwd() -> Result<String, String> {
@@ -72,22 +72,12 @@ pub(super) fn load_installation_name_from_cwd() -> Result<String, String> {
     req_str(&evaluated.value, "name")
 }
 
-fn parse_host_config(raw: &ExactJson, checkout_dir: PathBuf) -> Result<HostConfig, String> {
+fn parse_host_config(
+    raw: &ExactJson,
+    spec: InstallationSpec,
+    checkout_dir: PathBuf,
+) -> Result<HostConfig, String> {
     let name = req_str(raw, "name")?;
-    let spec_raw = raw
-        .get("spec")
-        .cloned()
-        .ok_or_else(|| String::from("INVALID_CONFIG: missing spec"))?;
-    let spec = StoredInstallationSpec::from_exact(spec_raw)
-        .admit()
-        .map_err(|problems| {
-            let detail = problems
-                .into_iter()
-                .map(|p| format!("{}: {}", p.path, p.message))
-                .collect::<Vec<_>>()
-                .join("; ");
-            format!("INVALID_SPEC: {detail}")
-        })?;
     let initial_cases = parse_initial_cases(raw.get("initialCases"))?;
     let seating = parse_seating(raw.get("seating"))?;
     let check_command = parse_check_command(raw.get("checks"))?;

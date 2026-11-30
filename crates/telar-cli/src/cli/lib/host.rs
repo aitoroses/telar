@@ -1,4 +1,5 @@
 use super::config::{BindingChoice, HostConfig, SeatingMode, load_config_from_cwd};
+use super::configuration::admit_config;
 use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, live_clock, lock_for_write,
     open_trail_from, plugin_host_from, send_gate_for_spec,
@@ -11,6 +12,7 @@ use super::host_runner::{
     run_seat_nudge_pass,
 };
 use super::plugins::InstallationSource;
+use super::refusal::render_refusal;
 use super::show::{ended_seat_ids, host_view_with_home, uncovered_debts};
 use super::{Streams, default_evaluators, default_validators};
 use core::time::Duration;
@@ -52,7 +54,11 @@ pub(super) fn cmd_host<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let config = match load_config_from_cwd() {
+    let spec = match admit_config() {
+        Ok(spec) => spec,
+        Err(refusal) => return fail_err(streams.err, &render_refusal(&refusal)),
+    };
+    let config = match load_config_from_cwd(spec) {
         Ok(cfg) => cfg,
         Err(msg) => return fail_err(streams.err, &msg),
     };
