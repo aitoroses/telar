@@ -104,16 +104,15 @@ pub struct RunnerReport {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SeatRunnerState {
     #[serde(default)]
-    pub runner_ref: Option<String>,
-    #[serde(default)]
     pub completed_turns: u64,
     #[serde(default)]
     pub last_state: RunnerState,
+    #[serde(default, rename = "runnerRef", skip_serializing)]
+    pub legacy_ref: Option<String>,
 }
 
 impl SeatRunnerState {
     pub fn apply_wake(&mut self, report: &RunnerReport) {
-        self.runner_ref = Some(report.runner_ref.clone());
         if report.state == RunnerState::Idle && !report.work.is_empty() {
             self.completed_turns = self.completed_turns.saturating_add(1);
         }
@@ -121,7 +120,6 @@ impl SeatRunnerState {
     }
 
     pub fn apply_poll(&mut self, report: &RunnerReport) -> bool {
-        self.runner_ref = Some(report.runner_ref.clone());
         if report.state == RunnerState::Ended {
             self.last_state = RunnerState::Ended;
             return true;
@@ -133,10 +131,43 @@ impl SeatRunnerState {
         false
     }
 
-    pub fn mark_ended(&mut self) {
-        self.runner_ref = None;
+    pub const fn mark_ended(&mut self) {
         self.last_state = RunnerState::Ended;
     }
+}
+
+const RUNNER_REF_KEY: &str = "ref";
+
+#[must_use]
+pub fn recorded_ref<S: TrailStore, C: Clock>(
+    engine: &Engine<S, C>,
+    seat_id: &SeatId,
+) -> Option<String> {
+    let key = NonEmptyString::new(RUNNER_REF_KEY).ok()?;
+    engine
+        .seats()
+        .get(seat_id)
+        .and_then(|seat| seat.holder().get(&key))
+        .map(|value| value.as_str().to_owned())
+}
+
+pub fn hold_ref<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    seat_id: &SeatId,
+    runner_ref: Option<&str>,
+) -> Result<Vec<Entry>, EngineError> {
+    let mut holder = engine
+        .seats()
+        .get(seat_id)
+        .map_or_default(|seat| seat.holder().clone());
+    let Ok(key) = NonEmptyString::new(RUNNER_REF_KEY) else {
+        return Ok(Vec::new());
+    };
+    match runner_ref.and_then(|r| NonEmptyString::new(r).ok()) {
+        Some(value) => holder.insert(key, value),
+        None => holder.remove(&key),
+    };
+    engine.hold_seat(seat_id, holder)
 }
 
 pub fn record_report<S: TrailStore, C: Clock>(
@@ -156,18 +187,17 @@ fn hold_reported<S: TrailStore, C: Clock>(
     seat_id: &SeatId,
     report: &RunnerReport,
 ) -> Result<Vec<Entry>, EngineError> {
-    if report.holder.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut holder = engine
         .seats()
         .get(seat_id)
         .map_or_default(|seat| seat.holder().clone());
-    for (key, value) in &report.holder {
-        if let (Ok(k), Ok(v)) = (
-            NonEmptyString::new(key.as_str()),
-            NonEmptyString::new(value.as_str()),
-        ) {
+    let reported = report
+        .holder
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .chain([(RUNNER_REF_KEY, report.runner_ref.as_str())]);
+    for (key, value) in reported {
+        if let (Ok(k), Ok(v)) = (NonEmptyString::new(key), NonEmptyString::new(value)) {
             holder.insert(k, v);
         }
     }
@@ -180,6 +210,11 @@ pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
     if wire.runner_ref.is_empty() {
         return Err(invalid(String::from(
             "report.ref must be a non-empty string",
+        )));
+    }
+    if wire.holder.contains_key(RUNNER_REF_KEY) {
+        return Err(invalid(format!(
+            "report.holder.{RUNNER_REF_KEY} is reserved: telar records report.ref there"
         )));
     }
     let work = wire
@@ -279,6 +314,17 @@ mod tests {
         assert_eq!(state.completed_turns, 1);
         let stored = serde_json::to_string(&state).unwrap();
         assert!(!stored.contains("holder") && !stored.contains("work"));
+    }
+
+    #[test]
+    fn a_legacy_runner_ref_is_read_once_and_never_written() {
+        let state: SeatRunnerState = serde_json::from_str(
+            r#"{"runnerRef":"thread-1","completedTurns":2,"lastState":"idle"}"#,
+        )
+        .unwrap();
+        assert_eq!(state.legacy_ref.as_deref(), Some("thread-1"));
+        let stored = serde_json::to_string(&state).unwrap();
+        assert!(!stored.contains("runnerRef"), "{stored}");
     }
 
     #[test]

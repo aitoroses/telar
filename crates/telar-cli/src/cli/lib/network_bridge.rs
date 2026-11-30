@@ -12,11 +12,18 @@ use telar_core::protocol::RosterSpec;
 use telar_core::world::{AllowedOrigin, GrantIssuer, HttpMethod, NetworkScheme, PowerKind};
 use telar_js::JsNetworkBridge;
 use telar_powers::network::{DEFAULT_NETWORK_TIMEOUT, HttpRequest, NetworkError, NetworkPower};
+use telar_scenario::loader::NetworkStub;
 use telar_std::host::format_utc_iso;
 
 const MAX_TIMEOUT_MS: u64 = 15_000;
+const STUB_ISO_UTC: &str = "1970-01-01T00:00:00Z";
 type HeaderList = Vec<(String, String)>;
 type GrantedNetwork = (String, AllowedOrigin, NetworkPower);
+
+enum NetworkBackend {
+    Live(InstallationHome),
+    Stub(Vec<NetworkStub>),
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -45,7 +52,7 @@ struct ParsedTarget {
 pub(super) struct GrantedJsNetworkBridge {
     roster: RosterSpec,
     grantee: Mutex<Option<String>>,
-    home: InstallationHome,
+    backend: NetworkBackend,
     last_refusal: Mutex<Option<Refusal>>,
 }
 
@@ -54,7 +61,16 @@ impl GrantedJsNetworkBridge {
         Self {
             roster: config.spec.roster().clone(),
             grantee: Mutex::new(None),
-            home,
+            backend: NetworkBackend::Live(home),
+            last_refusal: Mutex::new(None),
+        }
+    }
+
+    pub(super) const fn new_stub(roster: RosterSpec, stubs: Vec<NetworkStub>) -> Self {
+        Self {
+            roster,
+            grantee: Mutex::new(None),
+            backend: NetworkBackend::Stub(stubs),
             last_refusal: Mutex::new(None),
         }
     }
@@ -122,7 +138,10 @@ impl GrantedJsNetworkBridge {
             let prefix = origin.path_prefixes().first().map_or("/", String::as_str);
             return Err(secret_not_granted(grantee, secret_ref, target, prefix));
         }
-        match self.home.read_secret(secret_ref) {
+        let NetworkBackend::Live(home) = &self.backend else {
+            return Ok(headers);
+        };
+        match home.read_secret(secret_ref) {
             Ok(Some(val)) => {
                 headers.push((String::from("Authorization"), format!("Bearer {val}")));
                 Ok(headers)
@@ -145,6 +164,9 @@ impl GrantedJsNetworkBridge {
             .to_owned();
         let (grantee, origin, power) = self.issue_power(&target, &prefix)?;
         let headers = self.resolve_headers(&grantee, &origin, &target, req)?;
+        if let NetworkBackend::Stub(stubs) = &self.backend {
+            return execute_stub(stubs, &target);
+        }
         let mut http_req = HttpRequest::new(
             target.scheme,
             &target.authority,
@@ -180,6 +202,33 @@ impl GrantedJsNetworkBridge {
         })
         .to_string())
     }
+}
+
+fn execute_stub(stubs: &[NetworkStub], target: &ParsedTarget) -> Result<String, Refusal> {
+    let matched = stubs.iter().find(|stub| {
+        stub.method == target.method
+            && stub.path == target.path
+            && stub.scheme.is_none_or(|s| s == target.scheme)
+            && stub
+                .authority
+                .as_deref()
+                .is_none_or(|a| a.eq_ignore_ascii_case(&target.authority))
+    });
+    let Some(stub) = matched else {
+        return Err(net_err(&format!(
+            "world.network: no stub answers {} {}",
+            target.method, target.path
+        )));
+    };
+    Ok(json!({
+        "ok": true,
+        "status": stub.status,
+        "headers": {},
+        "body": stub.body,
+        "startedAt": STUB_ISO_UTC,
+        "endedAt": STUB_ISO_UTC,
+    })
+    .to_string())
 }
 
 impl JsNetworkBridge for GrantedJsNetworkBridge {

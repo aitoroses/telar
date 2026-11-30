@@ -1,4 +1,5 @@
 mod adopt_cli;
+mod build_cli;
 mod cli_apply;
 mod cli_configuration;
 mod cli_js_plugins;
@@ -18,6 +19,7 @@ mod query_cli;
 mod read_power;
 mod readme_walk;
 mod replay_explore_cli;
+mod scenario_network;
 mod seam_ids;
 mod seating_cli;
 mod show_cli;
