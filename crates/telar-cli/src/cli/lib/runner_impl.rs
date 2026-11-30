@@ -429,7 +429,9 @@ impl JsProcessBridge for GrantedJsProcessBridge {
         let Ok(power) = ProcessPower::from_grant(grant) else {
             return self.record(grant_refused(&grantee, &req.executable));
         };
-        let cwd = req.cwd.map_or_else(|| self.cwd.clone(), |dir| self.cwd.join(dir));
+        let cwd = req
+            .cwd
+            .map_or_else(|| self.cwd.clone(), |dir| self.cwd.join(dir));
         let mut cmd = CommandRequest::new(&req.executable, req.args)
             .with_cwd(cwd)
             .with_env(req.env.into_iter().collect());
@@ -511,6 +513,8 @@ impl InstallationWorld {
     pub(super) fn exchange(&mut self, point: &str, args: Value) -> Result<Value, String> {
         let code = if point.starts_with("source:") {
             "SOURCE_ERROR"
+        } else if point.starts_with("observer:") {
+            "OBSERVER_ERROR"
         } else {
             "RUNNER_ERROR"
         };
