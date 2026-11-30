@@ -249,6 +249,8 @@ mod tests {
             .select_rows(
                 "SELECT json_extract(payload, '$.method.evaluator') AS evaluator FROM facts WHERE kind = 'check-observed'",
                 &serde_json::Map::new(),
+                &[],
+                &mut || Ok(Vec::new()),
             )
             .unwrap();
         assert_eq!(rows.len(), 1);

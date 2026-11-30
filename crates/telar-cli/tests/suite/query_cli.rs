@@ -114,6 +114,11 @@ const factsOf = defineQuery({
   row: any,
 });
 const undeclared = defineQuery({ name: "undeclared", sql: "SELECT 1 AS n", row: any });
+const model = defineQuery({
+  name: "model",
+  sql: "SELECT (SELECT COUNT(*) FROM cases) AS cases, (SELECT now_ms FROM clock) - (SELECT MAX(at_ms) FROM facts) AS lag",
+  row: any,
+});
 
 export const acme = defineInstallation({
   name: "acme",
@@ -126,6 +131,7 @@ export const acme = defineInstallation({
     defineQuery({ name: "two-statements", sql: "SELECT 1; DELETE FROM facts", row: any }),
     defineQuery({ name: "fact-count", sql: "SELECT COUNT(*) AS n FROM facts", row: any }),
     factsOf,
+    model,
     defineQuery({ name: "undeclared-param", sql: "SELECT :x AS n", row: any }),
     defineQuery({ name: "unused-arg", args: { kind: { schema: kind } }, sql: "SELECT 1 AS n", row: any }),
   ],
@@ -166,6 +172,12 @@ export const call = acme.call;
         for writer in ["deletes", "two-statements"] {
             assert_eq!(team.refused(writer)["code"], "QUERY_FAILED", "{writer}");
         }
+        let unlisted = team.refused("cases");
+        assert_eq!(unlisted["code"], "UNKNOWN_QUERY");
+        assert!(
+            unlisted["fix"].as_str().unwrap().contains("telar/std"),
+            "{unlisted}"
+        );
         let unknown = team.refused("no-such-query");
         assert_eq!(unknown["code"], "UNKNOWN_QUERY");
         let fix = unknown["fix"].as_str().unwrap();
@@ -256,6 +268,10 @@ export const call = acme.call;
             "{err}"
         );
 
+        let read_model = Team::proving("[{ query: model, rows: [{ cases: 7, lag: 0 }] }]");
+        let (code, out, err) = telar_test(&read_model);
+        assert_eq!(code, 0, "{out}{err}");
+
         let not_listed = Team::proving("[{ query: undeclared, rows: [{ n: 1 }] }]");
         let (code, _, err) = telar_test(&not_listed);
         assert_eq!(code, 1);
@@ -285,6 +301,14 @@ export const call = acme.call;
         serde_json::from_value(val.clone()).unwrap_or_else(|e| panic!("expected i64: {val}: {e}"))
     }
 
+    const READ_MODEL_QUERIES: &str = r#"const any = { "~standard": { version: 1, vendor: "test", validate: (value) => ({ value }) } };
+const queries = [
+  defineQuery({ name: "model-cases", sql: "SELECT id AS \"case\", protocol, state, phase, parent FROM cases ORDER BY id", row: any }),
+  defineQuery({ name: "model-waiting", sql: "SELECT case_id AS \"case\", json_group_array(role) AS roles FROM (SELECT DISTINCT case_id, role FROM debts WHERE waiting ORDER BY case_id, role) GROUP BY case_id ORDER BY case_id", row: any }),
+  defineQuery({ name: "model-count", sql: "SELECT COUNT(*) AS n FROM cases", row: any }),
+  defineQuery({ name: "model-clock", sql: "SELECT now_ms > (SELECT MAX(at_ms) FROM facts) AS ahead FROM clock", row: any }),
+];"#;
+
     fn seeded_std_team(tag: &str) -> Team {
         let root = scratch(tag).unwrap();
         let (dir, data) = (root.join("team"), root.join("xdg-data"));
@@ -292,7 +316,7 @@ export const call = acme.call;
         let spec = fs::read_to_string(Path::new(SHOW_FIXTURES).join("show.spec.json")).unwrap();
         fs::write(
             dir.join("installation.js"),
-            format!("import {{ defineInstallation }} from \"telar/spec\";\nexport const acme = defineInstallation({{ name: \"acme\", spec: () => ({spec}) }});\nexport const declare = acme.declare;\nexport const call = acme.call;\n"),
+            format!("import {{ defineInstallation, defineQuery }} from \"telar/spec\";\nimport {{ caseStory, cases }} from \"telar/std\";\n{READ_MODEL_QUERIES}\nexport const acme = defineInstallation({{ name: \"acme\", spec: () => ({spec}), queries: [cases, caseStory, ...queries] }});\nexport const declare = acme.declare;\nexport const call = acme.call;\n"),
         )
         .unwrap();
         let team = Team {
@@ -341,7 +365,7 @@ export const call = acme.call;
     }
 
     #[test]
-    fn std_query_cases_lists_every_case_without_declaring_queries() {
+    fn std_query_cases_lists_every_case_when_the_installation_lists_it() {
         let team = seeded_std_team("telar-std-cases");
         let before = bytes(&team.trail());
         let (code, out) = team.show_args(&["cases"]);
@@ -366,6 +390,44 @@ export const call = acme.call;
         assert_eq!(bytes(&team.trail()), before);
     }
 
+    #[test]
+    fn a_query_reads_the_engine_read_model_as_the_cases_debts_and_clock_tables() {
+        let team = seeded_std_team("telar-read-model");
+        let before = bytes(&team.trail());
+        let builtin = team.show_args(&["cases"]).1["rows"].clone();
+        let pick = |row: &Value| {
+            json!([
+                row["case"],
+                row["protocol"],
+                row["state"],
+                row["phase"],
+                row["parent"]
+            ])
+        };
+        let model = team.show_args(&["model-cases"]).1["rows"].clone();
+        let builtin_cases: Vec<Value> = builtin.as_array().unwrap().iter().map(pick).collect();
+        let model_cases: Vec<Value> = model.as_array().unwrap().iter().map(pick).collect();
+        assert_eq!(model_cases, builtin_cases, "{model}");
+
+        let waiting: Vec<Value> = builtin
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["waitingOn"] != json!([]))
+            .map(|row| json!({ "case": row["case"], "roles": row["waitingOn"].to_string() }))
+            .collect();
+        assert_eq!(team.show_args(&["model-waiting"]).1["rows"], json!(waiting));
+        assert_eq!(
+            team.show_args(&["model-count"]).1["rows"],
+            json!([{ "n": 3 }])
+        );
+        assert_eq!(
+            team.show_args(&["model-clock"]).1["rows"],
+            json!([{ "ahead": 1 }])
+        );
+        assert_eq!(bytes(&team.trail()), before, "a query changed the trail");
+    }
+
     fn assert_std_refusals(team: &Team) {
         for (args, expected) in [
             (&["case-story"][..], "INVALID_QUERY_ARGS"),
@@ -374,7 +436,7 @@ export const call = acme.call;
                 "INVALID_QUERY_ARGS",
             ),
             (&["cases", "extra"][..], "INVALID_QUERY_ARGS"),
-            (&["case-story", ""][..], "INVALID_CASE"),
+            (&["case-story", ""][..], "INVALID_QUERY_ARGS"),
         ] {
             assert_eq!(team.show_args(args).1["code"], expected, "{args:?}");
         }

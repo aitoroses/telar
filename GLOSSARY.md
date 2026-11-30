@@ -125,6 +125,10 @@ Making a version govern new cases, an action of the class that governs the
 installation. Reverting it sends new cases back to the previous version (User, 2026-11-27, [ADR 0008](docs/adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)).
 _Avoid_: None recorded.
 
+**Ref**:
+A claim on the trail that something exists elsewhere, such as a URL, a commit, a pull request, a case, a fact or a path. telar validates its shape only, and never checks, stores or reads what it names. When something must exist, a check asks the world (User, 2026-11-30, W70 revised by W71 H, [ADR 0051](docs/adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)).
+_Avoid_: blob, attachment, artifact.
+
 ## std
 
 Good defaults built on the core. An installation may use them, change them or write its own.
@@ -141,6 +145,22 @@ _Avoid_: None recorded.
 A spec and its tickets from a grilling. Each ticket becomes a case that starts when its
 blockers have closed (User, 2026-11-27, [ADR 0006](docs/adr/0006-the-core-has-few-words-and-an-answer-has-a-declared-shape.md)).
 _Avoid_: None recorded.
+
+## The binary
+
+Words of the `telar` binary and its host. They name places and processes on one machine, so the core does not use them.
+
+**Instance**:
+One installation running on one machine under the name its configuration gives. It has its own config, share, state and cache folders, and one trail (User, 2026-11-30, [ADR 0051](docs/adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)).
+_Avoid_: installation (that is the spec the instance runs), team.
+
+**Home Repo**:
+A person's own repository of context. It holds `telar.config.ts` and `telar.lock` beside the person's instructions, docs and skills. telar reads it and never writes its instructions (User, 2026-11-30, [ADR 0051](docs/adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)).
+_Avoid_: team configuration, config repo.
+
+**Granted root**:
+A folder under an instance's state that telar grants to the installation and its runners. The `process` and `files` powers may work inside it. What the installation keeps there, such as worktrees, is the installation's (User, 2026-11-30, [ADR 0051](docs/adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)).
+_Avoid_: workspace (an installation's word).
 
 ## Installation words
 
