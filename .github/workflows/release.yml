@@ -98,6 +98,7 @@ jobs:
         run: |
           pnpm --dir packages/telar install --frozen-lockfile
           pnpm --dir packages/telar build
+          cp LICENSE-MIT LICENSE-APACHE packages/telar/
           version="$(jq -r .version packages/telar/package.json)"
           pnpm --dir packages/telar pack --out "$PWD/telar-sdk-$version.tgz"
           shasum -a 256 "telar-sdk-$version.tgz" > "telar-sdk-$version.tgz.sha256"
