@@ -2,8 +2,8 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use telar_core::case::{CasePhase, CheckOutcome, RoleAvailability};
 use telar_core::protocol::{
-    Audience, CheckId, DataMap, InstallationSpec, MessageKindName, NamespacedName, NonEmptyString,
-    ProtocolName, RoleName, StateName,
+    ActionId, Audience, CheckId, DataMap, ExactJson, InstallationSpec, MessageKindName,
+    NamespacedName, NonEmptyString, ProtocolName, RoleName, StateName,
 };
 use telar_core::seat::SeatLabels;
 use telar_core::world::TimestampMs;
@@ -42,7 +42,15 @@ pub struct ScriptedSeatReply {
 pub struct ScenarioWorld {
     pub clock_start: TimestampMs,
     pub seats: BTreeMap<RoleName, Vec<ScriptedSeatReply>>,
+    pub actions: BTreeMap<ActionId, ActionStub>,
     pub unsupported_fields: Vec<UnsupportedNotice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionStub {
+    pub returns: Option<ExactJson>,
+    pub returns_sequence: Vec<ExactJson>,
+    pub by_args: Vec<(Value, ExactJson)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -2,11 +2,11 @@ mod steps;
 mod types;
 
 pub use self::types::{
-    AwaitedCheckExpect, CountExpect, DebtExpect, FieldProblemExpect, InstructionFieldExpect,
-    InstructionsExpect, LoadedScenario, ResultExpect, RoleDebts, ScenarioInput,
-    ScenarioSeatBinding, ScenarioStep, ScenarioWorld, ScriptedSeatReply, SeatDebtExpect, StepBind,
-    StepExpect, TrailExpect, TrailScope, UnsupportedNotice, ValidationIssue, ViewExpect,
-    WorldExpect,
+    ActionStub, AwaitedCheckExpect, CountExpect, DebtExpect, FieldProblemExpect,
+    InstructionFieldExpect, InstructionsExpect, LoadedScenario, ResultExpect, RoleDebts,
+    ScenarioInput, ScenarioSeatBinding, ScenarioStep, ScenarioWorld, ScriptedSeatReply,
+    SeatDebtExpect, StepBind, StepExpect, TrailExpect, TrailScope, UnsupportedNotice,
+    ValidationIssue, ViewExpect, WorldExpect,
 };
 
 use self::steps::{extract_data_map, join, parse_live_input, parse_steps};
@@ -15,8 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use telar_core::protocol::{
-    ExactJson, InstallationSpec, PatternMatcher, RoleName, SchemaName, StoredInstallationSpec,
-    is_identifier, parse_exact_json, spec_schema_value, validate_json_schema_with_patterns,
+    ActionId, ExactJson, InstallationSpec, PatternMatcher, RoleName, SchemaName,
+    StoredInstallationSpec, is_identifier, parse_exact_json, spec_schema_value,
+    validate_json_schema_with_patterns,
 };
 use telar_core::world::TimestampMs;
 use telar_powers::files::FilesPower;
@@ -350,6 +351,7 @@ fn parse_world(
         return ScenarioWorld {
             clock_start: def,
             seats: BTreeMap::new(),
+            actions: BTreeMap::new(),
             unsupported_fields: Vec::new(),
         };
     };
@@ -368,17 +370,29 @@ fn parse_world(
         .get("seats")
         .and_then(ExactJson::as_object)
         .map_or_default(|m| parse_world_seats(m, spec, case_aliases, issues));
+    let actions = map
+        .get("actions")
+        .and_then(ExactJson::as_object)
+        .map_or_default(|m| parse_world_actions(m, spec, issues));
+    ScenarioWorld {
+        clock_start,
+        seats,
+        actions,
+        unsupported_fields: world_notices(map),
+    }
+}
+
+fn world_notices(map: &BTreeMap<String, ExactJson>) -> Vec<UnsupportedNotice> {
     let mut unsup = Vec::new();
-    for key in ["checks", "actions"] {
-        if map
-            .get(key)
-            .and_then(ExactJson::as_object)
-            .is_some_and(|m| !m.is_empty())
-        {
-            let f = format!("world.{key}");
-            let r = format!("declarative {f} stubs are not implemented yet");
-            unsup.push(notice(f, r));
-        }
+    if map
+        .get("checks")
+        .and_then(ExactJson::as_object)
+        .is_some_and(|m| !m.is_empty())
+    {
+        unsup.push(notice(
+            String::from("world.checks"),
+            "declarative world.checks stubs are not implemented yet",
+        ));
     }
     if let Some(ext) = map.get("extensions").and_then(ExactJson::as_object) {
         for key in ext.keys() {
@@ -388,11 +402,48 @@ fn parse_world(
             ));
         }
     }
-    ScenarioWorld {
-        clock_start,
-        seats,
-        unsupported_fields: unsup,
+    unsup
+}
+
+fn parse_world_actions(
+    map: &BTreeMap<String, ExactJson>,
+    spec: Option<&InstallationSpec>,
+    issues: &mut Vec<ValidationIssue>,
+) -> BTreeMap<ActionId, ActionStub> {
+    let mut out = BTreeMap::new();
+    for (raw_id, raw_stub) in map {
+        let path = format!("world.actions.{raw_id}");
+        let Ok(id) = ActionId::new(raw_id) else {
+            issues.push(ValidationIssue::new(&path, "invalid action identifier"));
+            continue;
+        };
+        if spec.is_some_and(|s| !s.cases().actions().contains_key(&id)) {
+            issues.push(ValidationIssue::new(&path, format!("unknown action {id}")));
+            continue;
+        }
+        let stub = raw_stub.as_object();
+        let field = |key: &str| stub.and_then(|o| o.get(key));
+        let by_args = field("byArgs")
+            .and_then(ExactJson::as_array)
+            .map_or_default(|items| {
+                items
+                    .iter()
+                    .filter_map(ExactJson::as_object)
+                    .filter_map(|o| Some((o.get("match")?.to_value(), o.get("returns")?.clone())))
+                    .collect()
+            });
+        out.insert(
+            id,
+            ActionStub {
+                returns: field("returns").cloned(),
+                returns_sequence: field("returnsSequence")
+                    .and_then(ExactJson::as_array)
+                    .map_or_default(<[ExactJson]>::to_vec),
+                by_args,
+            },
+        );
     }
+    out
 }
 
 fn parse_world_seats(
