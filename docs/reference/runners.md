@@ -15,12 +15,12 @@ interface Runner<Id extends RunnerId, Options> {
 }
 interface RunnerReport {
   readonly ref: string; readonly state: "working" | "idle" | "ended";
-  readonly labels?: RunnerLabels;
+  readonly holder?: RunnerHolder;
   readonly work?: readonly { id: string; startedAt: string; endedAt: string; readings: RunnerReadings }[];
 }
 ```
 
-- **`labels` / `readings`**: well-known label keys (`runner`, `model`, `effort`, `account`, `runtime`, `thread`) and reading keys (`tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`). Unknown values are absent, never `0`. `work.id` is unique per `ref`. The host merges `labels` into the seat's `holder` on the trail ([Trail](trail.md#seat-labels-and-holder)).
+- **`holder` / `readings`**: well-known holder keys (`runner`, `model`, `effort`, `account`, `runtime`, `thread`) and reading keys (`tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`). Unknown values are absent, never `0`. `work.id` is unique per `ref`. The host merges each report's `holder` into the seat's holder on the trail ([Trail](trail.md#seat-labels-and-holder)).
 
 ## When the host calls `wake`, `poll`, and `end`
 
@@ -35,7 +35,7 @@ Only `telar host` calls these, once per pass, for each active seat:
 
 ## Standard runner: `telar.std/runner/claude-code/1`
 
-Default runner when `seating.runner` is omitted. Synchronous: `wake` runs `claude -p <prompt> --output-format json` (adding `--resume <ref>` on follow-up wakes) and returns `state: "idle"` with parsed session id, labels, and cost/token readings. `poll` returns `"idle"`; `end` is a no-op.
+Default runner when `seating.runner` is omitted. Synchronous: `wake` runs `claude -p <prompt> --output-format json` (adding `--resume <ref>` on follow-up wakes) and returns `state: "idle"` with parsed session id, holder, and cost/token readings. `poll` returns `"idle"`; `end` is a no-op.
 
 - **Options:** `{ model?: string; effort?: string }` (non-empty strings; unknown keys refused).
 - **Grant:** `roster.grants["telar.std"].process` must allow `{ executable: "claude", argsPrefix: [] }`.
@@ -50,7 +50,7 @@ Define an installation runner (`<installation>/runner/<name>/<v>`) with `defineR
 | runner | `defineRunner<const Id extends RunnerId, O>(...) -> Runner<Id, O>` |
 | installation | `defineInstallation({ runners: [...] })` keeps `runners` as a `const` tuple |
 | team config | `Seating<Runners>` / `SeatingFor<typeof installation>` is a discriminated union on `runner` over declared runners plus std `claude-code` |
-| report | `RunnerLabels` and `RunnerReadings` type the well-known keys over open records |
+| report | `RunnerHolder` and `RunnerReadings` type the well-known keys over open records |
 
 ## Refusals
 
