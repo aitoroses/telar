@@ -267,6 +267,10 @@ libc = "0.2"
         Command::new("bash")
             .arg(dir.join("scripts/rules.sh"))
             .arg("check")
+            .env(
+                "TELAR_SOURCE_CHECK",
+                env!("CARGO_BIN_EXE_telar-source-check"),
+            )
             .current_dir(&dir)
             .assert()
             .code(1)

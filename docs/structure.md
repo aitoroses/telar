@@ -43,7 +43,9 @@ Dependencies point one way (`core <- std <- distributions/installations`) with n
 
 - **Pressure:** Lower layers depend on higher layers, or files inside a crate import each other in a cycle so no file can change alone.
 - **Question:** Which type or port in a lower layer would let the dependency point one way and break the cycle?
-- **Ideal:** Crate dependencies match `[workspace.metadata.dependencies]` (`telar-source-check`), and `ast-bro cycles crates` is empty (`scripts/rules.sh`, `cycles`).
+- **Ideal:** Crate dependencies match `[workspace.metadata.dependencies]` (`telar-source-check`), and `telar-source-check --cycles` finds no file in an import cycle. Until then, `rules/cycles.failures` lists the files that are, and the list only shrinks (`scripts/rules.sh`, `cycles`).
+
+An import is a private `use` that resolves to another file of the same crate. A `pub use` or `pub(..) use` is not an import, because it re-exports the module's public surface (A5).
 
 ## A5
 

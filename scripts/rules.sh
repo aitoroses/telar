@@ -16,7 +16,13 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 hits() {
   case $1 in
-    cycles) { ast-bro cycles --json crates || [ $? -eq 3 ]; } | jq -r '.cycles[].members[] | "\(.)\t\(.): in an import cycle of its crate (structural, A4). Pressure: these files reach each other through their imports. Question: which type or module would let one of them stop knowing the others? Ideal: docs/structure.md#a4"' ;;
+    cycles)
+      if [ -n "${TELAR_SOURCE_CHECK:-}" ]; then
+        "$TELAR_SOURCE_CHECK" --cycles .
+      else
+        cargo run --quiet --locked -p telar-source-check -- --cycles .
+      fi
+      ;;
     *) ast-grep scan --filter "^$1-" --json=stream | jq -r '"\(.ruleId) \(.file) \(.text | gsub("\n"; " "))\t\(.file):\(.range.start.line + 1): \(.message). \(.note | gsub("\n"; " "))"' ;;
   esac
 }

@@ -99,7 +99,6 @@ map:
     set -euo pipefail
     for crate in crates/*/; do ast-bro digest "$crate"; done
     ast-bro graph --hide-external crates
-    ast-bro cycles crates || [ $? -eq 3 ]
 
 map-diff ref:
     #!/usr/bin/env bash
