@@ -181,3 +181,7 @@ unused_result_ok = "deny"
 verbose_file_reads = "deny"
 self_named_module_files = "deny"
 absolute_paths = "deny"
+
+[profile.formal]
+inherits = "release"
+incremental = true

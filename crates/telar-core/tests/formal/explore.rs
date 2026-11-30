@@ -2315,8 +2315,14 @@ mod tests {
             receipts: None,
         };
         let mut frontier = vec![start];
-        for _ in 0..depth {
+        for level in 0..depth {
             frontier = advance(&mut search, &frontier);
+            eprintln!(
+                "probe {profile:?} depth {depth} level {}: frontier {} seen {}",
+                level + 1,
+                frontier.len(),
+                search.seen.len()
+            );
         }
         if let Some((detail, path)) = &search.receipts {
             violated("open receipts agree with the trail", detail, path);

@@ -1,0 +1,71 @@
+name: formal-probe
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/formal-probe.yml
+      - scripts/formal-probe.sh
+
+permissions:
+  contents: read
+
+env:
+  CARGO_HOME: /home/runner/.cargo
+  CARGO_TERM_COLOR: never
+
+concurrency:
+  group: formal-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: formal-probe
+      - run: nproc && cat /proc/cpuinfo | grep 'model name' | head -1
+      - run: cargo test --release --locked -p telar-core --test formal --no-run
+      - env:
+          TELAR_EXPLORE_WORKERS: "4"
+        run: |
+          for t in $(cargo test --release --locked -p telar-core --test formal -- --list --include-ignored 2>/dev/null | sed -n 's/: test$//p'); do
+            start=$(date +%s.%N)
+            cargo test --release --locked -p telar-core --test formal -- --include-ignored --exact "$t" --nocapture 2>&1 | grep -E '^probe|test result' | tail -n 3
+            echo "TIME $t $(echo "$(date +%s.%N) - $start" | bc)"
+          done
+          start=$(date +%s.%N)
+          cargo test --release --locked -p telar-core --test formal -- --include-ignored >/dev/null 2>&1
+          echo "TIME all-11-together $(echo "$(date +%s.%N) - $start" | bc)"
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: formal-probe
+      - env:
+          TELAR_EXPLORE_WORKERS: "4"
+          SHARD: ${{ matrix.shard }}
+        run: scripts/formal-probe.sh "$SHARD" 6
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: probe-${{ matrix.shard }}
+          path: probe-*.tsv
