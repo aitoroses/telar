@@ -10,7 +10,7 @@ use telar_core::case::{
 use telar_core::protocol::{
     CaseId, DataMap, NamespacedName, ProtocolName, RoleName, StateName, ValidatorRegistry,
 };
-use telar_core::seat::{SeatBinding, SeatId, SeatLabels};
+use telar_core::seat::{SeatId, SeatKey, SeatLabels};
 use telar_core::trail::{FactId, MemoryTrailStore};
 use telar_core::world::{EvaluatorRegistry, GateError, ManualClock, SendGate, TimestampMs};
 
@@ -114,7 +114,7 @@ pub(super) fn apply(eng: &mut Eng, action: &Action) -> Result<(), EngineError> {
             message,
         } => eng.record_read(&case, &seat, &message).map(drop),
         Action::Seat { case, role, labels } => eng
-            .bind_seat_with_labels(role, SeatBinding::Case { case_id: case }, labels)
+            .bind_seat_with_labels(role, SeatKey::Case { case_id: case }, labels)
             .map(drop),
     }
 }

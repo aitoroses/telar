@@ -13,7 +13,7 @@ mod tests {
         JsonNumber, MessageKindName, NamespacedName, NonEmptyString, ProtocolName, RoleName,
         StoredInstallationSpec, StrictJsonError, ValidatorRegistry, parse_exact_json,
     };
-    use telar_core::seat::SeatBinding;
+    use telar_core::seat::SeatKey;
     use telar_core::trail::{
         BoundResolution, Entry, ExtensionObservation, ExtensionPoint, Fact, InputDigest, StepIndex,
         StoreError, StoredEntry, StoredProvenance, TrailError, TrailStore,
@@ -697,7 +697,7 @@ mod tests {
             .unwrap()
             .case_id;
         let sid = engine
-            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         for text in ["allow", "deny"] {

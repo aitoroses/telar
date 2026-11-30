@@ -14,7 +14,7 @@ mod tests {
         DataMap, ExactJson, InstallationSpec, ProtocolName, RoleName, ValidatorRegistry,
         parse_exact_json, validate_json_schema,
     };
-    use telar_core::seat::SeatBinding;
+    use telar_core::seat::SeatKey;
     use telar_core::world::{GrantIssuer, ManualClock, NoEvaluators, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
     use telar_scenario::fixture::Stdio;
@@ -491,13 +491,10 @@ mod tests {
             .unwrap()
             .case_id;
         let s1 = eng
-            .bind_seat(worker.clone(), SeatBinding::Case { case_id: c1 })
+            .bind_seat(worker.clone(), SeatKey::Case { case_id: c1 })
             .unwrap()
             .seat_id;
-        let gov = eng
-            .bind_seat(worker.clone(), SeatBinding::All)
-            .unwrap()
-            .seat_id;
+        let gov = eng.bind_seat(worker.clone(), SeatKey::All).unwrap().seat_id;
         eng.adopt_spec(v2, &gov, None).unwrap();
         let c2 = eng
             .open_case(
@@ -507,7 +504,7 @@ mod tests {
             .unwrap()
             .case_id;
         let s2 = eng
-            .bind_seat(worker, SeatBinding::Case { case_id: c2 })
+            .bind_seat(worker, SeatKey::Case { case_id: c2 })
             .unwrap()
             .seat_id;
         (s1.as_str().to_owned(), s2.as_str().to_owned())

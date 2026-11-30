@@ -11,7 +11,7 @@ mod tests {
         CheckId, DataMap, EvaluatorId, ExactJson, InstallationSpec, ProtocolName, RoleName,
         StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
-    use telar_core::seat::SeatBinding;
+    use telar_core::seat::SeatKey;
     use telar_core::trail::{StoredEntry, TrailStore};
     use telar_core::world::TimestampMs;
     use telar_core::world::{CheckEvaluator, Evaluation, EvaluatorError, ManualClock};
@@ -187,7 +187,7 @@ mod tests {
     fn answer_step_needs_its_computed_check_at_submission() {
         let mut eng = engine(&[step("reply", "left", &[ANSWER, &cmp("cmp.gt")])]);
         let lead = RoleName::new("lead").unwrap();
-        let seat = eng.bind_seat(lead, SeatBinding::All).unwrap().seat_id;
+        let seat = eng.bind_seat(lead, SeatKey::All).unwrap().seat_id;
         let reply = || dm(&[("text", "\"ok\"")]);
         let refused = eng.open_case(&proto(), data("1")).unwrap().case_id;
         let before = eng.store().read_all().unwrap().len();

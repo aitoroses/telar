@@ -12,5 +12,5 @@ index f354f48..88687a8 100644
 -    let case_bound = case.case_bound_roles.contains(seat.role());
 +    let case_bound = false;
      match seat.binding() {
-         SeatBinding::Case { case_id } => case_id == case.id,
-         SeatBinding::Scope { scope } => !case_bound && case.scope == Some(scope.as_str()),
+         SeatKey::Case { case_id } => case_id == case.id,
+         SeatKey::Scope { scope } => !case_bound && case.scope == Some(scope.as_str()),

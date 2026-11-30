@@ -11,7 +11,7 @@ mod tests {
         SpecProblem, SpecProblemKind, StateName, StoredInstallationSpec, ValidatorRegistry,
         parse_exact_json, parse_strict_json,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{AnswerShape, Fact, StoredProvenance};
     use telar_core::world::{ManualClock, NoEvaluators};
 
@@ -44,7 +44,7 @@ mod tests {
         )
         .unwrap();
         let lead = eng
-            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         (eng, lead)
@@ -106,7 +106,7 @@ mod tests {
             let seat = eng
                 .bind_seat(
                     RoleName::new("reader").unwrap(),
-                    SeatBinding::Case {
+                    SeatKey::Case {
                         case_id: cid.clone(),
                     },
                 )

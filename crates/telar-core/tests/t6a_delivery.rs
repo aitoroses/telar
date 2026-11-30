@@ -16,7 +16,7 @@ mod tests {
         CaseId, DataMap, ExactJson, InstallationSpec, LabelKey, LabelValue, MessageKindName,
         NonEmptyString, ProtocolName, RoleName, ValidatorRegistry,
     };
-    use telar_core::seat::{SeatBinding, SeatId, SeatLabels};
+    use telar_core::seat::{SeatId, SeatKey, SeatLabels};
     use telar_core::trail::Fact;
     use telar_core::world::{
         GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendSubject, SendVerdict,
@@ -111,7 +111,7 @@ mod tests {
             .unwrap()
             .case_id;
         let w1 = eng
-            .bind_seat(RoleName::new("worker").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         let rung = (
@@ -121,7 +121,7 @@ mod tests {
         let l1 = eng
             .bind_seat_with_labels(
                 RoleName::new("lead").unwrap(),
-                SeatBinding::All,
+                SeatKey::All,
                 SeatLabels::from([rung]),
             )
             .unwrap()
@@ -172,11 +172,11 @@ mod tests {
             .unwrap()
             .case_id;
         let w1 = eng
-            .bind_seat(RoleName::new("worker").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         let l1 = eng
-            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         Fixture { eng, c1, w1, l1 }
@@ -209,7 +209,7 @@ mod tests {
                 .any(|e| matches!(e.fact(), Fact::ExtensionObserved(_)))
         );
         let late = eng
-            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
             .unwrap();
         assert_eq!(late.entries.len(), 2);
         assert!(
@@ -233,7 +233,7 @@ mod tests {
         .and_then(|admitted| eng.submit_answer(&l1, admitted))
         .unwrap();
         let after_close = eng
-            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
             .unwrap();
         assert_eq!(after_close.entries.len(), 1);
         replay_from_store(eng.store(), eng.validators()).unwrap();
@@ -365,7 +365,7 @@ mod origin {
         CaseId, DataMap, ExactJson, InstallationSpec, MessageKindName, NamespacedName,
         NonEmptyString, ProtocolName, RoleName, ValidatorRegistry, parse_exact_json,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{
         Entry, Fact, InputDigest, StoredEntry, StoredSpecArtifact, TrailStore,
     };
@@ -425,7 +425,7 @@ mod origin {
         .unwrap();
         let protocol = ProtocolName::new(protocol).unwrap();
         let case = eng.open_case(&protocol, DataMap::new()).unwrap().case_id;
-        let sender = eng.bind_seat(role(sender), SeatBinding::All);
+        let sender = eng.bind_seat(role(sender), SeatKey::All);
         let sender = sender.unwrap().seat_id;
         World {
             eng,
@@ -461,7 +461,7 @@ mod origin {
         }
 
         fn bind(&mut self, name: &str) -> Vec<Entry> {
-            let bound = self.eng.bind_seat(role(name), SeatBinding::All);
+            let bound = self.eng.bind_seat(role(name), SeatKey::All);
             bound.unwrap().entries
         }
 
