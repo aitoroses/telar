@@ -10,6 +10,12 @@ pub(super) fn resolve_seat_address(cli_env: &CliEnv) -> Result<Option<SeatAddres
     if let Some(addr) = cli_env.seat_address()? {
         return Ok(Some(addr));
     }
+    interim_seat_by_identity_in_cwd_instance(cli_env)
+}
+
+fn interim_seat_by_identity_in_cwd_instance(
+    cli_env: &CliEnv,
+) -> Result<Option<SeatAddress>, String> {
     let Ok(name) = load_installation_name_from_cwd() else {
         return Ok(None);
     };
