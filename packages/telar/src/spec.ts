@@ -107,13 +107,10 @@ export {
   type SourcePollReply,
 } from "./source.js";
 export {
-  CaseStoryRow,
-  CasesRow,
   QueryError,
   bindQuery,
   decodeQueryRows,
   defineQuery,
-  type CasePhase,
   type NoQueryArgs,
   type Query,
   type QueryArg,

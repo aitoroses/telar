@@ -31,7 +31,7 @@ export const closedByProtocol = defineQuery({
 });
 ```
 
-Names must match `^[a-z][a-z0-9-]*$` and cannot reuse built-in std query names (`cases`, `case-story`). Queries run under `PRAGMA query_only = ON`, so write statements and multi-statement SQL are refused.
+Names must match `^[a-z][a-z0-9-]*$` and be unique within the installation. Queries run under `PRAGMA query_only = ON`, so write statements and multi-statement SQL are refused.
 
 To take an argument, declare it in `args` and name it in the SQL as `:<name>`. Each argument's schema decodes the string the caller gives:
 
@@ -97,7 +97,7 @@ telar test
 
 `telar test` replays the scenario trail, runs each proof's query read-only on the resulting SQLite database as `telar show` runs it (bind the args, select, decode with `row`), and fails if the decoded rows differ. A proof's query must be listed in `queries`.
 
-Against a live trail created by `telar host`, run the declared query (or the built-in `cases` and `case-story <id>` queries) without `TELAR_SEAT`:
+Against a live trail created by `telar host`, run the declared query without `TELAR_SEAT`. To list cases or follow one case, list the std queries `cases` and `caseStory` from `telar/std` in `queries` as well.
 
 ```sh
 telar show closed-by-protocol

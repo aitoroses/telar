@@ -58,6 +58,7 @@ export {
   type LadderRung,
 } from "./std/judgment.js";
 export { planProtocol } from "./std/plan.js";
+export { CaseStoryRow, CasesRow, caseStory, cases } from "./std/queries.js";
 export { readingProtocol, verdictContract, type BlindReaderSpec } from "./std/reading.js";
 export {
   SCHEDULE_SOURCE_ID,
