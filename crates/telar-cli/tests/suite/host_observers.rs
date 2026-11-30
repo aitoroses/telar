@@ -4,8 +4,11 @@ mod tests {
     use rusqlite::Connection;
     use serde_json::{Value, json};
     use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::thread;
     use telar_core::protocol::{parse_exact_json, validate_json_schema};
     use telar_scratch::{Scratch, scratch};
 
@@ -218,5 +221,87 @@ mod tests {
             !h.fallback_marker.exists(),
             "refused observer must never fall back to checks.command"
         );
+    }
+
+    fn http_inst(authority: &str, imp: &str, obs: &str) -> String {
+        format!(
+            concat!(
+                "import {{ check, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t }} from \"telar/spec\";\n",
+                "{imp}",
+                "const w = role(\"worker\", {{ view: \"all\" }});\n",
+                "const ops = defineClass(\"ops\", {{ authorized: [w] }});\n",
+                "const headIn = contract(\"head-in\", {{ head: t.string({{ nonEmpty: true }}) }});\n",
+                "const data = fields({{ head: t.string({{ nonEmpty: true }}) }});\n",
+                "const seen = check(\"prod.seen\", {{ input: headIn, observe: {{ observer: \"telar.std/observe/http-status/1\", params: {{ url: \"http://{authority}/health\", expectStatus: 200, versionField: \"sha\", head: {{ $check: \"head\" }}, secretRef: \"api_tok\" }} }} }});\n",
+                "const ship = protocol(\"ship\", {{ data, states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", {{ from: \"open\", to: \"done\", needs: [seen({{ head: data.head }})] }})] }});\n",
+                "export const acme = defineInstallation({{ name: \"acme\", observers: {obs}, capabilities: [\"network\"], spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, governedBy: ops, roles: [w], classes: [ops], root: ship, protocols: [ship], roster: {{ seating: {{}}, caps: {{}}, grants: {{ \"telar.std\": {{ network: [{{ scheme: \"http\", authority: \"{authority}\", methods: [\"GET\"], pathPrefixes: [\"/health\"], secrets: [\"api_tok\"] }}] }} }} }} }}) }});\n",
+                "export const {{ declare, call }} = acme;\n",
+            ),
+            imp = imp,
+            obs = obs,
+            authority = authority,
+        )
+    }
+
+    fn serve_once(listener: TcpListener, body: &'static str) -> thread::JoinHandle<String> {
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 2048];
+            let n = s.read(&mut buf).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        })
+    }
+
+    #[test]
+    fn host_dispatches_http_status_observer_in_ts_and_requires_declaration() {
+        let h = HostHarness::new("host-obs-ts-http");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let authority = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        fs::write(
+            h.config_dir.join("installation.ts"),
+            http_inst(&authority, "", "[]"),
+        )
+        .unwrap();
+        h.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cfg = "import { acme } from \"./installation.ts\";\nexport default acme.config({ name: \"obs-http\", seating: { roles: { worker: { manual: true } } }, initialCases: [{ kind: \"open\", protocol: \"ship\", data: { head: \"abc1234\" } }] } as never);\n";
+        fs::write(h.config_dir.join("telar.config.ts"), cfg).unwrap();
+        let refused: Value =
+            serde_json::from_slice(&h.telar().arg("check").assert().code(1).get_output().stderr)
+                .unwrap();
+        assert_eq!(refused["code"], "UNKNOWN_OBSERVER", "{refused}");
+
+        let imp = "import { httpStatusObserver } from \"telar/std\";\n";
+        fs::write(
+            h.config_dir.join("installation.ts"),
+            http_inst(&authority, imp, "[httpStatusObserver]"),
+        )
+        .unwrap();
+        h.telar().arg("check").assert().code(0);
+        fs::create_dir_all(h.xdg_config.join("telar/obs-http")).unwrap();
+        fs::write(
+            h.xdg_config.join("telar/obs-http/secrets.json"),
+            r#"{"api_tok":"s3cr3t"}"#,
+        )
+        .unwrap();
+        let srv = serve_once(listener, r#"{"sha":"abc1234"}"#);
+        let view = parse_show(
+            &h.telar()
+                .args(["host", "--once"])
+                .assert()
+                .code(0)
+                .get_output()
+                .stdout,
+        );
+        assert_eq!(view["awaitedChecks"], json!([]));
+        assert!(srv.join().unwrap().contains("Authorization: Bearer s3cr3t"));
+        h.telar().arg("replay").assert().code(0);
     }
 }

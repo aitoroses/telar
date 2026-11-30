@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. User, 2026-11-29 (Q8); amended 2026-11-30 ([telar#205](https://github.com/aitoroses/telar/issues/205)); amended 2026-11-30 (W67 step 3, queries take arguments); amended 2026-11-30 (W67.1, the read model is readable as SQL).
+Accepted. User, 2026-11-29 (Q8); amended 2026-11-30 ([telar#205](https://github.com/aitoroses/telar/issues/205)); amended 2026-11-30 (W67 step 3, queries take arguments); amended 2026-11-30 (W67.1, the read model is readable as SQL); amended 2026-11-30 (ADR 0050 D4, a seat's query reads its view).
 
 ## Decision
 
@@ -55,9 +55,8 @@ reads them as three read-only tables beside `facts` and `spec_artifacts`:
 trail records. Telar fills them from a replay only when the query's SQL names
 one of them, which SQLite's authorizer reports when the statement is
 prepared, so queries that do not name them cost what they cost before.
-The tables hold every case, which is safe while a query runs only as the host;
-when `read.query` and seat queries land, they are built through the reader's
-`ReadScope`, so a case out of view stays absent (ADR 0050 D2). Every word a person reads is composed by the query, in TypeScript. See
+They are filled through the reader's `ReadScope`, so a case out of view stays
+absent (ADR 0050 D2). Every word a person reads is composed by the query, in TypeScript. See
 [Queries](../reference/queries.md#the-read-model).
 
 ### Std queries are queries an installation lists (W67.1, 2026-11-30)
@@ -71,3 +70,25 @@ example of a declared query, not a privilege. This replaces the built-in std
 queries added earlier the same day, which telar ran in Rust for every
 installation. A malformed case id is now refused by the argument's schema as
 `INVALID_QUERY_ARGS`, not `INVALID_CASE`.
+
+### A seat's query reads its view (ADR 0050 D4, 2026-11-30)
+
+`QUERY_NEEDS_HOST` is deleted. A query run under `TELAR_SEAT` reads that seat's
+view, with the same view rule as every other read
+([ADR 0050](0050-extensions-read-the-engine-through-their-principals-view.md)).
+Its SQL runs on an in-memory copy of the trail; the home trail is not
+attached. The copy holds:
+
+- every spec artifact;
+- the facts of the cases in the view, except a `child-ended` fact whose child
+  is out of view (it is stored under the parent and names the child);
+- of the message facts, only those of messages delivered or withheld to this
+  seat, which are the messages `telar show` gives it (`read.case` gives none);
+- the case-less `seat-bound` and `seat-closed` facts of the seat and of the
+  seats eligible for a case in its view.
+
+Every other fact of a visible case (answers, steps, data, checks, actions) is
+copied, as a seat sees the case's progress. The columns are read from the
+source table, so a column added to the trail reaches seat queries. The read-model tables hold only
+the cases in the view, so the std `cases` and `caseStory` queries do too. A seat reads its area's decisions
+with the same rows an extension gets, and a host query is unchanged.
