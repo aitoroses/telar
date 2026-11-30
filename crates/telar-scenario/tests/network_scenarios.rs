@@ -114,30 +114,121 @@ mod tests {
         ])
     }
 
+    fn green_runs_with_times() -> Value {
+        json!([
+            {
+                "id": 101,
+                "name": "build",
+                "status": "completed",
+                "conclusion": "success",
+                "html_url": "https://github.com/acme/api/runs/101",
+                "started_at": "2026-11-30T10:00:00Z",
+                "completed_at": "2026-11-30T10:00:40Z"
+            },
+            {
+                "id": 102,
+                "name": "test",
+                "status": "completed",
+                "conclusion": "success",
+                "html_url": "https://github.com/acme/api/runs/102",
+                "started_at": "2026-11-30T10:00:05Z",
+                "completed_at": "2026-11-30T10:01:30Z"
+            }
+        ])
+    }
+
     #[test]
     fn world_network_observes_github_checks_green_and_admits_merge() {
         let raw = json!({
             "format": "telar.scenario/1",
             "id": "network/github-green",
-            "title": "fake GitHub green lets merge pass",
+            "title": "fake GitHub green lets merge pass with evidence",
             "spec": github_spec(GrantMode::Granted),
-            "world": {
-                "network": github_network(&json!([
-                    { "name": "build", "status": "completed", "conclusion": "success" },
-                    { "name": "test", "status": "completed", "conclusion": "success" }
-                ]))
-            },
+            "world": { "network": github_network(&green_runs_with_times()) },
             "steps": [
                 { "input": { "kind": "bind-seat", "binding": "all", "role": "lead", "as": "lead" } },
                 {
                     "input": { "kind": "open", "protocol": "ship", "data": { "repo": "api", "head": "abc1234" }, "as": "c" },
-                    "expect": { "trail": { "scope": "step", "contains": [{ "kind": "check-observed", "check": "ci.green", "ok": true }] } }
+                    "expect": { "trail": { "scope": "step", "contains": [{
+                        "kind": "check-observed",
+                        "check": "ci.green",
+                        "ok": true,
+                        "evidence": {
+                            "durationMs": 90_000,
+                            "refs": [
+                                { "kind": "check-run", "id": "101", "url": "https://github.com/acme/api/runs/101" },
+                                { "kind": "check-run", "id": "102", "url": "https://github.com/acme/api/runs/102" }
+                            ]
+                        }
+                    }] } }
                 },
                 {
                     "input": { "kind": "answer", "case": "$c", "seat": "$lead", "payload": {} },
                     "expect": { "states": { "$c": "done" } }
                 }
             ]
+        })
+        .to_string();
+        let outcome = run_raw(&raw);
+        assert!(
+            matches!(outcome, ScenarioOutcome::Passed { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    fn http_seen_spec() -> Value {
+        let mut spec = github_spec(GrantMode::Granted);
+        spec["checks"]["ci.green"] = json!({
+            "input": "change",
+            "observe": {
+                "observer": "telar.std/observe/http-status/1",
+                "params": {
+                    "url": "https://api.acme.example/health",
+                    "expectStatus": 200,
+                    "versionField": "sha",
+                    "head": { "$check": "head" }
+                }
+            }
+        });
+        spec["roster"]["grants"]["telar.std"]["network"] = json!([{
+            "scheme": "https",
+            "authority": "api.acme.example",
+            "methods": ["GET"],
+            "pathPrefixes": ["/health"]
+        }]);
+        spec
+    }
+
+    #[test]
+    fn world_network_observes_http_status_with_seen_evidence() {
+        let raw = json!({
+            "format": "telar.scenario/1",
+            "id": "network/http-seen",
+            "title": "http-status records status and url ref evidence",
+            "spec": http_seen_spec(),
+            "world": { "network": [{
+                "scheme": "https",
+                "authority": "api.acme.example",
+                "method": "GET",
+                "path": "/health",
+                "status": 200,
+                "body": { "sha": "abc1234" }
+            }] },
+            "steps": [{
+                "input": { "kind": "open", "protocol": "ship", "data": { "repo": "api", "head": "abc1234" }, "as": "c" },
+                "expect": { "trail": { "scope": "step", "contains": [{
+                    "kind": "check-observed",
+                    "check": "ci.green",
+                    "ok": true,
+                    "evidence": {
+                        "status": 200,
+                        "refs": [{
+                            "kind": "http",
+                            "url": "https://api.acme.example/health"
+                        }]
+                    }
+                }] } }
+            }]
         })
         .to_string();
         let outcome = run_raw(&raw);

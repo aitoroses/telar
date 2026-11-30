@@ -1,9 +1,12 @@
 use super::{
-    ObserverContext, ObserverError, opt_str, req_str, resolve_optional_secret, select_table_entry,
+    ObserverAnswer, ObserverContext, ObserverError, opt_str, req_str, resolve_optional_secret,
+    select_table_entry,
 };
 use crate::effects::{EffectExecError, StdHttpRequest};
 use serde_json::Value;
-use telar_core::protocol::{DataMap, JsonInteger};
+use telar_core::case::CheckOutcome;
+use telar_core::protocol::{DataMap, JsonInteger, NonEmptyString};
+use telar_core::trail::{CheckEvidence, EvidenceRef};
 use telar_core::world::{HttpMethod, NetworkScheme};
 
 struct ParsedUrl {
@@ -16,13 +19,14 @@ pub(super) fn observe(
     params: &DataMap,
     check_args: &DataMap,
     ctx: &ObserverContext<'_>,
-) -> Result<Option<bool>, ObserverError> {
+) -> Result<ObserverAnswer, ObserverError> {
     let http = ctx.http.ok_or_else(|| ObserverError::Transport {
         code: "NETWORK_UNAVAILABLE",
         detail: String::from("http-status observer requires an HTTP executor"),
     })?;
     let entry = select_entry(params, check_args)?;
-    let parsed = parse_url(req_str(entry, "url")?)?;
+    let raw_url = req_str(entry, "url")?;
+    let parsed = parse_url(raw_url)?;
     let expect_status = parse_expect_status(entry)?;
     let version_field = opt_str(entry, "versionField").filter(|s| !s.is_empty());
     let expected_head = match version_field {
@@ -48,13 +52,33 @@ pub(super) fn observe(
             detail,
         },
     })?;
+    let evidence = build_http_evidence(raw_url, resp.status);
     if resp.status != expect_status {
-        return Ok(Some(false));
+        return Ok(ObserverAnswer::decided(CheckOutcome::Failed, evidence));
     }
-    match (version_field, expected_head) {
-        (Some(field), Some(head)) => check_version_field(&resp.body, field, head),
-        (None, _) | (Some(_), None) => Ok(Some(true)),
+    let ok = match (version_field, expected_head) {
+        (Some(field), Some(head)) => check_version_field(&resp.body, field, head)?,
+        (None, _) | (Some(_), None) => Some(true),
+    };
+    Ok(ok.map_or_else(ObserverAnswer::pending, |v| {
+        let outcome = if v {
+            CheckOutcome::Passed
+        } else {
+            CheckOutcome::Failed
+        };
+        ObserverAnswer::decided(outcome, evidence)
+    }))
+}
+
+fn build_http_evidence(raw_url: &str, status: u16) -> CheckEvidence {
+    let mut evidence = CheckEvidence {
+        status: (100..=599).contains(&status).then_some(status),
+        ..CheckEvidence::default()
+    };
+    if let (Ok(kind), Ok(url)) = (NonEmptyString::new("http"), NonEmptyString::new(raw_url)) {
+        evidence.refs.push(EvidenceRef::new(kind, None, Some(url)));
     }
+    evidence
 }
 
 fn select_entry<'a>(

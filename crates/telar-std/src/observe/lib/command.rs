@@ -1,14 +1,16 @@
-use super::{ObserverContext, ObserverError, opt_str, req_str, select_table_entry};
+use super::{ObserverAnswer, ObserverContext, ObserverError, opt_str, req_str, select_table_entry};
 use crate::effects::{ProcessEffectError, ProcessEffectRequest, run_process_effect};
 use serde_json::json;
+use telar_core::case::CheckOutcome;
 use telar_core::protocol::{DataMap, ExactJson, data_map_to_value, parse_exact_json};
+use telar_core::trail::CheckEvidence;
 
 pub(super) fn observe(
     params: &DataMap,
     check_id: &str,
     check_args: &DataMap,
     ctx: &ObserverContext<'_>,
-) -> Result<Option<bool>, ObserverError> {
+) -> Result<ObserverAnswer, ObserverError> {
     let exec = ctx.command.ok_or_else(|| ObserverError::Transport {
         code: "PROCESS_UNAVAILABLE",
         detail: String::from("command observer requires a process executor"),
@@ -72,21 +74,40 @@ fn parse_args(entry: &DataMap) -> Result<Vec<String>, ObserverError> {
         .collect()
 }
 
-fn parse_command_reply(stdout: &str) -> Result<Option<bool>, ObserverError> {
+fn parse_command_reply(stdout: &str) -> Result<ObserverAnswer, ObserverError> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
-        return Ok(None);
+        return Ok(ObserverAnswer::pending());
     }
     let parsed = parse_exact_json(trimmed).map_err(|err| ObserverError::InvalidResponse {
         detail: format!("invalid observer JSON: {err}"),
     })?;
-    match parsed.get("ok") {
-        Some(ExactJson::Bool(ok)) => Ok(Some(*ok)),
-        Some(ExactJson::Null) | None => Ok(None),
-        Some(_) => Err(ObserverError::InvalidResponse {
-            detail: String::from("observer reply \"ok\" must be boolean or null"),
-        }),
-    }
+    let ok = match parsed.get("ok") {
+        Some(ExactJson::Bool(ok)) => Some(*ok),
+        Some(ExactJson::Null) | None => None,
+        Some(_) => {
+            return Err(ObserverError::InvalidResponse {
+                detail: String::from("observer reply \"ok\" must be boolean or null"),
+            });
+        }
+    };
+    let Some(ok_val) = ok else {
+        return Ok(ObserverAnswer::pending());
+    };
+    let evidence = match parsed.get("evidence") {
+        None | Some(ExactJson::Null) => CheckEvidence::default(),
+        Some(raw) => {
+            CheckEvidence::from_exact_json(raw).map_err(|err| ObserverError::InvalidResponse {
+                detail: format!("invalid observer evidence: {err}"),
+            })?
+        }
+    };
+    let outcome = if ok_val {
+        CheckOutcome::Passed
+    } else {
+        CheckOutcome::Failed
+    };
+    Ok(ObserverAnswer::decided(outcome, evidence))
 }
 
 fn map_process_err(err: ProcessEffectError) -> ObserverError {
