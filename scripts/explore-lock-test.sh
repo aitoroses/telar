@@ -5,33 +5,40 @@ repo="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 lock="$work/telar-explore.lock"
+run() { TELAR_EXPLORE_LOCK="$lock" TELAR_EXPLORE_SLOTS=2 "$repo/scripts/explore-lock.sh" "$@"; }
+fail() { echo "explore-lock test failed: $1" >&2; [ ! -s "$work/err" ] || cat "$work/err" >&2; exit 1; }
 
 bash -c 'exit 0' &
 dead_pid=$!
 wait "$dead_pid"
 
-mkdir "$lock"
-printf '%s\n' "$dead_pid" >"$lock/pid"
-out="$(TELAR_EXPLORE_LOCK="$lock" "$repo/scripts/explore-lock.sh" echo recovered)"
-[ "$out" = "recovered" ] || { echo "stale lock test failed: got '$out'" >&2; exit 1; }
-[ ! -e "$lock" ] || { echo "stale lock test failed: lock remained" >&2; exit 1; }
+for slot in 1 2; do
+  mkdir "$lock.$slot"
+  printf '%s\n' "$dead_pid" >"$lock.$slot/pid"
+done
+out="$(run echo recovered)"
+[ "$out" = "recovered" ] || fail "stale slots: got '$out'"
+[ ! -e "$lock.1" ] && [ ! -e "$lock.2" ] || fail "stale slots: a lock remained"
 
-TELAR_EXPLORE_LOCK="$lock" "$repo/scripts/explore-lock.sh" sleep 2 &
-holder=$!
-for _ in $(seq 1 20); do
-  [ -f "$lock/pid" ] && break
+run sleep 3 &
+first=$!
+run sleep 3 &
+second=$!
+for _ in $(seq 1 30); do
+  [ -f "$lock.1/pid" ] && [ -f "$lock.2/pid" ] && break
   sleep 0.1
 done
-[ -f "$lock/pid" ] || { echo "live lock test failed: holder did not write pid" >&2; kill "$holder" 2>/dev/null || true; exit 1; }
+[ -f "$lock.1/pid" ] && [ -f "$lock.2/pid" ] || { kill "$first" "$second" 2>/dev/null || true; fail "two holders did not hold both slots at once"; }
 
-TELAR_EXPLORE_LOCK="$lock" "$repo/scripts/explore-lock.sh" echo proceeded >"$work/out" 2>"$work/err"
-wait "$holder"
+run echo proceeded >"$work/out" 2>"$work/err"
+wait "$first" "$second"
 
-[ "$(cat "$work/out")" = "proceeded" ] || { echo "live lock test failed: unexpected stdout" >&2; exit 1; }
+[ "$(cat "$work/out")" = "proceeded" ] || fail "third holder: unexpected stdout"
 lines="$(wc -l <"$work/err" | tr -d ' ')"
-[ "$lines" = "1" ] || { echo "live lock test failed: expected 1 wait line, got $lines" >&2; cat "$work/err" >&2; exit 1; }
-grep -qF -- "waiting for $lock held by pid " "$work/err" || { echo "live lock test failed: unexpected wait message" >&2; cat "$work/err" >&2; exit 1; }
-grep -Eq ' held by pid [0-9]+ \(.+\)$' "$work/err" || { echo "live lock test failed: unexpected pid/cmd format" >&2; cat "$work/err" >&2; exit 1; }
-[ ! -e "$lock" ] || { echo "live lock test failed: lock remained after release" >&2; exit 1; }
+[ "$lines" = "2" ] || fail "third holder: expected 2 wait lines, got $lines"
+for slot in 1 2; do
+  grep -Eq "^waiting for $lock\.$slot held by pid [0-9]+ \(.+\)$" "$work/err" || fail "third holder: no wait line for slot $slot"
+done
+[ ! -e "$lock.1" ] && [ ! -e "$lock.2" ] || fail "a lock remained after release"
 
-echo "explore-lock: stale-pid recovery and wait message ok"
+echo "explore-lock: two slots held at once, a third waits, stale-pid recovery ok"
