@@ -43,7 +43,7 @@ const scenario = (id, end) => ({
   ],
 });
 const tests = [
-  { scenario: scenario("demo/go", "done"), proofs: [{ name: "opened", sql: "SELECT kind, case_id FROM facts WHERE kind = 'case-opened'", rows: [{ kind: "case-opened", case_id: "c-000001" }] }] },
+  { scenario: scenario("demo/go", "done"), proofs: [{ name: "opened", sql: "SELECT kind, case_id FROM facts WHERE kind = 'case-opened'", rows: [{ kind: "case-opened", case_id: "c-000001" }] }, { name: "real-is-a-number", sql: "SELECT 1.0 AS whole, 0.5 AS half", rows: [{ whole: 1, half: 0.5 }] }] },
   { scenario: scenario("demo/again", "done") },
 ];
 export const demo = { config: (settings) => settings };
@@ -84,7 +84,8 @@ export function call(frame) {
             .stdout(contains("PASSED test 0 (demo/go, 3 steps, replay ok)"))
             .stdout(contains("PASSED test 1 (demo/again, 3 steps, replay ok)"))
             .stdout(contains("PROVED test 0 (demo/go): opened"))
-            .stdout(contains("TESTED demo (2 scenarios, 1 trail proofs)"));
+            .stdout(contains("PROVED test 0 (demo/go): real-is-a-number"))
+            .stdout(contains("TESTED demo (2 scenarios, 2 trail proofs)"));
     }
 
     #[test]
@@ -99,7 +100,7 @@ export function call(frame) {
                 "FAILED test 0 (demo/go): proof opened: rows differ",
             ))
             .stderr(contains(r#""case_id":"c-000001""#))
-            .stdout(contains("FAILED demo (2 scenarios, 1 trail proofs)"));
+            .stdout(contains("FAILED demo (2 scenarios, 2 trail proofs)"));
     }
 
     #[test]

@@ -239,19 +239,41 @@ fn prove(store: &SqliteTrailStore, proof: &TrailProof) -> Result<(), String> {
     let rows = store
         .select_rows(&proof.sql)
         .map_err(|err| err.to_string())?;
-    if rows == proof.rows {
+    let expected = Value::from(
+        proof
+            .rows
+            .iter()
+            .cloned()
+            .map(Value::Object)
+            .collect::<Vec<_>>(),
+    );
+    let actual = Value::from(rows.into_iter().map(Value::Object).collect::<Vec<_>>());
+    if same_value(&expected, &actual) {
         return Ok(());
     }
     Err(format!(
-        "rows differ\n  expected: {}\n  actual:   {}",
-        Value::from(
-            proof
-                .rows
-                .iter()
-                .cloned()
-                .map(Value::Object)
-                .collect::<Vec<_>>()
-        ),
-        Value::from(rows.into_iter().map(Value::Object).collect::<Vec<_>>())
+        "rows differ\n  expected: {expected}\n  actual:   {actual}"
     ))
+}
+
+fn same_value(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) => {
+            left == right
+                || left
+                    .as_f64()
+                    .zip(right.as_f64())
+                    .is_some_and(|(l, r)| l.total_cmp(&r).is_eq())
+        }
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len() && left.iter().zip(right).all(|(l, r)| same_value(l, r))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .all(|(key, l)| right.get(key).is_some_and(|r| same_value(l, r)))
+        }
+        _ => left == right,
+    }
 }
