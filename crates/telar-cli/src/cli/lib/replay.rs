@@ -31,7 +31,7 @@ fn replay_home(cli_env: &CliEnv) -> Result<String, Refusal> {
     let home = Context::resolve(cli_env)?.home(cli_env)?;
     let installation = &home.name;
     let path = home.trail_path_str().map_err(failed)?;
-    let files = home.data_files().map_err(failed)?;
+    let files = home.share_files().map_err(failed)?;
     let db = match files.open_existing_sqlite(TRAIL_FILE) {
         Ok(db) => db,
         Err(FilesError::NotFound { .. } | FilesError::InvalidRoot { .. }) => {
