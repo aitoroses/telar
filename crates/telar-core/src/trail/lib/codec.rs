@@ -1,7 +1,7 @@
 use super::{
     AnswerShape, Attempt, BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, FactId,
-    MessageDelivery, MessageOrigin, OpenOrigin, TrailError, check_allowed_fields, malformed,
-    opt_str, req_data_map, req_str,
+    MessageDelivery, MessageOrigin, OpenOrigin, SourceEvent, TrailError, check_allowed_fields,
+    malformed, opt_str, req_data_map, req_str,
 };
 use crate::protocol::{
     BoundKey, BoundLimit, BoundName, CaseId, ClassName, DataMap, ExactJson, FieldName, JsonInteger,
@@ -141,6 +141,15 @@ pub(super) fn parse_open_origin(
                 parent_case_id: pid,
                 parent_step: o.id("parent_step", StepName::new)?,
             })
+        }
+        "source" => {
+            o.allow(&["kind", "instance", "source", "key", "at"])?;
+            Ok(OpenOrigin::Source(SourceEvent {
+                instance: o.id("instance", NonEmptyString::new)?,
+                source: o.id("source", NonEmptyString::new)?,
+                key: o.id("key", NonEmptyString::new)?,
+                at: o.id("at", NonEmptyString::new)?,
+            }))
         }
         other => Err(malformed(o.1, format!("unknown origin kind {other:?}"))),
     }
@@ -424,6 +433,9 @@ pub(super) fn encode_open_origin(origin: &OpenOrigin) -> ExactJson {
         }
         OpenOrigin::AckMissed { message, attempt } => {
             ex!("kind" => s("ack-missed"), "message" => s(message.as_str()), "attempt" => encode_attempt(*attempt))
+        }
+        OpenOrigin::Source(event) => {
+            ex!("kind" => s("source"), "instance" => s(event.instance.as_str()), "source" => s(event.source.as_str()), "key" => s(event.key.as_str()), "at" => s(event.at.as_str()))
         }
     }
 }
