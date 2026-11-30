@@ -1,8 +1,10 @@
 mod lib;
 
 pub use self::lib::{
-    BbProjection, BbSpawnSpec, ClaudeCodeRunner, ClaudeTurnResult, ClaudeTurnSpec, HostStdError,
-    LocalSeatState, NudgePhase, PassOutcome, SeatAddress, SeatCli, SeatRunnerKind, SeatWork,
-    TELAR_SEAT_ENV, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord, decide_pass, nudge_prompt,
-    short_digest, start_prompt,
+    BbProjection, BbSpawnSpec, CLAUDE_CODE_RUNNER_ID, ClaudeCodeRunner, ClaudeOptions,
+    ClaudeTurnResult, ClaudeTurnSpec, ClaudeTurnTiming, HostStdError, LocalSeatState, NudgePhase,
+    PassOutcome, RunnerReport, RunnerState, RunnerWork, SeatAddress, SeatCli, SeatRef,
+    SeatRunnerKind, SeatRunnerState, SeatWork, TELAR_SEAT_ENV, TellKind, ThreadSnapshot,
+    ThreadStatus, ToldRecord, decide_pass, format_utc_iso, nudge_prompt, parse_claude_options,
+    parse_claude_report, parse_runner_report, short_digest, start_prompt,
 };

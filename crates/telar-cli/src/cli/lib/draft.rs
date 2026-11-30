@@ -8,8 +8,8 @@ use std::io::{self, Read, Write};
 use std::rc::Rc;
 use telar_core::case::{DebtSubject, Engine, EngineError, OpenDebt, answer_instructions};
 use telar_core::protocol::{
-    CaseId, DataMap, ExactJson, FactId, FieldProblems, InstallationSpec, Instructions, JsonPointer,
-    NamespacedName, RoleName, SchemaName, parse_exact_json,
+    CaseId, CasesSpec, DataMap, ExactJson, FactId, FieldProblems, InstallationSpec, Instructions,
+    JsonPointer, NamespacedName, RoleName, SchemaName, parse_exact_json,
 };
 use telar_core::seat::SeatId;
 use telar_core::trail::TrailStore;
@@ -35,12 +35,34 @@ pub(super) struct OpenedTrail {
 }
 
 impl OpenedTrail {
+    pub(super) fn begin_write(&self) -> Result<(), String> {
+        lock_for_write(self.engine.store().handle())
+    }
+
     pub(super) fn commit(&self) -> Result<(), String> {
         self.engine
             .store()
             .handle()
             .commit_write()
             .map_err(|err| format!("TRAIL_ERROR: {err}"))
+    }
+
+    pub(super) fn sync_from_store(&mut self, known_specs: &[CasesSpec]) -> Result<(), String> {
+        let plugins = Rc::clone(&self.plugins);
+        let latest = self
+            .engine
+            .sync_from_store(known_specs, |hook: Option<&NamespacedName>| {
+                build_send_gate(hook, &plugins)
+            })
+            .map_err(|err| open_engine_err(&err))?;
+        if let Some(last_at) = latest {
+            let next = live_clock(Some(last_at.as_i64()))?.now_utc_ms();
+            let current = self.engine.clock_mut().now_utc_ms();
+            self.engine
+                .clock_mut()
+                .set(TimestampMs::new(next.as_i64().max(current.as_i64())));
+        }
+        Ok(())
     }
 }
 
@@ -112,6 +134,16 @@ pub(super) fn open_trail_from(
     mode: TrailMode,
     source: InstallationSource<'_>,
 ) -> Result<OpenedTrail, String> {
+    let plugins = plugin_host_from(source)?;
+    open_trail_with(trail_path, mode, plugins, &[])
+}
+
+pub(super) fn open_trail_with(
+    trail_path: &str,
+    mode: TrailMode,
+    plugins: Rc<RefCell<PluginHost>>,
+    known_specs: &[CasesSpec],
+) -> Result<OpenedTrail, String> {
     let (files, rel) = grant_for_path(trail_path)?;
     let db = match mode {
         TrailMode::ReadOnly => files.open_existing_sqlite(&rel),
@@ -129,26 +161,28 @@ pub(super) fn open_trail_from(
         .last()
         .map(|e| e.at_ms);
     let clock = live_clock(last_at_ms)?;
-    let plugins = plugin_host_from(source)?;
     let evaluators = RunEvaluators::new(default_evaluators(), Rc::clone(&plugins));
-    let engine = Engine::open_existing(
+    let engine = Engine::open_existing_with_specs(
         store,
         clock,
         default_validators(),
+        known_specs,
         (Box::new(evaluators), |hook: Option<&NamespacedName>| {
             build_send_gate(hook, &plugins)
         }),
     )
-    .map_err(|err| {
-        if let EngineError::Gate(GateError::PluginRequired { message }) = &err {
-            format!("PLUGIN_REQUIRED: {message}")
-        } else if let EngineError::Gate(_) = &err {
-            engine_err(&err)
-        } else {
-            format!("REPLAY_ERROR: {err}")
-        }
-    })?;
+    .map_err(|err| open_engine_err(&err))?;
     Ok(OpenedTrail { engine, plugins })
+}
+
+fn open_engine_err(err: &EngineError) -> String {
+    if let EngineError::Gate(GateError::PluginRequired { message }) = err {
+        format!("PLUGIN_REQUIRED: {message}")
+    } else if let EngineError::Gate(_) = err {
+        engine_err(err)
+    } else {
+        format!("REPLAY_ERROR: {err}")
+    }
 }
 
 pub(super) fn plugin_host_from(
