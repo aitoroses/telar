@@ -1,170 +1,163 @@
-use super::grant_for_path;
-use super::installation::CONFIG;
 use oxc::allocator::Allocator;
-use oxc::ast::ast::{Expression, ImportDeclaration, ImportDeclarationSpecifier, Statement};
+use oxc::ast::ast::{
+    Declaration, ImportDeclaration, ImportDeclarationSpecifier, ModuleExportName, Statement,
+    StringLiteral,
+};
 use oxc::parser::Parser;
 use oxc::span::SourceType;
 use relative_path::RelativePath;
-use std::collections::{BTreeMap, BTreeSet};
 
-struct Import {
-    source: String,
-    bindings: Vec<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ImportRef {
+    pub source: String,
+    pub runtime: bool,
+}
+
+struct RawImport {
+    specifier: String,
     runtime: bool,
 }
 
-struct ParsedImports {
-    imports: Vec<Import>,
-    binding: Option<String>,
-}
-
-pub(super) fn installation_source(config: &str) -> Result<String, String> {
-    let ParsedImports { imports, binding } = analyze(config)?;
-    let mut runtime = imports.iter().filter(|import| import.runtime);
-    let installation = if let Some(binding) = binding {
-        let matching = runtime
-            .clone()
-            .find(|import| import.bindings.contains(&binding));
-        matching.or_else(|| only_import(&mut runtime))
-    } else {
-        only_import(&mut runtime)
-    };
-    installation
-        .map(|import| import.source.clone())
-        .filter(|source| is_relative(source) || source.starts_with("github:"))
-        .ok_or_else(|| {
-            String::from(
-                "import the installation and use its config function in the default export",
-            )
-        })
-}
-
-fn only_import<'a>(imports: &mut impl Iterator<Item = &'a Import>) -> Option<&'a Import> {
-    imports.next().filter(|_| imports.next().is_none())
-}
-
-pub(super) fn read_dependencies(
-    config: &str,
-    installation: &str,
-) -> Result<BTreeMap<String, String>, String> {
-    let mut files = BTreeMap::new();
-    let mut seen = BTreeSet::from([String::from(CONFIG)]);
-    let mut pending = dependencies(CONFIG, config, installation)?;
-    while let Some(path) = pending.pop() {
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-        let (files_power, relative) = grant_for_path(&path)?;
-        let text = files_power
-            .read_to_string(&relative)
-            .map_err(|err| format!("CONFIG_IMPORT: {path}: {err}"))?;
-        pending.extend(dependencies(&path, &text, installation)?);
-        files.insert(path, text);
-    }
-    Ok(files)
-}
-
-fn dependencies(path: &str, text: &str, installation: &str) -> Result<Vec<String>, String> {
-    let ParsedImports { imports, .. } =
-        analyze(text).map_err(|err| format!("CONFIG_IMPORT: {path}: {err}"))?;
-    let base = RelativePath::new(path)
-        .parent()
-        .unwrap_or_else(|| RelativePath::new(""));
-    imports
-        .into_iter()
-        .filter(|import| path != CONFIG || import.source != installation)
-        .map(|import| {
-            if !is_relative(&import.source) {
-                return Err(format!(
-                    "CONFIG_IMPORT: {path} imports unsupported source {:?}",
-                    import.source
-                ));
-            }
-            Ok(base.join_normalized(&import.source).to_string())
-        })
-        .collect()
-}
-
-fn is_relative(source: &str) -> bool {
-    source.starts_with("./") || source.starts_with("../")
-}
-
-fn analyze(text: &str) -> Result<ParsedImports, String> {
+pub(super) fn parse_imports(path: &str, text: &str) -> Result<Vec<ImportRef>, String> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, text, SourceType::ts().with_module(true)).parse();
     if let Some(err) = parsed.diagnostics.first() {
-        return Err(err.to_string());
+        return Err(format!("CONFIG_IMPORT: {path}: {err}"));
     }
-    let mut binding = None;
-    let mut imports = Vec::new();
+    let mut refs = Vec::new();
     for statement in &parsed.program.body {
-        if let Statement::ImportDeclaration(import) = statement {
-            imports.push(read_import(import)?);
-        } else if let Statement::ExportDefaultDeclaration(export) = statement {
-            binding = export.declaration.as_expression().and_then(config_binding);
-        } else if let Some(source) = export_from(statement) {
-            imports.push(Import {
+        if let Some(raw) = statement_import(statement)? {
+            let source = resolve_specifier(path, &raw.specifier)?;
+            refs.push(ImportRef {
                 source,
-                bindings: Vec::new(),
-                runtime: false,
+                runtime: raw.runtime,
             });
         }
     }
-    Ok(ParsedImports { imports, binding })
+    Ok(refs)
 }
 
-fn read_import(import: &ImportDeclaration<'_>) -> Result<Import, String> {
-    let bindings = import.specifiers.iter().flatten()
-        .filter(|specifier| !matches!(specifier, ImportDeclarationSpecifier::ImportSpecifier(specifier) if specifier.import_kind.is_type()))
-        .map(|specifier| specifier.local().name.as_str().to_owned())
-        .collect::<Vec<_>>();
-    let runtime = !import.import_kind.is_type()
-        && (import
-            .specifiers
-            .as_ref()
-            .is_none_or(|specifiers| specifiers.is_empty())
-            || !bindings.is_empty());
-    let source = import
-        .source
-        .value
-        .as_str()
-        .ok_or_else(|| String::from("import path is not valid UTF-8"))?;
-    Ok(Import {
-        source: source.to_owned(),
-        bindings,
+pub(super) fn exports_declare(text: &str) -> bool {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, text, SourceType::ts().with_module(true)).parse();
+    if !parsed.diagnostics.is_empty() {
+        return false;
+    }
+    parsed.program.body.iter().any(statement_exports_declare)
+}
+
+fn statement_import(statement: &Statement<'_>) -> Result<Option<RawImport>, String> {
+    if let Statement::ImportDeclaration(import) = statement {
+        Ok(Some(read_import(import)?))
+    } else if let Statement::ExportFromDeclaration(export) = statement {
+        let runtime = !export.export_kind.is_type()
+            && (export.specifiers.is_empty()
+                || export.specifiers.iter().any(|s| !s.export_kind.is_type()));
+        Ok(Some(RawImport {
+            specifier: source_str(&export.source)?,
+            runtime,
+        }))
+    } else if let Statement::ExportAllDeclaration(export) = statement {
+        let runtime = !export.export_kind.is_type();
+        Ok(Some(RawImport {
+            specifier: source_str(&export.source)?,
+            runtime,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn read_import(import: &ImportDeclaration<'_>) -> Result<RawImport, String> {
+    let has_value_specifier = import.specifiers.as_ref().is_none_or(|specifiers| {
+        specifiers.is_empty() || specifiers.iter().any(|specifier| {
+            !matches!(
+                specifier,
+                ImportDeclarationSpecifier::ImportSpecifier(named) if named.import_kind.is_type()
+            )
+        })
+    });
+    let runtime = !import.import_kind.is_type() && has_value_specifier;
+    Ok(RawImport {
+        specifier: source_str(&import.source)?,
         runtime,
     })
 }
 
-fn export_from(statement: &Statement<'_>) -> Option<String> {
-    let source = if let Statement::ExportFromDeclaration(export) = statement {
-        Some(&export.source)
-    } else if let Statement::ExportAllDeclaration(export) = statement {
-        Some(&export.source)
-    } else {
-        None
-    };
-    source
-        .and_then(|source| source.value.as_str())
+fn source_str(literal: &StringLiteral<'_>) -> Result<String, String> {
+    literal
+        .value
+        .as_str()
         .map(str::to_owned)
+        .ok_or_else(|| String::from("import path is not valid UTF-8"))
 }
 
-fn config_binding(expr: &Expression<'_>) -> Option<String> {
-    let Expression::CallExpression(call) = expr.get_inner_expression() else {
-        return None;
-    };
-    let callee = call.callee.get_inner_expression();
-    let target = if let Expression::StaticMemberExpression(member) = callee {
-        if member.property.name.as_str() != "config" {
-            return None;
+fn resolve_specifier(base: &str, specifier: &str) -> Result<String, String> {
+    if specifier.starts_with("github:") {
+        return Ok(specifier.to_owned());
+    }
+    if !specifier.starts_with("./") && !specifier.starts_with("../") {
+        return Err(format!(
+            "CONFIG_IMPORT: {base} imports unsupported source {specifier:?}"
+        ));
+    }
+    let clean_base = base.strip_prefix("./").unwrap_or(base);
+    let parent = RelativePath::new(clean_base)
+        .parent()
+        .unwrap_or_else(|| RelativePath::new(""));
+    let joined = parent.join_normalized(specifier).to_string();
+    if joined.starts_with("../") {
+        Ok(joined)
+    } else {
+        Ok(format!("./{joined}"))
+    }
+}
+
+fn statement_exports_declare(statement: &Statement<'_>) -> bool {
+    if let Statement::ExportDeclaration(export) = statement {
+        return !export.export_kind().is_type() && declaration_binds_declare(&export.declaration);
+    }
+    if let Statement::ExportNamedDeclaration(export) = statement {
+        return !export.export_kind.is_type()
+            && export.specifiers.iter().any(|spec| {
+                !spec.export_kind.is_type() && export_name(&spec.exported) == Some("declare")
+            });
+    }
+    if let Statement::ExportFromDeclaration(export) = statement {
+        return !export.export_kind.is_type()
+            && export.specifiers.iter().any(|spec| {
+                !spec.export_kind.is_type() && export_name(&spec.exported) == Some("declare")
+            });
+    }
+    false
+}
+
+fn export_name<'a>(name: &'a ModuleExportName<'a>) -> Option<&'a str> {
+    match name {
+        ModuleExportName::IdentifierName(id) => Some(id.name.as_str()),
+        ModuleExportName::IdentifierReference(id) => Some(id.name.as_str()),
+        ModuleExportName::StringLiteral(lit) => lit.value.as_str(),
+    }
+}
+
+fn declaration_binds_declare(decl: &Declaration<'_>) -> bool {
+    match decl {
+        Declaration::VariableDeclaration(vars) => vars
+            .declarations
+            .iter()
+            .any(|d| d.id.get_identifier_name().is_some_and(|n| n == "declare")),
+        Declaration::FunctionDeclaration(func) => {
+            func.id.as_ref().is_some_and(|id| id.name == "declare")
         }
-        member.object.get_inner_expression()
-    } else {
-        callee
-    };
-    if let Expression::Identifier(ident) = target {
-        Some(ident.name.as_str().to_owned())
-    } else {
-        None
+        Declaration::ClassDeclaration(class) => {
+            class.id.as_ref().is_some_and(|id| id.name == "declare")
+        }
+        Declaration::TSTypeAliasDeclaration(_)
+        | Declaration::TSInterfaceDeclaration(_)
+        | Declaration::TSEnumDeclaration(_)
+        | Declaration::TSExternalModuleDeclaration(_)
+        | Declaration::TSNamespaceDeclaration(_)
+        | Declaration::TSGlobalDeclaration(_)
+        | Declaration::TSImportEqualsDeclaration(_) => false,
     }
 }

@@ -72,13 +72,12 @@ jobs:
           mkdir "$team/new-team"
           cp "$team/telar" "$team"/installation.{mjs,d.mts} "$team/new-team/"
           cd "$team"
+          export PATH=""
           (
             cd new-team
-            export PATH=""
             ./telar init ./installation.mjs
             ./telar check
           )
           lock="$(<telar.lock)"
-          export PATH=""
           ./telar check
           test "$lock" = "$(<telar.lock)"

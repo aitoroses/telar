@@ -1,16 +1,17 @@
-use super::config_imports::installation_source;
+use super::config_imports::{exports_declare, parse_imports};
 use super::grant_for_path;
 use super::js_transport::{JsFactory, JsTransport};
 use super::lock_schema::validate_lock_document;
 use super::refusal::Refusal;
 use super::release::GitHubRelease;
 use super::typescript::strip_types;
-use core::iter;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use telar_core::protocol::{Namespace, Sha256Hex, sha256_bytes_hex};
-use telar_js::plugin::{JsError, VerifiedModule};
+use telar_js::{
+    EvaluatedConfig, JsError, Limits, ModuleSource, VerifiedModule, eval_config_module,
+};
 use telar_powers::files::{FilesError, FilesPower};
 use telar_powers::process::CallDeadline;
 use telar_scenario::plugin::DeclaredPlugin;
@@ -38,6 +39,12 @@ struct LockedImport {
     sha256: String,
 }
 
+struct LockedModule {
+    source: String,
+    verified: VerifiedModule,
+    prepared: VerifiedModule,
+}
+
 type InstallationPlugin = (Namespace, Arc<JsFactory>);
 type VerifiedInstallation = (String, VerifiedModule);
 
@@ -58,13 +65,99 @@ pub(super) fn verified_installation() -> Result<Option<VerifiedInstallation>, Re
         Err(err) => return Err(installation_error(format!("{CONFIG}: {err}"))),
     };
     let lock = read_lock(&files)?;
-    let source = installation_source(&config).map_err(installation_error)?;
-    let hash = locked_hash(lock, &source)?;
-    let bytes = read_module(&source).map_err(installation_error)?;
-    let verified =
-        VerifiedModule::from_bytes(&bytes, &hash).map_err(|err| js_refusal(&source, &err))?;
-    let module = prepare_module(&source, verified).map_err(installation_error)?;
-    Ok(Some((source, module)))
+    let modules = load_locked_modules(&config, &lock)?;
+    let mut plugins = modules
+        .into_iter()
+        .filter(|module| exports_declare(module.verified.source()));
+    let Some(first) = plugins.next() else {
+        return Ok(None);
+    };
+    if plugins.next().is_some() {
+        return Err(installation_error(String::from(
+            "configuration imports more than one installation",
+        )));
+    }
+    Ok(Some((first.source, first.prepared)))
+}
+
+pub(super) fn evaluate_locked_config() -> Result<EvaluatedConfig, Refusal> {
+    let (files, config_path) = grant_for_path(CONFIG).map_err(installation_error)?;
+    let config = match files.read_to_string(&config_path) {
+        Ok(config) => config,
+        Err(FilesError::NotFound { .. }) => {
+            return Err(Refusal::new(
+                "CONFIG_NOT_FOUND",
+                format!("{CONFIG} is missing"),
+                "run telar init <installation>",
+            ));
+        }
+        Err(err) => return Err(installation_error(format!("{CONFIG}: {err}"))),
+    };
+    let lock = read_lock(&files)?;
+    let loaded = load_locked_modules(&config, &lock)?;
+    let compiled = strip_types(CONFIG, &config).map_err(installation_error)?;
+    let mut sources = vec![ModuleSource {
+        path: CONFIG.to_owned(),
+        source: compiled,
+    }];
+    let locked_keys: BTreeSet<String> = loaded.iter().map(|m| m.source.clone()).collect();
+    for module in loaded {
+        sources.push(ModuleSource {
+            path: module.source,
+            source: module.prepared.source().to_owned(),
+        });
+    }
+    let deadline = CallDeadline::default_call();
+    let evaluated = eval_config_module(CONFIG, &sources, Limits::standard(), move || {
+        deadline.is_expired()
+    })
+    .map_err(|err| installation_error(format!("INVALID_CONFIG: {CONFIG}: {err}")))?;
+    for imported in &evaluated.loaded_imports {
+        if !locked_keys.contains(imported) {
+            return Err(invalid_lock(format!(
+                "{LOCK} must pin {imported:?} exactly once"
+            )));
+        }
+    }
+    Ok(evaluated)
+}
+
+fn load_locked_modules(config: &str, lock: &LockFile) -> Result<Vec<LockedModule>, Refusal> {
+    let mut seen = BTreeSet::from([String::from(CONFIG)]);
+    let mut queue = VecDeque::new();
+    enqueue_runtime_imports(CONFIG, config, &mut seen, &mut queue)?;
+    let mut modules = Vec::new();
+    while let Some(source) = queue.pop_front() {
+        let hash = locked_hash(lock, &source)?;
+        let bytes = read_module(&source).map_err(installation_error)?;
+        let verified =
+            VerifiedModule::from_bytes(&bytes, &hash).map_err(|err| js_refusal(&source, &err))?;
+        let prepared = prepare_module(&source, verified.clone()).map_err(installation_error)?;
+        if !source.starts_with("github:") {
+            enqueue_runtime_imports(&source, verified.source(), &mut seen, &mut queue)?;
+        }
+        modules.push(LockedModule {
+            source,
+            verified,
+            prepared,
+        });
+    }
+    Ok(modules)
+}
+
+fn enqueue_runtime_imports(
+    path: &str,
+    text: &str,
+    seen: &mut BTreeSet<String>,
+    queue: &mut VecDeque<String>,
+) -> Result<(), Refusal> {
+    let imports = parse_imports(path, text).map_err(installation_error)?;
+    for item in imports {
+        if item.runtime && seen.insert(item.source.clone()) {
+            queue.push_back(item.source);
+        }
+    }
+    Ok(())
 }
 
 fn installation_error(message: String) -> Refusal {
@@ -116,16 +209,13 @@ fn read_lock(files: &FilesPower) -> Result<LockFile, Refusal> {
     serde_json::from_str(&lock).map_err(|err| invalid_lock(err.to_string()))
 }
 
-fn locked_hash(lock: LockFile, source: &str) -> Result<Sha256Hex, Refusal> {
-    let mut matches = lock
-        .imports
-        .into_iter()
-        .filter(|entry| entry.source == source);
+fn locked_hash(lock: &LockFile, source: &str) -> Result<Sha256Hex, Refusal> {
+    let mut matches = lock.imports.iter().filter(|entry| entry.source == source);
     let entry = matches
         .next()
         .filter(|_| matches.next().is_none())
         .ok_or_else(|| invalid_lock(format!("{LOCK} must pin {source:?} exactly once")))?;
-    Sha256Hex::new(entry.sha256).map_err(|err| invalid_lock(err.to_string()))
+    Sha256Hex::new(entry.sha256.clone()).map_err(|err| invalid_lock(err.to_string()))
 }
 
 fn invalid_lock(message: String) -> Refusal {
@@ -147,30 +237,25 @@ pub(super) fn read_module(source: &str) -> Result<Vec<u8>, String> {
         .map_err(|err| format!("INSTALLATION_NOT_FOUND: {source}: {err}"))
 }
 
-pub(super) fn candidate<'a>(
-    source: &str,
-    bytes: &[u8],
-    imports: impl IntoIterator<Item = (&'a String, &'a String)>,
-) -> Result<(VerifiedModule, String), String> {
-    let hash = hash_bytes(bytes)?;
-    let module = verify_module(source, bytes, &hash)?;
-    let entry = LockedImport {
-        source: source.to_owned(),
-        sha256: hash.as_str().to_owned(),
-    };
-    let imports = iter::once(entry)
-        .chain(imports.into_iter().map(|(path, text)| LockedImport {
-            source: path.clone(),
-            sha256: sha256_bytes_hex(text.as_bytes()),
-        }))
+pub(super) fn candidate_lock<'a>(
+    imports: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+) -> Result<String, String> {
+    let entries = imports
+        .into_iter()
+        .map(|(source, bytes)| LockedImport {
+            source: source.to_owned(),
+            sha256: sha256_bytes_hex(bytes),
+        })
         .collect();
     let lock = LockFile {
         format: LockFormat::V1,
-        imports,
+        imports: entries,
     };
-    let lock = serde_json::to_string_pretty(&lock)
+    let rendered = serde_json::to_string_pretty(&lock)
         .map_err(|err| format!("INVALID_LOCK: {LOCK}: {err}"))?;
-    Ok((module, format!("{lock}\n")))
+    let rendered = format!("{rendered}\n");
+    validate_lock_document(&rendered).map_err(|err| format!("INVALID_LOCK: {LOCK}: {err}"))?;
+    Ok(rendered)
 }
 
 pub(super) fn prepare_module(
@@ -181,23 +266,12 @@ pub(super) fn prepare_module(
         return Ok(module);
     }
     let compiled = strip_types(source, module.source())?;
-    verify_module(
-        source,
-        compiled.as_bytes(),
-        &hash_bytes(compiled.as_bytes())?,
-    )
+    verify_source(source, compiled.as_bytes())
 }
 
 pub(super) fn verify_source(source: &str, bytes: &[u8]) -> Result<VerifiedModule, String> {
-    verify_module(source, bytes, &hash_bytes(bytes)?)
-}
-
-fn hash_bytes(bytes: &[u8]) -> Result<Sha256Hex, String> {
-    Sha256Hex::new(sha256_bytes_hex(bytes)).map_err(|err| err.to_string())
-}
-
-fn verify_module(source: &str, bytes: &[u8], sha256: &Sha256Hex) -> Result<VerifiedModule, String> {
-    VerifiedModule::from_bytes(bytes, sha256).map_err(|err| {
+    let hash = Sha256Hex::new(sha256_bytes_hex(bytes)).map_err(|err| err.to_string())?;
+    VerifiedModule::from_bytes(bytes, &hash).map_err(|err| {
         let code = if matches!(err, JsError::HashMismatch { .. }) {
             "INSTALLATION_HASH_MISMATCH"
         } else {

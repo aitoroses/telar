@@ -2,7 +2,6 @@ use core::error::Error as StdError;
 use core::fmt;
 use core::str;
 use rquickjs::context::intrinsic;
-use rquickjs::loader::{BuiltinLoader, BuiltinResolver};
 use rquickjs::promise::PromiseState;
 use rquickjs::{
     CatchResultExt, CaughtError, Context, Ctx, Error, Module, Object, Persistent, Runtime, Value,
@@ -310,40 +309,6 @@ impl JsPlugin {
             self.context.with(|ctx| invoke_call(&ctx, &saved, line))
         })
     }
-}
-
-pub fn evaluate_config(
-    config: &str,
-    modules: impl IntoIterator<Item = (String, VerifiedModule)>,
-    expired: impl FnMut() -> bool + Send + 'static,
-) -> Result<String, JsError> {
-    let runtime = new_runtime(Limits::standard())?;
-    let mut resolver = BuiltinResolver::default();
-    let mut loader = BuiltinLoader::default();
-    for (name, module) in modules {
-        resolver.add_module(name.clone());
-        loader.add_module(name, module.source);
-    }
-    runtime.set_loader(resolver, loader);
-    let context = pure_context(&runtime)?;
-    let mut slot = InterruptSlot {
-        runtime,
-        handler_installed: false,
-    };
-    with_interrupt(&mut slot, expired, |runtime| {
-        let json = context.with(|ctx| {
-            let saved = evaluate_module(&ctx, "telar.config.js", config)?;
-            let namespace = saved.restore(&ctx).catch(&ctx).map_err(map_caught)?;
-            let value = namespace.get("default").catch(&ctx).map_err(map_caught)?;
-            stringify_value(&ctx, value)
-        })?;
-        if runtime.is_job_pending() {
-            return Err(JsError::Runtime {
-                message: String::from("configuration left pending asynchronous jobs"),
-            });
-        }
-        Ok(json)
-    })
 }
 
 fn new_runtime(limits: Limits) -> Result<Runtime, JsError> {
