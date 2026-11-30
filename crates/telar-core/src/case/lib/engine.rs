@@ -426,7 +426,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             seen_batches: BTreeSet::new(),
             rehearsing: false,
         };
-        if !rules.is_empty() {
+        if !rules.data().is_empty() {
             engine.store.put_rules_artifact(&rules, now)?;
             let fact = Fact::RulesAdopted {
                 rules: rules.hash().clone(),
@@ -641,7 +641,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             .collect();
         let seqs = self.store.append_batch(&entries)?;
         let last = seqs.last().ok_or_else(|| StoreError::Backend {
-            message: String::from("spec adoption returned no sequence"),
+            message: String::from("adoption returned no sequence"),
         })?;
         self.next_batch = self.next_batch.saturating_add(1);
         for _ in &entries {

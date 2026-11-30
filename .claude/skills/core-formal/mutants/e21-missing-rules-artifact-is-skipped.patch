@@ -1,0 +1,22 @@
+expect: current rules are the last rules-adopted violated
+bug: replay keeps the earlier rules when a rules-adopted names an artifact the store does not hold, instead of refusing the trail
+
+diff --git a/crates/telar-core/src/case/lib/adoption.rs b/crates/telar-core/src/case/lib/adoption.rs
+index 4d1e22ce..e69791e6 100644
+--- a/crates/telar-core/src/case/lib/adoption.rs
++++ b/crates/telar-core/src/case/lib/adoption.rs
+@@ -249,11 +249,5 @@ fn replay_rules_adopted(
+     }
+-    let missing = || ReplayError::MissingRulesArtifact {
+-        rules_hash: rules.to_string(),
+-    };
+-    reducer.rules.current = reducer
+-        .rules
+-        .artifacts
+-        .get(rules)
+-        .ok_or_else(missing)?
+-        .clone();
++    if let Some(stored) = reducer.rules.artifacts.get(rules) {
++        reducer.rules.current = stored.clone();
++    }
+     Ok(())

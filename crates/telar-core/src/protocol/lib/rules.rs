@@ -57,9 +57,4 @@ impl RulesSpec {
     pub const fn hash(&self) -> &RulesHash {
         &self.hash
     }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
 }

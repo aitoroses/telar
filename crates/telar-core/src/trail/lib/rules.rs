@@ -1,5 +1,5 @@
 use super::{Fact, TrailError, check_allowed_fields, malformed, opt_str, req_str};
-use crate::protocol::{ExactJson, RulesHash, RulesSpec, sha256_hex};
+use crate::protocol::{ExactJson, RulesHash, RulesSpec};
 use crate::seat::SeatId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -13,18 +13,15 @@ pub struct StoredRulesArtifact {
 
 impl StoredRulesArtifact {
     pub fn check(self) -> Result<RulesSpec, TrailError> {
-        let computed = sha256_hex(&self.canonical_json);
-        if computed != self.rules_hash {
-            return Err(TrailError::ArtifactHashMismatch {
-                expected: self.rules_hash,
-                actual: computed,
-            });
-        }
-        RulesSpec::from_canonical_json(&self.canonical_json).map_err(|message| {
-            TrailError::InvalidRulesArtifact {
-                rules_hash: self.rules_hash,
-                message,
-            }
+        let mismatch = || String::from("its content does not hash to its key");
+        let rules = RulesSpec::from_canonical_json(&self.canonical_json).and_then(|rules| {
+            (rules.hash().as_str() == self.rules_hash)
+                .then_some(rules)
+                .ok_or_else(mismatch)
+        });
+        rules.map_err(|message| TrailError::InvalidRulesArtifact {
+            rules_hash: self.rules_hash,
+            message,
         })
     }
 }

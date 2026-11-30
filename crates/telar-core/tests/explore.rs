@@ -1327,7 +1327,7 @@ mod tests {
         let live = w.eng.rules();
         match last_rules(after) {
             Some(hash) if &hash == live.hash() => {}
-            None if live.is_empty() => {}
+            None if live.data().is_empty() => {}
             last => fail(&format!("the engine holds {} after {last:?}", live.hash())),
         }
         let added = after.get(before.trail.len()..).unwrap_or_default();
