@@ -6,7 +6,7 @@ use telar_core::protocol::{CheckId, DataMap, canonicalize_json, data_map_to_valu
 use telar_core::trail::Entry;
 use telar_core::world::{AllowedOrigin, GrantIssuer, ManualClock, PowerKind};
 use telar_std::effects::{EffectExecError, HttpExecutor, StdHttpRequest, StdHttpResponse};
-use telar_std::observe::{ObserverContext, is_http_observer, run_observer};
+use telar_std::observe::{ObserverContext, is_std_observer, run_observer};
 use telar_store::sqlite::SqliteTrailStore;
 
 pub(super) type ObservedFailed = BTreeSet<(CheckId, String)>;
@@ -101,7 +101,7 @@ fn observe_one(
     let Some(observe) = obs else {
         return Ok(Vec::new());
     };
-    if !is_http_observer(observe.observer.as_str()) {
+    if !is_std_observer(observe.observer.as_str()) {
         return Ok(Vec::new());
     }
     let key = (item.check().clone(), canonical_args_key(item.args()));

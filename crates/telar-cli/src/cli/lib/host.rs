@@ -12,7 +12,7 @@ use super::host_runner::{
     ActiveSeatInfo, build_seat_work, end_closed_seats, observe_check_command, run_seat_nudge_pass,
 };
 use super::installation::verify_locked_imports;
-use super::observers::{is_rust_observer, observe_in_installation};
+use super::observers::observe_in_installation;
 use super::refusal::render_refusal;
 use super::runner_impl::InstallationWorld;
 use super::show::{ended_seat_ids, host_view_with_home, uncovered_debts};
@@ -35,7 +35,9 @@ use telar_powers::clock::ClockPower;
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::RunEvaluators;
-use telar_std::observe::{ObserverAnswer, ObserverContext, SecretResolver, run_observer};
+use telar_std::observe::{
+    ObserverAnswer, ObserverContext, SecretResolver, is_std_observer, run_observer,
+};
 use telar_store::sqlite::SqliteTrailStore;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
@@ -320,7 +322,7 @@ impl CheckObservers<'_> {
             .get(item.check())
             .and_then(|decl| decl.observe.clone());
         if let Some(observe) = obs {
-            if !is_rust_observer(observe.observer.as_str()) {
+            if !is_std_observer(observe.observer.as_str()) {
                 let config = self.config;
                 let world = self
                     .world

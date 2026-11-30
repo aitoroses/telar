@@ -115,9 +115,11 @@ impl fmt::Debug for ObserverContext<'_> {
     }
 }
 
+pub const STD_OBSERVERS: [&str; 2] = [GITHUB_CHECKS_OBSERVER, HTTP_STATUS_OBSERVER];
+
 #[must_use]
-pub fn is_http_observer(observer: &str) -> bool {
-    matches!(observer, GITHUB_CHECKS_OBSERVER | HTTP_STATUS_OBSERVER)
+pub fn is_std_observer(observer: &str) -> bool {
+    STD_OBSERVERS.contains(&observer)
 }
 
 pub fn resolve_observe_params(
