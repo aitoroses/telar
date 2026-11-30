@@ -16,6 +16,7 @@ mod js_transport;
 mod lock_schema;
 mod plugins;
 mod query;
+mod read_model;
 mod refusal;
 mod release;
 mod replay;

@@ -3,6 +3,7 @@ use super::configuration::{
 };
 use super::installation::{evaluate_locked_config, verified_installation};
 use super::js_transport::JsTransport;
+use super::read_model::{Now, select_with_read_model};
 use super::refusal::{cli_refusal, render_refusal};
 use super::{Streams, default_evaluators, default_validators, report_outcome, write_issues};
 use core::num::NonZero;
@@ -243,8 +244,7 @@ fn play_test(
 }
 
 fn select(store: &SqliteTrailStore, proof: &TrailProof) -> Selected {
-    store
-        .select_rows(&proof.sql, &proof.params)
+    select_with_read_model(store, &proof.sql, &proof.params, Now::LastFact)
         .map(|rows| rows.into_iter().map(Value::Object).collect())
         .map_err(|err| err.to_string())
 }

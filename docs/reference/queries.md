@@ -104,6 +104,34 @@ expect(checkQuery(factsOf, {
 | `rows` | the rows decode with `row` and equal `fixture.rows`, which is not empty |
 | `pure` | two runs with the same args return the same rows |
 
+## The read model
+
+A query reads the engine's read model as three read-only tables beside the trail's `facts` and `spec_artifacts`. They are not stored facts: telar fills them from a replay of the trail when the query's SQL names one of them, so a query that does not name them pays nothing for them. `cases` and `debts` mirror the `case` and `debt` shapes of `telar.show/1` ([schema](../design/telar.show.v1.schema.json)).
+
+| Table | Column | Meaning |
+| --- | --- | --- |
+| `cases` | `id` | Case identifier (`c-000001`) |
+| | `protocol` | Protocol name |
+| | `parent` | Parent case identifier, or `NULL` for a root case |
+| | `state` | Current state name |
+| | `phase` | `open`, `final-pending-effects`, `closed`, or `cancelled` |
+| | `data` | The case's data as JSON text. Read a field with `json_extract(data, '$.<field>')` |
+| `debts` | `case_id` | The case that owes the debt |
+| | `role` | The role that owes it |
+| | `shape` | The answer shape that pays it |
+| | `variants` | JSON array of the allowed variants, or `NULL` |
+| | `waiting` | `1` when the case cannot advance until a seat acts, else `0` |
+| | `seat_label` | JSON `{key, values}` a paying seat must hold, or `NULL` |
+| | `message` | The message an ack debt answers, or `NULL` |
+| | `bound_reached` | The step whose bound was reached, or `NULL` |
+| `clock` | `now_ms` | One row. `telar show`: the wall clock, at least one millisecond after the last fact. `telar test`: the time of the scenario's last fact |
+
+```sql
+SELECT c.id, json_group_array(d.role) AS waitingOn
+FROM cases c JOIN debts d ON d.case_id = c.id AND d.waiting
+GROUP BY c.id
+```
+
 ## Refusal codes
 
 | Code | When |
