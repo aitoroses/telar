@@ -195,7 +195,7 @@ fn execute_pass(
         slice::from_ref(config.spec.cases()),
     )?;
     let seats = prepare_pass_state(&mut opened, config, home, (reports, err))?;
-    run_seat_nudge_pass(config, home, &seats)?;
+    run_seat_nudge_pass(config, home, &mut opened, &seats)?;
     let ended = close_ended_seats(&mut opened, config, home)?;
     end_closed_seats(config, home, &ended)?;
     let view = host_view_with_home(&opened.engine, Some(home))?;

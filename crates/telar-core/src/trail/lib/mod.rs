@@ -28,7 +28,7 @@ use crate::protocol::{
     ExactJson, JsonInteger, JsonNumber, MessageKindName, NonEmptyString, ProtocolName, RecordMode,
     RoleName, RosterHash, SchemaName, StateName, StepName, sha256_hex,
 };
-use crate::seat::{SeatBinding, SeatId, SeatLabels};
+use crate::seat::{SeatBinding, SeatHolder, SeatId, SeatLabels};
 use crate::world::{SendVerdict, TimestampMs};
 use core::fmt;
 use serde::{Deserialize, Serialize};
@@ -522,6 +522,7 @@ pub enum Fact {
         role: RoleName,
         binding: SeatBinding,
         labels: SeatLabels,
+        holder: SeatHolder,
     },
     SeatClosed {
         seat_id: SeatId,

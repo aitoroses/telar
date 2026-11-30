@@ -27,6 +27,7 @@ pub enum SeatError {
 }
 
 pub type SeatLabels = BTreeMap<LabelKey, LabelValue>;
+pub type SeatHolder = BTreeMap<NonEmptyString, NonEmptyString>;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SeatId(String);
@@ -130,6 +131,7 @@ pub struct SeatRecord {
     role: RoleName,
     binding: SeatBinding,
     labels: SeatLabels,
+    holder: SeatHolder,
     phase: SeatPhase,
 }
 
@@ -142,12 +144,20 @@ impl SeatRecord {
             role,
             binding,
             labels,
+            holder: SeatHolder::new(),
             phase: SeatPhase::Active,
         }
     }
     #[must_use]
     pub const fn labels(&self) -> &SeatLabels {
         &self.labels
+    }
+    #[must_use]
+    pub const fn holder(&self) -> &SeatHolder {
+        &self.holder
+    }
+    pub fn set_holder(&mut self, holder: SeatHolder) {
+        self.holder = holder;
     }
     #[must_use]
     pub fn holds(&self, wanted: &SeatLabel) -> bool {

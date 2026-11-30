@@ -1,7 +1,11 @@
 use super::HostStdError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use telar_core::protocol::{ExactJson, JsonNumber, parse_exact_json};
+use telar_core::case::{Engine, EngineError};
+use telar_core::protocol::{ExactJson, JsonNumber, NonEmptyString, parse_exact_json};
+use telar_core::seat::SeatId;
+use telar_core::trail::{Entry, TrailStore};
+use telar_core::world::Clock;
 
 pub const CLAUDE_CODE_RUNNER_ID: &str = "telar.std/runner/claude-code/1";
 
@@ -81,6 +85,29 @@ impl SeatRunnerState {
         self.runner_ref = None;
         self.last_state = RunnerState::Ended;
     }
+}
+
+pub fn record_report<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    seat_id: &SeatId,
+    report: &RunnerReport,
+) -> Result<Vec<Entry>, EngineError> {
+    if report.labels.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut holder = engine
+        .seats()
+        .get(seat_id)
+        .map_or_default(|seat| seat.holder().clone());
+    for (key, value) in &report.labels {
+        if let (Ok(k), Ok(v)) = (
+            NonEmptyString::new(key.as_str()),
+            NonEmptyString::new(value.as_str()),
+        ) {
+            holder.insert(k, v);
+        }
+    }
+    engine.hold_seat(seat_id, holder)
 }
 
 pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
