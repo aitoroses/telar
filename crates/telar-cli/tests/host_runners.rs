@@ -325,6 +325,9 @@ mod tests {
 
     #[test]
     fn check_refuses_unknown_runner_and_invalid_options_at_typecheck_and_admission() {
+        fn msg(v: &Value) -> &str {
+            v["message"].as_str().unwrap()
+        }
         let w = World::new("host-runner-check-refusals");
         init(&w, r#"name:"acme""#, "");
         let check_err = |seating: &str, cast: &str| -> Value {
@@ -346,7 +349,6 @@ mod tests {
             fix.contains("telar.std/runner/claude-code/1") && fix.contains("acme/runner/fake/1")
         );
 
-        let msg = |v: &Value| v["message"].as_str().unwrap();
         let bad_js = check_err(
             r#"{ roles: { worker: { runner: "acme/runner/fake/1", options: { bogus: "x" } } } }"#,
             " as never",

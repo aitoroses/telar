@@ -508,8 +508,8 @@ export default {{
             r#"import {{ defineInstallation, defineRunner }} from "telar/spec";
 import {{ claudeCodeRunner }} from "telar/std";
 export const workSpec{work_spec}
-{fake_def}export const inst = defineInstallation({{ name: {name:?}, capabilities: ["process"], runners: {runners}, spec: (c) => c.spec ?? workSpec }});
-export const {{ declare, call }} = inst;
+{fake_def}export const {name} = defineInstallation({{ name: {name:?}, capabilities: ["process"], runners: {runners}, spec: (c) => c.spec ?? workSpec }});
+export const {{ declare, call }} = {name};
 "#
         );
         fs::write(world.config_dir.join("installation.js"), install).unwrap();
