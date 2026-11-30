@@ -38,6 +38,18 @@ export {
   type StdCompareChecks,
 } from "./std/compare.js";
 export {
+  GIT_WORKSPACE_GRANT,
+  GIT_WORKSPACE_LOCK_REF,
+  GIT_WORKSPACE_LOCK_STALE_MS,
+  GitWorkspaceError,
+  gitWorkspace,
+  type GitRepo,
+  type GitWorkspace,
+  type GitWorkspaceErrorCode,
+  type GitWorkspaceRoots,
+  type PreparedWorkspace,
+} from "./std/git-workspace.js";
+export {
   LADDER_EVALUATOR_ID,
   choiceKind,
   compileJudgmentFragment,
