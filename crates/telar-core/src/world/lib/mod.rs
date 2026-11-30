@@ -48,6 +48,56 @@ impl TimestampMs {
     pub fn parse_iso_utc(input: &str) -> Result<Self, ClockError> {
         parse_iso_utc_ms(input)
     }
+
+    pub fn parse_canonical_iso_utc(input: &str) -> Result<Self, ClockError> {
+        let bytes = input.as_bytes();
+        if bytes.len() != 24 || bytes.get(19) != Some(&b'.') || bytes.get(23) != Some(&b'Z') {
+            return Err(ClockError::InvalidTimestamp {
+                input: input.to_owned(),
+            });
+        }
+        parse_iso_utc_ms(input)
+    }
+
+    #[must_use]
+    pub fn format_iso_utc(self) -> String {
+        let ms = self.0;
+        let (secs, rem_ms) = (ms.div_euclid(1_000), ms.rem_euclid(1_000));
+        let (days, tod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+        let (year, month, day) = civil_from_days(days);
+        let (hour, min, sec) = (
+            tod.div_euclid(3_600),
+            tod.rem_euclid(3_600).div_euclid(60),
+            tod.rem_euclid(60),
+        );
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{rem_ms:03}Z")
+    }
+}
+
+const fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days.saturating_add(719_468);
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = doe
+        .saturating_sub(doe.div_euclid(1_460))
+        .saturating_add(doe.div_euclid(36_524))
+        .saturating_sub(doe.div_euclid(146_096))
+        .div_euclid(365);
+    let doy = doe.saturating_sub(
+        yoe.saturating_mul(365)
+            .saturating_add(yoe.div_euclid(4))
+            .saturating_sub(yoe.div_euclid(100)),
+    );
+    let mp = doy.saturating_mul(5).saturating_add(2).div_euclid(153);
+    let d = doy
+        .saturating_sub(mp.saturating_mul(153).saturating_add(2).div_euclid(5))
+        .saturating_add(1);
+    let m = if mp < 10 {
+        mp.saturating_add(3)
+    } else {
+        mp.saturating_sub(9)
+    };
+    let y = yoe.saturating_add(era.saturating_mul(400));
+    (if m <= 2 { y.saturating_add(1) } else { y }, m, d)
 }
 
 pub trait Clock {

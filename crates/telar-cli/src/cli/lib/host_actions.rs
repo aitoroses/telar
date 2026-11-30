@@ -123,13 +123,17 @@ fn record_outcome(
     outcome: Result<ExactJson, ActionFailure>,
 ) -> Result<(), String> {
     let recorded = match outcome {
-        Ok(output) => ActionOutcome::Succeeded { output },
+        Ok(output) => ActionOutcome::Succeeded {
+            output,
+            evidence: None,
+        },
         Err(fail) => ActionOutcome::Failed {
             code: NonEmptyString::new(fail.code).map_err(|e| format!("ACTION_CODE_ERROR: {e}"))?,
             output: ExactJson::Object(BTreeMap::from([(
                 String::from("message"),
                 ExactJson::String(fail.message),
             )])),
+            evidence: None,
         },
     };
     drop(

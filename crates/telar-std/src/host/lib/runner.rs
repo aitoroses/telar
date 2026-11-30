@@ -2,10 +2,10 @@ use super::HostStdError;
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::BTreeMap;
 use telar_core::case::{Engine, EngineError};
-use telar_core::protocol::{JsonNumber, NonEmptyString};
+use telar_core::protocol::{NonEmptyString, parse_exact_json};
 use telar_core::seat::{SeatId, SeatKey};
-use telar_core::trail::{Entry, TrailStore, Work};
-use telar_core::world::Clock;
+use telar_core::trail::{Entry, Evidence, TrailStore, Work};
+use telar_core::world::{Clock, TimestampMs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -60,7 +60,7 @@ struct WireWork {
     started_at: String,
     ended_at: String,
     #[serde(default)]
-    readings: BTreeMap<String, serde_json::Number>,
+    evidence: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -76,18 +76,24 @@ struct WireReport {
 }
 
 impl WireWork {
-    fn into_work(self) -> Option<Work> {
-        let text = |v: &str| NonEmptyString::new(v).ok();
-        let readings = self
-            .readings
-            .iter()
-            .map(|(k, v)| Some((text(k)?, JsonNumber::parse(&v.to_string()).ok()?)))
-            .collect::<Option<_>>()?;
-        Some(Work {
-            id: text(&self.id)?,
-            started_at: text(&self.started_at)?,
-            ended_at: text(&self.ended_at)?,
-            readings,
+    fn into_work(self) -> Result<Work, String> {
+        let text = |field: &str, v: &str| {
+            NonEmptyString::new(v).map_err(|_err| format!("work.{field} must be non-empty"))
+        };
+        let evidence = match self.evidence {
+            None | Some(serde_json::Value::Null) => None,
+            Some(raw) => {
+                let exact = parse_exact_json(&raw.to_string()).map_err(|e| e.to_string())?;
+                Evidence::from_exact_json_in(&exact, "work-recorded")
+                    .map_err(|e| e.to_string())?
+                    .into_non_empty()
+            }
+        };
+        Ok(Work {
+            id: text("id", &self.id)?,
+            started_at: text("startedAt", &self.started_at)?,
+            ended_at: text("endedAt", &self.ended_at)?,
+            evidence,
         })
     }
 }
@@ -186,12 +192,8 @@ pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
         .work
         .into_iter()
         .map(WireWork::into_work)
-        .collect::<Option<_>>()
-        .ok_or_else(|| {
-            invalid(String::from(
-                "report.work requires non-empty id, startedAt, endedAt and reading names",
-            ))
-        })?;
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid)?;
     Ok(RunnerReport {
         runner_ref: wire.runner_ref,
         state: wire.state,
@@ -202,45 +204,7 @@ pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
 
 #[must_use]
 pub fn format_utc_iso(ms: i64) -> String {
-    let (secs, rem_ms) = (ms.div_euclid(1_000), ms.rem_euclid(1_000));
-    let (days, tod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    let (year, month, day) = civil_from_days(days);
-    let (hour, min, sec) = (
-        tod.div_euclid(3_600),
-        tod.rem_euclid(3_600).div_euclid(60),
-        tod.rem_euclid(60),
-    );
-    if rem_ms == 0 {
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
-    } else {
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{rem_ms:03}Z")
-    }
-}
-
-const fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days.saturating_add(719_468);
-    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
-    let yoe = doe
-        .saturating_sub(doe.div_euclid(1_460))
-        .saturating_add(doe.div_euclid(36_524))
-        .saturating_sub(doe.div_euclid(146_096))
-        .div_euclid(365);
-    let doy = doe.saturating_sub(
-        yoe.saturating_mul(365)
-            .saturating_add(yoe.div_euclid(4))
-            .saturating_sub(yoe.div_euclid(100)),
-    );
-    let mp = doy.saturating_mul(5).saturating_add(2).div_euclid(153);
-    let d = doy
-        .saturating_sub(mp.saturating_mul(153).saturating_add(2).div_euclid(5))
-        .saturating_add(1);
-    let m = if mp < 10 {
-        mp.saturating_add(3)
-    } else {
-        mp.saturating_sub(9)
-    };
-    let y = yoe.saturating_add(era.saturating_mul(400));
-    (if m <= 2 { y.saturating_add(1) } else { y }, m, d)
+    TimestampMs::new(ms).format_iso_utc()
 }
 
 #[cfg(test)]
@@ -262,7 +226,7 @@ mod tests {
             id: text("w-1"),
             started_at: text("2026-11-30T10:00:00Z"),
             ended_at: text("2026-11-30T10:00:05Z"),
-            readings: BTreeMap::new(),
+            evidence: None,
         };
         assert!(!state.apply_poll(&RunnerReport {
             runner_ref: String::from("thread-1"),
@@ -287,6 +251,21 @@ mod tests {
             format_utc_iso(1_767_225_600_250),
             "2026-01-01T00:00:00.250Z"
         );
+        assert_eq!(format_utc_iso(0), "1970-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn parse_runner_report_enforces_canonical_evidence_at() {
+        let make = |at: &str| {
+            format!(
+                r#"{{"ref":"t-1","state":"idle","work":[{{"id":"w-1","startedAt":"2026-11-30T10:00:00.000Z","endedAt":"2026-11-30T10:00:05.000Z","evidence":{{"at":"{at}"}}}}]}}"#
+            )
+        };
+        assert!(parse_runner_report(&make("2026-11-30T10:00:05.000Z")).is_ok());
+        for bad in ["2026-11-30T10:00:05Z", "2026-11-30T10:00:05.00Z"] {
+            let err = parse_runner_report(&make(bad)).unwrap_err().to_string();
+            assert!(err.contains("YYYY-MM-DDTHH:MM:SS.sssZ"), "{bad}: {err}");
+        }
     }
 
     #[test]

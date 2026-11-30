@@ -1,4 +1,5 @@
 const ISO_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{3}))?Z$/;
+const CANONICAL_ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const DAY_MS = 86_400_000;
 
 function daysFromCivil(year: number, month: number, day: number): number {
@@ -53,6 +54,11 @@ export function parseIsoUtc(value: string): number | undefined {
 
 function pad(n: number, width = 2): string {
   return String(n).padStart(width, "0");
+}
+
+/** True iff `value` is the single canonical UTC form (`YYYY-MM-DDTHH:MM:SS.sssZ`) and a real instant. */
+export function isCanonicalIsoUtc(value: string): boolean {
+  return CANONICAL_ISO_UTC_RE.test(value) && parseIsoUtc(value) !== undefined;
 }
 
 export function formatIsoUtc(ms: number): string {

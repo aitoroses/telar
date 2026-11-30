@@ -1,3 +1,4 @@
+use super::evidence::{parse_evidence_field_in, write_evidence};
 use super::{
     Fact, FactId, TrailError, check_allowed_fields, malformed, opt_str, req_data_map, req_str,
 };
@@ -44,7 +45,9 @@ fn parse_action_completed(obj: &Obj) -> Result<Fact, TrailError> {
     const KIND: &str = "action-completed";
     check_allowed_fields(
         obj,
-        &["case_id", "request", "action", "ok", "code", "output"],
+        &[
+            "case_id", "request", "action", "ok", "code", "output", "evidence",
+        ],
         KIND,
     )?;
     let ok = obj
@@ -58,6 +61,7 @@ fn parse_action_completed(obj: &Obj) -> Result<Fact, TrailError> {
         .get("output")
         .cloned()
         .ok_or_else(|| malformed(KIND, "missing field output"))?;
+    let evidence = parse_evidence_field_in(obj, KIND)?;
     Ok(Fact::ActionCompleted {
         case_id: id(obj, "case_id", KIND, CaseId::new)?,
         request: id(obj, "request", KIND, FactId::new)?,
@@ -65,6 +69,7 @@ fn parse_action_completed(obj: &Obj) -> Result<Fact, TrailError> {
         ok,
         code,
         output,
+        evidence,
     })
 }
 
@@ -89,6 +94,7 @@ pub(super) fn write_action_fields(fact: &Fact, map: &mut Obj) {
         ok,
         code,
         output,
+        evidence,
     } = fact
     {
         map.insert("case_id".to_owned(), text(case_id.as_str()));
@@ -99,5 +105,6 @@ pub(super) fn write_action_fields(fact: &Fact, map: &mut Obj) {
             map.insert("code".to_owned(), text(code.as_str()));
         }
         map.insert("output".to_owned(), output.clone());
+        write_evidence(map, evidence.as_ref());
     }
 }

@@ -1,3 +1,4 @@
+import type { Evidence } from "../evidence.js";
 import type { RunnerReport } from "../runner.js";
 import type { Installation, JsonObject, NonEmpty, TelarSpecV1 } from "../spec.js";
 
@@ -402,19 +403,6 @@ export interface RoleAvailabilityInput {
   readonly reason?: string | undefined;
 }
 
-export interface CheckEvidenceInput {
-  readonly refs?:
-    | readonly {
-        readonly kind: string;
-        readonly id?: string | undefined;
-        readonly url?: string | undefined;
-      }[]
-    | undefined;
-  readonly status?: number | undefined;
-  readonly durationMs?: number | undefined;
-  readonly readings?: Readonly<Record<string, number>> | undefined;
-}
-
 interface CheckEventBase {
   readonly kind: "check";
   readonly check: CheckInput;
@@ -424,7 +412,7 @@ interface CheckEventBase {
 
 export type WorldEventInput =
   | (CheckEventBase & { readonly hint?: string | undefined; readonly evidence?: undefined })
-  | (CheckEventBase & { readonly evidence: CheckEvidenceInput; readonly hint?: undefined })
+  | (CheckEventBase & { readonly evidence: Evidence; readonly hint?: undefined })
   | {
       readonly kind: "source";
       readonly source: string;

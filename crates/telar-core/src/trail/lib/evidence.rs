@@ -1,8 +1,41 @@
 use super::{TrailError, check_allowed_fields, malformed, req_str};
 use crate::protocol::{ExactJson, JsonInteger, JsonNumber, NonEmptyString};
+use crate::world::TimestampMs;
 use std::collections::BTreeMap;
 
 const KIND: &str = "check-observed";
+const CANONICAL_AT_FMT: &str = "YYYY-MM-DDTHH:MM:SS.sssZ";
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CanonicalUtc(String);
+
+impl CanonicalUtc {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if TimestampMs::parse_canonical_iso_utc(raw).is_ok() {
+            return Ok(Self(raw.to_owned()));
+        }
+        let fix = TimestampMs::parse_iso_utc(raw).map_or_else(
+            |_| format!("use canonical UTC format {CANONICAL_AT_FMT}"),
+            |ts| {
+                format!(
+                    "use canonical UTC format {CANONICAL_AT_FMT}, e.g. {:?}",
+                    ts.format_iso_utc()
+                )
+            },
+        );
+        Err(format!("evidence.at {raw:?} is not canonical UTC ({fix})"))
+    }
+
+    #[must_use]
+    pub fn from_timestamp(ts: TimestampMs) -> Self {
+        Self(ts.format_iso_utc())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvidenceRef {
@@ -45,17 +78,19 @@ impl EvidenceRef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CheckEvidence {
+pub struct Evidence {
+    pub at: Option<CanonicalUtc>,
     pub refs: Vec<EvidenceRef>,
     pub status: Option<u16>,
     pub duration_ms: Option<JsonInteger>,
     pub readings: Readings,
 }
 
-impl CheckEvidence {
+impl Evidence {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.refs.is_empty()
+        self.at.is_none()
+            && self.refs.is_empty()
             && self.status.is_none()
             && self.duration_ms.is_none()
             && self.readings.is_empty()
@@ -69,6 +104,12 @@ impl CheckEvidence {
     #[must_use]
     pub fn to_exact_json(&self) -> ExactJson {
         let mut map = BTreeMap::new();
+        if let Some(at) = &self.at {
+            map.insert(
+                String::from("at"),
+                ExactJson::String(at.as_str().to_owned()),
+            );
+        }
         if !self.refs.is_empty() {
             let items = self.refs.iter().map(EvidenceRef::to_exact_json).collect();
             map.insert(String::from("refs"), ExactJson::Array(items));
@@ -97,24 +138,37 @@ impl CheckEvidence {
         let obj = raw
             .as_object()
             .ok_or_else(|| malformed(KIND, "evidence must be an object"))?;
-        check_allowed_fields(obj, &["refs", "status", "durationMs", "readings"], KIND)?;
+        check_allowed_fields(
+            obj,
+            &["at", "refs", "status", "durationMs", "readings"],
+            KIND,
+        )?;
+        let at = parse_at(obj)?;
         let refs = parse_refs(obj)?;
         let status = parse_status(obj)?;
         let duration_ms = parse_duration_ms(obj)?;
         let readings = parse_readings(obj, (KIND, "evidence."))?;
         Ok(Self {
+            at,
             refs,
             status,
             duration_ms,
             readings,
         })
     }
+
+    pub fn from_exact_json_in(raw: &ExactJson, kind: &str) -> Result<Self, TrailError> {
+        Self::from_exact_json(raw).map_err(|err| {
+            if let TrailError::MalformedPayload { message, .. } = err {
+                malformed(kind, message)
+            } else {
+                err
+            }
+        })
+    }
 }
 
-pub(super) fn write_evidence(
-    map: &mut BTreeMap<String, ExactJson>,
-    evidence: Option<&CheckEvidence>,
-) {
+pub(super) fn write_evidence(map: &mut BTreeMap<String, ExactJson>, evidence: Option<&Evidence>) {
     if let Some(ev) = evidence
         && !ev.is_empty()
     {
@@ -124,11 +178,33 @@ pub(super) fn write_evidence(
 
 pub(super) fn parse_evidence_field(
     obj: &BTreeMap<String, ExactJson>,
-) -> Result<Option<CheckEvidence>, TrailError> {
+) -> Result<Option<Evidence>, TrailError> {
+    parse_evidence_field_in(obj, KIND)
+}
+
+pub(super) fn parse_evidence_field_in(
+    obj: &BTreeMap<String, ExactJson>,
+    kind: &str,
+) -> Result<Option<Evidence>, TrailError> {
     match obj.get("evidence") {
         None | Some(ExactJson::Null) => Ok(None),
-        Some(raw) => Ok(CheckEvidence::from_exact_json(raw)?.into_non_empty()),
+        Some(raw) => Ok(Evidence::from_exact_json_in(raw, kind)?.into_non_empty()),
     }
+}
+
+fn parse_at(obj: &BTreeMap<String, ExactJson>) -> Result<Option<CanonicalUtc>, TrailError> {
+    let Some(raw) = obj.get("at") else {
+        return Ok(None);
+    };
+    let Some(s) = raw.as_str() else {
+        return Err(malformed(
+            KIND,
+            format!("evidence.at must be a canonical UTC string ({CANONICAL_AT_FMT})"),
+        ));
+    };
+    CanonicalUtc::parse(s)
+        .map(Some)
+        .map_err(|msg| malformed(KIND, msg))
 }
 
 fn parse_refs(obj: &BTreeMap<String, ExactJson>) -> Result<Vec<EvidenceRef>, TrailError> {

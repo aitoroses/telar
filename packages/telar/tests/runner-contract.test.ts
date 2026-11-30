@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { checkRunner } from "../src/contract.js";
 import {
   defineRunner,
+  evidenceProblems,
   fakeRead,
   type RunnerReport,
   type StandardSchema,
@@ -37,7 +38,7 @@ const WORK = [
     id: "w-1",
     startedAt: "2026-11-30T10:00:00Z",
     endedAt: "2026-11-30T10:00:02Z",
-    readings: { usd: 0.05 },
+    evidence: { readings: { usd: 0.05 } },
   },
 ] as const;
 
@@ -150,7 +151,7 @@ describe("checkRunner (telar/contract)", () => {
       id: "w-1",
       startedAt: "",
       endedAt: "2026-11-30T10:00:01Z",
-      readings: { usd: Number.NaN },
+      evidence: { readings: { usd: Number.NaN } },
       extra: true,
     };
     const workMsgs = checkRunner(brokenWith({ ref: "r-1", state: "idle", work: [badWorkItem] }), {
@@ -200,6 +201,28 @@ describe("checkRunner (telar/contract)", () => {
     ).toEqual([]);
     expect(calls[0]?.[0]).toBe("claude");
     expect(calls[1]).toEqual(expect.arrayContaining(["--resume", "sess-42"]));
+    const woke = claudeCodeRunner.wake(
+      {
+        seat: { installation: "acme", seat: "s-000001", role: "worker", binding: { kind: "all" } },
+        prompt: "go",
+        options: { model: "sonnet" },
+      },
+      claudePowers,
+    );
+    expect(woke.work?.[0]?.evidence).toEqual({
+      readings: { usd: 0.12, "tokens.input": 50, "tokens.output": 20 },
+    });
+  });
+
+  it("enforces one canonical ISO-UTC format on Evidence.at", () => {
+    expect(evidenceProblems({ at: "2026-11-30T10:00:00.000Z" })).toEqual([]);
+    for (const [bad, want] of [
+      ["2026-11-30T10:00:00Z", "2026-11-30T10:00:00.000Z"],
+      ["2026-11-30T10:00:00.0Z", "YYYY-MM-DDTHH:MM:SS.sssZ"],
+      ["2026-11-30T10:00:00.000+00:00", "YYYY-MM-DDTHH:MM:SS.sssZ"],
+    ] as const) {
+      expect(evidenceProblems({ at: bad })[0]).toContain(want);
+    }
   });
 
   it("matches the Rust claude-code runner argv and TELAR_SEAT parity baseline through host", () => {

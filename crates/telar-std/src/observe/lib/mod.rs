@@ -1,13 +1,13 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 use telar_core::protocol::{DataMap, ExactJson, parse_exact_json};
-use telar_core::trail::CheckEvidence;
+use telar_core::trail::Evidence;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObserverAnswer {
     pub ok: Option<bool>,
-    pub evidence: Option<CheckEvidence>,
+    pub evidence: Option<Evidence>,
 }
 
 impl ObserverAnswer {
@@ -24,13 +24,13 @@ pub fn parse_observer_answer(reply: &Value) -> Result<ObserverAnswer, String> {
     let exact = parse_exact_json(&reply.to_string()).map_err(|e| e.to_string())?;
     let evidence = exact
         .get("evidence")
-        .map(CheckEvidence::from_exact_json)
+        .map(|raw| Evidence::from_exact_json_in(raw, "check-observed"))
         .transpose()
         .map_err(|e| e.to_string())?;
     match (exact.get("ok"), evidence) {
         (Some(ExactJson::Bool(ok)), evidence) => Ok(ObserverAnswer {
             ok: Some(*ok),
-            evidence: evidence.and_then(CheckEvidence::into_non_empty),
+            evidence: evidence.and_then(Evidence::into_non_empty),
         }),
         (Some(ExactJson::Null), None) => Ok(ObserverAnswer::pending()),
         (Some(ExactJson::Null), Some(_)) => Err(String::from(
@@ -108,6 +108,37 @@ fn resolve_value(
             .map(ExactJson::Array),
         ExactJson::Null | ExactJson::Bool(_) | ExactJson::Number(_) | ExactJson::String(_) => {
             Ok(value.clone())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_observer_answer;
+    use serde_json::json;
+    use telar_core::trail::CanonicalUtc;
+
+    #[test]
+    fn parse_observer_answer_enforces_canonical_evidence_at() {
+        let ok = parse_observer_answer(
+            &json!({"ok": true, "evidence": {"at": "2026-11-30T10:00:00.000Z"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            ok.evidence
+                .as_ref()
+                .and_then(|e| e.at.as_ref())
+                .map(CanonicalUtc::as_str),
+            Some("2026-11-30T10:00:00.000Z")
+        );
+        for bad in [
+            "2026-11-30T10:00:00Z",
+            "2026-11-30T10:00:00.0Z",
+            "2026-11-30T10:00:00+00:00",
+        ] {
+            let err =
+                parse_observer_answer(&json!({"ok": true, "evidence": {"at": bad}})).unwrap_err();
+            assert!(err.contains("YYYY-MM-DDTHH:MM:SS.sssZ"), "{bad}: {err}");
         }
     }
 }

@@ -78,7 +78,6 @@ export {
   type ViewExpect,
   type WorldConfig,
   type WorldEventInput,
-  type CheckEvidenceInput,
   type WorldExpect,
 } from "./scenario/types.js";
 export { stepById, stepIdOf } from "./scenario/validate.js";

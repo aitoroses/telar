@@ -98,7 +98,7 @@ describe("defineRunner", () => {
               id: "w-1",
               startedAt: "2026-11-30T10:00:00Z",
               endedAt: "2026-11-30T10:00:05Z",
-              readings: { usd: 0.12, "tokens.input": 100 },
+              evidence: { readings: { usd: 0.12, "tokens.input": 100 } },
             },
           ],
         };

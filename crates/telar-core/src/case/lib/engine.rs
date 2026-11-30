@@ -33,9 +33,9 @@ use crate::seat::{
     ValidatedSeatKey,
 };
 use crate::trail::{
-    BatchId, CheckEvidence, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation,
-    ExtensionPoint, Fact, InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, Seq,
-    SourceEvent, StepIndex, StoreError, TrailStore, Work,
+    BatchId, CheckMethod, ChildEndOutcome, Entry, Evidence, ExtensionObservation, ExtensionPoint,
+    Fact, InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, Seq, SourceEvent,
+    StepIndex, StoreError, TrailStore, Work,
 };
 use crate::world::{
     CheckEvaluator, Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs,
@@ -801,9 +801,13 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             });
         }
         let action = pending.action().clone();
-        let (ok, code, output) = match outcome {
-            ActionOutcome::Succeeded { output } => (true, None, output),
-            ActionOutcome::Failed { code, output } => (false, Some(code), output),
+        let (ok, code, output, evidence) = match outcome {
+            ActionOutcome::Succeeded { output, evidence } => (true, None, output, evidence),
+            ActionOutcome::Failed {
+                code,
+                output,
+                evidence,
+            } => (false, Some(code), output, evidence),
         };
         let mut staged = self.begin_batch()?;
         let fact = Fact::ActionCompleted {
@@ -813,6 +817,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             ok,
             code,
             output,
+            evidence: evidence.and_then(Evidence::into_non_empty),
         };
         self.stage(&mut staged, "action-completed", fact)?;
         self.commit_batch(staged)
@@ -1136,7 +1141,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         check: &CheckId,
         args: &DataMap,
         outcome: CheckOutcome,
-        evidence: Option<&CheckEvidence>,
+        evidence: Option<&Evidence>,
     ) -> Result<Vec<Entry>, EngineError> {
         self.observe_check_inner((check, args), outcome, (None, evidence))
     }
@@ -1145,7 +1150,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         &mut self,
         (check, args): (&CheckId, &DataMap),
         outcome: CheckOutcome,
-        (hint, evidence): (Option<&str>, Option<&CheckEvidence>),
+        (hint, evidence): (Option<&str>, Option<&Evidence>),
     ) -> Result<Vec<Entry>, EngineError> {
         let seams = (&self.cases, &self.validators);
         let world = (self.reducer.artifacts(), self.reducer.table());
@@ -1379,7 +1384,7 @@ pub(super) struct WorldCheck<'a> {
     pub(super) args: &'a DataMap,
     pub(super) ok: bool,
     pub(super) hint: Option<&'a str>,
-    pub(super) evidence: Option<&'a CheckEvidence>,
+    pub(super) evidence: Option<&'a Evidence>,
 }
 
 fn validate_observed_check(

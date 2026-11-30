@@ -213,7 +213,7 @@ function handleFakeRunner(req) {
     const row = threads.find((t) => t.id === ref);
     if (!row) return { type: "answer", id: req.id, value: { ref, state: "ended" } };
     const work = row.completedTurns > 0
-      ? [{ id: `completedTurns:${row.completedTurns}`, startedAt: "2026-01-01T00:00:00Z", endedAt: "2026-01-01T00:00:01Z", readings: {} }]
+      ? [{ id: `completedTurns:${row.completedTurns}`, startedAt: "2026-01-01T00:00:00.000Z", endedAt: "2026-01-01T00:00:01.000Z" }]
       : [];
     return { type: "answer", id: req.id, value: { ref: row.id, state: row.status === "idle" ? "idle" : "working", work } };
   }
