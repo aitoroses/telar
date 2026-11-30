@@ -90,4 +90,4 @@ expect(
 ).toEqual([]);
 ```
 
-It checks the id, that bad params are refused at their path, each answer, that "not yet" carries no evidence, that evidence is well formed, and that the same input and powers give the same answer. std's `command` passes the same suite ([packages/telar/tests/observe-command.test.ts](../../packages/telar/tests/observe-command.test.ts)).
+It checks the id, that bad params are refused at their path, each answer, that "not yet" carries no evidence, that evidence is well formed, that the same input and powers give the same answer, and that ungranted powers throw `GRANT_REFUSED`. All three std observers pass the same suite ([packages/telar/tests/observe-command.test.ts](../../packages/telar/tests/observe-command.test.ts) and [packages/telar/tests/observe-http.test.ts](../../packages/telar/tests/observe-http.test.ts)). For HTTP observers, declare `capabilities: ["network"]` and grant each origin (and any `secrets` for `bearerSecret`) under `roster.grants["telar.std"].network` (or your own namespace).

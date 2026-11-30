@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "declaration": true,
+    "isolatedDeclarations": true,
+    "noEmit": false,
+    "rootDir": "node",
+    "outDir": "dist/node"
+  },
+  "include": ["node/**/*.ts"]
+}

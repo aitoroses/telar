@@ -52,7 +52,7 @@ fn run_adopt(cli_env: &CliEnv, err: &mut impl Write) -> Result<String, Refusal> 
     let home = InstallationHome::resolve(&name, cli_env)
         .map_err(|msg| cli_refusal("HOME_ERROR", msg, "check XDG directories and configuration"))?;
     let data = home
-        .data_files()
+        .share_files()
         .map_err(|msg| cli_refusal("HOME_ERROR", msg, "check installation home permissions"))?;
     if !data
         .exists("trail.sqlite")

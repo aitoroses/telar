@@ -6,15 +6,26 @@ Queries read an installation's trail (`telar.trail/1`) without mutating it ([ADR
 telar show <query> [<arg>...]
 ```
 
-Every query prints `{"query":"<name>","rows":[...]}` on stdout. Queries are refused when `TELAR_SEAT` is set (`QUERY_NEEDS_HOST`), because a query reads the whole trail rather than one seat's view.
+Every query prints `{"query":"<name>","rows":[...]}` on stdout. Without `TELAR_SEAT`, a query reads the whole trail as the host. With `TELAR_SEAT` set, it reads only that seat's view ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2, D4):
 
-## Built-in std queries
+- The SQL runs on an in-memory copy of the trail; the home trail is not attached. The copy holds every `spec_artifacts` row and the facts of the cases in the seat's view, except a `child-ended` fact whose child is out of view and the message facts of messages not delivered or withheld to this seat (the messages `telar show` gives it). It also holds the case-less `seat-bound` and `seat-closed` facts of the seat and of the seats eligible for a case in its view.
+- The read-model tables hold only the cases in the view, and `facts` only their facts, so the std `cases` and `case-story` queries do too. A case out of view reads the same as a case that does not exist.
+- The installation module is loaded from the configuration directory the home records, so a seat can run a query from its own directory.
 
-Every installation gets two built-in std queries automatically, without declaring them in `defineInstallation({ queries })`. Both open the installation's trail read-only and replay it through the engine. Their row schemas (`CasesRow` and `CaseStoryRow`) are exported from `telar/spec` as Standard Schema v1 validators alongside `defineQuery`.
+## Std queries
+
+`telar/std` exports queries that an installation lists in `defineInstallation({ queries })`, like any query it declares. Telar runs only the queries an installation lists, and std queries get nothing a declared query does not. `telar/std` also exports their row schemas, `CasesRow` and `CaseStoryRow`, as Standard Schema v1 validators.
+
+```ts
+import { defineInstallation } from "telar/spec";
+import { caseStory, cases, judgmentAccuracy } from "telar/std";
+
+export const acme = defineInstallation({ name: "acme", queries: [cases, caseStory, judgmentAccuracy] /* , ... */ });
+```
 
 ### `cases`
 
-`telar show cases` lists every case on the trail in case-id order.
+`telar show cases` lists every case on the trail in case-id order. It reads the `cases`, `debts` and `clock` tables of [the read model](#the-read-model).
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -27,9 +38,9 @@ Every installation gets two built-in std queries automatically, without declarin
 | `timeInStateMs` | `integer` | Milliseconds in `state` (until now if open, or until close/cancel if ended) |
 | `waitingOn` | `string[]` | Sorted distinct roles the case currently waits on |
 
-### `case-story <case-id>`
+### `case-story <case>`
 
-`telar show case-story <case-id>` lists every fact recorded for one case (`facts.case_id = <case-id>`) in append order, or an empty `rows` array when the case has no facts.
+`telar show case-story <case>` lists every fact recorded for one case (`facts.case_id = :case`) in append order, or an empty `rows` array when the case has no facts. It reads only `facts`, so it does not replay the trail. An argument that is not a case identifier (`c-` and at least six digits) is refused with `INVALID_QUERY_ARGS`.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -41,17 +52,15 @@ Every installation gets two built-in std queries automatically, without declarin
 | `what` | `string` | Summary of what the fact recorded |
 | `why` | `string` | Trigger, step, origin, reason, or provenance method |
 
-## Optional std queries
+### `judgment-accuracy`
 
-`telar/std` exports protocol-specific queries that an installation opts into via `defineInstallation({ queries })`:
-
-- `judgmentAccuracy` (`name: "judgment-accuracy"`): per question, version, and rung, counts labelled, confirmed, and unlabelled confident answers and computes accuracy.
+`judgmentAccuracy` (`name: "judgment-accuracy"`) counts, per question, version and rung, the labelled, confirmed and unlabelled confident answers, and computes accuracy.
 
 ## Declaring installation queries
 
 Declare custom queries with `defineQuery({ name, args, sql, row })` from `telar/spec` and list them in `defineInstallation({ queries })`:
 
-- `name`: matches `^[a-z][a-z0-9-]*$`, unique, and must not reuse reserved built-in names (`cases`, `case-story`).
+- `name`: matches `^[a-z][a-z0-9-]*$` and is unique within the installation.
 - `args` (optional): one entry per argument, in the order the CLI takes them. Each name matches `^[a-z][a-zA-Z0-9]*$`. Each entry is `{ schema, description? }`: `schema` is a Standard Schema v1 that decodes the string a caller gives into a string, a finite number or `null`, and `description` is shown when a call is refused.
 - `sql`: single read-only `SELECT` statement over [Trail](trail.md) (`PRAGMA query_only = ON`). It names each argument as `:<name>`. Telar refuses the query (`INVALID_QUERY`) when the SQL names a parameter that is not a declared argument, or a declared argument that the SQL never names.
 - `row`: Standard Schema v1 decoding each row synchronously (pass an Effect schema through `Schema.toStandardSchemaV1`).
@@ -81,7 +90,7 @@ In TypeScript, `bindQuery(query, { kind: "case-opened" })` decodes the arguments
 
 ## The contract
 
-`checkQuery(query, fixture)` from `telar/contract` returns the violations of the query contract, empty when it holds. std runs it on `judgmentAccuracy`. Run it in your installation's tests against each query you declare. `select` runs one statement on a trail you build, so the suite needs no runtime of its own. Back it with `node:sqlite`, which refuses a named parameter the SQL does not name.
+`checkQuery(query, fixture)` from `telar/contract` returns the violations of the query contract, empty when it holds. std runs it on `cases`, `caseStory` and `judgmentAccuracy`. Run it in your installation's tests against each query you declare. `select` runs one statement on a trail you build, so the suite needs no runtime of its own. Back it with `node:sqlite`, which refuses a named parameter the SQL does not name.
 
 ```ts
 import { DatabaseSync } from "node:sqlite";
@@ -106,7 +115,7 @@ expect(checkQuery(factsOf, {
 
 ## The read model
 
-A query reads the engine's read model as three read-only tables beside the trail's `facts` and `spec_artifacts`. They are not stored facts: telar fills them from a replay of the trail when the query's SQL names one of them, so a query that does not name them pays nothing for them. They hold every case of the installation, which is safe only because a query runs as the host (`QUERY_NEEDS_HOST`). A query run for a seat or an extension must build them through that principal's view, so a case out of view stays absent ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2). `cases` and `debts` mirror the `case` and `debt` shapes of `telar.show/1` ([schema](../design/telar.show.v1.schema.json)).
+A query reads the engine's read model as three read-only tables beside the trail's `facts` and `spec_artifacts`. They are not stored facts: telar fills them from a replay of the trail when the query's SQL names one of them, so a query that does not name them pays nothing for them. telar fills them through the reader's `ReadScope`: every case for the host, and only the cases in the seat's view under `TELAR_SEAT`, so a case out of view stays absent ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2). `cases` and `debts` mirror the `case` and `debt` shapes of `telar.show/1` ([schema](../design/telar.show.v1.schema.json)).
 
 | Table | Column | Meaning |
 | --- | --- | --- |
@@ -136,10 +145,8 @@ GROUP BY c.id
 
 | Code | When |
 | --- | --- |
-| `QUERY_NEEDS_HOST` | `TELAR_SEAT` is set |
 | `NO_TRAIL` | `trail.sqlite` does not exist yet |
-| `UNKNOWN_QUERY` | Query is neither built-in nor declared by the installation. `fix` lists the declared queries with their arguments |
+| `UNKNOWN_QUERY` | The installation does not list the query. `fix` lists the queries it lists, with their arguments |
 | `INVALID_QUERY_ARGS` | Wrong number of arguments, or an argument its schema refuses. `fix` gives the query's call shape |
 | `INVALID_QUERY` | The SQL's `:<name>` parameters differ from the declared arguments |
-| `INVALID_CASE` | Argument to `case-story` is not a valid case identifier |
 | `QUERY_FAILED` | SQL error, write attempt, replay error, or row decode error |

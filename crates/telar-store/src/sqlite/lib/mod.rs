@@ -1,3 +1,8 @@
+mod view;
+
+pub use self::view::ViewFilter;
+use self::view::copy_view;
+
 use core::fmt;
 use core::str;
 use rusqlite::types::{Type, Value as SqlValue, ValueRef};
@@ -104,6 +109,10 @@ impl SqliteTrailStore {
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let db = GrantedSqlite::open_in_memory().map_err(|err| map_files_err(&err))?;
         Self::open_granted(db)
+    }
+
+    pub fn view(&self, filter: &ViewFilter<'_>) -> Result<Self, StoreError> {
+        copy_view(self, filter)
     }
 
     pub fn open_granted(db: GrantedSqlite) -> Result<Self, StoreError> {
