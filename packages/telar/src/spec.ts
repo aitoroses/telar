@@ -206,3 +206,13 @@ export {
   type RecordInput,
   type SeatRef,
 } from "./values.js";
+export {
+  decodeSendHookArgs,
+  decodeSendVerdict,
+  type SendHookArgs,
+  type SendHookCase,
+  type SendHookSeat,
+  type SendHookSubject,
+  type SendOrigin,
+  type SendVerdict,
+} from "./send-hook.js";
