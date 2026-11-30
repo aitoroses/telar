@@ -9,8 +9,8 @@ pub use self::nudge::{
     decide_pass, short_digest,
 };
 pub use self::process::{
-    ARTIFACTS_ROOT, GrantedProcess, GrantedRequest, ProcessExecutor, ProcessFailure,
-    ProcessRequest, ProcessRun, WorldProcess, WorldRoots, grant_refused,
+    ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, GrantedProcess, GrantedRequest, ProcessExecutor,
+    ProcessFailure, ProcessRequest, ProcessRun, WorldProcess, WorldRoots, grant_refused,
 };
 pub use self::runner::{
     RunnerReport, RunnerState, SeatRef, SeatRunnerState, format_utc_iso, parse_runner_report,

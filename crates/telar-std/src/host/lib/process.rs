@@ -54,11 +54,12 @@ pub trait WorldProcess: Send + Sync {
 }
 
 pub const ARTIFACTS_ROOT: &str = "artifacts";
+pub const GRANTED_ROOTS_DIR: &str = "roots";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorldRoots {
     pub config: PathBuf,
-    pub state: PathBuf,
+    pub granted: PathBuf,
     pub artifacts: PathBuf,
 }
 
@@ -101,7 +102,7 @@ impl<E: ProcessExecutor> GrantedProcess<E> {
         ]);
         let files = self.roster.grants_for(grantee).map(|g| g.roots.as_slice());
         for decl in files.unwrap_or_default() {
-            roots.insert(decl.root.clone(), self.roots.state.join(&decl.root));
+            roots.insert(decl.root.clone(), self.roots.granted.join(&decl.root));
         }
         roots
     }

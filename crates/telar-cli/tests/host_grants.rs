@@ -174,9 +174,9 @@ mod tests {
         let at = |p: PathBuf| p.to_string_lossy().into_owned();
         let sources = [
             where_at("relative", "sub"),
-            where_at("granted", &at(state.join("workspaces/s-1"))),
-            where_at("ungranted", &at(state.join("secrets"))),
-            where_at("escape", &at(state.join("workspaces/../secrets"))),
+            where_at("granted", &at(state.join("roots/workspaces/s-1"))),
+            where_at("ungranted", &at(state.join("roots/secrets"))),
+            where_at("escape", &at(state.join("roots/workspaces/../secrets"))),
             where_at("dotdot", "sub/../.."),
             where_at("share", &at(share)),
             String::from(r#"art: { source: "acme/source/art/1", opens: { protocol: "work" } }"#),
@@ -186,7 +186,7 @@ mod tests {
             CONFIG.replace("__SOURCES__", &format!("{{ {} }}", sources.join(", "))),
         )
         .unwrap();
-        fs::create_dir_all(state.join("workspaces/s-1")).unwrap();
+        fs::create_dir_all(state.join("roots/workspaces/s-1")).unwrap();
         let stderr = w.host_once();
         for refused in ["ungranted", "escape", "dotdot", "share", "art"] {
             assert!(
@@ -198,7 +198,7 @@ mod tests {
         let stories = w.show_story("c-000001") + &w.show_story("c-000002");
         assert!(stories.contains("/team/sub"), "{stories}");
         assert!(
-            stories.contains("/state/telar/acme/workspaces/s-1"),
+            stories.contains("/state/telar/acme/roots/workspaces/s-1"),
             "{stories}"
         );
     }
@@ -210,7 +210,7 @@ mod tests {
         let stderr = w.host_once();
         let story = w.show_story("c-000001");
         let config = w.dir.to_string_lossy().into_owned();
-        let workspaces = w.xdg[2].join("telar/acme/workspaces");
+        let workspaces = w.xdg[2].join("telar/acme/roots/workspaces");
         assert!(story.contains(&config), "{story}\n{stderr}");
         assert!(
             story.contains(&*workspaces.to_string_lossy()),
@@ -237,5 +237,34 @@ mod tests {
                 + &String::from_utf8_lossy(&out.get_output().stdout);
             assert!(text.contains("roots[0].root"), "{root}: {text}");
         }
+    }
+
+    #[test]
+    fn a_root_named_like_host_state_lives_under_roots() {
+        let grants = r#"{ acme: { process: [{ executable: "/bin/pwd", args: [] }], roots: [{ root: "told" }] } }"#;
+        let w = World::new("grants-told", grants, "{}");
+        let state_dir = w.xdg[2].join("telar/acme");
+        let at = |p: PathBuf| p.to_string_lossy().into_owned();
+        let sources = [
+            String::from(r#"mine: { source: "acme/source/roots/1", opens: { protocol: "work" } }"#),
+            where_at("host", &at(state_dir.join("told"))),
+        ];
+        fs::write(
+            w.dir.join("telar.config.ts"),
+            CONFIG.replace("__SOURCES__", &format!("{{ {} }}", sources.join(", "))),
+        )
+        .unwrap();
+        let stderr = w.host_once();
+        assert!(
+            line(&stderr, "host").contains("CWD_OUTSIDE_ROOTS"),
+            "{stderr}"
+        );
+        let story = w.show_story("c-000001");
+        let told = state_dir.join("roots/told");
+        assert!(
+            story.contains(&*told.to_string_lossy()),
+            "{story}\n{stderr}"
+        );
+        assert!(told.is_dir());
     }
 }

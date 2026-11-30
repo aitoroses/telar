@@ -27,9 +27,9 @@ interface RunnerReport {
 Runners, sources and observers get the same `WorldPowers`. Each call is granted under `roster.grants[<namespace>]` of the piece the host is calling ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) §7).
 
 - `powers.process(req)` runs a granted executable. A relative `cwd` is relative to the configuration's directory. An absolute `cwd` must be inside one of `powers.roots`. Anything else is `CWD_OUTSIDE_ROOTS`.
-- `powers.roots` maps `config` to the configuration's directory, `artifacts` to the installation's artifacts directory, and each root granted in `roster.grants[<namespace>].roots` (for example `{ root: "workspaces" }`) to its absolute path, `$XDG_STATE_HOME/telar/<installation>/<root>`. The host creates these directories. A piece passes `powers.roots.workspaces + "/s-1"` as an argument or as `cwd`. Outside a piece's call, `powers.roots` is `{}`.
+- `powers.roots` maps `config` to the configuration's directory, `artifacts` to the installation's artifacts directory, and each root granted in `roster.grants[<namespace>].roots` (for example `{ root: "workspaces" }`) to its absolute path, `$XDG_STATE_HOME/telar/<installation>/roots/<root>`. Granted roots live under `roots/`, apart from the host's own state (`told/`, `seats/`, `check-errors.json`), so no root can reach it. The host creates these directories. A piece passes `powers.roots.workspaces + "/s-1"` as an argument or as `cwd`. Outside a piece's call, `powers.roots` is `{}`.
 - `powers.roots.artifacts` is listed for every piece: `$XDG_DATA_HOME/telar/<installation>/artifacts`, under `share/`, not `state/`, for durable deliverables. telar never reads or deletes it. It is a path only, and listing it grants nothing: a runner passes it to its agent as data, and a process `cwd` inside it is `CWD_OUTSIDE_ROOTS`.
-- In a scenario, the roots are fixed: `config` is `/scenario/config`, a granted root is `/scenario/state/<root>`, and `artifacts` is `/scenario/share/artifacts`.
+- In a scenario, the roots are fixed: `config` is `/scenario/config`, a granted root is `/scenario/state/roots/<root>`, and `artifacts` is `/scenario/share/artifacts`.
 
 ## When the host calls `wake`, `poll`, and `end`
 

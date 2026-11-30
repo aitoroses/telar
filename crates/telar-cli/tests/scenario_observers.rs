@@ -19,7 +19,7 @@ const flag = defineObserver({ id: "acme/observe/flag/1", params,
   observe: ({ check, params: p }, powers) => {
     const root = powers.roots["work"] ?? "";
     const out = powers.process({ executable: p.executable, args: [], cwd: `${root}/s-1` });
-    const state = root === "/scenario/state/work" ? out.stdout.trim() : "wrong root";
+    const state = root === "/scenario/state/roots/work" ? out.stdout.trim() : "wrong root";
     return state === "pending" ? { ok: null } : { ok: state === "on", evidence: { refs: [{ kind: "flag", id: check }] } };
   } });
 const data = fields({ repo: t.string({ nonEmpty: true }) });

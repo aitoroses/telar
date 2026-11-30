@@ -17,8 +17,9 @@ use telar_powers::clock::ClockPower;
 use telar_powers::process::{CallDeadline, CommandRequest, ProcessError, ProcessPower};
 use telar_scenario::plugin::{DeclaredPlugin, PluginTransport, StdioFrame};
 use telar_std::host::{
-    ARTIFACTS_ROOT, GrantedProcess, GrantedRequest, ProcessExecutor, ProcessFailure, ProcessRun,
-    RunnerReport, WorldProcess, WorldRoots, format_utc_iso, grant_refused, parse_runner_report,
+    ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, GrantedProcess, GrantedRequest, ProcessExecutor,
+    ProcessFailure, ProcessRun, RunnerReport, WorldProcess, WorldRoots, format_utc_iso,
+    grant_refused, parse_runner_report,
 };
 
 pub(super) struct RunnerRegistry<'a> {
@@ -321,10 +322,10 @@ impl ProcessExecutor for HostProcess {
     }
 }
 
-fn create_granted_roots(config: &HostConfig, state_dir: &Path) -> Result<(), String> {
+fn create_granted_roots(config: &HostConfig, granted: &Path) -> Result<(), String> {
     for grants in config.spec.roster().grants.values() {
         for decl in &grants.roots {
-            files_for_dir(&state_dir.join(&decl.root))
+            files_for_dir(&granted.join(&decl.root))
                 .and_then(|root| root.ensure_root().map_err(|e| e.to_string()))
                 .map_err(|e| {
                     format!(
@@ -352,10 +353,11 @@ impl InstallationWorld {
                 "RUNNER_ERROR: no installation module found to fill runner points",
             ));
         };
-        create_granted_roots(config, &home.state_dir)?;
+        let granted = home.state_dir.join(GRANTED_ROOTS_DIR);
+        create_granted_roots(config, &granted)?;
         let roots = WorldRoots {
             config: config.checkout_dir.clone(),
-            state: home.state_dir.clone(),
+            granted,
             artifacts: home.data_dir.join(ARTIFACTS_ROOT),
         };
         let bridge = Arc::new(GrantedProcess::new(
