@@ -10,7 +10,7 @@ cleanup() {
     if [ -p "$go" ]; then printf 'go\n' 1<>"$go"; fi
   done
   {
-    kill ${holders[@]+"${holders[@]}"} || true
+    kill $(cat "$work"/pid.* 2>/dev/null) ${holders[@]+"${holders[@]}"} || true
     wait ${holders[@]+"${holders[@]}"} || true
   } 2>/dev/null
   rm -rf "$work"
@@ -39,7 +39,9 @@ exec 3<>"$work/held"
 hold() {
   {
     "${locked[@]}" bash -c 'exec 4<>"$2" && printf "held %s\n" "$PPID" >"$1" && read -r _ <&4' \
-      _ "$work/held" "$work/go.$1" 2>"$work/err.$1" || true
+      _ "$work/held" "$work/go.$1" 2>"$work/err.$1" &
+    printf '%s\n' "$!" >"$work/pid.$1"
+    wait "$!" || true
     printf 'exited\n' >"$work/held"
   } >/dev/null 2>&1 &
   holders+=("$!")
