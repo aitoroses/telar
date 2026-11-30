@@ -955,6 +955,7 @@
           "additionalProperties": { "$ref": "#/$defs/viewPolicyDecl" }
         },
         "brief": { "$ref": "#/$defs/briefPieces" },
+        "guide": { "$ref": "#/$defs/guideText" },
         "roleBriefs": {
           "type": "object",
           "description": "Per-role brief piece overrides keyed by declared RoleName.",

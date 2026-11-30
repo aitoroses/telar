@@ -69,6 +69,7 @@ mod tests {
             "work": {
                 "states": ["open", "done"], "start": "open", "final": ["done"],
                 "data": "work-data", "children": [],
+                "guide": format!("{v}-proto for {{{{item}}}}"),
                 "roleBriefs": {"lead": ["you", "owes"]},
                 "bounds": {"retry": {"max": 1, "onLimit": "lead",
                     "guide": format!("{v}-bound for {{{{item}}}}")}},
@@ -143,7 +144,7 @@ mod tests {
 
     #[test]
     fn p5_refuses_unknown_guide_holes_with_code_and_path() {
-        let cases: [(&str, SpecMut); 9] = [
+        let cases: [(&str, SpecMut); 10] = [
             ("roles.worker.guide", |s| {
                 s["roles"]["worker"]["guide"] = json!("bad {{item}}");
             }),
@@ -158,6 +159,9 @@ mod tests {
             }),
             ("schemas.done-ans.guide", |s| {
                 s["schemas"]["done-ans"]["guide"] = json!("bad {{nope}}");
+            }),
+            ("protocols.work.guide", |s| {
+                s["protocols"]["work"]["guide"] = json!("bad {{nope}}");
             }),
             ("protocols.work.bounds.retry.guide", |s| {
                 s["protocols"]["work"]["bounds"]["retry"]["guide"] = json!("bad {{nope}}");
@@ -265,6 +269,7 @@ mod tests {
             Some("v1-role")
         );
         let gcase = &before.guide.as_ref().unwrap().cases[1];
+        assert_eq!(gcase.protocol_guide.as_deref(), Some("v1-proto for alpha"));
         assert_eq!(gcase.steps[0].guide, "v1-step for alpha");
         assert_eq!(gcase.conditions[0].guide, "v1-check on main for alpha");
         assert!(!gcase.conditions[0].met);

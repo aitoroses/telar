@@ -1,4 +1,4 @@
-import type { Guide } from "./guide.js";
+import { resolveGuide, type Guide, type GuideInput } from "./guide.js";
 import type {
   AnyContract,
   AnyStructContract,
@@ -7,8 +7,9 @@ import type {
   Infer,
   OptionalType,
   StructContract,
+  StructFieldsOfContract,
 } from "./schema.js";
-import type { JsonValue, MessageFieldName, NonEmpty, Rec, ViewKind } from "./types.js";
+import type { BriefPiece, JsonValue, MessageFieldName, NonEmpty, Rec, ViewKind } from "./types.js";
 import type { ArgInput, FieldRef, LiteralRef } from "./values.js";
 
 export type SeatLabelsDef = Readonly<Record<string, NonEmpty<string>>>;
@@ -20,6 +21,8 @@ export interface Role<Name extends string = string, Labels extends SeatLabelsDef
   readonly view: ViewKind;
   readonly includePredecessor?: boolean;
   readonly seatLabels?: Labels;
+  readonly guide?: string;
+  readonly brief?: readonly BriefPiece[];
 }
 
 export type AnyRole = Role;
@@ -29,6 +32,12 @@ export interface RoleViewOverride {
   readonly role: AnyRole;
   readonly view: ViewKind;
   readonly includePredecessor?: boolean;
+}
+
+export interface RoleBriefOverride {
+  readonly kind: "role-brief";
+  readonly role: AnyRole;
+  readonly pieces: readonly BriefPiece[];
 }
 
 export interface DelegationInput {
@@ -43,6 +52,7 @@ export interface AuthClass<Name extends string = string> {
   readonly delegatedWhenAway?: readonly DelegationInput[];
   readonly requires: readonly AnyCheck[];
   readonly admitsImpossible: boolean;
+  readonly guide?: string;
 }
 
 export type AnyAuthClass = AuthClass;
@@ -62,6 +72,7 @@ export interface CheckNeedNode {
   readonly kind: "check-need";
   readonly check: AnyCheck;
   readonly args: Rec<unknown>;
+  readonly guide?: string;
 }
 
 export interface Check<
@@ -72,7 +83,16 @@ export interface Check<
   readonly id: Id;
   readonly input: In;
   readonly evaluator?: string;
-  (args: ArgsForContract<In>): CheckNeedNode;
+  readonly guide?: string;
+  (
+    args: ArgsForContract<In>,
+    opts?: {
+      readonly guide?:
+        | GuideInput
+        | ((input: FieldHandlesOf<StructFieldsOfContract<In>>) => Guide)
+        | undefined;
+    },
+  ): CheckNeedNode;
 }
 
 export type AnyCheck = Check;
@@ -96,6 +116,7 @@ export interface Action<
   readonly revert?: AnyAction;
   readonly release?: AnyAction;
   readonly reversible?: boolean;
+  readonly guide?: string;
   (args: ArgsForContract<In>): CallActionEffectNode;
 }
 
@@ -154,6 +175,7 @@ export interface BoundSpecInput {
   readonly max: number;
   readonly byField?: BoundByFieldInput | undefined;
   readonly onLimit: AnyRole;
+  readonly guide?: GuideInput | undefined;
 }
 
 export interface InlineBound {
@@ -176,6 +198,8 @@ export function role<const Name extends string, const Labels extends SeatLabelsD
     readonly view: ViewKind;
     readonly includePredecessor?: boolean | undefined;
     readonly seatLabels?: Labels | undefined;
+    readonly guide?: GuideInput | undefined;
+    readonly brief?: readonly BriefPiece[] | undefined;
   },
 ): Role<Name, Labels> {
   return Object.freeze({
@@ -184,6 +208,8 @@ export function role<const Name extends string, const Labels extends SeatLabelsD
     view: def.view,
     ...(def.includePredecessor !== undefined ? { includePredecessor: def.includePredecessor } : {}),
     ...(def.seatLabels !== undefined ? { seatLabels: def.seatLabels } : {}),
+    ...(def.guide !== undefined ? { guide: resolveGuide(def.guide) } : {}),
+    ...(def.brief !== undefined ? { brief: Object.freeze([...def.brief]) } : {}),
   });
 }
 
@@ -202,6 +228,14 @@ export function roleView(
   });
 }
 
+export function roleBrief(target: AnyRole, pieces: readonly BriefPiece[]): RoleBriefOverride {
+  return Object.freeze({
+    kind: "role-brief",
+    role: target,
+    pieces: Object.freeze([...pieces]),
+  });
+}
+
 function freezeNonEmpty<T>(items: NonEmpty<T>): NonEmpty<T> {
   const [first, ...rest] = items;
   return Object.freeze([first, ...rest]);
@@ -214,6 +248,7 @@ export function defineClass<const Name extends string>(
     readonly delegatedWhenAway?: readonly DelegationInput[] | undefined;
     readonly requires?: readonly AnyCheck[] | undefined;
     readonly admitsImpossible?: boolean | undefined;
+    readonly guide?: GuideInput | undefined;
   },
 ): AuthClass<Name> {
   return Object.freeze({
@@ -225,21 +260,49 @@ export function defineClass<const Name extends string>(
       : {}),
     requires: Object.freeze([...(def.requires ?? [])]),
     admitsImpossible: def.admitsImpossible ?? false,
+    ...(def.guide !== undefined ? { guide: resolveGuide(def.guide) } : {}),
   });
 }
 
-export function check<const Id extends string, In extends AnyStructContract>(
+export function check<const Id extends string, InName extends string, F extends FieldSchemaMap>(
   id: Id,
-  def: { readonly input: In; readonly evaluator?: string | undefined },
-): Check<Id, In> {
-  const fn = (args: ArgsForContract<In>): CheckNeedNode =>
-    Object.freeze({ kind: "check-need", check: callable, args });
-  const callable: Check<Id, In> = Object.freeze(
+  def: {
+    readonly input: StructContract<InName, F>;
+    readonly evaluator?: string | undefined;
+    readonly guide?: GuideInput | ((input: FieldHandlesOf<F>) => Guide) | undefined;
+  },
+): Check<Id, StructContract<InName, F>> {
+  const resolveCheckGuide = (
+    raw: GuideInput | ((input: FieldHandlesOf<F>) => Guide) | undefined,
+  ): string | undefined => {
+    if (raw === undefined) return undefined;
+    if (typeof raw === "function") {
+      return raw(def.input.fields).template;
+    }
+    return resolveGuide(raw);
+  };
+  const fn = (
+    args: ArgsForContract<StructContract<InName, F>>,
+    opts?: {
+      readonly guide?: GuideInput | ((input: FieldHandlesOf<F>) => Guide) | undefined;
+    },
+  ): CheckNeedNode => {
+    const g = resolveCheckGuide(opts?.guide);
+    return Object.freeze({
+      kind: "check-need",
+      check: callable,
+      args,
+      ...(g !== undefined ? { guide: g } : {}),
+    });
+  };
+  const declGuide = resolveCheckGuide(def.guide);
+  const callable: Check<Id, StructContract<InName, F>> = Object.freeze(
     Object.assign(fn, {
       kind: "check" as const,
       id,
       input: def.input,
       ...(def.evaluator !== undefined ? { evaluator: def.evaluator } : {}),
+      ...(declGuide !== undefined ? { guide: declGuide } : {}),
     }),
   );
   return callable;
@@ -247,22 +310,30 @@ export function check<const Id extends string, In extends AnyStructContract>(
 
 export function action<
   const Id extends string,
-  In extends AnyStructContract,
+  InName extends string,
+  F extends FieldSchemaMap,
   Out extends AnyContract,
 >(
   id: Id,
   def: {
-    readonly input: In;
+    readonly input: StructContract<InName, F>;
     readonly output: Out;
     readonly class?: AnyAuthClass | undefined;
     readonly revert?: AnyAction | undefined;
     readonly release?: AnyAction | undefined;
     readonly reversible?: boolean | undefined;
+    readonly guide?: GuideInput | ((input: FieldHandlesOf<F>) => Guide) | undefined;
   },
-): Action<Id, In, Out> {
-  const fn = (args: ArgsForContract<In>): CallActionEffectNode =>
+): Action<Id, StructContract<InName, F>, Out> {
+  const declGuide =
+    def.guide === undefined
+      ? undefined
+      : typeof def.guide === "function"
+        ? def.guide(def.input.fields).template
+        : resolveGuide(def.guide);
+  const fn = (args: ArgsForContract<StructContract<InName, F>>): CallActionEffectNode =>
     Object.freeze({ kind: "call-action-effect", action: callable, args });
-  const callable: Action<Id, In, Out> = Object.freeze(
+  const callable: Action<Id, StructContract<InName, F>, Out> = Object.freeze(
     Object.assign(fn, {
       kind: "action" as const,
       id,
@@ -272,6 +343,7 @@ export function action<
       ...(def.revert !== undefined ? { revert: def.revert } : {}),
       ...(def.release !== undefined ? { release: def.release } : {}),
       ...(def.reversible !== undefined ? { reversible: def.reversible } : {}),
+      ...(declGuide !== undefined ? { guide: declGuide } : {}),
     }),
   );
   return callable;

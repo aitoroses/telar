@@ -821,6 +821,7 @@ pub struct ProtocolSpec {
     pub role_views: BTreeMap<RoleName, ViewPolicy>,
     pub brief: Option<Vec<BriefPiece>>,
     pub role_briefs: BTreeMap<RoleName, Vec<BriefPiece>>,
+    pub guide: Option<GuideTemplate>,
     pub children: Vec<ProtocolName>,
     pub bounds: BTreeMap<BoundName, BoundSpec>,
     pub steps: Vec<StepSpec>,

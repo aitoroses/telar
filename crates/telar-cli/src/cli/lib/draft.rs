@@ -653,8 +653,12 @@ fn run_seat_answer<O: Write, E: Write>(
             writeln!(streams.out, "{out}")?;
             Ok(ExitCode::SUCCESS)
         }
-        Ok(Err(problems)) => {
-            writeln!(streams.out, "{}", format_field_problems_json(&problems))?;
+        Ok(Err((problems, guide))) => {
+            writeln!(
+                streams.out,
+                "{}",
+                format_field_problems_json(&problems, guide.as_deref())
+            )?;
             Ok(ExitCode::from(1))
         }
         Err(msg) => fail_err(streams.err, &msg),
@@ -687,7 +691,7 @@ fn execute_seat_answer(
     args: &SeatAnswerArgs,
     raw_seat: &str,
     opened: &mut OpenedTrail,
-) -> Result<Result<String, FieldProblems>, String> {
+) -> Result<Result<String, ShapeRefusal>, String> {
     let seat_id = SeatId::new(raw_seat).map_err(|e| format!("INVALID_SEAT: {e}"))?;
     let (case_id, debt) = resolve_seat_answer_target(&opened.engine, &seat_id, &args.target)?;
     if args.mode == SeatAnswerMode::PrintDraft {
@@ -704,7 +708,9 @@ fn execute_seat_answer(
             .admit_answer(&case_id, &seat_id, debt.subject().clone(), &payload)
         {
             Ok(a) => a,
-            Err(EngineError::InvalidAnswerShape { problems }) => return Ok(Err(problems)),
+            Err(EngineError::InvalidAnswerShape { problems, guide }) => {
+                return Ok(Err((*problems, guide)));
+            }
             Err(err) => return Err(engine_err(&err)),
         };
     let staged = match args.mode {
@@ -719,7 +725,9 @@ fn execute_seat_answer(
             entries.len()
         ))),
         (Ok(_), SeatAnswerMode::PrintDraft) => Ok(Ok(String::new())),
-        (Err(EngineError::InvalidAnswerShape { problems }), _) => Ok(Err(problems)),
+        (Err(EngineError::InvalidAnswerShape { problems, guide }), _) => {
+            Ok(Err((*problems, guide)))
+        }
         (Err(err), _) => Err(engine_err(&err)),
     }
 }
@@ -736,7 +744,10 @@ fn render_seat_draft(
         .ok_or_else(|| format!("DEBT_NOT_OPEN: unknown seat {seat_id}"))?
         .role()
         .clone();
-    let inst = answer_instructions(engine.cases_spec(), debt);
+    let spec = engine
+        .spec_for_case(case_id)
+        .unwrap_or_else(|| engine.cases_spec());
+    let inst = answer_instructions(spec, debt);
     let selected = match inst.variants.as_slice() {
         [only] => Some(only.clone()),
         _ => None,

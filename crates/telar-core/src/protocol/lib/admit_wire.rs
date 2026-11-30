@@ -167,6 +167,7 @@ struct RawProtocol {
     brief: Option<Vec<BriefPiece>>,
     #[serde(default)]
     role_briefs: BTreeMap<RoleName, Vec<BriefPiece>>,
+    guide: Option<String>,
     children: Vec<ProtocolName>,
     #[serde(default, rename = "bounds")]
     _bounds: Option<IgnoredAny>,
@@ -413,6 +414,7 @@ fn convert_protocol(
         role_views: map_views(raw.role_views),
         brief: raw.brief,
         role_briefs: raw.role_briefs,
+        guide: raw.guide.map(GuideTemplate::unparsed),
         children: raw.children,
         bounds,
         steps,

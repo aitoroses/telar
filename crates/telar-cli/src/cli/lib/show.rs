@@ -328,6 +328,7 @@ fn brief_case_guide_value(c: &BriefCaseGuide) -> Value {
         "state": c.state.as_str(),
         "specVersion": c.spec_version.as_str(),
         "role": c.role,
+        "protocolGuide": c.protocol_guide,
         "steps": steps,
         "conditions": conditions,
         "classes": classes,

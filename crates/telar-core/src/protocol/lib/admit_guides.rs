@@ -81,6 +81,10 @@ fn verify_protocol_guides(
         }
     }
     let case_fields = struct_fields(&proto.data_schema, schemas);
+    if let Some(guide) = proto.guide.as_mut() {
+        let path = format!("{ppath}.guide");
+        compile_guide(guide, &case_fields, &path, problems);
+    }
     for (bname, bound) in &mut proto.bounds {
         if let Some(guide) = bound.guide.as_mut() {
             let path = format!("{ppath}.bounds.{bname}.guide");

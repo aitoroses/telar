@@ -21,6 +21,7 @@ import type {
   ActionDecl,
   ArgValue,
   BoundDecl,
+  BriefPiece,
   CheckDecl,
   ClassDecl,
   EffectDecl,
@@ -203,9 +204,53 @@ function registerSchema(ctx: CompileCtx, name: string, schema: TypeSchema, path:
   ctx.schemas[name] = schema;
 }
 
+const EMPTY_FIELDS: ReadonlySet<string> = new Set();
+const VALID_BRIEF_PIECES: ReadonlySet<string> = new Set([
+  "you",
+  "owes",
+  "guide",
+  "asked",
+  "parentOrder",
+  "file",
+  "summary",
+]);
+
+function validateBriefPieces(pieces: readonly BriefPiece[], path: string): readonly BriefPiece[] {
+  const seen = new Set<string>();
+  for (const piece of pieces) {
+    if (!VALID_BRIEF_PIECES.has(piece)) {
+      fail(path, `unknown brief piece ${JSON.stringify(piece)}`);
+    }
+    if (seen.has(piece)) {
+      fail(path, `duplicate brief piece ${JSON.stringify(piece)}`);
+    }
+    seen.add(piece);
+  }
+  return [...pieces];
+}
+
+function schemaFieldSet(ctx: CompileCtx, name: string): Set<string> {
+  let cur: TypeSchema | undefined = ctx.schemas[name];
+  for (let i = 0; i < 32 && cur !== undefined; i += 1) {
+    if (cur.kind === "struct") {
+      return new Set(Object.keys(cur.fields));
+    }
+    if (cur.kind === "ref") {
+      cur = ctx.schemas[cur.schema];
+      continue;
+    }
+    break;
+  }
+  return new Set();
+}
+
 function validateWireSchema(schema: TypeSchema, path: string): TypeSchema {
   if (schema.description !== undefined && schema.description.length === 0) {
     fail(`${path}.description`, "description must be non-empty");
+  }
+  if (schema.guide !== undefined) {
+    const allowed = schema.kind === "struct" ? new Set(Object.keys(schema.fields)) : EMPTY_FIELDS;
+    validateTemplate(schema.guide, allowed, `${path}.guide`);
   }
   switch (schema.kind) {
     case "string":
@@ -395,9 +440,13 @@ function registerCheck(ctx: CompileCtx, c: AnyCheck, path: string): string {
       fail(`${path}.evaluator`, `invalid evaluator id ${JSON.stringify(c.evaluator)}`);
     }
   }
+  if (c.guide !== undefined) {
+    validateTemplate(c.guide, schemaFieldSet(ctx, input), `${path}.guide`);
+  }
   const decl: CheckDecl = {
     input,
     ...(c.evaluator !== undefined ? { evaluator: c.evaluator } : {}),
+    ...(c.guide !== undefined ? { guide: c.guide } : {}),
   };
   const existing = ctx.checks[c.id];
   if (existing !== undefined && !stableEqual(existing, decl)) {
@@ -418,6 +467,10 @@ function registerAction(ctx: CompileCtx, a: AnyAction, path: string): string {
     a.revert !== undefined ? registerAction(ctx, a.revert, `${path}.revert`) : undefined;
   const release =
     a.release !== undefined ? registerAction(ctx, a.release, `${path}.release`) : undefined;
+  if (a.guide !== undefined) {
+    const allowed = new Set([...schemaFieldSet(ctx, input), ...schemaFieldSet(ctx, output)]);
+    validateTemplate(a.guide, allowed, `${path}.guide`);
+  }
   const decl: ActionDecl = {
     input,
     output,
@@ -425,6 +478,7 @@ function registerAction(ctx: CompileCtx, a: AnyAction, path: string): string {
     ...(revert !== undefined ? { revert } : {}),
     ...(release !== undefined ? { release } : {}),
     ...(a.reversible !== undefined ? { reversible: a.reversible } : {}),
+    ...(a.guide !== undefined ? { guide: a.guide } : {}),
   };
   const existing = ctx.actions[a.id];
   if (existing !== undefined && !stableEqual(existing, decl)) {
@@ -568,10 +622,24 @@ function lowerArgMap(map: Rec<unknown>, path: string): Record<string, ArgValue> 
   return out;
 }
 
-function lowerBoundSpec(ctx: CompileCtx, spec: BoundSpecInput, path: string): BoundDecl {
+function lowerBoundSpec(
+  ctx: CompileCtx,
+  spec: BoundSpecInput,
+  caseFields: ReadonlySet<string>,
+  path: string,
+): BoundDecl {
   const max = checkPositiveInt(spec.max, `${path}.max`);
   if (!ctx.roleNames.has(spec.onLimit.name)) {
     fail(`${path}.onLimit`, `unknown role ${JSON.stringify(spec.onLimit.name)}`);
+  }
+  const guideText =
+    spec.guide === undefined
+      ? undefined
+      : typeof spec.guide === "string"
+        ? spec.guide
+        : spec.guide.template;
+  if (guideText !== undefined) {
+    validateTemplate(guideText, caseFields, `${path}.guide`);
   }
   if (spec.byField !== undefined && Object.keys(spec.byField.values).length > 0) {
     const fieldName =
@@ -581,30 +649,61 @@ function lowerBoundSpec(ctx: CompileCtx, spec: BoundSpecInput, path: string): Bo
     for (const [k, v] of Object.entries(spec.byField.values)) {
       values[k] = checkPositiveInt(v, `${path}.byField.values.${k}`);
     }
-    return { max, byField: { field: fieldName, values }, onLimit: spec.onLimit.name };
+    return {
+      max,
+      byField: { field: fieldName, values },
+      onLimit: spec.onLimit.name,
+      ...(guideText !== undefined ? { guide: guideText } : {}),
+    };
   }
-  return { max, onLimit: spec.onLimit.name };
+  return {
+    max,
+    onLimit: spec.onLimit.name,
+    ...(guideText !== undefined ? { guide: guideText } : {}),
+  };
 }
 
 function isPlainRecord(value: unknown): value is Rec<unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value) && !isArgRef(value);
 }
 
-function lowerNeed(ctx: CompileCtx, need: Need, path: string): NeedDecl {
+function lowerNeed(
+  ctx: CompileCtx,
+  need: Need,
+  caseFields: ReadonlySet<string>,
+  path: string,
+): NeedDecl {
+  const guideProp = (extraFields?: ReadonlySet<string>): { readonly guide?: string } => {
+    if (need.guide === undefined) return {};
+    const allowed =
+      extraFields === undefined ? caseFields : new Set([...caseFields, ...extraFields]);
+    validateTemplate(need.guide, allowed, `${path}.guide`);
+    return { guide: need.guide };
+  };
   switch (need.kind) {
     case "check-need": {
       const id = registerCheck(ctx, need.check, `${path}.check`);
-      return { kind: "check", check: id, args: lowerArgMap(need.args, `${path}.args`) };
+      const checkInput = ctx.checks[id]?.input;
+      const extra = checkInput !== undefined ? schemaFieldSet(ctx, checkInput) : undefined;
+      return {
+        kind: "check",
+        check: id,
+        args: lowerArgMap(need.args, `${path}.args`),
+        ...guideProp(extra),
+      };
     }
     case "any-need": {
       const [first, second, ...rest] = need.of;
       return {
         kind: "any",
         of: [
-          lowerNeed(ctx, first, `${path}.of[0]`),
-          lowerNeed(ctx, second, `${path}.of[1]`),
-          ...rest.map((item, idx) => lowerNeed(ctx, item, `${path}.of[${String(idx + 2)}]`)),
+          lowerNeed(ctx, first, caseFields, `${path}.of[0]`),
+          lowerNeed(ctx, second, caseFields, `${path}.of[1]`),
+          ...rest.map((item, idx) =>
+            lowerNeed(ctx, item, caseFields, `${path}.of[${String(idx + 2)}]`),
+          ),
         ],
+        ...guideProp(),
       };
     }
     case "answer-need": {
@@ -623,13 +722,14 @@ function lowerNeed(ctx: CompileCtx, need: Need, path: string): NeedDecl {
         ...(need.seatLabel !== undefined
           ? { seatLabel: { key: need.seatLabel.key, values: [...need.seatLabel.values] } }
           : {}),
+        ...guideProp(),
       };
     }
     case "auth-need": {
       if (!ctx.classNames.has(need.cls.name)) {
         fail(`${path}.class`, `unknown class ${JSON.stringify(need.cls.name)}`);
       }
-      return { kind: "authorization", class: need.cls.name };
+      return { kind: "authorization", class: need.cls.name, ...guideProp() };
     }
     case "auth-from-field-need": {
       const [firstCls, ...restCls] = need.allowed;
@@ -642,6 +742,7 @@ function lowerNeed(ctx: CompileCtx, need: Need, path: string): NeedDecl {
         kind: "authorization",
         classFromCaseField: need.field,
         allowedClasses: [firstCls.name, ...restCls.map((c) => c.name)],
+        ...guideProp(),
       };
     }
     case "children-need": {
@@ -667,6 +768,7 @@ function lowerNeed(ctx: CompileCtx, need: Need, path: string): NeedDecl {
           allowEmpty: need.allowEmpty,
           ...(protocol !== undefined ? { protocol } : {}),
           ...(where !== undefined ? { where } : {}),
+          ...guideProp(),
         };
       }
       if (need.state === undefined) {
@@ -680,6 +782,7 @@ function lowerNeed(ctx: CompileCtx, need: Need, path: string): NeedDecl {
         allowEmpty: need.allowEmpty,
         ...(protocol !== undefined ? { protocol } : {}),
         ...(where !== undefined ? { where } : {}),
+        ...guideProp(),
       };
     }
     case "message-need": {
@@ -690,14 +793,17 @@ function lowerNeed(ctx: CompileCtx, need: Need, path: string): NeedDecl {
           fail(`${path}.fromRoles`, `unknown role ${JSON.stringify(r.name)}`);
         }
       }
+      const msgPayload = ctx.messages[messageKind]?.payload;
+      const extra = msgPayload !== undefined ? schemaFieldSet(ctx, msgPayload) : undefined;
       return {
         kind: "message",
         messageKind,
         fromRoles: [firstRole.name, ...restRoles.map((r) => r.name)],
+        ...guideProp(extra),
       };
     }
     case "bound-reached-need":
-      return { kind: "bound-reached", step: checkId(need.step, `${path}.step`) };
+      return { kind: "bound-reached", step: checkId(need.step, `${path}.step`), ...guideProp() };
     default:
       return exhaustive(need);
   }
@@ -877,6 +983,11 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
   }
 
   const data = lowerProtocolData(ctx, p);
+  const caseFields = schemaFieldSet(ctx, data.dataName);
+  if (p.guide !== undefined) {
+    validateTemplate(p.guide, caseFields, `${ppath}.guide`);
+  }
+  const brief = p.brief !== undefined ? validateBriefPieces(p.brief, `${ppath}.brief`) : undefined;
 
   const roleViews: Record<string, ViewPolicyDecl> = {};
   for (const rv of p.roleViews) {
@@ -887,6 +998,17 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
       view: rv.view,
       ...(rv.includePredecessor !== undefined ? { includePredecessor: rv.includePredecessor } : {}),
     };
+  }
+
+  const roleBriefs: Record<string, readonly BriefPiece[]> = {};
+  for (const rb of p.roleBriefs) {
+    if (!ctx.roleNames.has(rb.role.name)) {
+      fail(`${ppath}.roleBriefs`, `unknown role ${JSON.stringify(rb.role.name)}`);
+    }
+    roleBriefs[rb.role.name] = validateBriefPieces(
+      rb.pieces,
+      `${ppath}.roleBriefs.${rb.role.name}`,
+    );
   }
 
   const acks: Record<string, SpecAckDecl> = {};
@@ -921,7 +1043,12 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
     if (!stateSet.has(s.from)) fail(`${spath}.from`, `unknown state ${JSON.stringify(s.from)}`);
     if (!stateSet.has(s.to)) fail(`${spath}.to`, `unknown state ${JSON.stringify(s.to)}`);
 
-    const needs = s.needs.map((n, ni) => lowerNeed(ctx, n, `${spath}.needs[${String(ni)}]`));
+    const needs = s.needs.map((n, ni) =>
+      lowerNeed(ctx, n, caseFields, `${spath}.needs[${String(ni)}]`),
+    );
+    if (s.guide !== undefined) {
+      validateTemplate(s.guide, caseFields, `${spath}.guide`);
+    }
     const thenEffects = s.then.map((e, ei) => {
       if (e.kind === "open-child-effect") {
         addChild(e.protocol.name, `${spath}.then[${String(ei)}].protocol`);
@@ -932,10 +1059,10 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
     let stepBound: StepBoundDecl | undefined;
     if (s.bound !== undefined) {
       if (s.bound.kind === "inline-bound") {
-        stepBound = lowerBoundSpec(ctx, s.bound.spec, `${spath}.bound`);
+        stepBound = lowerBoundSpec(ctx, s.bound.spec, caseFields, `${spath}.bound`);
       } else {
         const bName = checkId(s.bound.name, `${spath}.bound`);
-        const bDecl = lowerBoundSpec(ctx, s.bound.spec, `${ppath}.bounds.${bName}`);
+        const bDecl = lowerBoundSpec(ctx, s.bound.spec, caseFields, `${ppath}.bounds.${bName}`);
         const prev = bounds[bName];
         if (prev !== undefined && !stableEqual(prev, bDecl)) {
           fail(`${ppath}.bounds.${bName}`, `conflicting shared bound ${JSON.stringify(bName)}`);
@@ -953,6 +1080,7 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
       [THEN]: thenEffects,
       ...(stepBound !== undefined ? { bound: stepBound } : {}),
       ...(s.optional === true ? { optional: true } : {}),
+      ...(s.guide !== undefined ? { guide: s.guide } : {}),
     });
   }
 
@@ -977,6 +1105,9 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
         }
       : {}),
     ...(Object.keys(roleViews).length > 0 ? { roleViews } : {}),
+    ...(brief !== undefined ? { brief } : {}),
+    ...(Object.keys(roleBriefs).length > 0 ? { roleBriefs } : {}),
+    ...(p.guide !== undefined ? { guide: p.guide } : {}),
     children: childNames,
     ...(Object.keys(bounds).length > 0 ? { bounds } : {}),
     ...(Object.keys(acks).length > 0 ? { acks } : {}),
@@ -1044,10 +1175,17 @@ export function compile(inst: Installation): TelarSpecV1 {
         }
       }
     }
+    if (r.guide !== undefined) {
+      validateTemplate(r.guide, EMPTY_FIELDS, `roles.${r.name}.guide`);
+    }
+    const roleBrief =
+      r.brief !== undefined ? validateBriefPieces(r.brief, `roles.${r.name}.brief`) : undefined;
     roles[r.name] = {
       view: r.view,
       ...(r.includePredecessor !== undefined ? { includePredecessor: r.includePredecessor } : {}),
       ...(r.seatLabels !== undefined ? { seatLabels: r.seatLabels } : {}),
+      ...(r.guide !== undefined ? { guide: r.guide } : {}),
+      ...(roleBrief !== undefined ? { brief: roleBrief } : {}),
     };
   }
 
@@ -1112,11 +1250,15 @@ export function compile(inst: Installation): TelarSpecV1 {
     const requires = cls.requires.map((c, idx) =>
       registerCheck(ctx, c, `classes.${cls.name}.requires[${String(idx)}]`),
     );
+    if (cls.guide !== undefined) {
+      validateTemplate(cls.guide, EMPTY_FIELDS, `classes.${cls.name}.guide`);
+    }
     classes[cls.name] = {
       authorizedRoles: [firstAuth.name, ...restAuth.map((r) => r.name)],
       ...(delegated !== undefined ? { delegatedWhenAway: delegated } : {}),
       requires,
       admitsImpossible: cls.admitsImpossible,
+      ...(cls.guide !== undefined ? { guide: cls.guide } : {}),
     };
   }
 

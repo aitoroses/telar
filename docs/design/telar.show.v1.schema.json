@@ -140,13 +140,14 @@
     "briefCaseGuide": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["case", "protocol", "state", "specVersion", "role", "steps", "conditions", "classes", "contracts"],
+      "required": ["case", "protocol", "state", "specVersion", "role", "protocolGuide", "steps", "conditions", "classes", "contracts"],
       "properties": {
         "case": {"$ref": "#/$defs/id"},
         "protocol": {"$ref": "#/$defs/id"},
         "state": {"$ref": "#/$defs/id"},
         "specVersion": {"$ref": "#/$defs/id"},
         "role": {"type": ["string", "null"]},
+        "protocolGuide": {"type": ["string", "null"]},
         "steps": {
           "type": "array",
           "items": {

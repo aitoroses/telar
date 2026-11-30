@@ -101,6 +101,7 @@ pub struct BriefCaseGuide {
     pub state: StateName,
     pub spec_version: CasesHash,
     pub role: Option<String>,
+    pub protocol_guide: Option<String>,
     pub steps: Vec<BriefStepGuide>,
     pub conditions: Vec<BriefConditionGuide>,
     pub classes: Vec<BriefClassGuide>,
@@ -502,6 +503,7 @@ fn build_case_guide(
         state: rec.snapshot.state().clone(),
         spec_version: rec.snapshot.spec_version().clone(),
         role: role_guide(spec, seat.role()),
+        protocol_guide: proto.guide.as_ref().map(|g| g.render_lenient(visible)),
         steps: steps_out,
         conditions: conds_out,
         classes: classes_seen
