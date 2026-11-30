@@ -65,7 +65,7 @@ In this order (N1 drops the workspace-path rule, because runner identity already
 - `telar.config.ts` imports it with a normal import: `"./path"`, `"https://…"` or `"github:owner/repo@vX"`.
 - `telar init` and `telar update` download it, write `telar.lock` and unpack its `types` into `.telar/` for the editor.
 - `telar check` verifies the types, `telarVersion` and the lock. It never rewrites the lock.
-- telar builds the bundle, not the installation's own scripts. This settles W48.
+- `telar build` writes and verifies the bundle from the module and types the author's toolchain produced. This settles W48.
 - telar and its installations are public, released with release-please and GitHub artifact attestations. Cutting a release is the User's call (W39).
 
 ### 6. A runner declares its identity
@@ -94,7 +94,7 @@ The trail stores no files. A ref is a claim ("I left it here"), not a guarantee.
 
 ## Consequences
 
-- Each W71 order deletes what its part replaces, in the same PR: the workspace-path seat rule never lands; `installation.mjs`, `installation.d.mts` and the installation's own bundle scripts leave the installation's repository; `telar show <query>` becomes `telar query`; `workspaces/<case>/` leaves telar's home.
+- Each W71 order deletes what its part replaces, in the same PR: the workspace-path seat rule never lands; `installation.mjs` and `installation.d.mts` stop being committed in the installation's repository; `telar show <query>` becomes `telar query`; `workspaces/<case>/` leaves telar's home.
 - `seats/<seat>.json` holds each seat's runner ref only in state today. §2 requires the trail to hold it before state counts as regenerable.
 - telar-std's Rust Git and GitHub effects (`gitPush`, `githubChecks`, `githubMerge`, the `github-checks` observer) contradict §1. The architect decides their home before W67.4 ports `github-checks`.
 - ADR 0042's blobs (`data` holds `trail.sqlite` and the blobs) are gone. Nothing replaces them but refs.
