@@ -258,6 +258,19 @@ const spec = compile(
 );
 ```
 
+### 10. Installation points (`defineInstallation`)
+
+`defineInstallation` builds the module that `telar.config.ts` imports. telar calls it at four points, each with `{ config }`, where `config` is the configuration after the installation's `config` function:
+
+| Point           | Field   | Called by                    | Answers                                                                                |
+| --------------- | ------- | ---------------------------- | -------------------------------------------------------------------------------------- |
+| `install:admit` | `admit` | `telar check`, `telar test`  | `AdmissionProblem[]` (`{ path, message, fix }`); any problem refuses the configuration |
+| `install:spec`  | `spec`  | `telar check`, `telar adopt` | the compiled `telar.spec/1` for this configuration                                     |
+| `install:pack`  | `pack`  | `telar check`                | `telar.scenario/1[]` run on a fake world after admission                               |
+| `install:test`  | `test`  | `telar test`                 | `InstallationTest[]`: `{ scenario, proofs? }`, each proof `{ name, sql, rows }`        |
+
+`pack` and `test` both hold scenarios. `install:pack` runs in `telar check` against the team's own configuration, so it proves that this configuration works. `install:test` holds the author's scenarios and trail proofs for `telar test`: each proof is a read-only SQL query on the scenario's trail, and its rows must equal `rows`. Other names in `fills` answer the scenario extension points the spec declares.
+
 ## Porting from guild's old spec compiler
 
 | Old guild construct                                                 | Replacement in `telar/spec`                                                                                         |
