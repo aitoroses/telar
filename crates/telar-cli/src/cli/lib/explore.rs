@@ -1,3 +1,4 @@
+use super::configuration::ScenarioPlugins;
 use super::refusal::render_refusal;
 use super::suite::load_tests;
 use super::{
@@ -5,6 +6,7 @@ use super::{
 };
 use serde_json::Value;
 use std::io::{self, Write};
+use std::path::Path;
 use telar_powers::process::ExitCode;
 use telar_scenario::explore::{ExploreOptions, explore};
 use telar_scenario::loader::load_scenario_from_str;
@@ -41,22 +43,16 @@ pub(super) fn parse_explore_args(rest: &[String]) -> Result<ExploreArgs, String>
 }
 
 pub(super) fn cmd_explore<O: Write, E: Write>(
+    dir: &Path,
     bounds: &ExploreArgs,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let loaded = match load_tests() {
+    let loaded = match load_tests(dir) {
         Ok(loaded) => loaded,
         Err(refusal) => {
             writeln!(streams.err, "{}", render_refusal(&refusal))?;
             return Ok(ExitCode::from(2));
         }
-    };
-    let options = ExploreOptions {
-        depth: bounds.depth,
-        max_states: bounds.max_states,
-        validators: default_validators,
-        evaluators: default_evaluators,
-        plugins: Some(&loaded.plugins),
     };
     let mut code = 0u8;
     for (index, test) in loaded.tests.iter().enumerate() {
@@ -65,7 +61,7 @@ pub(super) fn cmd_explore<O: Write, E: Write>(
             writeln!(streams.out, "SKIPPED {display} ({}): must fail", test.id())?;
             continue;
         }
-        let found = explore_test(&display, &test.scenario, &options, streams)?;
+        let found = explore_test(&display, &test.scenario, bounds, &loaded.plugins, streams)?;
         code = code.max(found);
     }
     Ok(ExitCode::from(code))
@@ -74,7 +70,8 @@ pub(super) fn cmd_explore<O: Write, E: Write>(
 fn explore_test<O: Write, E: Write>(
     display: &str,
     scenario: &Value,
-    options: &ExploreOptions<'_>,
+    bounds: &ExploreArgs,
+    plugins: &ScenarioPlugins,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<u8> {
     let scenario = match load_scenario_from_str(&scenario.to_string(), None, "") {
@@ -84,9 +81,18 @@ fn explore_test<O: Write, E: Write>(
             return Ok(2);
         }
     };
+    let scoped = plugins.for_scenario(&scenario);
+    let active = scoped.as_ref().unwrap_or(&plugins.default);
+    let options = ExploreOptions {
+        depth: bounds.depth,
+        max_states: bounds.max_states,
+        validators: default_validators,
+        evaluators: default_evaluators,
+        plugins: Some(active),
+    };
     let run = RunOptions::in_memory(default_validators())
         .with_evaluators(default_evaluators())
-        .with_plugins(options.plugins);
+        .with_plugins(Some(active));
     let seed = match seed_trail(&scenario, run) {
         Ok(seed) => seed,
         Err(outcome) => {
@@ -98,7 +104,7 @@ fn explore_test<O: Write, E: Write>(
             return Ok(2);
         }
     };
-    match explore(&scenario, &seed, options) {
+    match explore(&scenario, &seed, &options) {
         Ok(report) => {
             writeln!(streams.out, "{}", report.to_json())?;
             Ok(u8::from(report.has_violations()))

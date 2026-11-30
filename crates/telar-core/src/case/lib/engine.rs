@@ -689,6 +689,11 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     #[must_use]
+    pub const fn clock(&self) -> &C {
+        &self.clock
+    }
+
+    #[must_use]
     pub const fn clock_mut(&mut self) -> &mut C {
         &mut self.clock
     }
@@ -764,7 +769,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     #[must_use]
     pub fn read_snapshot(&self, principal: &Principal) -> ReadSnapshot {
-        self.read_scope(principal).snapshot()
+        (self.read_scope(principal)).snapshot(self.reducer.artifacts(), self.last_seq)
     }
 
     #[must_use]
@@ -907,8 +912,26 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         &mut self,
         req: OpenCaseRequest,
         event: SourceEvent,
-    ) -> Result<OpenedCase, EngineError> {
-        self.open_external(req, OpenOrigin::Source(event))
+    ) -> Result<Option<OpenedCase>, EngineError> {
+        let known = self
+            .reducer
+            .table()
+            .sources
+            .get(&event.instance)
+            .is_some_and(|record| record.keys.contains(&event.key));
+        if known {
+            return Ok(None);
+        }
+        self.open_external(req, OpenOrigin::Source(event)).map(Some)
+    }
+
+    #[must_use]
+    pub fn source_last(&self, instance: &NonEmptyString) -> Option<&SourceEvent> {
+        self.reducer
+            .table()
+            .sources
+            .get(instance)
+            .map(|record| &record.last)
     }
 
     fn open_external(

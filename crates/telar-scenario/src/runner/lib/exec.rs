@@ -378,7 +378,13 @@ fn execute_steps(
             scenario_config: scenario.config.as_ref(),
         };
         let mut result = run_single_input(idx, &step.input, &mut ctx)?;
-        finish_step_effects((idx, step, scenario), &mut engine, &mut result, &mut state)?;
+        finish_step_effects(
+            (idx, step, scenario),
+            &mut engine,
+            &plugin_host,
+            &mut result,
+            &mut state,
+        )?;
         all_entries.extend(result.entries.iter().cloned());
         let view = RunView {
             engine: &engine,
@@ -415,6 +421,7 @@ struct StepState {
 fn finish_step_effects(
     (idx, step, scenario): (usize, &ScenarioStep, &LoadedScenario),
     engine: &mut Engine<SqliteTrailStore, ManualClock>,
+    plugins: &Rc<RefCell<PluginHost>>,
     result: &mut StepResult,
     state: &mut StepState,
 ) -> Result<(), ScenarioOutcome> {
@@ -440,8 +447,9 @@ fn finish_step_effects(
             .map_err(failed)?;
         result.entries.extend(drained);
         loop {
-            let observed = drain_world_network(idx, scenario, engine, &mut state.observed_failed)
-                .map_err(failed)?;
+            let observed =
+                drain_world_network(idx, scenario, engine, plugins, &mut state.observed_failed)
+                    .map_err(failed)?;
             let paid = drain_world_actions(idx, scenario, engine, &mut state.action_calls)
                 .map_err(failed)?;
             if observed.is_empty() && paid.is_empty() {
