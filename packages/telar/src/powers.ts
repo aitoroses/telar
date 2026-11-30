@@ -41,9 +41,7 @@ export function hostWorldPowers(): WorldPowers {
           `process power for ${JSON.stringify(req.executable)} is not granted; declare capabilities: ["process"] and grant the executable in roster.grants`,
         );
       }
-      const rawReply: unknown = Reflect.apply(bridge, undefined, [
-        JSON.stringify(req),
-      ]);
+      const rawReply: unknown = Reflect.apply(bridge, undefined, [JSON.stringify(req)]);
       if (typeof rawReply !== "string") {
         throw new PowerError("POWER_ERROR", "host process bridge returned a non-string reply");
       }
