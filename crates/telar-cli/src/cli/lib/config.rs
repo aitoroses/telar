@@ -1,9 +1,9 @@
 use super::installation::evaluate_locked_config;
 use super::refusal::render_refusal;
+use serde_json::Value;
 use std::collections::BTreeMap;
-use std::env;
 use std::path::PathBuf;
-use telar_core::protocol::{ExactJson, InstallationSpec};
+use telar_core::protocol::{ExactJson, InstallationSpec, parse_exact_json};
 use telar_scenario::loader::{LiveInput, ScenarioInput};
 use telar_std::host::{BbProjection, ClaudeCodeRunner, SeatRunnerKind};
 
@@ -61,10 +61,14 @@ pub(super) struct HostConfig {
     pub poll_interval_ms: u64,
 }
 
-pub(super) fn load_config_from_cwd(spec: InstallationSpec) -> Result<HostConfig, String> {
-    let cwd = env::current_dir().map_err(|e| format!("CONFIG_ERROR: cannot read cwd: {e}"))?;
-    let evaluated = evaluate_locked_config().map_err(|err| render_refusal(&err))?;
-    parse_host_config(&evaluated.value, spec, cwd)
+pub(super) fn parse_host_config_from_value(
+    raw: &Value,
+    spec: InstallationSpec,
+    checkout_dir: PathBuf,
+) -> Result<HostConfig, String> {
+    let exact =
+        parse_exact_json(&raw.to_string()).map_err(|err| format!("INVALID_CONFIG: {err}"))?;
+    parse_host_config(&exact, spec, checkout_dir)
 }
 
 pub(super) fn load_installation_name_from_cwd() -> Result<String, String> {
