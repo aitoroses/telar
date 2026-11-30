@@ -7,9 +7,9 @@ mod tests {
     use telar_core::protocol::{parse_exact_json, validate_json_schema};
     use telar_scratch::scratch;
 
-    const MODULE: &str = include_str!("../../../examples/score/installation.mjs");
-    const TYPES: &str = include_str!("../../../examples/score/installation.d.mts");
-    const SCHEMA: &str = include_str!("../../../docs/design/telar.bundle.v1.schema.json");
+    const MODULE: &str = include_str!("../../../../examples/score/installation.mjs");
+    const TYPES: &str = include_str!("../../../../examples/score/installation.d.mts");
+    const SCHEMA: &str = include_str!("../../../../docs/design/telar.bundle.v1.schema.json");
 
     fn build(dir: &Path, module: &str, types: &str) -> (Option<i32>, String, String) {
         fs::write(dir.join("installation.mjs"), module).unwrap();
