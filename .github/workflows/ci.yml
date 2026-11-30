@@ -31,7 +31,7 @@ jobs:
           - recipe: lint
             tools: just node pnpm ast-grep cargo:ast-bro
           - recipe: test
-            tools: just node pnpm cargo-nextest
+            tools: just node pnpm cargo-nextest cargo:ast-bro
           - recipe: hygiene
             tools: just typos taplo actionlint zizmor yq
     steps:
