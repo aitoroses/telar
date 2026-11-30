@@ -42,10 +42,17 @@ function hostRoots(): Readonly<Record<string, string>> {
   }
   const raw: unknown = Reflect.apply(bridge, undefined, []);
   const parsed: unknown = typeof raw === "string" ? JSON.parse(raw) : undefined;
-  if (!isRec(parsed) || !Object.values(parsed).every((v) => typeof v === "string")) {
+  if (!isRec(parsed)) {
     throw new PowerError("POWER_ERROR", "host roots bridge returned invalid JSON");
   }
-  return Object.freeze({ ...(parsed as Readonly<Record<string, string>>) });
+  const roots: Record<string, string> = {};
+  for (const [name, path] of Object.entries(parsed)) {
+    if (typeof path !== "string") {
+      throw new PowerError("POWER_ERROR", `host root ${name} is not a path`);
+    }
+    roots[name] = path;
+  }
+  return Object.freeze(roots);
 }
 
 export function hostWorldPowers(): WorldPowers {
