@@ -10,7 +10,7 @@ export {
   type InstallationConfigBase,
   type InstallationTest,
   type SeatingFor,
-  type SourceInstance,
+  type SourcesFor,
   type TrailProof,
 } from "./install.js";
 export {
@@ -83,7 +83,12 @@ export {
   type SourceEvent,
   type SourceEventData,
   type SourceEventFields,
+  type SourceChoice,
   type SourceEventIssue,
+  type SourceFieldsOf,
+  type SourceIdOf,
+  type SourceOptionsOf,
+  type SourcesConfig,
   type SourceId,
   type SourceLast,
   type SourcePollInput,

@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { checkSource } from "../src/contract.js";
-import { defineInstallation, defineSource, type StandardSchema } from "../src/spec.js";
+import {
+  defineInstallation,
+  defineSource,
+  type SourcesFor,
+  type StandardSchema,
+} from "../src/spec.js";
 
 interface FeedItem {
   readonly id: string;
@@ -150,5 +155,45 @@ describe("an installation's sources", () => {
       args: { source: "x/source/y/1" },
     });
     expect(unknown).toMatchObject({ type: "error", code: "UNKNOWN_SOURCE" });
+  });
+
+  it("type the team config's sources from the installation's sources", () => {
+    const sources: SourcesFor<typeof install> = {
+      nightly: {
+        source: "acme/source/feed/1",
+        options: { feed },
+        opens: { protocol: "work", data: { team: "core" } },
+      },
+    };
+    expect(Object.keys(sources)).toEqual(["nightly"]);
+    const negativeCases = (): void => {
+      install.config({
+        name: "acme",
+        // @ts-expect-error an undeclared source id is refused at compile time
+        sources: { nightly: { source: "acme/source/nope/1", opens: { protocol: "work" } } },
+      });
+      install.config({
+        name: "acme",
+        sources: {
+          nightly: {
+            source: "acme/source/feed/1",
+            // @ts-expect-error options must match the source's options schema
+            options: { feed: 3 },
+            opens: { protocol: "work" },
+          },
+        },
+      });
+      install.config({
+        name: "acme",
+        sources: {
+          nightly: {
+            source: "acme/source/feed/1",
+            // @ts-expect-error opens.data must not set a field the event sets
+            opens: { protocol: "work", data: { title: "clash" } },
+          },
+        },
+      });
+    };
+    expect(typeof negativeCases).toBe("function");
   });
 });

@@ -34,6 +34,8 @@ sources: {
 },
 ```
 
+`sources` is typed from the installation: `SourcesFor<typeof installation>` is, for each instance, a union discriminated on `source` over the installation's sources, with that source's options. An undeclared id, wrong options, or an `opens.data` key the event sets fail in the editor, and `telar check` refuses them again.
+
 Each event opens a root case of `opens.protocol`. Its data is `opens.data` plus the event's data. `opens.parent` and `opens.predecessor` are reserved and refused.
 
 ## When the host polls
