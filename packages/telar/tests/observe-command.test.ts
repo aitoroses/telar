@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { checkObserver } from "../src/contract.js";
-import type { WorldPowers, WorldProcessRequest } from "../src/spec.js";
+import { fakeRead, type WorldPowers, type WorldProcessRequest } from "../src/spec.js";
 import { commandObserver } from "../src/std.js";
 
 function world(stdout: string, exitCode = 0, seen: WorldProcessRequest[] = []): WorldPowers {
   return {
+    read: fakeRead(),
     process: (req) => {
       seen.push(req);
       return {

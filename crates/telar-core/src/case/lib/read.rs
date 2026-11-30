@@ -64,6 +64,22 @@ pub struct SeatFilter {
 }
 
 #[derive(Debug, Clone)]
+pub struct ReadSnapshot {
+    table: CaseTable,
+    visible: BTreeSet<CaseId>,
+}
+
+impl ReadSnapshot {
+    #[must_use]
+    pub fn scope(&self) -> ReadScope<'_> {
+        ReadScope {
+            table: &self.table,
+            visible: self.visible.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ReadScope<'a> {
     table: &'a CaseTable,
     visible: BTreeSet<CaseId>,
@@ -82,6 +98,13 @@ impl<'a> ReadScope<'a> {
             Principal::Installation => table.cases.keys().cloned().collect(),
         };
         Self { table, visible }
+    }
+
+    pub(super) fn snapshot(&self) -> ReadSnapshot {
+        ReadSnapshot {
+            table: self.table.clone(),
+            visible: self.visible.clone(),
+        }
     }
 
     #[must_use]
