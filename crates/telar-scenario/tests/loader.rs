@@ -81,8 +81,7 @@ mod tests {
         fail(&near_idx, "steps[0].bind.c.index,steps[0].bind.s.index");
         let f10_p = "steps[0].input.role,steps[0].input.case,steps[1].input.seat,steps[2].input.role,steps[3].input.case,steps[3].input.seat,steps[4].input.case,steps[4].input.seat,steps[4].input.toRole,steps[4].input.messageKind";
         fail(&steps(F10), f10_p);
-        let bad_field =
-            r#"[{"input":{"kind":"bind-seat","binding":"field","field":"project","role":"owner","as":"s1"}}]"#;
+        let bad_field = r#"[{"input":{"kind":"bind-seat","binding":"field","field":"project","role":"owner","as":"s1"}}]"#;
         fail(&steps(bad_field), "steps[0].input.value");
         let mut bad_inline = gated();
         bad_inline["spec"]["schemas"]["bad-lit"] = json!({"kind": "literal", "value": null});

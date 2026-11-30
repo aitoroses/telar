@@ -76,7 +76,6 @@ mod tests {
     const START: i64 = 100;
     const WITHIN: i64 = 10;
     const LATE: i64 = 110;
-    const LATE_SEAT: &str = "s-000004";
     const MISSES: usize = 2;
 
     type Eng = Engine<MemoryTrailStore, ManualClock>;
@@ -255,7 +254,7 @@ mod tests {
         }
     }
 
-    struct SendPolicy(Rc<Cell<i64>>, Hooked, Profile);
+    struct SendPolicy(Rc<Cell<i64>>, Hooked, Profile, Rc<Cell<u64>>);
 
     impl SendGate for SendPolicy {
         fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
@@ -267,7 +266,10 @@ mod tests {
             };
             self.1.borrow_mut().push((message.clone(), origin.clone()));
             let odd = message.as_str().ends_with(['1', '3', '5', '7', '9']);
-            let (early, late) = (self.0.get() <= LATE, input.seat.id.as_str() == LATE_SEAT);
+            let (early, late) = (
+                self.0.get() <= LATE,
+                input.seat.id == SeatId::from_counter(self.3.get()),
+            );
             let held = if matches!(origin, Some(SendOrigin::Seat { .. })) {
                 early || !late
             } else {
@@ -386,7 +388,13 @@ mod tests {
         let now = Rc::new(Cell::new(START));
         let clock = ManualClock::new(TimestampMs::new(START));
         let hooked = Hooked::default();
-        let gate = SendPolicy(Rc::clone(&now), Rc::clone(&hooked), profile);
+        let late = Rc::new(Cell::new(0));
+        let gate = SendPolicy(
+            Rc::clone(&now),
+            Rc::clone(&hooked),
+            profile,
+            Rc::clone(&late),
+        );
         let mut eng = Engine::new(
             spec,
             MemoryTrailStore::new(),
@@ -424,7 +432,8 @@ mod tests {
             .chain(keyed)
             .chain(blind_keyed);
         let seats = bound.map(|(r, b)| eng.bind_seat(role(r), b).unwrap().seat_id);
-        let seats = seats.collect();
+        let seats: Vec<SeatId> = seats.collect();
+        late.set(u64::try_from(seats.len()).unwrap() + 1);
         World {
             eng,
             seats,
@@ -490,7 +499,7 @@ mod tests {
     fn receipt_seat(w: &World, kind: Receipt) -> SeatId {
         match kind {
             Receipt::Stranger => w.seat(Who::Cos).clone(),
-            Receipt::Late => SeatId::from_counter(4),
+            Receipt::Late => SeatId::from_counter(u64::try_from(w.seats.len()).unwrap() + 1),
             Receipt::Read | Receipt::Ack => w.seat(Who::Owner).clone(),
         }
     }
