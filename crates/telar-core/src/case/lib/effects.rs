@@ -311,6 +311,7 @@ pub(in crate::case) enum PendingEffect {
         case_id: CaseId,
         message: FactId,
         attempt: Attempt,
+        parent: Option<CaseId>,
         protocol: ProtocolName,
         for_role: RoleName,
         data: DataMap,
@@ -340,6 +341,32 @@ impl PendingEffect {
             | Self::CallAction { case_id, .. } => case_id,
             Self::OpenChild { parent_case_id, .. } => parent_case_id,
         }
+    }
+
+    pub(super) fn tree_ended_refusal(&self) -> Option<Self> {
+        let Self::OpenForMiss {
+            case_id,
+            message,
+            attempt,
+            parent: None,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let reason = format!(
+            "case {case_id} and every case above it have ended, so the miss case has no open parent"
+        );
+        Some(Self::MissOpenRefused {
+            case_id: case_id.clone(),
+            message: message.clone(),
+            attempt: *attempt,
+            code: NonEmptyString::fallback_non_empty("CASE_TREE_ENDED", "OPEN_REFUSED"),
+            problems: vec![NonEmptyString::fallback_non_empty(
+                &reason,
+                "CASE_TREE_ENDED",
+            )],
+        })
     }
 }
 

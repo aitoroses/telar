@@ -179,12 +179,13 @@ fn verify_and_link_parent(
             reason: format!("unknown parent {pid}"),
         })?;
     let phase_ok = match origin {
-        OpenOrigin::External | OpenOrigin::Source(_) => prec.snapshot.phase == CasePhase::Open,
+        OpenOrigin::External | OpenOrigin::Source(_) | OpenOrigin::AckMissed { .. } => {
+            prec.snapshot.phase == CasePhase::Open
+        }
         OpenOrigin::ChildEffect { .. } => matches!(
             prec.snapshot.phase,
             CasePhase::Open | CasePhase::FinalPendingEffects
         ),
-        OpenOrigin::AckMissed { .. } => false,
     };
     if !phase_ok {
         return Err(ReplayError::UnjustifiedChildOpen {

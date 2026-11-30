@@ -420,13 +420,13 @@ mod tests {
         assert_eq!(opens.count(), 2, "the miss and the host each open a case");
         w.replays();
         let first = w.eng.store().read_all().unwrap().len() - opened.entries.len();
-        let miss_open = first
+        let host_open = first
             + kinds(&opened.entries)
                 .iter()
-                .position(|k| *k == "case-opened")
+                .rposition(|k| *k == "case-opened")
                 .unwrap();
         let unbound = |e: &mut Vec<StoredEntry>| {
-            reshape(&mut e[miss_open], |p| {
+            reshape(&mut e[host_open], |p| {
                 assert_eq!(
                     p.as_object_mut().unwrap().remove("blind_case_bound"),
                     Some(json!(true))
@@ -1090,6 +1090,26 @@ mod tests {
     }
 
     #[test]
+    fn a_root_miss_case_replays_and_the_next_miss_opens_under_its_message_case() {
+        let raw = include_str!("fixtures/pre-miss-child-root-miss-trail.json");
+        let mut w = world(&[], 2);
+        let spare = std::mem::take(&mut w.spare);
+        w.eng = w.reopen(&fixture_store(raw)).unwrap();
+        w.spare = spare;
+        let parent = |w: &World, id: &str| {
+            let snap = w.eng.snapshot(&CaseId::new(id).unwrap()).unwrap();
+            snap.parent().map(CaseId::as_str).map(str::to_owned)
+        };
+        assert_eq!(parent(&w, "c-000002"), None);
+        w.eng.clock_mut().set(TimestampMs::new(1200));
+        w.message("late");
+        let miss = w.tick(2202);
+        assert_eq!(kinds(&miss), OPENED);
+        assert_eq!(parent(&w, "c-000003").as_deref(), Some("c-000001"));
+        w.replays();
+    }
+
+    #[test]
     fn reopen_2b_closed_case_read_bind_trail_on_2c() {
         let raw = include_str!("fixtures/t9a-2b3c-closed-trail.json");
         reopens_fixture(raw, 15, &[("c-000001", "closed")]);
@@ -1541,7 +1561,7 @@ mod tests {
         };
         assert_eq!((protocol.as_str(), origin), ("esc", &cause));
         assert_eq!(for_role.as_ref().map(RoleName::as_str), Some("lead"));
-        assert_eq!((parent, scope), (&None, &None));
+        assert_eq!((parent, scope), (&Some(w.case.clone()), &None));
         let markers = [links_bounds, tracks_delivery, send_origin, blind_case_bound];
         assert_eq!(markers, [&false, &true, &true, &true]);
         let state = w.eng.snapshot(case_id).unwrap().state().clone();
@@ -1639,10 +1659,12 @@ mod tests {
         let late = recorded(&w.answer("Late").unwrap());
         assert_eq!(w.eng.snapshot(&w.case).unwrap().phase().as_str(), "closed");
         let miss = w.tick(1101);
-        assert_eq!(kinds(&miss), OPENED);
+        let refused = ["clock-advanced", "ack-missed", "ack-miss-open-refused"];
+        assert_eq!(kinds(&miss), refused);
         assert!(matches!(
             miss[2].fact(),
-            Fact::CaseOpened { origin: OpenOrigin::AckMissed { message, .. }, .. } if message == &late
+            Fact::AckMissOpenRefused { message, code, .. }
+                if message == &late && code.as_str() == "CASE_TREE_ENDED"
         ));
         let lead = RoleName::new("lead").unwrap();
         let bound = w.eng.bind_seat(lead, SeatKey::All).unwrap();

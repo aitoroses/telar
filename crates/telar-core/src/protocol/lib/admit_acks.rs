@@ -6,7 +6,7 @@ use super::spec::{
     AckDecl, CasesSpec, ManagedFieldSource, MessageField, MissAction, MissArg, SpecProblem,
     SpecProblemKind,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn has_schema_ack(cases: &CasesSpec) -> bool {
     cases
@@ -41,6 +41,20 @@ pub(super) fn verify_acks(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
             }
             verify_ack(&mut v, ack, (kind, &path));
         }
+    }
+}
+
+pub(super) fn add_miss_children(cases: &mut CasesSpec) {
+    let known = |p: &&ProtocolName| cases.protocols().contains_key(*p);
+    let opened: BTreeSet<ProtocolName> = (open_actions(cases).into_iter())
+        .map(|(_, protocol, _)| protocol)
+        .filter(known)
+        .cloned()
+        .collect();
+    for proto in cases.protocols_mut().values_mut() {
+        let missing = opened.iter().filter(|p| !proto.children.contains(p));
+        let missing: Vec<ProtocolName> = missing.cloned().collect();
+        proto.children.extend(missing);
     }
 }
 

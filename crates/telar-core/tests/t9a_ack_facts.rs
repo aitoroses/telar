@@ -127,11 +127,6 @@ mod tests {
             r#"{"case_id":"c-2","data":{},"origin":{"attempt":0,"kind":"ack-missed","message":"f-2"},"protocol":"p"}"#,
         ),
         (
-            "case-opened",
-            Some("c-2"),
-            r#"{"case_id":"c-2","data":{},"parent":"c-1","origin":{"attempt":1,"kind":"ack-missed","message":"f-2"},"protocol":"p"}"#,
-        ),
-        (
             "ack-miss-open-refused",
             None,
             r#"{"attempt":1,"case_id":"c-1","code":"INVALID_CASE_DATA","message":"f-2","problems":["x"]}"#,
