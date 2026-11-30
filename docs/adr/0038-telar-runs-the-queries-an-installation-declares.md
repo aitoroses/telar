@@ -15,7 +15,8 @@ The installation's query module decodes the returned rows with its Effect
 schema in QuickJS. A renamed fact field that produces an invalid row fails
 at decode.
 
-Telar publishes the queryable trail schema as `telar.trail/1`. Installations
+Telar publishes the queryable trail schema as `telar.trail/1`
+([schema](../design/telar.trail.v1.schema.json)). Installations
 write SQL against that contract. As with `telar.show/1` in
 [ADR 0036](0036-a-trail-shows-each-seat-and-its-host-only-what-the-engine-queries-return.md),
 additions keep the current version. Removing or renaming a published table
