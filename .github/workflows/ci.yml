@@ -19,6 +19,7 @@ concurrency:
 
 jobs:
   check:
+    name: check (${{ matrix.recipe }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -28,11 +29,11 @@ jobs:
           - recipe: fmt-check
             tools: just node pnpm
           - recipe: lint
-            tools: just node pnpm ast-grep cargo:ast-bro jq
+            tools: just node pnpm ast-grep cargo:ast-bro
           - recipe: test
-            tools: just node pnpm cargo-nextest jq
+            tools: just node pnpm cargo-nextest
           - recipe: hygiene
-            tools: just typos taplo actionlint zizmor jq yq
+            tools: just typos taplo actionlint zizmor yq
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
