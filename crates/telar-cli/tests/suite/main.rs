@@ -6,6 +6,7 @@ mod cli_js_plugins;
 mod cli_plugin_check;
 mod cli_plugins;
 mod cli_scenarios;
+mod context_cli;
 mod explore_cli;
 mod host_actions;
 mod host_cli;

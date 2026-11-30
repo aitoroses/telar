@@ -22,8 +22,8 @@ use core::slice;
 use core::time::Duration;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::io::{self, Write};
+use std::path::Path;
 use std::rc::Rc;
 use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt};
 use telar_core::protocol::{
@@ -59,29 +59,22 @@ pub(super) fn parse_host_args(rest: &[String]) -> Result<HostMode, String> {
 
 pub(super) fn cmd_host<O: Write, E: Write>(
     mode: HostMode,
+    dir: &Path,
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let admitted = match admit_config_for_host() {
+    let admitted = match admit_config_for_host(dir) {
         Ok(admitted) => admitted,
         Err(refusal) => return fail_err(streams.err, &render_refusal(&refusal)),
     };
-    let cwd = match env::current_dir() {
-        Ok(dir) => dir,
-        Err(err) => {
-            return fail_err(
-                streams.err,
-                &format!("CONFIG_ERROR: cannot read cwd: {err}"),
-            );
-        }
-    };
-    if let Err(refusal) = verify_locked_imports(&cwd, &admitted.loaded_imports) {
+    if let Err(refusal) = verify_locked_imports(dir, &admitted.loaded_imports) {
         return fail_err(streams.err, &render_refusal(&refusal));
     }
-    let config = match parse_host_config_from_value(&admitted.config, admitted.spec, cwd) {
-        Ok(cfg) => cfg,
-        Err(msg) => return fail_err(streams.err, &msg),
-    };
+    let config =
+        match parse_host_config_from_value(&admitted.config, admitted.spec, dir.to_path_buf()) {
+            Ok(cfg) => cfg,
+            Err(msg) => return fail_err(streams.err, &msg),
+        };
     let home = match InstallationHome::resolve(&config.name, cli_env) {
         Ok(h) => h,
         Err(msg) => return fail_err(streams.err, &msg),
