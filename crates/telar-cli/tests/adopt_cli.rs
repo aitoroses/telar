@@ -84,6 +84,7 @@ mod tests {
   wraps: [],
 }};
 export const demo = {{ config: (c) => c }};
+export {{ demo as "adopt-cli-demo" }};
 export function call(frame) {{
   if (frame.point === "install:admit") return {{ type: "answer", id: frame.id, value: [] }};
   if (frame.point === "install:spec") return {{ type: "answer", id: frame.id, value: {spec} }};

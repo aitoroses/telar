@@ -119,6 +119,8 @@ mod tests {
   fills: ["check:acme.ok"],
   capabilities: [],
 };
+export const installation = { config: (c) => c };
+export { installation as "acme" };
 
 export function call(req) {
   return { type: "answer", id: req.id, value: { ok: true } };
@@ -493,6 +495,8 @@ export default {{
   fills: [],
   capabilities: [],
 };
+export const installation = { config: (c) => c };
+export { installation as "ack-app" };
 
 export function call(req) {
   return { type: "answer", id: req.id, value: { ok: true } };
@@ -668,6 +672,8 @@ export default {{
   fills: ["hook:gated.send"],
   wraps: [],
 };
+export const installation = { config: (c) => c };
+export { installation as "gated" };
 
 export function call(req) {
   if (req.point === "hook:gated.send") {
@@ -931,6 +937,8 @@ export default {{
   fills: [],
   capabilities: [],
 };
+export const installation = { config: (c) => c };
+export { installation as "wait" };
 
 export function call(req) {
   return { type: "error", id: req.id, code: "UNKNOWN_POINT", message: "none" };

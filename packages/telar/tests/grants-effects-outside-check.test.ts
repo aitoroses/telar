@@ -602,6 +602,8 @@ function writeInstallationModule(
   writeFileSync(
     join(consumerDir, "installation.js"),
     `export const declare = { type: "declare", v: 1, name: "grants-demo", fills: [], capabilities: [] };
+export const installation = { config: (c) => c };
+export { installation as "grants-demo" };
 export function call(req) {
   if (req.point === "install:admit" || req.point === "install:pack") {
     return { type: "answer", id: req.id, value: [] };
