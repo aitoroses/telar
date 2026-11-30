@@ -49,6 +49,7 @@ export {
   type NamedProtocolRef,
   type NamedRoleRef,
   type NamespacedInput,
+  type NetworkStub,
   type OpenInput,
   type ProtocolInput,
   type ReadInput,

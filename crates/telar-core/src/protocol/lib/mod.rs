@@ -25,8 +25,8 @@ pub use self::grants::{
 pub use self::ids::{
     ActionId, Attempt, BoundName, CaseId, CasesHash, CheckId, ClassName, FactId, FieldName,
     HashError, IdError, LabelKey, LabelValue, MessageKindName, Namespace, NamespacedName,
-    NonEmptyString, ProtocolName, RoleName, RosterHash, SchemaName, Sha256Hex, SpecHash, StateName,
-    StepName, ValidatorId, is_identifier,
+    NonEmptyString, ObserverId, ProtocolName, RoleName, RosterHash, SchemaName, Sha256Hex,
+    SpecHash, StateName, StepName, ValidatorId, is_identifier,
 };
 pub use self::instructions::{FieldInstruction, Instructions, Limits, build_instructions};
 pub use self::jcs::{
@@ -45,11 +45,11 @@ pub use self::schema::{
 };
 pub use self::spec::{
     AckDecl, ActionDecl, AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundByField,
-    BoundKey, BoundLimit, BoundSpec, BriefPiece, CasesSpec, CheckDecl, ChildFilter,
-    ChildrenCondition, ClassAuthority, ClassDecl, DelegationDecl, DurationMs, EffectSpec,
-    EffortLevel, EngineManagedFieldPolicy, FallbackSeatBinding, FinalStateName, HooksDecl,
-    InstallationSpec, ManagedFieldSource, MessageDecl, MessageField, MissAction, MissArg,
-    MissPolicy, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
+    BoundKey, BoundLimit, BoundSpec, BriefPiece, CasesSpec, CheckDecl, CheckObserveDecl,
+    ChildFilter, ChildrenCondition, ClassAuthority, ClassDecl, DelegationDecl, DurationMs,
+    EffectSpec, EffortLevel, EngineManagedFieldPolicy, FallbackSeatBinding, FinalStateName,
+    HooksDecl, InstallationSpec, ManagedFieldSource, MessageDecl, MessageField, MissAction,
+    MissArg, MissPolicy, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
     RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, SpecVersion, StepBound, StepSpec,
     StoredInstallationSpec, ViewKind, ViewPolicy,
 };

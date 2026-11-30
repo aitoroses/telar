@@ -23,6 +23,7 @@ import type {
   BoundDecl,
   BriefPiece,
   CheckDecl,
+  CheckObserveDecl,
   ClassDecl,
   EffectDecl,
   EngineManagedFieldPolicy,
@@ -31,6 +32,8 @@ import type {
   GranteeGrantsDecl,
   HooksDecl,
   HttpMethod,
+  JsonObject,
+  JsonValue,
   MessageDecl,
   MissActionDecl,
   MissArgDecl,
@@ -63,6 +66,7 @@ const ID_RE = /^[a-z][a-z0-9-]*$/;
 const NS_ID_RE = /^[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*$/;
 const NS_OR_ID_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)?$/;
 const VALIDATOR_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*\/[a-z][a-z0-9-]*\/[1-9][0-9]*$/;
+const OBSERVER_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*\/(?:[a-z][a-z0-9-]*\/)+[1-9][0-9]*$/;
 const LOGIC_PREFIXES = new Set(["#", "/", "^", "!", ">", "&"]);
 const THEN = "then" as const;
 
@@ -437,6 +441,57 @@ function lowerTypeDef(ctx: CompileCtx, def: AnyTypeDef, path: string): TypeSchem
   }
 }
 
+function validateObserveParams(
+  value: unknown,
+  inputFields: ReadonlySet<string>,
+  path: string,
+): void {
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      validateObserveParams(value[i], inputFields, `${path}[${String(i)}]`);
+    }
+    return;
+  }
+  if (typeof value !== "object" || value === null) return;
+  const entries = Object.entries(value);
+  if (Object.hasOwn(value, "$check")) {
+    if (entries.length !== 1) {
+      fail(path, "$check reference must be a single-key object");
+    }
+    const target: unknown = Reflect.get(value, "$check");
+    if (typeof target !== "string" || target.length === 0) {
+      fail(`${path}.$check`, "$check reference must name a non-empty check input field");
+    }
+    if (!inputFields.has(target)) {
+      fail(`${path}.$check`, `unknown check input field ${JSON.stringify(target)}`);
+    }
+    return;
+  }
+  for (const [k, v] of entries) {
+    validateObserveParams(v, inputFields, `${path}.${k}`);
+  }
+}
+
+function isJsonObject(value: JsonValue): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function lowerCheckObserve(
+  obs: CheckObserveDecl,
+  inputFields: ReadonlySet<string>,
+  path: string,
+): CheckObserveDecl {
+  if (!OBSERVER_RE.test(obs.observer)) {
+    fail(`${path}.observer`, `invalid observer id ${JSON.stringify(obs.observer)}`);
+  }
+  const params = assertJsonValue(obs.params, `${path}.params`);
+  if (!isJsonObject(params)) {
+    fail(`${path}.params`, "observe.params must be a JSON object");
+  }
+  validateObserveParams(params, inputFields, `${path}.params`);
+  return { observer: obs.observer, params };
+}
+
 function registerCheck(ctx: CompileCtx, c: AnyCheck, path: string): string {
   checkNsOrId(c.id, `${path}.id`);
   const input = lowerContract(ctx, c.input, `${path}.input`);
@@ -445,12 +500,21 @@ function registerCheck(ctx: CompileCtx, c: AnyCheck, path: string): string {
       fail(`${path}.evaluator`, `invalid evaluator id ${JSON.stringify(c.evaluator)}`);
     }
   }
+  if (c.evaluator !== undefined && c.observe !== undefined) {
+    fail(`${path}.observe`, "check cannot declare both evaluator and observe");
+  }
+  const inputFields = schemaFieldSet(ctx, input);
+  const observe =
+    c.observe !== undefined
+      ? lowerCheckObserve(c.observe, inputFields, `${path}.observe`)
+      : undefined;
   if (c.guide !== undefined) {
-    validateTemplate(c.guide, schemaFieldSet(ctx, input), `${path}.guide`);
+    validateTemplate(c.guide, inputFields, `${path}.guide`);
   }
   const decl: CheckDecl = {
     input,
     ...(c.evaluator !== undefined ? { evaluator: c.evaluator } : {}),
+    ...(observe !== undefined ? { observe } : {}),
     ...(c.guide !== undefined ? { guide: c.guide } : {}),
   };
   const existing = ctx.checks[c.id];

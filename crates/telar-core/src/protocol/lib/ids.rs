@@ -78,6 +78,28 @@ pub(super) fn is_validator_id(value: &str) -> bool {
 }
 
 #[must_use]
+pub(super) fn is_observer_id(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('/').collect();
+    let Some((namespace, rest)) = parts.split_first() else {
+        return false;
+    };
+    let Some((version, middle)) = rest.split_last() else {
+        return false;
+    };
+    if middle.is_empty() {
+        return false;
+    }
+    let ns_ok = !namespace.is_empty() && namespace.split('.').all(is_identifier);
+    let mid_ok = middle.iter().all(|seg| is_identifier(seg));
+    let version_ok = version
+        .bytes()
+        .next()
+        .is_some_and(|b| matches!(b, b'1'..=b'9'))
+        && version.bytes().all(|b| b.is_ascii_digit());
+    ns_ok && mid_ok && version_ok
+}
+
+#[must_use]
 fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
@@ -270,6 +292,11 @@ branded_id!(
     ValidatorId,
     is_validator_id,
     "must match ^<namespace>/<name>/<version>$"
+);
+branded_id!(
+    ObserverId,
+    is_observer_id,
+    "must match ^<namespace>/<name...>/<version>$"
 );
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

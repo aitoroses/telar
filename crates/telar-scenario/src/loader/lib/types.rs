@@ -6,7 +6,7 @@ use telar_core::protocol::{
     NamespacedName, NonEmptyString, ProtocolName, RoleName, StateName,
 };
 use telar_core::seat::SeatLabels;
-use telar_core::world::TimestampMs;
+use telar_core::world::{HttpMethod, NetworkScheme, TimestampMs};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationIssue {
@@ -39,10 +39,21 @@ pub struct ScriptedSeatReply {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkStub {
+    pub scheme: Option<NetworkScheme>,
+    pub authority: Option<String>,
+    pub method: HttpMethod,
+    pub path: String,
+    pub status: u16,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScenarioWorld {
     pub clock_start: TimestampMs,
     pub seats: BTreeMap<RoleName, Vec<ScriptedSeatReply>>,
     pub actions: BTreeMap<ActionId, ActionStub>,
+    pub network: Vec<NetworkStub>,
     pub unsupported_fields: Vec<UnsupportedNotice>,
 }
 

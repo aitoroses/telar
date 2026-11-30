@@ -1,10 +1,11 @@
 use super::admit::{Admit, admit_cases_json, admit_installation_exact};
 use super::admit_computed::deciding_states;
-use super::computed::{CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel};
+use super::computed::{CauseField, CheckKind, RoleSeatLabels, SeatField, SeatLabel};
 use super::grants::GranteeGrants;
 use super::ids::{
     ActionId, Attempt, BoundName, CasesHash, CheckId, ClassName, FieldName, MessageKindName,
-    NamespacedName, ProtocolName, RoleName, RosterHash, SchemaName, SpecHash, StateName, StepName,
+    NamespacedName, ObserverId, ProtocolName, RoleName, RosterHash, SchemaName, SpecHash,
+    StateName, StepName,
 };
 use super::jcs::{ExactJson, JsonInteger, parse_exact_json};
 use super::problems::NonEmptyVec;
@@ -234,30 +235,18 @@ impl ClassDecl {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(from = "RawCheckDecl")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckObserveDecl {
+    pub observer: ObserverId,
+    pub params: DataMap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckDecl {
     pub input_schema: SchemaName,
     pub kind: CheckKind,
+    pub observe: Option<CheckObserveDecl>,
     pub guide: Option<GuideTemplate>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawCheckDecl {
-    input: SchemaName,
-    evaluator: Option<EvaluatorId>,
-    guide: Option<String>,
-}
-
-impl From<RawCheckDecl> for CheckDecl {
-    fn from(raw: RawCheckDecl) -> Self {
-        Self {
-            input_schema: raw.input,
-            kind: CheckKind::from_evaluator(raw.evaluator),
-            guide: raw.guide.map(GuideTemplate::unparsed),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

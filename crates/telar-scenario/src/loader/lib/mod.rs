@@ -3,8 +3,8 @@ mod types;
 
 pub use self::types::{
     ActionStub, AwaitedCheckExpect, CountExpect, DebtExpect, FieldProblemExpect,
-    InstructionFieldExpect, InstructionsExpect, LoadedScenario, ResultExpect, RoleDebts,
-    ScenarioInput, ScenarioSeatBinding, ScenarioStep, ScenarioWorld, ScriptedSeatReply,
+    InstructionFieldExpect, InstructionsExpect, LoadedScenario, NetworkStub, ResultExpect,
+    RoleDebts, ScenarioInput, ScenarioSeatBinding, ScenarioStep, ScenarioWorld, ScriptedSeatReply,
     SeatDebtExpect, StepBind, StepExpect, TrailExpect, TrailScope, UnsupportedNotice,
     ValidationIssue, ViewExpect, WorldExpect,
 };
@@ -15,11 +15,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use telar_core::protocol::{
-    ActionId, ExactJson, InstallationSpec, PatternMatcher, RoleName, SchemaName,
+    ActionId, ExactJson, InstallationSpec, JsonInteger, PatternMatcher, RoleName, SchemaName,
     StoredInstallationSpec, is_identifier, parse_exact_json, spec_schema_value,
     validate_json_schema_with_patterns,
 };
-use telar_core::world::TimestampMs;
+use telar_core::world::{HttpMethod, NetworkScheme, TimestampMs};
 use telar_powers::files::FilesPower;
 
 const DEFAULT_CLOCK_START: &str = "2026-01-01T00:00:00Z";
@@ -352,6 +352,7 @@ fn parse_world(
             clock_start: def,
             seats: BTreeMap::new(),
             actions: BTreeMap::new(),
+            network: Vec::new(),
             unsupported_fields: Vec::new(),
         };
     };
@@ -374,10 +375,15 @@ fn parse_world(
         .get("actions")
         .and_then(ExactJson::as_object)
         .map_or_default(|m| parse_world_actions(m, spec, issues));
+    let network = map
+        .get("network")
+        .and_then(ExactJson::as_array)
+        .map_or_default(|items| parse_world_network(items, issues));
     ScenarioWorld {
         clock_start,
         seats,
         actions,
+        network,
         unsupported_fields: world_notices(map),
     }
 }
@@ -403,6 +409,65 @@ fn world_notices(map: &BTreeMap<String, ExactJson>) -> Vec<UnsupportedNotice> {
         }
     }
     unsup
+}
+
+fn parse_world_network(items: &[ExactJson], issues: &mut Vec<ValidationIssue>) -> Vec<NetworkStub> {
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let base = format!("world.network[{idx}]");
+        if let Some(stub) = parse_network_stub(item, &base, issues) {
+            out.push(stub);
+        }
+    }
+    out
+}
+
+fn parse_network_stub(
+    item: &ExactJson,
+    path: &str,
+    issues: &mut Vec<ValidationIssue>,
+) -> Option<NetworkStub> {
+    let obj = item.as_object()?;
+    let scheme = obj
+        .get("scheme")
+        .and_then(ExactJson::as_str)
+        .and_then(NetworkScheme::parse);
+    let authority = obj
+        .get("authority")
+        .and_then(ExactJson::as_str)
+        .map(ToOwned::to_owned);
+    let Some(method) = obj
+        .get("method")
+        .and_then(ExactJson::as_str)
+        .and_then(HttpMethod::parse)
+    else {
+        issues.push(ValidationIssue::new(
+            &join(path, "method"),
+            "invalid HTTP method",
+        ));
+        return None;
+    };
+    let path_val = obj.get("path").and_then(ExactJson::as_str)?.to_owned();
+    let status = obj
+        .get("status")
+        .and_then(JsonInteger::from_exact)
+        .and_then(|n| u16::try_from(n.as_i64()).ok())?;
+    let body = match obj.get("body")? {
+        ExactJson::String(text) => text.clone(),
+        other @ (ExactJson::Null
+        | ExactJson::Bool(_)
+        | ExactJson::Number(_)
+        | ExactJson::Array(_)
+        | ExactJson::Object(_)) => other.to_json_string(),
+    };
+    Some(NetworkStub {
+        scheme,
+        authority,
+        method,
+        path: path_val,
+        status,
+        body,
+    })
 }
 
 fn parse_world_actions(

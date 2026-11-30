@@ -78,6 +78,11 @@
           "description": "Declarative action return stubs keyed by action id.",
           "additionalProperties": { "$ref": "#/$defs/actionStub" }
         },
+        "network": {
+          "type": "array",
+          "description": "Declarative HTTP response stubs matched by method and path for world observers.",
+          "items": { "$ref": "#/$defs/networkStub" }
+        },
         "seats": {
           "type": "object",
           "description": "Optional scripted seat responses keyed by role name.",
@@ -139,6 +144,21 @@
               "returns": { "$ref": "#/$defs/jsonObject" }
             }
           }
+        }
+      }
+    },
+    "networkStub": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method", "path", "status", "body"],
+      "properties": {
+        "scheme": { "enum": ["http", "https"] },
+        "authority": { "type": "string", "minLength": 1 },
+        "method": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"] },
+        "path": { "type": "string", "minLength": 1 },
+        "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+        "body": {
+          "description": "Response body string or JSON value (serialized to JSON when non-string)."
         }
       }
     },
