@@ -6,9 +6,9 @@
 // Trail: the engine's trail. A release's final state is the record of what was published.
 // Human interface: the user's debt on the green release, paid with `telar answer`.
 // Measures: no spend, because no turn runs. Time from boarding to the user's yes.
-// Gaps: gaps/publish-action.ts (a scenario cannot run an action).
 import { scenario } from "telar/scenario";
 import {
+  action,
   answer,
   authorize,
   check,
@@ -33,6 +33,12 @@ const releaseDecision = contract("release-decision", t.union({ Publish: {}, Hold
 const stopTrain = contract("stop-train", t.union({ Stop: {} }));
 
 const ciGreen = check("train.ci-green", { input: versionInput });
+const publish = action("train.publish", {
+  input: versionInput,
+  output: contract("empty-output", {}),
+  class: usersYes,
+  reversible: false,
+});
 
 const releaseData = fields({ version: nonEmpty });
 const release = protocol("release", {
@@ -50,6 +56,7 @@ const release = protocol("release", {
       from: "green",
       to: "published",
       needs: [answer(user, releaseDecision, ["Publish"]), authorize(usersYes)],
+      then: [publish({ version: releaseData.version })],
     }),
     step("hold", { from: "green", to: "held", needs: [answer(user, releaseDecision, ["Hold"])] }),
   ],
@@ -86,10 +93,11 @@ export const releases = defineInstallation({
   pack: (_cfg, spec) => [
     scenario({
       id: "releases/silence-is-not-a-yes",
-      title: "a green release waits however long the user is silent, and only their yes publishes it",
+      title:
+        "a green release waits however long the user is silent, and only their yes publishes it, once",
       stories: ["catalog-04"],
       spec,
-      world: { clockStart: "2026-01-01T00:00:00Z" },
+      world: { clockStart: "2026-01-01T00:00:00Z", actions: { "train.publish": { returns: {} } } },
     })
       .open("$train", { protocol: train, data: { name: "main" } })
       .open("$green", { protocol: release, parent: "$train", data: { version: "1.2.0" } })
@@ -106,7 +114,18 @@ export const releases = defineInstallation({
       .clock({ advanceMs: 30 * 24 * 60 * 60 * 1000 }, { expect: { states: { $green: "green", $red: "boarded" } } })
       .answer(
         { case: "$green", seat: "$user", payload: { _tag: "Publish" } },
-        { expect: { states: { $green: "published" }, phases: { $green: "closed" } } },
+        {
+          expect: {
+            states: { $green: "published" },
+            phases: { $green: "closed" },
+            trail: {
+              scope: "all",
+              counts: [
+                { match: { kind: "action-completed", action: "train.publish" }, equals: 1 },
+              ],
+            },
+          },
+        },
       )
       .build(),
     scenario({
