@@ -1,5 +1,5 @@
 use super::home::{CliEnv, InstallationHome};
-use super::plugins::{PluginArgParser, PluginSpec, load_plugins};
+use super::plugins::{InstallationSource, PluginArgParser, PluginSpec, load_plugins_from};
 use super::refusal::render_refusal;
 use super::{Streams, default_evaluators, default_validators, grant_for_path, req_flag_val};
 use serde_json::{Map, Value, json};
@@ -11,8 +11,8 @@ use telar_core::case::{
     answer_instructions_for_variant,
 };
 use telar_core::protocol::{
-    CaseId, DataMap, ExactJson, FactId, FieldProblems, Instructions, JsonPointer, NamespacedName,
-    RoleName, SchemaName, parse_exact_json, validate_json_schema,
+    CaseId, DataMap, ExactJson, FactId, FieldProblems, InstallationSpec, Instructions, JsonPointer,
+    NamespacedName, RoleName, SchemaName, parse_exact_json, validate_json_schema,
 };
 use telar_core::seat::SeatId;
 use telar_core::trail::TrailStore;
@@ -173,10 +173,53 @@ pub(super) fn lock_for_write(db: &GrantedSqlite) -> Result<(), String> {
         .map_err(|err| format!("TRAIL_ERROR: {err}"))
 }
 
+pub(super) type MaybeSendGate = Option<Box<dyn SendGate>>;
+
+pub(super) fn build_send_gate(
+    hook: Option<&NamespacedName>,
+    plugins: &Rc<RefCell<PluginHost>>,
+) -> Result<MaybeSendGate, GateError> {
+    let Some(hook) = hook else {
+        return Ok(None);
+    };
+    let gate = StdioSendGate::from_host(hook.clone(), Rc::clone(plugins))?;
+    let gate: Box<dyn SendGate> = Box::new(gate);
+    Ok(Some(gate))
+}
+
+pub(super) fn send_gate_for_spec(
+    spec: &InstallationSpec,
+    plugins: &Rc<RefCell<PluginHost>>,
+) -> Result<MaybeSendGate, String> {
+    build_send_gate(spec.cases().hooks().send.as_ref(), plugins)
+        .map_err(|err| format!("PLUGIN_REQUIRED: {err}"))
+}
+
 pub(super) fn open_trail(
     trail_path: &str,
     mode: TrailMode,
     plugin_specs: &[PluginSpec],
+) -> Result<OpenedTrail, String> {
+    open_trail_from(trail_path, mode, plugin_specs, InstallationSource::Cwd)
+}
+
+pub(super) fn open_seat_trail(
+    home: &InstallationHome,
+    mode: TrailMode,
+) -> Result<OpenedTrail, String> {
+    let trail = home.trail_path_str()?;
+    let config_dir = home.read_config_dir()?;
+    let source = config_dir
+        .as_deref()
+        .map_or(InstallationSource::None, InstallationSource::Dir);
+    open_trail_from(&trail, mode, &[], source)
+}
+
+pub(super) fn open_trail_from(
+    trail_path: &str,
+    mode: TrailMode,
+    plugin_specs: &[PluginSpec],
+    source: InstallationSource<'_>,
 ) -> Result<OpenedTrail, String> {
     let (files, rel) = grant_for_path(trail_path)?;
     let db = match mode {
@@ -195,19 +238,14 @@ pub(super) fn open_trail(
         .last()
         .map(|e| e.at_ms);
     let clock = live_clock(last_at_ms)?;
-    let plugins = plugin_host(plugin_specs)?;
+    let plugins = plugin_host_from(plugin_specs, source)?;
     let evaluators = RunEvaluators::new(default_evaluators(), Rc::clone(&plugins));
     let engine = Engine::open_existing(
         store,
         clock,
         default_validators(),
         (Box::new(evaluators), |hook: Option<&NamespacedName>| {
-            let Some(hook) = hook else {
-                return Ok(None);
-            };
-            let gate = StdioSendGate::from_host(hook.clone(), Rc::clone(&plugins))?;
-            let gate: Box<dyn SendGate> = Box::new(gate);
-            Ok(Some(gate))
+            build_send_gate(hook, &plugins)
         }),
     )
     .map_err(|err| {
@@ -223,7 +261,14 @@ pub(super) fn open_trail(
 }
 
 pub(super) fn plugin_host(plugin_specs: &[PluginSpec]) -> Result<Rc<RefCell<PluginHost>>, String> {
-    let set = load_plugins(plugin_specs).map_err(|err| render_refusal(&err))?;
+    plugin_host_from(plugin_specs, InstallationSource::Cwd)
+}
+
+pub(super) fn plugin_host_from(
+    plugin_specs: &[PluginSpec],
+    source: InstallationSource<'_>,
+) -> Result<Rc<RefCell<PluginHost>>, String> {
+    let set = load_plugins_from(plugin_specs, source).map_err(|err| render_refusal(&err))?;
     Ok(Rc::new(RefCell::new(PluginHost::new(set.as_ref()))))
 }
 
@@ -622,15 +667,11 @@ fn run_seat_answer<O: Write, E: Write>(
         Ok(h) => h,
         Err(msg) => return fail_err(streams.err, &msg),
     };
-    let trail = match home.trail_path_str() {
-        Ok(t) => t,
-        Err(msg) => return fail_err(streams.err, &msg),
-    };
     let mode = match args.mode {
         SeatAnswerMode::Submit => TrailMode::ReadWrite,
         SeatAnswerMode::PrintDraft | SeatAnswerMode::DryRun => TrailMode::ReadOnly,
     };
-    let mut opened = match open_trail(&trail, mode, &[]) {
+    let mut opened = match open_seat_trail(&home, mode) {
         Ok(o) => o,
         Err(msg) => return fail_err(streams.err, &msg),
     };

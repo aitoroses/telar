@@ -1,5 +1,7 @@
 use super::config::load_installation_name_from_cwd;
-use super::draft::{OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, open_trail};
+use super::draft::{
+    OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, open_seat_trail, open_trail,
+};
 use super::home::{CliEnv, InstallationHome};
 use super::plugins::{PluginArgParser, PluginSpec};
 use super::{Streams, req_flag_val};
@@ -105,7 +107,15 @@ pub(super) fn cmd_show<O: Write, E: Write>(
         Request::Show(_) => TrailMode::ReadOnly,
         Request::Read(..) => TrailMode::ReadWrite,
     };
-    let mut opened = match open_trail(&resolved.trail, mode, &args.plugins) {
+    let opened = match (
+        args.trail.as_ref(),
+        resolved.seat.as_ref(),
+        resolved.home.as_ref(),
+    ) {
+        (None, Some(_), Some(home)) => open_seat_trail(home, mode),
+        _ => open_trail(&resolved.trail, mode, &args.plugins),
+    };
+    let mut opened = match opened {
         Ok(o) => o,
         Err(msg) => return fail_err(streams.err, &msg),
     };
