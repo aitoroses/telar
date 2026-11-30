@@ -1008,6 +1008,14 @@
         }
       }
     },
+    "roleBindingDecl": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["by"], "properties": { "by": { "const": "case" } } },
+        { "type": "object", "additionalProperties": false, "required": ["by"], "properties": { "by": { "const": "all" } } },
+        { "type": "object", "additionalProperties": false, "required": ["by", "field"], "properties": { "by": { "const": "field" }, "field": { "type": "string", "minLength": 1 } } },
+        { "type": "object", "additionalProperties": false, "required": ["by", "protocol"], "properties": { "by": { "const": "ancestor" }, "protocol": { "$ref": "#/$defs/identifier" } } }
+      ]
+    },
     "seatBindingDecl": {
       "type": "object",
       "additionalProperties": false,
@@ -1093,6 +1101,12 @@
           "type": "object",
           "propertyNames": { "$ref": "#/$defs/identifier" },
           "additionalProperties": { "$ref": "#/$defs/seatBindingDecl" }
+        },
+        "bindings": {
+          "description": "Which cases share one seat of each role (W68, ADR 0049). A role with no entry binds one seat per case.",
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/identifier" },
+          "additionalProperties": { "$ref": "#/$defs/roleBindingDecl" }
         },
         "caps": {
           "type": "object",

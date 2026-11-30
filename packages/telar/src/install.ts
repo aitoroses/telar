@@ -213,10 +213,10 @@ function runnerTable(
   const table = new Map<string, AnyRunner>();
   const prefix = `${installationName}/runner/`;
   for (const runner of runners) {
-    if (!runner.id.startsWith(prefix)) {
+    if (!runner.id.startsWith(prefix) && !runner.id.startsWith("telar.std/runner/")) {
       throw new RunnerError(
         "INVALID_RUNNER",
-        `runner id ${JSON.stringify(runner.id)} must belong to installation ${JSON.stringify(installationName)}`,
+        `runner id ${JSON.stringify(runner.id)} must belong to installation ${JSON.stringify(installationName)} or telar.std`,
       );
     }
     if (table.has(runner.id)) {

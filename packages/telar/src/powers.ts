@@ -9,6 +9,8 @@ export interface WorldProcessResult {
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
+  readonly startedAt: string;
+  readonly endedAt: string;
 }
 
 export interface WorldPowers {
@@ -56,7 +58,12 @@ export function hostWorldPowers(): WorldPowers {
       const exitCode = typeof parsed["exitCode"] === "number" ? parsed["exitCode"] : 1;
       const stdout = typeof parsed["stdout"] === "string" ? parsed["stdout"] : "";
       const stderr = typeof parsed["stderr"] === "string" ? parsed["stderr"] : "";
-      return { exitCode, stdout, stderr };
+      const startedAt = parsed["startedAt"];
+      const endedAt = parsed["endedAt"];
+      if (typeof startedAt !== "string" || !startedAt || typeof endedAt !== "string" || !endedAt) {
+        throw new PowerError("POWER_ERROR", "process reply requires non-empty startedAt/endedAt");
+      }
+      return { exitCode, stdout, stderr, startedAt, endedAt };
     },
   });
 }
