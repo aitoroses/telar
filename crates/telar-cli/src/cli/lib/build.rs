@@ -132,7 +132,8 @@ fn only_sdk_imports(path: &str, text: &str) -> Result<(), Refusal> {
             "BUILD_IMPORT",
             message,
             format!(
-                "Import only {SDK}, and bundle everything else into the module with telar-module from the telar npm package."
+                "Import only {SDK}, and bundle everything else into the module with telar-module from {SDK_PACKAGE}, installed as telar: pnpm add -D telar@npm:{SDK_PACKAGE}@{}",
+                env!("CARGO_PKG_VERSION")
             ),
         )
     };
