@@ -3,16 +3,6 @@ import type { SeatKey } from "./seating.js";
 
 export type RunnerId = `${string}/runner/${string}/${number}`;
 
-export const CLAUDE_CODE_RUNNER_ID: RunnerId & "telar.std/runner/claude-code/1" =
-  "telar.std/runner/claude-code/1";
-
-export type ClaudeCodeRunnerId = typeof CLAUDE_CODE_RUNNER_ID;
-
-export interface ClaudeCodeRunnerOptions {
-  readonly model?: string | undefined;
-  readonly effort?: string | undefined;
-}
-
 export type StandardSchemaIssuePath = readonly (PropertyKey | { readonly key: PropertyKey })[];
 
 export interface StandardSchemaIssue {

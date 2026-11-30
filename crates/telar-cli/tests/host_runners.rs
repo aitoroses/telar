@@ -85,6 +85,7 @@ mod tests {
 
     const INST: &str = concat!(
         "import { answer, contract, defineClass, defineInstallation, defineQuery, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { claudeCodeRunner } from \"telar/std\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
@@ -109,7 +110,7 @@ mod tests {
         "  end({ ref, options }, p) { p.process({ executable: options.bin ?? \"fake-agent\", args: [\"end\", ref] }); },\n});\n",
         "const rows: StandardSchema<Record<string, unknown>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: raw as Record<string, unknown> }) } };\n",
         "const seatDims = defineQuery({ name: \"seat-dims\", row: rows, sql: \"SELECT seat_id AS seat, model, account, runtime FROM (SELECT json_extract(payload, '$.seat_id') AS seat_id, json_extract(payload, '$.holder.model') AS model, json_extract(payload, '$.holder.account') AS account, json_extract(payload, '$.holder.runtime') AS runtime, ROW_NUMBER() OVER (PARTITION BY json_extract(payload, '$.seat_id') ORDER BY seq DESC) AS rn FROM facts WHERE kind = 'seat-bound') WHERE rn = 1\" });\n",
-        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake], queries: [seatDims],\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake, claudeCodeRunner], queries: [seatDims],\n",
         "  spec: ({ name, grants }: { readonly name: string; readonly grants?: Record<string, unknown> }) => installation({\n",
         "    name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: (grants ?? { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] }, \"telar.std\": { process: [{ executable: \"claude\", argsPrefix: [] }] } }) as never },\n",
@@ -296,7 +297,11 @@ mod tests {
         assert_eq!(r1["code"], json!("GRANT_REFUSED"));
         assert!(
             r1["message"].as_str().unwrap().contains("claude")
-                && r1["fix"].as_str().unwrap().contains("roster.grants")
+                && r1["message"].as_str().unwrap().contains("\"telar.std\"")
+                && r1["fix"]
+                    .as_str()
+                    .unwrap()
+                    .contains("roster.grants[\"telar.std\"]")
         );
 
         let w2 = World::new("host-runner-grant-js");
@@ -322,6 +327,9 @@ mod tests {
 
     #[test]
     fn check_refuses_unknown_runner_and_invalid_options_at_typecheck_and_admission() {
+        fn msg(v: &Value) -> &str {
+            v["message"].as_str().unwrap()
+        }
         let w = World::new("host-runner-check-refusals");
         init(&w, r#"name:"acme""#, "");
         let check_err = |seating: &str, cast: &str| -> Value {
@@ -348,32 +356,25 @@ mod tests {
             " as never",
         );
         assert_eq!(bad_js["code"], json!("INVALID_SEATING"));
-        assert!(
-            bad_js["message"]
-                .as_str()
-                .unwrap()
-                .contains("seating.roles.worker.options.bogus")
-        );
+        assert!(msg(&bad_js).contains("seating.roles.worker.options.bogus"));
 
         let bad_std = check_err(
             r#"{ runner: "telar.std/runner/claude-code/1", options: { unknownFlag: true } }"#,
             " as never",
         );
         assert_eq!(bad_std["code"], json!("INVALID_SEATING"));
-        assert!(
-            bad_std["message"]
-                .as_str()
-                .unwrap()
-                .contains("seating.options.unknownFlag")
-        );
+        assert!(msg(&bad_std).contains("seating.options.unknownFlag"));
+
+        let omitted = check_err(r#"{ roles: { worker: { binding: "case" } } }"#, " as never");
+        assert_eq!(omitted["code"], json!("UNKNOWN_RUNNER"));
+        let ofix = omitted["fix"].as_str().unwrap();
+        assert!(ofix.contains("acme/runner/fake/1") && ofix.contains("claudeCodeRunner"));
+        assert!(ofix.contains("telar/std") && ofix.contains("process"));
 
         let ts_bad = check_err(
             r#"{ roles: { worker: { runner: "acme/runner/fake/1", options: { bogus: "x" } } } }"#,
             "",
         );
-        assert!(
-            ts_bad["message"].as_str().unwrap().contains("CONFIG_TYPES"),
-            "{ts_bad}"
-        );
+        assert!(msg(&ts_bad).contains("CONFIG_TYPES"));
     }
 }

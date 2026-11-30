@@ -2,12 +2,10 @@ use super::HostStdError;
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::BTreeMap;
 use telar_core::case::{Engine, EngineError};
-use telar_core::protocol::{ExactJson, JsonNumber, NonEmptyString, parse_exact_json};
+use telar_core::protocol::{JsonNumber, NonEmptyString};
 use telar_core::seat::{SeatId, SeatKey};
 use telar_core::trail::{Entry, TrailStore, Work};
 use telar_core::world::Clock;
-
-pub const CLAUDE_CODE_RUNNER_ID: &str = "telar.std/runner/claude-code/1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -202,132 +200,6 @@ pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ClaudeOptions {
-    pub model: Option<String>,
-    pub effort: Option<String>,
-}
-
-pub fn parse_claude_options(
-    path_prefix: &str,
-    raw: &BTreeMap<String, ExactJson>,
-) -> Result<ClaudeOptions, (String, String)> {
-    let mut opts = ClaudeOptions::default();
-    for (key, value) in raw {
-        let field_path = format!("{path_prefix}.{key}");
-        let text = || {
-            value
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(ToOwned::to_owned)
-                .ok_or_else(|| {
-                    (
-                        field_path.clone(),
-                        String::from("must be a non-empty string"),
-                    )
-                })
-        };
-        match key.as_str() {
-            "model" => opts.model = Some(text()?),
-            "effort" => opts.effort = Some(text()?),
-            _ => {
-                return Err((
-                    field_path,
-                    format!("unknown option {key:?}; allowed options are \"model\" and \"effort\""),
-                ));
-            }
-        }
-    }
-    Ok(opts)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClaudeTurnTiming<'a> {
-    pub started_at: &'a str,
-    pub ended_at: &'a str,
-    pub turn_seq: u64,
-}
-
-pub fn parse_claude_report(
-    json: &str,
-    fallback_ref: &str,
-    options: &ClaudeOptions,
-    timing: ClaudeTurnTiming<'_>,
-) -> Result<RunnerReport, HostStdError> {
-    let trimmed = json.trim();
-    let parsed = if trimmed.is_empty() {
-        ExactJson::Object(BTreeMap::new())
-    } else {
-        parse_exact_json(trimmed).map_err(|err| HostStdError::InvalidRunnerOutput {
-            message: err.to_string(),
-        })?
-    };
-    let runner_ref = opt_non_empty(&parsed, "session_id")
-        .unwrap_or(fallback_ref)
-        .to_owned();
-    let mut holder = BTreeMap::from([
-        (String::from("runner"), String::from("claude-code")),
-        (String::from("runtime"), String::from("claude-code")),
-    ]);
-    if let Some(m) = opt_non_empty(&parsed, "model").or(options.model.as_deref()) {
-        holder.insert(String::from("model"), m.to_owned());
-    }
-    if let Some(e) = &options.effort {
-        holder.insert(String::from("effort"), e.clone());
-    }
-    let work_id = opt_non_empty(&parsed, "uuid").map_or_else(
-        || format!("{runner_ref}:turn:{}", timing.turn_seq),
-        ToOwned::to_owned,
-    );
-    let text = |v: &str| {
-        NonEmptyString::new(v).map_err(|err| HostStdError::InvalidRunnerOutput {
-            message: err.to_string(),
-        })
-    };
-    let work = vec![Work {
-        id: text(&work_id)?,
-        started_at: text(timing.started_at)?,
-        ended_at: text(timing.ended_at)?,
-        readings: extract_claude_readings(&parsed),
-    }];
-    Ok(RunnerReport {
-        runner_ref,
-        state: RunnerState::Idle,
-        holder,
-        work,
-    })
-}
-
-fn opt_non_empty<'a>(parsed: &'a ExactJson, key: &str) -> Option<&'a str> {
-    parsed
-        .get(key)
-        .and_then(ExactJson::as_str)
-        .filter(|s| !s.is_empty())
-}
-
-fn extract_claude_readings(parsed: &ExactJson) -> BTreeMap<NonEmptyString, JsonNumber> {
-    let mut readings = BTreeMap::new();
-    let num = |raw: Option<&ExactJson>| raw.and_then(ExactJson::as_number).cloned();
-    let mut put = |name: &str, value: Option<JsonNumber>| {
-        if let (Ok(key), Some(v)) = (NonEmptyString::new(name), value) {
-            readings.insert(key, v);
-        }
-    };
-    put("usd", num(parsed.get("total_cost_usd")));
-    put("durationMs", num(parsed.get("duration_ms")));
-    if let Some(usage) = parsed.get("usage") {
-        for (src, dst) in [
-            ("input_tokens", "tokens.input"),
-            ("output_tokens", "tokens.output"),
-            ("cache_read_input_tokens", "tokens.cacheRead"),
-            ("cache_creation_input_tokens", "tokens.cacheWrite"),
-        ] {
-            put(dst, num(usage.get(src)));
-        }
-    }
-    readings
-}
-
 #[must_use]
 pub fn format_utc_iso(ms: i64) -> String {
     let (secs, rem_ms) = (ms.div_euclid(1_000), ms.rem_euclid(1_000));
@@ -410,32 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_claude_report_maps_readings_and_formats_iso() {
-        let raw = r#"{"session_id":"sess_7","uuid":"u1","model":"sonnet","total_cost_usd":0.42,"usage":{"input_tokens":100,"output_tokens":50}}"#;
-        let timing = ClaudeTurnTiming {
-            started_at: "2026-11-30T10:00:00Z",
-            ended_at: "2026-11-30T10:00:01Z",
-            turn_seq: 0,
-        };
-        let rep = parse_claude_report(
-            raw,
-            "claude:s-1",
-            &ClaudeOptions {
-                model: None,
-                effort: Some(String::from("high")),
-            },
-            timing,
-        )
-        .unwrap();
-        assert_eq!(rep.runner_ref, "sess_7");
-        let reading = |k: &str| {
-            rep.work[0]
-                .readings
-                .get(&NonEmptyString::new(k).unwrap())
-                .map(JsonNumber::as_f64)
-        };
-        assert_eq!(reading("usd"), Some(0.42));
-        assert_eq!(reading("tokens.cacheWrite"), None);
+    fn format_utc_iso_formats_millis() {
         assert_eq!(
             format_utc_iso(1_767_225_600_250),
             "2026-01-01T00:00:00.250Z"

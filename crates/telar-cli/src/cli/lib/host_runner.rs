@@ -1,6 +1,7 @@
 use super::config::HostConfig;
 use super::draft::{OpenedTrail, engine_err};
 use super::home::InstallationHome;
+use super::refusal::render_refusal;
 use super::runner_impl::RunnerRegistry;
 use core::slice;
 use serde_json::{Value, json};
@@ -33,7 +34,6 @@ pub(super) struct WakeRequest<'a> {
     pub prompt: String,
     pub runner_ref: Option<&'a str>,
     pub options: &'a BTreeMap<String, ExactJson>,
-    pub turn_seq: u64,
 }
 
 pub(super) struct PollRequest<'a> {
@@ -44,12 +44,6 @@ pub(super) struct PollRequest<'a> {
 pub(super) struct EndRequest<'a> {
     pub runner_ref: &'a str,
     pub options: &'a BTreeMap<String, ExactJson>,
-}
-
-pub(super) trait SeatRunner {
-    fn wake(&self, req: &WakeRequest<'_>) -> Result<RunnerReport, String>;
-    fn poll(&self, req: &PollRequest<'_>) -> Result<RunnerReport, String>;
-    fn end(&self, req: &EndRequest<'_>) -> Result<(), String>;
 }
 
 fn run_granted_command(
@@ -116,13 +110,18 @@ pub(super) fn run_seat_nudge_pass(
 ) -> Result<(), String> {
     let registry = RunnerRegistry::new(config);
     for seat in seats {
+        let Some(runner_id) = config.seating.effective_runner(&seat.role) else {
+            return Err(render_refusal(
+                &registry.missing_runner(&format!("seating.roles.{}.runner", seat.role)),
+            ));
+        };
         let mut ctx = SeatPassCtx {
             config,
             home,
             trail: &mut *trail,
             registry: &registry,
             seat,
-            runner_id: config.seating.effective_runner(&seat.role),
+            runner_id,
             options: &config.seating.effective_options(&seat.role),
         };
         pass_seat(&mut ctx)?;
@@ -156,7 +155,11 @@ pub(super) fn end_closed_seats(
         let Some(ref_id) = state.runner_ref.clone() else {
             continue;
         };
-        let runner_id = config.seating.effective_runner(role);
+        let Some(runner_id) = config.seating.effective_runner(role) else {
+            return Err(render_refusal(
+                &registry.missing_runner(&format!("seating.roles.{role}.runner")),
+            ));
+        };
         let options = config.seating.effective_options(role);
         registry.end(
             runner_id,
@@ -253,7 +256,6 @@ fn apply_pass_outcome(
                 prompt,
                 runner_ref: Some(ref_id),
                 options: ctx.options,
-                turn_seq: state.completed_turns,
             };
             let report = ctx.registry.wake(ctx.runner_id, &req)?;
             record_on_trail(ctx, &report)?;
@@ -293,7 +295,6 @@ fn wake_initial_seat(ctx: &mut SeatPassCtx<'_>, state: &mut SeatRunnerState) -> 
         prompt,
         runner_ref: None,
         options: ctx.options,
-        turn_seq: turn_before,
     };
     let report = ctx.registry.wake(ctx.runner_id, &req)?;
     record_on_trail(ctx, &report)?;

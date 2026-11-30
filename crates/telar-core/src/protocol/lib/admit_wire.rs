@@ -12,8 +12,8 @@ use super::spec::{
     BriefPiece, CasesSpec, CasesSpecParts, CheckDecl, CheckObserveDecl, ChildFilter,
     ChildrenCondition, ClassDecl, DurationMs, EffectSpec, EngineManagedFieldPolicy, FinalStateName,
     HooksDecl, ManagedFieldSource, MessageDecl, MessageField, MissAction, MissArg, MissPolicy,
-    NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RosterSpec, SeatBinding, SpecProblem,
-    SpecProblemKind, StepBound, StepSpec, ViewKind, ViewPolicy,
+    NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RoleBinding, RosterSpec, SeatBinding,
+    SpecProblem, SpecProblemKind, StepBound, StepSpec, ViewKind, ViewPolicy,
 };
 use super::template::{GuideTemplate, ParsedTemplate};
 use serde::Deserialize;
@@ -317,6 +317,8 @@ enum RawEffect {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawRoster {
     seating: BTreeMap<RoleName, SeatBinding>,
+    #[serde(default)]
+    bindings: BTreeMap<RoleName, RoleBinding>,
     caps: BTreeMap<String, f64>,
     spend_cap_usd: Option<f64>,
     grants: BTreeMap<String, RawGranteeGrants>,
@@ -377,6 +379,7 @@ pub(super) fn convert_raw_spec(
     let grants = convert_roster_grants(raw.roster.grants)?;
     let roster = RosterSpec {
         seating: raw.roster.seating,
+        bindings: raw.roster.bindings,
         caps: raw.roster.caps,
         spend_cap_usd: raw.roster.spend_cap_usd,
         grants,

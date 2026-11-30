@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  CLAUDE_CODE_RUNNER_ID,
   RunnerError,
   contract,
   defineClass,
@@ -16,6 +15,7 @@ import {
   answer,
   type StandardSchema,
 } from "../src/spec.js";
+import { CLAUDE_CODE_RUNNER_ID, claudeCodeRunner } from "../src/std.js";
 
 const worker = role("worker", { view: "all" });
 const ops = defineClass("ops", { authorized: [worker] });
@@ -111,7 +111,7 @@ describe("defineRunner", () => {
     const acme = defineInstallation({
       name: "acme",
       capabilities: ["process"],
-      runners: [fake],
+      runners: [fake, claudeCodeRunner],
       spec: ({ name }) =>
         installation({
           name,
@@ -123,12 +123,18 @@ describe("defineRunner", () => {
           roster: { seating: {}, caps: {}, grants: {} },
         }),
     });
+    const fakeOnly = defineInstallation({
+      name: "acme",
+      capabilities: ["process"],
+      runners: [fake],
+      spec: () => acme.config({ name: "acme" }).spec,
+    });
 
     expect(acme.declare.fills).toEqual(["runner:wake", "runner:poll", "runner:end"]);
     expect(acme.call({ type: "call", id: "1", point: "install:runners", args: {} })).toEqual({
       type: "answer",
       id: "1",
-      value: ["acme/runner/fake/1"],
+      value: ["acme/runner/fake/1", "telar.std/runner/claude-code/1"],
     });
     expect(
       acme.call({
@@ -241,7 +247,7 @@ describe("defineRunner", () => {
     });
     expect(configured.seating?.runner).toBe("acme/runner/fake/1");
     expect(
-      mergeSeating<readonly [typeof fake]>(
+      mergeSeating<readonly [typeof fake, typeof claudeCodeRunner]>(
         {
           runner: "acme/runner/fake/1",
           options: { model: "sonnet" },
@@ -288,6 +294,11 @@ describe("defineRunner", () => {
         name: "acme",
         // @ts-expect-error wrong option key for std claude-code runner rejected at compile time
         seating: { runner: "telar.std/runner/claude-code/1", options: { bogus: "x" } },
+      });
+      fakeOnly.config({
+        name: "acme",
+        // @ts-expect-error undeclared std runner rejected when not listed in runners
+        seating: { runner: "telar.std/runner/claude-code/1" },
       });
     };
     expect(typeof negativeCases).toBe("function");
