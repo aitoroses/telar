@@ -1,5 +1,6 @@
 use super::config_imports::{exports_declare, parse_imports};
 use super::grant_for_path;
+use super::home::files_for_dir;
 use super::js_transport::{JsFactory, JsTransport};
 use super::lock_schema::validate_lock_document;
 use super::refusal::cli_refusal;
@@ -8,6 +9,8 @@ use super::sdk::{is_sdk_module_key, is_sdk_specifier, sdk_js_modules};
 use super::typescript::strip_types;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
+use std::env;
+use std::path::Path;
 use std::sync::Arc;
 use telar_core::case::Refusal;
 use telar_core::protocol::{Namespace, Sha256Hex, sha256_bytes_hex};
@@ -51,7 +54,13 @@ type InstallationPlugin = (Namespace, Arc<JsFactory>);
 type VerifiedInstallation = (String, VerifiedModule);
 
 pub(super) fn load_installation() -> Result<Option<InstallationPlugin>, Refusal> {
-    let Some((source, module)) = verified_installation()? else {
+    let cwd = env::current_dir()
+        .map_err(|err| installation_error(format!("failed to resolve working directory: {err}")))?;
+    load_installation_in(&cwd)
+}
+
+pub(super) fn load_installation_in(dir: &Path) -> Result<Option<InstallationPlugin>, Refusal> {
+    let Some((source, module)) = verified_installation_in(dir)? else {
         return Ok(None);
     };
     plugin_factory(&source, module)
@@ -60,14 +69,20 @@ pub(super) fn load_installation() -> Result<Option<InstallationPlugin>, Refusal>
 }
 
 pub(super) fn verified_installation() -> Result<Option<VerifiedInstallation>, Refusal> {
-    let (files, config_path) = grant_for_path(CONFIG).map_err(installation_error)?;
-    let config = match files.read_to_string(&config_path) {
+    let cwd = env::current_dir()
+        .map_err(|err| installation_error(format!("failed to resolve working directory: {err}")))?;
+    verified_installation_in(&cwd)
+}
+
+fn verified_installation_in(dir: &Path) -> Result<Option<VerifiedInstallation>, Refusal> {
+    let files = files_for_dir(dir).map_err(installation_error)?;
+    let config = match files.read_to_string(CONFIG) {
         Ok(config) => config,
         Err(FilesError::NotFound { .. }) => return Ok(None),
         Err(err) => return Err(installation_error(format!("{CONFIG}: {err}"))),
     };
     let lock = read_lock(&files)?;
-    let modules = load_locked_modules(&config, &lock)?;
+    let modules = load_locked_modules(dir, &config, &lock)?;
     let mut plugins = modules
         .into_iter()
         .filter(|module| exports_declare(module.verified.source()));
@@ -83,8 +98,10 @@ pub(super) fn verified_installation() -> Result<Option<VerifiedInstallation>, Re
 }
 
 pub(super) fn evaluate_locked_config() -> Result<EvaluatedConfig, Refusal> {
-    let (files, config_path) = grant_for_path(CONFIG).map_err(installation_error)?;
-    let config = match files.read_to_string(&config_path) {
+    let cwd = env::current_dir()
+        .map_err(|err| installation_error(format!("failed to resolve working directory: {err}")))?;
+    let files = files_for_dir(&cwd).map_err(installation_error)?;
+    let config = match files.read_to_string(CONFIG) {
         Ok(config) => config,
         Err(FilesError::NotFound { .. }) => {
             return Err(cli_refusal(
@@ -96,7 +113,7 @@ pub(super) fn evaluate_locked_config() -> Result<EvaluatedConfig, Refusal> {
         Err(err) => return Err(installation_error(format!("{CONFIG}: {err}"))),
     };
     let lock = read_lock(&files)?;
-    let loaded = load_locked_modules(&config, &lock)?;
+    let loaded = load_locked_modules(&cwd, &config, &lock)?;
     let compiled = strip_types(CONFIG, &config).map_err(installation_error)?;
     let mut sources = vec![ModuleSource {
         path: CONFIG.to_owned(),
@@ -125,14 +142,18 @@ pub(super) fn evaluate_locked_config() -> Result<EvaluatedConfig, Refusal> {
     Ok(evaluated)
 }
 
-fn load_locked_modules(config: &str, lock: &LockFile) -> Result<Vec<LockedModule>, Refusal> {
+fn load_locked_modules(
+    dir: &Path,
+    config: &str,
+    lock: &LockFile,
+) -> Result<Vec<LockedModule>, Refusal> {
     let mut seen = BTreeSet::from([String::from(CONFIG)]);
     let mut queue = VecDeque::new();
     enqueue_runtime_imports(CONFIG, config, &mut seen, &mut queue)?;
     let mut modules = Vec::new();
     while let Some(source) = queue.pop_front() {
         let hash = locked_hash(lock, &source)?;
-        let bytes = read_module(&source).map_err(installation_error)?;
+        let bytes = read_module_in(dir, &source).map_err(installation_error)?;
         let verified =
             VerifiedModule::from_bytes(&bytes, &hash).map_err(|err| js_refusal(&source, &err))?;
         let prepared = prepare_module(&source, verified.clone()).map_err(installation_error)?;
@@ -226,6 +247,12 @@ fn invalid_lock(message: String) -> Refusal {
 }
 
 pub(super) fn read_module(source: &str) -> Result<Vec<u8>, String> {
+    let cwd =
+        env::current_dir().map_err(|err| format!("failed to resolve working directory: {err}"))?;
+    read_module_in(&cwd, source)
+}
+
+fn read_module_in(dir: &Path, source: &str) -> Result<Vec<u8>, String> {
     if let Some(release) = GitHubRelease::parse(source)? {
         return release.module();
     }
@@ -234,7 +261,11 @@ pub(super) fn read_module(source: &str) -> Result<Vec<u8>, String> {
             "INVALID_INSTALLATION: use a relative module path",
         ));
     }
-    let (files, path) = grant_for_path(source)?;
+    let abs = dir.join(source);
+    let raw = abs
+        .to_str()
+        .ok_or_else(|| format!("INSTALLATION_NOT_FOUND: {source}: non-UTF-8 path"))?;
+    let (files, path) = grant_for_path(raw)?;
     files
         .read_bytes(&path)
         .map_err(|err| format!("INSTALLATION_NOT_FOUND: {source}: {err}"))

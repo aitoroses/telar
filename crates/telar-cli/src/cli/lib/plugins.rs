@@ -1,12 +1,20 @@
-use super::installation::load_installation;
+use super::installation::{load_installation, load_installation_in};
 use super::refusal::cli_refusal;
 use core::mem;
 use std::collections::BTreeMap;
+use std::path::Path;
 use telar_core::case::Refusal;
 use telar_core::protocol::Namespace;
 use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
 use telar_powers::process::ProcessPower;
 use telar_scenario::plugin::PluginSet;
+
+#[derive(Clone, Copy)]
+pub(super) enum InstallationSource<'a> {
+    Cwd,
+    Dir(&'a Path),
+    None,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PluginSpec {
@@ -78,13 +86,25 @@ impl PluginArgParser {
 }
 
 pub(super) fn load_plugins(specs: &[PluginSpec]) -> Result<Option<PluginSet>, Refusal> {
+    load_plugins_from(specs, InstallationSource::Cwd)
+}
+
+pub(super) fn load_plugins_from(
+    specs: &[PluginSpec],
+    source: InstallationSource<'_>,
+) -> Result<Option<PluginSet>, Refusal> {
     let mut plugins = if specs.is_empty() {
         PluginSet::empty()
     } else {
         stdio_plugins(specs)
             .map_err(|err| cli_refusal("PLUGIN_SETUP", err, "Check the stdio plugin command."))?
     };
-    if let Some((namespace, factory)) = load_installation()? {
+    let loaded = match source {
+        InstallationSource::Cwd => load_installation()?,
+        InstallationSource::Dir(dir) => load_installation_in(dir)?,
+        InstallationSource::None => None,
+    };
+    if let Some((namespace, factory)) = loaded {
         if plugins.contains_namespace(&namespace) {
             return Err(cli_refusal(
                 "INSTALLATION_NAMESPACE",

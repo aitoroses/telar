@@ -1,6 +1,6 @@
 use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, live_clock, lock_for_write,
-    open_trail, plugin_host,
+    open_trail, plugin_host, send_gate_for_spec,
 };
 use super::plugins::{PluginArgParser, PluginSpec};
 use super::{Streams, default_evaluators, default_validators, grant_for_path, req_flag_val};
@@ -9,11 +9,9 @@ use std::rc::Rc;
 use telar_core::case::Engine;
 use telar_core::protocol::{ExactJson, InstallationSpec, StoredInstallationSpec, parse_exact_json};
 use telar_core::trail::TrailStore;
-use telar_core::world::SendGate;
 use telar_powers::process::ExitCode;
 use telar_scenario::loader::LiveInput;
 use telar_scenario::matcher::entry_to_match_value;
-use telar_scenario::plugin::StdioSendGate;
 use telar_scenario::runner::{LiveOutcome, RunEvaluators, apply_live_input};
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -203,15 +201,7 @@ fn install_trail(
         ));
     }
     let plugins = plugin_host(plugin_specs)?;
-    let gate = match spec.cases().hooks().send.clone() {
-        None => None,
-        Some(hook) => {
-            let gate = StdioSendGate::from_host(hook, Rc::clone(&plugins))
-                .map_err(|err| format!("PLUGIN_REQUIRED: {err}"))?;
-            let gate: Box<dyn SendGate> = Box::new(gate);
-            Some(gate)
-        }
-    };
+    let gate = send_gate_for_spec(&spec, &plugins)?;
     let evaluators = RunEvaluators::new(default_evaluators(), Rc::clone(&plugins));
     let engine = Engine::new(
         spec,
