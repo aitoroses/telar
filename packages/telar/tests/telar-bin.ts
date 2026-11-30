@@ -3,32 +3,21 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { inject } from "vitest";
 import type { TelarScenarioV1 } from "../src/scenario.js";
 import type { TelarSpecV1 } from "../src/spec.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT: string = resolve(here, "..", "..", "..");
 export const PACKAGE_ROOT: string = resolve(here, "..");
-
-let cachedBin: string | undefined;
+export const SCRATCH_ROOT: string = existsSync("/dev/shm") ? "/dev/shm" : tmpdir();
 
 export function telarBinary(): string {
-  if (cachedBin !== undefined && existsSync(cachedBin)) {
-    return cachedBin;
-  }
-  const candidate = join(REPO_ROOT, "target", "debug", "telar");
-  if (!existsSync(candidate)) {
-    execFileSync("cargo", ["build", "--locked", "-p", "telar-cli"], {
-      cwd: REPO_ROOT,
-      stdio: "pipe",
-    });
-  }
-  cachedBin = candidate;
-  return candidate;
+  return inject("telarBin");
 }
 
 export function withScratchDir<T>(prefix: string, fn: (dir: string) => T): T {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const dir = mkdtempSync(join(SCRATCH_ROOT, prefix));
   try {
     return fn(dir);
   } finally {
