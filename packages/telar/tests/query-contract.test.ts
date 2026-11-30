@@ -116,6 +116,7 @@ describe("checkQuery", () => {
     expect(broken({ name: "Facts" })).toEqual(["name"]);
     expect(broken({ sql: `${factsOfKind.sql} AND :other IS NULL` })).toEqual(["params"]);
     expect(broken({ sql: "SELECT COUNT(*) AS n FROM facts" })).toEqual(["params"]);
+    expect(broken({ sql: "SELECT COUNT(*) AS n FROM facts WHERE kind = :x" })).toEqual(["params"]);
     expect(broken({ sql: "SELECT abs(random() % 1000000000) + 0 * length(:kind) AS n" })).toEqual([
       "pure",
       "rows",
