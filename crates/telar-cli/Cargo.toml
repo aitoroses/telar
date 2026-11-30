@@ -1,6 +1,6 @@
 [package]
 name = "telar-cli"
-version = "0.1.0"
+version.workspace = true
 description = "Single telar binary for checking, running, and replaying telar.scenario/1 files."
 edition.workspace = true
 rust-version.workspace = true
