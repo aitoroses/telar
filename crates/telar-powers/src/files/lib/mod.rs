@@ -3,7 +3,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, Error as RusqliteError, OpenFlags, Row, ToSql, TransactionBehavior};
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -118,6 +118,27 @@ impl FilesPower {
         fs::write(&target, content).map_err(|err| FilesError::Io {
             message: err.to_string(),
         })
+    }
+
+    pub fn try_lock(&self, relative_path: &str) -> Result<Option<HeldLock>, FilesError> {
+        let canonical_root = canonical_root_dir(&self.root)?;
+        let rel = parse_relative_path(relative_path)?;
+        let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
+        reject_if_symlink(&target)?;
+        let io = |err: io::Error| FilesError::Io {
+            message: err.to_string(),
+        };
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&target)
+            .map_err(io)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(HeldLock { _file: file })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(err)) => Err(io(err)),
+        }
     }
 
     pub fn replace_string(&self, relative_path: &str, content: &str) -> Result<(), FilesError> {
@@ -302,6 +323,11 @@ impl FilesPower {
         check_sqlite_and_sidecars(&candidate)?;
         Ok(candidate)
     }
+}
+
+#[derive(Debug)]
+pub struct HeldLock {
+    _file: File,
 }
 
 type Reads = Arc<Mutex<BTreeSet<String>>>;

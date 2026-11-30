@@ -48,6 +48,21 @@ On every pass, after `initialCases` and before observing checks, for each instan
 
 A failure belongs to its instance and never fails the pass. The host writes each to stderr once per instance, key and message per process.
 
+## In a scenario
+
+A scenario polls an instance with a step, `{ kind: "world-event", event: { kind: "source", instance } }`, or `.worldEvent({ kind: "source", instance })` in `telar/scenario`. The step runs the same pass as the host, for that instance only, at the scenario clock. The builder types `instance` against an inline `config.sources`. A ritual reads:
+
+```ts
+scenario({ id, title, spec, config: { sources: { standup: { source: schedule.id, options: { at: "09:00", tz: "Europe/Madrid" }, opens: { protocol: "standup" } } } },
+           world: { clockStart: "2026-03-28T08:00:00Z" } })
+  .worldEvent({ kind: "source", instance: "standup" }, { bind: { $first: { kind: "case", protocol: standup } } }) // opens the 28th
+  .worldEvent({ kind: "source", instance: "standup" })                    // nothing: the trail is the cursor
+  .clock({ at: "2026-03-29T07:00:00Z" })                                  // 09:00 in Madrid after the spring change
+  .worldEvent({ kind: "source", instance: "standup" })                    // opens the 29th
+```
+
+An instance that `config.sources` does not name is refused when the scenario loads (`UNKNOWN_SOURCE`). A failure fails the step with its code, so a scenario that means to show one expects `result: { ok: false, code }`.
+
 ## Refusals
 
 | Code | When | Where |

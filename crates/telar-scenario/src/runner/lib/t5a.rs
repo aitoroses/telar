@@ -91,6 +91,7 @@ pub(super) fn run_t5a_input(
         | ScenarioInput::ClockAdvanceMs(_)
         | ScenarioInput::Cancel { .. }
         | ScenarioInput::Adopt { .. }
+        | ScenarioInput::SourcePoll { .. }
         | ScenarioInput::Extension { .. }
         | ScenarioInput::Unsupported { .. } => None,
     }
