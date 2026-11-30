@@ -590,6 +590,7 @@ fn single_fact_input_method(fact: &Fact) -> Option<&'static str> {
             matches!(fact, Fact::ActionCompleted { .. }),
             "action-completed",
         ),
+        (matches!(fact, Fact::WorkRecorded { .. }), "record-work"),
     ];
     methods
         .into_iter()
@@ -740,17 +741,20 @@ fn recorded_input_with_engine_ids(
         return opened_fact(staged, writer.cases, open, at);
     }
     if let Fact::SeatBound {
+        seat_id,
         role,
         binding,
         labels,
-        ..
+        holder,
     } = fact
+        && !staged.table.seats.contains_key(seat_id)
     {
         return Fact::SeatBound {
             seat_id: SeatId::from_counter(next_seat),
             role: role.clone(),
             binding: binding.clone(),
             labels: labels.clone(),
+            holder: holder.clone(),
         };
     }
     fact.clone()

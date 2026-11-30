@@ -1,3 +1,4 @@
+import type { RunnerReport } from "../runner.js";
 import type { Installation, JsonObject, NonEmpty, TelarSpecV1 } from "../spec.js";
 
 type Rec<V = unknown> = Readonly<Record<string, V>>;
@@ -380,8 +381,19 @@ type SeatLabelsOpt = { readonly labels?: Readonly<Record<string, string>> | unde
 export type BindSeatInput<C extends StrRec = StrRec, R extends string = string> = SeatLabelsOpt &
   (
     | { readonly binding: "case"; readonly role: RoleInput<R>; readonly case: keyof C & string }
-    | { readonly binding: "scope"; readonly role: RoleInput<R>; readonly scope: string }
     | { readonly binding: "all"; readonly role: RoleInput<R> }
+    | {
+        readonly binding: "field";
+        readonly role: RoleInput<R>;
+        readonly field: string;
+        readonly value: string;
+      }
+    | {
+        readonly binding: "ancestor";
+        readonly role: RoleInput<R>;
+        readonly protocol: ProtocolInput;
+        readonly case: keyof C & string;
+      }
   );
 
 export interface RoleAvailabilityInput {
@@ -414,6 +426,11 @@ export interface AnswerInput<
   readonly seat: keyof S & string;
   readonly message?: (keyof M & string) | undefined;
   readonly payload: Rec;
+}
+
+export interface RunnerReportInput<S extends StrRec = StrRec> {
+  readonly seat: keyof S & string;
+  readonly report: RunnerReport;
 }
 
 export interface MessageInput<C extends StrRec = StrRec, S extends StrRec = StrRec> {
@@ -566,6 +583,11 @@ export interface ScenarioBuilder<
 
   closeSeat<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
     seat: keyof S & string,
+    options?: StepOptions<C, S, M, E>,
+  ): ScenarioBuilder<C, S, M>;
+
+  runnerReport<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
+    input: RunnerReportInput<S>,
     options?: StepOptions<C, S, M, E>,
   ): ScenarioBuilder<C, S, M>;
 

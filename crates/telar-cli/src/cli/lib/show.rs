@@ -15,7 +15,7 @@ use telar_core::case::{
     Engine, OpenDebt, ReceiptKind, SeatBrief, SeatDelivery, SeatMessage,
 };
 use telar_core::protocol::{BriefPiece, CaseId, FactId, LabelValue, data_map_to_value};
-use telar_core::seat::{SeatBinding, SeatId, SeatPhase, SeatRecord};
+use telar_core::seat::{SeatId, SeatKey, SeatPhase, SeatRecord};
 use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_store::sqlite::SqliteTrailStore;
@@ -39,7 +39,7 @@ pub(super) fn parse_show_args(rest: &[String], verb: Verb) -> Result<ShowArgs, S
         (Verb::Read, [message]) if !message.starts_with('-') => FactId::new(message)
             .map(ShowArgs::Read)
             .map_err(|e| format!("INVALID_MESSAGE: {e}")),
-        (Verb::Show, _) => Err(String::from("usage: telar show [<query>]")),
+        (Verb::Show, _) => Err(String::from("usage: telar show [<query> [<arg>...]]")),
         (Verb::Read, _) => Err(String::from("usage: telar read <message>")),
     }
 }
@@ -161,11 +161,16 @@ fn debt_value(debt: &OpenDebt) -> Value {
     value
 }
 
-fn binding_value(binding: &SeatBinding) -> Value {
+fn binding_value(binding: &SeatKey) -> Value {
     match binding {
-        SeatBinding::Case { case_id } => json!({"kind": "case", "case": case_id.as_str()}),
-        SeatBinding::Scope { scope } => json!({"kind": "scope", "scope": scope.as_str()}),
-        SeatBinding::All => json!({"kind": "all"}),
+        SeatKey::Case { case_id } => json!({"kind": "case", "case": case_id.as_str()}),
+        SeatKey::All => json!({"kind": "all"}),
+        SeatKey::Field { field, value } => {
+            json!({"kind": "field", "field": field.as_str(), "value": value.as_str()})
+        }
+        SeatKey::Ancestor { protocol, case_id } => {
+            json!({"kind": "ancestor", "protocol": protocol.as_str(), "case": case_id.as_str()})
+        }
     }
 }
 

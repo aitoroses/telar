@@ -1,8 +1,11 @@
 use super::HostStdError;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::BTreeMap;
-use telar_core::protocol::{ExactJson, JsonNumber, parse_exact_json};
+use telar_core::case::{Engine, EngineError};
+use telar_core::protocol::{ExactJson, JsonNumber, NonEmptyString, parse_exact_json};
+use telar_core::seat::SeatId;
+use telar_core::trail::{Entry, TrailStore, Work};
+use telar_core::world::Clock;
 
 pub const CLAUDE_CODE_RUNNER_ID: &str = "telar.std/runner/claude-code/1";
 
@@ -16,65 +19,58 @@ pub enum RunnerState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum SeatContextBinding {
-    All,
-    Scope { scope: String },
-    Case { case: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CaseSeatRef {
-    pub seat: String,
-    pub role: String,
-    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
-    pub runner_ref: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CaseContext {
-    pub id: String,
-    pub protocol: String,
-    pub state: String,
-    pub data: Value,
-    pub seats: Vec<CaseSeatRef>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SeatContext {
+pub struct SeatRef {
     pub installation: String,
     pub seat: String,
     pub role: String,
-    pub binding: SeatContextBinding,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub case: Option<CaseContext>,
-    #[serde(default)]
-    pub lineage: Vec<CaseContext>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RunnerWork {
-    pub id: String,
-    pub started_at: String,
-    pub ended_at: String,
+struct WireWork {
+    id: String,
+    started_at: String,
+    ended_at: String,
     #[serde(default)]
-    pub readings: BTreeMap<String, f64>,
+    readings: BTreeMap<String, serde_json::Number>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RunnerReport {
+struct WireReport {
     #[serde(rename = "ref")]
+    runner_ref: String,
+    state: RunnerState,
+    #[serde(default)]
+    holder: BTreeMap<String, String>,
+    #[serde(default)]
+    work: Vec<WireWork>,
+}
+
+impl WireWork {
+    fn into_work(self) -> Option<Work> {
+        let text = |v: &str| NonEmptyString::new(v).ok();
+        let readings = self
+            .readings
+            .iter()
+            .map(|(k, v)| Some((text(k)?, JsonNumber::parse(&v.to_string()).ok()?)))
+            .collect::<Option<_>>()?;
+        Some(Work {
+            id: text(&self.id)?,
+            started_at: text(&self.started_at)?,
+            ended_at: text(&self.ended_at)?,
+            readings,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerReport {
     pub runner_ref: String,
     pub state: RunnerState,
-    #[serde(default)]
-    pub labels: BTreeMap<String, String>,
-    #[serde(default)]
-    pub work: Vec<RunnerWork>,
+    pub holder: BTreeMap<String, String>,
+    pub work: Vec<Work>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -116,29 +112,65 @@ impl SeatRunnerState {
     }
 }
 
-pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
-    let report: RunnerReport =
-        serde_json::from_str(json).map_err(|err| HostStdError::InvalidRunnerOutput {
-            message: err.to_string(),
-        })?;
-    if report.runner_ref.is_empty() {
-        return Err(HostStdError::InvalidRunnerOutput {
-            message: String::from("report.ref must be a non-empty string"),
-        });
-    }
+pub fn record_report<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    seat_id: &SeatId,
+    report: &RunnerReport,
+) -> Result<Vec<Entry>, EngineError> {
+    let mut entries = hold_reported(engine, seat_id, report)?;
     for work in &report.work {
-        if work.id.is_empty() || work.started_at.is_empty() || work.ended_at.is_empty() {
-            return Err(HostStdError::InvalidRunnerOutput {
-                message: String::from("report.work requires non-empty id, startedAt, and endedAt"),
-            });
-        }
-        if work.readings.values().any(|v| !v.is_finite()) {
-            return Err(HostStdError::InvalidRunnerOutput {
-                message: String::from("report.work.readings values must be finite numbers"),
-            });
+        entries.extend(engine.record_work(seat_id, work.clone())?);
+    }
+    Ok(entries)
+}
+
+fn hold_reported<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    seat_id: &SeatId,
+    report: &RunnerReport,
+) -> Result<Vec<Entry>, EngineError> {
+    if report.holder.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut holder = engine
+        .seats()
+        .get(seat_id)
+        .map_or_default(|seat| seat.holder().clone());
+    for (key, value) in &report.holder {
+        if let (Ok(k), Ok(v)) = (
+            NonEmptyString::new(key.as_str()),
+            NonEmptyString::new(value.as_str()),
+        ) {
+            holder.insert(k, v);
         }
     }
-    Ok(report)
+    engine.hold_seat(seat_id, holder)
+}
+
+pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
+    let invalid = |message: String| HostStdError::InvalidRunnerOutput { message };
+    let wire: WireReport = serde_json::from_str(json).map_err(|err| invalid(err.to_string()))?;
+    if wire.runner_ref.is_empty() {
+        return Err(invalid(String::from(
+            "report.ref must be a non-empty string",
+        )));
+    }
+    let work = wire
+        .work
+        .into_iter()
+        .map(WireWork::into_work)
+        .collect::<Option<_>>()
+        .ok_or_else(|| {
+            invalid(String::from(
+                "report.work requires non-empty id, startedAt, endedAt and reading names",
+            ))
+        })?;
+    Ok(RunnerReport {
+        runner_ref: wire.runner_ref,
+        state: wire.state,
+        holder: wire.holder,
+        work,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -204,30 +236,35 @@ pub fn parse_claude_report(
     let runner_ref = opt_non_empty(&parsed, "session_id")
         .unwrap_or(fallback_ref)
         .to_owned();
-    let mut labels = BTreeMap::from([
+    let mut holder = BTreeMap::from([
         (String::from("runner"), String::from("claude-code")),
         (String::from("runtime"), String::from("claude-code")),
     ]);
     if let Some(m) = opt_non_empty(&parsed, "model").or(options.model.as_deref()) {
-        labels.insert(String::from("model"), m.to_owned());
+        holder.insert(String::from("model"), m.to_owned());
     }
     if let Some(e) = &options.effort {
-        labels.insert(String::from("effort"), e.clone());
+        holder.insert(String::from("effort"), e.clone());
     }
     let work_id = opt_non_empty(&parsed, "uuid").map_or_else(
         || format!("{runner_ref}:turn:{}", timing.turn_seq),
         ToOwned::to_owned,
     );
-    let work = vec![RunnerWork {
-        id: work_id,
-        started_at: timing.started_at.to_owned(),
-        ended_at: timing.ended_at.to_owned(),
+    let text = |v: &str| {
+        NonEmptyString::new(v).map_err(|err| HostStdError::InvalidRunnerOutput {
+            message: err.to_string(),
+        })
+    };
+    let work = vec![Work {
+        id: text(&work_id)?,
+        started_at: text(timing.started_at)?,
+        ended_at: text(timing.ended_at)?,
         readings: extract_claude_readings(&parsed),
     }];
     Ok(RunnerReport {
         runner_ref,
         state: RunnerState::Idle,
-        labels,
+        holder,
         work,
     })
 }
@@ -239,19 +276,16 @@ fn opt_non_empty<'a>(parsed: &'a ExactJson, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn extract_claude_readings(parsed: &ExactJson) -> BTreeMap<String, f64> {
+fn extract_claude_readings(parsed: &ExactJson) -> BTreeMap<NonEmptyString, JsonNumber> {
     let mut readings = BTreeMap::new();
-    let num = |raw: Option<&ExactJson>| {
-        raw.and_then(ExactJson::as_number)
-            .map(JsonNumber::as_f64)
-            .filter(|n| n.is_finite())
+    let num = |raw: Option<&ExactJson>| raw.and_then(ExactJson::as_number).cloned();
+    let mut put = |name: &str, value: Option<JsonNumber>| {
+        if let (Ok(key), Some(v)) = (NonEmptyString::new(name), value) {
+            readings.insert(key, v);
+        }
     };
-    if let Some(usd) = num(parsed.get("total_cost_usd")) {
-        readings.insert(String::from("usd"), usd);
-    }
-    if let Some(ms) = num(parsed.get("duration_ms")) {
-        readings.insert(String::from("durationMs"), ms);
-    }
+    put("usd", num(parsed.get("total_cost_usd")));
+    put("durationMs", num(parsed.get("duration_ms")));
     if let Some(usage) = parsed.get("usage") {
         for (src, dst) in [
             ("input_tokens", "tokens.input"),
@@ -259,9 +293,7 @@ fn extract_claude_readings(parsed: &ExactJson) -> BTreeMap<String, f64> {
             ("cache_read_input_tokens", "tokens.cacheRead"),
             ("cache_creation_input_tokens", "tokens.cacheWrite"),
         ] {
-            if let Some(val) = num(usage.get(src)) {
-                readings.insert(String::from(dst), val);
-            }
+            put(dst, num(usage.get(src)));
         }
     }
     readings
@@ -320,31 +352,32 @@ mod tests {
         state.apply_wake(&RunnerReport {
             runner_ref: String::from("thread-1"),
             state: RunnerState::Working,
-            labels: BTreeMap::from([(String::from("runner"), String::from("fake"))]),
+            holder: BTreeMap::from([(String::from("runner"), String::from("fake"))]),
             work: Vec::new(),
         });
         assert_eq!(state.completed_turns, 0);
-        let w = RunnerWork {
-            id: String::from("w-1"),
-            started_at: String::from("2026-11-30T10:00:00Z"),
-            ended_at: String::from("2026-11-30T10:00:05Z"),
-            readings: BTreeMap::from([(String::from("usd"), 0.25)]),
+        let text = |v: &str| NonEmptyString::new(v).unwrap();
+        let w = Work {
+            id: text("w-1"),
+            started_at: text("2026-11-30T10:00:00Z"),
+            ended_at: text("2026-11-30T10:00:05Z"),
+            readings: BTreeMap::new(),
         };
         assert!(!state.apply_poll(&RunnerReport {
             runner_ref: String::from("thread-1"),
             state: RunnerState::Idle,
-            labels: BTreeMap::new(),
+            holder: BTreeMap::new(),
             work: vec![w.clone()],
         }));
         assert!(!state.apply_poll(&RunnerReport {
             runner_ref: String::from("thread-1"),
             state: RunnerState::Idle,
-            labels: BTreeMap::new(),
+            holder: BTreeMap::new(),
             work: vec![w],
         }));
         assert_eq!(state.completed_turns, 1);
         let stored = serde_json::to_string(&state).unwrap();
-        assert!(!stored.contains("labels") && !stored.contains("work"));
+        assert!(!stored.contains("holder") && !stored.contains("work"));
     }
 
     #[test]
@@ -366,8 +399,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rep.runner_ref, "sess_7");
-        assert_eq!(rep.work[0].readings.get("usd"), Some(&0.42));
-        assert_eq!(rep.work[0].readings.get("tokens.cacheWrite"), None);
+        let reading = |k: &str| {
+            rep.work[0]
+                .readings
+                .get(&NonEmptyString::new(k).unwrap())
+                .map(JsonNumber::as_f64)
+        };
+        assert_eq!(reading("usd"), Some(0.42));
+        assert_eq!(reading("tokens.cacheWrite"), None);
         assert_eq!(
             format_utc_iso(1_767_225_600_250),
             "2026-01-01T00:00:00.250Z"

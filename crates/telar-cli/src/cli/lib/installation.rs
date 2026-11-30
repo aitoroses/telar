@@ -1,7 +1,7 @@
 use super::config_imports::{exports_declare, parse_imports};
 use super::grant_for_path;
 use super::home::files_for_dir;
-use super::js_transport::{JsFactory, JsTransport};
+use super::js_transport::{JsFactory, JsTransport, installation_capabilities};
 use super::lock_schema::validate_lock_document;
 use super::refusal::cli_refusal;
 use super::release::GitHubRelease;
@@ -74,7 +74,9 @@ pub(super) fn verified_installation() -> Result<Option<VerifiedInstallation>, Re
     verified_installation_in(&cwd)
 }
 
-fn verified_installation_in(dir: &Path) -> Result<Option<VerifiedInstallation>, Refusal> {
+pub(super) fn verified_installation_in(
+    dir: &Path,
+) -> Result<Option<VerifiedInstallation>, Refusal> {
     let files = files_for_dir(dir).map_err(installation_error)?;
     let config = match files.read_to_string(CONFIG) {
         Ok(config) => config,
@@ -222,7 +224,8 @@ pub(super) fn plugin_factory_with_transport(
     let failed = |err| format!("INSTALLATION_PLUGIN: {source}: {err}");
     let declared = transport.declaration();
     let namespace = DeclaredPlugin::installation_namespace(declared).map_err(failed)?;
-    DeclaredPlugin::from_declare(&namespace, &BTreeSet::new(), declared.clone()).map_err(failed)?;
+    DeclaredPlugin::from_declare(&namespace, &installation_capabilities(), declared.clone())
+        .map_err(failed)?;
     Ok((namespace, Arc::new(JsFactory::new(module, transport))))
 }
 

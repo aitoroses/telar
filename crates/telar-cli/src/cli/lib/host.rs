@@ -14,6 +14,7 @@ use super::host_runner::{
 use super::installation::verify_locked_imports;
 use super::refusal::render_refusal;
 use super::show::{ended_seat_ids, host_view_with_home, uncovered_debts};
+use super::sources::{SourceReports, poll_sources};
 use super::{Streams, default_evaluators, default_validators};
 use core::slice;
 use core::time::Duration;
@@ -24,15 +25,14 @@ use std::io::{self, Write};
 use std::rc::Rc;
 use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt};
 use telar_core::protocol::{
-    CaseId, LabelKey, LabelValue, NonEmptyString, RoleName, data_map_to_value,
+    CaseId, FieldName, LabelKey, LabelValue, NonEmptyString, RoleName, data_map_to_value,
 };
-use telar_core::seat::{SeatBinding, SeatId, SeatLabels};
+use telar_core::seat::{LEGACY_SCOPE_FIELD, SeatId, SeatKey, SeatLabels};
 use telar_core::world::{Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::RunEvaluators;
-use telar_std::host::{CaseContext, CaseSeatRef, SeatContext, SeatContextBinding};
 use telar_std::observe::{ObserverAnswer, ObserverContext, SecretResolver, run_observer};
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -102,7 +102,12 @@ fn run_once<O: Write, E: Write>(
     home: &InstallationHome,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    match execute_pass(config, plugins, home, streams.err) {
+    match execute_pass(
+        config,
+        plugins,
+        home,
+        (&mut SourceReports::default(), streams.err),
+    ) {
         Ok(view_json) => {
             writeln!(streams.out, "{view_json}")?;
             Ok(ExitCode::SUCCESS)
@@ -122,8 +127,9 @@ fn run_loop<O: Write, E: Write>(
         Err(msg) => return fail_err(streams.err, &msg),
     };
     let interval = Duration::from_millis(config.poll_interval_ms);
+    let mut reports = SourceReports::default();
     loop {
-        if let Err(msg) = execute_pass(config, plugins, home, streams.err) {
+        if let Err(msg) = execute_pass(config, plugins, home, (&mut reports, streams.err)) {
             return fail_err(streams.err, &msg);
         }
         clock.wait_interval(interval);
@@ -178,7 +184,7 @@ fn execute_pass(
     config: &HostConfig,
     plugin_set: &PluginSet,
     home: &InstallationHome,
-    err: &mut impl Write,
+    (reports, err): (&mut SourceReports, &mut impl Write),
 ) -> Result<String, String> {
     let trail = home.trail_path_str()?;
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(plugin_set))));
@@ -188,8 +194,8 @@ fn execute_pass(
         plugins,
         slice::from_ref(config.spec.cases()),
     )?;
-    let seats = prepare_pass_state(&mut opened, config, home, err)?;
-    run_seat_nudge_pass(config, home, &seats)?;
+    let seats = prepare_pass_state(&mut opened, config, home, (reports, err))?;
+    run_seat_nudge_pass(config, home, &mut opened, &seats)?;
     let ended = close_ended_seats(&mut opened, config, home)?;
     end_closed_seats(config, home, &ended)?;
     let view = host_view_with_home(&opened.engine, Some(home))?;
@@ -201,10 +207,11 @@ fn prepare_pass_state(
     opened: &mut OpenedTrail,
     config: &HostConfig,
     home: &InstallationHome,
-    err: &mut impl Write,
+    (reports, err): (&mut SourceReports, &mut impl Write),
 ) -> Result<Vec<ActiveSeatInfo>, String> {
     advance_live_clock(opened)?;
     open_initial_cases(opened, &config.initial_cases)?;
+    poll_sources(opened, config, reports, err)?;
     observe_awaited_checks(opened, config, home, err)?;
     let _ = execute_pending_actions(opened, config, home)?;
     bind_unseated_debts(opened, config)?;
@@ -218,7 +225,9 @@ fn advance_live_clock(opened: &mut OpenedTrail) -> Result<(), String> {
     let current = opened.engine.clock_mut().now_utc_ms();
     let next = TimestampMs::new(wall.as_i64().max(current.as_i64()));
     opened.engine.clock_mut().set(next);
-    drop(opened.engine.advance_clock().map_err(|e| engine_err(&e))?);
+    if opened.engine.next_deadline().is_some_and(|due| due < next) {
+        drop(opened.engine.advance_clock().map_err(|e| engine_err(&e))?);
+    }
     Ok(())
 }
 
@@ -327,7 +336,7 @@ fn bind_unseated_debts(opened: &mut OpenedTrail, config: &HostConfig) -> Result<
         return Ok(());
     }
     let mut existing = existing_seat_keys(&opened.engine);
-    let mut to_bind: Vec<(RoleName, SeatBinding, SeatLabels)> = Vec::new();
+    let mut to_bind: Vec<(RoleName, SeatKey, SeatLabels)> = Vec::new();
     for debt in &unseated {
         if !debt.is_waiting() || is_manual_role(config, debt.role().as_str()) {
             continue;
@@ -358,19 +367,23 @@ fn is_manual_role(config: &HostConfig, role: &str) -> bool {
         .is_some_and(|r| r.mode == SeatingMode::Manual)
 }
 
-fn resolve_binding(engine: &TrailEngine, config: &HostConfig, debt: &OpenDebt) -> SeatBinding {
+fn resolve_binding(engine: &TrailEngine, config: &HostConfig, debt: &OpenDebt) -> SeatKey {
     let configured = config
         .seating
         .roles
         .get(debt.role().as_str())
         .and_then(|r| r.binding);
     match configured {
-        Some(BindingChoice::All) => SeatBinding::All,
-        Some(BindingChoice::Case) | None => SeatBinding::Case {
+        Some(BindingChoice::All) => SeatKey::All,
+        Some(BindingChoice::Case) | None => SeatKey::Case {
             case_id: debt.case_id().clone(),
         },
         Some(BindingChoice::Scope) => scope_for_case(engine, debt.case_id())
-            .map_or(SeatBinding::All, |scope| SeatBinding::Scope { scope }),
+            .zip(FieldName::new(LEGACY_SCOPE_FIELD).ok())
+            .map_or(SeatKey::All, |(value, field)| SeatKey::Field {
+                field,
+                value,
+            }),
     }
 }
 
@@ -409,11 +422,12 @@ fn existing_seat_keys(engine: &TrailEngine) -> BTreeSet<String> {
         .collect()
 }
 
-fn seat_dedup_key(role: &RoleName, binding: &SeatBinding, labels: &SeatLabels) -> String {
+fn seat_dedup_key(role: &RoleName, binding: &SeatKey, labels: &SeatLabels) -> String {
     let bind = match binding {
-        SeatBinding::All => String::from("all"),
-        SeatBinding::Scope { scope } => format!("scope:{scope}"),
-        SeatBinding::Case { case_id } => format!("case:{case_id}"),
+        SeatKey::All => String::from("all"),
+        SeatKey::Case { case_id } => format!("case:{case_id}"),
+        SeatKey::Field { field, value } => format!("field:{field}={value}"),
+        SeatKey::Ancestor { protocol, case_id } => format!("ancestor:{protocol}:{case_id}"),
     };
     let lbls: Vec<String> = labels
         .iter()
@@ -431,92 +445,13 @@ fn collect_active_seat_info(engine: &TrailEngine, config: &HostConfig) -> Vec<Ac
         let debts = engine.seat_debts(seat_id);
         let messages = engine.seat_messages(seat_id);
         let (work, debt_lines, unread_lines) = build_seat_work(seat_id.as_str(), &debts, &messages);
-        let context = build_seat_context(engine, config, seat_id, record.role(), record.binding());
         out.push(ActiveSeatInfo {
             id: seat_id.as_str().to_owned(),
             role: record.role().as_str().to_owned(),
-            context,
             work,
             debt_lines,
             unread_lines,
         });
-    }
-    out
-}
-
-fn build_seat_context(
-    engine: &TrailEngine,
-    config: &HostConfig,
-    seat_id: &SeatId,
-    role: &RoleName,
-    binding: &SeatBinding,
-) -> SeatContext {
-    let (ctx_binding, bound_case, lineage) = match binding {
-        SeatBinding::All => (SeatContextBinding::All, None, Vec::new()),
-        SeatBinding::Scope { scope } => (
-            SeatContextBinding::Scope {
-                scope: scope.as_str().to_owned(),
-            },
-            None,
-            Vec::new(),
-        ),
-        SeatBinding::Case { case_id } => {
-            let bound = build_case_context(engine, case_id);
-            let ancestors = collect_lineage(engine, case_id);
-            (
-                SeatContextBinding::Case {
-                    case: case_id.as_str().to_owned(),
-                },
-                bound,
-                ancestors,
-            )
-        }
-    };
-    SeatContext {
-        installation: config.name.clone(),
-        seat: seat_id.as_str().to_owned(),
-        role: role.as_str().to_owned(),
-        binding: ctx_binding,
-        case: bound_case,
-        lineage,
-    }
-}
-
-fn build_case_context(engine: &TrailEngine, case_id: &CaseId) -> Option<CaseContext> {
-    let snap = engine.snapshot(case_id)?;
-    let seats = engine
-        .seats()
-        .iter()
-        .filter(
-            |(_, r)| matches!(r.binding(), SeatBinding::Case { case_id: cid } if cid == case_id),
-        )
-        .map(|(sid, r)| CaseSeatRef {
-            seat: sid.as_str().to_owned(),
-            role: r.role().as_str().to_owned(),
-            runner_ref: None,
-        })
-        .collect();
-    Some(CaseContext {
-        id: snap.id().as_str().to_owned(),
-        protocol: snap.protocol().as_str().to_owned(),
-        state: snap.state().as_str().to_owned(),
-        data: data_map_to_value(snap.data()),
-        seats,
-    })
-}
-
-fn collect_lineage(engine: &TrailEngine, start: &CaseId) -> Vec<CaseContext> {
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::from([start.clone()]);
-    let mut cursor = engine.snapshot(start).and_then(|s| s.parent().cloned());
-    while let Some(cid) = cursor {
-        if !seen.insert(cid.clone()) {
-            break;
-        }
-        if let Some(ctx) = build_case_context(engine, &cid) {
-            out.push(ctx);
-        }
-        cursor = engine.snapshot(&cid).and_then(|s| s.parent().cloned());
     }
     out
 }

@@ -5,12 +5,12 @@ mod tests {
         DebtSubject::State, Engine, EngineError, ReplayError, replay_from_store,
     };
     use telar_core::protocol::{
-        CaseId, DataMap, ExactJson, InstallationSpec, LabelKey, LabelValue, ProtocolName, RoleName,
-        SpecProblem, StoredInstallationSpec, ValidatorRegistry, canonicalize_json,
-        parse_exact_json, sha256_hex,
+        CaseId, DataMap, ExactJson, InstallationSpec, LabelKey, LabelValue, NonEmptyString,
+        ProtocolName, RoleName, SpecProblem, StoredInstallationSpec, ValidatorRegistry,
+        canonicalize_json, parse_exact_json, sha256_hex,
     };
-    use telar_core::seat::{SeatBinding, SeatId, SeatLabels};
-    use telar_core::trail::{StoredEntry, TrailStore};
+    use telar_core::seat::{SeatHolder, SeatId, SeatKey, SeatLabels};
+    use telar_core::trail::{StoredEntry, TrailStore, Work};
     use telar_core::world::TimestampMs;
     use telar_core::world::{ManualClock, NoEvaluators};
 
@@ -63,7 +63,7 @@ mod tests {
         role: &str,
         labels: SeatLabels,
     ) -> Result<SeatId, EngineError> {
-        eng.bind_seat_with_labels(role_name(role), SeatBinding::All, labels)
+        eng.bind_seat_with_labels(role_name(role), SeatKey::All, labels)
             .map(|bound| bound.seat_id)
     }
 
@@ -348,6 +348,108 @@ mod tests {
             matches!(err, ReplayError::UnjustifiedTransition { .. }),
             "{err:?}"
         );
+    }
+
+    fn holder(pairs: &[(&str, &str)]) -> SeatHolder {
+        pairs
+            .iter()
+            .map(|(k, v)| {
+                (
+                    NonEmptyString::new(*k).unwrap(),
+                    NonEmptyString::new(*v).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_holder_change_is_a_new_seat_bound_that_keeps_the_seats_authority() {
+        let mut eng = engine();
+        let case = open(&mut eng, "alpha");
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        let opus = holder(&[("model", "claude-opus-5-5"), ("thread", "t-1")]);
+        assert_eq!(eng.hold_seat(&cheap, opus.clone()).unwrap().len(), 1);
+        assert_eq!(eng.hold_seat(&cheap, opus.clone()).unwrap().len(), 0);
+        let sonnet = holder(&[("model", "sonnet"), ("thread", "t-1")]);
+        assert_eq!(eng.hold_seat(&cheap, sonnet.clone()).unwrap().len(), 1);
+        eng.admit_answer(&case, &cheap, State, &say("x"))
+            .and_then(|admitted| eng.submit_answer(&cheap, admitted))
+            .unwrap();
+        let replayed = replay_from_store(eng.store(), eng.validators()).unwrap();
+        assert_eq!(replayed.seats(), eng.seats());
+        assert_eq!(eng.seats().get(&cheap).unwrap().holder(), &sonnet);
+        let unknown = SeatId::new("s-000099").unwrap();
+        assert!(matches!(
+            eng.hold_seat(&unknown, opus),
+            Err(EngineError::UnknownSeat { .. })
+        ));
+    }
+
+    #[test]
+    fn replay_refuses_a_later_seat_bound_that_changes_more_than_the_holder() {
+        let mut eng = engine();
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        eng.hold_seat(&cheap, holder(&[("model", "sonnet")]))
+            .unwrap();
+        let relabelled = forged(&eng, |entry| {
+            if entry.kind == "seat-bound" && entry.payload.get("holder").is_some() {
+                set_value(
+                    entry,
+                    "labels",
+                    parse_exact_json(r#"{"rung":"strong"}"#).unwrap(),
+                );
+            }
+        });
+        let unchanged = forged(&eng, |entry| {
+            if entry.kind == "seat-bound" {
+                set_value(
+                    entry,
+                    "holder",
+                    parse_exact_json(r#"{"model":"sonnet"}"#).unwrap(),
+                );
+            }
+        });
+        for store in [relabelled, unchanged] {
+            let err = replay_from_store(&store, &ValidatorRegistry::new()).unwrap_err();
+            assert!(matches!(err, ReplayError::DuplicateSeat { .. }), "{err:?}");
+        }
+    }
+
+    fn work(id: &str) -> Work {
+        let text = |v: &str| NonEmptyString::new(v).unwrap();
+        let usd = parse_exact_json("0.25")
+            .unwrap()
+            .as_number()
+            .unwrap()
+            .clone();
+        Work {
+            id: text(id),
+            started_at: text("2026-11-30T10:00:00Z"),
+            ended_at: text("2026-11-30T10:00:05Z"),
+            readings: [(text("usd"), usd)].into(),
+        }
+    }
+
+    #[test]
+    fn work_is_recorded_once_per_seat_and_replay_refuses_a_second() {
+        let mut eng = engine();
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        let strong = seat(&mut eng, "lead", rung("strong")).unwrap();
+        assert_eq!(eng.record_work(&cheap, work("w-1")).unwrap().len(), 1);
+        assert_eq!(eng.record_work(&cheap, work("w-1")).unwrap().len(), 0);
+        assert_eq!(eng.record_work(&strong, work("w-1")).unwrap().len(), 1);
+        assert_eq!(eng.record_work(&cheap, work("w-2")).unwrap().len(), 1);
+        let replayed = replay_from_store(eng.store(), eng.validators()).unwrap();
+        assert_eq!(replayed.seats(), eng.seats());
+        let repeated = forged(&eng, |entry| {
+            if entry.kind == "work-recorded"
+                && entry.payload.get("work_id").and_then(ExactJson::as_str) == Some("w-2")
+            {
+                set_value(entry, "work_id", ExactJson::String(String::from("w-1")));
+            }
+        });
+        let err = replay_from_store(&repeated, &ValidatorRegistry::new()).unwrap_err();
+        assert!(matches!(err, ReplayError::DuplicateWork { .. }), "{err:?}");
     }
 
     const OUTER: &str = r#""outer":{"states":["start","waiting","closed"],"start":"start","final":["closed"],"data":"open","openData":"open","children":["p"],"steps":[{"name":"spawn","from":"start","to":"waiting","needs":[],"then":[{"kind":"open-child","protocol":"p","forRole":"lead","dataMap":{"input":{"$field":"input"}HASH}}]},{"name":"finish","from":"waiting","to":"closed","needs":[{"kind":"answer","roles":["lead"],"shape":"answer"}],"then":[]}]},"#;

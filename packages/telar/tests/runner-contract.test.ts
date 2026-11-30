@@ -1,0 +1,213 @@
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { checkRunner } from "../src/contract.js";
+import {
+  CLAUDE_CODE_RUNNER_ID,
+  defineRunner,
+  type RunnerReport,
+  type StandardSchema,
+  type WorldPowers,
+} from "../src/spec.js";
+import { telarBinary, withScratchDir } from "./telar-bin.js";
+
+const fakeOptions: StandardSchema<{ readonly model?: string }> = {
+  "~standard": {
+    version: 1,
+    vendor: "acme",
+    validate(raw) {
+      if (raw === undefined) return { value: {} };
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw))
+        return { issues: [{ message: "must be object" }] };
+      const out: { model?: string } = {};
+      for (const [k, v] of Object.entries(raw)) {
+        if (k !== "model") return { issues: [{ path: [k], message: `unknown ${k}` }] };
+        if (typeof v !== "string" || !v) return { issues: [{ path: [k], message: "empty model" }] };
+        out.model = v;
+      }
+      return { value: out };
+    },
+  },
+};
+
+const WORK = [
+  {
+    id: "w-1",
+    startedAt: "2026-11-30T10:00:00Z",
+    endedAt: "2026-11-30T10:00:02Z",
+    readings: { usd: 0.05 },
+  },
+] as const;
+
+const OK_POWERS: WorldPowers = {
+  process: (req) => ({
+    exitCode: 0,
+    stdout: req.args?.[0] === "spawn" ? "thread-1" : "{}",
+    stderr: "",
+  }),
+};
+
+function makeJsFakeRunner() {
+  let phase: "working" | "work" | "ended" = "working";
+  const endedRefs: string[] = [];
+  const runner = defineRunner({
+    id: "acme/runner/fake/1",
+    options: fakeOptions,
+    wake({ seat, prompt, ref, options }, p) {
+      const out = p.process({
+        executable: "fake-agent",
+        args: ref ? ["tell", ref] : ["spawn", seat.seat],
+        stdin: prompt,
+      });
+      return {
+        ref: ref ?? out.stdout.trim(),
+        state: "working",
+        holder: { runner: "fake", ...(options.model ? { model: options.model } : {}) },
+      };
+    },
+    poll({ ref }, p) {
+      p.process({ executable: "fake-agent", args: ["poll", ref] });
+      return phase === "ended"
+        ? { ref, state: "ended" }
+        : phase === "work"
+          ? { ref, state: "idle", work: WORK }
+          : { ref, state: "working" };
+    },
+    end({ ref }, p) {
+      p.process({ executable: "fake-agent", args: ["end", ref] });
+      endedRefs.push(ref);
+    },
+  });
+  return { runner, endedRefs, setPhase: (p: "working" | "work" | "ended") => (phase = p) };
+}
+
+const brokenWith = (report: RunnerReport) =>
+  defineRunner({
+    id: "acme/runner/broken/1",
+    options: fakeOptions,
+    wake: ({ ref }, p) => (
+      p.process({ executable: "fake-agent", args: ["wake"] }),
+      ref ? { ref, state: "idle" } : report
+    ),
+    poll: ({ ref }) => ({ ref, state: "idle", work: WORK }),
+    end: () => {},
+  });
+
+const CLAUDE_INSTALL = `import { answer, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from "telar/spec";
+const w = role("worker", { view: "all" });
+const ops = defineClass("ops", { authorized: [w] });
+const work = protocol("work", { data: fields({ title: t.string({ nonEmpty: true }) }), states: ["open", "done"], start: "open", final: ["done"], steps: [step("finish", { from: "open", to: "done", needs: [answer(w, contract("empty", {}))] })] });
+export const acme = defineInstallation({ name: "acme", spec: ({ name }) => installation({ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work], roster: { seating: {}, caps: {}, grants: { "telar.std": { process: [{ executable: "claude", argsPrefix: [] }] } } } }) });
+export const { declare, call } = acme;
+`;
+
+describe("checkRunner (telar/contract)", () => {
+  it("passes for a JS runner built with defineRunner", () => {
+    const fake = makeJsFakeRunner();
+    expect(
+      checkRunner(fake.runner, {
+        options: { model: "sonnet" },
+        invalidOptions: [
+          { options: { bogus: "x" }, path: ["bogus"] },
+          { options: { model: "" }, path: ["model"] },
+        ],
+        powers: OK_POWERS,
+        onPhase: (p) => fake.setPhase(p),
+      }),
+    ).toEqual([]);
+    expect(fake.endedRefs).toEqual(["thread-1"]);
+  });
+
+  it("refuses empty ref, missing grant, unknown report keys, invalid holder, and invalid work", () => {
+    const rulesOf = (r: ReturnType<typeof brokenWith>) =>
+      checkRunner(r, { options: {}, powers: OK_POWERS }).map((v) => v.rule);
+    const noRef = defineRunner({
+      id: "acme/runner/broken/1",
+      options: fakeOptions,
+      wake: () => ({ ref: "", state: "working" }),
+      poll: ({ ref }) => ({ ref, state: "idle" }),
+      end: () => {},
+    });
+    expect(rulesOf(noRef)).toEqual(expect.arrayContaining(["wake", "grant"]));
+    const legacy = { ref: "r-1", state: "idle" as const, labels: { runner: "old" } };
+    expect(rulesOf(brokenWith(legacy))).toContain("report");
+    expect(rulesOf(brokenWith({ ref: "r-1", state: "idle", holder: { runner: "" } }))).toContain(
+      "holder",
+    );
+    expect(rulesOf(brokenWith({ ref: "r-1", state: "idle", holder: { "": "claude" } }))).toContain(
+      "holder",
+    );
+    const badWorkItem = {
+      id: "w-1",
+      startedAt: "",
+      endedAt: "2026-11-30T10:00:01Z",
+      readings: { usd: Number.NaN },
+      extra: true,
+    };
+    const workMsgs = checkRunner(brokenWith({ ref: "r-1", state: "idle", work: [badWorkItem] }), {
+      options: {},
+      powers: OK_POWERS,
+    })
+      .filter((v) => v.rule === "work")
+      .map((v) => v.message);
+    expect(workMsgs).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("unknown key"),
+        expect.stringContaining("startedAt"),
+        expect.stringContaining("finite"),
+      ]),
+    );
+  });
+
+  it("records the Rust claude-code runner argv and TELAR_SEAT parity baseline", () => {
+    withScratchDir("telar-claude-parity-", (root) => {
+      const bin = telarBinary();
+      const [dir, binDir, logPath] = [join(root, "t"), join(root, "b"), join(root, "c.log")];
+      for (const d of [dir, binDir]) mkdirSync(d, { recursive: true });
+      writeFileSync(
+        join(binDir, "claude"),
+        `#!/bin/sh\n{ printf '%s' "\${TELAR_SEAT:-}"; for a in "$@"; do printf '\\t%s' "$(printf '%s' "$a" | tr '\\n' '|')"; done; printf '\\n'; } >> ${JSON.stringify(logPath)}\nprintf '{"session_id":"sess-42","uuid":"w-1","model":"sonnet","total_cost_usd":0.12,"usage":{"input_tokens":50}}\\n'\n`,
+      );
+      chmodSync(join(binDir, "claude"), 0o755);
+      writeFileSync(join(dir, "installation.mjs"), CLAUDE_INSTALL);
+      const env = {
+        PATH: `${binDir}:/usr/bin:/bin`,
+        XDG_CONFIG_HOME: join(root, "c"),
+        XDG_DATA_HOME: join(root, "d"),
+        XDG_STATE_HOME: join(root, "s"),
+      };
+      execFileSync(bin, ["init", "./installation.mjs"], { cwd: dir, env, stdio: "pipe" });
+      writeFileSync(
+        join(dir, "telar.config.ts"),
+        `import { acme as i } from "./installation.mjs";\nexport default { ...i.config({ name: "acme", seating: { runner: ${JSON.stringify(CLAUDE_CODE_RUNNER_ID)}, options: { model: "sonnet", effort: "high" }, roles: { worker: { binding: "case" } } } }), initialCases: [{ kind: "open", protocol: "work", data: { title: "C" } }] };\n`,
+      );
+      execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });
+      execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });
+
+      const calls = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => line.split("\t"));
+      const [first = [], second = []] = calls;
+      const opts = ["--model", "sonnet", "--effort", "high"];
+      expect(calls).toHaveLength(2);
+      expect([first[0], first[1], ...first.slice(3)]).toEqual([
+        "acme/s-000001",
+        "-p",
+        "--output-format",
+        "json",
+        ...opts,
+      ]);
+      expect([second[0], second[1], ...second.slice(3)]).toEqual([
+        "acme/s-000001",
+        "-p",
+        "--output-format",
+        "json",
+        "--resume",
+        "sess-42",
+        ...opts,
+      ]);
+    });
+  });
+});

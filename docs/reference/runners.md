@@ -1,0 +1,75 @@
+# Seat runners
+
+A seat runner executes a seat's turns in the outside world. `telar` fixes the runner shape, owns the waking policy (`decide_pass`, prompts, `TELAR_SEAT`), and calls only `wake`, `poll`, and `end` on whichever runner a role selects ([ADR 0046](../adr/0046-seat-runners-are-world.md)).
+
+## Shape
+
+```ts
+type RunnerId = `${string}/runner/${string}/${number}`;
+interface Runner<Id extends RunnerId, Options> {
+  readonly id: Id;
+  readonly options: StandardSchema<Options>;
+  wake(input: { seat: { installation: string; seat: string; role: string }; prompt: string; ref?: string; options: Options }, powers: WorldPowers): RunnerReport;
+  poll(input: { ref: string; options: Options }, powers: WorldPowers): RunnerReport;
+  end(input: { ref: string; options: Options }, powers: WorldPowers): void;
+}
+interface RunnerReport {
+  readonly ref: string; readonly state: "working" | "idle" | "ended";
+  readonly holder?: RunnerHolder;
+  readonly work?: readonly { id: string; startedAt: string; endedAt: string; readings: RunnerReadings }[];
+}
+```
+
+- **`holder` / `readings`**: well-known holder keys (`runner`, `model`, `effort`, `account`, `runtime`, `thread`) and reading keys (`tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`). Unknown values are absent, never `0`. `work.id` is unique per `ref`. The host merges each report's `holder` into the seat's holder on the trail ([Trail](trail.md#seat-labels-and-holder)). Each `work` entry not yet on the trail becomes one `work-recorded` fact ([Trail](trail.md#work-and-its-cost)).
+
+## When the host calls `wake`, `poll`, and `end`
+
+Only `telar host` calls these, once per pass, for each active seat:
+
+| When, in a host pass | Call | What the runner does |
+|---|---|---|
+| Seat has new work (digest changed) and no `ref` | `wake` without `ref` | Creates the thread or session from `seat` context and `options`, sends `prompt` |
+| Seat has new work, has a `ref`, and is not `working` | `wake` with `ref` | Tells the same thread or resumes the session |
+| Seat is `working` (or has an active `ref`) | `poll` | Reports `state` (`working` / `idle` / `ended`) and completed `work` |
+| Seat is closed (case ended) or `poll` returns `ended` | `end` | Archives or tears down the thread and clears `ref` |
+
+## Standard runner: `telar.std/runner/claude-code/1`
+
+Default runner when `seating.runner` is omitted. Synchronous: `wake` runs `claude -p <prompt> --output-format json` (adding `--resume <ref>` on follow-up wakes) and returns `state: "idle"` with parsed session id, holder, and cost/token readings. `poll` returns `"idle"`; `end` is a no-op.
+
+- **Options:** `{ model?: string; effort?: string }` (non-empty strings; unknown keys refused).
+- **Grant:** `roster.grants["telar.std"].process` must allow `{ executable: "claude", argsPrefix: [] }`.
+
+## Installation runners and typing chain
+
+Define an installation runner (`<installation>/runner/<name>/<v>`) with `defineRunner` and pass `runners: [...]` and `capabilities: ["process"]` to `defineInstallation` (which fills `runner:wake`, `runner:poll`, `runner:end`), granting binaries under `roster.grants[<installation>].process`. Mistakes fail in the editor first and at `telar check` second, never at `telar host`:
+
+| Link | Type |
+|---|---|
+| runner id | `RunnerId = \`${string}/runner/${string}/${number}\`` (compile-time and run-time check) |
+| runner | `defineRunner<const Id extends RunnerId, O>(...) -> Runner<Id, O>` |
+| installation | `defineInstallation({ runners: [...] })` keeps `runners` as a `const` tuple |
+| team config | `Seating<Runners>` / `SeatingFor<typeof installation>` is a discriminated union on `runner` over declared runners plus std `claude-code` |
+| report | `RunnerHolder` and `RunnerReadings` type the well-known keys over open records |
+
+## Refusals
+
+| Code | When | Fix |
+|---|---|---|
+| `UNKNOWN_RUNNER` | `seating.runner` or `seating.roles.<role>.runner` is unknown | Lists every known std and installation runner id |
+| `INVALID_SEATING` | An option fails the runner's schema or seating shape is invalid | Names the failing option path (e.g. `seating.roles.reviewer.options.model`) |
+| `RUNNER_NOT_FOUND` | The runner executable is missing from `PATH` | Install the executable on `PATH` or pick another runner |
+| `GRANT_REFUSED` | Binary not granted in `roster.grants` or `"process"` not declared | Add the binary to `roster.grants[<grantee>].process` and declare `"process"` |
+
+## Contract suite (`telar/contract`)
+
+`checkRunner(runner, fixture)` verifies every rule of the runner contract and returns `ContractViolation[]` (`[]` on pass):
+
+- `id` and `options`: runner id matches `<installation>/runner/<name>/<v>`, valid options are admitted, and each `invalidOptions` case fails at its path.
+- `report`, `holder`, and `work`: unknown report or work keys (such as legacy `labels`) are refused, `holder` maps non-empty strings to non-empty strings, and `work` items carry non-empty `id`/`startedAt`/`endedAt` and finite `readings`.
+- `wake` and `resume`: initial `wake` returns a non-empty `ref`; follow-up `wake` with that `ref` resumes it.
+- `poll` and `work`: `poll` returns a valid `RunnerReport` and repeated `work.id` values record once.
+- `ended` → `end`: reaching `ended` leads to `end({ ref, options })`.
+- `grant`: an ungranted `powers.process` call fails with `GRANT_REFUSED`.
+
+Run `checkRunner` against any runner built with `defineRunner`.

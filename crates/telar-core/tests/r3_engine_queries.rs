@@ -7,7 +7,7 @@ mod tests {
         CaseId, CheckId, DataMap, ExactJson, NonEmptyString, ProtocolName, RoleName,
         StoredInstallationSpec, ValidatorRegistry,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::MemoryTrailStore;
     use telar_core::world::{
         CheckEvaluator, GateError, ManualClock, NoEvaluators, SendGate, SendInput, SendVerdict,
@@ -74,7 +74,7 @@ mod tests {
 
     fn seat(eng: &mut Eng, role: &str) -> SeatId {
         let role = RoleName::new(role).unwrap();
-        eng.bind_seat(role, SeatBinding::All).unwrap().seat_id
+        eng.bind_seat(role, SeatKey::All).unwrap().seat_id
     }
 
     fn open(eng: &mut Eng, version: &str) -> CaseId {

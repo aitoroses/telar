@@ -26,7 +26,7 @@ lint:
     pnpm --dir packages/telar typecheck
     pnpm --dir packages/telar lint
 
-# Explore uses TELAR_EXPLORE_WORKERS (default min(4, cores)) and ${TMPDIR:-/tmp}/telar-explore.lock.
+# Explore uses TELAR_EXPLORE_WORKERS (default min(4, cores)) and one of TELAR_EXPLORE_SLOTS (default 2) locks ${TMPDIR:-/tmp}/telar-explore.lock.N.
 test:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -41,7 +41,7 @@ test:
     examples/score/check.sh
     scripts/outside.sh
 
-# Deep explore uses TELAR_EXPLORE_WORKERS and ${TMPDIR:-/tmp}/telar-explore.lock.
+# Deep explore uses TELAR_EXPLORE_WORKERS and one of the TELAR_EXPLORE_SLOTS locks.
 formal:
     #!/usr/bin/env bash
     set -euo pipefail

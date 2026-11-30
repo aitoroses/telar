@@ -1,14 +1,14 @@
 use super::{
     AnswerShape, Attempt, BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, FactId,
-    MessageDelivery, MessageOrigin, OpenOrigin, TrailError, check_allowed_fields, malformed,
-    opt_str, req_data_map, req_str,
+    MessageDelivery, MessageOrigin, OpenOrigin, SourceEvent, TrailError, check_allowed_fields,
+    malformed, opt_str, req_data_map, req_str,
 };
 use crate::protocol::{
-    BoundKey, BoundLimit, BoundName, CaseId, ClassName, DataMap, ExactJson, JsonInteger,
+    BoundKey, BoundLimit, BoundName, CaseId, ClassName, DataMap, ExactJson, FieldName, JsonInteger,
     JsonNumber, LabelKey, LabelValue, MessageKindName, NonEmptyString, ProtocolName, RecordMode,
     RoleName, StepName,
 };
-use crate::seat::{SeatBinding, SeatId, SeatLabels};
+use crate::seat::{LEGACY_SCOPE_FIELD, SeatHolder, SeatId, SeatKey, SeatLabels};
 use core::fmt::Display;
 use std::collections::BTreeMap;
 
@@ -142,6 +142,15 @@ pub(super) fn parse_open_origin(
                 parent_step: o.id("parent_step", StepName::new)?,
             })
         }
+        "source" => {
+            o.allow(&["kind", "instance", "source", "key", "at"])?;
+            Ok(OpenOrigin::Source(SourceEvent {
+                instance: o.id("instance", NonEmptyString::new)?,
+                source: o.id("source", NonEmptyString::new)?,
+                key: o.id("key", NonEmptyString::new)?,
+                at: o.id("at", NonEmptyString::new)?,
+            }))
+        }
         other => Err(malformed(o.1, format!("unknown origin kind {other:?}"))),
     }
 }
@@ -207,16 +216,31 @@ fn parse_role_availability(o: Obj<'_>) -> Result<Fact, TrailError> {
 }
 
 fn parse_seat_bound(o: Obj<'_>) -> Result<Fact, TrailError> {
-    o.allow(&["seat_id", "role", "binding", "labels"])?;
+    o.allow(&["seat_id", "role", "binding", "labels", "holder"])?;
     let b = o.obj("binding")?;
     let binding = match b.str("kind")? {
-        "case" => SeatBinding::Case {
+        "case" => SeatKey::Case {
             case_id: b.kind_id("case_id", CaseId::new)?,
         },
-        "scope" => SeatBinding::Scope {
-            scope: b.kind_id("scope", NonEmptyString::new)?,
+        "all" => b.allow(&["kind"]).map(|()| SeatKey::All)?,
+        "field" => {
+            b.allow(&["kind", "field", "value"])?;
+            SeatKey::Field {
+                field: b.id("field", FieldName::new)?,
+                value: b.id("value", NonEmptyString::new)?,
+            }
+        }
+        "ancestor" => {
+            b.allow(&["kind", "protocol", "case_id"])?;
+            SeatKey::Ancestor {
+                protocol: b.id("protocol", ProtocolName::new)?,
+                case_id: b.id("case_id", CaseId::new)?,
+            }
+        }
+        "scope" => SeatKey::Field {
+            field: FieldName::new(LEGACY_SCOPE_FIELD).map_err(|e| malformed(o.1, e.to_string()))?,
+            value: b.kind_id("scope", NonEmptyString::new)?,
         },
-        "all" => b.allow(&["kind"]).map(|()| SeatBinding::All)?,
         other => return Err(malformed(o.1, format!("unknown binding kind {other:?}"))),
     };
     Ok(Fact::SeatBound {
@@ -224,7 +248,28 @@ fn parse_seat_bound(o: Obj<'_>) -> Result<Fact, TrailError> {
         role: o.id("role", RoleName::new)?,
         binding,
         labels: parse_seat_labels(o)?,
+        holder: parse_seat_holder(o)?,
     })
+}
+
+fn parse_seat_holder(o: Obj<'_>) -> Result<SeatHolder, TrailError> {
+    if !o.0.contains_key("holder") {
+        return Ok(SeatHolder::new());
+    }
+    let holder = o.obj("holder")?;
+    if holder.0.is_empty() {
+        return Err(malformed(o.1, "holder must not be empty when present"));
+    }
+    holder
+        .0
+        .keys()
+        .map(|key| {
+            Ok((
+                NonEmptyString::new(key.as_str()).map_err(|e| malformed(o.1, e.to_string()))?,
+                holder.id(key, NonEmptyString::new)?,
+            ))
+        })
+        .collect()
 }
 
 fn parse_seat_labels(o: Obj<'_>) -> Result<SeatLabels, TrailError> {
@@ -389,6 +434,9 @@ pub(super) fn encode_open_origin(origin: &OpenOrigin) -> ExactJson {
         OpenOrigin::AckMissed { message, attempt } => {
             ex!("kind" => s("ack-missed"), "message" => s(message.as_str()), "attempt" => encode_attempt(*attempt))
         }
+        OpenOrigin::Source(event) => {
+            ex!("kind" => s("source"), "instance" => s(event.instance.as_str()), "source" => s(event.source.as_str()), "key" => s(event.key.as_str()), "at" => s(event.at.as_str()))
+        }
     }
 }
 
@@ -405,11 +453,29 @@ fn enc_bound(bound: &BoundKey) -> ExactJson {
     }
 }
 
-fn enc_binding(binding: &SeatBinding) -> ExactJson {
+fn enc_binding(binding: &SeatKey) -> ExactJson {
     match binding {
-        SeatBinding::Case { case_id } => payload_pair("kind", "case", "case_id", case_id.as_str()),
-        SeatBinding::Scope { scope } => payload_pair("kind", "scope", "scope", scope.as_str()),
-        SeatBinding::All => ex!("kind" => s("all")),
+        SeatKey::Case { case_id } => payload_pair("kind", "case", "case_id", case_id.as_str()),
+        SeatKey::All => ex!("kind" => s("all")),
+        SeatKey::Field { field, value } => {
+            ex!("kind" => s("field"), "field" => s(field.as_str()), "value" => s(value.as_str()))
+        }
+        SeatKey::Ancestor { protocol, case_id } => ex!(
+            "kind" => s("ancestor"),
+            "protocol" => s(protocol.as_str()),
+            "case_id" => s(case_id.as_str())
+        ),
+    }
+}
+
+fn insert_strings<'a>(
+    map: &mut BTreeMap<String, ExactJson>,
+    key: &str,
+    pairs: impl Iterator<Item = (&'a str, &'a str)>,
+) {
+    let body: BTreeMap<String, ExactJson> = pairs.map(|(k, v)| (k.to_owned(), s(v))).collect();
+    if !body.is_empty() {
+        map.insert(key.to_owned(), ExactJson::Object(body));
     }
 }
 
@@ -419,18 +485,16 @@ pub(super) fn write_t5a_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson
         role: r,
         binding,
         labels,
+        holder,
     } = fact
     {
         map.insert("seat_id".to_owned(), s(sid.as_str()));
         map.insert("role".to_owned(), s(r.as_str()));
         map.insert("binding".to_owned(), enc_binding(binding));
-        if !labels.is_empty() {
-            let body = labels
-                .iter()
-                .map(|(k, v)| (k.as_str().to_owned(), s(v.as_str())))
-                .collect();
-            map.insert("labels".to_owned(), ExactJson::Object(body));
-        }
+        let labels = labels.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        insert_strings(map, "labels", labels);
+        let holder = holder.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        insert_strings(map, "holder", holder);
         return;
     }
     if let Fact::SeatClosed { seat_id: sid } = fact {
@@ -640,6 +704,7 @@ fn write_delivery_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
         | Fact::ChildEnded { .. }
         | Fact::ExtensionObserved(_)
         | Fact::ActionRequested { .. }
-        | Fact::ActionCompleted { .. } => {}
+        | Fact::ActionCompleted { .. }
+        | Fact::WorkRecorded { .. } => {}
     }
 }

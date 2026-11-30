@@ -8,7 +8,7 @@ mod tests {
         CaseId, DataMap, ExactJson, FactId, InstallationSpec, MessageKindName, ProtocolName,
         RoleName, ValidatorRegistry, parse_exact_json,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::Fact;
     use telar_core::world::{ManualClock, NoEvaluators};
 
@@ -50,13 +50,10 @@ mod tests {
             .case_id;
         let role = |name| RoleName::new(name).unwrap();
         let sender = eng
-            .bind_seat(role("chief-of-staff"), SeatBinding::All)
+            .bind_seat(role("chief-of-staff"), SeatKey::All)
             .unwrap()
             .seat_id;
-        let lead = eng
-            .bind_seat(role("lead"), SeatBinding::All)
-            .unwrap()
-            .seat_id;
+        let lead = eng.bind_seat(role("lead"), SeatKey::All).unwrap().seat_id;
         let sent = SendMessageRequest {
             case_id: case.clone(),
             seat_id: sender,

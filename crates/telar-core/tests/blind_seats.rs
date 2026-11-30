@@ -10,10 +10,10 @@ mod tests {
         replay_from_store,
     };
     use telar_core::protocol::{
-        CaseId, DataMap, ExactJson, MessageKindName, NonEmptyString, ProtocolName, RoleName,
-        StoredInstallationSpec, ValidatorRegistry, ViewPolicy,
+        CaseId, DataMap, ExactJson, FieldName, MessageKindName, NonEmptyString, ProtocolName,
+        RoleName, StoredInstallationSpec, ValidatorRegistry, ViewPolicy,
     };
-    use telar_core::seat::{SeatBinding, SeatId, ViewKind};
+    use telar_core::seat::{SeatId, SeatKey, ViewKind};
     use telar_core::world::{CheckEvaluator, ManualClock, NoEvaluators};
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"blind-seats","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"ref","schema":"str"}}}},"d":{"kind":"struct","fields":{}}},"classes":{"ops":{"authorizedRoles":["architect"],"requires":[],"admitsImpossible":false}},"roles":{"architect":{"view":"all"},"verifier":{"view":"blind"}},"checks":{},"actions":{},"messages":{"brief":{"payload":"ans","template":"{{text}}","ack":{"kind":"none"}}},"root":"outcome","protocols":{"outcome":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":["reading"],"steps":[{"name":"end","from":"open","to":"done","needs":[{"kind":"answer","roles":["architect"],"shape":"ans"}],"then":[]}]},"reading":{"states":["open","asked","done"],"start":"open","final":["done"],"data":"d","children":[],"roleViews":{"architect":{"view":"blind"}},"steps":[{"name":"brief","from":"open","to":"asked","needs":[],"then":[{"kind":"emit-message","messageKind":"brief","payloadMap":{"text":{"$literal":"read"}},"toRole":"architect"}]},{"name":"judge","from":"asked","to":"done","needs":[{"kind":"answer","roles":["architect","verifier"],"shape":"ans"}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
@@ -50,7 +50,7 @@ mod tests {
         eng.open_case_with(req).unwrap().case_id
     }
 
-    fn seat(eng: &mut Eng, role: &str, binding: SeatBinding) -> SeatId {
+    fn seat(eng: &mut Eng, role: &str, binding: SeatKey) -> SeatId {
         let role = RoleName::new(role).unwrap();
         eng.bind_seat(role, binding).unwrap().seat_id
     }
@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn all_seat_is_not_eligible_on_blind_override() {
         let mut eng = engine();
-        let architect = seat(&mut eng, "architect", SeatBinding::All);
+        let architect = seat(&mut eng, "architect", SeatKey::All);
         let outcome = open(&mut eng, "outcome", None);
         let reading = open(&mut eng, "reading", Some(&outcome));
         not_eligible(answer(&mut eng, &reading, &architect));
@@ -149,7 +149,14 @@ mod tests {
     fn scope_seat_is_not_eligible_on_blind_case() {
         let mut eng = engine();
         let alpha = NonEmptyString::new("alpha").unwrap();
-        let verifier = seat(&mut eng, "verifier", SeatBinding::Scope { scope: alpha });
+        let verifier = seat(
+            &mut eng,
+            "verifier",
+            SeatKey::Field {
+                field: FieldName::new("scope").unwrap(),
+                value: alpha,
+            },
+        );
         let outcome = open(&mut eng, "outcome", None);
         let reading = open(&mut eng, "reading", Some(&outcome));
         not_eligible(answer(&mut eng, &reading, &verifier));
@@ -164,7 +171,7 @@ mod tests {
         let outcome = open(&mut eng, "outcome", None);
         let reading = open(&mut eng, "reading", Some(&outcome));
         let sibling = open(&mut eng, "reading", Some(&outcome));
-        let bound = SeatBinding::Case {
+        let bound = SeatKey::Case {
             case_id: reading.clone(),
         };
         let reader = seat(&mut eng, "architect", bound);

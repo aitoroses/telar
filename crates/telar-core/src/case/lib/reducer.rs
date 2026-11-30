@@ -18,14 +18,15 @@ use super::{
 };
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ExactJson, FactId, JsonInteger, MessageKindName,
-    ProtocolName, ProtocolSpec, RoleName, ValidatorRegistry, validate_data_map,
+    NonEmptyString, ProtocolName, ProtocolSpec, RoleName, ValidatorRegistry, validate_data_map,
 };
 use crate::seat::{
-    EligibleSeat, SeatBinding, SeatId, SeatLabels, SeatPhase, SeatRecord, ValidatedSeatBinding,
+    EligibleSeat, SeatHolder, SeatId, SeatKey, SeatLabels, SeatPhase, SeatRecord, ValidatedSeatKey,
     ViewKind, seat_eligible_for_case,
 };
 use crate::trail::{AnswerShape, BoundResolution, Fact, MessageOrigin, OpenOrigin};
 use crate::world::{SendOrigin, TimestampMs};
+use core::iter::once;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn inv_ans(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
@@ -100,11 +101,32 @@ pub(super) fn apply_open_t5a(
         data: data.clone(),
         cancel_reason: None,
     };
-    table.cases.insert(
-        case_id.clone(),
-        CaseRecord::new_open(snapshot, resolve_effective_bounds(proto, data), rules),
-    );
+    insert_open(table, snapshot, proto, rules);
     Ok(())
+}
+
+fn insert_open(
+    table: &mut CaseTable,
+    snapshot: CaseSnapshot,
+    proto: &ProtocolSpec,
+    rules: OpenRules,
+) {
+    let bounds = resolve_effective_bounds(proto, &snapshot.data);
+    let inherited = snapshot
+        .parent
+        .as_ref()
+        .and_then(|pid| table.cases.get(pid));
+    let lineage = once((snapshot.protocol.clone(), snapshot.id.clone()))
+        .chain(
+            inherited
+                .into_iter()
+                .flat_map(|p| p.lineage.iter().cloned()),
+        )
+        .collect();
+    let id = snapshot.id.clone();
+    table
+        .cases
+        .insert(id, CaseRecord::new_open(snapshot, bounds, rules, lineage));
 }
 
 fn open_rules(
@@ -157,7 +179,7 @@ fn verify_and_link_parent(
             reason: format!("unknown parent {pid}"),
         })?;
     let phase_ok = match origin {
-        OpenOrigin::External => prec.snapshot.phase == CasePhase::Open,
+        OpenOrigin::External | OpenOrigin::Source(_) => prec.snapshot.phase == CasePhase::Open,
         OpenOrigin::ChildEffect { .. } => matches!(
             prec.snapshot.phase,
             CasePhase::Open | CasePhase::FinalPendingEffects
@@ -202,7 +224,7 @@ fn verify_open_origin(
         return Ok(());
     };
     match origin {
-        OpenOrigin::External => {
+        OpenOrigin::External | OpenOrigin::Source(_) => {
             let mut caller_data = data.clone();
             for field in proto.engine_managed_fields.keys() {
                 caller_data.remove(field);
@@ -284,7 +306,8 @@ pub(super) fn apply_t5a_fact(
             role,
             binding,
             labels,
-        } => apply_seat_bound(table, spec, (seat_id, role), (binding, labels)),
+            holder,
+        } => apply_seat_bound(table, spec, (seat_id, role), (binding, labels, holder)),
         Fact::SeatClosed { seat_id } => apply_seat_closed(table, seat_id),
         Fact::RoleAvailabilityChanged {
             role, available, ..
@@ -310,6 +333,7 @@ pub(super) fn apply_t5a_fact(
         Fact::CaseDataRecorded { .. } => apply_data_recorded(table, spec, fact, validators),
         Fact::ActionRequested { .. } => apply_action_requested(table, spec, (fact, fact_id)),
         Fact::ActionCompleted { .. } => apply_action_completed(table, spec, fact),
+        Fact::WorkRecorded { seat_id, work } => apply_work_recorded(table, seat_id, &work.id),
         Fact::CaseOpened { .. }
         | Fact::CheckObserved { .. }
         | Fact::StepTaken { .. }
@@ -331,30 +355,59 @@ fn apply_seat_bound(
     table: &mut CaseTable,
     spec: &CasesSpec,
     (seat_id, role): (&SeatId, &RoleName),
-    (binding, labels): (&SeatBinding, &SeatLabels),
+    (binding, labels, holder): (&SeatKey, &SeatLabels, &SeatHolder),
 ) -> Result<(), ReplayError> {
-    if table.seats.contains_key(seat_id) {
-        return Err(ReplayError::DuplicateSeat {
-            seat_id: seat_id.as_str().to_owned(),
-        });
+    if let Some(seat) = table.seats.get_mut(seat_id) {
+        let same_seat = seat.phase() == SeatPhase::Active
+            && seat.role() == role
+            && seat.binding() == binding
+            && seat.labels() == labels;
+        if !same_seat || seat.holder() == holder {
+            return Err(ReplayError::DuplicateSeat {
+                seat_id: seat_id.as_str().to_owned(),
+            });
+        }
+        seat.set_holder(holder.clone());
+        return Ok(());
     }
-    if let SeatBinding::Case { case_id } = binding
+    if let SeatKey::Case { case_id } = binding
         && !table.cases.contains_key(case_id)
     {
         return Err(ReplayError::UnknownCase {
             case_id: case_id.as_str().to_owned(),
         });
     }
-    let validated = ValidatedSeatBinding::new(role, binding.clone(), labels.clone(), spec)
-        .map_err(|err| ReplayError::InvalidSeat {
-            seat_id: seat_id.as_str().to_owned(),
-            reason: err.to_string(),
+    let validated =
+        ValidatedSeatKey::new(role, binding.clone(), labels.clone(), spec).map_err(|err| {
+            ReplayError::InvalidSeat {
+                seat_id: seat_id.as_str().to_owned(),
+                reason: err.to_string(),
+            }
         })?;
-    table.seats.insert(
-        seat_id.clone(),
-        SeatRecord::new(seat_id.clone(), role.clone(), validated),
-    );
+    let mut record = SeatRecord::new(seat_id.clone(), role.clone(), validated);
+    record.set_holder(holder.clone());
+    table.seats.insert(seat_id.clone(), record);
     queue_seat_bound_deliveries(table, seat_id);
+    Ok(())
+}
+
+fn apply_work_recorded(
+    table: &mut CaseTable,
+    seat_id: &SeatId,
+    work_id: &NonEmptyString,
+) -> Result<(), ReplayError> {
+    let Some(seat) = table.seats.get_mut(seat_id) else {
+        return Err(ReplayError::InvalidSeat {
+            seat_id: seat_id.as_str().to_owned(),
+            reason: String::from("unknown seat"),
+        });
+    };
+    if !seat.record_work(work_id.clone()) {
+        return Err(ReplayError::DuplicateWork {
+            seat_id: seat_id.as_str().to_owned(),
+            work_id: work_id.as_str().to_owned(),
+        });
+    }
     Ok(())
 }
 

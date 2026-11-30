@@ -1,7 +1,7 @@
 use super::refusal::class_guide;
 use super::{CasePhase, CaseTable, EngineError, ReplayError, WorldReducer};
 use crate::protocol::{CasesHash, CasesSpec, ClassName, RosterHash};
-use crate::seat::{SeatBinding, SeatId, SeatRecord};
+use crate::seat::{SeatId, SeatKey, SeatRecord};
 use crate::trail::{Entry, Fact};
 use std::collections::BTreeMap;
 
@@ -35,7 +35,7 @@ pub(super) fn authorize_adoption(
         })?;
     let class = cases.governed_by();
     let allowed = cases.classes().get(class).filter(|decl| {
-        matches!(active.binding(), SeatBinding::All)
+        matches!(active.binding(), SeatKey::All)
             && decl
                 .role_authority(active.role(), |role| table.role_available(role))
                 .is_some()

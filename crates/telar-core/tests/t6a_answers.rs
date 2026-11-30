@@ -13,7 +13,7 @@ mod tests {
         JsonPointer, NonEmptyString, ProblemCode, ProtocolName, RoleName, ValidatorId,
         ValidatorRegistry, ValueValidator, parse_exact_json,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatId, SeatKey};
     use telar_core::world::{ManualClock, NoEvaluators};
 
     struct NoBang;
@@ -66,7 +66,7 @@ mod tests {
             .unwrap()
             .case_id;
         let sid = eng
-            .bind_seat(RoleName::new("actor").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("actor").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         (eng, cid, sid)
@@ -207,7 +207,7 @@ mod tests {
             .unwrap()
             .case_id;
         let sid = eng
-            .bind_seat(RoleName::new("actor").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("actor").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         let bad = eng
@@ -249,7 +249,7 @@ mod tests {
             .unwrap()
             .case_id;
         let sid = eng
-            .bind_seat(RoleName::new("actor").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("actor").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         let cloned_store = MemoryTrailStore::from_parts(
@@ -290,7 +290,7 @@ mod tests {
             .unwrap()
             .case_id;
         let sid = eng
-            .bind_seat(RoleName::new("actor").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("actor").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         let note = dm(&[("_tag", r#""Note""#), ("text", r#""clean""#)]);
@@ -326,7 +326,7 @@ mod variant_instructions {
     use telar_core::protocol::{
         DataMap, InstallationSpec, NonEmptyString, ProtocolName, RoleName, ValidatorRegistry,
     };
-    use telar_core::seat::SeatBinding;
+    use telar_core::seat::SeatKey;
     use telar_core::world::{ManualClock, NoEvaluators, TimestampMs};
 
     const SPEC: &str = r#"{"format":"telar.spec/1","name":"t6a-var","governedBy":"ops","schemas":{"d":{"kind":"struct","fields":{}},"ans":{"kind":"union","tag":"_tag","variants":{"Defer":{"kind":"struct","fields":{"_tag":{"schema":{"kind":"literal","value":"Defer"}},"shared":{"schema":{"kind":"number","integer":true,"description":"Defer days"}}}},"Merge":{"kind":"struct","fields":{"_tag":{"schema":{"kind":"literal","value":"Merge"}},"shared":{"schema":{"kind":"string","nonEmpty":true,"description":"Merge summary"}}}}}}},"classes":{"ops":{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}},"roles":{"actor":{"view":"all"}},"checks":{},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"s-defer","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"ans","variants":["Defer"]}],"then":[]},{"name":"s-merge","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"ans","variants":["Merge"]}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
@@ -346,7 +346,7 @@ mod variant_instructions {
         eng.open_case(&ProtocolName::new("p").unwrap(), DataMap::new())
             .unwrap();
         let sid = eng
-            .bind_seat(RoleName::new("actor").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("actor").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
         let debt = eng.seat_debts(&sid).into_iter().next().unwrap();

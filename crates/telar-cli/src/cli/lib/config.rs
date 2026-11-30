@@ -1,11 +1,12 @@
 use super::installation::evaluate_locked_config;
 use super::refusal::render_refusal;
+use super::sources::{SourceInstance, parse_sources};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use telar_core::protocol::{ExactJson, InstallationSpec, parse_exact_json};
 use telar_scenario::loader::{LiveInput, ScenarioInput};
-use telar_std::host::{BbProjection, CLAUDE_CODE_RUNNER_ID};
+use telar_std::host::CLAUDE_CODE_RUNNER_ID;
 
 const DEFAULT_POLL_MS: u64 = 5_000;
 
@@ -29,23 +30,12 @@ pub(super) struct RoleSeatingConfig {
     pub mode: SeatingMode,
     pub runner: Option<String>,
     pub options: BTreeMap<String, ExactJson>,
-    pub thread_id: Option<String>,
-    pub provider: Option<String>,
-    pub model: Option<String>,
-    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SeatingConfig {
     pub runner: String,
     pub options: BTreeMap<String, ExactJson>,
-    pub bb_bin: String,
-    pub project: Option<String>,
-    pub parent_thread: Option<String>,
-    pub environment: Option<String>,
-    pub provider: Option<String>,
-    pub model: Option<String>,
-    pub effort: Option<String>,
     pub roles: BTreeMap<String, RoleSeatingConfig>,
 }
 
@@ -75,6 +65,7 @@ pub(super) struct HostConfig {
     pub spec: InstallationSpec,
     pub initial_cases: Vec<LiveInput>,
     pub seating: SeatingConfig,
+    pub sources: Vec<SourceInstance>,
     pub check_command: Option<Vec<String>>,
     pub poll_interval_ms: u64,
 }
@@ -102,6 +93,7 @@ fn parse_host_config(
     let name = req_str(raw, "name")?;
     let initial_cases = parse_initial_cases(raw.get("initialCases"))?;
     let seating = parse_seating(raw.get("seating"))?;
+    let sources = parse_sources(raw.get("sources")).map_err(|m| format!("INVALID_SOURCE: {m}"))?;
     let check_command = parse_check_command(raw.get("checks"))?;
     let poll_interval_ms = parse_poll_ms(raw.get("pollIntervalMs"))?;
     Ok(HostConfig {
@@ -110,6 +102,7 @@ fn parse_host_config(
         spec,
         initial_cases,
         seating,
+        sources,
         check_command,
         poll_interval_ms,
     })
@@ -146,13 +139,6 @@ pub(super) fn parse_seating(raw: Option<&ExactJson>) -> Result<SeatingConfig, St
     let mut cfg = SeatingConfig {
         runner: CLAUDE_CODE_RUNNER_ID.to_owned(),
         options: BTreeMap::new(),
-        bb_bin: BbProjection::DEFAULT_BIN.to_owned(),
-        project: None,
-        parent_thread: None,
-        environment: None,
-        provider: None,
-        model: None,
-        effort: None,
         roles: BTreeMap::new(),
     };
     let Some(val) = raw else {
@@ -162,15 +148,6 @@ pub(super) fn parse_seating(raw: Option<&ExactJson>) -> Result<SeatingConfig, St
         cfg.runner = runner;
     }
     cfg.options = parse_options_map("seating.options", val.get("options"))?;
-    if let Some(bin) = opt_str(val, "bbBin") {
-        cfg.bb_bin = bin;
-    }
-    cfg.project = opt_str(val, "project");
-    cfg.parent_thread = opt_str(val, "parentThread");
-    cfg.environment = opt_str(val, "environment");
-    cfg.provider = opt_str(val, "provider");
-    cfg.model = opt_str(val, "model");
-    cfg.effort = opt_str(val, "effort");
     if let Some(roles_obj) = val.get("roles").and_then(ExactJson::as_object) {
         for (role, entry) in roles_obj {
             cfg.roles
@@ -206,10 +183,6 @@ fn parse_role_seating(role: &str, val: &ExactJson) -> Result<RoleSeatingConfig, 
         },
         runner: opt_str(val, "runner"),
         options,
-        thread_id: opt_str(val, "threadId"),
-        provider: opt_str(val, "provider"),
-        model: opt_str(val, "model"),
-        effort: opt_str(val, "effort"),
     })
 }
 

@@ -14,11 +14,12 @@ mod tests {
         answer_instructions, replay_from_store_with,
     };
     use telar_core::protocol::{
-        CaseId, CheckId, DataMap, EvaluatorId, ExactJson, FactId, FieldProblem, InstallationSpec,
-        JsonInteger, JsonPointer, MessageKindName, NamespacedName, NonEmptyString, ProblemCode,
-        ProtocolName, RoleName, ValidatorId, ValidatorRegistry, ValueValidator, parse_exact_json,
+        CaseId, CheckId, DataMap, EvaluatorId, ExactJson, FactId, FieldName, FieldProblem,
+        InstallationSpec, JsonInteger, JsonPointer, MessageKindName, NamespacedName,
+        NonEmptyString, ProblemCode, ProtocolName, RoleName, ValidatorId, ValidatorRegistry,
+        ValueValidator, parse_exact_json,
     };
-    use telar_core::seat::{SeatBinding, SeatId};
+    use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{
         Attempt, ExtensionObservation, ExtensionPoint, Fact, InputDigest, MissActionKind,
         OpenOrigin, StepIndex, StoredProvenance,
@@ -215,7 +216,7 @@ mod tests {
         let roles = ["writer", "lead", "lead"].into_iter().take(seats);
         let mut bound = roles.map(|role| {
             let role = RoleName::new(role).unwrap();
-            eng.bind_seat(role, SeatBinding::All).unwrap().seat_id
+            eng.bind_seat(role, SeatKey::All).unwrap().seat_id
         });
         let writer = bound.next().unwrap();
         let lead = bound.next().unwrap_or_else(|| SeatId::from_counter(2));
@@ -478,7 +479,7 @@ mod tests {
         assert_eq!(w.eng.snapshot(&w.case).unwrap().phase().as_str(), "closed");
         let bound = w
             .eng
-            .bind_seat(RoleName::new("lead").unwrap(), SeatBinding::All)
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
             .unwrap();
         assert_eq!(bound.seat_id, w.lead);
         (w, message, bound.entries)
@@ -1354,7 +1355,7 @@ mod tests {
 
     fn bind_lead(w: &mut World) {
         let lead = RoleName::new("lead").unwrap();
-        w.eng.bind_seat(lead, SeatBinding::All).unwrap();
+        w.eng.bind_seat(lead, SeatKey::All).unwrap();
     }
 
     fn close_lead(w: &mut World) {
@@ -1644,7 +1645,7 @@ mod tests {
             Fact::CaseOpened { origin: OpenOrigin::AckMissed { message, .. }, .. } if message == &late
         ));
         let lead = RoleName::new("lead").unwrap();
-        let bound = w.eng.bind_seat(lead, SeatBinding::All).unwrap();
+        let bound = w.eng.bind_seat(lead, SeatKey::All).unwrap();
         assert_eq!(kinds(&bound.entries), ["seat-bound"], "the debt ended");
         silent_after(w.replays());
         let mut paid = world(&[], 2);
@@ -1784,7 +1785,10 @@ mod tests {
             RoleName::new("lead").unwrap(),
             NonEmptyString::new("x").unwrap(),
         );
-        let outsider = SeatBinding::Scope { scope };
+        let outsider = SeatKey::Field {
+            field: FieldName::new("scope").unwrap(),
+            value: scope,
+        };
         let outsider = w.eng.bind_seat(role.clone(), outsider).unwrap().seat_id;
         let (no_case, no_seat) = (CaseId::new("c-999999").unwrap(), SeatId::from_counter(99));
         let no_message = FactId::new("f-999999").unwrap();
@@ -1808,7 +1812,7 @@ mod tests {
         refused(&mut w, "SEAT_CLOSED", |w| {
             w.eng.submit_answer(&lead, admitted).unwrap_err()
         });
-        let seat = w.eng.bind_seat(role, SeatBinding::All).unwrap().seat_id;
+        let seat = w.eng.bind_seat(role, SeatKey::All).unwrap().seat_id;
         assert_eq!(
             kinds(&w.ack(&seat, &ask, "WillDo").unwrap()),
             ["message-acked"]
@@ -1913,7 +1917,7 @@ mod tests {
             w.ack(&old, &ask, "Understood").unwrap_err()
         });
         let lead = RoleName::new("lead").unwrap();
-        let bound = w.eng.bind_seat(lead.clone(), SeatBinding::All).unwrap();
+        let bound = w.eng.bind_seat(lead.clone(), SeatKey::All).unwrap();
         assert_eq!(
             kinds(&bound.entries),
             ["seat-bound", "extension-observed", "message-delivered"]
@@ -1922,7 +1926,7 @@ mod tests {
             kinds(&w.ack(&bound.seat_id, &ask, "WillDo").unwrap()),
             ["message-acked"]
         );
-        let after = w.eng.bind_seat(lead, SeatBinding::All).unwrap();
+        let after = w.eng.bind_seat(lead, SeatKey::All).unwrap();
         assert_eq!(
             kinds(&after.entries),
             ["seat-bound"],

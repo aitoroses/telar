@@ -1,0 +1,14 @@
+expect: a keyed seat owes exactly under its key violated
+bug: an ancestor key takes the farthest case of its protocol, so an area seat owes on cases under a nested area
+
+diff --git a/crates/telar-core/src/seat/lib/mod.rs b/crates/telar-core/src/seat/lib/mod.rs
+--- a/crates/telar-core/src/seat/lib/mod.rs
++++ b/crates/telar-core/src/seat/lib/mod.rs
+@@ -259,6 +259,7 @@
+     fn nearest(&self, protocol: &ProtocolName) -> Option<&CaseId> {
+         self.lineage
+             .iter()
++            .rev()
+             .find(|(p, _)| p == protocol)
+             .map(|(_, id)| id)
+     }
