@@ -171,10 +171,14 @@ fn convert_files_grants(
     let mut out = Vec::with_capacity(raw.len());
     for (idx, item) in raw.into_iter().enumerate() {
         let path = format!("{base}.files[{idx}].root");
-        if !CaseId::is_valid_non_empty(&item.root) || has_parent_segment(&item.root) {
+        if !CaseId::is_valid_non_empty(&item.root)
+            || has_parent_segment(&item.root)
+            || item.root.starts_with('/')
+            || item.root == "config"
+        {
             problems.push(schema_err(
                 &path,
-                "files grant root must be non-empty trimmed text without '..' segments",
+                "files grant root must be a relative path under the installation's state directory, without '..' segments, and not the reserved name 'config'",
             ));
         }
         out.push(FilesGrantDecl { root: item.root });

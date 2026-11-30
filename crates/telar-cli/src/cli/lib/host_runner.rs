@@ -108,7 +108,7 @@ pub(super) fn run_seat_nudge_pass(
     trail: &mut OpenedTrail,
     seats: &[ActiveSeatInfo],
 ) -> Result<(), String> {
-    let registry = RunnerRegistry::new(config);
+    let registry = RunnerRegistry::new(config, &home.state_dir);
     for seat in seats {
         let Some(runner_id) = config.seating.effective_runner(&seat.role) else {
             return Err(render_refusal(
@@ -149,7 +149,7 @@ pub(super) fn end_closed_seats(
     if ended.is_empty() {
         return Ok(());
     }
-    let registry = RunnerRegistry::new(config);
+    let registry = RunnerRegistry::new(config, &home.state_dir);
     for (seat_id, role) in ended {
         let mut state = read_seat_state(home, seat_id)?;
         let Some(ref_id) = state.runner_ref.clone() else {

@@ -10,7 +10,7 @@ pub use self::nudge::{
 };
 pub use self::process::{
     GrantedProcess, GrantedRequest, ProcessExecutor, ProcessFailure, ProcessRequest, ProcessRun,
-    WorldProcess, contained_cwd, grant_refused, piece_namespace,
+    WorldProcess, WorldRoots, contained_cwd, grant_refused, piece_namespace,
 };
 pub use self::runner::{
     RunnerReport, RunnerState, SeatRef, SeatRunnerState, format_utc_iso, parse_runner_report,

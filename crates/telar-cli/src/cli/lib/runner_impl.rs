@@ -7,6 +7,8 @@ use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Display;
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use telar_core::case::Refusal;
 use telar_core::protocol::{ExactJson, data_map_to_value, parse_exact_json};
@@ -16,18 +18,20 @@ use telar_powers::process::{CallDeadline, CommandRequest, ProcessError, ProcessP
 use telar_scenario::plugin::{DeclaredPlugin, PluginTransport, StdioFrame};
 use telar_std::host::{
     GrantedProcess, GrantedRequest, ProcessExecutor, ProcessFailure, ProcessRun, RunnerReport,
-    WorldProcess, format_utc_iso, grant_refused, parse_runner_report, piece_namespace,
+    WorldProcess, WorldRoots, format_utc_iso, grant_refused, parse_runner_report, piece_namespace,
 };
 
 pub(super) struct RunnerRegistry<'a> {
     config: &'a HostConfig,
+    state_dir: &'a Path,
     js: RefCell<Option<InstallationWorld>>,
 }
 
 impl<'a> RunnerRegistry<'a> {
-    pub(super) const fn new(config: &'a HostConfig) -> Self {
+    pub(super) const fn new(config: &'a HostConfig, state_dir: &'a Path) -> Self {
         Self {
             config,
+            state_dir,
             js: RefCell::new(None),
         }
     }
@@ -57,7 +61,7 @@ impl<'a> RunnerRegistry<'a> {
     ) -> Result<T, String> {
         let mut slot = self.js.borrow_mut();
         if slot.is_none() {
-            *slot = Some(InstallationWorld::open(self.config)?);
+            *slot = Some(InstallationWorld::open(self.config, self.state_dir)?);
         }
         let Some(runner) = slot.as_mut() else {
             return Err(String::from("RUNNER_ERROR: failed to initialize JS runner"));
@@ -317,6 +321,20 @@ impl ProcessExecutor for HostProcess {
     }
 }
 
+fn create_granted_roots(config: &HostConfig, state_dir: &Path) -> Result<(), String> {
+    for grants in config.spec.roster().grants.values() {
+        for decl in &grants.files {
+            fs::create_dir_all(state_dir.join(&decl.root)).map_err(|e| {
+                format!(
+                    "HOME_ERROR: cannot create granted root {:?}: {e}",
+                    decl.root
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct InstallationWorld {
     transport: JsTransport,
     bridge: Arc<GrantedProcess<HostProcess>>,
@@ -324,7 +342,7 @@ pub(super) struct InstallationWorld {
 }
 
 impl InstallationWorld {
-    pub(super) fn open(config: &HostConfig) -> Result<Self, String> {
+    pub(super) fn open(config: &HostConfig, state_dir: &Path) -> Result<Self, String> {
         let Some((_source, module)) =
             verified_installation_in(&config.checkout_dir).map_err(|r| render_refusal(&r))?
         else {
@@ -332,9 +350,14 @@ impl InstallationWorld {
                 "RUNNER_ERROR: no installation module found to fill runner points",
             ));
         };
+        create_granted_roots(config, state_dir)?;
+        let roots = WorldRoots {
+            config: config.checkout_dir.clone(),
+            state: state_dir.to_path_buf(),
+        };
         let bridge = Arc::new(GrantedProcess::new(
             config.spec.roster().clone(),
-            config.checkout_dir.clone(),
+            roots,
             HostProcess,
         ));
         let cloned = Arc::clone(&bridge);

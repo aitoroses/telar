@@ -27,6 +27,7 @@ const flagParams: StandardSchema<FlagParams> = {
 
 function world(stdout: string): WorldPowers {
   return {
+    roots: {},
     process: () => ({
       exitCode: 0,
       stdout,

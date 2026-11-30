@@ -240,6 +240,7 @@ const RUNNER_STATES: ReadonlySet<string> = new Set(["working", "idle", "ended"])
 const REPORT_KEYS: ReadonlySet<string> = new Set(["ref", "state", "holder", "work"]);
 const WORK_KEYS: ReadonlySet<string> = new Set(["id", "startedAt", "endedAt", "readings"]);
 const UNGRANTED_POWERS: WorldPowers = {
+  roots: {},
   process: (req) => {
     throw new PowerError("GRANT_REFUSED", `process ${req.executable} is not granted`);
   },

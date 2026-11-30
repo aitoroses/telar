@@ -16,6 +16,8 @@ export interface WorldProcessResult {
 
 export interface WorldPowers {
   readonly process: (req: WorldProcessRequest) => WorldProcessResult;
+  /** Absolute path of `config` and of each root granted under `roster.grants[<namespace>].files`. */
+  readonly roots: Readonly<Record<string, string>>;
 }
 
 export class PowerError extends Error {
@@ -33,8 +35,24 @@ function isRec(value: unknown): value is Readonly<Record<string, unknown>> {
 }
 
 /** The host grants each call under `roster.grants[<namespace>]` of the piece it is calling. */
+function hostRoots(): Readonly<Record<string, string>> {
+  const bridge: unknown = Reflect.get(globalThis, "__telar_roots");
+  if (typeof bridge !== "function") {
+    return Object.freeze({});
+  }
+  const raw: unknown = Reflect.apply(bridge, undefined, []);
+  const parsed: unknown = typeof raw === "string" ? JSON.parse(raw) : undefined;
+  if (!isRec(parsed) || !Object.values(parsed).every((v) => typeof v === "string")) {
+    throw new PowerError("POWER_ERROR", "host roots bridge returned invalid JSON");
+  }
+  return Object.freeze({ ...(parsed as Readonly<Record<string, string>>) });
+}
+
 export function hostWorldPowers(): WorldPowers {
   return Object.freeze({
+    get roots(): Readonly<Record<string, string>> {
+      return hostRoots();
+    },
     process(req: WorldProcessRequest): WorldProcessResult {
       const bridge: unknown = Reflect.get(globalThis, "__telar_process");
       if (typeof bridge !== "function") {

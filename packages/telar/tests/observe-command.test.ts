@@ -5,6 +5,7 @@ import { commandObserver } from "../src/std.js";
 
 function world(stdout: string, exitCode = 0, seen: WorldProcessRequest[] = []): WorldPowers {
   return {
+    roots: {},
     process: (req) => {
       seen.push(req);
       return {

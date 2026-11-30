@@ -41,6 +41,7 @@ const WORK = [
 ] as const;
 
 const OK_POWERS: WorldPowers = {
+  roots: {},
   process: (req) => ({
     exitCode: 0,
     stdout: req.args?.[0] === "spawn" ? "thread-1" : "{}",
@@ -166,6 +167,7 @@ describe("checkRunner (telar/contract)", () => {
   it("passes directly for TS telar.std/runner/claude-code/1", () => {
     const calls: (readonly string[])[] = [];
     const claudePowers: WorldPowers = {
+      roots: {},
       process: (req) => {
         calls.push([req.executable, ...(req.args ?? [])]);
         return {

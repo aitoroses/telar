@@ -34,7 +34,7 @@ In scenarios (`telar check` and `telar test`), `world.actions` supplies stub ret
 | Grant key | Shape | Matching rule |
 | --- | --- | --- |
 | `process` | `{ executable, args? \| argsPrefix? }[]` | Exact argv match with `args`, prefix match with `argsPrefix`, or empty argv when both are omitted. Setting both fails admission. |
-| `files` | `{ root }[]` | Clean root path without `..` segments. |
+| `files` | `{ root }[]` | A relative path under the installation's state directory, without `..` segments; `config` is reserved. The grantee's pieces see it in `powers.roots` ([Seat runners](runners.md#powers)). |
 | `network` | `{ scheme?, authority, methods?, pathPrefixes? }[]` | Defaults `scheme` to `"https"`, `methods` to `["GET"]`, and `pathPrefixes` to `["/"]`. Allowed methods are `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and `HEAD`. |
 | `clock` | boolean | Grants access to the wall clock. |
 | `git` | `{ repos, pushBranches }` | Allows `telar.std/action/git-push/1` only for listed `owner/name` repos and branches. |

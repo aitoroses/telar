@@ -1216,8 +1216,17 @@ function lowerProcessGrant(g: ProcessGrantDecl, path: string): ProcessGrantDecl 
 }
 
 function lowerFilesGrant(g: FilesGrantDecl, path: string): FilesGrantDecl {
-  if (g.root.length === 0 || g.root.trim() !== g.root || g.root.split("/").includes("..")) {
-    fail(`${path}.root`, "files grant root must be non-empty trimmed text without '..'");
+  if (
+    g.root.length === 0 ||
+    g.root.trim() !== g.root ||
+    g.root.split("/").includes("..") ||
+    g.root.startsWith("/") ||
+    g.root === "config"
+  ) {
+    fail(
+      `${path}.root`,
+      "files grant root must be a relative path under the installation's state directory, without '..' segments, and not the reserved name 'config'",
+    );
   }
   return { root: g.root };
 }

@@ -19,6 +19,10 @@ impl JsProcessBridge for JsWorld {
     fn run_process(&self, request_json: &str) -> String {
         self.0.run_process(request_json)
     }
+
+    fn roots(&self) -> String {
+        self.0.roots()
+    }
 }
 
 pub(super) struct JsTransport {

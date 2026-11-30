@@ -245,6 +245,7 @@ fn load_namespace(ctx: &Ctx<'_>) -> Result<Persistent<Object<'static>>, JsError>
 
 pub trait JsProcessBridge: Send + Sync {
     fn run_process(&self, request_json: &str) -> String;
+    fn roots(&self) -> String;
 }
 
 type SharedProcessBridge = Option<Arc<dyn JsProcessBridge>>;
@@ -522,13 +523,22 @@ fn evaluate_module(
 }
 
 fn install_process_bridge(ctx: &Ctx<'_>, bridge: Arc<dyn JsProcessBridge>) -> Result<(), JsError> {
-    let func = Function::new(ctx.clone(), move |payload: String| -> String {
+    let roots_bridge = Arc::clone(&bridge);
+    let process = Function::new(ctx.clone(), move |payload: String| -> String {
         bridge.run_process(&payload)
     })
     .catch(ctx)
     .map_err(map_caught)?;
-    ctx.globals()
-        .set("__telar_process", func)
+    let roots = Function::new(ctx.clone(), move || -> String { roots_bridge.roots() })
+        .catch(ctx)
+        .map_err(map_caught)?;
+    let globals = ctx.globals();
+    globals
+        .set("__telar_process", process)
+        .catch(ctx)
+        .map_err(map_caught)?;
+    globals
+        .set("__telar_roots", roots)
         .catch(ctx)
         .map_err(map_caught)
 }

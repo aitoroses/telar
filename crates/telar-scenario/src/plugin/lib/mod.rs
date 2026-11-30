@@ -25,7 +25,7 @@ use telar_core::protocol::{Namespace, NamespacedName, NonEmptyString, PluginEval
 use telar_core::trail::{ExtensionObservation, ExtensionPoint, InputDigest, StepIndex};
 use telar_core::world::AllowedCommand;
 use telar_powers::process::{CallDeadline, DEFAULT_CALL_TIMEOUT, ProcessError, ProcessPower};
-use telar_std::host::{GrantedProcess, WorldProcess, piece_namespace};
+use telar_std::host::{GrantedProcess, WorldProcess, WorldRoots, piece_namespace};
 
 const MAX_CALLBACKS_PER_CALL: usize = 64;
 
@@ -483,6 +483,9 @@ impl fmt::Debug for LivePlugin {
     }
 }
 
+const SCENARIO_CONFIG_DIR: &str = "/scenario/config";
+const SCENARIO_STATE_DIR: &str = "/scenario/state";
+
 impl PluginHost {
     #[must_use]
     pub fn new(set: Option<&PluginSet>) -> Self {
@@ -496,9 +499,13 @@ impl PluginHost {
 
     #[must_use]
     pub fn with_world_process(mut self, roster: RosterSpec, stubs: Vec<ProcessStub>) -> Self {
+        let roots = WorldRoots {
+            config: PathBuf::from(SCENARIO_CONFIG_DIR),
+            state: PathBuf::from(SCENARIO_STATE_DIR),
+        };
         self.world = Some(Arc::new(GrantedProcess::new(
             roster,
-            PathBuf::new(),
+            roots,
             StubProcess::new(stubs),
         )));
         self

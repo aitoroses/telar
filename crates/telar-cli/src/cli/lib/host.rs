@@ -24,6 +24,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::io::{self, Write};
+use std::path::Path;
 use std::rc::Rc;
 use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt};
 use telar_core::protocol::{
@@ -215,7 +216,7 @@ fn prepare_pass_state(
 ) -> Result<Vec<ActiveSeatInfo>, String> {
     advance_live_clock(opened)?;
     open_initial_cases(opened, &config.initial_cases)?;
-    poll_sources(opened, config, reports, err)?;
+    poll_sources(opened, config, home, (reports, err))?;
     observe_awaited_checks(opened, config, home, err)?;
     let _ = execute_pending_actions(opened, config, home)?;
     bind_unseated_debts(opened, config)?;
@@ -265,6 +266,7 @@ fn observe_awaited_checks(
             http: Some(&http),
             secrets: Some(&secrets),
         },
+        state_dir: &home.state_dir,
         world: None,
     };
     for item in awaited {
@@ -306,6 +308,7 @@ fn write_observed(
 struct CheckObservers<'a> {
     config: &'a HostConfig,
     ctx: ObserverContext<'a>,
+    state_dir: &'a Path,
     world: Option<Result<InstallationWorld, String>>,
 }
 
@@ -323,10 +326,10 @@ impl CheckObservers<'_> {
             .and_then(|decl| decl.observe.clone());
         if let Some(observe) = obs {
             if !is_std_observer(observe.observer.as_str()) {
-                let config = self.config;
+                let (config, state_dir) = (self.config, self.state_dir);
                 let world = self
                     .world
-                    .get_or_insert_with(|| InstallationWorld::open(config));
+                    .get_or_insert_with(|| InstallationWorld::open(config, state_dir));
                 let world = world.as_mut().map_err(|e| e.as_str());
                 return observe_with_world(world, &observe, item.check().as_str(), item.args());
             }

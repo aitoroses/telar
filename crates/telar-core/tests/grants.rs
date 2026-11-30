@@ -26,7 +26,7 @@ mod tests {
                         {"executable": "git", "argsPrefix": ["status"]},
                         {"executable": "echo", "args": ["ok"]}
                     ],
-                    "files": [{"root": "/work/repo"}],
+                    "files": [{"root": "work/repo"}],
                     "network": [{
                         "scheme": "http",
                         "authority": "127.0.0.1:8080",
@@ -74,14 +74,14 @@ mod tests {
         assert!(
             issuer
                 .issue(PowerKind::Files {
-                    root: "/work/repo/sub".into(),
+                    root: "work/repo/sub".into(),
                 })
                 .is_ok()
         );
         assert!(
             issuer
                 .issue(PowerKind::Files {
-                    root: "/work/other".into(),
+                    root: "work/other".into(),
                 })
                 .is_err()
         );
