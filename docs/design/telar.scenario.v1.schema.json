@@ -365,7 +365,30 @@
                     "check": { "type": "string", "minLength": 1 },
                     "args": { "$ref": "#/$defs/jsonObject" },
                     "ok": { "type": "boolean" },
-                    "hint": { "type": "string" }
+                    "hint": { "type": "string" },
+                    "evidence": {
+                      "description": "Observer evidence written on the check-observed fact, as telar.trail/1 check-observed.evidence. Not together with hint.",
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "refs": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["kind"],
+                            "properties": {
+                              "kind": { "type": "string", "minLength": 1 },
+                              "id": { "type": "string", "minLength": 1 },
+                              "url": { "type": "string", "minLength": 1 }
+                            }
+                          }
+                        },
+                        "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+                        "durationMs": { "type": "integer", "minimum": 0 },
+                        "readings": { "type": "object", "additionalProperties": { "type": "number" } }
+                      }
+                    }
                   }
                 },
                 {
