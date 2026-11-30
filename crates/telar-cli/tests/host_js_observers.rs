@@ -122,7 +122,7 @@ mod tests {
             )
             .unwrap();
         let payload: Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(payload["outcome"], "passed", "{payload}");
+        assert_eq!(payload["ok"], true, "{payload}");
         assert_eq!(payload["evidence"]["refs"][0]["id"], "health.ok");
     }
 
