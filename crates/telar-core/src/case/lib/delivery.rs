@@ -105,6 +105,7 @@ pub(super) fn record_message_and_queue_deliveries(
             ack_status,
         });
     }
+    table.sync_open_acks(meta.case_id);
     let target = (meta.case_id, meta.fact_id);
     queue_message_deliveries(table, target, meta.to_role, Attempt::FIRST);
 }
@@ -385,6 +386,7 @@ pub(super) fn apply_delivery_fact(
             }
         }
     }
+    table.sync_open_acks(case_id);
     Ok(())
 }
 
