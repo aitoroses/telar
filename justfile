@@ -41,6 +41,7 @@ formal:
     meta="$(mktemp -d)"
     trap 'rm -rf "$meta"' EXIT
     pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/pass" -config formal/host-nudge/HostNudge.cfg formal/host-nudge/HostNudge.tla
+    pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/two-mover" -config formal/host-nudge/HostNudgeTwoMover.cfg formal/host-nudge/HostNudge.tla
     check_violation() {
         cfg="$1" expect="$2"
         out="$(pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/$(basename "$cfg" .cfg)" -config "$cfg" formal/host-nudge/HostNudge.tla 2>&1)" && status=0 || status=$?
@@ -52,6 +53,7 @@ formal:
     check_violation formal/host-nudge/HostNudgeToldSet.cfg "Error: Invariant RecurrenceWakes is violated."
     check_violation formal/host-nudge/HostNudgeWithCaseState.cfg "Error: Invariant NoRepeat is violated."
     check_violation formal/host-nudge/HostNudgeWithNonWaiting.cfg "Error: Invariant NoWakeWithoutWork is violated."
+    check_violation formal/host-nudge/HostNudgeSkipTwoMover.cfg "Error: Invariant ActedWithinOnePass is violated."
 
 formal-mutants:
     #!/usr/bin/env bash

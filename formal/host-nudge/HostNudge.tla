@@ -4,6 +4,7 @@ EXTENDS FiniteSets, Naturals
 CONSTANTS
     Seats,
     Debts,
+    TwoMoverDebts,
     NonWaitingDebts,
     Messages,
     CaseStates,
@@ -11,6 +12,7 @@ CONSTANTS
 
 VARIABLES
     debts,
+    twoMover,
     nonWaiting,
     unread,
     caseState,
@@ -34,18 +36,20 @@ VARIABLES
     toldWhileReported
 
 vars == <<
-    debts, nonWaiting, unread, caseState, thread, pendingWake, turnParity,
+    debts, twoMover, nonWaiting, unread, caseState, thread, pendingWake, turnParity,
     told, toldTurn, attempts, reported,
     lastObservedWork, everWoken, turnInFlight, lastWokenWork, wakesSameWork,
     missedAction, repeatWake, missedRecurrence, wokeWithoutWork, stuckWithoutWork, toldWhileReported
 >>
 
-Work(s) == [debts |-> debts[s], unread |-> unread[s]]
+Work(s) == [debts |-> debts[s] \cup twoMover[s], unread |-> unread[s]]
 
 ActiveDebts(s) ==
     IF Mode = "with_non_waiting"
-    THEN debts[s] \cup nonWaiting[s]
-    ELSE debts[s]
+    THEN debts[s] \cup twoMover[s] \cup nonWaiting[s]
+    ELSE IF Mode = "skip_two_mover"
+    THEN debts[s]
+    ELSE debts[s] \cup twoMover[s]
 
 ActiveWork(s) == [debts |-> ActiveDebts(s), unread |-> unread[s]]
 
@@ -55,14 +59,16 @@ NoObserved == [present |-> FALSE, debts |-> {}, unread |-> {}]
 
 HasWork(w) == w.debts # {} \/ w.unread # {}
 
-WorkSpace == [debts : SUBSET Debts, unread : SUBSET Messages]
+WorkSpace == [debts : SUBSET (Debts \cup TwoMoverDebts), unread : SUBSET Messages]
 
 AllDebtSpace ==
-    [debts : SUBSET Debts, nonWaiting : SUBSET NonWaitingDebts, unread : SUBSET Messages]
+    [debts : SUBSET Debts, twoMover : SUBSET TwoMoverDebts, nonWaiting : SUBSET NonWaitingDebts, unread : SUBSET Messages]
 
 ActiveWorkSpace ==
     IF Mode = "with_non_waiting"
-    THEN [debts : SUBSET (Debts \cup NonWaitingDebts), unread : SUBSET Messages]
+    THEN [debts : SUBSET (Debts \cup TwoMoverDebts \cup NonWaitingDebts), unread : SUBSET Messages]
+    ELSE IF Mode = "skip_two_mover"
+    THEN [debts : SUBSET Debts, unread : SUBSET Messages]
     ELSE WorkSpace
 
 Digest(s) ==
@@ -89,7 +95,7 @@ DiffersFromTold(s) ==
 
 TurnEndedSinceTell(s) == turnParity[s] # toldTurn[s]
 
-SupportsRewake == Mode \in {"rewake_then_stuck", "with_case_state", "with_non_waiting"}
+SupportsRewake == Mode \in {"rewake_then_stuck", "with_case_state", "with_non_waiting", "skip_two_mover"}
 
 WillInitialWake(s) == HasWork(ActiveWork(s)) /\ DiffersFromTold(s)
 
@@ -129,6 +135,7 @@ NextReported(s) ==
 
 TypeOK ==
     /\ debts \in [Seats -> SUBSET Debts]
+    /\ twoMover \in [Seats -> SUBSET TwoMoverDebts]
     /\ nonWaiting \in [Seats -> SUBSET NonWaitingDebts]
     /\ unread \in [Seats -> SUBSET Messages]
     /\ caseState \in CaseStates
@@ -156,6 +163,7 @@ TypeOK ==
 
 Init ==
     /\ debts = [s \in Seats |-> {}]
+    /\ twoMover = [s \in Seats |-> {}]
     /\ nonWaiting = [s \in Seats |-> {}]
     /\ unread = [s \in Seats |-> {}]
     /\ caseState \in CaseStates
@@ -180,8 +188,9 @@ Init ==
 
 WorkChange(s) ==
     \E w \in AllDebtSpace :
-        /\ (w.debts # debts[s] \/ w.nonWaiting # nonWaiting[s] \/ w.unread # unread[s])
+        /\ (w.debts # debts[s] \/ w.twoMover # twoMover[s] \/ w.nonWaiting # nonWaiting[s] \/ w.unread # unread[s])
         /\ debts' = [debts EXCEPT ![s] = w.debts]
+        /\ twoMover' = [twoMover EXCEPT ![s] = w.twoMover]
         /\ nonWaiting' = [nonWaiting EXCEPT ![s] = w.nonWaiting]
         /\ unread' = [unread EXCEPT ![s] = w.unread]
         /\ UNCHANGED <<
@@ -196,7 +205,7 @@ CaseStateChange ==
         /\ cs # caseState
         /\ caseState' = cs
         /\ UNCHANGED <<
-               debts, nonWaiting, unread, thread, pendingWake, turnParity,
+               debts, twoMover, nonWaiting, unread, thread, pendingWake, turnParity,
                told, toldTurn, attempts, reported,
                lastObservedWork, everWoken, turnInFlight, lastWokenWork, wakesSameWork,
                missedAction, repeatWake, missedRecurrence, wokeWithoutWork, stuckWithoutWork, toldWhileReported
@@ -208,7 +217,7 @@ Wake(s) ==
     /\ thread' = [thread EXCEPT ![s] = "busy"]
     /\ pendingWake' = [pendingWake EXCEPT ![s] = FALSE]
     /\ UNCHANGED <<
-           debts, nonWaiting, unread, caseState, turnParity,
+           debts, twoMover, nonWaiting, unread, caseState, turnParity,
            told, toldTurn, attempts, reported,
            lastObservedWork, everWoken, turnInFlight, lastWokenWork, wakesSameWork,
            missedAction, repeatWake, missedRecurrence, wokeWithoutWork, stuckWithoutWork, toldWhileReported
@@ -218,6 +227,7 @@ TurnEnds(s) ==
     /\ thread[s] = "busy"
     /\ \E w \in AllDebtSpace :
         /\ debts' = [debts EXCEPT ![s] = w.debts]
+        /\ twoMover' = [twoMover EXCEPT ![s] = w.twoMover]
         /\ nonWaiting' = [nonWaiting EXCEPT ![s] = w.nonWaiting]
         /\ unread' = [unread EXCEPT ![s] = w.unread]
         /\ thread' = [thread EXCEPT ![s] = "idle"]
@@ -277,7 +287,7 @@ Pass(s) ==
            toldWhileReported[s] \/ (
                reported[s] /\ Observed(Work(s)) = lastObservedWork[s] /\ WillTell(s)
            )]
-    /\ UNCHANGED <<debts, nonWaiting, unread, caseState, thread, turnParity>>
+    /\ UNCHANGED <<debts, twoMover, nonWaiting, unread, caseState, thread, turnParity>>
 
 Next ==
     \/ (\E s \in Seats : WorkChange(s))

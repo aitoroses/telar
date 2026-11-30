@@ -47,6 +47,7 @@ mod tests {
         "hidden any authorization refused",
         "any authorization paid by its other branch",
         "hidden final step refused",
+        "two-mover state waits on each role",
     ];
     const ACK_REACHED: &[&str] = &[
         "message delivered",
@@ -70,7 +71,7 @@ mod tests {
         "listed send moved",
         "locked send refused",
         "conjoined variant refused",
-        "other-role send blocks waiting",
+        "other-role send keeps waiting",
     ];
     const START: i64 = 100;
     const WITHIN: i64 = 10;
@@ -1586,38 +1587,22 @@ mod tests {
         }
     }
 
-    const WAITING_PROP: &str = "waiting debt means nothing else can move the case";
+    const WAITING_PROP: &str = "waiting debt means no non-seat move can advance the case";
 
-    fn moved_by_other(
-        before: &Before,
-        w: &World,
-        op: Op,
-        (case, role): (&CaseId, &RoleName),
-    ) -> bool {
+    fn moved_by_child(before: &Before, op: Op, case: &CaseId) -> bool {
         match op {
-            Op::Answer(i, who, _) => {
-                if before.cases.keys().nth(i) == Some(case) {
-                    w.eng
-                        .seats()
-                        .get(w.seat(who))
-                        .is_some_and(|s| s.role() != role)
-                } else {
-                    before
-                        .cases
-                        .values()
-                        .nth(i)
-                        .is_some_and(|c| c.parent() == Some(case))
-                }
-            }
-            Op::Send => before.cases.keys().next() == Some(case) && role.as_str() != "cos",
-            Op::Cancel(i) => before
+            Op::Answer(i, _, _) | Op::Cancel(i) => before
                 .cases
                 .values()
                 .nth(i)
                 .is_some_and(|c| c.parent() == Some(case)),
-            Op::Start(_) | Op::Owner(_) | Op::Receipt(..) | Op::Wait | Op::Tick(_) | Op::Bind => {
-                false
-            }
+            Op::Send
+            | Op::Start(_)
+            | Op::Owner(_)
+            | Op::Receipt(..)
+            | Op::Wait
+            | Op::Tick(_)
+            | Op::Bind => false,
         }
     }
 
@@ -1644,7 +1629,7 @@ mod tests {
         })
     }
 
-    fn check_waiting_move(before: &Before, w: &World, op: Op, res: &Called, path: &[Op]) {
+    fn check_waiting_move(before: &Before, op: Op, res: &Called, path: &[Op]) {
         if before.ledger.iter().any(|m| m.due(before.now)) {
             return;
         }
@@ -1653,7 +1638,7 @@ mod tests {
                 continue;
             }
             let target = (debt.case_id(), debt.role());
-            if moved(target.0, res) && moved_by_other(before, w, op, target) {
+            if moved(target.0, res) && moved_by_child(before, op, target.0) {
                 let d = format!("{} waited on {} but {op:?} moved it", target.0, target.1);
                 violated(WAITING_PROP, &d, path);
             }
@@ -1714,27 +1699,10 @@ mod tests {
     fn waiting_conflict(
         eng: &Eng,
         (snaps, receipts): WorldSnaps<'_>,
-        (snap, debts): (&CaseSnapshot, &[OpenDebt]),
+        snap: &CaseSnapshot,
         debt: &OpenDebt,
     ) -> Option<String> {
         let (case, role) = (snap.id(), debt.role());
-        if debts
-            .iter()
-            .any(|d| *d.subject() == State && d.role() != role)
-            || eng
-                .payable_answer_needs(case)
-                .iter()
-                .any(|n| n.role() != role)
-        {
-            return Some(format!(
-                "{case} waited on {role} while another role could answer"
-            ));
-        }
-        if other_role_sends(eng, &eng.message_moves(case), role) {
-            return Some(format!(
-                "{case} waited on {role} while another role could send"
-            ));
-        }
         let clock_blocks = receipts
             .iter()
             .any(|r| r.case_id() == case && r.to_role() != role && r.deadline_at().is_some());
@@ -1793,11 +1761,21 @@ mod tests {
                 let d = format!("ack debt on {case} for {} was not waiting", debt.role());
                 violated(WAITING_PROP, &d, path);
             }
-            if *debt.subject() == State
-                && debt.is_waiting()
-                && let Some(detail) = waiting_conflict(eng, world, (snap, debts), debt)
+            if *debt.subject() != State {
+                continue;
+            }
+            let conflict = waiting_conflict(eng, world, snap, debt);
+            if debt.is_waiting()
+                && let Some(detail) = conflict
             {
                 violated(WAITING_PROP, &detail, path);
+            }
+            if !debt.is_waiting() && conflict.is_none() {
+                let d = format!(
+                    "{case} did not wait on {} though no non-seat move could advance it",
+                    debt.role()
+                );
+                violated(WAITING_PROP, &d, path);
             }
         }
     }
@@ -1823,16 +1801,24 @@ mod tests {
         })
     }
 
-    fn send_blocks_waiting(eng: &Eng, cases: &[CaseSnapshot]) -> bool {
+    fn two_mover_waits(eng: &Eng, cases: &[CaseSnapshot]) -> bool {
+        cases.iter().any(|c| {
+            let roles: BTreeSet<_> = eng
+                .debts(c.id())
+                .into_iter()
+                .filter(|d| *d.subject() == State && d.is_waiting())
+                .map(|d| d.role().clone())
+                .collect();
+            roles.len() >= 2
+        })
+    }
+
+    fn send_keeps_waiting(eng: &Eng, cases: &[CaseSnapshot]) -> bool {
         cases.iter().any(|c| {
             let debts = eng.debts(c.id());
-            let needs = eng.payable_answer_needs(c.id());
             let moves = eng.message_moves(c.id());
             debts.iter().any(|d| {
-                *d.subject() == State
-                    && !d.is_waiting()
-                    && needs.iter().all(|n| n.role() == d.role())
-                    && other_role_sends(eng, &moves, d.role())
+                *d.subject() == State && d.is_waiting() && other_role_sends(eng, &moves, d.role())
             })
         })
     }
@@ -2084,7 +2070,8 @@ mod tests {
             c.protocol().as_str() == "outcome" && c.state().as_str() == "winding"
         };
         let cases: Vec<_> = eng.snapshots().into_values().collect();
-        let send_blocks = send_blocks_waiting(eng, &cases);
+        let two_mover = two_mover_waits(eng, &cases);
+        let send_keeps = send_keeps_waiting(eng, &cases);
         let by_case: Vec<_> = cases.iter().flat_map(|c| labels(c, eng)).collect();
         by_case
             .into_iter()
@@ -2100,7 +2087,8 @@ mod tests {
                     .any(followed)
                     .then_some("parent followed its child"),
             )
-            .chain(send_blocks.then_some("other-role send blocks waiting"))
+            .chain(two_mover.then_some("two-mover state waits on each role"))
+            .chain(send_keeps.then_some("other-role send keeps waiting"))
             .chain(origin_labels(&entries))
             .collect()
     }
@@ -2125,7 +2113,7 @@ mod tests {
             if !waited {
                 check_call(&before, &w, op, &res, &trail);
                 check_moves(&before, &w, (op, &judged), &res, &trail);
-                check_waiting_move(&before, &w, op, &res, &trail);
+                check_waiting_move(&before, op, &res, &trail);
             }
             let labels = [
                 call_labels(&before, op, &res),

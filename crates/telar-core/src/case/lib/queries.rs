@@ -367,60 +367,6 @@ fn case_waits_on(spec: &CasesSpec, table: &CaseTable, rec: &CaseRecord, role: &R
     !check_can_move(spec, proto, rec)
         && !child_can_move(table, proto, rec)
         && !clock_can_move(spec, rec, role)
-        && !other_role_can_move(spec, table, (proto, rec), role)
-}
-
-fn other_role_can_move(
-    spec: &CasesSpec,
-    table: &CaseTable,
-    (proto, rec): (&ProtocolSpec, &CaseRecord),
-    role: &RoleName,
-) -> bool {
-    other_role_answer_moves(spec, table, rec, role)
-        || other_role_message_moves(spec, table, (proto, rec), role)
-}
-
-fn other_role_answer_moves(
-    spec: &CasesSpec,
-    table: &CaseTable,
-    rec: &CaseRecord,
-    role: &RoleName,
-) -> bool {
-    for debt in answer_debts(spec, rec, &rec.snapshot.id) {
-        if debt.role() == role {
-            continue;
-        }
-        for variant in candidates(debt.variants()) {
-            let labels = role_labels(spec, rec, (debt.role(), variant));
-            let candidate = Candidate::Answer {
-                variant: variant.map(str::to_owned),
-            };
-            let seat = (debt.role(), labels);
-            if admit_unseated((spec, table), rec, seat, &candidate).is_ok_and(|a| a.moves()) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn other_role_message_moves(
-    spec: &CasesSpec,
-    table: &CaseTable,
-    (proto, rec): (&ProtocolSpec, &CaseRecord),
-    role: &RoleName,
-) -> bool {
-    let outgoing = proto.steps.iter().filter(|s| s.from == rec.snapshot.state);
-    for (kind, from_roles) in outgoing.flat_map(StepSpec::message_needs) {
-        let candidate = Candidate::Message { kind: kind.clone() };
-        for other in from_roles.iter().filter(|r| *r != role) {
-            let seat = (other, SeatLabels::new());
-            if admit_unseated((spec, table), rec, seat, &candidate).is_ok_and(|a| a.moves()) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn check_can_move(spec: &CasesSpec, proto: &ProtocolSpec, rec: &CaseRecord) -> bool {

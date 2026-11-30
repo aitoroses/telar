@@ -29,11 +29,13 @@ On each idle pass for a seat thread:
 ## Checked designs
 
 - `HostNudge.cfg` (`Mode = "rewake_then_stuck"`): proves all invariants and `Liveness` exhaustively over all reachable states.
+- `HostNudgeTwoMover.cfg` (`Mode = "rewake_then_stuck"`, `TwoMoverDebts = {"tm1"}`): proves all invariants and `Liveness` exhaustively with a two-mover state alongside single-mover and non-waiting debts, ensuring the seated mover is woken.
 - `HostNudgeReachesReported.cfg` (`Mode = "rewake_then_stuck"`, `INVARIANT NeverReported`): fails on incident 4's shape (initial wake -> turn ends unchanged -> one re-wake -> turn ends unchanged -> `reported`), proving `reported` is reachable.
 - `HostNudgeToldOnce.cfg` (`Mode = "told_once"`): stores one last digest written on every idle pass without re-wake or stuck reporting (the rule merged in `telar-guild#95`). Violates `Liveness` when a turn ends with the work unchanged.
 - `HostNudgeToldSet.cfg` (`Mode = "told_set"`): stores a set of every digest ever told. Violates `RecurrenceWakes` once previously told work clears, an idle pass runs, and the same work returns.
 - `HostNudgeWithCaseState.cfg` (`Mode = "with_case_state"`): includes visible `caseState` in the digest. Violates `NoRepeat` when `caseState` changes while `debts` and `unread` are unchanged and the turn started by the last wake has not ended.
 - `HostNudgeWithNonWaiting.cfg` (`Mode = "with_non_waiting"`): includes `waiting: false` debts in the wake condition and digest (the S4 incident-1 bug). Violates `NoWakeWithoutWork` (and can mark a seat stuck without waiting work).
+- `HostNudgeSkipTwoMover.cfg` (`Mode = "skip_two_mover"`): treats a two-mover state debt as `waiting: false` (the S4 incident-8 bug). Violates `ActedWithinOnePass` (and `Liveness`) because the seated mover is never woken.
 
 ## Boundary
 
@@ -41,4 +43,4 @@ A pass loop that digests only the current `(debts, unread)` snapshot while the t
 
 ## Run it
 
-`just formal` runs `HostNudge.tla` through `pnpm dlx tla-ts` against all six configurations and verifies that `HostNudge.cfg` passes, `HostNudgeReachesReported.cfg` reaches `reported`, and each of the four incomplete/failed designs (`told_once`, `told_set`, `with_case_state`, `with_non_waiting`) violates its expected property.
+`just formal` runs `HostNudge.tla` through `pnpm dlx tla-ts` against all eight configurations and verifies that `HostNudge.cfg` and `HostNudgeTwoMover.cfg` pass, `HostNudgeReachesReported.cfg` reaches `reported`, and each of the five incomplete/failed designs (`told_once`, `told_set`, `with_case_state`, `with_non_waiting`, `skip_two_mover`) violates its expected property.

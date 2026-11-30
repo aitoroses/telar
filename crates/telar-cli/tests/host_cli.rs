@@ -1154,4 +1154,222 @@ export default {{
         assert_eq!(after_bind["stuckSeats"], json!([]));
         assert_eq!(world.read_log(), "");
     }
+
+    const TWO_MOVER_CLOSING_INSTALL_JS: &str = r#"export const declare = {
+  type: "declare",
+  v: 1,
+  name: "closewait",
+  fills: [],
+  capabilities: [],
+};
+export const installation = { config: (c) => c };
+export { installation as "closewait" };
+
+export function call(req) {
+  return { type: "error", id: req.id, code: "UNKNOWN_POINT", message: "none" };
+}
+
+export const closingSpec = {
+  format: "telar.spec/1",
+  name: "closing-test",
+  governedBy: "ops",
+  schemas: {
+    empty: { kind: "struct", fields: {} },
+    "lead-ans": {
+      kind: "union",
+      tag: "_tag",
+      variants: {
+        Escalate: { kind: "struct", fields: {} },
+        Close: { kind: "struct", fields: {} },
+        CloseDespiteRegression: { kind: "struct", fields: {} },
+      },
+    },
+  },
+  classes: {
+    ops: { authorizedRoles: ["lead"], requires: [], admitsImpossible: false },
+    "decide-as-user": { authorizedRoles: ["user"], requires: [], admitsImpossible: false },
+  },
+  roles: { lead: { view: "all" }, user: { view: "all" }, reader: { view: "all" } },
+  checks: {},
+  actions: {},
+  messages: {},
+  root: "outcome",
+  protocols: {
+    reading: {
+      states: ["open", "closed"],
+      start: "open",
+      final: ["closed"],
+      data: "empty",
+      children: [],
+      steps: [
+        { name: "finish", from: "open", to: "closed", needs: [{ kind: "answer", roles: ["reader"], shape: "empty" }], then: [] },
+      ],
+    },
+    outcome: {
+      states: ["start", "closing", "closed"],
+      start: "start",
+      final: ["closed"],
+      data: "empty",
+      children: ["reading"],
+      steps: [
+        {
+          name: "begin",
+          from: "start",
+          to: "closing",
+          needs: [],
+          then: [{ kind: "open-child", protocol: "reading", forRole: "reader", dataMap: {} }],
+        },
+        {
+          name: "escalate",
+          from: "closing",
+          to: "closing",
+          needs: [{ kind: "answer", roles: ["lead"], shape: "lead-ans", variants: ["Escalate"] }],
+          then: [],
+          bound: { max: 3, onLimit: "lead" },
+        },
+        {
+          name: "close",
+          from: "closing",
+          to: "closed",
+          needs: [
+            { kind: "answer", roles: ["lead"], shape: "lead-ans", variants: ["Close"] },
+            { kind: "children", condition: "ended", allowEmpty: true },
+          ],
+          then: [],
+        },
+        {
+          name: "close-despite-regression",
+          from: "closing",
+          to: "closed",
+          needs: [
+            { kind: "answer", roles: ["lead", "user"], shape: "lead-ans", variants: ["CloseDespiteRegression"] },
+            { kind: "authorization", class: "decide-as-user" },
+            { kind: "children", condition: "ended", allowEmpty: true },
+          ],
+          then: [],
+        },
+      ],
+    },
+  },
+  roster: { seating: {}, caps: {}, grants: {} },
+};
+"#;
+
+    fn write_closing_setup(world: &FakeWorld, bb_bin: &Path) {
+        write_locked_installation(world, TWO_MOVER_CLOSING_INSTALL_JS);
+        let cfg = format!(
+            r#"import {{ closingSpec }} from "./installation.js";
+
+export default {{
+  name: "closewait",
+  spec: closingSpec,
+  initialCases: [
+    {{ kind: "open", protocol: "outcome", data: {{}} }},
+  ],
+  seating: {{
+    runner: "bb",
+    bbBin: {:?},
+    roles: {{
+      lead: {{ binding: "all" }},
+      reader: {{ binding: "case" }},
+      user: {{ manual: true }},
+    }},
+  }},
+}};
+"#,
+            bb_bin.to_str().unwrap()
+        );
+        fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    fn bind_closewait_lead(world: &FakeWorld) {
+        let bind_lead = world.root.join("bind-lead.json");
+        fs::write(
+            &bind_lead,
+            r#"[{"kind":"bind-seat","role":"lead","binding":"all"}]"#,
+        )
+        .unwrap();
+        let trail = world.xdg_data.join("telar/closewait/trail.sqlite");
+        world
+            .telar()
+            .args(["apply", "--trail", trail.to_str().unwrap()])
+            .arg(&bind_lead)
+            .assert()
+            .code(0);
+        let threads = json!([
+            {"id": "thread-1", "title": "telar closewait s-000001 · reader", "status": "idle", "completedTurns": 0},
+            {"id": "thread-2", "title": "telar closewait s-000002 · lead", "status": "idle", "completedTurns": 0},
+        ]);
+        fs::write(&world.state_file, format!("{threads}\n")).unwrap();
+    }
+
+    fn answer_seat(world: &FakeWorld, seat: &str, case: &str, file: &str, body: &str) {
+        let path = world.root.join(file);
+        fs::write(&path, body).unwrap();
+        world
+            .seat_cmd(seat, &world.root)
+            .args(["answer", case, path.to_str().unwrap()])
+            .assert()
+            .code(0);
+    }
+
+    #[test]
+    fn host_wakes_seated_mover_on_two_mover_closing_state() {
+        let world = FakeWorld::new("host-two-mover-closing");
+        let bb_bin = write_fake_bb(&world);
+        write_closing_setup(&world, &bb_bin);
+
+        let v1 = world.host_once();
+        assert_eq!(v1["stuckSeats"], json!([]));
+        assert!(
+            world
+                .read_log()
+                .contains("telar closewait s-000001 · reader")
+        );
+        assert!(!world.read_log().contains("· lead"));
+        assert!(!world.read_log().contains("· user"));
+        assert_eq!(v1["unseatedDebts"][0]["role"], json!("lead"));
+        assert_eq!(v1["unseatedDebts"][0]["waiting"], json!(false));
+
+        bind_closewait_lead(&world);
+        assert_eq!(world.host_once()["stuckSeats"], json!([]));
+        assert_eq!(tell_lines(&world).len(), 0);
+
+        answer_seat(&world, "closewait/s-000001", "c-000002", "empty.json", "{}");
+
+        let v2 = world.host_once();
+        assert_eq!(v2["stuckSeats"], json!([]));
+        assert!(!world.read_log().contains("· user"));
+        let unseated = v2["unseatedDebts"].as_array().unwrap();
+        assert_eq!(unseated.len(), 1);
+        assert_eq!(unseated[0]["role"], json!("user"));
+        assert_eq!(unseated[0]["waiting"], json!(true));
+        let tells = tell_lines(&world);
+        assert_eq!(tells.len(), 1);
+        assert!(tells[0].contains("thread=thread-2"));
+        assert!(tells[0].contains("seat=closewait/s-000002"));
+
+        answer_seat(
+            &world,
+            "closewait/s-000002",
+            "c-000001",
+            "close.json",
+            r#"{"_tag":"Close"}"#,
+        );
+
+        let v3 = world.host_once();
+        assert_eq!(v3["unseatedDebts"], json!([]));
+        assert_eq!(v3["stuckSeats"], json!([]));
+        let seat_show = world
+            .seat_cmd("closewait/s-000002", &world.root)
+            .arg("show")
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        let lead_view: Value = serde_json::from_slice(&seat_show).unwrap();
+        assert_eq!(lead_view["debts"], json!([]));
+        assert_eq!(lead_view["cases"][0]["state"], json!("closed"));
+    }
 }
