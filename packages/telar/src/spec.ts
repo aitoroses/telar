@@ -121,6 +121,7 @@ export {
   roleView,
   type AckDef,
   type Action,
+  type ActionId,
   type AnyAction,
   type AnyAuthClass,
   type AnyCheck,
