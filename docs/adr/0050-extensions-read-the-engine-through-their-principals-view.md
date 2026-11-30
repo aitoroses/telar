@@ -4,7 +4,7 @@
 
 Accepted. 2026-11-30, the User's decision on what an extension may read (interfaces.md §3.6, option B). Amends the list of powers in [ADR 0013](0013-plugins-get-the-four-powers-only-through-grants.md) and the Seat line of [ADR 0007](0007-the-core-fixes-each-interfaces-shape-and-the-installation-fills-it.md). Keeps the views of [ADR 0014](0014-a-seats-view-is-declared-by-the-installation.md) and [ADR 0033](0033-a-blind-view-admits-only-a-seat-bound-to-that-case.md).
 
-Built: the read model in `telar-core` and `telar show` rendered through it. Next: the `read` power for runners (PR 2), the send hook (PR 3), `read.query` and `telar show <query>` for a seat (PR 4), observers, actions and sources (PR 5).
+Built: the read model in `telar-core`, `telar show` rendered through it, and the send gate reading the staged table at the send. Next: the `read` power for runners (PR 2), `read.query` and `telar show <query>` for a seat (PR 4), observers, actions and sources (PR 5).
 
 ## Context
 

@@ -2,6 +2,7 @@
 mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
+    use telar_core::case::ReadScope;
     use telar_core::case::{AwaitedCheck, CheckOutcome, DebtSubject, Engine, ReceiptKind};
     use telar_core::protocol::{
         CaseId, CheckId, DataMap, ExactJson, NonEmptyString, ProtocolName, RoleName,
@@ -23,7 +24,11 @@ mod tests {
     }
 
     impl SendGate for Gate {
-        fn decide(&mut self, _: &SendInput) -> Result<SendVerdict, GateError> {
+        fn decide(
+            &mut self,
+            _: &SendInput,
+            _read: &ReadScope<'_>,
+        ) -> Result<SendVerdict, GateError> {
             let Self::Deny = self else {
                 return Ok(SendVerdict::Allow);
             };

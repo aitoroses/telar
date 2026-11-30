@@ -1242,7 +1242,12 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     pub fn decide_draft(&mut self, input: &SendInput) -> Result<SendVerdict, EngineError> {
         match self.send_gate.as_mut() {
-            Some(HookGate { gate, .. }) => gate.decide(input).map_err(EngineError::Gate),
+            Some(HookGate { gate, .. }) => {
+                let principal = Principal::Seat(input.seat.id.clone());
+                let read =
+                    ReadScope::new(self.reducer.table(), self.reducer.artifacts(), &principal);
+                gate.decide(input, &read).map_err(EngineError::Gate)
+            }
             None => Ok(SendVerdict::Allow),
         }
     }
@@ -1778,7 +1783,9 @@ impl<'a> Stager<'a> {
             return Ok(SendVerdict::Allow);
         };
         let send_hook = hook.clone();
-        let verdict = gate.decide(input).map_err(EngineError::Gate)?;
+        let principal = Principal::Seat(input.seat.id.clone());
+        let read = ReadScope::new(&staged.table, self.artifacts, &principal);
+        let verdict = gate.decide(input, &read).map_err(EngineError::Gate)?;
         let digest = InputDigest::from_hook_args(&input.to_hook_args()).map_err(|err| {
             EngineError::SendGate {
                 message: err.to_string(),
