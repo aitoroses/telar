@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   ack,
-  action,
   answer,
   anyOf,
   append,
@@ -11,6 +10,7 @@ import {
   childrenEndedIn,
   compile,
   contract,
+  defineAction,
   defineClass,
   emit,
   engine,
@@ -69,11 +69,13 @@ const ciGreen = check("ci.green", {
   input: inputContract,
   guide: (i) => guide`CI must pass on ${i.head}`,
 });
-const publish = action("repo/action/publish/1", {
+const publish = defineAction({
+  id: "repo/action/publish/1",
   input: inputContract,
   output: emptyContract,
   class: cls,
   guide: (i) => guide`Publish ${i.repo}`,
+  run: () => ({}),
 });
 const childProto = protocolRef("child", {
   states: ["open", "settled-yes", "settled-no"],
@@ -338,8 +340,14 @@ describe("tsrs compile-time type safety", () => {
       contract("raw-guide-contract", { note: nonEmpty }, { guide: "raw" });
       // @ts-expect-error raw string is not a Guide template
       check("raw.guide", { input: inputContract, guide: "raw" });
-      // @ts-expect-error raw string is not a Guide template
-      action("raw/action/raw/1", { input: inputContract, output: emptyContract, guide: "raw" });
+      defineAction({
+        id: "raw/action/raw/1",
+        input: inputContract,
+        output: emptyContract,
+        // @ts-expect-error raw string is not a Guide template
+        guide: "raw",
+        run: () => ({}),
+      });
       // @ts-expect-error raw string is not a Guide template
       bound({ max: 1, onLimit: user, guide: "raw" });
       // @ts-expect-error raw string is not a Guide template

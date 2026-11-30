@@ -1,9 +1,14 @@
+use super::js_transport::JsTransport;
 use super::refusal::cli_refusal;
+use super::sources::ask;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use telar_core::case::Refusal;
+
 use telar_core::protocol::{
-    CheckKind, EvaluatorId, InstallationSpec, PluginEvaluatorId, is_action_id,
+    ActionId, CheckKind, EvaluatorId, InstallationSpec, PluginEvaluatorId, is_action_id,
 };
-use telar_std::action::StdAction;
+use telar_std::action::{StdAction, renamed_action};
 
 pub(super) fn admit_seam_ids(spec: &InstallationSpec) -> Result<(), Refusal> {
     let cases = spec.cases();
@@ -24,11 +29,11 @@ pub(super) fn admit_seam_ids(spec: &InstallationSpec) -> Result<(), Refusal> {
 
 fn admit_action_id(id: &str) -> Result<(), Refusal> {
     let path = format!("spec.actions[{id:?}]");
-    if let Some(action) = StdAction::renamed_from(id) {
+    if let Some(renamed) = renamed_action(id) {
         return Err(cli_refusal(
             "ACTION_ID_RENAMED",
-            format!("{path}: the std action {id:?} is now {:?}", action.id()),
-            format!("Rename {id:?} to {:?}.", action.id()),
+            format!("{path}: the std action {id:?} is now {renamed:?}"),
+            format!("Rename {id:?} to {renamed:?}."),
         ));
     }
     if is_action_id(id) {
@@ -50,4 +55,54 @@ fn retired_evaluator(check: &str, id: &PluginEvaluatorId) -> Refusal {
             "Declare it with defineEvaluator({{ id: {renamed:?} }}), list it in defineInstallation({{ evaluators }}) and name it in the check."
         ),
     )
+}
+
+pub(super) fn admit_installation_actions(
+    transport: &mut JsTransport,
+    spec: &InstallationSpec,
+) -> Result<(), Refusal> {
+    let named: Vec<&str> = spec
+        .cases()
+        .actions()
+        .keys()
+        .map(ActionId::as_str)
+        .filter(|id| StdAction::from_id(id).is_none())
+        .collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    let declared = declared_actions(transport)?;
+    let Some(missing) = named.into_iter().find(|id| !declared.contains(*id)) else {
+        return Ok(());
+    };
+    let known: Vec<&str> = StdAction::ALL
+        .iter()
+        .map(|action| action.id())
+        .chain(declared.iter().map(String::as_str))
+        .collect();
+    Err(cli_refusal(
+        "UNKNOWN_ACTION",
+        format!("spec.actions[{missing:?}]: nothing runs the action {missing:?}"),
+        format!(
+            "Declare it with defineAction and list it in defineInstallation({{ actions }}); a std action such as stdActions.gitFetch is listed the same way. Actions that run now: [{}].",
+            known.join(", ")
+        ),
+    ))
+}
+
+fn declared_actions(transport: &mut JsTransport) -> Result<BTreeSet<String>, Refusal> {
+    let value = ask(transport, "install:actions", json!({})).map_err(|m| {
+        cli_refusal(
+            "UNKNOWN_ACTION",
+            m,
+            "Build the installation with a telar SDK that has defineAction.",
+        )
+    })?;
+    Ok(value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect())
 }
