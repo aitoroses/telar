@@ -24,6 +24,17 @@ pub(super) struct InstallationTest {
     pub(super) scenario: Value,
     #[serde(default)]
     proofs: Vec<TrailProof>,
+    #[serde(default, rename = "failsWith")]
+    pub(super) fails_with: Option<String>,
+}
+
+impl InstallationTest {
+    pub(super) fn id(&self) -> &str {
+        self.scenario
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,6 +188,46 @@ fn run_test(index: usize, test: &InstallationTest, plugins: &PluginSet) -> TestR
             .err
             .extend_from_slice(format!("FAILED {display}: {error}\n").as_bytes());
     }
+    match &test.fails_with {
+        Some(expected) => must_fail(&display, test, expected, &report),
+        None => report,
+    }
+}
+
+fn must_fail(
+    display: &str,
+    test: &InstallationTest,
+    expected: &str,
+    played: &TestReport,
+) -> TestReport {
+    let id = test.id();
+    let failed = |line: String| TestReport {
+        err: format!("FAILED {display} ({id}): {line}\n").into_bytes(),
+        code: 1,
+        ..TestReport::default()
+    };
+    if expected.is_empty() {
+        return failed(String::from(
+            "failsWith must name the text the test fails with",
+        ));
+    }
+    if !test.proofs.is_empty() {
+        return failed(String::from("a test that must fail takes no proofs"));
+    }
+    if played.code == 0 {
+        return failed(format!("must fail with \"{expected}\" and passed"));
+    }
+    let output = String::from_utf8_lossy(&played.err);
+    if output.contains(expected) {
+        return TestReport {
+            out: format!("HELD {display} ({id}): fails with \"{expected}\"\n").into_bytes(),
+            ..TestReport::default()
+        };
+    }
+    let mut report = failed(format!(
+        "must fail with \"{expected}\" and failed otherwise:"
+    ));
+    report.err.extend_from_slice(output.as_bytes());
     report
 }
 
