@@ -1,4 +1,4 @@
-use super::ids::{IdError, LabelKey, LabelValue, NamespacedName, ValidatorId};
+use super::ids::{IdError, LabelKey, LabelValue, PluginEvaluatorId, ValidatorId};
 use core::fmt;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use std::collections::{BTreeMap, BTreeSet};
@@ -6,16 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvaluatorId {
     Std(ValidatorId),
-    Plugin(NamespacedName),
+    Plugin(PluginEvaluatorId),
 }
 
 impl EvaluatorId {
     pub fn new(value: &str) -> Result<Self, IdError> {
-        if value.contains('/') {
-            ValidatorId::new(value).map(Self::Std)
-        } else {
-            NamespacedName::new(value).map(Self::Plugin)
-        }
+        PluginEvaluatorId::new(value)
+            .map(Self::Plugin)
+            .or_else(|_| ValidatorId::new(value).map(Self::Std))
     }
 
     #[must_use]

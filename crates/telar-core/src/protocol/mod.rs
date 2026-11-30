@@ -11,7 +11,7 @@ pub use self::lib::{
     GuideTemplate, HashError, HooksDecl, IdError, InstallationSpec, Instructions, JsonInteger,
     JsonNumber, JsonPointer, JsonSchemaError, LabelKey, LabelValue, Limits, LiteralValue,
     ManagedFieldSource, MaxLength, MessageDecl, MessageField, MessageKindName, MissAction, MissArg,
-    MissPolicy, Namespace, NamespacedName, NeedSpec, NetworkGrantDecl, NonEmptyString, NonEmptyVec,
+    MissPolicy, Namespace, NamespacedName, PluginEvaluatorId, NeedSpec, NetworkGrantDecl, NonEmptyString, NonEmptyVec,
     ObserverId, ParsedTemplate, PatternMatcher, ProblemCode, ProcessGrantDecl, ProtocolName,
     ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap, RoleBinding, RoleName,
     RoleSeatLabels, RosterHash, RosterSpec, SchemaName, SeatBinding, SeatField, SeatLabel,
