@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   release-please:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && vars.RELEASE_PLEASE == 'on'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
