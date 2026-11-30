@@ -18,6 +18,7 @@ The context comes from `telar.config.ts` in the working directory, the installat
 | Operator | `telar show <query>` | Runs a query the installation declares ([ADR 0038](0038-telar-runs-the-queries-an-installation-declares.md)) read-only on the home's trail and prints its decoded rows. Refused under `TELAR_SEAT`, because a query reads every case |
 | Seat | `telar read <message>` | Prints the message and records the read |
 | Seat | `telar answer <case> [file]` | With no file, prints the draft. With a file, checks and submits. `--dry-run` only checks |
+| Author | `telar build <module.mjs> <types.d.mts> [--out <dir>]` | Packs and verifies the installation into `<name>.telar.json` (`telar.bundle/1`, [docs/design/telar.bundle.v1.schema.json](../design/telar.bundle.v1.schema.json)). It embeds no bundler: the npm package `telar` makes the module |
 | Author, debug | `telar test`, `telar replay`, `telar explore` | Scenarios, replay and exploration |
 
 A terminal gets a rendered view, and a pipe gets JSON. A refusal is `{"code","message","fix"}`. The skill's table of codes is generated from the code list.

@@ -15,7 +15,7 @@ A User decision that lives anywhere else is written into an ADR before work reli
 ## When to read what
 
 - **Core words, spec or scenario format, powers, trail store:** read [GLOSSARY.md](GLOSSARY.md) and [docs/adr/](docs/adr/). Rules A1–A7 are in the table below.
-- **A verb, a flag or a published format** (`telar.show/1`, `telar.trail/1`, `telar.scenario/1`, `telar.lock/1`): read [ADR 0043](docs/adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md). A change that adds a verb, a flag or a step for a team starts with an ADR.
+- **A verb, a flag or a published format** (`telar.show/1`, `telar.trail/1`, `telar.scenario/1`, `telar.lock/1`, `telar.bundle/1`): read [ADR 0043](docs/adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md). A change that adds a verb, a flag or a step for a team starts with an ADR.
 - **Holding a trail and a seat:** follow [skills/telar/SKILL.md](skills/telar/SKILL.md).
 - **Proving a change on the real binary:** follow [.claude/skills/verify/SKILL.md](.claude/skills/verify/SKILL.md). Run `just check` before every review.
 - **After a change to a core case, the trail or JCS:** follow [.claude/skills/core-formal/SKILL.md](.claude/skills/core-formal/SKILL.md).
