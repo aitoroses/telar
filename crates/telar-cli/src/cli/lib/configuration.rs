@@ -1,7 +1,8 @@
 use super::config_imports::{ImportRef, exports_declare, exports_value, parse_imports};
 use super::installation::{
-    CONFIG, LOCK, LoadedImport, candidate_lock, plugin_factory, plugin_factory_with_transport,
-    prepare_module, read_module, verify_source,
+    CONFIG, LOCK, LoadedImport, candidate_lock, locked_hashes, plugin_factory,
+    plugin_factory_with_transport, prepare_module, read_module, require_current_lock,
+    verify_source,
 };
 use super::js_transport::{JsTransport, installation_capabilities};
 use super::observers::validate_observers_with_installation;
@@ -27,7 +28,8 @@ use std::io::{self, Write};
 use std::path::Path;
 use telar_core::case::Refusal;
 use telar_core::protocol::{
-    InstallationSpec, Namespace, StoredInstallationSpec, parse_exact_json, sha256_hex,
+    InstallationSpec, Namespace, StoredInstallationSpec, parse_exact_json, sha256_bytes_hex,
+    sha256_hex,
 };
 use telar_js::{Limits, ModuleSource, VerifiedModule, eval_config_module};
 use telar_powers::files::{FilesError, FilesPower};
@@ -240,7 +242,6 @@ struct AdmittedConfig {
     raw_spec: Value,
     spec: InstallationSpec,
     lock: String,
-    imports: Vec<String>,
     loaded_imports: Vec<LoadedImport>,
 }
 
@@ -264,21 +265,13 @@ fn admitted_config() -> Result<AdmittedConfig, ConfigFailure> {
     let collected = collect_modules(&text)?;
     check_config_types(&text, &collected)?;
     let evaluated = evaluate_for_check(&text, &collected)?;
-    let mut loaded_imports = Vec::with_capacity(evaluated.loaded_imports.len());
     for source in &evaluated.loaded_imports {
-        let module = collected
-            .get(source)
-            .ok_or_else(|| format!("CONFIG_EVALUATION: unknown loaded module {source:?}"))?;
-        loaded_imports.push(LoadedImport {
-            source: source.clone(),
-            bytes: module.bytes.clone(),
-        });
+        if !collected.contains_key(source) {
+            return Err(format!("CONFIG_EVALUATION: unknown loaded module {source:?}").into());
+        }
     }
-    let lock = candidate_lock(
-        loaded_imports
-            .iter()
-            .map(|item| (item.source.as_str(), item.bytes.as_slice())),
-    )?;
+    let loaded_imports = pinned_imports(&collected, &evaluated.loaded_imports);
+    let lock = lock_for(&loaded_imports)?;
     let (source, module) = select_installation(&evaluated.loaded_imports, &collected)?;
     let text = collected
         .get(&source)
@@ -303,29 +296,104 @@ fn admitted_config() -> Result<AdmittedConfig, ConfigFailure> {
         raw_spec,
         spec,
         lock,
-        imports: collected.into_keys().collect(),
         loaded_imports,
     })
 }
 
 fn check_config() -> Result<CheckedInstallation, ConfigFailure> {
     let mut admitted = admitted_config()?;
+    let (files, _) = grant_for_path(CONFIG)?;
+    require_current_lock(files.root(), &admitted.lock).map_err(ConfigFailure::Refused)?;
     let pack = installation_call(&mut admitted.transport, "install:pack", &admitted.config)?;
     let plugins =
         configured_plugins_with_transport(&admitted.source, admitted.module, admitted.transport)?;
     let scenario_count = run_pack(&admitted.raw_spec, &admitted.config, pack, &plugins)?;
-    let (files, _) = grant_for_path(CONFIG)?;
-    files
-        .replace_string(LOCK, &admitted.lock)
-        .map_err(|err| err.to_string())?;
-    if files.exists(TYPES_DIR).map_err(|err| err.to_string())? {
-        write_editor_types(&files, admitted.imports.iter().map(String::as_str))?;
-    }
     Ok(CheckedInstallation {
         name: admitted.name,
         spec: admitted.spec,
         scenario_count,
     })
+}
+
+pub(super) fn cmd_update(
+    streams: &mut Streams<'_, impl Write, impl Write>,
+) -> io::Result<ExitCode> {
+    match update() {
+        Ok(lines) => {
+            for line in lines {
+                writeln!(streams.out, "{line}")?;
+            }
+            writeln!(streams.out, "UPDATED {LOCK}")?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(failure) => refused(streams.err, &check_refusal(failure)),
+    }
+}
+
+fn update() -> Result<Vec<String>, ConfigFailure> {
+    let (files, path) = grant_for_path(CONFIG)?;
+    let text = match files.read_to_string(&path) {
+        Ok(text) => text,
+        Err(FilesError::NotFound { .. }) => {
+            return Err(ConfigFailure::Refused(cli_refusal(
+                "CONFIG_NOT_FOUND",
+                format!("{CONFIG} is missing"),
+                "run telar init <installation>",
+            )));
+        }
+        Err(err) => return Err(format!("{CONFIG}: {err}").into()),
+    };
+    let collected = collect_modules(&text)?;
+    let runtime: Vec<String> = collected
+        .iter()
+        .filter(|(_, module)| module.runtime)
+        .map(|(source, _)| source.clone())
+        .collect();
+    let pinned = pinned_imports(&collected, &runtime);
+    let lock = lock_for(&pinned)?;
+    let previous = locked_hashes(files.root());
+    let lines = pinned
+        .iter()
+        .map(|item| {
+            let now = sha256_bytes_hex(&item.bytes);
+            match previous.get(&item.source) {
+                Some(was) if *was == now => format!("{} {now}", item.source),
+                Some(was) => format!("{} {was} -> {now}", item.source),
+                None => format!("{} new {now}", item.source),
+            }
+        })
+        .collect();
+    files
+        .replace_string(LOCK, &lock)
+        .map_err(|err| err.to_string())?;
+    if files.exists(TYPES_DIR).map_err(|err| err.to_string())? {
+        write_editor_types(&files, collected.keys().map(String::as_str))?;
+    }
+    Ok(lines)
+}
+
+fn pinned_imports(
+    collected: &BTreeMap<String, CollectedModule>,
+    sources: &[String],
+) -> Vec<LoadedImport> {
+    sources
+        .iter()
+        .filter_map(|source| {
+            let module = collected.get(source)?;
+            exports_declare(&module.text).then(|| LoadedImport {
+                source: source.clone(),
+                bytes: module.bytes.clone(),
+            })
+        })
+        .collect()
+}
+
+fn lock_for(pinned: &[LoadedImport]) -> Result<String, String> {
+    candidate_lock(
+        pinned
+            .iter()
+            .map(|item| (item.source.as_str(), item.bytes.as_slice())),
+    )
 }
 
 fn collect_modules(config: &str) -> Result<BTreeMap<String, CollectedModule>, String> {

@@ -369,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn help_exits_zero_and_lists_only_adr_0043_verbs() {
+    fn help_exits_zero_and_lists_only_the_adr_verbs() {
         let out = Command::new(env!("CARGO_BIN_EXE_telar"))
             .arg("--help")
             .output()
@@ -385,6 +385,7 @@ mod tests {
             verbs,
             vec![
                 "init",
+                "update",
                 "check",
                 "adopt",
                 "host",

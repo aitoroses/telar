@@ -32,7 +32,7 @@ mod suite;
 mod typescript;
 
 use self::adopt::{cmd_adopt, parse_adopt_args};
-use self::configuration::{cmd_check_config, cmd_init};
+use self::configuration::{cmd_check_config, cmd_init, cmd_update};
 use self::draft::{SeatAnswerArgs, cmd_answer, parse_answer_args};
 use self::explore::{ExploreArgs, cmd_explore, parse_explore_args};
 use self::home::CliEnv;
@@ -68,7 +68,8 @@ pub(super) fn default_evaluators() -> EvaluatorRegistry {
 const HELP: &str = "usage: telar <verb>
 
   init <installation>   write telar.config.ts, telar.lock and tsconfig.json
-  check                 check telar.config.ts against its installation
+  update                pin the installation imports again in telar.lock and refresh their types
+  check                 check telar.config.ts against its installation and telar.lock
   adopt                 show the installation's version change and adopt it
   host [--once]         run the installation
   show                  the seat's debts, cases and messages, or the host view with no TELAR_SEAT
@@ -84,6 +85,7 @@ enum Command {
     Help,
     Version,
     Init(String),
+    Update,
     CheckConfig,
     Adopt,
     Test,
@@ -113,6 +115,7 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
             Ok(ExitCode::SUCCESS)
         }
         Ok(Command::Init(source)) => cmd_init(&source, &mut streams),
+        Ok(Command::Update) => cmd_update(&mut streams),
         Ok(Command::CheckConfig) => cmd_check_config(&mut streams),
         Ok(Command::Adopt) => cmd_adopt(&cli_env, &mut streams),
         Ok(Command::Test) => cmd_test(&mut streams),
@@ -147,6 +150,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         (Some("adopt"), _) => {
             parse_adopt_args(args.get(1..).unwrap_or_default()).map(|()| Command::Adopt)
         }
+        (Some("update"), None) => Ok(Command::Update),
         (Some("check"), None) => Ok(Command::CheckConfig),
         (Some("test"), None) => Ok(Command::Test),
         (Some("test"), _) => Err(String::from("usage: telar test")),
