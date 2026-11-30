@@ -669,6 +669,11 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     #[must_use]
+    pub const fn clock(&self) -> &C {
+        &self.clock
+    }
+
+    #[must_use]
     pub const fn clock_mut(&mut self) -> &mut C {
         &mut self.clock
     }
@@ -744,7 +749,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     #[must_use]
     pub fn read_snapshot(&self, principal: &Principal) -> ReadSnapshot {
-        self.read_scope(principal).snapshot()
+        (self.read_scope(principal)).snapshot(self.reducer.artifacts(), self.last_seq)
     }
 
     #[must_use]

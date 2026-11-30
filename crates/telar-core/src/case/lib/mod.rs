@@ -58,7 +58,8 @@ use crate::protocol::{
 use crate::seat::{Principal, SeatId, SeatLabels, SeatRecord, SeatView, SeatingCase};
 use crate::trail::{
     AnswerShape, BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation,
-    ExtensionPoint, Fact, SourceEvent, StepIndex, StoreError, StoredEntry, TrailError, TrailStore,
+    ExtensionPoint, Fact, Seq, SourceEvent, StepIndex, StoreError, StoredEntry, TrailError,
+    TrailStore,
 };
 use crate::world::{CheckEvaluator, NoEvaluators, TimestampMs};
 use core::cmp::Ordering;
@@ -1431,7 +1432,9 @@ pub fn replay_view_from_store_with(
     principal: &Principal,
 ) -> Result<(ReplayedWorld, ReadSnapshot), ReplayError> {
     let (reducer, entries) = replay_entries(store, validators, evaluators)?;
-    let snapshot = ReadScope::new(reducer.table(), reducer.artifacts(), principal).snapshot();
+    let upto = entries.last().and_then(Entry::seq).map_or(0, Seq::as_u64);
+    let scope = ReadScope::new(reducer.table(), reducer.artifacts(), principal);
+    let snapshot = scope.snapshot(reducer.artifacts(), upto);
     Ok((build_replayed_world(&reducer, entries), snapshot))
 }
 

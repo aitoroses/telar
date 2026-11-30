@@ -3,7 +3,7 @@ use super::show::{case_doc_value, debt_value};
 use super::{default_evaluators, default_validators};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
-use telar_core::case::{ReadSnapshot, ReplayedWorld, SeatFilter, replay_view_from_store_with};
+use telar_core::case::{ReadSnapshot, SeatFilter, replay_view_from_store_with};
 use telar_core::seat::Principal;
 use telar_core::world::Clock;
 use telar_store::sqlite::{
@@ -73,26 +73,36 @@ pub(super) fn select_with_read_model(
         }),
         Principal::Seat(_) | Principal::Case(_) => {
             let viewed = Viewed::replay(store, principal).map_err(SelectError::ReadModel)?;
-            let (cases, seats) = viewed.ids(principal);
-            let seat = match principal {
-                Principal::Seat(seat) => Some(seat.as_str()),
-                Principal::Case(_) | Principal::Installation => None,
-            };
-            let view = store
-                .view(&ViewFilter {
-                    cases: &cases,
-                    seats: &seats,
-                    seat,
-                })
-                .map_err(SelectError::Store)?;
-            view.select_rows(sql, params, &READ_MODEL, &mut || read_model(&viewed, now))
+            select_in_view(store, (sql, params), now, (principal, &viewed))
         }
     }
 }
 
+pub(super) fn select_in_view(
+    store: &SqliteTrailStore,
+    (sql, params): (&str, &Map<String, Value>),
+    now: Now,
+    (principal, viewed): (&Principal, &Viewed),
+) -> Result<Vec<SelectedRow>, SelectError> {
+    let (cases, seats) = viewed.ids(principal);
+    let seat = match principal {
+        Principal::Seat(seat) => Some(seat.as_str()),
+        Principal::Case(_) | Principal::Installation => None,
+    };
+    let view = store
+        .view(&ViewFilter {
+            cases: &cases,
+            seats: &seats,
+            seat,
+            upto: viewed.snapshot.upto(),
+        })
+        .map_err(SelectError::Store)?;
+    view.select_rows(sql, params, &READ_MODEL, &mut || read_model(viewed, now))
+}
+
 pub(super) struct Viewed {
-    pub(super) world: ReplayedWorld,
     pub(super) snapshot: ReadSnapshot,
+    pub(super) last_at: Option<i64>,
 }
 
 impl Viewed {
@@ -109,7 +119,8 @@ impl Viewed {
         {
             return Err(format!("UNKNOWN_SEAT: the trail has no seat {seat}"));
         }
-        Ok(Self { world, snapshot })
+        let last_at = world.entries().last().map(|entry| entry.at().as_i64());
+        Ok(Self { snapshot, last_at })
     }
 
     fn ids(&self, principal: &Principal) -> (BTreeSet<String>, BTreeSet<String>) {
@@ -130,11 +141,7 @@ impl Viewed {
 }
 
 fn read_model(viewed: &Viewed, now: Now) -> Result<Vec<TableRows>, String> {
-    let last = viewed
-        .world
-        .entries()
-        .last()
-        .map(|entry| entry.at().as_i64());
+    let last = viewed.last_at;
     let now_ms = match now {
         Now::Live => live_clock(last)?.now_utc_ms().as_i64(),
         Now::LastFact => last.unwrap_or_default(),
@@ -163,7 +170,7 @@ fn case_rows(viewed: &Viewed) -> TableRows {
 
 fn debt_rows(viewed: &Viewed) -> TableRows {
     (viewed.snapshot.scope().visible().iter())
-        .flat_map(|case| viewed.world.debts(case))
+        .flat_map(|case| viewed.snapshot.debts(case))
         .map(|debt| columns(&debt_value(debt), &DEBT_COLUMNS))
         .collect()
 }
