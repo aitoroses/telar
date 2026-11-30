@@ -1,0 +1,62 @@
+export interface WorldProcessRequest {
+  readonly executable: string;
+  readonly args?: readonly string[];
+  readonly stdin?: string;
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+export interface WorldProcessResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+export interface WorldPowers {
+  readonly process: (req: WorldProcessRequest) => WorldProcessResult;
+}
+
+export class PowerError extends Error {
+  override readonly name: string = "PowerError";
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+function isRec(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function hostWorldPowers(): WorldPowers {
+  return Object.freeze({
+    process(req: WorldProcessRequest): WorldProcessResult {
+      const bridge: unknown = Reflect.get(globalThis, "__telar_process");
+      if (typeof bridge !== "function") {
+        throw new PowerError(
+          "GRANT_REFUSED",
+          `process power for ${JSON.stringify(req.executable)} is not granted; declare capabilities: ["process"] and grant the executable in roster.grants`,
+        );
+      }
+      const rawReply: unknown = Reflect.apply(bridge, undefined, [JSON.stringify(req)]);
+      if (typeof rawReply !== "string") {
+        throw new PowerError("POWER_ERROR", "host process bridge returned a non-string reply");
+      }
+      const parsed: unknown = JSON.parse(rawReply);
+      if (!isRec(parsed)) {
+        throw new PowerError("POWER_ERROR", "host process bridge returned invalid JSON");
+      }
+      if (parsed["ok"] !== true) {
+        const code = typeof parsed["code"] === "string" ? parsed["code"] : "POWER_ERROR";
+        const message =
+          typeof parsed["message"] === "string" ? parsed["message"] : "process call failed";
+        throw new PowerError(code, message);
+      }
+      const exitCode = typeof parsed["exitCode"] === "number" ? parsed["exitCode"] : 1;
+      const stdout = typeof parsed["stdout"] === "string" ? parsed["stdout"] : "";
+      const stderr = typeof parsed["stderr"] === "string" ? parsed["stderr"] : "";
+      return { exitCode, stdout, stderr };
+    },
+  });
+}

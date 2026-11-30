@@ -46,7 +46,7 @@ export const fakeRunner = defineRunner({
     return {
       ref: reply.id,
       state: "working",
-      labels: { runner: "fake", thread: reply.id, ...(options.model ? { model: options.model } : {}) },
+      holder: { runner: "fake", thread: reply.id, ...(options.model ? { model: options.model } : {}) },
     };
   },
   poll({ ref }, powers) {
