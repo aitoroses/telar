@@ -158,6 +158,33 @@ export const { declare, call } = demo;
     }
 
     #[test]
+    fn world_network_refuses_ungranted_origin_and_ungranted_secret() {
+        let dir = scratch("scenario-world-network-grants").unwrap();
+        let raw_failures = INSTALLATION
+            .replace(
+                r#"{ scenario: noGrant, failsWith: "GRANT_REFUSED" },"#,
+                "{ scenario: noGrant },",
+            )
+            .replace(
+                r#"{ scenario: noSecret, failsWith: "SECRET_NOT_GRANTED" },"#,
+                "{ scenario: noSecret },",
+            );
+        fs::write(dir.join("installation.ts"), raw_failures).unwrap();
+        telar(&dir)
+            .args(["init", "./installation.ts"])
+            .assert()
+            .success();
+        telar(&dir)
+            .arg("test")
+            .assert()
+            .code(1)
+            .stderr(contains("FAILED test 4 (network/no-grant):"))
+            .stderr(contains("world.network.ci.green: GRANT_REFUSED"))
+            .stderr(contains("FAILED test 5 (network/no-secret-grant):"))
+            .stderr(contains("world.network.ci.green: SECRET_NOT_GRANTED"));
+    }
+
+    #[test]
     fn world_network_refuses_when_network_capability_is_omitted() {
         let dir = scratch("scenario-world-network-no-cap").unwrap();
         let no_cap = INSTALLATION.replace(r#"capabilities: ["network"],"#, "capabilities: [],");
