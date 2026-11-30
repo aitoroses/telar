@@ -10,7 +10,7 @@ cleanup() {
     if [ -p "$go" ]; then printf 'go\n' 1<>"$go"; fi
   done
   {
-    kill ${holders[@]+"${holders[@]}"} || true
+    kill $(cat "$work"/pid.* 2>/dev/null) ${holders[@]+"${holders[@]}"} || true
     wait ${holders[@]+"${holders[@]}"} || true
   } 2>/dev/null
   rm -rf "$work"
@@ -26,8 +26,7 @@ dead_pid=$!
 wait "$dead_pid"
 
 for slot in 1 2; do
-  mkdir "$lock.$slot"
-  printf '%s\n' "$dead_pid" >"$lock.$slot/pid"
+  printf '%s\n' "$dead_pid" >"$lock.$slot"
 done
 out="$(run echo recovered)"
 [ "$out" = "recovered" ] || fail "stale slots: got '$out'"
@@ -39,7 +38,9 @@ exec 3<>"$work/held"
 hold() {
   {
     "${locked[@]}" bash -c 'exec 4<>"$2" && printf "held %s\n" "$PPID" >"$1" && read -r _ <&4' \
-      _ "$work/held" "$work/go.$1" 2>"$work/err.$1" || true
+      _ "$work/held" "$work/go.$1" 2>"$work/err.$1" &
+    printf '%s\n' "$!" >"$work/pid.$1"
+    wait "$!" || true
     printf 'exited\n' >"$work/held"
   } >/dev/null 2>&1 &
   holders+=("$!")
@@ -56,7 +57,7 @@ for line in "$first" "$second"; do
   esac
 done
 ! grep -h '^waiting' "$work/err.1" "$work/err.2" || fail "a holder waited for a slot while one was free"
-held="$({ cat "$lock.1/pid" "$lock.2/pid" 2>/dev/null || true; } | sort | tr '\n' ' ')"
+held="$({ cat "$lock.1" "$lock.2" 2>/dev/null || true; } | sort | tr '\n' ' ')"
 [ "$held" = "$(printf '%s\n' "${first#held }" "${second#held }" | sort | tr '\n' ' ')" ] ||
   fail "two holders did not hold both slots at once: slots hold '$held', holders report '$first' and '$second'"
 
@@ -78,7 +79,7 @@ wait_line "third holder printed one wait line, not one per slot, in 60 s"
 wait_b="$line"
 [ ! -s "$work/out" ] || fail "third holder ran while both slots were held"
 for slot in 1 2; do
-  pid="$(cat "$lock.$slot/pid")"
+  pid="$(cat "$lock.$slot")"
   printf '%s\n%s\n' "$wait_a" "$wait_b" |
     grep -Eq "^waiting for $lock\.$slot held by pid $pid \(.+\)$" ||
     fail "third holder: no wait line for slot $slot held by pid $pid; its wait lines were '$wait_a' and '$wait_b'"
@@ -97,7 +98,4 @@ wait "${waited[@]}"
 holders=()
 [ ! -e "$lock.1" ] && [ ! -e "$lock.2" ] || fail "a lock remained after release"
 
-for e in "$work"/err.*; do
-  if [ -s "$e" ]; then echo "STRAY $(basename "$e"): $(tr '\n' '|' <"$e")"; fi
-done
 echo "explore-lock: two slots held at once, a third waits, stale-pid recovery ok"
