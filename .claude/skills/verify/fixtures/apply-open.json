@@ -1,5 +1,0 @@
-[
-  { "kind": "open", "protocol": "p", "data": { "project": "alpha" } },
-  { "kind": "open", "protocol": "p", "data": { "project": "beta" } },
-  { "kind": "bind-seat", "role": "lead", "binding": "all" }
-]

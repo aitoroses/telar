@@ -125,7 +125,7 @@ fn ensure_trail_initialized(config: &HostConfig, home: &InstallationHome) -> Res
     {
         return Ok(());
     }
-    let plugins = plugin_host_from(&[], InstallationSource::Dir(&config.checkout_dir))?;
+    let plugins = plugin_host_from(InstallationSource::Dir(&config.checkout_dir))?;
     let gate = send_gate_for_spec(&config.spec, &plugins)?;
     let db = data
         .open_sqlite("trail.sqlite")
@@ -163,7 +163,6 @@ fn execute_pass(
     let opened = open_trail_from(
         &trail,
         TrailMode::ReadOnly,
-        &[],
         InstallationSource::Dir(&config.checkout_dir),
     )?;
     let view = host_view_with_home(&opened.engine, Some(home))?;
@@ -180,7 +179,6 @@ fn prepare_pass_state(
     let mut opened = open_trail_from(
         trail,
         TrailMode::ReadWrite,
-        &[],
         InstallationSource::Dir(&config.checkout_dir),
     )?;
     advance_live_clock(&mut opened)?;
@@ -360,7 +358,6 @@ fn close_ended_seats(
     let mut opened = open_trail_from(
         trail,
         TrailMode::ReadWrite,
-        &[],
         InstallationSource::Dir(&config.checkout_dir),
     )?;
     let ran_actions = execute_pending_actions(&mut opened, config, home)?;

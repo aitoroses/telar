@@ -1,7 +1,0 @@
-{
-  "format": "telar.scenario/1",
-  "id": "verify/invalid-kind",
-  "title": "an input kind without a namespace is refused by the loader",
-  "spec": "./t2-gated-check.spec.json",
-  "steps": [{ "input": { "kind": "nope" } }]
-}

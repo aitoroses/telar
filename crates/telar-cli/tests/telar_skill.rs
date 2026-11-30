@@ -1,41 +1,31 @@
+mod support;
+
 #[cfg(test)]
 mod tests {
+    use super::support::Home;
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
-    use telar_scenario::fixture::write_trail;
-    use telar_scratch::{Scratch, scratch};
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
     const SKILL: &str = include_str!("../../../skills/telar/SKILL.md");
     const SOURCES: [&str; 3] = [
-        include_str!("../src/cli/lib/apply.rs"),
         include_str!("../src/cli/lib/draft.rs"),
         include_str!("../src/cli/lib/show.rs"),
+        include_str!("../src/cli/lib/replay.rs"),
     ];
     const READING_1: &str = "c-000002";
     const READER_1: &str = "s-000002";
     const BRIEF_1: &str = "f-000004";
 
-    fn telar() -> Command {
-        assert_cmd::cargo::cargo_bin_cmd!("telar")
+    fn base_home() -> Home {
+        let home = Home::fixture("telar-skill");
+        home.place(Path::new(&format!("{FIXTURES}/base.scenario.json")), &[]);
+        home
     }
 
-    fn base_trail() -> (Scratch, PathBuf) {
-        let dir = scratch("telar-skill").unwrap();
-        let trail = dir.join("base.sqlite");
-        let scenario = PathBuf::from(format!("{FIXTURES}/base.scenario.json"));
-        write_trail(&scenario, &trail, &[]).unwrap();
-        (dir, trail)
-    }
-
-    fn show(trail: &Path) -> Value {
-        let mut cmd = telar();
-        let out = cmd
-            .args(["show", "--json", "--trail"])
-            .arg(trail)
-            .assert()
-            .code(0);
+    fn host_show(home: &Home) -> Value {
+        let out = home.telar().arg("show").assert().code(0);
         serde_json::from_slice(&out.get_output().stdout).unwrap()
     }
 
@@ -53,37 +43,40 @@ mod tests {
         bodies.map(|(body, _)| unindent(body)).collect()
     }
 
-    fn has_apply() -> bool {
-        let out = telar().arg("apply").output().unwrap();
-        !String::from_utf8_lossy(&out.stderr).contains("usage: telar <verb>")
-    }
-
     #[test]
     fn every_command_in_the_telar_skill_runs_and_ends_the_readers_case() {
-        let (dir, trail) = base_trail();
+        let home = base_home();
         let bin = PathBuf::from(env!("CARGO_BIN_EXE_telar"));
         let path = format!("{}:/usr/bin:/bin", bin.parent().unwrap().display());
-        let blocks = sh_blocks(SKILL);
-        assert_eq!(blocks.len(), 9);
-        let apply_ready = has_apply();
-        for block in blocks {
-            if block.contains("telar apply") && !apply_ready {
-                continue;
-            }
-            Command::new("/bin/sh")
-                .args(["-ec", &block])
-                .current_dir(&dir)
+        let (host, seat) = SKILL.split_once("## Seat verbs").unwrap();
+        let (host, seat) = (sh_blocks(host), sh_blocks(seat));
+        assert_eq!((host.len(), seat.len()), (2, 5));
+        let shell = |block: &str, seat: Option<&str>| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-ec", block])
+                .current_dir(&home.config)
                 .env_clear()
                 .env("PATH", &path)
-                .env("TRAIL", &trail)
-                .env("SPEC", format!("{FIXTURES}/show.spec.json"))
-                .env("SEAT", READER_1)
+                .env("XDG_CONFIG_HOME", home.root.join("xdg-config"))
+                .env("XDG_DATA_HOME", home.root.join("xdg-data"))
+                .env("XDG_STATE_HOME", home.root.join("xdg-state"))
                 .env("CASE", READING_1)
-                .env("MESSAGE", BRIEF_1)
-                .assert()
-                .code(0);
+                .env("MESSAGE", BRIEF_1);
+            if let Some(seat) = seat {
+                cmd.env("TELAR_SEAT", seat);
+            }
+            cmd
+        };
+        for block in &host {
+            let out = shell(block, None).output().unwrap();
+            assert!(out.status.success(), "{block}: {out:?}");
         }
-        assert_eq!(show(&trail)["endedSeats"], json!([READER_1]));
+        let seat_address = format!("fixture/{READER_1}");
+        for block in &seat {
+            let out = shell(block, Some(&seat_address)).output().unwrap();
+            assert!(out.status.success(), "{block}: {out:?}");
+        }
+        assert_eq!(host_show(&home)["endedSeats"], json!([READER_1]));
     }
 
     fn refusal_code(text: &str) -> Option<&str> {

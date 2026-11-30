@@ -7,7 +7,7 @@ target="${CARGO_TARGET_DIR:-$root/target}"
 bin="$target/debug/telar"
 
 usage() {
-    echo "usage: verify.sh build | doctor | new <label> | run <run-dir> <name> [telar args...] | in <run-dir> <dir> <name> [telar args...] | installation <run-dir> <dir> <scenario.json...> | trail <run-dir> <trail.sqlite> | tamper <run-dir> <trail.sqlite> <copy.sqlite> <sql> | cleanup <run-dir>" >&2
+    echo "usage: verify.sh build | doctor | new <label> | run <run-dir> <name> [telar args...] | in <run-dir> <dir> <name> [telar args...] | installation <run-dir> <dir> [--fills <fills.js>] <scenario.json...> | configure <run-dir> <dir> <settings.js> | trail <run-dir> <installation> | tamper <run-dir> <installation> <name> [sql] | cleanup <run-dir>" >&2
     exit 64
 }
 
@@ -19,6 +19,7 @@ scratch_of() {
 
 cmd_build() {
     cargo build --quiet --locked -p telar-cli --manifest-path "$root/Cargo.toml"
+    touch "$bin"
     "$bin" --version
 }
 
@@ -36,7 +37,7 @@ cmd_doctor() {
     fi
     got="$("$bin" --version)"
     [ "$got" = "$want" ] || { echo "VERSION got '$got' want '$want'"; problems=1; }
-    stale="$(cd "$root" && find crates Cargo.toml Cargo.lock -type f -newer "$bin" -not -path '*/target/*' | head -n 1)"
+    stale="$(cd "$root" && find crates Cargo.toml Cargo.lock -type f -newer "$bin" -not -path '*/target/*' -not -path '*/tests/*' | head -n 1)"
     [ -z "$stale" ] || { echo "STALE $stale is newer than $bin: run verify.sh build"; problems=1; }
     [ "$problems" -eq 0 ] || exit 1
     echo "doctor: ok $got $bin head $(git -C "$root" rev-parse --short HEAD)"
@@ -67,13 +68,18 @@ cmd_run() {
 }
 
 cmd_in() {
-    local run_dir="${1:?run-dir}" dir="${2:?dir}" name="${3:?name}" scratch code
+    local run_dir="${1:?run-dir}" dir="${2:?dir}" name="${3:?name}" scratch code seat="${VERIFY_SEAT:-}"
     shift 3
     scratch="$(scratch_of "$run_dir")"
-    printf '%q ' telar "$@" >"$run_dir/$name.cmd"
-    echo >>"$run_dir/$name.cmd"
+    { [ -z "$seat" ] || printf 'TELAR_SEAT=%q ' "$seat"; printf '%q ' telar "$@"; echo; } >"$run_dir/$name.cmd"
     set +e
-    (cd "$scratch/$dir" && "$bin" "$@") >"$run_dir/$name.stdout" 2>"$run_dir/$name.stderr"
+    (
+        cd "$scratch/$dir" || exit 1
+        unset TELAR_SEAT
+        [ -z "$seat" ] || export TELAR_SEAT="$seat"
+        XDG_CONFIG_HOME="$scratch/xdg-config" XDG_DATA_HOME="$scratch/xdg-data" XDG_STATE_HOME="$scratch/xdg-state" \
+            "$bin" "$@"
+    ) >"$run_dir/$name.stdout" 2>"$run_dir/$name.stderr"
     code=$?
     set -e
     echo "$code" >"$run_dir/$name.exit"
@@ -82,10 +88,18 @@ cmd_in() {
 }
 
 cmd_installation() {
-    local run_dir="${1:?run-dir}" dir="${2:?dir}" scratch tests f spec
+    local run_dir="${1:?run-dir}" dir="${2:?dir}" scratch tests f spec fills="" name=fixture
     shift 2
+    if [ "${1:-}" = --fills ]; then
+        fills="${2:?fills module}"
+        shift 2
+    fi
     [ $# -gt 0 ] || usage
     scratch="$(scratch_of "$run_dir")"
+    if [ -n "$fills" ]; then
+        name="$(sed -n 's/^const NAME = "\([a-z][a-z0-9-]*\)";$/\1/p' "$scratch/$fills")"
+        [ -n "$name" ] || { echo "$fills has no line: const NAME = \"<name>\";" >&2; exit 1; }
+    fi
     mkdir -p "$scratch/$dir"
     tests="$(cd "$scratch" && for f in "$@"; do
         spec="$(jq -r 'if (.spec | type) == "string" then .spec else empty end' "$f")"
@@ -95,44 +109,89 @@ cmd_installation() {
             jq -c '{scenario: .}' "$f"
         fi
     done | jq -cs .)"
-    cat >"$scratch/$dir/installation.mjs" <<MJS
-const tests = $tests;
-const spec = tests[0].scenario.spec;
-export const fixture = { config: (settings) => settings };
-export const declare = { type: "declare", v: 1, name: "fixture", capabilities: [], opens: [], fills: [], wraps: [] };
+    {
+        echo "const tests = $tests;"
+        echo 'const spec = tests[0].scenario.spec;'
+        if [ -n "$fills" ]; then
+            cat "$scratch/$fills"
+        else
+            echo 'const NAME = "fixture";'
+            echo 'const FILLS = [];'
+            echo 'function fill(frame) { return undefined; }'
+        fi
+        cat <<MJS
+export const $name = { config: (settings) => settings };
+export const declare = { type: "declare", v: 1, name: NAME, capabilities: [], opens: [], fills: FILLS, wraps: [] };
 export function call(frame) {
   const answer = (value) => ({ type: "answer", id: frame.id, value });
   if (frame.point === "install:admit") return answer([]);
   if (frame.point === "install:spec") return answer(spec);
   if (frame.point === "install:pack") return answer([]);
   if (frame.point === "install:test") return answer(tests);
+  if (FILLS.includes(frame.point)) {
+    const value = fill(frame);
+    if (value && value.error) return { type: "error", id: frame.id, code: value.error.code, message: value.error.message };
+    return answer(value);
+  }
   return { type: "error", id: frame.id, code: "UNKNOWN_POINT", message: frame.point };
 }
 MJS
+    } >"$scratch/$dir/installation.mjs"
     cp "$scratch/$dir/installation.mjs" "$run_dir/$(echo "$dir" | tr / _).installation.mjs"
-    echo "wrote $dir/installation.mjs: $# scenarios"
+    echo "wrote $dir/installation.mjs: installation $name, $# scenarios"
+}
+
+cmd_configure() {
+    local run_dir="${1:?run-dir}" dir="${2:?dir}" settings="${3:?settings.js}" scratch config
+    scratch="$(scratch_of "$run_dir")"
+    config="$scratch/$dir/telar.config.ts"
+    [ -f "$config" ] || { echo "no $dir/telar.config.ts: run telar init first" >&2; exit 1; }
+    grep -q '^export default ' "$config" || { echo "$config has no export default" >&2; exit 1; }
+    sed "s|@SCRATCH@|$scratch|g" "$scratch/$settings" >"$scratch/$dir/settings.part"
+    awk -v part="$scratch/$dir/settings.part" '
+        /^export default / && !done { print "const verifySettings = {"; while ((getline l < part) > 0) print "  " l; print "};"; sub(/^export default /, "export default { ...verifySettings, ...("); open = 1; done = 1 }
+        { line = $0 }
+        open && /;[[:space:]]*$/ { sub(/;[[:space:]]*$/, ") };", line); open = 0 }
+        { print line }
+    ' "$config" >"$config.next"
+    mv "$config.next" "$config"
+    rm "$scratch/$dir/settings.part"
+    cp "$config" "$run_dir/$(echo "$dir" | tr / _).telar.config.ts"
+    echo "configured $dir/telar.config.ts with $settings"
+}
+
+home_trail() {
+    local scratch="$1" installation="$2"
+    printf '%s/xdg-data/telar/%s/trail.sqlite' "$scratch" "$installation"
 }
 
 cmd_trail() {
-    local run_dir="${1:?run-dir}" trail="${2:?trail}" scratch base
+    local run_dir="${1:?run-dir}" installation="${2:?installation}" scratch trail
     scratch="$(scratch_of "$run_dir")"
-    base="$(basename "$trail")"
-    [ -f "$scratch/$trail" ] || { echo "no trail at $scratch/$trail" >&2; exit 1; }
-    sqlite3 "$scratch/$trail" ".backup '$run_dir/$base'"
-    sqlite3 -header -separator "$(printf '\t')" "$scratch/$trail" \
-        'select seq, kind, case_id, source, method, payload from facts order by seq' | tee "$run_dir/$base.facts.tsv"
+    trail="$(home_trail "$scratch" "$installation")"
+    [ -f "$trail" ] || { echo "no trail at $trail" >&2; exit 1; }
+    sqlite3 "$trail" ".backup '$run_dir/$installation.trail.sqlite'"
+    sqlite3 -header -separator "$(printf '\t')" "$trail" \
+        'select seq, kind, case_id, source, method, payload from facts order by seq' | tee "$run_dir/$installation.facts.tsv"
 }
 
 cmd_tamper() {
-    local run_dir="${1:?run-dir}" trail="${2:?trail}" copy="${3:?copy}" sql="${4:?sql}" scratch
+    local run_dir="${1:?run-dir}" installation="${2:?installation}" name="${3:?name}" sql="${4:-}" scratch trail clean
     scratch="$(scratch_of "$run_dir")"
-    [ -f "$scratch/$trail" ] || { echo "no trail at $scratch/$trail" >&2; exit 1; }
-    sqlite3 "$scratch/$trail" ".backup '$scratch/$copy'"
-    sqlite3 "$scratch/$copy" "drop trigger facts_no_update; drop trigger facts_no_delete; $sql"
-    printf '%s\n' "$sql" >"$run_dir/$copy.sql"
-    sqlite3 -header -separator "$(printf '\t')" "$scratch/$copy" \
-        'select seq, kind, id, case_id, method from facts order by seq' >"$run_dir/$copy.facts.tsv"
-    echo "tampered $copy: $sql"
+    trail="$(home_trail "$scratch" "$installation")"
+    clean="$scratch/$installation.clean.sqlite"
+    [ -f "$clean" ] || { [ -f "$trail" ] || { echo "no trail at $trail" >&2; exit 1; }; sqlite3 "$trail" ".backup '$clean'"; }
+    rm -f "$trail" "$trail-wal" "$trail-shm"
+    sqlite3 "$clean" ".backup '$trail'"
+    if [ -z "$sql" ]; then
+        echo "restored the clean $installation trail"
+        return
+    fi
+    sqlite3 "$trail" "drop trigger facts_no_update; drop trigger facts_no_delete; $sql"
+    printf '%s\n' "$sql" >"$run_dir/$name.sql"
+    sqlite3 -header -separator "$(printf '\t')" "$trail" \
+        'select seq, kind, id, case_id, method from facts order by seq' >"$run_dir/$name.facts.tsv"
+    echo "tampered the $installation trail ($name): $sql"
 }
 
 cmd_cleanup() {
@@ -157,6 +216,7 @@ case "${1:-}" in
     run) shift; cmd_run "$@" ;;
     in) shift; cmd_in "$@" ;;
     installation) shift; cmd_installation "$@" ;;
+    configure) shift; cmd_configure "$@" ;;
     trail) shift; cmd_trail "$@" ;;
     tamper) shift; cmd_tamper "$@" ;;
     cleanup) shift; cmd_cleanup "$@" ;;

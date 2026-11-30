@@ -1,0 +1,12 @@
+{
+  "format": "telar.scenario/1",
+  "id": "verify/ack-open",
+  "title": "a work case opens and waits on the writer",
+  "spec": "./ack.spec.json",
+  "steps": [
+    {
+      "input": { "kind": "open", "protocol": "work", "data": {}, "as": "c" },
+      "expect": { "result": { "ok": true }, "states": { "$c": "open" } }
+    }
+  ]
+}

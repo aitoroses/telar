@@ -620,10 +620,17 @@ export const revokedSpec = ${JSON.stringify(revokedSpec)};
   );
 }
 
-function selectHostConfig(consumerDir: string, specExport: "grantedSpec" | "revokedSpec"): void {
+type SpecExport = "grantedSpec" | "revokedSpec";
+
+/** Writes telar.config.ts with the spec and the cases `telar host` opens, each once. */
+function selectHostConfig(
+  consumerDir: string,
+  specExport: SpecExport,
+  initialCases: readonly unknown[] = [],
+): void {
   writeFileSync(
     join(consumerDir, "telar.config.ts"),
-    `import { ${specExport} as spec } from "./installation.js";\n\nexport default { name: "grants-demo", spec };\n`,
+    `import { ${specExport} as spec } from "./installation.js";\n\nexport default { name: "grants-demo", spec, initialCases: ${JSON.stringify(initialCases)} };\n`,
     "utf8",
   );
 }
@@ -688,7 +695,9 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
       );
 
       writeInstallationModule(consumerDir, grantedSpec, revokedSpec);
-      selectHostConfig(consumerDir, "grantedSpec");
+      let specExport: SpecExport = "grantedSpec";
+      const initialCases: unknown[] = [];
+      selectHostConfig(consumerDir, specExport);
       const checked = await runTelar(bin, ["check"], consumerDir, env);
       expect(checked.status, checked.stderr).toBe(0);
       const initHost = await runTelar(bin, ["host", "--once"], consumerDir, env);
@@ -700,14 +709,9 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
         data: Record<string, unknown>,
       ): Promise<ActionCompletedFact> => {
         const before = readCompletedActions(trailPath).length;
-        const applied = await runTelar(
-          bin,
-          ["apply", "--trail", trailPath, "-"],
-          consumerDir,
-          env,
-          JSON.stringify([{ kind: "open", protocol, data }]),
-        );
-        expect(applied.status, applied.stderr).toBe(0);
+        const scope = `step-${initialCases.length}`;
+        initialCases.push({ kind: "open", protocol, scope, data });
+        selectHostConfig(consumerDir, specExport, initialCases);
         const hostPass = await runTelar(bin, ["host", "--once"], consumerDir, env);
         expect(hostPass.status, hostPass.stderr).toBe(0);
         const after = readCompletedActions(trailPath);
@@ -725,10 +729,10 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
       const deniedProc = await runStepAction("proc", { executable: "git", args: ["status"] });
       expect(deniedProc).toMatchObject({ ok: false, code: "GRANT_REFUSED" });
 
-      selectHostConfig(consumerDir, "revokedSpec");
+      specExport = "revokedSpec";
       const revokedProc = await runStepAction("proc", { executable: "git", args: ["--version"] });
       expect(revokedProc).toMatchObject({ ok: false, code: "GRANT_REFUSED" });
-      selectHostConfig(consumerDir, "grantedSpec");
+      specExport = "grantedSpec";
 
       const okNet = await runStepAction("net", {
         scheme: "http",
@@ -856,7 +860,7 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
       expect(ghState.mergeCalls).toBe(1);
       expect(ghState.authorizedRequests).toBeGreaterThanOrEqual(4);
 
-      const replayed = await runTelar(bin, ["scenario", "replay", trailPath], consumerDir, env);
+      const replayed = await runTelar(bin, ["replay"], consumerDir, env);
       expect(replayed.status, replayed.stderr).toBe(0);
       expect(replayed.stdout).toContain("REPLAY_OK");
     } finally {

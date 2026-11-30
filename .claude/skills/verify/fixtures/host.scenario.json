@@ -1,0 +1,12 @@
+{
+  "format": "telar.scenario/1",
+  "id": "verify/host-open",
+  "title": "a project case opens and waits on the lead's build answer",
+  "spec": "./host.spec.json",
+  "steps": [
+    {
+      "input": { "kind": "open", "protocol": "p", "data": { "project": "alpha" }, "as": "c" },
+      "expect": { "result": { "ok": true }, "states": { "$c": "open" } }
+    }
+  ]
+}

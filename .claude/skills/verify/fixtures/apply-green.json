@@ -1,4 +1,0 @@
-[
-  { "kind": "world-event", "event": { "kind": "check", "check": "ci.green", "args": { "project": "alpha" }, "ok": true } },
-  { "kind": "clock", "advanceMs": 0 }
-]

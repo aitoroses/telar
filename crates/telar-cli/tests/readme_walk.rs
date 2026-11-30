@@ -347,6 +347,28 @@ mod tests {
     }
 
     #[test]
+    fn the_verbs_adr_0043_deleted_are_refused() {
+        let deleted: [&[&str]; 7] = [
+            &["apply", "-"],
+            &["draft"],
+            &["check", "answer.json"],
+            &["check", "scenario", "s.scenario.json"],
+            &["scenario", "run", "s.scenario.json"],
+            &["scenario", "replay", "trail.sqlite"],
+            &["scenario", "explore", "s.scenario.json", "--depth", "1"],
+        ];
+        for args in deleted {
+            let out = Command::new(env!("CARGO_BIN_EXE_telar"))
+                .args(args)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(stderr.contains("usage: telar"), "{args:?}: {stderr}");
+        }
+    }
+
+    #[test]
     fn help_exits_zero_and_lists_only_adr_0043_verbs() {
         let out = Command::new(env!("CARGO_BIN_EXE_telar"))
             .arg("--help")

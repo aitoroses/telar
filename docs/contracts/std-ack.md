@@ -47,15 +47,15 @@ The same two-action list is the default for a `read` ack. A `read` ack has no de
 
 ## Answer it from a draft
 
-A seat that owes an ack debt answers it with the same three commands as any other debt. `--message` names the debt by its message:
+A seat that owes an ack debt answers it with the same three commands as any other debt, naming the debt by its message instead of its case:
 
 ```sh
-telar draft --trail trail.sqlite --seat s-000002 --case c-000001 --message f-000006 --out ack.draft.json
-telar check --trail trail.sqlite ack.draft.json
-telar answer --trail trail.sqlite ack.draft.json
+telar answer f-000006 > ack.draft.json
+telar answer f-000006 ack.draft.json --dry-run
+telar answer f-000006 ack.draft.json
 ```
 
-Without `--message`, `draft` takes the seat's first debt on the case, and state debts come before ack debts. So a seat that owes only an ack debt needs no flag. The draft file records `debt.message`, and `check` and `answer` pay that debt and no other. A draft with no `debt.message` answers the state debt only.
+The commands run under the seat's `TELAR_SEAT`. The draft records `debt.message`. Naming the case instead pays the seat's state debt on that case, never an ack debt.
 
 ## Seat labels
 
