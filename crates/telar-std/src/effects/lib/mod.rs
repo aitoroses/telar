@@ -3,8 +3,7 @@ mod github;
 mod process;
 
 pub use self::git::{
-    GitEffectError, GitGrepCount, GitPushOutput, GitPushPolicy, GitPushRequest, git_fetch,
-    git_grep_count, git_push, git_rev_parse,
+    GitEffectError, GitPushOutput, GitPushPolicy, GitPushRequest, git_push, git_rev_parse,
 };
 pub use self::github::{
     CheckState, GithubApiTarget, GithubCheckRunDetail, GithubCheckRunsReport, GithubEffectError,

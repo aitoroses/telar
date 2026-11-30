@@ -1,5 +1,6 @@
 import type { EvaluatorId, StdEvaluatorId } from "./evaluator.js";
 import type { Guide } from "./guide.js";
+import type { WorldPowers } from "./powers.js";
 import type {
   AnyContract,
   AnyStructContract,
@@ -127,10 +128,19 @@ export interface Action<
   readonly release?: AnyAction;
   readonly reversible?: boolean;
   readonly guide?: string;
+  run?(input: Infer<In>, powers: WorldPowers): Infer<Out>;
   (args: ArgsForContract<In>): CallActionEffectNode;
 }
 
 export type AnyAction = Action;
+
+export interface RunnableAction<
+  Id extends string = string,
+  In extends AnyStructContract = AnyStructContract,
+  Out extends AnyContract = AnyContract,
+> extends Action<Id, In, Out> {
+  run(input: Infer<In>, powers: WorldPowers): Infer<Out>;
+}
 
 export interface MessageArgRef {
   readonly kind: "message-arg";
@@ -322,23 +332,50 @@ export function check<const Id extends string, InName extends string, F extends 
 
 export type ActionId = `${string}/action/${string}/${number}`;
 
-export function action<
-  const Id extends ActionId,
+export class ActionError extends Error {
+  override readonly name: string = "ActionError";
+  readonly code: string;
+
+  constructor(code: string, detail: string) {
+    super(detail);
+    this.code = code;
+  }
+}
+
+const ACTION_ID_RE =
+  /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*\/action\/[a-z][a-z0-9-]*\/[1-9][0-9]*$/;
+
+export function isValidActionId(id: string): boolean {
+  return ACTION_ID_RE.test(id);
+}
+
+interface ActionShape<Id extends ActionId, InName extends string, F extends FieldSchemaMap, Out> {
+  readonly id: Id;
+  readonly input: StructContract<InName, F>;
+  readonly output: Out;
+  readonly class?: AnyAuthClass | undefined;
+  readonly revert?: AnyAction | undefined;
+  readonly release?: AnyAction | undefined;
+  readonly reversible?: boolean | undefined;
+  readonly guide?: Guide | ((input: FieldHandlesOf<F>) => Guide) | undefined;
+}
+
+function buildAction<
+  Id extends ActionId,
   InName extends string,
   F extends FieldSchemaMap,
   Out extends AnyContract,
+  Extra extends object,
 >(
-  id: Id,
-  def: {
-    readonly input: StructContract<InName, F>;
-    readonly output: Out;
-    readonly class?: AnyAuthClass | undefined;
-    readonly revert?: AnyAction | undefined;
-    readonly release?: AnyAction | undefined;
-    readonly reversible?: boolean | undefined;
-    readonly guide?: Guide | ((input: FieldHandlesOf<F>) => Guide) | undefined;
-  },
-): Action<Id, StructContract<InName, F>, Out> {
+  def: ActionShape<Id, InName, F, Out>,
+  extra: Extra,
+): Action<Id, StructContract<InName, F>, Out> & Extra {
+  if (!isValidActionId(def.id)) {
+    throw new ActionError(
+      "INVALID_ACTION",
+      `action id ${JSON.stringify(def.id)} must match <installation>/action/<name>/<version>`,
+    );
+  }
   const declGuide =
     def.guide === undefined
       ? undefined
@@ -347,10 +384,10 @@ export function action<
         : def.guide.template;
   const fn = (args: ArgsForContract<StructContract<InName, F>>): CallActionEffectNode =>
     Object.freeze({ kind: "call-action-effect", action: callable, args });
-  const callable: Action<Id, StructContract<InName, F>, Out> = Object.freeze(
+  const callable: Action<Id, StructContract<InName, F>, Out> & Extra = Object.freeze(
     Object.assign(fn, {
       kind: "action" as const,
-      id,
+      id: def.id,
       input: def.input,
       output: def.output,
       ...(def.class !== undefined ? { class: def.class } : {}),
@@ -358,9 +395,38 @@ export function action<
       ...(def.release !== undefined ? { release: def.release } : {}),
       ...(def.reversible !== undefined ? { reversible: def.reversible } : {}),
       ...(declGuide !== undefined ? { guide: declGuide } : {}),
+      ...extra,
     }),
   );
   return callable;
+}
+
+/** The step handle of an action the host runs itself: the std actions still in Rust. */
+export function declareAction<
+  const Id extends ActionId,
+  InName extends string,
+  F extends FieldSchemaMap,
+  Out extends AnyContract,
+>(def: ActionShape<Id, InName, F, Out>): Action<Id, StructContract<InName, F>, Out> {
+  return buildAction(def, {});
+}
+
+/**
+ * An action is its step handle and its implementation. List it in `defineInstallation({ actions })`;
+ * the host calls `run` with the requested input and records what it returns. Refuse with
+ * `throw new ActionError(code, message)`.
+ */
+export function defineAction<
+  const Id extends ActionId,
+  InName extends string,
+  F extends FieldSchemaMap,
+  Out extends AnyContract,
+>(
+  def: ActionShape<Id, InName, F, Out> & {
+    readonly run: (input: Infer<StructContract<InName, F>>, powers: WorldPowers) => Infer<Out>;
+  },
+): RunnableAction<Id, StructContract<InName, F>, Out> {
+  return buildAction(def, { run: def.run });
 }
 
 export const msg: {
