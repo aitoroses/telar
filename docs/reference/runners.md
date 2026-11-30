@@ -20,7 +20,7 @@ interface RunnerReport {
 }
 ```
 
-- **`holder` / `readings`**: well-known holder keys (`runner`, `model`, `effort`, `account`, `runtime`, `thread`) and reading keys (`tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`). Unknown values are absent, never `0`. `work.id` is unique per `ref`. The host merges each report's `holder` into the seat's holder on the trail ([Trail](trail.md#seat-labels-and-holder)).
+- **`holder` / `readings`**: well-known holder keys (`runner`, `model`, `effort`, `account`, `runtime`, `thread`) and reading keys (`tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`). Unknown values are absent, never `0`. `work.id` is unique per `ref`. The host merges each report's `holder` into the seat's holder on the trail ([Trail](trail.md#seat-labels-and-holder)). Each `work` entry not yet on the trail becomes one `work-recorded` fact ([Trail](trail.md#work-and-its-cost)).
 
 ## When the host calls `wake`, `poll`, and `end`
 

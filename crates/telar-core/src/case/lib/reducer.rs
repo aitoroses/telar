@@ -18,7 +18,7 @@ use super::{
 };
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ExactJson, FactId, JsonInteger, MessageKindName,
-    ProtocolName, ProtocolSpec, RoleName, ValidatorRegistry, validate_data_map,
+    NonEmptyString, ProtocolName, ProtocolSpec, RoleName, ValidatorRegistry, validate_data_map,
 };
 use crate::seat::{
     EligibleSeat, SeatHolder, SeatId, SeatKey, SeatLabels, SeatPhase, SeatRecord, ValidatedSeatKey,
@@ -311,6 +311,7 @@ pub(super) fn apply_t5a_fact(
         Fact::CaseDataRecorded { .. } => apply_data_recorded(table, spec, fact, validators),
         Fact::ActionRequested { .. } => apply_action_requested(table, spec, (fact, fact_id)),
         Fact::ActionCompleted { .. } => apply_action_completed(table, spec, fact),
+        Fact::WorkRecorded { seat_id, work } => apply_work_recorded(table, seat_id, &work.id),
         Fact::CaseOpened { .. }
         | Fact::CheckObserved { .. }
         | Fact::StepTaken { .. }
@@ -365,6 +366,26 @@ fn apply_seat_bound(
     record.set_holder(holder.clone());
     table.seats.insert(seat_id.clone(), record);
     queue_seat_bound_deliveries(table, seat_id);
+    Ok(())
+}
+
+fn apply_work_recorded(
+    table: &mut CaseTable,
+    seat_id: &SeatId,
+    work_id: &NonEmptyString,
+) -> Result<(), ReplayError> {
+    let Some(seat) = table.seats.get_mut(seat_id) else {
+        return Err(ReplayError::InvalidSeat {
+            seat_id: seat_id.as_str().to_owned(),
+            reason: String::from("unknown seat"),
+        });
+    };
+    if !seat.record_work(work_id.clone()) {
+        return Err(ReplayError::DuplicateWork {
+            seat_id: seat_id.as_str().to_owned(),
+            work_id: work_id.as_str().to_owned(),
+        });
+    }
     Ok(())
 }
 

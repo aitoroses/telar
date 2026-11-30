@@ -233,7 +233,8 @@ fn describe_fact(
         | Fact::SeatClosed { .. }
         | Fact::RoleAvailabilityChanged { .. }
         | Fact::ExtensionObserved(_)
-        | Fact::ClockAdvanced { .. } => sp(ctx.0, fact.kind_str(), ctx.1),
+        | Fact::ClockAdvanced { .. }
+        | Fact::WorkRecorded { .. } => sp(ctx.0, fact.kind_str(), ctx.1),
     }
 }
 

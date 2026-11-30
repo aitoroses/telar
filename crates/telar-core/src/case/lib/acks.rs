@@ -590,6 +590,7 @@ fn single_fact_input_method(fact: &Fact) -> Option<&'static str> {
             matches!(fact, Fact::ActionCompleted { .. }),
             "action-completed",
         ),
+        (matches!(fact, Fact::WorkRecorded { .. }), "record-work"),
     ];
     methods
         .into_iter()

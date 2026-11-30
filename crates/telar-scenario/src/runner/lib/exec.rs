@@ -520,6 +520,7 @@ fn run_single_input(
         ScenarioInput::Open { .. }
         | ScenarioInput::BindSeat { .. }
         | ScenarioInput::CloseSeat { .. }
+        | ScenarioInput::RunnerReport { .. }
         | ScenarioInput::RoleAvailability { .. }
         | ScenarioInput::Answer { .. }
         | ScenarioInput::Read { .. }

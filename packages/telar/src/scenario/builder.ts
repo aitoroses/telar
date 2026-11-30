@@ -13,6 +13,7 @@ import {
   type EmptyBindings,
   type MessageBindingDescriptor,
   type MessageInput,
+  type RunnerReportInput,
   type MessageKindInput,
   type NamespacedInput,
   type OpenInput,
@@ -315,6 +316,7 @@ function defaultStepIdBase(input: Rec): string {
   }
   if (kind === "bind-seat") return `bind-${slug(input["as"])}`;
   if (kind === "close-seat") return `close-seat-${slug(input["seat"])}`;
+  if (kind === "runner-report") return `runner-report-${slug(input["seat"])}`;
   if (kind === "role-availability") {
     return `role-${slug(input["role"])}-${input["available"] === true ? "available" : "away"}`;
   }
@@ -687,6 +689,11 @@ function createBuilder(state: BuilderState): ScenarioBuilder<StrRec, StrRec, Str
     },
     closeSeat(seat: string, options?: RawStepOptions) {
       return pushStep({ kind: "close-seat", seat: refAlias(seat) }, options);
+    },
+    runnerReport(input: RunnerReportInput, options?: RawStepOptions) {
+      const r = input.report;
+      const report = omitUndef({ ref: r.ref, state: r.state, holder: r.holder, work: r.work });
+      return pushStep({ kind: "runner-report", seat: refAlias(input.seat), report }, options);
     },
     roleAvailability(input: RoleAvailabilityInput, options?: RawStepOptions) {
       return pushStep(
