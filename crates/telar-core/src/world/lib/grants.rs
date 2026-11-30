@@ -334,41 +334,39 @@ fn has_dot_segments(path: &str) -> bool {
     path.split('/').any(|seg| seg == ".." || seg == ".")
 }
 
-fn hex_val(b: u8) -> Option<u8> {
+const fn hex_val(b: u8) -> Option<u8> {
     match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
+        b'0'..=b'9' => Some(b.wrapping_sub(b'0')),
+        b'a'..=b'f' => Some(b.wrapping_sub(b'a').wrapping_add(10)),
+        b'A'..=b'F' => Some(b.wrapping_sub(b'A').wrapping_add(10)),
         _ => None,
     }
 }
 
-fn has_unsafe_url_segments(path: &str) -> bool {
-    if path.contains('\\') {
-        return true;
-    }
-    path.split('/').any(|seg| {
-        let bytes = seg.as_bytes();
-        let mut decoded = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while let Some(&b) = bytes.get(i) {
-            if b == b'%'
-                && let (Some(&h1), Some(&h2)) = (bytes.get(i + 1), bytes.get(i + 2))
-                && let (Some(v1), Some(v2)) = (hex_val(h1), hex_val(h2))
-            {
-                let ch = (v1 << 4) | v2;
-                if ch == b'/' || ch == b'\\' {
-                    return true;
-                }
-                decoded.push(ch);
-                i += 3;
-                continue;
+fn is_unsafe_url_segment(seg: &str) -> bool {
+    let mut rest = seg.as_bytes();
+    let mut decoded = Vec::with_capacity(rest.len());
+    while let Some((&b, tail)) = rest.split_first() {
+        if b == b'%'
+            && let [h1, h2, after @ ..] = tail
+            && let (Some(v1), Some(v2)) = (hex_val(*h1), hex_val(*h2))
+        {
+            let ch = (v1 << 4) | v2;
+            if ch == b'/' || ch == b'\\' {
+                return true;
             }
-            decoded.push(b);
-            i += 1;
+            decoded.push(ch);
+            rest = after;
+            continue;
         }
-        decoded == b"." || decoded == b".."
-    })
+        decoded.push(b);
+        rest = tail;
+    }
+    decoded == b"." || decoded == b".."
+}
+
+fn has_unsafe_url_segments(path: &str) -> bool {
+    path.contains('\\') || path.split('/').any(is_unsafe_url_segment)
 }
 
 fn path_prefix_matches(prefix: &str, target: &str) -> bool {
