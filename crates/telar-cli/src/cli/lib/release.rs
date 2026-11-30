@@ -36,6 +36,15 @@ impl<'a> GitHubRelease<'a> {
         }))
     }
 
+    pub(super) fn missing_fix(&self) -> String {
+        format!(
+            "{owner}/{repo} has no downloadable release {tag} with {MODULE}. Name a published release tag (github:{owner}/{repo}@<tag>), or init from a local copy of {MODULE}.",
+            owner = self.owner,
+            repo = self.repo,
+            tag = self.tag
+        )
+    }
+
     pub(super) fn module(&self) -> Result<Vec<u8>, String> {
         self.asset(MODULE).map(|(text, _)| text.into_bytes())
     }
