@@ -279,39 +279,51 @@ pub(super) fn report_outcome<O: Write, E: Write>(
             )?;
             Ok(0)
         }
-        ScenarioOutcome::Unsupported { reasons } => {
-            writeln!(streams.err, "UNSUPPORTED {raw_path} ({id}):")?;
-            for reason in reasons {
-                writeln!(
-                    streams.err,
-                    "  {} [{}]: {}",
-                    reason.path, reason.feature, reason.reason
-                )?;
-            }
-            Ok(2)
-        }
-        ScenarioOutcome::Failed { failures } => {
-            writeln!(streams.err, "FAILED {raw_path} ({id}):")?;
-            for f in failures {
-                writeln!(
-                    streams.err,
-                    "  steps[{}] {}: {}",
-                    f.step_index, f.check, f.message
-                )?;
-            }
-            Ok(1)
-        }
-        ScenarioOutcome::ReplayMismatch { diffs } => {
-            writeln!(streams.err, "REPLAY_MISMATCH {raw_path} ({id}):")?;
-            for d in diffs {
-                writeln!(streams.err, "  {}", d.detail)?;
-            }
-            Ok(1)
-        }
         ScenarioOutcome::Invalid { errors } => {
             write_issues(raw_path, &errors, streams.err)?;
             Ok(1)
         }
+        ScenarioOutcome::Unsupported { .. }
+        | ScenarioOutcome::Failed { .. }
+        | ScenarioOutcome::ReplayMismatch { .. } => {
+            let (label, lines) = outcome_lines(&outcome);
+            writeln!(streams.err, "{label} {raw_path} ({id}):")?;
+            for line in lines {
+                writeln!(streams.err, "  {line}")?;
+            }
+            Ok(if label == "UNSUPPORTED" { 2 } else { 1 })
+        }
+    }
+}
+
+pub(super) fn outcome_lines(outcome: &ScenarioOutcome) -> (&'static str, Vec<String>) {
+    match outcome {
+        ScenarioOutcome::Passed { .. } => ("PASSED", Vec::new()),
+        ScenarioOutcome::Unsupported { reasons } => (
+            "UNSUPPORTED",
+            reasons
+                .iter()
+                .map(|r| format!("{} [{}]: {}", r.path, r.feature, r.reason))
+                .collect(),
+        ),
+        ScenarioOutcome::Failed { failures } => (
+            "FAILED",
+            failures
+                .iter()
+                .map(|f| format!("steps[{}] {}: {}", f.step_index, f.check, f.message))
+                .collect(),
+        ),
+        ScenarioOutcome::ReplayMismatch { diffs } => (
+            "REPLAY_MISMATCH",
+            diffs.iter().map(|d| d.detail.clone()).collect(),
+        ),
+        ScenarioOutcome::Invalid { errors } => (
+            "INVALID",
+            errors
+                .iter()
+                .map(|i| format!("{}: {}", i.path, i.message))
+                .collect(),
+        ),
     }
 }
 

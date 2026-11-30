@@ -11,7 +11,10 @@ use super::sdk::{
     sdk_js_modules,
 };
 use super::typescript::{TS_CONFIG, check_types, strip_types};
-use super::{Streams, default_evaluators, default_validators, grant_for_path, normalize_lexical};
+use super::{
+    Streams, default_evaluators, default_validators, grant_for_path, normalize_lexical,
+    outcome_lines,
+};
 use core::str;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -538,7 +541,8 @@ fn run_pack(
             .with_plugins(Some(plugins));
         let outcome = run_loaded_scenario(&loaded, options);
         if !matches!(outcome, ScenarioOutcome::Passed { .. }) {
-            return Err(format!("{}: {outcome:?}", loaded.id));
+            let (label, lines) = outcome_lines(&outcome);
+            return Err(format!("{label} {}: {}", loaded.id, lines.join("; ")));
         }
     }
     Ok(count)
