@@ -10,20 +10,7 @@ use telar_core::protocol::{
     CheckObserveDecl, DataMap, ExactJson, InstallationSpec, data_map_to_value, parse_exact_json,
 };
 use telar_core::trail::CheckEvidence;
-use telar_std::observe::{
-    COMMAND_OBSERVER, GITHUB_CHECKS_OBSERVER, HTTP_STATUS_OBSERVER, ObserverAnswer,
-    resolve_observe_params,
-};
-
-const RUST_OBSERVERS: [&str; 3] = [
-    COMMAND_OBSERVER,
-    GITHUB_CHECKS_OBSERVER,
-    HTTP_STATUS_OBSERVER,
-];
-
-pub(super) fn is_rust_observer(id: &str) -> bool {
-    RUST_OBSERVERS.contains(&id)
-}
+use telar_std::observe::{ObserverAnswer, STD_OBSERVERS, is_std_observer, resolve_observe_params};
 
 pub(super) fn validate_observers_with_installation(
     transport: &mut JsTransport,
@@ -34,7 +21,7 @@ pub(super) fn validate_observers_with_installation(
         .checks()
         .iter()
         .filter_map(|(id, decl)| decl.observe.as_ref().map(|o| (id.as_str().to_owned(), o)))
-        .filter(|(_, o)| !is_rust_observer(o.observer.as_str()))
+        .filter(|(_, o)| !is_std_observer(o.observer.as_str()))
         .collect();
     if named.is_empty() {
         return Ok(());
@@ -43,7 +30,7 @@ pub(super) fn validate_observers_with_installation(
     for (check, observe) in named {
         let path = format!("checks.{check}.observe");
         if !declared.contains(observe.observer.as_str()) {
-            let ids: Vec<&str> = RUST_OBSERVERS
+            let ids: Vec<&str> = STD_OBSERVERS
                 .iter()
                 .copied()
                 .chain(declared.iter().map(String::as_str))

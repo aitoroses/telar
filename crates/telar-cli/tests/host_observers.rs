@@ -67,63 +67,24 @@ mod tests {
         fs::set_permissions(path, perms).unwrap();
     }
 
-    fn work_protocol(check_id: &str) -> Value {
-        json!({
-            "states": ["open", "done"],
-            "start": "open",
-            "final": ["done"],
-            "data": "item",
-            "children": [],
-            "steps": [{
-                "name": "finish",
-                "from": "open",
-                "to": "done",
-                "needs": [{ "kind": "check", "check": check_id, "args": { "repo": { "$field": "repo" } } }],
-                "then": []
-            }]
-        })
-    }
-
-    fn dual_observer_spec(granted_path: &str, denied_path: &str) -> Value {
-        json!({
-            "format": "telar.spec/1",
-            "name": "obs-host",
-            "governedBy": "ops",
-            "schemas": {
-                "item": { "kind": "struct", "fields": { "repo": { "schema": { "kind": "string", "nonEmpty": true } } } }
-            },
-            "classes": { "ops": { "authorizedRoles": ["worker"], "requires": [], "admitsImpossible": false } },
-            "roles": { "worker": { "view": "all" } },
-            "checks": {
-                "health.granted": {
-                    "input": "item",
-                    "observe": {
-                        "observer": "telar.std/observe/command/1",
-                        "params": { "executable": granted_path, "args": [] }
-                    }
-                },
-                "health.denied": {
-                    "input": "item",
-                    "observe": {
-                        "observer": "telar.std/observe/command/1",
-                        "params": { "executable": denied_path, "args": [] }
-                    }
-                }
-            },
-            "actions": {},
-            "messages": {},
-            "root": "granted-work",
-            "protocols": {
-                "granted-work": work_protocol("health.granted"),
-                "denied-work": work_protocol("health.denied")
-            },
-            "roster": {
-                "seating": {},
-                "caps": {},
-                "grants": { "telar.std": { "process": [{ "executable": granted_path, "args": [] }] } }
-            }
-        })
-    }
+    const INST: &str = concat!(
+        "import { check, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from \"telar/spec\";\n",
+        "import { commandObserver } from \"telar/std\";\n",
+        "const w = role(\"worker\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [w] });\n",
+        "const item = contract(\"item\", { repo: t.string({ nonEmpty: true }) });\n",
+        "const data = fields({ repo: t.string({ nonEmpty: true }) });\n",
+        "const observed = (id: string, executable: string) => check(id, { input: item, observe: { observer: \"telar.std/observe/command/1\", params: { executable, args: [] } } });\n",
+        "const work = (name: string, c: ReturnType<typeof observed>) => protocol(name, { data, states: [\"open\", \"done\"], start: \"open\", final: [\"done\"],\n",
+        "  steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [c({ repo: data.repo })] })] });\n",
+        "const granted = work(\"granted-work\", observed(\"health.granted\", \"__GRANTED__\"));\n",
+        "const denied = work(\"denied-work\", observed(\"health.denied\", \"__DENIED__\"));\n",
+        "export const acme = defineInstallation({ name: \"acme\", observers: [commandObserver], capabilities: [\"process\"],\n",
+        "  spec: ({ name }: { readonly name: string }) => installation({\n",
+        "    name, governedBy: ops, roles: [w], classes: [ops], root: granted, protocols: [granted, denied],\n",
+        "    roster: { seating: {}, caps: {}, grants: { \"telar.std\": { process: [{ executable: \"__GRANTED__\", args: [] }] } } },\n",
+        "  }) });\nexport const { declare, call } = acme;\n",
+    );
 
     fn setup_dual_observers(h: &HostHarness, initial_cases: &Value) {
         let granted = h.config_dir.join("granted-check.sh");
@@ -144,32 +105,23 @@ mod tests {
                 h.fallback_marker.display()
             ),
         );
-        let spec = dual_observer_spec(
-            &granted.display().to_string(),
-            &denied.display().to_string(),
-        );
-        let install_js = format!(
-            concat!(
-                "export const declare = {{ type: \"declare\", v: 1, name: \"acme\", fills: [], capabilities: [] }};\n",
-                "export const acme = {{ config: (c) => c }};\n",
-                "export function call(req) {{\n",
-                "  if (req.point === \"install:admit\") return {{ type: \"answer\", id: req.id, value: [] }};\n",
-                "  if (req.point === \"install:pack\") return {{ type: \"answer\", id: req.id, value: [] }};\n",
-                "  if (req.point === \"install:spec\") return {{ type: \"answer\", id: req.id, value: {spec} }};\n",
-                "  return {{ type: \"answer\", id: req.id, value: {{}} }};\n",
-                "}}\n"
-            ),
-            spec = spec
-        );
-        fs::write(h.config_dir.join("acme.mjs"), install_js).unwrap();
+        let inst = INST
+            .replace("__GRANTED__", &granted.display().to_string())
+            .replace("__DENIED__", &denied.display().to_string());
+        fs::write(h.config_dir.join("installation.ts"), inst).unwrap();
+        h.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
         let config_ts = format!(
             concat!(
-                "import {{ acme }} from \"./acme.mjs\";\n",
+                "import {{ acme }} from \"./installation.ts\";\n",
                 "export default acme.config({{\n",
                 "  name: \"obs-host\",\n",
+                "  seating: {{ roles: {{ worker: {{ manual: true }} }} }},\n",
                 "  checks: {{ command: [{fallback:?}] }},\n",
                 "  initialCases: {initial_cases}\n",
-                "}});\n"
+                "}} as never);\n"
             ),
             fallback = fallback.display().to_string(),
             initial_cases = initial_cases
