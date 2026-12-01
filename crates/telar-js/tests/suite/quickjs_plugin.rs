@@ -6,7 +6,10 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
     use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
-    use telar_js::{JsError, JsPlugin, Limits, ModuleSource, VerifiedModule, eval_config_module};
+    use telar_js::{
+        DEFAULT_MEMORY_BYTES, JsError, JsPlugin, Limits, ModuleSource, VerifiedModule,
+        eval_config_module,
+    };
 
     const SIMPLE_MODULE: &str = r#"export const declare = { type: "declare", v: 1, name: "simple", capabilities: [], opens: [], fills: ["input:p.go"], wraps: [] };
 export function call(frame) { return { type: "answer", id: frame.id, value: { ok: true } }; }"#;
@@ -474,5 +477,106 @@ export default inst.config({ name });"#,
             })
             .unwrap_err();
         assert_eq!(timed_out, JsError::TimedOut);
+    }
+
+    const STREAM_PACK_MODULE: &str = r#"
+const payload = "x".repeat(120 * 1024);
+const cache = new WeakMap();
+function* makePack(count) {
+  for (let i = 0; i < count; i += 1) {
+    const key = {};
+    const cycle = { key };
+    cycle.self = cycle;
+    cache.set(key, { cycle, spec: payload });
+    yield { id: `s-${i}`, payload: cache.get(key).spec };
+  }
+}
+let stream;
+export const declare = { type: "declare", v: 1, name: "pack", capabilities: [], opens: [], fills: [], wraps: [] };
+export function call(frame) {
+  if (frame.point !== "install:test") {
+    return { type: "error", id: frame.id, code: "UNKNOWN_POINT", message: frame.point };
+  }
+  const args = frame.args || {};
+  if (args.next === true) {
+    const step = stream.next();
+    if (step.done) {
+      stream = undefined;
+      return { type: "answer", id: frame.id, value: { done: true } };
+    }
+    return { type: "answer", id: frame.id, value: { done: false, test: step.value } };
+  }
+  if (args.stream === true) {
+    stream = makePack(args.count)[Symbol.iterator]();
+    const step = stream.next();
+    return { type: "answer", id: frame.id, value: { done: false, test: step.value } };
+  }
+  return { type: "answer", id: frame.id, value: Array.from(makePack(args.count)) };
+}
+"#;
+
+    #[test]
+    fn streamed_pack_exceeding_memory_limit_stays_flat_while_single_shot_ooms() {
+        let module = verified(STREAM_PACK_MODULE);
+        let mut single = JsPlugin::load(&module, Limits::standard(), || false).unwrap();
+        let err = single
+            .call_line(
+                r#"{"type":"call","id":"one","point":"install:test","args":{"count":300}}"#,
+                || false,
+            )
+            .unwrap_err();
+        let JsError::Runtime { message } = err else {
+            panic!("expected Runtime OOM error, got {err:?}");
+        };
+        assert!(message.contains("out of memory"), "{message}");
+
+        let mut streamed = JsPlugin::load(&module, Limits::standard(), || false).unwrap();
+        let (count, total_bytes, early_peak, late_peak) = pull_streamed_pack(&mut streamed, 300);
+        assert_eq!(count, 300);
+        assert!(
+            total_bytes > DEFAULT_MEMORY_BYTES,
+            "total_bytes={total_bytes} must exceed DEFAULT_MEMORY_BYTES={DEFAULT_MEMORY_BYTES}"
+        );
+        assert!(
+            late_peak < DEFAULT_MEMORY_BYTES / 4,
+            "late_peak={late_peak} exceeded quarter of budget"
+        );
+        let drift = late_peak.abs_diff(early_peak);
+        assert!(
+            drift < 512 * 1024,
+            "heap grew between early ({early_peak}) and late ({late_peak}) pulls"
+        );
+    }
+
+    fn pull_streamed_pack(plugin: &mut JsPlugin, target: usize) -> (usize, usize, usize, usize) {
+        let mut reply = plugin
+            .call_line(
+                &format!(
+                    r#"{{"type":"call","id":"s-0","point":"install:test","args":{{"count":{target},"stream":true}}}}"#
+                ),
+                || false,
+            )
+            .unwrap();
+        let (mut count, mut total_bytes, mut early_peak, mut late_peak) =
+            (0usize, 0usize, 0usize, 0usize);
+        while !reply.contains(r#""done":true"#) {
+            count = count.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(reply.len());
+            plugin.run_gc();
+            let used = plugin.memory_usage_bytes();
+            if (10..=20).contains(&count) {
+                early_peak = early_peak.max(used);
+            }
+            if count >= target.saturating_sub(20) {
+                late_peak = late_peak.max(used);
+            }
+            reply = plugin
+                .call_line(
+                    r#"{"type":"call","id":"s-n","point":"install:test","args":{"next":true}}"#,
+                    || false,
+                )
+                .unwrap();
+        }
+        (count, total_bytes, early_peak, late_peak)
     }
 }

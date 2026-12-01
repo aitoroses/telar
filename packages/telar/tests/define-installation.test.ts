@@ -51,6 +51,18 @@ const oneCase = defineQuery({
   row: { "~standard": { version: 1, vendor: "test", validate: (value: unknown) => ({ value }) } },
 });
 
+function buildSpec(name: string) {
+  return installation({
+    name,
+    governedBy: ops,
+    roles: [reviewer],
+    classes: [ops],
+    root: request,
+    protocols: [request],
+    roster: { seating: {}, caps: {}, grants: {} },
+  });
+}
+
 describe("defineInstallation", () => {
   it("types a test that must fail apart from one with proofs", () => {
     const spec = installation({
@@ -241,6 +253,207 @@ describe("defineInstallation", () => {
       id: "9",
       code: "UNEXPECTED_FRAME",
       message: "Expected call frame, got ping",
+    });
+  });
+
+  it("streams install:test one scenario at a time over arrays and generators", () => {
+    const pulled: string[] = [];
+
+    const fromArray = defineInstallation({
+      name: "arr",
+      queries: [oneCase],
+      spec: ({ name }) => buildSpec(name),
+      test: (_cfg, spec) => [
+        {
+          scenario: scenario({ id: "arr/1", title: "first", spec })
+            .open("$r", { protocol: request, data: { title: "One" } })
+            .build(),
+          proofs: [{ query: oneCase, rows: [{ n: 1 }] }],
+        },
+        {
+          scenario: scenario({ id: "arr/2", title: "second", spec })
+            .open("$r", { protocol: request, data: { title: "Two" } })
+            .build(),
+        },
+      ],
+    });
+    const arrCfg = fromArray.config({ name: "arr" });
+
+    expect(
+      fromArray.call({ type: "call", id: "n0", point: "install:test", args: { next: true } }),
+    ).toEqual({
+      type: "error",
+      id: "n0",
+      code: "INVALID_INPUT",
+      message: "install:test next called without an active stream",
+    });
+
+    const a1 = fromArray.call({
+      type: "call",
+      id: "a1",
+      point: "install:test",
+      args: { config: arrCfg, stream: true },
+    });
+    expect(a1).toMatchObject({
+      type: "answer",
+      id: "a1",
+      value: {
+        done: false,
+        test: {
+          scenario: { id: "arr/1" },
+          proofs: [{ query: "one-case", sql: "SELECT 1 AS n", params: {}, rows: [{ n: 1 }] }],
+        },
+      },
+    });
+    const a2 = fromArray.call({
+      type: "call",
+      id: "a2",
+      point: "install:test",
+      args: { next: true },
+    });
+    expect(a2).toMatchObject({
+      type: "answer",
+      id: "a2",
+      value: { done: false, test: { scenario: { id: "arr/2" } } },
+    });
+    expect(
+      fromArray.call({ type: "call", id: "a3", point: "install:test", args: { next: true } }),
+    ).toEqual({
+      type: "answer",
+      id: "a3",
+      value: { done: true },
+    });
+    expect(
+      fromArray.call({ type: "call", id: "a4", point: "install:test", args: { next: true } }),
+    ).toEqual({
+      type: "error",
+      id: "a4",
+      code: "INVALID_INPUT",
+      message: "install:test next called without an active stream",
+    });
+
+    const fromGen = defineInstallation({
+      name: "gen",
+      spec: ({ name }) => buildSpec(name),
+      test: function* (_cfg, spec): Iterable<InstallationTest> {
+        pulled.push("g1");
+        yield {
+          scenario: scenario({ id: "gen/1", title: "one", spec })
+            .open("$r", { protocol: request, data: { title: "One" } })
+            .build(),
+        };
+        pulled.push("g2");
+        yield {
+          scenario: scenario({ id: "gen/2", title: "two", spec })
+            .open("$r", { protocol: request, data: { title: "Two" } })
+            .build(),
+        };
+      },
+    });
+    const genCfg = fromGen.config({ name: "gen" });
+
+    expect(
+      fromGen.call({
+        type: "call",
+        id: "g1",
+        point: "install:test",
+        args: { config: genCfg, stream: true },
+      }),
+    ).toMatchObject({
+      type: "answer",
+      id: "g1",
+      value: { done: false, test: { scenario: { id: "gen/1" } } },
+    });
+    expect(pulled).toEqual(["g1"]);
+    expect(
+      fromGen.call({ type: "call", id: "g2", point: "install:test", args: { next: true } }),
+    ).toMatchObject({
+      type: "answer",
+      id: "g2",
+      value: { done: false, test: { scenario: { id: "gen/2" } } },
+    });
+    expect(pulled).toEqual(["g1", "g2"]);
+    expect(
+      fromGen.call({ type: "call", id: "g3", point: "install:test", args: { next: true } }),
+    ).toEqual({
+      type: "answer",
+      id: "g3",
+      value: { done: true },
+    });
+
+    const oneShot = fromGen.call({
+      type: "call",
+      id: "g-all",
+      point: "install:test",
+      args: { config: genCfg },
+    });
+    expect(oneShot).toMatchObject({
+      type: "answer",
+      id: "g-all",
+      value: [{ scenario: { id: "gen/1" } }, { scenario: { id: "gen/2" } }],
+    });
+  });
+
+  it("handles empty generator and clears stream on mid-stream throw", () => {
+    const empty = defineInstallation({
+      name: "empty",
+      spec: ({ name }) => buildSpec(name),
+      test: function* (): Iterable<InstallationTest> {},
+    });
+    const emptyCfg = empty.config({ name: "empty" });
+    expect(
+      empty.call({
+        type: "call",
+        id: "e1",
+        point: "install:test",
+        args: { config: emptyCfg, stream: true },
+      }),
+    ).toEqual({
+      type: "answer",
+      id: "e1",
+      value: { done: true },
+    });
+
+    const throwing = defineInstallation({
+      name: "boom",
+      spec: ({ name }) => buildSpec(name),
+      test: function* (_cfg, spec): Iterable<InstallationTest> {
+        yield {
+          scenario: scenario({ id: "boom/1", title: "one", spec })
+            .open("$r", { protocol: request, data: { title: "One" } })
+            .build(),
+        };
+        throw new Error("mid-stream failure");
+      },
+    });
+    const boomCfg = throwing.config({ name: "boom" });
+    expect(
+      throwing.call({
+        type: "call",
+        id: "b1",
+        point: "install:test",
+        args: { config: boomCfg, stream: true },
+      }),
+    ).toMatchObject({
+      type: "answer",
+      id: "b1",
+      value: { done: false, test: { scenario: { id: "boom/1" } } },
+    });
+    expect(
+      throwing.call({ type: "call", id: "b2", point: "install:test", args: { next: true } }),
+    ).toEqual({
+      type: "error",
+      id: "b2",
+      code: "HANDLER_ERROR",
+      message: "mid-stream failure",
+    });
+    expect(
+      throwing.call({ type: "call", id: "b3", point: "install:test", args: { next: true } }),
+    ).toEqual({
+      type: "error",
+      id: "b3",
+      code: "INVALID_INPUT",
+      message: "install:test next called without an active stream",
     });
   });
 });

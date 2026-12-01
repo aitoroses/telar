@@ -267,4 +267,127 @@ const tests = [{ scenario: cost, proofs: [{ query: "usd-per-outcome", sql: usd, 
                 "FAILED test 1 (demo/proved): a test that must fail takes no proofs",
             ));
     }
+
+    const LARGE_STREAM_INSTALLATION: &str = r#"
+import {
+  answer,
+  contract,
+  defineClass,
+  defineInstallation,
+  fields,
+  installation,
+  protocol,
+  role,
+  step,
+  t,
+} from "telar/spec";
+import { scenario } from "telar/scenario";
+
+const lead = role("lead", { view: "all" });
+const ops = defineClass("ops", { authorized: [lead] });
+const ans = contract("ans", { text: t.string({ nonEmpty: true, description: "g".repeat(120 * 1024) }) });
+const pData = fields({ text: t.string({ nonEmpty: true }) });
+const p = protocol("p", {
+  data: pData,
+  states: ["start", "done"],
+  start: "start",
+  final: ["done"],
+  steps: [
+    step("go", {
+      from: "start",
+      to: "done",
+      needs: [answer(lead, ans)],
+      then: [],
+    }),
+  ],
+});
+
+const inst = defineInstallation({
+  name: "big",
+  spec: ({ name }) =>
+    installation({
+      name,
+      governedBy: ops,
+      roles: [lead],
+      classes: [ops],
+      root: p,
+      protocols: [p],
+      roster: { seating: {}, caps: {}, grants: {} },
+    }),
+  test: function* (_cfg, spec) {
+    for (let i = 0; i < 280; i += 1) {
+      yield {
+        scenario: scenario({ id: `big/s-${i}`, title: `s-${i}`, spec })
+          .open("$c", { protocol: p, data: { text: "hi" } })
+          .bindSeat("$lead", { binding: "case", role: lead, case: "$c" })
+          .answer({ case: "$c", seat: "$lead", payload: { text: "ok" }, expect: { states: { $c: "done" } } })
+          .build(),
+      };
+    }
+  },
+});
+
+export const big = inst;
+export const declare = inst.declare;
+export const call = inst.call;
+"#;
+
+    #[test]
+    fn streaming_pack_above_quickjs_limit_passes_telar_test() {
+        let dir = installed("test-large-stream", LARGE_STREAM_INSTALLATION);
+        telar(&dir)
+            .arg("test")
+            .assert()
+            .success()
+            .stdout(contains("PASSED test 0 (big/s-0, 3 steps, replay ok)"))
+            .stdout(contains("PASSED test 279 (big/s-279, 3 steps, replay ok)"))
+            .stdout(contains("TESTED big (280 scenarios, 0 trail proofs)"));
+    }
+
+    #[test]
+    fn empty_streaming_pack_returns_no_tests() {
+        let module = LARGE_STREAM_INSTALLATION.replace("i < 280", "i < 0");
+        let dir = installed("test-empty-stream", &module);
+        telar(&dir)
+            .arg("test")
+            .assert()
+            .code(1)
+            .stderr(contains("NO_TESTS"));
+    }
+
+    #[test]
+    fn explore_works_on_a_streaming_pack() {
+        let module = LARGE_STREAM_INSTALLATION
+            .replace("120 * 1024", "16")
+            .replace("i < 280", "i < 2");
+        let dir = installed("test-explore-stream", &module);
+        telar(&dir)
+            .args(["explore", "--depth", "2"])
+            .assert()
+            .success()
+            .stdout(contains(r#""scenario":"big/s-0""#))
+            .stdout(contains(r#""scenario":"big/s-1""#));
+    }
+
+    #[test]
+    fn malformed_stream_replies_are_refused() {
+        let cases = [
+            (
+                "both-done-and-test",
+                "return answer({ done: true, test: tests[0] })",
+            ),
+            ("missing-test", "return answer({ done: false })"),
+            ("unknown-field", "return answer({ done: true, extra: 1 })"),
+            ("primitive-reply", "return answer(42)"),
+        ];
+        for (label, replacement) in cases {
+            let module = INSTALLATION.replace("return answer(tests)", replacement);
+            let dir = installed(label, &module);
+            telar(&dir)
+                .arg("test")
+                .assert()
+                .code(1)
+                .stderr(contains("TEST_FAILED"));
+        }
+    }
 }

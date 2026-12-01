@@ -1,5 +1,5 @@
 use super::configuration::{
-    ScenarioPlugins, admit_configuration, config_name, installation_call, installation_call_with,
+    ScenarioPlugins, admit_configuration, config_name, installation_call_with,
 };
 use super::installation::{evaluate_locked_config_in, verified_installation_in};
 use super::js_transport::JsTransport;
@@ -46,6 +46,14 @@ struct TrailProof {
     sql: String,
     params: Map<String, Value>,
     rows: Vec<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestStreamReply {
+    done: bool,
+    #[serde(default)]
+    test: Option<InstallationTest>,
 }
 
 pub(super) struct LoadedTests {
@@ -136,9 +144,7 @@ pub(super) fn load_tests(dir: &Path) -> Result<LoadedTests, Refusal> {
     let mut transport = JsTransport::open(&module, CallDeadline::default_call())
         .map_err(|err| test_refusal(err.to_string()))?;
     admit_configuration(&mut transport, &config).map_err(test_refusal)?;
-    let raw = installation_call(&mut transport, "install:test", &config).map_err(test_refusal)?;
-    let tests: Vec<InstallationTest> =
-        serde_json::from_value(raw).map_err(|err| test_refusal(format!("install:test: {err}")))?;
+    let tests = load_test_items(&mut transport, &config)?;
     if tests.is_empty() {
         return Err(cli_refusal(
             "NO_TESTS",
@@ -153,6 +159,60 @@ pub(super) fn load_tests(dir: &Path) -> Result<LoadedTests, Refusal> {
         plugins,
         transport,
     })
+}
+
+fn load_test_items(
+    transport: &mut JsTransport,
+    config: &Value,
+) -> Result<Vec<InstallationTest>, Refusal> {
+    let first = installation_call_with(
+        transport,
+        "install:test",
+        json!({ "config": config, "stream": true }),
+    )
+    .map_err(test_refusal)?;
+    match first {
+        Value::Array(_) => serde_json::from_value(first)
+            .map_err(|err| test_refusal(format!("install:test: {err}"))),
+        Value::Object(_) => pull_test_stream(transport, first),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Err(test_refusal(
+            String::from("install:test: expected an array or stream reply"),
+        )),
+    }
+}
+
+fn pull_test_stream(
+    transport: &mut JsTransport,
+    first: Value,
+) -> Result<Vec<InstallationTest>, Refusal> {
+    let mut tests = Vec::new();
+    let mut reply = first;
+    loop {
+        let step: TestStreamReply = serde_json::from_value(reply)
+            .map_err(|err| test_refusal(format!("install:test: {err}")))?;
+        match (step.done, step.test) {
+            (true, None) => {
+                transport.run_gc();
+                return Ok(tests);
+            }
+            (false, Some(test)) => {
+                tests.push(test);
+                transport.run_gc();
+                reply = installation_call_with(transport, "install:test", json!({ "next": true }))
+                    .map_err(test_refusal)?;
+            }
+            (true, Some(_)) => {
+                return Err(test_refusal(String::from(
+                    "install:test: stream reply cannot set both done and test",
+                )));
+            }
+            (false, None) => {
+                return Err(test_refusal(String::from(
+                    "install:test: stream reply missing test",
+                )));
+            }
+        }
+    }
 }
 
 fn test_refusal(message: String) -> Refusal {

@@ -169,6 +169,10 @@ impl JsTransport {
         &self.declaration
     }
 
+    pub(super) fn run_gc(&self) {
+        self.plugin.run_gc();
+    }
+
     fn exchange_line(
         &mut self,
         call: &StdioFrame,

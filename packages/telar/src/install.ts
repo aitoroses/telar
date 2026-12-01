@@ -106,7 +106,7 @@ export interface DefineInstallationInput<
   readonly config?: (settings: InputConfig) => OutputConfig;
   readonly spec: (config: OutputConfig) => Installation | TelarSpecV1;
   readonly pack?: (config: OutputConfig, spec: TelarSpecV1) => readonly unknown[];
-  readonly test?: (config: OutputConfig, spec: TelarSpecV1) => readonly InstallationTest[];
+  readonly test?: (config: OutputConfig, spec: TelarSpecV1) => Iterable<InstallationTest>;
   readonly admit?: (config: OutputConfig) => readonly AdmissionProblem[];
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
   readonly queries?: readonly Query[];
@@ -205,7 +205,7 @@ interface RuntimeInstallInput {
   config?(settings: RuntimeConfigBase): RuntimeConfigBase;
   spec(config: RuntimeConfigBase): Installation | TelarSpecV1;
   pack?(config: RuntimeConfigBase, spec: TelarSpecV1): readonly unknown[];
-  test?(config: RuntimeConfigBase, spec: TelarSpecV1): readonly InstallationTest[];
+  test?(config: RuntimeConfigBase, spec: TelarSpecV1): Iterable<InstallationTest>;
   admit?(config: RuntimeConfigBase): readonly AdmissionProblem[];
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
   readonly queries?: readonly Query[];
@@ -283,6 +283,15 @@ function proofWire(queries: ReadonlyMap<string, Query>, proof: TrailProof): unkn
     throw new QueryError("INVALID_QUERY_ARGS", `proof of ${query.name}: ${detail}`);
   }
   return { query: query.name, sql: bound.sql, params: bound.params, rows: proof.rows };
+}
+
+function formatInstallationTest(
+  queries: ReadonlyMap<string, Query>,
+  test: InstallationTest,
+): unknown {
+  return test.proofs === undefined
+    ? test
+    : { ...test, proofs: test.proofs.map((proof) => proofWire(queries, proof)) };
 }
 
 function queryRows(queries: ReadonlyMap<string, Query>, args: unknown): readonly unknown[] {
@@ -538,6 +547,29 @@ export function defineInstallation(
     wraps: Object.freeze([...(input.wraps ?? [])]),
   });
 
+  let testStream: Iterator<InstallationTest> | undefined;
+
+  const pullTest = (id: string): InstallationCallReply => {
+    if (testStream === undefined) {
+      return errorReply(id, "INVALID_INPUT", "install:test next called without an active stream");
+    }
+    try {
+      const step = testStream.next();
+      if (step.done === true) {
+        testStream = undefined;
+        return { type: "answer", id, value: { done: true } };
+      }
+      return {
+        type: "answer",
+        id,
+        value: { done: false, test: formatInstallationTest(queries, step.value) },
+      };
+    } catch (err) {
+      testStream = undefined;
+      throw err;
+    }
+  };
+
   const resolveCompiledSpec = (cfg: RuntimeConfigBase): TelarSpecV1 => {
     const existing = existingCompiledSpec(cfg);
     if (existing !== undefined) return existing;
@@ -584,13 +616,23 @@ export function defineInstallation(
         return { type: "answer", id, value: scenarios };
       }
       if (point === "install:test") {
+        if (isRec(args) && args["next"] === true) {
+          return pullTest(id);
+        }
+        if (isRec(args) && args["stream"] === true) {
+          testStream = undefined;
+          const cfg = readConfigArg(args, input);
+          const compiled = resolveCompiledSpec(cfg);
+          const iterable = input.test !== undefined ? input.test(cfg, compiled) : [];
+          testStream = iterable[Symbol.iterator]();
+          return pullTest(id);
+        }
         const cfg = readConfigArg(args, input);
         const compiled = resolveCompiledSpec(cfg);
-        const tests = (input.test !== undefined ? [...input.test(cfg, compiled)] : []).map((test) =>
-          test.proofs === undefined
-            ? test
-            : { ...test, proofs: test.proofs.map((proof) => proofWire(queries, proof)) },
-        );
+        const tests =
+          input.test !== undefined
+            ? Array.from(input.test(cfg, compiled), (test) => formatInstallationTest(queries, test))
+            : [];
         return { type: "answer", id, value: tests };
       }
       if (point === "install:query") {

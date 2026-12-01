@@ -478,6 +478,15 @@ impl JsPlugin {
             self.context.with(|ctx| invoke_call(&ctx, &saved, line))
         })
     }
+
+    pub fn run_gc(&self) {
+        self.runtime.runtime.run_gc();
+    }
+
+    #[must_use]
+    pub fn memory_usage_bytes(&self) -> usize {
+        usize::try_from(self.runtime.runtime.memory_usage().malloc_size).unwrap_or(0)
+    }
 }
 
 fn new_runtime(limits: Limits) -> Result<Runtime, JsError> {
