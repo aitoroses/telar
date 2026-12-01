@@ -86,4 +86,4 @@ export const acme = defineInstallation({
 });
 ```
 
-`telar check` and `telar host` refuse a step that calls an action nothing runs, with `UNKNOWN_ACTION` and the id to list. A `cwd` that leaves the checkout is refused with `CWD_OUTSIDE_CHECKOUT`.
+`telar check` and `telar host` refuse a step that calls an action nothing runs, with `UNKNOWN_ACTION` and the id to list. A `cwd` outside the configuration's directory and the namespace's granted roots is refused with `CWD_OUTSIDE_ROOTS`.

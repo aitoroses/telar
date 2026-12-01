@@ -3,6 +3,7 @@ use super::home::{CliEnv, InstallationHome};
 use super::plugins::{InstallationSource, load_plugins_from};
 use super::refusal::{cli_refusal, render_refusal};
 use super::{Streams, default_evaluators, default_validators, grant_for_path};
+use core::slice;
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::io::{self, Read, Write};
@@ -137,14 +138,14 @@ pub(super) fn open_trail_from(
     source: InstallationSource<'_>,
 ) -> Result<OpenedTrail, String> {
     let plugins = plugin_host_from(source)?;
-    open_trail_with(trail_path, mode, plugins, &[])
+    open_trail_with(trail_path, mode, plugins, None)
 }
 
 pub(super) fn open_trail_with(
     trail_path: &str,
     mode: TrailMode,
     plugins: Rc<RefCell<PluginHost>>,
-    known_specs: &[CasesSpec],
+    live: Option<&InstallationSpec>,
 ) -> Result<OpenedTrail, String> {
     let (files, rel) = grant_for_path(trail_path)?;
     let db = match mode {
@@ -168,12 +169,13 @@ pub(super) fn open_trail_with(
         store,
         clock,
         default_validators(),
-        known_specs,
+        live.map_or_default(|spec| slice::from_ref(spec.cases())),
         (Box::new(evaluators), |hook: Option<&NamespacedName>| {
             build_send_gate(hook, &plugins)
         }),
     )
-    .map_err(|err| open_engine_err(&err))?;
+    .map_err(|err| open_engine_err(&err))?
+    .with_role_bindings(live.map_or_default(|spec| spec.roster().bindings.clone()));
     Ok(OpenedTrail { engine, plugins })
 }
 

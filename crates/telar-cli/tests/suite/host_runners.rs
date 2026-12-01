@@ -157,9 +157,9 @@ mod tests {
         "const more = defineSource({ id: \"acme/source/more/1\", options: rows, event: { title: text },\n",
         "  poll: (_input, p) => JSON.parse(p.process({ executable: \"fake-agent\", args: [\"events\", \"-\"] }).stdout) });\n",
         "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake, claudeCodeRunner], sources: [more], queries: [cases, caseStory, seatDims],\n",
-        "  spec: ({ name, grants }: { readonly name: string; readonly grants?: Record<string, unknown> }) => installation({\n",
+        "  spec: ({ name, grants, bindings }: { readonly name: string; readonly grants?: Record<string, unknown>; readonly bindings?: Record<string, unknown> }) => installation({\n",
         "    name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
-        "    roster: { seating: {}, caps: {}, grants: (grants ?? { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] }, \"telar.std\": { process: [{ executable: \"claude\", argsPrefix: [] }] } }) as never },\n",
+        "    roster: { seating: {}, caps: {}, grants: (grants ?? { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] }, \"telar.std\": { process: [{ executable: \"claude\", argsPrefix: [] }] } }) as never, ...(bindings ? { bindings: bindings as never } : {}) },\n",
         "  }) });\nexport const { declare, call } = acme;\n",
     );
 
@@ -208,7 +208,7 @@ mod tests {
         write_agent(&w);
         init(
             &w,
-            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Async"}}],seating:{runner:"acme/runner/fake/1",options:{model:"opus"},roles:{worker:{binding:"case"}}}"#,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Async"}}],seating:{runner:"acme/runner/fake/1",options:{model:"opus"},roles:{worker:{manual:false}}}"#,
             " as never",
         );
         w.telar().arg("check").assert().code(0);
@@ -258,7 +258,7 @@ mod tests {
         );
     }
 
-    const TWO_CASES: &str = r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"A"}},{kind:"open",protocol:"work",data:{title:"B"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{binding:"case"}}}"#;
+    const TWO_CASES: &str = r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"A"}},{kind:"open",protocol:"work",data:{title:"B"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#;
 
     #[test]
     fn one_seats_failed_wake_does_not_stop_the_pass_and_is_retried() {
@@ -321,7 +321,7 @@ mod tests {
         write_agent(&w);
         init(
             &w,
-            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"A"}}],sources:{more:{source:"acme/source/more/1",options:{},opens:{protocol:"work",data:{}}}},seating:{runner:"acme/runner/fake/1",roles:{worker:{binding:"all"}}}"#,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"A"}}],sources:{more:{source:"acme/source/more/1",options:{},opens:{protocol:"work",data:{}}}},bindings:{worker:{by:"all"}},seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
             " as never",
         );
         fs::write(&w.mode, "working").unwrap();
@@ -352,7 +352,7 @@ mod tests {
         write_agent(&w);
         init(
             &w,
-            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Keep"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{binding:"case"}}}"#,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Keep"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
             " as never",
         );
         fs::write(&w.mode, "working").unwrap();
@@ -371,7 +371,7 @@ mod tests {
         write_agent(&w);
         init(
             &w,
-            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Steal"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{binding:"case"}}}"#,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Steal"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
             " as never",
         );
         w.host_once();
@@ -390,7 +390,7 @@ mod tests {
         write_agent(&w);
         init(
             &w,
-            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Who"}}],seating:{runner:"acme/runner/fake/1",options:{model:"opus"},roles:{worker:{binding:"case"}}}"#,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Who"}}],seating:{runner:"acme/runner/fake/1",options:{model:"opus"},roles:{worker:{manual:false}}}"#,
             " as never",
         );
         let dims = || {
@@ -445,7 +445,7 @@ mod tests {
         write_exec(&w.bin.join("claude"), &script);
         init(
             &w,
-            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Claude"}}],seating:{runner:"telar.std/runner/claude-code/1",options:{model:"sonnet",effort:"high"},roles:{worker:{binding:"case"}}}"#,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Claude"}}],seating:{runner:"telar.std/runner/claude-code/1",options:{model:"sonnet",effort:"high"},roles:{worker:{manual:false}}}"#,
             " as never",
         );
         w.telar().arg("check").assert().code(0);
@@ -467,7 +467,7 @@ mod tests {
         let w1 = World::new("host-runner-grant-claude");
         init(
             &w1,
-            r#"name:"acme",grants:{},initialCases:[{kind:"open",protocol:"work",data:{title:"B"}}],seating:{runner:"telar.std/runner/claude-code/1",roles:{worker:{binding:"case"}}}"#,
+            r#"name:"acme",grants:{},initialCases:[{kind:"open",protocol:"work",data:{title:"B"}}],seating:{runner:"telar.std/runner/claude-code/1",roles:{worker:{manual:false}}}"#,
             " as never",
         );
         let r1 = w1.seat_refusal("s-000001");
@@ -484,7 +484,7 @@ mod tests {
         let w2 = World::new("host-runner-grant-js");
         init(
             &w2,
-            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"B"}}],seating:{runner:"acme/runner/fake/1",options:{bin:"ungranted-bin"},roles:{worker:{binding:"case"}}}"#,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"B"}}],seating:{runner:"acme/runner/fake/1",options:{bin:"ungranted-bin"},roles:{worker:{manual:false}}}"#,
             " as never",
         );
         let r2 = w2.seat_refusal("s-000001");
@@ -494,7 +494,7 @@ mod tests {
         let w3 = World::new("host-runner-not-found-js");
         init(
             &w3,
-            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"M"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{binding:"case"}}}"#,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"M"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
             " as never",
         );
         let r3 = w3.seat_refusal("s-000001");

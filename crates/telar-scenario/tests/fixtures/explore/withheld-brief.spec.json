@@ -26,5 +26,5 @@
       "steps": [{"name": "reply", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["cos"], "shape": "empty"}], "then": []}]
     }
   },
-  "roster": {"seating": {}, "caps": {}, "grants": {}}
+  "roster": {"bindings":{"cos":{"by":"all"},"user":{"by":"all"}},"seating": {}, "caps": {}, "grants": {}}
 }

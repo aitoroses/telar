@@ -15,10 +15,9 @@ mod tests {
         answer_instructions, replay_from_store_with,
     };
     use telar_core::protocol::{
-        CaseId, CheckId, DataMap, EvaluatorId, ExactJson, FactId, FieldName, FieldProblem,
-        InstallationSpec, JsonInteger, JsonPointer, MessageKindName, NamespacedName,
-        NonEmptyString, ProblemCode, ProtocolName, RoleName, ValidatorId, ValidatorRegistry,
-        ValueValidator, parse_exact_json,
+        CaseId, CheckId, DataMap, EvaluatorId, ExactJson, FactId, FieldProblem, InstallationSpec,
+        JsonInteger, JsonPointer, MessageKindName, NamespacedName, NonEmptyString, ProblemCode,
+        ProtocolName, RoleName, ValidatorId, ValidatorRegistry, ValueValidator, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{
@@ -103,7 +102,7 @@ mod tests {
                 "escalation": {"kind": "struct", "fields": {"message": field, "kind": field, "toRole": field, "case": field, "note": field}},
                 "cmd": {"kind": "union", "tag": "_tag", "variants": {"Tick": tag, "End": tag, "Rush": tag, "Late": tag, "Ask": tag}}},
             "classes": {"ops": {"authorizedRoles": ["writer"], "requires": [], "admitsImpossible": false}},
-            "roles": {"lead": {"view": "all"}, "writer": {"view": "all"}},
+            "roles": {"lead": {"view": "all"}, "writer": {"view": "all"}, "guest": {"view": "all"}},
             "checks": {"world.ready": {"input": "node"}, "guild.probe": {"input": "node", "evaluator": "guild.probe"}},
             "actions": {},
             "messages": {"brief": read_message(&json!([redeliver, redeliver])), "once": read_message(&json!([redeliver])),
@@ -125,7 +124,8 @@ mod tests {
                     {"name": "done", "from": "open", "to": "done", "needs": [cmd("Rush")], "then": []}]},
                 "kid": {"states": ["open", "done"], "start": "open", "final": ["done"], "data": "node", "children": [], "steps": [
                     {"name": "end", "from": "open", "to": "done", "needs": [cmd("End")], "then": []}]}},
-            "roster": {"seating": {}, "caps": {}, "grants": {}}
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "writer": {"by": "all"}},
+                "caps": {}, "grants": {}}
         });
         let (messages, protocols) = open_misses();
         extend(&mut raw["messages"], &messages);
@@ -1786,15 +1786,12 @@ mod tests {
         let mut w = world(&[], 2);
         let ask = w.message("ask");
         let (lead, writer, case) = (w.lead.clone(), w.writer.clone(), w.case.clone());
-        let (role, scope) = (
-            RoleName::new("lead").unwrap(),
-            NonEmptyString::new("x").unwrap(),
-        );
-        let outsider = SeatKey::Field {
-            field: FieldName::new("scope").unwrap(),
-            value: scope,
-        };
-        let outsider = w.eng.bind_seat(role.clone(), outsider).unwrap().seat_id;
+        let role = RoleName::new("lead").unwrap();
+        let work = ProtocolName::new("work").unwrap();
+        let other = w.eng.open_case(&work, data("head", "x")).unwrap().case_id;
+        let outsider = SeatKey::Case { case_id: other };
+        let guest = RoleName::new("guest").unwrap();
+        let outsider = w.eng.bind_seat(guest, outsider).unwrap().seat_id;
         let (no_case, no_seat) = (CaseId::new("c-999999").unwrap(), SeatId::from_counter(99));
         let no_message = FactId::new("f-999999").unwrap();
         let rows = [

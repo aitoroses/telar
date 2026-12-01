@@ -9,13 +9,6 @@ use telar_std::host::{SourceInstance, parse_sources};
 
 const DEFAULT_POLL_MS: u64 = 5_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum BindingChoice {
-    All,
-    Scope,
-    Case,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum SeatingMode {
     #[default]
@@ -25,7 +18,6 @@ pub(super) enum SeatingMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct RoleSeatingConfig {
-    pub binding: Option<BindingChoice>,
     pub mode: SeatingMode,
     pub runner: Option<String>,
     pub options: BTreeMap<String, ExactJson>,
@@ -151,24 +143,12 @@ pub(super) fn parse_seating(raw: Option<&ExactJson>) -> Result<SeatingConfig, St
 }
 
 fn parse_role_seating(role: &str, val: &ExactJson) -> Result<RoleSeatingConfig, String> {
-    let binding = match opt_str(val, "binding").as_deref() {
-        None => None,
-        Some("all") => Some(BindingChoice::All),
-        Some("scope") => Some(BindingChoice::Scope),
-        Some("case") => Some(BindingChoice::Case),
-        Some(other) => {
-            return Err(format!(
-                "INVALID_CONFIG: seating.roles.{role}.binding: unknown binding {other:?}"
-            ));
-        }
-    };
     let manual = val
         .get("manual")
         .and_then(ExactJson::as_bool)
         .unwrap_or(false);
     let options = parse_options_map(&format!("seating.roles.{role}.options"), val.get("options"))?;
     Ok(RoleSeatingConfig {
-        binding,
         mode: if manual {
             SeatingMode::Manual
         } else {

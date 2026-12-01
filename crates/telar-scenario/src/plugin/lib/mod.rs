@@ -25,17 +25,45 @@ const MAX_CALLBACKS_PER_CALL: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginError {
-    WireSchema { message: String },
-    BadDeclare { message: String },
-    UnregisteredPoint { point: String, plugin: String },
-    CallIdMismatch { expected: String, actual: String },
-    InvalidAnswer { message: String },
+    WireSchema {
+        message: String,
+    },
+    BadDeclare {
+        message: String,
+    },
+    UnregisteredPoint {
+        point: String,
+        plugin: String,
+    },
+    CallIdMismatch {
+        expected: String,
+        actual: String,
+    },
+    InvalidAnswer {
+        message: String,
+    },
     Process(ProcessError),
-    PrematureEof { stderr: String },
-    CallbackLimit { point: String },
-    NotConfigured { namespace: String },
-    Canonical { message: String },
-    Reported { code: String, message: String },
+    PrematureEof {
+        stderr: String,
+    },
+    CallbackLimit {
+        point: String,
+    },
+    NotConfigured {
+        namespace: String,
+    },
+    Canonical {
+        message: String,
+    },
+    Reported {
+        code: String,
+        message: String,
+    },
+    Refused {
+        by: &'static str,
+        code: String,
+        message: String,
+    },
 }
 
 impl fmt::Display for PluginError {
@@ -69,7 +97,9 @@ impl fmt::Display for PluginError {
                 write!(f, "no plugin configured for namespace {namespace}")
             }
             Self::Canonical { message } => write!(f, "canonical_error: {message}"),
-            Self::Reported { code, message } => write!(f, "plugin_error: {code}: {message}"),
+            Self::Reported { code, message } | Self::Refused { code, message, .. } => {
+                write!(f, "plugin_error: {code}: {message}")
+            }
         }
     }
 }
@@ -645,7 +675,10 @@ impl PluginHost {
                 id: rid,
                 code,
                 message,
-            } if rid == id => Err(PluginError::Reported { code, message }),
+            } if rid == id => Err(match plugin.transport.refused_by() {
+                Some(by) => PluginError::Refused { by, code, message },
+                None => PluginError::Reported { code, message },
+            }),
             StdioFrame::Answer { id: actual, .. } | StdioFrame::Error { id: actual, .. } => {
                 Err(PluginError::CallIdMismatch {
                     expected: id,

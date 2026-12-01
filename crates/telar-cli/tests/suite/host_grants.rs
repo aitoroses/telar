@@ -94,7 +94,15 @@ mod tests {
         "  } });\n",
         "const where = defineSource({ id: \"acme/source/where/1\", options: none, event: { title: text },\n",
         "  poll: ({ options }, powers) => once(powers.process({ executable: \"/bin/pwd\", args: [], cwd: String(Reflect.get(options, \"cwd\")) }).stdout.trim()) });\n",
-        "export const acme = defineInstallation({ name: \"acme\", queries: [cases, caseStory], sources: [ping, sneak, where], capabilities: [\"process\"],\n",
+        "const roots = defineSource({ id: \"acme/source/roots/1\", options: none, event: { title: text },\n",
+        "  poll: (_input, powers) => once(JSON.stringify(powers.roots)) });\n",
+        "const art = defineSource({ id: \"acme/source/art/1\", options: none, event: { title: text },\n",
+        "  poll: (_input, powers) => {\n",
+        "    const artifacts = powers.roots[\"artifacts\"];\n",
+        "    if (artifacts === undefined) { throw new Error(\"NO_ARTIFACTS_ROOT\"); }\n",
+        "    return once(powers.process({ executable: \"/bin/pwd\", args: [], cwd: artifacts }).stdout.trim());\n",
+        "  } });\n",
+        "export const acme = defineInstallation({ name: \"acme\", queries: [cases, caseStory], sources: [ping, sneak, where, roots, art], capabilities: [\"process\"],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({\n",
         "    name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: __GRANTS__ },\n",
@@ -149,25 +157,115 @@ mod tests {
         assert!(claim.contains("unknown field `grantee`"), "{stderr}");
     }
 
+    const ROOTS: &str = r#"{
+        acme: { process: [{ executable: "/bin/pwd", args: [] }], roots: [{ root: "workspaces" }] },
+        beta: { roots: [{ root: "secrets" }] } }"#;
+
+    fn where_at(name: &str, cwd: &str) -> String {
+        format!(
+            r#"{name}: {{ source: "acme/source/where/1", options: {{ cwd: {cwd:?} }}, opens: {{ protocol: "work" }} }}"#
+        )
+    }
+
     #[test]
-    fn a_process_cwd_stays_inside_the_checkout() {
-        let pwd = r#"{ acme: { process: [{ executable: "/bin/pwd", args: [] }] } }"#;
-        let sources = r#"{
-            inside: { source: "acme/source/where/1", options: { cwd: "sub" }, opens: { protocol: "work" } },
-            absolute: { source: "acme/source/where/1", options: { cwd: "/tmp" }, opens: { protocol: "work" } },
-            escape: { source: "acme/source/where/1", options: { cwd: "sub/../.." }, opens: { protocol: "work" } } }"#;
-        let w = World::new("grants-cwd", pwd, sources);
+    fn a_process_cwd_stays_inside_the_pieces_roots() {
+        let w = World::new("grants-cwd", ROOTS, "{}");
+        let state = w.xdg[2].join("telar/acme");
+        let share = w.xdg[1].join("telar/acme/artifacts");
+        let at = |p: PathBuf| p.to_string_lossy().into_owned();
+        let sources = [
+            where_at("relative", "sub"),
+            where_at("granted", &at(state.join("roots/workspaces/s-1"))),
+            where_at("ungranted", &at(state.join("roots/secrets"))),
+            where_at("escape", &at(state.join("roots/workspaces/../secrets"))),
+            where_at("dotdot", "sub/../.."),
+            where_at("share", &at(share)),
+            String::from(r#"art: { source: "acme/source/art/1", opens: { protocol: "work" } }"#),
+        ];
+        fs::write(
+            w.dir.join("telar.config.ts"),
+            CONFIG.replace("__SOURCES__", &format!("{{ {} }}", sources.join(", "))),
+        )
+        .unwrap();
+        fs::create_dir_all(state.join("roots/workspaces/s-1")).unwrap();
+        let stderr = w.host_once();
+        for refused in ["ungranted", "escape", "dotdot", "share", "art"] {
+            assert!(
+                line(&stderr, refused).contains("CWD_OUTSIDE_ROOTS"),
+                "{refused}: {stderr}"
+            );
+        }
+        assert_eq!(w.cases().len(), 2, "{stderr}");
+        let stories = w.show_story("c-000001") + &w.show_story("c-000002");
+        assert!(stories.contains("/team/sub"), "{stories}");
+        assert!(
+            stories.contains("/state/telar/acme/roots/workspaces/s-1"),
+            "{stories}"
+        );
+    }
+
+    #[test]
+    fn powers_roots_lists_config_and_the_namespaces_granted_roots() {
+        let roots = r#"{ mine: { source: "acme/source/roots/1", opens: { protocol: "work" } } }"#;
+        let w = World::new("grants-roots", ROOTS, roots);
+        let stderr = w.host_once();
+        let story = w.show_story("c-000001");
+        let config = w.dir.to_string_lossy().into_owned();
+        let workspaces = w.xdg[2].join("telar/acme/roots/workspaces");
+        assert!(story.contains(&config), "{story}\n{stderr}");
+        assert!(
+            story.contains(&*workspaces.to_string_lossy()),
+            "{story}\n{stderr}"
+        );
+        assert!(workspaces.is_dir());
+        assert!(!story.contains("secrets"), "{story}");
+        let artifacts = w.xdg[1].join("telar/acme/artifacts");
+        assert!(story.contains(&*artifacts.to_string_lossy()), "{story}");
+    }
+
+    #[test]
+    fn a_root_outside_the_state_directory_is_refused() {
+        for root in ["../up", "/abs", "config", "artifacts"] {
+            let w = World::new("grants-bad-root", "{}", "{}");
+            let bad = format!(r"{{ acme: {{ roots: [{{ root: {root:?} }}] }} }}");
+            fs::write(
+                w.dir.join("installation.ts"),
+                INST.replace("__GRANTS__", &bad),
+            )
+            .unwrap();
+            let out = w.telar().arg("check").assert().failure();
+            let text = String::from_utf8_lossy(&out.get_output().stderr).into_owned()
+                + &String::from_utf8_lossy(&out.get_output().stdout);
+            assert!(text.contains("roots[0].root"), "{root}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_root_named_like_host_state_lives_under_roots() {
+        let grants = r#"{ acme: { process: [{ executable: "/bin/pwd", args: [] }], roots: [{ root: "told" }] } }"#;
+        let w = World::new("grants-told", grants, "{}");
+        let state_dir = w.xdg[2].join("telar/acme");
+        let at = |p: PathBuf| p.to_string_lossy().into_owned();
+        let sources = [
+            String::from(r#"mine: { source: "acme/source/roots/1", opens: { protocol: "work" } }"#),
+            where_at("host", &at(state_dir.join("told"))),
+        ];
+        fs::write(
+            w.dir.join("telar.config.ts"),
+            CONFIG.replace("__SOURCES__", &format!("{{ {} }}", sources.join(", "))),
+        )
+        .unwrap();
         let stderr = w.host_once();
         assert!(
-            line(&stderr, "absolute").contains("CWD_OUTSIDE_CHECKOUT"),
-            "{stderr}"
-        );
-        assert!(
-            line(&stderr, "escape").contains("CWD_OUTSIDE_CHECKOUT"),
+            line(&stderr, "host").contains("CWD_OUTSIDE_ROOTS"),
             "{stderr}"
         );
         let story = w.show_story("c-000001");
-        assert!(story.contains("/team/sub"), "{story}\n{stderr}");
-        assert_eq!(w.cases().len(), 1, "{stderr}");
+        let told = state_dir.join("roots/told");
+        assert!(
+            story.contains(&*told.to_string_lossy()),
+            "{story}\n{stderr}"
+        );
+        assert!(told.is_dir());
     }
 }

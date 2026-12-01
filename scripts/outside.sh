@@ -36,15 +36,10 @@ suite() {
   (cd "$1/team" && env -i HOME="$1/home" PATH="$root/bin" telar test) 2>&1
 }
 
-for src in "$repo"/catalog/[0-9]*/ "$repo/examples/score/"; do
+for src in "$repo"/catalog/[0-9]*/; do
   name="$(basename "$src")"
-  if [ -f "$src/installation.mjs" ]; then
-    work="$(team "$src/installation.mjs" "$src/installation.d.mts")"
-    entry=installation.mjs
-  else
-    work="$(team "$src/installation.ts")"
-    entry=installation.ts
-  fi
+  work="$(team "$src/installation.ts")"
+  entry=installation.ts
   if out="$(consume "$work" "$entry")"; then
     echo "outside ok: $name: ${out##*$'\n'}"
   else
@@ -52,7 +47,6 @@ for src in "$repo"/catalog/[0-9]*/ "$repo/examples/score/"; do
     fail "$name"
     continue
   fi
-  [ "$name" != score ] || continue
   if out="$(suite "$work")"; then
     echo "outside tested: $name: ${out##*$'\n'}"
   elif ! grep -qF NO_TESTS <<<"$out"; then

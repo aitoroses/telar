@@ -43,6 +43,7 @@ const WORK = [
 
 const OK_POWERS: WorldPowers = {
   read: fakeRead(),
+  roots: {},
   process: (req) => ({
     exitCode: 0,
     stdout: req.args?.[0] === "spawn" ? "thread-1" : "{}",
@@ -204,6 +205,7 @@ describe("checkRunner (telar/contract)", () => {
     const calls: (readonly string[])[] = [];
     const claudePowers: WorldPowers = {
       read: fakeRead(),
+      roots: {},
       process: (req) => {
         calls.push([req.executable, ...(req.args ?? [])]);
         return {
@@ -254,7 +256,7 @@ describe("checkRunner (telar/contract)", () => {
       execFileSync(bin, ["init", "./installation.mjs"], { cwd: dir, env, stdio: "pipe" });
       writeFileSync(
         join(dir, "telar.config.ts"),
-        `import { acme as i } from "./installation.mjs";\nexport default { ...i.config({ name: "acme", seating: { runner: ${JSON.stringify(CLAUDE_CODE_RUNNER_ID)}, options: { model: "sonnet", effort: "high" }, roles: { worker: { binding: "case" } } } }), initialCases: [{ kind: "open", protocol: "work", data: { title: "C" } }] };\n`,
+        `import { acme as i } from "./installation.mjs";\nexport default { ...i.config({ name: "acme", seating: { runner: ${JSON.stringify(CLAUDE_CODE_RUNNER_ID)}, options: { model: "sonnet", effort: "high" }, roles: { worker: { manual: false } } } }), initialCases: [{ kind: "open", protocol: "work", data: { title: "C" } }] };\n`,
       );
       execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });
       execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });

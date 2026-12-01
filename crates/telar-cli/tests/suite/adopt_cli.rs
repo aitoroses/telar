@@ -69,7 +69,7 @@ mod tests {
                     "steps": work_steps(reopen_max, finish_step)
                 }
             },
-            "roster": {"seating": {}, "caps": {}, "grants": {}}
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "worker": {"by": "all"}}, "caps": {}, "grants": {}}
         })
     }
 
@@ -251,6 +251,7 @@ export function call(frame) {{
             "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"adopt-cli-demo\" });\n",
         )
         .unwrap();
+        env.telar().arg("update").assert().success();
         env.telar().arg("check").assert().success();
 
         let bad_seat = env
@@ -295,6 +296,7 @@ export function call(frame) {{
         fs::write(env.team.join("telar.config.ts"), config).unwrap();
         let admitted = installation_module(&spec_json(2, "finish-v2"));
         fs::write(env.team.join("installation.mjs"), &admitted).unwrap();
+        env.telar().arg("update").assert().success();
         env.telar().arg("check").assert().success();
 
         let mut retired = spec_json(2, "finish-v2");

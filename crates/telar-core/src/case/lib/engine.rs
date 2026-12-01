@@ -26,7 +26,7 @@ use super::{
 use crate::protocol::{
     BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FactId, FieldProblems,
     InstallationSpec, JsonInteger, MessageKindName, NamespacedName, NonEmptyString, ProtocolName,
-    ProtocolSpec, RoleName, SchemaName, StateName, ValidatorRegistry,
+    ProtocolSpec, RoleBinding, RoleName, SchemaName, StateName, ValidatorRegistry,
 };
 use crate::seat::{
     Principal, SeatError, SeatHolder, SeatId, SeatKey, SeatLabels, SeatPhase, SeatRecord, SeatView,
@@ -122,6 +122,14 @@ pub enum EngineError {
     InvalidSeatBinding { reason: String },
     #[error("seat {seat_id} is not eligible for case {case_id}")]
     SeatNotEligible { seat_id: String, case_id: String },
+    #[error("role {role} binds by {binding}, not by this key")]
+    BindingKindMismatch { role: String, binding: String },
+    #[error("role {role} binds by {binding}, and case {case_id} has no such key")]
+    SeatKeyUnresolved {
+        role: String,
+        case_id: String,
+        binding: RoleBinding,
+    },
     #[error("unknown role: {role}")]
     UnknownRole { role: String },
     #[error("invalid answer shape: {problems}")]
@@ -247,6 +255,8 @@ impl EngineError {
             Self::SeatClosed { .. } => "SEAT_CLOSED",
             Self::InvalidSeatBinding { .. } => "INVALID_SEAT_BINDING",
             Self::SeatNotEligible { .. } => "SEAT_NOT_ELIGIBLE",
+            Self::BindingKindMismatch { .. } => "BINDING_KIND_MISMATCH",
+            Self::SeatKeyUnresolved { .. } => "SEAT_KEY_UNRESOLVED",
             Self::UnknownRole { .. } => "UNKNOWN_ROLE",
             Self::InvalidAnswerShape { .. } => "INVALID_ANSWER_SHAPE",
             Self::WrongRole { .. } => "WRONG_ROLE",
@@ -298,6 +308,8 @@ impl EngineError {
             | Self::SeatClosed { .. }
             | Self::InvalidSeatBinding { .. }
             | Self::SeatNotEligible { .. }
+            | Self::BindingKindMismatch { .. }
+            | Self::SeatKeyUnresolved { .. }
             | Self::UnknownRole { .. }
             | Self::InvalidMessage { .. }
             | Self::InvalidCancel { .. }
@@ -359,6 +371,7 @@ struct NextStep {
 
 pub struct Engine<S: TrailStore, C: Clock> {
     cases: CasesSpec,
+    bindings: BTreeMap<RoleName, RoleBinding>,
     store: S,
     clock: C,
     validators: ValidatorRegistry,
@@ -404,12 +417,14 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     ) -> Result<Self, EngineError> {
         let send_gate = pair_send_gate(spec.cases(), send_gate)?;
         let now = clock.now_utc_ms();
+        let bindings = spec.roster().bindings.clone();
         let cases = spec.into_cases();
         store.put_spec_artifact(cases.cases_hash(), cases.canonical_cases_json(), now)?;
         let mut reducer = WorldReducer::new();
         reducer.register_artifact(cases.clone());
         Ok(Self {
             cases,
+            bindings,
             store,
             clock,
             validators,
@@ -464,6 +479,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         let seen_batches = entries.iter().map(|e| e.batch_id().clone()).collect();
         Ok(Self {
             cases,
+            bindings: BTreeMap::new(),
             store,
             clock,
             validators,
@@ -581,6 +597,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         } else {
             Some(pair_send_gate(spec.cases(), gate)?)
         };
+        let bindings = spec.roster().bindings.clone();
         let cases = spec.into_cases();
         let at = self.clock.now_utc_ms();
         let entry = self.build_adoption_entry(&plan, seat, at)?;
@@ -600,6 +617,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             roster: plan.roster,
         });
         self.cases = cases;
+        self.bindings = bindings;
         if let Some(updated_gate) = next_gate {
             self.send_gate = updated_gate;
         }
@@ -997,6 +1015,51 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         Ok(proto)
     }
 
+    #[must_use]
+    pub fn with_role_bindings(mut self, bindings: BTreeMap<RoleName, RoleBinding>) -> Self {
+        self.bindings = bindings;
+        self
+    }
+
+    fn role_binding(&self, role: &RoleName) -> &RoleBinding {
+        const BY_CASE: &RoleBinding = &RoleBinding::Case;
+        self.bindings.get(role).unwrap_or(BY_CASE)
+    }
+
+    pub fn seat_key_for(&self, role: &RoleName, case_id: &CaseId) -> Result<SeatKey, EngineError> {
+        let record =
+            self.reducer
+                .table()
+                .cases
+                .get(case_id)
+                .ok_or_else(|| EngineError::UnknownCase {
+                    case_id: case_id.as_str().to_owned(),
+                })?;
+        let binding = self.role_binding(role);
+        record
+            .seating()
+            .key_for(role, binding)
+            .ok_or_else(|| EngineError::SeatKeyUnresolved {
+                role: role.as_str().to_owned(),
+                case_id: case_id.as_str().to_owned(),
+                binding: binding.clone(),
+            })
+    }
+
+    fn check_key_kind(&self, role: &RoleName, key: &SeatKey) -> Result<(), EngineError> {
+        let binding = self.role_binding(role);
+        let blind_case = matches!(key, SeatKey::Case { case_id }
+            if self.reducer.table().cases.get(case_id)
+                .is_some_and(|r| r.seating().case_bound_roles.contains(role)));
+        if key.is_of(binding) || blind_case {
+            return Ok(());
+        }
+        Err(EngineError::BindingKindMismatch {
+            role: role.as_str().to_owned(),
+            binding: binding.to_string(),
+        })
+    }
+
     pub fn bind_seat(
         &mut self,
         role: RoleName,
@@ -1018,6 +1081,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                 case_id: case_id.as_str().to_owned(),
             });
         }
+        self.check_key_kind(&role, &binding)?;
         let seat_spec = match &binding {
             SeatKey::Case { case_id } => self.spec_for_case(case_id).unwrap_or(&self.cases),
             SeatKey::All | SeatKey::Field { .. } | SeatKey::Ancestor { .. } => &self.cases,
@@ -1025,8 +1089,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         let validated =
             ValidatedSeatKey::new(&role, binding, labels, seat_spec).map_err(|e| match e {
                 SeatError::UnknownRole { role } => EngineError::UnknownRole { role },
-                SeatError::AllBindingRequiresAllView { .. }
-                | SeatError::InvalidId { .. }
+                SeatError::InvalidId { .. }
                 | SeatError::UnknownLabel { .. }
                 | SeatError::LabelValueNotAdmitted { .. } => EngineError::InvalidSeatBinding {
                     reason: e.to_string(),
