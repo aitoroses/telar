@@ -291,6 +291,7 @@ mod tests {
             http_inst(&authority, imp, "[httpStatusObserver]"),
         )
         .unwrap();
+        h.telar().arg("update").assert().code(0);
         h.telar().arg("check").assert().code(0);
         fs::create_dir_all(h.xdg_config.join("telar/obs-http")).unwrap();
         fs::write(

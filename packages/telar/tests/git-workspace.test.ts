@@ -50,6 +50,7 @@ function box(dir: string): Box {
     return path;
   };
   const powers: WorldPowers = {
+    roots: {},
     read: fakeRead(),
     network: () => {
       throw new Error("unexpected network call");
