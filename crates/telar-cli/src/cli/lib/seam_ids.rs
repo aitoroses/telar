@@ -8,7 +8,7 @@ use telar_core::case::Refusal;
 use telar_core::protocol::{
     ActionId, CheckKind, EvaluatorId, InstallationSpec, PluginEvaluatorId, is_action_id,
 };
-use telar_std::action::{StdAction, renamed_action};
+use telar_std::action::renamed_action;
 
 pub(super) fn admit_seam_ids(spec: &InstallationSpec) -> Result<(), Refusal> {
     let cases = spec.cases();
@@ -66,7 +66,6 @@ pub(super) fn admit_installation_actions(
         .actions()
         .keys()
         .map(ActionId::as_str)
-        .filter(|id| StdAction::from_id(id).is_none())
         .collect();
     if named.is_empty() {
         return Ok(());
@@ -75,11 +74,7 @@ pub(super) fn admit_installation_actions(
     let Some(missing) = named.into_iter().find(|id| !declared.contains(*id)) else {
         return Ok(());
     };
-    let known: Vec<&str> = StdAction::ALL
-        .iter()
-        .map(|action| action.id())
-        .chain(declared.iter().map(String::as_str))
-        .collect();
+    let known: Vec<&str> = declared.iter().map(String::as_str).collect();
     Err(cli_refusal(
         "UNKNOWN_ACTION",
         format!("spec.actions[{missing:?}]: nothing runs the action {missing:?}"),
