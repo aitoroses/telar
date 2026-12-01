@@ -17,8 +17,8 @@ use telar_core::world::{AllowedCommand, GrantIssuer, ManualClock, PowerKind};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_std::host::{
     NudgePhase, PassOutcome, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
-    SeatRunnerState, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord, decide_pass,
-    hold_ref, nudge_prompt, record_report, recorded_ref, start_prompt,
+    SeatRunnerState, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, decide_pass, hold_ref,
+    initial_told_record, nudge_prompt, record_report, recorded_ref, start_prompt,
 };
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -577,13 +577,14 @@ fn wake_initial_seat(
     let ref_id = report.runner_ref.clone();
     state.apply_wake(&report);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
-    Ok(ctx.home.write_told(&ToldRecord {
-        seat: ctx.seat.id.clone(),
-        thread: ref_id,
+    let record = initial_told_record(
+        &ctx.seat.work,
+        ref_id,
         digest,
-        told_turn: format!("turn:{turn_before}"),
-        phase: NudgePhase::WokenOnce,
-    })?)
+        format!("turn:{turn_before}"),
+    )
+    .map_err(|e| format!("HOST_ERROR: {e}"))?;
+    Ok(ctx.home.write_told(&record)?)
 }
 
 fn build_initial_prompt(
@@ -600,16 +601,15 @@ fn build_initial_prompt(
         addr: &addr,
         telar_bin: &telar_bin,
     };
+    let kind = if seat.work.standing_only && seat.work.unread.is_empty() {
+        TellKind::Standby
+    } else {
+        TellKind::Work
+    };
     Ok(format!(
         "{}\n\n{}",
         start_prompt(cli),
-        nudge_prompt(
-            cli,
-            TellKind::Work,
-            digest,
-            &seat.debt_lines,
-            &seat.unread_lines
-        )
+        nudge_prompt(cli, kind, digest, &seat.debt_lines, &seat.unread_lines)
     ))
 }
 

@@ -92,6 +92,9 @@ pub fn nudge_prompt(
     let tag = short_digest(digest);
     let head = match kind {
         TellKind::Work => format!("telar {tag}: you have work."),
+        TellKind::Standby => format!(
+            "telar {tag}: you are seated and standing by (no immediate action needed until a person messages you or new work arrives)."
+        ),
         TellKind::Rewake => {
             format!("telar {tag}: your turn ended with this still owed.")
         }
@@ -160,5 +163,29 @@ mod tests {
             spaced.command("show"),
             "TELAR_SEAT=acme/s-000001 '/tmp/my bin/telar' show"
         );
+    }
+
+    #[test]
+    fn standby_nudge_prompt_describes_standby_without_claiming_work() {
+        let addr = SeatAddress {
+            installation: String::from("acme"),
+            seat: String::from("s-000001"),
+        };
+        let cli = SeatCli {
+            addr: &addr,
+            telar_bin: "/opt/telar/bin/telar",
+        };
+        let prompt = nudge_prompt(
+            cli,
+            TellKind::Standby,
+            "abcdef0123456789",
+            &[String::from("- worker owes `empty` on case c-000001")],
+            &[],
+        );
+        assert!(prompt.starts_with(
+            "telar abcdef012345: you are seated and standing by (no immediate action needed until a person messages you or new work arrives)."
+        ));
+        assert!(!prompt.contains("you have work."));
+        assert!(prompt.contains("- worker owes `empty` on case c-000001"));
     }
 }

@@ -6,6 +6,7 @@ pub use self::lib::{
     ProcessRequest, ProcessRun, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
     SeatRunnerState, SeatWork, SourceInstance, SourcePoll, SourceProblem, TELAR_SEAT_ENV, TellKind,
     ThreadSnapshot, ThreadStatus, ToldRecord, WorldProcess, WorldRoots, decide_pass,
-    exchange_granted, format_utc_iso, grant_refused, hold_ref, nudge_prompt, parse_runner_report,
-    parse_sources, poll_source, record_report, recorded_ref, short_digest, start_prompt,
+    exchange_granted, format_utc_iso, grant_refused, hold_ref, initial_told_record, nudge_prompt,
+    parse_runner_report, parse_sources, poll_source, record_report, recorded_ref, short_digest,
+    start_prompt,
 };
