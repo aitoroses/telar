@@ -91,3 +91,10 @@ expect(
 ```
 
 It checks the id, that bad params are refused at their path, each answer, that "not yet" carries no evidence, that evidence is well formed, that the same input and powers give the same answer, and that ungranted powers throw `GRANT_REFUSED`. All three std observers pass the same suite ([packages/telar/tests/observe-command.test.ts](../../packages/telar/tests/observe-command.test.ts) and [packages/telar/tests/observe-http.test.ts](../../packages/telar/tests/observe-http.test.ts)). For HTTP observers, declare `capabilities: ["network"]` and grant each origin (and any `secrets` for `bearerSecret`) under `roster.grants["telar.std"].network` (or your own namespace).
+
+To prove what the host does with the answers, run the observer from a scenario. Give the scenario's world `process` stubs, and every awaited check is observed after each step, under the roster's grants ([Observers](../reference/observers.md#an-installations-observers)):
+
+```ts
+scenario({ id: "acme/launch", title: "the flag closes the launch", spec, world: { process: [{ executable: "flags", stdout: "on" }] } })
+  .open("$l", { protocol: "launch", data: { env: "prod" } }, { expect: { states: { $l: "live" } } })
+```

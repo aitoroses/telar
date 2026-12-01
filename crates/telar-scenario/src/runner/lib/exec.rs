@@ -1,6 +1,6 @@
 use super::actions::{ActionCalls, drain_world_actions};
 use super::evaluators::RunEvaluators;
-use super::network::{ObservedFailed, drain_world_network};
+use super::observers::{ObservedFailed, drain_world_observers};
 use super::preflight::{UnsupportedFeature, admit_check_literals, preflight};
 use super::t5a::{
     check_t5a_expects, drain_world_seats, resolve_step_binds, run_t5a_input, verify_t5a_replay,
@@ -449,7 +449,7 @@ fn finish_step_effects(
         result.entries.extend(drained);
         loop {
             let observed =
-                drain_world_network(idx, scenario, engine, plugins, &mut state.observed_failed)
+                drain_world_observers(idx, scenario, engine, plugins, &mut state.observed_failed)
                     .map_err(failed)?;
             let paid = drain_world_actions(idx, scenario, engine, &mut state.action_calls)
                 .map_err(failed)?;
@@ -738,7 +738,9 @@ fn run_source_poll(ctx: &mut StepCtx<'_>, instance: &SourceInstance) -> StepResu
     let plugins = ctx.plugins;
     let poll = poll_source(ctx.engine, instance, |point, args| {
         plugins.borrow_mut().call_world(point, args).map_err(|e| {
-            if let PluginError::Reported { code, message } = &e {
+            if let PluginError::Reported { code, message }
+            | PluginError::Refused { code, message, .. } = &e
+            {
                 format!("SOURCE_ERROR: {code}: {message}")
             } else {
                 format!("SOURCE_ERROR: {point}: {e}")

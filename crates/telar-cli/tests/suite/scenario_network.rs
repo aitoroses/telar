@@ -203,7 +203,7 @@ export const { declare, call } = demo;
             .split_once("FAILED test 8 (network/caught-throw):")
             .unwrap();
         assert!(
-            caught.contains("world.network.ci.green: HANDLER_ERROR: unrelated boom")
+            caught.contains("world.ci.green: HANDLER_ERROR: unrelated boom")
                 && !caught.contains("GRANT_REFUSED"),
             "{stderr}"
         );

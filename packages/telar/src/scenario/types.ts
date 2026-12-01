@@ -211,6 +211,16 @@ export interface NetworkStub {
   readonly body: unknown;
 }
 
+/** A process stub: answers `powers.process` for the installation's pieces in a scenario (ADR 0045 point 6). */
+export interface ProcessStub {
+  readonly executable: string;
+  readonly args?: readonly string[] | undefined;
+  readonly stdin?: string | undefined;
+  readonly exitCode?: number | undefined;
+  readonly stdout: string;
+  readonly stderr?: string | undefined;
+}
+
 export interface ScriptedSeatReply {
   readonly onCase?: string | undefined;
   readonly onShape?: ShapeInput | undefined;
@@ -222,6 +232,8 @@ export interface WorldConfig {
   readonly checks?: Rec<CheckStub> | undefined;
   readonly actions?: Rec<ActionStub> | undefined;
   readonly network?: readonly NetworkStub[] | undefined;
+  /** When present, awaited checks run the installation's observers after each step, under these stubs. */
+  readonly process?: readonly ProcessStub[] | undefined;
   readonly seats?: Rec<readonly ScriptedSeatReply[]> | undefined;
   readonly extensions?: Rec | undefined;
 }

@@ -5,14 +5,14 @@ mod runner;
 mod seat;
 mod source;
 
-pub use self::granted::{Granted, GrantedBridge, exchange_granted};
+pub use self::granted::{Granted, GrantedBridge, NamedBridge, exchange_granted};
 pub use self::nudge::{
     NudgePhase, PassOutcome, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord,
     decide_pass, short_digest,
 };
 pub use self::process::{
-    GrantedProcess, GrantedRequest, ProcessExecutor, ProcessFailure, ProcessRequest, ProcessRun,
-    WorldProcess, grant_refused,
+    ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, GrantedProcess, GrantedRequest, ProcessExecutor,
+    ProcessFailure, ProcessRequest, ProcessRun, WorldProcess, WorldRoots, grant_refused,
 };
 pub use self::runner::{
     RunnerReport, RunnerState, SeatRef, SeatRunnerState, format_utc_iso, hold_ref,

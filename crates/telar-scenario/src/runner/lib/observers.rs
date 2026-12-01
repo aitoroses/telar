@@ -13,14 +13,14 @@ use telar_store::sqlite::SqliteTrailStore;
 
 pub(super) type ObservedFailed = BTreeSet<(CheckId, String)>;
 
-pub(super) fn drain_world_network(
+pub(super) fn drain_world_observers(
     idx: usize,
     scenario: &LoadedScenario,
     engine: &mut Engine<SqliteTrailStore, ManualClock>,
     plugins: &Rc<RefCell<PluginHost>>,
     observed_failed: &mut ObservedFailed,
 ) -> Result<Vec<Entry>, ScenarioFailure> {
-    if scenario.world.network.is_empty() {
+    if scenario.world.network.is_empty() && scenario.world.process.is_none() {
         return Ok(Vec::new());
     }
     let mut emitted = Vec::new();
@@ -50,20 +50,13 @@ fn observe_one(
     if observed_failed.contains(&key) {
         return Ok(Vec::new());
     }
-    let path = format!("world.network.{}", item.check());
+    let path = format!("world.{}", item.check());
     let request = observe_request(&observe, item.check().as_str(), item.args())
         .map_err(|err| ScenarioFailure::new(idx, &path, format!("{}: {err}", err.code())))?;
     let reply = plugins
         .borrow_mut()
         .call_world("observer:observe", request)
-        .map_err(|err| {
-            let msg = if let PluginError::Reported { code, message } = err {
-                format!("{code}: {message}")
-            } else {
-                err.to_string()
-            };
-            ScenarioFailure::new(idx, &path, msg)
-        })?;
+        .map_err(|err| world_failure(idx, item.check(), &path, err))?;
     let answer = parse_observer_answer(&reply).map_err(|detail| {
         ScenarioFailure::new(idx, &path, format!("INVALID_OBSERVER_RESPONSE: {detail}"))
     })?;
@@ -81,6 +74,27 @@ fn observe_one(
     engine
         .observe_check_with_evidence(item.check(), item.args(), outcome, answer.evidence.as_ref())
         .map_err(|err| ScenarioFailure::new(idx, &path, err.to_string()))
+}
+
+fn world_failure(idx: usize, check: &CheckId, path: &str, err: PluginError) -> ScenarioFailure {
+    match err {
+        PluginError::Refused { by, code, message } => {
+            ScenarioFailure::new(idx, format!("{by}.{check}"), format!("{code}: {message}"))
+        }
+        PluginError::Reported { code, message } => {
+            ScenarioFailure::new(idx, path, format!("{code}: {message}"))
+        }
+        other @ (PluginError::WireSchema { .. }
+        | PluginError::BadDeclare { .. }
+        | PluginError::UnregisteredPoint { .. }
+        | PluginError::CallIdMismatch { .. }
+        | PluginError::InvalidAnswer { .. }
+        | PluginError::Process(_)
+        | PluginError::PrematureEof { .. }
+        | PluginError::CallbackLimit { .. }
+        | PluginError::NotConfigured { .. }
+        | PluginError::Canonical { .. }) => ScenarioFailure::new(idx, path, other.to_string()),
+    }
 }
 
 fn canonical_args_key(args: &DataMap) -> String {
