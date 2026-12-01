@@ -3,6 +3,8 @@ mod admit_acks;
 mod admit_bindings;
 mod admit_computed;
 mod admit_guides;
+mod admit_protocol;
+mod admit_verifier;
 mod admit_verify;
 mod admit_wire;
 mod computed;
