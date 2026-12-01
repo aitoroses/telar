@@ -337,7 +337,6 @@ export function protocol<
 export function installation(def: {
   readonly name: string;
   readonly profile?: "m1";
-  readonly governedBy: AnyAuthClass;
   readonly roles: readonly AnyRole[];
   readonly classes: readonly AnyAuthClass[];
   readonly root: AnyProtocol;
@@ -664,7 +663,7 @@ const release = protocol("release", {
 | Layer | Enforces |
 |---|---|
 | **`tsrs` (compile time)** | `from`, `to`, `start`, `final` belong to `states`; `answer` variants belong to the union contract; `seatLabel` key/values belong to the role; `childrenEndedIn` names a final state; `casesEnded` names a `CaseRef[]` field; `check`/`action`/`emit` args match declared input/payload keys and types; `append` targets an array field; `message` template holes belong to payload fields; `anyOf` has >= 2 needs |
-| **`compile()` (runtime)** | Identifier/namespaced/validator regexes; positive integers and finite bounds; no conflicting duplicate names (schemas, roles, classes, checks, actions, messages, steps, bounds); logic-less message templates; `root` in `protocols`, `governedBy` in `classes`; emits valid `TelarSpecV1` |
+| **`compile()` (runtime)** | Identifier/namespaced/validator regexes; positive integers and finite bounds; no conflicting duplicate names (schemas, roles, classes, checks, actions, messages, steps, bounds); logic-less message templates; `root` in `protocols`; emits valid `TelarSpecV1` |
 | **`telar-core` admission** | Graph reachability, unbounded cycles, ambiguous role debt shapes, unpayable authorizations, ack deadline/miss-action field fit, canonical JCS hashing |
 
 ## 6. Decisions (Architect review of #151, `review-telar-151.md`)

@@ -349,7 +349,8 @@ mod tests {
 
     #[test]
     fn the_verbs_adr_0043_deleted_are_refused() {
-        let deleted: [&[&str]; 7] = [
+        let deleted: [&[&str]; 8] = [
+            &["adopt"],
             &["apply", "-"],
             &["draft"],
             &["check", "answer.json"],
@@ -390,7 +391,6 @@ mod tests {
                 "context",
                 "update",
                 "check",
-                "adopt",
                 "host",
                 "status",
                 "query",
@@ -413,7 +413,7 @@ mod tests {
             verbs,
             vec![
                 "init", "use", "context", "update", "check", "build", "test", "explore", "host",
-                "adopt", "replay", "status", "query", "show", "read", "answer"
+                "replay", "status", "query", "show", "read", "answer"
             ]
         );
         check_verbs_against_binary(&verbs, "readme-verbs-live").unwrap();

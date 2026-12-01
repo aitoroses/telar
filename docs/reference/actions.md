@@ -41,7 +41,7 @@ In scenarios (`telar check` and `telar test`), `world.actions` supplies stub ret
 
 ## Admission
 
-`telar check` and `telar host` refuse a spec whose actions cannot run. `telar adopt` refuses the id forms.
+`telar check` and `telar host` refuse a spec whose actions cannot run.
 
 | Code | When | Fix |
 | --- | --- | --- |
@@ -168,7 +168,6 @@ export const demo = defineInstallation({
   spec: ({ name }) =>
     installation({
       name,
-      governedBy: ops,
       roles: [lead],
       classes: [ops],
       root: task,

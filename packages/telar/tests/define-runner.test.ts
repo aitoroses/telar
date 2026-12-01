@@ -115,7 +115,6 @@ describe("defineRunner", () => {
       spec: ({ name }) =>
         installation({
           name,
-          governedBy: ops,
           roles: [worker],
           classes: [ops],
           root: work,

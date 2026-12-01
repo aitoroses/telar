@@ -46,8 +46,7 @@ mod tests {
         let ci = json!({"kind": "check", "check": "ci.green",
             "args": {"version": {"$field": "version"}}});
         let cos = json!({"kind": "answer", "roles": ["cos"], "shape": "text"});
-        json!({"format": "telar.spec/1", "name": "r3-queries", "governedBy": "ops",
-            "schemas": {"text": {"kind": "struct", "fields": {"text": text}},
+        json!({"format": "telar.spec/1", "name": "r3-queries",            "schemas": {"text": {"kind": "struct", "fields": {"text": text}},
                 "version": {"kind": "struct", "fields": {"version": text}}},
             "classes": {"ops": {"authorizedRoles": ["cos"], "requires": [], "admitsImpossible": false}},
             "roles": {"cos": {"view": "all"}, "owner": {"view": "all"}},

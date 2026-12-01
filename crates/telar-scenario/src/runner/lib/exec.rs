@@ -709,16 +709,9 @@ fn run_extension_input(
 }
 
 fn run_adopt_input(ctx: &mut StepCtx<'_>, spec: &InstallationSpec) -> StepResult {
-    let seats = ctx.engine.adopting_seats(spec);
-    let [seat] = seats.as_slice() else {
-        return StepResult::custom_err(
-            "ADOPTION_REFUSED",
-            format!(
-                "adopt needs exactly one active governing-class seat, found {}",
-                seats.len()
-            ),
-        );
-    };
+    if let Err(err) = ctx.engine.plan_adoption(spec) {
+        return StepResult::err(&err);
+    }
     let mut gate: Option<Box<dyn SendGate>> = None;
     if let Some(hook) = &spec.cases().hooks().send
         && spec.cases().hooks().send != ctx.engine.cases_spec().hooks().send
@@ -728,7 +721,7 @@ fn run_adopt_input(ctx: &mut StepCtx<'_>, spec: &InstallationSpec) -> StepResult
             Err(err) => return StepResult::custom_err("PLUGIN_REQUIRED", err.to_string()),
         }
     }
-    match ctx.engine.adopt_spec(spec.clone(), seat, gate) {
+    match ctx.engine.adopt_spec(spec.clone(), gate) {
         Ok(entries) => StepResult::ok(entries),
         Err(err) => StepResult::err(&err),
     }

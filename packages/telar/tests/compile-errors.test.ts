@@ -34,7 +34,6 @@ function minimalInst(overrides?: Partial<Parameters<typeof installation>[0]>) {
   });
   return installation({
     name: "demo",
-    governedBy: cls,
     roles: [user],
     classes: [cls],
     root: p,
@@ -49,10 +48,7 @@ describe("compile() structural validation", () => {
     expect(() => compile(minimalInst({ name: "Bad_Name" }))).toThrow(SpecCompileError);
   });
 
-  it("rejects undeclared governing class or root protocol", () => {
-    const otherCls = defineClass("other", { authorized: [user] });
-    expect(() => compile(minimalInst({ governedBy: otherCls }))).toThrow(/unknown governing class/);
-
+  it("rejects undeclared root protocol", () => {
     const otherProto = protocol("other", {
       states: ["a", "b"],
       start: "a",

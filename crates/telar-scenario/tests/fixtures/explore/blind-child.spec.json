@@ -1,7 +1,6 @@
 {
   "format": "telar.spec/1",
   "name": "blind-child",
-  "governedBy": "ops",
   "schemas": {"empty": {"kind": "struct", "fields": {}}},
   "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
   "roles": {"lead": {"view": "all"}, "reader": {"view": "blind"}},

@@ -65,7 +65,12 @@ pub(super) fn admit_installation_exact(
     admit: Admit,
 ) -> Result<InstallationSpec, Vec<SpecProblem>> {
     let schema = spec_schema_value().map_err(json_err)?;
-    let shape_errs = validate_json_schema(schema, &[], exact);
+    let (checked_exact, checked_value) = if admit == Admit::PinnedArtifact {
+        (strip_legacy_exact(exact), strip_legacy_value(value))
+    } else {
+        (exact.clone(), value.clone())
+    };
+    let shape_errs = validate_json_schema(schema, &[], &checked_exact);
     if !shape_errs.is_empty() {
         return Err(shape_errs
             .into_iter()
@@ -73,7 +78,7 @@ pub(super) fn admit_installation_exact(
             .collect());
     }
     let raw: RawSpec =
-        serde_json::from_value(value.clone()).map_err(|err| decode_err(err.to_string()))?;
+        serde_json::from_value(checked_value).map_err(|err| decode_err(err.to_string()))?;
     let Some(root_obj) = value.as_object() else {
         return Err(decode_err(String::from("expected spec object")));
     };
@@ -101,6 +106,30 @@ pub(super) fn admit_installation_exact(
         roster: roster_hash,
     };
     Ok(InstallationSpec::new(ver, (cases, roster, rules)))
+}
+
+fn strip_legacy_exact(exact: &ExactJson) -> ExactJson {
+    let Some(obj) = exact.as_object() else {
+        return exact.clone();
+    };
+    if !obj.contains_key("governedBy") {
+        return exact.clone();
+    }
+    let mut cleaned = obj.clone();
+    cleaned.remove("governedBy");
+    ExactJson::Object(cleaned)
+}
+
+fn strip_legacy_value(value: &Value) -> Value {
+    let Some(obj) = value.as_object() else {
+        return value.clone();
+    };
+    if !obj.contains_key("governedBy") {
+        return value.clone();
+    }
+    let mut cleaned = obj.clone();
+    cleaned.remove("governedBy");
+    Value::Object(cleaned)
 }
 
 fn admit_rules(exact: &ExactJson) -> Result<RulesSpec, Vec<SpecProblem>> {

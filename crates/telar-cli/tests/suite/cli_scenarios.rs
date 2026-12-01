@@ -151,8 +151,7 @@ mod tests {
         json!({
             "format": "telar.scenario/1", "id": "t7a/compare-gated", "title": "a std compare check gates a step",
             "spec": {
-                "format": "telar.spec/1", "name": "compare-gated", "governedBy": "ops",
-                "schemas": {
+                "format": "telar.spec/1", "name": "compare-gated",                "schemas": {
                     "data": { "kind": "struct", "fields": { "score": num, "limit": num } },
                     "cmp-args": { "kind": "struct", "fields": {
                         "left": num, "right": num,
@@ -524,8 +523,7 @@ mod tests {
             "id": "t5a/cli-brief-seats",
             "title": "CLI std brief validator and scripted seats fresh replay",
             "spec": {
-                "format": "telar.spec/1", "name": "cli-t5a", "governedBy": "ops",
-                "schemas": {
+                "format": "telar.spec/1", "name": "cli-t5a",                "schemas": {
                     "typed-ref": { "kind": "struct", "fields": { "kind": { "schema": { "kind": "string", "nonEmpty": true } }, "id": { "schema": { "kind": "string", "nonEmpty": true } }, "title": { "schema": { "kind": "string", "nonEmpty": true } } } },
                     "brief-opt": { "kind": "struct", "fields": { "id": { "schema": { "kind": "string", "nonEmpty": true } }, "label": { "schema": { "kind": "string", "nonEmpty": true } }, "consequence": { "schema": { "kind": "string", "nonEmpty": true } } } },
                     "std-brief": { "kind": "struct", "validator": "telar.std/brief/1", "fields": { "headline": { "schema": { "kind": "string", "nonEmpty": true } }, "context": { "schema": { "kind": "string", "nonEmpty": true } }, "ask": { "schema": { "kind": "string", "nonEmpty": true } }, "options": { "schema": { "kind": "array", "nonEmpty": true, "item": { "kind": "ref", "schema": "brief-opt" } } }, "recommendation": { "schema": { "kind": "struct", "fields": { "optionId": { "schema": { "kind": "string", "nonEmpty": true } }, "reason": { "schema": { "kind": "string", "nonEmpty": true } } } } }, "evidence": { "schema": { "kind": "array", "item": { "kind": "ref", "schema": "typed-ref" } } }, "urgency": { "schema": { "kind": "enum", "values": ["low", "normal", "blocking"] } } } },

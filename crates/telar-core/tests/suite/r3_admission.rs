@@ -18,8 +18,7 @@ mod tests {
 
     fn base(steps: &Value, messages: &Value) -> Value {
         let variant = json!({"kind": "struct", "fields": {}});
-        json!({"format": "telar.spec/1", "name": "r3-admission", "governedBy": "ops",
-            "schemas": {"empty": {"kind": "struct", "fields": {}},
+        json!({"format": "telar.spec/1", "name": "r3-admission",            "schemas": {"empty": {"kind": "struct", "fields": {}},
                 "pick": {"kind": "union", "tag": "_tag",
                     "variants": {"Again": variant, "Finish": variant}}},
             "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},

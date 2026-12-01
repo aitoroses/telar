@@ -106,7 +106,6 @@ type DeskRoster = InstallationInput<typeof user | typeof reviewer, typeof deskPr
 const bindingInstallation = (roster: DeskRoster) =>
   installation({
     name: "bindings",
-    governedBy: cls,
     roles: [user, reviewer],
     classes: [cls],
     root: deskProto,
@@ -161,7 +160,6 @@ describe("tsrs compile-time type safety", () => {
     const compiled = compile(
       installation({
         name: "type-check",
-        governedBy: cls,
         roles: [user, reviewer],
         classes: [cls],
         root: p,
@@ -191,7 +189,6 @@ describe("tsrs compile-time type safety", () => {
     const withBindings = compile(
       installation({
         name: "bindings",
-        governedBy: cls,
         roles: [user, reviewer],
         classes: [cls],
         root: deskProto,
@@ -213,7 +210,6 @@ describe("tsrs compile-time type safety", () => {
     const withoutBindings = compile(
       installation({
         name: "bindings",
-        governedBy: cls,
         roles: [user, reviewer],
         classes: [cls],
         root: deskProto,
@@ -378,7 +374,6 @@ describe("tsrs compile-time type safety", () => {
       // 13. A role's seat binding names a declared role, protocol and required string field
       installation({
         name: "bad-bindings",
-        governedBy: cls,
         roles: [user, reviewer],
         classes: [cls],
         root: deskProto,
@@ -398,7 +393,6 @@ describe("tsrs compile-time type safety", () => {
       bindingInstallation({ seating: {}, caps: {}, bindings: { user: { by: "field" } } });
       installation({
         name: "bad-field",
-        governedBy: cls,
         roles: [user, reviewer],
         classes: [cls],
         root: deskProto,
@@ -474,7 +468,6 @@ describe("tsrs compile-time type safety", () => {
     const compiled = compile(
       installation({
         name: "cases-ended",
-        governedBy: cls,
         roles: [user],
         classes: [cls],
         root: p,

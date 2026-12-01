@@ -97,7 +97,7 @@ mod tests {
         "const fetches = once(\"fetches\", stdActions.gitFetch({ repoDir: \"__REPO__\", rev: \"main\" }));\n",
         "export const acme = defineInstallation({ name: \"acme\", actions: [__ACTIONS__], capabilities: [\"process\"],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({\n",
-        "    name, governedBy: ops, roles: [w], classes: [ops], root: says, protocols: [says, lies, balks, echoes, fetches],\n",
+        "    name, roles: [w], classes: [ops], root: says, protocols: [says, lies, balks, echoes, fetches],\n",
         "    roster: { seating: {}, caps: {}, grants: __GRANTS__ },\n",
         "  }) });\nexport const { declare, call } = acme;\n",
     );

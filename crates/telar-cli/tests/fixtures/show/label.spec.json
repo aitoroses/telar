@@ -1,7 +1,6 @@
 {
   "format": "telar.spec/1",
   "name": "show-label",
-  "governedBy": "ops",
   "schemas": {
     "empty": {"kind": "struct", "fields": {}},
     "verdict": {"kind": "struct", "fields": {"text": {"schema": {"kind": "string", "nonEmpty": true}}}}

@@ -529,6 +529,7 @@ fn uncovered(debt: &OpenDebt, seated: &[OpenDebt]) -> Option<Value> {
 
 pub(super) fn uncovered_debts(engine: &TrailEngine) -> Vec<OpenDebt> {
     let seated: Vec<OpenDebt> = active_seats(engine)
+        .filter(|sid| engine.seat_matches_binding(sid))
         .flat_map(|sid| engine.seat_debts(sid))
         .collect();
     let cases = engine.snapshots().into_keys();
@@ -631,12 +632,10 @@ fn awaited_checks_view(
         .collect())
 }
 
-fn host_view_with_home(
-    engine: &TrailEngine,
-    home: Option<&InstallationHome>,
-) -> Result<Value, String> {
-    let checks = awaited_checks_view(engine, home)?;
-    let receipts: Vec<Value> = (engine.open_receipts().iter())
+const STOPPED_HOST_HINT: &str = "No telar host is running. Start it with `telar host`, or run it under launchd, systemd, or cron (see docs/reference/host.md).";
+
+fn open_receipts_view(engine: &TrailEngine) -> Vec<Value> {
+    (engine.open_receipts().iter())
         .map(|r| {
             let kind = match r.kind() {
                 ReceiptKind::Read => "read",
@@ -652,28 +651,69 @@ fn host_view_with_home(
                 "deadlineAt": r.deadline_at().map(TimestampMs::as_i64),
             })
         })
-        .collect();
+        .collect()
+}
+
+fn stuck_seats_view(
+    engine: &TrailEngine,
+    home: Option<&InstallationHome>,
+) -> Result<Vec<Value>, String> {
     let active: BTreeSet<String> = active_seats(engine)
         .map(|sid| sid.as_str().to_owned())
         .collect();
-    let stuck: Vec<Value> = match home {
-        Some(h) => h
+    match home {
+        Some(h) => Ok(h
             .read_stuck_seats(&active)?
             .into_iter()
             .map(|r| json!({"seat": r.seat, "thread": r.thread, "digest": r.digest}))
-            .collect(),
-        None => Vec::new(),
+            .collect()),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn has_waiting_work(engine: &TrailEngine, queues: &[&[Value]]) -> bool {
+    queues.iter().any(|q| !q.is_empty())
+        || engine.next_deadline().is_some()
+        || !engine.pending_actions().is_empty()
+        || active_seats(engine).any(|sid| engine.seat_debts(sid).iter().any(OpenDebt::is_waiting))
+}
+
+fn host_view_with_home(
+    engine: &TrailEngine,
+    home: Option<&InstallationHome>,
+) -> Result<Value, String> {
+    let host_running = match home {
+        Some(h) => h.is_host_running()?,
+        None => false,
     };
-    Ok(json!({
+    let last_pass_at = match home {
+        Some(h) => h.read_last_pass()?,
+        None => None,
+    };
+    let checks = awaited_checks_view(engine, home)?;
+    let unseated = unseated_debts(engine, &home_errors(home, SEAT_KEY_ERRORS)?);
+    let unread = unread_seats(engine);
+    let ended = ended_seats(engine);
+    let waiting = has_waiting_work(engine, &[&checks, &unseated, &unread, &ended]);
+    let mut doc = json!({
         "format": "telar.show/1",
         "view": "host",
+        "hostRunning": host_running,
+        "lastPassAt": last_pass_at.map(TimestampMs::as_i64),
         "awaitedChecks": checks,
         "seats": seated(engine),
-        "unseatedDebts": unseated_debts(engine, &home_errors(home, SEAT_KEY_ERRORS)?),
-        "unreadSeats": unread_seats(engine),
-        "openReceipts": receipts,
+        "unseatedDebts": unseated,
+        "unreadSeats": unread,
+        "openReceipts": open_receipts_view(engine),
         "nextDeadline": engine.next_deadline().map(TimestampMs::as_i64),
-        "endedSeats": ended_seats(engine),
-        "stuckSeats": stuck,
-    }))
+        "endedSeats": ended,
+        "stuckSeats": stuck_seats_view(engine, home)?,
+    });
+    if !host_running
+        && waiting
+        && let Some(map) = doc.as_object_mut()
+    {
+        map.insert(String::from("hint"), json!(STOPPED_HOST_HINT));
+    }
+    Ok(doc)
 }

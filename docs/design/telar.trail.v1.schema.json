@@ -102,21 +102,18 @@
 
     "spec-adopted": {
       "type": "object", "additionalProperties": false,
-      "required": ["previous", "roster", "class", "by_seat"],
+      "required": ["previous", "roster"],
       "properties": {
         "previous": {"$ref": "#/$defs/sha256"},
-        "roster": {"$ref": "#/$defs/sha256"},
-        "class": {"$ref": "#/$defs/name"},
-        "by_seat": {"$ref": "#/$defs/seat_id"}
+        "roster": {"$ref": "#/$defs/sha256"}
       }
     },
     "rules-adopted": {
       "type": "object", "additionalProperties": false,
       "required": ["rules"],
-      "description": "The live rules change to the rules_artifacts row with this hash. by_seat is absent only in the first batch of a trail, written by the configuration that created it.",
+      "description": "The live rules change to the rules_artifacts row with this hash.",
       "properties": {
-        "rules": {"$ref": "#/$defs/sha256"},
-        "by_seat": {"$ref": "#/$defs/seat_id"}
+        "rules": {"$ref": "#/$defs/sha256"}
       }
     },
     "case-opened": {

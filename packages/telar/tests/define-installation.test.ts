@@ -54,7 +54,6 @@ const oneCase = defineQuery({
 function buildSpec(name: string) {
   return installation({
     name,
-    governedBy: ops,
     roles: [reviewer],
     classes: [ops],
     root: request,
@@ -67,7 +66,6 @@ describe("defineInstallation", () => {
   it("types a test that must fail apart from one with proofs", () => {
     const spec = installation({
       name: "demo",
-      governedBy: ops,
       roles: [reviewer],
       classes: [ops],
       root: request,
@@ -100,7 +98,6 @@ describe("defineInstallation", () => {
         specBuilds += 1;
         return installation({
           name,
-          governedBy: ops,
           roles: [reviewer],
           classes: [ops],
           root: request,

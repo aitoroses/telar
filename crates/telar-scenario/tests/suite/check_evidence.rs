@@ -9,7 +9,6 @@ mod tests {
         json!({
             "format": "telar.spec/1",
             "name": "health-demo",
-            "governedBy": "ops",
             "schemas": {
                 "empty": { "kind": "struct", "fields": {} },
                 "change": {

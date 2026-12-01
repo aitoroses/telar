@@ -58,7 +58,6 @@ const work = protocol("work", {
 });
 const demoInstall = installation({
   name: "type-check-demo",
-  governedBy: ops,
   roles: [owner],
   classes: [ops],
   root: work,

@@ -391,7 +391,6 @@ export interface TelarSpecV1 {
   readonly format: "telar.spec/1";
   readonly profile?: "m1";
   readonly name: string;
-  readonly governedBy: string;
   readonly schemas: Rec<TypeSchema>;
   readonly classes: Rec<ClassDecl>;
   readonly roles: Rec<RoleDecl>;

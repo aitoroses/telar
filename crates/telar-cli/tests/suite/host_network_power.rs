@@ -162,7 +162,7 @@ mod tests {
                 "const netSource = defineSource({{ id: \"acme/source/net/1\", options: anyS, event: {{ title: txt }},\n",
                 "  poll({{ options }}, p) {{ return (JSON.parse(p.network({{ url: String(options.url) }}).body) as {{ id: string; title: string }}[]).map((it) => ({{ key: it.id, at: \"2026-11-30T10:00:00Z\", data: {{ title: it.title }} }})); }} }});\n",
                 "export const acme = defineInstallation({{ name: \"acme\", capabilities: {caps}, queries: [cases, caseStory], runners: [netRunner], sources: [netSource],\n",
-                "  spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work], roster: {{ seating: {{}}, caps: {{}}, grants: {grants} as never }} }}) }});\n",
+                "  spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, roles: [w], classes: [ops], root: work, protocols: [work], roster: {{ seating: {{}}, caps: {{}}, grants: {grants} as never }} }}) }});\n",
                 "export const {{ declare, call }} = acme;\n",
             ),
             caps = caps,

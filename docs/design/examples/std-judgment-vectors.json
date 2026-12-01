@@ -6,7 +6,6 @@
     "checks": {},
     "classes": {"ops": {"admitsImpossible": false, "authorizedRoles": ["judge"], "requires": []}},
     "format": "telar.spec/1",
-    "governedBy": "ops",
     "messages": {},
     "name": "std-judgment-vectors",
     "protocols": {},

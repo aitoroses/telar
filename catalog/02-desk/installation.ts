@@ -104,7 +104,6 @@ function clockOpensCase(): InstallationTest {
 
   const spec = installation({
     name: "rituals",
-    governedBy: usersYes,
     roles: [user, host],
     classes: [usersYes],
     root: calendar,
@@ -138,7 +137,6 @@ export const desk = defineInstallation({
   spec: ({ name }) =>
     installation({
       name,
-      governedBy: usersYes,
       roles: [user, host],
       classes: [usersYes],
       root: topic,

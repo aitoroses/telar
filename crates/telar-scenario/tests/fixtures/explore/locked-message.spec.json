@@ -1,7 +1,6 @@
 {
   "format": "telar.spec/1",
   "name": "locked-message",
-  "governedBy": "ops",
   "schemas": {
     "empty": {"kind": "struct", "fields": {}},
     "pick": {"kind": "union", "tag": "_tag", "variants": {"Again": {"kind": "struct", "fields": {}}, "Finish": {"kind": "struct", "fields": {}}}}

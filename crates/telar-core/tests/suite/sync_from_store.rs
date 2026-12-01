@@ -102,7 +102,6 @@ mod tests {
         let raw = json!({
             "format": "telar.spec/1",
             "name": "sync-core-test",
-            "governedBy": "ops",
             "schemas": {
                 "empty": {"kind": "struct", "fields": {}},
                 "choice": {
@@ -258,7 +257,7 @@ mod tests {
     fn sync_from_store_matches_fresh_open_after_foreign_answer_seat_and_adoption() {
         let v1 = versioned_spec(2, "finish");
         let v2 = versioned_spec(3, "complete");
-        let (shared, case_id, lead, worker) = seed_store(&v1);
+        let (shared, case_id, _lead, worker) = seed_store(&v1);
         let mut eng_a = open_shared(shared.clone(), 300);
 
         let mut writer = open_shared(shared.clone(), 200);
@@ -267,7 +266,7 @@ mod tests {
             .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
-        assert_eq!(writer.adopt_spec(v2.clone(), &lead, None).unwrap().len(), 1);
+        assert_eq!(writer.adopt_spec(v2.clone(), None).unwrap().len(), 1);
 
         let synced_at = eng_a
             .sync_from_store(slice::from_ref(v2.cases()), |_| Ok(None))

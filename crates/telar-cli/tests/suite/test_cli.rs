@@ -11,7 +11,6 @@ mod tests {
 const spec = {
   format: "telar.spec/1",
   name: "demo",
-  governedBy: "ops",
   schemas: { ans: { kind: "struct", fields: { text: { schema: { kind: "string", nonEmpty: true } } } } },
   classes: { ops: { authorizedRoles: ["lead"], requires: [], admitsImpossible: false } },
   roles: { lead: { view: "all" } },
@@ -319,7 +318,6 @@ const inst = defineInstallation({
   spec: ({ name }) =>
     installation({
       name,
-      governedBy: ops,
       roles: [lead],
       classes: [ops],
       root: p,

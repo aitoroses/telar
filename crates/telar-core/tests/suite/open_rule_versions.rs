@@ -51,8 +51,7 @@ mod tests {
 
     fn spawning_spec(hooks: Hooks) -> String {
         let mut spec = json!({
-            "format": "telar.spec/1", "name": "rule-versions", "governedBy": "ops",
-            "schemas": {
+            "format": "telar.spec/1", "name": "rule-versions",            "schemas": {
                 "str": {"kind": "string", "nonEmpty": true},
                 "ans": {"kind": "struct", "fields": {"text": {"schema": {"kind": "ref", "schema": "str"}}}},
                 "d": {"kind": "struct", "fields": {}}

@@ -1,7 +1,6 @@
 {
   "format": "telar.spec/1",
   "name": "clock-receipt",
-  "governedBy": "ops",
   "schemas": {
     "empty": {"kind": "struct", "fields": {}},
     "str": {"kind": "string", "nonEmpty": true},

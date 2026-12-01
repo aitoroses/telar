@@ -57,8 +57,7 @@ mod tests {
 
     fn hook_scenario(with_hook: &str, text: &str, expect_trail: &Value) -> Value {
         let mut spec = json!({
-            "format": "telar.spec/1", "name": "hook-scen", "governedBy": "ops",
-            "schemas": {
+            "format": "telar.spec/1", "name": "hook-scen",            "schemas": {
                 "d": { "kind": "struct", "fields": {} },
                 "m": { "kind": "struct", "fields": { "text": { "schema": { "kind": "string", "nonEmpty": true } } } }
             },

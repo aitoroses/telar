@@ -23,8 +23,7 @@ mod tests {
         let finish = json!({"name": "finish", "from": "ready", "to": "done", "then": [],
             "needs": [lead("Done")]});
         json!({
-            "format": "telar.spec/1", "name": "cases-ended", "governedBy": "ops",
-            "schemas": {
+            "format": "telar.spec/1", "name": "cases-ended",            "schemas": {
                 "str": {"kind": "string", "nonEmpty": true},
                 "case-ref": {"kind": "string", "nonEmpty": true, "brand": "CaseRef"},
                 "work-data": {"kind": "struct", "fields": {

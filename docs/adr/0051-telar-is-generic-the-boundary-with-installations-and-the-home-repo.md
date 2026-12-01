@@ -48,11 +48,11 @@ In this order (N1 drops the workspace-path rule, because runner identity already
 | Who | Verbs |
 |---|---|
 | Anyone | `telar use`, `telar context` |
-| Operator | `init`, `update`, `check`, `adopt` (explicit), `host [--once]`, `status` (the host view), `query <name> [args]` |
+| Operator | `init`, `update`, `check`, `host [--once]`, `status` (the host view), `query <name> [args]` |
 | Seat | `show` (always the seat view), `read`, `answer [--dry-run]`. A person without a seat gets the manual seat that owes on that case, or passes `--seat` |
 | Author | `build`, `test`, `replay`, `explore` |
 
-`telar host` takes an exclusive `host.lock`. One pass runs the clock, `initialCases`, sources, checks, actions, seating by roster, waking and polling runners, and closing seats. `show` and `status` read `trail.sqlite` read-only, so the host does no work for them.
+`telar host` takes an exclusive `host.lock`. Before each pass it reloads `telar.config.ts` and `telar.lock` when they changed on disk and auto-adopts compatible `(cases, roster, rules)` changes onto the trail, refusing incompatible changes with a named error and fix (amended 2026-12-01, D2; `telar adopt` is removed). One pass runs the clock, `initialCases`, sources, checks, actions, seating by roster, waking and polling runners, closing seats, and recording `lastPassAt` under state. `show` and `status` read `trail.sqlite` read-only, so the host does no work for them; `status` reports `hostRunning`, `lastPassAt`, and a hint pointing to `telar host` when stopped with waiting work. How the host runs (terminal, launchd, systemd, cron) stays outside telar.
 
 ### 5. The installation is one self-contained bundle
 

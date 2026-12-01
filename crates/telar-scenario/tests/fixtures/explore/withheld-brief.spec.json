@@ -1,7 +1,6 @@
 {
   "format": "telar.spec/1",
   "name": "withheld-brief",
-  "governedBy": "ops",
   "hooks": {"send": "guild.send"},
   "schemas": {
     "empty": {"kind": "struct", "fields": {}},

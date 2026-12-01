@@ -1,6 +1,8 @@
 use super::config::parse_seating;
 use super::config_imports::{ImportRef, exports_declare, exports_value, parse_imports};
-use super::home::files_for_dir;
+use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail_with};
+use super::home::{CliEnv, InstallationHome, files_for_dir};
+use super::host_runner::check_displaced_cleanup_routes;
 use super::installation::{
     CONFIG, LOCK, LoadedImport, candidate_lock, locked_hashes, plugin_factory,
     plugin_factory_with_transport, prepare_module, read_module_in, require_current_lock,
@@ -10,7 +12,9 @@ use super::js_transport::{JsFactory, JsTransport, WorldStubs, installation_capab
 use super::observers::validate_observers_with_installation;
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::{GitHubRelease, telar_cache};
-use super::runner_impl::{uncovered_owing_roles, validate_seating_with_installation};
+use super::runner_impl::{
+    uncovered_owing_roles, validate_seating_with_installation, verify_runner_route_on_transport,
+};
 use super::sdk::{
     PathMapping, TYPES_DIR, add_sdk_types, is_sdk_module_key, is_sdk_specifier,
     materialize_sdk_types, sdk_js_modules,
@@ -25,11 +29,13 @@ use super::{
 use core::str;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
-use telar_core::case::Refusal;
+use telar_core::case::{AdoptionPlan, Refusal};
 use telar_core::protocol::{
     InstallationSpec, Namespace, StoredInstallationSpec, parse_exact_json, sha256_bytes_hex,
     sha256_hex,
@@ -38,7 +44,7 @@ use telar_js::{Limits, ModuleSource, VerifiedModule, eval_config_module};
 use telar_powers::files::{FilesError, FilesPower};
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_scenario::loader::{LoadedScenario, load_scenario_from_str};
-use telar_scenario::plugin::{DeclaredPlugin, PluginSet, PluginTransport, StdioFrame};
+use telar_scenario::plugin::{DeclaredPlugin, PluginHost, PluginSet, PluginTransport, StdioFrame};
 use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
 
 const TS_CONFIG_PATH: &str = "tsconfig.json";
@@ -47,6 +53,7 @@ pub(super) struct CheckedInstallation {
     pub name: Namespace,
     pub spec: InstallationSpec,
     pub scenario_count: usize,
+    pub delta_lines: Vec<String>,
 }
 
 pub(super) enum ConfigFailure {
@@ -93,10 +100,14 @@ pub(super) fn cmd_init(
 
 pub(super) fn cmd_check_config(
     dir: &Path,
+    cli_env: &CliEnv,
     streams: &mut Streams<'_, impl Write, impl Write>,
 ) -> io::Result<ExitCode> {
-    match check_config(dir) {
+    match check_config(dir, cli_env, streams.err) {
         Ok(checked) => {
+            for line in checked.delta_lines {
+                writeln!(streams.out, "{line}")?;
+            }
             writeln!(
                 streams.out,
                 "CHECKED {} ({} scenarios, replay ok, cases {})",
@@ -371,18 +382,116 @@ fn admitted_config(dir: &Path) -> Result<AdmittedConfig, ConfigFailure> {
     })
 }
 
-fn check_config(dir: &Path) -> Result<CheckedInstallation, ConfigFailure> {
+fn check_config(
+    dir: &Path,
+    cli_env: &CliEnv,
+    err: &mut impl Write,
+) -> Result<CheckedInstallation, ConfigFailure> {
     let mut admitted = admitted_config(dir)?;
     require_current_lock(dir, &admitted.lock).map_err(ConfigFailure::Refused)?;
     let pack = installation_call(&mut admitted.transport, "install:pack", &admitted.config)?;
-    let plugins =
-        ScenarioPlugins::from_transport(&admitted.source, admitted.module, admitted.transport)?;
+    let plugins = ScenarioPlugins::from_transport(
+        &admitted.source,
+        admitted.module.clone(),
+        admitted.transport,
+    )?;
     let scenario_count = run_pack(&admitted.raw_spec, &admitted.config, pack, &plugins)?;
+    let delta_lines = check_trail_compatibility(
+        (&admitted.name, &admitted.spec, &admitted.module),
+        &plugins.default,
+        cli_env,
+        err,
+    )?;
     Ok(CheckedInstallation {
         name: admitted.name,
         spec: admitted.spec,
         scenario_count,
+        delta_lines,
     })
+}
+
+fn check_trail_compatibility(
+    (name, spec, module): (&Namespace, &InstallationSpec, &VerifiedModule),
+    plugin_set: &PluginSet,
+    cli_env: &CliEnv,
+    err: &mut impl Write,
+) -> Result<Vec<String>, ConfigFailure> {
+    let Ok(home) = InstallationHome::resolve(name.as_str(), cli_env) else {
+        return Ok(Vec::new());
+    };
+    if !home.has_trail() {
+        return Ok(Vec::new());
+    }
+    let trail = home.trail_path_str()?;
+    let plugins = Rc::new(RefCell::new(PluginHost::new(Some(plugin_set))));
+    let opened = open_trail_with(&trail, TrailMode::ReadOnly, plugins, Some(spec))
+        .map_err(trail_open_failure)?;
+    let plan = opened.engine.plan_adoption(spec);
+    let preflight = if plan.as_ref().is_ok_and(AdoptionPlan::has_changes) {
+        verify_displaced_for_check(module, &home, &opened)
+    } else {
+        Ok(None)
+    };
+    drop(close_plugins(&opened.plugins, err));
+    let plan = plan.map_err(|e| ConfigFailure::Refused(e.to_refusal()))?;
+    if let Some(refusal) = preflight? {
+        return Err(ConfigFailure::Refused(refusal));
+    }
+    Ok(format_adoption_delta(&plan))
+}
+
+fn verify_displaced_for_check(
+    module: &VerifiedModule,
+    home: &InstallationHome,
+    opened: &OpenedTrail,
+) -> Result<Option<Refusal>, String> {
+    let mut transport: Option<JsTransport> = None;
+    check_displaced_cleanup_routes(home, opened, |path, route| {
+        if transport.is_none() {
+            transport = Some(
+                JsTransport::open(module, CallDeadline::default_call())
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        let Some(active) = transport.as_mut() else {
+            return Err(String::from("RUNNER_ERROR: failed to initialize JS runner"));
+        };
+        verify_runner_route_on_transport(active, path, &route.runner, &route.options)
+            .map_err(|r| render_refusal(&r))
+    })
+}
+
+fn trail_open_failure(msg: String) -> ConfigFailure {
+    if let Some(detail) = msg.strip_prefix("PLUGIN_REQUIRED: ") {
+        return ConfigFailure::Refused(cli_refusal(
+            "PLUGIN_REQUIRED",
+            detail,
+            "Keep open cases' send hook plugin filled, or wait for open cases on the older version to close.",
+        ));
+    }
+    ConfigFailure::Failed(msg)
+}
+
+fn format_adoption_delta(plan: &AdoptionPlan) -> Vec<String> {
+    let mut lines = Vec::new();
+    if plan.previous != plan.next {
+        lines.push(format!("cases {} -> {}", plan.previous, plan.next));
+    }
+    match &plan.previous_roster {
+        Some(prev) if prev != &plan.roster => {
+            lines.push(format!("roster {prev} -> {}", plan.roster));
+        }
+        None => lines.push(format!("roster new {}", plan.roster)),
+        Some(_) => {}
+    }
+    if plan.previous_rules != plan.rules {
+        lines.push(format!("rules {} -> {}", plan.previous_rules, plan.rules));
+    }
+    let open_total: usize = plan.open_by_version.values().sum();
+    if !lines.is_empty() && open_total > 0 {
+        lines.push(format!("open cases: {open_total}"));
+    }
+    lines
 }
 
 pub(super) fn cmd_update(

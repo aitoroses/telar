@@ -117,7 +117,7 @@ mod tests {
     use super::deciding_states;
     use crate::protocol::{StateName, StoredInstallationSpec};
 
-    const SPEC: &str = r#"{"format":"telar.spec/1","name":"d","governedBy":"ops","schemas":{"d":{"kind":"struct","fields":{}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{"c":{"input":"d","evaluator":"telar.std/compare/1"},"w":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["a","b","c","e"],"start":"a","final":["e"],"data":"d","children":[],"steps":[{"name":"ab","from":"a","to":"b","needs":[{"kind":"check","check":"c","args":{}}],"then":[]},{"name":"bc","from":"b","to":"c","needs":[{"kind":"check","check":"c","args":{}},{"kind":"check","check":"w","args":{}}],"then":[]},{"name":"ce","from":"c","to":"e","needs":[],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+    const SPEC: &str = r#"{"format":"telar.spec/1","name":"d","schemas":{"d":{"kind":"struct","fields":{}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{"c":{"input":"d","evaluator":"telar.std/compare/1"},"w":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["a","b","c","e"],"start":"a","final":["e"],"data":"d","children":[],"steps":[{"name":"ab","from":"a","to":"b","needs":[{"kind":"check","check":"c","args":{}}],"then":[]},{"name":"bc","from":"b","to":"c","needs":[{"kind":"check","check":"c","args":{}},{"kind":"check","check":"w","args":{}}],"then":[]},{"name":"ce","from":"c","to":"e","needs":[],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
     #[test]
     fn entering_a_sink_state_does_not_fail() {

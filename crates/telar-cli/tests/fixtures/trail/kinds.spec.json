@@ -1,7 +1,6 @@
 {
   "format": "telar.spec/1",
   "name": "trail-kinds",
-  "governedBy": "ops",
   "schemas": {
     "str": {
       "kind": "string",

@@ -122,7 +122,6 @@ const task = protocol("task", {
 export const compiled = compile(
   installation({
     name: "outside-demo",
-    governedBy: gov,
     roles: [owner],
     classes: [gov],
     root: task,

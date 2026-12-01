@@ -1,7 +1,6 @@
 {
   "format": "telar.spec/1",
   "name": "t7a-plugin-check",
-  "governedBy": "ops",
   "schemas": {
     "chk": {
       "kind": "struct",

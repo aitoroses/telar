@@ -18,8 +18,7 @@ mod tests {
             {"name": "close", "from": "open", "to": "done", "then": [], "needs": [{"kind": "children",
                 "condition": "ended", "protocol": "outcome", "allowEmpty": false}]}]);
         json!({
-            "format": "telar.spec/1", "name": "seat-keys", "governedBy": "ops",
-            "schemas": {
+            "format": "telar.spec/1", "name": "seat-keys",            "schemas": {
                 "area-data": {"kind": "struct", "fields": {"name": text}},
                 "out-data": {"kind": "struct", "fields": {"project": text}},
                 "conv-data": {"kind": "struct", "fields": {}},

@@ -94,7 +94,6 @@ const ops = defineClass("ops", { authorized: [user] });
 const judgmentSpec = compile(
   installation({
     name: "guild-judgments-pack-port",
-    governedBy: ops,
     roles: [reviewer, architect, user],
     classes: [ops],
     root: releaseReady.protocol,
@@ -353,7 +352,6 @@ describe("telar/scenario guild judgments pack port + templates on real telar bin
     });
     const ackSpec = installation({
       name: "ack-two-misses-port",
-      governedBy: gov,
       roles: [writer, lead, chief],
       classes: [gov],
       root: work,
@@ -458,7 +456,6 @@ describe("telar/scenario guild judgments pack port + templates on real telar bin
     });
     const releaseInstall = installation({
       name: "check-gated-release",
-      governedBy: specChange,
       roles: [owner],
       classes: [specChange],
       root: release,

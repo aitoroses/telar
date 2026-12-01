@@ -12,8 +12,7 @@ mod tests {
     fn spec_json() -> Value {
         let text = json!({ "kind": "string", "nonEmpty": true });
         json!({
-            "format": "telar.spec/1", "name": "apply-cli", "governedBy": "ops",
-            "schemas": {
+            "format": "telar.spec/1", "name": "apply-cli",            "schemas": {
                 "d": { "kind": "struct", "fields": { "project": { "schema": text } } },
                 "ans": { "kind": "struct", "fields": { "head": { "schema": text } } }
             },
@@ -255,8 +254,7 @@ mod tests {
         let empty = json!({ "kind": "struct", "fields": {} });
         let answer = |variant: &str| json!([{ "kind": "answer", "roles": ["lead"], "shape": "pick", "variants": [variant] }]);
         json!({
-            "format": "telar.spec/1", "name": "bound-hold", "governedBy": "ops",
-            "schemas": {
+            "format": "telar.spec/1", "name": "bound-hold",            "schemas": {
                 "empty": empty,
                 "pick": { "kind": "union", "tag": "_tag", "variants": { "Again": empty, "Finish": empty } }
             },

@@ -75,7 +75,7 @@ pub(super) fn error_fix(err: &EngineError) -> String {
     }
     if let EngineError::AdoptionRefused { .. } = err {
         return String::from(
-            "use an active governing-class seat and keep open cases' send hook compatible",
+            "keep open cases' send hook and role bindings compatible, or wait for open cases on the older version to close",
         );
     }
     if let EngineError::InvalidEvidence { .. } = err {
@@ -152,13 +152,6 @@ const fn static_error_fix(err: &EngineError) -> &'static str {
 pub(super) fn role_guide(spec: &CasesSpec, role: &RoleName) -> Option<String> {
     spec.role_guides()
         .get(role)
-        .map(|g| g.render_lenient(&DataMap::new()))
-}
-
-pub(super) fn class_guide(spec: &CasesSpec, class: &ClassName) -> Option<String> {
-    spec.classes()
-        .get(class)
-        .and_then(|decl| decl.guide.as_ref())
         .map(|g| g.render_lenient(&DataMap::new()))
 }
 

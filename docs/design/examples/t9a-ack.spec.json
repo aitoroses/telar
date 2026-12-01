@@ -1,7 +1,6 @@
 {
   "format": "telar.spec/1",
   "name": "t9a-ack",
-  "governedBy": "ops",
   "hooks": {"send": "guild.send"},
   "schemas": {
     "str": {"kind": "string", "nonEmpty": true},

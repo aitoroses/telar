@@ -13,7 +13,7 @@ mod tests {
 
     const GATED_SPEC_JSON: &str =
         include_str!("../../../../docs/design/examples/t2-gated-check.spec.json");
-    const TWO_CHECK_JSON: &str = r#"{"format":"telar.spec/1","name":"two-check-gate","governedBy":"spec-change","schemas":{"d":{"kind":"struct","fields":{"v":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"},"health":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["boarded","released"],"start":"boarded","final":["released"],"data":"d","children":[],"steps":[{"name":"ship","from":"boarded","to":"released","needs":[{"kind":"check","check":"ci","args":{"v":{"$field":"v"}}},{"kind":"check","check":"health","args":{"v":{"$field":"v"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+    const TWO_CHECK_JSON: &str = r#"{"format":"telar.spec/1","name":"two-check-gate","schemas":{"d":{"kind":"struct","fields":{"v":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"},"health":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["boarded","released"],"start":"boarded","final":["released"],"data":"d","children":[],"steps":[{"name":"ship","from":"boarded","to":"released","needs":[{"kind":"check","check":"ci","args":{"v":{"$field":"v"}}},{"kind":"check","check":"health","args":{"v":{"$field":"v"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
     fn dm(entries: &[(&str, Value)]) -> DataMap {
         entries
@@ -165,7 +165,7 @@ mod tests {
 
     #[test]
     fn b1_n4_runtime_integer_data_and_check_args_reject_near_integers_live_and_replay() {
-        let int_spec = r#"{"format":"telar.spec/1","name":"int-check","governedBy":"spec-change","schemas":{"d":{"kind":"struct","fields":{"n":{"schema":{"kind":"number","integer":true,"min":0}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"ci","args":{"n":{"$field":"n"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+        let int_spec = r#"{"format":"telar.spec/1","name":"int-check","schemas":{"d":{"kind":"struct","fields":{"n":{"schema":{"kind":"number","integer":true,"min":0}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"ci","args":{"n":{"$field":"n"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
         let spec = InstallationSpec::from_json(int_spec).unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
         let mut eng = Engine::new(

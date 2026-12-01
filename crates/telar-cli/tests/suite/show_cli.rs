@@ -285,8 +285,7 @@ mod tests {
         let empty = json!({"kind": "struct", "fields": {}});
         let text = json!({"schema": {"kind": "string", "nonEmpty": true}});
         json!({
-            "format": "telar.spec/1", "name": "show-waiting", "governedBy": "go",
-            "schemas": {
+            "format": "telar.spec/1", "name": "show-waiting",            "schemas": {
                 "empty": empty,
                 "out-data": {"kind": "struct", "fields": {"head": text}},
                 "head-args": {"kind": "struct", "fields": {"head": text}},
@@ -368,7 +367,7 @@ mod tests {
         let file = json!({"schema": {"kind": "string", "brand": "File", "nonEmpty": true}});
         let empty = json!({"kind": "struct", "fields": {}});
         json!({
-            "format": "telar.spec/1", "name": "guided", "governedBy": "go", "root": "work",
+            "format": "telar.spec/1", "name": "guided", "root": "work",
             "schemas": {
                 "work-data": {"kind": "struct", "fields": {"item": text, "branch": text, "file": file}},
                 "check-in": {"kind": "struct", "fields": {"ref": text}},
@@ -504,9 +503,7 @@ mod tests {
             .bind_seat(worker.clone(), SeatKey::Case { case_id: c1 })
             .unwrap()
             .seat_id;
-        let lead = RoleName::new("lead").unwrap();
-        let gov = eng.bind_seat(lead, SeatKey::All).unwrap().seat_id;
-        eng.adopt_spec(v2, &gov, None).unwrap();
+        eng.adopt_spec(v2, None).unwrap();
         let c2 = eng
             .open_case(
                 &work,
@@ -543,8 +540,7 @@ mod tests {
         let lead = |tag: &str| json!({"kind": "answer", "roles": ["lead"], "shape": "work-ans", "variants": [tag]});
         let refs = json!({"kind": "array", "item": {"kind": "ref", "schema": "case-ref"}});
         json!({
-            "format": "telar.spec/1", "name": "show-after", "governedBy": "ops",
-            "schemas": {
+            "format": "telar.spec/1", "name": "show-after",            "schemas": {
                 "str": {"kind": "string", "nonEmpty": true},
                 "case-ref": {"kind": "string", "nonEmpty": true, "brand": "CaseRef"},
                 "work-data": {"kind": "struct", "fields": {

@@ -262,7 +262,6 @@ const work = protocol("work", {
 const spec = compile(
   installation({
     name: "demo",
-    governedBy: irreversible,
     roles: [user, lead, reviewer],
     classes: [decideAsUser, irreversible],
     root: work,
@@ -279,7 +278,7 @@ const spec = compile(
 | Point           | Field   | Called by                     | Answers                                                                                                                                                                                             |
 | --------------- | ------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `install:admit` | `admit` | `telar check`, `telar test`   | `AdmissionProblem[]` (`{ path, message, fix }`); any problem refuses the configuration                                                                                                              |
-| `install:spec`  | `spec`  | `telar check`, `telar adopt`  | the compiled `telar.spec/1` for this configuration                                                                                                                                                  |
+| `install:spec`  | `spec`  | `telar check`, `telar host`   | the compiled `telar.spec/1` for this configuration                                                                                                                                                  |
 | `install:pack`  | `pack`  | `telar check`                 | `telar.scenario/1[]` run on a fake world after admission                                                                                                                                            |
 | `install:test`  | `test`  | `telar test`, `telar explore` | `Iterable<InstallationTest>`: `{ scenario, proofs? }`, each proof `{ query, args?, rows }`; accepts `{ config, stream: true }` then `{ next: true }` to stream one `{ done, test? }` reply per call |
 

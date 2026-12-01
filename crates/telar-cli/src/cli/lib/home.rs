@@ -1,12 +1,12 @@
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use telar_core::protocol::{
     DataMap, ExactJson, canonicalize_json, data_map_to_value, parse_exact_json,
 };
-use telar_core::world::{GrantIssuer, PowerKind};
+use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::files::FilesPower;
 use telar_std::host::{NudgePhase, SeatAddress, TELAR_SEAT_ENV, ToldRecord};
 
@@ -17,8 +17,23 @@ pub(super) struct ErrorRecord {
     pub fix: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LastPassRecord {
+    last_pass_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SeatRunnerRoute {
+    pub runner: String,
+    pub options: BTreeMap<String, ExactJson>,
+}
+
+pub(super) const HOST_LOCK: &str = "host.lock";
 pub(super) const CHECK_ERRORS: &str = "check-errors.json";
 pub(super) const SEAT_KEY_ERRORS: &str = "seat-key-errors.json";
+const LAST_PASS: &str = "last-pass.json";
+const SEAT_RUNNERS: &str = "seat-runners.json";
 
 pub(super) fn seat_key_error_key(role: &str, case_id: &str) -> String {
     format!("{role}|{case_id}")
@@ -268,6 +283,130 @@ impl InstallationHome {
             .write_string(file, &text)
             .map_err(|e| format!("STATE_ERROR: {e}"))
     }
+
+    pub(super) fn is_host_running(&self) -> Result<bool, String> {
+        let state = self.state_files()?;
+        state
+            .is_locked(HOST_LOCK)
+            .map_err(|e| format!("STATE_ERROR: {e}"))
+    }
+
+    pub(super) fn read_last_pass(&self) -> Result<Option<TimestampMs>, String> {
+        let state = self.state_files()?;
+        if !state.exists(LAST_PASS).unwrap_or(false) {
+            return Ok(None);
+        }
+        let raw = state
+            .read_to_string(LAST_PASS)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        let rec: LastPassRecord = serde_json::from_str(&raw)
+            .map_err(|e| format!("STATE_ERROR: invalid {LAST_PASS}: {e}"))?;
+        Ok(Some(TimestampMs::new(rec.last_pass_at)))
+    }
+
+    pub(super) fn write_last_pass(&self, at: TimestampMs) -> Result<(), String> {
+        let state = self.state_files()?;
+        let rec = LastPassRecord {
+            last_pass_at: at.as_i64(),
+        };
+        let text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?
+        );
+        state
+            .replace_string(LAST_PASS, &text)
+            .map_err(|e| format!("STATE_ERROR: {e}"))
+    }
+
+    pub(super) fn read_seat_runner(&self, seat: &str) -> Result<Option<SeatRunnerRoute>, String> {
+        Ok(self.read_seat_runners()?.remove(seat))
+    }
+
+    pub(super) fn write_seat_runner(
+        &self,
+        seat: &str,
+        route: &SeatRunnerRoute,
+    ) -> Result<(), String> {
+        let mut routes = self.read_seat_runners()?;
+        if routes.get(seat) == Some(route) {
+            return Ok(());
+        }
+        routes.insert(seat.to_owned(), route.clone());
+        self.write_seat_runners(&routes)
+    }
+
+    pub(super) fn remove_seat_runner(&self, seat: &str) -> Result<(), String> {
+        let mut routes = self.read_seat_runners()?;
+        if routes.remove(seat).is_some() {
+            self.write_seat_runners(&routes)?;
+        }
+        Ok(())
+    }
+
+    fn read_seat_runners(&self) -> Result<BTreeMap<String, SeatRunnerRoute>, String> {
+        let share = self.share_files()?;
+        if !share
+            .exists(SEAT_RUNNERS)
+            .map_err(|e| format!("HOME_ERROR: {e}"))?
+        {
+            return Ok(BTreeMap::new());
+        }
+        let raw = share
+            .read_to_string(SEAT_RUNNERS)
+            .map_err(|e| format!("HOME_ERROR: {e}"))?;
+        parse_seat_runners(&raw)
+    }
+
+    fn write_seat_runners(&self, routes: &BTreeMap<String, SeatRunnerRoute>) -> Result<(), String> {
+        let share = self.share_files()?;
+        let mut out = Map::with_capacity(routes.len());
+        for (seat, route) in routes {
+            out.insert(
+                seat.clone(),
+                json!({
+                    "runner": route.runner,
+                    "options": data_map_to_value(&route.options),
+                }),
+            );
+        }
+        let text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&Value::Object(out)).map_err(|e| e.to_string())?
+        );
+        share
+            .replace_string(SEAT_RUNNERS, &text)
+            .map_err(|e| format!("HOME_ERROR: {e}"))
+    }
+}
+
+fn parse_seat_runners(raw: &str) -> Result<BTreeMap<String, SeatRunnerRoute>, String> {
+    let parsed =
+        parse_exact_json(raw).map_err(|e| format!("HOME_ERROR: invalid {SEAT_RUNNERS}: {e}"))?;
+    let obj = parsed
+        .as_object()
+        .ok_or_else(|| format!("HOME_ERROR: invalid {SEAT_RUNNERS}: expected object"))?;
+    let mut routes = BTreeMap::new();
+    for (seat, entry) in obj {
+        let runner = entry
+            .get("runner")
+            .and_then(ExactJson::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!("HOME_ERROR: invalid {SEAT_RUNNERS}: missing runner for {seat}")
+            })?
+            .to_owned();
+        let options = match entry.get("options") {
+            None | Some(ExactJson::Null) => BTreeMap::new(),
+            Some(ExactJson::Object(map)) => map.clone(),
+            Some(_) => {
+                return Err(format!(
+                    "HOME_ERROR: invalid {SEAT_RUNNERS}: options for {seat} must be an object"
+                ));
+            }
+        };
+        routes.insert(seat.clone(), SeatRunnerRoute { runner, options });
+    }
+    Ok(routes)
 }
 
 pub(super) fn files_for_dir(dir: &Path) -> Result<FilesPower, String> {

@@ -86,7 +86,6 @@ export const releases = defineInstallation({
   spec: ({ name }) =>
     installation({
       name,
-      governedBy: usersYes,
       roles: [user],
       classes: [usersYes],
       root: train,

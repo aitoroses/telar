@@ -555,7 +555,7 @@ mod tests {
     fn n4_sqlite_replay_rejects_near_integer_case_data_and_accepts_exact_exponent() {
         let dir = scratch("store-exact-data").unwrap();
         let files = files_power_for(&dir);
-        let int_spec = r#"{"format":"telar.spec/1","name":"int-replay","governedBy":"spec-change","schemas":{"d":{"kind":"struct","fields":{"count":{"schema":{"kind":"number","integer":true,"min":0}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"ci","args":{"count":{"$field":"count"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+        let int_spec = r#"{"format":"telar.spec/1","name":"int-replay","schemas":{"d":{"kind":"struct","fields":{"count":{"schema":{"kind":"number","integer":true,"min":0}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"ci","args":{"count":{"$field":"count"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
         let spec = InstallationSpec::from_json(int_spec).unwrap();
         let store = SqliteTrailStore::open_granted(files.open_sqlite("d.sqlite").unwrap()).unwrap();
         let clock = ManualClock::new(TimestampMs::new(100));
@@ -599,7 +599,7 @@ mod tests {
 
     #[test]
     fn f1_typed_case_data_enforces_canonical_number_write_read_replay_contract() {
-        let num_spec = r#"{"format":"telar.spec/1","name":"num-replay","governedBy":"spec-change","schemas":{"d":{"kind":"struct","fields":{"budget":{"schema":{"kind":"number","exclusiveMin":0}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"}},"actions":{},"messages":{},"root":"work","protocols":{"work":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"ci","args":{"budget":{"$field":"budget"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+        let num_spec = r#"{"format":"telar.spec/1","name":"num-replay","schemas":{"d":{"kind":"struct","fields":{"budget":{"schema":{"kind":"number","exclusiveMin":0}}}}},"classes":{"spec-change":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"ci":{"input":"d"}},"actions":{},"messages":{},"root":"work","protocols":{"work":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"ci","args":{"budget":{"$field":"budget"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
         let spec = InstallationSpec::from_json(num_spec).unwrap();
         let store = SqliteTrailStore::open_in_memory().unwrap();
         let mut engine = Engine::new(
@@ -709,7 +709,7 @@ mod tests {
 
     #[test]
     fn delivery_facts_and_send_hook_observation_round_trip_sqlite() {
-        let spec_str = r#"{"format":"telar.spec/1","name":"sqlite-deliv","governedBy":"ops","hooks":{"send":"guild.send"},"schemas":{"d":{"kind":"struct","fields":{}},"m":{"kind":"struct","fields":{"text":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{},"actions":{},"messages":{"note":{"payload":"m","template":"{{text}}","ack":{"kind":"none"}}},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"done","from":"open","to":"done","needs":[{"kind":"answer","roles":["lead"],"shape":"m"}],"then":[]}]}},"roster":{"seating":{},"bindings":{"lead":{"by":"all"}},"caps":{},"grants":{}}}"#;
+        let spec_str = r#"{"format":"telar.spec/1","name":"sqlite-deliv","hooks":{"send":"guild.send"},"schemas":{"d":{"kind":"struct","fields":{}},"m":{"kind":"struct","fields":{"text":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{},"actions":{},"messages":{"note":{"payload":"m","template":"{{text}}","ack":{"kind":"none"}}},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"done","from":"open","to":"done","needs":[{"kind":"answer","roles":["lead"],"shape":"m"}],"then":[]}]}},"roster":{"seating":{},"bindings":{"lead":{"by":"all"}},"caps":{},"grants":{}}}"#;
         let spec = InstallationSpec::from_json(spec_str).unwrap();
         let store = SqliteTrailStore::open_in_memory().unwrap();
         let mut engine = Engine::new(
@@ -765,7 +765,7 @@ mod tests {
         }
     }
 
-    const PLUGIN_SPEC: &str = r#"{"format":"telar.spec/1","name":"method","governedBy":"ops","schemas":{"d":{"kind":"struct","fields":{"count":{"schema":{"kind":"number"}}}}},"classes":{"ops":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"vote":{"input":"d","evaluator":"guild.majority"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"vote","args":{"count":{"$field":"count"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+    const PLUGIN_SPEC: &str = r#"{"format":"telar.spec/1","name":"method","schemas":{"d":{"kind":"struct","fields":{"count":{"schema":{"kind":"number"}}}}},"classes":{"ops":{"authorizedRoles":["owner"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"}},"checks":{"vote":{"input":"d","evaluator":"guild.majority"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"check","check":"vote","args":{"count":{"$field":"count"}}}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
 
     #[test]
     fn check_method_round_trips_and_a_plugin_check_replays_without_its_plugin() {

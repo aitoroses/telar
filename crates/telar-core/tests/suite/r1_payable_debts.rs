@@ -34,8 +34,7 @@ mod tests {
         };
         let authorization = json!({"kind": "authorization", "classFromCaseField": "projectClass", "allowedClasses": classes});
         let raw = json!({
-            "format": "telar.spec/1", "name": "r1-payable", "governedBy": "decide-as-user",
-            "schemas": {
+            "format": "telar.spec/1", "name": "r1-payable",            "schemas": {
                 "out": {"kind": "struct", "fields": {"project": str_field, "projectClass": class_field}},
                 "node": {"kind": "struct", "fields": {"project": str_field}},
                 "ans": {"kind": "union", "tag": "_tag", "variants": {"Finish": empty, "CloseDespiteRegression": empty, "Release": empty, "EndAtReleased": empty, "decide-as-user": empty, "lead-call": empty, "ops": empty}}},

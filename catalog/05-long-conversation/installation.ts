@@ -88,7 +88,6 @@ export const conversation = defineInstallation({
   spec: ({ name }) =>
     installation({
       name,
-      governedBy: usersYes,
       roles: [user, topicSeat],
       classes: [usersYes],
       root: topic,

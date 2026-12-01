@@ -137,7 +137,6 @@ export function call(req) {
 export const workSpec = {
   format: "telar.spec/1",
   name: "host-acceptance",
-  governedBy: "ops",
   schemas: {
     empty: { kind: "struct", fields: {} },
     open: { kind: "struct", fields: { title: { schema: { kind: "string", nonEmpty: true } }, note: { optional: true, schema: { kind: "string" } } } },
@@ -653,7 +652,6 @@ export function call(req) {
 export const ackSpec = {
   format: "telar.spec/1",
   name: "ack-acceptance",
-  governedBy: "ops",
   schemas: {
     empty: { kind: "struct", fields: {} },
     note: { kind: "struct", fields: { text: { schema: { kind: "string", nonEmpty: true } } } },
@@ -842,7 +840,6 @@ export function call(req) {
 export const gatedSpec = {
   format: "telar.spec/1",
   name: "gated-acceptance",
-  governedBy: "ops",
   schemas: {
     empty: { kind: "struct", fields: {} },
     note: { kind: "struct", fields: { text: { schema: { kind: "string", nonEmpty: true } } } },
@@ -1140,7 +1137,6 @@ export function call(req) {
 export const waitingSpec = {
   format: "telar.spec/1",
   name: "waiting-test",
-  governedBy: "ops",
   schemas: {
     empty: { kind: "struct", fields: {} },
     "lead-ans": {
@@ -1488,7 +1484,6 @@ export function call(req) {
 export const closingSpec = {
   format: "telar.spec/1",
   name: "closing-test",
-  governedBy: "ops",
   schemas: {
     empty: { kind: "struct", fields: {} },
     "lead-ans": {

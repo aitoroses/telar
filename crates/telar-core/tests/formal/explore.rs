@@ -430,7 +430,6 @@ mod tests {
             if profile == Profile::Blind {
                 spec["protocols"]["conv"]["roleViews"] = json!({"owner": {"view": "blind"}});
                 spec["rules"] = json!({"tone": "plain"});
-                spec["governedBy"] = json!("stewards");
                 spec["classes"]["stewards"] =
                     json!({"authorizedRoles": ["cos"], "requires": [], "admitsImpossible": false});
                 moves_spec(&mut spec);
@@ -550,14 +549,13 @@ mod tests {
                 let bound = w.eng.bind_seat(role("owner"), SeatKey::All);
                 bound.map(|seat| seat.entries)
             }
-            Op::Rules(who) => {
+            Op::Rules(_who) => {
                 let other = [admitted(Profile::Blind), terse()].into_iter();
                 let next = other
                     .into_iter()
                     .find(|s| s.rules() != w.eng.rules())
                     .unwrap();
-                let seat = w.seat(who).clone();
-                w.eng.adopt_spec(next, &seat, None)
+                w.eng.adopt_spec(next, None)
             }
         }
     }

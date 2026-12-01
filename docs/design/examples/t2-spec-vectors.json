@@ -39,7 +39,6 @@
       "spec": {
         "format": "telar.spec/1",
         "name": "check-gated-release",
-        "governedBy": "spec-change",
         "schemas": {
           "release-data": {
             "kind": "struct",
@@ -169,9 +168,9 @@
         }
       },
       "expected": {
-        "casesHash": "fb659dcbe41290a7312273436db95ec3766923d4a587565e0ad699c360e5eaab",
+        "casesHash": "cc232fce974a69eaeecc306dff37eed164eb7bac1651a610244784eadb0e97a2",
         "rosterHash": "2fded0fc23ce57ce3e42b8d1ba65f1150dc9a64075b71c3dcf377f06ea3d7e1e",
-        "specHash": "ae037cfb620bff4d45fbd7e46caed3f43d91939bf47024496dd18d4da57365e0"
+        "specHash": "0d3763c5faac934ff6778f8536c8f90efb4c55dd132713424d39f077043fd784"
       }
     },
     {
@@ -180,7 +179,6 @@
       "spec": {
         "format": "telar.spec/1",
         "name": "check-gated-release",
-        "governedBy": "spec-change",
         "schemas": {
           "release-data": {
             "kind": "struct",
@@ -310,9 +308,9 @@
         }
       },
       "expected": {
-        "casesHash": "fb659dcbe41290a7312273436db95ec3766923d4a587565e0ad699c360e5eaab",
+        "casesHash": "cc232fce974a69eaeecc306dff37eed164eb7bac1651a610244784eadb0e97a2",
         "rosterHash": "b91af22a422d7aa2f42efaefbc82bc41fe1a11f198a69b033b32e95f14be850e",
-        "specHash": "189ecb325f5d0c4df6fa32999cf5c50b0b90eb213ca4a289e5c9a3f8ba196771"
+        "specHash": "d146cd1339b0a418ba266c6656f981cfe9ac62a2d8c76daf5733e8a1911755c3"
       }
     },
     {
@@ -321,7 +319,6 @@
       "spec": {
         "format": "telar.spec/1",
         "name": "check-gated-release",
-        "governedBy": "spec-change",
         "schemas": {
           "release-data": {
             "kind": "struct",
@@ -473,9 +470,9 @@
         }
       },
       "expected": {
-        "casesHash": "d371796aec84d8138e56e9d141c7d4eaa1b4814c3919c2dd291f72520cb73220",
+        "casesHash": "b6248ce315af8af6dd793a8e0a1fd7a31c2bd1e1c12a19458fcd2bb84d012ef3",
         "rosterHash": "2fded0fc23ce57ce3e42b8d1ba65f1150dc9a64075b71c3dcf377f06ea3d7e1e",
-        "specHash": "4d232b446167dee0eab0d7f3c29fb77f060d1dab154b53ced221bf4b8dc54919"
+        "specHash": "3101137c423e1f94bb434fc0a9d528b1004196966c001c3da33b76281c26ddeb"
       }
     },
     {
@@ -484,7 +481,6 @@
       "spec": {
         "format": "telar.spec/1",
         "name": "check-gated-release",
-        "governedBy": "spec-change",
         "schemas": {
           "release-data": {
             "kind": "struct",
@@ -636,9 +632,9 @@
         }
       },
       "expected": {
-        "casesHash": "3ac4f703adb6539cc8e9bf8220aaa64f8beb2846401c1136e0af428fb4369829",
+        "casesHash": "2a83059fab1763bd343087f504d88d0b3efc363ee1364c73c444abb7c5abc9d6",
         "rosterHash": "2fded0fc23ce57ce3e42b8d1ba65f1150dc9a64075b71c3dcf377f06ea3d7e1e",
-        "specHash": "df617bc6ac46d24e238506365fb2ba45a46a2cbfeeddb4ee66d33f217d50e496"
+        "specHash": "7da4dc9044ab17a7415e7e74c749e91f0147820a533daf345e4d581bea5c7b18"
       }
     },
     {
@@ -647,7 +643,6 @@
       "spec": {
         "format": "telar.spec/1",
         "name": "check-gated-release",
-        "governedBy": "spec-change",
         "schemas": {
           "release-data": {
             "kind": "struct",
@@ -796,9 +791,9 @@
         }
       },
       "expected": {
-        "casesHash": "aee5ca897372220eddf3e219f86127cd4c488faf71397e4360926a57fab1ccee",
+        "casesHash": "d541288972b590c9fb68960c30dd3eaf40a84e52ac82734f044f41df2e539a71",
         "rosterHash": "2fded0fc23ce57ce3e42b8d1ba65f1150dc9a64075b71c3dcf377f06ea3d7e1e",
-        "specHash": "0eadd39164745384ad7528dd68dc0898ab36e0dd58129e33c4a06cfe305c06b9"
+        "specHash": "b7307e1cdd3d23f5e870c5e583cb06cc43ced459493875c8ed01060b40db467b"
       }
     },
     {
@@ -807,7 +802,6 @@
       "spec": {
         "format": "telar.spec/1",
         "name": "check-gated-release",
-        "governedBy": "spec-change",
         "schemas": {
           "release-data": {
             "kind": "struct",
@@ -967,9 +961,9 @@
         }
       },
       "expected": {
-        "casesHash": "41681323512daf1a0292ae6a4429f328172c933fd168d662e27c8a49be7da67f",
+        "casesHash": "2ac180202e7a25afaa52eb9cc246cd90f46b854f4a38a3b9e2c3c725528c991c",
         "rosterHash": "821ef1414cd6e14a7c079ba8f3a5fb58dfd1e9992ee772e82eacb06a20f9c592",
-        "specHash": "3f45571ae037729863ed83c8412166def208b0dd5bbdc44f3400d86e021fff3b"
+        "specHash": "805eed4c59a2ca37a05a17ef353e045a562d74631af7164e4fcf76d8fbb92326"
       }
     },
     {
@@ -978,7 +972,6 @@
       "spec": {
         "format": "telar.spec/1",
         "name": "check-gated-release",
-        "governedBy": "spec-change",
         "schemas": {
           "release-data": {
             "kind": "struct",
@@ -1143,9 +1136,9 @@
         }
       },
       "expected": {
-        "casesHash": "8e3c79e08b5ba86c8ddd2960f63bcc361e200de4f872d1f3e9bb8cb170aeed6e",
+        "casesHash": "377185777257d2e2c11417570f387854b6f88b00c7075a471da39ec3e0f2446d",
         "rosterHash": "2fded0fc23ce57ce3e42b8d1ba65f1150dc9a64075b71c3dcf377f06ea3d7e1e",
-        "specHash": "c6697611dee54b76cf91580d6690644fde5e067858a165109a3b5671c546a42b"
+        "specHash": "42f588b3a2f9460f4d92986e58f006a1d3d38a629a6b03814af3608159d9af06"
       },
       "expectT2Preflight": "UNSUPPORTED"
     }
@@ -1157,7 +1150,6 @@
       "spec": {
         "format": "telar.spec/1",
         "name": "check-gated-release",
-        "governedBy": "spec-change",
         "schemas": {
           "release-data": {
             "kind": "struct",

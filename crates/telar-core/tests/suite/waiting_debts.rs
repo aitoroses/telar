@@ -30,8 +30,7 @@ mod tests {
             "CloseDespiteRegression": empty
         });
         let raw = json!({
-            "format": "telar.spec/1", "name": "waiting-debts", "governedBy": "go",
-            "schemas": {
+            "format": "telar.spec/1", "name": "waiting-debts",            "schemas": {
                 "empty": empty,
                 "out-data": {"kind": "struct", "fields": {"head": text}},
                 "head-args": {"kind": "struct", "fields": {"head": text}},

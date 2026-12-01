@@ -119,7 +119,6 @@ function peerTrail(): InstallationTest {
   });
   const spec = installation({
     name: "guild",
-    governedBy: usersYes,
     roles: [user],
     classes: [usersYes],
     root: request,
@@ -150,7 +149,6 @@ export const team = defineInstallation({
   spec: ({ name }) =>
     installation({
       name,
-      governedBy: usersYes,
       roles: [user, teammate, asker],
       classes: [usersYes],
       root: desk,

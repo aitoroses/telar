@@ -102,7 +102,7 @@ mod tests {
         "  steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, empty), healthy({ repo: data.repo })] })] });\n",
         "export const acme = defineInstallation({ name: \"acme\", observers: [flag, caughtAnswer, caughtThrow], capabilities: [\"process\"],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({\n",
-        "    name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
+        "    name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: { \"__GRANTEE__\": { process: [{ executable: \"__FLAGS__\", args: [] }] } } },\n",
         "  }) });\nexport const { declare, call } = acme;\n",
     );

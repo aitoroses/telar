@@ -13,8 +13,8 @@ Adoption re-admits every version that still has open cases against the current w
 On 2026-11-30 (W71, telar-proto#29 N2) this ADR was amended in place: an installation's live **rules** sit outside both parts. The spec's optional top-level `rules` object, `{}` by default, is data telar does not read ([ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)): the installation types it. Its hash (`rulesHash`, the SHA-256 of its JCS) enters neither `cases_hash` nor `roster_hash`. The trail stores its content once in `rules_artifacts`, and each change is a `rules-adopted` fact that holds the hash, so the trail shows which rules were in force at any time. The current rules are the last `rules-adopted`, and they apply to every case at once, like the roster.
 
 Two ways record `rules-adopted`, and no third:
-- the configuration that creates a trail records its rules, with no seat, in the trail's first batch when they are not `{}`;
-- `telar adopt`, under the governing class, records them when the configured `rulesHash` differs from the current one. A rules-only change appends `rules-adopted` alone. When the version changes too, `spec-adopted` and `rules-adopted` go in one batch.
+- the configuration that creates a trail records its rules in the trail's first batch when they are not `{}`;
+- `telar host` records them automatically when the configured `rulesHash` differs from the current one (amended 2026-12-01, D2). A rules-only change appends `rules-adopted` alone. When the version changes too, `spec-adopted` and `rules-adopted` go in one batch.
 
 Replay re-reads each artifact, re-hashes it, and refuses a `rules-adopted` whose artifact is missing or does not match.
 

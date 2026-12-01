@@ -105,7 +105,6 @@ export const guild = defineInstallation({
   spec: ({ name }) =>
     installation({
       name,
-      governedBy: merging,
       roles: [user, builder, reviewer],
       classes: [merging],
       root: change,

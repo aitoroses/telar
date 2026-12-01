@@ -306,7 +306,6 @@ describe("telar/std protocols (judgment + override, brief, ack, reading, plan)",
     const spec = compile(
       installation({
         name: "std-suite",
-        governedBy: gov,
         roles: [user, lead, reviewer, architect, verifier],
         classes: [gov],
         root: plan,
@@ -355,7 +354,6 @@ describe("telar/std protocols (judgment + override, brief, ack, reading, plan)",
     const spec = compile(
       installation({
         name: "annotated-check",
-        governedBy: gov,
         roles: [reviewer, user],
         classes: [gov],
         root: annotated.protocol,

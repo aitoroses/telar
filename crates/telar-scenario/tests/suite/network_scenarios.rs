@@ -135,7 +135,6 @@ mod tests {
         json!({
             "format": "telar.spec/1",
             "name": "ci-demo",
-            "governedBy": "ops",
             "schemas": {
                 "empty": { "kind": "struct", "fields": {} },
                 "change": {

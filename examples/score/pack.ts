@@ -1,7 +1,6 @@
 export const spec = {
   "format": "telar.spec/1",
   "name": "score",
-  "governedBy": "ops",
   "schemas": {
     "chk": {
       "kind": "struct",

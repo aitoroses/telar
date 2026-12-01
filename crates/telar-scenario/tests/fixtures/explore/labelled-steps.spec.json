@@ -1,7 +1,6 @@
 {
   "format": "telar.spec/1",
   "name": "labelled-steps",
-  "governedBy": "ops",
   "schemas": {
     "empty": {"kind": "struct", "fields": {}},
     "pick": {"kind": "union", "tag": "_tag", "variants": {"Cheap": {"kind": "struct", "fields": {}}, "Strong": {"kind": "struct", "fields": {}}}}

@@ -122,7 +122,7 @@ mod tests {
         "  poll({ ref }, p) { return JSON.parse(p.process({ executable: \"fake-agent\", args: [\"poll\", ref] }).stdout); },\n",
         "  end() {},\n});\n",
         "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\", \"read\"], runners: [reader],\n",
-        "  spec: ({ name }) => installation({ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
+        "  spec: ({ name }) => installation({ name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }]GRANTS } } } }) });\n",
         "export const { declare, call } = acme;\n",
     );
@@ -189,7 +189,7 @@ mod tests {
         "    p.process({ executable: \"fake-agent\", args: [\"end\", JSON.stringify({ phase: \"end\", seat: seat.seat, id: found?.id ?? null, title: found?.data[\"title\"] ?? null, casePhase: found?.phase ?? null })] });\n",
         "  },\n});\n",
         "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\", \"read\"], runners: [reader],\n",
-        "  spec: ({ name }) => installation({ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
+        "  spec: ({ name }) => installation({ name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }], read: true } } } }) });\n",
         "export const { declare, call } = acme;\n",
     );
@@ -237,7 +237,7 @@ mod tests {
         "    p.process({ executable: \"fake-agent\", args: [\"end\", JSON.stringify({ phase: \"end\", seat: seat.seat, rules: p.read.rules() })] });\n",
         "  },\n});\n",
         "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\", \"read\"], runners: [reader],\n",
-        "  spec: ({ name }) => installation({ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
+        "  spec: ({ name }) => installation({ name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    rules: { projects: { demo: { repos: [{ id: \"app\", defaultBranch: \"main\" }] } } },\n",
         "    roster: { seating: {}, caps: {}, grants: { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }], read: true } } } }) });\n",
         "export const { declare, call } = acme;\n",
@@ -274,7 +274,7 @@ mod tests {
         "const ready = check(\"acme.rules-ok\", { input: contract(\"empty\", {}), observe: { observer: rulesObs.id, params: {} } });\n",
         "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [ready({})] })] });\n",
         "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"read\"], observers: [rulesObs],\n",
-        "  spec: ({ name }) => installation({ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work], checks: [ready],\n",
+        "  spec: ({ name }) => installation({ name, roles: [w], classes: [ops], root: work, protocols: [work], checks: [ready],\n",
         "    rules: { branch: \"main\" },\n",
         "    roster: { seating: {}, bindings: { worker: { by: \"all\" } }, caps: {}, grants: { acme: { read: true } } } }) });\n",
         "export const { declare, call } = acme;\n",
@@ -322,14 +322,8 @@ mod tests {
         let inst_v2 = inst_v1.replace("branch: \"v1\"", "branch: \"main\"");
         fs::write(w.dir.join("installation.ts"), inst_v2).unwrap();
         w.telar().arg("update").assert().code(0);
-        w.telar().args(["host", "--once"]).assert().code(0);
         assert_eq!(w.seat_show("s-000001")["cases"][0]["state"], "open");
 
-        w.telar()
-            .env("TELAR_SEAT", "acme/s-000001")
-            .arg("adopt")
-            .assert()
-            .code(0);
         w.telar().args(["host", "--once"]).assert().code(0);
         let after = w.seat_show("s-000001");
         assert_eq!(after["cases"][0]["state"], "done", "{after}");
