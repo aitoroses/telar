@@ -226,10 +226,32 @@ describe("gitWorkspace", () => {
       const committed = head(wt.dir);
       ws.remove({ seat: "a", repos: ["app", "never-prepared"] });
       expect(existsSync(wt.dir)).toBe(false);
+      expect(existsSync(join(b.roots.workspaces, "a"))).toBe(false);
       expect(head(join(b.roots.repos, "app.git"), "refs/heads/a")).toBe(committed);
       ws.remove({ seat: "a", repos: ["app"] });
+      expect(existsSync(join(b.roots.workspaces, "a"))).toBe(false);
       ws.prepare({ seat: "a", branch: "a", repos });
       expect(head(wt.dir)).toBe(committed);
+    });
+  });
+
+  it("keeps the seat directory until its last repo worktree is removed", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const ws = gitWorkspace(b.powers, b.roots);
+      const repos = [
+        { id: "app", url: b.origin("app"), base: "main" },
+        { id: "lib", url: b.origin("lib"), base: "main" },
+      ];
+      const prepared = ws.prepare({ seat: "s2", branch: "s2", repos });
+      ws.remove({ seat: "s2", repos: ["app"] });
+      expect(existsSync(join(prepared.dir, "app"))).toBe(false);
+      expect(existsSync(join(prepared.dir, "lib"))).toBe(true);
+      expect(existsSync(prepared.dir)).toBe(true);
+      ws.remove({ seat: "s2", repos: ["lib"] });
+      expect(existsSync(prepared.dir)).toBe(false);
+      ws.remove({ seat: "s2", repos: ["lib"] });
+      expect(existsSync(prepared.dir)).toBe(false);
     });
   });
 
@@ -258,7 +280,7 @@ describe("gitWorkspace", () => {
     });
   });
 
-  it("makes only the git calls GIT_WORKSPACE_GRANT allows", () => {
+  it("makes only the calls GIT_WORKSPACE_GRANT allows", () => {
     withScratchDir("git-ws-", (dir) => {
       const b = box(dir);
       const ws = gitWorkspace(b.powers, b.roots);
@@ -268,6 +290,7 @@ describe("gitWorkspace", () => {
       ws.prepare({ seat: "a", branch: "a", repos });
       ws.remove({ seat: "a", repos: ["app"] });
       expect(b.calls.length).toBeGreaterThan(0);
+      expect(b.calls.some((c) => c.executable === "rmdir")).toBe(true);
       expect(b.calls.filter((c) => !allowed(c))).toEqual([]);
     });
   });

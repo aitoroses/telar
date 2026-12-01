@@ -58,11 +58,14 @@ const SUBCOMMANDS = [
 ] as const;
 type Subcommand = (typeof SUBCOMMANDS)[number];
 
-/** The process grants `gitWorkspace` needs, one `git` subcommand each. */
-export const GIT_WORKSPACE_GRANT: readonly ProcessGrantDecl[] = SUBCOMMANDS.map((sub) => ({
-  executable: "git",
-  argsPrefix: [sub],
-}));
+/** The process grants `gitWorkspace` needs: each `git` subcommand plus `rmdir` for empty seat dirs. */
+export const GIT_WORKSPACE_GRANT: readonly ProcessGrantDecl[] = [
+  ...SUBCOMMANDS.map((sub) => ({
+    executable: "git",
+    argsPrefix: [sub],
+  })),
+  { executable: "rmdir", argsPrefix: [] },
+];
 
 export const GIT_WORKSPACE_LOCK_REF = "refs/telar-workspace/lock";
 export const GIT_WORKSPACE_LOCK_STALE_MS: number = 10 * 60 * 1000;
@@ -268,6 +271,7 @@ export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): Git
         if (entry !== undefined)
           git(repoDir(id), "worktree", ["remove", "--force", "--", entry.path]);
       }
+      powers.process({ executable: "rmdir", args: [s], cwd: roots.workspaces });
     },
   };
 }

@@ -159,6 +159,25 @@ mod tests {
     }
 
     #[test]
+    fn too_long_reports_actual_char_count_for_ascii_and_utf8() {
+        for title in [r#""123456789""#, r#""ééééééééé""#] {
+            let payload = dm(&[
+                ("title", title),
+                ("count", "1"),
+                ("level", r#""low""#),
+                ("tags", r#"["a"]"#),
+            ]);
+            let errs = admit_problems(MATRIX_STEPS, &payload);
+            assert_eq!(errs.len(), 1);
+            let prob = errs.first();
+            assert_eq!(prob.path.as_str(), "/title");
+            assert_eq!(prob.code, ProblemCode::TooLong);
+            assert_eq!(prob.message.as_str(), "string length 9 exceeds maxLength 8");
+            assert_eq!(prob.fix.as_str(), "shorten to at most 8 characters");
+        }
+    }
+
+    #[test]
     fn answer_instructions_emits_annotations_and_variants() {
         let spec = InstallationSpec::from_json(SPEC_JSON).unwrap();
         let md = open_debt(MATRIX_STEPS);

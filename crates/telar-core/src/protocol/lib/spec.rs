@@ -31,15 +31,7 @@ pub enum BriefPiece {
 }
 
 impl BriefPiece {
-    pub const ALL: [Self; 7] = [
-        Self::You,
-        Self::Owes,
-        Self::Guide,
-        Self::Asked,
-        Self::ParentOrder,
-        Self::File,
-        Self::Summary,
-    ];
+    pub const DEFAULT: [Self; 4] = [Self::You, Self::Owes, Self::Guide, Self::File];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -1123,7 +1115,7 @@ impl CasesSpec {
         proto
             .and_then(|p| p.role_briefs.get(role).or(p.brief.as_ref()))
             .or_else(|| self.role_briefs.get(role))
-            .map_or(&BriefPiece::ALL, Vec::as_slice)
+            .map_or(&BriefPiece::DEFAULT, Vec::as_slice)
     }
 
     #[must_use]

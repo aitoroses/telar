@@ -150,7 +150,7 @@ pub(super) fn compute_seat_brief(
     let focus = focus_cases(seat, &debts, &view, table);
     let primary = primary_spec(artifacts, table, seat, &debts, &focus);
     let pieces = primary.map_or_else(
-        || BriefPiece::ALL.to_vec(),
+        || BriefPiece::DEFAULT.to_vec(),
         |(spec, proto)| spec.effective_brief(proto, seat.role()).to_vec(),
     );
     let has = |p: BriefPiece| pieces.contains(&p);
@@ -605,6 +605,7 @@ fn build_parent_orders(
     focus: &[CaseId],
 ) -> Vec<BriefParentOrder> {
     let mut out = Vec::new();
+    let mut seen: BTreeSet<&CaseId> = BTreeSet::new();
     for cid in focus {
         let Some(rec) = table.cases.get(cid) else {
             continue;
@@ -618,6 +619,9 @@ fn build_parent_orders(
         let Some(parent_data) = view.case_data().get(pid) else {
             continue;
         };
+        if !seen.insert(pid) {
+            continue;
+        }
         out.push(BriefParentOrder {
             case_id: cid.clone(),
             parent_id: pid.clone(),

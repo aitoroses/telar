@@ -615,4 +615,28 @@ mod tests {
         let blind = case_entry(&show(&home, Some("s-000002")), "c-000002");
         assert_eq!(blind["awaits"], json!([hidden_a, unknown]));
     }
+
+    #[test]
+    fn default_brief_omits_duplicate_pieces_while_cases_and_messages_stay_intact() {
+        let home = Home::fixture("show-default-brief");
+        trail(&home, "base");
+        let view = show(&home, Some(READER_1));
+        assert_eq!(
+            view["brief"]["pieces"],
+            json!(["you", "owes", "guide", "file"])
+        );
+        assert!(view["brief"].get("you").is_some());
+        assert!(view["brief"].get("owes").is_some());
+        assert!(view["brief"].get("guide").is_some());
+        assert!(view["brief"].get("file").is_some());
+        assert!(view["brief"].get("parentOrder").is_none());
+        assert!(view["brief"].get("summary").is_none());
+        assert!(view["brief"].get("asked").is_none());
+        assert_eq!(
+            case_entry(&view, OUTCOME)["data"],
+            json!({"head": "abc123"})
+        );
+        assert_eq!(case_entry(&view, READING_1)["parent"], json!(OUTCOME));
+        assert_eq!(view["messages"][0]["message"], json!(BRIEF_1));
+    }
 }
