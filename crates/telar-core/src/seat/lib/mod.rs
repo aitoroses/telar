@@ -369,10 +369,12 @@ pub fn compute_seat_view(
     nodes: &BTreeMap<CaseId, ViewCaseNode<'_>>,
 ) -> SeatView {
     let anchors = nodes.values().filter(|n| binding_admits(seat, n.seating));
+    let children = children_of(nodes);
     let mut visible = BTreeSet::new();
+    let mut sees_all = false;
     for node in anchors {
         match node.policy.kind() {
-            ViewKind::All => visible.extend(nodes.keys().cloned()),
+            ViewKind::All => sees_all = true,
             ViewKind::Blind => {
                 visible.insert(node.seating.id.clone());
                 if let Some(p) = node.parent
@@ -381,8 +383,11 @@ pub fn compute_seat_view(
                     visible.insert(p.clone());
                 }
             }
-            ViewKind::Lineage => collect_lineage(node, nodes, &mut visible),
+            ViewKind::Lineage => collect_lineage(node, (nodes, &children), &mut visible),
         }
+    }
+    if sees_all {
+        visible = nodes.keys().cloned().collect();
     }
     let case_data = visible
         .iter()
@@ -401,14 +406,26 @@ pub fn compute_case_view(
 ) -> BTreeSet<CaseId> {
     let mut visible = BTreeSet::new();
     if let Some(node) = nodes.get(anchor) {
-        collect_lineage(node, nodes, &mut visible);
+        collect_lineage(node, (nodes, &children_of(nodes)), &mut visible);
     }
     visible
 }
 
+type Children<'n> = BTreeMap<&'n CaseId, Vec<&'n CaseId>>;
+
+fn children_of<'n>(nodes: &'n BTreeMap<CaseId, ViewCaseNode<'_>>) -> Children<'n> {
+    let mut children: Children<'n> = BTreeMap::new();
+    for (id, node) in nodes {
+        if let Some(parent) = node.parent {
+            children.entry(parent).or_default().push(id);
+        }
+    }
+    children
+}
+
 fn collect_lineage(
     anchor: &ViewCaseNode<'_>,
-    nodes: &BTreeMap<CaseId, ViewCaseNode<'_>>,
+    (nodes, children): (&BTreeMap<CaseId, ViewCaseNode<'_>>, &Children<'_>),
     visible: &mut BTreeSet<CaseId>,
 ) {
     let mut cur = Some(anchor.seating.id);
@@ -420,9 +437,9 @@ fn collect_lineage(
     }
     let mut queue = VecDeque::from([anchor.seating.id.clone()]);
     while let Some(pid) = queue.pop_front() {
-        for child in nodes.values().filter(|n| n.parent == Some(&pid)) {
-            if visible.insert(child.seating.id.clone()) {
-                queue.push_back(child.seating.id.clone());
+        for &child in children.get(&pid).into_iter().flatten() {
+            if visible.insert(child.clone()) {
+                queue.push_back(child.clone());
             }
         }
     }

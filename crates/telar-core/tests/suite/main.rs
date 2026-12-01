@@ -18,6 +18,7 @@ mod r3_engine_queries;
 mod r3_explore_needs;
 mod read_scope;
 mod replay;
+mod replay_growth;
 mod role_bindings;
 mod rules_adoption;
 mod runtime_schema;

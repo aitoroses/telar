@@ -85,7 +85,11 @@ pub(super) fn ack_deadline<'a>(
 
 fn due_misses(artifacts: &Artifacts, table: &CaseTable, at: TimestampMs) -> Vec<Fact> {
     let mut due = Vec::new();
-    for (case_id, rec) in &table.cases {
+    let open = table
+        .open_acks
+        .iter()
+        .filter_map(|id| Some((id, table.cases.get(id)?)));
+    for (case_id, rec) in open {
         for msg in &rec.messages {
             let action = ack_of(artifacts, &rec.snapshot, msg).and_then(|a| due_action(a, msg, at));
             due.extend(action.map(|action| Fact::AckMissed {
@@ -238,6 +242,7 @@ pub(super) fn apply_ack_missed(
         if plan.exhausted {
             msg.ack_status = AckStatus::Exhausted;
         }
+        table.sync_open_acks(case_id);
         table.pending_effects.push_back(effect);
         return Ok(());
     }
@@ -369,6 +374,7 @@ fn mark_met(table: &mut CaseTable, case_id: &CaseId, message: &FactId) {
     if let Some(msg) = rec.and_then(|rec| rec.messages.iter_mut().find(|m| &m.fact_id == message)) {
         msg.ack_status = AckStatus::Met;
     }
+    table.sync_open_acks(case_id);
 }
 
 pub(super) fn admit_message_ack<'t>(
