@@ -356,7 +356,7 @@ fn collapse_headers(raw: &[(String, String)]) -> BTreeMap<String, String> {
     out
 }
 
-pub(super) fn is_loopback_authority(authority: &str) -> bool {
+fn is_loopback_authority(authority: &str) -> bool {
     if let Some(rest) = authority.strip_prefix("[::1]") {
         return rest.is_empty() || rest.starts_with(':');
     }
@@ -494,7 +494,7 @@ fn net_err(detail: &str) -> Refusal {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::{
         AuthContext, GithubAuthState, JsNetworkReq, NetworkBackend, ParsedTarget, ResolvedAuth,
         check_github_auth_status, resolve_auth_with,
@@ -506,7 +506,7 @@ pub(super) mod tests {
     use telar_core::world::{AllowedOrigin, HttpMethod, NetworkScheme};
     use telar_std::host::PieceId;
 
-    pub(in super::super) fn roster_from_grants(grants_json: &str) -> RosterSpec {
+    fn roster_from_grants(grants_json: &str) -> RosterSpec {
         let raw = format!(
             r#"{{
               "format":"telar.spec/1","name":"demo","governedBy":"ops",

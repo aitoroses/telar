@@ -140,7 +140,7 @@ Written in TypeScript on `defineObserver`, as `commandObserver` in `telar/std` (
 | `INVALID_OBSERVER_PARAMS` | `observe.params` is missing a required field or lookup key. |
 | `INVALID_OBSERVER_RESPONSE` | Endpoint or command returned invalid JSON or malformed `evidence`. |
 | `OBSERVER_COMMAND_FAILED` | Command observer exited non-zero. |
-| `GITHUB_API_ERROR` / `NETWORK_ERROR` / `PROCESS_EFFECT_FAILED` | Transport or upstream error. |
+| `GITHUB_API_ERROR` / `NETWORK_ERROR` | Transport or upstream error. |
 
 ## Evidence and readings vocabulary
 

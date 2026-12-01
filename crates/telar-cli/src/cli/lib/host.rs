@@ -1,3 +1,4 @@
+use super::actions::execute_pending_actions;
 use super::config::{HostConfig, SeatingMode, parse_host_config_from_value};
 use super::configuration::admit_config_for_host;
 use super::draft::{
@@ -8,7 +9,6 @@ use super::home::{
     CHECK_ERRORS, CliEnv, ErrorRecord, InstallationHome, SEAT_KEY_ERRORS, check_error_key,
     seat_key_error_key,
 };
-use super::host_actions::execute_pending_actions;
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
     ActiveSeatInfo, build_seat_work, end_ended_seats, observe_check_command, run_seat_nudge_pass,

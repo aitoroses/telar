@@ -1,10 +1,4 @@
-import {
-  ActionError,
-  declareAction,
-  defineAction,
-  type Action,
-  type RunnableAction,
-} from "../pieces.js";
+import { ActionError, defineAction, type RunnableAction } from "../pieces.js";
 import type { WorldPowers, WorldProcessResult } from "../powers.js";
 import {
   contract,
@@ -35,55 +29,8 @@ type GitGrepCountIn = {
   readonly paths: Opt<readonly string[]>;
 };
 type GitGrepCountRow = { readonly file: string; readonly count: number };
-type NetworkIn = {
-  readonly scheme: Opt<"http" | "https">;
-  readonly authority: Str;
-  readonly method: Opt<"GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE">;
-  readonly path: Str;
-  readonly body: Opt<string>;
-  readonly secretRef: Opt<string>;
-};
-type NetworkOut = { readonly status: Int; readonly body: Str };
-type ReadingPin = { readonly branch: string; readonly head: string };
-type GitPushIn = {
-  readonly repoDir: Str;
-  readonly repo: Str;
-  readonly branch: Str;
-  readonly remote: Opt<string>;
-  readonly refspec: Opt<string>;
-  readonly force: Opt<boolean>;
-  readonly openReadingHeads: Opt<readonly ReadingPin[]>;
-};
-type GitPushOut = {
-  readonly repo: Str;
-  readonly remote: Str;
-  readonly branch: Str;
-  readonly localHead: Str;
-  readonly stdout: Str;
-  readonly stderr: Str;
-};
-type GithubApiIn = {
-  readonly apiScheme: Opt<"http" | "https">;
-  readonly apiAuthority: Opt<string>;
-};
-type GithubChecksIn = GithubApiIn & { readonly repo: Str; readonly head: Str };
-type GithubCheckRow = { readonly name: string; readonly state: "green" | "pending" | "failed" };
-type GithubMergeIn = GithubApiIn & {
-  readonly repo: Str;
-  readonly pr: Int;
-  readonly head: Str;
-  readonly method: Opt<"merge" | "squash" | "rebase">;
-  readonly requiredChecks: Opt<readonly string[]>;
-  readonly requiredReadings: Opt<number>;
-  readonly readingHeads: Opt<readonly string[]>;
-};
-type GithubMergeOut = {
-  readonly merged: TypeDef<boolean>;
-  readonly sha: Str;
-  readonly message: Str;
-};
 
-/** The std actions. `process`, `gitFetch` and `gitGrepCount` run in the installation; list them in `defineInstallation({ actions })`. The rest run in the host. */
+/** The std actions. List any that a step calls in `defineInstallation({ actions })`. */
 export interface StdActions {
   readonly process: RunnableAction<
     "telar.std/action/process/1",
@@ -100,31 +47,10 @@ export interface StdActions {
     In<GitGrepCountIn>,
     Contract<string, TypeDef<readonly GitGrepCountRow[]>, readonly GitGrepCountRow[]>
   >;
-  readonly network: Action<
-    "telar.std/action/network/1",
-    In<NetworkIn>,
-    StructContract<string, NetworkOut>
-  >;
-  readonly gitPush: Action<
-    "telar.std/action/git-push/1",
-    In<GitPushIn>,
-    StructContract<string, GitPushOut>
-  >;
-  readonly githubChecks: Action<
-    "telar.std/action/github-checks/1",
-    In<GithubChecksIn>,
-    Contract<string, TypeDef<readonly GithubCheckRow[]>, readonly GithubCheckRow[]>
-  >;
-  readonly githubMerge: Action<
-    "telar.std/action/github-merge/1",
-    In<GithubMergeIn>,
-    StructContract<string, GithubMergeOut>
-  >;
 }
 
 const nonEmpty = (): Str => t.string({ nonEmpty: true });
 const strings = (): Opt<readonly string[]> => t.optional(t.array(t.string()));
-const scheme = (): Opt<"http" | "https"> => t.optional(t.enum(["http", "https"]));
 
 function cleanRef(value: string, label: string): string {
   if (value === "" || value.startsWith("-") || value.startsWith("+") || !/^[!-~]+$/.test(value)) {
@@ -216,79 +142,8 @@ const gitGrepCount = defineAction({
   },
 });
 
-const network = declareAction({
-  id: "telar.std/action/network/1",
-  input: contract("std-network-in", {
-    scheme: scheme(),
-    authority: nonEmpty(),
-    method: t.optional(t.enum(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"])),
-    path: nonEmpty(),
-    body: t.optional(t.string()),
-    secretRef: t.optional(t.string({ nonEmpty: true })),
-  }),
-  output: contract("std-network-out", { status: t.int(), body: t.string() }),
-});
-
-const gitPush = declareAction({
-  id: "telar.std/action/git-push/1",
-  input: contract("std-git-push-in", {
-    repoDir: nonEmpty(),
-    repo: nonEmpty(),
-    branch: nonEmpty(),
-    remote: t.optional(t.string({ nonEmpty: true })),
-    refspec: t.optional(t.string({ nonEmpty: true })),
-    force: t.optional(t.boolean()),
-    openReadingHeads: t.optional(t.array(t.struct({ branch: nonEmpty(), head: nonEmpty() }))),
-  }),
-  output: contract("std-git-push-out", {
-    repo: t.string(),
-    remote: t.string(),
-    branch: t.string(),
-    localHead: t.string(),
-    stdout: t.string(),
-    stderr: t.string(),
-  }),
-});
-
-const githubApi = {
-  apiScheme: scheme(),
-  apiAuthority: t.optional(t.string({ nonEmpty: true })),
-};
-
-const githubChecks = declareAction({
-  id: "telar.std/action/github-checks/1",
-  input: contract("std-github-checks-in", { ...githubApi, repo: nonEmpty(), head: nonEmpty() }),
-  output: contract(
-    "std-github-checks-out",
-    t.array(t.struct({ name: t.string(), state: t.enum(["green", "pending", "failed"]) })),
-  ),
-});
-
-const githubMerge = declareAction({
-  id: "telar.std/action/github-merge/1",
-  input: contract("std-github-merge-in", {
-    ...githubApi,
-    repo: nonEmpty(),
-    pr: t.int({ min: 1 }),
-    head: nonEmpty(),
-    method: t.optional(t.enum(["merge", "squash", "rebase"])),
-    requiredChecks: t.optional(t.array(nonEmpty())),
-    requiredReadings: t.optional(t.int({ min: 0 })),
-    readingHeads: t.optional(t.array(nonEmpty())),
-  }),
-  output: contract("std-github-merge-out", {
-    merged: t.boolean(),
-    sha: t.string(),
-    message: t.string(),
-  }),
-});
-
 export const stdActions: StdActions = Object.freeze({
   process: runProcess,
   gitFetch,
   gitGrepCount,
-  network,
-  gitPush,
-  githubChecks,
-  githubMerge,
 });

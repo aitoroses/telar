@@ -240,7 +240,7 @@ mod tests {
         assert!(!gets(&checks, NetworkScheme::Https, "github.com"));
         assert!(!gets(&checks, NetworkScheme::Http, "127.0.0.1:8080"));
         for other in [
-            "telar.std/action/network/1",
+            "telar.std/action/process/1",
             "telar.std/observe/http-status/1",
             "acme/observe/github-checks/1",
         ] {

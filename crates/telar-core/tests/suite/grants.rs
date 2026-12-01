@@ -172,7 +172,7 @@ mod tests {
     }
 
     fn open_action_engine() -> (Engine<MemoryTrailStore, ManualClock>, CaseId) {
-        let raw = r#"{"format":"telar.spec/1","name":"act","governedBy":"ops","schemas":{"d":{"kind":"struct","fields":{"branch":{"schema":{"kind":"string","nonEmpty":true}}}},"in":{"kind":"struct","fields":{"branch":{"schema":{"kind":"string","nonEmpty":true}}}},"out":{"kind":"struct","fields":{"ok":{"schema":{"kind":"boolean"}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{},"actions":{"telar.std/action/git-push/1":{"input":"in","output":"out"}},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"push","from":"open","to":"done","needs":[],"then":[{"kind":"call-action","action":"telar.std/action/git-push/1","args":{"branch":{"$field":"branch"}}}]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+        let raw = r#"{"format":"telar.spec/1","name":"act","governedBy":"ops","schemas":{"d":{"kind":"struct","fields":{"branch":{"schema":{"kind":"string","nonEmpty":true}}}},"in":{"kind":"struct","fields":{"branch":{"schema":{"kind":"string","nonEmpty":true}}}},"out":{"kind":"struct","fields":{"ok":{"schema":{"kind":"boolean"}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{},"actions":{"acme/action/push/1":{"input":"in","output":"out"}},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"push","from":"open","to":"done","needs":[],"then":[{"kind":"call-action","action":"acme/action/push/1","args":{"branch":{"$field":"branch"}}}]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
         let spec = StoredInstallationSpec::from_json_str(raw)
             .unwrap()
             .admit()
@@ -201,7 +201,7 @@ mod tests {
         );
         let pending = engine.pending_actions();
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].action().as_str(), "telar.std/action/git-push/1");
+        assert_eq!(pending[0].action().as_str(), "acme/action/push/1");
         let req_id = pending[0].request().clone();
         let out = ExactJson::Object(BTreeMap::from([("ok".into(), ExactJson::Bool(true))]));
         let ev = Evidence {

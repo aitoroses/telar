@@ -1,3 +1,4 @@
+mod actions;
 mod adopt;
 mod build;
 mod config;
@@ -5,11 +6,9 @@ mod config_imports;
 mod configuration;
 mod context;
 mod draft;
-mod effect_adapters;
 mod explore;
 mod home;
 mod host;
-mod host_actions;
 mod host_openings;
 mod host_runner;
 mod installation;
