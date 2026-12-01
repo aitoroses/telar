@@ -75,7 +75,7 @@ mod tests {
     fn replay_grows_linearly_with_cases() {
         let (small, large) = (trail(SMALL), trail(LARGE));
         let (mut fast_small, mut fast_large) = (Duration::MAX, Duration::MAX);
-        for _ in 0..5 {
+        for _ in 0..9 {
             fast_small = fast_small.min(replay_time(&small, SMALL));
             fast_large = fast_large.min(replay_time(&large, LARGE));
         }
