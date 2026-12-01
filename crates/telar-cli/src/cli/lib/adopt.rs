@@ -8,12 +8,15 @@ use super::js_transport::JsTransport;
 use super::plugins::InstallationSource;
 use super::refusal::{cli_refusal, render_refusal};
 use super::seam_ids::admit_seam_ids;
+use super::seat_identity::{is_manual_holder, parse_seat_for_context};
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
 use telar_core::case::{AdoptionPlan, Refusal};
-use telar_core::protocol::{ExactJson, InstallationSpec, RosterHash, StoredInstallationSpec};
+use telar_core::protocol::{
+    CasesSpec, ExactJson, InstallationSpec, RoleName, RosterHash, StoredInstallationSpec,
+};
 use telar_core::seat::SeatId;
 use telar_core::trail::Entry;
 use telar_core::world::SendGate;
@@ -23,21 +26,22 @@ use telar_std::host::SeatAddress;
 
 type OptionalSendGate = Option<Box<dyn SendGate>>;
 
-pub(super) fn parse_adopt_args(rest: &[String]) -> Result<(), String> {
-    if rest.is_empty() {
-        Ok(())
-    } else {
-        Err(String::from("usage: telar adopt"))
+pub(super) fn parse_adopt_args(rest: &[String]) -> Result<Option<String>, String> {
+    match rest {
+        [] => Ok(None),
+        [flag, seat] if flag == "--seat" => Ok(Some(seat.clone())),
+        _ => Err(String::from("usage: telar adopt [--seat <seat>]")),
     }
 }
 
 pub(super) fn cmd_adopt<O: Write, E: Write>(
     context: &Context,
     dir: &Path,
+    explicit_seat: Option<&str>,
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    match run_adopt((context, dir), cli_env, streams.err) {
+    match run_adopt((context, dir), explicit_seat, cli_env, streams.err) {
         Ok(rendered) => {
             writeln!(streams.out, "{rendered}")?;
             Ok(ExitCode::SUCCESS)
@@ -51,9 +55,21 @@ pub(super) fn cmd_adopt<O: Write, E: Write>(
 
 fn run_adopt(
     (context, dir): (&Context, &Path),
+    explicit_seat: Option<&str>,
     cli_env: &CliEnv,
     err: &mut impl Write,
 ) -> Result<String, Refusal> {
+    let explicit = explicit_seat
+        .map(|raw| {
+            parse_seat_for_context(raw, context).map_err(|msg| {
+                cli_refusal(
+                    "INVALID_SEAT",
+                    msg,
+                    "Pass --seat <seat> or --seat <instance>/<seat>.",
+                )
+            })
+        })
+        .transpose()?;
     let evaluated = evaluate_locked_config_in(dir)?;
     let name = config_name(&evaluated.value)?;
     let spec = load_candidate_spec(dir, &evaluated.value)?;
@@ -78,7 +94,8 @@ fn run_adopt(
         .map_err(|msg| cli_refusal("TRAIL_ERROR", msg, "check installation home path"))?;
     let mut opened = open_trail_from(&trail, TrailMode::ReadWrite, InstallationSource::Dir(dir))
         .map_err(|msg| cli_refusal("TRAIL_ERROR", msg, "check trail.sqlite and telar.lock"))?;
-    let result = adopt_on_trail(&mut opened, spec, context.seat());
+    let named = explicit.as_ref().or_else(|| context.seat());
+    let result = adopt_on_trail(&mut opened, spec, named);
     drop(close_plugins(&opened.plugins, err));
     result
 }
@@ -126,34 +143,70 @@ fn build_adopt_gate(
     }
 }
 
+fn governing_roles_label(cases: &CasesSpec) -> String {
+    let class = cases.governed_by();
+    let Some(decl) = cases.classes().get(class) else {
+        return class.as_str().to_owned();
+    };
+    let roles: Vec<&str> = decl.authorized_roles.iter().map(RoleName::as_str).collect();
+    if roles.is_empty() {
+        class.as_str().to_owned()
+    } else {
+        roles.join(", ")
+    }
+}
+
 fn resolve_governing_seat(
     opened: &OpenedTrail,
     spec: &InstallationSpec,
     named: Option<&SeatAddress>,
 ) -> Result<SeatId, Refusal> {
     if let Some(address) = named {
-        return SeatId::new(&address.seat)
-            .map_err(|e| cli_refusal("INVALID_SEAT", e.to_string(), "set a valid seat id"));
-    }
-    let mut eligible = opened.engine.adopting_seats(spec);
-    match eligible.len() {
-        1 => eligible.pop().ok_or_else(|| {
+        return SeatId::new(&address.seat).map_err(|e| {
             cli_refusal(
-                "ADOPTION_REFUSED",
-                String::from("no active governing-class seat found on the trail"),
-                "bind a governing-class seat or set TELAR_SEAT=<name>/<seat>",
+                "INVALID_SEAT",
+                e.to_string(),
+                "pass --seat <seat> or set TELAR_SEAT=<instance>/<seat>",
             )
-        }),
-        0 => Err(cli_refusal(
-            "ADOPTION_REFUSED",
-            String::from("no active governing-class seat found on the trail"),
-            "bind a governing-class seat or set TELAR_SEAT=<name>/<seat>",
-        )),
-        _ => Err(cli_refusal(
-            "ADOPTION_REFUSED",
-            String::from("multiple active governing-class seats exist on the trail"),
-            "set TELAR_SEAT=<name>/<seat> to choose the adopting seat",
-        )),
+        });
+    }
+    let eligible = opened.engine.adopting_seats(spec);
+    let manual: Vec<SeatId> = eligible
+        .iter()
+        .filter(|sid| {
+            opened
+                .engine
+                .seats()
+                .get(*sid)
+                .is_some_and(|seat| is_manual_holder(seat.holder()))
+        })
+        .cloned()
+        .collect();
+    let candidates = if manual.is_empty() { eligible } else { manual };
+    match candidates.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => {
+            let class = opened.engine.cases_spec().governed_by();
+            let roles = governing_roles_label(opened.engine.cases_spec());
+            Err(cli_refusal(
+                "ADOPTION_REFUSED",
+                format!("no active governing-class seat (class {class}) found on the trail"),
+                format!(
+                    "run telar host --once on the currently adopted version so the host binds an active governing seat ({roles}, bound by \"all\"), then run telar adopt"
+                ),
+            ))
+        }
+        many => {
+            let ids: Vec<&str> = many.iter().map(SeatId::as_str).collect();
+            Err(cli_refusal(
+                "ADOPTION_REFUSED",
+                format!(
+                    "multiple active governing-class seats exist on the trail: {}",
+                    ids.join(", ")
+                ),
+                "pass --seat <seat> or set TELAR_SEAT=<instance>/<seat> to choose the adopting seat",
+            ))
+        }
     }
 }
 

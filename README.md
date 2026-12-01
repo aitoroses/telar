@@ -122,7 +122,14 @@ Edit `telar.config.ts` to name your installation:
 ```ts
 import { demo as installation } from "./installation.ts";
 
-export default installation.config({ name: "my-team" });
+export default installation.config({
+  name: "my-team",
+  seating: {
+    roles: {
+      reviewer: { manual: true },
+    },
+  },
+});
 ```
 
 ### 4. Check the configuration

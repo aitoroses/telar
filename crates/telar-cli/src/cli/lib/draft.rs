@@ -1,9 +1,8 @@
-use super::context::Context;
 use super::home::{CliEnv, InstallationHome};
 use super::plugins::{InstallationSource, load_plugins_from};
 use super::refusal::{cli_refusal, render_refusal};
-use super::seat_identity::with_identity_seat;
-use super::{Streams, default_evaluators, default_validators, grant_for_path};
+use super::seat_identity::{resolve_manual_seat_for_answer, resolve_seat_context};
+use super::{Streams, default_evaluators, default_validators, grant_for_path, req_flag_val};
 use core::slice;
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
@@ -24,7 +23,6 @@ use telar_powers::files::GrantedSqlite;
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginHost, StdioSendGate};
 use telar_scenario::runner::RunEvaluators;
-use telar_std::host::SeatAddress;
 use telar_store::sqlite::SqliteTrailStore;
 
 #[derive(Clone, Copy)]
@@ -109,6 +107,29 @@ pub(super) fn send_gate_for_spec(
         .map_err(|err| format!("PLUGIN_REQUIRED: {err}"))
 }
 
+pub(super) fn open_home_trail(
+    home: &InstallationHome,
+    mode: TrailMode,
+) -> Result<OpenedTrail, String> {
+    if !home.has_trail() {
+        return Err(render_refusal(&cli_refusal(
+            "NO_SEAT",
+            format!(
+                "installation {} has no trail at {}",
+                home.name,
+                home.trail_path().display()
+            ),
+            "Run `telar host --once` in the configuration's directory, or set TELAR_SEAT=<instance>/<seat>.",
+        )));
+    }
+    let trail = home.trail_path_str()?;
+    let config_dir = home.read_config_dir()?;
+    let source = config_dir
+        .as_deref()
+        .map_or(InstallationSource::None, InstallationSource::Dir);
+    open_trail_from(&trail, mode, source)
+}
+
 pub(super) fn open_seat_trail(
     home: &InstallationHome,
     seat: &str,
@@ -159,6 +180,14 @@ pub(super) fn open_trail_with(
     }
     let store =
         SqliteTrailStore::open_existing_granted(db).map_err(|err| format!("TRAIL_ERROR: {err}"))?;
+    let stored_specs = store
+        .read_spec_artifacts()
+        .map_err(|err| format!("TRAIL_ERROR: {err}"))?;
+    let fallback = if stored_specs.is_empty() {
+        live.map_or_default(|spec| slice::from_ref(spec.cases()))
+    } else {
+        &[]
+    };
     let last_at_ms = store
         .read_all()
         .map_err(|err| format!("TRAIL_ERROR: {err}"))?
@@ -170,7 +199,7 @@ pub(super) fn open_trail_with(
         store,
         clock,
         default_validators(),
-        live.map_or_default(|spec| slice::from_ref(spec.cases())),
+        fallback,
         (Box::new(evaluators), |hook: Option<&NamespacedName>| {
             build_send_gate(hook, &plugins)
         }),
@@ -307,15 +336,18 @@ pub(super) enum SeatAnswerMode {
 pub(super) struct SeatAnswerArgs {
     pub target: String,
     pub payload_file: Option<String>,
+    pub seat: Option<String>,
     pub mode: SeatAnswerMode,
 }
 
 pub(super) fn parse_answer_args(rest: &[String]) -> Result<SeatAnswerArgs, String> {
-    const USAGE: &str = "usage: telar answer <case-or-message> [file] [--dry-run]";
-    let (mut target, mut payload_file, mut dry_run) = (None, None, false);
-    for arg in rest {
+    const USAGE: &str = "usage: telar answer <case-or-message> [file] [--dry-run] [--seat <seat>]";
+    let (mut target, mut payload_file, mut seat, mut dry_run) = (None, None, None, false);
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--dry-run" => dry_run = true,
+            "--seat" => seat = Some(req_flag_val(&mut iter, "--seat")?.to_owned()),
             other if other != "-" && other.starts_with('-') => {
                 return Err(format!("unknown flag {other}"));
             }
@@ -335,6 +367,7 @@ pub(super) fn parse_answer_args(rest: &[String]) -> Result<SeatAnswerArgs, Strin
     Ok(SeatAnswerArgs {
         target,
         payload_file,
+        seat,
         mode,
     })
 }
@@ -344,23 +377,43 @@ pub(super) fn cmd_answer<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let (addr, home) = match seat_home(cli_env) {
-        Ok(found) => found,
+    let context = match resolve_seat_context(args.seat.as_deref(), cli_env) {
+        Ok(ctx) => ctx,
+        Err(msg) => return fail_err(streams.err, &msg),
+    };
+    let home = match context.home(cli_env).map_err(|r| render_refusal(&r)) {
+        Ok(home) => home,
         Err(msg) => return fail_err(streams.err, &msg),
     };
     let mode = match args.mode {
         SeatAnswerMode::Submit => TrailMode::ReadWrite,
         SeatAnswerMode::PrintDraft | SeatAnswerMode::DryRun => TrailMode::ReadOnly,
     };
-    let mut opened = match open_seat_trail(&home, &addr.seat, mode) {
+    let opened = context.seat().map_or_else(
+        || open_home_trail(&home, mode),
+        |addr| open_seat_trail(&home, &addr.seat, mode),
+    );
+    let mut opened = match opened {
         Ok(o) => o,
         Err(msg) => return fail_err(streams.err, &msg),
     };
-    let result = execute_seat_answer(args, &addr.seat, &mut opened);
+    let seat_id = match context.seat() {
+        Some(addr) => SeatId::new(&addr.seat).map_err(|e| format!("INVALID_SEAT: {e}")),
+        None => resolve_manual_seat_for_answer(&opened.engine, &home.name, &args.target),
+    };
+    let result = seat_id.and_then(|seat| execute_seat_answer(args, &seat, &mut opened));
     close_plugins(&opened.plugins, streams.err)?;
-    if matches!(args.mode, SeatAnswerMode::Submit)
-        && let Err(msg) = opened.commit()
-    {
+    finish_seat_answer(args.mode, &opened, result, streams)
+}
+
+fn finish_seat_answer<O: Write, E: Write>(
+    mode: SeatAnswerMode,
+    opened: &OpenedTrail,
+    result: Result<Result<String, ShapeRefusal>, String>,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let should_commit = matches!(mode, SeatAnswerMode::Submit) && matches!(result, Ok(Ok(_)));
+    if should_commit && let Err(msg) = opened.commit() {
         return fail_err(streams.err, &msg);
     }
     match result {
@@ -378,20 +431,6 @@ pub(super) fn cmd_answer<O: Write, E: Write>(
         }
         Err(msg) => fail_err(streams.err, &msg),
     }
-}
-
-fn seat_home(cli_env: &CliEnv) -> Result<(SeatAddress, InstallationHome), String> {
-    let context = Context::resolve(cli_env).map_err(|refusal| render_refusal(&refusal))?;
-    let context = with_identity_seat(context, cli_env)?;
-    let Some(address) = context.seat() else {
-        return Err(String::from(
-            "INVALID_SEAT: TELAR_SEAT is not set and no seat declared this environment's identity",
-        ));
-    };
-    let home = context
-        .home(cli_env)
-        .map_err(|refusal| render_refusal(&refusal))?;
-    Ok((address.clone(), home))
 }
 
 fn resolve_seat_answer_target(
@@ -418,11 +457,10 @@ fn resolve_seat_answer_target(
 
 fn execute_seat_answer(
     args: &SeatAnswerArgs,
-    raw_seat: &str,
+    seat_id: &SeatId,
     opened: &mut OpenedTrail,
 ) -> Result<Result<String, ShapeRefusal>, String> {
-    let seat_id = SeatId::new(raw_seat).map_err(|e| format!("INVALID_SEAT: {e}"))?;
-    let (case_id, debt) = resolve_seat_answer_target(&opened.engine, &seat_id, &args.target)?;
+    let (case_id, debt) = resolve_seat_answer_target(&opened.engine, seat_id, &args.target)?;
     let inst = answer_instructions(
         opened
             .engine
@@ -431,7 +469,7 @@ fn execute_seat_answer(
         &debt,
     );
     let Some(path) = args.payload_file.as_deref() else {
-        return print_seat_draft(&mut opened.engine, (&case_id, &seat_id), &debt, inst).map(Ok);
+        return print_seat_draft(&mut opened.engine, (&case_id, seat_id), &debt, inst).map(Ok);
     };
     let (raw_text, payload) = read_answer_payload(path)?;
     let variant = (inst.tag.as_ref())
@@ -440,11 +478,11 @@ fn execute_seat_answer(
         .map(ToOwned::to_owned);
     gate_draft(
         &mut opened.engine,
-        (&case_id, &seat_id),
+        (&case_id, seat_id),
         (inst.shape, variant),
         raw_text,
     )?;
-    stage_seat_answer(opened, (&case_id, &seat_id), &debt, &payload, args.mode)
+    stage_seat_answer(opened, (&case_id, seat_id), &debt, &payload, args.mode)
 }
 
 fn stage_seat_answer(

@@ -1289,7 +1289,7 @@ export default {{
     }
 
     #[test]
-    fn host_keeps_manual_role_debts_in_unseated_debts() {
+    fn host_binds_manual_role_without_waking_or_ending_it() {
         let world = FakeWorld::new("host-manual-unseated");
         write_installation_module(&world);
         let cfg = r#"import { workSpec } from "./installation.js";
@@ -1310,19 +1310,18 @@ export default {
         let view = world.host_once();
         assert_eq!(view["stuckSeats"], json!([]));
         assert_eq!(world.read_log(), "");
-        let unseated = view["unseatedDebts"].as_array().unwrap();
-        assert_eq!(unseated.len(), 1);
-        assert_eq!(unseated[0]["case"], json!("c-000001"));
-        assert_eq!(unseated[0]["role"], json!("worker"));
-        assert_eq!(unseated[0]["waiting"], json!(true));
-
-        apply_inputs(
-            &world.xdg_data.join("telar/manual/trail.sqlite"),
-            &bind_case("worker", &unseated[0]["case"]),
+        assert_eq!(view["unseatedDebts"], json!([]));
+        assert_eq!(
+            view["seats"],
+            json!([{"seat": "s-000001", "role": "worker"}])
         );
 
-        let after_bind = world.host_once();
-        assert_eq!(after_bind["stuckSeats"], json!([]));
+        let second = world.host_once();
+        assert_eq!(second["stuckSeats"], json!([]));
+        assert_eq!(
+            second["seats"],
+            json!([{"seat": "s-000001", "role": "worker"}])
+        );
         assert_eq!(world.read_log(), "");
     }
 
@@ -1387,12 +1386,15 @@ export default {{
         fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
     }
 
-    fn unseated_cases(view: &Value) -> Vec<Value> {
-        view["unseatedDebts"]
-            .as_array()
+    fn opened_case_ids(world: &FakeWorld) -> Vec<Value> {
+        let trail = world.xdg_data.join("telar/manual/trail.sqlite");
+        let conn = rusqlite::Connection::open(trail).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT case_id FROM facts WHERE kind = 'case-opened' ORDER BY seq")
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(0))
             .unwrap()
-            .iter()
-            .map(|debt| debt["case"].clone())
+            .map(|id| json!(id.unwrap()))
             .collect()
     }
 
@@ -1403,17 +1405,21 @@ export default {{
         let first = r#"{ kind: "open", protocol: "work", data: { title: "First" } }"#;
         write_manual_config(&world, first);
 
-        assert_eq!(unseated_cases(&world.host_once()), vec![json!("c-000001")]);
-        assert_eq!(unseated_cases(&world.host_once()), vec![json!("c-000001")]);
+        drop(world.host_once());
+        assert_eq!(opened_case_ids(&world), vec![json!("c-000001")]);
+        drop(world.host_once());
+        assert_eq!(opened_case_ids(&world), vec![json!("c-000001")]);
 
         let second = r#"{ kind: "open", protocol: "work", data: { title: "Second" } }"#;
         write_manual_config(&world, &format!("{first}, {second}"));
+        drop(world.host_once());
         assert_eq!(
-            unseated_cases(&world.host_once()),
+            opened_case_ids(&world),
             vec![json!("c-000001"), json!("c-000002")]
         );
+        drop(world.host_once());
         assert_eq!(
-            unseated_cases(&world.host_once()),
+            opened_case_ids(&world),
             vec![json!("c-000001"), json!("c-000002")]
         );
     }
@@ -1425,12 +1431,14 @@ export default {{
         let longer =
             r#"{ kind: "open", protocol: "work", data: { title: "Kickoff", note: "first" } }"#;
         write_manual_config(&world, longer);
-        assert_eq!(unseated_cases(&world.host_once()), vec![json!("c-000001")]);
+        drop(world.host_once());
+        assert_eq!(opened_case_ids(&world), vec![json!("c-000001")]);
 
         let shorter = r#"{ kind: "open", protocol: "work", data: { title: "Kickoff" } }"#;
         write_manual_config(&world, &format!("{longer}, {shorter}"));
+        drop(world.host_once());
         assert_eq!(
-            unseated_cases(&world.host_once()),
+            opened_case_ids(&world),
             vec![json!("c-000001"), json!("c-000002")]
         );
     }
@@ -1605,6 +1613,14 @@ export default {{
             .code(0);
     }
 
+    fn has_role_seat(view: &Value, role: &str) -> bool {
+        view["seats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["role"] == role)
+    }
+
     #[test]
     fn host_wakes_seated_mover_on_two_mover_closing_state() {
         let world = FakeWorld::new("host-two-mover-closing");
@@ -1618,8 +1634,7 @@ export default {{
                 .read_log()
                 .contains("telar closewait s-000001 · reader")
         );
-        assert!(!world.read_log().contains("· lead"));
-        assert!(!world.read_log().contains("· user"));
+        assert!(!world.read_log().contains("· lead") && !world.read_log().contains("· user"));
         assert_eq!(v1["unseatedDebts"][0]["role"], json!("lead"));
         assert_eq!(v1["unseatedDebts"][0]["waiting"], json!(false));
 
@@ -1631,15 +1646,13 @@ export default {{
 
         let v2 = world.host_once();
         assert_eq!(v2["stuckSeats"], json!([]));
-        assert!(!world.read_log().contains("· user"));
-        let unseated = v2["unseatedDebts"].as_array().unwrap();
-        assert_eq!(unseated.len(), 1);
-        assert_eq!(unseated[0]["role"], json!("user"));
-        assert_eq!(unseated[0]["waiting"], json!(true));
+        assert_eq!(v2["unseatedDebts"], json!([]));
+        assert!(!world.read_log().contains("· user") && has_role_seat(&v2, "user"));
         let tells = tell_lines(&world);
         assert_eq!(tells.len(), 1);
-        assert!(tells[0].contains("thread=thread-2"));
-        assert!(tells[0].contains("seat=closewait/s-000002"));
+        assert!(
+            tells[0].contains("thread=thread-2") && tells[0].contains("seat=closewait/s-000002")
+        );
 
         answer_seat(
             &world,

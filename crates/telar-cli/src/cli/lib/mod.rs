@@ -111,7 +111,7 @@ enum Command {
 enum ConfigVerb {
     Update,
     Check,
-    Adopt,
+    Adopt(Option<String>),
     Test,
     Explore(ExploreArgs),
     Query(String, Vec<String>),
@@ -174,7 +174,7 @@ fn in_config_dir<O: Write, E: Write>(
     match verb {
         ConfigVerb::Update => cmd_update(&dir, streams),
         ConfigVerb::Check => cmd_check_config(&dir, streams),
-        ConfigVerb::Adopt => cmd_adopt(&context, &dir, cli_env, streams),
+        ConfigVerb::Adopt(seat) => cmd_adopt(&context, &dir, seat.as_deref(), cli_env, streams),
         ConfigVerb::Test => cmd_test(&dir, streams),
         ConfigVerb::Explore(explore_args) => cmd_explore(&dir, &explore_args, streams),
         ConfigVerb::Query(name, query_args) => {
@@ -249,7 +249,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             parse_build_args(args.get(1..).unwrap_or_default()).map(Command::Build)
         }
         (Some("adopt"), _) => parse_adopt_args(args.get(1..).unwrap_or_default())
-            .map(|()| Command::InConfig(ConfigVerb::Adopt)),
+            .map(|seat| Command::InConfig(ConfigVerb::Adopt(seat))),
         (Some(verb @ ("update" | "check" | "test" | "replay")), None) => Ok(bare_verb(verb)),
         (Some(verb @ ("update" | "check" | "test" | "replay")), _) => {
             Err(format!("usage: telar {verb}"))

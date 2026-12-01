@@ -244,7 +244,7 @@ mod tests {
         let output = run_walk(&hyphenated, "readme-walk-hyphen").unwrap();
         assert_eq!(
             fs::read_to_string(output.env.work_dir.join("telar.config.ts")).unwrap(),
-            "import { \"acme-desk\" as installation } from \"./installation.ts\";\n\nexport default installation.config({ name: \"acme-desk\" });\n"
+            "import { \"acme-desk\" as installation } from \"./installation.ts\";\n\nexport default installation.config({\n  name: \"acme-desk\",\n  seating: {\n    roles: {\n      reviewer: { manual: true },\n    },\n  },\n});\n"
         );
         assert!(
             output.runs[1]

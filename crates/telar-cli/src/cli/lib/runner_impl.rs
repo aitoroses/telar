@@ -9,12 +9,15 @@ use super::read_model::Viewed;
 use super::refusal::{cli_refusal, render_refusal};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::path::Path;
 use std::sync::Arc;
 use telar_core::case::{Engine, Refusal};
-use telar_core::protocol::{ExactJson, data_map_to_value, parse_exact_json};
+use telar_core::protocol::{
+    AckDecl, CasesSpec, EffectSpec, ExactJson, InstallationSpec, ProtocolName, StepBound, StepSpec,
+    data_map_to_value, parse_exact_json,
+};
 use telar_core::seat::{Principal, SeatId};
 use telar_core::trail::TrailStore;
 use telar_core::world::{Clock, GrantIssuer, PowerKind};
@@ -110,17 +113,89 @@ fn runner_fix(known: &[String]) -> String {
     )
 }
 
+fn missing_runner_fix(known: &[String]) -> String {
+    let hint = "declare `runners: [claudeCodeRunner]` from `telar/std` with `capabilities: [\"process\"]` and a `process` grant in `roster.grants`";
+    if known.is_empty() {
+        return format!(
+            "seat it with a runner, or set manual: true (no runners are declared; {hint}, then set `seating.runner`)."
+        );
+    }
+    let listed: Vec<String> = known.iter().map(|k| format!("{k:?}")).collect();
+    format!(
+        "seat it with a runner, or set manual: true. Declared runners: {} (or {hint}).",
+        listed.join(", ")
+    )
+}
+
 fn missing_runner_refusal(path: &str, known: &[String]) -> Refusal {
     cli_refusal(
         "UNKNOWN_RUNNER",
         format!("{path}: no runner configured"),
-        runner_fix(known),
+        missing_runner_fix(known),
     )
+}
+
+fn collect_step_owing_roles(
+    cases: &CasesSpec,
+    proto_name: &ProtocolName,
+    step: &StepSpec,
+    roles: &mut BTreeSet<String>,
+) {
+    if let Some(StepBound::Inline(bound)) = &step.bound {
+        roles.insert(bound.on_limit.as_str().to_owned());
+    }
+    for effect in &step.then {
+        if let EffectSpec::EmitMessage {
+            message_kind,
+            to_role,
+            ..
+        } = effect
+            && matches!(
+                cases.effective_ack(proto_name, message_kind),
+                AckDecl::Answer { .. }
+            )
+        {
+            roles.insert(to_role.as_str().to_owned());
+        }
+    }
+}
+
+pub(super) fn owing_roles(cases: &CasesSpec) -> BTreeSet<String> {
+    let mut roles = BTreeSet::new();
+    for (proto_name, proto) in cases.protocols() {
+        for (_, role) in proto.role_answer_shapes.keys() {
+            roles.insert(role.as_str().to_owned());
+        }
+        for bound in proto.bounds.values() {
+            roles.insert(bound.on_limit.as_str().to_owned());
+        }
+        for step in &proto.steps {
+            collect_step_owing_roles(cases, proto_name, step, &mut roles);
+        }
+    }
+    roles
+}
+
+pub(super) fn uncovered_owing_roles(
+    seating: &SeatingConfig,
+    spec: &InstallationSpec,
+) -> Vec<String> {
+    owing_roles(spec.cases())
+        .into_iter()
+        .filter(|role| {
+            let manual = seating
+                .roles
+                .get(role)
+                .is_some_and(|rc| rc.mode == SeatingMode::Manual);
+            !manual && seating.effective_runner(role).is_none()
+        })
+        .collect()
 }
 
 pub(super) fn validate_seating_with_installation(
     transport: &mut JsTransport,
     config: &Value,
+    spec: &InstallationSpec,
 ) -> Result<(), Refusal> {
     let exact = parse_exact_json(&config.to_string())
         .map_err(|e| invalid_seating(e.to_string(), "Fix seating in telar.config.ts."))?;
@@ -143,7 +218,7 @@ pub(super) fn validate_seating_with_installation(
     } else if !seating.options.is_empty() {
         return Err(missing_runner_refusal("seating.runner", &declared.ids));
     }
-    check_role_seating(transport, &seating, &declared)
+    check_role_seating(transport, &seating, spec, &declared)
 }
 
 fn inspect_runners(transport: &mut JsTransport) -> Result<DeclaredRunners, Refusal> {
@@ -183,8 +258,10 @@ fn query_runner_ids(transport: &mut JsTransport) -> Vec<String> {
 fn check_role_seating(
     transport: &mut JsTransport,
     seating: &SeatingConfig,
+    spec: &InstallationSpec,
     declared: &DeclaredRunners,
 ) -> Result<(), Refusal> {
+    let mut uncovered = BTreeSet::new();
     for (role, rc) in &seating.roles {
         if let Some(runner) = rc.runner.as_deref() {
             check_runner_id(&format!("seating.roles.{role}.runner"), runner, declared)?;
@@ -193,10 +270,8 @@ fn check_role_seating(
             continue;
         }
         let Some(runner) = seating.effective_runner(role) else {
-            return Err(missing_runner_refusal(
-                &format!("seating.roles.{role}.runner"),
-                &declared.ids,
-            ));
+            uncovered.insert(format!("seating.roles.{role}.runner"));
+            continue;
         };
         let prefix = if rc.options.is_empty() {
             String::from("seating.options")
@@ -211,7 +286,14 @@ fn check_role_seating(
             declared,
         )?;
     }
-    Ok(())
+    for role in uncovered_owing_roles(seating, spec) {
+        uncovered.insert(format!("seating.roles.{role}.runner"));
+    }
+    if uncovered.is_empty() {
+        return Ok(());
+    }
+    let paths = uncovered.into_iter().collect::<Vec<_>>().join(", ");
+    Err(missing_runner_refusal(&paths, &declared.ids))
 }
 
 fn check_runner_id(path: &str, id: &str, declared: &DeclaredRunners) -> Result<(), Refusal> {

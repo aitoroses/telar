@@ -3,8 +3,79 @@ use super::draft::{TrailMode, open_trail_from};
 use super::home::{CliEnv, InstallationHome, read_env};
 use super::plugins::InstallationSource;
 use super::refusal::{cli_refusal, render_refusal};
-use telar_core::seat::SeatId;
+use telar_core::case::{DebtSubject, Engine, SeatMessage};
+use telar_core::protocol::{CaseId, FactId, NonEmptyString};
+use telar_core::seat::{SeatHolder, SeatId, SeatRecord};
+use telar_core::world::ManualClock;
 use telar_std::host::SeatAddress;
+use telar_store::sqlite::SqliteTrailStore;
+
+type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
+
+pub(super) fn is_manual_holder(holder: &SeatHolder) -> bool {
+    NonEmptyString::new("runner")
+        .ok()
+        .and_then(|key| holder.get(&key))
+        .is_some_and(|val| val.as_str() == "manual")
+}
+
+pub(super) fn manual_holder() -> SeatHolder {
+    let mut holder = SeatHolder::new();
+    if let (Ok(k), Ok(v)) = (NonEmptyString::new("runner"), NonEmptyString::new("manual")) {
+        holder.insert(k, v);
+    }
+    holder
+}
+
+pub(super) fn resolve_seat_context(
+    explicit_seat: Option<&str>,
+    cli_env: &CliEnv,
+) -> Result<Context, String> {
+    if let Some(raw) = explicit_seat {
+        return explicit_seat_context(raw, cli_env);
+    }
+    let context = Context::resolve(cli_env).map_err(|r| render_refusal(&r))?;
+    with_identity_seat(context, cli_env)
+}
+
+pub(super) fn parse_seat_for_context(raw: &str, context: &Context) -> Result<SeatAddress, String> {
+    if raw.contains('/') {
+        return SeatAddress::parse_env(raw).map_err(|err| {
+            render_refusal(&cli_refusal(
+                "INVALID_SEAT",
+                err.to_string(),
+                "Pass --seat <seat> or --seat <instance>/<seat>.",
+            ))
+        });
+    }
+    let seat_id = SeatId::new(raw).map_err(|e| {
+        render_refusal(&cli_refusal(
+            "INVALID_SEAT",
+            e.to_string(),
+            "Pass --seat <seat> or --seat <instance>/<seat>.",
+        ))
+    })?;
+    let installation = context.instance().map_err(|r| render_refusal(&r))?;
+    Ok(SeatAddress {
+        installation,
+        seat: seat_id.as_str().to_owned(),
+    })
+}
+
+fn explicit_seat_context(raw: &str, cli_env: &CliEnv) -> Result<Context, String> {
+    if raw.contains('/') {
+        let addr = SeatAddress::parse_env(raw).map_err(|err| {
+            render_refusal(&cli_refusal(
+                "INVALID_SEAT",
+                err.to_string(),
+                "Pass --seat <seat> or --seat <instance>/<seat>.",
+            ))
+        })?;
+        return Ok(Context::Seat(addr));
+    }
+    let context = Context::resolve(cli_env).map_err(|r| render_refusal(&r))?;
+    parse_seat_for_context(raw, &context).map(Context::Seat)
+}
 
 pub(super) fn with_identity_seat(context: Context, cli_env: &CliEnv) -> Result<Context, String> {
     if context.seat().is_some() {
@@ -12,6 +83,130 @@ pub(super) fn with_identity_seat(context: Context, cli_env: &CliEnv) -> Result<C
     }
     let home = context.home(cli_env).map_err(|r| render_refusal(&r))?;
     Ok(interim_seat_by_identity_in_context_instance(&home)?.map_or(context, Context::Seat))
+}
+
+fn active_manual_seats(engine: &TrailEngine) -> Vec<(&SeatId, &SeatRecord)> {
+    engine
+        .seats()
+        .iter()
+        .filter(|(_, rec)| rec.as_active().is_some() && is_manual_holder(rec.holder()))
+        .collect()
+}
+
+fn describe_seats(seats: &[(&SeatId, &SeatRecord)]) -> String {
+    seats
+        .iter()
+        .map(|(id, rec)| format!("{id} ({})", rec.role()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn pick_manual_seat(
+    matches: &[(&SeatId, &SeatRecord)],
+    instance: &str,
+    empty_msg: String,
+    ambiguous_msg: &str,
+    empty_fix: String,
+) -> Result<SeatId, String> {
+    match matches {
+        [(seat, _)] => Ok((*seat).clone()),
+        [] => Err(render_refusal(&cli_refusal(
+            "NO_SEAT", empty_msg, empty_fix,
+        ))),
+        many => Err(render_refusal(&cli_refusal(
+            "AMBIGUOUS_SEAT",
+            format!("{ambiguous_msg}: {}", describe_seats(many)),
+            format!("Pass --seat <seat> or set TELAR_SEAT={instance}/<seat> to pick one of them."),
+        ))),
+    }
+}
+
+pub(super) fn resolve_manual_seat_for_answer(
+    engine: &TrailEngine,
+    instance: &str,
+    raw_target: &str,
+) -> Result<SeatId, String> {
+    let matches: Vec<(&SeatId, &SeatRecord)> = if raw_target.starts_with("f-") {
+        let msg_id = FactId::new(raw_target).map_err(|e| format!("INVALID_MESSAGE: {e}"))?;
+        let subject = DebtSubject::Message(msg_id);
+        active_manual_seats(engine)
+            .into_iter()
+            .filter(|(sid, _)| {
+                engine
+                    .seat_debts(sid)
+                    .iter()
+                    .any(|d| d.subject() == &subject)
+            })
+            .collect()
+    } else {
+        let case_id = CaseId::new(raw_target).map_err(|e| format!("INVALID_CASE: {e}"))?;
+        active_manual_seats(engine)
+            .into_iter()
+            .filter(|(sid, _)| {
+                engine
+                    .seat_debts(sid)
+                    .iter()
+                    .any(|d| d.case_id() == &case_id && d.subject() == &DebtSubject::State)
+            })
+            .collect()
+    };
+    pick_manual_seat(
+        &matches,
+        instance,
+        format!("no active manual seat owes on {raw_target}"),
+        &format!("multiple manual seats owe on {raw_target}"),
+        format!("Pass --seat <seat> or set TELAR_SEAT={instance}/<seat>."),
+    )
+}
+
+pub(super) fn resolve_manual_seat_for_read(
+    engine: &TrailEngine,
+    instance: &str,
+    message: &FactId,
+) -> Result<SeatId, String> {
+    let matches: Vec<(&SeatId, &SeatRecord)> = active_manual_seats(engine)
+        .into_iter()
+        .filter(|(sid, _)| {
+            engine
+                .seat_messages(sid)
+                .iter()
+                .any(|m| &m.message == message)
+        })
+        .collect();
+    pick_manual_seat(
+        &matches,
+        instance,
+        format!("no active manual seat holds message {message}"),
+        &format!("multiple manual seats hold message {message}"),
+        format!(
+            "Pass --seat <seat> or set TELAR_SEAT={instance}/<seat>. For the host view, run telar status."
+        ),
+    )
+}
+
+pub(super) fn resolve_manual_seat_for_show(
+    engine: &TrailEngine,
+    instance: &str,
+) -> Result<SeatId, String> {
+    let all = active_manual_seats(engine);
+    let owing: Vec<(&SeatId, &SeatRecord)> = all
+        .iter()
+        .copied()
+        .filter(|(sid, _)| {
+            !engine.seat_debts(sid).is_empty()
+                || engine.seat_messages(sid).iter().any(SeatMessage::is_unread)
+        })
+        .collect();
+    let candidates = if owing.is_empty() { all } else { owing };
+    pick_manual_seat(
+        &candidates,
+        instance,
+        String::from("no seat resolves from this context"),
+        "multiple manual seats are active",
+        format!(
+            "Pass --seat <seat> or set TELAR_SEAT={instance}/<seat>. For the host view, run telar status."
+        ),
+    )
 }
 
 fn interim_seat_by_identity_in_context_instance(
