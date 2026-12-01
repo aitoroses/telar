@@ -246,16 +246,27 @@ mod tests {
             if let Some((k, v)) = env {
                 cmd.env(k, v);
             }
-            let out = cmd.arg("show").assert().code(0);
-            serde_json::from_slice::<Value>(&out.get_output().stdout).unwrap()
+            cmd.arg("show").assert()
         };
-        let seat = show(Some(("FAKE_THREAD", "thread-1")));
+        let out = show(Some(("FAKE_THREAD", "thread-1"))).code(0);
+        let seat: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
         assert_eq!(
             (&seat["view"], &seat["seat"]["id"]),
             (&json!("seat"), &json!("s-000001"))
         );
-        assert_eq!(show(Some(("FAKE_THREAD", "thread-2")))["view"], "host");
-        assert_eq!(show(None)["view"], "host");
+        for env in [Some(("FAKE_THREAD", "thread-2")), None] {
+            let out = show(env).code(1);
+            let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+            assert!(err.contains("NO_SEAT"), "{env:?}: {err}");
+        }
+        let status = w
+            .telar()
+            .env("FAKE_THREAD", "thread-1")
+            .arg("status")
+            .assert()
+            .code(0);
+        let host: Value = serde_json::from_slice(&status.get_output().stdout).unwrap();
+        assert_eq!(host["view"], "host", "{host}");
         let wins = w
             .telar()
             .env("FAKE_THREAD", "thread-1")
