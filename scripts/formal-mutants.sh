@@ -36,13 +36,19 @@ caught=0
 missed=0
 unexpected=()
 now_caught=()
+stale=()
 for patch in "${patches[@]}"; do
   name="$(basename "$patch" .patch)"
   expect="$(sed -n 's/^expect: //p' "$patch")"
   [ -n "$expect" ] || fail_usage "$patch has no 'expect:' line"
+  if ! git apply --check "$patch" 2>/dev/null; then
+    echo "stale $name: does not apply"
+    stale+=("$name")
+    continue
+  fi
   start=$SECONDS
-  active_patch="$patch"
   git apply "$patch"
+  active_patch="$patch"
   out="$(cargo test --release --locked -p telar-core --test formal -- --include-ignored 2>&1)" && status=0 || status=$?
   git apply -R "$patch"
   active_patch=""
@@ -64,11 +70,14 @@ for patch in "${patches[@]}"; do
   fi
 done
 
-echo "formal-mutants: ${#patches[@]} patches, $caught caught, $missed missed ($((missed - ${#unexpected[@]})) expected)"
+echo "formal-mutants: ${#patches[@]} patches, $caught caught, $missed missed ($((missed - ${#unexpected[@]})) expected), ${#stale[@]} stale"
+for name in ${stale[@]+"${stale[@]}"}; do
+  echo "formal-mutants: $name does not apply; the code it breaks has moved, so write the same bug against the current code" >&2
+done
 for name in ${unexpected[@]+"${unexpected[@]}"}; do
   echo "formal-mutants: $name survived; fix the check that should catch it, or add it to $expected with why it is missed and where the fix is tracked" >&2
 done
 for name in ${now_caught[@]+"${now_caught[@]}"}; do
   echo "formal-mutants: $name is caught now; delete its line from $expected" >&2
 done
-[ "${#unexpected[@]}" -eq 0 ] && [ "${#now_caught[@]}" -eq 0 ]
+[ "${#unexpected[@]}" -eq 0 ] && [ "${#now_caught[@]}" -eq 0 ] && [ "${#stale[@]}" -eq 0 ]
