@@ -20,6 +20,7 @@ mod read_scope;
 mod replay;
 mod replay_growth;
 mod role_bindings;
+mod rules_adoption;
 mod runtime_schema;
 mod seat_keys;
 mod seat_messages;

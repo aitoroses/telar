@@ -326,6 +326,7 @@ fn extract_delivery_parts(fact: &Fact) -> Option<DeliveryParts<'_>> {
         | Fact::ChildEnded { .. }
         | Fact::ExtensionObserved(_)
         | Fact::SpecAdopted { .. }
+        | Fact::RulesAdopted { .. }
         | Fact::ActionRequested { .. }
         | Fact::ActionCompleted { .. }
         | Fact::WorkRecorded { .. } => None,

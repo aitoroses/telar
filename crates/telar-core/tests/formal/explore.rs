@@ -16,12 +16,14 @@ mod tests {
         EngineError, MessageMove, OpenDebt, OpenReceipt, ReceiptKind, RoleAvailability,
         SendMessageRequest, replay_from_store,
     };
+    use telar_core::protocol::RulesHash;
     use telar_core::protocol::{
         BoundKey, CaseId, DataMap, ExactJson, FactId, FieldName, InstallationSpec, MessageKindName,
         NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StoredInstallationSpec,
         ValidatorRegistry, validate_data_map,
     };
     use telar_core::seat::{SeatId, SeatKey, SeatRecord, ViewKind};
+    use telar_core::trail::StoredRulesArtifact;
     use telar_core::trail::{
         BoundResolutionKind, Entry, Fact, MemoryTrailStore, MessageOrigin, MissActionKind,
         StoredEntry, TrailStore,
@@ -75,6 +77,7 @@ mod tests {
         "locked send refused",
         "conjoined variant refused",
         "other-role send keeps waiting",
+        "rules adopted",
     ];
     const CASES_REACHED: &[&str] = &[
         "case waits on an open case",
@@ -143,6 +146,7 @@ mod tests {
         Tick(Edge),
         Send,
         Bind,
+        Rules(Who),
     }
 
     const HOLD: Payload = &[("_tag", "Hold"), ("rationale", "wait")];
@@ -191,6 +195,7 @@ mod tests {
         (Who::Cos, LEFT),
         (Who::Cos, RIGHT),
     ];
+    const BLIND_OPS: [Op; 3] = [Op::Send, Op::Rules(Who::Cos), Op::Rules(Who::Lead)];
     const CASES_ANSWERS: &[(Who, Payload)] = &[
         (Who::Cos, &[("_tag", "Order"), ("project", "alpha")]),
         (Who::Lead, &[("_tag", "Follow"), ("ref", "c-000002")]),
@@ -422,24 +427,49 @@ mod tests {
             if profile == Profile::Cases {
                 cases_spec(&mut spec);
             }
-            let owner = if profile == Profile::Blind {
+            if profile == Profile::Blind {
                 spec["protocols"]["conv"]["roleViews"] = json!({"owner": {"view": "blind"}});
+                spec["rules"] = json!({"tone": "plain"});
+                spec["governedBy"] = json!("stewards");
+                spec["classes"]["stewards"] =
+                    json!({"authorizedRoles": ["cos"], "requires": [], "admitsImpossible": false});
                 moves_spec(&mut spec);
-                json!({"by": "field", "field": "area"})
-            } else {
-                json!({"by": "all"})
-            };
-            let lead = if profile == Profile::Acks {
-                json!({"by": "ancestor", "protocol": "conv"})
-            } else {
-                json!({"by": "field", "field": "project"})
-            };
-            spec["roster"]["bindings"] =
-                json!({"cos": {"by": "all"}, "owner": owner, "lead": lead});
+            }
+            spec["roster"]["bindings"] = roster_bindings(profile);
             let stored = StoredInstallationSpec::from_json_str(&spec.to_string());
             stored.unwrap().admit().unwrap()
         })
         .clone()
+    }
+
+    fn roster_bindings(profile: Profile) -> Value {
+        let owner = if profile == Profile::Blind {
+            json!({"by": "field", "field": "area"})
+        } else {
+            json!({"by": "all"})
+        };
+        let lead = if profile == Profile::Acks {
+            json!({"by": "ancestor", "protocol": "conv"})
+        } else {
+            json!({"by": "field", "field": "project"})
+        };
+        json!({"cos": {"by": "all"}, "owner": owner, "lead": lead})
+    }
+
+    fn terse() -> InstallationSpec {
+        static TERSE: OnceLock<InstallationSpec> = OnceLock::new();
+        TERSE
+            .get_or_init(|| {
+                let plain = admitted(Profile::Blind);
+                let mut spec: Value =
+                    serde_json::from_str(plain.cases().canonical_cases_json()).unwrap();
+                spec["roster"] = json!({"seating": {}, "caps": {}, "grants": {}});
+                spec["roster"]["bindings"] = roster_bindings(Profile::Blind);
+                spec["rules"] = json!({"tone": "terse"});
+                let stored = StoredInstallationSpec::from_json_str(&spec.to_string());
+                stored.unwrap().admit().unwrap()
+            })
+            .clone()
     }
 
     fn start(profile: Profile) -> World {
@@ -520,6 +550,15 @@ mod tests {
                 let bound = w.eng.bind_seat(role("owner"), SeatKey::All);
                 bound.map(|seat| seat.entries)
             }
+            Op::Rules(who) => {
+                let other = [admitted(Profile::Blind), terse()].into_iter();
+                let next = other
+                    .into_iter()
+                    .find(|s| s.rules() != w.eng.rules())
+                    .unwrap();
+                let seat = w.seat(who).clone();
+                w.eng.adopt_spec(next, &seat, None)
+            }
         }
     }
 
@@ -574,7 +613,7 @@ mod tests {
                 ],
             ),
             Profile::Acks => (ACK_ANSWERS, 1, ack_ops(w)),
-            Profile::Blind => (BLIND_ANSWERS, 1, vec![Op::Send]),
+            Profile::Blind => (BLIND_ANSWERS, 1, BLIND_OPS.to_vec()),
             Profile::Cases => (CASES_ANSWERS, cases, Vec::new()),
         };
         for i in 0..cases {
@@ -638,6 +677,7 @@ mod tests {
             Op::Tick(edge) => format!("the clock ticks {edge:?} the next deadline"),
             Op::Send => format!("cos sends ask-brief to owner on {}", w.case(0)),
             Op::Bind => String::from("a second owner seat binds"),
+            Op::Rules(who) => format!("{who:?} adopts the other rules"),
         }
     }
 
@@ -722,6 +762,7 @@ mod tests {
             held(&trail),
             msgs,
             w.now.get().min(LATE.saturating_add(1)),
+            eng.rules().hash(),
         );
         format!("{state:?}").hash(&mut h);
         h.finish()
@@ -1367,9 +1408,58 @@ mod tests {
     ) -> bool {
         let mut entries = after.to_vec();
         edit(&mut entries[at]);
+        replay_from_store(&forged_store(w, entries), w.eng.validators()).is_ok()
+    }
+
+    fn forged_store(w: &World, entries: Vec<StoredEntry>) -> MemoryTrailStore {
         let artifacts = w.eng.store().read_spec_artifacts().unwrap();
-        let store = MemoryTrailStore::from_parts(artifacts, entries);
-        replay_from_store(&store, w.eng.validators()).is_ok()
+        let rules = w.eng.store().read_rules_artifacts().unwrap();
+        MemoryTrailStore::from_parts(artifacts, entries).with_rules_artifacts(rules)
+    }
+
+    const RULES_PROP: &str = "current rules are the last rules-adopted";
+
+    fn last_rules(trail: &[StoredEntry]) -> Option<RulesHash> {
+        facts(trail).into_iter().rev().find_map(|fact| {
+            if let Fact::RulesAdopted { rules, .. } = fact {
+                Some(rules)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn rules_forgeries_replay(w: &World, after: &[StoredEntry], hash: &RulesHash) -> bool {
+        let stored = w.eng.store().read_rules_artifacts().unwrap();
+        let ours = |r: &StoredRulesArtifact| r.rules_hash == hash.as_str();
+        let dropped = stored.iter().filter(|r| !ours(r)).cloned().collect();
+        let mut tampered = stored;
+        for r in tampered.iter_mut().filter(|r| ours(r)) {
+            r.canonical_json = String::from(r#"{"tone":"forged"}"#);
+        }
+        [dropped, tampered].into_iter().any(|rules| {
+            let artifacts = w.eng.store().read_spec_artifacts().unwrap();
+            let store = MemoryTrailStore::from_parts(artifacts, after.to_vec());
+            replay_from_store(&store.with_rules_artifacts(rules), w.eng.validators()).is_ok()
+        })
+    }
+
+    fn check_rules(before: &Before, w: &World, after: &[StoredEntry], path: &[Op]) {
+        let fail = |d: &str| violated(RULES_PROP, d, path);
+        let live = w.eng.rules();
+        match last_rules(after) {
+            Some(hash) if &hash == live.hash() => {}
+            None if live.data().is_empty() => {}
+            last => fail(&format!("the engine holds {} after {last:?}", live.hash())),
+        }
+        let added = after.get(before.trail.len()..).unwrap_or_default();
+        if let Some(hash) = last_rules(added)
+            && rules_forgeries_replay(w, after, &hash)
+        {
+            fail(&format!(
+                "replay accepted {hash} with its artifact missing or tampered"
+            ));
+        }
     }
 
     const COPIED: [(&str, &str); 6] = [
@@ -1620,9 +1710,7 @@ mod tests {
         for (n, bits) in forgeries.filter(unwritten) {
             let mut entries = after.to_vec();
             set_markers(&mut entries[at[n]], bits);
-            let artifacts = w.eng.store().read_spec_artifacts().unwrap();
-            let store = MemoryTrailStore::from_parts(artifacts, entries);
-            if replay_from_store(&store, w.eng.validators()).is_ok() {
+            if replay_from_store(&forged_store(w, entries), w.eng.validators()).is_ok() {
                 let d = format!("replay accepted markers {bits:04b} on entry {}", at[n]);
                 violated("open markers name one writer", &d, path);
             }
@@ -1647,7 +1735,8 @@ mod tests {
             | Op::Wait
             | Op::Tick(_)
             | Op::Send
-            | Op::Bind => return None,
+            | Op::Bind
+            | Op::Rules(_) => return None,
         };
         let covers = |d: &OpenDebt| match (d.variants(), tag) {
             (Some(vs), Some(t)) => vs.iter().any(|v| v == t),
@@ -1733,7 +1822,8 @@ mod tests {
             | Op::Receipt(..)
             | Op::Wait
             | Op::Tick(_)
-            | Op::Bind => return None,
+            | Op::Bind
+            | Op::Rules(_) => return None,
         };
         let admission = w.eng.admission((&case, &seat), &candidate);
         Some((case, admission, fits))
@@ -1750,7 +1840,8 @@ mod tests {
             | Op::Receipt(..)
             | Op::Wait
             | Op::Tick(_)
-            | Op::Bind => attempted(before, w, op).is_some(),
+            | Op::Bind
+            | Op::Rules(_) => attempted(before, w, op).is_some(),
         }
     }
 
@@ -1815,7 +1906,8 @@ mod tests {
             | Op::Receipt(..)
             | Op::Wait
             | Op::Tick(_)
-            | Op::Bind => false,
+            | Op::Bind
+            | Op::Rules(_) => false,
         }
     }
 
@@ -2107,6 +2199,7 @@ mod tests {
         check_blind(before, w, &after, path);
         check_keyed(w, path);
         check_hook_origins(w, &after, path);
+        check_rules(before, w, &after, path);
         check_batch(before, &after, res, path);
         check_bound(before, w, op, res, path);
         check_locks(before, &after, path);
@@ -2190,9 +2283,14 @@ mod tests {
         .collect()
     }
 
+    fn rules_labels(op: Op, res: &Called) -> Vec<&'static str> {
+        let adopted = matches!(op, Op::Rules(_)) && res.as_ref().is_ok_and(|e| !e.is_empty());
+        adopted.then_some("rules adopted").into_iter().collect()
+    }
+
     fn call_labels(before: &Before, op: Op, res: &Called) -> Vec<&'static str> {
         let Op::Answer(i, who, p) = op else {
-            return Vec::new();
+            return rules_labels(op, res);
         };
         let held = before
             .held

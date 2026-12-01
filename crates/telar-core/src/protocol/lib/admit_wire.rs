@@ -99,6 +99,8 @@ pub(super) struct RawSpec {
     #[serde(default)]
     hooks: HooksDecl,
     roster: RawRoster,
+    #[serde(default, rename = "rules")]
+    _rules: IgnoredAny,
 }
 
 #[derive(Deserialize)]

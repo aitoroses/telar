@@ -2,13 +2,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://telar.dev/schemas/telar.trail.v1.schema.json",
   "title": "telar.trail/1",
-  "description": "The queryable trail (ADR 0038): the rows of the two SQLite tables an installation's queries read, `facts` and `spec_artifacts`, each table as an array of rows ordered by its key. Both tables are append-only. `facts.payload` is stored as JSON text; this schema describes it decoded, so SQL reads its fields with json_extract(payload, '$.field'). Additions keep telar.trail/1; removing or renaming a table, column, fact kind or payload field needs telar.trail/2.",
+  "description": "The queryable trail (ADR 0038): the rows of the SQLite tables an installation's queries read, `facts`, `spec_artifacts` and `rules_artifacts`, each table as an array of rows ordered by its key. All tables are append-only. A trail written before rules_artifacts existed lacks that table until its first rules-adopted. `facts.payload` is stored as JSON text; this schema describes it decoded, so SQL reads its fields with json_extract(payload, '$.field'). Additions keep telar.trail/1; removing or renaming a table, column, fact kind or payload field needs telar.trail/2.",
   "type": "object",
   "additionalProperties": false,
   "required": ["facts", "spec_artifacts"],
   "properties": {
     "facts": {"type": "array", "items": {"$ref": "#/$defs/fact"}},
-    "spec_artifacts": {"type": "array", "items": {"$ref": "#/$defs/spec_artifact"}}
+    "spec_artifacts": {"type": "array", "items": {"$ref": "#/$defs/spec_artifact"}},
+    "rules_artifacts": {"type": "array", "items": {"$ref": "#/$defs/rules_artifact"}}
   },
   "$defs": {
     "spec_artifact": {
@@ -22,6 +23,11 @@
         "stored_at_ms": {"type": "integer"}
       }
     },
+    "rules_artifact": {
+      "description": "One adopted set of live rules (ADR 0009). Every rules-adopted fact references a rules_hash here.",
+      "type": "object", "additionalProperties": false, "required": ["rules_hash", "canonical_json", "stored_at_ms"],
+      "properties": {"rules_hash": {"$ref": "#/$defs/sha256"}, "canonical_json": {"type": "string", "minLength": 2}, "stored_at_ms": {"type": "integer"}}
+    },
     "fact": {
       "description": "One row of `facts`. case_id repeats the payload's case (child-ended: parent_case_id; seat-bound: the bound case) or is null.",
       "type": "object",
@@ -33,7 +39,7 @@
         "id": {"$ref": "#/$defs/fact_id"},
         "at_ms": {"type": "integer", "description": "Engine clock time, Unix milliseconds."},
         "kind": {"enum": [
-          "spec-adopted", "case-opened", "seat-bound", "seat-closed", "role-availability-changed",
+          "spec-adopted", "rules-adopted", "case-opened", "seat-bound", "seat-closed", "role-availability-changed",
           "answer-recorded", "authorization-recorded", "message-recorded", "message-delivered",
           "message-withheld", "case-data-recorded", "bound-limit-reached", "bound-resolved",
           "check-observed", "step-taken", "case-closed", "case-cancelled", "child-ended",
@@ -49,6 +55,7 @@
       },
       "oneOf": [
         {"properties": {"kind": {"const": "spec-adopted"}, "case_id": {"type": "null"}, "payload": {"$ref": "#/$defs/spec-adopted"}}},
+        {"properties": {"kind": {"const": "rules-adopted"}, "case_id": {"type": "null"}, "payload": {"$ref": "#/$defs/rules-adopted"}}},
         {"properties": {"kind": {"const": "case-opened"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/case-opened"}}},
         {"properties": {"kind": {"const": "seat-bound"}, "payload": {"$ref": "#/$defs/seat-bound"}}},
         {"properties": {"kind": {"const": "seat-closed"}, "case_id": {"type": "null"}, "payload": {"$ref": "#/$defs/seat-closed"}}},
@@ -100,6 +107,15 @@
         "previous": {"$ref": "#/$defs/sha256"},
         "roster": {"$ref": "#/$defs/sha256"},
         "class": {"$ref": "#/$defs/name"},
+        "by_seat": {"$ref": "#/$defs/seat_id"}
+      }
+    },
+    "rules-adopted": {
+      "type": "object", "additionalProperties": false,
+      "required": ["rules"],
+      "description": "The live rules change to the rules_artifacts row with this hash. by_seat is absent only in the first batch of a trail, written by the configuration that created it.",
+      "properties": {
+        "rules": {"$ref": "#/$defs/sha256"},
         "by_seat": {"$ref": "#/$defs/seat_id"}
       }
     },

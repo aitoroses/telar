@@ -1,5 +1,6 @@
 mod lib;
 
+pub use self::lib::StoredRulesArtifact;
 pub use self::lib::{
     AnswerShape, Attempt, BatchId, BoundResolution, BoundResolutionKind, CanonicalUtc, CheckMethod,
     ChildEndOutcome, Entry, Evidence, EvidenceRef, ExtensionObservation, ExtensionOutcome,

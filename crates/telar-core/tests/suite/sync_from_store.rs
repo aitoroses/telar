@@ -6,11 +6,13 @@ mod tests {
     use std::collections::BTreeMap;
     use std::rc::Rc;
     use telar_core::case::{DebtSubject, Engine};
+    use telar_core::protocol::RulesSpec;
     use telar_core::protocol::{
         CaseId, CasesHash, DataMap, InstallationSpec, ProtocolName, RoleBinding, RoleName,
         StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
+    use telar_core::trail::StoredRulesArtifact;
     use telar_core::trail::{
         Entry, MemoryTrailStore, Seq, StoreError, StoredEntry, StoredProvenance,
         StoredSpecArtifact, TrailStore,
@@ -44,6 +46,18 @@ mod tests {
 
         fn read_spec_artifacts(&self) -> Result<Vec<StoredSpecArtifact>, StoreError> {
             self.0.borrow().read_spec_artifacts()
+        }
+
+        fn put_rules_artifact(
+            &mut self,
+            rules: &RulesSpec,
+            at: TimestampMs,
+        ) -> Result<(), StoreError> {
+            self.0.borrow_mut().put_rules_artifact(rules, at)
+        }
+
+        fn read_rules_artifacts(&self) -> Result<Vec<StoredRulesArtifact>, StoreError> {
+            self.0.borrow().read_rules_artifacts()
         }
 
         fn append_batch(&mut self, entries: &[Entry]) -> Result<Vec<Seq>, StoreError> {
@@ -253,12 +267,7 @@ mod tests {
             .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
-        assert!(
-            writer
-                .adopt_spec(v2.clone(), &lead, None)
-                .unwrap()
-                .is_some()
-        );
+        assert_eq!(writer.adopt_spec(v2.clone(), &lead, None).unwrap().len(), 1);
 
         let synced_at = eng_a
             .sync_from_store(slice::from_ref(v2.cases()), |_| Ok(None))

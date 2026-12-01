@@ -227,10 +227,13 @@ mod tests {
         assert_eq!(plan.next, v2_hash);
         assert_eq!(plan.open_by_version.get(&v1_hash), Some(&1));
 
-        let entry = eng.adopt_spec(v2.clone(), &gov, None).unwrap().unwrap();
+        let entries = eng.adopt_spec(v2.clone(), &gov, None).unwrap();
+        let [entry] = entries.as_slice() else {
+            panic!("one spec-adopted entry, got {entries:?}");
+        };
         assert!(matches!(entry.fact(), Fact::SpecAdopted { .. }));
         assert_eq!(entry.spec_version(), &v2_hash);
-        assert!(eng.adopt_spec(v2, &gov, None).unwrap().is_none());
+        assert_eq!(eng.adopt_spec(v2, &gov, None).unwrap().len(), 0);
 
         answer_choice(&mut eng, &c1, &worker, "Retry").unwrap();
 
@@ -451,7 +454,7 @@ mod tests {
         assert_eq!(err.guide(), Some("Only lead may govern adoption"));
         assert!(matches!(err, EngineError::UnauthorizedClass { .. }));
 
-        eng.adopt_spec(v2, &gov, None).unwrap().unwrap();
+        assert_eq!(eng.adopt_spec(v2, &gov, None).unwrap().len(), 1);
         send_text(&mut eng, (&c1, &worker), "note", "arm acks");
         let c2 = exercise_v1_pinned_batches(&mut eng, (&c1, &worker), (&v1_hash, &v2_hash));
 
