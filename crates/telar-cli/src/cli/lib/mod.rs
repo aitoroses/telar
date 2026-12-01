@@ -1,5 +1,6 @@
 mod adopt;
 mod build;
+mod bundle;
 mod config;
 mod config_imports;
 mod configuration;

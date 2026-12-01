@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::bundled;
     use assert_cmd::Command;
     use predicates::str::contains;
-    use std::fs;
     use telar_scratch::{Scratch, scratch};
 
     const INST: &str = r#"import { answer, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from "telar/spec";
@@ -16,10 +16,10 @@ const standup = protocol("standup", {
   steps: [step("finish", { from: "open", to: "done", needs: [answer(lead, contract("empty", {}))] })],
 });
 const spec = installation({ name: "acme", governedBy: ops, roles: [lead], classes: [ops], root: standup, protocols: [standup], roster: { seating: {}, caps: {}, grants: {} } });
-const opened = { trail: { scope: "step", contains: [{ kind: "case-opened" }] } } as const;
-const none = { trail: { scope: "step", absent: [{ kind: "case-opened" }] } } as const;
-const ms = (at: string) => at.replace("Z", ".000Z");
-const ritual = (id: string, tz: string, slots: readonly [string, string, string]) =>
+const opened = { trail: { scope: "step", contains: [{ kind: "case-opened" }] } };
+const none = { trail: { scope: "step", absent: [{ kind: "case-opened" }] } };
+const ms = (at) => at.replace("Z", ".000Z");
+const ritual = (id, tz, slots) =>
   scenario({
     id, title: id, spec,
     config: { sources: { standup: { source: schedule.id, options: { at: "09:00", tz }, opens: { protocol: "standup", data: { team: "core" } } } } },
@@ -35,7 +35,7 @@ const ritual = (id: string, tz: string, slots: readonly [string, string, string]
 export const acme = defineInstallation({
   name: "acme",
   sources: [schedule],
-  spec: ({ name }: { readonly name: string }) => ({ ...spec, name }),
+  spec: ({ name }) => ({ ...spec, name }),
   test: () => [
     { scenario: ritual("acme/standup-utc", "UTC", ["2026-03-27T09:00:00Z", "2026-03-28T08:59:00Z", "2026-03-28T09:00:00Z"]) },
     { scenario: ritual("acme/standup-madrid-dst", "Europe/Madrid", ["2026-03-28T08:00:00Z", "2026-03-29T06:59:00Z", "2026-03-29T07:00:00Z"]) },
@@ -54,11 +54,8 @@ export const { declare, call } = acme;
 
     fn installed(tag: &str, inst: &str) -> Scratch {
         let dir = scratch(tag).unwrap();
-        fs::write(dir.join("installation.ts"), inst).unwrap();
-        telar(&dir)
-            .args(["init", "./installation.ts"])
-            .assert()
-            .success();
+        let source = bundled(&dir, inst);
+        telar(&dir).args(["init", &source]).assert().success();
         dir
     }
 
@@ -82,7 +79,7 @@ export const { declare, call } = acme;
         let unknown = INST.replace(
             r#"{ kind: "source", instance: "standup" }, { expect: none })
     .clock"#,
-            r#"{ kind: "source", instance: "nightly" as "standup" }, { expect: none })
+            r#"{ kind: "source", instance: "nightly" }, { expect: none })
     .clock"#,
         );
         let dir = installed("scenario-source-unknown", &unknown);

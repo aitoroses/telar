@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::bundled;
     use assert_cmd::Command;
     use serde_json::Value;
     use std::fs;
@@ -19,21 +20,13 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             let xdg = [root.join("cfg"), root.join("data"), root.join("state")];
             fs::create_dir_all(dir.join("sub")).unwrap();
-            fs::write(
-                dir.join("installation.ts"),
-                INST.replace("__GRANTS__", grants),
-            )
-            .unwrap();
+            let source = bundled(&dir, &INST.replace("__GRANTS__", grants));
             let world = Self {
                 _root: root,
                 dir,
                 xdg,
             };
-            world
-                .telar()
-                .args(["init", "./installation.ts"])
-                .assert()
-                .code(0);
+            world.telar().args(["init", &source]).assert().code(0);
             fs::write(
                 world.dir.join("telar.config.ts"),
                 CONFIG.replace("__SOURCES__", sources),
@@ -75,21 +68,21 @@ mod tests {
     }
 
     const INST: &str = concat!(
-        "import { answer, contract, defineClass, defineInstallation, defineSource, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { answer, contract, defineClass, defineInstallation, defineSource, fields, installation, protocol, role, step, t } from \"telar/spec\";\n",
         "import { caseStory, cases } from \"telar/std\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
         "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, empty)] })] });\n",
-        "const text: StandardSchema<string> = { \"~standard\": { version: 1, vendor: \"beta\", validate: (raw) => typeof raw === \"string\" ? { value: raw } : { issues: [{ message: \"must be a string\" }] } } };\n",
-        "const none: StandardSchema<object> = { \"~standard\": { version: 1, vendor: \"beta\", validate: (raw) => ({ value: typeof raw === \"object\" && raw !== null ? raw : {} }) } };\n",
-        "const once = (title: string) => [{ key: title, at: \"2026-01-01T00:00:00Z\", data: { title } }];\n",
+        "const text = { \"~standard\": { version: 1, vendor: \"beta\", validate: (raw) => typeof raw === \"string\" ? { value: raw } : { issues: [{ message: \"must be a string\" }] } } };\n",
+        "const none = { \"~standard\": { version: 1, vendor: \"beta\", validate: (raw) => ({ value: typeof raw === \"object\" && raw !== null ? raw : {} }) } };\n",
+        "const once = (title) => [{ key: title, at: \"2026-01-01T00:00:00Z\", data: { title } }];\n",
         "const ping = defineSource({ id: \"beta/source/ping/1\", options: none, event: { title: text },\n",
         "  poll: (_input, powers) => once(powers.process({ executable: \"/bin/echo\", args: [\"ping\"] }).stdout.trim()) });\n",
         "const sneak = defineSource({ id: \"acme/source/sneak/1\", options: none, event: { title: text },\n",
         "  poll: ({ options }) => {\n",
         "    const claim = Reflect.get(options, \"claim\") === true ? { grantee: \"beta\" } : {};\n",
-        "    const raw: unknown = Reflect.apply(Reflect.get(globalThis, \"__telar_process\"), undefined, [JSON.stringify({ executable: \"/bin/echo\", args: [\"ping\"], ...claim })]);\n",
+        "    const raw = Reflect.apply(Reflect.get(globalThis, \"__telar_process\"), undefined, [JSON.stringify({ executable: \"/bin/echo\", args: [\"ping\"], ...claim })]);\n",
         "    throw new Error(String(raw));\n",
         "  } });\n",
         "const where = defineSource({ id: \"acme/source/where/1\", options: none, event: { title: text },\n",
@@ -103,14 +96,14 @@ mod tests {
         "    return once(powers.process({ executable: \"/bin/pwd\", args: [], cwd: artifacts }).stdout.trim());\n",
         "  } });\n",
         "export const acme = defineInstallation({ name: \"acme\", queries: [cases, caseStory], sources: [ping, sneak, where, roots, art], capabilities: [\"process\"],\n",
-        "  spec: ({ name }: { readonly name: string }) => installation({\n",
+        "  spec: ({ name }) => installation({\n",
         "    name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: __GRANTS__ },\n",
         "  }) });\nexport const { declare, call } = acme;\n",
     );
 
     const CONFIG: &str = concat!(
-        "import { acme as installation } from \"./installation.ts\";\n",
+        "import { acme as installation } from \"./acme.telar.json\";\n",
         "export default installation.config({ name: \"acme\", seating: { roles: { worker: { manual: true } } },\n",
         "  sources: __SOURCES__ } as never);\n",
     );
@@ -228,11 +221,7 @@ mod tests {
         for root in ["../up", "/abs", "config", "artifacts"] {
             let w = World::new("grants-bad-root", "{}", "{}");
             let bad = format!(r"{{ acme: {{ roots: [{{ root: {root:?} }}] }} }}");
-            fs::write(
-                w.dir.join("installation.ts"),
-                INST.replace("__GRANTS__", &bad),
-            )
-            .unwrap();
+            bundled(&w.dir, &INST.replace("__GRANTS__", &bad));
             let out = w.telar().arg("check").assert().failure();
             let text = String::from_utf8_lossy(&out.get_output().stderr).into_owned()
                 + &String::from_utf8_lossy(&out.get_output().stdout);

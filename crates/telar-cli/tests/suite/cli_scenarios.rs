@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::Home;
+    use crate::support::{Home, bundled};
     use assert_cmd::Command;
     use assert_cmd::assert::Assert;
     use core::slice;
@@ -44,16 +44,13 @@ mod tests {
     fn telar_test(name: &str, scenario: &Value) -> Assert {
         let dir = scratch(name).unwrap();
         let module = fixture::installation(slice::from_ref(scenario));
-        fs::write(dir.join("installation.mjs"), module).unwrap();
+        let source = bundled(&dir, &module);
         let telar = || {
             let mut cmd = telar_cmd();
             cmd.current_dir(&dir).env("PATH", "");
             cmd
         };
-        telar()
-            .args(["init", "./installation.mjs"])
-            .assert()
-            .success();
+        telar().args(["init", &source]).assert().success();
         telar().arg("test").assert()
     }
 

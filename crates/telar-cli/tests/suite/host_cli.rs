@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::bundled_exporting;
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -256,12 +257,17 @@ function handleFakeRunner(req) {
     }
 
     fn write_locked_installation(world: &FakeWorld, body: &str) {
-        fs::write(world.config_dir.join("installation.js"), body).unwrap();
-        world
-            .telar()
-            .args(["init", "./installation.js"])
-            .assert()
-            .code(0);
+        let source = bundled_exporting(&world.config_dir, body, &spec_exports(body));
+        world.telar().args(["init", &source]).assert().code(0);
+    }
+
+    fn spec_exports(body: &str) -> Vec<&str> {
+        body.lines()
+            .filter_map(|line| line.strip_prefix("export const "))
+            .filter_map(|rest| rest.split_once(" = "))
+            .map(|(name, _)| name)
+            .filter(|name| name.ends_with("Spec"))
+            .collect()
     }
 
     fn write_installation_module(world: &FakeWorld) {
@@ -328,7 +334,7 @@ function handleFakeRunner(req) {
         write_installation_module(world);
         let bin = runner_bin.to_str().unwrap();
         let cfg = format!(
-            r#"import {{ workSpec }} from "./installation.js";
+            r#"import {{ workSpec }} from "./acme.telar.json";
 
 const spec = {{
   ...workSpec,
@@ -517,12 +523,8 @@ export const workSpec{work_spec}
 export const {{ declare, call }} = {name};
 "#
         );
-        fs::write(world.config_dir.join("installation.js"), install).unwrap();
-        world
-            .telar()
-            .args(["init", "./installation.js"])
-            .assert()
-            .code(0);
+        let source = bundled_exporting(&world.config_dir, &install, &["workSpec"]);
+        world.telar().args(["init", &source]).assert().code(0);
     }
 
     fn write_claude_setup(world: &FakeWorld) -> PathBuf {
@@ -543,7 +545,7 @@ export const {{ declare, call }} = {name};
             world.log_file.display()
         );
         write_executable(&fake_claude, &script);
-        let cfg = r#"import { workSpec } from "./installation.js";
+        let cfg = r#"import { workSpec } from "./beta.telar.json";
 
 const claudeSpec = {
   ...workSpec,
@@ -696,7 +698,7 @@ export const ackSpec = {
         write_locked_installation(world, &with_fake_runner_fills(ACK_INSTALL_JS));
         let bin = runner_bin.to_str().unwrap();
         let cfg = format!(
-            r#"import {{ ackSpec }} from "./installation.js";
+            r#"import {{ ackSpec }} from "./ack-app.telar.json";
 
 const spec = {{
   ...ackSpec,
@@ -898,7 +900,7 @@ export const gatedSpec = {
         write_locked_installation(world, &with_fake_runner_fills(&base));
         let bin = runner_bin.to_str().unwrap();
         let cfg = format!(
-            r#"import {{ gatedSpec }} from "./installation.js";
+            r#"import {{ gatedSpec }} from "./gated.telar.json";
 
 const spec = {{
   ...gatedSpec,
@@ -1205,7 +1207,7 @@ export const waitingSpec = {
         write_locked_installation(world, &with_fake_runner_fills(WAITING_INSTALL_JS));
         let bin = runner_bin.to_str().unwrap();
         let cfg = format!(
-            r#"import {{ waitingSpec }} from "./installation.js";
+            r#"import {{ waitingSpec }} from "./wait.telar.json";
 
 const spec = {{
   ...waitingSpec,
@@ -1295,7 +1297,7 @@ export default {{
     fn host_keeps_manual_role_debts_in_unseated_debts() {
         let world = FakeWorld::new("host-manual-unseated");
         write_installation_module(&world);
-        let cfg = r#"import { workSpec } from "./installation.js";
+        let cfg = r#"import { workSpec } from "./acme.telar.json";
 
 export default {
   name: "manual",
@@ -1331,7 +1333,7 @@ export default {
 
     fn write_manual_config(world: &FakeWorld, initial_cases: &str) {
         let cfg = format!(
-            r#"import {{ workSpec }} from "./installation.js";
+            r#"import {{ workSpec }} from "./acme.telar.json";
 
 export default {{
   name: "manual",
@@ -1516,7 +1518,7 @@ export const closingSpec = {
         write_locked_installation(world, &with_fake_runner_fills(TWO_MOVER_CLOSING_INSTALL_JS));
         let bin = runner_bin.to_str().unwrap();
         let cfg = format!(
-            r#"import {{ closingSpec }} from "./installation.js";
+            r#"import {{ closingSpec }} from "./closewait.telar.json";
 
 const spec = {{
   ...closingSpec,
@@ -1627,11 +1629,11 @@ export default {{
     }
 
     fn write_missing_runner_config(world: &FakeWorld, seating_body: &str, grants: &str) {
-        if !world.config_dir.join("installation.js").exists() {
+        if !world.config_dir.join("acme.telar.json").exists() {
             write_std_claude_install(world, "acme");
         }
         let cfg = format!(
-            r#"import {{ workSpec }} from "./installation.js";
+            r#"import {{ workSpec }} from "./acme.telar.json";
 
 const grantedSpec = {{
   ...workSpec,
@@ -1736,7 +1738,7 @@ export default {{
         write_locked_installation(&world, &install_js);
         fs::write(
             world.config_dir.join("telar.config.ts"),
-            "import { showSpec } from \"./installation.js\";\nexport default { name: \"show-views\", spec: showSpec, seating: { roles: { lead: { manual: true }, owner: { manual: true }, reader: { manual: true } } } };\n",
+            "import { showSpec } from \"./show-views.telar.json\";\nexport default { name: \"show-views\", spec: showSpec, seating: { roles: { lead: { manual: true }, owner: { manual: true }, reader: { manual: true } } } };\n",
         )
         .unwrap();
         let trail = world.xdg_data.join("telar/show-views/trail.sqlite");

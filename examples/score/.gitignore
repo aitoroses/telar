@@ -5,3 +5,6 @@
 /installation.mjs
 /telar.lock
 /score.telar.json
+/score.telar.d.json.ts
+/tsconfig.json
+/.telar/

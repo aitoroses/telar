@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::bundled;
     use assert_cmd::Command;
     use rusqlite::Connection;
     use serde_json::Value;
@@ -33,17 +34,13 @@ mod tests {
                 .replace("__GRANTEE__", grantee)
                 .replace("__OBSERVER__", observer)
                 .replace("__FLAGS__", &flags);
-            fs::write(dir.join("installation.ts"), inst).unwrap();
+            let source = bundled(&dir, &inst);
             let world = Self {
                 _root: root,
                 dir,
                 xdg,
             };
-            world
-                .telar()
-                .args(["init", "./installation.ts"])
-                .assert()
-                .code(0);
+            world.telar().args(["init", &source]).assert().code(0);
             fs::write(world.dir.join("telar.config.ts"), CONFIG).unwrap();
             world
         }
@@ -76,12 +73,12 @@ mod tests {
     }
 
     const INST: &str = concat!(
-        "import { answer, check, contract, defineClass, defineInstallation, defineObserver, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { answer, check, contract, defineClass, defineInstallation, defineObserver, fields, installation, protocol, role, step, t } from \"telar/spec\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
         "const repoIn = contract(\"repo-in\", { repo: t.string({ nonEmpty: true }) });\n",
-        "const params: StandardSchema<{ readonly executable: string }> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => {\n",
+        "const params = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => {\n",
         "  const executable = typeof raw === \"object\" && raw !== null ? Reflect.get(raw, \"executable\") : undefined;\n",
         "  return typeof executable === \"string\" && executable.length > 0 ? { value: { executable } } : { issues: [{ path: [\"executable\"], message: \"executable must be a non-empty string\" }] };\n",
         "} } };\n",
@@ -90,7 +87,7 @@ mod tests {
         "    const out = powers.process({ executable: params.executable, args: [], stdin: JSON.stringify({ check, args }) });\n",
         "    return { ok: out.stdout.trim() === \"on\", evidence: { refs: [{ kind: \"flag\", id: check }] } };\n",
         "  } });\n",
-        "const caught = (id: `${string}/observe/${string}/${number}`, after: () => { ok: boolean }) => defineObserver({ id, params, observe: ({ params }, powers) => {\n",
+        "const caught = (id, after) => defineObserver({ id, params, observe: ({ params }, powers) => {\n",
         "  try { powers.process({ executable: params.executable, args: [], stdin: \"\" }); } catch { return after(); }\n",
         "  return { ok: false };\n",
         "} });\n",
@@ -101,14 +98,14 @@ mod tests {
         "const work = protocol(\"work\", { data, states: [\"open\", \"done\"], start: \"open\", final: [\"done\"],\n",
         "  steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, empty), healthy({ repo: data.repo })] })] });\n",
         "export const acme = defineInstallation({ name: \"acme\", observers: [flag, caughtAnswer, caughtThrow], capabilities: [\"process\"],\n",
-        "  spec: ({ name }: { readonly name: string }) => installation({\n",
+        "  spec: ({ name }) => installation({\n",
         "    name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: { \"__GRANTEE__\": { process: [{ executable: \"__FLAGS__\", args: [] }] } } },\n",
         "  }) });\nexport const { declare, call } = acme;\n",
     );
 
     const CONFIG: &str = concat!(
-        "import { acme as installation } from \"./installation.ts\";\n",
+        "import { acme as installation } from \"./acme.telar.json\";\n",
         "export default installation.config({ name: \"acme\", seating: { roles: { worker: { manual: true } } },\n",
         "  initialCases: [{ kind: \"open\", protocol: \"work\", data: { repo: \"api\" } }] } as never);\n",
     );

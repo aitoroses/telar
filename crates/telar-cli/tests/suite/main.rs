@@ -1,5 +1,6 @@
 mod adopt_cli;
 mod build_cli;
+mod bundle_cli;
 mod cli_apply;
 mod cli_configuration;
 mod cli_js_plugins;

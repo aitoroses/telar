@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::{Home, send_hook_installation};
+    use crate::support::{Home, bundled, send_hook_installation};
     use predicates::str::contains;
     use serde_json::{Value, json};
     use std::fs;
@@ -492,11 +492,8 @@ export function call(frame) {
         };
         assert!(stderr(&check("c-000001", &over)).contains("EVALUATOR_FAILED"));
 
-        fs::write(home.config.join("installation.mjs"), MAJORITY_INSTALLATION).unwrap();
-        home.telar()
-            .args(["init", "./installation.mjs"])
-            .assert()
-            .success();
+        let source = bundled(&home.config, MAJORITY_INSTALLATION);
+        home.telar().args(["init", &source]).assert().success();
         assert!(stderr(&check("c-000002", &under)).contains("UNSATISFIED_NEED"));
         assert!(check("c-000001", &over).status.success());
         let answered = home

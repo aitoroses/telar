@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::bundled;
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -26,17 +27,13 @@ mod tests {
                 .replace("__ACTIONS__", listed)
                 .replace("__GRANTS__", grants)
                 .replace("__REPO__", repo);
-            fs::write(dir.join("installation.ts"), inst).unwrap();
+            let source = bundled(&dir, &inst);
             let world = Self {
                 _root: root,
                 dir,
                 xdg,
             };
-            world
-                .telar()
-                .args(["init", "./installation.ts"])
-                .assert()
-                .code(0);
+            world.telar().args(["init", &source]).assert().code(0);
             let cases: Vec<Value> = opens
                 .iter()
                 .enumerate()
@@ -88,22 +85,22 @@ mod tests {
         "  run: () => JSON.parse(\"{\\\"text\\\": 5}\") });\n",
         "const balk = defineAction({ id: \"acme/action/balk/1\", input: contract(\"balk-in\", {}), output: said,\n",
         "  run: () => { throw new ActionError(\"NOT_TODAY\", \"balked\"); } });\n",
-        "const once = (name: string, then: unknown) => protocol(name, { data: fields({}), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"],\n",
-        "  steps: [step(\"run\", { from: \"open\", to: \"done\", then: [then as never] })] });\n",
+        "const once = (name, then) => protocol(name, { data: fields({}), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"],\n",
+        "  steps: [step(\"run\", { from: \"open\", to: \"done\", then: [then] })] });\n",
         "const says = once(\"says\", say({ word: \"hello\" }));\n",
         "const lies = once(\"lies\", lie({}));\n",
         "const balks = once(\"balks\", balk({}));\n",
         "const echoes = once(\"echoes\", stdActions.process({ executable: \"/bin/echo\", args: [\"std\"] }));\n",
         "const fetches = once(\"fetches\", stdActions.gitFetch({ repoDir: \"__REPO__\", rev: \"main\" }));\n",
         "export const acme = defineInstallation({ name: \"acme\", actions: [__ACTIONS__], capabilities: [\"process\"],\n",
-        "  spec: ({ name }: { readonly name: string }) => installation({\n",
+        "  spec: ({ name }) => installation({\n",
         "    name, governedBy: ops, roles: [w], classes: [ops], root: says, protocols: [says, lies, balks, echoes, fetches],\n",
         "    roster: { seating: {}, caps: {}, grants: __GRANTS__ },\n",
         "  }) });\nexport const { declare, call } = acme;\n",
     );
 
     const CONFIG: &str = concat!(
-        "import { acme as installation } from \"./installation.ts\";\n",
+        "import { acme as installation } from \"./acme.telar.json\";\n",
         "export default installation.config({ name: \"acme\", seating: { roles: { worker: { manual: true } } },\n",
         "  initialCases: __CASES__ } as never);\n",
     );

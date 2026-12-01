@@ -3,14 +3,16 @@ mod tests {
     use assert_cmd::Command;
     use predicates::prelude::PredicateBooleanExt;
     use predicates::str::contains;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use std::fs;
     use std::path::Path;
+    use telar_scenario::fixture::bundle;
     use telar_scratch::scratch;
 
-    const BUNDLE: &str = include_str!("../fixtures/score-module.mjs");
-    const TYPES: &str = include_str!("../../../../examples/score/installation.d.mts");
-    const EMBED_INSTALL_TS: &str = r#"import {
+    const SCORE_MODULE: &str = include_str!("../fixtures/score-module.mjs");
+    const SCORE_TYPES: &str = include_str!("../../../../examples/score/installation.d.mts");
+    const DEMO_TYPES: &str = "import type { InstallationConfigBase } from \"telar/spec\";\ndeclare const demo: { config(settings: InstallationConfigBase): InstallationConfigBase };\nexport { demo as \"__NAME__\" };\n";
+    const EMBED_INSTALL_JS: &str = r#"import {
   answer,
   compile,
   contract,
@@ -27,10 +29,6 @@ mod tests {
 } from "telar/spec";
 import { choiceKind, judgmentProtocol, ladder, withRungLabels } from "telar/std";
 import { scenario } from "telar/scenario";
-
-interface DemoConfig {
-  readonly name: string;
-}
 
 const reviewerBase = role("reviewer", { view: "blind" });
 const userBase = role("user", { view: "all" });
@@ -69,7 +67,7 @@ const noteProto = protocol("note", {
   ],
 });
 
-function buildInst(config: DemoConfig) {
+function buildInst(config) {
   return installation({
     name: config.name,
     governedBy: ops,
@@ -82,7 +80,7 @@ function buildInst(config: DemoConfig) {
 }
 
 export const demo = {
-  config(settings: DemoConfig): DemoConfig {
+  config(settings) {
     return settings;
   },
 };
@@ -97,13 +95,7 @@ export const declare = {
   wraps: [],
 };
 
-interface CallFrame {
-  readonly id: string;
-  readonly point: string;
-  readonly args?: { readonly config?: DemoConfig };
-}
-
-export function call(frame: CallFrame) {
+export function call(frame) {
   const cfg = frame.args?.config ?? { name: "demo" };
   if (frame.point === "install:admit") {
     return { type: "answer", id: frame.id, value: [] };
@@ -162,9 +154,25 @@ export function call(frame: CallFrame) {
         cmd
     }
 
+    fn typed_bundle(name: &str, module: &str, types: &str) -> String {
+        let mut document: Value = serde_json::from_str(&bundle(name, module)).unwrap();
+        document["types"] = json!(types);
+        format!("{document}\n")
+    }
+
     fn installation(path: &Path) {
-        fs::write(path.join("installation.mjs"), BUNDLE).unwrap();
-        fs::write(path.join("installation.d.mts"), TYPES).unwrap();
+        fs::write(
+            path.join("score.telar.json"),
+            typed_bundle("score", SCORE_MODULE, SCORE_TYPES),
+        )
+        .unwrap();
+    }
+
+    fn demo(path: &Path, name: &str, module: &str) -> String {
+        let source = format!("./{name}.telar.json");
+        let types = DEMO_TYPES.replace("__NAME__", name);
+        fs::write(path.join(&source), typed_bundle(name, module, &types)).unwrap();
+        source
     }
 
     #[test]
@@ -172,12 +180,12 @@ export function call(frame: CallFrame) {
         let dir = scratch("init-check").unwrap();
         installation(&dir);
         telar(&dir)
-            .args(["init", "./installation.mjs"])
+            .args(["init", "./score.telar.json"])
             .assert()
             .success();
         assert!(dir.join("tsconfig.json").is_file());
         let config = fs::read_to_string(dir.join("telar.config.ts")).unwrap();
-        assert!(config.contains("./installation.mjs"));
+        assert!(config.contains("./score.telar.json"));
         telar(&dir)
             .arg("check")
             .assert()
@@ -189,7 +197,7 @@ export function call(frame: CallFrame) {
         fs::write(
             dir.join("telar.config.ts"),
             r#"
-import { score } from "./installation.mjs";
+import { score } from "./score.telar.json";
 import { name } from "./project.ts";
 const cfg = score.config({ name });
 export default cfg;
@@ -205,7 +213,7 @@ export default cfg;
         assert_eq!(fs::read_to_string(dir.join("telar.lock")).unwrap(), lock);
         let locked: Value = serde_json::from_str(&lock).unwrap();
         assert_eq!(locked["imports"].as_array().unwrap().len(), 1);
-        assert_eq!(locked["imports"][0]["source"], "./installation.mjs");
+        assert_eq!(locked["imports"][0]["source"], "./score.telar.json");
 
         fs::write(dir.join("project.ts"), "export const name = 14;\n").unwrap();
         telar(&dir)
@@ -221,12 +229,12 @@ export default cfg;
         let dir = scratch("stale-lock").unwrap();
         installation(&dir);
         telar(&dir)
-            .args(["init", "./installation.mjs"])
+            .args(["init", "./score.telar.json"])
             .assert()
             .success();
         let lock = fs::read_to_string(dir.join("telar.lock")).unwrap();
-        let module = fs::read_to_string(dir.join("installation.mjs")).unwrap();
-        fs::write(dir.join("installation.mjs"), format!("{module}\n")).unwrap();
+        let bundle = fs::read_to_string(dir.join("score.telar.json")).unwrap();
+        fs::write(dir.join("score.telar.json"), format!("{bundle}\n")).unwrap();
 
         telar(&dir)
             .arg("check")
@@ -239,7 +247,7 @@ export default cfg;
             .arg("update")
             .assert()
             .success()
-            .stdout(contains("./installation.mjs ").and(contains(" -> ")));
+            .stdout(contains("./score.telar.json ").and(contains(" -> ")));
         assert_ne!(fs::read_to_string(dir.join("telar.lock")).unwrap(), lock);
         telar(&dir).arg("check").assert().success();
     }
@@ -264,14 +272,11 @@ export default cfg;
         let dir = scratch("embed-sdk-outside").unwrap();
         let cache = dir.join("cache");
         fs::create_dir_all(&cache).unwrap();
-        fs::write(dir.join("installation.ts"), EMBED_INSTALL_TS).unwrap();
+        let source = demo(&dir, "demo", EMBED_INSTALL_JS);
 
         let mut init_cmd = telar(&dir);
         init_cmd.env("XDG_CACHE_HOME", &cache);
-        init_cmd
-            .args(["init", "./installation.ts"])
-            .assert()
-            .success();
+        init_cmd.args(["init", &source]).assert().success();
 
         let tsconfig: Value =
             serde_json::from_str(&fs::read_to_string(dir.join("tsconfig.json")).unwrap()).unwrap();
@@ -302,10 +307,16 @@ export default cfg;
         let lock = fs::read_to_string(dir.join("telar.lock")).unwrap();
         let locked: Value = serde_json::from_str(&lock).unwrap();
         assert_eq!(locked["imports"].as_array().unwrap().len(), 1);
-        assert_eq!(locked["imports"][0]["source"], "./installation.ts");
+        assert_eq!(locked["imports"][0]["source"], "./demo.telar.json");
 
-        let broken = EMBED_INSTALL_TS.replace(r#"from: "open""#, r#"from: "missing""#);
-        fs::write(dir.join("installation.ts"), broken).unwrap();
+        let broken = DEMO_TYPES
+            .replace("__NAME__", "demo")
+            .replace("InstallationConfigBase", "MissingConfigBase");
+        fs::write(
+            dir.join("demo.telar.json"),
+            typed_bundle("demo", EMBED_INSTALL_JS, &broken),
+        )
+        .unwrap();
         let mut bad_cmd = telar(&dir);
         bad_cmd.env("XDG_CACHE_HOME", &cache);
         bad_cmd
@@ -321,7 +332,7 @@ export default cfg;
         let dir = scratch("host-admits-like-check").unwrap();
         let outside = scratch("host-admits-cache").unwrap();
         let cache = outside.join("missing").join("cache");
-        fs::write(dir.join("installation.ts"), EMBED_INSTALL_TS).unwrap();
+        let source = demo(&dir, "demo", EMBED_INSTALL_JS);
         let run = |args: &[&str]| {
             let mut cmd = telar(&dir);
             cmd.env("XDG_CACHE_HOME", &cache);
@@ -335,7 +346,7 @@ export default cfg;
             cmd.args(args).output().unwrap()
         };
         assert!(!cache.exists());
-        assert!(run(&["init", "./installation.ts"]).status.success());
+        assert!(run(&["init", &source]).status.success());
         let checked = run(&["check"]);
         assert!(checked.status.success(), "{checked:?}");
         assert!(run(&["check"]).status.success());
@@ -343,7 +354,7 @@ export default cfg;
 
         fs::write(
             dir.join("telar.config.ts"),
-            "import { demo as installation } from \"./installation.ts\";\n\nexport default installation.config({ name: \"demo\", areas: [] });\n",
+            "import { demo as installation } from \"./demo.telar.json\";\n\nexport default installation.config({ name: \"demo\", areas: [] });\n",
         )
         .unwrap();
         let check = run(&["check"]);
@@ -362,22 +373,19 @@ export default cfg;
             let dir = scratch(&format!("init-{name}")).unwrap();
             let cache = dir.join("cache");
             fs::create_dir_all(&cache).unwrap();
-            let module = EMBED_INSTALL_TS
+            let module = EMBED_INSTALL_JS
                 .replace("export const demo = {", "const demo = {")
                 .replace(r#"name: "demo""#, &format!(r#"name: "{name}""#))
                 + &format!("\nexport {{ demo as \"{name}\" }};\n");
-            fs::write(dir.join("installation.ts"), module).unwrap();
+            let source = demo(&dir, name, &module);
 
             let mut init_cmd = telar(&dir);
             init_cmd.env("XDG_CACHE_HOME", &cache);
-            init_cmd
-                .args(["init", "./installation.ts"])
-                .assert()
-                .success();
+            init_cmd.args(["init", &source]).assert().success();
             assert_eq!(
                 fs::read_to_string(dir.join("telar.config.ts")).unwrap(),
                 format!(
-                    "import {{ \"{name}\" as installation }} from \"./installation.ts\";\n\nexport default installation.config({{ name: \"{name}\" }});\n"
+                    "import {{ \"{name}\" as installation }} from \"./{name}.telar.json\";\n\nexport default installation.config({{ name: \"{name}\" }});\n"
                 )
             );
 
@@ -396,14 +404,14 @@ export default cfg;
         let dir = scratch("init-export-missing").unwrap();
         let cache = dir.join("cache");
         fs::create_dir_all(&cache).unwrap();
-        let module = EMBED_INSTALL_TS.replace(r#"name: "demo""#, r#"name: "acme-desk""#);
-        fs::write(dir.join("installation.ts"), module).unwrap();
+        let module = EMBED_INSTALL_JS.replace(r#"name: "demo""#, r#"name: "acme-desk""#);
+        let source = demo(&dir, "demo", &module);
         let assert_refusal = |stderr: &[u8]| {
             let refusal: Value = serde_json::from_slice(stderr).unwrap();
             assert_eq!(refusal["code"], "INSTALLATION_EXPORT_MISSING");
             assert_eq!(
                 refusal["message"],
-                r#"./installation.ts declares installation "acme-desk" but exports nothing under that name"#
+                r#"./demo.telar.json declares installation "acme-desk" but exports nothing under that name"#
             );
             assert_eq!(
                 refusal["fix"],
@@ -413,16 +421,13 @@ export default cfg;
 
         let mut init_cmd = telar(&dir);
         init_cmd.env("XDG_CACHE_HOME", &cache);
-        let init = init_cmd
-            .args(["init", "./installation.ts"])
-            .assert()
-            .failure();
+        let init = init_cmd.args(["init", &source]).assert().failure();
         assert_refusal(&init.get_output().stderr);
         assert!(!dir.join("telar.config.ts").exists());
 
         fs::write(
             dir.join("telar.config.ts"),
-            "import { demo as installation } from \"./installation.ts\";\n\nexport default installation.config({ name: \"acme-desk\" });\n",
+            "import { demo as installation } from \"./demo.telar.json\";\n\nexport default installation.config({ name: \"acme-desk\" });\n",
         )
         .unwrap();
         let mut check_cmd = telar(&dir);

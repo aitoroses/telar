@@ -7,8 +7,9 @@
 use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::fs;
+use std::iter;
 use std::path::{Path, PathBuf};
-use telar_scenario::fixture::{Applied, Stdio, apply, installation, write_trail};
+use telar_scenario::fixture::{Applied, Stdio, apply, bundle, installation, write_trail};
 use telar_scratch::{Scratch, scratch};
 
 const EXPLORE: &str = concat!(
@@ -41,11 +42,8 @@ impl Home {
 
     pub(super) fn installed(tag: &str, name: &str, module: &str) -> Self {
         let home = Self::new(tag, name);
-        fs::write(home.config.join("installation.mjs"), module).unwrap();
-        home.telar()
-            .args(["init", "./installation.mjs"])
-            .assert()
-            .success();
+        let source = bundled(&home.config, module);
+        home.telar().args(["init", &source]).assert().success();
         home
     }
 
@@ -122,6 +120,56 @@ impl Home {
         cmd.env("TELAR_SEAT", format!("{}/{seat}", self.name));
         cmd
     }
+}
+
+pub(super) fn declared_name(module: &str) -> String {
+    let (_, rest) = module
+        .split_once("export const declare = {")
+        .or_else(|| module.split_once("defineInstallation({"))
+        .unwrap();
+    let (_, after) = rest.split_once("name:").unwrap();
+    let (name, _) = after
+        .trim_start()
+        .strip_prefix('"')
+        .unwrap()
+        .split_once('"')
+        .unwrap();
+    name.to_owned()
+}
+
+pub(super) fn bundled(dir: &Path, module: &str) -> String {
+    bundled_exporting(dir, module, &[])
+}
+
+pub(super) fn bundled_exporting(dir: &Path, module: &str, exports: &[&str]) -> String {
+    let name = declared_name(module);
+    let types: String = iter::once(name.as_str())
+        .chain(exports.iter().copied())
+        .enumerate()
+        .map(|(at, export)| {
+            if export
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                format!("export declare const {export}: any;\n")
+            } else {
+                format!("declare const export{at}: any;\nexport {{ export{at} as {export:?} }};\n")
+            }
+        })
+        .collect();
+    bundled_typed(dir, module, &types)
+}
+
+pub(super) fn bundled_typed(dir: &Path, module: &str, types: &str) -> String {
+    let name = declared_name(module);
+    let mut document: Value = serde_json::from_str(&bundle(&name, module)).unwrap();
+    document["types"] = Value::from(types);
+    fs::write(
+        dir.join(format!("{name}.telar.json")),
+        format!("{document}\n"),
+    )
+    .unwrap();
+    format!("./{name}.telar.json")
 }
 
 pub(super) fn send_hook_installation(verdict: &str) -> String {

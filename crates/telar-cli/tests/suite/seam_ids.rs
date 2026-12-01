@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::bundled;
     use assert_cmd::Command;
     use std::fs;
     use telar_scratch::{Scratch, scratch};
@@ -61,15 +62,8 @@ export const call = acme.call;
                 root: scratch("telar-seam-ids").unwrap(),
             };
             fs::create_dir_all(team.root.join("team")).unwrap();
-            fs::write(
-                team.root.join("team/installation.js"),
-                installation(action_id, checks),
-            )
-            .unwrap();
-            team.telar()
-                .args(["init", "./installation.js"])
-                .assert()
-                .code(0);
+            let source = bundled(&team.root.join("team"), &installation(action_id, checks));
+            team.telar().args(["init", &source]).assert().code(0);
             team
         }
 

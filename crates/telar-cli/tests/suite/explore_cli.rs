@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::bundled;
     use assert_cmd::Command;
     use assert_cmd::assert::Assert;
     use core::slice;
@@ -37,11 +38,8 @@ export function call(frame) {{
 
     fn installed(tag: &str, module: &str) -> Scratch {
         let dir = scratch(tag).unwrap();
-        fs::write(dir.join("installation.mjs"), module).unwrap();
-        telar(&dir)
-            .args(["init", "./installation.mjs"])
-            .assert()
-            .success();
+        let source = bundled(&dir, module);
+        telar(&dir).args(["init", &source]).assert().success();
         dir
     }
 

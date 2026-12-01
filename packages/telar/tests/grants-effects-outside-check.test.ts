@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { PACKAGE_ROOT, SCRATCH_ROOT, telarBinary } from "./telar-bin.js";
+import { PACKAGE_ROOT, SCRATCH_ROOT, telarBinary, writeBundle } from "./telar-bin.js";
 
 const TSRS_BIN = join(PACKAGE_ROOT, "node_modules", ".bin", "tsrs");
 const EXPECTED_TOKEN = "secret-tok-123";
@@ -507,8 +507,9 @@ function writeInstallationModule(
   grantedSpec: unknown,
   revokedSpec: unknown,
 ): void {
-  writeFileSync(
-    join(consumerDir, "installation.js"),
+  writeBundle(
+    consumerDir,
+    "grants-demo",
     `export const declare = { type: "declare", v: 1, name: "grants-demo", fills: [], capabilities: [] };
 export const installation = { config: (c) => c };
 export { installation as "grants-demo" };
@@ -524,7 +525,7 @@ export function call(req) {
 export const grantedSpec = ${JSON.stringify(grantedSpec)};
 export const revokedSpec = ${JSON.stringify(revokedSpec)};
 `,
-    "utf8",
+    ["grantedSpec", "revokedSpec"],
   );
 }
 
@@ -538,7 +539,7 @@ function selectHostConfig(
 ): void {
   writeFileSync(
     join(consumerDir, "telar.config.ts"),
-    `import { ${specExport} as spec } from "./installation.js";\n\nexport default { name: "grants-demo", spec, initialCases: ${JSON.stringify(initialCases)} };\n`,
+    `import { ${specExport} as spec } from "./grants-demo.telar.json";\n\nexport default { name: "grants-demo", spec, initialCases: ${JSON.stringify(initialCases)} };\n`,
     "utf8",
   );
 }

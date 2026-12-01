@@ -18,28 +18,28 @@ ln -s "$repo/packages" "$work/repo/packages"
 pnpm --dir "$build" install --frozen-lockfile --silent
 pnpm --dir "$build" --silent bundle >/dev/null
 
+"$telar" build "$build/installation.mjs" "$build/installation.d.mts" --out "$build" >/dev/null
+name="$(jq -r .name "$build/score.telar.json")"
+if [ "$name" != score ]; then
+  echo "examples/score: telar build wrote a bundle named $name, not score." >&2
+  exit 1
+fi
+
 team="$work/team"
 mkdir -p "$team/new-team"
-cp "$telar" "$team/telar"
-cp "$build"/installation.{mjs,d.mts} "$build/telar.config.ts" "$team/"
-cp "$telar" "$build"/installation.{mjs,d.mts} "$team/new-team/"
+cp "$telar" "$build/score.telar.json" "$build/telar.config.ts" "$team/"
+cp "$telar" "$build/score.telar.json" "$team/new-team/"
 (
   cd "$team"
   export PATH=""
   (
     cd new-team
-    ./telar init ./installation.mjs
+    ./telar init ./score.telar.json
     ./telar check
   )
   ./telar update >/dev/null
   lock="$(<telar.lock)"
   ./telar check
   test "$lock" = "$(<telar.lock)"
-  ./telar build installation.mjs installation.d.mts --out "$work/bundle" >/dev/null
 )
-name="$(jq -r .name "$work/bundle/score.telar.json")"
-if [ "$name" != score ]; then
-  echo "examples/score: telar build wrote a bundle named $name, not score." >&2
-  exit 1
-fi
-echo "examples/score: installation.ts builds with telar-module, the team runs it with telar alone, and telar build packs it"
+echo "examples/score: installation.ts builds with telar-module, telar build packs it, and the team runs the bundle with telar alone"

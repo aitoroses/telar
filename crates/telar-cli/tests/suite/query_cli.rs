@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::bundled;
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -34,16 +35,13 @@ mod tests {
                 .replace("__SPEC__", &scenario["spec"].to_string())
                 .replace("__SCENARIO__", &scenario.to_string())
                 .replace("__PROOFS__", proofs);
-            fs::write(dir.join("installation.js"), module).unwrap();
+            let source = bundled(&dir, &module);
             let team = Self {
                 dir,
                 data,
                 _root: root,
             };
-            team.telar()
-                .args(["init", "./installation.js"])
-                .assert()
-                .code(0);
+            team.telar().args(["init", &source]).assert().code(0);
             team
         }
 
@@ -303,20 +301,18 @@ const queries = [
         let (dir, data) = (root.join("team"), root.join("xdg-data"));
         fs::create_dir_all(dir.join("home/.config/telar/acme")).unwrap();
         let spec = fs::read_to_string(Path::new(SHOW_FIXTURES).join("show.spec.json")).unwrap();
-        fs::write(
-            dir.join("installation.js"),
-            format!("import {{ defineInstallation, defineQuery }} from \"telar/spec\";\nimport {{ caseStory, cases }} from \"telar/std\";\n{READ_MODEL_QUERIES}\nexport const acme = defineInstallation({{ name: \"acme\", spec: () => ({spec}), queries: [cases, caseStory, ...queries] }});\nexport const declare = acme.declare;\nexport const call = acme.call;\n"),
-        )
-        .unwrap();
+        let source = bundled(
+            &dir,
+            &format!(
+                "import {{ defineInstallation, defineQuery }} from \"telar/spec\";\nimport {{ caseStory, cases }} from \"telar/std\";\n{READ_MODEL_QUERIES}\nexport const acme = defineInstallation({{ name: \"acme\", spec: () => ({spec}), queries: [cases, caseStory, ...queries] }});\nexport const declare = acme.declare;\nexport const call = acme.call;\n"
+            ),
+        );
         let team = Team {
             _root: root,
             dir,
             data,
         };
-        team.telar()
-            .args(["init", "./installation.js"])
-            .assert()
-            .code(0);
+        team.telar().args(["init", &source]).assert().code(0);
         assert_eq!(team.show_args(&["cases"]).1["code"], "NO_TRAIL");
         assert_eq!(
             team.show_args(&["case-story", "c-000001"]).1["code"],

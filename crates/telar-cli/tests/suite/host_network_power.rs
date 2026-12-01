@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::bundled;
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -81,13 +82,10 @@ mod tests {
                 dir,
                 xdg,
             };
-            fs::write(w.dir.join("installation.ts"), inst).unwrap();
-            w.telar()
-                .args(["init", "./installation.ts"])
-                .assert()
-                .code(0);
+            let source = bundled(&w.dir, inst);
+            w.telar().args(["init", &source]).assert().code(0);
             let cfg = format!(
-                "import {{ acme as i }} from \"./installation.ts\";\nexport default i.config({{{config}}} as never);\n"
+                "import {{ acme as i }} from \"./acme.telar.json\";\nexport default i.config({{{config}}} as never);\n"
             );
             fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
             w
@@ -126,25 +124,25 @@ mod tests {
     fn net_inst(caps: &str, grants: &str) -> String {
         format!(
             concat!(
-                "import {{ PowerError, answer, contract, defineClass, defineInstallation, defineRunner, defineSource, fields, installation, protocol, role, step, t, type StandardSchema }} from \"telar/spec\";\n",
+                "import {{ PowerError, answer, contract, defineClass, defineInstallation, defineRunner, defineSource, fields, installation, protocol, role, step, t }} from \"telar/spec\";\n",
                 "import {{ caseStory, cases }} from \"telar/std\";\n",
                 "const w = role(\"worker\", {{ view: \"all\" }});\n",
                 "const ops = defineClass(\"ops\", {{ authorized: [w] }});\n",
                 "const work = protocol(\"work\", {{ data: fields({{ title: t.string({{ nonEmpty: true }}) }}), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", {{ from: \"open\", to: \"done\", needs: [answer(w, contract(\"empty\", {{}}))] }})] }});\n",
-                "const anyS: StandardSchema<Record<string, unknown>> = {{ \"~standard\": {{ version: 1, vendor: \"acme\", validate: (raw) => ({{ value: (raw ?? {{}}) as Record<string, unknown> }}) }} }};\n",
-                "const txt: StandardSchema<string> = {{ \"~standard\": {{ version: 1, vendor: \"acme\", validate: (raw) => typeof raw === \"string\" ? {{ value: raw }} : {{ issues: [{{ message: \"str\" }}] }} }} }};\n",
+                "const anyS = {{ \"~standard\": {{ version: 1, vendor: \"acme\", validate: (raw) => ({{ value: (raw ?? {{}}) }}) }} }};\n",
+                "const txt = {{ \"~standard\": {{ version: 1, vendor: \"acme\", validate: (raw) => typeof raw === \"string\" ? {{ value: raw }} : {{ issues: [{{ message: \"str\" }}] }} }} }};\n",
                 "const netRunner = defineRunner({{ id: \"acme/runner/net/1\", options: anyS,\n",
                 "  wake({{ options }}, p) {{\n",
                 "    if (options.catchAndThrow) {{ try {{ p.network({{ url: String(options.url) }}); }} catch {{ throw new Error(\"unrelated boom\"); }} }}\n",
-                "    if (typeof options.rawJson === \"string\") {{ const b = Reflect.get(globalThis, \"__telar_network\") as (s: string) => string; const r = JSON.parse(b(options.rawJson)) as {{ ok: boolean; code?: string; message?: string }}; if (!r.ok) throw new PowerError(r.code ?? \"POWER_ERROR\", r.message ?? \"err\"); return {{ ref: \"raw\", state: \"idle\" }}; }}\n",
-                "    const res = p.network({{ url: String(options.url), ...(options.method ? {{ method: options.method as \"GET\" | \"POST\" }} : {{}}), ...(options.authHeader ? {{ headers: {{ Authorization: String(options.authHeader) }} }} : {{}}), ...(options.bearerSecret ? {{ bearerSecret: String(options.bearerSecret) }} : {{}}) }});\n",
+                "    if (typeof options.rawJson === \"string\") {{ const b = Reflect.get(globalThis, \"__telar_network\"); const r = JSON.parse(b(options.rawJson)); if (!r.ok) throw new PowerError(r.code ?? \"POWER_ERROR\", r.message ?? \"err\"); return {{ ref: \"raw\", state: \"idle\" }}; }}\n",
+                "    const res = p.network({{ url: String(options.url), ...(options.method ? {{ method: options.method }} : {{}}), ...(options.authHeader ? {{ headers: {{ Authorization: String(options.authHeader) }} }} : {{}}), ...(options.bearerSecret ? {{ bearerSecret: String(options.bearerSecret) }} : {{}}) }});\n",
                 "    const ex = options.redirUrl ? p.network({{ url: String(options.redirUrl) }}) : undefined;\n",
                 "    return {{ ref: \"r-1\", state: \"idle\", holder: {{ status: String(res.status), body: res.body, hdr: res.headers[\"x-tag\"] ?? \"none\", timed: res.startedAt && res.endedAt ? \"yes\" : \"no\", ...(ex ? {{ redirStatus: String(ex.status), redirLoc: ex.headers.location ?? \"\" }} : {{}}) }} }};\n",
                 "  }}, poll: ({{ ref }}) => ({{ ref, state: \"idle\" }}), end: () => {{}} }});\n",
                 "const netSource = defineSource({{ id: \"acme/source/net/1\", options: anyS, event: {{ title: txt }},\n",
-                "  poll({{ options }}, p) {{ return (JSON.parse(p.network({{ url: String(options.url) }}).body) as {{ id: string; title: string }}[]).map((it) => ({{ key: it.id, at: \"2026-11-30T10:00:00Z\", data: {{ title: it.title }} }})); }} }});\n",
+                "  poll({{ options }}, p) {{ return JSON.parse(p.network({{ url: String(options.url) }}).body).map((it) => ({{ key: it.id, at: \"2026-11-30T10:00:00Z\", data: {{ title: it.title }} }})); }} }});\n",
                 "export const acme = defineInstallation({{ name: \"acme\", capabilities: {caps}, queries: [cases, caseStory], runners: [netRunner], sources: [netSource],\n",
-                "  spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work], roster: {{ seating: {{}}, caps: {{}}, grants: {grants} as never }} }}) }});\n",
+                "  spec: ({{ name }}) => installation({{ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work], roster: {{ seating: {{}}, caps: {{}}, grants: {grants} }} }}) }});\n",
                 "export const {{ declare, call }} = acme;\n",
             ),
             caps = caps,

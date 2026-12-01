@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::bundled;
     use assert_cmd::Command;
     use predicates::str::contains;
     use serde_json::Value;
@@ -24,14 +25,10 @@ mod tests {
             let config = root.join("team");
             fs::create_dir_all(&config).unwrap();
             let inlined: Vec<Value> = scenarios.iter().map(|name| inline(name)).collect();
-            fs::write(
-                config.join("installation.mjs"),
-                fixture::installation(&inlined),
-            )
-            .unwrap();
+            let source = bundled(&config, &fixture::installation(&inlined));
             let team = Self { root, config };
             team.telar(&team.config)
-                .args(["init", "./installation.mjs"])
+                .args(["init", &source])
                 .assert()
                 .success();
             team

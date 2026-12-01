@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::bundled;
     use assert_cmd::Command;
     use serde_json::Value;
     use std::fs;
@@ -49,15 +50,8 @@ mod tests {
             let mut perms = fs::metadata(&exec).unwrap().permissions();
             perms.set_mode(0o755);
             fs::set_permissions(&exec, perms).unwrap();
-            fs::write(
-                w.dir.join("installation.ts"),
-                INST.replace("GRANTS", grants),
-            )
-            .unwrap();
-            w.telar()
-                .args(["init", "./installation.ts"])
-                .assert()
-                .code(0);
+            let source = bundled(&w.dir, &INST.replace("GRANTS", grants));
+            w.telar().args(["init", &source]).assert().code(0);
             fs::write(w.dir.join("telar.config.ts"), CONFIG).unwrap();
             w
         }
@@ -94,12 +88,12 @@ mod tests {
     }
 
     const INST: &str = concat!(
-        "import { answer, contract, defineClass, defineInstallation, defineQuery, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { answer, contract, defineClass, defineInstallation, defineQuery, defineRunner, fields, installation, protocol, role, step, t } from \"telar/spec\";\n",
         "const w = role(\"worker\", { view: \"lineage\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, contract(\"empty\", {}))] })] });\n",
-        "const none: StandardSchema<Record<string, never>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: () => ({ value: {} }) } };\n",
-        "const row: StandardSchema<unknown> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (value) => ({ value }) } };\n",
+        "const none = { \"~standard\": { version: 1, vendor: \"acme\", validate: () => ({ value: {} }) } };\n",
+        "const row = { \"~standard\": { version: 1, vendor: \"acme\", validate: (value) => ({ value }) } };\n",
         "const modelCases = defineQuery({ name: \"model-cases\", sql: \"SELECT id FROM cases ORDER BY id\", row });\n",
         "const factCases = defineQuery({ name: \"fact-cases\", sql: \"SELECT DISTINCT case_id AS id FROM facts WHERE case_id IS NOT NULL ORDER BY id\", row });\n",
         "const held = defineQuery({ name: \"held\", sql: \"SELECT (SELECT state FROM cases WHERE id = c.case_id) AS state, count(*) AS facts FROM facts c WHERE c.case_id IS NOT NULL\", row });\n",
@@ -122,7 +116,7 @@ mod tests {
     );
 
     const CONFIG: &str = concat!(
-        "import { acme as installation } from \"./installation.ts\";\n",
+        "import { acme as installation } from \"./acme.telar.json\";\n",
         "export default installation.config({ name: \"acme\", initialCases: [{ kind: \"open\", protocol: \"work\", data: { title: \"A\" } }, { kind: \"open\", protocol: \"work\", data: { title: \"B\" } }],\n",
         "  seating: { runner: \"acme/runner/reader/1\", roles: { worker: { binding: \"case\" } } } } as never);\n",
     );
