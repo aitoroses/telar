@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.7.0](https://github.com/aitoroses/telar/compare/v0.6.0...v0.7.0) (2026-12-01)
+
+
+### Features
+
+* **std,core:** clean empty seat workspace dirs, report string length, deduplicate show brief ([81c8a20](https://github.com/aitoroses/telar/commit/81c8a2049c67d2afbd5b01f6095d9e76ddc88bef))
+* **std,core:** clean empty seat workspace dirs, report string length, deduplicate show brief ([af1d60c](https://github.com/aitoroses/telar/commit/af1d60c493f11756740d6af2f249b1a9ef22c98b))
+
+
+### Bug Fixes
+
+* **cli,host:** persist bound-reached, standing states, deduplicate wake prompt ([c5f1d2b](https://github.com/aitoroses/telar/commit/c5f1d2b032da8f9327c88e318ba8f8cba3134e94))
+* **cli,host:** persist bound-reached, standing states, deduplicate wake prompt ([9e78770](https://github.com/aitoroses/telar/commit/9e787706569221f4b5c604a7dcfe791cc82b6195))
+* **host:** include standing_only in SeatWork digest ([4cc7cec](https://github.com/aitoroses/telar/commit/4cc7cecf9bad2edc8cdf23167fc5b2fb2236008e))
+
 ## [0.6.0](https://github.com/aitoroses/telar/compare/v0.5.0...v0.6.0) (2026-12-01)
 
 
