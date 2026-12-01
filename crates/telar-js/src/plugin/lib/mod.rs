@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use telar_core::protocol::{Sha256Hex, parse_exact_json, sha256_bytes_hex};
 
-pub const DEFAULT_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_STACK_BYTES: usize = 1024 * 1024;
 
 const HOST_NS_GLOBAL: &str = "__telar_module_ns";

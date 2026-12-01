@@ -479,8 +479,13 @@ export default inst.config({ name });"#,
         assert_eq!(timed_out, JsError::TimedOut);
     }
 
-    const STREAM_PACK_MODULE: &str = r#"
-const payload = "x".repeat(120 * 1024);
+    const STREAM_ITEM_BYTES: usize = 256 * 1024;
+    const STREAM_PACK_COUNT: usize = DEFAULT_MEMORY_BYTES
+        .div_ceil(STREAM_ITEM_BYTES)
+        .saturating_add(16);
+
+    const STREAM_PACK_MODULE_TEMPLATE: &str = r#"
+const payload = "x".repeat(__ITEM_BYTES__);
 const cache = new WeakMap();
 function* makePack(count) {
   for (let i = 0; i < count; i += 1) {
@@ -516,12 +521,53 @@ export function call(frame) {
 "#;
 
     #[test]
+    fn standard_memory_limit_is_64_mib() {
+        assert_eq!(Limits::standard().memory_bytes, 64 * 1024 * 1024);
+        let alloc = verified(
+            r#"export const declare = { type: "declare", v: 1, name: "alloc", capabilities: [], opens: [], fills: ["input:p.go"], wraps: [] };
+export function call(frame) {
+  const buf = new Uint8Array(frame.args.bytes);
+  return { type: "answer", id: frame.id, value: { len: buf.byteLength } };
+}"#,
+        );
+        let mut plugin = JsPlugin::load(&alloc, Limits::standard(), || false).unwrap();
+        let above_old_limit: usize = 40 * 1024 * 1024;
+        let ok = plugin
+            .call_line(
+                &format!(
+                    r#"{{"type":"call","id":"a-1","point":"input:p.go","args":{{"bytes":{above_old_limit}}}}}"#
+                ),
+                || false,
+            )
+            .unwrap();
+        assert!(ok.contains(&format!(r#""len":{above_old_limit}"#)), "{ok}");
+
+        let above_new_limit = DEFAULT_MEMORY_BYTES.saturating_add(1);
+        let err = plugin
+            .call_line(
+                &format!(
+                    r#"{{"type":"call","id":"a-2","point":"input:p.go","args":{{"bytes":{above_new_limit}}}}}"#
+                ),
+                || false,
+            )
+            .unwrap_err();
+        let JsError::Runtime { message } = err else {
+            panic!("expected Runtime OOM error, got {err:?}");
+        };
+        assert!(message.contains("out of memory"), "{message}");
+    }
+
+    #[test]
     fn streamed_pack_exceeding_memory_limit_stays_flat_while_single_shot_ooms() {
-        let module = verified(STREAM_PACK_MODULE);
+        let source =
+            STREAM_PACK_MODULE_TEMPLATE.replace("__ITEM_BYTES__", &STREAM_ITEM_BYTES.to_string());
+        let module = verified(&source);
         let mut single = JsPlugin::load(&module, Limits::standard(), || false).unwrap();
         let err = single
             .call_line(
-                r#"{"type":"call","id":"one","point":"install:test","args":{"count":300}}"#,
+                &format!(
+                    r#"{{"type":"call","id":"one","point":"install:test","args":{{"count":{STREAM_PACK_COUNT}}}}}"#
+                ),
                 || false,
             )
             .unwrap_err();
@@ -531,8 +577,9 @@ export function call(frame) {
         assert!(message.contains("out of memory"), "{message}");
 
         let mut streamed = JsPlugin::load(&module, Limits::standard(), || false).unwrap();
-        let (count, total_bytes, early_peak, late_peak) = pull_streamed_pack(&mut streamed, 300);
-        assert_eq!(count, 300);
+        let (count, total_bytes, early_peak, late_peak) =
+            pull_streamed_pack(&mut streamed, STREAM_PACK_COUNT);
+        assert_eq!(count, STREAM_PACK_COUNT);
         assert!(
             total_bytes > DEFAULT_MEMORY_BYTES,
             "total_bytes={total_bytes} must exceed DEFAULT_MEMORY_BYTES={DEFAULT_MEMORY_BYTES}"
