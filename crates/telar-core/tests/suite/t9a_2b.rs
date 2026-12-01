@@ -1097,7 +1097,7 @@ mod tests {
 
     #[test]
     fn a_root_miss_case_replays_and_the_next_miss_opens_under_its_message_case() {
-        let raw = include_str!("fixtures/pre-miss-child-root-miss-trail.json");
+        let raw = include_str!("../fixtures/pre-miss-child-root-miss-trail.json");
         let mut w = world(&[], 2);
         let spare = take(&mut w.spare);
         w.eng = w.reopen(&fixture_store(raw)).unwrap();
