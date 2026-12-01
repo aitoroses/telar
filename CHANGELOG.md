@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.8.0](https://github.com/aitoroses/telar/compare/v0.7.0...v0.8.0) (2026-12-01)
+
+
+### Features
+
+* **cli,core:** auto-adopt config in host, report liveness, remove telar adopt ([d3b8812](https://github.com/aitoroses/telar/commit/d3b88124e20667d6e2be1671bd1181ff80a8233c))
+* **cli,core:** auto-adopt config in host, report liveness, remove telar adopt ([e8794a1](https://github.com/aitoroses/telar/commit/e8794a1913d2d34b2f2d0ea0c33978a2fedab24c))
+
+
+### Bug Fixes
+
+* **cli,sdk:** require saved route for displaced live refs and document idempotent end ([13e5e99](https://github.com/aitoroses/telar/commit/13e5e99ce5c71c81b68aefb08a295d5097b8b3f5))
+* **cli:** preserve displaced runner cleanup routes and commit per seat ([399f844](https://github.com/aitoroses/telar/commit/399f8443591bf9b085bb6180cb235c0fbec19a4c))
+* **core,cli:** replay legacy adoption facts, end displaced seats, scope binding check ([38a2709](https://github.com/aitoroses/telar/commit/38a2709e5f83d073dca22366fa385627f2bef8f0))
+
 ## [0.7.0](https://github.com/aitoroses/telar/compare/v0.6.0...v0.7.0) (2026-12-01)
 
 
