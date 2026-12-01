@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { checkRunner } from "../src/contract.js";
 import {
   defineRunner,
+  fakeRead,
   type RunnerReport,
   type StandardSchema,
   type WorldPowers,
@@ -41,6 +42,8 @@ const WORK = [
 ] as const;
 
 const OK_POWERS: WorldPowers = {
+  read: fakeRead(),
+  roots: {},
   process: (req) => ({
     exitCode: 0,
     stdout: req.args?.[0] === "spawn" ? "thread-1" : "{}",
@@ -48,6 +51,9 @@ const OK_POWERS: WorldPowers = {
     startedAt: "2026-11-30T10:00:00Z",
     endedAt: "2026-11-30T10:00:02Z",
   }),
+  network: () => {
+    throw new Error("unexpected network call");
+  },
 };
 
 function makeJsFakeRunner() {
@@ -141,6 +147,19 @@ describe("checkRunner (telar/contract)", () => {
     expect(rulesOf(brokenWith({ ref: "r-1", state: "idle", holder: { "": "claude" } }))).toContain(
       "holder",
     );
+    const typedSteal: RunnerReport = {
+      ref: "r-1",
+      state: "idle",
+      // @ts-expect-error telar reserves holder.ref for the report's ref
+      holder: { ref: "other" },
+    };
+    const stealsRef = checkRunner(brokenWith(typedSteal), {
+      options: {},
+      powers: OK_POWERS,
+    }).map((v) => v.message);
+    expect(stealsRef).toEqual(
+      expect.arrayContaining([expect.stringContaining("holder.ref is reserved")]),
+    );
     const badWorkItem = {
       id: "w-1",
       startedAt: "",
@@ -166,6 +185,8 @@ describe("checkRunner (telar/contract)", () => {
   it("passes directly for TS telar.std/runner/claude-code/1", () => {
     const calls: (readonly string[])[] = [];
     const claudePowers: WorldPowers = {
+      read: fakeRead(),
+      roots: {},
       process: (req) => {
         calls.push([req.executable, ...(req.args ?? [])]);
         return {
@@ -176,6 +197,9 @@ describe("checkRunner (telar/contract)", () => {
           startedAt: "2026-11-30T10:00:00Z",
           endedAt: "2026-11-30T10:00:02Z",
         };
+      },
+      network: () => {
+        throw new Error("unexpected network call");
       },
     };
     expect(

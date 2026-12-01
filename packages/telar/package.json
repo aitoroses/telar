@@ -1,7 +1,16 @@
 {
-  "name": "telar",
+  "name": "@aitoroses/telar",
   "version": "0.1.0",
   "description": "Typed authoring libraries compiling to telar.spec/1 and telar.scenario/1",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aitoroses/telar.git",
+    "directory": "packages/telar"
+  },
+  "bin": {
+    "telar-module": "./dist/node/telar-module.js"
+  },
   "files": [
     "dist",
     "README.md"
@@ -24,10 +33,14 @@
     "./contract": {
       "types": "./dist/contract.d.ts",
       "import": "./dist/contract.js"
+    },
+    "./build": {
+      "types": "./dist/node/build.d.ts",
+      "import": "./dist/node/build.js"
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && tsc -p tsconfig.node.json",
     "typecheck": "tsrs --noEmit -p tsconfig.build.json && tsrs --noEmit -p tsconfig.json",
     "lint": "oxlint --type-aware --deny-warnings",
     "fmt": "oxfmt",
@@ -39,9 +52,18 @@
     "oxfmt": "^0.80.0",
     "oxlint": "^1.95.0",
     "oxlint-tsgolint": "^7.0.2009",
+    "rolldown": "1.3.4",
     "tsrs": "7.1.0-beta.tsrs5",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
+  },
+  "peerDependencies": {
+    "rolldown": "^1.3.4"
+  },
+  "peerDependenciesMeta": {
+    "rolldown": {
+      "optional": true
+    }
   },
   "packageManager": "pnpm@12.21.0"
 }

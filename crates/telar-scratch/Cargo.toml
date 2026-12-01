@@ -1,6 +1,7 @@
 [package]
 name = "telar-scratch"
-version = "0.1.0"
+version.workspace = true
+license.workspace = true
 description = "The one way a test gets a temporary directory: removed when its guard is dropped."
 edition.workspace = true
 rust-version.workspace = true

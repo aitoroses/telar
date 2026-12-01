@@ -341,7 +341,7 @@ export interface ProcessGrantDecl {
   readonly argsPrefix?: readonly string[] | undefined;
 }
 
-export interface FilesGrantDecl {
+export interface RootGrantDecl {
   readonly root: string;
 }
 
@@ -350,6 +350,7 @@ export interface NetworkGrantDecl {
   readonly authority: string;
   readonly methods?: NonEmpty<HttpMethod> | undefined;
   readonly pathPrefixes?: NonEmpty<string> | undefined;
+  readonly secrets?: readonly string[] | undefined;
 }
 
 export interface GitGrantDecl {
@@ -359,9 +360,10 @@ export interface GitGrantDecl {
 
 export interface GranteeGrantsDecl {
   readonly process?: readonly ProcessGrantDecl[] | undefined;
-  readonly files?: readonly FilesGrantDecl[] | undefined;
+  readonly roots?: readonly RootGrantDecl[] | undefined;
   readonly network?: readonly NetworkGrantDecl[] | undefined;
   readonly clock?: boolean | undefined;
+  readonly read?: boolean | undefined;
   readonly git?: GitGrantDecl | undefined;
 }
 

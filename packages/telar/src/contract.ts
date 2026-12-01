@@ -1,4 +1,12 @@
+import {
+  decodeEvaluation,
+  isValidEvaluatorId,
+  type AnyEvaluator,
+  type EvaluatorArgs,
+} from "./evaluator.js";
 import { isValidObserverId, type AnyObserver, type Evidence, type Observed } from "./observer.js";
+import { isValidActionId, type RunnableAction } from "./pieces.js";
+import { fakeRead } from "./read.js";
 import { PowerError, hostWorldPowers, type WorldPowers } from "./powers.js";
 import {
   bindQuery,
@@ -201,6 +209,27 @@ export function checkObserver(
       out.push({ rule: "pure", message: `${where}: two observations of the same world differ` });
     }
   }
+  const poweredCase = fixture.cases.find((c) => c.powers !== undefined);
+  if (poweredCase !== undefined) {
+    try {
+      observer.dispatch(
+        {
+          observer: observer.id,
+          check: poweredCase.check,
+          args: poweredCase.args,
+          params: fixture.params,
+        },
+        UNGRANTED_POWERS,
+      );
+      out.push({ rule: "grant", message: "observer succeeded with ungranted powers" });
+    } catch (err) {
+      const code: unknown =
+        typeof err === "object" && err !== null ? Reflect.get(err, "code") : undefined;
+      if (code !== "GRANT_REFUSED") {
+        out.push({ rule: "grant", message: `expected GRANT_REFUSED, got ${String(code ?? err)}` });
+      }
+    }
+  }
   return out;
 }
 
@@ -233,10 +262,18 @@ const DEFAULT_SEAT: RunnerSeatRef = {
 const RUNNER_STATES: ReadonlySet<string> = new Set(["working", "idle", "ended"]);
 const REPORT_KEYS: ReadonlySet<string> = new Set(["ref", "state", "holder", "work"]);
 const WORK_KEYS: ReadonlySet<string> = new Set(["id", "startedAt", "endedAt", "readings"]);
+const refuseRead = (): never => {
+  throw new PowerError("GRANT_REFUSED", "read is not granted");
+};
 const UNGRANTED_POWERS: WorldPowers = {
+  roots: {},
   process: (req) => {
     throw new PowerError("GRANT_REFUSED", `process ${req.executable} is not granted`);
   },
+  network: (req) => {
+    throw new PowerError("GRANT_REFUSED", `network ${req.url} is not granted`);
+  },
+  read: { case: refuseRead, lineage: refuseRead, seats: refuseRead, query: refuseRead },
 };
 
 const isRec = (v: unknown): v is Readonly<Record<string, unknown>> =>
@@ -288,7 +325,9 @@ function checkRunnerReport(
     out.push({ rule: "holder", message: `${rule} holder must be an object` });
   else if (r.holder !== undefined) {
     for (const [k, v] of Object.entries(r.holder)) {
-      if (!k || typeof v !== "string" || !v)
+      if (k === "ref")
+        out.push({ rule: "holder", message: `${rule} holder.ref is reserved for telar` });
+      else if (!k || typeof v !== "string" || !v)
         out.push({ rule: "holder", message: `${rule} holder[${JSON.stringify(k)}] empty` });
     }
   }
@@ -346,6 +385,51 @@ export function checkRunner<Options>(
       typeof err === "object" && err !== null ? Reflect.get(err, "code") : undefined;
     if (code !== "GRANT_REFUSED")
       add("grant", `expected GRANT_REFUSED, got ${String(code ?? err)}`);
+  }
+  return out;
+}
+
+export interface EvaluatorFixture {
+  readonly cases: readonly { readonly args: EvaluatorArgs; readonly holds: boolean }[];
+}
+
+/** Evaluator contract (W67.5): the host records one call's {holds, evidence?} and replay trusts it. */
+export function checkEvaluator(
+  evaluator: AnyEvaluator,
+  fixture: EvaluatorFixture,
+): ContractViolation[] {
+  const out: ContractViolation[] = [];
+  if (!isValidEvaluatorId(evaluator.id)) {
+    out.push({
+      rule: "id",
+      message: `${evaluator.id} does not match <installation>/evaluator/<name>/<v>`,
+    });
+  }
+  const outcomes = new Set<boolean>();
+  for (const { args, holds } of fixture.cases) {
+    const at = JSON.stringify(args);
+    try {
+      const result = decodeEvaluation(evaluator.id, evaluator.evaluate(args));
+      const again = decodeEvaluation(evaluator.id, evaluator.evaluate(args));
+      outcomes.add(result.holds);
+      if (JSON.stringify(again) !== JSON.stringify(result)) {
+        out.push({ rule: "pure", message: `two evaluations of ${at} differ` });
+      }
+      if (result.holds !== holds) {
+        out.push({
+          rule: "decides",
+          message: `${at} holds ${String(result.holds)}, expected ${String(holds)}`,
+        });
+      }
+    } catch (err) {
+      out.push({ rule: "shape", message: `${at}: ${String(err)}` });
+    }
+  }
+  if (outcomes.size < 2) {
+    out.push({
+      rule: "decides",
+      message: "the fixture must reach both a holding and a failing result",
+    });
   }
   return out;
 }
@@ -466,4 +550,115 @@ export function checkQuery<Row, A extends QueryArgs>(
   } catch (err) {
     return [...out, { rule: "rows", message: err instanceof Error ? err.message : String(err) }];
   }
+}
+
+export interface ActionCase {
+  readonly input: Readonly<Record<string, unknown>>;
+  readonly powers?: WorldPowers;
+  /** The code the call refuses with; absent when the call succeeds. */
+  readonly code?: string;
+}
+
+export interface ActionFixture {
+  readonly cases: readonly ActionCase[];
+}
+
+type ActionOutcome =
+  | { readonly kind: "ok"; readonly output: unknown }
+  | { readonly kind: "refused"; readonly code: string }
+  | { readonly kind: "bare"; readonly message: string };
+
+const ERROR_CODE_RE = /^[A-Z][A-Z0-9_]*$/;
+
+function attempt(
+  action: RunnableAction,
+  input: ActionCase["input"],
+  powers: WorldPowers,
+): ActionOutcome {
+  try {
+    return { kind: "ok", output: action.run(input, powers) };
+  } catch (err) {
+    const code: unknown =
+      typeof err === "object" && err !== null ? Reflect.get(err, "code") : undefined;
+    if (typeof code === "string" && ERROR_CODE_RE.test(code)) return { kind: "refused", code };
+    return { kind: "bare", message: String(err) };
+  }
+}
+
+function outcomeText(outcome: ActionOutcome): string {
+  return outcome.kind === "ok"
+    ? "success"
+    : outcome.kind === "refused"
+      ? outcome.code
+      : "a bare error";
+}
+
+function ungrantedPowers(): { readonly powers: WorldPowers; readonly touched: () => boolean } {
+  let touched = false;
+  const powers: WorldPowers = Object.freeze({
+    roots: {},
+    process: (): never => {
+      touched = true;
+      throw new PowerError("GRANT_REFUSED", "the contract grants no process power");
+    },
+    network: (): never => {
+      touched = true;
+      throw new PowerError("GRANT_REFUSED", "the contract grants no network power");
+    },
+    read: fakeRead(),
+  });
+  return { powers, touched: () => touched };
+}
+
+/**
+ * The action contract: what the host relies on when it runs an action and records its outcome.
+ * Each case runs one input in a world the case supplies and names the code it refuses with, if any.
+ */
+export function checkAction(action: RunnableAction, fixture: ActionFixture): ContractViolation[] {
+  const out: ContractViolation[] = [];
+  if (!isValidActionId(action.id)) {
+    out.push({ rule: "id", message: `${action.id} does not match <namespace>/action/<name>/<v>` });
+  }
+  for (const c of fixture.cases) {
+    const where = JSON.stringify(c.input);
+    const powers = c.powers ?? hostWorldPowers();
+    const first = attempt(action, c.input, powers);
+    if (first.kind === "bare") {
+      out.push({
+        rule: "outcome",
+        message: `${where}: threw ${first.message} without an UPPER_SNAKE code`,
+      });
+    }
+    if (
+      first.kind === "ok" &&
+      JSON.stringify(JSON.parse(JSON.stringify(first.output))) !== JSON.stringify(first.output)
+    ) {
+      out.push({
+        rule: "outcome",
+        message: `${where}: the output does not round-trip through JSON`,
+      });
+    }
+    if (outcomeText(first) !== (c.code ?? "success")) {
+      out.push({
+        rule: "outcome",
+        message: `${where}: ${outcomeText(first)}, expected ${c.code ?? "success"}`,
+      });
+    }
+    const again = attempt(action, c.input, powers);
+    if (outcomeText(again) !== outcomeText(first)) {
+      out.push({
+        rule: "repeat",
+        message: `${where}: ${outcomeText(first)}, then ${outcomeText(again)}`,
+      });
+    }
+    const ungranted = ungrantedPowers();
+    const refused = attempt(action, c.input, ungranted.powers);
+    if (ungranted.touched() && outcomeText(refused) !== "GRANT_REFUSED") {
+      out.push({
+        rule: "grant",
+        message: `${where}: with no grant it ended in ${outcomeText(refused)}, not GRANT_REFUSED`,
+      });
+    }
+  }
+  return out;
 }

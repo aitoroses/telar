@@ -2,6 +2,12 @@
 
 Typed who-does-what authoring library compiling directly to `telar.spec/1` JSON. Zero runtime dependencies, zero `node:*` imports (runs in QuickJS and Node), type-checked by `tsrs`.
 
+The npm package is `@aitoroses/telar`. Install it under the name `telar`, at the version of your `telar` binary, so every `telar/*` import resolves:
+
+```sh
+pnpm add -D telar@npm:@aitoroses/telar@<version>
+```
+
 > Note for repositories using `oxlint` with `unicorn`: disable `"unicorn/no-thenable": "off"` so steps can write `then: [...]` without `[THEN]` shims (`then` is an array of effects, not a Promise).
 
 ## One example per construct
@@ -92,10 +98,10 @@ const irreversible = defineClass("irreversible", {
 });
 ```
 
-### 4. World effects (`check`, `action`)
+### 4. World effects (`check`, `defineAction`)
 
 ```ts
-import { action, check } from "telar/spec";
+import { check, defineAction } from "telar/spec";
 
 const repoHead = contract("repo-head", { repo: nonEmpty, head: nonEmpty });
 const empty = contract("empty", {});
@@ -106,13 +112,17 @@ const ladderPolicy = check("clarity.policy", {
   evaluator: "telar.std/ladder/1",
 });
 
-const publish = action("releases/action/publish/1", {
+const publish = defineAction({
+  id: "releases/action/publish/1",
   input: repoHead,
   output: empty,
   class: irreversible,
   reversible: false,
+  run: () => ({}),
 });
 ```
+
+An action is its step handle and its implementation: `run(input, powers)` returns the declared `output`, or throws `ActionError(code, message)`. List it in `defineInstallation({ actions })`, with any std action from `stdActions` (`telar/std`) a step calls. See [docs/reference/actions.md](../../docs/reference/actions.md).
 
 ### 5. Case fields (`fields`, `engine`, `field`) and value refs (`fromAnswer`, `seat`, `cause`, `literal`)
 
@@ -271,6 +281,8 @@ const spec = compile(
 
 `pack` and `test` both hold scenarios. `install:pack` runs in `telar check` against the team's own configuration, so it proves that this configuration works. `install:test` holds the author's scenarios and trail proofs for `telar test`: each proof runs a declared query with its `args` on the scenario's trail, and its decoded rows must equal `rows`. Other names in `fills` answer the scenario extension points the spec declares.
 
+A computed check that the installation decides names an evaluator declared with `defineEvaluator({ id: "<installation>/evaluator/<name>/<v>", evaluate })` and listed in `defineInstallation({ evaluators })`. A raw `check:` fill is refused. See [docs/reference/evaluators.md](../../docs/reference/evaluators.md).
+
 A send hook (`hooks.send`) fill reads its args with `decodeSendHookArgs` and returns a `SendVerdict` (`{ allow: true }` or `{ allow: false, reason }`). Both decoders throw `PluginCallError` naming the bad field, so `call` answers with an error frame:
 
 ```ts
@@ -280,6 +292,15 @@ fills: {
     return input.toRole === "lead" ? { allow: true } : { allow: false, reason: "leads only" };
   },
 },
+```
+
+### 11. Building the installation module (`telar/build`, `telar-module`)
+
+telar loads one ES module that imports only `telar/spec`, `telar/std` and `telar/scenario`. `telar-module <entry> [--out <file>]` bundles your entry with rolldown (an optional peer dependency: install `rolldown` beside `telar` to use it) into that module, keeps the three SDK specifiers external, and drops code your exports never reach (Node imports included). `buildModule(entry)` from `telar/build` does the same and returns the module text. Its first line stamps the SDK that made it, `// telar-sdk @aitoroses/telar@<version>`. Then `telar build <module.mjs> <types.d.mts>` refuses a module whose stamp is missing or names another version (`BUILD_SDK`), refuses any other import, and packs the module and your declarations into `<name>.telar.json`:
+
+```sh
+telar-module installation.ts --out installation.mjs
+telar build installation.mjs installation.d.mts --out dist
 ```
 
 ## Porting from guild's old spec compiler

@@ -19,6 +19,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/contract.ts"),
     ),
     (
+        "evaluator.ts",
+        include_str!("../../../../../packages/telar/src/evaluator.ts"),
+    ),
+    (
         "guide.ts",
         include_str!("../../../../../packages/telar/src/guide.ts"),
     ),
@@ -41,6 +45,10 @@ const SDK_FILES: &[(&str, &str)] = &[
     (
         "powers.ts",
         include_str!("../../../../../packages/telar/src/powers.ts"),
+    ),
+    (
+        "read.ts",
+        include_str!("../../../../../packages/telar/src/read.ts"),
     ),
     (
         "query.ts",
@@ -99,12 +107,20 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/spec.ts"),
     ),
     (
+        "standard-schema.ts",
+        include_str!("../../../../../packages/telar/src/standard-schema.ts"),
+    ),
+    (
         "std.ts",
         include_str!("../../../../../packages/telar/src/std.ts"),
     ),
     (
         "std/accuracy.ts",
         include_str!("../../../../../packages/telar/src/std/accuracy.ts"),
+    ),
+    (
+        "std/actions.ts",
+        include_str!("../../../../../packages/telar/src/std/actions.ts"),
     ),
     (
         "std/ack.ts",
@@ -123,12 +139,32 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/std/compare.ts"),
     ),
     (
+        "std/git-workspace.ts",
+        include_str!("../../../../../packages/telar/src/std/git-workspace.ts"),
+    ),
+    (
         "std/judgment.ts",
         include_str!("../../../../../packages/telar/src/std/judgment.ts"),
     ),
     (
+        "std/observe-command.ts",
+        include_str!("../../../../../packages/telar/src/std/observe-command.ts"),
+    ),
+    (
+        "std/observe-github-checks.ts",
+        include_str!("../../../../../packages/telar/src/std/observe-github-checks.ts"),
+    ),
+    (
+        "std/observe-http-status.ts",
+        include_str!("../../../../../packages/telar/src/std/observe-http-status.ts"),
+    ),
+    (
         "std/plan.ts",
         include_str!("../../../../../packages/telar/src/std/plan.ts"),
+    ),
+    (
+        "std/queries.ts",
+        include_str!("../../../../../packages/telar/src/std/queries.ts"),
     ),
     (
         "std/reading.ts",

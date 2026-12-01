@@ -11,6 +11,7 @@ use super::engine_ops::{
     stage_answer_step, stage_bound_answer, stage_direct_message,
 };
 use super::queries::ack_debt;
+use super::read::ReadScope;
 use super::rule_version::RuleVersion;
 use super::{
     CasePhase, CaseSnapshot, CaseTable, ReplayError, WorldReducer, proto_for, recorded_answers,
@@ -267,7 +268,11 @@ impl RecordedSendGate {
 }
 
 impl SendGate for RecordedSendGate {
-    fn decide(&mut self, input: &SendInput) -> Result<SendVerdict, GateError> {
+    fn decide(
+        &mut self,
+        input: &SendInput,
+        _read: &ReadScope<'_>,
+    ) -> Result<SendVerdict, GateError> {
         let failed = |message: String| GateError::Failed { message };
         let obs = (self.recorded.pop_front())
             .ok_or_else(|| failed(String::from("no recorded hook observation left to consume")))?;

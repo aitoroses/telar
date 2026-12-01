@@ -17,11 +17,11 @@ lock=""
 
 release() {
   if [ -n "$lock" ]; then
-    local held_lock="$lock"
+    local held_lock="$lock" pid=""
     lock=""
-    if [ ! -e "$held_lock/pid" ] || [ "$(cat "$held_lock/pid" 2>/dev/null || true)" = "$$" ]; then
-      rm -f "$held_lock/pid" "$held_lock/pid.$$"
-      rmdir "$held_lock" 2>/dev/null || true
+    read -r pid 2>/dev/null <"$held_lock" || true
+    if [ "$pid" = "$$" ]; then
+      rm -f "$held_lock"
     fi
   fi
 }
@@ -30,24 +30,27 @@ trap release EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+claim() {
+  (set -C && printf '%s\n' "$$" >"$1") 2>/dev/null
+}
+
 clear_slot() {
-  rm -f "$1/pid"
-  rmdir "$1" 2>/dev/null || true
+  rm -f "$1" 2>/dev/null || true
 }
 
 missing=()
 live_pid=""
 cleared=0
 check_slot() {
-  local i="$1" slot="$base.$1" pid
+  local i="$1" slot="$base.$1" pid="" again=""
   live_pid=""
-  [ -d "$slot" ] || return 0
-  pid="$(cat "$slot/pid" 2>/dev/null || true)"
+  [ -e "$slot" ] || return 0
+  read -r pid 2>/dev/null <"$slot" || true
   if [[ "$pid" =~ ^[0-9]+$ ]]; then
     missing[i]=0
     if kill -0 "$pid" 2>/dev/null; then
       live_pid="$pid"
-    elif [ "$(cat "$slot/pid" 2>/dev/null || true)" = "$pid" ]; then
+    elif read -r again 2>/dev/null <"$slot" && [ "$again" = "$pid" ]; then
       clear_slot "$slot"
       cleared=1
     fi
@@ -64,7 +67,7 @@ check_slot() {
 announced=""
 while [ -z "$lock" ]; do
   for i in $(seq 1 "$slots"); do
-    if mkdir "$base.$i" 2>/dev/null; then
+    if claim "$base.$i"; then
       lock="$base.$i"
       break
     fi
@@ -87,8 +90,5 @@ while [ -z "$lock" ]; do
   fi
   [ "$cleared" -eq 1 ] || sleep 1
 done
-
-printf '%s\n' "$$" >"$lock/pid.$$"
-mv -f "$lock/pid.$$" "$lock/pid"
 
 "$@"

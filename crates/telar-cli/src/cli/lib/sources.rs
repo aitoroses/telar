@@ -1,5 +1,6 @@
 use super::config::HostConfig;
 use super::draft::OpenedTrail;
+use super::home::InstallationHome;
 use super::js_transport::JsTransport;
 use super::refusal::cli_refusal;
 use super::runner_impl::InstallationWorld;
@@ -7,107 +8,19 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::iter;
-use telar_core::case::{OpenCaseRequest, Refusal};
-use telar_core::protocol::{
-    DataMap, ExactJson, InstallationSpec, NonEmptyString, ProtocolName, data_map_to_value,
-    parse_exact_json,
-};
-use telar_core::trail::{Fact, OpenOrigin, SourceEvent, TrailStore};
-use telar_core::world::Clock;
+use telar_core::case::Refusal;
+use telar_core::protocol::{InstallationSpec, ProtocolName, data_map_to_value, parse_exact_json};
 use telar_powers::process::CallDeadline;
 use telar_scenario::plugin::{PluginTransport, StdioFrame};
-use telar_std::host::format_utc_iso;
-
-const RESERVED_OPENS: [&str; 2] = ["parent", "predecessor"];
+use telar_std::host::{SourceInstance, parse_sources, poll_source};
 
 type DeclaredSources = BTreeMap<String, Vec<String>>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SourceInstance {
-    pub name: String,
-    pub source: String,
-    pub options: DataMap,
-    pub protocol: String,
-    pub data: DataMap,
-}
-
-pub(super) fn parse_sources(raw: Option<&ExactJson>) -> Result<Vec<SourceInstance>, String> {
-    let Some(val) = raw else {
-        return Ok(Vec::new());
-    };
-    let map = val
-        .as_object()
-        .ok_or_else(|| String::from("sources must be an object of named instances"))?;
-    map.iter()
-        .map(|(name, item)| parse_instance(name, item))
-        .collect()
-}
-
-fn object<'a>(
-    val: &'a ExactJson,
-    path: &str,
-    allowed: &[&str],
-) -> Result<&'a BTreeMap<String, ExactJson>, String> {
-    let map = val
-        .as_object()
-        .ok_or_else(|| format!("{path} must be an object"))?;
-    if let Some(key) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
-        let why = if RESERVED_OPENS.contains(&key.as_str()) {
-            "is reserved and not built yet"
-        } else {
-            "is not a known field"
-        };
-        return Err(format!("{path}.{key} {why}"));
-    }
-    Ok(map)
-}
-
-fn parse_instance(name: &str, item: &ExactJson) -> Result<SourceInstance, String> {
-    let path = format!("sources.{name}");
-    let map = object(item, &path, &["source", "options", "opens"])?;
-    let source = map
-        .get("source")
-        .and_then(ExactJson::as_str)
-        .ok_or_else(|| format!("{path}.source must be a source id"))?;
-    let options = match map.get("options") {
-        Some(o) => o
-            .as_object()
-            .ok_or_else(|| format!("{path}.options must be an object"))?
-            .clone(),
-        None => DataMap::new(),
-    };
-    let opens_path = format!("{path}.opens");
-    let opens = object(
-        map.get("opens")
-            .ok_or_else(|| format!("{opens_path} is required"))?,
-        &opens_path,
-        &["protocol", "data"],
-    )?;
-    let protocol = opens
-        .get("protocol")
-        .and_then(ExactJson::as_str)
-        .ok_or_else(|| format!("{opens_path}.protocol must be a protocol name"))?;
-    let data = match opens.get("data") {
-        Some(d) => d
-            .as_object()
-            .ok_or_else(|| format!("{opens_path}.data must be an object"))?
-            .clone(),
-        None => DataMap::new(),
-    };
-    Ok(SourceInstance {
-        name: name.to_owned(),
-        source: source.to_owned(),
-        options,
-        protocol: protocol.to_owned(),
-        data,
-    })
-}
 
 fn invalid_source(message: impl Into<String>, fix: impl Into<String>) -> Refusal {
     cli_refusal("INVALID_SOURCE", message, fix)
 }
 
-fn ask(transport: &mut JsTransport, point: &str, args: Value) -> Result<Value, String> {
+pub(super) fn ask(transport: &mut JsTransport, point: &str, args: Value) -> Result<Value, String> {
     let call = StdioFrame::Call {
         id: point.to_owned(),
         point: point.to_owned(),
@@ -219,8 +132,14 @@ fn admit_options(
     let fix = format!("Fix {path}.options in telar.config.ts.");
     let value = ask(transport, "install:source-admit", args)
         .map_err(|m| invalid_source(format!("{path}.options: {m}"), fix.clone()))?;
+    admit_issue(&value, "options").map_or(Ok(()), |issue| {
+        Err(invalid_source(format!("{path}.{issue}"), fix))
+    })
+}
+
+pub(super) fn admit_issue(value: &Value, root: &str) -> Option<String> {
     if value.get("ok").and_then(Value::as_bool) == Some(true) {
-        return Ok(());
+        return None;
     }
     let first = value
         .get("issues")
@@ -230,15 +149,12 @@ fn admit_options(
         .and_then(|i| i.get("path"))
         .and_then(Value::as_array)
         .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).collect());
-    let at = iter::once("options")
-        .chain(segs)
-        .collect::<Vec<_>>()
-        .join(".");
+    let at = iter::once(root).chain(segs).collect::<Vec<_>>().join(".");
     let msg = first
         .and_then(|i| i.get("message"))
         .and_then(Value::as_str)
-        .unwrap_or("invalid option");
-    Err(invalid_source(format!("{path}.{at}: {msg}"), fix))
+        .unwrap_or("invalid");
+    Some(format!("{at}: {msg}"))
 }
 
 #[derive(Default)]
@@ -267,138 +183,27 @@ impl SourceReports {
     }
 }
 
-#[derive(Default)]
-struct Recorded {
-    keys: BTreeSet<String>,
-    last: Option<(String, String)>,
-}
-
-fn recorded_events(opened: &OpenedTrail) -> Result<BTreeMap<String, Recorded>, String> {
-    let stored = opened
-        .engine
-        .store()
-        .read_all()
-        .map_err(|e| format!("TRAIL_ERROR: {e}"))?;
-    let mut out: BTreeMap<String, Recorded> = BTreeMap::new();
-    for entry in stored.into_iter().filter_map(|row| row.check().ok()) {
-        if let Fact::CaseOpened {
-            origin: OpenOrigin::Source(event),
-            ..
-        } = entry.fact()
-        {
-            let rec = out.entry(event.instance.as_str().to_owned()).or_default();
-            rec.keys.insert(event.key.as_str().to_owned());
-            rec.last = Some((event.key.as_str().to_owned(), event.at.as_str().to_owned()));
-        }
-    }
-    Ok(out)
-}
-
 pub(super) fn poll_sources(
     opened: &mut OpenedTrail,
     config: &HostConfig,
+    home: &InstallationHome,
     reports: &mut SourceReports,
     err: &mut impl Write,
 ) -> Result<(), String> {
     if config.sources.is_empty() {
         return Ok(());
     }
-    let mut recorded = recorded_events(opened)?;
-    let now = format_utc_iso(opened.engine.clock_mut().now_utc_ms().as_i64());
-    let mut world = match InstallationWorld::open(config) {
+    let mut world = match InstallationWorld::open(config, home) {
         Ok(world) => world,
         Err(message) => return reports.report(err, "*", "", message),
     };
     for inst in &config.sources {
-        let rec = recorded.entry(inst.name.clone()).or_default();
-        let mut args = json!({
-            "source": inst.source,
-            "now": now,
-            "options": data_map_to_value(&inst.options),
+        let poll = poll_source(&mut opened.engine, inst, |point, args| {
+            world.exchange(point, args)
         });
-        if let (Some((key, at)), Some(obj)) = (&rec.last, args.as_object_mut()) {
-            obj.insert(String::from("last"), json!({ "key": key, "at": at }));
-        }
-        match world.exchange("source:poll", args) {
-            Ok(reply) => open_events(opened, inst, &reply, rec, (reports, err))?,
-            Err(message) => reports.report(err, &inst.name, "", message)?,
+        for problem in poll.problems {
+            reports.report(err, &inst.name, &problem.key, problem.message)?;
         }
     }
     Ok(())
-}
-
-fn open_events(
-    opened: &mut OpenedTrail,
-    inst: &SourceInstance,
-    reply: &Value,
-    rec: &mut Recorded,
-    (reports, err): (&mut SourceReports, &mut impl Write),
-) -> Result<(), String> {
-    let list = |field: &str| {
-        reply
-            .get(field)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-    };
-    for issue in list("invalid") {
-        let key = issue.get("key").and_then(Value::as_str).unwrap_or("");
-        let msg = issue.get("message").and_then(Value::as_str).unwrap_or("");
-        reports.report(err, &inst.name, key, format!("SOURCE_EVENT_INVALID: {msg}"))?;
-    }
-    for event in list("events") {
-        let key = event.get("key").and_then(Value::as_str).unwrap_or("");
-        if rec.keys.contains(key) {
-            continue;
-        }
-        match open_event(opened, inst, &event) {
-            Ok(at) => {
-                rec.keys.insert(key.to_owned());
-                rec.last = Some((key.to_owned(), at));
-            }
-            Err(message) => reports.report(err, &inst.name, key, message)?,
-        }
-    }
-    Ok(())
-}
-
-fn open_event(
-    opened: &mut OpenedTrail,
-    inst: &SourceInstance,
-    event: &Value,
-) -> Result<String, String> {
-    let text = |field: &str| {
-        event
-            .get(field)
-            .and_then(Value::as_str)
-            .and_then(|s| NonEmptyString::new(s).ok())
-            .ok_or_else(|| format!("SOURCE_EVENT_INVALID: {field} must be a non-empty string"))
-    };
-    let (key, at) = (text("key")?, text("at")?);
-    let event_data = event.get("data").cloned().unwrap_or_else(|| json!({}));
-    let parsed = parse_exact_json(&event_data.to_string())
-        .map_err(|e| format!("SOURCE_EVENT_INVALID: {e}"))?;
-    let mut data = inst.data.clone();
-    data.extend(parsed.as_object().cloned().unwrap_or_default());
-    let protocol = ProtocolName::new(inst.protocol.as_str())
-        .map_err(|e| format!("SOURCE_OPEN_REFUSED: {e}"))?;
-    let named = |s: &str| NonEmptyString::new(s).map_err(|e| format!("SOURCE_OPEN_REFUSED: {e}"));
-    let origin = SourceEvent {
-        instance: named(&inst.name)?,
-        source: named(&inst.source)?,
-        key,
-        at: at.clone(),
-    };
-    let request = OpenCaseRequest {
-        protocol,
-        parent: None,
-        for_role: None,
-        scope: None,
-        data,
-    };
-    opened
-        .engine
-        .open_case_from_source(request, origin)
-        .map_err(|e| format!("SOURCE_OPEN_REFUSED: {}: {e}", e.code()))?;
-    Ok(at.as_str().to_owned())
 }

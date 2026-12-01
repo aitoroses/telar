@@ -1,3 +1,4 @@
+use core::fmt::{self, Display, Formatter};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use telar_core::case::{CasePhase, CheckOutcome, RoleAvailability};
@@ -8,12 +9,13 @@ use telar_core::protocol::{
 use telar_core::seat::SeatLabels;
 use telar_core::trail::CheckEvidence;
 use telar_core::world::{HttpMethod, NetworkScheme, TimestampMs};
-use telar_std::host::RunnerReport;
+use telar_std::host::{RunnerReport, SourceInstance};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationIssue {
     pub path: String,
     pub message: String,
+    pub code: Option<&'static str>,
 }
 
 impl ValidationIssue {
@@ -22,6 +24,24 @@ impl ValidationIssue {
         Self {
             path: path.to_owned(),
             message: message.into(),
+            code: None,
+        }
+    }
+
+    #[must_use]
+    pub fn coded(path: &str, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code: Some(code),
+            ..Self::new(path, message)
+        }
+    }
+}
+
+impl Display for ValidationIssue {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self.code {
+            Some(code) => write!(f, "{} [{code}]: {}", self.path, self.message),
+            None => write!(f, "{}: {}", self.path, self.message),
         }
     }
 }
@@ -56,7 +76,18 @@ pub struct ScenarioWorld {
     pub seats: BTreeMap<RoleName, Vec<ScriptedSeatReply>>,
     pub actions: BTreeMap<ActionId, ActionStub>,
     pub network: Vec<NetworkStub>,
+    pub process: Option<Vec<ProcessStub>>,
     pub unsupported_fields: Vec<UnsupportedNotice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessStub {
+    pub executable: String,
+    pub args: Option<Vec<String>>,
+    pub stdin: Option<String>,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +214,9 @@ pub enum ScenarioInput {
     },
     Adopt {
         spec: Box<InstallationSpec>,
+    },
+    SourcePoll {
+        instance: Box<SourceInstance>,
     },
     Extension {
         kind: NamespacedName,

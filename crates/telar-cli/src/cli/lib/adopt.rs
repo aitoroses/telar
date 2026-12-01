@@ -1,14 +1,16 @@
 use super::Streams;
-use super::action_admit::admit_actions;
 use super::configuration::{admit_spec, installation_call};
+use super::context::Context;
 use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail_from};
 use super::home::{CliEnv, InstallationHome};
-use super::installation::{evaluate_locked_config, verified_installation};
+use super::installation::{evaluate_locked_config_in, verified_installation_in};
 use super::js_transport::JsTransport;
 use super::plugins::InstallationSource;
 use super::refusal::{cli_refusal, render_refusal};
+use super::seam_ids::admit_seam_ids;
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
+use std::path::Path;
 use std::rc::Rc;
 use telar_core::case::{AdoptionPlan, Refusal};
 use telar_core::protocol::{ExactJson, InstallationSpec, RosterHash, StoredInstallationSpec};
@@ -17,6 +19,7 @@ use telar_core::trail::Entry;
 use telar_core::world::SendGate;
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_scenario::plugin::StdioSendGate;
+use telar_std::host::SeatAddress;
 
 type OptionalSendGate = Option<Box<dyn SendGate>>;
 
@@ -29,10 +32,12 @@ pub(super) fn parse_adopt_args(rest: &[String]) -> Result<(), String> {
 }
 
 pub(super) fn cmd_adopt<O: Write, E: Write>(
+    context: &Context,
+    dir: &Path,
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    match run_adopt(cli_env, streams.err) {
+    match run_adopt((context, dir), cli_env, streams.err) {
         Ok(rendered) => {
             writeln!(streams.out, "{rendered}")?;
             Ok(ExitCode::SUCCESS)
@@ -44,15 +49,19 @@ pub(super) fn cmd_adopt<O: Write, E: Write>(
     }
 }
 
-fn run_adopt(cli_env: &CliEnv, err: &mut impl Write) -> Result<String, Refusal> {
-    let evaluated = evaluate_locked_config()?;
+fn run_adopt(
+    (context, dir): (&Context, &Path),
+    cli_env: &CliEnv,
+    err: &mut impl Write,
+) -> Result<String, Refusal> {
+    let evaluated = evaluate_locked_config_in(dir)?;
     let name = config_name(&evaluated.value)?;
-    let spec = load_candidate_spec(&evaluated.value)?;
-    admit_actions(&spec)?;
+    let spec = load_candidate_spec(dir, &evaluated.value)?;
+    admit_seam_ids(&spec)?;
     let home = InstallationHome::resolve(&name, cli_env)
         .map_err(|msg| cli_refusal("HOME_ERROR", msg, "check XDG directories and configuration"))?;
     let data = home
-        .data_files()
+        .share_files()
         .map_err(|msg| cli_refusal("HOME_ERROR", msg, "check installation home permissions"))?;
     if !data
         .exists("trail.sqlite")
@@ -67,20 +76,19 @@ fn run_adopt(cli_env: &CliEnv, err: &mut impl Write) -> Result<String, Refusal> 
     let trail = home
         .trail_path_str()
         .map_err(|msg| cli_refusal("TRAIL_ERROR", msg, "check installation home path"))?;
-    let mut opened = open_trail_from(&trail, TrailMode::ReadWrite, InstallationSource::Cwd)
+    let mut opened = open_trail_from(&trail, TrailMode::ReadWrite, InstallationSource::Dir(dir))
         .map_err(|msg| cli_refusal("TRAIL_ERROR", msg, "check trail.sqlite and telar.lock"))?;
-    let result = adopt_on_trail(&mut opened, &name, spec, cli_env);
+    let result = adopt_on_trail(&mut opened, spec, context.seat());
     drop(close_plugins(&opened.plugins, err));
     result
 }
 
 fn adopt_on_trail(
     opened: &mut OpenedTrail,
-    name: &str,
     spec: InstallationSpec,
-    cli_env: &CliEnv,
+    named: Option<&SeatAddress>,
 ) -> Result<String, Refusal> {
-    let seat = resolve_governing_seat(opened, name, &spec, cli_env)?;
+    let seat = resolve_governing_seat(opened, &spec, named)?;
     let plan = opened
         .engine
         .plan_adoption(&spec, &seat)
@@ -120,25 +128,11 @@ fn build_adopt_gate(
 
 fn resolve_governing_seat(
     opened: &OpenedTrail,
-    name: &str,
     spec: &InstallationSpec,
-    cli_env: &CliEnv,
+    named: Option<&SeatAddress>,
 ) -> Result<SeatId, Refusal> {
-    if let Some(addr) = cli_env
-        .seat_address()
-        .map_err(|msg| cli_refusal("INVALID_SEAT", msg, "set TELAR_SEAT=<name>/<seat>"))?
-    {
-        if addr.installation != name {
-            return Err(cli_refusal(
-                "INVALID_SEAT",
-                format!(
-                    "TELAR_SEAT targets installation {:?}, expected {name:?}",
-                    addr.installation
-                ),
-                "set TELAR_SEAT=<name>/<seat> for this installation",
-            ));
-        }
-        return SeatId::new(&addr.seat)
+    if let Some(address) = named {
+        return SeatId::new(&address.seat)
             .map_err(|e| cli_refusal("INVALID_SEAT", e.to_string(), "set a valid seat id"));
     }
     let mut eligible = opened.engine.adopting_seats(spec);
@@ -177,7 +171,7 @@ fn config_name(raw: &ExactJson) -> Result<String, Refusal> {
         })
 }
 
-fn load_candidate_spec(raw: &ExactJson) -> Result<InstallationSpec, Refusal> {
+fn load_candidate_spec(dir: &Path, raw: &ExactJson) -> Result<InstallationSpec, Refusal> {
     if let Some(spec_raw) = raw.get("spec").cloned() {
         return StoredInstallationSpec::from_exact(spec_raw)
             .admit()
@@ -190,7 +184,7 @@ fn load_candidate_spec(raw: &ExactJson) -> Result<InstallationSpec, Refusal> {
                 cli_refusal("INVALID_SPEC", detail, "fix the spec and run telar check")
             });
     }
-    let Some((_, module)) = verified_installation()? else {
+    let Some((_, module)) = verified_installation_in(dir)? else {
         return Err(cli_refusal(
             "INVALID_CONFIG",
             String::from("configuration exports neither spec nor an installation module"),

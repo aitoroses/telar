@@ -4,40 +4,43 @@ use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, live_clock, lock_for_write,
     open_trail_with, send_gate_for_spec,
 };
-use super::effect_adapters::{GrantedHttpExecutor, GrantedProcessExecutor};
 use super::home::{CheckErrorRecord, CliEnv, InstallationHome, check_error_key};
 use super::host_actions::execute_pending_actions;
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
-    ActiveSeatInfo, build_seat_work, end_closed_seats, observe_check_command, run_seat_nudge_pass,
+    ActiveSeatInfo, ClosedSeat, build_seat_work, end_closed_seats, legacy_seat_ref,
+    observe_check_command, run_seat_nudge_pass,
 };
 use super::installation::verify_locked_imports;
-use super::refusal::render_refusal;
-use super::show::{ended_seat_ids, host_view_with_home, uncovered_debts};
+use super::observers::observe_in_installation;
+use super::refusal::{cli_refusal, render_refusal};
+use super::runner_impl::InstallationWorld;
+use super::show::{ended_seat_ids, uncovered_debts};
 use super::sources::{SourceReports, poll_sources};
 use super::{Streams, default_evaluators, default_validators};
 use core::slice;
 use core::time::Duration;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::io::{self, Write};
+use std::path::Path;
 use std::rc::Rc;
-use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt};
+use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt, Refusal};
 use telar_core::protocol::{
     CaseId, FieldName, LabelKey, LabelValue, NonEmptyString, RoleName, data_map_to_value,
 };
 use telar_core::seat::{LEGACY_SCOPE_FIELD, SeatId, SeatKey, SeatLabels};
 use telar_core::world::{Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
+use telar_powers::files::HeldLock;
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::RunEvaluators;
-use telar_std::observe::{ObserverAnswer, ObserverContext, SecretResolver, run_observer};
+use telar_std::host::recorded_ref;
+use telar_std::observe::ObserverAnswer;
 use telar_store::sqlite::SqliteTrailStore;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
-type ClosedSeat = (String, String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HostMode {
@@ -46,6 +49,7 @@ pub(super) enum HostMode {
 }
 
 const HOST_USAGE: &str = "usage: telar host [--once]";
+const HOST_LOCK: &str = "host.lock";
 
 pub(super) fn parse_host_args(rest: &[String]) -> Result<HostMode, String> {
     match rest {
@@ -57,29 +61,22 @@ pub(super) fn parse_host_args(rest: &[String]) -> Result<HostMode, String> {
 
 pub(super) fn cmd_host<O: Write, E: Write>(
     mode: HostMode,
+    dir: &Path,
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let admitted = match admit_config_for_host() {
+    let admitted = match admit_config_for_host(dir) {
         Ok(admitted) => admitted,
         Err(refusal) => return fail_err(streams.err, &render_refusal(&refusal)),
     };
-    let cwd = match env::current_dir() {
-        Ok(dir) => dir,
-        Err(err) => {
-            return fail_err(
-                streams.err,
-                &format!("CONFIG_ERROR: cannot read cwd: {err}"),
-            );
-        }
-    };
-    if let Err(refusal) = verify_locked_imports(&cwd, &admitted.loaded_imports) {
+    if let Err(refusal) = verify_locked_imports(dir, &admitted.loaded_imports) {
         return fail_err(streams.err, &render_refusal(&refusal));
     }
-    let config = match parse_host_config_from_value(&admitted.config, admitted.spec, cwd) {
-        Ok(cfg) => cfg,
-        Err(msg) => return fail_err(streams.err, &msg),
-    };
+    let config =
+        match parse_host_config_from_value(&admitted.config, admitted.spec, dir.to_path_buf()) {
+            Ok(cfg) => cfg,
+            Err(msg) => return fail_err(streams.err, &msg),
+        };
     let home = match InstallationHome::resolve(&config.name, cli_env) {
         Ok(h) => h,
         Err(msg) => return fail_err(streams.err, &msg),
@@ -87,6 +84,10 @@ pub(super) fn cmd_host<O: Write, E: Write>(
     if let Err(msg) = home.ensure_created(&config.checkout_dir) {
         return fail_err(streams.err, &msg);
     }
+    let _held = match hold_host_lock(&home) {
+        Ok(held) => held,
+        Err(refusal) => return fail_err(streams.err, &render_refusal(&refusal)),
+    };
     if let Err(msg) = ensure_trail_initialized(&config, &admitted.plugins, &home) {
         return fail_err(streams.err, &msg);
     }
@@ -108,10 +109,7 @@ fn run_once<O: Write, E: Write>(
         home,
         (&mut SourceReports::default(), streams.err),
     ) {
-        Ok(view_json) => {
-            writeln!(streams.out, "{view_json}")?;
-            Ok(ExitCode::SUCCESS)
-        }
+        Ok(()) => Ok(ExitCode::SUCCESS),
         Err(msg) => fail_err(streams.err, &msg),
     }
 }
@@ -148,7 +146,7 @@ fn ensure_trail_initialized(
     plugin_set: &PluginSet,
     home: &InstallationHome,
 ) -> Result<(), String> {
-    let data = home.data_files()?;
+    let data = home.share_files()?;
     if data
         .exists("trail.sqlite")
         .map_err(|e| format!("TRAIL_ERROR: {e}"))?
@@ -185,7 +183,7 @@ fn execute_pass(
     plugin_set: &PluginSet,
     home: &InstallationHome,
     (reports, err): (&mut SourceReports, &mut impl Write),
-) -> Result<String, String> {
+) -> Result<(), String> {
     let trail = home.trail_path_str()?;
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(plugin_set))));
     let mut opened = open_trail_with(
@@ -198,9 +196,28 @@ fn execute_pass(
     run_seat_nudge_pass(config, home, &mut opened, &seats)?;
     let ended = close_ended_seats(&mut opened, config, home)?;
     end_closed_seats(config, home, &ended)?;
-    let view = host_view_with_home(&opened.engine, Some(home))?;
     drop(close_plugins(&opened.plugins, err));
-    Ok(view.to_string())
+    Ok(())
+}
+
+fn hold_host_lock(home: &InstallationHome) -> Result<HeldLock, Refusal> {
+    let state = home
+        .state_files()
+        .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check the XDG state directory."))?;
+    let held = state.try_lock(HOST_LOCK).map_err(|err| {
+        cli_refusal(
+            "HOME_ERROR",
+            err.to_string(),
+            "Check the XDG state directory.",
+        )
+    })?;
+    held.ok_or_else(|| {
+        cli_refusal(
+            "HOST_RUNNING",
+            format!("another telar host holds {HOST_LOCK} for {}", home.name),
+            "Stop the running host first, or read it with telar status.",
+        )
+    })
 }
 
 fn prepare_pass_state(
@@ -211,7 +228,7 @@ fn prepare_pass_state(
 ) -> Result<Vec<ActiveSeatInfo>, String> {
     advance_live_clock(opened)?;
     open_initial_cases(opened, &config.initial_cases)?;
-    poll_sources(opened, config, reports, err)?;
+    poll_sources(opened, config, home, reports, err)?;
     observe_awaited_checks(opened, config, home, err)?;
     let _ = execute_pending_actions(opened, config, home)?;
     bind_unseated_debts(opened, config)?;
@@ -231,16 +248,6 @@ fn advance_live_clock(opened: &mut OpenedTrail) -> Result<(), String> {
     Ok(())
 }
 
-struct HomeSecretResolver<'a> {
-    home: &'a InstallationHome,
-}
-
-impl SecretResolver for HomeSecretResolver<'_> {
-    fn resolve(&self, secret_ref: &str) -> Result<Option<String>, String> {
-        self.home.read_secret(secret_ref)
-    }
-}
-
 fn observe_awaited_checks(
     opened: &mut OpenedTrail,
     config: &HostConfig,
@@ -252,41 +259,14 @@ fn observe_awaited_checks(
     if awaited.is_empty() {
         return home.write_check_errors(&errors);
     }
-    let http =
-        GrantedHttpExecutor::new(GrantIssuer::from_roster(config.spec.roster(), "telar.std"));
-    let cmd_exec =
-        GrantedProcessExecutor::new(GrantIssuer::from_roster(config.spec.roster(), "telar.std"));
-    let secrets = HomeSecretResolver { home };
-    let ctx = ObserverContext {
-        http: Some(&http),
-        command: Some(&cmd_exec),
-        secrets: Some(&secrets),
-        default_cwd: config.checkout_dir.to_str(),
+    let mut observers = CheckObservers {
+        config,
+        home,
+        world: None,
     };
     for item in awaited {
-        match observe_single_check(opened, config, &ctx, &item) {
-            Ok(ObserverAnswer {
-                ok: Some(ok),
-                evidence,
-            }) => {
-                let outcome = if ok {
-                    CheckOutcome::Passed
-                } else {
-                    CheckOutcome::Failed
-                };
-                drop(
-                    opened
-                        .engine
-                        .observe_check_with_evidence(
-                            item.check(),
-                            item.args(),
-                            outcome,
-                            evidence.as_ref(),
-                        )
-                        .map_err(|e| engine_err(&e))?,
-                );
-            }
-            Ok(ObserverAnswer { ok: None, .. }) => {}
+        match observers.observe(opened, &item) {
+            Ok(answer) => write_observed(opened, &item, &answer)?,
             Err(rec) => {
                 drop(writeln!(err, "{}: {} ({})", rec.code, rec.message, rec.fix));
                 errors.insert(check_error_key(item.check().as_str(), item.args()), rec);
@@ -296,38 +276,73 @@ fn observe_awaited_checks(
     home.write_check_errors(&errors)
 }
 
-fn observe_single_check(
-    opened: &OpenedTrail,
-    config: &HostConfig,
-    ctx: &ObserverContext<'_>,
+fn write_observed(
+    opened: &mut OpenedTrail,
     item: &AwaitedCheck,
-) -> Result<ObserverAnswer, CheckErrorRecord> {
-    let obs = opened
-        .engine
-        .cases_spec()
-        .checks()
-        .get(item.check())
-        .and_then(|decl| decl.observe.clone());
-    if let Some(observe) = obs {
-        return run_observer(&observe, item.check().as_str(), item.args(), ctx).map_err(|e| {
-            CheckErrorRecord {
-                code: e.code().to_owned(),
-                message: e.to_string(),
-                fix: e.fix(),
-            }
-        });
-    }
-    let Some(cmd) = config.check_command.as_deref() else {
-        return Ok(ObserverAnswer::pending());
+    answer: &ObserverAnswer,
+) -> Result<(), String> {
+    let outcome = match answer.ok {
+        Some(true) => CheckOutcome::Passed,
+        Some(false) => CheckOutcome::Failed,
+        None => return Ok(()),
     };
-    let args_val = data_map_to_value(item.args());
-    let ok = observe_check_command(cmd, item.check().as_str(), &args_val, &config.checkout_dir)
+    drop(
+        opened
+            .engine
+            .observe_check_with_evidence(
+                item.check(),
+                item.args(),
+                outcome,
+                answer.evidence.as_ref(),
+            )
+            .map_err(|e| engine_err(&e))?,
+    );
+    Ok(())
+}
+
+struct CheckObservers<'a> {
+    config: &'a HostConfig,
+    home: &'a InstallationHome,
+    world: Option<Result<InstallationWorld, String>>,
+}
+
+impl CheckObservers<'_> {
+    fn observe(
+        &mut self,
+        opened: &OpenedTrail,
+        item: &AwaitedCheck,
+    ) -> Result<ObserverAnswer, CheckErrorRecord> {
+        let obs = opened
+            .engine
+            .cases_spec()
+            .checks()
+            .get(item.check())
+            .and_then(|decl| decl.observe.clone());
+        if let Some(observe) = obs {
+            let (config, home) = (self.config, self.home);
+            let world = self
+                .world
+                .get_or_insert_with(|| InstallationWorld::open(config, home));
+            let world = world.as_mut().map_err(|e| e.as_str());
+            return observe_in_installation(world, &observe, item.check().as_str(), item.args());
+        }
+        let Some(cmd) = self.config.check_command.as_deref() else {
+            return Ok(ObserverAnswer::pending());
+        };
+        let args_val = data_map_to_value(item.args());
+        let ok = observe_check_command(
+            cmd,
+            item.check().as_str(),
+            &args_val,
+            &self.config.checkout_dir,
+        )
         .map_err(|msg| CheckErrorRecord {
             code: String::from("CHECK_ERROR"),
             message: msg,
             fix: String::from("Fix the configured checks.command observer and retry."),
         })?;
-    Ok(ObserverAnswer { ok, evidence: None })
+        Ok(ObserverAnswer { ok, evidence: None })
+    }
 }
 
 fn bind_unseated_debts(opened: &mut OpenedTrail, config: &HostConfig) -> Result<(), String> {
@@ -473,8 +488,12 @@ fn close_ended_seats(
             .seats()
             .get(&sid)
             .map_or_default(|r| r.role().as_str().to_owned());
+        let runner_ref = match recorded_ref(&opened.engine, &sid) {
+            Some(found) => Some(found),
+            None => legacy_seat_ref(home, sid.as_str())?,
+        };
         drop(opened.engine.close_seat(&sid).map_err(|e| engine_err(&e))?);
-        closed.push((sid.as_str().to_owned(), role));
+        closed.push(ClosedSeat { role, runner_ref });
     }
     opened.commit()?;
     Ok(closed)

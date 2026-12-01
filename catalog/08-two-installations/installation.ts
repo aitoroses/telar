@@ -9,11 +9,13 @@
 //   the delivery of the reply to guild's seat.
 // Human interface: each installation's own `telar show` and `telar answer`.
 // Measures: time from question to reply, spend on each side.
-// Gaps: gaps/peer-trail.ts (a fact from the other installation's trail cannot enter as a world source).
+// Gaps: peerTrail, a test that must fail (a fact from the other installation's trail cannot enter as a world source).
 import { bindMessage, scenario } from "telar/scenario";
 import {
+  type InstallationTest,
   ack,
   answer,
+  check,
   childrenEnded,
   contract,
   defineClass,
@@ -88,6 +90,61 @@ const desk = protocol("desk", {
   ],
 });
 
+/**
+ * Gap: another installation's trail as a source. No source reads a fact from the team's trail into
+ * guild's, so a host relays every reply between the two trails by hand. When telar
+ * closes the gap, this test fails as "passed": move it into the team.
+ */
+function peerTrail(): InstallationTest {
+  const replied = check("team.replied", { input: contract("replied-input", { topic: nonEmpty }) });
+  const requestData = fields({ topic: nonEmpty });
+  const request = protocol("request", {
+    states: ["waiting", "answered", "dropped"],
+    start: "waiting",
+    final: ["answered", "dropped"],
+    data: requestData,
+    steps: [
+      step("replied", {
+        from: "waiting",
+        to: "answered",
+        needs: [replied({ topic: requestData.topic })],
+      }),
+      step("drop", {
+        from: "waiting",
+        to: "dropped",
+        needs: [answer(user, contract("drop", t.union({ Drop: {} })))],
+        optional: true,
+      }),
+    ],
+  });
+  const spec = installation({
+    name: "guild",
+    governedBy: usersYes,
+    roles: [user],
+    classes: [usersYes],
+    root: request,
+    protocols: [request],
+    checks: [replied],
+    roster: { seating: {}, caps: {}, grants: {} },
+  });
+  return {
+    scenario: scenario({
+      id: "guild/the-teams-reply-arrives-from-its-trail",
+      title: "the team's reply, recorded in the team's trail, answers guild's request",
+      stories: ["catalog-08"],
+      spec,
+      world: { clockStart: "2026-01-01T00:00:00Z" },
+    })
+      .open("$req", { protocol: request, data: { topic: "proxy" } })
+      .worldEvent(
+        { kind: "source", instance: "team" },
+        { expect: { states: { $req: "answered" }, phases: { $req: "closed" } } },
+      )
+      .build(),
+    failsWith: '[UNKNOWN_SOURCE]: config.sources names no instance "team"',
+  };
+}
+
 export const team = defineInstallation({
   name: "team",
   spec: ({ name }) =>
@@ -101,6 +158,7 @@ export const team = defineInstallation({
       messages: [question, reply],
       roster: { seating: {}, caps: {}, grants: {} },
     }),
+  test: () => [peerTrail()],
   pack: (_cfg, spec) => {
     const asked = (id: string, title: string) =>
       scenario({
