@@ -192,9 +192,7 @@ fn init(source: &str, cwd: &Path) -> Result<(), ConfigFailure> {
     let config = format!(
         "import {{ {name} as installation }} from {specifier};\n\nexport default installation.config({{ name: {name} }});\n"
     );
-    let path_mappings = write_editor_types(cwd, &files, [(source, bundle.types.as_str())])?;
-    let ts_config = add_types_paths(&path_mappings)?;
-    write_if_same(&files, TS_CONFIG_PATH, &ts_config)?;
+    write_editor_types(cwd, &files, [(source, bundle.types.as_str())])?;
     write_if_same(&files, LOCK, &lock)?;
     Ok(write_if_same(&files, path, &config)?)
 }
@@ -226,7 +224,7 @@ fn write_editor_types<'a>(
     dir: &Path,
     files: &FilesPower,
     bundles: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> Result<Vec<PathMapping>, String> {
+) -> Result<(), String> {
     let mut path_mappings = materialize_sdk_types(files)?;
     for (source, types) in bundles {
         if source.starts_with("github:") {
@@ -247,7 +245,43 @@ fn write_editor_types<'a>(
                 .map_err(|err| err.to_string())?;
         }
     }
-    Ok(path_mappings)
+    merge_ts_config(files, &path_mappings)
+}
+
+fn merge_ts_config(files: &FilesPower, mappings: &[PathMapping]) -> Result<(), String> {
+    let existing = match files.read_to_string(TS_CONFIG_PATH) {
+        Ok(text) => Some(text),
+        Err(FilesError::NotFound { .. }) => None,
+        Err(err) => return Err(err.to_string()),
+    };
+    let mut config: Value = match &existing {
+        Some(text) => serde_json::from_str(text)
+            .map_err(|err| format!("{TS_CONFIG_PATH} is not plain JSON ({err}); add allowArbitraryExtensions and the telar paths to it by hand"))?,
+        None => serde_json::from_str(TS_CONFIG).map_err(|err| err.to_string())?,
+    };
+    let compiler = config
+        .as_object_mut()
+        .ok_or_else(|| format!("{TS_CONFIG_PATH} is not a JSON object"))?
+        .entry("compilerOptions")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| format!("{TS_CONFIG_PATH}: compilerOptions is not an object"))?;
+    compiler.insert(String::from("allowArbitraryExtensions"), Value::Bool(true));
+    let paths = compiler
+        .entry("paths")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| format!("{TS_CONFIG_PATH}: compilerOptions.paths is not an object"))?;
+    for mapping in mappings {
+        paths.insert(mapping.specifier.clone(), json!([mapping.target]));
+    }
+    let text = serde_json::to_string_pretty(&config).map_err(|err| err.to_string())?;
+    if existing.as_deref() == Some(text.as_str()) {
+        return Ok(());
+    }
+    files
+        .replace_string(TS_CONFIG_PATH, &text)
+        .map_err(|err| err.to_string())
 }
 
 fn bundle_declarations(source: &str) -> String {

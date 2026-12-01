@@ -104,22 +104,15 @@ impl<'a> GitHubRelease<'a> {
         let response = network
             .request(&request)
             .map_err(|err| self.unreachable(err))?;
-        let response = if matches!(response.status(), 301 | 302 | 307 | 308) {
-            let location = response
-                .header("location")
-                .ok_or_else(|| self.unreachable(String::from("redirect without a location")))?;
-            let (host, path) = asset_redirect(location).ok_or_else(|| {
-                self.unreachable(format!("refusing to follow a redirect to {location:?}"))
-            })?;
-            let request = HttpRequest::new(NetworkScheme::Https, host, HttpMethod::Get, path)
-                .with_header("User-Agent", "telar");
-            network
+        let hop = next_hop(response.status(), response.header("location"))
+            .map_err(|err| self.unreachable(err))?;
+        let response = match hop {
+            Some(request) => network
                 .request(&request)
-                .map_err(|err| self.unreachable(err))?
-        } else {
-            response
+                .map_err(|err| self.unreachable(err))?,
+            None => response,
         };
-        success_body(&response)
+        hop_body(response.status(), response.body())
             .map(String::into_bytes)
             .map_err(|err| self.unreachable(err))
     }
@@ -208,6 +201,34 @@ fn select_bundle(
     }
 }
 
+const fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn hop_body(status: u16, body: &str) -> Result<String, String> {
+    if is_redirect(status) {
+        return Err(String::from("a second redirect is refused"));
+    }
+    if (200..300).contains(&status) {
+        Ok(body.to_owned())
+    } else {
+        Err(format!("HTTP {status}"))
+    }
+}
+
+fn next_hop(status: u16, location: Option<&str>) -> Result<Option<HttpRequest>, String> {
+    if !is_redirect(status) {
+        return Ok(None);
+    }
+    let location = location.ok_or_else(|| String::from("redirect without a location"))?;
+    let (host, path) = asset_redirect(location)
+        .ok_or_else(|| format!("refusing to follow a redirect to {location:?}"))?;
+    Ok(Some(
+        HttpRequest::new(NetworkScheme::Https, host, HttpMethod::Get, path)
+            .with_header("User-Agent", "telar"),
+    ))
+}
+
 fn asset_redirect(location: &str) -> Option<(&str, &str)> {
     let rest = location.strip_prefix("https://")?;
     let (host, path) = rest.split_at(rest.find('/')?);
@@ -292,7 +313,11 @@ fn valid_segment(segment: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{GitHubRelease, ReleaseAsset, ReleaseDocument, asset_redirect, select_bundle};
+    use super::{
+        GitHubRelease, ReleaseAsset, ReleaseDocument, asset_redirect, hop_body, next_hop,
+        select_bundle,
+    };
+    use telar_core::world::HttpMethod;
 
     fn document(names: &[&str]) -> ReleaseDocument {
         ReleaseDocument {
@@ -348,6 +373,55 @@ mod tests {
             asset_redirect("https://release-assets.githubusercontent.com.evil.example/x"),
             None
         );
+    }
+
+    #[test]
+    fn the_redirect_hop_is_one_get_to_the_named_host_with_no_credentials() {
+        let location = "https://release-assets.githubusercontent.com/asset/1?sig=x";
+        let hop = next_hop(302, Some(location)).unwrap().unwrap();
+        assert_eq!(hop.authority(), "release-assets.githubusercontent.com");
+        assert_eq!(hop.path(), "/asset/1?sig=x");
+        assert_eq!(hop.method(), HttpMethod::Get);
+        assert_eq!(
+            hop.headers(),
+            [(String::from("User-Agent"), String::from("telar"))]
+        );
+        assert!(
+            !hop.headers()
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        );
+        assert!(next_hop(200, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_redirect_elsewhere_or_without_a_location_is_refused() {
+        for location in [
+            "https://evil.example/asset",
+            "http://release-assets.githubusercontent.com/asset",
+            "https://release-assets.githubusercontent.com.evil.example/asset",
+            "https://sub.release-assets.githubusercontent.com/asset",
+            "https://api.github.com/repos/o/r/releases/assets/1",
+        ] {
+            let refused = next_hop(302, Some(location)).err().unwrap();
+            assert!(
+                refused.contains("refusing to follow"),
+                "{location}: {refused}"
+            );
+        }
+        assert!(next_hop(302, None).is_err());
+    }
+
+    #[test]
+    fn a_second_redirect_is_refused() {
+        for status in [301, 302, 303, 307, 308] {
+            assert_eq!(
+                hop_body(status, "").unwrap_err(),
+                "a second redirect is refused"
+            );
+        }
+        assert_eq!(hop_body(200, "{}").unwrap(), "{}");
+        assert_eq!(hop_body(404, "").unwrap_err(), "HTTP 404");
     }
 
     #[test]
