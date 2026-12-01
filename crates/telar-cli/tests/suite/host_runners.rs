@@ -190,6 +190,7 @@ mod tests {
                 "      work) printf '{{\"ref\":\"%s\",\"state\":\"idle\",\"work\":[{{\"id\":\"w-1\",\"startedAt\":\"2026-11-30T10:00:00Z\",\"endedAt\":\"2026-11-30T10:00:05Z\",\"readings\":{{\"usd\":0.42}}}}]}}\\n' \"$2\" ;;\n",
                 "      ended) printf '{{\"ref\":\"%s\",\"state\":\"ended\"}}\\n' \"$2\" ;;\n",
                 "      ident) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"identity\":{{\"env\":\"FAKE_THREAD\",\"value\":\"%s\"}}}}\\n' \"$2\" \"$2\" ;;\n",
+                "      ident-shared) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"identity\":{{\"env\":\"FAKE_THREAD\",\"value\":\"thread-1\"}}}}\\n' \"$2\" ;;\n",
                 "      steal) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"holder\":{{\"ref\":\"other\"}}}}\\n' \"$2\" ;;\n",
                 "    esac ;;\n",
                 "  end) printf 'END ref=%s seat=%s\\n' \"$2\" \"$3\" >> \"$LOG\" ;;\n",
@@ -259,7 +260,7 @@ mod tests {
         );
     }
 
-    fn identity_world(tag: &str, cases: usize) -> World {
+    fn identity_world(tag: &str, cases: usize, mode: &str) -> World {
         let w = World::new(tag);
         write_agent(&w);
         let open = r#"{kind:"open",protocol:"work",data:{title:"Who"}}"#;
@@ -273,14 +274,14 @@ mod tests {
         );
         w.telar().arg("check").assert().code(0);
         w.host_once();
-        fs::write(&w.mode, "ident").unwrap();
+        fs::write(&w.mode, mode).unwrap();
         w.host_once();
         w
     }
 
     #[test]
     fn a_declared_identity_resolves_a_command_to_its_seat_without_telar_seat() {
-        let w = identity_world("host-runner-identity", 1);
+        let w = identity_world("host-runner-identity", 1, "ident");
         assert_eq!(
             w.payloads("seat-bound").last().unwrap()["identity"],
             json!({"env": "FAKE_THREAD", "value": "thread-1"})
@@ -323,7 +324,7 @@ mod tests {
 
     #[test]
     fn two_active_seats_with_one_identity_are_ambiguous() {
-        let w = identity_world("host-runner-identity-twice", 2);
+        let w = identity_world("host-runner-identity-twice", 2, "ident-shared");
         let out = w
             .telar()
             .env("FAKE_THREAD", "thread-1")
