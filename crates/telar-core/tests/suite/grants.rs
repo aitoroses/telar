@@ -209,30 +209,36 @@ mod tests {
             duration_ms: JsonInteger::from_u64(42),
             ..Evidence::default()
         };
-        let ok = ActionOutcome::Succeeded {
-            output: out.clone(),
-            evidence: Some(ev.clone()),
-        };
-        engine.record_action_result(&case_id, &req_id, ok).unwrap();
+        engine
+            .record_action_result(
+                &case_id,
+                &req_id,
+                ActionOutcome::Succeeded {
+                    output: out.clone(),
+                    evidence: Some(ev.clone()),
+                },
+            )
+            .unwrap();
         assert_eq!(engine.pending_actions().len(), 0);
-        let dup = ActionOutcome::Failed {
-            code: NonEmptyString::new("DUP").unwrap(),
-            output: out,
-            evidence: None,
-        };
-        assert!(matches!(
-            engine.record_action_result(&case_id, &req_id, dup),
-            Err(EngineError::UnknownPendingAction { .. })
-        ));
+        let dup = engine.record_action_result(
+            &case_id,
+            &req_id,
+            ActionOutcome::Failed {
+                code: NonEmptyString::new("DUP").unwrap(),
+                output: out,
+                evidence: None,
+            },
+        );
+        assert!(matches!(dup, Err(EngineError::UnknownPendingAction { .. })));
         let replayed = replay_from_store(engine.store(), &ValidatorRegistry::new()).unwrap();
         assert_eq!(replayed.pending_actions().len(), 0);
-        let entries = replayed.entries();
         assert!(
-            entries
+            replayed
+                .entries()
                 .iter()
                 .any(|e| matches!(e.fact(), Fact::ActionRequested { .. }))
         );
-        assert!(entries.iter().any(|e| matches!(
+        assert!(replayed.entries().iter().any(|e| matches!(
             e.fact(),
             Fact::ActionCompleted { ok: true, evidence: Some(got), .. } if *got == ev
         )));

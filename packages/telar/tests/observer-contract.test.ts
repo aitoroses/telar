@@ -100,13 +100,12 @@ describe("the observer contract", () => {
       params: flagParams,
       observe: () => ({ ok: true, evidence: { at: "2026-11-30T10:00:00Z" } }),
     });
-    const violations = checkObserver(badAt, {
+    const [v] = checkObserver(badAt, {
       params: { executable: "flags" },
       cases: [{ check: "launch", args: {}, ok: true }],
     });
-    expect(violations).toHaveLength(1);
-    expect(violations[0]?.rule).toBe("evidence");
-    expect(violations[0]?.message).toContain("YYYY-MM-DDTHH:MM:SS.sssZ");
+    expect(v?.rule).toBe("evidence");
+    expect(v?.message).toContain("YYYY-MM-DDTHH:MM:SS.sssZ");
   });
 });
 

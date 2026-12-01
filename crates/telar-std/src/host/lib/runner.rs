@@ -5,7 +5,7 @@ use telar_core::case::{Engine, EngineError};
 use telar_core::protocol::{NonEmptyString, parse_exact_json};
 use telar_core::seat::{SeatId, SeatKey};
 use telar_core::trail::{Entry, Evidence, TrailStore, Work};
-use telar_core::world::{Clock, TimestampMs};
+use telar_core::world::Clock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -84,7 +84,7 @@ impl WireWork {
             None | Some(serde_json::Value::Null) => None,
             Some(raw) => {
                 let exact = parse_exact_json(&raw.to_string()).map_err(|e| e.to_string())?;
-                Evidence::from_exact_json_in(&exact, "work-recorded")
+                Evidence::from_work_wire_json(&exact)
                     .map_err(|e| e.to_string())?
                     .into_non_empty()
             }
@@ -239,7 +239,41 @@ pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
 
 #[must_use]
 pub fn format_utc_iso(ms: i64) -> String {
-    TimestampMs::new(ms).format_iso_utc()
+    let (secs, rem_ms) = (ms.div_euclid(1_000), ms.rem_euclid(1_000));
+    let (days, tod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let (year, month, day) = civil_from_days(days);
+    let (hour, min, sec) = (
+        tod.div_euclid(3_600),
+        tod.rem_euclid(3_600).div_euclid(60),
+        tod.rem_euclid(60),
+    );
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{rem_ms:03}Z")
+}
+
+const fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days.saturating_add(719_468);
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = doe
+        .saturating_sub(doe.div_euclid(1_460))
+        .saturating_add(doe.div_euclid(36_524))
+        .saturating_sub(doe.div_euclid(146_096))
+        .div_euclid(365);
+    let doy = doe.saturating_sub(
+        yoe.saturating_mul(365)
+            .saturating_add(yoe.div_euclid(4))
+            .saturating_sub(yoe.div_euclid(100)),
+    );
+    let mp = doy.saturating_mul(5).saturating_add(2).div_euclid(153);
+    let d = doy
+        .saturating_sub(mp.saturating_mul(153).saturating_add(2).div_euclid(5))
+        .saturating_add(1);
+    let m = if mp < 10 {
+        mp.saturating_add(3)
+    } else {
+        mp.saturating_sub(9)
+    };
+    let y = yoe.saturating_add(era.saturating_mul(400));
+    (if m <= 2 { y.saturating_add(1) } else { y }, m, d)
 }
 
 #[cfg(test)]
@@ -301,16 +335,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_runner_report_enforces_canonical_evidence_at() {
-        let make = |at: &str| {
+    fn parse_runner_report_refuses_work_evidence_times_and_duration_reading() {
+        let make = |ev: &str| {
             format!(
-                r#"{{"ref":"t-1","state":"idle","work":[{{"id":"w-1","startedAt":"2026-11-30T10:00:00.000Z","endedAt":"2026-11-30T10:00:05.000Z","evidence":{{"at":"{at}"}}}}]}}"#
+                r#"{{"ref":"t-1","state":"idle","work":[{{"id":"w-1","startedAt":"2026-11-30T10:00:00.000Z","endedAt":"2026-11-30T10:00:05.000Z","evidence":{ev}}}]}}"#
             )
         };
-        assert!(parse_runner_report(&make("2026-11-30T10:00:05.000Z")).is_ok());
-        for bad in ["2026-11-30T10:00:05Z", "2026-11-30T10:00:05.00Z"] {
+        assert!(parse_runner_report(&make(r#"{"readings":{"usd":0.1}}"#)).is_ok());
+        for bad in [
+            r#"{"at":"2026-11-30T10:00:05.000Z"}"#,
+            r#"{"durationMs":5000}"#,
+            r#"{"readings":{"durationMs":5000}}"#,
+        ] {
             let err = parse_runner_report(&make(bad)).unwrap_err().to_string();
-            assert!(err.contains("YYYY-MM-DDTHH:MM:SS.sssZ"), "{bad}: {err}");
+            assert!(err.contains("startedAt and endedAt"), "{bad}: {err}");
         }
     }
 

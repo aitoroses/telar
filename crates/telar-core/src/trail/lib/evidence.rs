@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 const KIND: &str = "check-observed";
 const CANONICAL_AT_FMT: &str = "YYYY-MM-DDTHH:MM:SS.sssZ";
+const DURATION_MS_KEY: &str = "durationMs";
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CanonicalUtc(String);
@@ -14,21 +15,9 @@ impl CanonicalUtc {
         if TimestampMs::parse_canonical_iso_utc(raw).is_ok() {
             return Ok(Self(raw.to_owned()));
         }
-        let fix = TimestampMs::parse_iso_utc(raw).map_or_else(
-            |_| format!("use canonical UTC format {CANONICAL_AT_FMT}"),
-            |ts| {
-                format!(
-                    "use canonical UTC format {CANONICAL_AT_FMT}, e.g. {:?}",
-                    ts.format_iso_utc()
-                )
-            },
-        );
-        Err(format!("evidence.at {raw:?} is not canonical UTC ({fix})"))
-    }
-
-    #[must_use]
-    pub fn from_timestamp(ts: TimestampMs) -> Self {
-        Self(ts.format_iso_utc())
+        Err(format!(
+            "evidence.at {raw:?} is not canonical UTC (use canonical UTC format {CANONICAL_AT_FMT})"
+        ))
     }
 
     #[must_use]
@@ -166,6 +155,34 @@ impl Evidence {
             }
         })
     }
+
+    pub fn from_observer_wire_json(raw: &ExactJson) -> Result<Self, TrailError> {
+        let ev = Self::from_exact_json(raw)?;
+        let bad = ev.readings.keys().any(|k| k.as_str() == DURATION_MS_KEY);
+        if bad {
+            return Err(malformed(
+                KIND,
+                "evidence.readings must not carry durationMs (use evidence.durationMs)",
+            ));
+        }
+        Ok(ev)
+    }
+
+    pub fn from_work_wire_json(raw: &ExactJson) -> Result<Self, TrailError> {
+        let ev = Self::from_exact_json_in(raw, "work-recorded")?;
+        let bad_r = ev.readings.keys().any(|k| k.as_str() == DURATION_MS_KEY);
+        if ev.at.is_some() || ev.duration_ms.is_some() || bad_r {
+            return Err(malformed(
+                "work-recorded",
+                "work.evidence must not carry at, durationMs, or readings.durationMs (work already carries startedAt and endedAt)",
+            ));
+        }
+        Ok(ev)
+    }
+}
+
+pub(super) fn drop_legacy_duration_ms(readings: &mut Readings) {
+    readings.retain(|k, _| k.as_str() != DURATION_MS_KEY);
 }
 
 pub(super) fn write_evidence(map: &mut BTreeMap<String, ExactJson>, evidence: Option<&Evidence>) {
@@ -179,7 +196,29 @@ pub(super) fn write_evidence(map: &mut BTreeMap<String, ExactJson>, evidence: Op
 pub(super) fn parse_evidence_field(
     obj: &BTreeMap<String, ExactJson>,
 ) -> Result<Option<Evidence>, TrailError> {
-    parse_evidence_field_in(obj, KIND)
+    let Some(mut ev) = parse_evidence_field_in(obj, KIND)? else {
+        return Ok(None);
+    };
+    if let Ok(key) = NonEmptyString::new(DURATION_MS_KEY)
+        && let Some(raw_num) = ev.readings.remove(&key)
+    {
+        if ev.duration_ms.is_some() {
+            return Err(malformed(
+                KIND,
+                "evidence cannot carry both durationMs and legacy readings.durationMs",
+            ));
+        }
+        let int = JsonInteger::from_exact(&raw_num.to_exact_json())
+            .filter(|i| i.as_i64() >= 0)
+            .ok_or_else(|| {
+                malformed(
+                    KIND,
+                    "legacy readings.durationMs must be a non-negative integer",
+                )
+            })?;
+        ev.duration_ms = Some(int);
+    }
+    Ok(ev.into_non_empty())
 }
 
 pub(super) fn parse_evidence_field_in(

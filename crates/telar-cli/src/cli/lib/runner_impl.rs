@@ -456,13 +456,13 @@ impl InstallationWorld {
             args.insert(String::from("ref"), json!(r));
         }
         let val = self.exchange("runner:wake", Value::Object(args))?;
-        parse_runner_report(&val.to_string()).map_err(|e| format!("RUNNER_ERROR: {e}"))
+        parse_report(&val)
     }
 
     fn poll_id(&mut self, id: &str, req: &PollRequest<'_>) -> Result<RunnerReport, String> {
         let args = json!({ "runner": id, "ref": req.runner_ref, "options": data_map_to_value(req.options) });
         let val = self.exchange("runner:poll", args)?;
-        parse_runner_report(&val.to_string()).map_err(|e| format!("RUNNER_ERROR: {e}"))
+        parse_report(&val)
     }
 
     fn end_id(&mut self, id: &str, req: &EndRequest<'_>) -> Result<(), String> {
@@ -514,6 +514,16 @@ impl InstallationWorld {
             | StdioFrame::Declare { .. } => Err(format!("{code}: {point}: unexpected reply frame")),
         }
     }
+}
+
+fn parse_report(val: &Value) -> Result<RunnerReport, String> {
+    parse_runner_report(&val.to_string()).map_err(|e| {
+        render_refusal(&cli_refusal(
+            "INVALID_RUNNER_OUTPUT",
+            e.to_string(),
+            "Return a valid RunnerReport (work.evidence omits at, durationMs, and readings.durationMs).",
+        ))
+    })
 }
 
 fn error_code(point: &str) -> &'static str {

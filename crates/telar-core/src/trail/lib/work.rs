@@ -1,4 +1,6 @@
-use super::evidence::{Evidence, parse_evidence_field_in, parse_readings, write_evidence};
+use super::evidence::{
+    Evidence, drop_legacy_duration_ms, parse_evidence_field_in, parse_readings, write_evidence,
+};
 use super::{Fact, TrailError, check_allowed_fields, malformed, req_str};
 use crate::protocol::{ExactJson, NonEmptyString};
 use crate::seat::SeatId;
@@ -36,16 +38,7 @@ pub(super) fn parse_work_recorded(obj: &BTreeMap<String, ExactJson>) -> Result<F
     let text = |key: &str| {
         NonEmptyString::new(req_str(obj, key, KIND)?).map_err(|e| malformed(KIND, e.to_string()))
     };
-    let evidence = if obj.contains_key("readings") {
-        let readings = parse_readings(obj, (KIND, ""))?;
-        Evidence {
-            readings,
-            ..Evidence::default()
-        }
-        .into_non_empty()
-    } else {
-        parse_evidence_field_in(obj, KIND)?
-    };
+    let evidence = parse_work_evidence(obj)?;
     Ok(Fact::WorkRecorded {
         seat_id: SeatId::new(req_str(obj, "seat_id", KIND)?)
             .map_err(|e| malformed(KIND, e.to_string()))?,
@@ -56,6 +49,29 @@ pub(super) fn parse_work_recorded(obj: &BTreeMap<String, ExactJson>) -> Result<F
             evidence,
         },
     })
+}
+
+fn parse_work_evidence(obj: &BTreeMap<String, ExactJson>) -> Result<Option<Evidence>, TrailError> {
+    if obj.contains_key("readings") {
+        let mut readings = parse_readings(obj, (KIND, ""))?;
+        drop_legacy_duration_ms(&mut readings);
+        return Ok(Evidence {
+            readings,
+            ..Evidence::default()
+        }
+        .into_non_empty());
+    }
+    let Some(mut ev) = parse_evidence_field_in(obj, KIND)? else {
+        return Ok(None);
+    };
+    if ev.at.is_some() || ev.duration_ms.is_some() {
+        return Err(malformed(
+            KIND,
+            "work-recorded evidence must not carry at or durationMs (work already carries startedAt and endedAt)",
+        ));
+    }
+    drop_legacy_duration_ms(&mut ev.readings);
+    Ok(ev.into_non_empty())
 }
 
 pub(super) fn write_work_recorded(

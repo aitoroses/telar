@@ -1,4 +1,4 @@
-import type { Evidence } from "./evidence.js";
+import type { WorkEvidence } from "./evidence.js";
 import type { WorldPowers } from "./powers.js";
 import type { SeatKey } from "./seating.js";
 import type { StandardSchema, StandardSchemaIssue } from "./standard-schema.js";
@@ -29,7 +29,7 @@ export interface RunnerWork {
   readonly id: string;
   readonly startedAt: string;
   readonly endedAt: string;
-  readonly evidence?: Evidence | undefined;
+  readonly evidence?: WorkEvidence | undefined;
 }
 
 export interface RunnerReport {

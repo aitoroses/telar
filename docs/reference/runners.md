@@ -16,11 +16,11 @@ interface Runner<Id extends RunnerId, Options> {
 interface RunnerReport {
   readonly ref: string; readonly state: "working" | "idle" | "ended";
   readonly holder?: RunnerHolder;
-  readonly work?: readonly { id: string; startedAt: string; endedAt: string; readings: RunnerReadings }[];
+  readonly work?: readonly { id: string; startedAt: string; endedAt: string; evidence?: WorkEvidence }[];
 }
 ```
 
-- **`holder` / `readings`**: well-known holder keys (`runner`, `model`, `effort`, `account`, `runtime`, `thread`) and reading keys (`tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`). Unknown values are absent, never `0`. `work.id` is unique per `ref`. The host merges each report's `holder` into the seat's holder on the trail, with the report's `ref` under the reserved key `ref` ([Trail](trail.md#seat-labels-and-holder)). A runner may not report `holder.ref`. Each `work` entry not yet on the trail becomes one `work-recorded` fact ([Trail](trail.md#work-and-its-cost)).
+- **`holder` / `evidence`**: well-known holder keys (`runner`, `model`, `effort`, `account`, `runtime`, `thread`) and reading keys (`tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`). `WorkEvidence` is `Omit<Evidence, "at" | "durationMs">` because `startedAt` and `endedAt` carry the work's times; `at`, `durationMs`, and `readings.durationMs` are refused. Unknown values are absent, never `0`. `work.id` is unique per `ref`. The host merges each report's `holder` into the seat's holder on the trail, with the report's `ref` under the reserved key `ref` ([Trail](trail.md#seat-labels-and-holder)). A runner may not report `holder.ref`. Each `work` entry not yet on the trail becomes one `work-recorded` fact ([Trail](trail.md#work-and-its-cost)).
 
 ## Powers
 

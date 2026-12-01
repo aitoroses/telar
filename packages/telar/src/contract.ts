@@ -4,7 +4,7 @@ import {
   type AnyEvaluator,
   type EvaluatorArgs,
 } from "./evaluator.js";
-import { evidenceProblems } from "./evidence.js";
+import { evidenceProblems, workEvidenceProblems } from "./evidence.js";
 import { isValidObserverId, type AnyObserver, type Observed } from "./observer.js";
 import { isValidActionId, type RunnableAction } from "./pieces.js";
 import { fakeRead } from "./read.js";
@@ -282,7 +282,7 @@ function checkWorkItem(item: unknown, seen: Set<string>, out: ContractViolation[
   if (typeof startedAt !== "string" || !startedAt || typeof endedAt !== "string" || !endedAt)
     out.push({ rule: "work", message: `${id} requires non-empty startedAt and endedAt` });
   if (evidence !== undefined) {
-    for (const problem of evidenceProblems(evidence)) {
+    for (const problem of workEvidenceProblems(evidence)) {
       out.push({ rule: "work", message: `${id}: ${problem}` });
     }
   }

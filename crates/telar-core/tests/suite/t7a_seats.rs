@@ -5,8 +5,8 @@ mod tests {
         DebtSubject::State, Engine, EngineError, ReplayError, replay_from_store,
     };
     use telar_core::protocol::{
-        CaseId, DataMap, ExactJson, InstallationSpec, JsonNumber, LabelKey, LabelValue,
-        NonEmptyString, ProtocolName, RoleName, SpecProblem, StoredInstallationSpec,
+        CaseId, DataMap, ExactJson, InstallationSpec, JsonInteger, JsonNumber, LabelKey,
+        LabelValue, NonEmptyString, ProtocolName, RoleName, SpecProblem, StoredInstallationSpec,
         ValidatorRegistry, canonicalize_json, parse_exact_json, sha256_hex,
     };
     use telar_core::seat::{SeatHolder, SeatId, SeatKey, SeatLabels};
@@ -434,81 +434,78 @@ mod tests {
         }
     }
 
-    #[test]
-    fn legacy_pre_w60_work_recorded_replays_and_rejects_dual_fields() {
-        const PRE_W60: &str = include_str!("../fixtures/pre-w60-work-readings-trail.json");
-        let store = fixture_store(PRE_W60);
-        let replayed = replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
-        let works: Vec<_> = replayed
-            .entries()
-            .iter()
-            .filter_map(|e| {
-                if let Fact::WorkRecorded { work, .. } = e.fact() {
-                    Some(work)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        assert_eq!(works.len(), 3);
-        let usd_key = NonEmptyString::new("usd").unwrap();
-        assert_eq!(
-            works[0]
-                .evidence
-                .as_ref()
-                .and_then(|ev| ev.readings.get(&usd_key))
-                .map(JsonNumber::as_str),
-            Some("0.25")
-        );
+    const PRE_W60: &str = include_str!("../fixtures/pre-w60-work-readings-trail.json");
 
-        let mut both_entries = store.read_all().unwrap();
-        for entry in &mut both_entries {
-            if entry.kind == "work-recorded" {
-                set_value(
-                    entry,
-                    "evidence",
-                    parse_exact_json(r#"{"readings":{"usd":0.25}}"#).unwrap(),
-                );
-                break;
-            }
+    fn patch_fixture(kind: &str, raw: &str) -> MemoryTrailStore {
+        let store = fixture_store(PRE_W60);
+        let mut entries = store.read_all().unwrap();
+        if let Some(e) = entries.iter_mut().find(|e| e.kind == kind) {
+            set_value(e, "evidence", parse_exact_json(raw).unwrap());
         }
-        let bad = MemoryTrailStore::from_parts(store.read_spec_artifacts().unwrap(), both_entries);
-        let err = replay_from_store(&bad, &ValidatorRegistry::new()).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("both evidence and legacy readings"),
-            "{err}"
-        );
+        MemoryTrailStore::from_parts(store.read_spec_artifacts().unwrap(), entries)
+    }
+
+    fn replay_err(store: &MemoryTrailStore) -> String {
+        replay_from_store(store, &ValidatorRegistry::new())
+            .unwrap_err()
+            .to_string()
     }
 
     #[test]
-    fn evidence_at_accepts_only_canonical_iso_utc() {
+    fn legacy_pre_w60_replays_both_duration_mappings_and_refuses_conflicts() {
+        let rep = replay_from_store(&fixture_store(PRE_W60), &ValidatorRegistry::new()).unwrap();
+        let (mut works, mut checks) = (Vec::new(), Vec::new());
+        for e in rep.entries() {
+            if let Fact::WorkRecorded { work, .. } = e.fact() {
+                works.push(work);
+            } else if let Fact::CheckObserved { evidence, .. } = e.fact() {
+                checks.push(evidence);
+            }
+        }
+        let usd = NonEmptyString::new("usd").unwrap();
+        let dur = NonEmptyString::new("durationMs").unwrap();
+        let w0 = works[0].evidence.as_ref().unwrap();
+        assert_eq!(w0.readings.get(&usd).map(JsonNumber::as_str), Some("0.25"));
+        assert!(!w0.readings.contains_key(&dur) && works[1].evidence.is_none());
+        let c0 = checks[0].as_ref().unwrap();
+        assert_eq!(c0.duration_ms.map(JsonInteger::as_i64), Some(120));
+        assert!(!c0.readings.contains_key(&dur));
+        let dual_work = patch_fixture("work-recorded", r#"{"readings":{"usd":0.25}}"#);
+        assert!(replay_err(&dual_work).contains("both evidence"));
+        let dual_dur = patch_fixture(
+            "check-observed",
+            r#"{"durationMs":10,"readings":{"durationMs":10}}"#,
+        );
+        assert!(replay_err(&dual_dur).contains("both durationMs"));
+    }
+
+    #[test]
+    fn evidence_at_accepts_only_canonical_iso_utc_and_work_refuses_times() {
+        let ok = patch_fixture("check-observed", r#"{"at":"2026-11-30T10:00:00.000Z"}"#);
+        assert!(replay_from_store(&ok, &ValidatorRegistry::new()).is_ok());
+        for raw in [
+            "2026-11-30T10:00:00Z",
+            "2026-11-30T10:00:00.0Z",
+            "2026-11-30T10:00:00.000+00:00",
+            "2026-02-29T00:00:00.000Z",
+        ] {
+            let want = "YYYY-MM-DDTHH:MM:SS.sssZ";
+            assert!(CanonicalUtc::parse(raw).unwrap_err().contains(want));
+            let bad = patch_fixture("check-observed", &format!(r#"{{"at":"{raw}"}}"#));
+            assert!(replay_err(&bad).contains(want));
+        }
         let mut eng = engine();
         let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
-        let mut w = work("w-at");
-        w.evidence = Some(Evidence {
-            at: Some(CanonicalUtc::parse("2026-11-30T10:00:00.000Z").unwrap()),
-            ..Evidence::default()
-        });
-        eng.record_work(&cheap, w).unwrap();
-        assert!(replay_from_store(eng.store(), eng.validators()).is_ok());
-        for (raw, want_hint) in [
-            ("2026-11-30T10:00:00Z", "2026-11-30T10:00:00.000Z"),
-            ("2026-11-30T10:00:00.0Z", "2026-11-30T10:00:00.000Z"),
-            ("2026-11-30T10:00:00.00Z", "2026-11-30T10:00:00.000Z"),
-            ("2026-11-30T10:00:00.000+00:00", "YYYY-MM-DDTHH:MM:SS.sssZ"),
-            ("2026-02-29T00:00:00.000Z", "YYYY-MM-DDTHH:MM:SS.sssZ"),
+        eng.record_work(&cheap, work("w-time")).unwrap();
+        for raw in [
+            r#"{"at":"2026-11-30T10:00:00.000Z"}"#,
+            r#"{"durationMs":5}"#,
         ] {
-            let err = CanonicalUtc::parse(raw).unwrap_err();
-            assert!(err.contains(want_hint), "{raw}: {err}");
-            let ev = parse_exact_json(&format!(r#"{{"at":"{raw}"}}"#)).unwrap();
+            let ev = parse_exact_json(raw).unwrap();
             let bad = forged(&eng, |e| {
                 let _ = (e.kind == "work-recorded").then(|| set_value(e, "evidence", ev.clone()));
             });
-            let rerr = replay_from_store(&bad, &ValidatorRegistry::new())
-                .unwrap_err()
-                .to_string();
-            assert!(rerr.contains(want_hint), "{raw}: {rerr}");
+            assert!(replay_err(&bad).contains("startedAt and endedAt"));
         }
     }
 

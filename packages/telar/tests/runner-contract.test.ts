@@ -7,7 +7,9 @@ import {
   defineRunner,
   evidenceProblems,
   fakeRead,
+  workEvidenceProblems,
   type RunnerReport,
+  type RunnerWork,
   type StandardSchema,
   type WorldPowers,
 } from "../src/spec.js";
@@ -235,12 +237,14 @@ describe("checkRunner (telar/contract)", () => {
     ).toEqual([]);
     expect(calls[0]?.[0]).toBe("claude");
     expect(calls[1]).toEqual(expect.arrayContaining(["--resume", "sess-42"]));
+    const seat = {
+      installation: "acme",
+      seat: "s-000001",
+      role: "worker",
+      binding: { kind: "all" } as const,
+    };
     const woke = claudeCodeRunner.wake(
-      {
-        seat: { installation: "acme", seat: "s-000001", role: "worker", binding: { kind: "all" } },
-        prompt: "go",
-        options: { model: "sonnet" },
-      },
+      { seat, prompt: "go", options: { model: "sonnet" } },
       claudePowers,
     );
     expect(woke.work?.[0]?.evidence).toEqual({
@@ -248,15 +252,27 @@ describe("checkRunner (telar/contract)", () => {
     });
   });
 
-  it("enforces one canonical ISO-UTC format on Evidence.at", () => {
+  it("enforces canonical ISO-UTC at, WorkEvidence type, and no readings.durationMs", () => {
     expect(evidenceProblems({ at: "2026-11-30T10:00:00.000Z" })).toEqual([]);
-    for (const [bad, want] of [
-      ["2026-11-30T10:00:00Z", "2026-11-30T10:00:00.000Z"],
-      ["2026-11-30T10:00:00.0Z", "YYYY-MM-DDTHH:MM:SS.sssZ"],
-      ["2026-11-30T10:00:00.000+00:00", "YYYY-MM-DDTHH:MM:SS.sssZ"],
-    ] as const) {
-      expect(evidenceProblems({ at: bad })[0]).toContain(want);
-    }
+    expect(evidenceProblems({ at: "2026-11-30T10:00:00Z" })[0]).toContain(
+      "2026-11-30T10:00:00.000Z",
+    );
+    expect(evidenceProblems({ at: "2026-11-30T10:00:00+00:00" })[0]).toContain(
+      "YYYY-MM-DDTHH:MM:SS.sssZ",
+    );
+    expect(evidenceProblems({ readings: { durationMs: 10 } })[0]).toContain("durationMs");
+    expect(workEvidenceProblems({ at: "2026-11-30T10:00:00.000Z" })[0]).toContain("startedAt");
+    expect(workEvidenceProblems({ durationMs: 5 })[0]).toContain("startedAt");
+    const base = {
+      id: "w",
+      startedAt: "2026-11-30T10:00:00.000Z",
+      endedAt: "2026-11-30T10:00:01.000Z",
+    };
+    // @ts-expect-error WorkEvidence omits at
+    const badAt: RunnerWork = { ...base, evidence: { at: "2026-11-30T10:00:01.000Z" } };
+    // @ts-expect-error WorkEvidence omits durationMs
+    const badDur: RunnerWork = { ...base, evidence: { durationMs: 1000 } };
+    expect([badAt.id, badDur.id]).toEqual(["w", "w"]);
   });
 
   it("matches the Rust claude-code runner argv and TELAR_SEAT parity baseline through host", () => {

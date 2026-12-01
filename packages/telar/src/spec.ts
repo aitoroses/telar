@@ -64,7 +64,14 @@ export type {
   StandardSchemaIssuePath,
   StandardSchemaResult,
 } from "./standard-schema.js";
-export { evidenceProblems, type Evidence, type EvidenceRef, type Readings } from "./evidence.js";
+export {
+  evidenceProblems,
+  workEvidenceProblems,
+  type Evidence,
+  type EvidenceRef,
+  type Readings,
+  type WorkEvidence,
+} from "./evidence.js";
 export { formatIsoUtc, isCanonicalIsoUtc, parseIsoUtc, zoneOffset } from "./iso.js";
 export {
   ObserverError,
