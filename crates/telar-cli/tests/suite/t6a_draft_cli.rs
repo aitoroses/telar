@@ -42,7 +42,7 @@ mod tests {
                 "states": ["open", "done"], "start": "open", "final": ["done"], "data": "d", "children": [],
                 "steps": [{ "name": "finish", "from": "open", "to": "done", "needs": [{ "kind": "answer", "roles": ["lead"], "shape": "ans", "variants": ["Merge", "Defer"] }], "then": [] }]
             } },
-            "roster": { "seating": {}, "caps": {}, "grants": {} }
+            "roster": { "seating": {}, "bindings": { "lead": { "by": "all" } }, "caps": {}, "grants": {} }
         });
         if !with_hook.is_empty() {
             spec["hooks"] = json!({ "send": with_hook });
@@ -190,7 +190,7 @@ mod tests {
         assert!(stderr(&closed).contains("DEBT_NOT_OPEN"));
     }
 
-    const BLIND_SPEC: &str = r#"{"format":"telar.spec/1","name":"blind-draft","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"ref","schema":"str"}}}},"d":{"kind":"struct","fields":{}}},"classes":{"ops":{"authorizedRoles":["architect"],"requires":[],"admitsImpossible":false}},"roles":{"architect":{"view":"all"},"verifier":{"view":"blind"}},"checks":{},"actions":{},"messages":{},"root":"outcome","protocols":{"outcome":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":["reading"],"steps":[{"name":"end","from":"open","to":"done","needs":[{"kind":"answer","roles":["architect"],"shape":"ans"}],"then":[]}]},"reading":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"roleViews":{"architect":{"view":"blind"}},"steps":[{"name":"judge","from":"open","to":"done","needs":[{"kind":"answer","roles":["architect","verifier"],"shape":"ans"}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+    const BLIND_SPEC: &str = r#"{"format":"telar.spec/1","name":"blind-draft","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"ref","schema":"str"}}}},"d":{"kind":"struct","fields":{}}},"classes":{"ops":{"authorizedRoles":["architect"],"requires":[],"admitsImpossible":false}},"roles":{"architect":{"view":"all"},"verifier":{"view":"blind"}},"checks":{},"actions":{},"messages":{},"root":"outcome","protocols":{"outcome":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":["reading"],"steps":[{"name":"end","from":"open","to":"done","needs":[{"kind":"answer","roles":["architect"],"shape":"ans"}],"then":[]}]},"reading":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"roleViews":{"architect":{"view":"blind"}},"steps":[{"name":"judge","from":"open","to":"done","needs":[{"kind":"answer","roles":["architect","verifier"],"shape":"ans"}],"then":[]}]}},"roster":{"seating":{},"bindings":{"architect":{"by":"all"},"verifier":{"by":"ancestor","protocol":"outcome"}},"caps":{},"grants":{}}}"#;
 
     #[test]
     fn on_a_blind_case_only_the_case_bound_seat_drafts_and_answers() {
@@ -198,13 +198,13 @@ mod tests {
         let scenario = json!({
             "format": "telar.scenario/1",
             "id": "t6a/blind-draft",
-            "title": "Blind reading with All, Scope and Case seats",
+            "title": "Blind reading with All, Ancestor and Case seats",
             "spec": spec,
             "steps": [
                 { "input": { "kind": "open", "protocol": "outcome", "scope": "alpha", "data": {}, "as": "o" } },
                 { "input": { "kind": "open", "protocol": "reading", "parent": "$o", "scope": "alpha", "data": {}, "as": "r" } },
                 { "input": { "kind": "bind-seat", "role": "architect", "binding": "all", "as": "all" } },
-                { "input": { "kind": "bind-seat", "role": "verifier", "binding": "field", "field": "scope", "value": "alpha", "as": "scoped" } },
+                { "input": { "kind": "bind-seat", "role": "verifier", "binding": "ancestor", "protocol": "outcome", "case": "$o", "as": "under" } },
                 { "input": { "kind": "bind-seat", "role": "architect", "binding": "case", "case": "$r", "as": "reader" } }
             ]
         });
@@ -456,7 +456,7 @@ mod tests {
         assert_eq!(first_line(&check), first_line(&answer));
     }
 
-    const COMPUTED_SCENARIO: &str = r#"{"format":"telar.scenario/1","id":"t6a/cli-computed","title":"an answer step gated by a std and a plugin check","spec":{"format":"telar.spec/1","name":"cli-computed","governedBy":"ops","schemas":{"data":{"kind":"struct","fields":{"score":{"schema":{"kind":"number"}},"limit":{"schema":{"kind":"number"}}}},"cmp":{"kind":"struct","fields":{"left":{"schema":{"kind":"number"}},"right":{"schema":{"kind":"number"}},"op":{"schema":{"kind":"enum","values":["gt"]}}}},"none":{"kind":"struct","fields":{}},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{"gate.over":{"input":"cmp","evaluator":"telar.std/compare/1"},"guild.majority":{"input":"none","evaluator":"guild/evaluator/majority/1"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"data","openData":"data","children":[],"steps":[{"name":"go","from":"open","to":"done","then":[],"needs":[{"kind":"answer","roles":["lead"],"shape":"ans"},{"kind":"check","check":"gate.over","args":{"left":{"$field":"score"},"op":{"$literal":"gt"},"right":{"$field":"limit"}}},{"kind":"check","check":"guild.majority","args":{}}]}]}},"roster":{"seating":{},"caps":{},"grants":{}}},"steps":[{"input":{"kind":"open","protocol":"p","data":{"score":5,"limit":3}}},{"input":{"kind":"open","protocol":"p","data":{"score":1,"limit":3}}},{"input":{"kind":"bind-seat","role":"lead","binding":"all","as":"s"}}]}"#;
+    const COMPUTED_SCENARIO: &str = r#"{"format":"telar.scenario/1","id":"t6a/cli-computed","title":"an answer step gated by a std and a plugin check","spec":{"format":"telar.spec/1","name":"cli-computed","governedBy":"ops","schemas":{"data":{"kind":"struct","fields":{"score":{"schema":{"kind":"number"}},"limit":{"schema":{"kind":"number"}}}},"cmp":{"kind":"struct","fields":{"left":{"schema":{"kind":"number"}},"right":{"schema":{"kind":"number"}},"op":{"schema":{"kind":"enum","values":["gt"]}}}},"none":{"kind":"struct","fields":{}},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{"gate.over":{"input":"cmp","evaluator":"telar.std/compare/1"},"guild.majority":{"input":"none","evaluator":"guild/evaluator/majority/1"}},"actions":{},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"data","openData":"data","children":[],"steps":[{"name":"go","from":"open","to":"done","then":[],"needs":[{"kind":"answer","roles":["lead"],"shape":"ans"},{"kind":"check","check":"gate.over","args":{"left":{"$field":"score"},"op":{"$literal":"gt"},"right":{"$field":"limit"}}},{"kind":"check","check":"guild.majority","args":{}}]}]}},"roster":{"seating":{},"bindings":{"lead":{"by":"all"}},"caps":{},"grants":{}}},"steps":[{"input":{"kind":"open","protocol":"p","data":{"score":5,"limit":3}}},{"input":{"kind":"open","protocol":"p","data":{"score":1,"limit":3}}},{"input":{"kind":"bind-seat","role":"lead","binding":"all","as":"s"}}]}"#;
 
     const MAJORITY_INSTALLATION: &str = r#"export const guild = { config: (settings) => settings };
 export const declare = { type: "declare", v: 1, name: "guild", capabilities: [], opens: [], fills: ["evaluator:guild/evaluator/majority/1"], wraps: [] };

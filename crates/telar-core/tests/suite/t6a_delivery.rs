@@ -35,7 +35,7 @@ mod tests {
             HookMode::Send => r#""hooks":{"send":"guild.send"},"#,
         };
         format!(
-            r#"{{"format":"telar.spec/1","name":"deliv","governedBy":"ops",{hook}"schemas":{{"d":{{"kind":"struct","fields":{{"project":{{"schema":{{"kind":"string","nonEmpty":true}},"optional":true}}}}}},"m":{{"kind":"struct","fields":{{"text":{{"schema":{{"kind":"string","nonEmpty":true}}}}}}}},"ans":{{"kind":"struct","fields":{{"ok":{{"schema":{{"kind":"boolean"}}}}}}}}}},"classes":{{"ops":{{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}}}},"roles":{{"lead":{{"view":"all","seatLabels":{{"rung":["cheap","strong"]}}}},"worker":{{"view":"all"}}}},"checks":{{}},"actions":{{}},"messages":{{"note":{{"payload":"m","template":"Note: {{{{text}}}}","ack":{{"kind":"none"}}}}}},"root":"p","protocols":{{"p":{{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{{"name":"finish","from":"open","to":"done","needs":[{{"kind":"answer","roles":["lead"],"shape":"ans"}}],"then":[]}}]}}}},"roster":{{"seating":{{}},"caps":{{}},"grants":{{}}}}}}"#
+            r#"{{"format":"telar.spec/1","name":"deliv","governedBy":"ops",{hook}"schemas":{{"d":{{"kind":"struct","fields":{{"project":{{"schema":{{"kind":"string","nonEmpty":true}},"optional":true}}}}}},"m":{{"kind":"struct","fields":{{"text":{{"schema":{{"kind":"string","nonEmpty":true}}}}}}}},"ans":{{"kind":"struct","fields":{{"ok":{{"schema":{{"kind":"boolean"}}}}}}}}}},"classes":{{"ops":{{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}}}},"roles":{{"lead":{{"view":"all","seatLabels":{{"rung":["cheap","strong"]}}}},"worker":{{"view":"all"}}}},"checks":{{}},"actions":{{}},"messages":{{"note":{{"payload":"m","template":"Note: {{{{text}}}}","ack":{{"kind":"none"}}}}}},"root":"p","protocols":{{"p":{{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{{"name":"finish","from":"open","to":"done","needs":[{{"kind":"answer","roles":["lead"],"shape":"ans"}}],"then":[]}}]}}}},"roster":{{"seating":{{}},"bindings":{{"lead":{{"by":"all"}},"worker":{{"by":"all"}}}},"caps":{{}},"grants":{{}}}}}}"#
         )
     }
 
@@ -373,7 +373,7 @@ mod origin {
     };
     use telar_core::protocol::{
         CaseId, DataMap, ExactJson, InstallationSpec, MessageKindName, NamespacedName,
-        NonEmptyString, ProtocolName, RoleName, ValidatorRegistry, parse_exact_json,
+        NonEmptyString, ProtocolName, RoleBinding, RoleName, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{Entry, Fact, InputDigest, StoredEntry, TrailStore};
@@ -587,7 +587,9 @@ mod origin {
         replay_from_store(&fixture_store(raw), &ValidatorRegistry::new()).unwrap();
         let seen = Seen::default();
         let mut w = World {
-            eng: reopen(fixture_store(raw), &seen).unwrap(),
+            eng: reopen(fixture_store(raw), &seen)
+                .unwrap()
+                .with_role_bindings(BTreeMap::from([(role("user"), RoleBinding::All)])),
             seen,
             case: CaseId::new("c-000001").unwrap(),
             sender: SeatId::new("s-000001").unwrap(),

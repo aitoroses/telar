@@ -184,7 +184,7 @@ fn verify_and_link_parent(
             prec.snapshot.phase,
             CasePhase::Open | CasePhase::FinalPendingEffects
         ),
-        OpenOrigin::AckMissed { .. } => false,
+        OpenOrigin::AckMissed { .. } => true,
     };
     if !phase_ok {
         return Err(ReplayError::UnjustifiedChildOpen {

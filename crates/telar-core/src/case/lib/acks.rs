@@ -13,7 +13,9 @@ use super::engine_ops::{
 use super::queries::ack_debt;
 use super::read::ReadScope;
 use super::rule_version::RuleVersion;
-use super::{CaseSnapshot, CaseTable, ReplayError, WorldReducer, proto_for, recorded_answers};
+use super::{
+    CasePhase, CaseSnapshot, CaseTable, ReplayError, WorldReducer, proto_for, recorded_answers,
+};
 use crate::protocol::{
     AckDecl, Attempt, CaseId, CasesHash, CasesSpec, DataMap, DurationMs, ExactJson, FactId,
     JsonInteger, MessageField, MissAction, MissArg, MissPolicy, NamespacedName, NonEmptyString,
@@ -136,6 +138,7 @@ fn miss_open_effect(
     };
     let target = proto_for(spec, protocol)?;
     let data = resolve_miss_open_data(msg, case_id, data_map);
+    let parent = nearest_open(table, case_id);
     let (case_id, message) = (case_id.clone(), msg.fact_id.clone());
     Ok(Some(
         match admit_child_open_data(target, data, &table.cases, (spec, validators)) {
@@ -143,6 +146,7 @@ fn miss_open_effect(
                 case_id,
                 message,
                 attempt,
+                parent,
                 protocol: protocol.clone(),
                 for_role: for_role.clone(),
                 data: admitted.into_inner(),
@@ -159,6 +163,17 @@ fn miss_open_effect(
             }
         },
     ))
+}
+
+fn nearest_open(table: &CaseTable, from: &CaseId) -> CaseId {
+    let mut at = table.cases.get(from);
+    while let Some(rec) = at {
+        if rec.snapshot.phase == CasePhase::Open {
+            return rec.snapshot.id.clone();
+        }
+        at = (rec.snapshot.parent.as_ref()).and_then(|pid| table.cases.get(pid));
+    }
+    from.clone()
 }
 
 struct MissPlan {
@@ -441,6 +456,7 @@ pub(super) fn verify_miss_open(
     let Some(PendingEffect::OpenForMiss {
         message: owed_message,
         attempt: owed_attempt,
+        parent: owed_parent,
         protocol: owed_protocol,
         for_role: owed_role,
         data: owed_data,
@@ -451,7 +467,7 @@ pub(super) fn verify_miss_open(
     };
     let same = (&owed_message, owed_attempt, &owed_protocol, &owed_data)
         == (message, *attempt, protocol, data);
-    let shape = parent.is_none()
+    let shape = parent.as_ref().is_none_or(|p| *p == owed_parent)
         && scope.is_none()
         && *tracks_delivery
         && *links_bounds == proto.links_bounds()

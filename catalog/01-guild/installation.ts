@@ -110,7 +110,7 @@ export const guild = defineInstallation({
       classes: [merging],
       root: change,
       protocols: [change, reading],
-      roster: { seating: {}, caps: {}, grants: {} },
+      roster: { seating: {}, bindings: { user: { by: "all" } }, caps: {}, grants: {} },
     }),
   pack: (_cfg, spec) => {
     const submitted = (id: string, title: string) =>

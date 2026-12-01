@@ -2,14 +2,14 @@ expect: due misses violated: a due miss was skipped
 bug: a closed case never records the miss of an ack it still owes
 
 diff --git a/crates/telar-core/src/case/lib/acks.rs b/crates/telar-core/src/case/lib/acks.rs
-index 238212d..4fc38e9 100644
+index 62cb9a9a..d0c57601 100644
 --- a/crates/telar-core/src/case/lib/acks.rs
 +++ b/crates/telar-core/src/case/lib/acks.rs
-@@ -88,6 +88,9 @@ fn due_misses(artifacts: &Artifacts, table: &CaseTable, at: TimestampMs) -> Vec<
+@@ -90,6 +90,9 @@ fn due_misses(artifacts: &Artifacts, table: &CaseTable, at: TimestampMs) -> Vec<
          .iter()
          .filter_map(|id| Some((id, table.cases.get(id)?)));
      for (case_id, rec) in open {
-+        if rec.snapshot.phase() == super::CasePhase::Closed {
++        if rec.snapshot.phase() == CasePhase::Closed {
 +            continue;
 +        }
          for msg in &rec.messages {

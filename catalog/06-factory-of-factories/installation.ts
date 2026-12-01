@@ -209,7 +209,7 @@ export const factories = defineInstallation({
             classes: [usersYes],
             root: factory,
             protocols: [factory, founding],
-            roster: { seating: {}, caps: {}, grants: {} },
+            roster: { seating: {}, bindings: { user: { by: "all" } }, caps: {}, grants: {} },
           }),
         ),
       ),

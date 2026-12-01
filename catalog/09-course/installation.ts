@@ -126,7 +126,7 @@ export const ethics = defineInstallation({
       classes: [editorsWord],
       root: course,
       protocols: [course, lesson, reading],
-      roster: { seating: {}, caps: {}, grants: {} },
+      roster: { seating: {}, bindings: { editor: { by: "all" } }, caps: {}, grants: {} },
     }),
   pack: (_cfg, spec) => {
     const drafted = (id: string, title: string) =>

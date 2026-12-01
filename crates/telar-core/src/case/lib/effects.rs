@@ -311,6 +311,7 @@ pub(in crate::case) enum PendingEffect {
         case_id: CaseId,
         message: FactId,
         attempt: Attempt,
+        parent: CaseId,
         protocol: ProtocolName,
         for_role: RoleName,
         data: DataMap,

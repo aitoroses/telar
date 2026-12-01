@@ -1,6 +1,6 @@
 use super::{BoundRule, DeliveryRule, ReplayError, TrackedRule};
 use crate::protocol::{CaseId, CasesHash, CasesSpec, ProtocolName, ProtocolSpec, RoleName};
-use crate::trail::{Entry, Fact};
+use crate::trail::{Entry, Fact, OpenOrigin};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -10,6 +10,7 @@ pub(in crate::case) enum RuleVersion {
     TrackedDelivery,
     SendOrigin,
     BlindCaseBound,
+    MissChild,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,6 +42,7 @@ pub(super) struct RecordedOpen<'a> {
     pub case_id: &'a CaseId,
     pub protocol: &'a ProtocolName,
     pub markers: OpenMarkers,
+    pub miss_root: Option<bool>,
 }
 
 impl Marker {
@@ -55,14 +57,15 @@ impl Marker {
 }
 
 impl RuleVersion {
-    pub(super) const CURRENT: Self = Self::BlindCaseBound;
+    pub(super) const CURRENT: Self = Self::MissChild;
 
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Unmarked,
         Self::LinkedBounds,
         Self::TrackedDelivery,
         Self::SendOrigin,
         Self::BlindCaseBound,
+        Self::MissChild,
     ];
 
     pub(super) fn markers(self, proto: &ProtocolSpec) -> OpenMarkers {
@@ -71,18 +74,9 @@ impl RuleVersion {
                 Marker::LinksBounds,
                 proto.links_bounds() && self != Self::Unmarked,
             ),
-            (
-                Marker::TracksDelivery,
-                matches!(
-                    self,
-                    Self::TrackedDelivery | Self::SendOrigin | Self::BlindCaseBound
-                ),
-            ),
-            (
-                Marker::SendOrigin,
-                matches!(self, Self::SendOrigin | Self::BlindCaseBound),
-            ),
-            (Marker::BlindCaseBound, self == Self::BlindCaseBound),
+            (Marker::TracksDelivery, self >= Self::TrackedDelivery),
+            (Marker::SendOrigin, self >= Self::SendOrigin),
+            (Marker::BlindCaseBound, self >= Self::BlindCaseBound),
         ];
         written
             .into_iter()
@@ -91,7 +85,12 @@ impl RuleVersion {
     }
 
     fn writers(open: &RecordedOpen<'_>, proto: &ProtocolSpec) -> BTreeSet<Self> {
-        let wrote = |v: &Self| v.markers(proto) == open.markers;
+        let wrote = |v: &Self| {
+            v.markers(proto) == open.markers
+                && open
+                    .miss_root
+                    .is_none_or(|root| root != v.opens_miss_as_child())
+        };
         Self::ALL.into_iter().filter(wrote).collect()
     }
 
@@ -118,14 +117,18 @@ impl RuleVersion {
         match self {
             Self::Unmarked | Self::LinkedBounds => DeliveryRule::PreT6a,
             Self::TrackedDelivery => DeliveryRule::Tracked(TrackedRule::PRE_ORIGIN),
-            Self::SendOrigin | Self::BlindCaseBound => {
+            Self::SendOrigin | Self::BlindCaseBound | Self::MissChild => {
                 DeliveryRule::Tracked(TrackedRule::SEND_ORIGIN)
             }
         }
     }
 
     pub(super) const fn binds_blind_cases(self) -> bool {
-        matches!(self, Self::BlindCaseBound)
+        matches!(self, Self::BlindCaseBound | Self::MissChild)
+    }
+
+    pub(super) const fn opens_miss_as_child(self) -> bool {
+        matches!(self, Self::MissChild)
     }
 }
 
@@ -137,11 +140,14 @@ pub(super) fn recorded_open(fact: &Fact) -> Option<RecordedOpen<'_>> {
         tracks_delivery,
         send_origin,
         blind_case_bound,
+        parent,
+        origin,
         ..
     } = fact
     else {
         return None;
     };
+    let miss_root = matches!(origin, OpenOrigin::AckMissed { .. }).then_some(parent.is_none());
     let recorded = [
         (Marker::LinksBounds, *links_bounds),
         (Marker::TracksDelivery, *tracks_delivery),
@@ -153,6 +159,7 @@ pub(super) fn recorded_open(fact: &Fact) -> Option<RecordedOpen<'_>> {
         case_id,
         protocol,
         markers: markers.collect(),
+        miss_root,
     })
 }
 

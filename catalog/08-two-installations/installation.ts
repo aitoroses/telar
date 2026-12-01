@@ -156,7 +156,7 @@ export const team = defineInstallation({
       root: desk,
       protocols: [desk, help],
       messages: [question, reply],
-      roster: { seating: {}, caps: {}, grants: {} },
+      roster: { seating: {}, bindings: { teammate: { by: "all" } }, caps: {}, grants: {} },
     }),
   test: () => [peerTrail()],
   pack: (_cfg, spec) => {

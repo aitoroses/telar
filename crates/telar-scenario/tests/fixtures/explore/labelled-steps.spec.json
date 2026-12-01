@@ -25,5 +25,5 @@
       ]
     }
   },
-  "roster": {"seating": {}, "caps": {}, "grants": {}}
+  "roster": {"bindings":{"writer":{"by":"all"}},"seating": {}, "caps": {}, "grants": {}}
 }
