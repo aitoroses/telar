@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.8.1](https://github.com/aitoroses/telar/compare/v0.8.0...v0.8.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **host:** keep field and all seats alive across empty case gaps ([098787a](https://github.com/aitoroses/telar/commit/098787a69203395118e43123677ad55b9af3719c))
+* **host:** keep field and all seats alive across empty case gaps ([0a403a0](https://github.com/aitoroses/telar/commit/0a403a06579c7745256269d0d65f51546b2e0140))
+* **host:** require prior standing_only and strict shrink in nudge ([9e341fe](https://github.com/aitoroses/telar/commit/9e341fedbc9df96a5646a5c5b79781bb564ff5f4))
+* **host:** standby boot prompt and standing shrink self-echo suppression ([9ab3356](https://github.com/aitoroses/telar/commit/9ab3356595aa12628ea57efe52d6d2883b0841c8))
+* **host:** use standby prompt on boot and suppress standing shrink self-echo ([32da4e9](https://github.com/aitoroses/telar/commit/32da4e9378a56f6ef14601438b0adc848d694c53))
+
 ## [0.8.0](https://github.com/aitoroses/telar/compare/v0.7.0...v0.8.0) (2026-12-01)
 
 
