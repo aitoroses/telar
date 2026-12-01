@@ -13,7 +13,7 @@ use std::io::Write;
 use std::path::Path;
 use telar_core::case::{DebtSubject, OpenDebt, SeatDelivery, SeatMessage};
 use telar_core::protocol::{ExactJson, parse_exact_json};
-use telar_core::seat::{SeatId, SeatKey};
+use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_std::host::{
@@ -255,6 +255,15 @@ pub(super) fn settle_ended_seat(
     seat: &EndedSeat,
     still_ended: &[SeatId],
 ) -> Result<(), String> {
+    if trail
+        .engine
+        .seats()
+        .get(&seat.id)
+        .and_then(SeatRecord::as_active)
+        .is_none()
+    {
+        return Ok(());
+    }
     if seat.runner_ref.is_some() {
         drop(hold_ref(&mut trail.engine, &seat.id, None).map_err(|e| engine_err(&e))?);
     }

@@ -11,6 +11,23 @@ pub fn verify_bindings(
     cases: &CasesSpec,
     bindings: &BTreeMap<RoleName, RoleBinding>,
 ) -> Vec<SpecProblem> {
+    verify_bindings_inner(cases, bindings, None)
+}
+
+#[must_use]
+pub fn verify_bindings_for_protocols(
+    cases: &CasesSpec,
+    bindings: &BTreeMap<RoleName, RoleBinding>,
+    protocols: &BTreeSet<ProtocolName>,
+) -> Vec<SpecProblem> {
+    verify_bindings_inner(cases, bindings, Some(protocols))
+}
+
+fn verify_bindings_inner(
+    cases: &CasesSpec,
+    bindings: &BTreeMap<RoleName, RoleBinding>,
+    scope: Option<&BTreeSet<ProtocolName>>,
+) -> Vec<SpecProblem> {
     let mut problems = Vec::new();
     for (role, binding) in bindings {
         let path = format!("roster.bindings.{role}");
@@ -22,7 +39,10 @@ pub fn verify_bindings(
             ));
             continue;
         };
-        let owing = owing_protocols(cases, role);
+        let owing = owing_protocols(cases, role, scope);
+        if scope.is_some() && owing.is_empty() {
+            continue;
+        }
         match binding {
             RoleBinding::Case => {}
             RoleBinding::All => {
@@ -45,7 +65,11 @@ pub fn verify_bindings(
     problems
 }
 
-fn owing_protocols(cases: &CasesSpec, role: &RoleName) -> BTreeSet<ProtocolName> {
+fn owing_protocols(
+    cases: &CasesSpec,
+    role: &RoleName,
+    scope: Option<&BTreeSet<ProtocolName>>,
+) -> BTreeSet<ProtocolName> {
     let authorizing: BTreeSet<&ClassName> = cases
         .classes()
         .iter()
@@ -58,6 +82,7 @@ fn owing_protocols(cases: &CasesSpec, role: &RoleName) -> BTreeSet<ProtocolName>
     cases
         .protocols()
         .iter()
+        .filter(|(name, _)| scope.is_none_or(|allowed| allowed.contains(*name)))
         .filter(|(_, proto)| owes_in(proto, role, &authorizing))
         .map(|(name, _)| name.clone())
         .collect()

@@ -33,7 +33,7 @@ use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt, Refusal};
 use telar_core::protocol::{
     InstallationSpec, LabelKey, LabelValue, RoleName, data_map_to_value, sha256_bytes_hex,
 };
-use telar_core::seat::{SeatKey, SeatLabels};
+use telar_core::seat::{SeatId, SeatKey, SeatLabels};
 use telar_core::world::{Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
 use telar_powers::files::HeldLock;
@@ -281,16 +281,47 @@ fn execute_pass(
     let trail = home.trail_path_str()?;
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(plugin_set))));
     let mut opened = open_trail_with(&trail, TrailMode::ReadWrite, plugins, Some(&config.spec))?;
-    if let Err(msg) = auto_adopt_spec(&mut opened, &config.spec) {
-        drop(close_plugins(&opened.plugins, err));
-        return Err(msg);
-    }
-    let seats = prepare_pass_state(&mut opened, config, home, (reports, err))?;
-    run_seat_nudge_pass(config, home, (&mut opened, &mut *err), &seats)?;
-    close_ended_seats(&mut opened, config, home, &mut *err)?;
-    home.write_last_pass(mint_clock_power()?.now_utc_ms())?;
+    let outcome = execute_opened_pass(&mut opened, config, home, (reports, &mut *err));
     drop(close_plugins(&opened.plugins, err));
-    Ok(())
+    outcome
+}
+
+fn execute_opened_pass(
+    opened: &mut OpenedTrail,
+    config: &HostConfig,
+    home: &InstallationHome,
+    (reports, err): (&mut SourceReports, &mut impl Write),
+) -> Result<(), String> {
+    auto_adopt_spec(opened, &config.spec)?;
+    let attempted_displaced = close_displaced_seats(opened, config, home, &mut *err)?;
+    let seats = prepare_pass_state(opened, config, home, (reports, &mut *err))?;
+    run_seat_nudge_pass(config, home, (opened, &mut *err), &seats)?;
+    close_ended_seats(opened, config, home, &mut *err, &attempted_displaced)?;
+    home.write_last_pass(mint_clock_power()?.now_utc_ms())
+}
+
+fn close_displaced_seats(
+    opened: &mut OpenedTrail,
+    config: &HostConfig,
+    home: &InstallationHome,
+    err: &mut impl Write,
+) -> Result<BTreeSet<SeatId>, String> {
+    let displaced = opened.engine.mismatched_seat_ids();
+    if displaced.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let attempted: BTreeSet<SeatId> = displaced.iter().cloned().collect();
+    opened.commit()?;
+    let ended = end_ended_seats(config, home, (&mut *opened, err), &displaced)?;
+    opened.begin_write()?;
+    opened.sync_from_store(slice::from_ref(config.spec.cases()))?;
+    if !ended.is_empty() {
+        let still = opened.engine.mismatched_seat_ids();
+        for seat in &ended {
+            settle_ended_seat(opened, seat, &still)?;
+        }
+    }
+    Ok(attempted)
 }
 
 fn hold_host_lock(home: &InstallationHome) -> Result<HeldLock, Refusal> {
@@ -520,7 +551,7 @@ fn existing_seat_keys(engine: &TrailEngine) -> BTreeSet<String> {
     engine
         .seats()
         .values()
-        .filter(|s| s.as_active().is_some())
+        .filter(|s| s.as_active().is_some() && engine.seat_matches_binding(s.id()))
         .map(|s| seat_dedup_key(s.role(), s.binding(), s.labels()))
         .collect()
 }
@@ -543,6 +574,7 @@ fn collect_active_seat_info(engine: &TrailEngine, config: &HostConfig) -> Vec<Ac
     let mut out = Vec::new();
     for (seat_id, record) in engine.seats() {
         if record.as_active().is_none()
+            || !engine.seat_matches_binding(seat_id)
             || is_manual_role(config, record.role().as_str())
             || is_manual_holder(record.holder())
         {
@@ -568,11 +600,15 @@ fn close_ended_seats(
     config: &HostConfig,
     home: &InstallationHome,
     err: &mut impl Write,
+    skip: &BTreeSet<SeatId>,
 ) -> Result<(), String> {
     opened.begin_write()?;
     opened.sync_from_store(slice::from_ref(config.spec.cases()))?;
     let _ = execute_pending_actions(opened, config, home)?;
-    let ended = ended_seat_ids(&opened.engine);
+    let ended: Vec<SeatId> = ended_seat_ids(&opened.engine)
+        .into_iter()
+        .filter(|sid| !skip.contains(sid))
+        .collect();
     opened.commit()?;
     let ended = end_ended_seats(config, home, (&mut *opened, err), &ended)?;
     if ended.is_empty() {

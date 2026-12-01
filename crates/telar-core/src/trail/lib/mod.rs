@@ -1154,7 +1154,19 @@ fn parse_fact(kind: &str, payload: &ExactJson) -> Result<Fact, TrailError> {
 
 fn parse_adoption(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
     const KIND: &str = "spec-adopted";
-    check_allowed_fields(obj, &["previous", "roster"], KIND)?;
+    check_allowed_fields(obj, &["previous", "roster", "class", "by_seat"], KIND)?;
+    if let Some(raw) = obj.get("class") {
+        let class = raw
+            .as_str()
+            .ok_or_else(|| malformed(KIND, "class must be a string"))?;
+        ClassName::new(class).map_err(|err| malformed(KIND, err.to_string()))?;
+    }
+    if let Some(raw) = obj.get("by_seat") {
+        let by_seat = raw
+            .as_str()
+            .ok_or_else(|| malformed(KIND, "by_seat must be a string"))?;
+        SeatId::new(by_seat).map_err(|err| malformed(KIND, err.to_string()))?;
+    }
     Ok(Fact::SpecAdopted {
         previous: CasesHash::new(req_str(obj, "previous", KIND)?)
             .map_err(|err| malformed(KIND, err.to_string()))?,

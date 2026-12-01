@@ -634,4 +634,111 @@ mod tests {
         );
         assert!(msg(&ts_bad).contains("CONFIG_TYPES"));
     }
+
+    fn write_config(w: &World, body: &str) {
+        let cfg = format!(
+            "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{{body}}} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    fn assert_binding_change_ends_before_replacement_wake() {
+        let w = World::new("host-runner-binding-change-end");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        fs::write(&w.mode, "working").unwrap();
+        w.host_once();
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],bindings:{worker:{by:"field",field:"title"}},seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+        );
+        w.host_once();
+        let log = w.log_text();
+        let end_pos = log
+            .find("END ref=thread-1 seat=s-000001")
+            .unwrap_or_else(|| panic!("expected runner end for displaced seat:\n{log}"));
+        let wake2_pos = log
+            .find(r#"WAKE_NEW seat=s-000002 env=acme/s-000002 binding={"kind":"field","field":"title","value":"Alpha"}"#)
+            .unwrap_or_else(|| panic!("expected replacement field seat wake:\n{log}"));
+        assert!(
+            end_pos < wake2_pos,
+            "end must precede replacement wake:\n{log}"
+        );
+        assert_eq!(w.seat_trail_ref("s-000001"), Value::Null);
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|p| p["seat_id"] == json!("s-000001"))
+        );
+
+        fs::remove_dir_all(w.xdg[2].join("telar/acme")).unwrap();
+        w.host_once();
+        let end_count = w
+            .log_text()
+            .lines()
+            .filter(|l| *l == "END ref=thread-1 seat=s-000001")
+            .count();
+        assert_eq!(end_count, 1, "{}", w.log_text());
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn assert_binding_change_retries_failed_end_without_assigning_debts() {
+        let w = World::new("host-runner-binding-change-retry");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],sources:{more:{source:"acme/source/more/1",options:{},opens:{protocol:"work",data:{}}}},bindings:{worker:{by:"all"}},seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        fs::write(&w.mode, "working").unwrap();
+        w.host_once();
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+
+        fs::write(&w.fail, "end:thread-1\n").unwrap();
+        fs::write(
+            &w.events,
+            r#"[{"key":"beta","at":"2026-01-01T00:00:00Z","data":{"title":"Beta"}}]"#,
+        )
+        .unwrap();
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],sources:{more:{source:"acme/source/more/1",options:{},opens:{protocol:"work",data:{}}}},bindings:{worker:{by:"field",field:"title"}},seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+        );
+        w.seat_failure("s-000001");
+        let log = w.log_text();
+        assert!(!log.contains("POLL ref=thread-1") && !log.contains("WAKE_RESUME ref=thread-1"));
+        assert!(log.contains(r#"binding={"kind":"field","field":"title","value":"Alpha"}"#));
+        assert!(log.contains(r#"binding={"kind":"field","field":"title","value":"Beta"}"#));
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+
+        fs::remove_dir_all(w.xdg[2].join("telar/acme")).unwrap();
+        fs::remove_file(&w.fail).unwrap();
+        w.host_once();
+        w.host_once();
+        let ends = w
+            .log_text()
+            .lines()
+            .filter(|l| *l == "END ref=thread-1 seat=s-000001")
+            .count();
+        assert_eq!(ends, 1, "{}", w.log_text());
+        assert_eq!(w.seat_trail_ref("s-000001"), Value::Null);
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|p| p["seat_id"] == json!("s-000001"))
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn compatible_binding_change_ends_displaced_runner_seat_and_retries_after_failure() {
+        assert_binding_change_ends_before_replacement_wake();
+        assert_binding_change_retries_failed_end_without_assigning_debts();
+    }
 }

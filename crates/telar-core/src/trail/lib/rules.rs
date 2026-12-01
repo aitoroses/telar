@@ -1,5 +1,6 @@
-use super::{Fact, TrailError, check_allowed_fields, malformed, req_str};
+use super::{Fact, TrailError, check_allowed_fields, malformed, opt_str, req_str};
 use crate::protocol::{ExactJson, RulesHash, RulesSpec};
+use crate::seat::SeatId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -27,9 +28,12 @@ impl StoredRulesArtifact {
 
 pub(super) fn parse_rules_adopted(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
     const KIND: &str = "rules-adopted";
-    check_allowed_fields(obj, &["rules"], KIND)?;
+    check_allowed_fields(obj, &["rules", "by_seat"], KIND)?;
     let rules = RulesHash::new(req_str(obj, "rules", KIND)?)
         .map_err(|err| malformed(KIND, err.to_string()))?;
+    if let Some(by_seat) = opt_str(obj, "by_seat", KIND)? {
+        SeatId::new(by_seat).map_err(|err| malformed(KIND, err.to_string()))?;
+    }
     Ok(Fact::RulesAdopted { rules })
 }
 

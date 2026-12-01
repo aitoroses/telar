@@ -632,13 +632,20 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         if let Some(updated_gate) = next_gate {
             self.send_gate = updated_gate;
         }
-        self.close_mismatched_seats()?;
         Ok(entries)
     }
 
-    fn close_mismatched_seats(&mut self) -> Result<(), EngineError> {
-        let to_close: Vec<SeatId> = self
-            .seats()
+    #[must_use]
+    pub fn seat_matches_binding(&self, seat_id: &SeatId) -> bool {
+        self.seats()
+            .get(seat_id)
+            .and_then(SeatRecord::as_active)
+            .is_none_or(|active| self.check_key_kind(active.role(), active.binding()).is_ok())
+    }
+
+    #[must_use]
+    pub fn mismatched_seat_ids(&self) -> Vec<SeatId> {
+        self.seats()
             .iter()
             .filter_map(|(sid, rec)| {
                 let active = rec.as_active()?;
@@ -646,11 +653,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                     .is_err()
                     .then(|| sid.clone())
             })
-            .collect();
-        for sid in to_close {
-            drop(self.close_seat(&sid)?);
-        }
-        Ok(())
+            .collect()
     }
 
     fn append_adoption(

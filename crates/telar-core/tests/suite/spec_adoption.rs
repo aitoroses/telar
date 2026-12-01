@@ -8,10 +8,14 @@ mod tests {
     };
     use telar_core::protocol::{
         CaseId, CasesHash, CheckId, DataMap, InstallationSpec, MessageKindName, ProtocolName,
-        RoleName, StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
+        RoleName, StoredInstallationSpec, ValidatorRegistry, canonicalize_json, parse_exact_json,
+        sha256_hex,
     };
     use telar_core::seat::{SeatId, SeatKey};
-    use telar_core::trail::{Entry, Fact, MemoryTrailStore, StoredEntry};
+    use telar_core::trail::{
+        Entry, Fact, MemoryTrailStore, StoredEntry, StoredProvenance, StoredRulesArtifact,
+        StoredSpecArtifact, TrailError,
+    };
     use telar_core::world::{ManualClock, NoEvaluators, TimestampMs};
 
     fn json_obj(val: &Value) -> DataMap {
@@ -529,7 +533,329 @@ mod tests {
 
         let entries = eng.adopt_spec(compatible, None).unwrap();
         assert_eq!(entries.len(), 1);
-        assert!(eng.seats().get(&old_seat).unwrap().as_active().is_none());
+        assert!(eng.seats().get(&old_seat).unwrap().as_active().is_some());
+        assert!(!eng.seat_matches_binding(&old_seat));
+        assert_eq!(eng.mismatched_seat_ids(), vec![old_seat.clone()]);
+        eng.close_seat(&old_seat).unwrap();
+        assert_eq!(eng.mismatched_seat_ids(), Vec::<SeatId>::new());
         replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+    }
+
+    fn legacy_v0_7_0_cases_json(reopen_max: u64, finish_step: &str) -> (CasesHash, String) {
+        let raw = json!({
+            "format": "telar.spec/1",
+            "name": "adopt-legacy-test",
+            "governedBy": "ops",
+            "schemas": {
+                "empty": {"kind": "struct", "fields": {}},
+                "choice": {
+                    "kind": "union",
+                    "tag": "_tag",
+                    "variants": {
+                        "Retry": {"kind": "struct", "fields": {}},
+                        "Done": {"kind": "struct", "fields": {}}
+                    }
+                }
+            },
+            "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
+            "roles": {"lead": {"view": "all"}, "worker": {"view": "all"}},
+            "checks": {},
+            "actions": {},
+            "messages": {},
+            "root": "work",
+            "protocols": {
+                "work": {
+                    "states": ["open", "done"],
+                    "start": "open",
+                    "final": ["done"],
+                    "data": "empty",
+                    "children": [],
+                    "steps": work_steps(reopen_max, finish_step)
+                }
+            }
+        });
+        let canon = canonicalize_json(&raw).unwrap();
+        let hash = CasesHash::new(sha256_hex(&canon)).unwrap();
+        (hash, canon)
+    }
+
+    fn stored_entry(
+        (seq, at_ms): (u64, i64),
+        (batch, id): (&str, &str),
+        (version, case_id): (&CasesHash, Option<&str>),
+        (kind, method, payload): (&str, &str, Value),
+    ) -> StoredEntry {
+        StoredEntry {
+            seq: Some(seq),
+            batch_id: batch.to_owned(),
+            id: id.to_owned(),
+            at_ms,
+            spec_version: version.as_str().to_owned(),
+            case_id: case_id.map(str::to_owned),
+            provenance: StoredProvenance {
+                source: String::from("engine"),
+                r#ref: None,
+                method: method.to_owned(),
+            },
+            kind: kind.to_owned(),
+            payload: parse_exact_json(&payload.to_string()).unwrap(),
+        }
+    }
+
+    fn seed_v0_7_0_trail() -> (MemoryTrailStore, CasesHash, CasesHash, String, String) {
+        let (v1_hash, v1_json) = legacy_v0_7_0_cases_json(1, "finish-v1");
+        let (v2_hash, v2_json) = legacy_v0_7_0_cases_json(2, "finish-v2");
+        let roster_hash = sha256_hex(
+            &canonicalize_json(&json!({
+                "seating": {},
+                "bindings": {"lead": {"by": "all"}, "worker": {"by": "all"}},
+                "caps": {},
+                "grants": {}
+            }))
+            .unwrap(),
+        );
+        let r1_json = canonicalize_json(&json!({"conventions": {"tone": "plain"}})).unwrap();
+        let r1_hash = sha256_hex(&r1_json);
+        let r2_json = canonicalize_json(&json!({"conventions": {"tone": "terse"}})).unwrap();
+        let r2_hash = sha256_hex(&r2_json);
+        let specs = vec![
+            StoredSpecArtifact {
+                cases_hash: v1_hash.as_str().to_owned(),
+                canonical_json: v1_json,
+                stored_at_ms: 10,
+            },
+            StoredSpecArtifact {
+                cases_hash: v2_hash.as_str().to_owned(),
+                canonical_json: v2_json,
+                stored_at_ms: 20,
+            },
+        ];
+        let rules = vec![
+            StoredRulesArtifact {
+                rules_hash: r1_hash.clone(),
+                canonical_json: r1_json,
+                stored_at_ms: 20,
+            },
+            StoredRulesArtifact {
+                rules_hash: r2_hash.clone(),
+                canonical_json: r2_json,
+                stored_at_ms: 30,
+            },
+        ];
+        let raw_entries = v0_7_0_entries(&v1_hash, &v2_hash, &roster_hash, (&r1_hash, &r2_hash));
+        let store = MemoryTrailStore::from_parts(specs, raw_entries).with_rules_artifacts(rules);
+        (store, v1_hash, v2_hash, roster_hash, r2_hash)
+    }
+
+    fn v0_7_0_entries(
+        v1: &CasesHash,
+        v2: &CasesHash,
+        roster: &str,
+        (r1, r2): (&str, &str),
+    ) -> Vec<StoredEntry> {
+        let open = |id| json!({"case_id": id, "protocol": "work", "origin": {"kind": "external"}, "data": {}});
+        let bind = json!({"seat_id": "s-000001", "role": "lead", "binding": {"kind": "all"}});
+        let adopt_spec = json!({"previous": v1.as_str(), "roster": roster, "class": "ops", "by_seat": "s-000001"});
+        vec![
+            stored_entry(
+                (1, 10),
+                ("b-000001", "f-000001"),
+                (v1, None),
+                ("seat-bound", "bind-seat", bind),
+            ),
+            stored_entry(
+                (2, 20),
+                ("b-000002", "f-000002"),
+                (v1, Some("c-000001")),
+                ("case-opened", "open", open("c-000001")),
+            ),
+            stored_entry(
+                (3, 30),
+                ("b-000003", "f-000003"),
+                (v2, None),
+                ("spec-adopted", "adopt", adopt_spec),
+            ),
+            stored_entry(
+                (4, 30),
+                ("b-000003", "f-000004"),
+                (v2, None),
+                (
+                    "rules-adopted",
+                    "adopt",
+                    json!({"rules": r1, "by_seat": "s-000001"}),
+                ),
+            ),
+            stored_entry(
+                (5, 40),
+                ("b-000004", "f-000005"),
+                (v2, None),
+                (
+                    "rules-adopted",
+                    "adopt",
+                    json!({"rules": r2, "by_seat": "s-000001"}),
+                ),
+            ),
+            stored_entry(
+                (6, 50),
+                ("b-000005", "f-000006"),
+                (v2, Some("c-000002")),
+                ("case-opened", "open", open("c-000002")),
+            ),
+        ]
+    }
+
+    fn assert_malformed_adoption(v1: &CasesHash, v2: &CasesHash, roster: &str, rules: &str) {
+        let cases = [
+            (
+                "spec-adopted",
+                json!({"previous": v1.as_str(), "roster": roster, "bogus": "x"}),
+            ),
+            (
+                "spec-adopted",
+                json!({"previous": v1.as_str(), "roster": roster, "class": 1}),
+            ),
+            ("rules-adopted", json!({"rules": rules, "bogus": "x"})),
+            ("rules-adopted", json!({"rules": rules, "by_seat": 1})),
+        ];
+        for (i, (kind, payload)) in cases.into_iter().enumerate() {
+            let seq = u64::try_from(i).unwrap().saturating_add(10);
+            let entry = stored_entry(
+                (seq, 100),
+                ("b-000010", "f-000010"),
+                (v2, None),
+                (kind, "adopt", payload),
+            );
+            assert!(matches!(
+                entry.check(),
+                Err(TrailError::MalformedPayload { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn replays_v0_7_0_adoption_events_without_rewriting_and_rejects_unknown_fields() {
+        let (store, v1_hash, v2_hash, roster_hash, r2_hash) = seed_v0_7_0_trail();
+        let before = store.entries().to_vec();
+
+        let replayed = replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
+        let c1 = CaseId::new("c-000001").unwrap();
+        let c2 = CaseId::new("c-000002").unwrap();
+        assert_eq!(replayed.cases().get(&c1).unwrap().spec_version(), &v1_hash);
+        assert_eq!(replayed.cases().get(&c2).unwrap().spec_version(), &v2_hash);
+        assert_eq!(store.entries(), before.as_slice());
+
+        let mut eng = reopen_engine(store);
+        assert_eq!(eng.cases_spec().cases_hash(), &v2_hash);
+        assert_eq!(eng.rules().hash().as_str(), r2_hash);
+
+        let emitted = eng
+            .adopt_spec(versioned_spec(3, "finish-v3"), None)
+            .unwrap();
+        assert_eq!(emitted.len(), 2);
+        let spec_payload = emitted[0].to_stored().payload.to_value();
+        let rules_payload = emitted[1].to_stored().payload.to_value();
+        assert!(spec_payload.get("class").is_none() && spec_payload.get("by_seat").is_none());
+        assert!(rules_payload.get("by_seat").is_none());
+        assert_malformed_adoption(&v1_hash, &v2_hash, &roster_hash, &r2_hash);
+    }
+
+    #[derive(Clone, Copy)]
+    enum AreaField {
+        Absent,
+        Present,
+    }
+
+    fn multi_protocol_defs(area: AreaField) -> Value {
+        let open_child = match area {
+            AreaField::Present => {
+                json!({"kind": "open-child", "protocol": "child", "forRole": "worker", "dataMap": {"area": {"$literal": "ops"}}})
+            }
+            AreaField::Absent => {
+                json!({"kind": "open-child", "protocol": "child", "forRole": "worker", "dataMap": {}})
+            }
+        };
+        let end = |role| json!([{"name": "end", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": [role], "shape": "ans"}], "then": []}]);
+        json!({
+            "leaf": {"states": ["open", "done"], "start": "open", "final": ["done"], "data": "empty", "children": [], "steps": end("lead")},
+            "work": {"states": ["open", "done"], "start": "open", "final": ["done"], "data": "work-data", "children": [], "steps": end("worker")},
+            "parent": {
+                "states": ["open", "delegated", "done"],
+                "start": "open",
+                "final": ["done"],
+                "data": "empty",
+                "children": ["child"],
+                "steps": [
+                    {"name": "spawn", "from": "open", "to": "delegated", "needs": [{"kind": "answer", "roles": ["lead"], "shape": "ans"}], "then": [open_child]},
+                    {"name": "end", "from": "delegated", "to": "done", "needs": [{"kind": "children", "condition": "ended", "allowEmpty": false}], "then": []}
+                ]
+            },
+            "child": {"states": ["open", "done"], "start": "open", "final": ["done"], "data": "work-data", "children": [], "steps": end("worker")}
+        })
+    }
+
+    fn multi_protocol_binding_spec(area: AreaField, worker_binding: &Value) -> InstallationSpec {
+        let work_data = match area {
+            AreaField::Present => {
+                json!({"kind": "struct", "fields": {"area": {"schema": {"kind": "ref", "schema": "str"}}}})
+            }
+            AreaField::Absent => json!({"kind": "struct", "fields": {}}),
+        };
+        let raw = json!({
+            "format": "telar.spec/1",
+            "name": "adopt-scope-test",
+            "schemas": {
+                "str": {"kind": "string", "nonEmpty": true},
+                "empty": {"kind": "struct", "fields": {}},
+                "work-data": work_data,
+                "ans": {"kind": "struct", "fields": {}}
+            },
+            "classes": {},
+            "roles": {"lead": {"view": "all"}, "worker": {"view": "all"}},
+            "checks": {},
+            "actions": {},
+            "messages": {},
+            "root": "leaf",
+            "protocols": multi_protocol_defs(area),
+            "roster": {
+                "seating": {},
+                "bindings": {"lead": {"by": "all"}, "worker": worker_binding},
+                "caps": {},
+                "grants": {}
+            }
+        });
+        StoredInstallationSpec::from_exact(parse_exact_json(&raw.to_string()).unwrap())
+            .admit()
+            .unwrap()
+    }
+
+    #[test]
+    fn binding_change_allows_open_unrelated_leaf_and_refuses_open_or_reachable_missing_field_protocol()
+     {
+        let v1 = multi_protocol_binding_spec(AreaField::Absent, &json!({"by": "all"}));
+        let v2 = multi_protocol_binding_spec(
+            AreaField::Present,
+            &json!({"by": "field", "field": "area"}),
+        );
+
+        let mut leaf_eng = new_engine(v1.clone(), MemoryTrailStore::new());
+        leaf_eng
+            .open_case(&ProtocolName::new("leaf").unwrap(), BTreeMap::new())
+            .unwrap();
+        let adopted = leaf_eng.adopt_spec(v2.clone(), None).unwrap();
+        assert_eq!(adopted.len(), 1);
+        replay_from_store(leaf_eng.store(), &ValidatorRegistry::new()).unwrap();
+
+        for proto in ["work", "parent"] {
+            let mut eng = new_engine(v1.clone(), MemoryTrailStore::new());
+            eng.open_case(&ProtocolName::new(proto).unwrap(), BTreeMap::new())
+                .unwrap();
+            let before = eng.store().entries().to_vec();
+            let err = eng.adopt_spec(v2.clone(), None).unwrap_err();
+            assert!(
+                matches!(err, EngineError::AdoptionRefused { .. }),
+                "{proto}: {err:?}"
+            );
+            assert_eq!(eng.store().entries(), before.as_slice(), "{proto}");
+        }
     }
 }

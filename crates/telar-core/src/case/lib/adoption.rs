@@ -1,9 +1,11 @@
+use super::delivery::AckStatus;
 use super::{CasePhase, EngineError, ReplayError, WorldReducer};
 use crate::protocol::{
-    CasesHash, CasesSpec, RoleBinding, RoleName, RosterHash, RulesHash, RulesSpec, verify_bindings,
+    AckDecl, CasesHash, CasesSpec, EffectSpec, MissAction, ProtocolName, ProtocolSpec, RoleBinding,
+    RoleName, RosterHash, RulesHash, RulesSpec, verify_bindings_for_protocols,
 };
 use crate::trail::{Entry, Fact, TrailStore};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdoptionPlan {
@@ -56,24 +58,21 @@ impl RulesState {
     }
 }
 
+type LiveProtocols = BTreeMap<CasesHash, BTreeSet<ProtocolName>>;
+
 pub(super) fn plan(
     reducer: &WorldReducer,
     previous: &CasesSpec,
     (next, roster, rules): (&CasesSpec, &RosterHash, &RulesHash),
     next_bindings: Option<&BTreeMap<RoleName, RoleBinding>>,
 ) -> Result<AdoptionPlan, EngineError> {
-    let mut open_by_version = BTreeMap::new();
-    for rec in reducer.table().cases.values() {
-        if matches!(
-            rec.snapshot.phase(),
-            CasePhase::Open | CasePhase::FinalPendingEffects
-        ) {
-            let version = rec.snapshot.spec_version();
-            let count = open_by_version.entry(version.clone()).or_insert(0_usize);
-            *count = count.saturating_add(1);
-        }
-    }
-    ensure_compatible(reducer, &open_by_version, next, next_bindings)?;
+    let (open_by_version, live_protocols) = collect_live(reducer);
+    ensure_compatible(
+        reducer,
+        (&open_by_version, &live_protocols),
+        next,
+        next_bindings,
+    )?;
     Ok(AdoptionPlan {
         previous: previous.cases_hash().clone(),
         next: next.cases_hash().clone(),
@@ -85,9 +84,53 @@ pub(super) fn plan(
     })
 }
 
+fn collect_live(reducer: &WorldReducer) -> (BTreeMap<CasesHash, usize>, LiveProtocols) {
+    let mut open_by_version = BTreeMap::new();
+    let mut live_protocols: LiveProtocols = BTreeMap::new();
+    for rec in reducer.table().cases.values() {
+        let version = rec.snapshot.spec_version();
+        if matches!(
+            rec.snapshot.phase(),
+            CasePhase::Open | CasePhase::FinalPendingEffects
+        ) {
+            let count = open_by_version.entry(version.clone()).or_insert(0_usize);
+            *count = count.saturating_add(1);
+            live_protocols
+                .entry(version.clone())
+                .or_default()
+                .insert(rec.snapshot.protocol().clone());
+        }
+        collect_open_ack_targets(reducer, rec, &mut live_protocols);
+    }
+    (open_by_version, live_protocols)
+}
+
+fn collect_open_ack_targets(
+    reducer: &WorldReducer,
+    rec: &super::CaseRecord,
+    live_protocols: &mut LiveProtocols,
+) {
+    let version = rec.snapshot.spec_version();
+    let Some(spec) = reducer.artifacts().get(version) else {
+        return;
+    };
+    for msg in &rec.messages {
+        if msg.ack_status != AckStatus::Open {
+            continue;
+        }
+        let ack = spec.effective_ack(rec.snapshot.protocol(), &msg.message_kind);
+        for protocol in ack_miss_opened(ack) {
+            live_protocols
+                .entry(version.clone())
+                .or_default()
+                .insert(protocol.clone());
+        }
+    }
+}
+
 fn ensure_compatible(
     reducer: &WorldReducer,
-    open: &BTreeMap<CasesHash, usize>,
+    (open, live_protocols): (&BTreeMap<CasesHash, usize>, &LiveProtocols),
     next: &CasesSpec,
     next_bindings: Option<&BTreeMap<RoleName, RoleBinding>>,
 ) -> Result<(), EngineError> {
@@ -100,15 +143,77 @@ fn ensure_compatible(
                 ),
             });
         }
-        if let Some(bindings) = next_bindings {
-            ensure_bindings_compatible(current, bindings)?;
+    }
+    let Some(bindings) = next_bindings else {
+        return Ok(());
+    };
+    for (hash, live) in live_protocols {
+        if let Some(current) = reducer.artifacts().get(hash) {
+            let reachable = reachable_protocols(current, live);
+            ensure_bindings_compatible(current, &reachable, bindings)?;
         }
     }
     Ok(())
 }
 
+fn reachable_protocols(cases: &CasesSpec, live: &BTreeSet<ProtocolName>) -> BTreeSet<ProtocolName> {
+    let mut seen = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    for proto in live {
+        if seen.insert(proto.clone()) {
+            queue.push_back(proto.clone());
+        }
+    }
+    while let Some(name) = queue.pop_front() {
+        let Some(proto) = cases.protocols().get(&name) else {
+            continue;
+        };
+        for next in opened_from_protocol(cases, &name, proto) {
+            if seen.insert(next.clone()) {
+                queue.push_back(next);
+            }
+        }
+    }
+    seen
+}
+
+fn opened_from_protocol(
+    cases: &CasesSpec,
+    name: &ProtocolName,
+    proto: &ProtocolSpec,
+) -> Vec<ProtocolName> {
+    let child_effects = proto.steps.iter().flat_map(|step| {
+        step.then.iter().filter_map(|effect| match effect {
+            EffectSpec::OpenChild { protocol, .. } => Some(protocol.clone()),
+            EffectSpec::RecordData { .. }
+            | EffectSpec::EmitMessage { .. }
+            | EffectSpec::CallAction { .. } => None,
+        })
+    });
+    let ack_opens = cases.messages().keys().flat_map(|kind| {
+        ack_miss_opened(cases.effective_ack(name, kind))
+            .into_iter()
+            .cloned()
+    });
+    child_effects.chain(ack_opens).collect()
+}
+
+fn ack_miss_opened(ack: &AckDecl) -> Vec<&ProtocolName> {
+    let (AckDecl::Read { on_miss, .. } | AckDecl::Answer { on_miss, .. }) = ack else {
+        return Vec::new();
+    };
+    on_miss
+        .iter()
+        .filter_map(|action| match action {
+            MissAction::Open { protocol, .. } => Some(protocol),
+            MissAction::Redeliver => None,
+        })
+        .collect()
+}
+
 fn ensure_bindings_compatible(
     current: &CasesSpec,
+    reachable: &BTreeSet<ProtocolName>,
     next_bindings: &BTreeMap<RoleName, RoleBinding>,
 ) -> Result<(), EngineError> {
     let applicable: BTreeMap<RoleName, RoleBinding> = next_bindings
@@ -116,7 +221,7 @@ fn ensure_bindings_compatible(
         .filter(|(role, _)| current.roles().contains_key(*role))
         .map(|(role, binding)| (role.clone(), binding.clone()))
         .collect();
-    let problems = verify_bindings(current, &applicable);
+    let problems = verify_bindings_for_protocols(current, &applicable, reachable);
     if problems.is_empty() {
         return Ok(());
     }

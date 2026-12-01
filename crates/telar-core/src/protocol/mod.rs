@@ -1,6 +1,5 @@
 mod lib;
 
-pub use self::lib::verify_bindings;
 pub use self::lib::{
     AckDecl, ActionDecl, ActionId, AdmittedRoleAnswerShape, ArgValue, Attempt, Audience,
     AuthorizationTarget, BoundByField, BoundKey, BoundLimit, BoundName, BoundSpec, BriefPiece,
@@ -26,3 +25,4 @@ pub use self::lib::{
     validate_json_schema_with_patterns, validate_value,
 };
 pub use self::lib::{RulesHash, RulesSpec};
+pub use self::lib::{verify_bindings, verify_bindings_for_protocols};
