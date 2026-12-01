@@ -27,7 +27,7 @@ lint:
     pnpm --dir packages/telar typecheck
     pnpm --dir packages/telar lint
 
-# Explore uses TELAR_EXPLORE_WORKERS (default min(4, cores)) and one of TELAR_EXPLORE_SLOTS (default 2) locks ${TMPDIR:-/tmp}/telar-explore.lock.N.
+# Explore runs one formal test at a time (.config/nextest.toml), with TELAR_EXPLORE_WORKERS (default min(4, cores)), under one of TELAR_EXPLORE_SLOTS (default 2) locks ${TMPDIR:-/tmp}/telar-explore.lock.N, taken in arrival order.
 test:
     #!/usr/bin/env bash
     set -euo pipefail

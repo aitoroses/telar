@@ -49,7 +49,7 @@ for patch in "${patches[@]}"; do
   start=$SECONDS
   git apply "$patch"
   active_patch="$patch"
-  out="$(cargo test --release --locked -p telar-core --test formal -- --include-ignored 2>&1)" && status=0 || status=$?
+  out="$(cargo test --release --locked -p telar-core --test formal -- --include-ignored --test-threads 1 2>&1)" && status=0 || status=$?
   git apply -R "$patch"
   active_patch=""
   seconds=$((SECONDS - start))
