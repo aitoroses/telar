@@ -7,7 +7,6 @@ on:
     paths:
       - .github/workflows/release.yml
       - release-please-config.json
-      - .release-please-manifest.json
   workflow_dispatch:
     inputs:
       tag:
