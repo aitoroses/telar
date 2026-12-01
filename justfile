@@ -31,11 +31,7 @@ lint:
 test:
     #!/usr/bin/env bash
     set -euo pipefail
-    if [ "$(uname -s)" = Linux ]; then
-        scripts/explore-lock-test.sh || echo "WARNING: explore-lock self-test failed on Linux: two holders can end up on one slot on GitHub runners (telar#289); not failing the job until the lock is fixed"
-    else
-        scripts/explore-lock-test.sh
-    fi
+    scripts/explore-lock-test.sh
     scripts/explore-lock.sh cargo nextest run --workspace --locked
     cargo test --doc --workspace --locked
     pnpm --dir packages/telar test
