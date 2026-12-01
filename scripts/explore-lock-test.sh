@@ -32,6 +32,33 @@ out="$(run echo recovered)"
 [ "$out" = "recovered" ] || fail "stale slots: got '$out'"
 [ ! -e "$lock.1" ] && [ ! -e "$lock.2" ] || fail "stale slots: a lock remained"
 
+mkfifo "$work/cycled" "$work/fair"
+exec 5<>"$work/cycled" 7<>"$work/fair"
+cycle() {
+  while [ ! -e "$work/stop" ]; do
+    "${locked[@]}" bash -c 'printf "cycled\n" >"$1" && sleep 2' _ "$work/cycled" >/dev/null 2>&1 &
+    printf '%s\n' "$!" >"$work/pid.cycle.$1"
+    wait "$!" || true
+  done
+  printf 'stopped\n' >"$work/cycled"
+}
+cycle 1 &
+holders+=("$!")
+cycle 2 &
+holders+=("$!")
+read -t 60 -r _ <&5 || fail "no cycling holder took a slot in 60 s"
+read -t 60 -r _ <&5 || fail "only one cycling holder took a slot in 60 s"
+"${locked[@]}" bash -c 'printf "fair\n" >"$1"' _ "$work/fair" >/dev/null 2>&1 &
+holders+=("$!")
+read -t 10 -r _ <&7 || fail "a waiter got no slot in 10 s while two holders kept releasing and retaking theirs every 2 s"
+: >"$work/stop"
+stopped=0
+while [ "$stopped" -lt 2 ]; do
+  read -t 30 -r line <&5 || fail "a cycling holder did not stop in 30 s"
+  [ "$line" != stopped ] || stopped=$((stopped + 1))
+done
+rm -f "$work"/pid.cycle.*
+
 mkfifo "$work/held" "$work/go.1" "$work/go.2" "$work/go.3" "$work/go.4" "$work/wait.3" "$work/dead.err"
 exec 3<>"$work/held" 6<>"$work/wait.3" 8<>"$work/dead.err"
 
@@ -137,6 +164,7 @@ while [ "$exits" -lt 4 ]; do
 done
 wait "${waited[@]}"
 holders=()
+rm -f "$work"/pid.*
 [ ! -e "$lock.1" ] && [ ! -e "$lock.2" ] || fail "a lock remained after release"
 
-echo "explore-lock: two slots held at once, waiters take freed slots in ticket order, a killed waiter is skipped, stale-pid recovery ok"
+echo "explore-lock: a waiter gets a slot from holders that keep retaking theirs, two slots held at once, waiters take freed slots in ticket order, a killed waiter is skipped, stale-pid recovery ok"
