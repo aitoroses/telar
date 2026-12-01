@@ -4,7 +4,10 @@ const RENAMED: [(&str, &str); 3] = [
     ("telar.git-grep-count", "telar.std/action/git-grep-count/1"),
 ];
 
-pub const GITHUB_PIECES: [&str; 1] = ["telar.std/observe/github-checks/1"];
+pub const GITHUB_PIECES: [&str; 2] = [
+    "telar.std/observe/github-checks/1",
+    "telar.std/observe/github-pull/1",
+];
 
 #[must_use]
 pub fn renamed_action(retired: &str) -> Option<&'static str> {

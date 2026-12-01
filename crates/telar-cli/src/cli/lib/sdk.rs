@@ -147,6 +147,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/std/git-workspace.ts"),
     ),
     (
+        "std/github-api.ts",
+        include_str!("../../../../../packages/telar/src/std/github-api.ts"),
+    ),
+    (
         "std/judgment.ts",
         include_str!("../../../../../packages/telar/src/std/judgment.ts"),
     ),
@@ -157,6 +161,10 @@ const SDK_FILES: &[(&str, &str)] = &[
     (
         "std/observe-github-checks.ts",
         include_str!("../../../../../packages/telar/src/std/observe-github-checks.ts"),
+    ),
+    (
+        "std/observe-github-pull.ts",
+        include_str!("../../../../../packages/telar/src/std/observe-github-pull.ts"),
     ),
     (
         "std/observe-http-status.ts",

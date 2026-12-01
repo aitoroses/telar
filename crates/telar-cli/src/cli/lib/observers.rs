@@ -31,7 +31,7 @@ pub(super) fn validate_observers_with_installation(
             let ids: Vec<&str> = declared.iter().map(String::as_str).collect();
             let fix = if ids.is_empty() {
                 String::from(
-                    "Add the observer (such as commandObserver, httpStatusObserver, or githubChecksObserver from telar/std) to defineInstallation({ observers }).",
+                    "Add the observer (such as commandObserver, httpStatusObserver, githubChecksObserver, or githubPullObserver from telar/std) to defineInstallation({ observers }).",
                 )
             } else {
                 format!(

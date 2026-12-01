@@ -576,13 +576,7 @@ mod tests {
         )
     }
 
-    #[test]
-    fn github_bearer_goes_only_to_the_github_checks_observer_on_https_api_github_com() {
-        let roster = roster_from_grants(
-            r#"{"telar.std":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET"],"pathPrefixes":["/repos/"]},{"scheme":"http","authority":"127.0.0.1:8080","methods":["GET"],"pathPrefixes":["/repos/"]}]},"acme":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET"],"pathPrefixes":["/repos/"]}]}}"#,
-        );
-        let checks = "telar.std/observe/github-checks/1";
-        let path = "/repos/org/r/commits/abc/check-runs";
+    fn assert_github_piece_auth(roster: &RosterSpec, piece: &str, path: &str) {
         let gh = target_for(
             NetworkScheme::Https,
             "api.github.com",
@@ -590,28 +584,61 @@ mod tests {
             path,
         );
         let req = req_for(&format!("https://api.github.com{path}"), None);
-        let authed = call_auth(&roster, checks, &req, &gh, Some("gh_fake_tok")).unwrap();
-        assert_eq!(authed.github_auth, GithubAuthState::Authenticated);
+        let authed = call_auth(roster, piece, &req, &gh, Some("gh_fake_tok")).unwrap();
+        assert_eq!(
+            authed.github_auth,
+            GithubAuthState::Authenticated,
+            "{piece}"
+        );
         assert_eq!(
             authed.headers,
             vec![(
                 String::from("Authorization"),
                 String::from("Bearer gh_fake_tok")
-            )]
+            )],
+            "{piece}"
         );
-        let anon = call_auth(&roster, checks, &req, &gh, None).unwrap();
-        assert_eq!(anon.github_auth, GithubAuthState::Anonymous);
-        assert_eq!(anon.headers, Vec::<(String, String)>::new());
+        let anon = call_auth(roster, piece, &req, &gh, None).unwrap();
+        assert_eq!(anon.github_auth, GithubAuthState::Anonymous, "{piece}");
+        assert_eq!(anon.headers, Vec::<(String, String)>::new(), "{piece}");
 
         let local_t = target_for(NetworkScheme::Http, "127.0.0.1:8080", HttpMethod::Get, path);
         let local_req = req_for(&format!("http://127.0.0.1:8080{path}"), None);
-        let local = call_auth(&roster, checks, &local_req, &local_t, Some("gh_fake_tok")).unwrap();
-        assert_eq!(local.github_auth, GithubAuthState::NotApplicable);
-        assert_eq!(local.headers, Vec::<(String, String)>::new());
+        let local = call_auth(roster, piece, &local_req, &local_t, Some("gh_fake_tok")).unwrap();
+        assert_eq!(local.github_auth, GithubAuthState::NotApplicable, "{piece}");
+        assert_eq!(local.headers, Vec::<(String, String)>::new(), "{piece}");
+    }
 
+    #[test]
+    fn github_bearer_goes_only_to_github_pieces_on_https_api_github_com() {
+        let roster = roster_from_grants(
+            r#"{"telar.std":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET"],"pathPrefixes":["/repos/"]},{"scheme":"http","authority":"127.0.0.1:8080","methods":["GET"],"pathPrefixes":["/repos/"]}]},"acme":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET"],"pathPrefixes":["/repos/"]}]}}"#,
+        );
+        for (piece, path) in [
+            (
+                "telar.std/observe/github-checks/1",
+                "/repos/org/r/commits/abc/check-runs",
+            ),
+            (
+                "telar.std/observe/github-pull/1",
+                "/repos/org/r/commits/abc/pulls",
+            ),
+        ] {
+            assert_github_piece_auth(&roster, piece, path);
+        }
+
+        let path = "/repos/org/r/commits/abc/pulls";
+        let gh = target_for(
+            NetworkScheme::Https,
+            "api.github.com",
+            HttpMethod::Get,
+            path,
+        );
+        let req = req_for(&format!("https://api.github.com{path}"), None);
         for other in [
             "telar.std/observe/http-status/1",
             "acme/observe/github-checks/1",
+            "acme/observe/github-pull/1",
         ] {
             let got = call_auth(&roster, other, &req, &gh, Some("gh_fake_tok")).unwrap();
             assert_eq!(got.github_auth, GithubAuthState::NotApplicable, "{other}");
