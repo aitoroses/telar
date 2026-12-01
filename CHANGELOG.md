@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0](https://github.com/aitoroses/telar/compare/v0.4.0...v0.5.0) (2026-12-01)
+
+
+### Features
+
+* **test:** stream scenarios one at a time ([920367f](https://github.com/aitoroses/telar/commit/920367f9dcbed90f37e81bebe07c0c39ff732358))
+* **test:** stream scenarios one at a time ([7e7247e](https://github.com/aitoroses/telar/commit/7e7247e2bcc561147d2ed3d266836379d9f1d39e))
+
 ## [0.4.0](https://github.com/aitoroses/telar/compare/v0.3.0...v0.4.0) (2026-12-01)
 
 
