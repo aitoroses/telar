@@ -906,6 +906,96 @@ mod tests {
     }
 
     #[test]
+    fn displaced_live_ref_without_saved_route_refuses_adoption_in_check_and_host() {
+        let w = World::new("host-runner-legacy-missing-route");
+        write_tagged_agent(&w, "agent-one");
+        write_tagged_agent(&w, "agent-two");
+        init_multi(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],seating:{runner:"acme/runner/fake/1",options:{bin:"agent-one",model:"opus"},roles:{worker:{manual:false}}}"#,
+        );
+        w.host_once();
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+        let adopted_before = w.payloads("spec-adopted").len();
+
+        fs::remove_file(w.xdg[1].join("telar/acme/seat-runners.json")).unwrap();
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],bindings:{worker:{by:"field",field:"title"}},seating:{runner:"acme/runner/alt/1",options:{bin:"agent-two",model:"sonnet"},roles:{worker:{manual:false}}}"#,
+        );
+        let checked = w.telar().arg("check").assert().code(1);
+        let check_err = String::from_utf8_lossy(&checked.get_output().stderr);
+        assert!(check_err.contains("ADOPTION_REFUSED"), "{check_err}");
+
+        let hosted = w.telar().args(["host", "--once"]).assert().code(1);
+        let host_err = String::from_utf8_lossy(&hosted.get_output().stderr);
+        assert!(host_err.contains("ADOPTION_REFUSED"), "{host_err}");
+
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+        assert_eq!(w.payloads("seat-closed"), Vec::<Value>::new());
+        assert_eq!(w.payloads("spec-adopted").len(), adopted_before);
+        assert!(!w.log_text().contains("END "), "{}", w.log_text());
+
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],seating:{runner:"acme/runner/fake/1",options:{bin:"agent-one",model:"opus"},roles:{worker:{manual:false}}}"#,
+        );
+        w.finish("s-000001", "c-000001");
+        w.host_once();
+        assert!(
+            w.log_text()
+                .contains("END runner=fake bin=agent-one model=opus ref=thread-1 seat=s-000001"),
+            "{}",
+            w.log_text()
+        );
+        assert_eq!(w.seat_trail_ref("s-000001"), Value::Null);
+    }
+
+    #[test]
+    fn interrupted_end_before_commit_retries_idempotently_and_settles() {
+        let w = World::new("host-runner-end-commit-retry");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        fs::write(&w.mode, "working").unwrap();
+        w.host_once();
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+
+        let share = w.xdg[1].join("telar/acme");
+        let saved_trail = fs::read(share.join("trail.sqlite")).unwrap();
+        let saved_routes = fs::read(share.join("seat-runners.json")).unwrap();
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],bindings:{worker:{by:"field",field:"title"}},seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+        );
+        w.host_once();
+
+        fs::write(share.join("trail.sqlite"), &saved_trail).unwrap();
+        drop(fs::remove_file(share.join("trail.sqlite-wal")));
+        drop(fs::remove_file(share.join("trail.sqlite-shm")));
+        fs::write(share.join("seat-runners.json"), &saved_routes).unwrap();
+
+        w.host_once();
+        w.host_once();
+        let end_count = w
+            .log_text()
+            .lines()
+            .filter(|l| *l == "END ref=thread-1 seat=s-000001")
+            .count();
+        assert_eq!(end_count, 2, "{}", w.log_text());
+        assert_eq!(w.seat_trail_ref("s-000001"), Value::Null);
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|p| p["seat_id"] == json!("s-000001"))
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
     fn displaced_seat_cleanup_commits_before_pass_preparation_can_fail() {
         let w = World::new("host-runner-displaced-commit-before-prep");
         write_agent(&w);

@@ -11,7 +11,7 @@ use super::home::{
 };
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
-    ActiveSeatInfo, build_seat_work, end_and_settle_seats, observe_check_command,
+    ActiveSeatInfo, RoutePolicy, build_seat_work, end_and_settle_seats, observe_check_command,
     run_seat_nudge_pass, verify_displaced_cleanup_routes,
 };
 use super::installation::{CONFIG, LOCK, verify_locked_imports};
@@ -318,9 +318,13 @@ fn close_displaced_seats(
     }
     let attempted: BTreeSet<SeatId> = displaced.iter().cloned().collect();
     opened.commit()?;
-    end_and_settle_seats(config, home, (&mut *opened, err), &displaced, |engine| {
-        engine.mismatched_seat_ids()
-    })?;
+    end_and_settle_seats(
+        config,
+        home,
+        (&mut *opened, err),
+        (&displaced, RoutePolicy::RequireStored),
+        Engine::mismatched_seat_ids,
+    )?;
     opened.begin_write()?;
     opened.sync_from_store(slice::from_ref(config.spec.cases()))?;
     Ok(attempted)
@@ -612,5 +616,11 @@ fn close_ended_seats(
         .filter(|sid| !skip.contains(sid))
         .collect();
     opened.commit()?;
-    end_and_settle_seats(config, home, (&mut *opened, err), &ended, ended_seat_ids)
+    end_and_settle_seats(
+        config,
+        home,
+        (&mut *opened, err),
+        (&ended, RoutePolicy::AllowCurrentSeating),
+        ended_seat_ids,
+    )
 }

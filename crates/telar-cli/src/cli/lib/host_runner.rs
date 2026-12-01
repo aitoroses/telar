@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::io::Write;
 use std::path::Path;
-use telar_core::case::{DebtSubject, Engine, OpenDebt, SeatDelivery, SeatMessage};
+use telar_core::case::{DebtSubject, Engine, OpenDebt, Refusal, SeatDelivery, SeatMessage};
 use telar_core::protocol::{ExactJson, parse_exact_json};
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_core::world::{AllowedCommand, GrantIssuer, ManualClock, PowerKind};
@@ -226,21 +226,40 @@ enum RefCleanup {
     Clear,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RoutePolicy {
+    RequireStored,
+    AllowCurrentSeating,
+}
+
+fn missing_stored_route_refusal(sid: &SeatId, ref_id: &str) -> Refusal {
+    cli_refusal(
+        "ADOPTION_REFUSED",
+        format!(
+            "displaced seat {sid} holds live runner ref {ref_id} with no recorded cleanup route"
+        ),
+        "Let the displaced seat finish and close on its current binding before changing its binding.",
+    )
+}
+
 fn resolve_cleanup_route(
     ctx: &CleanupCtx<'_>,
-    sid: &SeatId,
-    role: &str,
+    (sid, role, ref_id): (&SeatId, &str, &str),
+    policy: RoutePolicy,
 ) -> Result<SeatRunnerRoute, String> {
     let path = format!("seating.roles.{role}.runner");
     let route = if let Some(stored) = ctx.home.read_seat_runner(sid.as_str())? {
         stored
-    } else if !is_manual_role(ctx.config, role)
+    } else if matches!(policy, RoutePolicy::AllowCurrentSeating)
+        && !is_manual_role(ctx.config, role)
         && let Some(runner) = ctx.config.seating.effective_runner(role)
     {
         SeatRunnerRoute {
             runner: runner.to_owned(),
             options: ctx.config.seating.effective_options(role),
         }
+    } else if matches!(policy, RoutePolicy::RequireStored) {
+        return Err(render_refusal(&missing_stored_route_refusal(sid, ref_id)));
     } else {
         return Err(render_refusal(&ctx.registry.missing_runner(&path)));
     };
@@ -249,21 +268,18 @@ fn resolve_cleanup_route(
     Ok(route)
 }
 
-pub(super) fn verify_displaced_cleanup_routes(
-    config: &HostConfig,
+pub(super) fn check_displaced_cleanup_routes<V>(
     home: &InstallationHome,
     trail: &OpenedTrail,
-) -> Result<(), String> {
+    mut verify_route: V,
+) -> Result<Option<Refusal>, String>
+where
+    V: FnMut(&str, &SeatRunnerRoute) -> Result<(), String>,
+{
     let displaced = trail.engine.mismatched_seat_ids();
     if displaced.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    let registry = RunnerRegistry::new(config, home);
-    let ctx = CleanupCtx {
-        config,
-        home,
-        registry: &registry,
-    };
     for sid in &displaced {
         let Some(record) = trail.engine.seats().get(sid) else {
             continue;
@@ -271,8 +287,12 @@ pub(super) fn verify_displaced_cleanup_routes(
         let Some(ref_id) = live_seat_ref(home, trail, sid)? else {
             continue;
         };
-        if let Err(err) = resolve_cleanup_route(&ctx, sid, record.role().as_str()) {
-            return Err(render_refusal(&cli_refusal(
+        let Some(route) = home.read_seat_runner(sid.as_str())? else {
+            return Ok(Some(missing_stored_route_refusal(sid, &ref_id)));
+        };
+        let path = format!("seating.roles.{}.runner", record.role());
+        if let Err(err) = verify_route(&path, &route) {
+            return Ok(Some(cli_refusal(
                 "ADOPTION_REFUSED",
                 format!(
                     "displaced seat {sid} holds live runner ref {ref_id} whose cleanup runner is unavailable: {err}"
@@ -281,14 +301,26 @@ pub(super) fn verify_displaced_cleanup_routes(
             )));
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+pub(super) fn verify_displaced_cleanup_routes(
+    config: &HostConfig,
+    home: &InstallationHome,
+    trail: &OpenedTrail,
+) -> Result<(), String> {
+    let registry = RunnerRegistry::new(config, home);
+    check_displaced_cleanup_routes(home, trail, |path, route| {
+        registry.verify_runner_route(path, &route.runner, &route.options)
+    })?
+    .map_or(Ok(()), |refusal| Err(render_refusal(&refusal)))
 }
 
 pub(super) fn end_and_settle_seats<F>(
     config: &HostConfig,
     home: &InstallationHome,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
-    ended: &[SeatId],
+    (ended, policy): (&[SeatId], RoutePolicy),
     still_closable: F,
 ) -> Result<(), String>
 where
@@ -304,7 +336,12 @@ where
         registry: &registry,
     };
     for sid in ended {
-        end_and_settle_one_seat(&ctx, (&mut *trail, &mut *err), sid, &still_closable)?;
+        end_and_settle_one_seat(
+            &ctx,
+            (&mut *trail, &mut *err),
+            (sid, policy),
+            &still_closable,
+        )?;
     }
     Ok(())
 }
@@ -312,7 +349,7 @@ where
 fn end_and_settle_one_seat<F>(
     ctx: &CleanupCtx<'_>,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
-    sid: &SeatId,
+    (sid, policy): (&SeatId, RoutePolicy),
     still_closable: &F,
 ) -> Result<(), String>
 where
@@ -328,7 +365,7 @@ where
     let binding = record.binding().clone();
     let runner_ref = live_seat_ref(ctx.home, trail, sid)?;
     let cleanup = if let Some(ref_id) = runner_ref.as_deref() {
-        let route = resolve_cleanup_route(ctx, sid, &role)?;
+        let route = resolve_cleanup_route(ctx, (sid, &role, ref_id), policy)?;
         let req = EndRequest {
             seat: SeatRef {
                 installation: ctx.config.name.clone(),

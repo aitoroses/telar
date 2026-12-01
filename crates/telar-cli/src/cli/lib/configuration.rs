@@ -1,7 +1,8 @@
 use super::config::parse_seating;
 use super::config_imports::{ImportRef, exports_declare, exports_value, parse_imports};
-use super::draft::{TrailMode, close_plugins, open_trail_with};
+use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail_with};
 use super::home::{CliEnv, InstallationHome, files_for_dir};
+use super::host_runner::check_displaced_cleanup_routes;
 use super::installation::{
     CONFIG, LOCK, LoadedImport, candidate_lock, locked_hashes, plugin_factory,
     plugin_factory_with_transport, prepare_module, read_module_in, require_current_lock,
@@ -11,7 +12,9 @@ use super::js_transport::{JsFactory, JsTransport, WorldStubs, installation_capab
 use super::observers::validate_observers_with_installation;
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::{GitHubRelease, telar_cache};
-use super::runner_impl::{uncovered_owing_roles, validate_seating_with_installation};
+use super::runner_impl::{
+    uncovered_owing_roles, validate_seating_with_installation, verify_runner_route_on_transport,
+};
 use super::sdk::{
     PathMapping, TYPES_DIR, add_sdk_types, is_sdk_module_key, is_sdk_specifier,
     materialize_sdk_types, sdk_js_modules,
@@ -387,11 +390,14 @@ fn check_config(
     let mut admitted = admitted_config(dir)?;
     require_current_lock(dir, &admitted.lock).map_err(ConfigFailure::Refused)?;
     let pack = installation_call(&mut admitted.transport, "install:pack", &admitted.config)?;
-    let plugins =
-        ScenarioPlugins::from_transport(&admitted.source, admitted.module, admitted.transport)?;
+    let plugins = ScenarioPlugins::from_transport(
+        &admitted.source,
+        admitted.module.clone(),
+        admitted.transport,
+    )?;
     let scenario_count = run_pack(&admitted.raw_spec, &admitted.config, pack, &plugins)?;
     let delta_lines = check_trail_compatibility(
-        (&admitted.name, &admitted.spec),
+        (&admitted.name, &admitted.spec, &admitted.module),
         &plugins.default,
         cli_env,
         err,
@@ -405,7 +411,7 @@ fn check_config(
 }
 
 fn check_trail_compatibility(
-    (name, spec): (&Namespace, &InstallationSpec),
+    (name, spec, module): (&Namespace, &InstallationSpec, &VerifiedModule),
     plugin_set: &PluginSet,
     cli_env: &CliEnv,
     err: &mut impl Write,
@@ -421,9 +427,38 @@ fn check_trail_compatibility(
     let opened = open_trail_with(&trail, TrailMode::ReadOnly, plugins, Some(spec))
         .map_err(trail_open_failure)?;
     let plan = opened.engine.plan_adoption(spec);
+    let preflight = if plan.as_ref().is_ok_and(AdoptionPlan::has_changes) {
+        verify_displaced_for_check(module, &home, &opened)
+    } else {
+        Ok(None)
+    };
     drop(close_plugins(&opened.plugins, err));
     let plan = plan.map_err(|e| ConfigFailure::Refused(e.to_refusal()))?;
+    if let Some(refusal) = preflight? {
+        return Err(ConfigFailure::Refused(refusal));
+    }
     Ok(format_adoption_delta(&plan))
+}
+
+fn verify_displaced_for_check(
+    module: &VerifiedModule,
+    home: &InstallationHome,
+    opened: &OpenedTrail,
+) -> Result<Option<Refusal>, String> {
+    let mut transport: Option<JsTransport> = None;
+    check_displaced_cleanup_routes(home, opened, |path, route| {
+        if transport.is_none() {
+            transport = Some(
+                JsTransport::open(module, CallDeadline::default_call())
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        let Some(active) = transport.as_mut() else {
+            return Err(String::from("RUNNER_ERROR: failed to initialize JS runner"));
+        };
+        verify_runner_route_on_transport(active, path, &route.runner, &route.options)
+            .map_err(|r| render_refusal(&r))
+    })
 }
 
 fn trail_open_failure(msg: String) -> ConfigFailure {

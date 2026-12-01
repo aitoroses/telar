@@ -340,6 +340,17 @@ fn check_runner_id(path: &str, id: &str, declared: &DeclaredRunners) -> Result<(
     ))
 }
 
+pub(super) fn verify_runner_route_on_transport(
+    transport: &mut JsTransport,
+    path: &str,
+    id: &str,
+    options: &BTreeMap<String, ExactJson>,
+) -> Result<(), Refusal> {
+    let declared = inspect_runners(transport)?;
+    check_runner_id(path, id, &declared)?;
+    check_options_for(transport, id, path, options, &declared)
+}
+
 fn check_options_for(
     transport: &mut JsTransport,
     runner_id: &str,
@@ -560,9 +571,7 @@ impl InstallationWorld {
         id: &str,
         options: &BTreeMap<String, ExactJson>,
     ) -> Result<(), String> {
-        let declared = inspect_runners(&mut self.transport).map_err(|r| render_refusal(&r))?;
-        check_runner_id(path, id, &declared).map_err(|r| render_refusal(&r))?;
-        check_options_for(&mut self.transport, id, path, options, &declared)
+        verify_runner_route_on_transport(&mut self.transport, path, id, options)
             .map_err(|r| render_refusal(&r))
     }
 

@@ -8,6 +8,8 @@ Before each pass, `telar host` checks whether `telar.config.ts` or `telar.lock` 
 
 - Open cases keep the `cases` version they started on ([ADR 0008](../adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)).
 - Incompatible changes (such as changing `hooks.send` or an incompatible role binding while open cases exist) are refused with `ADOPTION_REFUSED` and a fix, leaving the trail unchanged.
+- Before adopting a binding change that displaces active runner-backed seats, `telar check` and `telar host` require each displaced live `holder.ref` to have a recorded cleanup route in `seat-runners.json` whose runner and options remain declared and valid. A displaced live ref with no recorded cleanup route (such as a pre-route upgraded seat) or an unavailable runner refuses with `ADOPTION_REFUSED` and leaves the trail unchanged.
+- Displaced and ended seats are settled per seat: the host calls `runner.end`, then immediately commits clearing `holder.ref` (`hold_ref(None)`) and closing the seat (`close_seat`) in SQLite. Because `runner.end` runs before that commit, delivery is at-least-once: if the host stops or the SQLite commit fails in that window, the next host pass retries `runner.end` with the same `ref`, so every runner's `end` must be idempotent on an already-ended `ref` ([Seat runners](runners.md#when-the-host-calls-wake-poll-and-end)).
 - Run `telar check` before editing or updating a live installation to preview the `(cases, roster, rules)` version delta and verify open-case compatibility against the existing trail.
 
 ## Liveness in `telar status`

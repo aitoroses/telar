@@ -60,6 +60,14 @@ export interface RunnerPollInput<Options = Readonly<Record<string, unknown>>> {
   readonly options: Options;
 }
 
+/**
+ * Input to `Runner.end`.
+ *
+ * At-least-once delivery: the host commits clearing the seat's `holder.ref` (`hold_ref(None)`)
+ * and closing the seat (`close_seat`) per seat right after `end` returns. If the host dies or
+ * that SQLite commit fails in that window, the next host pass retries `end` with the same `ref`.
+ * Implementations MUST be idempotent on an already-ended `ref`.
+ */
 export interface RunnerEndInput<Options = Readonly<Record<string, unknown>>> {
   readonly seat: RunnerSeatRef;
   readonly ref: string;
@@ -74,6 +82,14 @@ export interface DefineRunnerInput<
   readonly options: StandardSchema<Options>;
   readonly wake: (input: RunnerWakeInput<Options>, powers: WorldPowers) => RunnerReport;
   readonly poll: (input: RunnerPollInput<Options>, powers: WorldPowers) => RunnerReport;
+  /**
+   * End the external session for `input.ref`.
+   *
+   * At-least-once delivery: the host commits `hold_ref(None)` and `close_seat` per seat right
+   * after `end` returns. If the host process dies or the SQLite commit fails in that window,
+   * the next pass retries `end` with the same `ref`, so `end` MUST be idempotent on an
+   * already-ended `ref` (enforced by `checkRunner` in `telar/contract`).
+   */
   readonly end: (input: RunnerEndInput<Options>, powers: WorldPowers) => void;
 }
 
@@ -109,6 +125,14 @@ export interface Runner<
   readonly options: StandardSchema<Options>;
   readonly wake: (input: RunnerWakeInput<Options>, powers: WorldPowers) => RunnerReport;
   readonly poll: (input: RunnerPollInput<Options>, powers: WorldPowers) => RunnerReport;
+  /**
+   * End the external session for `input.ref`.
+   *
+   * At-least-once delivery: the host commits `hold_ref(None)` and `close_seat` per seat right
+   * after `end` returns. If the host process dies or the SQLite commit fails in that window,
+   * the next pass retries `end` with the same `ref`, so `end` MUST be idempotent on an
+   * already-ended `ref` (enforced by `checkRunner` in `telar/contract`).
+   */
   readonly end: (input: RunnerEndInput<Options>, powers: WorldPowers) => void;
 }
 
