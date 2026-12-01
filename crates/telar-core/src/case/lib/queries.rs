@@ -4,7 +4,9 @@ use super::admission::{
 };
 use super::delivery::{AckStatus, RecordedMessage};
 use super::engine_ops::answer_debts;
-use super::steps::{bound_reached_met, children_need_met, step_bound_blocked};
+use super::steps::{
+    awaits_open_case, bound_reached_met, cases_ended_met, children_need_met, step_bound_blocked,
+};
 use super::{CasePhase, CaseRecord, CaseTable, ExactCheckArgs, collect_resolved_checks};
 use crate::protocol::{
     AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, CheckKind, ExactJson, FactId,
@@ -365,6 +367,7 @@ fn case_waits_on(spec: &CasesSpec, table: &CaseTable, rec: &CaseRecord, role: &R
     };
     !check_can_move(spec, proto, rec)
         && !child_can_move(table, proto, rec)
+        && !cases_can_move(table, proto, rec)
         && !clock_can_move(spec, rec, role)
 }
 
@@ -414,6 +417,27 @@ fn child_can_move(table: &CaseTable, proto: &ProtocolSpec, rec: &CaseRecord) -> 
         })
 }
 
+fn cases_can_move(table: &CaseTable, proto: &ProtocolSpec, rec: &CaseRecord) -> bool {
+    proto
+        .steps
+        .iter()
+        .filter(|s| s.from == rec.snapshot.state && !step_bound_blocked(rec, s))
+        .any(|step| needs_open_case(table, rec, &step.needs))
+}
+
+fn needs_open_case(table: &CaseTable, rec: &CaseRecord, needs: &[NeedSpec]) -> bool {
+    needs.iter().any(|need| match need {
+        NeedSpec::CasesEnded { field } => awaits_open_case(table, rec, field),
+        NeedSpec::Any { of } => needs_open_case(table, rec, of),
+        NeedSpec::Check { .. }
+        | NeedSpec::Answer { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Children { .. }
+        | NeedSpec::Message { .. }
+        | NeedSpec::BoundReached { .. } => false,
+    })
+}
+
 fn needs_open_child(
     table: &CaseTable,
     rec: &CaseRecord,
@@ -442,6 +466,7 @@ fn needs_open_child(
         | NeedSpec::Answer { .. }
         | NeedSpec::Authorization(_)
         | NeedSpec::Message { .. }
+        | NeedSpec::CasesEnded { .. }
         | NeedSpec::BoundReached { .. } => false,
     })
 }
@@ -597,6 +622,7 @@ fn need_reachable_for_debt(
             (protocol.as_ref(), condition, filter.as_ref(), *allow_empty),
         ),
         NeedSpec::BoundReached { step } => bound_reached_met(proto, rec, step),
+        NeedSpec::CasesEnded { field } => cases_ended_met(table, rec, field),
         NeedSpec::Any { of } => of
             .iter()
             .any(|sub| need_reachable_for_debt(proto, sub, table, rec)),

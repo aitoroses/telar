@@ -111,6 +111,7 @@ fn admit_need_literals(
             NeedSpec::Answer { .. }
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }
+            | NeedSpec::CasesEnded { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }
@@ -162,6 +163,7 @@ fn has_message_need(needs: &[NeedSpec]) -> bool {
         | NeedSpec::Authorization(_)
         | NeedSpec::Check { .. }
         | NeedSpec::Children { .. }
+        | NeedSpec::CasesEnded { .. }
         | NeedSpec::BoundReached { .. } => false,
     })
 }
@@ -175,6 +177,7 @@ fn has_computed_check(needs: &[NeedSpec], checks: &BTreeMap<CheckId, CheckDecl>)
         NeedSpec::Answer { .. }
         | NeedSpec::Authorization(_)
         | NeedSpec::Children { .. }
+        | NeedSpec::CasesEnded { .. }
         | NeedSpec::Message { .. }
         | NeedSpec::BoundReached { .. } => false,
     })
@@ -215,6 +218,7 @@ fn preflight_needs(needs: &[NeedSpec], base: &str, out: &mut Vec<UnsupportedFeat
             NeedSpec::Answer { .. }
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }
+            | NeedSpec::CasesEnded { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }
