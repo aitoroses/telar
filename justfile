@@ -63,23 +63,8 @@ formal:
     check_violation formal/host-nudge/HostNudgeSkipTwoMover.cfg "Error: Invariant ActedWithinOnePass is violated."
 
 # Mutant runs use TELAR_EXPLORE_WORKERS and hold ${TMPDIR:-/tmp}/telar-explore.lock.
-formal-mutants:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    scripts/explore-lock.sh bash -euo pipefail -s <<'EOF'
-    active_patch=""
-    trap '[ -n "$active_patch" ] && git apply -R "$active_patch" || true' EXIT
-    for patch in .claude/skills/core-formal/mutants/*.patch; do
-        expect="$(sed -n 's/^expect: //p' "$patch")" name="$(basename "$patch" .patch)"
-        active_patch="$patch"
-        git apply "$patch"
-        out="$(cargo test --release --locked -p telar-core --test formal -- --include-ignored --test-threads 1 2>&1)" && status=0 || status=$?
-        git apply -R "$patch"
-        active_patch=""
-        [ "$status" -ne 0 ] && grep -qF -- "$expect" <<<"$out" || { echo "missed $name: wanted \"$expect\" (exit $status)"; echo "$out"; exit 1; }
-        echo "caught $name: $expect"
-    done
-    EOF
+formal-mutants *patches:
+    scripts/explore-lock.sh scripts/formal-mutants.sh {{patches}}
 
 watch:
     bacon test
