@@ -1,26 +1,26 @@
 use super::config::HostConfig;
 use super::draft::{OpenedTrail, engine_err};
-use super::home::InstallationHome;
+use super::home::{InstallationHome, SeatRunnerRoute};
 use super::host::is_manual_role;
-use super::refusal::render_refusal;
+use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
-use super::seat_identity::is_manual_holder;
 use core::slice;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::env;
 use std::io::Write;
 use std::path::Path;
-use telar_core::case::{DebtSubject, OpenDebt, SeatDelivery, SeatMessage};
+use telar_core::case::{DebtSubject, Engine, OpenDebt, SeatDelivery, SeatMessage};
 use telar_core::protocol::{ExactJson, parse_exact_json};
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
-use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
+use telar_core::world::{AllowedCommand, GrantIssuer, ManualClock, PowerKind};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_std::host::{
     NudgePhase, PassOutcome, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
     SeatRunnerState, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord, decide_pass,
     hold_ref, nudge_prompt, record_report, recorded_ref, start_prompt,
 };
+use telar_store::sqlite::SqliteTrailStore;
 
 #[derive(Debug, Clone)]
 pub(super) struct ActiveSeatInfo {
@@ -177,6 +177,16 @@ fn hold_ref_on_trail(ctx: &mut SeatPassCtx<'_>, runner_ref: Option<&str>) -> Res
     trail.commit()
 }
 
+fn persist_ctx_route(ctx: &SeatPassCtx<'_>) -> Result<(), String> {
+    ctx.home.write_seat_runner(
+        &ctx.seat.id,
+        &SeatRunnerRoute {
+            runner: ctx.runner_id.to_owned(),
+            options: ctx.options.clone(),
+        },
+    )
+}
+
 fn seat_ref(
     ctx: &mut SeatPassCtx<'_>,
     state: &mut SeatRunnerState,
@@ -188,90 +198,197 @@ fn seat_ref(
     let Some(legacy) = state.legacy_ref.take() else {
         return Ok(None);
     };
+    persist_ctx_route(ctx)?;
     hold_ref_on_trail(ctx, Some(&legacy))?;
     Ok(Some(legacy))
 }
 
-pub(super) struct EndedSeat {
-    pub id: SeatId,
-    pub runner_ref: Option<String>,
+fn live_seat_ref(
+    home: &InstallationHome,
+    trail: &OpenedTrail,
+    sid: &SeatId,
+) -> Result<Option<String>, String> {
+    recorded_ref(&trail.engine, sid).map_or_else(
+        || legacy_seat_ref(home, sid.as_str()),
+        |found| Ok(Some(found)),
+    )
 }
 
-pub(super) fn end_ended_seats(
+struct CleanupCtx<'a> {
+    config: &'a HostConfig,
+    home: &'a InstallationHome,
+    registry: &'a RunnerRegistry<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum RefCleanup {
+    Keep,
+    Clear,
+}
+
+fn resolve_cleanup_route(
+    ctx: &CleanupCtx<'_>,
+    sid: &SeatId,
+    role: &str,
+) -> Result<SeatRunnerRoute, String> {
+    let path = format!("seating.roles.{role}.runner");
+    let route = if let Some(stored) = ctx.home.read_seat_runner(sid.as_str())? {
+        stored
+    } else if !is_manual_role(ctx.config, role)
+        && let Some(runner) = ctx.config.seating.effective_runner(role)
+    {
+        SeatRunnerRoute {
+            runner: runner.to_owned(),
+            options: ctx.config.seating.effective_options(role),
+        }
+    } else {
+        return Err(render_refusal(&ctx.registry.missing_runner(&path)));
+    };
+    ctx.registry
+        .verify_runner_route(&path, &route.runner, &route.options)?;
+    Ok(route)
+}
+
+pub(super) fn verify_displaced_cleanup_routes(
+    config: &HostConfig,
+    home: &InstallationHome,
+    trail: &OpenedTrail,
+) -> Result<(), String> {
+    let displaced = trail.engine.mismatched_seat_ids();
+    if displaced.is_empty() {
+        return Ok(());
+    }
+    let registry = RunnerRegistry::new(config, home);
+    let ctx = CleanupCtx {
+        config,
+        home,
+        registry: &registry,
+    };
+    for sid in &displaced {
+        let Some(record) = trail.engine.seats().get(sid) else {
+            continue;
+        };
+        let Some(ref_id) = live_seat_ref(home, trail, sid)? else {
+            continue;
+        };
+        if let Err(err) = resolve_cleanup_route(&ctx, sid, record.role().as_str()) {
+            return Err(render_refusal(&cli_refusal(
+                "ADOPTION_REFUSED",
+                format!(
+                    "displaced seat {sid} holds live runner ref {ref_id} whose cleanup runner is unavailable: {err}"
+                ),
+                "Keep the displaced seat's runner declared with compatible options until it closes, then retry.",
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn end_and_settle_seats<F>(
     config: &HostConfig,
     home: &InstallationHome,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
     ended: &[SeatId],
-) -> Result<Vec<EndedSeat>, String> {
-    let registry = RunnerRegistry::new(config, home);
-    let mut closable = Vec::with_capacity(ended.len());
-    for sid in ended {
-        let Some(record) = trail.engine.seats().get(sid) else {
-            continue;
-        };
-        if is_manual_role(config, record.role().as_str()) || is_manual_holder(record.holder()) {
-            closable.push(EndedSeat {
-                id: sid.clone(),
-                runner_ref: None,
-            });
-            continue;
-        }
-        let runner_ref = match recorded_ref(&trail.engine, sid) {
-            Some(found) => Some(found),
-            None => legacy_seat_ref(home, sid.as_str())?,
-        };
-        if let Some(ref_id) = runner_ref.as_deref() {
-            let role = record.role().as_str();
-            let Some(runner_id) = config.seating.effective_runner(role) else {
-                return Err(render_refusal(
-                    &registry.missing_runner(&format!("seating.roles.{role}.runner")),
-                ));
-            };
-            let req = EndRequest {
-                seat: SeatRef {
-                    installation: config.name.clone(),
-                    seat: sid.as_str().to_owned(),
-                    role: role.to_owned(),
-                    binding: record.binding().clone(),
-                },
-                runner_ref: ref_id,
-                options: &config.seating.effective_options(role),
-            };
-            if let Err(e) = registry.end(&trail.engine, runner_id, &req) {
-                report_seat_failure(err, sid.as_str(), &e)?;
-                continue;
-            }
-        }
-        closable.push(EndedSeat {
-            id: sid.clone(),
-            runner_ref,
-        });
+    still_closable: F,
+) -> Result<(), String>
+where
+    F: Fn(&Engine<SqliteTrailStore, ManualClock>) -> Vec<SeatId>,
+{
+    if ended.is_empty() {
+        return Ok(());
     }
-    Ok(closable)
+    let registry = RunnerRegistry::new(config, home);
+    let ctx = CleanupCtx {
+        config,
+        home,
+        registry: &registry,
+    };
+    for sid in ended {
+        end_and_settle_one_seat(&ctx, (&mut *trail, &mut *err), sid, &still_closable)?;
+    }
+    Ok(())
 }
 
-pub(super) fn settle_ended_seat(
+fn end_and_settle_one_seat<F>(
+    ctx: &CleanupCtx<'_>,
+    (trail, err): (&mut OpenedTrail, &mut impl Write),
+    sid: &SeatId,
+    still_closable: &F,
+) -> Result<(), String>
+where
+    F: Fn(&Engine<SqliteTrailStore, ManualClock>) -> Vec<SeatId>,
+{
+    let Some(record) = trail.engine.seats().get(sid) else {
+        return Ok(());
+    };
+    if record.as_active().is_none() {
+        return Ok(());
+    }
+    let role = record.role().as_str().to_owned();
+    let binding = record.binding().clone();
+    let runner_ref = live_seat_ref(ctx.home, trail, sid)?;
+    let cleanup = if let Some(ref_id) = runner_ref.as_deref() {
+        let route = resolve_cleanup_route(ctx, sid, &role)?;
+        let req = EndRequest {
+            seat: SeatRef {
+                installation: ctx.config.name.clone(),
+                seat: sid.as_str().to_owned(),
+                role,
+                binding,
+            },
+            runner_ref: ref_id,
+            options: &route.options,
+        };
+        if let Err(e) = ctx.registry.end(&trail.engine, &route.runner, &req) {
+            return report_seat_failure(err, sid.as_str(), &e);
+        }
+        RefCleanup::Clear
+    } else {
+        RefCleanup::Keep
+    };
+    commit_settled_seat(ctx, trail, (sid, cleanup), still_closable)
+}
+
+fn commit_settled_seat<F>(
+    ctx: &CleanupCtx<'_>,
     trail: &mut OpenedTrail,
-    seat: &EndedSeat,
+    (sid, cleanup): (&SeatId, RefCleanup),
+    still_closable: &F,
+) -> Result<(), String>
+where
+    F: Fn(&Engine<SqliteTrailStore, ManualClock>) -> Vec<SeatId>,
+{
+    trail.begin_write()?;
+    trail.sync_from_store(slice::from_ref(ctx.config.spec.cases()))?;
+    let still = still_closable(&trail.engine);
+    settle_ended_seat(trail, sid, cleanup, &still)?;
+    trail.commit()?;
+    ctx.home.remove_seat_runner(sid.as_str())
+}
+
+fn settle_ended_seat(
+    trail: &mut OpenedTrail,
+    seat_id: &SeatId,
+    cleanup: RefCleanup,
     still_ended: &[SeatId],
 ) -> Result<(), String> {
     if trail
         .engine
         .seats()
-        .get(&seat.id)
+        .get(seat_id)
         .and_then(SeatRecord::as_active)
         .is_none()
     {
         return Ok(());
     }
-    if seat.runner_ref.is_some() {
-        drop(hold_ref(&mut trail.engine, &seat.id, None).map_err(|e| engine_err(&e))?);
+    if matches!(cleanup, RefCleanup::Clear) {
+        drop(hold_ref(&mut trail.engine, seat_id, None).map_err(|e| engine_err(&e))?);
     }
-    if still_ended.contains(&seat.id) {
+    if still_ended.contains(seat_id) {
         drop(
             trail
                 .engine
-                .close_seat(&seat.id)
+                .close_seat(seat_id)
                 .map_err(|e| engine_err(&e))?,
         );
     }
@@ -327,6 +444,7 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
             .end(&ctx.trail.engine, runner_id, &req)
             .map_err(SeatPassError::Runner)?;
         hold_ref_on_trail(ctx, None)?;
+        home.remove_seat_runner(&seat.id)?;
         state.mark_ended();
         return Ok(write_seat_state(home, &seat.id, &state)?);
     }
@@ -376,6 +494,7 @@ fn apply_pass_outcome(
                 .registry
                 .wake(&ctx.trail.engine, ctx.runner_id, &req)
                 .map_err(SeatPassError::Runner)?;
+            persist_ctx_route(ctx)?;
             record_on_trail(ctx, &report)?;
             record.thread.clone_from(&report.runner_ref);
             state.apply_wake(&report);
@@ -416,6 +535,7 @@ fn wake_initial_seat(
         .registry
         .wake(&ctx.trail.engine, ctx.runner_id, &req)
         .map_err(SeatPassError::Runner)?;
+    persist_ctx_route(ctx)?;
     record_on_trail(ctx, &report)?;
     let ref_id = report.runner_ref.clone();
     state.apply_wake(&report);

@@ -93,6 +93,15 @@ impl<'a> RunnerRegistry<'a> {
         missing_runner_refusal(path, &declared)
     }
 
+    pub(super) fn verify_runner_route(
+        &self,
+        path: &str,
+        id: &str,
+        options: &BTreeMap<String, ExactJson>,
+    ) -> Result<(), String> {
+        self.with_js(|js| js.verify_runner_route(path, id, options))
+    }
+
     fn with_js<T>(
         &self,
         f: impl FnOnce(&mut InstallationWorld) -> Result<T, String>,
@@ -543,6 +552,18 @@ impl InstallationWorld {
 
     fn declared_runners(&mut self) -> Vec<String> {
         query_runner_ids(&mut self.transport)
+    }
+
+    fn verify_runner_route(
+        &mut self,
+        path: &str,
+        id: &str,
+        options: &BTreeMap<String, ExactJson>,
+    ) -> Result<(), String> {
+        let declared = inspect_runners(&mut self.transport).map_err(|r| render_refusal(&r))?;
+        check_runner_id(path, id, &declared).map_err(|r| render_refusal(&r))?;
+        check_options_for(&mut self.transport, id, path, options, &declared)
+            .map_err(|r| render_refusal(&r))
     }
 
     fn wake_id(&mut self, id: &str, req: &WakeRequest<'_>) -> Result<RunnerReport, String> {

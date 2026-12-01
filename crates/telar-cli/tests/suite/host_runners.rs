@@ -741,4 +741,208 @@ mod tests {
         assert_binding_change_ends_before_replacement_wake();
         assert_binding_change_retries_failed_end_without_assigning_debts();
     }
+
+    fn write_tagged_agent(w: &World, name: &str) {
+        let agent = format!(
+            concat!(
+                "#!/bin/sh\nset -eu\nLOG='{}'\nBIN='{}'\n",
+                "case \"$2\" in\n",
+                "  wake-new) cat >/dev/null; printf 'WAKE_NEW runner=%s bin=%s model=%s seat=%s binding=%s\\n' \"$1\" \"$BIN\" \"$4\" \"$3\" \"$5\" >> \"$LOG\"; printf '{{\"ref\":\"thread-%s\",\"state\":\"working\"}}\\n' \"${{3#s-00000}}\" ;;\n",
+                "  wake-resume) cat >/dev/null; printf 'WAKE_RESUME runner=%s bin=%s model=%s ref=%s\\n' \"$1\" \"$BIN\" \"$4\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$3\" ;;\n",
+                "  poll) printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$3\" ;;\n",
+                "  end) printf 'END runner=%s bin=%s model=%s ref=%s seat=%s\\n' \"$1\" \"$BIN\" \"$5\" \"$3\" \"$4\" >> \"$LOG\" ;;\n",
+                "esac\n"
+            ),
+            w.log.display(),
+            name
+        );
+        write_exec(&w.bin.join(name), &agent);
+    }
+
+    fn multi_runner_installation(runners: &str) -> String {
+        format!(
+            concat!(
+                "import {{ answer, contract, defineClass, defineInstallation, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema }} from \"telar/spec\";\n",
+                "const w = role(\"worker\", {{ view: \"all\" }});\n",
+                "const ops = defineClass(\"ops\", {{ authorized: [w] }});\n",
+                "const empty = contract(\"empty\", {{}});\n",
+                "const work = protocol(\"work\", {{ data: fields({{ title: t.string({{ nonEmpty: true }}) }}), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", {{ from: \"open\", to: \"done\", needs: [answer(w, empty)] }})] }});\n",
+                "interface Opts {{ readonly model?: string; readonly bin?: string; }}\n",
+                "const schema: StandardSchema<Opts> = {{ \"~standard\": {{ version: 1, vendor: \"acme\", validate: (raw) => ({{ value: (raw ?? {{}}) as Opts }}) }} }};\n",
+                "const makeRunner = (id: `${{string}}/runner/${{string}}/${{number}}`, tag: string, defBin: string) => defineRunner({{ id, options: schema,\n",
+                "  wake({{ seat, prompt, ref, options }}, p) {{\n",
+                "    const args = ref ? [tag, \"wake-resume\", ref, options.model ?? \"\"] : [tag, \"wake-new\", seat.seat, options.model ?? \"\", JSON.stringify(seat.binding)];\n",
+                "    const j = JSON.parse(p.process({{ executable: options.bin ?? defBin, args, stdin: prompt }}).stdout);\n",
+                "    return {{ ref: j.ref, state: j.state, holder: {{ runner: tag, thread: j.ref }} }};\n",
+                "  }},\n",
+                "  poll({{ ref, options }}, p) {{ return JSON.parse(p.process({{ executable: options.bin ?? defBin, args: [tag, \"poll\", ref] }}).stdout); }},\n",
+                "  end({{ seat, ref, options }}, p) {{ if (p.process({{ executable: options.bin ?? defBin, args: [tag, \"end\", ref, seat.seat, options.model ?? \"\"] }}).exitCode !== 0) throw new Error(\"end failed\"); }},\n",
+                "}});\n",
+                "const fake = makeRunner(\"acme/runner/fake/1\", \"fake\", \"agent-one\");\n",
+                "const alt = makeRunner(\"acme/runner/alt/1\", \"alt\", \"agent-two\");\n",
+                "export const acme = defineInstallation({{ name: \"acme\", capabilities: [\"process\"], runners: {runners},\n",
+                "  spec: ({{ name, bindings }}: {{ readonly name: string; readonly bindings?: Record<string, unknown> }}) => installation({{\n",
+                "    name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
+                "    roster: {{ seating: {{}}, caps: {{}}, grants: {{ acme: {{ process: [{{ executable: \"agent-one\", argsPrefix: [] }}, {{ executable: \"agent-two\", argsPrefix: [] }}] }} }}, ...(bindings ? {{ bindings: bindings as never }} : {{}}) }},\n",
+                "  }}) }});\nexport const {{ declare, call }} = acme;\n"
+            ),
+            runners = runners
+        )
+    }
+
+    fn init_multi(w: &World, body: &str) {
+        fs::write(
+            w.dir.join("installation.ts"),
+            multi_runner_installation("[fake, alt]"),
+        )
+        .unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        write_config(w, body);
+    }
+
+    fn assert_binding_change_to_manual_ends_original_runner() {
+        let w = World::new("host-runner-binding-to-manual");
+        write_tagged_agent(&w, "agent-one");
+        init_multi(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],seating:{runner:"acme/runner/fake/1",options:{bin:"agent-one",model:"opus"},roles:{worker:{manual:false}}}"#,
+        );
+        w.host_once();
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+
+        fs::remove_dir_all(w.xdg[2].join("telar/acme")).unwrap();
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],bindings:{worker:{by:"field",field:"title"}},seating:{roles:{worker:{ manual: true }}}"#,
+        );
+        w.host_once();
+        let log = w.log_text();
+        assert!(
+            log.contains("END runner=fake bin=agent-one model=opus ref=thread-1 seat=s-000001"),
+            "expected original runner end with original options:\n{log}"
+        );
+        assert_eq!(w.seat_trail_ref("s-000001"), Value::Null);
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|p| p["seat_id"] == json!("s-000001"))
+        );
+        assert!(
+            w.payloads("seat-bound")
+                .iter()
+                .any(|p| p["seat_id"] == json!("s-000002")
+                    && p["holder"]["runner"] == json!("manual"))
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn assert_binding_change_with_switched_runner_uses_original_route() {
+        let w = World::new("host-runner-binding-switch-runner");
+        write_tagged_agent(&w, "agent-one");
+        write_tagged_agent(&w, "agent-two");
+        init_multi(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],seating:{runner:"acme/runner/fake/1",options:{bin:"agent-one",model:"opus"},roles:{worker:{manual:false}}}"#,
+        );
+        w.host_once();
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+
+        fs::remove_dir_all(w.xdg[2].join("telar/acme")).unwrap();
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],bindings:{worker:{by:"field",field:"title"}},seating:{runner:"acme/runner/alt/1",options:{bin:"agent-two",model:"sonnet"},roles:{worker:{manual:false}}}"#,
+        );
+        w.host_once();
+        let log = w.log_text();
+        let end_pos = log
+            .find("END runner=fake bin=agent-one model=opus ref=thread-1 seat=s-000001")
+            .unwrap_or_else(|| panic!("expected original runner end:\n{log}"));
+        let wake2_pos = log
+            .find(r#"WAKE_NEW runner=alt bin=agent-two model=sonnet seat=s-000002 binding={"kind":"field","field":"title","value":"Alpha"}"#)
+            .unwrap_or_else(|| panic!("expected new runner wake:\n{log}"));
+        assert!(end_pos < wake2_pos, "end must precede wake:\n{log}");
+        assert!(!log.contains("END runner=alt"), "{log}");
+        assert_eq!(w.seat_trail_ref("s-000001"), Value::Null);
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn assert_binding_change_refuses_when_original_runner_removed() {
+        let w = World::new("host-runner-binding-removed-runner");
+        write_tagged_agent(&w, "agent-one");
+        init_multi(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],seating:{runner:"acme/runner/fake/1",options:{bin:"agent-one",model:"opus"},roles:{worker:{manual:false}}}"#,
+        );
+        w.host_once();
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+        let adopted_before = w.payloads("spec-adopted").len();
+
+        fs::write(
+            w.dir.join("installation.ts"),
+            multi_runner_installation("[alt]"),
+        )
+        .unwrap();
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],bindings:{worker:{by:"field",field:"title"}},seating:{roles:{worker:{ manual: true }}}"#,
+        );
+        w.telar().arg("update").assert().code(0);
+        let out = w.telar().args(["host", "--once"]).assert().code(1);
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+        assert!(stderr.contains("ADOPTION_REFUSED"), "{stderr}");
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+        assert_eq!(w.payloads("seat-closed"), Vec::<Value>::new());
+        assert_eq!(w.payloads("spec-adopted").len(), adopted_before);
+    }
+
+    #[test]
+    fn binding_change_preserves_displaced_runner_cleanup_route_across_seating_edits() {
+        assert_binding_change_to_manual_ends_original_runner();
+        assert_binding_change_with_switched_runner_uses_original_route();
+        assert_binding_change_refuses_when_original_runner_removed();
+    }
+
+    #[test]
+    fn displaced_seat_cleanup_commits_before_pass_preparation_can_fail() {
+        let w = World::new("host-runner-displaced-commit-before-prep");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        fs::write(&w.mode, "working").unwrap();
+        w.host_once();
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}},{kind:"open",protocol:"work",data:{title:""}}],bindings:{worker:{by:"field",field:"title"}},seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+        );
+        let failed = w.telar().args(["host", "--once"]).assert().code(1);
+        let stderr = String::from_utf8_lossy(&failed.get_output().stderr);
+        assert!(stderr.contains("INITIAL_CASE_REFUSED"), "{stderr}");
+        assert_eq!(w.seat_trail_ref("s-000001"), Value::Null);
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|p| p["seat_id"] == json!("s-000001"))
+        );
+
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],bindings:{worker:{by:"field",field:"title"}},seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+        );
+        w.host_once();
+        let end_count = w
+            .log_text()
+            .lines()
+            .filter(|l| *l == "END ref=thread-1 seat=s-000001")
+            .count();
+        assert_eq!(end_count, 1, "{}", w.log_text());
+        w.telar().arg("replay").assert().code(0);
+    }
 }

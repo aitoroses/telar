@@ -11,8 +11,8 @@ use super::home::{
 };
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
-    ActiveSeatInfo, build_seat_work, end_ended_seats, observe_check_command, run_seat_nudge_pass,
-    settle_ended_seat,
+    ActiveSeatInfo, build_seat_work, end_and_settle_seats, observe_check_command,
+    run_seat_nudge_pass, verify_displaced_cleanup_routes,
 };
 use super::installation::{CONFIG, LOCK, verify_locked_imports};
 use super::observers::observe_in_installation;
@@ -252,7 +252,12 @@ fn build_adopt_gate(
     })
 }
 
-fn auto_adopt_spec(opened: &mut OpenedTrail, spec: &InstallationSpec) -> Result<(), String> {
+fn auto_adopt_spec(
+    opened: &mut OpenedTrail,
+    config: &HostConfig,
+    home: &InstallationHome,
+) -> Result<(), String> {
+    let spec = &config.spec;
     let plan = opened
         .engine
         .plan_adoption(spec)
@@ -260,6 +265,7 @@ fn auto_adopt_spec(opened: &mut OpenedTrail, spec: &InstallationSpec) -> Result<
     if !plan.has_changes() {
         return Ok(());
     }
+    verify_displaced_cleanup_routes(config, home, opened)?;
     let gate = build_adopt_gate(opened, spec)?;
     drop(
         opened
@@ -292,7 +298,7 @@ fn execute_opened_pass(
     home: &InstallationHome,
     (reports, err): (&mut SourceReports, &mut impl Write),
 ) -> Result<(), String> {
-    auto_adopt_spec(opened, &config.spec)?;
+    auto_adopt_spec(opened, config, home)?;
     let attempted_displaced = close_displaced_seats(opened, config, home, &mut *err)?;
     let seats = prepare_pass_state(opened, config, home, (reports, &mut *err))?;
     run_seat_nudge_pass(config, home, (opened, &mut *err), &seats)?;
@@ -312,15 +318,11 @@ fn close_displaced_seats(
     }
     let attempted: BTreeSet<SeatId> = displaced.iter().cloned().collect();
     opened.commit()?;
-    let ended = end_ended_seats(config, home, (&mut *opened, err), &displaced)?;
+    end_and_settle_seats(config, home, (&mut *opened, err), &displaced, |engine| {
+        engine.mismatched_seat_ids()
+    })?;
     opened.begin_write()?;
     opened.sync_from_store(slice::from_ref(config.spec.cases()))?;
-    if !ended.is_empty() {
-        let still = opened.engine.mismatched_seat_ids();
-        for seat in &ended {
-            settle_ended_seat(opened, seat, &still)?;
-        }
-    }
     Ok(attempted)
 }
 
@@ -610,15 +612,5 @@ fn close_ended_seats(
         .filter(|sid| !skip.contains(sid))
         .collect();
     opened.commit()?;
-    let ended = end_ended_seats(config, home, (&mut *opened, err), &ended)?;
-    if ended.is_empty() {
-        return Ok(());
-    }
-    opened.begin_write()?;
-    opened.sync_from_store(slice::from_ref(config.spec.cases()))?;
-    let still = ended_seat_ids(&opened.engine);
-    for seat in &ended {
-        settle_ended_seat(opened, seat, &still)?;
-    }
-    opened.commit()
+    end_and_settle_seats(config, home, (&mut *opened, err), &ended, ended_seat_ids)
 }
