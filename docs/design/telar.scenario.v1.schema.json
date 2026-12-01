@@ -356,7 +356,7 @@
                       "id": { "type": "string", "minLength": 1 },
                       "startedAt": { "type": "string", "minLength": 1 },
                       "endedAt": { "type": "string", "minLength": 1 },
-                      "readings": { "type": "object", "additionalProperties": { "type": "number" } }
+                      "evidence": { "$ref": "#/$defs/workEvidence" }
                     }
                   }
                 }
@@ -393,29 +393,7 @@
                     "args": { "$ref": "#/$defs/jsonObject" },
                     "ok": { "type": "boolean" },
                     "hint": { "type": "string" },
-                    "evidence": {
-                      "description": "Observer evidence written on the check-observed fact, as telar.trail/1 check-observed.evidence. Not together with hint.",
-                      "type": "object",
-                      "additionalProperties": false,
-                      "properties": {
-                        "refs": {
-                          "type": "array",
-                          "items": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["kind"],
-                            "properties": {
-                              "kind": { "type": "string", "minLength": 1 },
-                              "id": { "type": "string", "minLength": 1 },
-                              "url": { "type": "string", "minLength": 1 }
-                            }
-                          }
-                        },
-                        "status": { "type": "integer", "minimum": 100, "maximum": 599 },
-                        "durationMs": { "type": "integer", "minimum": 0 },
-                        "readings": { "type": "object", "additionalProperties": { "type": "number" } }
-                      }
-                    }
+                    "evidence": { "$ref": "#/$defs/evidence" }
                   }
                 },
                 {
@@ -791,6 +769,19 @@
         },
         "expect": { "$ref": "#/$defs/expect" }
       }
+    },
+    "evidenceRefs": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "type": "string", "minLength": 1 }, "id": { "type": "string", "minLength": 1 }, "url": { "type": "string", "minLength": 1 } } } },
+    "evidence": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$" },
+        "refs": { "$ref": "#/$defs/evidenceRefs" }, "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+        "durationMs": { "type": "integer", "minimum": 0 }, "readings": { "type": "object", "additionalProperties": { "type": "number" } }
+      }
+    },
+    "workEvidence": {
+      "type": "object", "additionalProperties": false,
+      "properties": { "refs": { "$ref": "#/$defs/evidenceRefs" }, "status": { "type": "integer", "minimum": 100, "maximum": 599 }, "readings": { "type": "object", "additionalProperties": { "type": "number" } } }
     }
   }
 }

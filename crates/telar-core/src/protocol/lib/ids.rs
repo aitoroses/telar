@@ -1,4 +1,4 @@
-use super::jcs::{ExactJson, JsonInteger};
+use super::jcs::{ExactJson, JsonInteger, sha256_hex};
 use core::fmt;
 use core::num::NonZeroU32;
 use serde::{Deserialize, Deserializer, de::Error as _};
@@ -445,5 +445,12 @@ impl<'de> Deserialize<'de> for NamespacedName {
 
 branded_hash!(CasesHash);
 branded_hash!(RosterHash);
+branded_hash!(RulesHash);
 branded_hash!(SpecHash);
 branded_hash!(Sha256Hex);
+
+impl RulesHash {
+    pub(super) fn of_canonical(canonical_json: &str) -> Self {
+        Self(sha256_hex(canonical_json))
+    }
+}

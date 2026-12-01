@@ -16,8 +16,8 @@ use std::io::{self, Write};
 use telar_core::case::{
     BriefCaseGuide, BriefCaseSummary, BriefCondition, BriefDebt, BriefFileRef, BriefGuideSet,
     BriefParentOrder, BriefStep, BriefYou, CaseDoc, CasePhase, CaseSnapshot, DebtReason,
-    DebtSubject, Engine, OpenDebt, ReceiptKind, Refusal, SeatBrief, SeatDelivery, SeatDoc,
-    SeatMessage,
+    DebtSubject, Engine, OpenDebt, ReadScope, ReceiptKind, Refusal, SeatBrief, SeatDelivery,
+    SeatDoc, SeatMessage,
 };
 use telar_core::protocol::{BriefPiece, CaseId, FactId, LabelValue, data_map_to_value};
 use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase};
@@ -227,6 +227,17 @@ pub(super) fn case_doc_value(case: &CaseDoc) -> Value {
     })
 }
 
+fn awaiting_case_value(scope: &ReadScope<'_>, case: &CaseDoc) -> Value {
+    let mut value = case_doc_value(case);
+    let awaits: Vec<Value> = (scope.awaits(&case.id).iter())
+        .map(|awaited| json!({"case": awaited.case, "phase": awaited.phase.map(CasePhase::as_str)}))
+        .collect();
+    if let Some(map) = value.as_object_mut().filter(|_| !awaits.is_empty()) {
+        map.insert(String::from("awaits"), Value::Array(awaits));
+    }
+    value
+}
+
 fn brief_you_value(you: &BriefYou) -> Value {
     let labels: Map<String, Value> = you
         .labels
@@ -420,8 +431,11 @@ fn seat_view(engine: &TrailEngine, seat_id: &SeatId) -> Result<Value, String> {
     let brief = engine.seat_brief(seat_id).ok_or_else(unknown)?;
     let scope = engine.read_scope(&Principal::Seat(seat_id.clone()));
     let cases: Vec<Value> = (scope.visible().iter())
-        .filter_map(|id| scope.case(id))
-        .map(|case| case_doc_value(&case))
+        .filter_map(|id| {
+            scope
+                .case(id)
+                .map(|case| awaiting_case_value(&scope, &case))
+        })
         .collect();
     let debts: Vec<Value> = engine.seat_debts(seat_id).iter().map(debt_value).collect();
     let messages: Vec<Value> = (engine.seat_messages(seat_id).iter())

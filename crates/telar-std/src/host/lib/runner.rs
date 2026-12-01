@@ -2,9 +2,9 @@ use super::HostStdError;
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::BTreeMap;
 use telar_core::case::{Engine, EngineError};
-use telar_core::protocol::{JsonNumber, NonEmptyString};
+use telar_core::protocol::{NonEmptyString, parse_exact_json};
 use telar_core::seat::{SeatId, SeatIdentity, SeatKey};
-use telar_core::trail::{Entry, TrailStore, Work};
+use telar_core::trail::{Entry, TrailStore, Work, WorkEvidence};
 use telar_core::world::Clock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -60,7 +60,7 @@ struct WireWork {
     started_at: String,
     ended_at: String,
     #[serde(default)]
-    readings: BTreeMap<String, serde_json::Number>,
+    evidence: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -100,18 +100,24 @@ impl WireIdentity {
 }
 
 impl WireWork {
-    fn into_work(self) -> Option<Work> {
-        let text = |v: &str| NonEmptyString::new(v).ok();
-        let readings = self
-            .readings
-            .iter()
-            .map(|(k, v)| Some((text(k)?, JsonNumber::parse(&v.to_string()).ok()?)))
-            .collect::<Option<_>>()?;
-        Some(Work {
-            id: text(&self.id)?,
-            started_at: text(&self.started_at)?,
-            ended_at: text(&self.ended_at)?,
-            readings,
+    fn into_work(self) -> Result<Work, String> {
+        let text = |field: &str, v: &str| {
+            NonEmptyString::new(v).map_err(|_err| format!("work.{field} must be non-empty"))
+        };
+        let evidence = match self.evidence {
+            None | Some(serde_json::Value::Null) => None,
+            Some(raw) => {
+                let exact = parse_exact_json(&raw.to_string()).map_err(|e| e.to_string())?;
+                WorkEvidence::from_wire_json(&exact, "work-recorded")
+                    .map_err(|e| e.to_string())?
+                    .into_non_empty()
+            }
+        };
+        Ok(Work {
+            id: text("id", &self.id)?,
+            started_at: text("startedAt", &self.started_at)?,
+            ended_at: text("endedAt", &self.ended_at)?,
+            evidence,
         })
     }
 }
@@ -247,12 +253,8 @@ pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
         .work
         .into_iter()
         .map(WireWork::into_work)
-        .collect::<Option<_>>()
-        .ok_or_else(|| {
-            invalid(String::from(
-                "report.work requires non-empty id, startedAt, endedAt and reading names",
-            ))
-        })?;
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid)?;
     let identity = wire
         .identity
         .map(|wire| {
@@ -282,11 +284,7 @@ pub fn format_utc_iso(ms: i64) -> String {
         tod.rem_euclid(3_600).div_euclid(60),
         tod.rem_euclid(60),
     );
-    if rem_ms == 0 {
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
-    } else {
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{rem_ms:03}Z")
-    }
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{rem_ms:03}Z")
 }
 
 const fn civil_from_days(days: i64) -> (i64, i64, i64) {
@@ -335,7 +333,7 @@ mod tests {
             id: text("w-1"),
             started_at: text("2026-11-30T10:00:00Z"),
             ended_at: text("2026-11-30T10:00:05Z"),
-            readings: BTreeMap::new(),
+            evidence: None,
         };
         assert!(!state.apply_poll(&RunnerReport {
             runner_ref: String::from("thread-1"),
@@ -373,6 +371,34 @@ mod tests {
             format_utc_iso(1_767_225_600_250),
             "2026-01-01T00:00:00.250Z"
         );
+        assert_eq!(format_utc_iso(0), "1970-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn parse_runner_report_refuses_work_evidence_times_and_duration_reading() {
+        let make = |ev: &str| {
+            format!(
+                r#"{{"ref":"t-1","state":"idle","work":[{{"id":"w-1","startedAt":"2026-11-30T10:00:00.000Z","endedAt":"2026-11-30T10:00:05.000Z","evidence":{ev}}}]}}"#
+            )
+        };
+        assert!(parse_runner_report(&make(r#"{"readings":{"usd":0.1}}"#)).is_ok());
+        for (bad, want) in [
+            (
+                r#"{"at":"2026-11-30T10:00:05.000Z"}"#,
+                "work time is startedAt/endedAt; the host measures actions",
+            ),
+            (
+                r#"{"durationMs":5000}"#,
+                "work time is startedAt/endedAt; the host measures actions",
+            ),
+            (
+                r#"{"readings":{"durationMs":5000}}"#,
+                "use evidence.durationMs (observers)",
+            ),
+        ] {
+            let err = parse_runner_report(&make(bad)).unwrap_err().to_string();
+            assert!(err.contains(want), "{bad}: {err}");
+        }
     }
 
     #[test]

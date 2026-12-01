@@ -4,7 +4,7 @@ The trail is the append-only SQLite record of everything that ran in an installa
 
 ## Storage and tables
 
-`telar host` stores each installation's trail at `$XDG_DATA_HOME/telar/<name>/trail.sqlite` (default `~/.local/share/telar/<name>/trail.sqlite`). The database contains two `STRICT` append-only tables guarded by `BEFORE UPDATE` and `BEFORE DELETE` triggers. A query also reads the engine's read model (`cases`, `debts`, `clock`), which is computed from the trail and not stored in it: see [Queries](queries.md#the-read-model).
+`telar host` stores each installation's trail at `$XDG_DATA_HOME/telar/<name>/trail.sqlite` (default `~/.local/share/telar/<name>/trail.sqlite`). The database contains three `STRICT` append-only tables guarded by `BEFORE UPDATE` and `BEFORE DELETE` triggers. A query also reads the engine's read model (`cases`, `debts`, `clock`), which is computed from the trail and not stored in it: see [Queries](queries.md#the-read-model).
 
 ### `spec_artifacts`
 
@@ -14,6 +14,16 @@ Stores each adopted installation spec as canonical JCS JSON.
 | --- | --- | --- | --- |
 | `cases_hash` | `TEXT` | `PRIMARY KEY NOT NULL` | 64-hex SHA-256 of `canonical_json` |
 | `canonical_json` | `TEXT` | `NOT NULL` | Canonical JCS text of the spec's cases part |
+| `stored_at_ms` | `INTEGER` | `NOT NULL` | Engine clock timestamp in Unix milliseconds |
+
+### `rules_artifacts`
+
+Stores each adopted set of live rules as canonical JCS JSON. The rules sit outside `cases_hash` and `roster_hash`, and a `rules-adopted` fact names the row in force ([ADR 0009](../adr/0009-a-version-has-a-cases-part-and-a-roster-part.md)). Replay re-hashes each row and refuses a `rules-adopted` whose row is missing or does not match its hash. A trail written before this table existed gets it with its first `rules-adopted`.
+
+| Column | SQLite type | Constraints | Meaning |
+| --- | --- | --- | --- |
+| `rules_hash` | `TEXT` | `PRIMARY KEY NOT NULL` | 64-hex SHA-256 of `canonical_json` |
+| `canonical_json` | `TEXT` | `NOT NULL` | Canonical JCS text of the spec's `rules` object |
 | `stored_at_ms` | `INTEGER` | `NOT NULL` | Engine clock timestamp in Unix milliseconds |
 
 ### `facts`
@@ -45,6 +55,7 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 | Kind | `case_id` column | Payload fields |
 | --- | --- | --- |
 | `spec-adopted` | `NULL` | `previous`, `roster`, `class`, `by_seat` |
+| `rules-adopted` | `NULL` | `rules` (a `rules_artifacts.rules_hash`). Optional: `by_seat`, absent only in a trail's first batch, written by the configuration that created the trail |
 | `case-opened` | opened case | `case_id`, `protocol`, `origin` (`external`, `source`, `child-effect`, or `ack-missed`; a `source` origin's `(instance, key)` appears at most once on a trail), `data`. Optional: `parent`, `for_role`, `scope`, `links_bounds`, `tracks_delivery`, `send_origin`, `blind_case_bound` |
 | `seat-bound` | bound case for `case` binding, else `NULL` | `seat_id`, `role`, `binding`: the seat's key, the value its role's binding resolved to: `{kind: "case", case_id}`, `{kind: "all"}`, `{kind: "field", field, value}` or `{kind: "ancestor", protocol, case_id}`. A trail written before W68 may hold `{kind: "scope", scope}`, read as `{kind: "field", field: "scope", value: scope}`. Optional: `labels`, `holder`, `identity` |
 | `seat-closed` | `NULL` | `seat_id` |
@@ -69,8 +80,8 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 | `ack-missed` | case | `case_id`, `message` (fact id), `attempt`, `action` (`redeliver` or `open`) |
 | `ack-miss-open-refused` | case | `case_id`, `message` (fact id), `attempt`, `code`, `problems` |
 | `action-requested` | case | `case_id`, `step`, `action`, `args` |
-| `action-completed` | case | `case_id`, `request` (fact id), `action`, `ok`, `output`. Optional: `code` |
-| `work-recorded` | `NULL` | `seat_id`, `work_id`, `started_at`, `ended_at`, `readings` |
+| `action-completed` | case | `case_id`, `request` (fact id), `action`, `ok`, `output`. Optional: `code`, `evidence` |
+| `work-recorded` | `NULL` | `seat_id`, `work_id`, `started_at`, `ended_at`. Optional: `evidence` (no `at` or `durationMs`) |
 
 ## Seat labels and holder
 
@@ -98,14 +109,14 @@ FROM facts a WHERE a.kind = 'answer-recorded';
 
 ## Work and its cost
 
-`telar host` writes one `work-recorded` fact for each entry of a runner report's `work` ([ADR 0048](../adr/0048-the-trail-records-who-worked-what-it-cost-and-only-what-changed.md)). `readings` holds the named numbers the runner reported, such as `usd` and `tokens.input`. An unknown value is absent, never `0`, and a runner with no usage reports no readings.
+`telar host` writes one `work-recorded` fact for each entry of a runner report's `work` ([ADR 0048](../adr/0048-the-trail-records-who-worked-what-it-cost-and-only-what-changed.md)). `evidence.readings` holds the named numbers the runner reported, such as `usd` and `tokens.input` (unknown values are absent, never `0`). `work-recorded` carries `WorkEvidence` (no `at` or `durationMs`; `started_at` and `ended_at` hold the work's times).
 
 `(seat_id, work_id)` appears at most once on a trail. The host checks the trail, not a list of its own, so the same work reported twice is recorded once, and replay refuses a second `work-recorded` for the same pair. Work belongs to its seat and goes to what the seat is bound to: a case, a field value, an ancestor, or the whole installation. Only a seat bound to a case gives usd per case. For example, the usd of each case and model, from case-bound seats:
 
 ```sql
 SELECT json_extract(s.payload, '$.binding.case_id') AS "case",
        json_extract(s.payload, '$.holder.model') AS model,
-       SUM(json_extract(w.payload, '$.readings.usd')) AS usd
+       SUM(json_extract(w.payload, '$.evidence.readings.usd')) AS usd
 FROM facts w JOIN facts s ON s.seq = (
   SELECT MAX(b.seq) FROM facts b
   WHERE b.kind = 'seat-bound' AND b.seq <= w.seq
@@ -116,18 +127,19 @@ GROUP BY 1, 2;
 
 A scenario plays a fake runner with the `runner-report` input, `{ "kind": "runner-report", "seat": "$s", "report": { "ref", "state", "holder"?, "work"? } }`, which the scenario runner applies the same way the host does.
 
-## Observer evidence and readings
+## World evidence and readings
 
-A `check-observed` fact may carry an optional `evidence` object recorded by a declared observer (see [Observers](observers.md)):
+`check-observed`, `action-completed`, and `work-recorded` share one `evidence` shape (`work-recorded` uses `WorkEvidence`, omitting `at` and `durationMs` because it carries `started_at` and `ended_at`):
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `refs` | `Array<{ kind, id?, url? }>` | External references backing the observation (such as GitHub check-run `id` and `url`, or checked `http` `url`) |
+| `at` | canonical UTC string (`YYYY-MM-DDTHH:MM:SS.sssZ`) | World time of the observation or action completion (observers and actions only; non-canonical spellings are refused) |
+| `refs` | `Array<{ kind, id?, url? }>` | External references backing the world call (such as GitHub check-run `id` and `url`, or checked `http` `url`) |
 | `status` | integer (`100..=599`) | Observed HTTP status code |
-| `durationMs` | integer (`>= 0`) | Observed duration in milliseconds (for example CI wall-clock duration) |
+| `durationMs` | integer (`>= 0`) | Duration in milliseconds (observers and host-measured actions only) |
 | `readings` | `Record<string, number>` | Named exact JSON numbers; unknown values are absent, never `0` |
 
-The shared readings vocabulary across `check-observed` evidence and runner work records uses `tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`, and installation-defined measure names. `telar-core` validates that reading keys are non-empty strings and values are exact JSON numbers without interpreting key names.
+The shared readings vocabulary across world evidence uses `tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, and installation-defined measure names. `durationMs` is not a reading key: duration lives in `evidence.durationMs` (observers and actions) or `started_at`/`ended_at` (work). Legacy trails with top-level `work-recorded.readings` or `readings.durationMs` replay cleanly (`readings.durationMs` maps to `evidence.durationMs` on `check-observed` and is dropped on `work-recorded`).
 
 ## Versioning
 

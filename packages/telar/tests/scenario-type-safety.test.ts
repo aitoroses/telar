@@ -232,7 +232,7 @@ describe("telar/scenario type safety and runtime validation", () => {
           id: "w-1",
           startedAt: "2026-11-30T10:00:00Z",
           endedAt: "2026-11-30T10:00:05Z",
-          readings: { usd: 0.42 },
+          evidence: { readings: { usd: 0.42 } },
         },
       ],
     } as const;

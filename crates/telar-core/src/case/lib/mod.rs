@@ -34,7 +34,7 @@ pub use self::inbox::{SeatDelivery, SeatMessage};
 pub use self::queries::{
     AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,
 };
-pub use self::read::{CaseDoc, ReadScope, ReadSnapshot, SeatDoc, SeatFilter};
+pub use self::read::{AwaitedCase, CaseDoc, ReadScope, ReadSnapshot, SeatDoc, SeatFilter};
 pub use self::refusal::Refusal;
 
 use self::acks::{apply_ack_missed, apply_miss_open_refused, restage_batch};
@@ -48,7 +48,7 @@ use self::engine::NextCounters;
 use self::queries::{compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use self::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
 use self::rule_version::{OpenRules, batch_version};
-use self::steps::apply_step_taken_t5a;
+use self::steps::{apply_step_taken_t5a, cases_awaiting};
 use crate::protocol::{
     ActionId, ArgValue, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind,
     ClassName, DataMap, ExactJson, FactId, JsonInteger, MessageKindName, NeedSpec, NonEmptyString,
@@ -57,7 +57,7 @@ use crate::protocol::{
 };
 use crate::seat::{Principal, SeatId, SeatLabels, SeatRecord, SeatView, SeatingCase};
 use crate::trail::{
-    AnswerShape, BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation,
+    AnswerShape, BatchId, CheckMethod, ChildEndOutcome, Entry, Evidence, ExtensionObservation,
     ExtensionPoint, Fact, Seq, SourceEvent, StepIndex, StoreError, StoredEntry, TrailError,
     TrailStore,
 };
@@ -181,10 +181,12 @@ impl CaseSnapshot {
 pub enum ActionOutcome {
     Succeeded {
         output: ExactJson,
+        evidence: Option<Evidence>,
     },
     Failed {
         code: NonEmptyString,
         output: ExactJson,
+        evidence: Option<Evidence>,
     },
 }
 
@@ -278,6 +280,8 @@ pub enum ReplayError {
     InvalidSpecArtifact { cases_hash: String, message: String },
     #[error("missing spec artifact {cases_hash}")]
     MissingSpecArtifact { cases_hash: String },
+    #[error("missing rules artifact {rules_hash}")]
+    MissingRulesArtifact { rules_hash: String },
     #[error("invalid or non-monotonic trail sequence")]
     InvalidSequence,
     #[error("batch {batch_id} split across non-contiguous trail entries")]
@@ -610,6 +614,7 @@ pub(super) struct CaseTable {
     pub batch_entered: BTreeSet<CaseId>,
     pub batch_touched: BTreeSet<CaseId>,
     pub batch_checks: BTreeMap<CaseId, Vec<Fact>>,
+    pub open_acks: BTreeSet<CaseId>,
     pub sources: BTreeMap<NonEmptyString, SourceRecord>,
 }
 
@@ -620,6 +625,18 @@ pub(super) struct SourceRecord {
 }
 
 impl CaseTable {
+    pub(super) fn sync_open_acks(&mut self, case_id: &CaseId) {
+        let open = self
+            .cases
+            .get(case_id)
+            .is_some_and(|rec| rec.messages.iter().any(|m| m.ack_status == AckStatus::Open));
+        if open {
+            self.open_acks.insert(case_id.clone());
+        } else {
+            self.open_acks.remove(case_id);
+        }
+    }
+
     pub(super) fn role_available(&self, role: &RoleName) -> bool {
         self.role_availability.get(role).copied().unwrap_or(true)
     }
@@ -631,6 +648,7 @@ pub(super) struct WorldReducer {
     table: CaseTable,
     extension_observations: BTreeMap<StepIndex, ExtensionObservation>,
     adoption: Option<adoption::AdoptedVersion>,
+    rules: adoption::RulesState,
 }
 
 pub(super) struct StepMove<'a> {
@@ -647,6 +665,7 @@ impl WorldReducer {
             table: CaseTable::default(),
             extension_observations: BTreeMap::new(),
             adoption: None,
+            rules: adoption::RulesState::default(),
         }
     }
 
@@ -820,24 +839,21 @@ pub(super) fn verify_table_batch_complete(
             case_id: cid.as_str().to_owned(),
         });
     }
+    let final_pending = table.batch_touched.iter().filter(|id| {
+        (table.cases.get(*id))
+            .is_some_and(|rec| rec.snapshot.phase == CasePhase::FinalPendingEffects)
+    });
     if let Some(cid) = table
         .pending_aborts
         .keys()
         .chain(table.pending_child_ended.keys())
+        .chain(final_pending)
         .next()
     {
         return Err(ReplayError::IncompleteBatch {
             batch_id: batch_id.as_str().to_owned(),
             case_id: cid.as_str().to_owned(),
         });
-    }
-    for (id, rec) in &table.cases {
-        if rec.snapshot.phase == CasePhase::FinalPendingEffects {
-            return Err(ReplayError::IncompleteBatch {
-                batch_id: batch_id.as_str().to_owned(),
-                case_id: id.as_str().to_owned(),
-            });
-        }
     }
     let mut sel = Selector {
         validators,
@@ -929,6 +945,8 @@ pub(super) fn apply_entry_to_table(
     }
     let touched = touched_cases(table, entry.fact());
     table.batch_touched.extend(touched);
+    let waiters = cases_awaiting(artifacts, table, entry.fact());
+    table.batch_touched.extend(waiters);
     Ok(())
 }
 
@@ -960,6 +978,7 @@ fn touched_cases(table: &CaseTable, fact: &Fact) -> Vec<CaseId> {
         | Fact::BoundLimitReached { case_id, .. }
         | Fact::BoundResolved { case_id, .. } => vec![case_id.clone()],
         Fact::SpecAdopted { .. }
+        | Fact::RulesAdopted { .. }
         | Fact::CaseClosed { .. }
         | Fact::CaseCancelled { .. }
         | Fact::ClockAdvanced { .. }
@@ -995,6 +1014,9 @@ fn apply_fact_to_table(
 ) -> Result<(), ReplayError> {
     match fact {
         Fact::SpecAdopted { .. } => Ok(()),
+        Fact::RulesAdopted { .. } => Err(ReplayError::InvalidAdoption {
+            reason: String::from("rules-adopted shares its batch with other facts"),
+        }),
         Fact::CaseOpened { .. } => apply_open_t5a(artifacts, table, spec, fact, seams.0),
         Fact::CheckObserved {
             case_id: id,
@@ -1330,6 +1352,7 @@ pub(super) fn collect_resolved_checks(
             NeedSpec::Answer { .. }
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }
+            | NeedSpec::CasesEnded { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }
@@ -1477,7 +1500,9 @@ fn apply_replay_batches(
 ) -> Result<(), ReplayError> {
     let mut plugins = RecordedPlugins(evaluators);
     for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
-        if adoption::replay_adoption(reducer, batch, legacy_active.as_ref())? {
+        verify_batch_timestamp(batch)?;
+        let first = counters.batch == NextCounters::FIRST.batch;
+        if adoption::replay_adoption(reducer, batch, (legacy_active.as_ref(), first))? {
             for entry in batch {
                 counters.observe(entry);
             }
@@ -1487,7 +1512,6 @@ fn apply_replay_batches(
             .last()
             .map(|entry| entry.spec_version().clone())
             .or(legacy_active);
-        verify_batch_timestamp(batch)?;
         let version = batch_version(reducer.artifacts(), batch)?;
         let restaged = restage_batch(
             (reducer, counters, version),
@@ -1594,6 +1618,7 @@ fn load_replay_artifacts_with(
     reducer: &mut WorldReducer,
     known_specs: &[CasesSpec],
 ) -> Result<(), ReplayError> {
+    reducer.rules.load(store)?;
     for raw_artifact in store.read_spec_artifacts()? {
         let checked = raw_artifact.check().map_err(|err| {
             if let TrailError::ArtifactHashMismatch { expected, actual } = err {

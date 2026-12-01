@@ -12,6 +12,7 @@ mod instructions;
 mod jcs;
 mod json_schema;
 mod problems;
+mod rules;
 mod schema;
 mod spec;
 mod template;
@@ -23,6 +24,7 @@ pub use self::computed::{
 pub use self::grants::{
     GitGrantDecl, GranteeGrants, NetworkGrantDecl, ProcessGrantDecl, ReadGrant,
 };
+pub use self::ids::RulesHash;
 pub use self::ids::{
     ActionId, Attempt, BoundName, CaseId, CasesHash, CheckId, ClassName, FactId, FieldName,
     HashError, IdError, LabelKey, LabelValue, MessageKindName, Namespace, NamespacedName,
@@ -39,6 +41,7 @@ pub use self::json_schema::{
     validate_json_schema_with_patterns,
 };
 pub use self::problems::{FieldProblem, FieldProblems, JsonPointer, NonEmptyVec, ProblemCode};
+pub use self::rules::RulesSpec;
 pub use self::schema::{
     Audience, DataMap, FieldSchema, LiteralValue, MaxLength, TypeAnnotations, TypeSchema,
     TypeSchemaKind, ValidatorRegistry, ValueError, ValueValidator, builtin_ack_schema,

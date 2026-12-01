@@ -26,22 +26,22 @@ use super::{
 use crate::protocol::{
     BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FactId, FieldProblems,
     InstallationSpec, JsonInteger, MessageKindName, NamespacedName, NonEmptyString, ProtocolName,
-    ProtocolSpec, RoleBinding, RoleName, SchemaName, StateName, ValidatorRegistry,
+    ProtocolSpec, RoleBinding, RoleName, RulesSpec, SchemaName, StateName, ValidatorRegistry,
 };
 use crate::seat::{
     Principal, SeatError, SeatHolder, SeatId, SeatIdentity, SeatKey, SeatLabels, SeatPhase,
     SeatRecord, SeatView, ValidatedSeatKey,
 };
 use crate::trail::{
-    BatchId, CheckEvidence, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation,
-    ExtensionPoint, Fact, InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, Seq,
-    SourceEvent, StepIndex, StoreError, TrailStore, Work,
+    BatchId, CheckMethod, ChildEndOutcome, Entry, Evidence, ExtensionObservation, ExtensionPoint,
+    Fact, InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, Seq, SourceEvent,
+    StepIndex, StoreError, TrailStore, Work, WorkEvidence,
 };
 use crate::world::{
     CheckEvaluator, Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs,
 };
 use core::cell::RefCell;
-use core::{fmt, slice};
+use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
@@ -196,6 +196,8 @@ pub enum EngineError {
     MessageNotDelivered { seat_id: String, message: String },
     #[error("action request {request} on case {case_id} is unknown or already completed")]
     UnknownPendingAction { case_id: String, request: String },
+    #[error("invalid evidence: {message}")]
+    InvalidEvidence { message: String },
 }
 
 impl EngineError {
@@ -278,6 +280,7 @@ impl EngineError {
             Self::DebtNotOpen { .. } => "DEBT_NOT_OPEN",
             Self::MessageNotDelivered { .. } => "MESSAGE_NOT_DELIVERED",
             Self::UnknownPendingAction { .. } => "UNKNOWN_PENDING_ACTION",
+            Self::InvalidEvidence { .. } => "INVALID_EVIDENCE",
         }
     }
 
@@ -324,7 +327,8 @@ impl EngineError {
             | Self::NoDecision { .. }
             | Self::DebtNotOpen { .. }
             | Self::MessageNotDelivered { .. }
-            | Self::UnknownPendingAction { .. } => None,
+            | Self::UnknownPendingAction { .. }
+            | Self::InvalidEvidence { .. } => None,
         }
     }
 
@@ -417,12 +421,13 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     ) -> Result<Self, EngineError> {
         let send_gate = pair_send_gate(spec.cases(), send_gate)?;
         let now = clock.now_utc_ms();
+        let rules = spec.rules().clone();
         let bindings = spec.roster().bindings.clone();
         let cases = spec.into_cases();
         store.put_spec_artifact(cases.cases_hash(), cases.canonical_cases_json(), now)?;
         let mut reducer = WorldReducer::new();
         reducer.register_artifact(cases.clone());
-        Ok(Self {
+        let mut engine = Self {
             cases,
             bindings,
             store,
@@ -439,7 +444,23 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             last_seq: 0,
             seen_batches: BTreeSet::new(),
             rehearsing: false,
-        })
+        };
+        if !rules.data().is_empty() {
+            engine.store.put_rules_artifact(&rules, now)?;
+            let fact = Fact::RulesAdopted {
+                rules: rules.hash().clone(),
+                by_seat: None,
+            };
+            let version = engine.cases.cases_hash().clone();
+            engine.append_adoption(vec![fact], &version, now)?;
+            engine.reducer.rules.adopt(rules);
+        }
+        Ok(engine)
+    }
+
+    #[must_use]
+    pub const fn rules(&self) -> &RulesSpec {
+        self.reducer.rules.current()
     }
 
     pub fn open_existing(
@@ -565,12 +586,12 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         spec: &InstallationSpec,
         seat: &SeatId,
     ) -> Result<AdoptionPlan, EngineError> {
-        plan(
-            &self.reducer,
-            &self.cases,
-            (spec.cases(), spec.version().roster_hash()),
-            seat,
-        )
+        let next = (
+            spec.cases(),
+            spec.version().roster_hash(),
+            spec.rules().hash(),
+        );
+        plan(&self.reducer, &self.cases, next, seat)
     }
 
     #[must_use]
@@ -587,71 +608,74 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         spec: InstallationSpec,
         seat: &SeatId,
         gate: Option<Box<dyn SendGate>>,
-    ) -> Result<Option<Entry>, EngineError> {
+    ) -> Result<Vec<Entry>, EngineError> {
         let plan = self.plan_adoption(&spec, seat)?;
-        if plan.previous == plan.next && plan.previous_roster.as_ref() == Some(&plan.roster) {
-            return Ok(None);
+        let facts = adoption_facts(&plan, seat);
+        if facts.is_empty() {
+            return Ok(Vec::new());
         }
         let next_gate = if gate.is_none() && spec.cases().hooks().send == self.cases.hooks().send {
             None
         } else {
             Some(pair_send_gate(spec.cases(), gate)?)
         };
+        let rules = spec.rules().clone();
         let bindings = spec.roster().bindings.clone();
         let cases = spec.into_cases();
         let at = self.clock.now_utc_ms();
-        let entry = self.build_adoption_entry(&plan, seat, at)?;
         self.store
             .put_spec_artifact(cases.cases_hash(), cases.canonical_cases_json(), at)?;
-        let seq = self
-            .store
-            .append_batch(slice::from_ref(&entry))?
-            .into_iter()
-            .next()
-            .ok_or_else(|| StoreError::Backend {
-                message: String::from("spec adoption returned no sequence"),
-            })?;
+        if plan.previous_rules != plan.rules {
+            self.store.put_rules_artifact(&rules, at)?;
+        }
+        let entries = self.append_adoption(facts, &plan.next, at)?;
         self.reducer.register_artifact(cases.clone());
         self.reducer.record_adoption(AdoptedVersion {
             cases: plan.next,
             roster: plan.roster,
         });
+        if plan.previous_rules != plan.rules {
+            self.reducer.rules.adopt(rules);
+        }
         self.cases = cases;
         self.bindings = bindings;
         if let Some(updated_gate) = next_gate {
             self.send_gate = updated_gate;
         }
-        self.next_batch = self.next_batch.saturating_add(1);
-        self.next_fact = self.next_fact.saturating_add(1);
-        self.last_seq = self.last_seq.max(seq.as_u64());
-        self.seen_batches.insert(entry.batch_id().clone());
-        Ok(Some(entry.with_seq(seq)))
+        Ok(entries)
     }
 
-    fn build_adoption_entry(
-        &self,
-        plan: &AdoptionPlan,
-        seat: &SeatId,
+    fn append_adoption(
+        &mut self,
+        facts: Vec<Fact>,
+        version: &CasesHash,
         at: TimestampMs,
-    ) -> Result<Entry, EngineError> {
+    ) -> Result<Vec<Entry>, EngineError> {
         let provenance =
             Provenance::new("engine", None, "adopt").map_err(ReplayError::InvalidTrailEntry)?;
-        let fact = Fact::SpecAdopted {
-            previous: plan.previous.clone(),
-            roster: plan.roster.clone(),
-            class: plan.class.clone(),
-            by_seat: seat.clone(),
-        };
-        Ok(Entry::from_engine(
-            (
-                BatchId::from_counter(self.next_batch),
-                FactId::from_counter(self.next_fact),
-            ),
-            at,
-            plan.next.clone(),
-            provenance,
-            fact,
-        ))
+        let batch = BatchId::from_counter(self.next_batch);
+        let entries: Vec<Entry> = (self.next_fact..)
+            .zip(facts)
+            .map(|(fact_id, fact)| {
+                let ids = (batch.clone(), FactId::from_counter(fact_id));
+                Entry::from_engine(ids, at, version.clone(), provenance.clone(), fact)
+            })
+            .collect();
+        let seqs = self.store.append_batch(&entries)?;
+        let last = seqs.last().ok_or_else(|| StoreError::Backend {
+            message: String::from("adoption returned no sequence"),
+        })?;
+        self.next_batch = self.next_batch.saturating_add(1);
+        for _ in &entries {
+            self.next_fact = self.next_fact.saturating_add(1);
+        }
+        self.last_seq = self.last_seq.max(last.as_u64());
+        self.seen_batches.insert(batch);
+        Ok(entries
+            .into_iter()
+            .zip(seqs)
+            .map(|(e, seq)| e.with_seq(seq))
+            .collect())
     }
 
     pub fn replay_store(&self, store: &dyn TrailStore) -> Result<ReplayedWorld, ReplayError> {
@@ -824,10 +848,24 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             });
         }
         let action = pending.action().clone();
-        let (ok, code, output) = match outcome {
-            ActionOutcome::Succeeded { output } => (true, None, output),
-            ActionOutcome::Failed { code, output } => (false, Some(code), output),
+        let (ok, code, output, evidence) = match outcome {
+            ActionOutcome::Succeeded { output, evidence } => (true, None, output, evidence),
+            ActionOutcome::Failed {
+                code,
+                output,
+                evidence,
+            } => (false, Some(code), output, evidence),
         };
+        if evidence
+            .as_ref()
+            .is_some_and(Evidence::has_duration_ms_reading)
+        {
+            return Err(EngineError::InvalidEvidence {
+                message: String::from(
+                    "evidence.readings must not carry durationMs; use evidence.durationMs (observers)",
+                ),
+            });
+        }
         let mut staged = self.begin_batch()?;
         let fact = Fact::ActionCompleted {
             case_id: case_id.clone(),
@@ -836,6 +874,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             ok,
             code,
             output,
+            evidence: evidence.and_then(Evidence::into_non_empty),
         };
         self.stage(&mut staged, "action-completed", fact)?;
         self.commit_batch(staged)
@@ -1122,6 +1161,17 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             Some(seat) if seat.has_work(&work.id) => return Ok(Vec::new()),
             Some(_) => {}
         }
+        if work
+            .evidence
+            .as_ref()
+            .is_some_and(WorkEvidence::has_duration_ms_reading)
+        {
+            return Err(EngineError::InvalidEvidence {
+                message: String::from(
+                    "evidence.readings must not carry durationMs; use evidence.durationMs (observers)",
+                ),
+            });
+        }
         let fact = Fact::WorkRecorded {
             seat_id: seat_id.clone(),
             work,
@@ -1239,7 +1289,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         check: &CheckId,
         args: &DataMap,
         outcome: CheckOutcome,
-        evidence: Option<&CheckEvidence>,
+        evidence: Option<&Evidence>,
     ) -> Result<Vec<Entry>, EngineError> {
         self.observe_check_inner((check, args), outcome, (None, evidence))
     }
@@ -1248,8 +1298,15 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         &mut self,
         (check, args): (&CheckId, &DataMap),
         outcome: CheckOutcome,
-        (hint, evidence): (Option<&str>, Option<&CheckEvidence>),
+        (hint, evidence): (Option<&str>, Option<&Evidence>),
     ) -> Result<Vec<Entry>, EngineError> {
+        if evidence.is_some_and(Evidence::has_duration_ms_reading) {
+            return Err(EngineError::InvalidEvidence {
+                message: String::from(
+                    "evidence.readings must not carry durationMs; use evidence.durationMs (observers)",
+                ),
+            });
+        }
         let seams = (&self.cases, &self.validators);
         let world = (self.reducer.artifacts(), self.reducer.table());
         let recipients = check_recipients(seams, world, (check, args))?;
@@ -1482,7 +1539,7 @@ pub(super) struct WorldCheck<'a> {
     pub(super) args: &'a DataMap,
     pub(super) ok: bool,
     pub(super) hint: Option<&'a str>,
-    pub(super) evidence: Option<&'a CheckEvidence>,
+    pub(super) evidence: Option<&'a Evidence>,
 }
 
 fn validate_observed_check(
@@ -2234,4 +2291,20 @@ fn pair_send_gate(
         }),
         (None, Some(_)) => Err(EngineError::SendGateUndeclared),
     }
+}
+
+fn adoption_facts(plan: &AdoptionPlan, seat: &SeatId) -> Vec<Fact> {
+    let version_changed =
+        plan.previous != plan.next || plan.previous_roster.as_ref() != Some(&plan.roster);
+    let spec = version_changed.then(|| Fact::SpecAdopted {
+        previous: plan.previous.clone(),
+        roster: plan.roster.clone(),
+        class: plan.class.clone(),
+        by_seat: seat.clone(),
+    });
+    let rules = (plan.previous_rules != plan.rules).then(|| Fact::RulesAdopted {
+        rules: plan.rules.clone(),
+        by_seat: Some(seat.clone()),
+    });
+    spec.into_iter().chain(rules).collect()
 }

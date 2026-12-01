@@ -2,6 +2,7 @@ use super::admit_wire::{RawSpec, convert_raw_spec};
 use super::ids::{CasesHash, RosterHash, SpecHash};
 use super::jcs::{ExactJson, canonicalize_json, parse_exact_json, sha256_hex};
 use super::json_schema::validate_json_schema;
+use super::rules::RulesSpec;
 use super::spec::{CasesSpec, InstallationSpec, SpecProblem, SpecProblemKind, SpecVersion};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -93,12 +94,27 @@ pub(super) fn admit_installation_exact(
     if !problems.is_empty() {
         return Err(problems);
     }
+    let rules = admit_rules(exact)?;
     let ver = SpecVersion {
         spec,
         cases: cases_hash,
         roster: roster_hash,
     };
-    Ok(InstallationSpec::new(ver, cases, roster))
+    Ok(InstallationSpec::new(ver, (cases, roster, rules)))
+}
+
+fn admit_rules(exact: &ExactJson) -> Result<RulesSpec, Vec<SpecProblem>> {
+    let Some(rules) = exact.get("rules") else {
+        return Ok(RulesSpec::default());
+    };
+    let data = rules.as_object().cloned().ok_or_else(|| {
+        vec![SpecProblem::new(
+            "rules",
+            "rules must be a JSON object",
+            SpecProblemKind::SchemaViolation,
+        )]
+    })?;
+    RulesSpec::from_data(data).map_err(|err| json_err(err.to_string()))
 }
 
 type HashBundle = (String, CasesHash, String, RosterHash, SpecHash);
@@ -118,6 +134,7 @@ fn compute_hashes(
     full: &Value,
 ) -> Result<HashBundle, Vec<SpecProblem>> {
     let mut cases_map = root_obj.clone();
+    cases_map.remove("rules");
     let roster_val = cases_map.remove("roster").ok_or_else(|| {
         vec![SpecProblem::new(
             "roster",

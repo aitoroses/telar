@@ -1,0 +1,3 @@
+[[profile.default.overrides]]
+filter = "test(replay_grows_linearly_with_cases)"
+threads-required = "num-test-threads"

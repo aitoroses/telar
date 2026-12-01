@@ -3,10 +3,10 @@ mod tests {
     use std::collections::BTreeMap;
     use telar_core::case::{ActionOutcome, CasePhase, Engine, EngineError, replay_from_store};
     use telar_core::protocol::{
-        CaseId, ExactJson, NonEmptyString, ProtocolName, SpecProblemKind, StoredInstallationSpec,
-        ValidatorRegistry,
+        CaseId, ExactJson, JsonInteger, NonEmptyString, ProtocolName, SpecProblemKind,
+        StoredInstallationSpec, ValidatorRegistry,
     };
-    use telar_core::trail::{Fact, MemoryTrailStore};
+    use telar_core::trail::{CanonicalUtc, Evidence, Fact, MemoryTrailStore};
     use telar_core::world::{
         AllowedCommand, AllowedOrigin, GrantError, GrantIssuer, HttpMethod, ManualClock,
         NetworkScheme, NoEvaluators, PowerKind, TimestampMs,
@@ -204,12 +204,18 @@ mod tests {
         assert_eq!(pending[0].action().as_str(), "telar.std/action/git-push/1");
         let req_id = pending[0].request().clone();
         let out = ExactJson::Object(BTreeMap::from([("ok".into(), ExactJson::Bool(true))]));
+        let ev = Evidence {
+            at: Some(CanonicalUtc::parse("2026-11-30T10:00:00.000Z").unwrap()),
+            duration_ms: JsonInteger::from_u64(42),
+            ..Evidence::default()
+        };
         engine
             .record_action_result(
                 &case_id,
                 &req_id,
                 ActionOutcome::Succeeded {
                     output: out.clone(),
+                    evidence: Some(ev.clone()),
                 },
             )
             .unwrap();
@@ -220,6 +226,7 @@ mod tests {
             ActionOutcome::Failed {
                 code: NonEmptyString::new("DUP").unwrap(),
                 output: out,
+                evidence: None,
             },
         );
         assert!(matches!(dup, Err(EngineError::UnknownPendingAction { .. })));
@@ -231,12 +238,10 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e.fact(), Fact::ActionRequested { .. }))
         );
-        assert!(
-            replayed
-                .entries()
-                .iter()
-                .any(|e| matches!(e.fact(), Fact::ActionCompleted { ok: true, .. }))
-        );
+        assert!(replayed.entries().iter().any(|e| matches!(
+            e.fact(),
+            Fact::ActionCompleted { ok: true, evidence: Some(got), .. } if *got == ev
+        )));
     }
 
     #[test]

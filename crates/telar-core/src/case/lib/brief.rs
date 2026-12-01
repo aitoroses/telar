@@ -393,6 +393,7 @@ fn brief_condition(
         NeedSpec::Answer { .. } | NeedSpec::Authorization(_) | NeedSpec::Message { .. } => true,
         NeedSpec::Check { .. }
         | NeedSpec::Children { .. }
+        | NeedSpec::CasesEnded { .. }
         | NeedSpec::BoundReached { .. }
         | NeedSpec::Any { .. } => {
             let mut used = UsedNeeds::default();
@@ -420,6 +421,7 @@ const fn need_kind_str(need: &NeedSpec) -> &'static str {
         NeedSpec::Answer { .. } => "answer",
         NeedSpec::Authorization(_) => "authorization",
         NeedSpec::Children { .. } => "children",
+        NeedSpec::CasesEnded { .. } => "casesEnded",
         NeedSpec::Message { .. } => "message",
         NeedSpec::BoundReached { .. } => "boundReached",
         NeedSpec::Any { .. } => "any",
@@ -445,6 +447,7 @@ fn need_detail(need: &NeedSpec, data: &DataMap) -> String {
             .as_ref()
             .map_or_else(|| String::from("children"), |p| p.as_str().to_owned()),
         NeedSpec::Message { message_kind, .. } => message_kind.as_str().to_owned(),
+        NeedSpec::CasesEnded { field } => field.as_str().to_owned(),
         NeedSpec::BoundReached { step } => step.as_str().to_owned(),
         NeedSpec::Any { of } => format!("any of {} conditions", of.len()),
     }
@@ -527,12 +530,14 @@ fn step_involves_role(step: &StepSpec, role: &RoleName) -> bool {
             NeedSpec::Check { .. }
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }
+            | NeedSpec::CasesEnded { .. }
             | NeedSpec::BoundReached { .. }
             | NeedSpec::Any { .. } => false,
         }),
         NeedSpec::Check { .. }
         | NeedSpec::Authorization(_)
         | NeedSpec::Children { .. }
+        | NeedSpec::CasesEnded { .. }
         | NeedSpec::BoundReached { .. } => false,
     })
 }

@@ -187,7 +187,7 @@ mod tests {
                 "    case \"$m\" in\n",
                 "      working) printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
                 "      acct-*) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"holder\":{{\"account\":\"%s\",\"runtime\":\"fake-rt\"}}}}\\n' \"$2\" \"$m\" ;;\n",
-                "      work) printf '{{\"ref\":\"%s\",\"state\":\"idle\",\"work\":[{{\"id\":\"w-1\",\"startedAt\":\"2026-11-30T10:00:00Z\",\"endedAt\":\"2026-11-30T10:00:05Z\",\"readings\":{{\"usd\":0.42}}}}]}}\\n' \"$2\" ;;\n",
+                "      work) printf '{{\"ref\":\"%s\",\"state\":\"idle\",\"work\":[{{\"id\":\"w-1\",\"startedAt\":\"2026-11-30T10:00:00.000Z\",\"endedAt\":\"2026-11-30T10:00:05.000Z\",\"evidence\":{{\"readings\":{{\"usd\":0.42}}}}}}]}}\\n' \"$2\" ;;\n",
                 "      ended) printf '{{\"ref\":\"%s\",\"state\":\"ended\"}}\\n' \"$2\" ;;\n",
                 "      ident) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"identity\":{{\"env\":\"FAKE_THREAD\",\"value\":\"%s\"}}}}\\n' \"$2\" \"$2\" ;;\n",
                 "      ident-shared) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"identity\":{{\"env\":\"FAKE_THREAD\",\"value\":\"thread-1\"}}}}\\n' \"$2\" ;;\n",
@@ -246,7 +246,7 @@ mod tests {
         assert_eq!(
             w.payloads("work-recorded"),
             [
-                json!({"seat_id": "s-000001", "work_id": "w-1", "started_at": "2026-11-30T10:00:00Z", "ended_at": "2026-11-30T10:00:05Z", "readings": {"usd": 0.42}})
+                json!({"seat_id": "s-000001", "work_id": "w-1", "started_at": "2026-11-30T10:00:00.000Z", "ended_at": "2026-11-30T10:00:05.000Z", "evidence": {"readings": {"usd": 0.42}}})
             ]
         );
 

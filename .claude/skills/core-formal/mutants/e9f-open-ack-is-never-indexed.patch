@@ -1,0 +1,16 @@
+expect: due misses violated: a due miss was skipped
+bug: open_acks never takes a case in, so no open ack is looked at for misses
+
+diff --git a/crates/telar-core/src/case/lib/mod.rs b/crates/telar-core/src/case/lib/mod.rs
+index 70bba7cb..ea9e57c3 100644
+--- a/crates/telar-core/src/case/lib/mod.rs
++++ b/crates/telar-core/src/case/lib/mod.rs
+@@ -627,7 +627,7 @@ impl CaseTable {
+             .get(case_id)
+             .is_some_and(|rec| rec.messages.iter().any(|m| m.ack_status == AckStatus::Open));
+         if open {
+-            self.open_acks.insert(case_id.clone());
++            self.open_acks.remove(case_id);
+         } else {
+             self.open_acks.remove(case_id);
+         }

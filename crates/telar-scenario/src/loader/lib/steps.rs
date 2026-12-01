@@ -16,7 +16,7 @@ use telar_core::protocol::{
     parse_exact_json,
 };
 use telar_core::seat::SeatLabels;
-use telar_core::trail::CheckEvidence;
+use telar_core::trail::Evidence;
 use telar_core::world::TimestampMs;
 use telar_powers::files::FilesPower;
 use telar_std::host::{SourceInstance, parse_runner_report, parse_sources};
@@ -537,7 +537,7 @@ impl StepCtx<'_> {
         })
     }
 
-    fn check_evidence(&mut self, ev: &Obj, path: &str) -> Result<Option<CheckEvidence>, ()> {
+    fn check_evidence(&mut self, ev: &Obj, path: &str) -> Result<Option<Evidence>, ()> {
         let Some(raw) = ev.get("evidence") else {
             return Ok(None);
         };
@@ -545,7 +545,7 @@ impl StepCtx<'_> {
             self.issue(path, "a check event takes a hint or evidence, not both");
             return Err(());
         }
-        CheckEvidence::from_exact_json(raw)
+        Evidence::from_observer_wire_json(raw)
             .map(Some)
             .map_err(|err| self.issue(&join(path, "evidence"), err.to_string()))
     }

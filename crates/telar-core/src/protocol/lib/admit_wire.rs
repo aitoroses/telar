@@ -99,6 +99,8 @@ pub(super) struct RawSpec {
     #[serde(default)]
     hooks: HooksDecl,
     roster: RawRoster,
+    #[serde(default, rename = "rules")]
+    _rules: IgnoredAny,
 }
 
 #[derive(Deserialize)]
@@ -271,6 +273,11 @@ enum RawNeed {
     },
     BoundReached {
         step: StepName,
+        #[serde(rename = "guide")]
+        _guide: Option<String>,
+    },
+    CasesEnded {
+        field: FieldName,
         #[serde(rename = "guide")]
         _guide: Option<String>,
     },
@@ -992,6 +999,7 @@ fn convert_need(
             from_roles,
         }),
         RawNeed::BoundReached { step, .. } => Ok(NeedSpec::BoundReached { step }),
+        RawNeed::CasesEnded { field, .. } => Ok(NeedSpec::CasesEnded { field }),
     }
 }
 

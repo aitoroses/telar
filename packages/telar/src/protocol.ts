@@ -19,6 +19,7 @@ import type {
   AnyContract,
   AnyStructContract,
   Brand,
+  CaseRef,
   FieldHandlesOf,
   FieldSchemaMap,
   Infer,
@@ -81,6 +82,7 @@ export type Need =
       readonly guide?: string;
     }
   | { readonly kind: "bound-reached-need"; readonly step: string; readonly guide?: string }
+  | { readonly kind: "cases-ended-need"; readonly field: string; readonly guide?: string }
   | {
       readonly kind: "any-need";
       readonly of: readonly [Need, Need, ...Need[]];
@@ -368,6 +370,17 @@ export function childrenEndedIn<F extends string>(
     state,
     allowEmpty: opts.allowEmpty,
     ...(opts.where !== undefined ? { where: opts.where } : {}),
+    ...(opts.guide !== undefined ? { guide: opts.guide.template } : {}),
+  });
+}
+
+export function casesEnded(opts: {
+  readonly field: FieldRef<string, readonly CaseRef[] | undefined>;
+  readonly guide?: Guide | undefined;
+}): Need {
+  return Object.freeze({
+    kind: "cases-ended-need",
+    field: opts.field.name,
     ...(opts.guide !== undefined ? { guide: opts.guide.template } : {}),
   });
 }

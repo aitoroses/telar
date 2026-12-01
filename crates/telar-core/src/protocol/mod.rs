@@ -24,3 +24,4 @@ pub use self::lib::{
     sha256_hex, spec_schema_value, validate_data_map, validate_json_schema,
     validate_json_schema_with_patterns, validate_value,
 };
+pub use self::lib::{RulesHash, RulesSpec};

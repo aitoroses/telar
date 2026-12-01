@@ -9,12 +9,13 @@ mod tests {
         PatternMatcher, Sha256Hex, parse_exact_json, validate_json_schema_with_patterns,
     };
     use telar_core::trail::Fact;
+    use telar_core::world::TimestampMs;
     use telar_scratch::scratch;
 
     const SCHEMA: &str = include_str!("../../../../docs/design/telar.trail.v1.schema.json");
     const TRAIL_DOC: &str = include_str!("../../../../docs/reference/trail.md");
     const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-    const TABLES: [&str; 2] = ["facts", "spec_artifacts"];
+    const TABLES: [&str; 3] = ["facts", "rules_artifacts", "spec_artifacts"];
     const SCENARIOS: &[&str] = &[
         "crates/telar-cli/tests/fixtures/query/judgment-accuracy.scenario.json",
         "crates/telar-cli/tests/fixtures/show/base.scenario.json",
@@ -103,6 +104,10 @@ export function call(frame) {{
                     .iter()
                     .any(|p| v.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
             }),
+            (
+                "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+                |v| TimestampMs::parse_canonical_iso_utc(v).is_ok(),
+            ),
         ]
     }
 
@@ -186,6 +191,7 @@ export function call(frame) {{
         trails
             .into_iter()
             .map(|(test, mut trail)| {
+                trail.entry("rules_artifacts").or_insert_with(|| json!([]));
                 assert_eq!(trail.len(), TABLES.len(), "{test}: {stderr}");
                 decode_payloads(&mut trail);
                 (test, Value::Object(trail))

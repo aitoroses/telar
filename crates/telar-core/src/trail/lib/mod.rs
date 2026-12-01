@@ -5,10 +5,11 @@ mod evidence;
 mod extension;
 mod memory;
 mod method;
+mod rules;
 mod work;
 
 pub use self::acks::MissActionKind;
-pub use self::evidence::{CheckEvidence, EvidenceRef};
+pub use self::evidence::{CanonicalUtc, Evidence, EvidenceRef, WorkEvidence};
 pub use self::extension::{
     ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, InputDigest, StepIndex,
 };
@@ -24,12 +25,14 @@ use self::extension::{parse_extension_observed, write_extension_observed};
 pub use self::memory::MemoryTrailStore;
 pub use self::method::CheckMethod;
 use self::method::{parse_method, write_method};
+pub use self::rules::StoredRulesArtifact;
+use self::rules::{parse_rules_adopted, write_rules_adopted};
 pub use self::work::Work;
 use self::work::{parse_work_recorded, write_work_recorded};
 use crate::protocol::{
     AckDecl, ActionId, BoundKey, BoundLimit, CaseId, CasesHash, CheckId, ClassName, DataMap,
     ExactJson, JsonInteger, JsonNumber, MessageKindName, NonEmptyString, ProtocolName, RecordMode,
-    RoleName, RosterHash, SchemaName, StateName, StepName, sha256_hex,
+    RoleName, RosterHash, RulesHash, RulesSpec, SchemaName, StateName, StepName, sha256_hex,
 };
 use crate::seat::{SeatHolder, SeatId, SeatIdentity, SeatKey, SeatLabels};
 use crate::world::{SendVerdict, TimestampMs};
@@ -178,6 +181,8 @@ pub enum TrailError {
     CaseIdMismatch,
     #[error("spec artifact hash mismatch: expected {expected}, computed {actual}")]
     ArtifactHashMismatch { expected: String, actual: String },
+    #[error("invalid rules artifact {rules_hash}: {message}")]
+    InvalidRulesArtifact { rules_hash: String, message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -507,6 +512,10 @@ pub enum Fact {
         class: ClassName,
         by_seat: SeatId,
     },
+    RulesAdopted {
+        rules: RulesHash,
+        by_seat: Option<SeatId>,
+    },
     CaseOpened {
         case_id: CaseId,
         protocol: ProtocolName,
@@ -593,7 +602,7 @@ pub enum Fact {
         args: DataMap,
         ok: bool,
         hint: Option<String>,
-        evidence: Option<CheckEvidence>,
+        evidence: Option<Evidence>,
         method: CheckMethod,
     },
     StepTaken {
@@ -659,6 +668,7 @@ pub enum Fact {
         ok: bool,
         code: Option<NonEmptyString>,
         output: ExactJson,
+        evidence: Option<Evidence>,
     },
     WorkRecorded {
         seat_id: SeatId,
@@ -683,6 +693,7 @@ macro_rules! fact_kinds {
 
 fact_kinds! {
     SpecAdopted => "spec-adopted",
+    RulesAdopted => "rules-adopted",
     CaseOpened => "case-opened",
     SeatBound => "seat-bound",
     SeatClosed => "seat-closed",
@@ -740,6 +751,7 @@ impl Fact {
                 SeatKey::All | SeatKey::Field { .. } | SeatKey::Ancestor { .. } => None,
             },
             Self::SpecAdopted { .. }
+            | Self::RulesAdopted { .. }
             | Self::SeatClosed { .. }
             | Self::RoleAvailabilityChanged { .. }
             | Self::ExtensionObserved(_)
@@ -791,6 +803,9 @@ impl Fact {
                 write_action_fields(self, map);
             }
             Self::WorkRecorded { seat_id, work } => write_work_recorded(seat_id, work, map),
+            Self::RulesAdopted { rules, by_seat } => {
+                write_rules_adopted((rules, by_seat.as_ref()), map);
+            }
             Self::SpecAdopted { .. }
             | Self::SeatBound { .. }
             | Self::SeatClosed { .. }
@@ -1126,6 +1141,7 @@ fn parse_fact(kind: &str, payload: &ExactJson) -> Result<Fact, TrailError> {
         .ok_or_else(|| malformed(kind, "payload must be a JSON object"))?;
     match kind {
         "spec-adopted" => parse_adoption(obj),
+        "rules-adopted" => parse_rules_adopted(obj),
         "case-opened" => parse_case_opened(obj),
         "check-observed" => parse_check_observed(obj),
         "step-taken" => parse_step_taken(obj),
@@ -1308,6 +1324,8 @@ pub trait TrailStore {
     ) -> Result<(), StoreError>;
 
     fn read_spec_artifacts(&self) -> Result<Vec<StoredSpecArtifact>, StoreError>;
+    fn put_rules_artifact(&mut self, rules: &RulesSpec, at: TimestampMs) -> Result<(), StoreError>;
+    fn read_rules_artifacts(&self) -> Result<Vec<StoredRulesArtifact>, StoreError>;
     fn append_batch(&mut self, entries: &[Entry]) -> Result<Vec<Seq>, StoreError>;
     fn read_all(&self) -> Result<Vec<StoredEntry>, StoreError>;
     fn read_since(&self, after: Seq) -> Result<Vec<StoredEntry>, StoreError>;

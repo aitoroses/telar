@@ -25,7 +25,7 @@ use telar_core::protocol::{
     ValidatorRegistry, canonicalize_json, data_map_to_value,
 };
 use telar_core::trail::{
-    CheckEvidence, Entry, ExtensionObservation, ExtensionOutcome, ExtensionPoint, Fact,
+    Entry, Evidence, ExtensionObservation, ExtensionOutcome, ExtensionPoint, Fact,
     MemoryTrailStore, StepIndex, StoredEntry, TrailStore,
 };
 use telar_core::world::{Clock, EvaluatorRegistry, ManualClock, SendGate, TimestampMs};
@@ -497,7 +497,7 @@ fn run_check_event(
     ctx: &mut StepCtx<'_>,
     (check, args, outcome): (&CheckId, &DataMap, CheckOutcome),
     hint: Option<&str>,
-    evidence: Option<&CheckEvidence>,
+    evidence: Option<&Evidence>,
 ) -> StepResult {
     let args = substitute_data_map(args, ctx.aliases);
     let observed = match evidence {
@@ -729,7 +729,7 @@ fn run_adopt_input(ctx: &mut StepCtx<'_>, spec: &InstallationSpec) -> StepResult
         }
     }
     match ctx.engine.adopt_spec(spec.clone(), seat, gate) {
-        Ok(entry) => StepResult::ok(entry.into_iter().collect()),
+        Ok(entries) => StepResult::ok(entries),
         Err(err) => StepResult::err(&err),
     }
 }
