@@ -252,6 +252,7 @@ export function call(frame) {{
             "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"adopt-cli-demo\" });\n",
         )
         .unwrap();
+        env.telar().arg("update").assert().success();
         env.telar().arg("check").assert().success();
 
         let bad_seat = env
@@ -296,6 +297,7 @@ export function call(frame) {{
         fs::write(env.team.join("telar.config.ts"), config).unwrap();
         let admitted = installation_module(&spec_json(2, "finish-v2"));
         fs::write(env.team.join("installation.mjs"), &admitted).unwrap();
+        env.telar().arg("update").assert().success();
         env.telar().arg("check").assert().success();
 
         let mut retired = spec_json(2, "finish-v2");
@@ -338,6 +340,7 @@ export function call(frame) {{
     fn install(env: &AdoptEnv, spec: &Value) {
         fs::write(env.team.join("installation.mjs"), installation_module(spec)).unwrap();
         fs::write(env.team.join("telar.config.ts"), CONFIG).unwrap();
+        env.telar().arg("update").assert().success();
         env.telar().arg("check").assert().success();
     }
 

@@ -1061,7 +1061,7 @@
         "argsPrefix": { "type": "array", "items": { "type": "string" } }
       }
     },
-    "filesGrantDecl": {
+    "rootGrantDecl": {
       "type": "object",
       "additionalProperties": false,
       "required": ["root"],
@@ -1105,7 +1105,7 @@
       "additionalProperties": false,
       "properties": {
         "process": { "type": "array", "items": { "$ref": "#/$defs/processGrantDecl" } },
-        "files": { "type": "array", "items": { "$ref": "#/$defs/filesGrantDecl" } },
+        "roots": { "type": "array", "items": { "$ref": "#/$defs/rootGrantDecl" } },
         "network": { "type": "array", "items": { "$ref": "#/$defs/networkGrantDecl" } },
         "clock": { "type": "boolean" },
         "read": { "type": "boolean" },

@@ -12,6 +12,7 @@ lint:
     #!/usr/bin/env bash
     set -euo pipefail
     cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo check -p telar-core --all-targets --locked
     cargo run --quiet --locked -p telar-source-check -- .
     ast-grep test --skip-snapshot-tests
     base=""
@@ -27,23 +28,13 @@ lint:
     pnpm --dir packages/telar lint
 
 # Explore uses TELAR_EXPLORE_WORKERS (default min(4, cores)) and one of TELAR_EXPLORE_SLOTS (default 2) locks ${TMPDIR:-/tmp}/telar-explore.lock.N.
-test:
+# Runs the crates changed against origin/main and their dependents; a change outside crates/ runs everything, and so does --all.
+test *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    if [ "$(uname -s)" = Linux ]; then
-        scripts/explore-lock-test.sh || echo "WARNING: explore-lock self-test failed on Linux: two holders can end up on one slot on GitHub runners (telar#289); not failing the job until the lock is fixed"
-    else
-        scripts/explore-lock-test.sh
-    fi
-    scripts/explore-lock.sh cargo nextest run --locked -p telar-core
-    cargo nextest run --workspace --exclude telar-core --locked
-    cargo test --doc --workspace --locked
-    pnpm --dir packages/telar test
-    TELAR="$(cargo build --locked -p telar-cli --bin telar --message-format json \
-        | jq -r 'select(.reason == "compiler-artifact" and .target.name == "telar" and .target.kind == ["bin"]) | .executable')"
-    export TELAR
-    examples/score/check.sh
-    scripts/outside.sh
+    scripts/explore-lock-test.sh
+    scripts/test-plan-test.sh
+    scripts/test.sh {{args}}
 
 # Deep explore uses TELAR_EXPLORE_WORKERS and one of the TELAR_EXPLORE_SLOTS locks.
 formal:
@@ -68,23 +59,8 @@ formal:
     check_violation formal/host-nudge/HostNudgeSkipTwoMover.cfg "Error: Invariant ActedWithinOnePass is violated."
 
 # Mutant runs use TELAR_EXPLORE_WORKERS and hold ${TMPDIR:-/tmp}/telar-explore.lock.
-formal-mutants:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    scripts/explore-lock.sh bash -euo pipefail -s <<'EOF'
-    active_patch=""
-    trap '[ -n "$active_patch" ] && git apply -R "$active_patch" || true' EXIT
-    for patch in .claude/skills/core-formal/mutants/*.patch; do
-        expect="$(sed -n 's/^expect: //p' "$patch")" name="$(basename "$patch" .patch)"
-        active_patch="$patch"
-        git apply "$patch"
-        out="$(cargo test --release --locked -p telar-core --test formal -- --include-ignored 2>&1)" && status=0 || status=$?
-        git apply -R "$patch"
-        active_patch=""
-        [ "$status" -ne 0 ] && grep -qF -- "$expect" <<<"$out" || { echo "missed $name: wanted \"$expect\" (exit $status)"; echo "$out"; exit 1; }
-        echo "caught $name: $expect"
-    done
-    EOF
+formal-mutants *patches:
+    scripts/explore-lock.sh scripts/formal-mutants.sh {{patches}}
 
 watch:
     bacon test

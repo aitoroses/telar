@@ -168,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn a_std_action_cannot_leave_the_checkout() {
+    fn a_std_action_cannot_leave_its_roots() {
         let world = World::in_repo(
             "actions-cwd",
             ALL,
@@ -178,11 +178,7 @@ mod tests {
         );
         world.telar().args(["host", "--once"]).assert().code(0);
         let facts = world.completed();
-        assert_eq!(
-            outcome(&facts[0]).1,
-            Some("CWD_OUTSIDE_CHECKOUT"),
-            "{facts:?}"
-        );
+        assert_eq!(outcome(&facts[0]).1, Some("CWD_OUTSIDE_ROOTS"), "{facts:?}");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 mod actions;
 mod evaluators;
 mod exec;
-mod network;
+mod observers;
 mod preflight;
 mod t5a;
 
