@@ -1,6 +1,7 @@
 use super::admit_computed::{verify_digest_of, verify_seat_label};
 use super::ids::{
-    CheckId, ClassName, MessageKindName, ProtocolName, RoleName, SchemaName, StateName, StepName,
+    CheckId, ClassName, FieldName, MessageKindName, ProtocolName, RoleName, SchemaName, StateName,
+    StepName,
 };
 use super::jcs::ExactJson;
 use super::schema::{
@@ -15,6 +16,8 @@ use super::spec::{
 };
 use super::template::ParsedTemplate;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+const CASE_REF_BRAND: &str = "CaseRef";
 
 pub(super) fn verify_semantics(
     cases: &mut CasesSpec,
@@ -55,6 +58,7 @@ pub(super) fn verify_semantics(
     }
     verify_classes_and_checks(cases, problems);
     super::admit_acks::verify_acks(cases, problems);
+    super::admit_acks::add_miss_children(cases);
     let templates = verify_actions_and_messages(cases, problems);
     let mut admitted = BTreeMap::new();
     for (pname, proto) in cases.protocols() {
@@ -230,6 +234,7 @@ fn need_answer_info(need: &NeedSpec) -> NeedAnswerInfo<'_> {
         NeedSpec::Check { .. }
         | NeedSpec::Authorization(_)
         | NeedSpec::Children { .. }
+        | NeedSpec::CasesEnded { .. }
         | NeedSpec::Message { .. }
         | NeedSpec::BoundReached { .. } => NeedAnswerInfo {
             constraint: RoleConstraint::Unrestricted,
@@ -251,6 +256,7 @@ fn collect_auth_targets<'a>(
             NeedSpec::Check { .. }
             | NeedSpec::Answer { .. }
             | NeedSpec::Children { .. }
+            | NeedSpec::CasesEnded { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }
@@ -287,6 +293,7 @@ fn collect_bound_reached<'a>(
             | NeedSpec::Answer { .. }
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }
+            | NeedSpec::CasesEnded { .. }
             | NeedSpec::Message { .. } => {}
         }
     }
@@ -727,6 +734,7 @@ fn verify_need(
             acc.linked
                 .extend(ctx.proto.step_by_name(step).and_then(StepSpec::bound_key));
         }
+        NeedSpec::CasesEnded { field } => v.verify_cases_ended(ctx, field, path),
     }
 }
 
@@ -1383,6 +1391,34 @@ impl<'a, 'b> Verifier<'a, 'b> {
         if pol.allow_from_parent_effect {
             self.viol(&fp, format!("{f:?} cannot allowFromParentEffect"));
         }
+    }
+    fn verify_cases_ended(&mut self, ctx: &StepCtx<'_>, field: &FieldName, np: &str) {
+        let Some(data) = ctx.data else {
+            return;
+        };
+        let is_refs = data
+            .get(field.as_str())
+            .is_some_and(|fs| self.is_case_ref_array(&fs.schema));
+        if !is_refs {
+            self.err(
+                &format!("{np}.field"),
+                format!(
+                    "{}: field {name:?} is absent or not a CaseRef[] in this protocol's data (fix: declare {name:?} in the data schema as an array of strings branded {CASE_REF_BRAND:?}, or name a field that is)",
+                    SpecProblemKind::CasesEndedFieldNotCaseRefs.code(),
+                    name = field.as_str(),
+                ),
+                SpecProblemKind::CasesEndedFieldNotCaseRefs,
+            );
+        }
+    }
+    fn is_case_ref_array(&self, schema: &'a TypeSchema) -> bool {
+        let Some(TypeSchemaKind::Array { item, .. }) = self.resolve(schema).map(|s| &s.kind) else {
+            return false;
+        };
+        matches!(
+            self.resolve(item).map(|s| &s.kind),
+            Some(TypeSchemaKind::String { brand: Some(b), .. }) if b == CASE_REF_BRAND
+        )
     }
     fn verify_children(
         &mut self,

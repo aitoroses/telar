@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Amended.
 
 2026-11-28 · [telar#55](https://github.com/aitoroses/telar/issues/55) (T9a); extends [ADR 0022](0022-authority-comes-from-the-seat-never-from-the-payload.md), [ADR 0024](0024-replay-and-live-share-one-evidence-reducer.md) and [ADR 0030](0030-message-delivery-is-a-fact-gated-by-a-send-hook.md).
 
@@ -17,3 +17,7 @@ On 2026-11-28 the maintainer, running the T9a build on the User's (Aitor) handov
 - **The role comes from the seat.** The `message-acked` fact carries the role of the seat that answered. Replay refuses a fact whose role is not the seat's and the message's `to_role`.
 
 An ack never moves a case. A protocol that waits on a message keeps using the `message` need.
+
+## Amended
+
+[ADR 0053](0053-a-case-telar-opens-for-another-case-opens-under-it.md) opens a miss case under the case it serves, not at the root.

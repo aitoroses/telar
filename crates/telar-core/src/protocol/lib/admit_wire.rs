@@ -274,6 +274,11 @@ enum RawNeed {
         #[serde(rename = "guide")]
         _guide: Option<String>,
     },
+    CasesEnded {
+        field: FieldName,
+        #[serde(rename = "guide")]
+        _guide: Option<String>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -992,6 +997,7 @@ fn convert_need(
             from_roles,
         }),
         RawNeed::BoundReached { step, .. } => Ok(NeedSpec::BoundReached { step }),
+        RawNeed::CasesEnded { field, .. } => Ok(NeedSpec::CasesEnded { field }),
     }
 }
 

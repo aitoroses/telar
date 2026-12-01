@@ -601,6 +601,15 @@ export const t: {
   },
 });
 
+export type CaseRef = Brand<string, "CaseRef">;
+
+export const caseRef: TypeDef<CaseRef> = t.string({
+  nonEmpty: true,
+  brand: "CaseRef",
+  audience: "agent",
+  description: "Id of another case",
+});
+
 type VariantOfTypeDef<S> =
   S extends TaggedStructType<infer Tag, FieldSchemaMap, string>
     ? Tag

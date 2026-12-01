@@ -196,6 +196,7 @@ export {
   append,
   authorize,
   boundReached,
+  casesEnded,
   childrenEnded,
   childrenEndedIn,
   childrenIn,
@@ -223,6 +224,7 @@ export {
   type Step,
 } from "./protocol.js";
 export {
+  caseRef,
   contract,
   t,
   type AnnotationsInput,
@@ -236,6 +238,7 @@ export {
   type ArrayOpts,
   type BooleanOpts,
   type Brand,
+  type CaseRef,
   type Contract,
   type FieldHandlesOf,
   type FieldSchemaMap,

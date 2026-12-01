@@ -2097,6 +2097,7 @@ fn miss_effect_to_fact(
     if let PendingEffect::OpenForMiss {
         message,
         attempt,
+        parent,
         protocol,
         for_role,
         data,
@@ -2105,7 +2106,8 @@ fn miss_effect_to_fact(
     {
         let origin = OpenOrigin::AckMissed { message, attempt };
         let open = (protocol, Some(for_role), origin, data);
-        let fact = opened_fact(staged, cases, open, (None, None));
+        let parent = staged.rule_version.opens_miss_as_child().then_some(parent);
+        let fact = opened_fact(staged, cases, open, (parent, None));
         return ("effect:open-for-miss", fact);
     }
     pending_effect_to_fact(effect, staged, cases)
