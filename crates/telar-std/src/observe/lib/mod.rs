@@ -1,6 +1,8 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use telar_core::protocol::{DataMap, ExactJson, parse_exact_json};
+use telar_core::protocol::{
+    CheckObserveDecl, DataMap, ExactJson, data_map_to_value, parse_exact_json,
+};
 use telar_core::trail::CheckEvidence;
 use thiserror::Error;
 
@@ -64,7 +66,21 @@ impl ObserverError {
     }
 }
 
-pub fn resolve_observe_params(
+pub fn observe_request(
+    observe: &CheckObserveDecl,
+    check: &str,
+    args: &DataMap,
+) -> Result<Value, ObserverError> {
+    let params = resolve_observe_params(&observe.params, args)?;
+    Ok(json!({
+        "observer": observe.observer.as_str(),
+        "check": check,
+        "args": data_map_to_value(args),
+        "params": data_map_to_value(&params),
+    }))
+}
+
+fn resolve_observe_params(
     params: &DataMap,
     check_args: &DataMap,
 ) -> Result<DataMap, ObserverError> {

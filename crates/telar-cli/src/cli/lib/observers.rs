@@ -9,7 +9,7 @@ use telar_core::case::Refusal;
 use telar_core::protocol::{
     CheckObserveDecl, DataMap, ExactJson, InstallationSpec, data_map_to_value,
 };
-use telar_std::observe::{ObserverAnswer, parse_observer_answer, resolve_observe_params};
+use telar_std::observe::{ObserverAnswer, observe_request, parse_observer_answer};
 
 pub(super) fn validate_observers_with_installation(
     transport: &mut JsTransport,
@@ -100,17 +100,11 @@ pub(super) fn observe_in_installation(
     args: &DataMap,
 ) -> Result<ObserverAnswer, ErrorRecord> {
     let world = world.map_err(world_error)?;
-    let params = resolve_observe_params(&observe.params, args).map_err(|e| ErrorRecord {
+    let request = observe_request(observe, check, args).map_err(|e| ErrorRecord {
         code: e.code().to_owned(),
         message: e.to_string(),
         fix: e.fix(),
     })?;
-    let request = json!({
-        "observer": observe.observer.as_str(),
-        "check": check,
-        "args": data_map_to_value(args),
-        "params": data_map_to_value(&params),
-    });
     let reply = world
         .exchange("observer:observe", request)
         .map_err(|m| world_error(&m))?;

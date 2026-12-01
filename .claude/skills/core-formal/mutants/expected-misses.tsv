@@ -1,0 +1,1 @@
+e17-withheld-receipt-has-a-deadline	E19 fails first: the deadline on a withheld receipt makes the ack worlds mark cos waiting while another role holds a receipt clock, so the search stops before E17 reports at its end	.claude/skills/core-formal/SKILL.md, E17 row
