@@ -71,7 +71,7 @@ mod tests {
                 "states": ["open", "done"], "start": "open", "final": ["done"], "data": "d", "children": [],
                 "steps": [{ "name": "done", "from": "open", "to": "done", "needs": [{ "kind": "answer", "roles": ["lead"], "shape": "m" }], "then": [] }]
             } },
-            "roster": { "seating": {}, "caps": {}, "grants": {} }
+            "roster": { "seating": {}, "bindings": {"worker": {"by": "all"}, "lead": {"by": "all"}}, "caps": {}, "grants": {} }
         });
         if !with_hook.is_empty() {
             spec["hooks"] = json!({ "send": with_hook });

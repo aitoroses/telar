@@ -91,6 +91,7 @@
     }
   },
   "roster": {
+    "bindings": {"lead": {"by": "all"}},
     "seating": {},
     "caps": {},
     "grants": {}

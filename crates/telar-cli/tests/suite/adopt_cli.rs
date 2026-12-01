@@ -70,7 +70,7 @@ mod tests {
                     "steps": work_steps(reopen_max, finish_step)
                 }
             },
-            "roster": {"seating": {}, "caps": {}, "grants": {}}
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "worker": {"by": "all"}}, "caps": {}, "grants": {}}
         })
     }
 
@@ -369,8 +369,10 @@ export function call(frame) {{
             validators,
             (Box::new(NoEvaluators), |_| Ok(None)),
         );
+        let bindings = admit(&spec_json(1, "finish-v1")).roster().bindings.clone();
         let lead = RoleName::new("lead").unwrap();
-        eng.unwrap().bind_seat(lead, SeatKey::All).unwrap().seat_id
+        let mut eng = eng.unwrap().with_role_bindings(bindings);
+        eng.bind_seat(lead, SeatKey::All).unwrap().seat_id
     }
 
     #[test]

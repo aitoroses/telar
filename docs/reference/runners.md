@@ -11,7 +11,7 @@ interface Runner<Id extends RunnerId, Options> {
   readonly options: StandardSchema<Options>;
   wake(input: { seat: { installation: string; seat: string; role: string; binding: SeatKey }; prompt: string; ref?: string; options: Options }, powers: WorldPowers): RunnerReport;
   poll(input: { ref: string; options: Options }, powers: WorldPowers): RunnerReport;
-  end(input: { ref: string; options: Options }, powers: WorldPowers): void;
+  end(input: { seat: { installation: string; seat: string; role: string; binding: SeatKey }; ref: string; options: Options }, powers: WorldPowers): void;
 }
 interface RunnerReport {
   readonly ref: string; readonly state: "working" | "idle" | "ended";
@@ -40,7 +40,9 @@ Only `telar host` calls these, once per pass, for each active seat:
 | Seat has new work (digest changed) and no `ref` | `wake` without `ref` | Creates the thread or session from `seat` context and `options`, sends `prompt` |
 | Seat has new work, has a `ref`, and is not `working` | `wake` with `ref` | Tells the same thread or resumes the session |
 | Seat is `working` (or has an active `ref`) | `poll` | Reports `state` (`working` / `idle` / `ended`) and completed `work` |
-| Seat is closed (case ended) or `poll` returns `ended` | `end` | Archives or tears down the thread and clears `ref` |
+| Seat is closed (case ended) or `poll` returns `ended` | `end` | Archives or tears down the thread and whatever it set up for `seat`, and clears `ref` |
+
+**One seat's failure stays with that seat.** When `wake`, `poll` or `end` throws (including `GRANT_REFUSED` and `RUNNER_NOT_FOUND`), the host writes `seat <id> (tried again on the next pass): <error>` to stderr and goes on with the other seats, and `telar host --once` still exits 0. Nothing is saved for the failed call, so the next pass makes it again: a failed `wake` wakes the seat again. A seat whose cases have all ended is ended before it closes: `end` runs first, and only then are its `ref` removed and the seat closed, in one write. If `end` fails, the seat stays open with its `ref`, `end` runs again on the next pass, and new work that reaches the seat meanwhile wakes it on the same `ref`. A runner that cannot work yet, such as one waiting for a lock, throws and is called again on the next pass.
 
 ## Reading the trail: `powers.read`
 
@@ -96,7 +98,7 @@ Declare `runners: [...]` (any mix of `telar/std` runners such as `claudeCodeRunn
 - `report`, `holder`, and `work`: unknown report or work keys (such as legacy `labels`) are refused, `holder` maps non-empty strings to non-empty strings, and `work` items carry non-empty `id`/`startedAt`/`endedAt` and finite `readings`.
 - `wake` and `resume`: initial `wake` returns a non-empty `ref`; follow-up `wake` with that `ref` resumes it.
 - `poll` and `work`: `poll` returns a valid `RunnerReport` and repeated `work.id` values record once.
-- `ended` → `end`: reaching `ended` leads to `end({ ref, options })`.
+- `ended` → `end`: reaching `ended` leads to `end({ seat, ref, options })`, with the same `seat` that `wake` received. `end` is idempotent: a second `end` on the same `ref` must not throw, because the host calls `end` again if it stops between a successful `end` and recording it.
 - `grant`: an ungranted `powers.process` call fails with `GRANT_REFUSED`.
 
 Run `checkRunner` directly against `claudeCodeRunner` and against any installation runner built with `defineRunner`.

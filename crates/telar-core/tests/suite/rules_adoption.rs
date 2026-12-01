@@ -15,6 +15,7 @@ mod tests {
     fn spec(tone: &str) -> InstallationSpec {
         let mut raw: Value = serde_json::from_str(SPEC).unwrap();
         raw["rules"] = json!({"conventions": {"tone": tone}, "users": ["ana"]});
+        raw["roster"]["bindings"] = json!({"owner": {"by": "all"}, "cos": {"by": "all"}});
         let stored = StoredInstallationSpec::from_json_str(&raw.to_string()).unwrap();
         stored.admit().unwrap()
     }

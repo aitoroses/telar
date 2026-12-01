@@ -9,7 +9,7 @@ index 7ecefb2..64bc593 100644
  fn due_misses(artifacts: &Artifacts, table: &CaseTable, at: TimestampMs) -> Vec<Fact> {
      let mut due = Vec::new();
      for (case_id, rec) in &table.cases {
-+        if rec.snapshot.phase() == super::CasePhase::Closed {
++        if rec.snapshot.phase() == CasePhase::Closed {
 +            continue;
 +        }
          for msg in &rec.messages {

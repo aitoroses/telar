@@ -31,7 +31,7 @@ const makeSpec = (checkDecl: Record<string, unknown>, grants: Record<string, unk
       { kind: "check", check: "ci.green", args: { repo: { $field: "repo" }, head: { $field: "head" } } },
     ] }],
   } },
-  roster: { seating: {}, caps: {}, grants },
+  roster: { seating: {}, caps: {}, grants, bindings: { lead: { by: "all" } } },
 });
 
 const ghCheck = (secretRef?: string) => ({
