@@ -11,10 +11,10 @@ use super::steps::{
     apply_bound_resolved, apply_child_ended, apply_data_recorded, select_message_step,
     step_bound_blocked, verify_child_effect_open, verify_step_effect_message,
 };
+use super::table_apply::{join_display, proto_for, require_pinned_case};
 use super::{
     AnswerEvidence, BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord,
-    CaseSnapshot, CaseTable, DeliveryRule, ReplayError, SourceRecord, join_display, proto_for,
-    require_pinned_case,
+    CaseSnapshot, CaseTable, DeliveryRule, ReplayError, SourceRecord,
 };
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ExactJson, FactId, JsonInteger, MessageKindName,

@@ -11,9 +11,10 @@ use super::refusal::{answer_shape_guide, attach_step_guide, role_guide, seat_lab
 use super::steps::{
     NeedInputs, children_need_met, closes_over_open_children, eval_step_needs, select_message_step,
 };
+use super::table_apply::join_display;
 use super::{
     AnswerEvidence, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable,
-    ComputedHolds, PendingBound, join_display,
+    ComputedHolds, PendingBound,
 };
 use crate::protocol::{
     AdmittedRoleAnswerShape, AuthorizationTarget, BoundKey, BoundLimit, CaseId, CasesSpec,

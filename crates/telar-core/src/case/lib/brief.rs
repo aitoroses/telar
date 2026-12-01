@@ -7,7 +7,8 @@ use super::refusal::{
     bound_guide, contract_guide_for_debt, render_need_guide, role_guide, step_guide,
 };
 use super::steps::{NeedInputs, UsedNeeds, eval_need};
-use super::{CasePhase, CaseRecord, CaseTable, resolve_args};
+use super::table_apply::resolve_args;
+use super::{CasePhase, CaseRecord, CaseTable};
 use crate::protocol::{
     BriefPiece, CaseId, CasesHash, CasesSpec, ClassName, DataMap, ExactJson, Instructions,
     LabelKey, LabelValue, NeedSpec, ProtocolName, ProtocolSpec, RoleName, SchemaName, StateName,

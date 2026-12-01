@@ -4,10 +4,11 @@ use super::effects::PendingEffect;
 use super::engine_errors::EngineError;
 use super::reducer::has_open_children;
 use super::rule_version::{Marker, RuleVersion};
-use super::{
-    CasePhase, CaseTable, CheckArgProblem, ReadScope, apply_entry_to_table, case_listens_for_check,
-    validate_check_observation,
+use super::table_apply::{
+    apply_entry_to_table, case_listens_for_check, validate_check_observation,
+    verify_table_batch_complete,
 };
+use super::{CasePhase, CaseTable, CheckArgProblem, ReadScope};
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FactId, JsonInteger, NamespacedName,
     NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName, ValidatorRegistry,
@@ -338,12 +339,7 @@ impl<'a> Stager<'a> {
         self.drain_pending_deliveries(staged)?;
         let artifacts = self.artifacts;
         self.with_recorded(&mut staged.memo, |seams| {
-            super::verify_table_batch_complete(
-                artifacts,
-                &mut staged.table,
-                &staged.batch_id,
-                seams,
-            )
+            verify_table_batch_complete(artifacts, &mut staged.table, &staged.batch_id, seams)
         })?;
         Ok(())
     }

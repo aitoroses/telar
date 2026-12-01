@@ -7,7 +7,8 @@ use super::engine_ops::answer_debts;
 use super::steps::{
     awaits_open_case, bound_reached_met, cases_ended_met, children_need_met, step_bound_blocked,
 };
-use super::{CasePhase, CaseRecord, CaseTable, ExactCheckArgs, collect_resolved_checks};
+use super::table_apply::collect_resolved_checks;
+use super::{CasePhase, CaseRecord, CaseTable, ExactCheckArgs};
 use crate::protocol::{
     AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, CheckKind, ExactJson, FactId,
     MessageKindName, NeedSpec, ProtocolSpec, RoleName, SeatLabel, StepName, StepSpec,

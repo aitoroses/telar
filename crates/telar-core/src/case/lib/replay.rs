@@ -6,7 +6,8 @@ use super::engine::NextCounters;
 use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use super::read::{ReadScope, ReadSnapshot};
 use super::rule_version::batch_version;
-use super::{AwaitedCheck, CaseSnapshot, PendingAction, ReplayError, WorldReducer, join_display};
+use super::table_apply::join_display;
+use super::{AwaitedCheck, CaseSnapshot, PendingAction, ReplayError, WorldReducer};
 use crate::protocol::{CaseId, CasesHash, CasesSpec, RoleName, ValidatorRegistry};
 use crate::seat::{Principal, SeatId, SeatRecord, SeatView};
 use crate::trail::{
