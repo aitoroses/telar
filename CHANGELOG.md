@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.0](https://github.com/aitoroses/telar/compare/v0.5.0...v0.6.0) (2026-12-01)
+
+
+### Features
+
+* **js:** QuickJS memory limit 64 MiB ([652745a](https://github.com/aitoroses/telar/commit/652745af5c9c11d8f10ca13cc70a89212a1db7a7))
+* **js:** raise QuickJS memory limit to 64 MiB ([8d57487](https://github.com/aitoroses/telar/commit/8d5748717ce2db60dc0cb9561130376bcc3f3f13))
+
 ## [0.5.0](https://github.com/aitoroses/telar/compare/v0.4.0...v0.5.0) (2026-12-01)
 
 

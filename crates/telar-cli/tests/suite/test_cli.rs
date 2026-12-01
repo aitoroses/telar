@@ -4,6 +4,7 @@ mod tests {
     use predicates::str::contains;
     use std::fs;
     use std::path::Path;
+    use telar_js::DEFAULT_MEMORY_BYTES;
     use telar_scratch::{Scratch, scratch};
 
     const INSTALLATION: &str = r#"
@@ -268,6 +269,17 @@ const tests = [{ scenario: cost, proofs: [{ query: "usd-per-outcome", sql: usd, 
             ));
     }
 
+    const STREAM_ITEM_BYTES: usize = 256 * 1024;
+    const STREAM_PACK_COUNT: usize = DEFAULT_MEMORY_BYTES
+        .div_ceil(STREAM_ITEM_BYTES)
+        .saturating_add(16);
+
+    #[derive(Clone, Copy)]
+    enum TestDelivery {
+        Stream,
+        SingleShot,
+    }
+
     const LARGE_STREAM_INSTALLATION: &str = r#"
 import {
   answer,
@@ -285,7 +297,7 @@ import { scenario } from "telar/scenario";
 
 const lead = role("lead", { view: "all" });
 const ops = defineClass("ops", { authorized: [lead] });
-const ans = contract("ans", { text: t.string({ nonEmpty: true, description: "g".repeat(120 * 1024) }) });
+const ans = contract("ans", { text: t.string({ nonEmpty: true, description: "g".repeat(__ITEM_BYTES__) }) });
 const pData = fields({ text: t.string({ nonEmpty: true }) });
 const p = protocol("p", {
   data: pData,
@@ -315,7 +327,7 @@ const inst = defineInstallation({
       roster: { seating: {}, caps: {}, grants: {} },
     }),
   test: function* (_cfg, spec) {
-    for (let i = 0; i < 280; i += 1) {
+    for (let i = 0; i < __COUNT__; i += 1) {
       yield {
         scenario: scenario({ id: `big/s-${i}`, title: `s-${i}`, spec })
           .open("$c", { protocol: p, data: { text: "hi" } })
@@ -329,24 +341,61 @@ const inst = defineInstallation({
 
 export const big = inst;
 export const declare = inst.declare;
-export const call = inst.call;
+__CALL_EXPORT__
 "#;
+
+    fn stream_installation(item_bytes: usize, count: usize, delivery: TestDelivery) -> String {
+        let call_export = match delivery {
+            TestDelivery::Stream => "export const call = inst.call;",
+            TestDelivery::SingleShot => {
+                r#"export const call = (frame) => frame.point === "install:test" ? inst.call({ ...frame, args: { config: frame.args.config } }) : inst.call(frame);"#
+            }
+        };
+        LARGE_STREAM_INSTALLATION
+            .replace("__ITEM_BYTES__", &item_bytes.to_string())
+            .replace("__COUNT__", &count.to_string())
+            .replace("__CALL_EXPORT__", call_export)
+    }
 
     #[test]
     fn streaming_pack_above_quickjs_limit_passes_telar_test() {
-        let dir = installed("test-large-stream", LARGE_STREAM_INSTALLATION);
+        assert!(
+            STREAM_PACK_COUNT.saturating_mul(STREAM_ITEM_BYTES) > DEFAULT_MEMORY_BYTES,
+            "pack must exceed DEFAULT_MEMORY_BYTES={DEFAULT_MEMORY_BYTES}"
+        );
+        let single_shot = stream_installation(
+            STREAM_ITEM_BYTES,
+            STREAM_PACK_COUNT,
+            TestDelivery::SingleShot,
+        );
+        let single_dir = installed("test-large-single-shot", &single_shot);
+        telar(&single_dir)
+            .arg("test")
+            .assert()
+            .code(1)
+            .stderr(contains("TEST_FAILED"))
+            .stderr(contains("out of memory"));
+
+        let streamed =
+            stream_installation(STREAM_ITEM_BYTES, STREAM_PACK_COUNT, TestDelivery::Stream);
+        let dir = installed("test-large-stream", &streamed);
+        let last = STREAM_PACK_COUNT.saturating_sub(1);
         telar(&dir)
             .arg("test")
             .assert()
             .success()
             .stdout(contains("PASSED test 0 (big/s-0, 3 steps, replay ok)"))
-            .stdout(contains("PASSED test 279 (big/s-279, 3 steps, replay ok)"))
-            .stdout(contains("TESTED big (280 scenarios, 0 trail proofs)"));
+            .stdout(contains(format!(
+                "PASSED test {last} (big/s-{last}, 3 steps, replay ok)"
+            )))
+            .stdout(contains(format!(
+                "TESTED big ({STREAM_PACK_COUNT} scenarios, 0 trail proofs)"
+            )));
     }
 
     #[test]
     fn empty_streaming_pack_returns_no_tests() {
-        let module = LARGE_STREAM_INSTALLATION.replace("i < 280", "i < 0");
+        let module = stream_installation(STREAM_ITEM_BYTES, 0, TestDelivery::Stream);
         let dir = installed("test-empty-stream", &module);
         telar(&dir)
             .arg("test")
@@ -357,9 +406,7 @@ export const call = inst.call;
 
     #[test]
     fn explore_works_on_a_streaming_pack() {
-        let module = LARGE_STREAM_INSTALLATION
-            .replace("120 * 1024", "16")
-            .replace("i < 280", "i < 2");
+        let module = stream_installation(16, 2, TestDelivery::Stream);
         let dir = installed("test-explore-stream", &module);
         telar(&dir)
             .args(["explore", "--depth", "2"])
