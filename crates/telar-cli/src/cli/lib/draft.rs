@@ -159,6 +159,14 @@ pub(super) fn open_trail_with(
     }
     let store =
         SqliteTrailStore::open_existing_granted(db).map_err(|err| format!("TRAIL_ERROR: {err}"))?;
+    let stored_specs = store
+        .read_spec_artifacts()
+        .map_err(|err| format!("TRAIL_ERROR: {err}"))?;
+    let fallback = if stored_specs.is_empty() {
+        live.map_or_default(|spec| slice::from_ref(spec.cases()))
+    } else {
+        &[]
+    };
     let last_at_ms = store
         .read_all()
         .map_err(|err| format!("TRAIL_ERROR: {err}"))?
@@ -170,7 +178,7 @@ pub(super) fn open_trail_with(
         store,
         clock,
         default_validators(),
-        live.map_or_default(|spec| slice::from_ref(spec.cases())),
+        fallback,
         (Box::new(evaluators), |hook: Option<&NamespacedName>| {
             build_send_gate(hook, &plugins)
         }),

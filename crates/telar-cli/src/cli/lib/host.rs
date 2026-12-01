@@ -29,7 +29,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
 use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt, Refusal};
-use telar_core::protocol::{LabelKey, LabelValue, RoleName, data_map_to_value};
+use telar_core::protocol::{InstallationSpec, LabelKey, LabelValue, RoleName, data_map_to_value};
 use telar_core::seat::{SeatKey, SeatLabels};
 use telar_core::world::{Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
@@ -178,6 +178,21 @@ fn ensure_trail_initialized(
     commit
 }
 
+fn require_adopted_spec(engine: &TrailEngine, spec: &InstallationSpec) -> Result<(), String> {
+    let adopted = engine.cases_spec().cases_hash();
+    let configured = spec.version().cases_hash();
+    if adopted == configured {
+        return Ok(());
+    }
+    Err(render_refusal(&cli_refusal(
+        "ADOPT_NEEDED",
+        format!(
+            "locked installation cases hash {configured} differs from the trail's adopted version {adopted}"
+        ),
+        "run telar adopt",
+    )))
+}
+
 fn execute_pass(
     config: &HostConfig,
     plugin_set: &PluginSet,
@@ -187,6 +202,10 @@ fn execute_pass(
     let trail = home.trail_path_str()?;
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(plugin_set))));
     let mut opened = open_trail_with(&trail, TrailMode::ReadWrite, plugins, Some(&config.spec))?;
+    if let Err(msg) = require_adopted_spec(&opened.engine, &config.spec) {
+        drop(close_plugins(&opened.plugins, err));
+        return Err(msg);
+    }
     let seats = prepare_pass_state(&mut opened, config, home, (reports, err))?;
     run_seat_nudge_pass(config, home, (&mut opened, &mut *err), &seats)?;
     close_ended_seats(&mut opened, config, home, &mut *err)?;

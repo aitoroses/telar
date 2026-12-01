@@ -247,11 +247,7 @@ export function call(frame) {{
             installation_module(&v2_val),
         )
         .unwrap();
-        fs::write(
-            env.team.join("telar.config.ts"),
-            "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"adopt-cli-demo\" });\n",
-        )
-        .unwrap();
+        fs::write(env.team.join("telar.config.ts"), CONFIG).unwrap();
         env.telar().arg("update").assert().success();
         env.telar().arg("check").assert().success();
 
@@ -293,8 +289,7 @@ export function call(frame) {{
     fn telar_adopt_refuses_a_retired_action_id_locked_by_an_older_telar() {
         let env = AdoptEnv::new("adopt-cli-action");
         let (gov, _, _) = seed_v1_trail(&env.trail, admit(&spec_json(1, "finish-v1")));
-        let config = "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"adopt-cli-demo\" });\n";
-        fs::write(env.team.join("telar.config.ts"), config).unwrap();
+        fs::write(env.team.join("telar.config.ts"), CONFIG).unwrap();
         let admitted = installation_module(&spec_json(2, "finish-v2"));
         fs::write(env.team.join("installation.mjs"), &admitted).unwrap();
         env.telar().arg("update").assert().success();
@@ -329,7 +324,81 @@ export function call(frame) {{
         );
     }
 
-    const CONFIG: &str = "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"adopt-cli-demo\" });\n";
+    const CONFIG: &str = "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"adopt-cli-demo\", seating: { roles: { lead: { manual: true }, worker: { manual: true } } } });\n";
+
+    fn spec_with_area() -> Value {
+        let mut spec = spec_json(1, "finish-v1");
+        spec["roles"]["area"] = json!({"view": "all"});
+        spec["roster"]["bindings"]["area"] = json!({"by": "all"});
+        spec["protocols"]["area"] = json!({
+            "states": ["open", "done"],
+            "start": "open",
+            "final": ["done"],
+            "data": "empty",
+            "children": [],
+            "steps": [{
+                "name": "close",
+                "from": "open",
+                "to": "done",
+                "needs": [{"kind": "answer", "roles": ["area"], "shape": "empty"}],
+                "then": []
+            }]
+        });
+        spec
+    }
+
+    fn opened_protocols(trail: &Path) -> Vec<String> {
+        open_store(trail)
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "case-opened")
+            .filter_map(|e| e.payload.to_value()["protocol"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn install_with_config(env: &AdoptEnv, spec: &Value, cfg: &str) {
+        fs::write(env.team.join("installation.mjs"), installation_module(spec)).unwrap();
+        fs::write(env.team.join("telar.config.ts"), cfg).unwrap();
+        env.telar().arg("update").assert().success();
+        env.telar().arg("check").assert().success();
+    }
+
+    #[test]
+    fn host_refuses_with_adopt_needed_until_upgraded_spec_is_adopted() {
+        let env = AdoptEnv::new("adopt-needed-host");
+        let (v1_val, v2_val) = (spec_json(1, "finish-v1"), spec_with_area());
+        let v1_hash = admit(&v1_val).cases().cases_hash().as_str().to_owned();
+        let v2_hash = admit(&v2_val).cases().cases_hash().as_str().to_owned();
+        let v1_cfg = "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"adopt-cli-demo\", initialCases: [{ kind: \"open\", protocol: \"work\", data: {} }], seating: { roles: { lead: { manual: true }, worker: { manual: true } } } });\n";
+        install_with_config(&env, &v1_val, v1_cfg);
+        env.telar().args(["host", "--once"]).assert().success();
+        assert_eq!(opened_protocols(&env.trail), vec![String::from("work")]);
+        let gov = bind_governor(&env.trail);
+
+        let v2_cfg = "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"adopt-cli-demo\", initialCases: [{ kind: \"open\", protocol: \"work\", data: {} }, { kind: \"open\", protocol: \"area\", data: {} }], seating: { roles: { area: { manual: true }, lead: { manual: true }, worker: { manual: true } } } });\n";
+        install_with_config(&env, &v2_val, v2_cfg);
+
+        let refused = env.telar().args(["host", "--once"]).assert().failure();
+        let err: Value = serde_json::from_slice(&refused.get_output().stderr).unwrap();
+        assert_eq!(err["code"], json!("ADOPT_NEEDED"), "{err}");
+        assert_eq!(err["fix"], json!("run telar adopt"), "{err}");
+        let msg = err["message"].as_str().unwrap();
+        assert!(msg.contains(&v2_hash) && msg.contains(&v1_hash), "{msg}");
+        assert_eq!(opened_protocols(&env.trail), vec![String::from("work")]);
+
+        env.telar()
+            .env("TELAR_SEAT", format!("adopt-cli-demo/{gov}"))
+            .arg("adopt")
+            .assert()
+            .success();
+        env.telar().args(["host", "--once"]).assert().success();
+        assert_eq!(
+            opened_protocols(&env.trail),
+            vec![String::from("work"), String::from("area")]
+        );
+        env.telar().arg("replay").assert().success();
+    }
 
     fn with_rules(tone: &str) -> Value {
         let mut spec = spec_json(1, "finish-v1");
