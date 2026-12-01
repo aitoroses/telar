@@ -209,6 +209,27 @@ export function checkObserver(
       out.push({ rule: "pure", message: `${where}: two observations of the same world differ` });
     }
   }
+  const poweredCase = fixture.cases.find((c) => c.powers !== undefined);
+  if (poweredCase !== undefined) {
+    try {
+      observer.dispatch(
+        {
+          observer: observer.id,
+          check: poweredCase.check,
+          args: poweredCase.args,
+          params: fixture.params,
+        },
+        UNGRANTED_POWERS,
+      );
+      out.push({ rule: "grant", message: "observer succeeded with ungranted powers" });
+    } catch (err) {
+      const code: unknown =
+        typeof err === "object" && err !== null ? Reflect.get(err, "code") : undefined;
+      if (code !== "GRANT_REFUSED") {
+        out.push({ rule: "grant", message: `expected GRANT_REFUSED, got ${String(code ?? err)}` });
+      }
+    }
+  }
   return out;
 }
 
@@ -246,10 +267,14 @@ const refuseRead = (): never => {
   throw new PowerError("GRANT_REFUSED", "read is not granted");
 };
 const UNGRANTED_POWERS: WorldPowers = {
+  roots: {},
   process: (req) => {
     throw new PowerError("GRANT_REFUSED", `process ${req.executable} is not granted`);
   },
-  read: { case: refuseRead, lineage: refuseRead, seats: refuseRead },
+  network: (req) => {
+    throw new PowerError("GRANT_REFUSED", `network ${req.url} is not granted`);
+  },
+  read: { case: refuseRead, lineage: refuseRead, seats: refuseRead, query: refuseRead },
 };
 
 const isRec = (v: unknown): v is Readonly<Record<string, unknown>> =>
@@ -301,7 +326,9 @@ function checkRunnerReport(
     out.push({ rule: "holder", message: `${rule} holder must be an object` });
   else if (r.holder !== undefined) {
     for (const [k, v] of Object.entries(r.holder)) {
-      if (!k || typeof v !== "string" || !v)
+      if (k === "ref")
+        out.push({ rule: "holder", message: `${rule} holder.ref is reserved for telar` });
+      else if (!k || typeof v !== "string" || !v)
         out.push({ rule: "holder", message: `${rule} holder[${JSON.stringify(k)}] empty` });
     }
   }
@@ -586,9 +613,14 @@ function outcomeText(outcome: ActionOutcome): string {
 function ungrantedPowers(): { readonly powers: WorldPowers; readonly touched: () => boolean } {
   let touched = false;
   const powers: WorldPowers = Object.freeze({
+    roots: {},
     process: (): never => {
       touched = true;
       throw new PowerError("GRANT_REFUSED", "the contract grants no process power");
+    },
+    network: (): never => {
+      touched = true;
+      throw new PowerError("GRANT_REFUSED", "the contract grants no network power");
     },
     read: fakeRead(),
   });

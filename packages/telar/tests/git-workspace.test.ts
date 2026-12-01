@@ -1,0 +1,274 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { fakeRead, type WorldPowers, type WorldProcessRequest } from "../src/spec.js";
+import {
+  GIT_WORKSPACE_GRANT,
+  GIT_WORKSPACE_LOCK_REF,
+  GitWorkspaceError,
+  gitWorkspace,
+  type GitWorkspaceRoots,
+} from "../src/std.js";
+import { withScratchDir } from "./telar-bin.js";
+
+const GIT_ENV = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_AUTHOR_NAME: "t",
+  GIT_AUTHOR_EMAIL: "t@example.com",
+  GIT_COMMITTER_NAME: "t",
+  GIT_COMMITTER_EMAIL: "t@example.com",
+};
+
+function sh(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, { cwd, env: GIT_ENV, encoding: "utf8" }).trim();
+}
+
+interface Box {
+  readonly roots: GitWorkspaceRoots;
+  readonly origin: (name: string) => string;
+  readonly calls: WorldProcessRequest[];
+  readonly powers: WorldPowers;
+}
+
+/** A process power that runs real git and refuses a cwd outside the granted roots, as contained_cwd does. */
+function box(dir: string): Box {
+  const root = realpathSync(dir);
+  const roots = { repos: join(root, "repos"), workspaces: join(root, "workspaces") };
+  mkdirSync(roots.repos);
+  mkdirSync(roots.workspaces);
+  const calls: WorldProcessRequest[] = [];
+  const origin = (name: string) => {
+    const path = join(root, "origins", name);
+    if (!existsSync(path)) {
+      mkdirSync(path, { recursive: true });
+      sh(path, "init", "-q", "-b", "main");
+      sh(path, "commit", "-q", "--allow-empty", "-m", "first");
+    }
+    return path;
+  };
+  const powers: WorldPowers = {
+    roots: {},
+    read: fakeRead(),
+    network: () => {
+      throw new Error("unexpected network call");
+    },
+    process: (req) => {
+      calls.push(req);
+      const cwd = req.cwd ?? "";
+      const inside = [roots.repos, roots.workspaces].some(
+        (r) => cwd === r || cwd.startsWith(`${r}/`),
+      );
+      if (!inside) throw new Error(`CWD_OUTSIDE_ROOTS ${cwd}`);
+      const startedAt = new Date().toISOString();
+      const out = spawnSync(req.executable, [...(req.args ?? [])], {
+        cwd,
+        env: GIT_ENV,
+        input: req.stdin ?? "",
+        encoding: "utf8",
+      });
+      return {
+        exitCode: out.status ?? 1,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        startedAt,
+        endedAt: new Date().toISOString(),
+      };
+    },
+  };
+  return { roots, origin, calls, powers };
+}
+
+function codeOf(fn: () => unknown): string {
+  try {
+    fn();
+  } catch (err) {
+    if (err instanceof GitWorkspaceError) return err.code;
+    throw err;
+  }
+  throw new Error("expected a GitWorkspaceError");
+}
+
+function only<T>(items: readonly T[]): T {
+  const [item] = items;
+  if (items.length !== 1 || item === undefined)
+    throw new Error(`expected one item, got ${String(items.length)}`);
+  return item;
+}
+
+const allowed = (c: WorldProcessRequest): boolean =>
+  GIT_WORKSPACE_GRANT.some(
+    (g) =>
+      g.executable === c.executable && (g.argsPrefix ?? []).every((arg, i) => c.args?.[i] === arg),
+  );
+
+function head(dir: string, ref = "HEAD"): string {
+  return sh(dir, "rev-parse", ref);
+}
+
+function plantLock(repoGitDir: string, seat: string, at: string): void {
+  const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], {
+    cwd: repoGitDir,
+    env: GIT_ENV,
+    input: JSON.stringify({ seat, at }),
+    encoding: "utf8",
+  }).trim();
+  sh(repoGitDir, "update-ref", GIT_WORKSPACE_LOCK_REF, blob, "");
+}
+
+describe("gitWorkspace", () => {
+  it("gives a seat one worktree per repo, on its branch, at origin/<base>", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const ws = gitWorkspace(b.powers, b.roots);
+      const repos = [
+        { id: "app", url: b.origin("app"), base: "main" },
+        { id: "lib", url: b.origin("lib"), base: "main" },
+      ];
+      const out = ws.prepare({ seat: "s-000001", branch: "seat/s-000001", repos });
+      expect(out.dir).toBe(join(b.roots.workspaces, "s-000001"));
+      expect(out.repos.map((r) => r.id)).toEqual(["app", "lib"]);
+      for (const r of out.repos) {
+        expect(sh(r.dir, "branch", "--show-current")).toBe("seat/s-000001");
+        expect(head(r.dir)).toBe(head(b.origin(r.id)));
+      }
+      expect(sh(join(b.roots.repos, "app.git"), "rev-parse", "--is-bare-repository")).toBe("true");
+      expect(
+        sh(join(b.roots.repos, "app.git"), "for-each-ref", "--format=%(refname)", "refs/heads"),
+      ).toBe("refs/heads/seat/s-000001");
+    });
+  });
+
+  it("keeps a seat's uncommitted work on re-prepare and fetches new upstream commits", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const ws = gitWorkspace(b.powers, b.roots);
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      const first = only(ws.prepare({ seat: "s1", branch: "s1", repos }).repos);
+      writeFileSync(join(first.dir, "draft.md"), "wip");
+      sh(b.origin("app"), "commit", "-q", "--allow-empty", "-m", "second");
+      ws.prepare({ seat: "s1", branch: "s1", repos });
+      expect(existsSync(join(first.dir, "draft.md"))).toBe(true);
+      expect(head(join(b.roots.repos, "app.git"), "refs/remotes/origin/main")).toBe(
+        head(b.origin("app")),
+      );
+    });
+  });
+
+  it("gives another seat its own worktree and branch over the same bare repo", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const ws = gitWorkspace(b.powers, b.roots);
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      const a = only(ws.prepare({ seat: "a", branch: "work/a", repos }).repos);
+      const c = only(ws.prepare({ seat: "b", branch: "work/b", repos }).repos);
+      expect(a.dir).not.toBe(c.dir);
+      expect(sh(c.dir, "branch", "--show-current")).toBe("work/b");
+      expect(
+        sh(join(b.roots.repos, "app.git"), "worktree", "list", "--porcelain").match(/^worktree /gm),
+      ).toHaveLength(3);
+    });
+  });
+
+  it("refuses with WORKSPACE_BUSY while another seat's fresh lock is held, and breaks a stale one", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const ws = gitWorkspace(b.powers, b.roots);
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      ws.prepare({ seat: "a", branch: "a", repos });
+      const bare = join(b.roots.repos, "app.git");
+      sh(b.origin("app"), "commit", "-q", "--allow-empty", "-m", "second");
+
+      plantLock(bare, "other", new Date().toISOString());
+      expect(codeOf(() => ws.prepare({ seat: "a", branch: "a", repos }))).toBe("WORKSPACE_BUSY");
+      expect(head(bare, "refs/remotes/origin/main")).not.toBe(head(b.origin("app")));
+      sh(bare, "update-ref", "-d", GIT_WORKSPACE_LOCK_REF);
+
+      plantLock(bare, "crashed", new Date(Date.now() - 11 * 60 * 1000).toISOString());
+      ws.prepare({ seat: "a", branch: "a", repos });
+      expect(head(bare, "refs/remotes/origin/main")).toBe(head(b.origin("app")));
+      expect(
+        spawnSync("git", ["rev-parse", "--verify", "--quiet", GIT_WORKSPACE_LOCK_REF], {
+          cwd: bare,
+        }).status,
+      ).toBe(1);
+    });
+  });
+
+  it("throws GIT_COMMAND_FAILED on a failing fetch and leaves no lock", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const ws = gitWorkspace(b.powers, b.roots);
+      const repos = [{ id: "app", url: join(dir, "missing"), base: "main" }];
+      expect(codeOf(() => ws.prepare({ seat: "a", branch: "a", repos }))).toBe(
+        "GIT_COMMAND_FAILED",
+      );
+      const bare = join(b.roots.repos, "app.git");
+      expect(
+        spawnSync("git", ["rev-parse", "--verify", "--quiet", GIT_WORKSPACE_LOCK_REF], {
+          cwd: bare,
+        }).status,
+      ).toBe(1);
+    });
+  });
+
+  it("removes the worktrees and keeps the branch; a second remove is a no-op; prepare reattaches", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const ws = gitWorkspace(b.powers, b.roots);
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      const wt = only(ws.prepare({ seat: "a", branch: "a", repos }).repos);
+      writeFileSync(join(wt.dir, "f.txt"), "x");
+      sh(wt.dir, "add", "f.txt");
+      sh(wt.dir, "commit", "-q", "-m", "seat work");
+      const committed = head(wt.dir);
+      ws.remove({ seat: "a", repos: ["app", "never-prepared"] });
+      expect(existsSync(wt.dir)).toBe(false);
+      expect(head(join(b.roots.repos, "app.git"), "refs/heads/a")).toBe(committed);
+      ws.remove({ seat: "a", repos: ["app"] });
+      ws.prepare({ seat: "a", branch: "a", repos });
+      expect(head(wt.dir)).toBe(committed);
+    });
+  });
+
+  it("refuses a bad seat, id, url, branch or base before running git", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const ws = gitWorkspace(b.powers, b.roots);
+      const url = b.origin("app");
+      const prepare = (seat: string, id: string, u: string, branch: string, base: string) => () =>
+        ws.prepare({ seat, branch, repos: [{ id, url: u, base }] });
+      expect(codeOf(prepare("../x", "app", url, "a", "main"))).toBe("INVALID_SEGMENT");
+      expect(codeOf(prepare("a", "a/b", url, "a", "main"))).toBe("INVALID_SEGMENT");
+      expect(codeOf(prepare("a", "..", url, "a", "main"))).toBe("INVALID_SEGMENT");
+      expect(codeOf(prepare("-a", "app", url, "a", "main"))).toBe("INVALID_SEGMENT");
+      expect(codeOf(() => ws.remove({ seat: "a", repos: ["../x"] }))).toBe("INVALID_SEGMENT");
+      expect(b.calls).toHaveLength(0);
+      expect(codeOf(prepare("a", "app", "--upload-pack=touch /tmp/x", "a", "main"))).toBe(
+        "INVALID_REF",
+      );
+      expect(codeOf(prepare("a", "app", url, "-f", "main"))).toBe("INVALID_REF");
+      expect(codeOf(prepare("a", "app", url, "a", "--orphan"))).toBe("INVALID_REF");
+      expect(b.calls).toHaveLength(0);
+      expect(codeOf(prepare("a", "app", url, "a..b", "main"))).toBe("INVALID_REF");
+      expect(codeOf(prepare("a", "app", url, "a", "@{-1}"))).toBe("INVALID_REF");
+      expect(b.calls.every((c) => c.args?.[0] === "check-ref-format")).toBe(true);
+    });
+  });
+
+  it("makes only the git calls GIT_WORKSPACE_GRANT allows", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const ws = gitWorkspace(b.powers, b.roots);
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      ws.prepare({ seat: "a", branch: "a", repos });
+      plantLock(join(b.roots.repos, "app.git"), "crashed", "2000-01-01T00:00:00.000Z");
+      ws.prepare({ seat: "a", branch: "a", repos });
+      ws.remove({ seat: "a", repos: ["app"] });
+      expect(b.calls.length).toBeGreaterThan(0);
+      expect(b.calls.filter((c) => !allowed(c))).toEqual([]);
+    });
+  });
+});

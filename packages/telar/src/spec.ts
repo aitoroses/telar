@@ -58,13 +58,15 @@ export {
   type RunnerState,
   type RunnerWakeInput,
   type RunnerWork,
-  type StandardSchema,
-  type StandardSchemaIssue,
-  type StandardSchemaIssuePath,
-  type StandardSchemaResult,
   type StandardValidation,
   validateStandard,
 } from "./runner.js";
+export type {
+  StandardSchema,
+  StandardSchemaIssue,
+  StandardSchemaIssuePath,
+  StandardSchemaResult,
+} from "./standard-schema.js";
 export { formatIsoUtc, parseIsoUtc, zoneOffset } from "./iso.js";
 export {
   ObserverError,
@@ -82,6 +84,9 @@ export {
 export {
   PowerError,
   hostWorldPowers,
+  type WorldHttpMethod,
+  type WorldNetworkRequest,
+  type WorldNetworkResponse,
   type WorldPowers,
   type WorldProcessRequest,
   type WorldProcessResult,
@@ -120,13 +125,10 @@ export {
   type StdEvaluatorId,
 } from "./evaluator.js";
 export {
-  CaseStoryRow,
-  CasesRow,
   QueryError,
   bindQuery,
   decodeQueryRows,
   defineQuery,
-  type CasePhase,
   type NoQueryArgs,
   type Query,
   type QueryArg,
@@ -271,7 +273,6 @@ export type {
   EngineManagedFieldPolicy,
   FallbackSeatBindingDecl,
   FieldByFieldDecl,
-  FilesGrantDecl,
   GitGrantDecl,
   GranteeGrantsDecl,
   HooksDecl,
@@ -290,6 +291,7 @@ export type {
   ProcessGrantDecl,
   ProtocolDecl,
   RecordMode,
+  RootGrantDecl,
   RoleBindingDecl,
   RoleDecl,
   RosterDecl,

@@ -55,10 +55,11 @@ use crate::protocol::{
     ProtocolName, ProtocolSpec, RoleName, StateName, StepName, ValidatorRegistry, cmp_data_map,
     validate_data_map,
 };
-use crate::seat::{SeatId, SeatLabels, SeatRecord, SeatView, SeatingCase};
+use crate::seat::{Principal, SeatId, SeatLabels, SeatRecord, SeatView, SeatingCase};
 use crate::trail::{
     AnswerShape, BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation,
-    ExtensionPoint, Fact, StepIndex, StoreError, StoredEntry, TrailError, TrailStore,
+    ExtensionPoint, Fact, Seq, SourceEvent, StepIndex, StoreError, StoredEntry, TrailError,
+    TrailStore,
 };
 use crate::world::{CheckEvaluator, NoEvaluators, TimestampMs};
 use core::cmp::Ordering;
@@ -383,6 +384,8 @@ pub enum ReplayError {
     InvalidSeat { seat_id: String, reason: String },
     #[error("work {work_id} of seat {seat_id} is already recorded")]
     DuplicateWork { seat_id: String, work_id: String },
+    #[error("source {instance} already opened a case for key {key}")]
+    DuplicateSourceEvent { instance: String, key: String },
     #[error("unknown role {role}")]
     UnknownRole { role: String },
     #[error("invalid answer on {case_id}: {reason}")]
@@ -607,6 +610,13 @@ pub(super) struct CaseTable {
     pub batch_entered: BTreeSet<CaseId>,
     pub batch_touched: BTreeSet<CaseId>,
     pub batch_checks: BTreeMap<CaseId, Vec<Fact>>,
+    pub sources: BTreeMap<NonEmptyString, SourceRecord>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SourceRecord {
+    pub keys: BTreeSet<NonEmptyString>,
+    pub last: SourceEvent,
 }
 
 impl CaseTable {
@@ -1413,6 +1423,19 @@ pub fn replay_from_store_with(
 ) -> Result<ReplayedWorld, ReplayError> {
     let (reducer, entries) = replay_entries(store, validators, evaluators)?;
     Ok(build_replayed_world(&reducer, entries))
+}
+
+pub fn replay_view_from_store_with(
+    store: &dyn TrailStore,
+    validators: &ValidatorRegistry,
+    evaluators: &mut dyn CheckEvaluator,
+    principal: &Principal,
+) -> Result<(ReplayedWorld, ReadSnapshot), ReplayError> {
+    let (reducer, entries) = replay_entries(store, validators, evaluators)?;
+    let upto = entries.last().and_then(Entry::seq).map_or(0, Seq::as_u64);
+    let scope = ReadScope::new(reducer.table(), reducer.artifacts(), principal);
+    let snapshot = scope.snapshot(reducer.artifacts(), upto);
+    Ok((build_replayed_world(&reducer, entries), snapshot))
 }
 
 pub(super) type ReplayedTrail = (WorldReducer, Vec<Entry>);

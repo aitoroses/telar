@@ -13,7 +13,7 @@ use super::steps::{
 };
 use super::{
     AnswerEvidence, BatchAnswer, BatchAuthorization, BatchMessage, CasePhase, CaseRecord,
-    CaseSnapshot, CaseTable, DeliveryRule, ReplayError, join_display, proto_for,
+    CaseSnapshot, CaseTable, DeliveryRule, ReplayError, SourceRecord, join_display, proto_for,
     require_pinned_case,
 };
 use crate::protocol::{
@@ -24,7 +24,7 @@ use crate::seat::{
     EligibleSeat, SeatId, SeatKey, SeatPhase, SeatRecord, ValidatedSeatKey, ViewKind,
     seat_eligible_for_case,
 };
-use crate::trail::{AnswerShape, BoundResolution, Fact, MessageOrigin, OpenOrigin};
+use crate::trail::{AnswerShape, BoundResolution, Fact, MessageOrigin, OpenOrigin, SourceEvent};
 use crate::world::{SendOrigin, TimestampMs};
 use core::iter::once;
 use std::collections::{BTreeMap, BTreeSet};
@@ -207,6 +207,24 @@ fn verify_and_link_parent(
     Ok(())
 }
 
+fn record_source_event(table: &mut CaseTable, event: &SourceEvent) -> Result<(), ReplayError> {
+    let record = table
+        .sources
+        .entry(event.instance.clone())
+        .or_insert_with(|| SourceRecord {
+            keys: BTreeSet::new(),
+            last: event.clone(),
+        });
+    if !record.keys.insert(event.key.clone()) {
+        return Err(ReplayError::DuplicateSourceEvent {
+            instance: event.instance.as_str().to_owned(),
+            key: event.key.as_str().to_owned(),
+        });
+    }
+    record.last = event.clone();
+    Ok(())
+}
+
 fn verify_open_origin(
     table: &mut CaseTable,
     proto: &ProtocolSpec,
@@ -223,6 +241,9 @@ fn verify_open_origin(
     else {
         return Ok(());
     };
+    if let OpenOrigin::Source(event) = origin {
+        record_source_event(table, event)?;
+    }
     match origin {
         OpenOrigin::External | OpenOrigin::Source(_) => {
             let mut caller_data = data.clone();

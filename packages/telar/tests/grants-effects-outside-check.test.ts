@@ -606,6 +606,8 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
       let specExport: SpecExport = "grantedSpec";
       const initialCases: unknown[] = [];
       selectHostConfig(consumerDir, specExport);
+      const updated = await runTelar(bin, ["update"], consumerDir, env);
+      expect(updated.status, updated.stderr).toBe(0);
       const checked = await runTelar(bin, ["check"], consumerDir, env);
       expect(checked.status, checked.stderr).toBe(0);
       const initHost = await runTelar(bin, ["host", "--once"], consumerDir, env);

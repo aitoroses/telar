@@ -42,7 +42,7 @@ export interface InstallationConfigBase<
   readonly sources?: SourcesConfig<Sources> | undefined;
 }
 
-/** Runs a declared query on the scenario's trail, as `telar show` runs it, and expects its decoded rows. */
+/** Runs a declared query on the scenario's trail, as `telar query` runs it, and expects its decoded rows. */
 export interface TrailProof<Row = unknown, A extends QueryArgs = QueryArgs> {
   readonly query: Query<Row, A>;
   readonly args?: QueryArgInput<A>;
@@ -252,10 +252,7 @@ function resolveQuery(queries: ReadonlyMap<string, Query>, args: unknown): Query
       ok: false,
       code: "UNKNOWN_QUERY",
       message: `the installation declares no query ${JSON.stringify(name)}`,
-      fix:
-        known.length > 0
-          ? `Run one of: ${known.join(", ")}.`
-          : "Declare it in defineInstallation({ queries }).",
+      fix: `${known.length > 0 ? `Run one of: ${known.join(", ")}. ` : ""}Declare a query in defineInstallation({ queries }); telar/std ships cases and caseStory.`,
     };
   }
   const usage = `Run ${queryUsage(query)}.`;

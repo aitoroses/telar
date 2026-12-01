@@ -29,6 +29,10 @@ const flagParams: StandardSchema<FlagParams> = {
 function world(stdout: string): WorldPowers {
   return {
     read: fakeRead(),
+    network: () => {
+      throw new Error("unexpected network call");
+    },
+    roots: {},
     process: () => ({
       exitCode: 0,
       stdout,

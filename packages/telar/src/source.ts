@@ -1,11 +1,7 @@
 import { formatIsoUtc, parseIsoUtc } from "./iso.js";
 import type { WorldPowers } from "./powers.js";
-import {
-  validateStandard,
-  type RunnerOptionIssue,
-  type RunnerOptionValidation,
-  type StandardSchema,
-} from "./runner.js";
+import { validateStandard, type RunnerOptionIssue, type RunnerOptionValidation } from "./runner.js";
+import type { StandardSchema } from "./standard-schema.js";
 
 export type SourceId = `${string}/source/${string}/${number}`;
 

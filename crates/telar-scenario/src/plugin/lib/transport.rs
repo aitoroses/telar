@@ -15,6 +15,9 @@ pub trait PluginTransport: Send + UnwindSafe + RefUnwindSafe {
         deadline: CallDeadline,
     ) -> Result<StdioFrame, PluginError>;
     fn shutdown(self: Box<Self>) -> Result<(), PluginError>;
+    fn refused_by(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 pub trait TransportFactory: Send + Sync + UnwindSafe + RefUnwindSafe {

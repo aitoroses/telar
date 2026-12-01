@@ -1,0 +1,273 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+import { checkObserver } from "../src/contract.js";
+import {
+  ObserverError,
+  defineObserver,
+  fakeRead,
+  type AnyObserver,
+  type WorldNetworkRequest,
+  type WorldPowers,
+} from "../src/spec.js";
+import { githubChecksObserver, httpStatusObserver } from "../src/std.js";
+
+interface Stub {
+  readonly path: string;
+  readonly status: number;
+  readonly body: unknown;
+}
+
+interface FixtureCase {
+  readonly check: string;
+  readonly args: Readonly<Record<string, unknown>>;
+  readonly network: readonly Stub[];
+  readonly ok: boolean | null;
+  readonly evidence?: unknown;
+}
+
+interface FixtureSuite {
+  readonly observer: string;
+  readonly params: Readonly<Record<string, unknown>>;
+  readonly cases: readonly FixtureCase[];
+}
+
+function resolveCheckRefs(raw: unknown, args: Readonly<Record<string, unknown>>): unknown {
+  if (Array.isArray(raw)) return raw.map((item) => resolveCheckRefs(item, args));
+  if (typeof raw === "object" && raw !== null) {
+    const entries = Object.entries(raw);
+    if (entries.length === 1 && entries[0]?.[0] === "$check" && typeof entries[0][1] === "string") {
+      return args[entries[0][1]];
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of entries) out[k] = resolveCheckRefs(v, args);
+    return out;
+  }
+  return raw;
+}
+
+function netWorld(stubs: readonly Stub[], seen: WorldNetworkRequest[] = []): WorldPowers {
+  return {
+    roots: {},
+    read: fakeRead(),
+    process: () => {
+      throw new Error("unexpected process call");
+    },
+    network: (req) => {
+      seen.push(req);
+      const path = new URL(req.url).pathname;
+      const hit = stubs.find((s) => s.path === path);
+      if (hit === undefined) throw new Error(`no stub for ${path}`);
+      return {
+        status: hit.status,
+        headers: { "content-type": "application/json" },
+        body: typeof hit.body === "string" ? hit.body : JSON.stringify(hit.body),
+        startedAt: "2026-11-30T10:00:00Z",
+        endedAt: "2026-11-30T10:00:01Z",
+      };
+    },
+  };
+}
+
+function loadFixtures(): readonly FixtureSuite[] {
+  const raw: unknown = JSON.parse(
+    readFileSync(
+      resolve(import.meta.dirname, "../../../docs/design/observers/std-http.json"),
+      "utf8",
+    ),
+  );
+  if (!Array.isArray(raw)) throw new Error("std-http.json must be an array");
+  return raw as readonly FixtureSuite[];
+}
+
+const fixtures = loadFixtures();
+
+describe("std HTTP observers (github-checks and http-status)", () => {
+  it("passes checkObserver and exact evidence parity for every case in std-http.json", () => {
+    const byId = new Map<string, AnyObserver>([
+      [githubChecksObserver.id, githubChecksObserver],
+      [httpStatusObserver.id, httpStatusObserver],
+    ]);
+    expect(fixtures.length).toBe(2);
+    for (const suite of fixtures) {
+      const obs = byId.get(suite.observer);
+      if (obs === undefined) expect.unreachable(`unknown fixture observer ${suite.observer}`);
+      for (const c of suite.cases) {
+        const params = resolveCheckRefs(suite.params, c.args);
+        const powers = netWorld(c.network);
+        expect(
+          checkObserver(obs, {
+            params,
+            cases: [{ check: c.check, args: c.args, powers, ok: c.ok }],
+          }),
+        ).toEqual([]);
+        const observed = obs.dispatch({ check: c.check, args: c.args, params }, powers);
+        expect(observed.ok).toBe(c.ok);
+        expect(observed.evidence).toEqual(c.evidence);
+      }
+    }
+  });
+
+  it("refuses invalid params at their paths for both observers", () => {
+    expect(
+      checkObserver(httpStatusObserver, {
+        params: { url: "https://web.example.com/health", expectStatus: 200 },
+        invalidParams: [
+          { params: { url: "ftp://x", expectStatus: 200 }, path: ["url"] },
+          { params: { url: "https://web.example.com", expectStatus: 99 }, path: ["expectStatus"] },
+          {
+            params: { byProject: { web: { url: "https://x", expectStatus: "200" } } },
+            path: ["byProject", "web", "expectStatus"],
+          },
+        ],
+        cases: [
+          {
+            check: "health",
+            args: {},
+            powers: netWorld([{ path: "/health", status: 200, body: "ok" }]),
+            ok: true,
+          },
+        ],
+      }),
+    ).toEqual([]);
+
+    expect(
+      checkObserver(githubChecksObserver, {
+        params: { owner: "acme", name: "api", required: ["build"], head: "abc1234" },
+        invalidParams: [
+          { params: { owner: "", name: "api", required: ["build"] }, path: ["owner"] },
+          { params: { owner: "acme", name: "api", required: [] }, path: ["required"] },
+          {
+            params: { owner: "acme", name: "api", required: ["build"], apiScheme: "ftp" },
+            path: ["apiScheme"],
+          },
+        ],
+        cases: [
+          {
+            check: "ci.green",
+            args: {},
+            powers: netWorld([
+              {
+                path: "/repos/acme/api/commits/abc1234/check-runs",
+                status: 200,
+                body: {
+                  check_runs: [
+                    { id: 1, name: "build", status: "completed", conclusion: "success" },
+                  ],
+                },
+              },
+              {
+                path: "/repos/acme/api/commits/abc1234/status",
+                status: 200,
+                body: { statuses: [] },
+              },
+            ]),
+            ok: true,
+          },
+        ],
+      }),
+    ).toEqual([]);
+  });
+
+  it("forwards bearerSecret, merges commit statuses, and throws coded ObserverErrors", () => {
+    const seen: WorldNetworkRequest[] = [];
+    const ghWorld = netWorld(
+      [
+        {
+          path: "/repos/acme/api/commits/deadbeef/check-runs",
+          status: 200,
+          body: { check_runs: [] },
+        },
+        {
+          path: "/repos/acme/api/commits/deadbeef/status",
+          status: 200,
+          body: {
+            statuses: [
+              { id: 9, context: "lint", state: "success", target_url: "https://ci.example/9" },
+            ],
+          },
+        },
+      ],
+      seen,
+    );
+    const ghAns = githubChecksObserver.observe(
+      {
+        check: "ci.green",
+        args: { head: "deadbeef" },
+        params: { owner: "acme", name: "api", required: ["lint"], secretRef: "gh_token" },
+      },
+      ghWorld,
+    );
+    expect(ghAns).toEqual({
+      ok: true,
+      evidence: { refs: [{ kind: "check-run", id: "9", url: "https://ci.example/9" }] },
+    });
+    expect(seen[0]?.bearerSecret).toBe("gh_token");
+
+    const httpSeen: WorldNetworkRequest[] = [];
+    const httpAns = httpStatusObserver.observe(
+      {
+        check: "prod.ok",
+        args: { head: "abc" },
+        params: {
+          url: "https://web.example.com/health",
+          expectStatus: 200,
+          versionField: "meta.sha",
+          secretRef: "probe_key",
+        },
+      },
+      netWorld([{ path: "/health", status: 200, body: { meta: { sha: "abc" } } }], httpSeen),
+    );
+    expect(httpAns.ok).toBe(true);
+    expect(httpSeen[0]?.bearerSecret).toBe("probe_key");
+
+    expect(() =>
+      githubChecksObserver.observe(
+        {
+          check: "ci.green",
+          args: { head: "abc1234" },
+          params: { owner: "acme", name: "api", required: ["build"] },
+        },
+        netWorld([
+          { path: "/repos/acme/api/commits/abc1234/check-runs", status: 500, body: "err" },
+        ]),
+      ),
+    ).toThrowError(ObserverError);
+
+    expect(() =>
+      httpStatusObserver.observe(
+        {
+          check: "prod.ok",
+          args: { head: "abc" },
+          params: { url: "https://web.example.com/health", expectStatus: 200, versionField: "v" },
+        },
+        netWorld([{ path: "/health", status: 200, body: "not-json" }]),
+      ),
+    ).toThrowError(ObserverError);
+
+    const swallowsGrant = defineObserver({
+      id: "acme/observe/swallow/1",
+      params: { "~standard": { version: 1, vendor: "acme", validate: (v) => ({ value: v }) } },
+      observe: (_input, powers) => {
+        try {
+          powers.network({ url: "https://example.test/x" });
+          return { ok: true };
+        } catch {
+          return { ok: false };
+        }
+      },
+    });
+    const grantRules = checkObserver(swallowsGrant, {
+      params: {},
+      cases: [
+        {
+          check: "c",
+          args: {},
+          powers: netWorld([{ path: "/x", status: 200, body: "" }]),
+          ok: true,
+        },
+      ],
+    }).map((v) => v.rule);
+    expect(grantRules).toContain("grant");
+  });
+});

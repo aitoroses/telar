@@ -18,7 +18,11 @@ function world(
   const calls: WorldProcessRequest[] = [];
   return {
     calls,
+    roots: {},
     read: fakeRead(),
+    network: () => {
+      throw new Error("unexpected network call");
+    },
     process: (req) => {
       calls.push(req);
       const out = reply(req);

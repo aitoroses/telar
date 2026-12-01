@@ -31,9 +31,9 @@ List it in your installation:
 
 ```ts
 import { defineInstallation } from "telar/spec";
-import { schedule } from "telar/std";
+import { cases, schedule } from "telar/std";
 
-export const acme = defineInstallation({ name: "acme", sources: [schedule], spec: … });
+export const acme = defineInstallation({ name: "acme", sources: [schedule], queries: [cases], spec: … });
 ```
 
 Configure an instance in `telar.config.ts`. `sources` is typed from the installation (`SourcesFor<typeof acme>`), so a wrong id, a wrong option or a clashing `opens.data` key fails in the editor:
@@ -56,7 +56,7 @@ The protocol `health-round` must accept `slot` and `area` in its data. Then:
 ```sh
 telar check          # admits the instance, or refuses it with a code, a path and a fix
 telar host --once    # opens the latest due round, once
-telar show cases
+telar query cases
 ```
 
 ## 3. Write your own
@@ -101,3 +101,5 @@ expect(
 ```
 
 An empty list means the id is well formed, bad options are refused at their path, every event decodes with an `at` no later than `now`, no key repeats, a poll is a function of its input, and the walk fires the events you expect.
+
+To prove what the host does with the events (which cases open, and that a second poll opens nothing), poll the source from a scenario step: see [Sources: in a scenario](../reference/sources.md#in-a-scenario).

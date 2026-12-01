@@ -11,7 +11,7 @@ pub struct ProcessGrantDecl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FilesGrantDecl {
+pub struct RootGrantDecl {
     pub root: String,
 }
 
@@ -21,6 +21,7 @@ pub struct NetworkGrantDecl {
     pub authority: String,
     pub methods: Vec<String>,
     pub path_prefixes: Vec<String>,
+    pub secrets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -35,7 +36,7 @@ pub struct ReadGrant;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GranteeGrants {
     pub process: Vec<ProcessGrantDecl>,
-    pub files: Vec<FilesGrantDecl>,
+    pub roots: Vec<RootGrantDecl>,
     pub network: Vec<NetworkGrantDecl>,
     pub clock: bool,
     pub read: Option<ReadGrant>,
@@ -54,7 +55,7 @@ pub(super) struct RawProcessGrant {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct RawFilesGrant {
+pub(super) struct RawRootGrant {
     root: String,
 }
 
@@ -68,6 +69,8 @@ pub(super) struct RawNetworkGrant {
     methods: Option<Vec<String>>,
     #[serde(default)]
     path_prefixes: Option<Vec<String>>,
+    #[serde(default)]
+    secrets: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -85,7 +88,7 @@ pub(super) struct RawGranteeGrants {
     #[serde(default)]
     process: Vec<RawProcessGrant>,
     #[serde(default)]
-    files: Vec<RawFilesGrant>,
+    roots: Vec<RawRootGrant>,
     #[serde(default)]
     network: Vec<RawNetworkGrant>,
     #[serde(default)]
@@ -123,12 +126,12 @@ fn convert_grantee(
     problems: &mut Vec<SpecProblem>,
 ) -> GranteeGrants {
     let process = convert_process_grants(base, raw.process, problems);
-    let files = convert_files_grants(base, raw.files, problems);
+    let roots = convert_root_grants(base, raw.roots, problems);
     let network = convert_network_grants(base, raw.network, problems);
     let git = raw.git.map(|g| convert_git_grant(base, g, problems));
     GranteeGrants {
         process,
-        files,
+        roots,
         network,
         clock: raw.clock,
         read: raw.read.unwrap_or_default().then_some(ReadGrant),
@@ -170,21 +173,26 @@ fn convert_process_grants(
     out
 }
 
-fn convert_files_grants(
+fn convert_root_grants(
     base: &str,
-    raw: Vec<RawFilesGrant>,
+    raw: Vec<RawRootGrant>,
     problems: &mut Vec<SpecProblem>,
-) -> Vec<FilesGrantDecl> {
+) -> Vec<RootGrantDecl> {
     let mut out = Vec::with_capacity(raw.len());
     for (idx, item) in raw.into_iter().enumerate() {
-        let path = format!("{base}.files[{idx}].root");
-        if !CaseId::is_valid_non_empty(&item.root) || has_parent_segment(&item.root) {
+        let path = format!("{base}.roots[{idx}].root");
+        if !CaseId::is_valid_non_empty(&item.root)
+            || has_parent_segment(&item.root)
+            || item.root.starts_with('/')
+            || item.root == "config"
+            || item.root == "artifacts"
+        {
             problems.push(schema_err(
                 &path,
-                "files grant root must be non-empty trimmed text without '..' segments",
+                "a granted root must be a relative path under the installation's state directory, without '..' segments, and not the reserved names 'config' or 'artifacts'",
             ));
         }
-        out.push(FilesGrantDecl { root: item.root });
+        out.push(RootGrantDecl { root: item.root });
     }
     out
 }
@@ -216,11 +224,13 @@ fn convert_network_grants(
             .path_prefixes
             .unwrap_or_else(|| vec![String::from("/")]);
         validate_prefixes(&path, &prefixes, problems);
+        validate_secrets(&path, &item.secrets, problems);
         out.push(NetworkGrantDecl {
             scheme,
             authority: item.authority.to_ascii_lowercase(),
             methods,
             path_prefixes: prefixes,
+            secrets: item.secrets,
         });
     }
     out
@@ -260,6 +270,17 @@ fn validate_prefixes(path: &str, prefixes: &[String], problems: &mut Vec<SpecPro
             problems.push(schema_err(
                 &format!("{path}.pathPrefixes[{i}]"),
                 format!("invalid path prefix {p:?}"),
+            ));
+        }
+    }
+}
+
+fn validate_secrets(path: &str, secrets: &[String], problems: &mut Vec<SpecProblem>) {
+    for (i, s) in secrets.iter().enumerate() {
+        if s.is_empty() || s.trim() != s || s.bytes().any(|b| b.is_ascii_control()) {
+            problems.push(schema_err(
+                &format!("{path}.secrets[{i}]"),
+                format!("invalid secret name {s:?}"),
             ));
         }
     }
