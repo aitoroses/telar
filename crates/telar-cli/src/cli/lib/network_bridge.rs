@@ -2,7 +2,7 @@ use super::config::HostConfig;
 use super::refusal::cli_refusal;
 use super::runner_impl::now_utc_ms;
 use super::secrets::{
-    github_auth_missing, github_token, invalid_secret_ref, is_github_api_origin, resolve_env_secret,
+    gets_github_token, github_auth_missing, github_token, invalid_secret_ref, resolve_env_secret,
 };
 use core::time::Duration;
 use serde::Deserialize;
@@ -15,13 +15,12 @@ use telar_core::world::{AllowedOrigin, GrantIssuer, HttpMethod, NetworkScheme, P
 use telar_js::JsNetworkBridge;
 use telar_powers::network::{DEFAULT_NETWORK_TIMEOUT, HttpRequest, NetworkError, NetworkPower};
 use telar_scenario::loader::NetworkStub;
-use telar_std::host::{GrantedBridge, format_utc_iso};
+use telar_std::host::{GrantedBridge, PieceId, format_utc_iso};
 
 const MAX_TIMEOUT_MS: u64 = 15_000;
-const STD_GRANTEE: &str = "telar.std";
 pub(super) const STUB_ISO_UTC: &str = "1970-01-01T00:00:00.000Z";
 type HeaderList = Vec<(String, String)>;
-type GrantedNetwork = (String, AllowedOrigin, NetworkPower);
+type GrantedNetwork = (PieceId, AllowedOrigin, NetworkPower);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GithubAuthState {
@@ -67,15 +66,15 @@ struct ParsedTarget {
 
 pub(super) struct GrantedJsNetworkBridge {
     roster: RosterSpec,
-    grantee: Mutex<Option<String>>,
+    piece: Mutex<Option<PieceId>>,
     backend: NetworkBackend,
     last_refusal: Mutex<Option<Refusal>>,
 }
 
 impl GrantedBridge for GrantedJsNetworkBridge {
-    fn call_as(&self, grantee: Option<String>) {
-        if let Ok(mut guard) = self.grantee.lock() {
-            *guard = grantee;
+    fn call_as(&self, piece: Option<PieceId>) {
+        if let Ok(mut guard) = self.piece.lock() {
+            *guard = piece;
         }
     }
 
@@ -88,7 +87,7 @@ impl GrantedJsNetworkBridge {
     pub(super) fn new(config: &HostConfig) -> Self {
         Self {
             roster: config.spec.roster().clone(),
-            grantee: Mutex::new(None),
+            piece: Mutex::new(None),
             backend: NetworkBackend::Live,
             last_refusal: Mutex::new(None),
         }
@@ -97,7 +96,7 @@ impl GrantedJsNetworkBridge {
     pub(super) const fn new_stub(roster: RosterSpec, stubs: Vec<NetworkStub>) -> Self {
         Self {
             roster,
-            grantee: Mutex::new(None),
+            piece: Mutex::new(None),
             backend: NetworkBackend::Stub(stubs),
             last_refusal: Mutex::new(None),
         }
@@ -120,26 +119,27 @@ impl GrantedJsNetworkBridge {
             vec![prefix.to_owned()],
         )
         .map_err(|e| invalid_req(&e.to_string()))?;
-        let Some(grantee) = self.grantee.lock().ok().and_then(|g| g.clone()) else {
+        let Some(piece) = self.piece.lock().ok().and_then(|g| g.clone()) else {
             return Err(cli_refusal(
                 "GRANT_REFUSED",
                 "a network call outside a piece operation is not granted",
                 "Call powers.network only from a piece's operation.",
             ));
         };
-        let grant = GrantIssuer::from_roster(&self.roster, &grantee)
+        let grantee = piece.grantee();
+        let grant = GrantIssuer::from_roster(&self.roster, grantee)
             .issue(PowerKind::Network {
                 allowed_origins: vec![origin.clone()],
             })
-            .map_err(|_err| grant_refused(&grantee, target, prefix))?;
+            .map_err(|_err| grant_refused(grantee, target, prefix))?;
         let power = NetworkPower::from_grant(grant)
-            .map_err(|_err| grant_refused(&grantee, target, prefix))?;
-        Ok((grantee, origin, power))
+            .map_err(|_err| grant_refused(grantee, target, prefix))?;
+        Ok((piece, origin, power))
     }
 
     fn resolve_auth(
         &self,
-        grantee: &str,
+        piece: &PieceId,
         origin: &AllowedOrigin,
         target: &ParsedTarget,
         req: &JsNetworkReq,
@@ -148,7 +148,7 @@ impl GrantedJsNetworkBridge {
             &self.roster,
             &self.backend,
             AuthContext {
-                grantee,
+                piece,
                 origin,
                 target,
                 req,
@@ -165,8 +165,8 @@ impl GrantedJsNetworkBridge {
             .split_once('?')
             .map_or(target.path.as_str(), |(p, _)| p)
             .to_owned();
-        let (grantee, origin, power) = self.issue_power(&target, &prefix)?;
-        let auth = self.resolve_auth(&grantee, &origin, &target, req)?;
+        let (piece, origin, power) = self.issue_power(&target, &prefix)?;
+        let auth = self.resolve_auth(&piece, &origin, &target, req)?;
         if let NetworkBackend::Stub(stubs) = &self.backend {
             return execute_stub(stubs, &target);
         }
@@ -187,7 +187,9 @@ impl GrantedJsNetworkBridge {
             return Err(net_err("failed to read clock"));
         };
         let resp = result.map_err(|err| match err {
-            NetworkError::OriginNotGranted { .. } => grant_refused(&grantee, &target, &prefix),
+            NetworkError::OriginNotGranted { .. } => {
+                grant_refused(piece.grantee(), &target, &prefix)
+            }
             NetworkError::InvalidRequest { message } => invalid_req(&message),
             NetworkError::Connect { .. }
             | NetworkError::Io { .. }
@@ -210,7 +212,7 @@ impl GrantedJsNetworkBridge {
 
 #[derive(Clone, Copy)]
 struct AuthContext<'a> {
-    grantee: &'a str,
+    piece: &'a PieceId,
     origin: &'a AllowedOrigin,
     target: &'a ParsedTarget,
     req: &'a JsNetworkReq,
@@ -233,8 +235,7 @@ fn resolve_auth_with(
         return resolve_explicit_secret(roster, backend, ctx, headers, resolve_env);
     }
     let auto_github = matches!(backend, NetworkBackend::Live)
-        && ctx.grantee == STD_GRANTEE
-        && is_github_api_origin(ctx.target.scheme, &ctx.target.authority)
+        && gets_github_token(ctx.piece, ctx.target.scheme, &ctx.target.authority)
         && !has_auth_header(ctx.req);
     if !auto_github {
         return Ok(ResolvedAuth {
@@ -265,14 +266,14 @@ fn resolve_explicit_secret(
             github_auth: GithubAuthState::NotApplicable,
         });
     };
-    if !GrantIssuer::allows_network_secret(roster, ctx.grantee, secret_ref, ctx.origin) {
+    if !GrantIssuer::allows_network_secret(roster, ctx.piece.grantee(), secret_ref, ctx.origin) {
         let prefix = ctx
             .origin
             .path_prefixes()
             .first()
             .map_or("/", String::as_str);
         return Err(secret_not_granted(
-            ctx.grantee,
+            ctx.piece.grantee(),
             secret_ref,
             ctx.target,
             prefix,
@@ -493,7 +494,7 @@ fn net_err(detail: &str) -> Refusal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{
         AuthContext, GithubAuthState, JsNetworkReq, NetworkBackend, ParsedTarget, ResolvedAuth,
         check_github_auth_status, resolve_auth_with,
@@ -503,8 +504,9 @@ mod tests {
     use telar_core::case::Refusal;
     use telar_core::protocol::{RosterSpec, StoredInstallationSpec};
     use telar_core::world::{AllowedOrigin, HttpMethod, NetworkScheme};
+    use telar_std::host::PieceId;
 
-    fn roster_from_grants(grants_json: &str) -> RosterSpec {
+    pub(in super::super) fn roster_from_grants(grants_json: &str) -> RosterSpec {
         let raw = format!(
             r#"{{
               "format":"telar.spec/1","name":"demo","governedBy":"ops",
@@ -555,7 +557,7 @@ mod tests {
 
     fn call_auth(
         roster: &RosterSpec,
-        grantee: &str,
+        piece: &str,
         req: &JsNetworkReq,
         target: &(ParsedTarget, AllowedOrigin),
         gh: Option<&str>,
@@ -564,7 +566,7 @@ mod tests {
             roster,
             &NetworkBackend::Live,
             AuthContext {
-                grantee,
+                piece: &PieceId::parse(piece).unwrap(),
                 origin: &target.1,
                 target: &target.0,
                 req,
@@ -575,10 +577,11 @@ mod tests {
     }
 
     #[test]
-    fn github_bearer_goes_only_to_https_api_github_com_for_std() {
+    fn github_bearer_goes_only_to_the_github_checks_observer_on_https_api_github_com() {
         let roster = roster_from_grants(
-            r#"{"telar.std":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET"],"pathPrefixes":["/repos/org/r/commits/"]},{"scheme":"http","authority":"127.0.0.1:8080","methods":["GET"],"pathPrefixes":["/repos/"]}]},"acme":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET"],"pathPrefixes":["/repos/"]}]}}"#,
+            r#"{"telar.std":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET"],"pathPrefixes":["/repos/"]},{"scheme":"http","authority":"127.0.0.1:8080","methods":["GET"],"pathPrefixes":["/repos/"]}]},"acme":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET"],"pathPrefixes":["/repos/"]}]}}"#,
         );
+        let checks = "telar.std/observe/github-checks/1";
         let path = "/repos/org/r/commits/abc/check-runs";
         let gh = target_for(
             NetworkScheme::Https,
@@ -587,7 +590,7 @@ mod tests {
             path,
         );
         let req = req_for(&format!("https://api.github.com{path}"), None);
-        let authed = call_auth(&roster, "telar.std", &req, &gh, Some("gh_fake_tok")).unwrap();
+        let authed = call_auth(&roster, checks, &req, &gh, Some("gh_fake_tok")).unwrap();
         assert_eq!(authed.github_auth, GithubAuthState::Authenticated);
         assert_eq!(
             authed.headers,
@@ -596,26 +599,24 @@ mod tests {
                 String::from("Bearer gh_fake_tok")
             )]
         );
-        let anon = call_auth(&roster, "telar.std", &req, &gh, None).unwrap();
+        let anon = call_auth(&roster, checks, &req, &gh, None).unwrap();
         assert_eq!(anon.github_auth, GithubAuthState::Anonymous);
         assert_eq!(anon.headers, Vec::<(String, String)>::new());
 
         let local_t = target_for(NetworkScheme::Http, "127.0.0.1:8080", HttpMethod::Get, path);
         let local_req = req_for(&format!("http://127.0.0.1:8080{path}"), None);
-        let local = call_auth(
-            &roster,
-            "telar.std",
-            &local_req,
-            &local_t,
-            Some("gh_fake_tok"),
-        )
-        .unwrap();
+        let local = call_auth(&roster, checks, &local_req, &local_t, Some("gh_fake_tok")).unwrap();
         assert_eq!(local.github_auth, GithubAuthState::NotApplicable);
         assert_eq!(local.headers, Vec::<(String, String)>::new());
 
-        let other = call_auth(&roster, "acme", &req, &gh, Some("gh_fake_tok")).unwrap();
-        assert_eq!(other.github_auth, GithubAuthState::NotApplicable);
-        assert_eq!(other.headers, Vec::<(String, String)>::new());
+        for other in [
+            "telar.std/observe/http-status/1",
+            "acme/observe/github-checks/1",
+        ] {
+            let got = call_auth(&roster, other, &req, &gh, Some("gh_fake_tok")).unwrap();
+            assert_eq!(got.github_auth, GithubAuthState::NotApplicable, "{other}");
+            assert_eq!(got.headers, Vec::<(String, String)>::new(), "{other}");
+        }
     }
 
     #[test]
@@ -649,7 +650,7 @@ mod tests {
             HttpMethod::Get,
             "/read/item",
         );
-        let ok = call_auth(&roster, "acme", &req, &get_read, None).unwrap();
+        let ok = call_auth(&roster, "acme/observe/read/1", &req, &get_read, None).unwrap();
         assert_eq!(
             ok.headers,
             vec![(
@@ -665,7 +666,7 @@ mod tests {
             "/read/item",
         );
         assert_eq!(
-            call_auth(&roster, "acme", &req, &put_read, None)
+            call_auth(&roster, "acme/observe/read/1", &req, &put_read, None)
                 .unwrap_err()
                 .code(),
             "SECRET_NOT_GRANTED"
@@ -678,7 +679,7 @@ mod tests {
             "/other/item",
         );
         assert_eq!(
-            call_auth(&roster, "acme", &req, &get_other, None)
+            call_auth(&roster, "acme/observe/read/1", &req, &get_other, None)
                 .unwrap_err()
                 .code(),
             "SECRET_NOT_GRANTED"

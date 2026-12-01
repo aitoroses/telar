@@ -1,4 +1,4 @@
-use super::granted::GrantedBridge;
+use super::granted::{GrantedBridge, PieceId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -144,9 +144,9 @@ impl<E: ProcessExecutor> GrantedProcess<E> {
 }
 
 impl<E: ProcessExecutor> GrantedBridge for GrantedProcess<E> {
-    fn call_as(&self, grantee: Option<String>) {
+    fn call_as(&self, piece: Option<PieceId>) {
         if let Ok(mut guard) = self.grantee.lock() {
-            *guard = grantee;
+            *guard = piece.map(|p| p.grantee().to_owned());
         }
     }
 
@@ -254,11 +254,4 @@ fn lexical(mut out: PathBuf, path: &Path) -> Option<PathBuf> {
         }
     }
     Some(out)
-}
-
-pub(super) fn piece_namespace(point: &str, args: &Value) -> Option<String> {
-    let (seam, _) = point.split_once(':')?;
-    let id = args.get(seam)?.as_str()?;
-    let (namespace, _) = id.split_once('/')?;
-    Some(namespace.to_owned())
 }

@@ -10,7 +10,7 @@ use telar_core::case::{Refusal, SeatDoc, SeatFilter};
 use telar_core::protocol::{CaseId, RoleName, RosterSpec};
 use telar_core::seat::Principal;
 use telar_js::JsReadBridge;
-use telar_std::host::GrantedBridge;
+use telar_std::host::{GrantedBridge, PieceId};
 use telar_store::sqlite::SelectError;
 
 #[derive(Deserialize)]
@@ -50,9 +50,9 @@ pub(super) struct GrantedReadBridge {
 }
 
 impl GrantedBridge for GrantedReadBridge {
-    fn call_as(&self, grantee: Option<String>) {
+    fn call_as(&self, piece: Option<PieceId>) {
         if let Ok(mut guard) = self.grantee.lock() {
-            *guard = grantee;
+            *guard = piece.map(|p| p.grantee().to_owned());
         }
     }
 

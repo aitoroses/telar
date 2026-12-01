@@ -6,6 +6,8 @@ use telar_core::case::Refusal;
 use telar_core::protocol::parse_env_secret_ref;
 use telar_core::world::{AllowedCommand, GrantIssuer, NetworkScheme, PowerKind};
 use telar_powers::process::{CommandRequest, ProcessPower};
+use telar_std::action::GITHUB_PIECES;
+use telar_std::host::PieceId;
 
 const GH_TOKEN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -27,8 +29,10 @@ impl GithubTokenCache {
 
 static GITHUB_TOKEN_CACHE: GithubTokenCache = GithubTokenCache::new();
 
-pub(super) fn is_github_api_origin(scheme: NetworkScheme, authority: &str) -> bool {
-    scheme == NetworkScheme::Https && authority.eq_ignore_ascii_case("api.github.com")
+pub(super) fn gets_github_token(piece: &PieceId, scheme: NetworkScheme, authority: &str) -> bool {
+    GITHUB_PIECES.contains(&piece.as_str())
+        && scheme == NetworkScheme::Https
+        && authority.eq_ignore_ascii_case("api.github.com")
 }
 
 pub(super) fn github_token() -> Option<String> {
@@ -139,7 +143,7 @@ fn has_header_unsafe_chars(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        GithubTokenCache, gh_auth_token, github_auth_missing, is_github_api_origin,
+        GithubTokenCache, gets_github_token, gh_auth_token, github_auth_missing,
         resolve_env_secret_with, resolve_github_token_with,
     };
     use std::fs;
@@ -148,6 +152,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use telar_core::world::NetworkScheme;
     use telar_scratch::scratch;
+    use telar_std::host::PieceId;
 
     fn write_exec(path: &Path, body: &str) {
         fs::write(path, body).unwrap();
@@ -221,16 +226,27 @@ mod tests {
     }
 
     #[test]
-    fn github_api_origin_matches_only_https_api_github_com() {
-        assert!(is_github_api_origin(NetworkScheme::Https, "api.github.com"));
-        assert!(is_github_api_origin(NetworkScheme::Https, "API.GITHUB.COM"));
-        assert!(!is_github_api_origin(NetworkScheme::Http, "api.github.com"));
-        assert!(!is_github_api_origin(
+    fn github_token_goes_only_to_github_pieces_on_https_api_github_com() {
+        let checks = PieceId::parse("telar.std/observe/github-checks/1").unwrap();
+        let gets = |piece: &PieceId, scheme, authority| gets_github_token(piece, scheme, authority);
+        assert!(gets(&checks, NetworkScheme::Https, "api.github.com"));
+        assert!(gets(&checks, NetworkScheme::Https, "API.GITHUB.COM"));
+        assert!(!gets(&checks, NetworkScheme::Http, "api.github.com"));
+        assert!(!gets(
+            &checks,
             NetworkScheme::Https,
             "api.github.com.evil.test"
         ));
-        assert!(!is_github_api_origin(NetworkScheme::Https, "github.com"));
-        assert!(!is_github_api_origin(NetworkScheme::Http, "127.0.0.1:8080"));
+        assert!(!gets(&checks, NetworkScheme::Https, "github.com"));
+        assert!(!gets(&checks, NetworkScheme::Http, "127.0.0.1:8080"));
+        for other in [
+            "telar.std/action/network/1",
+            "telar.std/observe/http-status/1",
+            "acme/observe/github-checks/1",
+        ] {
+            let piece = PieceId::parse(other).unwrap();
+            assert!(!gets(&piece, NetworkScheme::Https, "api.github.com"));
+        }
     }
 
     #[test]

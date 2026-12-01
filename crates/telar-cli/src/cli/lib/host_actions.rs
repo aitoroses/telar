@@ -4,7 +4,7 @@ use super::effect_adapters::{GrantedHttpExecutor, GrantedProcessExecutor};
 use super::home::InstallationHome;
 use super::network_bridge::is_loopback_authority;
 use super::runner_impl::InstallationWorld;
-use super::secrets::{github_token, is_github_api_origin, resolve_env_secret};
+use super::secrets::{gets_github_token, github_token, resolve_env_secret};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use telar_core::case::{ActionOutcome, PendingAction};
@@ -18,8 +18,16 @@ use telar_std::effects::{
     EffectExecError, GitPushPolicy, GitPushRequest, GithubApiTarget, HttpExecutor, MergeGate,
     MergeMethod, MergeRequest, StdHttpRequest, git_push, github_check_runs, github_merge_pr,
 };
+use telar_std::host::PieceId;
 
-const STD_GRANTEE: &str = "telar.std";
+struct StdCall<'a> {
+    piece: &'a PieceId,
+    args: &'a DataMap,
+    roster: &'a RosterSpec,
+    issuer: &'a GrantIssuer,
+    http: &'a dyn HttpExecutor,
+    github_token: fn() -> Option<String>,
+}
 
 struct ActionFailure {
     code: String,
@@ -64,10 +72,11 @@ pub(super) fn execute_pending_actions(
     }
     let mut world: Option<Result<InstallationWorld, String>> = None;
     for item in pending {
-        let outcome = StdAction::from_id(item.action().as_str()).map_or_else(
-            || run_in_installation(&mut world, config, home, &item),
-            |action| run_std(action, item.args(), config),
-        );
+        let id = item.action().as_str();
+        let outcome = match StdAction::from_id(id).zip(PieceId::parse(id)) {
+            Some((action, piece)) => run_std(action, &piece, item.args(), config),
+            None => run_in_installation(&mut world, config, home, &item),
+        };
         let outcome = outcome.and_then(|output| checked_output(opened, &item, &output));
         record_outcome(opened, &item, outcome)?;
     }
@@ -147,23 +156,33 @@ fn record_outcome(
     Ok(())
 }
 
-fn run_std(action: StdAction, args: &DataMap, config: &HostConfig) -> Result<Value, ActionFailure> {
+fn run_std(
+    action: StdAction,
+    piece: &PieceId,
+    args: &DataMap,
+    config: &HostConfig,
+) -> Result<Value, ActionFailure> {
     let roster = config.spec.roster();
-    let issuer = GrantIssuer::from_roster(roster, STD_GRANTEE);
-    let grants = roster.grants_for(STD_GRANTEE);
+    let issuer = GrantIssuer::from_roster(roster, piece.grantee());
+    let http = GrantedHttpExecutor::new(issuer.clone());
+    let call = StdCall {
+        piece,
+        args,
+        roster,
+        issuer: &issuer,
+        http: &http,
+        github_token,
+    };
     match action {
-        StdAction::Network => exec_network(args, roster, issuer),
-        StdAction::GitPush => exec_git_push(args, issuer, grants),
-        StdAction::GithubChecks => exec_github_checks(args, issuer),
-        StdAction::GithubMerge => exec_github_merge(args, issuer),
+        StdAction::Network => exec_network(&call),
+        StdAction::GitPush => exec_git_push(args, issuer, roster.grants_for(piece.grantee())),
+        StdAction::GithubChecks => exec_github_checks(&call),
+        StdAction::GithubMerge => exec_github_merge(&call),
     }
 }
 
-fn exec_network(
-    args: &DataMap,
-    roster: &RosterSpec,
-    issuer: GrantIssuer,
-) -> Result<Value, ActionFailure> {
+fn exec_network(call: &StdCall<'_>) -> Result<Value, ActionFailure> {
+    let args = call.args;
     let scheme = parse_scheme(opt_str(args, "scheme").unwrap_or("https"))?;
     let authority = req_str(args, "authority")?.to_owned();
     let method = parse_method(opt_str(args, "method").unwrap_or("GET"))?;
@@ -176,7 +195,7 @@ fn exec_network(
         vec![prefix.to_owned()],
     )
     .map_err(|err| ActionFailure::new("INVALID_ARGS", err.to_string()))?;
-    if !issuer.allows(&PowerKind::Network {
+    if !call.issuer.allows(&PowerKind::Network {
         allowed_origins: vec![origin.clone()],
     }) {
         return Err(ActionFailure::new(
@@ -185,7 +204,7 @@ fn exec_network(
         ));
     }
     let mut headers = Vec::new();
-    if let Some(token) = resolve_network_secret(args, roster, &origin, prefix)? {
+    if let Some(token) = resolve_network_secret(call, &origin, prefix)? {
         headers.push((String::from("Authorization"), format!("Bearer {token}")));
     }
     let req = StdHttpRequest {
@@ -196,8 +215,7 @@ fn exec_network(
         headers,
         body: opt_str(args, "body").map(str::to_owned),
     };
-    let http = GrantedHttpExecutor::new(issuer);
-    let resp = http.request(&req).map_err(|err| match err {
+    let resp = call.http.request(&req).map_err(|err| match err {
         EffectExecError::NotGranted { detail } => ActionFailure::new("GRANT_REFUSED", detail),
         EffectExecError::Transport { detail } => ActionFailure::new("NETWORK_ERROR", detail),
     })?;
@@ -229,12 +247,11 @@ fn exec_git_push(
     to_json(out)
 }
 
-fn exec_github_checks(args: &DataMap, issuer: GrantIssuer) -> Result<Value, ActionFailure> {
-    let target = build_github_target(args)?;
-    let repo = req_str(args, "repo")?;
-    let head = req_str(args, "head")?;
-    let http = GrantedHttpExecutor::new(issuer);
-    let checks = github_check_runs(&http, &target, repo, head)
+fn exec_github_checks(call: &StdCall<'_>) -> Result<Value, ActionFailure> {
+    let target = build_github_target(call)?;
+    let repo = req_str(call.args, "repo")?;
+    let head = req_str(call.args, "head")?;
+    let checks = github_check_runs(call.http, &target, repo, head)
         .map_err(|err| ActionFailure::new(err.code(), err.to_string()))?;
     Ok(checks
         .into_iter()
@@ -242,8 +259,9 @@ fn exec_github_checks(args: &DataMap, issuer: GrantIssuer) -> Result<Value, Acti
         .collect())
 }
 
-fn exec_github_merge(args: &DataMap, issuer: GrantIssuer) -> Result<Value, ActionFailure> {
-    let target = build_github_target(args)?;
+fn exec_github_merge(call: &StdCall<'_>) -> Result<Value, ActionFailure> {
+    let args = call.args;
+    let target = build_github_target(call)?;
     let pr_number = req_u64(args, "pr")?;
     let required_readings_u64 = opt_u64(args, "requiredReadings")?.unwrap_or(0);
     let required_readings = usize::try_from(required_readings_u64)
@@ -259,19 +277,18 @@ fn exec_github_merge(args: &DataMap, issuer: GrantIssuer) -> Result<Value, Actio
         required_checks: opt_str_list(args, "requiredChecks")?,
         required_readings,
     };
-    let http = GrantedHttpExecutor::new(issuer);
-    let outcome = github_merge_pr(&http, &target, &req, &gate)
+    let outcome = github_merge_pr(call.http, &target, &req, &gate)
         .map_err(|err| ActionFailure::new(err.code(), err.to_string()))?;
     to_json(outcome)
 }
 
-fn build_github_target(args: &DataMap) -> Result<GithubApiTarget, ActionFailure> {
-    let scheme = parse_scheme(opt_str(args, "apiScheme").unwrap_or("https"))?;
-    let authority = opt_str(args, "apiAuthority")
+fn build_github_target(call: &StdCall<'_>) -> Result<GithubApiTarget, ActionFailure> {
+    let scheme = parse_scheme(opt_str(call.args, "apiScheme").unwrap_or("https"))?;
+    let authority = opt_str(call.args, "apiAuthority")
         .unwrap_or("api.github.com")
         .to_owned();
-    let token = is_github_api_origin(scheme, &authority)
-        .then(github_token)
+    let token = gets_github_token(call.piece, scheme, &authority)
+        .then(call.github_token)
         .flatten();
     Ok(GithubApiTarget {
         scheme,
@@ -281,12 +298,11 @@ fn build_github_target(args: &DataMap) -> Result<GithubApiTarget, ActionFailure>
 }
 
 fn resolve_network_secret(
-    args: &DataMap,
-    roster: &RosterSpec,
+    call: &StdCall<'_>,
     origin: &AllowedOrigin,
     prefix: &str,
 ) -> Result<Option<String>, ActionFailure> {
-    let Some(secret_ref) = opt_str(args, "secretRef") else {
+    let Some(secret_ref) = opt_str(call.args, "secretRef") else {
         return Ok(None);
     };
     if parse_env_secret_ref(secret_ref).is_none() {
@@ -301,7 +317,7 @@ fn resolve_network_secret(
             "secretRef requires https:// (plain http:// is allowed only for loopback 127.0.0.1, [::1], or localhost)",
         ));
     }
-    if !GrantIssuer::allows_network_secret(roster, STD_GRANTEE, secret_ref, origin) {
+    if !GrantIssuer::allows_network_secret(call.roster, call.piece.grantee(), secret_ref, origin) {
         return Err(ActionFailure::new(
             "SECRET_NOT_GRANTED",
             format!(
@@ -449,4 +465,108 @@ fn parse_merge_method(raw: &str) -> Result<MergeMethod, ActionFailure> {
 
 fn to_json(val: impl serde::Serialize) -> Result<Value, ActionFailure> {
     serde_json::to_value(val).map_err(|err| ActionFailure::new("SERIALIZE_ERROR", err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::network_bridge::tests::roster_from_grants;
+    use super::{
+        ActionFailure, StdCall, Value, exec_github_checks, exec_github_merge, exec_network,
+    };
+    use std::cell::RefCell;
+    use telar_core::protocol::{ExactJson, parse_exact_json};
+    use telar_core::world::{GrantIssuer, HttpMethod};
+    use telar_std::effects::{EffectExecError, HttpExecutor, StdHttpRequest, StdHttpResponse};
+    use telar_std::host::PieceId;
+
+    type Exec = fn(&StdCall<'_>) -> Result<Value, ActionFailure>;
+    type Sent = (HttpMethod, Option<String>);
+
+    struct Recorder(RefCell<Vec<StdHttpRequest>>);
+
+    impl HttpExecutor for Recorder {
+        fn request(&self, req: &StdHttpRequest) -> Result<StdHttpResponse, EffectExecError> {
+            self.0.borrow_mut().push(req.clone());
+            let body = match req.path.rsplit('/').next() {
+                Some("check-runs") => r#"{"check_runs":[]}"#,
+                Some("status") => r#"{"statuses":[]}"#,
+                Some("merge") => r#"{"merged":true,"sha":"abc123","message":"ok"}"#,
+                Some("7") => r#"{"number":7,"state":"open","head":{"sha":"abc123","ref":"b"}}"#,
+                _ => "{}",
+            };
+            Ok(StdHttpResponse {
+                status: 200,
+                body: body.to_owned(),
+            })
+        }
+    }
+
+    fn sent(piece: &str, args: &str, exec: Exec) -> Vec<Sent> {
+        let roster = roster_from_grants(
+            r#"{"telar.std":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET","PUT"],"pathPrefixes":["/repos/"]}]}}"#,
+        );
+        let piece = PieceId::parse(piece).unwrap();
+        let ExactJson::Object(args) = parse_exact_json(args).unwrap() else {
+            panic!("args must be an object");
+        };
+        let issuer = GrantIssuer::from_roster(&roster, piece.grantee());
+        let recorder = Recorder(RefCell::new(Vec::new()));
+        let call = StdCall {
+            piece: &piece,
+            args: &args,
+            roster: &roster,
+            issuer: &issuer,
+            http: &recorder,
+            github_token: || Some(String::from("gh_fake_tok")),
+        };
+        exec(&call).map_err(|f| f.message).unwrap();
+        recorder
+            .0
+            .into_inner()
+            .into_iter()
+            .map(|req| {
+                let auth = req
+                    .headers
+                    .into_iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v);
+                (req.method, auth)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_github_token_goes_only_to_the_github_actions() {
+        let bearer = Some(String::from("Bearer gh_fake_tok"));
+        assert_eq!(
+            sent(
+                "telar.std/action/network/1",
+                r#"{"authority":"api.github.com","method":"PUT","path":"/repos/org/r/pulls/7/merge"}"#,
+                exec_network,
+            ),
+            vec![(HttpMethod::Put, None)]
+        );
+        let get = (HttpMethod::Get, bearer.clone());
+        assert_eq!(
+            sent(
+                "telar.std/action/github-merge/1",
+                r#"{"repo":"org/r","pr":7,"head":"abc123"}"#,
+                exec_github_merge,
+            ),
+            vec![
+                get.clone(),
+                get.clone(),
+                get.clone(),
+                (HttpMethod::Put, bearer)
+            ]
+        );
+        assert_eq!(
+            sent(
+                "telar.std/action/github-checks/1",
+                r#"{"repo":"org/r","head":"abc123"}"#,
+                exec_github_checks,
+            ),
+            vec![get.clone(), get]
+        );
+    }
 }

@@ -1,9 +1,40 @@
-use super::process::piece_namespace;
 use serde_json::Value;
 use telar_core::case::Refusal;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PieceId {
+    id: String,
+    grantee: String,
+}
+
+impl PieceId {
+    #[must_use]
+    pub fn parse(id: &str) -> Option<Self> {
+        let (grantee, _) = id.split_once('/')?;
+        Some(Self {
+            id: id.to_owned(),
+            grantee: grantee.to_owned(),
+        })
+    }
+
+    fn of_call(point: &str, args: &Value) -> Option<Self> {
+        let (seam, _) = point.split_once(':')?;
+        Self::parse(args.get(seam)?.as_str()?)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.id
+    }
+
+    #[must_use]
+    pub fn grantee(&self) -> &str {
+        &self.grantee
+    }
+}
+
 pub trait GrantedBridge {
-    fn call_as(&self, grantee: Option<String>);
+    fn call_as(&self, piece: Option<PieceId>);
     fn take_refusal(&self) -> Option<Refusal>;
 }
 
@@ -32,9 +63,9 @@ pub fn exchange_granted<T>(
     args: Value,
     exchange: impl FnOnce(Value) -> T,
 ) -> Granted<T> {
-    let grantee = piece_namespace(point, &args);
+    let piece = PieceId::of_call(point, &args);
     for (_, bridge) in bridges {
-        bridge.call_as(grantee.clone());
+        bridge.call_as(piece.clone());
     }
     let reply = exchange(args);
     let refusals = bridges
@@ -49,14 +80,14 @@ pub fn exchange_granted<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::{GrantedBridge, NamedBridge, exchange_granted};
+    use super::{GrantedBridge, NamedBridge, PieceId, exchange_granted};
     use serde_json::json;
     use std::sync::Mutex;
     use telar_core::case::Refusal;
 
     struct Bridge {
-        grantee: Mutex<Option<String>>,
-        seen: Mutex<Option<String>>,
+        grantee: Mutex<Option<PieceId>>,
+        seen: Mutex<Option<PieceId>>,
         refusal: Mutex<Option<Refusal>>,
     }
 
@@ -72,11 +103,11 @@ mod tests {
     }
 
     impl GrantedBridge for Bridge {
-        fn call_as(&self, grantee: Option<String>) {
-            if grantee.is_some() {
-                *self.seen.lock().unwrap() = grantee.clone();
+        fn call_as(&self, piece: Option<PieceId>) {
+            if piece.is_some() {
+                *self.seen.lock().unwrap() = piece.clone();
             }
-            *self.grantee.lock().unwrap() = grantee;
+            *self.grantee.lock().unwrap() = piece;
         }
 
         fn take_refusal(&self) -> Option<Refusal> {
@@ -92,9 +123,13 @@ mod tests {
         let granted = exchange_granted(&bridges, "observer:observe", args, |_| {
             process.grantee.lock().unwrap().clone()
         });
-        assert_eq!(granted.reply.as_deref(), Some("acme"));
+        let piece = granted.reply.unwrap();
+        assert_eq!(
+            (piece.as_str(), piece.grantee()),
+            ("acme/observe/flag/1", "acme")
+        );
         for bridge in [&process, &network] {
-            assert_eq!(bridge.seen.lock().unwrap().as_deref(), Some("acme"));
+            assert_eq!(bridge.seen.lock().unwrap().as_ref(), Some(&piece));
             assert_eq!(*bridge.grantee.lock().unwrap(), None);
             assert!(bridge.take_refusal().is_none());
         }

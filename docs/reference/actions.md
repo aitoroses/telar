@@ -62,7 +62,7 @@ In scenarios (`telar check` and `telar test`), `world.actions` supplies stub ret
 | `clock` | boolean | Grants access to the wall clock. |
 | `git` | `{ repos, pushBranches }` | Allows `telar.std/action/git-push/1` only for listed `owner/name` repos and branches. |
 
-The `network` action's optional `secretRef` uses `"env:NAME"`, resolved in Rust after checking that the matching `(method, pathPrefixes)` grant entry lists it (HTTPS or loopback HTTP only). An unset variable records `SECRET_NOT_FOUND` with fix `export NAME`. The std GitHub actions (`github-checks`, `github-merge`) take no `secretRef`: for `https://api.github.com`, Rust resolves `GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token --hostname github.com` (cached once per process), or runs anonymously. An unauthenticated 401 or 404 records `GITHUB_AUTH_MISSING`.
+The `network` action's optional `secretRef` uses `"env:NAME"`, resolved in Rust after checking that the matching `(method, pathPrefixes)` grant entry lists it (HTTPS or loopback HTTP only). An unset variable records `SECRET_NOT_FOUND` with fix `export NAME`. The std GitHub actions (`github-checks`, `github-merge`) take no `secretRef`: for `https://api.github.com`, Rust resolves `GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token --hostname github.com` (cached once per process), or runs anonymously. Only these two actions and the `github-checks` observer receive that token, and only on a request their grant entry allows; the `network` action and every other piece never do. An unauthenticated 401 or 404 records `GITHUB_AUTH_MISSING`.
 
 ## std actions
 
