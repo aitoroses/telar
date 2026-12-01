@@ -1,0 +1,339 @@
+use super::acks::restage_batch;
+use super::adoption;
+use super::brief::{SeatBrief, compute_seat_brief};
+use super::computed::{BatchEvaluator, RecordedPlugins, recorded_answers};
+use super::engine::NextCounters;
+use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view};
+use super::read::{ReadScope, ReadSnapshot};
+use super::rule_version::batch_version;
+use super::{AwaitedCheck, CaseSnapshot, PendingAction, ReplayError, WorldReducer, join_display};
+use crate::protocol::{CaseId, CasesHash, CasesSpec, RoleName, ValidatorRegistry};
+use crate::seat::{Principal, SeatId, SeatRecord, SeatView};
+use crate::trail::{
+    BatchId, Entry, ExtensionObservation, Seq, StepIndex, StoredEntry, TrailError, TrailStore,
+};
+use crate::world::{CheckEvaluator, NoEvaluators};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayedWorld {
+    cases: BTreeMap<CaseId, CaseSnapshot>,
+    seats: BTreeMap<SeatId, SeatRecord>,
+    role_availability: BTreeMap<RoleName, bool>,
+    debts: BTreeMap<CaseId, Vec<OpenDebt>>,
+    seat_debts: BTreeMap<SeatId, Vec<OpenDebt>>,
+    seat_views: BTreeMap<SeatId, SeatView>,
+    seat_briefs: BTreeMap<SeatId, SeatBrief>,
+    extension_observations: BTreeMap<StepIndex, ExtensionObservation>,
+    entries: Vec<Entry>,
+    awaited_checks: Vec<AwaitedCheck>,
+    pending_actions: Vec<PendingAction>,
+}
+
+impl ReplayedWorld {
+    #[must_use]
+    pub const fn cases(&self) -> &BTreeMap<CaseId, CaseSnapshot> {
+        &self.cases
+    }
+    #[must_use]
+    pub const fn seats(&self) -> &BTreeMap<SeatId, SeatRecord> {
+        &self.seats
+    }
+    #[must_use]
+    pub const fn role_availability(&self) -> &BTreeMap<RoleName, bool> {
+        &self.role_availability
+    }
+    #[must_use]
+    pub fn debts(&self, case_id: &CaseId) -> &[OpenDebt] {
+        self.debts.get(case_id).map_or(&[], Vec::as_slice)
+    }
+    #[must_use]
+    pub fn seat_debts(&self, seat_id: &SeatId) -> &[OpenDebt] {
+        self.seat_debts.get(seat_id).map_or(&[], Vec::as_slice)
+    }
+    #[must_use]
+    pub fn seat_view(&self, seat_id: &SeatId) -> Option<&SeatView> {
+        self.seat_views.get(seat_id)
+    }
+    #[must_use]
+    pub fn seat_brief(&self, seat_id: &SeatId) -> Option<&SeatBrief> {
+        self.seat_briefs.get(seat_id)
+    }
+    #[must_use]
+    pub const fn extension_observations(&self) -> &BTreeMap<StepIndex, ExtensionObservation> {
+        &self.extension_observations
+    }
+    #[must_use]
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+    #[must_use]
+    pub fn awaited_checks(&self) -> &[AwaitedCheck] {
+        &self.awaited_checks
+    }
+    #[must_use]
+    pub fn pending_actions(&self) -> &[PendingAction] {
+        &self.pending_actions
+    }
+}
+
+pub fn replay_from_store(
+    store: &dyn TrailStore,
+    validators: &ValidatorRegistry,
+) -> Result<ReplayedWorld, ReplayError> {
+    replay_from_store_with(store, validators, &mut NoEvaluators)
+}
+
+pub fn replay_from_store_with(
+    store: &dyn TrailStore,
+    validators: &ValidatorRegistry,
+    evaluators: &mut dyn CheckEvaluator,
+) -> Result<ReplayedWorld, ReplayError> {
+    let (reducer, entries) = replay_entries(store, validators, evaluators)?;
+    Ok(build_replayed_world(&reducer, entries))
+}
+
+pub fn replay_view_from_store_with(
+    store: &dyn TrailStore,
+    validators: &ValidatorRegistry,
+    evaluators: &mut dyn CheckEvaluator,
+    principal: &Principal,
+) -> Result<(ReplayedWorld, ReadSnapshot), ReplayError> {
+    let (reducer, entries) = replay_entries(store, validators, evaluators)?;
+    let upto = entries.last().and_then(Entry::seq).map_or(0, Seq::as_u64);
+    let scope = ReadScope::new(reducer.table(), reducer.artifacts(), principal);
+    let snapshot = scope.snapshot(reducer.artifacts(), upto);
+    Ok((build_replayed_world(&reducer, entries), snapshot))
+}
+
+pub(super) type ReplayedTrail = (WorldReducer, Vec<Entry>);
+
+fn replay_entries(
+    store: &dyn TrailStore,
+    validators: &ValidatorRegistry,
+    evaluators: &mut dyn CheckEvaluator,
+) -> Result<ReplayedTrail, ReplayError> {
+    replay_entries_with(store, validators, evaluators, &[])
+}
+
+pub(super) fn replay_entries_with(
+    store: &dyn TrailStore,
+    validators: &ValidatorRegistry,
+    evaluators: &mut dyn CheckEvaluator,
+    known_specs: &[CasesSpec],
+) -> Result<ReplayedTrail, ReplayError> {
+    let mut reducer = WorldReducer::new();
+    load_replay_artifacts_with(store, &mut reducer, known_specs)?;
+    let entries = check_and_verify_batches(store.read_all()?)?;
+    let mut counters = NextCounters::FIRST;
+    apply_replay_batches(
+        &mut reducer,
+        &mut counters,
+        &entries,
+        (validators, evaluators),
+        None,
+    )?;
+    Ok((reducer, entries))
+}
+
+pub(super) fn apply_replay_batches(
+    reducer: &mut WorldReducer,
+    counters: &mut NextCounters,
+    entries: &[Entry],
+    (validators, evaluators): (&ValidatorRegistry, &mut dyn CheckEvaluator),
+    mut legacy_active: Option<CasesHash>,
+) -> Result<(), ReplayError> {
+    let mut plugins = RecordedPlugins(evaluators);
+    for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
+        verify_batch_timestamp(batch)?;
+        if adoption::replay_adoption(reducer, batch, legacy_active.as_ref())? {
+            for entry in batch {
+                counters.observe(entry);
+            }
+            continue;
+        }
+        legacy_active = batch
+            .last()
+            .map(|entry| entry.spec_version().clone())
+            .or(legacy_active);
+        let version = batch_version(reducer.artifacts(), batch)?;
+        let restaged = restage_batch(
+            (reducer, counters, version),
+            batch,
+            (validators, &mut plugins),
+        )?;
+        for entry in batch {
+            counters.observe(entry);
+        }
+        if let Some(table) = restaged {
+            reducer.replace_table(table);
+            reducer.apply_input_observations(batch)?;
+            continue;
+        }
+        let mut memo = recorded_answers(batch)?;
+        let mut answers = BatchEvaluator::new(&mut plugins, &mut memo);
+        for entry in batch {
+            reducer.apply_entry(entry, validators, &mut answers)?;
+        }
+        if let Some(last) = batch.last() {
+            reducer.verify_batch_complete(last.batch_id(), (validators, &mut answers))?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_batch_timestamp(batch: &[Entry]) -> Result<(), ReplayError> {
+    let Some(first) = batch.first() else {
+        return Ok(());
+    };
+    if batch.iter().any(|entry| entry.at() != first.at()) {
+        return Err(ReplayError::InconsistentBatchTimestamp {
+            batch_id: first.batch_id().as_str().to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn build_replayed_world(reducer: &WorldReducer, entries: Vec<Entry>) -> ReplayedWorld {
+    let debts = reducer
+        .table
+        .cases
+        .keys()
+        .map(|cid| {
+            (
+                cid.clone(),
+                compute_case_debts(&reducer.artifacts, &reducer.table, (cid, None)),
+            )
+        })
+        .collect();
+    let seat_debts = reducer
+        .table
+        .seats
+        .keys()
+        .map(|sid| {
+            (
+                sid.clone(),
+                compute_seat_debts(&reducer.artifacts, &reducer.table, sid),
+            )
+        })
+        .collect();
+    let seat_views = collect_seat_views(reducer);
+    let seat_briefs = collect_seat_briefs(reducer);
+    ReplayedWorld {
+        cases: reducer.snapshots(),
+        seats: reducer.table.seats.clone(),
+        role_availability: reducer.table.role_availability.clone(),
+        debts,
+        seat_debts,
+        seat_views,
+        seat_briefs,
+        awaited_checks: reducer.awaited_checks(),
+        pending_actions: reducer.table.pending_actions.values().cloned().collect(),
+        extension_observations: reducer.extension_observations.clone(),
+        entries,
+    }
+}
+
+fn collect_seat_views(reducer: &WorldReducer) -> BTreeMap<SeatId, SeatView> {
+    reducer
+        .table
+        .seats
+        .keys()
+        .filter_map(|sid| {
+            compute_table_seat_view(&reducer.artifacts, &reducer.table, sid)
+                .map(|v| (sid.clone(), v))
+        })
+        .collect()
+}
+
+fn collect_seat_briefs(reducer: &WorldReducer) -> BTreeMap<SeatId, SeatBrief> {
+    reducer
+        .table
+        .seats
+        .keys()
+        .filter_map(|sid| {
+            compute_seat_brief(&reducer.artifacts, &reducer.table, sid).map(|b| (sid.clone(), b))
+        })
+        .collect()
+}
+
+pub(super) fn load_replay_artifacts_with(
+    store: &dyn TrailStore,
+    reducer: &mut WorldReducer,
+    known_specs: &[CasesSpec],
+) -> Result<(), ReplayError> {
+    reducer.rules.load(store)?;
+    for raw_artifact in store.read_spec_artifacts()? {
+        let checked = raw_artifact.check().map_err(|err| {
+            if let TrailError::ArtifactHashMismatch { expected, actual } = err {
+                ReplayError::ArtifactHashMismatch { expected, actual }
+            } else {
+                ReplayError::InvalidTrailEntry(err)
+            }
+        })?;
+        let canonical = checked.canonical_json();
+        if reducer
+            .artifacts()
+            .get(checked.cases_hash())
+            .is_some_and(|existing| existing.canonical_cases_json() == canonical)
+        {
+            continue;
+        }
+        if let Some(known) = known_specs.iter().find(|spec| {
+            spec.cases_hash() == checked.cases_hash() && spec.canonical_cases_json() == canonical
+        }) {
+            reducer.register_artifact(known.clone());
+            continue;
+        }
+        let hash = checked.cases_hash().as_str().to_owned();
+        let cases_spec = CasesSpec::from_canonical_json(checked.canonical_json()).map_err(|e| {
+            ReplayError::InvalidSpecArtifact {
+                cases_hash: hash.clone(),
+                message: join_display(e),
+            }
+        })?;
+        if cases_spec.cases_hash() != checked.cases_hash() {
+            return Err(ReplayError::ArtifactHashMismatch {
+                expected: hash,
+                actual: cases_spec.cases_hash().as_str().to_owned(),
+            });
+        }
+        reducer.register_artifact(cases_spec);
+    }
+    Ok(())
+}
+
+fn check_and_verify_batches(stored: Vec<StoredEntry>) -> Result<Vec<Entry>, ReplayError> {
+    check_and_verify_batches_since(stored, None, &BTreeSet::new())
+}
+
+pub(super) fn check_and_verify_batches_since(
+    stored: Vec<StoredEntry>,
+    mut last_seq: Option<u64>,
+    prior_batches: &BTreeSet<BatchId>,
+) -> Result<Vec<Entry>, ReplayError> {
+    let mut entries = Vec::with_capacity(stored.len());
+    let mut closed_batches = prior_batches.clone();
+    let mut current = None;
+    for raw in stored {
+        let entry = raw.check()?;
+        let seq = entry.seq().ok_or(ReplayError::InvalidSequence)?.as_u64();
+        if last_seq.is_some_and(|prev| seq <= prev) {
+            return Err(ReplayError::InvalidSequence);
+        }
+        last_seq = Some(seq);
+        let batch_id = entry.batch_id().clone();
+        if current.as_ref() != Some(&batch_id) {
+            if let Some(prev) = current.replace(batch_id.clone()) {
+                closed_batches.insert(prev);
+            }
+            if closed_batches.contains(&batch_id) {
+                return Err(ReplayError::SplitBatch {
+                    batch_id: batch_id.as_str().to_owned(),
+                });
+            }
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
