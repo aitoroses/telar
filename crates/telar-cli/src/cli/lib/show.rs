@@ -596,8 +596,14 @@ pub(super) fn ended_seat_ids(engine: &TrailEngine) -> Vec<SeatId> {
     };
     active_seats(engine)
         .filter(|sid| {
+            let Some(anchor) = engine.seats().get(sid).and_then(|s| match s.binding() {
+                SeatKey::Case { case_id } | SeatKey::Ancestor { case_id, .. } => Some(case_id),
+                SeatKey::All | SeatKey::Field { .. } => None,
+            }) else {
+                return false;
+            };
             let cases = engine.seat_cases(sid);
-            !cases.is_empty() && cases.iter().all(ended)
+            ended(anchor) && !cases.is_empty() && cases.iter().all(ended)
         })
         .cloned()
         .collect()

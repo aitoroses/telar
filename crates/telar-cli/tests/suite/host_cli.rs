@@ -1882,4 +1882,103 @@ export default {{
                 .contains("your turn ended with this still owed")
         );
     }
+
+    fn write_field_seat_config(
+        world: &FakeWorld,
+        runner_bin: &Path,
+        binding: &str,
+        initial_cases: &str,
+    ) {
+        let bin = runner_bin.to_str().unwrap();
+        let cfg = format!(
+            concat!(
+                "import {{ workSpec }} from \"./installation.js\";\n",
+                "const str = {{ schema: {{ kind: \"string\", nonEmpty: true }} }};\n",
+                "const spec = {{\n",
+                "  ...workSpec,\n",
+                "  schemas: {{ ...workSpec.schemas, open: {{ kind: \"struct\", fields: {{ project: str, title: str }} }} }},\n",
+                "  protocols: {{ work: {{ states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], data: \"open\", children: [],\n",
+                "    steps: [{{ name: \"finish\", from: \"open\", to: \"done\", needs: [{{ kind: \"answer\", roles: [\"worker\"], shape: \"empty\" }}], then: [] }}] }} }},\n",
+                "  roster: {{ seating: {{}}, bindings: {{ worker: {binding} }}, caps: {{}},\n",
+                "    grants: {{ acme: {{ process: [{{ executable: {bin:?}, argsPrefix: [] }}] }} }} }},\n",
+                "}};\n",
+                "export default {{ name: \"acme\", spec, initialCases: [{initial_cases}],\n",
+                "  seating: {{ runner: \"acme/runner/fake/1\", options: {{ bin: {bin:?} }} }} }};\n",
+            ),
+            binding = binding,
+            bin = bin,
+            initial_cases = initial_cases,
+        );
+        fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    fn answer_empty(world: &FakeWorld, seat: &str, case_id: &str) {
+        let payload = world.root.join("empty.json");
+        fs::write(&payload, "{}\n").unwrap();
+        world
+            .seat_cmd(seat, &world.config_dir)
+            .args(["answer", case_id])
+            .arg(&payload)
+            .assert()
+            .code(0);
+    }
+
+    #[test]
+    fn field_seat_stays_alive_across_empty_gap_and_closes_when_binding_changes() {
+        let world = FakeWorld::new("host-field-seat-gap");
+        write_installation_module(&world);
+        let runner_bin = write_fake_runner(&world);
+        let case1 =
+            r#"{ kind: "open", protocol: "work", data: { project: "alpha", title: "Case 1" } }"#;
+        let case2 =
+            r#"{ kind: "open", protocol: "work", data: { project: "alpha", title: "Case 2" } }"#;
+        let by_field = r#"{ by: "field", field: "project" }"#;
+        let active = json!([{"seat": "s-000001", "role": "worker"}]);
+
+        write_field_seat_config(&world, &runner_bin, by_field, case1);
+        assert_eq!(world.host_once()["seats"], active);
+        assert_eq!(
+            world
+                .read_log()
+                .lines()
+                .filter(|l| l.starts_with("SPAWN "))
+                .count(),
+            1
+        );
+
+        answer_empty(&world, "acme/s-000001", "c-000001");
+        let gap = world.host_once();
+        assert_eq!(gap["endedSeats"], json!([]));
+        assert_eq!(gap["seats"], active);
+        assert!(!world.read_log().contains("ARCHIVE"));
+
+        write_field_seat_config(&world, &runner_bin, by_field, &format!("{case1}, {case2}"));
+        assert_eq!(world.host_once()["seats"], active);
+        assert_eq!(
+            world
+                .read_log()
+                .lines()
+                .filter(|l| l.starts_with("SPAWN "))
+                .count(),
+            1
+        );
+        let tells = tell_lines(&world);
+        assert_eq!(tells.len(), 1);
+        assert!(tells[0].contains("TELL thread=thread-1 seat=acme/s-000001"));
+
+        answer_empty(&world, "acme/s-000001", "c-000002");
+        let after_second = world.host_once();
+        assert_eq!(after_second["seats"], active);
+        assert!(!world.read_log().contains("ARCHIVE"));
+
+        write_field_seat_config(
+            &world,
+            &runner_bin,
+            r#"{ by: "case" }"#,
+            &format!("{case1}, {case2}"),
+        );
+        let displaced = world.host_once();
+        assert_eq!(displaced["seats"], json!([]));
+        assert!(world.read_log().contains("ARCHIVE thread=thread-1"));
+    }
 }

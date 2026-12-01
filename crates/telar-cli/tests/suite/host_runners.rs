@@ -399,6 +399,15 @@ mod tests {
     fn a_seat_whose_end_failed_takes_new_work_on_its_own_thread() {
         let w = World::new("host-runner-end-failed-new-work");
         write_agent(&w);
+        let write_cfg = |binding: &str| {
+            let body = format!(
+                r#"name:"acme",initialCases:[{{kind:"open",protocol:"work",data:{{title:"A"}}}}],sources:{{more:{{source:"acme/source/more/1",options:{{}},opens:{{protocol:"work",data:{{}}}}}}}},bindings:{{worker:{binding}}},seating:{{runner:"acme/runner/fake/1",roles:{{worker:{{manual:false}}}}}}"#
+            );
+            let cfg = format!(
+                "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{{body}}} as never);\n"
+            );
+            fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
+        };
         init(
             &w,
             r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"A"}}],sources:{more:{source:"acme/source/more/1",options:{},opens:{protocol:"work",data:{}}}},bindings:{worker:{by:"all"}},seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
@@ -407,10 +416,12 @@ mod tests {
         fs::write(&w.mode, "working").unwrap();
         w.host_once();
         w.finish("s-000001", "c-000001");
+        write_cfg(r#"{by:"case"}"#);
         fs::write(&w.fail, "end:thread-1\n").unwrap();
         w.seat_failure("s-000001");
         assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
 
+        write_cfg(r#"{by:"all"}"#);
         fs::write(
             &w.events,
             r#"[{"key":"again","at":"2026-01-01T00:00:00Z","data":{"title":"Again"}}]"#,
