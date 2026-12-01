@@ -3,10 +3,11 @@ mod tests {
     use core::cell::RefCell;
     use core::slice;
     use serde_json::{Value, json};
+    use std::collections::BTreeMap;
     use std::rc::Rc;
     use telar_core::case::{DebtSubject, Engine};
     use telar_core::protocol::{
-        CaseId, CasesHash, DataMap, InstallationSpec, ProtocolName, RoleName,
+        CaseId, CasesHash, DataMap, InstallationSpec, ProtocolName, RoleBinding, RoleName,
         StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
@@ -115,7 +116,7 @@ mod tests {
                     "steps": work_steps(reopen_max, finish_step_name)
                 }
             },
-            "roster": {"seating": {}, "caps": {}, "grants": {}}
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "worker": {"by": "all"}}, "caps": {}, "grants": {}}
         });
         let exact = parse_exact_json(&raw.to_string()).unwrap();
         StoredInstallationSpec::from_exact(exact).admit().unwrap()
@@ -145,6 +146,11 @@ mod tests {
         (shared, opened.case_id, lead, worker)
     }
 
+    fn live_bindings() -> BTreeMap<RoleName, RoleBinding> {
+        let all = |role: &str| (RoleName::new(role).unwrap(), RoleBinding::All);
+        BTreeMap::from([all("lead"), all("worker")])
+    }
+
     fn open_shared(shared: SharedStore, at: i64) -> Engine<SharedStore, ManualClock> {
         Engine::open_existing(
             shared,
@@ -153,6 +159,7 @@ mod tests {
             (Box::new(NoEvaluators), |_| Ok(None)),
         )
         .unwrap()
+        .with_role_bindings(live_bindings())
     }
 
     fn open_memory(store: MemoryTrailStore, at: i64) -> Engine<MemoryTrailStore, ManualClock> {
@@ -163,6 +170,7 @@ mod tests {
             (Box::new(NoEvaluators), |_| Ok(None)),
         )
         .unwrap()
+        .with_role_bindings(live_bindings())
     }
 
     fn submit_choice<S: TrailStore>(

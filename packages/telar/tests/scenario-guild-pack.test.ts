@@ -99,7 +99,12 @@ const judgmentSpec = compile(
     classes: [ops],
     root: releaseReady.protocol,
     protocols: [releaseReady.protocol],
-    roster: { seating: {}, caps: {}, grants: {} },
+    roster: {
+      seating: {},
+      bindings: { architect: { by: "all" }, user: { by: "all" } },
+      caps: {},
+      grants: {},
+    },
   }),
 );
 
@@ -354,7 +359,12 @@ describe("telar/scenario guild judgments pack port + templates on real telar bin
       root: work,
       protocols: [work, missed],
       messages: [askMsg],
-      roster: { seating: {}, caps: {}, grants: {} },
+      roster: {
+        seating: {},
+        bindings: { writer: { by: "all" }, lead: { by: "all" } },
+        caps: {},
+        grants: {},
+      },
     });
 
     const sc = scenario({

@@ -6,6 +6,7 @@ mod network_scenarios;
 mod plugin_codec;
 mod preflight_matcher;
 mod runner_exec;
+mod seat_key_scenarios;
 mod stdio_plugin;
 mod t5a_scenarios;
 mod t6a_scenarios;

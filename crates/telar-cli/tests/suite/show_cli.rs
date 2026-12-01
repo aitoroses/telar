@@ -330,7 +330,7 @@ mod tests {
                     ]
                 }
             },
-            "roster": {"seating": {}, "caps": {}, "grants": {}}
+            "roster": {"seating": {}, "bindings": {"cos": {"by": "all"}, "lead": {"by": "all"}}, "caps": {}, "grants": {}}
         })
     }
 
@@ -429,7 +429,9 @@ mod tests {
             {"kind":"open","protocol":"work","data":{"item":"alpha","branch":"main","file":"src/a.rs"}},
             {"kind":"bind-seat","role":"worker","binding":"all"}
         ]"#;
-        home.apply(Some(&guided_spec_json("v1")), &inputs(init));
+        let mut spec = guided_spec_json("v1");
+        spec["roster"]["bindings"] = json!({"worker": {"by": "all"}});
+        home.apply(Some(&spec), &inputs(init));
         let view = show(&home, Some("s-000001"));
         assert_eq!(
             view["brief"]["pieces"],
@@ -463,6 +465,14 @@ mod tests {
         assert_eq!(refusal["guide"], json!("v1-check on main"));
     }
 
+    fn governed_spec(v: &str) -> InstallationSpec {
+        let mut spec = guided_spec_json(v);
+        spec["roles"]["lead"] = json!({"view": "all"});
+        spec["classes"]["go"]["authorizedRoles"] = json!(["worker", "lead"]);
+        spec["roster"]["bindings"] = json!({"lead": {"by": "all"}});
+        InstallationSpec::from_json(&spec.to_string()).unwrap()
+    }
+
     fn seed_p3_trail(home: &Home) -> (String, String) {
         let root = home.share_dir().to_str().unwrap().to_owned();
         let kind = PowerKind::Files { root };
@@ -472,8 +482,7 @@ mod tests {
             .open_sqlite("trail.sqlite")
             .unwrap();
         let store = SqliteTrailStore::open_granted(db).unwrap();
-        let v1 = InstallationSpec::from_json(&guided_spec_json("v1").to_string()).unwrap();
-        let v2 = InstallationSpec::from_json(&guided_spec_json("v2").to_string()).unwrap();
+        let (v1, v2) = (governed_spec("v1"), governed_spec("v2"));
         let mut eng = Engine::new(
             v1,
             store,
@@ -495,7 +504,8 @@ mod tests {
             .bind_seat(worker.clone(), SeatKey::Case { case_id: c1 })
             .unwrap()
             .seat_id;
-        let gov = eng.bind_seat(worker.clone(), SeatKey::All).unwrap().seat_id;
+        let lead = RoleName::new("lead").unwrap();
+        let gov = eng.bind_seat(lead, SeatKey::All).unwrap().seat_id;
         eng.adopt_spec(v2, &gov, None).unwrap();
         let c2 = eng
             .open_case(
@@ -560,7 +570,7 @@ mod tests {
                      "needs": [{"kind": "cases-ended", "field": "after"}]},
                     {"name": "finish", "from": "ready", "to": "done", "then": [], "needs": [lead("Done")]}
                 ]}},
-            "roster": {"seating": {}, "caps": {}, "grants": {}}
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
         })
     }
 

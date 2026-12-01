@@ -7,18 +7,18 @@ mod tests {
     use serde_json::{Value, json};
     use std::cell::{Cell, RefCell};
     use std::collections::{BTreeMap, VecDeque};
+    use std::mem::take;
     use std::rc::Rc;
     use telar_core::case::ReadScope;
     use telar_core::case::{
         AdmittedAnswer, CheckOutcome, DebtSubject, DebtSubject::State, Engine, EngineError,
-        OpenDebt, ReplayError, ReplayedWorld, RoleAvailability, SendMessageRequest,
-        answer_instructions, replay_from_store_with,
+        OpenCaseRequest, OpenDebt, ReplayError, ReplayedWorld, RoleAvailability,
+        SendMessageRequest, answer_instructions, replay_from_store_with,
     };
     use telar_core::protocol::{
-        CaseId, CheckId, DataMap, EvaluatorId, ExactJson, FactId, FieldName, FieldProblem,
-        InstallationSpec, JsonInteger, JsonPointer, MessageKindName, NamespacedName,
-        NonEmptyString, ProblemCode, ProtocolName, RoleName, ValidatorId, ValidatorRegistry,
-        ValueValidator, parse_exact_json,
+        CaseId, CheckId, DataMap, EvaluatorId, ExactJson, FactId, FieldProblem, InstallationSpec,
+        JsonInteger, JsonPointer, MessageKindName, NamespacedName, NonEmptyString, ProblemCode,
+        ProtocolName, RoleName, ValidatorId, ValidatorRegistry, ValueValidator, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{
@@ -103,7 +103,7 @@ mod tests {
                 "escalation": {"kind": "struct", "fields": {"message": field, "kind": field, "toRole": field, "case": field, "note": field}},
                 "cmd": {"kind": "union", "tag": "_tag", "variants": {"Tick": tag, "End": tag, "Rush": tag, "Late": tag, "Ask": tag}}},
             "classes": {"ops": {"authorizedRoles": ["writer"], "requires": [], "admitsImpossible": false}},
-            "roles": {"lead": {"view": "all"}, "writer": {"view": "all"}},
+            "roles": {"lead": {"view": "all"}, "writer": {"view": "all"}, "guest": {"view": "all"}},
             "checks": {"world.ready": {"input": "node"}, "guild.probe": {"input": "node", "evaluator": "guild.probe"}},
             "actions": {},
             "messages": {"brief": read_message(&json!([redeliver, redeliver])), "once": read_message(&json!([redeliver])),
@@ -125,7 +125,8 @@ mod tests {
                     {"name": "done", "from": "open", "to": "done", "needs": [cmd("Rush")], "then": []}]},
                 "kid": {"states": ["open", "done"], "start": "open", "final": ["done"], "data": "node", "children": [], "steps": [
                     {"name": "end", "from": "open", "to": "done", "needs": [cmd("End")], "then": []}]}},
-            "roster": {"seating": {}, "caps": {}, "grants": {}}
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "writer": {"by": "all"}},
+                "caps": {}, "grants": {}}
         });
         let (messages, protocols) = open_misses();
         extend(&mut raw["messages"], &messages);
@@ -425,13 +426,13 @@ mod tests {
         assert_eq!(opens.count(), 2, "the miss and the host each open a case");
         w.replays();
         let first = w.eng.store().read_all().unwrap().len() - opened.entries.len();
-        let miss_open = first
+        let host_open = first
             + kinds(&opened.entries)
                 .iter()
-                .position(|k| *k == "case-opened")
+                .rposition(|k| *k == "case-opened")
                 .unwrap();
         let unbound = |e: &mut Vec<StoredEntry>| {
-            reshape(&mut e[miss_open], |p| {
+            reshape(&mut e[host_open], |p| {
                 assert_eq!(
                     p.as_object_mut().unwrap().remove("blind_case_bound"),
                     Some(json!(true))
@@ -1095,6 +1096,26 @@ mod tests {
     }
 
     #[test]
+    fn a_root_miss_case_replays_and_the_next_miss_opens_under_its_message_case() {
+        let raw = include_str!("../fixtures/pre-miss-child-root-miss-trail.json");
+        let mut w = world(&[], 2);
+        let spare = take(&mut w.spare);
+        w.eng = w.reopen(&fixture_store(raw)).unwrap();
+        w.spare = spare;
+        let parent = |w: &World, id: &str| {
+            let snap = w.eng.snapshot(&CaseId::new(id).unwrap()).unwrap();
+            snap.parent().map(CaseId::as_str).map(str::to_owned)
+        };
+        assert_eq!(parent(&w, "c-000002"), None);
+        w.eng.clock_mut().set(TimestampMs::new(1200));
+        w.message("late");
+        let miss = w.tick(2202);
+        assert_eq!(kinds(&miss), OPENED);
+        assert_eq!(parent(&w, "c-000003").as_deref(), Some("c-000001"));
+        w.replays();
+    }
+
+    #[test]
     fn reopen_2b_closed_case_read_bind_trail_on_2c() {
         let raw = include_str!("../fixtures/t9a-2b3c-closed-trail.json");
         reopens_fixture(raw, 15, &[("c-000001", "closed")]);
@@ -1546,7 +1567,7 @@ mod tests {
         };
         assert_eq!((protocol.as_str(), origin), ("esc", &cause));
         assert_eq!(for_role.as_ref().map(RoleName::as_str), Some("lead"));
-        assert_eq!((parent, scope), (&None, &None));
+        assert_eq!((parent, scope), (&Some(w.case.clone()), &None));
         let markers = [links_bounds, tracks_delivery, send_origin, blind_case_bound];
         assert_eq!(markers, [&false, &true, &true, &true]);
         let state = w.eng.snapshot(case_id).unwrap().state().clone();
@@ -1647,7 +1668,8 @@ mod tests {
         assert_eq!(kinds(&miss), OPENED);
         assert!(matches!(
             miss[2].fact(),
-            Fact::CaseOpened { origin: OpenOrigin::AckMissed { message, .. }, .. } if message == &late
+            Fact::CaseOpened { parent, origin: OpenOrigin::AckMissed { message, .. }, .. }
+                if message == &late && parent.as_ref() == Some(&w.case)
         ));
         let lead = RoleName::new("lead").unwrap();
         let bound = w.eng.bind_seat(lead, SeatKey::All).unwrap();
@@ -1658,6 +1680,35 @@ mod tests {
         paid.eng.clock_mut().set(TimestampMs::new(1099));
         assert_eq!(kinds(&paid.read(&late).unwrap()), ["message-read"]);
         silent_after(paid.replays());
+    }
+
+    #[test]
+    fn a_miss_on_an_ended_case_opens_under_its_nearest_open_ancestor() {
+        let nested = spec_with(|raw| raw["protocols"]["listen"]["children"] = json!(["work"]));
+        let mut w = world_with(&[], 2, nested);
+        let listen = ProtocolName::new("listen").unwrap();
+        let root = w.eng.open_case(&listen, data("head", "l")).unwrap().case_id;
+        let req = OpenCaseRequest {
+            protocol: ProtocolName::new("work").unwrap(),
+            parent: Some(root.clone()),
+            for_role: None,
+            scope: None,
+            data: data("head", "k"),
+        };
+        w.case = w.eng.open_case_with(req).unwrap().case_id;
+        w.answer("Late").unwrap();
+        let miss = w.tick(1101);
+        let Fact::CaseOpened {
+            case_id, parent, ..
+        } = miss[2].fact()
+        else {
+            panic!("the miss opens a case");
+        };
+        assert_eq!(parent.as_ref(), Some(&root));
+        w.eng.cancel_case(&root, String::from("done")).unwrap();
+        let phase = w.eng.snapshot(case_id).unwrap().phase();
+        assert_eq!(phase.as_str(), "cancelled");
+        w.replays();
     }
 
     #[test]
@@ -1786,15 +1837,12 @@ mod tests {
         let mut w = world(&[], 2);
         let ask = w.message("ask");
         let (lead, writer, case) = (w.lead.clone(), w.writer.clone(), w.case.clone());
-        let (role, scope) = (
-            RoleName::new("lead").unwrap(),
-            NonEmptyString::new("x").unwrap(),
-        );
-        let outsider = SeatKey::Field {
-            field: FieldName::new("scope").unwrap(),
-            value: scope,
-        };
-        let outsider = w.eng.bind_seat(role.clone(), outsider).unwrap().seat_id;
+        let role = RoleName::new("lead").unwrap();
+        let work = ProtocolName::new("work").unwrap();
+        let other = w.eng.open_case(&work, data("head", "x")).unwrap().case_id;
+        let outsider = SeatKey::Case { case_id: other };
+        let guest = RoleName::new("guest").unwrap();
+        let outsider = w.eng.bind_seat(guest, outsider).unwrap().seat_id;
         let (no_case, no_seat) = (CaseId::new("c-999999").unwrap(), SeatId::from_counter(99));
         let no_message = FactId::new("f-999999").unwrap();
         let rows = [

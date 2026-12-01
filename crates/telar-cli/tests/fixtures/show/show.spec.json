@@ -47,5 +47,5 @@
       ]
     }
   },
-  "roster": {"seating": {}, "caps": {}, "grants": {}}
+  "roster": {"bindings":{"lead":{"by":"all"},"owner":{"by":"all"}},"seating": {}, "caps": {}, "grants": {}}
 }

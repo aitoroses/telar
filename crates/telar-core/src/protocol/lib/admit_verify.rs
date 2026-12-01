@@ -58,6 +58,7 @@ pub(super) fn verify_semantics(
     }
     verify_classes_and_checks(cases, problems);
     super::admit_acks::verify_acks(cases, problems);
+    super::admit_acks::add_miss_children(cases);
     let templates = verify_actions_and_messages(cases, problems);
     let mut admitted = BTreeMap::new();
     for (pname, proto) in cases.protocols() {

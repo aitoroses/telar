@@ -45,7 +45,7 @@ mod tests {
                 "data": "work-data", "openData": "work-open", "children": [],
                 "engineManagedFields": {"after": {"allowFromParentEffect": false}},
                 "steps": [plan, release, finish]}},
-            "roster": {"seating": {}, "caps": {}, "grants": {}}
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
         })
     }
 

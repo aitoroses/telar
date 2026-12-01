@@ -3,7 +3,8 @@
 mod tests {
     use serde_json::{Value, json};
     use telar_core::protocol::{
-        FieldName, InstallationSpec, RoleBinding, RoleName, SpecProblem, StoredInstallationSpec,
+        FieldName, InstallationSpec, ProtocolName, RoleBinding, RoleName, SpecProblem,
+        StoredInstallationSpec,
     };
 
     const SPEC: &str = include_str!("../fixtures/guild-like.spec.json");
@@ -72,6 +73,27 @@ mod tests {
             "BINDING_ANCESTOR_ROOT",
             "roster.bindings.owner.protocol",
             "make conv a child of outcome",
+        );
+    }
+
+    #[test]
+    fn an_ancestor_seat_may_owe_on_a_miss_case_no_protocol_lists_as_a_child() {
+        let mut missed = spec(json!({"lead": {"by": "ancestor", "protocol": "conv"}}));
+        let open = json!({"kind": "open", "protocol": "missed", "forRole": "lead", "dataMap": {}});
+        let ack = json!({"kind": "read", "within": 10, "onMiss": [open]});
+        missed["messages"]["ask-brief"]["ack"] = ack;
+        let settle = json!({"name": "settle", "from": "open", "to": "done", "then": [],
+            "needs": [{"kind": "answer", "roles": ["lead"], "shape": "reopen-ans"}]});
+        missed["protocols"]["missed"] = json!({"states": ["open", "done"], "start": "open",
+            "final": ["done"], "data": "empty", "children": [], "steps": [settle]});
+        missed["schemas"]["empty"] = json!({"kind": "struct", "fields": {}});
+        let admitted = admit(&missed).unwrap();
+        let protocols = admitted.cases().protocols();
+        let listed = |p: &str| protocols[&ProtocolName::new(p).unwrap()].children.clone();
+        assert!(
+            ["conv", "outcome", "missed"]
+                .iter()
+                .all(|p| listed(p).contains(&ProtocolName::new("missed").unwrap()))
         );
     }
 

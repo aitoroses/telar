@@ -120,6 +120,11 @@ export const spec = {
   },
   "roster": {
     "seating": {},
+    "bindings": {
+      "lead": {
+        "by": "all"
+      }
+    },
     "caps": {},
     "grants": {}
   },

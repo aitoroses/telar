@@ -29,7 +29,7 @@ mod tests {
                     { "name": "green", "from": "built", "to": "done", "needs": [{ "kind": "check", "check": "ci.green", "args": { "project": { "$field": "project" } } }], "then": [] }
                 ]
             } },
-            "roster": { "seating": {}, "caps": {}, "grants": {} }
+            "roster": { "seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {} }
         })
     }
 
@@ -271,7 +271,7 @@ mod tests {
                     { "name": "finish", "from": "open", "to": "done", "needs": answer("Finish"), "then": [] }
                 ]
             } },
-            "roster": { "seating": {}, "caps": {}, "grants": {} }
+            "roster": { "seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {} }
         })
     }
 

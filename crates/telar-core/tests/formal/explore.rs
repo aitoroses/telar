@@ -56,6 +56,7 @@ mod tests {
         "message withheld",
         "miss redelivered",
         "miss opened a case",
+        "miss case under an ended case",
         "withheld then delivered",
         "receipt on a closed case",
         "receipt refused undelivered",
@@ -421,10 +422,20 @@ mod tests {
             if profile == Profile::Cases {
                 cases_spec(&mut spec);
             }
-            if profile == Profile::Blind {
+            let owner = if profile == Profile::Blind {
                 spec["protocols"]["conv"]["roleViews"] = json!({"owner": {"view": "blind"}});
                 moves_spec(&mut spec);
-            }
+                json!({"by": "field", "field": "area"})
+            } else {
+                json!({"by": "all"})
+            };
+            let lead = if profile == Profile::Acks {
+                json!({"by": "ancestor", "protocol": "conv"})
+            } else {
+                json!({"by": "field", "field": "project"})
+            };
+            spec["roster"]["bindings"] =
+                json!({"cos": {"by": "all"}, "owner": owner, "lead": lead});
             let stored = StoredInstallationSpec::from_json_str(&spec.to_string());
             stored.unwrap().admit().unwrap()
         })
@@ -454,18 +465,9 @@ mod tests {
         let area = payload(&[("area", "alpha")]);
         let root = eng.open_case(&ProtocolName::new("conv").unwrap(), area);
         let root = root.unwrap().case_id;
-        let reader = SeatKey::Case {
-            case_id: root.clone(),
-        };
-        let bindings = [
-            ("cos", SeatKey::All),
-            ("owner", SeatKey::All),
-            ("lead", field("project", "alpha")),
-        ];
-        let blind = (profile == Profile::Blind).then_some(("owner", reader));
-        let keyed = keyed_seats(profile, root);
-        let bound = bindings.into_iter().chain(blind).chain(keyed);
-        let seats = bound.map(|(r, b)| eng.bind_seat(role(r), b).unwrap().seat_id);
+        let keys = seat_keys(&eng, profile, &root);
+        let seats = keys.into_iter();
+        let seats = seats.map(|(r, b)| eng.bind_seat(role(r), b).unwrap().seat_id);
         let seats: Vec<SeatId> = seats.collect();
         late.set(late_seat(seats.len()));
         World {
@@ -641,14 +643,14 @@ mod tests {
 
     fn story(path: &[Op]) -> String {
         let mut w = build(&path[..1]);
-        let (reader, keyed) = if matches!(path[0], Op::Start(Profile::Blind)) {
-            (", owner@c-000001", ", owner@area=alpha")
-        } else {
-            ("", "")
+        let seats = match w.profile {
+            Profile::Acks => "owner, lead@conv:c-000001",
+            Profile::Blind => {
+                "owner@area=alpha, lead@project=alpha, owner@c-000001, lead@project=beta"
+            }
+            Profile::Base | Profile::Cases => "owner, lead@project=alpha, lead@project=beta",
         };
-        let mut steps = vec![format!(
-            "open conv area=alpha; seat cos, owner, lead@project=alpha{reader}, lead@project=beta, lead@conv:c-000001{keyed}"
-        )];
+        let mut steps = vec![format!("open conv area=alpha; seat cos, {seats}")];
         for op in &path[1..] {
             steps.push(describe(&w, *op));
             drop(apply(&mut w, *op));
@@ -660,16 +662,34 @@ mod tests {
         u64::try_from(starting).unwrap().checked_add(1).unwrap()
     }
 
-    fn keyed_seats(profile: Profile, root: CaseId) -> Vec<(&'static str, SeatKey)> {
-        let area = SeatKey::Ancestor {
-            protocol: ProtocolName::new("conv").unwrap(),
-            case_id: root,
+    fn seat_keys(eng: &Eng, profile: Profile, root: &CaseId) -> Vec<(&'static str, SeatKey)> {
+        let blind = profile == Profile::Blind;
+        let owner = if blind {
+            eng.seat_key_for(&role("owner"), root).unwrap()
+        } else {
+            SeatKey::All
         };
-        let mut keyed = vec![("lead", field("project", "beta")), ("lead", area)];
-        if profile == Profile::Blind {
-            keyed.push(("owner", field("area", "alpha")));
+        let keyed = if blind {
+            field("area", "alpha")
+        } else {
+            owner.clone()
+        };
+        let mut keys = vec![("cos", SeatKey::All), ("owner", keyed)];
+        if profile == Profile::Acks {
+            let conv = ProtocolName::new("conv").unwrap();
+            keys.push((
+                "lead",
+                SeatKey::Ancestor {
+                    protocol: conv,
+                    case_id: root.clone(),
+                },
+            ));
+            return keys;
         }
-        keyed
+        keys.push(("lead", field("project", "alpha")));
+        keys.extend(blind.then_some(("owner", owner)));
+        keys.push(("lead", field("project", "beta")));
+        keys
     }
 
     fn field(name: &str, value: &str) -> SeatKey {
@@ -1134,6 +1154,22 @@ mod tests {
     }
 
     fn check_children(eng: &Eng, path: &[Op]) {
+        let mut at: BTreeMap<(&str, CaseId), usize> = BTreeMap::new();
+        let trail = facts(&eng.store().read_all().unwrap());
+        for (i, fact) in trail.iter().enumerate() {
+            let kind = if matches!(fact, Fact::CaseOpened { .. }) {
+                "opened"
+            } else if matches!(fact, Fact::CaseClosed { .. } | Fact::CaseCancelled { .. }) {
+                "ended"
+            } else {
+                continue;
+            };
+            at.entry((kind, fact.case_id().unwrap().clone()))
+                .or_insert(i);
+        }
+        let opened_before_end = |c: &CaseSnapshot, end: &CaseId| {
+            at[&("opened", c.id().clone())] < at[&("ended", end.clone())]
+        };
         for snap in eng.snapshots().values() {
             if snap.phase() == CasePhase::FinalPendingEffects {
                 let d = format!("{} rests with effects pending", snap.id());
@@ -1144,7 +1180,7 @@ mod tests {
             }
             if let Some(open) = descendants(eng, snap.id())
                 .iter()
-                .find(|c| !ended(c.phase()))
+                .find(|c| !ended(c.phase()) && opened_before_end(c, snap.id()))
             {
                 let d = format!("{} ended while {} is open", snap.id(), open.id());
                 violated("children end first", &d, path);
@@ -2222,6 +2258,10 @@ mod tests {
                 "cancelled parent of a child",
             ),
             (parent_is(CasePhase::Closed), "closed parent of a child"),
+            (
+                snap.protocol().as_str() == "missed" && parent.is_some_and(|p| ended(p.phase())),
+                "miss case under an ended case",
+            ),
         ]
         .into_iter()
         .filter_map(|(hit, label)| hit.then_some(label))

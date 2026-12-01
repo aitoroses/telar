@@ -177,6 +177,7 @@
     }
   },
   "roster": {
+    "bindings": {"lead": {"by": "all"}, "writer": {"by": "all"}},
     "seating": {},
     "caps": {},
     "grants": {}
