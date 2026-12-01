@@ -1,0 +1,119 @@
+name: formal
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_HOME: /home/runner/.cargo
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: formal-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      core: ${{ steps.affected.outputs.core }}
+      shards: ${{ steps.shards.outputs.shards }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: affected
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          git rev-parse HEAD
+          core=true
+          if [ "$EVENT" = pull_request ]; then
+            core=false
+            while IFS= read -r file; do
+              case "$file" in
+                crates/telar-core/* | Cargo.lock | rust-toolchain.toml | .claude/skills/core-formal/* | formal/* | \
+                  scripts/formal-mutants.sh | scripts/explore-lock.sh | justfile | .github/workflows/formal.yml) core=true ;;
+              esac
+            done < <(git diff --no-renames --name-only HEAD^1 HEAD)
+          fi
+          echo "core=$core" >>"$GITHUB_OUTPUT"
+      - name: docs only
+        if: steps.affected.outputs.core != 'true'
+        run: echo "no path the formal gate covers changed (the list is in the affected step); the formal jobs skip"
+      - id: shards
+        run: |
+          shards="$(find .claude/skills/core-formal/mutants -name '*.patch' -exec basename {} .patch \; | sort |
+            jq -Rsc 'split("\n") | map(select(. != "")) | to_entries | group_by(.key % 14) |
+              map({id: (.[0].key % 14 + 1), patches: (map(.value) | join(" "))})')"
+          echo "shards=$shards" >>"$GITHUB_OUTPUT"
+
+  formal:
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          install_args: just node pnpm cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: formal
+      - run: TELAR_EXPLORE_WORKERS="$(nproc)" just formal
+
+  mutants:
+    name: mutants ${{ matrix.shard.id }}
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 29
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          install_args: just
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: formal
+      - env:
+          PATCHES: ${{ matrix.shard.patches }}
+        run: |
+          git rev-parse HEAD
+          read -r -a names <<<"$PATCHES"
+          TELAR_EXPLORE_WORKERS="$(nproc)" just formal-mutants "${names[@]}"
+
+  formal-gate:
+    needs: [changes, formal, mutants]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          jq -e 'all(.[]; .result == "success" or .result == "skipped") and .changes.result == "success"' <<<"$NEEDS" >/dev/null
