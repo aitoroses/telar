@@ -34,7 +34,7 @@ pub use self::inbox::{SeatDelivery, SeatMessage};
 pub use self::queries::{
     AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,
 };
-pub use self::read::{CaseDoc, ReadScope, ReadSnapshot, SeatDoc, SeatFilter};
+pub use self::read::{AwaitedCase, CaseDoc, ReadScope, ReadSnapshot, SeatDoc, SeatFilter};
 pub use self::refusal::Refusal;
 
 use self::acks::{apply_ack_missed, apply_miss_open_refused, restage_batch};
@@ -48,7 +48,7 @@ use self::engine::NextCounters;
 use self::queries::{compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use self::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
 use self::rule_version::{OpenRules, batch_version};
-use self::steps::apply_step_taken_t5a;
+use self::steps::{apply_step_taken_t5a, cases_awaiting};
 use crate::protocol::{
     ActionId, ArgValue, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckKind,
     ClassName, DataMap, ExactJson, FactId, JsonInteger, MessageKindName, NeedSpec, NonEmptyString,
@@ -57,7 +57,7 @@ use crate::protocol::{
 };
 use crate::seat::{Principal, SeatId, SeatLabels, SeatRecord, SeatView, SeatingCase};
 use crate::trail::{
-    AnswerShape, BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation,
+    AnswerShape, BatchId, CheckMethod, ChildEndOutcome, Entry, Evidence, ExtensionObservation,
     ExtensionPoint, Fact, Seq, SourceEvent, StepIndex, StoreError, StoredEntry, TrailError,
     TrailStore,
 };
@@ -181,10 +181,12 @@ impl CaseSnapshot {
 pub enum ActionOutcome {
     Succeeded {
         output: ExactJson,
+        evidence: Option<Evidence>,
     },
     Failed {
         code: NonEmptyString,
         output: ExactJson,
+        evidence: Option<Evidence>,
     },
 }
 
@@ -939,6 +941,8 @@ pub(super) fn apply_entry_to_table(
     }
     let touched = touched_cases(table, entry.fact());
     table.batch_touched.extend(touched);
+    let waiters = cases_awaiting(artifacts, table, entry.fact());
+    table.batch_touched.extend(waiters);
     Ok(())
 }
 
@@ -1340,6 +1344,7 @@ pub(super) fn collect_resolved_checks(
             NeedSpec::Answer { .. }
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }
+            | NeedSpec::CasesEnded { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }

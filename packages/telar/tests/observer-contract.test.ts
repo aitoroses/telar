@@ -93,6 +93,20 @@ describe("the observer contract", () => {
     }).map((v) => v.rule);
     expect(rules).toEqual(expect.arrayContaining(["evidence", "pure"]));
   });
+
+  it("refuses non-canonical evidence.at with the canonical format in the message", () => {
+    const badAt = defineObserver({
+      id: "acme/observe/bad-at/1",
+      params: flagParams,
+      observe: () => ({ ok: true, evidence: { at: "2026-11-30T10:00:00Z" } }),
+    });
+    const [v] = checkObserver(badAt, {
+      params: { executable: "flags" },
+      cases: [{ check: "launch", args: {}, ok: true }],
+    });
+    expect(v?.rule).toBe("evidence");
+    expect(v?.message).toContain("YYYY-MM-DDTHH:MM:SS.sssZ");
+  });
 });
 
 describe("an installation's observers", () => {

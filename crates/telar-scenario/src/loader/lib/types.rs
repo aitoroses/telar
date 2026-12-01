@@ -7,7 +7,7 @@ use telar_core::protocol::{
     NamespacedName, NonEmptyString, ProtocolName, RoleName, StateName,
 };
 use telar_core::seat::SeatLabels;
-use telar_core::trail::CheckEvidence;
+use telar_core::trail::Evidence;
 use telar_core::world::{HttpMethod, NetworkScheme, TimestampMs};
 use telar_std::host::{RunnerReport, SourceInstance};
 
@@ -204,7 +204,7 @@ pub enum ScenarioInput {
         args: DataMap,
         outcome: CheckOutcome,
         hint: Option<String>,
-        evidence: Option<CheckEvidence>,
+        evidence: Option<Evidence>,
     },
     ClockAt(TimestampMs),
     ClockAdvanceMs(u64),

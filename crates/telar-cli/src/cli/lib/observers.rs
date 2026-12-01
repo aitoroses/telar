@@ -111,7 +111,9 @@ pub(super) fn observe_in_installation(
     parse_observer_answer(&reply).map_err(|detail| ErrorRecord {
         code: String::from("INVALID_OBSERVER_RESPONSE"),
         message: format!("{}: {detail}", observe.observer.as_str()),
-        fix: String::from("Return { ok: true | false | null, evidence? } from observe."),
+        fix: String::from(
+            "Return { ok: true | false | null, evidence? } with canonical UTC evidence.at (YYYY-MM-DDTHH:MM:SS.sssZ) and use evidence.durationMs (observers).",
+        ),
     })
 }
 

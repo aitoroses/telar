@@ -4,7 +4,8 @@ import {
   type AnyEvaluator,
   type EvaluatorArgs,
 } from "./evaluator.js";
-import { isValidObserverId, type AnyObserver, type Evidence, type Observed } from "./observer.js";
+import { evidenceProblems, workEvidenceProblems } from "./evidence.js";
+import { isValidObserverId, type AnyObserver, type Observed } from "./observer.js";
 import { isValidActionId, type RunnableAction } from "./pieces.js";
 import { fakeRead } from "./read.js";
 import { PowerError, hostWorldPowers, type WorldPowers } from "./powers.js";
@@ -138,24 +139,6 @@ export interface ObserverFixture {
   readonly cases: readonly ObserverCase[];
 }
 
-function evidenceProblems(evidence: Evidence): string[] {
-  const out: string[] = [];
-  for (const ref of evidence.refs ?? []) {
-    if (typeof ref.kind !== "string" || ref.kind.length === 0) out.push("a ref needs a kind");
-  }
-  const { status, durationMs, readings } = evidence;
-  if (status !== undefined && (!Number.isInteger(status) || status < 100 || status > 599)) {
-    out.push(`status ${String(status)} is not an HTTP status`);
-  }
-  if (durationMs !== undefined && (!Number.isInteger(durationMs) || durationMs < 0)) {
-    out.push(`durationMs ${String(durationMs)} is not a non-negative integer`);
-  }
-  for (const [name, value] of Object.entries(readings ?? {})) {
-    if (!Number.isFinite(value)) out.push(`reading ${name} is not a finite number`);
-  }
-  return out;
-}
-
 /**
  * The observer contract: the behaviour telar's host relies on from every observer, std or not.
  * Each case observes one check in a world the case supplies, and names the answer it expects.
@@ -261,7 +244,7 @@ const DEFAULT_SEAT: RunnerSeatRef = {
 };
 const RUNNER_STATES: ReadonlySet<string> = new Set(["working", "idle", "ended"]);
 const REPORT_KEYS: ReadonlySet<string> = new Set(["ref", "state", "holder", "work"]);
-const WORK_KEYS: ReadonlySet<string> = new Set(["id", "startedAt", "endedAt", "readings"]);
+const WORK_KEYS: ReadonlySet<string> = new Set(["id", "startedAt", "endedAt", "evidence"]);
 const refuseRead = (): never => {
   throw new PowerError("GRANT_REFUSED", "read is not granted");
 };
@@ -293,17 +276,14 @@ function checkKeys(
 function checkWorkItem(item: unknown, seen: Set<string>, out: ContractViolation[]): void {
   if (!isRec(item)) return void out.push({ rule: "work", message: "work item must be an object" });
   checkKeys(item, WORK_KEYS, "work", out);
-  const { id, startedAt, endedAt, readings } = item;
+  const { id, startedAt, endedAt, evidence } = item;
   if (typeof id !== "string" || !id)
     return void out.push({ rule: "work", message: "work item requires non-empty id" });
   if (typeof startedAt !== "string" || !startedAt || typeof endedAt !== "string" || !endedAt)
     out.push({ rule: "work", message: `${id} requires non-empty startedAt and endedAt` });
-  if (readings !== undefined && !isRec(readings))
-    out.push({ rule: "work", message: `${id} readings must be an object` });
-  else if (readings !== undefined) {
-    for (const [k, v] of Object.entries(readings)) {
-      if (!k || typeof v !== "number" || !Number.isFinite(v))
-        out.push({ rule: "work", message: `${id} reading ${JSON.stringify(k)} must be finite` });
+  if (evidence !== undefined) {
+    for (const problem of workEvidenceProblems(evidence)) {
+      out.push({ rule: "work", message: `${id}: ${problem}` });
     }
   }
   seen.add(id);

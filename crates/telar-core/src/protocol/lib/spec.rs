@@ -108,6 +108,7 @@ pub enum SpecProblemKind {
     BindingFieldWritten,
     BindingAncestorNotAbove,
     BindingAncestorRoot,
+    CasesEndedFieldNotCaseRefs,
 }
 
 impl SpecProblemKind {
@@ -126,6 +127,7 @@ impl SpecProblemKind {
             Self::BindingFieldWritten => "BINDING_FIELD_WRITTEN",
             Self::BindingAncestorNotAbove => "BINDING_ANCESTOR_NOT_ABOVE",
             Self::BindingAncestorRoot => "BINDING_ANCESTOR_ROOT",
+            Self::CasesEndedFieldNotCaseRefs => "CASES_ENDED_FIELD_NOT_CASE_REFS",
         }
     }
 }
@@ -522,6 +524,9 @@ pub enum NeedSpec {
     BoundReached {
         step: StepName,
     },
+    CasesEnded {
+        field: FieldName,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -647,6 +652,7 @@ impl StepSpec {
             | NeedSpec::Any { .. }
             | NeedSpec::Answer { .. }
             | NeedSpec::Children { .. }
+            | NeedSpec::CasesEnded { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => None,
         })
@@ -682,6 +688,7 @@ fn collect_message_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<MessageNeedRef
             NeedSpec::Check { .. }
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }
+            | NeedSpec::CasesEnded { .. }
             | NeedSpec::Answer { .. }
             | NeedSpec::BoundReached { .. } => {}
         }
@@ -701,6 +708,7 @@ fn collect_answer_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<AnswerNeedRef<'
             NeedSpec::Check { .. }
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }
+            | NeedSpec::CasesEnded { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }

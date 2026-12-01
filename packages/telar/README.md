@@ -193,6 +193,8 @@ const exchanges = bound("exchanges", {
 
 ### 8. Needs and effects
 
+`casesEnded({ field })` holds when every case id in the named `t.array(caseRef)` data field has ended (closed or cancelled), the same terms as `childrenEnded`. The cases need not be children. An empty array holds. An unset optional field does not hold, and an id that names no case never holds, so a typo keeps the step waiting and the case shows as waiting on other cases, not on a seat. Admission refuses with `CASES_ENDED_FIELD_NOT_CASE_REFS` at `<step>.needs[i].field` when the field is absent from the protocol's data or is not an array of `caseRef` (strings branded `CaseRef`).
+
 ```ts
 import {
   answer,
@@ -200,6 +202,7 @@ import {
   append,
   authorize,
   boundReached,
+  casesEnded,
   childrenEnded,
   childrenEndedIn,
   childrenIn,
@@ -219,6 +222,7 @@ authorize(irreversible);
 authorize.fromField(caseData.area, [decideAsUser, irreversible]);
 ciGreen({ repo: caseData.area, head: fromAnswer("head") });
 childrenEnded({ allowEmpty: true });
+casesEnded({ field: caseData.after });
 childrenIn(missedAck, "open", { allowEmpty: false });
 childrenEndedIn(missedAck, "closed", {
   where: { childField: "subject", parentField: caseData.area },

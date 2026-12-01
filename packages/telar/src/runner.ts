@@ -1,3 +1,4 @@
+import type { WorkEvidence } from "./evidence.js";
 import type { WorldPowers } from "./powers.js";
 import type { SeatKey } from "./seating.js";
 import type { StandardSchema, StandardSchemaIssue } from "./standard-schema.js";
@@ -24,21 +25,11 @@ export interface RunnerHolder {
   readonly [key: string]: string | undefined;
 }
 
-export interface RunnerReadings {
-  readonly "tokens.input"?: number | undefined;
-  readonly "tokens.output"?: number | undefined;
-  readonly "tokens.cacheRead"?: number | undefined;
-  readonly "tokens.cacheWrite"?: number | undefined;
-  readonly usd?: number | undefined;
-  readonly durationMs?: number | undefined;
-  readonly [key: string]: number | undefined;
-}
-
 export interface RunnerWork {
   readonly id: string;
   readonly startedAt: string;
   readonly endedAt: string;
-  readonly readings: RunnerReadings;
+  readonly evidence?: WorkEvidence | undefined;
 }
 
 export interface RunnerReport {

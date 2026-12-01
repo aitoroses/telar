@@ -1,21 +1,10 @@
+import type { Evidence, EvidenceRef } from "./evidence.js";
 import type { WorldPowers } from "./powers.js";
 import { validateStandard, type RunnerOptionIssue, type RunnerOptionValidation } from "./runner.js";
 import type { StandardSchema } from "./standard-schema.js";
 
+export type { Evidence, EvidenceRef };
 export type ObserverId = `${string}/observe/${string}/${number}`;
-
-export interface EvidenceRef {
-  readonly kind: string;
-  readonly id?: string;
-  readonly url?: string;
-}
-
-export interface Evidence {
-  readonly refs?: readonly EvidenceRef[];
-  readonly status?: number;
-  readonly durationMs?: number;
-  readonly readings?: Readonly<Record<string, number>>;
-}
 
 /** What the world says about a check: `ok: null` means "not yet" and writes nothing. */
 export interface Observed {

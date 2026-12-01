@@ -265,6 +265,9 @@ export function childrenEndedIn<F extends string>(
   state: NoInfer<F>,
   opts: { readonly where?: ChildFilterInput; readonly allowEmpty: boolean },
 ): Need;
+export function casesEnded(opts: {
+  readonly field: FieldRef<string, readonly CaseRef[] | undefined>;
+}): Need;
 export function received(
   msgKind: AnyMessageKind,
   opts: { readonly from: AnyRole | NonEmpty<AnyRole> },
@@ -361,6 +364,7 @@ import {
   authorize,
   bound,
   cause,
+  casesEnded,
   childrenEnded,
   childrenEndedIn,
   contract,
@@ -659,7 +663,7 @@ const release = protocol("release", {
 
 | Layer | Enforces |
 |---|---|
-| **`tsrs` (compile time)** | `from`, `to`, `start`, `final` belong to `states`; `answer` variants belong to the union contract; `seatLabel` key/values belong to the role; `childrenEndedIn` names a final state; `check`/`action`/`emit` args match declared input/payload keys and types; `append` targets an array field; `message` template holes belong to payload fields; `anyOf` has >= 2 needs |
+| **`tsrs` (compile time)** | `from`, `to`, `start`, `final` belong to `states`; `answer` variants belong to the union contract; `seatLabel` key/values belong to the role; `childrenEndedIn` names a final state; `casesEnded` names a `CaseRef[]` field; `check`/`action`/`emit` args match declared input/payload keys and types; `append` targets an array field; `message` template holes belong to payload fields; `anyOf` has >= 2 needs |
 | **`compile()` (runtime)** | Identifier/namespaced/validator regexes; positive integers and finite bounds; no conflicting duplicate names (schemas, roles, classes, checks, actions, messages, steps, bounds); logic-less message templates; `root` in `protocols`, `governedBy` in `classes`; emits valid `TelarSpecV1` |
 | **`telar-core` admission** | Graph reachability, unbounded cycles, ambiguous role debt shapes, unpayable authorizations, ack deadline/miss-action field fit, canonical JCS hashing |
 
