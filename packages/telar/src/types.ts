@@ -308,6 +308,7 @@ export interface ProtocolDecl {
   readonly states: readonly [string, string, ...string[]];
   readonly start: string;
   readonly final: NonEmpty<string>;
+  readonly standing?: readonly string[];
   readonly data: string;
   readonly openData?: string;
   readonly engineManagedFields?: Rec<EngineManagedFieldPolicy>;

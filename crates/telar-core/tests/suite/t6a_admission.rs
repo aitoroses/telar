@@ -3,9 +3,9 @@ mod tests {
     use serde_json::{Value, json};
     use telar_core::protocol::{
         Audience, CasesSpec, ExactJson, FieldProblem, InstallationSpec, JsonPointer, MaxLength,
-        NamespacedName, NonEmptyString, ProblemCode, SchemaName, SpecProblem,
-        StoredInstallationSpec, TypeSchemaKind, ValidatorId, ValidatorRegistry, ValueValidator,
-        parse_exact_json, parse_strict_json, validate_value,
+        NamespacedName, NonEmptyString, ProblemCode, ProtocolName, SchemaName, SpecProblem,
+        StateName, StoredInstallationSpec, TypeSchemaKind, ValidatorId, ValidatorRegistry,
+        ValueValidator, parse_exact_json, parse_strict_json, validate_value,
     };
 
     const VECTORS_JSON: &str =
@@ -204,5 +204,45 @@ mod tests {
         unknown_hook["hooks"] = json!({ "other": "guild.other" });
         let errs = admit(&unknown_hook).unwrap_err();
         assert!(errs.iter().any(|e| e.path == "hooks.other"));
+    }
+
+    #[test]
+    fn standing_states_admit_validate_and_preserve_cases_hash_when_omitted() {
+        let base = admit(&base_spec()).unwrap();
+        let mut with_standing = base_spec();
+        with_standing["protocols"]["release"]["standing"] = json!(["boarded"]);
+        let installed = admit(&with_standing).unwrap();
+        let proto = &installed.cases().protocols()[&ProtocolName::new("release").unwrap()];
+        assert!(proto.is_standing(&StateName::new("boarded").unwrap()));
+        assert!(!proto.is_standing(&StateName::new("verified").unwrap()));
+        assert!(!proto.is_standing(&StateName::new("released").unwrap()));
+        assert_ne!(installed.cases().cases_hash(), base.cases().cases_hash());
+        let rt = CasesSpec::from_canonical_json(installed.cases().canonical_cases_json()).unwrap();
+        assert_eq!(rt.cases_hash(), installed.cases().cases_hash());
+
+        let mut unknown = base_spec();
+        unknown["protocols"]["release"]["standing"] = json!(["ghost"]);
+        let errs = admit(&unknown).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.path == "protocols.release.standing[0]"),
+            "{errs:?}"
+        );
+
+        let mut final_state = base_spec();
+        final_state["protocols"]["release"]["standing"] = json!(["released"]);
+        let errs = admit(&final_state).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.path == "protocols.release.standing[0]"),
+            "{errs:?}"
+        );
+
+        let mut dup = base_spec();
+        dup["protocols"]["release"]["standing"] = json!(["boarded", "boarded"]);
+        assert!(admit(&dup).is_err());
+
+        let omitted = admit(&base_spec()).unwrap();
+        assert_eq!(omitted.cases().cases_hash(), base.cases().cases_hash());
     }
 }

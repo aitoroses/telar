@@ -149,4 +149,64 @@ describe("compile() structural validation", () => {
     expect(compile(minimalInst({ rules })).rules).toEqual(rules);
     expect(() => compile(minimalInst({ rules: { bad: Number.NaN } }))).toThrow(/non-finite number/);
   });
+
+  it("validates standing states and omits standing from wire JSON when empty", () => {
+    const omitted = compile(minimalInst());
+    const omittedRoot = omitted.protocols["root"];
+    expect(omittedRoot).toBeDefined();
+    expect(omittedRoot !== undefined && "standing" in omittedRoot).toBe(false);
+
+    const emptyStanding = protocol("root", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      standing: [],
+      data: baseData,
+      steps: [step("close", { from: "open", to: "done" })],
+    });
+    const compiledEmpty = compile(minimalInst({ root: emptyStanding, protocols: [emptyStanding] }));
+    const emptyRoot = compiledEmpty.protocols["root"];
+    expect(emptyRoot !== undefined && "standing" in emptyRoot).toBe(false);
+    expect(compiledEmpty).toEqual(omitted);
+
+    const valid = protocol("root", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      standing: ["open"],
+      data: baseData,
+      steps: [step("close", { from: "open", to: "done" })],
+    });
+    const compiledValid = compile(minimalInst({ root: valid, protocols: [valid] }));
+    expect(compiledValid.protocols["root"]?.standing).toEqual(["open"]);
+
+    const withFinal = protocol("root", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      standing: ["done"],
+      data: baseData,
+      steps: [step("close", { from: "open", to: "done" })],
+    });
+    expect(() => compile(minimalInst({ root: withFinal, protocols: [withFinal] }))).toThrow(
+      /standing state .* cannot be final/,
+    );
+
+    const withDup = protocol("root", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      standing: ["open", "open"],
+      data: baseData,
+      steps: [step("close", { from: "open", to: "done" })],
+    });
+    expect(() => compile(minimalInst({ root: withDup, protocols: [withDup] }))).toThrow(
+      /duplicate standing state/,
+    );
+
+    const withUnknown = { ...valid, standing: ["ghost"] };
+    expect(() => compile(minimalInst({ root: withUnknown, protocols: [withUnknown] }))).toThrow(
+      /standing state .* not in states/,
+    );
+  });
 });
