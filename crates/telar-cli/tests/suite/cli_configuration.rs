@@ -24,12 +24,14 @@ mod tests {
   set,
   step,
   t,
+  type Seating,
 } from "telar/spec";
 import { choiceKind, judgmentProtocol, ladder, withRungLabels } from "telar/std";
 import { scenario } from "telar/scenario";
 
 interface DemoConfig {
   readonly name: string;
+  readonly seating?: Seating;
 }
 
 const reviewerBase = role("reviewer", { view: "blind" });
@@ -191,7 +193,7 @@ export function call(frame: CallFrame) {
             r#"
 import { score } from "./installation.mjs";
 import { name } from "./project.ts";
-const cfg = score.config({ name });
+const cfg = score.config({ name, seating: { roles: { lead: { manual: true } } } });
 export default cfg;
 "#,
         )
@@ -377,7 +379,7 @@ export default cfg;
             assert_eq!(
                 fs::read_to_string(dir.join("telar.config.ts")).unwrap(),
                 format!(
-                    "import {{ \"{name}\" as installation }} from \"./installation.ts\";\n\nexport default installation.config({{ name: \"{name}\" }});\n"
+                    "import {{ \"{name}\" as installation }} from \"./installation.ts\";\n\nexport default installation.config({{\n  name: \"{name}\",\n  seating: {{\n    roles: {{\n      reviewer: {{ manual: true }},\n      user: {{ manual: true }},\n    }},\n  }},\n}});\n"
                 )
             );
 

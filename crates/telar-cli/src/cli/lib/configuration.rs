@@ -1,3 +1,4 @@
+use super::config::parse_seating;
 use super::config_imports::{ImportRef, exports_declare, exports_value, parse_imports};
 use super::home::files_for_dir;
 use super::installation::{
@@ -9,7 +10,7 @@ use super::js_transport::{JsFactory, JsTransport, WorldStubs, installation_capab
 use super::observers::validate_observers_with_installation;
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::{GitHubRelease, telar_cache};
-use super::runner_impl::validate_seating_with_installation;
+use super::runner_impl::{uncovered_owing_roles, validate_seating_with_installation};
 use super::sdk::{
     PathMapping, TYPES_DIR, add_sdk_types, is_sdk_module_key, is_sdk_specifier,
     materialize_sdk_types, sdk_js_modules,
@@ -183,19 +184,80 @@ fn init(source: &str, cwd: &Path) -> Result<(), ConfigFailure> {
     let bytes = read_module_in(cwd, source).map_err(|err| unreadable_installation(source, err))?;
     let module = prepare_module(source, verify_source(source, &bytes)?)?;
     let lock = candidate_lock([(source, bytes.as_slice())])?;
-    let (namespace, _) = plugin_factory(source, module)?;
+    let (namespace, _) = plugin_factory(source, module.clone())?;
     let text = str::from_utf8(&bytes).map_err(|err| format!("{source}: {err}"))?;
     require_named_export(source, text, namespace.as_str())?;
     let name = serde_json::to_string(namespace.as_str()).map_err(|err| err.to_string())?;
     let specifier = serde_json::to_string(source).map_err(|err| err.to_string())?;
-    let config = format!(
+    let minimal = format!(
         "import {{ {name} as installation }} from {specifier};\n\nexport default installation.config({{ name: {name} }});\n"
     );
+    let uncovered = init_uncovered_roles(cwd, &minimal, &module, namespace.as_str());
+    let config = render_init_config(&name, &specifier, &uncovered)?;
     let path_mappings = write_editor_types(&files, [source])?;
     let ts_config = add_types_paths(&path_mappings)?;
     write_if_same(&files, TS_CONFIG_PATH, &ts_config)?;
     write_if_same(&files, LOCK, &lock)?;
     Ok(write_if_same(&files, path, &config)?)
+}
+
+fn init_uncovered_roles(
+    cwd: &Path,
+    minimal_config: &str,
+    module: &VerifiedModule,
+    namespace: &str,
+) -> Vec<String> {
+    let config = collect_modules(cwd, minimal_config)
+        .and_then(|collected| evaluate_for_check(minimal_config, &collected))
+        .map_or_else(|_| json!({ "name": namespace }), |ev| ev.config);
+    let Ok(mut transport) = JsTransport::open(module, CallDeadline::default_call()) else {
+        return Vec::new();
+    };
+    let Ok(raw_spec) = installation_call(&mut transport, "install:spec", &config) else {
+        return Vec::new();
+    };
+    let Ok(spec) = admit_spec(&raw_spec) else {
+        return Vec::new();
+    };
+    let seating = parse_exact_json(&config.to_string())
+        .ok()
+        .and_then(|exact| parse_seating(exact.get("seating")).ok())
+        .unwrap_or_default();
+    uncovered_owing_roles(&seating, &spec)
+}
+
+fn is_ts_ident(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn render_init_config(
+    quoted_name: &str,
+    quoted_specifier: &str,
+    uncovered: &[String],
+) -> Result<String, String> {
+    if uncovered.is_empty() {
+        return Ok(format!(
+            "import {{ {quoted_name} as installation }} from {quoted_specifier};\n\nexport default installation.config({{ name: {quoted_name} }});\n"
+        ));
+    }
+    let mut role_lines = Vec::with_capacity(uncovered.len());
+    for role in uncovered {
+        let key = if is_ts_ident(role) {
+            role.clone()
+        } else {
+            serde_json::to_string(role).map_err(|err| err.to_string())?
+        };
+        role_lines.push(format!("      {key}: {{ manual: true }},"));
+    }
+    let roles = role_lines.join("\n");
+    Ok(format!(
+        "import {{ {quoted_name} as installation }} from {quoted_specifier};\n\nexport default installation.config({{\n  name: {quoted_name},\n  seating: {{\n    roles: {{\n{roles}\n    }},\n  }},\n}});\n"
+    ))
 }
 
 fn write_editor_types<'a>(
@@ -260,7 +322,7 @@ fn admit_world(
     spec: &InstallationSpec,
 ) -> Result<(), Refusal> {
     admit_seam_ids(spec)?;
-    validate_seating_with_installation(transport, config)?;
+    validate_seating_with_installation(transport, config, spec)?;
     validate_sources_with_installation(transport, config, spec)?;
     validate_observers_with_installation(transport, spec)?;
     admit_installation_actions(transport, spec)

@@ -22,4 +22,6 @@ The team's own modules, such as helpers that `telar.config.ts` imports, are not 
 
 When the installation imports no longer match the lock, `telar check` refuses with `LOCK_STALE`. Run `telar update`, review the hashes it prints, then run `telar check`.
 
+When the locked installation's `cases` hash differs from the version adopted on the trail, `telar host` refuses before opening any case with `ADOPT_NEEDED` and the fix `run telar adopt`.
+
 An older lock can hold entries for modules that this scope no longer pins. Until `telar update` drops them, a module that still has an entry is checked against it when telar loads it, and `telar check` refuses with `LOCK_STALE`.
