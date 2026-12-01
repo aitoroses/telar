@@ -143,4 +143,10 @@ describe("compile() structural validation", () => {
       /unknown template placeholder/,
     );
   });
+
+  it("emits JSON object rules and rejects non-finite rule values", () => {
+    const rules = { projects: { demo: { defaultBranch: "main" } } };
+    expect(compile(minimalInst({ rules })).rules).toEqual(rules);
+    expect(() => compile(minimalInst({ rules: { bad: Number.NaN } }))).toThrow(/non-finite number/);
+  });
 });

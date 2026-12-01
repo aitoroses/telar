@@ -32,4 +32,10 @@ describe("fakeRead", () => {
     const read = fakeRead({ rows: { "case-ids": [{ id: 7 }] } });
     expect(() => read.query(caseIds, {})).toThrow(/ROW_DECODE_ERROR|id must be a string/);
   });
+
+  it("answers read.rules with the given rules and defaults to an empty object", () => {
+    expect(fakeRead().rules()).toEqual({});
+    const rules = { projects: { demo: { repos: [{ id: "app", defaultBranch: "main" }] } } };
+    expect(fakeRead({ rules }).rules()).toEqual(rules);
+  });
 });

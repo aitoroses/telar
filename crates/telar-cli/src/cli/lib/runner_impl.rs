@@ -46,26 +46,43 @@ impl<'a> RunnerRegistry<'a> {
         }
     }
 
-    pub(super) fn wake(&self, id: &str, req: &WakeRequest<'_>) -> Result<RunnerReport, String> {
-        self.with_js(|js| js.wake_id(id, req))
+    pub(super) fn wake<S: TrailStore, C: Clock>(
+        &self,
+        engine: &Engine<S, C>,
+        id: &str,
+        req: &WakeRequest<'_>,
+    ) -> Result<RunnerReport, String> {
+        self.with_seat_view(engine, &req.seat.seat, |js| js.wake_id(id, req))
     }
 
-    pub(super) fn poll(&self, id: &str, req: &PollRequest<'_>) -> Result<RunnerReport, String> {
-        self.with_js(|js| js.poll_id(id, req))
-    }
-
-    pub(super) fn end(&self, id: &str, req: &EndRequest<'_>) -> Result<(), String> {
-        self.with_js(|js| js.end_id(id, req))
-    }
-
-    pub(super) fn read_as<S: TrailStore, C: Clock>(
+    pub(super) fn poll<S: TrailStore, C: Clock>(
         &self,
         engine: &Engine<S, C>,
         seat: &str,
+        id: &str,
+        req: &PollRequest<'_>,
+    ) -> Result<RunnerReport, String> {
+        self.with_seat_view(engine, seat, |js| js.poll_id(id, req))
+    }
+
+    pub(super) fn end<S: TrailStore, C: Clock>(
+        &self,
+        engine: &Engine<S, C>,
+        id: &str,
+        req: &EndRequest<'_>,
     ) -> Result<(), String> {
+        self.with_seat_view(engine, &req.seat.seat, |js| js.end_id(id, req))
+    }
+
+    fn with_seat_view<S: TrailStore, C: Clock, T>(
+        &self,
+        engine: &Engine<S, C>,
+        seat: &str,
+        f: impl FnOnce(&mut InstallationWorld) -> Result<T, String>,
+    ) -> Result<T, String> {
         self.with_js(|js| {
             js.read_as(engine, seat);
-            Ok(())
+            f(js)
         })
     }
 
@@ -512,6 +529,7 @@ impl InstallationWorld {
         let Some(reader) = &self.reader else {
             return;
         };
+        reader.set_rules(Some(data_map_to_value(engine.rules().data())));
         let view = SeatId::new(seat).ok().map(|id| {
             let principal = Principal::Seat(id);
             let viewed = Viewed {
@@ -575,7 +593,7 @@ impl InstallationWorld {
             transport.exchange(&frame, CallDeadline::default_call())
         });
         if let Some(reader) = &self.reader {
-            reader.set_view(None);
+            reader.clear_call();
         }
         let reply = granted
             .reply
