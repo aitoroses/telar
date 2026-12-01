@@ -508,4 +508,113 @@ export function call(frame) {
         assert!(answered.status.success(), "{}", stderr(&answered));
         replay(&home);
     }
+
+    fn bound_reached_scenario() -> Value {
+        json!({
+            "format": "telar.scenario/1",
+            "id": "t6a/cli-bound-reached",
+            "title": "CLI bound-reached persistence",
+            "spec": {
+                "format": "telar.spec/1", "name": "bound-cli", "governedBy": "ops",
+                "schemas": {
+                    "d": { "kind": "struct", "fields": { "project": { "schema": { "kind": "string", "nonEmpty": true } } } },
+                    "ans": {
+                        "kind": "union", "tag": "_tag",
+                        "variants": {
+                            "Reopen": { "kind": "struct", "fields": { "_tag": { "schema": { "kind": "literal", "value": "Reopen" } } } },
+                            "LoopEscalation": { "kind": "struct", "fields": {
+                                "_tag": { "schema": { "kind": "literal", "value": "LoopEscalation" } },
+                                "note": { "schema": { "kind": "string", "nonEmpty": true } }
+                            } },
+                            "Close": { "kind": "struct", "fields": { "_tag": { "schema": { "kind": "literal", "value": "Close" } } } }
+                        }
+                    }
+                },
+                "classes": { "ops": { "authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false } },
+                "roles": { "lead": { "view": "all" } },
+                "checks": {}, "actions": {}, "messages": {},
+                "root": "p",
+                "protocols": { "p": {
+                    "states": ["working", "escalated", "done"], "start": "working", "final": ["escalated", "done"],
+                    "data": "d", "children": [],
+                    "steps": [
+                        { "name": "reopen", "from": "working", "to": "working", "bound": { "max": 1, "onLimit": "lead" }, "needs": [{ "kind": "answer", "roles": ["lead"], "shape": "ans", "variants": ["Reopen"] }], "then": [] },
+                        { "name": "loop-escalation", "from": "working", "to": "escalated", "needs": [{ "kind": "bound-reached", "step": "reopen" }, { "kind": "answer", "roles": ["lead"], "shape": "ans", "variants": ["LoopEscalation"] }], "then": [] },
+                        { "name": "close", "from": "working", "to": "done", "needs": [{ "kind": "answer", "roles": ["lead"], "shape": "ans", "variants": ["Close"] }], "then": [] }
+                    ]
+                } },
+                "roster": { "seating": {}, "bindings": { "lead": { "by": "all" } }, "caps": {}, "grants": {} }
+            },
+            "steps": [
+                { "input": { "kind": "open", "protocol": "p", "scope": "alpha", "data": { "project": "alpha" }, "as": "c" } },
+                { "input": { "kind": "bind-seat", "role": "lead", "binding": "all", "as": "l" } }
+            ]
+        })
+    }
+
+    fn show_variants(home: &Home) -> Vec<String> {
+        let out = home.seat(LEAD).arg("show").output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let view: Value = serde_json::from_slice(&out.stdout).unwrap();
+        view["debts"][0]["variants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn bound_fact_count(trail: &Path) -> i64 {
+        rusqlite::Connection::open(trail)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM facts WHERE kind = 'bound-limit-reached'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn bound_reached_commits_fact_and_unlocks_escalation_while_dry_run_does_not() {
+        let home = seed("t6a-cli-bound-reached", &bound_reached_scenario(), None);
+        let trail = home.trail();
+        let reopen_path = home.root.join("reopen.json");
+        fs::write(&reopen_path, json!({ "_tag": "Reopen" }).to_string()).unwrap();
+
+        let first = answer_file(&home, &reopen_path, &[]);
+        assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+        assert!(String::from_utf8_lossy(&first.stdout).contains("ANSWER_RECORDED"));
+        let facts_after_first = fact_count(&trail);
+
+        let dry = dry_run(&home, &reopen_path);
+        assert_eq!(dry.status.code(), Some(1));
+        assert!(stderr(&dry).contains("BOUND_REACHED"), "{}", stderr(&dry));
+        assert_eq!(fact_count(&trail), facts_after_first);
+        assert_eq!(bound_fact_count(&trail), 0);
+        assert!(!show_variants(&home).contains(&String::from("LoopEscalation")));
+
+        let second = answer_file(&home, &reopen_path, &[]);
+        assert_eq!(second.status.code(), Some(1));
+        assert!(
+            stderr(&second).contains("BOUND_REACHED"),
+            "{}",
+            stderr(&second)
+        );
+        assert_eq!(fact_count(&trail), facts_after_first + 1);
+        assert_eq!(bound_fact_count(&trail), 1);
+
+        assert!(show_variants(&home).contains(&String::from("LoopEscalation")));
+
+        let esc_path = home.root.join("escalate.json");
+        fs::write(
+            &esc_path,
+            json!({ "_tag": "LoopEscalation", "note": "hit max reopen" }).to_string(),
+        )
+        .unwrap();
+        let escalated = answer_file(&home, &esc_path, &[]);
+        assert_eq!(escalated.status.code(), Some(0), "{}", stderr(&escalated));
+        assert!(String::from_utf8_lossy(&escalated.stdout).contains("ANSWER_RECORDED"));
+        replay(&home);
+    }
 }

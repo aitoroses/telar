@@ -138,6 +138,7 @@ export interface ProtocolRef<
   readonly name: Name;
   readonly states?: readonly S[];
   readonly final?: readonly F[];
+  readonly standing?: readonly S[];
 }
 
 export type AnyProtocolRef = ProtocolRef;
@@ -204,6 +205,7 @@ export interface Protocol<
   readonly states: readonly [S, S, ...S[]];
   readonly start: S;
   readonly final: NonEmpty<F>;
+  readonly standing?: readonly S[];
   readonly data: D;
   readonly dataName?: string;
   readonly openDataName?: string;
@@ -501,13 +503,18 @@ export function protocolRef<
   const F extends NoInfer<S> = S,
 >(
   name: Name,
-  def?: { readonly states?: readonly S[] | undefined; readonly final?: readonly F[] | undefined },
+  def?: {
+    readonly states?: readonly S[] | undefined;
+    readonly final?: readonly F[] | undefined;
+    readonly standing?: readonly S[] | undefined;
+  },
 ): ProtocolRef<Name, S, F> {
   return Object.freeze({
     kind: "protocol-ref",
     name,
     ...(def?.states !== undefined ? { states: Object.freeze([...def.states]) } : {}),
     ...(def?.final !== undefined ? { final: Object.freeze([...def.final]) } : {}),
+    ...(def?.standing !== undefined ? { standing: Object.freeze([...def.standing]) } : {}),
   });
 }
 
@@ -547,6 +554,7 @@ export function protocol<
     readonly states: readonly [S, S, ...S[]];
     readonly start: NoInfer<S>;
     readonly final: NonEmpty<F>;
+    readonly standing?: readonly NoInfer<S>[] | undefined;
     readonly data: D;
     readonly dataName?: string | undefined;
     readonly openDataName?: string | undefined;
@@ -579,6 +587,7 @@ export function protocol<
     states,
     start: def.start,
     final: freezeNonEmpty(def.final),
+    ...(def.standing !== undefined ? { standing: Object.freeze([...def.standing]) } : {}),
     data: def.data,
     ...(def.dataName !== undefined ? { dataName: def.dataName } : {}),
     ...(def.openDataName !== undefined ? { openDataName: def.openDataName } : {}),

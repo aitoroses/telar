@@ -169,6 +169,8 @@ struct RawProtocol {
     start: StateName,
     #[serde(rename = "final")]
     final_states: Vec<StateName>,
+    #[serde(default)]
+    standing: Vec<StateName>,
     data: SchemaName,
     open_data: Option<SchemaName>,
     #[serde(default)]
@@ -509,6 +511,7 @@ fn convert_protocol(
         states: raw.states,
         start: raw.start,
         final_states: raw.final_states,
+        standing_states: raw.standing,
         data_schema: raw.data,
         open_data: raw.open_data,
         engine_managed_fields,

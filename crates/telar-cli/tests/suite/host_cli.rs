@@ -207,8 +207,7 @@ function handleFakeRunner(req) {
       return r.err || { type: "answer", id: req.id, value: { ref: existing.id, state: "idle" } };
     }
     const title = `${prefix} ${seat.role}`;
-    const first = String(prompt).split("\n\n")[0] || "";
-    const spawned = run(["spawn", title], first, env);
+    const spawned = run(["spawn", title], prompt, env);
     return spawned.err || { type: "answer", id: req.id, value: { ref: spawned.stdout.trim(), state: "idle" } };
   }
   if (req.point === "runner:poll") {
@@ -283,7 +282,7 @@ function handleFakeRunner(req) {
                 "    ;;\n",
                 "  spawn)\n",
                 "    title=\"$2\"; prompt=\"$(cat)\"\n",
-                "    printf 'SPAWN seat=%s title=%s prompt=%s\\n' \"${{TELAR_SEAT:-}}\" \"$title\" \"$prompt\" >> \"$LOG\"\n",
+                "    printf 'SPAWN seat=%s title=%s prompt=%s\\n' \"${{TELAR_SEAT:-}}\" \"$title\" \"$(printf '%s' \"$prompt\" | tr '\\n' '|')\" >> \"$LOG\"\n",
                 "    printf '[{{\"id\":\"thread-1\",\"title\":\"%s\",\"status\":\"idle\",\"completedTurns\":0}}]\\n' \"$title\" > \"$STATE\"\n",
                 "    printf 'thread-1\\n'\n",
                 "    ;;\n",
@@ -443,6 +442,29 @@ export default {{
         assert!(world.read_log().contains("ARCHIVE thread=thread-1"));
     }
 
+    fn assert_spawn_prompt_once(log: &str) {
+        let telar_exe = fs::canonicalize(env!("CARGO_BIN_EXE_telar"))
+            .unwrap_or_else(|_| PathBuf::from(env!("CARGO_BIN_EXE_telar")));
+        let expected_show = format!("TELAR_SEAT=acme/s-000001 {} show", telar_exe.display());
+        let raw_show = format!(
+            "TELAR_SEAT=acme/s-000001 {} show",
+            env!("CARGO_BIN_EXE_telar")
+        );
+        let spawn_line = log
+            .lines()
+            .find(|l| l.starts_with("SPAWN seat=acme/s-000001"))
+            .unwrap_or_else(|| panic!("missing SPAWN line in: {log}"));
+        let show_count = spawn_line
+            .matches(&expected_show)
+            .count()
+            .max(spawn_line.matches(&raw_show).count());
+        assert!(
+            spawn_line.contains("You are seat acme/s-000001 of a telar installation.")
+                && show_count == 1,
+            "unexpected spawn log: {spawn_line}"
+        );
+    }
+
     #[test]
     fn outside_host_once_proves_h1_h2_h3_and_replays_incident_4_on_runner_world() {
         let world = FakeWorld::new("host-runner-outside");
@@ -462,20 +484,7 @@ export default {{
                 .join("telar/acme/told/s-000001.json")
                 .exists()
         );
-        let log = world.read_log();
-        let telar_exe = fs::canonicalize(env!("CARGO_BIN_EXE_telar"))
-            .unwrap_or_else(|_| PathBuf::from(env!("CARGO_BIN_EXE_telar")));
-        let expected_show = format!("TELAR_SEAT=acme/s-000001 {} show", telar_exe.display());
-        assert!(log.contains("SPAWN seat=acme/s-000001"));
-        assert!(
-            log.contains("You are seat acme/s-000001 of a telar installation.")
-                && (log.contains(&expected_show)
-                    || log.contains(&format!(
-                        "TELAR_SEAT=acme/s-000001 {} show",
-                        env!("CARGO_BIN_EXE_telar")
-                    ))),
-            "unexpected spawn log: {log}"
-        );
+        assert_spawn_prompt_once(&world.read_log());
 
         let seat_cwd = world.root.join("unrelated-repo");
         fs::create_dir_all(&seat_cwd).unwrap();
@@ -1043,6 +1052,7 @@ export default {{
             .split('`')
             .skip(1)
             .step_by(2)
+            .filter(|s| s.starts_with("TELAR_SEAT="))
             .map(ToOwned::to_owned)
             .collect()
     }
@@ -1821,5 +1831,60 @@ export default {{
         assert_eq!(trail_fact_kinds(&trail), after_due);
         let replay = world.telar().arg("replay").assert().code(0);
         assert!(String::from_utf8_lossy(&replay.get_output().stdout).contains("REPLAY_OK"));
+    }
+
+    fn write_standing_runner_config(world: &FakeWorld, runner_bin: &Path, check_bin: &Path) {
+        write_installation_module(world);
+        let bin = runner_bin.to_str().unwrap();
+        let cfg = format!(
+            concat!(
+                "import {{ workSpec }} from \"./installation.js\";\n",
+                "const spec = {{\n",
+                "  ...workSpec,\n",
+                "  protocols: {{ ...workSpec.protocols, work: {{ ...workSpec.protocols.work, standing: [\"open\"] }} }},\n",
+                "  roster: {{ seating: {{}}, caps: {{}}, grants: {{ acme: {{ process: [{{ executable: {bin:?}, argsPrefix: [] }}] }} }} }},\n",
+                "}};\n",
+                "export default {{\n",
+                "  name: \"acme\", spec,\n",
+                "  initialCases: [{{ kind: \"open\", protocol: \"work\", data: {{ title: \"Standing work\" }} }}],\n",
+                "  seating: {{ runner: \"acme/runner/fake/1\", options: {{ bin: {bin:?} }} }},\n",
+                "  checks: {{ command: [{chk:?}] }},\n",
+                "}};\n",
+            ),
+            bin = bin,
+            chk = check_bin.to_str().unwrap(),
+        );
+        fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    #[test]
+    fn standing_state_seat_wakes_once_without_rewake_or_stuck_seats() {
+        let world = FakeWorld::new("host-standing-state");
+        let runner_bin = write_fake_runner(&world);
+        let check_bin = write_fake_checker(&world);
+        write_standing_runner_config(&world, &runner_bin, &check_bin);
+
+        let initial = world.host_once();
+        assert_eq!(initial["stuckSeats"], json!([]));
+        assert_eq!(
+            world
+                .read_log()
+                .lines()
+                .filter(|l| l.starts_with("SPAWN "))
+                .count(),
+            1
+        );
+
+        for turns in [1, 2, 3] {
+            set_fake_thread(&world, "idle", turns);
+            let view = world.host_once();
+            assert_eq!(view["stuckSeats"], json!([]));
+            assert_eq!(tell_lines(&world).len(), 0);
+        }
+        assert!(
+            !world
+                .read_log()
+                .contains("your turn ended with this still owed")
+        );
     }
 }

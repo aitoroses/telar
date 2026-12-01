@@ -31,6 +31,12 @@ pub enum DebtSubject {
     Message(FactId),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::case) enum DebtCadence {
+    Blocking,
+    Standing,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenDebt {
     pub(in crate::case) case_id: CaseId,
@@ -41,6 +47,7 @@ pub struct OpenDebt {
     pub(in crate::case) reason: Option<DebtReason>,
     pub(in crate::case) subject: DebtSubject,
     pub(in crate::case) waiting: bool,
+    pub(in crate::case) cadence: DebtCadence,
 }
 
 impl OpenDebt {
@@ -82,6 +89,11 @@ impl OpenDebt {
     #[must_use]
     pub const fn is_waiting(&self) -> bool {
         self.waiting
+    }
+
+    #[must_use]
+    pub const fn is_standing(&self) -> bool {
+        matches!(self.cadence, DebtCadence::Standing)
     }
 }
 
@@ -261,6 +273,7 @@ pub(super) fn ack_debt<'a>(
             reason: None,
             subject: DebtSubject::Message(msg.fact_id.clone()),
             waiting: true,
+            cadence: DebtCadence::Blocking,
         };
         (spec, debt)
     })
