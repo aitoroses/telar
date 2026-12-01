@@ -38,7 +38,10 @@ pub(super) fn drain_world_actions(
             .record_action_result(
                 pending.case_id(),
                 pending.request(),
-                ActionOutcome::Succeeded { output },
+                ActionOutcome::Succeeded {
+                    output,
+                    evidence: None,
+                },
             )
             .map_err(|err| {
                 let path = format!("world.actions.{}", pending.action());

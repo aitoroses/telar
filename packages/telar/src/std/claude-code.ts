@@ -1,4 +1,5 @@
-import { RunnerError, defineRunner, type Runner, type RunnerReadings } from "../runner.js";
+import type { Readings } from "../evidence.js";
+import { RunnerError, defineRunner, type Runner } from "../runner.js";
 import type { StandardSchema } from "../standard-schema.js";
 
 export const CLAUDE_CODE_RUNNER_ID = "telar.std/runner/claude-code/1";
@@ -59,13 +60,12 @@ function parseOutput(stdout: string): Readonly<Record<string, unknown>> {
   throw new RunnerError("RUNNER_ERROR", "claude JSON output must be an object");
 }
 
-function extractReadings(parsed: Readonly<Record<string, unknown>>): RunnerReadings {
+function extractReadings(parsed: Readonly<Record<string, unknown>>): Readings {
   const out: Record<string, number> = {};
   const put = (k: string, v: number | undefined) => {
     if (v !== undefined) out[k] = v;
   };
   put("usd", optNum(parsed, "total_cost_usd"));
-  put("durationMs", optNum(parsed, "duration_ms"));
   const usage = parsed["usage"];
   if (isRec(usage)) for (const [s, d] of USAGE_KEYS) put(d, optNum(usage, s));
   return out;
@@ -103,11 +103,19 @@ export const claudeCodeRunner: Runner<typeof CLAUDE_CODE_RUNNER_ID, ClaudeCodeRu
       };
       const id = optStr(parsed, "uuid") ?? `${runnerRef}:${out.startedAt}`;
       const readings = extractReadings(parsed);
+      const evidence = Object.keys(readings).length > 0 ? { readings } : undefined;
       return {
         ref: runnerRef,
         state: "idle",
         holder,
-        work: [{ id, startedAt: out.startedAt, endedAt: out.endedAt, readings }],
+        work: [
+          {
+            id,
+            startedAt: out.startedAt,
+            endedAt: out.endedAt,
+            ...(evidence !== undefined ? { evidence } : {}),
+          },
+        ],
       };
     },
     poll: ({ ref }) => ({ ref, state: "idle" }),

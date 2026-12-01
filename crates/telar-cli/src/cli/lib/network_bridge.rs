@@ -16,7 +16,7 @@ use telar_scenario::loader::NetworkStub;
 use telar_std::host::{GrantedBridge, format_utc_iso};
 
 const MAX_TIMEOUT_MS: u64 = 15_000;
-pub(super) const STUB_ISO_UTC: &str = "1970-01-01T00:00:00Z";
+pub(super) const STUB_ISO_UTC: &str = "1970-01-01T00:00:00.000Z";
 type HeaderList = Vec<(String, String)>;
 type GrantedNetwork = (String, AllowedOrigin, NetworkPower);
 

@@ -91,7 +91,7 @@ export function call(frame) {
 
     const COST: &str = r#"
 const report = (model, work) => ({ ref: "t-1", state: "idle", holder: { runner: "fake", model }, work });
-const done = (id, usd) => ({ id, startedAt: "2026-11-30T10:00:00Z", endedAt: "2026-11-30T10:00:05Z", readings: usd === undefined ? {} : { usd } });
+const done = (id, usd) => ({ id, startedAt: "2026-11-30T10:00:00.000Z", endedAt: "2026-11-30T10:00:05.000Z", ...(usd === undefined ? {} : { evidence: { readings: { usd } } }) });
 const cost = {
   format: "telar.scenario/1",
   id: "demo/cost",
@@ -108,7 +108,7 @@ const cost = {
     { input: { kind: "runner-report", seat: "$sb", report: report("sonnet", [done("w-1", 0.5), done("w-3")]) } },
   ],
 };
-const usd = "SELECT json_extract(s.payload, '$.binding.case_id') AS outcome, json_extract(s.payload, '$.holder.model') AS model, SUM(json_extract(w.payload, '$.readings.usd')) AS usd, COUNT(*) AS works FROM facts w JOIN facts s ON s.seq = (SELECT MAX(b.seq) FROM facts b WHERE b.kind = 'seat-bound' AND b.seq <= w.seq AND json_extract(b.payload, '$.seat_id') = json_extract(w.payload, '$.seat_id')) WHERE w.kind = 'work-recorded' GROUP BY 1, 2 ORDER BY 1, 2";
+const usd = "SELECT json_extract(s.payload, '$.binding.case_id') AS outcome, json_extract(s.payload, '$.holder.model') AS model, SUM(json_extract(w.payload, '$.evidence.readings.usd')) AS usd, COUNT(*) AS works FROM facts w JOIN facts s ON s.seq = (SELECT MAX(b.seq) FROM facts b WHERE b.kind = 'seat-bound' AND b.seq <= w.seq AND json_extract(b.payload, '$.seat_id') = json_extract(w.payload, '$.seat_id')) WHERE w.kind = 'work-recorded' GROUP BY 1, 2 ORDER BY 1, 2";
 const tests = [{ scenario: cost, proofs: [{ query: "usd-per-outcome", sql: usd, params: {}, rows: [
   { outcome: "c-000001", model: "opus", usd: 1.5, works: 1 },
   { outcome: "c-000001", model: "sonnet", usd: 0.25, works: 1 },

@@ -48,6 +48,16 @@ impl TimestampMs {
     pub fn parse_iso_utc(input: &str) -> Result<Self, ClockError> {
         parse_iso_utc_ms(input)
     }
+
+    pub fn parse_canonical_iso_utc(input: &str) -> Result<Self, ClockError> {
+        let b = input.as_bytes();
+        if b.len() != 24 || b.get(19) != Some(&b'.') || b.get(23) != Some(&b'Z') {
+            return Err(ClockError::InvalidTimestamp {
+                input: input.to_owned(),
+            });
+        }
+        parse_iso_utc_ms(input)
+    }
 }
 
 pub trait Clock {

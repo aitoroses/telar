@@ -57,7 +57,7 @@ use crate::protocol::{
 };
 use crate::seat::{Principal, SeatId, SeatLabels, SeatRecord, SeatView, SeatingCase};
 use crate::trail::{
-    AnswerShape, BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation,
+    AnswerShape, BatchId, CheckMethod, ChildEndOutcome, Entry, Evidence, ExtensionObservation,
     ExtensionPoint, Fact, Seq, SourceEvent, StepIndex, StoreError, StoredEntry, TrailError,
     TrailStore,
 };
@@ -181,10 +181,12 @@ impl CaseSnapshot {
 pub enum ActionOutcome {
     Succeeded {
         output: ExactJson,
+        evidence: Option<Evidence>,
     },
     Failed {
         code: NonEmptyString,
         output: ExactJson,
+        evidence: Option<Evidence>,
     },
 }
 

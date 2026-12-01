@@ -78,6 +78,11 @@ pub(super) fn error_fix(err: &EngineError) -> String {
             "use an active governing-class seat and keep open cases' send hook compatible",
         );
     }
+    if let EngineError::InvalidEvidence { .. } = err {
+        return String::from(
+            "use evidence.durationMs (observers); work time is startedAt/endedAt; the host measures actions",
+        );
+    }
     static_error_fix(err).to_owned()
 }
 
@@ -90,6 +95,7 @@ fn unresolved_key_fix(role: &str, binding: &RoleBinding) -> String {
 }
 
 const ONLY_DELIVERED: &str = "read or answer only messages delivered to this seat";
+const FALLBACK_FIX: &str = "inspect the error details and retry once resolved";
 
 const fn static_error_fix(err: &EngineError) -> &'static str {
     match err {
@@ -138,9 +144,8 @@ const fn static_error_fix(err: &EngineError) -> &'static str {
         | EngineError::InvalidAnswerShape { .. }
         | EngineError::WrongSeatLabel { .. }
         | EngineError::UnauthorizedClass { .. }
-        | EngineError::UnknownPendingAction { .. } => {
-            "inspect the error details and retry once resolved"
-        }
+        | EngineError::UnknownPendingAction { .. }
+        | EngineError::InvalidEvidence { .. } => FALLBACK_FIX,
     }
 }
 

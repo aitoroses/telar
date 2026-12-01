@@ -50,7 +50,6 @@ export {
   type RunnerOptionsOf,
   type RunnerPoint,
   type RunnerPollInput,
-  type RunnerReadings,
   type RunnerReport,
   type RunnerSeatRef,
   type RunnerState,
@@ -65,15 +64,21 @@ export type {
   StandardSchemaIssuePath,
   StandardSchemaResult,
 } from "./standard-schema.js";
-export { formatIsoUtc, parseIsoUtc, zoneOffset } from "./iso.js";
+export {
+  evidenceProblems,
+  workEvidenceProblems,
+  type Evidence,
+  type EvidenceRef,
+  type Readings,
+  type WorkEvidence,
+} from "./evidence.js";
+export { formatIsoUtc, isCanonicalIsoUtc, parseIsoUtc, zoneOffset } from "./iso.js";
 export {
   ObserverError,
   defineObserver,
   isValidObserverId,
   type AnyObserver,
   type DefineObserverInput,
-  type Evidence,
-  type EvidenceRef,
   type ObserveInput,
   type Observed,
   type Observer,
