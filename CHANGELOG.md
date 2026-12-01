@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.2.0](https://github.com/aitoroses/telar/compare/v0.1.0...v0.2.0) (2026-12-01)
+
+
+### Features
+
+* **build:** telar-module stamps its SDK, and telar build refuses a module without the binary's stamp ([0878e48](https://github.com/aitoroses/telar/commit/0878e48906917eac26e6182a0c6fe197ff09cbe5))
+* **cli:** bind manual seats on host and resolve manual seats without TELAR_SEAT ([5b900a4](https://github.com/aitoroses/telar/commit/5b900a49d0d8bd7ed53a87b8113f66f0a1ec5d16))
+* **cli:** refuse unseated owing roles in check and unadopted specs in host ([45c8ce6](https://github.com/aitoroses/telar/commit/45c8ce609bd33462ea82cc61cb208270261329b0))
+* **cli:** refuse unseated owing roles in check and unadopted specs in host ([11ca166](https://github.com/aitoroses/telar/commit/11ca16614c39485b1d9e5dc3e2951c7d9816d1a8))
+* **core,sdk,docs:** enforce WorkEvidence and drop durationMs from readings (W60 PR 1) ([869a27e](https://github.com/aitoroses/telar/commit/869a27e9cf3ecb1a4910f1fca96c2969b1217596))
+* **core,sdk:** unify world Evidence with canonical UTC at (W60 PR 1) ([fd46304](https://github.com/aitoroses/telar/commit/fd4630436c5b5a753887c3e037a6f889a2e33234))
+* **core:** a missed-ack case opens as a child of its message's case ([6b8a0fb](https://github.com/aitoroses/telar/commit/6b8a0fb432ff0e8ed7beaea23f59342cca8c0b2d))
+* **core:** a step can wait until listed cases end (casesEnded) ([8b965b5](https://github.com/aitoroses/telar/commit/8b965b5bf6b438cd65b6ebca68a3fb4e57c63f01))
+* **core:** live rules sit outside the version and are adopted as rules-adopted ([d7c98d5](https://github.com/aitoroses/telar/commit/d7c98d595dd0af862700dc4ab37484697d57fa1a))
+* **host:** runner end gets its seat, and one seat's runner error no longer stops the pass ([30b6f5c](https://github.com/aitoroses/telar/commit/30b6f5c12fd08f0c318b8488dc28c45a194adad7))
+* **network:** standard GitHub auth, env:NAME secretRef, per-entry bearer binding ([312bcaa](https://github.com/aitoroses/telar/commit/312bcaa3fc83c8a5932f488fc35a302addcb92fc))
+* **network:** standard GitHub auth, env:NAME secretRef, per-entry bearer binding ([77fec86](https://github.com/aitoroses/telar/commit/77fec86d903586dd009a621931606b6e851524c6))
+* **seat:** a runner declares an identity and a command finds its seat by it ([1a0a78b](https://github.com/aitoroses/telar/commit/1a0a78b08af8f1fdd8d910ca384c9bb31c849089))
+* **seat:** the engine and the host bind a seat by the role's roster binding ([8f6a785](https://github.com/aitoroses/telar/commit/8f6a785d6804f153f60696783eb1b95bda7b95a0))
+
+
+### Bug Fixes
+
+* **cli:** the seat identity resolves through the instance Context resolves ([9f18d31](https://github.com/aitoroses/telar/commit/9f18d31817d230e6fc445cbbce820c9489dfad2e))
+* **core,std,sdk:** type Rust WorkEvidence and refuse readings.durationMs on all new writes (W60 PR 1) ([f4c9327](https://github.com/aitoroses/telar/commit/f4c93279de8543b77864979d79e3dbc4d4724e23))
+* **network:** GitHub token goes only to the GitHub pieces ([e45681d](https://github.com/aitoroses/telar/commit/e45681dc2b27edc07766d7f58a18163160d32c35))
+* **release:** accept only a release tag in the verify jobs too ([b8acf76](https://github.com/aitoroses/telar/commit/b8acf761b925ed85354146fed13df72142393893))
+* **release:** accept only a release tag, and pin the SDK attestation to the tag's commit ([da74fb7](https://github.com/aitoroses/telar/commit/da74fb74cccdb1216a094f22eac8726066aa9c90))
+* **release:** publish the attested SDK asset by ./ path, dispatch a tag to republish, verify binaries apart from npm ([ad89507](https://github.com/aitoroses/telar/commit/ad895076e094647b2d0c407ad860efad29d31d50))
+* **release:** publish the release's attested SDK asset once, and verify the binaries apart from npm ([c92652c](https://github.com/aitoroses/telar/commit/c92652c16b1a624a096e5cf63e9b5b013b05e27b))
+* **release:** publish the SDK tarball by ./ path, and let a dispatch with a tag publish an existing release's attested SDK ([eabee38](https://github.com/aitoroses/telar/commit/eabee3894b8532388d0e26b33f9c151bb68dbe42))
+* **score:** build score's module in check.sh and stop committing it and its lock, so a version bump needs no hand edit ([6a67d4b](https://github.com/aitoroses/telar/commit/6a67d4b566cd627f3d1f37ab61d3eecb097abe1f))
+* **scripts:** explore-lock claims slots with an exclusive create; its test runs on fifo barriers ([ff0c23f](https://github.com/aitoroses/telar/commit/ff0c23f6bcab4cf7f7c9a90c6f7f9e2626283395))
+
+
+### Performance Improvements
+
+* **core:** replay grows linearly in cases ([a9af920](https://github.com/aitoroses/telar/commit/a9af92029bbff4b5b62b3326fab0169dbfd21f6a))
+
 ## [0.1.0](https://github.com/aitoroses/telar/compare/v0.1.0...v0.1.0) (2026-11-30)
 
 
