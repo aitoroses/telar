@@ -1,155 +1,169 @@
 name: measure
+
 on:
   push:
     branches: [measure/ci-split]
+
 permissions:
   contents: read
+
 env:
   CARGO_HOME: /home/runner/.cargo
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  part:
-    name: ${{ matrix.name }}
+  check:
+    name: check (${{ matrix.recipe }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
-          - name: a-formal
-            cache: test-check
-            tools: just node pnpm cargo-nextest cargo:ast-bro
-            run: TELAR_EXPLORE_WORKERS="$(nproc)" scripts/explore-lock.sh cargo nextest run --locked -p telar-core --test formal
-          - name: a-rest-1of1
-            cache: test-check
-            tools: just node pnpm cargo-nextest cargo:ast-bro
-            run: cargo nextest run --workspace --locked -E 'not binary(formal)'
-          - name: a-rest-1of2
-            cache: test-check
-            tools: just node pnpm cargo-nextest cargo:ast-bro
-            run: cargo nextest run --workspace --locked -E 'not binary(formal)' --partition hash:1/2
-          - name: a-rest-2of2
-            cache: test-check
-            tools: just node pnpm cargo-nextest cargo:ast-bro
-            run: cargo nextest run --workspace --locked -E 'not binary(formal)' --partition hash:2/2
-          - name: a-rest-1of3
-            cache: test-check
-            tools: just node pnpm cargo-nextest cargo:ast-bro
-            run: cargo nextest run --workspace --locked -E 'not binary(formal)' --partition hash:1/3
-          - name: a-rest-2of3
-            cache: test-check
-            tools: just node pnpm cargo-nextest cargo:ast-bro
-            run: cargo nextest run --workspace --locked -E 'not binary(formal)' --partition hash:2/3
-          - name: a-rest-3of3
-            cache: test-check
-            tools: just node pnpm cargo-nextest cargo:ast-bro
-            run: cargo nextest run --workspace --locked -E 'not binary(formal)' --partition hash:3/3
-          - name: ts
-            cache: test-check
-            tools: just node pnpm cargo-nextest cargo:ast-bro
-            run: |
-              cargo build --locked -p telar-cli --bin telar
-              cargo test --doc --workspace --locked
-              pnpm --dir packages/telar test
-              TELAR="$PWD/target/debug/telar" examples/score/check.sh
-              TELAR="$PWD/target/debug/telar" scripts/outside.sh
-          - name: lint
-            cache: lint-check
+          - recipe: fmt-check
+            tools: just node pnpm
+          - recipe: lint
             tools: just node pnpm ast-grep cargo:ast-bro
-            run: just lint
+          - recipe: hygiene
+            tools: just typos taplo actionlint zizmor yq
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false
+      - id: affected
+        env:
+          EVENT: ${{ github.event_name }}
+          RECIPE: ${{ matrix.recipe }}
+        run: |
+          code=true
+          changed="$(git diff --no-renames --name-only HEAD^1 HEAD)"
+          if [ "$EVENT" = pull_request ] && [ "$RECIPE" != hygiene ] && [ -n "$changed" ]; then
+            code=false
+            while IFS= read -r file; do
+              case "$file" in
+                *.md) git grep -qF -e "$file" -- crates packages examples scripts && code=true ;;
+                *) code=true ;;
+              esac
+            done <<<"$changed"
+          fi
+          echo "code=$code" >>"$GITHUB_OUTPUT"
+      - name: docs only
+        if: steps.affected.outputs.code != 'true'
+        run: echo "only Markdown that no code reads changed; this recipe has nothing to check"
       - id: rustup
+        if: steps.affected.outputs.code == 'true' && matrix.recipe != 'hygiene'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu
           key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
-      - if: steps.rustup.outputs.cache-hit != 'true'
+      - if: steps.affected.outputs.code == 'true' && matrix.recipe != 'hygiene' && steps.rustup.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.100.0"
           components: clippy, rustfmt
-      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+      - if: steps.affected.outputs.code == 'true'
+        uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
         with:
           install_args: ${{ matrix.tools }}
-      - run: pnpm --dir packages/telar install --frozen-lockfile
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: steps.affected.outputs.code == 'true' && matrix.recipe != 'hygiene'
+        run: pnpm --dir packages/telar install --frozen-lockfile
+      - if: steps.affected.outputs.code == 'true' && matrix.recipe == 'lint'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ matrix.cache }}
-          save-if: false
-      - name: work
-        run: ${{ matrix.run }}
-  archive:
+          key: ${{ matrix.recipe }}
+      - if: steps.affected.outputs.code == 'true'
+        run: TELAR_EXPLORE_WORKERS="$(nproc)" just ${{ matrix.recipe }}
+
+  test-part:
+    name: check (test ${{ matrix.part }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - id: rustup
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu
-          key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
-      - if: steps.rustup.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: "1.100.0"
-      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
-        with:
-          install_args: just node pnpm cargo-nextest cargo:ast-bro
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: test-check
-          save-if: false
-      - run: cargo nextest archive --workspace --locked --archive-file tests.tar.zst && ls -la tests.tar.zst
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: tests
-          path: tests.tar.zst
-          compression-level: 0
-          retention-days: 1
-  b-run:
-    name: b-run-${{ matrix.k }}of${{ matrix.n }}
-    needs: archive
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
-        include:
-          - { k: 1, n: 2 }
-          - { k: 2, n: 2 }
-          - { k: 1, n: 3 }
-          - { k: 2, n: 3 }
-          - { k: 3, n: 3 }
+        part: [formal, "rest:1/3", "rest:2/3", "rest:3/3", ts]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - id: affected
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          code=true
+          changed="$(git diff --no-renames --name-only HEAD^1 HEAD)"
+          if [ "$EVENT" = pull_request ] && [ -n "$changed" ]; then
+            code=false
+            while IFS= read -r file; do
+              case "$file" in
+                *.md) git grep -qF -e "$file" -- crates packages examples scripts && code=true ;;
+                *) code=true ;;
+              esac
+            done <<<"$changed"
+          fi
+          echo "code=$code" >>"$GITHUB_OUTPUT"
+      - name: docs only
+        if: steps.affected.outputs.code != 'true'
+        run: echo "only Markdown that no code reads changed; this recipe has nothing to check"
       - id: rustup
+        if: steps.affected.outputs.code == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu
           key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
-      - if: steps.rustup.outputs.cache-hit != 'true'
+      - if: steps.affected.outputs.code == 'true' && steps.rustup.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.100.0"
           components: clippy, rustfmt
-      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+      - id: plan
+        if: steps.affected.outputs.code == 'true'
+        env:
+          ALL: ""
+          PART: ${{ matrix.part }}
+        run: |
+          plan="$(scripts/test.sh --plan ${ALL:+--all} --part "$PART")"
+          echo "$plan"
+          run=true
+          case "$plan" in none | skip:*) run=false ;; esac
+          echo "run=$run" >>"$GITHUB_OUTPUT"
+      - name: not in the plan
+        if: steps.affected.outputs.code == 'true' && steps.plan.outputs.run != 'true'
+        env:
+          PART: ${{ matrix.part }}
+        run: echo "test $PART has nothing to run for this change (see the plan step)"
+      - if: steps.plan.outputs.run == 'true'
+        uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
         with:
           install_args: just node pnpm cargo-nextest cargo:ast-bro
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: steps.plan.outputs.run == 'true'
+        run: pnpm --dir packages/telar install --frozen-lockfile
+      - if: steps.plan.outputs.run == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test-check
-          save-if: false
-      - run: pnpm --dir packages/telar install --frozen-lockfile
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: tests
-      - run: TELAR_EXPLORE_WORKERS="$(nproc)" cargo nextest run --archive-file tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite --partition "hash:${{ matrix.k }}/${{ matrix.n }}"
+      - if: steps.plan.outputs.run == 'true'
+        run: TELAR_EXPLORE_WORKERS="$(nproc)" just test ${ALL:+--all} --part "$PART"
+        env:
+          ALL: ""
+          PART: ${{ matrix.part }}
+
+  test:
+    name: check (test)
+    needs: test-part
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          RESULT: ${{ needs.test-part.result }}
+        run: |
+          echo "test parts: $RESULT"
+          [ "$RESULT" = success ]
