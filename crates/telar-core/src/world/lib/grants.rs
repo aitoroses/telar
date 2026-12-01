@@ -447,11 +447,6 @@ impl GrantIssuer {
                 allowed_execs: execs,
             });
         }
-        for f in &grants.files {
-            allowed.push(PowerKind::Files {
-                root: f.root.clone(),
-            });
-        }
         let origins: Vec<AllowedOrigin> = grants
             .network
             .iter()

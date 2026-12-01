@@ -9,6 +9,7 @@ function world(stdout: string, exitCode = 0, seen: WorldProcessRequest[] = []): 
     network: () => {
       throw new Error("unexpected network call");
     },
+    roots: {},
     process: (req) => {
       seen.push(req);
       return {

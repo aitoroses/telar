@@ -58,7 +58,8 @@ use crate::protocol::{
 use crate::seat::{Principal, SeatId, SeatLabels, SeatRecord, SeatView, SeatingCase};
 use crate::trail::{
     AnswerShape, BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation,
-    ExtensionPoint, Fact, Seq, StepIndex, StoreError, StoredEntry, TrailError, TrailStore,
+    ExtensionPoint, Fact, Seq, SourceEvent, StepIndex, StoreError, StoredEntry, TrailError,
+    TrailStore,
 };
 use crate::world::{CheckEvaluator, NoEvaluators, TimestampMs};
 use core::cmp::Ordering;
@@ -383,6 +384,8 @@ pub enum ReplayError {
     InvalidSeat { seat_id: String, reason: String },
     #[error("work {work_id} of seat {seat_id} is already recorded")]
     DuplicateWork { seat_id: String, work_id: String },
+    #[error("source {instance} already opened a case for key {key}")]
+    DuplicateSourceEvent { instance: String, key: String },
     #[error("unknown role {role}")]
     UnknownRole { role: String },
     #[error("invalid answer on {case_id}: {reason}")]
@@ -608,6 +611,13 @@ pub(super) struct CaseTable {
     pub batch_touched: BTreeSet<CaseId>,
     pub batch_checks: BTreeMap<CaseId, Vec<Fact>>,
     pub open_acks: BTreeSet<CaseId>,
+    pub sources: BTreeMap<NonEmptyString, SourceRecord>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SourceRecord {
+    pub keys: BTreeSet<NonEmptyString>,
+    pub last: SourceEvent,
 }
 
 impl CaseTable {

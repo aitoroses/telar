@@ -9,7 +9,7 @@ use telar_core::protocol::{
 use telar_core::seat::SeatLabels;
 use telar_core::trail::CheckEvidence;
 use telar_core::world::{HttpMethod, NetworkScheme, TimestampMs};
-use telar_std::host::RunnerReport;
+use telar_std::host::{RunnerReport, SourceInstance};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationIssue {
@@ -76,7 +76,18 @@ pub struct ScenarioWorld {
     pub seats: BTreeMap<RoleName, Vec<ScriptedSeatReply>>,
     pub actions: BTreeMap<ActionId, ActionStub>,
     pub network: Vec<NetworkStub>,
+    pub process: Option<Vec<ProcessStub>>,
     pub unsupported_fields: Vec<UnsupportedNotice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessStub {
+    pub executable: String,
+    pub args: Option<Vec<String>>,
+    pub stdin: Option<String>,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,6 +214,9 @@ pub enum ScenarioInput {
     },
     Adopt {
         spec: Box<InstallationSpec>,
+    },
+    SourcePoll {
+        instance: Box<SourceInstance>,
     },
     Extension {
         kind: NamespacedName,

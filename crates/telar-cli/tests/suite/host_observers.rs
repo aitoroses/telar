@@ -140,9 +140,14 @@ mod tests {
             &h,
             &json!([{ "kind": "open", "protocol": "granted-work", "data": { "repo": "api" } }]),
         );
+        h.telar()
+            .args(["host", "--once"])
+            .assert()
+            .code(0)
+            .stdout("");
         let out = h
             .telar()
-            .args(["host", "--once"])
+            .arg("status")
             .assert()
             .code(0)
             .get_output()
@@ -193,7 +198,9 @@ mod tests {
             stderr.contains("GRANT_REFUSED"),
             "unexpected stderr: {stderr}"
         );
-        let view = parse_show(&output.stdout);
+        assert_eq!(output.stdout, b"");
+        let status = h.telar().arg("status").assert().code(0);
+        let view = parse_show(&status.get_output().stdout);
         let awaited = view["awaitedChecks"].as_array().unwrap();
         assert_eq!(
             awaited.len(),
@@ -206,7 +213,7 @@ mod tests {
 
         let show_out = h
             .telar()
-            .arg("show")
+            .arg("status")
             .assert()
             .code(0)
             .get_output()
@@ -284,6 +291,7 @@ mod tests {
             http_inst(&authority, imp, "[httpStatusObserver]"),
         )
         .unwrap();
+        h.telar().arg("update").assert().code(0);
         h.telar().arg("check").assert().code(0);
         fs::create_dir_all(h.xdg_config.join("telar/obs-http")).unwrap();
         fs::write(
@@ -292,14 +300,12 @@ mod tests {
         )
         .unwrap();
         let srv = serve_once(listener, r#"{"sha":"abc1234"}"#);
-        let view = parse_show(
-            &h.telar()
-                .args(["host", "--once"])
-                .assert()
-                .code(0)
-                .get_output()
-                .stdout,
-        );
+        h.telar()
+            .args(["host", "--once"])
+            .assert()
+            .code(0)
+            .stdout("");
+        let view = parse_show(&h.telar().arg("status").assert().code(0).get_output().stdout);
         assert_eq!(view["awaitedChecks"], json!([]));
         assert!(srv.join().unwrap().contains("Authorization: Bearer s3cr3t"));
         h.telar().arg("replay").assert().code(0);

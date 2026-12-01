@@ -1,14 +1,14 @@
 #[cfg(test)]
 mod tests {
     use assert_cmd::Command;
+    use predicates::prelude::PredicateBooleanExt;
     use predicates::str::contains;
     use serde_json::Value;
     use std::fs;
     use std::path::Path;
-    use telar_core::protocol::sha256_hex;
     use telar_scratch::scratch;
 
-    const BUNDLE: &str = include_str!("../../../../examples/score/installation.mjs");
+    const BUNDLE: &str = include_str!("../fixtures/score-module.mjs");
     const TYPES: &str = include_str!("../../../../examples/score/installation.d.mts");
     const EMBED_INSTALL_TS: &str = r#"import {
   answer,
@@ -196,15 +196,16 @@ export default cfg;
 "#,
         )
         .unwrap();
+        let lock = fs::read_to_string(dir.join("telar.lock")).unwrap();
         telar(&dir)
             .arg("check")
             .assert()
             .success()
             .stdout(contains("CHECKED outside"));
-        let lock = fs::read_to_string(dir.join("telar.lock")).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("telar.lock")).unwrap(), lock);
         let locked: Value = serde_json::from_str(&lock).unwrap();
-        assert_eq!(locked["imports"][1]["source"], "./project.ts");
-        assert_eq!(locked["imports"][1]["sha256"], sha256_hex(project));
+        assert_eq!(locked["imports"].as_array().unwrap().len(), 1);
+        assert_eq!(locked["imports"][0]["source"], "./installation.mjs");
 
         fs::write(dir.join("project.ts"), "export const name = 14;\n").unwrap();
         telar(&dir)
@@ -213,6 +214,34 @@ export default cfg;
             .failure()
             .stderr(contains("Type 'number' is not assignable to type 'string'"));
         assert_eq!(fs::read_to_string(dir.join("telar.lock")).unwrap(), lock);
+    }
+
+    #[test]
+    fn check_refuses_a_stale_lock_and_only_update_rewrites_it() {
+        let dir = scratch("stale-lock").unwrap();
+        installation(&dir);
+        telar(&dir)
+            .args(["init", "./installation.mjs"])
+            .assert()
+            .success();
+        let lock = fs::read_to_string(dir.join("telar.lock")).unwrap();
+        let module = fs::read_to_string(dir.join("installation.mjs")).unwrap();
+        fs::write(dir.join("installation.mjs"), format!("{module}\n")).unwrap();
+
+        telar(&dir)
+            .arg("check")
+            .assert()
+            .failure()
+            .stderr(contains("LOCK_STALE").and(contains("run telar update")));
+        assert_eq!(fs::read_to_string(dir.join("telar.lock")).unwrap(), lock);
+
+        telar(&dir)
+            .arg("update")
+            .assert()
+            .success()
+            .stdout(contains("./installation.mjs ").and(contains(" -> ")));
+        assert_ne!(fs::read_to_string(dir.join("telar.lock")).unwrap(), lock);
+        telar(&dir).arg("check").assert().success();
     }
 
     fn make_types_stale(dir: &Path) -> String {
@@ -225,9 +254,9 @@ export default cfg;
 
     fn assert_types_fresh(dir: &Path, fresh: &str) {
         let spec = fs::read_to_string(dir.join(".telar/types/telar/spec.ts")).unwrap();
-        assert_eq!(spec, fresh, "check did not refresh spec.ts");
+        assert_eq!(spec, fresh, "update did not refresh spec.ts");
         let std_types = dir.join(".telar/types/telar/std.ts");
-        assert!(std_types.is_file(), "check did not restore std.ts");
+        assert!(std_types.is_file(), "update did not restore std.ts");
     }
 
     #[test]
@@ -265,6 +294,9 @@ export default cfg;
             .assert()
             .success()
             .stdout(contains("CHECKED demo (1 scenarios, replay ok"));
+        let mut update_cmd = telar(&dir);
+        update_cmd.env("XDG_CACHE_HOME", &cache);
+        update_cmd.arg("update").assert().success();
         assert_types_fresh(&dir, &fresh);
 
         let lock = fs::read_to_string(dir.join("telar.lock")).unwrap();
