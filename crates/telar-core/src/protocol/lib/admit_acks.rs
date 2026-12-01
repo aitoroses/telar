@@ -1,4 +1,4 @@
-use super::admit_verify::{FieldMap, Verifier};
+use super::admit_verifier::{FieldMap, Verifier};
 use super::ids::{CaseId, FactId, MessageKindName, ProtocolName};
 use super::jcs::ExactJson;
 use super::schema::{TypeSchema, TypeSchemaKind, ValidatorRegistry, validate_value};
