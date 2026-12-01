@@ -276,14 +276,14 @@ const spec = compile(
 
 `defineInstallation` builds the module that `telar.config.ts` imports. Export the installation under its own name, quoted when the name has a hyphen: `export { desk as "acme-desk" };`. telar calls it at four points, each with `{ config }`, where `config` is the configuration after the installation's `config` function:
 
-| Point           | Field   | Called by                    | Answers                                                                                |
-| --------------- | ------- | ---------------------------- | -------------------------------------------------------------------------------------- |
-| `install:admit` | `admit` | `telar check`, `telar test`  | `AdmissionProblem[]` (`{ path, message, fix }`); any problem refuses the configuration |
-| `install:spec`  | `spec`  | `telar check`, `telar adopt` | the compiled `telar.spec/1` for this configuration                                     |
-| `install:pack`  | `pack`  | `telar check`                | `telar.scenario/1[]` run on a fake world after admission                               |
-| `install:test`  | `test`  | `telar test`                 | `InstallationTest[]`: `{ scenario, proofs? }`, each proof `{ query, args?, rows }`     |
+| Point           | Field   | Called by                     | Answers                                                                                                                                                                                             |
+| --------------- | ------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `install:admit` | `admit` | `telar check`, `telar test`   | `AdmissionProblem[]` (`{ path, message, fix }`); any problem refuses the configuration                                                                                                              |
+| `install:spec`  | `spec`  | `telar check`, `telar adopt`  | the compiled `telar.spec/1` for this configuration                                                                                                                                                  |
+| `install:pack`  | `pack`  | `telar check`                 | `telar.scenario/1[]` run on a fake world after admission                                                                                                                                            |
+| `install:test`  | `test`  | `telar test`, `telar explore` | `Iterable<InstallationTest>`: `{ scenario, proofs? }`, each proof `{ query, args?, rows }`; accepts `{ config, stream: true }` then `{ next: true }` to stream one `{ done, test? }` reply per call |
 
-`pack` and `test` both hold scenarios. `install:pack` runs in `telar check` against the team's own configuration, so it proves that this configuration works. `install:test` holds the author's scenarios and trail proofs for `telar test`: each proof runs a declared query with its `args` on the scenario's trail, and its decoded rows must equal `rows`. Other names in `fills` answer the scenario extension points the spec declares.
+`pack` and `test` both hold scenarios. `install:pack` runs in `telar check` against the team's own configuration, so it proves that this configuration works. `install:test` holds the author's scenarios and trail proofs for `telar test` and `telar explore`: `test` may return an array or a generator (`Iterable<InstallationTest>`), and `telar` pulls scenarios one at a time with `{ config, stream: true }` followed by `{ next: true }` until `{ done: true }`, falling back to a single array reply when neither `stream` nor `next` is set. Each proof runs a declared query with its `args` on the scenario's trail, and its decoded rows must equal `rows`. Other names in `fills` answer the scenario extension points the spec declares.
 
 A computed check that the installation decides names an evaluator declared with `defineEvaluator({ id: "<installation>/evaluator/<name>/<v>", evaluate })` and listed in `defineInstallation({ evaluators })`. A raw `check:` fill is refused. See [docs/reference/evaluators.md](../../docs/reference/evaluators.md).
 
