@@ -2,19 +2,19 @@ use super::actions::execute_pending_actions;
 use super::config::{HostConfig, SeatingMode, parse_host_config_from_value};
 use super::configuration::admit_config_for_host;
 use super::draft::{
-    OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, live_clock, lock_for_write,
-    open_trail_with, send_gate_for_spec,
+    MaybeSendGate, OpenedTrail, TrailMode, build_send_gate, close_plugins, engine_err, fail_err,
+    live_clock, lock_for_write, open_trail_with, send_gate_for_spec,
 };
 use super::home::{
-    CHECK_ERRORS, CliEnv, ErrorRecord, InstallationHome, SEAT_KEY_ERRORS, check_error_key,
-    seat_key_error_key,
+    CHECK_ERRORS, CliEnv, ErrorRecord, HOST_LOCK, InstallationHome, SEAT_KEY_ERRORS,
+    check_error_key, files_for_dir, seat_key_error_key,
 };
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
     ActiveSeatInfo, build_seat_work, end_ended_seats, observe_check_command, run_seat_nudge_pass,
     settle_ended_seat,
 };
-use super::installation::verify_locked_imports;
+use super::installation::{CONFIG, LOCK, verify_locked_imports};
 use super::observers::observe_in_installation;
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::InstallationWorld;
@@ -30,7 +30,9 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
 use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt, Refusal};
-use telar_core::protocol::{InstallationSpec, LabelKey, LabelValue, RoleName, data_map_to_value};
+use telar_core::protocol::{
+    InstallationSpec, LabelKey, LabelValue, RoleName, data_map_to_value, sha256_bytes_hex,
+};
 use telar_core::seat::{SeatKey, SeatLabels};
 use telar_core::world::{Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
@@ -50,7 +52,14 @@ pub(super) enum HostMode {
 }
 
 const HOST_USAGE: &str = "usage: telar host [--once]";
-const HOST_LOCK: &str = "host.lock";
+
+type ConfigFingerprint = (Option<String>, Option<String>);
+
+struct LoadedHost {
+    config: HostConfig,
+    plugins: PluginSet,
+    fingerprint: ConfigFingerprint,
+}
 
 pub(super) fn parse_host_args(rest: &[String]) -> Result<HostMode, String> {
     match rest {
@@ -60,41 +69,59 @@ pub(super) fn parse_host_args(rest: &[String]) -> Result<HostMode, String> {
     }
 }
 
+fn read_config_fingerprint(dir: &Path) -> ConfigFingerprint {
+    let Ok(files) = files_for_dir(dir) else {
+        return (None, None);
+    };
+    let hash = |rel: &str| {
+        files
+            .read_bytes(rel)
+            .ok()
+            .map(|bytes| sha256_bytes_hex(&bytes))
+    };
+    (hash(CONFIG), hash(LOCK))
+}
+
+fn load_host_state(dir: &Path) -> Result<LoadedHost, String> {
+    let fingerprint = read_config_fingerprint(dir);
+    let admitted = admit_config_for_host(dir).map_err(|refusal| render_refusal(&refusal))?;
+    verify_locked_imports(dir, &admitted.loaded_imports)
+        .map_err(|refusal| render_refusal(&refusal))?;
+    let config = parse_host_config_from_value(&admitted.config, admitted.spec, dir.to_path_buf())?;
+    Ok(LoadedHost {
+        config,
+        plugins: admitted.plugins,
+        fingerprint,
+    })
+}
+
 pub(super) fn cmd_host<O: Write, E: Write>(
     mode: HostMode,
     dir: &Path,
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let admitted = match admit_config_for_host(dir) {
-        Ok(admitted) => admitted,
-        Err(refusal) => return fail_err(streams.err, &render_refusal(&refusal)),
+    let loaded = match load_host_state(dir) {
+        Ok(loaded) => loaded,
+        Err(msg) => return fail_err(streams.err, &msg),
     };
-    if let Err(refusal) = verify_locked_imports(dir, &admitted.loaded_imports) {
-        return fail_err(streams.err, &render_refusal(&refusal));
-    }
-    let config =
-        match parse_host_config_from_value(&admitted.config, admitted.spec, dir.to_path_buf()) {
-            Ok(cfg) => cfg,
-            Err(msg) => return fail_err(streams.err, &msg),
-        };
-    let home = match InstallationHome::resolve(&config.name, cli_env) {
+    let home = match InstallationHome::resolve(&loaded.config.name, cli_env) {
         Ok(h) => h,
         Err(msg) => return fail_err(streams.err, &msg),
     };
-    if let Err(msg) = home.ensure_created(&config.checkout_dir) {
+    if let Err(msg) = home.ensure_created(&loaded.config.checkout_dir) {
         return fail_err(streams.err, &msg);
     }
     let _held = match hold_host_lock(&home) {
         Ok(held) => held,
         Err(refusal) => return fail_err(streams.err, &render_refusal(&refusal)),
     };
-    if let Err(msg) = ensure_trail_initialized(&config, &admitted.plugins, &home) {
+    if let Err(msg) = ensure_trail_initialized(&loaded.config, &loaded.plugins, &home) {
         return fail_err(streams.err, &msg);
     }
     match mode {
-        HostMode::Once => run_once(&config, &admitted.plugins, &home, streams),
-        HostMode::Loop => run_loop(&config, &admitted.plugins, &home, streams),
+        HostMode::Once => run_once(&loaded.config, &loaded.plugins, &home, streams),
+        HostMode::Loop => run_loop(dir, loaded, &home, streams),
     }
 }
 
@@ -115,9 +142,32 @@ fn run_once<O: Write, E: Write>(
     }
 }
 
+fn reload_if_changed(
+    dir: &Path,
+    home: &InstallationHome,
+    loaded: &mut LoadedHost,
+) -> Result<(), String> {
+    if read_config_fingerprint(dir) == loaded.fingerprint {
+        return Ok(());
+    }
+    let next = load_host_state(dir)?;
+    if next.config.name != home.name {
+        return Err(render_refusal(&cli_refusal(
+            "CONFIG_NAME_CHANGED",
+            format!(
+                "installation name changed from {} to {} while host was running",
+                home.name, next.config.name
+            ),
+            "Stop this host before starting a host for a different installation name.",
+        )));
+    }
+    *loaded = next;
+    Ok(())
+}
+
 fn run_loop<O: Write, E: Write>(
-    config: &HostConfig,
-    plugins: &PluginSet,
+    dir: &Path,
+    mut loaded: LoadedHost,
     home: &InstallationHome,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
@@ -125,13 +175,20 @@ fn run_loop<O: Write, E: Write>(
         Ok(c) => c,
         Err(msg) => return fail_err(streams.err, &msg),
     };
-    let interval = Duration::from_millis(config.poll_interval_ms);
     let mut reports = SourceReports::default();
     loop {
-        if let Err(msg) = execute_pass(config, plugins, home, (&mut reports, streams.err)) {
+        if let Err(msg) = reload_if_changed(dir, home, &mut loaded) {
             return fail_err(streams.err, &msg);
         }
-        clock.wait_interval(interval);
+        if let Err(msg) = execute_pass(
+            &loaded.config,
+            &loaded.plugins,
+            home,
+            (&mut reports, streams.err),
+        ) {
+            return fail_err(streams.err, &msg);
+        }
+        clock.wait_interval(Duration::from_millis(loaded.config.poll_interval_ms));
     }
 }
 
@@ -179,19 +236,40 @@ fn ensure_trail_initialized(
     commit
 }
 
-fn require_adopted_spec(engine: &TrailEngine, spec: &InstallationSpec) -> Result<(), String> {
-    let adopted = engine.cases_spec().cases_hash();
-    let configured = spec.version().cases_hash();
-    if adopted == configured {
+fn build_adopt_gate(
+    opened: &OpenedTrail,
+    spec: &InstallationSpec,
+) -> Result<MaybeSendGate, String> {
+    if spec.cases().hooks().send == opened.engine.cases_spec().hooks().send {
+        return Ok(None);
+    }
+    build_send_gate(spec.cases().hooks().send.as_ref(), &opened.plugins).map_err(|err| {
+        render_refusal(&cli_refusal(
+            "PLUGIN_REQUIRED",
+            err.to_string(),
+            "provide a locked installation plugin that fills hooks.send",
+        ))
+    })
+}
+
+fn auto_adopt_spec(opened: &mut OpenedTrail, spec: &InstallationSpec) -> Result<(), String> {
+    let plan = opened
+        .engine
+        .plan_adoption(spec)
+        .map_err(|err| render_refusal(&err.to_refusal()))?;
+    if !plan.has_changes() {
         return Ok(());
     }
-    Err(render_refusal(&cli_refusal(
-        "ADOPT_NEEDED",
-        format!(
-            "locked installation cases hash {configured} differs from the trail's adopted version {adopted}"
-        ),
-        "run telar adopt",
-    )))
+    let gate = build_adopt_gate(opened, spec)?;
+    drop(
+        opened
+            .engine
+            .adopt_spec(spec.clone(), gate)
+            .map_err(|err| render_refusal(&err.to_refusal()))?,
+    );
+    opened.commit()?;
+    opened.begin_write()?;
+    opened.sync_from_store(slice::from_ref(spec.cases()))
 }
 
 fn execute_pass(
@@ -203,13 +281,14 @@ fn execute_pass(
     let trail = home.trail_path_str()?;
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(plugin_set))));
     let mut opened = open_trail_with(&trail, TrailMode::ReadWrite, plugins, Some(&config.spec))?;
-    if let Err(msg) = require_adopted_spec(&opened.engine, &config.spec) {
+    if let Err(msg) = auto_adopt_spec(&mut opened, &config.spec) {
         drop(close_plugins(&opened.plugins, err));
         return Err(msg);
     }
     let seats = prepare_pass_state(&mut opened, config, home, (reports, err))?;
     run_seat_nudge_pass(config, home, (&mut opened, &mut *err), &seats)?;
     close_ended_seats(&mut opened, config, home, &mut *err)?;
+    home.write_last_pass(mint_clock_power()?.now_utc_ms())?;
     drop(close_plugins(&opened.plugins, err));
     Ok(())
 }

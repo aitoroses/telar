@@ -420,7 +420,7 @@ mod tests {
         validators: ValidatorRegistry,
     ) -> Engine<MemoryTrailStore, ManualClock> {
         let json = format!(
-            r#"{{"format":"telar.spec/1","name":"t","governedBy":"p","schemas":{{{schemas}}},"classes":{{"p":{{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}}}},"roles":{{"actor":{{"view":"all"}}}},"checks":{{}},"actions":{{}},"messages":{{{messages}}},"root":"{root}","protocols":{{{protocols}}},"roster":{{"seating":{{}},"bindings":{{"actor":{{"by":"all"}}}},"caps":{{}},"grants":{{}}}}}}"#
+            r#"{{"format":"telar.spec/1","name":"t","schemas":{{{schemas}}},"classes":{{"p":{{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}}}},"roles":{{"actor":{{"view":"all"}}}},"checks":{{}},"actions":{{}},"messages":{{{messages}}},"root":"{root}","protocols":{{{protocols}}},"roster":{{"seating":{{}},"bindings":{{"actor":{{"by":"all"}}}},"caps":{{}},"grants":{{}}}}}}"#
         );
         let spec: InstallationSpec = StoredInstallationSpec::from_json_str(&json)
             .unwrap()

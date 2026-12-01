@@ -621,7 +621,6 @@ function buildConversationInstallation(opts: {
   return compile(
     installation({
       name: "guild-conversation-fixture",
-      governedBy: irreversible,
       roles: [user, chiefOfStaff, lead, reviewer, architect],
       classes: [...decisionClasses, work],
       root: conversation,

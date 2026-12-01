@@ -666,17 +666,9 @@ fn write_t5a_end(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
         map.insert("outcome".to_owned(), s(o.as_str()));
         return;
     }
-    if let Fact::SpecAdopted {
-        previous,
-        roster,
-        class,
-        by_seat,
-    } = fact
-    {
+    if let Fact::SpecAdopted { previous, roster } = fact {
         map.insert("previous".to_owned(), s(previous.as_str()));
         map.insert("roster".to_owned(), s(roster.as_str()));
-        map.insert("class".to_owned(), s(class.as_str()));
-        map.insert("by_seat".to_owned(), s(by_seat.as_str()));
         return;
     }
     write_delivery_fields(fact, map);

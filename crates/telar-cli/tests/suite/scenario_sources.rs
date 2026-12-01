@@ -15,7 +15,7 @@ const standup = protocol("standup", {
   states: ["open", "done"], start: "open", final: ["done"],
   steps: [step("finish", { from: "open", to: "done", needs: [answer(lead, contract("empty", {}))] })],
 });
-const spec = installation({ name: "acme", governedBy: ops, roles: [lead], classes: [ops], root: standup, protocols: [standup], roster: { seating: {}, caps: {}, grants: {} } });
+const spec = installation({ name: "acme", roles: [lead], classes: [ops], root: standup, protocols: [standup], roster: { seating: {}, caps: {}, grants: {} } });
 const opened = { trail: { scope: "step", contains: [{ kind: "case-opened" }] } } as const;
 const none = { trail: { scope: "step", absent: [{ kind: "case-opened" }] } } as const;
 const ms = (at: string) => at.replace("Z", ".000Z");

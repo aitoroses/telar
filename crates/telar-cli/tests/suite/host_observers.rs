@@ -84,7 +84,7 @@ mod tests {
         "const denied = work(\"denied-work\", observed(\"health.denied\", \"__DENIED__\"));\n",
         "export const acme = defineInstallation({ name: \"acme\", observers: [commandObserver], capabilities: [\"process\"],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({\n",
-        "    name, governedBy: ops, roles: [w], classes: [ops], root: granted, protocols: [granted, denied],\n",
+        "    name, roles: [w], classes: [ops], root: granted, protocols: [granted, denied],\n",
         "    roster: { seating: {}, caps: {}, grants: { \"telar.std\": { process: [{ executable: \"__GRANTED__\", args: [] }] } } },\n",
         "  }) });\nexport const { declare, call } = acme;\n",
     );
@@ -241,7 +241,7 @@ mod tests {
                 "const data = fields({{ head: t.string({{ nonEmpty: true }}) }});\n",
                 "const seen = check(\"prod.seen\", {{ input: headIn, observe: {{ observer: \"telar.std/observe/http-status/1\", params: {{ url: \"http://{authority}/health\", expectStatus: 200, versionField: \"sha\", head: {{ $check: \"head\" }}, secretRef: \"env:API_TOK\" }} }} }});\n",
                 "const ship = protocol(\"ship\", {{ data, states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", {{ from: \"open\", to: \"done\", needs: [seen({{ head: data.head }})] }})] }});\n",
-                "export const acme = defineInstallation({{ name: \"acme\", observers: {obs}, capabilities: [\"network\"], spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, governedBy: ops, roles: [w], classes: [ops], root: ship, protocols: [ship], roster: {{ seating: {{}}, caps: {{}}, grants: {{ \"telar.std\": {{ network: [{{ scheme: \"http\", authority: \"{authority}\", methods: [\"GET\"], pathPrefixes: [\"/health\"], secrets: [\"env:API_TOK\"] }}] }} }} }} }}) }});\n",
+                "export const acme = defineInstallation({{ name: \"acme\", observers: {obs}, capabilities: [\"network\"], spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, roles: [w], classes: [ops], root: ship, protocols: [ship], roster: {{ seating: {{}}, caps: {{}}, grants: {{ \"telar.std\": {{ network: [{{ scheme: \"http\", authority: \"{authority}\", methods: [\"GET\"], pathPrefixes: [\"/health\"], secrets: [\"env:API_TOK\"] }}] }} }} }} }}) }});\n",
                 "export const {{ declare, call }} = acme;\n",
             ),
             imp = imp,
@@ -304,7 +304,7 @@ mod tests {
                 "const data = fields({{ head: t.string({{ nonEmpty: true }}) }});\n",
                 "const ci = check(\"ci.green\", {{ input: headIn, observe: {{ observer: \"telar.std/observe/github-checks/1\", params: {{ owner: \"acme\", name: \"api\", required: [\"lint\"], head: {{ $check: \"head\" }}, apiScheme: \"http\", apiAuthority: \"{authority}\" }} }} }});\n",
                 "const ship = protocol(\"ship\", {{ data, states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", {{ from: \"open\", to: \"done\", needs: [ci({{ head: data.head }})] }})] }});\n",
-                "export const acme = defineInstallation({{ name: \"acme\", observers: [githubChecksObserver], capabilities: [\"network\"], spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, governedBy: ops, roles: [w], classes: [ops], root: ship, protocols: [ship], roster: {{ seating: {{}}, caps: {{}}, grants: {{ \"telar.std\": {{ network: [{{ scheme: \"http\", authority: \"{authority}\", methods: [\"GET\"], pathPrefixes: [\"/repos/acme/api/commits/\"] }}] }} }} }} }}) }});\n",
+                "export const acme = defineInstallation({{ name: \"acme\", observers: [githubChecksObserver], capabilities: [\"network\"], spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, roles: [w], classes: [ops], root: ship, protocols: [ship], roster: {{ seating: {{}}, caps: {{}}, grants: {{ \"telar.std\": {{ network: [{{ scheme: \"http\", authority: \"{authority}\", methods: [\"GET\"], pathPrefixes: [\"/repos/acme/api/commits/\"] }}] }} }} }} }}) }});\n",
                 "export const {{ declare, call }} = acme;\n",
             ),
             authority = authority

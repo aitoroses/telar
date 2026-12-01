@@ -18,8 +18,7 @@ const httpGrant = (secrets?: readonly string[]) => ({
 });
 
 const makeSpec = (checkDecl: Record<string, unknown>, grants: Record<string, unknown>) => ({
-  format: "telar.spec/1", name: "ci-demo", governedBy: "ops",
-  schemas: {
+  format: "telar.spec/1", name: "ci-demo",  schemas: {
     empty: { kind: "struct", fields: {} },
     change: { kind: "struct", fields: { repo: { schema: { kind: "string", nonEmpty: true } }, head: { schema: { kind: "string", nonEmpty: true } } } },
   },

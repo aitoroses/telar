@@ -4,7 +4,6 @@ import {
   check,
   compile,
   contract,
-  defineClass,
   engine,
   fields,
   fromAnswer,
@@ -525,17 +524,14 @@ export function compileJudgmentFragment<const Q extends string, const O extends 
     }
   }
   const rolesList = [...roleMap.values()];
-  const [firstRole] = rolesList;
-  if (firstRole === undefined) {
+  if (rolesList.length === 0) {
     failJudgment(def.question, "judgment requires at least one rung");
   }
-  const gov = defineClass("ops", { authorized: [firstRole] });
   const spec = compile(
     installation({
       name: `${def.question}-fragment`,
-      governedBy: gov,
       roles: rolesList,
-      classes: [gov],
+      classes: [],
       root: bundle.protocol,
       protocols: [bundle.protocol],
       roster: { seating: {}, caps: {}, grants: {} },

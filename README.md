@@ -67,7 +67,6 @@ export const demo = defineInstallation({
   spec: ({ name }) =>
     installation({
       name,
-      governedBy: ops,
       roles: [reviewer],
       classes: [ops],
       root: request,
@@ -162,7 +161,7 @@ telar status
 ```
 
 ```json
-{"awaitedChecks":[],"endedSeats":[],"format":"telar.show/1","nextDeadline":null,"openReceipts":[],"seats":[],"stuckSeats":[],"unreadSeats":[],"unseatedDebts":[],"view":"host"}
+{"awaitedChecks":[],"endedSeats":[],"format":"telar.show/1","hostRunning":false,"lastPassAt":1700000000000,"nextDeadline":null,"openReceipts":[],"seats":[],"stuckSeats":[],"unreadSeats":[],"unseatedDebts":[],"view":"host"}
 ```
 
 Set `TELAR_SEAT=<name>/<seat>` to view a seat's debts, cases and messages with `telar show`, read messages with `telar read <message>`, and submit answers with `telar answer <case> [file]`.
@@ -187,14 +186,13 @@ Every verb runs from any directory. It finds its instance from `TELAR_SEAT`, the
 | Anyone | `telar use <instance>` | Makes an instance the active one, for commands run outside its configuration directory |
 | Anyone | `telar context` | Prints the instance and seat a command resolves to here, and by which rule |
 | Team | `telar update` | Pins the installation imports again in `telar.lock` and refreshes their editor types |
-| Team, CI | `telar check` | Verifies the lock, checks types, admits the spec, runs scenarios and replays. It never writes the lock |
+| Team, CI | `telar check` | Verifies the lock, checks types, admits the spec, runs scenarios, replays, and checks open-case compatibility against an existing trail. It never writes the lock |
 | Author, CI | `telar build <module.mjs> <types.d.mts> [--out <dir>]` | Packs the installation's module and types into `<name>.telar.json` (`telar.bundle/1`, canonical JSON). It checks that the module loads and exports the installation under its declared name, that both import only `telar/spec`, `telar/std` and `telar/scenario`, and that the types type-check. `telar-module` from the npm package `@aitoroses/telar`, installed as `telar` with `pnpm add -D telar@npm:@aitoroses/telar@<version>`, makes the module |
 | Author, CI | `telar test` | Runs every scenario the installation's `test` returns, concurrently, and checks each trail proof's SQL rows against the trail. A test with `failsWith` must fail, and its failure must contain that text: it prints `HELD`, and it fails the run if it passes or fails another way |
 | Author, debug | `telar explore --depth <n>` | Explores every world the installation's scenarios reach and prints one `telar.explore.v1` report per scenario |
-| Operator | `telar host [--once]` | Creates the installation home and runs the host loop (or one pass) under `host.lock` |
-| Operator | `telar adopt` | Adopts the current locked spec version onto an existing trail |
+| Operator | `telar host [--once]` | Creates the installation home, reloads config changes, auto-adopts compatible `(cases, roster, rules)` versions, and runs the host loop (or one pass) under `host.lock` |
 | Operator, seat | `telar replay` | Replays the installation's trail from its home |
-| Operator | `telar status` | Shows the host view, read-only on the trail |
+| Operator | `telar status` | Shows the host view, liveness (`hostRunning`, `lastPassAt`), and a stopped-host hint when work is waiting, read-only on the trail |
 | Operator | `telar query <name> [args]` | Runs a query the installation lists (std ships `cases` and `case-story <id>`) read-only on the trail, as the seat's view under `TELAR_SEAT` |
 | Seat | `telar show` | Shows the seat's debts, cases and messages |
 | Seat | `telar read <message>` | Prints a message and records the read |
@@ -205,6 +203,7 @@ Every verb runs from any directory. It finds its instance from `TELAR_SEAT`, the
 - [GLOSSARY.md](GLOSSARY.md) defines core concepts and vocabulary.
 - [docs/what-you-can-build.md](docs/what-you-can-build.md) explains patterns built on the three needs.
 - [docs/reference/lock.md](docs/reference/lock.md) describes `telar.lock/1`, what it pins, and which verb writes it.
+- [docs/reference/host.md](docs/reference/host.md) describes `telar host` live reload, auto-adoption, liveness reporting, and running the host under launchd, systemd, or cron.
 - [docs/reference/runners.md](docs/reference/runners.md) describes the runner shape, `telar.std/runner/claude-code/1`, typing chain, and refusals.
 - [docs/reference/observers.md](docs/reference/observers.md) describes standard observers, evidence shape, and readings vocabulary.
 - [docs/reference/actions.md](docs/reference/actions.md) describes `defineAction`, admission, grants, and the std actions.

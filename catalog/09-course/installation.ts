@@ -121,7 +121,6 @@ export const ethics = defineInstallation({
   spec: ({ name }) =>
     installation({
       name,
-      governedBy: editorsWord,
       roles: [author, editor, reviewer],
       classes: [editorsWord],
       root: course,

@@ -31,8 +31,7 @@ mod tests {
             "dataMap": {"project": {"$field": "project"}}});
         let variants = ["Waive", "Abandon", "Spawn", "Done"].map(|v| (v, empty.clone()));
         let raw = json!({
-            "format": "telar.spec/1", "name": "r1-parity", "governedBy": "lead-call",
-            "schemas": {"data": data, "ans": {"kind": "union", "tag": "_tag", "variants": serde_json::Map::from_iter(variants.map(|(k, v)| (k.to_owned(), v)))}},
+            "format": "telar.spec/1", "name": "r1-parity",            "schemas": {"data": data, "ans": {"kind": "union", "tag": "_tag", "variants": serde_json::Map::from_iter(variants.map(|(k, v)| (k.to_owned(), v)))}},
             "classes": {"lead-call": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
             "roles": {"lead": {"view": "all"}},
             "checks": {"world.deployed": {"input": "data"}},

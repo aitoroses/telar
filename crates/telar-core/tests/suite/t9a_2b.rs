@@ -96,7 +96,7 @@ mod tests {
             |name| json!({"kind": "check", "check": name, "args": {"head": {"$field": "head"}}});
         let cite = json!({"kind": "record-data", "mode": "set", "targetField": "cause", "value": {"$cause": "fact"}});
         let mut raw = json!({
-            "format": "telar.spec/1", "name": "t9a-2b", "governedBy": "ops", "hooks": {"send": "guild.send"},
+            "format": "telar.spec/1", "name": "t9a-2b", "hooks": {"send": "guild.send"},
             "schemas": {"str": {"kind": "string", "nonEmpty": true},
                 "note": {"kind": "struct", "fields": {"text": field}}, "node": {"kind": "struct", "fields": {"head": field}},
                 "vetted": {"kind": "struct", "fields": {"head": field, "cause": {"schema": {"kind": "ref", "schema": "str"}, "optional": true}}},

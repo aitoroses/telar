@@ -509,8 +509,7 @@ mod tests {
     fn roster_from_grants(grants_json: &str) -> RosterSpec {
         let raw = format!(
             r#"{{
-              "format":"telar.spec/1","name":"demo","governedBy":"ops",
-              "schemas":{{"empty":{{"kind":"struct","fields":{{}}}}}},
+              "format":"telar.spec/1","name":"demo",              "schemas":{{"empty":{{"kind":"struct","fields":{{}}}}}},
               "classes":{{"ops":{{"authorizedRoles":["w"],"requires":[],"admitsImpossible":false}}}},
               "roles":{{"w":{{"view":"all"}}}},
               "checks":{{}},"actions":{{}},"messages":{{}},"root":"p",

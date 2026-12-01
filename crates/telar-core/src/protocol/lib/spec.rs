@@ -949,7 +949,6 @@ pub struct HooksDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CasesSpec {
     name: String,
-    governed_by: ClassName,
     schemas: BTreeMap<SchemaName, TypeSchema>,
     classes: BTreeMap<ClassName, ClassDecl>,
     roles: BTreeMap<RoleName, ViewPolicy>,
@@ -968,7 +967,6 @@ pub struct CasesSpec {
 
 pub(super) struct CasesSpecParts {
     pub name: String,
-    pub governed_by: ClassName,
     pub schemas: BTreeMap<SchemaName, TypeSchema>,
     pub classes: BTreeMap<ClassName, ClassDecl>,
     pub roles: BTreeMap<RoleName, ViewPolicy>,
@@ -992,7 +990,6 @@ impl CasesSpec {
         }
         Self {
             name: parts.name,
-            governed_by: parts.governed_by,
             schemas: parts.schemas,
             classes: parts.classes,
             roles: parts.roles,
@@ -1083,11 +1080,6 @@ impl CasesSpec {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
-    }
-
-    #[must_use]
-    pub const fn governed_by(&self) -> &ClassName {
-        &self.governed_by
     }
 
     #[must_use]

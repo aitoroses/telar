@@ -509,12 +509,9 @@ pub enum Fact {
     SpecAdopted {
         previous: CasesHash,
         roster: RosterHash,
-        class: ClassName,
-        by_seat: SeatId,
     },
     RulesAdopted {
         rules: RulesHash,
-        by_seat: Option<SeatId>,
     },
     CaseOpened {
         case_id: CaseId,
@@ -803,8 +800,8 @@ impl Fact {
                 write_action_fields(self, map);
             }
             Self::WorkRecorded { seat_id, work } => write_work_recorded(seat_id, work, map),
-            Self::RulesAdopted { rules, by_seat } => {
-                write_rules_adopted((rules, by_seat.as_ref()), map);
+            Self::RulesAdopted { rules } => {
+                write_rules_adopted(rules, map);
             }
             Self::SpecAdopted { .. }
             | Self::SeatBound { .. }
@@ -1157,15 +1154,11 @@ fn parse_fact(kind: &str, payload: &ExactJson) -> Result<Fact, TrailError> {
 
 fn parse_adoption(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
     const KIND: &str = "spec-adopted";
-    check_allowed_fields(obj, &["previous", "roster", "class", "by_seat"], KIND)?;
+    check_allowed_fields(obj, &["previous", "roster"], KIND)?;
     Ok(Fact::SpecAdopted {
         previous: CasesHash::new(req_str(obj, "previous", KIND)?)
             .map_err(|err| malformed(KIND, err.to_string()))?,
         roster: RosterHash::new(req_str(obj, "roster", KIND)?)
-            .map_err(|err| malformed(KIND, err.to_string()))?,
-        class: ClassName::new(req_str(obj, "class", KIND)?)
-            .map_err(|err| malformed(KIND, err.to_string()))?,
-        by_seat: SeatId::new(req_str(obj, "by_seat", KIND)?)
             .map_err(|err| malformed(KIND, err.to_string()))?,
     })
 }

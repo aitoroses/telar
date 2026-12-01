@@ -62,7 +62,6 @@ describe("check observe declarations", () => {
     const spec = compile(
       installation({
         name: "obs-demo",
-        governedBy: ops,
         roles: [lead],
         classes: [ops],
         root: ship,
@@ -126,7 +125,6 @@ describe("check observe declarations", () => {
       return compile(
         installation({
           name: "bad",
-          governedBy: ops,
           roles: [lead],
           classes: [ops],
           root: p,

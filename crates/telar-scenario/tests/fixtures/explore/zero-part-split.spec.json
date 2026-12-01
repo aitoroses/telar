@@ -1,7 +1,6 @@
 {
   "format": "telar.spec/1",
   "name": "zero-part-split",
-  "governedBy": "ops",
   "schemas": {
     "empty": {"kind": "struct", "fields": {}},
     "split-ans": {"kind": "union", "tag": "_tag", "variants": {"None": {"kind": "struct", "fields": {}}, "One": {"kind": "struct", "fields": {}}}}

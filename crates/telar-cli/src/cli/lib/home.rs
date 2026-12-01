@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use telar_core::protocol::{
     DataMap, ExactJson, canonicalize_json, data_map_to_value, parse_exact_json,
 };
-use telar_core::world::{GrantIssuer, PowerKind};
+use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::files::FilesPower;
 use telar_std::host::{NudgePhase, SeatAddress, TELAR_SEAT_ENV, ToldRecord};
 
@@ -17,8 +17,16 @@ pub(super) struct ErrorRecord {
     pub fix: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LastPassRecord {
+    last_pass_at: i64,
+}
+
+pub(super) const HOST_LOCK: &str = "host.lock";
 pub(super) const CHECK_ERRORS: &str = "check-errors.json";
 pub(super) const SEAT_KEY_ERRORS: &str = "seat-key-errors.json";
+const LAST_PASS: &str = "last-pass.json";
 
 pub(super) fn seat_key_error_key(role: &str, case_id: &str) -> String {
     format!("{role}|{case_id}")
@@ -266,6 +274,40 @@ impl InstallationHome {
         );
         state
             .write_string(file, &text)
+            .map_err(|e| format!("STATE_ERROR: {e}"))
+    }
+
+    pub(super) fn is_host_running(&self) -> Result<bool, String> {
+        let state = self.state_files()?;
+        state
+            .is_locked(HOST_LOCK)
+            .map_err(|e| format!("STATE_ERROR: {e}"))
+    }
+
+    pub(super) fn read_last_pass(&self) -> Result<Option<TimestampMs>, String> {
+        let state = self.state_files()?;
+        if !state.exists(LAST_PASS).unwrap_or(false) {
+            return Ok(None);
+        }
+        let raw = state
+            .read_to_string(LAST_PASS)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        let rec: LastPassRecord = serde_json::from_str(&raw)
+            .map_err(|e| format!("STATE_ERROR: invalid {LAST_PASS}: {e}"))?;
+        Ok(Some(TimestampMs::new(rec.last_pass_at)))
+    }
+
+    pub(super) fn write_last_pass(&self, at: TimestampMs) -> Result<(), String> {
+        let state = self.state_files()?;
+        let rec = LastPassRecord {
+            last_pass_at: at.as_i64(),
+        };
+        let text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?
+        );
+        state
+            .replace_string(LAST_PASS, &text)
             .map_err(|e| format!("STATE_ERROR: {e}"))
     }
 }

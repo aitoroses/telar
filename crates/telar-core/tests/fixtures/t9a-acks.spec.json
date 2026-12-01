@@ -1,7 +1,6 @@
 {
   "format": "telar.spec/1",
   "name": "t9a-acks",
-  "governedBy": "ops",
   "schemas": {
     "str": {"kind": "string", "nonEmpty": true},
     "note": {"kind": "struct", "fields": {"text": {"schema": {"kind": "ref", "schema": "str"}}}},

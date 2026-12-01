@@ -131,7 +131,6 @@ const noteProto = protocol("note", {
 
 const inst = installation({
   name: "outside-scenario-demo",
-  governedBy: ops,
   roles: [reviewer, user],
   classes: [ops],
   root: shipIt.protocol,

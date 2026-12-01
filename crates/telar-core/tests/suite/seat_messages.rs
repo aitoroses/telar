@@ -18,8 +18,7 @@ mod tests {
         let ask = json!({"kind": "emit-message", "messageKind": "ask", "toRole": "owner",
             "payloadMap": {"text": {"$literal": "ready?"}}});
         let end = json!({"kind": "answer", "roles": ["owner"], "shape": "empty"});
-        json!({"format": "telar.spec/1", "name": "seat-messages", "governedBy": "ops",
-            "schemas": {"text": {"kind": "struct", "fields": {"text": text}},
+        json!({"format": "telar.spec/1", "name": "seat-messages",            "schemas": {"text": {"kind": "struct", "fields": {"text": text}},
                 "empty": {"kind": "struct", "fields": {}}},
             "classes": {"ops": {"authorizedRoles": ["owner"], "requires": [], "admitsImpossible": false}},
             "roles": {"owner": {"view": "all"}}, "checks": {}, "actions": {},

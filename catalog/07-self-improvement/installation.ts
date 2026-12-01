@@ -4,7 +4,7 @@
 // Work: tasks, and an improvement: propose, try, compare, then adopt or drop.
 // World: telar trying a version (it replays the closed tasks on the candidate and reports both spends to the maintainer) and `telar.better`, which compares them.
 // Trail: one trail across versions, and every fact carries its time, so time per task is read from the trail.
-// Human interface: the user's debt on a tried improvement, paid with `telar answer`; `telar adopt` then adopts the locked version.
+// Human interface: the user's debt on a tried improvement, paid with `telar answer`; `telar host` then adopts the locked version.
 // Measures: spend per task and per version, from the try; time per task, from the facts' `atMs`.
 import { scenario } from "telar/scenario";
 import {
@@ -139,7 +139,6 @@ const hour = 60 * 60 * 1000;
 const version = (name: string, child: typeof task | typeof taskV2) =>
   installation({
     name,
-    governedBy: usersYes,
     roles: [user, maintainer, worker],
     classes: [usersYes],
     root: workOf(child),

@@ -58,12 +58,21 @@ mod tests {
     }
 
     #[test]
-    fn adopt_without_a_governing_class_seat_is_refused() {
-        let steps = json!([
-            { "input": { "kind": "bind-seat", "binding": "all", "role": "lead", "as": "l" } },
+    fn adopt_succeeds_without_any_seat_and_refuses_incompatible_send_hook() {
+        let seatless = json!([
             { "input": { "kind": "adopt", "spec": v2() },
+              "expect": { "trail": { "scope": "step", "contains": [{ "kind": "spec-adopted" }] } } },
+            open_extra()
+        ]);
+        assert!(matches!(run(&seatless), ScenarioOutcome::Passed { .. }));
+
+        let mut with_hook = v2();
+        with_hook["hooks"] = json!({ "send": "guild.send" });
+        let incompatible = json!([
+            { "input": { "kind": "open", "protocol": "work", "data": {}, "as": "w" } },
+            { "input": { "kind": "adopt", "spec": with_hook },
               "expect": { "result": { "ok": false, "code": "ADOPTION_REFUSED" } } }
         ]);
-        assert!(matches!(run(&steps), ScenarioOutcome::Passed { .. }));
+        assert!(matches!(run(&incompatible), ScenarioOutcome::Passed { .. }));
     }
 }

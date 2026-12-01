@@ -78,7 +78,7 @@ mod tests {
         "  poll: ({ options }) => [{ key: \"first\", at: \"2026-01-01T00:00:00Z\", data: { title: options.title } }] });\n",
         "export const acme = defineInstallation({ name: \"acme\", queries: [cases, caseStory], sources: [always],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({\n",
-        "    name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
+        "    name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: {} },\n",
         "  }) });\nexport const { declare, call } = acme;\n",
     );
@@ -146,7 +146,7 @@ mod tests {
         "  ] });\n",
         "export const acme = defineInstallation({ name: \"acme\", queries: [cases, caseStory], sources: [replay],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({\n",
-        "    name, governedBy: ops, roles: [w], classes: [ops], root: round, protocols: [round],\n",
+        "    name, roles: [w], classes: [ops], root: round, protocols: [round],\n",
         "    roster: { seating: {}, caps: {}, grants: {} },\n",
         "  }) });\nexport const { declare, call } = acme;\n",
     );

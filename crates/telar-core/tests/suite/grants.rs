@@ -14,7 +14,7 @@ mod tests {
 
     fn spec_with_grants(grants_json: &str) -> String {
         format!(
-            r#"{{"format":"telar.spec/1","name":"g","governedBy":"ops","schemas":{{"d":{{"kind":"struct","fields":{{}}}}}},"classes":{{"ops":{{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}}}},"roles":{{"lead":{{"view":"all"}}}},"checks":{{}},"actions":{{}},"messages":{{}},"root":"p","protocols":{{"p":{{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{{"name":"done","from":"open","to":"done","needs":[],"then":[]}}]}}}},"roster":{{"seating":{{}},"caps":{{}},"grants":{grants_json}}}}}"#
+            r#"{{"format":"telar.spec/1","name":"g","schemas":{{"d":{{"kind":"struct","fields":{{}}}}}},"classes":{{"ops":{{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}}}},"roles":{{"lead":{{"view":"all"}}}},"checks":{{}},"actions":{{}},"messages":{{}},"root":"p","protocols":{{"p":{{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{{"name":"done","from":"open","to":"done","needs":[],"then":[]}}]}}}},"roster":{{"seating":{{}},"caps":{{}},"grants":{grants_json}}}}}"#
         )
     }
 
@@ -172,7 +172,7 @@ mod tests {
     }
 
     fn open_action_engine() -> (Engine<MemoryTrailStore, ManualClock>, CaseId) {
-        let raw = r#"{"format":"telar.spec/1","name":"act","governedBy":"ops","schemas":{"d":{"kind":"struct","fields":{"branch":{"schema":{"kind":"string","nonEmpty":true}}}},"in":{"kind":"struct","fields":{"branch":{"schema":{"kind":"string","nonEmpty":true}}}},"out":{"kind":"struct","fields":{"ok":{"schema":{"kind":"boolean"}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{},"actions":{"acme/action/push/1":{"input":"in","output":"out"}},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"push","from":"open","to":"done","needs":[],"then":[{"kind":"call-action","action":"acme/action/push/1","args":{"branch":{"$field":"branch"}}}]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+        let raw = r#"{"format":"telar.spec/1","name":"act","schemas":{"d":{"kind":"struct","fields":{"branch":{"schema":{"kind":"string","nonEmpty":true}}}},"in":{"kind":"struct","fields":{"branch":{"schema":{"kind":"string","nonEmpty":true}}}},"out":{"kind":"struct","fields":{"ok":{"schema":{"kind":"boolean"}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{},"actions":{"acme/action/push/1":{"input":"in","output":"out"}},"messages":{},"root":"p","protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"push","from":"open","to":"done","needs":[],"then":[{"kind":"call-action","action":"acme/action/push/1","args":{"branch":{"$field":"branch"}}}]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
         let spec = StoredInstallationSpec::from_json_str(raw)
             .unwrap()
             .admit()

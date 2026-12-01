@@ -22,7 +22,7 @@ Every verb finds the trail from its context, replays it, does one thing and exit
 
 Run these with no `TELAR_SEAT`, from under the directory of `telar.config.ts` or after `telar use <installation>`.
 
-`telar host [--once]` runs the installation: it creates the home and the trail on the first run, opens the configured initial cases, binds seats, observes awaited checks and wakes seats that owe. `--once` runs one pass and prints nothing. It holds `host.lock`, so a second host is refused with `HOST_RUNNING`.
+`telar host [--once]` runs the installation: it creates the home and the trail on the first run, reloads `telar.config.ts` and `telar.lock` when they change on disk, auto-adopts compatible `(cases, roster, rules)` changes onto the trail, opens the configured initial cases, binds seats, observes awaited checks and wakes seats that owe. `--once` runs one pass and prints nothing. It holds `host.lock`, so a second host is refused with `HOST_RUNNING`.
 
 1. Show the host view, a `telar.show/1` JSON document ([schema](https://github.com/aitoroses/telar/blob/main/docs/design/telar.show.v1.schema.json)).
 
@@ -30,6 +30,8 @@ Run these with no `TELAR_SEAT`, from under the directory of `telar.config.ts` or
    telar status
    ```
 
+   - `hostRunning` and `lastPassAt`: whether `host.lock` is held and the UTC ms timestamp of the last finished pass (`null` before any pass).
+   - `hint`: present when `hostRunning` is `false` and work is waiting, pointing to `telar host` and service setup (launchd, systemd, cron).
    - `seats`: the active seats and their roles. Read one with `TELAR_SEAT=<installation>/<seat> telar show`.
    - `awaitedChecks`: checks an open case waits on, with the `args` an observation must match.
    - `unseatedDebts`: debts no active seat owes. When the step requires a seat label, the debt carries `seatLabel: {"key", "values"}`. When the host cannot find the seat key the role binds by, the debt carries `error: {"code": "SEAT_KEY_UNRESOLVED", "message", "fix"}`.

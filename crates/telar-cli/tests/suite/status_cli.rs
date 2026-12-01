@@ -71,4 +71,61 @@ mod tests {
         home.telar().args(["host", "--once"]).assert().success();
         assert!(fs::metadata(home.state_dir().join("host.lock")).is_ok());
     }
+
+    fn status_json(home: &Home) -> Value {
+        let out = home
+            .telar()
+            .arg("status")
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    }
+
+    #[test]
+    fn status_reports_host_running_last_pass_at_and_stopped_hint() {
+        let home = Home::checkable("status-liveness");
+        home.telar().args(["host", "--once"]).assert().success();
+        let idle = status_json(&home);
+        assert_eq!(idle["hostRunning"], serde_json::json!(false), "{idle}");
+        assert!(idle["lastPassAt"].is_number(), "{idle}");
+        assert!(idle.get("hint").is_none(), "{idle}");
+
+        let cfg = fs::read_to_string(home.config.join("telar.config.ts")).unwrap();
+        let with_case = cfg.replace(
+            "name: \"fixture\",",
+            "name: \"fixture\", initialCases: [{ kind: \"open\", protocol: \"job\", data: {} }],",
+        );
+        fs::write(home.config.join("telar.config.ts"), with_case).unwrap();
+        home.telar().args(["host", "--once"]).assert().success();
+
+        let stopped = status_json(&home);
+        assert_eq!(
+            stopped["hostRunning"],
+            serde_json::json!(false),
+            "{stopped}"
+        );
+        assert!(stopped["lastPassAt"].is_number(), "{stopped}");
+        let hint = stopped["hint"].as_str().unwrap_or_default();
+        assert!(
+            hint.contains("telar host")
+                && hint.contains("launchd")
+                && hint.contains("systemd")
+                && hint.contains("cron"),
+            "{stopped}"
+        );
+
+        let held = OpenOptions::new()
+            .write(true)
+            .open(home.state_dir().join("host.lock"))
+            .unwrap();
+        held.try_lock().unwrap();
+        let running = status_json(&home);
+        assert_eq!(running["hostRunning"], serde_json::json!(true), "{running}");
+        assert!(running["lastPassAt"].is_number(), "{running}");
+        assert!(running.get("hint").is_none(), "{running}");
+        held.unlock().unwrap();
+    }
 }

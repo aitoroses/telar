@@ -1,7 +1,6 @@
 {
   "format": "telar.spec/1",
   "name": "check-gated-release",
-  "governedBy": "spec-change",
   "schemas": {
     "release-data": {
       "kind": "struct",

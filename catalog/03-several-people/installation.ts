@@ -82,7 +82,6 @@ export const people = defineInstallation({
   spec: ({ name }) =>
     installation({
       name,
-      governedBy: everyone,
       roles: [person],
       classes: [everyone],
       root: desk,

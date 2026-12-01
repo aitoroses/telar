@@ -52,7 +52,7 @@ The check's `input` contract types the args, so the evaluator declares no schema
 
 | Code | When | Fix |
 | --- | --- | --- |
-| `EVALUATOR_ID_RENAMED` | At `telar check`, `telar adopt` and `telar host` start, a check names a retired plugin id `ns.name` | Declare it with `defineEvaluator({ id: "<ns>/evaluator/<name>/1" })` and name that id in the check |
+| `EVALUATOR_ID_RENAMED` | At `telar check` and `telar host` start, a check names a retired plugin id `ns.name` | Declare it with `defineEvaluator({ id: "<ns>/evaluator/<name>/1" })` and name that id in the check |
 | `INVALID_EVALUATOR` | `defineEvaluator` gets a malformed id, `defineInstallation` gets an evaluator outside its namespace, or `fills` holds a raw `check:` or `evaluator:` point | Use `defineEvaluator` and list it in `evaluators` |
 | `INVALID_EVALUATION` | `evaluate` returned something other than `{ holds, evidence? }` | Return exactly that shape |
 

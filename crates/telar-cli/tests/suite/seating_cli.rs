@@ -12,7 +12,6 @@ import { claudeCodeRunner } from "telar/std";
 const spec = {
   format: "telar.spec/1",
   name: "seating",
-  governedBy: "ops",
   schemas: {
     empty: { kind: "struct", fields: {} },
     open: { kind: "struct", fields: { title: { schema: { kind: "string", nonEmpty: true } } } },
@@ -62,7 +61,6 @@ export const call = acme.call;
 const spec = {
   format: "telar.spec/1",
   name: "guild",
-  governedBy: "ops",
   schemas: {
     empty: { kind: "struct", fields: {} },
     open: { kind: "struct", fields: { title: { schema: { kind: "string", nonEmpty: true } } } },
@@ -215,7 +213,6 @@ export default installation.config({{
 const spec = {
   format: "telar.spec/1",
   name: "plain",
-  governedBy: "ops",
   schemas: {
     empty: { kind: "struct", fields: {} },
     open: { kind: "struct", fields: { title: { schema: { kind: "string", nonEmpty: true } } } },
@@ -255,7 +252,6 @@ export const call = plain.call;
 const spec = {
   format: "telar.spec/1",
   name: "guild",
-  governedBy: "ops",
   schemas: {
     empty: { kind: "struct", fields: {} },
     open: { kind: "struct", fields: { title: { schema: { kind: "string", nonEmpty: true } } } },
@@ -430,7 +426,6 @@ export const call = guild.call;
 const spec = {
   format: "telar.spec/1",
   name: "acme",
-  governedBy: "ops",
   schemas: { empty: { kind: "struct", fields: {} } },
   classes: { ops: { authorizedRoles: ["user"], requires: [], admitsImpossible: false } },
   roles: { user: { view: "all" }, worker: { view: "all" } },
@@ -489,7 +484,6 @@ export const call = acme.call;
 const spec = {
   format: "telar.spec/1",
   name: "multi",
-  governedBy: "ops",
   schemas: { empty: { kind: "struct", fields: {} } },
   classes: { ops: { authorizedRoles: ["user"], requires: [], admitsImpossible: false } },
   roles: { reviewer: { view: "all" }, user: { view: "all" } },

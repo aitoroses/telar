@@ -1,7 +1,6 @@
 {
   "format": "telar.spec/1",
   "name": "ack-shapes",
-  "governedBy": "ops",
   "schemas": {"empty": {"kind": "struct", "fields": {}}},
   "classes": {"ops": {"authorizedRoles": ["writer"], "requires": [], "admitsImpossible": false}},
   "roles": {"writer": {"view": "all"}, "lead": {"view": "all"}},

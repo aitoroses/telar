@@ -86,7 +86,6 @@ pub(super) struct RawSpec {
     #[serde(default, rename = "profile")]
     _profile: Option<String>,
     name: String,
-    governed_by: ClassName,
     #[serde(rename = "schemas")]
     _schemas: IgnoredAny,
     classes: BTreeMap<ClassName, ClassDecl>,
@@ -369,7 +368,6 @@ pub(super) fn convert_raw_spec(
     let (roles, role_seat_labels, role_guides, role_briefs) = map_roles(raw.roles);
     let cases = CasesSpec::from_parts(CasesSpecParts {
         name: raw.name,
-        governed_by: raw.governed_by,
         schemas,
         roles,
         role_seat_labels,

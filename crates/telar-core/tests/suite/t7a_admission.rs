@@ -11,7 +11,6 @@ mod tests {
     const BASE: &str = r#"{
       "format": "telar.spec/1",
       "name": "t7a-judgment",
-      "governedBy": "ops",
       "schemas": {
         "str": {"kind": "string", "nonEmpty": true},
         "answer": {"kind": "struct", "fields": {"text": {"schema": {"kind": "ref", "schema": "str"}}}},

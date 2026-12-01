@@ -1,5 +1,4 @@
 mod actions;
-mod adopt;
 mod build;
 mod config;
 mod config_imports;
@@ -34,7 +33,6 @@ mod sources;
 mod suite;
 mod typescript;
 
-use self::adopt::{cmd_adopt, parse_adopt_args};
 use self::build::{BuildArgs, cmd_build, parse_build_args};
 use self::configuration::{cmd_check_config, cmd_init, cmd_update};
 use self::context::{Context, describe, use_instance};
@@ -81,7 +79,6 @@ const HELP: &str = "usage: telar <verb>
   context               print the instance and seat this directory resolves to, and by which rule
   update                pin the installation imports again in telar.lock and refresh their types
   check                 check telar.config.ts against its installation and telar.lock
-  adopt                 show the installation's version change and adopt it
   host [--once]         run the installation
   status                the host view: awaited checks, seats and unseated debts
   query <name> [args]   run a query the installation declares (std ships cases, case-story <id>)
@@ -110,7 +107,6 @@ enum Command {
 enum ConfigVerb {
     Update,
     Check,
-    Adopt(Option<String>),
     Test,
     Explore(ExploreArgs),
     Query(String, Vec<String>),
@@ -172,8 +168,7 @@ fn in_config_dir<O: Write, E: Write>(
     };
     match verb {
         ConfigVerb::Update => cmd_update(&dir, streams),
-        ConfigVerb::Check => cmd_check_config(&dir, streams),
-        ConfigVerb::Adopt(seat) => cmd_adopt(&context, &dir, seat.as_deref(), cli_env, streams),
+        ConfigVerb::Check => cmd_check_config(&dir, cli_env, streams),
         ConfigVerb::Test => cmd_test(&dir, streams),
         ConfigVerb::Explore(explore_args) => cmd_explore(&dir, &explore_args, streams),
         ConfigVerb::Query(name, query_args) => {
@@ -247,8 +242,6 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         (Some("build"), _) => {
             parse_build_args(args.get(1..).unwrap_or_default()).map(Command::Build)
         }
-        (Some("adopt"), _) => parse_adopt_args(args.get(1..).unwrap_or_default())
-            .map(|seat| Command::InConfig(ConfigVerb::Adopt(seat))),
         (Some(verb @ ("update" | "check" | "test" | "replay")), None) => Ok(bare_verb(verb)),
         (Some(verb @ ("update" | "check" | "test" | "replay")), _) => {
             Err(format!("usage: telar {verb}"))

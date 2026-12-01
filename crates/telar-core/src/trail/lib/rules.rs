@@ -1,6 +1,5 @@
-use super::{Fact, TrailError, check_allowed_fields, malformed, opt_str, req_str};
+use super::{Fact, TrailError, check_allowed_fields, malformed, req_str};
 use crate::protocol::{ExactJson, RulesHash, RulesSpec};
-use crate::seat::SeatId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -28,23 +27,15 @@ impl StoredRulesArtifact {
 
 pub(super) fn parse_rules_adopted(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
     const KIND: &str = "rules-adopted";
-    check_allowed_fields(obj, &["rules", "by_seat"], KIND)?;
+    check_allowed_fields(obj, &["rules"], KIND)?;
     let rules = RulesHash::new(req_str(obj, "rules", KIND)?)
         .map_err(|err| malformed(KIND, err.to_string()))?;
-    let by_seat = opt_str(obj, "by_seat", KIND)?
-        .map(SeatId::new)
-        .transpose()
-        .map_err(|err| malformed(KIND, err.to_string()))?;
-    Ok(Fact::RulesAdopted { rules, by_seat })
+    Ok(Fact::RulesAdopted { rules })
 }
 
-pub(super) fn write_rules_adopted(
-    (rules, by_seat): (&RulesHash, Option<&SeatId>),
-    map: &mut BTreeMap<String, ExactJson>,
-) {
-    let text = |value: &str| ExactJson::String(value.to_owned());
-    map.insert(String::from("rules"), text(rules.as_str()));
-    if let Some(seat) = by_seat {
-        map.insert(String::from("by_seat"), text(seat.as_str()));
-    }
+pub(super) fn write_rules_adopted(rules: &RulesHash, map: &mut BTreeMap<String, ExactJson>) {
+    map.insert(
+        String::from("rules"),
+        ExactJson::String(rules.as_str().to_owned()),
+    );
 }

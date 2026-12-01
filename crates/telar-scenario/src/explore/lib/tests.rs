@@ -25,8 +25,7 @@ fn spec(roles: &Value, messages: &Value, protocols: &Value) -> Value {
         .filter(|(_, decl)| decl["view"] == "all")
         .map(|(name, _)| (name.clone(), json!({"by": "all"})))
         .collect();
-    json!({"format": "telar.spec/1", "name": "explore-unit", "governedBy": "ops",
-        "schemas": {"empty": {"kind": "struct", "fields": {}},
+    json!({"format": "telar.spec/1", "name": "explore-unit",        "schemas": {"empty": {"kind": "struct", "fields": {}},
             "pick": {"kind": "union", "tag": "_tag", "variants": {"A": variant, "B": variant}}},
         "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
         "roles": roles, "checks": {}, "actions": {}, "messages": messages,

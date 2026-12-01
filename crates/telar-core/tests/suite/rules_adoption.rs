@@ -3,9 +3,8 @@ mod tests {
     use serde_json::{Value, json};
     use telar_core::case::{Engine, EngineError, ReplayError, RoleAvailability, replay_from_store};
     use telar_core::protocol::{
-        InstallationSpec, RoleName, StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
+        InstallationSpec, RoleName, StoredInstallationSpec, ValidatorRegistry,
     };
-    use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{Entry, Fact, MemoryTrailStore, StoredEntry, TrailStore};
     use telar_core::world::{CheckEvaluator, ManualClock, NoEvaluators, TimestampMs};
 
@@ -31,44 +30,33 @@ mod tests {
         )
     }
 
-    fn started() -> (Eng, SeatId, SeatId) {
+    fn started() -> Eng {
         let clock = ManualClock::new(TimestampMs::new(100));
         let (store, validators) = (MemoryTrailStore::new(), ValidatorRegistry::new());
         let seams: (Box<dyn CheckEvaluator>, _) = (Box::new(NoEvaluators), None);
         let mut eng = Engine::new(spec("plain"), store, clock, validators, seams).unwrap();
-        let owner = RoleName::new("owner").unwrap();
-        let owner = eng.bind_seat(owner, SeatKey::All).unwrap().seat_id;
-        let cos = RoleName::new("cos").unwrap();
-        let cos = eng.bind_seat(cos, SeatKey::All).unwrap().seat_id;
-        let first = eng.adopt_spec(spec("plain"), &owner, None).unwrap();
+        let first = eng.adopt_spec(spec("plain"), None).unwrap();
         let kinds: Vec<&str> = first.iter().map(|e| e.fact().kind_str()).collect();
         assert_eq!(
             kinds,
             ["spec-adopted"],
             "the first adopt records the roster"
         );
-        (eng, owner, cos)
+        eng
     }
 
     #[test]
-    fn a_rules_only_adopt_appends_one_rules_adopted_under_the_governing_class() {
-        let (mut eng, owner, cos) = started();
-        let (before, terse) = (eng.store().read_all().unwrap(), spec("terse"));
-        let err = eng.adopt_spec(terse.clone(), &cos, None).unwrap_err();
-        assert!(
-            matches!(err, EngineError::UnauthorizedClass { .. }),
-            "{err:?}"
-        );
-        assert_eq!(eng.store().read_all().unwrap(), before);
+    fn a_rules_only_adopt_appends_one_seatless_rules_adopted() {
+        let mut eng = started();
+        let terse = spec("terse");
         let cases_hash = eng.cases_spec().cases_hash().clone();
-        let entries = eng.adopt_spec(terse.clone(), &owner, None).unwrap();
+        let entries = eng.adopt_spec(terse.clone(), None).unwrap();
         let facts: Vec<&Fact> = entries.iter().map(Entry::fact).collect();
         let rules = terse.rules().hash().clone();
-        let by_seat = Some(owner.clone());
-        assert_eq!(facts, [&Fact::RulesAdopted { rules, by_seat }]);
+        assert_eq!(facts, [&Fact::RulesAdopted { rules }]);
         assert_eq!(eng.cases_spec().cases_hash(), &cases_hash);
         assert_eq!(eng.rules(), terse.rules());
-        let again = eng.adopt_spec(terse.clone(), &owner, None).unwrap();
+        let again = eng.adopt_spec(terse.clone(), None).unwrap();
         assert_eq!(again.len(), 0);
         let replayed = reopened(eng.store().clone()).unwrap();
         assert_eq!(replayed.rules(), terse.rules());
@@ -76,8 +64,8 @@ mod tests {
 
     #[test]
     fn replay_refuses_a_missing_or_tampered_rules_artifact() {
-        let (mut eng, owner, _) = started();
-        eng.adopt_spec(spec("terse"), &owner, None).unwrap();
+        let mut eng = started();
+        eng.adopt_spec(spec("terse"), None).unwrap();
         let store = eng.store();
         let validators = ValidatorRegistry::new();
         let rebuilt = |rules| {
@@ -96,19 +84,13 @@ mod tests {
         assert!(reopened(tampered).is_err());
     }
 
-    fn honest() -> (MemoryTrailStore, SeatId) {
-        let (mut eng, owner, cos) = started();
+    fn honest() -> MemoryTrailStore {
+        let mut eng = started();
         let lead = RoleName::new("lead").unwrap();
         eng.set_role_availability(lead, RoleAvailability::Away, None)
             .unwrap();
-        eng.adopt_spec(spec("terse"), &owner, None).unwrap();
-        (eng.store().clone(), cos)
-    }
-
-    fn with_payload(entry: &mut StoredEntry, edit: impl FnOnce(&mut Value)) {
-        let mut payload = entry.payload.to_value();
-        edit(&mut payload);
-        entry.payload = parse_exact_json(&payload.to_string()).unwrap();
+        eng.adopt_spec(spec("terse"), None).unwrap();
+        eng.store().clone()
     }
 
     fn swap_content(entries: &mut [StoredEntry], a: usize, b: usize) {
@@ -123,26 +105,22 @@ mod tests {
     #[derive(Debug, Clone, Copy)]
     enum Forgery {
         Repeat,
-        Seatless,
         OtherFactBefore,
         OtherFactAfter,
-        SeatOutsideTheClass,
         RulesBeforeSpec,
     }
 
-    const FORGERIES: [(Forgery, &str); 6] = [
+    const FORGERIES: [(Forgery, &str); 4] = [
         (Forgery::Repeat, "repeats the current rules"),
-        (Forgery::Seatless, "seatless rules-adopted is not first"),
         (
             Forgery::OtherFactBefore,
             "shares its batch with other facts",
         ),
         (Forgery::OtherFactAfter, "shares its batch with other facts"),
-        (Forgery::SeatOutsideTheClass, "not authorized"),
         (Forgery::RulesBeforeSpec, "adoption needs its own batch"),
     ];
 
-    fn forge(forgery: Forgery, e: &mut Vec<StoredEntry>, cos: &SeatId) {
+    fn forge(forgery: Forgery, e: &mut Vec<StoredEntry>) {
         let n = e.len();
         let at = |back: usize| n.checked_sub(back).unwrap();
         let (spec_at, other_at, rules_at) = (at(3), at(2), at(1));
@@ -154,16 +132,10 @@ mod tests {
                 again.batch_id = String::from("b-999999");
                 e.push(again);
             }
-            Forgery::Seatless => with_payload(&mut e[rules_at], |p| {
-                drop(p.as_object_mut().unwrap().remove("by_seat"));
-            }),
             Forgery::OtherFactBefore => e[rules_at].batch_id = e[other_at].batch_id.clone(),
             Forgery::OtherFactAfter => {
                 swap_content(e, other_at, rules_at);
                 e[rules_at].batch_id = e[other_at].batch_id.clone();
-            }
-            Forgery::SeatOutsideTheClass => {
-                with_payload(&mut e[rules_at], |p| p["by_seat"] = json!(cos.as_str()));
             }
             Forgery::RulesBeforeSpec => {
                 swap_content(e, spec_at, rules_at);
@@ -175,7 +147,7 @@ mod tests {
 
     #[test]
     fn replay_refuses_each_misplaced_rules_adopted() {
-        let (store, cos) = honest();
+        let store = honest();
         let honest_entries = store.read_all().unwrap();
         let n = honest_entries.len();
         let kinds: Vec<&str> = honest_entries[n.checked_sub(3).unwrap()..]
@@ -189,7 +161,7 @@ mod tests {
         let validators = ValidatorRegistry::new();
         for (forgery, reason) in FORGERIES {
             let mut entries = honest_entries.clone();
-            forge(forgery, &mut entries, &cos);
+            forge(forgery, &mut entries);
             let forged =
                 MemoryTrailStore::from_parts(store.read_spec_artifacts().unwrap(), entries)
                     .with_rules_artifacts(store.read_rules_artifacts().unwrap());

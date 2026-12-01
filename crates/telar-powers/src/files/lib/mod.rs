@@ -141,6 +141,30 @@ impl FilesPower {
         }
     }
 
+    pub fn is_locked(&self, relative_path: &str) -> Result<bool, FilesError> {
+        let canonical_target = match self.resolve_readable_file(relative_path) {
+            Ok(path) => path,
+            Err(FilesError::NotFound { .. } | FilesError::InvalidRoot { .. }) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let io = |err: io::Error| FilesError::Io {
+            message: err.to_string(),
+        };
+        let file = match OpenOptions::new().read(true).open(&canonical_target) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(io(err)),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => {
+                drop(file.unlock());
+                Ok(false)
+            }
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(err)) => Err(io(err)),
+        }
+    }
+
     pub fn replace_string(&self, relative_path: &str, content: &str) -> Result<(), FilesError> {
         self.publish_string(relative_path, content, PublishMode::Replace)
             .map(|_| ())

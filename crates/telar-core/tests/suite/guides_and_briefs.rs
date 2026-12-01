@@ -88,7 +88,7 @@ mod tests {
 
     fn base_spec(v: &str) -> Value {
         json!({
-            "format": "telar.spec/1", "name": "guides-test", "governedBy": "ship", "root": "parent",
+            "format": "telar.spec/1", "name": "guides-test", "root": "parent",
             "schemas": base_schemas(v),
             "roles": {
                 "worker": {
@@ -338,7 +338,7 @@ mod tests {
     fn refusal_spec() -> Value {
         let text = json!({"schema": {"kind": "string", "nonEmpty": true}});
         json!({
-            "format": "telar.spec/1", "name": "refusal-test", "governedBy": "ship", "root": "p",
+            "format": "telar.spec/1", "name": "refusal-test", "root": "p",
             "schemas": {
                 "case-data": {"kind": "struct", "fields": {"item": text}},
                 "act": {"kind": "union", "tag": "_tag", "guide": "union-guide", "variants": {
@@ -509,14 +509,10 @@ mod tests {
         assert_ne!(v1.cases().cases_hash(), v2.cases().cases_hash());
 
         let mut eng = new_engine(v1, MemoryTrailStore::new(), 10);
-        let gov = eng
-            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
-            .unwrap()
-            .seat_id;
         let c1 = open_work(&mut eng, None, "alpha", "main");
         let s1 = bind_case(&mut eng, "worker", &c1);
 
-        eng.adopt_spec(v2, &gov, None).unwrap();
+        eng.adopt_spec(v2, None).unwrap();
         let c2 = open_work(&mut eng, None, "beta", "dev");
         let s2 = bind_case(&mut eng, "worker", &c2);
 

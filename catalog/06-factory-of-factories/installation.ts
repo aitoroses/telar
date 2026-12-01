@@ -54,7 +54,6 @@ const releaseSpec = (): TelarSpecV1 => {
   return compile(
     installation({
       name: "releases",
-      governedBy: ownersYes,
       roles: [owner],
       classes: [ownersYes],
       root: release,
@@ -143,7 +142,7 @@ const factory = protocol("factory", {
 
 /**
  * Gap: telar admits a spec carried in a case's data. telar admits telar.spec/1 only at its own
- * boundary (telar check, telar adopt), and no evaluator computes that admission inside a run, so the
+ * boundary (telar check, telar host), and no evaluator computes that admission inside a run, so the
  * world must be trusted to say a founded spec is sound. When telar closes the gap, this test fails as
  * "passed": move it into the factory.
  */
@@ -168,7 +167,6 @@ function specSoundEvaluator(): InstallationTest {
   });
   const spec = installation({
     name: "admitting",
-    governedBy: usersYes,
     roles: [user],
     classes: [usersYes],
     root: drafting,
@@ -204,7 +202,6 @@ export const factories = defineInstallation({
         compile(
           installation({
             name,
-            governedBy: usersYes,
             roles: [user, founder],
             classes: [usersYes],
             root: factory,

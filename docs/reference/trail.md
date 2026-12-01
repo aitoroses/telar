@@ -54,8 +54,8 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 
 | Kind | `case_id` column | Payload fields |
 | --- | --- | --- |
-| `spec-adopted` | `NULL` | `previous`, `roster`, `class`, `by_seat` |
-| `rules-adopted` | `NULL` | `rules` (a `rules_artifacts.rules_hash`). Optional: `by_seat`, absent only in a trail's first batch, written by the configuration that created the trail |
+| `spec-adopted` | `NULL` | `previous`, `roster` |
+| `rules-adopted` | `NULL` | `rules` (a `rules_artifacts.rules_hash`) |
 | `case-opened` | opened case | `case_id`, `protocol`, `origin` (`external`, `source`, `child-effect`, or `ack-missed`; a `source` origin's `(instance, key)` appears at most once on a trail), `data`. Optional: `parent`, `for_role`, `scope`, `links_bounds`, `tracks_delivery`, `send_origin`, `blind_case_bound` |
 | `seat-bound` | bound case for `case` binding, else `NULL` | `seat_id`, `role`, `binding`: the seat's key, the value its role's binding resolved to: `{kind: "case", case_id}`, `{kind: "all"}`, `{kind: "field", field, value}` or `{kind: "ancestor", protocol, case_id}`. A trail written before W68 may hold `{kind: "scope", scope}`, read as `{kind: "field", field: "scope", value: scope}`. Optional: `labels`, `holder`, `identity` |
 | `seat-closed` | `NULL` | `seat_id` |

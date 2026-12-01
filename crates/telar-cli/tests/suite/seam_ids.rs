@@ -11,7 +11,6 @@ mod tests {
 const spec = {{
   format: "telar.spec/1",
   name: "acme",
-  governedBy: "ops",
   schemas: {{
     open: {{ kind: "struct", fields: {{ title: {{ schema: {{ kind: "string", nonEmpty: true }} }} }} }},
     run: {{ kind: "struct", fields: {{ executable: {{ schema: {{ kind: "string", nonEmpty: true }} }} }} }},

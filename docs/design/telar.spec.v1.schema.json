@@ -8,7 +8,6 @@
   "required": [
     "format",
     "name",
-    "governedBy",
     "schemas",
     "classes",
     "roles",
@@ -29,10 +28,6 @@
     },
     "name": {
       "$ref": "#/$defs/identifier"
-    },
-    "governedBy": {
-      "$ref": "#/$defs/identifier",
-      "description": "Class name governing changes to this installation specification."
     },
     "schemas": {
       "type": "object",

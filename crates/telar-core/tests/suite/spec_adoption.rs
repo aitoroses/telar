@@ -43,7 +43,6 @@ mod tests {
         let raw = json!({
             "format": "telar.spec/1",
             "name": "adopt-core-test",
-            "governedBy": "ops",
             "schemas": {
                 "empty": {"kind": "struct", "fields": {}},
                 "choice": {
@@ -146,28 +145,6 @@ mod tests {
         out
     }
 
-    fn assert_unauthorized_adoptions(
-        eng: &mut Engine<MemoryTrailStore, ManualClock>,
-        v2: &InstallationSpec,
-        worker: &SeatId,
-        c1: &CaseId,
-    ) {
-        assert!(matches!(
-            eng.adopt_spec(v2.clone(), worker, None),
-            Err(EngineError::UnauthorizedClass { .. })
-        ));
-        let case_lead = eng.bind_seat(
-            RoleName::new("lead").unwrap(),
-            SeatKey::Case {
-                case_id: c1.clone(),
-            },
-        );
-        assert!(matches!(
-            case_lead,
-            Err(EngineError::BindingKindMismatch { .. })
-        ));
-    }
-
     fn finish_both_cases_and_check_replay(
         eng: &mut Engine<MemoryTrailStore, ManualClock>,
         (c1, c2): (&CaseId, &CaseId),
@@ -198,14 +175,27 @@ mod tests {
         assert_eq!(replayed.cases().get(c2).unwrap().spec_version(), v2_hash);
     }
 
-    #[test]
-    fn open_v1_case_keeps_v1_steps_and_bounds_while_new_cases_run_v2_and_replay_matches() {
-        let v1 = versioned_spec(1, "finish-v1");
-        let v2 = versioned_spec(2, "finish-v2");
-        let v1_hash = v1.cases().cases_hash().clone();
-        let v2_hash = v2.cases().cases_hash().clone();
-        assert_ne!(v1_hash, v2_hash);
+    fn assert_binding_mismatch(eng: &mut Engine<MemoryTrailStore, ManualClock>, c1: &CaseId) {
+        let case_lead = eng.bind_seat(
+            RoleName::new("lead").unwrap(),
+            SeatKey::Case {
+                case_id: c1.clone(),
+            },
+        );
+        assert!(matches!(
+            case_lead,
+            Err(EngineError::BindingKindMismatch { .. })
+        ));
+    }
 
+    type Seeded = (
+        Engine<MemoryTrailStore, ManualClock>,
+        SeatId,
+        SeatId,
+        CaseId,
+    );
+
+    fn seed_v1(v1: InstallationSpec) -> Seeded {
         let mut eng = new_engine(v1, MemoryTrailStore::new());
         let gov = eng
             .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
@@ -219,39 +209,49 @@ mod tests {
             .open_case(&ProtocolName::new("work").unwrap(), BTreeMap::new())
             .unwrap()
             .case_id;
+        (eng, gov, worker, c1)
+    }
 
-        assert_unauthorized_adoptions(&mut eng, &v2, &worker, &c1);
+    #[test]
+    fn open_v1_case_keeps_v1_steps_and_bounds_while_new_cases_run_v2_and_replay_matches() {
+        let (v1, v2) = (
+            versioned_spec(1, "finish-v1"),
+            versioned_spec(2, "finish-v2"),
+        );
+        let (v1_hash, v2_hash) = (
+            v1.cases().cases_hash().clone(),
+            v2.cases().cases_hash().clone(),
+        );
+        assert_ne!(v1_hash, v2_hash);
 
-        let plan = eng.plan_adoption(&v2, &gov).unwrap();
-        assert_eq!(plan.previous, v1_hash);
-        assert_eq!(plan.next, v2_hash);
+        let (mut eng, gov, worker, c1) = seed_v1(v1);
+        assert_binding_mismatch(&mut eng, &c1);
+
+        let plan = eng.plan_adoption(&v2).unwrap();
+        assert_eq!((&plan.previous, &plan.next), (&v1_hash, &v2_hash));
         assert_eq!(plan.open_by_version.get(&v1_hash), Some(&1));
 
-        let entries = eng.adopt_spec(v2.clone(), &gov, None).unwrap();
+        let entries = eng.adopt_spec(v2.clone(), None).unwrap();
         let [entry] = entries.as_slice() else {
-            panic!("one spec-adopted entry, got {entries:?}");
+            panic!("one spec-adopted entry, got {entries:?}")
         };
         assert!(matches!(entry.fact(), Fact::SpecAdopted { .. }));
         assert_eq!(entry.spec_version(), &v2_hash);
-        assert_eq!(eng.adopt_spec(v2, &gov, None).unwrap().len(), 0);
-
+        assert_eq!(eng.adopt_spec(v2, None).unwrap().len(), 0);
         answer_choice(&mut eng, &c1, &worker, "Retry").unwrap();
 
-        let store = eng.store().clone();
-        let mut eng = reopen_engine(store);
+        let mut eng = reopen_engine(eng.store().clone());
         assert_eq!(eng.cases_spec().cases_hash(), &v2_hash);
         assert!(matches!(
             answer_choice(&mut eng, &c1, &worker, "Retry"),
             Err(EngineError::BoundReached { .. })
         ));
-
         let c2 = eng
             .open_case(&ProtocolName::new("work").unwrap(), BTreeMap::new())
             .unwrap()
             .case_id;
         assert_eq!(eng.snapshot(&c1).unwrap().spec_version(), &v1_hash);
         assert_eq!(eng.snapshot(&c2).unwrap().spec_version(), &v2_hash);
-
         finish_both_cases_and_check_replay(
             &mut eng,
             (&c1, &c2),
@@ -314,7 +314,6 @@ mod tests {
         let raw = json!({
             "format": "telar.spec/1",
             "name": "adopt-pin-test",
-            "governedBy": "ops",
             "schemas": {
                 "str": {"kind": "string", "nonEmpty": true},
                 "msg": {"kind": "struct", "fields": {"text": {"schema": {"kind": "ref", "schema": "str"}}}},
@@ -436,7 +435,7 @@ mod tests {
         let v2_hash = v2.cases().cases_hash().clone();
 
         let mut eng = new_engine(v1, MemoryTrailStore::new());
-        let gov = eng
+        let _gov = eng
             .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
@@ -450,11 +449,7 @@ mod tests {
             .unwrap()
             .case_id;
 
-        let err = eng.adopt_spec(v2.clone(), &worker, None).unwrap_err();
-        assert_eq!(err.guide(), Some("Only lead may govern adoption"));
-        assert!(matches!(err, EngineError::UnauthorizedClass { .. }));
-
-        assert_eq!(eng.adopt_spec(v2, &gov, None).unwrap().len(), 1);
+        assert_eq!(eng.adopt_spec(v2, None).unwrap().len(), 1);
         send_text(&mut eng, (&c1, &worker), "note", "arm acks");
         let c2 = exercise_v1_pinned_batches(&mut eng, (&c1, &worker), (&v1_hash, &v2_hash));
 
@@ -470,5 +465,71 @@ mod tests {
         assert_eq!(replayed.cases().get(&c1).unwrap().spec_version(), &v1_hash);
         assert_eq!(replayed.cases().get(&c2).unwrap().phase(), CasePhase::Open);
         assert_eq!(replayed.cases().get(&c2).unwrap().spec_version(), &v2_hash);
+    }
+
+    fn binding_spec(data: &Value, worker_binding: &Value) -> InstallationSpec {
+        let raw = json!({
+            "format": "telar.spec/1",
+            "name": "adopt-binding-test",
+            "schemas": {
+                "str": {"kind": "string", "nonEmpty": true},
+                "d": data,
+                "ans": {"kind": "struct", "fields": {}}
+            },
+            "classes": {},
+            "roles": {"worker": {"view": "all"}},
+            "checks": {},
+            "actions": {},
+            "messages": {},
+            "root": "work",
+            "protocols": {
+                "work": {
+                    "states": ["open", "done"],
+                    "start": "open",
+                    "final": ["done"],
+                    "data": "d",
+                    "children": [],
+                    "steps": [{"name": "end", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["worker"], "shape": "ans"}], "then": []}]
+                }
+            },
+            "roster": {"seating": {}, "bindings": {"worker": worker_binding}, "caps": {}, "grants": {}}
+        });
+        StoredInstallationSpec::from_exact(parse_exact_json(&raw.to_string()).unwrap())
+            .admit()
+            .unwrap()
+    }
+
+    #[test]
+    fn adoption_refuses_incompatible_role_binding_and_closes_seats_on_compatible_change() {
+        let v1_data = json!({"kind": "struct", "fields": {"project": {"schema": {"kind": "ref", "schema": "str"}}}});
+        let v2_data = json!({"kind": "struct", "fields": {"project": {"schema": {"kind": "ref", "schema": "str"}}, "area": {"schema": {"kind": "ref", "schema": "str"}}}});
+        let v1 = binding_spec(&v1_data, &json!({"by": "all"}));
+        let incompatible = binding_spec(&v2_data, &json!({"by": "field", "field": "area"}));
+        let compatible = binding_spec(&v1_data, &json!({"by": "field", "field": "project"}));
+
+        let mut eng = new_engine(v1, MemoryTrailStore::new());
+        let old_seat = eng
+            .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let _c1 = eng
+            .open_case(
+                &ProtocolName::new("work").unwrap(),
+                json_obj(&json!({"project": "alpha"})),
+            )
+            .unwrap()
+            .case_id;
+
+        let err = eng.adopt_spec(incompatible, None).unwrap_err();
+        assert!(
+            matches!(err, EngineError::AdoptionRefused { .. }),
+            "{err:?}"
+        );
+        assert!(eng.seats().get(&old_seat).unwrap().as_active().is_some());
+
+        let entries = eng.adopt_spec(compatible, None).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(eng.seats().get(&old_seat).unwrap().as_active().is_none());
+        replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
     }
 }

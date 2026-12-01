@@ -42,13 +42,6 @@ pub(super) fn verify_semantics(
             SpecProblemKind::SchemaViolation,
         ));
     }
-    if !cases.classes().contains_key(cases.governed_by()) {
-        problems.push(SpecProblem::new(
-            "governedBy",
-            format!("unknown class {}", cases.governed_by()),
-            SpecProblemKind::UnknownReference,
-        ));
-    }
     if !cases.protocols().contains_key(cases.root()) {
         problems.push(SpecProblem::new(
             "root",

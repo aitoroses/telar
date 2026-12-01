@@ -209,7 +209,6 @@
         "spec": {
           "format": "telar.spec/1",
           "name": "trail-kinds",
-          "governedBy": "ops",
           "schemas": {
             "str": {
               "kind": "string",
@@ -388,6 +387,14 @@
             }
           },
           "roster": {
+            "bindings": {
+              "lead": {
+                "by": "all"
+              },
+              "writer": {
+                "by": "all"
+              }
+            },
             "seating": {},
             "caps": {},
             "grants": {}

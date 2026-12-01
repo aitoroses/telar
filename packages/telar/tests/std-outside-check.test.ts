@@ -167,7 +167,6 @@ const plan = planProtocol({ name: "plan", planner: lead, itemProtocol: ticket })
 export const compiled = compile(
   installation({
     name: "outside-std-demo",
-    governedBy: gov,
     roles: [owner, lead, reviewer, architect],
     classes: [gov],
     root: plan,

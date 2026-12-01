@@ -19,8 +19,7 @@ mod tests {
         };
         let reply = json!({"kind": "message", "messageKind": "reply", "fromRoles": ["lead"]});
         let variant = json!({"kind": "struct", "fields": {}});
-        json!({"format": "telar.spec/1", "name": "r3-needs", "governedBy": "ops",
-            "schemas": {"empty": {"kind": "struct", "fields": {}},
+        json!({"format": "telar.spec/1", "name": "r3-needs",            "schemas": {"empty": {"kind": "struct", "fields": {}},
                 "pick": {"kind": "union", "tag": "_tag",
                     "variants": {"Cheap": variant, "Strong": variant}}},
             "classes": {"ops": {"authorizedRoles": ["writer"], "requires": [], "admitsImpossible": false}},

@@ -449,7 +449,6 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             engine.store.put_rules_artifact(&rules, now)?;
             let fact = Fact::RulesAdopted {
                 rules: rules.hash().clone(),
-                by_seat: None,
             };
             let version = engine.cases.cases_hash().clone();
             engine.append_adoption(vec![fact], &version, now)?;
@@ -581,36 +580,27 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         }
     }
 
-    pub fn plan_adoption(
-        &self,
-        spec: &InstallationSpec,
-        seat: &SeatId,
-    ) -> Result<AdoptionPlan, EngineError> {
+    pub fn plan_adoption(&self, spec: &InstallationSpec) -> Result<AdoptionPlan, EngineError> {
         let next = (
             spec.cases(),
             spec.version().roster_hash(),
             spec.rules().hash(),
         );
-        plan(&self.reducer, &self.cases, next, seat)
-    }
-
-    #[must_use]
-    pub fn adopting_seats(&self, spec: &InstallationSpec) -> Vec<SeatId> {
-        self.seats()
-            .keys()
-            .filter(|seat| self.plan_adoption(spec, seat).is_ok())
-            .cloned()
-            .collect()
+        plan(
+            &self.reducer,
+            &self.cases,
+            next,
+            Some(&spec.roster().bindings),
+        )
     }
 
     pub fn adopt_spec(
         &mut self,
         spec: InstallationSpec,
-        seat: &SeatId,
         gate: Option<Box<dyn SendGate>>,
     ) -> Result<Vec<Entry>, EngineError> {
-        let plan = self.plan_adoption(&spec, seat)?;
-        let facts = adoption_facts(&plan, seat);
+        let plan = self.plan_adoption(&spec)?;
+        let facts = adoption_facts(&plan);
         if facts.is_empty() {
             return Ok(Vec::new());
         }
@@ -642,7 +632,25 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         if let Some(updated_gate) = next_gate {
             self.send_gate = updated_gate;
         }
+        self.close_mismatched_seats()?;
         Ok(entries)
+    }
+
+    fn close_mismatched_seats(&mut self) -> Result<(), EngineError> {
+        let to_close: Vec<SeatId> = self
+            .seats()
+            .iter()
+            .filter_map(|(sid, rec)| {
+                let active = rec.as_active()?;
+                self.check_key_kind(active.role(), active.binding())
+                    .is_err()
+                    .then(|| sid.clone())
+            })
+            .collect();
+        for sid in to_close {
+            drop(self.close_seat(&sid)?);
+        }
+        Ok(())
     }
 
     fn append_adoption(
@@ -2293,18 +2301,15 @@ fn pair_send_gate(
     }
 }
 
-fn adoption_facts(plan: &AdoptionPlan, seat: &SeatId) -> Vec<Fact> {
+fn adoption_facts(plan: &AdoptionPlan) -> Vec<Fact> {
     let version_changed =
         plan.previous != plan.next || plan.previous_roster.as_ref() != Some(&plan.roster);
     let spec = version_changed.then(|| Fact::SpecAdopted {
         previous: plan.previous.clone(),
         roster: plan.roster.clone(),
-        class: plan.class.clone(),
-        by_seat: seat.clone(),
     });
     let rules = (plan.previous_rules != plan.rules).then(|| Fact::RulesAdopted {
         rules: plan.rules.clone(),
-        by_seat: Some(seat.clone()),
     });
     spec.into_iter().chain(rules).collect()
 }

@@ -34,7 +34,7 @@ const spec = (flagExe: string, observer: string = flag.id) => {
   const flagged = check("flag.on", { input: repoIn, observe: { observer, params: { executable: flagExe } } });
   const work = protocol("work", { data, states: ["open", "done"], start: "open", final: ["done"],
     steps: [step("finish", { from: "open", to: "done", needs: [healthy({ repo: data.repo }), flagged({ repo: data.repo })] })] });
-  return installation({ name: "acme", governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work], roster: { seating: {}, caps: {}, grants } });
+  return installation({ name: "acme", roles: [w], classes: [ops], root: work, protocols: [work], roster: { seating: {}, caps: {}, grants } });
 };
 const stubs = [{ executable: "health", stdout: '{"ok":true,"evidence":{"durationMs":5}}' }, { executable: "flags", stdout: "__FLAG__" }];
 const run = (id: string, flagExe: string, process: readonly { readonly executable: string; readonly stdout: string }[] | undefined, end: string, observer?: string) =>

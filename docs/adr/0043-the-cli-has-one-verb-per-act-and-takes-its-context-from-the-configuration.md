@@ -12,7 +12,7 @@ The context comes from `telar.config.ts` in the working directory, the installat
 |---|---|---|
 | Team | `telar init <installation>` | Writes a starting `telar.config.ts`, `telar.lock` and `tsconfig.json` |
 | Team, CI | `telar check` | Locks the imports, checks the types, runs the installation's admission and telar's admission of the generated spec, runs the installation's pack against this configuration on a fake world, and replays |
-| Operator | `telar adopt` | Shows the version change (the cases hash, the roster hash, the open cases per version, the one migration if there is one), then adopts it as an action of the governing class ([ADR 0008](0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)) |
+| Operator | `telar check` | Verifies `telar.lock`, types, spec admission, scenarios, and open-case compatibility against an existing trail (printing any version delta) (amended 2026-12-01, D2; replaces `telar adopt`) |
 | Operator | `telar host [--once]` | Runs the installation, and creates its home on the first run |
 | Seat | `telar show` | The seat's debts, cases and messages (`telar.show/1`). With no `TELAR_SEAT`, it shows the host view |
 | Operator | `telar show <query>` | Runs a query the installation declares ([ADR 0038](0038-telar-runs-the-queries-an-installation-declares.md)) read-only on the home's trail and prints its decoded rows. Refused under `TELAR_SEAT`, because a query reads every case |

@@ -6,7 +6,8 @@ use super::spec::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-pub(super) fn verify_bindings(
+#[must_use]
+pub fn verify_bindings(
     cases: &CasesSpec,
     bindings: &BTreeMap<RoleName, RoleBinding>,
 ) -> Vec<SpecProblem> {

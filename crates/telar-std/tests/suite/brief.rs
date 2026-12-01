@@ -16,8 +16,7 @@ mod tests {
 
     fn brief_spec() -> Value {
         json!({
-            "format": "telar.spec/1", "name": "brief-test", "governedBy": "ops",
-            "schemas": {
+            "format": "telar.spec/1", "name": "brief-test",            "schemas": {
                 "brief": {
                     "kind": "struct",
                     "validator": BRIEF_VALIDATOR_ID,

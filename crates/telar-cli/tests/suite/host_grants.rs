@@ -104,7 +104,7 @@ mod tests {
         "  } });\n",
         "export const acme = defineInstallation({ name: \"acme\", queries: [cases, caseStory], sources: [ping, sneak, where, roots, art], capabilities: [\"process\"],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({\n",
-        "    name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
+        "    name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: __GRANTS__ },\n",
         "  }) });\nexport const { declare, call } = acme;\n",
     );

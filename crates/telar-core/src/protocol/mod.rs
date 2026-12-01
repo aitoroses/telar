@@ -1,5 +1,6 @@
 mod lib;
 
+pub use self::lib::verify_bindings;
 pub use self::lib::{
     AckDecl, ActionDecl, ActionId, AdmittedRoleAnswerShape, ArgValue, Attempt, Audience,
     AuthorizationTarget, BoundByField, BoundKey, BoundLimit, BoundName, BoundSpec, BriefPiece,

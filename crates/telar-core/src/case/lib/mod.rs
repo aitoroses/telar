@@ -1501,8 +1501,7 @@ fn apply_replay_batches(
     let mut plugins = RecordedPlugins(evaluators);
     for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
         verify_batch_timestamp(batch)?;
-        let first = counters.batch == NextCounters::FIRST.batch;
-        if adoption::replay_adoption(reducer, batch, (legacy_active.as_ref(), first))? {
+        if adoption::replay_adoption(reducer, batch, legacy_active.as_ref())? {
             for entry in batch {
                 counters.observe(entry);
             }

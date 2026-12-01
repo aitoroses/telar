@@ -110,7 +110,7 @@ import { claudeCodeRunner } from "telar/std";
 const w = role("worker", { view: "all" });
 const ops = defineClass("ops", { authorized: [w] });
 const work = protocol("work", { data: fields({ title: t.string({ nonEmpty: true }) }), states: ["open", "done"], start: "open", final: ["done"], steps: [step("finish", { from: "open", to: "done", needs: [answer(w, contract("empty", {}))] })] });
-export const acme = defineInstallation({ name: "acme", capabilities: ["process"], runners: [claudeCodeRunner], spec: ({ name }) => installation({ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work], roster: { seating: {}, caps: {}, grants: { "telar.std": { process: [{ executable: "claude", argsPrefix: [] }] } } } }) });
+export const acme = defineInstallation({ name: "acme", capabilities: ["process"], runners: [claudeCodeRunner], spec: ({ name }) => installation({ name, roles: [w], classes: [ops], root: work, protocols: [work], roster: { seating: {}, caps: {}, grants: { "telar.std": { process: [{ executable: "claude", argsPrefix: [] }] } } } }) });
 export const { declare, call } = acme;
 `;
 

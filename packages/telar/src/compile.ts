@@ -105,7 +105,6 @@ export interface InstallationInput<
 > {
   readonly name: string;
   readonly profile?: "m1" | undefined;
-  readonly governedBy: AnyAuthClass;
   readonly roles: readonly R[];
   readonly classes: readonly AnyAuthClass[];
   readonly root: AnyProtocol;
@@ -122,7 +121,6 @@ export interface Installation {
   readonly kind: "installation";
   readonly name: string;
   readonly profile?: "m1";
-  readonly governedBy: AnyAuthClass;
   readonly roles: readonly AnyRole[];
   readonly classes: readonly AnyAuthClass[];
   readonly root: AnyProtocol;
@@ -142,7 +140,6 @@ export function installation<R extends AnyRole, P extends AnyProtocol>(
     kind: "installation",
     name: def.name,
     ...(def.profile !== undefined ? { profile: def.profile } : {}),
-    governedBy: def.governedBy,
     roles: Object.freeze([...def.roles]),
     classes: Object.freeze([...def.classes]),
     root: def.root,
@@ -1444,9 +1441,6 @@ export function compile(inst: Installation): TelarSpecV1 {
     }
     classNames.add(cls.name);
   }
-  if (!classNames.has(inst.governedBy.name)) {
-    fail("governedBy", `unknown governing class ${JSON.stringify(inst.governedBy.name)}`);
-  }
 
   const protocolNames = new Set<string>();
   for (const p of inst.protocols) {
@@ -1529,7 +1523,6 @@ export function compile(inst: Installation): TelarSpecV1 {
     format: "telar.spec/1",
     ...(inst.profile !== undefined ? { profile: inst.profile } : {}),
     name: inst.name,
-    governedBy: inst.governedBy.name,
     schemas: ctx.schemas,
     classes,
     roles,

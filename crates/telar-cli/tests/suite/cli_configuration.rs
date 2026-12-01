@@ -74,7 +74,6 @@ const noteProto = protocol("note", {
 function buildInst(config: DemoConfig) {
   return installation({
     name: config.name,
-    governedBy: ops,
     roles: [reviewer, user],
     classes: [ops],
     root: shipIt.protocol,
