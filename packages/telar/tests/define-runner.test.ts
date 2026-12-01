@@ -103,8 +103,8 @@ describe("defineRunner", () => {
           ],
         };
       },
-      end({ ref }) {
-        calls.push(`end:${ref}`);
+      end({ seat, ref }) {
+        calls.push(`end:${ref}:${seat.seat}`);
       },
     });
 
@@ -223,7 +223,17 @@ describe("defineRunner", () => {
         type: "call",
         id: "6",
         point: "runner:end",
-        args: { runner: "acme/runner/fake/1", ref: "r-1", options: {} },
+        args: {
+          runner: "acme/runner/fake/1",
+          seat: {
+            installation: "acme",
+            seat: "s-000001",
+            role: "worker",
+            binding: { kind: "case", case_id: "c-000001" },
+          },
+          ref: "r-1",
+          options: {},
+        },
       }),
     ).toEqual({ type: "answer", id: "6", value: {} });
     expect(calls).toEqual([
@@ -232,7 +242,7 @@ describe("defineRunner", () => {
       'wake:s-000001:{"kind":"field","field":"scope","value":"api"}:new::go',
       'wake:s-000001:{"kind":"ancestor","protocol":"sprint","case_id":"c-000001"}:new::go',
       "poll:r-1",
-      "end:r-1",
+      "end:r-1:s-000001",
     ]);
 
     const configured = acme.config({

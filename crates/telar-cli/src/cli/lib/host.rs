@@ -11,8 +11,8 @@ use super::home::{
 use super::host_actions::execute_pending_actions;
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
-    ActiveSeatInfo, ClosedSeat, build_seat_work, end_closed_seats, legacy_seat_ref,
-    observe_check_command, run_seat_nudge_pass,
+    ActiveSeatInfo, build_seat_work, end_ended_seats, observe_check_command, run_seat_nudge_pass,
+    settle_ended_seat,
 };
 use super::installation::verify_locked_imports;
 use super::observers::observe_in_installation;
@@ -30,14 +30,13 @@ use std::path::Path;
 use std::rc::Rc;
 use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt, Refusal};
 use telar_core::protocol::{LabelKey, LabelValue, RoleName, data_map_to_value};
-use telar_core::seat::{SeatId, SeatKey, SeatLabels};
+use telar_core::seat::{SeatKey, SeatLabels};
 use telar_core::world::{Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
 use telar_powers::files::HeldLock;
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::RunEvaluators;
-use telar_std::host::recorded_ref;
 use telar_std::observe::ObserverAnswer;
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -189,9 +188,8 @@ fn execute_pass(
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(plugin_set))));
     let mut opened = open_trail_with(&trail, TrailMode::ReadWrite, plugins, Some(&config.spec))?;
     let seats = prepare_pass_state(&mut opened, config, home, (reports, err))?;
-    run_seat_nudge_pass(config, home, &mut opened, &seats)?;
-    let ended = close_ended_seats(&mut opened, config, home)?;
-    end_closed_seats(config, home, &ended)?;
+    run_seat_nudge_pass(config, home, (&mut opened, &mut *err), &seats)?;
+    close_ended_seats(&mut opened, config, home, &mut *err)?;
     drop(close_plugins(&opened.plugins, err));
     Ok(())
 }
@@ -463,25 +461,22 @@ fn close_ended_seats(
     opened: &mut OpenedTrail,
     config: &HostConfig,
     home: &InstallationHome,
-) -> Result<Vec<ClosedSeat>, String> {
+    err: &mut impl Write,
+) -> Result<(), String> {
     opened.begin_write()?;
     opened.sync_from_store(slice::from_ref(config.spec.cases()))?;
     let _ = execute_pending_actions(opened, config, home)?;
-    let ended: Vec<SeatId> = ended_seat_ids(&opened.engine);
-    let mut closed = Vec::with_capacity(ended.len());
-    for sid in ended {
-        let role = opened
-            .engine
-            .seats()
-            .get(&sid)
-            .map_or_default(|r| r.role().as_str().to_owned());
-        let runner_ref = match recorded_ref(&opened.engine, &sid) {
-            Some(found) => Some(found),
-            None => legacy_seat_ref(home, sid.as_str())?,
-        };
-        drop(opened.engine.close_seat(&sid).map_err(|e| engine_err(&e))?);
-        closed.push(ClosedSeat { role, runner_ref });
-    }
+    let ended = ended_seat_ids(&opened.engine);
     opened.commit()?;
-    Ok(closed)
+    let ended = end_ended_seats(config, home, (&mut *opened, err), &ended)?;
+    if ended.is_empty() {
+        return Ok(());
+    }
+    opened.begin_write()?;
+    opened.sync_from_store(slice::from_ref(config.spec.cases()))?;
+    let still = ended_seat_ids(&opened.engine);
+    for seat in &ended {
+        settle_ended_seat(opened, seat, &still)?;
+    }
+    opened.commit()
 }

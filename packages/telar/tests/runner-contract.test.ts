@@ -82,9 +82,9 @@ function makeJsFakeRunner() {
           ? { ref, state: "idle", work: WORK }
           : { ref, state: "working" };
     },
-    end({ ref }, p) {
+    end({ seat, ref }, p) {
       p.process({ executable: "fake-agent", args: ["end", ref] });
-      endedRefs.push(ref);
+      endedRefs.push(`${ref}:${seat.seat}`);
     },
   });
   return { runner, endedRefs, setPhase: (p: "working" | "work" | "ended") => (phase = p) };
@@ -125,7 +125,26 @@ describe("checkRunner (telar/contract)", () => {
         onPhase: (p) => fake.setPhase(p),
       }),
     ).toEqual([]);
-    expect(fake.endedRefs).toEqual(["thread-1"]);
+    expect(fake.endedRefs).toEqual(["thread-1:s-000001", "thread-1:s-000001"]);
+  });
+
+  it("reports a runner whose second end on the same ref throws", () => {
+    const ended = new Set<string>();
+    const onceOnly = defineRunner({
+      id: "acme/runner/once/1",
+      options: fakeOptions,
+      wake: () => ({ ref: "r-1", state: "working" }),
+      poll: ({ ref }) => ({ ref, state: "idle" }),
+      end: ({ ref }) => {
+        if (ended.has(ref)) throw new Error(`${ref} already ended`);
+        ended.add(ref);
+      },
+    });
+    const violations = checkRunner(onceOnly, { options: {}, powers: OK_POWERS });
+    expect(violations).toContainEqual({
+      rule: "end",
+      message: "a second end on the same ref threw: Error: r-1 already ended",
+    });
   });
 
   it("refuses empty ref, missing grant, unknown report keys, invalid holder, and invalid work", () => {

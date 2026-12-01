@@ -1697,17 +1697,22 @@ export default {{
             .telar()
             .args(["host", "--once"])
             .assert()
-            .code(1)
+            .code(0)
             .get_output()
             .stderr
             .clone();
-        let refusal: Value = serde_json::from_slice(&out).unwrap();
+        let stderr = String::from_utf8(out).unwrap();
+        let line = stderr
+            .lines()
+            .find_map(|l| l.strip_prefix("seat s-000001 (tried again on the next pass): "))
+            .unwrap_or_else(|| panic!("no seat failure in {stderr}"));
+        let refusal: Value = serde_json::from_str(line).unwrap();
         assert_eq!(refusal["code"], json!("RUNNER_NOT_FOUND"), "{refusal}");
         refusal
     }
 
     #[test]
-    fn host_refuses_a_missing_runner_with_a_code_and_a_fix() {
+    fn host_reports_a_missing_runner_for_its_seat_with_a_code_and_a_fix() {
         let world = FakeWorld::new("host-missing-claude-runner");
         write_missing_runner_config(
             &world,
