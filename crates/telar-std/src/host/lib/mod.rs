@@ -5,7 +5,7 @@ mod runner;
 mod seat;
 mod source;
 
-pub use self::granted::{Granted, GrantedBridge, NamedBridge, exchange_granted};
+pub use self::granted::{Granted, GrantedBridge, NamedBridge, PieceId, exchange_granted};
 pub use self::nudge::{
     NudgePhase, PassOutcome, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord,
     decide_pass, short_digest,

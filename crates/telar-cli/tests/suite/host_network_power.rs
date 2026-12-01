@@ -6,6 +6,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::path::PathBuf;
+    use std::process::Output;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
@@ -122,6 +123,18 @@ mod tests {
             serde_json::from_str::<Value>(&raw).unwrap()["holder"].clone()
         }
 
+        fn all_trail_payloads(&self) -> String {
+            let db =
+                rusqlite::Connection::open(self.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
+            let mut stmt = db.prepare("SELECT payload FROM facts").unwrap();
+            let rows: Vec<String> = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            rows.join("\n")
+        }
+
         fn show(&self, args: &[&str]) -> Value {
             let out = self.telar().arg("query").args(args).assert().code(0);
             serde_json::from_slice(&out.get_output().stdout).unwrap()
@@ -142,7 +155,7 @@ mod tests {
                 "  wake({{ options }}, p) {{\n",
                 "    if (options.catchAndThrow) {{ try {{ p.network({{ url: String(options.url) }}); }} catch {{ throw new Error(\"unrelated boom\"); }} }}\n",
                 "    if (typeof options.rawJson === \"string\") {{ const b = Reflect.get(globalThis, \"__telar_network\") as (s: string) => string; const r = JSON.parse(b(options.rawJson)) as {{ ok: boolean; code?: string; message?: string }}; if (!r.ok) throw new PowerError(r.code ?? \"POWER_ERROR\", r.message ?? \"err\"); return {{ ref: \"raw\", state: \"idle\" }}; }}\n",
-                "    const res = p.network({{ url: String(options.url), ...(options.method ? {{ method: options.method as \"GET\" | \"POST\" }} : {{}}), ...(options.authHeader ? {{ headers: {{ Authorization: String(options.authHeader) }} }} : {{}}), ...(options.bearerSecret ? {{ bearerSecret: String(options.bearerSecret) }} : {{}}) }});\n",
+                "    const res = p.network({{ url: String(options.url), ...(options.method ? {{ method: options.method as \"GET\" | \"POST\" | \"PUT\" }} : {{}}), ...(options.authHeader ? {{ headers: {{ Authorization: String(options.authHeader) }} }} : {{}}), ...(options.bearerSecret ? {{ bearerSecret: String(options.bearerSecret) }} : {{}}) }});\n",
                 "    const ex = options.redirUrl ? p.network({{ url: String(options.redirUrl) }}) : undefined;\n",
                 "    return {{ ref: \"r-1\", state: \"idle\", holder: {{ status: String(res.status), body: res.body, hdr: res.headers[\"x-tag\"] ?? \"none\", timed: res.startedAt && res.endedAt ? \"yes\" : \"no\", ...(ex ? {{ redirStatus: String(ex.status), redirLoc: ex.headers.location ?? \"\" }} : {{}}) }} }};\n",
                 "  }}, poll: ({{ ref }}) => ({{ ref, state: \"idle\" }}), end: () => {{}} }});\n",
@@ -314,103 +327,187 @@ mod tests {
         assert!(story.contains("source feed key item-1"), "{story}");
     }
 
-    #[test]
-    fn bearer_secret_is_injected_and_bound_to_matching_origin() {
-        let srv_a = FakeServer::spawn(1, |_| ok_resp("done"));
-        let srv_b = FakeServer::spawn(1, |_| ok_resp("leak"));
-        let grants = format!(
-            "{{acme:{{network:[{{scheme:\"http\",authority:\"{}\",methods:[\"GET\"],pathPrefixes:[\"/api\"],secrets:[\"gh_token\"]}},{{scheme:\"http\",authority:\"{}\",methods:[\"GET\"],pathPrefixes:[\"/hook\"]}}]}}}}",
-            srv_a.authority, srv_b.authority
-        );
-        let inst = net_inst(NET, &grants);
-        let url_a = format!("http://{}/api", srv_a.authority);
-        let url_b = format!("http://{}/hook", srv_b.authority);
+    fn assert_no_secret_leak(w: &World, out: &Output, sentinel: &str) {
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(sentinel));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(sentinel));
+        assert!(!w.all_trail_payloads().contains(sentinel));
+    }
 
-        let w = World::new(
-            "net-sec-ok",
-            &inst,
-            &cfg_for(&json!({"url": url_a, "bearerSecret": "gh_token"})),
-        );
-        fs::create_dir_all(w.xdg[0].join("telar/acme")).unwrap();
-        fs::write(
-            w.xdg[0].join("telar/acme/secrets.json"),
-            r#"{"gh_token":"sec-xyz"}"#,
+    fn entry_bound_grants(a: &str, b: &str) -> String {
+        format!(
+            concat!(
+                "{{acme:{{network:[",
+                "{{scheme:\"http\",authority:\"{a}\",methods:[\"GET\"],pathPrefixes:[\"/api\"],secrets:[\"env:API_TOK\"]}},",
+                "{{scheme:\"http\",authority:\"{a}\",methods:[\"POST\"],pathPrefixes:[\"/api\"]}},",
+                "{{scheme:\"http\",authority:\"{a}\",methods:[\"GET\"],pathPrefixes:[\"/other\"]}},",
+                "{{scheme:\"http\",authority:\"{b}\",methods:[\"GET\"],pathPrefixes:[\"/hook\"]}}]}}}}"
+            ),
+            a = a,
+            b = b
         )
-        .unwrap();
-        w.telar().args(["host", "--once"]).assert().code(0);
-        let seen = srv_a.requests.lock().unwrap()[0].to_ascii_lowercase();
-        assert!(seen.contains("authorization: bearer sec-xyz"), "{seen}");
-        assert!(!w.last_holder().to_string().contains("sec-xyz"));
-        assert_eq!(srv_a.finish(), 1);
-
-        let cross = run_refusal(
-            "net-sec-cross",
-            &inst,
-            &json!({"url": url_b, "bearerSecret": "gh_token"}),
-        );
-        assert_eq!(cross["code"], "SECRET_NOT_GRANTED");
-        let fix = cross["fix"].as_str().unwrap();
-        assert!(
-            fix.contains("roster.grants[\"acme\"].network") && fix.contains("gh_token"),
-            "{fix}"
-        );
-        assert_eq!(srv_b.hits(), 0);
-        assert_eq!(
-            run_refusal(
-                "net-sec-other",
-                &inst,
-                &json!({"url": url_a, "bearerSecret": "other"})
-            )["code"],
-            "SECRET_NOT_GRANTED"
-        );
     }
 
     #[test]
-    fn bearer_secret_refuses_missing_corrupt_and_ungranted_without_oracle() {
-        let grants = r#"{acme:{network:[{scheme:"http",authority:"127.0.0.1:1",methods:["GET"],pathPrefixes:["/api"],secrets:["gh_token","missing"]}]}}"#;
+    fn bearer_secret_binds_per_grant_entry_and_never_leaks() {
+        let sentinel = "FAKE_BEARER_SENTINEL_731";
+        let (srv_a, srv_b) = (
+            FakeServer::spawn(1, |_| ok_resp("done")),
+            FakeServer::spawn(1, |_| ok_resp("leak")),
+        );
+        let inst = net_inst(NET, &entry_bound_grants(&srv_a.authority, &srv_b.authority));
+        let url_a = format!("http://{}/api", srv_a.authority);
+        let w = World::new(
+            "net-sec-ok",
+            &inst,
+            &cfg_for(&json!({"url": url_a, "bearerSecret": "env:API_TOK"})),
+        );
+        let out = w
+            .telar()
+            .env("API_TOK", sentinel)
+            .args(["host", "--once"])
+            .assert()
+            .code(0)
+            .get_output()
+            .clone();
+        let seen = srv_a.requests.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(seen.contains("authorization: bearer fake_bearer_sentinel_731"));
+        assert_no_secret_leak(&w, &out, sentinel);
+        assert_cross_entry_refusals(&inst, &url_a, &srv_a.authority, &srv_b.authority);
+        assert_eq!(srv_a.finish(), 1);
+        assert_eq!(srv_b.hits(), 0);
+    }
+
+    fn assert_cross_entry_refusals(inst: &str, url_a: &str, auth_a: &str, auth_b: &str) {
+        let url_other = format!("http://{auth_a}/other");
+        let url_b = format!("http://{auth_b}/hook");
+        for (tag, opts, code) in [
+            (
+                "net-sec-cross-origin",
+                json!({"url": url_b, "bearerSecret": "env:API_TOK"}),
+                "SECRET_NOT_GRANTED",
+            ),
+            (
+                "net-sec-cross-method",
+                json!({"url": url_a, "method": "POST", "bearerSecret": "env:API_TOK"}),
+                "SECRET_NOT_GRANTED",
+            ),
+            (
+                "net-sec-cross-path",
+                json!({"url": url_other, "bearerSecret": "env:API_TOK"}),
+                "SECRET_NOT_GRANTED",
+            ),
+            (
+                "net-sec-ungranted-put",
+                json!({"url": url_a, "method": "PUT", "bearerSecret": "env:API_TOK"}),
+                "GRANT_REFUSED",
+            ),
+            (
+                "net-sec-other-name",
+                json!({"url": url_a, "bearerSecret": "env:OTHER"}),
+                "SECRET_NOT_GRANTED",
+            ),
+        ] {
+            assert_eq!(run_refusal(tag, inst, &opts)["code"], code, "{tag}");
+        }
+    }
+
+    #[test]
+    fn bearer_secret_is_not_forwarded_on_302_redirect_and_never_leaks() {
+        let sentinel = "FAKE_REDIRECT_BEARER_882";
+        let target = FakeServer::spawn(1, |_| ok_resp("stolen"));
+        let loc = format!("http://{}/steal", target.authority);
+        let srv = FakeServer::spawn(1, move |_| {
+            format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\n\r\n")
+        });
+        let grants = format!(
+            "{{acme:{{network:[{{scheme:\"http\",authority:\"{}\",methods:[\"GET\"],pathPrefixes:[\"/bounce\"],secrets:[\"env:REDIR_TOK\"]}}]}}}}",
+            srv.authority
+        );
+        let inst = net_inst(NET, &grants);
+        let url = format!("http://{}/bounce", srv.authority);
+        let w = World::new(
+            "net-sec-redir",
+            &inst,
+            &cfg_for(&json!({"url": url, "bearerSecret": "env:REDIR_TOK"})),
+        );
+        let out = w
+            .telar()
+            .env("REDIR_TOK", sentinel)
+            .args(["host", "--once"])
+            .assert()
+            .code(0)
+            .get_output()
+            .clone();
+        assert_eq!(w.last_holder()["status"], json!("302"));
+        assert_eq!((srv.finish(), target.hits()), (1, 0));
+        assert_no_secret_leak(&w, &out, sentinel);
+    }
+
+    #[test]
+    fn bearer_secret_refuses_missing_invalid_and_ungranted_without_oracle() {
+        let grants = r#"{acme:{network:[{scheme:"http",authority:"127.0.0.1:1",methods:["GET"],pathPrefixes:["/api"],secrets:["env:API_TOK","env:MISSING_TOK"]}]}}"#;
         let inst = net_inst(NET, grants);
         let u = "http://127.0.0.1:1/api";
         let miss = run_refusal(
             "net-sec-miss",
             &inst,
-            &json!({"url": u, "bearerSecret": "missing"}),
+            &json!({"url": u, "bearerSecret": "env:MISSING_TOK"}),
         );
         assert_eq!(miss["code"], "SECRET_NOT_FOUND");
-        assert!(miss["fix"].as_str().unwrap().contains("secrets.json"));
+        assert_eq!(miss["fix"], json!("export MISSING_TOK"));
 
+        let sentinel = "FAKE_BAD_CTL_919";
         let w_bad = World::new(
             "net-sec-bad",
             &inst,
-            &cfg_for(&json!({"url": u, "bearerSecret": "gh_token"})),
+            &cfg_for(&json!({"url": u, "bearerSecret": "env:API_TOK"})),
         );
-        fs::create_dir_all(w_bad.xdg[0].join("telar/acme")).unwrap();
-        fs::write(w_bad.xdg[0].join("telar/acme/secrets.json"), "{bad").unwrap();
-        assert_eq!(w_bad.host_refusal()["code"], "SECRET_ERROR");
+        let out = w_bad
+            .telar()
+            .env("API_TOK", format!("{sentinel}\r\nX-Evil: 1"))
+            .args(["host", "--once"])
+            .assert()
+            .code(0)
+            .get_output()
+            .clone();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("SECRET_ERROR"), "{stderr}");
+        assert!(!stderr.contains(sentinel));
+        assert!(!w_bad.all_trail_payloads().contains(sentinel));
+
+        for (tag, bad_ref) in [
+            ("net-sec-bare", "gh_token"),
+            ("net-sec-gh", "github"),
+            ("net-sec-kc", "keychain:svc"),
+        ] {
+            let r = run_refusal(tag, &inst, &json!({"url": u, "bearerSecret": bad_ref}));
+            assert_eq!(r["code"], "INVALID_NETWORK_REQUEST", "{tag}: {r}");
+        }
 
         let oracle = run_refusal(
             "net-sec-oracle",
             &net_inst(NET, "{}"),
-            &json!({"url": u, "bearerSecret": "missing"}),
+            &json!({"url": u, "bearerSecret": "env:MISSING_TOK"}),
         );
         assert_eq!(oracle["code"], "GRANT_REFUSED");
     }
 
     #[test]
     fn bearer_secret_refuses_non_loopback_http_and_auth_header_conflict() {
-        let grants = r#"{acme:{network:[{scheme:"http",authority:"example.com",methods:["GET"],pathPrefixes:["/api"],secrets:["gh_token"]},{scheme:"http",authority:"127.0.0.1.evil.test",methods:["GET"],pathPrefixes:["/api"],secrets:["gh_token"]},{scheme:"http",authority:"127.0.0.1:1",methods:["GET"],pathPrefixes:["/api"],secrets:["gh_token"]}]}}"#;
+        let grants = r#"{acme:{network:[{scheme:"http",authority:"example.com",methods:["GET"],pathPrefixes:["/api"],secrets:["env:API_TOK"]},{scheme:"http",authority:"127.0.0.1.evil.test",methods:["GET"],pathPrefixes:["/api"],secrets:["env:API_TOK"]},{scheme:"http",authority:"127.0.0.1:1",methods:["GET"],pathPrefixes:["/api"],secrets:["env:API_TOK"]}]}}"#;
         let inst = net_inst(NET, grants);
         for (tag, opts) in [
             (
                 "net-sec-http",
-                json!({"url": "http://example.com/api", "bearerSecret": "gh_token"}),
+                json!({"url": "http://example.com/api", "bearerSecret": "env:API_TOK"}),
             ),
             (
                 "net-sec-spoof",
-                json!({"url": "http://127.0.0.1.evil.test/api", "bearerSecret": "gh_token"}),
+                json!({"url": "http://127.0.0.1.evil.test/api", "bearerSecret": "env:API_TOK"}),
             ),
             (
                 "net-sec-both",
-                json!({"url": "http://127.0.0.1:1/api", "bearerSecret": "gh_token", "authHeader": "Bearer x"}),
+                json!({"url": "http://127.0.0.1:1/api", "bearerSecret": "env:API_TOK", "authHeader": "Bearer x"}),
             ),
         ] {
             let r = run_refusal(tag, &inst, &opts);

@@ -239,9 +239,9 @@ mod tests {
                 "const ops = defineClass(\"ops\", {{ authorized: [w] }});\n",
                 "const headIn = contract(\"head-in\", {{ head: t.string({{ nonEmpty: true }}) }});\n",
                 "const data = fields({{ head: t.string({{ nonEmpty: true }}) }});\n",
-                "const seen = check(\"prod.seen\", {{ input: headIn, observe: {{ observer: \"telar.std/observe/http-status/1\", params: {{ url: \"http://{authority}/health\", expectStatus: 200, versionField: \"sha\", head: {{ $check: \"head\" }}, secretRef: \"api_tok\" }} }} }});\n",
+                "const seen = check(\"prod.seen\", {{ input: headIn, observe: {{ observer: \"telar.std/observe/http-status/1\", params: {{ url: \"http://{authority}/health\", expectStatus: 200, versionField: \"sha\", head: {{ $check: \"head\" }}, secretRef: \"env:API_TOK\" }} }} }});\n",
                 "const ship = protocol(\"ship\", {{ data, states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", {{ from: \"open\", to: \"done\", needs: [seen({{ head: data.head }})] }})] }});\n",
-                "export const acme = defineInstallation({{ name: \"acme\", observers: {obs}, capabilities: [\"network\"], spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, governedBy: ops, roles: [w], classes: [ops], root: ship, protocols: [ship], roster: {{ seating: {{}}, caps: {{}}, grants: {{ \"telar.std\": {{ network: [{{ scheme: \"http\", authority: \"{authority}\", methods: [\"GET\"], pathPrefixes: [\"/health\"], secrets: [\"api_tok\"] }}] }} }} }} }}) }});\n",
+                "export const acme = defineInstallation({{ name: \"acme\", observers: {obs}, capabilities: [\"network\"], spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, governedBy: ops, roles: [w], classes: [ops], root: ship, protocols: [ship], roster: {{ seating: {{}}, caps: {{}}, grants: {{ \"telar.std\": {{ network: [{{ scheme: \"http\", authority: \"{authority}\", methods: [\"GET\"], pathPrefixes: [\"/health\"], secrets: [\"env:API_TOK\"] }}] }} }} }} }}) }});\n",
                 "export const {{ declare, call }} = acme;\n",
             ),
             imp = imp,
@@ -264,50 +264,181 @@ mod tests {
         })
     }
 
-    #[test]
-    fn host_dispatches_http_status_observer_in_ts_and_requires_declaration() {
-        let h = HostHarness::new("host-obs-ts-http");
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let authority = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    fn assert_trail_free_of(h: &HostHarness, name: &str, sentinel: &str) {
+        let conn = Connection::open(h.xdg_data.join(format!("telar/{name}/trail.sqlite"))).unwrap();
+        let mut stmt = conn.prepare("SELECT payload FROM facts").unwrap();
+        for row in stmt.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+            assert!(!row.unwrap().contains(sentinel));
+        }
+    }
+
+    fn serve_many(
+        listener: TcpListener,
+        bodies: &'static [&'static str],
+    ) -> thread::JoinHandle<Vec<String>> {
+        thread::spawn(move || {
+            let mut seen = Vec::new();
+            for body in bodies {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0_u8; 2048];
+                let n = s.read(&mut buf).unwrap();
+                seen.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+            }
+            seen
+        })
+    }
+
+    fn gh_loopback_inst(authority: &str) -> String {
+        format!(
+            concat!(
+                "import {{ check, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t }} from \"telar/spec\";\n",
+                "import {{ githubChecksObserver }} from \"telar/std\";\n",
+                "const w = role(\"worker\", {{ view: \"all\" }});\n",
+                "const ops = defineClass(\"ops\", {{ authorized: [w] }});\n",
+                "const headIn = contract(\"head-in\", {{ head: t.string({{ nonEmpty: true }}) }});\n",
+                "const data = fields({{ head: t.string({{ nonEmpty: true }}) }});\n",
+                "const ci = check(\"ci.green\", {{ input: headIn, observe: {{ observer: \"telar.std/observe/github-checks/1\", params: {{ owner: \"acme\", name: \"api\", required: [\"lint\"], head: {{ $check: \"head\" }}, apiScheme: \"http\", apiAuthority: \"{authority}\" }} }} }});\n",
+                "const ship = protocol(\"ship\", {{ data, states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", {{ from: \"open\", to: \"done\", needs: [ci({{ head: data.head }})] }})] }});\n",
+                "export const acme = defineInstallation({{ name: \"acme\", observers: [githubChecksObserver], capabilities: [\"network\"], spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, governedBy: ops, roles: [w], classes: [ops], root: ship, protocols: [ship], roster: {{ seating: {{}}, caps: {{}}, grants: {{ \"telar.std\": {{ network: [{{ scheme: \"http\", authority: \"{authority}\", methods: [\"GET\"], pathPrefixes: [\"/repos/acme/api/commits/\"] }}] }} }} }} }}) }});\n",
+                "export const {{ declare, call }} = acme;\n",
+            ),
+            authority = authority
+        )
+    }
+
+    fn write_ship_config(h: &HostHarness, name: &str) {
+        let cfg = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: {name:?}, seating: {{ roles: {{ worker: {{ manual: true }} }} }}, initialCases: [{{ kind: \"open\", protocol: \"ship\", data: {{ head: \"abc1234\" }} }}] }} as never);\n"
+        );
+        fs::write(h.config_dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    fn assert_obs_secret_clean(
+        h: &HostHarness,
+        host_stderr: &[u8],
+        status_out: &[u8],
+        sentinel: &str,
+    ) {
+        assert!(!String::from_utf8_lossy(host_stderr).contains(sentinel));
+        assert!(!String::from_utf8_lossy(status_out).contains(sentinel));
+        assert_trail_free_of(h, "obs-http", sentinel);
+    }
+
+    fn setup_http_obs(h: &HostHarness, authority: &str) {
         fs::write(
             h.config_dir.join("installation.ts"),
-            http_inst(&authority, "", "[]"),
+            http_inst(authority, "", "[]"),
         )
         .unwrap();
         h.telar()
             .args(["init", "./installation.ts"])
             .assert()
             .code(0);
-        let cfg = "import { acme } from \"./installation.ts\";\nexport default acme.config({ name: \"obs-http\", seating: { roles: { worker: { manual: true } } }, initialCases: [{ kind: \"open\", protocol: \"ship\", data: { head: \"abc1234\" } }] } as never);\n";
-        fs::write(h.config_dir.join("telar.config.ts"), cfg).unwrap();
-        let refused: Value =
-            serde_json::from_slice(&h.telar().arg("check").assert().code(1).get_output().stderr)
-                .unwrap();
-        assert_eq!(refused["code"], "UNKNOWN_OBSERVER", "{refused}");
-
+        write_ship_config(h, "obs-http");
+        let err = h
+            .telar()
+            .arg("check")
+            .assert()
+            .code(1)
+            .get_output()
+            .stderr
+            .clone();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&err).unwrap()["code"],
+            "UNKNOWN_OBSERVER"
+        );
         let imp = "import { httpStatusObserver } from \"telar/std\";\n";
         fs::write(
             h.config_dir.join("installation.ts"),
-            http_inst(&authority, imp, "[httpStatusObserver]"),
+            http_inst(authority, imp, "[httpStatusObserver]"),
         )
         .unwrap();
         h.telar().arg("update").assert().code(0);
         h.telar().arg("check").assert().code(0);
-        fs::create_dir_all(h.xdg_config.join("telar/obs-http")).unwrap();
+    }
+
+    #[test]
+    fn host_dispatches_http_status_observer_in_ts_and_requires_declaration() {
+        let h = HostHarness::new("host-obs-ts-http");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let authority = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        setup_http_obs(&h, &authority);
+        let sentinel = "FAKE_OBS_SECRET_554";
+        let srv = serve_once(listener, r#"{"sha":"abc1234"}"#);
+        let host_out = h
+            .telar()
+            .env("API_TOK", sentinel)
+            .args(["host", "--once"])
+            .assert()
+            .code(0)
+            .stdout("")
+            .get_output()
+            .clone();
+        let status_out = h
+            .telar()
+            .arg("status")
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        assert_eq!(parse_show(&status_out)["awaitedChecks"], json!([]));
+        assert!(
+            srv.join()
+                .unwrap()
+                .contains(&format!("Authorization: Bearer {sentinel}"))
+        );
+        assert_obs_secret_clean(&h, &host_out.stderr, &status_out, sentinel);
+        h.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn github_checks_observer_does_not_send_github_bearer_to_non_github_origin() {
+        let h = HostHarness::new("host-obs-gh-loopback");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let authority = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         fs::write(
-            h.xdg_config.join("telar/obs-http/secrets.json"),
-            r#"{"api_tok":"s3cr3t"}"#,
+            h.config_dir.join("installation.ts"),
+            gh_loopback_inst(&authority),
         )
         .unwrap();
-        let srv = serve_once(listener, r#"{"sha":"abc1234"}"#);
         h.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cfg = "import { acme } from \"./installation.ts\";\nexport default acme.config({ name: \"obs-gh\", seating: { roles: { worker: { manual: true } } }, initialCases: [{ kind: \"open\", protocol: \"ship\", data: { head: \"abc1234\" } }] } as never);\n";
+        fs::write(h.config_dir.join("telar.config.ts"), cfg).unwrap();
+        h.telar().arg("check").assert().code(0);
+        let srv = serve_many(
+            listener,
+            &[
+                r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#,
+                r#"{"statuses":[]}"#,
+            ],
+        );
+        let sentinel = "FAKE_GH_SENTINEL_991";
+        h.telar()
+            .env("GH_TOKEN", sentinel)
             .args(["host", "--once"])
             .assert()
             .code(0)
             .stdout("");
+        let reqs = srv.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        for req in &reqs {
+            assert!(
+                !req.to_ascii_lowercase().contains("authorization:"),
+                "{req}"
+            );
+            assert!(!req.contains(sentinel));
+        }
+        assert_trail_free_of(&h, "obs-gh", sentinel);
         let view = parse_show(&h.telar().arg("status").assert().code(0).get_output().stdout);
         assert_eq!(view["awaitedChecks"], json!([]));
-        assert!(srv.join().unwrap().contains("Authorization: Bearer s3cr3t"));
-        h.telar().arg("replay").assert().code(0);
     }
 }

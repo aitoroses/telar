@@ -275,12 +275,21 @@ fn validate_prefixes(path: &str, prefixes: &[String], problems: &mut Vec<SpecPro
     }
 }
 
+#[must_use]
+pub fn parse_env_secret_ref(raw: &str) -> Option<&str> {
+    let name = raw.strip_prefix("env:")?;
+    let first = name.as_bytes().first()?;
+    let valid_first = first.is_ascii_alphabetic() || *first == b'_';
+    let valid_rest = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    (valid_first && valid_rest).then_some(name)
+}
+
 fn validate_secrets(path: &str, secrets: &[String], problems: &mut Vec<SpecProblem>) {
     for (i, s) in secrets.iter().enumerate() {
-        if s.is_empty() || s.trim() != s || s.bytes().any(|b| b.is_ascii_control()) {
+        if parse_env_secret_ref(s).is_none() {
             problems.push(schema_err(
                 &format!("{path}.secrets[{i}]"),
-                format!("invalid secret name {s:?}"),
+                format!("invalid secret reference {s:?}: expected \"env:NAME\""),
             ));
         }
     }

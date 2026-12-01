@@ -266,46 +266,58 @@ mod tests {
     }
 
     #[test]
-    fn network_grant_secrets_admit_and_bind_to_matching_origin() {
+    fn network_grant_secrets_bind_per_method_and_path_entry() {
         let raw = spec_with_grants(
-            r#"{"g":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET"],"pathPrefixes":["/repos/org/"],"secrets":["gh_token"]},{"scheme":"https","authority":"hooks.example.com","methods":["POST"],"pathPrefixes":["/hook"]}]}}"#,
+            r#"{"g":{"network":[{"scheme":"https","authority":"api.example.com","methods":["GET"],"pathPrefixes":["/repos/org/"],"secrets":["env:READ_TOKEN"]},{"scheme":"https","authority":"api.example.com","methods":["PUT"],"pathPrefixes":["/repos/org/"]},{"scheme":"https","authority":"api.example.com","methods":["GET"],"pathPrefixes":["/other/"]},{"scheme":"https","authority":"hooks.example.com","methods":["POST"],"pathPrefixes":["/hook"]}]}}"#,
         );
         let spec = StoredInstallationSpec::from_json_str(&raw)
             .unwrap()
             .admit()
             .unwrap();
         let (s, r) = (NetworkScheme::Https, spec.roster());
-        let gh = AllowedOrigin::new(
-            s,
-            "api.github.com",
-            vec![HttpMethod::Get],
-            vec!["/repos/org/r".into()],
-        )
-        .unwrap();
-        let hook = AllowedOrigin::new(
-            s,
-            "hooks.example.com",
-            vec![HttpMethod::Post],
-            vec!["/hook".into()],
-        )
-        .unwrap();
-        assert!(GrantIssuer::allows_network_secret(r, "g", "gh_token", &gh));
-        assert!(!GrantIssuer::allows_network_secret(r, "g", "other", &gh));
-        assert!(!GrantIssuer::allows_network_secret(
-            r, "g", "gh_token", &hook
+        let mk = |auth: &str, m: HttpMethod, p: &str| {
+            AllowedOrigin::new(s, auth, vec![m], vec![p.into()]).unwrap()
+        };
+        let get_org = mk("api.example.com", HttpMethod::Get, "/repos/org/r");
+        let put_org = mk("api.example.com", HttpMethod::Put, "/repos/org/r");
+        let get_other = mk("api.example.com", HttpMethod::Get, "/other/r");
+        let hook = mk("hooks.example.com", HttpMethod::Post, "/hook");
+        assert!(GrantIssuer::allows_network_secret(
+            r,
+            "g",
+            "env:READ_TOKEN",
+            &get_org
         ));
-        assert!(!GrantIssuer::allows_network_secret(
-            r, "other", "gh_token", &gh
-        ));
+        for (grantee, secret, origin) in [
+            ("g", "env:OTHER", &get_org),
+            ("g", "env:READ_TOKEN", &put_org),
+            ("g", "env:READ_TOKEN", &get_other),
+            ("g", "env:READ_TOKEN", &hook),
+            ("other", "env:READ_TOKEN", &get_org),
+        ] {
+            assert!(!GrantIssuer::allows_network_secret(
+                r, grantee, secret, origin
+            ));
+        }
+    }
+
+    #[test]
+    fn network_grant_secrets_reject_non_env_refs() {
         for bad in [
-            r#"{"g":{"network":[{"authority":"api.github.com","secrets":[""]}]}}"#,
-            r#"{"g":{"network":[{"authority":"api.github.com","secrets":[" tok "]}]}}"#,
+            r#"{"g":{"network":[{"authority":"api.example.com","secrets":[""]}]}}"#,
+            r#"{"g":{"network":[{"authority":"api.example.com","secrets":[" env:TOK "]}]}}"#,
+            r#"{"g":{"network":[{"authority":"api.example.com","secrets":["gh_token"]}]}}"#,
+            r#"{"g":{"network":[{"authority":"api.example.com","secrets":["github"]}]}}"#,
+            r#"{"g":{"network":[{"authority":"api.example.com","secrets":["keychain:svc"]}]}}"#,
+            r#"{"g":{"network":[{"authority":"api.example.com","secrets":["env:"]}]}}"#,
+            r#"{"g":{"network":[{"authority":"api.example.com","secrets":["env:1BAD"]}]}}"#,
         ] {
             assert!(
                 StoredInstallationSpec::from_json_str(&spec_with_grants(bad))
                     .unwrap()
                     .admit()
-                    .is_err()
+                    .is_err(),
+                "expected refusal for {bad}"
             );
         }
     }

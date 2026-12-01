@@ -58,11 +58,11 @@ In scenarios (`telar check` and `telar test`), `world.actions` supplies stub ret
 | --- | --- | --- |
 | `process` | `{ executable, args? \| argsPrefix? }[]` | Exact argv match with `args`, prefix match with `argsPrefix`, or empty argv when both are omitted. Setting both fails admission. |
 | `roots` | `{ root }[]` | A relative path under the installation's `state/<installation>/roots/` directory, without `..` segments; `config` and `artifacts` are reserved. The grantee's pieces see it in `powers.roots` ([Seat runners](runners.md#powers)). |
-| `network` | `{ scheme?, authority, methods?, pathPrefixes? }[]` | Defaults `scheme` to `"https"`, `methods` to `["GET"]`, and `pathPrefixes` to `["/"]`. Allowed methods are `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and `HEAD`. |
+| `network` | `{ scheme?, authority, methods?, pathPrefixes?, secrets? }[]` | Defaults `scheme` to `"https"`, `methods` to `["GET"]`, and `pathPrefixes` to `["/"]`. Allowed methods are `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and `HEAD`. `secrets` lists `"env:NAME"` references allowed on that exact `(method, pathPrefixes)` entry. |
 | `clock` | boolean | Grants access to the wall clock. |
 | `git` | `{ repos, pushBranches }` | Allows `telar.std/action/git-push/1` only for listed `owner/name` repos and branches. |
 
-Actions that accept `secretRef` read the named key from `$XDG_CONFIG_HOME/telar/<name>/secrets.json` (default `~/.config/telar/<name>/secrets.json`). A missing secret records `SECRET_NOT_FOUND`.
+The `network` action's optional `secretRef` uses `"env:NAME"`, resolved in Rust after checking that the matching `(method, pathPrefixes)` grant entry lists it (HTTPS or loopback HTTP only). An unset variable records `SECRET_NOT_FOUND` with fix `export NAME`. The std GitHub actions (`github-checks`, `github-merge`) take no `secretRef`: for `https://api.github.com`, Rust resolves `GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token --hostname github.com` (cached once per process), or runs anonymously. Only these two actions and the `github-checks` observer receive that token, and only on a request their grant entry allows; the `network` action and every other piece never do. An unauthenticated 401 or 404 records `GITHUB_AUTH_MISSING`.
 
 ## std actions
 
@@ -93,7 +93,7 @@ Returns `{ exitCode: number, stdout: string, stderr: string }`.
 | `scheme` | `"http" \| "https"` | No | `"https"` | URL scheme |
 | `method` | HTTP method | No | `"GET"` | `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, or `DELETE` |
 | `body` | string | No | none | Request body |
-| `secretRef` | string | No | none | Secret sent as `Authorization: Bearer <token>` |
+| `secretRef` | string | No | none | `"env:NAME"` secret sent as `Authorization: Bearer <token>` when listed on the matching grant entry |
 
 Returns `{ status: number, body: string }`.
 
@@ -147,7 +147,6 @@ Returns an array of `{ file: string, count: number }`.
 | `head` | string | Yes | none | Hex commit SHA |
 | `apiScheme` | `"http" \| "https"` | No | `"https"` | GitHub API scheme |
 | `apiAuthority` | string | No | `"api.github.com"` | GitHub API host or `host:port` |
-| `secretRef` | string | No | none | Secret sent as a Bearer token |
 
 Returns an array of `{ name: string, state: "green" | "pending" | "failed" }`, sorted by name.
 
@@ -166,7 +165,6 @@ Returns an array of `{ name: string, state: "green" | "pending" | "failed" }`, s
 | `readingHeads` | string[] | No | `[]` | Head SHAs recorded by blind readings |
 | `apiScheme` | `"http" \| "https"` | No | `"https"` | GitHub API scheme |
 | `apiAuthority` | string | No | `"api.github.com"` | GitHub API host or `host:port` |
-| `secretRef` | string | No | none | Secret sent as a Bearer token |
 
 Returns `{ merged: boolean, sha: string, message: string }`.
 
@@ -184,8 +182,10 @@ When an action fails or is refused, `telar host` records `action-completed` with
 | `INVALID_ARGS` | Missing or wrong-typed argument to a std action that runs in the host |
 | `INVALID_INPUT` | Action argument failed domain validation (such as an invalid repo slug or SHA) |
 | `GRANT_REFUSED` | Roster lacks a matching grant for the requested power |
-| `SECRET_NOT_FOUND` | `secretRef` is missing from `secrets.json` |
-| `SECRET_ERROR` | `secrets.json` could not be read or parsed |
+| `SECRET_NOT_GRANTED` | `secretRef` is not listed in `secrets` on the matching `(method, pathPrefixes)` grant entry |
+| `SECRET_NOT_FOUND` | Environment variable named by `env:NAME` is unset or empty |
+| `SECRET_ERROR` | Environment variable named by `env:NAME` contains invalid control characters |
+| `GITHUB_AUTH_MISSING` | GitHub API returned 401 or 404 with no credential (`gh auth login`, or set `GH_TOKEN`) |
 | `NETWORK_ERROR` | HTTP transport failed |
 | `HISTORY_REWRITE_REFUSED` | `telar.std/action/git-push/1` refused `force: true` or a rewriting refspec |
 | `PUSH_NOT_GRANTED` | Repo or branch is absent from the `git` grant |

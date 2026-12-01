@@ -191,31 +191,6 @@ impl NetworkPower {
         }
     }
 
-    pub fn get_text(&self, url: &str) -> Result<String, String> {
-        let (authority, path) = parse_https_url(url)?;
-        let permitted = self
-            .allowed_origins
-            .iter()
-            .any(|origin| origin.matches(NetworkScheme::Https, authority, HttpMethod::Get, path));
-        if !permitted {
-            return Err(format!("network access is not granted for {url}"));
-        }
-        let agent = ureq::Agent::config_builder()
-            .https_only(true)
-            .timeout_global(Some(Duration::from_secs(30)))
-            .build()
-            .new_agent();
-        agent
-            .get(url)
-            .call()
-            .map_err(|err| err.to_string())?
-            .body_mut()
-            .with_config()
-            .limit(16 * 1024 * 1024)
-            .read_to_string()
-            .map_err(|err| err.to_string())
-    }
-
     #[must_use]
     pub const fn grant(&self) -> &Grant {
         &self.grant
@@ -245,17 +220,6 @@ impl NetworkPower {
             NetworkScheme::Https => send_https(req),
         }
     }
-}
-
-fn parse_https_url(url: &str) -> Result<(&str, &str), String> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| format!("expected https URL, got {url:?}"))?;
-    let (authority, path) = rest.find('/').map_or((rest, "/"), |idx| rest.split_at(idx));
-    if authority.is_empty() {
-        return Err(format!("missing authority in URL {url:?}"));
-    }
-    Ok((authority, path))
 }
 
 fn send_https(req: &HttpRequest) -> Result<HttpResponse, NetworkError> {

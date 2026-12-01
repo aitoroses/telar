@@ -23,6 +23,7 @@ pub use self::computed::{
 };
 pub use self::grants::{
     GitGrantDecl, GranteeGrants, NetworkGrantDecl, ProcessGrantDecl, ReadGrant,
+    parse_env_secret_ref,
 };
 pub use self::ids::RulesHash;
 pub use self::ids::{

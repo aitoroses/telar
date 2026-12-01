@@ -76,6 +76,22 @@ function optStr(
     : { issues: [{ path: [...path, key], message: `${key} must be a string` }] };
 }
 
+const ENV_SECRET_REF_RE = /^env:[A-Za-z_][A-Za-z0-9_]*$/;
+
+function optSecretRef(
+  raw: Readonly<Record<string, unknown>>,
+  path: readonly string[],
+): Parsed<{ readonly secretRef?: string }> {
+  const value = raw["secretRef"];
+  if (value === undefined) return { value: {} };
+  if (typeof value === "string" && ENV_SECRET_REF_RE.test(value)) {
+    return { value: { secretRef: value } };
+  }
+  return {
+    issues: [{ path: [...path, "secretRef"], message: 'secretRef must have the form "env:NAME"' }],
+  };
+}
+
 function parseEntry(raw: unknown, path: readonly string[]): Parsed<HttpStatusEntry> {
   if (!isRec(raw)) return { issues: [{ path, message: "an http-status entry must be an object" }] };
   const { url, expectStatus } = raw;
@@ -98,7 +114,7 @@ function parseEntry(raw: unknown, path: readonly string[]): Parsed<HttpStatusEnt
   }
   const vf = optStr(raw, "versionField", path);
   const head = optStr(raw, "head", path);
-  const sec = optStr(raw, "secretRef", path);
+  const sec = optSecretRef(raw, path);
   if ("issues" in vf) return vf;
   if ("issues" in head) return head;
   if ("issues" in sec) return sec;
@@ -122,7 +138,7 @@ function parseTable(raw: unknown, key: string): Parsed<Readonly<Record<string, H
 function parseParams(raw: unknown): Parsed<HttpStatusParams> {
   if (!isRec(raw)) return { issues: [{ path: [], message: "params must be an object" }] };
   const head = optStr(raw, "head", []);
-  const sec = optStr(raw, "secretRef", []);
+  const sec = optSecretRef(raw, []);
   if ("issues" in head) return head;
   if ("issues" in sec) return sec;
   if ("byProject" in raw) {

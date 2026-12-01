@@ -119,6 +119,7 @@ interface MockGithubState {
   mergeCalls: number;
   ungrantedHits: number;
   authorizedRequests: number;
+  leakedGithubAuth: number;
 }
 
 async function startMockGithubServer(state: MockGithubState): Promise<{
@@ -130,6 +131,9 @@ async function startMockGithubServer(state: MockGithubState): Promise<{
     const url = req.url ?? "/";
     if (req.headers.authorization === `Bearer ${EXPECTED_TOKEN}`) {
       state.authorizedRequests += 1;
+    }
+    if (req.headers.authorization?.includes("gh_fake_never_sent_to_loopback")) {
+      state.leakedGithubAuth += 1;
     }
     let body = "";
     req.on("data", (chunk: Buffer) => {
@@ -168,10 +172,8 @@ async function startMockGithubServer(state: MockGithubState): Promise<{
         return;
       }
       if (url === "/repos/org/demo/pulls/7/merge" && method === "PUT") {
-        if (req.headers.authorization !== `Bearer ${EXPECTED_TOKEN}`) {
-          res.writeHead(401, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ message: "missing bearer token" }));
-          return;
+        if (req.headers.authorization !== undefined) {
+          state.leakedGithubAuth += 1;
         }
         state.mergeCalls += 1;
         const parsed: unknown = JSON.parse(body);
@@ -321,6 +323,35 @@ const netProto = protocol("net", {
   ],
 });
 
+const netAuthData = fields({
+  scheme: t.enum(["http", "https"]),
+  authority: t.string({ nonEmpty: true }),
+  method: t.enum(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]),
+  path: t.string({ nonEmpty: true }),
+  secretRef: t.string({ nonEmpty: true }),
+});
+const netAuthProto = protocol("net-auth", {
+  states: ["open", "done"],
+  start: "open",
+  final: ["done"],
+  data: netAuthData,
+  steps: [
+    step("run", {
+      from: "open",
+      to: "done",
+      then: [
+        stdActions.network({
+          scheme: netAuthData.scheme,
+          authority: netAuthData.authority,
+          method: netAuthData.method,
+          path: netAuthData.path,
+          secretRef: netAuthData.secretRef,
+        }),
+      ],
+    }),
+  ],
+});
+
 const pushData = fields({
   repoDir: t.string({ nonEmpty: true }),
   repo: t.string({ nonEmpty: true }),
@@ -359,7 +390,6 @@ const mergeData = fields({
   readingHeads: t.array(t.string({ nonEmpty: true })),
   apiScheme: t.enum(["http", "https"]),
   apiAuthority: t.string({ nonEmpty: true }),
-  secretRef: t.string({ nonEmpty: true }),
 });
 const mergeProto = protocol("gh-merge", {
   states: ["open", "done"],
@@ -380,14 +410,13 @@ const mergeProto = protocol("gh-merge", {
           readingHeads: mergeData.readingHeads,
           apiScheme: mergeData.apiScheme,
           apiAuthority: mergeData.apiAuthority,
-          secretRef: mergeData.secretRef,
         }),
       ],
     }),
   ],
 });
 
-const allProtocols = [netProto, pushProto, mergeProto];
+const allProtocols = [netProto, netAuthProto, pushProto, mergeProto];
 const allActions = [stdActions.network, stdActions.gitPush, stdActions.githubMerge];
 
 export const grantedSpec = compile(
@@ -411,7 +440,14 @@ export const grantedSpec = compile(
             {
               scheme: "http",
               authority: ${JSON.stringify(authority)},
-              methods: ["GET", "PUT"],
+              methods: ["GET"],
+              pathPrefixes: ["/repos/org/demo/"],
+              secrets: ["env:NET_API_TOKEN"],
+            },
+            {
+              scheme: "http",
+              authority: ${JSON.stringify(authority)},
+              methods: ["PUT"],
               pathPrefixes: ["/repos/org/demo/"],
             },
           ],
@@ -569,6 +605,7 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
       mergeCalls: 0,
       ungrantedHits: 0,
       authorizedRequests: 0,
+      leakedGithubAuth: 0,
     };
     const server = await startMockGithubServer(ghState);
     const dir = mkdtempSync(join(SCRATCH_ROOT, "telar-grants-outside-"));
@@ -588,19 +625,13 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
         XDG_CONFIG_HOME: xdgConfig,
         XDG_DATA_HOME: xdgData,
         XDG_STATE_HOME: xdgState,
+        NET_API_TOKEN: EXPECTED_TOKEN,
+        GH_TOKEN: "gh_fake_never_sent_to_loopback",
       };
 
       const effectVerb = await runTelar(bin, ["effect"], consumerDir, env);
       expect(effectVerb.status).toBe(1);
       expect(effectVerb.stderr).toContain("usage: telar");
-
-      const configHome = join(xdgConfig, "telar", "grants-demo");
-      mkdirSync(configHome, { recursive: true });
-      writeFileSync(
-        join(configHome, "secrets.json"),
-        JSON.stringify({ githubToken: EXPECTED_TOKEN }),
-        "utf8",
-      );
 
       writeInstallationModule(consumerDir, grantedSpec, revokedSpec);
       let specExport: SpecExport = "grantedSpec";
@@ -630,73 +661,91 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
         return after.slice(before);
       };
 
-      const [okNet, deniedNet, forcePush, ungrantedBranch, pinnedPush, mergePending] =
-        await runStepActions([
-          {
-            protocol: "net",
-            data: {
-              scheme: "http",
-              authority: server.authority,
-              method: "GET",
-              path: "/repos/org/demo/pulls/7",
-            },
+      const [
+        okNet,
+        deniedNet,
+        deniedSecretNet,
+        forcePush,
+        ungrantedBranch,
+        pinnedPush,
+        mergePending,
+      ] = await runStepActions([
+        {
+          protocol: "net-auth",
+          data: {
+            scheme: "http",
+            authority: server.authority,
+            method: "GET",
+            path: "/repos/org/demo/pulls/7",
+            secretRef: "env:NET_API_TOKEN",
           },
-          {
-            protocol: "net",
-            data: {
-              scheme: "http",
-              authority: server.authority,
-              method: "DELETE",
-              path: "/repos/org/demo/pulls/7",
-            },
+        },
+        {
+          protocol: "net",
+          data: {
+            scheme: "http",
+            authority: server.authority,
+            method: "DELETE",
+            path: "/repos/org/demo/pulls/7",
           },
-          {
-            protocol: "git-push",
-            data: {
-              repoDir: workDir,
-              repo: "org/demo",
-              branch: "feat/ok",
-              force: true,
-              openReadingHeads: [],
-            },
+        },
+        {
+          protocol: "net-auth",
+          data: {
+            scheme: "http",
+            authority: server.authority,
+            method: "PUT",
+            path: "/repos/org/demo/pulls/7/merge",
+            secretRef: "env:NET_API_TOKEN",
           },
-          {
-            protocol: "git-push",
-            data: {
-              repoDir: workDir,
-              repo: "org/demo",
-              branch: "main",
-              force: false,
-              openReadingHeads: [],
-            },
+        },
+        {
+          protocol: "git-push",
+          data: {
+            repoDir: workDir,
+            repo: "org/demo",
+            branch: "feat/ok",
+            force: true,
+            openReadingHeads: [],
           },
-          {
-            protocol: "git-push",
-            data: {
-              repoDir: workDir,
-              repo: "org/demo",
-              branch: "feat/ok",
-              force: false,
-              openReadingHeads: [{ branch: "feat/ok", head: initialHead }],
-            },
+        },
+        {
+          protocol: "git-push",
+          data: {
+            repoDir: workDir,
+            repo: "org/demo",
+            branch: "main",
+            force: false,
+            openReadingHeads: [],
           },
-          {
-            protocol: "gh-merge",
-            data: {
-              repo: "org/demo",
-              pr: 7,
-              head: ghState.prHead,
-              requiredChecks: ["ci/check"],
-              requiredReadings: 1,
-              readingHeads: [ghState.prHead],
-              apiScheme: "http",
-              apiAuthority: server.authority,
-              secretRef: "githubToken",
-            },
+        },
+        {
+          protocol: "git-push",
+          data: {
+            repoDir: workDir,
+            repo: "org/demo",
+            branch: "feat/ok",
+            force: false,
+            openReadingHeads: [{ branch: "feat/ok", head: initialHead }],
           },
-        ]);
+        },
+        {
+          protocol: "gh-merge",
+          data: {
+            repo: "org/demo",
+            pr: 7,
+            head: ghState.prHead,
+            requiredChecks: ["ci/check"],
+            requiredReadings: 1,
+            readingHeads: [ghState.prHead],
+            apiScheme: "http",
+            apiAuthority: server.authority,
+          },
+        },
+      ]);
       expect(okNet).toMatchObject({ ok: true, output: { status: 200 } });
       expect(deniedNet).toMatchObject({ ok: false, code: "GRANT_REFUSED" });
+      expect(deniedSecretNet).toMatchObject({ ok: false, code: "SECRET_NOT_GRANTED" });
       expect(ghState.ungrantedHits).toBe(0);
       expect(forcePush).toMatchObject({ ok: false, code: "HISTORY_REWRITE_REFUSED" });
       expect(ungrantedBranch).toMatchObject({ ok: false, code: "PUSH_NOT_GRANTED" });
@@ -767,7 +816,6 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
             readingHeads: ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
             apiScheme: "http",
             apiAuthority: server.authority,
-            secretRef: "githubToken",
           },
         },
         {
@@ -781,7 +829,6 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
             readingHeads: [ghState.prHead],
             apiScheme: "http",
             apiAuthority: server.authority,
-            secretRef: "githubToken",
           },
         },
       ]);
@@ -792,7 +839,12 @@ describe("outside check (telar#125): scoped grants, network power, and git/GitHu
         output: { merged: true, sha: ghState.prHead },
       });
       expect(ghState.mergeCalls).toBe(1);
-      expect(ghState.authorizedRequests).toBeGreaterThanOrEqual(4);
+      expect(ghState.authorizedRequests).toBe(1);
+      expect(ghState.leakedGithubAuth).toBe(0);
+      expect(JSON.stringify(readCompletedActions(trailPath))).not.toContain(EXPECTED_TOKEN);
+      expect(JSON.stringify(readCompletedActions(trailPath))).not.toContain(
+        "gh_fake_never_sent_to_loopback",
+      );
 
       const replayed = await runTelar(bin, ["replay"], consumerDir, env);
       expect(replayed.status, replayed.stderr).toBe(0);

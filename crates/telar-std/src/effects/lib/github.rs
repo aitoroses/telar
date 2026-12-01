@@ -76,6 +76,10 @@ pub enum GithubEffectError {
     },
     #[error("grant refused: {detail}")]
     GrantRefused { detail: String },
+    #[error(
+        "GitHub API returned {status} with no credential; run `gh auth login`, or set GH_TOKEN"
+    )]
+    AuthMissing { status: u16 },
     #[error("GitHub API error (status {status}): {detail}")]
     ApiError { status: u16, detail: String },
     #[error("invalid GitHub response: {detail}")]
@@ -93,6 +97,7 @@ impl GithubEffectError {
             | Self::RequiredCheckNotGreen { .. }
             | Self::ReadingsNotOnHead { .. } => "MERGE_GATE_REFUSED",
             Self::GrantRefused { .. } => "GRANT_REFUSED",
+            Self::AuthMissing { .. } => "GITHUB_AUTH_MISSING",
             Self::ApiError { .. } => "GITHUB_API_ERROR",
             Self::InvalidResponse { .. } => "GITHUB_INVALID_RESPONSE",
             Self::InvalidInput { .. } => "INVALID_INPUT",
@@ -320,6 +325,11 @@ fn send_api(
         EffectExecError::NotGranted { detail } => GithubEffectError::GrantRefused { detail },
         EffectExecError::Transport { detail } => GithubEffectError::ApiError { status: 0, detail },
     })?;
+    if target.token.is_none() && matches!(resp.status, 401 | 404) {
+        return Err(GithubEffectError::AuthMissing {
+            status: resp.status,
+        });
+    }
     if resp.status < 200 || resp.status >= 300 {
         return Err(GithubEffectError::ApiError {
             status: resp.status,

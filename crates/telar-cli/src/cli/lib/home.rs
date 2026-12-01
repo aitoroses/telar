@@ -173,26 +173,6 @@ impl InstallationHome {
         Ok(Some(PathBuf::from(dir)))
     }
 
-    pub(super) fn read_secret(&self, secret_ref: &str) -> Result<Option<String>, String> {
-        let config_files = files_for_dir(&self.config_dir)?;
-        if !config_files
-            .exists("secrets.json")
-            .map_err(|e| format!("HOME_ERROR: {e}"))?
-        {
-            return Ok(None);
-        }
-        let raw = config_files
-            .read_to_string("secrets.json")
-            .map_err(|e| format!("HOME_ERROR: {e}"))?;
-        let parsed =
-            parse_exact_json(&raw).map_err(|e| format!("HOME_ERROR: invalid secrets.json: {e}"))?;
-        Ok(parsed
-            .get(secret_ref)
-            .and_then(ExactJson::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned))
-    }
-
     pub(super) fn share_files(&self) -> Result<FilesPower, String> {
         files_for_dir(&self.share_dir)
     }

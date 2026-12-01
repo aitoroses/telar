@@ -40,6 +40,12 @@ impl StdAction {
     }
 }
 
+pub const GITHUB_PIECES: [&str; 3] = [
+    StdAction::GithubChecks.id(),
+    StdAction::GithubMerge.id(),
+    "telar.std/observe/github-checks/1",
+];
+
 #[must_use]
 pub fn renamed_action(retired: &str) -> Option<&'static str> {
     RENAMED

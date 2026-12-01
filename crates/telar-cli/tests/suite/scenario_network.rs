@@ -10,10 +10,12 @@ mod tests {
 import { defineInstallation, defineObserver, type StandardSchema } from "telar/spec";
 import { githubChecksObserver, httpStatusObserver } from "telar/std";
 
-const ghGrant = (secrets?: readonly string[]) => ({
-  "telar.std": { network: [{ scheme: "https", authority: "api.github.com", methods: ["GET"], pathPrefixes: ["/repos/"], ...(secrets ? { secrets } : {}) }] },
+const ghGrant = () => ({
+  "telar.std": { network: [{ scheme: "https", authority: "api.github.com", methods: ["GET"], pathPrefixes: ["/repos/"] }] },
 });
-const httpGrant = { "telar.std": { network: [{ scheme: "https", authority: "api.acme.example", methods: ["GET"], pathPrefixes: ["/health"] }] } };
+const httpGrant = (secrets?: readonly string[]) => ({
+  "telar.std": { network: [{ scheme: "https", authority: "api.acme.example", methods: ["GET"], pathPrefixes: ["/health"], ...(secrets ? { secrets } : {}) }] },
+});
 
 const makeSpec = (checkDecl: Record<string, unknown>, grants: Record<string, unknown>) => ({
   format: "telar.spec/1", name: "ci-demo", governedBy: "ops",
@@ -34,17 +36,17 @@ const makeSpec = (checkDecl: Record<string, unknown>, grants: Record<string, unk
   roster: { seating: {}, caps: {}, grants, bindings: { lead: { by: "all" } } },
 });
 
-const ghCheck = (secretRef?: string) => ({
+const ghCheck = () => ({
   input: "change", guide: "Wait for CI on {{repo}}@{{head}}",
   observe: { observer: "telar.std/observe/github-checks/1", params: {
-    repo: { $check: "repo" }, head: { $check: "head" }, ...(secretRef ? { secretRef } : {}),
+    repo: { $check: "repo" }, head: { $check: "head" },
     byRepo: { api: { owner: "acme", name: "api", required: ["build", "test"] } },
   } },
 });
-const httpCheck = {
+const httpCheck = (secretRef?: string) => ({
   input: "change",
-  observe: { observer: "telar.std/observe/http-status/1", params: { url: "https://api.acme.example/health", expectStatus: 200, versionField: "sha", head: { $check: "head" } } },
-};
+  observe: { observer: "telar.std/observe/http-status/1", params: { url: "https://api.acme.example/health", expectStatus: 200, versionField: "sha", head: { $check: "head" }, ...(secretRef ? { secretRef } : {}) } },
+});
 const ghNet = (runs: unknown[]) => [
   { method: "GET", path: "/repos/acme/api/commits/abc1234/check-runs", status: 200, body: { check_runs: runs } },
   { method: "GET", path: "/repos/acme/api/commits/abc1234/status", status: 200, body: { statuses: [] } },
@@ -69,11 +71,14 @@ const greenScenario = scen("network/github-green", makeSpec(ghCheck(), ghGrant()
   { input: { kind: "answer", case: "$c", seat: "$lead", payload: {} }, expect: { states: { $c: "done" } } },
 ]);
 
-const httpScenario = scen("network/http-seen", makeSpec(httpCheck, httpGrant), [
+const httpNet = [
   { scheme: "https", authority: "api.acme.example", method: "GET", path: "/health", status: 200, body: { sha: "abc1234" } },
-], [{ input: openCase, expect: { trail: { scope: "step", contains: [{ kind: "check-observed", check: "ci.green", ok: true, evidence: {
-  status: 200, refs: [{ kind: "http", url: "https://api.acme.example/health" }],
-} }] } } }]);
+];
+const httpScenario = scen("network/http-seen", makeSpec(httpCheck(), httpGrant()), httpNet, [
+  { input: openCase, expect: { trail: { scope: "step", contains: [{ kind: "check-observed", check: "ci.green", ok: true, evidence: {
+    status: 200, refs: [{ kind: "http", url: "https://api.acme.example/health" }],
+  } }] } } },
+]);
 
 const failScenario = scen("network/github-fail", makeSpec(ghCheck(), ghGrant()), ghNet([
   { name: "build", status: "completed", conclusion: "success" },
@@ -90,8 +95,8 @@ const pendingScenario = scen("network/github-pending", makeSpec(ghCheck(), ghGra
 ]), [{ input: openCase, expect: { states: { $c: "open" }, trail: { scope: "step", absent: [{ kind: "check-observed" }] } } }]);
 
 const noGrant = scen("network/no-grant", makeSpec(ghCheck(), {}), ghNet(greenRuns), [{ input: openCase }]);
-const noSecret = scen("network/no-secret-grant", makeSpec(ghCheck("gh_token"), ghGrant()), ghNet(greenRuns), [{ input: openCase }]);
-const withSecret = scen("network/secret-granted", makeSpec(ghCheck("gh_token"), ghGrant(["gh_token"])), ghNet(greenRuns), [
+const noSecret = scen("network/no-secret-grant", makeSpec(httpCheck("env:PROBE_KEY"), httpGrant()), httpNet, [{ input: openCase }]);
+const withSecret = scen("network/secret-granted", makeSpec(httpCheck("env:PROBE_KEY"), httpGrant(["env:PROBE_KEY"])), httpNet, [
   { input: openCase, expect: { trail: { scope: "step", contains: [{ kind: "check-observed", check: "ci.green", ok: true }] } } },
 ]);
 

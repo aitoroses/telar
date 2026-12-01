@@ -29,6 +29,7 @@ mod runner_impl;
 mod sdk;
 mod seam_ids;
 mod seat_identity;
+mod secrets;
 mod show;
 mod sources;
 mod suite;

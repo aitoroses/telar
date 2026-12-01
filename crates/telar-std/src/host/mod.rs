@@ -2,7 +2,7 @@ mod lib;
 
 pub use self::lib::{
     ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, Granted, GrantedBridge, GrantedProcess, GrantedRequest,
-    HostStdError, NamedBridge, NudgePhase, PassOutcome, ProcessExecutor, ProcessFailure,
+    HostStdError, NamedBridge, NudgePhase, PassOutcome, PieceId, ProcessExecutor, ProcessFailure,
     ProcessRequest, ProcessRun, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
     SeatRunnerState, SeatWork, SourceInstance, SourcePoll, SourceProblem, TELAR_SEAT_ENV, TellKind,
     ThreadSnapshot, ThreadStatus, ToldRecord, WorldProcess, WorldRoots, decide_pass,

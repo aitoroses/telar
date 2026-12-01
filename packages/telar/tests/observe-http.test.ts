@@ -119,6 +119,10 @@ describe("std HTTP observers (github-checks and http-status)", () => {
             params: { byProject: { web: { url: "https://x", expectStatus: "200" } } },
             path: ["byProject", "web", "expectStatus"],
           },
+          {
+            params: { url: "https://web.example.com/health", expectStatus: 200, secretRef: "raw" },
+            path: ["secretRef"],
+          },
         ],
         cases: [
           {
@@ -169,7 +173,7 @@ describe("std HTTP observers (github-checks and http-status)", () => {
     ).toEqual([]);
   });
 
-  it("forwards bearerSecret, merges commit statuses, and throws coded ObserverErrors", () => {
+  it("forwards env bearerSecret on http-status, omits bearerSecret on github-checks, and throws coded ObserverErrors", () => {
     const seen: WorldNetworkRequest[] = [];
     const ghWorld = netWorld(
       [
@@ -194,7 +198,7 @@ describe("std HTTP observers (github-checks and http-status)", () => {
       {
         check: "ci.green",
         args: { head: "deadbeef" },
-        params: { owner: "acme", name: "api", required: ["lint"], secretRef: "gh_token" },
+        params: { owner: "acme", name: "api", required: ["lint"] },
       },
       ghWorld,
     );
@@ -202,7 +206,7 @@ describe("std HTTP observers (github-checks and http-status)", () => {
       ok: true,
       evidence: { refs: [{ kind: "check-run", id: "9", url: "https://ci.example/9" }] },
     });
-    expect(seen[0]?.bearerSecret).toBe("gh_token");
+    expect(seen[0]?.bearerSecret).toBeUndefined();
 
     const httpSeen: WorldNetworkRequest[] = [];
     const httpAns = httpStatusObserver.observe(
@@ -213,13 +217,13 @@ describe("std HTTP observers (github-checks and http-status)", () => {
           url: "https://web.example.com/health",
           expectStatus: 200,
           versionField: "meta.sha",
-          secretRef: "probe_key",
+          secretRef: "env:PROBE_KEY",
         },
       },
       netWorld([{ path: "/health", status: 200, body: { meta: { sha: "abc" } } }], httpSeen),
     );
     expect(httpAns.ok).toBe(true);
-    expect(httpSeen[0]?.bearerSecret).toBe("probe_key");
+    expect(httpSeen[0]?.bearerSecret).toBe("env:PROBE_KEY");
 
     expect(() =>
       githubChecksObserver.observe(
