@@ -57,7 +57,7 @@ function matchingPulls(rawList: readonly unknown[], head: string): PullSummary[]
     const prHead = item["head"];
     if (!isRec(prHead)) continue;
     const sha = nonEmpty(prHead["sha"]);
-    if (sha === undefined || sha.toLowerCase() !== want) continue;
+    if (sha === undefined || !sha.toLowerCase().startsWith(want)) continue;
     const number = jsonId(item["number"]);
     const url = nonEmpty(item["html_url"]);
     const state = nonEmpty(item["state"]);

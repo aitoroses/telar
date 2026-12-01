@@ -428,4 +428,41 @@ describe("githubPullObserver (telar.std/observe/github-pull/1)", () => {
       expect(badJsonErr.code).toBe("INVALID_OBSERVER_RESPONSE");
     }
   });
+
+  it("matches a merged PR when given a short head SHA", () => {
+    const result = githubPullObserver.observe(
+      {
+        check: "github.merged",
+        args: { head: "abc1234" },
+        params: { owner: "acme", name: "api" },
+      },
+      netWorld([
+        {
+          path: "/repos/acme/api/commits/abc1234/pulls",
+          status: 200,
+          body: [
+            {
+              number: 52,
+              state: "closed",
+              merged_at: "2026-12-01T10:40:00Z",
+              merge_commit_sha: "def5678901234567890abcdef1234567890abcde",
+              html_url: "https://github.com/acme/api/pull/52",
+              head: { sha: "abc1234567890abcdef1234567890abcdef12345" },
+            },
+          ],
+        },
+      ]),
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      evidence: {
+        at: "2026-12-01T10:40:00.000Z",
+        refs: [
+          { kind: "pull-request", id: "52", url: "https://github.com/acme/api/pull/52" },
+          { kind: "commit", id: "def5678901234567890abcdef1234567890abcde" },
+        ],
+      },
+    });
+  });
 });
