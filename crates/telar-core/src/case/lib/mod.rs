@@ -612,6 +612,7 @@ pub(super) struct CaseTable {
     pub batch_entered: BTreeSet<CaseId>,
     pub batch_touched: BTreeSet<CaseId>,
     pub batch_checks: BTreeMap<CaseId, Vec<Fact>>,
+    pub open_acks: BTreeSet<CaseId>,
     pub sources: BTreeMap<NonEmptyString, SourceRecord>,
 }
 
@@ -622,6 +623,18 @@ pub(super) struct SourceRecord {
 }
 
 impl CaseTable {
+    pub(super) fn sync_open_acks(&mut self, case_id: &CaseId) {
+        let open = self
+            .cases
+            .get(case_id)
+            .is_some_and(|rec| rec.messages.iter().any(|m| m.ack_status == AckStatus::Open));
+        if open {
+            self.open_acks.insert(case_id.clone());
+        } else {
+            self.open_acks.remove(case_id);
+        }
+    }
+
     pub(super) fn role_available(&self, role: &RoleName) -> bool {
         self.role_availability.get(role).copied().unwrap_or(true)
     }
@@ -822,24 +835,21 @@ pub(super) fn verify_table_batch_complete(
             case_id: cid.as_str().to_owned(),
         });
     }
+    let final_pending = table.batch_touched.iter().filter(|id| {
+        (table.cases.get(*id))
+            .is_some_and(|rec| rec.snapshot.phase == CasePhase::FinalPendingEffects)
+    });
     if let Some(cid) = table
         .pending_aborts
         .keys()
         .chain(table.pending_child_ended.keys())
+        .chain(final_pending)
         .next()
     {
         return Err(ReplayError::IncompleteBatch {
             batch_id: batch_id.as_str().to_owned(),
             case_id: cid.as_str().to_owned(),
         });
-    }
-    for (id, rec) in &table.cases {
-        if rec.snapshot.phase == CasePhase::FinalPendingEffects {
-            return Err(ReplayError::IncompleteBatch {
-                batch_id: batch_id.as_str().to_owned(),
-                case_id: id.as_str().to_owned(),
-            });
-        }
     }
     let mut sel = Selector {
         validators,
