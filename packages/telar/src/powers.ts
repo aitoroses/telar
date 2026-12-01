@@ -160,6 +160,11 @@ const HOST_READ: Read = Object.freeze({
     }
     return decodeQueryRows(query, hostRead({ op: "query", sql: bound.sql, params: bound.params }));
   },
+  rules: (): unknown => {
+    const value = hostRead({ op: "rules" });
+    if (isRec(value)) return value;
+    throw new PowerError("POWER_ERROR", "host read bridge returned an unexpected value");
+  },
 });
 
 /** The host grants each call under `roster.grants[<namespace>]` of the piece it is calling. */

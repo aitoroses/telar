@@ -25,6 +25,8 @@ export interface Read {
     query: Query<Row, A>,
     args: QueryArgInput<A>,
   ) => readonly Row[];
+  /** The adopted live rules object from the trail (ADR 0009); not filtered by view. */
+  readonly rules: () => unknown;
 }
 
 /** A seat for `fakeRead`, with the cases it is eligible for. */
@@ -42,10 +44,13 @@ export function fakeRead(
     readonly seats?: readonly FakeReadSeat[];
     /** Raw rows per query name; `read.query` decodes them with the query's `row`. */
     readonly rows?: Readonly<Record<string, readonly unknown[]>>;
+    /** Adopted rules object returned by `read.rules()`. Defaults to `{}`. */
+    readonly rules?: unknown;
   } = {},
 ): Read {
   const cases = new Map((input.cases ?? []).map((c) => [c.id, c]));
   const seats = input.seats ?? [];
+  const rules = input.rules ?? Object.freeze({});
   const lineage = (id: string): readonly ShowCase[] => {
     const chain: ShowCase[] = [];
     let next = cases.get(id);
@@ -67,5 +72,6 @@ export function fakeRead(
         .map(({ eligibleFor: _eligibleFor, ...seat }) => seat),
     query: <Row, A extends QueryArgs>(query: Query<Row, A>, _args: QueryArgInput<A>) =>
       decodeQueryRows(query, input.rows?.[query.name] ?? []),
+    rules: () => rules,
   });
 }

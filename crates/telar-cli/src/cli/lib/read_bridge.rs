@@ -7,8 +7,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::sync::Mutex;
 use telar_core::case::{Refusal, SeatDoc, SeatFilter};
-use telar_core::protocol::{CaseId, RoleName, RosterSpec};
+use telar_core::protocol::{CaseId, RoleName, RosterSpec, data_map_to_value};
 use telar_core::seat::Principal;
+use telar_core::trail::{Fact, TrailStore};
 use telar_js::JsReadBridge;
 use telar_std::host::{GrantedBridge, PieceId};
 use telar_store::sqlite::SelectError;
@@ -34,6 +35,7 @@ enum ReadRequest {
         #[serde(default)]
         params: Map<String, Value>,
     },
+    Rules,
 }
 
 pub(super) struct View {
@@ -46,6 +48,7 @@ pub(super) struct GrantedReadBridge {
     home: InstallationHome,
     grantee: Mutex<Option<String>>,
     view: Mutex<Option<View>>,
+    rules: Mutex<Option<Value>>,
     last_refusal: Mutex<Option<Refusal>>,
 }
 
@@ -68,6 +71,7 @@ impl GrantedReadBridge {
             home,
             grantee: Mutex::new(None),
             view: Mutex::new(None),
+            rules: Mutex::new(None),
             last_refusal: Mutex::new(None),
         }
     }
@@ -76,6 +80,41 @@ impl GrantedReadBridge {
         if let Ok(mut guard) = self.view.lock() {
             *guard = view;
         }
+    }
+
+    pub(super) fn set_rules(&self, rules: Option<Value>) {
+        if let Ok(mut guard) = self.rules.lock() {
+            *guard = rules;
+        }
+    }
+
+    pub(super) fn clear_call(&self) {
+        self.set_view(None);
+        self.set_rules(None);
+    }
+
+    fn answer_rules(&self) -> Result<Value, (&'static str, String)> {
+        if let Ok(guard) = self.rules.lock()
+            && let Some(cached) = guard.as_ref()
+        {
+            return Ok(cached.clone());
+        }
+        let loaded = rules_from_store(&self.home)?;
+        self.set_rules(Some(loaded.clone()));
+        Ok(loaded)
+    }
+
+    fn with_view(
+        &self,
+        f: impl FnOnce(&View) -> Result<Value, (&'static str, String)>,
+    ) -> Result<Value, (&'static str, String)> {
+        let Ok(guard) = self.view.lock() else {
+            return Err(("READ_ERROR", String::from("read view is unavailable")));
+        };
+        let Some(view) = guard.as_ref() else {
+            return Err(("READ_NO_VIEW", String::from("this call has no read view")));
+        };
+        f(view)
     }
 
     fn granted(&self) -> Result<(), String> {
@@ -118,17 +157,71 @@ impl JsReadBridge for GrantedReadBridge {
             Ok(r) => r,
             Err(e) => return refusal_reply("READ_ERROR", &format!("invalid read request: {e}")),
         };
-        let Ok(guard) = self.view.lock() else {
-            return refusal_reply("READ_ERROR", "read view is unavailable");
+        let result = match req {
+            ReadRequest::Rules => self.answer_rules(),
+            ReadRequest::Case { id } => self.with_view(|view| {
+                let scope = view.viewed.snapshot.scope();
+                Ok(case_id(&id)
+                    .and_then(|id| scope.case(&id))
+                    .map_or(Value::Null, |doc| case_doc_value(&doc)))
+            }),
+            ReadRequest::Lineage { id } => self.with_view(|view| {
+                let scope = view.viewed.snapshot.scope();
+                let chain = case_id(&id).map_or_default(|id| scope.lineage(&id));
+                Ok(Value::Array(chain.iter().map(case_doc_value).collect()))
+            }),
+            ReadRequest::Seats { role, eligible_for } => self.with_view(|view| {
+                let scope = view.viewed.snapshot.scope();
+                let filter = SeatFilter {
+                    role: role.and_then(|r| RoleName::new(&r).ok()),
+                    eligible_for: eligible_for.and_then(|c| case_id(&c)),
+                };
+                Ok(Value::Array(
+                    scope.seats(&filter).iter().map(read_seat_value).collect(),
+                ))
+            }),
+            ReadRequest::Query { sql, params } => {
+                self.with_view(|view| query_rows(&self.home, view, &sql, &params))
+            }
         };
-        let Some(view) = guard.as_ref() else {
-            return refusal_reply("READ_NO_VIEW", "this call has no read view");
-        };
-        match answer(&self.home, view, req) {
+        match result {
             Ok(value) => json!({ "ok": true, "value": value }).to_string(),
             Err((code, message)) => refusal_reply(code, &message),
         }
     }
+}
+
+fn rules_from_store(home: &InstallationHome) -> Result<Value, (&'static str, String)> {
+    let store = open_readonly_store(home)?;
+    let entries = store
+        .read_all()
+        .map_err(|err| ("READ_ERROR", err.to_string()))?;
+    let Some(last) = entries
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == "rules-adopted")
+    else {
+        return Ok(json!({}));
+    };
+    let checked = last
+        .check()
+        .map_err(|err| ("READ_ERROR", err.to_string()))?;
+    let Fact::RulesAdopted { rules: hash, .. } = checked.fact() else {
+        return Err(("READ_ERROR", String::from("expected rules-adopted fact")));
+    };
+    let artifacts = store
+        .read_rules_artifacts()
+        .map_err(|err| ("READ_ERROR", err.to_string()))?;
+    let Some(artifact) = artifacts
+        .into_iter()
+        .find(|a| a.rules_hash == hash.as_str())
+    else {
+        return Err(("READ_ERROR", format!("missing rules artifact {hash}")));
+    };
+    let spec = artifact
+        .check()
+        .map_err(|err| ("READ_ERROR", err.to_string()))?;
+    Ok(data_map_to_value(spec.data()))
 }
 
 fn query_rows(
@@ -145,31 +238,6 @@ fn query_rows(
         SelectError::Store(err) => ("QUERY_FAILED", err.to_string()),
     })?;
     Ok(Value::Array(rows.into_iter().map(Value::Object).collect()))
-}
-
-fn answer(
-    home: &InstallationHome,
-    view: &View,
-    req: ReadRequest,
-) -> Result<Value, (&'static str, String)> {
-    let scope = view.viewed.snapshot.scope();
-    Ok(match req {
-        ReadRequest::Case { id } => case_id(&id)
-            .and_then(|id| scope.case(&id))
-            .map_or(Value::Null, |doc| case_doc_value(&doc)),
-        ReadRequest::Lineage { id } => {
-            let chain = case_id(&id).map_or_default(|id| scope.lineage(&id));
-            Value::Array(chain.iter().map(case_doc_value).collect())
-        }
-        ReadRequest::Seats { role, eligible_for } => {
-            let filter = SeatFilter {
-                role: role.and_then(|r| RoleName::new(&r).ok()),
-                eligible_for: eligible_for.and_then(|c| case_id(&c)),
-            };
-            Value::Array(scope.seats(&filter).iter().map(read_seat_value).collect())
-        }
-        ReadRequest::Query { sql, params } => query_rows(home, view, &sql, &params)?,
-    })
 }
 
 fn case_id(raw: &str) -> Option<CaseId> {

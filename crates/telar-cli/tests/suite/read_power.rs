@@ -17,6 +17,10 @@ mod tests {
 
     impl World {
         fn new(tag: &str, grants: &str) -> Self {
+            Self::from_sources(tag, &INST.replace("GRANTS", grants), CONFIG)
+        }
+
+        fn from_sources(tag: &str, inst: &str, config: &str) -> Self {
             let root = scratch(tag).unwrap();
             let (dir, bin) = (root.join("team"), root.join("bin"));
             fs::create_dir_all(&dir).unwrap();
@@ -41,7 +45,8 @@ mod tests {
                 empty.display()
             );
             let agent = format!(
-                "#!/bin/sh\nset -eu\ncase \"$1\" in\n  wake) cat >/dev/null; printf '%s\\n' \"$2\" >> '{}'; printf '{{\"ref\":\"th-%s\",\"state\":\"working\"}}\\n' \"$3\" ;;\n  poll) printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n  commit) {commit}; printf '{{}}\\n' ;;\nesac\n",
+                "#!/bin/sh\nset -eu\ncase \"$1\" in\n  wake) cat >/dev/null; printf '%s\\n' \"$2\" >> '{}'; printf '{{\"ref\":\"th-%s\",\"state\":\"working\"}}\\n' \"$3\" ;;\n  poll) printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n  end) printf '%s\\n' \"$2\" >> '{}'; printf '{{}}\\n' ;;\n  commit) {commit}; printf '{{}}\\n' ;;\nesac\n",
+                w.log.display(),
                 w.log.display()
             );
             let exec = w.bin.join("fake-agent");
@@ -49,16 +54,12 @@ mod tests {
             let mut perms = fs::metadata(&exec).unwrap().permissions();
             perms.set_mode(0o755);
             fs::set_permissions(&exec, perms).unwrap();
-            fs::write(
-                w.dir.join("installation.ts"),
-                INST.replace("GRANTS", grants),
-            )
-            .unwrap();
+            fs::write(w.dir.join("installation.ts"), inst).unwrap();
             w.telar()
                 .args(["init", "./installation.ts"])
                 .assert()
                 .code(0);
-            fs::write(w.dir.join("telar.config.ts"), CONFIG).unwrap();
+            fs::write(w.dir.join("telar.config.ts"), config).unwrap();
             w
         }
 
@@ -66,6 +67,11 @@ mod tests {
             let mut cmd = self.telar();
             let out = cmd.env("TELAR_SEAT", format!("acme/{seat}")).arg("show");
             serde_json::from_slice(&out.assert().code(0).get_output().stdout).unwrap()
+        }
+
+        fn status(&self) -> Value {
+            let out = self.telar().arg("status").assert().code(0);
+            serde_json::from_slice(&out.get_output().stdout).unwrap()
         }
 
         fn telar(&self) -> Command {
@@ -162,5 +168,172 @@ mod tests {
             "{refusal}"
         );
         assert_eq!(w.reads(), Vec::<Value>::new());
+    }
+
+    const END_VIEW_INST: &str = concat!(
+        "import { answer, contract, defineClass, defineInstallation, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "const w = role(\"worker\", { view: \"blind\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [w] });\n",
+        "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, contract(\"empty\", {}))] })] });\n",
+        "const none: StandardSchema<Record<string, never>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: () => ({ value: {} }) } };\n",
+        "const reader = defineRunner({ id: \"acme/runner/reader/1\", options: none,\n",
+        "  wake({ seat }, p) {\n",
+        "    const own = seat.binding.kind === \"case\" ? seat.binding.case_id : \"\";\n",
+        "    p.process({ executable: \"fake-agent\", args: [\"commit\", seat.seat, own] });\n",
+        "    const out = p.process({ executable: \"fake-agent\", args: [\"wake\", JSON.stringify({ phase: \"wake\", seat: seat.seat }), seat.seat] });\n",
+        "    return JSON.parse(out.stdout);\n  },\n",
+        "  poll({ ref }, p) { return JSON.parse(p.process({ executable: \"fake-agent\", args: [\"poll\", ref] }).stdout); },\n",
+        "  end({ seat }, p) {\n",
+        "    const own = seat.binding.kind === \"case\" ? seat.binding.case_id : \"\";\n",
+        "    const found = p.read.case(own);\n",
+        "    p.process({ executable: \"fake-agent\", args: [\"end\", JSON.stringify({ phase: \"end\", seat: seat.seat, id: found?.id ?? null, title: found?.data[\"title\"] ?? null, casePhase: found?.phase ?? null })] });\n",
+        "  },\n});\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\", \"read\"], runners: [reader],\n",
+        "  spec: ({ name }) => installation({ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
+        "    roster: { seating: {}, caps: {}, grants: { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }], read: true } } } }) });\n",
+        "export const { declare, call } = acme;\n",
+    );
+
+    const ONE_CASE_CONFIG: &str = concat!(
+        "import { acme as installation } from \"./installation.ts\";\n",
+        "export default installation.config({ name: \"acme\", initialCases: [{ kind: \"open\", protocol: \"work\", data: { title: \"Alpha\" } }],\n",
+        "  seating: { runner: \"acme/runner/reader/1\", roles: { worker: { binding: \"case\" } } } } as never);\n",
+    );
+
+    #[test]
+    fn a_case_bound_seats_runner_end_reads_its_case_and_closes_the_seat() {
+        let w = World::from_sources("read-power-end-view", END_VIEW_INST, ONE_CASE_CONFIG);
+        w.telar().arg("check").assert().code(0);
+        let out = w.telar().args(["host", "--once"]).assert().code(0);
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+        assert!(stderr.is_empty(), "unexpected host stderr: {stderr}");
+        let end_entry = w
+            .reads()
+            .into_iter()
+            .find(|r| r["phase"] == "end" && r["seat"] == "s-000001")
+            .unwrap_or_else(|| panic!("missing end entry in {:?}", w.reads()));
+        assert_eq!(
+            end_entry,
+            serde_json::json!({"phase": "end", "seat": "s-000001", "id": "c-000001", "title": "Alpha", "casePhase": "closed"})
+        );
+        assert_eq!(w.seat_show("s-000001")["seat"]["phase"], "closed");
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    const RULES_INST: &str = concat!(
+        "import { answer, contract, defineClass, defineInstallation, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "const w = role(\"worker\", { view: \"blind\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [w] });\n",
+        "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, contract(\"empty\", {}))] })] });\n",
+        "const none: StandardSchema<Record<string, never>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: () => ({ value: {} }) } };\n",
+        "const reader = defineRunner({ id: \"acme/runner/reader/1\", options: none,\n",
+        "  wake({ seat }, p) {\n",
+        "    const own = seat.binding.kind === \"case\" ? seat.binding.case_id : \"\";\n",
+        "    p.process({ executable: \"fake-agent\", args: [\"commit\", seat.seat, own] });\n",
+        "    const out = p.process({ executable: \"fake-agent\", args: [\"wake\", JSON.stringify({ phase: \"wake\", seat: seat.seat, rules: p.read.rules() }), seat.seat] });\n",
+        "    return JSON.parse(out.stdout);\n  },\n",
+        "  poll({ ref }, p) { return JSON.parse(p.process({ executable: \"fake-agent\", args: [\"poll\", ref] }).stdout); },\n",
+        "  end({ seat }, p) {\n",
+        "    p.process({ executable: \"fake-agent\", args: [\"end\", JSON.stringify({ phase: \"end\", seat: seat.seat, rules: p.read.rules() })] });\n",
+        "  },\n});\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\", \"read\"], runners: [reader],\n",
+        "  spec: ({ name }) => installation({ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work],\n",
+        "    rules: { projects: { demo: { repos: [{ id: \"app\", defaultBranch: \"main\" }] } } },\n",
+        "    roster: { seating: {}, caps: {}, grants: { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }], read: true } } } }) });\n",
+        "export const { declare, call } = acme;\n",
+    );
+
+    #[test]
+    fn a_runner_reads_adopted_rules_in_wake_and_end_and_replay_agrees() {
+        let w = World::from_sources("read-power-rules", RULES_INST, ONE_CASE_CONFIG);
+        w.telar().arg("check").assert().code(0);
+        let out = w.telar().args(["host", "--once"]).assert().code(0);
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+        assert!(stderr.is_empty(), "unexpected host stderr: {stderr}");
+        let expected = serde_json::json!({"projects": {"demo": {"repos": [{"id": "app", "defaultBranch": "main"}]}}});
+        assert_eq!(
+            w.reads(),
+            vec![
+                serde_json::json!({"phase": "wake", "seat": "s-000001", "rules": expected}),
+                serde_json::json!({"phase": "end", "seat": "s-000001", "rules": expected}),
+            ]
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    const OBSERVER_RULES_INST: &str = concat!(
+        "import { check, contract, defineClass, defineInstallation, defineObserver, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "const w = role(\"worker\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [w] });\n",
+        "const none: StandardSchema<Record<string, never>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: () => ({ value: {} }) } };\n",
+        "const rulesObs = defineObserver({ id: \"acme/observe/rules-ok/1\", params: none,\n",
+        "  observe: (_input, powers) => {\n",
+        "    const rules = powers.read.rules() as { readonly branch?: string };\n",
+        "    return { ok: rules.branch === \"main\" };\n",
+        "  } });\n",
+        "const ready = check(\"acme.rules-ok\", { input: contract(\"empty\", {}), observe: { observer: rulesObs.id, params: {} } });\n",
+        "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [ready({})] })] });\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"read\"], observers: [rulesObs],\n",
+        "  spec: ({ name }) => installation({ name, governedBy: ops, roles: [w], classes: [ops], root: work, protocols: [work], checks: [ready],\n",
+        "    rules: { branch: \"main\" },\n",
+        "    roster: { seating: {}, bindings: { worker: { by: \"all\" } }, caps: {}, grants: { acme: { read: true } } } }) });\n",
+        "export const { declare, call } = acme;\n",
+    );
+
+    const OBSERVER_CONFIG: &str = concat!(
+        "import { acme as installation } from \"./installation.ts\";\n",
+        "export default installation.config({ name: \"acme\", initialCases: [{ kind: \"open\", protocol: \"work\", data: { title: \"Obs\" } }],\n",
+        "  seating: { roles: { worker: { manual: true } } } } as never);\n",
+    );
+
+    #[test]
+    fn an_observer_reads_adopted_rules_without_a_seat_view() {
+        let w = World::from_sources(
+            "read-power-observer-rules",
+            OBSERVER_RULES_INST,
+            OBSERVER_CONFIG,
+        );
+        w.telar().arg("check").assert().code(0);
+        let out = w.telar().args(["host", "--once"]).assert().code(0);
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+        assert!(stderr.is_empty(), "unexpected host stderr: {stderr}");
+        assert_eq!(w.status()["awaitedChecks"], serde_json::json!([]));
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn read_rules_returns_adopted_rules_from_the_trail_not_unadopted_config() {
+        let inst_v1 = OBSERVER_RULES_INST
+            .replace("import { check,", "import { answer, check,")
+            .replace("branch: \"main\"", "branch: \"v1\"")
+            .replace(
+                "protocols: [work]",
+                "protocols: [work, protocol(\"gov\", { data: fields({}), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"close\", { from: \"open\", to: \"done\", needs: [answer(w, contract(\"empty\", {}))] })] })]",
+            );
+        let cfg = OBSERVER_CONFIG.replace(
+            "{ kind: \"open\", protocol: \"work\", data: { title: \"Obs\" } }",
+            "{ kind: \"open\", protocol: \"work\", data: { title: \"Obs\" } }, { kind: \"open\", protocol: \"gov\", data: {} }",
+        );
+        let w = World::from_sources("read-power-adopted-only", &inst_v1, &cfg);
+        w.telar().arg("check").assert().code(0);
+        w.telar().args(["host", "--once"]).assert().code(0);
+        assert_eq!(w.seat_show("s-000001")["cases"][0]["state"], "open");
+
+        let inst_v2 = inst_v1.replace("branch: \"v1\"", "branch: \"main\"");
+        fs::write(w.dir.join("installation.ts"), inst_v2).unwrap();
+        w.telar().arg("update").assert().code(0);
+        w.telar().args(["host", "--once"]).assert().code(0);
+        assert_eq!(w.seat_show("s-000001")["cases"][0]["state"], "open");
+
+        w.telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .arg("adopt")
+            .assert()
+            .code(0);
+        w.telar().args(["host", "--once"]).assert().code(0);
+        let after = w.seat_show("s-000001");
+        assert_eq!(after["cases"][0]["state"], "done", "{after}");
+        assert_eq!(after["cases"][0]["phase"], "closed", "{after}");
+        w.telar().arg("replay").assert().code(0);
     }
 }

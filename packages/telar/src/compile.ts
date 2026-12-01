@@ -115,6 +115,7 @@ export interface InstallationInput<
   readonly messages?: readonly AnyMessageKind[] | undefined;
   readonly roster: NoInfer<RosterInput<R["name"], BindingFieldOf<P>, P["name"]>>;
   readonly hooks?: HooksDecl | undefined;
+  readonly rules?: JsonObject | undefined;
 }
 
 export interface Installation {
@@ -131,6 +132,7 @@ export interface Installation {
   readonly messages: readonly AnyMessageKind[];
   readonly roster: RosterInput;
   readonly hooks?: HooksDecl;
+  readonly rules?: JsonObject;
 }
 
 export function installation<R extends AnyRole, P extends AnyProtocol>(
@@ -150,6 +152,7 @@ export function installation<R extends AnyRole, P extends AnyProtocol>(
     messages: Object.freeze([...(def.messages ?? [])]),
     roster: def.roster,
     ...(def.hooks !== undefined ? { hooks: def.hooks } : {}),
+    ...(def.rules !== undefined ? { rules: def.rules } : {}),
   });
 }
 
@@ -1504,6 +1507,7 @@ export function compile(inst: Installation): TelarSpecV1 {
   if (inst.hooks?.send !== undefined) {
     hooks = { send: checkNsId(inst.hooks.send, "hooks.send") };
   }
+  const rules = lowerRules(inst.rules);
 
   return {
     format: "telar.spec/1",
@@ -1520,5 +1524,23 @@ export function compile(inst: Installation): TelarSpecV1 {
     protocols,
     roster,
     ...(hooks !== undefined ? { hooks } : {}),
+    ...(rules !== undefined ? { rules } : {}),
   };
+}
+
+function lowerRules(raw: JsonObject | undefined): JsonObject | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    fail("rules", "rules must be a JSON object");
+  }
+  const out: Record<string, JsonValue> = {};
+  try {
+    for (const [key, value] of Object.entries(raw)) {
+      if (value === undefined) continue;
+      out[key] = assertJsonValue(value, `rules.${key}`);
+    }
+  } catch (err) {
+    fail("rules", err instanceof Error ? err.message : String(err));
+  }
+  return out;
 }

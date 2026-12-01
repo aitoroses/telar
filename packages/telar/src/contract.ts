@@ -257,7 +257,13 @@ const UNGRANTED_POWERS: WorldPowers = {
   network: (req) => {
     throw new PowerError("GRANT_REFUSED", `network ${req.url} is not granted`);
   },
-  read: { case: refuseRead, lineage: refuseRead, seats: refuseRead, query: refuseRead },
+  read: {
+    case: refuseRead,
+    lineage: refuseRead,
+    seats: refuseRead,
+    query: refuseRead,
+    rules: refuseRead,
+  },
 };
 
 const isRec = (v: unknown): v is Readonly<Record<string, unknown>> =>

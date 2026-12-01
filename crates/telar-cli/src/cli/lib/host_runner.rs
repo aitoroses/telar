@@ -237,7 +237,7 @@ pub(super) fn end_ended_seats(
                 runner_ref: ref_id,
                 options: &config.seating.effective_options(role),
             };
-            if let Err(e) = registry.end(runner_id, &req) {
+            if let Err(e) = registry.end(&trail.engine, runner_id, &req) {
                 report_seat_failure(err, sid.as_str(), &e)?;
                 continue;
             }
@@ -295,10 +295,11 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
         return wake_initial_seat(ctx, &mut state);
     };
     let (runner_id, options) = (ctx.runner_id, ctx.options);
-    ctx.registry.read_as(&ctx.trail.engine, &seat.id)?;
     let polled = ctx
         .registry
         .poll(
+            &ctx.trail.engine,
+            &seat.id,
             runner_id,
             &PollRequest {
                 runner_ref: &ref_id,
@@ -308,14 +309,13 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
         .map_err(SeatPassError::Runner)?;
     record_on_trail(ctx, &polled)?;
     if state.apply_poll(&polled) {
-        ctx.registry.read_as(&ctx.trail.engine, &seat.id)?;
         let req = EndRequest {
             seat: seat_context(ctx),
             runner_ref: &ref_id,
             options,
         };
         ctx.registry
-            .end(runner_id, &req)
+            .end(&ctx.trail.engine, runner_id, &req)
             .map_err(SeatPassError::Runner)?;
         hold_ref_on_trail(ctx, None)?;
         state.mark_ended();
@@ -363,10 +363,9 @@ fn apply_pass_outcome(
                 runner_ref: Some(ref_id),
                 options: ctx.options,
             };
-            ctx.registry.read_as(&ctx.trail.engine, &ctx.seat.id)?;
             let report = ctx
                 .registry
-                .wake(ctx.runner_id, &req)
+                .wake(&ctx.trail.engine, ctx.runner_id, &req)
                 .map_err(SeatPassError::Runner)?;
             record_on_trail(ctx, &report)?;
             record.thread.clone_from(&report.runner_ref);
@@ -404,10 +403,9 @@ fn wake_initial_seat(
         runner_ref: None,
         options: ctx.options,
     };
-    ctx.registry.read_as(&ctx.trail.engine, &ctx.seat.id)?;
     let report = ctx
         .registry
-        .wake(ctx.runner_id, &req)
+        .wake(&ctx.trail.engine, ctx.runner_id, &req)
         .map_err(SeatPassError::Runner)?;
     record_on_trail(ctx, &report)?;
     let ref_id = report.runner_ref.clone();

@@ -401,4 +401,5 @@ export interface TelarSpecV1 {
   readonly protocols: Rec<ProtocolDecl>;
   readonly roster: RosterDecl;
   readonly hooks?: HooksDecl;
+  readonly rules?: JsonObject;
 }
