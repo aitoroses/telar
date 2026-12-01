@@ -89,6 +89,8 @@ pub struct ToldRecord {
     pub phase: NudgePhase,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub debt_digests: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standing_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +130,7 @@ pub fn initial_told_record(
         told_turn,
         phase: NudgePhase::WokenOnce,
         debt_digests: work.debt_digests()?,
+        standing_only: work.standing_only,
     })
 }
 
@@ -157,7 +160,7 @@ pub fn decide_pass(
             debt_digests,
         ));
     }
-    if prev.is_some_and(|prior| is_known_standing_subset(prior, work, &debt_digests)) {
+    if prev.is_some_and(|prior| is_known_standing_shrink(prior, work, &debt_digests)) {
         let record = make_record(work, thread, digest, NudgePhase::WokenOnce, debt_digests);
         return Ok(PassOutcome::RecordOnly { record });
     }
@@ -175,12 +178,13 @@ pub fn decide_pass(
     })
 }
 
-fn is_known_standing_subset(prior: &ToldRecord, work: &SeatWork, current_debts: &[String]) -> bool {
-    work.standing_only
+fn is_known_standing_shrink(prior: &ToldRecord, work: &SeatWork, current_debts: &[String]) -> bool {
+    prior.standing_only
+        && work.standing_only
         && work.unread.is_empty()
         && matches!(prior.phase, NudgePhase::WokenOnce | NudgePhase::Rewoken)
-        && !prior.debt_digests.is_empty()
         && !current_debts.is_empty()
+        && current_debts.len() < prior.debt_digests.len()
         && current_debts
             .iter()
             .all(|d| prior.debt_digests.binary_search(d).is_ok())
@@ -254,6 +258,7 @@ fn make_record(
         told_turn: thread.turn_marker.clone(),
         phase,
         debt_digests,
+        standing_only: work.standing_only,
     }
 }
 
@@ -644,10 +649,67 @@ mod tests {
     }
 
     #[test]
+    fn blocking_woken_or_rewoken_to_standing_emits_work() {
+        let blocking = work_with_debt("note");
+        let PassOutcome::Tell {
+            record: woken_once, ..
+        } = decide_pass(None, &blocking, &idle("0")).unwrap()
+        else {
+            panic!("expected initial blocking wake");
+        };
+        let PassOutcome::Tell {
+            kind: TellKind::Rewake,
+            record: rewoken,
+            ..
+        } = decide_pass(Some(&woken_once), &blocking, &idle("1")).unwrap()
+        else {
+            panic!("expected blocking rewake");
+        };
+
+        let standing = standing_work("note");
+        assert_eq!(standing.debts, blocking.debts);
+
+        for (label, prior) in [("WokenOnce", &woken_once), ("Rewoken", &rewoken)] {
+            let outcome = decide_pass(Some(prior), &standing, &idle("2")).unwrap();
+            let PassOutcome::Tell {
+                kind: TellKind::Work,
+                record,
+                ..
+            } = outcome
+            else {
+                panic!("expected TellKind::Work from blocking {label}, got {outcome:?}");
+            };
+            assert!(record.standing_only);
+            assert_eq!(record.phase, NudgePhase::WokenOnce);
+            assert_eq!(record.digest, standing.digest().unwrap());
+        }
+
+        let blocking_two = SeatWork {
+            standing_only: false,
+            ..standing_cases(&["c-1", "c-2"])
+        };
+        let PassOutcome::Tell {
+            record: woken_two, ..
+        } = decide_pass(None, &blocking_two, &idle("0")).unwrap()
+        else {
+            panic!("expected initial two-debt blocking wake");
+        };
+        let shrunk_standing = standing_cases(&["c-1"]);
+        assert!(matches!(
+            decide_pass(Some(&woken_two), &shrunk_standing, &idle("1")).unwrap(),
+            PassOutcome::Tell {
+                kind: TellKind::Work,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn legacy_told_record_without_debt_digests_deserializes_and_wakes_safely() {
         let raw = r#"{"seat":"s-000001","thread":"thread-1","digest":"legacy-digest","toldTurn":"turn:0","phase":"woken-once"}"#;
         let legacy: ToldRecord = serde_json::from_str(raw).unwrap();
         assert_eq!(legacy.debt_digests, Vec::<String>::new());
+        assert!(!legacy.standing_only);
         let one = standing_cases(&["c-1"]);
         let outcome = decide_pass(Some(&legacy), &one, &idle("1")).unwrap();
         assert!(matches!(
