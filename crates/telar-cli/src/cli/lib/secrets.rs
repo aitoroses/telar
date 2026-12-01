@@ -227,25 +227,48 @@ mod tests {
 
     #[test]
     fn github_token_goes_only_to_github_pieces_on_https_api_github_com() {
-        let checks = PieceId::parse("telar.std/observe/github-checks/1").unwrap();
         let gets = |piece: &PieceId, scheme, authority| gets_github_token(piece, scheme, authority);
-        assert!(gets(&checks, NetworkScheme::Https, "api.github.com"));
-        assert!(gets(&checks, NetworkScheme::Https, "API.GITHUB.COM"));
-        assert!(!gets(&checks, NetworkScheme::Http, "api.github.com"));
-        assert!(!gets(
-            &checks,
-            NetworkScheme::Https,
-            "api.github.com.evil.test"
-        ));
-        assert!(!gets(&checks, NetworkScheme::Https, "github.com"));
-        assert!(!gets(&checks, NetworkScheme::Http, "127.0.0.1:8080"));
+        for allowed in [
+            "telar.std/observe/github-checks/1",
+            "telar.std/observe/github-pull/1",
+        ] {
+            let piece = PieceId::parse(allowed).unwrap();
+            assert!(
+                gets(&piece, NetworkScheme::Https, "api.github.com"),
+                "{allowed}"
+            );
+            assert!(
+                gets(&piece, NetworkScheme::Https, "API.GITHUB.COM"),
+                "{allowed}"
+            );
+            assert!(
+                !gets(&piece, NetworkScheme::Http, "api.github.com"),
+                "{allowed}"
+            );
+            assert!(
+                !gets(&piece, NetworkScheme::Https, "api.github.com.evil.test"),
+                "{allowed}"
+            );
+            assert!(
+                !gets(&piece, NetworkScheme::Https, "github.com"),
+                "{allowed}"
+            );
+            assert!(
+                !gets(&piece, NetworkScheme::Http, "127.0.0.1:8080"),
+                "{allowed}"
+            );
+        }
         for other in [
             "telar.std/action/process/1",
             "telar.std/observe/http-status/1",
             "acme/observe/github-checks/1",
+            "acme/observe/github-pull/1",
         ] {
             let piece = PieceId::parse(other).unwrap();
-            assert!(!gets(&piece, NetworkScheme::Https, "api.github.com"));
+            assert!(
+                !gets(&piece, NetworkScheme::Https, "api.github.com"),
+                "{other}"
+            );
         }
     }
 

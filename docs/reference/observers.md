@@ -73,7 +73,7 @@ checkObserver(flag, {
 | `pure` | the same input and powers give the same answer. |
 | `grant` | when cases supply powers, running with ungranted powers throws `GRANT_REFUSED`. |
 
-All three standard observers (`commandObserver`, `httpStatusObserver`, `githubChecksObserver`) are TypeScript `defineObserver` pieces in `telar/std` and pass `checkObserver` (with `http-status/1` and `github-checks/1` proven against [`docs/design/observers/std-http.json`](../design/observers/std-http.json)).
+All four standard observers (`commandObserver`, `httpStatusObserver`, `githubChecksObserver`, `githubPullObserver`) are TypeScript `defineObserver` pieces in `telar/std` and pass `checkObserver` (with `http-status/1` and `github-checks/1` proven against [`docs/design/observers/std-http.json`](../design/observers/std-http.json)).
 
 ## Standard observers
 
@@ -94,6 +94,25 @@ Exported as `githubChecksObserver` from `telar/std` ([packages/telar/src/std/obs
 - **Evidence (when `ok` is boolean):**
   - `refs`: `{ kind: "check-run", id, url? }` for each matched required run (using the run's numeric/string `id` or check name, and `html_url` / `details_url` / `target_url`).
   - `durationMs`: span in milliseconds from the earliest `started_at` to the latest `completed_at` across matched required runs (omitted when timestamps are absent).
+
+### `telar.std/observe/github-pull/1`
+
+Exported as `githubPullObserver` from `telar/std` ([packages/telar/src/std/observe-github-pull.ts](../../packages/telar/src/std/observe-github-pull.ts)). An installation lists it in `defineInstallation({ observers: [githubPullObserver], capabilities: ["network"] })`. Reads pull requests associated with a commit SHA (`/repos/{owner}/{name}/commits/{head}/pulls`) to observe whether a pull request with that head merged.
+
+- **Params:**
+  - Direct: `{ owner, name, head?, apiScheme?, apiAuthority? }`
+  - Table lookup: `{ repo: { "$check": "repo" }, head: { "$check": "head" }, byRepo: { "<repo>": { owner, name, apiScheme?, apiAuthority? } } }`
+  - Defaults: `apiScheme = "https"`, `apiAuthority = "api.github.com"`.
+- **Grants:** `capabilities: ["network"]` and `network` GET to `{apiScheme}://{apiAuthority}/repos/...` on `roster.grants["telar.std"]`.
+- **Credentials:** Resolved in Rust for `https://api.github.com` only, through the same `GITHUB_PIECES` rule as `github-checks/1` (`GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token --hostname github.com`, otherwise anonymous). No `secretRef` or `secrets` grant entry is needed; a 401 or 404 with no credential refuses with `GITHUB_AUTH_MISSING`.
+- **Result:**
+  - `ok: true` when any pull request with `head.sha == head` has `merged_at` set. With several pull requests on one head, a merged one wins.
+  - `ok: null` when an open pull request matches `head` and none merged, or when GitHub returns an empty list (`[]`) or no pull request with that head.
+  - `ok: false` when every pull request matching `head` is closed without a merge.
+  - HTTP `422` refuses with `GITHUB_UNKNOWN_COMMIT`.
+- **Evidence (when `ok` is boolean):**
+  - When `ok: true`: `at` is `merged_at` formatted as canonical UTC (`YYYY-MM-DDTHH:MM:SS.sssZ`), and `refs` holds `{ kind: "pull-request", id: String(number), url: html_url }` and `{ kind: "commit", id: merge_commit_sha }`.
+  - When `ok: false`: `refs` holds `{ kind: "pull-request", id: String(number), url: html_url }` for each closed unmerged pull request.
 
 ### `telar.std/observe/http-status/1`
 
@@ -137,6 +156,7 @@ Written in TypeScript on `defineObserver`, as `commandObserver` in `telar/std` (
 | `SECRET_NOT_FOUND` | Environment variable named by `env:NAME` is unset or empty. |
 | `SECRET_ERROR` | Environment variable named by `env:NAME` contains invalid control characters. |
 | `GITHUB_AUTH_MISSING` | GitHub API returned 401 or 404 with no credential (`gh auth login`, or set `GH_TOKEN`). |
+| `GITHUB_UNKNOWN_COMMIT` | GitHub API returned 422 because `head` is not in `owner/name`. |
 | `INVALID_OBSERVER_PARAMS` | `observe.params` is missing a required field or lookup key. |
 | `INVALID_OBSERVER_RESPONSE` | Endpoint or command returned invalid JSON or malformed `evidence`. |
 | `OBSERVER_COMMAND_FAILED` | Command observer exited non-zero. |

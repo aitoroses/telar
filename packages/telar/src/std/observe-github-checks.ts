@@ -1,40 +1,35 @@
 import { parseIsoUtc } from "../iso.js";
 import {
   defineObserver,
-  ObserverError,
   type Evidence,
   type EvidenceRef,
   type Observed,
   type Observer,
 } from "../observer.js";
-import type { WorldPowers } from "../powers.js";
-import type { StandardSchema, StandardSchemaIssue } from "../standard-schema.js";
+import type { StandardSchema } from "../standard-schema.js";
+import {
+  getGithubJsonObject,
+  isRec,
+  jsonId,
+  nonEmpty,
+  parseGithubRepoEntry,
+  parseGithubRepoParams,
+  resolveGithubCommitTarget,
+  type GithubRepoEntry,
+  type GithubRepoParams,
+  type Parsed,
+} from "./github-api.js";
 
 /** One GitHub repo check-runs configuration. */
-export interface GithubChecksEntry {
-  readonly owner: string;
-  readonly name: string;
+export interface GithubChecksEntry extends GithubRepoEntry {
   readonly required: readonly string[];
-  readonly head?: string;
-  readonly apiScheme?: "http" | "https";
-  readonly apiAuthority?: string;
 }
 
 /** Direct GitHub repo config or a table keyed by the check's `repo`. */
-export type GithubChecksParams =
-  | GithubChecksEntry
-  | {
-      readonly byRepo: Readonly<Record<string, GithubChecksEntry>>;
-      readonly repo?: string;
-      readonly head?: string;
-      readonly apiScheme?: "http" | "https";
-      readonly apiAuthority?: string;
-    };
+export type GithubChecksParams = GithubRepoParams<GithubChecksEntry>;
 
 export const GITHUB_CHECKS_OBSERVER_ID = "telar.std/observe/github-checks/1";
 
-type Issues = readonly StandardSchemaIssue[];
-type Parsed<T> = { readonly value: T } | { readonly issues: Issues };
 type CheckState = "green" | "pending" | "failed";
 
 interface RunDetail {
@@ -45,49 +40,12 @@ interface RunDetail {
   readonly completedAtMs?: number;
 }
 
-const SLUG_RE = /^[^\s/?#]+$/;
-const HEX_SHA_RE = /^[0-9a-fA-F]+$/;
-
-const isRec = (value: unknown): value is Readonly<Record<string, unknown>> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-const nonEmpty = (value: unknown): string | undefined =>
-  typeof value === "string" && value.length > 0 ? value : undefined;
-
-function optStr(
-  raw: Readonly<Record<string, unknown>>,
-  key: string,
-  path: readonly string[],
-): Parsed<{ readonly [k: string]: string }> {
-  const value = raw[key];
-  if (value === undefined) return { value: {} };
-  return typeof value === "string"
-    ? { value: { [key]: value } }
-    : { issues: [{ path: [...path, key], message: `${key} must be a string` }] };
-}
-
-function optScheme(
-  raw: Readonly<Record<string, unknown>>,
-  path: readonly string[],
-): Parsed<{ readonly apiScheme?: "http" | "https" }> {
-  const value = raw["apiScheme"];
-  if (value === undefined) return { value: {} };
-  if (value === "http" || value === "https") return { value: { apiScheme: value } };
-  return {
-    issues: [{ path: [...path, "apiScheme"], message: 'apiScheme must be "http" or "https"' }],
-  };
-}
-
 function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubChecksEntry> {
   if (!isRec(raw))
     return { issues: [{ path, message: "a github-checks entry must be an object" }] };
-  const { owner, name, required } = raw;
-  if (typeof owner !== "string" || !SLUG_RE.test(owner)) {
-    return { issues: [{ path: [...path, "owner"], message: "owner must be a non-empty slug" }] };
-  }
-  if (typeof name !== "string" || !SLUG_RE.test(name)) {
-    return { issues: [{ path: [...path, "name"], message: "name must be a non-empty slug" }] };
-  }
+  const base = parseGithubRepoEntry(raw, path, "github-checks");
+  if ("issues" in base) return base;
+  const { required } = raw;
   const reqList = Array.isArray(required)
     ? required.filter((item): item is string => typeof item === "string" && item.length > 0)
     : [];
@@ -98,105 +56,16 @@ function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubChecksE
       ],
     };
   }
-  const head = optStr(raw, "head", path);
-  const scheme = optScheme(raw, path);
-  const authority = optStr(raw, "apiAuthority", path);
-  if ("issues" in head) return head;
-  if ("issues" in scheme) return scheme;
-  if ("issues" in authority) return authority;
-  return {
-    value: {
-      owner,
-      name,
-      required: reqList,
-      ...head.value,
-      ...scheme.value,
-      ...authority.value,
-    },
-  };
-}
-
-function parseParams(raw: unknown): Parsed<GithubChecksParams> {
-  if (!isRec(raw)) return { issues: [{ path: [], message: "params must be an object" }] };
-  const head = optStr(raw, "head", []);
-  const scheme = optScheme(raw, []);
-  const authority = optStr(raw, "apiAuthority", []);
-  if ("issues" in head) return head;
-  if ("issues" in scheme) return scheme;
-  if ("issues" in authority) return authority;
-  if ("byRepo" in raw) {
-    const rawTable = raw["byRepo"];
-    if (!isRec(rawTable)) {
-      return {
-        issues: [
-          { path: ["byRepo"], message: "byRepo must be an object of github-checks entries" },
-        ],
-      };
-    }
-    const table: Record<string, GithubChecksEntry> = {};
-    for (const [key, entry] of Object.entries(rawTable)) {
-      const parsed = parseEntry(entry, ["byRepo", key]);
-      if ("issues" in parsed) return parsed;
-      table[key] = parsed.value;
-    }
-    const repo = optStr(raw, "repo", []);
-    if ("issues" in repo) return repo;
-    return {
-      value: {
-        byRepo: table,
-        ...repo.value,
-        ...head.value,
-        ...scheme.value,
-        ...authority.value,
-      },
-    };
-  }
-  return parseEntry(raw, []);
+  return { value: { ...base.value, required: reqList } };
 }
 
 const params: StandardSchema<GithubChecksParams> = {
-  "~standard": { version: 1, vendor: "telar.std", validate: parseParams },
+  "~standard": {
+    version: 1,
+    vendor: "telar.std",
+    validate: (raw) => parseGithubRepoParams(raw, "github-checks", parseEntry),
+  },
 };
-
-function selectEntry(
-  p: GithubChecksParams,
-  args: Readonly<Record<string, unknown>>,
-): GithubChecksEntry {
-  if (!("byRepo" in p)) return p;
-  const repo = p.repo ?? args["repo"];
-  if (typeof repo !== "string") {
-    throw new ObserverError("INVALID_OBSERVER_PARAMS", 'missing string "repo" for byRepo lookup');
-  }
-  const entry = p.byRepo[repo];
-  if (entry === undefined) {
-    throw new ObserverError("INVALID_OBSERVER_PARAMS", `no observer entry in byRepo for "${repo}"`);
-  }
-  return entry;
-}
-
-function getGithubJson(powers: WorldPowers, url: string): Readonly<Record<string, unknown>> {
-  const resp = powers.network({
-    url,
-    method: "GET",
-    headers: { Accept: "application/vnd.github+json", "User-Agent": "telar-std" },
-  });
-  if (resp.status < 200 || resp.status >= 300) {
-    throw new ObserverError(
-      "GITHUB_API_ERROR",
-      `GitHub API error (status ${String(resp.status)}): ${resp.body}`,
-    );
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(resp.body);
-  } catch (err) {
-    throw new ObserverError("INVALID_OBSERVER_RESPONSE", `invalid GitHub JSON: ${String(err)}`);
-  }
-  if (!isRec(parsed)) {
-    throw new ObserverError("INVALID_OBSERVER_RESPONSE", "GitHub response must be a JSON object");
-  }
-  return parsed;
-}
 
 function mergeState(states: Map<string, CheckState>, name: string, next: CheckState): void {
   const prev = states.get(name);
@@ -207,11 +76,6 @@ function mergeState(states: Map<string, CheckState>, name: string, next: CheckSt
         ? "pending"
         : "green";
   states.set(name, combined);
-}
-
-function jsonId(value: unknown): string | undefined {
-  if (typeof value === "number" && Number.isFinite(value)) return String(value);
-  return nonEmpty(value);
 }
 
 function parseIsoMs(value: unknown): number | undefined {
@@ -327,24 +191,11 @@ export const githubChecksObserver: Observer<typeof GITHUB_CHECKS_OBSERVER_ID, Gi
     id: GITHUB_CHECKS_OBSERVER_ID,
     params,
     observe: ({ args, params: p }, powers): Observed => {
-      const entry = selectEntry(p, args);
-      const head = nonEmpty(entry.head) ?? nonEmpty(p.head) ?? nonEmpty(args["head"]);
-      if (head === undefined || !HEX_SHA_RE.test(head)) {
-        throw new ObserverError(
-          "INVALID_OBSERVER_PARAMS",
-          head === undefined
-            ? 'missing non-empty string field "head"'
-            : `invalid commit sha "${head}"`,
-        );
-      }
-      const scheme = entry.apiScheme ?? p.apiScheme ?? "https";
-      const authority =
-        nonEmpty(entry.apiAuthority) ?? nonEmpty(p.apiAuthority) ?? "api.github.com";
-      const base = `${scheme}://${authority}/repos/${entry.owner}/${entry.name}/commits/${head}`;
+      const { entry, base } = resolveGithubCommitTarget(p, args);
       const states = new Map<string, CheckState>();
       const runs: RunDetail[] = [];
-      collectCheckRuns(getGithubJson(powers, `${base}/check-runs`), states, runs);
-      collectStatuses(getGithubJson(powers, `${base}/status`), states, runs);
+      collectCheckRuns(getGithubJsonObject(powers, `${base}/check-runs`), states, runs);
+      collectStatuses(getGithubJsonObject(powers, `${base}/status`), states, runs);
 
       let allGreen = true;
       for (const reqName of entry.required) {

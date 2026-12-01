@@ -82,6 +82,12 @@ export {
   type GithubChecksParams,
 } from "./std/observe-github-checks.js";
 export {
+  GITHUB_PULL_OBSERVER_ID,
+  githubPullObserver,
+  type GithubPullEntry,
+  type GithubPullParams,
+} from "./std/observe-github-pull.js";
+export {
   HTTP_STATUS_OBSERVER_ID,
   httpStatusObserver,
   type HttpStatusEntry,
