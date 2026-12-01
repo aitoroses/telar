@@ -4,16 +4,28 @@ cd "$(dirname "$0")/.."
 
 all=0
 plan_only=0
-for arg in "$@"; do
-  case "$arg" in
+part=""
+usage() {
+  echo "usage: just test [--all] [--plan] [--part formal|rest:K/N|ts]" >&2
+  exit 2
+}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --all) all=1 ;;
     --plan) plan_only=1 ;;
-    *)
-      echo "usage: just test [--all] [--plan]" >&2
-      exit 2
+    --part)
+      [ "$#" -ge 2 ] || usage
+      part="$2"
+      shift
       ;;
+    *) usage ;;
   esac
+  shift
 done
+case "$part" in
+  "" | formal | ts | rest:[1-9]*/[1-9]*) ;;
+  *) usage ;;
+esac
 
 metadata="$(cargo metadata --locked --format-version 1 --no-deps)"
 
@@ -55,41 +67,70 @@ if [ "$all" -eq 1 ]; then
 else
   selected="$(plan)"
 fi
-if [ "$plan_only" -eq 1 ]; then
-  echo "$selected"
-  exit 0
-fi
 
+in_plan() { [ -z "$packages" ] || [[ " $packages " == *" $1 "* ]]; }
 case "$selected" in
   none)
+    [ "$plan_only" -eq 0 ] || { echo none; exit 0; }
     echo "test: nothing changed against ${TELAR_MAIN:-origin/main}; just test --all runs everything"
     exit 0
     ;;
   all) packages="" ;;
   affected\ *) packages="${selected#affected }" ;;
 esac
+skip=""
+if [ "$part" = formal ] && ! in_plan telar-core; then
+  skip="skip: telar-core is not in the plan"
+fi
+if [ "$plan_only" -eq 1 ]; then
+  echo "${skip:-$selected}"
+  exit 0
+fi
 echo "test: ${selected}"
 
-filter=()
-if [ -n "$packages" ]; then
-  expr=""
-  for pkg in $packages; do
-    expr="${expr:+$expr | }package($pkg)"
-  done
-  filter=(-E "$expr")
-fi
+formal="binary_id(telar-core::formal)"
+selection=""
+for pkg in $packages; do
+  selection="${selection:+$selection | }package($pkg)"
+done
+nextest=(cargo nextest run --workspace --locked --no-tests=pass)
 
-lock=()
-if [ -z "$packages" ] || [[ " $packages " == *" telar-core "* ]]; then
-  lock=(scripts/explore-lock.sh)
-fi
-${lock[@]+"${lock[@]}"} cargo nextest run --workspace --locked ${filter[@]+"${filter[@]}"}
-cargo test --doc --workspace --locked
+run_formal() {
+  if ! in_plan telar-core; then
+    echo "test: formal skipped: telar-core is not in the plan"
+    return
+  fi
+  scripts/explore-lock.sh "${nextest[@]}" -E "$formal"
+}
 
-if [ -z "$packages" ] || [[ " $packages " == *" telar-cli "* ]]; then
+run_rest() {
+  local expr="not $formal" partition=()
+  [ -z "$selection" ] || expr="($selection) & $expr"
+  [ -z "${1:-}" ] || partition=(--partition "hash:$1")
+  "${nextest[@]}" -E "$expr" ${partition[@]+"${partition[@]}"}
+}
+
+run_ts() {
+  cargo test --doc --workspace --locked
+  if ! in_plan telar-cli; then
+    echo "test: ts skipped: telar-cli is not in the plan"
+    return
+  fi
+  "${nextest[@]}" --no-run
   pnpm --dir packages/telar test
   TELAR="$(jq -r .target_directory <<<"$metadata")/debug/telar"
   export TELAR
   examples/score/check.sh
   scripts/outside.sh
-fi
+}
+
+case "$part" in
+  "")
+    run_formal
+    run_rest
+    run_ts
+    ;;
+  formal) run_formal ;;
+  rest:*) run_rest "${part#rest:}" ;;
+  ts) run_ts ;;
+esac

@@ -28,7 +28,7 @@ lint:
     pnpm --dir packages/telar lint
 
 # Explore uses TELAR_EXPLORE_WORKERS (default min(4, cores)) and one of TELAR_EXPLORE_SLOTS (default 2) locks ${TMPDIR:-/tmp}/telar-explore.lock.N.
-# Runs the crates changed against origin/main and their dependents; a change outside crates/ runs everything, and so does --all.
+# Runs the crates changed against origin/main and their dependents; a change outside crates/ runs everything, and so does --all. --part formal, rest:K/N or ts runs one CI job's share.
 test *args:
     #!/usr/bin/env bash
     set -euo pipefail
