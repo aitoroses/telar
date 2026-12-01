@@ -1071,6 +1071,21 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
     if (finalSet.has(f)) fail(`${ppath}.final`, `duplicate final state ${JSON.stringify(f)}`);
     finalSet.add(f);
   }
+  const standingSet = new Set<string>();
+  const standing: string[] = [];
+  for (const st of p.standing ?? []) {
+    if (!stateSet.has(st)) {
+      fail(`${ppath}.standing`, `standing state ${JSON.stringify(st)} not in states`);
+    }
+    if (standingSet.has(st)) {
+      fail(`${ppath}.standing`, `duplicate standing state ${JSON.stringify(st)}`);
+    }
+    if (finalSet.has(st)) {
+      fail(`${ppath}.standing`, `standing state ${JSON.stringify(st)} cannot be final`);
+    }
+    standingSet.add(st);
+    standing.push(st);
+  }
 
   const data = lowerProtocolData(ctx, p);
   const caseFields = schemaFieldSet(ctx, data.dataName);
@@ -1183,6 +1198,7 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
     states: [...p.states],
     start: p.start,
     final: [...p.final],
+    ...(standing.length > 0 ? { standing } : {}),
     data: data.dataName,
     ...(data.openDataName !== undefined ? { openData: data.openDataName } : {}),
     ...(data.engineManagedFields !== undefined

@@ -3,7 +3,7 @@ use super::answer::{AdmittedAnswer, check_answer};
 use super::computed::{Memo, evaluate_step_computed};
 use super::effects::{AuthorizationProof, authorize_seat};
 use super::engine::{Engine, EngineError, StagedBatch, Stager};
-use super::queries::{DebtReason, DebtSubject, OpenDebt};
+use super::queries::{DebtCadence, DebtReason, DebtSubject, OpenDebt};
 use super::reducer::has_open_children;
 use super::refusal::{answer_shape_guide, attach_step_guide, role_guide, seat_label_guide};
 use super::steps::{
@@ -165,10 +165,16 @@ pub(super) fn answer_debts(spec: &CasesSpec, rec: &CaseRecord, case_id: &CaseId)
             }),
             subject: DebtSubject::State,
             waiting: false,
+            cadence: DebtCadence::Blocking,
         }];
     }
     let Some(proto) = spec.protocols().get(rec.snapshot.protocol()) else {
         return Vec::new();
+    };
+    let cadence = if proto.is_standing(rec.snapshot.state()) {
+        DebtCadence::Standing
+    } else {
+        DebtCadence::Blocking
     };
     proto
         .role_answer_shapes
@@ -187,6 +193,7 @@ pub(super) fn answer_debts(spec: &CasesSpec, rec: &CaseRecord, case_id: &CaseId)
                 reason: None,
                 subject: DebtSubject::State,
                 waiting: false,
+                cadence,
             })
         })
         .collect()

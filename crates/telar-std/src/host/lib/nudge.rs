@@ -23,6 +23,7 @@ pub struct SeatWork {
     pub seat: String,
     pub debts: Vec<ExactJson>,
     pub unread: Vec<ExactJson>,
+    pub standing_only: bool,
 }
 
 impl SeatWork {
@@ -35,6 +36,9 @@ impl SeatWork {
         let mut map = BTreeMap::new();
         map.insert(String::from("debts"), ExactJson::Array(self.debts.clone()));
         map.insert(String::from("seat"), ExactJson::String(self.seat.clone()));
+        if self.standing_only {
+            map.insert(String::from("standingOnly"), ExactJson::Bool(true));
+        }
         map.insert(
             String::from("unread"),
             ExactJson::Array(self.unread.clone()),
@@ -141,6 +145,10 @@ fn decide_same_digest(
     if thread.turn_marker == prior.told_turn {
         return PassOutcome::NoOp;
     }
+    if work.standing_only {
+        let record = make_record(work, thread, digest, NudgePhase::WokenOnce);
+        return PassOutcome::RecordOnly { record };
+    }
     match prior.phase {
         NudgePhase::WokenOnce => {
             let record = make_record(work, thread, digest.clone(), NudgePhase::Rewoken);
@@ -199,6 +207,14 @@ mod tests {
             seat: String::from("s-000001"),
             debts: vec![parse_exact_json(&format!(r#"{{"case":"c-1","shape":"{tag}"}}"#)).unwrap()],
             unread: Vec::new(),
+            standing_only: false,
+        }
+    }
+
+    fn standing_work(tag: &str) -> SeatWork {
+        SeatWork {
+            standing_only: true,
+            ..work_with_debt(tag)
         }
     }
 
@@ -207,6 +223,7 @@ mod tests {
             seat: String::from("s-000001"),
             debts: Vec::new(),
             unread: Vec::new(),
+            standing_only: false,
         }
     }
 
@@ -310,5 +327,166 @@ mod tests {
             panic!("expected recurrence wake");
         };
         assert_eq!(recurred.phase, NudgePhase::WokenOnce);
+    }
+
+    #[test]
+    fn standing_only_wakes_once_then_records_without_rewake_or_stuck() {
+        let standing = standing_work("open");
+        let PassOutcome::Tell {
+            kind: TellKind::Work,
+            record: first,
+            ..
+        } = decide_pass(None, &standing, &idle("0")).unwrap()
+        else {
+            panic!("expected initial wake");
+        };
+        assert_eq!(first.phase, NudgePhase::WokenOnce);
+
+        assert_eq!(
+            decide_pass(Some(&first), &standing, &idle("0")).unwrap(),
+            PassOutcome::NoOp
+        );
+
+        let PassOutcome::RecordOnly { record: second } =
+            decide_pass(Some(&first), &standing, &idle("1")).unwrap()
+        else {
+            panic!("expected RecordOnly without Rewake");
+        };
+        assert_eq!(second.phase, NudgePhase::WokenOnce);
+        assert_eq!(second.told_turn, "1");
+
+        assert_eq!(
+            decide_pass(Some(&second), &standing, &idle("1")).unwrap(),
+            PassOutcome::NoOp
+        );
+
+        let PassOutcome::RecordOnly { record: third } =
+            decide_pass(Some(&second), &standing, &idle("2")).unwrap()
+        else {
+            panic!("expected RecordOnly without MarkStuck");
+        };
+        assert_eq!(third.phase, NudgePhase::WokenOnce);
+        assert_eq!(third.told_turn, "2");
+    }
+
+    fn assert_rewakes_then_marks_stuck(prev: &ToldRecord, work: &SeatWork) {
+        let PassOutcome::Tell {
+            kind: TellKind::Work,
+            record: first,
+            ..
+        } = decide_pass(Some(prev), work, &idle("1")).unwrap()
+        else {
+            panic!("expected wake");
+        };
+        let PassOutcome::Tell {
+            kind: TellKind::Rewake,
+            record: second,
+            ..
+        } = decide_pass(Some(&first), work, &idle("2")).unwrap()
+        else {
+            panic!("expected rewake");
+        };
+        assert!(matches!(
+            decide_pass(Some(&second), work, &idle("3")).unwrap(),
+            PassOutcome::MarkStuck { .. }
+        ));
+    }
+
+    #[test]
+    fn unread_or_non_standing_debt_alongside_standing_still_rewakes_and_marks_stuck() {
+        let standing = standing_work("open");
+        let PassOutcome::Tell { record: first, .. } =
+            decide_pass(None, &standing, &idle("0")).unwrap()
+        else {
+            panic!("expected initial wake");
+        };
+        let with_unread = SeatWork {
+            unread: vec![parse_exact_json(r#"{"message":"f-1"}"#).unwrap()],
+            standing_only: false,
+            ..standing.clone()
+        };
+        assert_rewakes_then_marks_stuck(&first, &with_unread);
+
+        let with_blocking = SeatWork {
+            debts: vec![
+                standing.debts[0].clone(),
+                parse_exact_json(r#"{"case":"c-2","shape":"go"}"#).unwrap(),
+            ],
+            unread: Vec::new(),
+            standing_only: false,
+            seat: standing.seat,
+        };
+        assert_rewakes_then_marks_stuck(&first, &with_blocking);
+    }
+
+    #[test]
+    fn blocking_stuck_to_standing_with_identical_debt_clears_stuck() {
+        let blocking = work_with_debt("note");
+        let PassOutcome::Tell { record: first, .. } =
+            decide_pass(None, &blocking, &idle("0")).unwrap()
+        else {
+            panic!("expected initial wake");
+        };
+        let PassOutcome::Tell { record: second, .. } =
+            decide_pass(Some(&first), &blocking, &idle("1")).unwrap()
+        else {
+            panic!("expected rewake");
+        };
+        let PassOutcome::MarkStuck { record: stuck } =
+            decide_pass(Some(&second), &blocking, &idle("2")).unwrap()
+        else {
+            panic!("expected stuck");
+        };
+        assert_eq!(stuck.phase, NudgePhase::Stuck);
+
+        let standing = standing_work("note");
+        assert_eq!(standing.debts, blocking.debts);
+        assert_eq!(standing.unread, Vec::new());
+        assert_eq!(blocking.unread, Vec::new());
+
+        let outcome = decide_pass(Some(&stuck), &standing, &idle("2")).unwrap();
+        let PassOutcome::Tell {
+            kind: TellKind::Work,
+            record: reset,
+            ..
+        } = outcome
+        else {
+            panic!("expected TellKind::Work clearing Stuck, got {outcome:?}");
+        };
+        assert_eq!(reset.phase, NudgePhase::WokenOnce);
+        assert_ne!(reset.digest, stuck.digest);
+        assert_ne!(standing.digest().unwrap(), blocking.digest().unwrap());
+    }
+
+    #[test]
+    fn standing_to_blocking_with_identical_debt_and_same_turn_emits_work() {
+        let standing = standing_work("note");
+        let PassOutcome::Tell {
+            kind: TellKind::Work,
+            record: woken,
+            ..
+        } = decide_pass(None, &standing, &idle("0")).unwrap()
+        else {
+            panic!("expected initial standing wake");
+        };
+        assert_eq!(woken.phase, NudgePhase::WokenOnce);
+
+        let blocking = work_with_debt("note");
+        assert_eq!(blocking.debts, standing.debts);
+        assert_eq!(blocking.unread, Vec::new());
+        assert_eq!(standing.unread, Vec::new());
+
+        let outcome = decide_pass(Some(&woken), &blocking, &idle("0")).unwrap();
+        let PassOutcome::Tell {
+            kind: TellKind::Work,
+            record: transitioned,
+            ..
+        } = outcome
+        else {
+            panic!("expected TellKind::Work on blocking transition, got {outcome:?}");
+        };
+        assert_eq!(transitioned.phase, NudgePhase::WokenOnce);
+        assert_ne!(transitioned.digest, woken.digest);
+        assert_ne!(blocking.digest().unwrap(), standing.digest().unwrap());
     }
 }

@@ -76,9 +76,8 @@ fn command_sentence(cli: SeatCli<'_>) -> String {
 #[must_use]
 pub fn start_prompt(cli: SeatCli<'_>) -> String {
     format!(
-        "You are seat {} of a telar installation. {}",
+        "You are seat {} of a telar installation.",
         cli.addr.format_env(),
-        command_sentence(cli),
     )
 }
 
@@ -130,11 +129,8 @@ mod tests {
             telar_bin: "/opt/telar/bin/telar",
         };
         let start = start_prompt(cli);
-        assert!(start.contains("`TELAR_SEAT=acme/s-000001 /opt/telar/bin/telar show`"));
-        assert!(start.contains("`TELAR_SEAT=acme/s-000001 /opt/telar/bin/telar read <message>`"));
-        assert!(start.contains(
-            "`TELAR_SEAT=acme/s-000001 /opt/telar/bin/telar answer <case-or-message> <file>`"
-        ));
+        assert_eq!(start, "You are seat acme/s-000001 of a telar installation.");
+        assert!(!start.contains("show"));
 
         let nudge = nudge_prompt(
             cli,
@@ -143,11 +139,18 @@ mod tests {
             &[String::from("- worker owes `empty` on case c-000001")],
             &[],
         );
-        assert!(nudge.contains("`TELAR_SEAT=acme/s-000001 /opt/telar/bin/telar show`"));
-        assert!(nudge.contains("`TELAR_SEAT=acme/s-000001 /opt/telar/bin/telar read <message>`"));
-        assert!(nudge.contains(
-            "`TELAR_SEAT=acme/s-000001 /opt/telar/bin/telar answer <case-or-message> <file>`"
-        ));
+        let show_cmd = "`TELAR_SEAT=acme/s-000001 /opt/telar/bin/telar show`";
+        let read_cmd = "`TELAR_SEAT=acme/s-000001 /opt/telar/bin/telar read <message>`";
+        let answer_cmd =
+            "`TELAR_SEAT=acme/s-000001 /opt/telar/bin/telar answer <case-or-message> <file>`";
+        assert!(nudge.contains(show_cmd));
+        assert!(nudge.contains(read_cmd));
+        assert!(nudge.contains(answer_cmd));
+
+        let combined = format!("{start}\n\n{nudge}");
+        assert_eq!(combined.matches(show_cmd).count(), 1);
+        assert_eq!(combined.matches(read_cmd).count(), 1);
+        assert_eq!(combined.matches(answer_cmd).count(), 1);
 
         let spaced = SeatCli {
             addr: &addr,

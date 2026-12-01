@@ -518,22 +518,7 @@ fn verify_protocol(
     problems: &mut Vec<SpecProblem>,
 ) -> ProtocolAdmission {
     let ppath = format!("protocols.{pname}");
-    if !proto.states.contains(&proto.start) {
-        problems.push(SpecProblem::new(
-            &format!("{ppath}.start"),
-            format!("unknown start state {}", proto.start),
-            SpecProblemKind::UnknownReference,
-        ));
-    }
-    for (i, fs) in proto.final_states.iter().enumerate() {
-        if !proto.states.contains(fs) {
-            problems.push(SpecProblem::new(
-                &format!("{ppath}.final[{i}]"),
-                format!("unknown final state {fs}"),
-                SpecProblemKind::UnknownReference,
-            ));
-        }
-    }
+    verify_protocol_states(proto, &ppath, problems);
     check_schema_exists(
         cases,
         &proto.data_schema,
@@ -567,6 +552,52 @@ fn verify_protocol(
     let shapes = verify_protocol_steps(proto, &ppath, cases, problems);
     verify_protocol_graph(proto, &ppath, problems);
     shapes
+}
+
+fn verify_protocol_states(proto: &ProtocolSpec, ppath: &str, problems: &mut Vec<SpecProblem>) {
+    if !proto.states.contains(&proto.start) {
+        problems.push(SpecProblem::new(
+            &format!("{ppath}.start"),
+            format!("unknown start state {}", proto.start),
+            SpecProblemKind::UnknownReference,
+        ));
+    }
+    for (i, fs) in proto.final_states.iter().enumerate() {
+        if !proto.states.contains(fs) {
+            problems.push(SpecProblem::new(
+                &format!("{ppath}.final[{i}]"),
+                format!("unknown final state {fs}"),
+                SpecProblemKind::UnknownReference,
+            ));
+        }
+    }
+    verify_standing_states(proto, ppath, problems);
+}
+
+fn verify_standing_states(proto: &ProtocolSpec, ppath: &str, problems: &mut Vec<SpecProblem>) {
+    let mut seen = BTreeSet::new();
+    for (i, st) in proto.standing_states.iter().enumerate() {
+        let path = format!("{ppath}.standing[{i}]");
+        if !proto.states.contains(st) {
+            problems.push(SpecProblem::new(
+                &path,
+                format!("unknown standing state {st}"),
+                SpecProblemKind::UnknownReference,
+            ));
+        } else if !seen.insert(st) {
+            problems.push(SpecProblem::new(
+                &path,
+                format!("duplicate standing state {st}"),
+                SpecProblemKind::SchemaViolation,
+            ));
+        } else if proto.is_final(st) {
+            problems.push(SpecProblem::new(
+                &path,
+                format!("standing state {st} cannot be final"),
+                SpecProblemKind::SchemaViolation,
+            ));
+        }
+    }
 }
 
 fn verify_predecessor_protocol(

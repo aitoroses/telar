@@ -406,22 +406,32 @@ pub(super) fn cmd_answer<O: Write, E: Write>(
     finish_seat_answer(args.mode, &opened, result, streams)
 }
 
+enum AnswerOutcome {
+    Recorded(String),
+    Shape(ShapeRefusal),
+    Refused { message: String, commit: bool },
+}
+
 fn finish_seat_answer<O: Write, E: Write>(
     mode: SeatAnswerMode,
     opened: &OpenedTrail,
-    result: Result<Result<String, ShapeRefusal>, String>,
+    result: Result<AnswerOutcome, String>,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let should_commit = matches!(mode, SeatAnswerMode::Submit) && matches!(result, Ok(Ok(_)));
+    let should_commit = matches!(mode, SeatAnswerMode::Submit)
+        && matches!(
+            result,
+            Ok(AnswerOutcome::Recorded(_) | AnswerOutcome::Refused { commit: true, .. })
+        );
     if should_commit && let Err(msg) = opened.commit() {
         return fail_err(streams.err, &msg);
     }
     match result {
-        Ok(Ok(out)) => {
+        Ok(AnswerOutcome::Recorded(out)) => {
             writeln!(streams.out, "{out}")?;
             Ok(ExitCode::SUCCESS)
         }
-        Ok(Err((problems, guide))) => {
+        Ok(AnswerOutcome::Shape((problems, guide))) => {
             writeln!(
                 streams.out,
                 "{}",
@@ -429,7 +439,9 @@ fn finish_seat_answer<O: Write, E: Write>(
             )?;
             Ok(ExitCode::from(1))
         }
-        Err(msg) => fail_err(streams.err, &msg),
+        Ok(AnswerOutcome::Refused { message, .. }) | Err(message) => {
+            fail_err(streams.err, &message)
+        }
     }
 }
 
@@ -459,7 +471,7 @@ fn execute_seat_answer(
     args: &SeatAnswerArgs,
     seat_id: &SeatId,
     opened: &mut OpenedTrail,
-) -> Result<Result<String, ShapeRefusal>, String> {
+) -> Result<AnswerOutcome, String> {
     let (case_id, debt) = resolve_seat_answer_target(&opened.engine, seat_id, &args.target)?;
     let inst = answer_instructions(
         opened
@@ -469,7 +481,8 @@ fn execute_seat_answer(
         &debt,
     );
     let Some(path) = args.payload_file.as_deref() else {
-        return print_seat_draft(&mut opened.engine, (&case_id, seat_id), &debt, inst).map(Ok);
+        return print_seat_draft(&mut opened.engine, (&case_id, seat_id), &debt, inst)
+            .map(AnswerOutcome::Recorded);
     };
     let (raw_text, payload) = read_answer_payload(path)?;
     let variant = (inst.tag.as_ref())
@@ -491,7 +504,7 @@ fn stage_seat_answer(
     debt: &OpenDebt,
     payload: &DataMap,
     mode: SeatAnswerMode,
-) -> Result<Result<String, ShapeRefusal>, String> {
+) -> Result<AnswerOutcome, String> {
     let admitted =
         match opened
             .engine
@@ -499,26 +512,37 @@ fn stage_seat_answer(
         {
             Ok(a) => a,
             Err(EngineError::InvalidAnswerShape { problems, guide }) => {
-                return Ok(Err((*problems, guide)));
+                return Ok(AnswerOutcome::Shape((*problems, guide)));
             }
             Err(err) => return Err(engine_err(&err)),
         };
     let staged = match mode {
         SeatAnswerMode::DryRun => opened.engine.rehearse_answer(seat_id, admitted),
         SeatAnswerMode::Submit => opened.engine.submit_answer(seat_id, admitted),
-        SeatAnswerMode::PrintDraft => return Ok(Ok(String::new())),
+        SeatAnswerMode::PrintDraft => return Ok(AnswerOutcome::Recorded(String::new())),
     };
     match (staged, mode) {
-        (Ok(_), SeatAnswerMode::DryRun) => Ok(Ok(String::from("{\"ok\":true,\"fields\":[]}"))),
-        (Ok(entries), SeatAnswerMode::Submit) => Ok(Ok(format!(
+        (Ok(_), SeatAnswerMode::DryRun) => Ok(AnswerOutcome::Recorded(String::from(
+            "{\"ok\":true,\"fields\":[]}",
+        ))),
+        (Ok(entries), SeatAnswerMode::Submit) => Ok(AnswerOutcome::Recorded(format!(
             "ANSWER_RECORDED {case_id} {seat_id} ({} entries)",
             entries.len()
         ))),
-        (Ok(_), SeatAnswerMode::PrintDraft) => Ok(Ok(String::new())),
+        (Ok(_), SeatAnswerMode::PrintDraft) => Ok(AnswerOutcome::Recorded(String::new())),
         (Err(EngineError::InvalidAnswerShape { problems, guide }), _) => {
-            Ok(Err((*problems, guide)))
+            Ok(AnswerOutcome::Shape((*problems, guide)))
         }
-        (Err(err), _) => Err(engine_err(&err)),
+        (Err(ref err @ EngineError::BoundReached { ref entries, .. }), mode) => {
+            Ok(AnswerOutcome::Refused {
+                message: engine_err(err),
+                commit: matches!(mode, SeatAnswerMode::Submit) && !entries.is_empty(),
+            })
+        }
+        (Err(err), _) => Ok(AnswerOutcome::Refused {
+            message: engine_err(&err),
+            commit: false,
+        }),
     }
 }
 

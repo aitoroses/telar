@@ -822,6 +822,7 @@ pub struct ProtocolSpec {
     pub states: Vec<StateName>,
     pub start: StateName,
     pub final_states: Vec<StateName>,
+    pub standing_states: Vec<StateName>,
     pub data_schema: SchemaName,
     pub open_data: Option<SchemaName>,
     pub engine_managed_fields: BTreeMap<String, EngineManagedFieldPolicy>,
@@ -844,6 +845,11 @@ impl ProtocolSpec {
     #[must_use]
     pub fn is_final(&self, state: &StateName) -> bool {
         self.final_states.contains(state)
+    }
+
+    #[must_use]
+    pub fn is_standing(&self, state: &StateName) -> bool {
+        self.standing_states.contains(state)
     }
 
     #[must_use]

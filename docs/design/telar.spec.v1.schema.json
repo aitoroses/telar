@@ -922,6 +922,11 @@
           "uniqueItems": true,
           "items": { "$ref": "#/$defs/identifier" }
         },
+        "standing": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/identifier" }
+        },
         "data": { "$ref": "#/$defs/identifier" },
         "openData": {
           "$ref": "#/$defs/identifier",
