@@ -65,7 +65,8 @@ mod tests {
 
     fn world() -> World {
         let spec = include_str!("../fixtures/t6a-origin.spec.json")
-            .replace(r#""user":{"view":"all"}"#, r#""user":{"view":"lineage"}"#);
+            .replace(r#""user":{"view":"all"}"#, r#""user":{"view":"lineage"}"#)
+            .replace(r#""user":{"by":"all"}"#, r#""user":{"by":"case"}"#);
         let seen = Seen::default();
         let mut eng = Engine::new(
             InstallationSpec::from_json(&spec).unwrap(),

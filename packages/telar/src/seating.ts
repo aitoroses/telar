@@ -1,7 +1,5 @@
 import type { AnyRunner, RunnerIdOf, RunnerOptionsOf } from "./runner.js";
 
-export type SeatBindingChoice = "all" | "scope" | "case";
-
 /** The key a seat is bound by, as `seat-bound.binding` records it in `telar.trail/1`. */
 export type SeatKey =
   | { readonly kind: "case"; readonly case_id: string }
@@ -29,7 +27,6 @@ export type SeatRunner<Runners extends readonly AnyRunner[] = readonly []> = Run
 >;
 
 export interface RoleSeatingBase {
-  readonly binding?: SeatBindingChoice | undefined;
   readonly manual?: boolean | undefined;
 }
 

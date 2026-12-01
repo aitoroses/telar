@@ -93,7 +93,7 @@ export const conversation = defineInstallation({
       classes: [usersYes],
       root: topic,
       protocols: [topic],
-      roster: { seating: {}, caps: {}, grants: {} },
+      roster: { seating: {}, bindings: { user: { by: "all" } }, caps: {}, grants: {} },
     }),
   pack: (_cfg, spec) => [
     scenario({

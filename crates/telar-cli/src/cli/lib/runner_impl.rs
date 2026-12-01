@@ -466,7 +466,7 @@ impl InstallationWorld {
     }
 
     fn end_id(&mut self, id: &str, req: &EndRequest<'_>) -> Result<(), String> {
-        let args = json!({ "runner": id, "ref": req.runner_ref, "options": data_map_to_value(req.options) });
+        let args = json!({ "runner": id, "seat": req.seat, "ref": req.runner_ref, "options": data_map_to_value(req.options) });
         drop(self.exchange("runner:end", args)?);
         Ok(())
     }

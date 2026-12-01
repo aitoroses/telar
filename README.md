@@ -214,3 +214,7 @@ Every verb runs from any directory. It finds its instance from `TELAR_SEAT`, the
 - [docs/adr/](docs/adr/) holds architecture decision records.
 - [packages/telar/README.md](packages/telar/README.md) documents the `telar/spec`, `telar/std`, and `telar/scenario` authoring API.
 - [examples/score/README.md](examples/score/README.md) walks through the bundled installation example.
+
+## Contributing
+
+Before you open a PR, read the [Speed](AGENTS.md#speed) rules in AGENTS.md: `just check` runs only what your change affects, and `just test --all` runs everything.

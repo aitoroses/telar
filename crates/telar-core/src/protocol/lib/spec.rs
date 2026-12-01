@@ -904,6 +904,17 @@ pub enum RoleBinding {
     Ancestor { protocol: ProtocolName },
 }
 
+impl fmt::Display for RoleBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Case => f.write_str("case"),
+            Self::All => f.write_str("all"),
+            Self::Field { field } => write!(f, "field {field}"),
+            Self::Ancestor { protocol } => write!(f, "ancestor {protocol}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RosterSpec {
     pub seating: BTreeMap<RoleName, SeatBinding>,

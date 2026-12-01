@@ -1,6 +1,6 @@
 use crate::protocol::{
     CaseId, CasesSpec, DataMap, FieldName, LabelKey, LabelValue, NonEmptyString, ProtocolName,
-    RoleName, SeatLabel,
+    RoleBinding, RoleName, SeatLabel,
 };
 pub use crate::protocol::{ViewKind, ViewPolicy};
 use core::fmt;
@@ -14,8 +14,6 @@ pub enum SeatError {
     InvalidId { value: String },
     #[error("unknown role {role}")]
     UnknownRole { role: String },
-    #[error("binding: all requires role {role} default view to be all")]
-    AllBindingRequiresAllView { role: String },
     #[error("role {role} does not declare seat label {key}")]
     UnknownLabel { role: String, key: String },
     #[error("role {role} does not admit seat label {key} = {value}")]
@@ -72,6 +70,22 @@ pub enum SeatKey {
     },
 }
 
+impl SeatKey {
+    #[must_use]
+    pub fn is_of(&self, binding: &RoleBinding) -> bool {
+        match binding {
+            RoleBinding::Case => matches!(self, Self::Case { .. }),
+            RoleBinding::All => matches!(self, Self::All),
+            RoleBinding::Field { field } => {
+                matches!(self, Self::Field { field: f, .. } if f == field)
+            }
+            RoleBinding::Ancestor { protocol } => {
+                matches!(self, Self::Ancestor { protocol: p, .. } if p == protocol)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Principal {
     Seat(SeatId),
@@ -94,13 +108,8 @@ impl ValidatedSeatKey {
         labels: SeatLabels,
         spec: &CasesSpec,
     ) -> Result<Self, SeatError> {
-        let Some(policy) = spec.roles().get(role) else {
+        if !spec.roles().contains_key(role) {
             return Err(SeatError::UnknownRole {
-                role: role.as_str().to_owned(),
-            });
-        };
-        if matches!(binding, SeatKey::All) && policy.kind() != ViewKind::All {
-            return Err(SeatError::AllBindingRequiresAllView {
                 role: role.as_str().to_owned(),
             });
         }
@@ -264,6 +273,33 @@ pub struct SeatingCase<'a> {
 }
 
 impl SeatingCase<'_> {
+    #[must_use]
+    pub fn key_for(&self, role: &RoleName, binding: &RoleBinding) -> Option<SeatKey> {
+        let own = || SeatKey::Case {
+            case_id: self.id.clone(),
+        };
+        if self.case_bound_roles.contains(role) {
+            return Some(own());
+        }
+        match binding {
+            RoleBinding::Case => Some(own()),
+            RoleBinding::All => Some(SeatKey::All),
+            RoleBinding::Field { field } => {
+                let value = NonEmptyString::new(self.field(field)?).ok()?;
+                Some(SeatKey::Field {
+                    field: field.clone(),
+                    value,
+                })
+            }
+            RoleBinding::Ancestor { protocol } => {
+                self.nearest(protocol).map(|case_id| SeatKey::Ancestor {
+                    protocol: protocol.clone(),
+                    case_id: case_id.clone(),
+                })
+            }
+        }
+    }
+
     fn field(&self, field: &FieldName) -> Option<&str> {
         match self.data.get(field.as_str()) {
             Some(value) => value.as_str(),

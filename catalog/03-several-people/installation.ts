@@ -1,6 +1,6 @@
 // Catalog 03. Several people (ADR 0005).
 // Demands: seats as each person's credential; who sees which trail; a need owed by whoever the case's data names.
-// Roles: person, one seat per person, each bound to its person's scope. No role has a runtime.
+// Roles: person, one seat per person, each bound by the `person` field of the case data. No role has a runtime.
 // Work: requests between people. Alice asks from her desk, the person her request names says yes or no.
 // World: nothing beyond the engine.
 // Trail: one trail for the installation. A seat sees its own desk, the requests it made, and each request
@@ -36,7 +36,7 @@ const deskMove = contract(
 );
 const verdict = contract("verdict", t.union({ Yes: {}, No: {} }));
 
-const requestData = fields({ from: nonEmpty, to: nonEmpty, what: nonEmpty });
+const requestData = fields({ from: nonEmpty, person: nonEmpty, what: nonEmpty });
 const request = protocol("request", {
   states: ["asked", "granted", "refused"],
   start: "asked",
@@ -48,7 +48,7 @@ const request = protocol("request", {
   ],
 });
 
-const deskData = fields({ owner: nonEmpty });
+const deskData = fields({ person: nonEmpty });
 const desk = protocol("desk", {
   states: ["open", "left"],
   start: "open",
@@ -63,8 +63,7 @@ const desk = protocol("desk", {
       then: [
         openChild(request, {
           for: person,
-          seatScopeFrom: "to",
-          data: { from: deskData.owner, to: fromAnswer("to"), what: fromAnswer("what") },
+          data: { from: deskData.person, person: fromAnswer("to"), what: fromAnswer("what") },
         }),
       ],
       bound: bound({ max: 20, onLimit: person }),
@@ -88,7 +87,7 @@ export const people = defineInstallation({
       classes: [everyone],
       root: desk,
       protocols: [desk, request],
-      roster: { seating: {}, caps: {}, grants: {} },
+      roster: { seating: {}, bindings: { person: { by: "field", field: "person" } }, caps: {}, grants: {} },
     }),
   pack: (_cfg, spec) => [
     scenario({
@@ -98,22 +97,12 @@ export const people = defineInstallation({
       spec,
       world: { clockStart: "2026-01-01T00:00:00Z" },
     })
-      .open("$aliceDesk", {
-        protocol: desk,
-        forRole: person,
-        scope: "alice",
-        data: { owner: "alice" },
-      })
-      .open("$bobDesk", { protocol: desk, forRole: person, scope: "bob", data: { owner: "bob" } })
-      .open("$carolDesk", {
-        protocol: desk,
-        forRole: person,
-        scope: "carol",
-        data: { owner: "carol" },
-      })
-      .bindSeat("$alice", { binding: "field", role: person, field: "scope", value: "alice" })
-      .bindSeat("$bob", { binding: "field", role: person, field: "scope", value: "bob" })
-      .bindSeat("$carol", { binding: "field", role: person, field: "scope", value: "carol" })
+      .open("$aliceDesk", { protocol: desk, forRole: person, data: { person: "alice" } })
+      .open("$bobDesk", { protocol: desk, forRole: person, data: { person: "bob" } })
+      .open("$carolDesk", { protocol: desk, forRole: person, data: { person: "carol" } })
+      .bindSeat("$alice", { binding: "field", role: person, field: "person", value: "alice" })
+      .bindSeat("$bob", { binding: "field", role: person, field: "person", value: "bob" })
+      .bindSeat("$carol", { binding: "field", role: person, field: "person", value: "carol" })
       .answer(
         {
           case: "$aliceDesk",
@@ -121,10 +110,10 @@ export const people = defineInstallation({
           payload: { _tag: "Ask", to: "bob", what: "Review my deck by Friday." },
         },
         {
-          bind: { $toBob: { kind: "case", protocol: request, parent: "$aliceDesk", scope: "bob" } },
+          bind: { $toBob: { kind: "case", protocol: request, parent: "$aliceDesk" } },
           expect: {
             states: { $toBob: "asked" },
-            data: { $toBob: { from: "alice", to: "bob", what: "Review my deck by Friday." } },
+            data: { $toBob: { from: "alice", person: "bob", what: "Review my deck by Friday." } },
             seatDebts: {
               $bob: [
                 { case: "$bobDesk", shape: deskMove },
@@ -143,7 +132,7 @@ export const people = defineInstallation({
         },
         {
           bind: {
-            $toCarol: { kind: "case", protocol: request, parent: "$aliceDesk", scope: "carol" },
+            $toCarol: { kind: "case", protocol: request, parent: "$aliceDesk", index: -1 },
           },
           expect: {
             seatDebts: {
@@ -194,15 +183,10 @@ export const people = defineInstallation({
       spec,
       world: { clockStart: "2026-01-01T00:00:00Z" },
     })
-      .open("$aliceDesk", {
-        protocol: desk,
-        forRole: person,
-        scope: "alice",
-        data: { owner: "alice" },
-      })
-      .open("$bobDesk", { protocol: desk, forRole: person, scope: "bob", data: { owner: "bob" } })
-      .bindSeat("$alice", { binding: "field", role: person, field: "scope", value: "alice" })
-      .bindSeat("$bob", { binding: "field", role: person, field: "scope", value: "bob" })
+      .open("$aliceDesk", { protocol: desk, forRole: person, data: { person: "alice" } })
+      .open("$bobDesk", { protocol: desk, forRole: person, data: { person: "bob" } })
+      .bindSeat("$alice", { binding: "field", role: person, field: "person", value: "alice" })
+      .bindSeat("$bob", { binding: "field", role: person, field: "person", value: "bob" })
       .answer(
         {
           case: "$bobDesk",
@@ -223,7 +207,7 @@ export const people = defineInstallation({
           payload: { _tag: "Ask", to: "bob", what: "Review my deck by Friday." },
         },
         {
-          bind: { $toBob: { kind: "case", protocol: request, parent: "$aliceDesk", scope: "bob" } },
+          bind: { $toBob: { kind: "case", protocol: request, parent: "$aliceDesk" } },
         },
       )
       .answer(

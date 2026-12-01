@@ -144,7 +144,7 @@ const version = (name: string, child: typeof task | typeof taskV2) =>
     classes: [usersYes],
     root: workOf(child),
     protocols: [workOf(child), child, improvement],
-    roster: { seating: {}, caps: {}, grants: {} },
+    roster: { seating: {}, bindings: { user: { by: "all" }, maintainer: { by: "all" }, worker: { by: "all" } }, caps: {}, grants: {} },
   });
 
 export const improving = defineInstallation({

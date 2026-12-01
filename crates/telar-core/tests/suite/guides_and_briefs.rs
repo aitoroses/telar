@@ -109,6 +109,11 @@ mod tests {
         })
     }
 
+    fn bound_by_all(mut spec: Value, role: &str) -> Value {
+        spec["roster"]["bindings"] = json!({role: {"by": "all"}});
+        spec
+    }
+
     fn assert_unknown_hole(spec: &Value, expected_path: &str) {
         let errs = admit_val(spec).expect_err("invalid hole must be refused");
         assert!(
@@ -296,7 +301,7 @@ mod tests {
 
     #[test]
     fn w2_lasting_seat_brief_focuses_on_open_debt_cases() {
-        let spec = admit_val(&base_spec("v1")).unwrap();
+        let spec = admit_val(&bound_by_all(base_spec("v1"), "worker")).unwrap();
         let mut eng = new_engine(spec, MemoryTrailStore::new(), 100);
         let c1 = open_work(&mut eng, None, "first", "b1");
         let seat = eng
@@ -499,8 +504,8 @@ mod tests {
 
     #[test]
     fn p3_v1_case_keeps_v1_guides_after_v2_is_adopted() {
-        let v1 = admit_val(&base_spec("v1")).unwrap();
-        let v2 = admit_val(&base_spec("v2")).unwrap();
+        let v1 = admit_val(&bound_by_all(base_spec("v1"), "lead")).unwrap();
+        let v2 = admit_val(&bound_by_all(base_spec("v2"), "lead")).unwrap();
         assert_ne!(v1.cases().cases_hash(), v2.cases().cases_hash());
 
         let mut eng = new_engine(v1, MemoryTrailStore::new(), 10);

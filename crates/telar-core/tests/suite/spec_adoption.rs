@@ -71,7 +71,7 @@ mod tests {
                     "steps": work_steps(reopen_max, finish_step_name)
                 }
             },
-            "roster": {"seating": {}, "caps": {}, "grants": {}}
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "worker": {"by": "all"}}, "caps": {}, "grants": {}}
         });
         let exact = parse_exact_json(&raw.to_string()).unwrap();
         StoredInstallationSpec::from_exact(exact).admit().unwrap()
@@ -156,18 +156,15 @@ mod tests {
             eng.adopt_spec(v2.clone(), worker, None),
             Err(EngineError::UnauthorizedClass { .. })
         ));
-        let case_lead = eng
-            .bind_seat(
-                RoleName::new("lead").unwrap(),
-                SeatKey::Case {
-                    case_id: c1.clone(),
-                },
-            )
-            .unwrap()
-            .seat_id;
+        let case_lead = eng.bind_seat(
+            RoleName::new("lead").unwrap(),
+            SeatKey::Case {
+                case_id: c1.clone(),
+            },
+        );
         assert!(matches!(
-            eng.adopt_spec(v2.clone(), &case_lead, None),
-            Err(EngineError::UnauthorizedClass { .. })
+            case_lead,
+            Err(EngineError::BindingKindMismatch { .. })
         ));
     }
 
@@ -348,7 +345,7 @@ mod tests {
                     "steps": pin_steps(tag, check_field)
                 }
             },
-            "roster": {"seating": {}, "caps": {}, "grants": {}}
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "worker": {"by": "all"}}, "caps": {}, "grants": {}}
         });
         let exact = parse_exact_json(&raw.to_string()).unwrap();
         StoredInstallationSpec::from_exact(exact).admit().unwrap()
