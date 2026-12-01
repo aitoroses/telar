@@ -1,5 +1,5 @@
 use super::computed::possible_computed;
-use super::engine::EngineError;
+use super::engine_errors::EngineError;
 use super::engine_ops::{
     BoundOutcome, answer_debts, bound_outcome, bound_reached, check_case_and_seat,
     check_seat_label, direct_message_step, message_decl, no_shape_problem, step_authorization,

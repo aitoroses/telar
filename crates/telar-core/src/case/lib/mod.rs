@@ -8,7 +8,10 @@ mod delivery;
 mod digest;
 mod effects;
 mod engine;
+mod engine_commands;
+mod engine_errors;
 mod engine_ops;
+mod engine_stager;
 mod inbox;
 mod queries;
 mod read;
@@ -26,9 +29,9 @@ pub use self::brief::{
     BriefStepGuide, BriefYou, SeatBrief,
 };
 pub use self::delivery::AckStatus;
-pub use self::engine::{
-    BoundSeat, Engine, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability,
-    SendMessageRequest,
+pub use self::engine::Engine;
+pub use self::engine_errors::{
+    BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability, SendMessageRequest,
 };
 pub use self::inbox::{SeatDelivery, SeatMessage};
 pub use self::queries::{
