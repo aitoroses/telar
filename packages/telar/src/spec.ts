@@ -29,7 +29,6 @@ export {
   type RoleSeatingBase,
   type RunnerChoice,
   type RunnerOptions,
-  type SeatBindingChoice,
   type SeatKey,
   type SeatRunner,
   type Seating,

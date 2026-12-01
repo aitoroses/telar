@@ -30,5 +30,5 @@
       "steps": [{"name": "read", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["reader"], "shape": "empty"}], "then": []}]
     }
   },
-  "roster": {"seating": {}, "caps": {}, "grants": {}}
+  "roster": {"bindings":{"lead":{"by":"all"}},"seating": {}, "caps": {}, "grants": {}}
 }

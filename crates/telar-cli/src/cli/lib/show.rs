@@ -3,7 +3,10 @@ use super::context::Context;
 use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, open_seat_trail, open_trail_from,
 };
-use super::home::{CheckErrorRecord, CliEnv, InstallationHome, check_error_key};
+use super::home::{
+    CHECK_ERRORS, CliEnv, ErrorRecord, InstallationHome, SEAT_KEY_ERRORS, check_error_key,
+    seat_key_error_key,
+};
 use super::plugins::InstallationSource;
 use super::refusal::{cli_refusal, render_refusal};
 use super::seat_identity::with_identity_seat;
@@ -479,13 +482,35 @@ pub(super) fn uncovered_debts(engine: &TrailEngine) -> Vec<OpenDebt> {
         .collect()
 }
 
-fn unseated_debts(engine: &TrailEngine) -> Vec<Value> {
+fn unseated_debts(engine: &TrailEngine, errors: &BTreeMap<String, ErrorRecord>) -> Vec<Value> {
     let seated: Vec<OpenDebt> = active_seats(engine)
         .flat_map(|sid| engine.seat_debts(sid))
         .collect();
     let cases = engine.snapshots().into_keys();
     let debts = cases.flat_map(|cid| engine.debts(&cid));
-    debts.filter_map(|debt| uncovered(&debt, &seated)).collect()
+    let with_error = |debt: &OpenDebt, mut value: Value| {
+        let key = seat_key_error_key(debt.role().as_str(), debt.case_id().as_str());
+        if let Some(err) = errors.get(&key)
+            && let Some(obj) = value.as_object_mut()
+        {
+            obj.insert(String::from("error"), error_value(err));
+        }
+        value
+    };
+    debts
+        .filter_map(|debt| uncovered(&debt, &seated).map(|v| with_error(&debt, v)))
+        .collect()
+}
+
+fn error_value(err: &ErrorRecord) -> Value {
+    json!({"code": err.code, "message": err.message, "fix": err.fix})
+}
+
+fn home_errors(
+    home: Option<&InstallationHome>,
+    file: &str,
+) -> Result<BTreeMap<String, ErrorRecord>, String> {
+    home.map_or_else(|| Ok(BTreeMap::new()), |h| h.read_errors(file))
 }
 
 fn seated(engine: &TrailEngine) -> Vec<Value> {
@@ -532,10 +557,7 @@ fn awaited_checks_view(
     engine: &TrailEngine,
     home: Option<&InstallationHome>,
 ) -> Result<Vec<Value>, String> {
-    let check_errors: BTreeMap<String, CheckErrorRecord> = match home {
-        Some(h) => h.read_check_errors()?,
-        None => BTreeMap::new(),
-    };
+    let check_errors = home_errors(home, CHECK_ERRORS)?;
     Ok(engine
         .awaited_checks()
         .iter()
@@ -546,10 +568,7 @@ fn awaited_checks_view(
             if let Some(err) = check_errors.get(&key)
                 && let Some(obj) = item.as_object_mut()
             {
-                obj.insert(
-                    String::from("error"),
-                    json!({"code": err.code, "message": err.message, "fix": err.fix}),
-                );
+                obj.insert(String::from("error"), error_value(err));
             }
             item
         })
@@ -594,7 +613,7 @@ fn host_view_with_home(
         "view": "host",
         "awaitedChecks": checks,
         "seats": seated(engine),
-        "unseatedDebts": unseated_debts(engine),
+        "unseatedDebts": unseated_debts(engine, &home_errors(home, SEAT_KEY_ERRORS)?),
         "unreadSeats": unread_seats(engine),
         "openReceipts": receipts,
         "nextDeadline": engine.next_deadline().map(TimestampMs::as_i64),

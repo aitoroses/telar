@@ -27,7 +27,10 @@ mod tests {
     }
 
     fn make_engine() -> Engine<MemoryTrailStore, ManualClock> {
-        let spec: InstallationSpec = StoredInstallationSpec::from_json_str(GUILD_LIKE_SPEC)
+        let mut spec: serde_json::Value = serde_json::from_str(GUILD_LIKE_SPEC).unwrap();
+        spec["roster"]["bindings"] = serde_json::json!({"cos": {"by": "all"}, "owner": {"by": "all"},
+            "lead": {"by": "field", "field": "project"}});
+        let spec: InstallationSpec = StoredInstallationSpec::from_json_str(&spec.to_string())
             .unwrap()
             .admit()
             .unwrap();
@@ -93,12 +96,15 @@ mod tests {
             .open_case(&conv, dm(&[("area", r#""alpha""#)]))
             .unwrap()
             .case_id;
-        assert_eq!(
-            eng.bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
-                .unwrap_err()
-                .code(),
-            "INVALID_SEAT_BINDING"
-        );
+        let lead = RoleName::new("lead").unwrap();
+        let on_c1 = SeatKey::Case {
+            case_id: c1.clone(),
+        };
+        for key in [SeatKey::All, on_c1] {
+            let refused = eng.bind_seat(lead.clone(), key).unwrap_err();
+            assert_eq!(refused.code(), "BINDING_KIND_MISMATCH");
+            assert_eq!(refused.fix(), "bind lead by field project");
+        }
         assert_eq!(
             eng.bind_seat(
                 RoleName::new("lead").unwrap(),
@@ -151,7 +157,7 @@ mod tests {
             .bind_seat(
                 RoleName::new("lead").unwrap(),
                 SeatKey::Field {
-                    field: FieldName::new("scope").unwrap(),
+                    field: FieldName::new("project").unwrap(),
                     value: NonEmptyString::new("beta").unwrap(),
                 },
             )
@@ -229,14 +235,8 @@ mod tests {
         let mut eng = make_engine();
         let c1 = open_conv(&mut eng, "beta");
         let s_cos = seat(&mut eng, "cos", SeatKey::All);
-        let s_lead_c1 = seat(
-            &mut eng,
-            "lead",
-            SeatKey::Case {
-                case_id: c1.clone(),
-            },
-        );
-        let s_lead_a = scope_seat(&mut eng, "lead", "alpha");
+        let s_own = seat(&mut eng, "owner", SeatKey::All);
+        let s_lead_a = project_seat(&mut eng, "alpha");
         let s_closed = seat(&mut eng, "cos", SeatKey::All);
         eng.close_seat(&s_closed).unwrap();
         let (bad_c, bad_s) = (CaseId::new("c-999").unwrap(), SeatId::new("s-999").unwrap());
@@ -248,11 +248,8 @@ mod tests {
             ans_err(&mut eng, &c1, &s_lead_a, &note),
             "SEAT_NOT_ELIGIBLE"
         );
-        assert_eq!(
-            ans_err(&mut eng, &c1, &s_lead_c1, &bad),
-            "INVALID_ANSWER_SHAPE"
-        );
-        assert_eq!(ans_err(&mut eng, &c1, &s_lead_c1, &note), "WRONG_ROLE");
+        assert_eq!(ans_err(&mut eng, &c1, &s_own, &bad), "INVALID_ANSWER_SHAPE");
+        assert_eq!(ans_err(&mut eng, &c1, &s_own, &note), "WRONG_ROLE");
         assert_replay_matches(&eng);
     }
 
@@ -292,16 +289,12 @@ mod tests {
         assert_replay_matches(&eng);
     }
 
-    fn scope_seat(
-        eng: &mut Engine<MemoryTrailStore, ManualClock>,
-        role: &str,
-        scope: &str,
-    ) -> SeatId {
+    fn project_seat(eng: &mut Engine<MemoryTrailStore, ManualClock>, project: &str) -> SeatId {
         let binding = SeatKey::Field {
-            field: FieldName::new("scope").unwrap(),
-            value: NonEmptyString::new(scope).unwrap(),
+            field: FieldName::new("project").unwrap(),
+            value: NonEmptyString::new(project).unwrap(),
         };
-        seat(eng, role, binding)
+        seat(eng, "lead", binding)
     }
 
     #[test]
@@ -313,8 +306,8 @@ mod tests {
             seat(&mut eng, "owner", SeatKey::All),
         );
         let (s_beta, s_alpha) = (
-            scope_seat(&mut eng, "lead", "beta"),
-            scope_seat(&mut eng, "lead", "alpha"),
+            project_seat(&mut eng, "beta"),
+            project_seat(&mut eng, "alpha"),
         );
         let (order, done) = (
             [("_tag", "Order"), ("project", "beta")],
@@ -427,7 +420,7 @@ mod tests {
         validators: ValidatorRegistry,
     ) -> Engine<MemoryTrailStore, ManualClock> {
         let json = format!(
-            r#"{{"format":"telar.spec/1","name":"t","governedBy":"p","schemas":{{{schemas}}},"classes":{{"p":{{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}}}},"roles":{{"actor":{{"view":"all"}}}},"checks":{{}},"actions":{{}},"messages":{{{messages}}},"root":"{root}","protocols":{{{protocols}}},"roster":{{"seating":{{}},"caps":{{}},"grants":{{}}}}}}"#
+            r#"{{"format":"telar.spec/1","name":"t","governedBy":"p","schemas":{{{schemas}}},"classes":{{"p":{{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}}}},"roles":{{"actor":{{"view":"all"}}}},"checks":{{}},"actions":{{}},"messages":{{{messages}}},"root":"{root}","protocols":{{{protocols}}},"roster":{{"seating":{{}},"bindings":{{"actor":{{"by":"all"}}}},"caps":{{}},"grants":{{}}}}}}"#
         );
         let spec: InstallationSpec = StoredInstallationSpec::from_json_str(&json)
             .unwrap()

@@ -353,7 +353,7 @@ function checkRunnerReport(
   else for (const item of r.work ?? []) checkWorkItem(item, seen, out);
 }
 
-/** Runner contract (interfaces.md §4.1): wake/ref, resume, poll work once by id, ended -> end, GRANT_REFUSED. */
+/** Runner contract (interfaces.md §4.1): wake/ref, resume, poll work once by id, ended -> end (twice, idempotent), GRANT_REFUSED. */
 export function checkRunner<Options>(
   runner: RunnerSubject<Options>,
   fixture: RunnerFixture<Options>,
@@ -388,10 +388,12 @@ export function checkRunner<Options>(
     checkRunnerReport("end", ending, seen, out);
     if (fixture.onPhase !== undefined && ending.state !== "ended")
       add("end", `expected ended, got ${ending.state}`);
-    try {
-      runner.end({ ref, options: fixture.options }, powers);
-    } catch (err) {
-      add("end", `end threw: ${String(err)}`);
+    for (const call of ["end", "a second end on the same ref"]) {
+      try {
+        runner.end({ seat, ref, options: fixture.options }, powers);
+      } catch (err) {
+        add("end", `${call} threw: ${String(err)}`);
+      }
     }
   }
   try {

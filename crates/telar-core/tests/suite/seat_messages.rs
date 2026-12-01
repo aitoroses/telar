@@ -30,7 +30,7 @@ mod tests {
                 "final": ["done"], "data": "empty", "children": [], "steps": [
                 {"name": "ask", "from": "open", "to": "asked", "needs": [], "then": [ask]},
                 {"name": "end", "from": "asked", "to": "done", "needs": [end], "then": []}]}},
-            "roster": {"seating": {}, "caps": {}, "grants": {}}})
+            "roster": {"seating": {}, "bindings": {"owner": {"by": "all"}}, "caps": {}, "grants": {}}})
         .to_string()
     }
 

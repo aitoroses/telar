@@ -9,7 +9,7 @@ mod tests {
     use telar_core::trail::MemoryTrailStore;
     use telar_core::world::{ManualClock, NoEvaluators, TimestampMs};
 
-    const SPEC: &str = r#"{"format":"telar.spec/1","name":"read-scope","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"ref","schema":"str"}}}},"d":{"kind":"struct","fields":{}},"out":{"kind":"struct","fields":{"project":{"schema":{"kind":"ref","schema":"str"}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"lineage"},"builder":{"view":"lineage"},"reviewer":{"view":"lineage"}},"checks":{},"actions":{},"messages":{},"root":"area","protocols":{"area":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":["outcome"],"steps":[{"name":"end","from":"open","to":"done","needs":[{"kind":"answer","roles":["lead"],"shape":"ans"}],"then":[]}]},"outcome":{"states":["open","done"],"start":"open","final":["done"],"data":"out","children":["reading"],"steps":[{"name":"end","from":"open","to":"done","needs":[{"kind":"answer","roles":["builder"],"shape":"ans"}],"then":[]}]},"reading":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"roleViews":{"reviewer":{"view":"blind"}},"steps":[{"name":"end","from":"open","to":"done","needs":[{"kind":"answer","roles":["reviewer"],"shape":"ans"}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#;
+    const SPEC: &str = r#"{"format":"telar.spec/1","name":"read-scope","governedBy":"ops","schemas":{"str":{"kind":"string","nonEmpty":true},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"ref","schema":"str"}}}},"d":{"kind":"struct","fields":{}},"out":{"kind":"struct","fields":{"project":{"schema":{"kind":"ref","schema":"str"}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"lineage"},"builder":{"view":"lineage"},"reviewer":{"view":"lineage"}},"checks":{},"actions":{},"messages":{},"root":"area","protocols":{"area":{"states":["open","done"],"start":"open","final":["done"],"data":"out","children":["outcome"],"steps":[{"name":"end","from":"open","to":"done","needs":[{"kind":"answer","roles":["lead"],"shape":"ans"}],"then":[]}]},"outcome":{"states":["open","done"],"start":"open","final":["done"],"data":"out","children":["reading"],"steps":[{"name":"end","from":"open","to":"done","needs":[{"kind":"answer","roles":["builder"],"shape":"ans"}],"then":[]}]},"reading":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"roleViews":{"reviewer":{"view":"blind"}},"steps":[{"name":"end","from":"open","to":"done","needs":[{"kind":"answer","roles":["reviewer"],"shape":"ans"}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{},"bindings":{"lead":{"by":"field","field":"project"}}}}"#;
 
     const NOTHING: [&str; 0] = [];
 
@@ -61,10 +61,10 @@ mod tests {
             (Box::new(NoEvaluators), None),
         )
         .unwrap();
-        let c1 = open(&mut eng, "area", None, None);
+        let c1 = open(&mut eng, "area", None, Some("alpha"));
         let c2 = open(&mut eng, "outcome", Some(&c1), Some("alpha"));
         let c3 = open(&mut eng, "reading", Some(&c2), None);
-        let c4 = open(&mut eng, "area", None, None);
+        let c4 = open(&mut eng, "area", None, Some("beta"));
         let c5 = open(&mut eng, "outcome", Some(&c4), Some("beta"));
         let project = SeatKey::Field {
             field: FieldName::new("project").unwrap(),

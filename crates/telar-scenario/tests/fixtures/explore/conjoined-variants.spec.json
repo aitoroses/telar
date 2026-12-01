@@ -15,5 +15,5 @@
   "protocols": {
     "loop": {"states": ["open", "done"], "start": "open", "final": ["done"], "data": "empty", "children": [], "steps": [{"name": "again", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["lead"], "shape": "pick", "variants": ["Again"]}, {"kind": "answer", "roles": ["lead"], "shape": "pick", "variants": ["Finish"]}], "then": []}]}
   },
-  "roster": {"seating": {}, "caps": {}, "grants": {}}
+  "roster": {"bindings":{"lead":{"by":"all"}},"seating": {}, "caps": {}, "grants": {}}
 }

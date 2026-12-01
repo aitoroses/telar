@@ -18,12 +18,19 @@ use telar_core::world::{EvaluatorRegistry, TimestampMs};
 
 fn spec(roles: &Value, messages: &Value, protocols: &Value) -> Value {
     let variant = json!({"kind": "struct", "fields": {}});
+    let by_all: serde_json::Map<String, Value> = roles
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, decl)| decl["view"] == "all")
+        .map(|(name, _)| (name.clone(), json!({"by": "all"})))
+        .collect();
     json!({"format": "telar.spec/1", "name": "explore-unit", "governedBy": "ops",
         "schemas": {"empty": {"kind": "struct", "fields": {}},
             "pick": {"kind": "union", "tag": "_tag", "variants": {"A": variant, "B": variant}}},
         "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
         "roles": roles, "checks": {}, "actions": {}, "messages": messages,
-        "root": "job", "protocols": protocols, "roster": {"seating": {}, "caps": {}, "grants": {}}})
+        "root": "job", "protocols": protocols, "roster": {"seating": {}, "bindings": by_all, "caps": {}, "grants": {}}})
 }
 
 fn answer(role: &str, shape: &str, variant: Option<&str>) -> Value {

@@ -535,7 +535,7 @@ mod tests {
                 "roles": { "owner": { "view": "all" } },
                 "checks": {}, "actions": {}, "messages": {}, "root": "conv",
                 "protocols": { "conv": { "states": ["open", "done"], "start": "open", "final": ["done"], "data": "c-data", "children": [], "steps": [{ "name": "submit", "from": "open", "to": "done", "needs": [{ "kind": "answer", "roles": ["owner"], "shape": "std-brief" }], "then": [] }] } },
-                "roster": { "seating": {}, "caps": {}, "grants": {} }
+                "roster": { "seating": {}, "bindings": { "owner": { "by": "all" } }, "caps": {}, "grants": {} }
             },
             "world": { "seats": { "owner": [{ "onCase": "$c1", "onShape": "std-brief", "payload": parity["valid"][0]["payload"] }] } },
             "steps": [
