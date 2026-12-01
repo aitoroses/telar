@@ -8,7 +8,7 @@ mod source;
 pub use self::granted::{Granted, GrantedBridge, NamedBridge, PieceId, exchange_granted};
 pub use self::nudge::{
     NudgePhase, PassOutcome, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord,
-    decide_pass, short_digest,
+    decide_pass, initial_told_record, short_digest,
 };
 pub use self::process::{
     ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, GrantedProcess, GrantedRequest, ProcessExecutor,

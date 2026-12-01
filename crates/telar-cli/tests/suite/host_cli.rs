@@ -1981,4 +1981,71 @@ export default {{
         assert_eq!(displaced["seats"], json!([]));
         assert!(world.read_log().contains("ARCHIVE thread=thread-1"));
     }
+
+    fn write_standing_all_config(world: &FakeWorld, runner_bin: &Path, initial_cases: &str) {
+        let bin = runner_bin.to_str().unwrap();
+        let cfg = format!(
+            concat!(
+                "import {{ workSpec }} from \"./installation.js\";\n",
+                "const spec = {{\n",
+                "  ...workSpec,\n",
+                "  protocols: {{ work: {{ states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], standing: [\"open\"], data: \"open\", children: [],\n",
+                "    steps: [{{ name: \"finish\", from: \"open\", to: \"done\", needs: [{{ kind: \"answer\", roles: [\"worker\"], shape: \"empty\" }}], then: [] }}] }} }},\n",
+                "  roster: {{ seating: {{}}, bindings: {{ worker: {{ by: \"all\" }} }}, caps: {{}},\n",
+                "    grants: {{ acme: {{ process: [{{ executable: {bin:?}, argsPrefix: [] }}] }} }} }},\n",
+                "}};\n",
+                "export default {{ name: \"acme\", spec, initialCases: [{initial_cases}],\n",
+                "  seating: {{ runner: \"acme/runner/fake/1\", options: {{ bin: {bin:?} }} }} }};\n",
+            ),
+            bin = bin,
+            initial_cases = initial_cases,
+        );
+        fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    #[test]
+    fn standing_seat_boots_standby_suppresses_shrink_echo_and_wakes_on_new_standing_case() {
+        let world = FakeWorld::new("host-standing-standby-no-echo");
+        write_installation_module(&world);
+        let runner_bin = write_fake_runner(&world);
+        let c1 = r#"{ kind: "open", protocol: "work", data: { title: "Area" } }"#;
+        let c2 = r#"{ kind: "open", protocol: "work", data: { title: "Conv 1" } }"#;
+        let c3 = r#"{ kind: "open", protocol: "work", data: { title: "Conv 2" } }"#;
+
+        write_standing_all_config(&world, &runner_bin, &format!("{c1}, {c2}"));
+        let booted = world.host_once();
+        assert_eq!(booted["stuckSeats"], json!([]));
+        let spawn = world
+            .read_log()
+            .lines()
+            .find(|l| l.starts_with("SPAWN "))
+            .unwrap_or_else(|| panic!("missing SPAWN in {}", world.read_log()))
+            .to_owned();
+        assert!(
+            spawn.contains("you are seated and standing by (no immediate action needed until a person messages you or new work arrives)."),
+            "expected standby prompt on boot: {spawn}"
+        );
+        assert!(
+            !spawn.contains("you have work."),
+            "unexpected work prompt: {spawn}"
+        );
+        assert_eq!(tell_lines(&world).len(), 0);
+
+        answer_empty(&world, "acme/s-000001", "c-000002");
+        set_fake_thread(&world, "idle", 1);
+        assert_eq!(world.host_once()["stuckSeats"], json!([]));
+        assert_eq!(tell_lines(&world).len(), 0);
+
+        write_standing_all_config(&world, &runner_bin, &format!("{c1}, {c2}, {c3}"));
+        assert_eq!(world.host_once()["stuckSeats"], json!([]));
+        let tells = tell_lines(&world);
+        assert_eq!(tells.len(), 1);
+        assert!(tells[0].contains("you have work."), "{}", tells[0]);
+        assert!(tells[0].contains("c-000003"), "{}", tells[0]);
+
+        answer_empty(&world, "acme/s-000001", "c-000003");
+        set_fake_thread(&world, "idle", 2);
+        assert_eq!(world.host_once()["stuckSeats"], json!([]));
+        assert_eq!(tell_lines(&world).len(), 1);
+    }
 }

@@ -49,6 +49,20 @@ impl SeatWork {
         })?;
         Ok(sha256_bytes_hex(canonical.as_bytes()))
     }
+
+    pub fn debt_digests(&self) -> Result<Vec<String>, HostStdError> {
+        let mut digests = Vec::with_capacity(self.debts.len());
+        for debt in &self.debts {
+            let value = debt.to_value();
+            let canonical = canonicalize_json(&value).map_err(|err| HostStdError::Digest {
+                message: err.to_string(),
+            })?;
+            digests.push(sha256_bytes_hex(canonical.as_bytes()));
+        }
+        digests.sort();
+        digests.dedup();
+        Ok(digests)
+    }
 }
 
 #[must_use]
@@ -73,11 +87,16 @@ pub struct ToldRecord {
     pub digest: String,
     pub told_turn: String,
     pub phase: NudgePhase,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub debt_digests: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standing_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TellKind {
     Work,
+    Standby,
     Rewake,
 }
 
@@ -98,6 +117,23 @@ pub enum PassOutcome {
     },
 }
 
+pub fn initial_told_record(
+    work: &SeatWork,
+    thread: String,
+    digest: String,
+    told_turn: String,
+) -> Result<ToldRecord, HostStdError> {
+    Ok(ToldRecord {
+        seat: work.seat.clone(),
+        thread,
+        digest,
+        told_turn,
+        phase: NudgePhase::WokenOnce,
+        debt_digests: work.debt_digests()?,
+        standing_only: work.standing_only,
+    })
+}
+
 pub fn decide_pass(
     prev: Option<&ToldRecord>,
     work: &SeatWork,
@@ -108,21 +144,50 @@ pub fn decide_pass(
     }
     let digest = work.digest()?;
     if !work.has_work() {
-        let record = make_record(work, thread, digest, NudgePhase::Clear);
+        let record = make_record(work, thread, digest, NudgePhase::Clear, Vec::new());
         if prev.is_some_and(|p| p == &record) {
             return Ok(PassOutcome::NoOp);
         }
         return Ok(PassOutcome::RecordOnly { record });
     }
-    let Some(prior) = prev.filter(|p| p.digest == digest) else {
-        let record = make_record(work, thread, digest.clone(), NudgePhase::WokenOnce);
-        return Ok(PassOutcome::Tell {
-            kind: TellKind::Work,
+    let debt_digests = work.debt_digests()?;
+    if let Some(prior) = prev.filter(|p| p.digest == digest) {
+        return Ok(decide_same_digest(
+            prior,
+            work,
+            thread,
             digest,
-            record,
-        });
-    };
-    Ok(decide_same_digest(prior, work, thread, digest))
+            debt_digests,
+        ));
+    }
+    if prev.is_some_and(|prior| is_known_standing_shrink(prior, work, &debt_digests)) {
+        let record = make_record(work, thread, digest, NudgePhase::WokenOnce, debt_digests);
+        return Ok(PassOutcome::RecordOnly { record });
+    }
+    let record = make_record(
+        work,
+        thread,
+        digest.clone(),
+        NudgePhase::WokenOnce,
+        debt_digests,
+    );
+    Ok(PassOutcome::Tell {
+        kind: TellKind::Work,
+        digest,
+        record,
+    })
+}
+
+fn is_known_standing_shrink(prior: &ToldRecord, work: &SeatWork, current_debts: &[String]) -> bool {
+    prior.standing_only
+        && work.standing_only
+        && work.unread.is_empty()
+        && matches!(prior.phase, NudgePhase::WokenOnce | NudgePhase::Rewoken)
+        && !current_debts.is_empty()
+        && current_debts.len() < prior.debt_digests.len()
+        && current_debts
+            .iter()
+            .all(|d| prior.debt_digests.binary_search(d).is_ok())
 }
 
 fn decide_same_digest(
@@ -130,12 +195,19 @@ fn decide_same_digest(
     work: &SeatWork,
     thread: &ThreadSnapshot,
     digest: String,
+    debt_digests: Vec<String>,
 ) -> PassOutcome {
     if prior.phase == NudgePhase::Stuck {
         return PassOutcome::NoOp;
     }
     if prior.phase == NudgePhase::Clear {
-        let record = make_record(work, thread, digest.clone(), NudgePhase::WokenOnce);
+        let record = make_record(
+            work,
+            thread,
+            digest.clone(),
+            NudgePhase::WokenOnce,
+            debt_digests,
+        );
         return PassOutcome::Tell {
             kind: TellKind::Work,
             digest,
@@ -146,12 +218,18 @@ fn decide_same_digest(
         return PassOutcome::NoOp;
     }
     if work.standing_only {
-        let record = make_record(work, thread, digest, NudgePhase::WokenOnce);
+        let record = make_record(work, thread, digest, NudgePhase::WokenOnce, debt_digests);
         return PassOutcome::RecordOnly { record };
     }
     match prior.phase {
         NudgePhase::WokenOnce => {
-            let record = make_record(work, thread, digest.clone(), NudgePhase::Rewoken);
+            let record = make_record(
+                work,
+                thread,
+                digest.clone(),
+                NudgePhase::Rewoken,
+                debt_digests,
+            );
             PassOutcome::Tell {
                 kind: TellKind::Rewake,
                 digest,
@@ -159,7 +237,7 @@ fn decide_same_digest(
             }
         }
         NudgePhase::Rewoken => {
-            let record = make_record(work, thread, digest, NudgePhase::Stuck);
+            let record = make_record(work, thread, digest, NudgePhase::Stuck, debt_digests);
             PassOutcome::MarkStuck { record }
         }
         NudgePhase::Clear | NudgePhase::Stuck => PassOutcome::NoOp,
@@ -171,6 +249,7 @@ fn make_record(
     thread: &ThreadSnapshot,
     digest: String,
     phase: NudgePhase,
+    debt_digests: Vec<String>,
 ) -> ToldRecord {
     ToldRecord {
         seat: work.seat.clone(),
@@ -178,6 +257,8 @@ fn make_record(
         digest,
         told_turn: thread.turn_marker.clone(),
         phase,
+        debt_digests,
+        standing_only: work.standing_only,
     }
 }
 
@@ -488,5 +569,155 @@ mod tests {
         assert_eq!(transitioned.phase, NudgePhase::WokenOnce);
         assert_ne!(transitioned.digest, woken.digest);
         assert_ne!(blocking.digest().unwrap(), standing.digest().unwrap());
+    }
+
+    fn standing_cases(cases: &[&str]) -> SeatWork {
+        SeatWork {
+            seat: String::from("s-000001"),
+            debts: cases
+                .iter()
+                .map(|c| parse_exact_json(&format!(r#"{{"case":"{c}","shape":"open"}}"#)).unwrap())
+                .collect(),
+            unread: Vec::new(),
+            standing_only: true,
+        }
+    }
+
+    #[test]
+    fn standing_only_shrink_records_without_tell_and_growth_wakes() {
+        let two = standing_cases(&["c-1", "c-2"]);
+        let PassOutcome::Tell {
+            kind: TellKind::Work,
+            record: first,
+            ..
+        } = decide_pass(None, &two, &idle("0")).unwrap()
+        else {
+            panic!("expected initial standing wake");
+        };
+
+        let one = standing_cases(&["c-1"]);
+        let outcome = decide_pass(Some(&first), &one, &idle("1")).unwrap();
+        let PassOutcome::RecordOnly { record: shrunk } = outcome else {
+            panic!("expected RecordOnly on standing shrink, got {outcome:?}");
+        };
+        assert_eq!(shrunk.phase, NudgePhase::WokenOnce);
+        assert_eq!(shrunk.digest, one.digest().unwrap());
+        assert_eq!(shrunk.debt_digests, one.debt_digests().unwrap());
+        assert_ne!(shrunk.digest, first.digest);
+
+        let grown = standing_cases(&["c-1", "c-3"]);
+        let outcome = decide_pass(Some(&shrunk), &grown, &idle("2")).unwrap();
+        let PassOutcome::Tell {
+            kind: TellKind::Work,
+            ..
+        } = outcome
+        else {
+            panic!("expected TellKind::Work on standing growth, got {outcome:?}");
+        };
+
+        let reopened = standing_cases(&["c-1", "c-2"]);
+        let outcome = decide_pass(Some(&shrunk), &reopened, &idle("2")).unwrap();
+        assert!(matches!(
+            outcome,
+            PassOutcome::Tell {
+                kind: TellKind::Work,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn shrunk_standing_debt_with_unread_message_wakes() {
+        let two = standing_cases(&["c-1", "c-2"]);
+        let PassOutcome::Tell { record: first, .. } = decide_pass(None, &two, &idle("0")).unwrap()
+        else {
+            panic!("expected initial wake");
+        };
+        let with_unread = SeatWork {
+            unread: vec![parse_exact_json(r#"{"message":"f-1"}"#).unwrap()],
+            standing_only: true,
+            ..standing_cases(&["c-1"])
+        };
+        let outcome = decide_pass(Some(&first), &with_unread, &idle("1")).unwrap();
+        assert!(matches!(
+            outcome,
+            PassOutcome::Tell {
+                kind: TellKind::Work,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn blocking_woken_or_rewoken_to_standing_emits_work() {
+        let blocking = work_with_debt("note");
+        let PassOutcome::Tell {
+            record: woken_once, ..
+        } = decide_pass(None, &blocking, &idle("0")).unwrap()
+        else {
+            panic!("expected initial blocking wake");
+        };
+        let PassOutcome::Tell {
+            kind: TellKind::Rewake,
+            record: rewoken,
+            ..
+        } = decide_pass(Some(&woken_once), &blocking, &idle("1")).unwrap()
+        else {
+            panic!("expected blocking rewake");
+        };
+
+        let standing = standing_work("note");
+        assert_eq!(standing.debts, blocking.debts);
+
+        for (label, prior) in [("WokenOnce", &woken_once), ("Rewoken", &rewoken)] {
+            let outcome = decide_pass(Some(prior), &standing, &idle("2")).unwrap();
+            let PassOutcome::Tell {
+                kind: TellKind::Work,
+                record,
+                ..
+            } = outcome
+            else {
+                panic!("expected TellKind::Work from blocking {label}, got {outcome:?}");
+            };
+            assert!(record.standing_only);
+            assert_eq!(record.phase, NudgePhase::WokenOnce);
+            assert_eq!(record.digest, standing.digest().unwrap());
+        }
+
+        let blocking_two = SeatWork {
+            standing_only: false,
+            ..standing_cases(&["c-1", "c-2"])
+        };
+        let PassOutcome::Tell {
+            record: woken_two, ..
+        } = decide_pass(None, &blocking_two, &idle("0")).unwrap()
+        else {
+            panic!("expected initial two-debt blocking wake");
+        };
+        let shrunk_standing = standing_cases(&["c-1"]);
+        assert!(matches!(
+            decide_pass(Some(&woken_two), &shrunk_standing, &idle("1")).unwrap(),
+            PassOutcome::Tell {
+                kind: TellKind::Work,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn legacy_told_record_without_debt_digests_deserializes_and_wakes_safely() {
+        let raw = r#"{"seat":"s-000001","thread":"thread-1","digest":"legacy-digest","toldTurn":"turn:0","phase":"woken-once"}"#;
+        let legacy: ToldRecord = serde_json::from_str(raw).unwrap();
+        assert_eq!(legacy.debt_digests, Vec::<String>::new());
+        assert!(!legacy.standing_only);
+        let one = standing_cases(&["c-1"]);
+        let outcome = decide_pass(Some(&legacy), &one, &idle("1")).unwrap();
+        assert!(matches!(
+            outcome,
+            PassOutcome::Tell {
+                kind: TellKind::Work,
+                ..
+            }
+        ));
     }
 }
