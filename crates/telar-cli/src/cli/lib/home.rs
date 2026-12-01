@@ -73,7 +73,7 @@ impl CliEnv {
     clippy::disallowed_methods,
     reason = "environment configuration is read once at the CLI edge"
 )]
-fn read_env(key: &str) -> Option<String> {
+pub(super) fn read_env(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.is_empty())
 }
 

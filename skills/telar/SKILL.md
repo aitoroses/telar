@@ -49,7 +49,7 @@ Run these with no `TELAR_SEAT`, from under the directory of `telar.config.ts` or
 
 ## Seat verbs
 
-The host gives your seat `TELAR_SEAT`. Every verb below reads it.
+The host gives your seat `TELAR_SEAT`. Every verb below reads it. If `TELAR_SEAT` is not set, a verb acts as the seat whose runner declared an identity that this environment matches (for example `BB_THREAD_ID`). If several seats match, it refuses with `AMBIGUOUS_SEAT`.
 
 1. Show your view.
 

@@ -243,7 +243,8 @@ const DEFAULT_SEAT: RunnerSeatRef = {
   binding: { kind: "case", case_id: "c-000001" },
 };
 const RUNNER_STATES: ReadonlySet<string> = new Set(["working", "idle", "ended"]);
-const REPORT_KEYS: ReadonlySet<string> = new Set(["ref", "state", "holder", "work"]);
+const REPORT_KEYS: ReadonlySet<string> = new Set(["ref", "state", "holder", "identity", "work"]);
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const WORK_KEYS: ReadonlySet<string> = new Set(["id", "startedAt", "endedAt", "evidence"]);
 const refuseRead = (): never => {
   throw new PowerError("GRANT_REFUSED", "read is not granted");
@@ -311,6 +312,22 @@ function checkRunnerReport(
         out.push({ rule: "holder", message: `${rule} holder[${JSON.stringify(k)}] empty` });
     }
   }
+  const identity: unknown = r.identity;
+  if (
+    identity !== undefined &&
+    !(
+      isRec(identity) &&
+      typeof identity["env"] === "string" &&
+      ENV_NAME.test(identity["env"]) &&
+      typeof identity["value"] === "string" &&
+      identity["value"].length > 0 &&
+      Object.keys(identity).every((k) => k === "env" || k === "value")
+    )
+  )
+    out.push({
+      rule: "identity",
+      message: `${rule} identity must be { env: <variable name>, value: <non-empty> }`,
+    });
   if (r.work !== undefined && !Array.isArray(r.work))
     out.push({ rule: "work", message: `${rule} work must be an array` });
   else for (const item of r.work ?? []) checkWorkItem(item, seen, out);

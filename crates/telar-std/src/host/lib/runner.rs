@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use std::collections::BTreeMap;
 use telar_core::case::{Engine, EngineError};
 use telar_core::protocol::{NonEmptyString, parse_exact_json};
-use telar_core::seat::{SeatId, SeatKey};
+use telar_core::seat::{SeatId, SeatIdentity, SeatKey};
 use telar_core::trail::{Entry, TrailStore, Work, WorkEvidence};
 use telar_core::world::Clock;
 
@@ -72,7 +72,31 @@ struct WireReport {
     #[serde(default)]
     holder: BTreeMap<String, String>,
     #[serde(default)]
+    identity: Option<WireIdentity>,
+    #[serde(default)]
     work: Vec<WireWork>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireIdentity {
+    env: String,
+    value: String,
+}
+
+impl WireIdentity {
+    fn into_identity(self) -> Option<SeatIdentity> {
+        let mut chars = self.env.chars();
+        let named = chars
+            .next()
+            .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+            && chars.all(|c| c == '_' || c.is_ascii_alphanumeric());
+        named.then_some(())?;
+        Some(SeatIdentity {
+            env: NonEmptyString::new(&self.env).ok()?,
+            value: NonEmptyString::new(&self.value).ok()?,
+        })
+    }
 }
 
 impl WireWork {
@@ -103,6 +127,7 @@ pub struct RunnerReport {
     pub runner_ref: String,
     pub state: RunnerState,
     pub holder: BTreeMap<String, String>,
+    pub identity: Option<SeatIdentity>,
     pub work: Vec<Work>,
 }
 
@@ -162,10 +187,9 @@ pub fn hold_ref<S: TrailStore, C: Clock>(
     seat_id: &SeatId,
     runner_ref: Option<&str>,
 ) -> Result<Vec<Entry>, EngineError> {
-    let mut holder = engine
-        .seats()
-        .get(seat_id)
-        .map_or_default(|seat| seat.holder().clone());
+    let seat = engine.seats().get(seat_id);
+    let mut holder = seat.map_or_default(|seat| seat.holder().clone());
+    let identity = seat.and_then(|seat| seat.identity().cloned());
     let Ok(key) = NonEmptyString::new(RUNNER_REF_KEY) else {
         return Ok(Vec::new());
     };
@@ -173,7 +197,7 @@ pub fn hold_ref<S: TrailStore, C: Clock>(
         Some(value) => holder.insert(key, value),
         None => holder.remove(&key),
     };
-    engine.hold_seat(seat_id, holder)
+    engine.hold_seat(seat_id, holder, identity)
 }
 
 pub fn record_report<S: TrailStore, C: Clock>(
@@ -193,10 +217,12 @@ fn hold_reported<S: TrailStore, C: Clock>(
     seat_id: &SeatId,
     report: &RunnerReport,
 ) -> Result<Vec<Entry>, EngineError> {
-    let mut holder = engine
-        .seats()
-        .get(seat_id)
-        .map_or_default(|seat| seat.holder().clone());
+    let seat = engine.seats().get(seat_id);
+    let mut holder = seat.map_or_default(|seat| seat.holder().clone());
+    let identity = report
+        .identity
+        .clone()
+        .or_else(|| seat.and_then(|seat| seat.identity().cloned()));
     let reported = report
         .holder
         .iter()
@@ -207,7 +233,7 @@ fn hold_reported<S: TrailStore, C: Clock>(
             holder.insert(k, v);
         }
     }
-    engine.hold_seat(seat_id, holder)
+    engine.hold_seat(seat_id, holder, identity)
 }
 
 pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
@@ -229,10 +255,21 @@ pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
         .map(WireWork::into_work)
         .collect::<Result<Vec<_>, _>>()
         .map_err(invalid)?;
+    let identity = wire
+        .identity
+        .map(|wire| {
+            wire.into_identity().ok_or_else(|| {
+                invalid(String::from(
+                    "report.identity requires an environment variable name as env and a non-empty value",
+                ))
+            })
+        })
+        .transpose()?;
     Ok(RunnerReport {
         runner_ref: wire.runner_ref,
         state: wire.state,
         holder: wire.holder,
+        identity,
         work,
     })
 }
@@ -287,6 +324,7 @@ mod tests {
             runner_ref: String::from("thread-1"),
             state: RunnerState::Working,
             holder: BTreeMap::from([(String::from("runner"), String::from("fake"))]),
+            identity: None,
             work: Vec::new(),
         });
         assert_eq!(state.completed_turns, 0);
@@ -301,12 +339,14 @@ mod tests {
             runner_ref: String::from("thread-1"),
             state: RunnerState::Idle,
             holder: BTreeMap::new(),
+            identity: None,
             work: vec![w.clone()],
         }));
         assert!(!state.apply_poll(&RunnerReport {
             runner_ref: String::from("thread-1"),
             state: RunnerState::Idle,
             holder: BTreeMap::new(),
+            identity: None,
             work: vec![w],
         }));
         assert_eq!(state.completed_turns, 1);

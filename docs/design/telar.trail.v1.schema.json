@@ -155,7 +155,8 @@
           {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "all"}}}
         ]},
         "labels": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/name"}, "additionalProperties": {"$ref": "#/$defs/name"}},
-        "holder": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/text"}, "additionalProperties": {"$ref": "#/$defs/text"}, "description": "Who holds the seat, as its runner reported (runner, model, effort, account, runtime, thread). A later seat-bound for the same seat changes only this. seat-bound may repeat for one seat when its holder changes. A reader attributes a fact to the holder as of that fact (the newest seat-bound for the seat with seq ≤ the fact's seq), never to every seat-bound and never to the latest."}
+        "holder": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/text"}, "additionalProperties": {"$ref": "#/$defs/text"}, "description": "Who holds the seat, as its runner reported (runner, model, effort, account, runtime, thread). A later seat-bound for the same seat changes only this. seat-bound may repeat for one seat when its holder changes. A reader attributes a fact to the holder as of that fact (the newest seat-bound for the seat with seq ≤ the fact's seq), never to every seat-bound and never to the latest."},
+        "identity": {"type": "object", "additionalProperties": false, "required": ["env", "value"], "properties": {"env": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"}, "value": {"$ref": "#/$defs/text"}}, "description": "The identity the seat's runner declared (ADR 0051 §6): a command whose environment variable env equals value resolves to this seat when TELAR_SEAT is unset. A later seat-bound may change it with the holder. Absent when the runner declared none."}
       }
     },
     "seat-closed": {

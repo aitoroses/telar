@@ -8,7 +8,7 @@ use crate::protocol::{
     JsonNumber, LabelKey, LabelValue, MessageKindName, NonEmptyString, ProtocolName, RecordMode,
     RoleName, StepName,
 };
-use crate::seat::{LEGACY_SCOPE_FIELD, SeatHolder, SeatId, SeatKey, SeatLabels};
+use crate::seat::{LEGACY_SCOPE_FIELD, SeatHolder, SeatId, SeatIdentity, SeatKey, SeatLabels};
 use core::fmt::Display;
 use std::collections::BTreeMap;
 
@@ -210,7 +210,7 @@ fn parse_role_availability(o: Obj<'_>) -> Result<Fact, TrailError> {
 }
 
 fn parse_seat_bound(o: Obj<'_>) -> Result<Fact, TrailError> {
-    o.allow(&["seat_id", "role", "binding", "labels", "holder"])?;
+    o.allow(&["seat_id", "role", "binding", "labels", "holder", "identity"])?;
     let b = o.obj("binding")?;
     let binding = match b.str("kind")? {
         "case" => SeatKey::Case {
@@ -243,7 +243,20 @@ fn parse_seat_bound(o: Obj<'_>) -> Result<Fact, TrailError> {
         binding,
         labels: parse_seat_labels(o)?,
         holder: parse_seat_holder(o)?,
+        identity: parse_seat_identity(o)?,
     })
+}
+
+fn parse_seat_identity(o: Obj<'_>) -> Result<Option<SeatIdentity>, TrailError> {
+    if !o.0.contains_key("identity") {
+        return Ok(None);
+    }
+    let identity = o.obj("identity")?;
+    identity.allow(&["env", "value"])?;
+    Ok(Some(SeatIdentity {
+        env: identity.id("env", NonEmptyString::new)?,
+        value: identity.id("value", NonEmptyString::new)?,
+    }))
 }
 
 fn parse_seat_holder(o: Obj<'_>) -> Result<SeatHolder, TrailError> {
@@ -473,22 +486,37 @@ fn insert_strings<'a>(
     }
 }
 
-pub(super) fn write_t5a_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
-    if let Fact::SeatBound {
+fn write_seat_bound(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
+    let Fact::SeatBound {
         seat_id: sid,
         role: r,
         binding,
         labels,
         holder,
+        identity,
     } = fact
-    {
-        map.insert("seat_id".to_owned(), s(sid.as_str()));
-        map.insert("role".to_owned(), s(r.as_str()));
-        map.insert("binding".to_owned(), enc_binding(binding));
-        let labels = labels.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-        insert_strings(map, "labels", labels);
-        let holder = holder.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-        insert_strings(map, "holder", holder);
+    else {
+        return;
+    };
+    map.insert("seat_id".to_owned(), s(sid.as_str()));
+    map.insert("role".to_owned(), s(r.as_str()));
+    map.insert("binding".to_owned(), enc_binding(binding));
+    let labels = labels.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    insert_strings(map, "labels", labels);
+    let holder = holder.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    insert_strings(map, "holder", holder);
+    if let Some(identity) = identity {
+        let pair = [
+            ("env", identity.env.as_str()),
+            ("value", identity.value.as_str()),
+        ];
+        insert_strings(map, "identity", pair.into_iter());
+    }
+}
+
+pub(super) fn write_t5a_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
+    if let Fact::SeatBound { .. } = fact {
+        write_seat_bound(fact, map);
         return;
     }
     if let Fact::SeatClosed { seat_id: sid } = fact {

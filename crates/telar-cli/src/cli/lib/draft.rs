@@ -2,6 +2,7 @@ use super::context::Context;
 use super::home::{CliEnv, InstallationHome};
 use super::plugins::{InstallationSource, load_plugins_from};
 use super::refusal::{cli_refusal, render_refusal};
+use super::seat_identity::with_identity_seat;
 use super::{Streams, default_evaluators, default_validators, grant_for_path};
 use core::slice;
 use serde_json::{Map, Value, json};
@@ -381,8 +382,11 @@ pub(super) fn cmd_answer<O: Write, E: Write>(
 
 fn seat_home(cli_env: &CliEnv) -> Result<(SeatAddress, InstallationHome), String> {
     let context = Context::resolve(cli_env).map_err(|refusal| render_refusal(&refusal))?;
+    let context = with_identity_seat(context, cli_env)?;
     let Some(address) = context.seat() else {
-        return Err(String::from("INVALID_SEAT: TELAR_SEAT is not set"));
+        return Err(String::from(
+            "INVALID_SEAT: TELAR_SEAT is not set and no seat declared this environment's identity",
+        ));
     };
     let home = context
         .home(cli_env)

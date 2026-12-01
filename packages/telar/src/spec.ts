@@ -45,6 +45,7 @@ export {
   type RunnerId,
   type RunnerIdOf,
   type RunnerHolder,
+  type RunnerIdentity,
   type RunnerOptionIssue,
   type RunnerOptionValidation,
   type RunnerOptionsOf,

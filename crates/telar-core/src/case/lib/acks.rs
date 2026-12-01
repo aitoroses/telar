@@ -773,6 +773,7 @@ fn recorded_input_with_engine_ids(
         binding,
         labels,
         holder,
+        identity,
     } = fact
         && !staged.table.seats.contains_key(seat_id)
     {
@@ -782,6 +783,7 @@ fn recorded_input_with_engine_ids(
             binding: binding.clone(),
             labels: labels.clone(),
             holder: holder.clone(),
+            identity: identity.clone(),
         };
     }
     fact.clone()

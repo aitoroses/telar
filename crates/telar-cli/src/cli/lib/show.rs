@@ -9,6 +9,7 @@ use super::home::{
 };
 use super::plugins::InstallationSource;
 use super::refusal::{cli_refusal, render_refusal};
+use super::seat_identity::with_identity_seat;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
@@ -60,6 +61,10 @@ pub(super) fn cmd_show<O: Write, E: Write>(
 ) -> io::Result<ExitCode> {
     let res = Context::resolve(cli_env)
         .map_err(|refusal| render_refusal(&refusal))
+        .and_then(|context| match args {
+            ShowArgs::Status => Ok(context),
+            ShowArgs::Show | ShowArgs::Read(_) => with_identity_seat(context, cli_env),
+        })
         .and_then(|context| match (args, context.seat()) {
             (ShowArgs::Status, None) => host_status(&context, cli_env, streams.err),
             (ShowArgs::Status, Some(_)) => Err(render_refusal(&cli_refusal(

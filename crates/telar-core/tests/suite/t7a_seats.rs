@@ -9,7 +9,7 @@ mod tests {
         LabelValue, NonEmptyString, ProtocolName, RoleName, SpecProblem, StoredInstallationSpec,
         ValidatorRegistry, canonicalize_json, parse_exact_json, sha256_hex,
     };
-    use telar_core::seat::{SeatHolder, SeatId, SeatKey, SeatLabels};
+    use telar_core::seat::{SeatHolder, SeatId, SeatIdentity, SeatKey, SeatLabels};
     use telar_core::trail::MemoryTrailStore;
     use telar_core::trail::{CanonicalUtc, Fact, StoredEntry, TrailStore, Work, WorkEvidence};
     use telar_core::world::TimestampMs;
@@ -369,10 +369,13 @@ mod tests {
         let case = open(&mut eng, "alpha");
         let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
         let opus = holder(&[("model", "claude-opus-5-5"), ("thread", "t-1")]);
-        assert_eq!(eng.hold_seat(&cheap, opus.clone()).unwrap().len(), 1);
-        assert_eq!(eng.hold_seat(&cheap, opus.clone()).unwrap().len(), 0);
+        assert_eq!(eng.hold_seat(&cheap, opus.clone(), None).unwrap().len(), 1);
+        assert_eq!(eng.hold_seat(&cheap, opus.clone(), None).unwrap().len(), 0);
         let sonnet = holder(&[("model", "sonnet"), ("thread", "t-1")]);
-        assert_eq!(eng.hold_seat(&cheap, sonnet.clone()).unwrap().len(), 1);
+        assert_eq!(
+            eng.hold_seat(&cheap, sonnet.clone(), None).unwrap().len(),
+            1
+        );
         eng.admit_answer(&case, &cheap, State, &say("x"))
             .and_then(|admitted| eng.submit_answer(&cheap, admitted))
             .unwrap();
@@ -381,16 +384,54 @@ mod tests {
         assert_eq!(eng.seats().get(&cheap).unwrap().holder(), &sonnet);
         let unknown = SeatId::new("s-000099").unwrap();
         assert!(matches!(
-            eng.hold_seat(&unknown, opus),
+            eng.hold_seat(&unknown, opus, None),
             Err(EngineError::UnknownSeat { .. })
         ));
+    }
+
+    fn identity(value: &str) -> SeatIdentity {
+        SeatIdentity {
+            env: NonEmptyString::new("FAKE_THREAD").unwrap(),
+            value: NonEmptyString::new(value).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_declared_identity_finds_its_active_seat_and_replays() {
+        let mut eng = engine();
+        drop(open(&mut eng, "alpha"));
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        let strong = seat(&mut eng, "lead", rung("strong")).unwrap();
+        let held = holder(&[("thread", "t-1")]);
+        let t1 = Some(identity("t-1"));
+        assert_eq!(
+            eng.hold_seat(&cheap, held.clone(), t1.clone())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            eng.hold_seat(&cheap, held.clone(), t1.clone())
+                .unwrap()
+                .len(),
+            0
+        );
+        let is = |v: &'static str| move |id: &SeatIdentity| id.value.as_str() == v;
+        assert_eq!(eng.seats_with_identity(is("t-1")), vec![cheap.clone()]);
+        assert_eq!(eng.seats_with_identity(is("t-2")), Vec::<SeatId>::new());
+        let replayed = replay_from_store(eng.store(), eng.validators()).unwrap();
+        assert_eq!(replayed.seats(), eng.seats());
+        assert_eq!(eng.hold_seat(&strong, held, t1).unwrap().len(), 1);
+        assert_eq!(eng.seats_with_identity(is("t-1")).len(), 2);
+        eng.close_seat(&cheap).unwrap();
+        assert_eq!(eng.seats_with_identity(is("t-1")), vec![strong]);
     }
 
     #[test]
     fn replay_refuses_a_later_seat_bound_that_changes_more_than_the_holder() {
         let mut eng = engine();
         let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
-        eng.hold_seat(&cheap, holder(&[("model", "sonnet")]))
+        eng.hold_seat(&cheap, holder(&[("model", "sonnet")]), None)
             .unwrap();
         let relabelled = forged(&eng, |entry| {
             if entry.kind == "seat-bound" && entry.payload.get("holder").is_some() {

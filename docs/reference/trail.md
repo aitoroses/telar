@@ -57,7 +57,7 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 | `spec-adopted` | `NULL` | `previous`, `roster`, `class`, `by_seat` |
 | `rules-adopted` | `NULL` | `rules` (a `rules_artifacts.rules_hash`). Optional: `by_seat`, absent only in a trail's first batch, written by the configuration that created the trail |
 | `case-opened` | opened case | `case_id`, `protocol`, `origin` (`external`, `source`, `child-effect`, or `ack-missed`; a `source` origin's `(instance, key)` appears at most once on a trail), `data`. Optional: `parent`, `for_role`, `scope`, `links_bounds`, `tracks_delivery`, `send_origin`, `blind_case_bound` |
-| `seat-bound` | bound case for `case` binding, else `NULL` | `seat_id`, `role`, `binding`: the seat's key, the value its role's binding resolved to: `{kind: "case", case_id}`, `{kind: "all"}`, `{kind: "field", field, value}` or `{kind: "ancestor", protocol, case_id}`. A trail written before W68 may hold `{kind: "scope", scope}`, read as `{kind: "field", field: "scope", value: scope}`. Optional: `labels`, `holder` |
+| `seat-bound` | bound case for `case` binding, else `NULL` | `seat_id`, `role`, `binding`: the seat's key, the value its role's binding resolved to: `{kind: "case", case_id}`, `{kind: "all"}`, `{kind: "field", field, value}` or `{kind: "ancestor", protocol, case_id}`. A trail written before W68 may hold `{kind: "scope", scope}`, read as `{kind: "field", field: "scope", value: scope}`. Optional: `labels`, `holder`, `identity` |
 | `seat-closed` | `NULL` | `seat_id` |
 | `role-availability-changed` | `NULL` | `role`, `available`. Optional: `reason` |
 | `answer-recorded` | case | `case_id`, `seat_id`, `role`, `shape` (schema name, `bound-resolution`, or `ack`), `payload` |
@@ -91,6 +91,7 @@ A `seat-bound` fact carries two optional maps of string keys to string values:
 | --- | --- | --- |
 | `labels` | the binding | Authority. Each key and value must be one the role declares in `seatLabels`, and an answer need can require one ([ADR 0029](../adr/0029-a-seat-label-is-a-source-of-authority.md)). It never changes for a seat. |
 | `holder` | `telar host`, from each runner report's `holder` and `ref` | Who holds the seat: `runner`, `model`, `effort`, `account`, `runtime`, `thread`, and any other key the runner reports. `ref` is reserved: the host writes the report's `ref` there, and removes it when the runner ends the thread, so the trail is the one home of each seat's runner ref. A report whose `holder` carries `ref` is refused. `telar-core` does not interpret the holder, and it grants no authority. |
+| `identity` | `telar host`, from each runner report's `identity` | `{ env, value }`: the environment variable a command in the runner's thread reads and its value for this seat. A command with no `TELAR_SEAT` resolves to the active seat whose identity matches its environment ([Runners](runners.md)). |
 
 The holder changes as the runner reports it. A change is a new `seat-bound` fact for the same `seat_id`, with the same `role`, `binding` and `labels` and a different `holder`. The host merges each report into the holder on the trail: a key the report omits keeps its last value, and a report that changes nothing writes nothing.
 

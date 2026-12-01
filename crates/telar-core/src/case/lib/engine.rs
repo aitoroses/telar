@@ -29,8 +29,8 @@ use crate::protocol::{
     ProtocolSpec, RoleBinding, RoleName, RulesSpec, SchemaName, StateName, ValidatorRegistry,
 };
 use crate::seat::{
-    Principal, SeatError, SeatHolder, SeatId, SeatKey, SeatLabels, SeatPhase, SeatRecord, SeatView,
-    ValidatedSeatKey,
+    Principal, SeatError, SeatHolder, SeatId, SeatIdentity, SeatKey, SeatLabels, SeatPhase,
+    SeatRecord, SeatView, ValidatedSeatKey,
 };
 use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, Evidence, ExtensionObservation, ExtensionPoint,
@@ -1143,6 +1143,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             binding,
             labels,
             holder: SeatHolder::new(),
+            identity: None,
         };
         self.stage(&mut staged, "bind-seat", fact)?;
         let entries = self.commit_batch(staged)?;
@@ -1184,6 +1185,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         &mut self,
         seat_id: &SeatId,
         holder: SeatHolder,
+        identity: Option<SeatIdentity>,
     ) -> Result<Vec<Entry>, EngineError> {
         let seat = match self.reducer.table().seats.get(seat_id) {
             None => {
@@ -1196,7 +1198,9 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                     seat_id: seat_id.as_str().to_owned(),
                 });
             }
-            Some(s) if s.holder() == &holder => return Ok(Vec::new()),
+            Some(s) if s.holder() == &holder && s.identity() == identity.as_ref() => {
+                return Ok(Vec::new());
+            }
             Some(s) => s,
         };
         let fact = Fact::SeatBound {
@@ -1205,10 +1209,23 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             binding: seat.binding().clone(),
             labels: seat.labels().clone(),
             holder,
+            identity,
         };
         let mut staged = self.begin_batch()?;
         self.stage(&mut staged, "bind-seat", fact)?;
         self.commit_batch(staged)
+    }
+
+    #[must_use]
+    pub fn seats_with_identity(&self, declared: impl Fn(&SeatIdentity) -> bool) -> Vec<SeatId> {
+        self.reducer
+            .table()
+            .seats
+            .values()
+            .filter(|seat| seat.phase() == SeatPhase::Active)
+            .filter(|seat| seat.identity().is_some_and(&declared))
+            .map(|seat| seat.id().clone())
+            .collect()
     }
 
     pub fn close_seat(&mut self, seat_id: &SeatId) -> Result<Vec<Entry>, EngineError> {

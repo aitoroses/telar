@@ -153,6 +153,7 @@ pub(super) fn run_seat_nudge_pass(
 fn record_on_trail(ctx: &mut SeatPassCtx<'_>, report: &RunnerReport) -> Result<(), String> {
     let seat_id = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
     if report.holder.is_empty()
+        && report.identity.is_none()
         && report.work.is_empty()
         && recorded_ref(&ctx.trail.engine, &seat_id).as_deref() == Some(report.runner_ref.as_str())
     {
