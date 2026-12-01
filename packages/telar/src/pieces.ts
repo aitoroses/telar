@@ -360,57 +360,6 @@ interface ActionShape<Id extends ActionId, InName extends string, F extends Fiel
   readonly guide?: Guide | ((input: FieldHandlesOf<F>) => Guide) | undefined;
 }
 
-function buildAction<
-  Id extends ActionId,
-  InName extends string,
-  F extends FieldSchemaMap,
-  Out extends AnyContract,
-  Extra extends object,
->(
-  def: ActionShape<Id, InName, F, Out>,
-  extra: Extra,
-): Action<Id, StructContract<InName, F>, Out> & Extra {
-  if (!isValidActionId(def.id)) {
-    throw new ActionError(
-      "INVALID_ACTION",
-      `action id ${JSON.stringify(def.id)} must match <installation>/action/<name>/<version>`,
-    );
-  }
-  const declGuide =
-    def.guide === undefined
-      ? undefined
-      : typeof def.guide === "function"
-        ? def.guide(def.input.fields).template
-        : def.guide.template;
-  const fn = (args: ArgsForContract<StructContract<InName, F>>): CallActionEffectNode =>
-    Object.freeze({ kind: "call-action-effect", action: callable, args });
-  const callable: Action<Id, StructContract<InName, F>, Out> & Extra = Object.freeze(
-    Object.assign(fn, {
-      kind: "action" as const,
-      id: def.id,
-      input: def.input,
-      output: def.output,
-      ...(def.class !== undefined ? { class: def.class } : {}),
-      ...(def.revert !== undefined ? { revert: def.revert } : {}),
-      ...(def.release !== undefined ? { release: def.release } : {}),
-      ...(def.reversible !== undefined ? { reversible: def.reversible } : {}),
-      ...(declGuide !== undefined ? { guide: declGuide } : {}),
-      ...extra,
-    }),
-  );
-  return callable;
-}
-
-/** The step handle of an action the host runs itself: the std actions still in Rust. */
-export function declareAction<
-  const Id extends ActionId,
-  InName extends string,
-  F extends FieldSchemaMap,
-  Out extends AnyContract,
->(def: ActionShape<Id, InName, F, Out>): Action<Id, StructContract<InName, F>, Out> {
-  return buildAction(def, {});
-}
-
 /**
  * An action is its step handle and its implementation. List it in `defineInstallation({ actions })`;
  * the host calls `run` with the requested input and records what it returns. Refuse with
@@ -426,7 +375,37 @@ export function defineAction<
     readonly run: (input: Infer<StructContract<InName, F>>, powers: WorldPowers) => Infer<Out>;
   },
 ): RunnableAction<Id, StructContract<InName, F>, Out> {
-  return buildAction(def, { run: def.run });
+  if (!isValidActionId(def.id)) {
+    throw new ActionError(
+      "INVALID_ACTION",
+      `action id ${JSON.stringify(def.id)} must match <installation>/action/<name>/<version>`,
+    );
+  }
+  const declGuide =
+    def.guide === undefined
+      ? undefined
+      : typeof def.guide === "function"
+        ? def.guide(def.input.fields).template
+        : def.guide.template;
+  const fn = (args: ArgsForContract<StructContract<InName, F>>): CallActionEffectNode =>
+    Object.freeze({ kind: "call-action-effect", action: callable, args });
+  const callable: Action<Id, StructContract<InName, F>, Out> & {
+    run(input: Infer<StructContract<InName, F>>, powers: WorldPowers): Infer<Out>;
+  } = Object.freeze(
+    Object.assign(fn, {
+      kind: "action" as const,
+      id: def.id,
+      input: def.input,
+      output: def.output,
+      ...(def.class !== undefined ? { class: def.class } : {}),
+      ...(def.revert !== undefined ? { revert: def.revert } : {}),
+      ...(def.release !== undefined ? { release: def.release } : {}),
+      ...(def.reversible !== undefined ? { reversible: def.reversible } : {}),
+      ...(declGuide !== undefined ? { guide: declGuide } : {}),
+      run: def.run,
+    }),
+  );
+  return callable;
 }
 
 export const msg: {
