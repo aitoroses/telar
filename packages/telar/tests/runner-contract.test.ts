@@ -43,6 +43,7 @@ const WORK = [
 
 const OK_POWERS: WorldPowers = {
   read: fakeRead(),
+  roots: {},
   process: (req) => ({
     exitCode: 0,
     stdout: req.args?.[0] === "spawn" ? "thread-1" : "{}",
@@ -185,6 +186,7 @@ describe("checkRunner (telar/contract)", () => {
     const calls: (readonly string[])[] = [];
     const claudePowers: WorldPowers = {
       read: fakeRead(),
+      roots: {},
       process: (req) => {
         calls.push([req.executable, ...(req.args ?? [])]);
         return {

@@ -2,6 +2,12 @@
 
 Typed who-does-what authoring library compiling directly to `telar.spec/1` JSON. Zero runtime dependencies, zero `node:*` imports (runs in QuickJS and Node), type-checked by `tsrs`.
 
+The npm package is `@aitoroses/telar`. Install it under the name `telar`, at the version of your `telar` binary, so every `telar/*` import resolves:
+
+```sh
+pnpm add -D telar@npm:@aitoroses/telar@<version>
+```
+
 > Note for repositories using `oxlint` with `unicorn`: disable `"unicorn/no-thenable": "off"` so steps can write `then: [...]` without `[THEN]` shims (`then` is an array of effects, not a Promise).
 
 ## One example per construct
@@ -294,7 +300,7 @@ fills: {
 
 ### 11. Building the installation module (`telar/build`, `telar-module`)
 
-telar loads one ES module that imports only `telar/spec`, `telar/std` and `telar/scenario`. `telar-module <entry> [--out <file>]` bundles your entry with rolldown (an optional peer dependency: install `rolldown` beside `telar` to use it) into that module, keeps the three SDK specifiers external, and drops code your exports never reach (Node imports included). `buildModule(entry)` from `telar/build` does the same and returns the module text. Then `telar build <module.mjs> <types.d.mts>` refuses any other import and packs the module and your declarations into `<name>.telar.json`:
+telar loads one ES module that imports only `telar/spec`, `telar/std` and `telar/scenario`. `telar-module <entry> [--out <file>]` bundles your entry with rolldown (an optional peer dependency: install `rolldown` beside `telar` to use it) into that module, keeps the three SDK specifiers external, and drops code your exports never reach (Node imports included). `buildModule(entry)` from `telar/build` does the same and returns the module text. Its first line stamps the SDK that made it, `// telar-sdk @aitoroses/telar@<version>`. Then `telar build <module.mjs> <types.d.mts>` refuses a module whose stamp is missing or names another version (`BUILD_SDK`), refuses any other import, and packs the module and your declarations into `<name>.telar.json`:
 
 ```sh
 telar-module installation.ts --out installation.mjs

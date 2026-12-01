@@ -29,7 +29,6 @@ import type {
   ClassDecl,
   EffectDecl,
   EngineManagedFieldPolicy,
-  FilesGrantDecl,
   GitGrantDecl,
   GranteeGrantsDecl,
   HooksDecl,
@@ -44,6 +43,7 @@ import type {
   NonEmpty,
   ProcessGrantDecl,
   ProtocolDecl,
+  RootGrantDecl,
   Rec,
   RoleBindingDecl,
   RoleDecl,
@@ -1216,9 +1216,19 @@ function lowerProcessGrant(g: ProcessGrantDecl, path: string): ProcessGrantDecl 
   };
 }
 
-function lowerFilesGrant(g: FilesGrantDecl, path: string): FilesGrantDecl {
-  if (g.root.length === 0 || g.root.trim() !== g.root || g.root.split("/").includes("..")) {
-    fail(`${path}.root`, "files grant root must be non-empty trimmed text without '..'");
+function lowerRootGrant(g: RootGrantDecl, path: string): RootGrantDecl {
+  if (
+    g.root.length === 0 ||
+    g.root.trim() !== g.root ||
+    g.root.split("/").includes("..") ||
+    g.root.startsWith("/") ||
+    g.root === "config" ||
+    g.root === "artifacts"
+  ) {
+    fail(
+      `${path}.root`,
+      "a granted root must be a relative path under the installation's state directory, without '..' segments, and not the reserved names 'config' or 'artifacts'",
+    );
   }
   return { root: g.root };
 }
@@ -1310,8 +1320,8 @@ function lowerGranteeGrants(g: GranteeGrantsDecl, path: string): GranteeGrantsDe
     ...(g.process !== undefined
       ? { process: g.process.map((item, i) => lowerProcessGrant(item, `${path}.process[${i}]`)) }
       : {}),
-    ...(g.files !== undefined
-      ? { files: g.files.map((item, i) => lowerFilesGrant(item, `${path}.files[${i}]`)) }
+    ...(g.roots !== undefined
+      ? { roots: g.roots.map((item, i) => lowerRootGrant(item, `${path}.roots[${i}]`)) }
       : {}),
     ...(g.network !== undefined
       ? { network: g.network.map((item, i) => lowerNetworkGrant(item, `${path}.network[${i}]`)) }

@@ -21,7 +21,7 @@ pub use self::computed::{
     CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel,
 };
 pub use self::grants::{
-    FilesGrantDecl, GitGrantDecl, GranteeGrants, NetworkGrantDecl, ProcessGrantDecl, ReadGrant,
+    GitGrantDecl, GranteeGrants, NetworkGrantDecl, ProcessGrantDecl, ReadGrant,
 };
 pub use self::ids::{
     ActionId, Attempt, BoundName, CaseId, CasesHash, CheckId, ClassName, FactId, FieldName,

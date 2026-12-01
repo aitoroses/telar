@@ -52,12 +52,12 @@ In scenarios (`telar check` and `telar test`), `world.actions` supplies stub ret
 
 ## Grants and secrets
 
-`telar host` grants each action's powers from `roster.grants[<namespace>]`, where the namespace is the part of the action id before `/action/`. `acme/action/deploy/1` runs under `roster.grants.acme`, and every std action runs under `roster.grants["telar.std"]`. Missing or narrow grants record `action-completed` with `ok: false` and code `GRANT_REFUSED`. A process call whose `cwd` leaves the checkout records `CWD_OUTSIDE_CHECKOUT`.
+`telar host` grants each action's powers from `roster.grants[<namespace>]`, where the namespace is the part of the action id before `/action/`. `acme/action/deploy/1` runs under `roster.grants.acme`, and every std action runs under `roster.grants["telar.std"]`. Missing or narrow grants record `action-completed` with `ok: false` and code `GRANT_REFUSED`. A process call whose `cwd` is outside the action's roots records `CWD_OUTSIDE_ROOTS` ([Seat runners](runners.md#powers)).
 
 | Grant key | Shape | Matching rule |
 | --- | --- | --- |
 | `process` | `{ executable, args? \| argsPrefix? }[]` | Exact argv match with `args`, prefix match with `argsPrefix`, or empty argv when both are omitted. Setting both fails admission. |
-| `files` | `{ root }[]` | Clean root path without `..` segments. |
+| `roots` | `{ root }[]` | A relative path under the installation's `state/<installation>/roots/` directory, without `..` segments; `config` and `artifacts` are reserved. The grantee's pieces see it in `powers.roots` ([Seat runners](runners.md#powers)). |
 | `network` | `{ scheme?, authority, methods?, pathPrefixes? }[]` | Defaults `scheme` to `"https"`, `methods` to `["GET"]`, and `pathPrefixes` to `["/"]`. Allowed methods are `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and `HEAD`. |
 | `clock` | boolean | Grants access to the wall clock. |
 | `git` | `{ repos, pushBranches }` | Allows `telar.std/action/git-push/1` only for listed `owner/name` repos and branches. |
@@ -180,7 +180,7 @@ When an action fails or is refused, `telar host` records `action-completed` with
 | `INVALID_OUTPUT` | The action returned output that does not match its declared `output` |
 | `ACTION_ERROR` | The installation did not answer the `action:run` call |
 | `HANDLER_ERROR` | `run` threw an error without a code; throw `ActionError(code, message)` instead |
-| `CWD_OUTSIDE_CHECKOUT` | A process call's `cwd` leaves the checkout |
+| `CWD_OUTSIDE_ROOTS` | A process call's `cwd` is outside the configuration's directory and the namespace's granted roots |
 | `INVALID_ARGS` | Missing or wrong-typed argument to a std action that runs in the host |
 | `INVALID_INPUT` | Action argument failed domain validation (such as an invalid repo slug or SHA) |
 | `GRANT_REFUSED` | Roster lacks a matching grant for the requested power |
