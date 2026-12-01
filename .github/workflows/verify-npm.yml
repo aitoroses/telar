@@ -1,0 +1,65 @@
+name: verify-npm
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (for example v0.5.0) to verify on npm
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: verify-npm-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  verify-npm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {}
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Accept only a release tag
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::not a release tag: $TAG"
+            exit 1
+          fi
+      - name: Verify the npm package and its provenance
+        run: |
+          version="${TAG#v}"
+          url="https://registry.npmjs.org/@aitoroses%2Ftelar/$version"
+          deadline=$((SECONDS + 900))
+          delay=5
+          attempt=0
+          while true; do
+            attempt=$((attempt + 1))
+            if body="$(curl -fsS "$url" 2>/dev/null)"; then
+              test "$(jq -r '.version' <<<"$body")" = "$version"
+              test "$(jq -r '.dist.attestations.provenance.predicateType' <<<"$body")" = "https://slsa.dev/provenance/v1"
+              echo "npm: @aitoroses/telar@$version is published with provenance" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            remaining=$((deadline - SECONDS))
+            if [ "$remaining" -le 0 ]; then
+              break
+            fi
+            if [ "$delay" -gt "$remaining" ]; then
+              delay="$remaining"
+            fi
+            echo "@aitoroses/telar@$version not visible on npm yet (attempt $attempt, next check in ${delay}s)"
+            sleep "$delay"
+            if [ "$delay" -lt 30 ]; then
+              delay=$((delay * 2))
+              if [ "$delay" -gt 30 ]; then
+                delay=30
+              fi
+            fi
+          done
+          message="npm: held for review (publish succeeded; version not yet visible). Re-run verify-npm once npm shows it"
+          echo "::error::$message"
+          echo "$message" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
