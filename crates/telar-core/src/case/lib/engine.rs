@@ -16,11 +16,11 @@ use super::queries::{
     compute_case_debts, compute_message_moves, compute_open_receipts, compute_seat_debts,
     compute_table_seat_view,
 };
+use super::replay::replay_entries_with;
 use super::rule_version::RuleVersion;
 use super::{
     ActionOutcome, AwaitedCheck, CaseSnapshot, CheckOutcome, PendingAction, ReadScope,
-    ReadSnapshot, ReplayError, ReplayedWorld, WorldReducer, replay_entries_with,
-    replay_from_store_with,
+    ReadSnapshot, ReplayError, ReplayedWorld, WorldReducer, replay_from_store_with,
 };
 use crate::protocol::{
     CaseId, CasesSpec, CheckId, DataMap, FactId, InstallationSpec, NamespacedName, NonEmptyString,

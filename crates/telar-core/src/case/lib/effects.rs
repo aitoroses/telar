@@ -1,5 +1,6 @@
 use super::digest::fill_digests;
-use super::{BatchAnswer, BatchMessage, CasePhase, CaseRecord, CaseTable, join_display};
+use super::table_apply::join_display;
+use super::{BatchAnswer, BatchMessage, CasePhase, CaseRecord, CaseTable};
 use crate::protocol::{
     ActionId, ArgValue, Attempt, BoundKey, BoundLimit, BoundSpec, CaseId, CasesSpec, CauseField,
     ClassAuthority, ClassName, DataMap, EffectSpec, ExactJson, FactId, ManagedFieldSource,

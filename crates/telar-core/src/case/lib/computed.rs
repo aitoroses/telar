@@ -1,9 +1,7 @@
 use super::engine_errors::EngineError;
 use super::steps::{step_blocked, step_needs_hold};
-use super::{
-    CasePhase, CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, ReplayError, join_display,
-    resolve_args,
-};
+use super::table_apply::{join_display, resolve_args};
+use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, ReplayError};
 use crate::protocol::{
     ArgValue, CaseId, CasesSpec, CheckId, CheckKind, DataMap, EvaluatorId, NeedSpec,
     NonEmptyString, ProtocolSpec, SchemaName, StateName, StepName, StepSpec, ValidatorRegistry,
