@@ -108,6 +108,7 @@ pub enum SpecProblemKind {
     BindingFieldWritten,
     BindingAncestorNotAbove,
     BindingAncestorRoot,
+    AnswerFieldOptional,
 }
 
 impl SpecProblemKind {
@@ -126,6 +127,7 @@ impl SpecProblemKind {
             Self::BindingFieldWritten => "BINDING_FIELD_WRITTEN",
             Self::BindingAncestorNotAbove => "BINDING_ANCESTOR_NOT_ABOVE",
             Self::BindingAncestorRoot => "BINDING_ANCESTOR_ROOT",
+            Self::AnswerFieldOptional => "ANSWER_FIELD_OPTIONAL",
         }
     }
 }

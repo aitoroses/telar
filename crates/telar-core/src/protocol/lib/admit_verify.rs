@@ -1735,8 +1735,10 @@ impl<'a, 'b> Verifier<'a, 'b> {
             return;
         };
         if let TypeSchemaKind::Struct { fields, .. } = &res.kind {
-            if !fields.contains_key(field) {
-                self.unknown(p, format!("unknown answer field {field:?} on {shape}"));
+            match fields.get(field) {
+                None => self.unknown(p, format!("unknown answer field {field:?} on {shape}")),
+                Some(f) if f.optional => self.optional_ans_field(p, field, &shape.to_string()),
+                Some(_) => {}
             }
             return;
         }
@@ -1747,14 +1749,33 @@ impl<'a, 'b> Verifier<'a, 'b> {
             || uv.keys().map(String::as_str).collect(),
             |l| l.iter().map(String::as_str).collect(),
         );
+        let mut optional_in = Vec::new();
         for v in sel {
             if let Some(TypeSchemaKind::Struct { fields, .. }) =
                 uv.get(v).and_then(|s| self.resolve(s)).map(|s| &s.kind)
-                && !fields.contains_key(field)
             {
-                self.unknown(p, format!("unknown answer field {field:?} on variant {v}"));
+                match fields.get(field) {
+                    None => self.unknown(p, format!("unknown answer field {field:?} on variant {v}")),
+                    Some(f) if f.optional => optional_in.push(v),
+                    Some(_) => {}
+                }
             }
         }
+        if !optional_in.is_empty() {
+            let on = format!("{shape} variant {}", optional_in.join(", "));
+            self.optional_ans_field(p, field, &on);
+        }
+    }
+    fn optional_ans_field(&mut self, p: &str, field: &str, on: &str) {
+        let kind = SpecProblemKind::AnswerFieldOptional;
+        self.err(
+            p,
+            format!(
+                "{}: answer field {field:?} is optional on {on}, so an answer without it is refused when this effect runs (fix: make {field:?} required on that answer, or stop reading it with fromAnswer)",
+                kind.code(),
+            ),
+            kind,
+        );
     }
 }
 
