@@ -159,7 +159,7 @@ mod tests {
         assert!(
             parse(json!({"readings": {"durationMs": 12}}))
                 .unwrap_err()
-                .contains("evidence.durationMs")
+                .contains("use evidence.durationMs (observers)")
         );
     }
 }

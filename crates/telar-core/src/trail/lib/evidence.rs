@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 const KIND: &str = "check-observed";
 const CANONICAL_AT_FMT: &str = "YYYY-MM-DDTHH:MM:SS.sssZ";
 const DURATION_MS_KEY: &str = "durationMs";
+const TIME_FIX: &str = "work time is startedAt/endedAt; the host measures actions";
+const DUR_READING_FIX: &str = "use evidence.durationMs (observers)";
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CanonicalUtc(String);
@@ -156,33 +158,111 @@ impl Evidence {
         })
     }
 
-    pub fn from_observer_wire_json(raw: &ExactJson) -> Result<Self, TrailError> {
-        let ev = Self::from_exact_json(raw)?;
-        let bad = ev.readings.keys().any(|k| k.as_str() == DURATION_MS_KEY);
-        if bad {
-            return Err(malformed(
-                KIND,
-                "evidence.readings must not carry durationMs (use evidence.durationMs)",
-            ));
-        }
-        Ok(ev)
+    #[must_use]
+    pub fn has_duration_ms_reading(&self) -> bool {
+        self.readings.keys().any(|k| k.as_str() == DURATION_MS_KEY)
     }
 
-    pub fn from_work_wire_json(raw: &ExactJson) -> Result<Self, TrailError> {
-        let ev = Self::from_exact_json_in(raw, "work-recorded")?;
-        let bad_r = ev.readings.keys().any(|k| k.as_str() == DURATION_MS_KEY);
-        if ev.at.is_some() || ev.duration_ms.is_some() || bad_r {
+    pub fn from_observer_wire_json(raw: &ExactJson) -> Result<Self, TrailError> {
+        let ev = Self::from_exact_json(raw)?;
+        if ev.has_duration_ms_reading() {
             return Err(malformed(
-                "work-recorded",
-                "work.evidence must not carry at, durationMs, or readings.durationMs (work already carries startedAt and endedAt)",
+                KIND,
+                format!("evidence.readings must not carry durationMs; {DUR_READING_FIX}"),
             ));
         }
         Ok(ev)
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkEvidence {
+    pub refs: Vec<EvidenceRef>,
+    pub status: Option<u16>,
+    pub readings: Readings,
+}
+
+impl WorkEvidence {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.refs.is_empty() && self.status.is_none() && self.readings.is_empty()
+    }
+
+    #[must_use]
+    pub fn into_non_empty(self) -> Option<Self> {
+        (!self.is_empty()).then_some(self)
+    }
+
+    #[must_use]
+    pub fn has_duration_ms_reading(&self) -> bool {
+        self.readings.keys().any(|k| k.as_str() == DURATION_MS_KEY)
+    }
+
+    #[must_use]
+    pub fn to_exact_json(&self) -> ExactJson {
+        Evidence {
+            at: None,
+            refs: self.refs.clone(),
+            status: self.status,
+            duration_ms: None,
+            readings: self.readings.clone(),
+        }
+        .to_exact_json()
+    }
+
+    pub fn from_wire_json(raw: &ExactJson, kind: &str) -> Result<Self, TrailError> {
+        let ev = Evidence::from_exact_json_in(raw, kind)?;
+        if ev.at.is_some() || ev.duration_ms.is_some() {
+            return Err(malformed(
+                kind,
+                format!("evidence must not carry at or durationMs ({TIME_FIX})"),
+            ));
+        }
+        if ev.has_duration_ms_reading() {
+            return Err(malformed(
+                kind,
+                format!(
+                    "evidence.readings must not carry durationMs ({TIME_FIX}; {DUR_READING_FIX})"
+                ),
+            ));
+        }
+        Ok(Self {
+            refs: ev.refs,
+            status: ev.status,
+            readings: ev.readings,
+        })
+    }
+
+    pub(super) fn from_replay_json(raw: &ExactJson, kind: &str) -> Result<Self, TrailError> {
+        let mut ev = Evidence::from_exact_json_in(raw, kind)?;
+        if ev.at.is_some() || ev.duration_ms.is_some() {
+            return Err(malformed(
+                kind,
+                format!("evidence must not carry at or durationMs ({TIME_FIX})"),
+            ));
+        }
+        drop_legacy_duration_ms(&mut ev.readings);
+        Ok(Self {
+            refs: ev.refs,
+            status: ev.status,
+            readings: ev.readings,
+        })
+    }
+}
+
 pub(super) fn drop_legacy_duration_ms(readings: &mut Readings) {
     readings.retain(|k, _| k.as_str() != DURATION_MS_KEY);
+}
+
+pub(super) fn write_work_evidence(
+    map: &mut BTreeMap<String, ExactJson>,
+    evidence: Option<&WorkEvidence>,
+) {
+    if let Some(ev) = evidence
+        && !ev.is_empty()
+    {
+        map.insert(String::from("evidence"), ev.to_exact_json());
+    }
 }
 
 pub(super) fn write_evidence(map: &mut BTreeMap<String, ExactJson>, evidence: Option<&Evidence>) {

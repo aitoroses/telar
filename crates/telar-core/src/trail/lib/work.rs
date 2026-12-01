@@ -1,6 +1,4 @@
-use super::evidence::{
-    Evidence, drop_legacy_duration_ms, parse_evidence_field_in, parse_readings, write_evidence,
-};
+use super::evidence::{WorkEvidence, drop_legacy_duration_ms, parse_readings, write_work_evidence};
 use super::{Fact, TrailError, check_allowed_fields, malformed, req_str};
 use crate::protocol::{ExactJson, NonEmptyString};
 use crate::seat::SeatId;
@@ -13,7 +11,7 @@ pub struct Work {
     pub id: NonEmptyString,
     pub started_at: NonEmptyString,
     pub ended_at: NonEmptyString,
-    pub evidence: Option<Evidence>,
+    pub evidence: Option<WorkEvidence>,
 }
 
 pub(super) fn parse_work_recorded(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
@@ -51,27 +49,22 @@ pub(super) fn parse_work_recorded(obj: &BTreeMap<String, ExactJson>) -> Result<F
     })
 }
 
-fn parse_work_evidence(obj: &BTreeMap<String, ExactJson>) -> Result<Option<Evidence>, TrailError> {
+fn parse_work_evidence(
+    obj: &BTreeMap<String, ExactJson>,
+) -> Result<Option<WorkEvidence>, TrailError> {
     if obj.contains_key("readings") {
         let mut readings = parse_readings(obj, (KIND, ""))?;
         drop_legacy_duration_ms(&mut readings);
-        return Ok(Evidence {
+        return Ok(WorkEvidence {
             readings,
-            ..Evidence::default()
+            ..WorkEvidence::default()
         }
         .into_non_empty());
     }
-    let Some(mut ev) = parse_evidence_field_in(obj, KIND)? else {
-        return Ok(None);
-    };
-    if ev.at.is_some() || ev.duration_ms.is_some() {
-        return Err(malformed(
-            KIND,
-            "work-recorded evidence must not carry at or durationMs (work already carries startedAt and endedAt)",
-        ));
+    match obj.get("evidence") {
+        None | Some(ExactJson::Null) => Ok(None),
+        Some(raw) => Ok(WorkEvidence::from_replay_json(raw, KIND)?.into_non_empty()),
     }
-    drop_legacy_duration_ms(&mut ev.readings);
-    Ok(ev.into_non_empty())
 }
 
 pub(super) fn write_work_recorded(
@@ -84,5 +77,5 @@ pub(super) fn write_work_recorded(
     map.insert(String::from("work_id"), text(work.id.as_str()));
     map.insert(String::from("started_at"), text(work.started_at.as_str()));
     map.insert(String::from("ended_at"), text(work.ended_at.as_str()));
-    write_evidence(map, work.evidence.as_ref());
+    write_work_evidence(map, work.evidence.as_ref());
 }

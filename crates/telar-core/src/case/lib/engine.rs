@@ -35,7 +35,7 @@ use crate::seat::{
 use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, Evidence, ExtensionObservation, ExtensionPoint,
     Fact, InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, Seq, SourceEvent,
-    StepIndex, StoreError, TrailStore, Work,
+    StepIndex, StoreError, TrailStore, Work, WorkEvidence,
 };
 use crate::world::{
     CheckEvaluator, Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs,
@@ -196,6 +196,8 @@ pub enum EngineError {
     MessageNotDelivered { seat_id: String, message: String },
     #[error("action request {request} on case {case_id} is unknown or already completed")]
     UnknownPendingAction { case_id: String, request: String },
+    #[error("invalid evidence: {message}")]
+    InvalidEvidence { message: String },
 }
 
 impl EngineError {
@@ -278,6 +280,7 @@ impl EngineError {
             Self::DebtNotOpen { .. } => "DEBT_NOT_OPEN",
             Self::MessageNotDelivered { .. } => "MESSAGE_NOT_DELIVERED",
             Self::UnknownPendingAction { .. } => "UNKNOWN_PENDING_ACTION",
+            Self::InvalidEvidence { .. } => "INVALID_EVIDENCE",
         }
     }
 
@@ -324,7 +327,8 @@ impl EngineError {
             | Self::NoDecision { .. }
             | Self::DebtNotOpen { .. }
             | Self::MessageNotDelivered { .. }
-            | Self::UnknownPendingAction { .. } => None,
+            | Self::UnknownPendingAction { .. }
+            | Self::InvalidEvidence { .. } => None,
         }
     }
 
@@ -832,6 +836,16 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
                 evidence,
             } => (false, Some(code), output, evidence),
         };
+        if evidence
+            .as_ref()
+            .is_some_and(Evidence::has_duration_ms_reading)
+        {
+            return Err(EngineError::InvalidEvidence {
+                message: String::from(
+                    "evidence.readings must not carry durationMs; use evidence.durationMs (observers)",
+                ),
+            });
+        }
         let mut staged = self.begin_batch()?;
         let fact = Fact::ActionCompleted {
             case_id: case_id.clone(),
@@ -1126,6 +1140,17 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             Some(seat) if seat.has_work(&work.id) => return Ok(Vec::new()),
             Some(_) => {}
         }
+        if work
+            .evidence
+            .as_ref()
+            .is_some_and(WorkEvidence::has_duration_ms_reading)
+        {
+            return Err(EngineError::InvalidEvidence {
+                message: String::from(
+                    "evidence.readings must not carry durationMs; use evidence.durationMs (observers)",
+                ),
+            });
+        }
         let fact = Fact::WorkRecorded {
             seat_id: seat_id.clone(),
             work,
@@ -1238,6 +1263,13 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         outcome: CheckOutcome,
         (hint, evidence): (Option<&str>, Option<&Evidence>),
     ) -> Result<Vec<Entry>, EngineError> {
+        if evidence.is_some_and(Evidence::has_duration_ms_reading) {
+            return Err(EngineError::InvalidEvidence {
+                message: String::from(
+                    "evidence.readings must not carry durationMs; use evidence.durationMs (observers)",
+                ),
+            });
+        }
         let seams = (&self.cases, &self.validators);
         let world = (self.reducer.artifacts(), self.reducer.table());
         let recipients = check_recipients(seams, world, (check, args))?;

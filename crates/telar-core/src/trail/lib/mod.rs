@@ -8,7 +8,7 @@ mod method;
 mod work;
 
 pub use self::acks::MissActionKind;
-pub use self::evidence::{CanonicalUtc, Evidence, EvidenceRef};
+pub use self::evidence::{CanonicalUtc, Evidence, EvidenceRef, WorkEvidence};
 pub use self::extension::{
     ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, InputDigest, StepIndex,
 };

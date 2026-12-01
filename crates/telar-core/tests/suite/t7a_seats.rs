@@ -11,7 +11,7 @@ mod tests {
     };
     use telar_core::seat::{SeatHolder, SeatId, SeatKey, SeatLabels};
     use telar_core::trail::MemoryTrailStore;
-    use telar_core::trail::{CanonicalUtc, Evidence, Fact, StoredEntry, TrailStore, Work};
+    use telar_core::trail::{CanonicalUtc, Fact, StoredEntry, TrailStore, Work, WorkEvidence};
     use telar_core::world::TimestampMs;
     use telar_core::world::{ManualClock, NoEvaluators};
 
@@ -427,9 +427,9 @@ mod tests {
             id: text(id),
             started_at: text("2026-11-30T10:00:00.000Z"),
             ended_at: text("2026-11-30T10:00:05.000Z"),
-            evidence: Some(Evidence {
+            evidence: Some(WorkEvidence {
                 readings: [(text("usd"), usd)].into(),
-                ..Evidence::default()
+                ..WorkEvidence::default()
             }),
         }
     }
@@ -497,6 +497,15 @@ mod tests {
         let mut eng = engine();
         let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
         eng.record_work(&cheap, work("w-time")).unwrap();
+        let mut bad_w = work("w-dur");
+        let dur_num = parse_exact_json("10").unwrap().as_number().unwrap().clone();
+        bad_w.evidence = Some(WorkEvidence {
+            readings: [(NonEmptyString::new("durationMs").unwrap(), dur_num)].into(),
+            ..WorkEvidence::default()
+        });
+        let werr = eng.record_work(&cheap, bad_w).unwrap_err();
+        assert_eq!(werr.code(), "INVALID_EVIDENCE");
+        assert!(werr.fix().contains("use evidence.durationMs (observers)"));
         for raw in [
             r#"{"at":"2026-11-30T10:00:00.000Z"}"#,
             r#"{"durationMs":5}"#,
@@ -505,7 +514,10 @@ mod tests {
             let bad = forged(&eng, |e| {
                 let _ = (e.kind == "work-recorded").then(|| set_value(e, "evidence", ev.clone()));
             });
-            assert!(replay_err(&bad).contains("startedAt and endedAt"));
+            assert!(
+                replay_err(&bad)
+                    .contains("work time is startedAt/endedAt; the host measures actions")
+            );
         }
     }
 

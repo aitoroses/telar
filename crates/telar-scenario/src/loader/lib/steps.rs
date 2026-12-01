@@ -545,7 +545,7 @@ impl StepCtx<'_> {
             self.issue(path, "a check event takes a hint or evidence, not both");
             return Err(());
         }
-        Evidence::from_exact_json(raw)
+        Evidence::from_observer_wire_json(raw)
             .map(Some)
             .map_err(|err| self.issue(&join(path, "evidence"), err.to_string()))
     }

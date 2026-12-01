@@ -51,7 +51,9 @@ export function workEvidenceProblems(raw: unknown): string[] {
   const out: string[] = [];
   for (const f of ["at", "durationMs"] as const)
     if (raw[f] !== undefined)
-      out.push(`work evidence must not carry ${f} (work already carries startedAt and endedAt)`);
+      out.push(
+        `work evidence must not carry ${f} (work time is startedAt/endedAt; the host measures actions)`,
+      );
   return out.concat(evidenceProblems(raw));
 }
 
@@ -86,7 +88,7 @@ function checkReadings(readings: unknown, out: string[]): void {
   for (const [k, v] of Object.entries(readings)) {
     if (!k) out.push("reading key must be non-empty");
     if (k === "durationMs")
-      out.push("readings must not carry durationMs (use Evidence.durationMs or startedAt/endedAt)");
+      out.push("readings must not carry durationMs; use evidence.durationMs (observers)");
     if (typeof v !== "number" || !Number.isFinite(v))
       out.push(`reading ${JSON.stringify(k)} is not a finite number`);
   }

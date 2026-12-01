@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use telar_core::case::{Engine, EngineError};
 use telar_core::protocol::{NonEmptyString, parse_exact_json};
 use telar_core::seat::{SeatId, SeatKey};
-use telar_core::trail::{Entry, Evidence, TrailStore, Work};
+use telar_core::trail::{Entry, TrailStore, Work, WorkEvidence};
 use telar_core::world::Clock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -84,7 +84,7 @@ impl WireWork {
             None | Some(serde_json::Value::Null) => None,
             Some(raw) => {
                 let exact = parse_exact_json(&raw.to_string()).map_err(|e| e.to_string())?;
-                Evidence::from_work_wire_json(&exact)
+                WorkEvidence::from_wire_json(&exact, "work-recorded")
                     .map_err(|e| e.to_string())?
                     .into_non_empty()
             }
@@ -342,13 +342,22 @@ mod tests {
             )
         };
         assert!(parse_runner_report(&make(r#"{"readings":{"usd":0.1}}"#)).is_ok());
-        for bad in [
-            r#"{"at":"2026-11-30T10:00:05.000Z"}"#,
-            r#"{"durationMs":5000}"#,
-            r#"{"readings":{"durationMs":5000}}"#,
+        for (bad, want) in [
+            (
+                r#"{"at":"2026-11-30T10:00:05.000Z"}"#,
+                "work time is startedAt/endedAt; the host measures actions",
+            ),
+            (
+                r#"{"durationMs":5000}"#,
+                "work time is startedAt/endedAt; the host measures actions",
+            ),
+            (
+                r#"{"readings":{"durationMs":5000}}"#,
+                "use evidence.durationMs (observers)",
+            ),
         ] {
             let err = parse_runner_report(&make(bad)).unwrap_err().to_string();
-            assert!(err.contains("startedAt and endedAt"), "{bad}: {err}");
+            assert!(err.contains(want), "{bad}: {err}");
         }
     }
 

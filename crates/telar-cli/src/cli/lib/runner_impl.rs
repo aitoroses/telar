@@ -521,7 +521,7 @@ fn parse_report(val: &Value) -> Result<RunnerReport, String> {
         render_refusal(&cli_refusal(
             "INVALID_RUNNER_OUTPUT",
             e.to_string(),
-            "Return a valid RunnerReport (work.evidence omits at, durationMs, and readings.durationMs).",
+            "work time is startedAt/endedAt; the host measures actions; use evidence.durationMs (observers).",
         ))
     })
 }
