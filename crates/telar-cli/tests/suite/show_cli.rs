@@ -635,4 +635,54 @@ mod tests {
         assert_eq!(case_entry(&view, READING_1)["parent"], json!(OUTCOME));
         assert_eq!(view["messages"][0]["message"], json!(BRIEF_1));
     }
+
+    fn binding_kinds_spec_json() -> Value {
+        let empty = json!({"kind": "struct", "fields": {}});
+        let text = json!({"schema": {"kind": "string", "nonEmpty": true}});
+        json!({
+            "format": "telar.spec/1", "name": "show-ended-bindings",
+            "schemas": {"empty": empty, "work-data": {"kind": "struct", "fields": {"project": text}}},
+            "classes": {"ops": {"authorizedRoles": ["by-case"], "requires": [], "admitsImpossible": false}},
+            "roles": {
+                "by-case": {"view": "all"}, "by-ancestor": {"view": "all"},
+                "by-field": {"view": "all"}, "by-all": {"view": "all"}
+            },
+            "checks": {}, "actions": {}, "messages": {}, "root": "work",
+            "protocols": {"work": {
+                "states": ["open", "done"], "start": "open", "final": ["done"],
+                "data": "work-data", "children": [],
+                "steps": [{"name": "finish", "from": "open", "to": "done",
+                    "needs": [{"kind": "answer", "roles": ["by-case"], "shape": "empty"}], "then": []}]
+            }},
+            "roster": {
+                "seating": {}, "caps": {}, "grants": {},
+                "bindings": {
+                    "by-case": {"by": "case"},
+                    "by-ancestor": {"by": "ancestor", "protocol": "work"},
+                    "by-field": {"by": "field", "field": "project"},
+                    "by-all": {"by": "all"}
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn ended_seats_lists_only_case_and_ancestor_bindings() {
+        let home = Home::fixture("show-ended-bindings");
+        let setup = r#"[
+            {"kind":"open","protocol":"work","data":{"project":"alpha"}},
+            {"kind":"bind-seat","role":"by-case","binding":"case","case":"c-000001"},
+            {"kind":"bind-seat","role":"by-ancestor","binding":"ancestor","protocol":"work","case":"c-000001"},
+            {"kind":"bind-seat","role":"by-field","binding":"field","field":"project","value":"alpha"},
+            {"kind":"bind-seat","role":"by-all","binding":"all"}
+        ]"#;
+        home.apply(Some(&binding_kinds_spec_json()), &inputs(setup));
+        assert_eq!(show(&home, None)["endedSeats"], json!([]));
+        let close = r#"[{"kind":"answer","case":"c-000001","seat":"s-000001","payload":{}}]"#;
+        home.apply(None, &inputs(close));
+        assert_eq!(
+            show(&home, None)["endedSeats"],
+            json!(["s-000001", "s-000002"])
+        );
+    }
 }
