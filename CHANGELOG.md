@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.0](https://github.com/aitoroses/telar/compare/v0.3.0...v0.4.0) (2026-12-01)
+
+
+### Features
+
+* **std:** add githubPullObserver for github.merged ([266804f](https://github.com/aitoroses/telar/commit/266804f451a47ace9a6cb444ddc587caadd4194f))
+* **std:** github.merged observer ([8512476](https://github.com/aitoroses/telar/commit/85124768da537dfc7cb2ff5fd2cdcb646cb38c1a))
+
+
+### Bug Fixes
+
+* **std:** match short head sha in githubPullObserver ([a28d149](https://github.com/aitoroses/telar/commit/a28d1498e0b132f79df01beec14240e6eecb8ffa))
+
 ## [0.3.0](https://github.com/aitoroses/telar/compare/v0.2.0...v0.3.0) (2026-12-01)
 
 
