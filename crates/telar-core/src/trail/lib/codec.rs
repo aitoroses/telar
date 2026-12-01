@@ -120,12 +120,6 @@ pub(super) fn parse_open_origin(
         "external" => o.allow(&["kind"]).map(|()| OpenOrigin::External),
         "ack-missed" => {
             o.allow(&["kind", "message", "attempt"])?;
-            if parent.is_some() {
-                return Err(malformed(
-                    o.1,
-                    "ack-missed origin opens a case with no parent",
-                ));
-            }
             Ok(OpenOrigin::AckMissed {
                 message: o.id("message", FactId::new)?,
                 attempt: parse_attempt(o)?,
