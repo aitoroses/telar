@@ -5,10 +5,10 @@ use super::effects::{OpenDataProblem, admit_external_open_data};
 use super::engine::{Engine, NextCounters};
 use super::engine_errors::{BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability};
 use super::engine_stager::{HookGate, WorldCheck, check_recipients, opened_fact, pair_send_gate};
-use super::{
-    ActionOutcome, CasePhase, CheckOutcome, ReadScope, ReplayError, WorldReducer,
+use super::replay::{
     apply_replay_batches, check_and_verify_batches_since, load_replay_artifacts_with,
 };
+use super::{ActionOutcome, CasePhase, CheckOutcome, ReadScope, ReplayError, WorldReducer};
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, CheckId, DataMap, FactId, InstallationSpec, NamespacedName,
     NonEmptyString, ProtocolName, ProtocolSpec, RoleBinding, RoleName, SchemaName,
