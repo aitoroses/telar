@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0](https://github.com/aitoroses/telar/compare/v0.2.0...v0.3.0) (2026-12-01)
+
+
+### Features
+
+* **host:** read.rules() and a read view at seat end ([e2b69e7](https://github.com/aitoroses/telar/commit/e2b69e71e082d5f9aa25874fbe28367bf17afb80))
+* **host:** read.rules() and a read view at seat end ([7274097](https://github.com/aitoroses/telar/commit/7274097c6cb89b1c3fe49e747fe3f64b50d80339))
+
 ## [0.2.0](https://github.com/aitoroses/telar/compare/v0.1.0...v0.2.0) (2026-12-01)
 
 
