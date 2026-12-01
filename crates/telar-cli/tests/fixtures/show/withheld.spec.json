@@ -17,5 +17,5 @@
   "protocols": {
     "work": {"states": ["open", "done"], "start": "open", "final": ["done"], "data": "empty", "children": [], "steps": [{"name": "finish", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["writer"], "shape": "empty"}], "then": []}]}
   },
-  "roster": {"seating": {}, "caps": {}, "grants": {}}
+  "roster": {"bindings":{"lead":{"by":"all"},"writer":{"by":"all"}},"seating": {}, "caps": {}, "grants": {}}
 }

@@ -38,5 +38,5 @@
       "steps": [{"name": "handle", "from": "open", "to": "closed", "needs": [{"kind": "answer", "roles": ["chief"], "shape": "empty"}], "then": []}]
     }
   },
-  "roster": {"seating": {}, "caps": {}, "grants": {}}
+  "roster": {"bindings":{"lead":{"by":"all"},"writer":{"by":"all"}},"seating": {}, "caps": {}, "grants": {}}
 }

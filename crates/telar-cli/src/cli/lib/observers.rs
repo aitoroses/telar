@@ -1,4 +1,4 @@
-use super::home::CheckErrorRecord;
+use super::home::ErrorRecord;
 use super::js_transport::JsTransport;
 use super::refusal::cli_refusal;
 use super::runner_impl::InstallationWorld;
@@ -98,9 +98,9 @@ pub(super) fn observe_in_installation(
     observe: &CheckObserveDecl,
     check: &str,
     args: &DataMap,
-) -> Result<ObserverAnswer, CheckErrorRecord> {
+) -> Result<ObserverAnswer, ErrorRecord> {
     let world = world.map_err(world_error)?;
-    let request = observe_request(observe, check, args).map_err(|e| CheckErrorRecord {
+    let request = observe_request(observe, check, args).map_err(|e| ErrorRecord {
         code: e.code().to_owned(),
         message: e.to_string(),
         fix: e.fix(),
@@ -108,14 +108,14 @@ pub(super) fn observe_in_installation(
     let reply = world
         .exchange("observer:observe", request)
         .map_err(|m| world_error(&m))?;
-    parse_observer_answer(&reply).map_err(|detail| CheckErrorRecord {
+    parse_observer_answer(&reply).map_err(|detail| ErrorRecord {
         code: String::from("INVALID_OBSERVER_RESPONSE"),
         message: format!("{}: {detail}", observe.observer.as_str()),
         fix: String::from("Return { ok: true | false | null, evidence? } from observe."),
     })
 }
 
-fn world_error(message: &str) -> CheckErrorRecord {
+fn world_error(message: &str) -> ErrorRecord {
     let refusal = serde_json::from_str::<Value>(message).ok();
     let field = |key: &str| {
         refusal
@@ -127,7 +127,7 @@ fn world_error(message: &str) -> CheckErrorRecord {
     let (code, rest) = message
         .split_once(": ")
         .unwrap_or(("OBSERVER_ERROR", message));
-    CheckErrorRecord {
+    ErrorRecord {
         code: field("code").unwrap_or_else(|| code.to_owned()),
         message: field("message").unwrap_or_else(|| rest.to_owned()),
         fix: field("fix").unwrap_or_else(|| {

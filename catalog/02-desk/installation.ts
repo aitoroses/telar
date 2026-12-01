@@ -144,7 +144,7 @@ export const desk = defineInstallation({
       root: topic,
       protocols: [topic],
       messages: [say],
-      roster: { seating: {}, caps: {}, grants: {} },
+      roster: { seating: {}, bindings: { user: { by: "all" } }, caps: {}, grants: {} },
     }),
   test: () => [clockOpensCase()],
   pack: (_cfg, spec) => {

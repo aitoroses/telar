@@ -52,5 +52,5 @@
       "steps": [{"name": "close", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["chief-of-staff"], "shape": "done-ans"}], "then": []}]
     }
   },
-  "roster": {"seating": {}, "caps": {}, "grants": {}}
+  "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "chief-of-staff": {"by": "all"}}, "caps": {}, "grants": {}}
 }

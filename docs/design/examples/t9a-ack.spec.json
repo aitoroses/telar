@@ -54,5 +54,5 @@
       "steps": [{"name": "close", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["chief"], "shape": "done-ans"}], "then": []}]
     }
   },
-  "roster": {"seating": {}, "caps": {}, "grants": {}}
+  "roster": {"bindings":{"lead":{"by":"all"},"writer":{"by":"all"}},"seating": {}, "caps": {}, "grants": {}}
 }

@@ -31,7 +31,17 @@ mod tests {
     }
 
     fn run_guild(id: &str, world: &Value, steps: &Value) -> ScenarioOutcome {
-        let spec: Value = serde_json::from_str(GUILD_SPEC).unwrap();
+        let bindings = json!({"user": {"by": "all"}, "chief-of-staff": {"by": "all"}});
+        run_guild_bound(id, (world, steps), bindings)
+    }
+
+    fn run_guild_bound(
+        id: &str,
+        (world, steps): (&Value, &Value),
+        bindings: Value,
+    ) -> ScenarioOutcome {
+        let mut spec: Value = serde_json::from_str(GUILD_SPEC).unwrap();
+        spec["roster"]["bindings"] = bindings;
         let scen = json!({
             "format": "telar.scenario/1",
             "id": id,
@@ -67,7 +77,7 @@ mod tests {
             }
         ]);
         assert_eq!(
-            run_guild("guild/stories-1-2-6", &json!({}), &steps),
+            run_guild_bound("guild/stories-1-2-6", (&json!({}), &steps), json!({})),
             ScenarioOutcome::Passed { steps_run: 9 }
         );
     }
@@ -78,8 +88,8 @@ mod tests {
             { "input": { "kind": "open", "protocol": "conversation", "data": { "kind": "subject", "title": "Ship", "doneWhen": "green", "area": "beta", "notes": [] }, "as": "c1" } },
             { "input": { "kind": "bind-seat", "binding": "all", "role": "user", "as": "u" } },
             { "input": { "kind": "bind-seat", "binding": "all", "role": "chief-of-staff", "as": "cos" } },
-            { "input": { "kind": "bind-seat", "binding": "field", "role": "lead", "field": "scope", "value": "alpha", "as": "la" } },
-            { "input": { "kind": "bind-seat", "binding": "field", "role": "lead", "field": "scope", "value": "beta", "as": "lb" } },
+            { "input": { "kind": "bind-seat", "binding": "field", "role": "lead", "field": "project", "value": "alpha", "as": "la" } },
+            { "input": { "kind": "bind-seat", "binding": "field", "role": "lead", "field": "project", "value": "beta", "as": "lb" } },
             { "input": { "kind": "answer", "case": "$c1", "seat": "$u", "payload": { "_tag": "DecideNonReserved", "operation": { "_tag": "AcceptScope", "project": "beta", "scopeId": "v2" }, "outcome": "approve", "rationale": "ok" } } },
             {
                 "input": { "kind": "answer", "case": "$c1", "seat": "$cos", "payload": { "_tag": "Order", "project": "beta", "title": "Ship v2", "doneWhen": "tests" } },
@@ -98,7 +108,11 @@ mod tests {
             { "input": { "kind": "answer", "case": "$o1", "seat": "$lb", "payload": { "_tag": "OutcomeResult", "summary": "done" } }, "expect": { "phases": { "$o1": "closed", "$c1": "closed" } } }
         ]);
         assert_eq!(
-            run_guild("guild/story-3", &json!({}), &steps),
+            run_guild_bound(
+                "guild/story-3",
+                (&json!({}), &steps),
+                json!({"user": {"by": "all"}, "chief-of-staff": {"by": "all"}, "lead": {"by": "field", "field": "project"}})
+            ),
             ScenarioOutcome::Passed { steps_run: 10 }
         );
     }
@@ -109,7 +123,7 @@ mod tests {
         let bad_brief = invalid_brief();
         let steps = json!([
             { "input": { "kind": "open", "protocol": "outcome", "scope": "alpha", "data": { "project": "alpha", "title": "Fix", "doneWhen": "ok" }, "as": "o1" } },
-            { "input": { "kind": "bind-seat", "binding": "field", "role": "lead", "field": "scope", "value": "alpha", "as": "la" } },
+            { "input": { "kind": "bind-seat", "binding": "field", "role": "lead", "field": "project", "value": "alpha", "as": "la" } },
             { "input": { "kind": "bind-seat", "binding": "all", "role": "user", "as": "u" } },
             {
                 "input": { "kind": "answer", "case": "$o1", "seat": "$la", "payload": { "_tag": "LeadEscalation", "title": "Drop v1?", "doneWhen": "decided", "area": "alpha", "question": "Should we drop v1?" } },
@@ -138,7 +152,11 @@ mod tests {
             { "input": { "kind": "answer", "case": "$o1", "seat": "$la", "payload": { "_tag": "OutcomeResult", "summary": "done" } }, "expect": { "phases": { "$o1": "closed", "$c_esc": "closed" } } }
         ]);
         assert_eq!(
-            run_guild("guild/story-4", &json!({}), &steps),
+            run_guild_bound(
+                "guild/story-4",
+                (&json!({}), &steps),
+                json!({"user": {"by": "all"}, "lead": {"by": "field", "field": "project"}})
+            ),
             ScenarioOutcome::Passed { steps_run: 11 }
         );
     }
@@ -188,7 +206,8 @@ mod tests {
             { "input": { "kind": "clock", "advanceMs": 1000 }, "expect": { "trail": { "scope": "step", "contains": [{ "kind": "bound-resolved", "resolution": "hold" }] } } },
             { "input": { "kind": "answer", "case": "$c1", "seat": "$cos", "payload": { "_tag": "CloseRequest", "reason": "finish" } }, "expect": { "phases": { "$c1": "closed" } } }
         ]);
-        let spec: Value = serde_json::from_str(GUILD_SPEC).unwrap();
+        let mut spec: Value = serde_json::from_str(GUILD_SPEC).unwrap();
+        spec["roster"]["bindings"] = json!({"chief-of-staff": {"by": "all"}});
         let scen = json!({ "format": "telar.scenario/1", "id": "guild/world-seats", "title": "seats", "spec": spec, "world": world_ok, "steps": steps_ok });
         let loaded = load_scenario_from_str(&scen.to_string(), None, "").unwrap();
         let dir = scratch("t5a_world_seats").unwrap();
@@ -241,7 +260,7 @@ mod tests {
 
     fn run_scripted_drain_count(total_replies: usize, tag: &str) {
         let spec: Value = serde_json::from_str(
-            r#"{"format":"telar.spec/1","name":"drain","governedBy":"p","schemas":{"d":{"kind":"struct","fields":{}},"r":{"kind":"union","tag":"_tag","variants":{"Repeat":{"kind":"struct","fields":{}},"Leave":{"kind":"struct","fields":{}}}}},"classes":{"p":{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}},"roles":{"actor":{"view":"all"}},"checks":{},"actions":{},"messages":{},"root":"w","protocols":{"w":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"again","from":"open","to":"open","needs":[{"kind":"answer","roles":["actor"],"shape":"r","variants":["Repeat"]}],"then":[],"bound":{"max":300,"onLimit":"actor"}},{"name":"leave","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"r","variants":["Leave"]}],"then":[]}]}},"roster":{"seating":{},"caps":{},"grants":{}}}"#,
+            r#"{"format":"telar.spec/1","name":"drain","governedBy":"p","schemas":{"d":{"kind":"struct","fields":{}},"r":{"kind":"union","tag":"_tag","variants":{"Repeat":{"kind":"struct","fields":{}},"Leave":{"kind":"struct","fields":{}}}}},"classes":{"p":{"authorizedRoles":["actor"],"requires":[],"admitsImpossible":false}},"roles":{"actor":{"view":"all"}},"checks":{},"actions":{},"messages":{},"root":"w","protocols":{"w":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"again","from":"open","to":"open","needs":[{"kind":"answer","roles":["actor"],"shape":"r","variants":["Repeat"]}],"then":[],"bound":{"max":300,"onLimit":"actor"}},{"name":"leave","from":"open","to":"done","needs":[{"kind":"answer","roles":["actor"],"shape":"r","variants":["Leave"]}],"then":[]}]}},"roster":{"seating":{},"bindings":{"actor":{"by":"all"}},"caps":{},"grants":{}}}"#,
         )
         .unwrap();
         let mut replies: Vec<Value> = (0..total_replies.saturating_sub(1))

@@ -38,7 +38,7 @@ const scenario = (id, end) => ({
   spec,
   steps: [
     { input: { kind: "open", protocol: "p", data: { text: "hi" }, as: "c" } },
-    { input: { kind: "bind-seat", binding: "all", role: "lead", as: "lead" } },
+    { input: { kind: "bind-seat", binding: "case", case: "$c", role: "lead", as: "lead" } },
     { input: { kind: "answer", case: "$c", seat: "$lead", payload: { text: "ok" } }, expect: { states: { $c: end } } },
   ],
 });
