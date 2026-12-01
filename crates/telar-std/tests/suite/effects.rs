@@ -8,7 +8,8 @@ mod tests {
         CheckState, CommandExecutor, EffectExecError, GitEffectError, GitPushPolicy,
         GitPushRequest, GithubApiTarget, GithubEffectError, HttpExecutor, MergeGate, MergeMethod,
         MergeRequest, ProcessEffectError, ProcessEffectRequest, StdCommand, StdCommandOutput,
-        StdHttpRequest, StdHttpResponse, git_push, github_merge_pr, run_process_effect,
+        StdHttpRequest, StdHttpResponse, git_push, github_check_runs, github_merge_pr,
+        run_process_effect,
     };
 
     type CmdHandler = Box<dyn Fn(&StdCommand) -> Result<StdCommandOutput, EffectExecError>>;
@@ -255,5 +256,42 @@ mod tests {
         assert_eq!(merged.sha, "abc123");
         assert!(has_put(&ok_http));
         assert_eq!(CheckState::Green.as_str(), "green");
+    }
+
+    #[test]
+    fn github_effects_report_auth_missing_only_when_anonymous_and_never_leak_token() {
+        let anon_target = GithubApiTarget {
+            scheme: NetworkScheme::Https,
+            authority: String::from("api.github.com"),
+            token: None,
+        };
+        for status in [401_u16, 404_u16] {
+            let http = StubHttp::new(move |_| {
+                Ok(StdHttpResponse {
+                    status,
+                    body: String::from(r#"{"message":"Not Found"}"#),
+                })
+            });
+            let err = github_check_runs(&http, &anon_target, "org/r", "abc123").unwrap_err();
+            assert_eq!(err.code(), "GITHUB_AUTH_MISSING");
+            assert!(err.to_string().contains("gh auth login"));
+            assert!(err.to_string().contains("GH_TOKEN"));
+        }
+
+        let sentinel = "FAKE_GH_TOKEN_SENTINEL_42";
+        let authed_target = GithubApiTarget {
+            scheme: NetworkScheme::Https,
+            authority: String::from("api.github.com"),
+            token: Some(String::from(sentinel)),
+        };
+        let http = StubHttp::new(|_| {
+            Ok(StdHttpResponse {
+                status: 401,
+                body: String::from(r#"{"message":"Bad credentials"}"#),
+            })
+        });
+        let err = github_check_runs(&http, &authed_target, "org/r", "abc123").unwrap_err();
+        assert_eq!(err.code(), "GITHUB_API_ERROR");
+        assert!(!err.to_string().contains(sentinel));
     }
 }

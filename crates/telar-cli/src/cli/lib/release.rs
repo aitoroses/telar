@@ -1,10 +1,11 @@
 use super::grant_for_path;
+use core::time::Duration;
 use std::env;
 use std::path::{Path, PathBuf};
 use telar_core::protocol::sha256_hex;
 use telar_core::world::{AllowedOrigin, GrantIssuer, HttpMethod, NetworkScheme, PowerKind};
 use telar_powers::files::{FilesError, FilesPower};
-use telar_powers::network::NetworkPower;
+use telar_powers::network::{HttpRequest, HttpResponse, NetworkPower};
 
 const MODULE: &str = "installation.mjs";
 const TYPES: &str = "installation.d.mts";
@@ -61,27 +62,11 @@ impl<'a> GitHubRelease<'a> {
             Err(FilesError::NotFound { .. }) => {}
             Err(error) => return Err(error.to_string()),
         }
-        let prefix = format!(
-            "/{}/{}/releases/download/{}/",
+        let url = format!(
+            "https://github.com/{}/{}/releases/download/{}/{asset}",
             self.owner, self.repo, self.tag
         );
-        let url = format!("https://github.com{prefix}{asset}");
-        let origin = AllowedOrigin::new(
-            NetworkScheme::Https,
-            "github.com",
-            vec![HttpMethod::Get],
-            vec![prefix],
-        )
-        .map_err(|err| err.to_string())?;
-        let kind = PowerKind::Network {
-            allowed_origins: vec![origin],
-        };
-        let grant = GrantIssuer::new(vec![kind.clone()])
-            .issue(kind)
-            .map_err(|err| err.to_string())?;
-        let network = NetworkPower::from_grant(grant).map_err(|err| err.to_string())?;
-        let contents = network
-            .get_text(&url)
+        let contents = download_https_text(&url)
             .map_err(|err| format!("INSTALLATION_RELEASE: {url}: {err}"))?;
         if files
             .write_new_string(&relative, &contents)
@@ -98,6 +83,58 @@ impl<'a> GitHubRelease<'a> {
     fn cache_path(&self, asset: &str) -> Result<(FilesPower, String), String> {
         telar_cache(&["releases", &sha256_hex(self.source), asset])
     }
+}
+
+fn download_https_text(url: &str) -> Result<String, String> {
+    let mut current = url.to_owned();
+    for _ in 0..5 {
+        let resp = fetch_https_once(&current)?;
+        if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = resp.header("location") else {
+                return Err(format!("HTTP {} without Location header", resp.status()));
+            };
+            loc.clone_into(&mut current);
+            continue;
+        }
+        if !resp.is_success() {
+            return Err(format!("HTTP status {}", resp.status()));
+        }
+        return Ok(resp.body().to_owned());
+    }
+    Err(String::from("too many redirects"))
+}
+
+fn fetch_https_once(url: &str) -> Result<HttpResponse, String> {
+    let (authority, path) = parse_https_url(url)?;
+    let prefix = path.split_once('?').map_or(path, |(p, _)| p).to_owned();
+    let origin = AllowedOrigin::new(
+        NetworkScheme::Https,
+        authority,
+        vec![HttpMethod::Get],
+        vec![prefix],
+    )
+    .map_err(|err| err.to_string())?;
+    let kind = PowerKind::Network {
+        allowed_origins: vec![origin],
+    };
+    let grant = GrantIssuer::new(vec![kind.clone()])
+        .issue(kind)
+        .map_err(|err| err.to_string())?;
+    let network = NetworkPower::from_grant(grant).map_err(|err| err.to_string())?;
+    let req = HttpRequest::new(NetworkScheme::Https, authority, HttpMethod::Get, path)
+        .with_timeout(Duration::from_secs(30));
+    network.request(&req).map_err(|err| err.to_string())
+}
+
+fn parse_https_url(url: &str) -> Result<(&str, &str), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("expected https URL, got {url:?}"))?;
+    let (authority, path) = rest.find('/').map_or((rest, "/"), |idx| rest.split_at(idx));
+    if authority.is_empty() {
+        return Err(format!("missing authority in URL {url:?}"));
+    }
+    Ok((authority, path))
 }
 
 pub(super) fn telar_cache(parts: &[&str]) -> Result<(FilesPower, String), String> {

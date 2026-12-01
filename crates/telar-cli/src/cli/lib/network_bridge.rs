@@ -1,14 +1,16 @@
 use super::config::HostConfig;
-use super::home::InstallationHome;
 use super::refusal::cli_refusal;
 use super::runner_impl::now_utc_ms;
+use super::secrets::{
+    github_auth_missing, github_token, invalid_secret_ref, is_github_api_origin, resolve_env_secret,
+};
 use core::time::Duration;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use telar_core::case::Refusal;
-use telar_core::protocol::RosterSpec;
+use telar_core::protocol::{RosterSpec, parse_env_secret_ref};
 use telar_core::world::{AllowedOrigin, GrantIssuer, HttpMethod, NetworkScheme, PowerKind};
 use telar_js::JsNetworkBridge;
 use telar_powers::network::{DEFAULT_NETWORK_TIMEOUT, HttpRequest, NetworkError, NetworkPower};
@@ -16,12 +18,26 @@ use telar_scenario::loader::NetworkStub;
 use telar_std::host::{GrantedBridge, format_utc_iso};
 
 const MAX_TIMEOUT_MS: u64 = 15_000;
+const STD_GRANTEE: &str = "telar.std";
 pub(super) const STUB_ISO_UTC: &str = "1970-01-01T00:00:00.000Z";
 type HeaderList = Vec<(String, String)>;
 type GrantedNetwork = (String, AllowedOrigin, NetworkPower);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GithubAuthState {
+    NotApplicable,
+    Authenticated,
+    Anonymous,
+}
+
+#[derive(Debug)]
+struct ResolvedAuth {
+    headers: HeaderList,
+    github_auth: GithubAuthState,
+}
+
 enum NetworkBackend {
-    Live(InstallationHome),
+    Live,
     Stub(Vec<NetworkStub>),
 }
 
@@ -69,11 +85,11 @@ impl GrantedBridge for GrantedJsNetworkBridge {
 }
 
 impl GrantedJsNetworkBridge {
-    pub(super) fn new(config: &HostConfig, home: InstallationHome) -> Self {
+    pub(super) fn new(config: &HostConfig) -> Self {
         Self {
             roster: config.spec.roster().clone(),
             grantee: Mutex::new(None),
-            backend: NetworkBackend::Live(home),
+            backend: NetworkBackend::Live,
             last_refusal: Mutex::new(None),
         }
     }
@@ -121,40 +137,25 @@ impl GrantedJsNetworkBridge {
         Ok((grantee, origin, power))
     }
 
-    fn resolve_headers(
+    fn resolve_auth(
         &self,
         grantee: &str,
         origin: &AllowedOrigin,
         target: &ParsedTarget,
         req: &JsNetworkReq,
-    ) -> Result<HeaderList, Refusal> {
-        let mut headers: HeaderList = req
-            .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let Some(secret_ref) = req.bearer_secret.as_deref() else {
-            return Ok(headers);
-        };
-        if !GrantIssuer::allows_network_secret(&self.roster, grantee, secret_ref, origin) {
-            let prefix = origin.path_prefixes().first().map_or("/", String::as_str);
-            return Err(secret_not_granted(grantee, secret_ref, target, prefix));
-        }
-        let NetworkBackend::Live(home) = &self.backend else {
-            return Ok(headers);
-        };
-        match home.read_secret(secret_ref) {
-            Ok(Some(val)) => {
-                headers.push((String::from("Authorization"), format!("Bearer {val}")));
-                Ok(headers)
-            }
-            Ok(None) => Err(secret_not_found(secret_ref)),
-            Err(detail) => Err(cli_refusal(
-                "SECRET_ERROR",
-                format!("secret resolution failed: {detail}"),
-                "Fix secrets.json in the installation config home so it maps string keys to string values.",
-            )),
-        }
+    ) -> Result<ResolvedAuth, Refusal> {
+        resolve_auth_with(
+            &self.roster,
+            &self.backend,
+            AuthContext {
+                grantee,
+                origin,
+                target,
+                req,
+            },
+            resolve_env_secret,
+            github_token,
+        )
     }
 
     fn execute(&self, req: &JsNetworkReq) -> Result<String, Refusal> {
@@ -165,7 +166,7 @@ impl GrantedJsNetworkBridge {
             .map_or(target.path.as_str(), |(p, _)| p)
             .to_owned();
         let (grantee, origin, power) = self.issue_power(&target, &prefix)?;
-        let headers = self.resolve_headers(&grantee, &origin, &target, req)?;
+        let auth = self.resolve_auth(&grantee, &origin, &target, req)?;
         if let NetworkBackend::Stub(stubs) = &self.backend {
             return execute_stub(stubs, &target);
         }
@@ -175,7 +176,7 @@ impl GrantedJsNetworkBridge {
             target.method,
             &target.path,
         )
-        .with_headers(headers)
+        .with_headers(auth.headers)
         .with_timeout(target.timeout);
         if let Some(body) = &req.body {
             http_req = http_req.with_body(body.clone());
@@ -193,6 +194,7 @@ impl GrantedJsNetworkBridge {
             | NetworkError::InvalidResponse { .. }
             | NetworkError::ResponseTooLarge { .. } => net_err(&err.to_string()),
         })?;
+        check_github_auth_status(auth.github_auth, resp.status())?;
         let resp_headers = collapse_headers(resp.headers());
         Ok(json!({
             "ok": true,
@@ -204,6 +206,99 @@ impl GrantedJsNetworkBridge {
         })
         .to_string())
     }
+}
+
+#[derive(Clone, Copy)]
+struct AuthContext<'a> {
+    grantee: &'a str,
+    origin: &'a AllowedOrigin,
+    target: &'a ParsedTarget,
+    req: &'a JsNetworkReq,
+}
+
+fn resolve_auth_with(
+    roster: &RosterSpec,
+    backend: &NetworkBackend,
+    ctx: AuthContext<'_>,
+    resolve_env: impl FnOnce(&str) -> Result<String, Refusal>,
+    resolve_github: impl FnOnce() -> Option<String>,
+) -> Result<ResolvedAuth, Refusal> {
+    let mut headers: HeaderList = ctx
+        .req
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if ctx.req.bearer_secret.is_some() {
+        return resolve_explicit_secret(roster, backend, ctx, headers, resolve_env);
+    }
+    let auto_github = matches!(backend, NetworkBackend::Live)
+        && ctx.grantee == STD_GRANTEE
+        && is_github_api_origin(ctx.target.scheme, &ctx.target.authority)
+        && !has_auth_header(ctx.req);
+    if !auto_github {
+        return Ok(ResolvedAuth {
+            headers,
+            github_auth: GithubAuthState::NotApplicable,
+        });
+    }
+    let github_auth = resolve_github().map_or(GithubAuthState::Anonymous, |val| {
+        headers.push((String::from("Authorization"), format!("Bearer {val}")));
+        GithubAuthState::Authenticated
+    });
+    Ok(ResolvedAuth {
+        headers,
+        github_auth,
+    })
+}
+
+fn resolve_explicit_secret(
+    roster: &RosterSpec,
+    backend: &NetworkBackend,
+    ctx: AuthContext<'_>,
+    mut headers: HeaderList,
+    resolve_env: impl FnOnce(&str) -> Result<String, Refusal>,
+) -> Result<ResolvedAuth, Refusal> {
+    let Some(secret_ref) = ctx.req.bearer_secret.as_deref() else {
+        return Ok(ResolvedAuth {
+            headers,
+            github_auth: GithubAuthState::NotApplicable,
+        });
+    };
+    if !GrantIssuer::allows_network_secret(roster, ctx.grantee, secret_ref, ctx.origin) {
+        let prefix = ctx
+            .origin
+            .path_prefixes()
+            .first()
+            .map_or("/", String::as_str);
+        return Err(secret_not_granted(
+            ctx.grantee,
+            secret_ref,
+            ctx.target,
+            prefix,
+        ));
+    }
+    if matches!(backend, NetworkBackend::Live) {
+        let val = resolve_env(secret_ref)?;
+        headers.push((String::from("Authorization"), format!("Bearer {val}")));
+    }
+    Ok(ResolvedAuth {
+        headers,
+        github_auth: GithubAuthState::NotApplicable,
+    })
+}
+
+fn check_github_auth_status(state: GithubAuthState, status: u16) -> Result<(), Refusal> {
+    if state == GithubAuthState::Anonymous && matches!(status, 401 | 404) {
+        return Err(github_auth_missing(status));
+    }
+    Ok(())
+}
+
+fn has_auth_header(req: &JsNetworkReq) -> bool {
+    req.headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("authorization"))
 }
 
 fn execute_stub(stubs: &[NetworkStub], target: &ParsedTarget) -> Result<String, Refusal> {
@@ -260,7 +355,7 @@ fn collapse_headers(raw: &[(String, String)]) -> BTreeMap<String, String> {
     out
 }
 
-fn is_loopback_authority(authority: &str) -> bool {
+pub(super) fn is_loopback_authority(authority: &str) -> bool {
     if let Some(rest) = authority.strip_prefix("[::1]") {
         return rest.is_empty() || rest.starts_with(':');
     }
@@ -276,16 +371,10 @@ fn validate_secret_request(
     let Some(secret_ref) = req.bearer_secret.as_deref() else {
         return Ok(());
     };
-    if secret_ref.trim().is_empty() || secret_ref.trim() != secret_ref {
-        return Err(invalid_req(
-            "bearerSecret must be a non-empty trimmed string",
-        ));
+    if parse_env_secret_ref(secret_ref).is_none() {
+        return Err(invalid_secret_ref(secret_ref));
     }
-    if req
-        .headers
-        .keys()
-        .any(|k| k.eq_ignore_ascii_case("authorization"))
-    {
+    if has_auth_header(req) {
         return Err(invalid_req(
             "do not pass both Authorization header and bearerSecret",
         ));
@@ -379,18 +468,11 @@ fn secret_not_granted(grantee: &str, secret_ref: &str, t: &ParsedTarget, prefix:
             t.method, t.scheme, t.authority
         ),
         format!(
-            "Add secrets: [{secret_ref:?}] to the matching {}://{}{prefix} entry in roster.grants[{grantee:?}].network.",
+            "Add secrets: [{secret_ref:?}] to the matching {} {}://{}{prefix} entry in roster.grants[{grantee:?}].network.",
+            t.method,
             t.scheme.as_str(),
             t.authority
         ),
-    )
-}
-
-fn secret_not_found(secret_ref: &str) -> Refusal {
-    cli_refusal(
-        "SECRET_NOT_FOUND",
-        format!("secret {secret_ref:?} not found"),
-        format!("Add secret {secret_ref:?} to secrets.json in the installation config home."),
     )
 }
 
@@ -408,4 +490,198 @@ fn net_err(detail: &str) -> Refusal {
         format!("network request failed: {detail}"),
         "Check endpoint availability, TLS configuration, and timeoutMs.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AuthContext, GithubAuthState, JsNetworkReq, NetworkBackend, ParsedTarget, ResolvedAuth,
+        check_github_auth_status, resolve_auth_with,
+    };
+    use core::time::Duration;
+    use std::collections::BTreeMap;
+    use telar_core::case::Refusal;
+    use telar_core::protocol::{RosterSpec, StoredInstallationSpec};
+    use telar_core::world::{AllowedOrigin, HttpMethod, NetworkScheme};
+
+    fn roster_from_grants(grants_json: &str) -> RosterSpec {
+        let raw = format!(
+            r#"{{
+              "format":"telar.spec/1","name":"demo","governedBy":"ops",
+              "schemas":{{"empty":{{"kind":"struct","fields":{{}}}}}},
+              "classes":{{"ops":{{"authorizedRoles":["w"],"requires":[],"admitsImpossible":false}}}},
+              "roles":{{"w":{{"view":"all"}}}},
+              "checks":{{}},"actions":{{}},"messages":{{}},"root":"p",
+              "protocols":{{"p":{{"states":["open","done"],"start":"open","final":["done"],"data":"empty","children":[],"steps":[{{"name":"go","from":"open","to":"done","needs":[{{"kind":"answer","roles":["w"],"shape":"empty"}}],"then":[]}}]}}}},
+              "roster":{{"seating":{{}},"caps":{{}},"grants":{grants_json}}}
+            }}"#
+        );
+        StoredInstallationSpec::from_json_str(&raw)
+            .unwrap()
+            .admit()
+            .unwrap()
+            .roster()
+            .clone()
+    }
+
+    fn req_for(url: &str, bearer: Option<&str>) -> JsNetworkReq {
+        JsNetworkReq {
+            url: url.to_owned(),
+            method: Some(String::from("GET")),
+            headers: BTreeMap::new(),
+            body: None,
+            bearer_secret: bearer.map(str::to_owned),
+            timeout_ms: None,
+        }
+    }
+
+    fn target_for(
+        scheme: NetworkScheme,
+        authority: &str,
+        method: HttpMethod,
+        path: &str,
+    ) -> (ParsedTarget, AllowedOrigin) {
+        let origin =
+            AllowedOrigin::new(scheme, authority, vec![method], vec![path.to_owned()]).unwrap();
+        let target = ParsedTarget {
+            scheme,
+            authority: authority.to_owned(),
+            path: path.to_owned(),
+            method,
+            timeout: Duration::from_secs(5),
+        };
+        (target, origin)
+    }
+
+    fn call_auth(
+        roster: &RosterSpec,
+        grantee: &str,
+        req: &JsNetworkReq,
+        target: &(ParsedTarget, AllowedOrigin),
+        gh: Option<&str>,
+    ) -> Result<ResolvedAuth, Refusal> {
+        resolve_auth_with(
+            roster,
+            &NetworkBackend::Live,
+            AuthContext {
+                grantee,
+                origin: &target.1,
+                target: &target.0,
+                req,
+            },
+            |_| Ok(String::from("read-val")),
+            || gh.map(str::to_owned),
+        )
+    }
+
+    #[test]
+    fn github_bearer_goes_only_to_https_api_github_com_for_std() {
+        let roster = roster_from_grants(
+            r#"{"telar.std":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET"],"pathPrefixes":["/repos/org/r/commits/"]},{"scheme":"http","authority":"127.0.0.1:8080","methods":["GET"],"pathPrefixes":["/repos/"]}]},"acme":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET"],"pathPrefixes":["/repos/"]}]}}"#,
+        );
+        let path = "/repos/org/r/commits/abc/check-runs";
+        let gh = target_for(
+            NetworkScheme::Https,
+            "api.github.com",
+            HttpMethod::Get,
+            path,
+        );
+        let req = req_for(&format!("https://api.github.com{path}"), None);
+        let authed = call_auth(&roster, "telar.std", &req, &gh, Some("gh_fake_tok")).unwrap();
+        assert_eq!(authed.github_auth, GithubAuthState::Authenticated);
+        assert_eq!(
+            authed.headers,
+            vec![(
+                String::from("Authorization"),
+                String::from("Bearer gh_fake_tok")
+            )]
+        );
+        let anon = call_auth(&roster, "telar.std", &req, &gh, None).unwrap();
+        assert_eq!(anon.github_auth, GithubAuthState::Anonymous);
+        assert_eq!(anon.headers, Vec::<(String, String)>::new());
+
+        let local_t = target_for(NetworkScheme::Http, "127.0.0.1:8080", HttpMethod::Get, path);
+        let local_req = req_for(&format!("http://127.0.0.1:8080{path}"), None);
+        let local = call_auth(
+            &roster,
+            "telar.std",
+            &local_req,
+            &local_t,
+            Some("gh_fake_tok"),
+        )
+        .unwrap();
+        assert_eq!(local.github_auth, GithubAuthState::NotApplicable);
+        assert_eq!(local.headers, Vec::<(String, String)>::new());
+
+        let other = call_auth(&roster, "acme", &req, &gh, Some("gh_fake_tok")).unwrap();
+        assert_eq!(other.github_auth, GithubAuthState::NotApplicable);
+        assert_eq!(other.headers, Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn github_auth_missing_triggers_only_on_anonymous_401_or_404() {
+        for status in [401, 404] {
+            let err = check_github_auth_status(GithubAuthState::Anonymous, status).unwrap_err();
+            assert_eq!(err.code(), "GITHUB_AUTH_MISSING");
+            assert_eq!(err.fix(), "run `gh auth login`, or set GH_TOKEN");
+            assert!(check_github_auth_status(GithubAuthState::Authenticated, status).is_ok());
+            assert!(check_github_auth_status(GithubAuthState::NotApplicable, status).is_ok());
+        }
+        assert!(check_github_auth_status(GithubAuthState::Anonymous, 200).is_ok());
+        assert!(check_github_auth_status(GithubAuthState::Anonymous, 500).is_ok());
+    }
+
+    #[test]
+    fn grant_entry_does_not_lend_its_secret_to_another_method_or_path_on_same_origin() {
+        let roster = roster_from_grants(
+            r#"{
+              "acme":{"network":[
+                {"scheme":"https","authority":"api.example.test","methods":["GET"],"pathPrefixes":["/read/"],"secrets":["env:READ_KEY"]},
+                {"scheme":"https","authority":"api.example.test","methods":["PUT"],"pathPrefixes":["/read/"]},
+                {"scheme":"https","authority":"api.example.test","methods":["GET"],"pathPrefixes":["/other/"]}
+              ]}
+            }"#,
+        );
+        let req = req_for("https://api.example.test/read/item", Some("env:READ_KEY"));
+        let get_read = target_for(
+            NetworkScheme::Https,
+            "api.example.test",
+            HttpMethod::Get,
+            "/read/item",
+        );
+        let ok = call_auth(&roster, "acme", &req, &get_read, None).unwrap();
+        assert_eq!(
+            ok.headers,
+            vec![(
+                String::from("Authorization"),
+                String::from("Bearer read-val")
+            )]
+        );
+
+        let put_read = target_for(
+            NetworkScheme::Https,
+            "api.example.test",
+            HttpMethod::Put,
+            "/read/item",
+        );
+        assert_eq!(
+            call_auth(&roster, "acme", &req, &put_read, None)
+                .unwrap_err()
+                .code(),
+            "SECRET_NOT_GRANTED"
+        );
+
+        let get_other = target_for(
+            NetworkScheme::Https,
+            "api.example.test",
+            HttpMethod::Get,
+            "/other/item",
+        );
+        assert_eq!(
+            call_auth(&roster, "acme", &req, &get_other, None)
+                .unwrap_err()
+                .code(),
+            "SECRET_NOT_GRANTED"
+        );
+    }
 }

@@ -403,7 +403,7 @@ impl InstallationWorld {
             roots,
             HostProcess,
         ));
-        let network_bridge = Arc::new(GrantedJsNetworkBridge::new(config, home.clone()));
+        let network_bridge = Arc::new(GrantedJsNetworkBridge::new(config));
         let reader = Arc::new(GrantedReadBridge::new(
             config.spec.roster().clone(),
             home.clone(),
@@ -548,16 +548,22 @@ fn map_js_err(code: &str, message: &str) -> String {
         "SECRET_NOT_GRANTED" => render_refusal(&cli_refusal(
             "SECRET_NOT_GRANTED",
             message,
-            "Add the secret name to secrets on the matching origin in roster.grants.",
+            "Add the secret reference to secrets on the matching method and path entry in roster.grants.",
         )),
-        "SECRET_NOT_FOUND" | "SECRET_ERROR" => render_refusal(&cli_refusal(
-            if code == "SECRET_NOT_FOUND" {
-                "SECRET_NOT_FOUND"
-            } else {
-                "SECRET_ERROR"
-            },
+        "SECRET_NOT_FOUND" => render_refusal(&cli_refusal(
+            "SECRET_NOT_FOUND",
             message,
-            "Check secrets.json in the installation config home.",
+            "Export the environment variable named in the env:NAME secret reference.",
+        )),
+        "SECRET_ERROR" => render_refusal(&cli_refusal(
+            "SECRET_ERROR",
+            message,
+            "Set the environment variable named in env:NAME to a single-line value without control characters.",
+        )),
+        "GITHUB_AUTH_MISSING" => render_refusal(&cli_refusal(
+            "GITHUB_AUTH_MISSING",
+            message,
+            "run `gh auth login`, or set GH_TOKEN",
         )),
         "INVALID_NETWORK_REQUEST" => render_refusal(&cli_refusal(
             "INVALID_NETWORK_REQUEST",

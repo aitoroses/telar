@@ -32,7 +32,7 @@ export interface WorldNetworkRequest {
   readonly method?: WorldHttpMethod;
   readonly headers?: Readonly<Record<string, string>>;
   readonly body?: string;
-  /** Secret name in secrets.json, resolved in Rust after origin + origin-secret grant pass (HTTPS or loopback HTTP only). */
+  /** Secret reference ("env:NAME"), resolved in Rust after the matching (method, path) grant entry passes (HTTPS or loopback HTTP only). */
   readonly bearerSecret?: string;
   readonly timeoutMs?: number;
 }

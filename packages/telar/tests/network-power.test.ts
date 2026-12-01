@@ -40,7 +40,7 @@ describe("hostWorldPowers().network", () => {
       method: "POST" as const,
       headers: { Accept: "application/json" },
       body: '{"name":"x"}',
-      bearerSecret: "api_token",
+      bearerSecret: "env:API_TOKEN",
       timeoutMs: 2500,
     };
     const resp = hostWorldPowers().network(req);
@@ -59,7 +59,10 @@ describe("hostWorldPowers().network", () => {
     );
     expectPowerCode(
       () =>
-        hostWorldPowers().network({ url: "https://api.example.test/x", bearerSecret: "gh_token" }),
+        hostWorldPowers().network({
+          url: "https://api.example.test/x",
+          bearerSecret: "env:API_TOKEN",
+        }),
       "SECRET_NOT_GRANTED",
     );
     for (const bad of [

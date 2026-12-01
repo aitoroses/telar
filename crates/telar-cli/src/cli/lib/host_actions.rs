@@ -2,15 +2,17 @@ use super::config::HostConfig;
 use super::draft::{OpenedTrail, engine_err};
 use super::effect_adapters::{GrantedHttpExecutor, GrantedProcessExecutor};
 use super::home::InstallationHome;
+use super::network_bridge::is_loopback_authority;
 use super::runner_impl::InstallationWorld;
+use super::secrets::{github_token, is_github_api_origin, resolve_env_secret};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use telar_core::case::{ActionOutcome, PendingAction};
 use telar_core::protocol::{
-    DataMap, ExactJson, GranteeGrants, JsonInteger, NonEmptyString, TypeSchema, TypeSchemaKind,
-    data_map_to_value, parse_exact_json, validate_value,
+    DataMap, ExactJson, GranteeGrants, JsonInteger, NonEmptyString, RosterSpec, TypeSchema,
+    TypeSchemaKind, data_map_to_value, parse_env_secret_ref, parse_exact_json, validate_value,
 };
-use telar_core::world::{GrantIssuer, HttpMethod, NetworkScheme};
+use telar_core::world::{AllowedOrigin, GrantIssuer, HttpMethod, NetworkScheme, PowerKind};
 use telar_std::action::StdAction;
 use telar_std::effects::{
     EffectExecError, GitPushPolicy, GitPushRequest, GithubApiTarget, HttpExecutor, MergeGate,
@@ -64,7 +66,7 @@ pub(super) fn execute_pending_actions(
     for item in pending {
         let outcome = StdAction::from_id(item.action().as_str()).map_or_else(
             || run_in_installation(&mut world, config, home, &item),
-            |action| run_std(action, item.args(), config, home),
+            |action| run_std(action, item.args(), config),
         );
         let outcome = outcome.and_then(|output| checked_output(opened, &item, &output));
         record_outcome(opened, &item, outcome)?;
@@ -145,38 +147,52 @@ fn record_outcome(
     Ok(())
 }
 
-fn run_std(
-    action: StdAction,
-    args: &DataMap,
-    config: &HostConfig,
-    home: &InstallationHome,
-) -> Result<Value, ActionFailure> {
-    let issuer = GrantIssuer::from_roster(config.spec.roster(), STD_GRANTEE);
-    let grants = config.spec.roster().grants_for(STD_GRANTEE);
+fn run_std(action: StdAction, args: &DataMap, config: &HostConfig) -> Result<Value, ActionFailure> {
+    let roster = config.spec.roster();
+    let issuer = GrantIssuer::from_roster(roster, STD_GRANTEE);
+    let grants = roster.grants_for(STD_GRANTEE);
     match action {
-        StdAction::Network => exec_network(args, issuer, home),
+        StdAction::Network => exec_network(args, roster, issuer),
         StdAction::GitPush => exec_git_push(args, issuer, grants),
-        StdAction::GithubChecks => exec_github_checks(args, issuer, home),
-        StdAction::GithubMerge => exec_github_merge(args, issuer, home),
+        StdAction::GithubChecks => exec_github_checks(args, issuer),
+        StdAction::GithubMerge => exec_github_merge(args, issuer),
     }
 }
 
 fn exec_network(
     args: &DataMap,
+    roster: &RosterSpec,
     issuer: GrantIssuer,
-    home: &InstallationHome,
 ) -> Result<Value, ActionFailure> {
     let scheme = parse_scheme(opt_str(args, "scheme").unwrap_or("https"))?;
+    let authority = req_str(args, "authority")?.to_owned();
     let method = parse_method(opt_str(args, "method").unwrap_or("GET"))?;
+    let path = req_str(args, "path")?.to_owned();
+    let prefix = path.split_once('?').map_or(path.as_str(), |(p, _)| p);
+    let origin = AllowedOrigin::new(
+        scheme,
+        authority.clone(),
+        vec![method],
+        vec![prefix.to_owned()],
+    )
+    .map_err(|err| ActionFailure::new("INVALID_ARGS", err.to_string()))?;
+    if !issuer.allows(&PowerKind::Network {
+        allowed_origins: vec![origin.clone()],
+    }) {
+        return Err(ActionFailure::new(
+            "GRANT_REFUSED",
+            format!("network access not granted for {method} {scheme}://{authority}{prefix}"),
+        ));
+    }
     let mut headers = Vec::new();
-    if let Some(token) = resolve_secret(args, home)? {
+    if let Some(token) = resolve_network_secret(args, roster, &origin, prefix)? {
         headers.push((String::from("Authorization"), format!("Bearer {token}")));
     }
     let req = StdHttpRequest {
         scheme,
-        authority: req_str(args, "authority")?.to_owned(),
+        authority,
         method,
-        path: req_str(args, "path")?.to_owned(),
+        path,
         headers,
         body: opt_str(args, "body").map(str::to_owned),
     };
@@ -213,12 +229,8 @@ fn exec_git_push(
     to_json(out)
 }
 
-fn exec_github_checks(
-    args: &DataMap,
-    issuer: GrantIssuer,
-    home: &InstallationHome,
-) -> Result<Value, ActionFailure> {
-    let target = build_github_target(args, home)?;
+fn exec_github_checks(args: &DataMap, issuer: GrantIssuer) -> Result<Value, ActionFailure> {
+    let target = build_github_target(args)?;
     let repo = req_str(args, "repo")?;
     let head = req_str(args, "head")?;
     let http = GrantedHttpExecutor::new(issuer);
@@ -230,12 +242,8 @@ fn exec_github_checks(
         .collect())
 }
 
-fn exec_github_merge(
-    args: &DataMap,
-    issuer: GrantIssuer,
-    home: &InstallationHome,
-) -> Result<Value, ActionFailure> {
-    let target = build_github_target(args, home)?;
+fn exec_github_merge(args: &DataMap, issuer: GrantIssuer) -> Result<Value, ActionFailure> {
+    let target = build_github_target(args)?;
     let pr_number = req_u64(args, "pr")?;
     let required_readings_u64 = opt_u64(args, "requiredReadings")?.unwrap_or(0);
     let required_readings = usize::try_from(required_readings_u64)
@@ -257,38 +265,55 @@ fn exec_github_merge(
     to_json(outcome)
 }
 
-fn build_github_target(
-    args: &DataMap,
-    home: &InstallationHome,
-) -> Result<GithubApiTarget, ActionFailure> {
+fn build_github_target(args: &DataMap) -> Result<GithubApiTarget, ActionFailure> {
+    let scheme = parse_scheme(opt_str(args, "apiScheme").unwrap_or("https"))?;
+    let authority = opt_str(args, "apiAuthority")
+        .unwrap_or("api.github.com")
+        .to_owned();
+    let token = is_github_api_origin(scheme, &authority)
+        .then(github_token)
+        .flatten();
     Ok(GithubApiTarget {
-        scheme: parse_scheme(opt_str(args, "apiScheme").unwrap_or("https"))?,
-        authority: opt_str(args, "apiAuthority")
-            .unwrap_or("api.github.com")
-            .to_owned(),
-        token: resolve_secret(args, home)?,
+        scheme,
+        authority,
+        token,
     })
 }
 
-fn resolve_secret(
+fn resolve_network_secret(
     args: &DataMap,
-    home: &InstallationHome,
+    roster: &RosterSpec,
+    origin: &AllowedOrigin,
+    prefix: &str,
 ) -> Result<Option<String>, ActionFailure> {
     let Some(secret_ref) = opt_str(args, "secretRef") else {
         return Ok(None);
     };
-    let secret = home
-        .read_secret(secret_ref)
-        .map_err(|msg| ActionFailure::new("SECRET_ERROR", msg))?;
-    secret.map_or_else(
-        || {
-            Err(ActionFailure::new(
-                "SECRET_NOT_FOUND",
-                format!("secret {secret_ref:?} not found in installation home"),
-            ))
-        },
-        |value| Ok(Some(value)),
-    )
+    if parse_env_secret_ref(secret_ref).is_none() {
+        return Err(ActionFailure::new(
+            "INVALID_ARGS",
+            format!("secretRef {secret_ref:?} must have the form \"env:NAME\""),
+        ));
+    }
+    if origin.scheme() != NetworkScheme::Https && !is_loopback_authority(origin.authority()) {
+        return Err(ActionFailure::new(
+            "INVALID_NETWORK_REQUEST",
+            "secretRef requires https:// (plain http:// is allowed only for loopback 127.0.0.1, [::1], or localhost)",
+        ));
+    }
+    if !GrantIssuer::allows_network_secret(roster, STD_GRANTEE, secret_ref, origin) {
+        return Err(ActionFailure::new(
+            "SECRET_NOT_GRANTED",
+            format!(
+                "secret {secret_ref:?} is not granted for {}://{}{prefix}",
+                origin.scheme(),
+                origin.authority()
+            ),
+        ));
+    }
+    resolve_env_secret(secret_ref)
+        .map(Some)
+        .map_err(|r| ActionFailure::new(r.code(), format!("{}; {}", r.message(), r.fix())))
 }
 
 fn parse_open_reading_heads(args: &DataMap) -> Result<BTreeMap<String, String>, ActionFailure> {

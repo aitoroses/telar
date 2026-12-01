@@ -1272,8 +1272,11 @@ function lowerNetworkGrant(g: NetworkGrantDecl, path: string): NetworkGrantDecl 
   if (g.secrets !== undefined) {
     for (let i = 0; i < g.secrets.length; i += 1) {
       const s = g.secrets[i];
-      if (s === undefined || s.length === 0 || s.trim() !== s) {
-        fail(`${path}.secrets[${i}]`, `invalid secret name ${JSON.stringify(s)}`);
+      if (s === undefined || !/^env:[A-Za-z_][A-Za-z0-9_]*$/.test(s)) {
+        fail(
+          `${path}.secrets[${i}]`,
+          `invalid secret reference ${JSON.stringify(s)}: expected "env:NAME"`,
+        );
       }
     }
   }

@@ -107,7 +107,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_crlf_injection_and_ungranted_get_text_origin() {
+    fn rejects_crlf_injection_and_ungranted_https_origin() {
         let power = make_power("127.0.0.1:9999", vec![HttpMethod::Get], vec!["/"]);
         let bad_header =
             HttpRequest::new(NetworkScheme::Http, "127.0.0.1:9999", HttpMethod::Get, "/")
@@ -129,12 +129,17 @@ mod tests {
         };
         let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
         let https_power = NetworkPower::from_grant(grant).unwrap();
-        let denied = https_power.get_text("https://api.github.com/repos/other/x");
-        assert!(denied.is_err());
+        let denied = https_power.request(&HttpRequest::new(
+            NetworkScheme::Https,
+            "api.github.com",
+            HttpMethod::Get,
+            "/repos/other/x",
+        ));
+        assert!(matches!(denied, Err(NetworkError::OriginNotGranted { .. })));
     }
 
     #[test]
-    fn does_not_follow_redirects_and_returns_3xx_location() {
+    fn does_not_follow_redirects_with_bearer_and_returns_3xx_location() {
         let (target_authority, target_hits) =
             spawn_single_response_server("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret");
         let target_url = format!("http://{target_authority}/secret");
@@ -148,6 +153,7 @@ mod tests {
             HttpMethod::Get,
             "/bounce",
         )
+        .with_header("Authorization", "Bearer fake-redirect-bearer")
         .with_timeout(Duration::from_secs(5));
         let resp = power.request(&req).unwrap();
         assert_eq!(resp.status(), 302);

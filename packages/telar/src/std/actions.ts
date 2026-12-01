@@ -65,7 +65,6 @@ type GitPushOut = {
 type GithubApiIn = {
   readonly apiScheme: Opt<"http" | "https">;
   readonly apiAuthority: Opt<string>;
-  readonly secretRef: Opt<string>;
 };
 type GithubChecksIn = GithubApiIn & { readonly repo: Str; readonly head: Str };
 type GithubCheckRow = { readonly name: string; readonly state: "green" | "pending" | "failed" };
@@ -254,7 +253,6 @@ const gitPush = declareAction({
 const githubApi = {
   apiScheme: scheme(),
   apiAuthority: t.optional(t.string({ nonEmpty: true })),
-  secretRef: t.optional(t.string({ nonEmpty: true })),
 };
 
 const githubChecks = declareAction({

@@ -82,11 +82,11 @@ All three standard observers (`commandObserver`, `httpStatusObserver`, `githubCh
 Exported as `githubChecksObserver` from `telar/std` ([packages/telar/src/std/observe-github-checks.ts](../../packages/telar/src/std/observe-github-checks.ts)). An installation lists it in `defineInstallation({ observers: [githubChecksObserver], capabilities: ["network"] })`. Reads GitHub check runs (`/repos/{owner}/{name}/commits/{head}/check-runs`) and commit statuses (`/repos/{owner}/{name}/commits/{head}/status`) for a commit SHA.
 
 - **Params:**
-  - Direct: `{ owner, name, required: [string, ...], head?, secretRef?, apiScheme?, apiAuthority? }`
-  - Table lookup: `{ repo: { "$check": "repo" }, head: { "$check": "head" }, byRepo: { "<repo>": { owner, name, required, secretRef?, apiScheme?, apiAuthority? } } }`
+  - Direct: `{ owner, name, required: [string, ...], head?, apiScheme?, apiAuthority? }`
+  - Table lookup: `{ repo: { "$check": "repo" }, head: { "$check": "head" }, byRepo: { "<repo>": { owner, name, required, apiScheme?, apiAuthority? } } }`
   - Defaults: `apiScheme = "https"`, `apiAuthority = "api.github.com"`.
-- **Grants:** `capabilities: ["network"]` and `network` GET to `{apiScheme}://{apiAuthority}/repos/...` on `roster.grants["telar.std"]` (with `secrets: ["<secretRef>"]` on the matching origin grant when `secretRef` is set).
-- **Secrets:** Optional `secretRef` resolved in Rust from `secrets.json` (`Authorization: Bearer <token>`, HTTPS or loopback HTTP only).
+- **Grants:** `capabilities: ["network"]` and `network` GET to `{apiScheme}://{apiAuthority}/repos/...` on `roster.grants["telar.std"]`.
+- **Credentials:** Resolved in Rust for `https://api.github.com` only (`GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token --hostname github.com`, otherwise anonymous). No `secretRef` or `secrets` grant entry is needed; a 401 or 404 with no credential refuses with `GITHUB_AUTH_MISSING`.
 - **Result:**
   - `ok: true` when every name in `required` succeeded (`success`, `neutral`, or `skipped`).
   - `ok: false` when any name in `required` failed.
@@ -102,8 +102,8 @@ Exported as `httpStatusObserver` from `telar/std` ([packages/telar/src/std/obser
 - **Params:**
   - Direct: `{ url, expectStatus, versionField?, head?, secretRef? }`
   - Table lookup: `{ project: { "$check": "project" }, head?: { "$check": "head" }, byProject: { ... } }` or `byRepo` with `repo`.
-- **Grants:** `capabilities: ["network"]` and `network` GET to the endpoint URL's scheme, authority, and path prefix on `roster.grants["telar.std"]` (with `secrets: ["<secretRef>"]` on the matching origin grant when `secretRef` is set).
-- **Secrets:** Optional `secretRef` sent as `Authorization: Bearer <token>` (HTTPS or loopback HTTP only).
+- **Grants:** `capabilities: ["network"]` and `network` GET to the endpoint URL's scheme, authority, and path prefix on `roster.grants["telar.std"]` (with `secrets: ["env:NAME"]` on the matching `(method, pathPrefixes)` grant entry when `secretRef` is set).
+- **Secrets:** Optional `secretRef` (`"env:NAME"`) resolved in Rust and sent as `Authorization: Bearer <token>` (HTTPS or loopback HTTP only).
 - **Result:**
   - `ok: false` when the HTTP status differs from `expectStatus`.
   - `ok: true` when the status matches and either `versionField` is unset or the dot-path string field in the JSON body equals `head`.
@@ -133,9 +133,10 @@ Written in TypeScript on `defineObserver`, as `commandObserver` in `telar/std` (
 |---|---|
 | `GRANT_REFUSED` | The observer's namespace lacks the required `network` or `process` grant in `roster.grants`. |
 | `UNKNOWN_OBSERVER` | `observe.observer` is not declared by the installation (at `telar check`). |
-| `SECRET_NOT_GRANTED` | Named `secretRef` is not listed in `secrets` on the matching origin grant in `roster.grants`. |
-| `SECRET_NOT_FOUND` | Named `secretRef` is missing from `secrets.json`. |
-| `SECRET_ERROR` | `secrets.json` could not be read or parsed. |
+| `SECRET_NOT_GRANTED` | Named `secretRef` is not listed in `secrets` on the matching `(method, pathPrefixes)` grant entry in `roster.grants`. |
+| `SECRET_NOT_FOUND` | Environment variable named by `env:NAME` is unset or empty. |
+| `SECRET_ERROR` | Environment variable named by `env:NAME` contains invalid control characters. |
+| `GITHUB_AUTH_MISSING` | GitHub API returned 401 or 404 with no credential (`gh auth login`, or set `GH_TOKEN`). |
 | `INVALID_OBSERVER_PARAMS` | `observe.params` is missing a required field or lookup key. |
 | `INVALID_OBSERVER_RESPONSE` | Endpoint or command returned invalid JSON or malformed `evidence`. |
 | `OBSERVER_COMMAND_FAILED` | Command observer exited non-zero. |

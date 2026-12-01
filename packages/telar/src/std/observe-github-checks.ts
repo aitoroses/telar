@@ -18,7 +18,6 @@ export interface GithubChecksEntry {
   readonly head?: string;
   readonly apiScheme?: "http" | "https";
   readonly apiAuthority?: string;
-  readonly secretRef?: string;
 }
 
 /** Direct GitHub repo config or a table keyed by the check's `repo`. */
@@ -30,7 +29,6 @@ export type GithubChecksParams =
       readonly head?: string;
       readonly apiScheme?: "http" | "https";
       readonly apiAuthority?: string;
-      readonly secretRef?: string;
     };
 
 export const GITHUB_CHECKS_OBSERVER_ID = "telar.std/observe/github-checks/1";
@@ -103,11 +101,9 @@ function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubChecksE
   const head = optStr(raw, "head", path);
   const scheme = optScheme(raw, path);
   const authority = optStr(raw, "apiAuthority", path);
-  const sec = optStr(raw, "secretRef", path);
   if ("issues" in head) return head;
   if ("issues" in scheme) return scheme;
   if ("issues" in authority) return authority;
-  if ("issues" in sec) return sec;
   return {
     value: {
       owner,
@@ -116,7 +112,6 @@ function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubChecksE
       ...head.value,
       ...scheme.value,
       ...authority.value,
-      ...sec.value,
     },
   };
 }
@@ -126,11 +121,9 @@ function parseParams(raw: unknown): Parsed<GithubChecksParams> {
   const head = optStr(raw, "head", []);
   const scheme = optScheme(raw, []);
   const authority = optStr(raw, "apiAuthority", []);
-  const sec = optStr(raw, "secretRef", []);
   if ("issues" in head) return head;
   if ("issues" in scheme) return scheme;
   if ("issues" in authority) return authority;
-  if ("issues" in sec) return sec;
   if ("byRepo" in raw) {
     const rawTable = raw["byRepo"];
     if (!isRec(rawTable)) {
@@ -155,7 +148,6 @@ function parseParams(raw: unknown): Parsed<GithubChecksParams> {
         ...head.value,
         ...scheme.value,
         ...authority.value,
-        ...sec.value,
       },
     };
   }
@@ -182,16 +174,11 @@ function selectEntry(
   return entry;
 }
 
-function getGithubJson(
-  powers: WorldPowers,
-  url: string,
-  secretRef: string | undefined,
-): Readonly<Record<string, unknown>> {
+function getGithubJson(powers: WorldPowers, url: string): Readonly<Record<string, unknown>> {
   const resp = powers.network({
     url,
     method: "GET",
     headers: { Accept: "application/vnd.github+json", "User-Agent": "telar-std" },
-    ...(secretRef !== undefined ? { bearerSecret: secretRef } : {}),
   });
   if (resp.status < 200 || resp.status >= 300) {
     throw new ObserverError(
@@ -353,12 +340,11 @@ export const githubChecksObserver: Observer<typeof GITHUB_CHECKS_OBSERVER_ID, Gi
       const scheme = entry.apiScheme ?? p.apiScheme ?? "https";
       const authority =
         nonEmpty(entry.apiAuthority) ?? nonEmpty(p.apiAuthority) ?? "api.github.com";
-      const secretRef = nonEmpty(entry.secretRef) ?? nonEmpty(p.secretRef);
       const base = `${scheme}://${authority}/repos/${entry.owner}/${entry.name}/commits/${head}`;
       const states = new Map<string, CheckState>();
       const runs: RunDetail[] = [];
-      collectCheckRuns(getGithubJson(powers, `${base}/check-runs`, secretRef), states, runs);
-      collectStatuses(getGithubJson(powers, `${base}/status`, secretRef), states, runs);
+      collectCheckRuns(getGithubJson(powers, `${base}/check-runs`), states, runs);
+      collectStatuses(getGithubJson(powers, `${base}/status`), states, runs);
 
       let allGreen = true;
       for (const reqName of entry.required) {
