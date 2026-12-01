@@ -26,7 +26,7 @@ telar's core, which is Rust, knows no Git, bb, project, repo or kind of role. te
 | Home | Path | Holds | If deleted |
 |---|---|---|---|
 | config | `~/.config/telar/` | `context.json` (the active instance) and `<inst>/{host.json, secrets.json}`. `host.json` holds only `configDir` | the person sets it again |
-| share (durable) | `~/.local/share/telar/<inst>/` | `trail.sqlite`, which also holds the adopted bundle hash, the live rules and conventions, and the manual roles; and `artifacts/<case>/` | lost |
+| share (durable) | `~/.local/share/telar/<inst>/` | `trail.sqlite`, which also holds the adopted bundle hash and the live rules and conventions; and `artifacts/<case>/` | lost |
 | state (regenerable) | `~/.local/state/telar/<inst>/` | `host.lock`, `host.log`, `seats/`, `told/`, and the roots granted to the installation and its runners | rebuilt from the trail and the world |
 | cache | `~/.cache/telar/installations/` | `<sha256>.telar.json`, each bundle by its hash | downloaded again |
 

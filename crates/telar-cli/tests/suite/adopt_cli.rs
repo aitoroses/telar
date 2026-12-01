@@ -400,6 +400,147 @@ export function call(frame) {{
         env.telar().arg("replay").assert().success();
     }
 
+    #[derive(Clone, Copy)]
+    enum GuideVersion {
+        V1,
+        V2WithArea,
+    }
+
+    fn guide_spec(version: GuideVersion) -> Value {
+        let mut roles = json!({
+            "user": {"view": "all"},
+            "chief-of-staff": {"view": "all"}
+        });
+        let mut bindings = json!({
+            "user": {"by": "all"},
+            "chief-of-staff": {"by": "all"}
+        });
+        let mut protocols = json!({
+            "conversation": {
+                "states": ["open", "waiting", "done"],
+                "start": "open",
+                "final": ["done"],
+                "data": "empty",
+                "children": [],
+                "steps": [
+                    {"name": "ask", "from": "open", "to": "waiting", "needs": [{"kind": "answer", "roles": ["user"], "shape": "empty"}], "then": []},
+                    {"name": "reply", "from": "waiting", "to": "done", "needs": [{"kind": "answer", "roles": ["chief-of-staff"], "shape": "empty"}], "then": []}
+                ]
+            }
+        });
+        if matches!(version, GuideVersion::V2WithArea) {
+            roles["area"] = json!({"view": "all"});
+            bindings["area"] = json!({"by": "all"});
+            protocols["area"] = json!({
+                "states": ["open", "done"],
+                "start": "open",
+                "final": ["done"],
+                "data": "empty",
+                "children": [],
+                "steps": [
+                    {"name": "close", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["area"], "shape": "empty"}], "then": []}
+                ]
+            });
+        }
+        json!({
+            "format": "telar.spec/1",
+            "name": "adopt-cli-demo",
+            "governedBy": "ops",
+            "schemas": {"empty": {"kind": "struct", "fields": {}}},
+            "classes": {"ops": {"authorizedRoles": ["user"], "requires": [], "admitsImpossible": false}},
+            "roles": roles,
+            "checks": {},
+            "actions": {},
+            "messages": {},
+            "root": "conversation",
+            "protocols": protocols,
+            "roster": {"seating": {}, "bindings": bindings, "caps": {}, "grants": {}}
+        })
+    }
+
+    fn seat_holder(trail: &Path, seat: &str) -> Value {
+        open_store(trail)
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "seat-bound")
+            .map(|e| e.payload.to_value())
+            .rfind(|p| p["seat_id"] == json!(seat))
+            .unwrap()["holder"]
+            .clone()
+    }
+
+    fn json_stdout(env: &AdoptEnv, args: &[&str]) -> Value {
+        let out = env.telar().args(args).assert().success();
+        serde_json::from_slice(&out.get_output().stdout).unwrap()
+    }
+
+    fn setup_manual_v1_home(env: &AdoptEnv) {
+        fs::write(
+            env.team.join("installation.mjs"),
+            installation_module(&guide_spec(GuideVersion::V1)),
+        )
+        .unwrap();
+        env.telar()
+            .args(["init", "./installation.mjs"])
+            .assert()
+            .success();
+        let init_cfg = fs::read_to_string(env.team.join("telar.config.ts")).unwrap();
+        assert!(init_cfg.contains("manual: true"), "{init_cfg}");
+        let v1_cfg = init_cfg.replace(
+            "name: \"adopt-cli-demo\",",
+            "name: \"adopt-cli-demo\",\n  initialCases: [{ kind: \"open\", protocol: \"conversation\", data: {} }],",
+        );
+        fs::write(env.team.join("telar.config.ts"), v1_cfg).unwrap();
+        env.telar().arg("check").assert().success();
+        env.telar().args(["host", "--once"]).assert().success();
+    }
+
+    #[test]
+    fn manual_only_team_inits_answers_without_telar_seat_adopts_and_runs_host() {
+        let env = AdoptEnv::new("manual-e2e-upgrade");
+        setup_manual_v1_home(&env);
+
+        let status = json_stdout(&env, &["status"]);
+        assert_eq!(
+            status["seats"],
+            json!([{"seat": "s-000001", "role": "user"}])
+        );
+        assert_eq!(status["unseatedDebts"], json!([]));
+        assert_eq!(
+            seat_holder(&env.trail, "s-000001"),
+            json!({"runner": "manual"})
+        );
+
+        assert_eq!(
+            json_stdout(&env, &["show"])["seat"]["id"],
+            json!("s-000001")
+        );
+        fs::write(env.team.join("ask.json"), "{}").unwrap();
+        env.telar()
+            .args(["answer", "c-000001", "ask.json"])
+            .assert()
+            .success()
+            .stdout(contains("ANSWER_RECORDED c-000001 s-000001"));
+
+        let v2_cfg = "import { \"adopt-cli-demo\" as installation } from \"./installation.mjs\";\nexport default installation.config({ name: \"adopt-cli-demo\", initialCases: [{ kind: \"open\", protocol: \"conversation\", data: {} }, { kind: \"open\", protocol: \"area\", data: {} }], seating: { roles: { area: { manual: true }, \"chief-of-staff\": { manual: true }, user: { manual: true } } } });\n";
+        install_with_config(&env, &guide_spec(GuideVersion::V2WithArea), v2_cfg);
+        let refused = env.telar().args(["host", "--once"]).assert().failure();
+        let err: Value = serde_json::from_slice(&refused.get_output().stderr).unwrap();
+        assert_eq!(err["code"], json!("ADOPT_NEEDED"), "{err}");
+        assert_eq!(err["fix"], json!("run telar adopt"), "{err}");
+
+        let adopted = json_stdout(&env, &["adopt"]);
+        assert_eq!(adopted["adopted"], json!(true));
+        assert_eq!(adopted["seat"], json!("s-000001"));
+        env.telar().args(["host", "--once"]).assert().success();
+        assert_eq!(
+            opened_protocols(&env.trail),
+            vec![String::from("conversation"), String::from("area")]
+        );
+        env.telar().arg("replay").assert().success();
+    }
+
     fn with_rules(tone: &str) -> Value {
         let mut spec = spec_json(1, "finish-v1");
         spec["rules"] = json!({"conventions": {"tone": tone}});

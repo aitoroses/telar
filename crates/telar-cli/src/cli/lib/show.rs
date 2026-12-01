@@ -1,7 +1,7 @@
-use super::Streams;
 use super::context::Context;
 use super::draft::{
-    OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, open_seat_trail, open_trail_from,
+    OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, open_home_trail, open_seat_trail,
+    open_trail_from,
 };
 use super::home::{
     CHECK_ERRORS, CliEnv, ErrorRecord, InstallationHome, SEAT_KEY_ERRORS, check_error_key,
@@ -9,7 +9,10 @@ use super::home::{
 };
 use super::plugins::InstallationSource;
 use super::refusal::{cli_refusal, render_refusal};
-use super::seat_identity::with_identity_seat;
+use super::seat_identity::{
+    resolve_manual_seat_for_read, resolve_manual_seat_for_show, resolve_seat_context,
+};
+use super::{Streams, req_flag_val};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
@@ -23,14 +26,18 @@ use telar_core::protocol::{BriefPiece, CaseId, FactId, LabelValue, data_map_to_v
 use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase};
 use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
-use telar_std::host::SeatAddress;
 use telar_store::sqlite::SqliteTrailStore;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
 
 pub(super) enum ShowArgs {
-    Show,
-    Read(FactId),
+    Show {
+        seat: Option<String>,
+    },
+    Read {
+        message: FactId,
+        seat: Option<String>,
+    },
     Status,
 }
 
@@ -42,16 +49,47 @@ pub(super) enum Verb {
 }
 
 pub(super) fn parse_show_args(rest: &[String], verb: Verb) -> Result<ShowArgs, String> {
-    match (verb, rest) {
-        (Verb::Show, []) => Ok(ShowArgs::Show),
-        (Verb::Status, []) => Ok(ShowArgs::Status),
-        (Verb::Read, [message]) if !message.starts_with('-') => FactId::new(message)
-            .map(ShowArgs::Read)
-            .map_err(|e| format!("INVALID_MESSAGE: {e}")),
-        (Verb::Show, _) => Err(String::from("usage: telar show")),
-        (Verb::Status, _) => Err(String::from("usage: telar status")),
-        (Verb::Read, _) => Err(String::from("usage: telar read <message>")),
+    match verb {
+        Verb::Status => parse_status_args(rest),
+        Verb::Show => parse_seat_only_args(rest, "usage: telar show [--seat <seat>]")
+            .map(|seat| ShowArgs::Show { seat }),
+        Verb::Read => parse_read_args(rest),
     }
+}
+
+fn parse_status_args(rest: &[String]) -> Result<ShowArgs, String> {
+    if rest.is_empty() {
+        Ok(ShowArgs::Status)
+    } else {
+        Err(String::from("usage: telar status"))
+    }
+}
+
+fn parse_seat_only_args(rest: &[String], usage: &str) -> Result<Option<String>, String> {
+    match rest {
+        [] => Ok(None),
+        [flag, seat] if flag == "--seat" => Ok(Some(seat.clone())),
+        _ => Err(usage.to_owned()),
+    }
+}
+
+fn parse_read_args(rest: &[String]) -> Result<ShowArgs, String> {
+    const USAGE: &str = "usage: telar read <message> [--seat <seat>]";
+    let (mut raw_message, mut seat) = (None, None);
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--seat" => seat = Some(req_flag_val(&mut iter, "--seat")?.to_owned()),
+            other if other.starts_with('-') => return Err(USAGE.to_owned()),
+            other if raw_message.is_none() => raw_message = Some(other.to_owned()),
+            _ => return Err(USAGE.to_owned()),
+        }
+    }
+    let Some(raw) = raw_message else {
+        return Err(USAGE.to_owned());
+    };
+    let message = FactId::new(&raw).map_err(|e| format!("INVALID_MESSAGE: {e}"))?;
+    Ok(ShowArgs::Read { message, seat })
 }
 
 pub(super) fn cmd_show<O: Write, E: Write>(
@@ -59,28 +97,22 @@ pub(super) fn cmd_show<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let res = Context::resolve(cli_env)
-        .map_err(|refusal| render_refusal(&refusal))
-        .and_then(|context| match args {
-            ShowArgs::Status => Ok(context),
-            ShowArgs::Show | ShowArgs::Read(_) => with_identity_seat(context, cli_env),
-        })
-        .and_then(|context| match (args, context.seat()) {
-            (ShowArgs::Status, None) => host_status(&context, cli_env, streams.err),
-            (ShowArgs::Status, Some(_)) => Err(render_refusal(&cli_refusal(
-                "STATUS_NEEDS_HOST",
-                "the host view shows every case, and a seat sees only its own view",
-                "Run telar show for this seat's view, or telar status without TELAR_SEAT.",
-            ))),
-            (ShowArgs::Show | ShowArgs::Read(_), None) => Err(render_refusal(&cli_refusal(
-                "NO_SEAT",
-                "no seat resolves from this context",
-                "Set TELAR_SEAT=<instance>/<seat>. For the host view, run telar status.",
-            ))),
-            (ShowArgs::Show | ShowArgs::Read(_), Some(address)) => {
-                seat_command(args, &context, address, cli_env, streams.err)
-            }
-        });
+    let res = match args {
+        ShowArgs::Status => Context::resolve(cli_env)
+            .map_err(|refusal| render_refusal(&refusal))
+            .and_then(|context| match context.seat() {
+                None => host_status(&context, cli_env, streams.err),
+                Some(_) => Err(render_refusal(&cli_refusal(
+                    "STATUS_NEEDS_HOST",
+                    "the host view shows every case, and a seat sees only its own view",
+                    "Run telar show for this seat's view, or telar status without TELAR_SEAT.",
+                ))),
+            }),
+        ShowArgs::Show { seat } => resolve_seat_context(seat.as_deref(), cli_env)
+            .and_then(|context| seat_command(args, &context, cli_env, streams.err)),
+        ShowArgs::Read { seat, .. } => resolve_seat_context(seat.as_deref(), cli_env)
+            .and_then(|context| seat_command(args, &context, cli_env, streams.err)),
+    };
     match res {
         Ok(line) => {
             writeln!(streams.out, "{line}")?;
@@ -111,23 +143,33 @@ fn host_status(
 fn seat_command(
     args: &ShowArgs,
     context: &Context,
-    address: &SeatAddress,
     cli_env: &CliEnv,
     err: &mut impl Write,
 ) -> Result<String, String> {
     let home = context.home(cli_env).map_err(|r| render_refusal(&r))?;
-    let seat_id = SeatId::new(&address.seat).map_err(|e| format!("INVALID_SEAT: {e}"))?;
     let mode = match args {
-        ShowArgs::Read(_) => TrailMode::ReadWrite,
-        ShowArgs::Show | ShowArgs::Status => TrailMode::ReadOnly,
+        ShowArgs::Read { .. } => TrailMode::ReadWrite,
+        ShowArgs::Show { .. } | ShowArgs::Status => TrailMode::ReadOnly,
     };
-    let mut opened = open_seat_trail(&home, seat_id.as_str(), mode)?;
-    let res = match args {
-        ShowArgs::Read(message) => record_read(&mut opened, &seat_id, message),
-        ShowArgs::Show | ShowArgs::Status => {
-            seat_view(&opened.engine, &seat_id).map(|v| v.to_string())
+    let mut opened = match context.seat() {
+        Some(address) => open_seat_trail(&home, &address.seat, mode)?,
+        None => open_home_trail(&home, mode)?,
+    };
+    let seat_id = match (context.seat(), args) {
+        (Some(address), _) => SeatId::new(&address.seat).map_err(|e| format!("INVALID_SEAT: {e}")),
+        (None, ShowArgs::Read { message, .. }) => {
+            resolve_manual_seat_for_read(&opened.engine, &home.name, message)
+        }
+        (None, ShowArgs::Show { .. } | ShowArgs::Status) => {
+            resolve_manual_seat_for_show(&opened.engine, &home.name)
         }
     };
+    let res = seat_id.and_then(|sid| match args {
+        ShowArgs::Read { message, .. } => record_read(&mut opened, &sid, message),
+        ShowArgs::Show { .. } | ShowArgs::Status => {
+            seat_view(&opened.engine, &sid).map(|v| v.to_string())
+        }
+    });
     close_plugins(&opened.plugins, err).map_err(|e| e.to_string())?;
     res
 }

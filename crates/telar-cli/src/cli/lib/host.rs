@@ -18,6 +18,7 @@ use super::installation::verify_locked_imports;
 use super::observers::observe_in_installation;
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::InstallationWorld;
+use super::seat_identity::{is_manual_holder, manual_holder};
 use super::show::{ended_seat_ids, uncovered_debts};
 use super::sources::{SourceReports, poll_sources};
 use super::{Streams, default_evaluators, default_validators};
@@ -366,31 +367,35 @@ fn bind_unseated_debts(
     home: &InstallationHome,
     err: &mut impl Write,
 ) -> Result<(), String> {
-    let (to_bind, errors) = resolve_seat_keys(&opened.engine, config);
+    let (to_bind, errors) = resolve_seat_keys(&opened.engine);
     for rec in errors.values() {
         drop(writeln!(err, "{}: {} ({})", rec.code, rec.message, rec.fix));
     }
     home.write_errors(SEAT_KEY_ERRORS, &errors)?;
     for (role, binding, labels) in to_bind {
-        drop(
-            opened
-                .engine
-                .bind_seat_with_labels(role, binding, labels)
-                .map_err(|e| engine_err(&e))?,
-        );
+        let manual = is_manual_role(config, role.as_str());
+        let bound = opened
+            .engine
+            .bind_seat_with_labels(role, binding, labels)
+            .map_err(|e| engine_err(&e))?;
+        if manual {
+            drop(
+                opened
+                    .engine
+                    .hold_seat(&bound.seat_id, manual_holder(), None)
+                    .map_err(|e| engine_err(&e))?,
+            );
+        }
     }
     Ok(())
 }
 
-fn resolve_seat_keys(
-    engine: &TrailEngine,
-    config: &HostConfig,
-) -> (SeatRequests, BTreeMap<String, ErrorRecord>) {
+fn resolve_seat_keys(engine: &TrailEngine) -> (SeatRequests, BTreeMap<String, ErrorRecord>) {
     let mut existing = existing_seat_keys(engine);
     let mut to_bind = SeatRequests::new();
     let mut errors = BTreeMap::new();
     for debt in uncovered_debts(engine) {
-        if !debt.is_waiting() || is_manual_role(config, debt.role().as_str()) {
+        if !debt.is_waiting() {
             continue;
         }
         let binding = match engine.seat_key_for(debt.role(), debt.case_id()) {
@@ -414,7 +419,7 @@ fn resolve_seat_keys(
     (to_bind, errors)
 }
 
-fn is_manual_role(config: &HostConfig, role: &str) -> bool {
+pub(super) fn is_manual_role(config: &HostConfig, role: &str) -> bool {
     config
         .seating
         .roles
@@ -458,7 +463,10 @@ fn seat_dedup_key(role: &RoleName, binding: &SeatKey, labels: &SeatLabels) -> St
 fn collect_active_seat_info(engine: &TrailEngine, config: &HostConfig) -> Vec<ActiveSeatInfo> {
     let mut out = Vec::new();
     for (seat_id, record) in engine.seats() {
-        if record.as_active().is_none() || is_manual_role(config, record.role().as_str()) {
+        if record.as_active().is_none()
+            || is_manual_role(config, record.role().as_str())
+            || is_manual_holder(record.holder())
+        {
             continue;
         }
         let debts = engine.seat_debts(seat_id);

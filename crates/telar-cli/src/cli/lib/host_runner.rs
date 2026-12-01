@@ -1,8 +1,10 @@
 use super::config::HostConfig;
 use super::draft::{OpenedTrail, engine_err};
 use super::home::InstallationHome;
+use super::host::is_manual_role;
 use super::refusal::render_refusal;
 use super::runner_impl::RunnerRegistry;
+use super::seat_identity::is_manual_holder;
 use core::slice;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -207,6 +209,13 @@ pub(super) fn end_ended_seats(
         let Some(record) = trail.engine.seats().get(sid) else {
             continue;
         };
+        if is_manual_role(config, record.role().as_str()) || is_manual_holder(record.holder()) {
+            closable.push(EndedSeat {
+                id: sid.clone(),
+                runner_ref: None,
+            });
+            continue;
+        }
         let runner_ref = match recorded_ref(&trail.engine, sid) {
             Some(found) => Some(found),
             None => legacy_seat_ref(home, sid.as_str())?,
