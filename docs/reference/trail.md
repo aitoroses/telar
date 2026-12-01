@@ -80,8 +80,8 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 | `ack-missed` | case | `case_id`, `message` (fact id), `attempt`, `action` (`redeliver` or `open`) |
 | `ack-miss-open-refused` | case | `case_id`, `message` (fact id), `attempt`, `code`, `problems` |
 | `action-requested` | case | `case_id`, `step`, `action`, `args` |
-| `action-completed` | case | `case_id`, `request` (fact id), `action`, `ok`, `output`. Optional: `code` |
-| `work-recorded` | `NULL` | `seat_id`, `work_id`, `started_at`, `ended_at`, `readings` |
+| `action-completed` | case | `case_id`, `request` (fact id), `action`, `ok`, `output`. Optional: `code`, `evidence` |
+| `work-recorded` | `NULL` | `seat_id`, `work_id`, `started_at`, `ended_at`. Optional: `evidence` (no `at` or `durationMs`) |
 
 ## Seat labels and holder
 
@@ -108,14 +108,14 @@ FROM facts a WHERE a.kind = 'answer-recorded';
 
 ## Work and its cost
 
-`telar host` writes one `work-recorded` fact for each entry of a runner report's `work` ([ADR 0048](../adr/0048-the-trail-records-who-worked-what-it-cost-and-only-what-changed.md)). `readings` holds the named numbers the runner reported, such as `usd` and `tokens.input`. An unknown value is absent, never `0`, and a runner with no usage reports no readings.
+`telar host` writes one `work-recorded` fact for each entry of a runner report's `work` ([ADR 0048](../adr/0048-the-trail-records-who-worked-what-it-cost-and-only-what-changed.md)). `evidence.readings` holds the named numbers the runner reported, such as `usd` and `tokens.input` (unknown values are absent, never `0`). `work-recorded` carries `WorkEvidence` (no `at` or `durationMs`; `started_at` and `ended_at` hold the work's times).
 
 `(seat_id, work_id)` appears at most once on a trail. The host checks the trail, not a list of its own, so the same work reported twice is recorded once, and replay refuses a second `work-recorded` for the same pair. Work belongs to its seat and goes to what the seat is bound to: a case, a field value, an ancestor, or the whole installation. Only a seat bound to a case gives usd per case. For example, the usd of each case and model, from case-bound seats:
 
 ```sql
 SELECT json_extract(s.payload, '$.binding.case_id') AS "case",
        json_extract(s.payload, '$.holder.model') AS model,
-       SUM(json_extract(w.payload, '$.readings.usd')) AS usd
+       SUM(json_extract(w.payload, '$.evidence.readings.usd')) AS usd
 FROM facts w JOIN facts s ON s.seq = (
   SELECT MAX(b.seq) FROM facts b
   WHERE b.kind = 'seat-bound' AND b.seq <= w.seq
@@ -126,18 +126,19 @@ GROUP BY 1, 2;
 
 A scenario plays a fake runner with the `runner-report` input, `{ "kind": "runner-report", "seat": "$s", "report": { "ref", "state", "holder"?, "work"? } }`, which the scenario runner applies the same way the host does.
 
-## Observer evidence and readings
+## World evidence and readings
 
-A `check-observed` fact may carry an optional `evidence` object recorded by a declared observer (see [Observers](observers.md)):
+`check-observed`, `action-completed`, and `work-recorded` share one `evidence` shape (`work-recorded` uses `WorkEvidence`, omitting `at` and `durationMs` because it carries `started_at` and `ended_at`):
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `refs` | `Array<{ kind, id?, url? }>` | External references backing the observation (such as GitHub check-run `id` and `url`, or checked `http` `url`) |
+| `at` | canonical UTC string (`YYYY-MM-DDTHH:MM:SS.sssZ`) | World time of the observation or action completion (observers and actions only; non-canonical spellings are refused) |
+| `refs` | `Array<{ kind, id?, url? }>` | External references backing the world call (such as GitHub check-run `id` and `url`, or checked `http` `url`) |
 | `status` | integer (`100..=599`) | Observed HTTP status code |
-| `durationMs` | integer (`>= 0`) | Observed duration in milliseconds (for example CI wall-clock duration) |
+| `durationMs` | integer (`>= 0`) | Duration in milliseconds (observers and host-measured actions only) |
 | `readings` | `Record<string, number>` | Named exact JSON numbers; unknown values are absent, never `0` |
 
-The shared readings vocabulary across `check-observed` evidence and runner work records uses `tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`, and installation-defined measure names. `telar-core` validates that reading keys are non-empty strings and values are exact JSON numbers without interpreting key names.
+The shared readings vocabulary across world evidence uses `tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, and installation-defined measure names. `durationMs` is not a reading key: duration lives in `evidence.durationMs` (observers and actions) or `started_at`/`ended_at` (work). Legacy trails with top-level `work-recorded.readings` or `readings.durationMs` replay cleanly (`readings.durationMs` maps to `evidence.durationMs` on `check-observed` and is dropped on `work-recorded`).
 
 ## Versioning
 

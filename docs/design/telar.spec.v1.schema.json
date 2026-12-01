@@ -768,6 +768,16 @@
             "step": { "$ref": "#/$defs/identifier" },
             "guide": { "$ref": "#/$defs/guideText" }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "field"],
+          "properties": {
+            "kind": { "const": "cases-ended" },
+            "field": { "type": "string", "minLength": 1 },
+            "guide": { "$ref": "#/$defs/guideText" }
+          }
         }
       ]
     },

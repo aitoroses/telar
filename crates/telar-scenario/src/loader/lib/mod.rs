@@ -202,9 +202,13 @@ fn validate_against(
 ) -> Result<(), Vec<ValidationIssue>> {
     let spec_sc = spec_schema_value().map_err(|e| err_one("", e))?;
     let ext = [("./telar.spec.v1.schema.json", spec_sc)];
-    let patterns: [(&str, PatternMatcher); 2] = [
+    let patterns: [(&str, PatternMatcher); 3] = [
         ("^[a-z0-9][a-z0-9/_.-]*$", is_scenario_id),
         ("^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$", is_namespaced_kind),
+        (
+            "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            |v| TimestampMs::parse_canonical_iso_utc(v).is_ok(),
+        ),
     ];
     let errs = validate_json_schema_with_patterns(sc, &ext, &patterns, value);
     if errs.is_empty() {

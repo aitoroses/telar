@@ -56,7 +56,7 @@
       "properties": {"id": {"$ref": "#/$defs/id"}, "role": {"$ref": "#/$defs/id"}, "binding": {"$ref": "#/$defs/binding"}, "labels": {"type": "object"}, "phase": {"enum": ["active", "closed"]}}
     },
     "case": {
-      "description": "A case in the seat's view. Blind rule C decides which cases appear and their data. A query reads the same shape as the `cases` table of the read model (docs/reference/queries.md), without scope, with data as JSON text.",
+      "description": "A case in the seat's view. Blind rule C decides which cases appear and their data. A query reads the same shape as the `cases` table of the read model (docs/reference/queries.md), without scope or awaits, with data as JSON text. awaits is present when the case waits on cases it lists in a casesEnded field.",
       "type": "object",
       "additionalProperties": false,
       "required": ["id", "protocol", "parent", "scope", "state", "phase", "data"],
@@ -67,7 +67,18 @@
         "scope": {"$ref": "#/$defs/optionalId"},
         "state": {"$ref": "#/$defs/id"},
         "phase": {"enum": ["open", "final-pending-effects", "closed", "cancelled"]},
-        "data": {"type": "object"}
+        "data": {"type": "object"},
+        "awaits": {"type": "array", "items": {"$ref": "#/$defs/awaitedCase"}}
+      }
+    },
+    "awaitedCase": {
+      "description": "A case an open case waits on: listed in a casesEnded field of a step from its current state. A case the reader sees is listed until it closes or is cancelled. An id with no case in the reader's view has phase null and stays listed until the step is taken, so an out-of-view case never changes what the reader sees, and an id that names no case shows here instead of holding the case silently.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["case", "phase"],
+      "properties": {
+        "case": {"type": "string"},
+        "phase": {"enum": ["open", "final-pending-effects", null]}
       }
     },
     "message": {

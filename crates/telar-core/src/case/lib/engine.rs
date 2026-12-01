@@ -33,9 +33,9 @@ use crate::seat::{
     ValidatedSeatKey,
 };
 use crate::trail::{
-    BatchId, CheckEvidence, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation,
-    ExtensionPoint, Fact, InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, Seq,
-    SourceEvent, StepIndex, StoreError, TrailStore, Work,
+    BatchId, CheckMethod, ChildEndOutcome, Entry, Evidence, ExtensionObservation, ExtensionPoint,
+    Fact, InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, Seq, SourceEvent,
+    StepIndex, StoreError, TrailStore, Work, WorkEvidence,
 };
 use crate::world::{
     CheckEvaluator, Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs,
@@ -196,6 +196,8 @@ pub enum EngineError {
     MessageNotDelivered { seat_id: String, message: String },
     #[error("action request {request} on case {case_id} is unknown or already completed")]
     UnknownPendingAction { case_id: String, request: String },
+    #[error("invalid evidence: {message}")]
+    InvalidEvidence { message: String },
 }
 
 impl EngineError {
@@ -278,6 +280,7 @@ impl EngineError {
             Self::DebtNotOpen { .. } => "DEBT_NOT_OPEN",
             Self::MessageNotDelivered { .. } => "MESSAGE_NOT_DELIVERED",
             Self::UnknownPendingAction { .. } => "UNKNOWN_PENDING_ACTION",
+            Self::InvalidEvidence { .. } => "INVALID_EVIDENCE",
         }
     }
 
@@ -324,7 +327,8 @@ impl EngineError {
             | Self::NoDecision { .. }
             | Self::DebtNotOpen { .. }
             | Self::MessageNotDelivered { .. }
-            | Self::UnknownPendingAction { .. } => None,
+            | Self::UnknownPendingAction { .. }
+            | Self::InvalidEvidence { .. } => None,
         }
     }
 
@@ -844,10 +848,24 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             });
         }
         let action = pending.action().clone();
-        let (ok, code, output) = match outcome {
-            ActionOutcome::Succeeded { output } => (true, None, output),
-            ActionOutcome::Failed { code, output } => (false, Some(code), output),
+        let (ok, code, output, evidence) = match outcome {
+            ActionOutcome::Succeeded { output, evidence } => (true, None, output, evidence),
+            ActionOutcome::Failed {
+                code,
+                output,
+                evidence,
+            } => (false, Some(code), output, evidence),
         };
+        if evidence
+            .as_ref()
+            .is_some_and(Evidence::has_duration_ms_reading)
+        {
+            return Err(EngineError::InvalidEvidence {
+                message: String::from(
+                    "evidence.readings must not carry durationMs; use evidence.durationMs (observers)",
+                ),
+            });
+        }
         let mut staged = self.begin_batch()?;
         let fact = Fact::ActionCompleted {
             case_id: case_id.clone(),
@@ -856,6 +874,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             ok,
             code,
             output,
+            evidence: evidence.and_then(Evidence::into_non_empty),
         };
         self.stage(&mut staged, "action-completed", fact)?;
         self.commit_batch(staged)
@@ -1141,6 +1160,17 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             Some(seat) if seat.has_work(&work.id) => return Ok(Vec::new()),
             Some(_) => {}
         }
+        if work
+            .evidence
+            .as_ref()
+            .is_some_and(WorkEvidence::has_duration_ms_reading)
+        {
+            return Err(EngineError::InvalidEvidence {
+                message: String::from(
+                    "evidence.readings must not carry durationMs; use evidence.durationMs (observers)",
+                ),
+            });
+        }
         let fact = Fact::WorkRecorded {
             seat_id: seat_id.clone(),
             work,
@@ -1242,7 +1272,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         check: &CheckId,
         args: &DataMap,
         outcome: CheckOutcome,
-        evidence: Option<&CheckEvidence>,
+        evidence: Option<&Evidence>,
     ) -> Result<Vec<Entry>, EngineError> {
         self.observe_check_inner((check, args), outcome, (None, evidence))
     }
@@ -1251,8 +1281,15 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         &mut self,
         (check, args): (&CheckId, &DataMap),
         outcome: CheckOutcome,
-        (hint, evidence): (Option<&str>, Option<&CheckEvidence>),
+        (hint, evidence): (Option<&str>, Option<&Evidence>),
     ) -> Result<Vec<Entry>, EngineError> {
+        if evidence.is_some_and(Evidence::has_duration_ms_reading) {
+            return Err(EngineError::InvalidEvidence {
+                message: String::from(
+                    "evidence.readings must not carry durationMs; use evidence.durationMs (observers)",
+                ),
+            });
+        }
         let seams = (&self.cases, &self.validators);
         let world = (self.reducer.artifacts(), self.reducer.table());
         let recipients = check_recipients(seams, world, (check, args))?;
@@ -1485,7 +1522,7 @@ pub(super) struct WorldCheck<'a> {
     pub(super) args: &'a DataMap,
     pub(super) ok: bool,
     pub(super) hint: Option<&'a str>,
-    pub(super) evidence: Option<&'a CheckEvidence>,
+    pub(super) evidence: Option<&'a Evidence>,
 }
 
 fn validate_observed_check(

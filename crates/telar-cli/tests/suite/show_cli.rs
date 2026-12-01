@@ -538,4 +538,81 @@ mod tests {
         assert_eq!(v1_case["conditions"][0]["guide"], json!("v1-check on main"));
         assert_eq!(v2_case["conditions"][0]["guide"], json!("v2-check on dev"));
     }
+
+    fn after_spec_json() -> Value {
+        let lead = |tag: &str| json!({"kind": "answer", "roles": ["lead"], "shape": "work-ans", "variants": [tag]});
+        let refs = json!({"kind": "array", "item": {"kind": "ref", "schema": "case-ref"}});
+        json!({
+            "format": "telar.spec/1", "name": "show-after", "governedBy": "ops",
+            "schemas": {
+                "str": {"kind": "string", "nonEmpty": true},
+                "case-ref": {"kind": "string", "nonEmpty": true, "brand": "CaseRef"},
+                "work-data": {"kind": "struct", "fields": {
+                    "title": {"schema": {"kind": "ref", "schema": "str"}},
+                    "after": {"schema": refs, "optional": true}}},
+                "work-open": {"kind": "struct", "fields": {"title": {"schema": {"kind": "ref", "schema": "str"}}}},
+                "work-ans": {"kind": "union", "tag": "_tag", "variants": {
+                    "Plan": {"kind": "struct", "fields": {"after": {"schema": refs}}},
+                    "Done": {"kind": "struct", "fields": {}}}}
+            },
+            "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
+            "roles": {"lead": {"view": "all"}, "watch": {"view": "lineage"}},
+            "checks": {}, "actions": {}, "messages": {}, "root": "work",
+            "protocols": {"work": {
+                "states": ["queued", "ready", "done"], "start": "queued", "final": ["done"],
+                "data": "work-data", "openData": "work-open", "children": [],
+                "engineManagedFields": {"after": {"allowFromParentEffect": false}},
+                "steps": [
+                    {"name": "plan", "from": "queued", "to": "queued", "needs": [lead("Plan")],
+                     "bound": {"max": 3, "onLimit": "lead"},
+                     "then": [{"kind": "record-data", "mode": "set", "targetField": "after", "fromAnswerField": "after"}]},
+                    {"name": "release", "from": "queued", "to": "ready", "then": [],
+                     "needs": [{"kind": "cases-ended", "field": "after"}]},
+                    {"name": "finish", "from": "ready", "to": "done", "then": [], "needs": [lead("Done")]}
+                ]}},
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
+        })
+    }
+
+    fn case_entry(view: &Value, id: &str) -> Value {
+        let cases = view["cases"].as_array().unwrap();
+        cases.iter().find(|c| c["id"] == json!(id)).unwrap().clone()
+    }
+
+    #[test]
+    fn a_waiting_case_names_the_cases_it_waits_on_and_marks_the_ones_its_reader_cannot_see() {
+        let home = Home::fixture("show-after");
+        let init = r#"[
+            {"kind":"open","protocol":"work","data":{"title":"a"}},
+            {"kind":"open","protocol":"work","data":{"title":"b"}},
+            {"kind":"bind-seat","role":"lead","binding":"all"},
+            {"kind":"bind-seat","role":"watch","binding":"case","case":"c-000002"},
+            {"kind":"answer","case":"c-000002","seat":"s-000001","payload":{"_tag":"Plan","after":["c-000001","c-000099"]}}
+        ]"#;
+        home.apply(Some(&after_spec_json()), &inputs(init));
+        let lead = show(&home, Some("s-000001"));
+        let open_a = json!({"case": "c-000001", "phase": "open"});
+        let unknown = json!({"case": "c-000099", "phase": null});
+        assert_eq!(
+            case_entry(&lead, "c-000002")["awaits"],
+            json!([open_a, unknown])
+        );
+        assert_eq!(case_entry(&lead, "c-000001").get("awaits"), None);
+        let hidden_a = json!({"case": "c-000001", "phase": null});
+        let watch = show(&home, Some("s-000002"));
+        assert_eq!(
+            case_entry(&watch, "c-000002")["awaits"],
+            json!([hidden_a, unknown])
+        );
+        let end_a = r#"[
+            {"kind":"answer","case":"c-000001","seat":"s-000001","payload":{"_tag":"Plan","after":[]}},
+            {"kind":"answer","case":"c-000001","seat":"s-000001","payload":{"_tag":"Done"}}
+        ]"#;
+        home.apply(None, &inputs(end_a));
+        let stalled = case_entry(&show(&home, Some("s-000001")), "c-000002");
+        assert_eq!(stalled["state"], json!("queued"));
+        assert_eq!(stalled["awaits"], json!([unknown]));
+        let blind = case_entry(&show(&home, Some("s-000002")), "c-000002");
+        assert_eq!(blind["awaits"], json!([hidden_a, unknown]));
+    }
 }

@@ -9,7 +9,7 @@ mod rules;
 mod work;
 
 pub use self::acks::MissActionKind;
-pub use self::evidence::{CheckEvidence, EvidenceRef};
+pub use self::evidence::{CanonicalUtc, Evidence, EvidenceRef, WorkEvidence};
 pub use self::extension::{
     ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, InputDigest, StepIndex,
 };
@@ -601,7 +601,7 @@ pub enum Fact {
         args: DataMap,
         ok: bool,
         hint: Option<String>,
-        evidence: Option<CheckEvidence>,
+        evidence: Option<Evidence>,
         method: CheckMethod,
     },
     StepTaken {
@@ -667,6 +667,7 @@ pub enum Fact {
         ok: bool,
         code: Option<NonEmptyString>,
         output: ExactJson,
+        evidence: Option<Evidence>,
     },
     WorkRecorded {
         seat_id: SeatId,

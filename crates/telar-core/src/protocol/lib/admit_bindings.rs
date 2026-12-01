@@ -84,7 +84,10 @@ fn need_names(need: &NeedSpec, role: &RoleName, authorizing: &BTreeSet<&ClassNam
         NeedSpec::Authorization(AuthorizationTarget::FromCaseField {
             allowed_classes, ..
         }) => allowed_classes.iter().any(|c| authorizing.contains(c)),
-        NeedSpec::Check { .. } | NeedSpec::Children { .. } | NeedSpec::BoundReached { .. } => false,
+        NeedSpec::Check { .. }
+        | NeedSpec::Children { .. }
+        | NeedSpec::CasesEnded { .. }
+        | NeedSpec::BoundReached { .. } => false,
     }
 }
 

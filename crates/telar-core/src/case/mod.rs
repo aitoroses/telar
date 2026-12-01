@@ -1,8 +1,8 @@
 mod lib;
 
 pub use self::lib::{
-    AckStatus, ActionOutcome, Admission, AdmittedAnswer, AdoptionPlan, AnswerNeed, AwaitedCheck,
-    BoundSeat, BriefCaseGuide, BriefCaseSummary, BriefClassGuide, BriefCondition,
+    AckStatus, ActionOutcome, Admission, AdmittedAnswer, AdoptionPlan, AnswerNeed, AwaitedCase,
+    AwaitedCheck, BoundSeat, BriefCaseGuide, BriefCaseSummary, BriefClassGuide, BriefCondition,
     BriefConditionGuide, BriefContractGuide, BriefDebt, BriefFileRef, BriefGuideSet,
     BriefParentOrder, BriefStep, BriefStepGuide, BriefYou, Candidate, CaseDoc, CasePhase,
     CaseSnapshot, CheckOutcome, DebtReason, DebtSubject, Engine, EngineError, MessageMove,
