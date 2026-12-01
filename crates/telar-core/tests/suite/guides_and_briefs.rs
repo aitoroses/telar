@@ -548,4 +548,72 @@ mod tests {
         let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
         assert_eq!(replayed.seat_brief(&s2), eng.seat_brief(&s2).as_ref());
     }
+
+    #[test]
+    fn default_brief_omits_redundant_pieces_with_replay_parity() {
+        let mut raw = base_spec("v1");
+        raw["roles"]["worker"]
+            .as_object_mut()
+            .unwrap()
+            .remove("brief");
+        raw["protocols"]["work"]
+            .as_object_mut()
+            .unwrap()
+            .remove("roleBriefs");
+        let mut eng = new_engine(admit_val(&raw).unwrap(), MemoryTrailStore::new(), 100);
+        let parent = eng
+            .open_case(
+                &ProtocolName::new("parent").unwrap(),
+                data(&json!({"title": "Ship release", "item": "rel-1"})),
+            )
+            .unwrap()
+            .case_id;
+        let work = open_work(&mut eng, Some(parent), "alpha", "main");
+        let seat = bind_case(&mut eng, "worker", &work);
+
+        let brief = eng.seat_brief(&seat).unwrap();
+        assert_eq!(
+            brief.pieces,
+            vec![
+                BriefPiece::You,
+                BriefPiece::Owes,
+                BriefPiece::Guide,
+                BriefPiece::File,
+            ]
+        );
+        assert!(brief.you.is_some());
+        assert!(brief.owes.is_some());
+        assert!(brief.guide.is_some());
+        assert!(brief.file.is_some());
+        assert!(brief.parent_order.is_none());
+        assert!(brief.summary.is_none());
+        assert!(brief.asked.is_none());
+
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.seat_brief(&seat), Some(&brief));
+    }
+
+    #[test]
+    fn parent_order_deduplicates_shared_parent_across_sibling_children() {
+        let spec = admit_val(&bound_by_all(base_spec("v1"), "worker")).unwrap();
+        let mut eng = new_engine(spec, MemoryTrailStore::new(), 100);
+        let parent = eng
+            .open_case(
+                &ProtocolName::new("parent").unwrap(),
+                data(&json!({"title": "Ship release", "item": "rel-1"})),
+            )
+            .unwrap()
+            .case_id;
+        open_work(&mut eng, Some(parent.clone()), "alpha", "b1");
+        open_work(&mut eng, Some(parent.clone()), "beta", "b2");
+        let seat = eng
+            .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+
+        let brief = eng.seat_brief(&seat).unwrap();
+        let parents = brief.parent_order.as_ref().unwrap();
+        assert_eq!(parents.len(), 1);
+        assert_eq!(parents[0].parent_id, parent);
+    }
 }

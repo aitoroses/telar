@@ -763,16 +763,17 @@ fn check_str_val(
             "provide a non-empty string",
         );
     }
-    if let Some(max_len) = max_length
-        && u64::try_from(s.chars().count()).map_or(true, |len| len > max_len.get())
-    {
-        push_prob(
-            out,
-            path,
-            ProblemCode::TooLong,
-            format!("string exceeds maxLength {}", max_len.get()),
-            format!("shorten to at most {} characters", max_len.get()),
-        );
+    if let Some(max_len) = max_length {
+        let actual = s.chars().count();
+        if u64::try_from(actual).map_or(true, |len| len > max_len.get()) {
+            push_prob(
+                out,
+                path,
+                ProblemCode::TooLong,
+                format!("string length {actual} exceeds maxLength {}", max_len.get()),
+                format!("shorten to at most {} characters", max_len.get()),
+            );
+        }
     }
     if let Some(vid) = validator {
         run_validator(ctx, vid, value, path, out);
