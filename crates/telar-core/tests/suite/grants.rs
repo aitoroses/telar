@@ -26,7 +26,7 @@ mod tests {
                         {"executable": "git", "argsPrefix": ["status"]},
                         {"executable": "echo", "args": ["ok"]}
                     ],
-                    "files": [{"root": "/work/repo"}],
+                    "roots": [{"root": "work/repo"}],
                     "network": [{
                         "scheme": "http",
                         "authority": "127.0.0.1:8080",
@@ -54,7 +54,7 @@ mod tests {
     }
 
     #[test]
-    fn scoped_process_files_and_clock_grants_refuse_escalation() {
+    fn scoped_process_and_clock_grants_refuse_escalation_and_a_root_grants_no_files_power() {
         let issuer = sample_issuer();
         let exact_git = AllowedCommand::new("git", vec!["status".into(), "-s".into()]).unwrap();
         assert!(
@@ -74,14 +74,7 @@ mod tests {
         assert!(
             issuer
                 .issue(PowerKind::Files {
-                    root: "/work/repo/sub".into(),
-                })
-                .is_ok()
-        );
-        assert!(
-            issuer
-                .issue(PowerKind::Files {
-                    root: "/work/other".into(),
+                    root: "work/repo".into(),
                 })
                 .is_err()
         );

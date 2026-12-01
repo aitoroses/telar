@@ -1,6 +1,7 @@
 [package]
 name = "telar-powers"
 version.workspace = true
+license.workspace = true
 description = "The four OS powers (process, files, network, clock), gated by core grants."
 edition.workspace = true
 rust-version.workspace = true

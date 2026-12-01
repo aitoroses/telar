@@ -50,6 +50,8 @@ export interface WorldPowers {
   readonly process: (req: WorldProcessRequest) => WorldProcessResult;
   readonly network: (req: WorldNetworkRequest) => WorldNetworkResponse;
   readonly read: Read;
+  /** Absolute path of `config` and of each root granted under `roster.grants[<namespace>].roots`. */
+  readonly roots: Readonly<Record<string, string>>;
 }
 
 export class PowerError extends Error {
@@ -161,9 +163,32 @@ const HOST_READ: Read = Object.freeze({
 });
 
 /** The host grants each call under `roster.grants[<namespace>]` of the piece it is calling. */
+function hostRoots(): Readonly<Record<string, string>> {
+  const bridge: unknown = Reflect.get(globalThis, "__telar_roots");
+  if (typeof bridge !== "function") {
+    return Object.freeze({});
+  }
+  const raw: unknown = Reflect.apply(bridge, undefined, []);
+  const parsed: unknown = typeof raw === "string" ? JSON.parse(raw) : undefined;
+  if (!isRec(parsed)) {
+    throw new PowerError("POWER_ERROR", "host roots bridge returned invalid JSON");
+  }
+  const roots: Record<string, string> = {};
+  for (const [name, path] of Object.entries(parsed)) {
+    if (typeof path !== "string") {
+      throw new PowerError("POWER_ERROR", `host root ${name} is not a path`);
+    }
+    roots[name] = path;
+  }
+  return Object.freeze(roots);
+}
+
 export function hostWorldPowers(): WorldPowers {
   return Object.freeze({
     read: HOST_READ,
+    get roots(): Readonly<Record<string, string>> {
+      return hostRoots();
+    },
     process(req: WorldProcessRequest): WorldProcessResult {
       const parsed = callBridge(
         "__telar_process",

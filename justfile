@@ -12,6 +12,7 @@ lint:
     #!/usr/bin/env bash
     set -euo pipefail
     cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo check -p telar-core --all-targets --locked
     cargo run --quiet --locked -p telar-source-check -- .
     ast-grep test --skip-snapshot-tests
     base=""
@@ -31,12 +32,10 @@ test:
     #!/usr/bin/env bash
     set -euo pipefail
     scripts/explore-lock-test.sh
-    scripts/explore-lock.sh cargo nextest run --locked -p telar-core
-    cargo nextest run --workspace --exclude telar-core --locked
+    scripts/explore-lock.sh cargo nextest run --workspace --locked
     cargo test --doc --workspace --locked
     pnpm --dir packages/telar test
-    TELAR="$(cargo build --locked -p telar-cli --bin telar --message-format json \
-        | jq -r 'select(.reason == "compiler-artifact" and .target.name == "telar" and .target.kind == ["bin"]) | .executable')"
+    TELAR="$(cargo metadata --locked --format-version 1 --no-deps | jq -r .target_directory)/debug/telar"
     export TELAR
     examples/score/check.sh
     scripts/outside.sh

@@ -15,6 +15,8 @@ use telar_powers::process::ExitCode;
 const SCHEMA: &str = include_str!("../../../../../docs/design/telar.bundle.v1.schema.json");
 const USAGE: &str = "usage: telar build <module.mjs> <types.d.mts> [--out <dir>]";
 const SDK: &str = "telar/spec, telar/std and telar/scenario";
+const SDK_PACKAGE: &str = "@aitoroses/telar";
+const SDK_STAMP: &str = "// telar-sdk ";
 
 pub(super) struct BuildArgs {
     module: String,
@@ -61,6 +63,7 @@ pub(super) fn cmd_build(
 
 fn build(args: &BuildArgs) -> Result<String, Refusal> {
     let module = read_input(&args.module)?;
+    sdk_stamp(&args.module, &module)?;
     let types = read_input(&args.types)?;
     only_sdk_imports(&args.module, &module)?;
     only_sdk_imports(&args.types, &types)?;
@@ -77,6 +80,27 @@ fn build(args: &BuildArgs) -> Result<String, Refusal> {
         .and_then(|()| files.replace_string(&relative, &bundle))
         .map_err(|err| write_refusal(format!("{target}: {err}")))?;
     Ok(target.to_owned())
+}
+
+fn sdk_stamp(path: &str, module: &str) -> Result<(), Refusal> {
+    let version = env!("CARGO_PKG_VERSION");
+    let expected = format!("{SDK_PACKAGE}@{version}");
+    let found = module
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix(SDK_STAMP));
+    if found == Some(expected.as_str()) {
+        return Ok(());
+    }
+    let message = found.map_or_else(
+        || format!("{path} has no telar-sdk stamp, so telar-module did not make it"),
+        |found| format!("{path} was made with {found}, but telar {version} builds with {expected}"),
+    );
+    Err(cli_refusal(
+        "BUILD_SDK",
+        message,
+        format!("pnpm add -D telar@npm:{expected}, then rebuild the module with telar-module"),
+    ))
 }
 
 fn read_input(path: &str) -> Result<String, Refusal> {
@@ -101,7 +125,8 @@ fn only_sdk_imports(path: &str, text: &str) -> Result<(), Refusal> {
             "BUILD_IMPORT",
             message,
             format!(
-                "Import only {SDK}, and bundle everything else into the module with telar-module from the telar npm package."
+                "Import only {SDK}, and bundle everything else into the module with telar-module from {SDK_PACKAGE}, installed as telar: pnpm add -D telar@npm:{SDK_PACKAGE}@{}",
+                env!("CARGO_PKG_VERSION")
             ),
         )
     };
