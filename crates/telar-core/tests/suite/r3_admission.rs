@@ -27,7 +27,7 @@ mod tests {
             "checks": {}, "actions": {}, "messages": messages, "root": "loop",
             "protocols": {"loop": {"states": ["open", "done"], "start": "open", "final": ["done"],
                 "data": "empty", "children": [], "steps": steps}},
-            "roster": {"seating": {}, "caps": {}, "grants": {}}})
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}})
     }
 
     fn locked_message() -> Value {

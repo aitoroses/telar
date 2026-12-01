@@ -73,8 +73,8 @@ export const fakeRunner = defineRunner({
     const out = powers.process({ executable: "fake-agent", args: ["poll", ref] });
     return { ref, ...(JSON.parse(out.stdout) as { state: "working" | "idle" | "ended" }) };
   },
-  end({ ref }, powers) {
-    powers.process({ executable: "fake-agent", args: ["end", ref] });
+  end({ seat, ref }, powers) {
+    powers.process({ executable: "fake-agent", args: ["end", ref, seat.seat] });
   },
 });
 ```

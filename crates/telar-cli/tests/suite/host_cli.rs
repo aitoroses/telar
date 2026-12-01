@@ -345,7 +345,6 @@ export default {{
   seating: {{
     runner: "acme/runner/fake/1",
     options: {{ bin: {bin:?} }},
-    roles: {{ worker: {{ binding: "case" }} }},
   }},
   checks: {{ command: [{:?}] }},
 }};
@@ -712,7 +711,6 @@ export default {{
   seating: {{
     runner: "ack-app/runner/fake/1",
     options: {{ bin: {bin:?} }},
-    roles: {{ worker: {{ binding: "case" }} }},
   }},
 }};
 "#
@@ -914,7 +912,6 @@ export default {{
   seating: {{
     runner: "gated/runner/fake/1",
     options: {{ bin: {bin:?} }},
-    roles: {{ worker: {{ binding: "case" }} }},
   }},
 }};
 "#
@@ -1221,15 +1218,15 @@ export default {{
   seating: {{
     runner: "wait/runner/fake/1",
     options: {{ bin: {bin:?} }},
-    roles: {{
-      lead: {{ binding: "all" }},
-      reader: {{ binding: "case" }},
-    }},
   }},
 }};
 "#
         );
         fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    fn bind_case(role: &str, case: &Value) -> String {
+        json!([{"kind": "bind-seat", "role": role, "binding": "case", "case": case}]).to_string()
     }
 
     fn apply_inputs(trail: &Path, inputs: &str) {
@@ -1263,7 +1260,7 @@ export default {{
 
         apply_inputs(
             &world.xdg_data.join("telar/wait/trail.sqlite"),
-            r#"[{"kind":"bind-seat","role":"lead","binding":"all"}]"#,
+            &bind_case("lead", &v1["unseatedDebts"][0]["case"]),
         );
 
         assert_eq!(world.host_once()["stuckSeats"], json!([]));
@@ -1321,12 +1318,56 @@ export default {
 
         apply_inputs(
             &world.xdg_data.join("telar/manual/trail.sqlite"),
-            r#"[{"kind":"bind-seat","role":"worker","binding":"all"}]"#,
+            &bind_case("worker", &unseated[0]["case"]),
         );
 
         let after_bind = world.host_once();
         assert_eq!(after_bind["stuckSeats"], json!([]));
         assert_eq!(world.read_log(), "");
+    }
+
+    #[test]
+    fn host_names_a_debt_whose_seat_key_cannot_resolve() {
+        let world = FakeWorld::new("host-key-unresolved");
+        write_installation_module(&world);
+        let runner = write_fake_runner(&world);
+        let bin = runner.to_str().unwrap();
+        let cfg = format!(
+            r#"import {{ workSpec }} from "./installation.js";
+
+const spec = {{
+  ...workSpec,
+  schemas: {{ ...workSpec.schemas, open: {{ kind: "struct", fields: {{ title: {{ schema: {{ kind: "string" }} }} }} }} }},
+  roster: {{ seating: {{}}, caps: {{}}, grants: {{ acme: {{ process: [{{ executable: {bin:?}, argsPrefix: [] }}] }} }},
+    bindings: {{ worker: {{ by: "field", field: "title" }} }} }},
+}};
+
+export default {{
+  name: "acme",
+  spec,
+  initialCases: [{{ kind: "open", protocol: "work", data: {{ title: "" }} }}],
+  seating: {{ runner: "acme/runner/fake/1", options: {{ bin: {bin:?} }} }},
+}};
+"#
+        );
+        fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+
+        let out = world.telar().args(["host", "--once"]).assert().code(0);
+        let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+        assert!(stderr.contains("SEAT_KEY_UNRESOLVED"), "{stderr}");
+        let view = world.host_once();
+        assert_eq!(view["seats"], json!([]));
+        let unseated = view["unseatedDebts"].as_array().unwrap();
+        assert_eq!(unseated.len(), 1);
+        assert_eq!(
+            unseated[0]["error"],
+            json!({
+                "code": "SEAT_KEY_UNRESOLVED",
+                "message": "role worker binds by field title, and case c-000001 has no such key",
+                "fix": "the case needs field title",
+            })
+        );
+        assert_eq!(world.host_show()["unseatedDebts"], view["unseatedDebts"]);
     }
 
     fn write_manual_config(world: &FakeWorld, initial_cases: &str) {
@@ -1533,8 +1574,6 @@ export default {{
     runner: "closewait/runner/fake/1",
     options: {{ bin: {bin:?} }},
     roles: {{
-      lead: {{ binding: "all" }},
-      reader: {{ binding: "case" }},
       user: {{ manual: true }},
     }},
   }},
@@ -1544,10 +1583,10 @@ export default {{
         fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
     }
 
-    fn bind_closewait_lead(world: &FakeWorld) {
+    fn bind_closewait_lead(world: &FakeWorld, case: &Value) {
         apply_inputs(
             &world.xdg_data.join("telar/closewait/trail.sqlite"),
-            r#"[{"kind":"bind-seat","role":"lead","binding":"all"}]"#,
+            &bind_case("lead", case),
         );
         let threads = json!([
             {"id": "thread-1", "title": "telar closewait s-000001 · reader", "status": "idle", "completedTurns": 0},
@@ -1584,7 +1623,7 @@ export default {{
         assert_eq!(v1["unseatedDebts"][0]["role"], json!("lead"));
         assert_eq!(v1["unseatedDebts"][0]["waiting"], json!(false));
 
-        bind_closewait_lead(&world);
+        bind_closewait_lead(&world, &v1["unseatedDebts"][0]["case"]);
         assert_eq!(world.host_once()["stuckSeats"], json!([]));
         assert_eq!(tell_lines(&world).len(), 0);
 
@@ -1646,7 +1685,6 @@ export default {{
   ],
   seating: {{
     {seating_body}
-    roles: {{ worker: {{ binding: "case" }} }},
   }},
 }};
 "#
@@ -1659,17 +1697,22 @@ export default {{
             .telar()
             .args(["host", "--once"])
             .assert()
-            .code(1)
+            .code(0)
             .get_output()
             .stderr
             .clone();
-        let refusal: Value = serde_json::from_slice(&out).unwrap();
+        let stderr = String::from_utf8(out).unwrap();
+        let line = stderr
+            .lines()
+            .find_map(|l| l.strip_prefix("seat s-000001 (tried again on the next pass): "))
+            .unwrap_or_else(|| panic!("no seat failure in {stderr}"));
+        let refusal: Value = serde_json::from_str(line).unwrap();
         assert_eq!(refusal["code"], json!("RUNNER_NOT_FOUND"), "{refusal}");
         refusal
     }
 
     #[test]
-    fn host_refuses_a_missing_runner_with_a_code_and_a_fix() {
+    fn host_reports_a_missing_runner_for_its_seat_with_a_code_and_a_fix() {
         let world = FakeWorld::new("host-missing-claude-runner");
         write_missing_runner_config(
             &world,

@@ -15,5 +15,5 @@
   "protocols": {
     "loop": {"states": ["open", "done"], "start": "open", "final": ["done"], "data": "empty", "children": [], "steps": [{"name": "again", "from": "open", "to": "open", "bound": {"max": 1, "onLimit": "lead"}, "needs": [{"kind": "message", "messageKind": "tick", "fromRoles": ["lead"]}], "then": []}, {"name": "finish", "from": "open", "to": "done", "needs": [{"kind": "message", "messageKind": "finish", "fromRoles": ["writer"]}], "then": []}]}
   },
-  "roster": {"seating": {}, "caps": {}, "grants": {}}
+  "roster": {"bindings":{"lead":{"by":"all"}},"seating": {}, "caps": {}, "grants": {}}
 }

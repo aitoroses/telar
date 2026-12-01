@@ -50,7 +50,7 @@ export const acme = defineInstallation({
   seating: {
     runner: "telar.std/runner/claude-code/1",
     options: { effort: "low" },
-    roles: { worker: { binding: "case", options: { model: "model-default" } } },
+    roles: { worker: { options: { model: "model-default" } } },
   },
 });
 export const declare = acme.declare;

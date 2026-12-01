@@ -36,7 +36,7 @@ mod tests {
                 {"name": "strong", "from": "open", "to": "done",
                     "needs": [answer("Strong", "strong")], "then": []},
                 {"name": "close", "from": "open", "to": "done", "needs": [reply], "then": []}]}},
-            "roster": {"seating": {}, "caps": {}, "grants": {}}})
+            "roster": {"seating": {}, "bindings": {"writer": {"by": "all"}, "lead": {"by": "all"}}, "caps": {}, "grants": {}}})
     }
 
     type Plugins = (Box<dyn CheckEvaluator>, Option<Box<dyn SendGate>>);
@@ -84,10 +84,8 @@ mod tests {
         let labels: SeatLabels = [(LabelKey::new("rung").unwrap(), strong)].into();
         assert_eq!(need.labels(), &labels);
         let writer = RoleName::new("writer").unwrap();
-        let binding = SeatKey::Case {
-            case_id: case.clone(),
-        };
-        eng.bind_seat_with_labels(writer, binding, labels).unwrap();
+        eng.bind_seat_with_labels(writer, SeatKey::All, labels)
+            .unwrap();
         assert_eq!(replayed(&eng).payable_answer_needs(&case), needs);
         eng.cancel_case(&case, String::from("done")).unwrap();
         assert_eq!(eng.payable_answer_needs(&case).len(), 0);
