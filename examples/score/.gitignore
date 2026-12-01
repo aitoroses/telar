@@ -2,3 +2,6 @@
 /*.sqlite
 /*.sqlite-shm
 /*.sqlite-wal
+/installation.mjs
+/telar.lock
+/score.telar.json

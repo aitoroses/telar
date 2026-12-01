@@ -48,6 +48,7 @@ function resolveCheckRefs(raw: unknown, args: Readonly<Record<string, unknown>>)
 
 function netWorld(stubs: readonly Stub[], seen: WorldNetworkRequest[] = []): WorldPowers {
   return {
+    roots: {},
     read: fakeRead(),
     process: () => {
       throw new Error("unexpected process call");

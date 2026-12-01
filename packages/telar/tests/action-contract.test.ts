@@ -18,6 +18,7 @@ function world(
   const calls: WorldProcessRequest[] = [];
   return {
     calls,
+    roots: {},
     read: fakeRead(),
     network: () => {
       throw new Error("unexpected network call");

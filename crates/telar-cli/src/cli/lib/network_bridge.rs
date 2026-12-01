@@ -13,10 +13,10 @@ use telar_core::world::{AllowedOrigin, GrantIssuer, HttpMethod, NetworkScheme, P
 use telar_js::JsNetworkBridge;
 use telar_powers::network::{DEFAULT_NETWORK_TIMEOUT, HttpRequest, NetworkError, NetworkPower};
 use telar_scenario::loader::NetworkStub;
-use telar_std::host::format_utc_iso;
+use telar_std::host::{GrantedBridge, format_utc_iso};
 
 const MAX_TIMEOUT_MS: u64 = 15_000;
-const STUB_ISO_UTC: &str = "1970-01-01T00:00:00Z";
+pub(super) const STUB_ISO_UTC: &str = "1970-01-01T00:00:00Z";
 type HeaderList = Vec<(String, String)>;
 type GrantedNetwork = (String, AllowedOrigin, NetworkPower);
 
@@ -56,6 +56,18 @@ pub(super) struct GrantedJsNetworkBridge {
     last_refusal: Mutex<Option<Refusal>>,
 }
 
+impl GrantedBridge for GrantedJsNetworkBridge {
+    fn call_as(&self, grantee: Option<String>) {
+        if let Ok(mut guard) = self.grantee.lock() {
+            *guard = grantee;
+        }
+    }
+
+    fn take_refusal(&self) -> Option<Refusal> {
+        self.last_refusal.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
 impl GrantedJsNetworkBridge {
     pub(super) fn new(config: &HostConfig, home: InstallationHome) -> Self {
         Self {
@@ -73,16 +85,6 @@ impl GrantedJsNetworkBridge {
             backend: NetworkBackend::Stub(stubs),
             last_refusal: Mutex::new(None),
         }
-    }
-
-    pub(super) fn call_as(&self, grantee: Option<String>) {
-        if let Ok(mut guard) = self.grantee.lock() {
-            *guard = grantee;
-        }
-    }
-
-    pub(super) fn take_refusal(&self) -> Option<Refusal> {
-        self.last_refusal.lock().ok().and_then(|mut g| g.take())
     }
 
     fn record(&self, refusal: Refusal) -> String {
