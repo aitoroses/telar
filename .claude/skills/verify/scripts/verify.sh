@@ -1,9 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+resolve_target() {
+    if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+        printf '%s\n' "$CARGO_TARGET_DIR"
+        return
+    fi
+    if command -v cargo >/dev/null && command -v jq >/dev/null; then
+        local meta dir
+        if meta="$(cargo metadata --format-version 1 --no-deps --locked --manifest-path "$root/Cargo.toml" 2>/dev/null)"; then
+            dir="$(jq -r '.target_directory // empty' <<<"$meta" 2>/dev/null || true)"
+            if [ -n "$dir" ]; then
+                printf '%s\n' "$dir"
+                return
+            fi
+        fi
+    fi
+    printf '%s\n' "$root/target"
+}
+
 root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 skill="$root/.claude/skills/verify"
-target="${CARGO_TARGET_DIR:-$root/target}"
+target="$(resolve_target)"
 bin="$target/debug/telar"
 
 usage() {

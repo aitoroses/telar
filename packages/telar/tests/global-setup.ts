@@ -13,13 +13,71 @@ declare module "vitest" {
   }
 }
 
-export function setup(project: TestProject): void {
-  const fromEnv = process.env["TELAR"];
-  if (fromEnv !== undefined && fromEnv.length > 0 && existsSync(fromEnv)) {
-    project.provide("telarBin", fromEnv);
-    return;
+export interface ResolveCargoTargetDirOptions {
+  readonly repoRoot?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly readCargoMetadata?: (repoRoot: string) => string;
+}
+
+export interface ResolveTelarBinOptions extends ResolveCargoTargetDirOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly exists?: (path: string) => boolean;
+}
+
+function readCargoMetadataFromCli(repoRoot: string): string {
+  const env: NodeJS.ProcessEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => key !== "CARGO_TARGET_DIR"),
+  );
+  return execFileSync("cargo", ["metadata", "--format-version", "1", "--no-deps", "--locked"], {
+    cwd: repoRoot,
+    env,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function parseTargetDirectory(metadataJson: string): string | undefined {
+  const parsed: unknown = JSON.parse(metadataJson);
+  if (typeof parsed !== "object" || parsed === null) {
+    return undefined;
   }
-  const candidate = join(REPO_ROOT, "target", "debug", "telar");
+  const targetDir: unknown = Reflect.get(parsed, "target_directory");
+  return typeof targetDir === "string" && targetDir.length > 0 ? targetDir : undefined;
+}
+
+export function resolveCargoTargetDir(options: ResolveCargoTargetDirOptions = {}): string {
+  const repoRoot = options.repoRoot ?? REPO_ROOT;
+  const env = options.env ?? process.env;
+  const fromTargetEnv = env["CARGO_TARGET_DIR"];
+  if (fromTargetEnv !== undefined && fromTargetEnv.length > 0) {
+    return resolve(repoRoot, fromTargetEnv);
+  }
+  const readCargoMetadata = options.readCargoMetadata ?? readCargoMetadataFromCli;
+  try {
+    const targetDir = parseTargetDirectory(readCargoMetadata(repoRoot));
+    if (targetDir !== undefined) {
+      return targetDir;
+    }
+  } catch {
+    return join(repoRoot, "target");
+  }
+  return join(repoRoot, "target");
+}
+
+export function resolveTelarBin(options: ResolveTelarBinOptions = {}): string {
+  const env = options.env ?? process.env;
+  const exists = options.exists ?? existsSync;
+  const fromEnv = env["TELAR"];
+  if (fromEnv !== undefined && fromEnv.length > 0 && exists(fromEnv)) {
+    return fromEnv;
+  }
+  const platform = options.platform ?? process.platform;
+  const binaryName = platform === "win32" ? "telar.exe" : "telar";
+  return join(resolveCargoTargetDir(options), "debug", binaryName);
+}
+
+export function setup(project: TestProject): void {
+  const candidate = resolveTelarBin();
   if (!existsSync(candidate)) {
     execFileSync("cargo", ["build", "--locked", "-p", "telar-cli"], {
       cwd: REPO_ROOT,
