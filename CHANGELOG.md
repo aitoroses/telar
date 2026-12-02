@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.3](https://github.com/aitoroses/telar/compare/v0.8.2...v0.8.3) (2026-12-02)
+
+
+### Bug Fixes
+
+* **core-formal:** retarget 4 stale formal mutation patches ([#342](https://github.com/aitoroses/telar/issues/342)) ([ea09e13](https://github.com/aitoroses/telar/commit/ea09e137d05da02484ddf9b71900d9af02bb85e7))
+* **telar:** honor cargo target_directory in TS tests and verify script ([#336](https://github.com/aitoroses/telar/issues/336)) ([2c8a864](https://github.com/aitoroses/telar/commit/2c8a86402b7d20956a9603e157246e892f8a5405))
+
 ## [0.8.2](https://github.com/aitoroses/telar/compare/v0.8.1...v0.8.2) (2026-12-02)
 
 
