@@ -348,6 +348,13 @@ export interface RootGrantDecl {
   readonly root: string;
 }
 
+export type FilesGrantMode = "read" | "read-write";
+
+export interface FilesGrantDecl {
+  readonly root: string;
+  readonly mode?: FilesGrantMode | undefined;
+}
+
 export interface NetworkGrantDecl {
   readonly scheme?: NetworkScheme | undefined;
   readonly authority: string;
@@ -364,6 +371,7 @@ export interface GitGrantDecl {
 export interface GranteeGrantsDecl {
   readonly process?: readonly ProcessGrantDecl[] | undefined;
   readonly roots?: readonly RootGrantDecl[] | undefined;
+  readonly files?: readonly FilesGrantDecl[] | undefined;
   readonly network?: readonly NetworkGrantDecl[] | undefined;
   readonly clock?: boolean | undefined;
   readonly read?: boolean | undefined;

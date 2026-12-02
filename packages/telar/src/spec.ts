@@ -87,7 +87,10 @@ export {
 } from "./observer.js";
 export {
   PowerError,
+  fakeFiles,
   hostWorldPowers,
+  type FakeFilesInput,
+  type WorldFilesPower,
   type WorldHttpMethod,
   type WorldNetworkRequest,
   type WorldNetworkResponse,
@@ -281,6 +284,8 @@ export type {
   EngineManagedFieldPolicy,
   FallbackSeatBindingDecl,
   FieldByFieldDecl,
+  FilesGrantDecl,
+  FilesGrantMode,
   GitGrantDecl,
   GranteeGrantsDecl,
   HooksDecl,

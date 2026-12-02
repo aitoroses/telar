@@ -3,6 +3,7 @@ import { checkObserver } from "../src/contract.js";
 import {
   defineInstallation,
   defineObserver,
+  fakeFiles,
   fakeRead,
   type StandardSchema,
   type WorldPowers,
@@ -28,6 +29,7 @@ const flagParams: StandardSchema<FlagParams> = {
 
 function world(stdout: string): WorldPowers {
   return {
+    files: fakeFiles(),
     read: fakeRead(),
     network: () => {
       throw new Error("unexpected network call");

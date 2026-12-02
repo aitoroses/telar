@@ -3,8 +3,8 @@ mod tests {
     use std::collections::BTreeMap;
     use telar_core::case::{ActionOutcome, CasePhase, Engine, EngineError, replay_from_store};
     use telar_core::protocol::{
-        CaseId, ExactJson, JsonInteger, NonEmptyString, ProtocolName, SpecProblemKind,
-        StoredInstallationSpec, ValidatorRegistry,
+        CaseId, ExactJson, FilesGrantDecl, FilesGrantMode, JsonInteger, NonEmptyString,
+        ProtocolName, SpecProblemKind, StoredInstallationSpec, ValidatorRegistry,
     };
     use telar_core::trail::{CanonicalUtc, Evidence, Fact, MemoryTrailStore};
     use telar_core::world::{
@@ -319,6 +319,88 @@ mod tests {
                     .is_err(),
                 "expected refusal for {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn files_grants_admit_config_read_and_declared_roots() {
+        let raw = spec_with_grants(
+            r#"{
+                "acme": {
+                    "roots": [{"root": "workspaces"}, {"root": "cache"}],
+                    "files": [
+                        {"root": "config", "mode": "read"},
+                        {"root": "workspaces"},
+                        {"root": "cache", "mode": "read"}
+                    ]
+                }
+            }"#,
+        );
+        let spec = StoredInstallationSpec::from_json_str(&raw)
+            .unwrap()
+            .admit()
+            .unwrap();
+        let grants = spec.roster().grants_for("acme").unwrap();
+        assert_eq!(
+            grants.files,
+            vec![
+                FilesGrantDecl {
+                    root: String::from("config"),
+                    mode: FilesGrantMode::Read,
+                },
+                FilesGrantDecl {
+                    root: String::from("workspaces"),
+                    mode: FilesGrantMode::ReadWrite,
+                },
+                FilesGrantDecl {
+                    root: String::from("cache"),
+                    mode: FilesGrantMode::Read,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn files_grants_reject_config_write_unknown_root_and_duplicates() {
+        for (label, bad) in [
+            (
+                "config read-write",
+                r#"{"acme":{"files":[{"root":"config","mode":"read-write"}]}}"#,
+            ),
+            (
+                "config default read-write",
+                r#"{"acme":{"files":[{"root":"config"}]}}"#,
+            ),
+            (
+                "unknown root",
+                r#"{"acme":{"roots":[{"root":"workspaces"}],"files":[{"root":"cache"}]}}"#,
+            ),
+            (
+                "duplicate state root",
+                r#"{"acme":{"roots":[{"root":"workspaces"}],"files":[{"root":"workspaces"},{"root":"workspaces","mode":"read"}]}}"#,
+            ),
+            (
+                "duplicate config root",
+                r#"{"acme":{"files":[{"root":"config","mode":"read"},{"root":"config","mode":"read"}]}}"#,
+            ),
+            (
+                "invalid mode",
+                r#"{"acme":{"roots":[{"root":"workspaces"}],"files":[{"root":"workspaces","mode":"write"}]}}"#,
+            ),
+            (
+                "dot root in files",
+                r#"{"acme":{"roots":[{"root":"."}],"files":[{"root":"."}]}}"#,
+            ),
+            (
+                "dot-slash root in files",
+                r#"{"acme":{"roots":[{"root":"./."}],"files":[{"root":"./."}]}}"#,
+            ),
+        ] {
+            let err = StoredInstallationSpec::from_json_str(&spec_with_grants(bad))
+                .unwrap()
+                .admit()
+                .unwrap_err();
+            assert!(!err.is_empty(), "{label}: expected refusal");
         }
     }
 }

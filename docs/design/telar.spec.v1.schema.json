@@ -1080,6 +1080,15 @@
         "root": { "type": "string", "minLength": 1 }
       }
     },
+    "filesGrantDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["root"],
+      "properties": {
+        "root": { "type": "string", "minLength": 1 },
+        "mode": { "enum": ["read", "read-write"] }
+      }
+    },
     "networkGrantDecl": {
       "type": "object",
       "additionalProperties": false,
@@ -1117,6 +1126,7 @@
       "properties": {
         "process": { "type": "array", "items": { "$ref": "#/$defs/processGrantDecl" } },
         "roots": { "type": "array", "items": { "$ref": "#/$defs/rootGrantDecl" } },
+        "files": { "type": "array", "items": { "$ref": "#/$defs/filesGrantDecl" } },
         "network": { "type": "array", "items": { "$ref": "#/$defs/networkGrantDecl" } },
         "clock": { "type": "boolean" },
         "read": { "type": "boolean" },

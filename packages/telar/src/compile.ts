@@ -29,6 +29,7 @@ import type {
   ClassDecl,
   EffectDecl,
   EngineManagedFieldPolicy,
+  FilesGrantDecl,
   GitGrantDecl,
   GranteeGrantsDecl,
   HooksDecl,
@@ -1335,13 +1336,60 @@ function lowerGitGrant(g: GitGrantDecl, path: string): GitGrantDecl {
   };
 }
 
+function lowerFilesGrants(
+  files: readonly FilesGrantDecl[],
+  declaredRoots: ReadonlySet<string>,
+  path: string,
+): readonly FilesGrantDecl[] {
+  const seen = new Set<string>();
+  return files.map((item, i) => {
+    const entryPath = `${path}.files[${i}]`;
+    if (item.mode !== undefined && item.mode !== "read" && item.mode !== "read-write") {
+      fail(
+        `${entryPath}.mode`,
+        `unsupported files grant mode ${JSON.stringify(item.mode)}: expected "read" or "read-write"`,
+      );
+    }
+    const effectiveMode = item.mode ?? "read-write";
+    if (item.root === "config") {
+      if (effectiveMode !== "read") {
+        fail(`${entryPath}.mode`, 'files grant on root "config" only allows mode "read"');
+      }
+    } else if (item.root.split("/").every((seg) => seg === "" || seg === ".")) {
+      fail(
+        `${entryPath}.root`,
+        `files grant root ${JSON.stringify(item.root)} must name a subdirectory under ${path}.roots`,
+      );
+    } else if (!declaredRoots.has(item.root)) {
+      fail(
+        `${entryPath}.root`,
+        `files grant root ${JSON.stringify(item.root)} must be "config" or declared in ${path}.roots`,
+      );
+    }
+    if (seen.has(item.root)) {
+      fail(`${entryPath}.root`, `duplicate files grant for root ${JSON.stringify(item.root)}`);
+    }
+    seen.add(item.root);
+    return {
+      root: item.root,
+      ...(item.mode !== undefined ? { mode: item.mode } : {}),
+    };
+  });
+}
+
 function lowerGranteeGrants(g: GranteeGrantsDecl, path: string): GranteeGrantsDecl {
+  const roots =
+    g.roots !== undefined
+      ? g.roots.map((item, i) => lowerRootGrant(item, `${path}.roots[${i}]`))
+      : undefined;
+  const declaredRoots = new Set((roots ?? []).map((r) => r.root));
   return {
     ...(g.process !== undefined
       ? { process: g.process.map((item, i) => lowerProcessGrant(item, `${path}.process[${i}]`)) }
       : {}),
-    ...(g.roots !== undefined
-      ? { roots: g.roots.map((item, i) => lowerRootGrant(item, `${path}.roots[${i}]`)) }
+    ...(roots !== undefined ? { roots } : {}),
+    ...(g.files !== undefined && g.files.length > 0
+      ? { files: lowerFilesGrants(g.files, declaredRoots, path) }
       : {}),
     ...(g.network !== undefined
       ? { network: g.network.map((item, i) => lowerNetworkGrant(item, `${path}.network[${i}]`)) }

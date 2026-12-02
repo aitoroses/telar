@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use telar_core::protocol::RosterSpec;
 use telar_js::plugin::{
-    JsError, JsHostPowers, JsNetworkBridge, JsPlugin, JsProcessBridge, JsReadBridge, Limits,
-    VerifiedModule,
+    JsError, JsFilesBridge, JsHostPowers, JsNetworkBridge, JsPlugin, JsProcessBridge, JsReadBridge,
+    Limits, VerifiedModule,
 };
 use telar_powers::process::{CallDeadline, ProcessError};
 use telar_scenario::loader::{NetworkStub, ProcessStub};
@@ -37,6 +37,7 @@ pub(super) fn js_process(world: Arc<dyn WorldProcess>) -> Arc<dyn JsProcessBridg
 pub(super) fn installation_capabilities() -> BTreeSet<String> {
     BTreeSet::from([
         String::from("process"),
+        String::from("files"),
         String::from("network"),
         String::from("read"),
     ])
@@ -45,6 +46,7 @@ pub(super) fn installation_capabilities() -> BTreeSet<String> {
 #[derive(Default)]
 pub(super) struct HostBridges {
     pub(super) process: Option<Arc<dyn JsProcessBridge>>,
+    pub(super) files: Option<Arc<dyn JsFilesBridge>>,
     pub(super) network: Option<Arc<dyn JsNetworkBridge>>,
     pub(super) read: Option<Arc<dyn JsReadBridge>>,
 }
@@ -100,6 +102,7 @@ impl WorldBridges {
                 let world: Arc<dyn WorldProcess> = process;
                 js_process(world)
             }),
+            files: None,
             network: self.network.clone().map(|network| {
                 let bridge: Arc<dyn JsNetworkBridge> = network;
                 bridge
@@ -148,6 +151,7 @@ impl JsTransport {
         let host = JsHostPowers {
             allowed_capabilities: installation_capabilities(),
             process_bridge: bridges.process,
+            files_bridge: bridges.files,
             network_bridge: bridges.network,
             read_bridge: bridges.read,
         };

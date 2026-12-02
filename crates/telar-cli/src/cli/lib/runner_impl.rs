@@ -1,4 +1,5 @@
 use super::config::{HostConfig, SeatingConfig, SeatingMode, parse_seating};
+use super::files_bridge::GrantedJsFilesBridge;
 use super::home::{InstallationHome, files_for_dir};
 use super::host_runner::{EndRequest, PollRequest, WakeRequest};
 use super::installation::verified_installation_in;
@@ -21,7 +22,7 @@ use telar_core::protocol::{
 use telar_core::seat::{Principal, SeatId};
 use telar_core::trail::TrailStore;
 use telar_core::world::{Clock, GrantIssuer, PowerKind};
-use telar_js::{JsNetworkBridge, JsReadBridge};
+use telar_js::{JsFilesBridge, JsNetworkBridge, JsReadBridge};
 use telar_powers::clock::ClockPower;
 use telar_powers::process::{CallDeadline, CommandRequest, ProcessError, ProcessPower};
 use telar_scenario::plugin::{DeclaredPlugin, PluginTransport, StdioFrame};
@@ -462,6 +463,10 @@ fn dyn_world(bridge: Arc<GrantedProcess<HostProcess>>) -> Arc<dyn WorldProcess> 
     bridge
 }
 
+fn dyn_files(bridge: Arc<GrantedJsFilesBridge>) -> Arc<dyn JsFilesBridge> {
+    bridge
+}
+
 fn dyn_network(bridge: Arc<GrantedJsNetworkBridge>) -> Arc<dyn JsNetworkBridge> {
     bridge
 }
@@ -478,16 +483,20 @@ fn declares_read(declaration: &StdioFrame) -> bool {
 }
 
 fn create_granted_roots(config: &HostConfig, granted: &Path) -> Result<(), String> {
+    let base = files_for_dir(granted)?;
     for grants in config.spec.roster().grants.values() {
         for decl in &grants.roots {
-            files_for_dir(&granted.join(&decl.root))
-                .and_then(|root| root.ensure_root().map_err(|e| e.to_string()))
-                .map_err(|e| {
-                    format!(
-                        "HOME_ERROR: cannot create granted root {:?}: {e}",
-                        decl.root
-                    )
-                })?;
+            let result = if decl.root.split('/').all(|seg| seg.is_empty() || seg == ".") {
+                base.ensure_root()
+            } else {
+                base.ensure_subroot(&decl.root).map(|_| ())
+            };
+            result.map_err(|e| {
+                format!(
+                    "HOME_ERROR: cannot create granted root {:?}: {e}",
+                    decl.root
+                )
+            })?;
         }
     }
     Ok(())
@@ -496,6 +505,7 @@ fn create_granted_roots(config: &HostConfig, granted: &Path) -> Result<(), Strin
 pub(super) struct InstallationWorld {
     transport: JsTransport,
     bridge: Arc<GrantedProcess<HostProcess>>,
+    files_bridge: Arc<GrantedJsFilesBridge>,
     network_bridge: Arc<GrantedJsNetworkBridge>,
     reader: Option<Arc<GrantedReadBridge>>,
     call_seq: u64,
@@ -517,18 +527,18 @@ impl InstallationWorld {
             granted,
             artifacts: home.share_dir.join(ARTIFACTS_ROOT),
         };
+        let roster = config.spec.roster().clone();
         let bridge = Arc::new(GrantedProcess::new(
-            config.spec.roster().clone(),
-            roots,
+            roster.clone(),
+            roots.clone(),
             HostProcess,
         ));
+        let files_bridge = Arc::new(GrantedJsFilesBridge::new(roster.clone(), roots));
         let network_bridge = Arc::new(GrantedJsNetworkBridge::new(config));
-        let reader = Arc::new(GrantedReadBridge::new(
-            config.spec.roster().clone(),
-            home.clone(),
-        ));
+        let reader = Arc::new(GrantedReadBridge::new(roster, home.clone()));
         let bridges = HostBridges {
             process: Some(js_process(dyn_world(Arc::clone(&bridge)))),
+            files: Some(dyn_files(Arc::clone(&files_bridge))),
             network: Some(dyn_network(Arc::clone(&network_bridge))),
             read: Some(dyn_read(Arc::clone(&reader))),
         };
@@ -539,6 +549,7 @@ impl InstallationWorld {
         Ok(Self {
             transport,
             bridge,
+            files_bridge,
             network_bridge,
             reader,
             call_seq: 0,
@@ -607,6 +618,7 @@ impl InstallationWorld {
         let id = format!("r-{}", self.call_seq);
         let mut bridges: Vec<NamedBridge<'_>> = vec![
             ("process", self.bridge.as_ref()),
+            ("files", self.files_bridge.as_ref()),
             ("network", self.network_bridge.as_ref()),
         ];
         if let Some(reader) = &self.reader {
@@ -669,49 +681,49 @@ fn error_code(point: &str) -> &'static str {
 }
 
 fn map_js_err(code: &str, message: &str) -> String {
-    match code {
-        "GRANT_REFUSED" => render_refusal(&cli_refusal(
+    let known: Option<(&'static str, &'static str)> = match code {
+        "GRANT_REFUSED" => Some((
             "GRANT_REFUSED",
-            message,
             "Declare the required capability on defineInstallation and grant access in roster.grants.",
         )),
-        "SECRET_NOT_GRANTED" => render_refusal(&cli_refusal(
+        "FILES_ERROR" => Some((
+            "FILES_ERROR",
+            "Check the root name, relative path, and file permissions passed to powers.files.",
+        )),
+        "SECRET_NOT_GRANTED" => Some((
             "SECRET_NOT_GRANTED",
-            message,
             "Add the secret reference to secrets on the matching method and path entry in roster.grants.",
         )),
-        "SECRET_NOT_FOUND" => render_refusal(&cli_refusal(
+        "SECRET_NOT_FOUND" => Some((
             "SECRET_NOT_FOUND",
-            message,
             "Export the environment variable named in the env:NAME secret reference.",
         )),
-        "SECRET_ERROR" => render_refusal(&cli_refusal(
+        "SECRET_ERROR" => Some((
             "SECRET_ERROR",
-            message,
             "Set the environment variable named in env:NAME to a single-line value without control characters.",
         )),
-        "GITHUB_AUTH_MISSING" => render_refusal(&cli_refusal(
+        "GITHUB_AUTH_MISSING" => Some((
             "GITHUB_AUTH_MISSING",
-            message,
             "run `gh auth login`, or set GH_TOKEN",
         )),
-        "INVALID_NETWORK_REQUEST" => render_refusal(&cli_refusal(
+        "INVALID_NETWORK_REQUEST" => Some((
             "INVALID_NETWORK_REQUEST",
-            message,
             "Fix the URL, method, headers, or timeoutMs passed to powers.network.",
         )),
-        "NETWORK_ERROR" => render_refusal(&cli_refusal(
+        "NETWORK_ERROR" => Some((
             "NETWORK_ERROR",
-            message,
             "Check endpoint availability, TLS configuration, and timeoutMs.",
         )),
-        "RUNNER_NOT_FOUND" => render_refusal(&cli_refusal(
+        "RUNNER_NOT_FOUND" => Some((
             "RUNNER_NOT_FOUND",
-            message,
             "Install the runner executable on PATH or pick another runner in seating.",
         )),
-        _ => format!("{code}: {message}"),
-    }
+        _ => None,
+    };
+    known.map_or_else(
+        || format!("{code}: {message}"),
+        |(static_code, fix)| render_refusal(&cli_refusal(static_code, message, fix)),
+    )
 }
 
 pub(super) fn now_utc_ms() -> Result<i64, String> {

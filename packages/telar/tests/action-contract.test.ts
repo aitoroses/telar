@@ -5,6 +5,7 @@ import {
   contract,
   defineAction,
   defineInstallation,
+  fakeFiles,
   fakeRead,
   t,
   type WorldPowers,
@@ -19,6 +20,7 @@ function world(
   return {
     calls,
     roots: {},
+    files: fakeFiles(),
     read: fakeRead(),
     network: () => {
       throw new Error("unexpected network call");

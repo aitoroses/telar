@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { checkObserver } from "../src/contract.js";
-import { fakeRead, type WorldPowers, type WorldProcessRequest } from "../src/spec.js";
+import { fakeFiles, fakeRead, type WorldPowers, type WorldProcessRequest } from "../src/spec.js";
 import { commandObserver } from "../src/std.js";
 
 function world(
@@ -10,6 +10,7 @@ function world(
   roots: Readonly<Record<string, string>> = {},
 ): WorldPowers {
   return {
+    files: fakeFiles(),
     read: fakeRead(),
     network: () => {
       throw new Error("unexpected network call");

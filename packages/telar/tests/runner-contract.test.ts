@@ -6,6 +6,7 @@ import { checkRunner } from "../src/contract.js";
 import {
   defineRunner,
   evidenceProblems,
+  fakeFiles,
   fakeRead,
   workEvidenceProblems,
   type RunnerReport,
@@ -45,6 +46,7 @@ const WORK = [
 ] as const;
 
 const OK_POWERS: WorldPowers = {
+  files: fakeFiles(),
   read: fakeRead(),
   roots: {},
   process: (req) => ({
@@ -212,6 +214,7 @@ describe("checkRunner (telar/contract)", () => {
   it("passes directly for TS telar.std/runner/claude-code/1", () => {
     const calls: (readonly string[])[] = [];
     const claudePowers: WorldPowers = {
+      files: fakeFiles(),
       read: fakeRead(),
       roots: {},
       process: (req) => {

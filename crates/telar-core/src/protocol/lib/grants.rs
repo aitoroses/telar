@@ -1,7 +1,7 @@
 use super::ids::CaseId;
 use super::spec::{SpecProblem, SpecProblemKind};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessGrantDecl {
@@ -13,6 +13,18 @@ pub struct ProcessGrantDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootGrantDecl {
     pub root: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesGrantMode {
+    Read,
+    ReadWrite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesGrantDecl {
+    pub root: String,
+    pub mode: FilesGrantMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +49,7 @@ pub struct ReadGrant;
 pub struct GranteeGrants {
     pub process: Vec<ProcessGrantDecl>,
     pub roots: Vec<RootGrantDecl>,
+    pub files: Vec<FilesGrantDecl>,
     pub network: Vec<NetworkGrantDecl>,
     pub clock: bool,
     pub read: Option<ReadGrant>,
@@ -57,6 +70,14 @@ pub(super) struct RawProcessGrant {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct RawRootGrant {
     root: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct RawFilesGrant {
+    root: String,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -89,6 +110,8 @@ pub(super) struct RawGranteeGrants {
     process: Vec<RawProcessGrant>,
     #[serde(default)]
     roots: Vec<RawRootGrant>,
+    #[serde(default)]
+    files: Vec<RawFilesGrant>,
     #[serde(default)]
     network: Vec<RawNetworkGrant>,
     #[serde(default)]
@@ -127,11 +150,13 @@ fn convert_grantee(
 ) -> GranteeGrants {
     let process = convert_process_grants(base, raw.process, problems);
     let roots = convert_root_grants(base, raw.roots, problems);
+    let files = convert_files_grants(base, raw.files, &roots, problems);
     let network = convert_network_grants(base, raw.network, problems);
     let git = raw.git.map(|g| convert_git_grant(base, g, problems));
     GranteeGrants {
         process,
         roots,
+        files,
         network,
         clock: raw.clock,
         read: raw.read.unwrap_or_default().then_some(ReadGrant),
@@ -193,6 +218,76 @@ fn convert_root_grants(
             ));
         }
         out.push(RootGrantDecl { root: item.root });
+    }
+    out
+}
+
+fn parse_files_grant_mode(
+    path: &str,
+    raw: Option<&str>,
+    problems: &mut Vec<SpecProblem>,
+) -> FilesGrantMode {
+    match raw {
+        None | Some("read-write") => FilesGrantMode::ReadWrite,
+        Some("read") => FilesGrantMode::Read,
+        Some(other) => {
+            problems.push(schema_err(
+                &format!("{path}.mode"),
+                format!(
+                    "unsupported files grant mode {other:?}: expected \"read\" or \"read-write\""
+                ),
+            ));
+            FilesGrantMode::Read
+        }
+    }
+}
+
+fn convert_files_grants(
+    base: &str,
+    raw: Vec<RawFilesGrant>,
+    roots: &[RootGrantDecl],
+    problems: &mut Vec<SpecProblem>,
+) -> Vec<FilesGrantDecl> {
+    let declared: BTreeSet<&str> = roots.iter().map(|r| r.root.as_str()).collect();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, item) in raw.into_iter().enumerate() {
+        let path = format!("{base}.files[{idx}]");
+        let mode = parse_files_grant_mode(&path, item.mode.as_deref(), problems);
+        if item.root == "config" {
+            if mode != FilesGrantMode::Read {
+                problems.push(schema_err(
+                    &format!("{path}.mode"),
+                    "files grant on root \"config\" only allows mode \"read\"",
+                ));
+            }
+        } else if item.root.split('/').all(|seg| seg.is_empty() || seg == ".") {
+            problems.push(schema_err(
+                &format!("{path}.root"),
+                format!(
+                    "files grant root {:?} must name a subdirectory under {base}.roots",
+                    item.root
+                ),
+            ));
+        } else if !declared.contains(item.root.as_str()) {
+            problems.push(schema_err(
+                &format!("{path}.root"),
+                format!(
+                    "files grant root {:?} must be \"config\" or declared in {base}.roots",
+                    item.root
+                ),
+            ));
+        }
+        if !seen.insert(item.root.clone()) {
+            problems.push(schema_err(
+                &format!("{path}.root"),
+                format!("duplicate files grant for root {:?}", item.root),
+            ));
+        }
+        out.push(FilesGrantDecl {
+            root: item.root,
+            mode,
+        });
     }
     out
 }

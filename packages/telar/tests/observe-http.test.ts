@@ -5,6 +5,7 @@ import { checkObserver } from "../src/contract.js";
 import {
   ObserverError,
   defineObserver,
+  fakeFiles,
   fakeRead,
   type AnyObserver,
   type WorldNetworkRequest,
@@ -49,6 +50,7 @@ function resolveCheckRefs(raw: unknown, args: Readonly<Record<string, unknown>>)
 function netWorld(stubs: readonly Stub[], seen: WorldNetworkRequest[] = []): WorldPowers {
   return {
     roots: {},
+    files: fakeFiles(),
     read: fakeRead(),
     process: () => {
       throw new Error("unexpected process call");

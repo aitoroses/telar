@@ -10,6 +10,7 @@ mod context_cli;
 mod explore_cli;
 mod host_actions;
 mod host_cli;
+mod host_files_power;
 mod host_grants;
 mod host_js_observers;
 mod host_network_power;

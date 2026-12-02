@@ -137,6 +137,8 @@ pub(super) struct HostAdmitted {
     pub spec: InstallationSpec,
     pub plugins: PluginSet,
     pub loaded_imports: Vec<LoadedImport>,
+    pub local_imports: BTreeMap<String, String>,
+    pub config_hash: String,
 }
 
 pub(super) fn admit_config_for_host(dir: &Path) -> Result<HostAdmitted, Refusal> {
@@ -149,6 +151,8 @@ pub(super) fn admit_config_for_host(dir: &Path) -> Result<HostAdmitted, Refusal>
         spec: admitted.spec,
         plugins,
         loaded_imports: admitted.loaded_imports,
+        local_imports: admitted.local_imports,
+        config_hash: admitted.config_hash,
     })
 }
 
@@ -325,6 +329,8 @@ struct AdmittedConfig {
     spec: InstallationSpec,
     lock: String,
     loaded_imports: Vec<LoadedImport>,
+    local_imports: BTreeMap<String, String>,
+    config_hash: String,
 }
 
 fn admit_world(
@@ -341,18 +347,20 @@ fn admit_world(
 
 fn admitted_config(dir: &Path) -> Result<AdmittedConfig, ConfigFailure> {
     let files = files_for_dir(dir)?;
-    let text = files
+    let config_text = files
         .read_to_string(CONFIG)
         .map_err(|err| format!("{CONFIG}: {err}"))?;
-    let collected = collect_modules(dir, &text)?;
-    check_config_types(dir, &text, &collected)?;
-    let evaluated = evaluate_for_check(&text, &collected)?;
+    let config_hash = sha256_bytes_hex(config_text.as_bytes());
+    let collected = collect_modules(dir, &config_text)?;
+    check_config_types(dir, &config_text, &collected)?;
+    let evaluated = evaluate_for_check(&config_text, &collected)?;
     for source in &evaluated.loaded_imports {
         if !collected.contains_key(source) {
             return Err(format!("CONFIG_EVALUATION: unknown loaded module {source:?}").into());
         }
     }
     let loaded_imports = pinned_imports(&collected, &evaluated.loaded_imports);
+    let local_imports = local_import_hashes(&collected);
     let lock = lock_for(&loaded_imports)?;
     let (source, module) = select_installation(&evaluated.loaded_imports, &collected)?;
     let text = collected
@@ -379,7 +387,17 @@ fn admitted_config(dir: &Path) -> Result<AdmittedConfig, ConfigFailure> {
         spec,
         lock,
         loaded_imports,
+        local_imports,
+        config_hash,
     })
+}
+
+fn local_import_hashes(collected: &BTreeMap<String, CollectedModule>) -> BTreeMap<String, String> {
+    collected
+        .iter()
+        .filter(|(source, _)| source.starts_with("./") || source.starts_with("../"))
+        .map(|(source, module)| (source.clone(), sha256_bytes_hex(&module.bytes)))
+        .collect()
 }
 
 fn check_config(

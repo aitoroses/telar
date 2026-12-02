@@ -248,11 +248,16 @@ pub trait JsProcessBridge: Send + Sync {
     fn roots(&self) -> String;
 }
 
+pub trait JsFilesBridge: Send + Sync {
+    fn run_files(&self, request_json: &str) -> String;
+}
+
 pub trait JsNetworkBridge: Send + Sync {
     fn run_network(&self, request_json: &str) -> String;
 }
 
 type SharedProcessBridge = Option<Arc<dyn JsProcessBridge>>;
+type SharedFilesBridge = Option<Arc<dyn JsFilesBridge>>;
 type SharedNetworkBridge = Option<Arc<dyn JsNetworkBridge>>;
 
 pub trait JsReadBridge: Send + Sync {
@@ -264,6 +269,7 @@ type SharedReadBridge = Option<Arc<dyn JsReadBridge>>;
 pub struct JsHostPowers {
     pub allowed_capabilities: BTreeSet<String>,
     pub process_bridge: SharedProcessBridge,
+    pub files_bridge: SharedFilesBridge,
     pub network_bridge: SharedNetworkBridge,
     pub read_bridge: SharedReadBridge,
 }
@@ -273,6 +279,7 @@ impl fmt::Debug for JsHostPowers {
         f.debug_struct("JsHostPowers")
             .field("allowed_capabilities", &self.allowed_capabilities)
             .field("has_process_bridge", &self.process_bridge.is_some())
+            .field("has_files_bridge", &self.files_bridge.is_some())
             .field("has_network_bridge", &self.network_bridge.is_some())
             .field("has_read_bridge", &self.read_bridge.is_some())
             .finish()
@@ -286,6 +293,7 @@ pub struct JsPlugin {
     startup_expired: AssertUnwindSafe<StartupCheck>,
     allowed_capabilities: BTreeSet<String>,
     process_bridge: AssertUnwindSafe<SharedProcessBridge>,
+    files_bridge: AssertUnwindSafe<SharedFilesBridge>,
     network_bridge: AssertUnwindSafe<SharedNetworkBridge>,
     read_bridge: AssertUnwindSafe<SharedReadBridge>,
 }
@@ -378,6 +386,7 @@ impl JsPlugin {
         let host = JsHostPowers {
             allowed_capabilities: BTreeSet::new(),
             process_bridge: None,
+            files_bridge: None,
             network_bridge: None,
             read_bridge: None,
         };
@@ -430,6 +439,7 @@ impl JsPlugin {
             startup_expired: AssertUnwindSafe(startup_expired),
             allowed_capabilities: host.allowed_capabilities,
             process_bridge: AssertUnwindSafe(host.process_bridge),
+            files_bridge: AssertUnwindSafe(host.files_bridge),
             network_bridge: AssertUnwindSafe(host.network_bridge),
             read_bridge: AssertUnwindSafe(host.read_bridge),
         })
@@ -453,6 +463,12 @@ impl JsPlugin {
         {
             self.context
                 .with(|ctx| install_process_bridge(&ctx, bridge))?;
+        }
+        if declared_caps.contains("files")
+            && let Some(bridge) = self.files_bridge.0.take()
+        {
+            self.context
+                .with(|ctx| install_files_bridge(&ctx, bridge))?;
         }
         if declared_caps.contains("network")
             && let Some(bridge) = self.network_bridge.0.take()
@@ -576,6 +592,18 @@ fn install_process_bridge(ctx: &Ctx<'_>, bridge: Arc<dyn JsProcessBridge>) -> Re
         .map_err(map_caught)?;
     globals
         .set("__telar_roots", roots)
+        .catch(ctx)
+        .map_err(map_caught)
+}
+
+fn install_files_bridge(ctx: &Ctx<'_>, bridge: Arc<dyn JsFilesBridge>) -> Result<(), JsError> {
+    let func = Function::new(ctx.clone(), move |payload: String| -> String {
+        bridge.run_files(&payload)
+    })
+    .catch(ctx)
+    .map_err(map_caught)?;
+    ctx.globals()
+        .set("__telar_files", func)
         .catch(ctx)
         .map_err(map_caught)
 }
