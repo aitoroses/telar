@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/aitoroses/telar/compare/v0.9.0...v0.9.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **std:** support after floor and strict pagination guard in github-checks ([#349](https://github.com/aitoroses/telar/issues/349)) ([5eb74f4](https://github.com/aitoroses/telar/commit/5eb74f477da20f5bc0c22b2a4f1779a9edd230dc))
+
 ## [0.9.0](https://github.com/aitoroses/telar/compare/v0.8.3...v0.9.0) (2026-12-02)
 
 
