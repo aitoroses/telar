@@ -1,8 +1,8 @@
 use super::ids::{ClassName, FieldName, ProtocolName, RoleName, SchemaName};
 use super::schema::{TypeSchema, TypeSchemaKind};
-use super::spec::{
-    AuthorizationTarget, CasesSpec, EffectSpec, NeedSpec, ProtocolSpec, RoleBinding, SpecProblem,
-    SpecProblemKind, StepBound, ViewKind,
+use super::spec::{CasesSpec, RoleBinding, SpecProblem, SpecProblemKind};
+use super::spec_protocol::{
+    AuthorizationTarget, EffectSpec, NeedSpec, ProtocolSpec, StepBound, ViewKind,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

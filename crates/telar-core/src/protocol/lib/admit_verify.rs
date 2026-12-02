@@ -1,10 +1,8 @@
 use super::ids::{ClassName, MessageKindName, RoleName, SchemaName, StepName};
 use super::jcs::ExactJson;
 use super::schema::{TypeSchema, TypeSchemaKind, find_schema_ref_issues};
-use super::spec::{
-    AuthorizationTarget, CasesSpec, MessageDecl, NeedSpec, ProtocolSpec, RosterSpec, SpecProblem,
-    SpecProblemKind, StepSpec,
-};
+use super::spec::{CasesSpec, RosterSpec, SpecProblem, SpecProblemKind};
+use super::spec_protocol::{AuthorizationTarget, MessageDecl, NeedSpec, ProtocolSpec, StepSpec};
 use super::template::ParsedTemplate;
 use std::collections::{BTreeMap, BTreeSet};
 
