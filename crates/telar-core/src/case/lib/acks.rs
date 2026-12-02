@@ -1,5 +1,5 @@
 use super::answer::{AdmittedAnswer, check_answer};
-use super::computed::evaluate_step_computed;
+use super::computed::{evaluate_step_computed, recorded_answers};
 use super::delivery::{AckStatus, RecordedMessage, checked_hook_verdict, queue_message_deliveries};
 use super::effects::{PendingEffect, admit_child_open_data};
 use super::engine::NextCounters;
@@ -14,9 +14,8 @@ use super::engine_stager::{
 use super::queries::ack_debt;
 use super::read::ReadScope;
 use super::rule_version::RuleVersion;
-use super::{
-    CasePhase, CaseSnapshot, CaseTable, ReplayError, WorldReducer, proto_for, recorded_answers,
-};
+use super::table_apply::proto_for;
+use super::{CasePhase, CaseSnapshot, CaseTable, ReplayError, WorldReducer};
 use crate::protocol::{
     AckDecl, Attempt, CaseId, CasesHash, CasesSpec, DataMap, DurationMs, ExactJson, FactId,
     JsonInteger, MessageField, MissAction, MissArg, MissPolicy, NamespacedName, NonEmptyString,

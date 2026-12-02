@@ -5,11 +5,13 @@ use super::queries::bound_opens_owner_step;
 use super::read::AwaitedCase;
 use super::reducer::has_open_children;
 use super::reducer::map_open_data_problem;
+use super::table_apply::{
+    UNDECIDED_CHECKS, impossible_step, join_display, proto_for, require_pinned_case, resolve_args,
+};
 use super::{
     AnswerEvidence, BatchAnswer, BatchAuthorization, BatchMessage, BoundRule, CasePhase,
     CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, PendingAction, PendingBound, ReplayError,
-    Seams, StepMove, UNDECIDED_CHECKS, impossible_step, join_display, proto_for,
-    require_pinned_case, resolve_args,
+    Seams, StepMove,
 };
 use crate::protocol::{
     AdmittedRoleAnswerShape, AuthorizationTarget, BoundKey, BoundLimit, CaseId, CasesHash,

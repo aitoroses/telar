@@ -2,7 +2,8 @@ use super::answer::resolve_debt_schema;
 use super::engine_errors::EngineError;
 use super::queries::OpenDebt;
 use super::steps::{NeedInputs, UsedNeeds, children_need_met, eval_need};
-use super::{CaseRecord, CaseTable, resolve_args};
+use super::table_apply::resolve_args;
+use super::{CaseRecord, CaseTable};
 use crate::protocol::{
     ArgValue, CasesSpec, ClassName, DataMap, ExactJson, NeedSpec, ProtocolSpec, RoleBinding,
     RoleName, SchemaName, StepSpec, TypeSchema, TypeSchemaKind, render_guide_str,
