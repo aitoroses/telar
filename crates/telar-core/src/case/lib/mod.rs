@@ -13,6 +13,7 @@ mod engine_errors;
 mod engine_ops;
 mod engine_stager;
 mod inbox;
+mod needs;
 mod queries;
 mod read;
 mod reducer;

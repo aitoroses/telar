@@ -1,11 +1,11 @@
 expect: a case follows its cases violated
 bug: casesEnded skips the first case its field lists, so a case moves on while that case is still open
 
-diff --git a/crates/telar-core/src/case/lib/steps.rs b/crates/telar-core/src/case/lib/steps.rs
+diff --git a/crates/telar-core/src/case/lib/needs.rs b/crates/telar-core/src/case/lib/needs.rs
 index becfad6..9fe5e9b 100644
---- a/crates/telar-core/src/case/lib/steps.rs
-+++ b/crates/telar-core/src/case/lib/steps.rs
-@@ -915,7 +915,7 @@ pub(super) fn cases_ended_met(table: &CaseTable, rec: &CaseRecord, field: &Field
+--- a/crates/telar-core/src/case/lib/needs.rs
++++ b/crates/telar-core/src/case/lib/needs.rs
+@@ -264,7 +264,7 @@ pub(super) fn cases_ended_met(table: &CaseTable, rec: &CaseRecord, field: &Field
      let Some(ExactJson::Array(refs)) = rec.snapshot.data.get(field.as_str()) else {
          return false;
      };

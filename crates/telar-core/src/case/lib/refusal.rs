@@ -1,7 +1,7 @@
 use super::answer::resolve_debt_schema;
 use super::engine_errors::EngineError;
+use super::needs::{NeedInputs, UsedNeeds, children_need_met, eval_need};
 use super::queries::OpenDebt;
-use super::steps::{NeedInputs, UsedNeeds, children_need_met, eval_need};
 use super::table_apply::resolve_args;
 use super::{CaseRecord, CaseTable};
 use crate::protocol::{
