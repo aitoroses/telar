@@ -3,13 +3,18 @@ import { checkObserver } from "../src/contract.js";
 import { fakeRead, type WorldPowers, type WorldProcessRequest } from "../src/spec.js";
 import { commandObserver } from "../src/std.js";
 
-function world(stdout: string, exitCode = 0, seen: WorldProcessRequest[] = []): WorldPowers {
+function world(
+  stdout: string,
+  exitCode = 0,
+  seen: WorldProcessRequest[] = [],
+  roots: Readonly<Record<string, string>> = {},
+): WorldPowers {
   return {
     read: fakeRead(),
     network: () => {
       throw new Error("unexpected network call");
     },
-    roots: {},
+    roots,
     process: (req) => {
       seen.push(req);
       return {
@@ -54,15 +59,16 @@ describe("std's command observer", () => {
     ).toEqual([]);
   });
 
-  it("sends { check, args } on stdin and picks the entry by repo", () => {
+  it("sends { check, args, roots } on stdin and picks the entry by repo", () => {
     const seen: WorldProcessRequest[] = [];
     const params = {
       byRepo: { api: { executable: "api-health", args: ["-q"], cwd: "api" } },
       repo: "api",
     };
+    const roots = { config: "/etc/inst", data: "/var/lib/inst/roots/data" };
     const answer = commandObserver.observe(
       { check: "health.ok", args, params },
-      world(measured, 0, seen),
+      world(measured, 0, seen, roots),
     );
     expect(answer).toEqual({
       ok: true,
@@ -73,9 +79,19 @@ describe("std's command observer", () => {
         executable: "api-health",
         args: ["-q"],
         cwd: "api",
-        stdin: JSON.stringify({ check: "health.ok", args }),
+        stdin: JSON.stringify({ check: "health.ok", args, roots }),
       },
     ]);
+  });
+
+  it("forwards empty roots object on stdin when no roots are granted", () => {
+    const seen: WorldProcessRequest[] = [];
+    const answer = commandObserver.observe(
+      { check: "health.ok", args, params: { executable: "health" } },
+      world(measured, 0, seen),
+    );
+    expect(answer.ok).toBe(true);
+    expect(seen[0]?.stdin).toBe(JSON.stringify({ check: "health.ok", args, roots: {} }));
   });
 
   it("fails on a non-zero exit, a reply that is not JSON, evidence that is not an object, and a missing table entry", () => {
