@@ -1,11 +1,13 @@
 import { parseIsoUtc } from "../iso.js";
 import {
+  ObserverError,
   defineObserver,
   type Evidence,
   type EvidenceRef,
   type Observed,
   type Observer,
 } from "../observer.js";
+import type { WorldPowers } from "../powers.js";
 import type { StandardSchema } from "../standard-schema.js";
 import {
   getGithubJsonObject,
@@ -82,13 +84,107 @@ function parseIsoMs(value: unknown): number | undefined {
   return typeof value === "string" ? parseIsoUtc(value) : undefined;
 }
 
+const CHECK_RUNS_PER_PAGE = 100;
+const MAX_CHECK_RUN_PAGES = 10;
+
+interface CheckRunCandidate {
+  readonly state: CheckState;
+  readonly detail: RunDetail;
+  readonly numericId?: string;
+  readonly index: number;
+}
+
+function parseNumericId(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+    return String(value);
+  }
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    return value.replace(/^0+(?=\d)/, "");
+  }
+  return undefined;
+}
+
+function compareUnsignedIntStrings(a: string, b: string): number {
+  if (a.length !== b.length) return a.length - b.length;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareOptionalNumber(a: number | undefined, b: number | undefined): number {
+  if (a === b) return 0;
+  if (a === undefined) return -1;
+  if (b === undefined) return 1;
+  return a < b ? -1 : 1;
+}
+
+function compareOptionalUnsignedInt(a: string | undefined, b: string | undefined): number {
+  if (a === b) return 0;
+  if (a === undefined) return -1;
+  if (b === undefined) return 1;
+  return compareUnsignedIntStrings(a, b);
+}
+
+function compareCandidates(a: CheckRunCandidate, b: CheckRunCandidate, allHaveId: boolean): number {
+  if (allHaveId) {
+    const byId = compareOptionalUnsignedInt(a.numericId, b.numericId);
+    if (byId !== 0) return byId;
+    const byStart = compareOptionalNumber(a.detail.startedAtMs, b.detail.startedAtMs);
+    if (byStart !== 0) return byStart;
+    return a.index - b.index;
+  }
+  const byStart = compareOptionalNumber(a.detail.startedAtMs, b.detail.startedAtMs);
+  if (byStart !== 0) return byStart;
+  const byId = compareOptionalUnsignedInt(a.numericId, b.numericId);
+  if (byId !== 0) return byId;
+  return a.index - b.index;
+}
+
+function selectLatestCandidate(
+  candidates: readonly [CheckRunCandidate, ...CheckRunCandidate[]],
+): CheckRunCandidate {
+  const allHaveId = candidates.every((c) => c.numericId !== undefined);
+  const [first, ...rest] = candidates;
+  let best = first;
+  for (const next of rest) {
+    if (compareCandidates(next, best, allHaveId) > 0) {
+      best = next;
+    }
+  }
+  return best;
+}
+
+function fetchAllCheckRuns(powers: WorldPowers, base: string): readonly unknown[] {
+  const all: unknown[] = [];
+  for (let page = 1; page <= MAX_CHECK_RUN_PAGES; page++) {
+    const doc = getGithubJsonObject(
+      powers,
+      `${base}/check-runs?per_page=${String(CHECK_RUNS_PER_PAGE)}&page=${String(page)}`,
+    );
+    const list: unknown = doc["check_runs"];
+    if (!Array.isArray(list) || list.length === 0) return all;
+    for (const item of list as readonly unknown[]) all.push(item);
+    const totalCount =
+      typeof doc["total_count"] === "number" && Number.isFinite(doc["total_count"])
+        ? doc["total_count"]
+        : undefined;
+    if (totalCount !== undefined) {
+      if (all.length >= totalCount) return all;
+    } else if (list.length < CHECK_RUNS_PER_PAGE) {
+      return all;
+    }
+  }
+  throw new ObserverError(
+    "GITHUB_API_ERROR",
+    `GitHub check-runs pagination exceeded ${String(MAX_CHECK_RUN_PAGES)} pages (${String(all.length)} runs fetched)`,
+  );
+}
+
 function collectCheckRuns(
-  doc: Readonly<Record<string, unknown>>,
+  list: readonly unknown[],
   states: Map<string, CheckState>,
   runs: RunDetail[],
 ): void {
-  const list = doc["check_runs"];
-  if (!Array.isArray(list)) return;
+  const candidatesByName = new Map<string, [CheckRunCandidate, ...CheckRunCandidate[]]>();
+  let index = 0;
   for (const item of list) {
     if (!isRec(item)) continue;
     const name = item["name"];
@@ -101,18 +197,34 @@ function collectCheckRuns(
         : conclusion === "success" || conclusion === "neutral" || conclusion === "skipped"
           ? "green"
           : "failed";
-    mergeState(states, name, state);
     const runId = jsonId(item["id"]);
+    const numericId = parseNumericId(item["id"]);
     const url = nonEmpty(item["html_url"]) ?? nonEmpty(item["details_url"]);
     const startedAtMs = parseIsoMs(item["started_at"]);
     const completedAtMs = parseIsoMs(item["completed_at"]);
-    runs.push({
-      name,
-      ...(runId !== undefined ? { runId } : {}),
-      ...(url !== undefined ? { url } : {}),
-      ...(startedAtMs !== undefined ? { startedAtMs } : {}),
-      ...(completedAtMs !== undefined ? { completedAtMs } : {}),
-    });
+    const candidate: CheckRunCandidate = {
+      state,
+      detail: {
+        name,
+        ...(runId !== undefined ? { runId } : {}),
+        ...(url !== undefined ? { url } : {}),
+        ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+        ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+      },
+      ...(numericId !== undefined ? { numericId } : {}),
+      index: index++,
+    };
+    const group = candidatesByName.get(name);
+    if (group === undefined) {
+      candidatesByName.set(name, [candidate]);
+    } else {
+      group.push(candidate);
+    }
+  }
+  for (const [name, candidates] of candidatesByName) {
+    const latest = selectLatestCandidate(candidates);
+    mergeState(states, name, latest.state);
+    runs.push(latest.detail);
   }
 }
 
@@ -194,7 +306,7 @@ export const githubChecksObserver: Observer<typeof GITHUB_CHECKS_OBSERVER_ID, Gi
       const { entry, base } = resolveGithubCommitTarget(p, args);
       const states = new Map<string, CheckState>();
       const runs: RunDetail[] = [];
-      collectCheckRuns(getGithubJsonObject(powers, `${base}/check-runs`), states, runs);
+      collectCheckRuns(fetchAllCheckRuns(powers, base), states, runs);
       collectStatuses(getGithubJsonObject(powers, `${base}/status`), states, runs);
 
       let allGreen = true;

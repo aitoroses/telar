@@ -1,6 +1,8 @@
 use super::acks::{apply_ack_missed, apply_miss_open_refused};
 use super::adoption;
-use super::computed::{Selector, eval_std_computed, select_step, verify_check_method};
+use super::computed::{
+    CaseEvaluator, CaseSeams, Selector, eval_std_computed, select_step, verify_check_method,
+};
 use super::delivery::{apply_delivery_fact, apply_hook_observed};
 use super::needs::{NeedInputs, UsedNeeds, cases_awaiting, eval_need};
 use super::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
@@ -18,7 +20,7 @@ use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint, Fact,
     StepIndex,
 };
-use crate::world::{CheckEvaluator, TimestampMs};
+use crate::world::TimestampMs;
 use core::cmp::Ordering;
 use core::fmt::Display;
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,7 +106,7 @@ impl WorldReducer {
         &mut self,
         entry: &Entry,
         validators: &ValidatorRegistry,
-        evaluators: &mut dyn CheckEvaluator,
+        evaluators: &mut dyn CaseEvaluator,
     ) -> Result<(), ReplayError> {
         if let Fact::ExtensionObserved(obs) = entry.fact()
             && matches!(obs.point(), ExtensionPoint::Input(_))
@@ -168,7 +170,7 @@ impl WorldReducer {
     pub(super) fn verify_batch_complete(
         &mut self,
         batch_id: &BatchId,
-        seams: Seams<'_>,
+        seams: CaseSeams<'_>,
     ) -> Result<(), ReplayError> {
         verify_table_batch_complete(&self.artifacts, &mut self.table, batch_id, seams)
     }
@@ -178,7 +180,7 @@ pub(super) fn verify_table_batch_complete(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
     batch_id: &BatchId,
-    (validators, evaluators): Seams<'_>,
+    (validators, evaluators): CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
     if !table.pending_effects.is_empty() {
         return Err(ReplayError::IncompleteBatchPendingEffects {
@@ -287,7 +289,7 @@ pub(super) fn apply_entry_to_table(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
     entry: &Entry,
-    seams: Seams<'_>,
+    seams: CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
     let spec_hash = entry.spec_version();
     let spec = artifacts
@@ -367,7 +369,7 @@ fn apply_fact_to_table(
     table: &mut CaseTable,
     (spec, at): (&CasesSpec, TimestampMs),
     (fact, fact_id): (&Fact, &FactId),
-    seams: Seams<'_>,
+    seams: CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
     match fact {
         Fact::SpecAdopted { .. } => Ok(()),
@@ -417,7 +419,7 @@ fn apply_step_fact(
     table: &mut CaseTable,
     spec: &CasesSpec,
     fact: &Fact,
-    seams: Seams<'_>,
+    seams: CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
     let Fact::StepTaken {
         case_id,
@@ -470,7 +472,7 @@ fn apply_check_observed(
     spec: &CasesSpec,
     (fact, (case_id, check, args, ok)): (&Fact, CheckFields<'_>),
     method: &CheckMethod,
-    (validators, evaluators): Seams<'_>,
+    (validators, evaluators): CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
     let record = require_pinned_case(table, case_id, spec.cases_hash())?;
     if record.snapshot.phase != CasePhase::Open {
@@ -677,7 +679,11 @@ pub(super) fn need_ruled_out(
     need: &NeedSpec,
 ) -> bool {
     match need {
-        NeedSpec::Check { check, args } => {
+        NeedSpec::Check {
+            check,
+            args,
+            expect,
+        } => {
             let is_std = spec
                 .checks()
                 .get(check)
@@ -685,7 +691,7 @@ pub(super) fn need_ruled_out(
             is_std
                 && resolve_args(args, &rec.snapshot.data).is_some_and(|resolved| {
                     let key = (check.clone(), ExactCheckArgs(resolved));
-                    computed.get(&key) == Some(&false)
+                    computed.get(&key) == Some(&!*expect)
                 })
         }
         NeedSpec::Any { of } => {
@@ -767,8 +773,12 @@ fn collect_awaited_in_needs(
 ) {
     for need in needs {
         match need {
-            NeedSpec::Check { check, args } => {
-                push_awaited_check(spec, rec, (check, args), (seen, out));
+            NeedSpec::Check {
+                check,
+                args,
+                expect,
+            } => {
+                push_awaited_check(spec, rec, (check, args, *expect), (seen, out));
             }
             NeedSpec::Any { of } => {
                 if !any_need_already_met((proto, step_from), need, table, rec, computed) {
@@ -785,10 +795,12 @@ fn collect_awaited_in_needs(
     }
 }
 
+type CheckNeedRef<'a> = (&'a CheckId, &'a BTreeMap<String, ArgValue>, bool);
+
 fn push_awaited_check(
     spec: &CasesSpec,
     rec: &CaseRecord,
-    (check, args): (&CheckId, &BTreeMap<String, ArgValue>),
+    (check, args, expect): CheckNeedRef<'_>,
     (seen, out): AwaitedAcc<'_>,
 ) {
     let observed = spec
@@ -802,7 +814,13 @@ fn push_awaited_check(
         return;
     };
     let key = (check.clone(), ExactCheckArgs(resolved.clone()));
-    if rec.observations.get(&key) != Some(&true) && seen.insert(key) {
+    let obs = rec.observations.get(&key);
+    let awaited = if expect {
+        obs != Some(&true)
+    } else {
+        obs.is_none()
+    };
+    if awaited && seen.insert(key) {
         out.push(AwaitedCheck::new(check.clone(), resolved));
     }
 }
@@ -827,7 +845,7 @@ fn resolved_step_checks(proto: &ProtocolSpec, record: &CaseRecord) -> Vec<Resolv
 fn collect_resolved_checks(needs: &[NeedSpec], data: &DataMap, out: &mut Vec<ResolvedCheck>) {
     for need in needs {
         match need {
-            NeedSpec::Check { check, args } => {
+            NeedSpec::Check { check, args, .. } => {
                 if let Some(args) = resolve_args(args, data) {
                     out.push(ResolvedCheck {
                         check: check.clone(),

@@ -281,6 +281,7 @@ pub enum NeedSpec {
     Check {
         check: CheckId,
         args: BTreeMap<String, ArgValue>,
+        expect: bool,
     },
     Any {
         of: Vec<Self>,

@@ -82,6 +82,7 @@ export interface CheckNeedNode {
   readonly kind: "check-need";
   readonly check: AnyCheck;
   readonly args: Rec<unknown>;
+  readonly expect?: boolean;
   readonly guide?: string;
 }
 

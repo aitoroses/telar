@@ -151,7 +151,6 @@ pub(super) fn apply_replay_batches(
     (validators, evaluators): (&ValidatorRegistry, &mut dyn CheckEvaluator),
     mut legacy_active: Option<CasesHash>,
 ) -> Result<(), ReplayError> {
-    let mut plugins = RecordedPlugins(evaluators);
     for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
         verify_batch_timestamp(batch)?;
         if adoption::replay_adoption(reducer, batch, legacy_active.as_ref())? {
@@ -168,7 +167,7 @@ pub(super) fn apply_replay_batches(
         let restaged = restage_batch(
             (reducer, counters, version),
             batch,
-            (validators, &mut plugins),
+            (validators, evaluators),
         )?;
         for entry in batch {
             counters.observe(entry);
@@ -178,6 +177,7 @@ pub(super) fn apply_replay_batches(
             reducer.apply_input_observations(batch)?;
             continue;
         }
+        let mut plugins = RecordedPlugins(evaluators);
         let mut memo = recorded_answers(batch)?;
         let mut answers = BatchEvaluator::new(&mut plugins, &mut memo);
         for entry in batch {

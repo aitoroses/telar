@@ -1,4 +1,4 @@
-use super::computed::{Selector, evaluate_step_computed, select_step};
+use super::computed::{CaseSeams, Selector, evaluate_step_computed, select_step};
 use super::digest::digest_effects;
 use super::effects::{EffectContext, EffectProblem, PendingEffect, recompute_step_effects};
 use super::needs::{
@@ -12,7 +12,7 @@ use super::table_apply::{
 };
 use super::{
     BatchAnswer, BatchMessage, BoundRule, CasePhase, CaseRecord, CaseTable, PendingAction,
-    PendingBound, ReplayError, Seams, StepMove,
+    PendingBound, ReplayError, StepMove,
 };
 use crate::protocol::{
     BoundKey, BoundLimit, CaseId, CasesSpec, DataMap, ExactJson, FactId, JsonInteger,
@@ -438,7 +438,7 @@ pub(super) fn apply_step_taken_t5a(
     spec: &CasesSpec,
     case_id: &CaseId,
     mv: &StepMove<'_>,
-    (validators, evaluators): Seams<'_>,
+    (validators, evaluators): CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
     let (proto, step_spec) = verify_step_preconditions(table, spec, case_id, mv)?;
     let recorded = table.batch_checks.remove(case_id).unwrap_or_default();
@@ -506,6 +506,7 @@ fn verify_step_decision(
         auth: table.batch_authorizations.get(case_id),
         message: table.batch_messages.get(case_id),
         computed: Some(&evaluated.holds),
+        ..NeedInputs::default()
     };
     let Some(used) = eval_step_needs(proto, step, table, case_id, inputs)? else {
         return Err(ReplayError::UnjustifiedTransition {
@@ -525,7 +526,7 @@ fn verify_step_decision(
         }
         expected = decision.facts;
     }
-    if expected != recorded {
+    if evaluated.missing_plugins || expected != recorded {
         return Err(undecided(String::from(UNDECIDED_CHECKS)));
     }
     Ok(used)
@@ -595,10 +596,9 @@ fn verify_first_message_step(
         return Ok(());
     };
     let mi = NeedInputs {
-        answer: None,
         auth: inputs.auth,
         message: inputs.message,
-        computed: None,
+        ..NeedInputs::default()
     };
     if select_message_step(table, proto, rec, mi).map(|s| &s.name) != Some(&step_spec.name) {
         return Err(ReplayError::UnjustifiedTransition {

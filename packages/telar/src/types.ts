@@ -178,6 +178,7 @@ export type NeedDecl =
       readonly kind: "check";
       readonly check: string;
       readonly args: Rec<ArgValue>;
+      readonly expect?: boolean;
       readonly guide?: string;
     }
   | {

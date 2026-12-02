@@ -465,9 +465,17 @@ const fn need_kind_str(need: &NeedSpec) -> &'static str {
 
 fn need_detail(need: &NeedSpec, data: &DataMap) -> String {
     match need {
-        NeedSpec::Check { check, args } => {
+        NeedSpec::Check {
+            check,
+            args,
+            expect,
+        } => {
             let resolved = resolve_args(args, data).map_or(0, |m| m.len());
-            format!("{check} ({resolved} args)")
+            if *expect {
+                format!("{check} ({resolved} args)")
+            } else {
+                format!("{check} failed ({resolved} args)")
+            }
         }
         NeedSpec::Answer {
             shape, seat_label, ..

@@ -7,17 +7,25 @@ use super::{
     ComputedHolds, ExactCheckArgs, ReplayError,
 };
 use crate::protocol::{
-    AdmittedRoleAnswerShape, AuthorizationTarget, CaseId, CasesHash, CasesSpec, ChildFilter,
-    ChildrenCondition, ExactJson, FieldName, NeedSpec, ProtocolName, ProtocolSpec, RoleName,
-    SchemaName, SeatLabel, StateName, StepName, StepSpec, cmp_exact_json,
+    AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, CaseId, CasesHash, CasesSpec, CheckId,
+    ChildFilter, ChildrenCondition, ExactJson, FieldName, MessageKindName, NeedSpec, ProtocolName,
+    ProtocolSpec, RoleName, SchemaName, SeatLabel, StateName, StepName, StepSpec, cmp_exact_json,
 };
 use crate::trail::Fact;
 use core::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const USED_ANS: u8 = 1;
 pub(super) const USED_AUTH: u8 = 2;
 pub(super) const USED_MSG: u8 = 4;
+
+pub(super) type PossibleComputed = BTreeSet<(CheckId, ExactCheckArgs)>;
+
+#[derive(Clone, Copy)]
+pub(super) enum ComputedOverlay<'a> {
+    Evaluated(&'a ComputedHolds),
+    Possible(&'a PossibleComputed),
+}
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct UsedNeeds(pub u8);
@@ -28,6 +36,18 @@ pub(super) struct NeedInputs<'a> {
     pub auth: Option<&'a BatchAuthorization>,
     pub message: Option<&'a BatchMessage>,
     pub computed: Option<&'a ComputedHolds>,
+    pub possible_computed: Option<&'a PossibleComputed>,
+}
+
+impl<'a> NeedInputs<'a> {
+    pub(super) const fn with_overlay(mut self, overlay: Option<ComputedOverlay<'a>>) -> Self {
+        match overlay {
+            Some(ComputedOverlay::Evaluated(c)) => self.computed = Some(c),
+            Some(ComputedOverlay::Possible(p)) => self.possible_computed = Some(p),
+            None => {}
+        }
+        self
+    }
 }
 
 fn unj_auth(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
@@ -70,13 +90,11 @@ pub(super) fn eval_need(
         return Ok(false);
     };
     match need {
-        NeedSpec::Check { check, args } => {
-            Ok(resolve_args(args, &rec.snapshot.data).is_some_and(|r| {
-                let key = (check.clone(), ExactCheckArgs(r));
-                rec.observations.get(&key) == Some(&true)
-                    || inputs.computed.is_some_and(|c| c.get(&key) == Some(&true))
-            }))
-        }
+        NeedSpec::Check {
+            check,
+            args,
+            expect,
+        } => Ok(eval_check_need(rec, inputs, (check, args, *expect))),
         NeedSpec::Any { of } => {
             eval_any_need((proto, step_from), of, table, (case_id, inputs), used)
         }
@@ -105,17 +123,44 @@ pub(super) fn eval_need(
         NeedSpec::Message {
             message_kind,
             from_roles,
-        } => {
-            let ok = inputs.message.is_some_and(|m| {
-                &m.message_kind == message_kind
-                    && m.from_role.as_ref().is_some_and(|r| from_roles.contains(r))
-            });
-            used.0 |= if ok { USED_MSG } else { 0 };
-            Ok(ok)
-        }
+        } => Ok(eval_message_need(
+            inputs.message,
+            (message_kind, from_roles),
+            used,
+        )),
         NeedSpec::BoundReached { step } => Ok(bound_reached_met(proto, rec, step)),
         NeedSpec::CasesEnded { field } => Ok(cases_ended_met(table, rec, field)),
     }
+}
+
+type CheckNeed<'a> = (&'a CheckId, &'a BTreeMap<String, ArgValue>, bool);
+
+fn eval_check_need(
+    rec: &CaseRecord,
+    inputs: NeedInputs<'_>,
+    (check, args, expect): CheckNeed<'_>,
+) -> bool {
+    resolve_args(args, &rec.snapshot.data).is_some_and(|r| {
+        let key = (check.clone(), ExactCheckArgs(r));
+        rec.observations.get(&key) == Some(&expect)
+            || inputs
+                .computed
+                .is_some_and(|c| c.get(&key) == Some(&expect))
+            || inputs.possible_computed.is_some_and(|p| p.contains(&key))
+    })
+}
+
+fn eval_message_need(
+    message: Option<&BatchMessage>,
+    (message_kind, from_roles): (&MessageKindName, &[RoleName]),
+    used: &mut UsedNeeds,
+) -> bool {
+    let ok = message.is_some_and(|m| {
+        &m.message_kind == message_kind
+            && m.from_role.as_ref().is_some_and(|r| from_roles.contains(r))
+    });
+    used.0 |= if ok { USED_MSG } else { 0 };
+    ok
 }
 
 fn eval_any_need(
@@ -425,14 +470,13 @@ pub(super) fn step_needs_hold(
     (proto, step): (&ProtocolSpec, &StepSpec),
     table: &CaseTable,
     case_id: &CaseId,
-    computed: Option<&ComputedHolds>,
+    computed: Option<ComputedOverlay<'_>>,
 ) -> bool {
     let inputs = NeedInputs {
-        answer: None,
-        auth: None,
         message: table.batch_messages.get(case_id),
-        computed,
-    };
+        ..NeedInputs::default()
+    }
+    .with_overlay(computed);
     matches!(
         eval_step_needs(proto, step, table, case_id, inputs),
         Ok(Some(_))

@@ -85,7 +85,7 @@ fn admit_need_literals(
     for (idx, need) in needs.iter().enumerate() {
         let npath = format!("{base}[{idx}]");
         match need {
-            NeedSpec::Check { check, args } => {
+            NeedSpec::Check { check, args, .. } => {
                 let Some(CheckKind::Computed(evaluator)) =
                     cases.checks().get(check).map(|d| &d.kind)
                 else {
