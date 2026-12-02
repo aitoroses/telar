@@ -1,10 +1,10 @@
-use super::acks::restage_batch;
 use super::adoption;
 use super::brief::{SeatBrief, compute_seat_brief};
 use super::computed::{BatchEvaluator, RecordedPlugins, recorded_answers};
 use super::engine::NextCounters;
 use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use super::read::{ReadScope, ReadSnapshot};
+use super::restage::restage_batch;
 use super::rule_version::batch_version;
 use super::table_apply::join_display;
 use super::{AwaitedCheck, CaseSnapshot, PendingAction, ReplayError, Seams, WorldReducer};

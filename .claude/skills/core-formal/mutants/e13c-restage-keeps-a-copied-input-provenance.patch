@@ -1,11 +1,11 @@
 expect: re-staged batches compare every field violated: replay accepted a forged provenance on a copied host input
 bug: replay re-stages a copied host input with the source and method its recording names, not the ones live writes
 
-diff --git a/crates/telar-core/src/case/lib/acks.rs b/crates/telar-core/src/case/lib/acks.rs
+diff --git a/crates/telar-core/src/case/lib/restage.rs b/crates/telar-core/src/case/lib/restage.rs
 index e1c5f6c..f508e08 100644
---- a/crates/telar-core/src/case/lib/acks.rs
-+++ b/crates/telar-core/src/case/lib/acks.rs
-@@ -716,8 +716,9 @@ fn stage_recorded_input(
+--- a/crates/telar-core/src/case/lib/restage.rs
++++ b/crates/telar-core/src/case/lib/restage.rs
+@@ -301,8 +301,9 @@ fn stage_recorded_input(
      let supplied = matches!(input.fact(), Fact::ExtensionObserved(_))
          .then(|| input.provenance().reference().map(ToOwned::to_owned))
          .flatten();
