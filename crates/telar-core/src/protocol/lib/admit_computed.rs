@@ -1,10 +1,8 @@
 use super::computed::{CheckKind, SeatLabel};
 use super::ids::{CheckId, FieldName, RoleName, StateName};
 use super::schema::FieldSchema;
-use super::spec::{
-    CasesSpec, CheckDecl, EngineManagedFieldPolicy, ManagedFieldSource, NeedSpec, ProtocolSpec,
-    SpecProblem, SpecProblemKind,
-};
+use super::spec::{CasesSpec, CheckDecl, SpecProblem, SpecProblemKind};
+use super::spec_protocol::{EngineManagedFieldPolicy, ManagedFieldSource, NeedSpec, ProtocolSpec};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn deciding_states(

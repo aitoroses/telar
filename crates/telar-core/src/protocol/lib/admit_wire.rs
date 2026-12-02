@@ -8,12 +8,15 @@ use super::ids::{
 use super::jcs::{ExactJson, JsonInteger};
 use super::schema::{TypeSchema, decode_type_schema};
 use super::spec::{
-    AckDecl, ActionDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec,
-    BriefPiece, CasesSpec, CasesSpecParts, CheckDecl, CheckObserveDecl, ChildFilter,
-    ChildrenCondition, ClassDecl, DurationMs, EffectSpec, EngineManagedFieldPolicy, FinalStateName,
-    HooksDecl, ManagedFieldSource, MessageDecl, MessageField, MissAction, MissArg, MissPolicy,
-    NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RoleBinding, RosterSpec, SeatBinding,
-    SpecProblem, SpecProblemKind, StepBound, StepSpec, ViewKind, ViewPolicy,
+    ActionDecl, CasesSpec, CasesSpecParts, CheckDecl, CheckObserveDecl, ClassDecl, HooksDecl,
+    RoleBinding, RosterSpec, SeatBinding, SpecProblem, SpecProblemKind,
+};
+use super::spec_protocol::{
+    AckDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec, BriefPiece,
+    ChildFilter, ChildrenCondition, DurationMs, EffectSpec, EngineManagedFieldPolicy,
+    FinalStateName, ManagedFieldSource, MessageDecl, MessageField, MissAction, MissArg, MissPolicy,
+    NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, StepBound, StepSpec, ViewKind,
+    ViewPolicy,
 };
 use super::template::{GuideTemplate, ParsedTemplate};
 use serde::Deserialize;

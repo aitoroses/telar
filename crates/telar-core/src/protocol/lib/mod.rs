@@ -17,6 +17,7 @@ mod problems;
 mod rules;
 mod schema;
 mod spec;
+mod spec_protocol;
 mod template;
 
 pub use self::admit::spec_schema_value;
@@ -52,13 +53,15 @@ pub use self::schema::{
     check_value_problems, data_map_to_value, validate_data_map, validate_value,
 };
 pub use self::spec::{
-    AckDecl, ActionDecl, AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundByField,
-    BoundKey, BoundLimit, BoundSpec, BriefPiece, CasesSpec, CheckDecl, CheckObserveDecl,
-    ChildFilter, ChildrenCondition, ClassAuthority, ClassDecl, DelegationDecl, DurationMs,
-    EffectSpec, EffortLevel, EngineManagedFieldPolicy, FallbackSeatBinding, FinalStateName,
-    HooksDecl, InstallationSpec, ManagedFieldSource, MessageDecl, MessageField, MissAction,
-    MissArg, MissPolicy, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
-    RoleBinding, RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, SpecVersion, StepBound,
-    StepSpec, StoredInstallationSpec, ViewKind, ViewPolicy,
+    ActionDecl, CasesSpec, CheckDecl, CheckObserveDecl, ClassAuthority, ClassDecl, DelegationDecl,
+    EffortLevel, FallbackSeatBinding, HooksDecl, InstallationSpec, RoleBinding, RosterSpec,
+    SeatBinding, SpecProblem, SpecProblemKind, SpecVersion, StoredInstallationSpec,
+};
+pub use self::spec_protocol::{
+    AckDecl, AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundByField, BoundKey,
+    BoundLimit, BoundSpec, BriefPiece, ChildFilter, ChildrenCondition, DurationMs, EffectSpec,
+    EngineManagedFieldPolicy, FinalStateName, ManagedFieldSource, MessageDecl, MessageField,
+    MissAction, MissArg, MissPolicy, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode,
+    RoleAnswerShapeMap, StepBound, StepSpec, ViewKind, ViewPolicy,
 };
 pub use self::template::{GuideTemplate, ParsedTemplate, render_guide_str};

@@ -2,10 +2,8 @@ use super::admit_verifier::{FieldMap, Verifier};
 use super::ids::{CaseId, FactId, MessageKindName, ProtocolName};
 use super::jcs::ExactJson;
 use super::schema::{TypeSchema, TypeSchemaKind, ValidatorRegistry, validate_value};
-use super::spec::{
-    AckDecl, CasesSpec, ManagedFieldSource, MessageField, MissAction, MissArg, SpecProblem,
-    SpecProblemKind,
-};
+use super::spec::{CasesSpec, SpecProblem, SpecProblemKind};
+use super::spec_protocol::{AckDecl, ManagedFieldSource, MessageField, MissAction, MissArg};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn has_schema_ack(cases: &CasesSpec) -> bool {

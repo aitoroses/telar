@@ -5,10 +5,11 @@ use super::ids::{
 };
 use super::jcs::ExactJson;
 use super::schema::{FieldSchema, TypeSchema, TypeSchemaKind, ValidatorRegistry, validate_value};
-use super::spec::{
-    AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, CasesSpec, EngineManagedFieldPolicy,
+use super::spec::{CasesSpec, SpecProblem, SpecProblemKind};
+use super::spec_protocol::{
+    AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, EngineManagedFieldPolicy,
     ManagedFieldSource, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
-    SpecProblem, SpecProblemKind, StepBound, StepSpec,
+    StepBound, StepSpec,
 };
 use std::collections::{BTreeMap, BTreeSet};
 

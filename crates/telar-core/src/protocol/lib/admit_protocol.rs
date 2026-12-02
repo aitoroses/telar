@@ -2,9 +2,10 @@ use super::admit_computed::verify_seat_label;
 use super::admit_verifier::{ArgMap, PinnedClassMap, RoleAccMap, StepCtx, Verifier};
 use super::admit_verify::{check_role_exists, check_schema_exists};
 use super::ids::{CheckId, MessageKindName, ProtocolName, RoleName, StateName, StepName};
-use super::spec::{
-    AuthorizationTarget, BoundKey, CasesSpec, ChildFilter, ChildrenCondition, EffectSpec, NeedSpec,
-    ProtocolAdmission, ProtocolSpec, SpecProblem, SpecProblemKind, StepSpec,
+use super::spec::{CasesSpec, SpecProblem, SpecProblemKind};
+use super::spec_protocol::{
+    AuthorizationTarget, BoundKey, ChildFilter, ChildrenCondition, EffectSpec, NeedSpec,
+    ProtocolAdmission, ProtocolSpec, StepSpec,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

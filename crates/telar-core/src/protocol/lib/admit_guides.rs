@@ -1,8 +1,7 @@
 use super::ids::{ProtocolName, SchemaName};
 use super::schema::{FieldSchema, TypeSchema, TypeSchemaKind};
-use super::spec::{
-    CasesSpec, NeedSpec, ProtocolSpec, SpecProblem, SpecProblemKind, StepBound, StepSpec,
-};
+use super::spec::{CasesSpec, SpecProblem, SpecProblemKind};
+use super::spec_protocol::{NeedSpec, ProtocolSpec, StepBound, StepSpec};
 use super::template::{GuideTemplate, ParsedTemplate, TemplateErrorKind};
 use std::collections::{BTreeMap, BTreeSet};
 
