@@ -1,16 +1,19 @@
 use super::acks::{apply_ack_missed, apply_miss_open_refused};
 use super::adoption;
-use super::computed::{Selector, select_step, verify_check_method};
+use super::computed::{Selector, eval_std_computed, select_step, verify_check_method};
 use super::delivery::{apply_delivery_fact, apply_hook_observed};
 use super::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
-use super::steps::{apply_step_taken_t5a, cases_awaiting};
+use super::steps::{
+    NeedInputs, UsedNeeds, apply_step_taken_t5a, cases_awaiting, eval_need, step_bound_blocked,
+};
 use super::{
-    AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem, ExactCheckArgs,
-    ReplayError, Seams, StepMove, WorldReducer,
+    AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem, ComputedHolds,
+    ExactCheckArgs, ReplayError, Seams, StepMove, WorldReducer,
 };
 use crate::protocol::{
-    ArgValue, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FactId, NeedSpec,
-    ProtocolName, ProtocolSpec, StateName, ValidatorRegistry, cmp_data_map, validate_data_map,
+    ArgValue, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, EvaluatorId, FactId,
+    NeedSpec, ProtocolName, ProtocolSpec, StateName, ValidatorRegistry, cmp_data_map,
+    validate_data_map,
 };
 use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint, Fact,
@@ -132,43 +135,35 @@ impl WorldReducer {
         Ok(())
     }
 
-    pub(super) fn awaited_checks(&self) -> Vec<AwaitedCheck> {
+    pub(super) fn awaited_checks(&self, (validators, evaluators): Seams<'_>) -> Vec<AwaitedCheck> {
         let mut seen = BTreeSet::new();
-        let all = self
-            .table
-            .cases
-            .values()
-            .flat_map(|rec| self.awaited_by(rec));
-        let fresh = all.filter(|c| seen.insert((c.check.clone(), ExactCheckArgs(c.args.clone()))));
-        fresh.collect()
-    }
-
-    pub(super) fn case_awaited_checks(&self, case_id: &CaseId) -> Vec<AwaitedCheck> {
-        (self.table.cases.get(case_id)).map_or_else(Vec::new, |rec| self.awaited_by(rec))
-    }
-
-    fn awaited_by(&self, rec: &CaseRecord) -> Vec<AwaitedCheck> {
-        if rec.snapshot.phase != CasePhase::Open {
-            return Vec::new();
+        let mut out = Vec::new();
+        for rec in self.table.cases.values() {
+            let checks = self.awaited_by(rec, (validators, &mut *evaluators));
+            let fresh = checks
+                .into_iter()
+                .filter(|c| seen.insert((c.check.clone(), ExactCheckArgs(c.args.clone()))));
+            out.extend(fresh);
         }
+        out
+    }
+
+    pub(super) fn case_awaited_checks(
+        &self,
+        case_id: &CaseId,
+        seams: Seams<'_>,
+    ) -> Vec<AwaitedCheck> {
+        (self.table.cases.get(case_id)).map_or_else(Vec::new, |rec| self.awaited_by(rec, seams))
+    }
+
+    fn awaited_by(&self, rec: &CaseRecord, seams: Seams<'_>) -> Vec<AwaitedCheck> {
         let Some(spec) = self.artifacts.get(&rec.snapshot.spec_version) else {
             return Vec::new();
         };
         let Some(proto) = spec.protocols().get(&rec.snapshot.protocol) else {
             return Vec::new();
         };
-        let mut seen: BTreeSet<(CheckId, ExactCheckArgs)> = BTreeSet::new();
-        let checks = resolved_step_checks(proto, rec).into_iter().filter(|rc| {
-            let key = (rc.check.clone(), ExactCheckArgs(rc.args.clone()));
-            spec.checks()
-                .get(&rc.check)
-                .is_some_and(|decl| decl.kind == CheckKind::Observed)
-                && rec.observations.get(&key) != Some(&true)
-                && seen.insert(key)
-        });
-        checks
-            .map(|rc| AwaitedCheck::new(rc.check, rc.args))
-            .collect()
+        awaited_checks_for_record((spec, proto), &self.table, rec, seams)
     }
 
     pub(super) fn verify_batch_complete(
@@ -676,9 +671,146 @@ pub(super) fn resolve_args(args: &BTreeMap<String, ArgValue>, data: &DataMap) ->
         .collect()
 }
 
-pub(super) struct ResolvedCheck {
-    pub check: CheckId,
-    pub args: DataMap,
+pub(super) fn need_ruled_out(
+    spec: &CasesSpec,
+    rec: &CaseRecord,
+    computed: &ComputedHolds,
+    need: &NeedSpec,
+) -> bool {
+    match need {
+        NeedSpec::Check { check, args } => {
+            let is_std = spec
+                .checks()
+                .get(check)
+                .is_some_and(|decl| matches!(decl.kind, CheckKind::Computed(EvaluatorId::Std(_))));
+            is_std
+                && resolve_args(args, &rec.snapshot.data).is_some_and(|resolved| {
+                    let key = (check.clone(), ExactCheckArgs(resolved));
+                    computed.get(&key) == Some(&false)
+                })
+        }
+        NeedSpec::Any { of } => {
+            !of.is_empty() && of.iter().all(|b| need_ruled_out(spec, rec, computed, b))
+        }
+        NeedSpec::Answer { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Children { .. }
+        | NeedSpec::CasesEnded { .. }
+        | NeedSpec::Message { .. }
+        | NeedSpec::BoundReached { .. } => false,
+    }
+}
+
+pub(super) fn any_need_already_met(
+    ctx: (&ProtocolSpec, &StateName),
+    need: &NeedSpec,
+    table: &CaseTable,
+    rec: &CaseRecord,
+    computed: &ComputedHolds,
+) -> bool {
+    let inputs = NeedInputs {
+        computed: Some(computed),
+        ..NeedInputs::default()
+    };
+    let mut used = UsedNeeds::default();
+    matches!(
+        eval_need(ctx, need, table, (rec.snapshot.id(), inputs), &mut used),
+        Ok(true)
+    )
+}
+
+type AwaitedCtx<'a> = (&'a CasesSpec, &'a ProtocolSpec, &'a StateName);
+type AwaitedTarget<'a> = (&'a CaseTable, &'a CaseRecord, &'a ComputedHolds);
+type AwaitedAcc<'a> = (
+    &'a mut BTreeSet<(CheckId, ExactCheckArgs)>,
+    &'a mut Vec<AwaitedCheck>,
+);
+
+pub(super) fn awaited_checks_for_record(
+    (spec, proto): (&CasesSpec, &ProtocolSpec),
+    table: &CaseTable,
+    rec: &CaseRecord,
+    (validators, evaluators): Seams<'_>,
+) -> Vec<AwaitedCheck> {
+    if rec.snapshot.phase != CasePhase::Open {
+        return Vec::new();
+    }
+    let mut seen: BTreeSet<(CheckId, ExactCheckArgs)> = BTreeSet::new();
+    let mut out = Vec::new();
+    for step in proto
+        .steps
+        .iter()
+        .filter(|s| s.from == rec.snapshot.state && !step_bound_blocked(rec, s))
+    {
+        let computed = eval_std_computed((validators, &mut *evaluators), spec, rec, &step.needs);
+        if step
+            .needs
+            .iter()
+            .any(|n| need_ruled_out(spec, rec, &computed, n))
+        {
+            continue;
+        }
+        collect_awaited_in_needs(
+            (spec, proto, &step.from),
+            (table, rec, &computed),
+            &step.needs,
+            (&mut seen, &mut out),
+        );
+    }
+    out
+}
+
+fn collect_awaited_in_needs(
+    ctx @ (spec, proto, step_from): AwaitedCtx<'_>,
+    target @ (table, rec, computed): AwaitedTarget<'_>,
+    needs: &[NeedSpec],
+    (seen, out): AwaitedAcc<'_>,
+) {
+    for need in needs {
+        match need {
+            NeedSpec::Check { check, args } => {
+                push_awaited_check(spec, rec, (check, args), (seen, out));
+            }
+            NeedSpec::Any { of } => {
+                if !any_need_already_met((proto, step_from), need, table, rec, computed) {
+                    collect_awaited_in_needs(ctx, target, of, (seen, out));
+                }
+            }
+            NeedSpec::Answer { .. }
+            | NeedSpec::Authorization(_)
+            | NeedSpec::Children { .. }
+            | NeedSpec::CasesEnded { .. }
+            | NeedSpec::Message { .. }
+            | NeedSpec::BoundReached { .. } => {}
+        }
+    }
+}
+
+fn push_awaited_check(
+    spec: &CasesSpec,
+    rec: &CaseRecord,
+    (check, args): (&CheckId, &BTreeMap<String, ArgValue>),
+    (seen, out): AwaitedAcc<'_>,
+) {
+    let observed = spec
+        .checks()
+        .get(check)
+        .is_some_and(|decl| decl.kind == CheckKind::Observed);
+    if !observed {
+        return;
+    }
+    let Some(resolved) = resolve_args(args, &rec.snapshot.data) else {
+        return;
+    };
+    let key = (check.clone(), ExactCheckArgs(resolved.clone()));
+    if rec.observations.get(&key) != Some(&true) && seen.insert(key) {
+        out.push(AwaitedCheck::new(check.clone(), resolved));
+    }
+}
+
+struct ResolvedCheck {
+    check: CheckId,
+    args: DataMap,
 }
 
 fn resolved_step_checks(proto: &ProtocolSpec, record: &CaseRecord) -> Vec<ResolvedCheck> {
@@ -693,11 +825,7 @@ fn resolved_step_checks(proto: &ProtocolSpec, record: &CaseRecord) -> Vec<Resolv
     out
 }
 
-pub(super) fn collect_resolved_checks(
-    needs: &[NeedSpec],
-    data: &DataMap,
-    out: &mut Vec<ResolvedCheck>,
-) {
+fn collect_resolved_checks(needs: &[NeedSpec], data: &DataMap, out: &mut Vec<ResolvedCheck>) {
     for need in needs {
         match need {
             NeedSpec::Check { check, args } => {

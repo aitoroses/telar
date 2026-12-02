@@ -2,16 +2,17 @@ use super::acks::ack_deadline;
 use super::admission::{
     Candidate, admit_seated, admit_unseated, message_kinds, role_labels, step_seat_label,
 };
+use super::computed::eval_std_computed;
 use super::delivery::{AckStatus, RecordedMessage};
 use super::engine_ops::answer_debts;
 use super::steps::{
     awaits_open_case, bound_reached_met, cases_ended_met, children_need_met, step_bound_blocked,
 };
-use super::table_apply::collect_resolved_checks;
-use super::{CasePhase, CaseRecord, CaseTable, ExactCheckArgs};
+use super::table_apply::{any_need_already_met, awaited_checks_for_record, need_ruled_out};
+use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, Seams};
 use crate::protocol::{
-    AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, CheckKind, ExactJson, FactId,
-    MessageKindName, NeedSpec, ProtocolSpec, RoleName, SeatLabel, StepName, StepSpec,
+    AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, ExactJson, FactId, MessageKindName,
+    NeedSpec, ProtocolSpec, RoleName, SeatLabel, StateName, StepName, StepSpec,
 };
 use crate::seat::{
     EligibleSeat, SeatId, SeatLabels, SeatRecord, SeatView, ViewCaseNode, compute_seat_view,
@@ -240,11 +241,12 @@ pub(super) fn compute_case_debts(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
     (case_id, viewer): (&CaseId, Option<EligibleSeat<'_>>),
+    seams: Seams<'_>,
 ) -> Vec<OpenDebt> {
     let Some(rec) = table.cases.get(case_id) else {
         return Vec::new();
     };
-    let mut debts = compute_state_debts(artifacts, table, rec, viewer);
+    let mut debts = compute_state_debts(artifacts, table, rec, viewer, seams);
     debts.extend(compute_ack_debts(
         artifacts,
         rec,
@@ -298,6 +300,7 @@ fn compute_state_debts(
     table: &CaseTable,
     rec: &CaseRecord,
     viewer: Option<EligibleSeat<'_>>,
+    (validators, evaluators): Seams<'_>,
 ) -> Vec<OpenDebt> {
     let Some(spec) = artifacts.get(&rec.snapshot.spec_version) else {
         return Vec::new();
@@ -332,7 +335,7 @@ fn compute_state_debts(
         if kept.is_empty() {
             continue;
         }
-        debt.waiting = case_waits_on(spec, table, rec, &debt.role);
+        debt.waiting = case_waits_on(spec, table, rec, &debt.role, (validators, &mut *evaluators));
         push_grouped_debts(&mut out, spec, rec, &debt, &kept);
     }
     out
@@ -369,7 +372,13 @@ fn push_grouped_debts(
     }
 }
 
-fn case_waits_on(spec: &CasesSpec, table: &CaseTable, rec: &CaseRecord, role: &RoleName) -> bool {
+fn case_waits_on(
+    spec: &CasesSpec,
+    table: &CaseTable,
+    rec: &CaseRecord,
+    role: &RoleName,
+    (validators, evaluators): Seams<'_>,
+) -> bool {
     if rec.snapshot.phase != CasePhase::Open {
         return false;
     }
@@ -379,35 +388,27 @@ fn case_waits_on(spec: &CasesSpec, table: &CaseTable, rec: &CaseRecord, role: &R
     let Some(proto) = spec.protocols().get(&rec.snapshot.protocol) else {
         return false;
     };
-    !check_can_move(spec, proto, rec)
-        && !child_can_move(table, proto, rec)
-        && !cases_can_move(table, proto, rec)
+    !check_can_move((spec, proto), table, rec, (validators, &mut *evaluators))
+        && !child_can_move((spec, proto), table, rec, (validators, &mut *evaluators))
+        && !cases_can_move((spec, proto), table, rec, (validators, &mut *evaluators))
         && !clock_can_move(spec, rec, role)
 }
 
-fn check_can_move(spec: &CasesSpec, proto: &ProtocolSpec, rec: &CaseRecord) -> bool {
-    let outgoing = proto
-        .steps
-        .iter()
-        .filter(|s| s.from == rec.snapshot.state && !step_bound_blocked(rec, s));
-    for step in outgoing {
-        let mut checks = Vec::new();
-        collect_resolved_checks(&step.needs, &rec.snapshot.data, &mut checks);
-        for rc in checks {
-            let observed = spec
-                .checks()
-                .get(&rc.check)
-                .is_some_and(|decl| decl.kind == CheckKind::Observed);
-            let key = (rc.check, ExactCheckArgs(rc.args));
-            if observed && rec.observations.get(&key) != Some(&true) {
-                return true;
-            }
-        }
-    }
-    false
+fn check_can_move(
+    (spec, proto): (&CasesSpec, &ProtocolSpec),
+    table: &CaseTable,
+    rec: &CaseRecord,
+    seams: Seams<'_>,
+) -> bool {
+    !awaited_checks_for_record((spec, proto), table, rec, seams).is_empty()
 }
 
-fn child_can_move(table: &CaseTable, proto: &ProtocolSpec, rec: &CaseRecord) -> bool {
+fn child_can_move(
+    (spec, proto): (&CasesSpec, &ProtocolSpec),
+    table: &CaseTable,
+    rec: &CaseRecord,
+    (validators, evaluators): Seams<'_>,
+) -> bool {
     let open_children: Vec<&CaseRecord> = rec
         .children
         .iter()
@@ -427,22 +428,62 @@ fn child_can_move(table: &CaseTable, proto: &ProtocolSpec, rec: &CaseRecord) -> 
         .iter()
         .filter(|s| s.from == rec.snapshot.state && !step_bound_blocked(rec, s))
         .any(|step| {
-            proto.is_final(&step.to) || needs_open_child(table, rec, &open_children, &step.needs)
+            let computed =
+                eval_std_computed((validators, &mut *evaluators), spec, rec, &step.needs);
+            if step
+                .needs
+                .iter()
+                .any(|n| need_ruled_out(spec, rec, &computed, n))
+            {
+                return false;
+            }
+            proto.is_final(&step.to)
+                || needs_open_child(
+                    (proto, &step.from),
+                    table,
+                    (rec, &computed),
+                    &open_children,
+                    &step.needs,
+                )
         })
 }
 
-fn cases_can_move(table: &CaseTable, proto: &ProtocolSpec, rec: &CaseRecord) -> bool {
+fn cases_can_move(
+    (spec, proto): (&CasesSpec, &ProtocolSpec),
+    table: &CaseTable,
+    rec: &CaseRecord,
+    (validators, evaluators): Seams<'_>,
+) -> bool {
     proto
         .steps
         .iter()
         .filter(|s| s.from == rec.snapshot.state && !step_bound_blocked(rec, s))
-        .any(|step| needs_open_case(table, rec, &step.needs))
+        .any(|step| {
+            let computed =
+                eval_std_computed((validators, &mut *evaluators), spec, rec, &step.needs);
+            if step
+                .needs
+                .iter()
+                .any(|n| need_ruled_out(spec, rec, &computed, n))
+            {
+                return false;
+            }
+            needs_open_case((proto, &step.from), table, (rec, &computed), &step.needs)
+        })
 }
 
-fn needs_open_case(table: &CaseTable, rec: &CaseRecord, needs: &[NeedSpec]) -> bool {
+fn needs_open_case(
+    ctx: (&ProtocolSpec, &StateName),
+    table: &CaseTable,
+    (rec, computed): (&CaseRecord, &ComputedHolds),
+    needs: &[NeedSpec],
+) -> bool {
     needs.iter().any(|need| match need {
         NeedSpec::CasesEnded { field } => awaits_open_case(table, rec, field),
-        NeedSpec::Any { of } => needs_open_case(table, rec, of),
+        NeedSpec::Any { of } => {
+            !any_need_already_met(ctx, need, table, rec, computed)
+                && needs_open_case(ctx, table, (rec, computed), of)
+        }
         NeedSpec::Check { .. }
         | NeedSpec::Answer { .. }
         | NeedSpec::Authorization(_)
@@ -453,8 +494,9 @@ fn needs_open_case(table: &CaseTable, rec: &CaseRecord, needs: &[NeedSpec]) -> b
 }
 
 fn needs_open_child(
+    ctx: (&ProtocolSpec, &StateName),
     table: &CaseTable,
-    rec: &CaseRecord,
+    (rec, computed): (&CaseRecord, &ComputedHolds),
     open_children: &[&CaseRecord],
     needs: &[NeedSpec],
 ) -> bool {
@@ -475,7 +517,10 @@ fn needs_open_child(
                     (protocol.as_ref(), condition, filter.as_ref(), *allow_empty),
                 )
         }
-        NeedSpec::Any { of } => needs_open_child(table, rec, open_children, of),
+        NeedSpec::Any { of } => {
+            !any_need_already_met(ctx, need, table, rec, computed)
+                && needs_open_child(ctx, table, (rec, computed), open_children, of)
+        }
         NeedSpec::Check { .. }
         | NeedSpec::Answer { .. }
         | NeedSpec::Authorization(_)
@@ -651,6 +696,7 @@ pub(super) fn compute_seat_debts(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
     seat_id: &SeatId,
+    (validators, evaluators): Seams<'_>,
 ) -> Vec<OpenDebt> {
     let Some(active) = table.seats.get(seat_id).and_then(SeatRecord::as_active) else {
         return Vec::new();
@@ -660,7 +706,12 @@ pub(super) fn compute_seat_debts(
         let Some(seat) = seat_eligible_for_case(active, rec.seating()) else {
             continue;
         };
-        for debt in compute_case_debts(artifacts, table, (case_id, Some(seat))) {
+        for debt in compute_case_debts(
+            artifacts,
+            table,
+            (case_id, Some(seat)),
+            (validators, &mut *evaluators),
+        ) {
             if &debt.role == active.role() {
                 out.push(debt);
             }

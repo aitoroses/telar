@@ -5,12 +5,14 @@ mod tests {
         CheckOutcome, DebtSubject, Engine, OpenCaseRequest, OpenDebt, replay_from_store,
     };
     use telar_core::protocol::{
-        CaseId, CheckId, DataMap, ExactJson, InstallationSpec, ProtocolName, RoleName,
+        CaseId, CheckId, DataMap, EvaluatorId, ExactJson, InstallationSpec, ProtocolName, RoleName,
         ValidatorRegistry,
     };
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::MemoryTrailStore;
-    use telar_core::world::{CheckEvaluator, ManualClock, NoEvaluators, TimestampMs};
+    use telar_core::world::{
+        CheckEvaluator, Evaluation, EvaluatorError, ManualClock, NoEvaluators, TimestampMs,
+    };
 
     type Eng = Engine<MemoryTrailStore, ManualClock>;
 
@@ -394,5 +396,100 @@ mod tests {
             .case_id;
         assert!(state_debt(&eng.seat_debts(&cos), &solo, "cos").is_waiting());
         replays(&eng, &[&cos]);
+    }
+
+    #[derive(Debug)]
+    struct EqEval;
+
+    impl CheckEvaluator for EqEval {
+        fn evaluate(
+            &mut self,
+            _: &EvaluatorId,
+            args: &DataMap,
+        ) -> Result<Evaluation, EvaluatorError> {
+            Ok(if args.get("left") == args.get("right") {
+                Evaluation::pass(None)
+            } else {
+                Evaluation::fail(None)
+            })
+        }
+    }
+
+    fn anyof_wait_spec() -> InstallationSpec {
+        let bypass = json!({"kind": "check", "check": "cmp.eq", "args": {"left": {"$field": "mode"}, "right": {"$literal": "bypass"}}});
+        let raw = json!({
+            "format": "telar.spec/1", "name": "anyof-wait",
+            "schemas": {
+                "cmp": {"kind": "struct", "fields": {
+                    "left": {"schema": {"kind": "string", "nonEmpty": true}},
+                    "right": {"schema": {"kind": "string", "nonEmpty": true}}
+                }},
+                "p-data": {"kind": "struct", "fields": {
+                    "mode": {"schema": {"kind": "string", "nonEmpty": true}},
+                    "after": {"schema": {"kind": "array", "item": {"kind": "string", "brand": "CaseRef"}}}
+                }},
+                "empty": {"kind": "struct", "fields": {}}
+            },
+            "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
+            "roles": {"lead": {"view": "all"}},
+            "checks": {"cmp.eq": {"input": "cmp", "evaluator": "telar.std/compare/1"}},
+            "actions": {}, "messages": {}, "root": "parent",
+            "protocols": {
+                "parent": {
+                    "states": ["open", "ready", "next", "done"], "start": "open", "final": ["done"],
+                    "data": "p-data", "children": ["kid"],
+                    "steps": [
+                        {"name": "spawn", "from": "open", "to": "ready", "needs": [],
+                         "then": [{"kind": "open-child", "protocol": "kid", "forRole": "lead", "dataMap": {}}]},
+                        {"name": "advance", "from": "ready", "to": "next",
+                         "needs": [
+                             answer(&["lead"], "empty", &[]),
+                             {"kind": "any", "of": [{"kind": "children", "condition": "ended", "allowEmpty": false}, bypass]},
+                             {"kind": "any", "of": [{"kind": "cases-ended", "field": "after"}, bypass]}
+                         ], "then": []},
+                        {"name": "finish", "from": "next", "to": "done",
+                         "needs": [{"kind": "children", "condition": "ended", "allowEmpty": true}], "then": []}
+                    ]
+                },
+                "kid": {
+                    "states": ["open", "done"], "start": "open", "final": ["done"],
+                    "data": "empty", "children": [],
+                    "steps": [{"name": "finish", "from": "open", "to": "done", "needs": [answer(&["lead"], "empty", &[])], "then": []}]
+                }
+            },
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        InstallationSpec::from_json(&raw.to_string()).unwrap()
+    }
+
+    #[test]
+    fn satisfied_std_branch_in_anyof_short_circuits_open_case_and_child_wait() {
+        let mut eng = Engine::new(
+            anyof_wait_spec(),
+            MemoryTrailStore::default(),
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+            (Box::new(EqEval), None),
+        )
+        .unwrap();
+        let kid = eng
+            .open_case(&ProtocolName::new("kid").unwrap(), DataMap::new())
+            .unwrap()
+            .case_id;
+        let mk_data = |mode: &str| {
+            DataMap::from([
+                ("mode".to_owned(), ExactJson::String(mode.to_owned())),
+                (
+                    "after".to_owned(),
+                    ExactJson::Array(vec![ExactJson::String(kid.as_str().to_owned())]),
+                ),
+            ])
+        };
+        let parent = ProtocolName::new("parent").unwrap();
+        let bypass = eng.open_case(&parent, mk_data("bypass")).unwrap().case_id;
+        assert!(state_debt(&eng.debts(&bypass), &bypass, "lead").is_waiting());
+
+        let blocked = eng.open_case(&parent, mk_data("wait")).unwrap().case_id;
+        assert!(!state_debt(&eng.debts(&blocked), &blocked, "lead").is_waiting());
     }
 }

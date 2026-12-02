@@ -3,14 +3,14 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
     use telar_core::case::{
-        CheckOutcome, DebtSubject::State, Engine, EngineError, ReplayError, ReplayedWorld,
-        replay_from_store_with,
+        AwaitedCheck, BriefCondition, CheckOutcome, DebtSubject::State, Engine, EngineError,
+        ReplayError, ReplayedWorld, replay_from_store_with, replay_view_from_store_with,
     };
     use telar_core::protocol::{
         CheckId, DataMap, EvaluatorId, ExactJson, InstallationSpec, ProtocolName, RoleName,
         StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
-    use telar_core::seat::SeatKey;
+    use telar_core::seat::{Principal, SeatId, SeatKey};
     use telar_core::trail::MemoryTrailStore;
     use telar_core::trail::{StoredEntry, TrailStore};
     use telar_core::world::TimestampMs;
@@ -455,5 +455,251 @@ mod tests {
         })
         .unwrap_err();
         assert!(undecided(&err, "recorded checks"), "{err:?}");
+    }
+
+    #[derive(Debug)]
+    struct CompareEq;
+
+    impl CheckEvaluator for CompareEq {
+        fn evaluate(
+            &mut self,
+            _: &EvaluatorId,
+            args: &DataMap,
+        ) -> Result<Evaluation, EvaluatorError> {
+            let eq = args.get("left") == args.get("right");
+            Ok(if eq {
+                Evaluation::pass(None)
+            } else {
+                Evaluation::fail(None)
+            })
+        }
+    }
+
+    fn closing_anyof_spec() -> InstallationSpec {
+        let raw = r#"{"format":"telar.spec/1","name":"closing-anyof","schemas":{"cmp-str":{"kind":"struct","fields":{"left":{"schema":{"kind":"string","nonEmpty":true}},"right":{"schema":{"kind":"string","nonEmpty":true}}}},"health-args":{"kind":"struct","fields":{"repo":{"schema":{"kind":"string","nonEmpty":true}}}},"data":{"kind":"struct","fields":{"repo":{"schema":{"kind":"string","nonEmpty":true}}}},"ans":{"kind":"union","tag":"_tag","variants":{"Close":{"kind":"struct","fields":{}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{"guild.compare-string":{"input":"cmp-str","evaluator":"telar.std/compare/1"},"health.no-regression":{"input":"health-args"}},"actions":{},"messages":{},"root":"outcome","protocols":{"outcome":{"states":["closing","closed"],"start":"closing","final":["closed"],"data":"data","openData":"data","children":[],"steps":[{"name":"close","from":"closing","to":"closed","needs":[{"kind":"answer","roles":["lead"],"shape":"ans","variants":["Close"]},{"kind":"any","of":[{"kind":"check","check":"health.no-regression","args":{"repo":{"$field":"repo"}}},{"kind":"check","check":"guild.compare-string","args":{"left":{"$field":"repo"},"right":{"$literal":"telar"}}}]}],"then":[]}]}},"roster":{"seating":{},"bindings":{"lead":{"by":"all"}},"caps":{},"grants":{}}}"#;
+        StoredInstallationSpec::from_json_str(raw)
+            .unwrap()
+            .admit()
+            .unwrap()
+    }
+
+    fn assert_replay_parity(eng: &Engine<MemoryTrailStore, ManualClock>, lead: &SeatId) {
+        let (replayed, snap) = replay_view_from_store_with(
+            eng.store(),
+            eng.validators(),
+            &mut CompareEq,
+            &Principal::Installation,
+        )
+        .unwrap();
+        let live_snap = eng.read_snapshot(&Principal::Installation);
+        assert_eq!(replayed.awaited_checks(), eng.awaited_checks().as_slice());
+        for cid in eng.snapshots().keys() {
+            assert_eq!(replayed.debts(cid), eng.debts(cid).as_slice());
+            assert_eq!(snap.debts(cid), live_snap.debts(cid));
+        }
+        assert_eq!(replayed.seat_debts(lead), eng.seat_debts(lead).as_slice());
+        assert_eq!(replayed.seat_brief(lead), eng.seat_brief(lead).as_ref());
+    }
+
+    fn assert_closing_case_b(
+        eng: &mut Engine<MemoryTrailStore, ManualClock>,
+        lead: &SeatId,
+        outcome: &ProtocolName,
+    ) {
+        let case_b = eng
+            .open_case(outcome, dm(&[("repo", "\"other\"")]))
+            .unwrap()
+            .case_id;
+        assert_eq!(eng.case_awaited_checks(&case_b).len(), 1);
+        assert_eq!(
+            eng.case_awaited_checks(&case_b)[0].check().as_str(),
+            "health.no-regression"
+        );
+        assert!(!eng.debts(&case_b)[0].is_waiting());
+        let brief_b = eng.seat_brief(lead).unwrap();
+        let owe_b = brief_b
+            .owes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|d| d.debt.case_id() == &case_b)
+            .unwrap();
+        assert_eq!(owe_b.missing.len(), 1);
+        assert_eq!(owe_b.missing[0].kind, "any");
+        assert!(!owe_b.missing[0].met);
+        assert_replay_parity(eng, lead);
+
+        eng.observe_check(
+            &CheckId::new("health.no-regression").unwrap(),
+            &dm(&[("repo", "\"other\"")]),
+            CheckOutcome::Passed,
+            None,
+        )
+        .unwrap();
+        assert_eq!(eng.awaited_checks(), Vec::<AwaitedCheck>::new());
+        assert!(eng.debts(&case_b)[0].is_waiting());
+        let brief_after = eng.seat_brief(lead).unwrap();
+        assert!(
+            brief_after
+                .owes
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|d| d.missing.is_empty())
+        );
+        assert_replay_parity(eng, lead);
+    }
+
+    #[test]
+    fn anyof_with_satisfied_std_computed_clears_awaited_and_sets_waiting_and_brief_met() {
+        let mut eng = Engine::new(
+            closing_anyof_spec(),
+            MemoryTrailStore::default(),
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+            (Box::new(CompareEq), None),
+        )
+        .unwrap();
+        let lead = eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let outcome = ProtocolName::new("outcome").unwrap();
+
+        let case_a = eng
+            .open_case(&outcome, dm(&[("repo", "\"telar\"")]))
+            .unwrap()
+            .case_id;
+        assert_eq!(eng.awaited_checks(), Vec::<AwaitedCheck>::new());
+        assert_eq!(eng.case_awaited_checks(&case_a), Vec::<AwaitedCheck>::new());
+        assert!(eng.debts(&case_a)[0].is_waiting());
+        assert!(eng.seat_debts(&lead)[0].is_waiting());
+        let brief_a = eng.seat_brief(&lead).unwrap();
+        let owe_a = &brief_a.owes.as_ref().unwrap()[0];
+        assert_eq!(owe_a.missing, Vec::<BriefCondition>::new());
+        assert!(owe_a.steps[0].conditions.iter().all(|c| c.met));
+        assert_replay_parity(&eng, &lead);
+        assert_closing_case_b(&mut eng, &lead, &outcome);
+    }
+
+    fn nested_and_ruled_out_spec() -> InstallationSpec {
+        let raw = r#"{"format":"telar.spec/1","name":"nested-anyof","schemas":{"cmp-str":{"kind":"struct","fields":{"left":{"schema":{"kind":"string","nonEmpty":true}},"right":{"schema":{"kind":"string","nonEmpty":true}}}},"tag-args":{"kind":"struct","fields":{"tag":{"schema":{"kind":"string","nonEmpty":true}}}},"data":{"kind":"struct","fields":{"mode":{"schema":{"kind":"string","nonEmpty":true}},"tag":{"schema":{"kind":"string","nonEmpty":true}}}},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"string","nonEmpty":true}}}}},"classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},"roles":{"lead":{"view":"all"}},"checks":{"cmp.eq":{"input":"cmp-str","evaluator":"telar.std/compare/1"},"obs.a":{"input":"tag-args"},"obs.b":{"input":"tag-args"},"obs.ci":{"input":"tag-args"}},"actions":{},"messages":{},"root":"nested","protocols":{"nested":{"states":["open","done"],"start":"open","final":["done"],"data":"data","openData":"data","children":[],"steps":[{"name":"finish","from":"open","to":"done","needs":[{"kind":"answer","roles":["lead"],"shape":"ans"},{"kind":"any","of":[{"kind":"check","check":"obs.a","args":{"tag":{"$field":"tag"}}},{"kind":"any","of":[{"kind":"check","check":"obs.b","args":{"tag":{"$field":"tag"}}},{"kind":"check","check":"cmp.eq","args":{"left":{"$field":"mode"},"right":{"$literal":"fast"}}}]}]}],"then":[]}]},"branched":{"states":["open","done"],"start":"open","final":["done"],"data":"data","openData":"data","children":[],"steps":[{"name":"ci-path","from":"open","to":"done","needs":[{"kind":"check","check":"cmp.eq","args":{"left":{"$field":"mode"},"right":{"$literal":"ci"}}},{"kind":"check","check":"obs.ci","args":{"tag":{"$field":"tag"}}}],"then":[]},{"name":"manual-path","from":"open","to":"done","needs":[{"kind":"answer","roles":["lead"],"shape":"ans"}],"then":[]}]}},"roster":{"seating":{},"bindings":{"lead":{"by":"all"}},"caps":{},"grants":{}}}"#;
+        StoredInstallationSpec::from_json_str(raw)
+            .unwrap()
+            .admit()
+            .unwrap()
+    }
+
+    #[test]
+    fn nested_anyof_and_ruled_out_step_computed_checks() {
+        let mut eng = Engine::new(
+            nested_and_ruled_out_spec(),
+            MemoryTrailStore::default(),
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+            (Box::new(CompareEq), None),
+        )
+        .unwrap();
+        let nested = ProtocolName::new("nested").unwrap();
+        let fast = eng
+            .open_case(&nested, dm(&[("mode", "\"fast\""), ("tag", "\"t\"")]))
+            .unwrap()
+            .case_id;
+        assert_eq!(eng.case_awaited_checks(&fast), Vec::<AwaitedCheck>::new());
+        assert!(eng.debts(&fast)[0].is_waiting());
+
+        let slow = eng
+            .open_case(&nested, dm(&[("mode", "\"slow\""), ("tag", "\"t\"")]))
+            .unwrap()
+            .case_id;
+        let slow_awaited = eng.case_awaited_checks(&slow);
+        let awaited: Vec<&str> = slow_awaited.iter().map(|c| c.check().as_str()).collect();
+        assert_eq!(awaited, vec!["obs.a", "obs.b"]);
+        assert!(!eng.debts(&slow)[0].is_waiting());
+
+        let branched = ProtocolName::new("branched").unwrap();
+        let manual = eng
+            .open_case(&branched, dm(&[("mode", "\"manual\""), ("tag", "\"t\"")]))
+            .unwrap()
+            .case_id;
+        assert_eq!(eng.case_awaited_checks(&manual), Vec::<AwaitedCheck>::new());
+        assert!(eng.debts(&manual)[0].is_waiting());
+
+        let ci = eng
+            .open_case(&branched, dm(&[("mode", "\"ci\""), ("tag", "\"t\"")]))
+            .unwrap()
+            .case_id;
+        assert_eq!(eng.case_awaited_checks(&ci).len(), 1);
+        assert_eq!(eng.case_awaited_checks(&ci)[0].check().as_str(), "obs.ci");
+        assert!(!eng.debts(&ci)[0].is_waiting());
+    }
+
+    #[test]
+    fn anyof_computed_only_state_preserves_base_write_and_replay_semantics() {
+        let any_gt = format!(
+            r#"{{"kind":"any","of":[{},{}]}}"#,
+            cmp("cmp.gt"),
+            cmp("cmp.gt")
+        );
+        let mut single = engine(&[step("a", "left", &[&any_gt])]);
+        assert!(
+            !single
+                .cases_spec()
+                .protocols()
+                .get(&proto())
+                .unwrap()
+                .deciding_states
+                .iter()
+                .any(|s| s.as_str() == "waiting")
+        );
+        let stayed = single.open_case(&proto(), data("1")).unwrap().case_id;
+        assert_eq!(
+            single.snapshot(&stayed).unwrap().state().as_str(),
+            "waiting"
+        );
+        assert_eq!(replay(&single).cases(), &single.snapshots());
+
+        let taken = single.open_case(&proto(), data("5")).unwrap().case_id;
+        assert_eq!(single.snapshot(&taken).unwrap().state().as_str(), "left");
+        assert_eq!(replay(&single).cases(), &single.snapshots());
+
+        let mut two = engine(&[
+            step("a", "left", &[&any_gt]),
+            step("b", "right", &[&any_gt]),
+        ]);
+        assert_eq!(
+            two.open_case(&proto(), data("5")).unwrap_err().code(),
+            "AMBIGUOUS_STEP"
+        );
+    }
+
+    #[test]
+    fn read_queries_never_invoke_plugin_evaluators() {
+        let calls = Rc::new(Cell::new(0));
+        let any_plugin = format!(r#"{{"kind":"any","of":[{CI},{}]}}"#, cmp("guild.gt"));
+        let json = SPEC.replace("STEPS", &step("go", "left", &[ANSWER, &any_plugin]));
+        let spec: InstallationSpec = StoredInstallationSpec::from_json_str(&json)
+            .unwrap()
+            .admit()
+            .unwrap();
+        let mut eng = Engine::new(
+            spec,
+            MemoryTrailStore::default(),
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+            (Box::new(Counting(Rc::clone(&calls))), None),
+        )
+        .unwrap();
+        let lead = eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let case = eng.open_case(&proto(), data("5")).unwrap().case_id;
+        assert_eq!(calls.get(), 0);
+        assert_eq!(eng.awaited_checks().len(), 1);
+        assert!(!eng.debts(&case)[0].is_waiting());
+        assert!(!eng.seat_debts(&lead)[0].is_waiting());
+        assert!(eng.seat_brief(&lead).is_some());
+        assert_eq!(calls.get(), 0);
     }
 }

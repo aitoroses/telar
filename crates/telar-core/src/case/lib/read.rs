@@ -1,6 +1,6 @@
 use super::queries::{compute_case_debts, compute_table_seat_view};
 use super::steps::listed_cases;
-use super::{CasePhase, CaseRecord, CaseSnapshot, CaseTable, OpenDebt};
+use super::{CasePhase, CaseRecord, CaseSnapshot, CaseTable, OpenDebt, Seams};
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ProtocolName, RoleName, StateName, ViewKind, ViewPolicy,
 };
@@ -133,16 +133,20 @@ impl<'a> ReadScope<'a> {
         &self,
         artifacts: &BTreeMap<CasesHash, CasesSpec>,
         upto: u64,
+        (validators, evaluators): Seams<'_>,
     ) -> ReadSnapshot {
-        let debts = (self.visible.iter())
-            .map(|id| {
-                (
-                    id.clone(),
-                    compute_case_debts(artifacts, self.table, (id, None)),
-                )
-            })
-            .filter(|(_, debts)| !debts.is_empty())
-            .collect();
+        let mut debts = BTreeMap::new();
+        for id in &self.visible {
+            let found = compute_case_debts(
+                artifacts,
+                self.table,
+                (id, None),
+                (validators, &mut *evaluators),
+            );
+            if !found.is_empty() {
+                debts.insert(id.clone(), found);
+            }
+        }
         ReadSnapshot {
             table: self.table.clone(),
             visible: self.visible.clone(),

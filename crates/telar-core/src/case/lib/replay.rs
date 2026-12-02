@@ -7,7 +7,7 @@ use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_t
 use super::read::{ReadScope, ReadSnapshot};
 use super::rule_version::batch_version;
 use super::table_apply::join_display;
-use super::{AwaitedCheck, CaseSnapshot, PendingAction, ReplayError, WorldReducer};
+use super::{AwaitedCheck, CaseSnapshot, PendingAction, ReplayError, Seams, WorldReducer};
 use crate::protocol::{CaseId, CasesHash, CasesSpec, RoleName, ValidatorRegistry};
 use crate::seat::{Principal, SeatId, SeatRecord, SeatView};
 use crate::trail::{
@@ -91,7 +91,11 @@ pub fn replay_from_store_with(
     evaluators: &mut dyn CheckEvaluator,
 ) -> Result<ReplayedWorld, ReplayError> {
     let (reducer, entries) = replay_entries(store, validators, evaluators)?;
-    Ok(build_replayed_world(&reducer, entries))
+    Ok(build_replayed_world(
+        &reducer,
+        entries,
+        (validators, evaluators),
+    ))
 }
 
 pub fn replay_view_from_store_with(
@@ -103,8 +107,11 @@ pub fn replay_view_from_store_with(
     let (reducer, entries) = replay_entries(store, validators, evaluators)?;
     let upto = entries.last().and_then(Entry::seq).map_or(0, Seq::as_u64);
     let scope = ReadScope::new(reducer.table(), reducer.artifacts(), principal);
-    let snapshot = scope.snapshot(reducer.artifacts(), upto);
-    Ok((build_replayed_world(&reducer, entries), snapshot))
+    let snapshot = scope.snapshot(reducer.artifacts(), upto, (validators, &mut *evaluators));
+    Ok((
+        build_replayed_world(&reducer, entries, (validators, evaluators)),
+        snapshot,
+    ))
 }
 
 pub(super) type ReplayedTrail = (WorldReducer, Vec<Entry>);
@@ -195,31 +202,37 @@ fn verify_batch_timestamp(batch: &[Entry]) -> Result<(), ReplayError> {
     Ok(())
 }
 
-fn build_replayed_world(reducer: &WorldReducer, entries: Vec<Entry>) -> ReplayedWorld {
-    let debts = reducer
-        .table
-        .cases
-        .keys()
-        .map(|cid| {
-            (
-                cid.clone(),
-                compute_case_debts(&reducer.artifacts, &reducer.table, (cid, None)),
-            )
-        })
-        .collect();
-    let seat_debts = reducer
-        .table
-        .seats
-        .keys()
-        .map(|sid| {
-            (
-                sid.clone(),
-                compute_seat_debts(&reducer.artifacts, &reducer.table, sid),
-            )
-        })
-        .collect();
+fn build_replayed_world(
+    reducer: &WorldReducer,
+    entries: Vec<Entry>,
+    (validators, evaluators): Seams<'_>,
+) -> ReplayedWorld {
+    let mut debts = BTreeMap::new();
+    for cid in reducer.table.cases.keys() {
+        debts.insert(
+            cid.clone(),
+            compute_case_debts(
+                &reducer.artifacts,
+                &reducer.table,
+                (cid, None),
+                (validators, &mut *evaluators),
+            ),
+        );
+    }
+    let mut seat_debts = BTreeMap::new();
+    for sid in reducer.table.seats.keys() {
+        seat_debts.insert(
+            sid.clone(),
+            compute_seat_debts(
+                &reducer.artifacts,
+                &reducer.table,
+                sid,
+                (validators, &mut *evaluators),
+            ),
+        );
+    }
     let seat_views = collect_seat_views(reducer);
-    let seat_briefs = collect_seat_briefs(reducer);
+    let seat_briefs = collect_seat_briefs(reducer, (validators, &mut *evaluators));
     ReplayedWorld {
         cases: reducer.snapshots(),
         seats: reducer.table.seats.clone(),
@@ -228,7 +241,7 @@ fn build_replayed_world(reducer: &WorldReducer, entries: Vec<Entry>) -> Replayed
         seat_debts,
         seat_views,
         seat_briefs,
-        awaited_checks: reducer.awaited_checks(),
+        awaited_checks: reducer.awaited_checks((validators, &mut *evaluators)),
         pending_actions: reducer.table.pending_actions.values().cloned().collect(),
         extension_observations: reducer.extension_observations.clone(),
         entries,
@@ -247,15 +260,22 @@ fn collect_seat_views(reducer: &WorldReducer) -> BTreeMap<SeatId, SeatView> {
         .collect()
 }
 
-fn collect_seat_briefs(reducer: &WorldReducer) -> BTreeMap<SeatId, SeatBrief> {
-    reducer
-        .table
-        .seats
-        .keys()
-        .filter_map(|sid| {
-            compute_seat_brief(&reducer.artifacts, &reducer.table, sid).map(|b| (sid.clone(), b))
-        })
-        .collect()
+fn collect_seat_briefs(
+    reducer: &WorldReducer,
+    (validators, evaluators): Seams<'_>,
+) -> BTreeMap<SeatId, SeatBrief> {
+    let mut out = BTreeMap::new();
+    for sid in reducer.table.seats.keys() {
+        if let Some(brief) = compute_seat_brief(
+            &reducer.artifacts,
+            &reducer.table,
+            sid,
+            (validators, &mut *evaluators),
+        ) {
+            out.insert(sid.clone(), brief);
+        }
+    }
+    out
 }
 
 pub(super) fn load_replay_artifacts_with(

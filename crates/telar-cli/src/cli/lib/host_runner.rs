@@ -346,6 +346,73 @@ where
     Ok(())
 }
 
+fn record_cleanup_report(
+    ctx: &CleanupCtx<'_>,
+    trail: &mut OpenedTrail,
+    sid: &SeatId,
+    report: &RunnerReport,
+) -> Result<(), String> {
+    if report.work.is_empty() && report.holder.is_empty() && report.identity.is_none() {
+        return Ok(());
+    }
+    trail.begin_write()?;
+    trail.sync_from_store(slice::from_ref(ctx.config.spec.cases()))?;
+    if trail
+        .engine
+        .seats()
+        .get(sid)
+        .and_then(SeatRecord::as_active)
+        .is_some()
+    {
+        drop(record_report(&mut trail.engine, sid, report).map_err(|e| engine_err(&e))?);
+    }
+    trail.commit()
+}
+
+fn end_live_seat(
+    ctx: &CleanupCtx<'_>,
+    (trail, err): (&mut OpenedTrail, &mut impl Write),
+    (sid, role, binding): (&SeatId, String, SeatKey),
+    (ref_id, policy): (&str, RoutePolicy),
+) -> Result<Option<RefCleanup>, String> {
+    let route = resolve_cleanup_route(ctx, (sid, &role, ref_id), policy)?;
+    let poll_req = PollRequest {
+        runner_ref: ref_id,
+        options: &route.options,
+    };
+    let pre = ctx
+        .registry
+        .poll(&trail.engine, sid.as_str(), &route.runner, &poll_req)
+        .ok();
+    if let Some(report) = &pre {
+        record_cleanup_report(ctx, trail, sid, report)?;
+    }
+    let req = EndRequest {
+        seat: SeatRef {
+            installation: ctx.config.name.clone(),
+            seat: sid.as_str().to_owned(),
+            role,
+            binding,
+        },
+        runner_ref: ref_id,
+        options: &route.options,
+    };
+    if let Err(e) = ctx.registry.end(&trail.engine, &route.runner, &req) {
+        report_seat_failure(err, sid.as_str(), &e)?;
+        return Ok(None);
+    }
+    if pre
+        .as_ref()
+        .is_some_and(|report| report.state == RunnerState::Working)
+        && let Ok(post) = ctx
+            .registry
+            .poll(&trail.engine, sid.as_str(), &route.runner, &poll_req)
+    {
+        record_cleanup_report(ctx, trail, sid, &post)?;
+    }
+    Ok(Some(RefCleanup::Clear))
+}
+
 fn end_and_settle_one_seat<F>(
     ctx: &CleanupCtx<'_>,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
@@ -365,21 +432,11 @@ where
     let binding = record.binding().clone();
     let runner_ref = live_seat_ref(ctx.home, trail, sid)?;
     let cleanup = if let Some(ref_id) = runner_ref.as_deref() {
-        let route = resolve_cleanup_route(ctx, (sid, &role, ref_id), policy)?;
-        let req = EndRequest {
-            seat: SeatRef {
-                installation: ctx.config.name.clone(),
-                seat: sid.as_str().to_owned(),
-                role,
-                binding,
-            },
-            runner_ref: ref_id,
-            options: &route.options,
+        let Some(c) = end_live_seat(ctx, (trail, err), (sid, role, binding), (ref_id, policy))?
+        else {
+            return Ok(());
         };
-        if let Err(e) = ctx.registry.end(&trail.engine, &route.runner, &req) {
-            return report_seat_failure(err, sid.as_str(), &e);
-        }
-        RefCleanup::Clear
+        c
     } else {
         RefCleanup::Keep
     };

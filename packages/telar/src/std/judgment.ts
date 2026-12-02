@@ -51,6 +51,18 @@ const RESERVED_RECORD_FIELDS = new Set([
   "rung",
   "cost",
 ]);
+const RESERVED_DATA_FIELDS = new Set([
+  "question",
+  "questionVersion",
+  "outcomes",
+  "input",
+  "subject",
+  "inputHash",
+  "answers",
+  "lastRationale",
+  "settled",
+  "settledRungIndex",
+]);
 
 export interface ChoiceKindDef<O extends string = string> {
   readonly kind: "choice";
@@ -93,6 +105,7 @@ export interface JudgmentInput<Q extends string = string, O extends string = str
   readonly question: Q;
   readonly questionVersion?: string | undefined;
   readonly input: AnyTypeDef;
+  readonly extraData?: FieldSchemaMap | undefined;
   readonly rationale?: TypeDef<string> | undefined;
   readonly kind: JudgmentKindDef<O>;
   readonly rungs: NonEmpty<JudgmentRung>;
@@ -385,7 +398,19 @@ export function judgmentProtocol<const Q extends string, const O extends string>
     evaluator: def.policy.evaluator,
   });
 
+  if (def.extraData !== undefined) {
+    for (const fieldName of Object.keys(def.extraData)) {
+      if (RESERVED_DATA_FIELDS.has(fieldName)) {
+        failJudgment(
+          `${q}.extraData.${fieldName}`,
+          `reserved judgment data field ${JSON.stringify(fieldName)}`,
+        );
+      }
+    }
+  }
+
   const dataFields = fields({
+    ...def.extraData,
     question: def.questionVersion !== undefined ? t.literal(q) : nonEmpty,
     questionVersion: def.questionVersion !== undefined ? t.literal(def.questionVersion) : nonEmpty,
     outcomes: t.array(outcomeSchema, { nonEmpty: true }),

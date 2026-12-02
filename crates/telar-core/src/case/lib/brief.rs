@@ -1,4 +1,5 @@
 use super::answer::answer_instructions;
+use super::computed::eval_std_computed;
 use super::inbox::{SeatDelivery, SeatMessage, compute_seat_messages};
 use super::queries::{
     DebtReason, DebtSubject, OpenDebt, compute_seat_debts, compute_table_seat_view,
@@ -8,7 +9,7 @@ use super::refusal::{
 };
 use super::steps::{NeedInputs, UsedNeeds, eval_need};
 use super::table_apply::resolve_args;
-use super::{CasePhase, CaseRecord, CaseTable};
+use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, Seams};
 use crate::protocol::{
     BriefPiece, CaseId, CasesHash, CasesSpec, ClassName, DataMap, ExactJson, Instructions,
     LabelKey, LabelValue, NeedSpec, ProtocolName, ProtocolSpec, RoleName, SchemaName, StateName,
@@ -144,10 +145,11 @@ pub(super) fn compute_seat_brief(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
     seat_id: &SeatId,
+    (validators, evaluators): Seams<'_>,
 ) -> Option<SeatBrief> {
     let seat = table.seats.get(seat_id)?;
     let view = compute_table_seat_view(artifacts, table, seat_id)?;
-    let debts = compute_seat_debts(artifacts, table, seat_id);
+    let debts = compute_seat_debts(artifacts, table, seat_id, (validators, &mut *evaluators));
     let focus = focus_cases(seat, &debts, &view, table);
     let primary = primary_spec(artifacts, table, seat, &debts, &focus);
     let pieces = primary.map_or_else(
@@ -158,12 +160,21 @@ pub(super) fn compute_seat_brief(
     let primary_role_guide = primary.and_then(|(spec, _)| role_guide(spec, seat.role()));
     Some(SeatBrief {
         you: has(BriefPiece::You).then(|| build_you(seat, primary_role_guide.clone())),
-        owes: has(BriefPiece::Owes).then(|| build_owes(artifacts, table, &view, &debts)),
+        owes: has(BriefPiece::Owes).then(|| {
+            build_owes(
+                artifacts,
+                table,
+                &view,
+                &debts,
+                (validators, &mut *evaluators),
+            )
+        }),
         guide: has(BriefPiece::Guide).then(|| {
             build_guide_set(
                 (artifacts, table, &view),
                 (seat, &focus),
                 primary_role_guide,
+                (validators, &mut *evaluators),
             )
         }),
         asked: has(BriefPiece::Asked).then(|| build_asked(table, seat_id, &focus)),
@@ -262,18 +273,25 @@ fn build_owes(
     table: &CaseTable,
     view: &SeatView,
     debts: &[OpenDebt],
+    (validators, evaluators): Seams<'_>,
 ) -> Vec<BriefDebt> {
-    debts
-        .iter()
-        .filter_map(|debt| build_brief_debt(artifacts, table, view, debt))
-        .collect()
+    let mut out = Vec::new();
+    for debt in debts {
+        if let Some(item) = build_brief_debt(
+            (artifacts, table, view),
+            debt,
+            (validators, &mut *evaluators),
+        ) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 fn build_brief_debt(
-    artifacts: &BTreeMap<CasesHash, CasesSpec>,
-    table: &CaseTable,
-    view: &SeatView,
+    (artifacts, table, view): (Artifacts<'_>, &CaseTable, &SeatView),
     debt: &OpenDebt,
+    seams: Seams<'_>,
 ) -> Option<BriefDebt> {
     let rec = table.cases.get(debt.case_id())?;
     let spec = artifacts.get(rec.snapshot.spec_version())?;
@@ -291,7 +309,7 @@ fn build_brief_debt(
         };
     let steps = if let (DebtSubject::State, None, Some(p)) = (debt.subject(), debt.reason(), proto)
     {
-        matching_steps_for_debt((spec, p), (table, rec, visible), debt)
+        matching_steps_for_debt((spec, p), (table, rec, visible), debt, seams)
     } else {
         Vec::new()
     };
@@ -316,6 +334,7 @@ fn matching_steps_for_debt(
     (spec, proto): (&CasesSpec, &ProtocolSpec),
     (table, rec, visible): (&CaseTable, &CaseRecord, &DataMap),
     debt: &OpenDebt,
+    (validators, evaluators): Seams<'_>,
 ) -> Vec<BriefStep> {
     let key = (rec.snapshot.state().clone(), debt.role().clone());
     let Some(info) = proto.role_answer_shapes.get(&key) else {
@@ -336,18 +355,25 @@ fn matching_steps_for_debt(
             names.insert(step.clone());
         }
     }
-    names
-        .iter()
-        .filter_map(|name| proto.step_by_name(name))
-        .map(|step| build_brief_step((spec, proto, step), (table, rec, visible)))
-        .collect()
+    let mut out = Vec::new();
+    for name in &names {
+        if let Some(step) = proto.step_by_name(name) {
+            out.push(build_brief_step(
+                (spec, proto, step),
+                (table, rec, visible),
+                (validators, &mut *evaluators),
+            ));
+        }
+    }
+    out
 }
 
 fn build_brief_step(
     (spec, proto, step): (&CasesSpec, &ProtocolSpec, &StepSpec),
     (table, rec, visible): (&CaseTable, &CaseRecord, &DataMap),
+    seams: Seams<'_>,
 ) -> BriefStep {
-    let conditions = step_conditions((spec, proto, step), (table, rec, visible));
+    let conditions = step_conditions((spec, proto, step), (table, rec, visible), seams);
     BriefStep {
         name: step.name.clone(),
         to: step.to.clone(),
@@ -363,7 +389,9 @@ fn build_brief_step(
 fn step_conditions(
     (spec, proto, step): (&CasesSpec, &ProtocolSpec, &StepSpec),
     (table, rec, visible): (&CaseTable, &CaseRecord, &DataMap),
+    seams: Seams<'_>,
 ) -> Vec<BriefCondition> {
+    let computed = eval_std_computed(seams, spec, rec, &step.needs);
     let mut out = Vec::new();
     for (idx, need) in step.needs.iter().enumerate() {
         if matches!(
@@ -380,6 +408,7 @@ fn step_conditions(
             (spec, proto, step),
             (table, rec, visible),
             (&[idx], need),
+            &computed,
         ));
     }
     out
@@ -389,6 +418,7 @@ fn brief_condition(
     (spec, proto, step): (&CasesSpec, &ProtocolSpec, &StepSpec),
     (table, rec, visible): (&CaseTable, &CaseRecord, &DataMap),
     (path, need): (&[usize], &NeedSpec),
+    computed: &ComputedHolds,
 ) -> BriefCondition {
     let met = match need {
         NeedSpec::Answer { .. } | NeedSpec::Authorization(_) | NeedSpec::Message { .. } => true,
@@ -398,11 +428,15 @@ fn brief_condition(
         | NeedSpec::BoundReached { .. }
         | NeedSpec::Any { .. } => {
             let mut used = UsedNeeds::default();
+            let inputs = NeedInputs {
+                computed: Some(computed),
+                ..NeedInputs::default()
+            };
             eval_need(
                 (proto, &step.from),
                 need,
                 table,
-                (rec.snapshot.id(), NeedInputs::default()),
+                (rec.snapshot.id(), inputs),
                 &mut used,
             )
             .unwrap_or(false)
@@ -458,11 +492,18 @@ fn build_guide_set(
     (artifacts, table, view): (Artifacts<'_>, &CaseTable, &SeatView),
     (seat, focus): (&SeatRecord, &[CaseId]),
     primary_role: Option<String>,
+    (validators, evaluators): Seams<'_>,
 ) -> BriefGuideSet {
-    let cases = focus
-        .iter()
-        .filter_map(|cid| build_case_guide(artifacts, table, view, seat, cid))
-        .collect();
+    let mut cases = Vec::new();
+    for cid in focus {
+        if let Some(guide) = build_case_guide(
+            (artifacts, table, view),
+            (seat, cid),
+            (validators, &mut *evaluators),
+        ) {
+            cases.push(guide);
+        }
+    }
     BriefGuideSet {
         role: primary_role,
         cases,
@@ -470,11 +511,9 @@ fn build_guide_set(
 }
 
 fn build_case_guide(
-    artifacts: &BTreeMap<CasesHash, CasesSpec>,
-    table: &CaseTable,
-    view: &SeatView,
-    seat: &SeatRecord,
-    case_id: &CaseId,
+    (artifacts, table, view): (Artifacts<'_>, &CaseTable, &SeatView),
+    (seat, case_id): (&SeatRecord, &CaseId),
+    (validators, evaluators): Seams<'_>,
 ) -> Option<BriefCaseGuide> {
     let rec = table.cases.get(case_id)?;
     let spec = artifacts.get(rec.snapshot.spec_version())?;
@@ -494,11 +533,11 @@ fn build_case_guide(
             continue;
         }
         collect_step_guides(
-            spec,
-            (proto, step),
+            (spec, proto, step),
             (table, rec, visible),
             (&mut steps_out, &mut conds_out),
             (&mut classes_seen, &mut contracts_seen),
+            (validators, &mut *evaluators),
         );
     }
     Some(BriefCaseGuide {
@@ -544,11 +583,11 @@ fn step_involves_role(step: &StepSpec, role: &RoleName) -> bool {
 }
 
 fn collect_step_guides(
-    spec: &CasesSpec,
-    (proto, step): (&ProtocolSpec, &StepSpec),
+    (spec, proto, step): (&CasesSpec, &ProtocolSpec, &StepSpec),
     (table, rec, visible): (&CaseTable, &CaseRecord, &DataMap),
     (steps_out, conds_out): GuideBuffers<'_>,
     (classes_seen, contracts_seen): GuideMaps<'_>,
+    seams: Seams<'_>,
 ) {
     if let Some(guide) = step_guide(step, visible) {
         steps_out.push(BriefStepGuide {
@@ -556,7 +595,7 @@ fn collect_step_guides(
             guide,
         });
     }
-    for cond in step_conditions((spec, proto, step), (table, rec, visible)) {
+    for cond in step_conditions((spec, proto, step), (table, rec, visible), seams) {
         if let Some(guide) = cond.guide {
             conds_out.push(BriefConditionGuide {
                 step: step.name.clone(),
