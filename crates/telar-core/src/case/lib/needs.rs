@@ -13,11 +13,19 @@ use crate::protocol::{
 };
 use crate::trail::Fact;
 use core::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const USED_ANS: u8 = 1;
 pub(super) const USED_AUTH: u8 = 2;
 pub(super) const USED_MSG: u8 = 4;
+
+pub(super) type PossibleComputed = BTreeSet<(CheckId, ExactCheckArgs)>;
+
+#[derive(Clone, Copy)]
+pub(super) enum ComputedOverlay<'a> {
+    Evaluated(&'a ComputedHolds),
+    Possible(&'a PossibleComputed),
+}
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct UsedNeeds(pub u8);
@@ -28,6 +36,18 @@ pub(super) struct NeedInputs<'a> {
     pub auth: Option<&'a BatchAuthorization>,
     pub message: Option<&'a BatchMessage>,
     pub computed: Option<&'a ComputedHolds>,
+    pub possible_computed: Option<&'a PossibleComputed>,
+}
+
+impl<'a> NeedInputs<'a> {
+    pub(super) const fn with_overlay(mut self, overlay: Option<ComputedOverlay<'a>>) -> Self {
+        match overlay {
+            Some(ComputedOverlay::Evaluated(c)) => self.computed = Some(c),
+            Some(ComputedOverlay::Possible(p)) => self.possible_computed = Some(p),
+            None => {}
+        }
+        self
+    }
 }
 
 fn unj_auth(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
@@ -74,11 +94,7 @@ pub(super) fn eval_need(
             check,
             args,
             expect,
-        } => Ok(eval_check_need(
-            rec,
-            inputs.computed,
-            (check, args, *expect),
-        )),
+        } => Ok(eval_check_need(rec, inputs, (check, args, *expect))),
         NeedSpec::Any { of } => {
             eval_any_need((proto, step_from), of, table, (case_id, inputs), used)
         }
@@ -121,13 +137,16 @@ type CheckNeed<'a> = (&'a CheckId, &'a BTreeMap<String, ArgValue>, bool);
 
 fn eval_check_need(
     rec: &CaseRecord,
-    computed: Option<&ComputedHolds>,
+    inputs: NeedInputs<'_>,
     (check, args, expect): CheckNeed<'_>,
 ) -> bool {
     resolve_args(args, &rec.snapshot.data).is_some_and(|r| {
         let key = (check.clone(), ExactCheckArgs(r));
         rec.observations.get(&key) == Some(&expect)
-            || computed.is_some_and(|c| c.get(&key) == Some(&expect))
+            || inputs
+                .computed
+                .is_some_and(|c| c.get(&key) == Some(&expect))
+            || inputs.possible_computed.is_some_and(|p| p.contains(&key))
     })
 }
 
@@ -451,14 +470,13 @@ pub(super) fn step_needs_hold(
     (proto, step): (&ProtocolSpec, &StepSpec),
     table: &CaseTable,
     case_id: &CaseId,
-    computed: Option<&ComputedHolds>,
+    computed: Option<ComputedOverlay<'_>>,
 ) -> bool {
     let inputs = NeedInputs {
-        answer: None,
-        auth: None,
         message: table.batch_messages.get(case_id),
-        computed,
-    };
+        ..NeedInputs::default()
+    }
+    .with_overlay(computed);
     matches!(
         eval_step_needs(proto, step, table, case_id, inputs),
         Ok(Some(_))

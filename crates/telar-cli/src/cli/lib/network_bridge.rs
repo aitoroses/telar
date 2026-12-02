@@ -302,16 +302,28 @@ fn has_auth_header(req: &JsNetworkReq) -> bool {
         .any(|k| k.eq_ignore_ascii_case("authorization"))
 }
 
+fn stub_matches(stub: &NetworkStub, target: &ParsedTarget, path: &str) -> bool {
+    stub.method == target.method
+        && stub.path == path
+        && stub.scheme.is_none_or(|s| s == target.scheme)
+        && stub
+            .authority
+            .as_deref()
+            .is_none_or(|a| a.eq_ignore_ascii_case(&target.authority))
+}
+
 fn execute_stub(stubs: &[NetworkStub], target: &ParsedTarget) -> Result<String, Refusal> {
-    let matched = stubs.iter().find(|stub| {
-        stub.method == target.method
-            && stub.path == target.path
-            && stub.scheme.is_none_or(|s| s == target.scheme)
-            && stub
-                .authority
-                .as_deref()
-                .is_none_or(|a| a.eq_ignore_ascii_case(&target.authority))
-    });
+    let base_path = target.path.split_once('?').map(|(p, _)| p);
+    let matched = stubs
+        .iter()
+        .find(|stub| stub_matches(stub, target, &target.path))
+        .or_else(|| {
+            base_path.and_then(|p| {
+                stubs
+                    .iter()
+                    .find(|stub| !stub.path.contains('?') && stub_matches(stub, target, p))
+            })
+        });
     let Some(stub) = matched else {
         return Err(net_err(&format!(
             "world.network: no stub answers {} {}",

@@ -7,6 +7,7 @@ use super::engine_errors::EngineError;
 use super::engine_ops::{
     answer_debts, check_case_and_seat, check_seat_label, no_shape_problem, variant_step,
 };
+use super::needs::ComputedOverlay;
 use super::queries::OpenDebt;
 use super::{AnswerEvidence, CasePhase, CaseRecord, CaseTable};
 use crate::protocol::{
@@ -175,7 +176,13 @@ fn admit_answer(
         payload: variant_payload(tag, variant),
     };
     let needs = (&evidence, proof.as_ref());
-    verify_answer_step_needs(table, (&proto, &step), case_id, needs, Some(&computed))?;
+    verify_answer_step_needs(
+        table,
+        (&proto, &step),
+        case_id,
+        needs,
+        Some(ComputedOverlay::Possible(&computed)),
+    )?;
     Ok(Admission::Step(step.name))
 }
 

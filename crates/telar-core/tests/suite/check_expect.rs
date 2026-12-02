@@ -401,4 +401,100 @@ mod tests {
             "failed"
         );
     }
+
+    fn mixed_polarity_spec() -> InstallationSpec {
+        let req_str = json!({"schema": {"kind": "string", "nonEmpty": true}});
+        let check_a = |expect: Option<bool>| {
+            let mut obj = json!({"kind": "check", "check": "cmp.eq",
+                "args": {"left": {"$field": "a"}, "right": {"$literal": "yes"}}});
+            if let Some(exp) = expect
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert(String::from("expect"), Value::Bool(exp));
+            }
+            obj
+        };
+        let check_b = json!({"kind": "check", "check": "cmp.eq",
+            "args": {"left": {"$field": "b"}, "right": {"$literal": "yes"}}});
+        let mixed = json!([{"kind": "any", "of": [check_a(None), check_b]}, check_a(Some(false))]);
+        let raw = json!({
+            "format": "telar.spec/1", "name": "mixed-polarity",
+            "schemas": {
+                "empty": {"kind": "struct", "fields": {}},
+                "cmp": {"kind": "struct", "fields": {"left": req_str, "right": req_str}},
+                "case-data": {"kind": "struct", "fields": {"a": req_str, "b": req_str}}
+            },
+            "classes": {}, "roles": {"lead": {"view": "all"}},
+            "checks": {"cmp.eq": {"input": "cmp", "evaluator": "telar.std/compare/1"}},
+            "actions": {}, "messages": {}, "root": "auto",
+            "protocols": {
+                "auto": {
+                    "states": ["open", "done"], "start": "open", "final": ["done"],
+                    "data": "case-data", "children": [],
+                    "steps": [
+                        {"name": "promote", "from": "open", "to": "done", "needs": mixed, "then": []},
+                        {"name": "manual", "from": "open", "to": "done",
+                         "needs": [answer(&["lead"], "empty", &[])], "then": []}
+                    ]
+                },
+                "gated": {
+                    "states": ["open", "done"], "start": "open", "final": ["done"],
+                    "data": "case-data", "children": [],
+                    "steps": [
+                        {"name": "finish", "from": "open", "to": "done",
+                         "needs": [answer(&["lead"], "empty", &[]),
+                             {"kind": "any", "of": [check_a(None), check_b]},
+                             check_a(Some(false))],
+                         "then": []}
+                    ]
+                }
+            },
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        InstallationSpec::from_json(&raw.to_string()).unwrap()
+    }
+
+    #[test]
+    fn mixed_polarity_computed_checks_advance_admit_and_replay() {
+        let mut eng = Engine::new(
+            mixed_polarity_spec(),
+            MemoryTrailStore::default(),
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+            (Box::new(EqEval), None),
+        )
+        .unwrap();
+        let lead = seat_lead(&mut eng);
+        let auto = ProtocolName::new("auto").unwrap();
+        let open = |e: &mut Eng, p: &ProtocolName, a: &str, b: &str| {
+            e.open_case(p, text(&[("a", a), ("b", b)])).unwrap().case_id
+        };
+        let c_pass = open(&mut eng, &auto, "no", "yes");
+        let c_both_true = open(&mut eng, &auto, "yes", "yes");
+        let c_both_false = open(&mut eng, &auto, "no", "no");
+        assert_eq!(eng.snapshot(&c_pass).unwrap().state().as_str(), "done");
+        assert_eq!(eng.snapshot(&c_both_true).unwrap().state().as_str(), "open");
+        assert_eq!(
+            eng.snapshot(&c_both_false).unwrap().state().as_str(),
+            "open"
+        );
+
+        let gated = ProtocolName::new("gated").unwrap();
+        let c_gated = open(&mut eng, &gated, "no", "yes");
+        let admitted = eng
+            .admit_answer(&c_gated, &lead, DebtSubject::State, &DataMap::new())
+            .unwrap();
+        eng.submit_answer(&lead, admitted).unwrap();
+        assert_eq!(eng.snapshot(&c_gated).unwrap().state().as_str(), "done");
+
+        let mut replay_eval = EqEval;
+        let replayed =
+            replay_from_store_with(eng.store(), &ValidatorRegistry::new(), &mut replay_eval)
+                .unwrap();
+        let state = |cid: &CaseId| replayed.cases().get(cid).unwrap().state().as_str();
+        assert_eq!(state(&c_pass), "done");
+        assert_eq!(state(&c_both_true), "open");
+        assert_eq!(state(&c_both_false), "open");
+        assert_eq!(state(&c_gated), "done");
+    }
 }

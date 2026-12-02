@@ -55,9 +55,12 @@ function netWorld(stubs: readonly Stub[], seen: WorldNetworkRequest[] = []): Wor
     },
     network: (req) => {
       seen.push(req);
-      const path = new URL(req.url).pathname;
-      const hit = stubs.find((s) => s.path === path);
-      if (hit === undefined) throw new Error(`no stub for ${path}`);
+      const url = new URL(req.url);
+      const fullPath = `${url.pathname}${url.search}`;
+      const hit =
+        stubs.find((s) => s.path === fullPath) ??
+        stubs.find((s) => !s.path.includes("?") && s.path === url.pathname);
+      if (hit === undefined) throw new Error(`no stub for ${fullPath}`);
       return {
         status: hit.status,
         headers: { "content-type": "application/json" },
@@ -409,5 +412,130 @@ describe("std HTTP observers (github-checks and http-status)", () => {
       },
     ]);
     expect(byStartedAtFallback.ok).toBe(true);
+  });
+
+  it("ranks mixed-id check-runs with a strict total order invariant across permutations", () => {
+    const build = { id: 1, name: "build", status: "completed", conclusion: "success" };
+    const runA = {
+      id: 20,
+      name: "test",
+      status: "completed",
+      conclusion: "failure",
+      started_at: "2026-11-30T10:00:00Z",
+    };
+    const runB = {
+      id: 10,
+      name: "test",
+      status: "completed",
+      conclusion: "success",
+      started_at: "2026-11-30T10:30:00Z",
+    };
+    const runC = {
+      name: "test",
+      status: "in_progress",
+      conclusion: null,
+      started_at: "2026-11-30T10:20:00Z",
+    };
+    const permutations = [
+      [runA, runB, runC],
+      [runA, runC, runB],
+      [runB, runA, runC],
+      [runB, runC, runA],
+      [runC, runA, runB],
+      [runC, runB, runA],
+    ];
+    for (const order of permutations) {
+      expect(observeCheckRuns([build, ...order])).toEqual({
+        ok: true,
+        evidence: {
+          refs: [
+            { kind: "check-run", id: "1" },
+            { kind: "check-run", id: "10" },
+          ],
+        },
+      });
+    }
+
+    const equalIdEarlier = {
+      id: 50,
+      name: "test",
+      status: "completed",
+      conclusion: "failure",
+      started_at: "2026-11-30T10:00:00Z",
+    };
+    const equalIdLater = {
+      id: 50,
+      name: "test",
+      status: "completed",
+      conclusion: "success",
+      started_at: "2026-11-30T10:30:00Z",
+    };
+    expect(observeCheckRuns([build, equalIdEarlier, equalIdLater]).ok).toBe(true);
+    expect(observeCheckRuns([build, equalIdLater, equalIdEarlier]).ok).toBe(true);
+  });
+
+  it("paginates /check-runs across multiple pages to observe reruns and later-page jobs", () => {
+    const filler = Array.from({ length: 98 }, (_, idx) => ({
+      id: idx + 1,
+      name: `other-${String(idx + 1)}`,
+      status: "completed",
+      conclusion: "success",
+    }));
+    const seen: WorldNetworkRequest[] = [];
+    const observed = githubChecksObserver.observe(
+      {
+        check: "ci.green",
+        args: { head: "abc1234" },
+        params: { owner: "acme", name: "api", required: ["build", "test", "deploy"] },
+      },
+      netWorld(
+        [
+          {
+            path: "/repos/acme/api/commits/abc1234/check-runs?per_page=100&page=1",
+            status: 200,
+            body: {
+              total_count: 102,
+              check_runs: [
+                { id: 100, name: "build", status: "completed", conclusion: "success" },
+                { id: 101, name: "test", status: "completed", conclusion: "failure" },
+                ...filler,
+              ],
+            },
+          },
+          {
+            path: "/repos/acme/api/commits/abc1234/check-runs?per_page=100&page=2",
+            status: 200,
+            body: {
+              total_count: 102,
+              check_runs: [
+                { id: 500, name: "test", status: "completed", conclusion: "success" },
+                { id: 501, name: "deploy", status: "completed", conclusion: "success" },
+              ],
+            },
+          },
+          {
+            path: "/repos/acme/api/commits/abc1234/status",
+            status: 200,
+            body: { statuses: [] },
+          },
+        ],
+        seen,
+      ),
+    );
+    expect(seen.map((r) => `${new URL(r.url).pathname}${new URL(r.url).search}`)).toEqual([
+      "/repos/acme/api/commits/abc1234/check-runs?per_page=100&page=1",
+      "/repos/acme/api/commits/abc1234/check-runs?per_page=100&page=2",
+      "/repos/acme/api/commits/abc1234/status",
+    ]);
+    expect(observed).toEqual({
+      ok: true,
+      evidence: {
+        refs: [
+          { kind: "check-run", id: "100" },
+          { kind: "check-run", id: "500" },
+          { kind: "check-run", id: "501" },
+        ],
+      },
+    });
   });
 });

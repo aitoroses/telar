@@ -4,13 +4,13 @@ use super::engine::Engine;
 use super::engine_errors::EngineError;
 use super::engine_ops::{attach_case_guide, check_case_and_seat, pinned_spec};
 use super::engine_stager::{StagedBatch, Stager};
-use super::needs::{NeedInputs, children_need_met, closes_over_open_children, eval_step_needs};
+use super::needs::{
+    ComputedOverlay, NeedInputs, children_need_met, closes_over_open_children, eval_step_needs,
+};
 use super::reducer::has_open_children;
 use super::steps::select_message_step;
 use super::table_apply::join_display;
-use super::{
-    AnswerEvidence, BatchAuthorization, BatchMessage, CaseRecord, CaseTable, ComputedHolds,
-};
+use super::{AnswerEvidence, BatchAuthorization, BatchMessage, CaseRecord, CaseTable};
 use crate::protocol::{
     AuthorizationTarget, BoundKey, BoundLimit, CaseId, CasesSpec, ChildrenCondition, DataMap,
     JsonInteger, MessageDecl, MessageKindName, NeedSpec, ProtocolSpec, RoleName, StepSpec,
@@ -133,7 +133,7 @@ pub(super) fn verify_answer_step_needs(
     (proto, step): (&ProtocolSpec, &StepSpec),
     case_id: &CaseId,
     (ans, auth_proof): (&AnswerEvidence, Option<&AuthorizationProof>),
-    computed: Option<&ComputedHolds>,
+    computed: Option<ComputedOverlay<'_>>,
 ) -> Result<(), EngineError> {
     let Some(rec) = table.cases.get(case_id) else {
         return Ok(());
@@ -153,9 +153,9 @@ pub(super) fn verify_answer_step_needs(
     let inputs = NeedInputs {
         answer: Some(ans),
         auth: auth.as_ref(),
-        message: None,
-        computed,
-    };
+        ..NeedInputs::default()
+    }
+    .with_overlay(computed);
     if eval_step_needs(proto, step, table, case_id, inputs)?.is_some() {
         return Ok(());
     }

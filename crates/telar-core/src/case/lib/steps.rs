@@ -506,6 +506,7 @@ fn verify_step_decision(
         auth: table.batch_authorizations.get(case_id),
         message: table.batch_messages.get(case_id),
         computed: Some(&evaluated.holds),
+        ..NeedInputs::default()
     };
     let Some(used) = eval_step_needs(proto, step, table, case_id, inputs)? else {
         return Err(ReplayError::UnjustifiedTransition {
@@ -595,10 +596,9 @@ fn verify_first_message_step(
         return Ok(());
     };
     let mi = NeedInputs {
-        answer: None,
         auth: inputs.auth,
         message: inputs.message,
-        computed: None,
+        ..NeedInputs::default()
     };
     if select_message_step(table, proto, rec, mi).map(|s| &s.name) != Some(&step_spec.name) {
         return Err(ReplayError::UnjustifiedTransition {

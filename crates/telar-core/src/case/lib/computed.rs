@@ -1,5 +1,5 @@
 use super::engine_errors::EngineError;
-use super::needs::{step_blocked, step_needs_hold};
+use super::needs::{ComputedOverlay, PossibleComputed, step_blocked, step_needs_hold};
 use super::table_apply::{join_display, resolve_args};
 use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, ReplayError, Seams};
 use crate::protocol::{
@@ -17,7 +17,6 @@ pub(super) struct ResolvedComputed<'a> {
     evaluator: &'a EvaluatorId,
     input: &'a SchemaName,
     args: DataMap,
-    expect: bool,
 }
 
 #[derive(Default)]
@@ -166,16 +165,12 @@ impl From<SelectError> for EngineError {
     }
 }
 
-type RawComputed<'a> = (&'a CheckId, &'a BTreeMap<String, ArgValue>, bool);
+type RawComputed<'a> = (&'a CheckId, &'a BTreeMap<String, ArgValue>);
 
 fn collect_computed<'a>(needs: &'a [NeedSpec], out: &mut Vec<RawComputed<'a>>) {
     for need in needs {
         match need {
-            NeedSpec::Check {
-                check,
-                args,
-                expect,
-            } => out.push((check, args, *expect)),
+            NeedSpec::Check { check, args, .. } => out.push((check, args)),
             NeedSpec::Any { of } => collect_computed(of, out),
             NeedSpec::Answer { .. }
             | NeedSpec::Authorization(_)
@@ -196,7 +191,7 @@ fn resolve_computed<'a>(
     collect_computed(&step.needs, &mut raw);
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for (check, args, expect) in raw {
+    for (check, args) in raw {
         let Some(decl) = spec.checks().get(check) else {
             continue;
         };
@@ -212,7 +207,6 @@ fn resolve_computed<'a>(
                 evaluator,
                 input: &decl.input_schema,
                 args,
-                expect,
             });
         }
     }
@@ -223,19 +217,16 @@ fn holds_key(rc: &ResolvedComputed<'_>) -> (CheckId, ExactCheckArgs) {
     (rc.check.clone(), ExactCheckArgs(rc.args.clone()))
 }
 
-fn assume_expected(resolved: &[ResolvedComputed<'_>]) -> ComputedHolds {
-    resolved
-        .iter()
-        .map(|rc| (holds_key(rc), rc.expect))
-        .collect()
+fn possible_keys(resolved: &[ResolvedComputed<'_>]) -> PossibleComputed {
+    resolved.iter().map(holds_key).collect()
 }
 
 pub(super) fn possible_computed(
     spec: &CasesSpec,
     rec: &CaseRecord,
     step: &StepSpec,
-) -> ComputedHolds {
-    assume_expected(&resolve_computed(spec, rec, step))
+) -> PossibleComputed {
+    possible_keys(&resolve_computed(spec, rec, step))
 }
 
 pub(super) fn eval_std_computed(
@@ -248,7 +239,7 @@ pub(super) fn eval_std_computed(
     collect_computed(needs, &mut raw);
     let mut seen = BTreeSet::new();
     let mut holds = ComputedHolds::new();
-    for (check, args, _) in raw {
+    for (check, args) in raw {
         let Some(decl) = spec.checks().get(check) else {
             continue;
         };
@@ -336,12 +327,13 @@ fn holding_steps<'a>(
     for step in proto.steps.iter().filter(|s| s.from == rec.snapshot.state) {
         let resolved = resolve_computed(spec, rec, step);
         let holds = |overlay| step_needs_hold((proto, step), table, case_id, overlay);
-        let assumed = assume_expected(&resolved);
-        if !holds((!assumed.is_empty()).then_some(&assumed)) {
+        let possible = possible_keys(&resolved);
+        let preflight = (!possible.is_empty()).then_some(ComputedOverlay::Possible(&possible));
+        if !holds(preflight) {
             continue;
         }
         let evaluated = evaluate_resolved(spec, case_id, resolved, sel)?;
-        if holds(Some(&evaluated.holds)) {
+        if holds(Some(ComputedOverlay::Evaluated(&evaluated.holds))) {
             out.push(Candidate {
                 step,
                 facts: evaluated.facts,

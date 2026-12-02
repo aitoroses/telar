@@ -8,7 +8,7 @@ use super::engine_commit::{
 };
 use super::engine_errors::EngineError;
 use super::engine_stager::{StagedBatch, Stager};
-use super::needs::NeedInputs;
+use super::needs::{ComputedOverlay, NeedInputs};
 use super::queries::{DebtCadence, DebtReason, DebtSubject, OpenDebt};
 use super::refusal::{answer_shape_guide, attach_step_guide, role_guide, seat_label_guide};
 use super::{
@@ -371,7 +371,7 @@ fn verify_needs_with_guide(
         (proto, step),
         case_id,
         (evidence, auth_proof),
-        computed,
+        computed.map(ComputedOverlay::Evaluated),
     )
     .map_err(|err| {
         let auth = auth_proof.map(|p| BatchAuthorization {
@@ -383,8 +383,8 @@ fn verify_needs_with_guide(
         let inputs = NeedInputs {
             answer: Some(evidence),
             auth: auth.as_ref(),
-            message: None,
             computed,
+            ..NeedInputs::default()
         };
         attach_case_guide(spec, (proto, step), (table, case_id), inputs, err)
     })
