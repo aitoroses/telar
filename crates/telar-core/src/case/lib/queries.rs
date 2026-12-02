@@ -5,9 +5,8 @@ use super::admission::{
 use super::computed::eval_std_computed;
 use super::delivery::{AckStatus, RecordedMessage};
 use super::engine_ops::answer_debts;
-use super::steps::{
-    awaits_open_case, bound_reached_met, cases_ended_met, children_need_met, step_bound_blocked,
-};
+use super::needs::{awaits_open_case, bound_reached_met, cases_ended_met, children_need_met};
+use super::steps::step_bound_blocked;
 use super::table_apply::{any_need_already_met, awaited_checks_for_record, need_ruled_out};
 use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, Seams};
 use crate::protocol::{

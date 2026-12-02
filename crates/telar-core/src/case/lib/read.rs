@@ -1,5 +1,5 @@
+use super::needs::listed_cases;
 use super::queries::{compute_case_debts, compute_table_seat_view};
-use super::steps::listed_cases;
 use super::{CasePhase, CaseRecord, CaseSnapshot, CaseTable, OpenDebt, Seams};
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ProtocolName, RoleName, StateName, ViewKind, ViewPolicy,
