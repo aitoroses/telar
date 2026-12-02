@@ -1,11 +1,11 @@
 expect: live-replay agreement violated
 bug: the engine stages a child-ended fact into its live table but drops it from the batch it appends
 
-diff --git a/crates/telar-core/src/case/lib/engine.rs b/crates/telar-core/src/case/lib/engine.rs
-index 084ff72..2d0630e 100644
---- a/crates/telar-core/src/case/lib/engine.rs
-+++ b/crates/telar-core/src/case/lib/engine.rs
-@@ -1205,7 +1205,9 @@ impl<'a> Stager<'a> {
+diff --git a/crates/telar-core/src/case/lib/engine_stager.rs b/crates/telar-core/src/case/lib/engine_stager.rs
+index 7a49eb0d..de5f0f08 100644
+--- a/crates/telar-core/src/case/lib/engine_stager.rs
++++ b/crates/telar-core/src/case/lib/engine_stager.rs
+@@ -455,7 +455,9 @@ impl<'a> Stager<'a> {
              apply_entry_to_table(artifacts, &mut staged.table, &entry, seams)
          })
          .map_err(EngineError::from_staged)?;
