@@ -589,6 +589,60 @@ export function call(frame) {{
     }
 
     #[test]
+    fn host_reloads_live_when_imported_parent_local_module_changes() {
+        let env = AdoptEnv::new("live-reload-parent-import");
+        let shared = env.team.parent().unwrap().join("shared.ts");
+        fs::write(&shared, "export const tone = \"plain\";\n").unwrap();
+        let base_spec = with_rules("plain");
+        let module = format!(
+            "const base = {base_spec};\nexport const declare = {{ type: \"declare\", v: 1, name: \"adopt-cli-demo\", capabilities: [], opens: [], fills: [], wraps: [] }};\nexport const demo = {{ config: (s) => s }};\nexport {{ demo as \"adopt-cli-demo\" }};\nexport function call(frame) {{\n  if (frame.point === \"install:admit\" || frame.point === \"install:pack\") return {{ type: \"answer\", id: frame.id, value: [] }};\n  if (frame.point === \"install:spec\") return {{ type: \"answer\", id: frame.id, value: {{ ...base, rules: {{ conventions: {{ tone: frame.args.config.tone }} }} }} }};\n  return {{ type: \"error\", id: frame.id, code: \"UNKNOWN_POINT\", message: frame.point }};\n}}\n"
+        );
+        let cfg = "import { demo } from \"./installation.mjs\";\nimport { tone } from \"../shared.ts\";\nexport default demo.config({ name: \"adopt-cli-demo\", pollIntervalMs: 50, tone, seating: { roles: { lead: { manual: true }, worker: { manual: true } } } });\n";
+        fs::write(env.team.join("installation.mjs"), module).unwrap();
+        fs::write(env.team.join("telar.config.ts"), cfg).unwrap();
+        env.telar().arg("update").assert().success();
+        env.telar().arg("check").assert().success();
+        env.telar().args(["host", "--once"]).assert().success();
+        let plain_hash = admit(&with_rules("plain"))
+            .rules()
+            .hash()
+            .as_str()
+            .to_owned();
+        assert_eq!(
+            rules_adopted(&env.trail),
+            vec![json!({"rules": plain_hash})]
+        );
+
+        let mut child = env.spawn_host_loop();
+        let ready = wait_until(Duration::from_secs(5), "host loop running", || {
+            let out = env.telar().arg("status").output().unwrap();
+            out.status.success()
+                && serde_json::from_slice::<Value>(&out.stdout)
+                    .is_ok_and(|v| v["hostRunning"] == json!(true))
+        });
+        if let Err(err) = ready {
+            drop(child.kill());
+            drop(child.wait());
+            panic!("{err}");
+        }
+        let next_hash = admit(&with_rules("parent-edited"))
+            .rules()
+            .hash()
+            .as_str()
+            .to_owned();
+        fs::write(&shared, "export const tone = \"parent-edited\";\n").unwrap();
+        let reloaded = wait_until(Duration::from_secs(5), "parent import live reload", || {
+            rules_adopted(&env.trail)
+                .last()
+                .is_some_and(|r| r["rules"] == json!(next_hash))
+        });
+        drop(child.kill());
+        drop(child.wait());
+        reloaded.unwrap();
+        env.telar().arg("replay").assert().success();
+    }
+
+    #[test]
     fn incompatible_change_with_open_cases_is_refused_by_check_and_host_leaving_trail_unchanged() {
         let env = AdoptEnv::new("incompatible-open-cases");
         let v1_val = spec_json(1, "finish-v1");

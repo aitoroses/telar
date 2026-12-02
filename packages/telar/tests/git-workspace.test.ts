@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { fakeRead, type WorldPowers, type WorldProcessRequest } from "../src/spec.js";
+import { fakeFiles, fakeRead, type WorldPowers, type WorldProcessRequest } from "../src/spec.js";
 import {
   GIT_WORKSPACE_GRANT,
   GIT_WORKSPACE_LOCK_REF,
@@ -51,6 +51,7 @@ function box(dir: string): Box {
   };
   const powers: WorldPowers = {
     roots: {},
+    files: fakeFiles(),
     read: fakeRead(),
     network: () => {
       throw new Error("unexpected network call");

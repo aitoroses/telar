@@ -26,8 +26,8 @@ pub use self::computed::{
     CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel,
 };
 pub use self::grants::{
-    GitGrantDecl, GranteeGrants, NetworkGrantDecl, ProcessGrantDecl, ReadGrant,
-    parse_env_secret_ref,
+    FilesGrantDecl, FilesGrantMode, GitGrantDecl, GranteeGrants, NetworkGrantDecl,
+    ProcessGrantDecl, ReadGrant, parse_env_secret_ref,
 };
 pub use self::ids::RulesHash;
 pub use self::ids::{

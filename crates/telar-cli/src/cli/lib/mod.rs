@@ -6,6 +6,7 @@ mod configuration;
 mod context;
 mod draft;
 mod explore;
+mod files_bridge;
 mod home;
 mod host;
 mod host_openings;

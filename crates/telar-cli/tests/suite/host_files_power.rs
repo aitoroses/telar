@@ -1,0 +1,174 @@
+#[cfg(test)]
+mod tests {
+    use assert_cmd::Command;
+    use serde_json::{Value, json};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use telar_scratch::{Scratch, scratch};
+
+    struct World {
+        _root: Scratch,
+        dir: PathBuf,
+        xdg: [PathBuf; 3],
+    }
+
+    impl World {
+        fn new(tag: &str, inst: &str, config: &str) -> Self {
+            let root = scratch(tag).unwrap();
+            let dir = root.join("team");
+            let xdg = [root.join("c"), root.join("d"), root.join("s")];
+            fs::create_dir_all(&dir).unwrap();
+            let w = Self {
+                _root: root,
+                dir,
+                xdg,
+            };
+            fs::write(w.dir.join("installation.ts"), inst).unwrap();
+            w.telar()
+                .args(["init", "./installation.ts"])
+                .assert()
+                .code(0);
+            let cfg = format!(
+                "import {{ acme as i }} from \"./installation.ts\";\nexport default i.config({{{config}}} as never);\n"
+            );
+            fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
+            w
+        }
+
+        fn telar(&self) -> Command {
+            let mut c = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            c.current_dir(&self.dir)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("XDG_CONFIG_HOME", &self.xdg[0])
+                .env("XDG_DATA_HOME", &self.xdg[1])
+                .env("XDG_STATE_HOME", &self.xdg[2]);
+            c
+        }
+
+        fn host_refusal(&self) -> Value {
+            let out = self.telar().args(["host", "--once"]).assert().code(0);
+            let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+            let line = stderr
+                .lines()
+                .find_map(|l| l.strip_prefix("seat s-000001 (tried again on the next pass): "))
+                .unwrap_or_else(|| panic!("no seat failure in {stderr}"));
+            serde_json::from_str(line).unwrap()
+        }
+
+        fn last_holder(&self) -> Value {
+            let db =
+                rusqlite::Connection::open(self.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
+            let raw: String = db
+                .query_row(
+                    "SELECT payload FROM facts WHERE kind = 'seat-bound' ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_str::<Value>(&raw).unwrap()["holder"].clone()
+        }
+    }
+
+    fn installation(caps: &str, grants: &str, wake_body: &str) -> String {
+        format!(
+            r#"import {{ answer, contract, defineClass, defineInstallation, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema }} from "telar/spec";
+const w = role("worker", {{ view: "all" }});
+const ops = defineClass("ops", {{ authorized: [w] }});
+const work = protocol("work", {{ data: fields({{}}), states: ["open", "done"], start: "open", final: ["done"], steps: [step("go", {{ from: "open", to: "done", needs: [answer(w, contract("e", {{}}))] }})] }});
+const opts: StandardSchema<Record<string, never>> = {{ "~standard": {{ version: 1, vendor: "acme", validate: () => ({{ value: {{}} }}) }} }};
+const r = defineRunner({{ id: "acme/runner/files/1", options: opts,
+  wake(_input, powers) {{ {wake_body} }},
+  poll({{ ref }}) {{ return {{ ref, state: "idle" }}; }},
+  end() {{}},
+}});
+export const acme = defineInstallation({{ name: "acme", capabilities: [{caps}], runners: [r],
+  spec: ({{ name }}) => installation({{ name, roles: [w], classes: [ops], root: work, protocols: [work],
+    roster: {{ seating: {{}}, caps: {{}}, grants: {{ acme: {{ {grants} }} }} }} }}),
+}});
+export const {{ declare, call }} = acme;
+"#
+        )
+    }
+
+    const CONFIG: &str = r#"name: "acme", initialCases: [{ kind: "open", protocol: "work", data: {} }], seating: { runner: "acme/runner/files/1" }"#;
+
+    #[test]
+    fn host_files_power_reads_writes_and_removes_inside_granted_roots() {
+        let body = r#"
+            const cfg = powers.files.read("config", "note.txt") ?? "missing";
+            const before = powers.files.read("workspaces", "sub/file.txt") ?? "none";
+            powers.files.write("workspaces", "sub/file.txt", "v1");
+            const after = powers.files.read("workspaces", "sub/file.txt") ?? "none";
+            const rm1 = String(powers.files.remove("workspaces", "sub/file.txt"));
+            const rm2 = String(powers.files.remove("workspaces", "sub/file.txt"));
+            powers.files.write("workspaces", "kept/out.txt", `${cfg}|${before}|${after}|${rm1}|${rm2}`);
+            return { ref: "r-1", state: "working", holder: { summary: `${cfg}|${before}|${after}|${rm1}|${rm2}` } };
+        "#;
+        let inst = installation(
+            r#""files""#,
+            r#"roots: [{ root: "workspaces" }], files: [{ root: "config", mode: "read" }, { root: "workspaces" }]"#,
+            body,
+        );
+        let w = World::new("host-files-ok", &inst, CONFIG);
+        fs::write(w.dir.join("note.txt"), "from-cfg").unwrap();
+        w.telar().arg("check").assert().code(0);
+        w.telar().args(["host", "--once"]).assert().code(0);
+        assert_eq!(
+            w.last_holder()["summary"],
+            json!("from-cfg|none|v1|true|false")
+        );
+        let kept = w.xdg[2].join("telar/acme/roots/workspaces/kept/out.txt");
+        assert_eq!(
+            fs::read_to_string(kept).unwrap(),
+            "from-cfg|none|v1|true|false"
+        );
+    }
+
+    #[test]
+    fn host_files_power_refuses_config_write_ungranted_root_escape_and_symlink() {
+        let grants = r#"roots: [{ root: "workspaces" }], files: [{ root: "config", mode: "read" }, { root: "workspaces" }]"#;
+        for (tag, caps, body) in [
+            (
+                "host-files-no-cap",
+                "",
+                r#"powers.files.read("config", "telar.config.ts"); return { ref: "r", state: "idle" };"#,
+            ),
+            (
+                "host-files-cfg-wr",
+                r#""files""#,
+                r#"powers.files.write("config", "x.txt", "no"); return { ref: "r", state: "idle" };"#,
+            ),
+            (
+                "host-files-ungranted",
+                r#""files""#,
+                r#"powers.files.read("other", "x.txt"); return { ref: "r", state: "idle" };"#,
+            ),
+            (
+                "host-files-escape",
+                r#""files""#,
+                r#"powers.files.read("workspaces", "../escape.txt"); return { ref: "r", state: "idle" };"#,
+            ),
+        ] {
+            let inst = installation(caps, grants, body);
+            let w = World::new(tag, &inst, CONFIG);
+            let refusal = w.host_refusal();
+            assert_eq!(refusal["code"], json!("GRANT_REFUSED"), "{tag}: {refusal}");
+        }
+
+        let outside = scratch("host-files-sym-out").unwrap();
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+        let inst = installation(
+            r#""files""#,
+            grants,
+            r#"powers.files.read("workspaces", "sym.txt"); return { ref: "r", state: "idle" };"#,
+        );
+        let w = World::new("host-files-sym", &inst, CONFIG);
+        let ws = w.xdg[2].join("telar/acme/roots/workspaces");
+        fs::create_dir_all(&ws).unwrap();
+        symlink(outside.join("secret.txt"), ws.join("sym.txt")).unwrap();
+        let refusal = w.host_refusal();
+        assert_eq!(refusal["code"], json!("GRANT_REFUSED"), "{refusal}");
+    }
+}

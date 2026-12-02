@@ -88,8 +88,12 @@ impl FilesPower {
     }
 
     fn resolve_readable_file(&self, relative_path: &str) -> Result<PathBuf, FilesError> {
-        let canonical_root = canonical_root_dir(&self.root)?;
         let rel = parse_relative_path(relative_path)?;
+        let Some(canonical_root) = canonical_root_if_present(&self.root)? else {
+            return Err(FilesError::NotFound {
+                path: relative_path.to_owned(),
+            });
+        };
         let candidate = walk_existing_without_symlinks(&canonical_root, &rel)?;
         let canonical_target = fs::canonicalize(&candidate).map_err(|err| {
             if err.kind() == ErrorKind::NotFound {
@@ -111,8 +115,8 @@ impl FilesPower {
     }
 
     pub fn write_string(&self, relative_path: &str, content: &str) -> Result<(), FilesError> {
-        let canonical_root = canonical_root_dir(&self.root)?;
         let rel = parse_relative_path(relative_path)?;
+        let canonical_root = canonical_root_dir(&self.root)?;
         let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
         reject_if_symlink(&target)?;
         fs::write(&target, content).map_err(|err| FilesError::Io {
@@ -121,8 +125,8 @@ impl FilesPower {
     }
 
     pub fn try_lock(&self, relative_path: &str) -> Result<Option<HeldLock>, FilesError> {
-        let canonical_root = canonical_root_dir(&self.root)?;
         let rel = parse_relative_path(relative_path)?;
+        let canonical_root = canonical_root_dir(&self.root)?;
         let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
         reject_if_symlink(&target)?;
         let io = |err: io::Error| FilesError::Io {
@@ -180,8 +184,8 @@ impl FilesPower {
     }
 
     pub fn exists(&self, relative_path: &str) -> Result<bool, FilesError> {
-        let canonical_root = canonical_root_dir(&self.root)?;
         let rel = parse_relative_path(relative_path)?;
+        let canonical_root = canonical_root_dir(&self.root)?;
         let candidate = walk_existing_without_symlinks(&canonical_root, &rel)?;
         match fs::symlink_metadata(&candidate) {
             Ok(_) => Ok(true),
@@ -223,13 +227,35 @@ impl FilesPower {
         Ok(names)
     }
 
-    pub fn remove_file(&self, relative_path: &str) -> Result<(), FilesError> {
-        let canonical_root = canonical_root_dir(&self.root)?;
+    pub fn remove_file(&self, relative_path: &str) -> Result<bool, FilesError> {
         let rel = parse_relative_path(relative_path)?;
+        let Some(canonical_root) = canonical_root_if_present(&self.root)? else {
+            return Ok(false);
+        };
         let candidate = walk_existing_without_symlinks(&canonical_root, &rel)?;
+        let Some(parent) = candidate.parent() else {
+            return Err(FilesError::PathEscape {
+                path: relative_path.to_owned(),
+            });
+        };
+        let canonical_parent = match fs::canonicalize(parent) {
+            Ok(p) => p,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(FilesError::Io {
+                    message: err.to_string(),
+                });
+            }
+        };
+        if !canonical_parent.starts_with(&canonical_root) {
+            return Err(FilesError::PathEscape {
+                path: relative_path.to_owned(),
+            });
+        }
+        reject_if_symlink(&candidate)?;
         match fs::remove_file(&candidate) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
             Err(err) => Err(FilesError::Io {
                 message: err.to_string(),
             }),
@@ -249,8 +275,8 @@ impl FilesPower {
         let io_error = |err: io::Error| FilesError::Io {
             message: err.to_string(),
         };
-        let canonical_root = canonical_root_dir(&self.root)?;
         let rel = parse_relative_path(relative_path)?;
+        let canonical_root = canonical_root_dir(&self.root)?;
         let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
         let parent = target.parent().ok_or_else(|| FilesError::PathEscape {
             path: relative_path.to_owned(),
@@ -294,8 +320,8 @@ impl FilesPower {
     }
 
     pub fn open_sqlite(&self, relative_path: &str) -> Result<GrantedSqlite, FilesError> {
-        let canonical_root = canonical_root_dir(&self.root)?;
         let rel = parse_relative_path(relative_path)?;
+        let canonical_root = canonical_root_dir(&self.root)?;
         let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
         check_sqlite_and_sidecars(&target)?;
         GrantedSqlite::hardened(open_guarded_rw_connection(&target)?)
@@ -315,8 +341,8 @@ impl FilesPower {
     }
 
     fn validate_existing_sqlite_target(&self, relative_path: &str) -> Result<PathBuf, FilesError> {
-        let canonical_root = canonical_root_dir(&self.root)?;
         let rel = parse_relative_path(relative_path)?;
+        let canonical_root = canonical_root_dir(&self.root)?;
         let candidate = walk_existing_without_symlinks(&canonical_root, &rel)?;
         match fs::symlink_metadata(&candidate) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -498,6 +524,16 @@ fn canonical_root_dir(root: &Path) -> Result<PathBuf, FilesError> {
         });
     }
     Ok(canonical)
+}
+
+fn canonical_root_if_present(root: &Path) -> Result<Option<PathBuf>, FilesError> {
+    match fs::metadata(root) {
+        Ok(_) => canonical_root_dir(root).map(Some),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(FilesError::InvalidRoot {
+            message: err.to_string(),
+        }),
+    }
 }
 
 fn parse_relative_path(relative_path: &str) -> Result<PathBuf, FilesError> {

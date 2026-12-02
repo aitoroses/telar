@@ -46,8 +46,20 @@ export interface WorldNetworkResponse {
   readonly endedAt: string;
 }
 
+export interface WorldFilesPower {
+  readonly read: (root: string, path: string) => string | undefined;
+  readonly write: (root: string, path: string, content: string) => void;
+  readonly remove: (root: string, path: string) => boolean;
+}
+
+export interface FakeFilesInput {
+  readonly roots?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  readonly readOnly?: readonly string[];
+}
+
 export interface WorldPowers {
   readonly process: (req: WorldProcessRequest) => WorldProcessResult;
+  readonly files: WorldFilesPower;
   readonly network: (req: WorldNetworkRequest) => WorldNetworkResponse;
   readonly read: Read;
   /** Absolute path of `config` and of each root granted under `roster.grants[<namespace>].roots`. */
@@ -188,8 +200,97 @@ function hostRoots(): Readonly<Record<string, string>> {
   return Object.freeze(roots);
 }
 
+const FILES_UNGRANTED =
+  'files power is not granted; declare capabilities: ["files"] and grant the root in roster.grants';
+
+const HOST_FILES: WorldFilesPower = Object.freeze({
+  read(root: string, path: string): string | undefined {
+    const parsed = callBridge("__telar_files", FILES_UNGRANTED, { op: "read", root, path });
+    const content = parsed["content"];
+    if (content === null) return undefined;
+    if (typeof content === "string") return content;
+    throw new PowerError("POWER_ERROR", "host files bridge returned a non-string content");
+  },
+  write(root: string, path: string, content: string): void {
+    callBridge("__telar_files", FILES_UNGRANTED, { op: "write", root, path, content });
+  },
+  remove(root: string, path: string): boolean {
+    const parsed = callBridge("__telar_files", FILES_UNGRANTED, { op: "remove", root, path });
+    const removed = parsed["removed"];
+    if (typeof removed === "boolean") return removed;
+    throw new PowerError("POWER_ERROR", "host files bridge returned a non-boolean removed");
+  },
+});
+
+function hasControlChar(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function normalizeFakeRelPath(path: string): string {
+  if (path.length === 0 || path.startsWith("/") || hasControlChar(path)) {
+    throw new PowerError("GRANT_REFUSED", `path escapes granted root: ${path}`);
+  }
+  const parts: string[] = [];
+  for (const seg of path.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      throw new PowerError("GRANT_REFUSED", `path escapes granted root: ${path}`);
+    }
+    parts.push(seg);
+  }
+  if (parts.length === 0) {
+    throw new PowerError("GRANT_REFUSED", `path escapes granted root: ${path}`);
+  }
+  return parts.join("/");
+}
+
+export function fakeFiles(input: FakeFilesInput = {}): WorldFilesPower {
+  const restricted = input.roots !== undefined;
+  const store = new Map<string, Map<string, string>>();
+  if (input.roots !== undefined) {
+    for (const [root, files] of Object.entries(input.roots)) {
+      const entries = new Map<string, string>();
+      for (const [rel, content] of Object.entries(files)) {
+        entries.set(normalizeFakeRelPath(rel), content);
+      }
+      store.set(root, entries);
+    }
+  }
+  const readOnly = new Set<string>(["config", ...(input.readOnly ?? [])]);
+  const rootMap = (root: string, write: boolean): Map<string, string> => {
+    let entries = store.get(root);
+    if (entries === undefined) {
+      if (restricted) {
+        throw new PowerError("GRANT_REFUSED", `root ${JSON.stringify(root)} is not granted`);
+      }
+      entries = new Map<string, string>();
+      store.set(root, entries);
+    }
+    if (write && readOnly.has(root)) {
+      throw new PowerError("GRANT_REFUSED", `root ${JSON.stringify(root)} is read-only`);
+    }
+    return entries;
+  };
+  return Object.freeze({
+    read(root: string, path: string): string | undefined {
+      return rootMap(root, false).get(normalizeFakeRelPath(path));
+    },
+    write(root: string, path: string, content: string): void {
+      rootMap(root, true).set(normalizeFakeRelPath(path), content);
+    },
+    remove(root: string, path: string): boolean {
+      return rootMap(root, true).delete(normalizeFakeRelPath(path));
+    },
+  });
+}
+
 export function hostWorldPowers(): WorldPowers {
   return Object.freeze({
+    files: HOST_FILES,
     read: HOST_READ,
     get roots(): Readonly<Record<string, string>> {
       return hostRoots();

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { checkObserver } from "../src/contract.js";
 import {
   ObserverError,
+  fakeFiles,
   fakeRead,
   type WorldNetworkRequest,
   type WorldPowers,
@@ -17,6 +18,7 @@ interface Stub {
 function netWorld(stubs: readonly Stub[], seen: WorldNetworkRequest[] = []): WorldPowers {
   return {
     roots: {},
+    files: fakeFiles(),
     read: fakeRead(),
     process: () => {
       throw new Error("unexpected process call");

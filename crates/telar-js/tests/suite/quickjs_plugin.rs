@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -7,8 +8,8 @@ mod tests {
     use std::time::{Duration, Instant};
     use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
     use telar_js::{
-        DEFAULT_MEMORY_BYTES, JsError, JsPlugin, Limits, ModuleSource, VerifiedModule,
-        eval_config_module,
+        DEFAULT_MEMORY_BYTES, JsError, JsFilesBridge, JsHostPowers, JsPlugin, Limits, ModuleSource,
+        VerifiedModule, eval_config_module,
     };
 
     const SIMPLE_MODULE: &str = r#"export const declare = { type: "declare", v: 1, name: "simple", capabilities: [], opens: [], fills: ["input:p.go"], wraps: [] };
@@ -625,5 +626,64 @@ export function call(frame) {
                 .unwrap();
         }
         (count, total_bytes, early_peak, late_peak)
+    }
+
+    struct EchoFilesBridge;
+
+    impl JsFilesBridge for EchoFilesBridge {
+        fn run_files(&self, request_json: &str) -> String {
+            format!(r#"{{"ok":true,"content":{request_json:?}}}"#)
+        }
+    }
+
+    #[test]
+    fn files_bridge_installs_only_when_capability_is_allowed_and_declared() {
+        let with_cap = verified(
+            r#"export const declare = { type: "declare", v: 1, name: "f", capabilities: ["files"], opens: [], fills: [], wraps: [] };
+export function call(frame) {
+  return { type: "answer", id: frame.id, value: JSON.parse(__telar_files(JSON.stringify(frame.args))) };
+}"#,
+        );
+        let host = JsHostPowers {
+            allowed_capabilities: BTreeSet::from([String::from("files")]),
+            process_bridge: None,
+            files_bridge: Some(Arc::new(EchoFilesBridge)),
+            network_bridge: None,
+            read_bridge: None,
+        };
+        let mut plugin =
+            JsPlugin::load_with_host(&with_cap, &[], host, Limits::standard(), || false).unwrap();
+        assert!(plugin.declare_line().unwrap().contains(r#""files""#));
+        let reply = plugin
+            .call_line(
+                r#"{"type":"call","id":"1","point":"p","args":{"op":"read","root":"w","path":"a"}}"#,
+                || false,
+            )
+            .unwrap();
+        assert!(reply.contains(r#""ok":true"#), "{reply}");
+
+        let without_cap = verified(
+            r#"export const declare = { type: "declare", v: 1, name: "f", capabilities: [], opens: [], fills: [], wraps: [] };
+export function call(frame) {
+  return { type: "answer", id: frame.id, value: { hasFiles: typeof globalThis.__telar_files } };
+}"#,
+        );
+        let host2 = JsHostPowers {
+            allowed_capabilities: BTreeSet::from([String::from("files")]),
+            process_bridge: None,
+            files_bridge: Some(Arc::new(EchoFilesBridge)),
+            network_bridge: None,
+            read_bridge: None,
+        };
+        let mut plugin2 =
+            JsPlugin::load_with_host(&without_cap, &[], host2, Limits::standard(), || false)
+                .unwrap();
+        plugin2.declare_line().unwrap();
+        let reply2 = plugin2
+            .call_line(r#"{"type":"call","id":"2","point":"p","args":{}}"#, || {
+                false
+            })
+            .unwrap();
+        assert!(reply2.contains(r#""hasFiles":"undefined""#), "{reply2}");
     }
 }

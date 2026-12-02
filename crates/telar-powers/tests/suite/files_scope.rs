@@ -48,6 +48,56 @@ mod tests {
     }
 
     #[test]
+    fn remove_file_jailed_to_root_and_rejects_symlinks_and_escapes() {
+        let dir = scratch("files-remove").unwrap();
+        let outside = scratch("files-remove-outside").unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/a.txt"), "hi").unwrap();
+        fs::write(outside.join("secret.txt"), "keep").unwrap();
+        symlink(outside.join("secret.txt"), dir.join("link.txt")).unwrap();
+        symlink(outside.join("missing.txt"), dir.join("dangling.txt")).unwrap();
+        symlink(&outside, dir.join("dirlink")).unwrap();
+
+        let power = files_power_for(&dir);
+        assert!(power.remove_file("sub/a.txt").unwrap());
+        assert!(!power.remove_file("sub/a.txt").unwrap());
+        assert!(!power.remove_file("no-such-dir/a.txt").unwrap());
+        for bad in [
+            "../secret.txt",
+            outside.join("secret.txt").to_str().unwrap(),
+        ] {
+            assert!(matches!(
+                power.remove_file(bad).unwrap_err(),
+                FilesError::PathEscape { .. }
+            ));
+        }
+        for sym in ["link.txt", "dangling.txt", "dirlink/secret.txt"] {
+            assert!(matches!(
+                power.remove_file(sym).unwrap_err(),
+                FilesError::SymlinkRejected { .. }
+            ));
+        }
+        assert!(outside.join("secret.txt").exists());
+        assert!(fs::symlink_metadata(dir.join("link.txt")).is_ok());
+
+        let uncreated = dir.join("fresh-root");
+        let fresh = files_power_for(&uncreated);
+        assert!(matches!(
+            fresh.read_to_string("x.txt").unwrap_err(),
+            FilesError::NotFound { .. }
+        ));
+        assert!(matches!(
+            fresh.read_to_string("../x.txt").unwrap_err(),
+            FilesError::PathEscape { .. }
+        ));
+        assert!(!fresh.remove_file("x.txt").unwrap());
+        assert!(matches!(
+            fresh.remove_file("../x.txt").unwrap_err(),
+            FilesError::PathEscape { .. }
+        ));
+    }
+
+    #[test]
     fn open_sqlite_creates_wal_inside_root_blocks_symlinks_and_blocks_attach() {
         let dir = scratch("sqlite-scope").unwrap();
         let outside = scratch("sqlite-outside").unwrap();

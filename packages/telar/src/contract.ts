@@ -249,10 +249,18 @@ const WORK_KEYS: ReadonlySet<string> = new Set(["id", "startedAt", "endedAt", "e
 const refuseRead = (): never => {
   throw new PowerError("GRANT_REFUSED", "read is not granted");
 };
+const refuseFiles = (): never => {
+  throw new PowerError("GRANT_REFUSED", "files is not granted");
+};
 const UNGRANTED_POWERS: WorldPowers = {
   roots: {},
   process: (req) => {
     throw new PowerError("GRANT_REFUSED", `process ${req.executable} is not granted`);
+  },
+  files: {
+    read: refuseFiles,
+    write: refuseFiles,
+    remove: refuseFiles,
   },
   network: (req) => {
     throw new PowerError("GRANT_REFUSED", `network ${req.url} is not granted`);
@@ -600,11 +608,20 @@ function outcomeText(outcome: ActionOutcome): string {
 
 function ungrantedPowers(): { readonly powers: WorldPowers; readonly touched: () => boolean } {
   let touched = false;
+  const refuseFilesCall = (): never => {
+    touched = true;
+    throw new PowerError("GRANT_REFUSED", "the contract grants no files power");
+  };
   const powers: WorldPowers = Object.freeze({
     roots: {},
     process: (): never => {
       touched = true;
       throw new PowerError("GRANT_REFUSED", "the contract grants no process power");
+    },
+    files: {
+      read: refuseFilesCall,
+      write: refuseFilesCall,
+      remove: refuseFilesCall,
     },
     network: (): never => {
       touched = true;

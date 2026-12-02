@@ -14,7 +14,7 @@ use super::host_runner::{
     ActiveSeatInfo, RoutePolicy, build_seat_work, end_and_settle_seats, observe_check_command,
     run_seat_nudge_pass, verify_displaced_cleanup_routes,
 };
-use super::installation::{CONFIG, LOCK, verify_locked_imports};
+use super::installation::{CONFIG, LOCK, read_module_in, verify_locked_imports};
 use super::observers::observe_in_installation;
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::InstallationWorld;
@@ -53,11 +53,12 @@ pub(super) enum HostMode {
 
 const HOST_USAGE: &str = "usage: telar host [--once]";
 
-type ConfigFingerprint = (Option<String>, Option<String>);
+type ConfigFingerprint = BTreeMap<String, Option<String>>;
 
 struct LoadedHost {
     config: HostConfig,
     plugins: PluginSet,
+    watched_locals: Vec<String>,
     fingerprint: ConfigFingerprint,
 }
 
@@ -69,28 +70,47 @@ pub(super) fn parse_host_args(rest: &[String]) -> Result<HostMode, String> {
     }
 }
 
-fn read_config_fingerprint(dir: &Path) -> ConfigFingerprint {
-    let Ok(files) = files_for_dir(dir) else {
-        return (None, None);
-    };
-    let hash = |rel: &str| {
+fn read_config_fingerprint(dir: &Path, watched_locals: &[String]) -> ConfigFingerprint {
+    let mut fingerprint = BTreeMap::new();
+    let files = files_for_dir(dir).ok();
+    let hash_in_dir = |rel: &str| {
         files
-            .read_bytes(rel)
-            .ok()
+            .as_ref()
+            .and_then(|f| f.read_bytes(rel).ok())
             .map(|bytes| sha256_bytes_hex(&bytes))
     };
-    (hash(CONFIG), hash(LOCK))
+    fingerprint.insert(CONFIG.to_owned(), hash_in_dir(CONFIG));
+    fingerprint.insert(LOCK.to_owned(), hash_in_dir(LOCK));
+    for source in watched_locals {
+        let hash = read_module_in(dir, source)
+            .ok()
+            .map(|bytes| sha256_bytes_hex(&bytes));
+        fingerprint.insert(source.clone(), hash);
+    }
+    fingerprint
 }
 
 fn load_host_state(dir: &Path) -> Result<LoadedHost, String> {
-    let fingerprint = read_config_fingerprint(dir);
+    let lock_hash = files_for_dir(dir)
+        .ok()
+        .and_then(|files| files.read_bytes(LOCK).ok())
+        .map(|bytes| sha256_bytes_hex(&bytes));
     let admitted = admit_config_for_host(dir).map_err(|refusal| render_refusal(&refusal))?;
     verify_locked_imports(dir, &admitted.loaded_imports)
         .map_err(|refusal| render_refusal(&refusal))?;
+    let watched_locals: Vec<String> = admitted.local_imports.keys().cloned().collect();
+    let mut fingerprint = BTreeMap::from([
+        (CONFIG.to_owned(), Some(admitted.config_hash)),
+        (LOCK.to_owned(), lock_hash),
+    ]);
+    for (source, hash) in admitted.local_imports {
+        fingerprint.insert(source, Some(hash));
+    }
     let config = parse_host_config_from_value(&admitted.config, admitted.spec, dir.to_path_buf())?;
     Ok(LoadedHost {
         config,
         plugins: admitted.plugins,
+        watched_locals,
         fingerprint,
     })
 }
@@ -147,7 +167,7 @@ fn reload_if_changed(
     home: &InstallationHome,
     loaded: &mut LoadedHost,
 ) -> Result<(), String> {
-    if read_config_fingerprint(dir) == loaded.fingerprint {
+    if read_config_fingerprint(dir, &loaded.watched_locals) == loaded.fingerprint {
         return Ok(());
     }
     let next = load_host_state(dir)?;
