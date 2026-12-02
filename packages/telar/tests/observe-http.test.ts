@@ -121,6 +121,79 @@ function makeCheckRunsPage(page: number, totalCount?: number): Stub {
   };
 }
 
+function dispatchCheckRunsWithAfter(
+  checkRuns: readonly Record<string, unknown>[],
+  afterParam?: string,
+  afterArg?: unknown,
+) {
+  return githubChecksObserver.dispatch(
+    {
+      check: "ci.green",
+      args: {
+        repo: "api",
+        head: "abc1234",
+        ...(afterArg !== undefined ? { after: afterArg } : {}),
+      },
+      params: {
+        repo: "api",
+        head: "abc1234",
+        ...(afterParam !== undefined ? { after: afterParam } : {}),
+        byRepo: { api: { owner: "acme", name: "api", required: ["build", "test"] } },
+      },
+    },
+    netWorld([
+      {
+        path: "/repos/acme/api/commits/abc1234/check-runs",
+        status: 200,
+        body: { check_runs: checkRuns },
+      },
+      {
+        path: "/repos/acme/api/commits/abc1234/status",
+        status: 200,
+        body: { statuses: [] },
+      },
+    ]),
+  );
+}
+
+function observeStatusesWithAfter(
+  statuses: readonly Record<string, unknown>[],
+  afterValue?: unknown,
+) {
+  return githubChecksObserver.observe(
+    {
+      check: "ci.green",
+      args: { head: "abc1234", ...(afterValue !== undefined ? { after: afterValue } : {}) },
+      params: { owner: "acme", name: "api", required: ["lint"] },
+    },
+    netWorld([
+      {
+        path: "/repos/acme/api/commits/abc1234/check-runs",
+        status: 200,
+        body: { check_runs: [] },
+      },
+      {
+        path: "/repos/acme/api/commits/abc1234/status",
+        status: 200,
+        body: { statuses },
+      },
+    ]),
+  );
+}
+
+function expectObserverErrorCode(fn: () => unknown, code: string): void {
+  let caught: unknown;
+  try {
+    fn();
+  } catch (err) {
+    caught = err;
+  }
+  if (!(caught instanceof ObserverError)) {
+    expect.unreachable(`expected ObserverError(${code}), got ${String(caught)}`);
+  }
+  expect(caught.code).toBe(code);
+}
+
 const fixtures = loadFixtures();
 
 describe("std HTTP observers (github-checks and http-status)", () => {
@@ -185,6 +258,22 @@ describe("std HTTP observers (github-checks and http-status)", () => {
           {
             params: { owner: "acme", name: "api", required: ["build"], apiScheme: "ftp" },
             path: ["apiScheme"],
+          },
+          {
+            params: {
+              owner: "acme",
+              name: "api",
+              required: ["build"],
+              after: "2026-11-30T10:15:00",
+            },
+            path: ["after"],
+          },
+          {
+            params: {
+              byRepo: { api: { owner: "acme", name: "api", required: ["build"] } },
+              after: "not-a-timestamp",
+            },
+            path: ["after"],
           },
         ],
         cases: [
@@ -584,5 +673,235 @@ describe("std HTTP observers (github-checks and http-status)", () => {
         netWorld([...pagesWithoutTotal, statusStub]),
       ),
     ).toThrowError(ObserverError);
+  });
+
+  it("downgrades stale failed checks at or before after without downgrading green siblings", () => {
+    const after = "2026-11-30T10:15:00Z";
+    const greenBuild = {
+      id: 100,
+      name: "build",
+      status: "completed",
+      conclusion: "success",
+      started_at: "2026-11-30T10:00:00Z",
+      completed_at: "2026-11-30T10:05:00Z",
+    };
+    const staleFailedTest = {
+      id: 101,
+      name: "test",
+      status: "completed",
+      conclusion: "failure",
+      started_at: "2026-11-30T10:00:00Z",
+      completed_at: "2026-11-30T10:15:00Z",
+    };
+
+    // Stale failed check-run (completed_at <= after) + already-green sibling -> pending
+    expect(dispatchCheckRunsWithAfter([greenBuild, staleFailedTest], after)).toEqual({ ok: null });
+    // Explicit ±HH:MM timezone offset works identically and preserves byRepo top-level after
+    expect(
+      dispatchCheckRunsWithAfter([greenBuild, staleFailedTest], "2026-11-30T12:15:00+02:00"),
+    ).toEqual({
+      ok: null,
+    });
+    // Empty string means no floor -> returns failure
+    expect(dispatchCheckRunsWithAfter([greenBuild, staleFailedTest], "").ok).toBe(false);
+    // Fallback to started_at when completed_at is absent
+    expect(
+      dispatchCheckRunsWithAfter(
+        [
+          greenBuild,
+          {
+            id: 102,
+            name: "test",
+            status: "completed",
+            conclusion: "failure",
+            started_at: "2026-11-30T10:10:00Z",
+          },
+        ],
+        undefined,
+        after,
+      ),
+    ).toEqual({ ok: null });
+    // Missing timestamp on failed check-run is never downgraded
+    expect(
+      dispatchCheckRunsWithAfter(
+        [greenBuild, { id: 103, name: "test", status: "completed", conclusion: "failure" }],
+        after,
+      ).ok,
+    ).toBe(false);
+
+    // Newer pending rerun (started_at > after) -> pending
+    expect(
+      dispatchCheckRunsWithAfter(
+        [
+          greenBuild,
+          staleFailedTest,
+          {
+            id: 200,
+            name: "test",
+            status: "in_progress",
+            conclusion: null,
+            started_at: "2026-11-30T10:16:00Z",
+          },
+        ],
+        after,
+      ),
+    ).toEqual({ ok: null });
+
+    // Newer green rerun + older green sibling (never downgraded) -> green
+    expect(
+      dispatchCheckRunsWithAfter(
+        [
+          greenBuild,
+          staleFailedTest,
+          {
+            id: 201,
+            name: "test",
+            status: "completed",
+            conclusion: "success",
+            started_at: "2026-11-30T10:16:00Z",
+            completed_at: "2026-11-30T10:18:00Z",
+          },
+        ],
+        after,
+      ),
+    ).toEqual({
+      ok: true,
+      evidence: {
+        refs: [
+          { kind: "check-run", id: "100" },
+          { kind: "check-run", id: "201" },
+        ],
+        durationMs: 1080000,
+      },
+    });
+
+    // Newer failed rerun (completed_at > after) -> failed
+    expect(
+      dispatchCheckRunsWithAfter(
+        [
+          greenBuild,
+          staleFailedTest,
+          {
+            id: 202,
+            name: "test",
+            status: "completed",
+            conclusion: "failure",
+            started_at: "2026-11-30T10:16:00Z",
+            completed_at: "2026-11-30T10:17:00Z",
+          },
+        ],
+        after,
+      ),
+    ).toEqual({
+      ok: false,
+      evidence: {
+        refs: [
+          { kind: "check-run", id: "100" },
+          { kind: "check-run", id: "202" },
+        ],
+        durationMs: 1020000,
+      },
+    });
+  });
+
+  it("applies after floor to commit statuses and refuses invalid non-empty after", () => {
+    const after = "2026-11-30T10:15:00Z";
+
+    // Stale failed commit status (updated_at <= after) -> pending
+    expect(
+      observeStatusesWithAfter(
+        [{ id: 10, context: "lint", state: "failure", updated_at: "2026-11-30T10:15:00Z" }],
+        after,
+      ),
+    ).toEqual({ ok: null });
+
+    // Stale failed status using created_at fallback -> pending
+    expect(
+      observeStatusesWithAfter(
+        [{ id: 11, context: "lint", state: "error", created_at: "2026-11-30T10:10:00Z" }],
+        after,
+      ),
+    ).toEqual({ ok: null });
+
+    // Older green commit status is never downgraded
+    expect(
+      observeStatusesWithAfter(
+        [{ id: 12, context: "lint", state: "success", updated_at: "2026-11-30T10:00:00Z" }],
+        after,
+      ),
+    ).toEqual({
+      ok: true,
+      evidence: { refs: [{ kind: "check-run", id: "12" }] },
+    });
+
+    // Newer failed commit status (updated_at > after) -> failed
+    expect(
+      observeStatusesWithAfter(
+        [{ id: 13, context: "lint", state: "failure", updated_at: "2026-11-30T10:15:01Z" }],
+        after,
+      ),
+    ).toEqual({
+      ok: false,
+      evidence: { refs: [{ kind: "check-run", id: "13" }] },
+    });
+
+    for (const badAfter of ["2026-11-30T10:15:00", "not-a-date", "2026-02-30T10:15:00Z", 123]) {
+      expectObserverErrorCode(
+        () => observeStatusesWithAfter([], badAfter),
+        "INVALID_OBSERVER_PARAMS",
+      );
+    }
+  });
+
+  it("throws GITHUB_API_ERROR on contradictory empty pagination or non-array check_runs", () => {
+    const statusStub: Stub = {
+      path: "/repos/acme/api/commits/abc1234/status",
+      status: 200,
+      body: { statuses: [] },
+    };
+
+    const expectGithubApiError = (stubs: readonly Stub[]) => {
+      expectObserverErrorCode(
+        () =>
+          githubChecksObserver.observe(
+            {
+              check: "ci.green",
+              args: { head: "abc1234" },
+              params: { owner: "acme", name: "api", required: ["build"] },
+            },
+            netWorld([...stubs, statusStub]),
+          ),
+        "GITHUB_API_ERROR",
+      );
+    };
+
+    // Contradictory empty page 2 while total_count is 101 and only 100 runs fetched
+    expectGithubApiError([
+      makeCheckRunsPage(1, 101),
+      {
+        path: "/repos/acme/api/commits/abc1234/check-runs?per_page=100&page=2",
+        status: 200,
+        body: { total_count: 101, check_runs: [] },
+      },
+    ]);
+
+    // Non-array check_runs on page 1
+    expectGithubApiError([
+      {
+        path: "/repos/acme/api/commits/abc1234/check-runs?per_page=100&page=1",
+        status: 200,
+        body: { total_count: 1, check_runs: null },
+      },
+    ]);
+
+    // Non-array check_runs on page 2 (must not certify green from page 1 prefix)
+    expectGithubApiError([
+      makeCheckRunsPage(1, 101),
+      {
+        path: "/repos/acme/api/commits/abc1234/check-runs?per_page=100&page=2",
+        status: 200,
+        body: { total_count: 101, check_runs: "malformed" },
+      },
+    ]);
   });
 });
