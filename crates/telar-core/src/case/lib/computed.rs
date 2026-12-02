@@ -1,7 +1,7 @@
 use super::engine_errors::EngineError;
 use super::steps::{step_blocked, step_needs_hold};
 use super::table_apply::{join_display, resolve_args};
-use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, ReplayError};
+use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, ReplayError, Seams};
 use crate::protocol::{
     ArgValue, CaseId, CasesSpec, CheckId, CheckKind, DataMap, EvaluatorId, NeedSpec,
     NonEmptyString, ProtocolSpec, SchemaName, StateName, StepName, StepSpec, ValidatorRegistry,
@@ -227,6 +227,41 @@ pub(super) fn possible_computed(
     step: &StepSpec,
 ) -> ComputedHolds {
     assume_pass(&resolve_computed(spec, rec, step))
+}
+
+pub(super) fn eval_std_computed(
+    (validators, evaluators): Seams<'_>,
+    spec: &CasesSpec,
+    rec: &CaseRecord,
+    needs: &[NeedSpec],
+) -> ComputedHolds {
+    let mut raw = Vec::new();
+    collect_computed(needs, &mut raw);
+    let mut seen = BTreeSet::new();
+    let mut holds = ComputedHolds::new();
+    for (check, args) in raw {
+        let Some(decl) = spec.checks().get(check) else {
+            continue;
+        };
+        let CheckKind::Computed(evaluator @ EvaluatorId::Std(_)) = &decl.kind else {
+            continue;
+        };
+        let Some(resolved) = resolve_args(args, &rec.snapshot.data) else {
+            continue;
+        };
+        let key = (check.clone(), ExactCheckArgs(resolved.clone()));
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        if !validate_data_map(&decl.input_schema, &resolved, spec.schemas(), validators).is_empty()
+        {
+            continue;
+        }
+        if let Ok(evaluation) = evaluators.evaluate(evaluator, &resolved) {
+            holds.insert(key, evaluation.holds());
+        }
+    }
+    holds
 }
 
 pub(super) fn evaluate_step_computed(

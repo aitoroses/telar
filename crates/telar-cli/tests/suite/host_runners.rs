@@ -723,7 +723,8 @@ mod tests {
         );
         w.seat_failure("s-000001");
         let log = w.log_text();
-        assert!(!log.contains("POLL ref=thread-1") && !log.contains("WAKE_RESUME ref=thread-1"));
+        assert_eq!(log.matches("POLL ref=thread-1").count(), 1, "{log}");
+        assert!(!log.contains("WAKE_RESUME ref=thread-1"), "{log}");
         assert!(log.contains(r#"binding={"kind":"field","field":"title","value":"Alpha"}"#));
         assert!(log.contains(r#"binding={"kind":"field","field":"title","value":"Beta"}"#));
         assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
@@ -1044,6 +1045,164 @@ mod tests {
             .filter(|l| *l == "END ref=thread-1 seat=s-000001")
             .count();
         assert_eq!(end_count, 1, "{}", w.log_text());
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    const ANYOF_INST: &str = concat!(
+        "import { answer, anyOf, check, contract, defineClass, defineInstallation, defineRunner, fields, installation, literal, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { compareString } from \"telar/std\";\n",
+        "const lead = role(\"lead\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [lead] });\n",
+        "const closeAns = contract(\"close-ans\", { _tag: t.literal(\"Close\") });\n",
+        "const healthArgs = contract(\"health-args\", { repo: t.string({ nonEmpty: true }) });\n",
+        "const health = check(\"health.no-regression\", { input: healthArgs });\n",
+        "const data = fields({ repo: t.string({ nonEmpty: true }) });\n",
+        "const outcome = protocol(\"outcome\", { data, states: [\"closing\", \"closed\"], start: \"closing\", final: [\"closed\"], steps: [\n",
+        "  step(\"close\", { from: \"closing\", to: \"closed\", needs: [\n",
+        "    answer(lead, closeAns),\n",
+        "    anyOf(health({ repo: data.repo }), compareString({ left: data.repo, op: literal(\"eq\"), right: literal(\"telar\") }))\n",
+        "  ] })\n",
+        "] });\n",
+        "const schema: StandardSchema<Record<string, unknown>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: (raw ?? {}) as Record<string, unknown> }) } };\n",
+        "const fake = defineRunner({ id: \"acme/runner/fake/1\", options: schema,\n",
+        "  wake({ seat, prompt, ref }, p) {\n",
+        "    const args = ref ? [\"wake-resume\", ref, JSON.stringify(seat.binding)] : [\"wake-new\", seat.seat, JSON.stringify(seat.binding)];\n",
+        "    const j = JSON.parse(p.process({ executable: \"fake-agent\", args, stdin: prompt, env: { TELAR_SEAT: `${seat.installation}/${seat.seat}` } }).stdout);\n",
+        "    return { ref: j.ref, state: j.state, holder: { runner: \"fake\", thread: j.ref } };\n  },\n",
+        "  poll({ ref }, p) { return JSON.parse(p.process({ executable: \"fake-agent\", args: [\"poll\", ref] }).stdout); },\n",
+        "  end({ seat, ref }, p) { if (p.process({ executable: \"fake-agent\", args: [\"end\", ref, seat.seat] }).exitCode !== 0) throw new Error(`end ${ref} failed`); },\n});\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake],\n",
+        "  spec: ({ name }: { readonly name: string }) => installation({\n",
+        "    name, roles: [lead], classes: [ops], root: outcome, protocols: [outcome], checks: [health, compareString],\n",
+        "    roster: { seating: {}, caps: {}, grants: { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] } } as never },\n",
+        "  }) });\nexport const { declare, call } = acme;\n",
+    );
+
+    #[test]
+    fn anyof_closing_wakes_lead_and_closes_without_observer() {
+        let w = World::new("host-anyof-closing-wakes-lead");
+        write_agent(&w);
+        fs::write(w.dir.join("installation.ts"), ANYOF_INST).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cfg = "import { acme as installation } from \"./installation.ts\";\nexport default installation.config({ name: \"acme\", initialCases: [{ kind: \"open\", protocol: \"outcome\", data: { repo: \"telar\" } }], seating: { runner: \"acme/runner/fake/1\", roles: { lead: { manual: false } } } } as never);\n";
+        fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
+        fs::write(&w.mode, "working").unwrap();
+
+        w.host_once();
+        assert!(
+            w.log_text().contains("WAKE_NEW seat=s-000001"),
+            "{}",
+            w.log_text()
+        );
+
+        let status: Value =
+            serde_json::from_slice(&w.telar().arg("status").assert().code(0).get_output().stdout)
+                .unwrap();
+        assert_eq!(status["awaitedChecks"], json!([]), "{status}");
+
+        let show: Value = serde_json::from_slice(
+            &w.telar()
+                .env("TELAR_SEAT", "acme/s-000001")
+                .arg("show")
+                .assert()
+                .code(0)
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(show["debts"][0]["waiting"], json!(true), "{show}");
+        assert_eq!(show["brief"]["owes"][0]["missing"], json!([]), "{show}");
+
+        let ans = w.dir.join("close.json");
+        fs::write(&ans, r#"{"_tag":"Close"}"#).unwrap();
+        w.telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["answer", "c-000001", ans.to_str().unwrap()])
+            .assert()
+            .code(0);
+        assert!(
+            w.payloads("case-closed")
+                .iter()
+                .any(|p| p["case_id"] == json!("c-000001"))
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn write_post_end_work_agent(w: &World) {
+        let agent = format!(
+            concat!(
+                "#!/bin/sh\nset -eu\nLOG='{}'\nMODE='{}'\nFAIL='{}'\n",
+                "if grep -qx \"$1:$2\" \"$FAIL\" 2>/dev/null; then exit 1; fi\ncase \"$1\" in\n",
+                "  wake-new) cat >/dev/null; printf 'WAKE_NEW seat=%s\\n' \"$2\" >> \"$LOG\"; printf '{{\"ref\":\"thread-%s\",\"state\":\"working\"}}\\n' \"${{2#s-00000}}\" ;;\n",
+                "  poll) m=\"$(cat \"$MODE\")\"; printf 'POLL ref=%s mode=%s\\n' \"$2\" \"$m\" >> \"$LOG\"\n",
+                "    case \"$m\" in\n",
+                "      working) printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
+                "      post-end) printf '{{\"ref\":\"%s\",\"state\":\"idle\",\"work\":[{{\"id\":\"w-close\",\"startedAt\":\"2026-11-30T10:00:00.000Z\",\"endedAt\":\"2026-11-30T10:00:05.000Z\",\"evidence\":{{\"readings\":{{\"usd\":1.25}}}}}}]}}\\n' \"$2\" ;;\n",
+                "    esac ;;\n",
+                "  end) printf 'END ref=%s seat=%s\\n' \"$2\" \"$3\" >> \"$LOG\"; printf 'post-end' > \"$MODE\" ;;\n",
+                "esac\n"
+            ),
+            w.log.display(),
+            w.mode.display(),
+            w.fail.display()
+        );
+        write_exec(&w.bin.join("fake-agent"), &agent);
+    }
+
+    #[test]
+    fn ending_working_seat_records_post_end_poll_work_before_closing() {
+        let w = World::new("host-runner-post-end-poll-work");
+        write_post_end_work_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"CloseWork"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        fs::write(&w.mode, "working").unwrap();
+        w.host_once();
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+
+        w.finish("s-000001", "c-000001");
+        w.host_once();
+
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|p| p["seat_id"] == json!("s-000001"))
+        );
+        assert_eq!(w.seat_trail_ref("s-000001"), Value::Null);
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 1, "{works:?}");
+        assert_eq!(works[0]["work_id"], json!("w-close"));
+        assert_eq!(works[0]["evidence"]["readings"]["usd"], json!(1.25));
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn failing_pre_end_poll_does_not_block_ending_and_closing_seat() {
+        let w = World::new("host-runner-pre-end-poll-fail-soft");
+        write_post_end_work_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"FailSoft"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        fs::write(&w.mode, "working").unwrap();
+        w.host_once();
+        w.finish("s-000001", "c-000001");
+        fs::write(&w.fail, "poll:thread-1\n").unwrap();
+        w.host_once();
+
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|p| p["seat_id"] == json!("s-000001"))
+        );
+        assert_eq!(w.seat_trail_ref("s-000001"), Value::Null);
+        assert!(w.log_text().contains("END ref=thread-1 seat=s-000001"));
         w.telar().arg("replay").assert().code(0);
     }
 }

@@ -7,14 +7,25 @@ use super::spec::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+fn is_computed_need(need: &NeedSpec, checks: &BTreeMap<CheckId, CheckDecl>) -> bool {
+    match need {
+        NeedSpec::Check { check, .. } => checks
+            .get(check)
+            .is_some_and(|decl| matches!(decl.kind, CheckKind::Computed(_))),
+        NeedSpec::Any { of } => !of.is_empty() && of.iter().all(|b| is_computed_need(b, checks)),
+        NeedSpec::Answer { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Children { .. }
+        | NeedSpec::CasesEnded { .. }
+        | NeedSpec::Message { .. }
+        | NeedSpec::BoundReached { .. } => false,
+    }
+}
+
 pub(super) fn deciding_states(
     proto: &ProtocolSpec,
     checks: &BTreeMap<CheckId, CheckDecl>,
 ) -> BTreeSet<StateName> {
-    let computed = |need: &NeedSpec| {
-        matches!(need, NeedSpec::Check { check, .. }
-            if checks.get(check).is_some_and(|decl| matches!(decl.kind, CheckKind::Computed(_))))
-    };
     proto
         .states
         .iter()
@@ -22,7 +33,9 @@ pub(super) fn deciding_states(
         .filter(|state| {
             let mut exits = proto.steps.iter().filter(|s| &s.from == *state).peekable();
             exits.peek().is_some()
-                && exits.all(|s| !s.needs.is_empty() && s.needs.iter().all(computed))
+                && exits.all(|s| {
+                    !s.needs.is_empty() && s.needs.iter().all(|n| is_computed_need(n, checks))
+                })
         })
         .cloned()
         .collect()

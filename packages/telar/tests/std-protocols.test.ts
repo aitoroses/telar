@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  SpecCompileError,
   ack,
   compile,
   contract,
@@ -407,6 +408,73 @@ describe("telar/std protocols (judgment + override, brief, ack, reading, plan)",
         expect(costField.description).toBeUndefined();
         expect(costField.audience).toBeUndefined();
       }
+    }
+  });
+
+  it("admits extraData fields on judgmentProtocol cases and rejects reserved-field collisions", () => {
+    const reviewer = withRungLabels(role("reviewer", { view: "blind" }), ["cheap"]);
+    const user = withRungLabels(role("user", { view: "all" }), ["user"]);
+    const gov = defineClass("gov", { authorized: [user] });
+    const pol = ladder([{ role: reviewer, label: "cheap", threshold: 0.9 }], {
+      role: user,
+      label: "user",
+    });
+
+    const withExtra = judgmentProtocol({
+      question: "routing-q",
+      input: t.string({ nonEmpty: true }),
+      extraData: {
+        project: t.string({ nonEmpty: true }),
+        priority: t.optional(t.int({ min: 1 })),
+      },
+      kind: choiceKind({ options: ["yes", "no"] }),
+      ...pol,
+    });
+
+    const spec = compile(
+      installation({
+        name: "judgment-extra-data",
+        roles: [reviewer, user],
+        classes: [gov],
+        root: withExtra.protocol,
+        protocols: [withExtra.protocol],
+        roster: { seating: {}, caps: {}, grants: {} },
+      }),
+    );
+
+    expect(spec.schemas["routing-q-data"]).toMatchObject({
+      kind: "struct",
+      fields: {
+        project: { schema: { kind: "string", nonEmpty: true } },
+        priority: { schema: { kind: "number", integer: true, min: 1 }, optional: true },
+        input: { schema: { kind: "string", nonEmpty: true } },
+        inputHash: { schema: { kind: "string", nonEmpty: true } },
+      },
+    });
+    const admitted = admitWithTelar(spec);
+    expect(JSON.parse(admitted.showJson)).toMatchObject({ format: "telar.show/1" });
+
+    for (const reserved of [
+      "question",
+      "questionVersion",
+      "outcomes",
+      "input",
+      "subject",
+      "inputHash",
+      "answers",
+      "lastRationale",
+      "settled",
+      "settledRungIndex",
+    ]) {
+      expect(() =>
+        judgmentProtocol({
+          question: "bad-extra",
+          input: t.string({ nonEmpty: true }),
+          extraData: { [reserved]: t.string({ nonEmpty: true }) },
+          kind: choiceKind({ options: ["yes", "no"] }),
+          ...pol,
+        }),
+      ).toThrow(SpecCompileError);
     }
   });
 });

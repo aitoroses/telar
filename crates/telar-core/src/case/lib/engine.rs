@@ -302,16 +302,24 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     #[must_use]
     pub fn debts(&self, case_id: &CaseId) -> Vec<OpenDebt> {
+        let mut evals = self.evaluators.borrow_mut();
         compute_case_debts(
             self.reducer.artifacts(),
             self.reducer.table(),
             (case_id, None),
+            (&self.validators, &mut **evals),
         )
     }
 
     #[must_use]
     pub fn seat_debts(&self, seat_id: &SeatId) -> Vec<OpenDebt> {
-        compute_seat_debts(self.reducer.artifacts(), self.reducer.table(), seat_id)
+        let mut evals = self.evaluators.borrow_mut();
+        compute_seat_debts(
+            self.reducer.artifacts(),
+            self.reducer.table(),
+            seat_id,
+            (&self.validators, &mut **evals),
+        )
     }
 
     #[must_use]
@@ -351,12 +359,23 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     #[must_use]
     pub fn read_snapshot(&self, principal: &Principal) -> ReadSnapshot {
-        (self.read_scope(principal)).snapshot(self.reducer.artifacts(), self.last_seq)
+        let mut evals = self.evaluators.borrow_mut();
+        (self.read_scope(principal)).snapshot(
+            self.reducer.artifacts(),
+            self.last_seq,
+            (&self.validators, &mut **evals),
+        )
     }
 
     #[must_use]
     pub fn seat_brief(&self, seat_id: &SeatId) -> Option<SeatBrief> {
-        compute_seat_brief(self.reducer.artifacts(), self.reducer.table(), seat_id)
+        let mut evals = self.evaluators.borrow_mut();
+        compute_seat_brief(
+            self.reducer.artifacts(),
+            self.reducer.table(),
+            seat_id,
+            (&self.validators, &mut **evals),
+        )
     }
 
     #[must_use]
@@ -371,12 +390,16 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     #[must_use]
     pub fn awaited_checks(&self) -> Vec<AwaitedCheck> {
-        self.reducer.awaited_checks()
+        let mut evals = self.evaluators.borrow_mut();
+        self.reducer
+            .awaited_checks((&self.validators, &mut **evals))
     }
 
     #[must_use]
     pub fn case_awaited_checks(&self, case_id: &CaseId) -> Vec<AwaitedCheck> {
-        self.reducer.case_awaited_checks(case_id)
+        let mut evals = self.evaluators.borrow_mut();
+        self.reducer
+            .case_awaited_checks(case_id, (&self.validators, &mut **evals))
     }
 
     #[must_use]
