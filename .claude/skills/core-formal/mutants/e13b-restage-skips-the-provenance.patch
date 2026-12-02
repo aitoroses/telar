@@ -5,7 +5,7 @@ diff --git a/crates/telar-core/src/case/lib/restage.rs b/crates/telar-core/src/c
 index a504329..48acd30 100644
 --- a/crates/telar-core/src/case/lib/restage.rs
 +++ b/crates/telar-core/src/case/lib/restage.rs
-@@ -43,7 +43,10 @@ fn restage_error(
+@@ -29,7 +29,10 @@ fn restage_error(
      batch: &[Entry],
      done: &Result<(), EngineError>,
  ) -> Option<ReplayError> {

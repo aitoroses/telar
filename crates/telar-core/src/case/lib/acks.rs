@@ -497,3 +497,17 @@ pub(super) fn apply_miss_open_refused(
     table.pending_effects.pop_front();
     Ok(())
 }
+
+pub(super) fn prefix_error(staged: &StagedBatch, batch: &[Entry]) -> Option<ReplayError> {
+    let batch_id = staged.batch_id.as_str().to_owned();
+    let (_, produced) = (staged.entries.iter().enumerate())
+        .find(|(idx, produced)| batch.get(*idx).map(Entry::fact) != Some(produced.fact()))?;
+    let fact = produced.fact();
+    Some(if matches!(fact, Fact::AckMissed { .. }) {
+        ReplayError::MissingDueMiss { batch_id }
+    } else if matches!(fact, Fact::ClockAdvanced { .. }) {
+        unjustified(fact, "at_ms is not the time of its batch")
+    } else {
+        ReplayError::MissingMissEffect { batch_id }
+    })
+}

@@ -1,5 +1,5 @@
 use super::acks::{
-    RecordedSendGate, due_misses, open_batch, open_clock_batch, stage_message_ack,
+    RecordedSendGate, due_misses, open_batch, open_clock_batch, prefix_error, stage_message_ack,
     stage_record_read, unjustified,
 };
 use super::computed::{evaluate_step_computed, recorded_answers};
@@ -23,20 +23,6 @@ use crate::trail::{
     Provenance,
 };
 use crate::world::{CheckEvaluator, TimestampMs};
-
-fn prefix_error(staged: &StagedBatch, batch: &[Entry]) -> Option<ReplayError> {
-    let batch_id = staged.batch_id.as_str().to_owned();
-    let (_, produced) = (staged.entries.iter().enumerate())
-        .find(|(idx, produced)| batch.get(*idx).map(Entry::fact) != Some(produced.fact()))?;
-    let fact = produced.fact();
-    Some(if matches!(fact, Fact::AckMissed { .. }) {
-        ReplayError::MissingDueMiss { batch_id }
-    } else if matches!(fact, Fact::ClockAdvanced { .. }) {
-        unjustified(fact, "at_ms is not the time of its batch")
-    } else {
-        ReplayError::MissingMissEffect { batch_id }
-    })
-}
 
 fn restage_error(
     staged: &StagedBatch,
