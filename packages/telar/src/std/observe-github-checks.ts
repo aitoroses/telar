@@ -23,7 +23,11 @@ import {
 
 /** One GitHub repo check-runs configuration. */
 export interface GithubChecksEntry extends GithubRepoEntry {
-  readonly required: readonly string[];
+  readonly required?: readonly string[];
+  readonly requiredPrefixes?: readonly string[];
+  readonly allReported?: boolean;
+  readonly minChecks?: number;
+  readonly exclude?: readonly string[];
   readonly after?: string;
 }
 
@@ -100,25 +104,101 @@ function parseAfter(
   return { value: { after: value } };
 }
 
+function parseStringList(
+  raw: Readonly<Record<string, unknown>>,
+  key: string,
+  path: readonly string[],
+  nonEmptyList: boolean,
+): Parsed<readonly string[] | undefined> {
+  const value = raw[key];
+  if (value === undefined) return { value: undefined };
+  const list = Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string" && item.length > 0)
+    : [];
+  if (
+    !Array.isArray(value) ||
+    (nonEmptyList && value.length === 0) ||
+    list.length !== value.length
+  ) {
+    return {
+      issues: [
+        {
+          path: [...path, key],
+          message: nonEmptyList
+            ? `${key} must be a non-empty list of non-empty strings`
+            : `${key} must be a list of non-empty strings`,
+        },
+      ],
+    };
+  }
+  return { value: list };
+}
+
 function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubChecksEntry> {
   if (!isRec(raw))
     return { issues: [{ path, message: "a github-checks entry must be an object" }] };
   const base = parseGithubRepoEntry(raw, path, "github-checks");
   if ("issues" in base) return base;
-  const { required } = raw;
-  const reqList = Array.isArray(required)
-    ? required.filter((item): item is string => typeof item === "string" && item.length > 0)
-    : [];
-  if (!Array.isArray(required) || required.length === 0 || reqList.length !== required.length) {
+  const required = parseStringList(raw, "required", path, true);
+  if ("issues" in required) return required;
+  const requiredPrefixes = parseStringList(raw, "requiredPrefixes", path, true);
+  if ("issues" in requiredPrefixes) return requiredPrefixes;
+  const allReported = raw["allReported"];
+  if (allReported !== undefined && typeof allReported !== "boolean") {
+    return {
+      issues: [{ path: [...path, "allReported"], message: "allReported must be a boolean" }],
+    };
+  }
+  const minChecks = raw["minChecks"];
+  if (minChecks !== undefined) {
+    if (allReported !== true) {
+      return {
+        issues: [
+          {
+            path: [...path, "minChecks"],
+            message: "minChecks is only valid when allReported is true",
+          },
+        ],
+      };
+    }
+    if (typeof minChecks !== "number" || !Number.isSafeInteger(minChecks) || minChecks < 1) {
+      return {
+        issues: [
+          { path: [...path, "minChecks"], message: "minChecks must be a positive safe integer" },
+        ],
+      };
+    }
+  }
+  const exclude = parseStringList(raw, "exclude", path, false);
+  if ("issues" in exclude) return exclude;
+  if (
+    required.value === undefined &&
+    requiredPrefixes.value === undefined &&
+    allReported !== true
+  ) {
     return {
       issues: [
-        { path: [...path, "required"], message: "required must be a non-empty list of strings" },
+        {
+          path,
+          message:
+            "a github-checks entry must specify at least one of required, requiredPrefixes, or allReported: true",
+        },
       ],
     };
   }
   const after = parseAfter(raw, path);
   if ("issues" in after) return after;
-  return { value: { ...base.value, required: reqList, ...after.value } };
+  return {
+    value: {
+      ...base.value,
+      ...(required.value !== undefined ? { required: required.value } : {}),
+      ...(requiredPrefixes.value !== undefined ? { requiredPrefixes: requiredPrefixes.value } : {}),
+      ...(allReported !== undefined ? { allReported } : {}),
+      ...(minChecks !== undefined ? { minChecks } : {}),
+      ...(exclude.value !== undefined ? { exclude: exclude.value } : {}),
+      ...after.value,
+    },
+  };
 }
 
 const params: StandardSchema<GithubChecksParams> = {
@@ -184,8 +264,8 @@ function resolveAfterMs(
   return parsed;
 }
 
-const CHECK_RUNS_PER_PAGE = 100;
-const MAX_CHECK_RUN_PAGES = 10;
+const GITHUB_PAGE_SIZE = 100;
+const MAX_GITHUB_PAGES = 10;
 
 interface CheckRunCandidate {
   readonly state: CheckState;
@@ -252,19 +332,25 @@ function selectLatestCandidate(
   return best;
 }
 
-function fetchAllCheckRuns(powers: WorldPowers, base: string): readonly unknown[] {
+function fetchAllPagedItems(
+  powers: WorldPowers,
+  base: string,
+  endpoint: "check-runs" | "status",
+  listKey: "check_runs" | "statuses",
+  itemLabel: string,
+): readonly unknown[] {
   const all: unknown[] = [];
   let expectedTotal: number | undefined;
-  for (let page = 1; page <= MAX_CHECK_RUN_PAGES; page++) {
+  for (let page = 1; page <= MAX_GITHUB_PAGES; page++) {
     const doc = getGithubJsonObject(
       powers,
-      `${base}/check-runs?per_page=${String(CHECK_RUNS_PER_PAGE)}&page=${String(page)}`,
+      `${base}/${endpoint}?per_page=${String(GITHUB_PAGE_SIZE)}&page=${String(page)}`,
     );
-    const list: unknown = doc["check_runs"];
+    const list: unknown = doc[listKey];
     if (!Array.isArray(list)) {
       throw new ObserverError(
         "GITHUB_API_ERROR",
-        `GitHub check-runs page ${String(page)} returned non-array "check_runs"`,
+        `GitHub ${endpoint} page ${String(page)} returned non-array "${listKey}"`,
       );
     }
     const pageTotal =
@@ -277,7 +363,7 @@ function fetchAllCheckRuns(powers: WorldPowers, base: string): readonly unknown[
       if (totalCount !== undefined && all.length < totalCount) {
         throw new ObserverError(
           "GITHUB_API_ERROR",
-          `GitHub check-runs page ${String(page)} returned empty "check_runs" with ${String(all.length)}/${String(totalCount)} runs fetched`,
+          `GitHub ${endpoint} page ${String(page)} returned empty "${listKey}" with ${String(all.length)}/${String(totalCount)} ${itemLabel} fetched`,
         );
       }
       return all;
@@ -285,14 +371,22 @@ function fetchAllCheckRuns(powers: WorldPowers, base: string): readonly unknown[
     for (const item of list as readonly unknown[]) all.push(item);
     if (totalCount !== undefined) {
       if (all.length >= totalCount) return all;
-    } else if (list.length < CHECK_RUNS_PER_PAGE) {
+    } else if (list.length < GITHUB_PAGE_SIZE) {
       return all;
     }
   }
   throw new ObserverError(
     "GITHUB_API_ERROR",
-    `GitHub check-runs pagination exceeded ${String(MAX_CHECK_RUN_PAGES)} pages (${String(all.length)} runs fetched)`,
+    `GitHub ${endpoint} pagination exceeded ${String(MAX_GITHUB_PAGES)} pages (${String(all.length)} ${itemLabel} fetched)`,
   );
+}
+
+function fetchAllCheckRuns(powers: WorldPowers, base: string): readonly unknown[] {
+  return fetchAllPagedItems(powers, base, "check-runs", "check_runs", "runs");
+}
+
+function fetchAllStatuses(powers: WorldPowers, base: string): readonly unknown[] {
+  return fetchAllPagedItems(powers, base, "status", "statuses", "statuses");
 }
 
 function collectCheckRuns(
@@ -352,13 +446,11 @@ function collectCheckRuns(
 }
 
 function collectStatuses(
-  doc: Readonly<Record<string, unknown>>,
+  list: readonly unknown[],
   states: Map<string, CheckState>,
   runs: RunDetail[],
   afterMs: number | undefined,
 ): void {
-  const list = doc["statuses"];
-  if (!Array.isArray(list)) return;
   for (const item of list) {
     if (!isRec(item)) continue;
     const ctx = item["context"];
@@ -420,9 +512,68 @@ function buildEvidence(
   };
 }
 
+function evaluateChecks(
+  entry: GithubChecksEntry,
+  states: ReadonlyMap<string, CheckState>,
+  runs: readonly RunDetail[],
+): Observed {
+  const hasRequired = entry.required !== undefined && entry.required.length > 0;
+  const hasPrefixes = entry.requiredPrefixes !== undefined && entry.requiredPrefixes.length > 0;
+  if (!hasRequired && !hasPrefixes && entry.allReported !== true) {
+    throw new ObserverError(
+      "INVALID_OBSERVER_PARAMS",
+      "github-checks entry must specify at least one of required, requiredPrefixes, or allReported: true",
+    );
+  }
+  const excluded = new Set(entry.exclude ?? []);
+  const matched = new Set<string>();
+  let allGreen = true;
+
+  if (entry.allReported === true) {
+    for (const name of states.keys()) {
+      if (!excluded.has(name)) matched.add(name);
+    }
+    if (matched.size < (entry.minChecks ?? 1)) allGreen = false;
+  }
+
+  if (entry.requiredPrefixes !== undefined) {
+    for (const prefix of entry.requiredPrefixes) {
+      let found = false;
+      for (const name of states.keys()) {
+        if (!excluded.has(name) && name.startsWith(prefix)) {
+          matched.add(name);
+          found = true;
+        }
+      }
+      if (!found) allGreen = false;
+    }
+  }
+
+  if (entry.required !== undefined) {
+    for (const reqName of entry.required) {
+      matched.add(reqName);
+      if (!states.has(reqName)) allGreen = false;
+    }
+  }
+
+  const matchedList = [...matched];
+  for (const name of matchedList) {
+    const st = states.get(name);
+    if (st === "failed") {
+      const evidence = buildEvidence(matchedList, runs);
+      return evidence === undefined ? { ok: false } : { ok: false, evidence };
+    }
+    if (st !== "green") allGreen = false;
+  }
+  if (!allGreen) return { ok: null };
+  const evidence = buildEvidence(matchedList, runs);
+  return evidence === undefined ? { ok: true } : { ok: true, evidence };
+}
+
 /**
  * std's github-checks observer, written on the public SDK over `powers.network`.
- * Reads GitHub check-runs and commit statuses for a commit SHA and evaluates `required`.
+ * Reads GitHub check-runs and commit statuses for a commit SHA and evaluates `required`,
+ * `requiredPrefixes`, and `allReported`.
  */
 export const githubChecksObserver: Observer<typeof GITHUB_CHECKS_OBSERVER_ID, GithubChecksParams> =
   defineObserver({
@@ -434,19 +585,7 @@ export const githubChecksObserver: Observer<typeof GITHUB_CHECKS_OBSERVER_ID, Gi
       const states = new Map<string, CheckState>();
       const runs: RunDetail[] = [];
       collectCheckRuns(fetchAllCheckRuns(powers, base), states, runs, afterMs);
-      collectStatuses(getGithubJsonObject(powers, `${base}/status`), states, runs, afterMs);
-
-      let allGreen = true;
-      for (const reqName of entry.required) {
-        const st = states.get(reqName);
-        if (st === "failed") {
-          const evidence = buildEvidence(entry.required, runs);
-          return evidence === undefined ? { ok: false } : { ok: false, evidence };
-        }
-        if (st !== "green") allGreen = false;
-      }
-      if (!allGreen) return { ok: null };
-      const evidence = buildEvidence(entry.required, runs);
-      return evidence === undefined ? { ok: true } : { ok: true, evidence };
+      collectStatuses(fetchAllStatuses(powers, base), states, runs, afterMs);
+      return evaluateChecks(entry, states, runs);
     },
   });

@@ -10,7 +10,7 @@ import {
   type WorldNetworkRequest,
   type WorldPowers,
 } from "../src/spec.js";
-import { githubChecksObserver, httpStatusObserver } from "../src/std.js";
+import { githubChecksObserver, httpStatusObserver, type GithubChecksParams } from "../src/std.js";
 
 interface Stub {
   readonly path: string;
@@ -83,6 +83,29 @@ function loadFixtures(): readonly FixtureSuite[] {
   return raw as readonly FixtureSuite[];
 }
 
+function dispatchChecks(
+  params: GithubChecksParams,
+  checkRuns: readonly Record<string, unknown>[],
+  statuses: readonly Record<string, unknown>[] = [],
+  args: Readonly<Record<string, unknown>> = { head: "abc1234" },
+) {
+  return githubChecksObserver.dispatch(
+    { check: "ci.green", args, params },
+    netWorld([
+      {
+        path: "/repos/acme/api/commits/abc1234/check-runs",
+        status: 200,
+        body: { check_runs: checkRuns },
+      },
+      {
+        path: "/repos/acme/api/commits/abc1234/status",
+        status: 200,
+        body: { statuses },
+      },
+    ]),
+  );
+}
+
 function observeCheckRuns(checkRuns: readonly Record<string, unknown>[]) {
   return githubChecksObserver.observe(
     {
@@ -103,6 +126,21 @@ function observeCheckRuns(checkRuns: readonly Record<string, unknown>[]) {
       },
     ]),
   );
+}
+
+function makeStatusesPage(page: number, count: number, totalCount?: number): Stub {
+  return {
+    path: `/repos/acme/api/commits/abc1234/status?per_page=100&page=${String(page)}`,
+    status: 200,
+    body: {
+      ...(totalCount !== undefined ? { total_count: totalCount } : {}),
+      statuses: Array.from({ length: count }, (_, idx) => ({
+        id: page * 1000 + idx,
+        context: `ci/s-${String(page)}-${String(idx)}`,
+        state: "success",
+      })),
+    },
+  };
 }
 
 function makeCheckRunsPage(page: number, totalCount?: number): Stub {
@@ -630,7 +668,7 @@ describe("std HTTP observers (github-checks and http-status)", () => {
     expect(seen.map((r) => `${new URL(r.url).pathname}${new URL(r.url).search}`)).toEqual([
       "/repos/acme/api/commits/abc1234/check-runs?per_page=100&page=1",
       "/repos/acme/api/commits/abc1234/check-runs?per_page=100&page=2",
-      "/repos/acme/api/commits/abc1234/status",
+      "/repos/acme/api/commits/abc1234/status?per_page=100&page=1",
     ]);
     expect(observed).toEqual({
       ok: true,
@@ -903,5 +941,512 @@ describe("std HTTP observers (github-checks and http-status)", () => {
         body: { total_count: 101, check_runs: "malformed" },
       },
     ]);
+  });
+
+  it("validates requiredPrefixes, allReported, minChecks, exclude, and empty selectors", () => {
+    const validCheckRuns = [
+      { id: 1, name: "matrix/a", status: "completed", conclusion: "success" },
+      { id: 2, name: "matrix/b", status: "completed", conclusion: "success" },
+    ];
+    const twoGreenWorld = netWorld([
+      {
+        path: "/repos/acme/api/commits/abc1234/check-runs",
+        status: 200,
+        body: { check_runs: validCheckRuns },
+      },
+      {
+        path: "/repos/acme/api/commits/abc1234/status",
+        status: 200,
+        body: { statuses: [] },
+      },
+    ]);
+
+    expect(
+      checkObserver(githubChecksObserver, {
+        params: {
+          owner: "acme",
+          name: "api",
+          head: "abc1234",
+          allReported: true,
+          minChecks: 2,
+          exclude: [],
+        },
+        invalidParams: [
+          { params: { owner: "acme", name: "api" }, path: [] },
+          { params: { owner: "acme", name: "api", allReported: false }, path: [] },
+          {
+            params: { byRepo: { api: { owner: "acme", name: "api" } } },
+            path: ["byRepo", "api"],
+          },
+          {
+            params: { owner: "acme", name: "api", required: ["build"], minChecks: 1 },
+            path: ["minChecks"],
+          },
+          {
+            params: { owner: "acme", name: "api", allReported: false, minChecks: 1 },
+            path: ["minChecks"],
+          },
+          {
+            params: { owner: "acme", name: "api", allReported: true, minChecks: 0 },
+            path: ["minChecks"],
+          },
+          {
+            params: { owner: "acme", name: "api", allReported: true, minChecks: -2 },
+            path: ["minChecks"],
+          },
+          {
+            params: { owner: "acme", name: "api", allReported: true, minChecks: 1.5 },
+            path: ["minChecks"],
+          },
+          {
+            params: { owner: "acme", name: "api", allReported: true, minChecks: Number.NaN },
+            path: ["minChecks"],
+          },
+          {
+            params: {
+              owner: "acme",
+              name: "api",
+              allReported: true,
+              minChecks: Number.MAX_SAFE_INTEGER + 1,
+            },
+            path: ["minChecks"],
+          },
+          {
+            params: { owner: "acme", name: "api", allReported: true, minChecks: "2" },
+            path: ["minChecks"],
+          },
+          {
+            params: { owner: "acme", name: "api", allReported: "true" },
+            path: ["allReported"],
+          },
+          {
+            params: { owner: "acme", name: "api", requiredPrefixes: [] },
+            path: ["requiredPrefixes"],
+          },
+          {
+            params: { owner: "acme", name: "api", requiredPrefixes: [""] },
+            path: ["requiredPrefixes"],
+          },
+          {
+            params: { owner: "acme", name: "api", requiredPrefixes: [1] },
+            path: ["requiredPrefixes"],
+          },
+          {
+            params: { owner: "acme", name: "api", requiredPrefixes: "matrix/" },
+            path: ["requiredPrefixes"],
+          },
+          {
+            params: { owner: "acme", name: "api", required: [""] },
+            path: ["required"],
+          },
+          {
+            params: { owner: "acme", name: "api", allReported: true, exclude: [""] },
+            path: ["exclude"],
+          },
+          {
+            params: { owner: "acme", name: "api", allReported: true, exclude: [1] },
+            path: ["exclude"],
+          },
+          {
+            params: { owner: "acme", name: "api", allReported: true, exclude: "flaky" },
+            path: ["exclude"],
+          },
+        ],
+        cases: [{ check: "ci.green", args: {}, powers: twoGreenWorld, ok: true }],
+      }),
+    ).toEqual([]);
+
+    expectObserverErrorCode(
+      () =>
+        githubChecksObserver.observe(
+          {
+            check: "ci.green",
+            args: { head: "abc1234" },
+            params: { owner: "acme", name: "api" },
+          },
+          twoGreenWorld,
+        ),
+      "INVALID_OBSERVER_PARAMS",
+    );
+  });
+
+  it("evaluates requiredPrefixes with matrix matches, missing prefixes, failures, and exclude", () => {
+    const base = {
+      owner: "acme",
+      name: "api",
+      requiredPrefixes: ["build/", "test/"],
+      exclude: ["test/flaky"],
+    } as const;
+
+    // All prefixes match >= 1 non-excluded green check; unrelated & excluded runs are omitted from evidence
+    expect(
+      dispatchChecks(
+        base,
+        [
+          { id: 1, name: "build/linux", status: "completed", conclusion: "success" },
+          { id: 2, name: "test/unit", status: "completed", conclusion: "success" },
+          { id: 3, name: "test/integration", status: "completed", conclusion: "success" },
+          { id: 4, name: "test/flaky", status: "completed", conclusion: "failure" },
+          { id: 5, name: "other/noise", status: "completed", conclusion: "failure" },
+        ],
+        [],
+      ),
+    ).toEqual({
+      ok: true,
+      evidence: {
+        refs: [
+          { kind: "check-run", id: "1" },
+          { kind: "check-run", id: "2" },
+          { kind: "check-run", id: "3" },
+        ],
+      },
+    });
+
+    // Missing prefix stays pending
+    expect(
+      dispatchChecks(base, [
+        { id: 1, name: "build/linux", status: "completed", conclusion: "success" },
+      ]),
+    ).toEqual({ ok: null });
+
+    // Only excluded check matches prefix -> counts as missing prefix -> pending
+    expect(
+      dispatchChecks(base, [
+        { id: 1, name: "build/linux", status: "completed", conclusion: "success" },
+        { id: 4, name: "test/flaky", status: "completed", conclusion: "success" },
+      ]),
+    ).toEqual({ ok: null });
+
+    // Pending match under a prefix stays pending
+    expect(
+      dispatchChecks(base, [
+        { id: 1, name: "build/linux", status: "completed", conclusion: "success" },
+        { id: 2, name: "test/unit", status: "completed", conclusion: "success" },
+        { id: 3, name: "test/integration", status: "in_progress", conclusion: null },
+      ]),
+    ).toEqual({ ok: null });
+
+    // Failed match under a prefix fails immediately even while another prefix is missing
+    expect(
+      dispatchChecks(base, [
+        { id: 1, name: "build/linux", status: "completed", conclusion: "failure" },
+      ]),
+    ).toEqual({
+      ok: false,
+      evidence: { refs: [{ kind: "check-run", id: "1" }] },
+    });
+
+    // Commit statuses also satisfy requiredPrefixes
+    expect(
+      dispatchChecks(
+        base,
+        [{ id: 1, name: "build/linux", status: "completed", conclusion: "success" }],
+        [{ id: 9, context: "test/status", state: "success" }],
+      ),
+    ).toEqual({
+      ok: true,
+      evidence: {
+        refs: [
+          { kind: "check-run", id: "1" },
+          { kind: "check-run", id: "9" },
+        ],
+      },
+    });
+  });
+
+  it("evaluates allReported with minChecks, exclude, fail-fast, and after floor", () => {
+    const params = {
+      owner: "acme",
+      name: "api",
+      allReported: true,
+      minChecks: 2,
+      exclude: ["flaky"],
+    } as const;
+
+    // Zero checks reported -> pending
+    expect(dispatchChecks(params, [])).toEqual({ ok: null });
+
+    // Default minChecks is 1 when omitted
+    expect(dispatchChecks({ owner: "acme", name: "api", allReported: true }, [])).toEqual({
+      ok: null,
+    });
+    expect(
+      dispatchChecks({ owner: "acme", name: "api", allReported: true }, [
+        { id: 1, name: "verify", status: "completed", conclusion: "success" },
+      ]),
+    ).toEqual({
+      ok: true,
+      evidence: { refs: [{ kind: "check-run", id: "1" }] },
+    });
+
+    // Excluded checks do not count toward minChecks and excluded failures do not fail
+    expect(
+      dispatchChecks(params, [
+        { id: 1, name: "build", status: "completed", conclusion: "success" },
+        { id: 2, name: "flaky", status: "completed", conclusion: "failure" },
+      ]),
+    ).toEqual({ ok: null });
+
+    // Reaching minChecks with all non-excluded checks green (check-run + commit status) passes
+    expect(
+      dispatchChecks(
+        params,
+        [
+          { id: 1, name: "build", status: "completed", conclusion: "success" },
+          { id: 2, name: "flaky", status: "completed", conclusion: "failure" },
+        ],
+        [{ id: 3, context: "lint", state: "success" }],
+      ),
+    ).toEqual({
+      ok: true,
+      evidence: {
+        refs: [
+          { kind: "check-run", id: "1" },
+          { kind: "check-run", id: "3" },
+        ],
+      },
+    });
+
+    // Fail fast on a non-excluded failure even below minChecks
+    expect(
+      dispatchChecks(params, [
+        { id: 1, name: "build", status: "completed", conclusion: "failure" },
+      ]),
+    ).toEqual({
+      ok: false,
+      evidence: { refs: [{ kind: "check-run", id: "1" }] },
+    });
+
+    // Stale failure at or before after is downgraded to pending; newer green rerun passes; newer failure fails
+    const withAfter = {
+      ...params,
+      after: "2026-11-30T10:15:00Z",
+    } as const;
+    const greenBuild = {
+      id: 10,
+      name: "build",
+      status: "completed",
+      conclusion: "success",
+      started_at: "2026-11-30T10:00:00Z",
+      completed_at: "2026-11-30T10:05:00Z",
+    };
+    const staleFailedTest = {
+      id: 11,
+      name: "test",
+      status: "completed",
+      conclusion: "failure",
+      started_at: "2026-11-30T10:00:00Z",
+      completed_at: "2026-11-30T10:15:00Z",
+    };
+    expect(dispatchChecks(withAfter, [greenBuild, staleFailedTest])).toEqual({ ok: null });
+    expect(
+      dispatchChecks(withAfter, [
+        greenBuild,
+        staleFailedTest,
+        {
+          id: 12,
+          name: "test",
+          status: "completed",
+          conclusion: "success",
+          started_at: "2026-11-30T10:16:00Z",
+          completed_at: "2026-11-30T10:17:00Z",
+        },
+      ]),
+    ).toEqual({
+      ok: true,
+      evidence: {
+        refs: [
+          { kind: "check-run", id: "10" },
+          { kind: "check-run", id: "12" },
+        ],
+        durationMs: 1020000,
+      },
+    });
+    expect(
+      dispatchChecks(withAfter, [
+        greenBuild,
+        staleFailedTest,
+        {
+          id: 13,
+          name: "test",
+          status: "completed",
+          conclusion: "failure",
+          started_at: "2026-11-30T10:16:00Z",
+          completed_at: "2026-11-30T10:17:00Z",
+        },
+      ]),
+    ).toEqual({
+      ok: false,
+      evidence: {
+        refs: [
+          { kind: "check-run", id: "10" },
+          { kind: "check-run", id: "13" },
+        ],
+        durationMs: 1020000,
+      },
+    });
+  });
+
+  it("combines required with allReported and keeps explicit required active even if listed in exclude", () => {
+    const combined = {
+      owner: "acme",
+      name: "api",
+      allReported: true,
+      minChecks: 1,
+      required: ["gate"],
+      exclude: ["gate"],
+    } as const;
+
+    // minChecks is met by "build", but explicit required "gate" is still missing -> pending
+    expect(
+      dispatchChecks(combined, [
+        { id: 1, name: "build", status: "completed", conclusion: "success" },
+      ]),
+    ).toEqual({ ok: null });
+
+    // Once explicit required "gate" fails, fails even though "gate" is in exclude
+    expect(
+      dispatchChecks(combined, [
+        { id: 1, name: "build", status: "completed", conclusion: "success" },
+        { id: 2, name: "gate", status: "completed", conclusion: "failure" },
+      ]),
+    ).toEqual({
+      ok: false,
+      evidence: {
+        refs: [
+          { kind: "check-run", id: "1" },
+          { kind: "check-run", id: "2" },
+        ],
+      },
+    });
+
+    // Both green -> passes
+    expect(
+      dispatchChecks(combined, [
+        { id: 1, name: "build", status: "completed", conclusion: "success" },
+        { id: 2, name: "gate", status: "completed", conclusion: "success" },
+      ]),
+    ).toEqual({
+      ok: true,
+      evidence: {
+        refs: [
+          { kind: "check-run", id: "1" },
+          { kind: "check-run", id: "2" },
+        ],
+      },
+    });
+  });
+
+  it("paginates /status across pages and observes page-2 failures under allReported and requiredPrefixes", () => {
+    const emptyCheckRuns: Stub = {
+      path: "/repos/acme/api/commits/abc1234/check-runs",
+      status: 200,
+      body: { check_runs: [] },
+    };
+    const page1Statuses = Array.from({ length: 30 }, (_, idx) => ({
+      id: idx + 1,
+      context: `ci/job-${String(idx + 1)}`,
+      state: "success",
+    }));
+    const statusStubs: readonly Stub[] = [
+      emptyCheckRuns,
+      {
+        path: "/repos/acme/api/commits/abc1234/status?per_page=100&page=1",
+        status: 200,
+        body: { total_count: 31, statuses: page1Statuses },
+      },
+      {
+        path: "/repos/acme/api/commits/abc1234/status?per_page=100&page=2",
+        status: 200,
+        body: {
+          total_count: 31,
+          statuses: [{ id: 31, context: "ci/page2-fail", state: "failure" }],
+        },
+      },
+    ];
+
+    for (const params of [
+      { owner: "acme", name: "api", allReported: true },
+      { owner: "acme", name: "api", requiredPrefixes: ["ci/"] },
+    ] satisfies readonly GithubChecksParams[]) {
+      const seen: WorldNetworkRequest[] = [];
+      const observed = githubChecksObserver.dispatch(
+        { check: "ci.green", args: { head: "abc1234" }, params },
+        netWorld(statusStubs, seen),
+      );
+      expect(seen.map((r) => `${new URL(r.url).pathname}${new URL(r.url).search}`)).toEqual([
+        "/repos/acme/api/commits/abc1234/check-runs?per_page=100&page=1",
+        "/repos/acme/api/commits/abc1234/status?per_page=100&page=1",
+        "/repos/acme/api/commits/abc1234/status?per_page=100&page=2",
+      ]);
+      expect(observed.ok).toBe(false);
+      expect(observed.evidence?.refs?.some((ref) => ref.id === "31")).toBe(true);
+    }
+  });
+
+  it("refuses to certify green on truncated, capped, or malformed /status pages", () => {
+    const emptyCheckRuns: Stub = {
+      path: "/repos/acme/api/commits/abc1234/check-runs",
+      status: 200,
+      body: { check_runs: [] },
+    };
+    const expectStatusApiError = (params: GithubChecksParams, stubs: readonly Stub[]) => {
+      expectObserverErrorCode(
+        () =>
+          githubChecksObserver.dispatch(
+            { check: "ci.green", args: { head: "abc1234" }, params },
+            netWorld([emptyCheckRuns, ...stubs]),
+          ),
+        "GITHUB_API_ERROR",
+      );
+    };
+
+    const selectors: readonly GithubChecksParams[] = [
+      { owner: "acme", name: "api", allReported: true },
+      { owner: "acme", name: "api", requiredPrefixes: ["ci/"] },
+    ];
+
+    for (const params of selectors) {
+      // Contradictory empty page 2 while total_count reports 31 statuses
+      expectStatusApiError(params, [
+        makeStatusesPage(1, 30, 31),
+        {
+          path: "/repos/acme/api/commits/abc1234/status?per_page=100&page=2",
+          status: 200,
+          body: { total_count: 31, statuses: [] },
+        },
+      ]);
+
+      // Exceeds 10-page cap with total_count remaining
+      expectStatusApiError(
+        params,
+        Array.from({ length: 10 }, (_, idx) => makeStatusesPage(idx + 1, 100, 1050)),
+      );
+
+      // Exceeds 10-page cap with full pages and no total_count
+      expectStatusApiError(
+        params,
+        Array.from({ length: 10 }, (_, idx) => makeStatusesPage(idx + 1, 100)),
+      );
+
+      // Non-array statuses on page 1
+      expectStatusApiError(params, [
+        {
+          path: "/repos/acme/api/commits/abc1234/status?per_page=100&page=1",
+          status: 200,
+          body: { total_count: 1, statuses: null },
+        },
+      ]);
+
+      // Non-array statuses on page 2 (must not certify green from page 1)
+      expectStatusApiError(params, [
+        makeStatusesPage(1, 30, 31),
+        {
+          path: "/repos/acme/api/commits/abc1234/status?per_page=100&page=2",
+          status: 200,
+          body: { total_count: 31, statuses: "malformed" },
+        },
+      ]);
+    }
   });
 });

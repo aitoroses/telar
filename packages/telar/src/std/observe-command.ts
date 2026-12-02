@@ -174,7 +174,7 @@ function parseReply(stdout: string): Observed {
 
 /**
  * std's command observer, written on the public SDK like any installation's observer.
- * It runs one granted executable with `{ check, args }` on stdin and reads `{ ok, evidence? }` from stdout.
+ * It runs one granted executable with `{ check, args, roots }` on stdin and reads `{ ok, evidence? }` from stdout.
  */
 export const commandObserver: Observer<typeof COMMAND_OBSERVER_ID, CommandParams> = defineObserver({
   id: COMMAND_OBSERVER_ID,
@@ -184,7 +184,7 @@ export const commandObserver: Observer<typeof COMMAND_OBSERVER_ID, CommandParams
     const out = powers.process({
       executable: entry.executable,
       args: entry.args ?? [],
-      stdin: JSON.stringify({ check, args }),
+      stdin: JSON.stringify({ check, args, roots: powers.roots }),
       ...(entry.cwd !== undefined ? { cwd: entry.cwd } : {}),
     });
     if (out.exitCode !== 0) {

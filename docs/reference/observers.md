@@ -82,18 +82,20 @@ All four standard observers (`commandObserver`, `httpStatusObserver`, `githubChe
 Exported as `githubChecksObserver` from `telar/std` ([packages/telar/src/std/observe-github-checks.ts](../../packages/telar/src/std/observe-github-checks.ts)). An installation lists it in `defineInstallation({ observers: [githubChecksObserver], capabilities: ["network"] })`. Reads GitHub check runs (`/repos/{owner}/{name}/commits/{head}/check-runs`) and commit statuses (`/repos/{owner}/{name}/commits/{head}/status`) for a commit SHA.
 
 - **Params:**
-  - Direct: `{ owner, name, required: [string, ...], head?, apiScheme?, apiAuthority? }`
-  - Table lookup: `{ repo: { "$check": "repo" }, head: { "$check": "head" }, byRepo: { "<repo>": { owner, name, required, apiScheme?, apiAuthority? } } }`
-  - Defaults: `apiScheme = "https"`, `apiAuthority = "api.github.com"`.
+  - Direct: `{ owner, name, required?, requiredPrefixes?, allReported?, minChecks?, exclude?, after?, head?, apiScheme?, apiAuthority? }`
+  - Table lookup: `{ repo: { "$check": "repo" }, head: { "$check": "head" }, after?, byRepo: { "<repo>": { owner, name, required?, requiredPrefixes?, allReported?, minChecks?, exclude?, after?, apiScheme?, apiAuthority? } } }`
+  - Selectors: each entry must specify at least one of non-empty `required` (exact check names), non-empty `requiredPrefixes` (every prefix must match at least one non-excluded check), or `allReported: true` (every non-excluded reported check and commit status). `minChecks` (positive safe integer `>= 1`, default `1`) is valid only when `allReported: true`. `exclude` lists exact names ignored by `allReported` and `requiredPrefixes`. `after` is an optional ISO-8601 timestamp with explicit timezone (`Z` or `±HH:MM`) downgrading stale failures at or before that time to pending.
+  - Defaults: `apiScheme = "https"`, `apiAuthority = "api.github.com"`, `minChecks = 1` (when `allReported: true`).
 - **Grants:** `capabilities: ["network"]` and `network` GET to `{apiScheme}://{apiAuthority}/repos/...` on `roster.grants["telar.std"]`.
 - **Credentials:** Resolved in Rust for `https://api.github.com` only (`GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token --hostname github.com`, otherwise anonymous). No `secretRef` or `secrets` grant entry is needed; a 401 or 404 with no credential refuses with `GITHUB_AUTH_MISSING`.
 - **Result:**
-  - `ok: true` when every name in `required` succeeded (`success`, `neutral`, or `skipped`).
-  - `ok: false` when any name in `required` failed.
-  - `ok: null` otherwise (pending or not yet reported).
+  - `ok: false` when any matched check failed (fails immediately even while another prefix is missing or `minChecks` is not yet met).
+  - `ok: true` when every selector requirement is met (`allReported` meets `minChecks`, every prefix in `requiredPrefixes` matches at least one non-excluded check, every name in `required` is present) and every matched check succeeded (`success`, `neutral`, or `skipped`).
+  - `ok: null` otherwise (pending, not yet reported, or below `minChecks`).
+  - Both `/check-runs` and `/status` are paginated with bounded pages (`per_page=100`, up to 10 pages); non-array payloads, contradictory empty pages, or pagination beyond 10 pages refuse with `GITHUB_API_ERROR`.
 - **Evidence (when `ok` is boolean):**
-  - `refs`: `{ kind: "check-run", id, url? }` for each matched required run (using the run's numeric/string `id` or check name, and `html_url` / `details_url` / `target_url`).
-  - `durationMs`: span in milliseconds from the earliest `started_at` to the latest `completed_at` across matched required runs (omitted when timestamps are absent).
+  - `refs`: `{ kind: "check-run", id, url? }` for each matched run (using the run's numeric/string `id` or check name, and `html_url` / `details_url` / `target_url`).
+  - `durationMs`: span in milliseconds from the earliest `started_at` to the latest `completed_at` across matched runs (omitted when timestamps are absent).
 
 ### `telar.std/observe/github-pull/1`
 
@@ -133,7 +135,7 @@ Exported as `httpStatusObserver` from `telar/std` ([packages/telar/src/std/obser
 
 ### `telar.std/observe/command/1`
 
-Written in TypeScript on `defineObserver`, as `commandObserver` in `telar/std` ([packages/telar/src/std/observe-command.ts](../../packages/telar/src/std/observe-command.ts)). An installation lists it: `defineInstallation({ observers: [commandObserver] })`. It runs one granted executable with `{ "check": "<id>", "args": { ... } }` on stdin, and parses `{ "ok": true | false | null, "evidence"?: ... }` from stdout.
+Written in TypeScript on `defineObserver`, as `commandObserver` in `telar/std` ([packages/telar/src/std/observe-command.ts](../../packages/telar/src/std/observe-command.ts)). An installation lists it: `defineInstallation({ observers: [commandObserver] })`. It runs one granted executable with `{ "check": "<id>", "args": { ... }, "roots": { ... } }` on stdin (`roots` carries `powers.roots`, mapping `config` and each root granted to `telar.std` to its absolute path), and parses `{ "ok": true | false | null, "evidence"?: ... }` from stdout.
 
 - **Params:**
   - Direct: `{ executable, args?: string[], cwd? }`
