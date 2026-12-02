@@ -1,11 +1,11 @@
 expect: children end first violated
 bug: the cancel cascade no longer visits children and the reducer no longer refuses a cancel with open children
 
-diff --git a/crates/telar-core/src/case/lib/engine.rs b/crates/telar-core/src/case/lib/engine.rs
-index 310cd3f..d89a0d5 100644
---- a/crates/telar-core/src/case/lib/engine.rs
-+++ b/crates/telar-core/src/case/lib/engine.rs
-@@ -795,9 +795,6 @@ fn collect_cancel_rec(table: &CaseTable, case_id: &CaseId, out: &mut Vec<CaseId>
+diff --git a/crates/telar-core/src/case/lib/engine_stager.rs b/crates/telar-core/src/case/lib/engine_stager.rs
+index 7a49eb0d..db81e31b 100644
+--- a/crates/telar-core/src/case/lib/engine_stager.rs
++++ b/crates/telar-core/src/case/lib/engine_stager.rs
+@@ -552,9 +552,6 @@ fn collect_cancel_rec(table: &CaseTable, case_id: &CaseId, out: &mut Vec<CaseId>
      ) {
          return;
      }
@@ -15,11 +15,11 @@ index 310cd3f..d89a0d5 100644
      out.push(case_id.clone());
  }
  
-diff --git a/crates/telar-core/src/case/lib/mod.rs b/crates/telar-core/src/case/lib/mod.rs
-index 527267f..fbde846 100644
---- a/crates/telar-core/src/case/lib/mod.rs
-+++ b/crates/telar-core/src/case/lib/mod.rs
-@@ -739,7 +739,7 @@ fn apply_case_cancelled(
+diff --git a/crates/telar-core/src/case/lib/table_apply.rs b/crates/telar-core/src/case/lib/table_apply.rs
+index 77bd9262..50a9a267 100644
+--- a/crates/telar-core/src/case/lib/table_apply.rs
++++ b/crates/telar-core/src/case/lib/table_apply.rs
+@@ -587,7 +587,7 @@ fn apply_case_cancelled(
              record.snapshot.phase.as_str()
          )));
      }

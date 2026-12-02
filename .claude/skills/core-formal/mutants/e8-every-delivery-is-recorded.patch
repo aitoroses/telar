@@ -1,11 +1,11 @@
 expect: engine consistency violated: replay error: invalid delivery
 bug: the engine drops the message-withheld fact for a denied seat instead of recording it
 
-diff --git a/crates/telar-core/src/case/lib/engine.rs b/crates/telar-core/src/case/lib/engine.rs
-index 084ff72..3df0aa8 100644
---- a/crates/telar-core/src/case/lib/engine.rs
-+++ b/crates/telar-core/src/case/lib/engine.rs
-@@ -1263,18 +1263,8 @@ impl<'a> Stager<'a> {
+diff --git a/crates/telar-core/src/case/lib/engine_stager.rs b/crates/telar-core/src/case/lib/engine_stager.rs
+index 7a49eb0d..799cff52 100644
+--- a/crates/telar-core/src/case/lib/engine_stager.rs
++++ b/crates/telar-core/src/case/lib/engine_stager.rs
+@@ -515,18 +515,8 @@ impl<'a> Stager<'a> {
                  Ok(delivery) => {
                      self.stage(staged, "deliver", Fact::MessageDelivered(delivery))?;
                  }
