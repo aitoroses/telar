@@ -9,6 +9,7 @@ mod digest;
 mod effects;
 mod engine;
 mod engine_commands;
+mod engine_commit;
 mod engine_errors;
 mod engine_ops;
 mod engine_stager;

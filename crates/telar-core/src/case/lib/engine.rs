@@ -5,10 +5,11 @@ use super::answer::AdmittedAnswer;
 use super::brief::{SeatBrief, compute_seat_brief};
 use super::computed::{BatchEvaluator, Memo, Selector};
 use super::engine_commands;
+use super::engine_commit::run_send_message;
 use super::engine_errors::{
     BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability, SendMessageRequest,
 };
-use super::engine_ops::{run_admit_answer, run_send_message, run_submit_answer};
+use super::engine_ops::{run_admit_answer, run_submit_answer};
 use super::engine_stager::{HookGate, StagedBatch, Stager, pair_send_gate};
 use super::inbox::{SeatMessage, compute_seat_cases, compute_seat_messages};
 use super::queries::{

@@ -4,11 +4,9 @@ use super::acks::{
 };
 use super::computed::{evaluate_step_computed, recorded_answers};
 use super::engine::NextCounters;
+use super::engine_commit::{AnswerFacts, stage_answer_step, stage_direct_message};
 use super::engine_errors::EngineError;
-use super::engine_ops::{
-    AnswerFacts, admitted_step, parse_bound_resolution, stage_answer_step, stage_bound_answer,
-    stage_direct_message,
-};
+use super::engine_ops::{admitted_step, parse_bound_resolution, stage_bound_answer};
 use super::engine_stager::{
     HookGate, StagedBatch, Stager, WorldCheck, check_recipients, opened_fact,
 };

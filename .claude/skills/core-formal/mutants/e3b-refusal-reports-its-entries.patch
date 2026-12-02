@@ -1,11 +1,11 @@
 expect: refusal changes nothing violated: it appended other than its entries
 bug: a bound refusal returns entries with a wrong sequence number instead of the ones it appended
 
-diff --git a/crates/telar-core/src/case/lib/engine_ops.rs b/crates/telar-core/src/case/lib/engine_ops.rs
+diff --git a/crates/telar-core/src/case/lib/engine_commit.rs b/crates/telar-core/src/case/lib/engine_commit.rs
 index 7dfbabd..734351c 100644
---- a/crates/telar-core/src/case/lib/engine_ops.rs
-+++ b/crates/telar-core/src/case/lib/engine_ops.rs
-@@ -492,7 +492,8 @@ fn check_step_bound<S: TrailStore, C: Clock>(
+--- a/crates/telar-core/src/case/lib/engine_commit.rs
++++ b/crates/telar-core/src/case/lib/engine_commit.rs
+@@ -89,7 +89,8 @@ pub(super) fn check_step_bound<S: TrailStore, C: Clock>(
                  owner_role: owner,
              };
              engine.stage(&mut staged, "bound-limit", fact)?;
