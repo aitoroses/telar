@@ -19,6 +19,7 @@ mod read;
 mod reducer;
 mod refusal;
 mod replay;
+mod restage;
 mod rule_version;
 mod steps;
 mod table_apply;

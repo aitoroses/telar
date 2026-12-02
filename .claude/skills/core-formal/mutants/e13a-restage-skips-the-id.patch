@@ -1,11 +1,11 @@
 expect: re-staged batches compare every field violated: replay accepted a forged fact id
 bug: replay re-stages a batch but never compares the fact ids it regenerates
 
-diff --git a/crates/telar-core/src/case/lib/acks.rs b/crates/telar-core/src/case/lib/acks.rs
+diff --git a/crates/telar-core/src/case/lib/restage.rs b/crates/telar-core/src/case/lib/restage.rs
 index a504329..125cd53 100644
---- a/crates/telar-core/src/case/lib/acks.rs
-+++ b/crates/telar-core/src/case/lib/acks.rs
-@@ -459,7 +459,10 @@ fn restage_error(
+--- a/crates/telar-core/src/case/lib/restage.rs
++++ b/crates/telar-core/src/case/lib/restage.rs
+@@ -43,7 +43,10 @@ fn restage_error(
      batch: &[Entry],
      done: &Result<(), EngineError>,
  ) -> Option<ReplayError> {
