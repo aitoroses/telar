@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/aitoroses/telar/compare/v0.8.3...v0.9.0) (2026-12-02)
+
+
+### Features
+
+* **core,std:** support NeedSpec::Check expect and latest GitHub check-runs ([#347](https://github.com/aitoroses/telar/issues/347)) ([6fa9ec3](https://github.com/aitoroses/telar/commit/6fa9ec3a5341285034438b1b5734bb22e4c70f3f))
+
 ## [0.8.3](https://github.com/aitoroses/telar/compare/v0.8.2...v0.8.3) (2026-12-02)
 
 
